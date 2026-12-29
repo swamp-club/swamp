@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import { replaceExpressionsTracked } from "./expression_parser.ts";
 import { keyPath, keySegment, ProvenanceMap } from "./provenance_map.ts";
 import {
   attachBindingProvenance,
@@ -125,6 +126,97 @@ Deno.test("spliceOrigin: expression text literal() produces is data, even where 
     spliceOrigin("literal('{{ x }}')", c, "{{ x }}").map.isAuthored,
     true,
   );
+});
+
+Deno.test("spliceOrigin: a delimiter a constant or literal() produces is data, whatever text joins it", () => {
+  const c = ctx({ v: "1.2.3" }, {});
+  const delimiterIsData = (cel: string, value: string, at: number) => {
+    const origin = spliceOrigin(cel, c, value);
+    assertEquals(origin.map.overlapsData("", at, at + 3), true, cel);
+    assertEquals(origin.map.overlapsData("", at + 3, value.length), false, cel);
+  };
+  delimiterIsData("literal('${{')", "${{", 0);
+  delimiterIsData("literal('${{ ') + 'env.X }}'", T, 0);
+  delimiterIsData(
+    "inputs.v + ' ' + literal('${{') + ' env.X }}'",
+    `1.2.3 ${T}`,
+    6,
+  );
+  delimiterIsData(`'${T}'`, T, 0);
+  delimiterIsData("'$' + '{{ env.X }}'", T, 0);
+});
+
+Deno.test("spliceOrigin: a record built from constants marks only the delimiter in it", () => {
+  const value = { run: `echo ${T}`, other: "x" };
+  const origin = spliceOrigin(
+    "{'run': 'echo ' + literal('${{') + ' env.X }}', 'other': 'x'}",
+    ctx({}, {}),
+    value,
+  );
+  assertEquals(origin.map.rangesAt("run"), [[5, 8]]);
+  assertEquals(origin.map.hasDataAtOrBelow("other"), false);
+  assertEquals(origin.map.hasDataKeysAt(""), false);
+});
+
+Deno.test("spliceOrigin: a lone delimiter read from an authored binding is data, a whole occurrence is not", () => {
+  const c = ctx({ open: "${{", b: T, both: `${T} \${{` }, {});
+  assertEquals(
+    spliceOrigin("inputs.open", c, "${{").map.overlapsData("", 0, 3),
+    true,
+  );
+  assertEquals(spliceOrigin("inputs.b", c, T).map.isAuthored, true);
+  const both = spliceOrigin("inputs.both", c, `${T} \${{`).map;
+  assertEquals(both.rangesAt(""), [[T.length + 1, T.length + 4]]);
+});
+
+Deno.test("spliceOrigin: a constant beside a data read never vouches for its own text", () => {
+  const value = `v${T}`;
+  const origin = spliceOrigin(
+    `data.latest("m", "d").attributes.x + '${T}'`,
+    ctx({}, {}),
+    value,
+  );
+  assertEquals(origin.map.overlapsData("", 1, value.length), true);
+});
+
+Deno.test("spliceOrigin: an authored binding read beside literal() keeps its whole occurrences", () => {
+  const value = `${T} {{x}}`;
+  const origin = spliceOrigin(
+    "inputs.b + ' ' + literal('{{x}}')",
+    ctx({ b: T }, {}),
+    value,
+  );
+  assertEquals(origin.map.isAuthored, true);
+});
+
+Deno.test("spliceOrigin: a constant record whose key holds a delimiter stays data when rendered as JSON", () => {
+  const raw = "${{ X }}";
+  const cel = "{literal('${{ inputs.version }}'): 'v'}";
+  const value = { "${{ inputs.version }}": "v" };
+  const origin = spliceOrigin(cel, ctx({}, {}), value);
+  assertEquals(origin.map.hasDataKeysAt(""), true);
+  const result = replaceExpressionsTracked(
+    { v: `x ${raw}` },
+    new Map([[raw, value]]),
+    ProvenanceMap.authored(),
+    () => origin,
+  );
+  const out = (result.data as { v: string }).v;
+  const at = out.indexOf("${{ inputs.version }}");
+  assertEquals(result.provenance.overlapsData("v", at, at + 3), true);
+});
+
+Deno.test("spliceOrigin: a delimiter nested in a vouched occurrence is not marked", () => {
+  const nested = "${{ a == '${{ b }}' }}";
+  const value = `${nested} \${{`;
+  const map = spliceOrigin("inputs.v", ctx({ v: value }, {}), value).map;
+  assertEquals(map.rangesAt(""), [[nested.length + 1, nested.length + 4]]);
+});
+
+Deno.test("spliceOrigin: literal() output holding a whole expression is data whole, not only at its delimiter", () => {
+  const value = `${T}; echo x`;
+  const origin = spliceOrigin(`literal('${value}')`, ctx({}, {}), value);
+  assertEquals(origin.map.isWholeData, true);
 });
 
 Deno.test("attachBindingProvenance: replaces the namespaces it names and keeps the others", () => {

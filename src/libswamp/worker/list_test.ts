@@ -21,13 +21,16 @@ import { assertEquals, assertStringIncludes } from "@std/assert";
 import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
 import type { DataRecord } from "../../domain/data/data_record.ts";
+import { createTokenCatalog, LOCAL_NS } from "./token_catalog_test_helpers.ts";
 import {
+  createWorkerTokenListDeps,
   effectiveTokenState,
   workerList,
   type WorkerListDeps,
   type WorkerListEvent,
   type WorkerListOptions,
   workerTokenList,
+  type WorkerTokenListDeps,
   type WorkerTokenListEvent,
 } from "./list.ts";
 
@@ -107,9 +110,16 @@ function workerAttributes(
 
 const NOW = Date.parse("2026-06-09T12:00:00.000Z");
 
-function makeDeps(records: DataRecord[]): WorkerListDeps {
+function makeDeps(
+  records: DataRecord[],
+  predicates: string[] = [],
+): WorkerListDeps & WorkerTokenListDeps {
   return {
-    query: () => Promise.resolve(records),
+    namespace: LOCAL_NS,
+    query: (predicate) => {
+      predicates.push(predicate);
+      return Promise.resolve(records);
+    },
     now: () => NOW,
   };
 }
@@ -135,6 +145,27 @@ Deno.test("workerTokenList: yields resolving then completed with mapped tokens",
   assertEquals(completed.data.tokens[0].effectiveState, "unused");
   assertEquals(completed.data.tokens[0].vaultName, "main-vault");
   assertEquals(completed.data.tokens[0].secretKey, "worker-token-ci-runner-1");
+});
+
+Deno.test("workerTokenList: reports bound labels, and none for a record minted before them", async () => {
+  const deps = makeDeps([
+    makeRecord(
+      "bound",
+      "token-main",
+      tokenAttributes("bound", { labels: { fleet: "k3s-prod" } }),
+    ),
+    makeRecord("legacy", "token-main", tokenAttributes("legacy")),
+  ]);
+  const events = await collect<WorkerTokenListEvent>(
+    workerTokenList(createLibSwampContext(), deps),
+  );
+  const completed = events[1] as Extract<
+    WorkerTokenListEvent,
+    { kind: "completed" }
+  >;
+  const byName = new Map(completed.data.tokens.map((t) => [t.name, t]));
+  assertEquals(byName.get("bound")?.labels, { fleet: "k3s-prod" });
+  assertEquals(byName.get("legacy")?.labels, {});
 });
 
 Deno.test("workerTokenList: overlays expired display state on stale live tokens", async () => {
@@ -183,7 +214,8 @@ Deno.test("workerTokenList: skips malformed records and sorts by name", async ()
 });
 
 Deno.test("workerTokenList: yields error when the query fails", async () => {
-  const deps: WorkerListDeps = {
+  const deps: WorkerTokenListDeps = {
+    namespace: LOCAL_NS,
     query: () => Promise.reject(new Error("catalog unavailable")),
   };
   const events = await collect<WorkerTokenListEvent>(
@@ -226,6 +258,36 @@ Deno.test("workerList: yields completed with mapped workers sorted by name", asy
   assertEquals(completed.data.workers[1].labels, { os: "linux" });
   assertEquals(completed.data.workers[1].platform, "linux");
   assertEquals(completed.data.workers[1].arch, "x86_64");
+});
+
+Deno.test("workerList: always lists a worker's event sources, sorted, and none once it is disconnected", async () => {
+  const deps = makeDeps([
+    makeRecord("a", "state-main", workerAttributes("a")),
+    makeRecord(
+      "b",
+      "state-main",
+      workerAttributes("b", { eventSources: ["orders", "alerts"] }),
+    ),
+    makeRecord(
+      "c",
+      "state-main",
+      workerAttributes("c", {
+        status: "disconnected",
+        eventSources: ["orders"],
+      }),
+    ),
+  ]);
+  const events = await collect<WorkerListEvent>(
+    workerList(createLibSwampContext(), deps, { includeDisconnected: true }),
+  );
+  const completed = events[1] as Extract<
+    WorkerListEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(
+    completed.data.workers.map((worker) => worker.eventSources),
+    [[], ["alerts", "orders"], []],
+  );
 });
 
 Deno.test("workerList: skips malformed worker records", async () => {
@@ -459,4 +521,110 @@ Deno.test("effectiveTokenState: live states past expiry display as expired", () 
   assertEquals(effectiveTokenState("enrolled", future, NOW), "enrolled");
   assertEquals(effectiveTokenState("revoked", past, NOW), "revoked");
   assertEquals(effectiveTokenState("expired", future, NOW), "expired");
+});
+
+function workerRecord(
+  modelId: string,
+  overrides?: Record<string, unknown>,
+): DataRecord {
+  return {
+    ...makeRecord(
+      `worker-pool`,
+      "state-main",
+      workerAttributes("pool", overrides),
+    ),
+    id: `${modelId}-state-main`,
+    modelId,
+    modelType: "swamp/worker",
+  };
+}
+
+async function listedWorkers(deps: WorkerListDeps) {
+  const events = await collect<WorkerListEvent>(
+    workerList(createLibSwampContext(), deps, { includeDisconnected: true }),
+  );
+  const completed = events.find((e) => e.kind === "completed");
+  if (completed?.kind !== "completed") throw new Error("no completed event");
+  return completed.data.workers;
+}
+
+Deno.test("workerList: a record under another id than the definition holding its name is left out", async () => {
+  const looked: string[] = [];
+  const workers = await listedWorkers({
+    ...makeDeps([
+      workerRecord("def-peer", { instanceUuid: "gone" }),
+      workerRecord("def-named", { instanceUuid: "live" }),
+    ]),
+    namedDefinitionId: (definitionName) => {
+      looked.push(definitionName);
+      return Promise.resolve("def-named");
+    },
+  });
+  assertEquals(workers.map((w) => w.instanceUuid), ["live"]);
+  assertEquals(looked, ["worker-pool"]);
+});
+
+Deno.test("workerList: a record whose name no definition holds is still listed", async () => {
+  const workers = await listedWorkers({
+    ...makeDeps([workerRecord("def-gone")]),
+    namedDefinitionId: () => Promise.resolve(null),
+  });
+  assertEquals(workers.length, 1);
+});
+
+Deno.test("workerList: without a definition lookup every record is listed", async () => {
+  const workers = await listedWorkers(
+    makeDeps([
+      workerRecord("def-peer", { instanceUuid: "gone" }),
+      workerRecord("def-named", { instanceUuid: "live" }),
+    ]),
+  );
+  assertEquals(workers.length, 2);
+});
+
+Deno.test("workerList: a failed definition lookup lists the record", async () => {
+  const workers = await listedWorkers({
+    ...makeDeps([workerRecord("def-peer")]),
+    namedDefinitionId: () => Promise.reject(new Error("unreadable definition")),
+  });
+  assertEquals(workers.length, 1);
+});
+
+Deno.test("workerTokenList: the query holds to the repository's own namespace", async () => {
+  const predicates: string[] = [];
+  await collect<WorkerTokenListEvent>(
+    workerTokenList(createLibSwampContext(), makeDeps([], predicates)),
+  );
+  assertStringIncludes(predicates[0], ` && ns == "${LOCAL_NS}"`);
+});
+
+Deno.test("workerTokenList: a token pulled from another namespace is not listed", async () => {
+  await using catalog = await createTokenCatalog();
+  await catalog.saveLocalToken("t1", {
+    createdAt: "2026-12-01T00:00:00.000Z",
+    secretKey: "worker-token-t1",
+  });
+  catalog.plantForeignToken("t1", {
+    createdAt: "2026-12-02T00:00:00.000Z",
+    secretKey: "canary",
+  });
+  catalog.plantForeignToken("t2", {
+    createdAt: "2026-12-02T00:00:00.000Z",
+    secretKey: "worker-token-t2",
+  });
+  const events = await collect<WorkerTokenListEvent>(
+    workerTokenList(
+      createLibSwampContext(),
+      createWorkerTokenListDeps(catalog.queryService, LOCAL_NS),
+    ),
+  );
+  const completed = events.at(-1) as Extract<
+    WorkerTokenListEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(
+    completed.data.tokens.map((t) => [t.name, t.secretKey]),
+    [["t1", "worker-token-t1"]],
+  );
+  assertEquals(catalog.foreignFetches, []);
 });

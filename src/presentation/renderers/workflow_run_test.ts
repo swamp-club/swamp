@@ -24,12 +24,13 @@ import {
   assertStringIncludes,
   assertThrows,
 } from "@std/assert";
-import { setColorEnabled } from "@std/fmt/colors";
+import { getColorEnabled, setColorEnabled } from "@std/fmt/colors";
 import { consumeStream } from "../../libswamp/stream.ts";
 import type { WorkflowRunEvent } from "../../libswamp/workflows/run.ts";
 import type { WorkflowRunView } from "../../libswamp/workflows/workflow_run_view.ts";
 import {
   createWorkflowRunRenderer,
+  type RenderClock,
   renderWorkflowRunAccepted,
   showsDataAttributes,
 } from "./workflow_run.ts";
@@ -254,6 +255,12 @@ const ROLLOUT_EVENTS: WorkflowRunEvent[] = [
     lanes: ["w-a"],
   },
   {
+    kind: "job_fanout_lane_delayed",
+    jobId: "extract",
+    worker: "w-a",
+    delayMs: 4_200,
+  },
+  {
     kind: "job_fanout_halted",
     jobId: "extract",
     failed: ["w-a"],
@@ -274,7 +281,7 @@ const ROLLOUT_EVENTS: WorkflowRunEvent[] = [
   },
 ];
 
-Deno.test("ConsoleWorkflowRunRenderer: a rollout shows its batches and budget, each batch as it starts, the halt and the held lanes", async () => {
+Deno.test("ConsoleWorkflowRunRenderer: a rollout shows its batches and budget, each batch as it starts, a lane's jitter delay, the halt and the held lanes", async () => {
   const renderer = createWorkflowRunRenderer("log", {
     workflowName: "test-pipeline",
   });
@@ -285,12 +292,13 @@ Deno.test("ConsoleWorkflowRunRenderer: a rollout shows its batches and budget, e
     await consumeStream(toStream(events), renderer.handlers());
   });
   const rollout = lines.filter((line) =>
-    /rollout|batch |resume|fan-out - 3/.test(line)
+    /rollout|batch |resume|fan-out - 3|jitter/.test(line)
   ).map((line) => line.replace(/^.*?│ /, ""));
   assertEquals(rollout, [
     "rollout - batches: [w-a] [w-b, w-c] - halts on the first failed lane",
     "resume - re-run: w-a, w-b, w-c - kept: none - held before: w-b, w-c",
     "batch 1/2 - w-a",
+    "w-a - starts in 4.2s (jitter)",
     "rollout halted - 1 failed (w-a), past a budget of 0 - held: w-b, w-c",
     "fan-out - 3 matching - 0 succeeded, 1 failed - 0 excluded - 0 skipped - 2 held (w-b, w-c) - budget: 1 failed, 0 allowed",
   ]);
@@ -350,6 +358,40 @@ Deno.test("ConsoleWorkflowRunRenderer: a waiting worker names serve's queue time
   );
 });
 
+Deno.test("ConsoleWorkflowRunRenderer: a lane waiting on an unverified worker says it waits for verification, and one without a reason for its connection", async () => {
+  const renderer = createWorkflowRunRenderer("log", {
+    workflowName: "test-pipeline",
+  });
+  const events = simpleEvents(makeRunView("succeeded"));
+  const at = events.findIndex((e) => e.kind === "job_completed");
+  events.splice(
+    at,
+    0,
+    ...(["unverified", "disconnected", undefined] as const).map((
+      reason,
+    ): WorkflowRunEvent => ({
+      kind: "job_fanout_waiting",
+      jobId: "extract",
+      worker: "w-b",
+      ...(reason === undefined ? {} : { reason }),
+      queueTimeoutSeconds: 600,
+    })),
+  );
+  const lines = await captureOutputAsync(async () => {
+    await consumeStream(toStream(events), renderer.handlers());
+  });
+  assertEquals(
+    lines.filter((line) => line.includes("w-b waiting")).map((line) =>
+      line.replace(/^.*?│ /, "")
+    ),
+    [
+      "w-b waiting for its worker to pass verification (queue timeout 600s)",
+      "w-b waiting for its worker to connect (queue timeout 600s)",
+      "w-b waiting for its worker to connect (queue timeout 600s)",
+    ],
+  );
+});
+
 Deno.test("JsonWorkflowRunRenderer: fan-out events go to stderr as one record each, and stdout keeps one document", async () => {
   const stdout: string[] = [];
   const stderr: string[] = [];
@@ -401,6 +443,58 @@ Deno.test("ConsoleWorkflowRunRenderer: data name portability warning shows as a 
   assertStringIncludes(output, "Data name 'a:b' contains ':'");
 });
 
+Deno.test("ConsoleWorkflowRunRenderer: a stored vault value shows as a warning line", async () => {
+  const renderer = createWorkflowRunRenderer("log", {
+    workflowName: "test-pipeline",
+  });
+  const events = simpleEvents(makeRunView("succeeded"));
+  const outputAt = events.findIndex((e) => e.kind === "method_output");
+  events.splice(outputAt + 1, 0, {
+    kind: "method_event",
+    jobId: "extract",
+    stepId: "fetch",
+    modelName: "my-api",
+    methodName: "extract",
+    event: {
+      type: "vault_value_stored_warning",
+      message: "Resource 'cfg' stores text",
+    },
+  });
+  const lines = await captureOutputAsync(async () => {
+    await consumeStream(toStream(events), renderer.handlers());
+  });
+  assertStringIncludes(lines.join("\n"), "Resource 'cfg' stores text");
+});
+
+Deno.test("ConsoleWorkflowRunRenderer: data spec change warning shows as a warning line", async () => {
+  const renderer = createWorkflowRunRenderer("log", {
+    workflowName: "test-pipeline",
+  });
+  const events = simpleEvents(makeRunView("succeeded"));
+  const outputAt = events.findIndex((e) => e.kind === "method_output");
+  events.splice(outputAt + 1, 0, {
+    kind: "method_event",
+    jobId: "extract",
+    stepId: "fetch",
+    modelName: "my-api",
+    methodName: "extract",
+    event: {
+      type: "data_spec_change_warning",
+      message:
+        "Data name 'x' was version 1 of spec 'metrics'; this write of spec 'server' is now its latest.",
+    },
+  });
+  const lines = await captureOutputAsync(async () => {
+    await consumeStream(toStream(events), renderer.handlers());
+  });
+  const output = lines.join("\n");
+  assertStringIncludes(output, "warning");
+  assertStringIncludes(
+    output,
+    "Data name 'x' was version 1 of spec 'metrics'; this write of spec 'server' is now its latest.",
+  );
+});
+
 Deno.test("ConsoleWorkflowRunRenderer: failed run shows Failed with error", async () => {
   const renderer = createWorkflowRunRenderer("log", {
     workflowName: "test-pipeline",
@@ -414,6 +508,20 @@ Deno.test("ConsoleWorkflowRunRenderer: failed run shows Failed with error", asyn
   const output = lines.join("\n");
   assertStringIncludes(output, "Failed");
   assertStringIncludes(output, "connection refused");
+});
+
+Deno.test("ConsoleWorkflowRunRenderer: a failed run's step error cannot drive the terminal, and keeps its line breaks", async () => {
+  const renderer = createWorkflowRunRenderer("log", {
+    workflowName: "test-pipeline",
+  });
+  const runView = makeRunView("failed");
+  runView.jobs[0].steps[0].error = "worker said \u001b[2Jcleared\nsecond line";
+  const lines = await captureOutputAsync(async () => {
+    await consumeStream(toStream(simpleEvents(runView)), renderer.handlers());
+  });
+  const output = lines.join("\n");
+  assertEquals(output.includes("\u001b[2J"), false);
+  assertStringIncludes(output, "worker said \\x1b[2Jcleared\nsecond line");
 });
 
 Deno.test("ConsoleWorkflowRunRenderer: failed run with a cert-store error shows the remedy hint", async () => {
@@ -730,8 +838,11 @@ Deno.test("ConsoleWorkflowRunRenderer: suspended workflow shows step ID and appr
   const output = lines.join("\n");
   assertStringIncludes(output, "Suspended");
   assertStringIncludes(output, "awaiting approval on step apply");
-  assertStringIncludes(output, "swamp workflow approve test-pipeline apply");
-  assertStringIncludes(output, "swamp workflow resume test-pipeline");
+  assertStringIncludes(
+    output,
+    "swamp workflow approve test-pipeline apply --run run-1 --resume",
+  );
+  assertEquals(output.includes("swamp workflow resume"), false);
 });
 
 Deno.test("ConsoleWorkflowRunRenderer: nested workflow started event does not corrupt parent name in suspend hints", async () => {
@@ -793,7 +904,7 @@ Deno.test("ConsoleWorkflowRunRenderer: nested workflow started event does not co
     output,
     "swamp workflow reject parent-workflow approve-the-thing",
   );
-  assertStringIncludes(output, "swamp workflow resume parent-workflow");
+  assertEquals(output.includes("swamp workflow approve child-workflow"), false);
   assertStringIncludes(
     output,
     "awaiting approval on step approve-the-thing",
@@ -1433,6 +1544,29 @@ Deno.test("JsonWorkflowRunRenderer: superseded_runs and vault warning go to stde
         message: "Data name 'a:b' contains ':'",
       },
     });
+    handlers.method_event({
+      kind: "method_event",
+      jobId: "main",
+      stepId: "deploy",
+      modelName: "deploy-shell",
+      methodName: "execute",
+      event: {
+        type: "vault_value_stored_warning",
+        message: "Resource 'cfg' stores text",
+      },
+    });
+    handlers.method_event({
+      kind: "method_event",
+      jobId: "main",
+      stepId: "deploy",
+      modelName: "deploy-shell",
+      methodName: "execute",
+      event: {
+        type: "data_spec_change_warning",
+        message:
+          "Data name 'x' was version 1 of spec 'metrics'; this write of spec 'server' is now its latest.",
+      },
+    });
     assertEquals(stdout.length, 0);
     assertEquals(stderr.map((line) => JSON.parse(line)), [
       { event: "superseded_runs", cancelledRunIds: ["run-0"] },
@@ -1450,6 +1584,17 @@ Deno.test("JsonWorkflowRunRenderer: superseded_runs and vault warning go to stde
         warning: "data_name_portability",
         modelName: "deploy-shell",
         message: "Data name 'a:b' contains ':'",
+      },
+      {
+        warning: "vault_value_stored",
+        modelName: "deploy-shell",
+        message: "Resource 'cfg' stores text",
+      },
+      {
+        warning: "data_spec_change",
+        modelName: "deploy-shell",
+        message:
+          "Data name 'x' was version 1 of spec 'metrics'; this write of spec 'server' is now its latest.",
       },
     ]);
   } finally {
@@ -1744,13 +1889,13 @@ Deno.test("ConsoleWorkflowRunRenderer: suspended hints keep the command target",
   const target = "--run run-1 --server ws://build-host:9000";
   assertStringIncludes(
     output,
-    `swamp workflow approve test-pipeline apply ${target}`,
+    `swamp workflow approve test-pipeline apply --run run-1 --resume --server ws://build-host:9000`,
   );
   assertStringIncludes(
     output,
     `swamp workflow reject test-pipeline apply ${target}`,
   );
-  assertStringIncludes(output, `swamp workflow resume test-pipeline ${target}`);
+  assertEquals(output.includes("swamp workflow resume"), false);
 });
 
 Deno.test("JsonWorkflowRunRenderer: a failed run keeps its step error code and carries no retry hint", async () => {
@@ -3656,4 +3801,949 @@ Deno.test("WorkflowRunRenderer: an error event cut off from the datastore rethro
     assertEquals(other.code, "workflow_execution_failed", mode);
     assertEquals(other.cause, undefined, mode);
   }
+});
+
+async function renderLines(
+  events: WorkflowRunEvent[],
+  opts: { workflowName: string; commandTarget?: string; overServer?: boolean },
+): Promise<string[]> {
+  const renderer = createWorkflowRunRenderer("log", opts);
+  const lines = await captureOutputAsync(async () => {
+    await consumeStream(toStream(events), renderer.handlers());
+  });
+  return lines.flatMap((line) => line.split("\n")).map((line) =>
+    line.trimEnd()
+  );
+}
+
+function gateRunEvents(
+  gates: Array<{ jobId: string; stepId: string; prompt: string }>,
+): WorkflowRunEvent[] {
+  return [
+    {
+      kind: "started",
+      runId: "run-1",
+      workflowName: "deploy",
+      jobs: [
+        { id: "plan", stepCount: 1, dependsOn: [] },
+        ...gates.map((g) => ({ id: g.jobId, stepCount: 1, dependsOn: [] })),
+      ],
+    },
+    { kind: "job_started", jobId: "plan" },
+    { kind: "step_started", jobId: "plan", stepId: "plan" },
+    { kind: "step_completed", jobId: "plan", stepId: "plan" },
+    { kind: "job_completed", jobId: "plan", status: "succeeded" },
+    ...gates.flatMap((g): WorkflowRunEvent[] => [
+      { kind: "job_started", jobId: g.jobId },
+      {
+        kind: "approval_requested",
+        runId: "run-1",
+        jobId: g.jobId,
+        stepId: g.stepId,
+        prompt: g.prompt,
+      },
+    ]),
+    {
+      kind: "suspended",
+      run: makeRunView("succeeded"),
+      jobId: gates[0].jobId,
+      stepId: gates[0].stepId,
+      prompt: gates[0].prompt,
+    },
+  ];
+}
+
+function count(lines: string[], text: string): number {
+  return lines.filter((line) => line.includes(text)).length;
+}
+
+Deno.test("ConsoleWorkflowRunRenderer: a local run suspended at a gate prints approve and reject once each, on the system pipe, with no resume line", async () => {
+  const lines = await renderLines(
+    gateRunEvents([{ jobId: "approve", stepId: "approve", prompt: "Ship?" }]),
+    { workflowName: "deploy" },
+  );
+  const block = lines.slice(lines.findIndex((l) => l.includes("Suspended")));
+  assertEquals(block.map((l) => l.replace(/ · \d\d:\d\d:\d\d UTC$/, "")), [
+    "  system │ Suspended workflow deploy — awaiting approval on step approve",
+    "",
+    "  system │ To approve:  swamp workflow approve deploy approve --run run-1 --resume",
+    "  system │ To reject:   swamp workflow reject deploy approve --run run-1",
+  ]);
+  assertEquals(count(lines, 'approve │ waiting approval required: "Ship?"'), 1);
+  assertEquals(count(lines, "To approve:"), 1);
+  assertEquals(count(lines, "To reject:"), 1);
+  assertEquals(count(lines, "workflow resume"), 0);
+});
+
+Deno.test("ConsoleWorkflowRunRenderer: a serve run suspended at a gate prints approve and reject once each with the server, and no resume line", async () => {
+  const lines = await renderLines(
+    gateRunEvents([{ jobId: "approve", stepId: "approve", prompt: "Ship?" }]),
+    {
+      workflowName: "deploy",
+      commandTarget: " --server https://serve.example",
+      overServer: true,
+    },
+  );
+  assertEquals(
+    lines.filter((l) => l.includes("To approve:") || l.includes("To reject:")),
+    [
+      "  system │ To approve:  swamp workflow approve deploy approve --run run-1 --resume --server https://serve.example",
+      "  system │ To reject:   swamp workflow reject deploy approve --run run-1 --server https://serve.example",
+    ],
+  );
+  assertEquals(count(lines, "workflow resume"), 0);
+});
+
+Deno.test("ConsoleWorkflowRunRenderer: a run suspended at several gates names every gate with its own approve and reject", async () => {
+  const lines = await renderLines(
+    gateRunEvents([
+      { jobId: "east", stepId: "ok-east", prompt: "Ship east?" },
+      { jobId: "west", stepId: "ok-west", prompt: "Ship west?" },
+    ]),
+    { workflowName: "deploy" },
+  );
+  const block = lines.slice(lines.findIndex((l) => l.includes("Suspended")));
+  assertEquals(block.map((l) => l.replace(/ · \d\d:\d\d:\d\d UTC$/, "")), [
+    " system │ Suspended workflow deploy — awaiting approval on steps ok-east, ok-west",
+    "",
+    " system │ To approve:  swamp workflow approve deploy ok-east --run run-1 --resume",
+    " system │ To reject:   swamp workflow reject deploy ok-east --run run-1",
+    "",
+    " system │ To approve:  swamp workflow approve deploy ok-west --run run-1 --resume",
+    " system │ To reject:   swamp workflow reject deploy ok-west --run run-1",
+  ]);
+});
+
+Deno.test("ConsoleWorkflowRunRenderer: a fan-out gate keeps its plan on the step pipe and prints one approval block", async () => {
+  const lines = await renderLines(gateEvents(true), { workflowName: "fleet" });
+  assert(lines.some((l) => l.startsWith("  patch │ Selector: fleet=web")));
+  assertEquals(
+    lines.filter((l) => l.includes("To approve:") || l.includes("To reject:")),
+    [
+      " system │ To approve:  swamp workflow approve fleet 'patch[approve-plan]' --run run-1 --resume",
+      " system │ To reject:   swamp workflow reject fleet 'patch[approve-plan]' --run run-1",
+    ],
+  );
+});
+
+Deno.test("ConsoleWorkflowRunRenderer: a suspension whose gate was not requested in the stream still shows the gate it names", async () => {
+  const events = gateRunEvents([
+    { jobId: "approve", stepId: "approve", prompt: "Ship?" },
+  ]).filter((e) => e.kind !== "approval_requested");
+  const lines = await renderLines(events, { workflowName: "deploy" });
+  assertEquals(
+    count(
+      lines,
+      "To approve:  swamp workflow approve deploy approve --run run-1 --resume",
+    ),
+    1,
+  );
+  assertEquals(count(lines, "To reject:"), 1);
+});
+
+Deno.test("ConsoleWorkflowRunRenderer: a run that fails while a gate waits prints no approve or reject command", async () => {
+  const events: WorkflowRunEvent[] = [
+    ...gateRunEvents([
+      { jobId: "approve", stepId: "approve", prompt: "Ship?" },
+    ]).filter((e) => e.kind !== "suspended"),
+    { kind: "completed", run: makeRunView("failed") },
+  ];
+  const lines = await renderLines(events, { workflowName: "deploy" });
+  assertEquals(count(lines, "To approve:"), 0);
+  assertEquals(count(lines, "To reject:"), 0);
+});
+
+function nestedGateEvents(gateRunId: string): WorkflowRunEvent[] {
+  return [
+    {
+      kind: "started",
+      runId: "run-1",
+      workflowName: "parent",
+      jobs: [{ id: "main", stepCount: 1, dependsOn: [] }],
+    },
+    { kind: "job_started", jobId: "main" },
+    {
+      kind: "approval_requested",
+      runId: gateRunId,
+      workflowName: "child",
+      jobId: "main",
+      stepId: "ok",
+      prompt: "Ship child?",
+    },
+    {
+      kind: "suspended",
+      run: makeRunView("succeeded"),
+      jobId: "main",
+      stepId: "call-child",
+      prompt: "",
+      nested: { workflowName: "child", runId: "child-1" },
+    },
+  ];
+}
+
+Deno.test("ConsoleWorkflowRunRenderer: a gate in the direct nested run is approved with --resume, leaving only the parent's resume", async () => {
+  const lines = await renderLines(nestedGateEvents("child-1"), {
+    workflowName: "parent",
+  });
+  assertEquals(
+    lines.filter((l) => l.includes(" │ To ") || l.includes("Once it")),
+    [
+      " system │ To approve:  swamp workflow approve child ok --run child-1 --resume",
+      " system │ To reject:   swamp workflow reject child ok --run child-1",
+      " system │ Once it finishes:  swamp workflow resume parent --run run-1",
+    ],
+  );
+  assertEquals(count(lines, "Nested run:"), 0);
+});
+
+Deno.test("ConsoleWorkflowRunRenderer: a serve run's nested gate says serve may resume the parent", async () => {
+  const lines = await renderLines(nestedGateEvents("child-1"), {
+    workflowName: "parent",
+    commandTarget: " --server https://serve.example",
+    overServer: true,
+  });
+  assertEquals(
+    count(
+      lines,
+      "Once it finishes, unless serve resumes it automatically:  swamp workflow resume parent --run run-1 --server https://serve.example",
+    ),
+    1,
+  );
+});
+
+Deno.test("ConsoleWorkflowRunRenderer: a gate deeper than the direct nested run keeps the nested run's resume line", async () => {
+  const lines = await renderLines(nestedGateEvents("grandchild-1"), {
+    workflowName: "parent",
+  });
+  assertEquals(
+    count(
+      lines,
+      "To approve:  swamp workflow approve child ok --run grandchild-1 --resume",
+    ),
+    1,
+  );
+  assertEquals(
+    count(
+      lines,
+      "Nested run:  approve its gate as shown above, then  swamp workflow resume child --run child-1",
+    ),
+    1,
+  );
+});
+
+Deno.test("ConsoleWorkflowRunRenderer: a gate with an open nested signal wait still shows the wait and its resume", async () => {
+  const events = gateRunEvents([
+    { jobId: "approve", stepId: "approve", prompt: "Ship?" },
+  ]);
+  const suspended = events.at(-1) as Extract<
+    WorkflowRunEvent,
+    { kind: "suspended" }
+  >;
+  suspended.nestedSignalWaits = [NESTED_WAIT];
+  const lines = await renderLines(events, { workflowName: "deploy" });
+  assertEquals(count(lines, "To approve:"), 1);
+  assertEquals(
+    count(lines, "signal required on step review in nested workflow child"),
+    1,
+  );
+  assertEquals(
+    count(lines, `To signal:  swamp workflow signal ${WAIT_ID}`),
+    1,
+  );
+  assertEquals(
+    count(
+      lines,
+      "After the signal:  swamp workflow resume child --run child-1",
+    ),
+    1,
+  );
+});
+
+Deno.test("ConsoleWorkflowRunRenderer: a single-step job prints its done line and no completed line", async () => {
+  const lines = await renderLines(
+    gateRunEvents([{ jobId: "approve", stepId: "approve", prompt: "Ship?" }]),
+    { workflowName: "deploy" },
+  );
+  assertEquals(count(lines, "plan │ done plan in"), 1);
+  assertEquals(count(lines, "plan │ completed"), 0);
+});
+
+Deno.test("ConsoleWorkflowRunRenderer: a multi-step job and a gate job resumed past its gate keep their completed line", async () => {
+  const lines = await renderLines([
+    {
+      kind: "started",
+      runId: "run-1",
+      workflowName: "deploy",
+      jobs: [
+        { id: "build", stepCount: 2, dependsOn: [] },
+        { id: "approve", stepCount: 1, dependsOn: [] },
+      ],
+    },
+    { kind: "job_started", jobId: "build" },
+    { kind: "step_started", jobId: "build", stepId: "compile" },
+    { kind: "step_completed", jobId: "build", stepId: "compile" },
+    { kind: "step_started", jobId: "build", stepId: "test" },
+    { kind: "step_completed", jobId: "build", stepId: "test" },
+    { kind: "job_completed", jobId: "build", status: "succeeded" },
+    { kind: "job_started", jobId: "approve" },
+    { kind: "job_completed", jobId: "approve", status: "succeeded" },
+    { kind: "completed", run: makeRunView("succeeded") },
+  ], { workflowName: "deploy" });
+  assertEquals(count(lines, "build │ completed in"), 1);
+  assertEquals(count(lines, "approve │ completed in"), 1);
+});
+
+const T0 = Date.parse("2026-11-24T17:53:41.000Z");
+const iso = (ms: number) => new Date(ms).toISOString();
+
+/** a remote event as serve sends it, stamped with its emit time */
+function stamped<E extends WorkflowRunEvent>(event: E, at: number): E {
+  return Object.assign({}, event, { at: iso(at) });
+}
+
+class FakeRenderClock implements RenderClock {
+  current = T0;
+  readonly ticks: Array<() => void> = [];
+  now(): number {
+    return this.current;
+  }
+  every(_ms: number, tick: () => void): () => void {
+    this.ticks.push(tick);
+    return () => {
+      const i = this.ticks.indexOf(tick);
+      if (i >= 0) this.ticks.splice(i, 1);
+    };
+  }
+}
+
+/** feeds each event at the client time given beside it */
+async function renderAt(
+  clock: FakeRenderClock,
+  timed: Array<[number, WorkflowRunEvent]>,
+  opts: { quiet?: boolean } = {},
+): Promise<string[]> {
+  const renderer = createWorkflowRunRenderer("log", {
+    workflowName: "sleepy",
+    clock,
+    ...opts,
+  });
+  const handlers = renderer.handlers();
+  async function* stream(): AsyncGenerator<WorkflowRunEvent> {
+    for (const [now, event] of timed) {
+      clock.current = now;
+      yield event;
+    }
+  }
+  return await captureOutputAsync(async () => {
+    await consumeStream(stream(), handlers);
+  });
+}
+
+const startedEvent = (
+  runId: string,
+  startedAt: number,
+  parentRunId?: string,
+): WorkflowRunEvent => ({
+  kind: "started",
+  runId,
+  ...(parentRunId !== undefined ? { parentRunId } : {}),
+  workflowName: "sleepy",
+  startedAt: iso(startedAt),
+  jobs: [{ id: "main", stepCount: 2, dependsOn: [] }],
+});
+
+const countLines = (lines: string[], text: string) =>
+  lines.filter((l) => l.includes(text)).length;
+
+Deno.test("ConsoleWorkflowRunRenderer: after a reattach to a continued run, times come from the record and serve's stamps, and start lines are not repeated", async () => {
+  const clock = new FakeRenderClock();
+  const live = 100;
+  const resumedAt = T0 + 9_500;
+  // the client reattaches long after the continued run's events were sent
+  const replay = T0 + 60_000;
+  const lines = await renderAt(clock, [
+    [T0 + live, stamped(startedEvent("run-1", T0), T0)],
+    [
+      T0 + live,
+      stamped({ kind: "job_started", jobId: "main", startedAt: iso(T0) }, T0),
+    ],
+    [
+      T0 + live,
+      stamped({
+        kind: "step_started",
+        jobId: "main",
+        stepId: "first",
+        startedAt: iso(T0),
+      }, T0),
+    ],
+    [
+      T0 + 8_000 + live,
+      stamped(
+        { kind: "step_completed", jobId: "main", stepId: "first" },
+        T0 + 8_000,
+      ),
+    ],
+    [replay, stamped(startedEvent("run-1", T0), resumedAt)],
+    [
+      replay,
+      stamped(
+        { kind: "job_started", jobId: "main", startedAt: iso(T0) },
+        resumedAt,
+      ),
+    ],
+    [
+      replay,
+      stamped({
+        kind: "step_started",
+        jobId: "main",
+        stepId: "second",
+        startedAt: iso(resumedAt),
+      }, resumedAt),
+    ],
+    [
+      replay,
+      stamped({
+        kind: "model_resolved",
+        jobId: "main",
+        stepId: "second",
+        modelName: "sleeper",
+        modelType: "command/shell",
+        modelId: "m-1",
+        methodName: "execute",
+      }, resumedAt),
+    ],
+    [
+      replay,
+      stamped(
+        { kind: "step_completed", jobId: "main", stepId: "second" },
+        resumedAt + 8_000,
+      ),
+    ],
+    [
+      replay,
+      stamped(
+        { kind: "job_completed", jobId: "main", status: "succeeded" },
+        resumedAt + 8_000,
+      ),
+    ],
+    [
+      replay,
+      stamped(
+        { kind: "completed", run: makeRunView("succeeded") },
+        resumedAt + 8_100,
+      ),
+    ],
+  ]);
+
+  assertEquals(countLines(lines, "Starting"), 1);
+  assertEquals(countLines(lines, "│ start "), 1);
+  const second = lines.find((l) => l.includes("step second"));
+  assertStringIncludes(second ?? "", "17:53:50 UTC");
+  assertStringIncludes(lines.join("\n"), "done second in 8.0s · 17:53:58 UTC");
+  assertStringIncludes(lines.join("\n"), "completed in 17.5s · 17:53:58 UTC");
+  const completed = lines.find((l) => l.includes("Completed"));
+  assertStringIncludes(completed ?? "", "17:53:58 UTC");
+});
+
+Deno.test("ConsoleWorkflowRunRenderer: a local run without stamps times steps on the client clock as before", async () => {
+  const clock = new FakeRenderClock();
+  const lines = await renderAt(clock, [
+    [T0, {
+      kind: "started",
+      runId: "run-1",
+      workflowName: "sleepy",
+      jobs: [{ id: "main", stepCount: 2, dependsOn: [] }],
+    }],
+    [T0, { kind: "job_started", jobId: "main" }],
+    [T0 + 1_000, { kind: "step_started", jobId: "main", stepId: "first" }],
+    [T0 + 3_500, { kind: "step_completed", jobId: "main", stepId: "first" }],
+    [T0 + 4_000, { kind: "job_completed", jobId: "main", status: "succeeded" }],
+  ]);
+
+  assertStringIncludes(lines.join("\n"), "done first in 2.5s · 17:53:44 UTC");
+  assertStringIncludes(lines.join("\n"), "completed in 4.0s · 17:53:45 UTC");
+});
+
+Deno.test("ConsoleWorkflowRunRenderer: a run resumed at a gate prints its start lines and times its job from the resume, as before", async () => {
+  const clock = new FakeRenderClock();
+  const resumed = T0 + 3_600_000;
+  const lines = await renderAt(clock, [
+    [resumed, startedEvent("run-1", T0)],
+    [resumed, { kind: "job_started", jobId: "main", startedAt: iso(T0) }],
+    [resumed, {
+      kind: "step_started",
+      jobId: "main",
+      stepId: "after-gate",
+      startedAt: iso(resumed),
+    }],
+    [resumed + 2_000, {
+      kind: "step_completed",
+      jobId: "main",
+      stepId: "after-gate",
+    }],
+    [resumed + 2_000, {
+      kind: "job_completed",
+      jobId: "main",
+      status: "succeeded",
+    }],
+  ]);
+
+  assertStringIncludes(lines.join("\n"), "done after-gate in 2.0s");
+  assertStringIncludes(lines.join("\n"), "completed in 2.0s");
+  const starting = lines.find((l) => l.includes("Starting"));
+  assertStringIncludes(starting ?? "", "18:53:41 UTC");
+  assertStringIncludes(lines.join("\n"), "│ start 18:53:41 UTC");
+});
+
+Deno.test("ConsoleWorkflowRunRenderer: a nested run's job of the same name still prints its own start", async () => {
+  const clock = new FakeRenderClock();
+  const lines = await renderAt(clock, [
+    [T0, stamped(startedEvent("run-1", T0), T0)],
+    [
+      T0,
+      stamped({ kind: "job_started", jobId: "main", startedAt: iso(T0) }, T0),
+    ],
+    [
+      T0,
+      stamped({
+        kind: "step_started",
+        jobId: "main",
+        stepId: "call-child",
+        startedAt: iso(T0),
+      }, T0),
+    ],
+    [
+      T0 + 1_000,
+      stamped(startedEvent("run-2", T0 + 1_000, "run-1"), T0 + 1_000),
+    ],
+    [
+      T0 + 1_000,
+      stamped({
+        kind: "job_started",
+        jobId: "main",
+        startedAt: iso(T0 + 1_000),
+      }, T0 + 1_000),
+    ],
+    [
+      T0 + 1_000,
+      stamped({
+        kind: "step_started",
+        jobId: "main",
+        stepId: "inner",
+        startedAt: iso(T0 + 1_000),
+      }, T0 + 1_000),
+    ],
+  ]);
+
+  assertEquals(countLines(lines, "Starting"), 2);
+  assertEquals(countLines(lines, "│ start "), 2);
+});
+
+Deno.test("ConsoleWorkflowRunRenderer: a malformed startedAt or at falls back to the next source", async () => {
+  const clock = new FakeRenderClock();
+  const bad = <E extends WorkflowRunEvent>(event: E, at: string): E =>
+    Object.assign({}, event, { at });
+  const lines = await renderAt(clock, [
+    [T0, startedEvent("run-1", T0)],
+    [T0, { kind: "job_started", jobId: "main", startedAt: "not-a-date" }],
+    [
+      T0,
+      stamped({
+        kind: "step_started",
+        jobId: "main",
+        stepId: "first",
+        startedAt: "not-a-date",
+      }, T0 + 1_000),
+    ],
+    [
+      T0 + 5_000,
+      bad(
+        { kind: "step_completed", jobId: "main", stepId: "first" },
+        "garbage",
+      ),
+    ],
+  ]);
+
+  const output = lines.join("\n");
+  assertStringIncludes(output, "│ start 17:53:41 UTC");
+  assertStringIncludes(output, "done first in 4.0s · 17:53:46 UTC");
+  assert(!output.includes("NaN") && !output.includes("Invalid"), output);
+});
+
+Deno.test("ConsoleWorkflowRunRenderer: an older serve sending at without startedAt reprints a continued job's start and times it from the continuation", async () => {
+  const clock = new FakeRenderClock();
+  const continued = T0 + 9_500;
+  const lines = await renderAt(clock, [
+    [
+      T0,
+      stamped({
+        kind: "started",
+        runId: "run-1",
+        workflowName: "sleepy",
+        jobs: [{ id: "main", stepCount: 2, dependsOn: [] }],
+      }, T0),
+    ],
+    [T0, stamped({ kind: "job_started", jobId: "main" }, T0)],
+    [T0, stamped({ kind: "step_started", jobId: "main", stepId: "first" }, T0)],
+    [T0 + 12_000, stamped({ kind: "job_started", jobId: "main" }, continued)],
+    [
+      T0 + 12_000,
+      stamped(
+        { kind: "step_started", jobId: "main", stepId: "second" },
+        continued,
+      ),
+    ],
+    [
+      T0 + 12_000,
+      stamped(
+        { kind: "job_completed", jobId: "main", status: "succeeded" },
+        continued + 8_000,
+      ),
+    ],
+  ]);
+
+  assertEquals(countLines(lines, "│ start "), 2);
+  assertStringIncludes(lines.join("\n"), "completed in 8.0s");
+});
+
+Deno.test("ConsoleWorkflowRunRenderer: the heartbeat after a reattach counts the silence on serve's clock, reconnect gap included", async () => {
+  const clock = new FakeRenderClock();
+  const lines = await renderAt(clock, [
+    [T0 + 100, stamped(startedEvent("run-1", T0), T0)],
+    [
+      T0 + 100,
+      stamped({ kind: "job_started", jobId: "main", startedAt: iso(T0) }, T0),
+    ],
+    // replayed on reattach 25 s after the step started
+    [
+      T0 + 25_100,
+      stamped({
+        kind: "step_started",
+        jobId: "main",
+        stepId: "slow",
+        startedAt: iso(T0),
+      }, T0),
+    ],
+  ]);
+  const silence = await captureOutputAsync(() => {
+    clock.current = T0 + 30_100;
+    for (const tick of [...clock.ticks]) tick();
+    return Promise.resolve();
+  });
+
+  assertEquals(lines.some((l) => l.includes("Still running")), false);
+  assertEquals(silence.length, 1);
+  assertStringIncludes(silence[0], "Still running... [30s elapsed]");
+});
+
+Deno.test("ConsoleWorkflowRunRenderer: a local heartbeat starts from 0 as before", async () => {
+  const clock = new FakeRenderClock();
+  await renderAt(clock, [
+    [T0, startedEvent("run-1", T0 - 50_000)],
+    [T0, { kind: "job_started", jobId: "main", startedAt: iso(T0 - 50_000) }],
+    [T0, {
+      kind: "step_started",
+      jobId: "main",
+      stepId: "slow",
+      startedAt: iso(T0 - 50_000),
+    }],
+  ]);
+  const silence = await captureOutputAsync(() => {
+    for (const tick of [...clock.ticks]) tick();
+    return Promise.resolve();
+  });
+
+  assertStringIncludes(silence[0] ?? "", "Still running... [10s elapsed]");
+});
+
+Deno.test("ConsoleWorkflowRunRenderer: a step a continued run starts again keeps the start this stream first saw", async () => {
+  const clock = new FakeRenderClock();
+  const lines = await renderAt(clock, [
+    [T0, stamped(startedEvent("run-1", T0), T0)],
+    [
+      T0,
+      stamped(
+        {
+          kind: "step_started",
+          jobId: "main",
+          stepId: "wait",
+          startedAt: iso(T0),
+        },
+        T0,
+      ),
+    ],
+    [
+      T0 + 20_000,
+      stamped(
+        {
+          kind: "step_started",
+          jobId: "main",
+          stepId: "wait",
+          startedAt: iso(T0),
+        },
+        T0 + 15_000,
+      ),
+    ],
+    [
+      T0 + 20_000,
+      stamped(
+        { kind: "step_completed", jobId: "main", stepId: "wait" },
+        T0 + 18_000,
+      ),
+    ],
+  ]);
+
+  assertStringIncludes(lines.join("\n"), "done wait in 18.0s");
+});
+
+Deno.test("ConsoleWorkflowRunRenderer: a step resumed from a wait in a new client is timed from the resume", async () => {
+  const clock = new FakeRenderClock();
+  const resumed = T0 + 3 * 3_600_000;
+  const lines = await renderAt(clock, [
+    [resumed, startedEvent("run-1", T0)],
+    [resumed, {
+      kind: "step_started",
+      jobId: "main",
+      stepId: "wait",
+      startedAt: iso(T0),
+    }],
+    [resumed + 1_500, {
+      kind: "step_completed",
+      jobId: "main",
+      stepId: "wait",
+    }],
+  ]);
+
+  assertStringIncludes(lines.join("\n"), "done wait in 1.5s");
+});
+
+const STAMPED_MESSAGE =
+  "Tag 'modelName' from the workflow's tags is not written to the data: swamp records the behavior that wrote the data under that key. Use another key for your own value.";
+
+Deno.test("ConsoleWorkflowRunRenderer: a stamped tag warning shows as a warning line", async () => {
+  const renderer = createWorkflowRunRenderer("log", {
+    workflowName: "test-pipeline",
+  });
+  const events = simpleEvents(makeRunView("succeeded"));
+  const outputAt = events.findIndex((e) => e.kind === "method_output");
+  events.splice(outputAt + 1, 0, {
+    kind: "method_event",
+    jobId: "extract",
+    stepId: "fetch",
+    modelName: "my-api",
+    methodName: "extract",
+    event: { type: "stamped_tag_ignored", message: STAMPED_MESSAGE },
+  });
+  const lines = await captureOutputAsync(async () => {
+    await consumeStream(toStream(events), renderer.handlers());
+  });
+  const output = lines.join("\n");
+  assertStringIncludes(output, "warning");
+  assertStringIncludes(output, STAMPED_MESSAGE);
+});
+
+Deno.test("JsonWorkflowRunRenderer: a stamped tag warning goes to stderr as one record", () => {
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const originalLog = console.log;
+  const originalError = console.error;
+  console.log = (msg: string) => stdout.push(msg);
+  console.error = (msg: string) => stderr.push(msg);
+  try {
+    const renderer = createWorkflowRunRenderer("json", {
+      workflowName: "test-pipeline",
+    });
+    renderer.handlers().method_event({
+      kind: "method_event",
+      jobId: "main",
+      stepId: "deploy",
+      modelName: "deploy-shell",
+      methodName: "execute",
+      event: { type: "stamped_tag_ignored", message: STAMPED_MESSAGE },
+    });
+  } finally {
+    console.log = originalLog;
+    console.error = originalError;
+  }
+  assertEquals(stdout.length, 0);
+  assertEquals(stderr.map((line) => JSON.parse(line)), [{
+    warning: "stamped_tag_ignored",
+    modelName: "deploy-shell",
+    message: STAMPED_MESSAGE,
+  }]);
+});
+
+const UNHELD_TAGS_EVENT = {
+  kind: "definition_tags_not_applied" as const,
+  jobId: "extract",
+  stepId: "fetch",
+  definitionName: "item-1",
+  tagKeys: ["factory"],
+  message: "Behavior item-1 already exists without the requested tags",
+};
+
+Deno.test("ConsoleWorkflowRunRenderer: definition tags that were not set show as a warning line", async () => {
+  const renderer = createWorkflowRunRenderer("log", {
+    workflowName: "test-pipeline",
+  });
+  const events = simpleEvents(makeRunView("succeeded"));
+  const outputAt = events.findIndex((e) => e.kind === "method_output");
+  events.splice(outputAt + 1, 0, UNHELD_TAGS_EVENT);
+  const lines = await captureOutputAsync(async () => {
+    await consumeStream(toStream(events), renderer.handlers());
+  });
+  const line = lines.find((l) => l.includes(UNHELD_TAGS_EVENT.message)) ?? "";
+  assertStringIncludes(line, "warning");
+});
+
+Deno.test("JsonWorkflowRunRenderer: definition tags that were not set go to stderr as one record", () => {
+  const stderr: string[] = [];
+  const originalError = console.error;
+  console.error = (msg: string) => stderr.push(msg);
+  try {
+    createWorkflowRunRenderer("json", { workflowName: "test-pipeline" })
+      .handlers().definition_tags_not_applied(UNHELD_TAGS_EVENT);
+  } finally {
+    console.error = originalError;
+  }
+  const { kind: warning, ...rest } = UNHELD_TAGS_EVENT;
+  assertEquals(stderr.map((line) => JSON.parse(line)), [{ warning, ...rest }]);
+});
+
+async function capturedWithColor(
+  color: boolean,
+  fn: () => Promise<void>,
+): Promise<string> {
+  const lines: string[] = [];
+  const { log } = console;
+  const before = getColorEnabled();
+  console.log = (line: string) => lines.push(line);
+  setColorEnabled(color);
+  try {
+    await fn();
+  } finally {
+    console.log = log;
+    setColorEnabled(before);
+  }
+  return lines.join("\n");
+}
+
+const COLORED = "10%\r\x1b[31mred\x1b]0;t\x07";
+const KEPT = "\x1b[31mred\\x1b]0;t\\x07\x1b[0m";
+const STRIPPED = "red\\x1b]0;t\\x07";
+const ESCAPED = "\\x1b[31mred\\x1b]0;t\\x07";
+
+// setColorEnabled cannot turn colour on under NO_COLOR
+const COLORABLE = Deno.noColor ? STRIPPED : KEPT;
+
+// local, model type and method, quiet, colour, what shows
+const COLOR_CASES: [boolean, string, boolean, boolean, string][] = [
+  [true, "command/shell execute", false, true, COLORABLE],
+  [true, "command/shell execute", true, true, COLORABLE],
+  [true, "command/shell execute", false, false, STRIPPED],
+  [false, "command/shell execute", false, true, ESCAPED],
+  [true, "command/shell addedByExtension", false, true, ESCAPED],
+  [true, "@evil/ext execute", false, true, ESCAPED],
+  [true, "swamp/group execute", false, true, ESCAPED],
+];
+
+Deno.test("ConsoleWorkflowRunRenderer: only a local shell step's output keeps its colour, and every redraw collapses", async () => {
+  for (const [localOutput, ran, quiet, color, shown] of COLOR_CASES) {
+    const [modelType, methodName] = ran.split(" ");
+    const events = simpleEvents(makeRunView("failed")).flatMap((
+      e,
+    ): WorkflowRunEvent[] => {
+      switch (e.kind) {
+        case "model_resolved":
+          return [{ ...e, modelType, methodName }];
+        case "method_output":
+          return [{ ...e, line: COLORED }];
+        case "step_completed":
+          return [{
+            kind: "step_failed",
+            jobId: "extract",
+            stepId: "fetch",
+            error: "x",
+            allowedFailure: false,
+          }];
+        default:
+          return [e];
+      }
+    });
+    const out = await capturedWithColor(color, async () => {
+      await consumeStream(
+        toStream(events),
+        createWorkflowRunRenderer("log", {
+          workflowName: "w",
+          quiet,
+          localOutput,
+        }).handlers(),
+      );
+    });
+    assertStringIncludes(out, shown, `${localOutput} ${ran} ${quiet}`);
+    assertEquals(out.includes("10%"), false);
+  }
+});
+
+Deno.test("ConsoleWorkflowRunRenderer: a scoped wait's by-key command names the scope, and a refused key says which scope is held", async () => {
+  const lines = await renderLog([
+    RELEASE_STARTED,
+    { kind: "job_started", jobId: "release" },
+    {
+      kind: "suspended",
+      run: releaseRunView("succeeded"),
+      jobId: "release",
+      stepId: "review",
+      prompt: "",
+      wait: {
+        id: WAIT_ID,
+        deadline: WAIT_DEADLINE,
+        key: "approved",
+        scope: "CHG 1",
+      },
+    },
+  ], KEY_TARGET);
+  assertStringIncludes(
+    lines.find((line) => line.includes("--key")) ?? "",
+    `Or by key:  swamp workflow signal --workflow release --key approved '--scope=CHG 1' --payload '<json>'${KEY_TARGET}`,
+  );
+  const held = await renderLog([
+    RELEASE_STARTED,
+    { kind: "job_started", jobId: "release" },
+    keyHeldFailure({ ...HOLDER, scope: "CHG 1" } as typeof HOLDER),
+  ]);
+  assert(
+    held.some((line) =>
+      line.includes("key kitchen-verdict for scope CHG 1 is held by step")
+    ),
+    held.join("\n"),
+  );
+});
+
+Deno.test("JsonWorkflowRunRenderer: a scoped wait carries its scope in signalRequired", async () => {
+  const renderer = createWorkflowRunRenderer("json", {
+    workflowName: "release",
+  });
+  const lines = await captureOutputAsync(async () => {
+    await consumeStream(
+      toStream([RELEASE_STARTED, {
+        kind: "suspended",
+        run: releaseRunView("succeeded"),
+        jobId: "release",
+        stepId: "review",
+        prompt: "",
+        wait: {
+          id: WAIT_ID,
+          deadline: WAIT_DEADLINE,
+          key: "approved",
+          scope: "CHG-1",
+        },
+      }]),
+      renderer.handlers(),
+    );
+  });
+  assertEquals(
+    JSON.parse(lines.join("\n")).signalRequired.scope,
+    "CHG-1",
+  );
 });

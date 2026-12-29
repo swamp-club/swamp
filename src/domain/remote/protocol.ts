@@ -37,27 +37,16 @@ import {
  */
 export const REMOTE_PROTOCOL_VERSION = 7;
 
-/**
- * this version's dispatch frame still carries plaintext arguments, secretValues
- * and bag values; serve enrolls it only for the deprecation window
- */
-export const LEGACY_PLAINTEXT_PROTOCOL_VERSION = 5;
-
 /** 6 still sends queryData and readOutput lists over the control socket */
 export const CONTROL_SOCKET_READS_PROTOCOL_VERSION = 6;
 
 export const SUPPORTED_REMOTE_PROTOCOL_VERSIONS: readonly number[] = [
-  LEGACY_PLAINTEXT_PROTOCOL_VERSION,
   CONTROL_SOCKET_READS_PROTOCOL_VERSION,
   REMOTE_PROTOCOL_VERSION,
 ];
 
 export function isSupportedRemoteProtocolVersion(version: number): boolean {
   return SUPPORTED_REMOTE_PROTOCOL_VERSIONS.includes(version);
-}
-
-export function shipsReferencesOnly(version: number): boolean {
-  return version > LEGACY_PLAINTEXT_PROTOCOL_VERSION;
 }
 
 export interface RpcStreamEvent {
@@ -169,6 +158,7 @@ export const PERMANENT_ENROLLMENT_ERROR_CODES: ReadonlySet<string> = new Set([
   "token_mismatch",
   "token_not_found",
   "enrollment_allowance_exhausted",
+  "label_conflict",
 ]);
 
 /**
@@ -183,6 +173,8 @@ export const RemoteMethod = {
   enroll: "worker.enroll",
   sessionRefresh: "worker.session.refresh",
   drain: "worker.drain",
+  /** answered at once: how a worker notices a connection that died without closing */
+  ping: "worker.ping",
 
   getData: "capability.getData",
   queryData: "capability.queryData",
@@ -193,11 +185,23 @@ export const RemoteMethod = {
   readDefinition: "capability.readDefinition",
   readOutput: "capability.readOutput",
   resolveModel: "capability.resolveModel",
+  runModel: "capability.runModel",
+
+  /** answered once serve holds the event, however long that takes */
+  emitEvent: "worker.source.emit",
 } as const;
 
 export const WorkerMethod = {
   dispatch: "worker.dispatch",
   rotateToken: "worker.token.rotate",
+  /** picks a dispatch held across a dropped socket up on the new one */
+  resumeDispatch: "worker.dispatch.resume",
+  /** serve is done with a dispatch: the worker forgets its result, and stops it if it still runs */
+  settleDispatch: "worker.dispatch.settled",
+  /** runs an event source, and is answered when it ends; a cancel stops it */
+  runSource: "worker.source.run",
+  /** answered once no process of that source runs in this worker process */
+  sourceSettled: "worker.source.settled",
 } as const;
 
 /**
@@ -206,7 +210,135 @@ export const WorkerMethod = {
  */
 export const WorkerCapability = {
   tokenRotate: "token.rotate",
+  /** not a verb: the worker waits out an ENROLL_BUSY refusal instead of counting it as a failure */
+  enrollBusy: "enroll.busy",
+  /** a dispatch outlives its socket: the worker answers resumeDispatch and settleDispatch */
+  dispatchResume: "dispatch.resume",
+  /** the worker answers runSource and sourceSettled */
+  eventSource: "event.source",
 } as const;
+
+/** the worker is stopping, so the work belongs on another one */
+export const WORKER_DRAINING = "worker_draining";
+
+/** the worker holds no such dispatch, so its attempt is lost */
+export const DISPATCH_UNKNOWN = "dispatch_unknown";
+
+export const ResumeDispatchParamsSchema = z.object({
+  dispatchId: z.string().min(1).max(256),
+  /** the last event sequence serve received; 0 for none */
+  afterSeq: z.number().int().nonnegative(),
+});
+
+export const SettleDispatchParamsSchema = z.object({
+  dispatchId: z.string().min(1).max(256),
+});
+
+/** answers one run's own credential with the source's config, never cached */
+export const SOURCE_CONFIG_PATH = "/data/source-config";
+
+const MAX_SOURCE_RUN_ID_LENGTH = 256;
+export const MAX_SOURCE_ERROR_LENGTH = 2_000;
+/** serve shows less of an id than this, and an id it accepts is no longer */
+export const MAX_REFUSED_EVENT_ID_LENGTH = 1_024;
+
+export const RunSourceParamsSchema = z.object({
+  runId: z.string().min(1).max(MAX_SOURCE_RUN_ID_LENGTH),
+  /** serve.yaml's name for it: the worker keeps two runs of one name apart */
+  source: z.string().min(1).max(1_024),
+  type: z.string().min(1).max(1_024),
+  // it names a directory in the worker's cache
+  bundleFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+  /** opens this run's bundle and config on the data plane, and nothing else */
+  credential: z.string().min(1).max(1_024),
+});
+
+export type RunSourceParams = z.infer<typeof RunSourceParamsSchema>;
+
+export const SourceSettledParamsSchema = RunSourceParamsSchema.pick({
+  source: true,
+});
+
+export type SourceSettledParams = z.infer<typeof SourceSettledParamsSchema>;
+
+export const RunSourceResultSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("returned") }),
+  z.object({
+    status: z.literal("failed"),
+    error: z.string().max(MAX_SOURCE_ERROR_LENGTH),
+  }),
+]);
+
+export type RunSourceResult = z.infer<typeof RunSourceResultSchema>;
+
+/** an event the source's process may not send: it is broken, or too large */
+export const RefusedEventParamsSchema = z.object({
+  id: z.string().max(MAX_REFUSED_EVENT_ID_LENGTH),
+  problem: z.string().min(1).max(MAX_SOURCE_ERROR_LENGTH),
+});
+
+export type RefusedEventParams = z.infer<typeof RefusedEventParamsSchema>;
+
+/** the event is checked by serve's emitter, as one from a source in serve is */
+export const EmitEventParamsSchema = z.object({
+  runId: z.string().min(1).max(MAX_SOURCE_RUN_ID_LENGTH),
+  emitted: z.union([
+    z.object({ refused: RefusedEventParamsSchema }).strict(),
+    // an unknown value may be left out, which would be neither of the two
+    z.object({ event: z.unknown() }).strict().refine((e) => "event" in e),
+  ]),
+});
+
+export type EmitEventParams = z.infer<typeof EmitEventParamsSchema>;
+
+/** serve gave this worker no such run on this connection, or it has ended */
+export const SOURCE_RUN_UNKNOWN = "source_run_unknown";
+
+export const SourceConfigResponseSchema = z.object({
+  config: z.record(z.string(), z.unknown()),
+  /** what its references were read as, for the process to redact */
+  secrets: z.array(z.string()),
+});
+
+export type SourceConfigResponse = z.infer<typeof SourceConfigResponseSchema>;
+
+/** retryable: details match EnrollBusyDetailsSchema; sent only to a worker that declares enroll.busy */
+export const ENROLL_BUSY = "enroll_busy";
+
+export const EnrollBusyDetailsSchema = z.object({
+  retryAfterMs: z.number().positive(),
+});
+
+/** what a serve's data plane offers beyond its protocol version */
+export const DataPlaneCapability = {
+  /** openWriter stamps a log's content reference and acknowledges it */
+  contentRef: "data.contentRef",
+  /** serve answers capability.runModel for a dispatched step */
+  runModel: "run.model",
+  /** a numbered write takes effect once, and an upload reports its progress */
+  writeOnce: "data.writeOnce",
+} as const;
+
+/** a write's number within its dispatch, counted from 1 */
+export const WRITE_SEQ_HEADER = "x-swamp-write-seq";
+
+/** the lowest write number the worker still has no reply to */
+export const WRITE_OPEN_FROM_HEADER = "x-swamp-write-open-from";
+
+export interface DataPlaneUploadState {
+  /**
+   * receiving: serve is waiting for more of the body; unknown: no body has
+   * reached it
+   */
+  state: "receiving" | "saving" | "saved" | "failed" | "unknown";
+  receivedBytes: number;
+  /** the saved file, as the upload itself would have answered */
+  handle?: unknown;
+  error?: string;
+}
+
+/** openWriter's acknowledgement that it stamped the requested reference */
+export const CONTENT_REF_STAMPED = "stamped";
 
 export const RotateTokenParamsSchema = z.object({
   // written verbatim into the operator's token file
@@ -266,6 +398,17 @@ export interface EnrollResult {
    * without it the worker keeps its data plane at the root
    */
   forwardedPrefix?: string;
+  /**
+   * DataPlaneCapability values; absent from an orchestrator that predates
+   * them, so a worker offers none of them
+   */
+  capabilities?: string[];
+  /**
+   * the dispatches serve still waits for, which the worker keeps running; sent
+   * only to a worker that declares dispatch.resume, and absent from a serve
+   * that cannot resume one, so the worker then holds nothing
+   */
+  resumableDispatchIds?: string[];
 }
 
 export interface SessionRefreshResult {
@@ -278,7 +421,10 @@ export interface SessionRefreshResult {
  * bundle by fingerprint over the data plane
  */
 export const DispatchExecutionSchema = z.object({
-  protocolVersion: z.number().int(),
+  protocolVersion: z.number().int().refine(
+    isSupportedRemoteProtocolVersion,
+    "Unsupported worker protocol version",
+  ),
   modelType: z.string(),
   modelId: z.string(),
   methodName: z.string(),
@@ -293,6 +439,8 @@ export const DispatchExecutionSchema = z.object({
   resourceSpecs: z.record(z.string(), z.unknown()).optional(),
   fileSpecs: z.record(z.string(), z.unknown()).optional(),
   traceHeaders: z.record(z.string(), z.string()).optional(),
+  // a worker that predates it drops it, as this schema strips unknown keys
+  lifecycleState: z.string().optional(),
 });
 
 export type DispatchExecution = z.infer<typeof DispatchExecutionSchema>;
@@ -305,7 +453,7 @@ export const MAX_DISPATCH_SECRET_KEY_LENGTH = 1024;
 const MAX_DISPATCH_REFERENCE_LOCATION_LENGTH = 4096;
 
 /**
- * a version 6 bag entry: the reference behind a sentinel, with no value; the
+ * a dispatch bag entry: the reference behind a sentinel, with no value; the
  * runner loads it through DISPATCH_SECRETS_PATH; location names where it was
  * written or read, for a load's errors
  */
@@ -332,87 +480,85 @@ export type DispatchReferenceEntry = z.infer<
  */
 export const ARGUMENTS_VALIDATED_EVENT = "arguments_validated";
 
-export const DispatchParamsSchema = z.object({
-  dispatchId: z.string().min(1),
-  leaseId: z.string().min(1),
-  execution: DispatchExecutionSchema,
-  /**
-   * content fingerprint of the model bundle to fetch on cache miss, or a
-   * builtin:<type> sentinel; built-ins ship in the binary (version lockstep
-   * checked at enrollment), so no bundle travels
-   */
-  bundleFingerprint: z.string().min(1),
-  reportBundleFingerprints: z.array(z.string()).default([]),
-  environmentSnapshot: z.record(z.string(), z.string()),
-  /**
-   * omitted in single-listener deployments; the worker derives it from its
-   * connect URL (ws to http, wss to https)
-   */
-  dataPlaneUrl: z.string().optional(),
-  step: z.object({
-    workflowName: z.string().optional(),
-    jobName: z.string().optional(),
-    stepName: z.string().optional(),
-  }).optional(),
-  /**
-   * verification probe marker; travels in DispatchParams because the
-   * environment snapshot denylists SWAMP_* vars
-   */
-  probeMarker: z.string().optional(),
-  /**
-   * resolved vault secret values the worker registers with its SecretRedactor
-   * before the method body runs; carried by a version 5 dispatch only
-   */
-  secretValues: z.array(z.string()).optional(),
-  /**
-   * method args before sentinel resolution, sent with secretBag so a worker
-   * delivers secrets as a local run does (shell env, never command line);
-   * absent for version 6 and when no secrets
-   */
-  unresolvedMethodArgs: z.record(z.string(), z.unknown()).optional(),
-  secretBag: z.array(z.object({
-    sentinel: z.string().regex(SENTINEL_EXACT),
-    value: z.string(),
-    dataOrigin: z.boolean(),
-    // The value is JSON text a whole-value delivery parses; an older
-    // worker drops it and delivers the text.
-    jsonValue: z.literal(true).optional(),
-  })).optional(),
-  /**
-   * a version 6 bag: one reference-only entry per sentinel the arguments hold
-   * in place; replaces secretValues, secretBag and unresolvedMethodArgs, which
-   * a version 6 dispatch never carries
-   */
-  referenceBag: z.array(DispatchReferenceEntrySchema).optional(),
-  /**
-   * per-model locks held for this step (pid, hostname, lock nonces) handed to
-   * the runner so a swamp the step starts skips them; absent when none, ignored
-   * by older workers
-   */
-  lockHolder: z.object({
-    pid: z.number().int().positive().safe(),
-    hostname: z.string().min(1).max(MAX_LOCK_HOLDER_HOSTNAME_LENGTH),
-    lockIds: z.array(
-      z.string().max(MAX_LOCK_NONCE_LENGTH).regex(LOCK_NONCE_PATTERN),
-    ).max(MAX_REMOTE_LOCK_IDS),
-  }).optional(),
+export const DispatchExtensionBundleSchema = z.object({
+  fingerprint: z.string().min(1),
+  methods: z.array(z.string().min(1)),
+  resources: z.array(z.string().min(1)),
 });
+
+export type DispatchExtensionBundle = z.infer<
+  typeof DispatchExtensionBundleSchema
+>;
+
+export const DispatchParamsSchema = z.preprocess(
+  (raw, ctx) => {
+    const fields = plaintextFieldsOf(raw);
+    if (fields.length) {
+      ctx.addIssue({
+        code: "custom",
+        message: `Dispatch carries forbidden plaintext fields: ${
+          fields.join(", ")
+        }`,
+      });
+      return z.NEVER;
+    }
+    return raw;
+  },
+  z.object({
+    dispatchId: z.string().min(1),
+    leaseId: z.string().min(1),
+    execution: DispatchExecutionSchema,
+    /**
+     * content fingerprint of the model bundle to fetch on cache miss, or a
+     * builtin:<type> sentinel; built-ins ship in the binary (version lockstep
+     * checked at enrollment), so no bundle travels
+     */
+    bundleFingerprint: z.string().min(1),
+    reportBundleFingerprints: z.array(z.string()).default([]),
+    /**
+     * add-on bundles for the type with the members serve resolved each one to
+     * win; the worker applies exactly these names and never re-resolves
+     */
+    extensionBundles: z.array(DispatchExtensionBundleSchema).default([]),
+    environmentSnapshot: z.record(z.string(), z.string()),
+    /**
+     * omitted in single-listener deployments; the worker derives it from its
+     * connect URL (ws to http, wss to https)
+     */
+    dataPlaneUrl: z.string().optional(),
+    step: z.object({
+      workflowName: z.string().optional(),
+      jobName: z.string().optional(),
+      stepName: z.string().optional(),
+    }).optional(),
+    /**
+     * verification probe marker; travels in DispatchParams because the
+     * environment snapshot denylists SWAMP_* vars
+     */
+    probeMarker: z.string().optional(),
+    referenceBag: z.array(DispatchReferenceEntrySchema).optional(),
+    /**
+     * per-model locks held for this step (pid, hostname, lock nonces) handed to
+     * the runner so a swamp the step starts skips them; absent when none, ignored
+     * by older workers
+     */
+    lockHolder: z.object({
+      pid: z.number().int().positive().safe(),
+      hostname: z.string().min(1).max(MAX_LOCK_HOLDER_HOSTNAME_LENGTH),
+      lockIds: z.array(
+        z.string().max(MAX_LOCK_NONCE_LENGTH).regex(LOCK_NONCE_PATTERN),
+      ).max(MAX_REMOTE_LOCK_IDS),
+    }).optional(),
+  }),
+);
 
 export type DispatchParams = z.infer<typeof DispatchParamsSchema>;
 
-/**
- * The plaintext-bearing fields a dispatch carries, by name. A dispatch whose
- * `execution.protocolVersion` ships references only must carry none of
- * them, and a runner refuses one that does before it reads any.
- */
-export function plaintextFieldsOf(params: DispatchParams): string[] {
-  const fields: string[] = [];
-  if (params.secretValues !== undefined) fields.push("secretValues");
-  if (params.secretBag !== undefined) fields.push("secretBag");
-  if (params.unresolvedMethodArgs !== undefined) {
-    fields.push("unresolvedMethodArgs");
-  }
-  return fields;
+export function plaintextFieldsOf(params: unknown): string[] {
+  if (typeof params !== "object" || params === null) return [];
+  return ["secretValues", "secretBag", "unresolvedMethodArgs"].filter((field) =>
+    Object.hasOwn(params, field)
+  );
 }
 
 export const DispatchOutputSchema = z.object({
@@ -534,11 +680,7 @@ export const ResolveSecretParamsSchema = z.object({
   vaultName: z.string(),
   secretKey: z.string(),
   annotation: z.boolean().optional(),
-  /**
-   * claim that a tagged sensitive field of the dispatch's own resource name at
-   * version holds the secret; serve verifies it against the stored record, and
-   * a verified claim admits the read in place of the allowlist
-   */
+  // Retain the field so a misplaced resource claim is refused instead of stripped.
   resource: z.object({
     name: z.string().min(1),
     version: z.number().int().positive(),
@@ -583,7 +725,7 @@ export const DispatchSecretLoadReferenceSchema = z.object({
   key: z.string().min(1).max(MAX_DISPATCH_SECRET_KEY_LENGTH),
   /**
    * claim that a sensitive field of the dispatch's own resource name at version
-   * holds the reference, as on resolveSecret
+   * holds the reference
    */
   resource: z.object({
     name: z.string().min(1).max(MAX_DISPATCH_SECRET_RESOURCE_NAME_LENGTH),
@@ -671,6 +813,27 @@ export const PutSecretParamsSchema = z.object({
 });
 
 export type PutSecretParams = z.infer<typeof PutSecretParamsSchema>;
+
+const RunModelArgumentsSchema = boundedRecord(z.string(), z.unknown())
+  .optional();
+
+// by type first: a request naming both forms runs by type, as a local call does
+export const RunModelParamsSchema = z.union([
+  z.object({
+    modelType: z.string().min(1),
+    name: z.string().min(1),
+    method: z.string().min(1),
+    arguments: RunModelArgumentsSchema,
+    definitionTags: boundedRecord(z.string(), z.string()).optional(),
+  }),
+  z.object({
+    definition: z.string().min(1),
+    method: z.string().min(1),
+    arguments: RunModelArgumentsSchema,
+  }),
+]);
+
+export type RunModelParams = z.infer<typeof RunModelParamsSchema>;
 
 export const ReadDefinitionParamsSchema = z.object({
   definitionType: z.string(),

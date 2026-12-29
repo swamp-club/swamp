@@ -21,6 +21,7 @@ import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { DefaultDataLifecycleService } from "./data_lifecycle_service.ts";
 import { Data } from "./data.ts";
+import { cutoffAfter, datedInOrder } from "./dated_data_test_helpers.ts";
 import { ModelType } from "../models/model_type.ts";
 import type { UnifiedDataRepository } from "./repositories.ts";
 import { InMemoryUnifiedDataRepository } from "../../infrastructure/persistence/in_memory_data_repository.ts";
@@ -34,14 +35,14 @@ const EXEMPT_TYPE = ModelType.create("swamp/grant");
 const CONTENT = new TextEncoder().encode('{"k":"v"}');
 
 function makeData(name: string): Data {
-  return Data.create({
+  return datedInOrder(Data.create({
     name,
     contentType: "application/json",
     lifetime: "infinite",
     garbageCollection: 100,
     tags: { type: "resource", specName: name, modelName: "m" },
     ownerDefinition: { ownerType: "model-method", ownerRef: "ref" },
-  });
+  }));
 }
 
 async function save(
@@ -52,19 +53,6 @@ async function save(
 ): Promise<Data> {
   const { version } = await repo.save(type, modelId, makeData(name), CONTENT);
   return (await repo.findByName(type, modelId, name, version))!;
-}
-
-/**
- * A cutoff after every version written so far and at or before every
- * version written after it. Waits (well under a millisecond) for the clock
- * to pass the newest version, rather than sleeping.
- */
-function cutoffAfter(newest: Data): Date {
-  const cutoff = newest.createdAt.getTime() + 1;
-  while (Date.now() < cutoff) {
-    // poll the clock until it reaches the cutoff
-  }
-  return new Date(cutoff);
 }
 
 function inMemory(): InMemoryUnifiedDataRepository {

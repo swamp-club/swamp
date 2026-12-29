@@ -24,6 +24,7 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { dirname, fromFileUrl, join } from "@std/path";
 import { parse } from "@std/yaml";
+import { CelEvaluator } from "../src/infrastructure/cel/cel_evaluator.ts";
 
 const ROOT = dirname(dirname(fromFileUrl(import.meta.url)));
 const CI_WORKFLOW = join(ROOT, ".github", "workflows", "ci.yml");
@@ -211,4 +212,125 @@ Deno.test("ci review gates: a change to a local action gets the CI security revi
     ".github/actions/",
     "The CI security prompt must tell the reviewer to read local actions.",
   );
+});
+
+const REVIEWS_WORKFLOW = join(
+  ROOT,
+  "verification",
+  "workflow-verify-reviews.yaml",
+);
+
+// three hand-kept copies of one path set, in CEL, path globs and a jq regex
+async function adversarialGates(): Promise<{
+  guardFilter: string;
+  guardPrefixes: string[];
+  corePrefixes: string[];
+  rereviewPattern: RegExp;
+}> {
+  const reviews = parse(await Deno.readTextFile(REVIEWS_WORKFLOW)) as {
+    jobs: { name: string; steps?: { name?: string; guard?: string }[] }[];
+  };
+  const guard = reviews.jobs.find((j) => j.name === "reviews")?.steps?.find(
+    (s) => s.name === "adversarial-review",
+  )?.guard;
+  const filter = guard?.match(/\.filter\(f, (.+)\)\.size\(\) == 0 \}\}$/)?.[1];
+  if (!filter) {
+    throw new Error(
+      "No files.filter(f, ...) guard on the adversarial-review step of " +
+        "verify-reviews; these rules would pass vacuously.",
+    );
+  }
+  const guardPrefixes = [...filter.matchAll(/f\.startsWith\('([^']+)'\)/g)]
+    .map((m) => m[1]);
+
+  const ci = parse(await Deno.readTextFile(CI_WORKFLOW)) as {
+    jobs: Record<string, { steps?: Step[] }>;
+  };
+  const filters = ci.jobs["changes"]?.steps?.find((s) => s.with?.filters)
+    ?.with?.filters;
+  const core = filters
+    ? (parse(filters) as Record<string, string[]>).core
+    : undefined;
+  if (!core?.length) {
+    throw new Error("No core paths filter in the changes job of ci.yml.");
+  }
+  const corePrefixes = core.map((glob) => {
+    if (!glob.endsWith("/**")) {
+      throw new Error(`Core filter entry ${glob} is not a directory glob.`);
+    }
+    return glob.slice(0, -"**".length);
+  });
+
+  const skip = ci.jobs["claude-adversarial-review"]?.steps?.find((s) =>
+    s.name === "Check if review needed"
+  )?.run;
+  const literal = skip?.match(
+    /\.filename \| select\(test\(("(?:[^"\\]|\\.)*")\)\)/,
+  )?.[1];
+  if (!literal) {
+    throw new Error(
+      "No changed-file regex in the adversarial review's skip check in " +
+        "ci.yml; these rules would pass vacuously.",
+    );
+  }
+  return {
+    guardFilter: filter,
+    guardPrefixes,
+    corePrefixes,
+    rereviewPattern: new RegExp(JSON.parse(literal) as string),
+  };
+}
+
+Deno.test("ci review gates: verify-reviews and CI gate the adversarial review on the same paths", async () => {
+  const gates = await adversarialGates();
+  const expected = [...gates.guardPrefixes].sort();
+  assertEquals(
+    [...gates.corePrefixes].sort(),
+    expected,
+    "The ci.yml core paths filter and the verify-reviews adversarial guard " +
+      "must list the same directories.",
+  );
+  for (
+    const required of ["packages/client/", "packages/extension-scoring/"]
+  ) {
+    assert(
+      expected.includes(required),
+      `The adversarial review must cover ${required}.`,
+    );
+  }
+
+  const evaluator = new CelEvaluator();
+  const guardRuns = (files: string[]) =>
+    evaluator.evaluate(`files.filter(f, ${gates.guardFilter}).size() > 0`, {
+      files,
+    }) === true;
+
+  for (const prefix of expected) {
+    const file = `${prefix}x.ts`;
+    assert(guardRuns([file]), `verify-reviews must review ${file}.`);
+    assert(
+      gates.rereviewPattern.test(file),
+      `The CI skip check must count ${file} as a change to re-review.`,
+    );
+    const sibling = `${prefix.slice(0, -1)}-other/x.ts`;
+    assert(!guardRuns([sibling]), `verify-reviews must not review ${sibling}.`);
+    assert(
+      !gates.rereviewPattern.test(sibling),
+      `The CI skip check must not count ${sibling}.`,
+    );
+  }
+  for (
+    const file of [
+      "docs/x.md",
+      "packages/dashboard/x.ts",
+      "src/presentation/x.ts",
+      "x/packages/client/x.ts",
+    ]
+  ) {
+    assert(!guardRuns([file]), `verify-reviews must skip ${file}.`);
+    assert(
+      !gates.rereviewPattern.test(file),
+      `The CI skip check must not count ${file}.`,
+    );
+  }
 });

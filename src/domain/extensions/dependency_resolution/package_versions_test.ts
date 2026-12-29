@@ -38,9 +38,51 @@ Deno.test("packageVersionsFromDenoInfo: reads npm and jsr redirects, subpaths an
   });
   assertEquals(versions, {
     "npm:ms@^2/package.json": { specifier: "npm:ms@2.1.3" },
+    "npm:ms@^2": { specifier: "npm:ms@2.1.3" },
     "jsr:@std/assert@^1/assert": { specifier: "jsr:@std/assert@1.0.19" },
+    "jsr:@std/assert@^1": { specifier: "jsr:@std/assert@1.0.19" },
     "jsr:@vec/lib@^1": { specifier: "jsr:@vec/lib@1.0.0" },
     "npm:@types/ms@^2": { specifier: "npm:@types/ms@2.1.0" },
+  });
+});
+
+Deno.test("packageVersionsFromDenoInfo: a redirect or dependency Deno percent-encoded or wrote with npm:/ or jsr:/ is keyed as push rewrites it", () => {
+  const versions = packageVersionsFromDenoInfo({
+    redirects: {
+      "npm:/ms@%5E2/index.js": "npm:/ms@2.1.3/index.js",
+      "jsr:/@std/path@%5E1/posix":
+        "https://jsr.io/@std/path/1.1.6/posix/mod.ts",
+    },
+    modules: [{
+      specifier: "file:///m.ts",
+      dependencies: [{
+        specifier: "is-number",
+        code: { specifier: "npm:is-number@%5E7" },
+        npmPackage: "is-number@7.0.0",
+      }],
+    }],
+  });
+  assertEquals(versions, {
+    "npm:ms@^2/index.js": { specifier: "npm:ms@2.1.3" },
+    "npm:ms@^2": { specifier: "npm:ms@2.1.3" },
+    "jsr:@std/path@^1/posix": { specifier: "jsr:@std/path@1.1.6" },
+    "jsr:@std/path@^1": { specifier: "jsr:@std/path@1.1.6" },
+    "npm:is-number@^7": { specifier: "npm:is-number@7.0.0" },
+  });
+});
+
+Deno.test("packageVersionsFromDenoInfo: a subpath answers for its package root unless the root has its own answer", () => {
+  const versions = packageVersionsFromDenoInfo({
+    redirects: {
+      "npm:/ms@%5E2/index.js": "npm:/ms@2.1.3/index.js",
+      "npm:@types/ms@^2": "npm:/@types/ms@2.1.0",
+      "npm:/@types/ms@%5E2/index.d.ts": "npm:/@types/ms@2.0.0/index.d.ts",
+    },
+    modules: [],
+  });
+  assertEquals(versions["npm:ms@^2"], { specifier: "npm:ms@2.1.3" });
+  assertEquals(versions["npm:@types/ms@^2"], {
+    specifier: "npm:@types/ms@2.1.0",
   });
 });
 

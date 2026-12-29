@@ -30,6 +30,14 @@ import { Definition } from "../src/domain/definitions/definition.ts";
 import { DatastoreOwner } from "../src/domain/datastore_v3/datastore_owner.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { runInRootUnitOfWork } from "../src/infrastructure/persistence/repo_unit_of_work.ts";
+import { runRepoRetention } from "../src/libswamp/retention/run.ts";
+import { serveRetentionBatch } from "../src/serve/retention_batch.ts";
+import {
+  resolveDatastoreForRepo,
+  v3LocationOf,
+} from "../src/cli/repo_context.ts";
+import { RetentionPolicy } from "../src/domain/retention/retention_policy.ts";
+import { v3DatastoreFor } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import { withServer } from "./serve_datastore_api_harness.ts";
 import type { ConnectionContext } from "../src/serve/handlers/shared.ts";
@@ -91,6 +99,7 @@ export type ServeWorkerRequest =
     readonly dataId: string;
     readonly count: number;
   }
+  | { readonly kind: "retain" }
   | {
     readonly kind: "run-workflow";
     readonly workflowName: string;
@@ -134,6 +143,12 @@ export type ServeWorkerMessage =
     readonly kind: "wrote";
     readonly versions: readonly number[];
     readonly errors: readonly string[];
+  }
+  | {
+    readonly kind: "retained";
+    readonly removed: number;
+    /** commits serve's read model replayed after the pass: what the next commit's reply pays */
+    readonly backlog: number;
   }
   | {
     readonly kind: "ran-workflow";
@@ -209,6 +224,7 @@ export function startUpstreamServeHost(
       request: Extract<ServeWorkerRequest, { kind: "write" }>,
     ) => Promise<void>)
     | undefined;
+  let retain: (() => Promise<void>) | undefined;
 
   // the same spec is the same grant record in every snapshot, as a reload keeps record ids
   function grantId(spec: GrantSpec): string {
@@ -364,6 +380,47 @@ export function startUpstreamServeHost(
             {
               kind: "compacted",
               point: report.point,
+            } satisfies ServeWorkerMessage,
+          );
+        };
+        // serve's versionLimits pass, each batch in a root unit as serve runs it
+        retain = async () => {
+          const { ctx } = server;
+          const handle = v3DatastoreFor(
+            ctx.repoDir,
+            await v3LocationOf(await resolveDatastoreForRepo(ctx.repoDir)),
+          );
+          const result = await runRepoRetention({
+            repoDir: ctx.repoDir,
+            markDirty: ctx.repoContext.markDirty,
+            dataRepos: {
+              catalogStore: ctx.repoContext.catalogStore,
+              unifiedDataRepo: ctx.repoContext.unifiedDataRepo,
+              workflowRunRepo: ctx.repoContext.workflowRunRepo,
+            },
+            declaredLimitScan: {},
+            runBatch: serveRetentionBatch({
+              gated: (fn) => fn(),
+              unit: (fn) =>
+                runInRootUnitOfWork(ctx.repoContext, { flush: undefined }, fn),
+              v3: () => handle,
+            }),
+          }, {
+            policy: RetentionPolicy.fromConfig(undefined),
+            kinds: ["versionLimits"],
+          });
+          const removed = result.kinds.reduce(
+            (sum, kind) => sum + kind.deleted,
+            0,
+          );
+          const caught = await handle.readModel.catchUp(
+            AbortSignal.timeout(120_000),
+          );
+          post(
+            {
+              kind: "retained",
+              removed,
+              backlog: caught.applied,
             } satisfies ServeWorkerMessage,
           );
         };
@@ -535,6 +592,9 @@ export function startUpstreamServeHost(
         () => post({ kind: "stopped" } satisfies ServeWorkerMessage),
         fail,
       );
+    } else if (request.kind === "retain") {
+      (retain ?? (() => Promise.reject(new Error("serve is not started"))))()
+        .catch(fail);
     } else if (request.kind === "write") {
       (write ?? (() => Promise.reject(new Error("serve is not started"))))(
         request,

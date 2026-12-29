@@ -171,6 +171,9 @@ let loader: PolicySnapshotLoader | undefined;
 let ctx: ConnectionContext | undefined;
 let wiring: FollowerPolicyWiring | undefined;
 let upkeep: V3ReplicationUpkeep | undefined;
+// A probe publishes a head whenever the mark moved: between a held commit's
+// append and the stall it would replicate that commit and settle it at 200.
+const UPKEEP = { probeIntervalMs: 3_600_000 };
 let locks: DatastoreLockLeases | undefined;
 let http: Deno.HttpServer | undefined;
 let leadership: ServeLeadership | undefined;
@@ -270,7 +273,9 @@ async function open(ttlMs: number | undefined): Promise<Opened> {
   );
   location = here;
   const repoDir = opened.repoDir;
-  if (role === "writer") upkeep = startV3ReplicationUpkeep(repoDir, here);
+  if (role === "writer") {
+    upkeep = startV3ReplicationUpkeep(repoDir, here, UPKEEP);
+  }
   loader = new PolicySnapshotLoader(
     opened.repoContext.unifiedDataRepo,
     opened.repoContext.eventBus,
@@ -333,7 +338,7 @@ async function open(ttlMs: number | undefined): Promise<Opened> {
       await node.commitFeed?.datastore.catchUp();
       effects.poke();
       await effects.settled();
-      upkeep ??= startV3ReplicationUpkeep(repoDir, here);
+      upkeep ??= startV3ReplicationUpkeep(repoDir, here, UPKEEP);
     },
     // serve shuts down here; kept answering to show what the shutdown window serves
     onLostLead: () => {

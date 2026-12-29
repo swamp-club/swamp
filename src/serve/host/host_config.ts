@@ -21,6 +21,7 @@ import { isAbsolute, relative, resolve, SEPARATOR } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
 import { z } from "zod";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
+import { DEFAULT_TRUSTED_PROXY_HOPS } from "../client_address.ts";
 import type { ListenerProtocol } from "./forwarding_headers.ts";
 import { HOST_CONFIG_FILE, type HostLayout } from "./host_layout.ts";
 import { hostedWorkspaceAddress } from "./workspace_path.ts";
@@ -32,7 +33,10 @@ const LOOPBACK_HOSTS: ReadonlySet<string> = new Set([
   "::1",
 ]);
 
+const HOST_YAML_VERSION = 1;
+
 const HostYamlSchema = z.object({
+  version: z.literal(HOST_YAML_VERSION).optional(),
   listen: z.object({
     host: z.string().min(1).optional(),
     port: z.number().int().min(0).max(65_535).optional(),
@@ -42,6 +46,7 @@ const HostYamlSchema = z.object({
   address: z.string().min(1),
   root: z.string().min(1).optional(),
   "trust-proxy": z.boolean().optional(),
+  "trusted-proxy-hops": z.number().int().min(1).optional(),
   "allow-unauthenticated-behind-proxy": z.boolean().optional(),
   "oauth-client": z.object({
     id: z.string().min(1),
@@ -62,42 +67,114 @@ export interface HostOAuthClient {
   readonly secretFile: string;
 }
 
+/** what host.yaml may hold, as a value; a value is held to the same rules as the file */
+export type HostConfigInput = z.input<typeof HostYamlSchema>;
+
+/** where a config built from a value came from */
+export interface HostConfigValueOrigin {
+  /** named in its errors, as in "Invalid <source>" and "set root: in <source>" */
+  readonly source: string;
+  readonly stateDir: string;
+  /** what relative paths are taken from; absent, a relative path is refused */
+  readonly baseDir?: string;
+  /** as HostConfigReading.hostRootOnly */
+  readonly hostRootOnly?: boolean;
+}
+
+/** how the process reads a host config, beside what the file holds */
+export interface HostConfigReading {
+  /** host-root is the only root: root: is kept only to be refused, and no message offers it */
+  readonly hostRootOnly?: boolean;
+}
+
+interface BuildOrigin {
+  readonly source: string;
+  readonly baseDir: string | null;
+  readonly stateDir: string;
+  readonly hostRootOnly: boolean;
+}
+
 export class HostConfig {
   private constructor(
-    readonly layout: HostLayout,
+    /** the wanted, status and lock files */
+    readonly stateDir: string,
+    /** where the config came from, named in its errors */
+    readonly source: string,
     readonly listen: HostListen,
     readonly address: string,
     readonly root: string | null,
     readonly trustProxy: boolean,
+    readonly trustedProxyHops: number,
     readonly allowUnauthenticatedBehindProxy: boolean,
     readonly oauthClient: HostOAuthClient | null,
+    readonly hostRootOnly: boolean,
   ) {}
 
-  static parse(text: string, layout: HostLayout): HostConfig {
+  static parse(
+    text: string,
+    layout: HostLayout,
+    reading: HostConfigReading = {},
+  ): HostConfig {
     let raw: unknown;
     try {
       raw = parseYaml(text);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      throw invalid(`it is not valid YAML: ${reason}`);
+      throw invalid(HOST_CONFIG_FILE, `it is not valid YAML: ${reason}`);
     }
-    const parsed = HostYamlSchema.safeParse(raw ?? {});
+    return HostConfig.build(raw ?? {}, {
+      source: HOST_CONFIG_FILE,
+      baseDir: resolve(layout.baseDir),
+      stateDir: resolve(layout.stateDir),
+      hostRootOnly: reading.hostRootOnly ?? false,
+    });
+  }
+
+  static fromValue(
+    value: HostConfigInput,
+    origin: HostConfigValueOrigin,
+  ): HostConfig {
+    return HostConfig.build(value, {
+      source: origin.source,
+      baseDir: origin.baseDir === undefined ? null : resolve(origin.baseDir),
+      stateDir: resolve(origin.stateDir),
+      hostRootOnly: origin.hostRootOnly ?? false,
+    });
+  }
+
+  private static build(raw: unknown, origin: BuildOrigin): HostConfig {
+    const { source, stateDir, hostRootOnly } = origin;
+    const refuse = (reason: string) => invalid(source, reason);
+    // before the schema, so a newer config's new keys are not refused as unknown
+    const newer = newerVersion(raw);
+    if (newer !== null) {
+      throw refuse(`version ${newer} needs a newer swamp; upgrade swamp`);
+    }
+    const parsed = HostYamlSchema.safeParse(raw);
     if (!parsed.success) {
       const issue = parsed.error.issues[0];
       const field = issue.path.join(".");
-      throw invalid(
+      throw refuse(
         field === "" ? issue.message : `${field}: ${issue.message}`,
       );
     }
     const yaml = parsed.data;
-    const dir = resolve(layout.baseDir);
-    const stateDir = resolve(layout.stateDir);
     const stateName = `the host's state folder ${stateDir}`;
+    const path = (field: string, given: string): string => {
+      if (origin.baseDir !== null) return resolve(origin.baseDir, given);
+      if (isAbsolute(given)) return resolve(given);
+      throw markErrorPaths(
+        refuse(
+          `${field} ${given} is relative, and a config from ${source} takes absolute paths`,
+        ),
+        [given],
+      );
+    };
 
     const certFile = yaml.listen?.["cert-file"];
     const keyFile = yaml.listen?.["key-file"];
     if ((certFile === undefined) !== (keyFile === undefined)) {
-      throw invalid(
+      throw refuse(
         "listen.cert-file and listen.key-file must be given together",
       );
     }
@@ -105,65 +182,74 @@ export class HostConfig {
     const listenHost = yaml.listen?.host ?? "127.0.0.1";
     const offLoopback = !LOOPBACK_HOSTS.has(listenHost);
     if (offLoopback && !tls) {
-      throw invalid(
+      throw refuse(
         `listen.host ${listenHost} is off loopback, which requires TLS: set listen.cert-file and listen.key-file, or listen on 127.0.0.1`,
       );
     }
     const listen: HostListen = {
       host: listenHost,
       port: yaml.listen?.port ?? (tls ? 443 : 8080),
-      certFile: certFile === undefined ? null : resolve(dir, certFile),
-      keyFile: keyFile === undefined ? null : resolve(dir, keyFile),
+      certFile: certFile === undefined
+        ? null
+        : path("listen.cert-file", certFile),
+      keyFile: keyFile === undefined ? null : path("listen.key-file", keyFile),
     };
 
-    const address = parseAddress(yaml.address);
+    const address = parseAddress(source, yaml.address);
 
     let root: string | null = null;
     if (yaml.root !== undefined) {
-      root = resolve(dir, yaml.root);
-      const refusal = rootPlacementRefusal(
+      root = path("root", yaml.root);
+      // a gated root: is refused by refuseRootKey, which says where the repo goes instead
+      const refusal = hostRootOnly ? null : rootPlacementRefusal(
         `root ${yaml.root}`,
         root,
         stateDir,
       );
       if (refusal !== null) {
-        throw markErrorPaths(invalid(refusal), [yaml.root]);
+        throw markErrorPaths(refuse(refusal), [yaml.root]);
       }
     }
 
     const trustProxy = yaml["trust-proxy"] ?? false;
+    const trustedProxyHops = yaml["trusted-proxy-hops"] ??
+      DEFAULT_TRUSTED_PROXY_HOPS;
+    if (trustedProxyHops > 1 && !trustProxy) {
+      throw refuse(
+        "trusted-proxy-hops counts the proxies trust-proxy trusts; set trust-proxy: true as well, or remove trusted-proxy-hops",
+      );
+    }
     const allowBehindProxy = yaml["allow-unauthenticated-behind-proxy"] ??
       false;
     if (
       allowBehindProxy &&
       (offLoopback || (!trustProxy && isLoopbackName(address)))
     ) {
-      throw invalid(
+      throw refuse(
         "allow-unauthenticated-behind-proxy applies only to a host on loopback behind a proxy: one with trust-proxy: true, or whose address is not a loopback name",
       );
     }
 
     const oauthClient = parseOAuthClient(yaml["oauth-client"], {
-      dir,
+      path,
+      refuse,
       stateDir,
       stateName,
-      root,
+      root: hostRootOnly ? null : root,
     });
 
     return new HostConfig(
-      { ...layout, baseDir: dir, stateDir },
+      stateDir,
+      source,
       listen,
       address,
       root,
       trustProxy,
+      trustedProxyHops,
       allowBehindProxy,
       oauthClient,
+      hostRootOnly,
     );
-  }
-
-  /** the wanted, status and lock files */
-  get stateDir(): string {
-    return this.layout.stateDir;
   }
 
   get protocol(): ListenerProtocol {
@@ -183,7 +269,7 @@ export class HostConfig {
     return hostedWorkspaceAddress(this.address, name);
   }
 
-  /** why `folder`, a root not named in host.yaml, cannot be the root, or null */
+  /** why `folder`, a root not named in the config, cannot be the root, or null */
   rootRefusal(folder: string): string | null {
     const placement = rootPlacementRefusal(folder, folder, this.stateDir);
     if (placement !== null) return placement;
@@ -201,7 +287,7 @@ export class HostConfig {
     }
     if (this.allowUnauthenticatedBehindProxy) return null;
     const override =
-      "for a proxy that authenticates every caller, set allow-unauthenticated-behind-proxy: true in host.yaml";
+      `for a proxy that authenticates every caller, set allow-unauthenticated-behind-proxy: true in ${this.source}`;
     if (this.trustProxy) {
       return `the host is behind a proxy (trust-proxy: true), so a workspace must use auth mode token or oauth; ${override}`;
     }
@@ -220,7 +306,8 @@ export class HostConfig {
 function parseOAuthClient(
   raw: { id: string; "secret-file": string } | undefined,
   at: {
-    readonly dir: string;
+    readonly path: (field: string, given: string) => string;
+    readonly refuse: (reason: string) => UserError;
     readonly stateDir: string;
     readonly stateName: string;
     readonly root: string | null;
@@ -229,7 +316,7 @@ function parseOAuthClient(
   if (raw === undefined) return null;
   const { root } = at;
   const given = raw["secret-file"];
-  const secretFile = resolve(at.dir, given);
+  const secretFile = at.path("oauth-client.secret-file", given);
   const holder = isWithin(at.stateDir, secretFile)
     ? at.stateName
     : root !== null && isWithin(root, secretFile)
@@ -237,7 +324,7 @@ function parseOAuthClient(
     : null;
   if (holder !== null) {
     throw markErrorPaths(
-      invalid(
+      at.refuse(
         `oauth-client.secret-file ${given} is inside ${holder}; keep the secret outside every repo the host runs`,
       ),
       [given],
@@ -262,21 +349,33 @@ function rootPlacementRefusal(
   return null;
 }
 
-function parseAddress(raw: string): string {
+function newerVersion(raw: unknown): number | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return null;
+  }
+  const version = (raw as Record<string, unknown>).version;
+  return typeof version === "number" && Number.isInteger(version) &&
+      version > HOST_YAML_VERSION
+    ? version
+    : null;
+}
+
+function parseAddress(source: string, raw: string): string {
+  const invalidAddress = (reason: string) => invalid(source, reason);
   let url: URL;
   try {
     url = new URL(raw);
   } catch {
-    throw invalid(`address ${raw} is not a URL`);
+    throw invalidAddress(`address ${raw} is not a URL`);
   }
   if (url.protocol !== "https:" && url.protocol !== "http:") {
-    throw invalid(`address ${raw} must be an http or https URL`);
+    throw invalidAddress(`address ${raw} must be an http or https URL`);
   }
   if (url.username !== "" || url.password !== "") {
-    throw invalid("address must not carry credentials");
+    throw invalidAddress("address must not carry credentials");
   }
   if (url.search !== "" || url.hash !== "") {
-    throw invalid(`address ${raw} must not carry a query or fragment`);
+    throw invalidAddress(`address ${raw} must not carry a query or fragment`);
   }
   return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
 }
@@ -293,6 +392,6 @@ export function isWithin(parent: string, child: string): boolean {
     (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${SEPARATOR}`));
 }
 
-function invalid(reason: string): UserError {
-  return new UserError(`Invalid ${HOST_CONFIG_FILE}: ${reason}.`);
+function invalid(source: string, reason: string): UserError {
+  return new UserError(`Invalid ${source}: ${reason}.`);
 }

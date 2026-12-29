@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { setColorEnabled } from "@std/fmt/colors";
 import { join } from "@std/path";
 import { ensureDir } from "@std/fs";
@@ -318,12 +323,13 @@ Deno.test("Workflow: a forEach-expanded approval gate is reported as a gate by w
     );
     assertStringIncludes(
       log,
-      `swamp workflow approve foreach-input-gate approve-prod --run ${runId}`,
+      `swamp workflow approve foreach-input-gate approve-prod --run ${runId} --resume`,
     );
     assertStringIncludes(
       log,
-      `swamp workflow resume foreach-input-gate --run ${runId}`,
+      `swamp workflow reject foreach-input-gate approve-prod --run ${runId}`,
     );
+    assertEquals(log.includes("swamp workflow resume"), false);
     assertEquals(log.includes("waits on a nested run"), false);
 
     const json = await renderRun("json", workflow.name, events);
@@ -450,3 +456,166 @@ for (const recorded of [true, false]) {
     });
   });
 }
+
+function gatedWorkflow(name: string): Workflow {
+  return Workflow.create({
+    name,
+    jobs: [
+      Job.create({
+        name: "main",
+        steps: [
+          Step.create({
+            name: "gate",
+            task: StepTask.manualApproval(`Approve ${name}?`),
+          }),
+        ],
+      }),
+    ],
+  });
+}
+
+async function saveSuspendedRun(
+  runRepo: YamlWorkflowRunRepository,
+  workflow: Workflow,
+): Promise<WorkflowRun> {
+  const run = WorkflowRun.create(workflow);
+  run.start();
+  const gate = run.getJob("main")!.getStep("gate")!;
+  gate.start();
+  gate.waitForApproval();
+  run.suspend();
+  await runRepo.save(workflow.id, run);
+  return run;
+}
+
+async function saveFinishedRun(
+  runRepo: YamlWorkflowRunRepository,
+  workflow: Workflow,
+): Promise<void> {
+  const run = WorkflowRun.create(workflow);
+  run.start();
+  run.endAsCancelled();
+  await runRepo.save(workflow.id, run);
+}
+
+Deno.test("workflowApprovals: lists only suspended gates across workflows, by workflow name, and leaves out a run whose definition is gone", async () => {
+  await withTempDir(async (repoDir) => {
+    await initializeTestRepo(repoDir);
+    const workflowRepo = new YamlWorkflowRepository(repoDir);
+    const runRepo = new YamlWorkflowRunRepository(repoDir);
+
+    const noRuns = gatedWorkflow("no-runs");
+    const finished = gatedWorkflow("finished");
+    const zulu = gatedWorkflow("zulu");
+    const alpha = gatedWorkflow("alpha");
+    const deleted = gatedWorkflow("deleted");
+    for (const w of [noRuns, finished, zulu, alpha, deleted]) {
+      await workflowRepo.save(w);
+    }
+    await saveFinishedRun(runRepo, finished);
+    const zuluRun = await saveSuspendedRun(runRepo, zulu);
+    const alphaRun = await saveSuspendedRun(runRepo, alpha);
+    await saveSuspendedRun(runRepo, deleted);
+    await workflowRepo.delete(deleted.id);
+
+    const listed = (await collect<WorkflowApprovalsEvent>(
+      workflowApprovals(
+        createLibSwampContext(),
+        createWorkflowApprovalsDeps(workflowRepo, runRepo),
+      ),
+    )).at(-1);
+
+    assert(listed?.kind === "completed");
+    assertEquals(
+      listed.data.approvals.map((a) => [a.workflowName, a.runId, a.prompt]),
+      [
+        ["alpha", alphaRun.id, "Approve alpha?"],
+        ["zulu", zuluRun.id, "Approve zulu?"],
+      ],
+    );
+    assertEquals(listed.data.expired, []);
+  });
+});
+
+Deno.test("workflowApprovals: a listing whose signal is already aborted rejects with its reason", async () => {
+  await withTempDir(async (repoDir) => {
+    await initializeTestRepo(repoDir);
+    const workflowRepo = new YamlWorkflowRepository(repoDir);
+    const runRepo = new YamlWorkflowRunRepository(repoDir);
+    const workflow = gatedWorkflow("gated");
+    await workflowRepo.save(workflow);
+    await saveSuspendedRun(runRepo, workflow);
+    const controller = new AbortController();
+    controller.abort(new DOMException("client went away", "AbortError"));
+
+    await assertRejects(
+      () =>
+        collect<WorkflowApprovalsEvent>(
+          workflowApprovals(
+            createLibSwampContext({ signal: controller.signal }),
+            createWorkflowApprovalsDeps(workflowRepo, runRepo),
+          ),
+        ),
+      DOMException,
+      "client went away",
+    );
+  });
+});
+
+Deno.test("workflowApprove: receipt survives persistence and a reopened gate", async () => {
+  await withTempDir(async (repoDir) => {
+    await initializeTestRepo(repoDir);
+    const workflow = Workflow.create({
+      name: "receipt-test",
+      jobs: [Job.create({
+        name: "main",
+        steps: [Step.create({
+          name: "gate",
+          task: StepTask.manualApproval("Approve?"),
+        })],
+      })],
+    });
+    const workflowRepo = new YamlWorkflowRepository(repoDir);
+    const runRepo = new YamlWorkflowRunRepository(repoDir);
+    await workflowRepo.save(workflow);
+    const run = WorkflowRun.create(workflow);
+    run.start();
+    const job = run.getJob("main")!;
+    job.start();
+    const gate = job.getStep("gate")!;
+    gate.start();
+    gate.waitForApproval();
+    run.suspend();
+    await runRepo.save(workflow.id, run);
+    const deps = { workflowRepo, runRepo, runClaims: unclaimedRuns };
+    const input = {
+      workflowIdOrName: workflow.name,
+      stepName: "gate",
+      runId: run.id,
+      suspendedAt: gate.startedAt!.toISOString(),
+      idempotencyKey: "approval-1",
+      decidedBy: "user:alice",
+    };
+    const first = (await collect<WorkflowApproveEvent>(
+      workflowApprove(createLibSwampContext(), deps, input),
+    )).at(-1);
+    assert(first?.kind === "completed");
+    const saved = (await runRepo.findById(workflow.id, run.id))!;
+    const reopened = saved.getJob("main")!.getStep("gate")!;
+    reopened.resetToPending();
+    reopened.start();
+    reopened.waitForApproval();
+    await runRepo.save(workflow.id, saved);
+    const replay = (await collect<WorkflowApproveEvent>(
+      workflowApprove(createLibSwampContext(), deps, input),
+    )).at(-1);
+    assert(replay?.kind === "completed");
+    assertEquals(replay.data.replayed, true);
+    assertEquals(replay.data.decidedAt, first.data.decidedAt);
+    const after = await runRepo.findById(workflow.id, run.id);
+    assertEquals(
+      after!.getJob("main")!.getStep("gate")!.status,
+      "waiting_approval",
+    );
+  });
+});

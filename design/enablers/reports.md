@@ -101,7 +101,7 @@ The three context variants share base fields and differ by scope
 | `repoDir`              | `string`                | Repository root path                               |
 | `logger`               | `Logger`                | LogTape logger for report output                   |
 | `dataRepository`       | `UnifiedDataRepository` | Read/query persisted data                          |
-| `definitionRepository` | `DefinitionRepository`  | Read behavior definitions                          |
+| `definitionRepository` | `DefinitionRepository`  | Read behavior definitions; takes a type string too |
 | `swampSha?`            | `string`                | Git commit sha of the swamp repo at execution time |
 
 ### MethodReportContext / ModelReportContext
@@ -391,7 +391,9 @@ Both artifacts are written with:
 
 - **Lifetime**: `30d`
 - **Garbage collection**: `5` (keep latest 5 versions)
-- **Tags**: `{ type: "report", reportName, reportScope }`
+- **Tags**: `{ type: "report", reportName, reportScope }`, plus `methodName`
+  on method-scope reports: every method of a behavior writes the same data
+  name, so each version records which method wrote it
 
 **Empty results are not persisted.** If `execute()` returns empty markdown
 (after trimming), nothing is saved and the previous version stays `latest`. This

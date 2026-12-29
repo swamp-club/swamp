@@ -52,6 +52,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkerTokenRevokeResponse } from "../../serve/protocol.ts";
+import { WorkerTokenRevokeReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -92,6 +93,7 @@ seconds.`,
         type: "worker.token.revoke",
         payload: { name },
       },
+      WorkerTokenRevokeReplySchema,
     );
     renderWorkerTokenRevoke(
       response.data as unknown as WorkerTokenRevokeData,

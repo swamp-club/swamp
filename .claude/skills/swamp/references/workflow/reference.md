@@ -81,6 +81,22 @@ jobs:
           methodName: execute
 ```
 
+The expression is read in the serve host's time zone unless `trigger.timezone`
+names an IANA zone, so it fires at the same time on every host:
+
+```yaml
+trigger:
+  schedule: "0 7 * * *"
+  timezone: Europe/Berlin # requires schedule; offsets like +02:00 are refused
+```
+
+An override
+(`swamp workflow trigger set <name> --schedule "<cron>" --timezone
+<zone>`, or
+`timezone` beside `schedule` in serve.yaml) carries its own zone: without one,
+the override's schedule is read in the host zone, not the workflow's. A serve
+older than this field ignores it and uses its host zone.
+
 When `swamp serve` starts, it scans all workflows and registers cron entries for
 any with `trigger.schedule`. A filesystem watcher monitors for changes — adding,
 modifying, or removing a schedule takes effect without restart.
@@ -101,10 +117,17 @@ modifying, or removing a schedule takes effect without restart.
   reason add to its `count`; the next fire that starts a run, or a cron change,
   clears it. It does not fire a missed schedule unless the trigger opts in to
   catch-up (below)
+- Jitter: `trigger.jitter: 15` (whole seconds, 1–3600, needs `schedule`) holds
+  each scheduled run in the queue a random 0–15 s after its slot, so schedules
+  on the same minute do not start together. The offset stays below the gap to
+  the next slot, the run still records the slot (`swamp.trigger.scheduledFor`),
+  and manual or catch-up runs never wait. A serve.yaml override cannot set
+  jitter; one that replaces `schedule` keeps the workflow's jitter
 - Use `--no-schedule` on `swamp serve` to disable scheduled execution
 - The serve dashboard and `/api/v1/health` (needs a token unless auth mode is
   `none`) report scheduled workflows, next fire times and queue state per
-  schedule: `queued`, `oldestQueuedAt`, `lastQueueDelayMs`
+  schedule: `queued`, `oldestQueuedAt`, `lastQueueDelayMs`. Each schedule's
+  `timezone` is the zone it is read in; `scheduling.timeZone` is the host's
 
 ### Catch-up
 
@@ -126,7 +149,7 @@ first start after an upgrade only starts tracking, so nothing is caught up then.
 For an extension workflow, set it as an override:
 `swamp workflow trigger set <name> --schedule "<cron>" --catch-up latest --catch-up-max-delay 6h`.
 `trigger set` replaces the whole override, so repeat any `--input` (and
-`--catch-up`) you want to keep.
+`--catch-up`, `--timezone`) you want to keep.
 
 ### Trigger inputs
 
@@ -220,12 +243,13 @@ swamp workflow schedule resume nightly-gc
 
 `--until` takes a duration (`30m`, `2h`, `1d`, `1w`) or an ISO-8601 time with
 `Z` or an offset (a time without one is refused, since it would be read in the
-server's zone). The pause is kept in the datastore's control-plane store by
-workflow id, so it survives `workflow edit`, `serve reload` and restarts, and
-serve logs each skipped fire with the reason. With `--server` the caller needs
-`write` on the workflow. Without it, the commands work on a filesystem datastore
-and serve picks up the pause at its next fire; for a custom datastore, use
-`--server`.
+server's zone). The pause is kept by workflow id in the control-plane store
+serve uses: the datastore's own on a v3 datastore or a custom datastore that
+provides one, otherwise the repository's `.swamp`. It survives `workflow edit`,
+`serve reload` and restarts, and serve logs each skipped fire with the reason.
+With `--server` the caller needs `write` on the workflow. Without it, the
+commands work on a filesystem datastore and serve picks up the pause at its next
+fire; for a custom datastore, use `--server`.
 
 The signature scheme is set per endpoint on `swamp serve`'s `--webhook` flag:
 `<route>:<workflow>:<secret>[:<scheme>[:<header>[:<prefix>]]]`, where `scheme`
@@ -263,6 +287,11 @@ Delete a workflow and all its run history.
 swamp workflow delete my-workflow --json
 ```
 
+Runs are deleted in batches, and the definition only after every run is gone.
+Log mode prints progress per batch (`Deleted 50 of 1100 runs`). A delete that is
+cancelled or fails part way, including a `--server` request that times out,
+keeps the workflow and its remaining runs; run the same command again to finish.
+
 **Output shape:**
 
 ```json
@@ -299,12 +328,26 @@ inputs match required method/workflow arguments.
    input (`${{ inputs.instance }}`) with a literal string default is checked at
    that default. Other dynamic CEL references (`${{ ... }}`) in behavior names
    pass with the note `(target resolved at run time, not checked)`, and those in
-   workflow names are skipped.
+   workflow names are skipped. When a step's whole `inputs` is one expression
+   (`inputs: ${{ inputs.answer }}`), its required inputs pass with the note
+   `(inputs resolved at run time, not checked)`. The run then fails a behavior
+   step that lacks a required argument, but starts a nested workflow without a
+   missing required input, which fails only if it reads that input. Make sure
+   the expression yields every required input.
 9. Expressions in jobs type-check against swamp's CEL — a call to a function
    swamp does not provide, or with arguments no overload accepts
    (`${{ range(1, 9) }}`, `${{ 'a' + 1 }}`), fails validation, since every run
    of it would. Variables check as `dyn`, so a type error that depends on a
-   runtime value is still caught only by the run.
+   runtime value is still caught only by the run. A `data.query()` with a
+   literal predicate or select is checked as the query checks it (an unknown
+   field, `isLatest != "yes"`); one built at run time is not.
+10. Task keys: a key inside a step's `task` that is not a field of that task
+    type (`tags`, a misspelt `inptus`) is ignored, and the step runs without it.
+    To tag the behavior a step creates, use `definitionTags`. Validate reports a
+    warning (`Task keys for '<step>' in job '<job>'`) with the path, a
+    did-you-mean and the valid keys, and still passes. A run logs the same
+    warning in log mode. Unknown workflow, job and step keys fail validation
+    instead.
 
 ```bash
 swamp workflow validate my-workflow --json
@@ -430,19 +473,28 @@ The `--filter` flag accepts a
 [CEL expression](https://github.com/google/cel-spec) evaluated against each
 run's metadata. Available fields:
 
-| Field           | Type              | Description                         |
-| --------------- | ----------------- | ----------------------------------- |
-| `workflowName`  | string            | Workflow name                       |
-| `status`        | string            | `succeeded`, `failed`, `running`, … |
-| `startedAt`     | string (ISO 8601) | Run start time                      |
-| `completedAt`   | string (ISO 8601) | Run completion time                 |
-| `duration`      | double (ms)       | Elapsed time in milliseconds        |
-| `inputs`        | map               | Workflow input values               |
-| `tags`          | map               | Run tags                            |
-| `instanceId`    | string            | Instance identifier                 |
-| `triggerSource` | string            | What triggered the run              |
-| `failedStep`    | string            | Name of the failed step (if any)    |
-| `failureReason` | string            | Failure message (if any)            |
+| Field              | Type              | Description                                                                    |
+| ------------------ | ----------------- | ------------------------------------------------------------------------------ |
+| `workflowName`     | string            | Workflow name                                                                  |
+| `status`           | string            | `succeeded`, `failed`, `running`, …                                            |
+| `startedAt`        | string (ISO 8601) | Run start time                                                                 |
+| `completedAt`      | string (ISO 8601) | Run completion time                                                            |
+| `duration`         | double (ms)       | Elapsed time in milliseconds                                                   |
+| `inputs`           | map               | Workflow input values                                                          |
+| `tags`             | map               | Run tags                                                                       |
+| `instanceId`       | string            | Instance identifier                                                            |
+| `triggerSource`    | string            | What triggered the run                                                         |
+| `failedStep`       | string            | Name of the failed step (if any)                                               |
+| `failureReason`    | string            | Failure message (if any)                                                       |
+| `approvalRejected` | bool              | The run failed because a manual approval was rejected; `status` stays `failed` |
+
+Count execution errors apart from deliberate rejections with
+`--filter 'status == "failed" && !approvalRejected'`. Runs recorded before the
+upgrade read as not rejected, because their run index entries are kept, until
+that workflow's index is rebuilt from its records: a new or recovered v3
+checkout does that, and on any datastore removing
+`.swamp/workflow-runs/<workflow-id>/.runs-index.json` rebuilds it on the next
+read. `swamp run doctor` does not.
 
 Timestamps are ISO 8601 strings — lexicographic comparison works (e.g.
 `startedAt > "2026-08-01"`). Duration is milliseconds as a double. Missing map
@@ -531,7 +583,8 @@ A run whose process was killed (for example by a second Ctrl-C) stays `running`
 with a dead pid. `swamp run doctor --fix` or
 `swamp workflow recover <workflow> --run <id>` marks it `interrupted`, with the
 in-flight step `unknown`, and marks the step's method run `cancelled` in
-`swamp behavior history`. Then resume it with `swamp workflow resume`. A run
+`swamp behavior history`. Then resume it with `swamp workflow resume`. If a
+running serve holds the repository, add `--server <url>` to both commands. A run
 `swamp serve` drove is continued by serve itself when that is safe (see
 Auto-continue); `swamp run history` shows `[CONTINUED]` beside it, and an
 interrupted run's reason beside its status.
@@ -569,6 +622,57 @@ inputs:
 | `boolean` | True/false      | `type: boolean`                          |
 | `array`   | List of items   | `type: array`, `items: { type: string }` |
 | `object`  | Key-value pairs | `type: object`, `properties: {...}`      |
+
+### Enforced Keywords
+
+Input validation enforces `type`, `enum`, `const`, `required`, `properties`,
+`additionalProperties`, `items`, `minItems`, `maxItems`, `uniqueItems`,
+`minLength`, `maxLength`, `pattern`, `minimum`, `maximum`, `exclusiveMinimum`
+and `exclusiveMaximum`; a value that breaks one is refused before any step runs.
+
+- `pattern` matches anywhere in the value (anchor it with `^...$`) and is
+  compiled with the `u` flag, or without it when only that compiles (such as
+  `\-` outside a class). Lengths count Unicode characters.
+- String keywords apply only to strings and numeric bounds only to numbers, so
+  declare `type` beside them.
+- The draft-4 form `exclusiveMinimum: true` makes `minimum` exclusive (likewise
+  `exclusiveMaximum`).
+- A step running a behavior checks the inputs the definition reads as
+  `inputs.<name>` for that method (arguments, global arguments, tags and other
+  fields) against the behavior's own input schema before the method runs; an
+  unread input is not checked.
+- Pair `pattern` with `maxLength` on inputs a remote caller sets: a failed
+  length skips the pattern.
+- `workflow validate` fails a pattern that does not compile, a malformed bound,
+  or a `default` its own property refuses, and warns on keywords that are not
+  enforced (`format`, `multipleOf`, `oneOf`, ...) or that sit on an untyped
+  property.
+- A nested workflow step checks the values it forwards against the child's
+  schema before the child starts, except leaves that are expressions the parent
+  wrote (the child resolves those); their siblings are still checked, and a
+  string joining data to such an expression fails any constraint beyond
+  `type: string`. A JSON string is not parsed for an `array` or `object` child
+  input. The child receives the values as forwarded, so a numeric string passes
+  a `number` or `integer` input only when it is exactly a finite number's text
+  (`3`, not `3.0`, `0x5`, `1e0` or `NaN`; `3.9` passes `number` but not
+  `integer`). The child's `required` list is not checked there.
+- A `number` input, or one with a numeric bound, refuses `NaN` and the
+  infinities (YAML `.nan`, `.inf`).
+- A default written as an expression (`default: "${{ env.BRANCH }}"`) is not
+  checked as its text; the keywords apply to values a caller supplies.
+
+```yaml
+inputs:
+  properties:
+    sha:
+      type: string
+      pattern: "^[0-9a-f]{40}$"
+    branch:
+      type: string
+      maxLength: 200
+      pattern: "^(?!/)(?!.*\\.\\.)[A-Za-z0-9._/-]+$"
+  required: [sha, branch]
+```
 
 ### Using Inputs in Expressions
 
@@ -695,6 +799,33 @@ Placement requires running under `swamp serve`. See
 [references/remote-execution.md](references/remote-execution.md) for worker
 provisioning, matching semantics, and full examples.
 
+## Fan-out Jobs (`fanOut`)
+
+`fanOut` on a job runs the job once on every connected worker that the job's
+`labels` / `platform` select, each run a lane pinned to its worker (lane steps
+are recorded as `step[worker]`). Use it to run work across a fleet; keep
+`forEach` for loops over data.
+
+```yaml
+jobs:
+  - name: patch
+    labels: { role: web }
+    fanOut: # or: fanOut: all
+      offline: wait # wait | skip | fail
+      minWorkers: 1
+      jitter: 15 # optional: each lane starts a random 0-15s after its batch
+      rollout: # optional staged rollout
+        batches: [1, "100%"]
+        maxFailures: 0
+        approve: [canary]
+    steps: ... # behaviorType + behaviorName steps and assert steps only
+```
+
+It runs only through `swamp serve` (`--server`). Selector rules, `self.worker`,
+rollout, approval gates, resume, the validation refusals and how to read a run
+with `swamp workflow history get`:
+[references/remote-execution.md](references/remote-execution.md#fan-out-jobs-fanout-one-lane-per-matching-worker).
+
 ## Affinity (Worker Co-location)
 
 Add `affinity: true` at the **workflow** or **job** level to guarantee all
@@ -815,6 +946,26 @@ jobs:
         }
 ```
 
+## Run Retention
+
+Set `garbageCollection: <duration>` on a workflow to keep its finished runs
+(records, logs, snapshots, wait records) for a different time than the repo's
+`.swamp.yaml` `garbageCollection.workflowRuns`. It is a duration only, never a
+count, and never covers method outputs.
+
+```yaml
+name: ups-reconcile
+garbageCollection: 14d # this workflow keeps 14 days; others keep the repo's 30d
+```
+
+- `swamp run gc` applies it; automatic passes apply it with
+  `garbageCollection.automatic: true`. `--older-than` overrides it.
+- A pulled extension's workflow ignores its own value and inherits the repo's.
+- The dashboard's workflow page shows the run retention in force and whether it
+  is the workflow's own or inherited.
+- `swamp run gc --workflow <name> --dry-run` previews one workflow's runs past
+  its retention; without `--dry-run` it collects only those.
+
 ## Allow Failure
 
 Steps can be marked with `allowFailure: true` so their failure does not fail the
@@ -844,6 +995,16 @@ absent, the step executes normally.
 
 A truthy guard means **skip**, not run: a guard that finds the data it looks for
 skips the step. A skipped step is not proof the guard matched nothing.
+
+A guard is a skip condition, the inverse of a GitHub Actions `if:`. The same
+expression that makes an `assert` pass makes a guard skip. To run a step only
+when a condition holds, negate it:
+
+```yaml
+# Runs only when the classifier says to respond.
+- name: respond
+  guard: ${{ !data.latest("triage", "classify").attributes.shouldRespond }}
+```
 
 Guard is the workflow-level primitive for idempotent step execution, enabling
 safe workflow resume, re-run, and cron scheduling without re-executing completed
@@ -921,7 +1082,10 @@ fails the step with a `step_failed` event containing the error message.
 `reason: "guarded"` (vs `"dependency"` for dependency skips). The console
 renderer shows `skipped <step> (guarded) · guard: <expr> → <result>`, where
 `<result>` is what the guard returned (always truthy, since only a truthy guard
-skips). A list or map result shows as a count such as `[3 items]`.
+skips). A list or map result shows as a count such as `[3 items]`. When the
+guard returned a boolean, the run record keeps it as `skipReason.result`, and
+`workflow history get` shows `skipped (guard: <expr> → true)`. Other result
+types are not persisted.
 
 A forEach step whose `forEach.in` resolves to no items emits `step_skipped` with
 `reason: "empty_collection"` and `collectionExpression`, and the console shows
@@ -973,9 +1137,14 @@ task:
   workflowIdOrName: child-workflow
   inputs: # Optional: pass inputs to the child workflow
     key: value
+    config: # objects and lists as YAML, never `config:json: '{...}'`
+      port: 8080
 ```
 
-Nested workflows have a max depth of 10 and cycle detection is enforced.
+Nested workflows have a max depth of 10 and cycle detection is enforced. Input
+keys are checked against the child's input schema before it starts: a
+`name:json` key is refused (the suffix only works with `--input`), as is any
+undeclared key when the child sets `additionalProperties: false`.
 
 **`manual_approval`** - Suspend workflow and wait for operator approval:
 
@@ -1052,6 +1221,7 @@ it. Use it when a step needs a value, not a yes or no:
     type: wait_for_signal
     timeout: 86400 # Required: seconds the wait stays open (max 31536000; a server may set less)
     key: release-verdict # Optional: one open wait of the workflow holds a key at a time
+    # scope: change # Optional, needs key: the input each run holds the key for its own value of
     acceptEarly: 10 # Optional, needs key: seconds a signal by key may arrive before the wait opens (max 3600)
     schema: # Required: needs "type: object" or "properties"
       type: object
@@ -1116,13 +1286,61 @@ swamp workflow resume release --run <run-id>   # not needed when serve auto-resu
   nothing is stored, so send again once the run reaches the wait. A retry after
   a signal that landed gets `no_open_wait` too: the message says how and when
   the key's last wait was settled, and the `--json` error carries `refusal` and
-  `lastWait` (`waitId`, `settledAs`, `settledAt`). `settledAs: accepted` at
-  about the time of the first attempt means it landed; an older time means the
-  next run has not reached its wait. Changing a step's `key` while its wait is
-  open strands that wait for key senders (old key: not found; new key:
-  `no_open_wait`, no `lastWait`): signal it by wait ID, or let it settle first.
-  Upgrade every host before adding a key: an older swamp ignores it and opens
-  the wait unclaimed.
+  `lastWait` (`waitId`, `settledAs`, `settledAt`, and `deadline` when
+  `timed_out`: `settledAt` is only when the timeout was noticed).
+  `settledAs: accepted` at about the time of the first attempt means it landed;
+  an older time means the next run has not reached its wait. Changing a step's
+  `key` while its wait is open strands that wait for key senders (old key: not
+  found; new key: `no_open_wait`, no `lastWait`): signal it by wait ID, or let
+  it settle first. Upgrade every host before adding a key: an older swamp
+  ignores it and opens the wait unclaimed.
+- `scope` lets many runs wait on one `key` at once, one per item. It names a
+  workflow input (a literal name, not an expression) declared `type: string`,
+  and required or with a default. Each run holds the key for its own value:
+  `key: approved` with `scope: change` gives one open wait per change, and only
+  a second run for the same change fails with `wait_key_held`. Signal with
+  `--workflow <name> --key <key> --scope <value>` (`--scope=<value>` when it
+  starts with a dash), or `scope` in an HTTP or MCP request. The value must be
+  the run's input exactly: case, spaces and all. It is 1 to 256 characters with
+  no control or invisible characters, and is stored and shown in plaintext. A
+  run whose input is missing, out of form or a secret fails the step with
+  `wait_scope_invalid`. A scoped key signalled without a scope, or an unscoped
+  key with one, is refused `scope_mismatch`. With `acceptEarly`, a signal is
+  held per scope; past 1000 scopes no run has waited for, a new one is refused
+  `too_many_pending`, so send it once the run waits. Such a workflow declares an
+  input, so set `autoResume: true` on it for `swamp serve` to continue its runs.
+  Upgrade every host, server and sender before adding `scope`: an older swamp
+  ignores it and can signal another item's run. `--scope` with `--server`
+  refuses an older server; a plain HTTP request cannot.
+- `trigger.signal` starts a run when a signal by key finds none to wake, in
+  `swamp serve` only (the local `workflow signal` never starts one):
+  `trigger: { signal: { key: change-approved, scope: change, inputs: { approvedBy: "${{ signal.payload.approvedBy }}" } } }`.
+  `scope` names a string input that the started run takes from the signal's
+  scope, so `inputs` must not map it; a step waiting on the key declares the
+  same scope. The `signal` namespace (`signal.key`, `signal.scope`,
+  `signal.payload`) exists only in `trigger.signal.inputs`. One run per item
+  (scope value, or the workflow when unscoped): a signal wakes its waiting run,
+  is held while it is busy (one signal per item, answered `pending` with
+  `heldForRun: true`; a second is `already_pending` until that run ends; if the
+  run ends without taking it, it starts the next run), and otherwise starts one,
+  answered `started` with its `runId`; a payload whose mapped inputs fail is
+  `invalid_payload` and no run exists. The sender needs only `signal`; the run
+  is attributed to them and decided as `service:signal-trigger`; a deny on it
+  refuses starts `start_denied` (HTTP 403, never cleared by retrying). Past
+  `--max-concurrent-signal-runs` (default 20) executing runs, or 1000 unended
+  items of one workflow, a signal is `busy` (503): send it again later. A signal
+  held for a busy run must map onto the inputs too, since it starts the next run
+  if not taken, and fit the step waiting on the key. Upgrade every host and
+  serve instance before adding `trigger.signal`: an older swamp ignores it, so
+  `workflow validate` passes, `workflow get` shows `trigger: {}` and
+  `workflow edit` saves the file without it, and an older serve on the same
+  datastore treats a signal held for a run as an early signal held for an hour.
+  A run that serve cannot continue after a crash (a cut-off step with no guard)
+  gives up its item at the next sweep, so the item's next signal starts a new
+  run; recovering and resuming the old run then runs it beside that one. A retry
+  under an idempotency key is answered with the run it started for 7 days after
+  that item's last run ended; later it starts a new run. Do not go back to an
+  older serve on a datastore after that: it cannot read items being removed.
 - `acceptEarly` holds a signal by key that arrives before the wait opens,
   instead of refusing it `no_open_wait`. The signal's result then has
   `pending: true`, the receipt and `heldUntil`, and names no wait or run: it is
@@ -1237,6 +1455,17 @@ whether each cut-off step runs again. A run is left `interrupted` for
 changed, it was continued 3 times in a row with no step finishing, it was not
 started through serve, or the workflow sets `autoContinue: false` (default on;
 separate from `autoResume`). `swamp workflow history get` names the reason.
+Decide it through the running serve, assessing first:
+
+```bash
+swamp workflow recover <workflow> --run <id> --server <url> --assess-only
+swamp workflow recover <workflow> --run <id> --server <url>
+swamp workflow resume <workflow> --run <id> --server <url>
+```
+
+A cut-off step with no guard needs `--acknowledge-unknown`: check what the step
+did first, because it runs again. Only an explicit `--server` sends `recover` to
+serve; `SWAMP_SERVE_URL` and `serverAddress` do not.
 
 On a filesystem or v3 datastore where serve continues runs automatically, a
 planned restart (SIGTERM, a rolling one included) parks runs instead: serve
@@ -1611,6 +1840,27 @@ reports unlisted static `vault.get` names and sensitive-output target vaults.
 Older swamp releases reject a workflow file that sets `vaults:`, so upgrade
 every machine and serve replica first.
 
+### Guidance
+
+A top-level `guidance:` tells an agent when and how to use the workflow. It is
+returned by `workflow get` (whole) and `workflow search` (description only) to
+anyone who may read the workflow, including MCP clients of `swamp serve`.
+
+```yaml
+guidance:
+  description: Use when a member wants to roll a service back to its last good release.
+  body: |
+    Confirm the service and environment with the member before running.
+    After the run, read the `verify` step's log and report its result.
+```
+
+- `description`: required, one line, 1–1024 characters (aim for ≤250); say when
+  to use the workflow, not what it is.
+- `body`: required markdown, at most 32 KiB; self-contained, no links to other
+  files, no scripts.
+- Never evaluated: `${{ ... }}` in it stays as written.
+- Older swamp releases reject a workflow file that sets `guidance:`.
+
 ## Workflow Example
 
 End-to-end workflow creation:
@@ -1658,4 +1908,13 @@ End-to-end workflow creation:
   scheduled workflow guards
 - **Remote execution**: See
   [references/remote-execution.md](references/remote-execution.md) for worker
-  provisioning and step placement (target/labels/platform)
+  provisioning and step placement (target/labels/platform), and fan-out jobs
+  that run on every matching worker (`fanOut`, rollouts, approval gates)
+
+### Retrying approval decisions
+
+For a decision that may be retried after a lost response, pass a unique
+`--idempotency-key`, the full `--run` ID, and the gate's `--suspended-at`. Retry
+the same decision and reason with the same key. The original receipt returns
+with `replayed: true` and does not resume the workflow again. Receipts remain
+with the run and are limited to 1024 per run.

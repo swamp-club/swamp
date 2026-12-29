@@ -59,6 +59,12 @@ export const RESTATES_TAG = `${RESERVED_TAG_PREFIX}restates`;
  */
 export const RECORD_KIND_TAG = `${RESERVED_TAG_PREFIX}kind`;
 
+/**
+ * stamped by swamp only, on a log whose stdout is read from a result; holds a
+ * content reference as JSON (see log_content_ref.ts)
+ */
+export const CONTENT_REF_TAG = `${RESERVED_TAG_PREFIX}contentRef`;
+
 /** stamped by both writers when the spec sets display: false; summaries skip it */
 export const SUMMARY_DISPLAY_TAG = `${RESERVED_TAG_PREFIX}display`;
 export const SUMMARY_DISPLAY_HIDDEN = "hidden";
@@ -84,12 +90,52 @@ export function findReservedTagKey(
 }
 
 /**
+ * tag keys a behavior's writer sets after every user source, so a user value
+ * never reaches the data; accepted with a warning rather than refused, so
+ * configurations that set one keep running
+ */
+export const WRITER_STAMPED_TAG_KEYS: readonly string[] = ["modelName"];
+
+export function findWriterStampedTagKeys(
+  tags: Record<string, string>,
+): string[] {
+  return Object.keys(tags).filter((key) =>
+    WRITER_STAMPED_TAG_KEYS.includes(key)
+  );
+}
+
+/**
  * Printable characters the Windows file API rejects in a file name; it also
  * rejects the control characters U+0001 to U+001F.
  */
 const WINDOWS_FORBIDDEN_CHARACTERS = '<>:"|?*';
 
 const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+
+/** the first character the Windows file API refuses in a file name */
+export function windowsForbiddenCharacter(name: string): string | undefined {
+  return [...name].find((c) =>
+    WINDOWS_FORBIDDEN_CHARACTERS.includes(c) || (c > "\0" && c < " ")
+  );
+}
+
+export function isWindowsReservedName(name: string): boolean {
+  return WINDOWS_RESERVED_NAME.test(name);
+}
+
+/** a bare device name, which no Windows version lets a file or directory take */
+export function isWindowsDeviceName(name: string): boolean {
+  return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(name);
+}
+
+/** takes one character windowsForbiddenCharacter returned */
+export function describeForbiddenCharacter(c: string): string {
+  return c < " "
+    ? `the control character U+${
+      c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")
+    }`
+    : `'${c}'`;
+}
 
 export type DataNamePortability =
   | { kind: "ok" }
@@ -104,21 +150,16 @@ export function dataNamePortability(
   name: string,
   os: typeof Deno.build.os,
 ): DataNamePortability {
-  const forbidden = [...name].find((c) =>
-    WINDOWS_FORBIDDEN_CHARACTERS.includes(c) || (c > "\0" && c < " ")
-  );
+  const forbidden = windowsForbiddenCharacter(name);
   if (forbidden !== undefined) {
-    const shown = forbidden < " "
-      ? `the control character U+${
-        forbidden.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")
-      }`
-      : `'${forbidden}'`;
     return {
       kind: os === "windows" ? "refuse" : "warn",
-      problem: `contains ${shown}, which Windows does not allow in file names`,
+      problem: `contains ${
+        describeForbiddenCharacter(forbidden)
+      }, which Windows does not allow in file names`,
     };
   }
-  if (WINDOWS_RESERVED_NAME.test(name)) {
+  if (isWindowsReservedName(name)) {
     return { kind: "warn", problem: "is a device name Windows reserves" };
   }
   if (name.endsWith(".")) {

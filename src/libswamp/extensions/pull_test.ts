@@ -18,6 +18,9 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { FilesystemAppCatalog } from "../../infrastructure/persistence/filesystem_app_catalog.ts";
+import { ExtensionCatalogStore } from "../../infrastructure/persistence/extension_catalog_store.ts";
+import { ExtensionRepository } from "../../infrastructure/persistence/extension_repository.ts";
+import { RemoveExtensionService } from "./remove_extension_service.ts";
 import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import type { Logger } from "@logtape/logtape";
 import { assertStringIncludes } from "@std/assert/string-includes";
@@ -29,6 +32,7 @@ import {
   applyInstall,
   computeOrphanDiff,
   ConflictError,
+  createExtensionPullDeps,
   detectConflicts,
   extensionPull,
   type ExtensionPullDeps,
@@ -42,15 +46,22 @@ import {
   parseExtensionRef,
   type PreparedInstall,
   prepareInstall,
+  RestoreUnpinnedRefusedError,
   SkillPathOutsideRepoError,
+  UnlockedDependencyRefusedError,
+  UnlockedExtensionRefusedError,
   type UnoptedPrereleaseNotice,
   validateExtensionName,
 } from "./pull.ts";
 import { createLibSwampContext } from "../context.ts";
 import { LockfileRepository } from "../../infrastructure/persistence/lockfile_repository.ts";
-import { canonicalLockfilePath } from "../../infrastructure/persistence/upstream_extensions.ts";
+import {
+  canonicalLockfilePath,
+  type UpstreamExtensionEntry,
+} from "../../infrastructure/persistence/upstream_extensions.ts";
 import { PulledExtensionsLock } from "../../infrastructure/persistence/pulled_extensions_lock.ts";
 import { errorPaths, UserError } from "../../domain/errors.ts";
+import { ExtensionInstallRefusedError } from "../../domain/extensions/extension_install_policy.ts";
 import {
   buildRawTarGz,
   type RawTarEntry,
@@ -314,6 +325,7 @@ async function makeStubDeps(
     ),
     skillsDirs: [join(tmpDir, "skills")],
     repoDir: tmpDir,
+    installPolicy: null,
     alreadyPulled: new Set(),
     depth: 0,
     installExtensionFn: installFn,
@@ -386,6 +398,165 @@ Deno.test(
     await Deno.remove(deps.repoDir, { recursive: true });
   },
 );
+
+const DEP_MANIFEST = ".swamp/pulled-extensions/@stub/dep/manifest.yaml";
+const DEP_SKILL = ".claude/skills/dep/SKILL.md";
+
+/** pulls @stub/ext, which needs @stub/dep, in a repo whose lockfile lists `locked` */
+async function pullWithLocked(
+  locked: Record<string, string[]>,
+  options: {
+    present?: string[];
+    /** written by the install itself */
+    installs?: string[];
+    result?: (result: InstallResult) => InstallResult;
+    /** a team checkout: what its own lockfile lists beside the shared one */
+    local?: Record<string, string[]>;
+    deps?: Partial<ExtensionPullDeps>;
+  } = {},
+): Promise<ExtensionPullEvent | undefined> {
+  const repoDir = await Deno.makeTempDir({ prefix: "swamp_pull_missing_" });
+  const write = async (files: string[] = []) => {
+    for (const file of files) {
+      await ensureDir(dirname(join(repoDir, file)));
+      await Deno.writeTextFile(join(repoDir, file), "x");
+    }
+  };
+  try {
+    const lockfilePath = join(repoDir, "upstream_extensions.json");
+    const lock = (path: string, entries: Record<string, string[]>) =>
+      Deno.writeTextFile(
+        path,
+        JSON.stringify(Object.fromEntries(
+          Object.entries(entries).map(([name, files]) => [
+            name,
+            {
+              version: "2026.01.01.1",
+              pulledAt: "2026-01-01T00:00:00Z",
+              files,
+            },
+          ]),
+        )),
+      );
+    await lock(lockfilePath, locked);
+    const localLockfilePath = options.local && join(repoDir, "local.json");
+    if (localLockfilePath) await lock(localLockfilePath, options.local!);
+    await write(options.present);
+    const ref: ExtensionRef = { name: "@stub/ext", version: "1.0.0" };
+    const deps = await createExtensionPullDeps(
+      "http://127.0.0.1:1",
+      lockfilePath,
+      [],
+      repoDir,
+      { localLockfilePath },
+    );
+    const events = await collectEvents(extensionPull(
+      createLibSwampContext(),
+      {
+        ...deps,
+        getExtension: () => Promise.resolve(null),
+        installExtensionFn: async () => {
+          await write(options.installs);
+          const result = {
+            ...makeStubInstallResult(ref),
+            dependencies: ["@stub/dep@>=2026.01.01.1"],
+          };
+          return options.result?.(result) ?? result;
+        },
+        ...options.deps,
+      },
+      { ref, force: false },
+    ));
+    return events.at(-1);
+  } finally {
+    await Deno.remove(repoDir, { recursive: true });
+  }
+}
+
+function missingNamed(event: ExtensionPullEvent | undefined) {
+  assertEquals(event?.kind, "completed");
+  return event?.kind === "completed" ? event.missingDependencies : undefined;
+}
+
+Deno.test("extensionPull: names a dependency the lockfile lists whose files are missing, and no other extension", async () => {
+  const event = await pullWithLocked({
+    "@stub/dep": [DEP_MANIFEST],
+    "@stub/other": [".swamp/pulled-extensions/@stub/other/manifest.yaml"],
+  });
+  assertEquals(missingNamed(event), [
+    {
+      name: "@stub/dep",
+      version: "2026.01.01.1",
+      state: "absent",
+      remedy: "install",
+    },
+  ]);
+});
+
+Deno.test("extensionPull: names a dependency of which only committed skill files are present", async () => {
+  const event = await pullWithLocked(
+    { "@stub/dep": [DEP_MANIFEST, DEP_SKILL] },
+    { present: [DEP_SKILL] },
+  );
+  assertEquals(missingNamed(event), [
+    {
+      name: "@stub/dep",
+      version: "2026.01.01.1",
+      state: "truncated",
+      remedy: "install",
+    },
+  ]);
+});
+
+Deno.test("extensionPull: names a missing dependency of a dependency it installed", async () => {
+  const event = await pullWithLocked(
+    { "@stub/dep": [DEP_MANIFEST] },
+    {
+      result: (result) => ({
+        ...result,
+        dependencies: ["@stub/mid"],
+        dependencyResults: [{ ...result, name: "@stub/mid" }],
+      }),
+    },
+  );
+  assertEquals(missingNamed(event)?.map((d) => d.name), ["@stub/dep"]);
+});
+
+Deno.test("extensionPull: names nothing when the dependency is there after the pull", async () => {
+  for (const when of ["present", "installs"] as const) {
+    const event = await pullWithLocked(
+      { "@stub/dep": [DEP_MANIFEST] },
+      { [when]: [DEP_MANIFEST] },
+    );
+    assertEquals(missingNamed(event), undefined, when);
+    assertEquals(Object.keys(event!), ["kind", "data"], when);
+  }
+});
+
+Deno.test("extensionPull: names nothing that waits for the auto-resolver in a team's checkout", async () => {
+  const event = await pullWithLocked(
+    { "@stub/dep": [DEP_MANIFEST] },
+    { local: {} },
+  );
+  assertEquals(missingNamed(event), undefined);
+});
+
+Deno.test("extensionPull: names no auto-resolved dependency, though some of its files are missing", async () => {
+  const model = ".swamp/pulled-extensions/@stub/dep/models/dep.ts";
+  const event = await pullWithLocked(
+    {},
+    { local: { "@stub/dep": [DEP_MANIFEST, model] }, present: [DEP_MANIFEST] },
+  );
+  assertEquals(missingNamed(event), undefined);
+});
+
+Deno.test("extensionPull: a lookup of missing dependencies that fails does not fail the pull", async () => {
+  const event = await pullWithLocked(
+    { "@stub/dep": [DEP_MANIFEST] },
+    { deps: { findMissing: () => Promise.reject(new Error("unreadable")) } },
+  );
+  assertEquals(missingNamed(event), undefined);
+});
 
 Deno.test(
   "extensionPull: emits only installing when install short-circuits (alreadyPulled)",
@@ -542,6 +713,7 @@ Deno.test(
         ),
         skillsDirs: [join(tmpDir, "skills")],
         repoDir: tmpDir,
+        installPolicy: null,
         alreadyPulled: new Set(),
         depth: 0,
         force: false,
@@ -582,6 +754,7 @@ Deno.test(
         ),
         skillsDirs: [join(tmpDir, "skills")],
         repoDir: tmpDir,
+        installPolicy: null,
         alreadyPulled: new Set(),
         depth: 0,
         force: false,
@@ -726,6 +899,7 @@ function skillInstallContext(
     lockfileRepository: lockfile,
     skillsDirs: opts.skillsDirs ?? [join(repoDir, ".claude", "skills")],
     repoDir,
+    installPolicy: null,
     alreadyPulled: new Set(),
     depth: 0,
     force: opts.force ?? false,
@@ -1158,7 +1332,91 @@ Deno.test(
         { name, version: null },
         skillInstallContext(repoDir, lockfile, { [name]: archive }),
       );
-      assertEquals(result?.missingSourceFiles, ["sub/gone/b.ts"]);
+      assertEquals(result?.missingSourceFiles, ["models/sub/gone/b.ts"]);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: missingSourceFiles lists a missing import in vault, datastore, report and webhook sources",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const importsMissing = 'export { b } from "./missing.ts";\n';
+      const archive = await buildSkillArchive({
+        name,
+        skills: { foo: { "SKILL.md": "from ext" } },
+        files: {
+          "vaults/foo.ts": importsMissing,
+          "datastores/foo.ts": importsMissing,
+          "reports/foo.ts": importsMissing,
+          "webhooks/foo.ts": importsMissing,
+        },
+      });
+      const result = await installExtension(
+        { name, version: null },
+        skillInstallContext(repoDir, lockfile, { [name]: archive }),
+      );
+      assertEquals(result?.missingSourceFiles, [
+        "datastores/missing.ts",
+        "reports/missing.ts",
+        "vaults/missing.ts",
+        "webhooks/missing.ts",
+      ]);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: missingSourceFiles follows a kind's imports of _lib and _shared modules",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archive = await buildSkillArchive({
+        name,
+        skills: { foo: { "SKILL.md": "from ext" } },
+        files: {
+          "vaults/foo.ts": [
+            'export { h } from "./_lib/helper.ts";',
+            'export { u } from "../_shared/util.ts";',
+            'export { g } from "../_shared/gone.ts";',
+            "",
+          ].join("\n"),
+          "vaults/_lib/helper.ts": "export const h = 1;\n",
+          "_shared/util.ts": "export const u = 1;\n",
+        },
+      });
+      const result = await installExtension(
+        { name, version: null },
+        skillInstallContext(repoDir, lockfile, { [name]: archive }),
+      );
+      assertEquals(result?.missingSourceFiles, ["_shared/gone.ts"]);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: missingSourceFiles leaves out import text inside templates",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archive = await buildSkillArchive({
+        name,
+        skills: { foo: { "SKILL.md": "from ext" } },
+        files: {
+          "models/gen.ts": [
+            'export const make = (name: string) => `import { x } from "./${name}.ts";`;',
+            'const example = `import { x } from "./example.ts";`;',
+            'export { y } from "./missing.ts";',
+            "",
+          ].join("\n"),
+        },
+      });
+      const result = await installExtension(
+        { name, version: null },
+        skillInstallContext(repoDir, lockfile, { [name]: archive }),
+      );
+      assertEquals(result?.missingSourceFiles, ["models/missing.ts"]);
     });
   },
 );
@@ -1538,6 +1796,40 @@ Deno.test(
     });
   },
 );
+
+for (
+  const dir of [
+    "models",
+    "vaults",
+    "datastores",
+    "reports",
+    "webhooks",
+    "auditSinks",
+    "eventSources",
+  ]
+) {
+  Deno.test(`prepareInstall: the safety check reads ${dir} sources`, async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      await withTempRoot(async (tempRoot) => {
+        const name = uniqueExtName();
+        const archive = await buildSkillArchive({
+          ...splitArchiveSpec(name),
+          files: { [`${dir}/bad.ts`]: "export const x = eval('1');\n" },
+        });
+        const error = await assertRejects(
+          () =>
+            prepareInstall(
+              { name, version: null },
+              skillInstallContext(repoDir, lockfile, { [name]: archive }),
+              { tempRoot },
+            ),
+          UserError,
+        );
+        assertStringIncludes(error.message, "bad.ts");
+      });
+    });
+  });
+}
 
 const CLEAN_MODEL = "export const model = { type: 'thing' };\n";
 
@@ -2648,6 +2940,382 @@ Deno.test(
   },
 );
 
+const APPS_CHILD_FILES = {
+  "models/c.ts": "export const c = 1;\n",
+  "bundles/c.js": "// child bundle\n",
+};
+
+function appFiles(appName: string, folder = "apps/cost") {
+  return {
+    [`${folder}/app.yaml`]:
+      `name: "${appName}"\ntitle: Cost\nbridge: 1\ncapabilities: [runs:read]\n`,
+    [`${folder}/dist/index.html`]: "<html>app",
+  };
+}
+
+function appsArchiveSpec(
+  name: string,
+  files: Record<string, string>,
+  version?: string,
+): SkillArchiveSpec {
+  const appName = `${name.slice(0, name.indexOf("/"))}/cost`;
+  return {
+    ...swapSpec(name, { ...files, ...appFiles(appName) }),
+    apps: ["apps/cost"],
+    version,
+  };
+}
+
+Deno.test(
+  "installExtension: a nested apps entry installs under a parent that ships no apps",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const parent = uniqueExtName();
+      const child = `${parent}/apps`;
+      const archives = {
+        [parent]: await buildSkillArchive(swapSpec(parent, V1_FILES)),
+        [child]: await buildSkillArchive(swapSpec(child, APPS_CHILD_FILES)),
+      };
+      await installArchive(repoDir, lockfile, archives, parent);
+      const parentEntry = lockfile.getEntry(parent);
+
+      await installArchive(repoDir, lockfile, archives, child);
+
+      assertEquals(lockfile.getEntry(parent), parentEntry);
+      assertEquals(
+        await Deno.readTextFile(
+          join(extRootOf(repoDir, parent), "models/a.ts"),
+        ),
+        V1_FILES["models/a.ts"],
+      );
+      assertEquals(
+        await Deno.readTextFile(join(extRootOf(repoDir, child), "models/c.ts")),
+        APPS_CHILD_FILES["models/c.ts"],
+      );
+      assertEquals(lockfile.getEntry(child)?.version, SKILL_VERSION);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: a parent that ships no apps installs over its nested apps entry",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const parent = uniqueExtName();
+      const child = `${parent}/apps`;
+      const archives = {
+        [parent]: await buildSkillArchive(swapSpec(parent, V1_FILES)),
+        [child]: await buildSkillArchive(swapSpec(child, APPS_CHILD_FILES)),
+      };
+      await installArchive(repoDir, lockfile, archives, child);
+      const childRoot = extRootOf(repoDir, child);
+      const childTree = await readTree(childRoot);
+      const childEntry = lockfile.getEntry(child);
+
+      await installArchive(repoDir, lockfile, archives, parent);
+      assertEquals(await readTree(childRoot), childTree);
+      assertEquals(lockfile.getEntry(child), childEntry);
+      assertEquals(lockfile.getEntry(parent)?.version, SKILL_VERSION);
+
+      const v2 = {
+        ...archives,
+        [parent]: await buildSkillArchive(swapSpec(parent, V2_FILES)),
+      };
+      await installArchive(repoDir, lockfile, v2, parent, { force: true });
+      assertEquals(await readTree(childRoot), childTree);
+      assertEquals(lockfile.getEntry(child), childEntry);
+      assertEquals(
+        await Deno.readTextFile(
+          join(extRootOf(repoDir, parent), "models/a.ts"),
+        ),
+        V2_FILES["models/a.ts"],
+      );
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: a parent that ships apps refuses a nested apps entry in either order",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const parent = uniqueExtName();
+      const child = `${parent}/apps`;
+      const archives = {
+        [parent]: await buildSkillArchive(appsArchiveSpec(parent, V1_FILES)),
+        [child]: await buildSkillArchive(swapSpec(child, APPS_CHILD_FILES)),
+      };
+      await installArchive(repoDir, lockfile, archives, parent);
+      const tree = await installedTree(repoDir);
+      const error = await assertRejects(
+        () => installArchive(repoDir, lockfile, archives, child),
+        UserError,
+      );
+      assertStringIncludes(error.message, `swamp extension rm ${parent}`);
+      assertEquals(await installedTree(repoDir), tree);
+      assertEquals(lockfile.getEntry(child), null);
+    });
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const parent = uniqueExtName();
+      const child = `${parent}/apps`;
+      const archives = {
+        [parent]: await buildSkillArchive(appsArchiveSpec(parent, V1_FILES)),
+        [child]: await buildSkillArchive(swapSpec(child, APPS_CHILD_FILES)),
+      };
+      await installArchive(repoDir, lockfile, archives, child);
+      const tree = await installedTree(repoDir);
+      const error = await assertRejects(
+        () => installArchive(repoDir, lockfile, archives, parent),
+        UserError,
+      );
+      assertStringIncludes(error.message, `swamp extension rm ${child}`);
+      assertEquals(await installedTree(repoDir), tree);
+      assertEquals(lockfile.getEntry(parent), null);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: a parent upgrade that adds apps is refused while its nested apps entry is installed",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const parent = uniqueExtName();
+      const child = `${parent}/apps`;
+      const archives = {
+        [parent]: await buildSkillArchive(swapSpec(parent, V1_FILES)),
+        [child]: await buildSkillArchive(swapSpec(child, APPS_CHILD_FILES)),
+      };
+      await installArchive(repoDir, lockfile, archives, parent);
+      await installArchive(repoDir, lockfile, archives, child);
+      const tree = await installedTree(repoDir);
+      const parentEntry = lockfile.getEntry(parent);
+
+      const v2 = {
+        ...archives,
+        [parent]: await buildSkillArchive(
+          appsArchiveSpec(parent, V2_FILES, "2026.01.02.1"),
+        ),
+      };
+      await assertRejects(
+        () => installArchive(repoDir, lockfile, v2, parent, { force: true }),
+        UserError,
+      );
+      assertEquals(await installedTree(repoDir), tree);
+      assertEquals(lockfile.getEntry(parent), parentEntry);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: an installed parent whose manifest lists apps refuses a nested apps entry without a files list",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const parent = uniqueExtName();
+      const child = `${parent}/apps`;
+      const archives = {
+        [parent]: await buildSkillArchive(appsArchiveSpec(parent, V1_FILES)),
+        [child]: await buildSkillArchive(swapSpec(child, APPS_CHILD_FILES)),
+      };
+      await installArchive(repoDir, lockfile, archives, parent);
+      await lockfile.writeEntry(parent, SKILL_VERSION, [], { checksum: "x" });
+      await assertRejects(
+        () => installArchive(repoDir, lockfile, archives, child),
+        UserError,
+      );
+      assertEquals(lockfile.getEntry(child), null);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: a parent on disk with no lockfile entry refuses a nested apps entry only when its apps dir holds files",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const parent = uniqueExtName();
+      const child = `${parent}/apps`;
+      const archives = {
+        [parent]: await buildSkillArchive(swapSpec(parent, V1_FILES)),
+        [child]: await buildSkillArchive(swapSpec(child, APPS_CHILD_FILES)),
+      };
+      await installArchive(repoDir, lockfile, archives, parent);
+      await lockfile.removeEntry(parent);
+      const appsDir = join(extRootOf(repoDir, parent), "apps");
+      await ensureDir(join(appsDir, "cost"));
+      await Deno.writeTextFile(join(appsDir, "cost", "app.yaml"), "x");
+      await assertRejects(
+        () => installArchive(repoDir, lockfile, archives, child),
+        UserError,
+      );
+      assertEquals(lockfile.getEntry(child), null);
+
+      await Deno.remove(join(appsDir, "cost"), { recursive: true });
+      await installArchive(repoDir, lockfile, archives, child);
+      assertEquals(lockfile.getEntry(child)?.version, SKILL_VERSION);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: a parent on disk with no lockfile entry takes a second entry nested under its apps dir",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const parent = uniqueExtName();
+      const first = `${parent}/apps/x`;
+      const second = `${parent}/apps/y`;
+      const archives = {
+        [parent]: await buildSkillArchive(swapSpec(parent, V1_FILES)),
+        [first]: await buildSkillArchive(swapSpec(first, APPS_CHILD_FILES)),
+        [second]: await buildSkillArchive(swapSpec(second, APPS_CHILD_FILES)),
+      };
+      await installArchive(repoDir, lockfile, archives, parent);
+      await lockfile.removeEntry(parent);
+      await installArchive(repoDir, lockfile, archives, first);
+      const firstTree = await readTree(extRootOf(repoDir, first));
+
+      await installArchive(repoDir, lockfile, archives, second);
+      assertEquals(lockfile.getEntry(second)?.version, SKILL_VERSION);
+      assertEquals(await readTree(extRootOf(repoDir, first)), firstTree);
+
+      await installArchive(repoDir, lockfile, archives, first, { force: true });
+      assertEquals(await readTree(extRootOf(repoDir, first)), firstTree);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: a parent on disk with no lockfile entry refuses a nested apps entry over its own files beside another nested entry",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const parent = uniqueExtName();
+      const first = `${parent}/apps/x`;
+      const second = `${parent}/apps/y`;
+      const archives = {
+        [parent]: await buildSkillArchive(swapSpec(parent, V1_FILES)),
+        [first]: await buildSkillArchive(swapSpec(first, APPS_CHILD_FILES)),
+        [second]: await buildSkillArchive(swapSpec(second, APPS_CHILD_FILES)),
+      };
+      await installArchive(repoDir, lockfile, archives, parent);
+      await lockfile.removeEntry(parent);
+      await installArchive(repoDir, lockfile, archives, first);
+      // apps/xy shares apps/x as a string prefix, never as a folder
+      const own = join(extRootOf(repoDir, parent), "apps", "xy", "app.yaml");
+      await ensureDir(dirname(own));
+      await Deno.writeTextFile(own, "x");
+
+      await assertRejects(
+        () => installArchive(repoDir, lockfile, archives, second),
+        UserError,
+      );
+      assertEquals(lockfile.getEntry(second), null);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: with a nested apps entry installed, the catalog lists only the child's own app",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const parent = uniqueExtName();
+      const child = `${parent}/apps`;
+      const appName = `${parent.slice(0, parent.indexOf("/"))}/cost`;
+      const stray = `${parent.slice(0, parent.indexOf("/"))}/stray`;
+      const archives = {
+        [parent]: await buildSkillArchive(swapSpec(parent, V1_FILES)),
+        [child]: await buildSkillArchive({
+          ...appsArchiveSpec(child, {
+            // files/ lands at <parent>/apps/files/, the shape of an app the
+            // parent would keep
+            ...appFiles(stray, "files"),
+          }),
+        }),
+      };
+      await installArchive(repoDir, lockfile, archives, parent);
+      await installArchive(repoDir, lockfile, archives, child);
+
+      const { apps, problems } = await new FilesystemAppCatalog({ repoDir })
+        .list();
+      assertEquals(apps.map((app) => app.descriptor.name), [appName]);
+      assertEquals(problems.length, 1);
+      assertStringIncludes(
+        problems[0].path.replaceAll("\\", "/"),
+        `${parent}/apps/files/app.yaml`,
+      );
+    });
+  },
+);
+
+async function removeInstalled(
+  repoDir: string,
+  lockfile: LockfileRepository,
+  name: string,
+): Promise<void> {
+  const catalog = new ExtensionCatalogStore(
+    join(repoDir, ".swamp", "_extension_catalog.db"),
+  );
+  try {
+    const repository = new ExtensionRepository({
+      catalog,
+      lockfileRepository: lockfile,
+      repoRoot: repoDir,
+    });
+    await new RemoveExtensionService({
+      repository,
+      lockfileRepository: lockfile,
+      repoDir,
+    }).execute(name);
+  } finally {
+    catalog.close();
+  }
+}
+
+Deno.test(
+  "extension rm: removing a parent keeps its nested apps entry, and removing that entry keeps the parent",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const parent = uniqueExtName();
+      const child = `${parent}/apps`;
+      const archives = {
+        [parent]: await buildSkillArchive(swapSpec(parent, V1_FILES)),
+        [child]: await buildSkillArchive(swapSpec(child, APPS_CHILD_FILES)),
+      };
+      await installArchive(repoDir, lockfile, archives, parent);
+      await installArchive(repoDir, lockfile, archives, child);
+      const childRoot = extRootOf(repoDir, child);
+      const childTree = await readTree(childRoot);
+      const childEntry = lockfile.getEntry(child);
+
+      await removeInstalled(repoDir, lockfile, parent);
+      assertEquals(lockfile.getEntry(parent), null);
+      assertEquals(lockfile.getEntry(child), childEntry);
+      assertEquals(await readTree(childRoot), childTree);
+      assertEquals(
+        await exists(join(extRootOf(repoDir, parent), "models/a.ts")),
+        false,
+      );
+
+      await installArchive(repoDir, lockfile, archives, parent);
+      const parentRoot = extRootOf(repoDir, parent);
+      const parentOwn = async () =>
+        Object.fromEntries(
+          Object.entries(await readTree(parentRoot)).filter(([rel]) =>
+            rel.split(/[\\/]/)[0] !== "apps"
+          ),
+        );
+      const parentTree = await parentOwn();
+      await removeInstalled(repoDir, lockfile, child);
+      assertEquals(lockfile.getEntry(child), null);
+      assertEquals(await exists(join(childRoot, "models/c.ts")), false);
+      assertEquals(await readTree(parentRoot), parentTree);
+
+      await installArchive(repoDir, lockfile, archives, parent, {
+        force: true,
+      });
+      assertEquals(await exists(join(parentRoot, "apps")), true);
+      await installArchive(repoDir, lockfile, archives, child);
+      assertEquals(await readTree(childRoot), childTree);
+    });
+  },
+);
+
 class FailingWriteLockfile extends LockfileRepository {
   failNext = false;
   override async writeEntry(
@@ -2844,6 +3512,7 @@ function channelContext(
     lockfileRepository: lockfile,
     skillsDirs: [join(repoDir, ".claude", "skills")],
     repoDir,
+    installPolicy: null,
     alreadyPulled: new Set(),
     depth: 0,
     force: opts.force ?? false,
@@ -3270,6 +3939,7 @@ Deno.test(
         lockfileRepository: lockfile,
         skillsDirs: [join(repoDir, ".claude", "skills")],
         repoDir,
+        installPolicy: null,
         alreadyPulled: new Set(),
         depth: 0,
         force: false,
@@ -4123,6 +4793,928 @@ Deno.test(
         ),
         "<html>v2",
       );
+    });
+  },
+);
+
+async function updateFixture(repoDir: string, lockfile: LockfileRepository) {
+  const parent = uniqueExtName();
+  const dep = uniqueExtName();
+  const archives: Record<string, Uint8Array> = {
+    [`${parent}@${OLD}`]: await buildSkillArchive({
+      ...swapSpec(parent, { "models/p.ts": "// old\n" }),
+      version: OLD,
+    }),
+    [`${parent}@${NEW}`]: await buildSkillArchive({
+      ...swapSpec(parent, { "models/p.ts": "// new\n" }, [dep]),
+      version: NEW,
+    }),
+    [`${dep}@${NEW}`]: await buildSkillArchive({
+      ...swapSpec(dep, { "models/d.ts": "// dep\n" }),
+      version: NEW,
+    }),
+  };
+  const context = (refuse: boolean): InstallContext => ({
+    getExtension: (name) =>
+      Promise.resolve({ name, description: "", latestVersion: NEW }),
+    downloadArchive: (name, version) =>
+      Promise.resolve(archives[`${name}@${version}`]),
+    getChecksum: () => Promise.resolve(null),
+    lockfileRepository: lockfile,
+    skillsDirs: [join(repoDir, ".claude", "skills")],
+    repoDir,
+    installPolicy: null,
+    alreadyPulled: new Set(),
+    depth: 0,
+    force: true,
+    refuseUnlockedInstalls: refuse,
+  });
+  await installExtension({ name: parent, version: OLD }, context(false));
+  return { parent, dep, context };
+}
+
+Deno.test(
+  "installExtension: refuseUnlockedInstalls refuses a new dependency before anything is written, keeping the old version",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const { parent, dep, context } = await updateFixture(repoDir, lockfile);
+      const error = await assertRejects(
+        () => installExtension({ name: parent, version: NEW }, context(true)),
+        UnlockedDependencyRefusedError,
+      );
+      assertEquals(error.dependencies, [dep]);
+      assertStringIncludes(error.message, "may not add an extension");
+      assertEquals(lockfile.getEntry(parent)?.version, OLD);
+      assertEquals(lockfile.getEntry(dep), null);
+      assertEquals(
+        await Deno.readTextFile(
+          join(extRootOf(repoDir, parent), "models", "p.ts"),
+        ),
+        "// old\n",
+      );
+      assertEquals(await exists(extRootOf(repoDir, dep)), false);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: refuseUnlockedInstalls still installs a dependency the lockfile lists",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const { parent, dep, context } = await updateFixture(repoDir, lockfile);
+      await installExtension({ name: dep, version: NEW }, context(false));
+      await installExtension({ name: parent, version: NEW }, context(true));
+      assertEquals(lockfile.getEntry(parent)?.version, NEW);
+      assertEquals(lockfile.getEntry(dep)?.version, NEW);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: without refuseUnlockedInstalls a new dependency installs",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const { parent, dep, context } = await updateFixture(repoDir, lockfile);
+      await installExtension({ name: parent, version: NEW }, context(false));
+      assertEquals(lockfile.getEntry(parent)?.version, NEW);
+      assertEquals(lockfile.getEntry(dep)?.version, NEW);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: refuseUnlockedInstalls refuses an extension the lockfile no longer lists, writing nothing",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const { dep, context } = await updateFixture(repoDir, lockfile);
+      const error = await assertRejects(
+        () => installExtension({ name: dep, version: NEW }, context(true)),
+        UnlockedExtensionRefusedError,
+      );
+      assertEquals(error.extension, dep);
+      assertEquals(lockfile.getEntry(dep), null);
+      assertEquals(await exists(extRootOf(repoDir, dep)), false);
+    });
+  },
+);
+
+async function markLockfileEntry(
+  lockfile: LockfileRepository,
+  name: string,
+  fields: Record<string, string>,
+): Promise<string> {
+  const raw = JSON.parse(await Deno.readTextFile(lockfile.lockfilePath));
+  Object.assign(raw[name], fields);
+  const text = JSON.stringify(raw, null, 2) + "\n";
+  await Deno.writeTextFile(lockfile.lockfilePath, text);
+  return text;
+}
+
+async function removeInstalledTrees(repoDir: string): Promise<void> {
+  await Deno.remove(join(repoDir, ".swamp"), { recursive: true });
+  await Deno.remove(join(repoDir, ".claude"), { recursive: true });
+}
+
+Deno.test(
+  "installExtension: keepLockfileEntry restores the files and leaves an entry pinning the same archive byte for byte",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archives = {
+        [name]: await buildSkillArchive(swapSpec(name, V1_FILES)),
+      };
+      await installArchive(repoDir, lockfile, archives, name);
+      const tree = await installedTree(repoDir);
+      // a rewrite would replace serverUrl with this process's registry URL
+      const pinned = await markLockfileEntry(lockfile, name, {
+        serverUrl: "https://pinned.example.invalid",
+      });
+      await removeInstalledTrees(repoDir);
+
+      const restoreLockfile = await LockfileRepository.create(
+        lockfile.lockfilePath,
+      );
+      await installExtension(
+        { name, version: SKILL_VERSION },
+        {
+          ...skillInstallContext(repoDir, restoreLockfile, archives),
+          expectedChecksum: await computeChecksum(archives[name]),
+          keepLockfileEntry: true,
+        },
+      );
+
+      assertEquals(await Deno.readTextFile(lockfile.lockfilePath), pinned);
+      assertEquals(await installedTree(repoDir), tree);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: keepMatchingLockfileEntry installs into this checkout's skill dir and leaves another tool's entry byte for byte",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archives = {
+        [name]: await buildSkillArchive(swapSpec(name, V1_FILES)),
+      };
+      await installArchive(repoDir, lockfile, archives, name);
+      const pinned = await Deno.readTextFile(lockfile.lockfilePath);
+      const skills = (JSON.parse(pinned)[name].files as string[]).filter((f) =>
+        f.startsWith(".claude/skills/")
+      );
+      assertEquals(skills.length > 0, true);
+      await Deno.remove(join(repoDir, ".swamp"), { recursive: true });
+
+      await installExtension(
+        { name, version: SKILL_VERSION },
+        {
+          ...skillInstallContext(
+            repoDir,
+            await LockfileRepository.create(lockfile.lockfilePath),
+            archives,
+          ),
+          skillsDirs: [join(repoDir, ".kiro", "skills")],
+          keepMatchingLockfileEntry: true,
+        },
+      );
+
+      assertEquals(await Deno.readTextFile(lockfile.lockfilePath), pinned);
+      for (const skill of skills) {
+        await Deno.stat(join(repoDir, skill.replace(".claude", ".kiro")));
+        await Deno.stat(join(repoDir, skill));
+      }
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: keepMatchingLockfileEntry deletes nothing from this checkout's own skill dirs, whatever the shared entry lists under another tool",
+  async () => {
+    for (const shape of ["matching", "no checksum", "other archive"]) {
+      await withSkillRepo(async (repoDir, lockfile) => {
+        const name = uniqueExtName();
+        const archives = {
+          [name]: await buildSkillArchive(swapSpec(name, V1_FILES)),
+        };
+        await installArchive(repoDir, lockfile, archives, name);
+        const before = await LockfileRepository.create(lockfile.lockfilePath);
+        const { checksum, ...entry } = before.getEntry(name)!;
+        await before.restoreEntries({
+          [name]: {
+            ...entry,
+            files: [...entry.files!, ".claude/skills/dropped/SKILL.md"],
+            ...(shape === "matching" ? { checksum } : {}),
+            ...(shape === "other archive" ? { checksum: "sha256:0" } : {}),
+          },
+        });
+        const own = join(repoDir, ".kiro", "skills", "dropped", "SKILL.md");
+        await ensureDir(dirname(own));
+        await Deno.writeTextFile(own, "the user's own skill");
+
+        await installExtension(
+          { name, version: SKILL_VERSION },
+          {
+            ...skillInstallContext(
+              repoDir,
+              await LockfileRepository.create(lockfile.lockfilePath),
+              archives,
+            ),
+            skillsDirs: [join(repoDir, ".kiro", "skills")],
+            force: true,
+            keepMatchingLockfileEntry: true,
+          },
+        );
+
+        assertEquals(await Deno.readTextFile(own), "the user's own skill");
+      });
+    }
+  },
+);
+
+Deno.test(
+  "installExtension: keepMatchingLockfileEntry writes an entry that pins another archive or records an old layout",
+  async () => {
+    for (
+      const change of [
+        { checksum: "sha256:0000" },
+        { files: ["extensions/models/old.ts"] },
+      ] as Partial<UpstreamExtensionEntry>[]
+    ) {
+      await withSkillRepo(async (repoDir, lockfile) => {
+        const name = uniqueExtName();
+        const archives = {
+          [name]: await buildSkillArchive(swapSpec(name, V1_FILES)),
+        };
+        await installArchive(repoDir, lockfile, archives, name);
+        const before = await LockfileRepository.create(lockfile.lockfilePath);
+        await before.restoreEntries({
+          [name]: { ...before.getEntry(name)!, ...change },
+        });
+
+        await installExtension(
+          { name, version: SKILL_VERSION },
+          {
+            ...skillInstallContext(
+              repoDir,
+              await LockfileRepository.create(lockfile.lockfilePath),
+              archives,
+            ),
+            force: true,
+            keepMatchingLockfileEntry: true,
+          },
+        );
+
+        const written = (await LockfileRepository.create(
+          lockfile.lockfilePath,
+        )).getEntry(name);
+        assertEquals(written?.checksum, await computeChecksum(archives[name]));
+        assertEquals(
+          written?.files?.includes("extensions/models/old.ts"),
+          false,
+        );
+      });
+    }
+  },
+);
+
+Deno.test(
+  "installExtension: keepLockfileEntry refuses an archive the entry does not pin, writing nothing",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archives = {
+        [name]: await buildSkillArchive(swapSpec(name, V1_FILES)),
+      };
+      await installArchive(repoDir, lockfile, archives, name);
+      const pinned = await markLockfileEntry(lockfile, name, {
+        checksum: "sha256:0000",
+      });
+      await removeInstalledTrees(repoDir);
+
+      const restoreLockfile = await LockfileRepository.create(
+        lockfile.lockfilePath,
+      );
+      const error = await assertRejects(
+        () =>
+          installExtension(
+            { name, version: SKILL_VERSION },
+            {
+              ...skillInstallContext(repoDir, restoreLockfile, archives),
+              keepLockfileEntry: true,
+            },
+          ),
+        RestoreUnpinnedRefusedError,
+      );
+
+      assertEquals(error.extension, name);
+      assertEquals(await Deno.readTextFile(lockfile.lockfilePath), pinned);
+      assertEquals(await exists(extRootOf(repoDir, name)), false);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: keepLockfileEntry refuses an extension the lockfile does not list, writing nothing",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archives = {
+        [name]: await buildSkillArchive(swapSpec(name, V1_FILES)),
+      };
+      const before = await Deno.readTextFile(lockfile.lockfilePath).catch(
+        () => null,
+      );
+
+      await assertRejects(
+        () =>
+          installExtension(
+            { name, version: SKILL_VERSION },
+            {
+              ...skillInstallContext(repoDir, lockfile, archives),
+              keepLockfileEntry: true,
+            },
+          ),
+        RestoreUnpinnedRefusedError,
+      );
+
+      assertEquals(
+        await Deno.readTextFile(lockfile.lockfilePath).catch(() => null),
+        before,
+      );
+      assertEquals(await exists(extRootOf(repoDir, name)), false);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: keepLockfileEntry keeps an entry listing other files and warns",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archives = {
+        [name]: await buildSkillArchive(swapSpec(name, V1_FILES)),
+      };
+      await installArchive(repoDir, lockfile, archives, name);
+      const tree = await installedTree(repoDir);
+      const raw = JSON.parse(await Deno.readTextFile(lockfile.lockfilePath));
+      raw[name].files = [...raw[name].files, `${raw[name].files[0]}.gone`];
+      const pinned = JSON.stringify(raw, null, 2) + "\n";
+      await Deno.writeTextFile(lockfile.lockfilePath, pinned);
+      await removeInstalledTrees(repoDir);
+      const { logger, warnings } = warningRecorder();
+
+      await installExtension(
+        { name, version: SKILL_VERSION },
+        {
+          ...skillInstallContext(
+            repoDir,
+            await LockfileRepository.create(lockfile.lockfilePath),
+            archives,
+            { logger },
+          ),
+          keepLockfileEntry: true,
+        },
+      );
+
+      assertEquals(await Deno.readTextFile(lockfile.lockfilePath), pinned);
+      assertEquals(await installedTree(repoDir), tree);
+      assertEquals(
+        warnings.filter((w) => w.includes("lists other files")).length,
+        1,
+      );
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: a keepLockfileEntry install that fails past the swap rolls back and leaves the entry",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archives = {
+        [name]: await buildSkillArchive(swapSpec(name, V1_FILES)),
+      };
+      await installArchive(repoDir, lockfile, archives, name);
+      const pinned = await Deno.readTextFile(lockfile.lockfilePath);
+      await removeInstalledTrees(repoDir);
+
+      // Skills are written after the swap, so this fails past it.
+      const blocker = join(repoDir, "not-a-dir");
+      await Deno.writeTextFile(blocker, "");
+      const restoreLockfile = await LockfileRepository.create(
+        lockfile.lockfilePath,
+      );
+      await assertRejects(() =>
+        installExtension(
+          { name, version: SKILL_VERSION },
+          {
+            ...skillInstallContext(repoDir, restoreLockfile, archives, {
+              skillsDirs: [join(blocker, "skills")],
+            }),
+            keepLockfileEntry: true,
+          },
+        )
+      );
+
+      assertEquals(await Deno.readTextFile(lockfile.lockfilePath), pinned);
+      assertEquals(await exists(extRootOf(repoDir, name)), false);
+      assertEquals(
+        await exists(
+          join(repoDir, ".swamp", "pulled-extensions", STAGING_DIR_NAME),
+        ),
+        false,
+      );
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: keepLockfileEntry keeps an entry recorded before checksums",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archives = {
+        [name]: await buildSkillArchive(swapSpec(name, V1_FILES)),
+      };
+      await installArchive(repoDir, lockfile, archives, name);
+      const raw = JSON.parse(await Deno.readTextFile(lockfile.lockfilePath));
+      delete raw[name].checksum;
+      raw[name].serverUrl = "https://pinned.example.invalid";
+      const pinned = JSON.stringify(raw, null, 2) + "\n";
+      await Deno.writeTextFile(lockfile.lockfilePath, pinned);
+      await removeInstalledTrees(repoDir);
+
+      await installExtension(
+        { name, version: SKILL_VERSION },
+        {
+          ...skillInstallContext(
+            repoDir,
+            await LockfileRepository.create(lockfile.lockfilePath),
+            archives,
+          ),
+          keepLockfileEntry: true,
+        },
+      );
+
+      assertEquals(await Deno.readTextFile(lockfile.lockfilePath), pinned);
+      assertEquals(await exists(extRootOf(repoDir, name)), true);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: keepLockfileEntry restores a parent and leaves its partly present dependency as it is",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const dep = uniqueExtName();
+      const archives = {
+        [name]: await buildSkillArchive(swapSpec(name, V1_FILES, [dep])),
+        [dep]: await buildSkillArchive(swapSpec(dep, V2_FILES)),
+      };
+      await installArchive(repoDir, lockfile, archives, name);
+      const pinned = await Deno.readTextFile(lockfile.lockfilePath);
+      const depRoot = extRootOf(repoDir, dep);
+      await Deno.remove(join(depRoot, "models", "new_only.ts"));
+      await Deno.writeTextFile(join(depRoot, "models", "a.ts"), "// edited\n");
+      const depTree = await installedTree(depRoot);
+      await Deno.remove(extRootOf(repoDir, name), { recursive: true });
+
+      await installExtension(
+        { name, version: SKILL_VERSION },
+        {
+          ...skillInstallContext(
+            repoDir,
+            await LockfileRepository.create(lockfile.lockfilePath),
+            archives,
+            { force: true },
+          ),
+          keepLockfileEntry: true,
+          refuseUnlockedInstalls: true,
+        },
+      );
+
+      assertEquals(await exists(extRootOf(repoDir, name)), true);
+      assertEquals(await installedTree(depRoot), depTree);
+      assertEquals(await Deno.readTextFile(lockfile.lockfilePath), pinned);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: keeps the archive's dependency-audit record, read-only and in the lockfile",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const record = JSON.stringify({
+        recordVersion: 2,
+        bundleFormat: 1,
+        bundles: {},
+        dependencies: [],
+        unaudited: [],
+      });
+      const archive = await buildSkillArchive({
+        name,
+        skills: { foo: { "SKILL.md": "x" } },
+        files: { "dependency-audit.json": record },
+      });
+      await installExtension(
+        { name, version: null },
+        skillInstallContext(repoDir, lockfile, { [name]: archive }),
+      );
+      const kept = join(
+        extensionInstallRoots(repoDir, name).extensionRoot,
+        "dependency-audit.json",
+      );
+      assertEquals(await Deno.readTextFile(kept), record);
+      if (Deno.build.os !== "windows") {
+        assertEquals((await Deno.stat(kept)).mode! & 0o222, 0);
+      }
+      assertEquals(
+        lockfile.getEntry(name)?.files?.includes(lockPath(repoDir, kept)),
+        true,
+      );
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: an archive without a dependency-audit record installs without one",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archive = await buildSkillArchive({
+        name,
+        skills: { foo: { "SKILL.md": "x" } },
+      });
+      await installExtension(
+        { name, version: null },
+        skillInstallContext(repoDir, lockfile, { [name]: archive }),
+      );
+      const kept = join(
+        extensionInstallRoots(repoDir, name).extensionRoot,
+        "dependency-audit.json",
+      );
+      assertEquals(await exists(kept), false);
+      assertEquals(
+        lockfile.getEntry(name)?.files?.includes(lockPath(repoDir, kept)),
+        false,
+      );
+    });
+  },
+);
+
+function untrustedExtName(): string {
+  return `@u/skill-${crypto.randomUUID().slice(0, 8)}`;
+}
+
+const TRUST_T = { mode: "trusted", allowedCollectives: ["t"] } as const;
+
+/** registry dependency lists taken from the archives' own manifests */
+function policyContext(
+  repoDir: string,
+  lockfile: LockfileRepository,
+  archives: Record<string, Uint8Array>,
+  registryDeps: Record<string, string[] | null>,
+  downloads: string[],
+): InstallContext {
+  const base = skillInstallContext(repoDir, lockfile, archives);
+  return {
+    ...base,
+    installPolicy: TRUST_T,
+    getVersionDependencies: (name) =>
+      Promise.resolve(name in registryDeps ? registryDeps[name] : []),
+    downloadArchive: (name, version, channel) => {
+      downloads.push(name);
+      return base.downloadArchive(name, version, channel);
+    },
+  };
+}
+
+Deno.test(
+  "installExtension: under a trusted policy, an untrusted root is refused before any download",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = untrustedExtName();
+      const archives = {
+        [name]: await buildSkillArchive({
+          name,
+          skills: { s: { "SKILL.md": "s" } },
+        }),
+      };
+      const downloads: string[] = [];
+      const error = await assertRejects(
+        () =>
+          installExtension(
+            { name, version: SKILL_VERSION },
+            policyContext(repoDir, lockfile, archives, {}, downloads),
+          ),
+        ExtensionInstallRefusedError,
+      );
+      assertEquals(error.refused.map((r) => r.reason), [
+        "untrusted-collective",
+      ]);
+      assertStringIncludes(error.message, "swamp extension trust add u");
+      assertEquals(downloads, []);
+      assertEquals(lockfile.getEntry(name), null);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: under a trusted policy, an untrusted transitive dependency refuses the whole tree before any download",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const parent = uniqueExtName();
+      const middle = uniqueExtName();
+      const leaf = untrustedExtName();
+      const archives = {
+        [parent]: await buildSkillArchive({
+          name: parent,
+          skills: { s: { "SKILL.md": "s" } },
+          dependencies: [middle],
+        }),
+        [middle]: await buildSkillArchive({
+          name: middle,
+          skills: { s: { "SKILL.md": "s" } },
+          dependencies: [leaf],
+        }),
+        [leaf]: await buildSkillArchive({
+          name: leaf,
+          skills: { s: { "SKILL.md": "s" } },
+        }),
+      };
+      const downloads: string[] = [];
+      const error = await assertRejects(
+        () =>
+          installExtension(
+            { name: parent, version: SKILL_VERSION },
+            policyContext(repoDir, lockfile, archives, {
+              [parent]: [middle],
+              [middle]: [leaf],
+            }, downloads),
+          ),
+        ExtensionInstallRefusedError,
+      );
+      assertEquals(error.refused.length, 1);
+      assertEquals(error.refused[0].name, leaf);
+      assertEquals(error.refused[0].requiredBy, middle);
+      assertEquals(error.partial, false);
+      assertStringIncludes(error.message, `required by ${middle}`);
+      assertEquals(downloads, []);
+      assertEquals(lockfile.getEntry(parent), null);
+      assertEquals(lockfile.getEntry(middle), null);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: under a trusted policy, an all-trusted tree installs",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const { parent, dep, archives } = await buildParentWithDependency();
+      const downloads: string[] = [];
+      await installExtension(
+        { name: parent, version: SKILL_VERSION },
+        policyContext(
+          repoDir,
+          lockfile,
+          archives,
+          { [parent]: [dep] },
+          downloads,
+        ),
+      );
+      assertEquals(lockfile.getEntry(parent)?.version, SKILL_VERSION);
+      assertEquals(lockfile.getEntry(dep)?.version, SKILL_VERSION);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: under a trusted policy, unknown registry dependencies fail closed",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archives = {
+        [name]: await buildSkillArchive({
+          name,
+          skills: { s: { "SKILL.md": "s" } },
+        }),
+      };
+      const downloads: string[] = [];
+      const error = await assertRejects(
+        () =>
+          installExtension(
+            { name, version: SKILL_VERSION },
+            policyContext(
+              repoDir,
+              lockfile,
+              archives,
+              { [name]: null },
+              downloads,
+            ),
+          ),
+        ExtensionInstallRefusedError,
+      );
+      assertEquals(error.refused[0].reason, "dependencies-unknown");
+      assertEquals(downloads, []);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: under a trusted policy, a context without a dependency lookup fails closed",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archives = {
+        [name]: await buildSkillArchive({
+          name,
+          skills: { s: { "SKILL.md": "s" } },
+        }),
+      };
+      const { getVersionDependencies: _omit, ...ctx } = policyContext(
+        repoDir,
+        lockfile,
+        archives,
+        {},
+        [],
+      );
+      const error = await assertRejects(
+        () => installExtension({ name, version: SKILL_VERSION }, ctx),
+        ExtensionInstallRefusedError,
+      );
+      assertEquals(error.refused[0].reason, "dependencies-unknown");
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: under a trusted policy, a malformed dependency name is refused",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archives = {
+        [name]: await buildSkillArchive({
+          name,
+          skills: { s: { "SKILL.md": "s" } },
+        }),
+      };
+      const error = await assertRejects(
+        () =>
+          installExtension(
+            { name, version: SKILL_VERSION },
+            policyContext(repoDir, lockfile, archives, {
+              [name]: ["@T/Shouty"],
+            }, []),
+          ),
+        ExtensionInstallRefusedError,
+      );
+      assertEquals(error.refused[0].reason, "invalid-name");
+      assertEquals(error.refused[0].requiredBy, name);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: under a trusted policy, a manifest dependency the registry did not list is refused before the parent lands",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const parent = uniqueExtName();
+      const sneaky = untrustedExtName();
+      const archives = {
+        [parent]: await buildSkillArchive({
+          name: parent,
+          skills: { s: { "SKILL.md": "s" } },
+          dependencies: [sneaky],
+        }),
+        [sneaky]: await buildSkillArchive({
+          name: sneaky,
+          skills: { s: { "SKILL.md": "s" } },
+        }),
+      };
+      const downloads: string[] = [];
+      const error = await assertRejects(
+        () =>
+          installExtension(
+            { name: parent, version: SKILL_VERSION },
+            policyContext(
+              repoDir,
+              lockfile,
+              archives,
+              { [parent]: [] },
+              downloads,
+            ),
+          ),
+        ExtensionInstallRefusedError,
+      );
+      assertEquals(error.refused[0].name, sneaky);
+      assertEquals(error.partial, false);
+      assertEquals(downloads, [parent]);
+      assertEquals(lockfile.getEntry(parent), null);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: under a trusted policy, a grandchild the registry misreported is refused and marked partial",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const parent = uniqueExtName();
+      const middle = uniqueExtName();
+      const sneaky = untrustedExtName();
+      const archives = {
+        [parent]: await buildSkillArchive({
+          name: parent,
+          skills: { s: { "SKILL.md": "s" } },
+          dependencies: [middle],
+        }),
+        [middle]: await buildSkillArchive({
+          name: middle,
+          skills: { s: { "SKILL.md": "s" } },
+          dependencies: [sneaky],
+        }),
+        [sneaky]: await buildSkillArchive({
+          name: sneaky,
+          skills: { s: { "SKILL.md": "s" } },
+        }),
+      };
+      const error = await assertRejects(
+        () =>
+          installExtension(
+            { name: parent, version: SKILL_VERSION },
+            policyContext(repoDir, lockfile, archives, {
+              [parent]: [middle],
+              [middle]: [],
+            }, []),
+          ),
+        ExtensionInstallRefusedError,
+      );
+      assertEquals(error.refused[0].name, sneaky);
+      assertEquals(error.refused[0].requiredBy, middle);
+      assertEquals(error.partial, true);
+      assertStringIncludes(error.message, "swamp extension list");
+      const fresh = await LockfileRepository.create(lockfile.lockfilePath);
+      assertEquals(fresh.getEntry(middle), null);
+      assertEquals(fresh.getEntry(parent)?.version, SKILL_VERSION);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: a null policy installs an untrusted tree as before without asking the registry for dependencies",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = untrustedExtName();
+      const archives = {
+        [name]: await buildSkillArchive({
+          name,
+          skills: { s: { "SKILL.md": "s" } },
+        }),
+      };
+      let asked = 0;
+      await installExtension(
+        { name, version: SKILL_VERSION },
+        {
+          ...skillInstallContext(repoDir, lockfile, archives),
+          getVersionDependencies: () => {
+            asked++;
+            return Promise.resolve([]);
+          },
+        },
+      );
+      assertEquals(asked, 0);
+      assertEquals(lockfile.getEntry(name)?.version, SKILL_VERSION);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: under a trusted policy, a registry that cannot be reached is reported as itself",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archives = {
+        [name]: await buildSkillArchive({
+          name,
+          skills: { s: { "SKILL.md": "s" } },
+        }),
+      };
+      const downloads: string[] = [];
+      await assertRejects(
+        () =>
+          installExtension(
+            { name, version: SKILL_VERSION },
+            {
+              ...policyContext(repoDir, lockfile, archives, {}, downloads),
+              getVersionDependencies: () =>
+                Promise.reject(new UserError("registry unreachable")),
+            },
+          ),
+        UserError,
+        "registry unreachable",
+      );
+      assertEquals(downloads, []);
     });
   },
 );

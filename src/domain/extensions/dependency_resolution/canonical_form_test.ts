@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertThrows } from "@std/assert";
+import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import { UserError } from "../../errors.ts";
 import { applySpecifierRewrites } from "../source_archive_plan.ts";
 import {
@@ -125,5 +125,63 @@ Deno.test("canonicalImportRewrites: a site the graph has no answer for refuses t
     () =>
       canonicalImportRewrites('import x from "npm:other@^1";\n', "m.ts", {}),
     UserError,
+  );
+});
+
+Deno.test("canonicalImportRewrites: a site whose range Deno cannot load names the forms Deno accepts, not a lock", () => {
+  for (
+    const specifier of [
+      "jsr:@std/path@>=1.0.0 <2/types",
+      "npm:ms@^1 || ^2",
+    ]
+  ) {
+    const error = assertThrows(
+      () =>
+        canonicalImportRewrites(
+          `import type { T } from "${specifier}";\n`,
+          "m.ts",
+          {},
+        ),
+      UserError,
+    );
+    assertStringIncludes(
+      error.message,
+      `Deno cannot load ${JSON.stringify(specifier)} (imported from m.ts)`,
+    );
+    assertStringIncludes(error.message, "a caret (^1.2.3)");
+    assertEquals(error.message.includes("commit a lock"), false);
+  }
+});
+
+Deno.test("canonicalTarget: an import-map target whose range Deno cannot load names the forms Deno accepts", () => {
+  const error = assertThrows(
+    () => canonicalTarget("jsr:@std/path@>=1.0.0 <2/types", {}, "m.ts"),
+    UserError,
+  );
+  assertStringIncludes(error.message, "Deno cannot load");
+  assertEquals(error.message.includes("commit a lock"), false);
+});
+
+Deno.test("canonicalImportRewrites: a range Deno loads but the graph cannot pin still asks for a pin or a lock", () => {
+  const error = assertThrows(
+    () =>
+      canonicalImportRewrites('import x from "npm:other@^1";\n', "m.ts", {}),
+    UserError,
+  );
+  assertStringIncludes(error.message, "Pin an exact version, or commit a lock");
+});
+
+Deno.test("canonicalSpecifier: =1.2.3 is an exact pin at pinning, so a type import of it still ships", () => {
+  assertEquals(pinned("npm:ms@=1.0.0"), "npm:ms@1.0.0");
+});
+
+Deno.test("canonicalImportRewrites: a zod import with a range Deno cannot load ships as written", () => {
+  assertEquals(
+    canonicalImportRewrites(
+      'import type { ZodType } from "npm:zod@>=4.0.0";\n',
+      "m.ts",
+      {},
+    ),
+    [],
   );
 });

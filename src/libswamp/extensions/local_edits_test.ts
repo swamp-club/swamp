@@ -241,3 +241,35 @@ Deno.test("detectLocalEditsForExtension: an extra file in the root is a local ed
     );
   });
 });
+
+Deno.test("detectLocalEditsForExtension: a nested entry named only in another lockfile is left out of the digest", async () => {
+  await withRepo(async (repoDir, lockfilePath, extRoot) => {
+    await Deno.mkdir(join(extRoot, "models"), { recursive: true });
+    await Deno.writeTextFile(join(extRoot, "models", "foo.ts"), "content");
+    const anchor = await readInstalledExtensionDigest(extRoot);
+    assert(anchor !== null);
+    await writeLockfile(lockfilePath, {
+      version: "1.0.0",
+      pulledAt: new Date().toISOString(),
+      filesChecksum: anchor,
+    });
+    const nested = join(extRoot, "child");
+    await Deno.mkdir(nested, { recursive: true });
+    await Deno.writeTextFile(join(nested, "manifest.yaml"), "name: child");
+
+    assertEquals(
+      await detectLocalEditsForExtension(repoDir, EXT_NAME, lockfilePath),
+      "mismatch",
+    );
+    assertEquals(
+      await detectLocalEditsForExtension(
+        repoDir,
+        EXT_NAME,
+        lockfilePath,
+        undefined,
+        [`${EXT_NAME}/child`],
+      ),
+      "match",
+    );
+  });
+});

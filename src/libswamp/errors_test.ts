@@ -30,6 +30,12 @@ import {
   isLapsedServeRequest,
   V3StorageUnreachableError,
 } from "../domain/datastore_v3/writer_lease.ts";
+import {
+  carryModelWording,
+  wordedError,
+  wordedText,
+} from "../domain/behavior_wording.ts";
+import { sanitizeErrorForClient } from "../serve/handlers/shared.ts";
 import { StepStartUnrecordedError } from "../domain/workflows/step_start.ts";
 import {
   ServeLeaseLapsedLatch,
@@ -38,9 +44,12 @@ import {
 } from "../infrastructure/datastore_v3/serve_upstream_errors.ts";
 import {
   alreadyExists,
+  behaviorOrphaned,
   cancelled,
+  dataServiceError,
   datastoreOutageOf,
   invalidApiKey,
+  isDataServiceFallback,
   isSwampError,
   notAuthenticated,
   notFound,
@@ -227,4 +236,140 @@ Deno.test("datastoreOutageOf: undefined without an outage in the chain", () => {
   assertEquals(datastoreOutageOf(new Error("boom")), undefined);
   assertEquals(datastoreOutageOf("boom"), undefined);
   assertEquals(datastoreOutageOf(undefined), undefined);
+});
+
+Deno.test("behaviorOrphaned: names reconnect where it works, only data prune where it refuses", () => {
+  const one = [{
+    modelType: "command/shell",
+    modelId: "46407732-d828-4573-a35b-d95c86faa7ef",
+    modelName: "item-1",
+  }];
+  const two = [...one, {
+    modelType: "command/shell",
+    modelId: "5ba68ae4-0a0e-4263-843f-cf2ef42c21e6",
+    modelName: "item-1",
+  }];
+
+  const v2 = behaviorOrphaned("item-1", one);
+  assertEquals(v2.code, "behavior_orphaned");
+  assertEquals(
+    v2.message.endsWith(
+      "Run 'swamp behavior reconnect item-1' to bind the name to that id, or 'swamp data prune' to delete that data and start afresh.",
+    ),
+    true,
+  );
+  assertEquals(
+    behaviorOrphaned("item-1", two).message.includes(
+      "'swamp behavior reconnect item-1 --id <id>'",
+    ),
+    true,
+  );
+
+  for (const owners of [one, two]) {
+    const v3 = behaviorOrphaned("item-1", owners, false);
+    assertEquals(v3.code, "behavior_orphaned");
+    assertEquals(v3.message.includes("reconnect"), false);
+    assertEquals(
+      v3.message.endsWith(
+        "Run 'swamp data prune' to delete that data and start afresh.",
+      ),
+      true,
+    );
+  }
+  const byId = behaviorOrphaned(one[0].modelId, one, false);
+  assertEquals(
+    byId.message.startsWith(
+      `No behavior definition holds id ${
+        one[0].modelId
+      }, but data for item-1 (command/shell) is recorded under it.`,
+    ),
+    true,
+  );
+  assertEquals(byId.message.includes("reconnect"), false);
+});
+
+Deno.test("behaviorOrphaned: when the datastore could not be checked, nothing that deletes data is suggested", () => {
+  const error = behaviorOrphaned(
+    "item-1",
+    [{
+      modelType: "command/shell",
+      modelId: "46407732-d828-4573-a35b-d95c86faa7ef",
+      modelName: "item-1",
+    }],
+    true,
+    true,
+  );
+  assertEquals(error.code, "behavior_orphaned");
+  assertEquals(error.message.includes("prune"), false);
+  assertEquals(error.message.includes("reconnect"), false);
+  assertEquals(
+    error.message.endsWith(
+      "This checkout could not reach the datastore, so the definition may be there: run the command again once the datastore is reachable.",
+    ),
+    true,
+  );
+});
+
+Deno.test("isDataServiceFallback: marks only the generic fallback, unseen by JSON", () => {
+  const fallback = dataServiceError(new UserError("No data named x"));
+  assertEquals(fallback.code, "validation_failed");
+  assertEquals(isDataServiceFallback(fallback), true);
+  assertEquals(
+    JSON.stringify(fallback),
+    JSON.stringify(validationFailed("No data named x")),
+  );
+  assertEquals(
+    isDataServiceFallback(
+      dataServiceError(new UserError("reserved", "lifecycle_reserved")),
+    ),
+    false,
+  );
+  assertEquals(isDataServiceFallback(validationFailed("shared")), false);
+  assertEquals(isDataServiceFallback(notFound("Behavior", "x")), false);
+});
+
+Deno.test("isDataServiceFallback: the mark survives carrying model wording", () => {
+  const thrown = wordedError(wordedText((w) => `No ${w.noun} named x`));
+  const carried = carryModelWording(thrown, dataServiceError(thrown));
+  assertEquals(isDataServiceFallback(carried), true);
+});
+
+Deno.test("behaviorOrphaned: while a definition file cannot be read, it is named and nothing that deletes data is suggested", () => {
+  for (const reconnectable of [true, false]) {
+    for (const unchecked of [true, false]) {
+      const error = behaviorOrphaned(
+        "sh1",
+        [{ modelType: "command/shell", modelId: "id-1", modelName: "sh1" }],
+        reconnectable,
+        unchecked,
+        { text: "models/sh1.yaml (empty)", paths: ["models/sh1.yaml"] },
+      );
+      assertEquals(errorPaths(userErrorFromSwampError(error)), [
+        "models/sh1.yaml",
+      ]);
+      assertEquals(error.code, "behavior_orphaned");
+      assertEquals(error.message.includes("prune"), false);
+      assertEquals(error.message.includes("reconnect"), false);
+      assertEquals(
+        error.message.endsWith(
+          "The definition may be in a file that could not be read: models/sh1.yaml (empty). Fix or restore each file, then run the command again.",
+        ),
+        true,
+      );
+    }
+  }
+});
+
+Deno.test("behaviorOrphaned: serve passes the message naming an unreadable file on to its client", () => {
+  const { message } = behaviorOrphaned(
+    "sh1",
+    [{ modelType: "command/shell", modelId: "id-1", modelName: "sh1" }],
+    false,
+    false,
+    {
+      text: ".swamp/auto-definitions/command/shell/sh1.yaml (empty)",
+      paths: [".swamp/auto-definitions/command/shell/sh1.yaml"],
+    },
+  );
+  assertEquals(sanitizeErrorForClient(new Error(message)), message);
 });

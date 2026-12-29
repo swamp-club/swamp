@@ -28,6 +28,9 @@ task:
   inspect them.
 - Inputs are routed between global args and method args using the type's schemas
   (method args take precedence on ambiguous keys).
+- A step that gives any global argument must give all it needs: ones it leaves
+  out are dropped from the auto-created definition. A step that gives none keeps
+  the stored ones.
 - An optional `globalArgs` field passes global arguments explicitly, bypassing
   the implicit routing. When present, `inputs` are treated as method arguments
   only. `globalArgs` is only valid with direct type execution.
@@ -52,6 +55,29 @@ distinct configuration:
     inputs:
       version: ${{ inputs.version }}
 ```
+
+## Tag the Created Behavior
+
+Use `definitionTags` to tag the behavior the step creates, e.g. so a lifecycle
+attached with `select.tags` gates it from its first method:
+
+```yaml
+task:
+  type: behavior
+  behaviorType: "@acme/work-item"
+  behaviorName: "item-${{ inputs.id }}"
+  methodName: open
+  definitionTags:
+    factory: my-team
+    env: ${{ inputs.env }}
+```
+
+- Set only when the step creates the behavior. An existing one keeps its tags
+  and the step logs a warning; add them with `swamp behavior edit <name>`.
+- Values are text and may hold expressions. An empty or secret value fails the
+  step.
+- `tags` is not a task field, and workflow tags or `run --tag` tag the run's
+  data, not the behavior.
 
 ## forEach Support
 

@@ -17,13 +17,22 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects } from "@std/assert";
+import type { AdoptResult } from "../../domain/models/lifecycle_adopt.ts";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { z } from "zod";
 import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
 import { modelGet, type ModelGetDeps, type ModelGetEvent } from "./get.ts";
 import { userErrorFromSwampError } from "../errors.ts";
+import { Definition } from "../../domain/definitions/definition.ts";
+import { ModelType } from "../../domain/models/model_type.ts";
+import type { Logger } from "@logtape/logtape";
 import { messageFor } from "../../domain/behavior_wording.ts";
+import {
+  LifecycleDefinitionSchema,
+  lifecycleGraph,
+} from "../../domain/models/lifecycle.ts";
+import { modelRegistry } from "../../domain/models/model.ts";
 
 function completedData(events: ModelGetEvent[]) {
   const completed = events.find((e) => e.kind === "completed");
@@ -520,4 +529,494 @@ Deno.test("modelGet: without byId uses the name-first lookup", async () => {
 
   assertEquals(completedData(events).id, "def-1");
   assertEquals(idLookups, 0);
+});
+
+const STORED_TYPE = ModelType.create("test/stored");
+const VAULT_REFERENCE = "${{ vault.get('prod', 'token') }}";
+
+async function storedReply(
+  data: Parameters<typeof Definition.create>[0],
+  options: {
+    allowed?: boolean;
+    modelDef?: object;
+  } = {},
+) {
+  const definition = Definition.create(data);
+  const asked: [Definition, ModelType][] = [];
+  const reply = completedData(
+    await collect<ModelGetEvent>(
+      modelGet(
+        createLibSwampContext(),
+        makeDeps({
+          lookupResult: { definition, type: STORED_TYPE },
+          modelDef: options.modelDef,
+        }),
+        definition.name,
+        options.allowed === undefined ? {} : {
+          mayReturnDefinition: (...args) => {
+            asked.push(args);
+            return options.allowed!;
+          },
+        },
+      ),
+    ),
+  );
+  return { definition, reply, asked };
+}
+
+const STORED_MODEL_DEF = {
+  version: "2026.01.01.1",
+  globalArguments: z.object({ token: z.string().meta({ sensitive: true }) }),
+  methods: {},
+};
+
+Deno.test("modelGet: returns the stored definition only when the predicate allows the definition it loaded", async () => {
+  const data = {
+    name: "stored",
+    globalArguments: { token: VAULT_REFERENCE },
+    inputs: { properties: { size: { type: "string" as const } } },
+    checks: { skip: ["slow"] },
+  };
+  const modelDef = STORED_MODEL_DEF;
+  const allowed = await storedReply(data, { allowed: true, modelDef });
+  assertEquals(allowed.asked, [[allowed.definition, STORED_TYPE]]);
+  assertEquals(
+    allowed.reply.definition,
+    JSON.parse(JSON.stringify({
+      ...allowed.definition.toData(),
+      type: STORED_TYPE.normalized,
+    })),
+  );
+  assertEquals(allowed.reply.globalArguments, { token: "***" });
+  for (const allowed of [false, undefined]) {
+    const { reply } = await storedReply(data, { allowed, modelDef });
+    assertEquals(reply.definition, undefined);
+  }
+});
+
+Deno.test("modelGet: leaves out a definition the rule refuses, of an unloaded type or that does not build, and still answers", async () => {
+  for (
+    const [data, modelDef] of [
+      [{ globalArguments: { token: "hunter2" } }, STORED_MODEL_DEF],
+      [{ methods: { gone: { arguments: { a: "b" } } } }, STORED_MODEL_DEF],
+      [{}, undefined],
+      [{ type: "test/another" }, STORED_MODEL_DEF],
+    ] as const
+  ) {
+    const { reply } = await storedReply({ name: "stored", ...data }, {
+      allowed: true,
+      modelDef,
+    });
+    assertEquals(reply.name, "stored");
+    assertEquals(reply.definition, undefined);
+  }
+});
+
+Deno.test("modelGet: a schema that throws while it is judged leaves the definition out and no value in the log", async () => {
+  const logged: unknown[] = [];
+  const logger = {
+    debug: (...args: unknown[]) => logged.push(args),
+  } as unknown as Logger;
+  let judging = false;
+  const methods = Object.defineProperty({}, "run", {
+    enumerable: true,
+    get: () => {
+      if (judging) throw new Error("hunter2");
+      return { arguments: z.object({}), description: "" };
+    },
+  });
+  const definition = Definition.create({
+    name: "stored",
+    globalArguments: { token: VAULT_REFERENCE },
+  });
+  const reply = completedData(
+    await collect<ModelGetEvent>(
+      modelGet(
+        createLibSwampContext({ logger }),
+        makeDeps({
+          lookupResult: { definition, type: STORED_TYPE },
+          modelDef: { ...STORED_MODEL_DEF, methods },
+        }),
+        "stored",
+        { mayReturnDefinition: () => judging = true },
+      ),
+    ),
+  );
+  assert(judging);
+  assertEquals(reply.definition, undefined);
+  assertEquals(logged.length, 1);
+  assert(JSON.stringify(logged).includes("stored"));
+  assert(!JSON.stringify(logged).includes("hunter2"));
+});
+
+Deno.test("modelGet: a miss whose name or id still holds data reports it orphaned", async () => {
+  const deps: ModelGetDeps = {
+    ...makeDeps({ lookupResult: null }),
+    findOrphanedOwners: (idOrName) =>
+      Promise.resolve(
+        idOrName === "item-1"
+          ? [{
+            modelType: "command/shell",
+            modelId: "46407732-d828-4573-a35b-d95c86faa7ef",
+            modelName: "item-1",
+          }]
+          : [],
+      ),
+  };
+
+  const events = await collect(
+    modelGet(createLibSwampContext(), deps, "item-1"),
+  );
+  const error = events.find((e) => e.kind === "error");
+  assert(error?.kind === "error");
+  assertEquals(error.error.code, "behavior_orphaned");
+  assert(
+    error.error.message.includes("46407732-d828-4573-a35b-d95c86faa7ef"),
+  );
+
+  const absent = await collect(
+    modelGet(createLibSwampContext(), deps, "never-ran"),
+  );
+  const notFound = absent.find((e) => e.kind === "error");
+  assert(notFound?.kind === "error");
+  assertEquals(notFound.error.code, "not_found");
+});
+
+const LIFECYCLE_TYPE = ModelType.create("@test/lifecycle-get");
+
+function lifecycleModelDef(lifecycle?: object) {
+  return {
+    type: LIFECYCLE_TYPE,
+    version: "2026.12.12.1",
+    methods: {
+      submit: {
+        description: "Submit",
+        arguments: z.object({}),
+        execute: () => Promise.resolve({}),
+      },
+      approve: {
+        description: "Approve",
+        arguments: z.object({}),
+        execute: () => Promise.resolve({}),
+      },
+    },
+    ...(lifecycle ? { lifecycle } : {}),
+  };
+}
+
+const GET_LIFECYCLE = {
+  states: ["draft", "in_review", "approved"],
+  initial: "draft",
+  final: ["approved"],
+  transitions: {
+    submit: { from: ["draft"], to: "in_review" },
+    approve: { from: ["in_review"], to: "approved" },
+  },
+};
+
+function lifecycleDeps(
+  modelDef: object,
+  stored: Awaited<ReturnType<NonNullable<ModelGetDeps["readLifecycle"]>>>,
+): { deps: ModelGetDeps; reads: string[] } {
+  const reads: string[] = [];
+  return {
+    deps: {
+      ...makeDeps({
+        lookupResult: { definition: testDefinition, type: LIFECYCLE_TYPE },
+        modelDef,
+      }),
+      readLifecycle: (_type, modelId) => {
+        reads.push(modelId);
+        return Promise.resolve(stored);
+      },
+    },
+    reads,
+  };
+}
+
+async function getLifecycle(deps: ModelGetDeps) {
+  return completedData(
+    await collect<ModelGetEvent>(
+      modelGet(createLibSwampContext(), deps, "my-model"),
+    ),
+  );
+}
+
+const RECORD = {
+  previousState: "draft",
+  method: "submit",
+  lifecycleOwner: "@test/lifecycle-get",
+  runId: "run-1",
+};
+
+Deno.test("modelGet: a lifecycle type with no record shows its initial state", async () => {
+  const { deps, reads } = lifecycleDeps(lifecycleModelDef(GET_LIFECYCLE), {});
+  const data = await getLifecycle(deps);
+  assertEquals(data.lifecycle, {
+    state: "draft",
+    since: null,
+    isFinal: false,
+    allowedMethods: [{ method: "submit", to: ["in_review"] }],
+    owner: "@test/lifecycle-get",
+  });
+  assertEquals(reads, ["def-1"]);
+});
+
+Deno.test("modelGet: after transitions, and in a final state", async () => {
+  const review = lifecycleDeps(lifecycleModelDef(GET_LIFECYCLE), {
+    record: {
+      ...RECORD,
+      state: "in_review",
+      transitionedAt: "2026-12-12T01:00:00.000Z",
+    },
+  });
+  const data = await getLifecycle(review.deps);
+  assertEquals(data.lifecycle?.state, "in_review");
+  assertEquals(data.lifecycle?.since, "2026-12-12T01:00:00.000Z");
+  assertEquals(data.lifecycle?.allowedMethods, [
+    { method: "approve", to: ["approved"] },
+  ]);
+
+  const done = lifecycleDeps(lifecycleModelDef(GET_LIFECYCLE), {
+    record: {
+      ...RECORD,
+      state: "approved",
+      transitionedAt: "2026-12-12T02:00:00.000Z",
+    },
+  });
+  const final = await getLifecycle(done.deps);
+  assertEquals(final.lifecycle?.isFinal, true);
+  assertEquals(final.lifecycle?.allowedMethods, []);
+});
+
+Deno.test("modelGet: an unsettled intent no record answers shows a pending transition", async () => {
+  const { deps } = lifecycleDeps(lifecycleModelDef(GET_LIFECYCLE), {
+    intent: {
+      runId: "run-9",
+      method: "submit",
+      from: "draft",
+      to: "in_review",
+      startedAt: "2026-12-12T03:00:00.000Z",
+      settled: false,
+    },
+  });
+  const pending = (await getLifecycle(deps)).lifecycle?.pendingTransition;
+  assertEquals(pending?.method, "submit");
+  assertEquals(pending?.startedAt, "2026-12-12T03:00:00.000Z");
+});
+
+Deno.test("modelGet: a type without a lifecycle reads nothing and has no lifecycle key", async () => {
+  const { deps, reads } = lifecycleDeps(lifecycleModelDef(), {});
+  const data = await getLifecycle(deps);
+  assertEquals(reads, []);
+  assertEquals("lifecycle" in data, false);
+});
+
+Deno.test("modelGet: an unreadable record shows as an error, not as the initial state", async () => {
+  const { deps } = lifecycleDeps(lifecycleModelDef(GET_LIFECYCLE), {
+    unreadable: "_lifecycle",
+  });
+  const view = (await getLifecycle(deps)).lifecycle;
+  assertEquals(view?.state, null);
+  assertEquals(view?.allowedMethods, []);
+  assertEquals(
+    view?.error?.includes("swamp behavior lifecycle set my-model <state>"),
+    true,
+  );
+});
+
+Deno.test("modelGet: a pending transition's note names the exact repair command", async () => {
+  const { deps } = lifecycleDeps(lifecycleModelDef(GET_LIFECYCLE), {
+    intent: {
+      runId: "run-9",
+      method: "submit",
+      from: "draft",
+      to: "in_review",
+      startedAt: "2026-12-12T03:00:00.000Z",
+      settled: false,
+    },
+  });
+  const note = (await getLifecycle(deps)).lifecycle?.pendingTransition?.note;
+  assertEquals(
+    note?.includes("swamp behavior lifecycle set my-model <state>"),
+    true,
+  );
+});
+
+function adoptingDeps(
+  adopt: (() => string | undefined) | undefined,
+  stored: Awaited<ReturnType<NonNullable<ModelGetDeps["readLifecycle"]>>>,
+  result: AdoptResult,
+) {
+  const { deps, reads } = lifecycleDeps(
+    lifecycleModelDef(adopt ? { ...GET_LIFECYCLE, adopt } : GET_LIFECYCLE),
+    stored,
+  );
+  const adopted: string[] = [];
+  deps.adoptLifecycle = (_lifecycle, _type, behavior) => {
+    adopted.push(behavior.name);
+    return Promise.resolve(result);
+  };
+  return { deps, reads, adopted };
+}
+
+Deno.test("modelGet: a behavior with no record shows adopt's state, marked adopted", async () => {
+  const { deps, adopted } = adoptingDeps(() => "in_review", {}, {
+    kind: "adopted",
+    state: "in_review",
+  });
+  const view = (await getLifecycle(deps)).lifecycle;
+  assertEquals(adopted, ["my-model"]);
+  assertEquals([view?.state, view?.adopted, view?.since], [
+    "in_review",
+    true,
+    null,
+  ]);
+  assertEquals(view?.allowedMethods.map((m) => m.method), ["approve"]);
+});
+
+Deno.test("modelGet: a failing adopt shows an error, not the initial state", async () => {
+  const { deps } = adoptingDeps(() => "x", {}, {
+    kind: "invalid",
+    reason: "adopt threw: boom",
+  });
+  const view = (await getLifecycle(deps)).lifecycle;
+  assertEquals(view?.state, null);
+  assertEquals(view?.error?.includes("adopt threw: boom"), true);
+});
+
+Deno.test("modelGet: adopt is not called when a record exists", async () => {
+  const { deps, adopted } = adoptingDeps(() => "in_review", {
+    record: {
+      ...RECORD,
+      state: "approved",
+      transitionedAt: "2026-12-12T00:00:00.000Z",
+    },
+  }, { kind: "adopted", state: "in_review" });
+  const view = (await getLifecycle(deps)).lifecycle;
+  assertEquals(adopted, []);
+  assertEquals([view?.state, view?.adopted], ["approved", undefined]);
+});
+
+Deno.test("modelGet: a lifecycle without adopt never calls the adopter", async () => {
+  const { deps, adopted, reads } = adoptingDeps(undefined, {}, {
+    kind: "adopted",
+    state: "in_review",
+  });
+  const view = (await getLifecycle(deps)).lifecycle;
+  assertEquals(adopted, []);
+  assertEquals(reads.length, 1);
+  assertEquals([view?.state, view?.adopted], ["draft", undefined]);
+});
+
+async function getWithGraph(deps: ModelGetDeps, withLifecycleGraph: boolean) {
+  return completedData(
+    await collect<ModelGetEvent>(
+      modelGet(createLibSwampContext(), deps, "my-model", {
+        withLifecycleGraph,
+      }),
+    ),
+  );
+}
+
+Deno.test("modelGet: withLifecycleGraph adds the graph type describe shows, and without it the block is unchanged", async () => {
+  const lifecycle = LifecycleDefinitionSchema.parse(GET_LIFECYCLE);
+  const modelDef = lifecycleModelDef(lifecycle);
+  const { deps } = lifecycleDeps(modelDef, {});
+  const without = await getWithGraph(deps, false);
+  assertEquals("graph" in (without.lifecycle ?? {}), false);
+  assertEquals(without, await getLifecycle(deps));
+  const withGraph = await getWithGraph(deps, true);
+  assertEquals(
+    withGraph.lifecycle?.graph,
+    lifecycleGraph(
+      { type: LIFECYCLE_TYPE, lifecycle },
+      modelDef.methods as Record<string, { kind?: never }>,
+    ),
+  );
+  assertEquals(withGraph.lifecycle?.graph?.states, [
+    "draft",
+    "in_review",
+    "approved",
+  ]);
+  const { graph: _graph, ...rest } = withGraph.lifecycle!;
+  assertEquals(rest, without.lifecycle);
+});
+
+Deno.test("modelGet: withLifecycleGraph graphs the attached lifecycle this behavior's name selects, not the type's", async () => {
+  const type = ModelType.create(
+    `@test/graph-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  const lifecycle = (initial: string) =>
+    LifecycleDefinitionSchema.parse({
+      states: [initial, "done"],
+      initial,
+      final: ["done"],
+      transitions: { submit: { from: [initial], to: "done" } },
+    });
+  modelRegistry.recordLifecycleAttachment(type, {
+    sourcePath: "/ext/mine.ts",
+    owner: "@test/mine",
+    lifecycle: lifecycle("mine"),
+    select: { name: "my-*" },
+  });
+  modelRegistry.recordLifecycleAttachment(type, {
+    sourcePath: "/ext/other.ts",
+    owner: "@test/other",
+    lifecycle: lifecycle("other"),
+    select: { name: "other-*" },
+  });
+  try {
+    const deps: ModelGetDeps = {
+      ...makeDeps({
+        lookupResult: { definition: testDefinition, type },
+        modelDef: { ...lifecycleModelDef(), type },
+      }),
+      readLifecycle: () => Promise.resolve({}),
+    };
+    const data = await getWithGraph(deps, true);
+    assertEquals(data.lifecycle?.graph?.owner, "@test/mine");
+    assertEquals(data.lifecycle?.graph?.initial, "mine");
+    assertEquals(data.lifecycle?.graph?.select, { name: "my-*" });
+  } finally {
+    modelRegistry.removeLifecycleAttachments(type);
+  }
+});
+
+Deno.test("modelGet: withLifecycleGraph still graphs a lifecycle whose record cannot be read", async () => {
+  const lifecycle = LifecycleDefinitionSchema.parse(GET_LIFECYCLE);
+  const { deps } = lifecycleDeps(lifecycleModelDef(lifecycle), {
+    unreadable: "_lifecycle",
+  });
+  const data = await getWithGraph(deps, true);
+  assertEquals(data.lifecycle?.state, null);
+  assertEquals(data.lifecycle?.graph?.initial, "draft");
+});
+
+Deno.test("modelGet: an orphan report names the definition files that could not be read, asking only once data is orphaned", async () => {
+  let asked = 0;
+  const deps: ModelGetDeps = {
+    ...makeDeps({ lookupResult: null }),
+    findOrphanedOwners: (idOrName) =>
+      Promise.resolve(
+        idOrName === "sh1"
+          ? [{ modelType: "command/shell", modelId: "id-1", modelName: "sh1" }]
+          : [],
+      ),
+    unreadableDefinitions: () => {
+      asked++;
+      return Promise.resolve({
+        text: "models/sh1.yaml (empty)",
+        paths: ["models/sh1.yaml"],
+      });
+    },
+  };
+  await collect(modelGet(createLibSwampContext(), deps, "never-ran"));
+  assertEquals(asked, 0);
+  const events = await collect(modelGet(createLibSwampContext(), deps, "sh1"));
+  const error = events.find((e) => e.kind === "error");
+  assert(error?.kind === "error");
+  assertEquals(error.error.code, "behavior_orphaned");
+  assert(error.error.message.includes("models/sh1.yaml (empty)"));
+  assertEquals(error.error.message.includes("prune"), false);
 });

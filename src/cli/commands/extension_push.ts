@@ -92,6 +92,7 @@ import type {
   DependencyTrustIssue,
 } from "@swamp-club/extension-scoring/dependency-audit";
 import type { ReviewFinding } from "../../domain/extensions/extension_review_rules.ts";
+import { gatesPush } from "../../domain/extensions/extension_rule_catalog.ts";
 import type {
   CollectiveMismatch,
 } from "../../domain/extensions/extension_collective_validator.ts";
@@ -258,7 +259,7 @@ export function resolveExistingVersionResponse(input: {
 /**
  * findings drop their report skeleton and remediation, which warnings.review
  * and warnings.safety already carry; repeating them would bury the summary.
- * Only dependency trust warnings with a cause are gated.
+ * Only cause-bearing dependency trust warnings and push-gating review warnings are gated.
  */
 export function buildAcceptedWarnings(prepared: {
   safetyWarnings: SafetyIssue[];
@@ -275,7 +276,7 @@ export function buildAcceptedWarnings(prepared: {
       ...(w.line !== undefined ? { line: w.line } : {}),
       message: w.message,
     })),
-    review: prepared.reviewRulesResult.warnings.map((w) => ({
+    review: prepared.reviewRulesResult.warnings.filter(gatesPush).map((w) => ({
       ruleId: w.ruleId,
       dimension: w.dimension,
       severity: w.severity,
@@ -429,8 +430,14 @@ export const extensionPushCommand = new Command()
         reportEntryPoints,
         allReportFiles,
         webhooksDir,
+        auditSinksDir,
+        eventSourcesDir,
         webhookEntryPoints,
+        auditSinkEntryPoints,
+        eventSourceEntryPoints,
         allWebhookFiles,
+        allAuditSinkFiles,
+        allEventSourceFiles,
         appsDir,
         workflowFiles,
         includeFilePaths,
@@ -509,6 +516,14 @@ export const extensionPushCommand = new Command()
           ...allWebhookFiles,
           ...resolved.dataFilesByKind.webhooks,
         ],
+        auditSinkFilePaths: [
+          ...allAuditSinkFiles,
+          ...resolved.dataFilesByKind.auditSinks,
+        ],
+        eventSourceFilePaths: [
+          ...allEventSourceFiles,
+          ...resolved.dataFilesByKind.eventSources,
+        ],
         workflowFilePaths: workflowFiles.map((w) => w.sourcePath),
         additionalFilePaths: [
           ...additionalFilePaths,
@@ -575,8 +590,14 @@ export const extensionPushCommand = new Command()
           allReportFiles,
           reportEntryPoints,
           webhooksDir,
+          auditSinksDir,
+          eventSourcesDir,
           allWebhookFiles,
+          allAuditSinkFiles,
+          allEventSourceFiles,
           webhookEntryPoints,
+          auditSinkEntryPoints,
+          eventSourceEntryPoints,
           appsDir,
           workflowFiles,
           skillDirs: resolved.skillDirs,
@@ -734,8 +755,14 @@ export const extensionPushCommand = new Command()
                   allReportFiles,
                   reportEntryPoints,
                   webhooksDir,
+                  auditSinksDir,
+                  eventSourcesDir,
                   allWebhookFiles,
+                  allAuditSinkFiles,
+                  allEventSourceFiles,
                   webhookEntryPoints,
+                  auditSinkEntryPoints,
+                  eventSourceEntryPoints,
                   appsDir,
                   workflowFiles,
                   skillDirs: resolved.skillDirs,

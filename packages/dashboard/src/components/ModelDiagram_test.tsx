@@ -67,13 +67,22 @@ Deno.test("ModelDiagram: renders an old server's model from its methods and data
     html,
     'href="/dashboard/behaviors/echo-shell/data/log"',
   );
-  assertStringIncludes(html, "/dashboard/behaviors/echo-shell/reports/");
+  // The method summary alone is a link under the diagram, not a column.
+  assertStringIncludes(
+    html,
+    'href="/dashboard/behaviors/echo-shell/reports/@swamp%2Fmethod-summary">Method summary</a>',
+  );
+  assertEquals(html.includes("REPORT TYPES"), false);
   assertStringIncludes(html, 'aria-label="Diagram of behavior echo-shell"');
-  assertStringIncludes(html, 'aria-label="Output log, file · text/plain"');
+  assertStringIncludes(
+    html,
+    'aria-label="Saved item log, file · text/plain"',
+  );
   // A built-in type has no extension frame.
   assertEquals(html.includes("md-frame"), false);
   // The text alternative names everything.
-  assertStringIncludes(html, "Writes 1 output: log.");
+  assertStringIncludes(html, "Writes 1 saved item: log.");
+  assertStringIncludes(html, "Generates the method summary report.");
   assertStringIncludes(html, "aria-describedby");
 });
 
@@ -129,12 +138,12 @@ Deno.test("ModelDiagram: many outputs collapse behind an accessible toggle", () 
   const html = renderToStaticMarkup(
     <ModelDiagram spec={buildDiagramSpec(model, many)} />,
   );
-  assertStringIncludes(html, "+9 more");
-  assertStringIncludes(html, 'role="button"');
+  // Alone on its side, the saved items get the room of two groups.
+  assertStringIncludes(html, "+3 more");
   assertStringIncludes(html, 'aria-expanded="false"');
-  assertStringIncludes(html, 'aria-label="Show 9 more outputs"');
-  // Five visible per orientation, the rest folded away.
-  assertEquals(count(html, "/data/item-"), 10);
+  assertStringIncludes(html, 'aria-label="Show 3 more saved items"');
+  // Eleven visible per orientation, the rest folded away.
+  assertEquals(count(html, "/data/item-"), 22);
   assert(!html.includes("item-13</text>"));
 });
 
@@ -147,4 +156,50 @@ Deno.test("ModelDiagram: long names are cut in the box and kept whole in the too
   );
   assertStringIncludes(html, `<title>${long}`);
   assertStringIncludes(html, "…</text>");
+});
+
+Deno.test("ModelDiagram: methods and arguments open their details instead of a page", () => {
+  const opened: unknown[] = [];
+  const html = renderToStaticMarkup(
+    <ModelDiagram
+      spec={buildDiagramSpec({
+        ...model,
+        globalArgumentsSchema: {
+          type: "object",
+          properties: { region: { type: "string" } },
+        },
+      }, rows)}
+      onInspect={(t) => opened.push(t)}
+      selected="method:execute"
+    />,
+  );
+  assertStringIncludes(
+    html,
+    'aria-label="Method execute(), details" data-inspect="method:execute"',
+  );
+  assertStringIncludes(html, 'aria-pressed="true"');
+  assertStringIncludes(html, 'data-inspect="arg:region"');
+  assertStringIncludes(html, "md-inspectable is-selected");
+  assertEquals(html.includes("/behaviors/echo-shell/method"), false);
+});
+
+Deno.test("ModelDiagram: without an inspect handler methods stay plain boxes", () => {
+  const html = renderToStaticMarkup(
+    <ModelDiagram spec={buildDiagramSpec(model, rows)} />,
+  );
+  assertEquals(html.includes("data-inspect"), false);
+});
+
+Deno.test("ModelDiagram: two report types keep their column", () => {
+  const html = renderToStaticMarkup(
+    <ModelDiagram
+      spec={buildDiagramSpec(model, [...rows, {
+        name: "report-acme-cost",
+        type: "report",
+        tags: { type: "report", reportName: "@acme/cost" },
+      }])}
+    />,
+  );
+  assertStringIncludes(html, "REPORT TYPES");
+  assertEquals(html.includes("md-summary-report"), false);
 });

@@ -24,6 +24,10 @@
  */
 
 import {
+  type AdminDefinedTypes,
+  adminDefinedTypes,
+} from "./admin_defined_types.ts";
+import {
   type AggregateResourceResolver,
   partitionReadAccessOf,
   readAccessOf,
@@ -190,6 +194,7 @@ export function memoized(
       ),
     keyOwner: (key) => resolver.keyOwner(key),
     isRestrictedType: (type) => resolver.isRestrictedType(type),
+    isAdminDefinedType: (type) => resolver.isAdminDefinedType(type),
     runRecordGuarded: (workflowId, runId) =>
       resolver.runRecordGuarded(workflowId, runId),
   };
@@ -198,9 +203,11 @@ export function memoized(
 export function serveResolver(
   ctx: ConnectionContext,
   v3: V3Datastore,
+  adminDefined: AdminDefinedTypes = adminDefinedTypes(),
 ): AggregateResourceResolver {
   const repos = ctx.repoContext;
   return {
+    isAdminDefinedType: (type) => adminDefined(type.normalized),
     async model(ref) {
       const lookup = await findDefinitionByIdGlobal(
         repos.definitionRepo,

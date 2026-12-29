@@ -17,7 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { Intent } from "./intent.ts";
+import { bindKey, modelRecordKind } from "./intent_key_paths.ts";
 import { PartitionKey } from "./partition_key.ts";
+import type { RecordKey } from "./record_key.ts";
 
 /** type normalized, model id lowercase */
 export interface CatalogNameKey {
@@ -53,10 +56,46 @@ export function dataNameOfKey(
   return undefined;
 }
 
+/**
+ * whether `key` lies in the partition's own aggregate by the layout serve
+ * binds an op's key to its intent with, so no other partition can write it;
+ * only model and run partitions are judged, the rest never bind
+ */
+export function keyBindsToPartition(
+  partition: PartitionKey,
+  key: RecordKey,
+): boolean {
+  const identity = partition.identity;
+  if (identity.kind === "model") {
+    return modelRecordKind({ type: identity.type, id: identity.id }, key) !==
+      undefined;
+  }
+  if (identity.kind !== "run") return false;
+  const run = { workflowId: identity.workflowId, runId: identity.runId };
+  const intents: readonly Intent[] = [
+    { kind: "run.create", run },
+    { kind: "run-start.save", run },
+    { kind: "run-snapshot.save", run },
+  ];
+  return intents.some((intent) => bindKey(intent, "put", key).ok);
+}
+
 /** the `data/<type>/<id>/<name>` prefix every record key of a data name has */
 export function dataNamePrefix(name: CatalogNameKey): string {
   return `data/${name.type}/${name.modelId}/${name.name}`;
 }
+
+/** what the outbox has yet to land, as a recovery judges keys and names */
+export interface PendingScope {
+  readonly key: (namespace: string, key: string) => boolean;
+  /** a pending change lies under the `data/<type>/<id>/<name>` prefix */
+  readonly name: (namespace: string, prefix: string) => boolean;
+}
+
+const NOTHING_PENDING: PendingScope = {
+  key: () => false,
+  name: () => false,
+};
 
 export interface ScopedPartition {
   readonly namespace: string;
@@ -70,6 +109,10 @@ export interface ScopedPartition {
  * commit owns that are removed
  */
 export class RecoveryScope {
+  /** true for a record key a live writer may be writing, left as it is */
+  readonly #kept: (namespace: string, key: string) => boolean;
+  /** true for a key the interrupted writer itself recorded writing under */
+  readonly #ownedByDead: (namespace: string, key: string) => boolean;
   readonly #partitions = new Map<
     string,
     { namespace: string; partition: PartitionKey; names: Set<string> }
@@ -79,10 +122,43 @@ export class RecoveryScope {
     string,
     { namespace: string; key: string; path: string }
   >();
+  readonly #pending: PendingScope;
+  readonly #pendingKeys = new Map<string, Set<string>>();
   #unscopable: string | undefined;
+  #left = false;
 
-  /** false, and the scope unusable, for a name of no valid model partition */
-  addName(name: CatalogNameKey): boolean {
+  constructor(
+    kept: (namespace: string, key: string) => boolean = () => false,
+    ownedByDead: (namespace: string, key: string) => boolean = () => true,
+    pending: PendingScope = NOTHING_PENDING,
+  ) {
+    this.#kept = kept;
+    this.#ownedByDead = ownedByDead;
+    this.#pending = pending;
+  }
+
+  /**
+   * false, and the scope unusable, for a name of no valid model partition;
+   * `others` is a name any writer may have changed, so one a live writer keeps
+   * is its own rather than one left to it
+   */
+  addName(name: CatalogNameKey, options: { others?: boolean } = {}): boolean {
+    const prefix = dataNamePrefix(name);
+    if (this.#kept(name.namespace, prefix)) {
+      if (
+        options.others !== true && this.#ownedByDead(name.namespace, prefix)
+      ) {
+        this.#left = true;
+      }
+      return true;
+    }
+    // queued offline writes the dead writer never touched stay as they are
+    if (
+      this.#pending.name(name.namespace, prefix) &&
+      !this.#ownedByDead(name.namespace, prefix)
+    ) {
+      return true;
+    }
     let partition: PartitionKey;
     try {
       partition = PartitionKey.forModel(name.type, name.modelId);
@@ -111,19 +187,59 @@ export class RecoveryScope {
 
   /** a file of `namespace` to check; its data name, if any, is touched */
   addKeyToCheck(namespace: string, key: string): void {
+    if (this.#kept(namespace, key)) {
+      if (this.#ownedByDead(namespace, key)) this.#left = true;
+      return;
+    }
+    if (this.#pending.key(namespace, key)) {
+      // one the dead writer never wrote holds what its queued write left
+      if (this.#ownedByDead(namespace, key)) {
+        this.#addPendingKey(namespace, key);
+      }
+      return;
+    }
     let keys = this.#check.get(namespace);
     if (keys === undefined) this.#check.set(namespace, keys = new Set());
     keys.add(key);
     this.#touchNameOf(namespace, key);
   }
 
+  /**
+   * a reprojected name's latest marker, checked whoever wrote it: the name
+   * reads as the read model applied it, its catalog rows and marker alike
+   */
+  addMarkerToCheck(namespace: string, key: string): void {
+    if (!this.#kept(namespace, key) && this.#pending.key(namespace, key)) {
+      this.#addPendingKey(namespace, key);
+      return;
+    }
+    this.addKeyToCheck(namespace, key);
+  }
+
   /** a file no commit owns; its data name, if any, is touched */
   addRemoval(namespace: string, key: string, path: string): void {
+    if (this.#kept(namespace, key)) {
+      if (this.#ownedByDead(namespace, key)) this.#left = true;
+      return;
+    }
+    if (this.#pending.key(namespace, key)) {
+      if (this.#ownedByDead(namespace, key)) {
+        this.#addPendingKey(namespace, key);
+      }
+      return;
+    }
     this.#remove.set(JSON.stringify([namespace, key]), {
       namespace,
       key,
       path,
     });
+    this.#touchNameOf(namespace, key);
+  }
+
+  #addPendingKey(namespace: string, key: string): void {
+    let keys = this.#pendingKeys.get(namespace);
+    if (keys === undefined) this.#pendingKeys.set(namespace, keys = new Set());
+    keys.add(key);
     this.#touchNameOf(namespace, key);
   }
 
@@ -144,6 +260,11 @@ export class RecoveryScope {
       return;
     }
     this.addName({ namespace, ...name });
+  }
+
+  /** something the dead writer touched was left to a live writer */
+  get leftToLiveWriters(): boolean {
+    return this.#left;
   }
 
   /** why a name could not be scoped, once one could not */
@@ -198,6 +319,16 @@ export class RecoveryScope {
     let count = 0;
     for (const keys of this.#check.values()) count += keys.size;
     return count;
+  }
+
+  /**
+   * keys a pending entry wrote: one the read model applied is put back to that,
+   * any other to the bytes the entry will land
+   */
+  pendingKeys(): { readonly namespace: string; readonly keys: string[] }[] {
+    return [...this.#pendingKeys]
+      .map(([namespace, keys]) => ({ namespace, keys: [...keys].sort() }))
+      .sort((a, b) => compare(a.namespace, b.namespace));
   }
 
   removals(): {

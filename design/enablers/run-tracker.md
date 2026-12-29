@@ -94,7 +94,7 @@ after the run ends. An interrupted row's `cancel_reason` is shown beside its
 status. An
 unsettled row is still purged once it is 90 days old, so no path that fails
 to settle it keeps it forever. `swamp run gc` removes older records on demand:
-30-day default, `--older-than`, `--dry-run`, `--server`
+30-day default, `--older-than`, `--dry-run`, `--workflow`, `--server`
 (`src/cli/commands/run_gc.ts`, protocol `run.gc`).
 
 ### Lifecycle
@@ -111,6 +111,18 @@ to settle it keeps it forever. `swamp run gc` removes older records on demand:
    abort. `swamp behavior cancel` stops its run with a plain abort, so it then
    records its `--reason` with `recordCancelReason`, which only fills the
    reason on a `cancelled` row that has none.
+   A run ended by something other than its owner, such as a cancel, a reject
+   or a supersede of a suspended run, or the cancel of a nested run whose
+   parent moved on, has a `suspended` row, or an `interrupted` one when it was
+   recovered after a crash. `closeWithRecord` gives such a row the status its
+   record ended with. On a v3 datastore it takes effect once the record's change
+   commits (`whenRunCommits`, given to the store where it is opened), at the
+   next checkpoint for a run that a long `workflow run` supersedes, and never
+   when the commit fails, so history does not say a run ended that is still
+   suspended. `complete` keeps
+   ignoring an `interrupted` row: a run serve's shutdown aborts still reports
+   itself `cancelled` after its row was marked `interrupted`, and must stay
+   resumable.
    `swamp serve` shutdown completes the row of each workflow run it aborts as
    `interrupted` with reason `server_shutdown`, whether or not it could save
    or push the run's record (`interruptShutdownRuns`,
@@ -200,18 +212,24 @@ to settle it keeps it forever. `swamp run gc` removes older records on demand:
    row, only after the record is saved. `run doctor` scans recent records
    (7 days) and finds older ones through their workflow row, by workflow
    name and, when the name no longer resolves, by run id under any workflow,
-   so no run is stranded by age or a rename. It does not look at a settled
-   row again. A record that cannot be parsed raises
+   so no run is stranded by age or a rename. This scan does not look at
+   a settled row again. A record that cannot be parsed raises
    `UnreadableRunRecordError`, and a live owner's next save replaces it. `findUnreadableRuns` reads the records the index lists as running or interrupted or does not list, and `run doctor --fix` settles those whose local
    row shows a dead owner through `settleUnreadableRun`, as `failed` rather than `interrupted`, since recovery needs the steps the record lost. It
    reads the record again first, so one its owner repaired is never overwritten.
    Other unreadable records are reported and left alone, among them a record that parses but fails the schema: it is whole, so it is not replaced. Only `findGlobalByStatus`, which falls back to reading the workflow's records when its index cannot be repaired, and `workflow history search`, which names the workflow it leaves out, pass over an unreadable record: the other scans throw, because serve's guard on deleting a workflow
    counts a failed scan as a guarded run and `workflow cancel` decides for itself
    whether to skip one.
-   `settleInterruptedWorkflowRows` marks settled every
-   `interrupted` workflow row whose record is no longer `running`
-   (`record_settled`) or is stored under no workflow (`record_missing`), such
-   as a row reaped while its owner went on to finish the run. It runs at
+   `settleInterruptedWorkflowRows` closes, with the record's status, every
+   `interrupted` workflow row whose record has ended, such as a row reaped
+   while its owner went on to finish the run, and every `suspended` row whose
+   record succeeded or was cancelled, as one ended from another host. It puts a
+   `cancelled` or `failed` row whose record is still `suspended` back to
+   `suspended`, as an older swamp left one when the commit failed. It marks
+   settled any other `interrupted` row whose record is no longer `running`
+   (`record_settled`) or is stored under no workflow (`record_missing`). A
+   `suspended`, ended or already settled row is looked up under its own
+   workflow only, since `suspended` rows are never purged. It runs at
    serve boot and in `run doctor --fix`, local and through the `run.doctor`
    handler (swamp-club#2917). A record that arrives by datastore pull after
    its row was settled `record_missing` is no longer found through the row:
@@ -242,7 +260,14 @@ to settle it keeps it forever. `swamp run gc` removes older records on demand:
    differs or that have no entry, and writes an index only when an entry was
    wrong or a line was torn (swamp-club#3051). A save fingerprints its entry only when the file
    still holds what it wrote, so a record another writer replaced in between
-   is left to be read by the next verification.
+   is left to be read by the next verification. A fingerprint is also left off while
+   the record's mtime or ctime is less than two seconds old (or in the future):
+   Deno reports ctime in whole seconds, so a same-size rewrite in place with its
+   mtime set back, in the second the entry was written, would not move it
+   (swamp-club#3470). The next verification reads such a record once and
+   fingerprints it then. The clock is read before the stat, so a slow read
+   between the two cannot admit a racy one. The run index snapshot cache, the
+   output summary rows and the workflow listing caches use the same window.
 
    A server cancel also clears a `running` record whose owner is gone, as
    `cancelled` rather than `interrupted`; see "Running runs whose owner is
@@ -277,11 +302,13 @@ to settle it keeps it forever. `swamp run gc` removes older records on demand:
    validates the status against a fixed list.
 5. **Suspend**: approval gates set `suspended`, which skips stale detection.
 6. **Reactivate**: on resume, the row passes to the resuming process. A
-   `suspended`, `failed` or `interrupted` row becomes `running` with that
+   `suspended`, `failed`, `interrupted` or `cancelled` row becomes `running` with that
    process's pid, hostname and `instance_id` (serve's instance id when serve
    drives the resume, none for a local one). `interrupted` is accepted because
    `workflow recover` sets the run record back to suspended while the row stays
-   interrupted. A row that retention purged is registered again. The
+   interrupted. `cancelled` is accepted because the record decides whether a run
+   may resume: left behind, such a row would make a serve boot interrupt the live
+   resume. A row that retention purged is registered again. The
    workflow-run record passes over too: the resume's first save records the
    same pid and instance id, and the row is handed over, and its heartbeat
    started, right after it, before the resume prepares. So `workflow cancel`

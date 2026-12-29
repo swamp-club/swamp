@@ -1663,13 +1663,24 @@ export function summarizeTeardown(
       (options.followers > 0 || options.farLatencyMs > 0);
     const key = `${sample.binary} | ${sample.command} | ${far ? "far" : "near"}`;
     const parts = groups.get(key) ?? new Map<string, number[]>();
+    const add = (part: string, ms: number) =>
+      parts.set(part, [...(parts.get(part) ?? []), ms]);
     for (const span of sample.spans) {
+      // a newer binary times each close phase as an attribute: its row keeps
+      // the child span's name, so binaries from either side compare
+      if (span.name === "swamp.datastore.v3.close") {
+        for (const [name, value] of Object.entries(span.attributes)) {
+          if (name.endsWith("_ms") && typeof value === "number") {
+            add(name.slice(0, -"_ms".length), value);
+          }
+        }
+      }
       if (
         !span.name.startsWith("swamp.cli.teardown") &&
+        span.name !== "swamp.datastore.v3.close" &&
         !span.name.startsWith("swamp.datastore.v3.close.")
       ) continue;
-      const ms = span.endMs - span.startMs;
-      parts.set(span.name, [...(parts.get(span.name) ?? []), ms]);
+      add(span.name, span.endMs - span.startMs);
     }
     groups.set(key, parts);
   }

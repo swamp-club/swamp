@@ -23,7 +23,8 @@
  * copy costs one listing and no download
  */
 
-import { DatabaseSync } from "node:sqlite";
+import { unlockAndClose } from "../../persistence/unlock_and_close.ts";
+import type { DatabaseSync } from "node:sqlite";
 import { dirname, join, resolve } from "@std/path";
 import { markErrorPaths, UserError } from "../../../domain/errors.ts";
 import {
@@ -66,15 +67,27 @@ import {
 import { getSwampLogger } from "../../logging/logger.ts";
 import { readModelStateDir } from "../record_path_guard.ts";
 import { ReadModelState } from "../read_model_state.ts";
-import { SqliteCommitStore } from "../sqlite_commit_store.ts";
-import { READ_MODEL_STATE_FILE } from "../sqlite_read_model.ts";
+import {
+  migrateCommitsDatabase,
+  peekCopy,
+  SqliteCommitStore,
+} from "../sqlite_commit_store.ts";
+import { type GatedDatabase, openGatedDatabase } from "../commits_db_gate.ts";
+import {
+  type DroppedPartition,
+  type DroppedTail,
+  READ_MODEL_STATE_FILE,
+} from "../sqlite_read_model.ts";
+import { catalogNamesOfRawCommit } from "../../../domain/datastore_v3/name_history_replay.ts";
 import { SqliteCommitOutbox } from "../sqlite_commit_outbox.ts";
 import { v3OutboxPath, v3SharedCommitsDbPath } from "../v3_datastore.ts";
-import { LineageRegistry } from "./lineage_registry.ts";
+import { type LineageListing, LineageRegistry } from "./lineage_registry.ts";
+import { holdsCurrentV3WriterLease, v3WriterFence } from "../v3_writer_lock.ts";
 import {
   installByLink,
   restoreV3Copy,
   V3_RESTORE_FAILED_CODE,
+  type V3InstallMethod,
   V3RestoreError,
   type V3RestoreResult,
 } from "./litestream_restorer.ts";
@@ -82,8 +95,9 @@ import {
   ensurePrivateDir,
   ensureSharedDir,
   readCopyState,
+  readEffectiveReplicaVerification,
   readLineage,
-  readReplicaVerification,
+  readPresence,
   type ReplicationPaths,
   replicationPathsFor,
   writeCopyState,
@@ -100,7 +114,8 @@ import {
   v3PrivateRoot,
   v3Replicator,
 } from "./v3_replication.ts";
-import { withSpan } from "../../tracing/tracer.ts";
+import { withSpan, withSyncSpan } from "../../tracing/tracer.ts";
+import { processRuntimeSlot } from "../../runtime/process_runtime.ts";
 import type { V3ReplicaPaths } from "./replica_target_resolver.ts";
 import {
   replicaUnreachableAfterFailure,
@@ -142,7 +157,134 @@ export interface V3Copy {
 }
 
 export function lineageRegistryFor(datastorePath: string): LineageRegistry {
-  return new LineageRegistry(v3ControlPlaneAt(datastorePath));
+  return new LineageRegistry(v3ControlPlaneAt(datastorePath), {
+    onWrite: () => dropLineageSnapshots(datastorePath),
+  });
+}
+
+/**
+ * the registry as this process read it under the fence it holds, so the
+ * hold's later steps need not read it again; a start or confirmation is never
+ * rewritten, so an unchanged listing reads the same lineages
+ */
+interface LineageSnapshot {
+  readonly root: string;
+  readonly fence: number;
+  readonly lineages: readonly PublishedLineage[];
+  readonly listing: LineageListing;
+}
+
+interface DatastoreSnapshots {
+  // moved by every registry write, so a read that overlapped one is not kept
+  generation: number;
+  readonly byRoot: Map<string, LineageSnapshot>;
+}
+
+const lineageSnapshots = processRuntimeSlot(() =>
+  new Map<string, DatastoreSnapshots>()
+);
+
+function snapshotsOf(datastorePath: string): DatastoreSnapshots {
+  const key = resolve(datastorePath);
+  let entry = lineageSnapshots().get(key);
+  if (entry === undefined) {
+    entry = { generation: 0, byRoot: new Map() };
+    lineageSnapshots().set(key, entry);
+  }
+  return entry;
+}
+
+function dropLineageSnapshots(datastorePath: string): void {
+  const entry = snapshotsOf(datastorePath);
+  entry.generation++;
+  entry.byRoot.clear();
+}
+
+export function clearV3LineageSnapshots(): void {
+  for (const entry of lineageSnapshots().values()) {
+    entry.generation++;
+    entry.byRoot.clear();
+  }
+}
+
+/** the fence this process holds now, while no higher fence has fenced it */
+function currentlyHeldFence(datastorePath: string): number | undefined {
+  return holdsCurrentV3WriterLease(datastorePath)
+    ? v3WriterFence(datastorePath)
+    : undefined;
+}
+
+/**
+ * reads the registry, keeping what it read when it was read under the fence
+ * this process holds and no registry write by this process overlapped it
+ */
+async function readLineages(
+  registry: LineageRegistry,
+  datastorePath: string,
+  root: ReplicaRoot,
+): Promise<PublishedLineage[]> {
+  const entry = snapshotsOf(datastorePath);
+  const generation = entry.generation;
+  const fence = currentlyHeldFence(datastorePath);
+  const read = await registry.readWithListing(root);
+  if (
+    fence !== undefined && read.listing !== undefined &&
+    entry.generation === generation &&
+    currentlyHeldFence(datastorePath) === fence
+  ) {
+    entry.byRoot.set(root.value, {
+      root: root.value,
+      fence,
+      lineages: read.lineages,
+      listing: read.listing,
+    });
+  }
+  return read.lineages;
+}
+
+/** the snapshot read under `fence`, while this process still holds it */
+function snapshotAt(
+  datastorePath: string,
+  root: ReplicaRoot,
+  fence: number,
+): LineageSnapshot | undefined {
+  const entry = snapshotsOf(datastorePath);
+  const snapshot = entry.byRoot.get(root.value);
+  if (snapshot === undefined) return undefined;
+  if (snapshot.fence !== fence || currentlyHeldFence(datastorePath) !== fence) {
+    entry.byRoot.delete(root.value);
+    return undefined;
+  }
+  return snapshot;
+}
+
+/**
+ * the hold's snapshot when one listing shows the registry unchanged since it
+ * was read, else a full read
+ */
+async function lineagesUnderHold(
+  registry: LineageRegistry,
+  copy: V3Copy,
+  root: ReplicaRoot,
+  fence: number,
+): Promise<PublishedLineage[]> {
+  const snapshot = snapshotAt(copy.datastorePath, root, fence);
+  if (snapshot !== undefined) {
+    const generation = snapshotsOf(copy.datastorePath).generation;
+    const listing = await withSpan(
+      "swamp.datastore.v3.lineage.check",
+      {},
+      () => registry.listing(),
+    );
+    if (
+      listing.keys === snapshot.listing.keys &&
+      snapshotsOf(copy.datastorePath).generation === generation &&
+      snapshotAt(copy.datastorePath, root, fence) === snapshot
+    ) {
+      return [...snapshot.lineages];
+    }
+  }
+  return await readLineages(registry, copy.datastorePath, root);
 }
 
 /** The paths beside the copy, created and trusted only when this user's. */
@@ -183,7 +325,20 @@ export interface V3CopyRefresh {
      * rebuilt from the commits, removing files no commit owns.
      */
     readonly readModelMoved: boolean;
+    /**
+     * set when the read model moved only by commits the restore dropped above
+     * what it kept, all still read from the copy before it was replaced: the
+     * partitions they wrote are all the read model must repair
+     */
+    readonly droppedTail?: DroppedTail;
   };
+  /**
+   * why a following copy's needed restore did not run: its copy state may be
+   * one a full disk never wrote, so no feed is followed from it
+   */
+  readonly followRestoreSkipped?: string;
+  /** nothing was restored: the copy lacks commits only the feed will bring */
+  readonly trailing?: true;
 }
 
 /**
@@ -219,12 +374,52 @@ export function makeV3CopyCurrent(
 export interface V3CopyRefreshOptions {
   readonly mode: "read" | "write";
   readonly openStore?: SqliteCommitStore;
+  /**
+   * the writer lease's fence, written into the installed content so a fenced
+   * writer's commits fed after the install are refused
+   */
+  readonly writerFence?: number;
   readonly lockWaitMs: number;
   /**
    * honoured only until the restored copy is installed: the temp file is
    * removed and the copy left as it was; after that the refresh runs to its end
    */
   readonly signal?: AbortSignal;
+  /** the copy follows another writer's lineage: see decideLocalCopy */
+  readonly following?: boolean;
+  /** see decideLocalCopy: only a serve follower's boot */
+  readonly mayTrail?: boolean;
+  /** a read that cannot be brought up to date fails instead of reading the last restore */
+  readonly mustBeCurrent?: boolean;
+}
+
+/**
+ * before the lease is taken, so a scanning migration never runs while it must
+ * renew; a restoring copy or one with a sidecar is left to its open under it
+ */
+export async function migrateV3CopySchema(copy: V3Copy): Promise<void> {
+  if (v3ReplicaFor(copy.datastorePath) === undefined) return;
+  const paths = await copyPaths(copy);
+  if (!await exists(paths.commitsDb)) return;
+  const lock = await Deno.open(paths.restoreLock, {
+    read: true,
+    write: true,
+    create: true,
+  });
+  try {
+    if (!await lock.tryLock(true)) return;
+    try {
+      // a sidecar starting after this read replicates the migration as any write
+      if ((await readPresence(paths)).kind !== "missing") return;
+      withSyncSpan("swamp.datastore.v3.copy.premigrate", {}, () => {
+        migrateCommitsDatabase(paths.commitsDb, { replicated: true });
+      });
+    } finally {
+      await lock.unlock();
+    }
+  } finally {
+    lock.close();
+  }
 }
 
 async function makeV3CopyCurrentNow(
@@ -247,9 +442,19 @@ async function makeV3CopyCurrentNow(
   const paths = await copyPaths(copy);
   const registry = lineageRegistryFor(copy.datastorePath);
   // The cheap check, without any lock: a current copy stops here.
-  const published = await registry.read(root);
+  const published = await readLineages(registry, copy.datastorePath, root);
   refuseForeignLineage(copy, published, root);
-  const first = decideLocalCopy(await localState(paths), published, root);
+  const following = options.following === true;
+  const mayTrail = options.mayTrail === true;
+  const first = decideLocalCopy(
+    await localState(paths, following),
+    published,
+    root,
+    { following, mayTrail },
+  );
+  if (first.kind === "trailing") return trailingCopy(copy);
+  // a copy restored or seeded from here on is no longer what was read
+  if (first.kind !== "current") dropLineageSnapshots(copy.datastorePath);
   if (first.kind === "none") {
     // A bucket datastore has no shared commits.db to seed from.
     return options.mode === "write" &&
@@ -268,29 +473,46 @@ async function makeV3CopyCurrentNow(
   let quiesced: (() => void) | undefined;
   try {
     if (!await pollLock(lock, options.lockWaitMs, signal)) {
-      return refuseOrSkip(
-        options.mode,
-        copy,
-        "another swamp process is restoring this checkout's copy",
-        // As the copy stands now: that process may have restored it.
-        { neverRestored: copyNeverRestored(await localState(paths)) },
+      const reason = "another swamp process is restoring this checkout's copy";
+      return skippedWhileFollowing(
+        following,
+        reason,
+        refuseOrSkip(
+          options.mode,
+          copy,
+          reason,
+          // As the copy stands now: that process may have restored it.
+          {
+            neverRestored: copyNeverRestored(await localState(paths)),
+            strict: options.mustBeCurrent === true,
+          },
+        ),
       );
     }
     // Another process may have restored while this one waited.
-    const local = await localState(paths);
+    const local = await localState(paths, following);
     const lineagesNow = await registry.read(root);
     refuseForeignLineage(copy, lineagesNow, root);
-    const decision = decideLocalCopy(local, lineagesNow, root);
+    const decision = decideLocalCopy(local, lineagesNow, root, {
+      following,
+      mayTrail,
+    });
     if (decision.kind === "none" || decision.kind === "current") return {};
+    if (decision.kind === "trailing") return trailingCopy(copy);
     const neverRestored = copyNeverRestored(local);
     signal?.throwIfAborted();
     try {
       quiesced = await v3Replicator().quiesce(copy.commitsDb);
     } catch (error) {
-      return refuseOrSkip(options.mode, copy, reasonOf(error), {
-        cause: error,
-        neverRestored,
-      });
+      return skippedWhileFollowing(
+        following,
+        reasonOf(error),
+        refuseOrSkip(options.mode, copy, reasonOf(error), {
+          strict: options.mustBeCurrent === true,
+          cause: error,
+          neverRestored,
+        }),
+      );
     }
     signal?.throwIfAborted();
     await ensurePrivateDir(paths);
@@ -298,10 +520,13 @@ async function makeV3CopyCurrentNow(
     const before = cursor > 0 ? txnAt(paths.commitsDb, cursor) : undefined;
     const target = paths.commitsDb;
     const openStore = options.openStore;
-    const intoExisting = async (temp: string) => {
+    const fence = options.writerFence === undefined
+      ? {}
+      : { writerFence: options.writerFence };
+    const intoExisting = async (temp: string): Promise<V3InstallMethod> => {
       const store = SqliteCommitStore.open(target, { replicated: true });
       try {
-        await store.replaceContentFrom(temp);
+        return await store.installFileFrom(temp, fence);
       } finally {
         await store.close();
       }
@@ -310,23 +535,54 @@ async function makeV3CopyCurrentNow(
     // stopped waiting for the restore may have created an empty one, which
     // is then updated in place instead.
     const replace = openStore !== undefined
-      ? (temp: string) => openStore.replaceContentFrom(temp)
-      : async (temp: string) => {
-        if (!await installByLink(temp, target)) await intoExisting(temp);
+      ? (temp: string): Promise<V3InstallMethod> =>
+        openStore.installFileFrom(temp, fence)
+      : async (temp: string): Promise<V3InstallMethod> => {
+        if (await installByLink(temp, target)) return "link";
+        return await intoExisting(temp);
       };
     // the copy's commits the restored lineage lacks are lost: its own, never
     // confirmed, when another checkout wrote first
     let dropped = 0;
+    let diverged = false;
+    let droppedTail: DroppedTail | undefined;
     const install = async (temp: string) => {
-      // Only a warning depends on it: a copy that cannot be read (an empty
-      // file a reader created) never stops the restore.
-      try {
-        dropped = droppedCommits(target, temp);
-      } catch (error) {
-        logger
-          .debug`Counting the commits a restore drops from ${target} failed: ${error}`;
-      }
-      await replace(temp);
+      withSyncSpan("swamp.datastore.v3.restore.compare", {}, () => {
+        // Only a warning depends on it: a copy that cannot be read (an empty
+        // file a reader created) never stops the restore.
+        try {
+          dropped = droppedCommits(target, temp);
+        } catch (error) {
+          logger
+            .debug`Counting the commits a restore drops from ${target} failed: ${error}`;
+        }
+        if (cursor > 0) {
+          // read now: the install replaces the only file that holds them
+          try {
+            droppedTail = droppedTailOf(target, temp);
+          } catch (error) {
+            logger
+              .debug`Reading the commits a restore drops from ${target} failed: ${error}`;
+          }
+          // a tail read agrees with the restored copy through its last
+          // position, so only a dropped commit at or below the cursor diverges
+          // and the history is not compared a second time
+          if (droppedTail !== undefined) {
+            diverged = cursor > droppedTail.restoredMax &&
+              droppedTail.partitions.some((partition) =>
+                (partition.minCursor ?? Infinity) <= cursor
+              );
+          } else {
+            try {
+              diverged = divergesThrough(target, temp, cursor);
+            } catch {
+              // unjudged, the read model is rebuilt
+              diverged = true;
+            }
+          }
+        }
+      });
+      return await replace(temp);
     };
     // makes the first-clone cost visible: a restore downloads the whole lineage
     // before the command runs
@@ -350,6 +606,13 @@ async function makeV3CopyCurrentNow(
               : signal === undefined
               ? cut
               : AbortSignal.any([cut, signal]);
+            await hydrateBridgedReplica(
+              copy.datastorePath,
+              replica,
+              decision.lineage.fence,
+              stop,
+              restoreDeadlineMs,
+            );
             return await restoreV3Copy({
               binary: await resolveV3LitestreamBinary(),
               replica,
@@ -378,8 +641,15 @@ async function makeV3CopyCurrentNow(
       // it read) reads a copy restored before as it is; a writer fails, its
       // copy unchanged, and so does a reader of a copy that never was: it
       // would read as an empty datastore.
-      if (options.mode === "read" && !neverRestored) {
-        return refuseOrSkip("read", copy, messageOf(error), { cause: error });
+      if (
+        options.mode === "read" && !neverRestored &&
+        options.mustBeCurrent !== true
+      ) {
+        return skippedWhileFollowing(
+          following,
+          messageOf(error),
+          refuseOrSkip("read", copy, messageOf(error), { cause: error }),
+        );
       }
       // A reader's refusal carries the restore's code whatever stopped it
       // (the binary missing, the install failing).
@@ -392,7 +662,7 @@ async function makeV3CopyCurrentNow(
     // unacknowledged commits) the checkout is rebuilt and their files removed;
     // a cursor whose commit the copy lacks counts as moved
     const readModelMoved = cursor > 0 &&
-      (before === undefined || txnAt(target, cursor) !== before);
+      (diverged || before === undefined || txnAt(target, cursor) !== before);
     await writeCopyState(paths, {
       replicaRoot: root.value,
       lineageFence: decision.lineage.fence,
@@ -414,11 +684,12 @@ async function makeV3CopyCurrentNow(
         ...restored,
         lineageFence: decision.lineage.fence,
         readModelMoved,
+        ...(readModelMoved && droppedTail !== undefined ? { droppedTail } : {}),
       },
     };
   } finally {
     quiesced?.();
-    lock.close();
+    unlockAndClose(lock);
   }
 }
 
@@ -517,7 +788,7 @@ async function seedFromSharedDatabase(
     return { restored: { exactTxid: true, truncated: 0, readModelMoved } };
   } finally {
     quiesced?.();
-    lock.close();
+    unlockAndClose(lock);
   }
 }
 
@@ -532,9 +803,10 @@ function commitsIn(path: string): number {
     if (error instanceof Deno.errors.NotFound) return 0;
     throw error;
   }
-  let db: DatabaseSync | undefined;
+  let connection: GatedDatabase | undefined;
   try {
-    db = new DatabaseSync(path, { readOnly: true });
+    connection = openGatedDatabase(path, { readOnly: true });
+    const db = connection.db;
     db.exec("PRAGMA busy_timeout=5000");
     return (db.prepare("SELECT count(*) AS n FROM commits").get() as {
       n: number;
@@ -550,7 +822,7 @@ function commitsIn(path: string): number {
       [path],
     );
   } finally {
-    db?.close();
+    connection?.close();
   }
 }
 
@@ -572,7 +844,7 @@ export async function v3ReplicaCheckOf(
   if (lineage === undefined) return undefined;
   return {
     lineageFence: lineage.lineageFence,
-    verdict: await readReplicaVerification(paths),
+    verdict: await readEffectiveReplicaVerification(paths),
   };
 }
 
@@ -585,7 +857,7 @@ export async function restartsBrokenLineage(
   paths: ReplicationPaths,
   previous: ReplicationLineage,
 ): Promise<boolean> {
-  const verdict = await readReplicaVerification(paths);
+  const verdict = await readEffectiveReplicaVerification(paths);
   if (!isLineageBroken(verdict, previous.lineageFence)) return false;
   const copyCheck = quickCheck(paths.commitsDb);
   if (copyCheck !== "ok") {
@@ -605,9 +877,10 @@ export async function restartsBrokenLineage(
 }
 
 export function quickCheck(path: string): string {
-  let db: DatabaseSync | undefined;
+  let connection: GatedDatabase | undefined;
   try {
-    db = new DatabaseSync(path, { readOnly: true });
+    connection = openGatedDatabase(path, { readOnly: true });
+    const db = connection.db;
     db.exec("PRAGMA busy_timeout=5000");
     const rows = db.prepare("PRAGMA quick_check").all() as {
       quick_check: string;
@@ -616,7 +889,7 @@ export function quickCheck(path: string): string {
   } catch (error) {
     return messageOf(error);
   } finally {
-    db?.close();
+    connection?.close();
   }
 }
 
@@ -640,17 +913,24 @@ function refuseForeignLineage(
 }
 
 /**
- * fails a writer, or a reader of a never-restored copy, which would read as an
- * empty datastore; otherwise the reader reads the copy as last restored, with a
- * warning
+ * fails a writer, a reader of a never-restored copy, which would read as an
+ * empty datastore, or a strict reader; otherwise the reader reads the copy as
+ * last restored, with a warning
  */
 function refuseOrSkip(
   mode: "read" | "write",
   copy: V3Copy,
   reason: string,
-  options: { readonly cause?: unknown; readonly neverRestored?: boolean } = {},
+  options: {
+    readonly cause?: unknown;
+    readonly neverRestored?: boolean;
+    readonly strict?: boolean;
+  } = {},
 ): V3CopyRefresh {
-  if (mode === "write" || options.neverRestored === true) {
+  if (
+    mode === "write" || options.neverRestored === true ||
+    options.strict === true
+  ) {
     const error = markErrorPaths(
       new UserError(
         `This checkout's copy of the v3 datastore at ${copy.datastorePath} ` +
@@ -669,14 +949,36 @@ function refuseOrSkip(
   return {};
 }
 
-async function localState(paths: ReplicationPaths) {
+async function localState(paths: ReplicationPaths, withHeld = false) {
   if (!await exists(paths.commitsDb)) return undefined;
   const copy = await readCopyState(paths);
   const lineage = await readLineage(paths);
+  const held = withHeld ? peekCopy(paths.commitsDb) : undefined;
   return {
     ...(copy !== undefined ? { copy } : {}),
     ...(lineage !== undefined ? { lineage } : {}),
+    ...(held !== undefined ? { held: held.mark.cursor } : {}),
+    ...(held?.mark.commit !== undefined
+      ? { heldCommit: held.mark.commit }
+      : {}),
+    ...(held?.writerFence !== undefined
+      ? { writerFence: held.writerFence }
+      : {}),
   };
+}
+
+function trailingCopy(copy: V3Copy): V3CopyRefresh {
+  logger
+    .info`This checkout's copy of the v3 datastore at ${copy.datastorePath} is on the current replication lineage, so nothing is restored: the leader's commit feed brings what it lacks`;
+  return { trailing: true };
+}
+
+function skippedWhileFollowing(
+  following: boolean,
+  reason: string,
+  skipped: V3CopyRefresh,
+): V3CopyRefresh {
+  return following ? { ...skipped, followRestoreSkipped: reason } : skipped;
 }
 
 async function pollLock(
@@ -719,8 +1021,16 @@ function droppedCommits(before: string, after: string): number {
   } catch {
     return 0;
   }
-  const old = new DatabaseSync(before, { readOnly: true });
-  const restored = new DatabaseSync(after, { readOnly: true });
+  const oldConnection = openGatedDatabase(before, { readOnly: true });
+  let restoredConnection: GatedDatabase;
+  try {
+    restoredConnection = openGatedDatabase(after, { readOnly: true });
+  } catch (error) {
+    oldConnection.close();
+    throw error;
+  }
+  const old = oldConnection.db;
+  const restored = restoredConnection.db;
   try {
     old.exec("PRAGMA busy_timeout=5000");
     restored.exec("PRAGMA busy_timeout=5000");
@@ -753,8 +1063,194 @@ function droppedCommits(before: string, after: string): number {
     }
     return dropped;
   } finally {
-    restored.close();
-    old.close();
+    restoredConnection.close();
+    oldConnection.close();
+  }
+}
+
+// a follower appends its leader's commits above its own unconfirmed ones, so the
+// commit at the read model's cursor can match while one applied below differs
+function divergesThrough(
+  before: string,
+  after: string,
+  through: number,
+): boolean {
+  try {
+    Deno.statSync(before);
+  } catch {
+    return false;
+  }
+  const oldConnection = openGatedDatabase(before, { readOnly: true });
+  let restoredConnection: GatedDatabase;
+  try {
+    restoredConnection = openGatedDatabase(after, { readOnly: true });
+  } catch (error) {
+    oldConnection.close();
+    throw error;
+  }
+  const old = oldConnection.db;
+  const restored = restoredConnection.db;
+  try {
+    old.exec("PRAGMA busy_timeout=5000");
+    restored.exec("PRAGMA busy_timeout=5000");
+    const oldest = (db: DatabaseSync) =>
+      (db.prepare("SELECT MIN(cursor) AS c FROM commits").get() as {
+        c: number | null;
+      }).c ?? 0;
+    const from = Math.max(oldest(old), oldest(restored));
+    const rows = (db: DatabaseSync) =>
+      (db.prepare(
+        "SELECT cursor, namespace, partition, txn_id FROM commits " +
+          "WHERE cursor >= ? AND cursor <= ? ORDER BY cursor",
+      ).iterate(from, through) as Iterable<{
+        cursor: number;
+        namespace: string;
+        partition: string;
+        txn_id: string;
+      }>)[Symbol.iterator]();
+    const left = rows(old);
+    const right = rows(restored);
+    try {
+      for (;;) {
+        const a = left.next();
+        const b = right.next();
+        if (a.done === true || b.done === true) return a.done !== b.done;
+        if (
+          a.value.cursor !== b.value.cursor ||
+          a.value.namespace !== b.value.namespace ||
+          a.value.partition !== b.value.partition ||
+          a.value.txn_id !== b.value.txn_id
+        ) {
+          return true;
+        }
+      }
+    } finally {
+      left.return?.();
+      right.return?.();
+    }
+  } finally {
+    restoredConnection.close();
+    oldConnection.close();
+  }
+}
+
+/** past this many dropped commits the whole read model is rebuilt */
+const MAX_DROPPED_TAIL_COMMITS = 10_000;
+
+/**
+ * the partitions the commits above the restored copy's last position wrote,
+ * when the copy holds every one of them and agrees with the restored copy
+ * through that position; undefined otherwise, so the read model is rebuilt
+ */
+export function droppedTailOf(
+  before: string,
+  after: string,
+): DroppedTail | undefined {
+  try {
+    Deno.statSync(before);
+  } catch {
+    return undefined;
+  }
+  const lastOf = (db: DatabaseSync) => {
+    const row = db.prepare(
+      "SELECT cursor FROM commits ORDER BY cursor DESC LIMIT 1",
+    ).get() as { cursor: number } | undefined;
+    return row?.cursor ?? pointOf(db);
+  };
+  const oldConnection = openGatedDatabase(before, { readOnly: true });
+  let restoredConnection: GatedDatabase;
+  try {
+    restoredConnection = openGatedDatabase(after, { readOnly: true });
+  } catch (error) {
+    oldConnection.close();
+    throw error;
+  }
+  const old = oldConnection.db;
+  const restored = restoredConnection.db;
+  let restoredMax: number;
+  let copyMax: number;
+  const partitions = new Map<
+    string,
+    {
+      namespace: string;
+      partition: string;
+      keys: Set<string>;
+      names: Set<string>;
+      minCursor: number;
+    }
+  >();
+  try {
+    old.exec("PRAGMA busy_timeout=5000");
+    restored.exec("PRAGMA busy_timeout=5000");
+    old.exec("BEGIN");
+    try {
+      restoredMax = lastOf(restored);
+      copyMax = lastOf(old);
+      // compacted, a dropped commit's writes can no longer be read
+      if (pointOf(old) > restoredMax) return undefined;
+      let count = 0;
+      for (
+        const row of old.prepare(
+          "SELECT cursor, namespace, partition, body FROM commits " +
+            "WHERE cursor > ? ORDER BY cursor",
+        ).iterate(restoredMax) as Iterable<{
+          cursor: number;
+          namespace: string;
+          partition: string;
+          body: string;
+        }>
+      ) {
+        if (++count > MAX_DROPPED_TAIL_COMMITS) return undefined;
+        const raw = JSON.parse(row.body) as { ops?: unknown };
+        const names = catalogNamesOfRawCommit(raw);
+        if (names === undefined || !Array.isArray(raw.ops)) return undefined;
+        const id = JSON.stringify([row.namespace, row.partition]);
+        const entry = partitions.get(id) ?? {
+          namespace: row.namespace,
+          partition: row.partition,
+          keys: new Set<string>(),
+          names: new Set<string>(),
+          minCursor: row.cursor,
+        };
+        partitions.set(id, entry);
+        for (const op of raw.ops as Record<string, unknown>[]) {
+          if (op.kind !== "put" && op.kind !== "tombstone") continue;
+          if (typeof op.key !== "string") return undefined;
+          entry.keys.add(op.key);
+        }
+        for (const name of names) entry.names.add(name);
+      }
+    } finally {
+      old.exec("COMMIT");
+    }
+  } finally {
+    restoredConnection.close();
+    oldConnection.close();
+  }
+  // a commit the restored copy holds in place of one the copy kept is not a
+  // dropped tail
+  if (divergesThrough(before, after, restoredMax)) return undefined;
+  return {
+    restoredMax,
+    copyMax,
+    partitions: [...partitions.values()].map((entry): DroppedPartition => ({
+      namespace: entry.namespace,
+      partition: entry.partition,
+      keys: [...entry.keys].sort(),
+      names: [...entry.names].sort(),
+      minCursor: entry.minCursor,
+    })),
+  };
+}
+
+function pointOf(db: DatabaseSync): number {
+  try {
+    return (db.prepare("SELECT point FROM compaction WHERE id = 1").get() as
+      | { point: number }
+      | undefined)?.point ?? 0;
+  } catch (error) {
+    if (/no such table: compaction/.test(String(error))) return 0;
+    throw error;
   }
 }
 
@@ -764,7 +1260,8 @@ function txnAt(path: string, cursor: number): string | undefined {
   } catch {
     return undefined;
   }
-  const db = new DatabaseSync(path, { readOnly: true });
+  const connection = openGatedDatabase(path, { readOnly: true });
+  const db = connection.db;
   try {
     db.exec("PRAGMA busy_timeout=5000");
     const row = db.prepare(
@@ -776,7 +1273,7 @@ function txnAt(path: string, cursor: number): string | undefined {
       ? undefined
       : JSON.stringify([row.namespace, row.partition, row.txn_id]);
   } finally {
-    db.close();
+    connection.close();
   }
 }
 
@@ -868,7 +1365,7 @@ export async function prepareV3WriterLineage(
       }
       let lineages: PublishedLineage[] | undefined;
       if (!options.restored) {
-        lineages = await registry.read(root);
+        lineages = await lineagesUnderHold(registry, copy, root, fence);
         if (
           mayContinueLineage(previous, lineages, root) &&
           !await restartsBrokenLineage(paths, previous!)
@@ -891,7 +1388,7 @@ export async function prepareV3WriterLineage(
       }
       // never below a lineage a newer lease started, which readers would
       // follow, nor beside one another replica root started
-      lineages ??= await registry.read(root);
+      lineages ??= await lineagesUnderHold(registry, copy, root, fence);
       refuseForeignLineage(copy, lineages, root);
       const newest = newestStartedFence(lineages, root);
       if (newest !== undefined && newest > fence) {
@@ -932,7 +1429,7 @@ export async function recordV3LeaseFence(
       // Left for the writer, which restarts it from its copy.
       if (
         isLineageBroken(
-          await readReplicaVerification(paths),
+          await readEffectiveReplicaVerification(paths),
           previous!.lineageFence,
         )
       ) {
@@ -949,7 +1446,7 @@ export async function recordV3LeaseFence(
   }
 }
 
-const confirmedLineages = new Set<string>();
+const confirmedLineages = processRuntimeSlot(() => new Set<string>());
 
 /**
  * publishes the head, then the first confirmation, then records the copy holds
@@ -972,6 +1469,12 @@ export async function publishV3Head(
   const registry = lineageRegistryFor(copy.datastorePath);
   try {
     const paths = await copyPaths(copy);
+    // read before the head is published, which drops it
+    const listedConfirmed = snapshotAt(
+      copy.datastorePath,
+      root,
+      head.writerFence,
+    )?.listing.confirmed.has(head.lineageFence) === true;
     // The head first: a confirmed lineage always has one.
     await registry.publishHead({
       fence: head.lineageFence,
@@ -987,13 +1490,15 @@ export async function publishV3Head(
       root.value,
       head.lineageFence,
     ].join("\0");
-    const first = confirmedLineages.has(confirmedKey) ? false : await registry
+    // a confirmation the hold's snapshot lists would be refused, as below
+    if (listedConfirmed) confirmedLineages().add(confirmedKey);
+    const first = confirmedLineages().has(confirmedKey) ? false : await registry
       .confirm({
         fence: head.lineageFence,
         txid: head.txid,
         confirmedAt: at,
       });
-    confirmedLineages.add(confirmedKey);
+    confirmedLineages().add(confirmedKey);
     // Never backwards (copyStateAdvances): a fenced process in this
     // checkout that publishes late, on its lineage or an older one, must not
     // make the copy look behind what it holds.
@@ -1016,6 +1521,9 @@ export async function publishV3Head(
 
 export const V3_HEAD_PRUNE_EVERY = 16;
 
+// a long-lived writer keeps one fence, so it prunes once, not on every sync
+const prunedHeads = processRuntimeSlot(() => new Set<string>());
+
 /**
  * prunes on every Nth writer fence only, so a writing command pays a list and
  * its deletes once in that many; best-effort: a failure is logged and a later
@@ -1028,6 +1536,9 @@ export async function pruneV3Heads(
 ): Promise<void> {
   if (writerFence % V3_HEAD_PRUNE_EVERY !== 0) return;
   if (v3ReplicaFor(copy.datastorePath) === undefined) return;
+  const key = `${resolve(copy.datastorePath)}\0${lineageFence}\0${writerFence}`;
+  if (prunedHeads().has(key)) return;
+  prunedHeads().add(key);
   try {
     const pruned = await withSpan(
       "swamp.datastore.v3.lineage.prune",
@@ -1242,7 +1753,12 @@ export async function collectV3Lineages(
       .warn`Collecting the old replication lineages of the v3 datastore at ${copy.datastorePath} failed; the next new lineage tries again: ${error}`;
     return;
   }
-  if (replica.type === "file" || replicaPaths === undefined) return;
+  if (
+    (replica.type === "file" && replica.root === undefined) ||
+    replicaPaths === undefined
+  ) {
+    return;
+  }
   try {
     await collectUnrecordedPaths(copy, replicaPaths, current, collected);
   } catch (error) {
@@ -1295,7 +1811,8 @@ async function removeReplicaPath(
   fence: number,
   replicaPaths: ReplicaPathStore | undefined,
 ): Promise<boolean> {
-  if (replica.type !== "file") {
+  // a bridged replica's paths live in the extension's storage, not only here
+  if (replica.type !== "file" || replica.root !== undefined) {
     if (replicaPaths === undefined) return false;
     await replicaPaths.removePath(
       padFence(fence),
@@ -1332,6 +1849,35 @@ async function removeReplicaPath(
       if (attempt >= 3) throw error;
     }
   }
+}
+
+/** a bridged replica is brought into its local file replica before Litestream reads it */
+async function hydrateBridgedReplica(
+  datastorePath: string,
+  replica: V3ReplicaSetting,
+  fence: number,
+  signal: AbortSignal | undefined,
+  deadlineMs: number,
+): Promise<void> {
+  const bridge = v3BucketBindingAt(datastorePath)?.bridge;
+  if (
+    bridge === undefined || replica.type !== "file" ||
+    replica.path !== bridge.localRoot
+  ) {
+    return;
+  }
+  await withSpan(
+    "swamp.datastore.v3.replica_bridge.hydrate",
+    { "swamp.datastore.v3.lineage": fence },
+    () =>
+      bridge.hydrate(
+        fence,
+        AbortSignal.any([
+          AbortSignal.timeout(deadlineMs),
+          ...(signal !== undefined ? [signal] : []),
+        ]),
+      ),
+  );
 }
 
 function watchedReplicaPaths(

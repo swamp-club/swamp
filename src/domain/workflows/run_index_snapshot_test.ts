@@ -142,3 +142,24 @@ Deno.test("RunIndexSnapshot.withStartKey: finds the newest run holding a key", (
   assertEquals(snapshot.withStartKey("k")?.summary.id, "newer");
   assertEquals(snapshot.withStartKey("missing"), undefined);
 });
+
+Deno.test("RunIndexSnapshot.applying: a run set again keeps its place among equal start times, one removed and added again goes last, and the original is unchanged", () => {
+  const original = RunIndexSnapshot.of([
+    run("a"),
+    run("b"),
+    run("c"),
+    run("kept", T0),
+  ]);
+  const followed = original.applying([
+    { summary: run("a", undefined, { status: "running" }) },
+    { removed: "b" },
+    { summary: run("b") },
+    { summary: run("new", T0 + 1000) },
+    { removed: "c" },
+  ]);
+  assertEquals(ids(followed.runs), ["new", "kept", "a", "b"]);
+  assertEquals(followed.get("a")?.summary.status, "running");
+  assertEquals(followed.get("c"), undefined);
+  assertEquals(ids(original.runs), ["kept", "a", "b", "c"]);
+  assert(followed.runs[1] === original.runs[0]);
+});

@@ -17,6 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { createQueryEnvironment } from "../../domain/data/data_query_service.ts";
+import {
+  type ASTNode,
+  isLatestOnlyRunQuery,
+} from "../../domain/data/query_predicate.ts";
 import type {
   DataQueryData,
   DataQueryEvent,
@@ -38,7 +43,15 @@ import {
   writeTextChunks,
 } from "../output/json_stream.ts";
 import { Table } from "@cliffy/table";
+import {
+  escapeLogTemplate,
+  getSwampLogger,
+} from "../../infrastructure/logging/logger.ts";
 import { bold, dim } from "@std/fmt/colors";
+import {
+  escapeControlCharacters,
+  escapeControlCharactersInText,
+} from "../../domain/control_characters.ts";
 
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes}B`;
@@ -103,7 +116,9 @@ function renderDefaultTable(
       String(r.version),
       formatSize(r.size),
     ];
-    return hasNamespace ? [r.namespace, ...base] : base;
+    return (hasNamespace ? [r.namespace, ...base] : base).map(
+      escapeControlCharacters,
+    );
   });
 
   const table = new Table()
@@ -215,6 +230,7 @@ function jsonEnvelope(data: DataQueryData): Record<string, unknown> {
     total: data.total,
     limited: data.limited,
     ...(data.specNameHint && { specNameHint: data.specNameHint }),
+    ...(data.warnings?.length && { warnings: data.warnings }),
     ...(data.nextCursor && { nextCursor: data.nextCursor }),
   };
   if (data.projected) {
@@ -256,17 +272,31 @@ function isNested(value: unknown): boolean {
   return value !== null && typeof value === "object";
 }
 
-function hasNestedCell(
+// longer than a table can lay out; marked overflows its stack on such a line
+const MAX_TABLE_CELL_CHARS = 1024 * 1024;
+
+function fitsTable(cell: unknown): boolean {
+  return !isNested(cell) &&
+    !(typeof cell === "string" && cell.length > MAX_TABLE_CELL_CHARS);
+}
+
+function rowsFitTable(
   projected: Extract<ProjectedData, { shape: "map" | "list" }>,
 ): boolean {
   for (const row of projected.rows) {
     if (row == null) continue;
+    // a list row that is not an array is one cell, but a map row that is not a
+    // record fits no column; Object.values would list a string's characters
+    if (typeof row !== "object") {
+      if (projected.shape === "map" || !fitsTable(row)) return false;
+      continue;
+    }
     const cells = Array.isArray(row) ? row : Object.values(row);
     for (const cell of cells) {
-      if (isNested(cell)) return true;
+      if (!fitsTable(cell)) return false;
     }
   }
-  return false;
+  return true;
 }
 
 /**
@@ -282,8 +312,12 @@ function* valuesPlainChunks(
     if (i > 0) yield separator;
     const v = values[i];
     if (v === null || v === undefined) continue;
-    if (typeof v === "object") yield* prettyJsonChunks(v);
-    else yield String(v);
+    // JSON.stringify leaves DEL and C1 raw
+    if (typeof v === "object") {
+      for (const chunk of prettyJsonChunks(v)) {
+        yield escapeControlCharactersInText(chunk);
+      }
+    } else yield escapeControlCharactersInText(String(v));
   }
   if (data.limited) {
     yield `\n\nShowing ${data.total} results (limit reached)`;
@@ -302,9 +336,9 @@ function* queryResultsTerminalChunks(
     yield* valuesPlainChunks(data.projected.values, data);
     return;
   }
-  // one nested cell makes the whole result JSON: a table is as wide as its
-  // widest cell, and a half-table listing reads worse than either form
-  if (data.projected && hasNestedCell(data.projected)) {
+  // one cell a table cannot hold makes the whole result plain values: a table is
+  // as wide as its widest cell, and a half-table listing reads worse than either
+  if (data.projected && !rowsFitTable(data.projected)) {
     yield* valuesPlainChunks(data.projected.rows, data, "\n\n");
     return;
   }
@@ -342,10 +376,28 @@ function renderSpecNameHint(hint: SpecNameHint): string {
   return lines.join("\n");
 }
 
+function suggestHistory(predicate: string): boolean {
+  try {
+    return isLatestOnlyRunQuery(
+      createQueryEnvironment().parse(predicate).ast as ASTNode,
+    );
+  } catch {
+    // A remote server may understand syntax this client cannot parse.
+    return false;
+  }
+}
+
 export function createDataQueryRenderer(
   outputMode: OutputMode,
   showNamespace = false,
-  options: { single?: boolean; sink?: Sink } = {},
+  options: {
+    single?: boolean;
+    sink?: Sink;
+    stderr?: Sink;
+    predicate?: string;
+    limit?: number;
+    cursor?: string;
+  } = {},
 ): { handlers: () => EventHandlers<DataQueryEvent> } {
   return {
     handlers: () => ({
@@ -353,6 +405,19 @@ export function createDataQueryRenderer(
       match: () => {},
       projected_match: () => {},
       completed: async (event: DataQueryEvent & { kind: "completed" }) => {
+        if (
+          event.data.total === 0 && !options.single && options.limit !== 0 &&
+          options.cursor === undefined && options.predicate &&
+          suggestHistory(options.predicate)
+        ) {
+          try {
+            await writeTextChunks([
+              "Hint: Queries search only the latest versions by default. Add && version >= 0 to include historical versions.\n",
+            ], options.stderr ?? ((bytes) => Deno.stderr.write(bytes)));
+          } catch {
+            // An unavailable diagnostic stream must not suppress the query result.
+          }
+        }
         if (outputMode === "json") {
           await renderJson(event.data, options.single ?? false, options.sink);
           return;
@@ -361,13 +426,19 @@ export function createDataQueryRenderer(
           withNewline(queryResultsTerminalChunks(event.data, showNamespace)),
           options.sink,
         );
+        const logger = getSwampLogger(["data", "query"]);
+        for (const warning of event.data.warnings ?? []) {
+          logger.warn(escapeLogTemplate(escapeControlCharacters(warning)));
+        }
         const trailer: string[] = [];
         if (event.data.specNameHint) {
           trailer.push(renderSpecNameHint(event.data.specNameHint), "\n");
         }
         if (event.data.nextCursor) {
           trailer.push(
-            `\nNext page: re-run with --cursor ${event.data.nextCursor}\n`,
+            `\nNext page: re-run with --cursor ${
+              escapeControlCharacters(event.data.nextCursor)
+            }\n`,
           );
         }
         await writeTextChunks(trailer, options.sink);

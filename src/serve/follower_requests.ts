@@ -45,6 +45,9 @@ export const FOLLOWER_FORWARDED_REQUESTS: ReadonlySet<string> = new Set([
   "workflow.schedule.resume",
   "datastore.claim",
   "datastore.release",
+  "datastore.history.compact",
+  // a read, sent on because the leader's log is whole; a follower's omits what it folded
+  "datastore.log",
   "datastore.setup.extension",
   "worker.verify",
   "model.evaluate",
@@ -67,6 +70,12 @@ export const FOLLOWER_FORWARDED_REQUESTS: ReadonlySet<string> = new Set([
   "access.delegation.list",
   // only the leader holds the delegation store, which confirms its own writes
   "access.delegation.end",
+  // control-plane writes, ordered by the leader's federation transitions
+  "federation.token.create",
+  "federation.token.revoke",
+  // so every viewer reads the leader's checkout, whichever node they reached
+  "file.read",
+  "file.list",
 ]);
 
 /**
@@ -82,6 +91,8 @@ export const HOST_FOLDER_REQUESTS: ReadonlySet<string> = new Set([
   "workspace.delete",
   // the codes it issues are held by this node, where the redeem route also lands
   "workspace.sign-in",
+  "workspace.log",
+  "host.get",
 ]);
 
 export const FOLLOWER_READ_REQUESTS: ReadonlySet<string> = new Set([
@@ -96,6 +107,7 @@ export const FOLLOWER_READ_REQUESTS: ReadonlySet<string> = new Set([
   "data.list",
   "data.search",
   "data.versions",
+  "model.lifecycle.history",
   "model.search",
   "model.method.describe",
   "workflow.search",
@@ -122,6 +134,7 @@ export const FOLLOWER_READ_REQUESTS: ReadonlySet<string> = new Set([
   "model.output.data",
   "model.output.logs",
   "model.output.search",
+  "execution.search",
   "model.usage.summary",
   "model.method.history.get",
   "model.method.history.logs",
@@ -164,6 +177,12 @@ export const FOLLOWER_READ_REQUESTS: ReadonlySet<string> = new Set([
   "datastore.namespace.list",
   "cluster.instances",
   "serve.config",
+  "federation.member.list",
+  "federation.member.get",
+  "federation.share.list",
+  "federation.share.get",
+  "federation.token.list",
+  "federation.link.get",
   ...HOST_FOLDER_REQUESTS,
 ]);
 

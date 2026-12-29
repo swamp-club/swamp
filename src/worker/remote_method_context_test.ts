@@ -18,33 +18,36 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import {
+  assert,
   assertEquals,
   assertRejects,
   assertStringIncludes,
   assertThrows,
 } from "@std/assert";
 import { join } from "@std/path";
+import { waitFor } from "@swamp-club/swamp-testing";
 import {
   createRemoteMethodContext,
-  dispatchMethodArgs,
-  dispatchRedactor,
   UnsupportedOnRemoteWorkerError,
 } from "./remote_method_context.ts";
 import { SecretRedactor } from "../domain/secrets/mod.ts";
-import { definitionFromExecution } from "./exec_dispatch.ts";
+import { streamsLongText } from "../domain/models/long_text_source.ts";
 import { z } from "zod";
-import { DefaultMethodExecutionService } from "../domain/models/method_execution_service.ts";
-import type {
-  MethodDefinition,
-  ResourceOutputSpec,
-} from "../domain/models/model.ts";
+import type { ResourceOutputSpec } from "../domain/models/model.ts";
 import { ResourceSensitiveFieldsInvalidError } from "../domain/vaults/secret_reference_errors.ts";
-import { RECORD_KIND_TAG } from "../domain/models/data_writer.ts";
+import {
+  ContentRefNotStampedError,
+  RECORD_KIND_TAG,
+  STAMP_CONTENT_REF,
+  stampsContentRef,
+} from "../domain/models/data_writer.ts";
 import { RpcChannel, RpcError } from "../domain/remote/rpc_channel.ts";
 import {
+  CONTENT_REF_STAMPED,
+  DataPlaneCapability,
+  DispatchExecutionSchema,
   type DispatchParams,
   type DispatchSecretLoadReference,
-  LEGACY_PLAINTEXT_PROTOCOL_VERSION,
   REMOTE_PROTOCOL_VERSION,
   RemoteMethod,
   type WithheldAsset,
@@ -70,7 +73,7 @@ function dispatch(): DispatchParams {
     dispatchId: "d-1",
     leaseId: "l-1",
     execution: {
-      protocolVersion: LEGACY_PLAINTEXT_PROTOCOL_VERSION,
+      protocolVersion: REMOTE_PROTOCOL_VERSION,
       modelType: MODEL_TYPE.normalized,
       modelId: "m-1",
       methodName: "run",
@@ -85,6 +88,7 @@ function dispatch(): DispatchParams {
     },
     bundleFingerprint: "builtin:x",
     reportBundleFingerprints: [],
+    extensionBundles: [],
     environmentSnapshot: {},
   };
 }
@@ -179,11 +183,27 @@ function harness(
   const writeBodies: Array<{ route: string; body: Record<string, unknown> }> =
     [];
   let writerCounter = 0;
+  const replyWarnings: string[] = [];
+  const replyVaultWarnings: string[] = [];
+  const warned = () => ({
+    ...(replyWarnings.length === 0
+      ? {}
+      : { specChangeWarnings: [...replyWarnings] }),
+    ...(replyVaultWarnings.length === 0
+      ? {}
+      : { vaultValueWarnings: [...replyVaultWarnings] }),
+  });
   const client = {
     queryData: (params: { predicate: string }) => {
       calls.push({ method: "queryData", params });
       if (params.predicate.startsWith("modelType == ")) {
         return Promise.resolve([{ name: "by-identity", version: 1 }]);
+      }
+      if (params.predicate.startsWith('name == "run-1"')) {
+        return Promise.resolve([
+          { name: "run-1", specName: "run", modelName: "workers-a" },
+          { name: "run-1", specName: "host", modelName: "workers-b" },
+        ]);
       }
       return Promise.resolve([{ modelName: "thing" }]);
     },
@@ -211,6 +231,7 @@ function harness(
         version: 1,
         size: 1,
         tags: {},
+        ...warned(),
       });
     },
     openWriter: (body: { specName: string; name: string }) => {
@@ -250,6 +271,7 @@ function harness(
         version: 1,
         size,
         tags: {},
+        ...warned(),
       };
     },
     finalizeWriter: (_writerId: string) =>
@@ -261,6 +283,7 @@ function harness(
         version: 1,
         size: lines.length,
         tags: {},
+        ...warned(),
       }),
     deleteResource: (body: { name: string }) => {
       calls.push({ method: "deleteResource", params: body });
@@ -283,7 +306,9 @@ function harness(
       return Promise.resolve(
         new Map(references.map((reference) => [
           secretReadKey(reference),
-          `${reference.key}-loaded`,
+          reference.key === "json-creds"
+            ? JSON.stringify([{ token: "private-token" }])
+            : `${reference.key}-loaded`,
         ])),
       );
     },
@@ -300,6 +325,7 @@ function harness(
     signal: new AbortController().signal,
     onEvent,
     redactor,
+    dataPlaneCapabilities: [],
   });
   return {
     context,
@@ -309,6 +335,8 @@ function harness(
     lines,
     contents,
     writeBodies,
+    replyWarnings,
+    replyVaultWarnings,
   };
 }
 
@@ -362,15 +390,18 @@ Deno.test("remote context: readResource resolves vault references in sensitive f
       { "_swamp.sensitiveFields": JSON.stringify(["refreshToken"]) },
     );
     const value = await h.context.readResource!("state-main");
-    assertEquals(value, { username: "alice", refreshToken: "s3cret" });
+    assertEquals(value, {
+      username: "alice",
+      refreshToken: "refresh-tok-loaded",
+    });
     // the read claims its record at the version getData resolved, so serve
     // verifies it against that record
-    const resolveCall = h.calls.find((c) => c.method === "resolveSecret");
-    assertEquals(resolveCall?.params, {
+    const resolveCall = h.calls.find((c) => c.method === "loadSecrets");
+    assertEquals(resolveCall?.params, [{
       vaultName: "my-vault",
-      secretKey: "refresh-tok",
+      key: "refresh-tok",
       resource: { name: "state-main", version: 4 },
-    });
+    }]);
   });
 });
 
@@ -403,12 +434,17 @@ Deno.test("remote context: readResource resolves an untagged legacy record from 
       STATE_SPECS,
     );
     const value = await h.context.readResource!("state-main");
-    assertEquals(value, { username: "alice", refreshToken: "s3cret" });
+    assertEquals(value, {
+      username: "alice",
+      refreshToken: "refresh-tok-loaded",
+    });
     assertEquals(
-      h.calls.filter((c) => c.method === "resolveSecret").map((c) => c.params),
+      h.calls.filter((c) => c.method === "loadSecrets").flatMap((c) =>
+        c.params
+      ),
       [{
         vaultName: "my-vault",
-        secretKey: "refresh-tok",
+        key: "refresh-tok",
         resource: { name: "state-main", version: 4 },
       }],
     );
@@ -480,18 +516,18 @@ Deno.test("remote context: readResource reads and claims the record a renamed lo
       { "_swamp.sensitiveFields": JSON.stringify(["refreshToken"]) },
     );
     assertEquals(await h.context.readResource!("old-name"), {
-      refreshToken: "s3cret",
+      refreshToken: "refresh-tok-loaded",
     });
     const names = h.calls.filter((c) => c.method === "getData").map((c) =>
       (c.params as { dataName: string }).dataName
     );
     assertEquals(names, ["old-name", "new-name"]);
-    const resolveCall = h.calls.find((c) => c.method === "resolveSecret");
-    assertEquals(resolveCall?.params, {
+    const resolveCall = h.calls.find((c) => c.method === "loadSecrets");
+    assertEquals(resolveCall?.params, [{
       vaultName: "my-vault",
-      secretKey: "refresh-tok",
+      key: "refresh-tok",
       resource: { name: "new-name", version: 4 },
-    });
+    }]);
   });
 });
 
@@ -515,6 +551,41 @@ Deno.test("remote context: queryData goes over the data plane and listVersions r
       "state-main",
     );
     assertEquals(versions, [1, 2, 3]);
+  });
+});
+
+Deno.test("remote context: findResource sends one data-plane query with attributes and checks the bundle's specs", async () => {
+  await withScratch(async (dir) => {
+    const h = harness(
+      dir,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        run: {
+          schema: z.object({ status: z.string() }),
+          lifetime: "infinite",
+          garbageCollection: 10,
+        },
+      },
+    );
+    const result = await h.context.findResource!({
+      modelType: MODEL_TYPE.normalized,
+      spec: "run",
+      name: "run-1",
+    });
+    const queries = h.calls.filter((c) => c.method === "queryData");
+    assertEquals(queries.map((c) => c.params), [{
+      predicate: `modelType == ${
+        JSON.stringify(MODEL_TYPE.normalized)
+      } && specName == "run" && name == "run-1" && dataType == "resource" && lifecycle != "deleted"`,
+      options: { loadAttributes: true },
+    }]);
+    assertEquals(h.calls.some((c) => c.method === "rpc.queryData"), false);
+    assertEquals(result.records, []);
+    assertEquals(result.invalid.map((r) => r.name), ["by-identity"]);
   });
 });
 
@@ -567,6 +638,13 @@ Deno.test("remote context: vault getAnnotation registers nothing with the redact
     const h = harness(dir);
     await h.context.vaultService!.getAnnotation("local", "k");
     assertEquals(h.context.redactor!.hasSecrets, false);
+  });
+});
+
+Deno.test("remote context: writeResource sends whole JSON, so it never claims to stream a spooled output", async () => {
+  await withScratch((dir) => {
+    assertEquals(streamsLongText(harness(dir).context.writeResource), false);
+    return Promise.resolve();
   });
 });
 
@@ -674,6 +752,51 @@ Deno.test("remote context: getFilePath spools locally and uploads on finalize", 
     assertEquals(handle.kind, "file");
     assertEquals(h.contents.length, 1);
     assertEquals(h.contents[0].bytes, "spooled bytes from a subprocess".length);
+  });
+});
+
+Deno.test("remote context: a definition an older serve sends as private fields is passed through, not rebuilt as empty", async () => {
+  await withScratch(async (dir) => {
+    const definition = {
+      id: crypto.randomUUID(),
+      name: "old",
+      version: 1,
+      _tags: { owner: "team-a" },
+      _globalArguments: { region: "eu" },
+      _methods: {},
+    };
+    const worker: RpcChannel = new RpcChannel({
+      send: (data) =>
+        void Promise.resolve().then(() => orchestrator.handleRaw(data)),
+    });
+    const orchestrator: RpcChannel = new RpcChannel({
+      send: (data) => void Promise.resolve().then(() => worker.handleRaw(data)),
+    });
+    orchestrator.register(
+      RemoteMethod.readDefinition,
+      () => Promise.resolve({ found: true, definition }),
+    );
+    orchestrator.register(
+      RemoteMethod.resolveModel,
+      () => Promise.resolve({ found: true, modelType: "acme/old", definition }),
+    );
+    const { context } = createRemoteMethodContext({
+      channel: worker,
+      client: {} as DataPlaneClient,
+      dispatch: dispatch(),
+      scratchDir: dir,
+      signal: new AbortController().signal,
+      dataPlaneCapabilities: [],
+    });
+    const repo = context.definitionRepository;
+    assertEquals(
+      await repo.findByName("acme/old", "old") as unknown,
+      definition,
+    );
+    assertEquals(
+      (await repo.findByNameGlobal("old"))?.definition as unknown,
+      definition,
+    );
   });
 });
 
@@ -799,26 +922,12 @@ Deno.test("remote context: deleteResource calls client.deleteResource", async ()
   });
 });
 
-Deno.test("remote context: secretValues populate the redactor", async () => {
-  await withScratch((dir) => {
-    const d = dispatch();
-    d.secretValues = ["super-secret-value"];
-    const h = harness(dir, undefined, undefined, d);
-    assertEquals(h.context.redactor!.hasSecrets, true);
-    assertEquals(
-      h.context.redactor!.redact("output: super-secret-value here"),
-      "output: *** here",
-    );
-    return Promise.resolve();
-  });
-});
-
 Deno.test("remote context: output leaves the worker with secrets scrubbed (swamp-club#3080)", async () => {
   await withScratch((dir) => {
     const d = dispatch();
-    d.secretValues = ["super-secret-value"];
     const events: Record<string, unknown>[] = [];
     const h = harness(dir, undefined, undefined, d, (e) => events.push(e));
+    h.context.redactor!.addSecret("super-secret-value");
     h.context.redactor!.addSecret("learned-on-the-worker");
 
     h.context.logger.info("logged super-secret-value");
@@ -845,7 +954,7 @@ Deno.test("remote context: output leaves the worker with secrets scrubbed (swamp
   });
 });
 
-Deno.test("remote context: empty secretValues leaves redactor without secrets", async () => {
+Deno.test("remote context: a fresh dispatch leaves redactor without secrets", async () => {
   await withScratch((dir) => {
     const h = harness(dir);
     assertEquals(h.context.redactor!.hasSecrets, false);
@@ -888,6 +997,43 @@ Deno.test("remote context: logger.warn fires onEvent with stderr output event", 
     assertEquals(events[0].stream, "stderr");
     assertEquals(events[0].line, "something went wrong");
     return Promise.resolve();
+  });
+});
+
+Deno.test("remote context: queryData by name over records of two specs warns once in the method's log", async () => {
+  await withScratch(async (dir) => {
+    const events: Record<string, unknown>[] = [];
+    const h = harness(
+      dir,
+      undefined,
+      undefined,
+      undefined,
+      (e) => events.push(e),
+    );
+    const records = await h.context.queryData!('name == "run-1"');
+    assertEquals(records.length, 2);
+    const warnings = events.filter((e) => e.stream === "stderr");
+    assertEquals(warnings.length, 1);
+    assertStringIncludes(
+      String(warnings[0].line),
+      '"run-1" has specs "host" (from "workers-b"), "run" (from "workers-a")',
+    );
+    assertStringIncludes(String(warnings[0].line), 'specName == "host"');
+  });
+});
+
+Deno.test("remote context: queryData with a spec condition does not warn", async () => {
+  await withScratch(async (dir) => {
+    const events: Record<string, unknown>[] = [];
+    const h = harness(
+      dir,
+      undefined,
+      undefined,
+      undefined,
+      (e) => events.push(e),
+    );
+    await h.context.queryData!('name == "run-1" && specName == "run"');
+    assertEquals(events.filter((e) => e.stream === "stderr"), []);
   });
 });
 
@@ -953,121 +1099,6 @@ Deno.test("remote context: readModelData resolves a name once per dispatch, incl
   });
 });
 
-const PREFIX = "0a1b2c3d".repeat(4);
-const SENTINEL = `__SWAMP_VSEC_${PREFIX}_0__`;
-const DATA_SENTINEL = `__SWAMP_VSEC_${PREFIX}_1__`;
-
-function dispatchWithSecretBag(): DispatchParams {
-  const d = dispatch();
-  d.execution.methodArgs = { run: "echo s3cret data-value" };
-  d.unresolvedMethodArgs = { run: `echo ${SENTINEL} ${DATA_SENTINEL}` };
-  d.secretBag = [
-    { sentinel: SENTINEL, value: "s3cret", dataOrigin: false },
-    { sentinel: DATA_SENTINEL, value: "data-value", dataOrigin: true },
-  ];
-  d.secretValues = ["s3cret", "data-value"];
-  return d;
-}
-
-Deno.test("remote context: a shipped secret bag is rebuilt as vaultSecrets (swamp-club#2760)", async () => {
-  await withScratch((dir) => {
-    const h = harness(dir, undefined, undefined, dispatchWithSecretBag());
-    const bag = h.context.vaultSecrets!;
-    assertEquals(bag.toEntries(), dispatchWithSecretBag().secretBag);
-    assertEquals(bag.entryOf(DATA_SENTINEL)?.dataOrigin, true);
-    return Promise.resolve();
-  });
-});
-
-Deno.test("remote context: without a shipped bag there are no vaultSecrets", async () => {
-  await withScratch((dir) => {
-    const h = harness(dir);
-    assertEquals(h.context.vaultSecrets, undefined);
-    return Promise.resolve();
-  });
-});
-
-Deno.test("dispatchMethodArgs: unresolved args with a bag, resolved args otherwise", () => {
-  assertEquals(dispatchMethodArgs(dispatchWithSecretBag()), {
-    run: `echo ${SENTINEL} ${DATA_SENTINEL}`,
-  });
-  const noBag = dispatchWithSecretBag();
-  noBag.secretBag = undefined;
-  assertEquals(dispatchMethodArgs(noBag), { run: "echo s3cret data-value" });
-  const emptyBag = dispatchWithSecretBag();
-  emptyBag.secretBag = [];
-  assertEquals(dispatchMethodArgs(emptyBag), { run: "echo s3cret data-value" });
-});
-
-Deno.test("remote context: the worker resolves shipped args as the orchestrator did (swamp-club#2760)", async () => {
-  await withScratch(async (dir) => {
-    const d = dispatchWithSecretBag();
-    const h = harness(dir, undefined, undefined, d);
-    let seenArgs: Record<string, unknown> | undefined;
-    let seenUnresolved: Record<string, unknown> | undefined;
-    const method: MethodDefinition = {
-      description: "records what it receives",
-      arguments: z.object({ run: z.string() }),
-      execute: (args, context) => {
-        seenArgs = args as Record<string, unknown>;
-        seenUnresolved = context.unresolvedMethodArgs;
-        return Promise.resolve({});
-      },
-    };
-    const definition = definitionFromExecution(
-      d.execution,
-      dispatchMethodArgs(d),
-    );
-
-    await new DefaultMethodExecutionService().execute(
-      definition,
-      method,
-      h.context,
-    );
-
-    assertEquals(seenArgs?.run, d.execution.methodArgs.run);
-    assertEquals(seenUnresolved?.run, d.unresolvedMethodArgs!.run);
-  });
-});
-
-Deno.test("remote context: the worker delivers a shipped JSON-value entry as its value at a whole value, and masks its text (swamp-club#3967)", async () => {
-  await withScratch(async (dir) => {
-    const d = dispatch();
-    d.execution.methodArgs = { port: 8080, label: "p-8080" };
-    d.unresolvedMethodArgs = {
-      port: DATA_SENTINEL,
-      label: `p-${DATA_SENTINEL}`,
-    };
-    d.secretBag = [
-      {
-        sentinel: DATA_SENTINEL,
-        value: "8080",
-        dataOrigin: true,
-        jsonValue: true,
-      },
-    ];
-    d.secretValues = ["8080"];
-    const h = harness(dir, undefined, undefined, d);
-    let seenArgs: Record<string, unknown> | undefined;
-    const method: MethodDefinition = {
-      description: "records what it receives",
-      arguments: z.object({ port: z.number(), label: z.string() }),
-      execute: (args) => {
-        seenArgs = args as Record<string, unknown>;
-        return Promise.resolve({});
-      },
-    };
-    await new DefaultMethodExecutionService().execute(
-      definitionFromExecution(d.execution, dispatchMethodArgs(d)),
-      method,
-      h.context,
-    );
-    assertEquals(seenArgs, { port: 8080, label: "p-8080" });
-    assertEquals(h.context.vaultSecrets!.toEntries(), d.secretBag);
-    assertEquals(h.redact("listening on 8080"), "listening on ***");
-  });
-});
-
 Deno.test("remote context: a redactor the caller supplies is the one the context uses and extends (swamp-club#3526)", async () => {
   await withScratch((dir) => {
     const redactor = new SecretRedactor();
@@ -1090,17 +1121,6 @@ Deno.test("remote context: a redactor the caller supplies is the one the context
     assertEquals(redactor.redact("saw learned-value"), "saw ***");
     return Promise.resolve();
   });
-});
-
-Deno.test("dispatchRedactor: masks the shipped values and leaves text alone without any (swamp-club#3525)", () => {
-  const secret = `s3cret-${crypto.randomUUID()}`;
-  const text = `method failed holding ${secret}`;
-  assertEquals(
-    dispatchRedactor([secret]).redact(text),
-    "method failed holding ***",
-  );
-  assertEquals(dispatchRedactor(undefined).redact(text), text);
-  assertEquals(dispatchRedactor([]).redact(text), text);
 });
 
 function referenceDispatch(
@@ -1174,6 +1194,10 @@ Deno.test("remote context: on a version 6 dispatch a readResource claim goes thr
       [{ vaultName: "v", secretKey: "api-key" }],
     );
     assertEquals(h.redact("s3cret refresh-tok-loaded"), "*** ***");
+    assertEquals(
+      h.context.redactor!.redactStored("s3cret refresh-tok-loaded"),
+      "s3cret ***",
+    );
   });
 });
 
@@ -1279,5 +1303,348 @@ Deno.test("remote context: output list reads go over the data plane, single read
         },
       ],
     );
+  });
+});
+
+/** a remote context whose data plane acks a content reference only when `acks` */
+function stampingHarness(
+  capabilities: readonly string[] | undefined,
+  acks: boolean,
+) {
+  const opens: Record<string, unknown>[] = [];
+  const uploads: string[] = [];
+  const client = {
+    openWriter: (body: Record<string, unknown>) => {
+      opens.push(body);
+      return Promise.resolve({
+        writerId: `w-${opens.length}`,
+        dataId: crypto.randomUUID(),
+        ...(acks && body.contentRef !== undefined
+          ? { contentRef: CONTENT_REF_STAMPED }
+          : {}),
+      });
+    },
+    writeContent: (writerId: string) => {
+      uploads.push(writerId);
+      return Promise.resolve({
+        dataId: crypto.randomUUID(),
+        name: "log",
+        specName: "log",
+        kind: "file" as const,
+        version: 1,
+        size: 1,
+        sha256: "c".repeat(64),
+        tags: {},
+      });
+    },
+    writeLine: () => Promise.resolve(),
+    writeResource: () =>
+      Promise.resolve({
+        dataId: crypto.randomUUID(),
+        name: "result",
+        specName: "result",
+        kind: "resource" as const,
+        version: 2,
+        size: 1,
+        sha256: "d".repeat(64),
+        tags: {},
+      }),
+  } as unknown as DataPlaneClient;
+  const channel = new RpcChannel({ send: () => {} });
+  const { context } = createRemoteMethodContext({
+    channel,
+    client,
+    dispatch: dispatch(),
+    scratchDir: "/tmp/unused",
+    signal: new AbortController().signal,
+    dataPlaneCapabilities: capabilities ?? [],
+  });
+  return { context, opens, uploads };
+}
+
+Deno.test("remote context: a file writer offers the content reference stamp only when serve offered references at enrollment", () => {
+  for (const capabilities of [undefined, [], ["token.rotate"]]) {
+    const { context } = stampingHarness(capabilities, true);
+    assertEquals(
+      stampsContentRef(context.createFileWriter!("log", "log")),
+      false,
+      JSON.stringify(capabilities),
+    );
+  }
+  const { context } = stampingHarness([DataPlaneCapability.contentRef], true);
+  assertEquals(stampsContentRef(context.createFileWriter!("log", "log")), true);
+});
+
+Deno.test("remote context: a stamped writer sends its reference at open and writes once serve acknowledges it", async () => {
+  const { context, opens, uploads } = stampingHarness(
+    [DataPlaneCapability.contentRef],
+    true,
+  );
+  const writer = context.createFileWriter!("log", "log");
+  if (!stampsContentRef(writer)) throw new Error("no stamp");
+  writer[STAMP_CONTENT_REF]("the-ref");
+  await writer.writeText("pointer");
+  assertEquals(opens, [{
+    specName: "log",
+    name: "log",
+    contentRef: "the-ref",
+  }]);
+  assertEquals(uploads, ["w-1"]);
+
+  const plain = context.createFileWriter!("log", "other");
+  await plain.writeText("x");
+  assertEquals(opens[1], { specName: "log", name: "other" });
+});
+
+Deno.test("remote context: a stamped writer whose open serve did not acknowledge uploads nothing and says so", async () => {
+  const { context, uploads } = stampingHarness(
+    [DataPlaneCapability.contentRef],
+    false,
+  );
+  const writer = context.createFileWriter!("log", "log");
+  if (!stampsContentRef(writer)) throw new Error("no stamp");
+  writer[STAMP_CONTENT_REF]("the-ref");
+  await assertRejects(
+    () => writer.writeAll(new TextEncoder().encode("pointer")),
+    ContentRefNotStampedError,
+  );
+  assertEquals(uploads, []);
+});
+
+Deno.test("remote context: a writer is stamped before it opens, never after", async () => {
+  const { context } = stampingHarness([DataPlaneCapability.contentRef], true);
+  const writer = context.createFileWriter!("log", "log");
+  if (!stampsContentRef(writer)) throw new Error("no stamp");
+  await writer.writeLine("started");
+  assertThrows(
+    () => writer[STAMP_CONTENT_REF]("late"),
+    Error,
+    "before the first write",
+  );
+});
+
+Deno.test("remote context: writeResource keeps the checksum serve reported on the handle", async () => {
+  const { context } = stampingHarness([DataPlaneCapability.contentRef], true);
+  const handle = await context.writeResource!("result", "result", {});
+  assertEquals(handle.sha256, "d".repeat(64));
+});
+
+Deno.test("remote context: a spec-change warning the orchestrator returns is raised as an event, for a resource and a file", async () => {
+  await withScratch(async (dir) => {
+    const events: Record<string, unknown>[] = [];
+    const h = harness(
+      dir,
+      undefined,
+      undefined,
+      undefined,
+      (e) => events.push(e),
+    );
+    const warnings = () =>
+      events.filter((e) => e.type === "data_spec_change_warning").map((e) =>
+        e.message
+      );
+
+    await h.context.writeResource!("out", "quiet", { a: 1 });
+    assertEquals(warnings(), []);
+
+    h.replyWarnings.push("resource replaced");
+    await h.context.writeResource!("out", "x", { a: 1 });
+    assertEquals(warnings(), ["resource replaced"]);
+
+    h.replyWarnings.splice(0, 1, "file replaced");
+    const writer = h.context.createFileWriter!("log", "y");
+    await writer.writeLine("line");
+    await writer.finalize();
+    assertEquals(warnings(), ["resource replaced", "file replaced"]);
+  });
+});
+
+Deno.test("remote context: a stored vault value warning the orchestrator returns is raised as the event a local run raises", async () => {
+  await withScratch(async (dir) => {
+    const events: Record<string, unknown>[] = [];
+    const h = harness(
+      dir,
+      undefined,
+      undefined,
+      undefined,
+      (e) => events.push(e),
+    );
+    h.replyVaultWarnings.push("stores a value");
+    await h.context.writeResource!("out", "x", { a: 1 });
+    assertEquals(events, [
+      { type: "vault_value_stored_warning", message: "stores a value" },
+    ]);
+  });
+});
+
+Deno.test("remote context: context.lifecycle comes from the dispatch's lifecycle state, and is absent without one", async () => {
+  await withScratch((dir) => {
+    const gated = dispatch();
+    gated.execution.lifecycleState = "in_review";
+    assertEquals(
+      harness(dir, undefined, undefined, gated).context.lifecycle,
+      { state: "in_review" },
+    );
+    assertEquals(
+      harness(dir, undefined, undefined, dispatch()).context.lifecycle,
+      undefined,
+    );
+    return Promise.resolve();
+  });
+});
+
+Deno.test("DispatchExecutionSchema: parses a lifecycle state, and a dispatch without one has none", () => {
+  const params = dispatch();
+  params.execution.lifecycleState = "draft";
+  assertEquals(
+    DispatchExecutionSchema.parse(params.execution).lifecycleState,
+    "draft",
+  );
+  const { lifecycleState: _, ...older } = params.execution;
+  assertEquals(
+    "lifecycleState" in DispatchExecutionSchema.parse(older),
+    false,
+  );
+});
+
+Deno.test("remote context: restored lists and extracted tokens stay out of output events", async () => {
+  await withScratch(async (dir) => {
+    const events: Record<string, unknown>[] = [];
+    const h = harness(
+      dir,
+      undefined,
+      { credentials: "${{ vault.get('my-vault', 'json-creds') }}" },
+      undefined,
+      (event) => events.push(event),
+      {
+        "_swamp.sensitiveFields": JSON.stringify(["credentials"]),
+        "_swamp.sensitiveFieldJson": JSON.stringify([["credentials"]]),
+      },
+    );
+    const record = await h.context.readResource!("state-main");
+    assertEquals(record, { credentials: [{ token: "private-token" }] });
+    const credentials = record!.credentials as { token: string }[];
+    h.context.logger.info(`token ${credentials[0].token}`);
+    credentials[0].token = "changed";
+    h.context.logger.warn`list ${credentials}`;
+    assertEquals(events.map((e) => e.line), ["token ***", "list ***"]);
+    assertEquals(h.redact("token private-token"), "token ***");
+  });
+});
+
+function runModelHarness(
+  dir: string,
+  answer: (params: unknown, signal: AbortSignal) => Promise<unknown>,
+  capabilities: readonly string[] = [DataPlaneCapability.runModel],
+) {
+  const worker: RpcChannel = new RpcChannel({
+    send: (data) =>
+      void Promise.resolve().then(() => orchestrator.handleRaw(data)),
+  });
+  const orchestrator: RpcChannel = new RpcChannel({
+    send: (data) => void Promise.resolve().then(() => worker.handleRaw(data)),
+  });
+  const timeouts: unknown[] = [];
+  const call = worker.call.bind(worker);
+  worker.call = (method, params, options) => {
+    timeouts.push(options?.timeoutMs);
+    return call(method, params, options);
+  };
+  const requests: unknown[] = [];
+  orchestrator.register(RemoteMethod.runModel, (params, ctx) => {
+    requests.push(params);
+    return answer(params, ctx.signal);
+  });
+  const stop = new AbortController();
+  const remote = createRemoteMethodContext({
+    channel: worker,
+    client: {} as DataPlaneClient,
+    dispatch: dispatch(),
+    scratchDir: dir,
+    signal: stop.signal,
+    dataPlaneCapabilities: capabilities,
+  });
+  return {
+    ...remote,
+    requests,
+    timeouts,
+    stop,
+    runModel: remote.context.runModel!,
+  };
+}
+
+const RUN = { definition: "ledger", method: "record" };
+
+Deno.test("remote context: runModel sends the request without a deadline and returns serve's answer", async () => {
+  await withScratch(async (dir) => {
+    const h = runModelHarness(
+      dir,
+      () => Promise.resolve({ ok: true, resources: [] }),
+    );
+    assertEquals(
+      await h.runModel({ ...RUN, arguments: { text: "x" } }),
+      { ok: true, resources: [] },
+    );
+    assertEquals(h.timeouts, [null]);
+    assertEquals(h.requests, [{ ...RUN, arguments: { text: "x" } }]);
+  });
+});
+
+Deno.test("remote context: runModel reports every failure as a value", async () => {
+  await withScratch(async (dir) => {
+    const failed = runModelHarness(
+      dir,
+      () => Promise.reject(new Error("no active dispatch")),
+    );
+    assertEquals(await failed.runModel(RUN), {
+      ok: false,
+      error: { message: "no active dispatch" },
+    });
+
+    // a frame that cannot be encoded is never answered
+    const unencodable = await failed.runModel({
+      ...RUN,
+      arguments: { big: 1n },
+    });
+    assertEquals(unencodable.ok, false);
+    assertEquals(failed.requests.length, 1);
+
+    const hung = runModelHarness(
+      dir,
+      (_params, signal) =>
+        new Promise((_, reject) =>
+          signal.addEventListener("abort", () => reject(new Error("aborted")))
+        ),
+    );
+    const cancelled = hung.runModel(RUN);
+    hung.stop.abort();
+    assertEquals((await cancelled).ok, false);
+  });
+});
+
+Deno.test("remote context: runModel on an older serve names the upgrade and sends nothing", async () => {
+  await withScratch(async (dir) => {
+    const h = runModelHarness(dir, () => Promise.resolve({}), []);
+    const result = await h.runModel(RUN);
+    assert(!result.ok);
+    assertStringIncludes(result.error.message, "upgrade the swamp serve");
+    assertEquals(h.requests, []);
+  });
+});
+
+Deno.test("remote context: endNestedRuns waits for an unawaited runModel, then refuses more", async () => {
+  await withScratch(async (dir) => {
+    const release = Promise.withResolvers<unknown>();
+    const h = runModelHarness(dir, () => release.promise);
+    let ended = false;
+    void h.runModel(RUN);
+    const end = h.endNestedRuns().then(() => ended = true);
+    await waitFor(() => h.requests.length === 1, "the call to be sent");
+    assertEquals(ended, false);
+    release.resolve({ ok: true, resources: [] });
+    await end;
+    const late = await h.runModel(RUN);
+    assert(!late.ok);
+    assertStringIncludes(late.error.message, "runModel was called after");
   });
 });

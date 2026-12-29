@@ -21,6 +21,7 @@
 // left from before the at-rest guard or arriving via datastore sync, which
 // bypasses the save-time guard; exits non-zero on leak
 
+import { DoctorSecretsReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import {
@@ -78,6 +79,7 @@ export const doctorSecretsCommand = withRemoteOptions(
         type: "doctor.secrets",
         payload: {},
       },
+      DoctorSecretsReplySchema,
     );
     const renderer = createDoctorSecretsRenderer(cliCtx.outputMode);
     await consumeStream(

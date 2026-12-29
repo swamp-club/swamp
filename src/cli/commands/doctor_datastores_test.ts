@@ -18,6 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import {
+  compareCatalogToDisk,
+  findCatalogSurplus,
+} from "../../libswamp/datastores/datastore_scans.ts";
+import {
   assert,
   assertEquals,
   assertRejects,
@@ -34,13 +38,15 @@ import { Data } from "../../domain/data/data.ts";
 import { DataQueryService } from "../../domain/data/data_query_service.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { DefaultDatastorePathResolver } from "../../infrastructure/persistence/default_datastore_path_resolver.ts";
-import { catalogDbPath } from "../../infrastructure/persistence/repository_factory.ts";
+import {
+  catalogDbPath,
+  namespaceFromResolver,
+} from "../../infrastructure/persistence/repository_factory.ts";
 import {
   catalogCompletenessDataDir,
   clearCatalogSurplus,
-  compareCatalogToDisk,
+  createV2IndexDamageRepairDeps,
   doctorDatastoresCommand,
-  findCatalogSurplus,
   repairLostV3FormatMarker,
 } from "./doctor_datastores.ts";
 import type { CatalogRow } from "../../infrastructure/persistence/catalog_store.ts";
@@ -52,6 +58,12 @@ import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { UserError } from "../../domain/errors.ts";
 import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
+import { walk } from "@std/fs";
+import { createContext } from "../context.ts";
+import { v2StoreFixture } from "../../infrastructure/datastore_v3/migration/v2_store_fixture.ts";
+import { FileSystemControlPlaneStore } from "../../infrastructure/persistence/fs_control_plane_store.ts";
+import { swampPath } from "../../infrastructure/persistence/paths.ts";
+import { DATASTORE_FORMAT_MARKER_KEY } from "../../domain/datastore/datastore_format.ts";
 
 function writeDataItem(
   repoDir: string,
@@ -766,6 +778,31 @@ Deno.test("repairLostV3FormatMarker: leaves every other refusal to be rethrown u
   });
 });
 
+Deno.test("doctor datastores: --salvage is refused without --repair, and against a server, before anything runs (swamp-club#5885)", async () => {
+  await initializeLogging({});
+  const doctor = (...args: string[]) =>
+    new Command()
+      .throwErrors()
+      .command("datastores", doctorDatastoresCommand)
+      .parse(["datastores", ...args]);
+  await assertRejects(
+    () => doctor("--salvage"),
+    UserError,
+    "The --salvage flag requires --repair.",
+  );
+  await assertRejects(
+    () =>
+      doctor(
+        "--repair",
+        "--salvage",
+        "--server",
+        "http://127.0.0.1:1",
+      ),
+    UserError,
+    "not through a server",
+  );
+});
+
 Deno.test("doctor datastores --repair: a v3 datastore whose marker was lost is refused, previewed under --repair, and restored with -y, in log and json modes (swamp-club#3617)", async () => {
   await initializeLogging({});
   for (const json of [false, true]) {
@@ -870,6 +907,7 @@ Deno.test("doctor datastores --repair --json: prints every stage's result as one
   await withV2Repo(undefined, async (repoDir) => {
     const expected = {
       unmigrated: null,
+      v2IndexDamage: { status: "v2_index_damage_not_needed" },
       unreadableVersions: { status: "unreadable_versions_not_needed" },
       catalog: { status: "catalog_not_needed" },
       duplicateLatest: { status: "duplicate_latest_not_needed" },
@@ -886,6 +924,7 @@ Deno.test("doctor datastores --repair --json: a namespaced datastore's unmigrate
   await withV2Repo("team", async (repoDir) => {
     assertEquals(JSON.parse(await repair(repoDir, "-y", "--json")), {
       unmigrated: { status: "unmigrated_not_needed" },
+      v2IndexDamage: { status: "v2_index_damage_not_needed" },
       unreadableVersions: { status: "unreadable_versions_not_needed" },
       catalog: { status: "catalog_not_needed" },
       duplicateLatest: { status: "duplicate_latest_not_needed" },
@@ -964,6 +1003,7 @@ Deno.test("doctor datastores --repair --json: a stage that fails still leaves th
     const out = lines.join("\n");
     assertEquals(JSON.parse(out), {
       unmigrated: { status: "unmigrated_not_needed" },
+      v2IndexDamage: { status: "v2_index_damage_not_needed" },
       unreadableVersions: null,
       catalog: null,
       duplicateLatest: null,
@@ -976,10 +1016,12 @@ Deno.test("doctor datastores --repair --json: a stage that fails still leaves th
 async function writeUnreadableLatest(
   repoDir: string,
   datastorePath: string,
+  namespace?: string,
 ): Promise<{ modelId: string; nameDir: string }> {
   const resolver = new DefaultDatastorePathResolver(repoDir, {
     type: "filesystem",
     path: datastorePath,
+    ...(namespace !== undefined ? { namespace } : {}),
   });
   const catalog = new CatalogStore(catalogDbPath(repoDir, resolver));
   const modelId = crypto.randomUUID();
@@ -987,8 +1029,11 @@ async function writeUnreadableLatest(
   try {
     const repo = new FileSystemUnifiedDataRepository(
       repoDir,
-      join(datastorePath, "data"),
+      resolver.resolvePath("data"),
       catalog,
+      undefined,
+      undefined,
+      namespaceFromResolver(resolver),
     );
     for (let i = 1; i <= 3; i++) {
       await repo.save(
@@ -1065,5 +1110,161 @@ Deno.test("doctor datastores --repair -y: rolls an unreadable latest version bac
 
     const report = JSON.parse(await doctorJson(repoDir));
     assertEquals(report.overallStatus, "pass");
+  });
+});
+
+Deno.test("doctor datastores --repair -y --salvage: a name whose every version lost its metadata is salvaged whole before the later stage removes it, namespaced or not (swamp-club#6228)", async () => {
+  await initializeLogging({});
+  for (const namespace of [undefined, "team"]) {
+    await withV2Repo(namespace, async (repoDir, datastorePath) => {
+      const { nameDir } = await writeUnreadableLatest(
+        repoDir,
+        datastorePath,
+        namespace,
+      );
+      await Deno.writeTextFile(join(nameDir, "3", "raw"), "third");
+      const raws = new Map<string, string>();
+      for (const version of ["1", "2", "3"]) {
+        await Deno.remove(join(nameDir, version, "metadata.yaml"));
+        raws.set(
+          version,
+          await Deno.readTextFile(join(nameDir, version, "raw")),
+        );
+      }
+      const salvageRoot = swampPath(repoDir, "salvaged-v2-data");
+
+      const losing = JSON.parse(await repair(repoDir, "--json"));
+      assertEquals(losing.unreadableVersions.records[0].unsalvagedVersions, [
+        3,
+        2,
+        1,
+      ]);
+      const preview = JSON.parse(
+        await repair(repoDir, "--salvage", "--json"),
+      );
+      assertEquals(preview.v2IndexDamage.unrepairable.length, 1);
+      assertEquals(
+        preview.unreadableVersions.records[0].salvageVersions,
+        [3, 2, 1],
+      );
+      assertEquals(
+        await Deno.stat(salvageRoot).then(() => true, () => false),
+        false,
+      );
+
+      const done = JSON.parse(
+        await repair(repoDir, "-y", "--salvage", "--json"),
+      );
+      const { salvaged, versionsRemoved } = done.unreadableVersions.result;
+      assertEquals(versionsRemoved, 3);
+      assertEquals(salvaged.length, 3);
+      // doctor reports resolved paths; macOS's temp folder is behind a symlink
+      const realRoot = await Deno.realPath(salvageRoot);
+      for (const { version, destination } of salvaged) {
+        assert(destination.startsWith(realRoot), destination);
+        assertEquals(
+          await Deno.readTextFile(join(destination, "raw")),
+          raws.get(String(version)),
+        );
+        const manifest = JSON.parse(
+          await Deno.readTextFile(join(destination, "manifest.json")),
+        );
+        assertEquals(manifest.datastore, {
+          type: "filesystem",
+          ...(namespace !== undefined ? { namespace } : {}),
+        });
+      }
+    });
+  }
+});
+
+async function withLaggingV2Store(
+  fn: (repoDir: string, datastoreRoot: string, latest: string) => Promise<void>,
+): Promise<void> {
+  await using store = await v2StoreFixture(
+    [100, 200, 300].map((bytes) => ({
+      kind: "save" as const,
+      model: 0,
+      name: 0,
+      bytes,
+      keep: 10,
+    })),
+  );
+  await new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
+    swampVersion: "0.0.0",
+    initializedAt: new Date().toISOString(),
+    repoId: crypto.randomUUID(),
+  });
+  let latest: string | undefined;
+  for await (
+    const entry of walk(join(store.datastoreRoot, "data"), {
+      match: [/latest$/],
+    })
+  ) {
+    if (entry.isFile) latest = entry.path;
+  }
+  await Deno.writeTextFile(latest!, "2");
+  await withMockedEnv(
+    { SWAMP_DATASTORE: undefined },
+    () => fn(store.repoDir, store.datastoreRoot, latest!),
+  );
+}
+
+Deno.test("createV2IndexDamageRepairDeps: on a filesystem datastore the scan finds a lagging marker and the repair moves it under the model locks (swamp-club#5827)", async () => {
+  await initializeLogging({});
+  await withLaggingV2Store(async (repoDir, _root, latest) => {
+    const deps = await createV2IndexDamageRepairDeps(
+      repoDir,
+      createContext({}),
+    );
+    assertEquals(deps.unsupported, undefined);
+    const plan = await deps.scan();
+    assertEquals(
+      plan.repairs.map((r) => [r.latestFrom, r.becomesLatest]),
+      [[2, 3]],
+    );
+    assertEquals(await deps.writeRefusal(), undefined);
+    const moved = await deps.underModelLocks(
+      plan.repairs,
+      async (ops) => {
+        const [repair] = (await ops.scan()).repairs;
+        return await ops.repair(repair);
+      },
+    );
+    assertEquals(moved, 3);
+    assertEquals((await Deno.readTextFile(latest)).trim(), "3");
+  });
+});
+
+Deno.test("createV2IndexDamageRepairDeps: a fresh serve heartbeat or a migrating format marker refuses the write (swamp-club#5827)", async () => {
+  await initializeLogging({});
+  await withLaggingV2Store(async (repoDir, datastoreRoot) => {
+    const deps = await createV2IndexDamageRepairDeps(
+      repoDir,
+      createContext({}),
+    );
+    const checkout = new FileSystemControlPlaneStore(swampPath(repoDir));
+    await checkout.put(
+      "heartbeats/serve-1",
+      new TextEncoder().encode(
+        JSON.stringify({ heartbeatAt: new Date().toISOString() }),
+      ),
+    );
+    assertStringIncludes(
+      (await deps.writeRefusal()) ?? "",
+      "heartbeats/serve-1",
+    );
+    await checkout.delete("heartbeats/serve-1");
+    assertEquals(await deps.writeRefusal(), undefined);
+    await new FileSystemControlPlaneStore(datastoreRoot).put(
+      DATASTORE_FORMAT_MARKER_KEY,
+      new TextEncoder().encode(
+        JSON.stringify({
+          format: 2,
+          migrating: { startedAt: "2026-12-14T00:00:00Z", host: "h" },
+        }),
+      ),
+    );
+    assert((await deps.writeRefusal()) !== undefined);
   });
 });

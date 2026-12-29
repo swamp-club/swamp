@@ -1,6 +1,6 @@
 ---
 audience: operator, maintainer
-last-verified: 2026-10-23 @ 268af553
+last-verified: 2026-12-23 @ 4fe7652f6
 ---
 
 # Serve
@@ -59,9 +59,14 @@ connection outbound; serve never connects to a worker
 precedence: **explicit flag > environment variable > `.swamp/serve.yaml` >
 built-in default**. Only options in `SERVE_ENV_MAP` have an env var (`port` and
 `host` do not). Explicit flags are read from `Deno.args`, so a flag set to its
-default still beats the file (`parseExplicitFlags`). Unknown YAML keys are
-warned about and ignored (`warnUnknownKeys` against `KNOWN_TOP_LEVEL_KEYS`,
-`KNOWN_AUTH_KEYS`, `KNOWN_TLS_KEYS`). A known key of the wrong type — a scalar
+default still beats the file (`parseExplicitFlags`). A file with no `version`
+key, or `version: 1`, is version 1: unknown YAML keys are warned about and
+ignored. `version: 2` means the same settings with the same defaults, refuses an
+unknown key in any mapping the file defines, and is the only version that takes
+a `federation` block ([serve federation](../enablers/serve-federation.md)).
+`swamp serve check-config` lists what version 2 would refuse in a version 1
+file, and `--upgrade` stamps `version: 2` when nothing would be (`--output`
+writes a copy or prints it); serve never rewrites the file itself. A known key of the wrong type — a scalar
 where a list or mapping belongs, or a list entry that is not a string — stops
 `serve` and `serve check-config` with an error naming the key
 (`validateConfigValues`); an empty key is unset. `--config` names another file;
@@ -77,31 +82,41 @@ without it the default file is optional.
 | `--admins`, `--allowed-collectives`, `--allowed-users` / `auth.*` | — | unset | See [Identity and access](#identity-and-access) |
 | `--oauth-provider` / `auth.oauth-provider` | — | `https://swamp-club.com` | Must be HTTPS unless localhost (`src/domain/access/serve_auth_config.ts`) |
 | `--oauth-client-id`, `--oauth-client-name` / `auth.oauth-client-{id,name}` | `SWAMP_OAUTH_CLIENT_ID`, `SWAMP_OAUTH_CLIENT_NAME` | unset, `swamp-serve-{repo}-{host}` | Omitted: a client is registered on first start and stored in `_token-secrets`. Set: serve never registers; the secret comes from `--oauth-client-secret-file`, or the stored secret unless the store records a different client id, else serve refuses to start (`src/serve/oauth_registration.ts`). `swamp auth oauth-client register` registers one up front with a collective key and prints its id and secret once |
-| `--oauth-client-secret-file` (flag only) | `SWAMP_OAUTH_CLIENT_SECRET_FILE`, `SWAMP_OAUTH_CLIENT_SECRET` | unset | Secret for `--oauth-client-id`, used for that run only and never written to `_token-secrets`, so supplying one cannot replace the stored client's secret; a start with one skips the OAuth secret migration and never reads those keys from the user vault; both env vars together is an error; a secret without a client id is refused; method subprocesses never inherit `SWAMP_OAUTH_CLIENT_SECRET` and `buildEnvContext` hides it from `env.*` in expressions, neither covers extension code, which runs in-process unsandboxed and can read the environment or the secret file (`src/serve/oauth_client_secret_source.ts`) |
+| `--oauth-client-secret-file` (flag only) | `SWAMP_OAUTH_CLIENT_SECRET_FILE`, `SWAMP_OAUTH_CLIENT_SECRET` | unset | Secret for `--oauth-client-id`, used for that run only and never written to `_token-secrets`, so supplying one cannot replace the stored client's secret; a start with one skips the OAuth secret migration and never reads those keys from the user vault; both env vars together is an error; a secret without a client id is refused; method subprocesses never inherit `SWAMP_OAUTH_CLIENT_SECRET` and `buildEnvContext` hides it, and `SWAMP_API_KEY`, from `env.*` in expressions, neither covers extension code, which runs in-process unsandboxed and can read the environment or the secret file (`src/serve/oauth_client_secret_source.ts`) |
 | `--keep-oauth-client-in-vault` / `auth.keep-oauth-client-in-vault` | `SWAMP_KEEP_OAUTH_CLIENT_IN_VAULT` | `false` | Opt-in: the OAuth secret migration leaves `oauth-client-id` and `oauth-client-secret` in the user vault for seeded vaults, which leaves the secret readable there (`src/serve/oauth_secret_migration.ts`) |
 | `--groups-field` / `auth.groups-field` | — | `collectives` | Userinfo field the collectives are read from |
 | `--restricted-model-types`, `--restricted-commands` / `auth.restricted-*` | — | unset | Comma lists needing admin authority; need mode `token` or `oauth`. A restricted behavior type needs admin to create, run, edit or delete a behavior of it, delete or rename its data, or add or change a workflow step running it. A behavior type matches in any spelling: a leading `@` is ignored on the entry, the request and the stored type. Command names match exactly. serve warns at startup about an entry that can match nothing; an entry naming no type (`@`, `::`) stops it starting |
 | `--approve-requires-explicit-grant` / `auth.approve-requires-explicit-grant` | `SWAMP_APPROVE_REQUIRES_EXPLICIT_GRANT` | `false` | Opt-in; changes on reload |
 | `--signal-requires-explicit-grant` / `auth.signal-requires-explicit-grant` | `SWAMP_SIGNAL_REQUIRES_EXPLICIT_GRANT` | `false` | Opt-in; changes on reload |
 | `--tag-requires-explicit-grant` / `auth.tag-requires-explicit-grant` | `SWAMP_TAG_REQUIRES_EXPLICIT_GRANT` | `false` | Opt-in; changes on reload |
+| `--steps-require-explicit-grant` / `auth.steps-require-explicit-grant` | `SWAMP_STEPS_REQUIRE_EXPLICIT_GRANT` | `false` | Opt-in; changes on reload, at a run's next step |
 | `--group-refresh-interval` / `auth.group-refresh-interval` | `SWAMP_GROUP_REFRESH_INTERVAL` | 4 h | OAuth only; `0` disables |
-| `--grants-file`, `--grants-dir`, `--grant-reload` | `SWAMP_GRANTS_FILE`, `_DIR` | unset, unset, `manual` | Relative paths resolve against the repository, from any source; `auto` starts a `GrantsDirectoryPoller` (30 s); a source startup would refuse (invalid, unreadable or missing) keeps its stored grants. All three change on reload (see Reload) |
+| `--dashboard-idle-timeout` / `auth.dashboard-idle-timeout` | `SWAMP_DASHBOARD_IDLE_TIMEOUT` | 24 h | How long a dashboard session may go unused; 1 h to 30 d. Stored on each session when it is created, so a change, including on reload, applies to sessions created after it |
+| `--grants-file`, `--grants-dir`, `--grant-reload` | `SWAMP_GRANTS_FILE`, `_DIR` | unset, unset, `manual` | Relative paths resolve against the repository, from any source; `auto` starts a `GrantsDirectoryPoller` (30 s); `manual` holds grant-file changes until `access reload`, while a grant or group behavior run through serve applies before it is answered; a source startup would refuse (invalid, unreadable or missing) keeps its stored grants. All three change on reload (see Reload) |
 | `--no-schedule` / `schedule` | — | `true` | Disables cron triggers. A reload turns scheduling on or off: off drains the scheduler (queued runs stay pending for replay, runs in flight finish), on builds a new one with the file's triggers. A reload that arrives before boot has replayed pending runs is reported as not applied, and the next reload applies it |
+| `--no-lifecycle-timers` / `lifecycle-timers` | — | `true` | Off, the lifecycle timer service is never built: no index, tick, catalog load or firing. Manual method runs are unaffected. Startup logs one line when it is off. A reload does not change it; restart serve. A timer due while it was off fires once after it is turned back on, its lateness audited |
+| `--no-lifecycle-triggers` / `lifecycle-triggers` | — | `true` | Off, the lifecycle trigger service is never built, so no trigger fires; manual method runs are unaffected. Startup logs one line when it is off. A reload does not change it; restart serve |
+| `--no-event-sources` / `event-sources-enabled` | — | `true` | Off, the sources in `event-sources` do not run. Startup logs one line when it is off. A reload applies it |
+| `event-sources[]` | — | none | yaml only: extensions that watch an external system, each event sent as a workflow signal. `target`, `labels` or `platform` runs one on a remote worker. A reload starts, stops and replaces them. See [event sources](../enablers/event-sources.md) |
 | `--max-concurrent-scheduled-runs` / `max-concurrent-scheduled-runs` | `SWAMP_MAX_CONCURRENT_SCHEDULED_RUNS` | `1` | Scheduled runs in flight at once; a workflow never overlaps itself. Separate from `--max-concurrent-runs`. A reload applies it: a raised limit starts queued runs at once, a lowered one stops no run in flight |
 | `--webhook <route:workflow:secret[:scheme[:header[:prefix]]]>` / `webhooks[]` | — | none | Flags replace the file list entirely and are fixed until restart; only the file list reloads |
 | `--webhook-routes-dir` / `webhook-routes-dir` | `SWAMP_WEBHOOK_ROUTES_DIR` | `webhook-routes` | Directory of route files, one route per YAML file, read at startup and on every reload, flag mode included. A relative path resolves against the repository; a directory that is or sits inside the webhook extensions dir, `extensions/` or `.swamp/` loads no file routes and is reported as an error (see Webhooks) |
 | `--webhook-routes-poll` / `webhook-routes-poll` | `SWAMP_WEBHOOK_ROUTES_POLL` | `off` | Polls the routes directory at this interval (minimum `1s`) and applies changed route files without `swamp serve reload`; a change applies once two polls agree, one to two intervals after it lands. Needs no `--hot-reload` and no managed config. A reload changes the interval, and turns the poller on or off |
 | `--max-concurrent-webhook-runs` / `max-concurrent-webhook-runs` | `SWAMP_MAX_CONCURRENT_WEBHOOK_RUNS` | `1` | Webhook runs in flight at once, across all routes; deliveries to the same route may overlap. Separate from `--max-concurrent-runs`. A reload changes it: a raised limit starts queued deliveries, a lowered one lets running runs finish |
+| `--max-concurrent-signal-runs` / `max-concurrent-signal-runs` | `SWAMP_MAX_CONCURRENT_SIGNAL_RUNS` | `20` | Runs started by signals for a workflow's signal trigger key that are executing at once on this instance; a run suspended at a wait does not count. A signal past it is refused `busy` and nothing is stored. A reload changes it; running runs finish |
 | `triggers.<workflow>.{schedule,inputs}` | — | none | yaml only; overrides a workflow's own trigger |
-| `--trust-proxy`, `--trusted-hosts` | `SWAMP_TRUSTED_HOSTS` | `false`, unset | `X-Forwarded-For` and WebSocket `Origin` handling |
+| `--trust-proxy`, `--trusted-hosts` | `SWAMP_TRUSTED_HOSTS` | `false`, unset | `X-Forwarded-For` and WebSocket `Origin` handling. Behind `--trust-proxy` the client address, which keys the per-address limits and `sourceIp` in audit, is the rightmost `X-Forwarded-For` entry after the trusted proxies (`forwardedClientAddress` in `src/serve/client_address.ts`), resolved once per request by `requestClientAddress`; a client writes only entries to the left, so it cannot pick it |
+| `--trusted-proxy-hops` / `trusted-proxy-hops` | — | `1` | With `--trust-proxy`, how many proxies in front each append to `X-Forwarded-For` (a CDN then nginx is 2). Above 1 holds only while the inner proxies are reachable solely through the outer ones. Refused above 1 without `trust-proxy`, at startup and on reload. A reload applies it |
 | `--ws-idle-timeout`, `--queue-timeout` | `SWAMP_WS_IDLE_TIMEOUT`, `SWAMP_QUEUE_TIMEOUT` | unset | Worker-facing |
 | `--verify-on-enroll` | `SWAMP_VERIFY_ON_ENROLL` | `false` | Fleet probe on each enrolling worker; failures marked unverified |
+| `--reserved-worker-labels` / `reserved-worker-labels` | `SWAMP_RESERVED_WORKER_LABELS` | none | Label keys a worker may carry only when its enrollment token supplies them; a worker that sets one itself is refused with `label_conflict`. Needs a restart to change. Set it on every node of an HA serve. See [remote execution](../enablers/remote-execution.md#enrollment-tokens) |
 | `--dispatch-env-allow` / `dispatch-env-allow` | `SWAMP_DISPATCH_ENV_ALLOW` | unset | Only these variables ship in the environment snapshot (case-insensitive, denylist still applies); an empty list (`[]` in serve.yaml, or an empty env var; the flag needs a value) ships none; unset ships the whole environment. See [remote execution](../enablers/remote-execution.md#the-execution-environment) |
 | `--heartbeat-interval`, `--stale-ttl`, `--reconciliation-interval` | `SWAMP_HEARTBEAT_INTERVAL`, `SWAMP_STALE_TTL`, `SWAMP_RECONCILIATION_INTERVAL` | 30 s, 90 s, 60 s | `stale-ttl` must be ≥ 2× heartbeat; no effect without a remote control plane |
 | `--hydration-timeout` | `SWAMP_HYDRATION_TIMEOUT` | 60 s | Startup pull of the remote datastore |
 | `--shutdown-drain-timeout` | `SWAMP_SHUTDOWN_DRAIN_TIMEOUT` | 30 s | How long shutdown waits for in-flight runs; `0` aborts at once; in serve.yaml quote the value (`"0"`) |
 | `--shutdown-listener-grace` | `SWAMP_SHUTDOWN_LISTENER_GRACE` | 1 s, `0` with `--reuse-port` | How long shutdown keeps listening after `/ready` turns 503; never more than the drain timeout in force when shutdown starts. A reload changes it (see Rolling restart) |
 | `--exit-on-stdin-close` (hidden) | — | off | End of file on stdin starts the same drain SIGTERM starts; stdin is never read without it. For a supervising parent that holds the pipe ([serve workspaces](../surfaces/serve-workspaces.md)), so it has no serve.yaml key |
+| `--json-log-lines` (hidden) | — | off | With `--json`, log records go to stdout as `status: "log"` lines instead of being dropped. A serve host passes it to every child ([serve workspaces](../surfaces/serve-workspaces.md)), so it has no serve.yaml key |
 | `--datastore-poll-interval` | `SWAMP_DATASTORE_POLL_INTERVAL` | 30 s | Config, access and runtime pollers; min 1 s; no effect without a remote datastore or managedConfig |
 | `--continuation-sweep-interval` | `SWAMP_CONTINUATION_SWEEP_INTERVAL` | 30 s | How often serve looks for suspended runs that need no further decision and continues them; `0` disables; whole seconds or larger; in serve.yaml quote the value (`"0"`) |
 | `--max-signal-wait-timeout` | `SWAMP_MAX_SIGNAL_WAIT_TIMEOUT` | 1 y | Longest `timeout` a `wait_for_signal` step may ask for on this server; at most one year; a step that asks for more fails when it would start waiting |
@@ -109,10 +124,14 @@ without it the default file is optional.
 | `--max-concurrent-runs`, `--max-runs-per-principal`, `--max-run-duration` | `SWAMP_MAX_*` | `100`, unset, unset | Enforced by `ActiveRunRegistry` |
 | `--hot-reload` | — | `false` | Makes SIGHUP reload even when serve runs on a terminal (a serve not on a terminal reloads on SIGHUP anyway), and an extension pull, update, install or rm made through serve reloads it (swamp-club#3594); `swamp serve reload --server` works without it; not supported on Windows |
 | `--enable-internal-api` | `SWAMP_ENABLE_INTERNAL_API` | `false` | Exposes `/internal/runs` (`limit` default 100, clamped 1–10 000) |
+| `--mcp` / `mcp` | `SWAMP_MCP` | `false` | Answers MCP clients at `/mcp`; refused with `--auth-mode none`. See [mcp](../surfaces/mcp.md) |
+| `mcp-oauth` | — | no apps | serve.yaml only: the MCP client allowlist and default ceiling for OAuth sign-in; with no `clients` list no app may sign in, and serve warns. Changes on reload, and narrowing or removing an app reaches its existing sign-ins. See [OAuth for MCP clients](../enablers/access-control.md#oauth-for-mcp-clients) |
 | `--remote-only` | `SWAMP_REMOTE_ONLY` | `false` | User steps run only on workers |
-| `--reuse-port` | `SWAMP_REUSE_PORT` | `false` | Listens with `SO_REUSEPORT` and opens the port only once startup completes, so a new process can start beside the old one. Only Linux lets two processes share the port: elsewhere serve warns at startup, and a second serve beside the first fails before startup does any work. Set at startup, not on reload (see Rolling restart) |
+| `--min-workers` / `min-workers` | `SWAMP_MIN_WORKERS` | unset (1 under `--remote-only`) | Workers that can take a step (connected, idle or busy) this serve needs. Below it the admin health snapshot carries an unhealthy `workers` component. Setting it also serves `GET /ready/workers`; unsetting it removes that probe. `/ready` never counts workers. A reload applies it (see "Worker readiness") |
+| `--reuse-port` | `SWAMP_REUSE_PORT` | `false` | Listens with `SO_REUSEPORT` and opens the port only once startup completes, so a new process can start beside the old one. Only Linux lets two processes share the port: elsewhere serve warns at startup, and a second serve beside the first fails before startup does any work. On Linux both processes must run as the same user, or the second fails the same way. Set at startup, not on reload (see Rolling restart) |
 | `--dashboard` | `SWAMP_DASHBOARD` | `false` | Serves `/dashboard/*` when the build embeds the SPA |
 | `--auto-resume` | `SWAMP_AUTO_RESUME` | `false` | Resumes a run once every approval gate is decided and every wait for a signal is settled |
+| `--restart-on-heap-pressure` | `SWAMP_RESTART_ON_HEAP_PRESSURE` | `false` | Drains and exits 75 once replaced extension versions nearly fill the heap, so a supervisor starts serve again; without a supervisor it stays stopped. Off, serve only warns (see Heap pressure) |
 | `--detach-runs` | — | `false` | Deprecated, no effect: runs are always detached |
 
 Table notes:
@@ -128,6 +147,11 @@ Table notes:
   passes (swamp-club#3085, see "Actions" in access-control.md). Turn it on
   when grants read tags in conditions and members may write the resources
   they cover. Every replica must share the value.
+- `--steps-require-explicit-grant`: each step a run reaches is judged against
+  the principal that started it, as a direct run is (see "Workflow execution
+  context" in access-control.md); a `run` grant on the workflow alone no
+  longer covers its behaviors and nested workflows. It joins the settings hash
+  only when on, so every replica must share the value.
 - The worker timeouts are covered in remote-execution. Related built-in
   defaults: 60 s reconnection grace (`DEFAULT_GRACE_WINDOW_MS`,
   `src/serve/worker_gateway.ts`) and 600 s queue ceiling
@@ -176,6 +200,14 @@ Table notes:
   (`ActiveRunRegistry.beginDraining`, called first by `runShutdownDrain`), so
   a resume chained after another cannot start on an instance that is going
   away.
+
+### Under a serve host
+
+With `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, `swamp serve` runs no serve of its
+own: it attaches its repo to a running `swamp serve host` as the workspace
+`/w/<name>`, refusing every serve flag, serve variable and `.swamp/serve.yaml`
+listener key, and owns it until Ctrl-C. See
+[Serve via a host](../surfaces/serve-via-host.md#the-attached-start).
 
 ### Deployment mode
 
@@ -235,19 +267,32 @@ Everything below shares the one listener, dispatched in table order
 | HTTP POST | `/api/v1/signal/{waitId}`, `/api/v1/signal` (by workflow and key, in the body) | token + `signal` on the wait's workflow (IP burst and per-token rate limits) | Delivers a signal to a `wait_for_signal` step (`src/serve/signal_http.ts`; see "Signal" below) |
 | HTTP POST | `/api/v1/request` | bearer token, or the dashboard session cookie from its own `Origin`, unless mode `none` | Reads whose replies can outgrow a WebSocket frame (`HTTP_REQUEST_TYPES`), streamed as NDJSON (`src/serve/http_request_route.ts`) |
 | HTTP POST | `/api/v1/action` | bearer token only, unless mode `none` (per-principal rate; failed credentials counted per token name and address) | Workflow actions for an integration (`HTTP_ACTION_TYPES`), one JSON reply each (`src/serve/http_action_route.ts`; see "Actions over HTTP" below) |
-| HTTP GET | `/api/v1/health` | any valid bearer token or dashboard session (`authenticateToken`, `src/serve/admin_auth.ts`) | Health snapshot (`src/serve/health_collector.ts`). Admins get it whole; other tokens get it narrowed by `healthSnapshotFor` (`src/serve/health_snapshot_view.ts`) to the runs, schedules and webhooks of workflows and behaviors they may `read`, decided on each resource's resolved name, tags and behavior type (entries that do not resolve are hidden), without run principals, workers or component detail |
+| HTTP POST | `/mcp` | bearer token only (a serve token, or an OAuth sign-in's access token); refused in mode `none` (per-principal rate; failed credentials counted per token name and address); `Origin` checked as on the WebSocket; 404 unless `--mcp` | MCP over Streamable HTTP, versions 2025-11-25 and 2026-07-28, with workflow tools that read, start and steer runs (`src/serve/mcp/`; see [mcp](../surfaces/mcp.md)) |
+| HTTP GET/POST | `/.well-known/oauth-*`, `/oauth/*` | none (the authorization server's own); `oauth` mode with `--mcp` only, 404 under a forwarded prefix | OAuth sign-in for MCP clients (`src/serve/mcp/oauth/`; see [OAuth for MCP clients](../enablers/access-control.md#oauth-for-mcp-clients)) |
+| HTTP GET | `/api/v1/health` | any valid bearer token or dashboard session (`authenticateToken`, `src/serve/admin_auth.ts`) | Health snapshot (`src/serve/health_collector.ts`). Admins get it whole, less workers when denied `read` on `access:worker`; other tokens get it narrowed by `healthSnapshotFor` (`src/serve/health_snapshot_view.ts`) to the runs, schedules and webhooks of workflows and behaviors they may `read`, decided on each resource's resolved name, tags and behavior type (entries that do not resolve are hidden), without run principals or component detail, and with workers only for `read` on `access:worker` |
 | SSE | `/api/v1/health/stream?interval=` | any valid bearer token or dashboard session; at most 10 open streams per token, else 429 | The same narrowed snapshot every 1–60 s (default 5 s), resumable via `Last-Event-ID` (`src/serve/health_stream.ts`). The stream is a token session: when its token is revoked, rotated or expires, or its principal loses access, it ends with a `session-ended` event carrying the close code and reason. A change to the principal's collectives or groups ends it with 4004 so the client reconnects under the new access |
 | HTTP GET | `/api/v1/cluster/instances`, `/api/v1/serve/config` | admin (`authenticateAdmin`, `src/serve/admin_auth.ts`) | Heartbeat roster, redacted merged options |
 | HTTP GET | `/internal/runs?limit=&offset=` | admin; 404 unless `--enable-internal-api` | Full run-tracker history |
 | HTTP POST | `/auth/device`, `/auth/device/token` | none (IP burst limit) | OAuth device grant, mode `oauth` only (`src/serve/device_auth_handler.ts`) |
-| HTTP | `/auth/dashboard/session` | same-origin browser session (its own guess limit, not the IP burst) | Dashboard session status, manual-token exchange and logout. It sets or clears the host-only `HttpOnly`, `SameSite=Strict` cookie, which holds an opaque control-plane session id; TLS deployments also set `Secure`. Every serve names it `swamp-dashboard-session` with `Path=/`, except a workspace a serve host runs, which names it for its address path and scopes it there (`src/serve/dashboard_session_cookie.ts`). |
+| HTTP | `/auth/dashboard/session` | same-origin browser session (its own guess limit, not the IP burst) | Dashboard session status, manual-token exchange and logout. It sets or clears the host-only `HttpOnly`, `SameSite=Strict` cookie, which holds an opaque control-plane session id and a `Max-Age` running to the session's 30-day end; TLS deployments also set `Secure`. Every serve names it `swamp-dashboard-session` with `Path=/`, except a workspace a serve host runs, which names it for its address path and scopes it there (`src/serve/dashboard_session_cookie.ts`). |
 | HTTP POST | `/auth/dashboard/device`, `/auth/dashboard/device/token` | same-origin browser session (IP burst limit) | Browser OAuth device grant. Completion sets the dashboard session cookie and returns no server token; the CLI device-auth JSON contract remains unchanged. |
 | HTTP POST | `/auth/sign-in-code/redeem` | none: the code is the credential | A host's root only: a workspace redeems a sign-in code for who it was issued to (`src/serve/sign_in_code_redeem_handler.ts`; see [serve workspaces](../surfaces/serve-workspaces.md#sign-in)) |
-| HTTP POST | `/auth/exchange` | none (IP burst limit; refused codes counted per address) | A host's workspace given `--root-address`, in mode `token` or `oauth`: trades a root's sign-in code for a server token of its own (`src/serve/auth_exchange_handler.ts`); any other serve answers 404 `exchange_not_offered` |
+| HTTP POST | `/auth/exchange` | none (IP burst limit; refused codes counted per address) | A host's workspace given `--root-address` and a route to it that it trusts (see [serve workspaces](../surfaces/serve-workspaces.md#sign-in)), in mode `token` or `oauth`: trades a root's sign-in code for a server token of its own (`src/serve/auth_exchange_handler.ts`); any other serve answers 404 `exchange_not_offered` |
 | HTTP GET | `/auth/info` | none | `{ mode, verificationBaseUri?, exchange? }` so clients pick a login flow; `exchange: true` when `/auth/exchange` is offered |
-| HTTP GET | `/ready`, `/` and `/health` | none | `/ready` is 503 until startup completes (a team follower's included: its copy and commit effects caught up with the leader, with no timeout, see `design/enablers/datastores.md`) and again (`shutting_down`) once shutdown begins; a follower also answers 503 `follower_broken`, with a `reason`, after three local failures in a row to apply the leader's commits (a full disk, a read-model apply error) or once its copy's WAL passes 1 GiB, a team leader answers 503 `lead_lost` from the moment it finds its writer lease gone until it stops (a lost lease starts the leadership check at once, not on the next tick), while failures the leader or the network cause, dropped sockets, staleness and restores never count, since the load balancer drops a node whose `/ready` fails; `/` and `/health` answer 200 `{ status: "ok", version: "1" }`, or `{ status: "draining", version: "1" }` once shutdown begins (still 200, so a liveness probe never ends a drain), in every auth mode and name no schedule, webhook or setting: the dashboard and `/api/v1/health` show those to a caller who may read them (swamp-club#3842) |
+| HTTP GET | `/ready/workers` | none | Served only while `--min-workers` is set, else 404. It gives `/ready`'s answer first, then 503 `too_few_workers` while fewer workers than the minimum can take a step, else 200 `ready`; the body carries `status` and `instanceId`, never a count. A team follower asks its leader and answers 200, with its own `instanceId`, only when the leader did; any other reply, a failed forward or no answer within 5 s is 503 `too_few_workers`. A probe for monitors and updaters, never for a load balancer (see "Worker readiness") |
+| HTTP GET | `/ready`, `/` and `/health` | none | `/ready` is 503 until startup completes (a team follower's included: its copy and commit effects caught up with the leader, with no timeout, see `design/enablers/datastores.md`) and again (`shutting_down`) once shutdown begins; a follower also answers 503 `follower_broken`, with a `reason`, after three local failures in a row to apply the leader's commits (a full disk, a read-model apply error) or once its copy's WAL passes 1 GiB, a team leader answers 503 `lead_lost` from the moment it finds its writer lease gone until it stops (a lost lease starts the leadership check at once, not on the next tick), a leader that cannot commit answers 503 `cannot_commit`, ahead of `shutting_down`, with a `reason` naming only the class of storage failure (full, I/O error, read-only) while it steps down, while failures the leader or the network cause, dropped sockets, staleness and restores never count toward `follower_broken`, since the load balancer drops a node whose `/ready` fails; on a team, a leader whose writer lease the store has not confirmed within its TTL (as after the process was stopped and resumed) answers 503 `lead_unconfirmed` until a renewal confirms it, and a follower that has had no frame from its leader's commit feed for 12 s answers 503 `feed_silent`, with a `reason`, but only once the leader's lease, as its last leadership check read it, is past its lapse plus 1 s, and never while it is taking or holding the lease itself; a frame, a renewal it reads, or leading ends it (see "Load balancer health checks on a team"); a 200 is `{ status: "ready", mode, instanceId }`, where `mode` is the deployment mode (`local`, `durable` or `durable (limited)`), not whether steps run remotely, and `/ready` never counts workers; `/` and `/health` answer 200 `{ status: "ok", version: "1" }`, or `{ status: "draining", version: "1" }` once shutdown begins (still 200, so a liveness probe never ends a drain), in every auth mode and name no schedule, webhook or setting: the dashboard and `/api/v1/health` show those to a caller who may read them (swamp-club#3842) |
 | HTTP GET | `/apps/<launch-id>/*` | the launch id; no credential is read | An enabled app's build, sandboxed by its response headers. See [apps](../surfaces/apps.md) |
 | HTTP GET | `/dashboard`, `/dashboard/*` | none for assets (the SPA logs in itself) | Static files from `packages/dashboard/dist`, SPA fallback to `index.html`; without the dist, 404 "Dashboard assets not available in this build" |
+
+The CLI checks every reply against a schema from `src/serve/reply_schemas.ts`;
+a reply sent in parts has its summary and each part checked.
+`integration/server_reply_schema_rules_test.ts` fails on a request that passes
+none. A schema requires only what the command or its renderer reads, so an older
+serve's reply still passes, and the reply itself is used, not a parsed copy. A
+mismatch is `malformed_server_reply`. It is neither retried nor reported as an
+unreachable serve, and it says the request may have taken effect unless the
+request type is in `READ_REQUEST_TYPES` (`src/cli/remote_run.ts`), which a test
+keeps apart from serve's write requests.
 
 `/auth/dashboard/session` does not spend the IP burst, so traffic on other
 routes from the same address (a NAT, a proxy without `--trust-proxy`, a page on
@@ -274,7 +319,22 @@ also apply to every upgrade that presents a token or a dashboard cookie
 50 upgrades per IP per minute, and 5 failed auth attempts per minute per token name (per IP if the
 token is malformed; checked before authenticating, counted only when it fails,
 cleared on success), with at most 200 attempts per token name authenticating at
-once. A connection allows at most
+once. A follower's `not_ready` refusal while it holds authorization is not an
+attempt and counts toward neither limit.
+
+A refused token gets one reply whatever the reason, `Unauthorized: invalid
+token` (`TOKEN_REFUSED_MESSAGE`), on the upgrade and every HTTP route, so a
+caller cannot tell an unknown token name from a known one with a wrong secret,
+an expired or a revoked one. The reason goes to serve's log only (never the
+presented token text), and refusals are not audited beyond `not_admitted`, so
+probing cannot flood the audit log. Timing is not equalised: an unknown name
+is refused after the definition lookup (a miss scans every server-token
+definition), while a known name with a wrong secret also reads its record and,
+unless it matched within the last 60 s, its vault secret; a revoked or expired
+record is refused before the vault read. Matching the vault read with a decoy
+would let an unauthenticated caller drive vault calls, a cost and rate-limit
+risk on a cloud vault, so it is not done. The per-name limit does not cap
+probing across names; the 50-per-minute IP burst does. A connection allows at most
 `MAX_ACTIVE_REQUESTS` in-flight requests and rejects an already-active id with
 `duplicate_id` (`src/serve/connection.ts`).
 
@@ -343,6 +403,51 @@ there and falls back to the socket on `use_websocket`, on 404 or 405 (a serve
 that predates the route, or a proxy that does not pass it), and on any refusal
 that is not a serve `{code, message}` body; serve's own refusals map to the
 socket path's errors. Run streams stay on the socket under the cap.
+
+`data.query` with `inParts: true` answers its matches in `data.query.part`
+frames (`{items}`, cut at about 4 MiB each by `src/serve/data_query_parts.ts`)
+before the `data.query` reply, which carries the rest of the result with its
+matches emptied and `partItems` beside `data`; no frame on either end then
+holds the whole result as one string. Only the CLI's `swamp data query
+--server` sends it (`requestServerParts`, which reads the NDJSON body line by
+line and keeps the parts of the attempt that answered), and the client refuses
+a reply whose parts do not add up to `partItems`. A request without it, which
+is every other client, gets the single reply it always did: the dashboard's
+app broker drops the key from an app's query, and the published client library
+does not carry it. A serve that predates it drops the unknown key and replies
+whole, which the CLI reads as before.
+
+`data.query` never waits on a catalog rebuild once the catalog has been
+complete: after a runtime-data poll pulls another checkout's writes and
+invalidates the catalog, it answers from the rows already stored while one walk
+rebuilds it in the background, and other reads, access lookups among them,
+still wait (see "Population Strategy" in `design/enablers/data-query.md`).
+
+`data.get` with `inParts: true` does the same for one record's content, which
+otherwise crosses the wire as one JSON string escaped a second time: serve
+sends the content string in `data.get.part` frames (`{content}`, slices of
+about 4 Mi characters cut by `src/serve/data_get_parts.ts`, never between the
+halves of a surrogate pair), then the `data.get` reply with `content` emptied
+in place and `contentParts` and `contentLength` (UTF-16 code units) beside
+`data`. Only `swamp data get --server` sends it; the client joins the parts
+back into `content` and refuses a reply whose parts do not match those counts.
+The same rules hold as for `data.query`: a request without the key gets the
+single reply byte for byte, the app broker drops it, the published client
+library's `DataGetPayload` does not carry it, and an older serve drops it and
+replies whole. The reassembled content is still one string, so a remote read
+reaches what a local one does, no more.
+
+`model.output.data` (`swamp behavior output data --server`) takes the same
+opt-in `inParts`. Its value travels as parsed JSON rather than one string, so
+serve serializes it to compact JSON text once and sends that text in
+`model.output.data.part` frames cut by the same module, then the reply with
+`data` emptied in place (`null`) and `dataParts` and `dataLength` beside it; the
+CLI joins the parts and parses the value back. The compatibility rules are the
+same as for `data.get`: a request without the key gets the single reply byte for
+byte, an older serve drops it, and the published client library's
+`ModelOutputDataPayload` does not carry it. A value whose compact JSON passes
+V8's maximum string length still cannot be sent, as it could not be decoded
+locally either.
 
 The dashboard sends the same types there first and falls back to the socket on
 the same rules (`packages/dashboard/src/client/http_request.ts`, whose copy of
@@ -496,7 +601,10 @@ per address, since one app sends many people's calls from one address.
 filter, so
 `total` counts only what the principal may read. `workflow.run.search` defaults
 to limit 500; `workflow.search` has none, because the CLI's interactive picker
-needs the full list. `workflow.run.search` also filters, before paging, by
+needs the full list. `workflow.search` filters by `query` before the
+authorization filter and paging (case-insensitive on name, id and description,
+`filterWorkflowSearchItems`), so `total` counts matches; the CLI's picker asks
+with no query and filters as the user types. `workflow.run.search` also filters, before paging, by
 `until` (exclusive), `workflows` (exact names) and `triggerSource`; `since` and
 `until` take a duration back from now or an ISO time. `statuses` and
 `triggerSources` take several values and keep runs matching any of them
@@ -515,6 +623,28 @@ links in the newest outputs are redacted as the search redacts them. Outputs of
 an id with no definition under any type count in the totals but get no row, so
 history holding many deleted definitions does not grow the reply; outputs recorded
 under a type the definition no longer has keep a row.
+
+`execution.search` lists workflow runs and **direct runs** together: behavior
+runs started on the behavior itself (`triggeredBy: manual`), not as a workflow
+step or from another behavior's method. `kinds` (`workflow`, `behavior`) narrows
+it to one. It takes `since` and `until` as above, `query` (contained in the
+name, id or status, or a behavior's type or method, ignoring case), `statuses`,
+`offset` and `limit` (0 to 100, default 25), and answers one page newest first
+with `total` and, over the whole window whatever `statuses` asks for, `totals`
+by status and with `timeline` hourly UTC buckets. `workflows` and
+`triggerSources` name what only a workflow run has, so either leaves behavior
+runs out. Each kind is authorized as its own listing is, before anything is
+counted, so read on either kind is enough to ask. A behavior run carries no
+error text, and apps and MCP cannot send the request.
+
+Direct runs come from memory: see the direct run index in
+[output summary index](../enablers/output-summary-index.md). They are first
+read newest first, so a recent window is whole long before all history is. While
+the asked window is not, the reply says `behaviorRuns: loading` and its counts
+are low; `refreshing` means the window is whole but a change may be missing. A direct run is recorded only
+when it ends; the health snapshot's `method-run` rows are the live ones, under
+the same run id. Lifecycle timer and trigger firings are recorded as `manual`,
+so they are listed too.
 
 `workflow.run.summary` counts runs instead of listing them: totals, per-workflow
 counts with each workflow's newest runs (`recentLimit`, default 20, clamped to
@@ -568,7 +698,12 @@ mode in force is reported as `authMode` on the `--json` listening line
   makes them non-simple browser requests, so a cross-origin browser must pass
   the same origin check before sending one.
 - `token`: clients present `<name>.<secret>`. `--admins` is required, and each
-  entry must parse as `user:<id>`, `group:<name>` or `idp-group:<name>`.
+  entry must parse as `user:<id>`, `group:<name>` or `idp-group:<name>`. An
+  `idp-group:` admin is accepted with a warning from serve and
+  `serve check-config`: token-mode tokens carry IdP groups only on a hosted
+  workspace whose root signs users in with OAuth, so serve stays silent where it
+  offers the sign-in exchange and check-config, which cannot see a root address,
+  always warns.
 - `oauth`: clients log in through the swamp-club device grant. Requires
   `--admins` and at least one of `--allowed-collectives` / `--allowed-users`
   (otherwise "any swamp-club user can connect"). At startup a username the
@@ -603,16 +738,20 @@ applies the same gate, keyed on the auth mode the daemon will resolve
 (including one set in `serve.yaml`). OAuth mode also reads the collective
 API key to register the instance with the provider and resolve admin
 usernames. Every process registers under its own `instanceId` and names it in
-the hourly heartbeat; a heartbeat answered 404 registers again, once per beat
+the heartbeat it sends every 20 minutes; a collective key registers under its
+own collective (see **Club heartbeat** below); a heartbeat answered 404
+registers again, once per beat
 (`src/serve/club_heartbeat_service.ts`). Registration and heartbeat carry the
 integrations the serve hosts as `integrations: [{ id, state, createdAt,
 revokedAt? }]`: the whole list each time, `[]` for none, and left out until
 the integration directory has read every record. A change to that list sends
 one extra heartbeat at once, so a revoke reaches swamp-club before the next
-hour (`src/serve/club_integration_report.ts`). This is the functional channel,
+timed beat (`src/serve/club_integration_report.ts`). This is the functional
+channel,
 sent whatever the telemetry opt-outs say, so it carries no names, ceilings or
-members. A serve that does not register (no OAuth, no allowed collective or no
-key) reports nothing. The key comes from
+members. A serve that does not register (no OAuth, no client id, no key, or a
+personal key with no allowed collective) logs why and reports nothing. The key
+comes from
 `--club-api-key-file`, then `SWAMP_API_KEY_FILE`, then `SWAMP_API_KEY`
 (`src/infrastructure/persistence/api_key_source.ts`). Setting both env vars is
 an error. The flag is read from argv before Cliffy parses, so the operator
@@ -666,6 +805,39 @@ with another mint's secret (swamp-club#2482):
   skip the check until they are rotated or re-minted; no migration adds one,
   since hashing the current secret would bless a pairing that may already be
   wrong.
+  The boot consistency sweep reports a token whose record and secret do not
+  pair as `mispaired-secret`, comparing only a record that names the
+  `_token-secrets` copy. Session revalidation reads the vault only for a token
+  whose record names another mint than an open session. A record that pairs
+  with the vault secret is a rotation, and the session closes as `rotated`,
+  whatever the mint times say, so a rotation made on a host whose clock is
+  behind still closes old sessions. A record that does not pair is a stale copy
+  (a rotation writes the secret before the record). A session whose mint is
+  newer than that copy stays open, with a warning naming the token, for at most
+  ten minutes (`STALE_COPY_KEEP_MS`), and then closes as `rotated`; an older
+  session closes at once. A record with no fingerprint, or a secret that cannot
+  be read, closes the session as before.
+- **A writer that lost the lock.** The name lock can be lost by a writer frozen
+  past its lifetime while another rotates. `mint` and `rotate` therefore read
+  the secret back after writing it, and stop with
+  `ServerTokenConcurrentChangeError`, before writing the record, when the vault
+  answers with another writer's secret. A read that fails judges nothing and the
+  record is written, since stopping then would strand the secret just written.
+  A token whose pair already disagrees still rotates: rotation is its repair.
+- **A cache left with another mint's record.** Two writers can still publish
+  the same version of `token-main`, and the cache that published first never
+  downloads the other's, so its record disagrees with the secret every other
+  serve agrees on. On an extension datastore, authentication that finds the
+  record and the vault secret from different mints, and the boot consistency
+  sweep, fetch the datastore's latest record (`serverTokenRecordRefreshOver`)
+  and take it in place of the cache's copy, byte for byte, only when it pairs
+  with the secret; authentication then retries once. The fetch and the pairing
+  check take no sync gate; only an adoption takes the exclusive gate, and reads
+  the marker again under it so a pull that landed meanwhile is never undone.
+  Concurrent refreshes for one token and secret share one fetch, and a refusal
+  is reused for `REFRESH_RETRY_MS` (30 s), so a client retrying against a token
+  whose datastore record does not pair either makes no further fetches. A v3
+  datastore has one writer and never needs it.
 - **Reveal through serve.** `access.token.reveal` runs the same reveal as the
   local command on serve, for a caller with `admin` on `access:*`. A follower
   forwards it to the leader, which has applied every mint and rotate, and it is
@@ -751,7 +923,17 @@ across their writes, so a write lands either before the re-read or after the
 unit, with or without a remote datastore (swamp-club#2534). Serve only creates
 the sync gate with a remote datastore, so the lock, not the gate, is what
 serialises them. The OAuth login mint holds the gate but not the lock; its
-random names make a clash with a collected token a chance collision.
+random names make a clash with a collected token a chance collision. With a
+datastore declaring `pathScopedPush` it holds the gate shared, ahead of queued
+waiters, and pushes only its token's paths (see the sync gate in
+`design/enablers/datastores.md`).
+
+A device code is redeemed at most once per serve and sign-in route
+(`device_token_redemptions.ts`): a poll that arrives while a redemption runs
+joins it, and one within 30 seconds of a grant gets the same token, keyed by
+the route and a hash of the code, so a grant is never replayed to another
+route. Each request that shares a grant or a refusal is audited from its own
+address; an expired or denied device code is audited once.
 
 Across replicas the lock is the datastore's distributed lock, so it orders
 the GC after another replica's re-mint or rotation of the same name, and the
@@ -803,7 +985,12 @@ from the user vault when it supports deletes. With `--keep-oauth-client-in-vault
 a vault seeded with them, such as AWS Secrets Manager, serves an instance
 recreated with an empty datastore; the cost is that anything able to read that
 vault can read the client secret. The documented route for that case is
-`--oauth-client-id` with a supplied secret. A start with a supplied secret skips
+`--oauth-client-id` with a supplied secret. Rotating `oauth-client-secret` in
+the user vault has no effect while the datastore persists: `_token-secrets`
+keeps the copy it took first, the migration only copies keys it lacks, and once
+the marker is written the user vault is never read again, so OAuth fails at
+token exchange once the old secret stops working; that route is also how to
+rotate. A start with a supplied secret skips
 this migration and credential resolution's user-vault fallback: it does not
 list, read, move or delete these keys in the user vault and writes no marker,
 because names like these in a vault shared across instances may be another
@@ -916,7 +1103,11 @@ choose whose collectives a token gets. A token is refreshed only when an
 OAuth login stored an access token for it. The lookup reads `_token-secrets`,
 and reads a user vault only for a token whose record still names one, so a
 manually minted or worker server token costs no user-vault read
-(`src/serve/oauth_access_token_lookup.ts`). The token secret migration keeps
+(`src/serve/oauth_access_token_lookup.ts`). A manually minted token is never
+refreshed itself. It borrows its member's memberships from their sign-ins
+instead (see "Minted tokens borrow memberships" in
+[enablers/access-control.md](../enablers/access-control.md)), and the refresh
+updates only the sessions of the login it read. The token secret migration keeps
 a record naming `_token-secrets` only once its access token is there (see
 **Server token secrets** above). See
 [enablers/access-control.md](../enablers/access-control.md) for principals,
@@ -975,7 +1166,9 @@ how it ended.
 A client resumes with `run.attach { runId, afterSeq }`; the buffer replays
 events with `seq > afterSeq`, then streams live ones
 (`src/serve/run_event_buffer.ts`). `run.attach` needs a `run` grant on the run's
-resource, and the CLI retries it up to 5 times with linear backoff after a drop.
+resource and, for a run the caller neither started nor resumed, `read` on the
+workflow or, for a method run, `admin`. The CLI retries it up to 5 times with
+linear backoff after a drop.
 For a non-local run, serve checks `active-runs/*` in the control-plane store:
 
 - Live owner: `run.elsewhere { instanceId }`. The CLI retries up to 10 times,
@@ -1022,8 +1215,9 @@ transports to that. What it does, in order:
   user is recorded, as for a local signal. The submitter is an audit actor; it
   is never the identity a later step runs as.
 - The reply carries the wait ID and the receipt. The workflow, run, job and
-  step, `awaitingResume`, `runRecordAvailable` and the resume command are added
-  only for a caller who may also `read` the workflow. The same split applies to
+  step, `awaitingResume`, `runRecordAvailable`, `nestedRuns` (when set) and
+  the resume command are added only for a caller who may also `read` the
+  workflow. The same split applies to
   refusals: a reader gets the use case's message and, for an already settled
   wait, the earlier receipt; a caller with `signal` alone gets a fixed sentence
   per refusal. So a signal-only caller that retries after a lost reply learns
@@ -1036,7 +1230,9 @@ transports to that. What it does, in order:
   normalized form. The CLI shows these as the local command does: without the
   server's code, and with the local code (`validation_failed`, `not_found`).
 - A delivery emits the audit event `workflow.signal.delivered` with the wait
-  ID, the receipt ID and the run ID. The payload is never logged or audited.
+  ID, the receipt ID and the run ID. The payload is never logged or audited. For a signal by key and scope each
+  of the events below ends its detail with `scope=` and the scope as a JSON
+  string, since a scope may hold spaces and equals signs.
 
 | Outcome | WebSocket error | HTTP status |
 | --- | --- | --- |
@@ -1044,10 +1240,17 @@ transports to that. What it does, in order:
 | by key: held as the key's pending signal (the reply carries the receipt and `heldUntil`, and no wait or run) | — (`workflow.signal` reply, `status: pending`) | 202 |
 | by key, on a step with `acceptEarly`, for a caller with `signal` and not `read`: received, delivered or held alike (the reply carries the receipt alone) | — (`workflow.signal` reply, `accepted`) | 202, `status: accepted` |
 | by key, the same caller, from a WebSocket client that does not set `acceptsReceipt` (nothing is delivered or stored) | `workflow_signal_refused`, `refusal: upgrade_required` | — |
+| by key on a `trigger.signal` key: no run of the item to wake, so a run was started (the reply carries the receipt, the run ID, the workflow, key and scope) | — (`workflow.signal` reply, `started`) | 202, `status: started` |
+| by key on a `trigger.signal` key: the item's run is busy, so the signal is held for it (`pending.heldForRun: true`) | — (`workflow.signal` reply, `status: pending`) | 202 |
+| by key on a `trigger.signal` key: a deny on `service:signal-trigger` refuses the start | `workflow_signal_refused`, `refusal: start_denied` | 403 |
+| by key on a `trigger.signal` key: too many signal-started runs (nothing is stored) | `workflow_signal_refused`, `refusal: busy` | 503 |
+| by key on a `trigger.signal` key, from a WebSocket client that sets neither `acceptsStarted` nor `acceptsReceipt` (nothing is delivered or stored) | `workflow_signal_refused`, `refusal: upgrade_required` | — |
 | a retry under the idempotency key of a signal already received (the reply is that signal's, with `duplicate: true`; nothing is delivered or stored) | — (`workflow.signal` reply) | 200, or 202 while that signal is held |
 | unknown wait, unknown workflow or undeclared key, or not allowed | `not_found` | 404 |
 | by key: an earlier signal is pending for the key (the earlier receipt and `pending.heldUntil` for a caller who may read the workflow) | `workflow_signal_refused`, `refusal: already_pending` | 409 |
 | by key: the key is declared and no open wait holds it (`lastWait` says how its last wait was settled) | `workflow_signal_refused`, `refusal: no_open_wait` | 409 |
+| by key: the step sets `scope` and the request names none, or the reverse | `workflow_signal_refused`, `refusal: scope_mismatch` | 400 |
+| by key and scope: too many scopes no wait has claimed hold a signal for the key | `workflow_signal_refused`, `refusal: too_many_pending` | 409 |
 | payload refused (errors listed) | `workflow_signal_refused`, `refusal: invalid_payload` | 422 |
 | already settled | `workflow_signal_refused`, `refusal: already_settled` | 409 |
 | expired, or closed before a signal | `workflow_signal_refused`, `refusal: expired` / `closed` | 410 |
@@ -1074,6 +1277,15 @@ address, and a `waitId` that is not a UUID is malformed whatever is beside it.
 Over HTTP the path says which form a request is: `/api/v1/signal/{waitId}`
 ignores a `workflow` or `key` in the body, and `/api/v1/signal`, which has no
 earlier contract to keep, answers 400 to a body that carries a `waitId`.
+
+A key whose step sets `scope` is named together with one: `scope` beside `key`
+in both bodies, in the `workflow.signal` HTTP action and in the MCP tool
+`workflow_signal` ("Scopes" in [workflows](workflows.md)). A scope out of form
+is a malformed request, 400, refused before any lookup and without repeating it.
+A server that reads the field advertises the `signal-scope` capability; an older
+one ignores the field and could signal another item's run, so
+`workflow signal --scope --server` checks for it on the leader first. A grant of
+`signal` on a workflow covers every scope of its keys.
 
 What differs by key, in order:
 
@@ -1201,8 +1413,11 @@ What differs by key, in order:
   (the error's details over WebSocket, the body over HTTP):
   `{ waitId, settledAs, settledAt }`, with `settledAs` one of `accepted`,
   `timed_out` or `cancelled`, and the earlier `receipt` for a caller who may
-  read the workflow. A sender that retries after a lost reply gets
-  `no_open_wait`, not the `already_settled` a retry by ID gets, because the key
+  read the workflow. A `timed_out` one also carries its `deadline`, which is
+  the time the message names: `settledAt` is when a signal, the sweep or a
+  resume noticed the timeout, and can be much later. A sender that retries
+  after a lost reply gets `no_open_wait`, not the `already_settled` a retry by
+  ID gets, because the key
   is free once its wait is settled; so does a sender that is early for the next
   run. `lastWait` tells them apart: `accepted` with a `settledAt` after the
   first attempt means the signal landed. The server cannot tell them apart
@@ -1247,7 +1462,7 @@ it answers 503, and when `workflow.signal` is named in `--restricted-commands`
 it answers 403 to a caller who is not an admin. Both are decided before the
 wait is looked up, so they say nothing about a wait. The HTTP route also
 answers 401 (no token, or one that does not authenticate),
-429 (rate limited), 400 (the body is not a JSON object with a `payload` field, or, by key, does not name a workflow and a key within their bounds or also carries a `waitId`)
+429 (rate limited), 400 (the body is not a JSON object with a `payload` field, or, by key, does not name a workflow and a key within their bounds, carries a malformed `scope` or also carries a `waitId`)
 and 413 (the body is over `MAX_SIGNAL_BODY_BYTES`, six times the payload limit
 plus 1 KiB). That cap only bounds the read: a client may escape non-ASCII
 characters or indent its JSON, so a body is allowed to be several times its
@@ -1256,7 +1471,68 @@ token is checked before the body is read. With auth mode `none` the route takes 
 anyone who can reach the listener, as the cancel routes take a cancel; that mode
 is only permitted on loopback.
 
-A signal writes one control-plane record and nothing else: no run is saved, no
+**A signal that starts a run.** On a workflow that declares `trigger.signal`, a
+signal by key that finds no run of its item to wake starts one ("Signal
+Trigger" in [workflows](workflows.md); built as S2 of
+[signals](../enablers/signals.md)). The caller needs `signal` on the workflow,
+not `run`. What serve does, in order:
+
+- The payload is mapped onto the workflow's inputs through
+  `trigger.signal.inputs` and checked against its inputs schema. A payload that
+  fails is `invalid_payload` and nothing is stored. The error never quotes the
+  mapping.
+- The item (the scope value, or the workflow when the trigger has no scope) is
+  claimed in the control plane under `signal-starts/`, so two signals for one
+  item at once, on one instance or two sharing a datastore, start one run. A
+  retry under the idempotency key of a signal that started a run is answered
+  with that run, `duplicate: true`.
+- The run is decided, with its vaults and steps, for the service principal
+  `service:signal-trigger` (`src/serve/signal_start.ts`) and attributed to the
+  sender. It is found by the authorized workflow's ID and accepted only under
+  the authorized name, so a workflow renamed meanwhile is not started, and its
+  item is released. A deny on that principal refuses the start `start_denied`,
+  which no retry clears.
+- At most `--max-concurrent-signal-runs` (default 20) signal-started runs execute
+  at once on an instance, and at most 1000 items of one workflow are held by
+  runs that have not ended. Past either the signal is `busy`, and nothing is
+  stored.
+- The reply is `started`, with the run ID, for a caller who may read the
+  workflow; any other caller gets the receipt alone (`accepted`). A WebSocket
+  client is told `started` only if it sets `acceptsStarted`; one that sets
+  neither that nor `acceptsReceipt` is refused `upgrade_required` for any signal
+  on a trigger key. A server that starts runs advertises the `signal-start`
+  capability.
+- While the item's run is busy, the signal is held for that run and taken at the
+  run's next wait on the key. It must still map onto the inputs, since it starts
+  the item's next run if that run ends without taking it. An item holds one such
+  signal; another is `already_pending`.
+- When the run ends, its item is released and a held signal it never took starts
+  the next run. The continuation sweep repeats this for a run that ended where
+  nothing released it, for a start with no run record an hour after its claim,
+  and for an interrupted run serve will not continue without an operator.
+- A run whose serve ended before recording it is started again by the next sweep
+  that can tell, under the same run ID. "A run its serve lost" in
+  [signals](../enablers/signals.md) has the rules and the cases that wait the
+  hour.
+- A launch that fails before its run is recorded, while serve stays up, releases
+  its item as not started. A retry under the idempotency key starts a run, and
+  otherwise the next sweep starts the lost one again.
+- The sweep also removes the records of an item that ended more than 7 days ago.
+  A retry under an idempotency key sent after that starts a new run ("Removing
+  old items" in [signals](../enablers/signals.md#removing-old-items)).
+
+Audit: `workflow.signal.started` carries the receipt, the key and the run. A
+start the deny refuses is an access denial of `run` for
+`service:signal-trigger`. `workflow.signal.start_released` records an
+interrupted run that gave up its item, or a run that was never recorded:
+`reason=owner_gone` when its serve is gone, `reason=launch_failed` when its
+launch failed. `workflow.signal.start_restarted` records that run started
+again, and `workflow.signal.start_dropped` one given up on, with the reason.
+`workflow.signal.hold_dropped` records a held signal dropped without starting a
+run (the trigger changed, or a deny refused its run), with its sender and
+receipt. No event carries the payload.
+
+A signal to a wait writes one control-plane record and nothing else: no run is saved, no
 run claim or registry reservation is taken, nothing is pushed, and the request
 is not sync-gated. The run continues only when someone resumes it; serve does
 not resume a signalled run by itself (swamp-club#3108).
@@ -1362,6 +1638,22 @@ server needs an upgrade (`requestNewerServerResponse`,
   confirms the run exists or names its resource. The denial is audited, and
   so is a refusal for a missing policy snapshot or principal, which on this
   path also sends no reply.
+
+  So a cancel by the request's own id only stops watching, which the dashboard
+  uses when a page closes. A client that means to stop the run names the run.
+  Ctrl-C, SIGTERM and `--timeout` do that on a run through `--server`
+  (`RunStop`, `src/cli/remote_run.ts`; swamp-club#6560):
+  - The client learns the run id from `run.accepted` or `started`, or has it
+    from the resume. It keeps the stop across reconnections, and reconnects to
+    cancel if the connection is down.
+  - Serve ignores a cancel for a run it has not registered yet, so the client
+    sends it up to four times over the whole stop.
+  - No answer can mean a refusal, a run that ignores its signal or a lost run.
+    After 10 s the client says the run may still be going and closes the
+    connection. It says cancelled only when serve did. A serve from before every
+    run was detached never answers, and stops the run at that close.
+  - Closing the terminal (SIGHUP) ends the client like a lost connection, and
+    the run goes on.
 - The WebSocket `workflow.cancel` request cancels a run by id: one this
   instance is driving through the registry, an attached, scheduled or webhook
   run (aborted and answered `cancellation_requested`), otherwise a persisted
@@ -1378,6 +1670,11 @@ server needs an upgrade (`requestNewerServerResponse`,
   same `No cancellable run with id <id>` reply, and never holds the gate or
   blocks another operation on the run. Only an allowed cancel takes the gate
   and the reservation, then re-reads, saves and pushes the run.
+- The WebSocket `workflow.recover` request assesses or resets an interrupted
+  run (`handleWorkflowRecover`; see Recovery in
+  `design/primitives/workflows.md`). It never resumes the run. A follower
+  forwards it to the leader, and it is not offered over the HTTP action route,
+  MCP or the app broker.
 - A cancel or reject of a run that waited on nested runs cancels those runs
   in the same gated unit of work, so one push carries the parent and its
   children (`serveNestedCascade` in `src/serve/nested_run_cascade.ts`; see
@@ -1419,8 +1716,8 @@ skips are audited as `workflow.schedule.fire` and `workflow.schedule.skipped`
 editing its definition or `serve.yaml` (swamp-club#3522). A pause is a
 `SchedulePause` record (`src/domain/workflows/schedule_pause.ts`) in the
 control-plane store, at `schedule-pauses/<workflow id>`
-(`ControlPlaneSchedulePauseRepository`), so every instance sharing the
-datastore sees it, and it survives `workflow edit` (a rename keeps the id),
+(`ControlPlaneSchedulePauseRepository`), so every instance sharing that store
+sees it, and it survives `workflow edit` (a rename keeps the id),
 `serve reload` and restarts. It records the reason (at most 500 characters, no
 control characters), who paused it, when, and an optional `until`: a duration
 or an ISO-8601 time with `Z` or an offset (a zone-less time would be read in
@@ -1468,9 +1765,12 @@ state (`queueStatus`): `queued` (fires waiting to start),
 visible) and `lastQueueDelayMs` (fire-to-start delay of the last run that
 started). `schedule_started` carries the same delay as `queueDelayMs`. Queue
 state is per schedule, so the per-token health view filters it with its
-schedule. `scheduling.timeZone` names the IANA zone the scheduler evaluates
-crons in; the per-token view includes it only for a reader who sees at least
-one schedule.
+schedule. `scheduling.timeZone` names the host's IANA zone, which a cron is
+evaluated in unless its trigger names a `timezone`; each schedule's `timezone`
+is the zone it is read in. The per-token view includes `scheduling.timeZone`
+only for a reader who sees at least one schedule. `workflow trigger set
+--timezone` is refused by a server that does not list the `schedule-timezone`
+capability.
 
 If the control-plane store supports `putIfAbsent`, each fire first races to
 create `fire-records/<workflowId>/<fireTime>` (ISO time truncated to the
@@ -1490,6 +1790,66 @@ either:
   These are resolved (and auto-pulled for trusted collectives) at startup. Their
   `config` (`webhooks[].config`, yaml only) is validated against the type's
   `configSchema`.
+
+**Repeated deliveries.** The `github`, `jira`, `linear` and `generic` schemes
+sign no timestamp, so a delivery that was accepted once verifies again if it is
+sent again. A route with `reject-repeats: true` (a `webhooks[]` entry or a route
+file; the `--webhook` flag has no field for it) refuses a delivery whose signed
+body it already accepted in the last 24 hours, for any scheme. Just before
+queueing the run, serve writes a claim keyed by the route and the body's SHA-256
+under `webhook-deliveries/` in the control plane, with `putIfAbsent`, so every node of a team shares it and two identical deliveries racing start one run. A
+repeat is answered 200 with `status: "duplicate"` and the first run's
+`X-Swamp-Run-Id`, starts nothing, and is audited as a rejection with reason
+`Duplicate delivery`. Nothing is claimed for a delivery refused earlier (401,
+413, 503), so a sender's retry of it runs. A claim is released if queueing
+throws, or if serve stops taking runs or its queue fills while the claim is
+written, which is refused with a 503; a store that cannot write the claim gets
+the delivery a 503 too. A claim older than 24 hours counts as absent when it is
+read, so the leader's 10-minute reaper, which runs only while some route sets
+the option and never overlaps itself, only clears storage. Three races are accepted, each needing identical deliveries timed to the
+moment: a store without `putIfAbsent` reads then writes, so two racing repeats
+can both run there; two repeats that both find the same expired claim each
+delete it and claim again, so both can run; and the reaper can delete a claim a
+delivery wrote between its read and its delete. The store has no
+compare-and-delete to close the last two (`src/serve/webhook_delivery_claims.ts`).
+
+During a leader handover the old leader queues a delivery for the next leader
+and cannot know whether that write lands, so it refuses a repeat of a delivery
+already accepted but writes no claim for the one it queues. A delivery that
+arrives during a handover is therefore not protected against a later replay.
+Claiming it when the next leader runs it would close that window.
+
+The duplicate check runs after a webhook extension's `respond` hook, so a
+repeat still runs that hook and gets the `duplicate` reply in place of the
+hook's own response.
+
+It is opt-in: on a route with it, GitHub's Redeliver of an accepted delivery and
+a sender that posts the same body for different events are refused as repeats.
+In a team, upgrade every node before adding the key to a version 2 `serve.yaml`,
+which an older node refuses.
+
+**Optional routes.** Serve resolves the `webhooks[]` entries all-or-nothing: one
+secret or scheme that fails stops startup, and on a reload leaves every route
+as it was. An entry with `optional: true` is parsed on its own instead
+(`buildWebhookRouteTable` in `src/serve/webhook_reload.ts`), and a failure
+skips only that route. It is logged as `webhook_route_skipped` at startup,
+returned as a reload warning (the reload still succeeds), listed under the
+admin-only `webhookSkippedRoutes` in health, and named as `skipped=` in a
+`webhook.routes.applied` audit event, which startup also writes when it skips
+one. A skipped route still reserves its path, so a route file on that path
+stays shadowed, and a poll or route-file reapply carries the skipped list
+forward without re-reading `serve.yaml`, except that it parses again each entry
+skipped on a `WebhookEnvironmentError` and keeps the result retryable until none
+is left. The poller asks the applier for such entries (`retryPending`) before
+skipping an unchanged directory, so with `webhook-routes-poll` on, a vault
+outage at startup or during a reload clears on its own. On a reload, a live
+optional route that fails with `WebhookEnvironmentError` keeps its endpoint while its entry is
+unchanged, as route files do, but a missing key drops it. A required route
+keeps serving on its old secret, because its failed reload changes nothing.
+Without the poll, a route skipped on an outage comes back on the next reload or
+restart. An entry skipped on an answer (a missing key) is not retried until a
+reload. `--webhook` flags have no optional form, and route files refuse the
+key.
 
 **Route files.** A route can also come from a reviewed change to the repo: each
 `*.yaml` or `*.yml` file at the top level of the webhook routes directory
@@ -1545,7 +1905,8 @@ path wins, and the file route is reported as shadowed.
 `buildWebhookRouteTable` (`src/serve/webhook_reload.ts`) builds the table at
 startup and on every reload, where refused files come back as reload errors and
 shadowed routes as warnings (the reload still succeeds and exits 0); at startup
-they log as `webhook_route_file_refused` and `webhook_route_shadowed`. Route
+they log as `webhook_route_file_refused` and `webhook_route_shadowed`, and a
+skipped optional route as `webhook_route_skipped`. Route
 files are read in flag mode too, where the flag routes stay fixed. Deleting a
 file removes its route on the next reload. `swamp serve check-config` fails on a
 refused route file and warns on a shadowed one; it does no vault lookup or
@@ -1600,8 +1961,8 @@ both the scheme's collective and the owning extension's collective must be
 trusted; pulling or pinning an extension confers no trust. Whether a type is
 pulled is decided on canonical, symlink-resolved paths
 (`ExtensionLoader.isPulledSourcePath`), and a type with no recorded origin is
-treated as pulled. The rule (`evaluateWebhookTypeTrust`,
-`src/domain/webhooks/webhook_type_trust.ts`) is applied to every route source,
+treated as pulled. The rule (`evaluateExtensionTypeTrust`,
+`src/domain/extensions/extension_type_trust.ts`) is applied to every route source,
 at startup and on reload, with an error naming the route, scheme and
 collective and the `swamp extension trust add` fix. A refused `serve.yaml` or
 `--webhook` route stops startup or fails the webhook part of a reload; a refused
@@ -1652,9 +2013,27 @@ a high `active` with slow progress means the runs themselves are waiting. The
 state is per route, so the per-token health view filters it with its webhook.
 The admin serve config reports the limit as `maxConcurrentWebhookRuns`.
 
-A verified request becomes a pending run before it executes, so a crash between
-receipt and completion is replayed at next boot (`src/serve/webhook.ts`). The
-delivery's receipt id is the pending-run id and the run id: every queued
+A verified request becomes a pending run before it is answered, so a crash after
+the answer never loses it (`src/serve/webhook.ts`; swamp-club#6532). What the
+sender sees:
+
+- **The entry is written:** 200 `queued`. The run starts after that. With a
+  remote control plane the answer waits for this one write to the bucket, never
+  for a publish.
+- **The entry cannot be written:** 503 with `Retry-After`. Nothing is queued,
+  the delivery claim is released, and `webhook_rejected` gives the reason.
+- **The write takes longer than 5 s** (`PENDING_RUN_WRITE_TIMEOUT_MS`): the same
+  503, since common senders stop waiting after 10 s. The write may still land,
+  so serve deletes the entry once it settles, and shutdown waits for that within
+  the same limit. If serve dies before it is deleted, the next serve runs it, and
+  so does the sender's retry: this delivery can run twice.
+- **A drain, a lost lead or a full queue arises during the write:** 503, and the
+  entry is taken back.
+
+So while the bucket is away webhooks are refused, not accepted on trust: a
+sender that does not retry loses its delivery, and sees the error.
+
+The delivery's receipt id is the pending-run id and the run id: every queued
 response, including an extension `respond` that also enqueues, carries it in
 an `X-Swamp-Run-Id` header, and a replay starts the run under the same id. The
 id is a correlation id, not proof a run exists: a refused run creates no
@@ -1675,6 +2054,22 @@ resolved at startup and again on hot-reload.
 [remote-execution](../enablers/remote-execution.md) specifies the lease,
 capability and data-plane contracts.
 
+**Worker readiness.** A serve that needs workers to run steps (under
+`--remote-only`, or with `--min-workers` set) counts the workers that can take
+a step: connected and idle or busy, never unverified, draining or disconnected
+(`src/serve/worker_readiness.ts`). Fewer than the minimum (1 under
+`--remote-only` when unset) puts an unhealthy `workers` component in the health
+snapshot, so health reads `degraded` and `health.transition` is audited.
+Components are admin-only, so other readers learn no count. A remote-only serve
+reads `degraded` at boot and after each restart until its workers re-enroll.
+A team follower carries no `workers` component: a worker that connects to it is
+relayed to the leader's pool. `/ready` stays out of it on purpose: workers
+enroll through the same listener a load balancer keeps in rotation by
+`/ready`, so a `/ready` that failed for want of workers would drop the node and
+keep the workers from ever reaching it. `GET /ready/workers` answers the
+question for monitors and updaters instead, and exists only while
+`--min-workers` is set.
+
 ## High availability
 
 HA is not a mode you switch on. Serve works this way whenever the datastore
@@ -1683,15 +2078,20 @@ as its instance id. The coordination records:
 
 | Key                                         | Writer / cadence                                                | Reader                                                                     |
 | ------------------------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `heartbeats/<instanceId>`                   | `InstanceHeartbeatService` every 30 s; deleted on clean stop, or replaced by a stopped record (`stoppedAt`) when the stop could not push its interrupted runs | Reconciliation (stale after 90 s, or at once when stopped), `run.attach`, run cancel and `run.doctor`, continuation claims, `/api/v1/cluster/instances` (`stopped`) |
+| `heartbeats/<instanceId>`                   | `InstanceHeartbeatService` every 30 s; deleted on clean stop, or replaced by a stopped record (`stoppedAt`) when the stop could not push its interrupted runs | Reconciliation (stale after 90 s, or at once when stopped), `run.attach`, run cancel and `run.doctor`, continuation claims, signal starts with no run record, `/api/v1/cluster/instances` (`stopped`) |
 | `active-runs/<instanceId>/<runId>`          | `writeActiveRun` on run start, deleted on finish                | `run.attach` from another instance; swept when the owner is declared dead |
-| `pending-runs/<id>`                         | Cron and webhook triggers, dual-written with the SQLite tracker | `replayPendingRuns` at boot                                                |
+| `pending-runs/<id>`                         | Cron and webhook triggers, dual-written with the SQLite tracker | `replayPendingRuns` at boot and on the sweep; removed once the run is saved |
 | `fire-records/<workflowId>/<time>`          | `putIfAbsent` by whichever instance wins the cron fire          | Reaper (4 h TTL)                                                           |
 | `claims/reconcile-instance/<instanceId>`    | `putIfAbsent` by the instance that will reap a dead peer        | `cleanupExpiredClaims` (5 min TTL)                                         |
 | `waits/<waitId>`                            | The executor, when a `wait_for_signal` step starts waiting      | `workflow signal`, `workflow waits`; removed when the run ends            |
 | `wait-outcomes/<waitId>`                    | `putIfAbsent` by whichever of a signal, a timeout or a cancel settles the wait first | The resume that applies it; removed with the run record |
 | `wait-keys/<workflowId>/<key>/<generation>` | `putIfAbsent` by a `wait_for_signal` step that declares a `key`, before it registers its wait; a release by whoever removes the highest claim | The next step that claims the key; removed with the run record, or with the workflow |
 | `wait-pending/<workflowId>/<key>/<slot>/<number>` | `putIfAbsent` by a signal by key that finds no open wait on a step with `acceptEarly`; a lapse by the sweep over one no wait took | The step that claims the slot, and whoever settles its wait; removed with the claim, or with the workflow |
+| `wait-keys/<workflowId>/<key>/s-<hash>/<generation>`, `wait-pending/<workflowId>/<key>/s-<hash>/<slot>/<number>` | The two rows above, for a step that sets `scope`: one set of records per scope | As above; a lapse of a scope no wait claimed goes a day after it was written |
+| `signal-starts/<workflowId>/<key>/[s-<hash>/]<generation>` | `putIfAbsent` by a signal that starts a run; an end by whoever releases the item | The next signal for the item, and the sweep, which removes an item's records 7 days after it ended; removed with the workflow |
+| `signal-open/<workflowId>/<key>/[s-<hash>/]<generation>` | The serve that claimed the item, and the sweep where one is missing | The count behind the limit on open items; removed when the item ends, or with the workflow |
+| `signal-start-floors/<workflowId>/<floor>` | The sweep, before it removes an item's records | A signal for an item with no records, which starts above the highest; the newest few are kept, and all go with the workflow |
+| `signal-start-payloads/<workflowId>/<runId>` | The serve that claimed the item, right after the claim | The sweep that starts a lost run again; removed once the run is saved, or with the workflow |
 | `token-secrets/*`                           | `ControlPlaneVaultProvider`; `encryption-key` is the co-located key, or a marker with `token-secrets` set | Token auth on every instance                                               |
 
 **Boot.** Before accepting traffic an instance
@@ -1710,7 +2110,8 @@ as its instance id. The coordination records:
    reap pushes what it interrupted, and pushes once when the previous
    shutdown in this checkout left `.swamp/serve-unpushed-interrupts.json`. It
    reads each run that file names by id, since the status index does not
-   notice a pull that put a record back to `running`, and removes the file
+   notice a pull that put a record back to `running`, or to `suspended` with
+   cut-off work in it, and removes the file
    once the push lands (`pushSettledAtBoot`,
    `src/serve/unpushed_interrupts.ts`, swamp-club#3958). Where heartbeats are
    written, a tracker row of one instance is not trusted for a record another
@@ -1729,13 +2130,44 @@ the action route and to a verified webhook delivery (`ServeAdmission`,
 follower passes requests on to its leader as before. With `--reuse-port` the
 listener opens only after step 6.
 
+A team follower's copy cannot check a credential until its first catch-up, so
+it holds authorization until admission opens, and through a drain that begins
+earlier. While held, every WebSocket upgrade, write, and request that carries
+a credential (an `Authorization` header, a bearer subprotocol, a `token`
+parameter, the team peer header) or targets `/api/` or `/auth/` other than
+`/auth/info` is answered 503 `not_ready` with `Retry-After: 2`. The answer is
+decided from the request's shape before any credential is read, so it is the
+same for a valid and an invalid token, and it never counts toward the
+failed-attempt or IP-burst limits (`refusedUnauthorizable`). The worker data
+plane, webhook deliveries to a configured endpoint and federation requests
+still pass on to the leader, which checks them. Clients retry `not_ready` for
+about 30 s; a first catch-up has no time bound, and `/ready` stays 503 until it
+ends.
+
+An admitted follower is held the same way while its read model settles: after a
+restore that moved it, a replay re-applies every commit in order, so until a
+catch-up completes, its rows show an older point in history, revocations
+undone. The hold follows the read model's stored state, not one call (state not
+complete, a replay or partition repair pending: `settlingCause`), so a replay
+resumed after a failure, the lease take's follow path and a takeover's rebuild
+before the role flips are all held. While held the node answers 503 `not_ready`
+("rebuilding its copy"), `/ready` answers 503 `read_model_replaying`, reads are
+refused as stale, token-session and worker-token revalidation stop mid-pass,
+and its commit effects reload everything once it has settled; until that reload
+succeeds it stays held. A single node and a leader are never held. Requests
+already admitted when a replay begins, and sockets already open, are not cut
+off.
+
 **Steady state.** Every 60 s (plus up to 500 ms jitter),
 `reconcileRemoteInterruptedRuns` lists heartbeats and claims each stale peer. A
 stopped heartbeat is stale at once. It marks that peer's `running` tracker rows
 `interrupted` with reason `remote_instance_dead`, interrupts its YAML
 workflow-run records and deletes its `active-runs/` records. Only then does it
 remove the heartbeat, so a crash mid-reconcile leaves the heartbeat for another
-instance once the claim expires.
+instance once the claim expires. A `suspended` run is interrupted too, but only
+when the peer's own `active-runs/` records name it and the shutdown rule for
+suspended runs (below) finds cut-off work in it: a suspended record can still
+name an instance that no longer drives it.
 
 This instance's cache holds a peer's run only if it hydrated after the run
 started: the runtime data poller pulls `data/` and `auto-definitions/`, never
@@ -1799,10 +2231,16 @@ refused rather than shipping workers code serve does not run (see
 With `managedConfig` active, the
 config poller runs even without a sync service. After each pull of `config/` it
 hashes the config-tier lockfile and calls `performServeReload` when the hash
-differs from the last one it acted on. The baseline is the hash at boot. So a
-peer's `extension pull`, `update`, `rm` or pin reloads every instance within one
-poll interval. So does a CLI extension write on the same host, or the
-instance's own extension handler. Definition-only changes (e.g. a behavior YAML
+differs from the last one it acted on. The baseline is the hash at boot. Before
+that reload it fetches, by the boot restore's rule (below), every pinned
+extension the instance lacks or holds at another version, so a node that did
+not take a peer's `extension pull`, `update` or pin gets its sources too
+(swamp-club#5958). So a peer's `extension pull`, `update`, `rm` or pin reloads
+every instance within one poll interval. So does a CLI extension write on the
+same host, or the instance's own extension handler. A follower refuses
+`swamp serve reload` (`serve_not_leader`); it catches up through this poller
+instead, so the reload the CLI suggests after a `--server` extension write only
+makes the leader take the change sooner. Definition-only changes (e.g. a behavior YAML
 edit) invalidate catalogs but do not reload extension registries. A reload that
 overlaps another (`Reload already in progress`) is retried on the next poll. A
 failed reload is retried up to three times per lockfile version.
@@ -1855,8 +2293,42 @@ skipped.
 
 The reload re-bundles from the instance's own pulled root. Extension sources are
 not pushed (each repo keeps them in its own pulled root until swamp-club#2612),
-so a peer's new extension registers only after `extension install` on each
-instance, followed by `swamp serve reload` or a restart (see Known limits).
+so each instance fetches a peer's new or changed extension from the registry
+before its reload. A fetch that fails (registry unreachable, checksum mismatch)
+fails that reload, which the poller retries like any failed reload, up to three
+times per lockfile version; what is on disk still loads, and an older version
+stays in place until the pinned one arrives or, once the retries are spent,
+until the next lockfile change or a restart. The failure's remedy
+(`POLLER_RESTORE_REMEDY`) names those two ways, not `extension install
+--server`, which lands on the leader and never reaches a follower's tree. The
+restore holds the extension mutation chain while it downloads, so an
+auto-install or source refresh on that instance waits for it.
+
+**Boot restore.** An instance that starts on an empty disk gets the config-tier
+lockfile from the boot config pull but none of the pulled sources. Between that
+pull and loading extensions, a managed-config serve reinstalls every team entry
+whose files are all absent, or whose manifest names another version than the
+pin (`restorePinnedExtensions`, `src/cli/managed_config_sync.ts`). A tree of the
+pinned version with files missing is left alone, as it may hold local edits.
+The config poller runs the same restore on each lockfile change. It uses `extensionInstall`'s restore mode, so
+it fetches the pinned version and checksum, opens no lockfile transaction,
+needs no writer lease and keeps the pinned entries as they are. A follower
+therefore restores while the leader holds the lease. The restore runs before the
+boot workflow scan, so the extension's workflows are found from the first
+request. Serve does not listen until the restore ends, so a registry lookup or
+checksum call (retries included) unanswered for `PINNED_RESTORE_REQUEST_MS` (20
+seconds) ends the whole restore: the remaining extensions fail at once rather
+than each spending its own retry budget, so an unreachable or hanging registry
+delays boot by about that much however many extensions are missing. Only stalls
+count, so a registry that answers slowly is waited for however long the restore
+takes in all. An archive download is not held to that limit, since a large one
+on a slow link may take longer while still progressing; it keeps the client's
+own per-attempt timeout, and a stall elsewhere still cancels it. A failed or
+stopped restore is a warning and serve still boots. The registry is asked even
+for an archive already in the local cache, since its checksum answer is the
+access and yank check. After boot, an auto-resolver install also rescans
+extension workflow dirs (`setAfterInstall`), so a workflow from an extension
+installed for one of its behavior types becomes findable without a reload.
 
 **Rolling restart.** On SIGTERM an instance stops accepting triggers: `/ready`
 returns 503 `shutting_down`, webhook deliveries get 503 with `Retry-After: 5`,
@@ -1893,8 +2365,11 @@ boundary: its record reads `interrupted` with reason `server_restart`, no step
 event seq in its tags, and it is stamped `continuableSince`. A run suspended
 on a gate, signal or nested run is left suspended. A parked run's stream gets
 no terminal frame, so an attached `--server` client reattaches when the
-listener closes, and a `parked/<runId>` marker in the control-plane store
-lists it for a process that booted before this one exits. The next process
+listener closes (and times what it shows from serve's `at` stamps, not from
+when the replay arrived, using the record's `startedAt` only to recognise a
+start the continued run sends again), and a `parked/<runId>` marker in the
+control-plane store lists it for a process that booted before this one exits.
+The next process
 continues it under the same id once the parker is gone, judged as queued-run
 replay judges an owner (pid on the same host, else heartbeat), at boot, on
 promotion, or on the continuation sweep that reads the markers. Until then
@@ -1932,8 +2407,13 @@ stamped `continuableSince`, and the next boot (or a new leader) continues it by
 itself when every step the abort cut off has a guard (swamp-club#4693, see
 Automatic continuation under Recovery in `design/primitives/workflows.md`). A run a user or a
 webhook cancel request cancelled before the abort is not reported and stays
-`cancelled`. It loads them with one scan of the running and cancelled runs
-started since the earliest of their starts, less 60 s. That scan filters on a
+`cancelled`. A run can also be `suspended` when the abort reaches it: one job
+waits for an approval or a signal while a step of another is in flight. Such a
+run is interrupted when a step of its own was cut off, or when a nested run it
+waits on was, at any depth (`suspendedOverCutOff`); one that only waits is left
+as it is. A nested child that suspends after the abort keeps its parent's step
+waiting on it, so the resume adopts that child. Shutdown loads the runs with one
+scan of the running, cancelled and suspended runs started since the earliest of their starts, less 60 s. That scan filters on a
 record's first start, which a resume (manual, past an approval gate, or an
 automatic continuation) can predate by far, so a run the scan missed is read
 by its id; without that, a run resumed long after it began ended `cancelled`
@@ -1960,8 +2440,8 @@ Shutdown does not track the child runs of nested workflows, but a child in
 flight takes its parent's interruption and starts no cleanup either
 (swamp-club#4802). Shutdown finds each child an interrupted run's workflow step
 started among the runs it loaded, through the child's `parentRun` link
-(`WorkflowRun.startedByStepOf`). A child still running, or cancelled with the
-shutdown's reason, is cut off. A child a user cancelled, or one an earlier
+(`WorkflowRun.startedByStepOf`). A child still running, cancelled with the
+shutdown's reason, or suspended over cut-off work, is cut off. A child a user cancelled, or one an earlier
 attempt of the step started, is left alone, and the parent's resume re-runs
 that step. For each cut-off child, the parent's step is parked waiting on the
 child (`WorkflowRun.awaitCutOffNestedRun`, which sets the step's `nestedRun`
@@ -2056,6 +2536,53 @@ instance drains, and while a single instance starts. Set the grace above the
 load balancer's health-check interval times its failure threshold, or keep a
 `preStop` sleep that covers it.
 
+**Heap pressure.** An extension version a reload replaced is freed once nothing
+uses it (see
+[Replaced bundle versions](../enablers/remote-execution.md#replaced-bundle-versions)).
+An extension that keeps its own old versions, such as one that leaves a timer
+running, still fills the heap, and serve would end in a V8 out-of-memory abort
+with no drain (swamp-club#6383). As the safety net, `HeapPressureMonitor`
+(`src/serve/heap_pressure_monitor.ts`) checks every 5 s once serve is ready and
+judges the live heap against the old generation's limit, V8's `heap_size_limit`
+less 96 MiB for the young generation (`src/serve/heap_pressure.ts`):
+
+| Level | From | What serve does |
+| --- | --- | --- |
+| `warning` | 75% | Logs one warning |
+| `critical` | 85% | With `--restart-on-heap-pressure`, waits for its turn, then restarts |
+| `urgent` | 92% | With `--restart-on-heap-pressure`, restarts without a turn |
+
+The heap in use counts garbage V8 has not collected yet, so the live heap is
+read after a forced collection (`src/infrastructure/runtime/live_heap.ts`),
+which blocks serve for up to about 350 ms per GB. One is forced only when the
+heap in use is past 75% and a bundle was replaced since the last one, and the
+next waits 20 times as long as the last took. A serve that never replaces a
+bundle therefore never pays for one. If that collection freed every replaced
+version, serve is not under pressure whatever else fills its heap: a restart
+would not help it. With one still in memory, the live heap counts everything in
+it, what runs hold in memory included.
+
+The restart is the shutdown SIGTERM starts, with the same drain and handover, then
+exit code 75 (`SAFE_RESTART_EXIT_CODE`), as when a leader loses the lead. In a
+team, upgrade every node before adding the key to a version 2 `serve.yaml`. A
+shutdown already under way is never turned into a restart. Nodes sharing a
+control plane load the same changes and fill up together, so they take turns:
+one claim per time window under `restart-turns/` (`src/serve/restart_turn.ts`),
+a window being the drain timeout plus 3 minutes and at least 5. A burst of
+reloads that takes several nodes from critical to urgent inside one window
+restarts them together, still with a drain.
+
+Admin health shows the reading as `memory` (`pressure`, `liveHeapBytes` and
+when it was read, `heapUsedBytes`, `heapLimitBytes`, `rssBytes`,
+`loadedBundleVersions` and `replacedBundleVersions`, which count versions still
+in memory) and as a `heap` component,
+unhealthy from `warning` on, so health reads degraded and the
+`health.transition` audit event fires. `/ready` and `/health` do not change.
+
+The heap limit itself cannot be set: a compiled binary ignores
+`DENO_V8_FLAGS` and `NODE_OPTIONS`. In a container V8 takes about half the
+memory limit, so raising that limit raises it.
+
 An overlapping restart needs no load balancer on Linux: start the new process
 with `--reuse-port` beside the old one, wait for its `/ready`, then stop the
 old one. The new process listens only once ready, and the old one closes its
@@ -2083,6 +2610,51 @@ calls are bounded, and shutdown waits for a pass in flight only within its
 deadline. Two processes on one v3 datastore cannot overlap as one serve,
 since both would need the writer lease; on v3 a restart without downtime is a
 team rolled one node at a time.
+
+**What started a run is kept until the run is saved** (swamp-club#6532): a
+queued webhook or cron entry, and a signal's payload. An entry is an object of
+its own in the control plane, so deleting it counts at once, while a run's
+record on S3 or GCS counts only under a published head. Deleting first left a
+crash in between with neither. Saved means that a published head covers the
+record, or that it is committed where nothing replicates. A commit that failed
+or was refused never counts, even when the run goes on without it.
+`WorkflowRunCheckpointer` reports it once and `executeWorkflowWithLocks` passes
+it on as `onAccepted`. A run that is refused, is cancelled by a user or fails
+before it has a record is over, and its entry goes too, or every start would
+fail it again. One that shutdown, a lost lease or an unreachable datastore
+stopped keeps its entry.
+
+- **An entry's id is its run's id,** for cron runs too, and such a run is never
+  started under another id (`runIdRequired`).
+- **Replay looks for the run first.** Recorded: the entry is dropped, once that
+  record is saved (each record is confirmed after it is read), and recovery
+  continues the run. Missing: the run starts under
+  the entry's id. Starting it repeats nothing, since a run a takeover does not
+  find never started a step (see "A workflow run serve executes publishes as it
+  goes" in `design/enablers/datastore-litestream.md`). Unreadable: the entry is
+  kept, a warning names it and the error, and the next pass tries again. So is
+  one whose run has a record that no commit holds (`assertRunCommitted`): a
+  restart removes that file, and the run then starts. A run
+  whose commits failed while its steps went on is missing too, so if serve then
+  dies its steps are done again rather than lost.
+- **One set of held ids per process** (`PendingRunEntries`), shared by the
+  webhook service, every scheduler a reload builds, and the replay. A held entry
+  is queued, in flight or being withdrawn, and no replay starts it. Passes of the
+  replay can overlap, so each claims an entry in the process (`judge`) from its
+  first check until it is queued. About once a
+  minute the sweep also judges this process's own entries that nothing holds.
+- **Where a missing record proves nothing,** on a datastore an extension syncs,
+  an entry is still deleted before its run: replaying one there could do its work
+  twice.
+
+**Mixed versions can run work twice.** An older serve does not look for the run
+before it replays an entry. If a newer serve dies between saving a run and
+deleting its entry, and an older one takes over, the older one finds the id
+taken and starts the work again under a new id, beside the run recovery
+continues. The window is one deletion. The other way round, an entry an older
+serve left is run once by the newer one. But an older serve deletes an entry
+before its run is saved, so until every serve is updated, one still on the old
+version can lose work as before. Update every serve that shares a datastore.
 
 **Rolling a team.** On a v3 team the writer lease is still released only at
 the end of the leader's teardown, after the drain: parking runs, saving
@@ -2166,6 +2738,27 @@ webhook deliveries while it drains instead of queuing them, and its
 refusals carry no code a newer follower holds on, so senders see 503s
 during that roll as before; later rolls get the full handover.
 
+**Load balancer health checks on a team.** `/ready` keeps some node in
+rotation while the lead changes hands, so a load balancer that fails closed
+when every target is unhealthy (HAProxy, nginx, Kubernetes readiness) and one
+that fails open (a passthrough network load balancer) behave the same. When
+the leader freezes (SIGSTOP, a hung VM), it stops answering and leaves
+rotation after the check's interval times its failure threshold. Its
+followers stay 200 until its lease lapses, at most 25 s after its last
+renewal (the 15 s TTL plus the 10 s skew allowance): writes they forward to
+it fail in that window, and clients retry them. From the lapse plus 1 s, the
+point at which a follower tries the lease, a follower with no frame for 12 s
+answers `feed_silent`, while the follower taking the lease stays 200 through
+the take and its promotion and then leads. The others turn 200 again once
+their next leadership check (within 10 s) follows the new leader. A leader
+that resumes after a stall of at least its TTL answers `lead_unconfirmed`
+from its first check after resuming, until a renewal confirms the lease or it
+finds the lease lost (`lead_lost`) and restarts as a follower; a shorter
+stall cannot have lost the lease. Poll `/ready` every 2 s with a timeout of
+at most 2 s, unhealthy after 2 failures and healthy after 1 or 2 successes:
+a frozen leader leaves rotation in about 4 s, and a resumed ex-leader is
+never readmitted.
+
 `swamp … --server` retries a refused connection, a 502, 503 or 504 at the
 upgrade, and a `draining` or `not_ready` refusal for up to 30 s before it has
 a run id; once it has one it reattaches for up to 120 s. A single instance
@@ -2183,6 +2776,20 @@ gone. After a crash, the reconciliation loop handles the dead instance once
 
 ## Lifecycle and operations
 
+- **Which build is running.** The dashboard asks `server.version` once per
+  connection. The System page shows the version, the git SHA and the start time
+  (now less the health snapshot's `uptimeMs`, rounded down to the minute); the
+  sidebar footer shows the version, with the rest on hover. A serve that refuses
+  the request (an operator listed it in `restrictedCommands`) shows no version
+  or SHA. The version comes from the socket and the start time from the health
+  stream, so behind a load balancer that does not pin both to one member they
+  can describe different members during a rolling upgrade.
+- **Which workspace it is.** At start, serve looks its repo up in the
+  machine's workspace registry, the one `swamp start` writes. When the repo is
+  registered, `server.version` returns that name as `workspaceName`, and a page
+  whose address names no workspace uses it in the switcher. It is read once,
+  so a repo registered later is named on the next start. It is never in
+  `/auth/info`, which answers before sign-in.
 - **Process guards.** `installUnhandledRejectionGuard` swallows unhandled
   rejections and uncaught errors from extension code so the daemon stays up
   (`src/serve/unhandled_rejection_guard.ts`). The open-file limit is raised at
@@ -2226,12 +2833,20 @@ gone. After a crash, the reconciliation loop handles the dead instance once
 
   Each changed setting is reported as applied, needs restart (with the
   reason), or overridden by the startup flag or environment variable that
-  pins it; a setting only partly applied is listed under both. The class of
+  pins it; a setting only partly applied is listed under both. A reload
+  compares the file against the configuration the process is running, not
+  the file the last reload read: only what commit applied takes the file's
+  value, so a setting that needs a restart or is overridden is reported on
+  every reload until serve restarts or the file changes back. A follow-up that
+  fails puts its settings back and the next reload retries them; one that
+  lands partly leaves its value in force, so it is reported once. The audit block keeps its own running copy the same way
+  (`runningAuditConfig`). The class of
   every setting is in `SETTING_CATALOGUE`. Applied: the dashboard and internal
   API, run, webhook-run and signal-wait limits, queue, idle, drain and
   listener-grace timeouts, auto-resume, triggers, webhooks and the routes
-  directory, `trust-proxy`, `trusted-hosts`, `dispatch-env-allow`,
-  `verify-on-enroll`, scheduling and `max-concurrent-scheduled-runs`
+  directory, `trust-proxy`, `trusted-proxy-hops`, `trusted-hosts`,
+  `dispatch-env-allow`, `verify-on-enroll`, scheduling and
+  `max-concurrent-scheduled-runs`
   (`ScheduledExecutionLifecycle` in
   `src/serve/scheduled_execution_lifecycle.ts`: turning scheduling off
   drains the scheduler, keeping queued runs pending for replay while runs in
@@ -2261,7 +2876,9 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   new source the reconcile held back (an unresolvable username, an empty read)
   is reported as partly applied. Removing an admin revokes their
   `grant-config-*` grant through `materializeAdmins` and reloads the policy
-  before the report says applied; it also re-plans a closed allowed-users
+  before the report says applied; on a team, each such build is published to
+  the followers as a policy release (see the PolicySnapshot lifecycle in the
+  access-control design); it also re-plans a closed allowed-users
   list, which admits only the admins. Adding an admin needs a restart; a swap
   applies the removal and reports the addition, and may leave no admin in
   force until the restart. A node that does not lead grant writes reports the
@@ -2281,7 +2898,8 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   Bundle import URLs are content-addressed (`?fp=…&h=<sha256 of bundle>`,
   `bundleImportUrl` in `src/domain/extensions/extension_loader.ts`): an
   unchanged bundle reuses its cached module, a changed one loads as a new
-  module, and in-flight runs keep the old one. It also re-reads `triggers.*`
+  module, and in-flight runs keep the old one, which is freed when they end. It
+  also re-reads `triggers.*`
   overrides and `webhooks` from the config file serve was started with (the
   resolved `--config` path, carried as `ConnectionContext.serveConfigPath`, or
   `.swamp/serve.yaml`). Webhook route changes (added, removed or modified
@@ -2290,7 +2908,7 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   with no routes, so a reload can add the first one. Routes from `--webhook`
   flags are process arguments and never reload; when the config file also
   lists `webhooks`, the reload response carries a `warnings` entry saying the
-  list was ignored (`src/serve/webhook_reload.ts`). Route files reload as well, in either mode. The admin health snapshot and the dashboard show each route's `source` (`config`, `flag` or `file`, with the route file's name in `file`), and log and reload text name a file route `file:<name>`. Once serve is listening, the config poller's
+  list was ignored (`src/serve/webhook_reload.ts`). Route files reload as well, in either mode. The admin health snapshot and the dashboard show each route's `source` (`config`, `flag` or `file`, with the route file's name in `file`), and log and reload text name a file route `file:<name>`. Event sources are reconciled last, so they find the reloaded types, trust list and settings; the response counts those in force as `eventSources` ([event sources](../enablers/event-sources.md#running-stopping-and-reloading)). Once serve is listening, the config poller's
   extension reload uses the same options, so it re-reads triggers, webhooks and
   settings too.
 
@@ -2326,7 +2944,7 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   Config](../enablers/datastores.md#managed-config-deployment-architecture) for
   the full deployment guide.
 - **Graceful shutdown.** SIGINT/SIGTERM, and end of file on stdin under
-  `--exit-on-stdin-close`, run the sequence above, closing the
+  `--exit-on-stdin-close`, stop the event sources, then run the sequence above, closing the
   listener once runs drain and the listener grace has passed, then stop the
   heartbeat, worker gateway, pollers and telemetry and remove the PID file. In `--json` mode each phase is emitted as a
   `{ status: "stopping" | "aborting" | "interrupted" | "stopped" }` line, and a
@@ -2367,15 +2985,136 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   serve's argument checks on them (`validateServeDaemonArgs`,
   `resolveServeStartupSettings`). Arguments serve would reject at startup are
   refused with the same error instead of producing a unit that restarts every
-  10s. Checks that need I/O or runtime state (grants files, certificate
-  contents, webhook secrets, datastore-dependent limits) still run only when
-  the daemon starts. Linux without `systemctl` is refused with a
+  10s. In oauth mode, enable also refuses `--oauth-client-secret-file` when
+  neither the flag nor `serve.yaml` names a client id, without reading the
+  file, which may not be mounted yet. The unit never receives
+  `SWAMP_OAUTH_CLIENT_ID`, `SWAMP_OAUTH_CLIENT_SECRET_FILE` or
+  `SWAMP_OAUTH_CLIENT_SECRET` from the enabling shell, so enable warns, in both
+  output modes, for each one set there without its flag
+  (`daemonOAuthEnvWarnings`). Checks that need I/O or runtime state (grants
+  files, certificate contents, webhook secrets, datastore-dependent limits)
+  still run only when the daemon starts. Linux without `systemctl` is refused with a
   pointer to file a feature request. Worker daemons have parallel schedulers.
+  A serve host has its own unit beside serve's, installed by `swamp serve host
+  daemon`: see
+  [serve workspaces §Running it as a service](../surfaces/serve-workspaces.md#running-it-as-a-service).
+
+  **Stopping under launchd:** launchd allows at most 60 s between SIGTERM and
+  SIGKILL whatever `ExitTimeOut` asks for (and kills at once on 0), so both
+  plists say 60. Serve's stages after the drain take up to 25 s of it, so on
+  macOS enable warns about a `--shutdown-drain-timeout` over 35 s, from the flag
+  or `serve.yaml`; one raised later by a reload is not warned about. `bootout`
+  returns while the old job is still stopping and `bootstrap` fails until it has
+  gone, so enable boots a loaded job out (with or without a plist on disk) and
+  waits up to 70 s for it to leave launchd (`stopLoadedJob` in
+  `src/infrastructure/daemon/launchd_job.ts`) before it writes the plist. A wait
+  that runs out fails enable and keeps the old plist. `disable` does not wait.
 
   **User vs system scope:** system services (`multi-user.target`) start at
   boot. User services (`default.target`, launchd agents) run only while the
   user is logged in. To start a user service at boot, enable systemd lingering
   (`loginctl enable-linger $USER`) or install system-wide.
+
+  **Windows:** serve, serve host and worker daemons are a per-user sign-in
+  task or a system-wide service, chosen like the other platforms by who owns
+  the binary: SYSTEM, Administrators or TrustedInstaller means the service
+  (install.ps1 run elevated), the current user means the task, and anyone
+  else is refused; `--user` always means the task. One kind of a daemon is
+  installed at a time: enable refuses while the other kind is, and status
+  names it. The system-wide service is described after the task.
+
+  The per-user enable registers a scheduled task with no trigger, `swamp-<daemon>-<user SID>`
+  (`InteractiveToken`, `LeastPrivilege`, `ExecutionTimeLimit PT0S`), and a
+  `swamp-<daemon>` value in the user's `HKCU\…\Run` key that starts it through
+  a headless `conhost.exe` at sign-in, then starts it; a step Windows refuses
+  undoes the ones before it, so nothing is left reading as enabled. It refuses
+  a binary or spec path containing `%`, which Task Scheduler would expand as
+  an environment variable. Windows refuses a logon trigger to a user without
+  admin rights, and the Run key needs none. The task runs `conhost.exe
+  --headless swamp daemon-supervisor <spec>`, a hidden command
+  (`src/cli/commands/daemon_supervisor.ts`,
+  `src/infrastructure/daemon/windows_daemon_supervisor.ts`). A task action has
+  no environment and cmd.exe quoting is unsafe, so the spec JSON carries the
+  binary, arguments, environment (`SWAMP_HOME`, `SWAMP_CONFIG_DIR`), working
+  directory and restart policy. It, the pid record and the log live in
+  `%LOCALAPPDATA%\swamp\daemons\<daemon>\`, never under `SWAMP_HOME`: Deno
+  ignores file modes on Windows and the profile is private to the user, while
+  the forwarded arguments can carry secrets. The supervisor records itself in
+  the pid record before it starts anything, appends the child's output to
+  `<daemon>.log` (rolled to `<daemon>.log.1` whenever it passes 10 MiB; its
+  own lines name only the subcommand, since the arguments can carry secrets,
+  and a spec it cannot read is logged there too), puts the child in a
+  kill-on-close Job Object so it cannot outlive the supervisor, and restarts
+  it 10 s after a failure (serve and serve host always, a worker only on a
+  non-zero exit). A binary or working directory it cannot start is logged and
+  retried on the same delay. Once the child exits the supervisor closes its
+  job before it waits, at most 5 s, for the child's output, since a descendant
+  such as Litestream holds the pipes open. Stop and restart requests are files
+  in that directory (`stop-requested`, `restart-requested`), polled each
+  second, because the session-local stop event cannot be reached from another
+  session such as an SSH shell; a stop drains the child through its stop
+  event, asked again for up to 10 s while it starts before it is killed, and
+  ended if it is still stopping once the spec's stop timeout has passed since
+  the first ask, and exits 0 so the task's restart-on-failure never relaunches
+  it. The supervisor also drains and exits when its conhost goes, since
+  `schtasks /End` ends only the conhost. It stops too when its spec is removed
+  or rewritten, so an enable or disable that ran before it recorded itself
+  cannot leave it running, and it removes the pid record only while the record
+  is still its own. `disable` writes the stop request, waits the stop timeout
+  plus 10 s (serve's is 60 s, the same cap as launchd, so enable warns, as on
+  macOS, about a `--shutdown-drain-timeout` over 35 s), then ends the task and
+  kills the supervisor, whose job takes the child with it. A restart (the
+  update's restart-daemons) stops only the child, which the supervisor starts
+  again at once from the binary now on disk; the supervisor itself moves to a
+  new binary only at the next sign-in. Status matches recorded process start
+  times (`windows_process_probe.ts`), so a reused pid is not taken for the
+  daemon. Sign-out and shutdown end the session's processes without a drain;
+  serve's crash recovery covers the runs they cut off. SIGHUP reload does not
+  exist on Windows: use `swamp serve reload --server`.
+
+  The system-wide enable, from an elevated shell, registers the service
+  `swamp-<daemon>` with the Service Control Manager
+  (`src/infrastructure/daemon/windows_scm.ts`, through FFI to advapi32):
+  LocalSystem, automatic delayed start, so it runs at boot with no one signed
+  in, a couple of minutes after the automatic services; restart 10 s after a
+  failure three times, reset after a day; and a preshutdown timeout of the
+  stop timeout plus 10 s, so shutdown drains it. Its security descriptor gives
+  control to SYSTEM and Administrators and only query to signed-in users. The
+  image path runs `swamp daemon-supervisor --service <daemon> <spec>`: the same
+  supervisor, which hands the SCM its control handler, reports RUNNING once it
+  has recorded itself, maps STOP and PRESHUTDOWN to its stop and user control
+  128 to a child restart, and reports STOP_PENDING with a checkpoint each
+  second while it drains. It writes nothing to stdio. Run outside the SCM it
+  refuses. Because the service runs the binary as LocalSystem, enable refuses
+  a binary that anyone but SYSTEM, Administrators or TrustedInstaller owns or
+  could replace, checked on the binary and every folder above it from their
+  security descriptors (`windows_binary_trust.ts`). The binary's path is
+  resolved first and the service names the real path, since a link on the way
+  could be retargeted by whoever owns it. Serve's enable warns
+  when anyone signed in can write to the repository, whose behaviors,
+  extensions and workflows the service runs as SYSTEM. The host's enable keeps
+  its root-only rule, read from security descriptors rather than mode bits
+  (`windows_admin_only_paths.ts`): the binary, data and config dirs, state
+  dir, root and every registered workspace, and the folders above them, may be
+  changed only by SYSTEM, Administrators, TrustedInstaller and the enabling
+  admin, whose own dirs the service keeps. A folder not made yet is judged by
+  what it would inherit from the nearest one above, and a link by its own
+  descriptor, read without following it, as well as by its target. It checks elevation and whether the
+  other kind is installed first, before it stops anything. The spec, pid record,
+  log and request files live in `%ProgramData%\swamp\daemons\<daemon>\`,
+  and a system worker's cache in `%ProgramData%\swamp\worker-cache`. Each
+  level is refused if it is a link or another account owns it, created with a
+  protected descriptor so nothing can be added before it is locked, then locked
+  to SYSTEM and Administrators with `icacls` and read back
+  (`windows_service_files.ts`); enable recreates the daemon folder so nothing
+  planted there survives, and keeps the worker cache, refusing one that holds a
+  file another account owns. A `--cache-dir` the
+  admin chooses instead is refused unless only SYSTEM, Administrators and the
+  admin can change it and the folders above it. Disable sends STOP, waits
+  the stop timeout plus 10 s, ends the supervisor if it is still there, and
+  deletes the service. A restart sends control 128, and the supervisor itself
+  moves to a new binary at the next service start. An update by a per-user
+  install also restarts the services, only when it runs elevated.
 - **Dashboard.** The same bundle also runs with no serve, on local repos: see
   [local dashboard](../surfaces/local-dashboard.md). Serve never sends its
   `local` flag, so everything below is unchanged by it.
@@ -2405,7 +3144,25 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   Sessions are control-plane records shared by every serve replica in a
   namespace, so a load balancer may route a tab's requests to different
   instances. A record contains the origin plus the server-token name and mint
-  timestamp, never its bearer secret; it expires after eight hours, is deleted
+  timestamp, never its bearer secret, and is never rewritten: its `expiresAt`
+  is 30 days after creation. Within that, a session ends once it goes unused
+  for its idle window (`--dashboard-idle-timeout`, 24 hours by default, fixed
+  on the record at creation so every replica agrees). Each request that
+  resolves the session from its own origin slides the window forward, writing
+  at most once an hour (or a tenth of the window, if shorter) to a separate
+  `dashboard-sessions/seen/<id>` key, never to the record, so a slide racing a
+  logout cannot bring the session back; a failed slide write is logged and the
+  request still proceeds. An open dashboard socket slides the window on a timer
+  (every 15 minutes, or a tenth of the window), so an idle window shorter than
+  the socket's eight-hour lifetime never signs out a dashboard in use. A
+  session's capacity slot is stamped with its absolute end; a session that went
+  unused frees its slot when it is next read, and a new session may take the
+  slot of one whose record shows it ended, never of one whose record is not
+  written yet. The cookie carries a `Max-Age` up to the
+  30-day end, so a browser restart keeps the sign-in. Revoking a user on
+  swamp-club ends the session at the next group refresh (4 hours by default),
+  when the server token is revoked. During a rolling upgrade, a replica that
+  predates idle windows enforces only the 30-day end. A session is deleted
   on logout or a permanently failed token check, and the control plane admits
   at most 10,000 active records through fixed shared slots. A token may retain
   at most 100 sessions; creating another evicts its oldest session rather than
@@ -2475,6 +3232,14 @@ gone. After a crash, the reconciliation loop handles the dead instance once
     recorded. The page shows "no longer available" rather than a later run's
     content.
 
+  A data or report link may name the behavior's type in a section after the
+  behavior, `/dashboard/behaviors/<behavior>/type/<type>/data/...` or
+  `.../type/<type>/reports/...`, and its page sends that type on every read.
+  Links built from a search row, a behavior's page or its diagram take that
+  row's own type, since rows found by name can belong to behaviors of several
+  types; links from a run's artifacts record no type. An untyped link to a
+  name several types share shows the refusal naming them.
+
   Each path segment is percent-encoded with `@` left readable, so `/` in
   scoped names is `%2F` (`/reports/@swamp%2Fworkflow-summary`). Names
   containing `..` cannot be deep-linked because the static handler rejects
@@ -2497,7 +3262,7 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   `design/enablers/access-control.md`),
   checked once per request in a `swamp.serve.definition_index.validate` span.
   Its `definition_index.*` attributes count the definitions indexed, the
-  directories checked and listed again, and the files read. A `cancel` stops
+  directories checked, listed again and deferred, and the files read. A `cancel` stops
   the read before its next resource, definition directory or owner file, and
   stops waiting on a listing another request shares at once; it gets its
   `cancelled` reply as soon as the one read already in progress ends
@@ -2542,11 +3307,18 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   it, are not redacted; they name the nested run, and its
   `approval_requested` event names its workflow.
 - **Club heartbeat.** In OAuth mode serve registers with swamp-club at startup
-  and sends a heartbeat hourly (`src/serve/club_heartbeat_service.ts`,
-  `src/serve/oauth_client.ts`). This needs a resolved OAuth client id, a
-  non-empty `--allowed-collectives` and a collective API key
-  (`--club-api-key-file`, `SWAMP_API_KEY_FILE` or `SWAMP_API_KEY`); otherwise
-  registration is silently skipped.
+  and sends a heartbeat every 20 minutes, inside the hour swamp-club shows an
+  instance as active (`src/serve/club_heartbeat_service.ts`,
+  `src/serve/club_registration.ts`, `src/serve/oauth_client.ts`). This needs a
+  resolved OAuth client id and a swamp-club API key (`--club-api-key-file`,
+  `SWAMP_API_KEY_FILE` or `SWAMP_API_KEY`). A collective key registers under
+  its own collective, read from `/api/whoami`, whatever
+  `--allowed-collectives` holds; a personal key registers under
+  `--allowed-collectives` and needs at least one. A serve that does not
+  register logs the reason at startup. A registration that fails while
+  swamp-club holds none for the process, as at boot, is retried by the next
+  heartbeat, which swamp-club answers 404. A reload whose re-registration fails
+  keeps the earlier registration until a restart or the next reload.
 
 ## Known limits
 
@@ -2559,11 +3331,13 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   reconciliation claims are skipped. Two instances on such a store can fire a
   schedule twice (`src/cli/commands/serve.ts`,
   `src/serve/boot_reconciliation.ts`).
-- The config poller reloads extension type registries when the config-tier
-  lockfile changes, but only from the instance's own pulled root: sources stay
-  in each repo (swamp-club#2612). Extension types a peer added need
-  `extension install` on each instance, then `swamp serve reload` or a restart
-  (`src/cli/commands/serve.ts`, `ConfigPoller` wiring). After a successful
+- Extension sources stay in each repo (swamp-club#2612), so each instance
+  fetches a peer's new or changed extension from the registry when the
+  config-tier lockfile changes, before it reloads
+  (`src/serve/managed_config_extension_reloader.ts`). The fetch is retried at
+  most three times per lockfile version, so a registry outage longer than three
+  poll intervals leaves that instance on what it has, older versions included,
+  until the next lockfile change or a restart. After a successful
   `--server` operation, state-modifying extension commands (`pull`, `install`,
   `rm`, `update`) warn that `swamp serve reload` is needed
   (`src/cli/remote_run.ts`, `warnServerReloadNeeded`). The client cannot tell

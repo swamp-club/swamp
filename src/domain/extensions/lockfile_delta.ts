@@ -98,3 +98,26 @@ export function mergeLockfileDeltas<E>(
   for (const name of newer.removals) removals.add(name);
   return { upserts, removals: [...removals].sort() };
 }
+
+/**
+ * leaves out the upserts whose entry was pulled again since: replaying one would
+ * put an old pin back. An unreadable timestamp keeps the upsert
+ */
+export function withoutSupersededUpserts<E extends { pulledAt: string }>(
+  entries: Readonly<Record<string, E>>,
+  delta: LockfileDelta<E>,
+): { delta: LockfileDelta<E>; superseded: string[] } {
+  const upserts: Record<string, E> = {};
+  const superseded: string[] = [];
+  for (const [name, entry] of Object.entries(delta.upserts)) {
+    if (
+      Object.hasOwn(entries, name) &&
+      Date.parse(entries[name].pulledAt) > Date.parse(entry.pulledAt)
+    ) {
+      superseded.push(name);
+    } else {
+      upserts[name] = entry;
+    }
+  }
+  return { delta: { upserts, removals: delta.removals }, superseded };
+}

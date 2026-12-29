@@ -26,7 +26,11 @@ import { join, resolve } from "@std/path";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import { registerManagedConfig } from "../../infrastructure/persistence/paths.ts";
 import type { RepoMarkerData } from "../../infrastructure/persistence/repo_marker_repository.ts";
-import { rescanSkippedFor, runRepull } from "./doctor_extensions.ts";
+import {
+  chooseRepullTarget,
+  rescanSkippedFor,
+  runRepull,
+} from "./doctor_extensions.ts";
 import { ManagedLockfileUnpublishedError } from "../../libswamp/extensions/managed_lockfile_transaction.ts";
 
 import "../../domain/models/models.ts";
@@ -129,4 +133,39 @@ Deno.test("runRepull: any other pull failure is logged and not a repair", async 
     silentLogger,
   );
   assertEquals(outcome, { repaired: false });
+});
+
+const pin = (version: string) => ({
+  version,
+  pulledAt: "2026-01-01T00:00:00.000Z",
+  files: [],
+});
+
+Deno.test("chooseRepullTarget: a team-pinned name re-pulls at the team pin", () => {
+  assertEquals(
+    chooseRepullTarget("@acme/a", pin("1"), "/repo/local.json", {
+      "@acme/a": pin("2"),
+    }),
+    { kind: "team", version: "1" },
+  );
+});
+
+Deno.test("chooseRepullTarget: an auto-resolved name is repaired in this checkout's own lockfile at its own pin", () => {
+  assertEquals(
+    chooseRepullTarget("@acme/a", null, "/repo/local.json", {
+      "@acme/a": pin("2"),
+    }),
+    { kind: "local", entry: pin("2"), lockfilePath: "/repo/local.json" },
+  );
+});
+
+Deno.test("chooseRepullTarget: without a separate local lockfile an unknown name resolves latest as before", () => {
+  assertEquals(
+    chooseRepullTarget("@acme/a", null, undefined, {}),
+    { kind: "team", version: null },
+  );
+  assertEquals(
+    chooseRepullTarget("@acme/a", null, "/repo/local.json", {}),
+    { kind: "team", version: null },
+  );
 });

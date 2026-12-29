@@ -134,6 +134,11 @@ const PINNED: readonly { site: string; row: string }[] = [
   },
   {
     "site":
+      "src/domain/expressions/expression_evaluation_service.ts: vaultlessRefusingEvaluate -> evaluator.evaluateAsync",
+    "row": "pass",
+  },
+  {
+    "site":
       "src/domain/expressions/expression_evaluation_service.ts: ExpressionEvaluationService.resolveAllExpressionsInData -> this.resolveRuntimeExpressionsInData",
     "row": "runtime",
   },
@@ -146,11 +151,6 @@ const PINNED: readonly { site: string; row: string }[] = [
     "site":
       "src/domain/expressions/expression_evaluation_service.ts: ExpressionEvaluationService.resolveRuntimeExpressionsInData -> loaded.resolveDeep",
     "row": "runtime",
-  },
-  {
-    "site":
-      "src/domain/models/method_execution_service.ts: DefaultMethodExecutionService.#legacyDelivery -> secretBag.resolveDeep (x4)",
-    "row": "delivery",
   },
   {
     "site":
@@ -210,6 +210,11 @@ const PINNED: readonly { site: string; row: string }[] = [
   {
     "site":
       "src/domain/workflows/for_each_expansion_service.ts: ForEachExpansionService.expand -> this.celEvaluator.evaluateAsync",
+    "row": "pass",
+  },
+  {
+    "site":
+      "src/serve/lifecycle_trigger_target_resolver.ts: lifecycleTriggerTargetResolver -> pass.evaluateAsync",
     "row": "pass",
   },
   {

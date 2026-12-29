@@ -68,7 +68,7 @@ Deno.test("parseResourceSelector: rejects invalid kind", () => {
   assertThrows(
     () => parseResourceSelector("secret:my-secret"),
     Error,
-    'expected "workflow", "behavior", "data", "access", "vault", or "workspace"',
+    'expected "workflow", "behavior", "data", "access", "vault", "workspace", or "workspace-log"',
   );
 });
 
@@ -79,11 +79,11 @@ Deno.test("parseResourceSelector: an invalid kind names the behavior kind in bot
   );
   assertEquals(
     error.message,
-    'Invalid resource kind "secret": expected "workflow", "behavior", "data", "access", "vault", or "workspace"',
+    'Invalid resource kind "secret": expected "workflow", "behavior", "data", "access", "vault", "workspace", or "workspace-log"',
   );
   assertEquals(
     messageFor(error, "model"),
-    'Invalid resource kind "secret": expected "workflow", "model", "data", "access", "vault", or "workspace"',
+    'Invalid resource kind "secret": expected "workflow", "model", "data", "access", "vault", "workspace", or "workspace-log"',
   );
 });
 
@@ -117,6 +117,22 @@ Deno.test("parseResourceSelector: refuses a workspace pattern no workspace could
   ) {
     assertThrows(
       () => parseResourceSelector(`workspace:${pattern}`),
+      Error,
+      "a workspace pattern is a workspace name",
+    );
+  }
+});
+
+Deno.test("parseResourceSelector: a workspace-log pattern is a workspace name, a prefix of one, or *, as a workspace pattern is", () => {
+  for (const pattern of ["edge-dns", "edge-*", "*"]) {
+    assertEquals(parseResourceSelector(`workspace-log:${pattern}`), {
+      kind: "workspace-log",
+      pattern,
+    });
+  }
+  for (const pattern of ["Edge", "-edge", "a/b*"]) {
+    assertThrows(
+      () => parseResourceSelector(`workspace-log:${pattern}`),
       Error,
       "a workspace pattern is a workspace name",
     );

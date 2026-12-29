@@ -34,6 +34,7 @@ import type { ServerToken } from "../domain/models/access/server_token_model.ts"
 import type { AuditEmitter } from "../domain/serve_audit/audit_emitter.ts";
 import type { AuditEvent } from "../domain/serve_audit/audit_event.ts";
 import {
+  RunVaultAccess,
   type RunVaultMethod,
   runWithVaultAccess,
   VaultAccessDeniedError,
@@ -48,8 +49,12 @@ import {
   ServeRunVaultPolicy,
   serviceRunVaultScope,
 } from "./run_vault_access_policy.ts";
+import { captureRunPrincipal } from "./run_vault_access_policy.ts";
 import type { TokenAdmissionChecker } from "./token_admission.ts";
-import type { ConnectionContext } from "./handlers/shared.ts";
+import {
+  type ConnectionContext,
+  setConnectionAgent,
+} from "./handlers/shared.ts";
 
 function grant(overrides: Partial<Grant> = {}): Grant {
   return {
@@ -91,6 +96,7 @@ function user(id = "bot", groups: string[] = []): AccessPrincipal {
     groups,
     client: undefined,
     delegation: undefined,
+    agent: undefined,
   };
 }
 
@@ -412,6 +418,50 @@ Deno.test("decideRunVaultAccess: a key-conditioned deny through a collective is 
   );
 });
 
+Deno.test("decideRunVaultAccess: a key-conditioned deny through a remembered collective is undetermined only without the key", () => {
+  const svc = new GrantBasedAccessDecisionService(
+    new PolicySnapshot(
+      [
+        grant({
+          actions: ["read", "write"],
+          resource: { kind: "vault", pattern: "*" },
+        }),
+        grant({
+          subject: { kind: "collective", name: "acme" },
+          effect: "deny",
+          actions: ["write"],
+          resource: { kind: "vault", pattern: "out*" },
+          condition: 'key == ""',
+        }),
+      ],
+      [],
+      createConditionEvaluator(),
+    ),
+    {
+      rememberedMemberships: (p) =>
+        p.principal.id === "member"
+          ? { collectives: ["acme"], groups: [] }
+          : undefined,
+    },
+  );
+  const member = user("member");
+  assertEquals(
+    decideRunVaultAccess(svc, member, "outputs", "write", "put").rule,
+    "vault-deny",
+  );
+  assertEquals(
+    decideRunVaultAccess(svc, member, "outputs", "write", "put", undefined, {
+      keyUnknown: true,
+    }).undetermined,
+    true,
+  );
+  assertEquals(
+    decideRunVaultAccess(svc, user("other"), "outputs", "write", "put")
+      .allowed,
+    true,
+  );
+});
+
 Deno.test("decideRunVaultAccess: with keyUnknown a deny that holds for every key still refuses", () => {
   const deny = grant({
     effect: "deny",
@@ -595,6 +645,41 @@ Deno.test("ServeRunVaultPolicy: a revoked token fails closed once vault grants e
       .decide("erp", "read", "get")).allowed,
     false,
   );
+});
+
+Deno.test("ServeRunVaultPolicy: an approval reads a secret whatever the runner's grants, but no reserved vault, and none once their token is revoked", async () => {
+  const limited = [grant({ resource: { kind: "vault", pattern: "erp" } })];
+  const read = (
+    grants: Grant[],
+    state: ServerToken["state"],
+    vault = "agents",
+  ) =>
+    RunVaultAccess.create({
+      policy: new ServeRunVaultPolicy({
+        authMode: "token",
+        policySnapshotLoader: { decisionService: service(grants) },
+        readTokenRecord: () => Promise.resolve(tokenRecord({ state })),
+      }, {
+        source: "token",
+        principal: { kind: "user", id: "bot" },
+        tokenBinding: binding,
+        idpGroups: [],
+        collectives: [],
+      }),
+    }).forDefinition("helper").check(vault, "read", "get", "key");
+  await read(limited, "active");
+  const reserved = await assertRejects(
+    () => read(limited, "active", "_token-secrets"),
+    VaultAccessDeniedError,
+  );
+  assertStringIncludes(reserved.message, "is a reserved vault");
+  for (const grants of [limited, []]) {
+    const error = await assertRejects(
+      () => read(grants, "revoked"),
+      VaultAccessDeniedError,
+    );
+    assertStringIncludes(error.message, "its server token is no longer valid");
+  }
 });
 
 Deno.test("ServeRunVaultPolicy: decides against the current snapshot on every operation", async () => {
@@ -1342,4 +1427,43 @@ Deno.test("runVaultScopeContext: a delegation whose person is not admitted has n
   assertEquals(scope.delegationPrincipal?.("d-1"), "user:bot");
   admitted = false;
   assertEquals(scope.delegationPrincipal?.("d-1"), undefined);
+});
+
+Deno.test("ServeRunVaultPolicy: a minted token's run is judged with the memberships it borrows, so a collective deny refuses it", async () => {
+  const policy = new ServeRunVaultPolicy({
+    authMode: "oauth",
+    policySnapshotLoader: {
+      decisionService: service([
+        grant({ subject: { kind: "user", name: "bot" } }),
+        grant({
+          id: "deny-acme",
+          effect: "deny",
+          subject: { kind: "collective", name: "acme" },
+        }),
+      ]),
+    },
+    readTokenRecord: () => Promise.resolve(tokenRecord()),
+    tokenMemberships: () =>
+      Promise.resolve({ collectives: ["acme"], groups: [] }),
+  }, {
+    source: "token",
+    principal: { kind: "user", id: "bot" },
+    tokenBinding: binding,
+    idpGroups: [],
+    collectives: [],
+  });
+  const decision = await policy.decide("roomcontrol", "read", "get");
+  assertEquals(decision.allowed, false);
+});
+
+Deno.test("captureRunPrincipal: a run from an agent's connection has no principal to act as, so its scope refuses", () => {
+  const socket = {} as WebSocket;
+  const alice = { kind: "user" as const, id: "alice" };
+  assertEquals(captureRunPrincipal(socket, alice)?.source, "session");
+  setConnectionAgent(socket, "helper");
+  assertEquals(captureRunPrincipal(socket, alice), {
+    source: "missing",
+    label: "the agent helper",
+  });
+  assertEquals(captureRunPrincipal(socket, null)?.source, "missing");
 });

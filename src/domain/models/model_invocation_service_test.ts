@@ -22,9 +22,11 @@ import {
   assertNotEquals,
   assertStringIncludes,
 } from "@std/assert";
+import { join } from "@std/path";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import "../../domain/models/models.ts";
 import type {
+  DataHandle,
   InvocationTracking,
   MethodContext,
   ModelDefinition,
@@ -36,11 +38,18 @@ import type {
   MethodExecutionService,
 } from "./method_execution_service.ts";
 import type { CommonMethodContextDeps } from "./method_context.ts";
+import type { ActiveRun } from "./active_run.ts";
+import type { RunTrackerRepository } from "./run_tracker_repository.ts";
 import {
   ModelInvocationService,
   type ModelInvocationServiceDeps,
+  type NestedRunLock,
 } from "./model_invocation_service.ts";
+import { LockHolderMarker } from "../datastore/lock_holder_marker.ts";
+import type { WrittenVersion } from "../datastore/datastore_sync_service.ts";
 import { ModelType } from "./model_type.ts";
+import { setAutoResolver } from "../extensions/auto_resolver_context.ts";
+import { WORKER_RUN_TARGETS } from "./worker_run_targets.ts";
 import { Definition } from "../definitions/definition.ts";
 import { VaultSecretBag } from "../vaults/vault_secret_bag.ts";
 import { SecretBagRegistry } from "../vaults/secret_bag_registry.ts";
@@ -56,7 +65,6 @@ import { literalOccurrence } from "../expressions/cel_grammar.ts";
 import { ProvenanceMap } from "../expressions/provenance_map.ts";
 import { DefaultMethodExecutionService } from "./method_execution_service.ts";
 import { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
-import { join } from "@std/path";
 import { z } from "zod";
 import { messageFor } from "../behavior_wording.ts";
 
@@ -391,6 +399,44 @@ Deno.test("ModelInvocationService: sets _invocationProvenance on child context",
   );
 });
 
+Deno.test("ModelInvocationService: calledBy names the immediate caller, frozen, not the caller's own caller", async () => {
+  let capturedContext: MethodContext | undefined;
+  const targetDef = Definition.create({
+    name: "target-def",
+    type: "test/provenance-target",
+    globalArguments: {},
+  });
+  const svc = makeProvenanceSvc({
+    captureContext: (ctx) => {
+      capturedContext = ctx;
+    },
+    targetDefName: "target-def",
+    targetDef,
+  });
+
+  const result = await svc.invoke(
+    { definition: "target-def", method: "greet" },
+    makeStubContext({
+      modelType: ModelType.create("@Acme/Ledger.Findings"),
+      calledBy: {
+        kind: "behavior",
+        modelType: "@acme/outer",
+        modelName: "outer",
+        method: "go",
+      },
+    }),
+  );
+
+  assertEquals(result.ok, true);
+  assertEquals(capturedContext?.calledBy, {
+    kind: "behavior",
+    modelType: "@acme/ledger/findings",
+    modelName: "my-caller",
+    method: "invoke",
+  });
+  assertEquals(Object.isFrozen(capturedContext?.calledBy), true);
+});
+
 Deno.test("ModelInvocationService: parentOutputId is undefined when caller has no output", async () => {
   let capturedContext: MethodContext | undefined;
 
@@ -418,6 +464,95 @@ Deno.test("ModelInvocationService: parentOutputId is undefined when caller has n
   assertEquals(capturedContext?._invocationProvenance?.triggeredBy, "model");
   assertEquals(
     capturedContext?._invocationProvenance?.parentOutputId,
+    undefined,
+  );
+});
+
+Deno.test("ModelInvocationService: the child inherits the caller's run tags and workflow context, but not source", async () => {
+  let capturedContext: MethodContext | undefined;
+
+  const targetDef = Definition.create({
+    name: "target-def-3",
+    type: "test/provenance-target",
+    globalArguments: {},
+  });
+
+  const svc = makeProvenanceSvc({
+    captureContext: (ctx) => {
+      capturedContext = ctx;
+    },
+    targetDefName: "target-def-3",
+    targetDef,
+  });
+
+  const callerCtx = makeStubContext({
+    _currentOutputId: "parent-output-456",
+    runtimeTags: { env: "prod" },
+    tagOverrides: {
+      team: "infra",
+      source: "step-output",
+      workflow: "deploy",
+      workflowId: "wf-1",
+      workflowRunId: "run-1",
+      job: "main",
+      step: "audit",
+      initiatedBy: "user:alice",
+    },
+  });
+  const result = await svc.invoke(
+    { definition: "target-def-3", method: "greet" },
+    callerCtx,
+  );
+
+  assertEquals(result.ok, true);
+  assertEquals(capturedContext?.runtimeTags, { env: "prod" });
+  assertEquals(capturedContext?.tagOverrides, {
+    team: "infra",
+    workflow: "deploy",
+    workflowId: "wf-1",
+    workflowRunId: "run-1",
+    job: "main",
+    step: "audit",
+    initiatedBy: "user:alice",
+  });
+  assertEquals(capturedContext?._invocationProvenance, {
+    triggeredBy: "model",
+    parentOutputId: "parent-output-456",
+    callerExtension: undefined,
+    initiatedBy: "user:alice",
+    workflowId: "wf-1",
+    workflowRunId: "run-1",
+    stepName: "audit",
+  });
+});
+
+Deno.test("ModelInvocationService: a caller with no tag overrides gives the child none", async () => {
+  let capturedContext: MethodContext | undefined;
+
+  const targetDef = Definition.create({
+    name: "target-def-4",
+    type: "test/provenance-target",
+    globalArguments: {},
+  });
+
+  const svc = makeProvenanceSvc({
+    captureContext: (ctx) => {
+      capturedContext = ctx;
+    },
+    targetDefName: "target-def-4",
+    targetDef,
+  });
+
+  const result = await svc.invoke(
+    { definition: "target-def-4", method: "greet" },
+    makeStubContext(),
+  );
+
+  assertEquals(result.ok, true);
+  assertEquals(capturedContext?.tagOverrides, undefined);
+  assertEquals(capturedContext?._invocationProvenance?.initiatedBy, undefined);
+  assertEquals(
+    capturedContext?._invocationProvenance?.workflowRunId,
     undefined,
   );
 });
@@ -901,6 +1036,7 @@ async function withResolvingSvc(
     definitionRepo: YamlDefinitionRepository;
     redactor: SecretRedactor;
     save: (def: Definition) => Promise<void>;
+    repoDir: string;
   }) => Promise<void>,
 ): Promise<void> {
   const tempDir = await Deno.makeTempDir({ prefix: "swamp-invoke-resolve-" });
@@ -937,6 +1073,7 @@ async function withResolvingSvc(
       definitionRepo,
       redactor,
       save: (def) => definitionRepo.save(RESOLVE_TYPE, def),
+      repoDir: tempDir,
     });
   } finally {
     await Deno.remove(tempDir, { recursive: true }).catch(() => {});
@@ -1137,6 +1274,73 @@ Deno.test("ModelInvocationService: auto-creation stores another system's text wr
       );
       assertEquals(resolveCalls[0].globalArgs.url, url, label);
     }
+  });
+});
+
+async function fileExists(path: string): Promise<boolean> {
+  try {
+    await Deno.stat(path);
+    return true;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
+}
+
+Deno.test("ModelInvocationService: a behavior created by type is saved in auto-definitions, where other clones sharing the datastore find it, and not in models/", async () => {
+  await withResolvingSvc(async ({ svc, definitionRepo, repoDir }) => {
+    const name = `auto-${crypto.randomUUID()}`;
+    const result = await svc.invoke(
+      { modelType: RESOLVE_TYPE.normalized, name, method: "show" },
+      makeStubContext(),
+    );
+    assertEquals(result.ok, true, result.ok ? "" : errorOf(result));
+
+    const typeDir = RESOLVE_TYPE.toDirectoryPath();
+    assertEquals(
+      await fileExists(
+        join(repoDir, ".swamp", "auto-definitions", typeDir, `${name}.yaml`),
+      ),
+      true,
+    );
+    assertEquals(
+      await fileExists(join(repoDir, "models", typeDir, `${name}.yaml`)),
+      false,
+    );
+    const found = await definitionRepo.findByNameGlobal(name);
+    assertEquals(found?.definition.name, name);
+  });
+});
+
+Deno.test("ModelInvocationService: a behavior by type that already has a definition in models/ is reused there, and no copy is created", async () => {
+  await withResolvingSvc(async ({ svc, save, repoDir }) => {
+    const name = `authored-${crypto.randomUUID()}`;
+    const authored = Definition.create({
+      name,
+      type: RESOLVE_TYPE.normalized,
+      globalArguments: {},
+    });
+    await save(authored);
+    resolveCalls.length = 0;
+
+    const result = await svc.invoke(
+      { modelType: RESOLVE_TYPE.normalized, name, method: "show" },
+      makeStubContext(),
+    );
+    assertEquals(result.ok, true, result.ok ? "" : errorOf(result));
+    assertEquals(resolveCalls[0].selfName, name);
+
+    const typeDir = RESOLVE_TYPE.toDirectoryPath();
+    assertEquals(
+      await fileExists(join(repoDir, "models", typeDir, `${name}.yaml`)),
+      true,
+    );
+    assertEquals(
+      await fileExists(
+        join(repoDir, ".swamp", "auto-definitions", typeDir, `${name}.yaml`),
+      ),
+      false,
+    );
   });
 });
 
@@ -1624,37 +1828,6 @@ Deno.test("ModelInvocationService: a nested invocation hands its run's unread re
   );
 });
 
-async function withPulledRoot(
-  fn: (pulledRoot: string) => Promise<void>,
-): Promise<void> {
-  const repo = await Deno.makeTempDir({ prefix: "swamp_invocation_auth_" });
-  try {
-    await fn(join(repo, ".swamp", "pulled-extensions"));
-  } finally {
-    if (Deno.build.os === "windows") {
-      await Deno.remove(repo, { recursive: true }).catch(() => {});
-    } else {
-      await Deno.remove(repo, { recursive: true });
-    }
-  }
-}
-
-async function writeManifest(
-  pulledRoot: string,
-  name: string,
-  dependencies: string[],
-): Promise<void> {
-  const dir = join(pulledRoot, ...name.split("/"));
-  await Deno.mkdir(dir, { recursive: true });
-  const deps = dependencies.length === 0
-    ? ""
-    : `dependencies:\n${dependencies.map((d) => `  - "${d}"`).join("\n")}\n`;
-  await Deno.writeTextFile(
-    join(dir, "manifest.yaml"),
-    `manifestVersion: 1\nname: "${name}"\nversion: "2026.01.01.1"\nmodels:\n  - model.ts\n${deps}`,
-  );
-}
-
 function registerExtensionType(
   rawType: string,
   extensionName: string,
@@ -1666,7 +1839,7 @@ function registerExtensionType(
     globalArguments: z.object({}),
     methods: {
       run: {
-        description: "authorization test method",
+        description: "cross-extension test method",
         arguments: z.object({}),
         execute: () => Promise.resolve({ dataHandles: [] }),
       },
@@ -1676,172 +1849,966 @@ function registerExtensionType(
   return type;
 }
 
-async function invokeAcrossExtensions(options: {
-  pulledRoot: string;
-  caller: { type: string; extensionName: string };
-  target: { type: string; extensionName: string };
-}): Promise<RunModelResult> {
+function crossExtensionService(
+  targetDef: Definition,
+  targetType: ModelType,
+): ModelInvocationService {
+  return new ModelInvocationService({
+    executionService: {
+      execute: () => Promise.resolve({ dataHandles: [] }),
+      executeWorkflow: () => Promise.resolve({ dataHandles: [] }),
+    },
+    commonDeps: {
+      dataRepository: {
+        findAllForModel: () => Promise.resolve([]),
+        getContent: () => Promise.resolve(null),
+      },
+      definitionRepository: {
+        findByNameGlobal: (name: string) =>
+          Promise.resolve(
+            name === targetDef.name
+              ? { definition: targetDef, type: targetType }
+              : null,
+          ),
+        findById: () => Promise.resolve(null),
+        save: () => Promise.resolve(),
+      },
+      createCelEnvironment: () =>
+        ({}) as ReturnType<MethodContext["createCelEnvironment"]>,
+    } as unknown as CommonMethodContextDeps,
+    evaluationService: passthroughEvaluator,
+    repoDir: "/tmp/test-repo",
+  });
+}
+
+Deno.test("ModelInvocationService: an extension calls another collective's extension with no declared dependency and no manifest on disk", async () => {
+  const id = crypto.randomUUID();
   const callerType = registerExtensionType(
-    options.caller.type,
-    options.caller.extensionName,
+    `@acme/gmail-${id}`,
+    "@acme/gcp/gmail",
   );
   const targetType = registerExtensionType(
-    options.target.type,
-    options.target.extensionName,
+    `@other/ec2-${id}`,
+    "@other/aws/ec2",
   );
   try {
     const targetDef = Definition.create({
-      name: "auth-target",
+      name: `cross-target-${id}`,
       type: targetType.normalized,
     });
-    const svc = new ModelInvocationService({
-      executionService: {
-        execute: () => Promise.resolve({ dataHandles: [] }),
-        executeWorkflow: () => Promise.resolve({ dataHandles: [] }),
-      },
-      commonDeps: {
-        dataRepository: {
-          findAllForModel: () => Promise.resolve([]),
-          getContent: () => Promise.resolve(null),
-        },
-        definitionRepository: {
-          findByNameGlobal: (name: string) =>
-            Promise.resolve(
-              name === "auth-target"
-                ? { definition: targetDef, type: targetType }
-                : null,
-            ),
-          findById: () => Promise.resolve(null),
-          save: () => Promise.resolve(),
-        },
-        createCelEnvironment: () =>
-          ({}) as ReturnType<MethodContext["createCelEnvironment"]>,
-      } as unknown as CommonMethodContextDeps,
-      evaluationService: passthroughEvaluator,
-      repoDir: "/tmp/test-repo",
-      pulledExtensionsRoot: options.pulledRoot,
-    });
-    return await svc.invoke(
-      { definition: "auth-target", method: "run" },
+    const result = await crossExtensionService(targetDef, targetType).invoke(
+      { definition: targetDef.name, method: "run" },
       makeStubContext({ modelType: callerType }),
     );
+    assertEquals(result.ok, true);
   } finally {
     modelRegistry.invalidateType(callerType);
     modelRegistry.invalidateType(targetType);
   }
-}
+});
 
-Deno.test("ModelInvocationService: a nested-name extension may invoke a type from its own collective", async () => {
-  await withPulledRoot(async (pulledRoot) => {
-    await writeManifest(pulledRoot, "@swamp/gcp/gmail", []);
-    const id = crypto.randomUUID();
-    const result = await invokeAcrossExtensions({
-      pulledRoot,
-      caller: {
-        type: `@swamp/gcp/gmail/users-messages-${id}`,
-        extensionName: "@swamp/gcp/gmail",
+Deno.test("ModelInvocationService: a method one extension adds to another extension's type calls a third collective", async () => {
+  const id = crypto.randomUUID();
+  const baseType = registerExtensionType(`@base/thing-${id}`, "@base/thing");
+  const targetType = registerExtensionType(
+    `@third/target-${id}`,
+    "@third/target",
+  );
+  try {
+    modelRegistry.extend(baseType, {
+      added: {
+        description: "method added by another extension",
+        arguments: z.object({}),
+        execute: () => Promise.resolve({ dataHandles: [] }),
       },
-      target: { type: `@swamp/ssh-${id}`, extensionName: "@swamp/ssh" },
     });
+    const targetDef = Definition.create({
+      name: `extend-target-${id}`,
+      type: targetType.normalized,
+    });
+    const result = await crossExtensionService(targetDef, targetType).invoke(
+      { definition: targetDef.name, method: "run" },
+      makeStubContext({ modelType: baseType, methodName: "added" }),
+    );
     assertEquals(result.ok, true);
-  });
+  } finally {
+    modelRegistry.invalidateType(baseType);
+    modelRegistry.invalidateType(targetType);
+  }
 });
 
-Deno.test("ModelInvocationService: a declared nested dependency authorizes a call into another collective", async () => {
-  await withPulledRoot(async (pulledRoot) => {
-    await writeManifest(pulledRoot, "@acme/gcp/gmail", ["@other/aws/ec2"]);
-    const id = crypto.randomUUID();
-    const result = await invokeAcrossExtensions({
-      pulledRoot,
-      caller: { type: `@acme/gmail-${id}`, extensionName: "@acme/gcp/gmail" },
-      target: { type: `@other/ec2-${id}`, extensionName: "@other/aws/ec2" },
+Deno.test("ModelInvocationService: an uninstalled collective type is refused with an install hint", async () => {
+  const id = crypto.randomUUID();
+  const targetType = registerExtensionType(`@other/known-${id}`, "@other/x");
+  try {
+    const targetDef = Definition.create({
+      name: `known-${id}`,
+      type: targetType.normalized,
     });
-    assertEquals(result.ok, true);
-  });
-});
-
-Deno.test("ModelInvocationService: a call into another collective without the nested dependency is refused", async () => {
-  await withPulledRoot(async (pulledRoot) => {
-    await writeManifest(pulledRoot, "@acme/gcp/gmail", ["@other/aws"]);
-    const id = crypto.randomUUID();
-    const result = await invokeAcrossExtensions({
-      pulledRoot,
-      caller: { type: `@acme/gmail-${id}`, extensionName: "@acme/gcp/gmail" },
-      target: { type: `@other/ec2-${id}`, extensionName: "@other/aws/ec2" },
-    });
+    const result = await crossExtensionService(targetDef, targetType).invoke(
+      { modelType: `@missing/thing-${id}`, name: `fresh-${id}`, method: "run" },
+      makeStubContext(),
+    );
     assertEquals(result.ok, false);
     if (!result.ok) {
-      assertStringIncludes(result.error.message, `add "@other/aws/ec2"`);
-    }
-  });
-});
-
-Deno.test("ModelInvocationService: a dependency pinned as name@version authorizes a call into that extension", async () => {
-  await withPulledRoot(async (pulledRoot) => {
-    await writeManifest(pulledRoot, "@acme/gcp/gmail", [
-      "@other/aws/ec2@2026.01.01.1",
-    ]);
-    const id = crypto.randomUUID();
-    const result = await invokeAcrossExtensions({
-      pulledRoot,
-      caller: { type: `@acme/gmail-${id}`, extensionName: "@acme/gcp/gmail" },
-      target: { type: `@other/ec2-${id}`, extensionName: "@other/aws/ec2" },
-    });
-    assertEquals(result.ok, true);
-  });
-});
-
-Deno.test("ModelInvocationService: a pinned dependency on another extension does not authorize the call", async () => {
-  await withPulledRoot(async (pulledRoot) => {
-    await writeManifest(pulledRoot, "@acme/gcp/gmail", [
-      "@other/aws/s3@2026.01.01.1",
-    ]);
-    const id = crypto.randomUUID();
-    const result = await invokeAcrossExtensions({
-      pulledRoot,
-      caller: { type: `@acme/gmail-${id}`, extensionName: "@acme/gcp/gmail" },
-      target: { type: `@other/ec2-${id}`, extensionName: "@other/aws/ec2" },
-    });
-    assertEquals(result.ok, false);
-    if (!result.ok) {
-      assertStringIncludes(result.error.message, `add "@other/aws/ec2"`);
-    }
-  });
-});
-
-Deno.test("ModelInvocationService: a pinned parent extension does not authorize a call into its nested extension", async () => {
-  await withPulledRoot(async (pulledRoot) => {
-    await writeManifest(pulledRoot, "@acme/gcp/gmail", [
-      "@other/aws@2026.01.01.1",
-    ]);
-    const id = crypto.randomUUID();
-    const result = await invokeAcrossExtensions({
-      pulledRoot,
-      caller: { type: `@acme/gmail-${id}`, extensionName: "@acme/gcp/gmail" },
-      target: { type: `@other/ec2-${id}`, extensionName: "@other/aws/ec2" },
-    });
-    assertEquals(result.ok, false);
-  });
-});
-
-Deno.test("ModelInvocationService: a caller whose manifest cannot be loaded is refused", async () => {
-  await withPulledRoot(async (pulledRoot) => {
-    await writeManifest(pulledRoot, "@swamp/gcp/gmail", []);
-    const id = crypto.randomUUID();
-    const result = await invokeAcrossExtensions({
-      pulledRoot,
-      caller: {
-        type: `@swamp/gcp/gmail/users-messages-${id}`,
-        extensionName: "@swamp/gcp",
-      },
-      target: { type: `@swamp/ssh-${id}`, extensionName: "@swamp/ssh" },
-    });
-    assertEquals(result.ok, false);
-    if (!result.ok) {
+      assertStringIncludes(result.error.message, "not found");
       assertStringIncludes(
         result.error.message,
-        `Cannot verify dependencies for extension "@swamp/gcp"`,
+        "under dependencies in the calling extension's manifest.yaml",
+      );
+      assertStringIncludes(
+        result.error.message,
+        "If the repository's lockfile lists the extension that provides it, " +
+          "run 'swamp extension install' to restore it.",
       );
     }
+  } finally {
+    modelRegistry.invalidateType(targetType);
+  }
+});
+
+const LOCK_TARGET_TYPE = ModelType.create(
+  `test/lock-target-${crypto.randomUUID()}`,
+);
+defineModel({
+  type: LOCK_TARGET_TYPE,
+  version: "2026.11.22.1",
+  methods: {
+    m1: {
+      description: "test method",
+      arguments: z.object({}),
+      execute: () => Promise.resolve({ dataHandles: [] }),
+    },
+    m2: {
+      description: "test method",
+      arguments: z.object({}),
+      execute: () => Promise.resolve({ dataHandles: [] }),
+    },
+    m3: {
+      description: "test method",
+      arguments: z.object({}),
+      execute: () => Promise.resolve({ dataHandles: [] }),
+    },
+  },
+});
+
+function lockTestHandle(
+  name: string,
+  lifetime: string = "infinite",
+): DataHandle {
+  return {
+    name,
+    specName: "state",
+    kind: "resource",
+    dataId: `id-${name}` as DataHandle["dataId"],
+    version: 1,
+    size: 1,
+    tags: {},
+    metadata: { lifetime } as DataHandle["metadata"],
+  };
+}
+
+interface LockHarness {
+  svc: ModelInvocationService;
+  marker: LockHolderMarker;
+  events: string[];
+  flushed: WrittenVersion[][];
+  defs: Map<string, Definition>;
+}
+
+/**
+ * child runs are scripted per definition name; each may call back into the
+ * service with its own context, as a method calling runModel does
+ */
+function makeLockHarness(options: {
+  run?: (
+    defName: string,
+    ctx: MethodContext,
+    svc: ModelInvocationService,
+  ) => Promise<{ dataHandles?: DataHandle[] }>;
+  lock?: NestedRunLock;
+  flush?: (written?: readonly WrittenVersion[]) => Promise<void>;
+}): LockHarness {
+  const env = new Map<string, string>();
+  const marker = new LockHolderMarker({
+    get: (key) => env.get(key),
+    set: (key, value) => void env.set(key, value),
+    delete: (key) => void env.delete(key),
   });
+  const events: string[] = [];
+  const flushed: WrittenVersion[][] = [];
+  const defs = new Map<string, Definition>();
+  for (const name of ["a", "b", "c"]) {
+    defs.set(
+      name,
+      Definition.create({
+        name: `lock-${name}`,
+        type: LOCK_TARGET_TYPE.normalized,
+        globalArguments: {},
+      }),
+    );
+  }
+  const byName = (name: string) =>
+    [...defs.values()].find((d) => d.name === name);
+  const executionService: MethodExecutionService = {
+    execute: () => Promise.resolve({ dataHandles: [] }),
+    executeWorkflow: async (def, _modelDef, method, ctx) => {
+      events.push(`run ${def.name}.${method}`);
+      return await (options.run?.(def.name, ctx, svc) ??
+        Promise.resolve({ dataHandles: [] }));
+    },
+  };
+  const svc: ModelInvocationService = new ModelInvocationService({
+    executionService,
+    lockHolderMarker: marker,
+    nestedRunLock: options.lock ?? ((modelType, modelId) => {
+      const name = [...defs.values()].find((d) => d.id === modelId)?.name;
+      events.push(`lock ${name}`);
+      assertEquals(modelType, LOCK_TARGET_TYPE.normalized);
+      return Promise.resolve({
+        heldLockIds: [],
+        flush: async (written) => {
+          events.push(`flush ${name}`);
+          flushed.push([...(written ?? [])]);
+          await options.flush?.(written);
+        },
+      });
+    }),
+    commonDeps: {
+      dataRepository: {
+        findAllForModel: () => Promise.resolve([]),
+        getContent: () => Promise.resolve(null),
+      },
+      definitionRepository: {
+        findByNameGlobal: (name: string) => {
+          const definition = byName(name);
+          return Promise.resolve(
+            definition ? { definition, type: LOCK_TARGET_TYPE } : null,
+          );
+        },
+        findById: () => Promise.resolve(null),
+      },
+      createCelEnvironment: () =>
+        ({}) as ReturnType<MethodContext["createCelEnvironment"]>,
+    } as unknown as CommonMethodContextDeps,
+    evaluationService: passthroughEvaluator,
+    repoDir: "/tmp/test-repo",
+  });
+  return { svc, marker, events, flushed, defs };
+}
+
+Deno.test("ModelInvocationService: takes the target's lock before the nested run and pushes its writes under it", async () => {
+  let heldInside = false;
+  const h = makeLockHarness({
+    run: (_name, ctx) => {
+      heldInside = h.marker.holdsModel(ctx.modelType.normalized, ctx.modelId);
+      return Promise.resolve({
+        dataHandles: [
+          lockTestHandle("state"),
+          lockTestHandle("scratch", "ephemeral"),
+        ],
+      });
+    },
+  });
+  const result = await h.svc.invoke(
+    { definition: "lock-a", method: "m1" },
+    makeStubContext(),
+  );
+
+  assertEquals(result.ok, true);
+  assertEquals(h.events, ["lock lock-a", "run lock-a.m1", "flush lock-a"]);
+  assertEquals(heldInside, true);
+  assertEquals(h.flushed, [[{
+    modelType: LOCK_TARGET_TYPE.normalized,
+    modelId: h.defs.get("a")!.id,
+    dataName: "state",
+    version: 1,
+    dataId: "id-state",
+  }]]);
+});
+
+Deno.test("ModelInvocationService: a self-call runs under the lock its caller holds", async () => {
+  const h = makeLockHarness({});
+  const a = h.defs.get("a")!;
+  const result = await h.marker.runHolding(
+    [],
+    () =>
+      h.svc.invoke(
+        { definition: "lock-a", method: "m2" },
+        makeStubContext({
+          modelType: LOCK_TARGET_TYPE,
+          modelId: a.id,
+          methodName: "m1",
+        }),
+      ),
+    [{ modelType: LOCK_TARGET_TYPE.normalized, modelId: a.id }],
+  );
+
+  assertEquals(result.ok, true);
+  assertEquals(h.events, ["run lock-a.m2"]);
+});
+
+Deno.test("ModelInvocationService: a call back into an ancestor's behavior takes no second lock", async () => {
+  const h = makeLockHarness({
+    run: async (name, ctx, svc) => {
+      if (name === "lock-b") {
+        const back = await svc.invoke(
+          { definition: "lock-a", method: "m3" },
+          ctx,
+        );
+        assertEquals(back.ok, true);
+      }
+      return { dataHandles: [] };
+    },
+  });
+  const a = h.defs.get("a")!;
+  const result = await h.marker.runHolding(
+    [],
+    () =>
+      h.svc.invoke(
+        { definition: "lock-b", method: "m2" },
+        makeStubContext({
+          modelType: LOCK_TARGET_TYPE,
+          modelId: a.id,
+          methodName: "m1",
+        }),
+      ),
+    [{ modelType: LOCK_TARGET_TYPE.normalized, modelId: a.id }],
+  );
+
+  assertEquals(result.ok, true);
+  assertEquals(h.events, [
+    "lock lock-b",
+    "run lock-b.m2",
+    "run lock-a.m3",
+    "flush lock-b",
+  ]);
+});
+
+Deno.test("ModelInvocationService: nested-nested runs lock each target and push innermost first", async () => {
+  const next: Record<string, [string, string]> = {
+    "lock-a": ["lock-b", "m2"],
+    "lock-b": ["lock-c", "m3"],
+  };
+  const h = makeLockHarness({
+    run: async (name, ctx, svc) => {
+      const call = next[name];
+      if (call) {
+        const r = await svc.invoke(
+          { definition: call[0], method: call[1] },
+          ctx,
+        );
+        assertEquals(r.ok, true);
+      }
+      return { dataHandles: [] };
+    },
+  });
+  const result = await h.svc.invoke(
+    { definition: "lock-a", method: "m1" },
+    makeStubContext(),
+  );
+
+  assertEquals(result.ok, true);
+  assertEquals(h.events, [
+    "lock lock-a",
+    "run lock-a.m1",
+    "lock lock-b",
+    "run lock-b.m2",
+    "lock lock-c",
+    "run lock-c.m3",
+    "flush lock-c",
+    "flush lock-b",
+    "flush lock-a",
+  ]);
+});
+
+Deno.test("ModelInvocationService: a lock that times out fails the call and never runs the target", async () => {
+  const h = makeLockHarness({
+    lock: () => Promise.reject(new Error("Lock timed out after 60000ms")),
+  });
+  const result = await h.svc.invoke(
+    { definition: "lock-a", method: "m1" },
+    makeStubContext(),
+  );
+
+  assertEquals(result.ok, false);
+  assertStringIncludes(errorOf(result), "Lock timed out");
+  assertEquals(h.events, []);
+});
+
+Deno.test("ModelInvocationService: a push that fails after the nested run succeeded fails the call", async () => {
+  const h = makeLockHarness({
+    flush: () => Promise.reject(new Error("push refused")),
+  });
+  const result = await h.svc.invoke(
+    { definition: "lock-a", method: "m1" },
+    makeStubContext(),
+  );
+
+  assertEquals(result.ok, false);
+  assertStringIncludes(errorOf(result), "push refused");
+});
+
+Deno.test("ModelInvocationService: a failed nested run pushes what it wrote and reports its own error", async () => {
+  const h = makeLockHarness({
+    run: () => {
+      const error = new Error("method blew up");
+      (error as Error & { dataHandles?: DataHandle[] }).dataHandles = [
+        lockTestHandle("partial"),
+      ];
+      return Promise.reject(error);
+    },
+    flush: () => Promise.reject(new Error("remote unreachable")),
+  });
+  const result = await h.svc.invoke(
+    { definition: "lock-a", method: "m1" },
+    makeStubContext(),
+  );
+
+  assertEquals(result.ok, false);
+  assertStringIncludes(errorOf(result), "method blew up");
+  assertEquals(h.flushed.map((w) => w.map((v) => v.dataName)), [["partial"]]);
+});
+
+Deno.test("ModelInvocationService: without a lock hook a nested run takes no lock", async () => {
+  let called = false;
+  const svc = makeProvenanceSvc({
+    captureContext: () => {
+      called = true;
+    },
+    targetDefName: "unlocked-target",
+    targetDef: Definition.create({
+      name: "unlocked-target",
+      type: "test/provenance-target",
+      globalArguments: {},
+    }),
+  });
+  const result = await svc.invoke(
+    { definition: "unlocked-target", method: "greet" },
+    makeStubContext(),
+  );
+  assertEquals(result.ok, true);
+  assertEquals(called, true);
+});
+
+Deno.test("ModelInvocationService: a failed nested run whose handles carry no metadata still releases the lock", async () => {
+  const h = makeLockHarness({
+    run: () =>
+      Promise.reject(
+        Object.assign(new Error("extension threw"), {
+          dataHandles: [{ dataId: "d", name: "n", version: 1, tags: {} }],
+        }),
+      ),
+  });
+  const result = await h.svc.invoke(
+    { definition: "lock-a", method: "m1" },
+    makeStubContext(),
+  );
+
+  assertEquals(result.ok, false);
+  assertStringIncludes(errorOf(result), "extension threw");
+  assertEquals(h.events, ["lock lock-a", "run lock-a.m1", "flush lock-a"]);
+  assertEquals(h.flushed.map((w) => w.map((v) => v.dataName)), [["n"]]);
+});
+
+function trackedRunSvc(
+  tracker: Pick<RunTrackerRepository, "register" | "heartbeat" | "complete">,
+  body: (ctx: MethodContext) => Promise<void>,
+) {
+  const targetDef = Definition.create({
+    name: "tracked-target",
+    type: "test/provenance-target",
+    globalArguments: {},
+  });
+  return new ModelInvocationService({
+    executionService: {
+      execute: () => Promise.resolve({ dataHandles: [] }),
+      executeWorkflow: async (_def, _modelDef, _method, ctx) => {
+        await body(ctx);
+        return { dataHandles: [] };
+      },
+    },
+    commonDeps: {
+      dataRepository: {
+        findAllForModel: () => Promise.resolve([]),
+        getContent: () => Promise.resolve(null),
+      },
+      definitionRepository: {
+        findByNameGlobal: (name: string) =>
+          Promise.resolve(
+            name === "tracked-target"
+              ? { definition: targetDef, type: PROVENANCE_TARGET_TYPE }
+              : null,
+          ),
+        findById: () => Promise.resolve(null),
+      },
+      createCelEnvironment: () =>
+        ({}) as ReturnType<MethodContext["createCelEnvironment"]>,
+    } as unknown as CommonMethodContextDeps,
+    runTracker: tracker,
+    instanceId: "serve-1",
+    evaluationService: passthroughEvaluator,
+    repoDir: "/tmp/test-repo",
+  });
+}
+
+Deno.test("ModelInvocationService: a nested run's record gets a tracker row of its own, completed with how the run ended", async () => {
+  const cases: Array<{
+    name: string;
+    body: (ctx: MethodContext) => Promise<void>;
+    abort?: boolean;
+    completed: Array<[string, string, string | undefined]>;
+  }> = [
+    {
+      name: "succeeded",
+      body: (ctx) => Promise.resolve(ctx._registerNestedRun?.("out-1")),
+      completed: [["out-1", "completed", undefined]],
+    },
+    {
+      name: "failed",
+      body: (ctx) => {
+        ctx._registerNestedRun?.("out-2");
+        return Promise.reject(new Error("check failed"));
+      },
+      completed: [["out-2", "failed", undefined]],
+    },
+    {
+      name: "cancelled",
+      abort: true,
+      body: (ctx) => {
+        ctx._registerNestedRun?.("out-3");
+        return Promise.reject(new DOMException("aborted", "AbortError"));
+      },
+      completed: [["out-3", "cancelled", "stopped by test"]],
+    },
+    {
+      name: "refused before any record",
+      body: () => Promise.reject(new Error("no record")),
+      completed: [],
+    },
+  ];
+  for (const { name, body, abort, completed } of cases) {
+    const registered: ActiveRun[] = [];
+    const completions: Array<[string, string, string | undefined]> = [];
+    const svc = trackedRunSvc({
+      register: (run) => void registered.push(run),
+      heartbeat: () => {},
+      complete: (id, status, reason) =>
+        void completions.push([id, status, reason]),
+    }, body);
+    const controller = new AbortController();
+    if (abort) controller.abort(new Error("stopped by test"));
+
+    await svc.invoke(
+      { definition: "tracked-target", method: "greet" },
+      makeStubContext({ signal: controller.signal }),
+    );
+
+    assertEquals(completions, completed, name);
+    assertEquals(
+      registered.map((run) => ({
+        id: run.id,
+        runKind: run.runKind,
+        modelType: run.modelType,
+        methodName: run.methodName,
+        pid: run.pid,
+        instanceId: run.instanceId,
+      })),
+      completed.map(([id]) => ({
+        id,
+        runKind: "model_method" as const,
+        modelType: PROVENANCE_TARGET_TYPE.normalized,
+        methodName: "greet",
+        pid: Deno.pid,
+        instanceId: "serve-1",
+      })),
+      name,
+    );
+  }
+});
+
+Deno.test("ModelInvocationService: a tracker that cannot complete the row leaves the nested run's outcome as it was", async () => {
+  const svc = trackedRunSvc({
+    register: () => {},
+    heartbeat: () => {},
+    complete: () => {
+      throw new Error("database is locked");
+    },
+  }, (ctx) => Promise.resolve(ctx._registerNestedRun?.("out-4")));
+
+  const result = await svc.invoke(
+    { definition: "tracked-target", method: "greet" },
+    makeStubContext(),
+  );
+
+  assertEquals(result.ok, true);
+});
+
+Deno.test("ModelInvocationService: the child inherits the caller's woken chain, so its transitions continue the chain", async () => {
+  const contexts: MethodContext[] = [];
+  const targetDef = Definition.create({
+    name: "target-def-woken",
+    type: "test/provenance-target",
+    globalArguments: {},
+  });
+  const svc = makeProvenanceSvc({
+    captureContext: (ctx) => {
+      contexts.push(ctx);
+    },
+    targetDefName: "target-def-woken",
+    targetDef,
+  });
+
+  for (
+    const wokenChain of [{ chain: { id: "b7:v1", depth: 3 } }, {}, undefined]
+  ) {
+    const callerCtx = makeStubContext({
+      tagOverrides: { initiatedBy: "user:alice" },
+      ...(wokenChain !== undefined ? { wokenChain } : {}),
+    });
+    const result = await svc.invoke(
+      { definition: "target-def-woken", method: "greet" },
+      callerCtx,
+    );
+    assertEquals(result.ok, true);
+    assertEquals(contexts.at(-1)?.wokenChain, wokenChain);
+  }
+});
+
+Deno.test("ModelInvocationService: a by-type call sets definitionTags only on the definition it creates", async () => {
+  const invoke = async (
+    existing: boolean,
+    definitionTags: Record<string, string>,
+  ) => {
+    const saved: Definition[] = [];
+    const target = Definition.create({
+      name: "item-1",
+      type: "test/arg-routing-target",
+      globalArguments: {},
+    });
+    const svc = makeArgRoutingSvc({
+      captureDefinition: () => {},
+      captureContext: () => {},
+      targetDefName: existing ? "item-1" : "__no_match__",
+      targetDef: target,
+      saveDefinition: (_type, def) => {
+        saved.push(def);
+        return Promise.resolve();
+      },
+    });
+    const result = await svc.invoke({
+      modelType: "test/arg-routing-target",
+      name: "item-1",
+      method: "greet",
+      arguments: { name: "World" },
+      definitionTags,
+    }, makeStubContext());
+    return { result, saved, target };
+  };
+
+  const created = await invoke(false, { factory: "a" });
+  assertEquals(created.result.ok, true);
+  assertEquals(created.saved.map((d) => d.tags), [{ factory: "a" }]);
+
+  const reused = await invoke(true, { factory: "a" });
+  assertEquals(reused.result.ok, true);
+  assertEquals(reused.saved, []);
+  assertEquals(reused.target.tags, {});
+
+  const refused = await invoke(false, { factory: "" });
+  assertEquals(refused.result.ok, false);
+  assertEquals(refused.saved, []);
+});
+
+Deno.test("ModelInvocationService: a definitionTags value that holds a secret is refused without naming it", async () => {
+  const saved: Definition[] = [];
+  const svc = makeArgRoutingSvc({
+    captureDefinition: () => {},
+    captureContext: () => {},
+    targetDefName: "__no_match__",
+    targetDef: Definition.create({ name: "unused", type: "test/x" }),
+    saveDefinition: (_type, def) => {
+      saved.push(def);
+      return Promise.resolve();
+    },
+  });
+  const redactor = new SecretRedactor();
+  redactor.addSecret("hunter2-secret");
+  const result = await svc.invoke({
+    modelType: "test/arg-routing-target",
+    name: "item-1",
+    method: "greet",
+    arguments: { name: "World" },
+    definitionTags: { owner: "x-hunter2-secret" },
+  }, { ...makeStubContext(), redactor });
+  assertEquals(result.ok, false);
+  if (!result.ok) {
+    assertEquals(result.error.message.includes("sensitive value"), true);
+    assertEquals(result.error.message.includes("hunter2"), false);
+  }
+  assertEquals(saved, []);
+});
+
+Deno.test("ModelInvocationService: a definitionTags value matching one a method read from a vault is kept", async () => {
+  const saved: Definition[] = [];
+  const svc = makeArgRoutingSvc({
+    captureDefinition: () => {},
+    captureContext: () => {},
+    targetDefName: "__no_match__",
+    targetDef: Definition.create({ name: "unused", type: "test/x" }),
+    saveDefinition: (_type, def) => {
+      saved.push(def);
+      return Promise.resolve();
+    },
+  });
+  const redactor = new SecretRedactor();
+  redactor.addShownSecret("prod");
+  const result = await svc.invoke({
+    modelType: "test/arg-routing-target",
+    name: "item-1",
+    method: "greet",
+    arguments: { name: "World" },
+    definitionTags: { env: "production" },
+  }, { ...makeStubContext(), redactor });
+  assertEquals(result.ok, true, JSON.stringify(result));
+  assertEquals(saved[0].tags.env, "production");
+});
+
+Deno.test("ModelInvocationService: a behavior created after the access check is judged on its own tags", async () => {
+  const other = Definition.create({
+    name: "item-1",
+    type: "test/arg-routing-target",
+    tags: { team: "b" },
+  });
+  let ran = false;
+  let created = false;
+  const svc = makeArgRoutingSvc({
+    captureDefinition: () => {
+      ran = true;
+    },
+    captureContext: () => {},
+    get targetDefName() {
+      return created ? "item-1" : "__no_match__";
+    },
+    targetDef: other,
+    saveDefinition: () => Promise.resolve(),
+  });
+  const judged: unknown[] = [];
+  const access = RunVaultAccess.create({
+    stepPolicy: {
+      principal: "user:u",
+      decide: (target) => {
+        judged.push(target.tags);
+        created = true;
+        return { allowed: target.tags.team === "a", reason: "not team a" };
+      },
+    },
+  });
+  const result = await runWithVaultAccess(access, () =>
+    svc.invoke({
+      modelType: "test/arg-routing-target",
+      name: "item-1",
+      method: "greet",
+      arguments: { name: "World" },
+      definitionTags: { team: "a" },
+    }, makeStubContext()));
+  assertEquals(judged, [{ team: "a" }, { team: "b" }]);
+  assertEquals(result.ok, false);
+  assertEquals(ran, false);
+});
+
+Deno.test("ModelInvocationService: a tagged behavior created after the access check is judged by its tags, though the call sets none", async () => {
+  let ran = false;
+  let created = false;
+  const svc = makeArgRoutingSvc({
+    captureDefinition: () => {
+      ran = true;
+    },
+    captureContext: () => {},
+    get targetDefName() {
+      return created ? "item-1" : "__no_match__";
+    },
+    targetDef: Definition.create({
+      name: "item-1",
+      type: "test/arg-routing-target",
+      tags: { team: "b" },
+    }),
+  });
+  const access = RunVaultAccess.create({
+    stepPolicy: {
+      principal: "user:u",
+      decide: (target) => {
+        created = true;
+        return { allowed: target.tags.team !== "b", reason: "team b" };
+      },
+    },
+  });
+  const result = await runWithVaultAccess(access, () =>
+    svc.invoke({
+      modelType: "test/arg-routing-target",
+      name: "item-1",
+      method: "greet",
+      arguments: { name: "World" },
+    }, makeStubContext()));
+  assertEquals(result.ok, false);
+  assertEquals(ran, false);
+});
+
+Deno.test("ModelInvocationService: a create lock that cannot be taken fails the call and saves nothing", async () => {
+  let saved = 0;
+  const svc = makeSvc({
+    definitionRepo: {
+      findByNameGlobal: () => Promise.resolve(null),
+      withCreateLock: () => Promise.reject(new Error("lock timed out")),
+      save: () => {
+        saved++;
+        return Promise.resolve();
+      },
+    },
+  });
+  const result = await svc.invoke({
+    modelType: "test/arg-routing-target",
+    name: "item-1",
+    method: "greet",
+    arguments: { name: "World" },
+  }, makeStubContext());
+  assertEquals(result.ok, false);
+  if (!result.ok) assertEquals(result.error.message, "lock timed out");
+  assertEquals(saved, 0);
+});
+
+Deno.test("ModelInvocationService: a behavior deleted after the access check is judged as a creation", async () => {
+  let present = true;
+  const saved: Definition[] = [];
+  const svc = makeArgRoutingSvc({
+    captureDefinition: () => {},
+    captureContext: () => {},
+    get targetDefName() {
+      return present ? "item-1" : "__no_match__";
+    },
+    targetDef: Definition.create({
+      name: "item-1",
+      type: "test/arg-routing-target",
+      tags: { team: "b" },
+    }),
+    saveDefinition: (_type, def) => {
+      saved.push(def);
+      return Promise.resolve();
+    },
+  });
+  const access = RunVaultAccess.create({
+    stepPolicy: {
+      principal: "user:u",
+      decide: (target) => {
+        present = false;
+        return {
+          allowed: target.kind === "behavior" &&
+            target.createdTags === undefined,
+          reason: "no tag",
+        };
+      },
+    },
+  });
+  const result = await runWithVaultAccess(access, () =>
+    svc.invoke({
+      modelType: "test/arg-routing-target",
+      name: "item-1",
+      method: "greet",
+      arguments: { name: "World" },
+      definitionTags: { team: "a" },
+    }, makeStubContext()));
+  assertEquals(result.ok, false);
+  assertEquals(saved, []);
+});
+
+function workerContext(): MethodContext {
+  return makeStubContext({
+    _invocationTracking: {
+      depth: 0,
+      ancestors: new Set(),
+      breadthCounter: { count: 0 },
+      targets: WORKER_RUN_TARGETS,
+    },
+  });
+}
+
+Deno.test("ModelInvocationService: a worker's call never installs a missing type, which a local call may", async () => {
+  const asked: string[] = [];
+  setAutoResolver(
+    {
+      resolve: (type: string) => {
+        asked.push(type);
+        return Promise.resolve(false);
+      },
+    } as unknown as Parameters<typeof setAutoResolver>[0],
+  );
+  try {
+    const modelType = `@acme/missing-${crypto.randomUUID()}`;
+    const options = { modelType, name: "x", method: "run" };
+    const result = await makeSvc().invoke(options, workerContext());
+    assertEquals(result.ok, false);
+    assertEquals(asked, []);
+    await makeSvc().invoke(options, makeStubContext());
+    assertEquals(asked, [modelType]);
+  } finally {
+    setAutoResolver(null);
+  }
+});
+
+Deno.test("ModelInvocationService: a target out of the caller's reach is refused before anything is looked up or created", async () => {
+  let saved = 0;
+  let lookups = 0;
+  const svc = makeSvc({
+    definitionRepo: {
+      findByNameGlobal: () => {
+        lookups++;
+        return Promise.resolve(null);
+      },
+      save: () => {
+        saved++;
+        return Promise.resolve();
+      },
+    },
+  });
+  for (
+    const modelType of [
+      "swamp/grant",
+      "@Swamp::Grant",
+      "command.shell",
+      "@swamp/serve-member",
+    ]
+  ) {
+    const result = await svc.invoke(
+      { modelType, name: "x", method: "create" },
+      workerContext(),
+    );
+    assertEquals(result.ok, false);
+    assertStringIncludes(
+      (result as RunModelResult & { ok: false }).error.message,
+      "remote worker cannot run",
+    );
+  }
+  assertEquals([lookups, saved], [0, 0]);
+});
+
+Deno.test("ModelInvocationService: a hidden target named by its definition reads as missing, and a shell one is refused", async () => {
+  const refusalOf = async (type: string) => {
+    const definition = Definition.create({ name: "target", type });
+    const svc = makeSvc({
+      definitionRepo: {
+        findByNameGlobal: () =>
+          Promise.resolve({ definition, type: ModelType.create(type) }),
+      },
+    });
+    const result = await svc.invoke(
+      { definition: "target", method: "x" },
+      workerContext(),
+    );
+    return (result as RunModelResult & { ok: false }).error.message;
+  };
+  assertEquals(
+    await refusalOf("swamp/grant"),
+    'Definition "target" not found.',
+  );
+  assertStringIncludes(await refusalOf("command/shell"), "cannot run");
 });

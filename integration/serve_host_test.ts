@@ -25,7 +25,10 @@ import type { AuthMode } from "../src/domain/access/serve_auth_config.ts";
 import { UserError } from "../src/domain/errors.ts";
 import { serveIdKey } from "../src/domain/serve/managed_serve.ts";
 import type { WorkspaceOrigin } from "../src/domain/workspace/workspace_registry.ts";
-import { HostConfig } from "../src/serve/host/host_config.ts";
+import {
+  HostConfig,
+  type HostConfigInput,
+} from "../src/serve/host/host_config.ts";
 import { hostLayout } from "../src/serve/host/host_layout.ts";
 import {
   type ServeHost,
@@ -318,12 +321,14 @@ async function start(
   supervisor?: ServeHostOptions["supervisor"],
   onWorkspaceChange?: ServeHostOptions["onWorkspaceChange"],
   rootWorkspace?: ServeHostOptions["rootWorkspace"],
+  hostRootOnly = false,
 ): Promise<ServeHost> {
   await Deno.writeTextFile(join(h.configDir, "host.yaml"), yaml);
   return await startServeHost({
     config: HostConfig.parse(
       yaml,
       hostLayout({ configDir: h.configDir, dataDir: h.dataDir }),
+      { hostRootOnly },
     ),
     processPort: port,
     childEnv: { PATH: "/usr/bin" },
@@ -431,11 +436,13 @@ Deno.test("serve host: a root and two registered workspaces answer at their own 
     assertEquals(edge.oauthClient, null);
     assertEquals(edge.hostWorkspaces, undefined);
     assertEquals(edge.rootAddress, "https://serve.acme.internal");
+    assertEquals(edge.rootListener, base);
     assertEquals(
       port.of("workspace:cost-reports")[0].spec.rootAddress,
       "https://serve.acme.internal",
     );
     assertEquals(port.of("root")[0].spec.rootAddress, undefined);
+    assertEquals(port.of("root")[0].spec.rootListener, undefined);
     assertEquals(
       port.of("root")[0].spec.address,
       "https://serve.acme.internal",
@@ -468,6 +475,7 @@ Deno.test("serve host: a workspace registered while the host runs answers, and o
     );
     // a host with no root has nowhere for a workspace to sign in through
     assertEquals(port.of("workspace:late")[0].spec.rootAddress, undefined);
+    assertEquals(port.of("workspace:late")[0].spec.rootListener, undefined);
 
     await waitFor(
       () => answers(`${base}/w/edge-dns/`, "workspace:edge-dns"),
@@ -694,6 +702,78 @@ Deno.test("serve host: a root that is not a swamp repo refuses to start and star
     UserError,
   );
   assert(error.message.includes("is not a swamp repo"), error.message);
+  assertEquals(port.children.length, 0);
+});
+
+const VALUE_SOURCE = "the test's host settings";
+
+/** as a caller with no host.yaml starts it: a config built from a value */
+async function startFromValue(
+  h: HostDirs,
+  value: HostConfigInput,
+  port: StandInPort,
+): Promise<ServeHost> {
+  return await startServeHost({
+    config: HostConfig.fromValue(value, {
+      source: VALUE_SOURCE,
+      stateDir: h.stateDir,
+    }),
+    processPort: port,
+    childEnv: { PATH: "/usr/bin" },
+    workspaceStore: hostWorkspaceStore({
+      dataDir: h.dataDir,
+      configDir: h.configDir,
+    }),
+    configuredParent: hostConfiguredParent(h.configDir),
+    rescanMs: RESCAN_MS,
+  });
+}
+
+Deno.test("serve host: a host started from a config built from a value serves its root, and no host.yaml is written", async () => {
+  await using h = await hostDirs();
+  const root = join(h.dir, "root-repo");
+  await makeRepo(root);
+  const port = new StandInPort();
+  const host = await startFromValue(
+    h,
+    { address: "https://serve.acme.internal", listen: { port: 0 }, root },
+    port,
+  );
+  try {
+    await waitFor(
+      () => answers(`http://127.0.0.1:${host.port}/health`, "root"),
+      "the root to answer",
+    );
+    assertEquals(port.of("root")[0].spec.repoDir, root);
+    assertEquals(host.rootWorkspace, null);
+    await assertRejects(
+      () => Deno.stat(join(h.configDir, "host.yaml")),
+      Deno.errors.NotFound,
+    );
+  } finally {
+    await host.shutdown();
+  }
+});
+
+Deno.test("serve host: a config built from a value whose root is not a swamp repo is refused naming its source, and starts no serve", async () => {
+  await using h = await hostDirs();
+  const root = join(h.dir, "root-repo");
+  await Deno.mkdir(root);
+  const port = new StandInPort();
+  const error = await assertRejects(
+    () =>
+      startFromValue(
+        h,
+        { address: "https://serve.acme.internal", listen: { port: 0 }, root },
+        port,
+      ),
+    UserError,
+  );
+  assert(
+    error.message.includes(`named in ${VALUE_SOURCE} is not a swamp repo`),
+    error.message,
+  );
+  assert(!error.message.includes("host.yaml"), error.message);
   assertEquals(port.children.length, 0);
 });
 
@@ -1716,6 +1796,63 @@ Deno.test("serve host: a second host on one state folder is refused, the first k
   await again.shutdown();
 });
 
+Deno.test("serve host: a TLS listener gives a workspace no direct route, and an http address behind one is warned about once", async () => {
+  const cases = [
+    { yaml: "address: https://localhost\n", tls: true, warned: false },
+    { yaml: "address: http://localhost\n", tls: true, warned: true },
+    { yaml: "address: http://localhost\n", tls: false, warned: false },
+    {
+      yaml: "address: http://localhost\n",
+      tls: true,
+      noRoot: true,
+      warned: false,
+    },
+  ];
+  for (const { yaml, tls, warned, noRoot } of cases) {
+    await using h = await hostDirs();
+    await makeRepo(join(h.configDir, "root-repo"));
+    await makeWorkspace(h, "edge-dns");
+    await Deno.writeTextFile(
+      join(h.configDir, "cert.pem"),
+      TEST_LOCALHOST_CERT_PEM,
+    );
+    await Deno.writeTextFile(
+      join(h.configDir, "key.pem"),
+      TEST_LOCALHOST_KEY_PEM,
+    );
+    const port = new StandInPort();
+    const records = await hostLogs(async () => {
+      const host = await start(
+        h,
+        `${yaml}listen: {port: 0${
+          tls ? ", cert-file: cert.pem, key-file: key.pem" : ""
+        }}\n${noRoot ? "" : "root: root-repo\n"}`,
+        port,
+      );
+      try {
+        await waitFor(
+          () => port.of("workspace:edge-dns").length > 0,
+          "edge-dns to be started",
+        );
+        assertEquals(
+          port.of("workspace:edge-dns")[0].spec.rootListener,
+          tls ? undefined : `http://127.0.0.1:${host.port}`,
+        );
+      } finally {
+        await host.shutdown();
+      }
+    });
+    assertEquals(
+      records.filter((r) =>
+        r.level === "warning" &&
+        logText(r).includes("Signing in to a workspace through the root is off")
+      ).length,
+      warned ? 1 : 0,
+      yaml,
+    );
+  }
+});
+
 Deno.test("serve host: a start that fails after taking the lock leaves the state folder free", async () => {
   await using h = await hostDirs();
   await assertRejects(
@@ -1907,4 +2044,205 @@ Deno.test("serve host: a root workspace whose folder is inside the state folder 
     error.message,
   );
   assertEquals(port.children.length, 0);
+});
+
+async function writeServeEnv(
+  folder: string,
+  text: string,
+  mode = 0o600,
+): Promise<void> {
+  await Deno.mkdir(join(folder, ".swamp"), { recursive: true });
+  const path = join(folder, ".swamp", "serve.env");
+  await Deno.writeTextFile(path, text, { mode });
+  // the umask may have narrowed a wider mode the test asked for
+  if (Deno.build.os !== "windows") await Deno.chmod(path, mode);
+}
+
+/** start() with a host environment, and on Windows a privacy check that passes, as temp ACLs vary */
+async function startWithEnv(
+  h: HostDirs,
+  yaml: string,
+  port: StandInPort,
+  childEnv: Record<string, string>,
+): Promise<ServeHost> {
+  await Deno.writeTextFile(join(h.configDir, "host.yaml"), yaml);
+  return await startServeHost({
+    config: HostConfig.parse(
+      yaml,
+      hostLayout({ configDir: h.configDir, dataDir: h.dataDir }),
+    ),
+    processPort: port,
+    childEnv,
+    workspaceStore: hostWorkspaceStore({
+      dataDir: h.dataDir,
+      configDir: h.configDir,
+    }),
+    configuredParent: hostConfiguredParent(h.configDir),
+    rescanMs: RESCAN_MS,
+    ...(Deno.build.os === "windows"
+      ? { checkEnvFilePrivate: () => Promise.resolve({ ok: true } as const) }
+      : {}),
+  });
+}
+
+Deno.test("serve host: two workspaces each start with their own value for one variable, and one with no file gets the host's", async () => {
+  await using h = await hostDirs();
+  await makeRepo(join(h.configDir, "root-repo"));
+  await writeServeEnv(
+    join(h.configDir, "root-repo"),
+    "TEAM_ACCOUNT=root-should-not-see-this\n",
+  );
+  const alpha = await makeWorkspace(h, "alpha");
+  const beta = await makeWorkspace(h, "beta");
+  await makeWorkspace(h, "plain");
+  await writeServeEnv(alpha, "TEAM_ACCOUNT=alpha-account\nTZ=Asia/Tokyo\n");
+  await writeServeEnv(beta, "export TEAM_ACCOUNT='beta-account'\n");
+  const port = new StandInPort();
+  const host = await startWithEnv(
+    h,
+    "address: http://127.0.0.1\nlisten: {port: 0}\nroot: root-repo",
+    port,
+    { PATH: "/usr/bin", TEAM_ACCOUNT: "host-account", TZ: "UTC" },
+  );
+  try {
+    const envOf = (serve: string) => port.of(serve)[0].spec.env;
+    assertEquals(envOf("workspace:alpha"), {
+      PATH: "/usr/bin",
+      TEAM_ACCOUNT: "alpha-account",
+      TZ: "Asia/Tokyo",
+    });
+    assertEquals(envOf("workspace:beta"), {
+      PATH: "/usr/bin",
+      TEAM_ACCOUNT: "beta-account",
+      TZ: "UTC",
+    });
+    const hostEnv = {
+      PATH: "/usr/bin",
+      TEAM_ACCOUNT: "host-account",
+      TZ: "UTC",
+    };
+    assertEquals(envOf("workspace:plain"), hostEnv);
+    assertEquals(envOf("root"), hostEnv);
+  } finally {
+    await host.shutdown();
+  }
+});
+
+Deno.test({
+  name:
+    "serve host: a workspace whose environment file others can read is not started and its status says why, until the file is made private",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await using h = await hostDirs();
+    await makeRepo(join(h.configDir, "root-repo"));
+    const exposed = await makeWorkspace(h, "exposed");
+    await makeWorkspace(h, "fine");
+    await writeServeEnv(exposed, "CLOUD_TOKEN=team-secret\n", 0o644);
+    const port = new StandInPort();
+    const host = await startWithEnv(
+      h,
+      "address: http://127.0.0.1\nlisten: {port: 0}\nroot: root-repo",
+      port,
+      { PATH: "/usr/bin" },
+    );
+    try {
+      await waitFor(
+        () => port.of("workspace:fine").length > 0,
+        "the other workspace to start",
+      );
+      assertEquals(port.of("workspace:exposed").length, 0);
+      await waitFor(async () => {
+        const reason = (await readStatus(h, "exposed"))?.reason;
+        return typeof reason === "string" && reason.includes("serve.env");
+      }, "the status to name the environment file");
+      const reason = String((await readStatus(h, "exposed"))?.reason);
+      assert(reason.includes("insecure permissions"), reason);
+      assertEquals(reason.split("serve.env").length - 1, 1, reason);
+      assert(!reason.includes("team-secret"), reason);
+
+      await Deno.chmod(join(exposed, ".swamp", "serve.env"), 0o600);
+      await waitFor(
+        () => port.of("workspace:exposed").length > 0,
+        "the workspace to start once its file is private",
+      );
+      assertEquals(
+        port.of("workspace:exposed")[0].spec.env.CLOUD_TOKEN,
+        "team-secret",
+      );
+    } finally {
+      await host.shutdown();
+    }
+  },
+});
+
+Deno.test("serve host: with host-root the only root, a host.yaml that sets root: is refused with the import command and the new address, and starts nothing", async () => {
+  await using h = await hostDirs();
+  const repo = join(h.configDir, "root-repo");
+  await makeRepo(repo);
+  const calls = { count: 0 };
+  const rootWorkspace = await rootWorkspaceOf(h, calls);
+  const port = new StandInPort();
+  const error = await assertRejects(
+    () =>
+      start(
+        h,
+        "address: https://serve.acme.internal\nlisten: {port: 0}\nroot: root-repo\n",
+        port,
+        undefined,
+        undefined,
+        rootWorkspace,
+        true,
+      ),
+    UserError,
+  );
+  assert(
+    error.message.includes(`swamp workspace import "${repo}" --name root-repo`),
+    error.message,
+  );
+  assert(
+    error.message.includes("https://serve.acme.internal/w/root-repo"),
+    error.message,
+  );
+  assertEquals(calls.count, 0);
+  assertEquals(port.children.length, 0);
+  assertEquals(await stateEntries(h), []);
+
+  // the refused start let go of the state lock
+  const host = await start(h, NO_ROOT, port);
+  await host.shutdown();
+});
+
+Deno.test("serve host: with host-root the only root, host-root answers at the address", async () => {
+  await using h = await hostDirs();
+  const calls = { count: 0 };
+  const rootWorkspace = await rootWorkspaceOf(h, calls);
+  const port = new StandInPort();
+  const host = await start(
+    h,
+    "address: https://serve.acme.internal\nlisten: {port: 0}\n",
+    port,
+    undefined,
+    undefined,
+    rootWorkspace,
+    true,
+  );
+  try {
+    assertEquals(calls.count, 1);
+    assertEquals(host.rootWorkspace?.name, "host-root");
+    await waitFor(
+      () => answers(`http://127.0.0.1:${host.port}/health`, "root"),
+      "host-root to answer",
+    );
+    assertEquals(
+      port.of("root")[0].spec.repoDir,
+      join(h.location, "host-root"),
+    );
+    assertEquals(port.of("root")[0].spec.hostWorkspaces, {
+      dir: h.stateDir,
+      address: "https://serve.acme.internal",
+      console: true,
+    });
+  } finally {
+    await host.shutdown();
+  }
 });

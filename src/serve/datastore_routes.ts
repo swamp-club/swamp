@@ -21,6 +21,7 @@ const ROUTE_PREFIX = "/api/v1/datastore/";
 
 export type DatastoreRoute =
   | { readonly kind: "has"; readonly namespace: string }
+  | { readonly kind: "chunkBatch"; readonly namespace: string }
   | {
     readonly kind: "chunk";
     readonly namespace: string;
@@ -37,6 +38,8 @@ export type DatastoreRoute =
   | { readonly kind: "base"; readonly namespace: string }
   | { readonly kind: "base-index"; readonly namespace: string }
   | { readonly kind: "base-partition"; readonly namespace: string }
+  | { readonly kind: "base-partitions"; readonly namespace: string }
+  | { readonly kind: "head-base"; readonly namespace: string }
   | { readonly kind: "locks"; readonly namespace: string }
   | {
     readonly kind: "lease";
@@ -86,6 +89,9 @@ export function matchDatastoreRoute(
   if (rest.length === 2 && rest[0] === "chunks" && rest[1] === "has") {
     return { kind: "has", namespace };
   }
+  if (rest.length === 2 && rest[0] === "chunks" && rest[1] === "batch") {
+    return { kind: "chunkBatch", namespace };
+  }
   if (rest.length === 2 && rest[0] === "chunks") {
     return { kind: "chunk", namespace, sha256: rest[1] };
   }
@@ -109,6 +115,12 @@ export function matchDatastoreRoute(
   }
   if (rest.length === 2 && rest[0] === "base" && rest[1] === "partition") {
     return { kind: "base-partition", namespace };
+  }
+  if (rest.length === 2 && rest[0] === "base" && rest[1] === "partitions") {
+    return { kind: "base-partitions", namespace };
+  }
+  if (rest.length === 1 && rest[0] === "head-base") {
+    return { kind: "head-base", namespace };
   }
   if (rest.length === 1 && rest[0] === "locks") {
     return { kind: "locks", namespace };
@@ -142,6 +154,8 @@ export function datastoreRouteTemplate(route: DatastoreRoute): string {
   switch (route.kind) {
     case "has":
       return "/api/v1/datastore/{namespace}/chunks/has";
+    case "chunkBatch":
+      return "/api/v1/datastore/{namespace}/chunks/batch";
     case "chunk":
       return "/api/v1/datastore/{namespace}/chunks/{sha256}";
     case "batch":
@@ -158,6 +172,10 @@ export function datastoreRouteTemplate(route: DatastoreRoute): string {
       return "/api/v1/datastore/{namespace}/base/index";
     case "base-partition":
       return "/api/v1/datastore/{namespace}/base/partition";
+    case "base-partitions":
+      return "/api/v1/datastore/{namespace}/base/partitions";
+    case "head-base":
+      return "/api/v1/datastore/{namespace}/head-base";
     case "locks":
       return "/api/v1/datastore/{namespace}/locks";
     case "lease":

@@ -155,3 +155,71 @@ Deno.test("AuditQueryService: behavior-spelled action and resource filters selec
   }
   assertEquals(streamed, [events[0].id, events[1].id]);
 });
+
+const TIMER_FIRE = "behavior.lifecycle.timer.fire";
+
+Deno.test("AuditPolicy: a rule in either spelling matches an event stored behavior-spelled, and a model action still matches", () => {
+  for (const action of [TIMER_FIRE, "model.lifecycle.timer.fire"]) {
+    const policy = new AuditPolicy(
+      [{ action, level: "none" as const, hmac: false }],
+      "metadata",
+    );
+    assertEquals(policy.evaluate("execution", TIMER_FIRE), "none", action);
+    assertEquals(policy.shouldHmac("execution", TIMER_FIRE), false, action);
+  }
+  const model = new AuditPolicy(
+    [{ action: "model.method.run", level: "none" as const }],
+    "metadata",
+  );
+  assertEquals(model.evaluate("execution", "model.method.run"), "none");
+});
+
+Deno.test("AlertRuleEngine: a rule in either spelling fires on an event stored behavior-spelled", () => {
+  const event = (action: string) =>
+    createAuditEvent({
+      instanceId: "i",
+      category: "execution",
+      stage: "response",
+      outcome: "success",
+      action,
+      resourceKind: "model",
+      resourceName: "m",
+      principalKind: "service",
+      principalId: "lifecycle-timer",
+      initiatedBy: "service:lifecycle-timer",
+      sourceIp: "127.0.0.1",
+      requestId: crypto.randomUUID(),
+    });
+  for (const action of [TIMER_FIRE, "model.lifecycle.timer.fire"]) {
+    const engine = new AlertRuleEngine([{
+      name: "r",
+      match: { action },
+      threshold: { count: 1, windowSeconds: 60 },
+      action: { type: "log" },
+    }], () => 1000);
+    assertEquals(engine.evaluate(event(TIMER_FIRE)).length, 1, action);
+    assertEquals(engine.evaluate(event("workflow.run")).length, 0, action);
+  }
+});
+
+Deno.test("AuditQueryService: an action filter in either spelling selects events stored behavior-spelled, as written", async () => {
+  const chain = new AuditChainState();
+  const events = [
+    await chainedEvent(chain, TIMER_FIRE, "model", "c1"),
+    await chainedEvent(chain, "model.method.run", "model", "c1"),
+  ];
+  const service = new AuditQueryService(inMemoryAuditStore(events));
+  const since = new Date(Date.now() - 60_000).toISOString();
+  const found = async (action: string) =>
+    (await service.query({ since, action })).events.map((e) => e.action);
+  assertEquals(await found(TIMER_FIRE), [TIMER_FIRE]);
+  assertEquals(await found("model.lifecycle.timer.fire"), [TIMER_FIRE]);
+  assertEquals(await found("model.method.run"), ["model.method.run"]);
+  const streamed: string[] = [];
+  for await (
+    const batch of service.queryStream({ since, action: TIMER_FIRE })
+  ) {
+    streamed.push(...batch.map((e) => e.action));
+  }
+  assertEquals(streamed, [TIMER_FIRE]);
+});

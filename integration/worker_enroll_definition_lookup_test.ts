@@ -188,7 +188,7 @@ Deno.test("worker enroll ignores a user definition of another type that shares t
       WORKER_MODEL_TYPE,
       definition.id,
     );
-    assertEquals(outputs.map((output) => output.methodName), ["enroll"]);
+    assertEquals(outputs, []);
   } finally {
     workerChannel?.close("test done");
     gateway.dispose();

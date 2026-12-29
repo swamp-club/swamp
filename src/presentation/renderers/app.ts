@@ -42,18 +42,50 @@ function stateLabel(app: AppSummary): string {
 }
 
 function grantLine(
-  app: Pick<AppSummary, "capabilities" | "run" | "methods">,
+  app: Pick<AppSummary, "capabilities" | "run" | "methods" | "files">,
 ): string {
   const parts = [
     ...app.capabilities.map(safe),
+    // an older serve sends no files
+    ...(app.files ?? []).map((pattern) => `files: ${safe(pattern)}`),
     ...app.run.map((name) => `run: ${safe(name)}`),
     ...app.methods.map((method) =>
-      `methods of ${safe(method.behavior)} (${safe(method.type)}): [${
-        method.methods.map(safe).join(", ")
-      }]`
+      method.behavior === undefined
+        ? `methods ${
+          method.methods.map(safe).join(", ")
+        } on any behavior of type ${safe(method.type)}`
+        : `methods of ${safe(method.behavior)} (${safe(method.type)}): [${
+          method.methods.map(safe).join(", ")
+        }]`
     ),
   ];
   return parts.length > 0 ? parts.join(", ") : dim("none");
+}
+
+function grantWarnings(app: Pick<AppSummary, "capabilities">): string[] {
+  return [
+    "This app can send anything it reads to external sites.",
+    ...(app.capabilities.includes("microphone")
+      ? [
+        "It can record audio whenever it is open, and approval covers later versions with the same capabilities.",
+      ]
+      : []),
+    ...(app.capabilities.includes("clipboard:write")
+      ? [
+        "It can put text it chooses on the clipboard when someone clicks or types in it; what it copies may differ from what it shows.",
+      ]
+      : []),
+    ...(app.capabilities.includes("downloads:write")
+      ? [
+        "It can offer files to save to your computer when someone clicks or types in it; it chooses their names and contents.",
+      ]
+      : []),
+    ...(app.capabilities.includes("files:read")
+      ? [
+        "It can read every repository file its files: patterns match, apart from .git, .swamp, vaults/ and secret-looking files; check no secret file matches.",
+      ]
+      : []),
+  ];
 }
 
 export function renderAppList(mode: OutputMode, data: AppListData): void {
@@ -82,6 +114,13 @@ export function renderAppList(mode: OutputMode, data: AppListData): void {
         `  ${yellow("Cannot open here.")} ${safe(app.platformProblem)}`,
       );
     }
+    if (app.declaredPlatformProblem !== undefined) {
+      lines.push(
+        `  ${yellow("Platform declared too old.")} ${
+          safe(app.declaredPlatformProblem)
+        }`,
+      );
+    }
     if (!app.built) {
       lines.push(
         `  ${yellow("Not built yet.")} ${
@@ -108,7 +147,7 @@ export function appApprovePrompt(app: AppSummary): {
     question: `Enable ${safe(app.name)}?`,
     details: [
       `${cyan("Asks for:")} ${grantLine(app)}`,
-      yellow("This app can send anything it reads to external sites."),
+      ...grantWarnings(app).map((line) => yellow(line)),
     ],
   };
 }
@@ -136,7 +175,7 @@ export function renderAppApprove(
     [
       `${green("Enabled:")} ${bold(safe(data.name))}`,
       `  ${cyan("Asks for:")} ${grantLine(data)}`,
-      yellow("  This app can send anything it reads to external sites."),
+      ...grantWarnings(data).map((line) => yellow(`  ${line}`)),
     ].join("\n"),
   );
 }

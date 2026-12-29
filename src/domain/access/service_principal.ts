@@ -39,6 +39,28 @@ export const WEBHOOK_PRINCIPAL: Principal = Object.freeze({
   id: "webhook",
 });
 
+export const LIFECYCLE_TIMER_PRINCIPAL: Principal = Object.freeze({
+  kind: "service",
+  id: "lifecycle-timer",
+});
+
+export const LIFECYCLE_TRIGGER_PRINCIPAL: Principal = Object.freeze({
+  kind: "service",
+  id: "lifecycle-trigger",
+});
+
+/** the run a signal starts is decided as this, as a webhook's is as webhook */
+export const SIGNAL_TRIGGER_PRINCIPAL: Principal = Object.freeze({
+  kind: "service",
+  id: "signal-trigger",
+});
+
+/** sends an event source's events as signals; it holds no signal grant by default */
+export const EVENT_SOURCE_PRINCIPAL: Principal = Object.freeze({
+  kind: "service",
+  id: "event-source",
+});
+
 export function isServicePrincipal(principal: Principal): boolean {
   return principal.kind === "service";
 }

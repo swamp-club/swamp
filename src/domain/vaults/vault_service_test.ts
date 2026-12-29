@@ -28,6 +28,7 @@ import { join } from "@std/path";
 import { stringify as stringifyYaml } from "@std/yaml";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
+import { textFormatter } from "../../infrastructure/logging/log_format.ts";
 import { VaultService } from "./vault_service.ts";
 import { vaultTypeRegistry } from "./vault_type_registry.ts";
 import type { VaultAuditEntry } from "./vault_audit_entry.ts";
@@ -44,6 +45,7 @@ import {
 } from "./run_vault_access.ts";
 import { VaultAnnotation } from "./vault_annotation.ts";
 import { RefreshHook } from "./refresh_hook.ts";
+import { createVaultTestContext } from "@swamp-club/swamp-testing";
 
 Deno.test("VaultService - missing vault configuration error handling", async (t) => {
   await t.step(
@@ -589,6 +591,8 @@ Deno.test("VaultService - refresh-aware get", async (t) => {
 
 async function capturingVaultWarnings(
   fn: () => Promise<void>,
+  render: (record: LogRecord) => string = (record) =>
+    record.message.map(String).join(""),
 ): Promise<string[]> {
   const records: LogRecord[] = [];
   await configure({
@@ -605,7 +609,7 @@ async function capturingVaultWarnings(
     await reset();
     await initializeLogging({});
   }
-  return records.map((record) => record.message.map(String).join(""));
+  return records.map(render);
 }
 
 Deno.test("VaultService.get: refresh warnings carry neither the command's output nor the cause", async () => {
@@ -793,6 +797,41 @@ Deno.test("VaultService - fromRepository auto-remaps renamed vault types", async
       }
     },
   );
+});
+
+Deno.test("VaultService.fromRepository: the renamed-type warning quotes each name once", async () => {
+  const tempDir = await Deno.makeTempDir();
+  try {
+    const vaultDir = join(tempDir, "vaults", "aws-sm");
+    await ensureDir(vaultDir);
+    await Deno.writeTextFile(
+      join(vaultDir, "test-vault-id.yaml"),
+      stringifyYaml({
+        id: "test-vault-id",
+        name: "legacy-secrets",
+        type: "aws-sm",
+        config: { region: "us-east-1" },
+        createdAt: new Date().toISOString(),
+      }),
+    );
+
+    const formatter = textFormatter();
+    const lines = await capturingVaultWarnings(async () => {
+      await VaultService.fromRepository(tempDir);
+    }, (record) => formatter(record));
+
+    const remap = lines.find((line) => line.includes("deprecated type"));
+    assertStringIncludes(
+      remap ?? "",
+      'Vault "legacy-secrets" uses deprecated type "aws-sm". ' +
+        'Automatically remapping to "@swamp/aws-sm".',
+    );
+    for (const line of lines) {
+      assertEquals(line.includes(`'"`), false, line);
+    }
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
 });
 
 Deno.test("VaultService - fromRepository wires audit repository even without auditReads", async () => {
@@ -1490,4 +1529,72 @@ Deno.test("requireExistenceProvider: names the vault's configured type, not its 
   } finally {
     vaultTypeRegistry.invalidateType(type);
   }
+});
+
+Deno.test("VaultService.recordDelivery: audits a get with the caller's purpose and reads no provider", async () => {
+  const type = `@test/record-delivery-${crypto.randomUUID()}`;
+  const ctx = createVaultTestContext({
+    name: "audited-vault",
+    secrets: { key: "val" },
+  });
+  vaultTypeRegistry.register({
+    type,
+    name: "Record delivery test vault",
+    description: "In-memory vault for recordDelivery tests",
+    isBuiltIn: false,
+    createProvider: () => ctx.vault,
+  });
+  try {
+    const svc = new VaultService();
+    const auditRepo = new InMemoryVaultAuditRepository();
+    svc.setAuditRepository(auditRepo);
+    svc.registerVault({
+      name: "audited-vault",
+      type,
+      config: {},
+      auditReads: true,
+    });
+
+    await svc.recordDelivery("audited-vault", "key", "test-caller");
+
+    assertEquals(ctx.getOperations(), []);
+    assertEquals(auditRepo.entries.length, 1);
+    assertEquals(auditRepo.entries[0].action, "get");
+    assertEquals(auditRepo.entries[0].secretKey, "key");
+    assertEquals(auditRepo.entries[0].callerContext, "test-caller");
+  } finally {
+    vaultTypeRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("VaultService.recordDelivery: a refusal by the run's vault access fails before any audit entry", async () => {
+  const svc = new VaultService();
+  const auditRepo = new InMemoryVaultAuditRepository();
+  svc.setAuditRepository(auditRepo);
+  svc.registerVault({
+    name: "audited-vault",
+    type: "mock",
+    config: { key: "val" },
+    auditReads: true,
+  });
+  const narrowed = RunVaultAccess.create({
+    allowedVaults: ["elsewhere"],
+    allowListSource: "deploy",
+  });
+  await runWithVaultAccess(narrowed, async () => {
+    await assertRejects(
+      () => svc.recordDelivery("audited-vault", "key", "test-caller"),
+      VaultAccessDeniedError,
+    );
+  });
+  assertEquals(auditRepo.entries, []);
+});
+
+Deno.test("VaultService.recordDelivery: an unknown vault fails as a read of it would", async () => {
+  const svc = new VaultService();
+  await assertRejects(
+    () => svc.recordDelivery("aws", "key", "test-caller"),
+    Error,
+    "Vault 'aws' not found. No vaults are configured.",
+  );
 });

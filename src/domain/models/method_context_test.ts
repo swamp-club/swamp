@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertStrictEquals } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStrictEquals,
+} from "@std/assert";
 import { getLogger } from "@logtape/logtape";
 
 import {
@@ -30,8 +35,8 @@ import { ModelType } from "./model_type.ts";
 import type { DataQueryService } from "../data/data_query_service.ts";
 import type { DefinitionRepository } from "../definitions/repositories.ts";
 import type { OutputRepository } from "./repositories.ts";
-import type { VaultService } from "../vaults/vault_service.ts";
-import type { SecretRedactor } from "../secrets/mod.ts";
+import { VaultService } from "../vaults/vault_service.ts";
+import { SecretRedactor } from "../secrets/secret_redactor.ts";
 import type { UnifiedDataRepository } from "../data/repositories.ts";
 
 function makeCommon(
@@ -102,7 +107,7 @@ Deno.test("buildMethodContext: passes through optional common deps", () => {
   );
 
   assertStrictEquals(ctx.outputRepository, outputRepository);
-  assertStrictEquals(ctx.vaultService, vaultService);
+  assertStrictEquals(Object.getPrototypeOf(ctx.vaultService), vaultService);
   assertStrictEquals(ctx.redactor, redactor);
   assertStrictEquals(ctx.dataQueryService, dataQueryService);
 });
@@ -115,6 +120,66 @@ Deno.test("buildMethodContext: omitted optional common deps flow through as unde
   assertEquals(ctx.redactor, undefined);
   assertEquals(ctx.dataQueryService, undefined);
   assertEquals(ctx.cloudControlClientFactory, undefined);
+});
+
+Deno.test("buildMethodContext: a vault read is masked by the time the method has the value", async () => {
+  const reads: unknown[][] = [];
+  const vaultService = new VaultService();
+  vaultService.get = (...read) => {
+    reads.push(read);
+    return Promise.resolve("vault-value-1");
+  };
+  const redactor = new SecretRedactor();
+  const ctx = buildMethodContext(
+    makeCommon({ vaultService, redactor }),
+    makeInvocation(),
+  );
+  assertEquals(redactor.hasSecrets, false);
+
+  const value = await ctx.vaultService!.get("v", "k", "caller");
+
+  assertEquals(value, "vault-value-1");
+  assertEquals(redactor.redact(`got ${value}`), "got ***");
+  assertEquals(redactor.redactStored(`got ${value}`), "got vault-value-1");
+  assertEquals(reads, [["v", "k", "caller"]]);
+});
+
+Deno.test("buildMethodContext: a failed vault read keeps its error and masks nothing", async () => {
+  const refusal = new Error("refused");
+  const vaultService = new VaultService();
+  vaultService.get = () => Promise.reject(refusal);
+  const redactor = new SecretRedactor();
+  const ctx = buildMethodContext(
+    makeCommon({ vaultService, redactor }),
+    makeInvocation(),
+  );
+
+  const error = await assertRejects(() => ctx.vaultService!.get("v", "k"));
+
+  assertStrictEquals(error, refusal);
+  assertEquals(redactor.hasSecrets, false);
+});
+
+Deno.test("buildMethodContext: the method's vault service still answers as the run's own", () => {
+  const vaultService = new VaultService();
+  vaultService.getVaultNames = () => ["a", "b"];
+  const ctx = buildMethodContext(
+    makeCommon({ vaultService, redactor: new SecretRedactor() }),
+    makeInvocation(),
+  );
+
+  assert(ctx.vaultService instanceof VaultService);
+  assertEquals(ctx.vaultService.getUserVaultNames(), ["a", "b"]);
+});
+
+Deno.test("buildMethodContext: without a redactor the vault service is handed on as it is", () => {
+  const vaultService = new VaultService();
+  const ctx = buildMethodContext(
+    makeCommon({ vaultService }),
+    makeInvocation(),
+  );
+
+  assertStrictEquals(ctx.vaultService, vaultService);
 });
 
 Deno.test("buildMethodContext: passes through invocation overlay fields", () => {
@@ -181,6 +246,21 @@ Deno.test("buildMethodContext: passes through invocation overlay fields", () => 
   assertEquals(ctx.unresolvedMethodArgs, { arg: "sentinel" });
 });
 
+Deno.test("buildMethodContext: outputId becomes the context's current output id", () => {
+  const ctx = buildMethodContext(makeCommon(), {
+    ...makeInvocation(),
+    outputId: "output-1",
+  });
+
+  assertEquals(ctx._currentOutputId, "output-1");
+});
+
+Deno.test("buildMethodContext: no outputId leaves no current output id key", () => {
+  const ctx = buildMethodContext(makeCommon(), makeInvocation());
+
+  assertEquals("_currentOutputId" in ctx, false);
+});
+
 Deno.test("buildMethodContext: queryData is not populated by the factory", () => {
   // queryData is derived at the executor boundary from dataQueryService.
   // Factory output has no queryData of its own — the field is left
@@ -191,4 +271,22 @@ Deno.test("buildMethodContext: queryData is not populated by the factory", () =>
   );
 
   assertEquals(ctx.queryData, undefined);
+});
+
+Deno.test("buildMethodContext: calledBy is carried when supplied and leaves no key otherwise", () => {
+  const calledBy = {
+    kind: "behavior" as const,
+    modelType: "@acme/ledger",
+    modelName: "findings",
+    method: "record",
+  };
+
+  assertEquals(
+    buildMethodContext(makeCommon(), makeInvocation({ calledBy })).calledBy,
+    calledBy,
+  );
+  assertEquals(
+    "calledBy" in buildMethodContext(makeCommon(), makeInvocation()),
+    false,
+  );
 });

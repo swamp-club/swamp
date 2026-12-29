@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { receiptForRunView } from "../../domain/workflows/signal_wait.ts";
 import type { RunHandover } from "../../domain/workflows/run_handover.ts";
 import type { FanOutGatePrompt } from "../../domain/workflows/fan_out_gates.ts";
 import { getLogger } from "@logtape/logtape";
@@ -39,6 +40,7 @@ import type { Workflow } from "../../domain/workflows/workflow.ts";
 import { findWorkflowById } from "../../domain/workflows/workflow_lookup.ts";
 import type {
   ApprovalDecisionData,
+  SignalItem,
   WorkflowRun,
 } from "../../domain/workflows/workflow_run.ts";
 import type { StepRun } from "../../domain/workflows/workflow_run.ts";
@@ -51,6 +53,7 @@ import {
   type StepResourceRef,
 } from "../../domain/workflows/step_output_resolver.ts";
 import type { WebhookPayload } from "../../domain/expressions/model_resolver.ts";
+import { checkRunInputs } from "../../domain/workflows/run_input_check.ts";
 import type {
   ApprovalView,
   StepArtifactsData,
@@ -70,7 +73,6 @@ import {
 import {
   coerceInputTypes,
   type InputValidationError,
-  InputValidationService,
 } from "../../domain/inputs/mod.ts";
 import type { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
 import type { UnifiedDataRepository } from "../../domain/data/repositories.ts";
@@ -128,9 +130,11 @@ export type WorkflowRunEvent =
      */
     parentRunId?: string;
     workflowName: string;
+    /** the run record's start; absent from an older serve */
+    startedAt?: string;
     jobs: WorkflowRunJobInfo[];
   }
-  | { kind: "job_started"; jobId: string }
+  | { kind: "job_started"; jobId: string; startedAt?: string }
   | { kind: "job_completed"; jobId: string; status: string }
   | { kind: "job_skipped"; jobId: string }
   | Extract<
@@ -141,6 +145,7 @@ export type WorkflowRunEvent =
         | "job_fanout_waiting"
         | "job_fanout_summary"
         | "job_fanout_batch_started"
+        | "job_fanout_lane_delayed"
         | "job_fanout_halted";
     }
   >
@@ -148,6 +153,7 @@ export type WorkflowRunEvent =
     kind: "step_started";
     jobId: string;
     stepId: string;
+    startedAt?: string;
     forEachTemplate?: string;
     forEachIndex?: number;
   }
@@ -190,6 +196,7 @@ export type WorkflowRunEvent =
     waitId: string;
     deadline: string;
     key?: string;
+    scope?: string;
   }
   | {
     kind: "step_failed";
@@ -224,6 +231,15 @@ export type WorkflowRunEvent =
     stepId: string;
     modelName: string;
     envVars: EnvVarUsageDetail[];
+    message: string;
+  }
+  | {
+    /** the behavior existed, so the step's definitionTags were not set on it */
+    kind: "definition_tags_not_applied";
+    jobId: string;
+    stepId: string;
+    definitionName: string;
+    tagKeys: string[];
     message: string;
   }
   | {
@@ -316,7 +332,7 @@ export type WorkflowRunEvent =
      * set when the run suspended on a step waiting for a signal; jobId and
      * stepId are then that step
      */
-    wait?: { id: string; deadline: string; key?: string };
+    wait?: { id: string; deadline: string; key?: string; scope?: string };
     /**
      * open signal waits held by nested runs, each at the innermost run that has
      * to act; a run on a server learns of them only here, as
@@ -335,12 +351,14 @@ export interface NestedSignalWaitData {
   waitId: string;
   deadline: string;
   key?: string;
+  scope?: string;
 }
 
 export interface WaitKeyHolder {
   workflowId: string;
   workflowName: string;
   key: string;
+  scope?: string;
   runId: string;
   stepName: string;
   waitId: string;
@@ -446,8 +464,12 @@ export interface WorkflowRunInput {
   /** serve-internal: the name serve knows for initiatedBy; never set from a client */
   initiatedByUsername?: string;
   startKey?: RunStartKeyData;
+  /** serve-internal: the item a signal started the run for; never set from a client */
+  signalItem?: SignalItem;
   /** serve-internal: the id a webhook delivery was told; never set from a client */
   runId?: string;
+  /** serve-internal: refuses the run rather than starting it under another id */
+  runIdRequired?: boolean;
   instanceId?: string;
   triggerSource?: string;
   noSupersede?: boolean;
@@ -502,6 +524,7 @@ function mapApprovalDecision(
         ? { approvedByUsername: decision.decidedByUsername }
         : {}),
       approvedAt: decision.decidedAt,
+      ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
       ...(decision.client !== undefined ? { client: decision.client } : {}),
     };
     if (stepStartedAt) {
@@ -903,10 +926,11 @@ export function toRunData(
               ...(step.signalWait.key !== undefined
                 ? { key: step.signalWait.key }
                 : {}),
-              // as stored, heldAsPending included: the run view is the one
-              // place that shows it
+              ...(step.signalWait.scope !== undefined
+                ? { scope: step.signalWait.scope }
+                : {}),
               ...(step.signalWait.receipt
-                ? { receipt: { ...step.signalWait.receipt } }
+                ? { receipt: receiptForRunView(step.signalWait.receipt) }
                 : {}),
             };
           }
@@ -1005,6 +1029,7 @@ export function mapWorkflowExecutionEvent(
           ? { parentRunId: event.parentRunId }
           : {}),
         workflowName: event.workflowName,
+        startedAt: event.startedAt,
         jobs: event.jobs.map((j) => ({
           id: j.id,
           stepCount: j.stepCount,
@@ -1084,6 +1109,7 @@ export function mapWorkflowExecutionEvent(
     case "job_fanout_waiting":
     case "job_fanout_summary":
     case "job_fanout_batch_started":
+    case "job_fanout_lane_delayed":
     case "job_fanout_halted":
     case "step_started":
     case "step_skipped":
@@ -1092,6 +1118,7 @@ export function mapWorkflowExecutionEvent(
     case "step_queued":
     case "step_target_disconnected":
     case "env_var_warning":
+    case "definition_tags_not_applied":
     case "method_output":
     case "method_event":
     case "assert_result":
@@ -1172,19 +1199,7 @@ export async function* workflowRun(
           }
 
           if (workflow.inputs && !input.lastEvaluated) {
-            const coercedInputs = coerceInputTypes(
-              input.inputs ?? {},
-              workflow.inputs,
-            );
-            const validationService = new InputValidationService();
-            const inputsWithDefaults = validationService.applyDefaults(
-              coercedInputs,
-              workflow.inputs,
-            );
-            const result = validationService.validate(
-              inputsWithDefaults,
-              workflow.inputs,
-            );
+            const result = checkRunInputs(input.inputs ?? {}, workflow.inputs);
             if (!result.valid) {
               yield {
                 kind: "error",
@@ -1192,7 +1207,7 @@ export async function* workflowRun(
               };
               return;
             }
-            resolvedInput = { ...input, inputs: inputsWithDefaults };
+            resolvedInput = { ...input, inputs: result.inputs };
           } else if (workflow.inputs) {
             resolvedInput = {
               ...input,
@@ -1304,7 +1319,9 @@ export async function* workflowRun(
                   client: resolvedInput.client,
                   initiatedByUsername: resolvedInput.initiatedByUsername,
                   startKey: resolvedInput.startKey,
+                  signalItem: resolvedInput.signalItem,
                   runId: resolvedInput.runId,
+                  runIdRequired: resolvedInput.runIdRequired,
                   instanceId: resolvedInput.instanceId,
                   triggerSource: resolvedInput.triggerSource,
                 }),

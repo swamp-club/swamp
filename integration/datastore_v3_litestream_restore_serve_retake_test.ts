@@ -32,11 +32,11 @@ import {
 
 Deno.test({
   name:
-    "v3 restore: serve's retake after another checkout wrote restores into its open store",
+    "v3 restore: serve's retake after another checkout wrote restores into its open store, by rename",
   ignore,
   async fn() {
     await withMachines(async (world) => {
-      const serve = await world.machine("serve");
+      const serve = await world.machine("serve", { captureSpans: true });
       await serve.send({ kind: "lease", ttlMs: 1_500, retake: true });
       await serve.send({ kind: "write", commits: 1, close: false });
       await serve.send({ kind: "upkeep", probeMs: 300 });
@@ -45,8 +45,9 @@ Deno.test({
         "serve's head",
       );
       const fence = await serve.send({ kind: "fence" }) as number;
-      const paused = serve.send({ kind: "pause", ms: STALL_MS });
+      // started before the stall, which a slow Worker load could outlast
       const other = await world.machine("other");
+      const paused = serve.send({ kind: "pause", ms: STALL_MS });
       await other.send({ kind: "write", commits: 2, close: true });
       await paused;
       // serve's renewal finds the lease lost and retakes it, restoring the
@@ -57,6 +58,7 @@ Deno.test({
         "serve's retake",
       );
       await serve.send({ kind: "write", commits: 1, close: false });
+      assertEquals(await serve.send({ kind: "installMethods" }), ["rename"]);
       await serve.send({ kind: "stopUpkeep" });
       await serve.send({ kind: "close" });
       const c = await world.machine("c");
@@ -79,13 +81,18 @@ Deno.test({
         async () => (await world.lineages()).current !== undefined,
         "serve's head",
       );
-      const paused = serve.send({ kind: "pause", ms: STALL_MS });
+      // started before the stall, which a slow Worker load could outlast
       const other = await world.machine("other");
+      // asked before the stall: a stalled serve answers only once its overdue
+      // upkeep may already have restored past the lock
+      const lockPath = await serve.send({ kind: "restoreLock" }) as string;
+      const paused = serve.send({ kind: "pause", ms: STALL_MS });
       await other.send({ kind: "write", commits: 2, close: true });
-      const lock = await Deno.open(
-        await serve.send({ kind: "restoreLock" }) as string,
-        { read: true, write: true, create: true },
-      );
+      const lock = await Deno.open(lockPath, {
+        read: true,
+        write: true,
+        create: true,
+      });
       await lock.lock(true);
       try {
         await paused;
@@ -93,13 +100,16 @@ Deno.test({
         // is not current until the restore lands.
         // The lost lease's refusal names the fence that took over; the
         // retaken lease's, on a copy not yet current, names none.
+        let last: unknown;
         await waitFor(async () => {
-          const refused = await serve.send({ kind: "tryCommit" });
+          const refused = last = await serve.send({ kind: "tryCommit" });
           return typeof refused === "string" &&
             refused.includes("took over") && !refused.includes("(fence ") &&
             refused.includes("still being brought up to date") &&
             !refused.includes("Another swamp process");
-        }, "a commit refused after the retake");
+        }, "a commit refused after the retake").catch((error) => {
+          throw new Error(`${error.message}; the last answer was: ${last}`);
+        });
         const gc = await serve.send({ kind: "gc" }) as string | null;
         assert(gc !== null && gc.includes("made current"), `gc: ${gc}`);
       } finally {

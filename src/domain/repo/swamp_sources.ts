@@ -31,6 +31,8 @@ export type ExtensionKind =
   | "datastores"
   | "reports"
   | "webhooks"
+  | "auditSinks"
+  | "eventSources"
   | "workflows";
 
 export const EXTENSION_KINDS: readonly ExtensionKind[] = [
@@ -39,8 +41,17 @@ export const EXTENSION_KINDS: readonly ExtensionKind[] = [
   "datastores",
   "reports",
   "webhooks",
+  "auditSinks",
+  "eventSources",
   "workflows",
 ] as const;
+
+/** every kind an extension can ship, as the registry names them */
+export const EXTENSION_CONTENT_TYPES: readonly string[] = [
+  ...EXTENSION_KINDS,
+  "skills",
+  "apps",
+];
 
 /** behaviors is stored as models; every other value is returned unchanged */
 export function canonicalExtensionKind(kind: string): string {
@@ -78,6 +89,8 @@ export interface ResolvedSourceDirs {
   datastoresDir?: string;
   reportsDir?: string;
   webhooksDir?: string;
+  auditSinksDir?: string;
+  eventSourcesDir?: string;
   workflowsDir?: string;
 }
 
@@ -87,6 +100,8 @@ const ExtensionKindSchema = z.enum([
   "datastores",
   "reports",
   "webhooks",
+  "auditSinks",
+  "eventSources",
   "workflows",
 ]);
 
@@ -150,6 +165,8 @@ export const EXTENSION_EXPORT_NAMES: Record<
   datastores: ["datastore"],
   reports: ["report"],
   webhooks: ["webhook"],
+  auditSinks: ["auditSink"],
+  eventSources: ["eventSource"],
 } as const;
 
 /**

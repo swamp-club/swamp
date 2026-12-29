@@ -51,3 +51,20 @@ Deno.test("capabilityKey: distinct sets never share a key", () => {
     }),
   );
 });
+
+Deno.test("capabilityKey: a type-wide entry never shares a key with a named one", () => {
+  const text = fc.string({ minLength: 1, maxLength: 12 });
+  fc.assert(
+    fc.property(text, text, text, names, (behavior, typeA, typeB, methods) => {
+      const of = (entry: { behavior?: string; type: string }) =>
+        capabilityKey(
+          { capabilities: [], run: [], methods: [{ ...entry, methods }] },
+          "local",
+        );
+      assertEquals(
+        of({ type: typeA }) === of({ behavior, type: typeB }),
+        false,
+      );
+    }),
+  );
+});

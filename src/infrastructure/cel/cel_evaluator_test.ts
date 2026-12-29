@@ -38,6 +38,7 @@ import {
 import { transformHyphenatedModelRefs } from "../../domain/expressions/expression_parser.ts";
 import type { ExpressionContext } from "../../domain/expressions/model_resolver.ts";
 import type { DataRecord } from "../../domain/data/data_record.ts";
+import { attachStepOutputSources } from "../../domain/expressions/step_output_sources.ts";
 
 Deno.test("CelEvaluator: only missing top-level input and env bindings are unbound errors", async () => {
   const evaluator = new CelEvaluator();
@@ -2126,6 +2127,84 @@ Deno.test("CelEvaluator: literal() text is not rewritten as a hyphenated model r
   );
 });
 
+Deno.test("CelEvaluator: now() is the evaluation instant, rendered as its ISO 8601 string", async () => {
+  const evaluator = new CelEvaluator();
+  for (
+    const evaluate of [
+      (cel: string) => evaluator.evaluate(cel, {}),
+      (cel: string) => evaluator.evaluateAsync(cel, {}),
+    ]
+  ) {
+    const before = Date.now();
+    const value = await evaluate("now()");
+    const after = Date.now();
+    assertEquals(typeof value, "string");
+    const instant = Date.parse(value as string);
+    assertEquals(new Date(instant).toISOString(), value);
+    assertEquals(instant >= before && instant <= after, true);
+  }
+});
+
+Deno.test("CelEvaluator: now() offsets with duration() and formats with a strftime layout", () => {
+  const evaluator = new CelEvaluator();
+  const before = new Date();
+  const since = evaluator.evaluate(
+    "(now() - duration('72h')).format('%Y-%m-%d')",
+    {},
+  );
+  const after = new Date();
+  const threeDaysBefore = (d: Date) =>
+    new Date(d.getTime() - 72 * 3_600_000).toISOString().slice(0, 10);
+  assertEquals(
+    [threeDaysBefore(before), threeDaysBefore(after)].includes(since as string),
+    true,
+  );
+  assertEquals(
+    evaluator.evaluate("now() - duration('1h') < now()", {}),
+    true,
+  );
+});
+
+Deno.test("CelEvaluator: format reads its layout and zone from bindings", () => {
+  const evaluator = new CelEvaluator();
+  assertEquals(
+    evaluator.evaluate(
+      "timestamp(inputs.at).format(inputs.layout, inputs.zone)",
+      {
+        inputs: {
+          at: "2026-07-01T12:00:00Z",
+          layout: "%F %H:%M %z",
+          zone: "Europe/London",
+        },
+      },
+    ),
+    "2026-07-01 13:00 +0100",
+  );
+});
+
+Deno.test("CelEvaluator: an unsupported format directive or unknown zone is an evaluation error", async () => {
+  const evaluator = new CelEvaluator();
+  assertThrows(
+    () => evaluator.evaluate("now().format('%Q')", {}),
+    Error,
+    "unsupported directive %Q",
+  );
+  await assertRejects(
+    () => evaluator.evaluateAsync("now().format('%F', 'Mars/Olympus')", {}),
+    Error,
+    'unknown time zone "Mars/Olympus"',
+  );
+});
+
+Deno.test("createExtensionCelEnvironment: does NOT pre-register now() or format", () => {
+  const env = createExtensionCelEnvironment();
+  assertThrows(() => env.evaluate("now()"), Error);
+  assertThrows(
+    () => env.evaluate("timestamp('2026-01-01T00:00:00Z').format('%F')"),
+    Error,
+  );
+});
+
 Deno.test("createExtensionCelEnvironment: does NOT pre-register literal()", () => {
   const env = createExtensionCelEnvironment();
   assertThrows(() => env.evaluate("literal('x')"), Error);
@@ -2247,4 +2326,38 @@ Deno.test("evaluate: does not call data.prepare", () => {
     [3],
   );
   assertEquals(called, false);
+});
+
+Deno.test("CelEvaluator: reading the outputs of a step that wrote a resource too large to load fails naming it, synchronously and asynchronously", async () => {
+  const evaluator = new CelEvaluator();
+  const write = attachStepOutputSources(
+    { status: "succeeded", outputs: undefined },
+    [{
+      path: [],
+      records: [{
+        id: "r-big",
+        name: "blob",
+        version: 3,
+        namespace: "",
+        modelName: "big",
+        tags: {},
+        attributes: {},
+        tooLargeToLoad: { bytes: 570_000_048, reason: "text-length" },
+      }],
+    }],
+  );
+  const context = { steps: { write } };
+  const message =
+    "Cannot load big/blob@v3: it is 543.6 MiB (570000048 bytes), more than swamp can load as text";
+  assertThrows(
+    () => evaluator.evaluate("steps.write.outputs.marker", context),
+    InvalidExpressionError,
+    message,
+  );
+  await assertRejects(
+    () => evaluator.evaluateAsync("steps.write.outputs.marker", context),
+    InvalidExpressionError,
+    message,
+  );
+  assertEquals(evaluator.evaluate("steps.write.status", context), "succeeded");
 });

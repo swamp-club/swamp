@@ -60,7 +60,21 @@ list comes from the `npm:` imports in the root's and each workspace member's
 `deno.json` or `deno.jsonc`, plus their `package.json` dependencies, and the
 build fails if the bundle's source maps show a file from Deno's npm cache (any
 registry) or a `node_modules` directory, which means a package was inlined
-anyway. The bundle lands in `build/bundle/`, which a bundled build removes when
+anyway. The exception is `INLINED_NPM_PACKAGES` in `scripts/compile.ts`: a
+package listed there is bundled into swamp's own chunks, and only the code it
+uses ships, instead of its whole npm folder with source maps, a CommonJS copy
+and type declarations. List a package only when it bundles without unresolved
+imports and its folder is much larger than the code it runs; the MCP SDK,
+OpenTelemetry, `@babel/parser` and `beautiful-mermaid` save about 28 MB this
+way. A dependency of a listed package goes on the list only once its code
+reaches the bundle (the check above names it), so one that tree-shaking drops,
+such as `protobufjs`, stays off. CommonJS packages are fine imported
+statically, but `deno bundle` gives a CommonJS module that swamp loads with
+`import()` only a default export, so the build refuses such a chunk; import a
+lazily loaded CommonJS package through a local module that re-exports what
+swamp uses, as `src/infrastructure/tracing/otel_commonjs.ts` does. Deno
+resolves a package with an `exports` map to its CommonJS build even when it
+ships ESM. The `--no-bundle` fallback still embeds the whole folder. The bundle lands in `build/bundle/`, which a bundled build removes when
 it ends, pass or fail. Its linked source maps are embedded, so stack traces
 name source files.
 
@@ -85,9 +99,13 @@ deno run bench-startup ../bin/swamp-pr --runs 9
 It creates a scratch repo (a `command/shell` behavior and a one-step workflow),
 runs a fixed command set and prints a markdown table of medians, ready to paste
 into the PR: `version`, `--help`, `help data get`, `data get`, `behavior run`,
-`workflow run`, and the telemetry sender entry. The sender is started with a
-random lock token no lock file holds, so it exits right after dispatch, which is
-the cost a command pays to start it.
+`workflow run`, the telemetry sender, the Litestream supervisor and the bundle
+probe host. The sender is started with a random lock token no lock file holds,
+so it exits right after dispatch, which is the cost a command pays to start it.
+The supervisor and the probe host are started with their marker alone, so each
+loads its runner and exits 2, for missing options and a missing
+`SWAMP_BUNDLE_PROBE_FRAME` respectively; the bench expects that code for those
+rows.
 
 - **Cold** deletes the binary's V8 code cache before each run. The operating
   system's file cache stays warm, so cold is not a first boot after a restart.

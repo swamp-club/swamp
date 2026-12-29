@@ -17,7 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import {
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
+import { UserError } from "../errors.ts";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { z } from "zod";
 import {
@@ -26,6 +32,7 @@ import {
   getExtensionMemberCollisions,
   modelKindAdapter,
   removeAttachedExtensionsForType,
+  shippableExtensionMembers,
 } from "./model_kind_adapter.ts";
 import { basename, join } from "@std/path";
 import { ExtensionCatalogStore } from "../../infrastructure/persistence/extension_catalog_store.ts";
@@ -36,6 +43,7 @@ import {
 import { ModelType } from "../models/model_type.ts";
 import type { ExtensionContributor } from "./extension_precedence.ts";
 import { modelRegistry, resolveMethodKind } from "../models/model.ts";
+import { isInvalidLifecycle, resolveLifecycle } from "../models/lifecycle.ts";
 import type { DenoRuntime } from "../runtime/deno_runtime.ts";
 import type { RegistrationContext } from "./kind_adapter.ts";
 import {
@@ -482,6 +490,116 @@ Deno.test("processSecondaryExport: no collision — all methods merged normally"
   }
 });
 
+Deno.test("register: a lifecycle with only known keys raises no unknown_field warning", () => {
+  const type = `@test/clean-lifecycle-${crypto.randomUUID().slice(0, 8)}`;
+  resetExtensionLoadWarnings();
+  const exported = makeValidModel({
+    type,
+    lifecycle: {
+      states: ["draft", "done"],
+      transitions: { greet: { from: ["draft"], to: "done" } },
+    },
+  });
+  const validated = modelKindAdapter.validatePrimaryExport(exported);
+  assertEquals(validated.success, true);
+  try {
+    modelKindAdapter.register(
+      type,
+      (validated as { data: Record<string, unknown> }).data,
+      { model: exported },
+      {
+        absolutePath: "/ext/clean.ts",
+        denoPath: "/usr/bin/false",
+        denoRuntime: {
+          ensureDeno: () => Promise.resolve("/usr/bin/false"),
+          getDenoEnv: () => ({}),
+        },
+        repoDir: null,
+      },
+    );
+    assertEquals(modelRegistry.get(type)?.lifecycle?.initial, "draft");
+    assertEquals(
+      getExtensionLoadWarnings().filter((w) =>
+        w.category === "LifecycleUnknownField"
+      ),
+      [],
+    );
+  } finally {
+    modelRegistry.invalidateType(type);
+    resetExtensionLoadWarnings();
+  }
+});
+
+Deno.test('register: only definedBy "admin" has an effect, and any other value still loads', () => {
+  for (const definedBy of ["admin", "platform-team", { name: "x" }, null]) {
+    const type = `@test/defined-by-${crypto.randomUUID().slice(0, 8)}`;
+    const validated = modelKindAdapter.validatePrimaryExport(
+      makeValidModel({ type, definedBy }),
+    );
+    assertEquals(validated.success, true);
+    try {
+      modelKindAdapter.register(
+        type,
+        (validated as { data: Record<string, unknown> }).data,
+        {},
+        {
+          absolutePath: "/ext/defined-by.ts",
+          denoPath: "/usr/bin/false",
+          denoRuntime: {
+            ensureDeno: () => Promise.resolve("/usr/bin/false"),
+            getDenoEnv: () => ({}),
+          },
+          repoDir: null,
+        },
+      );
+      assertEquals(
+        modelRegistry.get(type)?.definedBy,
+        definedBy === "admin" ? "admin" : undefined,
+      );
+    } finally {
+      modelRegistry.invalidateType(type);
+    }
+  }
+});
+
+Deno.test("processSecondaryExport: a lifecycle attached to several types with an unknown key attaches and warns once", () => {
+  const id = crypto.randomUUID().slice(0, 8);
+  const types = [`@test/attach-a-${id}`, `@test/attach-b-${id}`];
+  resetExtensionLoadWarnings();
+  try {
+    const result = {
+      loaded: [] as string[],
+      extended: [] as string[],
+      failed: [] as { file: string; error: string }[],
+    };
+    modelKindAdapter.processSecondaryExport!(
+      "extensions/models/attach.ts",
+      {
+        type: types,
+        lifecycle: {
+          states: ["open", "closed"],
+          transitions: { close: { from: ["open"], to: "closed" } },
+          timers: [{ in: "open", after: "72h", run: "close", every: "1h" }],
+        },
+      },
+      result,
+      localContributor("/repo/extensions/models/attach.ts"),
+    );
+    assertEquals(result.failed, []);
+    assertEquals(result.extended, ["extensions/models/attach.ts"]);
+    const warnings = getExtensionLoadWarnings().filter((w) =>
+      w.category === "LifecycleUnknownField"
+    );
+    assertEquals(warnings.length, 1);
+    assertEquals(warnings[0].file, "/repo/extensions/models/attach.ts");
+    assertEquals(warnings[0].kind, "extension");
+    assertStringIncludes(warnings[0].error, "timers.0.every");
+  } finally {
+    for (const type of types) removeAttachedExtensionsForType(type);
+    resetExtensionLoadWarnings();
+  }
+});
+
 Deno.test("register: a method kind declared by an extension model is kept", () => {
   const type = `@test/declared-kind-${crypto.randomUUID().slice(0, 8)}`;
   const stubDenoRuntime: DenoRuntime = {
@@ -524,6 +642,120 @@ Deno.test("register: a method kind declared by an extension model is kept", () =
     });
   } finally {
     modelRegistry.invalidateType(type);
+  }
+});
+
+function registerStandalone(
+  type: string,
+  methods: Record<string, unknown>,
+): void {
+  const stubDenoRuntime: DenoRuntime = {
+    ensureDeno: () => Promise.resolve("/usr/bin/false"),
+    getDenoEnv: () => ({}),
+  };
+  const validated = modelKindAdapter.validatePrimaryExport(
+    makeValidModel({ type, methods }),
+  );
+  assertEquals(validated.success, true);
+  modelKindAdapter.register(
+    type,
+    (validated as { data: Record<string, unknown> }).data,
+    {},
+    {
+      absolutePath: "/ext/standalone.ts",
+      denoPath: "/usr/bin/false",
+      denoRuntime: stubDenoRuntime,
+      repoDir: null,
+    },
+  );
+}
+
+function runRegistered(type: string, method: string) {
+  const execute = modelRegistry.get(type)?.methods[method]?.execute;
+  if (!execute) throw new Error(`${type} has no method ${method}`);
+  return execute({}, {} as Parameters<typeof execute>[1]);
+}
+
+Deno.test("register: a method that returns nothing resolves with no data handles", async () => {
+  const type = `@test/no-return-${crypto.randomUUID().slice(0, 8)}`;
+  let ran = 0;
+  try {
+    registerStandalone(type, {
+      none: {
+        description: "Side effect only",
+        arguments: testArgs,
+        execute: () => {
+          ran++;
+          return Promise.resolve(undefined);
+        },
+      },
+      nil: {
+        description: "Side effect only, returns null",
+        arguments: testArgs,
+        execute: () => {
+          ran++;
+          return Promise.resolve(null);
+        },
+      },
+    });
+
+    assertEquals((await runRegistered(type, "none")).dataHandles, undefined);
+    assertEquals((await runRegistered(type, "nil")).dataHandles, undefined);
+    assertEquals(ran, 2);
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("register: a method's returned data handles pass through unchanged", async () => {
+  const type = `@test/handles-${crypto.randomUUID().slice(0, 8)}`;
+  const handles = [{ name: "out", specName: "out", kind: "resource" }];
+  try {
+    registerStandalone(type, {
+      produce: {
+        description: "Returns a handle",
+        arguments: testArgs,
+        execute: () => Promise.resolve({ dataHandles: handles }),
+      },
+    });
+
+    assertEquals((await runRegistered(type, "produce")).dataHandles, handles);
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("processSecondaryExport: an attached method that returns nothing resolves with no data handles", async () => {
+  const type = `@test/attached-no-return-${crypto.randomUUID().slice(0, 8)}`;
+  resetExtensionLoadWarnings();
+  registerTestModel(type, { run: true });
+  try {
+    const result = {
+      loaded: [] as string[],
+      extended: [] as string[],
+      failed: [] as { file: string; error: string }[],
+    };
+    modelKindAdapter.processSecondaryExport!(
+      "extensions/models/side_effect.ts",
+      {
+        type,
+        methods: [{
+          touch: {
+            description: "Side effect only",
+            arguments: testArgs,
+            execute: () => Promise.resolve(undefined),
+          },
+        }],
+      },
+      result,
+      localContributor("/repo/extensions/models/side_effect.ts"),
+    );
+
+    assertEquals(result.failed, []);
+    assertEquals((await runRegistered(type, "touch")).dataHandles, undefined);
+  } finally {
+    modelRegistry.invalidateType(type);
+    resetExtensionLoadWarnings();
   }
 });
 
@@ -1479,4 +1711,704 @@ Deno.test("register: a manifest corrupted after registration declares nothing an
   } finally {
     await reset();
   }
+});
+
+function addOnSource(
+  absolutePath: string,
+  snapshot?: { files: string[]; signature: string },
+): RegistrationContext {
+  return {
+    absolutePath,
+    denoPath: "/usr/bin/false",
+    denoRuntime: {
+      ensureDeno: () => Promise.resolve("/usr/bin/false"),
+      getDenoEnv: () => ({}),
+    },
+    repoDir: null,
+    sourceSnapshot: snapshot,
+  };
+}
+
+function attachWithSource(
+  sourcePath: string,
+  exported: Record<string, unknown>,
+  source: RegistrationContext = addOnSource(sourcePath),
+) {
+  const result = newResult();
+  modelKindAdapter.processSecondaryExport!(
+    sourcePath,
+    exported,
+    result,
+    contributorAt(sourcePath),
+    undefined,
+    source,
+  );
+  return result;
+}
+
+const auditSpec = {
+  schema: z.object({}),
+  lifetime: "infinite",
+  garbageCollection: 1,
+};
+
+Deno.test("shippableExtensionMembers: lists each add-on file once with the methods and resource specs it won", () => {
+  withPrecedenceType((type) => {
+    attachWithSource(LOCAL_AA, {
+      ...makeExtension(type, ["probe", "extra"]),
+      resources: { audit: auditSpec },
+    });
+    const shipped = shippableExtensionMembers(type);
+    assertEquals(
+      shipped.map(({ sourcePath, methods, resources }) => ({
+        sourcePath,
+        methods,
+        resources,
+      })),
+      [{
+        sourcePath: LOCAL_AA,
+        methods: ["extra", "probe"],
+        resources: ["audit"],
+      }],
+    );
+  });
+});
+
+Deno.test("shippableExtensionMembers: only the winning add-on of a collision ships the member", () => {
+  withPrecedenceType((type) => {
+    attachWithSource(LOCAL_ZZ, makeExtension(type, ["probe", "zzOnly"]));
+    attachWithSource(LOCAL_AA, makeExtension(type, ["probe"]));
+    assertEquals(
+      shippableExtensionMembers(type).map(({ sourcePath, methods }) => ({
+        sourcePath,
+        methods,
+      })),
+      [
+        { sourcePath: LOCAL_AA, methods: ["probe"] },
+        { sourcePath: LOCAL_ZZ, methods: ["zzOnly"] },
+      ],
+    );
+  });
+});
+
+Deno.test("shippableExtensionMembers: a member the base type already defines never ships", () => {
+  withPrecedenceType((type) => {
+    attachWithSource(LOCAL_AA, makeExtension(type, ["get"]));
+    assertEquals(shippableExtensionMembers(type), []);
+  });
+});
+
+Deno.test("shippableExtensionMembers: checks are not shipped", () => {
+  withPrecedenceType((type) => {
+    attachWithSource(LOCAL_AA, {
+      type,
+      methods: [],
+      checks: [{
+        guard: {
+          description: "guard",
+          execute: () => Promise.resolve({ pass: true }),
+        },
+      }],
+    });
+    assertEquals(modelRegistry.get(type)?.checks?.guard !== undefined, true);
+    assertEquals(shippableExtensionMembers(type), []);
+  });
+});
+
+Deno.test("shippableExtensionMembers: an attach without a source ships nothing", () => {
+  withPrecedenceType((type) => {
+    attach(type, LOCAL_AA, "aa");
+    assertEquals(probeDescription(type), "probe from aa");
+    assertEquals(shippableExtensionMembers(type), []);
+  });
+});
+
+Deno.test("shippableExtensionMembers: a removed add-on stops shipping", () => {
+  withPrecedenceType((type) => {
+    attachWithSource(LOCAL_AA, makeExtension(type, ["probe"]));
+    detachExtensionSources(type, (path) => path === LOCAL_AA);
+    assertEquals(shippableExtensionMembers(type), []);
+  });
+});
+
+Deno.test("shippableExtensionMembers: a merge that throws leaves nothing to ship", () => {
+  withPrecedenceType((type) => {
+    const original = modelRegistry.applyExtensionMembers;
+    modelRegistry.applyExtensionMembers = () => {
+      throw new Error("merge refused");
+    };
+    try {
+      const result = attachWithSource(LOCAL_AA, makeExtension(type, ["probe"]));
+      assertEquals(result.failed.length, 1);
+    } finally {
+      modelRegistry.applyExtensionMembers = original;
+    }
+    assertEquals(shippableExtensionMembers(type), []);
+  });
+});
+
+Deno.test("shippableExtensionMembers: a re-attached file ships its new source with only the members that source still exports", () => {
+  withPrecedenceType((type) => {
+    attachWithSource(LOCAL_AA, makeExtension(type, ["keep", "probe"]));
+    const first = shippableExtensionMembers(type)[0].bundleSource;
+    attachWithSource(LOCAL_AA, makeExtension(type, ["probe"]));
+    const shipped = shippableExtensionMembers(type);
+    assertEquals(shipped.length, 1);
+    assertEquals(shipped[0].bundleSource === first, false);
+    assertEquals(shipped[0].methods, ["probe"]);
+  });
+});
+
+Deno.test("shippableExtensionMembers: an add-on edited on disk after attach refuses to bundle, naming no path", async () => {
+  const type = `@test/precedence-${crypto.randomUUID().slice(0, 8)}`;
+  registerTestModel(type, { get: true });
+  try {
+    attachWithSource(
+      LOCAL_AA,
+      makeExtension(type, ["probe"]),
+      addOnSource(LOCAL_AA, { files: [LOCAL_AA], signature: "as-loaded" }),
+    );
+    const [shipped] = shippableExtensionMembers(type);
+    const error = await assertRejects(() => shipped.bundleSource());
+    assertEquals((error as Error).name, "StaleExtensionSourceError");
+    assertStringIncludes(
+      (error as Error).message,
+      `An add-on to behavior type ${type}`,
+    );
+    assertEquals((error as Error).message.includes(LOCAL_AA), false);
+  } finally {
+    modelRegistry.invalidateType(type);
+    removeAttachedExtensionsForType(type);
+    resetExtensionLoadWarnings();
+  }
+});
+
+Deno.test("shippableExtensionMembers: a member the registry no longer holds does not ship", () => {
+  withPrecedenceType((type) => {
+    attachWithSource(LOCAL_AA, makeExtension(type, ["probe"]));
+    modelRegistry.invalidateType(type);
+    registerTestModel(type, { get: true });
+    assertEquals(shippableExtensionMembers(type), []);
+  });
+});
+
+const LIFECYCLE = {
+  states: ["draft", "done"],
+  initial: "draft",
+  final: ["done"],
+  transitions: { greet: { from: ["draft"], to: "done" } },
+};
+
+function lifecycleRegistrationContext(): RegistrationContext {
+  return {
+    absolutePath: "/ext/lifecycle_model.ts",
+    denoPath: "/usr/bin/false",
+    denoRuntime: {
+      ensureDeno: () => Promise.resolve("/usr/bin/false"),
+      getDenoEnv: () => ({}),
+    },
+    repoDir: null,
+  };
+}
+
+function registerUserModel(type: string, lifecycle: unknown): void {
+  const validated = modelKindAdapter.validatePrimaryExport(
+    makeValidModel({ type, lifecycle }),
+  );
+  assertEquals(validated.success, true);
+  modelKindAdapter.register(
+    type,
+    (validated as { data: Record<string, unknown> }).data,
+    {},
+    lifecycleRegistrationContext(),
+  );
+}
+
+Deno.test("validatePrimaryExport: a model with a lifecycle passes", () => {
+  const result = modelKindAdapter.validatePrimaryExport(
+    makeValidModel({ lifecycle: LIFECYCLE }),
+  );
+  assertEquals(result.success, true);
+});
+
+Deno.test("validatePrimaryExport: a malformed lifecycle is refused", () => {
+  const result = modelKindAdapter.validatePrimaryExport(
+    makeValidModel({
+      lifecycle: { ...LIFECYCLE, transitions: { greet: { from: "draft" } } },
+    }),
+  );
+  assertEquals(result.success, false);
+});
+
+Deno.test("register: an extension model carries its lifecycle to the registered type", () => {
+  const type = `@test/lifecycle-${crypto.randomUUID().slice(0, 8)}`;
+  try {
+    registerUserModel(type, LIFECYCLE);
+    assertEquals(modelRegistry.get(type)?.lifecycle, LIFECYCLE);
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("register: a lifecycle without initial or final registers with the first state as initial and the states no method leaves as final", () => {
+  const type = `@test/lifecycle-${crypto.randomUUID().slice(0, 8)}`;
+  try {
+    registerUserModel(type, {
+      states: LIFECYCLE.states,
+      transitions: LIFECYCLE.transitions,
+    });
+    assertEquals(modelRegistry.get(type)?.lifecycle, LIFECYCLE);
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("validateSecondaryExport: an attached lifecycle without initial or final gets the same defaults", () => {
+  const result = modelKindAdapter.validateSecondaryExport!({
+    type: "@test/target",
+    lifecycle: { states: LIFECYCLE.states, transitions: LIFECYCLE.transitions },
+  });
+  if (!result.success) throw result.error;
+  assertEquals(result.data.lifecycle, LIFECYCLE);
+});
+
+Deno.test("register: an extension model with an invalid lifecycle is refused", () => {
+  const type = `@test/lifecycle-${crypto.randomUUID().slice(0, 8)}`;
+  try {
+    const error = assertThrows(
+      () => registerUserModel(type, { ...LIFECYCLE, initial: "missing" }),
+      UserError,
+    );
+    assertEquals((error as UserError).code, "lifecycle_invalid");
+    assertStringIncludes(error.message, 'Initial state "missing"');
+    assertEquals(modelRegistry.has(type), false);
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("modelKindAdapter.attachesLifecycle: any lifecycle key of an extension file counts, whatever its value; only a spread hides it", () => {
+  const ext = (body: string) =>
+    `export const extension = {\n  type: "@test/t",\n${body}\n};\n`;
+  const attaches = modelKindAdapter.attachesLifecycle!;
+  assertEquals(attaches(ext(`  lifecycle: { states: ["a"] },`)), true);
+  assertEquals(attaches(ext(`  lifecycle: sharedLifecycle,`)), true);
+  assertEquals(attaches(ext(`  lifecycle: makeLifecycle(),`)), true);
+  assertEquals(attaches(ext(`  "lifecycle": {},`)), true);
+  assertEquals(attaches(ext(`  lifecycle,`)), true);
+  assertEquals(attaches(ext(`  methods: [],\n  lifecycle`)), true);
+  assertEquals(attaches(ext(`  ...withLifecycle,`)), false);
+  assertEquals(attaches(ext(`  methods: [],`)), false);
+  assertEquals(attaches(ext(`  // reads context.lifecycle.state`)), false);
+  assertEquals(attaches(ext(`  // lifecycle: later`)), false);
+  assertEquals(attaches(ext(`  /* lifecycle: {} */ methods: [],`)), false);
+  assertEquals(attaches(ext(`  description: "lifecycle: none",`)), false);
+  assertEquals(
+    attaches(
+      ext(
+        `  methods: [{ go: { arguments: z.object({ lifecycle: z.string() }) } }],`,
+      ),
+    ),
+    false,
+  );
+  assertEquals(
+    attaches(ext(`  resources: { lifecycle: { schema: {} } },`)),
+    false,
+  );
+  assertEquals(
+    attaches(`const ext = { lifecycle: {} };\nexport const extension = ext;\n`),
+    false,
+  );
+  assertEquals(
+    attaches(
+      `export const extension = withOptions({\n  type: "@test/t",\n  lifecycle: {},\n});\n`,
+    ),
+    true,
+  );
+  assertEquals(
+    attaches(`export const model = {\n  lifecycle: {},\n};\n`),
+    false,
+  );
+});
+
+Deno.test("modelKindAdapter.lifecycleTargets: only the export's own type key is read, never a type list nested in a schema", () => {
+  const targets = modelKindAdapter.lifecycleTargets!;
+  assertEquals(
+    targets(
+      `export const extension = {\n  methods: [{ go: { schema: { type: ["string", "null"] } } }],\n  type: "@test/real",\n  lifecycle: {},\n};\n`,
+    ),
+    ["@test/real"],
+  );
+  assertEquals(
+    targets(
+      `export const extension = {\n  type: ["@test/a", "@test/b"],\n  lifecycle: {},\n};\n`,
+    ),
+    ["@test/a", "@test/b"],
+  );
+  assertEquals(
+    targets(
+      `export const extension = {\n  type: types,\n  lifecycle: {},\n};\n`,
+    ),
+    [],
+  );
+});
+
+Deno.test("modelKindAdapter.extractTypeFromSource: the export's own type names the row, even with a nested type list before it", () => {
+  const extracted = modelKindAdapter.extractTypeFromSource(
+    `export const extension = {\n  methods: [{ go: { description: 'type: ["string", "null"]', schema: { type: ["string", "null"] } } }],\n  type: "@test/real",\n};\n`,
+  );
+  assertEquals(
+    [extracted?.typeNormalized, extracted?.kind, extracted?.extendsType],
+    ["@test/real", "extension", "@test/real"],
+  );
+});
+
+Deno.test("modelKindAdapter.extractTypeFromSource: a single top-level type is read first, last, or among nested schema types", () => {
+  const cases: Array<[string, string]> = [
+    [
+      `export const model = {\n  type: "@test/first",\n  version: "2026.01.01.1",\n  methods: { go: { arguments: { type: "object" } } },\n};\n`,
+      "@test/first",
+    ],
+    [
+      `export const model = {\n  version: "2026.01.01.1",\n  methods: { go: {} },\n  type: "@test/last",\n};\n`,
+      "@test/last",
+    ],
+    [
+      `export const model = {\n  globalArguments: { type: "object" },\n  type: "@test/between",\n  methods: { go: { arguments: { type: "string" } } },\n};\n`,
+      "@test/between",
+    ],
+    [
+      `export const extension = {\n  type: "@test/addon",\n  methods: [{ go: { schema: { type: ["string", "null"] } } }],\n};\n`,
+      "@test/addon",
+    ],
+    [
+      `export const extension = {\n  type: ["@test/a", "@test/b"],\n  lifecycle: {},\n};\n`,
+      "@test/a",
+    ],
+  ];
+  for (const [source, type] of cases) {
+    assertEquals(
+      modelKindAdapter.extractTypeFromSource(source)?.typeNormalized,
+      type,
+      source,
+    );
+  }
+});
+
+Deno.test("processSecondaryExport: an attached lifecycle declaring timers is accepted with no environment flag set", () => {
+  const type = `@test/timer-target-${crypto.randomUUID().slice(0, 8)}`;
+  registerTestModel(type, { escalate: true });
+  try {
+    const result = {
+      loaded: [] as string[],
+      extended: [] as string[],
+      failed: [] as { file: string; error: string }[],
+    };
+    modelKindAdapter.processSecondaryExport!(
+      "extensions/models/timers.ts",
+      {
+        type,
+        lifecycle: {
+          states: ["review", "escalated"],
+          transitions: {
+            escalate: { from: ["review"], to: "escalated" },
+          },
+          timers: [{ in: "review", after: "72h", run: "escalate" }],
+        },
+      },
+      result,
+      localContributor("/repo/extensions/models/timers.ts"),
+    );
+    const resolved = resolveLifecycle(modelRegistry.get(type)!);
+    if (resolved === undefined) throw new Error("no lifecycle attached");
+    if (isInvalidLifecycle(resolved)) throw new Error(resolved.invalid);
+    assertEquals(resolved.lifecycle.timers?.length, 1);
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("processSecondaryExport: an attached lifecycle declaring triggers is accepted with no environment flag set", () => {
+  const type = `@test/trigger-target-${crypto.randomUUID().slice(0, 8)}`;
+  registerTestModel(type, { escalate: true });
+  try {
+    const result = {
+      loaded: [] as string[],
+      extended: [] as string[],
+      failed: [] as { file: string; error: string }[],
+    };
+    modelKindAdapter.processSecondaryExport!(
+      "extensions/models/triggers.ts",
+      {
+        type,
+        lifecycle: {
+          states: ["review", "escalated"],
+          transitions: {
+            escalate: { from: ["review"], to: "escalated" },
+          },
+          triggers: [{ on: { schedule: "0 9 * * 1" }, run: "escalate" }],
+        },
+      },
+      result,
+      localContributor("/repo/extensions/models/triggers.ts"),
+    );
+    const resolved = resolveLifecycle(modelRegistry.get(type)!);
+    if (resolved === undefined) throw new Error("no lifecycle attached");
+    if (isInvalidLifecycle(resolved)) throw new Error(resolved.invalid);
+    assertEquals(resolved.lifecycle.triggers?.length, 1);
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("processSecondaryExport: an attached lifecycle's trigger on any type it attaches to is checked for loops", () => {
+  const first = `@test/trigger-first-${crypto.randomUUID().slice(0, 8)}`;
+  const second = `@test/trigger-second-${crypto.randomUUID().slice(0, 8)}`;
+  registerTestModel(first, { escalate: true });
+  registerTestModel(second, { escalate: true });
+  try {
+    const result = {
+      loaded: [] as string[],
+      extended: [] as string[],
+      failed: [] as { file: string; error: string }[],
+    };
+    modelKindAdapter.processSecondaryExport!(
+      "extensions/models/loop.ts",
+      {
+        type: [first, second],
+        lifecycle: {
+          states: ["review", "escalated"],
+          transitions: {
+            escalate: { from: ["review"], to: "escalated" },
+          },
+          triggers: [{
+            on: {
+              transition: {
+                type: second,
+                to: "escalated",
+                target: "${{ self.name }}",
+              },
+            },
+            in: ["review"],
+            run: "escalate",
+          }],
+        },
+      },
+      result,
+      localContributor("/repo/extensions/models/loop.ts"),
+    );
+    for (const type of [first, second]) {
+      const resolved = resolveLifecycle(modelRegistry.get(type)!);
+      if (resolved === undefined || !isInvalidLifecycle(resolved)) {
+        throw new Error(`${type}: not refused`);
+      }
+      assertStringIncludes(resolved.invalid, "would fire it again");
+    }
+  } finally {
+    modelRegistry.invalidateType(first);
+    modelRegistry.invalidateType(second);
+  }
+});
+
+Deno.test("modelKindAdapter.declaresLifecycle: a top-level lifecycle key of a model or behavior export declares, whatever its value", () => {
+  const declares = modelKindAdapter.declaresLifecycle!;
+  assertEquals(
+    declares(
+      `export const model = { type: "@a/b", lifecycle: { states: [] }, methods: {} };`,
+    ),
+    "declares",
+  );
+  assertEquals(
+    declares(
+      `export const behavior = { type: "@a/b", "lifecycle": shared, methods: {} };`,
+    ),
+    "declares",
+  );
+  assertEquals(
+    declares(`export const model = { type: "@a/b", methods: {} };`),
+    "none",
+  );
+});
+
+Deno.test("modelKindAdapter.declaresLifecycle: a lifecycle key in a comment, a string, a nested object or an add-on export does not declare", () => {
+  const declares = modelKindAdapter.declaresLifecycle!;
+  for (
+    const source of [
+      `export const model = { type: "@a/b", // lifecycle: {}\n methods: {} };`,
+      `export const model = { type: "@a/b", description: "lifecycle: x" };`,
+      `export const model = { type: "@a/b", methods: { m: { lifecycle: 1 } } };`,
+      `export const extension = { type: "@a/b", lifecycle: {} };`,
+    ]
+  ) {
+    assertEquals(declares(source), "none", source);
+  }
+});
+
+Deno.test("modelKindAdapter.declaresLifecycle: a spread, a computed key or a non-literal export is unknown, never none", () => {
+  const declares = modelKindAdapter.declaresLifecycle!;
+  for (
+    const source of [
+      `export const model = { ...base, type: "@a/b" };`,
+      `export const model = { type: "@a/b", ["life" + "cycle"]: {} };`,
+      `export const model = makeModel();`,
+      `export const model = defineModel({ type: "@a/b", methods: {} });`,
+      `export const model = Object.freeze({ type: "@a/b" });`,
+      `export const model = flag ? { type: "@a/b" } : { type: "@a/c" };`,
+      `export const model = base\nconst other = { type: "@a/b" };`,
+    ]
+  ) {
+    assertEquals(declares(source), "unknown", source);
+  }
+  assertEquals(
+    declares(`export const model = { ...base, lifecycle: {} };`),
+    "declares",
+  );
+});
+
+Deno.test("modelKindAdapter.declaresLifecycle: a model export is read even when an unrelated behavior export comes first", () => {
+  const declares = modelKindAdapter.declaresLifecycle!;
+  assertEquals(
+    declares(
+      `export const behavior = { mode: "retry" };\nexport const model = { type: "@a/b", lifecycle: {} };`,
+    ),
+    "declares",
+  );
+  assertEquals(
+    declares(
+      `export const behavior = { type: "@a/b", lifecycle: {} };\nexport const extension = { type: "@a/c" };`,
+    ),
+    "none",
+  );
+});
+
+Deno.test("modelKindAdapter.declaresLifecycle: a later write to the exported object is unknown, and another object's write is not", () => {
+  const declares = modelKindAdapter.declaresLifecycle!;
+  const literal = `export const model = { type: "@a/b", methods: {} };\n`;
+  for (
+    const write of [
+      `model.lifecycle = shared;`,
+      `model["lifecycle"] = shared;`,
+      `Object.assign(model, { lifecycle: shared });`,
+      `Object.defineProperty(model, "lifecycle", { value: shared });`,
+    ]
+  ) {
+    assertEquals(declares(literal + write), "unknown", write);
+  }
+  assertEquals(
+    declares(
+      `export const behavior = { type: "@a/b", methods: {} };\nbehavior.lifecycle = shared;`,
+    ),
+    "unknown",
+  );
+  for (
+    const other of [
+      `ctx.model.state = 1;`,
+      `if (model.type == "x") {}`,
+      `// model.lifecycle = shared;`,
+      `const note = "model.lifecycle = x";`,
+    ]
+  ) {
+    assertEquals(declares(literal + other), "none", other);
+  }
+});
+
+Deno.test("modelKindAdapter.declaresLifecycle: reads the export extractTypeFromSource types the row from", () => {
+  const lc = `lifecycle: {}`;
+  const cases: Array<[string, string | null]> = [
+    [
+      `export const behavior = { mode: "r" };\nexport const model = { type: "@a/m", ${lc}, methods: {} };`,
+      "@a/m",
+    ],
+    [
+      `export const model = { type: "@a/m", ${lc}, methods: {} };\nexport const behavior = { mode: "r" };`,
+      "@a/m",
+    ],
+    [
+      `export const behavior = { type: "@a/b", ${lc}, methods: { m: {} } };`,
+      "@a/b",
+    ],
+  ];
+  for (const [source, type] of cases) {
+    assertEquals(
+      modelKindAdapter.extractTypeFromSource(source)?.typeNormalized ?? null,
+      type,
+      source,
+    );
+    assertEquals(
+      modelKindAdapter.declaresLifecycle!(source),
+      "declares",
+      source,
+    );
+  }
+});
+
+Deno.test("modelKindAdapter.declaresTimers: a literal timers key in the export's literal lifecycle declares, its absence is none, and anything that hides either is unknown", () => {
+  const read = (body: string, after = "") =>
+    modelKindAdapter.declaresTimers!(
+      `export const model = {\n  type: "@test/t",\n${body}\n};\n${after}`,
+    );
+  const LIFE =
+    `states: ["a", "b"], transitions: { go: { from: ["a"], to: "b" } }`;
+  assertEquals(
+    read(
+      `  lifecycle: { ${LIFE}, timers: [{ in: "a", after: "1h", run: "go" }] },`,
+    ),
+    "declares",
+  );
+  assertEquals(
+    read(`  lifecycle: { ${LIFE}, "timers": [] },`),
+    "declares",
+    "a quoted key",
+  );
+  assertEquals(read(`  lifecycle: { ${LIFE} },`), "none");
+  assertEquals(read(`  methods: {},`), "none", "no lifecycle");
+  assertEquals(
+    read(`  lifecycle: { ${LIFE}, meta: { timers: [] } },`),
+    "none",
+    "timers nested deeper",
+  );
+  assertEquals(
+    read(`  // timers: []\n  lifecycle: { ${LIFE} },`),
+    "none",
+    "a comment",
+  );
+  for (
+    const [label, body, after] of [
+      ["a name", `  lifecycle: shared,`, ""],
+      ["a call", `  lifecycle: makeLifecycle(),`, ""],
+      ["shorthand", `  lifecycle,`, ""],
+      ["a spread inside", `  lifecycle: { ...base, ${LIFE} },`, ""],
+      ["a computed key inside", `  lifecycle: { [key]: [], ${LIFE} },`, ""],
+      ["a spread on the export", `  ...base,`, ""],
+      [
+        "a later write",
+        `  lifecycle: { ${LIFE} },`,
+        `model.lifecycle.timers = [];`,
+      ],
+      [
+        "Object.assign on the lifecycle",
+        `  lifecycle: { ${LIFE} },`,
+        `Object.assign(model.lifecycle, extra);`,
+      ],
+      [
+        "a property write on the export",
+        `  methods: {},`,
+        `model.lifecycle = shared;`,
+      ],
+    ]
+  ) {
+    assertEquals(read(body, after), "unknown", label);
+  }
+  assertEquals(
+    modelKindAdapter.declaresTimers!(
+      `export const model = defineModel({ type: "@test/t", lifecycle: { ${LIFE}, timers: [] } });\n`,
+    ),
+    "unknown",
+    "a call-wrapped export",
+  );
+  assertEquals(
+    modelKindAdapter.declaresTimers!(`export const other = 1;\n`),
+    "none",
+    "no type export",
+  );
 });

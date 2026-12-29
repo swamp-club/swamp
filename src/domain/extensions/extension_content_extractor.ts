@@ -23,7 +23,9 @@ import { normalizeBehaviorTask } from "../workflows/step_task.ts";
 import type {
   ExtensionContentMetadata,
   ExtractedArgument,
+  ExtractedAuditSink,
   ExtractedDatastore,
+  ExtractedEventSource,
   ExtractedExtension,
   ExtractedFile,
   ExtractedMethod,
@@ -36,7 +38,11 @@ import type {
   ExtractedWorkflowJob,
   ExtractedWorkflowStep,
 } from "./extension_content.ts";
-import { MARKED_SENSITIVE } from "@swamp-club/extension-scoring/secret-docs";
+import {
+  MARKED_SENSITIVE,
+  namesSecretValue,
+} from "@swamp-club/extension-scoring/secret-docs";
+import { REGISTRY_LISTING_LIMITS } from "./registry_listing_limits.ts";
 
 /**
  * refuses a symlink: the safety gate refuses it later, and what its target
@@ -58,6 +64,23 @@ export function contentFileName(dir: string, filePath: string): string {
   return SEPARATOR === "/" ? rel : rel.split(SEPARATOR).join("/");
 }
 
+/** a file's text, and how to find what a name it imports refers to */
+export interface SourceFile {
+  /** tells files apart; empty for text read on its own */
+  readonly path: string;
+  readonly content: string;
+  /** where an imported name is declared; null when that cannot be followed */
+  locate(name: string): { source: SourceFile; name: string } | null;
+}
+
+export interface ListingSources {
+  file(path: string, content: string): SourceFile;
+}
+
+function loneSource(content: string): SourceFile {
+  return { path: "", content, locate: () => null };
+}
+
 /**
  * extraction is best-effort: files that fail to read or parse are skipped and
  * partial results returned
@@ -74,6 +97,11 @@ export async function extractContentMetadata(
   reportsDir = "",
   webhookFiles: string[] = [],
   webhooksDir = "",
+  auditSinkFiles: string[] = [],
+  auditSinksDir = "",
+  eventSourceFiles: string[] = [],
+  eventSourcesDir = "",
+  sources?: ListingSources,
 ): Promise<ExtensionContentMetadata> {
   const models: ExtractedModel[] = [];
   const extensions: ExtractedExtension[] = [];
@@ -82,15 +110,18 @@ export async function extractContentMetadata(
   const datastores: ExtractedDatastore[] = [];
   const reports: ExtractedReport[] = [];
   const webhooks: ExtractedWebhook[] = [];
+  const auditSinks: ExtractedAuditSink[] = [];
+  const eventSources: ExtractedEventSource[] = [];
 
   for (const filePath of modelFiles) {
     try {
       const content = await readSourceText(filePath);
-      const model = extractModelFromSource(content, filePath, modelsDir);
+      const source = sources?.file(filePath, content) ?? loneSource(content);
+      const model = extractModelFromSource(source, filePath, modelsDir);
       if (model) {
         models.push(model);
       } else {
-        const ext = extractExtensionFromSource(content, filePath, modelsDir);
+        const ext = extractExtensionFromSource(source, filePath, modelsDir);
         if (ext) {
           extensions.push(ext);
         }
@@ -163,6 +194,36 @@ export async function extractContentMetadata(
       // Non-fatal: skip files that can't be read or parsed
     }
   }
+  for (const filePath of auditSinkFiles) {
+    try {
+      const content = await readSourceText(filePath);
+      const auditSink = extractAuditSinkFromSource(
+        content,
+        filePath,
+        auditSinksDir,
+      );
+      if (auditSink) {
+        auditSinks.push(auditSink);
+      }
+    } catch {
+      // Non-fatal: skip files that can't be read or parsed
+    }
+  }
+  for (const filePath of eventSourceFiles) {
+    try {
+      const content = await readSourceText(filePath);
+      const eventSource = extractEventSourceFromSource(
+        content,
+        filePath,
+        eventSourcesDir,
+      );
+      if (eventSource) {
+        eventSources.push(eventSource);
+      }
+    } catch {
+      // Non-fatal: skip files that can't be read or parsed
+    }
+  }
 
   return {
     models,
@@ -172,23 +233,27 @@ export async function extractContentMetadata(
     datastores,
     reports,
     webhooks,
+    auditSinks,
+    ...(eventSources.length > 0 ? { eventSources } : {}),
     skills: [],
   };
 }
 
 function extractModelFromSource(
-  content: string,
+  source: SourceFile,
   filePath: string,
   modelsDir: string,
 ): ExtractedModel | null {
-  const type = extractModelType(content);
+  const { content } = source;
+  const model = modelExport(content);
+  const type = model && typeIn(content, () => model.body);
   if (!type) return null;
 
-  const version = extractModelVersion(content);
+  const version = versionIn(model.body);
   if (!version) return null;
 
-  const globalArguments = extractGlobalArguments(content);
-  const methods = extractMethods(content);
+  const globalArguments = globalArgumentListing(source, model).arguments;
+  const methods = modelMethodListing(source, model).methods;
   const resources = extractResources(content);
   const files = extractFiles(content);
 
@@ -204,10 +269,24 @@ function extractModelFromSource(
 }
 
 function extractExtensionFromSource(
-  content: string,
+  source: SourceFile,
   filePath: string,
   modelsDir: string,
 ): ExtractedExtension | null {
+  const extension = extensionExport(source.content);
+  if (!extension) return null;
+
+  return {
+    fileName: contentFileName(modelsDir, filePath),
+    extendsType: extension.extendsType,
+    methods: extensionMethodListing(extension.body, source).methods,
+    resources: extractResources(extension.body),
+  };
+}
+
+function extensionExport(
+  content: string,
+): { body: string; extendsType: string } | null {
   const extensionMatch = content.match(
     /export\s+const\s+extension\s*=\s*\{/,
   );
@@ -219,40 +298,28 @@ function extractExtensionFromSource(
 
   const typeMatch = body.match(/type:\s*["']([^"']+)["']/);
   if (!typeMatch) return null;
-
-  const methods = extractExtensionMethods(body, content);
-  const resources = extractResources(body);
-
-  return {
-    fileName: contentFileName(modelsDir, filePath),
-    extendsType: typeMatch[1],
-    methods,
-    resources,
-  };
+  return { body, extendsType: typeMatch[1] };
 }
 
-function extractExtensionMethods(
+function extensionMethodListing(
   extensionBody: string,
-  fullContent: string,
-): ExtractedMethod[] {
-  const methods: ExtractedMethod[] = [];
+  source: SourceFile,
+): MethodListing {
+  const listing = new MethodListingBuilder(source);
 
   const methodsBlockMatch = extensionBody.match(/methods:\s*\[/);
   if (!methodsBlockMatch || methodsBlockMatch.index === undefined) {
-    return methods;
+    return listing.result();
   }
 
   const arrayStart = methodsBlockMatch.index + methodsBlockMatch[0].length;
   const arrayBody = extractBalancedBrackets(extensionBody, arrayStart);
-  if (!arrayBody) return methods;
+  if (!arrayBody) return listing.result();
 
   for (const record of extractArrayObjectBodies(arrayBody)) {
-    for (const method of extractMethodsFromEntries(record, fullContent)) {
-      methods.push(method);
-    }
+    listing.addEntries({ text: record, source });
   }
-
-  return methods;
+  return listing.result();
 }
 
 function extractBalancedBrackets(
@@ -315,12 +382,19 @@ export function declaresMethods(body: string): boolean {
  * positives from strings elsewhere, such as embedded LLM prompts
  */
 export function extractModelType(content: string): string | null {
+  return typeIn(content, () => extractModelExportBody(content));
+}
+
+function typeIn(
+  content: string,
+  exportBody: () => string | null,
+): string | null {
   const modelTypeMatch = content.match(
     /ModelType\.create\(\s*["']([^"']+)["']\s*\)/,
   );
   if (modelTypeMatch) return modelTypeMatch[1];
 
-  const body = extractModelExportBody(content);
+  const body = exportBody();
   if (!body) return null;
 
   const typeLiteralMatch = body.match(/type:\s*["']([^"']+)["']/);
@@ -343,10 +417,23 @@ export function extractModelExportBody(content: string): string | null {
 
 export function extractModelVersion(content: string): string | null {
   const body = extractModelExportBody(content);
-  if (!body) return null;
+  return body && versionIn(body);
+}
 
+function versionIn(body: string): string | null {
   const match = body.match(/version:\s*["']([^"']+)["']/);
   return match ? match[1] : null;
+}
+
+/** read once per file, since scanning a long body is costly */
+interface ModelExport {
+  body: string;
+  entries: TopLevelEntry[];
+}
+
+function modelExport(content: string): ModelExport | null {
+  const body = extractModelExportBody(content);
+  return body === null ? null : { body, entries: extractTopLevelEntries(body) };
 }
 
 export function extractLastUpgradeToVersion(
@@ -468,7 +555,16 @@ export function extractVaultFromSource(
     name: topLevel.get("name") ?? "",
     description: topLevel.get("description") ?? "",
     hasConfigSchema,
-    configFields,
+    configFields: listSchemaArguments(
+      schemaExpression(
+        extractTopLevelEntries(vaultBody),
+        "configSchema",
+        loneSource(content),
+      ),
+      configFields,
+      new SchemaReader(),
+      REGISTRY_LISTING_LIMITS.configFieldsPerVault,
+    ).arguments,
   };
 }
 
@@ -480,6 +576,7 @@ export function extractVaultFromSource(
 function topLevelStringValues(body: string): Map<string, string> {
   const values = new Map<string, string>();
   for (const entry of extractTopLevelEntries(body)) {
+    if (entry.form) continue;
     const value = entry.raw === undefined
       ? undefined
       : evaluateStringExpression(entry.raw);
@@ -576,106 +673,743 @@ function evaluateStringExpression(expression: string): string | undefined {
   }
 }
 
-function extractMethods(content: string): ExtractedMethod[] {
-  const inlineMethods = extractMethodsFromBlock(content, content);
-  if (inlineMethods.length > 0) return inlineMethods;
-
-  const refName = resolveMethodsReference(content);
-  if (!refName) return [];
-
-  const varBlock = findVariableObjectBody(content, refName);
-  if (varBlock) {
-    return extractMethodsFromBlock(varBlock, content);
-  }
-
-  return [];
+/**
+ * unreadKeys are listed by name only; unreadSources (a spread as ...x, or a
+ * whole methods value) add nothing, since their keys are unknown
+ */
+export interface MethodListing {
+  methods: ExtractedMethod[];
+  unreadKeys: string[];
+  unreadSources: string[];
+  argumentGaps: ArgumentGap[];
+  /** left out because the registry discards a longer listing whole */
+  overLimit: string[];
 }
 
-function extractMethodsFromBlock(
-  searchContent: string,
-  fullContent: string,
-): ExtractedMethod[] {
-  const methods: ExtractedMethod[] = [];
-
-  const methodsBlockMatch = searchContent.match(/methods:\s*\{/);
-  if (!methodsBlockMatch || methodsBlockMatch.index === undefined) {
-    return methods;
-  }
-
-  const methodsStart = methodsBlockMatch.index + methodsBlockMatch[0].length;
-  const methodsBlock = extractBalancedBraces(searchContent, methodsStart);
-  if (!methodsBlock) return methods;
-
-  // Each top-level key whose value is an inline object is a method, whether
-  // the key is a bare identifier or a quoted string ("list-subscriptions").
-  return extractMethodsFromEntries(methodsBlock, fullContent);
+export interface ArgumentGap {
+  /** absent for the global arguments */
+  method?: string;
+  /** listed by name, without a type */
+  untyped: string[];
+  /** listed without the description the schema sets */
+  undescribed: string[];
+  /** objects, spreads and computed keys that add nothing */
+  unread: string[];
+  /** calls such as pick or partial, whose effect on the list is not read */
+  approximate: string[];
+  /** left out because the registry discards a longer listing whole */
+  overLimit: string[];
 }
 
-function resolveMethodsReference(content: string): string | null {
-  // shorthand methods appears when an imported variable named methods is used
-  // in the model object literal
-  const shorthandMatch = content.match(
-    /(?:export\s+const\s+(?:model|extension)\s*=\s*\{[\s\S]*?)(?<![.\w])methods\s*[,}]/,
-  ) ?? content.match(
-    /(?:export\s+const\s+behavior\s*=\s*\{[\s\S]*?)(?<![.\w])methods\s*[,}]/,
-  );
-  if (shorthandMatch) {
-    const beforeMethods = content.slice(
-      0,
-      (shorthandMatch.index ?? 0) + shorthandMatch[0].length,
-    );
-    if (!beforeMethods.match(/methods\s*:\s*[{\w]/)) {
-      return "methods";
+/** chooses model or model extension exactly as extractContentMetadata does */
+export function readMethodListing(
+  content: string,
+  source: SourceFile = loneSource(content),
+): MethodListing | null {
+  const model = modelExport(content);
+  if (model && typeIn(content, () => model.body) && versionIn(model.body)) {
+    const listing = modelMethodListing(source, model);
+    const { gap } = globalArgumentListing(source, model);
+    return gap
+      ? { ...listing, argumentGaps: [gap, ...listing.argumentGaps] }
+      : listing;
+  }
+  const extension = extensionExport(content);
+  return extension ? extensionMethodListing(extension.body, source) : null;
+}
+
+function modelMethodListing(
+  source: SourceFile,
+  model: ModelExport,
+): MethodListing {
+  const listing = new MethodListingBuilder(source);
+  const found = listing.addMethodsOf(model.entries, source);
+  if (found.kind === "read") return listing.result();
+  if (found.kind === "unread" && found.keyed) {
+    return listing.result(found.sources);
+  }
+
+  // an export whose methods cannot be read or are absent falls back to the
+  // first methods: { in the file, keeping only the methods it can read
+  const block = methodsObjectBody(source.content);
+  if (block !== null) {
+    const anywhere = new MethodListingBuilder(source);
+    anywhere.addEntries({ text: block, source });
+    const read = anywhere.readOnlyResult();
+    if (read.methods.length > 0) {
+      return {
+        ...read,
+        unreadSources: found.kind === "unread" ? found.sources : [],
+      };
     }
   }
-
-  const refMatch = content.match(/methods:\s*(\w+)\s*[,}\n]/);
-  if (refMatch && refMatch[1] !== "{") {
-    return refMatch[1];
-  }
-
-  return null;
+  return listing.result(found.kind === "unread" ? found.sources : []);
 }
 
-function findVariableObjectBody(
-  content: string,
-  varName: string,
-): string | null {
-  const pattern = new RegExp(
-    `(?:export\\s+)?(?:const|let)\\s+${varName}\\s*=\\s*\\{`,
-  );
-  const match = content.match(pattern);
-  if (!match || match.index === undefined) return null;
-
-  const start = match.index + match[0].length;
-  const body = extractBalancedBraces(content, start);
-  if (!body) return null;
-
-  // Wrap as `methods: { <body> }` so the method extraction regex works
-  return `methods: {${body}}`;
+function methodsObjectBody(searchContent: string): string | null {
+  const methodsBlockMatch = searchContent.match(/methods:\s*\{/);
+  if (!methodsBlockMatch || methodsBlockMatch.index === undefined) {
+    return null;
+  }
+  const methodsStart = methodsBlockMatch.index + methodsBlockMatch[0].length;
+  return extractBalancedBraces(searchContent, methodsStart);
 }
 
 /**
- * description and arguments come from the entry's own body, so nested values
- * like checks: { ... } are never mistaken for the method's own
+ * keyed: an object's own methods entry could not be read, which settles the
+ * listing; otherwise only spreads that might carry methods could not be read
  */
-function extractMethodsFromEntries(
-  methodsBlock: string,
-  fullContent: string,
-): ExtractedMethod[] {
-  const methods: ExtractedMethod[] = [];
-  for (const entry of extractTopLevelEntries(methodsBlock)) {
-    if (entry.body === undefined) continue;
-    const description = extractTopLevelEntries(entry.body).find((e) =>
-      e.key === "description"
-    )?.value ?? "";
-    methods.push({
-      name: entry.key,
-      description,
-      arguments: extractMethodArguments(entry.body, fullContent),
-    });
+type MethodsLookup =
+  | { kind: "read" }
+  | { kind: "unread"; sources: string[]; keyed: boolean }
+  | { kind: "absent" };
+
+const MAX_REFERENCE_DEPTH = 8;
+
+const METHOD_KEYS = new Set(["description", "arguments", "execute"]);
+
+/** text, and the file whose names it refers to */
+interface Scoped {
+  text: string;
+  source: SourceFile;
+}
+
+function scopedKey(text: string, source: SourceFile): string {
+  return `${source.path}\0${text}`;
+}
+
+interface ListedMethod {
+  method: ExtractedMethod;
+  read: boolean;
+  gap?: ArgumentGap;
+  /** its key is written in the entry point */
+  own: boolean;
+}
+
+/** a repeated key keeps its first position and its last definition, as in an object literal */
+class MethodListingBuilder {
+  readonly #entryPoint: SourceFile;
+  readonly #resolver = new ObjectLiteralResolver();
+  readonly #schemas = new SchemaReader(this.#resolver);
+  readonly #methods = new Map<string, ListedMethod>();
+  readonly #unreadSources = new Set<string>();
+  // a spread expanded once is skipped after, which ends cycles and keeps a
+  // spread repeated at every level from expanding exponentially
+  readonly #expanded = new Set<string>();
+  readonly #lookedUp = new Set<string>();
+
+  constructor(entryPoint: SourceFile) {
+    this.#entryPoint = entryPoint;
   }
-  return methods;
+
+  /** the last methods entry wins, keyed or spread in; a spread it cannot read is taken not to replace one */
+  addMethodsOf(
+    entries: TopLevelEntry[],
+    source: SourceFile,
+    depth = 0,
+  ): MethodsLookup {
+    // groups in source order; reading back to front, each is put in front
+    const sources: string[][] = [];
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
+      if (entry.form === "spread") {
+        const spread = entry.expression ?? "";
+        const key = scopedKey(spread, source);
+        if (this.#lookedUp.has(key)) continue;
+        this.#lookedUp.add(key);
+        const body = depth < MAX_REFERENCE_DEPTH
+          ? this.#resolver.resolve(spread, source)
+          : null;
+        if (body === null) {
+          sources.unshift([sourceLabel(`...${spread}`)]);
+          continue;
+        }
+        const inner = this.addMethodsOf(
+          extractTopLevelEntries(body.text),
+          body.source,
+          depth + 1,
+        );
+        if (inner.kind === "read" || (inner.kind === "unread" && inner.keyed)) {
+          return inner;
+        }
+        if (inner.kind === "unread") sources.unshift(inner.sources);
+        continue;
+      }
+      if (entry.key !== "methods") continue;
+      if (entry.body !== undefined) {
+        this.addEntries({ text: entry.body, source });
+        return { kind: "read" };
+      }
+      if (entry.expression === undefined) continue;
+      const body = this.#resolver.resolve(entry.expression, source);
+      if (body === null) {
+        return {
+          kind: "unread",
+          sources: [sourceLabel(entry.expression)],
+          keyed: true,
+        };
+      }
+      this.addEntries(body);
+      return { kind: "read" };
+    }
+    return sources.length > 0
+      ? { kind: "unread", sources: sources.flat(), keyed: false }
+      : { kind: "absent" };
+  }
+
+  addEntries({ text, source }: Scoped, depth = 0): void {
+    for (const entry of extractTopLevelEntries(text)) {
+      if (entry.form === "spread") {
+        const spread = entry.expression ?? "";
+        const key = scopedKey(spread, source);
+        if (this.#expanded.has(key)) continue;
+        const body = depth < MAX_REFERENCE_DEPTH
+          ? this.#resolver.resolve(spread, source)
+          : null;
+        if (body === null) {
+          this.#unreadSources.add(sourceLabel(`...${spread}`));
+          continue;
+        }
+        this.#expanded.add(key);
+        this.addEntries(body, depth + 1);
+        continue;
+      }
+      if (entry.body === undefined && entry.expression === undefined) continue;
+      const body = entry.body !== undefined
+        ? { text: entry.body, source }
+        : this.#resolver.resolve(entry.expression ?? "", source);
+      // a referenced object counts as a method only when it reads like one,
+      // so a wrapper call returning { ...m, retries } is reported, not read
+      const read = body !== null &&
+        (entry.body !== undefined || hasMethodShape(body.text));
+      const own = source === this.#entryPoint ||
+        this.#methods.get(entry.key)?.own === true;
+      this.#methods.set(
+        entry.key,
+        read ? { ...this.#readMethod(entry.key, body), read: true, own } : {
+          method: { name: entry.key, description: "", arguments: [] },
+          read: false,
+          own,
+        },
+      );
+    }
+  }
+
+  result(moreSources: string[] = []): MethodListing {
+    const { entries, overLimit } = withinLimit([...this.#methods.values()]);
+    return {
+      methods: entries.map((e) => e.method),
+      unreadKeys: entries.filter((e) => !e.read).map((e) => e.method.name),
+      unreadSources: [...new Set([...this.#unreadSources, ...moreSources])],
+      argumentGaps: entries.flatMap((e) => e.gap ?? []),
+      overLimit,
+    };
+  }
+
+  readOnlyResult(): MethodListing {
+    const { entries: read, overLimit } = withinLimit(
+      [...this.#methods.values()].filter((e) => e.read),
+    );
+    return {
+      methods: read.map((e) => e.method),
+      unreadKeys: [],
+      unreadSources: [],
+      argumentGaps: read.flatMap((e) => e.gap ?? []),
+      overLimit,
+    };
+  }
+
+  #readMethod(
+    name: string,
+    body: Scoped,
+  ): { method: ExtractedMethod; gap?: ArgumentGap } {
+    const entries = extractTopLevelEntries(body.text);
+    const described = this.#property(entries, body.source, "description");
+    const own = entries.find((e) => e.key === "description" && !e.form);
+    const schema = this.#property(entries, body.source, "arguments");
+    const expression = schema.found?.entry.expression;
+    const listed = listSchemaArguments(
+      schema.found && expression !== undefined
+        ? { text: expression, source: schema.found.source }
+        : undefined,
+      // the pattern reader never sees another file, which keeps the score still
+      body.source === this.#entryPoint
+        ? extractMethodArguments(body.text, body.source.content)
+        : [],
+      this.#schemas,
+      REGISTRY_LISTING_LIMITS.argumentsPerMethod,
+      schema.unread,
+    );
+    return {
+      method: {
+        name,
+        description: described.found?.entry.value ?? own?.value ?? "",
+        arguments: listed.arguments,
+      },
+      gap: listed.gap && { method: name, ...listed.gap },
+    };
+  }
+
+  /** the last definition wins; spreads after it that might replace it are unread */
+  #property(
+    entries: TopLevelEntry[],
+    source: SourceFile,
+    key: string,
+  ): {
+    found?: { entry: TopLevelEntry; source: SourceFile };
+    unread: string[];
+  } {
+    const unread: string[] = [];
+    for (const entry of entries.toReversed()) {
+      if (entry.form === "spread") {
+        const spread = entry.expression ?? "";
+        const found = this.#resolver.lookup(spread, source, key);
+        if (found.kind === "found") return { found, unread };
+        if (found.kind === "unread") {
+          unread.unshift(sourceLabel(`...${spread}`));
+        }
+      } else if (entry.key === key) {
+        return { found: { entry, source }, unread };
+      }
+    }
+    return { unread };
+  }
+}
+
+/** a key written in the entry point is never left out */
+function withinLimit(
+  methods: ListedMethod[],
+): { entries: ListedMethod[]; overLimit: string[] } {
+  let room = REGISTRY_LISTING_LIMITS.methodsPerModel -
+    methods.filter((m) => m.own).length;
+  const entries: ListedMethod[] = [];
+  const overLimit: string[] = [];
+  for (const entry of methods) {
+    if (entry.own || room-- > 0) entries.push(entry);
+    else overLimit.push(entry.method.name);
+  }
+  return { entries, overLimit };
+}
+
+/** a source is named in a one-line warning, so long or multi-line ones are shortened */
+function sourceLabel(source: string): string {
+  const line = source.replace(/\s+/g, " ");
+  return line.length > 60 ? `${line.slice(0, 59)}…` : line;
+}
+
+function hasMethodShape(body: string): boolean {
+  return extractTopLevelEntries(body).some((e) =>
+    e.form !== "spread" && METHOD_KEYS.has(e.key)
+  );
+}
+
+const IDENTIFIER = /[A-Za-z_$][\w$]*/y;
+// tested on trimmed text with comments removed, so no comment can make it backtrack
+const REFERENCE_TAIL = /^(?:(?:as|satisfies)\b[\s\S]*)?;?$/;
+const STATEMENT_END = /^[ \t]*(?:(?:as|satisfies)\b[^;\n]*)?(?:;|\r?\n|$)/;
+
+interface Reference {
+  name: string;
+  call: boolean;
+  members: string[];
+  end: number;
+}
+
+function parseReference(text: string, start: number): Reference | null {
+  let i = start;
+  const skipSpace = () => {
+    while (i < text.length && /\s/.test(text[i])) i++;
+  };
+  const identifier = (): string | null => {
+    IDENTIFIER.lastIndex = i;
+    const match = IDENTIFIER.exec(text);
+    if (!match) return null;
+    i = IDENTIFIER.lastIndex;
+    return match[0];
+  };
+
+  skipSpace();
+  const name = identifier();
+  if (name === null) return null;
+  let end = i;
+  let call = false;
+  skipSpace();
+  if (text[i] === "(") {
+    const close = findClosingParen(text, i);
+    if (close === -1) return null;
+    call = true;
+    i = close + 1;
+    end = i;
+  }
+  const members: string[] = [];
+  while (true) {
+    skipSpace();
+    if (text[i] !== "." || text[i + 1] === ".") break;
+    i++;
+    skipSpace();
+    const member = identifier();
+    if (member === null) return null;
+    members.push(member);
+    end = i;
+  }
+  return { name, call, members, end };
+}
+
+/** an identifier holds only word characters and the dollar sign */
+function identifierPattern(name: string): string {
+  return name.replaceAll("$", "\\$");
+}
+
+function constDeclaration(name: string): RegExp {
+  return new RegExp(
+    `(?<![\\w$.])(?:const|let|var)\\s+${
+      identifierPattern(name)
+    }\\s*(?::[^=;]*)?=(?![=>])\\s*`,
+  );
+}
+
+/**
+ * declarations are found by name anywhere in a file's text, so a shadowed
+ * nested local or a commented-out declaration can be read first
+ */
+class ObjectLiteralResolver {
+  readonly #resolved = new Map<string, Scoped | null>();
+  readonly #members = new Map<string, MemberLookup>();
+  #depthLimited = false;
+
+  resolve(expression: string, source: SourceFile, depth = 0): Scoped | null {
+    const text = expression.trim();
+    const key = scopedKey(text, source);
+    const known = this.#resolved.get(key);
+    if (known !== undefined) return known;
+    if (depth >= MAX_REFERENCE_DEPTH) {
+      this.#depthLimited = true;
+      return null;
+    }
+    // a reference met again while it is still being resolved is a cycle
+    this.#resolved.set(key, null);
+    const outer = this.#depthLimited;
+    this.#depthLimited = false;
+    const body = this.#resolveReference(text, source, depth);
+    // a failure caused by the depth cap could succeed from a shallower start
+    if (body === null && this.#depthLimited) this.#resolved.delete(key);
+    else this.#resolved.set(key, body);
+    this.#depthLimited ||= outer;
+    return body;
+  }
+
+  /** the member of the object an expression leads to */
+  lookup(
+    expression: string,
+    source: SourceFile,
+    member: string,
+  ): MemberLookup {
+    return this.#lookupInSpread(expression, source, member, 0);
+  }
+
+  #resolveReference(
+    expression: string,
+    source: SourceFile,
+    depth: number,
+  ): Scoped | null {
+    const ref = parseReference(expression, 0);
+    if (
+      !ref ||
+      !REFERENCE_TAIL.test(withoutComments(expression.slice(ref.end)).trim())
+    ) return null;
+    const at = source.locate(ref.name) ?? { source, name: ref.name };
+    let body = ref.call
+      ? this.#functionResult(at.name, at.source, depth)
+      : this.#constValue(at.name, at.source, depth);
+    for (const member of ref.members) {
+      if (body === null) return null;
+      body = this.#member(body, member, depth);
+    }
+    return body;
+  }
+
+  #constValue(name: string, source: SourceFile, depth: number): Scoped | null {
+    const { content } = source;
+    const match = content.match(constDeclaration(name));
+    if (!match || match.index === undefined) return null;
+    const start = match.index + match[0].length;
+    if (content[start] === "{") {
+      return scoped(extractBalancedBraces(content, start + 1), source);
+    }
+    // a reference must end the statement: arithmetic or a ternary is unresolved
+    const ref = parseReference(content, start);
+    if (!ref || !STATEMENT_END.test(content.slice(ref.end))) return null;
+    return this.resolve(content.slice(start, ref.end), source, depth + 1);
+  }
+
+  #functionResult(
+    name: string,
+    source: SourceFile,
+    depth: number,
+  ): Scoped | null {
+    const { content } = source;
+    const pattern = identifierPattern(name);
+    const declared = content.match(
+      new RegExp(
+        `(?<![\\w$.])function\\s*\\*?\\s+${pattern}\\s*(?:<[^>(]*>)?\\s*\\(`,
+      ),
+    );
+    if (declared && declared.index !== undefined) {
+      const close = findClosingParen(
+        content,
+        declared.index + declared[0].length - 1,
+      );
+      if (close === -1) return null;
+      const head = content.slice(close + 1).match(/^\s*(?::[^{;]*)?\{/);
+      if (!head) return null;
+      const body = extractBalancedBraces(content, close + 1 + head[0].length);
+      return body === null ? null : this.#returnedObject(body, source, depth);
+    }
+
+    const arrow = content.match(
+      new RegExp(
+        `(?<![\\w$.])(?:const|let|var)\\s+${pattern}\\s*(?::[^=;]*)?=(?![=>])\\s*(?:async\\s+)?`,
+      ),
+    );
+    if (!arrow || arrow.index === undefined) return null;
+    let i = arrow.index + arrow[0].length;
+    if (content[i] === "(") {
+      const close = findClosingParen(content, i);
+      if (close === -1) return null;
+      i = close + 1;
+    } else {
+      IDENTIFIER.lastIndex = i;
+      if (!IDENTIFIER.exec(content)) return null;
+      i = IDENTIFIER.lastIndex;
+    }
+    const arrowHead = content.slice(i).match(/^\s*(?::[^=;{]*)?=>\s*/);
+    if (!arrowHead) return null;
+    i += arrowHead[0].length;
+    if (content[i] === "(") {
+      const inner = content.slice(i + 1).match(/^\s*\{/);
+      if (!inner) return null;
+      return scoped(
+        extractBalancedBraces(content, i + 1 + inner[0].length),
+        source,
+      );
+    }
+    if (content[i] === "{") {
+      const body = extractBalancedBraces(content, i + 1);
+      return body === null ? null : this.#returnedObject(body, source, depth);
+    }
+    return null;
+  }
+
+  /** only a function body with exactly one return at its own depth is read */
+  #returnedObject(
+    body: string,
+    source: SourceFile,
+    depth: number,
+  ): Scoped | null {
+    const returns = topLevelReturns(body);
+    if (returns.length !== 1) return null;
+    let i = returns[0];
+    while (i < body.length && /\s/.test(body[i])) i++;
+    if (body[i] === "(") {
+      i++;
+      while (i < body.length && /\s/.test(body[i])) i++;
+      if (body[i] !== "{") return null;
+    }
+    if (body[i] === "{") {
+      return scoped(extractBalancedBraces(body, i + 1), source);
+    }
+    const ref = parseReference(body, i);
+    if (!ref || !/^\s*(?:;|$)/.test(body.slice(ref.end))) return null;
+    return this.resolve(body.slice(i, ref.end), source, depth + 1);
+  }
+
+  #member(body: Scoped, member: string, depth: number): Scoped | null {
+    const found = this.#lookupMember(body, member, depth);
+    if (found.kind !== "found") return null;
+    const { entry, source } = found;
+    if (entry.body !== undefined) return { text: entry.body, source };
+    return entry.expression === undefined
+      ? null
+      : this.resolve(entry.expression, source, depth + 1);
+  }
+
+  /** the last definition of the member wins, whether keyed or spread in */
+  #lookupMember(
+    { text, source }: Scoped,
+    member: string,
+    depth: number,
+  ): MemberLookup {
+    if (depth >= MAX_REFERENCE_DEPTH) {
+      this.#depthLimited = true;
+      return { kind: "unread" };
+    }
+    for (const entry of extractTopLevelEntries(text).toReversed()) {
+      if (entry.form === "spread") {
+        const found = this.#lookupInSpread(
+          entry.expression ?? "",
+          source,
+          member,
+          depth + 1,
+        );
+        if (found.kind === "absent") continue;
+        return found;
+      }
+      if (entry.key === member) return { kind: "found", entry, source };
+    }
+    return { kind: "absent" };
+  }
+
+  #lookupInSpread(
+    expression: string,
+    source: SourceFile,
+    member: string,
+    depth: number,
+  ): MemberLookup {
+    const key = `${scopedKey(expression.trim(), source)}\0${member}`;
+    const known = this.#members.get(key);
+    if (known) return known;
+    // memoised, and unread while in progress, so cycles end and a spread
+    // repeated at every level is searched once
+    this.#members.set(key, { kind: "unread" });
+    const outer = this.#depthLimited;
+    this.#depthLimited = false;
+    const spread = this.resolve(expression, source, depth);
+    const found: MemberLookup = spread === null
+      ? { kind: "unread" }
+      : this.#lookupMember(spread, member, depth);
+    if (found.kind === "unread" && this.#depthLimited) {
+      this.#members.delete(key);
+    } else this.#members.set(key, found);
+    this.#depthLimited ||= outer;
+    return found;
+  }
+}
+
+function scoped(text: string | null, source: SourceFile): Scoped | null {
+  return text === null ? null : { text, source };
+}
+
+/** absent: the object certainly lacks the member; unread: something that might carry it could not be read */
+type MemberLookup =
+  | { kind: "found"; entry: TopLevelEntry; source: SourceFile }
+  | { kind: "unread" }
+  | { kind: "absent" };
+
+function topLevelReturns(body: string): number[] {
+  const positions: number[] = [];
+  const scan = newScanState();
+  let depth = 0;
+  let prev = "";
+  let i = 0;
+  while (i < body.length) {
+    const next = skipNonCode(body, i, prev, scan);
+    if (next !== i) {
+      if (!isComment(body, i)) prev = '"';
+      i = next;
+      continue;
+    }
+    const c = body[i];
+    if (c === "{") depth++;
+    else if (c === "}") depth--;
+    else if (
+      depth === 0 && body.startsWith("return", i) &&
+      !/[\w$.]/.test(body[i - 1] ?? "") && !/[\w$]/.test(body[i + 6] ?? "")
+    ) {
+      positions.push(i + 6);
+      i += 6;
+      prev = "n";
+      continue;
+    } else trackParen(body, i, scan);
+    if (!/\s/.test(c)) prev = c;
+    i++;
+  }
+  return positions;
+}
+
+/** comments become spaces; strings, templates and regexes are kept as written */
+function withoutComments(text: string): string {
+  if (!/\/[/*]/.test(text)) return text;
+  const scan = newScanState();
+  let out = "";
+  let prev = "";
+  let i = 0;
+  while (i < text.length) {
+    const next = skipNonCode(text, i, prev, scan);
+    if (next !== i) {
+      if (isComment(text, i)) out += " ";
+      else {
+        out += text.slice(i, next);
+        prev = '"';
+      }
+      i = next;
+      continue;
+    }
+    const c = text[i];
+    trackParen(text, i, scan);
+    if (!/\s/.test(c)) prev = c;
+    out += c;
+    i++;
+  }
+  return out;
+}
+
+function findClosingParen(source: string, start: number): number {
+  const scan = newScanState();
+  let depth = 0;
+  let prev = "";
+  let i = start;
+  while (i < source.length) {
+    const next = skipNonCode(source, i, prev, scan);
+    if (next !== i) {
+      if (!isComment(source, i)) prev = '"';
+      i = next;
+      continue;
+    }
+    const c = source[i];
+    trackParen(source, i, scan);
+    if (c === "(") depth++;
+    else if (c === ")" && --depth === 0) return i;
+    if (!/\s/.test(c)) prev = c;
+    i++;
+  }
+  return -1;
+}
+
+/** a call's arguments, each also as code with its literals and comments blanked */
+function splitArguments(text: string): { text: string; code: string }[] {
+  const scan = newScanState();
+  const parts: { text: string; code: string }[] = [];
+  let depth = 0;
+  let prev = "";
+  let code = "";
+  let start = 0;
+  let i = 0;
+  const push = (end: number) => {
+    const part = text.slice(start, end).trim();
+    if (part !== "") parts.push({ text: part, code });
+    code = "";
+  };
+  while (i < text.length) {
+    const next = skipNonCode(text, i, prev, scan);
+    if (next !== i) {
+      if (!isComment(text, i)) prev = '"';
+      code += " ";
+      i = next;
+      continue;
+    }
+    const c = text[i];
+    trackParen(text, i, scan);
+    if (c === "," && depth === 0) {
+      push(i);
+      start = i + 1;
+    } else code += c;
+    if ("([{".includes(c)) depth++;
+    else if (")]}".includes(c)) depth--;
+    if (!/\s/.test(c)) prev = c;
+    i++;
+  }
+  push(text.length);
+  return parts;
 }
 
 function extractArrayObjectBodies(arrayBody: string): string[] {
@@ -700,12 +1434,17 @@ interface TopLevelEntry {
   body?: string;
   value?: string;
   raw?: string;
+  /** a value that is neither an inline object nor a string literal */
+  expression?: string;
+  /** spread and computed have an empty key; spread and shorthand carry an expression, computed its key in raw */
+  form?: "spread" | "shorthand" | "computed";
 }
 
 const TOP_LEVEL_KEY =
-  /\s*(?:([A-Za-z_$][\w$]*)|"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)')\s*:/y;
+  /\s*(?:([\w$]+)|"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)')\s*:/y;
 const LEADING_STRING_LITERAL =
   /\s*(?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|`((?:[^`\\]|\\.)*)`)/y;
+const SHORTHAND_PROPERTY = /([A-Za-z_$][\w$]*)\s*(?=,|$|\/[/*])/y;
 
 /**
  * only brace-depth-0 text is interpreted; nested bodies are skipped with the
@@ -759,6 +1498,10 @@ function extractTopLevelEntries(block: string): TopLevelEntry[] {
     }
   };
 
+  // kept for the method resolver, which reads references from it
+  const valueFrom = (start: number) =>
+    block.slice(start, i).replace(/,\s*$/, "").trim();
+
   while (i < block.length) {
     const c = block[i];
     if (c === "," || /\s/.test(c)) {
@@ -776,10 +1519,36 @@ function extractTopLevelEntries(block: string): TopLevelEntry[] {
       continue;
     }
 
+    if (block.startsWith("...", i)) {
+      i += 3;
+      const start = i;
+      skipValue();
+      entries.push({ key: "", expression: valueFrom(start), form: "spread" });
+      continue;
+    }
+
     TOP_LEVEL_KEY.lastIndex = i;
     const keyMatch = TOP_LEVEL_KEY.exec(block);
     if (!keyMatch) {
+      SHORTHAND_PROPERTY.lastIndex = i;
+      const shorthand = SHORTHAND_PROPERTY.exec(block);
+      if (shorthand) {
+        i = SHORTHAND_PROPERTY.lastIndex;
+        entries.push({
+          key: shorthand[1],
+          expression: shorthand[1],
+          form: "shorthand",
+        });
+        continue;
+      }
+      const start = i;
       skipValue();
+      const computed = c === "["
+        ? extractBalancedBrackets(valueFrom(start), 1)
+        : null;
+      if (computed !== null) {
+        entries.push({ key: "", raw: `[${computed}]`, form: "computed" });
+      }
       continue;
     }
     const key = keyMatch[1] ?? keyMatch[2] ?? keyMatch[3];
@@ -807,8 +1576,9 @@ function extractTopLevelEntries(block: string): TopLevelEntry[] {
       });
       continue;
     }
-    entries.push({ key });
+    const start = i;
     skipValue();
+    entries.push({ key, expression: valueFrom(start) });
   }
 
   return entries;
@@ -844,6 +1614,582 @@ function extractMethodArguments(
   }
 
   return [];
+}
+
+function globalArgumentListing(
+  source: SourceFile,
+  model: ModelExport,
+): SchemaListing {
+  return listSchemaArguments(
+    schemaExpression(model.entries, "globalArguments", source),
+    extractGlobalArguments(source.content),
+    new SchemaReader(),
+    REGISTRY_LISTING_LIMITS.globalArgumentsPerModel,
+  );
+}
+
+/** the last definition of a repeated key wins, as at runtime */
+function schemaExpression(
+  entries: TopLevelEntry[],
+  key: string,
+  source: SourceFile,
+): Scoped | undefined {
+  const text = entries.findLast((e) => e.key === key)?.expression;
+  return text === undefined ? undefined : { text, source };
+}
+
+interface SchemaListing {
+  arguments: ExtractedArgument[];
+  gap?: Omit<ArgumentGap, "method">;
+}
+
+/**
+ * inline is what the pattern reader finds. The secret-safe-docs score reads
+ * types and sensitive marks from the listing, so an argument only the schema
+ * reader finds never changes what that check treats as a secret.
+ */
+function listSchemaArguments(
+  expression: Scoped | undefined,
+  inline: ExtractedArgument[],
+  reader: SchemaReader,
+  limit: number,
+  unreadSpreads: string[] = [],
+): SchemaListing {
+  const reading = expression && reader.readObject(expression);
+  if (!reading) {
+    const unread = expression
+      ? [sourceLabel(expression.text), ...unreadSpreads]
+      : unreadSpreads;
+    if (unread.length === 0) return { arguments: inline };
+    return {
+      arguments: inline,
+      gap: {
+        untyped: [],
+        undescribed: [],
+        unread,
+        approximate: [],
+        overLimit: [],
+      },
+    };
+  }
+
+  const known = new Map<string, ExtractedArgument[]>();
+  for (const argument of inline) {
+    known.set(argument.name, [...known.get(argument.name) ?? [], argument]);
+  }
+  // found inside another field's schema, so not arguments; one the score reads stays
+  const nested = [...known.entries()].filter(([name, found]) =>
+    !reading.fields.has(name) &&
+    (namesSecretValue(name) || found.some((a) => a.sensitive))
+  ).map(([, found]) => scoredArgument(found));
+
+  const names = [...reading.fields.keys()];
+  let room = limit - nested.length - names.filter((n) => known.has(n)).length;
+  const listed: ExtractedArgument[] = [];
+  const untyped: string[] = [];
+  const undescribed: string[] = [];
+  const overLimit: string[] = [];
+  for (const [name, field] of reading.fields) {
+    const found = known.get(name);
+    if (!found && room-- <= 0) {
+      overLimit.push(name);
+      continue;
+    }
+    const { type, description, required } = field;
+    if (found) {
+      listed.push({ ...scoredArgument(found, type), description, required });
+    } else {
+      if (type === "") untyped.push(name);
+      listed.push({
+        name,
+        type: namesSecretValue(name) ? "" : type,
+        description,
+        required,
+      });
+    }
+    if (field.undescribed && type !== "") undescribed.push(name);
+  }
+
+  const { approximate } = reading;
+  const unread = [...reading.unread, ...unreadSpreads];
+  const complete = [untyped, undescribed, unread, approximate, overLimit]
+    .every((list) => list.length === 0);
+  return {
+    arguments: [...listed, ...nested],
+    ...(complete
+      ? {}
+      : { gap: { untyped, undescribed, unread, approximate, overLimit } }),
+  };
+}
+
+/** one argument for a name found several times, sensitive when any of them is */
+function scoredArgument(
+  found: ExtractedArgument[],
+  type?: string,
+): ExtractedArgument {
+  const { sensitive: _, ...argument } = found.find((a) => a.type === type) ??
+    found[0];
+  return found.some((a) => a.sensitive)
+    ? { ...argument, sensitive: true }
+    : argument;
+}
+
+interface ArgumentReading {
+  type: string;
+  description: string;
+  required: boolean;
+  /** the schema sets a description the source text does not show */
+  undescribed: boolean;
+}
+
+interface SchemaReading {
+  fields: Map<string, ArgumentReading>;
+  unread: string[];
+  approximate: string[];
+}
+
+const OBJECT_FACTORIES = new Set(["object", "strictObject", "looseObject"]);
+
+const FIELD_KEEPING_CALLS = new Set([
+  "brand",
+  "catch",
+  "catchall",
+  "check",
+  "clone",
+  "default",
+  "describe",
+  "loose",
+  "meta",
+  "nullable",
+  "nullish",
+  "optional",
+  "passthrough",
+  "pipe",
+  "prefault",
+  "readonly",
+  "refine",
+  "register",
+  "strict",
+  "strip",
+  "superRefine",
+  "transform",
+]);
+
+const UNWRAPPING_CALLS = new Set([
+  "nonoptional",
+  "removeCatch",
+  "removeDefault",
+  "unwrap",
+]);
+
+const OPTIONAL_CALLS = new Set([
+  "catch",
+  "default",
+  "nullable",
+  "nullish",
+  "optional",
+  "prefault",
+]);
+
+const SCHEMA_CALL = /(?<![\w$.])z\s*\.[\w$.\s]*\(/;
+
+/** a chain link, whose arguments refer to names in the file it is written in */
+interface ScopedLink extends ChainLink {
+  text: string;
+  source: SourceFile;
+}
+
+interface FollowedChain {
+  links: ScopedLink[];
+  /** the arguments of the function call the chain starts with, if it does */
+  call?: Scoped;
+}
+
+/**
+ * has the resolver's limits: a const is found by name anywhere in a file's
+ * text, and references are followed to a capped depth
+ */
+class SchemaReader {
+  readonly #resolver: ObjectLiteralResolver;
+  readonly #consts = new Map<string, Scoped | null>();
+  // null while in progress, so a cycle ends and a repeated spread is read once
+  readonly #shapes = new Map<string, SchemaReading | null>();
+  // from is the depth a reading holds from, above 0 when the cap cut it short
+  readonly #callArguments = new Map<
+    string,
+    { reading: ArgumentReading | null; from: number }
+  >();
+  #depthLimited = false;
+
+  constructor(resolver = new ObjectLiteralResolver()) {
+    this.#resolver = resolver;
+  }
+
+  /** null when the expression does not lead to an object schema */
+  readObject(expression: Scoped): SchemaReading | null {
+    return this.#readObjectChain(this.#schemaLinks(expression), 0);
+  }
+
+  /** null too for a chain that starts with a call, which may return anything */
+  #schemaLinks(expression: Scoped): ScopedLink[] | null {
+    const chain = this.#followed(expression);
+    return chain && !chain.call ? chain.links : null;
+  }
+
+  #readObjectChain(
+    links: ScopedLink[] | null,
+    depth: number,
+  ): SchemaReading | null {
+    const factory = links?.[0];
+    if (
+      !links || factory?.args === undefined ||
+      !OBJECT_FACTORIES.has(factory.name)
+    ) return null;
+    const shape = this.#readShape(factory.args, factory.source, depth);
+    if (shape === null) return null;
+
+    const reading = copyReading(shape);
+    for (const { name, args, source } of links.slice(1)) {
+      if (args === undefined) return null;
+      if (FIELD_KEEPING_CALLS.has(name)) continue;
+      if (name !== "extend" && name !== "safeExtend") {
+        reading.approximate.push(name);
+        continue;
+      }
+      const more = this.#readShape(args, source, depth);
+      if (more) addReading(reading, more);
+      else reading.unread.push(sourceLabel(`.${name}(${args.trim()})`));
+    }
+    return reading;
+  }
+
+  #readShape(
+    expression: string,
+    source: SourceFile,
+    depth: number,
+  ): SchemaReading | null {
+    const text = withoutComments(expression).trim().replace(/,$/, "");
+    if (text.startsWith("{")) {
+      const body = extractBalancedBraces(text, 1);
+      return body === null
+        ? null
+        : this.#readEntries({ text: body, source }, depth);
+    }
+    const key = scopedKey(text, source);
+    const known = this.#shapes.get(key);
+    if (known !== undefined) return known;
+    if (depth >= MAX_REFERENCE_DEPTH) return null;
+    this.#shapes.set(key, null);
+    const body = this.#resolver.resolve(text, source);
+    const reading = body === null
+      ? this.#readShapeOf({ text, source }, depth)
+      : this.#readEntries(body, depth + 1);
+    this.#shapes.set(key, reading);
+    return reading;
+  }
+
+  #readShapeOf(expression: Scoped, depth: number): SchemaReading | null {
+    const links = this.#schemaLinks(expression);
+    const last = links?.at(-1);
+    if (!links || last?.name !== "shape" || last.args !== undefined) {
+      return null;
+    }
+    return this.#readObjectChain(links.slice(0, -1), depth + 1);
+  }
+
+  #readEntries({ text, source }: Scoped, depth: number): SchemaReading {
+    const reading: SchemaReading = {
+      fields: new Map(),
+      unread: [],
+      approximate: [],
+    };
+    for (const entry of extractTopLevelEntries(text)) {
+      if (entry.form === "computed") {
+        reading.unread.push(sourceLabel(entry.raw ?? ""));
+      } else if (entry.form === "spread") {
+        const spread = entry.expression ?? "";
+        const inner = this.#readShape(spread, source, depth);
+        if (inner) addReading(reading, inner);
+        else reading.unread.push(sourceLabel(`...${spread}`));
+      } else {
+        reading.fields.set(
+          entry.key,
+          this.#readField({ text: entry.expression ?? "", source }),
+        );
+      }
+    }
+    return reading;
+  }
+
+  #readField(expression: Scoped, depth = 0): ArgumentReading {
+    const chain = this.#followed(expression);
+    if (chain?.call) return this.#readWrapped(chain.call, chain.links, depth);
+    const links = chain?.links ?? [];
+    const base = links.findIndex((l) => l.args !== undefined);
+    const rest = links.slice(base + 1);
+    const inline = parseSchemaChain(withoutComments(expression.text).trim());
+    if (
+      base === -1 ||
+      rest.some((l) => l.args === undefined || UNWRAPPING_CALLS.has(l.name))
+    ) {
+      // calls written on a schema that cannot be read still show what they set
+      return {
+        type: "",
+        ...chainedSettings(
+          "",
+          inline?.text.slice(inline.links[0]?.start ?? inline.text.length) ??
+            "",
+          inline?.links ?? [],
+        ),
+      };
+    }
+    const type = links.slice(0, base + 1).map((l) => l.name).join(".");
+    const calls = rest.map((l) => l.text).join("");
+    return {
+      type,
+      ...chainedSettings(type, calls, rest, inline?.root === "z"),
+    };
+  }
+
+  /** a field whose schema is passed through a function, as in wrap(z.string()).optional() */
+  #readWrapped(
+    call: Scoped,
+    links: ScopedLink[],
+    depth: number,
+  ): ArgumentReading {
+    // a member that is not called, as in wrap(X).shape.a, leads to another schema
+    const member = links.findLastIndex((l) => l.args === undefined);
+    const calls = links.slice(member + 1);
+    const inner = member === -1 ? this.#readCallArgument(call, depth) : null;
+    let type = inner?.type ?? "";
+    let required = inner?.required ?? true;
+    for (const { name } of calls) {
+      if (UNWRAPPING_CALLS.has(name)) {
+        type = "";
+        required = true;
+      } else if (OPTIONAL_CALLS.has(name)) required = false;
+    }
+    const { description, undescribed } = inner && !calls.some(setsDescription)
+      ? inner
+      : chainedSettings("", "", calls);
+    return { type, description, required, undescribed };
+  }
+
+  /** the schema passed to a call, or null when it is unclear which one that is */
+  #readCallArgument(call: Scoped, depth: number): ArgumentReading | null {
+    const key = scopedKey(call.text, call.source);
+    const known = this.#callArguments.get(key);
+    if (known && depth >= known.from) {
+      this.#depthLimited ||= known.from > 0;
+      return known.reading;
+    }
+    if (depth >= MAX_REFERENCE_DEPTH) {
+      this.#depthLimited = true;
+      return null;
+    }
+    this.#callArguments.set(key, { reading: null, from: 0 });
+    const outer = this.#depthLimited;
+    this.#depthLimited = false;
+    const reading = this.#passedSchema(call, depth);
+    // one cut short by the depth cap could succeed from a shallower start
+    this.#callArguments.set(key, {
+      reading,
+      from: this.#depthLimited ? depth : 0,
+    });
+    this.#depthLimited ||= outer;
+    return reading;
+  }
+
+  #passedSchema(
+    { text, source }: Scoped,
+    depth: number,
+  ): ArgumentReading | null {
+    const [first, ...others] = splitArguments(text);
+    if (!first) return null;
+    if (others.length > 0) {
+      // a const passed with more, as in fieldOf(Base, "region"), may be picked from
+      if (parseSchemaChain(first.text)?.root !== "z") return null;
+      const second = others.some((other) =>
+        SCHEMA_CALL.test(other.code) ||
+        this.#readField({ text: other.text, source }, depth + 1).type !== ""
+      );
+      if (second || this.#depthLimited) return null;
+    }
+    const reading = this.#readField({ text: first.text, source }, depth + 1);
+    return reading.type === "" ? null : reading;
+  }
+
+  /** the links after z or a call, with leading const references replaced by what they hold */
+  #followed(expression: Scoped): FollowedChain | null {
+    let { text, source } = expression;
+    text = withoutComments(text).trim();
+    let links: ScopedLink[] = [];
+    for (let i = 0; i <= MAX_REFERENCE_DEPTH; i++) {
+      const chain = parseSchemaChain(text);
+      if (
+        !chain || !REFERENCE_TAIL.test(text.slice(chain.text.length).trim())
+      ) return null;
+      links = [...scopedLinks(chain, source), ...links];
+      if (chain.rootArgs !== undefined) {
+        return { links, call: { text: chain.rootArgs, source } };
+      }
+      if (chain.root === "z") return { links };
+      const value = this.#constSchema(chain.root, source);
+      if (value === null) return null;
+      ({ text, source } = value);
+    }
+    return null;
+  }
+
+  #constSchema(root: string, from: SourceFile): Scoped | null {
+    const { source, name } = from.locate(root) ?? { source: from, name: root };
+    const key = scopedKey(name, source);
+    const known = this.#consts.get(key);
+    if (known !== undefined) return known;
+    const { content } = source;
+    const match = content.match(constDeclaration(name));
+    let value: Scoped | null = null;
+    if (match && match.index !== undefined) {
+      const start = match.index + match[0].length;
+      const chain = parseSchemaChain(content, start);
+      if (chain && SCHEMA_END.test(content.slice(start + chain.text.length))) {
+        value = { text: withoutComments(chain.text).trim(), source };
+      }
+    }
+    this.#consts.set(key, value);
+    return value;
+  }
+}
+
+function scopedLinks(chain: SchemaChain, source: SourceFile): ScopedLink[] {
+  return chain.links.map((link, i) => ({
+    ...link,
+    text: chain.text.slice(link.start, chain.links[i + 1]?.start),
+    source,
+  }));
+}
+
+const SCHEMA_END = /^[ \t]*(?:(?:as|satisfies)\b[^;\n]*)?(?:;|\/[/*]|\r?\n|$)/;
+
+function copyReading(reading: SchemaReading): SchemaReading {
+  return {
+    fields: new Map(reading.fields),
+    unread: [...reading.unread],
+    approximate: [...reading.approximate],
+  };
+}
+
+function addReading(into: SchemaReading, from: SchemaReading): void {
+  for (const [name, field] of from.fields) into.fields.set(name, field);
+  into.unread = into.unread.concat(from.unread);
+  into.approximate = into.approximate.concat(from.approximate);
+}
+
+/**
+ * the last description wins, as in zod, so a field's own replaces its const's;
+ * inline reads as the pattern reader does, where the first quoted one wins
+ */
+function chainedSettings(
+  type: string,
+  chain: string,
+  links: ChainLink[],
+  inline = false,
+): Omit<ArgumentReading, "type"> {
+  const calls = links.flatMap(({ name, args }) =>
+    args === undefined ? [] : [{ method: name, args }]
+  );
+  const description = inline
+    ? fieldDescription(calls, chain)
+    : lastDescription(calls);
+  return {
+    description,
+    required: isRequired(type, chain),
+    undescribed: description === "" &&
+      calls.some(({ method, args }) =>
+        method === "describe"
+          ? !/^\s*(?:""|''|``)?\s*$/.test(args)
+          : method === "meta" &&
+            (!args.trimStart().startsWith("{") || metaDescription(args) === "")
+      ),
+  };
+}
+
+function setsDescription({ name, args = "" }: ChainLink): boolean {
+  return name === "describe" ||
+    (name === "meta" &&
+      (!args.trimStart().startsWith("{") ||
+        metaDescription(args) !== undefined));
+}
+
+interface ChainLink {
+  name: string;
+  /** absent for a member that is not called */
+  args?: string;
+  /** where its dot is in the chain's text */
+  start: number;
+}
+
+interface SchemaChain {
+  root: string;
+  /** set when the root is itself called, as in wrap(...).optional() */
+  rootArgs?: string;
+  links: ChainLink[];
+  text: string;
+}
+
+/** reads name.member.call(...).call(...) or name(...).call(...), stopping at the first text that does not continue it */
+function parseSchemaChain(source: string, start = 0): SchemaChain | null {
+  let i = start;
+  const skipSpace = () => {
+    while (i < source.length) {
+      if (/\s/.test(source[i])) i++;
+      else if (isComment(source, i)) {
+        const line = source[i + 1] === "/";
+        const end = source.indexOf(line ? "\n" : "*/", i + 2);
+        i = end === -1 ? source.length : end + (line ? 1 : 2);
+      } else return;
+    }
+  };
+  const identifier = (): string | null => {
+    IDENTIFIER.lastIndex = i;
+    const match = IDENTIFIER.exec(source);
+    if (!match) return null;
+    i = IDENTIFIER.lastIndex;
+    return match[0];
+  };
+
+  const root = identifier();
+  if (root === null) return null;
+  let end = i;
+  const links: ChainLink[] = [];
+  let rootArgs: string | undefined;
+  skipSpace();
+  if (source[i] === "(") {
+    const close = findClosingParen(source, i);
+    if (close === -1) return null;
+    rootArgs = source.slice(i + 1, close);
+    i = close + 1;
+    end = i;
+  }
+  while (true) {
+    skipSpace();
+    if (source[i] !== "." || source[i + 1] === ".") break;
+    const dot = i++;
+    skipSpace();
+    const name = identifier();
+    if (name === null) return null;
+    end = i;
+    const link: ChainLink = { name, start: dot - start };
+    links.push(link);
+    skipSpace();
+    if (source[i] !== "(") continue;
+    const close = findClosingParen(source, i);
+    if (close === -1) return null;
+    link.args = source.slice(i + 1, close);
+    i = close + 1;
+    end = i;
+  }
+  return { root, rootArgs, links, text: source.slice(start, end) };
 }
 
 /**
@@ -888,23 +2234,11 @@ function parseZodObjectFields(schemaBody: string): ExtractedArgument[] {
 
     const description = fieldDescription(calls, chain);
 
-    // required unless the chain lets undefined through or replaces it
-    // (optional, nullish, default, catch, prefault); nullable counts too, kept
-    // for compatibility though Zod rejects undefined for it
-    const wrapperBase = baseType === "optional" || baseType === "nullish";
-    const required = !wrapperBase &&
-      !chain.includes(".optional()") &&
-      !chain.includes(".nullable()") &&
-      !chain.includes(".nullish()") &&
-      !chain.includes(".default(") &&
-      !chain.includes(".catch(") &&
-      !chain.includes(".prefault(");
-
     args.push({
       name,
       type: baseType,
       description,
-      required,
+      required: isRequired(baseType, chain),
       ...(MARKED_SENSITIVE.test(chain.replace(DESCRIBE_CALL, ""))
         ? { sensitive: true as const }
         : {}),
@@ -914,6 +2248,21 @@ function parseZodObjectFields(schemaBody: string): ExtractedArgument[] {
   }
 
   return args;
+}
+
+/**
+ * required unless the chain lets undefined through or replaces it (optional,
+ * nullish, default, catch, prefault); nullable counts too, kept for
+ * compatibility though Zod rejects undefined for it
+ */
+function isRequired(baseType: string, chain: string): boolean {
+  return baseType !== "optional" && baseType !== "nullish" &&
+    !chain.includes(".optional()") &&
+    !chain.includes(".nullable()") &&
+    !chain.includes(".nullish()") &&
+    !chain.includes(".default(") &&
+    !chain.includes(".catch(") &&
+    !chain.includes(".prefault(");
 }
 
 interface ChainCall {
@@ -975,6 +2324,10 @@ function fieldDescription(calls: ChainCall[], chain: string): string {
     /\.describe\(\s*(?:"([^"]*?)"|'([^']*?)')/,
   );
   if (descMatch) return descMatch[1] ?? descMatch[2] ?? "";
+  return lastDescription(calls);
+}
+
+function lastDescription(calls: ChainCall[]): string {
   for (let i = calls.length - 1; i >= 0; i--) {
     const { method, args } = calls[i];
     if (method === "describe") return leadingStringLiteral(args) ?? "";
@@ -1214,7 +2567,16 @@ export function extractDatastoreFromSource(
     name: topLevel.get("name") ?? "",
     description: topLevel.get("description") ?? "",
     hasConfigSchema,
-    configFields,
+    configFields: listSchemaArguments(
+      schemaExpression(
+        extractTopLevelEntries(datastoreBody),
+        "configSchema",
+        loneSource(content),
+      ),
+      configFields,
+      new SchemaReader(),
+      REGISTRY_LISTING_LIMITS.configFieldsPerDatastore,
+    ).arguments,
   };
 }
 
@@ -1287,6 +2649,70 @@ function extractWebhookFromSource(
 
   return {
     fileName: contentFileName(webhooksDir, filePath),
+    type: typeMatch[1],
+    name: nameMatch ? nameMatch[1] : "",
+    description: descMatch ? (descMatch[1] ?? descMatch[2] ?? "") : "",
+  };
+}
+
+function extractAuditSinkFromSource(
+  content: string,
+  filePath: string,
+  auditSinksDir: string,
+): ExtractedAuditSink | null {
+  const auditSinkMatch = content.match(
+    /export\s+const\s+auditSink\s*(?::[^=]*)?=\s*\{/,
+  );
+  if (!auditSinkMatch || auditSinkMatch.index === undefined) return null;
+
+  if (!/createSink/.test(content)) return null;
+
+  const auditSinkStart = auditSinkMatch.index + auditSinkMatch[0].length;
+  const auditSinkBody = extractBalancedBraces(content, auditSinkStart);
+  if (!auditSinkBody) return null;
+
+  const typeMatch = auditSinkBody.match(/type:\s*["']([^"']+)["']/);
+  if (!typeMatch) return null;
+
+  const nameMatch = auditSinkBody.match(/(?<![.\w])name:\s*["']([^"']+)["']/);
+  const descMatch = auditSinkBody.match(
+    /(?<![.\w])description:\s*(?:"([^"]*?)"|'([^']*?)')/,
+  );
+
+  return {
+    fileName: contentFileName(auditSinksDir, filePath),
+    type: typeMatch[1],
+    name: nameMatch ? nameMatch[1] : "",
+    description: descMatch ? (descMatch[1] ?? descMatch[2] ?? "") : "",
+  };
+}
+
+function extractEventSourceFromSource(
+  content: string,
+  filePath: string,
+  eventSourcesDir: string,
+): ExtractedEventSource | null {
+  const eventSourceMatch = content.match(
+    /export\s+const\s+eventSource\s*(?::[^=]*)?=\s*\{/,
+  );
+  if (!eventSourceMatch || eventSourceMatch.index === undefined) return null;
+
+  const eventSourceStart = eventSourceMatch.index + eventSourceMatch[0].length;
+  const eventSourceBody = extractBalancedBraces(content, eventSourceStart);
+  if (!eventSourceBody) return null;
+  // read inside the export: create is too common a word to look for in the file
+  if (!/(?<![.\w])create\s*(?:[:(,}]|$)/.test(eventSourceBody)) return null;
+
+  const typeMatch = eventSourceBody.match(/type:\s*["']([^"']+)["']/);
+  if (!typeMatch) return null;
+
+  const nameMatch = eventSourceBody.match(/(?<![.\w])name:\s*["']([^"']+)["']/);
+  const descMatch = eventSourceBody.match(
+    /(?<![.\w])description:\s*(?:"([^"]*?)"|'([^']*?)')/,
+  );
+
+  return {
+    fileName: contentFileName(eventSourcesDir, filePath),
     type: typeMatch[1],
     name: nameMatch ? nameMatch[1] : "",
     description: descMatch ? (descMatch[1] ?? descMatch[2] ?? "") : "",

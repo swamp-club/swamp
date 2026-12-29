@@ -17,11 +17,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { AssignedRunIdError } from "./accepted_run.ts";
+import { definitionSecrets } from "../models/definition_approval.ts";
 import type { Workflow } from "./workflow.ts";
 import type { Job } from "./job.ts";
 import { Step } from "./step.ts";
 import { escapeControlCharacters } from "../control_characters.ts";
 import {
+  clearEmptyPlacement,
+  clearPlacementFields,
   inheritedAffinityKey,
   type InheritedPlacement,
   InheritedPlacementSchema,
@@ -45,13 +49,19 @@ import {
 import { buildExpandedStepGraph } from "./expanded_step_graph.ts";
 import { coerceToSuffix } from "./data_suffix.ts";
 import { coerceInputTypes } from "../inputs/input_coercion.ts";
+import { secretOccurrencesOf } from "../vaults/secret_occurrences.ts";
 import { deepMerge } from "../inputs/input_merge.ts";
-import { InputValidationService } from "../inputs/input_validation_service.ts";
+import {
+  InputValidationService,
+  MIXED_INPUT,
+  UNRESOLVED_INPUT,
+} from "../inputs/input_validation_service.ts";
 import {
   CANCELLED_STEP_ERROR,
   // deno-lint-ignore verbatim-module-syntax
   JobRun,
   SERVER_RESTART_REASON,
+  type SignalItem,
   type StepRun,
   WorkflowRun,
   type WorkflowRunData,
@@ -78,6 +88,7 @@ import {
   type OwnerLiveness,
   suspendedRunOwnerStillRuns,
 } from "./orphaned_run_reaper.ts";
+import { trackerStatusForRun } from "./tracker_status.ts";
 import {
   cancelledOutcome,
   isWaitExpired,
@@ -87,6 +98,7 @@ import {
   type WaitRegistration,
 } from "./signal_wait_records.ts";
 import { earlyWaitRef, takePendingSignal } from "./pending_signal.ts";
+import { scopeOfInputs } from "./wait_scope.ts";
 import {
   SIGNAL_WAITS_NOT_CONFIGURED,
   type SignalWaitStore,
@@ -124,6 +136,7 @@ import {
   schemaExpressions,
   SignalWait,
   WAIT_KEY_HELD_STEP_ERROR,
+  WAIT_SCOPE_INVALID_STEP_ERROR,
   WAIT_TIMEOUT_STEP_ERROR,
   WAIT_UNREADABLE_STEP_ERROR,
 } from "./signal_wait.ts";
@@ -215,6 +228,11 @@ import {
   type LentLocks,
   processLockHolderMarker,
 } from "../datastore/lock_holder_marker.ts";
+import type { WokenChain } from "../models/lifecycle.ts";
+import {
+  trustedRunChain,
+  wokenChainTags,
+} from "../models/lifecycle_trigger_firing.ts";
 import type { OutputRepository } from "../models/repositories.ts";
 import type { RunTrackerRepository } from "../models/run_tracker_repository.ts";
 import { ActiveRun, type ActiveRunStatus } from "../models/active_run.ts";
@@ -237,6 +255,7 @@ import {
 import { computeWorkflowFingerprint } from "./workflow_fingerprint.ts";
 import { YamlOutputRepository } from "../../infrastructure/persistence/yaml_output_repository.ts";
 import { FileSystemUnifiedDataRepository } from "../../infrastructure/persistence/unified_data_repository.ts";
+import { directAppendThrough } from "../../infrastructure/persistence/repo_unit_of_work.ts";
 import { resolveDurableWrites } from "../datastore/datastore_config.ts";
 import { type Namespace, SOLO_NAMESPACE } from "../data/namespace.ts";
 import type { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
@@ -244,6 +263,7 @@ import {
   type HydrateFileHook,
   isUnpublishedDataError,
   type MarkDirtyHook,
+  StepWritesRefusedError,
   type UnreadableContentLookup,
   type WrittenVersion,
 } from "../datastore/datastore_sync_service.ts";
@@ -264,6 +284,7 @@ import {
   fromFileHandle,
   fromResourceHandle,
 } from "../data/data_record_mapper.ts";
+import { describeByteCount } from "../data/resource_size_policy.ts";
 import { resolveModelType } from "../extensions/extension_auto_resolver.ts";
 import { MethodReportRunner } from "./method_report_runner.ts";
 import { modelMethodResourceResult } from "./model_method_result.ts";
@@ -284,7 +305,10 @@ import {
 import { buildMethodContext } from "../models/method_context.ts";
 import { detectEnvVarUsageInDefinition } from "../models/env_var_detector.ts";
 import { acceptsMethodArgumentKey } from "../models/zod_type_coercion.ts";
-import { findDefinitionByIdOrName } from "../models/model_lookup.ts";
+import {
+  findDefinitionByIdOrName,
+  findDefinitionByIdOrNameIndexed,
+} from "../models/model_lookup.ts";
 import {
   type ReservedTagLookups,
   reservedWorkflowRunTag,
@@ -294,6 +318,12 @@ import {
   wordedText,
   wordedUserError,
 } from "../behavior_wording.ts";
+import {
+  type CreationTags,
+  creationTagsRefusal,
+  tagText,
+  unheldCreationTagsText,
+} from "../models/creation_tags.ts";
 import type { MethodExecutionEvent } from "../models/method_events.ts";
 import type { EventBus } from "../events/event_bus.ts";
 import { createModelDataWritten } from "../events/types.ts";
@@ -304,11 +334,16 @@ import {
 } from "../models/model_output.ts";
 import { Definition } from "../definitions/definition.ts";
 import { ModelType } from "../models/model_type.ts";
-import type { MethodResult, ModelDefinition } from "../models/model.ts";
+import type {
+  DataHandle,
+  MethodResult,
+  ModelDefinition,
+} from "../models/model.ts";
 import {
   authoredConstantsProducing,
   type AuthoredExpressions,
   collectAuthoredExpressions,
+  containsVaultExpression,
   ExpressionEvaluationService,
   partitionAuthoredAt,
 } from "../expressions/expression_evaluation_service.ts";
@@ -324,6 +359,7 @@ import {
   resolveAvailableExpressionsPair,
 } from "../expressions/available_expression_resolver.ts";
 import {
+  isDeliveredWithMethod,
   sensitiveSpliceSanitizer,
   SplicePair,
 } from "../expressions/splice_pair.ts";
@@ -343,6 +379,7 @@ import {
   replayInputs,
 } from "./persisted_workflow.ts";
 import {
+  containsExpression,
   extractCelExpression,
   extractExpressions,
   replaceExpressions,
@@ -381,6 +418,7 @@ import {
 import {
   alignProvenance,
   type DirectInputsProvenance,
+  indexPath,
   keyPath,
   keySegment,
   methodArgumentPath,
@@ -404,7 +442,17 @@ import {
   type FailedExpressions,
 } from "../expressions/unresolved_expression_guard.ts";
 import { errorPaths, UserError } from "../errors.ts";
-import { FAN_OUT_NEEDS_SERVE, refuseFanOutRun } from "./fan_out_job.ts";
+import {
+  jitterOffsetMs,
+  type JitterTimer,
+  sleepUntil,
+  systemJitterTimer,
+} from "../start_jitter.ts";
+import {
+  emptyFanOutSelectorMessage,
+  FAN_OUT_NEEDS_SERVE,
+  refuseFanOutRun,
+} from "./fan_out_job.ts";
 import {
   isForeignExpression,
   storedTextRefusal,
@@ -426,6 +474,11 @@ import {
   StepOutputResolver,
 } from "./step_output_resolver.ts";
 import {
+  StepOutputRetention,
+  stepOutputRetentionFor,
+} from "./step_output_retention.ts";
+import { ResourceAttributeBudget } from "../models/resource_attribute_budget.ts";
+import {
   merge,
   mergeGated,
   mergeWithConcurrency,
@@ -437,6 +490,7 @@ import type { ReportFilterOptions } from "../reports/report_execution_service.ts
 import {
   bindGeneratorToSpan,
   getTracer,
+  setSpanError,
   type Span,
   SpanStatusCode,
 } from "../../infrastructure/tracing/mod.ts";
@@ -460,10 +514,29 @@ import {
 import { StepStartUnrecordedError } from "./step_start.ts";
 import { RunSaveHorizon } from "./run_save_horizon.ts";
 import {
+  checkStepAccess,
   currentVaultAccess,
   runGeneratorWithVaultAccess,
   RunVaultAccess,
 } from "../vaults/run_vault_access.ts";
+
+// the run's own logger reaches only its log file; this warning must be seen
+const resourceSizeLogger = getSwampLogger(["swamp", "data", "resource-size"]);
+
+// a warning, never a refusal: a workflow that runs today must keep running;
+// logged outside the workflow run category, which reaches only the run's file
+function warnIgnoredTaskKeys(workflow: Workflow): void {
+  const logger = getSwampLogger(["swamp", "workflow", "run"]);
+  for (const ignored of workflow.ignoredTaskKeys) {
+    if (ignored.suggestion === undefined) {
+      logger
+        .warn`Workflow ${workflow.name}: unknown key ${ignored.key} in the task of step ${ignored.stepName} in job ${ignored.jobName} (${ignored.path}) is ignored, so the step runs without it. Run swamp workflow validate ${workflow.name} to see the valid keys`;
+    } else {
+      logger
+        .warn`Workflow ${workflow.name}: unknown key ${ignored.key} in the task of step ${ignored.stepName} in job ${ignored.jobName} (${ignored.path}) is ignored, so the step runs without it. Did you mean ${ignored.suggestion}? Run swamp workflow validate ${workflow.name} to see the valid keys`;
+    }
+  }
+}
 
 const SCOPED_REFERENCE = /\b(inputs|self|run|steps)\b/;
 const RUN_ID_PATTERN =
@@ -842,6 +915,79 @@ function abortReason(signal: AbortSignal): string {
   return signal.reason instanceof Error ? signal.reason.message : "aborted";
 }
 
+// per leaf: one resolved later (authored text, a secret, an opaque object)
+// becomes a stand-in; data joined to such text becomes a mixed one, refused
+// wherever a value constraint applies
+function inputsForCheck(
+  inputs: Record<string, unknown>,
+  provenance: ProvenanceMap,
+  authored: ReadonlySet<string>,
+  secretSpans: (text: string) => [number, number][] = () => [],
+): Record<string, unknown> {
+  const mark = (value: unknown, path: string): unknown => {
+    if (typeof value === "string") {
+      const later: [number, number][] = [...secretSpans(value)];
+      for (const expr of extractExpressions(value)) {
+        const span: [number, number] = [
+          expr.start ?? 0,
+          expr.end ?? value.length,
+        ];
+        if (authored.has(expr.raw) && !provenance.overlapsData(path, ...span)) {
+          later.push(span);
+        }
+      }
+      if (later.length === 0) return value;
+      later.sort((a, b) => a[0] - b[0]);
+      let cursor = 0;
+      for (const [start, end] of [...later, [value.length, value.length]]) {
+        if (start > cursor && provenance.overlapsData(path, cursor, start)) {
+          return MIXED_INPUT;
+        }
+        cursor = Math.max(cursor, end);
+      }
+      return UNRESOLVED_INPUT;
+    }
+    if (Array.isArray(value)) {
+      return value.map((item, index) => mark(item, indexPath(path, index)));
+    }
+    if (typeof value === "object" && value !== null) {
+      const prototype = Object.getPrototypeOf(value);
+      if (prototype !== Object.prototype && prototype !== null) {
+        return UNRESOLVED_INPUT;
+      }
+      return Object.fromEntries(
+        Object.entries(value).map((
+          [key, item],
+        ) => [key, mark(item, keyPath(path, key))]),
+      );
+    }
+    return value;
+  };
+  return Object.fromEntries(
+    Object.entries(inputs).map((
+      [key, value],
+    ) => [key, mark(value, keyPath("", key))]),
+  );
+}
+
+// a dynamic read reads every input
+function definitionInputsRead(
+  definition: Definition,
+  methodName: string,
+): { names: Set<string>; all: boolean } {
+  const names = new Set<string>();
+  let all = false;
+  const delivered = extractExpressions(definition.toData()).filter((expr) =>
+    isDeliveredWithMethod(expr.path, methodName)
+  );
+  for (const expr of delivered) {
+    const read = inputNamesRead(expr.celExpression);
+    if (read.opaque) all = true;
+    for (const name of read.names) names.add(name);
+  }
+  return { names, all };
+}
+
 /**
  * only supplied keys are checked, each by its value merged over the stored
  * inputs, since a partial nested override is complete only once merged; the run
@@ -968,7 +1114,6 @@ export interface StepExecutionContext {
   jobName: string;
   stepName: string;
   repoDir: string;
-  pulledExtensionsRoot?: string;
   signal: AbortSignal;
   expressionContext?: ExpressionContext;
   workflowRun?: WorkflowRun;
@@ -980,6 +1125,11 @@ export interface StepExecutionContext {
   startRecorded?: () => Promise<void>;
   authoredExpressions: ReadonlySet<string>;
   /**
+   * whether the step's resources are read back for its outputs or the model's
+   * data map; absent reads them all
+   */
+  readsResourceContent?: (modelRef: string) => boolean;
+  /**
    * a direct-execution step validates the definition built from evaluated
    * arguments, so the template-syntax scan reads the authored arguments from
    * here; absent when unknown, then the definition is scanned
@@ -987,6 +1137,8 @@ export interface StepExecutionContext {
   authoredStep?: Step;
   workflowTags?: Record<string, string>;
   runtimeTags?: Record<string, string>;
+  /** read from the run as the step starts, since a wait can be taken mid-run */
+  wokenChain?: WokenChain;
   secretRedactor?: SecretRedactor;
   /**
    * The run's record of sensitive values resolved for expressions. Required,
@@ -1042,8 +1194,9 @@ export interface StepExecutionContext {
 export interface StepExecutor {
   execute(step: Step, ctx: StepExecutionContext): Promise<unknown>;
   /**
-   * awaits ctx.startRecorded itself, after sending its lock request and before
-   * any side effect; any other executor gets the start awaited before it runs
+   * awaits ctx.startRecorded itself, before any side effect (a vault read
+   * included) and otherwise after sending its lock request; any other executor
+   * gets the start awaited before it runs
    */
   readonly awaitsStartRecorded?: boolean;
 }
@@ -1245,30 +1398,6 @@ export function jobNameFromCompositeKey(key: string): string {
 }
 
 /**
- * the row must report the outcome the aggregate derived; pending and running
- * map to completed only to keep the switch exhaustive; no default on purpose,
- * so a new status fails the type check
- */
-export function trackerStatusForRun(
-  status: WorkflowRun["status"],
-): ActiveRunStatus {
-  switch (status) {
-    case "failed":
-      return "failed";
-    case "cancelled":
-      return "cancelled";
-    case "interrupted":
-      return "interrupted";
-    case "suspended":
-      return "suspended";
-    case "pending":
-    case "running":
-    case "succeeded":
-      return "completed";
-  }
-}
-
-/**
  * undefined when the registration is missing, unreadable, or names another
  * workflow, key or run than the claim; a failing store is the same, since the
  * step already failed with wait_key_held
@@ -1283,12 +1412,16 @@ async function waitKeyHolderOf(
     const registration = stored.record;
     if (
       registration.workflowId !== claim.workflowId ||
-      registration.key !== claim.key || registration.runId !== claim.runId
+      registration.key !== claim.key ||
+      registration.scope !== claim.scope || registration.runId !== claim.runId
     ) return undefined;
     return {
       workflowId: registration.workflowId,
       workflowName: registration.workflowName,
       key: registration.key,
+      ...(registration.scope !== undefined
+        ? { scope: registration.scope }
+        : {}),
       runId: registration.runId,
       stepName: registration.stepName,
       waitId: registration.waitId,
@@ -1356,6 +1489,9 @@ function suspendedEventFor(
             ...(signalWait.wait.key !== undefined
               ? { key: signalWait.wait.key }
               : {}),
+            ...(signalWait.wait.scope !== undefined
+              ? { scope: signalWait.wait.scope }
+              : {}),
           },
         }
         : {}),
@@ -1409,6 +1545,7 @@ export interface DirectTypeResolveResult {
   definition: Definition;
   modelType: ModelType;
   created: boolean;
+  unheldTags?: string[];
   routedMethodInputs: Record<string, unknown>;
   authoredExpressions?: ReadonlySet<string>;
 }
@@ -1428,6 +1565,7 @@ export type DirectTypeResolver = (
   authoredExpressions: AuthoredExpressions,
   sensitiveValues?: RunSensitiveValues,
   provenance?: DirectInputsProvenance,
+  creation?: CreationTags,
 ) => Promise<DirectTypeResolveResult>;
 
 /**
@@ -1444,7 +1582,11 @@ async function flushStepLock(
   try {
     await flush(written);
   } catch (error) {
-    if (!stepFailed || !isUnpublishedDataError(error)) {
+    if (
+      !stepFailed ||
+      !(isUnpublishedDataError(error) ||
+        error instanceof StepWritesRefusedError)
+    ) {
       throw error;
     }
     logger.error("{message}", { message: error.message });
@@ -1629,6 +1771,9 @@ export class DefaultStepExecutor implements StepExecutor {
       opts.unreadableContent,
       resolveDurableWrites(opts.datastoreResolver?.config()),
       opts.durableWriteSync,
+      undefined,
+      undefined,
+      directAppendThrough(opts.markDirty),
     );
     const unifiedDataRepo: UnifiedDataRepository = opts.ephemeralRepo
       ? new CompositeUnifiedDataRepository(fsDataRepo, opts.ephemeralRepo)
@@ -1703,6 +1848,7 @@ export class DefaultStepExecutor implements StepExecutor {
       methodName: string;
       inputs?: Record<string, unknown> | string;
       globalArgs?: Record<string, unknown> | string;
+      definitionTags?: Record<string, string>;
     },
     ctx: StepExecutionContext,
   ): Promise<unknown> {
@@ -1726,18 +1872,24 @@ export class DefaultStepExecutor implements StepExecutor {
       const { ModelInvocationService } = await import(
         "../models/model_invocation_service.ts"
       );
+      // nested runs save their own record; the step context gets no
+      // outputRepository because the step path already saves its record, and
+      // nested rows carry the serve instance driving this workflow run
       executionService.modelInvocationService = new ModelInvocationService({
         executionService,
+        nestedRunLock: this.stepLockHook,
         commonDeps: {
           dataRepository: unifiedDataRepo,
           definitionRepository: definitionRepo,
+          outputRepository: outputRepo,
           vaultService,
           dataQueryService,
           createCelEnvironment: createExtensionCelEnvironment,
         },
+        runTracker: allDeps.runTracker,
+        instanceId: ctx.workflowRun?.instanceId,
         evaluationService: invocationEvaluator,
         repoDir: ctx.repoDir,
-        pulledExtensionsRoot: ctx.pulledExtensionsRoot,
       });
     }
 
@@ -1756,7 +1908,8 @@ export class DefaultStepExecutor implements StepExecutor {
       mergePlacementFields(ctx.workflowPlacement, ctx.jobPlacement),
       ctx.step?.placementFields,
     );
-    let resolvedPlacement = resolvePlacement(effectiveFields);
+    let { placement: resolvedPlacement, cleared: clearedPlacement } =
+      clearPlacementFields(effectiveFields);
     let placementMap = ctx.placementProvenance ?? ProvenanceMap.authored();
 
     // one bag per step, so remote dispatch ships only this step's secrets,
@@ -1855,6 +2008,9 @@ export class DefaultStepExecutor implements StepExecutor {
           secretBag: stepSecretBag,
           location: ctx.stepName,
         }));
+      const resolvedClear = clearEmptyPlacement(resolvedPlacement);
+      resolvedPlacement = resolvedClear.placement;
+      clearedPlacement = [...clearedPlacement, ...resolvedClear.cleared];
     }
 
     if (resolvedPlacement && ctx.affinityKey) {
@@ -1879,6 +2035,7 @@ export class DefaultStepExecutor implements StepExecutor {
       modelType: task.modelType,
       modelName: task.modelName,
       methodName: task.methodName,
+      definitionTags: task.definitionTags,
     };
     task = {
       ...task,
@@ -1899,9 +2056,9 @@ export class DefaultStepExecutor implements StepExecutor {
     // resolved here, after the guard decided: runStep returns early on a
     // guarded skip and never reaches this executor, so a step that will not run
     // never resolves its target
-    const resolveSelector = async (field: keyof typeof selectors) =>
+    const resolveTarget = async (value: string | undefined, field: string) =>
       await resolveScalarExpression(
-        task[field],
+        value,
         `task.${field}`,
         ctx.expressionContext,
         await expressionEvaluator.passEvaluatorFor(ctx.sensitiveValues, {
@@ -1912,12 +2069,45 @@ export class DefaultStepExecutor implements StepExecutor {
         ctx.authoredExpressions,
         taskProvenance.subtree(field),
       );
+    const resolveSelector = (
+      field: Exclude<keyof typeof selectors, "definitionTags">,
+    ) => resolveTarget(task[field], field);
+    const resolveDefinitionTags = async () => {
+      if (task.definitionTags === undefined) return undefined;
+      const resolved: [string, unknown][] = [];
+      for (const [key, value] of Object.entries(task.definitionTags)) {
+        const held = tagText(value);
+        if (typeof held !== "string") {
+          resolved.push([key, held]);
+          continue;
+        }
+        const text = (await resolveTarget(
+          held,
+          keyPath("definitionTags", key),
+        ))!;
+        // the definition is a plain file, and a placeholder would select nothing
+        if (ctx.sensitiveValues.withPlaceholders(text) !== text) {
+          throw new UserError(
+            `Tag '${key}' from the step's definitionTags holds a sensitive value, which a tag cannot store.`,
+          );
+        }
+        resolved.push([key, text]);
+      }
+      const tags = Object.fromEntries(resolved);
+      const refusal = creationTagsRefusal(
+        tags,
+        () => "the step's definitionTags",
+      );
+      if (refusal) throw wordedUserError(refusal);
+      return tags as Record<string, string>;
+    };
     task = {
       ...task,
       modelIdOrName: await resolveSelector("modelIdOrName"),
       modelName: await resolveSelector("modelName"),
       modelType: await resolveSelector("modelType"),
       methodName: (await resolveSelector("methodName"))!,
+      definitionTags: await resolveDefinitionTags(),
     };
 
     const recordInputs = await resolveRecordExpression(
@@ -2003,6 +2193,7 @@ export class DefaultStepExecutor implements StepExecutor {
     // Whether originalDefinition is the stored file, not a copy holding the
     // real values direct execution resolved.
     let storedDefinition = false;
+    let unheldTags: readonly string[] = [];
     const isAutoDefinition = (definition: Definition, type: ModelType) =>
       allDeps.isAutoDefinition?.(definition, type) ?? Promise.resolve(false);
     if (task.modelType && task.modelName) {
@@ -2047,6 +2238,33 @@ export class DefaultStepExecutor implements StepExecutor {
             : undefined,
         )
         : task.modelName;
+      // judged on the definition the resolver would adopt, matched by name or
+      // id, before it can save one; one of another type is refused there
+      const authoredName = task.modelName;
+      const definitionTags = task.definitionTags;
+      const accessTarget = (name: string, tags: Record<string, string>) => ({
+        kind: "behavior" as const,
+        name,
+        modelType: ModelType.create(typeArg).normalized,
+        tags,
+        methodName,
+        typeExecution: true,
+      });
+      const creationTarget = () => ({
+        ...accessTarget(authoredName, definitionTags ?? {}),
+        createdTags: definitionTags,
+      });
+      let judged: "existing" | "created" | undefined;
+      await checkStepAccess(async () => {
+        const found = await findDefinitionByIdOrNameIndexed(
+          definitionRepo,
+          authoredName,
+        );
+        judged = found ? "existing" : "created";
+        return found
+          ? accessTarget(found.definition.name, found.definition.tags)
+          : creationTarget();
+      });
       task = { ...task, ...inlined.data };
       authoredForDirect = inlined.authored;
       for (const field of ["inputs", "globalArgs"] as const) {
@@ -2070,7 +2288,23 @@ export class DefaultStepExecutor implements StepExecutor {
           inputs: taskArgs.rawProvenance.subtree("inputs"),
           globalArgs: taskArgs.rawProvenance.subtree("globalArgs"),
         },
+        definitionTags && {
+          tags: definitionTags,
+          recheck: async (existing) => {
+            if (judged === (existing ? "existing" : "created")) return;
+            await checkStepAccess(() =>
+              existing
+                ? accessTarget(
+                  // a per-worker copy is judged under its authored name
+                  ctx.lane ? authoredName : existing.name,
+                  existing.tags,
+                )
+                : creationTarget()
+            );
+          },
+        },
       );
+      unheldTags = result.unheldTags ?? [];
 
       originalDefinition = result.definition;
       modelType = result.modelType;
@@ -2176,7 +2410,7 @@ export class DefaultStepExecutor implements StepExecutor {
           ),
       );
     } else if (task.modelIdOrName) {
-      const lookupResult = await findDefinitionByIdOrName(
+      const lookupResult = await findDefinitionByIdOrNameIndexed(
         definitionRepo,
         task.modelIdOrName,
       );
@@ -2186,6 +2420,14 @@ export class DefaultStepExecutor implements StepExecutor {
       originalDefinition = lookupResult.definition;
       modelType = lookupResult.type;
       storedDefinition = true;
+      await checkStepAccess(() => ({
+        kind: "behavior",
+        name: lookupResult.definition.name,
+        modelType: lookupResult.type.normalized,
+        tags: lookupResult.definition.tags,
+        methodName: task.methodName,
+        typeExecution: false,
+      }));
       authoredFromDefinition = collectAuthoredExpressions(
         originalDefinition.toData(),
       );
@@ -2210,6 +2452,19 @@ export class DefaultStepExecutor implements StepExecutor {
       name: originalDefinition.name,
       type: modelType.normalized,
     });
+    if (unheldTags.length > 0) {
+      const message =
+        unheldCreationTagsText(originalDefinition.name, unheldTags).text;
+      runLogger.warn("{message}", { message });
+      ctx.emitEvent?.({
+        kind: "definition_tags_not_applied",
+        jobId: ctx.jobName,
+        stepId: ctx.stepName,
+        definitionName: originalDefinition.name,
+        tagKeys: [...unheldTags],
+        message,
+      });
+    }
     ctx.emitEvent?.({
       kind: "model_resolved",
       jobId: ctx.jobName,
@@ -2265,6 +2520,8 @@ export class DefaultStepExecutor implements StepExecutor {
         `Behavior validation failed for "${originalDefinition.name}":\n${errors}`,
       );
     }
+
+    const secretsOf = await definitionSecrets(modelDef, originalDefinition);
 
     // hashed over the stored definition as authored, before inputs are written
     // into it, so the hash changes only when the definition does and holds no
@@ -2364,6 +2621,42 @@ export class DefaultStepExecutor implements StepExecutor {
         inputs: inputsProvenance,
       });
 
+      const definitionInputs = originalDefinition.inputs;
+      if (definitionInputs) {
+        const validationService = new InputValidationService();
+        const secrets = secretOccurrencesOf(stepSecretBag.registry);
+        const read = definitionInputsRead(originalDefinition, task.methodName);
+        const declared = Object.fromEntries(
+          Object.entries(ctx.expressionContext.inputs).filter(([key]) =>
+            (read.all || read.names.has(key)) &&
+            validationService.declaresInput(key, definitionInputs)
+          ),
+        );
+        const { errors } = validationService.validateProvided(
+          coerceInputTypes(
+            inputsForCheck(
+              declared,
+              inputsProvenance,
+              stepInputAuthored(),
+              (text) =>
+                secrets.occurrencesIn(text).map((o): [number, number] => [
+                  o.start,
+                  o.end,
+                ]),
+            ),
+            definitionInputs,
+            { exact: true },
+          ),
+          definitionInputs,
+        );
+        if (errors.length > 0) {
+          throw new Error(
+            `Inputs for behavior "${originalDefinition.name}" do not match its input schema: ` +
+              errors.map((e) => e.message).join("; "),
+          );
+        }
+      }
+
       ({
         definition: evaluatedDefinition,
         sanitizedDefinition: executedDefinition,
@@ -2448,6 +2741,54 @@ export class DefaultStepExecutor implements StepExecutor {
       failedExpressions,
     );
 
+    // reports and the completed event show arguments to the user and are
+    // persisted with report output, so sensitive values are masked there
+    const reportGlobalArgs = ctx.sensitiveValues.masked(
+      evaluatedDefinition.globalArguments,
+    ) as Record<string, unknown>;
+    const reportMethodArgs = ctx.sensitiveValues.masked(
+      evaluatedDefinition.getMethodArguments(task.methodName),
+    ) as Record<string, unknown>;
+
+    const resolveRuntime = () =>
+      expressionEvaluator.resolveRuntimeExpressionsInDefinition(
+        executedDefinition,
+        ctx.secretRedactor,
+        ctx.expressionContext,
+        authoredExpressions,
+        {
+          secretScope: secretsOf,
+          secretBag: stepSecretBag,
+          rawGlobalArguments: evaluatedDefinition.globalArguments,
+          provenance: definitionProvenance.sanitized,
+          methodName: task.methodName,
+        },
+      );
+    const runRuntimePass = async () => {
+      try {
+        return await resolveRuntime();
+      } catch (error) {
+        stepSecretBag.registry.discardProbedValues();
+        throw error;
+      }
+    };
+    // a vault read is a side effect, so it waits for the recorded start, and
+    // runs before the lock so it never extends the lock's hold; a step with
+    // none keeps sending its lock request while its start is in flight
+    const readsVault = extractExpressions(executedDefinition.toData()).some(
+      (expr) =>
+        isDeliveredWithMethod(expr.path, task.methodName) &&
+        containsVaultExpression(expr.celExpression),
+    );
+    let runtimeResult:
+      | Awaited<ReturnType<typeof runRuntimePass>>
+      | undefined;
+    if (readsVault) {
+      ctx.signal.throwIfAborted();
+      await ctx.startRecorded?.();
+      runtimeResult = await runRuntimePass();
+    }
+
     // the lock covers every write of the step so one flush pushes everything;
     // taking it first means a lock timeout fails the step before any record is
     // left at running
@@ -2475,12 +2816,21 @@ export class DefaultStepExecutor implements StepExecutor {
     // Undefined when a hook took locks without naming them.
     let heldLockIds: readonly string[] | LentLocks | undefined = [];
     if (this.stepLockHook) {
-      const lockResult = await this.stepLockHook(
-        modelType.normalized,
-        originalDefinition.id,
-        { methodName: task.methodName, behaviorName: originalDefinition.name },
-        ctx.signal,
-      );
+      let lockResult;
+      try {
+        lockResult = await this.stepLockHook(
+          modelType.normalized,
+          originalDefinition.id,
+          {
+            methodName: task.methodName,
+            behaviorName: originalDefinition.name,
+          },
+          ctx.signal,
+        );
+      } catch (error) {
+        stepSecretBag.registry.discardProbedValues();
+        throw error;
+      }
       flushLock = lockResult.flush;
       heldLockIds = lockResult.lentLocks ?? lockResult.heldLockIds;
     }
@@ -2490,7 +2840,7 @@ export class DefaultStepExecutor implements StepExecutor {
       ctx.signal.throwIfAborted();
       // the start was saved while the lock was requested; the method runs only
       // once it is recorded, and an unrecorded one releases the lock here
-      await ctx.startRecorded?.();
+      if (!readsVault) await ctx.startRecorded?.();
       if (this.stepLockHook) {
         // removed or replaced between its lookup and this lock; by name first,
         // which reads one file, by id only when that misses
@@ -2540,33 +2890,9 @@ export class DefaultStepExecutor implements StepExecutor {
         persisted.persistedProvenance,
       );
 
-      // reports and the completed event show arguments to the user and are
-      // persisted with report output, so sensitive values are masked there
-      const reportGlobalArgs = ctx.sensitiveValues.masked(
-        evaluatedDefinition.globalArguments,
-      ) as Record<string, unknown>;
-      const reportMethodArgs = ctx.sensitiveValues.masked(
-        evaluatedDefinition.getMethodArguments(task.methodName),
-      ) as Record<string, unknown>;
-
-      // vault secrets become sentinels the secretBag maps to values; the
-      // expression context lets dynamic vault.get() arguments be CEL-evaluated;
-      // scoped to the step's method, as every delivery's runtime pass is
-      const runtimeResult = await expressionEvaluator
-        .resolveRuntimeExpressionsInDefinition(
-          executedDefinition,
-          ctx.secretRedactor,
-          ctx.expressionContext,
-          authoredExpressions,
-          {
-            secretBag: stepSecretBag,
-            rawGlobalArguments: evaluatedDefinition.globalArguments,
-            provenance: definitionProvenance.sanitized,
-            methodName: task.methodName,
-          },
-        );
-      evaluatedDefinition = runtimeResult.definition;
-      const secretBag = runtimeResult.secretBag;
+      const runtime = runtimeResult ?? await runRuntimePass();
+      evaluatedDefinition = runtime.definition;
+      const secretBag = runtime.secretBag;
       // Definition tags reach data artifacts and the catalog as they are, so a
       // sensitive value in one becomes its placeholder (after the runtime pass,
       // which can also splice one into a tag).
@@ -2609,6 +2935,7 @@ export class DefaultStepExecutor implements StepExecutor {
       let heartbeatInterval: ReturnType<typeof setInterval> | undefined;
       if (runTracker) {
         const activeRun = ActiveRun.createModelMethodRun({
+          triggeredBy: "workflow",
           id: output.id,
           modelType: modelType.normalized,
           definitionId: originalDefinition.id,
@@ -2657,13 +2984,25 @@ export class DefaultStepExecutor implements StepExecutor {
             evaluatedDefinition,
             runLogger,
             secretBag,
-            secretLoader: expressionEvaluator.secretLoader(ctx.secretRedactor),
-            argumentProvenance: runtimeResult.provenance,
+            secretLoader: expressionEvaluator.secretLoader(ctx.secretRedactor)
+              .scopedTo(secretsOf),
+            argumentProvenance: runtime.provenance,
             resolvedPlacement,
+            clearedPlacement,
+            outputId: output.id,
           });
         const result = heldLockIds === undefined
           ? await invoke()
-          : await processLockHolderMarker.runHolding(heldLockIds, invoke);
+          : await processLockHolderMarker.runHolding(
+            heldLockIds,
+            invoke,
+            this.stepLockHook
+              ? [{
+                modelType: modelType.normalized,
+                modelId: originalDefinition.id,
+              }]
+              : [],
+          );
 
         if (heartbeatInterval) clearInterval(heartbeatInterval);
         if (runTracker) runTracker.complete(output.id, "completed");
@@ -2744,6 +3083,8 @@ export class DefaultStepExecutor implements StepExecutor {
         throw redactedError(error, ctx.secretRedactor);
       }
     } finally {
+      // a reference checked but never delivered keeps no value past its step
+      stepSecretBag.registry.discardProbedValues();
       if (flushLock) {
         const written: WrittenVersion[] = [
           ...savedArtifacts.filter((artifact) =>
@@ -2817,6 +3158,8 @@ export class DefaultStepExecutor implements StepExecutor {
       queueTimeoutMs?: number;
       affinityKey?: string;
     };
+    clearedPlacement: readonly string[];
+    outputId: string;
   }): Promise<MethodResult> {
     const {
       task,
@@ -2835,9 +3178,25 @@ export class DefaultStepExecutor implements StepExecutor {
       secretLoader,
       argumentProvenance,
       resolvedPlacement,
+      clearedPlacement,
+      outputId,
     } = args;
 
     runLogger.debug("Executing method {method}", { method: task.methodName });
+    if (clearedPlacement.length > 0 && !ctx.lane) {
+      const fields = clearedPlacement.join(", ");
+      if (resolvedPlacement) {
+        runLogger.info(
+          "Placement {fields} is empty, which clears it: the step is placed by the fields that remain",
+          { fields },
+        );
+      } else {
+        runLogger.warn(
+          "Placement {fields} is empty, which clears it: the step has no placement",
+          { fields },
+        );
+      }
+    }
 
     // tags are filtered by exact string, so a sensitive value in one becomes
     // its placeholder before any writer sees it; source (not type) keeps the
@@ -2953,14 +3312,20 @@ export class DefaultStepExecutor implements StepExecutor {
           },
           methodName: task.methodName,
           logger: runLogger,
+          outputId,
+          initiatedBy: ctx.initiatedBy,
           tagOverrides: workflowTagOverrides,
-          runtimeTags: ctx.runtimeTags,
+          runtimeTags: wokenChainTags(ctx.runtimeTags, ctx.wokenChain),
+          ...(ctx.wokenChain !== undefined
+            ? { wokenChain: ctx.wokenChain }
+            : {}),
           dataOutputOverrides: mergeDataOutputOverrides(
             evaluatedDefinition.resources,
             stepDataOutputOverrides,
           ),
           vaultSecrets: secretBag,
           placement: resolvedPlacement,
+          clearedPlacement,
           declaredWrites: ctx.declaredWrites,
           inFlightDataWrites: ctx.inFlightDataWrites,
           skipCheckNames: ctx.skipCheckNames,
@@ -3092,13 +3457,27 @@ export class DefaultStepExecutor implements StepExecutor {
           // in a typed run the record keeps its stored references and tag and
           // no vault is read; the typed evaluator adapts it, so a tagged field
           // is a Secret loaded at delivery
-          resources[handle.specName][handle.name] = await fromResourceHandle(
+          const record = await fromResourceHandle(
             handle,
             modelType,
             evaluatedDefinition.id,
             evaluatedDefinition.name,
             unifiedDataRepo,
+            ctx.readsResourceContent?.(
+              task.modelIdOrName ?? task.modelName ?? "",
+            ) ?? true,
           );
+          resources[handle.specName][handle.name] = record;
+          if (record.tooLargeToLoad) {
+            resourceSizeLogger.warn(
+              "Step {step} wrote {item} of {size}, too large to load: expressions that read its outputs or that resource will fail",
+              {
+                step: ctx.stepName,
+                item: `${record.modelName}/${handle.name}@v${handle.version}`,
+                size: describeByteCount(record.tooLargeToLoad.bytes),
+              },
+            );
+          }
         } else if (handle.kind === "file") {
           const fileRecord = await fromFileHandle(
             handle,
@@ -3331,6 +3710,8 @@ interface StepOptions {
    * never evaluated as if the author had written it.
    */
   authoredExpressions: ReadonlySet<string>;
+  /** absent keeps every step's outputs and model data */
+  stepOutputRetention?: StepOutputRetention;
   authoredWorkflow?: Workflow;
   lastEvaluated?: boolean;
   workflowNestingDepth?: number;
@@ -3433,10 +3814,26 @@ export class WorkflowExecutionService {
    */
   stoppedRuns = new Set<string>();
 
+  #definitionNameIndex:
+    | Parameters<YamlDefinitionRepository["useNameIndex"]>[0]
+    | undefined;
+
+  /**
+   * step lookups by name and the auto-definition check read this index rather
+   * than walk every definition; set before the first run, and passed to
+   * nested runs' services
+   */
+  useDefinitionNameIndex(
+    index: Parameters<YamlDefinitionRepository["useNameIndex"]>[0],
+  ): void {
+    this.definitionRepo.useNameIndex(index);
+    this.#definitionNameIndex = index;
+  }
+
   /**
    * a step's start save, by run, job, step and forEach iteration: the step
    * makes the entry as it starts, the run's event loop gives it the save, and
-   * the step awaits it before its method, after sending its lock request
+   * the step awaits it before its vault reads, or else after its lock request
    */
   readonly #pendingStarts = new Map<string, PendingStart>();
   /** runs whose event loop has ended: a start made now is never saved */
@@ -3488,6 +3885,12 @@ export class WorkflowExecutionService {
    * concurrently (a v3 datastore); unset, reports take no lock
    */
   reportLock?: StepLockHook;
+
+  /** where a fan-out lane's start delay draws and waits; tests replace it */
+  laneJitter: { random: () => number; timer: JitterTimer } = {
+    random: Math.random,
+    timer: systemJitterTimer,
+  };
 
   constructor(
     private readonly workflowRepo: WorkflowRepository,
@@ -3567,6 +3970,9 @@ export class WorkflowExecutionService {
       unreadableContent,
       resolveDurableWrites(datastoreResolver?.config()),
       durableWriteSync,
+      undefined,
+      undefined,
+      directAppendThrough(markDirty),
     );
     this.dataRepo = ephemeralRepo
       ? new CompositeUnifiedDataRepository(fsDataRepo, ephemeralRepo)
@@ -3622,6 +4028,7 @@ export class WorkflowExecutionService {
       parentRunId?: string;
       parentRun?: ParentRunRef;
       inheritedPlacement?: InheritedPlacement;
+      inheritedChain?: WokenChain;
       /**
        * The parent run's redactor and sensitive-value record, passed to a
        * nested run so values the parent resolved stay recorded and masked.
@@ -3652,8 +4059,11 @@ export class WorkflowExecutionService {
       client?: string;
       initiatedByUsername?: string;
       startKey?: RunStartKeyData;
+      signalItem?: SignalItem;
       /** an id the caller handed out before the run existed */
       runId?: string;
+      /** refuses the run rather than starting it under another id */
+      runIdRequired?: boolean;
       instanceId?: string;
       triggerSource?: string;
       references?: Record<string, string>;
@@ -3784,6 +4194,7 @@ export class WorkflowExecutionService {
           throw new Error(`Workflow not found: ${idOrName}`);
         }
         workflow = found;
+        warnIgnoredTaskKeys(found);
         refuseFanOutRun(found, getWorkerPoolReader() !== null);
         // Refused before anything runs: a wait opened where its records
         // cannot be shared would accept a signal nothing ever applies.
@@ -3919,6 +4330,7 @@ export class WorkflowExecutionService {
               vouchInherited(
                 workflowInputsProvenance(runInputs, found, {
                   webhook: options?.triggerSource === "webhook",
+                  signal: options?.triggerSource === "signal",
                 }),
                 runInputs,
                 inheritedExpressions,
@@ -3949,6 +4361,7 @@ export class WorkflowExecutionService {
               vouchInherited(
                 workflowInputsProvenance(options?.inputs, found, {
                   webhook: options?.triggerSource === "webhook",
+                  signal: options?.triggerSource === "signal",
                 }),
                 options?.inputs,
                 options?.authoredExpressions ?? new Set(),
@@ -4005,10 +4418,15 @@ export class WorkflowExecutionService {
           options?.initiatedBy,
           options?.triggerSource,
           options?.client,
-          await this.assignableRunId(workflow.id, options?.runId),
+          await this.assignableRunId(
+            workflow.id,
+            options?.runId,
+            options?.runIdRequired === true,
+          ),
           { initiatedByUsername: options?.initiatedByUsername },
         );
         if (options?.startKey) run.recordStartKey(options.startKey);
+        if (options?.signalItem) run.recordSignalItem(options.signalItem);
         this.startedRunIds.add(run.id);
         // a serve run records who triggered it, so a resume is held to that
         // principal's vault access, not the resumer's
@@ -4031,6 +4449,9 @@ export class WorkflowExecutionService {
         }
         if (options?.inheritedPlacement) {
           run.recordInheritedPlacement(options.inheritedPlacement);
+        }
+        if (options?.inheritedChain) {
+          run.recordInheritedChain(options.inheritedChain);
         }
         if (runInputs) {
           run.captureInputs(runInputs);
@@ -4135,6 +4556,7 @@ export class WorkflowExecutionService {
           ? { parentRunId: options.parentRunId }
           : {}),
         workflowName: workflow.name,
+        startedAt: run.startedAt!.toISOString(),
         logPath: workflowLogPath,
         jobs: workflow.jobs.map((job) => ({
           id: job.name,
@@ -4158,6 +4580,12 @@ export class WorkflowExecutionService {
       const stepOpts: StepOptions = {
         inheritedPlacement: options?.inheritedPlacement,
         authoredExpressions,
+        // --last-evaluated runs a cached workflow the source may have drifted
+        // from, so both are read
+        stepOutputRetention: await this.stepOutputRetention(
+          authoredWorkflow ? [authoredWorkflow, workflow] : [workflow],
+          inheritedExpressions,
+        ),
         authoredWorkflow,
         lastEvaluated: options?.lastEvaluated,
         workflowNestingDepth: options?.workflowNestingDepth,
@@ -4215,6 +4643,10 @@ export class WorkflowExecutionService {
         string,
         import("../models/model.ts").DataHandle[]
       >();
+      const keepReportHandles = await this.reportHandleKeeper(
+        workflow,
+        options?.reportFilterOptions,
+      );
 
       let anyJobFailed = false;
       let afterAbort = false;
@@ -4276,14 +4708,14 @@ export class WorkflowExecutionService {
             const key = `${event.jobId}:${event.stepId}`;
             stepStatuses.set(key, "succeeded");
             if (event.dataHandles) {
-              dataHandlesByStep.set(key, event.dataHandles);
+              dataHandlesByStep.set(key, keepReportHandles(event.dataHandles));
             }
             await this.saveRunForEvent(workflow.id, run, event);
           } else if (event.kind === "step_failed") {
             const key = `${event.jobId}:${event.stepId}`;
             stepStatuses.set(key, "failed");
             if (event.dataHandles) {
-              dataHandlesByStep.set(key, event.dataHandles);
+              dataHandlesByStep.set(key, keepReportHandles(event.dataHandles));
             }
             await this.saveRunForEvent(workflow.id, run, event);
           } else if (event.kind === "step_skipped") {
@@ -4463,10 +4895,7 @@ export class WorkflowExecutionService {
         );
         yield { kind: "completed" as const, run: workflowRun };
       }
-      runSpan.setStatus({
-        code: SpanStatusCode.ERROR,
-        message: error instanceof Error ? error.message : String(error),
-      });
+      setSpanError(runSpan, error);
       throw workflowRun === undefined
         ? error
         : this.#stoppedRunError(error, workflowRun);
@@ -4482,10 +4911,11 @@ export class WorkflowExecutionService {
     }
   }
 
-  // an unusable id falls back to a fresh one rather than failing the run
+  // an unusable id falls back to a fresh one, unless the caller requires it
   private async assignableRunId(
     workflowId: WorkflowId,
     requested: string | undefined,
+    required: boolean,
   ): Promise<string | undefined> {
     if (requested === undefined) return undefined;
     const logger = getSwampLogger(["workflow", "run"]);
@@ -4500,12 +4930,24 @@ export class WorkflowExecutionService {
         createWorkflowRunId(requested),
       );
     } catch (error) {
+      if (required) {
+        throw new AssignedRunIdError(
+          requested,
+          `its record could not be read: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+          { cause: error },
+        );
+      }
       logger.warn`Could not check run ${requested}; starting under a new id: ${
         error instanceof Error ? error.message : String(error)
       }`;
       return undefined;
     }
     if (existing) {
+      if (required) {
+        throw new AssignedRunIdError(requested, "it is already recorded");
+      }
       logger.warn`Run ${requested} already exists; starting under a new id`;
       return undefined;
     }
@@ -4529,6 +4971,25 @@ export class WorkflowExecutionService {
     }
     if (!result) throw new Error("Workflow run did not complete");
     return result;
+  }
+
+  private async settleOrphaned(
+    run: WorkflowRun,
+    workflow: Workflow,
+  ): ReturnType<typeof settleOrphanedNestedRun> {
+    return await settleOrphanedNestedRun(
+      {
+        runRepo: this.runRepo,
+        workflowRepo: this.workflowRepo,
+        signalWaits: this.signalWaits,
+        runTracker: this.runTracker,
+        runRecordCurrency: this.runRecordCurrency,
+        findEvaluatedWorkflow: (id) =>
+          this.evaluatedWorkflowRepo.findByRunId(id),
+      },
+      run,
+      workflow,
+    );
   }
 
   private async takeOverRun(
@@ -4575,19 +5036,7 @@ export class WorkflowExecutionService {
         this.ownerLiveness,
       );
     if (!ownerStillSaves) {
-      const orphaned = await settleOrphanedNestedRun(
-        {
-          runRepo: this.runRepo,
-          workflowRepo: this.workflowRepo,
-          signalWaits: this.signalWaits,
-          runTracker: this.runTracker,
-          runRecordCurrency: this.runRecordCurrency,
-          findEvaluatedWorkflow: (id) =>
-            this.evaluatedWorkflowRepo.findByRunId(id),
-        },
-        loadedRun,
-        workflow,
-      );
+      const orphaned = await this.settleOrphaned(loadedRun, workflow);
       if (orphaned) throw new OrphanedNestedRunError(orphaned);
     }
     // Derived from the record as stored, before a signal is applied to it:
@@ -4628,7 +5077,9 @@ export class WorkflowExecutionService {
         : "is not suspended or failed";
       throw new RunNotSuspendedError(
         `Run ${runId} ${accepted} (status: ${existingRun.status}).` +
-          nextActionForStatus(existingRun.status, workflow.name, runId),
+          nextActionForStatus(existingRun.status, workflow.name, runId, {
+            serveOwned: existingRun.instanceId !== undefined,
+          }),
       );
     } else {
       checkSuspendedRunResume(workflow, existingRun);
@@ -4953,6 +5404,7 @@ export class WorkflowExecutionService {
       resolvedWorkflow,
       workflowLogPath,
       workflowLogHandle,
+      stepOutputRetention,
     } = await this.restoreRunOnFailure(restore, async () => {
       const expressionContext = await this.buildRunContext(
         workflow,
@@ -4976,6 +5428,7 @@ export class WorkflowExecutionService {
         vouchInherited(
           workflowInputsProvenance(existingRun.inputs, workflow, {
             webhook: existingRun.triggerSource === "webhook",
+            signal: existingRun.triggerSource === "signal",
           }),
           existingRun.inputs,
           new Set(existingRun.inheritedExpressions),
@@ -4985,6 +5438,7 @@ export class WorkflowExecutionService {
         workflow,
         {
           webhook: existingRun.triggerSource === "webhook",
+          signal: existingRun.triggerSource === "signal",
         },
       );
       // Resume inputs are deep-merged over the recorded ones, so data in
@@ -5014,6 +5468,10 @@ export class WorkflowExecutionService {
         inputs: existingRun.inputs,
       };
       expressionContext.steps = {};
+      const stepOutputRetention = await this.stepOutputRetention(
+        [workflow],
+        existingRun.inheritedExpressions,
+      );
       const stepOutputResolver = this.createStepOutputResolver();
       for (const job of existingRun.jobs) {
         for (const step of job.steps) {
@@ -5021,10 +5479,12 @@ export class WorkflowExecutionService {
             step.status === "succeeded" || step.status === "failed" ||
             step.status === "skipped" || step.status === "unknown"
           ) {
-            const resolved = await stepOutputResolver.resolve(step);
+            const resolved = stepOutputRetention.keepsStepOutputs(step.stepName)
+              ? await stepOutputResolver.resolve(step)
+              : undefined;
             expressionContext.steps[step.stepName] = attachStepOutputSources(
-              { status: step.status, outputs: resolved.outputs },
-              resolved.sources,
+              { status: step.status, outputs: resolved?.outputs },
+              resolved?.sources,
             );
           }
         }
@@ -5095,6 +5555,7 @@ export class WorkflowExecutionService {
         resolvedWorkflow,
         workflowLogPath,
         workflowLogHandle,
+        stepOutputRetention,
       };
     });
 
@@ -5108,6 +5569,7 @@ export class WorkflowExecutionService {
         kind: "started",
         runId: existingRun.id,
         workflowName: resolvedWorkflow.name,
+        startedAt: existingRun.startedAt!.toISOString(),
         logPath: workflowLogPath,
         jobs: resolvedWorkflow.jobs.map((job) => ({
           id: job.name,
@@ -5124,6 +5586,7 @@ export class WorkflowExecutionService {
       const stepOpts: StepOptions = {
         inheritedPlacement: existingRun.inheritedPlacement,
         authoredExpressions,
+        stepOutputRetention,
         authoredWorkflow: workflow,
         workflowNestingDepth: parentLink?.nestingDepth,
         ancestorWorkflowIds: parentLink
@@ -5183,6 +5646,10 @@ export class WorkflowExecutionService {
         string,
         import("../models/model.ts").DataHandle[]
       >();
+      const keepReportHandles = await this.reportHandleKeeper(
+        resolvedWorkflow,
+        options?.reportFilterOptions,
+      );
 
       let anyJobFailed = false;
       let afterAbort = false;
@@ -5253,14 +5720,14 @@ export class WorkflowExecutionService {
             const key = `${event.jobId}:${event.stepId}`;
             stepStatuses.set(key, "succeeded");
             if (event.dataHandles) {
-              dataHandlesByStep.set(key, event.dataHandles);
+              dataHandlesByStep.set(key, keepReportHandles(event.dataHandles));
             }
             await this.saveRunForEvent(workflow.id, existingRun, event);
           } else if (event.kind === "step_failed") {
             const key = `${event.jobId}:${event.stepId}`;
             stepStatuses.set(key, "failed");
             if (event.dataHandles) {
-              dataHandlesByStep.set(key, event.dataHandles);
+              dataHandlesByStep.set(key, keepReportHandles(event.dataHandles));
             }
             await this.saveRunForEvent(workflow.id, existingRun, event);
           } else if (event.kind === "step_skipped") {
@@ -5471,7 +5938,11 @@ export class WorkflowExecutionService {
       if (jobRun.status !== "running") {
         jobRun.start();
       }
-      yield { kind: "job_started", jobId: jobName };
+      yield {
+        kind: "job_started",
+        jobId: jobName,
+        startedAt: jobRun.startedAt!.toISOString(),
+      };
 
       if (job.fanOutPolicy !== undefined) {
         yield* this.runFanOutJob(
@@ -5909,10 +6380,7 @@ export class WorkflowExecutionService {
         yield { kind: "job_completed", jobId: jobName, status: jobRun.status };
       }
     } catch (error) {
-      jobSpan.setStatus({
-        code: SpanStatusCode.ERROR,
-        message: error instanceof Error ? error.message : String(error),
-      });
+      setSpanError(jobSpan, error);
       throw error;
     } finally {
       // A concurrency-limited generator may never start. Its wait still ends
@@ -5955,16 +6423,32 @@ export class WorkflowExecutionService {
       workflow.placementFields,
       job.placementFields,
     );
-    const selector = { labels: fields?.labels, platform: fields?.platform };
-    const pool = await reader.readPool();
-    const poolByName = new Map(pool.map((worker) => [worker.name, worker]));
+    const { placement: inEffect, cleared } = clearPlacementFields({
+      ...fields,
+      target: undefined,
+    });
     // a resume never re-plans: the stored plan names the lanes and members
     const stored = jobRun.fanOutPlan;
-    const plan = stored === undefined
+    // the schema refuses both, on the evaluated workflow too: an empty selector
+    // would match every worker, and dropping an empty value would widen it
+    if (
+      stored === undefined && inEffect === undefined && cleared.length === 0
+    ) {
+      throw new UserError(
+        `Fan-out job '${job.name}' has no labels or platform in effect.`,
+      );
+    }
+    const emptyValues = stored === undefined && cleared.length > 0
+      ? emptyFanOutSelectorMessage(job.name, cleared)
+      : undefined;
+    const selector = { labels: inEffect?.labels, platform: inEffect?.platform };
+    const pool = await reader.readPool();
+    const poolByName = new Map(pool.map((worker) => [worker.name, worker]));
+    const plan = stored === undefined && emptyValues === undefined
       ? planFanOut(selector, policy, pool)
       : undefined;
 
-    let refusal: string | undefined;
+    let refusal: string | undefined = emptyValues;
     let laneSteps: ReadonlyMap<string, { worker: string; authored: string }> =
       new Map();
     let lanes: string[] = stored?.batches.flat() ?? [];
@@ -6032,7 +6516,7 @@ export class WorkflowExecutionService {
       }
       jobRun.fail();
       jobSpan.setAttribute("job.status", jobRun.status);
-      jobSpan.setStatus({ code: SpanStatusCode.ERROR, message: refusal });
+      setSpanError(jobSpan, refusal);
       yield { kind: "job_completed", jobId: job.name, status: jobRun.status };
       return;
     }
@@ -6110,20 +6594,41 @@ export class WorkflowExecutionService {
         scope,
       ) => [scope.name, scope]),
     );
+    const pendingVerification = (worker: string) => {
+      const live = poolByName.get(worker);
+      return live?.status === "unverified" &&
+        live.verificationPending === true;
+    };
+    type WaitingLane = {
+      worker: string;
+      reason: "disconnected" | "unverified";
+    };
     // a lane with no scope to bind fails instead of waiting
-    const waiting = stored === undefined
+    const waiting: WaitingLane[] = stored === undefined
       ? members.filter((member) => member.disposition === "waiting")
-        .map((member) => member.worker)
-      : rerun.filter((worker) =>
-        poolByName.get(worker)?.connected !== true &&
-        policy.offline === "wait" &&
-        (poolByName.has(worker) || storedScopes.has(worker))
+        .map((member) => ({
+          worker: member.worker,
+          reason: member.reason === "unverified"
+            ? "unverified"
+            : "disconnected",
+        }))
+      : rerun.flatMap((worker): WaitingLane[] =>
+        // only a connected one: a dropped worker's lane follows the offline policy
+        pendingVerification(worker) &&
+          poolByName.get(worker)?.connected === true
+          ? [{ worker, reason: "unverified" as const }]
+          : poolByName.get(worker)?.connected !== true &&
+              policy.offline === "wait" &&
+              (poolByName.has(worker) || storedScopes.has(worker))
+          ? [{ worker, reason: "disconnected" as const }]
+          : []
       );
-    for (const worker of waiting) {
+    for (const { worker, reason } of waiting) {
       yield {
         kind: "job_fanout_waiting",
         jobId: job.name,
         worker,
+        reason,
         queueTimeoutSeconds,
       };
     }
@@ -6136,6 +6641,10 @@ export class WorkflowExecutionService {
       string,
       () => AsyncIterable<WorkflowExecutionEvent>
     >();
+    const jitterMs = (policy.jitter ?? 0) * 1000;
+    // each lane's offset counts from its batch's start, so a lane that waited
+    // for a concurrency slot past its offset starts at once; set as lanes start
+    const batchStart = { at: 0 };
     const failedBeforeStart: string[] = [];
     for (const worker of lanes) {
       const stepOf = (authored: string) => laneStepName(authored, worker);
@@ -6171,7 +6680,7 @@ export class WorkflowExecutionService {
         if (rerun.includes(worker)) failedBeforeStart.push(worker);
         continue;
       }
-      laneStreams.set(worker, () =>
+      const lane = () =>
         this.runFanOutLane(
           workflow,
           run,
@@ -6182,7 +6691,22 @@ export class WorkflowExecutionService {
           expressionContext,
           options,
           hostSlots,
-        ));
+        );
+      // a kept lane replays what it finished, so only a lane that runs waits
+      laneStreams.set(
+        worker,
+        jitterMs > 0 && (stored === undefined || rerun.includes(worker))
+          ? () =>
+            this.delayedLane(
+              job.name,
+              worker,
+              jitterMs,
+              batchStart,
+              lane,
+              options,
+            )
+          : lane,
+      );
     }
     const laneLimit = resolveEffectiveConcurrency(
       job.concurrency ?? workflow.concurrency,
@@ -6193,6 +6717,7 @@ export class WorkflowExecutionService {
     let held: string[] = [];
     let attemptFailed: number | undefined;
     if (!rollout) {
+      batchStart.at = this.laneJitter.timer.now();
       for await (
         const event of mergeWithConcurrency(
           [...laneStreams.values()].map((stream) => stream()),
@@ -6239,13 +6764,16 @@ export class WorkflowExecutionService {
         handover: options.handover?.signal,
         start: (worker) => laneStreams.get(worker)!(),
         failed: (worker) => laneFailed(stepsOfLane(worker)),
-        batchStarted: (batch, batchLanes) => ({
-          kind: "job_fanout_batch_started",
-          jobId: job.name,
-          batch,
-          batches: batches.length,
-          lanes: [...batchLanes],
-        }),
+        batchStarted: (batch, batchLanes) => {
+          batchStart.at = this.laneJitter.timer.now();
+          return {
+            kind: "job_fanout_batch_started",
+            jobId: job.name,
+            batch,
+            batches: batches.length,
+            lanes: [...batchLanes],
+          };
+        },
       });
       if (end.kind === "paused") {
         yield* this.openFanOutGate(
@@ -6385,6 +6913,38 @@ export class WorkflowExecutionService {
   }
 
   /**
+   * a cancel or handover during the wait ends the lane unstarted, so its steps
+   * stay pending for the abort settlement or the next host
+   */
+  private async *delayedLane(
+    jobName: string,
+    worker: string,
+    jitterMs: number,
+    batchStart: { readonly at: number },
+    lane: () => AsyncIterable<WorkflowExecutionEvent>,
+    options: StepOptions,
+  ): AsyncGenerator<WorkflowExecutionEvent> {
+    const { random, timer } = this.laneJitter;
+    const deadline = batchStart.at + jitterOffsetMs(jitterMs, random);
+    const delayMs = deadline - timer.now();
+    if (delayMs > 0) {
+      yield {
+        kind: "job_fanout_lane_delayed",
+        jobId: jobName,
+        worker,
+        delayMs,
+      };
+      await sleepUntil(
+        deadline,
+        [options.signal, options.handover?.signal],
+        timer,
+      );
+      if (options.signal?.aborted || handedOver(options.handover)) return;
+    }
+    yield* lane();
+  }
+
+  /**
    * a gate of a fan-out job suspends the run as a manual_approval step does;
    * its prompt line is fixed and the rest is read from the frozen plan
    */
@@ -6412,6 +6972,7 @@ export class WorkflowExecutionService {
       kind: "step_started",
       jobId: job.name,
       stepId: stepName,
+      startedAt: stepRun.startedAt!.toISOString(),
     };
     const data = fanOutGatePrompt(
       jobRun.toData(),
@@ -6621,6 +7182,9 @@ export class WorkflowExecutionService {
       throw new Error(`Step not found: ${stepName}`);
     }
     stepSpan.setAttribute("step.task.type", step.task.data.type);
+    const retention = options.stepOutputRetention ?? StepOutputRetention.ALL;
+    // a lane reads its own steps by their authored names
+    const stepKey = options.lane ? step.name : stepName;
 
     let stepRun = jobRun.getStep(stepName);
     if (!stepRun && forEachVar && forEachVar.name) {
@@ -6650,15 +7214,16 @@ export class WorkflowExecutionService {
       }
       // resume() already resolved completed steps into the context; only
       // read the datastore when this step is missing or its status moved.
-      const finishedKey = options.lane ? step.name : stepName;
       if (
         expressionContext?.steps &&
-        expressionContext.steps[finishedKey]?.status !== stepRun.status
+        expressionContext.steps[stepKey]?.status !== stepRun.status
       ) {
-        const resolved = await this.createStepOutputResolver().resolve(stepRun);
-        expressionContext.steps[finishedKey] = attachStepOutputSources(
-          { status: stepRun.status, outputs: resolved.outputs },
-          resolved.sources,
+        const resolved = retention.keepsStepOutputs(stepKey)
+          ? await this.createStepOutputResolver().resolve(stepRun)
+          : undefined;
+        expressionContext.steps[stepKey] = attachStepOutputSources(
+          { status: stepRun.status, outputs: resolved?.outputs },
+          resolved?.sources,
         );
       }
       stepSpan.end();
@@ -6833,7 +7398,11 @@ export class WorkflowExecutionService {
         if (guardResult) {
           guardLogger
             .debug`Step ${stepName} guard skipped: ${guardCel} → ${guardResult}`;
-          stepRun.skip({ kind: "guarded", expression: guardCel });
+          stepRun.skip({
+            kind: "guarded",
+            expression: guardCel,
+            ...(typeof guardResult === "boolean" && { result: guardResult }),
+          });
           stepSpan.setAttribute("step.status", "skipped");
           stepSpan.setAttribute("step.skip.reason", "guarded");
           stepSpan.end();
@@ -6903,13 +7472,14 @@ export class WorkflowExecutionService {
         kind: "step_started",
         jobId: job.name,
         stepId: stepName,
+        startedAt: stepRun.startedAt!.toISOString(),
         forEachTemplate,
         forEachIndex,
       };
       startDelivered = true;
 
       const task = step.task.data;
-      // a behavior's step awaits its start after sending its lock request
+      // a behavior's step awaits its start itself
       if (task.type !== "model_method") {
         await this.#awaitStart(run.id, job.name, stepName, forEachIndex);
       }
@@ -7019,6 +7589,42 @@ export class WorkflowExecutionService {
           };
           return;
         }
+        let scope: string | undefined;
+        if (!earlier && task.scope !== undefined) {
+          const read = scopeOfInputs(stepExprContext?.inputs, task.scope);
+          // a scope is stored and shown in plaintext, so it is no secret
+          const refusal = !read.ok
+            ? read.reason
+            : run.mask(read.scope) !== read.scope
+            ? `input ${task.scope} holds a secret`
+            : undefined;
+          if (read.ok && refusal === undefined) {
+            scope = read.scope;
+          } else {
+            getSwampLogger(["workflow", "run"]).warn(
+              "Step {stepName} of run {runId} did not open its wait: {reason}. The step failed with {error}.",
+              {
+                stepName,
+                runId: run.id,
+                reason: refusal,
+                error: WAIT_SCOPE_INVALID_STEP_ERROR,
+              },
+            );
+            stepRun.fail(WAIT_SCOPE_INVALID_STEP_ERROR);
+            if (step.allowFailure) stepRun.markAllowedFailure();
+            yield {
+              kind: "step_failed",
+              jobId: job.name,
+              stepId: stepName,
+              runId: run.id,
+              error: WAIT_SCOPE_INVALID_STEP_ERROR,
+              allowedFailure: step.allowFailure || undefined,
+              forEachTemplate,
+              forEachIndex,
+            };
+            return;
+          }
+        }
         let wait = earlier
           ? SignalWait.fromData({
             kind: "signal",
@@ -7026,6 +7632,7 @@ export class WorkflowExecutionService {
             schema: earlier.schema,
             deadline: earlier.deadline,
             ...(earlier.key !== undefined ? { key: earlier.key } : {}),
+            ...(earlier.scope !== undefined ? { scope: earlier.scope } : {}),
             ...(earlier.early !== undefined ? { early: earlier.early } : {}),
           })
           : SignalWait.open(
@@ -7034,6 +7641,7 @@ export class WorkflowExecutionService {
             openedAt,
             maxTimeout,
             task.key,
+            scope,
           );
         // A keyed wait claims its key before registering, so a step finding the
         // key held opens nothing; an unopened wait's claim is settled as
@@ -7058,6 +7666,7 @@ export class WorkflowExecutionService {
             acquisition = await claimWaitKey(waits, {
               workflowId: run.workflowId,
               key: task.key,
+              ...(scope !== undefined ? { scope } : {}),
               waitId: wait.id,
               runId: run.id,
               jobName: job.name,
@@ -7065,6 +7674,9 @@ export class WorkflowExecutionService {
               deadline: wait.deadline.toISOString(),
               ...(task.acceptEarly !== undefined
                 ? { acceptEarly: task.acceptEarly }
+                : workflow.signalTrigger?.key === task.key
+                // reads its slot for a signal held for this run alone
+                ? { acceptEarly: 0 }
                 : {}),
               // read now, not when the step began: finding a wait to take over
               // reads every registration, and an earlier-dated claim would look
@@ -7086,6 +7698,7 @@ export class WorkflowExecutionService {
               schema: task.schema,
               deadline: acquisition.claim.deadline,
               key: task.key,
+              ...(scope !== undefined ? { scope } : {}),
               ...(acquisition.claim.early !== undefined
                 ? { early: acquisition.claim.early }
                 : {}),
@@ -7209,6 +7822,7 @@ export class WorkflowExecutionService {
           waitId: wait.id,
           deadline: wait.deadline.toISOString(),
           ...(wait.key !== undefined ? { key: wait.key } : {}),
+          ...(wait.scope !== undefined ? { scope: wait.scope } : {}),
         };
         run.suspend(stepExprContext?.inputs);
         return;
@@ -7365,10 +7979,7 @@ export class WorkflowExecutionService {
             if (isAllowed) {
               stepRun.markAllowedFailure();
             }
-            stepSpan.setStatus({
-              code: SpanStatusCode.ERROR,
-              message: resolvedMessage,
-            });
+            setSpanError(stepSpan, resolvedMessage);
             yield {
               kind: "step_failed",
               jobId: job.name,
@@ -7395,10 +8006,7 @@ export class WorkflowExecutionService {
           };
           stepRun.recordAssertResult(assertResult);
           stepRun.fail(errorMessage);
-          stepSpan.setStatus({
-            code: SpanStatusCode.ERROR,
-            message: errorMessage,
-          });
+          setSpanError(stepSpan, errorMessage);
           yield {
             kind: "assert_result" as const,
             jobId: job.name,
@@ -7463,7 +8071,6 @@ export class WorkflowExecutionService {
           jobName: job.name,
           stepName,
           repoDir: this.repoDir,
-          pulledExtensionsRoot: this.pulledExtensionsRoot,
           signal: options.signal ?? new AbortController().signal,
           ...(this.eventBus !== undefined ? { eventBus: this.eventBus } : {}),
           expressionContext: stepExprContext,
@@ -7471,10 +8078,14 @@ export class WorkflowExecutionService {
           step,
           forEachVariable: forEachVar,
           forEachIndex,
+          readsResourceContent: (modelRef) =>
+            retention.keepsStepOutputs(stepKey) ||
+            retention.readsModelData(modelRef),
           startRecorded: () =>
             this.#awaitStart(run.id, job.name, stepName, forEachIndex),
           workflowTags: options.workflowTags,
           runtimeTags: options.runtimeTags,
+          wokenChain: run.wokenChain(),
           secretRedactor: options.secretRedactor,
           sensitiveValues: options.sensitiveValues,
           sanitizedTasks: options.sanitizedTasks,
@@ -7575,8 +8186,11 @@ export class WorkflowExecutionService {
             };
           }
           const modelData = stepExprContext.model[taskOutput.model];
+          // reading the maps fires their loader, which reads every stored
+          // resource of the model
+          const readsData = retention.readsModelData(taskOutput.model);
 
-          if (taskOutput.resources) {
+          if (readsData && taskOutput.resources) {
             if (!modelData.resource) modelData.resource = {};
             for (
               const [specName, instances] of Object.entries(
@@ -7589,7 +8203,7 @@ export class WorkflowExecutionService {
               Object.assign(modelData.resource[specName], instances);
             }
           }
-          if (taskOutput.files) {
+          if (readsData && taskOutput.files) {
             if (!modelData.file) modelData.file = {};
             for (
               const [specName, instances] of Object.entries(taskOutput.files)
@@ -7607,7 +8221,9 @@ export class WorkflowExecutionService {
 
       // Strip heavy payload from the run record (see stripResourceContent).
       // Outputs are taken first: the stripped record keeps no attributes.
-      liveOutputs = liveStepOutputs(output, this.dataRepo.namespace);
+      if (retention.keepsStepOutputs(stepKey)) {
+        liveOutputs = liveStepOutputs(output, this.dataRepo.namespace);
+      }
       const lightOutput = step.task.isModelMethod() && output &&
           typeof output === "object"
         ? stripResourceContent(output as Record<string, unknown>)
@@ -7676,10 +8292,7 @@ export class WorkflowExecutionService {
       if (isAllowed) {
         stepRun.markAllowedFailure();
       }
-      stepSpan.setStatus({
-        code: SpanStatusCode.ERROR,
-        message: errorMessage,
-      });
+      setSpanError(stepSpan, errorMessage);
       // model/method context goes on step_failed only for model-method tasks:
       // the telemetry bridge uses it to synthesize a child entry for failures
       // before method_executing; other failures leave them undefined
@@ -7728,12 +8341,14 @@ export class WorkflowExecutionService {
         (stepRun.status === "succeeded" || stepRun.status === "failed" ||
           stepRun.status === "skipped" || stepRun.status === "unknown")
       ) {
-        // a lane reads its own steps by their authored names
-        stepExprContext.steps[options.lane ? step.name : stepName] =
-          attachStepOutputSources(
-            { status: stepRun.status, outputs: liveOutputs?.outputs },
-            liveOutputs?.sources,
-          );
+        const kept = retention.keepsStepOutputs(stepKey);
+        stepExprContext.steps[stepKey] = attachStepOutputSources(
+          {
+            status: stepRun.status,
+            outputs: kept ? liveOutputs?.outputs : undefined,
+          },
+          kept ? liveOutputs?.sources : undefined,
+        );
       }
       stepSpan.end();
     }
@@ -7770,6 +8385,7 @@ export class WorkflowExecutionService {
             waitId: action.waitId,
             deadline: action.deadline,
             ...(action.key !== undefined ? { key: action.key } : {}),
+            ...(action.scope !== undefined ? { scope: action.scope } : {}),
           }]
           : []
       );
@@ -7878,6 +8494,7 @@ export class WorkflowExecutionService {
       run.suspend(expressionContext?.inputs);
       return undefined;
     }
+    recordChildWake(stepRun, child);
 
     if (child.status === "succeeded") {
       const outputs = await this.createStepOutputResolver().resolveChildOutputs(
@@ -8009,13 +8626,15 @@ export class WorkflowExecutionService {
         location: stepName,
       },
     );
+    const cleared = clearEmptyPlacement(resolved).placement;
+    if (cleared === undefined) return undefined;
     // the child's run record must stay readable, so a value that resolved to
     // anything but a string fails the call step here
     const parsed = InheritedPlacementSchema.safeParse({
       fields: {
-        target: resolved.target,
-        labels: resolved.labels,
-        platform: resolved.platform,
+        target: cleared.target,
+        labels: cleared.labels,
+        platform: cleared.platform,
         queueTimeout: fields?.queueTimeout,
       },
       affinityKey: inheritedAffinityKey(
@@ -8271,8 +8890,53 @@ export class WorkflowExecutionService {
     // workflowRun() libswamp layer does this, but nested invocations
     // bypass it entirely and call run() directly.
     const childWorkflow = await this.lookupWorkflow(task.workflowIdOrName);
+    await checkStepAccess(() => ({
+      kind: "workflow",
+      name: childWorkflow?.name ?? task.workflowIdOrName,
+      tags: childWorkflow?.tags ?? {},
+    }));
     if (childWorkflow?.inputs) {
       const validationService = new InputValidationService();
+      const supplied = typeof evaluatedInputs === "object" &&
+          evaluatedInputs !== null && !Array.isArray(evaluatedInputs)
+        ? evaluatedInputs
+        : undefined;
+      let mismatches = supplied
+        ? validationService.undeclaredInputs(supplied, childWorkflow.inputs)
+        : [];
+      if (supplied && mismatches.length === 0) {
+        const settled = inputsForCheck(
+          validationService.defaultsForCheck(
+            supplied,
+            childWorkflow.inputs,
+            containsExpression,
+          ),
+          inputsProvenance,
+          inheritedExpressions,
+        );
+        mismatches = validationService.validateProvided(
+          coerceInputTypes(settled, childWorkflow.inputs, { exact: true }),
+          childWorkflow.inputs,
+        ).errors;
+      }
+      if (mismatches.length > 0) {
+        const errorMessage =
+          `Inputs for workflow "${childWorkflow.name}" do not match its input schema: ` +
+          mismatches.map((e) => e.message).join("; ");
+        stepRun.fail(errorMessage);
+        if (allowFailure) {
+          stepRun.markAllowedFailure();
+        }
+        yield {
+          kind: "step_failed",
+          jobId: job.name,
+          stepId: stepName,
+          runId: run.id,
+          error: errorMessage,
+          allowedFailure: allowFailure || undefined,
+        };
+        return;
+      }
       evaluatedInputs = validationService.applyDefaults(
         evaluatedInputs ?? {},
         childWorkflow.inputs,
@@ -8314,6 +8978,9 @@ export class WorkflowExecutionService {
     childService.reportLock = this.reportLock;
     childService.stoppedRuns = this.stoppedRuns;
     childService.eventBus = this.eventBus;
+    if (this.#definitionNameIndex) {
+      childService.useDefinitionNameIndex(this.#definitionNameIndex);
+    }
 
     let childRun: WorkflowRun | undefined;
     // the child's suspended event is the parent step's outcome, as its
@@ -8328,6 +8995,7 @@ export class WorkflowExecutionService {
       ancestorWorkflowIds: childAncestors,
       parentRunId: run.id,
       inheritedPlacement,
+      ...carriedChain(run, options),
       parentRun: {
         workflowId: workflow.id,
         workflowName: workflow.name,
@@ -8443,7 +9111,11 @@ export class WorkflowExecutionService {
       };
       // After an abort the job may already have settled this step, and the
       // run is being cancelled: a suspension must not turn that around.
-      if (stepRun.status !== "running" || options.signal?.aborted) {
+      // An interruption is continued, so there the step waits on the child.
+      if (
+        stepRun.status !== "running" ||
+        (options.signal?.aborted && !isInterruption(options.signal))
+      ) {
         if (stepRun.status === "running") {
           stepRun.waitForNestedRun(ref);
           stepRun.detachNestedRun(
@@ -8472,6 +9144,9 @@ export class WorkflowExecutionService {
       return undefined;
     }
 
+    if (childRun && stepRun.status === "running") {
+      recordChildWake(stepRun, childRun);
+    }
     if (
       !childRun || childRun.status === "failed" ||
       childRun.status === "cancelled"
@@ -8581,13 +9256,15 @@ export class WorkflowExecutionService {
           stepName: syntheticName,
           repoDir: this.repoDir,
           signal: options.signal ?? new AbortController().signal,
-          expressionContext: stepExprContext,
+          // the executor assigns self and inputs on the context it is given
+          expressionContext: stepExprContext && { ...stepExprContext },
           catalogStore: this.catalogStore,
           dataBaseDir: this.dataBaseDir,
           definitionRepo: this.definitionRepo,
           datastoreResolver: this.datastoreResolver,
           autoGc: this.autoGc,
           runtimeTags: options.runtimeTags,
+          wokenChain: run.wokenChain(),
           secretRedactor: options.secretRedactor,
           sensitiveValues: options.sensitiveValues,
           sanitizedTasks: options.sanitizedTasks,
@@ -8606,7 +9283,7 @@ export class WorkflowExecutionService {
             (h) => h.kind === "resource",
           );
           if (resourceHandle) {
-            const def = await findDefinitionByIdOrName(
+            const def = await findDefinitionByIdOrNameIndexed(
               this.definitionRepo,
               modelName,
             );
@@ -8668,6 +9345,52 @@ export class WorkflowExecutionService {
         ),
       namespace: this.dataRepo.namespace,
     });
+  }
+
+  private async stepOutputRetention(
+    workflows: readonly Workflow[],
+    inherited: Iterable<string>,
+  ): Promise<StepOutputRetention> {
+    try {
+      return await stepOutputRetentionFor(
+        workflows,
+        async (idOrName) =>
+          (await findDefinitionByIdOrName(this.definitionRepo, idOrName))
+            ?.definition ?? null,
+        inherited,
+      );
+    } catch {
+      // a lookup that fails cannot say what the run reads
+      return StepOutputRetention.ALL;
+    }
+  }
+
+  /**
+   * handles are kept only for workflow-scope reports: when none selected reads
+   * their attributes they keep none, otherwise the run's handles share one
+   * budget
+   */
+  private async reportHandleKeeper(
+    workflow: Workflow,
+    reportFilterOptions: ReportFilterOptions | undefined,
+  ): Promise<(handles: DataHandle[]) => DataHandle[]> {
+    let reads = true;
+    try {
+      reads = await this.workflowReportRunner.readsHandleAttributes(
+        workflow,
+        reportFilterOptions ?? {},
+      );
+    } catch {
+      // runWorkflowReports meets and reports the same failure
+    }
+    if (!reads) return (handles) => handles.map(withoutAttributes);
+    const budget = new ResourceAttributeBudget();
+    return (handles) =>
+      handles.map((handle) =>
+        handle.attributes === undefined || budget.admit(handle.size)
+          ? handle
+          : withoutAttributes(handle)
+      );
   }
 
   private enterJobLevel(
@@ -8976,6 +9699,15 @@ export class WorkflowExecutionService {
       await this.releaseSuspension(claim);
       throw error;
     }
+    // its waits are still to be decided, so there is nothing to resume yet
+    if (automatic !== undefined && run.holdsOwnWait) {
+      const orphaned = await this.settleOrphaned(run, workflow);
+      if (orphaned) throw new OrphanedNestedRunError(orphaned);
+      this.runTracker?.closeWithRecord(run.id, "suspended");
+      const suspendedEvent = suspendedEventFor(run, workflow);
+      if (suspendedEvent) yield suspendedEvent;
+      return;
+    }
     // marked once the resume has handed the tracker row over, since a dead
     // peer's run has no row here until then
     let marked = automatic === undefined;
@@ -9009,7 +9741,8 @@ export class WorkflowExecutionService {
     const saved = new Promise<void>((r) => {
       resolve = (save) => r(save);
     });
-    // the step awaits it once its lock request returns, maybe after it fails
+    // the step awaits it before its vault reads or after its lock request,
+    // unless it fails before then
     saved.catch(() => {});
     const entry: PendingStart = {
       workflowId: run.workflowId,
@@ -9063,8 +9796,9 @@ export class WorkflowExecutionService {
 
   /**
    * yields a step start once a save holding it landed, asking for the step's
-   * next event meanwhile so its lock request overlaps the save; each save is
-   * awaited before the next event, and a failed one stops the run here
+   * next event meanwhile so its lock request or evaluation overlaps the save;
+   * each save is awaited before the next event, and a failed one stops the run
+   * here
    */
   async *#savingStarts(
     events: AsyncIterable<WorkflowExecutionEvent>,
@@ -9477,9 +10211,17 @@ export class WorkflowExecutionService {
         const modelType = tryCreateModelType(info.modelType);
         let definition: Definition | null = null;
         if (modelType) {
-          definition =
-            await this.evaluatedDefRepo.findByName(modelType, info.modelName) ??
-              await this.definitionRepo.findByName(modelType, info.modelName);
+          definition = (info.modelId
+            ? await this.evaluatedDefRepo.findOwn(
+              modelType,
+              info.modelName,
+              info.modelId,
+            )
+            : await this.evaluatedDefRepo.findByName(
+              modelType,
+              info.modelName,
+            )) ??
+            await this.definitionRepo.findByName(modelType, info.modelName);
           if (!definition) {
             // the YAML type field wins over the path, and a step that failed
             // before its evaluated definition was saved falls back to source;
@@ -9727,15 +10469,18 @@ export class WorkflowExecutionService {
       warnForeignTaskArguments(workflow.name, result.foreignTaskArguments);
       return result;
     } catch (error) {
-      evalSpan.setStatus({
-        code: SpanStatusCode.ERROR,
-        message: error instanceof Error ? error.message : String(error),
-      });
+      setSpanError(evalSpan, error);
       throw error;
     } finally {
       evalSpan.end();
     }
   }
+}
+
+function withoutAttributes(handle: DataHandle): DataHandle {
+  if (handle.attributes === undefined) return handle;
+  const { attributes: _attributes, ...rest } = handle;
+  return rest;
 }
 
 /**
@@ -9882,4 +10627,21 @@ function refuseStart(entry: PendingStart): void {
   refused.catch(() => {});
   entry.resolve?.(refused);
   entry.resolve = undefined;
+}
+
+/** a finished child's latest wake is its parent's too, whatever its outcome */
+function recordChildWake(stepRun: StepRun, child: WorkflowRun): void {
+  const wake = child.latestWake();
+  if (wake !== undefined) stepRun.recordNestedWake(wake);
+}
+
+/** the chain the nested step itself carries: the run's latest wake, else its trigger's */
+function carriedChain(
+  run: WorkflowRun,
+  options: { runtimeTags?: Record<string, string> },
+): { inheritedChain?: WokenChain } {
+  const woken = run.wokenChain();
+  if (woken !== undefined) return { inheritedChain: woken };
+  const chain = trustedRunChain(run.initiatedBy, options.runtimeTags);
+  return chain ? { inheritedChain: { chain } } : {};
 }

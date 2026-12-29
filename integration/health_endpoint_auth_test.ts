@@ -116,7 +116,6 @@ Deno.test("health endpoint auth: a valid token without grants reads health with 
       repoDir,
       repoContext,
       policySnapshotLoader: denyAll(),
-      trustProxy: false,
     };
     const request = (path: string) =>
       new Request(`http://localhost${path}`, {
@@ -166,6 +165,7 @@ Deno.test("health endpoint auth: a valid token without grants reads health with 
             workflowId: "1",
             workflowName: "nightly",
             cronExpression: "0 3 * * *",
+            timezone: "UTC",
             nextRun: null,
             running: false,
             queued: 0,

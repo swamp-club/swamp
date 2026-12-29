@@ -104,6 +104,7 @@ Deno.test("scanUnreadableVersions: a zero-byte latest version is reported as lat
       reason: "metadata_empty",
       latest: true,
       readableVersion: 2,
+      rawSurvives: false,
     }]);
   });
 });
@@ -118,11 +119,13 @@ Deno.test("scanUnreadableVersions: missing metadata, missing raw and short raw e
     await Deno.writeTextFile(join(f.versionDir("c", 2), "raw"), "{");
     const found = await f.scan();
     assertEquals(
-      found.map((x) => [x.dataName, x.version, x.reason, x.readableVersion]),
+      found.map((
+        x,
+      ) => [x.dataName, x.version, x.reason, x.readableVersion, x.rawSurvives]),
       [
-        ["a", 2, "metadata_missing", 1],
-        ["b", 2, "content_missing", 1],
-        ["c", 2, "content_short", 1],
+        ["a", 2, "metadata_missing", 1, true],
+        ["b", 2, "content_missing", 1, false],
+        ["c", 2, "content_short", 1, true],
       ],
     );
   });
@@ -151,13 +154,31 @@ Deno.test("scanUnreadableVersions: a catalog name whose whole directory is gone 
   });
 });
 
-Deno.test("scanUnreadableVersions: a name under a model directory the walk skips, its only metadata gone, is still reported", async () => {
+Deno.test("scanUnreadableVersions: a name whose model has no metadata left is still reported", async () => {
   await withFixture(async (f) => {
     await f.write("state", 1);
     await Deno.remove(join(f.versionDir("state", 1), "metadata.yaml"));
     const [finding] = await f.scan();
     assertEquals(finding.dataName, "state");
     assertEquals(finding.version, 1);
+  });
+});
+
+Deno.test("scanUnreadableVersions: a model with no metadata left and no catalog rows is found by the walk, its latest reported", async () => {
+  await withFixture(async (f) => {
+    await f.write("state", 2);
+    await Deno.remove(join(f.versionDir("state", 1), "metadata.yaml"));
+    await Deno.remove(join(f.versionDir("state", 2), "metadata.yaml"));
+    const empty = new CatalogStore(join(f.dir, "_empty_catalog.db"));
+    try {
+      const found = await scanUnreadableVersions(f.repo, empty, SOLO_NAMESPACE);
+      assertEquals(
+        found.map((u) => [u.dataName, u.version, u.reason, u.latest]),
+        [["state", 2, "metadata_missing", true]],
+      );
+    } finally {
+      empty.close();
+    }
   });
 });
 
@@ -232,6 +253,7 @@ Deno.test("scanUnreadableVersions: an empty marker is its own finding and never 
       reason: "marker_unreadable",
       latest: true,
       readableVersion: 2,
+      rawSurvives: false,
     }]);
   });
 });
@@ -286,5 +308,43 @@ Deno.test("scanUnreadableVersions: a record whose only version is unreadable has
     const [finding] = await f.scan();
     assertEquals(finding.readableVersion, null);
     assertEquals(finding.modelName, "spec");
+  });
+});
+
+Deno.test("scanUnreadableVersions: a raw file the datastore owes is fetched, not reported missing; one it does not owe still is (swamp-club#5108)", async () => {
+  await withFixture(async (f) => {
+    await f.write("owed", 2);
+    await f.write("gone", 2);
+    const owedRaw = join(f.versionDir("owed", 2), "raw");
+    const bytes = await Deno.readFile(owedRaw);
+    await Deno.remove(owedRaw);
+    await Deno.remove(join(f.versionDir("gone", 2), "raw"));
+    const hydrated: string[] = [];
+    const hook = Object.assign(
+      async (absPath: string): Promise<boolean> => {
+        if (absPath !== owedRaw || hydrated.length > 0) return false;
+        await Deno.writeFile(absPath, bytes);
+        hydrated.push(absPath);
+        return true;
+      },
+      { owedOnly: true as const },
+    );
+    const owing = new FileSystemUnifiedDataRepository(
+      f.dir,
+      undefined,
+      f.catalog,
+      undefined,
+      hook,
+    );
+    const found = await scanUnreadableVersions(
+      owing,
+      f.catalog,
+      SOLO_NAMESPACE,
+    );
+    assertEquals(found.map((x) => [x.dataName, x.version, x.reason]), [
+      ["gone", 2, "content_missing"],
+    ]);
+    assertEquals(hydrated, [owedRaw]);
+    assertEquals(await Deno.readFile(owedRaw), bytes);
   });
 });

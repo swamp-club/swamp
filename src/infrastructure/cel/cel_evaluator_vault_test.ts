@@ -23,6 +23,7 @@ import {
   assertRejects,
   assertStringIncludes,
   assertThrows,
+  unreachable,
 } from "@std/assert";
 import {
   createVaultTestContext,
@@ -85,7 +86,10 @@ async function withVault(
       vault: {
         service,
         location: "inputs.cmd",
-        redactor: { addSecret: (value) => redacted.push(value) },
+        redactor: {
+          addSecret: () => unreachable(),
+          addShownSecret: (value) => redacted.push(value),
+        },
       },
     };
     const evaluator = new CelEvaluator();

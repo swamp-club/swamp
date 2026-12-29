@@ -35,6 +35,7 @@ import {
   type DoctorWarning,
   extensionMemberDoctorDeps,
   missingExtensionsDoctorDep,
+  toDoctorKeptBundles,
   toDoctorWarnings,
 } from "./doctor.ts";
 import type { DoctorAggregateReport } from "./doctor_aggregate.ts";
@@ -247,7 +248,7 @@ Deno.test("doctorExtensions: per-kind throw isolation — a thrown ensureLoaded 
   assertEquals(completedEvents.length, DOCTOR_REGISTRY_ORDER.length);
 });
 
-Deno.test("doctorExtensions: completed report has all five registry keys even on pass", async () => {
+Deno.test("doctorExtensions: completed report has all seven registry keys even on pass", async () => {
   resetExtensionLoadWarnings();
   const { deps } = buildDeps({ aggregateState: emptyAggregateReport() });
 
@@ -258,7 +259,15 @@ Deno.test("doctorExtensions: completed report has all five registry keys even on
   }
 
   const keys = Object.keys(completed.report.registries).sort();
-  assertEquals(keys, ["datastore", "model", "report", "vault", "webhook"]);
+  assertEquals(keys, [
+    "auditSink",
+    "datastore",
+    "eventSource",
+    "model",
+    "report",
+    "vault",
+    "webhook",
+  ]);
 });
 
 import { ensureDir } from "@std/fs";
@@ -1045,4 +1054,284 @@ Deno.test("missingExtensionsDoctorDep: a lockfile that stays unreadable becomes 
       await Deno.remove(repo, { recursive: true });
     }
   }
+});
+
+Deno.test("doctorExtensions: loader errors survive the JSON a serve replies in", async () => {
+  resetExtensionLoadWarnings();
+  const { deps } = buildDeps({ throwForRegistry: "vault" });
+  const completed = (await collect(doctorExtensions(deps))).at(-1)!;
+  if (completed.kind !== "completed") throw new Error("expected completed");
+  const received = JSON.parse(JSON.stringify(completed.report));
+  assertEquals(Object.keys(received.loaderErrors), ["vault"]);
+  assertEquals(received.loaderErrors.vault.includes("stub-throw-vault"), true);
+});
+
+Deno.test("doctorExtensions: an invalid attached lifecycle is a lifecycle refusal that fails the run", async () => {
+  resetExtensionLoadWarnings();
+  const { deps } = buildDeps({ aggregateState: emptyAggregateReport() });
+  deps.getLifecycleRefusals = () => [{
+    type: "@x/change",
+    reason: 'Extension "@x/attach" attaches an invalid lifecycle',
+    attachers: ["/repo/extensions/models/attach.ts"],
+  }];
+  const report = await completedReport(deps);
+  assertEquals(report.overallStatus, "fail");
+  assertEquals(report.lifecycleRefusals?.length, 1);
+  assertEquals(report.lifecycleRefusals?.[0].type, "@x/change");
+});
+
+Deno.test("doctorExtensions: two attached lifecycles leave the advisory collisions and fail the run as a lifecycle refusal", async () => {
+  resetExtensionLoadWarnings();
+  const { deps } = buildDeps({ aggregateState: emptyAggregateReport() });
+  const advisory = {
+    type: "@x/base",
+    memberKind: "method" as const,
+    name: "probe",
+    winner: "/repo/extensions/models/local.ts",
+    losers: ["/repo/.swamp/pulled-extensions/@x/y/models/p.ts"],
+  };
+  deps.getMemberCollisions = () => [advisory, {
+    type: "@x/change",
+    memberKind: "lifecycle" as const,
+    name: "attached",
+    winner: null,
+    losers: ["/repo/extensions/models/a.ts", "/repo/extensions/models/b.ts"],
+  }];
+  const report = await completedReport(deps);
+  assertEquals(report.overallStatus, "fail");
+  assertEquals(report.memberCollisions, [advisory]);
+  assertEquals(report.lifecycleRefusals?.map((r) => [r.type, r.attachers]), [[
+    "@x/change",
+    ["/repo/extensions/models/a.ts", "/repo/extensions/models/b.ts"],
+  ]]);
+});
+
+Deno.test("doctorExtensions: with no lifecycle refusal the status and report are unchanged", async () => {
+  resetExtensionLoadWarnings();
+  const { deps } = buildDeps({ aggregateState: emptyAggregateReport() });
+  deps.getLifecycleRefusals = () => [];
+  const report = await completedReport(deps);
+  assertEquals(report.overallStatus, "pass");
+  assertEquals("lifecycleRefusals" in report, false);
+});
+
+Deno.test("doctorExtensions: lifecycle timer and trigger findings are advisory and absent when there are none", async () => {
+  resetExtensionLoadWarnings();
+  const { deps } = buildDeps({ aggregateState: emptyAggregateReport() });
+  const clean = await completedReport(deps);
+  assertEquals("lifecycleFindings" in clean, false);
+  deps.getLifecycleFindings = () => [{
+    kind: "timer_never_armed",
+    type: "@x/change",
+    message: "never arms",
+  }];
+  const report = await completedReport(deps);
+  assertEquals(report.overallStatus, clean.overallStatus);
+  assertEquals(report.lifecycleFindings, [{
+    kind: "timer_never_armed",
+    type: "@x/change",
+    message: "never arms",
+  }]);
+});
+
+Deno.test("extensionMemberDoctorDeps: lifecycle findings come from each registered type's lifecycle", () => {
+  const type = `@test/doctor-timer-${crypto.randomUUID().slice(0, 8)}`;
+  modelRegistry.register({
+    type: ModelType.create(type),
+    version: "2026.12.14.1",
+    methods: {
+      escalate: {
+        description: "Escalate",
+        arguments: z.object({}),
+        execute: () => Promise.resolve({}),
+      },
+    },
+    lifecycle: {
+      states: ["draft", "done"],
+      initial: "draft",
+      final: ["done"],
+      transitions: { escalate: { from: ["draft"], to: "done" } },
+      timers: [{ in: "draft", after: "72h", run: "escalate" }],
+    },
+  });
+  try {
+    const findings = extensionMemberDoctorDeps({ findByKind: () => [] })
+      .getLifecycleFindings!()
+      .filter((f) => f.type === type);
+    assertEquals(findings.map((f) => f.kind), ["timer_never_armed"]);
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("doctorExtensions: lifecycle types are loaded before findings are read, so a lazy type's findings are reported", async () => {
+  resetExtensionLoadWarnings();
+  const { deps } = buildDeps({ aggregateState: emptyAggregateReport() });
+  let loaded = false;
+  deps.loadLifecycleTypes = () => {
+    loaded = true;
+    return Promise.resolve();
+  };
+  deps.getLifecycleFindings = () =>
+    loaded
+      ? [{ kind: "timer_never_armed", type: "@x/lazy", message: "never arms" }]
+      : [];
+  const report = await completedReport(deps);
+  assertEquals(report.lifecycleFindings?.map((f) => f.type), ["@x/lazy"]);
+});
+
+Deno.test(
+  "doctorExtensions: an unknown_field warning raised while lifecycle types load joins the report, and no other warning does",
+  async () => {
+    resetExtensionLoadWarnings();
+    try {
+      const { deps } = buildDeps();
+      deps.resetWarnings = resetExtensionLoadWarnings;
+      deps.getWarnings = () => toDoctorWarnings(getExtensionLoadWarnings());
+      deps.loadLifecycleTypes = () => {
+        emitExtensionLoadWarning(
+          {
+            kind: "extension",
+            file: "/repo/extensions/models/typo.ts",
+            error: 'Lifecycle field "transitions.go.require" is unknown',
+            category: "LifecycleUnknownField",
+          },
+          { quiet: true },
+        );
+        emitExtensionLoadWarning(
+          {
+            kind: "extension",
+            file: "/repo/extensions/models/other.ts",
+            error: "a collision raised late",
+            category: "MemberCollision",
+          },
+          { quiet: true },
+        );
+        return Promise.resolve();
+      };
+
+      const events = await collect(doctorExtensions(deps));
+      const completed = events.find((e) => e.kind === "completed");
+      if (completed?.kind !== "completed") {
+        throw new Error("expected completed event");
+      }
+      assertEquals(completed.report.warnings, [{
+        sourcePath: "/repo/extensions/models/typo.ts",
+        category: "LifecycleUnknownField",
+        message: 'Lifecycle field "transitions.go.require" is unknown',
+      }]);
+      assertEquals(completed.report.overallStatus, "pass");
+    } finally {
+      resetExtensionLoadWarnings();
+    }
+  },
+);
+
+Deno.test("doctorExtensions: signal trigger findings join the lifecycle findings and leave the status alone", async () => {
+  resetExtensionLoadWarnings();
+  const { deps } = buildDeps({ aggregateState: emptyAggregateReport() });
+  const clean = await completedReport(deps);
+  let loaded = false;
+  deps.loadLifecycleTypes = () => {
+    loaded = true;
+    return Promise.resolve();
+  };
+  deps.getSignalTriggers = () =>
+    loaded
+      ? [{
+        type: "@x/change",
+        label: "self reaching done -> signal absent/go",
+        workflow: "absent",
+        key: "go",
+      }]
+      : [];
+  deps.openSignalTriggerContext = () =>
+    Promise.resolve({
+      workflowRepo: {
+        findByName: () => Promise.resolve(null),
+        findById: () => Promise.resolve(null),
+        findAll: () => Promise.resolve([]),
+      },
+      policy: { kind: "open" as const },
+    });
+  const report = await completedReport(deps);
+  assertEquals(report.overallStatus, clean.overallStatus);
+  assertEquals(report.lifecycleFindings?.map((f) => f.kind), [
+    "signal_workflow_missing",
+  ]);
+  assertEquals(report.warnings, clean.warnings);
+});
+
+Deno.test("doctorExtensions: a signal trigger check that cannot run is a warning, and without a signal trigger nothing is opened", async () => {
+  resetExtensionLoadWarnings();
+  const { deps } = buildDeps({ aggregateState: emptyAggregateReport() });
+  let opened = 0;
+  deps.openSignalTriggerContext = () => {
+    opened++;
+    return Promise.reject(new Error("datastore unreachable"));
+  };
+  deps.getSignalTriggers = () => [];
+  const clean = await completedReport(deps);
+  assertEquals(opened, 0);
+  deps.getSignalTriggers = () => [{
+    type: "@x/change",
+    label: "l",
+    workflow: "w",
+    key: "go",
+  }];
+  const report = await completedReport(deps);
+  assertEquals(opened, 1);
+  assertEquals(report.overallStatus, clean.overallStatus);
+  assertEquals("lifecycleFindings" in report, false);
+  assertEquals(
+    report.warnings.filter((w) => w.category === "SignalTriggerCheckSkipped")
+      .map((w) => w.message),
+    ["Cannot check lifecycle signal triggers: datastore unreachable"],
+  );
+});
+
+Deno.test("doctorExtensions: a kept local bundle fails its registry, a pulled one is only a warning", async () => {
+  resetExtensionLoadWarnings();
+  const { deps } = buildDeps({ aggregateState: emptyAggregateReport() });
+  deps.resetWarnings = resetExtensionLoadWarnings;
+  deps.getWarnings = () => toDoctorWarnings(getExtensionLoadWarnings());
+  deps.getKeptBundles = () => toDoctorKeptBundles(getExtensionLoadWarnings());
+  const run = async (
+    failures: Array<{ kind: "extension" | "vault"; pulled: boolean }>,
+  ) => {
+    (deps.registries as DoctorRegistryDeps[])[0] = {
+      ...deps.registries[0],
+      ensureLoaded: () => {
+        for (const { kind, pulled } of failures) {
+          emitExtensionLoadWarning({
+            kind,
+            file: `/repo/${kind}.ts`,
+            error: "kept",
+            category: "RebundleFailed",
+            pulled,
+          }, { quiet: true });
+        }
+        return Promise.resolve();
+      },
+    };
+    const events = await collect(doctorExtensions(deps));
+    const completed = events.find((e) => e.kind === "completed");
+    if (completed?.kind !== "completed") throw new Error("not completed");
+    return completed.report;
+  };
+
+  const local = await run([{ kind: "extension", pulled: false }]);
+  assertEquals(local.overallStatus, "fail");
+  assertEquals(local.registries.model.status, "fail");
+  assertEquals(local.registries.vault.status, "pass");
+  assertEquals(local.warnings, []);
+  assertEquals(local.keptBundles, [
+    { sourcePath: "/repo/extension.ts", registry: "model", error: "kept" },
+  ]);
+
+  const pulled = await run([{ kind: "vault", pulled: true }]);
+  assertEquals(pulled.overallStatus, "pass");
+  assertEquals(pulled.keptBundles, undefined);
+  assertEquals(pulled.warnings.map((w) => w.category), ["RebundleFailed"]);
+  resetExtensionLoadWarnings();
 });

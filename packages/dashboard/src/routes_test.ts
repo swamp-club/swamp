@@ -800,6 +800,7 @@ const detailArb: fc.Arbitrary<NonNullable<DetailView>> = fc.oneof(
     {
       kind: fc.constant("data" as const),
       modelName: name,
+      modelType: name,
       dataName: name,
       version: fc.integer({ min: 1, max: Number.MAX_SAFE_INTEGER }),
     },
@@ -809,6 +810,7 @@ const detailArb: fc.Arbitrary<NonNullable<DetailView>> = fc.oneof(
     {
       kind: fc.constant("report" as const),
       modelName: name,
+      modelType: name,
       reportName: name,
       variant: name,
     },
@@ -853,6 +855,48 @@ Deno.test("round-trip property: a model-era link redirects to the same route", (
       },
     ),
   );
+});
+
+Deno.test("parseRoute and buildPath: a data or report link names its behavior's type in a type section", () => {
+  const data: DetailView = {
+    kind: "data",
+    modelName: "edge-1",
+    modelType: "swamp/serve-share",
+    dataName: "share-1",
+    version: 2,
+  };
+  const report: DetailView = {
+    kind: "report",
+    modelName: "edge-1",
+    modelType: "@acme/thing",
+    reportName: "summary",
+  };
+  assertEquals(
+    buildPath({ view: "models", detail: data }),
+    "/dashboard/behaviors/edge-1/type/swamp%2Fserve-share/data/share-1/versions/2",
+  );
+  assertEquals(
+    buildPath({ view: "models", detail: report }),
+    "/dashboard/behaviors/edge-1/type/@acme%2Fthing/reports/summary",
+  );
+  assertEquals(
+    parseRoute(
+      "/dashboard/behaviors/edge-1/type/swamp%2Fserve-share/data/share-1/versions/2",
+    ).detail,
+    data,
+  );
+});
+
+Deno.test("parseRoute: an untyped data link and a data item named type still parse as before", () => {
+  assertEquals(parseRoute("/dashboard/behaviors/edge-1/data/type").detail, {
+    kind: "data",
+    modelName: "edge-1",
+    dataName: "type",
+  });
+  assertEquals(parseRoute("/dashboard/behaviors/edge-1/type/x").detail, {
+    kind: "model",
+    modelName: "edge-1",
+  });
 });
 
 // ── legacyRedirectPath ──────────────────────────────────────────────────

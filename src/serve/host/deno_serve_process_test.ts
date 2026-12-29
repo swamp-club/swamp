@@ -19,18 +19,23 @@
 
 import { assert, assertEquals } from "@std/assert";
 import { withMockedFetch } from "@swamp-club/swamp-testing";
+import type { PendingGrant } from "../../domain/serve/pending_grant.ts";
 import {
   ROOT_SERVE,
   workspaceServe,
 } from "../../domain/serve/managed_serve.ts";
 import {
+  childOf,
   exitCode,
   linesOf,
   pollReady,
   readListening,
+  relayGrant,
   StderrTail,
 } from "./deno_serve_process.ts";
-import { serveChildArgs } from "./serve_process.ts";
+import { type ChildOutputLine, serveChildArgs } from "./serve_process.ts";
+import { HostedRepoFacts } from "../../domain/serve/hosted_repo_facts.ts";
+import { formatRepoReportLine } from "../repo_report_line.ts";
 
 function bytes(...chunks: string[]): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
@@ -49,6 +54,21 @@ Deno.test("readListening: returns the port and auth mode from the listening line
     authMode: "oauth",
   });
   assertEquals((await lines.read()).value, "after");
+});
+
+Deno.test("readListening: hands every line before the listening line to its caller, in order", async () => {
+  const others: string[] = [];
+  const lines = linesOf(bytes(
+    "first\n",
+    '{"status":"log","level":"warning","message":"early"}\n',
+    '{"status":"listening","port":7,"authMode":"none"}\n',
+    "after\n",
+  ));
+  await readListening(lines, (line) => others.push(line));
+  assertEquals(others, [
+    "first",
+    '{"status":"log","level":"warning","message":"early"}',
+  ]);
 });
 
 Deno.test("readListening: reads a line split across chunks", async () => {
@@ -141,6 +161,7 @@ Deno.test("serveChildArgs: the flags the host adds to every child", () => {
     [
       "serve",
       "--json",
+      "--json-log-lines",
       "--host",
       "127.0.0.1",
       "--port",
@@ -189,6 +210,43 @@ Deno.test("serveChildArgs: only a spec with the host's workspaces folder is give
   assertEquals(plain.includes("--host-address"), false);
 });
 
+Deno.test("serveChildArgs: a gated host's root is given the host console after its two flags, and no other serve is", () => {
+  const spec = {
+    id: ROOT_SERVE,
+    repoDir: "/host/root",
+    address: "https://serve.example",
+    trustedHost: "serve.example",
+    env: {},
+  };
+  const handle = { dir: "/host/workspaces", address: "https://serve.example" };
+  const console = serveChildArgs({
+    ...spec,
+    hostWorkspaces: { ...handle, console: true },
+  });
+  assertEquals(console.slice(-5), [
+    "--host-workspaces-dir",
+    "/host/workspaces",
+    "--host-address",
+    "https://serve.example",
+    "--host-console",
+  ]);
+  assertEquals(
+    serveChildArgs({ ...spec, hostWorkspaces: handle }).includes(
+      "--host-console",
+    ),
+    false,
+  );
+  assertEquals(serveChildArgs(spec).includes("--host-console"), false);
+  assertEquals(
+    serveChildArgs({
+      ...spec,
+      id: workspaceServe("edge-dns"),
+      rootAddress: "https://serve.example",
+    }).includes("--host-console"),
+    false,
+  );
+});
+
 Deno.test("serveChildArgs: a spec with the root's address is given it, and one without is not", () => {
   const spec = {
     id: workspaceServe("edge-dns"),
@@ -206,7 +264,18 @@ Deno.test("serveChildArgs: a spec with the root's address is given it, and one w
   assert(at > 0);
   assertEquals(args[at + 1], "https://serve.example");
   assertEquals(args.slice(-4)[0], "--oauth-client-id");
+  assertEquals(args.includes("--root-listener"), false);
   assertEquals(serveChildArgs(spec).includes("--root-address"), false);
+
+  const listening = serveChildArgs({
+    ...spec,
+    rootAddress: "https://serve.example",
+    rootListener: "http://127.0.0.1:8080",
+  });
+  assertEquals(
+    listening[listening.indexOf("--root-listener") + 1],
+    "http://127.0.0.1:8080",
+  );
 });
 
 Deno.test("serveChildArgs: an OAuth client adds its id and the path of its secret file", () => {
@@ -235,4 +304,61 @@ Deno.test("serveChildArgs: an OAuth client adds its id and the path of its secre
     }).includes("--oauth-client-id"),
     false,
   );
+});
+
+Deno.test("linesOf: keeps a U+FEFF that starts a later chunk", async () => {
+  const lines = linesOf(bytes("a\n", "﻿b\n"));
+  assertEquals((await lines.read()).value, "a");
+  assertEquals((await lines.read()).value, "﻿b");
+});
+
+Deno.test("childOf: hands on each repo report before and after the listening line, and logs the rest", async () => {
+  const facts = HostedRepoFacts.parse({
+    deploymentMode: "local",
+    datastoreKind: "filesystem",
+    datastoreFormat: "v2",
+    vaultKinds: [],
+    extensions: [],
+    extensionsTotal: 0,
+  });
+  assert(facts !== null);
+  const report = `${formatRepoReportLine(facts)}\n`;
+  const output: ChildOutputLine[] = [];
+  const reports: HostedRepoFacts[] = [];
+  const child = childOf(
+    {
+      stdin: new WritableStream<Uint8Array>(),
+      stdout: bytes(
+        report,
+        '{"status":"listening","port":7,"authMode":"none"}\n',
+        '{"status":"log","level":"info","message":"hello"}\n',
+        report,
+        '{"status":"repo","repo":{}}\n',
+      ),
+      stderr: bytes(),
+      status: Promise.resolve({ success: true, code: 0, signal: null }),
+      kill: () => {},
+    } as unknown as Parameters<typeof childOf>[0],
+    "edge-dns",
+    (line) => output.push(line),
+    { onRepoFacts: (seen) => reports.push(seen) },
+  );
+  await child.exited;
+  await child.release();
+  assertEquals(reports.map((seen) => seen.equals(facts)), [true, true]);
+  assertEquals(output.map((line) => line.message), ["hello"]);
+});
+
+Deno.test("relayGrant: passes the grant on, then null when the wait ends", () => {
+  const grant = {
+    url: "https://club.example/device",
+    userCode: "ABCD",
+    expiresAt: "2026-11-17T10:15:00.000Z",
+  };
+  const heard: (PendingGrant | null)[] = [];
+  const events = { onGrant: (g: PendingGrant | null) => heard.push(g) };
+  relayGrant("edge-dns", { kind: "pending", grant }, events);
+  relayGrant("edge-dns", { kind: "ended" }, events);
+  relayGrant("edge-dns", { kind: "pending", grant });
+  assertEquals(heard, [grant, null]);
 });

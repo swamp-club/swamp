@@ -776,6 +776,7 @@ Deno.test("staleAcceptanceFinding: warns at the directive's own location", () =>
     }),
   );
   assertEquals(finding.ruleId, "stale-acceptance");
+  assertEquals(finding.acceptedRuleId, "deno-command");
   assertEquals(finding.severity, "medium");
   assertEquals(finding.line, 7);
   assertStringIncludes(finding.message, "line 8");

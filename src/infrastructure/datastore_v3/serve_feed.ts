@@ -28,7 +28,11 @@ import { FeedDivergedError } from "./sqlite_commit_store.ts";
 import { v3CommitsDbPath } from "./v3_datastore.ts";
 import { holdsCurrentV3WriterLease } from "./v3_writer_lock.ts";
 import { v3ReplicatesAt } from "./v3_datastore_binding.ts";
-import { type V3DatastoreConfig, v3DatastoreFor } from "./v3_repo_context.ts";
+import {
+  type V3DatastoreConfig,
+  v3DatastoreFor,
+  v3FollowerCopyUnrestored,
+} from "./v3_repo_context.ts";
 
 export { FeedDivergedError };
 
@@ -37,10 +41,16 @@ export interface LeaderChange {
   readonly commit: unknown;
 }
 
+/** @throws while the copy waits for a restore it needed */
 export function v3FollowerCopyCursor(
   repoDir: string,
   config: V3DatastoreConfig,
 ): number {
+  if (v3FollowerCopyUnrestored(repoDir, config)) {
+    throw new Error(
+      "this node's copy must be restored from the lineage before it follows the leader: no leader's feed is followed from it until a restore runs",
+    );
+  }
   return v3DatastoreFor(repoDir, config).commitStore.highWaterMark().cursor;
 }
 
@@ -88,6 +98,9 @@ export async function applyV3LeaderChanges(
           `the leader sent a commit of namespace ${commit.namespace}`,
         );
       }
+      // per change, just before it is queued: a lease taken while this batch
+      // applies makes the rest a fenced writer's commits
+      if (holdsCurrentV3WriterLease(config.path)) return;
       await handle.commitStore.appendFromLeader({
         cursor: change.cursor,
         commit,

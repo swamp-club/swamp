@@ -32,6 +32,10 @@ import {
   v3DatastoreFor,
 } from "../infrastructure/datastore_v3/v3_repo_context.ts";
 import { runRepoRetention } from "../libswamp/retention/run.ts";
+import {
+  loadRunRetentionOverrides,
+  mayDeclareRunOverrides,
+} from "../libswamp/retention/run_overrides.ts";
 import type { RetentionPassResult } from "../libswamp/retention/pass.ts";
 import { runInCoordinatorRoot } from "./coordinator_root.ts";
 import { flushDatastoreSync } from "../infrastructure/persistence/datastore_sync_coordinator.ts";
@@ -107,7 +111,10 @@ export async function runRetentionAtCommandEnd(
       RepoPath.create(repoDir),
     );
     const policy = RetentionPolicy.fromConfig(marker?.garbageCollection);
-    if (!policy.automatic || !policy.hasAnyRetention) return undefined;
+    if (!policy.automatic) return undefined;
+    if (!policy.hasAnyRetention && !(await mayDeclareRunOverrides(repoDir))) {
+      return undefined;
+    }
     if (!(await takeLocalGate(repoDir, now))) return undefined;
 
     // the command's own v3 commits are confirmed first so a sync failing for
@@ -150,6 +157,13 @@ export async function runRetentionAtCommandEnd(
       ) {
         return undefined;
       }
+      if (
+        !policy.hasAnyRetention &&
+        !(await loadRunRetentionOverrides(repo.repoContext.workflowRepo))
+          .declaresAny
+      ) {
+        return undefined;
+      }
       const v3 = engine === "v3"
         ? v3DatastoreFor(
           repo.repoDir,
@@ -159,6 +173,7 @@ export async function runRetentionAtCommandEnd(
       return await runRepoRetention(
         {
           repoDir: repo.repoDir,
+          workflowRepo: repo.repoContext.workflowRepo,
           datastoreResolver: repo.datastoreResolver,
           markDirty: repo.repoContext.markDirty,
           signalWaits: repo.repoContext.signalWaits,

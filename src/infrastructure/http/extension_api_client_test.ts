@@ -32,6 +32,7 @@ import {
   RegistryUnavailableError,
 } from "../../domain/extensions/registry_unavailable_error.ts";
 import { MAX_EXTENSION_ARCHIVE_BYTES } from "../../domain/extensions/extension_archive_limits.ts";
+import { REDIRECT_REFUSED_CODE } from "./refused_redirect.ts";
 
 const noSleep = () => Promise.resolve();
 
@@ -2149,6 +2150,441 @@ Deno.test("ExtensionApiClient.setExtensionVisibility turns a non-JSON 200 into t
       UserError,
       "The change may have been applied",
     );
+  } finally {
+    await server.shutdown();
+  }
+});
+
+function bodyLostMidway(prefix: string): Response {
+  const encoded = new TextEncoder().encode(prefix);
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoded);
+        controller.error(
+          new TypeError("error reading a body from connection"),
+        );
+      },
+    }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  );
+}
+
+Deno.test("ExtensionApiClient: a body lost mid-read is retried and the next attempt answers", async () => {
+  let attempts = 0;
+  const client = clientAnswering(() => {
+    attempts++;
+    return Promise.resolve(
+      attempts === 1 ? bodyLostMidway('{"versions":[{"vers') : Response.json({
+        versions: [{
+          version: "2026.11.24.1",
+          channel: "beta",
+          publishedAt: "",
+        }],
+        meta: { total: 1, page: 1, perPage: 100 },
+      }),
+    );
+  });
+  const listed = await client.listVersions("@test/ext", { page: 1 });
+  assertEquals(listed.versions[0].version, "2026.11.24.1");
+  assertEquals(attempts, 2);
+});
+
+Deno.test("ExtensionApiClient: a body lost on every attempt names the request and keeps the cause", async () => {
+  let attempts = 0;
+  const client = clientAnswering(() => {
+    attempts++;
+    return Promise.resolve(bodyLostMidway('{"versions":['));
+  });
+  const err = await assertRejects(
+    () => client.listVersions("@test/ext", { page: 1 }),
+    RegistryUnavailableError,
+    "Could not connect to http://registry.test (GET /api/v1/extensions/%40test%2Fext/versions after 6 attempts over",
+  );
+  assertStringIncludes(err.message, "): error reading a body from connection");
+  assertEquals(attempts, 6);
+});
+
+Deno.test("ExtensionApiClient: a buffered GET keeps a 302's location and a 204's empty body", async () => {
+  const redirecting = clientAnswering(() =>
+    Promise.resolve(
+      new Response("moved", {
+        status: 302,
+        headers: { location: "https://storage.test/archive.tgz" },
+      }),
+    )
+  );
+  assertEquals(
+    await redirecting.getDownloadUrl("@test/ext", "2026.11.24.1"),
+    "https://storage.test/archive.tgz",
+  );
+  const empty = clientAnswering(() =>
+    Promise.resolve(new Response(null, { status: 204 }))
+  );
+  assertEquals(await empty.getDownloadUrl("@test/ext", "2026.11.24.1"), null);
+});
+
+for (const status of [500, 400]) {
+  Deno.test(`ExtensionApiClient: an HTTP ${status} from a buffered GET still names the endpoint`, async () => {
+    const server = Deno.serve(
+      { port: 0, onListen: () => {} },
+      () => Response.json({ error: "refused" }, { status }),
+    );
+    try {
+      const base = `http://localhost:${server.addr.port}`;
+      const client = new ExtensionApiClient(base, {}, { sleep: noSleep });
+      const err = await assertRejects(
+        () => client.getExtension("@test/ext"),
+        UserError,
+      );
+      assertStringIncludes(
+        err.message,
+        `${base}/api/v1/extensions/%40test%2Fext`,
+      );
+    } finally {
+      await server.shutdown();
+    }
+  });
+}
+
+Deno.test("ExtensionApiClient.getVersion: asks for the one version and reads its channel and yank", async () => {
+  const seen: Array<{ path: string; apiKey: string | null }> = [];
+  const server = Deno.serve({ port: 0, onListen: () => {} }, (req) => {
+    seen.push({
+      path: new URL(req.url).pathname,
+      apiKey: req.headers.get("x-api-key"),
+    });
+    return Response.json({
+      name: "@test/ext",
+      latestVersion: "2026.11.24.2",
+      version: {
+        version: "2026.11.24.1",
+        channel: "beta",
+        publishedAt: "2026-11-24T11:02:00.000Z",
+        yankedAt: "2026-11-24T12:00:00.000Z",
+        yankReason: "broken\u0007build",
+      },
+    });
+  });
+  try {
+    const client = new ExtensionApiClient(
+      `http://localhost:${server.addr.port}`,
+      {},
+      { sleep: noSleep },
+    );
+    assertEquals(
+      await client.getVersion("@test/ext", "2026.11.24.1", "test-key"),
+      {
+        version: "2026.11.24.1",
+        channel: "beta",
+        publishedAt: "2026-11-24T11:02:00.000Z",
+        yankedAt: "2026-11-24T12:00:00.000Z",
+        yankReason: "broken build",
+      },
+    );
+    assertEquals(seen, [{
+      path: "/api/v1/extensions/%40test%2Fext@2026.11.24.1",
+      apiKey: "test-key",
+    }]);
+  } finally {
+    await server.shutdown();
+  }
+});
+
+Deno.test("ExtensionApiClient.getVersion: reads the version's own dependencies", async () => {
+  const client = clientAnswering(() =>
+    Promise.resolve(Response.json({
+      name: "@test/ext",
+      version: {
+        version: "2026.11.24.1",
+        channel: "stable",
+        publishedAt: "2026-11-24T11:02:00.000Z",
+        dependencies: ["@acme/helpers", "@swamp/git@2026.01.01.1"],
+      },
+    }))
+  );
+  assertEquals(
+    (await client.getVersion("@test/ext", "2026.11.24.1"))?.dependencies,
+    ["@acme/helpers", "@swamp/git@2026.01.01.1"],
+  );
+});
+
+Deno.test("ExtensionApiClient.getVersion: a missing or malformed dependency list reads as unknown, never empty", async () => {
+  for (const dependencies of [undefined, null, "@acme/x", [1], [null]]) {
+    const client = clientAnswering(() =>
+      Promise.resolve(Response.json({
+        name: "@test/ext",
+        version: {
+          version: "2026.11.24.1",
+          channel: "stable",
+          publishedAt: "",
+          dependencies,
+        },
+      }))
+    );
+    const entry = await client.getVersion("@test/ext", "2026.11.24.1");
+    assertEquals(entry?.dependencies, undefined, JSON.stringify(dependencies));
+  }
+});
+
+Deno.test("ExtensionApiClient.getVersion: a version the registry does not hold resolves null", async () => {
+  for (const error of ["Version not found", "Extension not found"]) {
+    const client = clientAnswering(() =>
+      Promise.resolve(Response.json({ error }, { status: 404 }))
+    );
+    assertEquals(await client.getVersion("@test/ext", "2026.11.24.1"), null);
+  }
+});
+
+Deno.test("ExtensionApiClient.getVersion: an answer without the version throws rather than reading as unpublished", async () => {
+  const answers: unknown[] = [
+    { name: "@test/ext" },
+    { name: "@test/ext", version: "2026.11.24.1" },
+    { version: { version: "2026.11.23.1", channel: "beta" } },
+    { version: { version: "2026.11.24.1" } },
+    "<html>proxy page</html>",
+  ];
+  for (const answer of answers) {
+    const client = clientAnswering(() =>
+      Promise.resolve(
+        typeof answer === "string"
+          ? new Response(answer, { status: 200 })
+          : Response.json(answer),
+      )
+    );
+    await assertRejects(
+      () => client.getVersion("@test/ext", "2026.11.24.1"),
+      RegistryUnavailableError,
+      "did not describe version 2026.11.24.1 of @test/ext. A proxy or an older registry may be answering; retry, or check the registry URL.",
+    );
+  }
+});
+
+Deno.test("ExtensionApiClient.getVersion: a publishedAt that is not a string reads as empty", async () => {
+  const client = clientAnswering(() =>
+    Promise.resolve(Response.json({
+      version: { version: "2026.11.24.1", channel: "beta", publishedAt: 42 },
+    }))
+  );
+  const entry = await client.getVersion("@test/ext", "2026.11.24.1");
+  assertEquals(entry?.publishedAt, "");
+});
+
+async function downloadRefusal(
+  status: number,
+  body: Record<string, unknown>,
+): Promise<UserError> {
+  const server = Deno.serve(
+    { port: 0, onListen: () => {} },
+    () => Response.json(body, { status }),
+  );
+  try {
+    const client = new ExtensionApiClient(
+      `http://localhost:${server.addr.port}`,
+      {},
+      { sleep: noSleep },
+    );
+    return await assertRejects(
+      () => client.getDownloadUrl("@test/ext", "2026.12.13.1"),
+      UserError,
+    );
+  } finally {
+    await server.shutdown();
+  }
+}
+
+for (const status of [409, 422]) {
+  Deno.test(`ExtensionApiClient.checkResponse keeps the registry's code on a ${status}`, async () => {
+    const error = await downloadRefusal(status, {
+      error:
+        "Extension @test/ext@2026.12.13.1 requires swamp 20991231.000000.0 or newer",
+      code: "swamp_too_old",
+    });
+    assertEquals(error.code, "swamp_too_old");
+    assertEquals(error.message.includes("20991231.000000.0"), true);
+  });
+
+  Deno.test(`ExtensionApiClient.checkResponse leaves a ${status} without a code as before`, async () => {
+    const error = await downloadRefusal(status, { error: "conflict" });
+    assertEquals(error.code, undefined);
+    assertEquals(error.message, "conflict");
+  });
+
+  Deno.test(`ExtensionApiClient.checkResponse ignores a malformed code on a ${status}`, async () => {
+    for (
+      const code of ["Not A Code", "x".repeat(80), 42, "code\nwith newline"]
+    ) {
+      const error = await downloadRefusal(status, { error: "conflict", code });
+      assertEquals(error.code, undefined, String(code));
+    }
+  });
+}
+
+Deno.test("ExtensionApiClient.getLatestVersionDetail: keeps a well-formed minSwampVersion and drops an absent, null, blank or malformed one", async () => {
+  const kept = await latestDetailClient({
+    version: "2026.12.14.1",
+    publishedAt: "2026-12-14T10:00:00.000Z",
+    minSwampVersion: "20261213.121929.0",
+  }).getLatestVersionDetail("@test/ext");
+  assertEquals(kept?.minSwampVersion, "20261213.121929.0");
+  for (
+    const extra of [
+      {},
+      { minSwampVersion: null },
+      { minSwampVersion: "" },
+      { minSwampVersion: "  " },
+      { minSwampVersion: "latest" },
+      { minSwampVersion: "20261213.121929.0\u001b[31m" },
+      { minSwampVersion: 20261213 },
+    ]
+  ) {
+    const detail = await latestDetailClient({
+      version: "2026.12.14.1",
+      publishedAt: "2026-12-14T10:00:00.000Z",
+      ...extra,
+    }).getLatestVersionDetail("@test/ext");
+    assertEquals(
+      "minSwampVersion" in (detail ?? {}),
+      false,
+      JSON.stringify(extra),
+    );
+  }
+});
+
+const PUSH_METADATA = {
+  name: "@test/ext",
+  version: "2026.12.18.1",
+  description: "test",
+  dependencies: [],
+  platforms: [],
+  labels: [],
+};
+
+interface RedirectPair extends AsyncDisposable {
+  registryUrl: string;
+  elsewhere: Array<{ apiKey: string | null; authorization: string | null }>;
+}
+
+/** a registry that answers every request with a redirect to a second server */
+function redirectingRegistry(status = 302): RedirectPair {
+  const elsewhere: RedirectPair["elsewhere"] = [];
+  const target = Deno.serve({ port: 0, onListen: () => {} }, async (req) => {
+    elsewhere.push({
+      apiKey: req.headers.get("x-api-key"),
+      authorization: req.headers.get("authorization"),
+    });
+    await req.body?.cancel();
+    return new Response(null, { status: 404 });
+  });
+  const registry = Deno.serve({ port: 0, onListen: () => {} }, async (req) => {
+    await req.body?.cancel();
+    const url = new URL(req.url);
+    return new Response(null, {
+      status,
+      headers: {
+        location:
+          `http://localhost:${target.addr.port}${url.pathname}${url.search}`,
+      },
+    });
+  });
+  return {
+    registryUrl: `http://localhost:${registry.addr.port}`,
+    elsewhere,
+    async [Symbol.asyncDispose]() {
+      await registry.shutdown();
+      await target.shutdown();
+    },
+  };
+}
+
+Deno.test("ExtensionApiClient: a credentialed call refuses a redirect and the key never reaches its target", async () => {
+  const cases: Array<{
+    label: string;
+    status: number;
+    call: (pair: RedirectPair) => Promise<unknown>;
+  }> = [
+    {
+      label: "getExtension with an api key",
+      status: 302,
+      call: (pair) =>
+        new ExtensionApiClient(pair.registryUrl, {}, { sleep: noSleep })
+          .getExtension("@test/ext", "swamp_key-canary"),
+    },
+    {
+      label: "getExtension with the bearer identity",
+      status: 301,
+      call: (pair) =>
+        new ExtensionApiClient(
+          pair.registryUrl,
+          { bearerToken: "swamp_bearer-canary" },
+          { sleep: noSleep },
+        ).getExtension("@test/ext"),
+    },
+    {
+      label: "initiatePush",
+      status: 307,
+      call: (pair) =>
+        new ExtensionApiClient(pair.registryUrl, {}, { sleep: noSleep })
+          .initiatePush(
+            { ...PUSH_METADATA, archiveSize: 4 },
+            "swamp_key-canary",
+          ),
+    },
+  ];
+  for (const { label, status, call } of cases) {
+    await using pair = redirectingRegistry(status);
+    const err = await assertRejects(() => call(pair), UserError, undefined);
+    assertEquals(err.code, REDIRECT_REFUSED_CODE, label);
+    assertStringIncludes(err.message, `(HTTP ${status})`, label);
+    assertEquals(pair.elsewhere, [], label);
+  }
+});
+
+Deno.test("ExtensionApiClient: an uncredentialed call still follows a redirect", async () => {
+  await using pair = redirectingRegistry();
+  const client = new ExtensionApiClient(pair.registryUrl, {}, {
+    sleep: noSleep,
+  });
+  assertEquals(await client.getExtension("@test/ext"), null);
+  assertEquals(pair.elsewhere, [{ apiKey: null, authorization: null }]);
+});
+
+Deno.test("ExtensionApiClient.getDownloadUrl: a credentialed call still reads its own redirect", async () => {
+  await using pair = redirectingRegistry();
+  const client = new ExtensionApiClient(pair.registryUrl, {}, {
+    sleep: noSleep,
+  });
+  const location = await client.getDownloadUrl(
+    "@test/ext",
+    "2026.12.18.1",
+    "swamp_key-canary",
+  );
+  assertStringIncludes(location ?? "", "/download");
+  assertEquals(pair.elsewhere, []);
+});
+
+Deno.test("ExtensionApiClient.initiatePush: sends archiveSize in the push request", async () => {
+  const bodies: Array<Record<string, unknown>> = [];
+  const server = Deno.serve({ port: 0, onListen: () => {} }, async (req) => {
+    bodies.push(await req.json());
+    return Response.json({
+      uploadUrl: "https://storage.test/upload",
+      s3Key: "k",
+      extensionId: "e",
+    });
+  });
+  try {
+    const client = new ExtensionApiClient(
+      `http://localhost:${server.addr.port}`,
+      {},
+      { sleep: noSleep },
+    );
+    await client.initiatePush(
+      { ...PUSH_METADATA, archiveSize: 1234 },
+      "swamp_key-canary",
+    );
+    assertEquals(bodies.length, 1);
+    assertEquals(bodies[0].archiveSize, 1234);
   } finally {
     await server.shutdown();
   }

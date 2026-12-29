@@ -219,6 +219,9 @@ export class FollowerForwarder {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    // a worker also leaves when this node's way to the leader is dead, and what
+    // it sends again must not go out on that connection
+    if (this.#relaying) this.#link.renewClients();
     const upstream = this.#upstream;
     this.#upstream = undefined;
     if (upstream !== undefined && upstream.socket.readyState <= 1) {
@@ -238,6 +241,7 @@ export class FollowerForwarder {
       opened = this.#link.openSocket(
         this.#credential.pathAndQuery,
         this.#credential.headers,
+        () => this.#leaderChanged(),
       );
     } catch (error) {
       logger.info`Opening a socket to the leader failed: ${error}`;
@@ -254,7 +258,18 @@ export class FollowerForwarder {
       for (const entry of this.#pending.values()) entry.sent = true;
     };
     socket.onmessage = (event) => this.#fromLeader(event.data);
-    socket.onerror = () => {};
+    socket.onerror = (event) => {
+      // the client left, and closing its socket here is no failure
+      if (this.#upstream !== upstream) return;
+      const detail = event instanceof ErrorEvent && event.message
+        ? event.message
+        : "no detail";
+      if (upstream.open) {
+        logger.info`The socket to the leader failed: ${detail}`;
+      } else {
+        logger.info`Opening a socket to the leader failed: ${detail}`;
+      }
+    };
     socket.onclose = (event) => this.#leaderClosed(upstream, event);
     return upstream;
   }
@@ -312,6 +327,23 @@ export class FollowerForwarder {
       return;
     }
     sendSerialized(this.#client, data, frameHeader(frame));
+  }
+
+  /** the old leader may be frozen, so its close event may never come */
+  #leaderChanged(): void {
+    const upstream = this.#upstream;
+    if (upstream === undefined) return;
+    // a late event of this socket must not fail requests on a newer one
+    upstream.socket.onopen = null;
+    upstream.socket.onmessage = null;
+    upstream.socket.onerror = null;
+    upstream.socket.onclose = null;
+    try {
+      upstream.socket.close();
+    } catch {
+      // Already closing.
+    }
+    this.#leaderClosed(upstream, new CloseEvent("close", { code: 1006 }));
   }
 
   #leaderClosed(upstream: Upstream, event: CloseEvent): void {

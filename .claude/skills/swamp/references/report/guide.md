@@ -2,9 +2,9 @@
 
 Create and run reports that analyze behavior and workflow executions. Reports
 produce markdown (human-readable) and JSON (machine-readable) output. All
-commands support `--json`. Always run `swamp help report` or
-`swamp help behavior run` to confirm exact flags before executing — the output
-is structured JSON.
+commands support `--json`. Run `swamp help report` (structured JSON, the
+canonical CLI schema) for a flag this guide does not show, or when a command is
+rejected.
 
 ## Quick Reference
 

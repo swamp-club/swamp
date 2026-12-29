@@ -29,12 +29,18 @@ import { sha256Of } from "../../domain/datastore_v3/v3_test_helpers.ts";
 import { SOLO_NAMESPACE } from "../../domain/data/namespace.ts";
 import {
   CachedServeStorage,
+  MISSING_CHUNK_MEMORY_MS,
   SERVE_STORAGE_UNSUPPORTED_CODE,
   ServeChunkStorage,
   ServeStorageUnsupportedError,
   storageNamespaceOf,
 } from "./serve_datastore_storage.ts";
 import { FakeServe, removeTempDir } from "./serve_upstream_test_helpers.ts";
+import { ChunkBatchUnsupportedError } from "./serve_datastore_client.ts";
+import {
+  ServeRateLimitedError,
+  ServeUnreachableError,
+} from "./serve_upstream_errors.ts";
 
 const NO_SYNC = {
   syncFile: () => Promise.resolve(),
@@ -315,7 +321,13 @@ function gatedRemote(
       seen.mostAtOnce = Math.max(seen.mostAtOnce, ++inFlight);
       try {
         await gate.promise;
-        if (fail.has(sha256)) throw new Error("serve unreachable");
+        if (fail.has(sha256)) {
+          throw new ServeUnreachableError(
+            "http://serve.invalid",
+            "never",
+            new Error("request timed out"),
+          );
+        }
         return chunks.get(sha256) ?? null;
       } finally {
         inFlight--;
@@ -330,6 +342,7 @@ async function withGatedCache(
   remote: DatastoreStorage,
   fn: (cache: CachedServeStorage) => Promise<void>,
   offline = false,
+  now?: () => number,
 ) {
   const dir = await Deno.makeTempDir({ prefix: "swamp-serve-storage-" });
   try {
@@ -337,6 +350,7 @@ async function withGatedCache(
       new CachedServeStorage(join(dir, "datastore"), remote, {
         ...NO_SYNC,
         offline: () => offline,
+        ...(now === undefined ? {} : { now }),
       }),
     );
   } finally {
@@ -402,7 +416,7 @@ Deno.test("CachedServeStorage.prefetch: an offline checkout fetches nothing", as
   }, true);
 });
 
-Deno.test("CachedServeStorage.prefetch: stops at the first failure, so a hung serve costs one timeout, not one per chunk", async () => {
+Deno.test("CachedServeStorage.prefetch: stops when serve is unreachable, so a hung serve costs one timeout, not one per chunk", async () => {
   const all = await Promise.all(
     Array.from({ length: 20 }, (_, i) => chunk(`chunk-${i}`)),
   );
@@ -414,6 +428,320 @@ Deno.test("CachedServeStorage.prefetch: stops at the first failure, so a hung se
   await withGatedCache(remote, async (cache) => {
     await cache.prefetch("_default", all.map((c) => c.sha256), live());
     assertEquals(seen.reads, 8, "only the reads already in flight");
+  });
+});
+
+/** a remote answering each chunk from a script of outcomes, one per read */
+function scriptedRemote(
+  chunks: ReadonlyMap<string, Uint8Array>,
+  outcome: (sha256: string, read: number) => Error | undefined,
+) {
+  const reads = new Map<string, number>();
+  let inFlight = 0;
+  const seen = { reads: 0, mostAtOnce: 0 };
+  const remote = {
+    async get(_namespace: string, sha256: string): Promise<Uint8Array | null> {
+      seen.reads++;
+      seen.mostAtOnce = Math.max(seen.mostAtOnce, ++inFlight);
+      const read = (reads.get(sha256) ?? 0) + 1;
+      reads.set(sha256, read);
+      try {
+        await Promise.resolve();
+        const error = outcome(sha256, read);
+        if (error !== undefined) throw error;
+        return chunks.get(sha256) ?? null;
+      } finally {
+        inFlight--;
+      }
+    },
+    has: () => Promise.resolve(new Set<string>()),
+  } as unknown as DatastoreStorage;
+  return { remote, seen };
+}
+
+Deno.test("CachedServeStorage.prefetch: one chunk it cannot fetch never stops the rest (swamp-club#5083)", async () => {
+  const all = await Promise.all(
+    Array.from({ length: 40 }, (_, i) => chunk(`chunk-${i}`)),
+  );
+  const bad = all[0].sha256;
+  const { remote, seen } = scriptedRemote(
+    new Map(all.map((c) => [c.sha256, c.bytes])),
+    (sha256) => sha256 === bad ? new Error("bad chunk") : undefined,
+  );
+  await withGatedCache(remote, async (cache) => {
+    const report = await cache.prefetch(
+      "_default",
+      all.map((c) => c.sha256),
+      live(),
+    );
+    assertEquals(report, { requested: 40, fetched: 39, retries: 0, failed: 1 });
+    const held = await cache.statChunks(
+      "_default",
+      all.map((c) => c.sha256),
+      live(),
+    );
+    assertEquals(held.size, 39);
+    assertEquals(seen.mostAtOnce <= 8, true, "never more than eight at once");
+  });
+});
+
+Deno.test("CachedServeStorage.prefetch: a chunk serve refused with 429 is tried again (swamp-club#5083)", async () => {
+  const all = await Promise.all(
+    Array.from({ length: 12 }, (_, i) => chunk(`chunk-${i}`)),
+  );
+  const { remote } = scriptedRemote(
+    new Map(all.map((c) => [c.sha256, c.bytes])),
+    (_sha256, read) =>
+      read === 1
+        ? new ServeRateLimitedError("rate_limited", "chunk slots full", 0)
+        : undefined,
+  );
+  await withGatedCache(remote, async (cache) => {
+    const report = await cache.prefetch(
+      "_default",
+      all.map((c) => c.sha256),
+      live(),
+    );
+    assertEquals(report, {
+      requested: 12,
+      fetched: 12,
+      retries: 12,
+      failed: 0,
+    });
+  });
+});
+
+Deno.test("CachedServeStorage.prefetch: an unreachable serve stops it at once (swamp-club#5083)", async () => {
+  const all = await Promise.all(
+    Array.from({ length: 30 }, (_, i) => chunk(`chunk-${i}`)),
+  );
+  const { remote, seen } = scriptedRemote(
+    new Map(all.map((c) => [c.sha256, c.bytes])),
+    () =>
+      new ServeUnreachableError(
+        "http://serve.invalid",
+        "never",
+        new Error("connection refused"),
+      ),
+  );
+  await withGatedCache(remote, async (cache) => {
+    await cache.prefetch("_default", all.map((c) => c.sha256), live());
+    assertEquals(seen.reads <= 8, true, "only the reads already in flight");
+  });
+});
+
+/** a remote with a batch read: defers past `perCall`, answers `undecided` as such */
+function batchRemote(
+  chunks: ReadonlyMap<string, Uint8Array>,
+  options: {
+    perCall?: number;
+    undecided?: ReadonlySet<string>;
+    batch?: boolean;
+  } = {},
+) {
+  const seen = { batches: 0, singles: 0 };
+  const remote = {
+    getMany(_namespace: string, hashes: readonly string[]) {
+      if (options.batch === false) return Promise.resolve(undefined);
+      seen.batches++;
+      const cap = options.perCall ?? hashes.length;
+      const out = new Map<string, Uint8Array>();
+      const undecided: string[] = [];
+      const deferred: string[] = [];
+      const missing: string[] = [];
+      for (const hash of hashes) {
+        if (options.undecided?.has(hash)) undecided.push(hash);
+        else if (!chunks.has(hash)) missing.push(hash);
+        else if (out.size >= cap) deferred.push(hash);
+        else out.set(hash, chunks.get(hash)!);
+      }
+      return Promise.resolve({ chunks: out, missing, undecided, deferred });
+    },
+    get(_namespace: string, sha256: string): Promise<Uint8Array | null> {
+      seen.singles++;
+      return Promise.resolve(chunks.get(sha256) ?? null);
+    },
+    has: () => Promise.resolve(new Set<string>()),
+  } as unknown as DatastoreStorage;
+  return { remote, seen };
+}
+
+Deno.test("CachedServeStorage.prefetch: reads many chunks per request when serve has a batch read, and refetches deferred ones (swamp-club#5103)", async () => {
+  const all = await Promise.all(
+    Array.from({ length: 300 }, (_, i) => chunk(`chunk-${i}`)),
+  );
+  const { remote, seen } = batchRemote(
+    new Map(all.map((c) => [c.sha256, c.bytes])),
+    { perCall: 100 },
+  );
+  await withGatedCache(remote, async (cache) => {
+    const report = await cache.prefetch(
+      "_default",
+      all.map((c) => c.sha256),
+      live(),
+    );
+    assertEquals(report.fetched, 300);
+    assertEquals(report.failed, 0);
+    assertEquals(seen.singles, 0, "no chunk was read on its own");
+    assertEquals(seen.batches <= 6, true, `${seen.batches} batch requests`);
+    const held = await cache.statChunks(
+      "_default",
+      all.map((c) => c.sha256),
+      live(),
+    );
+    assertEquals(held.size, 300);
+  });
+});
+
+Deno.test("CachedServeStorage.prefetch: a chunk a batch could not decide is read on its own (swamp-club#5103)", async () => {
+  const all = await Promise.all(
+    Array.from({ length: 20 }, (_, i) => chunk(`chunk-${i}`)),
+  );
+  const undecided = new Set(all.slice(0, 3).map((c) => c.sha256));
+  const { remote, seen } = batchRemote(
+    new Map(all.map((c) => [c.sha256, c.bytes])),
+    { undecided },
+  );
+  await withGatedCache(remote, async (cache) => {
+    const report = await cache.prefetch(
+      "_default",
+      all.map((c) => c.sha256),
+      live(),
+    );
+    assertEquals(report.fetched, 20);
+    assertEquals(seen.singles, 3);
+  });
+});
+
+Deno.test("CachedServeStorage.prefetch: a batch reply that only defers falls back to single reads instead of asking again (swamp-club#5108)", async () => {
+  const all = await Promise.all(
+    Array.from({ length: 20 }, (_, i) => chunk(`chunk-${i}`)),
+  );
+  const { remote, seen } = batchRemote(
+    new Map(all.map((c) => [c.sha256, c.bytes])),
+    { perCall: 0 },
+  );
+  await withGatedCache(remote, async (cache) => {
+    const report = await cache.prefetch(
+      "_default",
+      all.map((c) => c.sha256),
+      AbortSignal.timeout(10_000),
+    );
+    assertEquals(report.fetched, 20);
+    assertEquals(seen.batches, 1, "the deferring batch is not asked again");
+    assertEquals(seen.singles, 20);
+  });
+});
+
+Deno.test("CachedServeStorage.prefetch: a serve without a batch read is read one chunk at a time (swamp-club#5103)", async () => {
+  const all = await Promise.all(
+    Array.from({ length: 12 }, (_, i) => chunk(`chunk-${i}`)),
+  );
+  const { remote, seen } = batchRemote(
+    new Map(all.map((c) => [c.sha256, c.bytes])),
+    { batch: false },
+  );
+  await withGatedCache(remote, async (cache) => {
+    const report = await cache.prefetch(
+      "_default",
+      all.map((c) => c.sha256),
+      live(),
+    );
+    assertEquals(report.fetched, 12);
+    assertEquals(seen.singles, 12);
+  });
+});
+
+Deno.test("ServeChunkStorage.getMany: undefined for another namespace, a serve without the feature, or one that refuses the route (swamp-club#5103)", async () => {
+  const a = "a".repeat(64);
+  const batch = {
+    chunks: new Map(),
+    missing: [a],
+    undecided: [],
+    deferred: [],
+  };
+  const client = (takes: boolean, fail?: Error) => ({
+    namespace: "_default",
+    hasChunks: () => Promise.resolve(new Set<string>()),
+    getChunk: () => Promise.resolve(null),
+    putChunk: () => Promise.resolve(),
+    takesChunkBatch: () => takes,
+    getChunks: () => fail ? Promise.reject(fail) : Promise.resolve(batch),
+  });
+  const of = (c: ReturnType<typeof client>) =>
+    new ServeChunkStorage(
+      c as unknown as ConstructorParameters<typeof ServeChunkStorage>[0],
+    );
+  assertEquals(await of(client(true)).getMany("_default", [a], live()), batch);
+  assertEquals(await of(client(true)).getMany("other", [a], live()), undefined);
+  assertEquals(
+    await of(client(false)).getMany("_default", [a], live()),
+    undefined,
+  );
+  assertEquals(
+    await of(client(true, new ChunkBatchUnsupportedError("http://s")))
+      .getMany("_default", [a], live()),
+    undefined,
+  );
+});
+
+Deno.test("CachedServeStorage.prefetch: an unreachable serve stops batch reads at once; a 429 is retried; a failed batch's chunks are read one at a time (swamp-club#5103)", async () => {
+  const all = await Promise.all(
+    Array.from({ length: 10 }, (_, i) => chunk(`chunk-${i}`)),
+  );
+  const chunks = new Map(all.map((c) => [c.sha256, c.bytes]));
+  const remoteWith = (fail: (call: number) => Error | undefined) => {
+    const seen = { batches: 0, singles: 0 };
+    const remote = {
+      getMany(_namespace: string, hashes: readonly string[]) {
+        seen.batches++;
+        const error = fail(seen.batches);
+        if (error !== undefined) return Promise.reject(error);
+        return Promise.resolve({
+          chunks: new Map(hashes.map((h) => [h, chunks.get(h)!])),
+          missing: [],
+          undecided: [],
+          deferred: [],
+        });
+      },
+      get(_namespace: string, sha256: string) {
+        seen.singles++;
+        return Promise.resolve(chunks.get(sha256) ?? null);
+      },
+      has: () => Promise.resolve(new Set<string>()),
+    } as unknown as DatastoreStorage;
+    return { remote, seen };
+  };
+  const hashes = all.map((c) => c.sha256);
+
+  const unreachable = remoteWith(() =>
+    new ServeUnreachableError("http://s", "never", new Error("down"))
+  );
+  await withGatedCache(unreachable.remote, async (cache) => {
+    const report = await cache.prefetch("_default", hashes, live());
+    assertEquals(report.fetched, 0);
+    assertEquals(unreachable.seen.batches, 1);
+    assertEquals(unreachable.seen.singles, 0, "nothing read singly after");
+  });
+
+  const limited = remoteWith((call) =>
+    call === 1
+      ? new ServeRateLimitedError("rate_limited", "slots full", 0)
+      : undefined
+  );
+  await withGatedCache(limited.remote, async (cache) => {
+    const report = await cache.prefetch("_default", hashes, live());
+    assertEquals(report.fetched, 10);
+    assertEquals(report.retries, 1);
+  });
+
+  const broken = remoteWith((call) =>
+    call === 1 ? new Error("bad batch") : undefined
+  );
+  await withGatedCache(broken.remote, async (cache) => {
+    const report = await cache.prefetch("_default", hashes, live());
+    assertEquals(report.fetched, 10);
+    assertEquals(broken.seen.singles, 10, "the failed batch was read singly");
   });
 });
 
@@ -484,4 +812,53 @@ Deno.test("CachedServeStorage.releaseFetched: a plain put after a fetch survives
     await cache.releaseFetched(live());
     assertEquals(await cached(cache, c.sha256), true);
   });
+});
+
+Deno.test("CachedServeStorage.get: a chunk a batch reported missing is not asked for again until the page releases (swamp-club#5219)", async () => {
+  const present = await chunk("present");
+  const absent = await chunk("absent");
+  const { remote, seen } = batchRemote(
+    new Map([[present.sha256, present.bytes]]),
+  );
+  await withGatedCache(remote, async (cache) => {
+    const report = await cache.prefetch(
+      "_default",
+      [present.sha256, absent.sha256],
+      live(),
+    );
+    assertEquals(report.missing, 1);
+    assertEquals(await cache.get("_default", absent.sha256, live()), null);
+    assertEquals(await cache.get("_default", absent.sha256, live()), null);
+    assertEquals(seen.singles, 0, "no single read of a reported-missing chunk");
+
+    await cache.releaseFetched(live());
+    assertEquals(await cache.get("_default", absent.sha256, live()), null);
+    assertEquals(seen.singles, 1, "the next page asks serve again");
+  });
+});
+
+Deno.test("CachedServeStorage.get: a missing report older than its memory is asked again, and a chunk that has since appeared is read (swamp-club#5219)", async () => {
+  const late = await chunk("late");
+  const held = new Map<string, Uint8Array>();
+  const { remote, seen } = batchRemote(held);
+  let now = 1_000_000;
+  await withGatedCache(
+    remote,
+    async (cache) => {
+      await cache.prefetch("_default", [late.sha256], live());
+      held.set(late.sha256, late.bytes);
+      now += MISSING_CHUNK_MEMORY_MS - 1;
+      assertEquals(await cache.get("_default", late.sha256, live()), null);
+      assertEquals(seen.singles, 0);
+
+      now += 1;
+      assertEquals(
+        await cache.get("_default", late.sha256, live()),
+        late.bytes,
+      );
+      assertEquals(seen.singles, 1);
+    },
+    false,
+    () => now,
+  );
 });

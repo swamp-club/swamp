@@ -49,6 +49,8 @@ function recordingOutput(): AutoResolveOutputPort & { events: string[] } {
     installedWithoutType: record("installedWithoutType"),
     alreadyInstalledTruncated: record("alreadyInstalledTruncated"),
     legacyInstallation: record("legacyInstallation"),
+    recordedLocally: record("recordedLocally"),
+    unrecorded: record("unrecorded"),
     collectiveNotTrusted: record("collectiveNotTrusted"),
     localSourceFailed: record("localSourceFailed"),
     noStableVersion: record("noStableVersion"),
@@ -63,7 +65,9 @@ const unreachableInstaller: ExtensionInstallerPort = {
   hotLoadVaults: () => Promise.resolve(),
   hotLoadDatastores: () => Promise.resolve(),
   hotLoadWebhooks: () => Promise.resolve(),
-  failedLocalSourceMatchesType: () => false,
+  hotLoadAuditSinks: () => Promise.resolve(),
+  hotLoadEventSources: () => Promise.resolve(),
+  findFailedLocalSource: () => null,
   withInstallLock: (fn) => fn(),
   providesType: () => Promise.resolve(false),
 };
@@ -78,7 +82,11 @@ function succeedingInstaller(): ExtensionInstallerPort & {
     inspectInstallation: () => Promise.resolve({ state: "missing" }),
     install: (name) => {
       installs.push(name);
-      return Promise.resolve({ version: "2026.10.20.1" });
+      return Promise.resolve({
+        kind: "installed" as const,
+        version: "2026.10.20.1",
+        localRecords: [],
+      });
     },
     providesType: () => Promise.resolve(installs.length > 0),
   };

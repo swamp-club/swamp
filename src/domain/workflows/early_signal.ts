@@ -32,7 +32,7 @@ import {
   type PendingSignalRecords,
 } from "./pending_signal.ts";
 import { earlySlots, SignalWait } from "./signal_wait.ts";
-import type { PayloadValidation } from "./signal_wait.ts";
+import type { PayloadValidation, SignalChain } from "./signal_wait.ts";
 import type { AcceptedWaitOutcome } from "./signal_wait_records.ts";
 import {
   claimsReadingSlot,
@@ -43,6 +43,17 @@ import {
   type WaitKeyRecords,
 } from "./wait_key_claim.ts";
 import type { Workflow } from "./workflow.ts";
+import {
+  type ScopedWaitKey,
+  scopedWaitKey,
+  scopedWaitKeyPath,
+} from "./wait_scope.ts";
+
+/**
+ * a sender chooses the scope, so without a limit it could store a signal for
+ * each value it makes up; only scopes no wait has claimed count towards it
+ */
+export const MAX_UNCLAIMED_PENDING_SCOPES = 1000;
 
 export interface DeclaredEarlyWait {
   jobName: string;
@@ -148,6 +159,7 @@ export function decideEarlySignal(
 export interface HeldPendingSignal {
   workflowId: string;
   key: string;
+  scope?: string;
   receiptId: string;
   receivedAt: string;
   heldUntil: string;
@@ -169,20 +181,21 @@ export async function listHeldPendingSignals(
     >,
   now: Date,
 ): Promise<HeldPendingSignal[]> {
-  const keys = new Map<string, { workflowId: string; key: string }>();
+  const keys = new Map<string, ScopedWaitKey>();
   for (const at of await store.listPendingAddresses()) {
-    keys.set(JSON.stringify([at.workflowId, at.key]), {
+    keys.set(scopedWaitKeyPath(at), {
       workflowId: at.workflowId,
       key: at.key,
+      scopeHash: at.scopeHash,
     });
   }
   const held: HeldPendingSignal[] = [];
-  for (const { workflowId, key } of keys.values()) {
-    const highest = await store.highestKeyRecord(workflowId, key);
+  for (const at of keys.values()) {
+    const highest = await store.highestKeyRecord(at);
     if (highest.kind === "unreadable") continue;
     const heads: HighestPendingRecord[] = [];
     for (const slot of liveSlotsOf(highest).live) {
-      heads.push(await store.highestPendingRecord({ workflowId, key, slot }));
+      heads.push(await store.highestPendingRecord({ ...at, slot }));
     }
     // The same decision a second signal gets, so a key is listed exactly
     // when it would be refused `already_pending`.
@@ -190,8 +203,9 @@ export async function listHeldPendingSignals(
     if (decision.kind !== "already_pending") continue;
     const pending = decision.record;
     held.push({
-      workflowId,
-      key,
+      workflowId: at.workflowId,
+      key: at.key,
+      ...(pending.scope !== undefined ? { scope: pending.scope } : {}),
       receiptId: pending.receiptId,
       receivedAt: pending.receivedAt,
       heldUntil: heldUntil(pending).toISOString(),
@@ -209,11 +223,15 @@ export async function listHeldPendingSignals(
 export interface EarlySignal {
   workflowId: string;
   key: string;
+  scope?: string;
   payload: Record<string, unknown>;
   submittedBy: string;
   acceptEarly: number;
   idempotencyKey?: string;
   authorizedFor?: string;
+  chain?: SignalChain;
+  /** held for this run until it ends rather than for acceptEarly seconds */
+  forRun?: string;
 }
 
 export type EarlyArrival =
@@ -245,20 +263,38 @@ export type EarlyArrival =
     readonly outcome: AcceptedWaitOutcome;
     readonly record?: PendingSignal;
   }
+  | { readonly kind: "too_many_pending" }
   | { readonly kind: "unreadable" }
   | { readonly kind: "contended" };
+
+async function unclaimedPendingScopes(
+  store:
+    & Pick<WaitKeyRecords, "listKeyScopes">
+    & Pick<PendingSignalRecords, "listPendingScopes">,
+  at: ScopedWaitKey,
+): Promise<number> {
+  const pending = await store.listPendingScopes(at.workflowId, at.key);
+  if (pending.size < MAX_UNCLAIMED_PENDING_SCOPES) return pending.size;
+  const claimed = await store.listKeyScopes(at.workflowId, at.key);
+  return pending.difference(claimed).size;
+}
 
 /**
  * looked for among the claims that read the slot, not only the key's highest
  * record, since the key may have been claimed again; at most two records, so
  * other workflows' key records are never listed
  */
-async function findTakerOf(
+export async function findTakerOf(
   store: Pick<WaitKeyRecords, "findKeyRecord" | "findOutcome">,
   stored: PendingSignal,
 ): Promise<{ claim: WaitKeyClaim; outcome: AcceptedWaitOutcome } | undefined> {
   let copy: { claim: WaitKeyClaim; outcome: AcceptedWaitOutcome } | undefined;
-  for (const record of (await claimsReadingSlot(store, stored)).claims) {
+  for (
+    const record of (await claimsReadingSlot(store, {
+      ...scopedWaitKey(stored),
+      slot: stored.slot,
+    })).claims
+  ) {
     if (
       record.early === undefined ||
       !earlySlots(record.early).includes(stored.slot)
@@ -289,23 +325,23 @@ export async function holdEarlySignal(
   store:
     & Pick<
       WaitKeyRecords,
-      "highestKeyRecord" | "findKeyRecord" | "findOutcome"
+      "highestKeyRecord" | "findKeyRecord" | "findOutcome" | "listKeyScopes"
     >
     & Pick<
       PendingSignalRecords,
-      "highestPendingRecord" | "createPendingRecord"
+      "highestPendingRecord" | "createPendingRecord" | "listPendingScopes"
     >,
   signal: EarlySignal,
   now: Date,
 ): Promise<EarlyArrival> {
-  const { workflowId, key } = signal;
+  const at = scopedWaitKey(signal);
   const receiptId = crypto.randomUUID();
   const receivedAt = now.toISOString();
   let stored: PendingSignal | undefined;
   for (let attempt = 0; attempt < WAIT_KEY_CLAIM_ATTEMPTS; attempt++) {
-    const highest = await store.highestKeyRecord(workflowId, key);
+    const highest = await store.highestKeyRecord(at);
     if (highest.kind === "unreadable") return { kind: "unreadable" };
-    const holder = await findKeyHolder(store, workflowId, key);
+    const holder = await findKeyHolder(store, at);
     if (holder.kind === "unreadable") return { kind: "unreadable" };
     if (holder.kind === "held") {
       return {
@@ -321,7 +357,7 @@ export async function holdEarlySignal(
     if (signal.idempotencyKey !== undefined) {
       const landed = await settledUnderKey(
         store,
-        { workflowId, key },
+        at,
         highest,
         {
           idempotencyKey: signal.idempotencyKey,
@@ -341,16 +377,23 @@ export async function holdEarlySignal(
     const heads: HighestPendingRecord[] = [];
     for (const each of live) {
       heads.push(
-        await store.highestPendingRecord({ workflowId, key, slot: each }),
+        await store.highestPendingRecord({ ...at, slot: each }),
       );
     }
     const decision = decideEarlySignal(heads, now);
     if (decision.kind !== "store") return decision;
+    // refused whatever this scope's own history, so the answer does not tell a
+    // sender whether a run ever waited for it
+    if (
+      at.scopeHash !== undefined && !stored &&
+      await unclaimedPendingScopes(store, at) >= MAX_UNCLAIMED_PENDING_SCOPES
+    ) return { kind: "too_many_pending" };
 
     const record: PendingSignal = {
       kind: "pending",
-      workflowId,
-      key,
+      workflowId: signal.workflowId,
+      key: signal.key,
+      ...(signal.scope !== undefined ? { scope: signal.scope } : {}),
       slot,
       number: decision.number,
       receiptId,
@@ -364,6 +407,8 @@ export async function holdEarlySignal(
       ...(signal.authorizedFor !== undefined
         ? { authorizedFor: signal.authorizedFor }
         : {}),
+      ...(signal.chain !== undefined ? { chain: { ...signal.chain } } : {}),
+      ...(signal.forRun !== undefined ? { forRun: signal.forRun } : {}),
     };
     const created = await store.createPendingRecord(record);
     if (created.kind !== "found") return { kind: "unreadable" };
@@ -383,7 +428,7 @@ export async function holdEarlySignal(
 
     // The second read. A step that claimed the key before this record
     // existed has not seen it; this read sees that claim.
-    const again = await store.highestKeyRecord(workflowId, key);
+    const again = await store.highestKeyRecord(at);
     if (again.kind === "unreadable") return { kind: "pending", record: stored };
     const generation = again.kind === "found" ? again.record.generation : 0;
     if (
@@ -394,7 +439,7 @@ export async function holdEarlySignal(
 
     // the holder is read before the taker: looking for the taker first would
     // let a step take the signal between the two reads and be missed by both
-    const holding = await findKeyHolder(store, workflowId, key);
+    const holding = await findKeyHolder(store, at);
     if (holding.kind === "unreadable") return { kind: "unreadable" };
     // A claim that reads the slot may have taken this signal, with the key
     // held or settled again since: a signal a wait took is never delivered
@@ -431,18 +476,17 @@ export async function findSignalByIdempotencyKey(
   store:
     & Pick<WaitKeyRecords, "highestKeyRecord" | "findKeyRecord" | "findOutcome">
     & Pick<PendingSignalRecords, "highestPendingRecord">,
-  at: { workflowId: string; key: string },
+  at: ScopedWaitKey,
   sent: { idempotencyKey: string; submittedBy: string },
   now: Date,
 ): Promise<EarlierSignal | undefined> {
   const { idempotencyKey, submittedBy } = sent;
-  const { workflowId, key } = at;
-  const highest = await store.highestKeyRecord(workflowId, key);
+  const highest = await store.highestKeyRecord(at);
   // Whoever acts on the key next reports a record that cannot be read.
   if (highest.kind === "unreadable") return undefined;
 
   for (const slot of liveSlotsOf(highest).live) {
-    const head = await store.highestPendingRecord({ workflowId, key, slot });
+    const head = await store.highestPendingRecord({ ...at, slot });
     if (
       head.kind === "found" && head.record.kind === "pending" &&
       head.record.idempotencyKey === idempotencyKey &&
@@ -457,11 +501,10 @@ export async function findSignalByIdempotencyKey(
 
 async function settledUnderKey(
   store: Pick<WaitKeyRecords, "findKeyRecord" | "findOutcome">,
-  at: { workflowId: string; key: string },
+  at: ScopedWaitKey,
   highest: Exclude<HighestKeyRecord, { kind: "unreadable" }>,
   sent: { idempotencyKey: string; submittedBy: string },
 ): Promise<{ claim: WaitKeyClaim; outcome: AcceptedWaitOutcome } | undefined> {
-  const { workflowId, key } = at;
   const { idempotencyKey, submittedBy } = sent;
   if (highest.kind === "none") return undefined;
   const generation = highest.record.generation;
@@ -469,7 +512,7 @@ async function settledUnderKey(
     if (each < 1) break;
     const stored = each === generation
       ? highest
-      : await store.findKeyRecord({ workflowId, key, generation: each });
+      : await store.findKeyRecord({ ...at, generation: each });
     if (stored.kind !== "found" || stored.record.kind !== "claim") continue;
     const claim = stored.record;
     const outcome = await store.findOutcome(claim.waitId);
@@ -477,7 +520,7 @@ async function settledUnderKey(
       outcome.kind === "found" && outcome.record.kind === "accepted" &&
       // An outcome that names another run is not that wait's outcome.
       outcome.record.runId === claim.runId &&
-      outcome.record.workflowId === workflowId &&
+      outcome.record.workflowId === at.workflowId &&
       outcome.record.receipt.idempotencyKey === idempotencyKey &&
       outcome.record.receipt.submittedBy === submittedBy
     ) return { claim, outcome: outcome.record };

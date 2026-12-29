@@ -24,6 +24,7 @@ import {
   RENAMED_DATASTORE_TYPES,
   resolveConfigTierPath,
   resolveDatastoreConfig,
+  resolveRepoId,
   resolveSetupConfigExpressions,
 } from "./resolve_datastore.ts";
 import {
@@ -841,6 +842,39 @@ Deno.test("resolveDatastoreConfig: resolves env expression in repoId", async () 
   });
 });
 
+Deno.test("resolveRepoId: resolves an expression, keeps a literal as written and leaves none as none", async () => {
+  await withMockedEnv({
+    SWAMP_TEST_REPO_ID: "b24851d1-696e-4f07-8daf-1649cab9cd45",
+    SWAMP_TEST_REPO_ID_BAD: "not-a-uuid",
+    SWAMP_TEST_REPO_ID_NONE: undefined,
+  }, async () => {
+    const of = (repoId: string | undefined) => resolveRepoId(repoId, "/tmp/t");
+    assertEquals(
+      await of("${{ env.SWAMP_TEST_REPO_ID }}"),
+      "b24851d1-696e-4f07-8daf-1649cab9cd45",
+    );
+    assertEquals(await of("edge"), "edge");
+    assertEquals(await of(undefined), undefined);
+    await assertRejects(
+      () => of("${{ env.SWAMP_TEST_REPO_ID_NONE }}"),
+      UserError,
+    );
+    for (
+      const expression of [
+        "${{ env.SWAMP_TEST_REPO_ID_BAD }}",
+        "x-${{ env.SWAMP_TEST_REPO_ID_BAD }}",
+      ]
+    ) {
+      const error = await assertRejects(
+        () => of(expression),
+        UserError,
+        "repoId must be a valid UUID",
+      );
+      assertEquals(error.message.includes("not-a-uuid"), false);
+    }
+  });
+});
+
 Deno.test("resolveDatastoreConfig: repoId UUID validation rejects non-UUID", async () => {
   ensureTestType("@test/ds-repoid-invalid");
   await withMockedEnv({
@@ -929,6 +963,8 @@ const silentOutput: AutoResolveOutputPort = {
   alreadyInstalledButFailed: () => {},
   alreadyInstalledTruncated: () => {},
   legacyInstallation: () => {},
+  recordedLocally: () => {},
+  unrecorded: () => {},
   collectiveNotTrusted: () => {},
   localSourceFailed: () => {},
   noStableVersion: () => {},
@@ -954,12 +990,14 @@ async function withRecordingAutoResolver(
       },
       extensionInstaller: {
         inspectInstallation: () => Promise.resolve({ state: "missing" }),
-        install: () => Promise.resolve(null),
+        install: () => Promise.resolve({ kind: "none" as const }),
         hotLoadModels: () => Promise.resolve(0),
         hotLoadVaults: () => Promise.resolve(),
         hotLoadDatastores: () => Promise.resolve(),
         hotLoadWebhooks: () => Promise.resolve(),
-        failedLocalSourceMatchesType: () => false,
+        hotLoadAuditSinks: () => Promise.resolve(),
+        hotLoadEventSources: () => Promise.resolve(),
+        findFailedLocalSource: () => null,
         withInstallLock: (fn) => fn(),
         providesType: () => Promise.resolve(false),
       },

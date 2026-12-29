@@ -45,6 +45,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkflowValidateResponse } from "../../serve/protocol.ts";
+import { WorkflowValidateReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -78,6 +79,7 @@ export const workflowValidateCommand = withRemoteOptions(
         type: "workflow.validate",
         payload: { workflowIdOrName },
       },
+      WorkflowValidateReplySchema,
     );
     const renderer = createWorkflowValidateRenderer(cliCtx.outputMode);
     renderer.handlers().completed({

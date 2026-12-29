@@ -25,6 +25,13 @@ import type { WhoamiResponse } from "../../infrastructure/http/swamp_club_client
 import { createLibSwampContext } from "../context.ts";
 import { noStoredLoginKey, notAuthenticated } from "../errors.ts";
 import { collect } from "../testing.ts";
+import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
+import {
+  generateTestPostQuantumKey,
+  generateTestSigningKey,
+  mintTestProof,
+  trustedKeysFor,
+} from "../../domain/auth/proof_test_helpers.ts";
 import {
   type AuthDeps,
   type AuthWhoamiEvent,
@@ -721,4 +728,75 @@ Deno.test("rollUpPlanName: no matching collective falls back to the plan id", ()
     ),
     "team",
   );
+});
+
+async function whoamiWithProof(
+  pq: "signed" | "none",
+  trusted: boolean,
+): Promise<WhoamiIdentity> {
+  const ed = await generateTestSigningKey();
+  const ml = await generateTestPostQuantumKey();
+  const minted = await mintTestProof(ed, testCredentials.apiKey, {
+    iat: 1_800_000_000,
+    exp: 1_800_086_400,
+    ...(pq === "signed" ? { pq: ml } : {}),
+  });
+  const configDir = await Deno.makeTempDir();
+  try {
+    const deps: AuthDeps = {
+      ...makeDeps({
+        credentials: testCredentials,
+        whoamiResponse: {
+          ...testWhoamiResponse,
+          verificationProof: minted.proof,
+          verificationSignature: minted.signature,
+          publicKeys: minted.publicKeys,
+        },
+      }),
+      ...(trusted ? { trustedKeys: trustedKeysFor(ed, ml) } : {}),
+    };
+    const events = await withMockedEnv(
+      { SWAMP_CONFIG_DIR: configDir },
+      () => collect<AuthWhoamiEvent>(whoami(createLibSwampContext(), deps)),
+    );
+    const completed = events[events.length - 1];
+    if (completed.kind !== "completed") {
+      throw new Error(`whoami ended with ${completed.kind}`);
+    }
+    return completed.identity;
+  } finally {
+    await Deno.remove(configDir, { recursive: true }).catch(() => {});
+  }
+}
+
+Deno.test("whoami: reports the proof's post-quantum signature against the trusted keys", async () => {
+  assertEquals(
+    (await whoamiWithProof("signed", true)).postQuantumSignature,
+    "verified",
+  );
+  assertEquals(
+    (await whoamiWithProof("none", true)).postQuantumSignature,
+    "absent",
+  );
+});
+
+Deno.test("whoami: reports no post-quantum status without trusted keys or a proof", async () => {
+  assertEquals(
+    "postQuantumSignature" in await whoamiWithProof("signed", false),
+    false,
+  );
+  const events = await collect<AuthWhoamiEvent>(
+    whoami(
+      createLibSwampContext(),
+      makeDeps({
+        credentials: testCredentials,
+        whoamiResponse: testWhoamiResponse,
+      }),
+    ),
+  );
+  const completed = events[events.length - 1];
+  assertEquals(completed.kind, "completed");
+  if (completed.kind === "completed") {
+    assertEquals("postQuantumSignature" in completed.identity, false);
+  }
 });

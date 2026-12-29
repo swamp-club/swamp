@@ -64,6 +64,26 @@ Deno.test("buildAuditEvent: sanitizes absolute paths in action", () => {
   assertEquals(event.action, "[redacted]");
 });
 
+Deno.test("buildAuditEvent: sanitizes a path on a mounted volume in detail", () => {
+  const event = buildAuditEvent({
+    instanceId: "inst-1",
+    category: "data",
+    stage: "response",
+    outcome: "failure",
+    action: "data.get",
+    resourceKind: "data",
+    resourceName: "output",
+    principalKind: "user",
+    principalId: "test-user",
+    initiatedBy: "user:test-user",
+    sourceIp: "127.0.0.1",
+    requestId: "req-2",
+    detail: "cannot read /Volumes/Work/repo/x.yaml",
+  });
+
+  assertEquals(event.detail, "[redacted]");
+});
+
 Deno.test("buildAuditEvent: sanitizes paths in resourceName", () => {
   const event = buildAuditEvent({
     instanceId: "inst-1",

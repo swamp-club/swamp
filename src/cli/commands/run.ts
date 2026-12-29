@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { RunDoctorReplySchema } from "../../serve/reply_schemas.ts";
+import { RunHistoryReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
@@ -66,6 +68,7 @@ import {
 import { groupCommandAction } from "../group_action.ts";
 import { runGcCommand } from "./run_gc.ts";
 import {
+  MalformedServerReplyError,
   requestServerResponse,
   resolveServerTokenFromOptions,
   resolveServeUrl,
@@ -126,6 +129,12 @@ export async function serveRunHistoryOf(
     if (error instanceof ServerResponseError) {
       return { kind: "absent", reason: `serve refused (${error.code})` };
     }
+    if (error instanceof MalformedServerReplyError) {
+      return {
+        kind: "absent",
+        reason: "serve sent a reply this client cannot read",
+      };
+    }
     return { kind: "absent", reason: "serve is unreachable" };
   }
 }
@@ -185,6 +194,7 @@ const runHistoryCommand = withRemoteOptions(
               all: !!options.all,
             },
           },
+          RunHistoryReplySchema,
         );
         const runs = responseToActiveRuns(response);
         if (ctx.outputMode === "json") {
@@ -231,6 +241,7 @@ const runHistoryCommand = withRemoteOptions(
               type: "run.history",
               payload: { active: !!options.active, all: !!options.all },
             },
+            RunHistoryReplySchema,
           )
         );
         if (served.kind === "shown") {
@@ -417,6 +428,7 @@ const runDoctorCommand = withRemoteOptions(
             type: "run.doctor",
             payload: { fix: !!options.fix },
           },
+          RunDoctorReplySchema,
         );
         const activeRuns = responseToActiveRuns({
           runs: response.activeRuns ?? [],
@@ -485,30 +497,39 @@ const runDoctorCommand = withRemoteOptions(
         return;
       }
 
-      const { repoDir, repoContext } = await requireInitializedRepoUnlocked({
+      const fix = !!options.fix;
+      const opened = {
         repoDir: resolveRepoDir(options.repoDir),
         outputMode: ctx.outputMode,
-      });
+      };
+      // a diagnosis writes only this checkout's run index cache, so it takes no
+      // writer lease and runs while serve holds it
+      const { repoDir, repoContext } = fix
+        ? await requireInitializedRepoUnlocked(opened)
+        : await requireInitializedRepoReadOnly(opened);
 
       const tracker = RunTrackerStore.fromSwampDir(swampPath(repoDir));
 
       try {
+        const diagnose = () =>
+          diagnoseLocalRuns(
+            tracker,
+            repoContext.workflowRunRepo,
+            repoContext.workflowRepo,
+            repoContext.outputRepo,
+            localOwnerLiveness(),
+            fix,
+          );
         // in a root unit of work with no push, so the fix's saves stage into it
         // instead of reaching the hook through signalChange's fallback. Nothing
         // pushes.
-        const result = await runCommandInRootUnit(
-          repoContext,
-          { push: undefined },
-          () =>
-            diagnoseLocalRuns(
-              tracker,
-              repoContext.workflowRunRepo,
-              repoContext.workflowRepo,
-              repoContext.outputRepo,
-              localOwnerLiveness(),
-              !!options.fix,
-            ),
-        );
+        const result = fix
+          ? await runCommandInRootUnit(
+            repoContext,
+            { push: undefined },
+            diagnose,
+          )
+          : await diagnose();
 
         if (ctx.outputMode === "json") {
           writeDoctorRunsJson(
@@ -530,7 +551,7 @@ const runDoctorCommand = withRemoteOptions(
             result.active,
             result.stale,
             result.reaped,
-            !!options.fix,
+            fix,
             result.orphanedWorkflowRuns,
             result.orphanedReaped,
             result.orphanedMethodRuns,

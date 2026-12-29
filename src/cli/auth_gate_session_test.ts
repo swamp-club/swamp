@@ -31,6 +31,8 @@ import { AuthVerificationRepository } from "../infrastructure/persistence/auth_v
 import {
   generateTestSigningKey,
   mintTestProof,
+  type TestSigningKey,
+  trustedKeysFor,
 } from "../domain/auth/proof_test_helpers.ts";
 
 const NOW = 1_800_000_000;
@@ -38,18 +40,23 @@ const DAY = 86_400;
 
 async function withSession(
   deferred: boolean,
-  fn: (repo: AuthVerificationRepository) => Promise<void>,
+  fn: (key: TestSigningKey) => Promise<void>,
 ): Promise<void> {
   const dir = await Deno.makeTempDir();
   try {
+    const key = await generateTestSigningKey();
     const repo = new AuthVerificationRepository({
       configDir: dir,
       getSigninToken: () => undefined,
     });
     const deps = {
       verificationRepo: repo,
+      trustedKeys: trustedKeysFor(key),
       now: () => NOW,
-    } as Pick<AuthGateDeps, "verificationRepo" | "now"> as AuthGateDeps;
+    } as Pick<
+      AuthGateDeps,
+      "verificationRepo" | "trustedKeys" | "now"
+    > as AuthGateDeps;
     beginAuthGateSession({
       deps,
       outcome: deferred
@@ -58,7 +65,7 @@ async function withSession(
       gateTime: NOW,
       deferred,
     });
-    await fn(repo);
+    await fn(key);
   } finally {
     endAuthGateSession();
     await Deno.remove(dir, { recursive: true }).catch(
@@ -79,10 +86,7 @@ Deno.test("deferredWorkerAdmission: absent when the worker passed the gate itsel
 });
 
 Deno.test("deferredWorkerAdmission: a valid orchestrator pass publishes the worker's own pass", async () => {
-  await withSession(true, async (repo) => {
-    const key = await generateTestSigningKey();
-    const cached = await mintTestProof(key, "other", { iat: NOW - DAY });
-    await repo.save(cached.proof, cached.signature, cached.publicKeys);
+  await withSession(true, async (key) => {
     const serveProof = await mintTestProof(key, "serve_key", {
       iat: NOW - DAY,
       exp: NOW + 13 * DAY,

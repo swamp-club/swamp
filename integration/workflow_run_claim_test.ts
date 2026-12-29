@@ -701,3 +701,65 @@ Deno.test("run claim: a held claim does not change what the run repository finds
     );
   });
 });
+
+Deno.test("run claim: concurrent identical approvals return one decision and one receipt replay", async () => {
+  await withFixture(async (fixture) => {
+    const workflow = gatedWorkflow();
+    const run = await suspend(fixture, workflow);
+    const events: string[] = [];
+    const held = heldAtSave(fixture.first.repo.workflowRunRepo, events);
+    const { first, second, config } = fixture;
+    const input = {
+      workflowIdOrName: workflow.name,
+      stepName: "gate",
+      runId: run.id,
+      decidedBy: "user:test",
+      suspendedAt: run.getJob("main")!.getStep("gate")!.startedAt!
+        .toISOString(),
+      idempotencyKey: "approval-1",
+    };
+    const [firstResult, secondResult] = await interleave(
+      events,
+      held.letGo,
+      () =>
+        lastEvent(workflowApprove(
+          createLibSwampContext(),
+          createWorkflowApproveDeps(
+            first.repo.workflowRepo,
+            held.runRepo,
+            createWorkflowRunClaims(config),
+          ),
+          input,
+        )),
+      () =>
+        lastEvent(workflowApprove(
+          createLibSwampContext(),
+          createWorkflowApproveDeps(
+            second.repo.workflowRepo,
+            second.repo.workflowRunRepo,
+            arrivingClaims(config, events),
+          ),
+          input,
+        )),
+    );
+    assertSerialized(events);
+    assertEquals(firstResult.kind, "completed");
+    assertEquals(secondResult.status, "fulfilled");
+    if (
+      firstResult.kind === "completed" && secondResult.status === "fulfilled" &&
+      secondResult.value.kind === "completed"
+    ) {
+      assertEquals(secondResult.value.data.replayed, true);
+      assertEquals(
+        secondResult.value.data.decidedAt,
+        firstResult.data.decidedAt,
+      );
+    } else {
+      throw new Error("Expected two completed approvals");
+    }
+    assertEquals(
+      (await stored(fixture, workflow, run)).approvalReceipts.length,
+      1,
+    );
+  });
+});

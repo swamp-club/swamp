@@ -122,3 +122,16 @@ Deno.test("StepSignalWait: a receipt without heldAsPending has no pending note",
   );
   assertEquals(html.includes("pending signal"), false);
 });
+
+Deno.test("StepSignalWait: a waiting scoped step shows its scope beside the key, as text", () => {
+  const html = renderToStaticMarkup(
+    <StepSignalWait
+      status="waiting"
+      wait={{ ...wait, key: "approved", scope: "<b>CHG-1</b>" }}
+    />,
+  );
+  assertStringIncludes(
+    html,
+    '(key <span class="mono">approved</span>, scope <span class="mono">&lt;b&gt;CHG-1&lt;/b&gt;</span>)',
+  );
+});

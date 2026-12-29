@@ -40,15 +40,14 @@ import {
   type DispatchParams,
   DispatchParamsSchema,
   type DispatchResult,
-  plaintextFieldsOf,
-  shipsReferencesOnly,
+  ResumeDispatchParamsSchema,
+  SettleDispatchParamsSchema,
   WorkerMethod,
 } from "../domain/remote/protocol.ts";
 import {
   ChannelClosedError,
   RpcChannel,
   RpcError,
-  type RpcHandlerContext,
 } from "../domain/remote/rpc_channel.ts";
 import {
   createStdioReader,
@@ -56,14 +55,18 @@ import {
 } from "../domain/remote/stdio_transport.ts";
 import { basename, fromFileUrl } from "@std/path";
 import { bridgeCapabilityVerbs } from "./runner_bridge.ts";
+import {
+  type RunningDispatch,
+  RunningDispatches,
+  type WorkerConnection,
+} from "./running_dispatches.ts";
 import type { RunnerBootstrapParams } from "./runner_protocol.ts";
 import {
   RUNNER_ARGUMENTS_VALIDATED,
   RUNNER_CANCEL_GRACE_MS,
+  RUNNER_RECONNECTED,
 } from "./runner_protocol.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
-import type { SecretRedactor } from "../domain/secrets/mod.ts";
-import { dispatchRedactor } from "./remote_method_context.ts";
 
 const logger = getSwampLogger(["worker", "dispatch"]);
 
@@ -91,6 +94,8 @@ export interface DispatchHandlerOptions {
   channel: RpcChannel;
   sessionCredential: () => string;
   dataPlaneUrl: () => string;
+  /** the orchestrator's DataPlaneCapability values; none when absent */
+  dataPlaneCapabilities?: () => readonly string[];
   cacheDirPath: string;
   caCerts?: string[];
   capacity: number;
@@ -101,6 +106,9 @@ export interface DispatchHandlerOptions {
    * dispatch is refused as worker_draining so the orchestrator re-queues it
    */
   admitted?: Promise<void>;
+  /** the worker's own, so its dispatches outlive this connection */
+  dispatches?: RunningDispatches;
+  connection?: WorkerConnection;
 }
 
 export interface DispatchHandlerHandle {
@@ -110,10 +118,19 @@ export interface DispatchHandlerHandle {
 export function registerDispatchHandler(
   options: DispatchHandlerOptions,
 ): DispatchHandlerHandle {
-  let activeRunners = 0;
+  let admitting = 0;
+  let answering = 0;
   const capacity = options.capacity;
+  const dispatches = options.dispatches ?? new RunningDispatches();
+  const connection = options.connection ??
+    { channel: options.channel, resumable: false };
   let draining = false;
-  let onDrainComplete: (() => void) | null = null;
+  let onAnswered: (() => void) | null = null;
+  // a drain waits for each reply to leave before the socket closes under it
+  const answered = () => {
+    answering--;
+    if (answering === 0) onAnswered?.();
+  };
 
   options.channel.register(WorkerMethod.dispatch, async (rawParams, ctx) => {
     if (draining) {
@@ -122,15 +139,17 @@ export function registerDispatchHandler(
         message: "Worker is draining — no new dispatches accepted",
       });
     }
-    if (activeRunners >= capacity) {
+    const slotsInUse = admitting + dispatches.active;
+    if (slotsInUse >= capacity) {
       throw new RpcError({
         code: "worker_busy",
         message:
-          `Worker is at capacity (${activeRunners}/${capacity} slots in use)`,
+          `Worker is at capacity (${slotsInUse}/${capacity} slots in use)`,
       });
     }
-    activeRunners++;
+    answering++;
     try {
+      admitting++;
       try {
         await options.admitted;
       } catch {
@@ -142,6 +161,8 @@ export function registerDispatchHandler(
           message: "Worker was not admitted through the auth gate and is " +
             "stopping — no dispatches accepted",
         });
+      } finally {
+        admitting--;
       }
       // The connection closed while this dispatch waited for admission:
       // nothing could report its result, so the step must not run here. The
@@ -152,50 +173,72 @@ export function registerDispatchHandler(
         );
       }
       const dispatch = DispatchParamsSchema.parse(rawParams);
-      // A version 6 dispatch carries vault references only. One that carries
-      // a plaintext field is refused before its frame reaches a runner.
-      const plaintext = shipsReferencesOnly(dispatch.execution.protocolVersion)
-        ? plaintextFieldsOf(dispatch)
-        : [];
-      if (plaintext.length > 0) {
-        throw new Error(
-          `Refusing a protocol version ${dispatch.execution.protocolVersion} dispatch that carries ${
-            plaintext.join(", ")
-          }: such a dispatch carries vault references only`,
-        );
-      }
-      return await runDetached(() =>
-        observeExecutionWork(
-          "worker.dispatch",
-          {
-            "swamp.dispatch.id": dispatch.dispatchId,
-            "swamp.lease.id": dispatch.leaseId,
-          },
-          async (observation) => {
-            ctx.responseTrace = observation.carrier;
-            const result = await handleDispatch(rawParams, ctx, options);
-            if (result.status === "error") observation.end("error");
-            return result;
-          },
-          traceCarrier(dispatch.execution.traceHeaders),
-          options.lifecycleTrace ? [options.lifecycleTrace] : undefined,
-        )
+      return await dispatches.start(
+        dispatch.dispatchId,
+        connection,
+        ctx,
+        (run) =>
+          runDetached(() =>
+            observeExecutionWork(
+              "worker.dispatch",
+              {
+                "swamp.dispatch.id": dispatch.dispatchId,
+                "swamp.lease.id": dispatch.leaseId,
+              },
+              async (observation) => {
+                ctx.responseTrace = observation.carrier;
+                const result = await handleDispatch(rawParams, run, options);
+                if (result.status === "error") observation.end("error");
+                return result;
+              },
+              traceCarrier(dispatch.execution.traceHeaders),
+              options.lifecycleTrace ? [options.lifecycleTrace] : undefined,
+            )
+          ),
+        // serve never resumes or settles a probe, so nothing would release it
+        { holdable: dispatch.probeMarker === undefined },
       );
     } finally {
-      activeRunners--;
-      if (draining && activeRunners === 0 && onDrainComplete) {
-        onDrainComplete();
-      }
+      answered();
     }
   });
 
+  // both wait for admission, as the enroll reply names what serve still wants
+  options.channel.register(
+    WorkerMethod.resumeDispatch,
+    async (rawParams, ctx) => {
+      const params = ResumeDispatchParamsSchema.parse(rawParams);
+      answering++;
+      try {
+        await options.admitted;
+        return await dispatches.resume(
+          params.dispatchId,
+          params.afterSeq,
+          connection,
+          ctx,
+        );
+      } finally {
+        answered();
+      }
+    },
+  );
+  options.channel.register(WorkerMethod.settleDispatch, async (rawParams) => {
+    const params = SettleDispatchParamsSchema.parse(rawParams);
+    await options.admitted;
+    dispatches.settle(params.dispatchId);
+    return {};
+  });
+
   return {
-    drain: () => {
+    drain: async () => {
       draining = true;
-      if (activeRunners === 0) return Promise.resolve();
-      return new Promise<void>((resolve) => {
-        onDrainComplete = resolve;
-      });
+      while (answering > 0 || dispatches.size > 0) {
+        await dispatches.empty();
+        if (answering === 0) continue;
+        await new Promise<void>((resolve) => {
+          onAnswered = resolve;
+        });
+      }
     },
   };
 }
@@ -209,13 +252,19 @@ export function buildRunnerBootstrapParams(
   dispatchCredential: string | undefined,
   options: Pick<
     DispatchHandlerOptions,
-    "sessionCredential" | "dataPlaneUrl" | "cacheDirPath" | "caCerts"
+    | "sessionCredential"
+    | "dataPlaneUrl"
+    | "dataPlaneCapabilities"
+    | "cacheDirPath"
+    | "caCerts"
   >,
   scratchDirPath?: string,
 ): RunnerBootstrapParams {
+  const dataPlaneCapabilities = [...(options.dataPlaneCapabilities?.() ?? [])];
   return {
     sessionCredential: dispatchCredential ?? options.sessionCredential(),
     dataPlaneUrl: options.dataPlaneUrl(),
+    ...(dataPlaneCapabilities.length > 0 ? { dataPlaneCapabilities } : {}),
     cacheDirPath: options.cacheDirPath,
     ...(scratchDirPath !== undefined ? { scratchDirPath } : {}),
     dispatch: params,
@@ -268,23 +317,9 @@ export function runnerSpawnOptions(
   };
 }
 
-/**
- * the whole stream is scrubbed before it is cut into lines, since a PEM key
- * split first would never match; covers bytes outside the runner's sinks and a
- * runner that died before registering its redactor
- */
-export function scrubRunnerStderr(
-  stderr: string,
-  redactor: SecretRedactor,
-): string[] {
-  const scrubbed = redactor.redact(stderr).trim();
-  if (!scrubbed) return [];
-  return scrubbed.split("\n");
-}
-
 async function handleDispatch(
   rawParams: unknown,
-  ctx: RpcHandlerContext,
+  run: RunningDispatch,
   options: DispatchHandlerOptions,
 ): Promise<DispatchResult> {
   let started: WorkerDispatchEvent | undefined;
@@ -298,7 +333,7 @@ async function handleDispatch(
     }-`,
   });
   try {
-    return await runDispatch(rawParams, ctx, {
+    return await runDispatch(rawParams, run, {
       ...options,
       onDispatch: (event) => {
         if (event.kind === "dispatch_started") started = event;
@@ -328,7 +363,7 @@ async function handleDispatch(
 
 async function runDispatch(
   rawParams: unknown,
-  ctx: RpcHandlerContext,
+  run: RunningDispatch,
   options: DispatchHandlerOptions,
   scratchDir: string,
 ): Promise<DispatchResult> {
@@ -384,19 +419,20 @@ async function runDispatch(
   bridgeCapabilityVerbs({
     childChannel,
     orchestratorChannel: options.channel,
+    reattached: run.resumable ? run.orchestrator : undefined,
     dispatchId: params.dispatchId,
     signal: cancelController.signal,
   });
 
   childChannel.register("runner.event", (eventParams: unknown) => {
     const p = eventParams as { event: Record<string, unknown> };
-    ctx.stream({ kind: "method_event", event: p.event });
+    run.stream({ kind: "method_event", event: p.event });
     return Promise.resolve({});
   });
   // the runner's own report that arguments passed their schema; method events
   // travel inside method_event, so they cannot pass for it
   childChannel.register(RUNNER_ARGUMENTS_VALIDATED, () => {
-    ctx.stream({ kind: ARGUMENTS_VALIDATED_EVENT });
+    run.stream({ kind: ARGUMENTS_VALIDATED_EVENT });
     return Promise.resolve({});
   });
 
@@ -448,7 +484,14 @@ async function runDispatch(
       }
     }, RUNNER_CANCEL_GRACE_MS);
   };
-  ctx.signal.addEventListener("abort", onCancel, { once: true });
+  run.signal.addEventListener("abort", onCancel, { once: true });
+  run.onResumed(() => {
+    childChannel.call(RUNNER_RECONNECTED, {}).catch((error: unknown) => {
+      logger.debug("Could not tell the runner of the reconnect: {error}", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  });
 
   try {
     const status = await child.status;
@@ -457,12 +500,10 @@ async function runDispatch(
 
     const durationMs = performance.now() - start;
 
-    // scrub child stderr of the dispatch's shipped secrets; a version 6
-    // dispatch ships none because its runner masks what it loads
     if (stderrChunks.length > 0) {
-      const stderr = new TextDecoder().decode(concatChunks(stderrChunks));
-      const redactor = dispatchRedactor(params.secretValues);
-      for (const line of scrubRunnerStderr(stderr, redactor)) {
+      const stderr = new TextDecoder().decode(concatChunks(stderrChunks))
+        .trim();
+      for (const line of stderr ? stderr.split("\n") : []) {
         logger.debug("Runner [{dispatchId}]: {line}", {
           dispatchId: params.dispatchId,
           line,
@@ -520,13 +561,13 @@ async function runDispatch(
       durationMs,
     };
   } finally {
-    ctx.signal.removeEventListener("abort", onCancel);
+    run.signal.removeEventListener("abort", onCancel);
     if (killTimer !== undefined) clearTimeout(killTimer);
     childTransport.close();
   }
 }
 
-function deriveRunnerCommand(): { cmd: string; args: string[] } {
+export function deriveRunnerCommand(): { cmd: string; args: string[] } {
   const execPath = Deno.execPath();
   const base = basename(execPath);
   if (base === "deno" || base === "deno.exe") {

@@ -22,6 +22,8 @@ import {
   isJsonLogLineCommand,
   isValueOnlyStdoutCommand,
 } from "./stdout_contract.ts";
+import { ROOT_SERVE, workspaceServe } from "../domain/serve/managed_serve.ts";
+import { serveChildArgs } from "../serve/host/serve_process.ts";
 import { extractCommandInfo } from "./telemetry_integration.ts";
 
 Deno.test("isValueOnlyStdoutCommand: only the listed commands claim stdout", () => {
@@ -83,6 +85,9 @@ Deno.test("isValueOnlyStdoutCommand: holds across the argv forms callers actuall
     ["--log-level=debug", "first-rule"],
     ["vault", "read-secret", "myvault", "mykey"],
     ["--log-level=debug", "vault", "read-secret", "myvault", "mykey"],
+    ["repo", "schema", "get"],
+    ["repo", "schema", "get", "-v"],
+    ["--log-level=debug", "repo", "schema", "get", "--json"],
   ];
 
   for (const args of valueOnly) {
@@ -131,6 +136,8 @@ Deno.test("isJsonLogLineCommand: serve host writes its log into its JSON stream,
       ["serve"],
       ["serve", "--json"],
       ["serve", "reload"],
+      ["serve", "host", "daemon", "status", "--json"],
+      ["serve", "host", "--json", "daemon", "enable"],
       ["model", "list", "--json"],
     ]
   ) {
@@ -140,4 +147,48 @@ Deno.test("isJsonLogLineCommand: serve host writes its log into its JSON stream,
       argv.join(" "),
     );
   }
+});
+
+Deno.test("isJsonLogLineCommand: the arguments a host starts its children with ask for log lines, and no less does", () => {
+  const spec = {
+    repoDir: "/host/repo",
+    address: "https://serve.example/w/edge-dns",
+    trustedHost: "serve.example",
+    env: {},
+  };
+  const oauthClient = { id: "client-123", secretFile: "/run/secrets/oauth" };
+  const hostWorkspaces = { dir: "/host/state", address: spec.address };
+  const rootAddress = "https://serve.example";
+  const children = [
+    { ...spec, id: ROOT_SERVE, hostWorkspaces },
+    { ...spec, id: ROOT_SERVE, hostWorkspaces, oauthClient },
+    {
+      ...spec,
+      id: ROOT_SERVE,
+      hostWorkspaces: { ...hostWorkspaces, console: true as const },
+    },
+    { ...spec, id: workspaceServe("edge-dns") },
+    { ...spec, id: workspaceServe("edge-dns"), rootAddress, oauthClient },
+  ].map(serveChildArgs);
+
+  for (const argv of children) {
+    assertEquals(
+      isJsonLogLineCommand(extractCommandInfo(argv)),
+      true,
+      argv.join(" "),
+    );
+    const without = argv.filter((arg) => arg !== "--json-log-lines");
+    assertEquals(without.length, argv.length - 1);
+    assertEquals(
+      isJsonLogLineCommand(extractCommandInfo(without)),
+      false,
+      without.join(" "),
+    );
+  }
+  assertEquals(
+    isJsonLogLineCommand(
+      extractCommandInfo(["model", "list", "--json", "--json-log-lines"]),
+    ),
+    false,
+  );
 });

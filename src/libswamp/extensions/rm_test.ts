@@ -436,3 +436,50 @@ Deno.test("findDependents: a pinned nested extension does not make a dependent o
     [],
   );
 });
+
+Deno.test("extensionRm: keeps and names this checkout's skill copies that the shared entry lists under another tool", async () => {
+  const { createExtensionRmDeps } = await import("./rm.ts");
+  const { join } = await import("@std/path");
+  const tmpDir = await Deno.makeTempDir({ prefix: "swamp_test_" });
+  try {
+    const lockfilePath = join(tmpDir, "config", "upstream_extensions.json");
+    const manifest = ".swamp/pulled-extensions/@test/skilled/manifest.yaml";
+    await seedFile(tmpDir, manifest);
+    await seedFile(tmpDir, ".kiro/skills/mine/SKILL.md");
+    await seedFile(tmpDir, ".kiro/skills/shared/SKILL.md");
+    await seedLockfileOnDisk(lockfilePath, {
+      "@test/skilled": [
+        manifest,
+        ".claude/skills/mine",
+        ".claude/skills/shared",
+      ],
+      "@test/other": [".claude/skills/shared"],
+    });
+    await Deno.writeTextFile(
+      join(tmpDir, ".swamp.yaml"),
+      `swampVersion: "1"\ninitializedAt: "2026-01-01T00:00:00.000Z"\n` +
+        `tools:\n  - kiro\ndatastore:\n  type: filesystem\n  path: store\n` +
+        `  format: 3\n  managedConfig: true\n`,
+    );
+    const warnings: string[] = [];
+    const ctx = fakeCtx();
+    ctx.logger.warn = ((parts: TemplateStringsArray, ...values: unknown[]) => {
+      warnings.push(String.raw({ raw: parts }, ...values));
+    }) as typeof ctx.logger.warn;
+    const deps = await createExtensionRmDeps(tmpDir, lockfilePath);
+    try {
+      const events = await collect(
+        extensionRm(ctx, deps, { extensionName: "@test/skilled" }),
+      );
+      assertEquals(events.at(-1)?.kind, "completed");
+    } finally {
+      deps.repository.close();
+    }
+    await Deno.stat(join(tmpDir, ".kiro/skills/mine/SKILL.md"));
+    assertEquals(warnings.length, 1);
+    assertEquals(warnings[0].includes(".kiro/skills/mine"), true);
+    assertEquals(warnings[0].includes("shared"), false);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true }).catch(() => {});
+  }
+});

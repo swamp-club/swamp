@@ -34,6 +34,11 @@ included. Unlike `data get --json` it has no `ownerDefinition`,
 `garbageCollection`, `checksum`, `contentPath`, or `contentEncoding`. With
 `--select`, a match whose projection fails prints `null`.
 
+A query matches each item's latest version unless the predicate names `version`
+or `isLatest`. A predicate with `specName == "<spec>"` matches each item's
+newest version of that spec instead, so an item a later run wrote under another
+spec still matches, with `isLatest: false`. A delete ends every spec's history.
+
 ## List Behavior Data
 
 View all data items for a behavior, grouped by tag type. Shortcut for
@@ -73,6 +78,22 @@ swamp data query 'model("my-model") && name == "execution-log"' --json
 `data get` does, so it finds the data after a behavior rename. An unknown
 behavior is an error, as in `data get`. `behavior("my-model")` and
 `behaviorName` are the same as `model("my-model")` and `modelName`.
+
+**A name several types share** (a federation hub keeps a `swamp/serve-member`
+and a `swamp/serve-share` per member, both named after it): `data get`, `list`,
+`versions`, `delete` and `rename` refuse the bare name with an error naming the
+types, and `model("edge-1")` in a query reads whichever the lookup reaches
+first. Choose the type explicitly:
+
+```bash
+swamp data query 'modelType == "swamp/serve-share" && modelName == "edge-1"' --json
+swamp data get edge-1 <data_name> --behavior-type swamp/serve-share
+swamp data delete edge-1 <data_name> --behavior-type swamp/serve-share
+```
+
+Serve's data requests take the same choice as `modelType`. On `data list`,
+`--behavior-type` is the behavior's type; `--type` still filters by data type
+tag.
 
 **Output shape:** `--json` returns
 `{"results": [...], "total": N, "limited":
@@ -285,7 +306,10 @@ with `type`, `modelId`, `dataName`, `reason`). See
 full output shape.
 
 **GC output shape:** Returns `dataEntriesExpired`, `versionsDeleted`,
-`bytesReclaimed`, and `expiredEntries`. See
+`bytesReclaimed`, and `expiredEntries`. When specs with different lifetimes
+write one data name, each spec expires by its own newest version, older or newer
+than the latest: only the expired specs' versions go and the entry carries
+`specNames`; the name stays, with a live spec's newest version as latest. See
 [references/output-shapes.md](references/output-shapes.md#gc-run) for the full
 output shape.
 

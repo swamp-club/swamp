@@ -38,9 +38,11 @@ import {
 } from "./trigger_condition.ts";
 import type { Workflow } from "./workflow.ts";
 import type { StepStart } from "./step_start.ts";
+import { selectFailedStep } from "./failed_step_selection.ts";
 import type { RunTriggeringPrincipal } from "../vaults/run_vault_access.ts";
 import { DataArtifactRefSchema } from "../models/model_output.ts";
 import type { DataArtifactRef } from "../models/model_output.ts";
+import type { WokenChain } from "../models/lifecycle.ts";
 import { AssertSeveritySchema } from "./step_task.ts";
 import {
   type InheritedPlacement,
@@ -66,7 +68,9 @@ import {
   parseStoredWait,
   persistedWait,
   receiptForCaller,
+  type SignalChain,
   type SignalWait,
+  StoredSignalChainSchema,
   type StoredWait,
   WAIT_TIMEOUT_STEP_ERROR,
   WAIT_UNREADABLE_STEP_ERROR,
@@ -96,6 +100,25 @@ export const ApprovalDecisionSchema = z.object({
 
 export type ApprovalDecisionData = z.infer<typeof ApprovalDecisionSchema>;
 
+/** where a signal-started run's item is kept: its trigger key and scope hash */
+export interface SignalItem {
+  readonly key: string;
+  readonly scopeHash?: string;
+}
+
+export const APPROVAL_RECEIPT_LIMIT = 1024;
+
+export const ApprovalReceiptSchema = z.object({
+  key: z.string().min(1).max(128),
+  principal: z.string(),
+  jobName: z.string(),
+  stepName: z.string(),
+  suspendedAt: z.string().datetime(),
+  decision: ApprovalDecisionSchema,
+});
+
+export type ApprovalReceipt = z.infer<typeof ApprovalReceiptSchema>;
+
 export const AssertResultSchema = z.object({
   passed: z.boolean(),
   expr: z.string(),
@@ -115,6 +138,9 @@ export const StepSkipReasonSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("guarded"),
     expression: z.string().optional(),
+    // only a boolean is kept: the record is shared, and a number from data or
+    // a vault is not masked
+    result: z.boolean().optional(),
   }),
   z.object({
     kind: z.literal("dependency"),
@@ -188,6 +214,9 @@ export const StepRunSchema = z.object({
   // kept as read and validated in the domain (see parseStoredWait), as
   // nestedRun is
   wait: z.unknown().optional(),
+  // the latest wake the nested child took, which the parent's later steps carry
+  nestedWake: z.object({ chain: StoredSignalChainSchema }).optional()
+    .catch(undefined),
 });
 
 export type StepRunData = z.infer<typeof StepRunSchema>;
@@ -356,6 +385,7 @@ export const WorkflowRunSchema = z.object({
   startedAt: z.string().datetime().optional(),
   completedAt: z.string().datetime().optional(),
   jobs: z.array(JobRunSchema),
+  approvalReceipts: z.array(ApprovalReceiptSchema).optional(),
   workflowDataArtifacts: z.array(DataArtifactRefSchema).optional(),
   logFile: z.string().optional(),
   pid: z.number().int().positive().optional(),
@@ -385,6 +415,11 @@ export const WorkflowRunSchema = z.object({
   initiatedByUsername: z.string().optional(),
   client: z.string().optional(),
   startKey: RunStartKeyDataSchema.optional(),
+  // the item a signal started this run for, so its end reads that item alone
+  signalItem: z.object({
+    key: z.string().min(1),
+    scopeHash: z.string().regex(/^[0-9a-f]+$/).optional(),
+  }).optional(),
   instanceId: z.string().optional(),
   // pid and instanceId name the live process only while it runs, otherwise the
   // run's owner, which cancel routing and supersede read; kept while a resume
@@ -428,6 +463,9 @@ export const WorkflowRunSchema = z.object({
   }).optional(),
   parentRun: z.unknown().optional(),
   inheritedPlacement: InheritedPlacementSchema.optional(),
+  // a nested run's steps carry the chain its parent step carried until a wake of its own
+  inheritedChain: z.object({ chain: StoredSignalChainSchema }).optional()
+    .catch(undefined),
   // a resume is held to this principal, never to the resumer
   triggeringPrincipal: TriggeringPrincipalSchema.optional(),
   // a resume is held to this list and the workflow's current one, so an edit
@@ -463,6 +501,7 @@ export class StepRun {
     private _approvalTimeout: number | undefined = undefined,
     private _stoppedByAbort: boolean = false,
     private _errorCode: string | undefined = undefined,
+    private _nestedWake: WokenChain | undefined = undefined,
   ) {}
 
   static pending(
@@ -510,6 +549,7 @@ export class StepRun {
       validated.approvalTimeout,
       validated.stoppedByAbort ?? false,
       validated.errorCode,
+      validated.nestedWake && copyWokenChain(validated.nestedWake),
     );
   }
 
@@ -654,6 +694,7 @@ export class StepRun {
     this._nestedRun = undefined;
     this._detachedNestedRun = false;
     this._wait = undefined;
+    this._nestedWake = undefined;
   }
 
   /** a start that could not be committed never ran: the step is pending */
@@ -846,6 +887,14 @@ export class StepRun {
     }
   }
 
+  get nestedWake(): WokenChain | undefined {
+    return this._nestedWake && copyWokenChain(this._nestedWake);
+  }
+
+  recordNestedWake(woken: WokenChain): void {
+    this._nestedWake = copyWokenChain(woken);
+  }
+
   toData(): StepRunData {
     const data: StepRunData = {
       stepName: this.stepName,
@@ -898,6 +947,9 @@ export class StepRun {
     if (this._detachedNestedRun) {
       data.detachedNestedRun = true;
     }
+    if (this._nestedWake !== undefined) {
+      data.nestedWake = copyWokenChain(this._nestedWake);
+    }
     if (this._wait !== undefined) {
       data.wait = persistedWait(this._wait);
     }
@@ -907,6 +959,9 @@ export class StepRun {
 
 export class JobRun implements TriggerEvaluationContext {
   private _forEachMappings = new Map<string, readonly string[]>();
+  // only JobRun reshapes _steps, and each reshape drops or extends this index;
+  // the first record of a name wins, matching steps.find
+  private _stepIndex: Map<string, StepRun> | undefined;
 
   constructor(
     readonly jobName: string,
@@ -1090,6 +1145,7 @@ export class JobRun implements TriggerEvaluationContext {
       );
     }
     this._steps.splice(0, this._steps.length);
+    this._stepIndex = undefined;
     for (const name of gateStepNames) this._steps.push(StepRun.pending(name));
     for (const name of laneStepNames) this._steps.push(StepRun.pending(name));
   }
@@ -1206,7 +1262,7 @@ export class JobRun implements TriggerEvaluationContext {
    * in progress
    */
   getStatus(ref: string): RunStatus | undefined {
-    const direct = this._steps.find((s) => s.stepName === ref)?.status;
+    const direct = this.getStep(ref)?.status;
     if (direct !== undefined) return direct;
 
     const expandedNames = this._forEachMappings.get(ref);
@@ -1214,7 +1270,7 @@ export class JobRun implements TriggerEvaluationContext {
 
     const statuses: RunStatus[] = [];
     for (const name of expandedNames) {
-      const status = this._steps.find((s) => s.stepName === name)?.status;
+      const status = this.getStep(name)?.status;
       if (status === undefined) return undefined;
       statuses.push(status);
     }
@@ -1231,13 +1287,41 @@ export class JobRun implements TriggerEvaluationContext {
   }
 
   getStep(name: string): StepRun | undefined {
-    return this._steps.find((s) => s.stepName === name);
+    return this.stepIndex().get(name);
   }
 
   addExpandedStep(stepName: string): void {
-    if (!this._steps.find((s) => s.stepName === stepName)) {
-      this._steps.push(StepRun.pending(stepName));
+    if (!this.getStep(stepName)) {
+      this.appendStep(StepRun.pending(stepName));
     }
+  }
+
+  /** puts a step's end, read from the run's journal, in the step's place */
+  recordStepEnd(ended: StepRun): void {
+    const at = this._steps.findIndex((step) =>
+      step.stepName === ended.stepName
+    );
+    if (at === -1) this._steps.push(ended);
+    else this._steps[at] = ended;
+    this._stepIndex = undefined;
+  }
+
+  private stepIndex(): Map<string, StepRun> {
+    if (this._stepIndex === undefined) {
+      this._stepIndex = new Map();
+      for (const step of this._steps) {
+        if (!this._stepIndex.has(step.stepName)) {
+          this._stepIndex.set(step.stepName, step);
+        }
+      }
+    }
+    return this._stepIndex;
+  }
+
+  /** callers append only a name getStep missed, so it never displaces one */
+  private appendStep(step: StepRun): void {
+    this._steps.push(step);
+    this._stepIndex?.set(step.stepName, step);
   }
 
   /**
@@ -1266,6 +1350,7 @@ export class JobRun implements TriggerEvaluationContext {
     // insertions into splice: a forEach can expand to more steps than fit in a
     // spread call
     const after = this._steps.splice(templateIndex);
+    this._stepIndex = undefined;
     after.shift();
     for (const step of insertions) this._steps.push(step);
     for (const step of after) this._steps.push(step);
@@ -1284,7 +1369,7 @@ export class JobRun implements TriggerEvaluationContext {
         return false;
       }
       template = StepRun.pending(templateName);
-      this._steps.push(template);
+      this.appendStep(template);
     }
     if (template.status !== "pending") return false;
     template.skip();
@@ -1510,6 +1595,7 @@ export interface RunOwner {
 }
 
 export class WorkflowRun implements TriggerEvaluationContext {
+  private _approvalReceipts: ApprovalReceipt[] = [];
   private _inputsProvenance: ProvenanceMap | undefined;
   private _persistedInputsProvenance: ProvenanceMap | undefined;
   private _replayedEvaluatedCache = false;
@@ -1518,7 +1604,9 @@ export class WorkflowRun implements TriggerEvaluationContext {
   private _continuableSince: Date | undefined;
   private _autoContinuation: AutoContinuationData | undefined;
   private _startKey: RunStartKeyData | undefined;
+  private _signalItem: SignalItem | undefined;
   private _inheritedPlacement: InheritedPlacement | undefined;
+  private _inheritedChain: WokenChain | undefined;
   private _initiatedByUsername: string | undefined;
 
   private constructor(
@@ -1750,6 +1838,7 @@ export class WorkflowRun implements TriggerEvaluationContext {
       validated.recovered ?? false,
       validated.client,
     );
+    run._approvalReceipts = structuredClone(validated.approvalReceipts ?? []);
     run._replayedEvaluatedCache = validated.replayedEvaluatedCache === true;
     if (validated.resumedAt) run._resumedAt = new Date(validated.resumedAt);
     run._recoveredAutomatically = validated.recoveredAutomatically === true &&
@@ -1761,7 +1850,11 @@ export class WorkflowRun implements TriggerEvaluationContext {
       run._autoContinuation = structuredClone(validated.autoContinuation);
     }
     run._startKey = validated.startKey;
+    if (validated.signalItem) run._signalItem = { ...validated.signalItem };
     run._inheritedPlacement = validated.inheritedPlacement;
+    if (validated.inheritedChain) {
+      run._inheritedChain = copyWokenChain(validated.inheritedChain);
+    }
     run._initiatedByUsername = validated.initiatedByUsername;
     run._displayMaskedInputPaths = validated.displayMaskedInputPaths ?? [];
     if (validated.inputsProvenance) {
@@ -1833,6 +1926,14 @@ export class WorkflowRun implements TriggerEvaluationContext {
     this._startKey = key;
   }
 
+  get signalItem(): SignalItem | undefined {
+    return this._signalItem;
+  }
+
+  recordSignalItem(item: SignalItem): void {
+    this._signalItem = { ...item };
+  }
+
   /** a run that failed before it started: a retry of its key starts afresh */
   clearStartKey(): void {
     this._startKey = undefined;
@@ -1868,6 +1969,10 @@ export class WorkflowRun implements TriggerEvaluationContext {
 
   recordInheritedPlacement(placement: InheritedPlacement): void {
     this._inheritedPlacement = structuredClone(placement);
+  }
+
+  recordInheritedChain(woken: WokenChain): void {
+    this._inheritedChain = copyWokenChain(woken);
   }
 
   recordParentRun(ref: ParentRunRef): void {
@@ -1914,6 +2019,12 @@ export class WorkflowRun implements TriggerEvaluationContext {
       runId: child.id,
     });
     return true;
+  }
+
+  awaitsNestedRun(child: WorkflowRun): boolean {
+    return this.findNestedWaits().some(({ link }) =>
+      link.kind === "valid" && sameRunId(link.ref.runId, child.id)
+    );
   }
 
   get jobs(): ReadonlyArray<JobRun> {
@@ -1999,6 +2110,9 @@ export class WorkflowRun implements TriggerEvaluationContext {
     this._completedAt = new Date();
     if (reason) {
       this._tags["cancel_reason"] = reason;
+    } else {
+      // left by an earlier shutdown, it would read as that shutdown's cancel
+      delete this._tags["cancel_reason"];
     }
     this.releaseOwnership();
   }
@@ -2076,6 +2190,22 @@ export class WorkflowRun implements TriggerEvaluationContext {
     this.releaseOwnership();
   }
 
+  /** a step the abort stopped, or one that had not answered it yet */
+  get holdsCutOffStep(): boolean {
+    return this._jobs.some((job) =>
+      job.steps.some((step) =>
+        step.status === "running" ||
+        (step.status === "failed" && step.stoppedByAbort)
+      )
+    );
+  }
+
+  /** a gate or a signal wait of its own; a nested run's wait is the child's */
+  get holdsOwnWait(): boolean {
+    return this.findWaitingApprovalStep() !== undefined ||
+      this.findSignalWaits().length > 0;
+  }
+
   /**
    * a planned restart stops the run between steps: no step is in flight, so
    * none becomes unknown and the continuation re-runs nothing
@@ -2131,6 +2261,7 @@ export class WorkflowRun implements TriggerEvaluationContext {
    */
   interruptOrphaned(reason: string, starts: readonly StepStart[]): void {
     if (this._status === "running") {
+      this.#applyStepEnds(starts);
       for (const { job, stepName } of this.#journalledStarts(starts)) {
         job.addExpandedStep(stepName);
         const step = job.getStep(stepName)!;
@@ -2162,6 +2293,7 @@ export class WorkflowRun implements TriggerEvaluationContext {
    */
   applyStepStarts(starts: readonly StepStart[]): void {
     if (this._status !== "running") return;
+    this.#applyStepEnds(starts);
     const attempt = this._resumedAt?.getTime() ?? Number.NEGATIVE_INFINITY;
     const latest = new Map<string, StepStart>();
     for (const start of starts) {
@@ -2225,6 +2357,40 @@ export class WorkflowRun implements TriggerEvaluationContext {
       }
     }
     return [...new Set(result)];
+  }
+
+  /** the attempt the run is in, as the journalled end of a step names it */
+  get attempt(): number {
+    return (this._resumedAt ?? this._startedAt)?.getTime() ?? 0;
+  }
+
+  /** an earlier attempt's end is ignored: a resume may have reset its step */
+  #applyStepEnds(starts: readonly StepStart[]): void {
+    const latest = new Map<string, StepStart>();
+    for (const start of starts) {
+      if (start.runId !== this.id) continue;
+      const key = JSON.stringify([start.jobName, start.stepName]);
+      const kept = latest.get(key);
+      if (
+        kept === undefined || kept.startedAt < start.startedAt ||
+        (kept.startedAt === start.startedAt && start.end !== undefined)
+      ) {
+        latest.set(key, start);
+      }
+    }
+    for (const { jobName, stepName, startedAt, end } of latest.values()) {
+      if (end === undefined || end.attempt !== this.attempt) continue;
+      const job = this._jobs.find((other) => other.jobName === jobName);
+      if (job === undefined) continue;
+      const step = job.getStep(stepName);
+      const recorded = step?.startedAt?.getTime() ?? Number.NEGATIVE_INFINITY;
+      const behind = step === undefined || step.status === "pending" ||
+        recorded < startedAt ||
+        (step.status === "running" && recorded === startedAt);
+      if (!behind) continue;
+      job.recordStepEnd(StepRun.fromData(end.step));
+      if (job.status === "pending") job.start(new Date(startedAt));
+    }
   }
 
   /** starts whose step the record shows pending, lacks, or holds from an older start */
@@ -2301,7 +2467,9 @@ export class WorkflowRun implements TriggerEvaluationContext {
     }
     this._status = "suspended";
     this._completedAt = undefined;
-    this._recovered = true;
+    // a run still holding a wait is suspended as before it was cut off: its
+    // decision or signal wakes it, under the workflow's autoResume
+    this._recovered = !this.holdsOwnWait;
   }
 
   /**
@@ -2322,6 +2490,10 @@ export class WorkflowRun implements TriggerEvaluationContext {
   /** a cancel asked for before this is overridden by the start or resume */
   get lastStartedAt(): Date | undefined {
     return this._resumedAt ?? this._startedAt;
+  }
+
+  get resumedAt(): Date | undefined {
+    return this._resumedAt;
   }
 
   /** stamped only by serve, and only on a run it drove */
@@ -2629,6 +2801,41 @@ export class WorkflowRun implements TriggerEvaluationContext {
     return result;
   }
 
+  /**
+   * the latest wake this run took, its own or a nested child's, by when the
+   * step that took it settled; never the chain the run inherited
+   */
+  latestWake(): WokenChain | undefined {
+    let latest: { at: number; chain?: SignalChain } | undefined;
+    const consider = (at: number, chain: SignalChain | undefined) => {
+      if (latest === undefined || at >= latest.at) {
+        latest = { at, ...(chain ? { chain: { ...chain } } : {}) };
+      }
+    };
+    for (const job of this._jobs) {
+      for (const step of job.steps) {
+        // a held signal's receivedAt is when it was held, not when it woke
+        const at = step.completedAt?.getTime();
+        if (at === undefined) continue;
+        const nested = step.nestedWake;
+        if (nested) consider(at, nested.chain);
+        const receipt = step.signalWait?.receipt;
+        if (receipt && step.status === "succeeded") consider(at, receipt.chain);
+      }
+    }
+    if (latest === undefined) return undefined;
+    return latest.chain ? { chain: latest.chain } : {};
+  }
+
+  /**
+   * the chain of the latest wake, absent for a person's; with no wake, a
+   * nested run's inherited chain, else undefined
+   */
+  wokenChain(): WokenChain | undefined {
+    return this.latestWake() ??
+      (this._inheritedChain && copyWokenChain(this._inheritedChain));
+  }
+
   findSignalWaits(): SignalWaitRef[] {
     const result: SignalWaitRef[] = [];
     for (const job of this._jobs) {
@@ -2724,6 +2931,35 @@ export class WorkflowRun implements TriggerEvaluationContext {
     }
   }
 
+  get approvalReceipts(): readonly ApprovalReceipt[] {
+    return structuredClone(this._approvalReceipts);
+  }
+
+  findApprovalReceipt(
+    key: string,
+    principal: string,
+    stepName: string,
+    suspendedAt: string,
+    jobName?: string,
+  ): ApprovalReceipt | "ambiguous" | undefined {
+    const receipts = this._approvalReceipts.filter((entry) =>
+      entry.key === key && entry.principal === principal &&
+      entry.stepName === stepName && entry.suspendedAt === suspendedAt &&
+      (jobName === undefined || entry.jobName === jobName)
+    );
+    if (receipts.length > 1) return "ambiguous";
+    return receipts.length === 0 ? undefined : structuredClone(receipts[0]);
+  }
+
+  addApprovalReceipt(receipt: ApprovalReceipt): void {
+    if (this._approvalReceipts.length >= APPROVAL_RECEIPT_LIMIT) {
+      throw new Error(
+        `This run has reached its limit of ${APPROVAL_RECEIPT_LIMIT} decision receipts`,
+      );
+    }
+    this._approvalReceipts.push(ApprovalReceiptSchema.parse(receipt));
+  }
+
   toData(): WorkflowRunData {
     const data: WorkflowRunData = {
       id: this.id,
@@ -2735,6 +2971,9 @@ export class WorkflowRun implements TriggerEvaluationContext {
       jobs: this._jobs.map((j) => j.toData()),
       tags: { ...this._tags },
     };
+    if (this._approvalReceipts.length > 0) {
+      data.approvalReceipts = structuredClone(this._approvalReceipts);
+    }
     if (this._pid !== undefined) {
       data.pid = this._pid;
     }
@@ -2765,6 +3004,7 @@ export class WorkflowRun implements TriggerEvaluationContext {
     }
     if (this._resumedAt) data.resumedAt = this._resumedAt.toISOString();
     if (this._startKey) data.startKey = { ...this._startKey };
+    if (this._signalItem) data.signalItem = { ...this._signalItem };
     if (this._inputsProvenance) {
       data.inputsProvenance = this._inputsProvenance.toData();
     }
@@ -2849,6 +3089,9 @@ export class WorkflowRun implements TriggerEvaluationContext {
     if (this._inheritedPlacement !== undefined) {
       data.inheritedPlacement = structuredClone(this._inheritedPlacement);
     }
+    if (this._inheritedChain !== undefined) {
+      data.inheritedChain = copyWokenChain(this._inheritedChain);
+    }
 
     return data;
   }
@@ -2864,37 +3107,14 @@ export class WorkflowRun implements TriggerEvaluationContext {
       this.findSignalWaits().length === 0;
   }
 
-  /**
-   * a step settled by the run's end without running reports the end, not why it
-   * ended, so it is named only when no other step failed
-   */
   failureInfo(): {
     failedStep: string | undefined;
     failureReason: string | undefined;
   } {
-    let settled: StepRun | undefined;
-    for (const job of this._jobs) {
-      for (const step of job.steps) {
-        // a step detached when the run ended reports the run's end, not why it
-        // ended
-        if (
-          step.status !== "failed" || step.allowedFailure ||
-          step.detachedNestedRun
-        ) {
-          continue;
-        }
-        if (!step.settledByAbort) {
-          return {
-            failedStep: step.stepName,
-            failureReason: step.error,
-          };
-        }
-        settled ??= step;
-      }
-    }
+    const step = selectFailedStep(this._jobs.flatMap((job) => job.steps));
     return {
-      failedStep: settled?.stepName,
-      failureReason: settled?.error,
+      failedStep: step?.stepName,
+      failureReason: step?.error,
     };
   }
 
@@ -2999,4 +3219,8 @@ function ownLeafAt(value: unknown, path: readonly string[]): unknown {
     current = (current as Record<string, unknown>)[key];
   }
   return current;
+}
+
+function copyWokenChain(woken: WokenChain): WokenChain {
+  return woken.chain ? { chain: { ...woken.chain } } : {};
 }

@@ -58,6 +58,11 @@ not conflict.
 - `swamp repo upgrade --tool <X> [--tool <Y>...]` replaces it.
 - Plain `swamp repo upgrade` (no `--tool`) keeps `marker.tools` and re-syncs
   scaffolding for every enrolled tool.
+- `swamp repo init --force` on an existing repo replaces the enrolled list
+  (`claude` without `--tool`) and rewrites the scaffolding. Every other
+  `.swamp.yaml` setting is kept, `datastore` and `repoId` included; only
+  `--server` replaces `serverAddress`, and swamp's `.gitignore` section becomes
+  managed. It is not a way to reset the datastore: `swamp datastore setup` is.
 - `--tool none` clears the list and cannot be combined with other tool values.
 - Duplicate `--tool` values are deduped at the CLI.
 
@@ -92,6 +97,21 @@ appending a tool does not change it.
 The `.swamp.yaml` marker migrates lazily: `RepoMarkerRepository.read()` turns the
 legacy `tool: <single>` shape into `tools: [<single>]` and drops the old field.
 The next marker write saves the new shape.
+
+A `.swamp.yaml` that holds no settings (empty, comments only, an empty mapping, a
+list or a scalar) is refused by `read()` with `EmptyRepoMarkerError`; only a
+missing file reads as null. Read as "no settings", it would put a repo on a
+shared datastore back on its local `.swamp`, where another checkout can take the
+same versions. Only `swamp repo init --force` accepts such a file, and writes a
+new marker over it. A marker that lost some keys but not all is not detected.
+
+`RepoMarkerSchema` (`src/domain/repo/repo_marker_schema.ts`) lists every
+`.swamp.yaml` key and every `datastore` key; a test pins it to `RepoMarkerData`
+and `DatastoreConfigData`. `read()` warns about a key the schema does not list,
+or one in the wrong block, and keeps it, so a rewrite saves it unchanged.
+`datastore.config` belongs to the provider and is not checked. Warnings raised
+before logging starts wait until it does, then print once per process.
+`swamp repo schema get` prints the schema as JSON Schema for editors and CI.
 
 The compiled swamp binary should contain everything needed to initialize a
 repository, including the skill files, so the CLI can write them out.
@@ -170,6 +190,11 @@ options are:
   belongs to (cached from `auth login`/`auth whoami`), on top of
   `trustedCollectives`. Default `false`. Toggled with
   `swamp extension trust auto-trust <on|off>`.
+- `extensionInstallPolicy`: `off` (default, also when absent) or `trusted`.
+  Under `trusted`, every explicit install refuses a package, or any dependency
+  in its tree, from a collective outside the resolved trust list; see Install
+  policy in [extensions](../primitives/extensions.md). Not written by
+  `swamp repo init`.
 - `autoGc`: run garbage collection after method runs. Default `false`. When
   `true`, `collectGarbage` runs for the behavior that just ran, after reports
   finish and the result is shown, using each data item's declared
@@ -226,7 +251,7 @@ handles `.swamp/data/` (versioned data with lifetime/version policies).
   workflow-run retention and one hour (`MIN_ORPHAN_SNAPSHOT_AGE_MS`); the age
   guard exists because the snapshot is written before the run record's first
   save. `swamp workflow delete` removes the snapshots of the runs it deletes,
-  after the runs. Run IDs always come from the `workflow-run-{run-id}.yaml`
+  after the runs, a batch of runs at a time, and the definition last. Run IDs always come from the `workflow-run-{run-id}.yaml`
   filenames, never from a record's body, and must be a single path segment.
   Orphan detection compares against the run records in the same datastore, so
   `workflow-runs` and `workflows-evaluated` must resolve to the same datastore
@@ -255,8 +280,17 @@ handles `.swamp/data/` (versioned data with lifetime/version policies).
   Measured on a filesystem datastore on macOS for swamp-club#3535: 220 old
   runs beside 20,000 kept ones take about 7 seconds; 98,000 runs and 137,000
   outputs take about 150 seconds.
+- **Per-workflow retention**: a workflow's own `garbageCollection` replaces
+  the run retention for its runs (see
+  [Run Retention](../primitives/workflows.md#run-retention)); `--older-than`
+  overrides it too.
+- **One workflow**: `--workflow <name|id>` collects only that workflow's
+  runs, their logs, snapshots and wait records, and leaves outputs,
+  auto-definitions and orphaned snapshots alone. A serve without the
+  `run-gc-workflow` capability would drop the scope, so `--server` refuses
+  to send it there.
 - **Flags**: `--dry-run`, `--force`, `--older-than <duration>` (uses
-  `parseDuration`; units m, h, d, w, mo, y).
+  `parseDuration`; units m, h, d, w, mo, y), `--workflow <name|id>`.
 - **Automatic**: with `garbageCollection.automatic: true` the same
   collectors run on their own; see [Retention](#retention).
 
@@ -276,13 +310,33 @@ garbageCollection:
   audit: 90d              # .swamp/audit logs; default for serve audit stores (with automatic on)
   bookkeeping: 24h        # opt-in: serve worker GC grace, with automatic on (leases, dispatches, workers, enrollment tokens)
   autoDefinitions: 60d    # opt-in only: auto-definitions left with no data and no outputs
+  versionLimits: true     # default: serve applies each data name's declared garbageCollection, automatic or not
 ```
+
+- **Declared version limits** (`versionLimits`, on unless `false`): each data
+  name keeps what its spec declares (`garbageCollection`: a count, or a
+  duration that never removes the latest version), by the same rules as
+  `swamp data gc` (`keep_last_versions.ts`). `swamp serve` applies it hourly
+  even without `automatic`: with `automatic` off its pass runs this kind
+  alone (`RetentionPolicy.enforcedKinds`). The CLI end-of-command pass runs
+  it only with `automatic` on. It is not a duration, so it never makes
+  `hasAnyRetention` true, and doctor's retention scan leaves it to the pass.
+  A pass that applies only declared limits never compacts v3 history before a
+  cutoff (`appliesCutoffs`): that would drop the newest-commits floor, which a
+  declared limit does not imply; the maintenance timer folds the removals.
+  On v3 it leaves a version that another unit of work in the process
+  allocated and has not ended, whose content may still be read for its commit;
+  the name counts as busy, so the pass is incomplete and a later one collects
+  it (swamp-club#5874).
 
 - **Units**: as `--older-than`: `m` is minutes and `mo` months, so
   `data: 6m` keeps six minutes of data, not six months. Leave a key unset
   to keep that kind forever.
 - **Precedence** (`RetentionPolicy`, `src/domain/retention/`): a one-off
-  override (`--older-than`), then the kind's key, then `retention`. A kind
+  override (`--older-than`), then the kind's key, then `retention`. For
+  runs, a workflow's own `garbageCollection` comes before the kind's key; the
+  `workflowRuns` watermark then records each such workflow's cutoff
+  (`workflowCutoffs`) so its reaped-before hint and doctor's check use it. A kind
   with none of these is never reaped automatically; the manual commands keep
   their built-in defaults.
 - **Validation** (`checkRetentionConfig`): as before, `.swamp.yaml` is
@@ -359,12 +413,23 @@ garbageCollection:
   partition's high-water mark, so retention empties a name there too, and
   `swamp data delete` cannot reuse a number either (swamp-club#3532).
 - **Automatic passes** (`runRepoRetention`, `src/libswamp/retention/`): the
-  collectors run in order (runs, snapshots, outputs, data, auto-definitions,
-  audit), in
+  collectors run in order (runs, snapshots, outputs, data, declared version
+  limits, auto-definitions, audit), in
   batches of 100. Data batches share one scan per pass, resuming where the
-  last stopped, so a name retention keeps is read once per pass. Each batch is traced (`swamp.retention.batch`); an outputs batch also exports its listing, scan, orphan-log sweep, commit and gate wait as phases ([serve phase telemetry](../enablers/serve-phase-telemetry.md)).
+  last stopped, so a name retention keeps is read once per pass. Declared
+  version limits page the catalog for names above their limit
+  (`namesOverDeclaredLimit`, in key order), remove at most a batch of versions
+  (a name cut off resumes in the next batch, and serve keeps the scan across
+  its passes so a pass cut short resumes where the last stopped), at most
+  10,000 versions a pass (`DECLARED_LIMIT_PASS_CAP`, so one pass's commits
+  through the leader stay bounded; a large backlog drains over several hourly
+  passes) and examine at most a batch of
+  names; removals take the `data.gc` path, so on v3 they are ordinary
+  commits. Each batch is traced (`swamp.retention.batch`, with
+  `retention.names` for declared limits); an outputs batch also exports its listing, scan, orphan-log sweep, commit and gate wait as phases ([serve phase telemetry](../enablers/serve-phase-telemetry.md)).
   - `swamp serve` runs `RetentionGcService` five minutes after start and then
-    hourly. It reads `.swamp.yaml` each tick, takes the sync gate per batch
+    hourly, for the kinds `enforcedKinds()` names (declared version limits
+    alone when `automatic` is off). It reads `.swamp.yaml` each tick, takes the sync gate per batch
     (never for the whole pass), backs off while every run slot is taken,
     shares a mutex with `run.gc` and `data.gc` (taken before the sync gate,
     in that order everywhere), claims the hour only once it holds the
@@ -394,7 +459,8 @@ garbageCollection:
     after the lock was taken releases it at once.
     Read-only commands, hook mode and `swamp serve` itself never run one. A
     failure is logged at debug and never fails the command.
-- **Without `automatic`**: the keys only set the manual commands' defaults
+- **Without `automatic`**: serve still applies declared version limits unless
+  `versionLimits: false`; the other keys only set the manual commands' defaults
   (`swamp run gc`, `swamp data gc`); audit logs keep their 7 days and serve's
   worker GC its 24-hour grace.
 - **Watermarks**: one record per kind at `_control/retention/watermarks/<kind>`

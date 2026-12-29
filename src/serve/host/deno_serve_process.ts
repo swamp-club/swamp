@@ -17,34 +17,47 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { Utf8DecoderStream } from "../../domain/utf8_stream_decoder.ts";
 import { serveIdKey } from "../../domain/serve/managed_serve.ts";
-import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
-import { type ListenedServe, parseListeningLine } from "../listening_line.ts";
-import { swampInvocation } from "../swamp_invocation.ts";
 import {
+  getSwampLogger,
+  RELAYED_LOG_CATEGORY,
+} from "../../infrastructure/logging/logger.ts";
+import { type GrantLine, parseGrantLine } from "../grant_line.ts";
+import { type ListenedServe, parseListeningLine } from "../listening_line.ts";
+import {
+  MAX_CHILD_LINE_CHARS,
+  parseRepoReportLine,
+} from "../repo_report_line.ts";
+import { swampInvocation } from "../swamp_invocation.ts";
+import { CHILD_HOSTNAME, childHttpClient } from "./child_client.ts";
+import { parseChildLogLine } from "./child_log_line.ts";
+import {
+  type ChildOutputSink,
   type ServeChild,
   serveChildArgs,
+  type ServeChildEvents,
   type ServeChildExit,
   type ServeProcessPort,
 } from "./serve_process.ts";
 
 const childLogger = getSwampLogger(["serve", "host", "child"]);
+const relayLogger = getSwampLogger(RELAYED_LOG_CATEGORY);
 
 export const READY_POLL_INTERVAL_MS = 250;
 const READY_ATTEMPT_TIMEOUT_MS = 2_000;
 const STDERR_TAIL_LINES = 20;
-// a child writing without newlines must not grow the host's memory
-export const MAX_LINE_CHARS = 8_192;
-// the last stderr lines explain an exit, but a grandchild holding the pipe
-// open must not hold the exit back
-const STDERR_SETTLE_MS = 1_000;
+// the last stderr lines explain an exit and the last records are still to be
+// logged, but a grandchild holding a pipe open must not hold the exit back
+const OUTPUT_SETTLE_MS = 1_000;
 
 export function linesOf(
   bytes: ReadableStream<Uint8Array>,
-  maxChars: number = MAX_LINE_CHARS,
+  // a child writing without newlines must not grow the host's memory
+  maxChars: number = MAX_CHILD_LINE_CHARS,
 ): ReadableStreamDefaultReader<string> {
   return bytes
-    .pipeThrough(new TextDecoderStream())
+    .pipeThrough(new Utf8DecoderStream())
     .pipeThrough(boundedLines(maxChars))
     .getReader();
 }
@@ -84,16 +97,51 @@ function withoutCr(line: string): string {
   return line.endsWith("\r") ? line.slice(0, -1) : line;
 }
 
-/** null when the stream ends before a listening line */
+/** null when the stream ends before a listening line; onOther gets every line before it */
 export async function readListening(
   lines: ReadableStreamDefaultReader<string>,
+  onOther: (line: string) => void = () => {},
 ): Promise<ListenedServe | null> {
   while (true) {
     const { value, done } = await lines.read();
     if (done) return null;
     const listened = parseListeningLine(value);
     if (listened !== null) return listened;
+    onOther(value);
   }
+}
+
+/** logs a child's log record at its own level; any other stdout line is dropped */
+export function relayChildLog(
+  serve: string,
+  line: string,
+  output?: ChildOutputSink,
+): void {
+  const record = parseChildLogLine(line);
+  if (record === null) return;
+  relayLogger[record.level]("{serve}: {message}", {
+    serve,
+    message: record.message,
+  });
+  output?.({ source: "record", level: record.level, message: record.message });
+}
+
+/** the host's own log is its operator's alone; the workspace's log has other readers, so the code never goes there */
+export function relayGrant(
+  serve: string,
+  line: GrantLine,
+  events: ServeChildEvents = {},
+): void {
+  if (line.kind === "ended") {
+    events.onGrant?.(null);
+    return;
+  }
+  const { url, userCode } = line.grant;
+  relayLogger.info(
+    "{serve}: First-time OAuth setup — visit {url} and verify code: {userCode}",
+    { serve, url, userCode },
+  );
+  events.onGrant?.(line.grant);
 }
 
 /** true once /ready answers 200; false when the signal aborts first */
@@ -102,10 +150,12 @@ export async function pollReady(
   signal: AbortSignal,
   intervalMs: number = READY_POLL_INTERVAL_MS,
 ): Promise<boolean> {
-  const url = `http://127.0.0.1:${port}/ready`;
+  const url = `http://${CHILD_HOSTNAME}:${port}/ready`;
+  using client = childHttpClient(port);
   while (!signal.aborted) {
     try {
       const response = await fetch(url, {
+        client,
         signal: AbortSignal.any([
           signal,
           AbortSignal.timeout(READY_ATTEMPT_TIMEOUT_MS),
@@ -157,7 +207,7 @@ export function exitCode(
 }
 
 export const DENO_SERVE_PROCESS_PORT: ServeProcessPort = {
-  spawn(spec) {
+  spawn(spec, events) {
     const cmd = swampInvocation(serveChildArgs(spec));
     let process: Deno.ChildProcess;
     try {
@@ -173,11 +223,19 @@ export const DENO_SERVE_PROCESS_PORT: ServeProcessPort = {
     } catch (error) {
       return unstartedChild(error);
     }
-    return childOf(process, serveIdKey(spec.id));
+    return childOf(process, serveIdKey(spec.id), spec.openOutput?.(), events);
   },
 };
 
-function childOf(process: Deno.ChildProcess, serve: string): ServeChild {
+export function childOf(
+  process: Pick<
+    Deno.ChildProcess,
+    "stdin" | "stdout" | "stderr" | "status" | "kill"
+  >,
+  serve: string,
+  output?: ChildOutputSink,
+  events: ServeChildEvents = {},
+): ServeChild {
   const stdin = process.stdin.getWriter();
   let stdinClosed: Promise<void> | undefined;
   const closeStdin = () => stdinClosed ??= stdin.close().catch(() => {});
@@ -193,6 +251,7 @@ function childOf(process: Deno.ChildProcess, serve: string): ServeChild {
         if (value.trim() === "") continue;
         tail.push(value);
         childLogger.info("{serve}: {line}", { serve, line: value });
+        output?.({ source: "stderr", level: "info", message: value });
       }
     } catch {
       // Cancelled by release.
@@ -200,8 +259,15 @@ function childOf(process: Deno.ChildProcess, serve: string): ServeChild {
   })();
 
   const stdoutLines = linesOf(process.stdout);
+  const onStdoutLine = (line: string) => {
+    const facts = parseRepoReportLine(line);
+    const grant = parseGrantLine(line);
+    if (facts !== null) events.onRepoFacts?.(facts);
+    else if (grant !== null) relayGrant(serve, grant, events);
+    else relayChildLog(serve, line, output);
+  };
   const listening = (async () => {
-    const listened = await readListening(stdoutLines);
+    const listened = await readListening(stdoutLines, onStdoutLine);
     if (listened === null) throw new Error("serve exited before listening");
     return listened;
   })();
@@ -209,7 +275,11 @@ function childOf(process: Deno.ChildProcess, serve: string): ServeChild {
   const stdoutDrained = (async () => {
     try {
       await listening.catch(() => {});
-      while (!(await stdoutLines.read()).done) { /* discard */ }
+      while (true) {
+        const { value, done } = await stdoutLines.read();
+        if (done) return;
+        onStdoutLine(value);
+      }
     } catch {
       // Cancelled by release.
     }
@@ -226,7 +296,10 @@ function childOf(process: Deno.ChildProcess, serve: string): ServeChild {
   const exited = (async (): Promise<ServeChildExit> => {
     const result = await status;
     polling.abort();
-    await settlesWithin(stderrDrained, STDERR_SETTLE_MS);
+    await settlesWithin(
+      Promise.all([stderrDrained, stdoutDrained]),
+      OUTPUT_SETTLE_MS,
+    );
     return { code: exitCode(result), stderrTail: tail.lines() };
   })();
 
@@ -289,7 +362,10 @@ function unstartedChild(error: unknown): ServeChild {
   };
 }
 
-function signalQuietly(process: Deno.ChildProcess, signal: Deno.Signal): void {
+function signalQuietly(
+  process: Pick<Deno.ChildProcess, "kill">,
+  signal: Deno.Signal,
+): void {
   try {
     process.kill(signal);
   } catch {

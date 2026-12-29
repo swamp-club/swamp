@@ -22,6 +22,7 @@ import {
   assertInstanceOf,
   assertMatch,
   assertRejects,
+  assertStrictEquals,
 } from "@std/assert";
 import { getRegisteredLockKeys } from "../infrastructure/persistence/datastore_sync_coordinator.ts";
 import { WorkflowExecutionService } from "../domain/workflows/execution_service.ts";
@@ -29,6 +30,7 @@ import {
   createStepLockHook,
   createWorkflowRunDeps,
   executeWorkflowWithLocks,
+  refreshCatalogAfterLockPull,
 } from "./deps.ts";
 import { walk } from "@std/fs";
 import { join } from "@std/path";
@@ -38,6 +40,8 @@ import { isCustomDatastoreConfig } from "../domain/datastore/datastore_config.ts
 import { RepoPath } from "../domain/repo/repo_path.ts";
 import { RepoService } from "../domain/repo/repo_service.ts";
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
+import type { RunTrackerRepository } from "../domain/models/run_tracker_repository.ts";
+import type { DefinitionNameIndex } from "../infrastructure/persistence/definition_id_index.ts";
 import type { DatastoreConfig } from "../domain/datastore/datastore_config.ts";
 import type { DatastoreSyncService } from "../domain/datastore/datastore_sync_service.ts";
 import type { WorkflowTelemetrySink } from "../libswamp/workflows/run.ts";
@@ -62,7 +66,7 @@ function stubRepoContext(): RepositoryContext {
     workflowRunRepo: {},
     catalogStore: {},
     unifiedDataRepo: { namespace: "test" },
-    definitionRepo: {},
+    definitionRepo: { attachedNameIndex: () => undefined },
     autoDefinitionsDir: "/tmp/auto-definitions",
     markDirty: () => {},
     eventBus: {},
@@ -87,6 +91,19 @@ Deno.test("createWorkflowRunDeps: sets telemetrySink when one is supplied", asyn
   );
 
   assertEquals(deps.telemetrySink, sink);
+});
+
+Deno.test("createWorkflowRunDeps: a superseded run's row is closed in serve's run tracker", async () => {
+  const runTracker = {} as RunTrackerRepository;
+  const deps = await createWorkflowRunDeps(
+    "/tmp/repo",
+    stubRepoContext(),
+    datastoreConfig,
+    undefined,
+    runTracker,
+  );
+
+  assertStrictEquals(deps.supersede?.runTracker, runTracker);
 });
 
 Deno.test("createWorkflowRunDeps: leaves telemetrySink undefined by default", async () => {
@@ -118,6 +135,41 @@ Deno.test("createWorkflowRunDeps: createExecutionService produces a WorkflowExec
   assertInstanceOf(service, WorkflowExecutionService);
 });
 
+Deno.test("createWorkflowRunDeps: the execution service reads serve's definition name index", async () => {
+  const nameIndex: DefinitionNameIndex = {
+    findByName: () => Promise.resolve(null),
+  };
+  const context = stubRepoContext();
+  context.definitionRepo = {
+    attachedNameIndex: () => nameIndex,
+  } as unknown as RepositoryContext["definitionRepo"];
+  const handed: DefinitionNameIndex[] = [];
+  const original = WorkflowExecutionService.prototype.useDefinitionNameIndex;
+  WorkflowExecutionService.prototype.useDefinitionNameIndex = function (
+    index,
+  ) {
+    handed.push(index);
+    return original.call(this, index);
+  };
+  try {
+    const deps = await createWorkflowRunDeps(
+      "/tmp/repo",
+      context,
+      datastoreConfig,
+    );
+    deps.createExecutionService(
+      {} as never,
+      {} as never,
+      "/tmp/repo",
+      {} as never,
+    );
+  } finally {
+    WorkflowExecutionService.prototype.useDefinitionNameIndex = original;
+  }
+
+  assertEquals(handed, [nameIndex]);
+});
+
 function stubSyncService(): DatastoreSyncService & { pushCalledCount: number } {
   const svc = {
     pushCalledCount: 0,
@@ -141,7 +193,7 @@ function stubRepoContextWithRepos(): RepositoryContext {
     workflowRunRepo: {},
     catalogStore: { invalidate: () => {} },
     unifiedDataRepo: { namespace: "test" },
-    definitionRepo: {},
+    definitionRepo: { attachedNameIndex: () => undefined },
     autoDefinitionsDir: "/tmp/auto-definitions",
     markDirty: () => {},
     eventBus: {},
@@ -465,5 +517,71 @@ Deno.test("createStepLockHook: asks progressWriter for each step's writer by its
     } else {
       await Deno.remove(repoDir, { recursive: true });
     }
+  }
+});
+
+function recordingCatalogRefresh(answer: boolean | Error) {
+  const calls: string[] = [];
+  return {
+    calls,
+    query: {
+      refreshModels: (
+        models: ReadonlyArray<{ modelType: string; modelId: string }>,
+      ) => {
+        calls.push(
+          `refresh ${
+            models.map((m) => `${m.modelType}/${m.modelId}`).join(",")
+          }`,
+        );
+        return answer instanceof Error
+          ? Promise.reject(answer)
+          : Promise.resolve(answer);
+      },
+    },
+    catalog: { invalidate: () => calls.push("invalidate") },
+  };
+}
+
+Deno.test("refreshCatalogAfterLockPull: a scoped pull refreshes only its behaviors, anything else rebuilds the whole catalog", async () => {
+  const pulled = [{ modelType: "aws-ec2", modelId: "server-1" }];
+  const cases: Array<{
+    label: string;
+    syncedModels: typeof pulled | undefined;
+    answer: boolean | Error;
+    calls: string[];
+  }> = [
+    {
+      label: "scoped, populated",
+      syncedModels: pulled,
+      answer: true,
+      calls: ["refresh aws-ec2/server-1"],
+    },
+    {
+      label: "scoped, not populated",
+      syncedModels: pulled,
+      answer: false,
+      calls: ["refresh aws-ec2/server-1", "invalidate"],
+    },
+    {
+      label: "scoped, refresh failed",
+      syncedModels: pulled,
+      answer: new Error("disk read failed"),
+      calls: ["refresh aws-ec2/server-1", "invalidate"],
+    },
+    {
+      label: "unscoped",
+      syncedModels: undefined,
+      answer: true,
+      calls: ["invalidate"],
+    },
+  ];
+  for (const c of cases) {
+    const fake = recordingCatalogRefresh(c.answer);
+    await refreshCatalogAfterLockPull(
+      { syncedModels: c.syncedModels },
+      fake.query,
+      fake.catalog,
+    );
+    assertEquals(fake.calls, c.calls, c.label);
   }
 });

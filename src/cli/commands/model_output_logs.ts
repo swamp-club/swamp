@@ -44,6 +44,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { ModelOutputLogsResponse } from "../../serve/protocol.ts";
+import { ModelOutputLogsReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -98,6 +99,7 @@ export function createModelOutputLogsCommand(syntax: CommandSyntax) {
             tail: options.tail as number | undefined,
           },
         },
+        ModelOutputLogsReplySchema,
       );
       const renderer = createModelOutputLogsRenderer(cliCtx.outputMode);
       await consumeStream(

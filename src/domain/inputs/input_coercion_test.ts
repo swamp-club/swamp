@@ -19,6 +19,7 @@
 
 import { assertEquals } from "@std/assert";
 import { coerceInputTypes } from "./input_coercion.ts";
+import { InputValidationService } from "./input_validation_service.ts";
 import type { InputsSchema } from "../definitions/definition.ts";
 
 Deno.test("coerceInputTypes: coerces string to number", () => {
@@ -31,7 +32,7 @@ Deno.test("coerceInputTypes: coerces string to number", () => {
   assertEquals(result, { replicas: 3.5 });
 });
 
-Deno.test("coerceInputTypes: coerces string to integer (truncates)", () => {
+Deno.test("coerceInputTypes: coerces string to integer", () => {
   const schema: InputsSchema = {
     properties: {
       count: { type: "integer" },
@@ -39,6 +40,28 @@ Deno.test("coerceInputTypes: coerces string to integer (truncates)", () => {
   };
   const result = coerceInputTypes({ count: "7" }, schema);
   assertEquals(result, { count: 7 });
+});
+
+Deno.test("coerceInputTypes: keeps a fractional integer input fractional", () => {
+  const schema: InputsSchema = {
+    properties: {
+      count: { type: "integer" },
+    },
+  };
+  const result = coerceInputTypes({ count: "1.9" }, schema);
+  assertEquals(result, { count: 1.9 });
+});
+
+Deno.test("coerceInputTypes: a fractional integer input fails validation", () => {
+  const schema: InputsSchema = {
+    properties: {
+      count: { type: "integer" },
+    },
+  };
+  const coerced = coerceInputTypes({ count: "1.9" }, schema);
+  const result = new InputValidationService().validate(coerced, schema);
+  assertEquals(result.valid, false);
+  assertEquals(result.errors[0].message, "count must be an integer");
 });
 
 Deno.test("coerceInputTypes: coerces string to boolean", () => {
@@ -207,4 +230,68 @@ Deno.test("coerceInputTypes: already-parsed array is untouched", () => {
   };
   const result = coerceInputTypes({ keywords: ["a", "b"] }, schema);
   assertEquals(result, { keywords: ["a", "b"] });
+});
+
+Deno.test("coerceInputTypes: exact converts only a string that is its number's own text", () => {
+  const schema: InputsSchema = {
+    properties: { n: { type: "number" }, i: { type: "integer" } },
+  };
+  for (const text of ["3", "-2", "0.5", "1e+21"]) {
+    assertEquals(
+      coerceInputTypes({ n: text }, schema, { exact: true }).n,
+      Number(text),
+      text,
+    );
+  }
+  for (const text of ["3.0", "1e0", " 4", "0x5", "007", "", "abc"]) {
+    assertEquals(
+      coerceInputTypes({ n: text }, schema, { exact: true }).n,
+      text,
+      text,
+    );
+  }
+});
+
+Deno.test("coerceInputTypes: exact never truncates a fractional value for an integer", () => {
+  const schema: InputsSchema = { properties: { i: { type: "integer" } } };
+  assertEquals(coerceInputTypes({ i: "3.9" }, schema, { exact: true }).i, 3.9);
+});
+
+Deno.test("coerceInputTypes: exact leaves NaN and Infinity as strings", () => {
+  const schema: InputsSchema = { properties: { n: { type: "number" } } };
+  for (const text of ["NaN", "Infinity", "-Infinity"]) {
+    assertEquals(
+      coerceInputTypes({ n: text }, schema, { exact: true }).n,
+      text,
+      text,
+    );
+  }
+});
+
+Deno.test("coerceInputTypes: exact checks a number or boolean against a string input as its text", () => {
+  const schema: InputsSchema = {
+    properties: { s: { type: "string" }, n: { type: "number" } },
+  };
+  assertEquals(
+    coerceInputTypes({ s: 3, n: 4 }, schema, { exact: true }),
+    { s: "3", n: 4 },
+  );
+  assertEquals(
+    coerceInputTypes({ s: true }, schema, { exact: true }).s,
+    "true",
+  );
+  assertEquals(coerceInputTypes({ s: 3 }, schema).s, 3);
+});
+
+Deno.test("coerceInputTypes: exact leaves a JSON string for an array or object input unparsed", () => {
+  const schema: InputsSchema = {
+    properties: { list: { type: "array" }, map: { type: "object" } },
+  };
+  assertEquals(
+    coerceInputTypes({ list: '["a"]', map: '{"a":1}' }, schema, {
+      exact: true,
+    }),
+    { list: '["a"]', map: '{"a":1}' },
+  );
+  assertEquals(coerceInputTypes({ list: '["a"]' }, schema).list, ["a"]);
 });

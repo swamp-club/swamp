@@ -72,6 +72,7 @@ const modeNone: ServeAuthConfig = {
   approveRequiresExplicitGrant: false,
   signalRequiresExplicitGrant: false,
   tagRequiresExplicitGrant: false,
+  stepsRequireExplicitGrant: false,
 };
 
 type Cut = "boundary" | "mid-step";
@@ -240,7 +241,10 @@ async function storedRun(serve: Serve, workflow: Workflow, runId: string) {
 
 async function ranSteps(counter: string): Promise<string[]> {
   try {
-    return (await Deno.readTextFile(counter)).split("\n").filter(Boolean);
+    // a Windows shell step's echo writes a BOM and CRLF
+    return (await Deno.readTextFile(counter)).replace(/^\uFEFF/, "").split(
+      /\r?\n/,
+    ).filter(Boolean);
   } catch {
     return [];
   }
@@ -759,7 +763,7 @@ Deno.test({
       assertStringIncludes(warned[0].text, "recover");
       assertStringIncludes(
         warned[0].text,
-        `swamp workflow recover ${workflow.name} --run ${runId}`,
+        `swamp workflow recover ${workflow.name} --run ${runId} --server <url>`,
       );
       assertEquals(claims.claims.length, 1);
       assertEquals(await ranSteps(counter), []);

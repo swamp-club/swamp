@@ -55,7 +55,18 @@ import {
   runMigration,
   type SqliteMigration,
 } from "./sqlite_migration.ts";
-import { useWalJournal } from "./sqlite_wal.ts";
+import { useWalJournal } from "../persistence/sqlite_wal.ts";
+
+/** read as swept for every namespace: set by a swamp that kept one flag */
+const LEFTOVERS_SWEPT = "queued_leftovers_swept";
+const LEFTOVERS_SWEPT_IN = "queued_leftovers_swept:";
+const TOMBSTONED_SWEPT = "tombstoned_versions_swept:";
+const TOMBSTONED_WALK_AFTER = "tombstoned_walk_after:";
+const TOMBSTONED_WALK_LEFT = "tombstoned_walk_left:";
+const TOMBSTONED_WALK_PENDING = "tombstoned_walk_pending:";
+const TOMBSTONED_TRIES = "tombstoned_tries:";
+// below SQLite's default bound-parameter limit with the namespace added
+const PRESENCE_BATCH = 500;
 
 /**
  * migration i takes user_version i to i + 1; append new ones and never edit one
@@ -252,9 +263,68 @@ const MIGRATIONS: readonly SqliteMigration[] = [
     PRIMARY KEY (namespace, partition, record_key)
   ) STRICT, WITHOUT ROWID;
   `,
+  // several processes write one checkout, each recovering only its own scopes;
+  // an older swamp takes every touched scope for its own, so must not open it
+  `SELECT 1;`,
+  // files a base load wrote, so a retry of the load at the same point in the
+  // same boot leaves them be; cleared by a finished load, kept by a reset
+  `
+  CREATE TABLE IF NOT EXISTS load_done (
+    namespace TEXT NOT NULL,
+    record_key TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    mark INTEGER NOT NULL,
+    point INTEGER NOT NULL,
+    boot TEXT NOT NULL,
+    PRIMARY KEY (namespace, record_key)
+  ) STRICT, WITHOUT ROWID;
+  `,
+  // files a lazy base load left unwritten, with the content to write them from;
+  // their keys stay present in materialised_keys. Kept by a reset
+  `
+  CREATE TABLE IF NOT EXISTS owed_files (
+    namespace TEXT NOT NULL,
+    record_key TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    mark INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    access TEXT,
+    PRIMARY KEY (namespace, record_key)
+  ) STRICT, WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS owed_files_owner ON owed_files (namespace, owner, record_key);
+  `,
+  // a full rebuild's progress, so an attempt a time limit kills is resumed by
+  // the next rather than started again; cleared once the load or rebuild ends
+  `
+  CREATE TABLE IF NOT EXISTS load_stage (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    point INTEGER NOT NULL,
+    next TEXT,
+    complete INTEGER NOT NULL,
+    catalog_done INTEGER NOT NULL DEFAULT 0,
+    catalog_last TEXT
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS load_removed (
+    namespace TEXT NOT NULL,
+    record_key TEXT NOT NULL,
+    point INTEGER NOT NULL,
+    boot TEXT NOT NULL,
+    PRIMARY KEY (namespace, record_key)
+  ) STRICT, WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS rebuild_progress (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  ) STRICT, WITHOUT ROWID;
+  `,
 ];
 
 export type { FileOwnership };
+
+export interface QueuedLeftover {
+  readonly partition: string;
+  readonly name: string;
+  readonly version: number;
+}
 
 export type UnsyncedFile =
   & { readonly namespace: string; readonly record_key: string }
@@ -307,10 +377,54 @@ export interface StagedFile extends LoadKey {
   readonly present: boolean;
 }
 
+/** what the read model shows: its present files with their content, its live versions */
+export interface ShownOutputs {
+  readonly files: readonly {
+    readonly namespace: string;
+    readonly key: string;
+    readonly sha256: string;
+  }[];
+  readonly versions: readonly {
+    readonly namespace: string;
+    readonly partition: string;
+    readonly name: string;
+    readonly version: number;
+  }[];
+}
+
+export interface LoadResume {
+  readonly point: number;
+  readonly boot: string;
+}
+
+/** how far an earlier attempt staged the base at point, and applied its catalog */
+export interface LoadStage {
+  readonly point: number;
+  /** the page cursor to read next; undefined once the base is staged whole */
+  readonly next: string | undefined;
+  readonly complete: boolean;
+  readonly catalogDone: number;
+  readonly catalogLast: string | undefined;
+}
+
+/** why a full rebuild began, kept so a killed attempt's reason survives it */
+export interface RebuildReason {
+  readonly reason: string;
+  readonly detail?: string;
+}
+
 export interface LoadName {
   readonly namespace: string;
   readonly partition: string;
   readonly name: string;
+}
+
+export interface OwedFile {
+  readonly namespace: string;
+  readonly recordKey: string;
+  readonly owner: string;
+  readonly mark: number;
+  readonly content: RecordContent;
 }
 
 export const READ_MODEL_STATE_SCHEMA_VERSION = MIGRATIONS.length;
@@ -361,6 +475,22 @@ export interface AppliedCommit {
    */
   readonly decided?: ReadonlySet<string>;
   readonly unreadable?: ReadonlyMap<string, StoredUnreadableRecord>;
+  /** puts left unwritten, owed after the decided keys forget theirs */
+  readonly owed?: readonly OwedFile[];
+}
+
+/**
+ * one partition's projection as an in-order replay of the commit store leaves
+ * it at `keep`, for the keys and names the dropped commits touched
+ */
+export interface PartitionRollback {
+  readonly namespace: string;
+  readonly partition: string;
+  readonly keep: number;
+  readonly records: ReadonlyMap<string, AppliedRecord | null>;
+  readonly versions: ReadonlyMap<string, readonly LiveDataVersion[]>;
+  readonly ownership: ReadonlyMap<string, FileOwnership | undefined>;
+  readonly minCursor: number;
 }
 
 export class ReadModelState {
@@ -375,6 +505,7 @@ export class ReadModelState {
   readonly #selectRecords: StatementSync;
   readonly #selectRecord: StatementSync;
   readonly #selectAnyRecordIn: StatementSync;
+  readonly #selectKeysIn: StatementSync;
   readonly #selectBlobs: StatementSync;
   readonly #selectTopVersions: StatementSync;
   readonly #deleteVersion: StatementSync;
@@ -391,6 +522,14 @@ export class ReadModelState {
   readonly #stageCatalogRow: StatementSync;
   readonly #stageForward: StatementSync;
   readonly #stageFile: StatementSync;
+  readonly #deleteOwed: StatementSync;
+  readonly #upsertOwed: StatementSync;
+  readonly #selectLoadCatalog: StatementSync;
+  readonly #selectLoadForward: StatementSync;
+  readonly #selectLoadContent: StatementSync;
+  readonly #selectLoadFile: StatementSync;
+  readonly #selectLoadWindow: StatementSync;
+  readonly #markLoadDone: StatementSync;
   #closed = false;
   #batchOpen = false;
   /**
@@ -429,6 +568,9 @@ export class ReadModelState {
     );
     this.#selectAnyRecordIn = db.prepare(
       "SELECT 1 FROM live_records WHERE namespace = ? AND partition >= ? AND partition < ? LIMIT 1",
+    );
+    this.#selectKeysIn = db.prepare(
+      "SELECT record_key FROM live_records WHERE namespace = ? AND partition = ? AND record_key >= ? AND record_key < ?",
     );
     this.#selectBlobs = db.prepare(
       "SELECT blob FROM live_records WHERE namespace = ? AND blob IS NOT NULL",
@@ -481,6 +623,40 @@ export class ReadModelState {
     this.#stageFile = db.prepare(
       "INSERT OR REPLACE INTO load_files (namespace, record_key, owner, mark, present) VALUES (?, ?, ?, ?, ?)",
     );
+    this.#deleteOwed = db.prepare(
+      "DELETE FROM owed_files WHERE namespace = ? AND record_key = ?",
+    );
+    this.#upsertOwed = db.prepare(
+      "INSERT OR REPLACE INTO owed_files (namespace, record_key, owner, mark, content, access) VALUES (?, ?, ?, ?, ?, ?)",
+    );
+    this.#selectLoadCatalog = db.prepare(
+      "SELECT metadata FROM load_catalog WHERE namespace = ? AND partition = ? AND name = ? ORDER BY version",
+    );
+    this.#selectLoadForward = db.prepare(
+      "SELECT renamed_to FROM load_forwards WHERE namespace = ? AND partition = ? AND name = ?",
+    );
+    this.#selectLoadContent = db.prepare(
+      "SELECT r.inline, r.blob, r.access FROM load_files AS f JOIN load_records AS r " +
+        "ON r.namespace = f.namespace AND r.partition = f.owner AND r.record_key = f.record_key " +
+        "WHERE f.namespace = ? AND f.record_key = ?",
+    );
+    this.#selectLoadFile = db.prepare(
+      "SELECT owner, mark, present FROM load_files WHERE namespace = ? AND record_key = ?",
+    );
+    this.#selectLoadWindow = db.prepare(
+      "SELECT f.namespace, f.record_key, f.owner, f.mark, f.present, " +
+        "r.record_key AS record_key_seen, r.inline, r.blob, r.access " +
+        "FROM json_each(?) AS k JOIN load_files AS f " +
+        "ON f.namespace = json_extract(k.value, '$[0]') " +
+        "AND f.record_key = json_extract(k.value, '$[1]') " +
+        "LEFT JOIN load_records AS r ON r.namespace = f.namespace " +
+        "AND r.partition = f.owner AND r.record_key = f.record_key",
+    );
+    this.#markLoadDone = db.prepare(
+      "INSERT OR REPLACE INTO load_done (namespace, record_key, owner, mark, point, boot) " +
+        "SELECT namespace, record_key, owner, mark, ?, ? FROM load_files " +
+        "WHERE namespace = ? AND record_key = ?",
+    );
   }
 
   /** `pid` is recorded when this connection clears the complete mark */
@@ -494,7 +670,23 @@ export class ReadModelState {
       db.exec("PRAGMA busy_timeout=5000");
       useWalJournal(db);
       db.exec("PRAGMA synchronous=FULL");
+      // a batch's savepoint journals stay off disk; they only undo a change
+      // the batch drops, so durability is still the WAL's
+      db.exec("PRAGMA temp_store=MEMORY");
       migrate(db);
+      // outside the migrations, so an older swamp still opens the state; it
+      // ignores the table. Not cleared by a reset: the outbox may prune the
+      // landed rows these were read from
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS queued_leftovers (
+          namespace TEXT NOT NULL,
+          partition TEXT NOT NULL,
+          name TEXT NOT NULL,
+          version INTEGER NOT NULL,
+          tries INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (namespace, partition, name, version)
+        ) STRICT, WITHOUT ROWID;
+      `);
       return new ReadModelState(db, options.pid ?? Deno.pid);
     } catch (error) {
       db.close();
@@ -536,28 +728,75 @@ export class ReadModelState {
    * only an interrupted writer's rebuild resumes, since any other was for a
    * view or log the next recovery may no longer have
    */
-  markRebuildStarted(resumable: boolean, since: number): void {
+  markRebuildStarted(
+    resumable: boolean,
+    since: number,
+    why?: RebuildReason,
+  ): void {
     this.#transaction(() => {
       this.#upsertMeta.run("recovery_rebuild", resumable ? 1 : 2);
       this.#upsertMeta.run("recovery_rebuild_since", since);
+      this.#db.exec("DELETE FROM rebuild_progress;");
+      if (why !== undefined) {
+        this.#setRebuildProgress("reason", why.reason);
+        if (why.detail !== undefined) {
+          this.#setRebuildProgress("detail", why.detail);
+        }
+      }
     });
   }
 
   rebuildInProgress():
-    | { readonly resumable: boolean; readonly since: number }
+    | {
+      readonly resumable: boolean;
+      readonly since: number;
+      readonly reason?: RebuildReason;
+    }
     | undefined {
     const flag = this.#meta("recovery_rebuild");
     if (flag === undefined) return undefined;
+    const reason = this.#rebuildProgress("reason");
+    const detail = this.#rebuildProgress("detail");
     return {
       resumable: flag === 1,
       since: this.#meta("recovery_rebuild_since") ?? 0,
+      ...(reason === undefined ? {} : {
+        reason: { reason, ...(detail === undefined ? {} : { detail }) },
+      }),
     };
   }
 
   clearRebuild(): void {
-    this.#db.exec(
-      "DELETE FROM meta WHERE key IN ('recovery_rebuild', 'recovery_rebuild_since');",
-    );
+    this.#transaction(() => {
+      this.#db.exec(
+        "DELETE FROM meta WHERE key IN ('recovery_rebuild', 'recovery_rebuild_since'); DELETE FROM rebuild_progress;",
+      );
+    });
+  }
+
+  /** the last subtree a full rebuild's sweep finished, as its key segments */
+  sweepCheckpoint(): string[] | undefined {
+    const value = this.#rebuildProgress("sweep_after");
+    return value === undefined ? undefined : JSON.parse(value) as string[];
+  }
+
+  setSweepCheckpoint(segments: readonly string[]): void {
+    this.#setRebuildProgress("sweep_after", JSON.stringify(segments));
+  }
+
+  #rebuildProgress(key: string): string | undefined {
+    this.#requireOpen();
+    const row = this.#db.prepare(
+      "SELECT value FROM rebuild_progress WHERE key = ?",
+    ).get(key) as { value: string } | undefined;
+    return row?.value;
+  }
+
+  #setRebuildProgress(key: string, value: string): void {
+    this.#requireOpen();
+    this.#db.prepare(
+      "INSERT INTO rebuild_progress (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+    ).run(key, value);
   }
 
   filterInputs(): string | undefined {
@@ -573,6 +812,10 @@ export class ReadModelState {
    * reset never clears them
    */
   stampFilterInputs(inputs: string): string {
+    // a stamp is never rewritten, so one already there is read without the
+    // write lock a catch-up page holds for the length of the page
+    const stamped = this.filterInputs();
+    if (stamped !== undefined) return stamped;
     let stored = inputs;
     this.#transaction(() => {
       this.#db.prepare(
@@ -638,6 +881,32 @@ export class ReadModelState {
     return row === undefined
       ? undefined
       : { owner: row.owner, mark: row.mark, present: row.present === 1 };
+  }
+
+  appliedSeqsIn(
+    namespace: string,
+    range: { readonly from: string; readonly to: string },
+  ): ReadonlyMap<string, number> {
+    this.#requireOpen();
+    const rows = this.#db.prepare(
+      "SELECT partition, applied_seq FROM partition_progress " +
+        "WHERE namespace = ? AND partition >= ? AND partition < ?",
+    ).all(namespace, range.from, range.to) as {
+      partition: string;
+      applied_seq: number;
+    }[];
+    return new Map(rows.map((row) => [row.partition, row.applied_seq]));
+  }
+
+  presentFilesUnder(
+    namespace: string,
+    dir: string,
+  ): { readonly key: string; readonly owner: string }[] {
+    this.#requireOpen();
+    return this.#db.prepare(
+      "SELECT record_key AS key, owner FROM materialised_keys " +
+        "WHERE namespace = ? AND record_key > ? AND record_key < ? AND present = 1",
+    ).all(namespace, `${dir}/`, `${dir}0`) as { key: string; owner: string }[];
   }
 
   liveRecords(namespace: string, partition: string): LiveRecord[] {
@@ -750,6 +1019,21 @@ export class ReadModelState {
     ) !== undefined;
   }
 
+  /** a range over the primary key: the partition's data is not read */
+  liveKeysUnder(
+    namespace: string,
+    partition: string,
+    prefix: string,
+  ): string[] {
+    this.#requireOpen();
+    return (this.#selectKeysIn.all(
+      namespace,
+      partition,
+      prefix,
+      `${prefix}\u{10FFFF}`,
+    ) as { record_key: string }[]).map((row) => row.record_key);
+  }
+
   chunksInUse(namespace: string): Set<string> {
     this.#requireOpen();
     const chunks = new Set<string>();
@@ -841,10 +1125,15 @@ export class ReadModelState {
         }
         for (const key of commit.decided ?? []) {
           this.#deleteUnreadable.run(commit.namespace, key);
+          this.#deleteOwed.run(commit.namespace, key);
+        }
+        for (const key of commit.files?.keys() ?? []) {
+          this.#deleteOwed.run(commit.namespace, key);
         }
         for (const record of commit.unreadable?.values() ?? []) {
           this.#insertUnreadable(record);
         }
+        for (const row of commit.owed ?? []) this.#insertOwed(row);
         this.#upsertApplied.run(commit.namespace, commit.partition, commit.seq);
         if (commit.unsynced !== undefined && commit.unsynced.keys.size > 0) {
           this.#markUnsynced(
@@ -894,14 +1183,204 @@ export class ReadModelState {
     this.#foldedKeys = undefined;
   }
 
+  // leaves a marker until finishPartitionRepair, so a cut-short repair is
+  // replayed in full; the cursor stays, as a copy never reuses a position
+  rollBackPartition(rollback: PartitionRollback): void {
+    const { namespace, partition, keep, minCursor } = rollback;
+    this.#foldedKeys = undefined;
+    this.#transaction(() => {
+      // a replay leaves no progress row for a partition it applied nothing of
+      if (keep === 0) {
+        this.#db.prepare(
+          "DELETE FROM partition_progress WHERE namespace = ? AND partition = ?",
+        ).run(namespace, partition);
+      } else {
+        this.#upsertApplied.run(namespace, partition, keep);
+      }
+      for (const [key, record] of rollback.records) {
+        if (record === null) {
+          this.#deleteRecord.run(namespace, partition, key);
+        } else {
+          this.#upsertRecord.run(
+            namespace,
+            partition,
+            key,
+            record.sha256,
+            record.blob === undefined
+              ? null
+              : JSON.stringify(record.blob.toJSON()),
+            record.access ?? null,
+            record.writer ?? null,
+          );
+        }
+      }
+      const clearVersions = this.#db.prepare(
+        "DELETE FROM data_versions WHERE namespace = ? AND partition = ? AND name = ?",
+      );
+      for (const [name, versions] of rollback.versions) {
+        clearVersions.run(namespace, partition, name);
+        for (const { version, metadata } of versions) {
+          this.#upsertVersion.run(
+            namespace,
+            partition,
+            name,
+            version,
+            JSON.stringify(metadata),
+          );
+        }
+      }
+      const deleteOwnership = this.#db.prepare(
+        "DELETE FROM materialised_keys WHERE namespace = ? AND record_key = ?",
+      );
+      const deleteUnreadableUnless = this.#db.prepare(
+        "DELETE FROM unreadable_records WHERE namespace = ? AND record_key = ? AND NOT (partition = ? AND position = ?)",
+      );
+      const deleteOwedUnless = this.#db.prepare(
+        "DELETE FROM owed_files WHERE namespace = ? AND record_key = ? AND NOT (owner = ? AND mark = ?)",
+      );
+      for (const [key, file] of rollback.ownership) {
+        if (file === undefined) {
+          deleteOwnership.run(namespace, key);
+        } else {
+          this.#upsertOwnership.run(
+            namespace,
+            key,
+            file.owner,
+            file.mark,
+            file.present ? 1 : 0,
+          );
+        }
+        // what a key's file is owed or unreadable for must be the put it shows
+        if (file?.present === true) {
+          deleteUnreadableUnless.run(namespace, key, file.owner, file.mark);
+          deleteOwedUnless.run(namespace, key, file.owner, file.mark);
+        } else {
+          this.#deleteUnreadable.run(namespace, key);
+          this.#deleteOwed.run(namespace, key);
+        }
+      }
+      this.#db.prepare(
+        "DELETE FROM owed_files WHERE namespace = ? AND owner = ? AND mark >= ?",
+      ).run(namespace, partition, minCursor);
+      this.#db.prepare(
+        "DELETE FROM unreadable_records WHERE namespace = ? AND partition = ? AND seq > ?",
+      ).run(namespace, partition, keep);
+      this.#upsertMeta.run(PARTITION_REPAIR_MARKER, keep);
+    });
+  }
+
+  partitionRepairPending(): boolean {
+    return this.#meta(PARTITION_REPAIR_MARKER) !== undefined ||
+      this.#meta(DROPPED_TAIL_REPAIR_MARKER) !== undefined;
+  }
+
+  // marked before the first partition's rollback and cleared after the last,
+  // so one cut short anywhere is replayed in full; the cursor moves back with
+  // the mark, as the restored copy hands the dropped positions out again
+  beginDroppedTailRepair(cursor: number | undefined): void {
+    this.#transaction(() => {
+      if (cursor !== undefined) this.#upsertMeta.run("cursor", cursor);
+      this.#upsertMeta.run(DROPPED_TAIL_REPAIR_MARKER, 1);
+    });
+  }
+
+  finishDroppedTailRepair(): void {
+    this.#transaction(() =>
+      this.#db.prepare("DELETE FROM meta WHERE key = ?").run(
+        DROPPED_TAIL_REPAIR_MARKER,
+      )
+    );
+  }
+
+  finishPartitionRepair(): void {
+    this.#transaction(() =>
+      this.#db.prepare("DELETE FROM meta WHERE key = ?").run(
+        PARTITION_REPAIR_MARKER,
+      )
+    );
+  }
+
+  // its staged rows decide files a rollback cannot
+  hasStagedLoad(): boolean {
+    this.#requireOpen();
+    return this.#db.prepare(
+      "SELECT 1 FROM load_files UNION ALL SELECT 1 FROM load_progress " +
+        "UNION ALL SELECT 1 FROM load_records UNION ALL SELECT 1 FROM load_touched_keys " +
+        "UNION ALL SELECT 1 FROM load_touched_names LIMIT 1",
+    ).get() !== undefined;
+  }
+
+  liveRecordPartitions(
+    namespace: string,
+    keys: readonly string[],
+  ): { readonly key: string; readonly partition: string }[] {
+    this.#requireOpen();
+    return (this.#db.prepare(
+      "SELECT record_key, partition FROM live_records WHERE namespace = ? " +
+        "AND record_key IN (SELECT value FROM json_each(?)) ORDER BY record_key, partition",
+    ).all(namespace, JSON.stringify(keys)) as {
+      record_key: string;
+      partition: string;
+    }[]).map((row) => ({ key: row.record_key, partition: row.partition }));
+  }
+
+  keysOwnedFrom(namespace: string, owner: string, mark: number): string[] {
+    this.#requireOpen();
+    return (this.#db.prepare(
+      "SELECT record_key FROM materialised_keys WHERE namespace = ? AND owner = ? AND mark >= ? ORDER BY record_key",
+    ).all(namespace, owner, mark) as { record_key: string }[]).map((row) =>
+      row.record_key
+    );
+  }
+
+  /**
+   * keys the state knows, decided or live, spelled otherwise than one of
+   * `keys` but folding to the same spelling
+   */
+  keysFoldingLike(namespace: string, keys: readonly string[]): string[] {
+    this.#requireOpen();
+    const wanted = new Map<string, Set<string>>();
+    for (const key of keys) {
+      const folded = foldSpelling(key);
+      const spellings = wanted.get(folded) ?? new Set<string>();
+      spellings.add(key);
+      wanted.set(folded, spellings);
+    }
+    const found = new Set<string>();
+    const rows = this.#db.prepare(
+      "SELECT record_key FROM materialised_keys WHERE namespace = ?1 " +
+        "UNION SELECT record_key FROM live_records WHERE namespace = ?1",
+    ).all(namespace) as { record_key: string }[];
+    for (const { record_key } of rows) {
+      const spellings = wanted.get(foldSpelling(record_key));
+      if (spellings !== undefined && !spellings.has(record_key)) {
+        found.add(record_key);
+      }
+    }
+    return [...found].sort();
+  }
+
   recordSkipped(cursor: number): void {
     this.#transaction(() => this.#advanceCursor(cursor));
   }
 
+  shownOutputs(): ShownOutputs {
+    this.#requireOpen();
+    const files = this.#db.prepare(
+      "SELECT m.namespace, m.record_key AS key, l.sha256 FROM materialised_keys AS m " +
+        "JOIN live_records AS l ON l.namespace = m.namespace AND l.partition = m.owner " +
+        "AND l.record_key = m.record_key WHERE m.present = 1",
+    ).all() as unknown as ShownOutputs["files"];
+    const versions = this.#db.prepare(
+      "SELECT namespace, partition, name, version FROM data_versions",
+    ).all() as unknown as ShownOutputs["versions"];
+    return { files, versions };
+  }
+
   /**
-   * clears every table but the at-risk copies; files shown present stay as
-   * removal candidates so a later base load redoes a removal a crash undid.
-   * Unsynced keys are candidates too with keepUnsynced
+   * clears every table but the at-risk copies, done list and owed files; files
+   * shown present stay removal candidates, so a later base load redoes a
+   * removal a crash undid (unsynced keys too, with keepUnsynced)
    */
   reset(catalogGeneration: number, keepUnsynced = false): void {
     this.#foldedKeys = undefined;
@@ -916,8 +1395,17 @@ export class ReadModelState {
             "SELECT namespace, record_key FROM unsynced_keys;",
         );
       }
+      // an unreadable file is done only while its record stands
+      this.#db.exec(
+        "DELETE FROM load_done WHERE EXISTS (SELECT 1 FROM unreadable_records AS u " +
+          "WHERE u.namespace = load_done.namespace AND u.record_key = load_done.record_key);",
+      );
       this.#db.exec(
         "DELETE FROM partition_progress; DELETE FROM live_records; DELETE FROM data_versions; DELETE FROM materialised_keys; DELETE FROM meta; DELETE FROM unsynced_keys; DELETE FROM unsynced_boot; DELETE FROM unreadable_records; DELETE FROM written_files;",
+      );
+      // a reset comes with a cleared catalog, so no applied name stands
+      this.#db.exec(
+        "UPDATE load_stage SET catalog_done = 0, catalog_last = NULL;",
       );
       this.#upsertMeta.run("catalog_generation", catalogGeneration);
       this.#upsertMeta.run("incomplete_pid", this.#pid);
@@ -932,13 +1420,64 @@ export class ReadModelState {
     this.#transaction(() =>
       this.#db.exec(
         "DELETE FROM load_records; DELETE FROM load_versions; DELETE FROM load_catalog; " +
-          "DELETE FROM load_forwards; DELETE FROM load_files; DELETE FROM load_progress;",
+          "DELETE FROM load_forwards; DELETE FROM load_files; DELETE FROM load_progress; " +
+          "DELETE FROM load_stage; DELETE FROM load_removed;",
       )
     );
   }
 
-  stageBase(entries: readonly CompactedBaseEntry[]): void {
+  /** what an earlier attempt staged and applied, undefined when nothing is kept */
+  loadStage(): LoadStage | undefined {
+    this.#requireOpen();
+    const row = this.#db.prepare(
+      "SELECT point, next, complete, catalog_done, catalog_last FROM load_stage WHERE id = 1",
+    ).get() as
+      | {
+        point: number;
+        next: string | null;
+        complete: number;
+        catalog_done: number;
+        catalog_last: string | null;
+      }
+      | undefined;
+    if (row === undefined) return undefined;
+    return {
+      point: row.point,
+      next: row.next ?? undefined,
+      complete: row.complete === 1,
+      catalogDone: row.catalog_done,
+      catalogLast: row.catalog_last ?? undefined,
+    };
+  }
+
+  /** after the catalog has committed the names before index done */
+  markCatalogApplied(done: number, last: string): void {
+    this.#requireOpen();
+    this.#db.prepare(
+      "UPDATE load_stage SET catalog_done = ?, catalog_last = ? WHERE id = 1",
+    ).run(done, last);
+  }
+
+  /**
+   * stages entries and, in the same transaction, how far the base at point has
+   * been read, so a retry reads on from next rather than from the start
+   */
+  stageBase(
+    entries: readonly CompactedBaseEntry[],
+    checkpoint?: { readonly point: number; readonly next: string | undefined },
+  ): void {
     this.#transaction(() => {
+      if (checkpoint !== undefined) {
+        this.#db.prepare(
+          "INSERT INTO load_stage (id, point, next, complete) VALUES (1, ?, ?, ?) " +
+            "ON CONFLICT (id) DO UPDATE SET point = excluded.point, next = excluded.next, " +
+            "complete = excluded.complete",
+        ).run(
+          checkpoint.point,
+          checkpoint.next ?? null,
+          checkpoint.next === undefined ? 1 : 0,
+        );
+      }
       for (const entry of entries) {
         switch (entry.kind) {
           case "partition":
@@ -1005,14 +1544,41 @@ export class ReadModelState {
    * The files a load removes: those the state shows present, or an earlier
    * attempt touched, that the staged base does not show present.
    */
-  loadRemovals(): LoadKey[] {
+  loadRemovals(resume?: LoadResume): LoadKey[] {
     this.#requireOpen();
-    return this.#db.prepare(
+    const sql =
       "SELECT namespace, record_key FROM materialised_keys WHERE present = 1 " +
-        "UNION SELECT namespace, record_key FROM load_touched_keys " +
-        "EXCEPT SELECT namespace, record_key FROM load_files WHERE present = 1 " +
-        "ORDER BY 1, 2",
-    ).all() as unknown as LoadKey[];
+      "UNION SELECT namespace, record_key FROM load_touched_keys " +
+      "EXCEPT SELECT namespace, record_key FROM load_files WHERE present = 1";
+    if (resume === undefined) {
+      return this.#db.prepare(`${sql} ORDER BY 1, 2`)
+        .all() as unknown as LoadKey[];
+    }
+    return this.#db.prepare(
+      `${sql} EXCEPT SELECT namespace, record_key FROM load_removed ` +
+        "WHERE point = ? AND boot = ? ORDER BY 1, 2",
+    ).all(resume.point, resume.boot) as unknown as LoadKey[];
+  }
+
+  loadRemovedCount(resume: LoadResume): number {
+    this.#requireOpen();
+    return (this.#db.prepare(
+      "SELECT COUNT(*) AS n FROM load_removed WHERE point = ? AND boot = ?",
+    ).get(resume.point, resume.boot) as { n: number }).n;
+  }
+
+  /** only after the files are gone */
+  markLoadRemoved(files: readonly LoadKey[], resume: LoadResume): void {
+    if (files.length === 0) return;
+    this.#transaction(() => {
+      const insert = this.#db.prepare(
+        "INSERT INTO load_removed (namespace, record_key, point, boot) VALUES (?, ?, ?, ?) " +
+          "ON CONFLICT (namespace, record_key) DO UPDATE SET point = excluded.point, boot = excluded.boot",
+      );
+      for (const file of files) {
+        insert.run(file.namespace, file.record_key, resume.point, resume.boot);
+      }
+    });
   }
 
   /**
@@ -1020,15 +1586,51 @@ export class ReadModelState {
    * the state already shows the same put there and no earlier attempt
    * touched them.
    */
-  loadWrites(): LoadKey[] {
+  loadWrites(resume?: LoadResume): LoadKey[] {
     this.#requireOpen();
-    return this.#db.prepare(
+    const sql =
       "SELECT f.namespace, f.record_key FROM load_files AS f WHERE f.present = 1 AND (" +
-        "NOT EXISTS (SELECT 1 FROM materialised_keys AS m WHERE m.namespace = f.namespace " +
-        "AND m.record_key = f.record_key AND m.present = 1 AND m.owner = f.owner AND m.mark = f.mark) " +
-        "OR EXISTS (SELECT 1 FROM load_touched_keys AS t WHERE t.namespace = f.namespace " +
-        "AND t.record_key = f.record_key)) ORDER BY 1, 2",
-    ).all() as unknown as LoadKey[];
+      "NOT EXISTS (SELECT 1 FROM materialised_keys AS m WHERE m.namespace = f.namespace " +
+      "AND m.record_key = f.record_key AND m.present = 1 AND m.owner = f.owner AND m.mark = f.mark) " +
+      "OR EXISTS (SELECT 1 FROM load_touched_keys AS t WHERE t.namespace = f.namespace " +
+      "AND t.record_key = f.record_key))";
+    if (resume === undefined) {
+      return this.#db.prepare(`${sql} ORDER BY 1, 2`)
+        .all() as unknown as LoadKey[];
+    }
+    return this.#db.prepare(
+      `${sql} AND NOT EXISTS (SELECT 1 FROM load_done AS d WHERE d.namespace = f.namespace ` +
+        "AND d.record_key = f.record_key AND d.owner = f.owner AND d.mark = f.mark " +
+        "AND d.point = ? AND d.boot = ?) ORDER BY 1, 2",
+    ).all(resume.point, resume.boot) as unknown as LoadKey[];
+  }
+
+  loadDoneCount(resume: LoadResume): number {
+    this.#requireOpen();
+    return (this.#db.prepare(
+      "SELECT COUNT(*) AS n FROM load_done AS d JOIN load_files AS f " +
+        "ON f.namespace = d.namespace AND f.record_key = d.record_key " +
+        "AND f.owner = d.owner AND f.mark = d.mark AND f.present = 1 " +
+        "WHERE d.point = ? AND d.boot = ?",
+    ).get(resume.point, resume.boot) as { n: number }).n;
+  }
+
+  /** only after the files are in place */
+  markLoadDone(
+    files: readonly { namespace: string; record_key: string }[],
+    resume: LoadResume,
+  ): void {
+    if (files.length === 0) return;
+    this.#transaction(() => {
+      for (const file of files) {
+        this.#markLoadDone.run(
+          resume.point,
+          resume.boot,
+          file.namespace,
+          file.record_key,
+        );
+      }
+    });
   }
 
   loadContent(
@@ -1036,19 +1638,51 @@ export class ReadModelState {
     recordKey: string,
   ): RecordContent | undefined {
     this.#requireOpen();
-    const row = this.#db.prepare(
-      "SELECT r.inline, r.blob, r.access FROM load_files AS f JOIN load_records AS r " +
-        "ON r.namespace = f.namespace AND r.partition = f.owner AND r.record_key = f.record_key " +
-        "WHERE f.namespace = ? AND f.record_key = ?",
-    ).get(namespace, recordKey) as
-      | { inline: string | null; blob: string | null; access: string | null }
+    const row = this.#selectLoadContent.get(namespace, recordKey) as
+      | ContentRow
       | undefined;
-    if (row === undefined) return undefined;
-    const access = accessOf(row.access);
-    if (row.blob !== null) {
-      return { blob: BlobRef.fromJSON(JSON.parse(row.blob)), ...access };
+    return row === undefined ? undefined : contentOf(row);
+  }
+
+  /**
+   * {@link loadContent} and {@link loadFile} for every key of a window in one
+   * read, keyed by namespace and record key joined with a NUL
+   */
+  loadWindow(keys: readonly LoadKey[]): Map<string, LoadWindowRow> {
+    this.#requireOpen();
+    const rows = this.#selectLoadWindow.all(
+      JSON.stringify(keys.map((key) => [key.namespace, key.record_key])),
+    ) as unknown as (ContentRow & {
+      namespace: string;
+      record_key: string;
+      owner: string;
+      mark: number;
+      present: number;
+      record_key_seen: string | null;
+    })[];
+    const window = new Map<string, LoadWindowRow>();
+    for (const row of rows) {
+      window.set(`${row.namespace}\0${row.record_key}`, {
+        content: row.record_key_seen === null ? undefined : contentOf(row),
+        file: {
+          owner: row.owner,
+          mark: row.mark,
+          present: row.present === 1,
+        },
+      });
     }
-    return row.inline === null ? undefined : { inline: row.inline, ...access };
+    return window;
+  }
+
+  /** config files the state shows present, or showed before a reset */
+  shownConfigKeys(): LoadKey[] {
+    this.#requireOpen();
+    return this.#db.prepare(
+      "SELECT namespace, record_key FROM materialised_keys " +
+        "WHERE present = 1 AND record_key GLOB 'config/*' " +
+        "UNION SELECT namespace, record_key FROM load_touched_keys " +
+        "WHERE record_key GLOB 'config/*'",
+    ).all() as unknown as LoadKey[];
   }
 
   stagedFiles(): StagedFile[] {
@@ -1066,9 +1700,7 @@ export class ReadModelState {
 
   loadFile(namespace: string, recordKey: string): FileOwnership | undefined {
     this.#requireOpen();
-    const row = this.#db.prepare(
-      "SELECT owner, mark, present FROM load_files WHERE namespace = ? AND record_key = ?",
-    ).get(namespace, recordKey) as
+    const row = this.#selectLoadFile.get(namespace, recordKey) as
       | { owner: string; mark: number; present: number }
       | undefined;
     return row === undefined
@@ -1090,12 +1722,14 @@ export class ReadModelState {
 
   /** Records files a load is about to write or remove, durably, first. */
   touchKeys(keys: readonly LoadKey[]): void {
-    this.#transaction(() => {
-      const insert = this.#db.prepare(
-        "INSERT OR IGNORE INTO load_touched_keys (namespace, record_key) VALUES (?, ?)",
-      );
-      for (const key of keys) insert.run(key.namespace, key.record_key);
-    });
+    this.#transaction(() => this.#insertTouched(keys));
+  }
+
+  #insertTouched(keys: readonly LoadKey[]): void {
+    const insert = this.#db.prepare(
+      "INSERT OR IGNORE INTO load_touched_keys (namespace, record_key) VALUES (?, ?)",
+    );
+    for (const key of keys) insert.run(key.namespace, key.record_key);
   }
 
   loadCatalogNames(): LoadName[] {
@@ -1121,14 +1755,18 @@ export class ReadModelState {
 
   loadCatalogName(name: LoadName): CatalogNameState {
     this.#requireOpen();
-    const rows = (this.#db.prepare(
-      "SELECT metadata FROM load_catalog WHERE namespace = ? AND partition = ? AND name = ? ORDER BY version",
-    ).all(name.namespace, name.partition, name.name) as {
+    const rows = (this.#selectLoadCatalog.all(
+      name.namespace,
+      name.partition,
+      name.name,
+    ) as {
       metadata: string;
     }[]).map((row) => DataMetadataSchema.parse(JSON.parse(row.metadata)));
-    const forward = this.#db.prepare(
-      "SELECT renamed_to FROM load_forwards WHERE namespace = ? AND partition = ? AND name = ?",
-    ).get(name.namespace, name.partition, name.name) as
+    const forward = this.#selectLoadForward.get(
+      name.namespace,
+      name.partition,
+      name.name,
+    ) as
       | { renamed_to: string }
       | undefined;
     return { rows, forward: forward?.renamed_to };
@@ -1137,7 +1775,8 @@ export class ReadModelState {
   /**
    * swaps the staged base in one transaction and marks the index incomplete
    * until a catch-up reaches the feed end; unsynced keys are listed with the
-   * boot, as a commit's are, so a later boot checks them
+   * boot, as a commit's are, so a later boot checks them; keys left in place
+   * stay removal candidates, as the swapped state may not show their files
    */
   finishLoad(
     point: number,
@@ -1149,6 +1788,7 @@ export class ReadModelState {
       }[];
       readonly boot: string;
     },
+    leftInPlace: readonly LoadKey[] = [],
   ): void {
     this.#foldedKeys = undefined;
     this.#transaction(() => {
@@ -1175,14 +1815,41 @@ export class ReadModelState {
           AND m.record_key = unreadable_records.record_key
           AND m.owner = unreadable_records.partition
           AND m.mark = unreadable_records.position AND m.present = 1);
+        DELETE FROM owed_files WHERE NOT EXISTS (
+          SELECT 1 FROM materialised_keys AS m
+          WHERE m.namespace = owed_files.namespace
+          AND m.record_key = owed_files.record_key
+          AND m.owner = owed_files.owner
+          AND m.mark = owed_files.mark AND m.present = 1);
       `);
       for (const record of unreadable) this.#insertUnreadable(record);
-      if (unsynced !== undefined && unsynced.keys.length > 0) {
+      this.#insertTouched(leftInPlace);
+      if (unsynced !== undefined) {
+        // what an earlier attempt wrote is as unsynced as what this one wrote
+        const resumed = Number(
+          this.#db.prepare(
+            "INSERT OR IGNORE INTO unsynced_keys (namespace, record_key) " +
+              "SELECT d.namespace, d.record_key FROM load_done AS d WHERE d.boot = ? AND d.point = ? " +
+              // an owed file is not on disk, so a later boot has none to check
+              "AND NOT EXISTS (SELECT 1 FROM owed_files AS o WHERE o.namespace = d.namespace " +
+              "AND o.record_key = d.record_key)",
+          ).run(unsynced.boot, point).changes,
+        ) + Number(
+          this.#db.prepare(
+            "INSERT OR IGNORE INTO unsynced_keys (namespace, record_key) " +
+              "SELECT namespace, record_key FROM load_removed WHERE boot = ? AND point = ?",
+          ).run(unsynced.boot, point).changes,
+        );
         for (const { namespace, record_key } of unsynced.keys) {
           this.#insertUnsynced.run(namespace, record_key);
         }
-        this.#upsertUnsyncedBoot.run(unsynced.boot);
+        if (unsynced.keys.length > 0 || resumed > 0) {
+          this.#upsertUnsyncedBoot.run(unsynced.boot);
+        }
       }
+      this.#db.exec(
+        "DELETE FROM load_done; DELETE FROM load_removed; DELETE FROM load_stage;",
+      );
       this.#upsertMeta.run("cursor", point);
       this.#upsertMeta.run("incomplete_pid", this.#pid);
     });
@@ -1210,6 +1877,103 @@ export class ReadModelState {
     this.#batchOpen = false;
     this.#foldedKeys = undefined;
     rollbackQuietly(this.#db);
+  }
+
+  /** written in the load's own transactions, before its finishLoad */
+  oweFiles(rows: readonly OwedFile[]): void {
+    if (rows.length === 0) return;
+    this.#transaction(() => {
+      for (const row of rows) this.#insertOwed(row);
+    });
+  }
+
+  #insertOwed(row: OwedFile): void {
+    const content = row.content;
+    this.#upsertOwed.run(
+      row.namespace,
+      row.recordKey,
+      row.owner,
+      row.mark,
+      JSON.stringify(
+        "blob" in content
+          ? { blob: content.blob.toJSON() }
+          : { inline: content.inline },
+      ),
+      content.access ?? null,
+    );
+  }
+
+  owedOf(namespace: string, recordKey: string): OwedFile | undefined {
+    this.#requireOpen();
+    const row = this.#db.prepare(
+      "SELECT namespace, record_key, owner, mark, content, access FROM owed_files WHERE namespace = ? AND record_key = ?",
+    ).get(namespace, recordKey) as OwedRow | undefined;
+    return row === undefined ? undefined : owedOf(row);
+  }
+
+  /**
+   * forgets the owed rows; `unsynced` keys, written without a sync, are listed
+   * with the boot and `unreadable` recorded, in the same transaction
+   */
+  clearOwed(
+    keys: readonly LoadKey[],
+    options: {
+      readonly unsynced?: {
+        readonly keys: readonly LoadKey[];
+        readonly boot: string;
+      };
+      readonly unreadable?: readonly StoredUnreadableRecord[];
+    } = {},
+  ): void {
+    const { unsynced, unreadable = [] } = options;
+    if (
+      keys.length === 0 && unreadable.length === 0 &&
+      (unsynced === undefined || unsynced.keys.length === 0)
+    ) {
+      return;
+    }
+    this.#transaction(() => {
+      for (const key of keys) {
+        this.#deleteOwed.run(key.namespace, key.record_key);
+      }
+      for (const record of unreadable) this.#insertUnreadable(record);
+      if (unsynced !== undefined && unsynced.keys.length > 0) {
+        for (const key of unsynced.keys) {
+          this.#insertUnsynced.run(key.namespace, key.record_key);
+        }
+        this.#upsertUnsyncedBoot.run(unsynced.boot);
+      }
+    });
+  }
+
+  /** in key order; with a filter, only the partition's own */
+  owedPage(
+    limit: number,
+    filter?: { readonly namespace: string; readonly partition: string },
+  ): OwedFile[] {
+    this.#requireOpen();
+    const rows = filter === undefined
+      ? this.#db.prepare(
+        "SELECT namespace, record_key, owner, mark, content, access FROM owed_files ORDER BY namespace, record_key LIMIT ?",
+      ).all(limit)
+      : this.#db.prepare(
+        "SELECT namespace, record_key, owner, mark, content, access FROM owed_files WHERE namespace = ? AND owner = ? ORDER BY record_key LIMIT ?",
+      ).all(filter.namespace, filter.partition, limit);
+    return (rows as unknown as OwedRow[]).map(owedOf);
+  }
+
+  owedCount(): number {
+    this.#requireOpen();
+    return (this.#db.prepare("SELECT COUNT(*) AS n FROM owed_files").get() as {
+      n: number;
+    }).n;
+  }
+
+  owedNamespaces(): string[] {
+    this.#requireOpen();
+    return (this.#db.prepare(
+      "SELECT DISTINCT namespace FROM owed_files ORDER BY namespace",
+    ).all() as { namespace: string }[]).map((row) => row.namespace);
   }
 
   unsyncedBoot(): string | undefined {
@@ -1254,6 +2018,21 @@ export class ReadModelState {
     ).get(namespace) as { count: number }).count;
   }
 
+  /** present keys equal to or under each prefix, each a primary-key range */
+  presentKeyCountUnder(namespace: string, prefixes: readonly string[]): number {
+    this.#requireOpen();
+    const count = this.#db.prepare(
+      "SELECT COUNT(*) AS count FROM materialised_keys WHERE namespace = ? AND present = 1 AND (record_key = ? OR (record_key > ? AND record_key < ?))",
+    );
+    let total = 0;
+    for (const prefix of new Set(prefixes)) {
+      total += (count.get(namespace, prefix, `${prefix}/`, `${prefix}0`) as {
+        count: number;
+      }).count;
+    }
+    return total;
+  }
+
   presentKeys(namespace: string): Set<string> {
     this.#requireOpen();
     return new Set(
@@ -1263,6 +2042,14 @@ export class ReadModelState {
         row.record_key
       ),
     );
+  }
+
+  presentKeysAfter(namespace: string, after: string, limit: number): string[] {
+    this.#requireOpen();
+    return (this.#db.prepare(
+      "SELECT record_key FROM materialised_keys WHERE namespace = ? AND present = 1 AND record_key > ? ORDER BY record_key LIMIT ?",
+    ).all(namespace, after, limit) as { record_key: string }[])
+      .map((row) => row.record_key);
   }
 
   /** decided keys, present or removed, equal to `key` or under `key/` */
@@ -1308,6 +2095,196 @@ export class ReadModelState {
       version: number;
       metadata: string;
     }[];
+  }
+
+  leftoversSwept(namespace: string): boolean {
+    this.#requireOpen();
+    return this.#selectMeta.get(`${LEFTOVERS_SWEPT_IN}${namespace}`) !==
+        undefined || this.#selectMeta.get(LEFTOVERS_SWEPT) !== undefined;
+  }
+
+  markLeftoversSwept(namespace: string): void {
+    this.#requireOpen();
+    this.#upsertMeta.run(`${LEFTOVERS_SWEPT_IN}${namespace}`, 1);
+  }
+
+  /** versions a landing renumbered away from, until a sweep retires each */
+  addQueuedLeftovers(
+    namespace: string,
+    leftovers: readonly QueuedLeftover[],
+  ): void {
+    this.#requireOpen();
+    const insert = this.#db.prepare(
+      "INSERT OR IGNORE INTO queued_leftovers (namespace, partition, name, version) VALUES (?, ?, ?, ?)",
+    );
+    this.#transaction(() => {
+      for (const { partition, name, version } of leftovers) {
+        insert.run(namespace, partition, name, version);
+      }
+    });
+  }
+
+  queuedLeftovers(namespace: string): QueuedLeftover[] {
+    this.#requireOpen();
+    return this.#db.prepare(
+      "SELECT partition, name, version FROM queued_leftovers WHERE namespace = ? ORDER BY partition, name, version",
+    ).all(namespace) as unknown as QueuedLeftover[];
+  }
+
+  /** how many retires of this leftover have failed, this one included */
+  bumpQueuedLeftoverTries(
+    namespace: string,
+    leftover: QueuedLeftover,
+  ): number {
+    this.#requireOpen();
+    const row = this.#db.prepare(
+      "UPDATE queued_leftovers SET tries = tries + 1 WHERE namespace = ? AND partition = ? AND name = ? AND version = ? RETURNING tries",
+    ).get(namespace, leftover.partition, leftover.name, leftover.version) as
+      | { tries: number }
+      | undefined;
+    return row?.tries ?? 0;
+  }
+
+  removeQueuedLeftover(namespace: string, leftover: QueuedLeftover): void {
+    this.#requireOpen();
+    this.#db.prepare(
+      "DELETE FROM queued_leftovers WHERE namespace = ? AND partition = ? AND name = ? AND version = ?",
+    ).run(namespace, leftover.partition, leftover.name, leftover.version);
+  }
+
+  tombstonedVersionsSwept(namespace: string): boolean {
+    this.#requireOpen();
+    return this.#selectMeta.get(`${TOMBSTONED_SWEPT}${namespace}`) !==
+      undefined;
+  }
+
+  markTombstonedVersionsSwept(namespace: string): void {
+    this.#transaction(() => {
+      this.#upsertMeta.run(`${TOMBSTONED_SWEPT}${namespace}`, 1);
+      this.#db.prepare("DELETE FROM rebuild_progress WHERE key = ?").run(
+        `${TOMBSTONED_WALK_AFTER}${namespace}`,
+      );
+    });
+  }
+
+  /** the last version directory the walk finished, as its key segments */
+  tombstonedWalkAfter(namespace: string): string[] | undefined {
+    const value = this.#rebuildProgress(
+      `${TOMBSTONED_WALK_AFTER}${namespace}`,
+    );
+    return value === undefined ? undefined : JSON.parse(value) as string[];
+  }
+
+  /** a candidate this walk found was kept, so finishing it marks nothing */
+  noteTombstonedLeft(namespace: string): void {
+    this.#setRebuildProgress(`${TOMBSTONED_WALK_LEFT}${namespace}`, "1");
+  }
+
+  tombstonedLeftInWalk(namespace: string): boolean {
+    return this.#rebuildProgress(`${TOMBSTONED_WALK_LEFT}${namespace}`) !==
+      undefined;
+  }
+
+  clearTombstonedLeft(namespace: string): void {
+    this.#requireOpen();
+    this.#db.prepare("DELETE FROM rebuild_progress WHERE key = ?").run(
+      `${TOMBSTONED_WALK_LEFT}${namespace}`,
+    );
+    this.#deleteProgressPrefix(`${TOMBSTONED_WALK_PENDING}${namespace}:`);
+  }
+
+  /** a directory queued that no retire has handled yet */
+  setTombstonedPending(namespace: string, dir: string, pending: boolean): void {
+    const key = `${TOMBSTONED_WALK_PENDING}${namespace}:${dir}`;
+    if (pending) this.#setRebuildProgress(key, "1");
+    else {
+      this.#requireOpen();
+      this.#db.prepare("DELETE FROM rebuild_progress WHERE key = ?").run(key);
+    }
+  }
+
+  tombstonedPending(namespace: string): boolean {
+    this.#requireOpen();
+    const prefix = `${TOMBSTONED_WALK_PENDING}${namespace}:`;
+    return this.#db.prepare(
+      "SELECT 1 FROM rebuild_progress WHERE substr(key, 1, ?) = ? LIMIT 1",
+    ).get(prefix.length, prefix) !== undefined;
+  }
+
+  #deleteProgressPrefix(prefix: string): void {
+    this.#requireOpen();
+    this.#db.prepare(
+      "DELETE FROM rebuild_progress WHERE substr(key, 1, ?) = ?",
+    ).run(prefix.length, prefix);
+  }
+
+  /** how many walks have kept this directory, this one included */
+  bumpTombstonedTries(namespace: string, dir: string): number {
+    const key = `${TOMBSTONED_TRIES}${namespace}:${dir}`;
+    const tries = Number(this.#rebuildProgress(key) ?? "0") + 1;
+    this.#setRebuildProgress(key, String(tries));
+    return tries;
+  }
+
+  clearTombstonedTries(namespace: string): void {
+    this.#deleteProgressPrefix(`${TOMBSTONED_TRIES}${namespace}:`);
+  }
+
+  clearTombstonedWalk(namespace: string): void {
+    this.#requireOpen();
+    this.#db.prepare("DELETE FROM rebuild_progress WHERE key = ?").run(
+      `${TOMBSTONED_WALK_AFTER}${namespace}`,
+    );
+  }
+
+  setTombstonedWalkAfter(namespace: string, segments: readonly string[]): void {
+    this.#setRebuildProgress(
+      `${TOMBSTONED_WALK_AFTER}${namespace}`,
+      JSON.stringify(segments),
+    );
+  }
+
+  /** the ownership rows of the keys that have one */
+  ownershipOf(
+    namespace: string,
+    keys: readonly string[],
+  ): Map<string, { readonly owner: string; readonly present: boolean }> {
+    this.#requireOpen();
+    const found = new Map<
+      string,
+      { readonly owner: string; readonly present: boolean }
+    >();
+    for (let at = 0; at < keys.length; at += PRESENCE_BATCH) {
+      const batch = keys.slice(at, at + PRESENCE_BATCH);
+      const rows = this.#db.prepare(
+        `SELECT record_key, owner, present FROM materialised_keys WHERE namespace = ? AND record_key IN (${
+          batch.map(() => "?").join(", ")
+        })`,
+      ).all(namespace, ...batch) as {
+        record_key: string;
+        owner: string;
+        present: number;
+      }[];
+      for (const row of rows) {
+        found.set(row.record_key, {
+          owner: row.owner,
+          present: row.present === 1,
+        });
+      }
+    }
+    return found;
+  }
+
+  holdsLiveVersion(
+    namespace: string,
+    partition: string,
+    name: string,
+    version: number,
+  ): boolean {
+    this.#requireOpen();
+    return this.#db.prepare(
+      "SELECT 1 FROM data_versions WHERE namespace = ? AND partition = ? AND name = ? AND version = ? LIMIT 1",
+    ).get(namespace, partition, name, version) !== undefined;
   }
 
   unreadableRecord(
@@ -1448,6 +2425,28 @@ export class ReadModelState {
     this.#transaction(() =>
       this.#db.exec("DELETE FROM unsynced_keys; DELETE FROM unsynced_boot;")
     );
+  }
+
+  /** many in one transaction, as a base load or hydrate lands them */
+  recordWrittenFiles(files: readonly WrittenFile[]): void {
+    if (files.length === 0) return;
+    this.#transaction(() => {
+      const insert = this.#db.prepare(
+        "INSERT OR REPLACE INTO written_files (namespace, record_key, blob, size, ino, dev, mtime, ctime) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      );
+      for (const file of files) {
+        insert.run(
+          file.namespace,
+          file.recordKey,
+          JSON.stringify(file.blob.toJSON()),
+          file.size,
+          file.ino,
+          file.dev,
+          file.mtime,
+          file.ctime ?? null,
+        );
+      }
+    });
   }
 
   recordWrittenFile(file: WrittenFile): void {
@@ -1609,6 +2608,9 @@ export class ReadModelState {
 /** never a catalog's generation, which starts at 0 and only grows */
 export const REPLAY_PENDING = -1;
 
+const PARTITION_REPAIR_MARKER = "partition_repair";
+const DROPPED_TAIL_REPAIR_MARKER = "dropped_tail_repair";
+
 function migrate(db: DatabaseSync): void {
   const read = () =>
     (db.prepare("PRAGMA user_version").get() as { user_version: number })
@@ -1679,11 +2681,56 @@ export type RecordContent =
   & ({ readonly blob: BlobRef } | { readonly inline: string })
   & { readonly access?: FileAccess };
 
+interface OwedRow {
+  namespace: string;
+  record_key: string;
+  owner: string;
+  mark: number;
+  content: string;
+  access: string | null;
+}
+
+function owedOf(row: OwedRow): OwedFile {
+  const stored = JSON.parse(row.content) as
+    | { blob: BlobRefJSON }
+    | { inline: string };
+  const access = accessOf(row.access);
+  return {
+    namespace: row.namespace,
+    recordKey: row.record_key,
+    owner: row.owner,
+    mark: row.mark,
+    content: "blob" in stored
+      ? { blob: BlobRef.fromJSON(stored.blob), ...access }
+      : { inline: stored.inline, ...access },
+  };
+}
+
 function accessOf(
   column: string | null,
 ): { readonly access?: FileAccess } {
   const access = readFileAccess(column ?? undefined);
   return access === undefined ? {} : { access };
+}
+
+interface ContentRow {
+  inline: string | null;
+  blob: string | null;
+  access: string | null;
+}
+
+function contentOf(row: ContentRow): RecordContent | undefined {
+  const access = accessOf(row.access);
+  if (row.blob !== null) {
+    return { blob: BlobRef.fromJSON(JSON.parse(row.blob)), ...access };
+  }
+  return row.inline === null ? undefined : { inline: row.inline, ...access };
+}
+
+/** a window key's staged content (undefined when no record backs it) and ownership */
+export interface LoadWindowRow {
+  readonly content: RecordContent | undefined;
+  readonly file: FileOwnership;
 }
 
 interface AtRiskRow {

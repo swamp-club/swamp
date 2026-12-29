@@ -61,6 +61,7 @@ import {
   listTarGzEntries,
 } from "../../infrastructure/archive/tar_archive.ts";
 import { keyFingerprint } from "../../domain/auth/auth_credentials.ts";
+import { analyzeExtensionSafety } from "../../domain/extensions/extension_safety_analyzer.ts";
 import { emptyArchiveIndex } from "./extension_tree_index_test_helpers.ts";
 import type {
   ExtensionKindDir,
@@ -83,6 +84,8 @@ function makeManifest(
     datastores: [],
     reports: [],
     webhooks: [],
+    auditSinks: [],
+    eventSources: [],
     skills: [],
     apps: [],
     include: [],
@@ -126,6 +129,8 @@ function makePrepareDeps(
         datastores: [],
         reports: [],
         webhooks: [],
+        auditSinks: [],
+        eventSources: [],
         skills: [],
       }),
     analyzeExtensionSafety: () => Promise.resolve({ errors: [], warnings: [] }),
@@ -185,6 +190,8 @@ function makeExecuteInput(
       datastores: 0,
       reports: 0,
       webhooks: 0,
+      auditSinks: 0,
+      eventSources: 0,
       skills: 0,
       apps: 0,
     },
@@ -223,6 +230,30 @@ Deno.test("extensionPush: sends the declared license at initiate and confirm, an
       assertEquals("license" in request, license !== undefined);
     }
   }
+});
+
+Deno.test("extensionPush: declares the archive size at initiate only", async () => {
+  const initiated: Array<ExtensionPushMetadata & { archiveSize: number }> = [];
+  const confirmed: ExtensionPushMetadata[] = [];
+  const deps = makeExecuteDeps({
+    initiatePush: (_url, metadata) => {
+      initiated.push(metadata);
+      return Promise.resolve({ uploadUrl: "https://example.com/upload" });
+    },
+    confirmPush: (_url, metadata) => {
+      confirmed.push(metadata);
+      return Promise.resolve({
+        name: metadata.name,
+        version: metadata.version,
+        extensionId: "ext-sized",
+      });
+    },
+  });
+  const archiveBytes = new Uint8Array(1234);
+  await collect(extensionPush(ctx, deps, makeExecuteInput({ archiveBytes })));
+  assertEquals(initiated.map((m) => m.archiveSize), [1234]);
+  assertEquals(confirmed.length, 1);
+  assertEquals("archiveSize" in confirmed[0], false);
 });
 
 Deno.test("extensionPush: sends private intent to both phases and uses applied visibility", async () => {
@@ -1498,25 +1529,22 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-Deno.test("createExtensionPushPrepareDeps: findPublishedVersion asks every channel and pages until the version is found", async () => {
+Deno.test("createExtensionPushPrepareDeps: findPublishedVersion asks the registry for the one version", async () => {
   const recorder = createApiCallRecorder();
   const requested: URL[] = [];
   const deps = createExtensionPushPrepareDeps(undefined, {
     recorder,
     fetch: (url) => {
-      const u = new URL(String(url));
-      requested.push(u);
-      const page = Number(u.searchParams.get("page"));
-      const versions = page === 1
-        ? Array.from({ length: 100 }, (_, i) => ({
-          version: `2026.01.01.${i}`,
-          channel: "stable",
-          publishedAt: "",
-        }))
-        : [{ version: "2026.03.22.1", channel: "beta", publishedAt: "" }];
+      requested.push(new URL(String(url)));
       return Promise.resolve(jsonResponse({
-        versions,
-        meta: { total: 101, page, perPage: 100 },
+        name: "@testuser/test-ext",
+        version: {
+          version: "2026.03.22.1",
+          channel: "beta",
+          publishedAt: "",
+          yankedAt: null,
+          yankReason: null,
+        },
       }));
     },
   });
@@ -1528,63 +1556,13 @@ Deno.test("createExtensionPushPrepareDeps: findPublishedVersion asks every chann
     "swamp_test",
   );
   assertEquals(found, { version: "2026.03.22.1", channel: "beta" });
-  assertEquals(requested.length, 2);
   assertEquals(
-    requested[0].pathname,
-    "/api/v1/extensions/%40testuser%2Ftest-ext/versions",
+    requested.map((u) => u.pathname),
+    ["/api/v1/extensions/%40testuser%2Ftest-ext@2026.03.22.1"],
   );
-  assertEquals(requested[0].searchParams.getAll("channel"), [
-    "stable",
-    "rc",
-    "beta",
-  ]);
   assertEquals(recorder.calls.map((c) => [c.service, c.method, c.outcome]), [
     ["registry", "GET", "ok"],
-    ["registry", "GET", "ok"],
   ]);
-});
-
-Deno.test("createExtensionPushPrepareDeps: findPublishedVersion stops at a short page", async () => {
-  let pages = 0;
-  const deps = createExtensionPushPrepareDeps(undefined, {
-    fetch: () => {
-      pages++;
-      return Promise.resolve(jsonResponse({
-        versions: [{
-          version: "2026.01.01.1",
-          channel: "stable",
-          publishedAt: "",
-        }],
-        meta: { total: 1, page: 1, perPage: 100 },
-      }));
-    },
-  });
-  assertEquals(
-    await deps.findPublishedVersion(REGISTRY, "@t/e", "2026.03.22.1", "k"),
-    null,
-  );
-  assertEquals(pages, 1);
-});
-
-Deno.test("createExtensionPushPrepareDeps: findPublishedVersion does not page a response without paging metadata", async () => {
-  let pages = 0;
-  const deps = createExtensionPushPrepareDeps(undefined, {
-    fetch: () => {
-      pages++;
-      return Promise.resolve(jsonResponse({
-        versions: Array.from({ length: 100 }, (_, i) => ({
-          version: `2026.01.01.${i}`,
-          channel: "stable",
-          publishedAt: "",
-        })),
-      }));
-    },
-  });
-  assertEquals(
-    await deps.findPublishedVersion(REGISTRY, "@t/e", "2026.03.22.1", "k"),
-    null,
-  );
-  assertEquals(pages, 1);
 });
 
 Deno.test("createExtensionPushPrepareDeps: findPublishedVersion resolves null for an unpublished extension", async () => {
@@ -2251,6 +2229,49 @@ Deno.test("extensionPushPrepare: an inline acceptance covers a safety warning on
   });
 });
 
+Deno.test("extensionPushPrepare: an imported file also listed under include is scanned once, so its inline acceptance is not stale", async () => {
+  await withAcceptanceFixture({}, async (dir) => {
+    await Deno.mkdir(join(dir, "models", "_lib"));
+    const runner = join(dir, "models", "_lib", "runner.ts");
+    await Deno.writeTextFile(
+      runner,
+      [
+        "export function run(cmd: string, args: string[]) {",
+        "  // swamp-quality-ignore deno-command: argv only, no shell",
+        "  return new Deno.Command(cmd, { args });",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    const entry = join(dir, "models", "a.ts");
+    await Deno.writeTextFile(
+      entry,
+      'import { run } from "./_lib/runner.ts";\nexport const go = run;\n',
+    );
+    const input = acceptanceInput(dir, [entry, runner]);
+    const result = await extensionPushPrepare(
+      ctx,
+      makePrepareDeps({ analyzeExtensionSafety }),
+      {
+        ...input,
+        modelEntryPoints: [entry],
+        includeFilePaths: [runner],
+      },
+    );
+    assertEquals(result.safetyWarnings, []);
+    assertEquals(
+      result.acceptances.accepted.map((a) => [a.ruleId, a.line]),
+      [["deno-command", 3]],
+    );
+    assertEquals(
+      result.reviewRulesResult.warnings.filter((w) =>
+        w.ruleId === "stale-acceptance"
+      ),
+      [],
+    );
+  });
+});
+
 Deno.test("extensionPushPrepare: an acceptance whose rule no longer fires is a stale-acceptance warning at the comment", async () => {
   await withAcceptanceFixture({
     "models/a.ts": [
@@ -2448,9 +2469,8 @@ Deno.test("extensionPushPrepare: the bare-specifiers finding names only the bare
     assertEquals(bare[0].severity, "medium");
     assertEquals(
       bare[0].message,
-      "Extension has bare imports that ship as written, which the " +
-        "registry's scorer cannot resolve, so it would score the " +
-        'documentation factors 0: "lodash". Push rewrites a bare import only when the ' +
+      "Extension has bare imports that ship as written, which nothing " +
+        'reading the published source can resolve: "lodash". Push rewrites a bare import only when the ' +
         "project's Deno config (deno.json or deno.jsonc imports, an " +
         "importMap file, a scope covering the module, or a workspace root's " +
         "imports) resolves it to an npm:, jsr:, node: or URL specifier, or, " +
@@ -3098,6 +3118,8 @@ function listingDeps(
         datastores: [],
         reports: [],
         webhooks: [],
+        auditSinks: [],
+        eventSources: [],
         skills: [],
       }),
   });
@@ -3434,6 +3456,27 @@ Deno.test("extensionPushPrepare: enforce mode (the default) still throws the fir
   });
 });
 
+Deno.test("extensionPushPrepare: a dynamic import alone fails the fmt-lint gate naming static imports, not fmt", async () => {
+  await withCollectFixture({}, async (_dir, input) => {
+    const deps = makePrepareDeps({
+      checkExtensionQuality: () =>
+        Promise.resolve({
+          passed: false,
+          issues: [{
+            check: "dynamic-import",
+            output: "m.ts:1: Dynamic import() is not supported in extensions.",
+          }],
+        }),
+    });
+    const error = await assertRejects(
+      () =>
+        extensionPushPrepare(ctx, deps, { ...input, localGates: undefined }),
+    ) as SwampError;
+    assertStringIncludes(error.message, "static top-level import");
+    assertEquals(error.message.includes("swamp extension fmt"), false);
+  });
+});
+
 Deno.test("extensionPushPrepare: an unaudited dependency fails no gate and reaches the prepared result", async () => {
   await withCollectFixture({}, async (_dir, input) => {
     const notAudited = {
@@ -3721,6 +3764,135 @@ Deno.test("extensionPushPrepare: a module deno info cannot load because it does 
       `Cannot read the imports of ${join("models", "broken.ts")}`,
     );
   });
+});
+
+const VALID_WORKFLOW = `id: 6f1c0d4e-1b7a-4c2e-9a51-3c7b0b1e2a11
+name: "@test/deploy"
+guidance:
+  description: Deploy the service.
+  body: Run it after the build passes.
+jobs:
+  - name: main
+    steps:
+      - name: echo
+        task:
+          type: model_method
+          modelIdOrName: echo-model
+          methodName: run
+`;
+
+const UNKNOWN_KEY_WORKFLOW = VALID_WORKFLOW.replace(
+  "guidance:",
+  "bogusKey: hello\nguidance:",
+);
+
+async function withWorkflowFixture(
+  workflows: Record<string, string>,
+  fn: (dir: string, input: ExtensionPushPrepareInput) => Promise<void>,
+): Promise<void> {
+  await withCollectFixture({}, async (dir, input) => {
+    await Deno.mkdir(join(dir, "workflows"));
+    const workflowFiles = [];
+    for (const [name, content] of Object.entries(workflows)) {
+      const sourcePath = join(dir, "workflows", name);
+      await Deno.writeTextFile(sourcePath, content);
+      workflowFiles.push({ sourcePath, archiveName: name });
+    }
+    await fn(dir, { ...input, workflowFiles });
+  });
+}
+
+Deno.test("extensionPushPrepare: a workflow with an unknown key fails the push naming the file and key", async () => {
+  await withWorkflowFixture(
+    { "deploy.yaml": UNKNOWN_KEY_WORKFLOW },
+    async (_dir, input) => {
+      const error = await assertRejects(() =>
+        extensionPushPrepare(ctx, makePrepareDeps(), {
+          ...input,
+          localGates: "enforce",
+        })
+      );
+      const message = (error as Error).message;
+      assertStringIncludes(message, `${join("workflows", "deploy.yaml")}: `);
+      assertStringIncludes(message, "Unknown key 'bogusKey'");
+    },
+  );
+});
+
+Deno.test("extensionPushPrepare: a workflow whose YAML does not parse fails the push by name", async () => {
+  await withWorkflowFixture(
+    { "deploy.yaml": "jobs: [\n" },
+    async (_dir, input) => {
+      const error = await assertRejects(() =>
+        extensionPushPrepare(ctx, makePrepareDeps(), {
+          ...input,
+          localGates: "enforce",
+        })
+      );
+      assertStringIncludes(
+        (error as Error).message,
+        `${join("workflows", "deploy.yaml")}: `,
+      );
+    },
+  );
+});
+
+Deno.test("extensionPushPrepare: an empty workflow file fails the workflow-schema gate by name", async () => {
+  await withWorkflowFixture({ "empty.yaml": "" }, async (_dir, input) => {
+    const result = await extensionPushPrepare(ctx, makePrepareDeps(), input);
+    assertEquals(result.gateFailures.map((f) => f.gate), ["workflow-schema"]);
+    assertStringIncludes(
+      result.gateFailures[0].message,
+      `${join("workflows", "empty.yaml")}: `,
+    );
+  });
+});
+
+Deno.test("extensionPushPrepare: a valid workflow using guidance passes the workflow-schema gate and is packaged", async () => {
+  await withWorkflowFixture(
+    { "deploy.yaml": VALID_WORKFLOW },
+    async (_dir, input) => {
+      const result = await extensionPushPrepare(ctx, makePrepareDeps(), input);
+      assertEquals(result.gateFailures, []);
+      const entries = await archiveEntries(result.archiveBytes);
+      assertEquals(entries.includes("extension/workflows/deploy.yaml"), true);
+    },
+  );
+});
+
+Deno.test("extensionPushPrepare: collect mode records the workflow-schema gate and leaves the invalid workflow out of the archive", async () => {
+  await withWorkflowFixture(
+    { "deploy.yaml": VALID_WORKFLOW, "broken.yaml": UNKNOWN_KEY_WORKFLOW },
+    async (_dir, input) => {
+      const result = await extensionPushPrepare(ctx, makePrepareDeps(), input);
+      assertEquals(result.gateFailures.map((f) => f.gate), [
+        "workflow-schema",
+      ]);
+      assertStringIncludes(
+        result.gateFailures[0].message,
+        `${join("workflows", "broken.yaml")}: `,
+      );
+      const entries = await archiveEntries(result.archiveBytes);
+      assertEquals(entries.includes("extension/workflows/deploy.yaml"), true);
+      assertEquals(entries.includes("extension/workflows/broken.yaml"), false);
+    },
+  );
+});
+
+Deno.test("extensionPushPrepare: a symlinked workflow is left to the safety gate, never read by the workflow-schema gate", async () => {
+  await withWorkflowFixture(
+    { "linked.yaml": UNKNOWN_KEY_WORKFLOW },
+    async (_dir, input) => {
+      const linked = input.workflowFiles[0].sourcePath;
+      const result = await extensionPushPrepare(ctx, makePrepareDeps(), {
+        ...input,
+        symlinkedPaths: new Map([[linked, linked]]),
+      });
+      const gates = result.gateFailures.map((f) => f.gate);
+      assertEquals(gates.includes("safety"), true);
+      assertEquals(gates.includes("workflow-schema"), false);
+    },
+  );
 });
 
 Deno.test("extensionPushPrepare: a bundle the import scan cannot read fails as a swamp bug", async () => {
@@ -4123,6 +4295,8 @@ Deno.test("extensionPushPrepare: a file the static check already reported is lis
             datastores: [],
             reports: [],
             webhooks: [],
+            auditSinks: [],
+            eventSources: [],
             skills: [],
           }),
         indexArchive: archiveIndex([
@@ -4193,6 +4367,8 @@ Deno.test("extensionPushPrepare: a source that neither reads nor loads gets an u
             datastores: [],
             reports: [],
             webhooks: [],
+            auditSinks: [],
+            eventSources: [],
             skills: [],
           }),
         indexArchive: archiveIndex([], [
@@ -4253,6 +4429,8 @@ Deno.test("extensionPushPrepare: an extension source shows the type it extends, 
             datastores: [],
             reports: [],
             webhooks: [],
+            auditSinks: [],
+            eventSources: [],
             skills: [],
           }),
       }),
@@ -4344,6 +4522,8 @@ Deno.test("extensionPushPrepare: a file with a symlink on its path is refused by
           datastores: [],
           reports: [],
           webhooks: [],
+          auditSinks: [],
+          eventSources: [],
           skills: [],
         });
       },
@@ -4548,4 +4728,38 @@ Deno.test("extensionPush: explicit public applied as public does not warn", asyn
   if (last?.kind === "completed") {
     assertEquals(last.data.visibilityWarning, undefined);
   }
+});
+
+Deno.test("extensionPushPrepare: audit sinks and event sources need minSwampVersion in the manifest", async () => {
+  const gates = async (manifest: Partial<ExtensionManifest>) => {
+    let gates: string[] = [];
+    await withAcceptanceFixture({
+      "models/a.ts": 'export const model = { type: "@testuser/a" };\n',
+    }, async (dir, paths) => {
+      const input = acceptanceInput(dir, [paths["models/a.ts"]]);
+      const result = await extensionPushPrepare(ctx, makePrepareDeps(), {
+        ...input,
+        manifest: { ...input.manifest, ...manifest },
+        localGates: "collect",
+      });
+      gates = result.gateFailures.map((f) => f.gate)
+        .filter((gate) => gate === "min-swamp-version");
+    });
+    return gates;
+  };
+  assertEquals(await gates({}), []);
+  assertEquals(await gates({ auditSinks: ["s.ts"] }), ["min-swamp-version"]);
+  assertEquals(await gates({ eventSources: ["s.ts"] }), ["min-swamp-version"]);
+  assertEquals(
+    await gates({ auditSinks: ["s.ts"], eventSources: ["s.ts"] }),
+    ["min-swamp-version"],
+  );
+  assertEquals(
+    await gates({
+      auditSinks: ["s.ts"],
+      eventSources: ["s.ts"],
+      minSwampVersion: "20261223.000000.0",
+    }),
+    [],
+  );
 });

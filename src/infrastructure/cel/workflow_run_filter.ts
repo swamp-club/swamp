@@ -241,6 +241,7 @@ const WORKFLOW_RUN_FIELDS: Record<string, string> = {
   triggerSource: "string",
   failedStep: "string",
   failureReason: "string",
+  approvalRejected: "bool",
   inputs: "map",
   tags: "map",
 };
@@ -340,6 +341,7 @@ export interface WorkflowRunFilterContext {
   triggerSource?: string;
   failedStep?: string;
   failureReason?: string;
+  approvalRejected?: boolean;
 }
 
 export function evaluateWorkflowRunFilter(
@@ -360,6 +362,7 @@ export function evaluateWorkflowRunFilter(
     triggerSource: run.triggerSource ?? "",
     failedStep: run.failedStep ?? "",
     failureReason: run.failureReason ?? "",
+    approvalRejected: run.approvalRejected === true,
   };
 
   try {

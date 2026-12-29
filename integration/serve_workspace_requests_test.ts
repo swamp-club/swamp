@@ -22,6 +22,10 @@ import { join } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
 import { waitFor } from "@swamp-club/swamp-testing";
 import "../src/domain/models/models.ts";
+import {
+  hostSwitcherEntries,
+  parseHostWorkspaceList,
+} from "../packages/dashboard/src/client/host_workspace_list.ts";
 import { provisionHostedWorkspace } from "../src/cli/hosted_workspace_provision.ts";
 import { Ceiling } from "../src/domain/access/ceiling.ts";
 import type { DelegationLookup } from "../src/domain/access/delegation_directory.ts";
@@ -30,12 +34,19 @@ import type { Principal } from "../src/domain/access/principal.ts";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import type { DelegationRecord } from "../src/domain/models/access/delegation_model.ts";
 import { workspaceServe } from "../src/domain/serve/managed_serve.ts";
+import { HostRecord } from "../src/domain/serve/host_record.ts";
+import {
+  currentProcessStart,
+  writeHostRecord,
+} from "../src/infrastructure/persistence/host_record_file.ts";
+import type { PendingGrant } from "../src/domain/serve/pending_grant.ts";
 import type { AuditEvent } from "../src/domain/serve_audit/audit_event.ts";
 import { HostedWorkspaceFileRepository } from "../src/infrastructure/persistence/hosted_workspace_file_repository.ts";
 import { scanWorkspaces } from "../src/infrastructure/persistence/hosted_workspace_folder_scan.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import type { HostedWorkspaceRootAccess } from "../src/libswamp/hosted_workspace/deps.ts";
 import type { ConnectionContext } from "../src/serve/handlers/shared.ts";
+import { handleMessage } from "../src/serve/connection.ts";
 import {
   NOT_A_HOST_ROOT_CODE,
   SIGN_IN_NOT_OFFERED_CODE,
@@ -54,6 +65,7 @@ import {
   RegistryProblemLog,
 } from "../src/serve/host/workspace_registration.ts";
 import { createWorkspaceRoster } from "../src/serve/host/workspace_roster.ts";
+import { HostedRepoFacts } from "../src/domain/serve/hosted_repo_facts.ts";
 import type { ListenedServe } from "../src/serve/listening_line.ts";
 import { loadServeConfig } from "../src/serve/serve_config.ts";
 import type {
@@ -103,19 +115,44 @@ const CHANGES = [
   "workspace.delete",
 ] as const;
 
-/** a spawned child is ready at once and exits when asked */
+const REPO_FACTS = HostedRepoFacts.parse({
+  deploymentMode: "durable",
+  datastoreKind: "@swamp/s3-datastore",
+  datastoreFormat: "v3",
+  vaultKinds: ["local_encryption"],
+  extensions: [{ name: "@swamp/git", version: "2026.10.23.1" }],
+  extensionsTotal: 1,
+})!;
+
+/** a spawned child reports its repo, is ready at once, or once approved when it asks, and exits when asked */
 class CountingPort implements ServeProcessPort {
   spawned: string[] = [];
-  spawn(spec: Parameters<ServeProcessPort["spawn"]>[0]): ServeChild {
+  asks: PendingGrant | null = null;
+  approve: () => void = () => {};
+  spawn(...[spec, events]: Parameters<ServeProcessPort["spawn"]>): ServeChild {
     this.spawned.push(spec.id.kind === "workspace" ? spec.id.name : "root");
+    const ready = Promise.withResolvers<void>();
+    const { asks } = this;
+    if (asks === null) ready.resolve();
+    else {
+      queueMicrotask(() => events?.onGrant?.(asks));
+      this.approve = () => {
+        events?.onGrant?.(null);
+        ready.resolve();
+      };
+    }
     const exited = Promise.withResolvers<ServeChildExit>();
-    const exit = () => exited.resolve({ code: 0, stderrTail: [] });
+    queueMicrotask(() => events?.onRepoFacts?.(REPO_FACTS));
+    const exit = () => {
+      ready.reject(new Error("exited"));
+      exited.resolve({ code: 0, stderrTail: [] });
+    };
     return {
       listening: Promise.resolve<ListenedServe>({
         port: 40_000,
         authMode: "oauth",
       }),
-      ready: Promise.resolve(),
+      ready: ready.promise,
       exited: exited.promise,
       terminate: exit,
       reload: () => {},
@@ -152,7 +189,11 @@ async function withRoot(fn: (root: Root) => Promise<void>): Promise<void> {
     const configDir = join(hostDir, "config");
     const store = hostWorkspaceStore({ dataDir, configDir });
     const port = new CountingPort();
-    const statusWriter = createStatusWriter({ workspacesDir, retryMs: 10 });
+    const statusWriter = createStatusWriter({
+      workspacesDir,
+      retryMs: 10,
+      consoleFiles: true,
+    });
     const supervisor = createServeSupervisor({
       processPort: port,
       onStatus: (status) => statusWriter.report(status),
@@ -218,7 +259,12 @@ async function withRoot(fn: (root: Root) => Promise<void>): Promise<void> {
         rescan: async () => {
           const scan = await scanWorkspaces(workspacesDir);
           const reads = await readWantedFiles(wantedRepository, scan);
-          reconciler.reconcile(scan, reads, await roster.read(reads));
+          reconciler.reconcile(
+            scan,
+            reads,
+            await roster.read(reads),
+            new Map(),
+          );
         },
         tokenCtx: () =>
           createServeCtx(repo, [ROOT_ADMIN_GRANT("alice")], {
@@ -400,6 +446,47 @@ Deno.test("serve workspace requests: a caller acting through an integration whos
   });
 });
 
+Deno.test("serve workspace requests: the dashboard switcher reads the root's list as each workspace's name and state, and a resumed workspace changes state at the next read", async () => {
+  await withRoot(async (root) => {
+    const ctx = root.ctx();
+    for (const name of ["edge-dns", "cost"]) {
+      await sendRequest(ctx, request("workspace.create", name), ALICE);
+    }
+    await root.rescan();
+    const dashboard = { client: "direct:dashboard" };
+    const read = async () =>
+      parseHostWorkspaceList(
+        (await sendRequest(ctx, request("workspace.list"), BOB, dashboard))
+          .find((f) => f.type === "workspace.list")?.payload,
+      );
+    // each state comes from a status file written after the rescan returns
+    await waitFor(
+      async () => (await read())?.every((w) => w.state !== null) === true,
+      "both workspaces listed with a state",
+    );
+    const first = await read();
+    assertEquals(first?.map((w) => w.name), ["cost", "edge-dns"]);
+    assert(first?.every((w) => w.state !== "ready"));
+    assertEquals(
+      hostSwitcherEntries("edge-dns", first).map((e) => e.href),
+      ["/dashboard/", "/dashboard/w/cost/", "/dashboard/w/edge-dns/"],
+    );
+
+    await sendRequest(ctx, request("workspace.resume", "edge-dns"), ALICE);
+    await root.rescan();
+    await waitFor(
+      async () =>
+        (await read())?.find((w) => w.name === "edge-dns")?.state === "ready",
+      "edge-dns listed ready",
+    );
+    const after = await read();
+    assertEquals(
+      after?.find((w) => w.name === "cost")?.state,
+      first?.[0].state,
+    );
+  });
+});
+
 Deno.test("serve workspace requests: a serve that is not a host's root refuses every request", async () => {
   await withRoot(async (root) => {
     const ctx = root.ctx({ hostedWorkspaces: undefined });
@@ -411,6 +498,93 @@ Deno.test("serve workspace requests: a serve that is not a host's root refuses e
       assertStringIncludes(error?.message ?? "", "root of a swamp serve host");
     }
     assertEquals((await scanWorkspaces(root.workspacesDir)).wantedFiles, []);
+  });
+});
+
+/** the fixture's root as the host runs it with the gate on */
+function consoleCtx(
+  root: Root,
+  options: ServeCtxOptions = {},
+): ConnectionContext {
+  const consoleRoot = hostRootWorkspaces(
+    { dir: root.workspacesDir, address: HOST_ADDRESS, console: true },
+    {},
+    () => ROOT_ACCESS,
+    () => root.hosted.services.workspaceStore,
+    () => root.hosted.services.placement,
+  )!;
+  return root.ctx({
+    hostedWorkspaces: { ...root.hosted, hostRecord: consoleRoot.hostRecord },
+    ...options,
+  });
+}
+
+async function writeLiveHostRecord(stateDir: string): Promise<void> {
+  const processStart = currentProcessStart();
+  await writeHostRecord(
+    stateDir,
+    HostRecord.starting({
+      pid: Deno.pid,
+      ...(processStart !== undefined ? { processStart } : {}),
+      version: "20261217.0.0",
+      capabilities: ["attached-start"],
+      address: HOST_ADDRESS,
+      startedBy: "daemon",
+    }).listening(),
+  );
+}
+
+Deno.test("serve workspace requests: a console root answers host.get from its state folder to a caller who is not a root admin, with no pid", async () => {
+  await withRoot(async (root) => {
+    const ctx = consoleCtx(root);
+    assertEquals(
+      reply(await sendRequest(ctx, request("host.get"), BOB), "host.get"),
+      { kind: "absent" },
+    );
+    await writeLiveHostRecord(root.workspacesDir);
+    const data = reply(
+      await sendRequest(ctx, request("host.get"), BOB),
+      "host.get",
+    );
+    assertEquals(data.kind, "found");
+    assertEquals(data.address, HOST_ADDRESS);
+    assertEquals(data.startedBy, "daemon");
+    assertEquals(data.state, "listening");
+    assertEquals(data.live, true);
+    assertEquals("pid" in data, false);
+    assertEquals(data.capabilities, ["attached-start"]);
+  });
+});
+
+Deno.test("serve workspace requests: host.get reaches a caller under an integration ceiling that names nothing", async () => {
+  await withRoot(async (root) => {
+    await writeLiveHostRecord(root.workspacesDir);
+    const ctx = consoleCtx(root, {
+      integrations: {
+        standingOf: () => ({ kind: "active", ceiling: Ceiling.empty() }),
+      },
+    });
+    const data = reply(
+      await sendRequest(ctx, request("host.get"), ALICE, {
+        client: "integration:dash",
+      }),
+      "host.get",
+    );
+    assertEquals(data.kind, "found");
+  });
+});
+
+Deno.test("serve workspace requests: an ungated root and a serve that is no root refuse host.get", async () => {
+  await withRoot(async (root) => {
+    await writeLiveHostRecord(root.workspacesDir);
+    for (
+      const ctx of [root.ctx(), root.ctx({ hostedWorkspaces: undefined })]
+    ) {
+      const error = errorFrame(
+        await sendRequest(ctx, request("host.get"), ALICE),
+      )?.error;
+      assertEquals(error?.code, NOT_A_HOST_ROOT_CODE);
+    }
   });
 });
 
@@ -508,7 +682,7 @@ Deno.test("serve workspace requests: sign-in tells no one which workspaces exist
   });
 });
 
-Deno.test("serve workspace requests: sign-in is refused to an integration, a worker, a socket with no token expiry, a none-mode root and a serve that is no root", async () => {
+Deno.test("serve workspace requests: sign-in is refused to an integration, an agent, a worker, a socket with no token expiry, a none-mode root and a serve that is no root", async () => {
   await withRoot(async (root) => {
     const ctx = root.ctx();
     await sendRequest(ctx, request("workspace.create", "edge-dns"), ALICE);
@@ -517,6 +691,13 @@ Deno.test("serve workspace requests: sign-in is refused to an integration, a wor
         SIGN_IN_REFUSED_FOR_INTEGRATION_CODE,
         sendRequest(ctx, request("workspace.sign-in", "edge-dns"), ALICE, {
           client: "integration:dash",
+          login: ALICE_LOGIN,
+        }),
+      ],
+      [
+        SIGN_IN_REFUSED_FOR_INTEGRATION_CODE,
+        sendRequest(ctx, request("workspace.sign-in", "edge-dns"), ALICE, {
+          agent: "helper",
           login: ALICE_LOGIN,
         }),
       ],
@@ -556,6 +737,13 @@ Deno.test("serve workspace requests: sign-in is refused to an integration, a wor
     for (const [code, frames] of cases) {
       assertEquals(errorFrame(await frames)?.error?.code, code);
     }
+    const wording = async (which: number) =>
+      errorFrame(await cases[which][1])?.error?.message;
+    assertEquals(
+      await wording(0),
+      "A caller acting through an integration or a delegation cannot sign in to a workspace.",
+    );
+    assertEquals(await wording(1), "An agent cannot sign in to a workspace.");
     assertEquals(root.hosted.signInCodes.size, 0);
   });
 });
@@ -892,7 +1080,7 @@ async function canI(
     payload.decisions.every((d) => d.effect === "allow");
 }
 
-Deno.test("serve workspace requests: access can-i answers as the requests do for workspace grants, and lists no grant for a root admin's fallback", async () => {
+Deno.test("serve workspace requests: access can-i answers as the requests do for workspace grants, a root admin's fallback included", async () => {
   await withRoot(async (root) => {
     await seed(root, "data-x", "data-y", "ops-x");
     const grants = [
@@ -930,7 +1118,7 @@ Deno.test("serve workspace requests: access can-i answers as the requests do for
         `${action} ${name} through the integration`,
       );
     }
-    assertEquals(await canI(ctx, ALICE, "admin", "ops-x"), false);
+    assertEquals(await canI(ctx, ALICE, "admin", "ops-x"), true);
     assertEquals(
       await admittedTo(ctx, "workspace.suspend", "ops-x", ALICE),
       true,
@@ -1084,5 +1272,325 @@ Deno.test("serve workspace requests: while the registry cannot be read, an impor
       ),
     ) as Record<string, unknown>;
     assertEquals(wanted.wanted, "suspended");
+  });
+});
+
+/** a console root whose services read the logs in the fixture's state folder */
+function consoleLogCtx(root: Root): ConnectionContext {
+  const consoleRoot = hostRootWorkspaces(
+    { dir: root.workspacesDir, address: HOST_ADDRESS, console: true },
+    {},
+    () => ROOT_ACCESS,
+    () => root.hosted.services.workspaceStore,
+    () => root.hosted.services.placement,
+  )!;
+  return root.ctx({
+    hostedWorkspaces: {
+      ...root.hosted,
+      console: true,
+      services: { ...root.hosted.services, logs: consoleRoot.services.logs },
+    },
+  });
+}
+
+/** one connection, sending frames itself, so a follow can stay open */
+function openConnection(ctx: ConnectionContext) {
+  const sent: Frame[] = [];
+  const socket = {
+    readyState: WebSocket.OPEN,
+    bufferedAmount: 0,
+    send: (data: string) => sent.push(JSON.parse(data) as Frame),
+    close() {},
+  } as unknown as WebSocket;
+  const active = new Map<string, AbortController>();
+  return {
+    active,
+    frames: (id: string) => sent.filter((frame) => frame.id === id),
+    send: (message: Record<string, unknown>) =>
+      handleMessage(
+        socket,
+        ctx,
+        active,
+        new MessageEvent("message", { data: JSON.stringify(message) }),
+        ALICE,
+      ),
+  };
+}
+
+Deno.test("serve workspace requests: workspace.log is audited once its tail is sent, a cancel ends its follow, and a follow's end leaves a later request with that id audited as its own", async () => {
+  await withRoot(async (root) => {
+    const ctx = consoleLogCtx(root);
+    reply(
+      await sendRequest(ctx, request("workspace.create", "edge-dns"), ALICE),
+      "workspace.create",
+    );
+    const wanted = await new HostedWorkspaceFileRepository(root.workspacesDir)
+      .findByName("edge-dns");
+    assert(wanted.kind === "found" && wanted.workspace.folder !== null);
+    const logs = join(root.workspacesDir, "logs", "workspaces");
+    await Deno.mkdir(logs, { recursive: true });
+    await Deno.writeTextFile(
+      join(logs, "edge-dns.owner"),
+      await Deno.realPath(wanted.workspace.folder),
+    );
+    await Deno.writeTextFile(
+      join(logs, "edge-dns.log"),
+      `${
+        JSON.stringify({
+          time: "2026-12-01T10:00:00.000Z",
+          source: "record",
+          level: "info",
+          message: "one",
+        })
+      }\n`,
+    );
+    const audit = recordAudit(ctx);
+    const logAudit = (id: string) =>
+      audit.filter((e) => e.action === "workspace.log" && e.requestId === id);
+    const connection = openConnection(ctx);
+
+    const cancelled = crypto.randomUUID();
+    const done = connection.send({
+      type: "workspace.log",
+      id: cancelled,
+      payload: { name: "edge-dns", follow: true },
+    });
+    await waitFor(
+      () => connection.frames(cancelled).length > 0,
+      "the tail is sent",
+    );
+    await waitFor(() => logAudit(cancelled).length > 0, "the read is audited");
+    assertEquals(
+      (connection.frames(cancelled)[0].payload as {
+        data: { lines: { message: string }[]; following: boolean };
+      }).data.lines.map((l) => l.message),
+      ["one"],
+    );
+    assert(connection.active.has(cancelled), "the follow stays open");
+    connection.send({ type: "cancel", id: cancelled });
+    await done;
+    assertEquals(connection.active.has(cancelled), false);
+    assertEquals(
+      connection.frames(cancelled).some((frame) => frame.type === "error"),
+      false,
+    );
+    assertEquals(
+      logAudit(cancelled).map((e) => [e.outcome, e.resourceKind]),
+      [["success", "workspace-log"]],
+    );
+
+    const reused = crypto.randomUUID();
+    const ending = connection.send({
+      type: "workspace.log",
+      id: reused,
+      payload: { name: "edge-dns", follow: true },
+    });
+    await waitFor(
+      () => logAudit(reused).length > 0,
+      "the follow's read is audited",
+    );
+    reply(
+      await sendRequest(ctx, request("workspace.delete", "edge-dns"), ALICE),
+      "workspace.delete",
+    );
+    await ending;
+    assertEquals(
+      (connection.frames(reused).at(-1) as { error?: { code: string } })
+        .error?.code,
+      "log_follow_ended",
+    );
+    reply(
+      await sendRequest(ctx, request("workspace.create", "other-ws"), ALICE),
+      "workspace.create",
+    );
+    // a later request may reuse the id once the follow has ended
+    await connection.send({
+      type: "workspace.log",
+      id: reused,
+      payload: { name: "other-ws" },
+    });
+    assertEquals(connection.frames(reused).at(-1)?.type, "workspace.log");
+    assertEquals(logAudit(reused).map((e) => e.outcome), [
+      "success",
+      "success",
+    ]);
+  });
+});
+
+Deno.test("serve workspace requests: a console root sends what the host knows of a serve and its repo, and its folder to a root admin alone", async () => {
+  await withRoot(async (root) => {
+    const folder = await root.importRepo("data-x");
+    const ctx = root.ctx({
+      hostedWorkspaces: {
+        ...root.hosted,
+        console: true,
+        services: { ...root.hosted.services, attachedStart: true },
+      },
+      integrations: WORKSPACE_INTEGRATION,
+      delegations: CONSENTED_TO_WORKSPACES,
+    }, [
+      workspaceGrant(BOB, ["read"], "data-*"),
+      // a ceiling takes away the root admin's fallback, so the app needs its own way in
+      workspaceGrant(ALICE, ["read"], "data-*"),
+    ]);
+    const get = async (principal: Principal, client?: string) =>
+      reply(
+        await sendRequest(ctx, request("workspace.get", "data-x"), principal, {
+          client,
+        }),
+        "workspace.get",
+      );
+    reply(
+      await sendRequest(ctx, request("workspace.resume", "data-x"), ALICE),
+      "workspace.resume",
+    );
+    await root.rescan();
+    await waitFor(
+      async () => (await get(BOB)).state === "ready",
+      "the workspace to be ready",
+    );
+    const seen = await get(BOB);
+    assertEquals(seen.authMode, "oauth");
+    assertEquals(typeof seen.upSince, "string");
+    assertEquals([seen.lastExit, seen.refusal], [null, null]);
+    const { reportedAt, ...repo } = seen.repo as Record<string, unknown>;
+    assertEquals(repo, { ...REPO_FACTS.toJSON() });
+    assertEquals(typeof reportedAt, "string");
+    assertEquals("folder" in seen, false, "read alone does not show a path");
+    assertEquals(JSON.stringify(seen).includes(folder), false);
+    assertEquals((await get(ALICE)).folder, folder);
+    assertEquals(
+      "folder" in await get(ALICE, "integration:app"),
+      false,
+      "an app a root admin uses is held to its ceiling",
+    );
+    const listed = await sendRequest(ctx, request("workspace.list"), ALICE);
+    assertEquals(JSON.stringify(listed).includes(folder), false);
+    assertEquals(JSON.stringify(listed).includes("s3-datastore"), false);
+  });
+});
+
+Deno.test("serve workspace requests: a root admin creates a workspace, is given its approval's code, and sees it ready; no one else is given the code", async () => {
+  await withRoot(async (root) => {
+    const ctx = root.ctx({
+      hostedWorkspaces: {
+        ...root.hosted,
+        console: true,
+        services: { ...root.hosted.services, attachedStart: true },
+      },
+      integrations: WORKSPACE_INTEGRATION,
+      delegations: CONSENTED_TO_WORKSPACES,
+    }, [
+      workspaceGrant(BOB, ["read"], "data-*"),
+      workspaceGrant(ALICE, ["read", "admin"], "data-*"),
+    ]);
+    const audit = recordAudit(ctx);
+    const CODE = "WXYZ-1234";
+    const url = `https://club.example/device?user_code=${CODE}`;
+    const expiresAt = new Date(Date.now() + 900_000).toISOString();
+    root.port.asks = { url, userCode: CODE, expiresAt };
+    type Seen = Record<string, unknown>;
+    const get = async (principal: Principal, client?: string): Promise<Seen> =>
+      reply(
+        await sendRequest(ctx, request("workspace.get", "data-x"), principal, {
+          client,
+        }),
+        "workspace.get",
+      );
+    const listed = async (principal: Principal, client?: string) =>
+      (reply(
+        await sendRequest(ctx, request("workspace.list"), principal, {
+          client,
+        }),
+        "workspace.list",
+      ).workspaces as Seen[]).find((w) => w.name === "data-x");
+    reply(
+      await sendRequest(ctx, request("workspace.create", "data-x"), ALICE),
+      "workspace.create",
+    );
+    reply(
+      await sendRequest(ctx, request("workspace.resume", "data-x"), ALICE),
+      "workspace.resume",
+    );
+    await root.rescan();
+    await waitFor(
+      async () => (await get(ALICE)).approval != null,
+      "the approval to reach the root",
+    );
+
+    const seen = await get(ALICE);
+    assertEquals(seen.state, "starting");
+    const { secondsLeft, ...approval } = seen.approval as Seen;
+    assertEquals(approval, {
+      code: CODE,
+      url,
+      host: "club.example",
+      link: url,
+    });
+    assert(typeof secondsLeft === "number" && secondsLeft > 800);
+    assertEquals(
+      (await listed(ALICE))?.allowed,
+      { suspend: true, resume: true, delete: true, approve: true },
+    );
+
+    const others: [string, Principal, string?][] = [
+      ["read alone", BOB],
+      ["an app a root admin uses", ALICE, "integration:app"],
+    ];
+    for (const [who, principal, client] of others) {
+      const detail = await get(principal, client);
+      const row = await listed(principal, client);
+      assertEquals("approval" in detail, false, who);
+      assertEquals(detail.approvalExpiresAt, expiresAt, who);
+      assertEquals((row?.allowed as Seen).approve, false, who);
+      assertEquals(JSON.stringify([detail, row]).includes(CODE), false, who);
+    }
+    assertEquals(
+      JSON.stringify(await listed(ALICE)).includes(CODE),
+      false,
+      "the list never has the code",
+    );
+    assertEquals(JSON.stringify(audit).includes(CODE), false);
+
+    root.port.approve();
+    await waitFor(
+      async () => (await get(ALICE)).state === "ready",
+      "the workspace to be ready",
+    );
+    assertEquals((await get(ALICE)).approval, null);
+    assertEquals((await get(ALICE)).approvalExpiresAt, null);
+    assertEquals(root.port.spawned, ["data-x"], "the wait was no restart");
+  });
+});
+
+Deno.test("serve workspace requests: a root admin with no other grant may give an approval, and a page off the root's provider is no link", async () => {
+  await withRoot(async (root) => {
+    const ctx = root.ctx({
+      hostedWorkspaces: {
+        ...root.hosted,
+        console: true,
+        services: { ...root.hosted.services, attachedStart: true },
+      },
+    });
+    root.port.asks = {
+      url: "https://evil.example/device",
+      userCode: "ABCD",
+      expiresAt: new Date(Date.now() + 900_000).toISOString(),
+    };
+    for (const type of ["workspace.create", "workspace.resume"]) {
+      reply(await sendRequest(ctx, request(type, "edge-dns"), ALICE), type);
+    }
+    await root.rescan();
+    let approval: Record<string, unknown> | null = null;
+    await waitFor(async () => {
+      const seen = reply(
+        await sendRequest(ctx, request("workspace.get", "edge-dns"), ALICE),
+        "workspace.get",
+      );
+      approval = seen.approval as Record<string, unknown> | null;
+      return approval !== null;
+    }, "the approval to reach the root");
+    assertEquals(approval!["link"], null);
+    assertEquals(approval!["host"], "evil.example");
   });
 });

@@ -17,10 +17,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { consumeStream } from "../../libswamp/stream.ts";
 import type { IssueCreateEvent } from "../../libswamp/issues/create.ts";
+import type {
+  IssueCommentData,
+  IssueCommentEvent,
+} from "../../libswamp/issues/comment.ts";
+import { UserError } from "../../domain/errors.ts";
 import {
+  createIssueCommentRenderer,
   createIssueCreateRenderer,
   renderExtensionRepositoryHandoff,
   renderRedactionNotice,
@@ -301,4 +307,66 @@ Deno.test("renderRedactionSkipped (json): emits skipped marker on stderr", () =>
 
 Deno.test("renderRedactionSkipped (log): runs without error", () => {
   renderRedactionSkipped("log");
+});
+
+async function* commentStream(
+  data: IssueCommentData,
+): AsyncGenerator<IssueCommentEvent> {
+  yield { kind: "completed", data };
+}
+
+const REFUSED_CLOSE: IssueCommentData = {
+  issueNumber: 42,
+  commentId: "ripple-123",
+  url: "https://swamp-club.com/lab/42",
+  statusError:
+    'Issue #42 cannot be closed: Cannot close issue in terminal status "shipped".',
+  statusErrorCode: "invalid_transition",
+};
+
+Deno.test("issue_comment renderer (json): a refused status change prints the posted ripple, then fails with its code", async () => {
+  const renderer = createIssueCommentRenderer("json");
+  let error: UserError | undefined;
+  const output = await captureConsoleLog(async () => {
+    error = await assertRejects(
+      () => consumeStream(commentStream(REFUSED_CLOSE), renderer.handlers()),
+      UserError,
+    );
+  });
+  const printed = JSON.parse(output);
+  assertEquals(printed.commentId, "ripple-123");
+  assertEquals(printed.statusErrorCode, "invalid_transition");
+  assertEquals(error?.code, "invalid_transition");
+  assertStringIncludes(error!.message, "Ripple posted on issue #42");
+  assertStringIncludes(error!.message, "terminal status");
+});
+
+Deno.test("issue_comment renderer (log): a refused status change fails with its code", async () => {
+  const renderer = createIssueCommentRenderer("log");
+  const error = await assertRejects(
+    () =>
+      consumeStream(
+        commentStream({ ...REFUSED_CLOSE, statusErrorCode: "forbidden" }),
+        renderer.handlers(),
+      ),
+    UserError,
+  );
+  assertEquals(error.code, "forbidden");
+  assertStringIncludes(error.message, "Ripple posted on issue #42");
+});
+
+Deno.test("issue_comment renderer (json): a status change that landed completes without an error", async () => {
+  const renderer = createIssueCommentRenderer("json");
+  const output = await captureConsoleLog(() =>
+    consumeStream(
+      commentStream({
+        issueNumber: 42,
+        commentId: "ripple-123",
+        url: "https://swamp-club.com/lab/42",
+        statusChanged: "closed",
+      }),
+      renderer.handlers(),
+    )
+  );
+  assertEquals(JSON.parse(output).statusChanged, "closed");
 });

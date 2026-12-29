@@ -95,8 +95,14 @@ export interface ModelMethodRunPayload {
   runtimeTags?: Record<string, string>;
   typeArg?: string;
   definitionName?: string;
-  /** Refuses the run unless the behavior it acts on is of this type. */
-  expectedType?: string;
+  /**
+   * Tags set on the definition when a direct run creates it. Only send to a
+   * server whose `server.version` reply lists `definition-tags`; an older
+   * server ignores them and creates an untagged behavior.
+   */
+  definitionTags?: Record<string, string>;
+  /** Refuses the run unless the behavior it acts on is of this type, or one of these. */
+  expectedType?: string | string[];
   skipAllReports?: boolean;
   skipReportNames?: string[];
   skipReportLabels?: string[];
@@ -118,6 +124,12 @@ export interface ModelMethodRunPayload {
 
 export interface DataGetPayload {
   modelIdOrName?: string;
+  /**
+   * With `modelIdOrName`, read the behavior of this type only, for a name
+   * behaviors of several types share (a federation member's
+   * `swamp/serve-share` beside its `swamp/serve-member`).
+   */
+  modelType?: string;
   dataName?: string;
   workflowName?: string;
   runId?: string;
@@ -143,6 +155,8 @@ export interface DataQueryPayload {
 
 export interface DataListPayload {
   modelIdOrName?: string;
+  /** read the behavior of this type only, for a name several types share */
+  modelType?: string;
   workflowName?: string;
   runId?: string;
   typeFilter?: string;
@@ -167,17 +181,39 @@ export interface DataSearchPayload {
 
 export interface DataVersionsPayload {
   modelIdOrName: string;
+  /** read the behavior of this type only, for a name several types share */
+  modelType?: string;
   dataName: string;
+}
+
+export interface ModelLifecycleHistoryPayload {
+  modelIdOrName: string;
+  /** 1 to 500; 50 when absent */
+  limit?: number;
+  /** only versions older than this; pass a reply's nextBefore for the next page */
+  before?: number;
 }
 
 export interface DataDeletePayload {
   modelIdOrName: string;
+  /**
+   * act on the behavior of this type only, for a name several types share;
+   * send only to a server advertising the data-model-type capability
+   */
+  modelType?: string;
   dataName: string;
   version?: number;
+  /** delete a result a surviving log still shows */
+  force?: boolean;
 }
 
 export interface DataRenamePayload {
   modelIdOrName: string;
+  /**
+   * act on the behavior of this type only, for a name several types share;
+   * send only to a server advertising the data-model-type capability
+   */
+  modelType?: string;
   oldName: string;
   newName: string;
 }
@@ -186,12 +222,18 @@ export interface DataRenamePayload {
 
 export interface ModelGetPayload {
   modelIdOrName: string;
+  /** asks for the stored definition, which a caller who may not edit never gets */
+  withDefinition?: boolean;
+  /** adds the applying lifecycle's graph, as type describe shows it, to lifecycle */
+  withLifecycleGraph?: boolean;
 }
 
 export interface ModelCreatePayload {
   typeArg: string;
   name?: string;
   globalArguments?: Record<string, unknown>;
+  /** Only send to a server whose `server.version` reply lists `definition-tags`. */
+  tags?: Record<string, string>;
 }
 
 export interface ModelDeletePayload {
@@ -202,6 +244,10 @@ export interface ModelDeletePayload {
 export interface ModelSearchPayload {
   query?: string;
   includeInternal?: boolean;
+  /** only behaviors in one of these lifecycle states; experimental */
+  state?: string[];
+  /** with state, runs adopt where the caller may run the behavior */
+  adopt?: boolean;
 }
 
 export interface ModelMethodDescribePayload {
@@ -285,6 +331,10 @@ export interface ModelEvaluatePayload {
 
 export interface WorkflowGetPayload {
   workflowIdOrName: string;
+  /** asks for the stored definition too */
+  withDefinition?: boolean;
+  /** asks for the effective run retention; an older serve leaves it out */
+  withRunRetention?: boolean;
 }
 
 export interface WorkflowSearchPayload {
@@ -293,6 +343,8 @@ export interface WorkflowSearchPayload {
   limit?: number;
   /** Number of authorized workflows to skip before the page. */
   offset?: number;
+  /** Only workflows with guidance, counted before paging. */
+  hasGuidance?: boolean;
 }
 
 export interface WorkflowHistoryGetPayload {
@@ -479,6 +531,7 @@ export interface WorkflowSchemaPayload {
 }
 
 export interface WorkflowApprovePayload {
+  idempotencyKey?: string;
   workflowIdOrName: string;
   stepName: string;
   jobName?: string;
@@ -491,6 +544,7 @@ export interface WorkflowApprovePayload {
 }
 
 export interface WorkflowRejectPayload {
+  idempotencyKey?: string;
   workflowIdOrName: string;
   stepName: string;
   jobName?: string;
@@ -583,6 +637,20 @@ export interface VaultAnnotatePayload {
 }
 
 // ── Server admin ─────────────────────────────────────────────────────────
+
+/** Needs `files:read`, and a `files:` pattern matching the path. */
+export interface FileReadPayload {
+  path: string;
+  /** "text" (the default) must be UTF-8; "bytes" comes back as base64. */
+  encoding?: "text" | "bytes";
+  /** When it matches the file's digest, the reply carries no content. */
+  ifDigest?: string;
+}
+
+export interface FileListPayload {
+  /** Leave out for all of the app's own `files:` patterns. */
+  patterns?: string[];
+}
 
 export interface WorkerListPayload {
   showAll?: boolean;
@@ -729,6 +797,8 @@ export interface TriggerCatchUp {
 
 export interface EffectiveTrigger {
   readonly schedule: string | null;
+  /** the zone schedule is read in; null is the serve host's zone */
+  readonly timezone: string | null;
   readonly inputs: Record<string, unknown>;
   readonly catchUp: TriggerCatchUp | null;
 }
@@ -738,10 +808,17 @@ export interface WorkflowTriggerGetResult {
   readonly builtIn: EffectiveTrigger | null;
   readonly override: {
     readonly schedule?: string;
+    readonly timezone?: string;
     readonly inputs?: Record<string, unknown>;
     readonly catchUp?: TriggerCatchUp;
   } | null;
   readonly effective: EffectiveTrigger;
+  /** the workflow's own signal trigger; serve.yaml cannot override one */
+  readonly signal?: {
+    readonly key: string;
+    readonly scope?: string;
+    readonly inputs: Record<string, unknown>;
+  };
 }
 
 // ── Server admin ─────────────────────────────────────────────────────────
@@ -762,6 +839,11 @@ export type ServerRequest =
   | { type: "data.list"; id: string; payload: DataListPayload }
   | { type: "data.search"; id: string; payload?: DataSearchPayload }
   | { type: "data.versions"; id: string; payload: DataVersionsPayload }
+  | {
+    type: "model.lifecycle.history";
+    id: string;
+    payload: ModelLifecycleHistoryPayload;
+  }
   | { type: "data.delete"; id: string; payload: DataDeletePayload }
   | { type: "data.rename"; id: string; payload: DataRenamePayload }
   // Model operations
@@ -880,6 +962,18 @@ export type ServerRequest =
   | { type: "data.subscribe"; id: string; payload: DataSubscribePayload }
   // Server admin
   | { type: "worker.list"; id: string; payload?: WorkerListPayload }
+  | { type: "file.read"; id: string; payload: FileReadPayload }
+  | { type: "file.list"; id: string; payload?: FileListPayload }
+  | {
+    type: "federation.member.list";
+    id: string;
+    payload?: Record<string, never>;
+  }
+  | {
+    type: "federation.member.get";
+    id: string;
+    payload: FederationMemberGetPayload;
+  }
   | { type: "worker.queue.list"; id: string }
   | { type: "worker.lease.list"; id: string; payload?: WorkerLeaseListPayload }
   | { type: "datastore.status"; id: string }
@@ -973,6 +1067,8 @@ export interface AccessCanIDecision {
    * `approve` or `signal` through `run`, `tag` through `write`.
    */
   impliedBy?: "run" | "write";
+  /** no grant decided the request; admin on access:* allows it */
+  adminFallback?: true;
 }
 
 export interface AccessCanIResponse {
@@ -987,6 +1083,8 @@ export interface AccessCanIResponse {
   tagRequiresExplicitGrant?: boolean;
   /** For a concrete vault and read or write; absent otherwise. */
   runVaultAccess?: RunVaultAccessReport;
+  /** a listing: the principal holds admin on access:* */
+  adminFallback?: true;
 }
 
 export interface AccessReloadFileResult {
@@ -1049,6 +1147,7 @@ export type ServerMessage =
   | { type: "data.list"; id: string; payload: DataResponse }
   | { type: "data.search"; id: string; payload: DataResponse }
   | { type: "data.versions"; id: string; payload: DataResponse }
+  | { type: "model.lifecycle.history"; id: string; payload: DataResponse }
   | { type: "data.delete"; id: string; payload: DataResponse }
   | { type: "data.rename"; id: string; payload: DataResponse }
   // Model responses
@@ -1129,6 +1228,18 @@ export type ServerMessage =
   | { type: "run.interrupted"; id: string; payload: RunInterruptedReply }
   // Server admin responses
   | { type: "worker.list"; id: string; payload: DataResponse }
+  | { type: "file.read"; id: string; payload: FileReadReply }
+  | { type: "file.list"; id: string; payload: FileListReply }
+  | {
+    type: "federation.member.list";
+    id: string;
+    payload: FederationMemberListReply;
+  }
+  | {
+    type: "federation.member.get";
+    id: string;
+    payload: FederationMemberGetReply;
+  }
   | { type: "worker.queue.list"; id: string; payload: DataResponse }
   | { type: "worker.lease.list"; id: string; payload: DataResponse }
   | { type: "datastore.status"; id: string; payload: DataResponse }
@@ -1171,14 +1282,16 @@ export type WorkflowRunEvent =
     /** set on a nested run's started event; track a run by the one without it */
     parentRunId?: string;
     workflowName: string;
+    /** the run record's start, kept when a continued run sends started again */
+    startedAt?: string;
     jobs?: WorkflowRunJobInfo[];
     /** an idempotent retry answered with the first start's run */
     replayed?: boolean;
   }
-  | { kind: "job_started"; jobId: string }
+  | { kind: "job_started"; jobId: string; startedAt?: string }
   | { kind: "job_completed"; jobId: string; status: string }
   | { kind: "job_skipped"; jobId: string }
-  | { kind: "step_started"; jobId: string; stepId: string }
+  | { kind: "step_started"; jobId: string; stepId: string; startedAt?: string }
   | { kind: "step_completed"; jobId: string; stepId: string }
   | { kind: "step_skipped"; jobId: string; stepId: string }
   | {
@@ -1229,6 +1342,15 @@ export type WorkflowRunEvent =
     stepId: string;
     modelName: string;
     envVars: Array<{ path: string; envVar: string }>;
+    message: string;
+  }
+  | {
+    /** the behavior existed, so the step's definitionTags were not set on it */
+    kind: "definition_tags_not_applied";
+    jobId: string;
+    stepId: string;
+    definitionName: string;
+    tagKeys: string[];
     message: string;
   }
   | {
@@ -1305,7 +1427,7 @@ export interface SuspendedGate {
   /** the run waits on a suspended child run; jobId and stepId are the nested step */
   nested?: { workflowName: string; runId: string };
   /** the run waits for a signal at jobId and stepId */
-  wait?: { id: string; deadline: string; key?: string };
+  wait?: { id: string; deadline: string; key?: string; scope?: string };
   /** open signal waits held by nested runs, each at the run that has to act */
   nestedSignalWaits?: NestedSignalWaitData[];
 }
@@ -1319,6 +1441,7 @@ export interface NestedSignalWaitData {
   waitId: string;
   deadline: string;
   key?: string;
+  scope?: string;
 }
 
 export interface WorkflowRunJobInfo {
@@ -1371,6 +1494,12 @@ export type ModelMethodRunEvent =
     definitionPath: string;
   }
   | { kind: "global_args_updated"; definitionName: string }
+  | {
+    kind: "definition_tags_not_applied";
+    definitionName: string;
+    tagKeys: string[];
+    message: string;
+  }
   | {
     kind: "model_resolved";
     modelName: string;
@@ -1474,6 +1603,8 @@ export interface ServerVersionPayload {
 export interface ServerVersionReply {
   version: string;
   gitSha: string;
+  /** The repo's registered workspace name; absent when it is not registered. */
+  workspaceName?: string;
   /** Optional request features this server honours; absent on older servers. */
   capabilities?: string[];
 }
@@ -1521,6 +1652,8 @@ export interface DataGetData {
   };
   createdAt: string;
   size?: number;
+  /** a referenced log's resolved size; size stays the stored pointer's */
+  logicalSize?: number;
   checksum?: string;
   contentPath: string;
   /** Present unless the request set `includeContent: false`. */
@@ -1596,6 +1729,8 @@ export interface DataQueryData {
   total: number;
   limited: boolean;
   specNameHint?: SpecNameHint;
+  /** A query by name that returned records of more than one spec. */
+  warnings?: string[];
   /** With a sort, set when the page filled its limit; pass back as `cursor`. */
   nextCursor?: string;
 }
@@ -1664,6 +1799,40 @@ export interface DataVersionsReply {
   data: DataVersionsData;
 }
 
+/** one recorded transition; a version that could not be read is listed as unreadable */
+export type LifecycleHistoryRecord =
+  | {
+    version: number;
+    state: string;
+    previousState: string | null;
+    method: string | null;
+    /** set with `behavior lifecycle set`, not by a method run */
+    setByHand: boolean;
+    transitionedAt: string;
+    runId?: string;
+    /** per method with a limit, the times it moved the item */
+    counts?: Record<string, number>;
+    /** the run went to a limit's then instead of its to */
+    limited?: true;
+    /** the trigger chain whose run wrote it */
+    chain?: { id: string; depth: number };
+  }
+  | { version: number; unreadable: true };
+
+export interface ModelLifecycleHistoryData {
+  modelId: string;
+  modelName: string;
+  modelType: string;
+  /** newest first */
+  records: LifecycleHistoryRecord[];
+  /** the before for the next page; absent when none are older */
+  nextBefore?: number;
+}
+
+export interface ModelLifecycleHistoryReply {
+  data: ModelLifecycleHistoryData;
+}
+
 // model.get / model.search
 
 export type StalenessState =
@@ -1708,6 +1877,100 @@ export interface ModelGetData {
   globalArgumentsSchema?: object;
   methods?: MethodDescribeData[];
   configuredMethods?: Record<string, { arguments: Record<string, unknown> }>;
+  /**
+   * With `withDefinition`, for a caller who may edit the behavior and only when
+   * it holds no literal sensitive value. Never given to an app.
+   */
+  definition?: Record<string, unknown>;
+  /** Only for a behavior whose type has a lifecycle. */
+  lifecycle?: ModelLifecycleData;
+}
+
+// unexported: a named export would grow the app platform's SDK surface
+interface ModelLifecycleData {
+  /** null when the record cannot be read; error then says so */
+  state: string | null;
+  /** set when the behavior has no record and the lifecycle's adopt gave the state */
+  adopted?: true;
+  /** whose lifecycle applies: the behavior's type, or the extension that attached it */
+  owner?: string;
+  /** the attached lifecycle's select, when it applies to chosen definitions */
+  select?: { name?: string; tags?: Readonly<Record<string, string>> };
+  /** null before the first transition is recorded */
+  since: string | null;
+  isFinal: boolean;
+  /** `to` is empty when the method keeps the state; `requires` marks a condition the gate checks */
+  allowedMethods: { method: string; to: string[]; requires?: true }[];
+  /** a run in progress, or a transition that was lost */
+  pendingTransition?: {
+    method: string;
+    from: string;
+    to: string;
+    startedAt: string;
+    note: string;
+  };
+  error?: string;
+  /** absent when the lifecycle declares none; only swamp serve fires them */
+  timers?: {
+    in: string;
+    after: string;
+    run: string;
+    maxLate?: string;
+    armed: boolean;
+    dueAt?: string;
+  }[];
+  /** absent when no transition has a limit; used counts toward times, then then applies */
+  limits?: {
+    method: string;
+    times: number;
+    used: number;
+    then: string;
+    resetOn?: string[];
+  }[];
+  /** only when withLifecycleGraph asked for it */
+  graph?: {
+    owner: string;
+    select?: { name?: string; tags?: Readonly<Record<string, string>> };
+    states: string[];
+    initial: string;
+    final: string[];
+    transitions: {
+      method: string;
+      from: string[] | "*";
+      to?: string;
+      /** after `times` moves to `to`, the method takes the item to `then` */
+      limit?: { times: number; then: string; resetOn?: readonly string[] };
+      /** checked by the gate after the state check */
+      requires?: { when: string; message?: string };
+    }[];
+    /** mutating methods the type has that no transition names */
+    methodsWithoutTransition: string[];
+    /** transitions naming a method the type does not have */
+    transitionsWithoutMethod: string[];
+    timers?: { in: string; after: string; run: string; maxLate?: string }[];
+    /** `in` is where the trigger actually fires */
+    triggers?: (
+      & {
+        on:
+          | { schedule: string }
+          | { transition: { to: string; type?: string; target?: string } };
+        in: string[];
+      }
+      & (
+        /** the method it runs, or the workflow signal it sends instead */
+        | { run: string; signal?: undefined }
+        | {
+          signal: {
+            workflow: string;
+            key: string;
+            scope?: string;
+            payload?: Readonly<Record<string, unknown>>;
+          };
+          run?: undefined;
+        }
+      )
+    )[];
+  };
 }
 
 export interface ModelGetReply {
@@ -1718,11 +1981,65 @@ export interface ModelSearchItem {
   id: string;
   name: string;
   type: string;
+  description?: string;
+  tags?: Record<string, string>;
+  /** the serve's repo's registered workspace name; never its folder */
+  workspace?: string; /** present only on a search filtered by state */
+  lifecycle?: {
+    /** null when the state cannot be determined; reason says why */
+    state: string | null;
+    noRecord?: true;
+    reason?:
+      | "lifecycle_changed"
+      | "lifecycle_invalid"
+      | "lifecycle_transition_lost"
+      | "lifecycle_not_selected"
+      | "lifecycle_type_unloaded"
+      | "adopt_not_permitted";
+  };
 }
+
+// unexported: a named export would grow the app platform's SDK surface
+type SearchScopeWarning =
+  | {
+    readonly code: "undeclared_lifecycle_state";
+    readonly state: string;
+  }
+  | {
+    readonly code: "contradictory_workspace_filters";
+    readonly workspaces: readonly string[];
+  }
+  | {
+    readonly code: "unknown_workspace";
+    readonly workspace: string;
+    readonly suggestion?: string;
+  }
+  | {
+    readonly code: "workspace_not_searched";
+    readonly workspace: string;
+    readonly scope: "current_repo" | "workspaces";
+    /** current_repo only: the name this repo is registered under, absent when unregistered or unknown */
+    readonly currentWorkspace?: string;
+  }
+  | {
+    readonly code: "named_workspace_skipped";
+    readonly workspace: string;
+    readonly reason: string;
+  }
+  | {
+    readonly code: "foreign_filter";
+    readonly term: string;
+    readonly prefix: string;
+    readonly understoodBy: "behavior" | "workflow";
+  };
 
 export interface ModelSearchData {
   query: string;
   results: ModelSearchItem[];
+  /** absent from an older serve's reply */
+  warnings?: SearchScopeWarning[];
+  /** the --state filter applied, so an empty result can say so */
+  state?: string[];
 }
 
 export interface ModelSearchReply {
@@ -1745,6 +2062,8 @@ export interface ModelOutputSearchItem {
   workflowName?: string;
   workflowRunId?: string;
   stepName?: string;
+  /** a lifecycle refusal's code, such as wrong_state; absent for other runs */
+  errorCode?: string;
 }
 
 export interface ModelOutputSearchData {
@@ -1799,9 +2118,15 @@ export interface WorkflowGetData {
   id: string;
   name: string;
   description?: string;
+  /** For agents: when to use the workflow, and how. */
+  guidance?: { description: string; body: string };
   version: number;
   inputs?: InputsSchema;
-  trigger?: { schedule?: string; inputs?: Record<string, unknown> };
+  trigger?: {
+    schedule?: string;
+    inputs?: Record<string, unknown>;
+    signal?: { key: string; scope?: string; inputs?: Record<string, unknown> };
+  };
   tags: Record<string, string>;
   reports?: ReportSelection;
   jobs: {
@@ -1815,7 +2140,17 @@ export interface WorkflowGetData {
       task: { type: string; [key: string]: unknown };
     }[];
   }[];
-  path: string;
+  /** Relative to the serve's repo; absent for a file outside it. */
+  path?: string;
+  /** With `withDefinition`. Absent from an older serve; never given to an app. */
+  definition?: Record<string, unknown>;
+  /** With `withRunRetention`. Absent from an older serve. */
+  runRetention?: {
+    duration: string;
+    source: "workflow" | "repo" | "default";
+    /** false when only swamp run gc applies it */
+    enforced: boolean;
+  };
 }
 
 export interface WorkflowGetReply {
@@ -1830,12 +2165,25 @@ export interface WorkflowSearchItem {
   stepCount: number;
   hasInputs: boolean;
   trigger?: { schedule?: string; inputs?: Record<string, unknown> };
+  /** The body comes from workflow.get. */
+  guidance?: { description: string };
+  tags?: Record<string, string>;
+  /** What the steps name directly, one level deep; types are normalized. */
+  references?: { definitions: string[]; types: string[]; workflows: string[] };
+  /** Normalized types of the definitions the steps name that the caller may read. */
+  typesFromDefinitions?: string[];
+  /** A step reference held an expression, so it is not in references. */
+  dynamicReferences?: boolean;
+  /** the serve's repo's registered workspace name; never its folder */
+  workspace?: string;
 }
 
 export interface WorkflowSearchData {
   query: string;
   /** The requested page. */
   results: WorkflowSearchItem[];
+  /** absent from an older serve's reply */
+  warnings?: SearchScopeWarning[];
 }
 
 export interface WorkflowSearchReply {
@@ -1862,6 +2210,8 @@ export interface WorkflowRunSearchItem {
   triggerSource?: string;
   failedStep?: string;
   failureReason?: string;
+  /** Failed because a manual approval was rejected; status stays failed. */
+  approvalRejected?: boolean;
   stepProgress?: { completed: number; total: number };
   /** Suspended with every gate decided and every nested run finished. */
   awaitingResume?: boolean;
@@ -1944,6 +2294,8 @@ export interface SignalWaitView {
   id: string;
   deadline: string;
   key?: string;
+  /** The one item the wait is for, when its step sets a scope. */
+  scope?: string;
   receipt?: {
     id: string;
     waitId: string;
@@ -1999,6 +2351,8 @@ export interface StepRunView {
   skipReason?: {
     kind: "dependency" | "guarded" | "job_skipped";
     expression?: string;
+    /** On a guarded skip whose guard returned a boolean. */
+    result?: boolean;
   };
   /** `workflow_changed`: a failed-run resume reset the step; start a new run. */
   failureKind?: "workflow_changed";
@@ -2019,6 +2373,56 @@ export interface JobRunView {
   startedAt?: string;
   completedAt?: string;
   duration?: number;
+  /** Set by history get on a job that holds a fan-out plan. */
+  fanOut?: {
+    selector: { labels?: Record<string, string>; platform?: string };
+    /** Absent when the run's evaluated workflow is gone. */
+    policy?: { offline: string; minWorkers: number };
+    plannedLanes: number;
+    batches: string[][];
+    budget: { allowed: number | null; used: number };
+    members: {
+      worker: string;
+      disposition: string;
+      reason?: string;
+      batch?: number;
+      lane?:
+        | "succeeded"
+        | "failed"
+        | "held"
+        | "running"
+        | "unknown"
+        | "not_run";
+      failedSteps?: { step: string; error?: string }[];
+      assertions?: { step: string; severity: string; message: string }[];
+    }[];
+    halts: (
+      | {
+        reason: "budget";
+        batch: number;
+        maxFailures: number;
+        failed: string[];
+        held: string[];
+      }
+      | { reason: "gate_rejected"; gate: "plan" | "canary"; held: string[] }
+    )[];
+    gates: {
+      kind: "plan" | "canary";
+      step: string;
+      status:
+        | "pending"
+        | "waiting"
+        | "expired"
+        | "approved"
+        | "rejected"
+        | "held"
+        | "failed";
+      expiredAt?: string;
+      approval?: StepRunView["approval"];
+    }[];
+    /** The latest resume only. */
+    resume?: { at: string; rerun: string[]; kept: string[] };
+  };
 }
 
 export interface ReportResultView {
@@ -2128,6 +2532,8 @@ export interface WorkerListItem {
   lastSeenAt: string;
   capacity: number;
   activeDispatchIds: string[];
+  /** The event sources it runs; a serve that predates the field leaves it out. */
+  eventSources?: string[];
   disconnectedAt?: string;
 }
 
@@ -2139,6 +2545,135 @@ export interface WorkerListData {
 
 export interface WorkerListReply {
   data: WorkerListData;
+}
+
+// file.read, file.list
+
+export interface FileReadData {
+  path: string;
+  size: number;
+  /** ISO time, or null where the filesystem keeps none. */
+  mtime: string | null;
+  /** sha-256 of the bytes, in hex. */
+  digest: string;
+  encoding: "text" | "bytes";
+  /** True when `ifDigest` matched; there is no content then. */
+  unchanged: boolean;
+  /** UTF-8 text, or base64 bytes. */
+  content?: string;
+}
+
+export interface FileReadReply {
+  data: FileReadData;
+}
+
+export interface FileListEntry {
+  path: string;
+  size: number;
+  mtime: string | null;
+}
+
+export interface FileListData {
+  files: FileListEntry[];
+  /** A cap stopped the listing: narrow the patterns. */
+  truncated: boolean;
+}
+
+export interface FileListReply {
+  data: FileListData;
+}
+
+// federation.member.list, federation.member.get (a hub only)
+
+/** What a running serve last reported; never part of the member's record history. */
+export interface FederationMemberRuntime {
+  team: {
+    /** leader, follower, peer or single today; a later swamp may report another */
+    role: string;
+    nodes: number;
+  } | null;
+  startedAt: string | null;
+  ready: boolean | null;
+}
+
+export interface FederationMemberLiveInstance {
+  instanceId: string;
+  lastSeenAt: string;
+  /** null on a check-in recorded before check-ins carried runtime facts */
+  runtime: FederationMemberRuntime | null;
+}
+
+export interface FederationMemberLiveView {
+  /** the freshest instance's, or null when none has checked in */
+  lastSeenAt: string | null;
+  /** freshest first */
+  instances: FederationMemberLiveInstance[];
+}
+
+/** A member on a later swamp may report values this release does not list; they arrive as written. */
+export interface FederationMemberFingerprint {
+  swampVersion: string;
+  platform: string;
+  arch: string;
+  /** 1 or 2 today */
+  serveYamlVersion: number;
+  /** local, durable or durable (limited) today */
+  deploymentMode: string;
+  datastoreKind: string;
+  /** v2 or v3 today */
+  datastoreFormat: string;
+  vaultKinds: string[];
+  /** none, token or oauth today */
+  authMode: string;
+  tls: boolean;
+  remoteOnly: boolean;
+  loopbackOnly: boolean;
+  /** hub, member or none today */
+  federationRole: string;
+  extensions: { name: string; version: string }[];
+  settingsHash: string;
+  workers: {
+    total: number;
+    byVersion: Record<string, number>;
+    byLabelKey: Record<string, number>;
+  };
+  team: FederationMemberRuntime["team"];
+  startedAt: string | null;
+  ready: boolean | null;
+}
+
+export interface FederationMemberInstance {
+  instanceId: string;
+  swampVersion: string;
+  firstSeen: string;
+}
+
+/** A member's record, as its data versions hold it, with its live view beside it. */
+export interface FederationMember {
+  memberId: string;
+  name: string;
+  role: "member" | "hub";
+  status: "online" | "stale" | "offline" | "removed";
+  fingerprint: FederationMemberFingerprint;
+  instances: FederationMemberInstance[];
+  joinedAt: string;
+  removedAt?: string;
+  live: FederationMemberLiveView;
+}
+
+export interface FederationMemberGetPayload {
+  name: string;
+}
+
+export interface FederationMemberListReply {
+  members: FederationMember[];
+  /** the hub's time when it answered; absent from a serve that predates it */
+  now?: string;
+}
+
+export interface FederationMemberGetReply {
+  member: FederationMember;
+  now?: string;
 }
 
 // run.attach
@@ -2220,6 +2755,10 @@ export interface AppRequestMap {
     reply: DataSearchReply;
   };
   "data.versions": { payload: DataVersionsPayload; reply: DataVersionsReply };
+  "model.lifecycle.history": {
+    payload: ModelLifecycleHistoryPayload;
+    reply: ModelLifecycleHistoryReply;
+  };
   "model.output.search": {
     payload: ModelOutputSearchPayload | undefined;
     reply: ModelOutputSearchReply;
@@ -2237,6 +2776,23 @@ export interface AppRequestMap {
   "worker.list": {
     payload: WorkerListPayload | undefined;
     reply: WorkerListReply;
+  };
+  /** Needs `federation:read`; answered only by a hub. */
+  "federation.member.list": {
+    payload: Record<string, never> | undefined;
+    reply: FederationMemberListReply;
+  };
+  /** Needs `federation:read`; answered only by a hub. */
+  "federation.member.get": {
+    payload: FederationMemberGetPayload;
+    reply: FederationMemberGetReply;
+  };
+  /** Needs `files:read`; the path must match a `files:` pattern. */
+  "file.read": { payload: FileReadPayload; reply: FileReadReply };
+  /** Needs `files:read`; lists only the app's own patterns. */
+  "file.list": {
+    payload: FileListPayload | undefined;
+    reply: FileListReply;
   };
   "server.version": {
     payload: ServerVersionPayload | undefined;

@@ -23,13 +23,19 @@ import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_mark
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
-import { DEFAULT_TRUSTED, resolveTrustedCollectives } from "./trust.ts";
+import type { ExtensionInstallPolicyMode } from "../../domain/repo/repo_marker_schema.ts";
+import {
+  DEFAULT_TRUSTED,
+  installPolicyMode,
+  resolveTrustedCollectives,
+} from "./trust.ts";
 
 export interface TrustListData {
   explicit: string[];
   membership: string[];
   resolved: string[];
   trustMemberCollectives: boolean;
+  installPolicy: ExtensionInstallPolicyMode;
 }
 
 export type TrustListEvent =
@@ -84,6 +90,7 @@ export async function* trustList(
       membership,
       resolved,
       trustMemberCollectives,
+      installPolicy: installPolicyMode(marker),
     },
   };
 }

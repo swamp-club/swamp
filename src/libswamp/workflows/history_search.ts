@@ -22,7 +22,11 @@ import type { SwampError } from "../errors.ts";
 import type { WorkflowRunSearchItem } from "./run_search.ts";
 import { validationFailed } from "../errors.ts";
 
-import { findReapedBefore, type ReapedBefore } from "../retention/reaped.ts";
+import {
+  findReapedBefore,
+  REAPED_LOOKUP_TIMEOUT_MS,
+  type ReapedBefore,
+} from "../retention/reaped.ts";
 import type { RetentionWatermarkRepository } from "../../domain/retention/retention_watermark.ts";
 import { UnreadableRunRecordError } from "../../domain/workflows/unreadable_run_record.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
@@ -75,6 +79,7 @@ export interface WorkflowHistorySearchDeps {
       triggerSource?: string;
       failedStep?: string;
       failureReason?: string;
+      approvalRejected?: boolean;
       stepProgress?: { completed: number; total: number };
     }>
   >;
@@ -208,6 +213,7 @@ export async function* workflowHistorySearch(
           triggerSource: run.triggerSource,
           failedStep: run.failedStep,
           failureReason: run.failureReason,
+          approvalRejected: run.approvalRejected ? true : undefined,
           stepProgress: run.stepProgress,
         };
         owners.set(item, run.ownerId);
@@ -253,6 +259,7 @@ export async function* workflowHistorySearch(
           triggerSource: r.triggerSource,
           failedStep: r.failedStep,
           failureReason: r.failureReason,
+          approvalRejected: r.approvalRejected,
         }));
       const needsRecord = (r: WorkflowHistorySearchItem) =>
         r.inputsOmitted !== undefined &&
@@ -271,9 +278,18 @@ export async function* workflowHistorySearch(
         needsRecord(r) ? onRecords.has(r) : matches(r, r.inputs)
       );
 
+      // a listing limited to one workflow reports that workflow's own cutoff
+      const scopedId = input.workflow === undefined
+        ? undefined
+        : allWorkflows.find((w) =>
+          w.name.toLowerCase() === input.workflow!.toLowerCase() ||
+          w.id.toLowerCase() === input.workflow!.toLowerCase()
+        )?.id;
       const reaped = await findReapedBefore(
         deps.retentionWatermarks,
         "workflowRuns",
+        REAPED_LOOKUP_TIMEOUT_MS,
+        scopedId,
       );
       const listedSkips =
         (input.workflow

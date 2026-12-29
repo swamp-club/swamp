@@ -25,8 +25,7 @@
 
 import "../src/domain/models/models.ts";
 import { assert, assertEquals, assertExists } from "@std/assert";
-import { join, toFileUrl } from "@std/path";
-import { fromFileUrl } from "@std/path";
+import { join } from "@std/path";
 import { walk } from "@std/fs";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { VERSION } from "../src/infrastructure/runtime/build_info.ts";
@@ -50,14 +49,9 @@ import {
   RunTrackerStore,
 } from "../src/infrastructure/persistence/run_tracker_store.ts";
 import { flushDatastoreSync } from "../src/infrastructure/persistence/datastore_sync_coordinator.ts";
+import { onThisHost, runChildAndKill, src } from "./killed_writer_host.ts";
 
 await initializeLogging({});
-
-const REPO_ROOT = fromFileUrl(new URL("..", import.meta.url));
-
-function src(path: string): string {
-  return toFileUrl(join(REPO_ROOT, ...path.split("/"))).href;
-}
 
 interface ChildIds {
   workflowId: string;
@@ -127,7 +121,10 @@ const REPO_DIR = ${JSON.stringify(repoDir)};
 const PROBE = ${JSON.stringify(probe ?? null)};
 const NESTED = ${JSON.stringify(nested)};
 
+// A pending promise alone lets Deno exit; only the parent's SIGKILL may end this.
+setInterval(() => {}, 1000);
 await initializeLogging({});
+${onThisHost()}
 const type = ModelType.create("test/killed-run-" + crypto.randomUUID());
 modelRegistry.register({
   type,
@@ -273,6 +270,7 @@ console.log("READY " + JSON.stringify({
 
 // s2 never returns: the parent's SIGKILL ends this process.
 await running;
+throw new Error("the workflow run ended; it should block until killed");
 `;
 }
 
@@ -308,7 +306,10 @@ import { createWorkerModelRunDeps } from ${
 
 const REPO_DIR = ${JSON.stringify(repoDir)};
 
+// A pending promise alone lets Deno exit; only the parent's SIGKILL may end this.
+setInterval(() => {}, 1000);
 await initializeLogging({});
+${onThisHost()}
 const type = ModelType.create("test/killed-method-" + crypto.randomUUID());
 const writer = Definition.create({ name: "writer", globalArguments: {} });
 modelRegistry.register({
@@ -353,7 +354,7 @@ await runInRootUnitOfWork(repoContext, {
   pushWhen: "completed",
 }, async () => {
   for await (
-    const _event of modelMethodRun(
+    const event of modelMethodRun(
       libSwampContextForRepo(repoContext, {
         signal: new AbortController().signal,
       }),
@@ -367,60 +368,12 @@ await runInRootUnitOfWork(repoContext, {
       },
     )
   ) {
-    // Drain the events; the method never returns.
+    // the keep-alive would hold a failed run until the hang guard
+    if (event.kind === "error") throw new Error(event.error.message);
   }
+  throw new Error("the method run ended; it should block until killed");
 });
 `;
-}
-
-async function readUntilReady(
-  reader: ReadableStreamDefaultReader<string>,
-): Promise<string> {
-  let text = "";
-  while (!/^READY [^\n]*\n/m.test(text)) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    text += value;
-  }
-  return text;
-}
-
-async function runChildAndKill<T>(program: string): Promise<T> {
-  const child = new Deno.Command(Deno.execPath(), {
-    args: ["run", "-A", "-"],
-    // deno.json at the repo root resolves the program's bare imports.
-    cwd: REPO_ROOT,
-    stdin: "piped",
-    stdout: "piped",
-    stderr: "piped",
-    // Hang guard, not a timing assertion: a child that never reaches READY
-    // is killed, so the test fails on its output instead of stalling CI.
-    signal: AbortSignal.timeout(120_000),
-  }).spawn();
-  const stderr = new Response(child.stderr).text();
-  const writer = child.stdin.getWriter();
-  try {
-    await writer.write(new TextEncoder().encode(program));
-  } finally {
-    await writer.close();
-  }
-  const stdout = child.stdout.pipeThrough(new TextDecoderStream())
-    .getReader();
-  const text = await readUntilReady(stdout);
-  const line = text.split("\n").find((l) => l.startsWith("READY "));
-  if (line === undefined) {
-    await stdout.cancel();
-    const status = await child.status;
-    throw new Error(
-      `child exited ${status.code} before READY:\n${text}\n${await stderr}`,
-    );
-  }
-  child.kill("SIGKILL");
-  await stdout.cancel();
-  const status = await child.status;
-  await stderr;
-  assertEquals(status.signal, "SIGKILL", "the child was killed");
-  return JSON.parse(line.slice("READY ".length)) as T;
 }
 
 function summary(run: WorkflowRun): {
@@ -629,7 +582,7 @@ async function dataFiles(root: string, dataName: string): Promise<string[]> {
 
 Deno.test({
   name:
-    "v3 killed workflow run: a killed method run's uncommitted data is still removed by recovery (POSIX)",
+    "v3 killed workflow run: a killed method run's finished data is committed by recovery (POSIX)",
   ignore: IGNORE_WINDOWS,
   fn: async () => {
     await withKilledRepos(3, async (repos) => {
@@ -641,18 +594,21 @@ Deno.test({
         "the killed method left its uncommitted data",
       );
       const { repoContext } = await openWriting(repos.repoA);
-      assertEquals(
-        await dataFiles(swampPath(repos.repoA), S1_DATA),
-        [],
-        "recovery removed the uncommitted data",
+      const content = await repoContext.unifiedDataRepo.getContent(
+        ids.typeName,
+        ids.writerId,
+        S1_DATA,
       );
+      assertExists(content, "recovery kept the finished data");
+      // another checkout reads it, so it was committed and not only left here
+      const other = await openWriting(repos.repoB);
       assertEquals(
-        await repoContext.unifiedDataRepo.getContent(
+        await other.repoContext.unifiedDataRepo.getContent(
           ids.typeName,
           ids.writerId,
           S1_DATA,
         ),
-        null,
+        content,
       );
     });
   },

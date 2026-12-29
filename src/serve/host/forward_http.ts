@@ -21,6 +21,7 @@ import http from "node:http";
 import { pipeline, Readable } from "node:stream";
 import { getLogger } from "@logtape/logtape";
 import { endOnAbort } from "../stream_abort.ts";
+import { CHILD_HOSTNAME, childHttpAgent } from "./child_client.ts";
 import { forwardResponseHeaders } from "./forwarding_headers.ts";
 import { hostReply } from "./host_reply.ts";
 
@@ -42,7 +43,7 @@ export interface HttpForwarder {
 
 /** every connection and open reply ends when `signal` aborts */
 export function createHttpForwarder(signal: AbortSignal): HttpForwarder {
-  const agent = new http.Agent({ keepAlive: true });
+  const agent = childHttpAgent();
   signal.addEventListener("abort", () => agent.destroy(), { once: true });
 
   const forward = (
@@ -75,7 +76,7 @@ export function createHttpForwarder(signal: AbortSignal): HttpForwarder {
       let outgoing: http.ClientRequest;
       try {
         outgoing = http.request({
-          host: "127.0.0.1",
+          host: CHILD_HOSTNAME,
           port,
           method: req.method,
           path: pathAndQuery,

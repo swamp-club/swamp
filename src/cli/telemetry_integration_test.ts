@@ -25,6 +25,7 @@ import {
   isExternalVaultConfigured,
   isTelemetryDisabled,
   projectEnvSnapshot,
+  telemetryRepoId,
 } from "./telemetry_integration.ts";
 import { withMockedEnv } from "../infrastructure/persistence/path_test_helpers.ts";
 
@@ -749,4 +750,27 @@ Deno.test("extractCommandInfo: every behavior path is classified like its model 
       ["<REDACTED>", "<REDACTED>"],
     );
   }
+});
+
+Deno.test("telemetryRepoId: withholds an expression, even one naming a UUID, and keeps a literal", async () => {
+  const uuid = "b24851d1-696e-4f07-8daf-1649cab9cd45";
+  await withMockedEnv({
+    SWAMP_TEST_REPO_ID: uuid,
+    SWAMP_TEST_REPO_ID_NONE: undefined,
+  }, () => {
+    for (
+      const expression of [
+        "${{ env.SWAMP_TEST_REPO_ID }}",
+        "${{ env.SWAMP_TEST_REPO_ID_NONE }}",
+        "${{ vault.get('infra', 'repo-id') }}",
+        "repo-${{ env.SWAMP_TEST_REPO_ID }}",
+      ]
+    ) {
+      assertEquals(telemetryRepoId(expression), undefined, expression);
+    }
+    assertEquals(telemetryRepoId(uuid), uuid);
+    assertEquals(telemetryRepoId("edge"), "edge");
+    assertEquals(telemetryRepoId(undefined), undefined);
+    return Promise.resolve();
+  });
 });

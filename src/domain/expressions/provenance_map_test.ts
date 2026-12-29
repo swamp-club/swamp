@@ -177,6 +177,58 @@ Deno.test("replaceExpressionsTracked: spliced data is marked at its new offset",
   assertEquals(result.provenance.rangesAt("v"), [[2, 6]]);
 });
 
+Deno.test("replaceExpressionsTracked: a delimiter completed across a splice boundary is data", () => {
+  const splice = (text: string, values: [string, unknown][]) => {
+    const result = replaceExpressionsTracked(
+      { v: text },
+      new Map(values),
+      ProvenanceMap.authored(),
+      () => AUTHORED_ORIGIN,
+    );
+    return {
+      out: (result.data as { v: string }).v,
+      provenance: result.provenance,
+    };
+  };
+  const dollar = "${{ literal('$') }}";
+  const braces = "${{ literal('{{ env.X }}') }}";
+  for (
+    const [text, values] of [
+      [`${dollar}{{ env.X }}`, [[dollar, "$"]]],
+      [`$${braces}`, [[braces, "{{ env.X }}"]]],
+      [`${dollar}${braces}`, [[dollar, "$"], [braces, "{{ env.X }}"]]],
+      ["$${{ inputs.none }}{{ env.X }}", [["${{ inputs.none }}", null]]],
+    ] as [string, [string, unknown][]][]
+  ) {
+    const { out, provenance } = splice(text, values);
+    assertEquals(out, "${{ env.X }}", text);
+    assertEquals(provenance.rangesAt("v"), [[0, 3]], text);
+  }
+  const { out, provenance } = splice(`${dollar} \${{ env.X }}`, [
+    [dollar, "x"],
+  ]);
+  assertEquals(out, "x ${{ env.X }}");
+  assertEquals(provenance.isAuthored, true);
+});
+
+Deno.test("replaceExpressionsTracked: a boundary delimiter merges with the data beside it", () => {
+  const result = replaceExpressionsTracked(
+    { v: "${{ inputs.d }}{{ env.X }} tail" },
+    new Map([["${{ inputs.d }}", "$"]]),
+    ProvenanceMap.authored(),
+    () => ({ map: ProvenanceMap.data() }),
+  );
+  assertEquals((result.data as { v: string }).v, "${{ env.X }} tail");
+  assertEquals(result.provenance.rangesAt("v"), [[0, 3]]);
+  const plain = replaceExpressionsTracked(
+    { v: "${{ inputs.d }} tail" },
+    new Map([["${{ inputs.d }}", "v$"]]),
+    ProvenanceMap.authored(),
+    () => ({ map: ProvenanceMap.data() }),
+  );
+  assertEquals(plain.provenance.rangesAt("v"), [[0, 2]]);
+});
+
 Deno.test("replaceExpressionsTracked: an embedded object takes the read-set rule", () => {
   const value = { note: "${{ env.SECRET }}", other: "${{ env.OTHER }}" };
   const result = replaceExpressionsTracked(

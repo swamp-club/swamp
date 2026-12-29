@@ -94,6 +94,8 @@ export class DelegationLinkService {
   readonly #deps: DelegationLinkServiceDeps;
   readonly #backoff = new Map<string, Backoff>();
   readonly #warnedAt = new Map<string, number>();
+  // MCP sign-ins whose approver came back with a redeemed return token
+  readonly #returned = new Set<string>();
   #timer: ReturnType<typeof setTimeout> | undefined;
   #running: Promise<void> | undefined;
   #stopped = false;
@@ -131,6 +133,38 @@ export class DelegationLinkService {
         this.#failed(record, now, error);
       }
     }
+  }
+
+  /**
+   * the consent return moves its own sign-in on now, as a pass would, instead
+   * of waiting for the poll; only the leader does
+   */
+  async advance(id: string): Promise<DelegationRecord | null> {
+    if (!this.#deps.isLeader()) return null;
+    this.#returned.add(id);
+    try {
+      return await this.#advance(id);
+    } finally {
+      this.#returned.delete(id);
+    }
+  }
+
+  async #advance(id: string): Promise<DelegationRecord | null> {
+    for (let i = 0; i < 2; i++) {
+      const record = await this.#deps.store.readOrNull(id);
+      if (
+        record === null ||
+        (record.phase !== "awaiting_consent" && record.phase !== "reporting")
+      ) return record;
+      const now = this.#now();
+      try {
+        await this.#step(record, now);
+      } catch (error) {
+        this.#failed(record, now, error);
+        return await this.#deps.store.readOrNull(id);
+      }
+    }
+    return await this.#deps.store.readOrNull(id);
   }
 
   #schedule(): void {
@@ -188,6 +222,14 @@ export class DelegationLinkService {
     }
     switch (record.phase) {
       case "awaiting_consent":
+        // an MCP sign-in is recorded only once its approver's browser returned
+        // with a redeemed token, never from the poll alone
+        if (record.oauth !== undefined && !this.#returned.has(record.id)) {
+          if (Date.parse(record.club.consentExpiresAt) <= now) {
+            await this.#refuse(record.id, "consent_expired", now, false);
+          }
+          return;
+        }
         return await this.#poll(record, now);
       case "reporting":
         return await this.#report(record, now);

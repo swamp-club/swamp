@@ -59,6 +59,9 @@ export function summarizeServeReload(
   if (result.auditSinks !== undefined) {
     info.push(`Audit sinks in force: ${result.auditSinks}`);
   }
+  if (result.eventSources !== undefined) {
+    info.push(`Event sources in force: ${result.eventSources}`);
+  }
   if (result.settings) {
     const lines = settingsReportLines(result.settings);
     for (const line of lines.info) info.push(line);

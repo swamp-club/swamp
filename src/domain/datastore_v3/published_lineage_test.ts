@@ -233,6 +233,75 @@ Deno.test("decideLocalCopy: a writer's own newest pending lineage is current", (
   );
 });
 
+Deno.test("decideLocalCopy: a following copy holding commits past the head's mark restores them away; a writer's or reader's keeps them (swamp-club#5145)", () => {
+  // The head acknowledges cursor 5: commits 6 and 7 are this checkout's own,
+  // landed but never replicated.
+  const lineages = [published(3, { confirmed: 2, head: 5 })];
+  const copy = { replicaRoot: ROOT, lineageFence: 3, txid: txid(5) };
+  const decision = decideLocalCopy(
+    { copy, held: 7 },
+    lineages,
+    ReplicaRoot.of(ROOT),
+    { following: true },
+  );
+  assertEquals(decision.kind, "unreplicated");
+  if (decision.kind === "unreplicated") {
+    assertEquals(decision.lineage.head.mark.cursor, 5);
+  }
+  // they replicate when this checkout's writer continues its lineage
+  assertEquals(
+    decideLocalCopy({ copy, held: 7 }, lineages, ReplicaRoot.of(ROOT)),
+    { kind: "current" },
+  );
+});
+
+Deno.test("decideLocalCopy: a following copy at or below the head's mark is current, so a restore is not repeated (swamp-club#5145)", () => {
+  const lineages = [published(3, { confirmed: 2, head: 5 })];
+  const copy = { replicaRoot: ROOT, lineageFence: 3, txid: txid(5) };
+  for (const held of [5, 3, 0]) {
+    assertEquals(
+      decideLocalCopy({ copy, held }, lineages, ReplicaRoot.of(ROOT), {
+        following: true,
+      }),
+      { kind: "current" },
+    );
+  }
+});
+
+Deno.test("decideLocalCopy: a following copy whose high-water cannot be read restores (swamp-club#5145)", () => {
+  const lineages = [published(3, { confirmed: 2, head: 5 })];
+  const copy = { replicaRoot: ROOT, lineageFence: 3, txid: txid(5) };
+  assertEquals(
+    decideLocalCopy({ copy }, lineages, ReplicaRoot.of(ROOT), {
+      following: true,
+    }).kind,
+    "unreplicated",
+  );
+});
+
+Deno.test("decideLocalCopy: a following copy gets no exemption for its own newest pending lineage (swamp-club#5145)", () => {
+  const lineages = [published(3, { confirmed: 2, head: 5 }), published(8)];
+  const copy = { replicaRoot: ROOT, lineageFence: 3, txid: txid(5) };
+  assertEquals(
+    decideLocalCopy(
+      { copy, lineage: own(8, 9), held: 9 },
+      lineages,
+      ReplicaRoot.of(ROOT),
+      { following: true },
+    ).kind,
+    "unreplicated",
+  );
+  assertEquals(
+    decideLocalCopy(
+      { copy: { ...copy, txid: txid(4) }, lineage: own(8, 9), held: 9 },
+      lineages,
+      ReplicaRoot.of(ROOT),
+      { following: true },
+    ).kind,
+    "behind",
+  );
+});
+
 Deno.test("currentLineage: a confirmed lineage without a head is not the current state", () => {
   // Its writer crashed between the head and the confirmation, or a record
   // was lost: the lineage before it still holds every acknowledged commit.
@@ -627,4 +696,56 @@ Deno.test("parseLineageStarted: reads a lower follows fence, and drops one that 
   assertEquals(read({ ...base, follows: 5 })?.follows, undefined);
   assertEquals(read({ ...base, follows: "3" })?.follows, undefined);
   assertEquals(read(base), base);
+});
+
+Deno.test("decideLocalCopy: a booting follower's copy that is a prefix of the lineage trails; anything else restores (swamp-club#6449)", () => {
+  // The head acknowledges cursor 9, written under fence 3.
+  const lineages = [published(3, { confirmed: 2, head: 9 })];
+  const copy = { replicaRoot: ROOT, lineageFence: 3, txid: txid(5) };
+  const marked = head(3, 9).mark.commit!;
+  const local = { copy, held: 7, writerFence: 3 };
+  const decide = (
+    changed: Partial<NonNullable<Parameters<typeof decideLocalCopy>[0]>>,
+    options = { following: true, mayTrail: true },
+  ) =>
+    decideLocalCopy(
+      { ...local, ...changed },
+      lineages,
+      ReplicaRoot.of(ROOT),
+      options,
+    ).kind;
+
+  assertEquals(decide({}), "trailing");
+  assertEquals(decide({ lineage: own(2) }), "trailing", "led long before");
+  assertEquals(decide({ held: 9, heldCommit: marked }), "trailing");
+
+  assertEquals(decide({}, { following: true, mayTrail: false }), "behind");
+  assertEquals(decide({}, { following: false, mayTrail: true }), "behind");
+  assertEquals(decide({ held: 10 }), "behind", "past the mark");
+  assertEquals(decide({ held: undefined }), "behind", "unreadable");
+  assertEquals(decide({ held: 0 }), "behind", "holds nothing");
+  assertEquals(decide({ held: 9 }), "behind", "the mark's commit is unknown");
+  for (
+    const other of [
+      { namespace: "x" },
+      { partition: "data/b" },
+      { seq: 8 },
+      { txnId: "other" },
+    ]
+  ) {
+    assertEquals(
+      decide({ held: 9, heldCommit: { ...marked, ...other } }),
+      "behind",
+      "another commit at the mark",
+    );
+  }
+  assertEquals(decide({ writerFence: 2 }), "behind", "the writer changed");
+  assertEquals(decide({ writerFence: undefined }), "behind");
+  assertEquals(decide({ lineage: own(3) }), "behind", "it wrote this lineage");
+  assertEquals(decide({ lineage: own(4) }), "behind", "it wrote one since");
+  assertEquals(
+    decide({ copy: { ...copy, lineageFence: 2 } }),
+    "foreign",
+    "another lineage",
+  );
 });

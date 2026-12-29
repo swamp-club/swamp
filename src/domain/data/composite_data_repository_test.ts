@@ -24,7 +24,11 @@ import { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts"
 import { Data, RECORD_KIND_TAG } from "./data.ts";
 import { DataKindConflictError } from "./data_kind.ts";
 import { ModelType } from "../models/model_type.ts";
-import type { RenameForward, UnreadableModelRecord } from "./repositories.ts";
+import type {
+  RenameForward,
+  UnifiedDataRepository,
+  UnreadableModelRecord,
+} from "./repositories.ts";
 import { ResourceLoadGuard } from "./resource_load_guard.ts";
 import { ResourceSizePolicy } from "./resource_size_policy.ts";
 
@@ -783,4 +787,240 @@ Deno.test("CompositeUnifiedDataRepository: carries the persistent repository's l
     persistentCatalog.close();
     ephemeralCatalog.close();
   }
+});
+
+function specData(
+  specName: string,
+  lifetime: "ephemeral" | "infinite",
+  name = "x",
+): Data {
+  return Data.create({
+    name,
+    contentType: "application/json",
+    lifetime,
+    garbageCollection: 5,
+    tags: { type: "resource", specName, modelName: "test-model" },
+    ownerDefinition: { ownerType: "model-method", ownerRef: "test-ref" },
+  });
+}
+
+Deno.test("CompositeUnifiedDataRepository.findSpecLatestForModelSync: a name the ephemeral store holds reads only its versions, so each reads its own content", async () => {
+  const { composite } = createCompositeRepo();
+  const write = (
+    spec: string,
+    lifetime: "ephemeral" | "infinite",
+    name: string,
+  ) =>
+    composite.save(
+      TEST_TYPE,
+      TEST_MODEL_ID,
+      specData(spec, lifetime, name),
+      new TextEncoder().encode(`${spec}-${lifetime}`),
+    );
+  await write("metrics", "infinite", "x");
+  await write("server", "ephemeral", "x");
+  await write("metrics", "infinite", "y");
+  await write("server", "infinite", "y");
+
+  const read = composite.findSpecLatestForModelSync(TEST_TYPE, TEST_MODEL_ID)
+    .map((d) => [
+      d.name,
+      d.tags["specName"],
+      d.version,
+      new TextDecoder().decode(
+        composite.getContentSync(TEST_TYPE, TEST_MODEL_ID, d.name, d.version)!,
+      ),
+    ])
+    .sort((a, b) => `${a[0]}${a[1]}`.localeCompare(`${b[0]}${b[1]}`));
+  assertEquals(read, [
+    ["x", "server", 1, "server-ephemeral"],
+    ["y", "metrics", 1, "metrics-infinite"],
+    ["y", "server", 2, "server-infinite"],
+  ]);
+});
+
+Deno.test("CompositeUnifiedDataRepository: a write of another spec reports the spec it replaces once, against the latest a read by name sees across both stores", async () => {
+  const { composite, ephemeral } = createCompositeRepo();
+  const first = await composite.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    specData("metrics", "infinite"),
+    TEST_CONTENT,
+  );
+  assertEquals(first.replacedSpec, undefined);
+
+  const toEphemeral = await composite.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    specData("server", "ephemeral"),
+    TEST_CONTENT,
+  );
+  assertEquals(toEphemeral.replacedSpec, { specName: "metrics", version: 1 });
+
+  // the persistent store's own latest is metrics; the name's is ephemeral server
+  const receipt = await composite.saveDeferred(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    specData("metrics", "infinite"),
+    TEST_CONTENT,
+  );
+  assertEquals(receipt.replacedSpec, { specName: "server", version: 1 });
+
+  try {
+    const allocated = await composite.allocateVersion(
+      TEST_TYPE,
+      TEST_MODEL_ID,
+      specData("server", "ephemeral"),
+    );
+    assertEquals(allocated.replacedSpec, undefined);
+  } finally {
+    // the allocation's temp file is removed only by dispose
+    ephemeral.dispose();
+  }
+});
+
+Deno.test("CompositeUnifiedDataRepository.findSpecLatestForModelSync: a persistent deletion marker does not stand beside the ephemeral store's version of the name", async () => {
+  const { composite, persistent } = createCompositeRepo();
+  await composite.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    specData("metrics", "infinite"),
+    TEST_CONTENT,
+  );
+  const metrics = (await persistent.findByName(TEST_TYPE, TEST_MODEL_ID, "x"))!;
+  await persistent.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    metrics.withDeletionMarker({ version: 2 }),
+    TEST_CONTENT,
+  );
+  await composite.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    specData("server", "ephemeral"),
+    TEST_CONTENT,
+  );
+
+  assertEquals(
+    composite.findSpecLatestForModelSync(TEST_TYPE, TEST_MODEL_ID).map((d) => [
+      d.tags["specName"],
+      d.lifetime,
+    ]),
+    [["server", "ephemeral"]],
+  );
+});
+
+Deno.test("CompositeUnifiedDataRepository: saveNow reaches the persistent store's saveNow, and falls back to save where a store has none", async () => {
+  const { composite, persistent, ephemeral } = createCompositeRepo();
+  const durable: string[] = [];
+  const persistentWithSaveNow = Object.assign(persistent, {
+    saveNow: (
+      type: ModelType,
+      modelId: string,
+      data: Data,
+      content: Uint8Array,
+    ) => {
+      durable.push(data.name);
+      return persistent.save(type, modelId, data, content);
+    },
+  });
+  assertEquals(persistentWithSaveNow.saveNow !== undefined, true);
+
+  await composite.saveNow(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    createTestData({ name: "intent", lifetime: "infinite" }),
+    TEST_CONTENT,
+  );
+  assertEquals(durable, ["intent"]);
+  assertEquals(
+    persistent.getLatestVersionSync(TEST_TYPE, TEST_MODEL_ID, "intent"),
+    1,
+  );
+
+  await composite.saveNow(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    createTestData({ name: "scratch", lifetime: "ephemeral" }),
+    TEST_CONTENT,
+  );
+  assertEquals(durable, ["intent"]);
+  assertEquals(
+    ephemeral.getLatestVersionSync(TEST_TYPE, TEST_MODEL_ID, "scratch"),
+    1,
+  );
+});
+
+Deno.test("CompositeUnifiedDataRepository.raiseVersionFloor: reaches the persistent store, never for a name the ephemeral store holds", async () => {
+  const { composite, persistent, ephemeral } = createCompositeRepo();
+  const raised: string[] = [];
+  Object.assign(persistent, {
+    raiseVersionFloor: (
+      _type: ModelType,
+      _modelId: string,
+      name: string,
+      version: number,
+    ) => {
+      raised.push(`${name}@${version}`);
+      return Promise.resolve();
+    },
+  });
+  const type = ModelType.create("test/composite");
+  await ephemeral.save(
+    type,
+    "m1",
+    createTestData({ name: "scratch", lifetime: "ephemeral" }),
+    new TextEncoder().encode("{}"),
+  );
+
+  await composite.raiseVersionFloor(type, "m1", "kept", 4);
+  await composite.raiseVersionFloor(type, "m1", "scratch", 2);
+
+  assertEquals(raised, ["kept@4"]);
+});
+
+Deno.test("CompositeUnifiedDataRepository.olderSpecLatestVersions: the persistent store's nominations, never for a name the ephemeral store holds", async () => {
+  const { composite, persistent, ephemeral } = createCompositeRepo();
+  Object.assign(persistent, {
+    olderSpecLatestVersions: () =>
+      Promise.resolve([
+        { dataName: "kept", version: 1 },
+        { dataName: "scratch", version: 1 },
+      ]),
+  });
+  const type = ModelType.create("test/composite");
+  await ephemeral.save(
+    type,
+    "m1",
+    createTestData({ name: "scratch", lifetime: "ephemeral" }),
+    new TextEncoder().encode("{}"),
+  );
+
+  assertEquals(await composite.olderSpecLatestVersions(type, "m1"), [
+    { dataName: "kept", version: 1 },
+  ]);
+});
+
+Deno.test("isStrayVersion: asks the persistent store, but never for a name the ephemeral one holds", async () => {
+  const { composite, ephemeral, persistent } = createCompositeRepo();
+  assertEquals(
+    await composite.isStrayVersion(TEST_TYPE, "model-1", "held", 4),
+    false,
+  );
+  const store: UnifiedDataRepository = persistent;
+  store.isStrayVersion = (_type, _modelId, _name, version) =>
+    Promise.resolve(version === 4);
+  const modelId = "model-1";
+  const isStray = (name: string, version: number) =>
+    composite.isStrayVersion(TEST_TYPE, modelId, name, version);
+
+  assertEquals(await isStray("held", 4), true);
+  assertEquals(await isStray("held", 3), false);
+  await ephemeral.save(
+    TEST_TYPE,
+    modelId,
+    createTestData({ name: "held" }),
+    new Uint8Array([1]),
+  );
+  assertEquals(await isStray("held", 4), false);
 });

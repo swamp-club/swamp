@@ -130,6 +130,8 @@ export interface FleetWorkerOptions {
   capacity?: number;
   /** Fail the enrollment probe, so the worker stays `unverified`. */
   unverified?: boolean;
+  /** Labels bound to the worker's enrollment token at mint. */
+  tokenLabels?: Record<string, string>;
 }
 
 /** A worker connected to the fleet's serve, in this process. */
@@ -194,8 +196,11 @@ export class FleetWorker {
     await this.connect();
   }
 
-  /** Opens a control socket and enrolls (a reconnect after the first time). */
-  async connect(): Promise<void> {
+  /**
+   * Opens a control socket and enrolls (a reconnect after the first time).
+   * With `settle: false`, returns once enrolled, before the probe's verdict.
+   */
+  async connect(options: { settle?: boolean } = {}): Promise<void> {
     const channel: RpcChannel = new RpcChannel({
       send: (data) => void Promise.resolve().then(() => attached.feed(data)),
     });
@@ -223,6 +228,7 @@ export class FleetWorker {
         resourceLimits: { capacity: this.#options.capacity ?? 1 },
       },
     );
+    if (options.settle === false) return;
     // Enrollment ends with the verify probe; wait for its verdict.
     const settledStatus = this.#options.unverified ? "unverified" : "idle";
     await waitFor(
@@ -295,11 +301,23 @@ export class FleetWorker {
   }
 }
 
+interface ProbeOutcome {
+  ok: boolean;
+  failureReason?: string;
+}
+
+const PROBE_FAILED: ProbeOutcome = {
+  ok: false,
+  failureReason: "fleet harness: probe failed",
+};
+
 export interface FleetOptions {
   /** Serve-level queue timeout. Default 15s; steps can set their own. */
   queueTimeoutMs?: number;
   /** How long a dropped worker stays in the pool. Default 1s. */
   graceWindowMs?: number;
+  /** Serve's reserved-worker-labels. Default none. */
+  reservedLabelKeys?: readonly string[];
 }
 
 /** Options for {@link Fleet.retryRun}, as `swamp workflow run --resume` takes them. */
@@ -332,6 +350,7 @@ export class Fleet implements AsyncDisposable {
   #repo: Awaited<ReturnType<typeof requireInitializedRepoUnlocked>>;
   #server: Deno.HttpServer;
   #unverified = new Set<string>();
+  #heldProbes: Map<string, Promise<ProbeOutcome>>;
   #tempDir: string;
 
   private constructor(
@@ -342,6 +361,7 @@ export class Fleet implements AsyncDisposable {
     server: Deno.HttpServer,
     modelType: ModelType,
     unverified: Set<string>,
+    heldProbes: Map<string, Promise<ProbeOutcome>>,
   ) {
     this.#tempDir = tempDir;
     this.#repo = repo;
@@ -352,6 +372,7 @@ export class Fleet implements AsyncDisposable {
     this.#server = server;
     this.modelType = modelType;
     this.#unverified = unverified;
+    this.#heldProbes = heldProbes;
   }
 
   static async start(options: FleetOptions = {}): Promise<Fleet> {
@@ -386,24 +407,32 @@ export class Fleet implements AsyncDisposable {
         captureEnvironment: () => ({}),
       });
       const unverified = new Set<string>();
+      const heldProbes = new Map<string, Promise<ProbeOutcome>>();
       gateway = new WorkerGateway({
         repoDir: repo.repoDir,
         repoContext,
         capabilityService,
         graceWindowMs: options.graceWindowMs ?? 1_000,
         verifyOnEnroll: true,
-        verifyWorker: (name) =>
-          Promise.resolve(
-            unverified.has(name)
-              ? { ok: false, failureReason: "fleet harness: probe failed" }
-              : { ok: true },
-          ),
+        reservedLabelKeys: options.reservedLabelKeys ?? [],
+        verifyWorker: (name) => {
+          const held = heldProbes.get(name);
+          if (held) {
+            heldProbes.delete(name);
+            return held;
+          }
+          return Promise.resolve(
+            unverified.has(name) ? PROBE_FAILED : { ok: true },
+          );
+        },
         onWorkerIdle: (worker) => dispatchService.notifyWorkerIdle(worker),
         onGraceExpired: (worker) => dispatchService.notifyGraceExpired(worker),
         onWorkerEnrolled: (worker) =>
           dispatchService.notifyWorkerEnrolled(worker),
         onWorkerDraining: (worker) =>
           dispatchService.notifyWorkerDraining(worker),
+        onWorkerVerifyFailed: (worker) =>
+          dispatchService.notifyWorkerVerifyFailed(worker),
         onWorkerRemoved: (worker) =>
           dispatchService.notifyWorkerRemoved(worker),
       });
@@ -456,6 +485,7 @@ export class Fleet implements AsyncDisposable {
         server,
         modelType,
         unverified,
+        heldProbes,
       );
     } catch (error) {
       setWorkerPoolReader(null);
@@ -469,6 +499,14 @@ export class Fleet implements AsyncDisposable {
     }
   }
 
+  /** Holds `name`'s next enrollment probe until the returned function settles it. */
+  holdProbe(name: string): (outcome: "pass" | "fail") => void {
+    const held = Promise.withResolvers<ProbeOutcome>();
+    this.#heldProbes.set(name, held.promise);
+    return (outcome) =>
+      held.resolve(outcome === "pass" ? { ok: true } : PROBE_FAILED);
+  }
+
   /** Mints a token for `name`, connects the worker, and waits for it to settle. */
   async addWorker(
     name: string,
@@ -478,7 +516,7 @@ export class Fleet implements AsyncDisposable {
     const worker = new FleetWorker(
       this,
       name,
-      await this.#mintToken(name),
+      await this.#mintToken(name, options.tokenLabels),
       options,
     );
     this.workers.set(name, worker);
@@ -636,6 +674,7 @@ export class Fleet implements AsyncDisposable {
         approveRequiresExplicitGrant: false,
         signalRequiresExplicitGrant: false,
         tagRequiresExplicitGrant: false,
+        stepsRequireExplicitGrant: false,
       },
       activeRunRegistry: new ActiveRunRegistry(),
       serveOptions: { autoResume } as MergedServeOptions,
@@ -784,6 +823,16 @@ export class Fleet implements AsyncDisposable {
     return records[0]?.attributes?.status;
   }
 
+  /** read from the durable record, not the gateway's pool */
+  async tokenBindingCount(name: string): Promise<number> {
+    const records = await this.repoContext.dataQueryService.query(
+      `modelType == "${ENROLLMENT_TOKEN_MODEL_TYPE.normalized}" && ` +
+        `modelName == "${name}" && name == "token-main"`,
+      { loadAttributes: true },
+    ) as Array<{ attributes?: { bindings?: unknown[] } }>;
+    return records[0]?.attributes?.bindings?.length ?? 0;
+  }
+
   /** @internal Called by a worker as a dispatch starts. */
   enterDispatch(): void {
     this.#inFlight++;
@@ -795,13 +844,20 @@ export class Fleet implements AsyncDisposable {
     this.#inFlight--;
   }
 
-  async #mintToken(name: string): Promise<string> {
+  async #mintToken(
+    name: string,
+    labels?: Record<string, string>,
+  ): Promise<string> {
     const deps = await createWorkerModelRunDeps(this.repoDir, this.repoContext);
     for await (
       const event of modelMethodRun(createLibSwampContext({}), deps, {
         modelIdOrName: name,
         methodName: "mint",
-        inputs: { durationMs: 10 * 60 * 1000, vaultName: BASELINE_VAULT },
+        inputs: {
+          durationMs: 10 * 60 * 1000,
+          vaultName: BASELINE_VAULT,
+          ...(labels !== undefined ? { labels } : {}),
+        },
         lastEvaluated: false,
         typeArg: ENROLLMENT_TOKEN_MODEL_TYPE.normalized,
         definitionName: name,

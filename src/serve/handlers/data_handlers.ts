@@ -19,6 +19,7 @@
 
 import { consumeStream } from "../../libswamp/stream.ts";
 import { ambiguousBehavior } from "../../libswamp/errors.ts";
+import { ModelType } from "../../domain/models/model_type.ts";
 import {
   createDataDeleteDeps,
   dataDelete,
@@ -50,13 +51,25 @@ import {
   type RunGcGarbageCollectionPolicy,
   type RunGcInput,
   runGcRetentionFromPolicy,
+  runGcWorkflowNotFoundMessage,
 } from "../../libswamp/data/run_gc.ts";
 import { serveAutoDefinitionRetentionSources } from "../deps.ts";
 import {
   createSummariseDeps,
   summarise,
 } from "../../libswamp/summary/summarise.ts";
-import { dataQuery, type DataQueryDeps } from "../../libswamp/data/query.ts";
+import {
+  dataQuery,
+  type DataQueryData,
+  type DataQueryDeps,
+} from "../../libswamp/data/query.ts";
+import {
+  describeQueryItem,
+  queryItems,
+  queryPartBatches,
+  withQueryItems,
+} from "../data_query_parts.ts";
+import { contentPieces } from "../data_get_parts.ts";
 import type { DataRecord } from "../../domain/data/data_record.ts";
 import {
   dataSearch,
@@ -68,10 +81,11 @@ import { workflowsDirFor } from "../../libswamp/workflows/broken_workflow.ts";
 import type {
   DataDeletePayload,
   DataGcPayload,
+  DataGetInPartsPayload,
   DataGetPayload,
   DataListPayload,
   DataPrunePayload,
-  DataQueryPayload,
+  DataQueryInPartsPayload,
   DataRenamePayload,
   DataSearchPayload,
   DataVersionsPayload,
@@ -103,9 +117,11 @@ import {
 import {
   authorizeResolved,
   canonicalResources,
+  grantHistoryRefusal,
   modelAccessResource,
   type RecordedOwner,
   resolveModelTarget,
+  resolveModelTargetOfType,
   resolveWorkflowTarget,
   type ResourceResolution,
   restrictedModelAuthorization,
@@ -117,12 +133,16 @@ import type {
   LatestWorkflowRunResolver,
   ModelReferenceResolver,
 } from "../../domain/data/data_query_service.ts";
-import { latestRunForWorkflow } from "../../domain/workflows/workflow_lookup.ts";
+import {
+  findWorkflowByIdOrName,
+  latestRunForWorkflow,
+} from "../../domain/workflows/workflow_lookup.ts";
 import { UserError } from "../../domain/errors.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { RetentionPolicy } from "../../domain/retention/retention_policy.ts";
 import { runInRootUnitOfWork } from "../../infrastructure/persistence/repo_unit_of_work.ts";
+import { resolveLockfilePath } from "../extension_reload.ts";
 
 export function resolveRunGcInput(
   payload: RunGcPayload | undefined,
@@ -144,6 +164,9 @@ export function resolveRunGcInput(
   return {
     dryRun: payload?.dryRun ?? false,
     workflowRunRetentionDays,
+    ...(payload?.workflowRunRetentionDays === undefined
+      ? {}
+      : { oneOffRetention: true }),
     outputRetentionDays: payload?.outputRetentionDays ??
       configuredRetention.outputRetentionDays ?? DEFAULT_OUTPUT_RETENTION_DAYS,
     ...(evaluatedSnapshotRetentionDays === undefined
@@ -176,6 +199,7 @@ async function authorizeRecordedOwner(
   idOrName: string,
   dataName: string | undefined,
   failedCode: string,
+  modelType?: ModelType,
 ): Promise<RecordedOwnerAccess> {
   if (target.status !== "missing") return { kind: "unrecorded" };
   const queryService = ctx.repoContext.dataQueryService;
@@ -191,7 +215,10 @@ async function authorizeRecordedOwner(
   };
   let readable: Array<{ owner: RecordedOwner; identities: RecordedOwner[] }>;
   try {
-    const owners = await queryService.findRecordedOwners(idOrName, dataName);
+    const owners = (await queryService.findRecordedOwners(idOrName, dataName))
+      .filter((owner) =>
+        !modelType || ModelType.create(owner.modelType).equals(modelType)
+      );
     const canRead = ownerReadCheck(socket, ctx, principal);
     readable = [];
     for (const owner of owners) {
@@ -259,21 +286,94 @@ async function authorizeRecordedOwner(
   return { kind: "owner", owner };
 }
 
+// parsed before any lookup: an invalid type says nothing about a resource
+function requestedModelType(
+  socket: WebSocket,
+  requestId: string,
+  raw: string | undefined,
+  failedCode: string,
+): { ok: true; modelType?: ModelType } | { ok: false } {
+  if (raw === undefined) return { ok: true };
+  try {
+    return { ok: true, modelType: ModelType.create(raw) };
+  } catch {
+    const error = new LibSwampStreamError(
+      validationFailed(`Not a behavior type: ${raw}`),
+    );
+    sendError(
+      socket,
+      requestId,
+      failedCode,
+      error.message,
+      clientErrorDetails(error),
+    );
+    return { ok: false };
+  }
+}
+
+// a request by id or by type is never ambiguous; only one that named the
+// behavior without a type is checked
+function requestedNameOf(
+  target: ResourceResolution,
+  idOrName: string,
+  requestedType: string | undefined,
+): string | undefined {
+  return requestedType === undefined && target.status === "found" &&
+      target.name === idOrName
+    ? idOrName
+    : undefined;
+}
+
+// the read looks the owner up by the type serve resolved, so a name another
+// type shares can never answer for its id
+function resolvedTypeOf(
+  target: ResourceResolution,
+  requestedType: string | undefined,
+): string | undefined {
+  return requestedType ??
+    (target.status === "found" ? target.modelType : undefined);
+}
+
+function resolveDataTarget(
+  ctx: ConnectionContext,
+  idOrName: string,
+  modelType: ModelType | undefined,
+): Promise<ResourceResolution> {
+  return modelType
+    ? resolveModelTargetOfType(
+      ctx.repoContext.definitionRepo,
+      modelType,
+      idOrName,
+      "data",
+    )
+    : resolveModelTarget(ctx.repoContext.definitionRepo, idOrName, "data");
+}
+
 export async function handleDataGet(
   socket: WebSocket,
   ctx: ConnectionContext,
   requestId: string,
-  payload: DataGetPayload,
+  payload: DataGetInPartsPayload,
   controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
   // a model-scoped read resolves its model first and authorizes the model's
   // canonical name; a workflow-scoped read authorizes the workflow, then every
   // owner of the item it returns, and reads exactly that item
+  let requestedName: string | undefined;
+  let readType = payload.modelType;
   let model:
     | { idOrName: string; byId: boolean; expectedName?: string }
     | undefined;
   let recordedOwner: RecordedOwner | undefined;
+  const requested = requestedModelType(
+    socket,
+    requestId,
+    payload.modelType,
+    "data_get_failed",
+  );
+  if (!requested.ok) return;
+  const { modelType } = requested;
   if (!payload.workflowName && !payload.modelIdOrName) {
     // neither: libswamp reports the missing argument. An empty name reads as
     // absent, exactly as libswamp reads it
@@ -282,11 +382,7 @@ export async function handleDataGet(
     ) return;
   } else if (!payload.workflowName) {
     const modelIdOrName = payload.modelIdOrName!;
-    const target = await resolveModelTarget(
-      ctx.repoContext.definitionRepo,
-      modelIdOrName,
-      "data",
-    );
+    const target = await resolveDataTarget(ctx, modelIdOrName, modelType);
     const recorded = await authorizeRecordedOwner(
       socket,
       ctx,
@@ -296,6 +392,7 @@ export async function handleDataGet(
       modelIdOrName,
       payload.dataName,
       "data_get_failed",
+      modelType,
     );
     if (recorded.kind === "refused") return;
     if (recorded.kind === "owner") {
@@ -315,6 +412,8 @@ export async function handleDataGet(
         )
       ) return;
       model = targetArgument(target, modelIdOrName);
+      requestedName = requestedNameOf(target, modelIdOrName, payload.modelType);
+      readType = resolvedTypeOf(target, payload.modelType);
     }
   }
 
@@ -327,6 +426,11 @@ export async function handleDataGet(
         ctx.repoContext.unifiedDataRepo,
         ctx.repoContext.workflowRepo,
         ctx.repoContext.definitionRepo,
+        undefined,
+        {
+          runArtifactCatalog: ctx.repoContext.catalogStore,
+          sameNameCatalog: ctx.repoContext.catalogStore,
+        },
       ),
       retentionWatermarks: ctx.repoContext.retentionWatermarks,
     };
@@ -351,7 +455,9 @@ export async function handleDataGet(
         modelIdOrName: model?.idOrName ?? payload.modelIdOrName,
         byId: model?.byId,
         expectedName: model?.expectedName,
+        requestedName,
         recordedOwner,
+        modelType: readType,
         dataName: payload.dataName,
         workflowName: payload.workflowName,
         runId: payload.runId,
@@ -382,11 +488,15 @@ export async function handleDataGet(
       return;
     }
 
-    send(socket, {
-      type: "data.get",
-      id: requestId,
-      payload: { data: result },
-    });
+    if (payload.inParts !== true || typeof result.content !== "string") {
+      send(socket, {
+        type: "data.get",
+        id: requestId,
+        payload: { data: result },
+      });
+      return;
+    }
+    sendContentInParts(socket, requestId, result, result.content);
   } catch (error) {
     const message = sanitizeErrorForClient(error);
     sendError(
@@ -397,6 +507,33 @@ export async function handleDataGet(
       clientErrorDetails(error),
     );
   }
+}
+
+function sendContentInParts(
+  socket: WebSocket,
+  requestId: string,
+  data: Record<string, unknown>,
+  content: string,
+): void {
+  let contentParts = 0;
+  for (const piece of contentPieces(content)) {
+    send(socket, {
+      type: "data.get.part",
+      id: requestId,
+      payload: { content: piece },
+    });
+    contentParts++;
+  }
+  // emptied, not removed, so the key keeps its place in the printed reply
+  send(socket, {
+    type: "data.get",
+    id: requestId,
+    payload: {
+      data: { ...data, content: "" },
+      contentParts,
+      contentLength: content.length,
+    },
+  });
 }
 
 /**
@@ -503,7 +640,7 @@ async function authorizeWorkflowData(
  * workflow the run is recorded under; a refusal is audited but never replied,
  * and all failures are one not-found naming only the argument
  */
-function servedLatestRunResolver(
+export function servedLatestRunResolver(
   socket: WebSocket,
   requestId: string,
   principal: Principal | null,
@@ -544,7 +681,7 @@ function servedLatestRunResolver(
  * unreadable definition all fail as one not-found naming only the argument, so
  * the error says nothing about what the caller may not read
  */
-function servedModelResolver(
+export function servedModelResolver(
   socket: WebSocket,
   requestId: string,
   principal: Principal | null,
@@ -582,7 +719,7 @@ export async function handleDataQuery(
   socket: WebSocket,
   ctx: ConnectionContext,
   requestId: string,
-  payload: DataQueryPayload,
+  payload: DataQueryInPartsPayload,
   controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
@@ -619,18 +756,22 @@ export async function handleDataQuery(
       principal,
       ctx,
     );
+    // owners are resolved from current definitions, not catalog completeness,
+    // so this read may use the rows already stored instead of stalling
     const deps: DataQueryDeps = {
       query: (pred, opts) =>
         queryService.query(pred, {
           ...opts,
           latestRunResolver,
           modelResolver,
+          allowStaleCatalog: true,
         }),
       queryPage: (pred, opts) =>
         queryService.queryPage(pred, {
           ...opts,
           latestRunResolver,
           modelResolver,
+          allowStaleCatalog: true,
         }),
       specNameFallback: (pred) => queryService.specNameFallback(pred),
     };
@@ -670,15 +811,56 @@ export async function handleDataQuery(
 
     const data = result ?? {};
 
-    send(socket, {
-      type: "data.query",
-      id: requestId,
-      payload: { data },
-    });
+    if (payload.inParts !== true || result === undefined) {
+      send(socket, {
+        type: "data.query",
+        id: requestId,
+        payload: { data },
+      });
+      return;
+    }
+    sendQueryInParts(socket, requestId, result as unknown as DataQueryData);
   } catch (error) {
     const message = sanitizeErrorForClient(error);
     sendError(socket, requestId, "data_query_failed", message);
   }
+}
+
+function sendQueryInParts(
+  socket: WebSocket,
+  requestId: string,
+  data: DataQueryData,
+): void {
+  let sent = 0;
+  for (const items of queryPartBatches(queryItems(data))) {
+    try {
+      send(socket, {
+        type: "data.query.part",
+        id: requestId,
+        payload: { items },
+      });
+    } catch (error) {
+      if (!(error instanceof RangeError) || items.length !== 1) throw error;
+      sendError(
+        socket,
+        requestId,
+        "data_query_failed",
+        `Query result ${
+          describeQueryItem(items[0], sent)
+        } is too large to send as JSON`,
+      );
+      return;
+    }
+    sent += items.length;
+  }
+  send(socket, {
+    type: "data.query",
+    id: requestId,
+    payload: {
+      data: withQueryItems(data, []) as unknown as Record<string, unknown>,
+      partItems: sent,
+    },
+  });
 }
 
 export async function handleDataList(
@@ -692,6 +874,8 @@ export async function handleDataList(
   // an empty name reads as absent, exactly as libswamp reads it, so it takes
   // the "*" form and its per-item filtering
   const resourceName = payload.modelIdOrName || "*";
+  let requestedName: string | undefined;
+  let readType = payload.modelType;
   let model:
     | { idOrName: string; byId: boolean; expectedName?: string }
     | undefined;
@@ -699,12 +883,16 @@ export async function handleDataList(
     | { idOrName: string; byId: boolean; expectedName?: string }
     | undefined;
   let recordedOwner: RecordedOwner | undefined;
+  const requested = requestedModelType(
+    socket,
+    requestId,
+    payload.modelType,
+    "data_list_failed",
+  );
+  if (!requested.ok) return;
+  const { modelType } = requested;
   if (resourceName !== "*") {
-    const target = await resolveModelTarget(
-      ctx.repoContext.definitionRepo,
-      resourceName,
-      "data",
-    );
+    const target = await resolveDataTarget(ctx, resourceName, modelType);
     const recorded = await authorizeRecordedOwner(
       socket,
       ctx,
@@ -714,6 +902,7 @@ export async function handleDataList(
       resourceName,
       undefined,
       "data_list_failed",
+      modelType,
     );
     if (recorded.kind === "refused") return;
     if (recorded.kind === "owner") {
@@ -733,6 +922,8 @@ export async function handleDataList(
         )
       ) return;
       model = targetArgument(target, resourceName);
+      requestedName = requestedNameOf(target, resourceName, payload.modelType);
+      readType = resolvedTypeOf(target, payload.modelType);
     }
   } else if (payload.workflowName) {
     // a workflow-scoped list reveals the run and its steps, so it needs read on
@@ -779,6 +970,11 @@ export async function handleDataList(
       undefined,
       ctx.repoContext.workflowRepo,
       ctx.repoContext.definitionRepo,
+      undefined,
+      {
+        runArtifactCatalog: ctx.repoContext.catalogStore,
+        sameNameCatalog: ctx.repoContext.catalogStore,
+      },
     );
 
     let result: Record<string, unknown> | undefined;
@@ -787,7 +983,10 @@ export async function handleDataList(
         modelIdOrName: model?.idOrName ?? payload.modelIdOrName,
         byId: model?.byId,
         expectedName: model?.expectedName,
+        requestedName,
         recordedOwner,
+        modelType: readType,
+        canReadOwner: ownerReadCheck(socket, ctx, principal),
         workflowName: workflow?.idOrName ?? payload.workflowName,
         workflowById: workflow?.byId,
         expectedWorkflowName: workflow?.expectedName,
@@ -979,10 +1178,17 @@ export async function handleDataVersions(
   controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
-  const target = await resolveModelTarget(
-    ctx.repoContext.definitionRepo,
+  const requested = requestedModelType(
+    socket,
+    requestId,
+    payload.modelType,
+    "data_versions_failed",
+  );
+  if (!requested.ok) return;
+  const target = await resolveDataTarget(
+    ctx,
     payload.modelIdOrName,
-    "data",
+    requested.modelType,
   );
   const recorded = await authorizeRecordedOwner(
     socket,
@@ -993,8 +1199,11 @@ export async function handleDataVersions(
     payload.modelIdOrName,
     payload.dataName,
     "data_versions_failed",
+    requested.modelType,
   );
   if (recorded.kind === "refused") return;
+  let requestedName: string | undefined;
+  let readType = payload.modelType;
   let model:
     | { idOrName: string; byId: boolean; expectedName?: string }
     | undefined;
@@ -1016,6 +1225,12 @@ export async function handleDataVersions(
       )
     ) return;
     model = targetArgument(target, payload.modelIdOrName);
+    requestedName = requestedNameOf(
+      target,
+      payload.modelIdOrName,
+      payload.modelType,
+    );
+    readType = resolvedTypeOf(target, payload.modelType);
   }
 
   try {
@@ -1025,6 +1240,8 @@ export async function handleDataVersions(
       ctx.datastoreResolver,
       ctx.repoContext.unifiedDataRepo,
       ctx.repoContext.definitionRepo,
+      undefined,
+      { sameNameCatalog: ctx.repoContext.catalogStore },
     );
 
     let result: Record<string, unknown> | undefined;
@@ -1033,8 +1250,11 @@ export async function handleDataVersions(
         modelIdOrName: model?.idOrName ?? payload.modelIdOrName,
         byId: model?.byId,
         expectedName: model?.expectedName,
+        requestedName,
         recordedOwner,
         dataName: payload.dataName,
+        modelType: readType,
+        canReadOwner: ownerReadCheck(socket, ctx, principal),
       }),
       {
         resolving: () => {},
@@ -1082,10 +1302,17 @@ export async function handleDataDelete(
   controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
-  const resolved = await resolveModelTarget(
-    ctx.repoContext.definitionRepo,
+  const requested = requestedModelType(
+    socket,
+    requestId,
+    payload.modelType,
+    "data_delete_failed",
+  );
+  if (!requested.ok) return;
+  const resolved = await resolveDataTarget(
+    ctx,
     payload.modelIdOrName,
-    "data",
+    requested.modelType,
   );
   // deleting a restricted model's data needs admin
   const { action, resolution: target } = restrictedModelAuthorization(
@@ -1106,7 +1333,18 @@ export async function handleDataDelete(
       "data_delete_failed",
     )
   ) return;
+  const grantRefusal = grantHistoryRefusal(target);
+  if (grantRefusal) {
+    sendError(socket, requestId, "data_delete_failed", grantRefusal);
+    return;
+  }
   const model = targetArgument(target, payload.modelIdOrName);
+  const requestedName = requestedNameOf(
+    target,
+    payload.modelIdOrName,
+    payload.modelType,
+  );
+  const readType = resolvedTypeOf(target, payload.modelType);
 
   await runInRootUnitOfWork(
     ctx.repoContext,
@@ -1119,6 +1357,7 @@ export async function handleDataDelete(
           ctx.datastoreResolver,
           ctx.repoContext.unifiedDataRepo,
           ctx.repoContext.definitionRepo,
+          { sameNameCatalog: ctx.repoContext.catalogStore },
         );
 
         let result: Record<string, unknown> | undefined;
@@ -1127,8 +1366,12 @@ export async function handleDataDelete(
             modelIdOrName: model.idOrName,
             byId: model.byId,
             expectedName: model.expectedName,
+            requestedName,
+            modelType: readType,
+            canReadOwner: ownerReadCheck(socket, ctx, principal),
             dataName: payload.dataName,
             version: payload.version,
+            force: payload.force,
           }),
           {
             deleting: () => {},
@@ -1172,10 +1415,17 @@ export async function handleDataRename(
   controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
-  const resolved = await resolveModelTarget(
-    ctx.repoContext.definitionRepo,
+  const requested = requestedModelType(
+    socket,
+    requestId,
+    payload.modelType,
+    "data_rename_failed",
+  );
+  if (!requested.ok) return;
+  const resolved = await resolveDataTarget(
+    ctx,
     payload.modelIdOrName,
-    "data",
+    requested.modelType,
   );
   // renaming a restricted model's data needs admin
   const { action, resolution: target } = restrictedModelAuthorization(
@@ -1196,7 +1446,18 @@ export async function handleDataRename(
       "data_rename_failed",
     )
   ) return;
+  const grantRefusal = grantHistoryRefusal(target);
+  if (grantRefusal) {
+    sendError(socket, requestId, "data_rename_failed", grantRefusal);
+    return;
+  }
   const model = targetArgument(target, payload.modelIdOrName);
+  const requestedName = requestedNameOf(
+    target,
+    payload.modelIdOrName,
+    payload.modelType,
+  );
+  const readType = resolvedTypeOf(target, payload.modelType);
 
   await runInRootUnitOfWork(
     ctx.repoContext,
@@ -1209,6 +1470,7 @@ export async function handleDataRename(
           ctx.datastoreResolver,
           ctx.repoContext.unifiedDataRepo,
           ctx.repoContext.definitionRepo,
+          { sameNameCatalog: ctx.repoContext.catalogStore },
         );
 
         let result: Record<string, unknown> | undefined;
@@ -1217,6 +1479,9 @@ export async function handleDataRename(
             modelIdOrName: model.idOrName,
             byId: model.byId,
             expectedName: model.expectedName,
+            requestedName,
+            modelType: readType,
+            canReadOwner: ownerReadCheck(socket, ctx, principal),
             oldName: payload.oldName,
             newName: payload.newName,
           }),
@@ -1417,8 +1682,16 @@ export async function handleDataPrune(
     async () => {
       try {
         const libCtx = handlerLibSwampContext(ctx);
+        const workflowSources = {
+          extensionWorkflowRepo: ctx.repoContext.extensionWorkflowRepo,
+          lockfilePath: await resolveLockfilePath(
+            ctx.repoDir,
+            ctx.datastoreResolver,
+          ),
+        };
         const deps = createDataPruneDeps(
           ctx.repoDir,
+          workflowSources,
           ctx.datastoreResolver,
           ctx.repoContext.unifiedDataRepo,
           ctx.repoContext.definitionRepo,
@@ -1503,15 +1776,34 @@ export async function handleRunGc(
             ctx.repoContext,
             ctx.datastoreConfig,
           ),
+          ctx.repoContext.workflowRepo,
         );
 
         const marker = await new RepoMarkerRepository().read(
           RepoPath.create(ctx.repoDir),
         );
-        const gcInput = resolveRunGcInput(
-          payload,
-          marker?.garbageCollection,
-        );
+        // resolved once: the ID found here is the one collected and reported
+        const workflow = payload?.workflow === undefined
+          ? undefined
+          : await findWorkflowByIdOrName(
+            ctx.repoContext.workflowRepo,
+            payload.workflow,
+          );
+        if (payload?.workflow !== undefined && !workflow) {
+          sendError(
+            socket,
+            requestId,
+            "run_gc_failed",
+            runGcWorkflowNotFoundMessage(payload.workflow),
+          );
+          return;
+        }
+        const gcInput = {
+          ...resolveRunGcInput(payload, marker?.garbageCollection),
+          ...(workflow
+            ? { workflow: { id: workflow.id, name: workflow.name } }
+            : {}),
+        };
 
         let result: Record<string, unknown> | undefined;
         await consumeStream(

@@ -315,7 +315,12 @@ Deno.test("captureExtraHeaders: refuses headers worker connect would refuse", ()
   assertThrows(
     () => captureExtraHeaders(() => "no colon here"),
     UserError,
-    "Invalid header format",
+    "Invalid header format on line 1",
+  );
+  assertThrows(
+    () => captureExtraHeaders(() => "Tunnel-Token abc:def"),
+    UserError,
+    "Invalid header name on line 1",
   );
 });
 
@@ -451,6 +456,34 @@ Deno.test("defaultDaemonCacheDir: a system daemon uses a system path, never the 
     );
     return Promise.resolve();
   });
+});
+
+Deno.test("defaultDaemonCacheDir: a Windows service keeps its cache under ProgramData", async () => {
+  await withMockedEnv({ ProgramData: "C:\\ProgramData" }, () => {
+    assertEquals(
+      defaultDaemonCacheDir("daemon", "windows"),
+      "C:\\ProgramData\\swamp\\worker-cache",
+    );
+    return Promise.resolve();
+  });
+});
+
+Deno.test("resolveDaemonCacheDir: leaves a Windows service's cache for the service to create once it runs elevated", async () => {
+  const parent = await Deno.makeTempDir();
+  try {
+    const dir = join(parent, "worker-cache");
+    assertEquals(
+      await resolveDaemonCacheDir(undefined, "daemon", dir, "windows"),
+      dir,
+    );
+    await assertRejects(() => Deno.stat(dir), Deno.errors.NotFound);
+  } finally {
+    await Deno.remove(parent, { recursive: true }).catch(
+      Deno.build.os === "windows" ? () => {} : (e) => {
+        throw e;
+      },
+    );
+  }
 });
 
 Deno.test({

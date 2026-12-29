@@ -17,11 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { inspectBehaviorNames } from "../../infrastructure/datastore_v3/definition_name_inspection.ts";
+import { DoctorDatastoresReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
   cacheWipeRefusal,
   type CatalogCompletenessSummary,
-  type CatalogShortfall,
   type CatalogSurplus,
   doctorDatastores,
   type DoctorDatastoresData,
@@ -57,6 +58,7 @@ import {
   createUnmigratedDataRepairRenderer,
   createUnpushedFilesRepairRenderer,
   createUnreadableVersionsRepairRenderer,
+  createV2IndexDamageRepairRenderer,
   type DatastoreFormatMarkerRepairStatus,
   DatastoreRepairJsonReport,
   type PreV3RecordsRepairStatus,
@@ -97,6 +99,7 @@ import { RetentionPolicy } from "../../domain/retention/retention_policy.ts";
 import type { OutputMode } from "../../presentation/output/output.ts";
 import {
   requestServerResponse,
+  resolveRequestTimeoutMs,
   resolveServerTokenFromOptions,
   resolveServeUrl,
   withRemoteOptions,
@@ -111,6 +114,7 @@ import {
   isCustomDatastoreConfig,
   resolveLockTimeoutMs,
   resolveSyncTimeoutMs,
+  SALVAGED_V2_DATA_DIR,
 } from "../../domain/datastore/datastore_config.ts";
 import { datastoreTypeRegistry } from "../../domain/datastore/datastore_type_registry.ts";
 import { namespaceCollidesWithLayout } from "../../domain/data/namespace.ts";
@@ -164,16 +168,50 @@ import type { Namespace } from "../../domain/data/namespace.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import type { UnreadableDataVersion } from "../../domain/data/unreadable_data_version.ts";
 import { scanUnreadableVersions } from "../../infrastructure/persistence/unreadable_data_versions.ts";
+import {
+  type OrphanedLog,
+  scanOrphanedLogs,
+} from "../../domain/data/orphaned_logs.ts";
 import { scanMixedKindNames } from "../../infrastructure/persistence/mixed_kind_data_names.ts";
 import type { MixedKindDataName } from "../../domain/data/mixed_kind_data_name.ts";
+import type { RenameDamage } from "../../domain/data/rename_damage.ts";
+import {
+  compareCatalogToDisk,
+  findCatalogSurplus,
+  findUnmigratedData,
+  scanV2RenameDamage,
+  scanV3RenameDamage,
+} from "../../libswamp/datastores/datastore_scans.ts";
 import {
   SWAMP_SUBDIRS,
   swampPath,
 } from "../../infrastructure/persistence/paths.ts";
-import { join } from "@std/path";
+import { dirname, join, relative, SEPARATOR } from "@std/path";
+import { FileSystemControlPlaneStore } from "../../infrastructure/persistence/fs_control_plane_store.ts";
+import { DATASTORE_FORMAT_MARKER_KEY } from "../../domain/datastore/datastore_format.ts";
+import { refuseMovedOrMigrating } from "../../infrastructure/persistence/v2_push_format_guard.ts";
+import {
+  planV2IndexDamageRepairs,
+  type V2DataNameView,
+} from "../../domain/datastore/v2_index_damage.ts";
+import {
+  liveServeRefusal,
+  readLocalMarker,
+  repairV2DataName,
+  salvageUnreadableV2Versions,
+  scanV2BucketIndex,
+  scanV2LocalData,
+  v2BucketWriteRefusal,
+  v2SalvageRunName,
+  type V2SalvageTarget,
+} from "../../infrastructure/persistence/v2_index_damage_scan.ts";
+import {
+  repairV2IndexDamage,
+  type RepairV2IndexDamageDeps,
+} from "../../libswamp/datastores/repair_v2_index_damage.ts";
+import type { ControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
 import {
   compareFiles,
-  dirHasFiles,
   removeEmptyDirs,
 } from "../../infrastructure/persistence/directory_merge.ts";
 
@@ -220,6 +258,25 @@ export async function repairLostV3FormatMarker(
     renderer.handlers(),
   );
   return renderer.overallStatus;
+}
+
+/** true when this checkout's own records stopped it joining and were repaired */
+async function repairOwnCheckout(
+  repoDir: string,
+  outputMode: OutputMode,
+  confirm: boolean,
+): Promise<boolean> {
+  try {
+    await resolveDatastoreForRepo(repoDir);
+    return false;
+  } catch (error) {
+    return await repairPreV3CheckoutRecords(
+      repoDir,
+      error,
+      outputMode,
+      confirm,
+    ) !== undefined;
+  }
 }
 
 export async function repairPreV3CheckoutRecords(
@@ -283,6 +340,7 @@ async function checkRetention(
       datastoreResolver: opened.datastoreResolver,
       dataRepo: opened.repoContext.unifiedDataRepo,
       watermarks: opened.repoContext.retentionWatermarks,
+      workflowRepo: opened.repoContext.workflowRepo,
     }),
     RetentionPolicy.fromConfig(opened.marker?.garbageCollection),
     new Date(),
@@ -297,6 +355,7 @@ async function createDoctorDatastoresDeps(
 ): Promise<DoctorDatastoresDeps> {
   await datastoreTypeRegistry.ensureLoaded();
   return {
+    engine,
     getDatastoreConfig: async () => {
       const markerRepo = new RepoMarkerRepository();
       const marker = await markerRepo.read(RepoPath.create(repoDir));
@@ -330,28 +389,7 @@ async function createDoctorDatastoresDeps(
         return [];
       }
     },
-    checkUnmigratedData: async (config) => {
-      if (!config.namespace) {
-        return { unmigrated: false, directories: [] };
-      }
-      const basePath = isCustomDatastoreConfig(config) && config.cachePath
-        ? config.cachePath
-        : isCustomDatastoreConfig(config)
-        ? config.datastorePath
-        : config.path;
-      const found: string[] = [];
-      for (const subdir of DEFAULT_DATASTORE_SUBDIRS) {
-        try {
-          const stat = await Deno.stat(join(basePath, subdir));
-          if (stat.isDirectory && await dirHasFiles(join(basePath, subdir))) {
-            found.push(subdir);
-          }
-        } catch {
-          // Directory doesn't exist — expected when migrated
-        }
-      }
-      return { unmigrated: found.length > 0, directories: found };
-    },
+    checkUnmigratedData: findUnmigratedData,
     checkNamespaceContamination: async (config) => {
       // a v3 datastore has no v2 namespace prefixes to contaminate.
       if (
@@ -397,10 +435,20 @@ async function createDoctorDatastoresDeps(
     checkCatalogCompleteness: () =>
       checkCatalogCompleteness(repoDir, v2Filesystem),
     checkMixedKindNames: () => scanRepoMixedKindNames(repoDir),
+    // a format 2 bucket's files may not be local, so it is not read
+    ...(v2Filesystem || engine === "v3"
+      ? {
+        checkRenameMarkers: () =>
+          scanRepoRenameDamage(repoDir, engine, outputMode),
+      }
+      : {}),
     // only where every file is local: lazy hydration leaves files missing on
     // purpose, and a v3 checkout has its own content check.
     ...(v2Filesystem
-      ? { checkUnreadableVersions: () => scanRepoUnreadableVersions(repoDir) }
+      ? {
+        checkUnreadableVersions: () => scanRepoUnreadableVersions(repoDir),
+        checkOrphanedLogs: () => scanRepoOrphanedLogs(repoDir),
+      }
       : {}),
     checkRetention: () => checkRetention(repoDir, outputMode),
     // checkout-local state and chunk stats only.
@@ -411,6 +459,14 @@ async function createDoctorDatastoresDeps(
         // the datastore's lineage records only.
         checkV3KeptLineages: (config: DatastoreConfig) =>
           inspectV3KeptLineages({ repoDir, datastoreConfig: config }),
+        checkBehaviorNames: async (config: DatastoreConfig) => {
+          // opening makes the copy current
+          await requireInitializedRepoReadOnly({ repoDir, outputMode });
+          return await inspectBehaviorNames({
+            repoDir,
+            datastoreConfig: config,
+          });
+        },
         // the checkout's own copy only.
         checkV3ReplicaRestorable: (config: DatastoreConfig) =>
           inspectV3ReplicaRestorable({ repoDir, datastoreConfig: config }),
@@ -425,94 +481,6 @@ async function createDoctorDatastoresDeps(
       }
       : {}),
   };
-}
-
-/**
- * reads the catalog directly, not via a data query: a query triggers the
- * catalog backfill, which repairs the very condition being measured. Surplus
- * is looked for only where the caller says the disk is authoritative.
- */
-export async function compareCatalogToDisk(
-  catalogStore: CatalogStore,
-  dataRepo: FileSystemUnifiedDataRepository,
-  namespace: Namespace,
-  options: { surplus: boolean } = { surplus: false },
-): Promise<CatalogCompletenessSummary> {
-  const diskByType = new Map<string, number>();
-  for (const record of await dataRepo.findAllGlobal()) {
-    const type = record.modelType.normalized;
-    diskByType.set(type, (diskByType.get(type) ?? 0) + 1);
-  }
-  const catalogByType = catalogStore.latestRowCountsByType(namespace);
-
-  const shortfalls: CatalogShortfall[] = [];
-  let diskRecords = 0;
-  let catalogRecords = 0;
-  for (const [typeNormalized, onDisk] of diskByType) {
-    const indexed = catalogByType.get(typeNormalized) ?? 0;
-    diskRecords += onDisk;
-    catalogRecords += indexed;
-    if (indexed < onDisk) {
-      shortfalls.push({
-        typeNormalized,
-        diskRecords: onDisk,
-        catalogRecords: indexed,
-      });
-    }
-  }
-
-  const surplus = options.surplus
-    ? (await findCatalogSurplus(catalogStore, dataRepo, namespace)).surplus
-    : [];
-  return { diskRecords, catalogRecords, shortfalls, surplus };
-}
-
-/**
- * names this namespace indexes with no name directory on disk, so a name whose
- * metadata is unreadable or missing is never surplus; a pending name belongs to
- * a write in flight
- */
-export async function findCatalogSurplus(
-  catalogStore: CatalogStore,
-  dataRepo: Pick<
-    FileSystemUnifiedDataRepository,
-    "iterateDataNames" | "hasDataNameDir"
-  >,
-  namespace: Namespace,
-): Promise<{ surplus: CatalogSurplus[]; names: CatalogDataName[] }> {
-  const keyOf = (type: string, modelId: string, dataName: string) =>
-    `${type}\0${modelId}\0${dataName}`;
-  const onDisk = new Set<string>();
-  for await (const name of dataRepo.iterateDataNames()) {
-    onDisk.add(keyOf(name.type.normalized, name.modelId, name.dataName));
-  }
-  const byType = new Map<string, CatalogSurplus>();
-  const names: CatalogDataName[] = [];
-  for (const name of catalogStore.dataNameCounts(namespace)) {
-    if (name.pending) continue;
-    if (
-      onDisk.has(keyOf(name.type_normalized, name.model_id, name.data_name))
-    ) {
-      continue;
-    }
-    // the walk skips a model directory with no version metadata at all
-    if (
-      await dataRepo.hasDataNameDir(
-        name.type_normalized,
-        name.model_id,
-        name.data_name,
-      )
-    ) {
-      continue;
-    }
-    names.push(name);
-    const entry = byType.get(name.type_normalized) ??
-      { typeNormalized: name.type_normalized, dataNames: 0, catalogRecords: 0 };
-    entry.dataNames++;
-    entry.catalogRecords += name.rows;
-    byType.set(name.type_normalized, entry);
-  }
-  return { surplus: [...byType.values()], names };
 }
 
 /**
@@ -630,6 +598,30 @@ async function scanRepoMixedKindNames(
   }
 }
 
+export async function scanRepoRenameDamage(
+  repoDir: string,
+  engine: DatastoreEngine,
+  outputMode: OutputMode,
+): Promise<RenameDamage[]> {
+  if (engine === "v3") {
+    // opening catches the state read below up with the log
+    const opened = await requireInitializedRepoReadOnly({
+      repoDir,
+      outputMode,
+    });
+    return await scanV3RenameDamage(
+      opened.repoDir,
+      namespaceFromResolver(opened.datastoreResolver),
+      opened.repoContext.unifiedDataRepo,
+    );
+  }
+  return await withCompletenessRepos(
+    repoDir,
+    ({ catalogStore, dataRepo, namespace }) =>
+      scanV2RenameDamage(dataRepo, catalogStore, namespace),
+  );
+}
+
 async function scanRepoUnreadableVersions(
   repoDir: string,
 ): Promise<UnreadableDataVersion[]> {
@@ -656,6 +648,29 @@ async function scanRepoUnreadableVersions(
   }
 }
 
+async function scanRepoOrphanedLogs(repoDir: string): Promise<OrphanedLog[]> {
+  const marker = await new RepoMarkerRepository().read(
+    RepoPath.create(repoDir),
+  );
+  const config = await resolveDatastoreConfig(marker, undefined, repoDir);
+  const datastoreResolver = new DefaultDatastorePathResolver(repoDir, config);
+  const catalogStore = createCatalogStore(repoDir, datastoreResolver);
+  try {
+    const dataRepo = createUnifiedDataRepository(
+      repoDir,
+      catalogStore,
+      catalogCompletenessDataDir(datastoreResolver),
+      undefined,
+      namespaceFromResolver(datastoreResolver),
+    );
+    return await scanOrphanedLogs(dataRepo);
+  } finally {
+    // Released before a later repair stage removes the catalog file, which
+    // Windows refuses while a connection is open.
+    catalogStore.close();
+  }
+}
+
 /**
  * the repair takes the affected models' locks as swamp data delete does and
  * runs in a root unit, which pushes and releases them when it ends even if the
@@ -664,6 +679,7 @@ async function scanRepoUnreadableVersions(
 function createUnreadableVersionsRepairDeps(
   repoDir: string,
   cliCtx: CommandContext,
+  salvageDir?: string,
 ): RepairUnreadableVersionsDeps {
   return {
     scan: () => scanRepoUnreadableVersions(repoDir),
@@ -718,11 +734,228 @@ function createUnreadableVersionsRepairDeps(
                   record.dataName,
                   versions,
                 ),
+              ...(salvageDir !== undefined
+                ? {
+                  salvage: salvageUnreadableV2Versions(dataRepo, {
+                    root: v2DataRoot(repoDir, datastoreConfig),
+                    target: salvageTarget(salvageDir, datastoreConfig),
+                  }),
+                }
+                : {}),
             });
           },
         );
       } finally {
         // Released before the catalog repair below may remove the file.
+        repoContext.catalogStore.close();
+      }
+    },
+  };
+}
+
+/** the directory holding data/, namespace included */
+function v2DataRoot(repoDir: string, config: DatastoreConfig): string {
+  const resolver = new DefaultDatastorePathResolver(repoDir, config);
+  return dirname(resolver.resolvePath(SWAMP_SUBDIRS.data));
+}
+
+function salvageTarget(dir: string, config: DatastoreConfig): V2SalvageTarget {
+  return {
+    dir,
+    datastore: {
+      type: config.type,
+      ...(config.namespace ? { namespace: config.namespace } : {}),
+    },
+  };
+}
+
+export async function createV2IndexDamageRepairDeps(
+  repoDir: string,
+  cliCtx: CommandContext,
+  /** where salvaged versions go; given only when salvage was asked for */
+  salvageDir?: string,
+): Promise<RepairV2IndexDamageDeps> {
+  const marker = await new RepoMarkerRepository().read(
+    RepoPath.create(repoDir),
+  );
+  const config = await resolveDatastoreConfig(marker, undefined, repoDir);
+  const localRoot = v2DataRoot(repoDir, config);
+  const namespace = config.namespace || undefined;
+  let bucket:
+    | {
+      service: DatastoreSyncService;
+      cacheRoot: string;
+      provider: DatastoreProvider;
+    }
+    | undefined;
+  if (isCustomDatastoreConfig(config)) {
+    await datastoreTypeRegistry.ensureLoaded();
+    const provider = await resolveProvider(config);
+    const cacheRoot = provider.resolveCachePath?.(repoDir) ??
+      config.cachePath ?? config.datastorePath;
+    const service = provider.createSyncService?.(repoDir, cacheRoot);
+    if (service) bucket = { service, cacheRoot, provider };
+  }
+  const plan = (views: V2DataNameView[]) =>
+    planV2IndexDamageRepairs(views, { salvage: salvageDir !== undefined });
+  // every remote call is bounded: with -y one runs under the datastore lock, which a hung call would hold
+  const timeoutMs = resolveSyncTimeoutMs(config);
+  const bounded = <T>(op: (signal: AbortSignal) => Promise<T>) =>
+    runBoundedSync(config.type, "pull", timeoutMs, op);
+  const scanWith = async (
+    service: DatastoreSyncService | undefined,
+  ): Promise<V2DataNameView[]> =>
+    service === undefined
+      ? await scanV2LocalData(localRoot)
+      : await bounded((signal) =>
+        scanV2BucketIndex(service, {
+          ...(namespace ? { namespace } : {}),
+          signal,
+          readLocal: (relPath) =>
+            readLocalMarker(join(localRoot, ...relPath.split("/"))),
+          fetchRemote: async (relPath) =>
+            await service.fetchContent?.(relPath, {
+              ...(namespace ? { namespace } : {}),
+              signal,
+            }) ?? null,
+        })
+      );
+  if (
+    bucket !== undefined && typeof bucket.service.readRemoteIndex !== "function"
+  ) {
+    const unavailable = () =>
+      Promise.reject(new Error("the v2 index damage repair cannot run"));
+    return {
+      unsupported:
+        `${config.type} cannot list its remote index, which this check needs; update the extension, then run it again.`,
+      scan: unavailable,
+      writeRefusal: unavailable,
+      underModelLocks: unavailable,
+    };
+  }
+  return {
+    ...(salvageDir !== undefined ? { salvageDir } : {}),
+    scan: async () => plan(await scanWith(bucket?.service)),
+    writeRefusal: async () => {
+      const markerStore = bucket?.provider.datastoreControlPlaneStore?.() ??
+        (isCustomDatastoreConfig(config)
+          ? undefined
+          : new FileSystemControlPlaneStore(config.path));
+      try {
+        refuseMovedOrMigrating(
+          markerStore === undefined
+            ? null
+            : await bounded(() => markerStore.get(DATASTORE_FORMAT_MARKER_KEY)),
+        );
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      }
+      const planes: Array<Pick<ControlPlaneStore, "list" | "get">> = [
+        new FileSystemControlPlaneStore(swampPath(repoDir)),
+      ];
+      if (bucket === undefined) {
+        for (
+          const root of new Set([
+            localRoot,
+            ...(isCustomDatastoreConfig(config) ? [] : [config.path]),
+          ])
+        ) planes.push(new FileSystemControlPlaneStore(root));
+      } else {
+        const refused = await bounded((signal) =>
+          v2BucketWriteRefusal(bucket.service, {
+            datastoreType: config.type,
+            ...(namespace !== undefined ? { namespace } : {}),
+            signal,
+          })
+        );
+        if (refused !== undefined) return refused;
+      }
+      return await liveServeRefusal(planes);
+    },
+    underModelLocks: async (models, fn) => {
+      const {
+        repoDir: openedRepoDir,
+        repoContext,
+        datastoreConfig,
+        syncService,
+      } = await requireInitializedRepoUnlocked({
+        repoDir,
+        outputMode: cliCtx.outputMode,
+      });
+      try {
+        const lockResult = await acquireModelLocks(
+          datastoreConfig,
+          [...models],
+          openedRepoDir,
+          syncService,
+          repoContext.catalogStore,
+        );
+        if (lockResult.synced) repoContext.catalogStore.invalidate();
+        return await runCommandInRootUnit(
+          repoContext,
+          {
+            push: lockResult.push,
+            release: lockResult.release,
+            onCleanupError: (releaseError) => {
+              cliCtx.logger.warn(
+                "Failed to release locks during cleanup: {error}",
+                {
+                  error: releaseError instanceof Error
+                    ? releaseError.message
+                    : String(releaseError),
+                },
+              );
+            },
+          },
+          () => {
+            const dataRepo = repoContext.unifiedDataRepo;
+            if (bucket !== undefined && syncService === undefined) {
+              throw new Error(
+                "the datastore's sync service could not be opened, so its index cannot be re-read under the locks",
+              );
+            }
+            const service = bucket === undefined ? undefined : syncService;
+            return fn({
+              scan: async () => {
+                if (service === undefined) {
+                  return plan(await scanWith(undefined));
+                }
+                // taken after the model locks, as a push takes it
+                const lock = datastoreGlobalLock(datastoreConfig);
+                await lock.acquire();
+                try {
+                  return plan(await scanWith(service));
+                } finally {
+                  await lock.release();
+                }
+              },
+              repair: repairV2DataName(dataRepo, {
+                root: localRoot,
+                ...(salvageDir !== undefined
+                  ? { salvage: salvageTarget(salvageDir, config) }
+                  : {}),
+                ...(service?.hydrateFile && bucket !== undefined
+                  ? {
+                    hydrate: async (path: string) => {
+                      const rel = relative(bucket.cacheRoot, path).split(
+                        SEPARATOR,
+                      ).join("/");
+                      const fetched = await bounded((signal) =>
+                        service.hydrateFile!(rel, { signal })
+                      );
+                      if (!fetched) {
+                        throw new Error(
+                          `${rel} is no longer in the bucket; nothing was changed for its data name`,
+                        );
+                      }
+                    },
+                  }
+                  : {}),
+              }),
+            });
+          },
+        );
+      } finally {
         repoContext.catalogStore.close();
       }
     },
@@ -1030,9 +1263,14 @@ async function runDatastoreRepairs(
   report: DatastoreRepairJsonReport,
   confirm: boolean,
   v2Filesystem: boolean,
+  salvage = false,
 ): Promise<boolean> {
   let failed = false;
   let unmigratedFailed = false;
+  // one directory for the run, shared by both stages that remove versions
+  const salvageDir = salvage
+    ? swampPath(repoDir, SALVAGED_V2_DATA_DIR, v2SalvageRunName(new Date()))
+    : undefined;
 
   let unmigratedDeps: RepairUnmigratedDataDeps | null = null;
   try {
@@ -1078,6 +1316,36 @@ async function runDatastoreRepairs(
     }
   }
 
+  // before the unreadable-versions rollback: on a name with an unreadable
+  // version too, that rollback would pull a lagging marker back, not forward
+  const indexDamageRenderer = createV2IndexDamageRepairRenderer(
+    cliCtx.outputMode,
+    report,
+    { unreadableVersionsFollow: v2Filesystem },
+  );
+  let indexDamageDeps: RepairV2IndexDamageDeps;
+  try {
+    indexDamageDeps = await createV2IndexDamageRepairDeps(
+      repoDir,
+      cliCtx,
+      salvageDir,
+    );
+  } catch (error) {
+    const fail = () => Promise.reject(error);
+    indexDamageDeps = {
+      scan: fail,
+      writeRefusal: fail,
+      underModelLocks: fail,
+    };
+  }
+  await consumeStream(
+    repairV2IndexDamage(libCtx, indexDamageDeps, { confirm }),
+    indexDamageRenderer.handlers(),
+  );
+  if (indexDamageRenderer.overallStatus === "fail") {
+    failed = true;
+  }
+
   // unreadable versions are rolled back before the catalog repair, so a rebuild
   // it triggers indexes the repaired disk; only where every file is local.
   if (v2Filesystem) {
@@ -1088,8 +1356,8 @@ async function runDatastoreRepairs(
     await consumeStream(
       repairUnreadableVersions(
         libCtx,
-        createUnreadableVersionsRepairDeps(repoDir, cliCtx),
-        { confirm },
+        createUnreadableVersionsRepairDeps(repoDir, cliCtx, salvageDir),
+        { confirm, salvage },
       ),
       unreadableRenderer.handlers(),
     );
@@ -1244,6 +1512,9 @@ async function runDatastoreRepairs(
   }
 }
 
+/** serve reads every data record for some checks */
+const SERVER_SCAN_TIMEOUT_MS = 300_000;
+
 export const doctorDatastoresCommand = withRemoteOptions(
   new Command()
     .description(
@@ -1270,11 +1541,15 @@ export const doctorDatastoresCommand = withRemoteOptions(
     )
     .option(
       "--repair",
-      "Preview and repair datastore issues: unreadable data versions, catalog index completeness, root-level unmigrated data, cache files the remote never received, and foreign namespace contamination (add -y to execute).",
+      "Preview and repair datastore issues: v2 index damage migrate-v3 refuses on, unreadable data versions, catalog index completeness, root-level unmigrated data, cache files the remote never received, and foreign namespace contamination (add -y to execute).",
     )
     .option(
       "-y, --yes",
       "Execute the repair (without this, --repair shows a preview).",
+    )
+    .option(
+      "--salvage",
+      "With --repair: copy each unreadable v2 version whose raw survives to .swamp/salvaged-v2-data with a manifest (its metadata marked unknown) before it is removed, and keep its number from being given out again.",
     )
     .option(
       "--retention",
@@ -1294,19 +1569,42 @@ export const doctorDatastoresCommand = withRemoteOptions(
       "--retention is a check and cannot be combined with --repair.",
     );
   }
+  if (options.salvage && !options.repair) {
+    throw new UserError("The --salvage flag requires --repair.");
+  }
 
   const server = resolveServeUrl(options.server as string | undefined);
+  if (server && options.salvage) {
+    throw new UserError(
+      "--salvage writes to this repository's own .swamp, so it runs only against a local datastore, not through a server. Nothing was changed.",
+    );
+  }
+  // a member's own checkout routed to serve implicitly: moving its own pre-v3
+  // records aside is local, and nothing here writes the shared datastore
+  if (server && options.repair && options.server === undefined) {
+    const local = await repairOwnCheckout(
+      resolveRepoDir(options.repoDir),
+      cliCtx.outputMode,
+      Boolean(options.yes),
+    );
+    if (local) return;
+  }
   if (server) {
     const token = await resolveServerTokenFromOptions(
       server,
       options,
     );
     const response = await requestServerResponse<DoctorDatastoresResponse>(
-      { server, token },
+      {
+        server,
+        token,
+        timeoutMs: Math.max(SERVER_SCAN_TIMEOUT_MS, resolveRequestTimeoutMs()),
+      },
       {
         type: "doctor.datastores",
         payload: options.retention ? { retention: true } : {},
       },
+      DoctorDatastoresReplySchema,
     );
     const renderer = createDoctorDatastoresRenderer(cliCtx.outputMode);
     await consumeStream(
@@ -1318,6 +1616,13 @@ export const doctorDatastoresCommand = withRemoteOptions(
       })(),
       renderer.handlers(),
     );
+    if (
+      (response.data as Partial<DoctorDatastoresData>).checksNotRun ===
+        undefined
+    ) {
+      cliCtx.logger
+        .warn`The server did not say which checks it left out, so it may be an older version that runs only some of them. Upgrade it, or run 'swamp doctor datastores' in the server's own checkout.`;
+    }
     // A serve older than --retention drops the option and answers without
     // the check, which must not read as a pass.
     if (
@@ -1392,6 +1697,7 @@ export const doctorDatastoresCommand = withRemoteOptions(
         report,
         Boolean(options.yes),
         v2Filesystem,
+        Boolean(options.salvage),
       );
     } finally {
       if (cliCtx.outputMode === "json") report.print();

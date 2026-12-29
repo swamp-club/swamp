@@ -27,6 +27,8 @@ import { setColorEnabled } from "@std/fmt/colors";
 import "../../domain/models/models.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import { runDispatchRunner } from "../../worker/exec_dispatch.ts";
+import { runSourceRunner } from "../../worker/exec_source.ts";
+import { EVENT_SOURCE_FLAG } from "../../worker/runner_protocol.ts";
 import { redirectConsoleToStderr } from "../dispatch_runner_stdio.ts";
 
 // stdout is handed to the dispatch protocol below, where a stray escape
@@ -44,9 +46,16 @@ await initializeLogging({
   stderrOnly: true,
 });
 
-await runDispatchRunner(Deno.stdin.readable, Deno.stdout.writable, {
-  retainRedactorUntilExit: true,
-});
+if (Deno.args.includes(EVENT_SOURCE_FLAG)) {
+  await runSourceRunner(Deno.stdin.readable, Deno.stdout.writable, {
+    exit: Deno.exit,
+    keepGuards: true,
+  });
+} else {
+  await runDispatchRunner(Deno.stdin.readable, Deno.stdout.writable, {
+    retainRedactorUntilExit: true,
+  });
+}
 // The runner returns once its result frame is flushed; the open stdin reader
 // would otherwise keep this process alive.
 Deno.exit(0);

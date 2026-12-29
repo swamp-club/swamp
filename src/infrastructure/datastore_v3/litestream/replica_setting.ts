@@ -29,7 +29,15 @@ import { ReplicaRoot } from "../../../domain/datastore_v3/replica_root.ts";
 export const V3_REPLICA_ENV = "SWAMP_V3_REPLICA";
 
 export type V3ReplicaSetting =
-  | { readonly type: "file"; readonly path: string }
+  | {
+    readonly type: "file";
+    readonly path: string;
+    /**
+     * a bridged replica's lineages are named by its datastore's identity, the
+     * same on every machine, never by this machine's local path
+     */
+    readonly root?: string;
+  }
   | {
     readonly type: "s3";
     readonly bucket: string;
@@ -96,7 +104,7 @@ export function replicaRootOf(setting: V3ReplicaSetting): ReplicaRoot {
   // part of it.
   switch (setting.type) {
     case "file":
-      return ReplicaRoot.of(`file:${setting.path}`);
+      return ReplicaRoot.of(setting.root ?? `file:${setting.path}`);
     case "s3":
       return ReplicaRoot.s3(setting.endpoint, setting.bucket, setting.path);
     case "gcs":

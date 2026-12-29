@@ -334,3 +334,28 @@ Deno.test("the test task reads npm from a node_modules every test run installs f
   // a renamed workflow or reworded step would otherwise leave nothing to check
   assertEquals(testRuns.sort(), ["flaky-tests.yml", "windows-compat.yml"]);
 });
+
+// the check task raises V8's heap for the full-project type-check; the test task does not
+Deno.test("every workflow that runs the test task skips its type-check", async () => {
+  const runsTestTask = /\bdeno (?:task|run) test(?![-\w])[^\n]*/g;
+  const offenders: string[] = [];
+  const testRuns: string[] = [];
+  for (const [name, workflow] of await readWorkflows()) {
+    for (const [jobName, job] of Object.entries(workflow.jobs ?? {})) {
+      for (const step of job.steps ?? []) {
+        const run = typeof step.run === "string" ? step.run : "";
+        for (const [command] of run.matchAll(runsTestTask)) {
+          testRuns.push(name);
+          if (!/(?:^|\s)--no-check(?:\s|$)/.test(command)) {
+            offenders.push(
+              `.github/workflows/${name} job ${jobName} runs the test task ` +
+                `without --no-check: ${command.trim()}`,
+            );
+          }
+        }
+      }
+    }
+  }
+  assertEquals(offenders, [], offenders.join("\n"));
+  assertEquals(testRuns.sort(), ["flaky-tests.yml", "windows-compat.yml"]);
+});

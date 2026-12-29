@@ -75,7 +75,8 @@ export const ROOT_ROUTES: readonly RootRoute[] = [
   },
   {
     name: "init",
-    shortDescription: "Initialize a new swamp repository",
+    shortDescription:
+      "Initialize a new swamp repository and add it to your workspaces",
     arguments: "[path:string]",
     aliases: [],
     hidden: false,
@@ -183,7 +184,7 @@ export const ROOT_ROUTES: readonly RootRoute[] = [
   {
     name: "issue",
     shortDescription:
-      "Search, fetch, report, and comment on swamp-club Lab issues",
+      "Search, fetch, report, comment on, close and reopen swamp-club Lab issues",
     aliases: [],
     hidden: false,
     module: "src/cli/commands/issue.ts",
@@ -209,6 +210,19 @@ export const ROOT_ROUTES: readonly RootRoute[] = [
     needsFullTree: false,
     load: async () =>
       (await import("./commands/invite_link.ts")).firstRuleCommand,
+  },
+  // Started by a Windows daemon's scheduled task or service, never by hand.
+  {
+    name: "daemon-supervisor",
+    shortDescription:
+      "Run a Windows daemon under its scheduled task or service (internal)",
+    arguments: "<spec:string>",
+    aliases: [],
+    hidden: true,
+    module: "src/cli/commands/daemon_supervisor.ts",
+    needsFullTree: false,
+    load: async () =>
+      (await import("./commands/daemon_supervisor.ts")).daemonSupervisorCommand,
   },
   {
     name: "auth",
@@ -286,7 +300,7 @@ export const ROOT_ROUTES: readonly RootRoute[] = [
     hidden: false,
     module: "src/cli/commands/serve_group.ts",
     needsFullTree: false,
-    hiddenSubcommands: ["host", "provision-workspace", "workspace"],
+    hiddenSubcommands: ["provision-workspace"],
     load: async (rest) =>
       (await import("./commands/serve_group.ts")).createServeCommand(rest),
   },
@@ -340,8 +354,7 @@ export const ROOT_ROUTES: readonly RootRoute[] = [
   },
   {
     name: "start",
-    shortDescription:
-      "Get from a task to an agent working on it. Opens a local page where you",
+    shortDescription: "Get from a task to an agent working on it.",
     aliases: [],
     hidden: false,
     module: "src/cli/commands/start.ts",
@@ -351,7 +364,7 @@ export const ROOT_ROUTES: readonly RootRoute[] = [
   {
     name: "dashboard",
     shortDescription:
-      "Open this repo's dashboard in your browser, with no swamp serve",
+      "Open this repo's dashboard in your browser, with no swamp serve running.",
     aliases: [],
     hidden: false,
     module: "src/cli/commands/dashboard.ts",
@@ -368,6 +381,8 @@ export const ROOT_ROUTES: readonly RootRoute[] = [
     module: "src/cli/commands/workspace.ts",
     needsFullTree: false,
     load: async () =>
-      (await import("./commands/workspace.ts")).workspaceCommand,
+      (await import("./commands/workspace.ts")).createWorkspaceCommand((
+        name,
+      ) => Deno.env.get(name)),
   },
 ];

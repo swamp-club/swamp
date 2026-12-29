@@ -34,10 +34,12 @@ is refused at authentication with `401 invalid-principal`.
 Serve starts some runs with no client behind them. Those runs act as a built-in
 service principal, recorded as the run's `initiatedBy`:
 
-| Principal           | Runs                                   |
-| ------------------- | -------------------------------------- |
-| `service:scheduler` | Cron fires, and fires replayed at boot |
-| `service:webhook`   | Verified webhook deliveries            |
+| Principal                | Runs                                                           |
+| ------------------------ | -------------------------------------------------------------- |
+| `service:scheduler`      | Cron fires, and fires replayed at boot                         |
+| `service:webhook`        | Verified webhook deliveries                                    |
+| `service:signal-trigger` | Signals that start a run through a workflow's `trigger.signal` |
+| `service:event-source`   | None itself: it sends an event source's events as signals      |
 
 Service principals exist only in-process. Every token mint path (local CLI,
 `access.token.mint`, the `swamp/server-token` behavior) refuses a service
@@ -157,18 +159,26 @@ through. The audit event names the principal, the client and that grant.
 }
 ```
 
-- **Resources:** `workflow:` and `workspace:` selectors only, with a wildcard only
-  at the end. Registering or changing a ceiling refuses any other kind, behaviors
-  included, so an integration token cannot run a behavior on any transport. A
-  workflow never names a method, so a ceiling has no `methods`. An entry reaches
-  only its own kind: `workflow:*` never covers a workspace.
-- **Actions:** only `run`, `read`, `approve` and `signal`, and a `workspace:` entry
-  only `read`. `write`, `tag` and `admin` are refused: a `write` ceiling could
-  create a schedule, or a workspace, that outlives the integration. Adding an
-  action later is safe, and removing one is not.
-- **swamp-club parses ceilings too.** It refuses a `workspace:` entry until
-  swamp-club#4879 lands, so until then an app that asks to link with one is
-  refused and no delegation carries it.
+- **Resources:** `workflow:`, `workspace:`, `data:` and behavior selectors, with
+  a wildcard only at the end. A behavior entry may be written `behavior:` or
+  `model:` and is stored, compared and digested as `model:`. Registering or
+  changing a ceiling refuses `vault:` and `access:`. An entry reaches only its
+  own kind: `workflow:*` never covers a workspace, data or a behavior.
+- **Patterns match names, as written.** A `data:` pattern matches a data item's
+  owner name, as a `data:` grant does: the behavior's name, or the workflow's for
+  workflow-scope data. A behavior pattern matches the behavior's name only, never
+  its type, unlike a grant: `model:@acme/*` covers behaviors named `@acme/...`,
+  not instances of an `@acme` type. Patterns are never normalized, so the digest
+  is the bytes as written. A ceiling has no conditions and no `methods`.
+- **Actions:** only `run`, `read`, `approve` and `signal`. A `workspace:` or
+  `data:` entry allows only `read`, a behavior entry only `read` and `run`.
+  `write`, `tag` and `admin` are refused: a `write` ceiling could create a
+  schedule, a workspace or data that outlives the integration. Adding an action
+  later is safe, and removing one is not.
+- **swamp-club parses ceilings too.** An app that asks to link with an entry
+  swamp-club does not accept is refused (`unsupported_ceiling`), and no
+  delegation carries it. swamp-club accepts `data:` and behavior entries from
+  swamp-club#5431, and `workspace:` entries from swamp-club#4879.
 - **Canonical form:** order and duplicates carry no meaning. Actions are sorted and
   deduped, entries with one resource merge, and entries sort by resource, serialized
   as RFC 8785 JSON. The **ceiling digest** is `sha256:` and the lowercase hex of
@@ -196,18 +206,18 @@ ceiling itself, so a ceiling allowing only `run` does not allow approving a gate
 
 **Admin rights are not available.** Rights a person has only because they are an
 admin never pass, since the admin check is decided on `access:*`, which no ceiling
-covers. Only their explicit grants on workflows and workspaces count. A restricted command needs
+covers. Only their explicit grants on what the ceiling names count. A restricted command needs
 that admin check, so `--restricted-commands` keeps a command from every integration
 token, even for an admin person.
 
 ### What each action allows
 
-| Action    | Allows, on a workflow the ceiling names                                                                                                                                                            |
-| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `run`     | Start a run, resume one (including from a job), attach to one, and cancel any run of it; save an evaluation when `read` also allows the evaluate                                                   |
-| `read`    | The definition, search, run history and logs, approvals, waits, triggers, schedules, schema, validate, an unsaved evaluate, and that workflow's health entries                                     |
-| `approve` | Approve or reject a gate                                                                                                                                                                           |
-| `signal`  | Deliver a signal to a wait                                                                                                                                                                         |
+| Action    | Allows, on a workflow the ceiling names                                                                                                                        |
+| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `run`     | Start a run, resume one (including from a job), attach to one, and cancel any run of it; save an evaluation when `read` also allows the evaluate               |
+| `read`    | The definition, search, run history and logs, approvals, waits, triggers, schedules, schema, validate, an unsaved evaluate, and that workflow's health entries |
+| `approve` | Approve or reject a gate                                                                                                                                       |
+| `signal`  | Deliver a signal to a wait, or by key start a run of a workflow that declares `trigger.signal`                                                                 |
 
 **`run` includes cancel.** It reaches any run of the workflow, including another
 person's or a scheduled one, and there is no separate action to narrow this.
@@ -215,9 +225,35 @@ Cancelling a parent also cancels its suspended children, on workflows the ceilin
 does not name. To keep cancel away from integration tokens, list `workflow.cancel`
 in `--restricted-commands`.
 
-`read` does not reach a run's data: `data.*` needs a `data` read, which no ceiling
-allows. On a workspace the ceiling names, `read` allows `workspace.get` and lets
+`read` on a workflow does not reach a run's data: that needs a `data:` entry. On
+a workspace the ceiling names, `read` allows `workspace.get` and lets
 `workspace.list` name it; the list names nothing the caller could not get.
+
+| Entry                | Allows, where the person's grants also allow it                                                                                                                       |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `read` on `data:`    | Every read decided as data: `data.get` (contents, any version), `data.versions`, `data.list`, `data.search`, `data.query`, reports, data references in run inputs and evaluate, and, beside `read` on the behavior, an output's contents and logs (`model.output.data`, `model.output.logs`) |
+| `read` on a behavior | `model.get`, `model.search`, method descriptions, validate, evaluate, `model.output.get` and `search`, method history and its logs, usage, and behavior type lookups     |
+| `run` on a behavior  | `model.method.run` on an existing behavior, any method: a ceiling names no method, so it cannot narrow this. Never direct type execution                                   |
+
+A `data:` entry never reaches a vault. A vault request is decided on
+`vault:<name>` as well as on `data:vault` and `data:<name>`, no ceiling can name a
+vault, and that refusal is a deny, so it wins over the data allow. Evaluate and a run
+still resolve the data references a stored definition makes, as its author wrote
+them, so a behavior entry without a `data:` entry can surface data that way. A
+behavior `run` implies no read, and neither entry reaches `model.create`, `model.edit`,
+`model.delete`, a control-plane record (decided as `admin`) or a restricted
+behavior type. A run started through a behavior entry uses the vaults its
+definition names, as any run does (see below), but its inputs may not: a
+`vault.get(...)` in `model.method.run` inputs is refused for an integration or
+delegated caller. A definition that builds a vault reference from its inputs
+(`vault.get(inputs.vault, inputs.key)`) still hands the choice of secret to anyone
+who may run it, integration or not; write definitions that name their secrets.
+
+An integration or delegated caller's run is refused when it names a type or a
+definition (`typeArg`, `definitionName`), even when the run would save nothing:
+a ceiling names behaviors, never types, so it cannot vouch for the type. A run
+that would save its definition needs `write` as well (see
+[Actions](#actions)), which no ceiling allows.
 
 ### Transports
 
@@ -240,11 +276,13 @@ see [Workflow execution context](#workflow-execution-context). A ceiling allowin
 `run` should name specific workflows.
 
 - **Steps and child runs** have no ceiling, so a nested workflow runs even if the
-  ceiling does not name it.
+  ceiling does not name it. `--steps-require-explicit-grant` judges steps
+  against the principal's grants, not its integration ceiling.
 - **Vault use during a run** has no ceiling, in line with the rule that client
   conditions never narrow a run. That includes an admin person's reach to reserved
-  vaults, if a stored workflow asks for one. Workflow run inputs stay inert, so an
-  integration token cannot name a secret through them.
+  vaults, if a stored workflow asks for one. Workflow run inputs stay inert, and a
+  `vault.get(...)` in behavior run inputs is refused, so an integration token
+  cannot name a secret through them.
 - **A run already started carries on** after its integration is narrowed or revoked,
   including one suspended at a gate. Resuming one by request needs `run` under the
   caller's own ceiling, so someone else can still resume it, held to their own
@@ -406,7 +444,8 @@ the newest two. Links and redeem need every live node to advertise
 `delegation-links-3`, and refresh `delegation-links-2`; if one does not, they answer
 `team_not_ready` and nothing changes.
 
-The refresh token does not rotate. Every refresh already needs the integration's
+A link's refresh token does not rotate; an MCP client's sign-in follows its own
+rule (see [OAuth for MCP clients](#oauth-for-mcp-clients)). Every refresh already needs the integration's
 credential, so rotation adds little against a stolen refresh token, while rotation
 with reuse detection ends a link whenever two copies of an app refresh at once or a
 reply is lost, and forces every app to lock around refresh. Serve gives up
@@ -546,6 +585,178 @@ Guards: `integration/delegation_link_flow_test.ts`,
 `integration/delegation_sync_test.ts` and
 `integration/delegation_secret_leak_rules_test.ts`.
 
+## OAuth for MCP clients
+
+Hosted MCP clients (Claude, ChatGPT, Gemini) sign in only by OAuth, so a serve
+in auth mode `oauth` with `mcp` on is the authorization server for its own
+`/mcp`. A sign-in is a delegation started from serve's authorize endpoint
+instead of an app's credential, so ceilings, consent on swamp-club, admission,
+ending and audit are the delegation rules above.
+
+- **Endpoints.** `/.well-known/oauth-protected-resource` (also under `/mcp`),
+  `/.well-known/oauth-authorization-server`, `/oauth/register`,
+  `/oauth/authorize`, `/oauth/consent/return`, `/oauth/token` and
+  `/oauth/revoke`, answered only with `mcp` on in `oauth` mode. The issuer is
+  the serve's origin, taken from the request's Host (and `X-Forwarded-Host` and
+  `-Proto` with `--trust-proxy`), and offered only when that host is in
+  `--trusted-hosts`, or is a loopback name on a serve listening on loopback:
+  the issuer becomes swamp-club's return address, so a caller's Host must never
+  choose it. The resource is `<issuer>/mcp`. Under a
+  forwarded path prefix (a host's workspace other than the root) nothing is
+  offered and `/mcp`'s 401 stays a bare `Bearer`. `serve check-config` warns when
+  no trusted host is set and serve binds off loopback or trusts a proxy.
+- **Clients.** Only an app on the allowlist, `mcp-oauth.clients` in
+  `serve.yaml`, may sign in. There is no default: with no list, or an empty
+  one, no app may, and serve says so at startup and at a reload that changes `mcp`
+  or `mcp-oauth` (not in a host's `/w/` workspaces, which offer no OAuth). `serve check-config` says so
+  whenever `mcp` is on in auth mode `oauth`. An entry matches a client ID metadata document URL
+  (`client-ids`, fetched only when listed: 5 s, 64 KiB, no redirects, cached
+  up to 24 h), the redirects a dynamic registration asks for (`redirect-uris`;
+  `*` is one path segment, a final `**` any number, a loopback `http` redirect
+  any port), or a pre-registered `client-id`, confidential when it has a
+  `client-secret-hash`; its client ID is its only way in, so it takes no
+  dynamic registrations. Registration stores nothing: the client ID names its
+  entry.
+- **Built-in entries, and what each trusts.** `- builtin: <name>` lists one.
+  - `claude`: Claude's callback `https://claude.ai/api/mcp/auth_callback` (and
+    `claude.com`) and its metadata document. Every Claude account shares them,
+    so listing Claude trusts any Claude user's sign-in; the member's consent
+    and grants are the only further control.
+  - `claude-code` and `codex`: their metadata documents
+    (`https://claude.ai/oauth/claude-code-client-metadata`,
+    `https://chatgpt.com/oauth/codex/client.json`), each naming loopback
+    redirects and shared by every install.
+  - `antigravity`: Antigravity's metadata document
+    (`https://antigravity.google/oauth/client-metadata.json`), which names the
+    redirect `https://antigravity.google/oauth-callback`. Every install shares
+    it, so listing Antigravity trusts any Antigravity user's sign-in; the
+    member's consent and grants are the only further control.
+  - `chatgpt`: the fixed redirect
+    `https://chatgpt.com/connector_platform_oauth_redirect` and document
+    `https://chatgpt.com/oauth/client.json`, shared by every ChatGPT
+    workspace. ChatGPT uses these for any server that identifies its issuer
+    (RFC 9207), which serve always does. Its per-connector forms
+    (`https://chatgpt.com/connector/oauth/<id>` and
+    `https://chatgpt.com/oauth/<id>/client.json`) name the connector that gets
+    the code, so they are trusted only as listed: `redirect-uris` on the
+    `builtin: chatgpt` line takes exact connector redirects, copied from the
+    MCP server's page in ChatGPT, and each admits its matching document
+    (refused if that document is another built-in's, as `codex` would be).
+  - `gemini`: only the redirects listed in `redirect-uris` on its line, which
+    it requires. Each is an exact
+    `https://oauth-redirect.googleusercontent.com/r/<id>` or `/a/<id>` URL as
+    Gemini shows it; the segment names whose Gemini gets the code, so there is
+    no wildcard form. Gemini registers by DCR. Gemini's consumer custom
+    connectors instead take a client ID and secret entered by hand and a
+    redirect per member; list those as an operator entry with `client-id`,
+    `client-secret-hash` and each member's exact redirect (20 at most).
+    Gemini Enterprise is an operator entry too, redirecting to
+    `https://vertexaisearch.cloud.google.com/oauth-redirect`.
+  - `local`: any loopback redirect on any port, for the MCP Inspector, VS Code
+    and other clients on the member's own computer.
+
+  Any other key on a `builtin` line is refused. An operator-written `*`
+  outside a loopback redirect trusts every value of that segment, which may
+  name another tenant's app; serve warns about each one at startup, at a reload
+  that changes `mcp-oauth`, and in `serve check-config`.
+- **One integration per app.** An entry's sign-ins are held to integration
+  `mcp-<entry>`, which serve creates on first use with the entry's `ceiling`, or
+  `mcp-oauth.default-ceiling` (every workflow action on `workflow:*`, which
+  covers every MCP tool, read and write), marked as its own. An operator's
+  integration under that ID is never taken over. Revoking the integration stops
+  the app. Each sign-in asks for the entry's ceiling as the allowlist has it
+  now; one wider than the integration's is refused until the operator widens
+  the integration. An entry's `ceiling` and `default-ceiling` take `workflow:`,
+  `data:` and behavior entries. To let MCP apps read data, add
+  `read=data:<pattern>` there, run `swamp access integration ceiling
+  mcp-<entry>` to widen the integration, and have members sign in again, since
+  a wider ceiling needs their consent.
+- **Changing an entry reaches existing sign-ins.** Every request is held to
+  both the sign-in's ceiling and the integration's live one. So when a reload
+  narrows an entry's `ceiling` or `default-ceiling`, serve narrows integration
+  `mcp-<entry>` to what both allow (`integration.mcp_narrowed`), and every
+  existing sign-in sees only that at its next request. Serve does the same at
+  startup, whether or not `/mcp` is on. Each refresh also narrows the sign-in's
+  own ceiling for good, and writes the integration's narrowing if a reload
+  failed to. Serve never widens: widening an entry changes neither the
+  integration nor any sign-in, and new sign-ins are refused until the operator
+  runs `swamp access integration ceiling`. Removing an entry refuses its
+  refreshes (`client_not_allowed`), and its access tokens at `/mcp` with the
+  same 401 an ended sign-in gets. The same holds when the entry stays but no
+  longer admits how a sign-in was made: the redirect a registered or
+  pre-registered client signed in with, or the document URL of a metadata
+  document client. The sign-ins are not ended, so listing the
+  entry again restores them. In a team only the leader writes the integration
+  (at a reload, at startup and on taking the lead), and followers take it by
+  replication. Each node checks removal against its own `serve.yaml`, so a
+  follower that still lists the entry answers that app's reads until its
+  access token expires (an hour). One limit: when what both ceilings allow
+  needs more than a ceiling's 100 entries, serve can't write it to the
+  integration. It logs an error at each attempt, and an existing sign-in is
+  narrowed to the entry's ceiling only at its next refresh, so its current
+  access token keeps the wider ceiling for up to an hour.
+- **One delegation per sign-in.** The external identity is platform `mcp`, the
+  integration, and a random user, so two devices or two members never replace
+  each other's sign-in.
+- **Authorize.** PKCE `S256` is required. A client or redirect that is not
+  allowed gets a page, never a redirect. A malformed request after that
+  redirects back with the error and `iss`; a refusal the member should read (a
+  rate limit, an unready team, a revoked app, swamp-club refusing the link) is a
+  page whose Back returns the error. Serve starts the link with a `returnTo` of
+  `<issuer>/oauth/consent/return`, sets a per-sign-in HttpOnly `SameSite=Lax`
+  cookie (`__Host-` over https) whose hash it keeps, and answers a page naming
+  the app, its redirect host and the ceiling (warning when the redirect is
+  local) with a link to swamp-club's consent in the same tab. It needs
+  swamp-club's `return-to` link feature and refuses MCP sign-in plainly without
+  it. At most 10 sign-ins start per address a minute, and 200 wait per app,
+  apart from credential links; a waiting one ends when its consent expires.
+- **The return.** swamp-club sends the approver's browser back with
+  `link_request`, `outcome` and a one-time `return_token`. The code leaves serve
+  only here, by redirect to the app, and only to a browser that both carries
+  that sign-in's cookie (it started the sign-in) and brings a token swamp-club
+  redeems, server to server, for the person it then reports (it approved).
+  A return to a sign-in whose code already went out (Back, a reload, history)
+  changes nothing. Without the cookie, the sign-in is refused and ended only
+  when the visit brings a fresh token swamp-club confirms (an approval landed in
+  another device or browser), and the page says to start again in the same
+  browser; a request id alone ends nothing. A bad token from the starting
+  browser ends it. A denial returns `access_denied`, and ends the sign-in only
+  from the browser that started it. An MCP sign-in is never recorded from the
+  consent poll alone: it stays waiting until its approver returns. A used token
+  is accepted only as serve's own earlier redemption.
+- **Tokens.** The code exchange checks the client, redirect, resource and
+  verifier, once: a spent code ends the delegation. Tokens are the delegation's
+  `swda1`/`swdr1` (an hour; the delegation's life). A public client's refresh
+  token rotates and any earlier one, presented again, ends the delegation; a
+  confidential client's does not. `/oauth/revoke` ends it. A sign-in's access
+  token carries its resource, and only `/mcp` passes one to authentication, so
+  every other transport refuses it.
+  Refused codes and refresh tokens are limited per sign-in (5 a minute, the
+  delegation id read from the token, at each address; see **Addresses**), so
+  bad tokens from a shared egress address never refuse another member's. An id
+  the leader's loaded directory doesn't hold (forged, pruned, or not yet read)
+  shares one limit per address, and the store still decides every exchange.
+- **Team and pruning.** Authorize and token need every live node to advertise
+  `delegation-oauth-1`. The leader deletes an ended sign-in 24 hours after it
+  ended when nobody consented, else 30 days, once swamp-club has heard of the
+  end; credential links are never deleted.
+- **Audit.** `delegation.oauth_*` events (including `oauth_approved_elsewhere`
+  and `oauth_return_refused`) name the member, `integration:mcp-<entry>`
+  and the OAuth `client_id`; every `/mcp` call is audited as the member with that
+  client. An app refused before a sign-in exists is logged and audited as
+  `mcp_oauth.register_refused` or `mcp_oauth.authorize_refused` with its
+  `client_id` and `redirect_uri`, so an operator can tell what to allow, at most
+  10 per address a minute, counted apart from sign-ins. Each value in `detail`
+  is percent-encoded, so caller text can't add a pair.
+- **Addresses.** Every per-address limit here counts an IPv4 address, or an
+  IPv6 address by its /64, since one host holds a whole /64; audit and logs
+  keep the full address.
+
+Implementation: `src/domain/access/mcp_oauth_client_policy.ts`,
+`src/serve/mcp/oauth/`, `src/serve/delegation_link_starter.ts`,
+`src/serve/integration_store.ts`. Guards: `integration/mcp_oauth_flow_test.ts`,
+`integration/mcp_oauth_audience_rules_test.ts`.
+
 ## Admission
 
 Before authorization, an admission gate decides who may connect at all. In
@@ -577,10 +788,13 @@ person is used:
   every 30 s, which closes it with code 4003 and cause `not-admitted`.
 
 A credential that fails is refused with reason `not-admitted` and audited as
-`auth.token.not_admitted`. This is a denial, not a revocation: nothing is
+`auth.token.not_admitted`. When serve cannot read whether an older token came
+from a login, it refuses that use with reason `vault-error` until it can; a
+token with an OAuth identity, or one not issued to a person, never needs the
+read. This is a denial, not a revocation: nothing is
 written, each serve instance applies its own lists, and adding the person back
 restores the same credential without a new login or consent. Tokens minted with
-`swamp access token create` are outside admission. A delegation's collectives
+`swamp access token mint` are outside admission. A delegation's collectives
 are those swamp-club last reported, refreshed by the people read every 5 minutes
 (see [Keeping in step with swamp-club](#keeping-in-step-with-swamp-club)), and a
 change that drops admission closes the delegation's sessions at once; removing
@@ -618,9 +832,47 @@ A grant targets a _subject_, not a principal. There are five subject kinds:
 IdP groups and collectives are separate lists from the OAuth userinfo response
 (`groups` and the `--groups-field` field) and never stand in for each other: a
 team without SSO has no IdP groups, so it grants its members by `collective:`.
-Only OAuth logins carry either list; a manually minted token, a no-auth session
-and the built-in service principals carry neither. A collective cannot be a
-serve admin (`--admins`).
+OAuth logins carry both lists. A no-auth session, a worker token and the
+built-in service principals carry neither. A collective cannot be a serve admin
+(`--admins`), though a grant may still name a collective.
+
+### Minted tokens borrow memberships
+
+A token an admin mints for a member (`swamp access token mint`, principal
+`user:<sub>`, no login behind it) carries no lists of its own. In OAuth mode it
+borrows what the member's own sign-ins on this serve say now. The source is the
+member's standing serve link, an MCP sign-in or a delegation. Without one, it is
+their newest active login token. Serve never merges two sources, so an
+out-of-date one cannot add access. Authentication, a run's vault checks and
+decisions taken after a session ends all read the borrowed lists, so
+connections, runs started with the token, HTTP and `/mcp` all see them. A pass
+every 30 seconds updates sessions the token already holds open, and ends a
+stream whose lists changed.
+
+A change on swamp-club reaches the token within the window its source has. A
+link is re-read every 5 minutes. A login is re-read every
+`--group-refresh-interval` (4 hours by default, and never when it is 0). Serve
+adds up to 30 seconds of caching, and up to 30 seconds more for an open
+session. While swamp-club is unreachable, the token keeps what the sign-in
+keeps.
+
+When the member has no live sign-in, the token carries no collectives or IdP
+groups, so no `collective:` or `idp-group:` grant allows it anything. The lists
+the member's latest ended sign-in held still count for denies, and only for
+denies, so a deny written for a collective keeps refusing. Sign-ins that ended
+at the same moment all count, their lists merged: they only reach denies, so
+merging can refuse more but never allow more. Live sources are still never
+merged. A serve that restarted counts them again once the token next
+authenticates. They last as long as that record does. An ended MCP sign-in is
+deleted after 30 days, or after 24 hours if nobody approved it. Login token and
+integration delegation records are kept. A member who never signed in or linked
+on this serve gives serve nothing to borrow, and collective or IdP-group denies
+do not reach their minted token. A token minted for a principal that is not the
+member's swamp-club sub borrows nothing. In token mode a minted token carries
+nothing, as before.
+
+Implementation: `src/domain/access/member_memberships.ts` (which source wins)
+and `src/serve/member_membership_index.ts`.
 
 In OAuth mode a grant file can also write `username:<name>`, which serve
 resolves to `user:<sub>`; see [Usernames in grant files](#usernames-in-grant-files).
@@ -663,6 +915,14 @@ stored as `swamp/grant` behavior instances with state `active` or `revoked`.
 | `methods`   | string[] (optional)   | Limit to these methods (omit for all; see [Method scope](#method-scope)) |
 | `state`     | `active` \| `revoked` | Only `active` grants are evaluated             |
 | `source`    | string                | Where the grant came from (see below)          |
+| `createdBy` | `Principal` | Run initiator for method-created grants |
+
+Serve takes the creator from the authenticated run, including workflow steps
+and nested invocations. When a worker runs the step, serve sets the creator
+from the active dispatch as it saves the grant. The local access command
+records `user:local`.
+Older clients may still send `createdBy`. The method ignores it, and revocation
+preserves the recorded creator.
 
 ### Grant sources
 
@@ -672,6 +932,29 @@ stored as `swamp/grant` behavior instances with state `active` or `revoked`.
 | `config`           | Loaded from server configuration at startup     |
 | `file:<filename>`  | Reconciled from a grants file: the bare filename for the repository `grants/` directory, `grants-dir/<filename>` for `--grants-dir` files, `grants-file` for the `--grants-file` file |
 | `extension:<name>` | Bundled with an extension                       |
+
+Only `method` grants are created or changed by a caller. The grant behavior's
+`create` refuses any other source and its `revoke` refuses a stored grant of
+any other source, naming the file, `--admins` or extension to change instead,
+locally, with `--server` and through serve. A commit forwarded to serve on a
+`swamp/grant` record may only add a version: removals, renames and the
+`grant.*` intents are refused (`grant-history-append-only`), and the new version
+is judged against the stored one by the same rule, which never lets the latest
+marker move back or a stored version be rewritten. Serve's own `data.delete`,
+`data.rename` and `model.delete` requests refuse a grant record the same way
+(`grantHistoryRefusal` in `src/serve/handlers/resource_resolution.ts`): a
+grant is revoked, never deleted. Serve's own grant-file
+reconcile and admin materialization write through their stores and are not
+affected. So a principal holding `admin` on `access:*` cannot lift a deny its
+operator put in a grants file or remove a configured admin. The rule binds
+callers of serve; whoever can write the datastore directly is the operator.
+A `method` grant has at most two versions, created and
+revoked, so data GC after a grant method run never removes one.
+
+Implementation: `managedGrantChangeRefusal` in
+`src/domain/access/grant_source.ts`, `src/domain/models/access/grant_model.ts`,
+`checkCommitBindings` in `src/domain/datastore_v3/commit_authorization.ts`,
+`src/serve/forwarded_data_content.ts`.
 
 ### Grant files
 
@@ -694,7 +977,7 @@ grants:
     effect: allow
     actions: [run, read, write]
     resource: "model:*"
-    condition: 'resource.tags.env == "staging"'
+    condition: 'tags.env == "staging"'
   - subject: "user:monitor"
     effect: allow
     actions: [run]
@@ -823,6 +1106,14 @@ share that one key's map, so an entry containing a colon after the optional
 `user:` prefix (`allowed:bob`, `group:eng`) could spell another entry's record.
 It is skipped with an ERROR, without a lookup, and records nothing.
 
+Planned, not built: startup, reload and grant files all take the lookup
+credential from one rule, a collective key, else the operator's stored login,
+each only when it belongs to the workspace's `oauth-provider`
+([one approval for OAuth](../surfaces/serve-workspaces.md#one-approval-for-oauth)),
+so a reload resolves a new name with the login where today only the key can.
+With neither usable, startup still falls to a device grant and a reload or
+grant file still holds the name back until a restart.
+
 `swamp access grant list` shows the username beside the `sub`, and audit
 records name an actor resolved this way by username;
 `swamp access can-i` reports the matching grant as `user:<sub>`.
@@ -916,11 +1207,13 @@ A resource selector has the form `<kind>:<pattern>`:
 | `access`   | Grant and group management, and the records the control plane stores as behavior data (see [Control-plane records](#control-plane-records)) |
 | `vault`    | `vault.*` requests, and vault operations during serve runs (see [Vaults](#vaults))                                                          |
 | `workspace` | The `workspace.*` requests on a host's root (see [serve workspaces](../surfaces/serve-workspaces.md#lifecycle))                             |
+| `workspace-log` | `workspace.log` on a host console's root, with `read` (see [host console](../surfaces/host-console.md#reading-a-workspaces-log))       |
 
-A `workspace` pattern is a workspace name, a prefix of one ending in `*`, or `*`;
-anything no workspace could be named is refused when the grant is written.
-Upgrade every node before writing a `workspace` grant: an older node refuses it as
-an unknown kind.
+A `workspace` or `workspace-log` pattern is a workspace name, a prefix of one
+ending in `*`, or `*`; anything no workspace could be named is refused when the
+grant is written. Upgrade every node before writing either grant: an older node
+refuses it as an unknown kind. A `workspace` grant never reaches a log, whatever
+its actions, since the log carries the child's stderr.
 
 Patterns support a trailing `*` wildcard:
 
@@ -1017,6 +1310,13 @@ file keeps its id — so neither can redirect the action.
   when a cancel or attach arrives, so a rename during the run cannot redirect
   the check. Webhook-triggered runs do the same. Records from older instances,
   which carry only a name, resolve that name.
+- Following a run (`run.attach`) needs `run` on that resource. Who started the
+  run, or resumed it, needs nothing more. Anyone else also needs `read` on the
+  workflow for a workflow run, as its logs do once it ends, or `admin` for a
+  method run, whose events carry all it returned to its caller. A resumed run
+  keeps its starter (`ActiveRun.startedBy`), since serve continues some runs
+  under no one, but only when serve recorded that starter itself
+  (`isServeDrivenRun`). A nested run's id is decided as its parent's.
 - A behavior is reported with the type its definition file declares, whether it
   is found by name or by id, so authorization and execution always see the
   same type.
@@ -1119,15 +1419,34 @@ type that names a resource, and
 | `read`    | Query data, view definitions, list resources                                                                                                                                                |
 | `write`   | Create or update behaviors, definitions, data (implies `tag`)                                                                                                                               |
 | `approve` | Approve or reject a workflow manual-approval gate                                                                                                                                           |
-| `signal`  | Deliver a signal to a `wait_for_signal` step of a workflow, and nothing else                                                                                                                |
+| `signal`  | Deliver a signal to a `wait_for_signal` step of a workflow, or start a run of a workflow that declares `trigger.signal` with it                                                             |
 | `tag`     | Change a behavior's or workflow's tags, in addition to `write` on it                                                                                                                        |
 | `admin`   | Manage grants, groups, tokens, restricted behaviors (`--restricted-model-types`, matched in any spelling: a leading `@` is ignored; see below), and any operation on a control-plane record |
+
+Listing token metadata and workers needs only `read`: see
+[Access resources](#access-resources).
 
 **Renaming through an edit**: `model.edit` and `workflow.edit` refuse content
 whose `name` differs from the stored one unless the request sets
 `allowRename`, and refuse a name another behavior or workflow holds even then
 (swamp-club#3302). `allowRename` states the client's intent and grants
 nothing: the edited name is still authorized as below.
+
+**Running a type directly**: `model.method.run` with a type and a definition
+name needs `run` on the requested name, the type and the definition. When the
+run would create that definition, or change its stored global arguments, it
+also needs `write` on the definition, decided as `model.create` and
+`model.edit` are (`admin` on `access:*` for a restricted or control-plane
+type). The check is made where the definition is saved, so a run that adopts
+an existing definition unchanged needs only `run`, and a definition a
+concurrent run created is judged as it is found. A refusal fails the run with
+code `unauthorized` and nothing saved.
+
+**Saving an evaluation**: `model.evaluate` saves the evaluated definition a
+`--last-evaluated` run replays only for a caller who may `run` the behavior,
+not one who needs `write`. Every run saves that evaluation as well, from the
+stored definition and current data, so the caller supplies none of its content
+and an evaluate saves nothing a run of the same behavior would not.
 
 **Restricted behavior types**: a behavior whose stored type is listed in
 `--restricted-model-types` needs `admin` on `access:*` to be created, run,
@@ -1155,8 +1474,9 @@ share it.
 
 **`signal` is its own action, and `run` implies it** (swamp-club#3094). A grant
 with `actions: [signal]` lets its holder deliver a signal to a wait on the
-workflows it covers and do nothing else there: it cannot start, approve, resume,
-read or list. That suits a callback identity, or a person who answers a wait
+workflows it covers and do nothing else there: it cannot approve, resume, read
+or list, and it starts a run only where the workflow declares `trigger.signal`
+(below). That suits a callback identity, or a person who answers a wait
 without being able to run the workflow. A grant with `actions: [run]` also
 passes `signal` checks, for the reason it passes `approve`: whoever may start
 the workflow gains little from answering its waits. `approve` does not imply
@@ -1168,9 +1488,19 @@ the ID of, or names the workflow and a key a `wait_for_signal` step declares
 and authorized like any request that names one, before anything about the key
 is read. Key claims are kept per workflow ID, which a copied file shares, so the
 caller needs `signal` on every workflow with that ID; the wait the key resolves
-to is then authorized as a wait named by ID is. A refused caller gets the answer
+to is then authorized as a wait named by ID is. A key with a `scope` is not
+divided by it: `signal` on the workflow covers every scope. A refused caller gets the answer
 an unknown workflow or key gets. See
 "Signal" in [serve](../primitives/serve.md).
+
+On a workflow that declares `trigger.signal`, a signal by key that finds no run
+of its item to wake starts one, so `signal` alone can start that workflow. The
+author consents by declaring the trigger, as with a webhook route, and the
+sender reaches only what it maps. The run is attributed to the sender and
+decided for `service:signal-trigger`, like `service:webhook` allowed unless a
+grant denies it: an operator stops signals starting a workflow with a deny on
+that principal, and the signal is refused `start_denied`. See "A signal that
+starts a run" in [serve](../primitives/serve.md).
 
 **Requiring an explicit `signal` grant** (opt-in): `swamp serve
 --signal-requires-explicit-grant` (config key
@@ -1208,9 +1538,28 @@ cannot move it in. A rename counts as a retag and needs `tag` on the old name
 and the new one: a `tag` grant scoped by name would otherwise be reached by
 renaming a resource into its pattern first and retagging it after. An edit that
 changes neither tags nor name needs no `tag`. A restricted or control-plane behavior is edited as admin, which covers
-its tags. Behaviors and workflows are created untagged (`model.create`,
-`workflow.create` and direct type execution set no tags), so every tag is set
-through an edit.
+its tags.
+
+Creating a behavior with tags (`model.create` with `tags`, a direct type
+execution with `definitionTags`) is judged as an edit that adds them to an
+untagged behavior: `write` on the behavior with its new tags, and `tag` on it
+both without and with them. So creation is no way around the check above, and a
+create that sets no tags needs no `tag`. A direct run is decided on the tags it
+would create with. An existing behavior is never retagged by a create or a run.
+A workflow is always created untagged.
+
+A workflow step's `definitionTags` are the author's to declare, so
+`workflow.edit` judges them when it adds or changes them: literal tags as above,
+computed ones by `tag` on every behavior, since their value is known only when
+the step runs. The check applies even when the behavior already exists, since
+the step would tag it if it were deleted. While it does not exist, `run` must
+allow it both untagged and with the literal tags, so the tags an author picks
+never satisfy a grant on their own. Under `--steps-require-explicit-grant` the run's principal is
+judged as well, so a run whose step, or a method's `runModel` call, creates a
+tagged behavior needs `tag` on it besides `run`. If another caller creates the
+behavior after that check, or deletes it, the run is judged again on what it is
+about to run or create. Without that setting only the author is judged, so
+computed tags that read run inputs are the runner's choice.
 
 The prior tags are both the ones the edit loaded and the ones stored when it
 saves, read again just before the save: an edit carrying tags it loaded before
@@ -1236,8 +1585,8 @@ anyone who may write the resources it covers. Close it either way:
   whose reads depend on tags overrides the `tag` their `write` implies.
 
 A self-service team that may label its own resources needs a `tag` grant whose
-condition holds both before and after the change. Because new resources are
-untagged, `tags.team == "team-a"` alone does not let a member tag a new
+condition holds both before and after the change. Because a new resource counts
+as untagged before it is created, `tags.team == "team-a"` alone does not let a member tag a new
 behavior into team-a; `!("team" in tags) || tags.team == "team-a"` does, and
 lets them claim any resource without a `team` tag. Keep data other teams must
 not read away from untagged owners.
@@ -1271,7 +1620,73 @@ Implementation: `src/domain/access/action.ts`,
 (`runImpliesApprove`, `runImpliesSignal` and `writeImpliesTag` options,
 `actionsCoveredBy`), `tagsChanged` in `src/domain/access/access_resources.ts`,
 and `authorizeRetag` in `src/serve/handlers/shared.ts`, called from the
-`model.edit` and `workflow.edit` handlers.
+`model.edit` and `workflow.edit` handlers, and `creationTagResources` beside it
+for creates, workflow steps and the step policy.
+
+### Access resources
+
+The `access` kind names the server's own control plane. Each name is one
+resource, so a grant can hand out one right without `access:*`:
+
+| Resource                                  | `read`                                                                           | `admin`                                            |
+| ----------------------------------------- | -------------------------------------------------------------------------------- | -------------------------------------------------- |
+| `access:*`                                | Every `read` below                                                               | Everything, and the fallback when no grant matches |
+| `access:grant`, `access:group`            | `access.grant.list`, `access.group.list`                                         | —                                                  |
+| `access:token`                            | `access.token.list`: name, principal, state, expiry and last use, never a secret | —                                                  |
+| `access:worker`                           | `worker.list`, and the workers in `/api/v1/health`                               | —                                                  |
+| `access:audit`                            | —                                                                                | `audit.*` requests                                 |
+| `access:swamp/app-approval`               | The whole app catalog in `app.list`, read-only                                   | `app.approve`, `app.revoke`                        |
+| `access:swamp/apps/<name>`                | List and open that app                                                           | —                                                  |
+| `access:swamp/federation`                 | List and get members                                                             | Join tokens and member removal                     |
+| `access:swamp/extension-update`           | —                                                                                | `extension.update` without `admin` on `model`      |
+| `access:swamp/worker-token-rotate/<name>` | —                                                                                | `worker.token.rotate` of that token                |
+| `access:swamp/repo-files`                 | `file.read`, `file.list`: any repository file outside the fixed exclusions       | —                                                  |
+| `access:swamp/<record type>`              | Decided as `admin`                                                               | That control-plane record type                     |
+
+Minting, revealing and revoking tokens, rotating server tokens,
+`worker.queue.list`, `worker.lease.list` and `worker.token.list` stay on
+`admin` on `access:*`: queued dispatches and leases name workflows and
+behaviors the reader may not read, and worker tokens carry where their secrets
+are kept.
+
+Rotating one worker token through `worker.token.rotate` is `admin` on
+`access:swamp/worker-token-rotate/<name>`, so a scheduled rotation needs no
+`access:*`; a selector ending in `*` covers a prefix of names. The reply
+carries the successor credential, so the grant is the power to enroll a worker
+under that name: scope it to the tokens the job owns. The grant reaches no
+other request. Reveal, revoke, mint, list and running the `rotate` method as a
+behavior stay on `access:*`; a checkout rotating without `--server` writes
+storage itself or, in team mode, is decided as `admin` on the
+`swamp/enrollment-token` record. A caller that loses the reply either reveals
+with `access:*` or rotates again, retiring the original token at once. An
+`access:*` grant matches the resource, since `*` matches every access name, so
+only a deny on the resource refuses an `access:*` admin; a wider grant such as
+`admin` on `access:swamp/*` reaches it too. No ceiling can name the `access`
+kind, so an integration or delegated token never rotates through it, and
+`--restricted-commands` still applies first. The token name is the definition
+name the rotation looks up, matched exactly. A grant of `read` on
+`access:*` reaches token metadata and workers as well as grants and groups. A
+deny of `read` on `access:worker` hides workers from an `access:*` admin in
+`/api/v1/health` too, as it does from `worker.list`.
+
+`admin` does not imply `read` on the same resource. A manager on
+`access:swamp/app-approval` sees the catalog because `app.list` checks `admin`
+there first, not through `read`.
+
+`access:swamp/extension-update` updates extensions the lockfile already lists,
+then reloads as any update does. An extension the lockfile no longer lists when
+the install takes its lock, or a new version that declares a dependency the
+lockfile does not list, is refused before anything is written, so the grant
+never adds an extension; `extension.pull`, `install` and `rm` keep `admin` on
+`model`. An update still runs the publisher's new code in serve, so the grant is
+as trusted as the code it installs. It is a separate resource from `model`: a
+deny of `admin` on `model` does not cancel it.
+
+Implementation: `TOKEN_LIST_RESOURCE`, `WORKER_INVENTORY_RESOURCE` and
+`workerTokenRotateResource` in `src/domain/access/access_resources.ts`,
+`EXTENSION_UPDATE_RESOURCE` in `src/serve/handlers/admin_handlers.ts`,
+`refuseUnlockedInstalls` in `src/libswamp/extensions/pull.ts`. Guard:
+`integration/serve_read_only_inventory_test.ts`.
 
 ## Grant evaluation model
 
@@ -1290,12 +1705,34 @@ action, resource) triple:
    matching deny wins and the request is rejected.
 6. **Evaluate allows**: check each allow's condition, if any. The first matching
    allow wins and the request proceeds.
-7. **Service trigger default**: a `service` principal asking to `run` a
+7. **Service trigger defaults**: a `service` principal asking to `run` a
    `workflow` is allowed (decision grant id `builtin:service-trigger-default`).
-   It covers no other action or resource kind, so it never implies `approve`
-   or `signal`.
+   `service:lifecycle-timer` and `service:lifecycle-trigger` asking to `run` a
+   behavior's method are allowed too (`builtin:lifecycle-timer-default`,
+   `builtin:lifecycle-trigger-default`), so lifecycle timers and triggers fire
+   with no grant (`src/domain/access/lifecycle_timer_default_grant.ts`). An
+   admin-only type is judged as `admin` on `access`, which none of these
+   defaults covers. They cover no other action or resource kind, so they never
+   imply `approve` or `signal`: a lifecycle trigger that sends a signal needs an
+   `allow` for `signal` on that workflow to `service:lifecycle-trigger`, and an
+   event source one to `service:event-source`. A
+   matching deny in step 5 overrides each.
 8. **No match**: if an `admin` grant on `access:*` matches, the request proceeds
    (admin fallback). Otherwise it is denied by default.
+
+**Admin on `access:*` is root.** It is the grant `--admins` creates, and the
+admin fallback lets it run workflows, run any behavior including a
+`command/shell` behavior with a command it chooses, and read data and vaults.
+Explicit denies narrow it on the resources they name but cannot contain it: it
+can mint a token for any principal, reveal any token and create or revoke
+`method` grants, its own denies included. Only grants from grant files and
+`--admins` are out of its reach (see [Grant sources](#grant-sources)). Give it
+only to principals trusted with everything. `explain()` reports the fallback
+exactly when `decide()` finds no grant, as a decision on the admin grant marked
+`adminFallback` (`adminFallbackDecision` in
+`src/domain/access/access_decision_service.ts`, which serve's own fallback
+uses), so `swamp access check` and `swamp access can-i` show what serve
+enforces.
 
 **Deny-first**: a deny always beats an allow for the same subject, action and
 resource. There is no other priority or ordering.
@@ -1373,6 +1810,7 @@ resource kind:
 | `access`      | `name`                                                       |
 | `vault`       | `name`, `key`                                                |
 | `workspace`   | `name`                                                       |
+| `workspace-log` | `name`                                                     |
 
 Every kind can also use `client`, `principal.sub`, `principal.groups` and
 `principal.collectives`.
@@ -1521,18 +1959,46 @@ What stays different, and why:
 A follower authenticates a per-run cancel and forwards it with the caller's own
 credentials, so the leader decides and records it, on its policy and records.
 
+### Datastore maintenance requests
+
+`datastore.claim`, `datastore.release` and `datastore.history.compact` (`swamp
+datastore compact --history --server`) need `admin` on `access:*`. Serve decides
+this before any other work, so a refused history compaction never waits on the
+maintenance timer. A follower forwards each one to the leader with the caller's
+credentials. The audit log records a history compaction as resource kind
+`datastore`, name `history`.
+
+`datastore.log` (`swamp datastore log --server`) also needs `admin` on
+`access:*`: a commit names subjects a member's data-read grants may not cover,
+and the listing does not filter by them. A follower forwards it to the leader,
+and the audit log records it as resource kind `datastore`, name `log`.
+
 ### Separation of duties
 
 To forbid self-approval, write a `deny`, once for each subject that holds `run`,
 `approve` or `admin`:
 
 ```yaml
-- subject: "idp-group:approvers"
+- subject: "group:approvers"
+  effect: deny
+  actions: [approve]
+  resource: "workflow:@acme/*"
+  condition: "principal.sub == run.initiator.sub"
+- subject: "user:3f2a9c1e"
   effect: deny
   actions: [approve]
   resource: "workflow:@acme/*"
   condition: "principal.sub == run.initiator.sub"
 ```
+
+Prefer people or local groups here. A deny written for an `idp-group:` or
+`collective:` subject also covers a token minted for a member, but only once the
+member has signed in or linked on this serve (see
+[Minted tokens borrow memberships](#minted-tokens-borrow-memberships)). A member
+who never has can still approve their own run with that token. A person or a
+local group matches every token the member holds. In OAuth mode a grant file can
+name the person as `username:<name>`; see
+[Usernames in grant files](#usernames-in-grant-files).
 
 An `allow` conditioned on the initiator is not enough. `run` implies `approve`
 unless serve requires an explicit grant, and an unmatched request still reaches
@@ -1639,17 +2105,60 @@ changes.
    materialization and delegation records (swamp-club#4767). Versions are
    reserved with an exclusive directory create, so an event can never name a
    version a peer wrote. Anything else, including a local CLI write, is a
-   peer change. A peer change refreshes only the catalog rows of the types the
+   peer change, so a grant written by `swamp access grant create` without
+   `--server` reaches a running serve at its next poll in both
+   `--grant-reload` modes (a direct write to a v3 datastore is refused while
+   serve runs); one written with `--server`, or an
+   `access reload --server`, is in force when the command returns, and
+   `access reload` without `--server` reloads only the CLI's own snapshot.
+   A peer change refreshes only the catalog rows of the types the
    poller watches (`DataQueryService.refreshTypes`), never the whole data
-   catalog; a refresh that fails falls back to invalidating the catalog. A v3
-   datastore has one writer at a time and runs no poller.
-4. **OAuth group refresh**: a `CollectiveRefreshService` re-fetches each
+   catalog; a refresh that fails falls back to invalidating the catalog. Serve
+   holds a v3 datastore's writer lease for its whole life, so no other process
+   writes it, and it runs no poller.
+4. **Team followers** (swamp-club#4496): a follower enforces the policy its
+   leader enforces, not one it builds from the latest grants. After every
+   build, and after a reload changes `run-implies-approve`,
+   `run-implies-signal` or `write-implies-tag`, a v3 leader's
+   `PolicyReleasePublisher` writes the grants and groups it enforces, with
+   those settings, to the serve-only `swamp/policy-release` record, once per
+   change of lease fence or content (`src/serve/policy_release_publisher.ts`).
+   A follower enforces a release only from a commit with no principal under
+   the current leader's fence, so a forged one is never applied; until it has
+   one from the current leader (an older leader in a rolling upgrade, or a new
+   leader's first release not landed yet) it rebuilds on each grant or group
+   commit as before, after first adopting the head release if it now matches
+   (one refused before the follower knew its leader's fence). While it follows releases, a grant or group commit is
+   applied fail-safe (`narrowedPolicy` in `src/domain/access/policy_release.ts`):
+   an allow holds only if it is unchanged in both the release and the latest
+   grants, every deny from either holds, and group members narrow for the
+   allows naming the group while its denies follow every member either side
+   had (a worker, which no grant can name, keeps the release's membership). A
+   release is itself narrowed against the latest grants when it is applied, so
+   one built before a revoke never brings the revoked grant back. So a revoke, a new deny or a removed member applies at once even if the
+   leader's release write is stuck, and a widening waits for the release; a
+   held narrowing makes a follower stricter than its leader until then. Other
+   control-plane commits (workers, leases, tokens) never rebuild a policy.
+   What follows from this:
+   - under `--grant-reload manual` only the grant and group writes serve runs
+     itself are held (its grant-file reconciles); a forwarded member commit
+     rebuilds the leader's policy at once, which also releases its own held
+     writes, and so does a run of the grant or group behavior through serve
+     (`swamp access grant create`/`revoke`, group commands, with `--server`):
+     serve rebuilds before it answers the run, and a failed rebuild fails it,
+     so a grant reported created is in force (on a follower the run narrows the
+     leader's release, and a widening waits for the leader's next release);
+   - a follower lags its leader by the time to apply the release commit, and a
+     follower's own `--grant-reload` has no effect on what it enforces;
+   - a takeover releases held changes, as a leader restart does: the new
+     leader reconciles grant files and builds from the latest grants.
+5. **OAuth group refresh**: a `CollectiveRefreshService` re-fetches each
    logged-in user's collectives every `--group-refresh-interval`
    (`src/serve/collective_refresh_service.ts`); the next session revalidation
    pass closes connections whose admission lapsed (see [Admission](#admission)). It applies a userinfo answer
    only when its subject matches the token's principal; otherwise it keeps the
    token's snapshot and logs a warning.
-5. **Unreadable records** (swamp-club#3386): a grant or group record that exists
+6. **Unreadable records** (swamp-club#3386): a grant or group record that exists
    but cannot be read (a directory or file this process may not read, such as
    one a peer wrote with a restrictive umask or another uid) or whose JSON does
    not parse never vanishes silently. `findAllForType` reports each data name it
@@ -1765,7 +2274,12 @@ declares which id and which name, and for each regular file the name, type and
 tags naming and authorizing read of it. A direct-type workflow step in serve looks its
 definition name up across every type in the same index (swamp-club#4037), so a
 step whose definition does not exist yet does not read every definition to find
-that out; serve's other lookups by name still read the definitions themselves. A
+that out. A workflow step by name, a direct-type step's access check, a
+`modelMethod` call in a guard or assert, and the check whether a step's
+definition is an auto-definition read the same index, in serve and in the CLI's
+`workflow run` and `workflow resume`, which keep an index of their own for the
+command (swamp-club#5611); serve's other lookups by name still read the
+definitions themselves. A
 definition file serve cannot read fails those steps' lookups, as it fails the
 owner check, until it is fixed or removed. Each request first checks the stat of
 every definition directory. A directory whose stat moved, or was less than 2 s
@@ -1784,8 +2298,26 @@ process wrote it. swamp's saves and a v3 datastore's pulls replace a file by
 renaming a new one over it, and a datastore extension's pull creates one. A kept
 file replaced under its own name is seen by a lookup of the id or name it
 declared before, which reads it, and by the next lookup by id that finds nothing,
-which first stats every kept file; otherwise within 30 s, since a request at
-least 30 s after the last such pass stats every kept file. A file that failed to
+which first stats every kept file; otherwise shortly after 30 s, since a
+request at least 30 s after the last such pass starts a sweep that stats every
+kept file. The sweep runs apart from requests, one at a time, and a request
+does not wait for it. A lookup by name or id outside an owner lookup (a
+workflow step's definition, `findById`, `model.get`) does not relist an
+auto-definition directory of at least 1,000 files and no subdirectories that
+was listed less than 30 s before (swamp-club#5551): it reads the files it finds
+at lookup, as always, and a miss decides without a relist where it can. A name
+that is filename-safe is looked for only as `<name>.yaml` in each such
+directory, the file a save writes it to; any other name, and a lookup by id
+that finds nothing, relists every directory that moved and looks again. So for
+up to 30 s such a lookup may not see, in such a directory, a definition saved
+in a file not named after its name, a new subdirectory, or a new copy of a name
+or id it already finds elsewhere. An owner lookup is never deferred: an item
+with several owners is kept only when all are allowed, so it relists every
+directory that moved before it answers. A definition serve itself saves through
+its definition repository, or through the auto-definition repository a
+workflow step or a method run creates a direct-type definition with, is added
+to the index as it is saved (or, if that directory is being listed, once the
+listing commits), so the lookup after the save finds it without a relist. A file that failed to
 parse, a file a lookup found rewritten, and a
 symlinked definition (whose target may sit in another directory) are stat'ed on
 every request, so changes to them made in place are seen too. Two changes wait.
@@ -2137,6 +2669,83 @@ entered on `AsyncLocalStorage` and checked by `VaultService` on every
 per-vault method), `src/domain/models/sensitive_output_vault.ts` (the one
 target-vault resolver), `src/serve/run_vault_access_policy.ts`.
 
+### Definitions only an admin writes
+
+A behavior type can declare `definedBy: "admin"`. Its definitions may name
+secrets that the people who run it may not read, so serve treats them
+differently from others in three ways.
+
+- **Writing.** Creating, editing, deleting, pushing, or saving one through a
+  direct run needs `admin` on `access:*`. Running one stays an ordinary `run`
+  grant.
+- **Approval.** Once an admin's write of one is saved, serve records a digest of
+  its content in the control-plane store. A run is refused with `definition_not_approved`
+  when the content differs from the last one recorded, whatever changed it: a
+  file edited by hand, an older release, a push made before the type was
+  installed. Only the last recorded content counts, so **an admin who restores
+  an earlier definition must save it again through serve**. An installed type's
+  own upgrade of an approved definition stays approved.
+  Creating and editing record it before the write is replicated, so a write that
+  is then lost leaves the earlier definition refused until an admin saves it,
+  never an unapproved one running.
+- **Secrets.** The secrets named in its global arguments resolve by that
+  approval, not by the vault grants of whoever runs it. A workflow's `vaults:`
+  list still applies, and a run whose starter can no longer be identified, such
+  as one whose token was revoked, is refused them. An approval never opens a
+  reserved vault to someone who is not an access admin.
+
+Deleting one through serve removes its approval, so an identical copy put back
+later does not run until an admin saves it. If its approval was left behind, a
+push that puts it back by someone who is not an admin removes it. A change saved
+while the type cannot be loaded, whoever makes it, also ends the last approval.
+
+A type that is loaded and does not declare it is ordinary: writing its
+definitions never uses these records. While a type cannot be loaded, serve
+cannot tell, so an edit or delete by request is refused, with nothing changed,
+if the store cannot be reached. Any other value of `definedBy` is ignored with a
+warning.
+
+Grants protect serve only: someone who can write the repository's files directly
+can remove a definition without serve, which leaves its approval in place, and
+put the same content back.
+
+The approval covers a secret, never a run. It holds only for a `vault.get` whose
+vault and key are written out in the approved global arguments, and only for the
+argument it is written in. Everything else in the run is read as whoever runs it:
+
+- a `vault.get` in a run's inputs, a step's inputs or a `runModel` argument, even
+  one naming the same secret, so a runner cannot have the secret put where they
+  can read it back
+- a `vault.get` that takes its vault or key from an input, or shares its argument
+  with any other expression
+- a `vault.get` in a method argument, since a runner may set the arguments next
+  to it and so choose where the secret is sent
+- every secret of a step placed on a remote worker
+
+Someone who holds no vault allow may name any vault in their own run, so the
+approval would protect nothing from them. Reading an approved secret for such a
+person is refused with `vault_access_not_set_up`, naming the person and the
+grant that fixes it. Any vault allow does, on any vault, held directly or
+through a group; a deny alone does not, and an admin is never refused. A
+scheduled or webhook run is held to it as its service principal is, and a run
+resumed by someone else as both people are. A run that reads no approved secret
+is unaffected.
+
+A run never creates one or changes its global arguments, through `runModel` or a
+workflow step, whoever started it: nobody would have approved the result.
+
+A run from the last evaluated definition is refused, and so is a `runModel`
+call that changes its global arguments: neither is the content an admin saved.
+The rule is looked up once for each write, so its check and its record agree
+even when the type loads in between, and the record checks again that the writer
+is an admin.
+
+A serve with no authentication, and the CLI on a local repo, have no principal
+to hold the run to and check nothing.
+
+Implementation: `src/domain/models/definition_approval.ts`,
+`src/serve/definition_approval_store.ts`, `src/serve/admin_defined_types.ts`.
+
 ### Explaining vault decisions
 
 `access.can-i` and `access.check` resolve a concrete `vault:<name>` to the
@@ -2187,6 +2796,34 @@ Vault operations are the exception: once the policy holds a vault grant, each
 one in the run is judged against the triggering principal by the run-time rule
 in [Vaults](#vaults).
 
+So by default a deny on a behavior or workflow does not stop a run that
+reaches it through a step, and neither does a deny for `service:scheduler` or
+`service:webhook` on a behavior a scheduled or webhook run calls. An operator
+who wants grants to bound runs turns on `--steps-require-explicit-grant`
+(config `auth.steps-require-explicit-grant`, env
+`SWAMP_STEPS_REQUIRE_EXPLICIT_GRANT`, off by default):
+
+- Each step's behavior, each nested workflow, each `model.method` call in a
+  guard or assert, and each `runModel` call a method makes is judged against
+  the run's triggering principal before it runs, with the checks a direct run
+  makes: `admin` on `access:*` for a restricted or control-plane type,
+  otherwise `run` on `model:<name>` (and on the type, for a step that names a
+  type to execute) or on `workflow:<name>`. A refusal fails the step before
+  its method runs and writes a denied `execution` audit event.
+- The check rides on the run scope the vault rule uses, so it covers direct,
+  scheduled, webhook and resumed runs, nested children, and steps placed on a
+  worker (judged on serve before dispatch). A lane step is judged on its
+  authored behavior name, not the per-worker copy it runs as. A step that
+  names a behavior by id is judged on that behavior's name and tags, as a
+  served edit is. A resume is held
+  to both the run's recorded principal and the resumer's grants; a run with no
+  recorded principal, or a revoked token, is refused every step.
+- It is read at each step, so a reload applies to the next step of runs in
+  flight, including runs suspended at a gate. Local CLI runs, and serve under
+  `--auth-mode none`, have no run scope and are not checked.
+- `swamp access check` and `can-i` judge a request, not the steps a run will
+  reach.
+
 The reason is that the operator who wrote the workflow chose which behaviors it
 calls, and a `run` grant delegates that choice. Per-behavior grants would force
 operators to grant `run` on every behavior a workflow touches, which leads to
@@ -2223,6 +2860,61 @@ chooses its inputs. An edit that changes the workflow's inputs or a step's
 those are what can retarget them; a retag or any other edit does not. Such a
 target placed in a step that did not hold it is checked there, since that step's
 `forEach` may differ.
+
+## Acting as the caller
+
+A method can call `context.asCaller({ ceiling })` to act as whoever started its
+run. Each decision is the caller's own grants and also the
+[ceiling](#the-ceiling) the method gives, so it never adds to either.
+
+- `request` sends one of serve's read requests, through the same handlers and
+  checks. A request that writes or shows a secret or token is `not_offered`.
+- `tools` lists those requests as tools for a model, and `callTool` runs one with
+  its reply trimmed. Both come from one catalog,
+  `src/serve/agent/request_catalog.ts`, so every agent sees the same tools. The
+  list doesn't depend on the caller; each call is decided as `request` is.
+- `runModel` runs an existing behavior's method where the caller may run it and
+  the ceiling names it. An admin's right to run counts here. Reads inside that
+  run are the caller's too, and it gets no repository, vault or gate, no
+  `asCaller`, and no change to the target's global arguments.
+
+The rights end with the method. A method can end them itself, through `close` or
+a `signal` it passes, and that cancels the runs still going under them too. They
+end sooner when the caller's token is
+revoked: serve re-reads the token at most every 30 seconds
+(`TOKEN_REVALIDATION_TTL_MS`), so within 30 seconds of the node that runs the
+method seeing the revocation, each request and run it makes is refused. The
+method itself is not stopped. Two things do not end them, as for vault use in a
+run: a token that only expires, until token GC removes its record, and the end
+of an OAuth session, which records no token to re-check.
+
+A workflow's step acts for whoever started the workflow, a scheduled run for the
+scheduler, and a resumed run for its starter. When someone else asked for the
+resume, each decision must also be allowed to that person, by their own grants
+and memberships, so neither person reaches what only the other may (invariant:
+the pair may do exactly what each may do alone, within the ceiling). An access
+admin who resumes therefore adds no limit. It is still the starter who acts: the
+audit log and what the method records name them, and `workflow.resume` names who
+resumed. A resume that serve makes itself, after an approval, on its sweep or
+after a restart, has only the starter, and who approved never matters. Both
+people's tokens are re-read as above, and the error says whose is no longer
+valid. A refusal through the second person has the built-in id
+`builtin:agent-also-held` and names no grant of theirs, and `access.can-i`
+answers `callerMay` for both people together, so it tells neither what only the
+other may do.
+
+A run with no recorded starter is refused, and so is one on a remote worker or
+on a serve with no authentication. Run by the CLI with no serve, the caller is
+whoever runs swamp, held only to the ceiling.
+
+What it does is audited under the caller, with the behavior's name: see
+`design/enablers/serve-audit.md`.
+
+Such a run is recorded like any other: what its method logs and saves is readable
+by whoever may read the behavior's runs and data, not only by the caller.
+
+Implementation: `src/domain/models/caller_access.ts`, `src/serve/agent/`, and
+`alsoHeldTo` in `src/domain/access/agent_ceiling.ts` for the second person.
 
 ## Expression references
 
@@ -2277,7 +2969,8 @@ from the AST evaluation parses) and
   the expression stays an author's capability: a writer, holding `write` on the
   behavior or workflow, may use any vault secret in what they author. Unlike
   env, a `vault.get(...)` expression is also allowed in method run inputs to any
-  caller, since run-only callers such as CI tokens pass secrets that way; the
+  caller except an integration or delegated one, since run-only callers such as
+  CI tokens pass secrets that way; the
   value reaches the method and is masked in output. So without vault grants,
   `write` on workflows or behaviors, and `run` on a behavior whose method can
   surface its inputs, include access to the repo's vault secrets. To bound a
@@ -2352,9 +3045,12 @@ swamp access can-i --server wss://swamp.acme.internal:9090
 
 The command sends an `access.can-i` WebSocket request. The server resolves the
 caller's subjects and calls the decision service's `explain` method, which
-returns every matching grant (allow and deny), not only the first. It lists
-grants, so a request a root admin makes only through the `access:*` fallback
-shows no matching grant. It always
+returns every matching grant (allow and deny), not only the first. A request
+no grant decides that a root admin makes through the `access:*` fallback is
+reported as `ALLOW (admin fallback)` with the admin grant, and `adminFallback:
+true` on the decision in JSON; the listing without `--action` adds a line, and a
+top-level `adminFallback: true`, when the caller holds `admin` on `access:*`.
+It always
 uses the caller's own session memberships; to test grants for other
 memberships, use `swamp access check` with `--groups` and `--collectives`.
 

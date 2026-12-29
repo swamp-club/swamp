@@ -69,6 +69,23 @@ Deno.test("workflowTriggerSetCommand: has correct name and options", async () =>
   assertEquals(inputOpt !== undefined, true);
 });
 
+Deno.test("parseTimezoneFlag: passes an IANA zone through and no flag as none", async () => {
+  const { parseTimezoneFlag } = await import("./workflow_trigger_set.ts");
+  assertEquals(parseTimezoneFlag(undefined), undefined);
+  assertEquals(parseTimezoneFlag("Europe/Berlin"), "Europe/Berlin");
+});
+
+Deno.test("parseTimezoneFlag: refuses an offset or unknown zone, naming the flag", async () => {
+  const { parseTimezoneFlag } = await import("./workflow_trigger_set.ts");
+  for (const zone of ["+02:00", "Nowhere/Land"]) {
+    assertThrows(
+      () => parseTimezoneFlag(zone),
+      UserError,
+      `Invalid --timezone '${zone}'`,
+    );
+  }
+});
+
 Deno.test("parseCatchUpFlags: no flags is no catch-up", async () => {
   const { parseCatchUpFlags } = await import("./workflow_trigger_set.ts");
   assertEquals(parseCatchUpFlags(undefined, undefined), undefined);
@@ -127,4 +144,52 @@ Deno.test("workflowTriggerSetCommand: has catch-up options", async () => {
   const names = workflowTriggerSetCommand.getOptions().map((o) => o.name);
   assertEquals(names.includes("catch-up"), true);
   assertEquals(names.includes("catch-up-max-delay"), true);
+});
+
+Deno.test("workflowTriggerSetCommand: keeps serve.yaml's version and federation", async () => {
+  const { Command } = await import("@cliffy/command");
+  const { withMockedEnv } = await import(
+    "../../infrastructure/persistence/path_test_helpers.ts"
+  );
+  const { readServeConfigFile, writeServeConfigFile } = await import(
+    "../../serve/serve_config.ts"
+  );
+  const { workflowTriggerSetCommand } = await import(
+    "./workflow_trigger_set.ts"
+  );
+  const dir = await Deno.makeTempDir({ prefix: "swamp-trigger-set-" });
+  try {
+    await writeServeConfigFile(dir, {
+      version: 2,
+      federation: { hub: "https://hub.example/swamp" },
+      port: 9000,
+    });
+    await withMockedEnv(
+      { SWAMP_SERVE_URL: undefined, SWAMP_SERVER_URL: undefined },
+      () =>
+        new Command()
+          .throwErrors()
+          .globalOption("--json", "JSON output")
+          .command("set", workflowTriggerSetCommand)
+          .parse([
+            "set",
+            "scan-cves",
+            "--schedule",
+            "0 3 * * *",
+            "--json",
+            "--repo-dir",
+            dir,
+          ]),
+    );
+    const config = await readServeConfigFile(dir);
+    assertEquals(config?.version, 2);
+    assertEquals(config?.federation, { hub: "https://hub.example/swamp" });
+    assertEquals(config?.triggers?.["scan-cves"], { schedule: "0 3 * * *" });
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
 });

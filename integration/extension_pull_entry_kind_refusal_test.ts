@@ -250,6 +250,8 @@ for (const { what, entry, printed } of CASES) {
             repoDir,
             force: false,
             outputMode,
+            installPolicy: null,
+            findMissing: undefined,
             alreadyPulled: new Set(),
             depth: 0,
           });

@@ -244,21 +244,24 @@ Deno.test("assertV3BucketExtensionVersions: refuses a current extension the comm
 Deno.test("assertV3BucketExtensionVersions: looks the pin up by extension name, not datastore type", async () => {
   await withTempDir(async (dir) => {
     const lockfile = await writeLockfile(dir, {
-      "@acme/stores": "2026.10.16.1",
-      "@acme/s3": "2026.10.16.9",
+      "@swamp/stores": "2026.10.16.1",
+      "@swamp/s3": "2026.10.16.9",
     });
     const error = await assertRejects(
       () =>
         assertV3BucketExtensionVersions(
           dir,
-          "@acme/s3",
+          "@swamp/s3",
           lockfile,
-          () => ({ name: "@acme/stores", version: "2026.10.16.6" }),
+          () => ({ name: "@swamp/stores", version: "2026.10.16.6" }),
         ),
       V3BucketExtensionTooOldError,
     );
-    assertStringIncludes(error.message, "The @acme/s3 datastore");
-    assertStringIncludes(error.message, "swamp extension update @acme/stores`");
+    assertStringIncludes(error.message, "The @swamp/s3 datastore");
+    assertStringIncludes(
+      error.message,
+      "swamp extension update @swamp/stores`",
+    );
   });
 });
 
@@ -313,10 +316,10 @@ Deno.test("assertV3BucketExtensionVersion: refuses a release below the minimum, 
 
 Deno.test("assertV3BucketExtensionVersion: the micro counter compares as a number", () => {
   assertThrows(
-    () => assertV3BucketExtensionVersion("2026.10.16.4", "t"),
+    () => assertV3BucketExtensionVersion("2026.10.16.4", "@swamp/t"),
     V3BucketExtensionTooOldError,
   );
-  assertV3BucketExtensionVersion("2026.10.16.10", "t");
+  assertV3BucketExtensionVersion("2026.10.16.10", "@swamp/t");
 });
 
 Deno.test("assertV3BucketExtensionVersion: accepts the minimum and later releases", () => {
@@ -352,4 +355,44 @@ Deno.test("assertV3BucketExtensionVersion: names where the version came from", (
     err.message,
     "the repo's lockfile pins its extension at 2026.10.16.2",
   );
+});
+
+Deno.test("assertV3BucketExtensionVersion: judges only @swamp/* releases against the minimum", () => {
+  // another publisher's calendar versions are its own, not swamp's release dates
+  assertV3BucketExtensionVersion("2020.01.01.1", "@acme/sftp-datastore");
+  assertV3BucketExtensionVersion(
+    "2020.01.01.1",
+    "@acme/sftp",
+    undefined,
+    "@acme/stores",
+  );
+  assertThrows(
+    () => assertV3BucketExtensionVersion("2020.01.01.1", "@swamp/s3-datastore"),
+    V3BucketExtensionTooOldError,
+  );
+  // judged by the extension's name, not the datastore type it registers
+  assertThrows(
+    () =>
+      assertV3BucketExtensionVersion(
+        "2020.01.01.1",
+        "@acme/s3",
+        undefined,
+        "@swamp/stores",
+      ),
+    V3BucketExtensionTooOldError,
+  );
+});
+
+Deno.test("assertV3BucketExtensionVersions: passes another publisher's extension and lockfile pin of any calendar version", async () => {
+  await withTempDir(async (dir) => {
+    const lockfile = await writeLockfile(dir, {
+      "@acme/stores": "2020.01.01.1",
+    });
+    await assertV3BucketExtensionVersions(
+      dir,
+      "@acme/sftp",
+      lockfile,
+      () => ({ name: "@acme/stores", version: "2020.01.01.1" }),
+    );
+  });
 });

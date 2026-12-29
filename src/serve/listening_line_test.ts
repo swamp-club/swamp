@@ -32,6 +32,7 @@ const LINE: ServeListeningLine = {
   detachRuns: true,
   mode: "local",
   authMode: "token",
+  mcp: false,
 };
 
 Deno.test("formatListeningLine: prints the status first and every field serve reported before", () => {
@@ -44,6 +45,7 @@ Deno.test("formatListeningLine: prints the status first and every field serve re
     detachRuns: true,
     mode: "local",
     authMode: "token",
+    mcp: false,
   });
 });
 

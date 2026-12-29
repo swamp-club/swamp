@@ -33,6 +33,10 @@ import { ROW_STATE_TAGS } from "../../domain/extensions/row_state.ts";
 import { UserError } from "../../domain/errors.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import type { OutputMode } from "../output/output.ts";
+import {
+  escapeControlCharacters as esc,
+  escapeControlCharactersInText,
+} from "../../domain/control_characters.ts";
 
 export interface DoctorExtensionsRenderer {
   handlers(): EventHandlers<DoctorExtensionsEvent>;
@@ -68,10 +72,10 @@ function remedyLine(m: DoctorMissingExtension): string {
       return "Run 'swamp extension install' to restore it.";
     case "deleteAndAutoResolve":
       return `Delete ${
-        m.removeToReinstall?.join(", ") ?? m.expectedPath
+        m.removeToReinstall?.map(esc).join(", ") ?? esc(m.expectedPath)
       } and the auto-resolver reinstalls it on next use.`;
     case "nextUse":
-      return "The auto-resolver installs it the next time one of its types is needed.";
+      return "The auto-resolver installs it the next time one of its behavior types is needed; a workflow lookup does not. A managed-config serve restores a team-pinned one at boot.";
   }
 }
 
@@ -80,10 +84,12 @@ function missingExtensionLines(
   bullet: string,
 ): string[] {
   const more = m.missingFileCount - m.missingFiles.length;
-  const files = m.missingFiles.join(", ") +
+  const files = m.missingFiles.map(esc).join(", ") +
     (more > 0 ? dim(` (+${more} more)`) : "");
   return [
-    `  ${bullet} ${bold(m.name)}  ${m.state}  ${dim(m.expectedPath)}`,
+    `  ${bullet} ${bold(esc(m.name))}  ${esc(m.state)}  ${
+      dim(esc(m.expectedPath))
+    }`,
     `    ${dim("missing:")} ${files}`,
     `    ${dim("→")} ${remedyLine(m)}`,
   ];
@@ -109,7 +115,7 @@ function renderMissingExtensionsLog(
     const lines = [
       `\n${dim("•")} ${
         bold(
-          `${advisory.length} pinned extension(s) not on disk, installed on next use (advisory, not failures):`,
+          `${advisory.length} pinned extension(s) not on disk, installed when one of their behavior types is next needed (advisory, not failures):`,
         )
       }`,
     ];
@@ -160,9 +166,9 @@ function renderAggregateStateLog(
 
   writeOutput("");
   for (const agg of report.aggregates) {
-    const originTag = dim(`[${agg.origin}]`);
+    const originTag = dim(`[${esc(agg.origin)}]`);
     writeOutput(
-      `  ${bold(agg.name)}${dim("@")}${agg.version} ${originTag}  ${
+      `  ${bold(esc(agg.name))}${dim("@")}${esc(agg.version)} ${originTag}  ${
         dim(`${agg.sourceCount} source(s)`)
       }`,
     );
@@ -184,12 +190,16 @@ function renderAggregateStateLog(
     for (const detail of report.sourceDetails) {
       const colorFn = stateColor(detail.stateTag);
       const fp = detail.fingerprint
-        ? dim(` fp:${detail.fingerprint.slice(0, 12)}`)
+        ? dim(` fp:${esc(detail.fingerprint.slice(0, 12))}`)
         : "";
-      const bp = detail.bundlePath ? dim(` bundle:${detail.bundlePath}`) : "";
-      const le = detail.lastError ? dim(`: ${detail.lastError}`) : "";
+      const bp = detail.bundlePath
+        ? dim(` bundle:${esc(detail.bundlePath)}`)
+        : "";
+      const le = detail.lastError
+        ? dim(`: ${escapeControlCharactersInText(detail.lastError)}`)
+        : "";
       writeOutput(
-        `  ${dim(detail.kind)} ${detail.sourcePath}  ${
+        `  ${dim(detail.kind)} ${esc(detail.sourcePath)}  ${
           colorFn(detail.stateTag)
         }${le}${fp}${bp}`,
       );
@@ -204,8 +214,8 @@ function renderAggregateStateLog(
     );
     for (const orphan of report.catalogOrphans) {
       writeOutput(
-        `  ${yellow("•")} ${orphan.sourcePath}  ${
-          dim(`[${orphan.extensionName}]`)
+        `  ${yellow("•")} ${esc(orphan.sourcePath)}  ${
+          dim(`[${esc(orphan.extensionName)}]`)
         } ${red(orphan.stateTag)}`,
       );
     }
@@ -219,8 +229,8 @@ function renderAggregateStateLog(
     );
     for (const orphan of report.bundleOrphans) {
       writeOutput(
-        `  ${yellow("•")} ${orphan.repoRelativePath}  ${
-          dim(`[${orphan.bundleDir}]`)
+        `  ${yellow("•")} ${esc(orphan.repoRelativePath)}  ${
+          dim(`[${esc(orphan.bundleDir)}]`)
         }`,
       );
     }
@@ -270,8 +280,8 @@ function renderRepairLog(report: RepairReport): void {
         : op.kind === "pulled-extension-repulled"
         ? dim("[pull]")
         : dim("[file]");
-    writeOutput(`  ${icon} ${label} ${op.path}`);
-    writeOutput(`     ${dim(op.reason)}`);
+    writeOutput(`  ${icon} ${label} ${esc(op.path)}`);
+    writeOutput(`     ${dim(esc(op.reason))}`);
   }
 
   if (report.mode === "dry-run") {
@@ -309,14 +319,19 @@ class LogDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
         writeOutput("");
         for (const name of DOCTOR_REGISTRY_ORDER) {
           const reg = e.report.registries[name];
+          // an older serve knows fewer registries
+          if (reg === undefined) continue;
           writeOutput(`${iconFor(reg.status)} ${bold(reg.registry)}`);
         }
 
-        if (e.report.loaderErrors && e.report.loaderErrors.size > 0) {
+        const loaderErrors = Object.entries(e.report.loaderErrors ?? {});
+        if (loaderErrors.length > 0) {
           writeOutput("");
-          for (const [registry, message] of e.report.loaderErrors) {
+          for (const [registry, message] of loaderErrors) {
             writeOutput(
-              `    ${red("•")} ${registry} loader error: ${message}`,
+              `    ${red("•")} ${esc(registry)} loader error: ${
+                escapeControlCharactersInText(message)
+              }`,
             );
           }
         }
@@ -332,15 +347,37 @@ class LogDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
             writeOutput("");
             for (const detail of failureDetails) {
               const errorSuffix = detail.lastError
-                ? `: ${detail.lastError}`
+                ? `: ${escapeControlCharactersInText(detail.lastError)}`
                 : "";
               writeOutput(
-                `    ${yellow("•")} ${dim(detail.kind)} ${detail.sourcePath} ${
-                  red(detail.stateTag)
-                }${errorSuffix}`,
+                `    ${yellow("•")} ${dim(detail.kind)} ${
+                  esc(detail.sourcePath)
+                } ${red(detail.stateTag)}${errorSuffix}`,
               );
             }
           }
+        }
+
+        const keptBundles = e.report.keptBundles ?? [];
+        if (keptBundles.length > 0) {
+          writeOutput(
+            `\n${red("✗")} ${
+              bold(`${keptBundles.length} source(s) running an older build:`)
+            }`,
+          );
+          for (const kept of keptBundles) {
+            writeOutput(
+              `    ${red("•")} ${dim(esc(kept.registry))} ${
+                esc(kept.sourcePath)
+              }`,
+            );
+            writeOutput(`      ${dim(esc(kept.error))}`);
+          }
+          writeOutput(
+            dim(
+              "  Fix the bundler error in the source, then run doctor again.",
+            ),
+          );
         }
 
         renderMissingExtensionsLog(e.report.missingExtensions);
@@ -360,9 +397,9 @@ class LogDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
             byExt.set(orphan.extensionName, list);
           }
           for (const [extName, paths] of byExt) {
-            writeOutput(`    ${dim(extName)}`);
+            writeOutput(`    ${dim(esc(extName))}`);
             for (const p of paths) {
-              writeOutput(`      ${yellow("•")} ${p}`);
+              writeOutput(`      ${yellow("•")} ${esc(p)}`);
             }
           }
           writeOutput(
@@ -374,23 +411,81 @@ class LogDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
           );
         }
 
-        if (e.report.memberCollisions.length > 0) {
+        // two attached lifecycles refuse the type, so they are not advisory
+        const lifecycleConflicts = e.report.memberCollisions.filter((c) =>
+          c.memberKind === "lifecycle"
+        );
+        const memberCollisions = e.report.memberCollisions.filter((c) =>
+          c.memberKind !== "lifecycle"
+        );
+        if (lifecycleConflicts.length > 0) {
           writeOutput(
-            `\n${yellow("⚠")} ${
+            `\n${red("✗")} ${
               bold(
-                `${e.report.memberCollisions.length} extension member collision(s) (advisory, not failures):`,
+                `${lifecycleConflicts.length} type(s) with lifecycles attached by more than one extension; their mutating methods are refused until all but one are removed:`,
               )
             }`,
           );
-          for (const c of e.report.memberCollisions) {
+          for (const c of lifecycleConflicts) {
+            writeOutput(`    ${red("•")} ${esc(c.type)}`);
+            for (const loser of c.losers) {
+              writeOutput(`      ${dim("attached by:")} ${esc(loser)}`);
+            }
+          }
+        }
+
+        const lifecycleRefusals = e.report.lifecycleRefusals ?? [];
+        if (lifecycleRefusals.length > 0) {
+          writeOutput(
+            `\n${red("✗")} ${
+              bold(
+                `${lifecycleRefusals.length} lifecycle refusal(s); the types' mutating methods are refused:`,
+              )
+            }`,
+          );
+          for (const r of lifecycleRefusals) {
+            writeOutput(`    ${red("•")} ${esc(r.type)}: ${esc(r.reason)}`);
+            for (const attacher of r.attachers) {
+              writeOutput(`      ${dim("attached by:")} ${esc(attacher)}`);
+            }
+          }
+        }
+
+        const findings = e.report.lifecycleFindings ?? [];
+        if (findings.length > 0) {
+          writeOutput(
+            `\n${yellow("⚠")} ${
+              bold(
+                `${findings.length} lifecycle timer and trigger finding(s) (advisory, not failures):`,
+              )
+            }`,
+          );
+          for (const f of findings) {
+            writeOutput(`    ${yellow("•")} ${esc(f.type)}: ${esc(f.message)}`);
+          }
+        }
+
+        if (memberCollisions.length > 0) {
+          writeOutput(
+            `\n${yellow("⚠")} ${
+              bold(
+                `${memberCollisions.length} extension member collision(s) (advisory, not failures):`,
+              )
+            }`,
+          );
+          for (const c of memberCollisions) {
             writeOutput(
-              `    ${yellow("•")} ${c.type} ${c.memberKind} '${c.name}'`,
+              `    ${yellow("•")} ${esc(c.type)} ${c.memberKind} '${
+                esc(c.name)
+              }'`,
             );
             writeOutput(
-              `      ${dim("wins:")} ${c.winner ?? "the base behavior"}`,
+              `      ${dim("wins:")} ${
+                c.winner === null ? "the base behavior" : esc(c.winner)
+              }`,
             );
             for (const loser of c.losers) {
-              writeOutput(`      ${dim("not registered:")} ${loser}`);
+              writeOutput(`      ${dim("not registered:")} ${esc(loser)}`);
             }
           }
         }
@@ -409,10 +504,12 @@ class LogDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
           );
           for (const w of warnings) {
             writeOutput(
-              `    ${yellow("•")} ${w.sourcePath} ${dim(`[${w.category}]`)}`,
+              `    ${yellow("•")} ${esc(w.sourcePath)} ${
+                dim(`[${w.category}]`)
+              }`,
             );
             writeOutput(
-              `      ${dim(w.message)}`,
+              `      ${dim(esc(w.message))}`,
             );
           }
         }
@@ -425,7 +522,7 @@ class LogDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
                   e.report.rescanSkipped.repairSkipped ? " and repairs" : ""
                 }:`,
               )
-            } ${e.report.rescanSkipped.reason}`,
+            } ${esc(e.report.rescanSkipped.reason)}`,
           );
         }
 
@@ -437,13 +534,18 @@ class LogDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
           writeOutput(`\n${bold(cyan("Recent Transitions"))}`);
           for (const t of e.report.recentTransitions) {
             const from = t.fromState
-              ? stateColor(t.fromState)(t.fromState)
+              ? stateColor(t.fromState)(esc(t.fromState))
               : dim("(new)");
-            const to = stateColor(t.toState)(t.toState);
+            const to = stateColor(t.toState)(esc(t.toState));
             writeOutput(
-              `  ${t.source.canonicalPath}  ${from} ${dim("→")} ${to}`,
+              `  ${esc(t.source.canonicalPath)}  ${from} ${dim("→")} ${to}`,
             );
-            writeOutput(`    ${dim(t.reason)}`);
+            writeOutput(`    ${dim(esc(t.reason))}`);
+            if (t.previousError) {
+              writeOutput(
+                `    ${dim(escapeControlCharactersInText(t.previousError))}`,
+              );
+            }
           }
         }
 
@@ -460,8 +562,12 @@ class LogDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
         const missingTerm = missingCount > 0
           ? `, ${missingCount} missing pinned extension(s)`
           : "";
+        const refusalCount = e.report.lifecycleRefusals?.length ?? 0;
+        const refusalTerm = refusalCount > 0
+          ? `, ${refusalCount} lifecycle refusal(s)`
+          : "";
         writeOutput(
-          `\n${passCount} passed, ${failCount} failed${missingTerm} — ${
+          `\n${passCount} passed, ${failCount} failed${refusalTerm}${missingTerm} — ${
             summaryLine(e.report.overallStatus)
           }`,
         );
@@ -514,16 +620,20 @@ class JsonDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
         if (e.report.rescanSkipped) {
           output.rescanSkipped = e.report.rescanSkipped;
         }
-        output.loaderErrors = e.report.loaderErrors
-          ? Object.fromEntries(e.report.loaderErrors)
-          : {};
+        output.loaderErrors = e.report.loaderErrors ?? {};
         output.warnings = e.report.warnings;
         output.memberCollisions = e.report.memberCollisions;
+        output.keptBundles = e.report.keptBundles ?? [];
+        output.lifecycleRefusals = e.report.lifecycleRefusals ?? [];
+        if (e.report.lifecycleFindings) {
+          output.lifecycleFindings = e.report.lifecycleFindings;
+        }
         output.recentTransitions = e.report.recentTransitions.map((t) => ({
           sourcePath: t.source.canonicalPath,
           fromState: t.fromState,
           toState: t.toState,
           reason: t.reason,
+          ...(t.previousError ? { previousError: t.previousError } : {}),
         }));
         output.missingExtensions = e.report.missingExtensions;
         if (this.#denoPath) {

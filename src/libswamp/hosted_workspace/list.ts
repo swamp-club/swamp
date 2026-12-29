@@ -21,10 +21,12 @@ import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 import {
+  type HostedWorkspaceActionCaller,
   type HostedWorkspaceDeps,
   hostedWorkspaceErrorEvent,
   hostedWorkspaceNames,
   type HostedWorkspaceSummary,
+  summarizeForCaller,
   summarizeListedName,
 } from "./deps.ts";
 
@@ -40,6 +42,8 @@ export type HostedWorkspaceListEvent =
 export async function* hostedWorkspaceList(
   ctx: LibSwampContext,
   deps: HostedWorkspaceDeps,
+  /** caller is ignored unless the root is gated */
+  input: { caller?: HostedWorkspaceActionCaller } = {},
 ): AsyncIterable<HostedWorkspaceListEvent> {
   yield* withGeneratorSpan(
     "swamp.hosted_workspace.list",
@@ -47,8 +51,13 @@ export async function* hostedWorkspaceList(
     (async function* () {
       try {
         const names = await hostedWorkspaceNames(deps);
+        const caller = deps.attachedStart ? input.caller : undefined;
         const workspaces = await Promise.all(
-          names.all.map((name) => summarizeListedName(deps, names, name)),
+          names.all.map((name) =>
+            caller === undefined
+              ? summarizeListedName(deps, names, name)
+              : summarizeForCaller(deps, names, name, caller)
+          ),
         );
         yield { kind: "completed" as const, data: { workspaces } };
       } catch (error) {

@@ -22,7 +22,14 @@
 import { parseArgs } from "@std/cli/parse-args";
 import { exists, expandGlob } from "@std/fs";
 import { parse as parseJsonc } from "@std/jsonc";
-import { isGlob, join, relative, resolve, SEPARATOR } from "@std/path";
+import {
+  fromFileUrl,
+  isGlob,
+  join,
+  relative,
+  resolve,
+  SEPARATOR,
+} from "@std/path";
 import { AUTHORING_ARCHIVE } from "../src/domain/apps/app_platform.ts";
 
 interface CompileOptions {
@@ -152,11 +159,41 @@ export function npmExternals(sources: readonly ImportSource[]): string[] {
   return [...names].sort();
 }
 
+// bundles cleanly and its folder dwarfs the code it runs; a transitive package is
+// listed only once its code reaches the bundle, so new ones fail the check
+export const INLINED_NPM_PACKAGES: readonly string[] = [
+  "@modelcontextprotocol/server",
+  "@modelcontextprotocol/core",
+  "@opentelemetry/api",
+  "@opentelemetry/api-logs",
+  "@opentelemetry/context-async-hooks",
+  "@opentelemetry/core",
+  "@opentelemetry/otlp-transformer",
+  "@opentelemetry/resources",
+  "@opentelemetry/sdk-logs",
+  "@opentelemetry/sdk-metrics",
+  "@opentelemetry/sdk-trace-base",
+  "@opentelemetry/semantic-conventions",
+  "@babel/parser",
+  "@vercel/beautiful-mermaid",
+  "@dagrejs/dagre",
+];
+
+// a listed package's own source maps can place files under its scope's folder
+export function isInlinedNpmPackage(name: string): boolean {
+  return INLINED_NPM_PACKAGES.some((listed) =>
+    name === listed ||
+    (listed.startsWith("@") && name === `${listed.split("/")[0]}/node_modules`)
+  );
+}
+
 // an empty list would inline every npm package into the bundle
 export function requireNpmExternals(
   { configs, paths }: { configs: readonly ImportSource[]; paths: string[] },
 ): string[] {
-  const externals = npmExternals(configs);
+  const externals = npmExternals(configs).filter((name) =>
+    !isInlinedNpmPackage(name)
+  );
   if (externals.length === 0) {
     throw new Error(
       `No npm imports found in ${paths.join(", ")}; refusing to bundle ` +
@@ -233,7 +270,10 @@ export function inlinedNpmPackages(
 ): string[] {
   const names = new Set<string>();
   for (const source of sources) {
-    const path = resolve(bundleDir, source);
+    // a source on another drive than the bundle is written as a file URL
+    const path = source.startsWith("file:")
+      ? fromFileUrl(source)
+      : resolve(bundleDir, source);
     const inCache = relative(npmCache, path);
     const name = !isOutside(inCache, path)
       ? packageAt(inCache.split(SEPARATOR).slice(1))
@@ -263,6 +303,57 @@ export function requireRepoSources(
         "inlined npm packages cannot run",
     );
   }
+}
+
+export interface BundleChunk {
+  name: string;
+  text: string;
+}
+
+export interface CommonJsEntryChunk {
+  chunk: string;
+  /** The module's path as esbuild wrote it, relative to the bundling cwd. */
+  source: string | undefined;
+}
+
+// esbuild gives a dynamically imported CommonJS module only a default export
+export function commonJsEntryChunks(
+  chunks: readonly BundleChunk[],
+): CommonJsEntryChunk[] {
+  const byName = new Map(chunks.map((chunk) => [chunk.name, chunk.text]));
+  const found: CommonJsEntryChunk[] = [];
+  for (const { name, text } of chunks) {
+    const entry = /^export default (require_[\w$]+)\(\);$/m.exec(text);
+    if (entry === null) continue;
+    found.push({ chunk: name, source: commonJsSource(entry[1], text, byName) });
+  }
+  return found.sort((a, b) => a.chunk.localeCompare(b.chunk));
+}
+
+function escapeIdentifier(id: string): string {
+  return id.replaceAll("$", "\\$");
+}
+
+// the require_ function is defined in the chunk or imported from a sibling
+function commonJsSource(
+  id: string,
+  text: string,
+  byName: ReadonlyMap<string, string>,
+): string | undefined {
+  const defined = (name: string, body: string) =>
+    new RegExp(`var ${escapeIdentifier(name)} = __commonJS\\(\\{\\s*"([^"]+)"`)
+      .exec(body)?.[1];
+  const local = defined(id, text);
+  if (local !== undefined) return local;
+  for (const match of text.matchAll(/import \{([^}]*)\} from "\.\/([^"]+)"/g)) {
+    for (const binding of match[1].split(",")) {
+      const [original, alias] = binding.trim().split(/\s+as\s+/);
+      if ((alias ?? original) !== id) continue;
+      const sibling = byName.get(match[2]);
+      return sibling === undefined ? undefined : defined(original, sibling);
+    }
+  }
+  return undefined;
 }
 
 function nodeModulesPackage(path: string): string | undefined {
@@ -310,15 +401,15 @@ export function bundleArgs(
   ];
 }
 
-// Deno applies a linked map only when it is included
+// Deno applies a linked map only when it is included; one flag per map
+// outgrows Windows' 32767-character command line
 export function sourceMapIncludes(
   outDir: string,
   fileNames: readonly string[],
 ): string[] {
-  return fileNames
-    .filter((name) => name.endsWith(".map"))
-    .sort()
-    .flatMap((name) => ["--include", join(outDir, name)]);
+  return fileNames.some((name) => name.endsWith(".map"))
+    ? ["--include", outDir]
+    : [];
 }
 
 export interface StampedBuildSteps {
@@ -701,9 +792,16 @@ async function bundle(
   }
   const fileNames: string[] = [];
   const sources: string[] = [];
+  const chunks: BundleChunk[] = [];
   for await (const entry of Deno.readDir(join(root, BUNDLE_DIR))) {
     if (!entry.isFile) continue;
     fileNames.push(entry.name);
+    if (entry.name.endsWith(".js")) {
+      chunks.push({
+        name: entry.name,
+        text: await Deno.readTextFile(join(root, BUNDLE_DIR, entry.name)),
+      });
+    }
     if (entry.name.endsWith(".map")) {
       const map = JSON.parse(
         await Deno.readTextFile(join(root, BUNDLE_DIR, entry.name)),
@@ -724,13 +822,29 @@ async function bundle(
   const inlined = inlinedNpmPackages(sources, {
     bundleDir: realBundleDir,
     npmCache: realNpmCache,
-  });
+  }).filter((name) => !isInlinedNpmPackage(name));
   if (inlined.length > 0) {
     throw new Error(
       `The bundle inlined npm packages that should stay external: ` +
         `${inlined.join(", ")}. Declare each in a workspace deno.json, ` +
         "deno.jsonc or package.json, and import it by that bare name rather " +
         'than an npm: specifier (for example "zod", not "npm:zod@4").',
+    );
+  }
+  const commonJsEntries = commonJsEntryChunks(chunks);
+  if (commonJsEntries.length > 0) {
+    const described = commonJsEntries.map(({ chunk, source }) => {
+      const pkg = source === undefined ? [] : inlinedNpmPackages([source], {
+        bundleDir: realRoot,
+        npmCache: realNpmCache,
+      });
+      return pkg.length > 0 ? `${chunk} (${pkg[0]})` : chunk;
+    });
+    throw new Error(
+      `The bundle has CommonJS modules imported dynamically, which expose ` +
+        `only a default export: ${described.join(", ")}. Import the package ` +
+        "statically, or re-export what you use from a local module and " +
+        "import that dynamically.",
     );
   }
   return sourceMapIncludes(BUNDLE_DIR, fileNames);

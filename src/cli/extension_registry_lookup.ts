@@ -21,16 +21,19 @@ import type { ExtensionLookupPort } from "../domain/extensions/extension_auto_re
 import type { ClientIdentity } from "../infrastructure/http/client_identity.ts";
 import { ExtensionApiClient } from "../infrastructure/http/extension_api_client.ts";
 
+/** signal bounds every call the lookup makes, for one overall deadline */
 export function createExtensionRegistryLookup(
   serverUrl: string,
   identity: ClientIdentity,
+  signal?: AbortSignal,
 ): ExtensionLookupPort {
   const client = new ExtensionApiClient(serverUrl, identity);
   const apiKey = identity.bearerToken;
   return {
-    getExtension: (name) => client.getExtension(name, apiKey),
-    searchExtensions: (params) => client.searchExtensions(params, apiKey),
+    getExtension: (name) => client.getExtension(name, apiKey, signal),
+    searchExtensions: (params) =>
+      client.searchExtensions(params, apiKey, signal),
     getLatestVersionDetail: (name) =>
-      client.getLatestVersionDetail(name, apiKey),
+      client.getLatestVersionDetail(name, apiKey, signal),
   };
 }

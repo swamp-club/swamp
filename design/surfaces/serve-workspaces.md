@@ -1,23 +1,27 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-11-20 @ 0323a2314
+last-verified: 2026-12-02 @ e0ddeea8c
 ---
 
 # Serve workspaces
 
-**Status:** Partly built. Addresses with a path, the host, lifecycle and
-sign-in (steps 1 to 15 of the [execution plan](#execution-plan)) are built, as
-are default off (step 24), taking the workspaces from the registry
-(steps 19 to 21), a host with no host folder (steps 22 and 23) and removing the
-host folder layout (step 26): `swamp serve host` reads `<config dir>/host.yaml`,
-lists every entry of the workspace registry, runs a serve for each one whose
-wanted file says `active` and names its folder, and its root takes the
-`workspace.*` requests, creates workspaces in the workspace location and issues
-sign-in codes. A dashboard session cookie per path (step 16) is built; the rest
-of the dashboard (steps 17 and 18) is not.
-It describes how one address hosts several serves, which promoting a local
-workspace to a server assumes.
+**Status:** Partly built. Addresses with a path, the host, lifecycle and sign-in
+(steps 1 to 15 of the [execution plan](#execution-plan)) are built, as are
+default off (step 24), taking the workspaces from the registry (steps 19 to 21),
+a host with no host folder (steps 22 and 23) and removing the host folder layout
+(step 26): `swamp serve host` reads `<config dir>/host.yaml`, lists every entry
+of the workspace registry, runs a serve for each one whose wanted file says
+`active` and names its folder, and its root takes the `workspace.*` requests,
+creates workspaces in the workspace location and issues sign-in codes. A
+dashboard session cookie per path (step 16), the sign-in under a workspace
+segment (step 17) and the switcher listing the host's workspaces (step 18) are
+built. [One approval for OAuth](#one-approval-for-oauth) (steps 28 to 32) is
+built only for a workspace that waits on an approval (step 31). It describes how
+one address hosts several serves, which [promoting a local
+workspace](./workspace-promotion.md) to a server assumes. [Serve via a
+host](./serve-via-host.md) plans running a repo's `swamp serve` as a workspace
+of one persistent host per user, whose root is always `host-root`.
 
 ## Outcome
 
@@ -94,9 +98,9 @@ delegations are records in the serve's own datastore, and
 Keeping each workspace a whole serve keeps that design intact. A person still
 signs in once; see [Sign-in](#sign-in).
 
-**One writer per v3 datastore.** The writer lease covers the whole datastore, so
-two serve processes cannot write two namespaces of one datastore. A hosted
-workspace has its own datastore.
+**One serve per v3 datastore.** Serve holds the datastore-wide writer lease for
+its whole life, so two serve processes cannot write two namespaces of one
+datastore. A hosted workspace has its own datastore.
 
 **The address is already keyed with its path.** `normalizeServerUrl` keeps the
 path, so `servers.json` credentials, the datastore owner claim and a team-mode
@@ -139,11 +143,11 @@ reverse proxy. The dashboard is the exception; see [Dashboard](#dashboard).
 
 ## The host
 
-`swamp serve host` is a hidden command for now: it runs, but serve's help and
-`swamp help serve` do not list it. It reads `<config dir>/host.yaml` and keeps
-a **state folder** at `<data dir>/host/` of small files, one wanted file, one
+`swamp serve host` is listed as a preview feature. It reads
+`<config dir>/host.yaml` and keeps a **state folder** at `<data dir>/host/` of small files, one wanted file, one
 status file and one lock per workspace, and no repo
-(`src/serve/host/host_layout.ts`). Its workspaces are the registry's entries,
+(`src/serve/host/host_layout.ts`). An attached workspace also has an owner
+lock and an environment file there ([Ownership](./serve-via-host.md#ownership)). Its workspaces are the registry's entries,
 and a workspace a request creates goes in the workspace location, beside the
 user's own.
 
@@ -163,6 +167,22 @@ exclusive kernel lock on `.host-lock` there while it runs
 (`src/infrastructure/persistence/host_state_lock.ts`), which the kernel
 releases when the process dies, and a second host exits naming it. The file
 has no `.lock` suffix, so no workspace's own lock can be it.
+
+Planned ([serve via a host](./serve-via-host.md)): the state folder gains what
+a gated `swamp serve` needs to attach to the host. `<name>.owner-lock` is a
+kernel lock the terminal that started a workspace holds; the host stops an
+attached workspace once it can take that lock. `<name>.env.json` holds that
+terminal's environment for the workspace. `logs/host.log` holds the host's log.
+
+Built ahead of the attach, which nothing calls yet, and kept only by a host
+started with `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`: `host.record.json`, written
+as soon as the host holds `.host-lock` and kept current through `starting`,
+`listening`, `stopping` and `stopped`, gives its pid, version, capabilities,
+address and state, and `logs/workspaces/<name>.log` holds each workspace's
+log, rolled at 10 MiB ([serve via a host](./serve-via-host.md#logs)).
+`stop-requested` asks the host to drain and exit, which a gated
+`swamp serve host stop` writes; the host takes it at its next rescan and
+removes one left from an earlier host before it writes its record.
 
 The host holds the listener and its TLS certificate. A request whose path
 starts with `/w/<name>/` goes to that workspace's serve with the prefix
@@ -194,11 +214,14 @@ untouched: each serve authenticates its own callers and the router adds no
 credential. To a workspace it forwards only that workspace's own dashboard
 session cookie and removes every other, since the root's cookie is scoped to a
 prefix of every workspace's path and a browser sends it under `/w/` too; the
-root's requests keep every cookie. It overwrites `X-Forwarded-For` with the caller's address,
-`X-Forwarded-Host` with the caller's `Host` and `X-Forwarded-Proto` with the
-listener's protocol, so a caller cannot supply its own. Serve reads the
-protocol for its dashboard session cookie's `Secure` flag and expected origin,
-so the router, which terminates TLS, must send it. It sets
+root's requests keep every cookie. It overwrites `X-Forwarded-For` with the
+one caller address it resolved (its socket peer, or with `trust-proxy` the
+rightmost entry after `trusted-proxy-hops` proxies), so each child, which runs
+with `--trust-proxy` and one hop, reads exactly that address and never a chain
+a caller started. It overwrites `X-Forwarded-Host` with the caller's `Host` and
+`X-Forwarded-Proto` with the listener's protocol, so a caller cannot supply its
+own. Serve reads the protocol for its dashboard session cookie's `Secure` flag
+and expected origin, so the router, which terminates TLS, must send it. It sets
 `X-Forwarded-Prefix` to `/w/<name>` for a workspace and removes it for the
 root, so a worker's data plane follows the workspace it connected to. A host
 that is itself behind a proxy is told so in `host.yaml` and passes on what that
@@ -206,13 +229,29 @@ proxy reports, with a workspace's `/w/<name>` appended to the proxy's prefix. A
 workspace that is not running answers 503 with its state. An unknown name
 answers 404.
 
+The router needs nothing for MCP: a serve that turns on `/mcp` is reached at
+`<host>/mcp` for the root and `<host>/w/<name>/mcp` for a workspace, and
+authenticates the call itself ([mcp](./mcp.md)). OAuth sign-in for MCP clients is offered by
+the root workspace only; a workspace under `/w/<name>` keeps serve tokens.
+
 HTTP goes to the child over `node:http`, not `fetch`: Deno's `fetch` sends a
 streamed body chunked and drops its `Content-Length`, which the v3 datastore's
 chunk upload requires. `node:http` keeps `Content-Length` and `Host` and does
 not decode the reply. A WebSocket is opened with Deno's client, which sets
 `Host` from the URL, so a child reads the public host from `X-Forwarded-Host`.
-That client cannot see why a child refused a handshake, so a refused upgrade
-reaches the caller as 502.
+That client reports a refused handshake's status only in its error text, so
+the router answers the caller with the child's 4xx or 5xx status and a body of
+its own; the child's body and headers (a `Retry-After`) do not survive, which
+no WebSocket client could read anyway. The child is asked once, so a refused
+credential is never sent twice. A redirect, whose `Location` is lost, and a
+child that never answered both reach the caller as 502.
+
+Every request the host makes to a child, forwarded, relayed or a readiness poll,
+goes straight to the child's port and ignores the host's proxy variables
+(`src/serve/host/child_client.ts`): the port is the host's own loopback, which
+no proxy belongs between. The children inherit those variables, so their own
+outbound requests use a proxy as under plain serve, except the redeem request of
+a workspace given the host's listener (see [Sign-in](#sign-in)).
 
 The worker data plane is HTTP/2 only under TLS and HTTP/1.1 over plain TCP,
 with the same handlers. The hop from the router to a child is plain loopback
@@ -229,7 +268,8 @@ wait). Observed states are `stopped`, `starting`, `ready`, `backoff` and
 `failed`.
 
 - `starting` becomes `ready` when `GET /ready` on the child's port returns 200.
-  Serve listens before it is ready, so a listening port is not enough.
+  Serve listens before it is ready, so a listening port is not enough. The poll
+  ignores the host's proxy variables, as every request to a child does.
 - Exit 75 from a ready child means a restart is safe, as after a lost writer
   lease. The child is started again after a short backoff and the exit never
   counts as a crash. Serve also exits 75 for a temporary refusal at startup,
@@ -246,23 +286,68 @@ wait). Observed states are `stopped`, `starting`, `ready`, `backoff` and
   takes, and a workspace whose repo raises its drain timeout is given a longer
   one.
 - A child not ready within a deadline is stopped, and that counts as a crash.
-- A child's stderr goes to the host's log, tagged with its workspace. Its last
-  lines are kept as the reason it exited.
+- A child's log records go to the host's log at their own level, tagged with
+  its serve, as do its stderr lines, at info. Its last stderr lines are kept as
+  the reason it exited; a log record is never part of that reason.
 
-**Children.** Each child is `swamp serve --json` in its repo folder, configured
+**Children.** Each child is `swamp serve --json --json-log-lines` in its repo folder, configured
 by that repo's own `serve.yaml`. The host adds `--host 127.0.0.1`, `--port 0`,
 `--address` with the child's public address, `--trusted-hosts` with the host's
 public name, `--trust-proxy` and `--exit-on-stdin-close`. The child reports the
-port it got on its `--json` listening line. The root alone is also given
+port it got on its `--json` listening line. The hidden `--json-log-lines` adds
+its log records to that output, one `status: "log"` line each, which the host
+reads before and after the listening line (`src/serve/host/child_log_line.ts`).
+A record is written at the level the child's own repo sets and then passes the
+host's; one longer than 8192 characters is cut. Records a run logs under its own
+method or workflow stay out, as they do from plain serve's log. With OTel log
+export on, a child exports its records itself and the host does not export them
+again. A workspace's child also prints a `status: "repo"` line, saying how its
+repo is set up, once it is ready and after a reload that changes it; a gated
+host keeps it for the console
+([How the repo is set up](./host-console.md#how-the-repo-is-set-up)) and any
+other drops it. The root alone is also given
 the state folder and the host's address, as the hidden
 `--host-workspaces-dir` and `--host-address`, which make it the serve that
-takes the [lifecycle requests](#lifecycle). A workspace is also given the
+takes the [lifecycle requests](#lifecycle). A host started with
+`SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1` also gives its root the hidden
+`--host-console`, which makes its page the [host console](./host-console.md).
+A workspace is also given the
 root's address, as the hidden `--root-address`, which [Sign-in](#sign-in) uses;
-a host with no root gives none. The child inherits the host's environment, as
-plain serve inherits its operator's, so models and workers see
-what they would under plain serve. `SWAMP_REPO_DIR` and `SWAMP_DATASTORE` are dropped, since they would
+a host with no root gives none. When the host's listener is plain HTTP, the
+workspace is given that too, as the hidden `--root-listener`. The child inherits
+the host's environment, as plain serve inherits its operator's, so models and
+workers see what they would under plain serve. `SWAMP_REPO_DIR` and `SWAMP_DATASTORE` are dropped, since they would
 point every workspace at one repo or datastore, and `SWAMP_HOME` and
 `SWAMP_CONFIG_DIR` are pinned (`src/serve/host/child_env.ts`).
+A workspace adds to or overrides that environment with `.swamp/serve.env` in
+its own repo (`src/serve/host/workspace_env.ts`): blank lines, `#` comments
+and `NAME=value`, optionally after `export`, with quotes around a whole value
+stripped and nothing expanded. The host reads it at startup and at every
+rescan and lays it over the inherited environment when it spawns that
+workspace's serve, so workers get it through the workspace's own
+`dispatch-env-allow` as they get anything else. A relative path in it resolves
+against the workspace's repo, where the child runs, not where the host
+started. It cannot set a name the host drops, pins or blanks, nor a serve
+setting, which belongs in the workspace's `serve.yaml`. The host keeps the
+workspace stopped, naming the line or the cause in its status but never a
+value, while the file is malformed, larger than 64 KiB, a link, outside the
+repo by its real path, or readable by others (the check `swamp` applies to a
+vault key file). Once a workspace's serve is known, the host acts on a changed
+file only when two rescans in a row read it the same way, so an editor's save
+caught half-written neither stops it nor drops its values; a running workspace
+is then stopped when its file turns bad. On Windows a passed permission check is
+kept for up to a minute while the file's modification time and size hold, since
+each check runs `icacls`. A file created outside the user's profile inherits
+read access for every local user there and is refused until its inheritance is
+removed; the refusal names the `icacls` command. A change to a good file reaches the workspace's next start; a
+live serve is not restarted, so a suspend and resume applies it now. The root
+ignores the file and warns at startup: it is the operator's own serve and runs
+with the host's environment. The file is in the repo because it holds the
+team's own credentials, which go with the workspace and are deleted with it;
+swamp's managed `.gitignore` section ignores `.swamp/`, and a repo that turned
+that section off must ignore the file itself. The OAuth client
+secret is the operator's and must not reach a team, so a folder holding it
+keeps the workspace stopped.
 No serve setting is passed: an environment variable outranks each
 workspace's `serve.yaml`, so one would set grants, addresses and policy (the
 explicit-grant rules, the dispatch allow-list, run limits) for every workspace,
@@ -271,16 +356,22 @@ unseen by its team. Every name in `SERVE_ENV_MAP`
 it, except `SWAMP_CA_CERT`, the operator's outbound trust. The host warns at
 startup for each one it holds back. `SWAMP_SERVE_CERT_FILE` and `SWAMP_SERVE_KEY_FILE` are set empty, which
 outranks a `tls:` block in the repo's `serve.yaml`: the host terminates TLS and
-polls `/ready` over plain loopback HTTP.
+polls `/ready` over plain loopback HTTP. Planned: a workspace a gated
+`swamp serve` attached gets its owner's environment from a file in the state
+folder in place of the host's, through the same rules and under its
+`.swamp/serve.env` ([serve via a host](./serve-via-host.md#environment)).
 
 The host is one trust domain, as plain serve is: whoever starts it is trusted
 by every workspace, as plain serve's operator is trusted by its repo. Every
 workspace's models see the host's whole environment, cloud credentials
 included, by the same rules as under plain serve: code inside the serve reads
 all of it, a method's external tool gets it without `SWAMP_*`, and a worker
-gets what the workspace's own `dispatch-env-allow` lets through. Two workspaces
-cannot hold different credentials. Only serve settings are held back, because
-they would override a team's `serve.yaml` where the team cannot see it.
+gets what the workspace's own `dispatch-env-allow` lets through. Only serve
+settings are held back, because they would override a team's `serve.yaml`
+where the team cannot see it. A workspace's `.swamp/serve.env` lets two
+workspaces hold different credentials, but it separates configuration, not
+trust: every workspace's code runs as the host's user and can read another
+workspace's file.
 
 A serve with auth mode `none` relies on its loopback bind and its Host check to
 stay private. Behind the router that bind no longer hides it, so a host whose
@@ -294,14 +385,16 @@ caller. A child reports its auth mode as `authMode` on its `--json` listening
 line. A refused child is stopped as a requested stop, never restarted, and
 answers 503 with state `refused` until the host restarts or its folder is
 removed and added again. The root workspace is no exception, and its refusal
-names its `.swamp/serve.yaml` to set an auth mode in, or says to set `root:`.
+names its `.swamp/serve.yaml` to set an auth mode in, or, with the gate
+`SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1` off, says to set `root:`.
 
-A host with no `root:` on loopback runs its root workspace with serve's
-default auth, which is `none` today. Until an auth mode is set in that
+A host with no `root:` on loopback runs its root workspace `host-root` with
+serve's default auth, which is `none` today. Until an auth mode is set in that
 workspace's `serve.yaml`, anyone on the machine can create, resume and delete
 workspaces through the root, and a workspace it creates copies that mode, so
 anyone on the machine can run code as the host's user. Both of the host's
-lines about the root workspace say so, as `swamp serve host --help` does.
+lines about the root workspace say so, as `swamp serve host --help` does. The
+listed command keeps that default, as plain serve has it on loopback.
 
 `--exit-on-stdin-close` is a new hidden flag: serve starts its drain when stdin
 reaches end of file, as the dashboard child already does. The host keeps each
@@ -310,11 +403,8 @@ files and no orphan clean-up. Stopping the host stops its children through
 their drain paths first: SIGTERM, a kill after the grace, then their stdin
 closes.
 
-**The root workspace** is the repo `root:` names in `host.yaml`. An existing
-serve becomes a root by naming its repo there and keeping its settings in its
-`serve.yaml`. Its address does not change.
-
-With no `root:`, the root is an ordinary workspace named `host-root`
+**The root workspace**, with no `root:` set, is an ordinary workspace named
+`host-root`
 (`src/serve/host/root_workspace.ts`). On its first start the host runs
 `swamp workspace create host-root` as a child, with the same config and data
 dirs it pins every child to, so the repo goes where that command puts one, in
@@ -327,17 +417,26 @@ does not start when the entry's folder is gone or holds another repo, when
 `host-root` is registered with no record of its own, or when a folder is
 already where a new one would go, as `swamp workspace remove` leaves one. Each
 refusal names the folder and what to do: put it back, import it with
-`--name host-root`, move it aside, or set `root:`. A record whose entry was
-removed, with its folder gone or moved aside, gets a new root workspace, and
-the host names any earlier folder it leaves on disk. Its auth is plain serve's:
-the host writes none, and the root reads its own `serve.yaml` only, since the
-host's serve settings never reach a child. Its folder is the root's, so like an
-explicit root it is never listed, has no address under `/w/`, and no workspace
+`--name host-root`, move it aside, or, with the gate off, set `root:`. A record
+whose entry was removed, with its folder gone or moved aside, gets a new root
+workspace, and the host names any earlier folder it leaves on disk. Its auth is
+plain serve's: the host writes none, and the root reads its own `serve.yaml`
+only, since the host's serve settings never reach a child. Its folder is the root's, so like
+any root it is never listed, has no address under `/w/`, and no workspace
 request can suspend or delete it. Naming a `root:` later leaves it an ordinary
 workspace the host never deletes, since it has no wanted file. The host logs
 the root workspace's name and folder when it creates and when it starts it,
 and `--json` adds a `root_workspace` event and a `rootWorkspace` field on
 `listening`.
+
+Planned for removal: `host.yaml` still takes `root:`, naming a repo to be the
+root in place of `host-root`; that repo keeps its address, and refusals above
+that name `root:` apply until it goes. With
+`SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, `swamp serve host` and
+`swamp serve host daemon enable` already refuse a file that sets it, naming the `swamp workspace import` and resume commands and the
+repo's address at `/w/<name>`, and `host-root` is the only root.
+[Serve via a host](./serve-via-host.md#the-root) removes it: every user repo
+becomes a workspace at `/w/<name>`.
 
 **The registry is the list.** A workspace of the host is an entry in the
 workspace registry of the user the host runs as, `<config dir>/workspaces.json`
@@ -368,12 +467,15 @@ workspace on its own. It starts one only when the workspace's wanted file says
 `active`, which a resume writes. Reading a registry entry and creating a
 workspace both leave the workspace listed and stopped, and its address answers
 503 with its state. Registering a repo never starts one. The choice is kept in the wanted file, so a workspace someone
-resumed comes back after a host restart. The root is the one exception: naming
-it in `host.yaml` is the operator turning it on. The host logs one line for
+resumed comes back after a host restart. The root is the one exception: the
+host always starts it. The host logs one line for
 each workspace it lists and does not start, naming the wanted file to write.
 Under `--json` that line is a log record in the output stream. The `listening`
 and `workspaces` events carry a count and names, not each workspace's state;
-its status file and the 503 its address answers say whether it runs.
+its status file and the 503 its address answers say whether it runs. Status
+files are written at most 32 at a time, and the host raises its open-file soft
+limit at startup as plain serve does, warning when it cannot, so a registry of
+thousands of entries does not exhaust its descriptors.
 
 **Whose a workspace is** (step 21). Every workspace is one of two kinds, and
 `workspace.list` and `workspace.get` say which, in the optional field `owner`:
@@ -539,18 +641,25 @@ the field that is wrong:
 
 | Key                                  | Default                       | Meaning                                                                                  |
 | ------------------------------------ | ----------------------------- | ---------------------------------------------------------------------------------------- |
+| `version`                            | `1`                           | The format version; a later one is refused with a message to upgrade swamp. An older swamp refuses the key itself, so the file a first run creates leaves it out |
 | `address`                            | required                      | The public address; may carry a path when a proxy serves the host under one             |
 | `listen.host`                        | `127.0.0.1`                   | Off loopback needs TLS, as for serve                                                     |
 | `listen.port`                        | `443` with TLS, `8080` without |                                                                                          |
 | `listen.cert-file`, `listen.key-file` | none                          | Given together; relative to the config dir                                               |
-| `root`                               | the root workspace `host-root` | The root workspace's repo; relative to the config dir, never inside the state folder nor containing it; a folder without `.swamp.yaml` is refused at startup. Unset, the host makes and uses its root workspace (see The root workspace), held to the same rules |
+| `root`                               | the root workspace `host-root` | Planned for removal ([serve via a host](./serve-via-host.md#the-root)); refused with `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`. The root workspace's repo; relative to the config dir, never inside the state folder nor containing it; a folder without `.swamp.yaml` is refused at startup. Unset, the host makes and uses its root workspace (see The root workspace), held to the same rules |
 | `trust-proxy`                        | `false`                       | The host is behind a proxy, whose forwarding headers it passes on                        |
+| `trusted-proxy-hops`                 | `1`                           | With `trust-proxy`, how many proxies in front append to `X-Forwarded-For`; refused above 1 without it |
 | `allow-unauthenticated-behind-proxy` | `false`                       | Admits a child in auth mode `none` behind a proxy; only on a loopback listener with `trust-proxy` or a public `address` |
 | `oauth-client.id`, `oauth-client.secret-file` | none                 | Given together; every child is started with them. The file is relative to the config dir, never inside the state folder nor the root, and a missing, unreadable or empty one is refused at startup; a workspace whose folder holds it is not started, and its status says why |
 
 The `host.yaml` a first run creates sets `listen.host`, `listen.port` and
-`address` to the loopback defaults above and lists every other key as a
-comment.
+`address` to the loopback defaults above and lists every other key but
+`version` as a comment.
+
+A `HostConfig` can also be built from a value with the same keys
+(`HostConfig.fromValue`), held to every rule above. Its relative paths are taken
+from a base dir given with it, and are refused without one. Its errors name the
+source given with it in place of `host.yaml`.
 
 The host binds its listener before it starts any child, so a listener that
 cannot bind starts nothing. SIGTERM and SIGINT stop the watcher, drain every
@@ -559,19 +668,75 @@ reload (stdin is not a terminal) the host sends SIGHUP to every ready child,
 skipping any still starting, which may not handle it yet; at a terminal it is a
 hangup and drains like SIGTERM.
 
+#### Running it as a service
+
+`swamp serve host daemon enable|disable|status` installs the host as
+`swamp-serve-host` (systemd), `club.swamp.serve-host` (launchd) or the
+per-user `swamp-serve-host-<SID>` task with its Run key entry (Windows, see
+**Daemon units** in [serve](../primitives/serve.md)), beside any
+`swamp-serve`. Both services share the schedulers in
+`src/infrastructure/daemon/*_service_scheduler.ts`; each has its own unit and
+rendering. Enable refuses what a start would, through the checks a start runs
+(`checkHostConfig`, `planRootWorkspace`, `requireRootPlacement`), before it
+touches an installed service, and creates a missing `host.yaml` as a first run
+does. It never creates the root workspace. It refuses a root in auth mode
+`none` that the host would refuse, and warns about one it would serve. After it
+stops its own service it tries the host state lock, so a host run by hand is
+reported rather than leaving a service that exits on every start. A folder that
+cannot be locked at all is refused before the service is touched, and a failure
+after that says the earlier service is gone.
+
+- **Stopping.** Under systemd the unit has `KillMode=mixed` and a 180 s stop
+  timeout: the children's 120 s grace and 60 s for the host. launchd grants at
+  most 60 s whatever `ExitTimeOut` says (macOS 26), so there the plist says 60,
+  enable says a longer drain is cut short, and a child the host left draining
+  ends by its closed stdin. Enable waits for a draining job to go as serve's does
+  (`stopLoadedJob`). The host's disable waits too, and stops a job whose plist is
+  gone; serve's disable does neither.
+- **Environment.** The service gets `SWAMP_HOME` and `SWAMP_CONFIG_DIR`, as
+  serve's does, and `SWAMP_API_KEY_FILE` from `--club-api-key-file`, since the
+  host takes no flags and its children inherit its environment. A `--user`
+  service also gets the enabling shell's `PATH`, absolute entries only. A
+  system-wide one runs as root and keeps the manager's default `PATH`: its
+  children find tools elsewhere only through a systemd drop-in, and launchd has
+  no equivalent.
+- **Whose workspaces.** The registry, config dir and data dir are per user. A
+  system-wide host serves root's and says so. It would run as root whatever
+  another user can change, so enable refuses it unless root alone can change the
+  swamp binary, data dir, config dir, state dir, root repo and every registered
+  workspace: each file in them, each folder above them, and each link's target
+  (`RootOnlyPaths`). `workspaces.dir` and the folders above it are checked too.
+  A link to a standard device (`/dev/null`) is accepted; one into the rest of
+  `/dev`, or `/proc` or `/sys`, is refused, as Deno lets no binary without
+  `--allow-all` look there. Not checked: ACLs, what is inside the target of a
+  link out of the folder, folders a repo's config names (`modelsDir` and the
+  like, `.swamp-sources.yaml`), and the key, secret and TLS files. The check is
+  enable's: a workspace root imports later is listed and can be resumed without
+  it.
+- **Reporting.** Disable and enable fail when systemd cannot be reached (no user
+  bus, as under cron or `sudo -u`); status does too for an installed unit, and
+  says not configured for one that is not. Disable and enable also fail when
+  systemd refuses to stop or disable the unit, or when the unit or plist cannot
+  be removed; the definition stays until the service has stopped. A launchd job
+  with no pid is loaded, not running. A
+  service still held after its definition is gone has `leftover: true` in
+  status. Plain serve's daemon shares all of this.
+
 With `--json`, stdout is one JSON object per line: `listening`, `workspaces`
-and `stopped` by `status`, and every log record, the children's stderr
-included, as `status: "log"` with its level, category and message
-(`JSON_LOG_LINE_COMMANDS` in `src/cli/stdout_contract.ts`). Other commands drop
-records below fatal in JSON mode. A 503 names only the state, since it goes to
+and `stopped` by `status`, and every log record, the children's records
+and stderr included, as `status: "log"` with its level, category and message
+(`isJsonLogLineCommand` in `src/cli/stdout_contract.ts`). Other commands, plain
+serve among them, drop records below fatal in JSON mode. A 503 names only the state, since it goes to
 anyone who can reach the address; the reason, such as an admission refusal or
 a child's exit, is in that log.
 
 ## Compatibility
 
-The command is hidden, so removing the host folder layout (step 26) keeps no
-compatibility for it: a host folder is no longer read. The command's addresses
-and its clients stay compatible:
+Serve workspaces are a preview feature and may change in any release.
+
+The command was hidden when the host folder layout was removed (step 26), which
+kept no compatibility for it: a host folder is no longer read. The command's
+addresses and its clients stayed compatible:
 
 - The same addresses, and the same `host.yaml` keys.
 - The registry file gains no field and no schema version, so an older swamp
@@ -581,6 +746,10 @@ and its clients stay compatible:
 - An older `swamp serve workspace` client works against a newer root, and a
   newer client against an older root. A field added to a reply is optional, and
   a new refusal reaches an older client with the root's own message.
+
+Restart the host after an update. A host from before `--root-listener` starts
+its workspaces without it, so one that it restarts from the newer swamp offers
+no sign-in exchange when the host's address is `http`.
 
 Every repo the host's user has registered is listed on the host, stopped. None
 starts until a root admin resumes it. Its workspaces also appear in
@@ -620,8 +789,10 @@ configured admin exists. `oauth` mode needs at least one admin, so a new
 workspace's first start always looks names up. It does so unattended only with
 a collective key in the host's environment (`SWAMP_API_KEY` or
 `SWAMP_API_KEY_FILE`, which reach every child); otherwise a person completes one
-device grant. The names it resolves are kept in the workspace's vault
-(`oauth-resolved-admins`), so later starts look up only names added since.
+device grant. [One approval for OAuth](#one-approval-for-oauth) plans the
+operator's login in place of both grants. The names it resolves are kept in
+the workspace's vault (`oauth-resolved-admins`), so later starts look up only
+names added since.
 
 `create` spares the creator that grant: it seeds the new workspace's
 `oauth-resolved-admins` from names the root already holds. The creator's
@@ -640,6 +811,184 @@ Names follow `parseWorkspaceName`. A name is the workspace's address, and its
 tokens, owner claim and checkouts' copies are keyed by that address, so a
 workspace is never renamed.
 
+### One approval for OAuth
+
+**Status:** Needs approval, below, is built: a host in `oauth` mode takes one
+device grant per workspace without a collective key, and an admin approves it in
+the host console. The rest is not. Looking names up with the operator's login
+and the host's own check (items 28 and 30 of the
+[execution plan](#execution-plan)) were cancelled, and registering the client
+with that login (item 29) is planned. The text on them below says what they
+would have done.
+
+**The credential.** Serve, and so `host-root` and every workspace, picks one
+credential for two jobs, registering its OAuth client and looking up names:
+
+1. A collective API key, when one reaches the process: `SWAMP_API_KEY`,
+   `SWAMP_API_KEY_FILE`, `--club-api-key-file`, or a workspace's own
+   `.swamp/serve.env`. `host-root` ignores a `.swamp/serve.env` and runs with
+   the host's environment, so its key comes only from there. A workspace's
+   file that sets either variable replaces both inherited ones, so a team's
+   key overrides the host's instead of meeting it as two key sources, which
+   serve refuses as mutually exclusive. A file that sets `SWAMP_CLUB_URL` and
+   no key drops both inherited ones too, so an inherited key always runs
+   beside the host's `SWAMP_CLUB_URL`, where it was verified.
+2. Otherwise the swamp-club login stored in the config dir serve runs with
+   (`auth.json` under `SWAMP_CONFIG_DIR`, which the host pins for every child).
+3. Otherwise none. At startup that is a device grant, as today. While serve
+   runs nothing can complete a grant, so a reload or a grant file that names a
+   new username holds it back until a restart, as it does today without a key.
+
+Each credential goes only to the server it belongs to, and serve skips one
+that belongs elsewhere. A login belongs to the server `auth.json` records. A
+key belongs to `SWAMP_CLUB_URL`, else the default server: that is where the
+account gate verified it (`src/cli/auth_gate.ts`), and serve does not start
+with a key that server refused, so another provider could only ever have
+refused it, and skipping it there breaks nothing that works today. A
+workspace cannot move the host's key to its own provider by naming that
+provider in its `SWAMP_CLUB_URL`, since doing so drops the key (item 1).
+Servers compare as `canonicalServerUrl` spells them
+(`src/libswamp/auth/oauth_client_register.ts`), so an `oauth-provider` still
+naming the old `https://swamp.club` matches a login or key for the current
+default. This is what lets one workspace name another `oauth-provider`: the
+host's key and the operator's login never reach that provider, and the
+workspace's own key or a device grant does the job there.
+
+The rule covers every lookup: `admins` and `allowed-users` at startup,
+`allowed-users` on reload, and grant-file usernames after startup, which today
+resolve only with a collective key once serve is running
+([access control](../enablers/access-control.md)). It covers nothing else; the
+club check-in (`src/serve/club_heartbeat_service.ts`) keeps its own access
+token.
+
+Using the operator's login is a decision, not a consequence of serve already
+requiring it to start. swamp-club accepts a login key at
+`/api/auth/oauth2/register`, where it makes a client owned by that person, as
+today's device grant does, and at `/api/auth/resolve-user`, so swamp-club
+needs no change. `swamp auth oauth-client register` refuses a login on purpose:
+it exists to put a client in a collective. Serve has always made personal
+clients, so registering with a login makes the same client without the grant.
+
+**A client per workspace.** The host registers no OAuth client of its own and
+keeps no client secret beyond a `host.yaml` `oauth-client`. Each workspace
+registers its own once, with the credential above, into its own
+`_token-secrets` vault, as plain serve does, and finds it there on later
+starts. A shared client would save no approval once none is needed, and would
+cost three things: a secret the host holds and passes to every child, every
+workspace losing its links at once when that secret is rotated or the client
+disabled, and a client to adopt from the root, which is now `host-root`, never
+a user repo. `host.yaml` `oauth-client` stays as the way to give every
+workspace one client, with the limits below. An attached repo keeps the client
+its vault already holds
+([serve via a host](./serve-via-host.md#first-time-oauth-approval)).
+
+A client exists only at the provider that registered it, and the host passes
+its client as flags, which outrank a workspace's `serve.yaml`. So
+`oauth-client` gains an optional `provider`. When it is set, the host reads
+each workspace's `auth.oauth-provider` at each start and passes the client
+only to a workspace on that server, compared as above; a workspace on another
+provider registers its own there. Unset, every child gets the client as today,
+since the host cannot tell where an existing client was registered.
+
+**When the login lapses.** Serve reads the login when it makes a call, not once
+at startup, so a `swamp auth login` while the host runs reaches every
+workspace's next call. A login key lapses after 90 days without use, and each
+call extends it. With the login missing, expired or refused, a stored client and
+the cached names keep working. A new client, or a new name at startup, falls to
+a grant, and a new name on reload or in a grant file is held back until a
+restart; each says so, naming `swamp auth login` and a collective key. Every
+workspace now calls swamp-club as one person, so a rate-limited registration or
+lookup is retried with backoff and the workspace shows as waiting, never as a
+crash. Serve logs which credential it used: the key's source, or the login and
+its username. A serve that asked for a grant before and now registers without
+one says so.
+
+**Before the host starts.** `swamp serve host` in a terminal checks that it has
+a collective key or a stored login belonging to the root's provider, and with
+neither says so and names `swamp auth login`. It runs no grant itself: each
+workspace can name its own provider, and a grant run for one would serve none of the
+others. `swamp serve host daemon enable` warns with neither, beside its
+auth-mode `none` check, since a service cannot complete a grant, and installs.
+It does not refuse: a host whose workspaces already hold their clients and
+resolved names, from grants approved before, runs with no credential, and
+telling which workspace would need one means reading every workspace's vault,
+as root for a system-wide service, for an answer the next create or new name
+changes. A workspace that does end up needing a grant shows that it needs
+approval (below). The service
+gets the enabling user's `SWAMP_CONFIG_DIR` and `SWAMP_API_KEY_FILE` from
+`--club-api-key-file` ([Running it as a service](#running-it-as-a-service)), so
+its credential is that key or the login in that config dir. A system-wide
+service requires that dir to be administrators' alone, so the login it reads is
+root's on Unix, enabled with `sudo`, and the enabling administrator's on
+Windows, run as LocalSystem. Its warning names `--club-api-key-file` and a
+`swamp auth login` run as that account. A key in one workspace's
+`.swamp/serve.env` serves that workspace only, and never `host-root`, whose
+key is `--club-api-key-file`'s. A gated `swamp serve` runs its
+own check before it attaches
+([First-time OAuth approval](./serve-via-host.md#first-time-oauth-approval)),
+and with a stored login reaches its foreground grant only on the fallback.
+
+**Needs approval** (built). A workspace that still needs a grant is waiting on a
+person, not crashed. Its serve waits for as long as the provider says the code
+lives, at most an hour (`runDeviceGrant` in `src/serve/device_grant.ts`), and
+reports the grant to the host as a line on its stdout, in place of a log record
+(`src/serve/grant_line.ts`), then another when the wait ends. A code no one
+approved exits 75, so the host backs off and starts the serve again, which asks
+for a new code. That is never counted as a crash, and it goes on for as long as
+the workspace is wanted active.
+
+A grant waits for longer than the supervisor's ready deadline
+(`DEFAULT_READY_TIMEOUT_MS`, 120 s, in `src/serve/host/supervisor.ts`). So while
+one is pending the deadline is the code's expiry and a short grace, which lets
+the serve say itself that the code ran out, and a new ready deadline starts once
+the grant ends. The supervisor cuts a child's expiry to the same hour, ignores a
+grant from a child that is not starting or is being stopped, and never lets one
+put off a kill. The serve stays `starting` throughout: the grant is a field
+beside the state, not a state of its own.
+
+Whoever approves the code owns what it makes: the client is registered on their
+account and names are looked up with their token. So the URL and code go only
+where the operator or an admin reads them:
+
+- a user-only `<name>.approval.yaml` beside the status file, written before the
+  status with the same `updatedAt` and removed when the grant ends;
+- the host's own log, and an attached owner's terminal, which follows the
+  status file and reads the approval file beside it;
+- `workspace.get` from a console root, for a caller with both `admin` and `read`
+  on `workspace:<name>` ([host console](./host-console.md#needs-approval)).
+
+The workspace's own log says only that it waits, since `read` on
+`workspace-log:<name>` is a wider permission. No audit event or error has the
+code. A reader takes the approval file only for a status of `starting` with the
+same `updatedAt`, and never after the code expires, so one left by a host that
+died shows nothing.
+
+The status file is not changed. Its schema is strict
+(`src/infrastructure/persistence/hosted_workspace_status_file.ts`), so a new
+state or field would make every older swamp reading a newer host's file call
+it unreadable. While a grant waits, the status file says `starting`, which is
+true, and an older reader shows a workspace still starting.
+
+Anyone else sees that the workspace needs approval, with no code. A root in auth
+mode `none` treats every caller as an admin, so there anyone who reaches it sees
+the code, as they reach everything else on that host.
+
+An app or a delegation is never given the code, whatever its ceiling allows.
+A page is offered as a link only on the root's own provider. That proves the
+site and not who asked: workspace code can print a line of its own with a code
+of its own, and comparing the two codes does not show it. It gains little, since
+that code already gets the approver's token once a real approval is given.
+
+**Trust.** A workspace a team member created registers its client on the
+operator's account and looks names up as the operator, and its admins can add
+names and reload. Code in any workspace can read the login already, through the
+pinned config dir. Both follow from the host being one trust domain, and
+[Limits](#limits) says so.
+
+**Seeding stays as it is.** With the login, a registered or resumed workspace
+looks its names up with no approval, so the host seeds no `oauth-resolved-admins`
+beyond what `create` copies today.
+
 ## Lifecycle
 
 The root workspace takes the lifecycle requests. Its grants decide who may make
@@ -651,11 +1000,13 @@ delete refuses it and only the root's admins may suspend or resume it.
 | Request             | Does                                                                                           | Needs on the root                |
 | ------------------- | ---------------------------------------------------------------------------------------------- | -------------------------------- |
 | `workspace.create`  | Makes the folder in the workspace location, sets up the repo, writes its `serve.yaml` with the caller as its first admin | `write` on `workspace:<name>`    |
-| `workspace.list`    | Names, addresses and states                                                                    | any authenticated principal      |
-| `workspace.get`     | One workspace: state, restarts, and why it is not ready, described by state                    | `read` on `workspace:<name>`     |
+| `workspace.list`    | Names, addresses and states. A console root also sends, on each, `allowed`: whether this caller may suspend, resume or delete it ([host console](./host-console.md#actions)), and its `authMode` ([host's facts](./host-console.md#the-hosts-facts)) | any authenticated principal      |
+| `workspace.get`     | One workspace: state, restarts, and why it is not ready, described by state. A console root also sends `start`, `heldBy` and `changedAt` ([host console](./host-console.md#the-workspace-table)), and `creator` for one a request created, with `creatorName` beside it ([inspector](./host-console.md#the-inspector)), and what the host knows of the serve, with its folder for a root admin ([host's facts](./host-console.md#the-hosts-facts)) | `read` on `workspace:<name>`     |
 | `workspace.suspend` | Stops its serve and keeps everything; `resume` starts it again                                 | `admin` on `workspace:<name>`    |
 | `workspace.delete`  | Stops its serve and removes its folder and its registry entry; refuses the operator's own      | `admin` on `workspace:<name>`    |
 | `workspace.sign-in` | A single-use code the named workspace redeems for a token of its own (see [Sign-in](#sign-in)) | any person signed in to the root |
+| `workspace.log`     | The last lines of a workspace's log, with an optional follow. Only a console root answers ([host console](./host-console.md#reading-a-workspaces-log)) | `read` on `workspace-log:<name>` |
+| `host.get`          | The host record: address, version, how it was started, state, whether it is live and its uptime. Only a console root answers ([host console](./host-console.md#server-side-additions)) | any authenticated principal      |
 
 `workspace` is a resource kind in grants, with a pattern that is a workspace
 name, a prefix of one ending in `*`, or `*`. With no grant naming it, only the
@@ -669,8 +1020,7 @@ A caller acting through an integration or a delegation is held to its ceiling,
 which can name a workspace for `read` only: it may get a workspace its ceiling
 and grants reach, and its `list` names only those, but it never creates,
 suspends, resumes or deletes one, as a ceiling never carries `write` or `admin`.
-swamp-club refuses a workspace entry in a consented ceiling until
-swamp-club#4879 lands, so until then no delegation carries one.
+A consented ceiling can carry a workspace entry, which allows only `read`.
 `swamp access can-i` answers for the kind as the requests do, except that it
 lists grants and so shows nothing for a root admin's fallback. A token-mode
 root creates as an `oauth` one does, and its creator reaches the new workspace
@@ -691,7 +1041,10 @@ per workspace in the state folder, under its name:
   and, for one a create wrote, the new repo's `repoId`. A workspace without
   one is listed and not started, and its status file says
   `wanted: suspended`. Only `wanted` is required, so an operator can suspend or
-  resume a workspace by editing that one line while the host runs.
+  resume a workspace by editing that one line while the host runs. Planned:
+  an optional `start: attached`, written by a gated `swamp serve`, makes the
+  workspace run only while its owner lock is held
+  ([serve via a host](./serve-via-host.md#which-workspaces-need-an-owner)).
 - **Status**, `<name>.status.yaml`, written by the host: `state`
   (the observed state), `wanted`, `restarts` (spawns after an exit the host did
   not ask for, over the host's lifetime), `reason` and `updatedAt`. The reason
@@ -791,7 +1144,9 @@ stdin, initialises the repo, writes `serve.yaml` and seeds the name cache. The
 root's process never loads another workspace's extensions, and never registers
 another workspace's `_token-secrets` vault, which is process-wide.
 
-What the services return reaches remote callers, so it names no host path.
+What the services return reaches remote callers, so it names no host path, but
+for the folder a console root's `get` sends the root's admins
+([the host's facts](./host-console.md#the-hosts-facts)).
 `get` and `list` describe the host's reason by state (backing off, failed, a
 removal being retried, another problem) and never repeat it: it can hold host
 paths and the serve's own stderr. The reason itself stays in the status file. A
@@ -806,9 +1161,8 @@ are gone, an operator on the host suspends it, edits the admins in its
 
 CLI: `swamp serve workspace create|list|get|suspend|resume|rm`, each with log
 and json output, each a request to the root at the host's address
-(`src/cli/serve_workspace_request.ts`). The group is hidden while
-`swamp serve host` is. `create` makes a workspace without starting it, and
-`resume` starts it. `rm` sends `workspace.delete` and asks first in log mode
+(`src/cli/serve_workspace_request.ts`). `create` makes a workspace without
+starting it, and `resume` starts it. `rm` sends `workspace.delete` and asks first in log mode
 unless given `--yes`. The client checks a name with `parseWorkspaceName` before
 sending it, since serve refuses a malformed name as `invalid_request`, which the
 client reads as a serve that predates workspace requests. The root's own
@@ -843,7 +1197,8 @@ The CLI does this by itself. Given a server address `<address>/w/<name>` and no
 token for it from any source, it exchanges when the workspace's `/auth/info`
 offers the exchange and `servers.json` holds a token for `<address>`. The host's
 address is the one the user gave with `/w/<name>` removed, never one a serve
-answers. A serve that was given no root address offers no exchange.
+answers. A serve that was given no root address, or has no route to it that it
+can trust, offers no exchange.
 
 **What the CLI signs in with, and keeps** (`src/cli/workspace_sign_in.ts`).
 
@@ -860,10 +1215,10 @@ answers. A serve that was given no root address offers no exchange.
   exchanges again before it sends the token; if that fails, the still-valid
   token is used. An expired token that cannot be replaced is not sent. A token
   a workspace refuses before its expiry (deleted, or the workspace rebuilt)
-  gets the usual refusal, not a retry; behind a host that refusal reads as 502,
-  since the router cannot see why a child refused a WebSocket, so a 502 or a
-  401 from a workspace the CLI sent an exchanged token to names signing in to
-  the host again, which replaces the token.
+  gets the usual refusal, not a retry: a 401, which for an exchanged token
+  names signing in to the host again, which replaces the token. An older host's
+  router turned that refusal into 502, so a 502 from a workspace the CLI sent an
+  exchanged token to names the same sign-in.
 - A token stored by `swamp auth server-login` to a workspace's address carries
   no `expiresAt` and is used as it is.
 - An exchanged token records a SHA-256 digest of the host sign-in it came from
@@ -887,8 +1242,9 @@ answers. A serve that was given no root address offers no exchange.
   refusing the stored sign-in, the root refusing the code, or the workspace's
   admission lists refusing the principal, which signing in to the host again
   does not cure. Before asking for a code over the WebSocket, whose refusal
-  the host's router hides, the CLI asks the root's HTTP route, which checks the
-  token first and whose status the router passes on. Serve's own 401 there
+  carries only a status, the CLI asks the root's HTTP route, which checks the
+  token first and whose body carries serve's error code and wait. Serve's own
+  401 there
   (its `unauthorized` code, not a proxy's bare 401) is a refused
   host token and costs the root's lockout (five failures a minute per token
   name) one failure per attempt; an accepted token clears the count. A 429
@@ -920,11 +1276,26 @@ never forwarded to a leader. A code is gone after its first redeem, refused or
 not, or after a minute; a restart of the root drops the codes outstanding. Each
 person holds at most 20 unused codes.
 
-**How a workspace reaches the root.** Through the host's router at the root's
-public address, the `--root-address` the host gave it. The workspace sends the
-code and its own name, never a token. Its own name is what its `--address` adds
-to the root's (`<root address>/w/<name>`). The host's loopback listener was the
-other way, but fails under TLS, whose certificate names the public host.
+**How a workspace reaches the root.** The workspace mints a token for whichever
+principal the reply names, so it redeems only over a route whose reply must be
+the root's (`rootRoute`, `src/serve/host/root_route.ts`):
+
+- A host whose listener is plain HTTP, which is always on loopback, gives its
+  workspaces that listener as `--root-listener`. The request goes straight to it
+  and ignores the proxy variables, whatever the root's address is: `http`, or
+  `https` with TLS ended in front of the host. It names the address's host and
+  leaves out the address's path, as whatever fronts the host would.
+- Otherwise the request goes to the root's public address, the `--root-address`
+  the host gave it, when that is `https`. The certificate vouches for the reply.
+  It may pass through a proxy. A TLS listener cannot be reached the first way:
+  its certificate names the public host.
+- With neither (a TLS listener and an `http` address) there is no route. The
+  workspace offers no exchange, and the host warns as it starts.
+
+The route is chosen once (`src/serve/root_transport.ts`); a request that fails
+is never tried over another. The workspace sends the code and its own name,
+never a token. Its own name is what its `--address` adds to the root's
+(`<root address>/w/<name>`).
 
 **What redeem answers.** The principal, the username, the login email, the
 collectives and groups, and the root token's expiry. Every refusal answers 404
@@ -960,10 +1331,44 @@ already knows a workspace segment: a workspace's pages are
 (`packages/dashboard/src/client/workspace_path.ts`). Three things stand between
 that and a hosted workspace:
 
-- The page takes a workspace segment to mean the local dashboard. It asks for
-  the local token and its switcher reads the local hub's list. Under a host it
-  signs in to the workspace's serve, and its switcher lists what
-  `workspace.list` returns.
+- A workspace segment does not by itself mean the local dashboard. The page
+  reads `/w/<name>/auth/info` and follows the answer
+  (`packages/dashboard/src/client/connection.ts`). The local dashboard
+  answers `local: true` and its hub answers 401 to a page without the local
+  token; a serve never sends `local`, and the page's token handling depends on
+  that. The page sends any local token it holds on that first request, since
+  the hub demands it there, so the router drops the `x-swamp-local-token`
+  header from everything it forwards and a token left by an earlier hub on the
+  same origin never reaches a serve. Under a host the page drops the token,
+  shows the sign-in for the workspace's own auth mode, and sends it to
+  `/w/<name>/auth/…`. A browser signed in to the root signs in to each
+  workspace directly; using the [sign-in exchange](#sign-in) from the browser
+  is not built. A 404 from anything (the host, the hub, a plain serve) and the
+  host's JSON 503 take the place of the sign-in with a page saying the
+  workspace does not exist or naming its state, and a 503 is retried until the
+  workspace answers. The workspace switcher is described below.
+- The root serves the pages: `/dashboard/w/<name>/…` reaches the root
+  unchanged and the bundle's assets load from `/dashboard/`, so a hosted
+  workspace's pages need the root's own `dashboard` setting on. The page's
+  `/apps/w/<name>/…` area passes the same check. A hosted workspace's serve
+  answers its own `/dashboard…` and `/apps…` with a 302 to the root's
+  `/dashboard/w/<name>/…` and `/apps/w/<name>/…`, whatever its own `dashboard`
+  setting: its bundle would load its assets from the root's `/dashboard/` and
+  find no workspace segment. The Location is a path, the address's own path
+  first, so the browser stays on the origin it used
+  (`src/serve/hosted_dashboard_route.ts`). A path that already has the `/w/`
+  segment reached the workspace's own port, not the router, so it is answered
+  with a 404 naming the root's page instead of a redirect that would loop, and
+  a hosted workspace with `dashboard` on logs that page's address, not its own
+  port's. A root that hosts workspaces with
+  its `dashboard` setting off answers those pages with a 404 naming the
+  setting. It logs a warning naming its `serve.yaml` the first time it refuses
+  one, and again after a reload changes the setting, never at startup: most
+  roots are never browsed. Its app frames load
+  `/w/<name>/app-files/…` from the workspace's own serve, which answers them
+  without its own `dashboard` setting and names that prefixed path in the
+  frame's policy from the router's `X-Forwarded-Prefix`. The frames'
+  `/app-platform/` imports reach the root (see [Apps](apps.md#serving)).
 - With one cookie name at `Path=/`, the root's and every workspace's sessions
   would overwrite each other. A workspace a host runs names its cookie for its
   address path and scopes it to that path
@@ -983,7 +1388,46 @@ that and a hosted workspace:
 - Every workspace shares one browser origin. The pages are all swamp's own
   dashboard, so one workspace's page is not another tenant's code, but a
   script-injection bug in the dashboard would reach every workspace a browser
-  is signed in to.
+  is signed in to. The tabs' sign-in and sign-out notices go over a channel
+  named for the page's workspace segment, so signing out of one workspace
+  leaves the root's and the others' tabs signed in.
+
+**The switcher.** On the local dashboard the switcher reads the hub's list at
+`/api/local/workspaces`, unchanged. Under a host, on a workspace page or on a
+root whose `/auth/info` says `hostRoot: true` (a serve that answers workspace
+requests), it lists the root, which opens `/dashboard/`, and every workspace
+`workspace.list` on the root returns, by name. A workspace that is not ready
+is marked stopped, starting (backoff included), failed, or not running when
+the host has written no state, and choosing it opens its page, which names the
+same state. The page's own workspace is always listed, read
+or not (`packages/dashboard/src/client/host_workspace_list.ts`,
+`components/HostWorkspaceSwitcher.tsx`). A plain serve, not a
+host's root or workspace, shows the switcher disabled with its one workspace,
+named by its registered workspace name or else `default`, and a note to run
+`swamp serve host` to serve several.
+With `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, the root page is the host console
+instead, and the switcher's root entry, named "All workspaces" once the root's
+`/auth/info` says `console: true`, opens it ([Host console](./host-console.md)).
+On the console the switcher shows the console's own list and reads none itself.
+
+- **Reaching the root.** A workspace page's connection goes to the workspace,
+  and `workspace.list` is a host folder request, never answered on the HTTP
+  route that takes a cookie. So the page opens a second WebSocket to the root's
+  own address, which carries the root's `Path=/` cookie and never the
+  workspace's, and sends only `workspace.list` over it
+  (`client/root_workspace_reader.ts`). The root page asks over its own
+  connection.
+- **Not signed in to the root.** Before opening that socket the page reads the
+  root's `/auth/info` and, unless the root is in mode `none`, asks
+  `GET /auth/dashboard/session` there once. On a 401 it lists the page's own
+  workspace and the root with a link to sign in to the host, and opens no
+  socket, so the root is sent nothing it would refuse. A refused upgrade hides
+  its status from the page, so a socket that closes before opening asks the
+  session once more instead of reopening.
+- **How often.** The socket is held only while the tab is visible, and the
+  list is read every 30 seconds, at once on coming back into view, and when a
+  root tab broadcasts a sign-in on the root's channel. A sign-out broadcast
+  there closes the socket.
 
 ## What a client sees
 
@@ -1127,11 +1571,14 @@ After 7 an operator who sets each workspace up has a multi-workspace host.
     workspace a host runs names its cookie for its address path and scopes it
     to that path, and the router forwards to a workspace only its own cookie.
     Every other serve is unchanged (`src/serve/dashboard_session_cookie.ts`).
-17. **Sign-in under a workspace segment.** The page tells a host from the local
-    dashboard by `/auth/info`, and under a host it signs in to the workspace's
-    serve instead of asking for the local token. After 16.
-18. **The switcher lists the host's workspaces.** Under a host it reads
-    `workspace.list` from the root. After 11 and 17.
+17. **Sign-in under a workspace segment** (swamp-club#4913, built). The page
+    tells a host from the local dashboard by `/auth/info`, and under a host it
+    signs in to the workspace's serve instead of asking for the local token.
+    After 16.
+18. **The switcher lists the host's workspaces** (swamp-club#4914, built).
+    Under a host it reads `workspace.list` from the root over a second socket
+    once the root's session check passes, every 30 seconds while the tab is
+    visible. After 11 and 17.
 
 ### Default off and the registry
 
@@ -1213,11 +1660,64 @@ After 7 an operator who sets each workspace up has a multi-workspace host.
     refused with what to do, and an explicit `root:` never creates one.
     After 26 and 25.
 
+### OAuth without approvals
+
+Designed in [One approval for OAuth](#one-approval-for-oauth) (swamp-club#5618).
+
+28. **Names are looked up with the operator's login** (swamp-club#5903,
+    cancelled). One
+    selection for swamp-club calls, a collective key, else the stored login,
+    else none, each only for the server it belongs to, moves out of
+    `src/cli/serve_check_config_token.ts` into `src/domain/auth/`, beside
+    `auth_credentials.ts`, as a pure rule with no I/O, so serve and
+    `check-config` share it without `src/serve/` importing from `src/cli/`.
+    Servers compare through `canonicalServerUrl`, which moves there too.
+    `check-config` keeps refusing where serve skips. A workspace's
+    `.swamp/serve.env` that sets `SWAMP_API_KEY` or `SWAMP_API_KEY_FILE`
+    replaces both inherited names, and one that sets `SWAMP_CLUB_URL` and no
+    key drops both. Startup, the
+    `allowed-users` reload and the grant-file resolver take it, reading the
+    login at each call, and serve logs which credential it used. Done when a
+    serve with a stored login and no key resolves new names at startup, on
+    reload and in grant files with no device grant; neither the host's key nor
+    the login is sent to a workspace whose `oauth-provider` is another server;
+    an `oauth-provider` of `https://swamp.club` matches a login for the
+    default server; a workspace key in either variable overrides a host
+    key in the other; and a workspace setting only `SWAMP_CLUB_URL` to its own
+    provider gets no host key.
+29. **The client is registered with the operator's login** (swamp-club#5904).
+    Registration takes the same credential, falls to a device grant only when
+    there is none, and retries a rate limit with backoff. A login is not held
+    to `registerClientWithApiKey`'s `oauth:manage` check: swamp-club's whoami
+    lists scopes only for a collective token, so a person's key would always
+    fail it. `host.yaml` `oauth-client` gains an optional `provider`, and the
+    host passes the client only to workspaces on that server. Done when a serve
+    and a host's workspace with a stored login, no key and no stored client
+    register with no grant and reuse that client on the next start, and, with
+    `provider` set, a workspace on another provider registers its own there
+    while one with `provider` unset still gets the host's client. After 28.
+30. **The host checks its credential before starting** (swamp-club#5905,
+    cancelled).
+    `swamp serve host` and `swamp serve host daemon enable` warn about an
+    `oauth` host with neither a key nor a login for the root's provider,
+    per-user and system-wide, and start or install it anyway, as
+    [One approval for OAuth](#one-approval-for-oauth) says under Before the
+    host starts. Done when both warn with neither and stay quiet with either,
+    and enable never refuses for this. After 28 and 29.
+31. **A workspace waiting on a grant needs approval** (swamp-club#6353, in place
+    of #5906). Built as Needs approval in
+    [One approval for OAuth](#one-approval-for-oauth) says. The observed state
+    stays `starting`, with the grant beside it, so nothing that reads a state
+    changed. `swamp serve host status` and the switcher do not show the code.
+32. **The manual** (swamp-club#5907). The serve OAuth and host pages describe
+    a first-time approval in the console. After 29 and 31.
+
 Issues 16 and 17 need only the first two groups, so the dashboard can proceed
 beside the lifecycle. Issues 19 to 23, 26 and 27 run in order, after issue 10,
 issue 24 needs only issue 8, and issue 25 needs issue 22.
-Promoting a local workspace builds on issues 13 and 15 and is designed
-separately.
+Issue 29 needs nothing beyond what is built, and issue 32 follows it.
+Promoting a local workspace builds on issues 13 and 15. See
+[workspace promotion](./workspace-promotion.md).
 
 ## Limits
 
@@ -1227,14 +1727,37 @@ separately.
   everything in the host's environment, cloud credentials included. This
   design separates failures, not hostile code. A child trusts the forwarding headers of anything that reaches
   its loopback port, not only the router.
+- **One environment.** Workspaces on a host cannot have environment variables of
+  their own (swamp-club#4843).
 - **One host.** A workspace's folder is on one machine, and its serve listens
   on that machine's loopback.
+- **One worker pool per workspace.** A workspace's workers connect to its
+  `<host>/w/<name>` address with a token it minted, and its fan-out jobs reach
+  only them; workspaces share no pool. See "Fan-out and serve workspaces" in
+  `design/primitives/workflows.md`.
 - **Lifecycle and sign-in need the root.** While the root is down no workspace
   can be created, suspended or deleted through the API, and no sign-in code is
   issued. Running workspaces and tokens already minted are not affected.
-- **One OAuth client for every workspace.** Disabling the client named in
-  `host.yaml`, or replacing its secret, which ends every link held under it,
-  reaches every workspace at once.
+- **One OAuth client for every workspace, when `host.yaml` names one.**
+  Disabling that client, or replacing its secret, which ends every link held
+  under it, reaches every workspace at once. A workspace that registers its own
+  ([One approval for OAuth](#one-approval-for-oauth)) is not affected. Planned:
+  with `oauth-client.provider` set, a workspace on another provider registers
+  its own and is not affected either.
+- **A workspace on another provider approves its own grants.** Planned: a key
+  in its `.swamp/serve.env` must still pass the account gate at
+  `SWAMP_CLUB_URL`, so only a provider that is that server can take one. A
+  workspace whose `oauth-provider` is outside swamp-club gets no host key and
+  no operator login, and needs a device grant for its client and for new names
+  at startup, while a reload holds new names back until a restart.
+- **Clients and lookups belong to the operator's account.** Planned: without a
+  collective key, every workspace registers its OAuth client and looks names
+  up with the operator's swamp-club login, whoever created the workspace.
+  Those clients are the operator's, listed under no collective; removing the
+  operator's account or login stops new registrations and lookups on every
+  workspace. A collective key, on the host or in one workspace's
+  `.swamp/serve.env` (never `host-root`'s), registers under the collective and
+  looks names up as it instead.
 - **Two hosts run by one user share one registry.** Each lists every entry,
   the other host's workspaces included, and a name is unique across both, since
   the registry keeps names unique. Run a second host under its own `SWAMP_HOME`.
@@ -1254,10 +1777,12 @@ separately.
   for it exits 75 at startup. The host retries without end, since that exit
   never leads to `failed`, and the status file shows `backoff` with the reason.
   Stop the other serve, or suspend the workspace.
-- **A workspace reaches the root at its public address.** Redeeming a sign-in
-  code needs the host to reach its own public name. Split DNS, hairpin NAT or a
-  proxy the host cannot reach from inside breaks the exchange; the workspace
-  answers 502 and logs the address it could not reach.
+- **Behind a TLS listener, a workspace reaches the root at its public
+  address.** Redeeming a sign-in code then needs the host to reach its own
+  public name. Split DNS, hairpin NAT or a proxy that cannot reach that name
+  breaks the exchange, and the workspace answers 502; a proxy may need
+  `NO_PROXY` to name the host. A proxy that inspects TLS with a CA the system
+  trusts could forge the reply, and so a sign-in.
 - **In `token` mode a root admin reaches every workspace.** Anyone who can
   mint or reveal a root token can sign in to a `token`-mode workspace as any
   principal (see [Sign-in](#sign-in)). Use `oauth` mode for a host whose root

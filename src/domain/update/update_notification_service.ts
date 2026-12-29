@@ -22,6 +22,7 @@ import type { UpdateCheckCacheRepository } from "./update_check_cache.ts";
 import { isCacheStale } from "./update_check_cache.ts";
 import type { UpdateChecker } from "./update_service.ts";
 import { isDevBuild, parseVersionFromRedirectUrl } from "./update_service.ts";
+import { isNewerCalVer } from "./calver.ts";
 import {
   getVersionAgeDays,
   isVersionStale,
@@ -73,11 +74,8 @@ export class UpdateNotificationService {
       }
     }
 
-    // Check cache for a known newer version.
-    // Use lexicographic comparison: CalVer versions (YYYYMMDD.HHMMSS.patch-sha.hash)
-    // are naturally sortable, so "greater than" means "newer than".
     const cache = await this.cacheRepository.read();
-    if (cache && cache.latestVersion > this.currentVersion) {
+    if (cache && isNewerCalVer(cache.latestVersion, this.currentVersion)) {
       return {
         type: "update_available",
         currentVersion: this.currentVersion,

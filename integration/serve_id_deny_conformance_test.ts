@@ -40,6 +40,9 @@ import { ModelOutput } from "../src/domain/models/model_output.ts";
 import { Data } from "../src/domain/data/data.ts";
 import { WorkflowRun } from "../src/domain/workflows/workflow_run.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
+import { modelRegistry } from "../src/domain/models/model.ts";
+import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
+import { z } from "zod";
 import type { Workflow } from "../src/domain/workflows/workflow.ts";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import type { AuditEvent } from "../src/domain/serve_audit/audit_event.ts";
@@ -407,6 +410,61 @@ const CASES: Record<string, Case> = {
     deniedAs: "model:prod-db",
     unchanged: prodModelKept,
   },
+  "model.lifecycle.set": {
+    send: async (f, t) => {
+      if (t === "prod") {
+        return await sendRequest(
+          f.ctx,
+          request("model.lifecycle.set", {
+            modelIdOrName: f.prodModel.id,
+            state: "done",
+          }),
+        );
+      }
+      // an allowed set needs a behavior whose type has a lifecycle
+      const type = ModelType.create(
+        `test/lifecycle-${crypto.randomUUID().slice(0, 8)}`,
+      );
+      withMockedEnv(
+        {},
+        () =>
+          modelRegistry.register({
+            type,
+            version: "2026.12.12.1",
+            methods: {
+              finish: {
+                description: "Finish",
+                arguments: z.object({}),
+                execute: () => Promise.resolve({}),
+              },
+            },
+            lifecycle: {
+              states: ["draft", "done"],
+              initial: "draft",
+              final: ["done"],
+              transitions: { finish: { from: ["draft"], to: "done" } },
+            },
+          }),
+      );
+      try {
+        const spare = DefinitionEntity.create({
+          name: "dev-lifecycle",
+          type: type.normalized,
+        });
+        await f.repo.repoContext.definitionRepo.save(type, spare);
+        return await sendRequest(
+          f.ctx,
+          request("model.lifecycle.set", {
+            modelIdOrName: spare.id,
+            state: "done",
+          }),
+        );
+      } finally {
+        modelRegistry.invalidateType(type);
+      }
+    },
+    deniedAs: "model:prod-db",
+  },
   "model.edit": simple(
     "model.edit",
     (f, t) => ({
@@ -437,6 +495,11 @@ const CASES: Record<string, Case> = {
   "data.versions": simple(
     "data.versions",
     (f, t) => ({ modelIdOrName: model(f, t).id, dataName: "state" }),
+    "data:prod-db",
+  ),
+  "model.lifecycle.history": simple(
+    "model.lifecycle.history",
+    (f, t) => ({ modelIdOrName: model(f, t).id }),
     "data:prod-db",
   ),
   "data.delete": simple(
@@ -627,6 +690,24 @@ const CASES: Record<string, Case> = {
     },
     deniedAs: "workflow:prod-gated",
   },
+  "workflow.recover": {
+    send: async (f, t) => {
+      const target = workflow(f, t);
+      const run = WorkflowRun.create(target);
+      run.start();
+      run.interrupt("server_crash");
+      await f.repo.repoContext.workflowRunRepo.save(target.id, run);
+      return await sendRequest(
+        f.ctx,
+        request("workflow.recover", {
+          workflowIdOrName: target.id,
+          runId: run.id,
+          acknowledgeUnknown: true,
+        }),
+      );
+    },
+    deniedAs: "workflow:prod-flow",
+  },
   "workflow.resume": {
     send: async (f, t) => {
       const runId = await suspend(f, gated(f, t));
@@ -669,7 +750,12 @@ const CASES: Record<string, Case> = {
 };
 
 Deno.test("serve id-deny conformance: every request naming a resource has a case or an owning-issue exemption", () => {
-  const named = [...serverRequestPayloadFields()]
+  const named = [
+    ...new Map([
+      ...serverRequestPayloadFields({ federationHub: true }),
+      ...serverRequestPayloadFields({ federationMember: true }),
+    ]),
+  ]
     .filter(([, fields]) =>
       fields.some((field) => IDENTIFIER_FIELD.test(field))
     )
@@ -685,7 +771,13 @@ Deno.test("serve id-deny conformance: every request naming a resource has a case
   );
   const stale = [...Object.keys(CASES), ...Object.keys(EXEMPT)]
     .filter((type) => !named.includes(type));
-  const knownTypes = [...serverRequestPayloadFields()].map(([type]) => type);
+  const knownTypes = [
+    ...new Map([
+      ...serverRequestPayloadFields({ federationHub: true }),
+      ...serverRequestPayloadFields({ federationMember: true }),
+    ]),
+  ]
+    .map(([type]) => type);
   assertEquals(
     Object.keys(IGNORES_IDENTIFIER).filter((type) =>
       !knownTypes.includes(type)

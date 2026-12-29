@@ -23,6 +23,7 @@ import { join } from "@std/path";
 import {
   applyColorPolicy,
   createContext,
+  fallbackHidesStartupWarnings,
   findAncestorRepoDir,
   getClubApiKeyFileFromArgs,
   getExtensionsDirFromArgs,
@@ -30,17 +31,22 @@ import {
   getRepoDirFromArgs,
   type GlobalOptions,
   hasExplicitRepoDir,
+  invokedCommandOf,
   isQuietFromArgs,
   logicalCwdFrom,
+  noticeOutputMode,
   postCommandNoticesAllowed,
   rebaseOntoRepoDir,
   repoDirAsGivenFrom,
   resolveColorEnabled,
   resolveExtensionsDir,
   resolveRepoDir,
+  resolveSearchOutputMode,
   resolveTraceparent,
   resolveTracestate,
+  withStdinJsonFallback,
 } from "./context.ts";
+import { Command } from "@cliffy/command";
 import { extractCommandInfo } from "./telemetry_integration.ts";
 import { initializeLogging } from "../infrastructure/logging/logger.ts";
 import {
@@ -160,6 +166,40 @@ Deno.test("createContext lets --json override a false output environment", () =>
     createContext({ json: true }, ["test"], envSet("false")).outputMode,
     "json",
   );
+});
+
+Deno.test("resolveSearchOutputMode: a terminal on stdin and stdout opens the picker", () => {
+  assertEquals(resolveSearchOutputMode("log", true, true), {
+    mode: "log",
+    picker: true,
+  });
+});
+
+Deno.test("resolveSearchOutputMode: piped or redirected stdout prints a plain list from a terminal", () => {
+  assertEquals(resolveSearchOutputMode("log", true, false), {
+    mode: "log",
+    picker: false,
+  });
+});
+
+Deno.test("resolveSearchOutputMode: without a terminal on stdin the output is JSON, whatever stdout is", () => {
+  for (const stdoutIsTty of [true, false]) {
+    assertEquals(resolveSearchOutputMode("log", false, stdoutIsTty), {
+      mode: "json",
+      picker: false,
+    });
+  }
+});
+
+Deno.test("resolveSearchOutputMode: JSON mode never opens the picker", () => {
+  for (const stdinIsTty of [true, false]) {
+    for (const stdoutIsTty of [true, false]) {
+      assertEquals(resolveSearchOutputMode("json", stdinIsTty, stdoutIsTty), {
+        mode: "json",
+        picker: false,
+      });
+    }
+  }
 });
 
 Deno.test("getRepoDirFromArgs returns cwd when no --repo-dir flag", () => {
@@ -673,6 +713,43 @@ Deno.test("getClubApiKeyFileFromArgs: gates on the command path extractCommandIn
         "--club-api-key-file",
         key,
       ],
+      ["serve", "host", "daemon", "enable", "--club-api-key-file", key],
+      [
+        "serve",
+        "host",
+        "--json",
+        "daemon",
+        "enable",
+        `--club-api-key-file=${key}`,
+      ],
+      [
+        "serve",
+        "host",
+        "daemon",
+        "--log-level",
+        "debug",
+        "enable",
+        "--club-api-key-file",
+        key,
+      ],
+      ["serve", "daemon", "--json", "enable", "--club-api-key-file", key],
+      [
+        "auth",
+        "oauth-client",
+        "--json",
+        "register",
+        "--club-api-key-file",
+        key,
+      ],
+      [
+        "--json",
+        "serve",
+        "host",
+        "daemon",
+        "enable",
+        "--user",
+        `--club-api-key-file=${key}`,
+      ],
       [
         "auth",
         "oauth-client",
@@ -690,6 +767,27 @@ Deno.test("getClubApiKeyFileFromArgs: gates on the command path extractCommandIn
     const args of [
       ["serve", "daemon", "status", "--club-api-key-file", key],
       ["serve", "daemon", "disable", "--club-api-key-file", key],
+      ["serve", "host", "--club-api-key-file", key],
+      ["serve", "host", "daemon", "status", "--club-api-key-file", key],
+      [
+        "serve",
+        "host",
+        "daemon",
+        "--json",
+        "status",
+        "--club-api-key-file",
+        key,
+      ],
+      [
+        "serve",
+        "host",
+        "daemon",
+        "--log-level",
+        "enable",
+        "--club-api-key-file",
+        key,
+      ],
+      ["serve", "host", "daemon", "disable", "--club-api-key-file", key],
       ["issue", "search", "x", "--club-api-key-file", key],
       ["auth", "whoami", "--club-api-key-file", key],
       ["auth", "oauth-client", "--club-api-key-file", key],
@@ -1156,4 +1254,57 @@ Deno.test("repoDirAsGivenFrom: a spelling that is not the repo gives the repo di
     }),
     repoDir,
   );
+});
+
+function fallbackTree() {
+  const search = withStdinJsonFallback(new Command().alias("list"));
+  const get = new Command();
+  const history = new Command().command("search", search);
+  const group = new Command()
+    .command("history", history)
+    .command("get", get);
+  const root = new Command().command("workflow", group);
+  return { root, search, get };
+}
+
+Deno.test("invokedCommandOf: walks canonical names to the leaf", () => {
+  const { root, search, get } = fallbackTree();
+  assertEquals(
+    invokedCommandOf(root, ["workflow", "history", "search"]),
+    search,
+  );
+  assertEquals(invokedCommandOf(root, ["workflow", "get"]), get);
+});
+
+Deno.test("invokedCommandOf: an empty, missing or unresolved path is undefined", () => {
+  const { root } = fallbackTree();
+  assertEquals(invokedCommandOf(root, []), undefined);
+  assertEquals(invokedCommandOf(root, undefined), undefined);
+  assertEquals(invokedCommandOf(root, ["workflow", "nope"]), undefined);
+});
+
+Deno.test("noticeOutputMode: a marked command off a terminal hides notices as --json does", () => {
+  const { search } = fallbackTree();
+  assertEquals(noticeOutputMode("log", search, () => false), "json");
+  assertEquals(noticeOutputMode("log", search, () => true), "log");
+});
+
+Deno.test("noticeOutputMode: explicit json wins and unmarked commands never probe stdin", () => {
+  const { search, get } = fallbackTree();
+  let probes = 0;
+  const probe = () => {
+    probes++;
+    return false;
+  };
+  assertEquals(noticeOutputMode("json", search, probe), "json");
+  assertEquals(noticeOutputMode("json", get, probe), "json");
+  assertEquals(noticeOutputMode("log", get, probe), "log");
+  assertEquals(noticeOutputMode("log", undefined, probe), "log");
+  assertEquals(probes, 0);
+});
+
+Deno.test("fallbackHidesStartupWarnings: only a fallback hides them; explicit json leaves them to the logger sinks", () => {
+  assertEquals(fallbackHidesStartupWarnings("log", "json"), true);
+  assertEquals(fallbackHidesStartupWarnings("json", "json"), false);
+  assertEquals(fallbackHidesStartupWarnings("log", "log"), false);
 });

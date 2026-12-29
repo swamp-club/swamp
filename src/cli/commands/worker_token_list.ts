@@ -28,7 +28,7 @@ import { UserError } from "../../domain/errors.ts";
 import { consumeStream, withDefaults } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import {
-  createWorkerListDeps,
+  createWorkerTokenListDeps,
   workerTokenList,
   type WorkerTokenListData,
   type WorkerTokenListEvent,
@@ -41,6 +41,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkerTokenListResponse } from "../../serve/protocol.ts";
+import { WorkerTokenListReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -75,6 +76,7 @@ export const workerTokenListCommand = withRemoteOptions(
         type: "worker.token.list",
         payload: {},
       },
+      WorkerTokenListReplySchema,
     );
     renderWorkerTokenList(
       response.data as unknown as WorkerTokenListData,
@@ -89,7 +91,10 @@ export const workerTokenListCommand = withRemoteOptions(
   });
 
   const libCtx = createLibSwampContext({ logger: cliCtx.logger });
-  const deps = createWorkerListDeps(repoContext.dataQueryService);
+  const deps = createWorkerTokenListDeps(
+    repoContext.dataQueryService,
+    repoContext.unifiedDataRepo.namespace,
+  );
 
   await consumeStream(
     workerTokenList(libCtx, deps),

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { VaultDeleteReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
@@ -40,6 +41,8 @@ import {
   requireInitializedRepoUnlocked,
 } from "../repo_context.ts";
 import { UserError } from "../../domain/errors.ts";
+import { vaultPreviewError } from "./vault_preview_error.ts";
+import { isVaultUnavailableError } from "../../domain/vaults/vault_unavailable_error.ts";
 import { isSecretNotFoundError } from "../../domain/vaults/secret_not_found_error.ts";
 import {
   requestServerResponse,
@@ -118,6 +121,7 @@ When using --server, the confirmation prompt is not available — use --force to
           force: options.force as boolean | undefined,
         },
       },
+      VaultDeleteReplySchema,
     );
     const renderer = createVaultDeleteRenderer(cliCtx.outputMode);
     renderer.handlers().completed({
@@ -148,10 +152,7 @@ When using --server, the confirmation prompt is not available — use --force to
     try {
       preview = await vaultDeletePreview(ctx, deps, vaultName, key);
     } catch (error) {
-      if ("code" in (error as Record<string, unknown>)) {
-        throw new UserError((error as { message: string }).message);
-      }
-      throw error;
+      throw vaultPreviewError(error);
     }
 
     if (!preview.supportsDelete) {
@@ -180,6 +181,7 @@ When using --server, the confirmation prompt is not available — use --force to
         renderer.handlers(),
       );
     } catch (error) {
+      if (isVaultUnavailableError(error)) throw error;
       if (
         isSecretNotFoundError(error) ||
         (error instanceof Error &&

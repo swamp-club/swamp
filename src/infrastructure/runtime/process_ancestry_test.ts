@@ -20,18 +20,24 @@
 import { assert, assertEquals, assertNotEquals } from "@std/assert";
 import {
   commandLineOf,
+  environmentOf,
   executablePathOf,
+  executableReplacedOf,
   findAncestor,
+  isReplacedExecutableLink,
   isSameExecutable,
+  linuxBootClock,
   parentPidOf,
   parseProcBootTime,
   parseProcCmdline,
   parseProcStatExited,
   parseProcStatParentPid,
   parseProcStatStartTicks,
+  pickEnvironment,
   processStateOf,
   startTimeOf,
   stripDeletedSuffix,
+  workingDirectoryOf,
 } from "./process_ancestry.ts";
 
 const inspectable = Deno.build.os === "linux" || Deno.build.os === "darwin";
@@ -87,6 +93,26 @@ Deno.test("stripDeletedSuffix: strips the marker Linux adds to a replaced binary
     stripDeletedSuffix("/usr/local/bin/swamp"),
     "/usr/local/bin/swamp",
   );
+});
+
+Deno.test("isReplacedExecutableLink: only the marker Linux adds once the file was replaced counts", () => {
+  assertEquals(
+    isReplacedExecutableLink("/usr/local/bin/swamp (deleted)"),
+    true,
+  );
+  assertEquals(isReplacedExecutableLink("/usr/local/bin/swamp"), false);
+  assertEquals(isReplacedExecutableLink("/opt/(deleted)/swamp"), false);
+});
+
+Deno.test({
+  name:
+    "executableReplacedOf: this process's own binary is in place on Linux, and cannot be told elsewhere",
+  fn: () => {
+    assertEquals(
+      executableReplacedOf(Deno.pid),
+      Deno.build.os === "linux" ? false : undefined,
+    );
+  },
 });
 
 Deno.test("isSameExecutable: compares resolved paths, and missing paths as written", () => {
@@ -170,6 +196,31 @@ Deno.test({
 });
 
 Deno.test({
+  name: "linuxBootClock: this process's start, read by it, matches startTimeOf",
+  ignore: Deno.build.os !== "linux",
+  fn: () => {
+    const clock = linuxBootClock();
+    assert(clock !== undefined);
+    assert(clock.ticksPerSecond > 0);
+    const state = processStateOf(Deno.pid);
+    assert(state !== undefined);
+    const ticks = Number(state.startTime.slice("linux-ticks:".length));
+    assertEquals(
+      clock.bootSeconds + Math.floor(ticks / clock.ticksPerSecond),
+      startTimeOf(Deno.pid),
+    );
+  },
+});
+
+Deno.test({
+  name: "linuxBootClock: off Linux there is no boot clock",
+  ignore: Deno.build.os === "linux",
+  fn: () => {
+    assertEquals(linuxBootClock(), undefined);
+  },
+});
+
+Deno.test({
   name: "findAncestor: reports the ancestor's start time, no later than ours",
   ignore: !parentInspectable,
   fn: () => {
@@ -230,4 +281,35 @@ Deno.test({
   fn() {
     assertEquals(processStateOf(Deno.pid), undefined);
   },
+});
+
+Deno.test({
+  name:
+    "workingDirectoryOf and environmentOf: read a process's cwd and environment through libc (swamp-club#5595)",
+  ignore: Deno.build.os !== "linux",
+  fn: () => {
+    assertEquals(workingDirectoryOf(Deno.pid), Deno.realPathSync(Deno.cwd()));
+    // the environment the process started with: Deno itself prepends to PATH
+    const picked = environmentOf(Deno.pid, ["PATH"]);
+    assertEquals(Object.keys(picked ?? {}), ["PATH"]);
+    assert(picked?.PATH?.includes("/usr/bin"));
+  },
+});
+
+Deno.test("pickEnvironment: returns only the named variables, never the rest (swamp-club#5595)", () => {
+  const environ = [
+    "AWS_SECRET_ACCESS_KEY=s3cr3t",
+    "SWAMP_REPO_DIR=/srv/repo",
+    "TOKEN=a=b",
+    "SWAMP_DATASTORE=",
+    "NOEQUALS",
+    "",
+  ].join("\0");
+  const picked = pickEnvironment(environ, [
+    "SWAMP_REPO_DIR",
+    "SWAMP_DATASTORE",
+  ]);
+  assertEquals(picked, { SWAMP_REPO_DIR: "/srv/repo", SWAMP_DATASTORE: "" });
+  assertEquals(JSON.stringify(picked).includes("s3cr3t"), false);
+  assertEquals(pickEnvironment(environ, []), {});
 });

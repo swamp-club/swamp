@@ -18,8 +18,11 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { Action } from "../../domain/access/action.ts";
-import { workspaceAccessResource } from "../../domain/access/access_resources.ts";
-import { isIntegrationClient } from "../../domain/access/client.ts";
+import type { AccessResource } from "../../domain/access/access_decision_service.ts";
+import {
+  workspaceAccessResource,
+  workspaceLogAccessResource,
+} from "../../domain/access/access_resources.ts";
 import {
   type Principal,
   principalToString,
@@ -33,16 +36,25 @@ import {
 } from "../../libswamp/hosted_workspace/deps.ts";
 import { hostedWorkspaceGet } from "../../libswamp/hosted_workspace/get.ts";
 import { hostedWorkspaceList } from "../../libswamp/hosted_workspace/list.ts";
+import {
+  hostedWorkspaceLog,
+  type HostedWorkspaceLogFollow,
+  type HostedWorkspaceLogRead,
+} from "../../libswamp/hosted_workspace/log.ts";
 import { hostedWorkspaceResume } from "../../libswamp/hosted_workspace/resume.ts";
 import { hostedWorkspaceSuspend } from "../../libswamp/hosted_workspace/suspend.ts";
 import type { SwampError } from "../../libswamp/errors.ts";
 import type { HostRootWorkspaces } from "../host_root_workspaces.ts";
 import {
+  LOG_FOLLOW_ENDED_CODE,
+  LOG_FOLLOW_LIMIT_CODE,
   NOT_A_HOST_ROOT_CODE,
   SIGN_IN_NOT_OFFERED_CODE,
   SIGN_IN_REFUSED_FOR_CREDENTIAL_CODE,
   SIGN_IN_REFUSED_FOR_INTEGRATION_CODE,
   SIGN_IN_REFUSED_FOR_PRINCIPAL_CODE,
+  type WorkspaceLogFollowEndReason,
+  type WorkspaceLogPayload,
   type WorkspaceNamePayload,
 } from "../protocol.ts";
 
@@ -60,6 +72,7 @@ import {
   type ConnectionContext,
   getConnectionTokenExpiresAt,
   handlerLibSwampContext,
+  isCeilinged,
   isRootAdmin,
   sanitizeErrorForClient,
   send,
@@ -69,20 +82,40 @@ import {
 
 export const TOO_MANY_SIGN_IN_CODES_CODE = "too_many_sign_in_codes";
 
+export const LOG_FOLLOW_POLL_MS = 1000;
+export const MAX_LOG_FOLLOWS_PER_CONNECTION = 4;
+// past this the caller reads more slowly than the log is written
+export const LOG_FOLLOW_MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
+
+const logFollows = new WeakMap<WebSocket, number>();
+
+export interface WorkspaceLogFollowRun {
+  run(): Promise<void>;
+  /** frees the follow's place when it will never run */
+  drop(): void;
+}
+
 type ServiceEvent<D> =
   | { kind: "completed"; data: D }
   | { kind: "error"; error: SwampError };
 
 /**
- * a request naming a workspace needs its action on workspace:<name>, which the
- * root's admins pass with no workspace grant; list needs nothing
+ * a request naming a workspace needs its action on workspace:<name>, or on the
+ * resource it names, which the root's admins pass with no grant; list needs
+ * nothing
  */
 function admitted(
   socket: WebSocket,
   requestId: string,
   principal: Principal | null,
   ctx: ConnectionContext,
-  need: { readonly action: Action; readonly name: string } | "list",
+  need:
+    | {
+      readonly action: Action;
+      readonly name: string;
+      readonly resource?: AccessResource;
+    }
+    | "list",
 ): HostRootWorkspaces | undefined {
   if (
     need !== "list" &&
@@ -91,7 +124,7 @@ function admitted(
       requestId,
       principal,
       need.action,
-      workspaceAccessResource(need.name),
+      need.resource ?? workspaceAccessResource(need.name),
       ctx,
     ).allowed
   ) return undefined;
@@ -193,16 +226,32 @@ export async function handleWorkspaceList(
 ): Promise<void> {
   const root = admitted(socket, requestId, principal, ctx, "list");
   if (root === undefined) return;
+  // the caller's own reach, which a refused request would tell it anyway
+  const actionCaller = root.console
+    ? {
+      rootAdmin: isRootAdmin(socket, principal, ctx),
+      adminOn: (name: string) =>
+        wouldAuthorize(
+          socket,
+          principal,
+          "admin",
+          workspaceAccessResource(name),
+          ctx,
+        ),
+      mayApprove: (name: string) => mayApprove(socket, principal, name, ctx),
+    }
+    : undefined;
   const data = await outcome(
     socket,
     requestId,
-    hostedWorkspaceList(handlerLibSwampContext(ctx), root.services),
+    hostedWorkspaceList(handlerLibSwampContext(ctx), root.services, {
+      caller: actionCaller,
+    }),
   );
   if (data === undefined) return;
   const caller = accessCallerOf(socket, principal);
   // a caller under a ceiling sees only the workspaces it could get
-  const ceilinged = isIntegrationClient(caller.client) ||
-    caller.delegation !== undefined;
+  const ceilinged = isCeilinged(caller);
   const workspaces = ceilinged
     ? data.workspaces.filter((summary) =>
       wouldAuthorize(
@@ -214,13 +263,63 @@ export async function handleWorkspaceList(
       )
     )
     : data.workspaces;
+  // must match the checks audit.query and access.grant.list make
+  const consoleViews = root.console
+    ? {
+      activity: wouldAuthorize(socket, principal, "admin", {
+        kind: "access",
+        name: "audit",
+        fields: {},
+      }, ctx),
+      access: wouldAuthorize(socket, principal, "read", {
+        kind: "access",
+        name: "grant",
+        fields: {},
+      }, ctx),
+    }
+    : undefined;
   send(socket, {
     type: "workspace.list",
     id: requestId,
     payload: {
-      data: { workspaces: workspaces.map((summary) => ({ ...summary })) },
+      data: {
+        workspaces: workspaces.map((summary) => ({ ...summary })),
+        ...(consoleViews === undefined ? {} : { consoleViews }),
+      },
     },
   });
+}
+
+/**
+ * whoever approves a code owns the OAuth client it makes, so an app or a
+ * delegation is never given one, whatever its ceiling allows
+ */
+function mayApprove(
+  socket: WebSocket,
+  principal: Principal | null,
+  name: string,
+  ctx: ConnectionContext,
+): boolean {
+  const caller = accessCallerOf(socket, principal);
+  if (isCeilinged(caller)) {
+    return false;
+  }
+  const resource = workspaceAccessResource(name);
+  return wouldAuthorize(socket, principal, "admin", resource, ctx) &&
+    // get, which gives the code, needs read, and admin does not imply it
+    wouldAuthorize(socket, principal, "read", resource, ctx);
+}
+
+// null for a subject serve has not learned a username for
+function creatorNameOf(
+  creator: string | null,
+  ctx: ConnectionContext,
+): string | null {
+  if (ctx.authConfig.mode !== "oauth" || creator === null) return null;
+  if (!creator.startsWith("user:")) return null;
+  const names = ctx.resolvedUserNames ?? {};
+  const subject = creator.slice("user:".length);
+  return Object.hasOwn(names, subject) ? names[subject] : null;
 }
 
 export async function handleWorkspaceGet(
@@ -240,13 +339,21 @@ export async function handleWorkspaceGet(
     requestId,
     hostedWorkspaceGet(handlerLibSwampContext(ctx), root.services, {
       name: payload.name,
+      rootAdmin: root.console && isRootAdmin(socket, principal, ctx),
+      ...(root.console && mayApprove(socket, principal, payload.name, ctx)
+        ? { approver: { rootProvider: root.rootAccess().oauthProvider } }
+        : {}),
     }),
   );
   if (data === undefined) return;
   send(socket, {
     type: "workspace.get",
     id: requestId,
-    payload: { data: { ...data } },
+    payload: {
+      data: data.creator === undefined
+        ? { ...data }
+        : { ...data, creatorName: creatorNameOf(data.creator, ctx) },
+    },
   });
 }
 
@@ -332,12 +439,14 @@ export async function handleWorkspaceSignIn(
   }
   const caller = accessCallerOf(socket, principal);
   // a workspace token would not carry the caller's ceiling
-  if (isIntegrationClient(caller.client) || caller.delegation !== undefined) {
+  if (isCeilinged(caller)) {
     sendError(
       socket,
       requestId,
       SIGN_IN_REFUSED_FOR_INTEGRATION_CODE,
-      "A caller acting through an integration or a delegation cannot sign in to a workspace.",
+      caller.agent === undefined
+        ? "A caller acting through an integration or a delegation cannot sign in to a workspace."
+        : "An agent cannot sign in to a workspace.",
     );
     return;
   }
@@ -404,5 +513,179 @@ export async function handleWorkspaceSignIn(
         expiresAt: issued.expiresAt,
       },
     },
+  });
+}
+
+/** answers the tail; with follow, returns the follow for the caller to run once the request is audited */
+export async function handleWorkspaceLog(
+  socket: WebSocket,
+  ctx: ConnectionContext,
+  requestId: string,
+  payload: WorkspaceLogPayload,
+  principal: Principal | null,
+  signal: AbortSignal,
+  options: { readonly pollMs?: number } = {},
+): Promise<WorkspaceLogFollowRun | undefined> {
+  const root = admitted(socket, requestId, principal, ctx, {
+    action: "read",
+    name: payload.name,
+    resource: workspaceLogAccessResource(payload.name),
+  });
+  if (root === undefined) return undefined;
+  if (!root.console) {
+    sendError(
+      socket,
+      requestId,
+      NOT_A_HOST_ROOT_CODE,
+      "This serve reads no workspace log: only the root of a swamp serve host whose page is the host console does.",
+    );
+    return undefined;
+  }
+  const following = payload.follow === true;
+  let release = () => {};
+  if (following) {
+    const held = logFollows.get(socket) ?? 0;
+    if (held >= MAX_LOG_FOLLOWS_PER_CONNECTION) {
+      sendError(
+        socket,
+        requestId,
+        LOG_FOLLOW_LIMIT_CODE,
+        `A connection follows at most ${MAX_LOG_FOLLOWS_PER_CONNECTION} logs at once. Cancel one, then ask again.`,
+      );
+      return undefined;
+    }
+    logFollows.set(socket, held + 1);
+    let released = false;
+    release = () => {
+      if (released) return;
+      released = true;
+      logFollows.set(socket, Math.max(0, (logFollows.get(socket) ?? 1) - 1));
+    };
+    signal.addEventListener("abort", release, { once: true });
+  }
+  const read = await outcome(
+    socket,
+    requestId,
+    hostedWorkspaceLog(handlerLibSwampContext(ctx), root.services, {
+      name: payload.name,
+      lines: payload.lines,
+    }),
+  );
+  if (read === undefined) {
+    release();
+    return undefined;
+  }
+  send(socket, {
+    type: "workspace.log",
+    id: requestId,
+    payload: { data: { ...read.data, following } },
+  });
+  if (!following) return undefined;
+  return {
+    run: async () => {
+      try {
+        await followLog(socket, ctx, requestId, principal, read, signal, {
+          pollMs: options.pollMs ?? LOG_FOLLOW_POLL_MS,
+        });
+      } finally {
+        release();
+      }
+    },
+    drop: release,
+  };
+}
+
+async function followLog(
+  socket: WebSocket,
+  ctx: ConnectionContext,
+  requestId: string,
+  principal: Principal | null,
+  read: HostedWorkspaceLogRead,
+  signal: AbortSignal,
+  options: { readonly pollMs: number },
+): Promise<void> {
+  const name = read.data.name;
+  const resource = workspaceLogAccessResource(name);
+  const end = (reason: WorkspaceLogFollowEndReason, message: string) =>
+    sendError(socket, requestId, LOG_FOLLOW_ENDED_CODE, message, { reason });
+  let follow: HostedWorkspaceLogFollow;
+  try {
+    follow = await read.follow();
+  } catch (error) {
+    sendError(socket, requestId, "host_error", sanitizeErrorForClient(error));
+    return;
+  }
+  while (await pause(options.pollMs, signal)) {
+    if (socket.readyState !== WebSocket.OPEN) return;
+    const expiresAt = getConnectionTokenExpiresAt(socket);
+    if (expiresAt !== undefined && Date.parse(expiresAt) <= Date.now()) {
+      end(
+        "session_ended",
+        "The sign-in that opened this follow has expired. Sign in again, then ask again.",
+      );
+      return;
+    }
+    // grants are decided per request, so a follow decides again before each send
+    if (!wouldAuthorize(socket, principal, "read", resource, ctx)) {
+      auditDenial(
+        socket,
+        ctx,
+        requestId,
+        principal,
+        "read",
+        resource,
+        LOG_FOLLOW_ENDED_CODE,
+      );
+      end("access", `You may no longer read the log of workspace ${name}.`);
+      return;
+    }
+    let batch;
+    let ended;
+    try {
+      batch = await follow.poll();
+      // after the poll, so lines read as the owner changed are never sent
+      ended = await follow.check();
+    } catch (error) {
+      sendError(socket, requestId, "host_error", sanitizeErrorForClient(error));
+      return;
+    }
+    if (ended !== null) {
+      end(
+        ended,
+        ended === "deleted"
+          ? `Workspace ${name} was deleted.`
+          : `Workspace ${name} now serves another folder.`,
+      );
+      return;
+    }
+    if (signal.aborted) return;
+    if (batch.lines.length === 0 && batch.skipped === 0) continue;
+    if (socket.bufferedAmount > LOG_FOLLOW_MAX_BUFFERED_BYTES) {
+      end(
+        "lagged",
+        "This connection reads the log more slowly than the workspace writes it. Ask again.",
+      );
+      return;
+    }
+    send(socket, {
+      type: "workspace.log",
+      id: requestId,
+      payload: { data: { name, ...batch, following: true } },
+    });
+  }
+}
+
+/** false once the signal aborts */
+function pause(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const done = (value: boolean) => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      resolve(value);
+    };
+    const onAbort = () => done(false);
+    const timer = setTimeout(() => done(true), ms);
+    signal.addEventListener("abort", onAbort, { once: true });
   });
 }

@@ -24,6 +24,15 @@ import type { OutputMode } from "../output/output.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { UserError } from "../../domain/errors.ts";
 
+function keptForLogsLine(
+  logger: ReturnType<typeof getSwampLogger>,
+  versionsPinned: number | undefined,
+): void {
+  if ((versionsPinned ?? 0) > 0) {
+    logger.info`Kept ${versionsPinned} version(s) still referenced by a log`;
+  }
+}
+
 class LogDataGcRenderer implements Renderer<DataGcEvent> {
   handlers(): EventHandlers<DataGcEvent> {
     const logger = getSwampLogger(["data", "gc"]);
@@ -41,6 +50,7 @@ class LogDataGcRenderer implements Renderer<DataGcEvent> {
           }
           logger
             .info`GC dry run: would delete ${e.data.dataEntriesExpired} expired items, would reclaim ${e.data.versionsDeleted} excess versions (${e.data.bytesReclaimed} bytes)`;
+          keptForLogsLine(logger, e.data.versionsPinned);
           return;
         }
         if (agedOutVersions > 0) {
@@ -49,6 +59,7 @@ class LogDataGcRenderer implements Renderer<DataGcEvent> {
         }
         logger
           .info`GC complete: deleted ${e.data.dataEntriesExpired} expired items, ${e.data.versionsDeleted} excess versions reclaimed (${e.data.bytesReclaimed} bytes)`;
+        keptForLogsLine(logger, e.data.versionsPinned);
         if (
           e.data.walPagesTotal > 0 &&
           e.data.walPagesCheckpointed < e.data.walPagesTotal
@@ -79,6 +90,8 @@ class JsonDataGcRenderer implements Renderer<DataGcEvent> {
             agedOutEntries: e.data.agedOutEntries ?? 0,
             agedOutVersions: e.data.agedOutVersions ?? 0,
             agedOutBytes: e.data.agedOutBytes ?? 0,
+            versionsPinned: e.data.versionsPinned ?? 0,
+            pinnedVersions: e.data.pinnedVersions ?? [],
             dryRun: e.data.dryRun,
             expiredEntries: e.data.expiredEntries,
             walPagesTotal: e.data.walPagesTotal,

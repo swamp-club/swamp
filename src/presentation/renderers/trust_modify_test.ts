@@ -18,8 +18,12 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertThrows } from "@std/assert";
+import { stripAnsiCode } from "@std/fmt/colors";
 import { consumeStream } from "../../libswamp/stream.ts";
-import type { TrustModifyEvent } from "../../libswamp/extensions/trust.ts";
+import type {
+  CollectiveRegistryCheck,
+  TrustModifyEvent,
+} from "../../libswamp/extensions/trust.ts";
 import { createTrustModifyRenderer } from "./trust_modify.ts";
 import { UserError } from "../../domain/errors.ts";
 
@@ -124,4 +128,60 @@ Deno.test("JsonTrustModifyRenderer - error event throws UserError", () => {
     UserError,
     "Trusted collective not found: x",
   );
+});
+
+async function renderAdded(
+  mode: "log" | "json",
+  registryCheck: CollectiveRegistryCheck,
+): Promise<string[]> {
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (msg: string) => logs.push(stripAnsiCode(msg));
+  try {
+    await consumeStream(
+      toStream([{
+        kind: "completed",
+        data: {
+          action: "added",
+          collective: "dougshaefer",
+          trustedCollectives: ["swamp", "dougshaefer"],
+          registryCheck,
+        },
+      }]),
+      createTrustModifyRenderer(mode).handlers(),
+    );
+  } finally {
+    console.log = originalLog;
+  }
+  return logs;
+}
+
+const ADDED_LINES = [
+  "Added trusted collective: dougshaefer",
+  "Trusted collectives: swamp, dougshaefer",
+];
+
+Deno.test("LogTrustModifyRenderer - a collective found in the registry adds no warning", async () => {
+  assertEquals(await renderAdded("log", "found"), ADDED_LINES);
+});
+
+Deno.test("LogTrustModifyRenderer - warns when the registry shows no extensions", async () => {
+  assertEquals(await renderAdded("log", "no_extensions"), [
+    ...ADDED_LINES,
+    "⚠ The registry shows no extensions from dougshaefer. Check the spelling; it may also be private or have published nothing yet.",
+    "  To undo: swamp extension trust rm dougshaefer",
+  ]);
+});
+
+Deno.test("LogTrustModifyRenderer - says when the registry check failed", async () => {
+  assertEquals(await renderAdded("log", "unavailable"), [
+    ...ADDED_LINES,
+    "⚠ Could not check dougshaefer with the registry, so a misspelling would go unnoticed.",
+  ]);
+});
+
+Deno.test("JsonTrustModifyRenderer - carries the registry check in the one document", async () => {
+  const logs = await renderAdded("json", "no_extensions");
+  assertEquals(logs.length, 1);
+  assertEquals(JSON.parse(logs[0]).registryCheck, "no_extensions");
 });

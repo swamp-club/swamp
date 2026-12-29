@@ -229,3 +229,14 @@ Deno.test("isCheckoutLocalKey: dot-named data, methods and other dot files are r
     true,
   );
 });
+
+Deno.test("refusedKeyReason: a key Windows cannot store is refused only when the host is Windows (swamp-club#5450)", () => {
+  const root = resolve("/repo/.swamp");
+  const stateDir = readModelStateDir(resolve("/repo"));
+  const key = RecordKey.create("data/t/id/host:8080/1/raw");
+  assertStringIncludes(
+    refusedKeyReason(key, root, stateDir, "windows") ?? "",
+    "host:8080",
+  );
+  assertEquals(refusedKeyReason(key, root, stateDir, "linux"), undefined);
+});

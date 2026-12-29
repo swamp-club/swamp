@@ -759,3 +759,67 @@ Deno.test(
     });
   },
 );
+
+for (const settledBy of ["a peer", "the restart"] as const) {
+  Deno.test(`shutdown with an unpushed interrupt: a run left suspended at a gate over a cut-off step is interrupted by ${settledBy}`, async () => {
+    await withTempDir(async (dir) => {
+      const owner = checkout(join(dir, "owner"));
+      const peer = checkout(join(dir, "peer"));
+      const remote = datastore(join(dir, "remote"));
+      const control = inMemoryControlPlane();
+      try {
+        const { wf, run, heartbeat } = await startRun(owner, remote, control);
+        const data = run.toData();
+        data.jobs.push({
+          jobName: "gate",
+          status: "running",
+          startedAt: data.startedAt,
+          steps: [{ stepName: "approve", status: "waiting_approval" }],
+        });
+        const waiting = WorkflowRun.fromData(data);
+        waiting.getJob("main")!.getStep("sleep")!.failStoppedByAbort("aborted");
+        waiting.getJob("main")!.fail();
+        waiting.suspend();
+        await owner.runs.save(wf.id, waiting);
+        await remote.pushFrom(owner);
+
+        const result = await stopWithSlowDatastore(
+          owner,
+          waiting,
+          heartbeat,
+          control,
+        );
+        assertEquals(result.unpushed, [run.id]);
+        assertEquals(
+          (await remote.runs.findById(wf.id, run.id))?.status,
+          "suspended",
+        );
+
+        if (settledBy === "a peer") {
+          const reaped = await reconcileRemoteInterruptedRuns({
+            controlPlaneStore: control,
+            instanceId: PEER,
+            runTracker: peer.tracker,
+            workflowRunRepo: peer.runs,
+            refreshRunRecord: (workflowId, runId) =>
+              remote.refreshInto(peer, workflowId, runId),
+            pushReaped: () => remote.pushFrom(peer),
+          });
+          assertEquals(reaped, 1);
+        } else {
+          await remote.refreshInto(owner, wf.id, run.id);
+          assertEquals(await bootReap(owner, remote, () => false), 1);
+        }
+
+        const settled = await remote.runs.findById(wf.id, run.id);
+        assertEquals(settled?.status, "interrupted");
+        assertEquals(settled?.unknownSteps(), ["sleep"]);
+        assertEquals(settled?.holdsOwnWait, true);
+        assertEquals(settled?.continuableSince !== undefined, true);
+      } finally {
+        owner.tracker.close();
+        peer.tracker.close();
+      }
+    });
+  });
+}

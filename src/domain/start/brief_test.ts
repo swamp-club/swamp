@@ -19,6 +19,7 @@
 
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import {
+  ABOUT_WORK_HEADING,
   BRIEF_HEADER,
   briefFileName,
   briefTaskText,
@@ -268,4 +269,36 @@ Deno.test("swampifyPageUrl: anything but a bare http(s) origin gives no address"
   ) {
     assertEquals(swampifyPageUrl(origin, "w"), null, origin);
   }
+});
+
+Deno.test("renderBrief: without the guided flow, the steps and sections are the earlier ones", () => {
+  const brief = renderBrief({
+    task: StartTask.create("list pods"),
+    workspacePath: "/ws/one",
+    harnessDisplayName: "Claude Code",
+    aboutWork: "platform engineer",
+  });
+  assertStringIncludes(
+    brief,
+    "3. Prefer a method that reads (get, list, describe) for the first run.",
+  );
+  assertStringIncludes(
+    brief,
+    "4. Show the user the result in this conversation.",
+  );
+  assert(!brief.includes(ABOUT_WORK_HEADING));
+  assert(!brief.includes("platform engineer"));
+});
+
+Deno.test("renderBrief: the guided flow adds About my work and its first-run steps", () => {
+  const brief = renderBrief({
+    task: StartTask.create("list pods"),
+    workspacePath: "/ws/one",
+    harnessDisplayName: "Claude Code",
+    aboutWork: "platform engineer",
+    guided: true,
+  });
+  assertStringIncludes(brief, `${ABOUT_WORK_HEADING}\n\nplatform engineer`);
+  assertStringIncludes(brief, "4. The first run reads only");
+  assert(!brief.includes("Prefer a method that reads"));
 });

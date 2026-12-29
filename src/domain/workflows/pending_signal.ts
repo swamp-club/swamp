@@ -30,6 +30,7 @@ import {
   isWaitKey,
   SIGNAL_ACCEPT_EARLY_MAX_SECONDS,
   SignalWait,
+  StoredSignalChainSchema,
   WAIT_KEY_FORM,
   type WaitEarly,
 } from "./signal_wait.ts";
@@ -40,6 +41,14 @@ import type {
   WaitRef,
   WaitRegistration,
 } from "./signal_wait_records.ts";
+import {
+  isWaitScope,
+  parseScopedWaitKeyPath,
+  sameScopedWaitKey,
+  type ScopedWaitKey,
+  scopedWaitKey,
+  scopedWaitKeyPath,
+} from "./wait_scope.ts";
 
 export const PENDING_SIGNAL_PREFIX = "wait-pending/";
 
@@ -61,6 +70,7 @@ const address = {
     "must be a single path segment",
   ),
   key: z.string().refine(isWaitKey),
+  scope: z.string().refine(isWaitScope).optional(),
   slot: z.number().int().min(1),
   number: z.number().int().min(1),
 };
@@ -79,6 +89,12 @@ export const PendingSignalSchema = z.object({
    */
   authorizedFor: z.string().min(1).optional(),
   idempotencyKey: z.string().refine(isIdempotencyKey).optional(),
+  chain: StoredSignalChainSchema,
+  /**
+   * held for this run, the item's run a signal trigger started, until it ends:
+   * only it takes the signal, whatever acceptEarly says
+   */
+  forRun: z.string().uuid().optional(),
 });
 
 export type PendingSignal = z.infer<typeof PendingSignalSchema>;
@@ -98,12 +114,17 @@ export const PendingRecordSchema = z.discriminatedUnion("kind", [
 
 export type PendingRecord = z.infer<typeof PendingRecordSchema>;
 
-export type PendingAddress = Pick<
-  PendingRecord,
-  "workflowId" | "key" | "slot" | "number"
->;
+export type PendingSlot = ScopedWaitKey & { readonly slot: number };
 
-export type PendingSlot = Pick<PendingRecord, "workflowId" | "key" | "slot">;
+export type PendingAddress = PendingSlot & { readonly number: number };
+
+export function pendingAddressOf(record: PendingRecord): PendingAddress {
+  return {
+    ...scopedWaitKey(record),
+    slot: record.slot,
+    number: record.number,
+  };
+}
 
 function requirePositiveInteger(value: number, what: string): number {
   if (!Number.isSafeInteger(value) || value < 1) {
@@ -121,13 +142,20 @@ export function pendingWorkflowPrefix(workflowId: string): string {
   return `${PENDING_SIGNAL_PREFIX}${workflowId}/`;
 }
 
-export function pendingSlotPrefix(at: PendingSlot): string {
+export function pendingKeyPrefix(at: ScopedWaitKey): string {
   if (!isWaitKey(at.key)) {
     throw new Error(`A wait key must be ${WAIT_KEY_FORM}, got ${at.key}.`);
   }
-  return `${pendingWorkflowPrefix(at.workflowId)}${at.key}/${
-    requirePositiveInteger(at.slot, "slot")
-  }/`;
+  if (!isSinglePathSegment(at.workflowId)) {
+    throw new Error(
+      `Not a workflow id a pending signal can be kept under: ${at.workflowId}`,
+    );
+  }
+  return `${PENDING_SIGNAL_PREFIX}${scopedWaitKeyPath(at)}`;
+}
+
+export function pendingSlotPrefix(at: PendingSlot): string {
+  return `${pendingKeyPrefix(at)}${requirePositiveInteger(at.slot, "slot")}/`;
 }
 
 export function pendingRecordKey(at: PendingAddress): string {
@@ -140,16 +168,19 @@ export function pendingAddressFromKey(
   storeKey: string,
 ): PendingAddress | undefined {
   if (!storeKey.startsWith(PENDING_SIGNAL_PREFIX)) return undefined;
-  const parts = storeKey.slice(PENDING_SIGNAL_PREFIX.length).split("/");
-  if (parts.length !== 4) return undefined;
-  const [workflowId, key] = parts;
-  const slot = generationFromKey(parts[2]);
-  const number = generationFromKey(parts[3]);
+  const parsed = parseScopedWaitKeyPath(
+    storeKey.slice(PENDING_SIGNAL_PREFIX.length),
+    2,
+  );
+  if (!parsed) return undefined;
+  const { at, rest } = parsed;
+  const slot = generationFromKey(rest[0]);
+  const number = generationFromKey(rest[1]);
   if (
     slot === undefined || number === undefined ||
-    !isSinglePathSegment(workflowId) || !isWaitKey(key)
+    !isSinglePathSegment(at.workflowId) || !isWaitKey(at.key)
   ) return undefined;
-  return { workflowId, key, slot, number };
+  return { ...at, slot, number };
 }
 
 export function encodePendingRecord(record: PendingRecord): Uint8Array {
@@ -178,8 +209,8 @@ export function decodePendingRecord(
   if (!parsed.success) return { kind: "unreadable" };
   const record = parsed.data;
   if (
-    record.workflowId !== expected.workflowId ||
-    record.key !== expected.key || record.slot !== expected.slot ||
+    !sameScopedWaitKey(scopedWaitKey(record), expected) ||
+    record.slot !== expected.slot ||
     record.number !== expected.number
   ) return { kind: "unreadable" };
   if (
@@ -210,7 +241,11 @@ export interface PendingSignalRecords {
     at: PendingAddress,
   ): Promise<StoredWaitRecord<PendingRecord>>;
 
-  listPendingAddresses(): Promise<PendingAddress[]>;
+  /** every pending record's address, or only those of one item */
+  listPendingAddresses(at?: ScopedWaitKey): Promise<PendingAddress[]>;
+
+  /** read from names alone: the scope hashes of one key with a pending record */
+  listPendingScopes(workflowId: string, key: string): Promise<Set<string>>;
 
   removePendingRecord(at: PendingAddress): Promise<void>;
 
@@ -222,6 +257,7 @@ export interface PendingSignalTaken {
   readonly workflowId: string;
   readonly runId: string;
   readonly key: string;
+  readonly scope?: string;
   readonly receiptId: string;
 }
 
@@ -249,7 +285,8 @@ export function earliestReceipt(claimedAt: Date, acceptEarly: number): string {
 }
 
 export function isPendingHeld(pending: PendingSignal, now: Date): boolean {
-  return now.getTime() <= heldUntil(pending).getTime();
+  return pending.forRun !== undefined ||
+    now.getTime() <= heldUntil(pending).getTime();
 }
 
 export function heldUntil(pending: PendingSignal): Date {
@@ -259,10 +296,11 @@ export function heldUntil(pending: PendingSignal): Date {
 }
 
 export function isReceivedForWait(
-  pending: Pick<PendingSignal, "slot" | "receivedAt">,
-  wait: { early: WaitEarly; deadline: string },
+  pending: Pick<PendingSignal, "slot" | "receivedAt" | "forRun">,
+  wait: { early: WaitEarly; deadline: string; runId?: string },
 ): boolean {
   if (!earlySlots(wait.early).includes(pending.slot)) return false;
+  if (pending.forRun !== undefined) return pending.forRun === wait.runId;
   const received = new Date(pending.receivedAt).getTime();
   return received >= new Date(wait.early.from).getTime() &&
     received <= new Date(wait.deadline).getTime();
@@ -276,9 +314,10 @@ export function pendingOutcome(
   pending: PendingSignal,
   ref: EarlyWaitRef,
 ): AcceptedWaitOutcome | undefined {
-  if (pending.workflowId !== ref.workflowId || pending.key !== ref.key) {
-    return undefined;
-  }
+  if (
+    pending.workflowId !== ref.workflowId || pending.key !== ref.key ||
+    pending.scope !== ref.scope
+  ) return undefined;
   if (
     pending.authorizedFor !== undefined &&
     pending.authorizedFor !== ref.workflowName
@@ -306,6 +345,7 @@ export function pendingOutcome(
       ...(pending.idempotencyKey !== undefined
         ? { idempotencyKey: pending.idempotencyKey }
         : {}),
+      ...(pending.chain !== undefined ? { chain: { ...pending.chain } } : {}),
       heldAsPending: true,
     },
     payload: validation.payload,
@@ -318,8 +358,7 @@ export async function applicablePendingOutcome(
 ): Promise<AcceptedWaitOutcome | undefined> {
   for (const slot of earlySlots(ref.early)) {
     const highest = await store.highestPendingRecord({
-      workflowId: ref.workflowId,
-      key: ref.key,
+      ...scopedWaitKey(ref),
       slot,
     });
     if (highest.kind !== "found" || highest.record.kind !== "pending") {
@@ -353,6 +392,7 @@ export async function takePendingSignal(
         workflowId: ref.workflowId,
         runId: ref.runId,
         key: ref.key,
+        ...(ref.scope !== undefined ? { scope: ref.scope } : {}),
         receiptId: outcome.receipt.id,
       });
     } catch {

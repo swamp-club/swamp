@@ -35,6 +35,7 @@ export const CONTROL_PLANE_MODEL_TYPES: readonly string[] = [
   "swamp/group",
   "swamp/integration",
   "swamp/delegation",
+  "swamp/policy-release",
 ];
 
 /**
@@ -61,6 +62,37 @@ export function normalizeModelTypeName(type: string): string | null {
   return stripped.length > 0 ? stripped : null;
 }
 
+/**
+ * a definition of these may share its name with one of another type: swamp
+ * creates them through a lookup by type and name together, which never sees
+ * the other. A name of any other type is held against every type
+ */
+export const TYPES_NAMED_WITHIN_TYPE: readonly string[] = [
+  // a hub's member, under the member's name
+  "swamp/serve-member",
+  // that member's shares, under the same name
+  "swamp/serve-share",
+  // under a name built from the worker's
+  "swamp/worker",
+  // one of each per namespace, under a fixed name a user may also have chosen
+  "swamp/step-lease",
+  "swamp/pending-dispatch",
+  "swamp/policy-release",
+  // under a name serve derives from the principal
+  "swamp/delegation",
+  // made at a sign-in, or by a user under a name of their choice
+  "swamp/server-token",
+  // read from the grants file and the admin list, or made by a user
+  "swamp/grant",
+  // under the name of what it connects to
+  "swamp/integration",
+];
+
+export function isNamedWithinType(type: string): boolean {
+  const normalized = normalizeModelTypeName(type);
+  return normalized !== null && TYPES_NAMED_WITHIN_TYPE.includes(normalized);
+}
+
 const INTEGRATION_TYPE = "swamp/integration";
 
 /** changes without a grant reload, so its commits must never reload the policy */
@@ -78,4 +110,21 @@ export function isDelegationModelType(type: string): boolean {
 export function isControlPlaneModelType(type: string): boolean {
   const normalized = normalizeModelTypeName(type);
   return normalized !== null && CONTROL_PLANE_MODEL_TYPES.includes(normalized);
+}
+
+export const POLICY_RELEASE_SERVE_ONLY =
+  "The policy release is serve's own record of the policy it enforces; only a leading serve writes it, and it can't be deleted or renamed";
+
+export function isPolicyReleaseModelType(type: string): boolean {
+  return normalizeModelTypeName(type) === "swamp/policy-release";
+}
+
+export function isGrantModelType(type: string): boolean {
+  return normalizeModelTypeName(type) === "swamp/grant";
+}
+
+/** the records a policy snapshot is built from */
+export function isPolicyModelType(type: string): boolean {
+  const normalized = normalizeModelTypeName(type);
+  return normalized === "swamp/grant" || normalized === "swamp/group";
 }

@@ -27,6 +27,7 @@ import {
 } from "../infrastructure/datastore_v3/v3_repo_context.ts";
 import { causeChainHoldsDatastoreOutage } from "../infrastructure/datastore_v3/datastore_outage.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
+import type { CatalogStore } from "../infrastructure/persistence/catalog_store.ts";
 
 /**
  * commits a sync could not confirm fail the command: they are saved but not yet
@@ -84,4 +85,12 @@ export async function followServeCompactionAtCommandEnd(
     getSwampLogger(["datastore", "v3"])
       .debug`Following serve's compaction at the command's end failed: ${error}`;
   }
+}
+
+/** on v3 the teardown after serve still writes the catalog, then closes it */
+export function closeServeCatalog(
+  catalogStore: Pick<CatalogStore, "close">,
+  isV3: boolean,
+): void {
+  if (!isV3) catalogStore.close();
 }

@@ -41,6 +41,14 @@ export const DATASTORE_ROUTES: readonly CommandRoute[] = [
       (await import("./datastore_status.ts")).datastoreStatusCommand,
   },
   {
+    name: "log",
+    aliases: [],
+    hidden: false,
+    module: "src/cli/commands/datastore_log.ts",
+    needsFullTree: false,
+    load: async () => (await import("./datastore_log.ts")).datastoreLogCommand,
+  },
+  {
     name: "setup",
     aliases: [],
     hidden: false,
@@ -120,6 +128,15 @@ export const DATASTORE_ROUTES: readonly CommandRoute[] = [
     load: async () =>
       (await import("./datastore_migrate_index.ts"))
         .datastoreMigrateIndexCommand,
+  },
+  {
+    name: "migrate-v3",
+    aliases: [],
+    hidden: false,
+    module: "src/cli/commands/datastore_migrate_v3.ts",
+    needsFullTree: false,
+    load: async () =>
+      (await import("./datastore_migrate_v3.ts")).datastoreMigrateV3Command,
   },
   {
     name: "catalog",

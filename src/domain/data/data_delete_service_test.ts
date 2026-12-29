@@ -38,6 +38,15 @@ class FakeDataRepository {
     version?: number;
   }> = [];
   deleteError: string | null = null;
+  strays: string[] = [];
+
+  isStrayVersion = (
+    _type: ModelType,
+    _modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<boolean> =>
+    Promise.resolve(this.strays.includes(`${dataName}@${version}`));
 
   listVersions = (
     _type: ModelType,
@@ -46,6 +55,8 @@ class FakeDataRepository {
   ): Promise<number[]> => {
     return Promise.resolve(this.versionsByName.get(dataName) ?? []);
   };
+
+  findByName = (): Promise<null> => Promise.resolve(null);
 
   findAllForModel = (
     _type: ModelType,
@@ -121,6 +132,47 @@ Deno.test("DataDeleteService.delete: deletes specific version when provided", as
   assertEquals(result.version, 2);
   assertEquals(result.versionsDeleted, 1);
   assertEquals(dataRepo.deleteCalls[0].version, 2);
+});
+
+Deno.test("DataDeleteService.delete: takes a stray version, with or without versions of its own, and no other missing one (swamp-club#6514)", async () => {
+  const { service, dataRepo } = makeService();
+  dataRepo.versionsByName.set("my-data", [1]);
+  dataRepo.strays = ["my-data@4", "empty@4"];
+
+  for (const name of ["my-data", "empty"]) {
+    const result = await service.delete("my-model", name, 4);
+    assertEquals(result.versionsDeleted, 1);
+  }
+  assertEquals(
+    dataRepo.deleteCalls.map((call) => [call.dataName, call.version]),
+    [["my-data", 4], ["empty", 4]],
+  );
+
+  const missing = 'Version 3 does not exist for "my-data"';
+  await assertRejects(
+    () => service.delete("my-model", "my-data", 3),
+    Error,
+    `${missing} (available versions: 1)`,
+  );
+  await assertRejects(
+    () => service.delete("my-model", "empty"),
+    Error,
+    'No data named "empty" exists',
+  );
+
+  // what the confirmation prompt is built from takes and refuses the same
+  for (const name of ["my-data", "empty"]) {
+    const preview = await service.previewDelete("my-model", name, {
+      version: 4,
+    });
+    assertEquals(preview.dataName, name);
+  }
+  await assertRejects(
+    () => service.previewDelete("my-model", "my-data", { version: 3 }),
+    Error,
+    missing,
+  );
+  assertEquals(dataRepo.deleteCalls.length, 2);
 });
 
 Deno.test("DataDeleteService.delete: throws when model not found", async () => {
@@ -413,6 +465,65 @@ Deno.test("DataDeleteService.delete: byId with a name rejects as model not found
   });
 });
 
+async function saveSameNamedPair(repo: YamlDefinitionRepository) {
+  const shell = Definition.create({ name: "edge-1" });
+  const other = Definition.create({ name: "edge-1" });
+  await repo.save(ModelType.create("command/shell"), shell);
+  await repo.save(ModelType.create("test/other-type"), other);
+  return { shell, other };
+}
+
+Deno.test("DataDeleteService: a type confines delete, preview and batch delete to the owner of that type", async () => {
+  await withTempDir(async (dir) => {
+    const { service, dataRepo, definitionRepo } = makeServiceWithRepo(dir);
+    const { other } = await saveSameNamedPair(definitionRepo);
+    const modelType = ModelType.create("test/other-type");
+
+    const preview = await service.previewDelete("edge-1", "my-data", {
+      modelType,
+    });
+    const deleted = await service.delete("edge-1", "my-data", undefined, {
+      modelType,
+    });
+    const batchPreview = await service.batchPreviewDelete(
+      "edge-1",
+      { kind: "all" },
+      { modelType },
+    );
+
+    assertEquals(preview.modelId, other.id);
+    assertEquals(deleted.modelId, other.id);
+    assertEquals(batchPreview.modelId, other.id);
+    assertEquals(dataRepo.deleteCalls.map((c) => c.modelId), [other.id]);
+  });
+});
+
+Deno.test("DataDeleteService: a typed delete by id with the expected name acts only on that type's owner", async () => {
+  await withTempDir(async (dir) => {
+    const { service, dataRepo, definitionRepo } = makeServiceWithRepo(dir);
+    const { shell, other } = await saveSameNamedPair(definitionRepo);
+
+    await assertRejects(
+      () =>
+        service.delete(shell.id, "my-data", undefined, {
+          byId: true,
+          expectedName: "edge-1",
+          modelType: ModelType.create("test/other-type"),
+        }),
+      Error,
+      "not found",
+    );
+    const result = await service.delete(other.id, "my-data", undefined, {
+      byId: true,
+      expectedName: "edge-1",
+      modelType: ModelType.create("test/other-type"),
+    });
+
+    assertEquals(result.modelId, other.id);
+    assertEquals(dataRepo.deleteCalls.map((c) => c.modelId), [other.id]);
+  });
+});
+
 function makeIntegrationService() {
   const dataRepo = new FakeDataRepository();
   dataRepo.versionsByName.set("integration-main", [1, 2]);
@@ -473,4 +584,31 @@ Deno.test("DataDeleteService: an ordinary behavior's data named like the record 
   assertEquals(dataRepo.deleteCalls.map((c) => c.dataName), [
     "integration-main",
   ]);
+});
+
+Deno.test("DataDeleteService: refuses every delete and preview of the policy release", async () => {
+  const dataRepo = new FakeDataRepository();
+  dataRepo.versionsByName.set("release-main", [1, 2]);
+  const definitionRepo = new FakeDefinitionRepository();
+  definitionRepo.findByNameGlobal = (name: string) =>
+    Promise.resolve({
+      definition: { id: "def-1", name },
+      type: ModelType.create("swamp/policy-release"),
+    });
+  const service = new DataDeleteService(
+    dataRepo as never,
+    definitionRepo as never,
+  );
+  for (
+    const operation of [
+      () => service.delete("rec", "release-main"),
+      () => service.delete("rec", "release-main", 1),
+      () => service.previewDelete("rec", "release-main"),
+      () => service.batchDelete("rec", { kind: "all" }),
+      () => service.batchPreviewDelete("rec", { kind: "all" }),
+    ]
+  ) {
+    await assertRejects(operation, Error, "only a leading serve writes it");
+  }
+  assertEquals(dataRepo.deleteCalls, []);
 });

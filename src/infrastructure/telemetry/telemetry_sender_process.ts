@@ -22,6 +22,7 @@ import type {
   TelemetryService,
 } from "../../domain/telemetry/telemetry_service.ts";
 import type { TelemetrySender } from "../../domain/telemetry/telemetry_sender.ts";
+import { helperProcessEnv } from "../runtime/helper_process_env.ts";
 
 export const TELEMETRY_SENDER_MARKER = "__swamp_telemetry_sender";
 export const SENDER_LOCK_FILE = "sender.lock";
@@ -34,7 +35,7 @@ export const SENDER_LINGER_MS = 30_000;
 export const SENDER_POLL_MS = 1_000;
 /** steady activity keeps resetting the linger, so a sender's life is capped */
 export const SENDER_MAX_LIFETIME_MS = 300_000;
-// the repo id may come from an evaluated expression, so it stays off argv
+// the repo id is the marker's text, so it stays off argv, which ps shows
 export const SENDER_REPO_ID_ENV = "SWAMP_TELEMETRY_SENDER_REPO_ID";
 
 export function isTelemetrySenderInvocation(args: readonly string[]): boolean {
@@ -227,9 +228,11 @@ export async function startTelemetrySender(
     (deps.launch ?? launchDetached)(
       command.command,
       [...command.prefixArgs, ...senderArgs(token, options)],
-      options.repoId !== undefined
-        ? { [SENDER_REPO_ID_ENV]: options.repoId }
-        : {},
+      helperProcessEnv(
+        options.repoId !== undefined
+          ? { [SENDER_REPO_ID_ENV]: options.repoId }
+          : {},
+      ),
     );
     return true;
   } catch (error) {

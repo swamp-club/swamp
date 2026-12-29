@@ -24,11 +24,13 @@ import {
   assertStringIncludes,
 } from "@std/assert";
 import { join } from "@std/path";
-import { waitFor } from "@swamp-club/swamp-testing";
+import { waitFor, withMockedCommand } from "@swamp-club/swamp-testing";
 import {
+  enrolledDataPlaneCapabilities,
   enrolledDataPlaneUrl,
   releaseWorkerCacheDir,
   runWorker,
+  type RunWorkerOptions,
   type WorkerStatusEvent,
 } from "./connect.ts";
 import {
@@ -36,8 +38,10 @@ import {
   RpcChannel,
   RpcError,
 } from "../domain/remote/rpc_channel.ts";
+import type { ServeProbe } from "../cli/remote_run.ts";
 import { AuthGateBlockedError } from "../domain/auth/auth_gate_blocked_error.ts";
 import {
+  ENROLL_BUSY,
   type EnrollParams,
   GATE_PASS_UNAVAILABLE,
   REMOTE_PROTOCOL_VERSION,
@@ -330,7 +334,11 @@ Deno.test("runWorker: a reconnect after a rotation presents the successor token"
 
   await done;
   assertEquals(enrollments.map((e) => e.token), ["ci.old", "ci.new"]);
-  assertEquals(enrollments[0].capabilities, [WorkerCapability.tokenRotate]);
+  assertEquals(enrollments[0].capabilities, [
+    WorkerCapability.tokenRotate,
+    WorkerCapability.enrollBusy,
+    WorkerCapability.dispatchResume,
+  ]);
 });
 
 Deno.test("runWorker: a stable cache directory keeps the machine id across restarts", async () => {
@@ -409,8 +417,8 @@ class RejectingSocket {
   onclose: ((event: CloseEvent | Event | undefined) => void) | null = null;
   onerror: ((event: Event) => void) | null = null;
 
-  constructor(readonly errorMessage?: string) {
-    queueMicrotask(() => {
+  constructor(readonly errorMessage?: string, afterMs?: number) {
+    const reject = () => {
       if (this.errorMessage) {
         const event = new ErrorEvent("error", {
           message: this.errorMessage,
@@ -418,14 +426,19 @@ class RejectingSocket {
         this.onerror?.(event);
       }
       this.onclose?.(undefined);
-    });
+    };
+    if (afterMs === undefined) queueMicrotask(reject);
+    else setTimeout(reject, afterMs);
   }
 
   send(_data: string): void {}
   close(): void {}
 }
 
-const restarting = () => Promise.resolve(true);
+const probed = (probe: ServeProbe) => () => Promise.resolve(probe);
+const restarting = probed({ state: "restarting" });
+const unreachable = probed({ state: "unreachable" });
+const answered = probed({ state: "answered" });
 
 function fakeClock() {
   const clock = {
@@ -454,7 +467,7 @@ Deno.test("runWorker: pre-enrollment failures give up once the retry budget is s
         preEnrollRetryBudgetMs: 10_000,
         now: clock.now,
         sleep: clock.sleep,
-        isServeRestarting: restarting,
+        probeServe: restarting,
         onStatus: (event) => events.push(event),
         createSocket: () => {
           socketCount++;
@@ -506,7 +519,7 @@ Deno.test("runWorker: HTTP 401 stops after 3 consecutive attempts", async () => 
 
 Deno.test("runWorker: a failure serve is not restarting, such as a DNS failure, stops after 3 consecutive attempts", async () => {
   const clock = fakeClock();
-  const probed: string[] = [];
+  const failures: string[] = [];
   let socketCount = 0;
   const error = await assertRejects(
     () =>
@@ -516,9 +529,9 @@ Deno.test("runWorker: a failure serve is not restarting, such as a DNS failure, 
         swampVersion: "1.2.3",
         now: clock.now,
         sleep: clock.sleep,
-        isServeRestarting: (failure) => {
-          probed.push(failure);
-          return Promise.resolve(false);
+        probeServe: (failure) => {
+          failures.push(failure);
+          return unreachable();
         },
         createSocket: () => {
           socketCount++;
@@ -532,8 +545,8 @@ Deno.test("runWorker: a failure serve is not restarting, such as a DNS failure, 
   assertStringIncludes(error.message, "3 consecutive times");
   assertStringIncludes(error.message, "dns error");
   assertEquals(socketCount, 3);
-  assertEquals(probed.length, 3);
-  assertStringIncludes(probed[0], "dns error");
+  assertEquals(failures.length, 3);
+  assertStringIncludes(failures[0], "dns error");
 });
 
 Deno.test("runWorker: a 503 at the upgrade retries until the retry budget is spent", async () => {
@@ -572,7 +585,7 @@ Deno.test("runWorker: the default retry budget names minutes when it gives up", 
         swampVersion: "1.2.3",
         now: clock.now,
         sleep: clock.sleep,
-        isServeRestarting: restarting,
+        probeServe: restarting,
         createSocket: () => new RejectingSocket() as unknown as WebSocket,
       }),
     Error,
@@ -599,7 +612,7 @@ Deno.test("runWorker: an enrolled worker rides out a serve restart longer than a
     signal: controller.signal,
     now: clock.now,
     sleep: clock.sleep,
-    isServeRestarting: restarting,
+    probeServe: restarting,
     onStatus: (event) => {
       events.push(event);
       if (event.kind !== "enrolled") return;
@@ -637,6 +650,234 @@ Deno.test("runWorker: an enrolled worker rides out a serve restart longer than a
     30_000,
     30_000,
   ]);
+});
+
+/**
+ * a worker that enrolls once, is dropped, then meets `failing`, `recoversAfter`
+ * times; with `holding`, serve has yet to confirm a dispatch's result by then
+ */
+async function dropAfterEnrolling(
+  failing: () => WebSocket,
+  options: Partial<RunWorkerOptions> & {
+    recoversAfter?: number;
+    holding?: boolean;
+  } = {},
+) {
+  const { recoversAfter, holding, ...workerOptions } = options;
+  const clock = fakeClock();
+  const controller = new AbortController();
+  let socketCount = 0;
+  let enrolled = 0;
+  let first: FakeSocket | undefined;
+  const result = await runWorker({
+    url: "ws://test:1",
+    token: "ci.s",
+    swampVersion: "1.2.3",
+    signal: controller.signal,
+    now: clock.now,
+    sleep: clock.sleep,
+    ...workerOptions,
+    onStatus: (event) => {
+      if (event.kind !== "enrolled") return;
+      if (++enrolled === 2) return controller.abort();
+      const drop = () => first!.drop();
+      if (!holding) return queueMicrotask(drop);
+      first!.orchestrator.call(WorkerMethod.dispatch, DISPATCH)
+        .then(drop, drop);
+    },
+    createSocket: () => {
+      socketCount++;
+      if (socketCount > 1 && socketCount - 2 !== recoversAfter) {
+        return failing();
+      }
+      const socket = new FakeSocket((channel) => {
+        channel.register(
+          RemoteMethod.enroll,
+          () =>
+            Promise.resolve({
+              ...enrollResult("ci"),
+              ...(holding && { resumableDispatchIds: [] }),
+            }),
+        );
+      });
+      first ??= socket;
+      return socket as unknown as WebSocket;
+    },
+  }).catch((error: Error) => error);
+  return { result, enrolled, failures: socketCount - 1, sleeps: clock.sleeps };
+}
+
+// its runner is never spawned: the failed result is what the worker holds
+const DISPATCH = {
+  dispatchId: "d-1",
+  leaseId: "l-1",
+  execution: {
+    protocolVersion: REMOTE_PROTOCOL_VERSION,
+    modelType: "test/mock",
+    modelId: "m-1",
+    methodName: "run",
+    globalArgs: {},
+    methodArgs: {},
+    definitionMeta: { id: "def-1", name: "test", version: 1, tags: {} },
+  },
+  bundleFingerprint: "builtin:test/mock",
+  environmentSnapshot: {},
+};
+
+async function dropWhileHolding(
+  failing: () => WebSocket,
+  options: Parameters<typeof dropAfterEnrolling>[1],
+) {
+  const { result } = await withMockedCommand(
+    [],
+    () =>
+      dropAfterEnrolling(failing, {
+        holding: true,
+        dispatchHoldMs: 10_000,
+        runnerCommand: { cmd: "swamp-runner", args: [] },
+        ...options,
+      }),
+  );
+  return result;
+}
+
+class SilentSocket {
+  onopen: (() => void) | null = null;
+  onclose: (() => void) | null = null;
+  send(_data: string): void {}
+  close(): void {}
+}
+
+Deno.test("runWorker: a worker holding a dispatch leaves a connect that hangs and tries again a second later", async () => {
+  const { enrolled, sleeps } = await dropWhileHolding(
+    () => new SilentSocket() as unknown as WebSocket,
+    { heldConnectTimeoutMs: 1, recoversAfter: 3 },
+  );
+  assertEquals(enrolled, 2);
+  assertEquals(sleeps, [1_000, 1_000, 1_000, 1_000]);
+});
+
+for (
+  const [askedMs, waitedMs] of [[0, 1_000], [5_000, 5_000], [30_000, 10_000]]
+) {
+  Deno.test(`runWorker: a worker holding a dispatch waits ${waitedMs} ms for a 429 that asks for ${askedMs}`, async () => {
+    const { enrolled, sleeps } = await dropWhileHolding(
+      () => new RejectingSocket("connect failed") as unknown as WebSocket,
+      {
+        probeServe: probed({ state: "limited", retryAfterMs: askedMs }),
+        random: () => 0.5,
+        recoversAfter: 2,
+      },
+    );
+    assertEquals(enrolled, 2);
+    assertEquals(sleeps, [1_000, waitedMs, waitedMs]);
+  });
+}
+
+Deno.test("runWorker: an enrolled worker rides out a network it cannot reach serve through", async () => {
+  const { enrolled, sleeps } = await dropAfterEnrolling(
+    () => new RejectingSocket() as unknown as WebSocket,
+    { probeServe: unreachable, recoversAfter: 6 },
+  );
+  assertEquals(enrolled, 2);
+  assertEquals(sleeps, [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
+});
+
+Deno.test("runWorker: an enrolled worker gives up on an unreachable serve once the retry budget is spent", async () => {
+  const { result } = await dropAfterEnrolling(
+    () => new RejectingSocket() as unknown as WebSocket,
+    { probeServe: unreachable },
+  );
+  assertInstanceOf(result, Error);
+  assertStringIncludes(result.message, "for 5m0s — giving up");
+});
+
+for (
+  const [name, message, probeServe] of [
+    ["names", "connect: Invalid status code: 401", undefined],
+    ["hides", "connect: tcp connect error", answered],
+  ] as const
+) {
+  Deno.test(`runWorker: an enrolled worker that serve refuses stops after 3 attempts when the socket error ${name} the status`, async () => {
+    const { result, failures } = await dropAfterEnrolling(
+      () => new RejectingSocket(message) as unknown as WebSocket,
+      { probeServe },
+    );
+    assertInstanceOf(result, Error);
+    assertStringIncludes(result.message, "3 consecutive times");
+    assertEquals(failures, 3);
+  });
+}
+
+Deno.test("runWorker: an enrolled worker waits out a 429 for as long as it asks", async () => {
+  const { enrolled, sleeps } = await dropAfterEnrolling(
+    () => new RejectingSocket("connect failed") as unknown as WebSocket,
+    {
+      probeServe: probed({ state: "limited", retryAfterMs: 5_000 }),
+      random: () => 0.5,
+      recoversAfter: 4,
+    },
+  );
+  assertEquals(enrolled, 2);
+  assertEquals(sleeps, [1_000, 7_500, 7_500, 7_500, 7_500]);
+});
+
+Deno.test("runWorker: a 429 between refusals does not keep a refused worker alive", async () => {
+  const states = ["answered", "limited"] as const;
+  let attempt = 0;
+  const { result, failures } = await dropAfterEnrolling(
+    () => new RejectingSocket("connect failed") as unknown as WebSocket,
+    { probeServe: () => Promise.resolve({ state: states[attempt++ % 2] }) },
+  );
+  assertInstanceOf(result, Error);
+  assertStringIncludes(result.message, "3 consecutive times");
+  assertEquals(failures, 5);
+});
+
+Deno.test("runWorker: a first connection met with a 429 stops after 3 attempts", async () => {
+  const clock = fakeClock();
+  await assertRejects(
+    () =>
+      runWorker({
+        url: "ws://test:1",
+        token: "ci.s",
+        swampVersion: "1.2.3",
+        now: clock.now,
+        sleep: clock.sleep,
+        probeServe: probed({ state: "limited", retryAfterMs: 5_000 }),
+        createSocket: () =>
+          new RejectingSocket("connect failed") as unknown as WebSocket,
+      }),
+    Error,
+    "3 consecutive times",
+  );
+  assertEquals(clock.sleeps, [1_000, 2_000]);
+});
+
+Deno.test("runWorker: a worker that holds nothing waits for a slow connect", async () => {
+  const { result, failures } = await dropAfterEnrolling(
+    () => new RejectingSocket("connect failed", 20) as unknown as WebSocket,
+    { probeServe: answered, heldConnectTimeoutMs: 1 },
+  );
+  assertInstanceOf(result, Error);
+  assertStringIncludes(result.message, "connect failed");
+  assertEquals(failures, 3);
+});
+
+Deno.test("runWorker: an enrolled worker whose token was revoked while it was away stops at the first answer", async () => {
+  const { result, failures } = await dropAfterEnrolling(
+    () =>
+      rejectingEnroll(
+        new RpcError({
+          code: "token_revoked",
+          message: "Enrollment token 'ci' has been revoked",
+        }),
+      ),
+    { probeServe: unreachable },
+  );
+  assertInstanceOf(result, Error);
+  assertStringIncludes(result.message, "revoked");
+  assertEquals(failures, 1);
 });
 
 Deno.test("runWorker: 'does not exist' enrollment failure stops immediately", async () => {
@@ -681,7 +922,7 @@ Deno.test("runWorker: the retry budget restarts after a successful enrollment", 
     preEnrollRetryBudgetMs: 10_000,
     now: clock.now,
     sleep: clock.sleep,
-    isServeRestarting: restarting,
+    probeServe: restarting,
     onStatus: (event) => {
       events.push(event);
       if (event.kind !== "enrolled") return;
@@ -765,6 +1006,30 @@ Deno.test("runWorker: a coded permanent rejection stops the loop", async () => {
       }),
     Error,
   );
+  assertEquals(events.at(-1)?.kind, "stopped");
+});
+
+Deno.test("runWorker: a refused label stops the loop instead of retrying", async () => {
+  const events: WorkerStatusEvent[] = [];
+  await assertRejects(
+    () =>
+      runWorker({
+        url: "ws://test:1",
+        token: "ci.s",
+        swampVersion: "1.2.3",
+        onStatus: (event) => events.push(event),
+        createSocket: () =>
+          rejectingEnroll(
+            new RpcError({
+              code: "label_conflict",
+              message:
+                "Enrollment token 'ci': label conflicts with the token: it binds 'fleet' to 'b'; drop that label or offer that value",
+            }),
+          ),
+      }),
+    Error,
+  );
+  assertEquals(events.some((e) => e.kind === "retrying"), false);
   assertEquals(events.at(-1)?.kind, "stopped");
 });
 
@@ -1210,4 +1475,148 @@ Deno.test("enrolledDataPlaneUrl: only the origin of an explicit data plane URL i
     ),
     "https://dp:9443/",
   );
+});
+
+Deno.test("enrolledDataPlaneCapabilities: an orchestrator that sends none, or no list, offers none", () => {
+  assertEquals(enrolledDataPlaneCapabilities({}), []);
+  assertEquals(
+    enrolledDataPlaneCapabilities({
+      capabilities: "data.contentRef" as unknown as string[],
+    }),
+    [],
+  );
+  assertEquals(
+    enrolledDataPlaneCapabilities({
+      capabilities: ["data.contentRef", 7 as unknown as string],
+    }),
+    ["data.contentRef"],
+  );
+});
+
+function busySocket(details: unknown): WebSocket {
+  return new FakeSocket((channel) => {
+    channel.register(
+      RemoteMethod.enroll,
+      () =>
+        Promise.reject(
+          new RpcError({ code: ENROLL_BUSY, message: "busy", details }),
+        ),
+    );
+  }) as unknown as WebSocket;
+}
+
+Deno.test("runWorker: a busy serve is waited out for as long as it asks plus jitter, and never counts as a failure", async () => {
+  const clock = fakeClock();
+  const controller = new AbortController();
+  let sockets = 0;
+  const jitter = [0, 0.5, 1, 0, 0];
+  await runWorker({
+    url: "ws://test:1",
+    token: "ci.s",
+    swampVersion: "1.2.3",
+    signal: controller.signal,
+    now: clock.now,
+    sleep: clock.sleep,
+    random: () => jitter.shift()!,
+    probeServe: answered,
+    onStatus: (event) => {
+      if (event.kind === "enrolled") controller.abort();
+    },
+    createSocket: () => {
+      if (++sockets <= 5) return busySocket({ retryAfterMs: 5_000 });
+      return new FakeSocket((channel) => {
+        channel.register(
+          RemoteMethod.enroll,
+          () => Promise.resolve(enrollResult("ci")),
+        );
+      }) as unknown as WebSocket;
+    },
+  });
+  assertEquals(sockets, 6);
+  assertEquals(clock.sleeps, [5_000, 7_500, 10_000, 5_000, 5_000]);
+});
+
+Deno.test("runWorker: a serve that stays busy is given up on when the retry budget is spent", async () => {
+  const clock = fakeClock();
+  const error = await assertRejects(
+    () =>
+      runWorker({
+        url: "ws://test:1",
+        token: "ci.s",
+        swampVersion: "1.2.3",
+        preEnrollRetryBudgetMs: 12_000,
+        now: clock.now,
+        sleep: clock.sleep,
+        random: () => 0,
+        probeServe: answered,
+        createSocket: () => busySocket({ retryAfterMs: 5_000 }),
+      }),
+    Error,
+  );
+  assertStringIncludes(error.message, "for 12s — giving up");
+  assertEquals(clock.sleeps, [5_000, 5_000, 2_000]);
+});
+
+Deno.test("runWorker: a busy delay is bounded, and a malformed one falls back to the backoff", async () => {
+  for (
+    const [details, expected] of [
+      [{ retryAfterMs: 1 }, 1_000],
+      [{ retryAfterMs: 9e9 }, 30_000],
+      [{ retryAfterMs: "soon" }, 1_000],
+      [undefined, 1_000],
+    ] as const
+  ) {
+    const clock = fakeClock();
+    await assertRejects(() =>
+      runWorker({
+        url: "ws://test:1",
+        token: "ci.s",
+        swampVersion: "1.2.3",
+        preEnrollRetryBudgetMs: 60_000,
+        now: clock.now,
+        sleep: clock.sleep,
+        random: () => 0,
+        probeServe: answered,
+        createSocket: () => busySocket(details),
+      })
+    );
+    assertEquals(clock.sleeps[0], expected);
+  }
+});
+
+Deno.test("runWorker: declares and answers event sources only when told to run them", async () => {
+  for (const eventSources of [undefined, true]) {
+    let declared: readonly string[] = [];
+    let answer: unknown;
+    let socket: FakeSocket | null = null;
+    await runWorker({
+      url: "ws://test:1",
+      token: "ci.s",
+      swampVersion: "1.2.3",
+      reconnect: false,
+      eventSources,
+      onStatus: (event) => {
+        if (event.kind !== "enrolled") return;
+        socket!.orchestrator.call(WorkerMethod.runSource, {}).catch((error) => {
+          answer = codeOf(error);
+          socket!.drop();
+        });
+      },
+      createSocket: () => {
+        socket = new FakeSocket((channel) => {
+          channel.register(RemoteMethod.enroll, (params) => {
+            declared = (params as EnrollParams).capabilities ?? [];
+            return Promise.resolve(enrollResult("ci"));
+          });
+        });
+        return socket as unknown as WebSocket;
+      },
+    });
+    assertEquals(
+      declared.includes(WorkerCapability.eventSource),
+      eventSources === true,
+    );
+    // unparsable params: the handler exists and refused them itself
+    assertEquals(answer, eventSources ? "handler_failed" : "unknown_method");
+  }
 });

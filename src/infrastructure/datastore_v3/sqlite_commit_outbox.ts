@@ -50,7 +50,8 @@ import {
   parseProcessIdentity,
   type ProcessIdentity,
 } from "../../domain/datastore_v3/process_liveness.ts";
-import { useWalJournal } from "./sqlite_wal.ts";
+import { useWalJournal } from "../persistence/sqlite_wal.ts";
+import { withSyncSpan } from "../tracing/tracer.ts";
 
 export const COMMIT_OUTBOX_SCHEMA_NEWER_CODE =
   "datastore_v3_outbox_schema_newer";
@@ -157,6 +158,18 @@ const MIGRATIONS: readonly string[] = [
 ];
 
 export const COMMIT_OUTBOX_SCHEMA_VERSION = MIGRATIONS.length;
+
+const STAGED_CHUNKS_TABLE = `
+  CREATE TABLE IF NOT EXISTS outbox_staged (
+    stager TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    staged_at INTEGER NOT NULL,
+    PRIMARY KEY (stager, sha256)
+  ) STRICT, WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS outbox_staged_by_hash
+    ON outbox_staged (namespace, sha256);
+`;
 
 const REF_LOOKUP_PAGE = 500;
 
@@ -274,7 +287,10 @@ export class SqliteCommitOutbox implements CommitOutbox {
       if (group.length === 1) {
         const [{ preparation, process, resolve, reject }] = group;
         try {
-          this.#writeSync((db) => this.#insertEntry(db, preparation, process));
+          this.#preparedSync(
+            1,
+            (db) => this.#insertEntry(db, preparation, process),
+          );
           resolve();
         } catch (error) {
           reject(error);
@@ -283,7 +299,7 @@ export class SqliteCommitOutbox implements CommitOutbox {
       }
       const failed = new Map<PendingPrepare, unknown>();
       try {
-        this.#writeSync((db) => {
+        this.#preparedSync(group.length, (db) => {
           for (const pending of group) {
             db.exec(`SAVEPOINT ${PREPARE_SAVEPOINT}`);
             try {
@@ -584,6 +600,34 @@ export class SqliteCommitOutbox implements CommitOutbox {
   }
 
   // deno-lint-ignore require-await
+  async renumberedAway(
+    namespace: string,
+  ): Promise<{ partition: string; name: string; from: number }[]> {
+    const rows = this.#read((db) =>
+      db.prepare(
+        "SELECT partition, carry FROM outbox_landed_offline WHERE namespace = ? AND carry IS NOT NULL ORDER BY partition, landed_at, txn_id",
+      ).all(namespace) as { partition: string; carry: string }[]
+    ) ?? [];
+    const found = new Map<
+      string,
+      { partition: string; name: string; from: number }
+    >();
+    for (const row of rows) {
+      for (
+        const { name, from, to } of parseRebaseCarry(row.carry)?.versions ?? []
+      ) {
+        if (from === to) continue;
+        found.set(`${row.partition}\0${name}\0${from}`, {
+          partition: row.partition,
+          name,
+          from,
+        });
+      }
+    }
+    return [...found.values()];
+  }
+
+  // deno-lint-ignore require-await
   async landedOfflineTxnIds(
     namespace: string,
     partition: string,
@@ -604,6 +648,15 @@ export class SqliteCommitOutbox implements CommitOutbox {
           "WHERE namespace = ? AND partition = ? AND txn_id = ? " +
           "AND sent_maybe_at IS NULL",
       ).run(at, key.namespace, key.partition, key.txnId);
+    }, { create: false });
+  }
+
+  clearSentMaybe(key: OutboxKey): Promise<void> {
+    return this.#write((db) => {
+      db.prepare(
+        "UPDATE outbox_entries SET sent_maybe_at = NULL " +
+          "WHERE namespace = ? AND partition = ? AND txn_id = ?",
+      ).run(key.namespace, key.partition, key.txnId);
     }, { create: false });
   }
 
@@ -667,6 +720,24 @@ export class SqliteCommitOutbox implements CommitOutbox {
       ).get(namespace, partition, name) as { high: number | null } | undefined
     );
     return row?.high ?? 0;
+  }
+
+  // deno-lint-ignore require-await
+  async holdsQueuedVersion(
+    namespace: string,
+    partition: string,
+    name: string,
+    version: number,
+  ): Promise<boolean> {
+    return this.#read((db) =>
+      db.prepare(
+        "SELECT 1 AS found FROM outbox_versions AS version " +
+          "JOIN outbox_entries AS entry ON entry.sequence = version.sequence " +
+          "WHERE entry.namespace = ? AND entry.partition = ? " +
+          "AND (entry.state IS NOT NULL OR entry.abandoned_at IS NULL) " +
+          "AND version.name = ? AND version.version = ? LIMIT 1",
+      ).get(namespace, partition, name, version) !== undefined
+    ) ?? false;
   }
 
   notePendingFence(fence: number): Promise<void> {
@@ -764,6 +835,56 @@ export class SqliteCommitOutbox implements CommitOutbox {
     return found;
   }
 
+  stageChunks(
+    stager: string,
+    namespace: string,
+    hashes: readonly string[],
+  ): Promise<void> {
+    if (hashes.length === 0) return Promise.resolve();
+    const at = this.#clock().getTime();
+    // a power cut also ends the stager, whose chunks then need no keeping
+    return this.#write((db) => {
+      const insert = db.prepare(
+        "INSERT OR IGNORE INTO outbox_staged (stager, namespace, sha256, staged_at) VALUES (?, ?, ?, ?)",
+      );
+      for (const sha256 of hashes) insert.run(stager, namespace, sha256, at);
+    }, { durable: false });
+  }
+
+  unstageChunks(stager: string): Promise<void> {
+    return this.#write((db) => {
+      db.prepare("DELETE FROM outbox_staged WHERE stager = ?").run(stager);
+    }, { create: false, durable: false });
+  }
+
+  // deno-lint-ignore require-await
+  async stagedChunks(
+    namespace: string,
+    hashes: readonly string[],
+    since: number,
+  ): Promise<Set<string>> {
+    const found = new Set<string>();
+    if (hashes.length === 0) return found;
+    this.#read((db) => {
+      for (let at = 0; at < hashes.length; at += REF_LOOKUP_PAGE) {
+        const page = hashes.slice(at, at + REF_LOOKUP_PAGE);
+        const rows = db.prepare(
+          `SELECT DISTINCT sha256 FROM outbox_staged WHERE namespace = ? AND staged_at >= ? AND sha256 IN (${
+            page.map(() => "?").join(", ")
+          })`,
+        ).all(namespace, since, ...page) as { sha256: string }[];
+        for (const row of rows) found.add(row.sha256);
+      }
+    });
+    return found;
+  }
+
+  pruneStagedChunks(before: number): Promise<void> {
+    return this.#write((db) => {
+      db.prepare("DELETE FROM outbox_staged WHERE staged_at < ?").run(before);
+    }, { create: false, durable: false });
+  }
+
   // deno-lint-ignore require-await
   async sweepState(now: number): Promise<SweepState> {
     const row = this.#read((db) =>
@@ -829,6 +950,15 @@ export class SqliteCommitOutbox implements CommitOutbox {
     } catch (error) {
       return Promise.reject(error);
     }
+  }
+
+  /** one fsync for the prepares it writes; the span counts them */
+  #preparedSync<T>(prepares: number, body: (db: DatabaseSync) => T): T {
+    return withSyncSpan(
+      "swamp.datastore.v3.outbox.prepare_fsync",
+      { "swamp.datastore.v3.prepares": prepares },
+      () => this.#writeSync(body),
+    );
   }
 
   #writeSync<T>(
@@ -920,6 +1050,9 @@ function openOutboxDatabase(path: string): DatabaseSync {
     useWalJournal(db);
     db.exec("PRAGMA synchronous=FULL");
     migrate(db, path);
+    // outside the migrations, so an older swamp still opens the outbox: one
+    // that ignores staged names leaves the writer's own re-store after a sweep
+    db.exec(STAGED_CHUNKS_TABLE);
     return db;
   } catch (error) {
     db.close();

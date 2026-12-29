@@ -17,9 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { dirname, join } from "@std/path";
-import { writeHostedWorkspaceStatus } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
+import {
+  writeHostedWorkspaceFacts,
+  writeHostedWorkspaceRetry,
+  writeHostedWorkspaceStatus,
+} from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
 import { assertCompletes, collect } from "../testing.ts";
 import { hostedWorkspaceCreate } from "./create.ts";
 import {
@@ -170,4 +174,106 @@ Deno.test("hostedWorkspaceList: lists only registered repos, never a folder in t
     done.data.workspaces.map((w) => [w.name, w.owner, w.wanted]),
     [["outside", "operator", "suspended"]],
   );
+});
+
+Deno.test("hostedWorkspaceList: a gated root says who holds each workspace, and an ungated one does not", async () => {
+  await using host = await testHost();
+  const gated = host.deps({ attachedStart: true });
+  await collect(hostedWorkspaceCreate(ctx, gated, {
+    name: "edge-dns",
+    caller: ALICE,
+    access: OAUTH_ACCESS,
+  }));
+  const listed = async (deps: typeof gated) => {
+    const events = await collect(hostedWorkspaceList(ctx, deps));
+    const last = events.at(-1);
+    assert(last?.kind === "completed");
+    return last.data.workspaces.map((summary) => ({ ...summary }));
+  };
+  await writeHostedWorkspaceStatus(host.dir, "edge-dns", {
+    state: "stopped",
+    wanted: "active",
+    restarts: 0,
+    reason: null,
+    updatedAt: "2026-11-17T11:00:00.000Z",
+  });
+  assertEquals(
+    (await listed(gated)).map((
+      { name, start, heldBy, changedAt, observedAt, retryAt },
+    ) => ({
+      name,
+      start,
+      heldBy,
+      changedAt,
+      observedAt,
+      retryAt,
+    })),
+    [{
+      name: "edge-dns",
+      start: null,
+      heldBy: "not_running",
+      changedAt: "2026-11-17T10:00:01.000Z",
+      observedAt: "2026-11-17T11:00:00.000Z",
+      retryAt: null,
+    }],
+  );
+  const updatedAt = "2026-11-17T10:00:02.000Z";
+  await writeHostedWorkspaceRetry(host.dir, "edge-dns", {
+    retryAt: "2026-11-17T10:00:10.000Z",
+    updatedAt,
+  });
+  await writeHostedWorkspaceStatus(host.dir, "edge-dns", {
+    state: "backoff",
+    wanted: "active",
+    restarts: 1,
+    reason: "exited with code 1",
+    updatedAt,
+  });
+  await writeHostedWorkspaceFacts(host.dir, "edge-dns", updatedAt, {
+    authMode: "token",
+    upSince: null,
+    lastExit: null,
+    refusal: null,
+  });
+  assertEquals(
+    (await listed(gated)).map(({ retryAt, authMode }) => [retryAt, authMode]),
+    [["2026-11-17T10:00:10.000Z", "token"]],
+  );
+  for (const summary of await listed(host.deps())) {
+    for (
+      const key of ["start", "heldBy", "changedAt", "observedAt", "retryAt"]
+    ) {
+      assert(!(key in summary), `${key} is sent`);
+    }
+  }
+});
+
+Deno.test("hostedWorkspaceList: never names a creator, a folder or a fact other than the auth mode, which only get sends", async () => {
+  await using host = await testHost();
+  const gated = host.deps({ attachedStart: true });
+  await collect(hostedWorkspaceCreate(ctx, gated, {
+    name: "edge-dns",
+    caller: ALICE,
+    access: OAUTH_ACCESS,
+  }));
+  for (const deps of [gated, host.deps()]) {
+    const events = await collect(hostedWorkspaceList(ctx, deps));
+    const last = events.at(-1);
+    assert(last?.kind === "completed");
+    assertEquals(last.data.workspaces.length, 1);
+    for (const summary of last.data.workspaces) {
+      for (
+        const key of [
+          "creator",
+          "folder",
+          "upSince",
+          "lastExit",
+          "refusal",
+          "registeredAt",
+          "repo",
+        ]
+      ) assert(!(key in summary), `${key} is sent`);
+      assertEquals("authMode" in summary, deps === gated);
+    }
+  }
 });

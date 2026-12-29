@@ -180,6 +180,11 @@ for (const missing of [MISSING_NAME, MISSING_ID]) {
           "workflow_reject_failed",
         ],
         [
+          "workflow.recover",
+          { workflowIdOrName: missing },
+          "workflow_recover_failed",
+        ],
+        [
           "workflow.resume",
           { workflowIdOrName: missing },
           "workflow_resume_failed",

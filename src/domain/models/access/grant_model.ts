@@ -28,7 +28,10 @@ import {
 } from "../model.ts";
 import { type Action, ActionSchema } from "../../access/action.ts";
 import { type Effect, EffectSchema } from "../../access/effect.ts";
-import { GrantSourceSchema } from "../../access/grant_source.ts";
+import {
+  GrantSourceSchema,
+  managedGrantChangeRefusal,
+} from "../../access/grant_source.ts";
 import {
   parseResourceSelector,
   type ResourceSelector,
@@ -173,7 +176,7 @@ const CreateArgsSchema = z.object({
   effect: EffectSchema,
   actions: z.array(ActionSchema).min(1),
   resourceKind: z.string().min(1).describe(
-    'Resource kind: "workflow", "model", "data", "access", "vault", or "workspace"',
+    'Resource kind: "workflow", "model", "data", "access", "vault", "workspace", or "workspace-log"',
   ),
   resourcePattern: z.string().min(1).describe(
     'Resource pattern (e.g. "@acme/*", "@acme/deploy")',
@@ -185,10 +188,18 @@ const CreateArgsSchema = z.object({
     "Optional list of method names this grant applies to (omit for all methods)",
   ),
   source: GrantSourceSchema,
-  createdBy: z.string().min(1).describe(
-    'Principal who created this grant (e.g. "user:adam")',
+  createdBy: z.string().optional().describe(
+    "Ignored for compatibility. The run initiator identifies the creator.",
   ),
 });
+
+export function grantCreator(
+  initiatedBy: string | undefined,
+): Grant["createdBy"] {
+  return initiatedBy && initiatedBy !== "ghost"
+    ? parsePrincipal(initiatedBy)
+    : { kind: "user", id: "local" };
+}
 
 async function create(
   args: z.infer<typeof CreateArgsSchema>,
@@ -201,8 +212,15 @@ async function create(
     );
   }
 
+  const managed = managedGrantChangeRefusal(null, args);
+  if (managed) {
+    throw new Error(
+      `Grant '${context.definition.name}' cannot be created: ${managed}`,
+    );
+  }
+
   const { subject, resource, warnings } = checkGrantCreateInputs(args);
-  const createdBy = parsePrincipal(args.createdBy);
+  const createdBy = grantCreator(context.initiatedBy);
   for (const finding of warnings) {
     context.logger.warn`${finding.message}`;
   }
@@ -242,6 +260,10 @@ async function revoke(
   }
 
   const revoked: Grant = { ...grant, state: "revoked" };
+  const managed = managedGrantChangeRefusal(grant, revoked);
+  if (managed) {
+    throw new Error(`Grant ${grant.id} cannot be revoked: ${managed}`);
+  }
   const handle = await context.writeResource!(
     "grant",
     GRANT_DATA_NAME,

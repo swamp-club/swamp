@@ -74,6 +74,7 @@ const PINNED_DOMAIN_INFRA_EDGES: readonly string[] = [
   "src/domain/expressions/model_resolver.ts -> src/infrastructure/persistence/yaml_output_repository.ts",
   "src/domain/expressions/model_resolver.ts -> src/infrastructure/vaults/vault_refresh.ts",
   "src/domain/extensions/bundle_location.ts -> src/infrastructure/persistence/canonicalize_path.ts",
+  "src/domain/extensions/bundle_module.ts -> src/infrastructure/runtime/process_runtime.ts",
   "src/domain/extensions/datastore_kind_adapter.ts -> src/infrastructure/persistence/extension_catalog_store.ts",
   "src/domain/extensions/datastore_kind_adapter.ts -> src/infrastructure/persistence/paths.ts",
   "src/domain/extensions/extension.ts -> src/infrastructure/persistence/canonicalize_path.ts",
@@ -84,6 +85,7 @@ const PINNED_DOMAIN_INFRA_EDGES: readonly string[] = [
   "src/domain/extensions/extension_loader.ts -> src/infrastructure/persistence/paths.ts",
   "src/domain/extensions/extension_loader.ts -> src/infrastructure/persistence/safe_path.ts",
   "src/domain/extensions/kind_adapter.ts -> src/infrastructure/persistence/extension_catalog_store.ts",
+  "src/domain/extensions/loaded_bundles.ts -> src/infrastructure/runtime/process_runtime.ts",
   "src/domain/extensions/model_kind_adapter.ts -> src/infrastructure/persistence/canonicalize_path.ts",
   "src/domain/extensions/model_kind_adapter.ts -> src/infrastructure/persistence/extension_catalog_store.ts",
   "src/domain/extensions/model_kind_adapter.ts -> src/infrastructure/persistence/paths.ts",
@@ -98,6 +100,7 @@ const PINNED_DOMAIN_INFRA_EDGES: readonly string[] = [
   "src/domain/extensions/webhook_kind_adapter.ts -> src/infrastructure/persistence/paths.ts",
   "src/domain/models/access/grant_model.ts -> src/infrastructure/cel/grant_condition_environment.ts",
   "src/domain/models/command/shell/shell_model.ts -> src/infrastructure/process/process_executor.ts",
+  "src/domain/models/lifecycle_runs.ts -> src/infrastructure/runtime/process_runtime.ts",
   "src/domain/repo/primary_tool.ts -> src/infrastructure/persistence/repo_marker_repository.ts",
   "src/domain/repo/repo_service.ts -> src/infrastructure/assets/skill_assets.ts",
   "src/domain/repo/repo_service.ts -> src/infrastructure/persistence/atomic_write.ts",
@@ -118,6 +121,7 @@ const PINNED_DOMAIN_INFRA_EDGES: readonly string[] = [
   "src/domain/workflows/execution_service.ts -> src/infrastructure/cel/cel_evaluator.ts",
   "src/domain/workflows/execution_service.ts -> src/infrastructure/persistence/catalog_store.ts",
   "src/domain/workflows/execution_service.ts -> src/infrastructure/persistence/paths.ts",
+  "src/domain/workflows/execution_service.ts -> src/infrastructure/persistence/repo_unit_of_work.ts",
   "src/domain/workflows/execution_service.ts -> src/infrastructure/persistence/unified_data_repository.ts",
   "src/domain/workflows/execution_service.ts -> src/infrastructure/persistence/yaml_definition_repository.ts",
   "src/domain/workflows/execution_service.ts -> src/infrastructure/persistence/yaml_evaluated_definition_repository.ts",
@@ -230,7 +234,7 @@ Deno.test(
   },
 );
 
-// only main.ts may import the CLI composition root, and only the composition
+// only cli_main.ts may import the CLI composition root, and only the composition
 // root may import the route table: any other importer pulls the whole CLI into
 // its module closure, so affectedCommands would name nearly every command
 const CLI_COMPOSITION_ROOT = "src/cli/mod.ts";

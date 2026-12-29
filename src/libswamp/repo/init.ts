@@ -38,8 +38,20 @@ import { ToolSettingsPruner } from "../../domain/repo/tool_settings_pruner.ts";
 import { enrolledTools } from "../../domain/repo/primary_tool.ts";
 import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { atomicWriteTextFile } from "../../infrastructure/persistence/atomic_write.ts";
+import {
+  CATALOG_FILES,
+  getDatastoreDirectories,
+} from "../../domain/datastore/datastore_config.ts";
+import {
+  isCheckoutLocalKey,
+  REPO_LOCAL_STREAM_SUBDIRS,
+} from "../../infrastructure/datastore_v3/record_path_guard.ts";
+import { hasDatastoreRecords } from "../../infrastructure/persistence/datastore_records.ts";
+import { initializeV3Datastore } from "../../infrastructure/datastore_v3/v3_datastore.ts";
 
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
+import { createWorkspaceDeps } from "../workspace/deps.ts";
+import { importWorkspace } from "../workspace/workspace_store.ts";
 
 export interface PrunableToolSettings {
   tool: string;
@@ -100,10 +112,57 @@ export interface RepoInitData {
   /**
    * The repository's default vault: `created` is false when a vault named
    * `default` already existed and was kept. `null` when init was told not
-   * to set one up.
+   * to set one up, or the datastore holds the vault configs (managedConfig).
    */
   vault: { name: string; type: string; created: boolean } | null;
+  /** absent when the caller does not register workspaces */
+  workspace?: RepoWorkspaceRegistration;
   tool: string | null;
+  datastoreFormat: 2 | 3;
+  /** where this init created the v3 log, relative to the repository */
+  datastorePath?: string;
+  /** why a v3 init kept format 2, when it did */
+  datastoreNotice?: string;
+}
+
+/**
+ * the repo's entry in the workspace list; registering never fails the command,
+ * so a list that can't be read or written is reported as not registered
+ */
+export type RepoWorkspaceRegistration =
+  | { registered: true; name: string; alreadyRegistered: boolean }
+  | { registered: false; reason: string };
+
+export type RegisterRepoWorkspace = (
+  path: string,
+) => Promise<{ name: string; alreadyRegistered: boolean }>;
+
+/** adds the repo to the workspace list where it is, as `swamp workspace import` does */
+export function createRepoWorkspaceRegistrar(
+  version: string,
+): RegisterRepoWorkspace {
+  // deps are built per call: a missing HOME throws there, inside the caller's catch
+  return async (path) => {
+    const { name, alreadyRegistered } = await importWorkspace(
+      createWorkspaceDeps({ version }),
+      { path },
+    );
+    return { name, alreadyRegistered };
+  };
+}
+
+async function registerRepoWorkspace(
+  ctx: LibSwampContext,
+  register: RegisterRepoWorkspace,
+  path: string,
+): Promise<RepoWorkspaceRegistration> {
+  try {
+    return { registered: true, ...await register(path) };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    ctx.logger.debug`Could not add ${path} to the workspace list: ${reason}`;
+    return { registered: false, reason };
+  }
 }
 
 export type RepoInitEvent =
@@ -128,7 +187,15 @@ export interface RepoInitInput {
    * has one; false skips it
    */
   vault?: boolean;
+  /**
+   * 3 starts a new repository on a v3 datastore kept in .swamp/commits; only a
+   * repository with no marker and no records gets one, so an existing
+   * repository and its datastore are never touched
+   */
+  datastoreFormat?: 2 | 3;
 }
+
+export const REPO_LOCAL_V3_PATH = ".swamp/commits";
 
 export interface RepoInitDeps {
   init: (
@@ -141,6 +208,12 @@ export interface RepoInitDeps {
     },
   ) => Promise<RepoInitResult>;
   findPrunableSettings?: FindPrunableSettings;
+  /** only the CLI wires this, so tests and SDK callers never write the user's list */
+  registerWorkspace?: RegisterRepoWorkspace;
+  hasMarker?: (repoDir: string) => Promise<boolean>;
+  /** starts the repository on a v3 datastore; false when .swamp holds records */
+  startV3Datastore?: (repoDir: string) => Promise<boolean>;
+  datastoreFormatOf?: (repoDir: string) => Promise<2 | 3>;
 }
 
 export function createRepoInitDeps(version: string): RepoInitDeps {
@@ -160,7 +233,65 @@ export function createRepoInitDeps(version: string): RepoInitDeps {
           : undefined,
       }),
     findPrunableSettings,
+    hasMarker: async (repoDir) =>
+      (await new RepoMarkerRepository().readUnlessEmpty(
+        RepoPath.create(repoDir),
+      )) !== null,
+    startV3Datastore: (repoDir) => startV3Datastore(repoDir, version),
+    datastoreFormatOf: async (repoDir) =>
+      (await new RepoMarkerRepository().read(RepoPath.create(repoDir)))
+          ?.datastore?.format === 3
+        ? 3
+        : 2,
   };
+}
+
+async function startV3Datastore(
+  repoDir: string,
+  version: string,
+): Promise<boolean> {
+  const subdirs = getDatastoreDirectories({ type: "filesystem", path: "" })
+    .filter((
+      subdir,
+    ) => !(REPO_LOCAL_STREAM_SUBDIRS as readonly string[]).includes(subdir));
+  if (
+    await hasDatastoreRecords(
+      join(repoDir, ".swamp"),
+      subdirs,
+      CATALOG_FILES,
+      isCheckoutLocalKey,
+    )
+  ) {
+    return false;
+  }
+  const markers = new RepoMarkerRepository();
+  const repoPath = RepoPath.create(repoDir);
+  const marker = await markers.read(repoPath);
+  if (!marker) return false;
+  const logDir = join(repoDir, REPO_LOCAL_V3_PATH);
+  // only a log this init creates may be removed if starting it fails
+  const logExisted = await Deno.lstat(logDir).then(() => true, (error) => {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  });
+  try {
+    await initializeV3Datastore(logDir, version);
+    marker.datastore = {
+      type: "filesystem",
+      path: REPO_LOCAL_V3_PATH,
+      format: 3,
+    };
+    await markers.write(repoPath, marker);
+  } catch (error) {
+    // this init wrote the marker, so a retry would read it as an existing
+    // repository and stay on v2: taking it back lets the retry start v3
+    if (!logExisted) {
+      await Deno.remove(logDir, { recursive: true }).catch(() => {});
+    }
+    await Deno.remove(markers.getMarkerPath(repoPath)).catch(() => {});
+    throw error;
+  }
+  return true;
 }
 
 export async function* repoInit(
@@ -177,6 +308,11 @@ export async function* repoInit(
       ctx.logger.debug`Initializing repository at: ${input.path}`;
 
       const repoPath = RepoPath.create(input.path);
+      // decided before init writes its marker: an existing repository keeps
+      // the datastore it has
+      const startsOnV3 = input.datastoreFormat === 3 &&
+        deps.startV3Datastore !== undefined &&
+        !(await deps.hasMarker?.(repoPath.value) ?? true);
 
       let result: RepoInitResult;
       try {
@@ -197,6 +333,31 @@ export async function* repoInit(
       }
 
       ctx.logger.debug`Repository initialized: ${result.path}`;
+      let datastoreFormat: 2 | 3 = 2;
+      let datastoreNotice: string | undefined;
+      let createdV3 = false;
+      if (!startsOnV3) {
+        datastoreFormat = await deps.datastoreFormatOf?.(result.path) ?? 2;
+      } else {
+        try {
+          if (await deps.startV3Datastore!(result.path)) {
+            datastoreFormat = 3;
+            createdV3 = true;
+          } else {
+            datastoreNotice = "This directory's .swamp already holds " +
+              "records, so the repository stays on format 2. To move it to " +
+              "v3, run `swamp datastore migrate-v3`.";
+          }
+        } catch (error) {
+          yield {
+            kind: "error",
+            error: validationFailed(
+              error instanceof Error ? error.message : String(error),
+            ),
+          };
+          return;
+        }
+      }
 
       const data: RepoInitData = {
         path: result.path,
@@ -214,7 +375,19 @@ export async function* repoInit(
           result.path,
         ),
         vault: result.vault,
+        ...(deps.registerWorkspace
+          ? {
+            workspace: await registerRepoWorkspace(
+              ctx,
+              deps.registerWorkspace,
+              result.path,
+            ),
+          }
+          : {}),
         tool: legacyToolField(result.tools),
+        datastoreFormat,
+        ...(datastoreNotice ? { datastoreNotice } : {}),
+        ...(createdV3 ? { datastorePath: REPO_LOCAL_V3_PATH } : {}),
       };
 
       yield { kind: "completed", data };
@@ -285,6 +458,8 @@ export interface RepoUpgradeData {
    */
   installSkipped: boolean;
   installSkippedReason?: string;
+  /** absent when the caller does not register workspaces */
+  workspace?: RepoWorkspaceRegistration;
   tool: string | null;
 }
 
@@ -337,6 +512,8 @@ export interface RepoUpgradeDeps {
     },
   ) => Promise<RepoUpgradeResult>;
   findPrunableSettings?: FindPrunableSettings;
+  /** only the CLI wires this, so tests and SDK callers never write the user's list */
+  registerWorkspace?: RegisterRepoWorkspace;
 }
 
 export function createRepoUpgradeDeps(version: string): RepoUpgradeDeps {
@@ -385,6 +562,10 @@ export async function* repoUpgrade(
       }
 
       ctx.logger.debug`Repository upgraded: ${result.path}`;
+
+      const workspace = deps.registerWorkspace
+        ? await registerRepoWorkspace(ctx, deps.registerWorkspace, result.path)
+        : undefined;
 
       // the install pass re-pulls legacy-layout lockfile entries and sweeps
       // their legacy files; idempotent. A UserError from it is raised after the
@@ -444,6 +625,7 @@ export async function* repoUpgrade(
         ...(input.extensionInstallSkippedReason !== undefined
           ? { installSkippedReason: input.extensionInstallSkippedReason }
           : {}),
+        ...(workspace ? { workspace } : {}),
         tool: legacyToolField(result.tools),
       };
 

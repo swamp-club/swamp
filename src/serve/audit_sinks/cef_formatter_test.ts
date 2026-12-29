@@ -161,3 +161,11 @@ Deno.test("formatCefLine: names the client when set", () => {
 Deno.test("formatCefLine: an event with no client has no client field", () => {
   assert(!formatCefLine(makeEvent()).includes("cs4"));
 });
+
+Deno.test("formatCefLine: names the agent and its run only when set", () => {
+  assertStringIncludes(
+    formatCefLine(makeEvent({ agent: "triage", agentRunId: "r-1" })),
+    "cs5=triage cs5Label=agent cs6=r-1 cs6Label=agentRunId",
+  );
+  assert(!/cs[56]/.test(formatCefLine(makeEvent())));
+});

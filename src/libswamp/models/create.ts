@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DefinitionNameTakenError } from "../../domain/definitions/definition_name_taken.ts";
 import {
   Definition,
   definitionNameViolation,
@@ -25,7 +26,11 @@ import type { DefinitionId } from "../../domain/definitions/definition.ts";
 import type { ModelDefinition } from "../../domain/models/model.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
-import { resolveModelType } from "../../domain/extensions/extension_auto_resolver.ts";
+import {
+  type FailedLocalSource,
+  resolveModelType,
+} from "../../domain/extensions/extension_auto_resolver.ts";
+import { markErrorPaths } from "../../domain/errors.ts";
 import { getAutoResolver } from "../../domain/extensions/auto_resolver_context.ts";
 import { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
 import type { LibSwampContext } from "../context.ts";
@@ -41,7 +46,9 @@ import {
 import {
   coerceMethodArgs,
   getObjectShape,
+  missingRequiredGlobalArgumentIssues,
 } from "../../domain/models/zod_type_coercion.ts";
+import { creationTagsRefusal } from "../../domain/models/creation_tags.ts";
 import { stripExpressionFields } from "../../domain/expressions/expression_parser.ts";
 import {
   findLiteralSensitiveGlobalArgs,
@@ -60,6 +67,8 @@ export interface ModelCreateData {
   version?: string;
   globalArguments?: object;
   methods?: MethodDescribeData[];
+  missingGlobalArguments?: string[];
+  tags?: Record<string, string>;
 }
 
 export type ModelCreateEvent =
@@ -71,6 +80,7 @@ export interface ModelCreateInput {
   typeArg: string;
   name: string;
   globalArguments?: Record<string, unknown>;
+  tags?: Record<string, string>;
   /**
    * The principal that sent the request, as `kind:id`. It is recorded on the
    * span as `auth.principal.id` and is never used to authorize the create.
@@ -89,9 +99,11 @@ export interface ModelCreateDeps {
     name: string,
     typeVersion: string | undefined,
     globalArguments: Record<string, unknown> | undefined,
+    tags?: Record<string, string>,
   ) => Promise<Definition>;
   getPath: (type: ModelType, id: DefinitionId) => string;
   listAvailableTypes: () => string[];
+  failedLocalSource?: (type: ModelType) => FailedLocalSource | null;
 }
 
 export async function createModelCreateDeps(
@@ -116,12 +128,13 @@ export async function createModelCreateDeps(
       return existing !== null;
     },
     getModelDef: (type) => modelRegistry.get(type),
-    createAndSave: async (type, name, typeVersion, globalArguments) => {
+    createAndSave: async (type, name, typeVersion, globalArguments, tags) => {
       const definition = Definition.create({
         name,
         type: type.normalized,
         typeVersion,
         globalArguments,
+        tags,
       });
       await definitionRepo.save(type, definition);
       return definition;
@@ -129,7 +142,26 @@ export async function createModelCreateDeps(
     getPath: (type, id) => definitionRepo.getPath(type, id),
     listAvailableTypes: () =>
       modelRegistry.publicTypes().map((t) => t.normalized),
+    failedLocalSource: (type) =>
+      getAutoResolver()?.failedLocalSource(type.normalized) ?? null,
   };
+}
+
+function localSourceFailed(
+  type: ModelType,
+  failure: FailedLocalSource,
+): SwampError {
+  const reason = failure.error === "" ? "" : `: ${failure.error}`;
+  return Object.assign(
+    wordedSwampError(
+      "validation_failed",
+      wordedText((w) =>
+        `${w.Noun} type ${type.normalized} is defined by the local source ` +
+        `${failure.file}, which could not be loaded${reason}`
+      ),
+    ),
+    { cause: markErrorPaths(new Error(failure.error), [failure.sourcePath]) },
+  );
 }
 
 export async function* modelCreate(
@@ -169,9 +201,29 @@ export async function* modelCreate(
           return;
         }
 
+        const tagsRefusal = creationTagsRefusal(
+          input.tags,
+          () => "the requested tags",
+        );
+        if (tagsRefusal) {
+          yield {
+            kind: "error",
+            error: wordedSwampError("validation_failed", tagsRefusal),
+          };
+          return;
+        }
+
         const modelType = ModelType.create(input.typeArg);
         const resolvedDef = await deps.resolveModelType(input.typeArg);
         if (!resolvedDef) {
+          const failure = deps.failedLocalSource?.(modelType);
+          if (failure) {
+            yield {
+              kind: "error",
+              error: localSourceFailed(modelType, failure),
+            };
+            return;
+          }
           const availableTypes = deps.listAvailableTypes().join(", ");
           yield {
             kind: "error",
@@ -187,16 +239,14 @@ export async function* modelCreate(
           return;
         }
 
-        const exists = await deps.findByNameGlobal(input.name);
-        if (exists) {
-          yield {
-            kind: "error",
-            error: wordedSwampError(
-              "already_exists",
-              wordedText((w) => `${w.Noun} already exists: ${input.name}`),
-              { entityType: "Model", name: input.name },
-            ),
-          };
+        const alreadyExists = () =>
+          wordedSwampError(
+            "already_exists",
+            wordedText((w) => `${w.Noun} already exists: ${input.name}`),
+            { entityType: "Model", name: input.name },
+          );
+        if (await deps.findByNameGlobal(input.name)) {
+          yield { kind: "error", error: alreadyExists() };
           return;
         }
 
@@ -295,12 +345,33 @@ export async function* modelCreate(
           }
         }
 
-        const definition = await deps.createAndSave(
-          modelType,
-          input.name,
-          modelDef?.version,
-          globalArguments,
-        );
+        // warned, not refused: create-then-edit is the documented flow
+        const missingGlobalArguments = modelDef?.globalArguments
+          ? [
+            ...new Set(
+              missingRequiredGlobalArgumentIssues(
+                modelDef.globalArguments,
+                globalArguments ?? {},
+              ).map((issue) => String(issue.path[0])),
+            ),
+          ]
+          : [];
+
+        let definition: Definition;
+        try {
+          definition = await deps.createAndSave(
+            modelType,
+            input.name,
+            modelDef?.version,
+            globalArguments,
+            input.tags,
+          );
+        } catch (error) {
+          // another checkout committed the name since the lookup above
+          if (!(error instanceof DefinitionNameTakenError)) throw error;
+          yield { kind: "error", error: alreadyExists() };
+          return;
+        }
 
         ctx.logger.debug`Created definition with ID: ${definition.id}`;
 
@@ -318,6 +389,12 @@ export async function* modelCreate(
               ([name, method]) => toMethodDescribeData(name, method),
             )
             : undefined,
+          ...(missingGlobalArguments.length > 0
+            ? { missingGlobalArguments }
+            : {}),
+          ...(input.tags && Object.keys(input.tags).length > 0
+            ? { tags: definition.tags }
+            : {}),
         };
 
         yield { kind: "completed", data };

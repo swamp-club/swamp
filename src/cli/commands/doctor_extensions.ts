@@ -21,6 +21,7 @@
 // no-op. Managed config resolution may warm datastoreTypeRegistry first; the
 // service reloads it, and that second run is what the report shows.
 
+import { DoctorExtensionsReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { bold, dim } from "@std/fmt/colors";
 import {
@@ -42,6 +43,7 @@ import {
   type DoctorRescanSkipped,
   extensionMemberDoctorDeps,
   missingExtensionsDoctorDep,
+  toDoctorKeptBundles,
   toDoctorWarnings,
 } from "../../libswamp/extensions/doctor.ts";
 import {
@@ -54,6 +56,10 @@ import {
   type ReconcileTransition,
 } from "../../libswamp/extensions/reconcile_from_disk_service.ts";
 import { repairExtensions } from "../../libswamp/extensions/doctor_repair.ts";
+import type { SignalTriggerContext } from "../../libswamp/extensions/doctor_signal_triggers.ts";
+import { GrantBasedAccessDecisionService } from "../../domain/access/grant_based_access_decision_service.ts";
+import { PolicySnapshotLoader } from "../../domain/access/policy_snapshot_loader.ts";
+import { EventBus } from "../../domain/events/event_bus.ts";
 import { EmbeddedDenoRuntime } from "../../infrastructure/runtime/embedded_deno_runtime.ts";
 import { pullExtension } from "./extension_pull.ts";
 import { loadIdentity } from "../load_identity.ts";
@@ -62,11 +68,14 @@ import { vaultTypeRegistry } from "../../domain/vaults/vault_type_registry.ts";
 import { datastoreTypeRegistry } from "../../domain/datastore/datastore_type_registry.ts";
 import { reportRegistry } from "../../domain/reports/report_registry.ts";
 import { webhookTypeRegistry } from "../../domain/webhooks/webhook_type_registry.ts";
+import { auditSinkTypeRegistry } from "../../domain/serve_audit/audit_sink_type_registry.ts";
+import { eventSourceTypeRegistry } from "../../domain/event_sources/event_source_type_registry.ts";
 import { ExtensionCatalogStore } from "../../infrastructure/persistence/extension_catalog_store.ts";
 import { ExtensionRepository } from "../../infrastructure/persistence/extension_repository.ts";
 import { resolveMountedSourceDirs } from "../../infrastructure/persistence/swamp_sources_repository.ts";
 import { LockfileRepository } from "../../infrastructure/persistence/lockfile_repository.ts";
 import { swampPath } from "../../infrastructure/persistence/paths.ts";
+import type { OutputMode } from "../../presentation/output/output.ts";
 import { createDoctorExtensionsRenderer } from "../../presentation/renderers/doctor_extensions.ts";
 import {
   createContext,
@@ -84,6 +93,7 @@ import {
   assertManagedConfigWritable,
   ensureManagedConfigBase,
   ManagedConfigUnresolvedError,
+  requireInitializedRepoReadOnly,
   requireRepoMarker,
   resolveManagedConfigPaths,
 } from "../repo_context.ts";
@@ -97,6 +107,13 @@ import {
   transitionalInstalledNames,
   transitionalLocalLockfilePath,
 } from "../../infrastructure/persistence/installed_entries.ts";
+import {
+  readUpstreamExtensions,
+  type UpstreamExtensionEntry,
+  type UpstreamExtensionsMap,
+} from "../../infrastructure/persistence/upstream_extensions.ts";
+import { buildLocalInstallContext } from "../local_install_context.ts";
+import { InstallExtensionService } from "../../libswamp/extensions/install_extension_service.ts";
 import { resolveUniqueLocalSkillsDirs } from "../../domain/repo/skill_dirs.ts";
 import { readLocalManifestIdentity } from "../../infrastructure/persistence/local_manifest_reader.ts";
 import { promptConfirmation } from "../prompt_helpers.ts";
@@ -124,6 +141,65 @@ export function rescanSkippedFor(
     if (!(error instanceof ManagedConfigUnresolvedError)) throw error;
     return { reason: error.message, repairSkipped: repair };
   }
+}
+
+/** resolves the datastore, which doctor otherwise never does */
+export async function openLocalSignalTriggerContext(
+  repoDir: string,
+  outputMode: OutputMode,
+): Promise<SignalTriggerContext> {
+  const { repoContext } = await requireInitializedRepoReadOnly({
+    repoDir,
+    outputMode,
+  });
+  const loader = new PolicySnapshotLoader(
+    repoContext.unifiedDataRepo,
+    new EventBus(),
+  );
+  let policy: SignalTriggerContext["policy"];
+  try {
+    policy = {
+      kind: "grants",
+      service: new GrantBasedAccessDecisionService(await loader.load()),
+      assumed: true,
+    };
+  } catch (error) {
+    policy = {
+      kind: "unavailable",
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  }
+  return {
+    workflowRepo: repoContext.workflowRepo,
+    policy,
+    dispose: async () => {
+      await loader.dispose();
+      repoContext.catalogStore.close();
+    },
+  };
+}
+
+export type RepullTarget =
+  /** the team's pin, or registry latest when the team records nothing */
+  | { kind: "team"; version: string | null }
+  /** an auto-resolved extension: repaired where it lives, never published */
+  | { kind: "local"; entry: UpstreamExtensionEntry; lockfilePath: string };
+
+export function chooseRepullTarget(
+  name: string,
+  teamEntry: UpstreamExtensionEntry | null,
+  localLockfilePath: string | undefined,
+  localEntries: UpstreamExtensionsMap,
+): RepullTarget {
+  if (teamEntry !== null) return { kind: "team", version: teamEntry.version };
+  if (localLockfilePath !== undefined && Object.hasOwn(localEntries, name)) {
+    return {
+      kind: "local",
+      entry: localEntries[name],
+      lockfilePath: localLockfilePath,
+    };
+  }
+  return { kind: "team", version: null };
 }
 
 export interface RepullOutcome {
@@ -221,6 +297,7 @@ export const doctorExtensionsCommand = withRemoteOptions(
         type: "doctor.extensions",
         payload: {},
       },
+      DoctorExtensionsReplySchema,
     );
     const verbose = options.verbose === true;
     const renderer = createDoctorExtensionsRenderer(cliCtx.outputMode, {
@@ -364,6 +441,16 @@ export const doctorExtensionsCommand = withRemoteOptions(
         ensureLoaded: () => webhookTypeRegistry.ensureLoaded(),
         resetLoadedFlag: () => webhookTypeRegistry.resetLoadedFlag(),
       },
+      {
+        registry: "auditSink",
+        ensureLoaded: () => auditSinkTypeRegistry.ensureLoaded(),
+        resetLoadedFlag: () => auditSinkTypeRegistry.resetLoadedFlag(),
+      },
+      {
+        registry: "eventSource",
+        ensureLoaded: () => eventSourceTypeRegistry.ensureLoaded(),
+        resetLoadedFlag: () => eventSourceTypeRegistry.resetLoadedFlag(),
+      },
     ];
 
     const tools = marker?.tools?.length ? marker.tools : ["claude"];
@@ -427,8 +514,12 @@ export const doctorExtensionsCommand = withRemoteOptions(
             },
             getRecentTransitions: () => reconcileTransitions,
             getWarnings: () => toDoctorWarnings(getExtensionLoadWarnings()),
+            getKeptBundles: () =>
+              toDoctorKeptBundles(getExtensionLoadWarnings()),
             resetWarnings: resetExtensionLoadWarnings,
             ...extensionMemberDoctorDeps(sharedCatalog),
+            openSignalTriggerContext: () =>
+              openLocalSignalTriggerContext(repoDir, cliCtx.outputMode),
             ...missingExtensionsDoctorDep(
               repoDir,
               lockfilePath,
@@ -499,11 +590,65 @@ export const doctorExtensionsCommand = withRemoteOptions(
                     // latest, which would destroy the pin; extensions with no
                     // entry resolve latest.
                     await refreshManagedLockfile(pullLockfileRepo);
-                    const pinnedVersion =
-                      pullLockfileRepo.getEntry(name)?.version ?? null;
+                    const localLockfilePath = transitionalLocalLockfilePath(
+                      repoDir,
+                      marker,
+                      lockfilePath,
+                    );
+                    const target = chooseRepullTarget(
+                      name,
+                      pullLockfileRepo.getEntry(name),
+                      localLockfilePath,
+                      localLockfilePath === undefined
+                        ? {}
+                        : await readUpstreamExtensions(localLockfilePath),
+                    );
+                    if (target.kind === "local") {
+                      // no team transaction matches this lockfile, so nothing is published
+                      const localLockfile = await LockfileRepository.create(
+                        target.lockfilePath,
+                      );
+                      const { ref, ctx } = buildLocalInstallContext({
+                        name,
+                        repoDir,
+                        pinnedEntry: target.entry,
+                        teamInstalled: Object.keys(
+                          pullLockfileRepo.getAllEntries(),
+                        ),
+                        lockfileRepository: localLockfile,
+                        force: true,
+                        getExtension: deps.getExtension,
+                        downloadArchive: deps.downloadArchive,
+                        getChecksum: deps.getChecksum,
+                        logger: cliCtx.logger,
+                        ...(deps.archiveCache
+                          ? { archiveCache: deps.archiveCache }
+                          : {}),
+                        installPolicy: deps.installPolicy,
+                        ...(deps.getVersionDependencies
+                          ? {
+                            getVersionDependencies: deps.getVersionDependencies,
+                          }
+                          : {}),
+                      });
+                      const localRepo = new ExtensionRepository({
+                        catalog: sharedCatalog,
+                        lockfileRepository: localLockfile,
+                        repoRoot: repoDir,
+                        localManifestIdentity: readLocalManifestIdentity(
+                          repoDir,
+                        ),
+                        mountedSourceDirs,
+                      });
+                      return () =>
+                        new InstallExtensionService({
+                          denoRuntime,
+                          repository: localRepo,
+                        }).execute(ref, ctx);
+                    }
                     return () =>
                       pullExtension(
-                        { name, version: pinnedVersion },
+                        { name, version: target.version },
                         {
                           getExtension: deps.getExtension,
                           downloadArchive: deps.downloadArchive,
@@ -517,8 +662,12 @@ export const doctorExtensionsCommand = withRemoteOptions(
                           outputMode: cliCtx.outputMode,
                           alreadyPulled: new Set(),
                           depth: 0,
+                          installPolicy: deps.installPolicy,
+                          getVersionDependencies: deps.getVersionDependencies,
                           denoRuntime,
                           repository: pullRepo,
+                          // doctor lists missing extensions itself
+                          findMissing: undefined,
                         },
                       );
                   }, cliCtx.logger);

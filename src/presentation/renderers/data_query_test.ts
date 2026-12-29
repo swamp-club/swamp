@@ -22,6 +22,7 @@ import { stripAnsiCode } from "@std/fmt/colors";
 import type { DataQueryData } from "../../libswamp/data/query.ts";
 import type { DataRecord } from "../../domain/data/data_record.ts";
 import { UserError } from "../../domain/errors.ts";
+import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import {
   createDataQueryRenderer,
   renderQueryResultsMarkdown,
@@ -87,7 +88,7 @@ function collectingSink() {
 async function renderText(
   mode: "json" | "log",
   data: DataQueryData,
-  options: { single?: boolean } = {},
+  options: Parameters<typeof createDataQueryRenderer>[2] = {},
 ): Promise<string> {
   const out = collectingSink();
   await createDataQueryRenderer(mode, false, { ...options, sink: out.sink })
@@ -795,4 +796,203 @@ Deno.test("createDataQueryRenderer: log mode writes plain values in pieces, matc
   await createDataQueryRenderer("log", false, { sink: out.sink }).handlers()
     .completed({ kind: "completed", data: nested });
   assertEquals(out.writes() > 1, true);
+});
+
+Deno.test("renderQueryResultsTerminal: a string row among map rows prints every value, not a table that drops it (swamp-club#5054)", () => {
+  const output = renderQueryResultsTerminal({
+    predicate: "true",
+    select: "content",
+    results: [],
+    projected: {
+      shape: "map",
+      columns: ["exitCode"],
+      rows: [{ exitCode: 0 }, "log text" as unknown as Record<string, unknown>],
+    },
+    total: 2,
+    limited: false,
+  });
+  assertEquals(output, '{\n  "exitCode": 0\n}\n\nlog text');
+});
+
+Deno.test("renderQueryResultsTerminal: a list row longer than V8 can enumerate prints the rows as values (swamp-club#5054)", () => {
+  // past V8's 2^27 array limit, so listing its characters would throw
+  const long = "y".repeat(135_000_000);
+  const output = renderQueryResultsTerminal({
+    predicate: "true",
+    select: "[name]",
+    results: [],
+    projected: { shape: "list", rows: [["a"], long as unknown as unknown[]] },
+    total: 2,
+    limited: false,
+  });
+  const values = '[\n  "a"\n]\n\n';
+  assertEquals(output.slice(0, values.length + 3), values + "yyy");
+  assertEquals(output.length, values.length + long.length);
+});
+
+Deno.test("renderQueryResultsTerminal: a cell over 1 MiB prints the rows as values, one at 1 MiB stays a table", () => {
+  const limit = 1024 * 1024;
+  const table = (cell: string) =>
+    renderQueryResultsTerminal({
+      predicate: "true",
+      select: "content",
+      results: [],
+      projected: {
+        shape: "map",
+        columns: ["exitCode", "stdout"],
+        rows: [{ exitCode: 0, stdout: cell }],
+      },
+      total: 1,
+      limited: false,
+    });
+  assertStringIncludes(stripAnsiCode(table("z".repeat(limit))), "│ exitCode");
+  const over = "z".repeat(limit + 1);
+  assertEquals(
+    table(over),
+    `{\n  "exitCode": 0,\n  "stdout": "${over}"\n}`,
+  );
+});
+
+Deno.test("createDataQueryRenderer: a string row longer than V8 can enumerate prints after a flat row (swamp-club#5054)", async () => {
+  // past V8's 2^27 array limit, so listing its characters would throw
+  const log = "x".repeat(135_000_000);
+  const data: DataQueryData = {
+    predicate: "true",
+    select: "content",
+    results: [],
+    projected: {
+      shape: "map",
+      columns: ["exitCode"],
+      rows: [{ exitCode: 0 }, log as unknown as Record<string, unknown>],
+    },
+    total: 2,
+    limited: false,
+  };
+  const out = collectingSink();
+  await createDataQueryRenderer("log", false, { sink: out.sink }).handlers()
+    .completed({ kind: "completed", data });
+  const text = out.text();
+  const flat = '{\n  "exitCode": 0\n}\n\n';
+  assertEquals(text.slice(0, flat.length + 3), flat + "xxx");
+  assertEquals(text.length, flat.length + log.length + 1);
+});
+
+await initializeLogging({ noColor: true });
+
+async function captureLog(fn: () => unknown): Promise<string> {
+  const lines: string[] = [];
+  const methods = ["log", "info", "warn", "error", "debug"] as const;
+  const originals = methods.map((m) => [m, console[m]] as const);
+  for (const [m] of originals) {
+    console[m] = (...args: unknown[]) => {
+      lines.push(
+        args.map((a) => typeof a === "string" ? a : String(a)).join(" "),
+      );
+    };
+  }
+  try {
+    await fn();
+  } finally {
+    for (const [m, orig] of originals) {
+      console[m] = orig;
+    }
+  }
+  return stripAnsiCode(lines.join("\n"));
+}
+
+const collisionWarning =
+  'The query matched records of more than one spec under one data name: "run-{1}" has specs "host" (from "b"), "run" (from "a").';
+
+const collisionData: DataQueryData = {
+  predicate: 'name == "run-{1}"',
+  results: [
+    makeRecord({ name: "run-{1}", specName: "run", modelName: "a" }),
+    makeRecord({ name: "run-{1}", specName: "host", modelName: "b" }),
+  ],
+  total: 2,
+  limited: false,
+  warnings: [collisionWarning],
+};
+
+Deno.test("createDataQueryRenderer: log mode logs each warning, braces included, and keeps it out of the results", async () => {
+  let output = "";
+  const logged = await captureLog(async () => {
+    output = await renderLog(collisionData);
+  });
+
+  assertStringIncludes(logged, collisionWarning);
+  assertEquals(output.includes("more than one spec"), false);
+});
+
+Deno.test("renderJson: warnings are included only when present", async () => {
+  const withWarning = await renderJsonOutput(collisionData);
+  assertEquals(withWarning.warnings, [collisionWarning]);
+
+  const projected = await renderJsonOutput({
+    ...collisionData,
+    results: [],
+    select: "name",
+    projected: { shape: "scalar", values: ["run-{1}", "run-{1}"] },
+  });
+  assertEquals(projected.warnings, [collisionWarning]);
+
+  const without = await renderJsonOutput({
+    ...collisionData,
+    warnings: undefined,
+  });
+  assertEquals("warnings" in without, false);
+});
+
+Deno.test("createDataQueryRenderer: a history suggestion changes only stderr", async () => {
+  const predicate = 'workflowRunId == "old"';
+  const data = { predicate, results: [], total: 0, limited: false };
+  for (const mode of ["log", "json"] as const) {
+    const err = collectingSink();
+    const output = await renderText(mode, data, {
+      predicate,
+      stderr: err.sink,
+    });
+    assertEquals(output, await renderText(mode, data));
+    assertEquals(
+      err.text(),
+      "Hint: Queries search only the latest versions by default. Add && version >= 0 to include historical versions.\n",
+    );
+  }
+});
+
+Deno.test("createDataQueryRenderer: skips pages, explicit history, unrelated filters and matches", async () => {
+  const predicate = 'workflowRunId == "old"';
+  const data = { predicate, results: [], total: 0, limited: false };
+  const err = collectingSink();
+  for (
+    const options of [
+      { predicate, limit: 0 },
+      { predicate, cursor: "next" },
+      { predicate: predicate + " && version >= 0" },
+      { predicate: "true" },
+      { predicate: "(" },
+    ]
+  ) {
+    await renderText("json", data, { ...options, stderr: err.sink });
+  }
+  await renderText("json", { ...data, total: 1, results: [makeRecord()] }, {
+    predicate,
+    stderr: err.sink,
+  });
+  assertEquals(err.text(), "");
+});
+
+Deno.test("createDataQueryRenderer: unavailable stderr preserves the JSON result", async () => {
+  const predicate = 'workflowRunId == "old"';
+  const data = { predicate, results: [], total: 0, limited: false };
+  let attempts = 0;
+  const output = await renderText("json", data, {
+    predicate,
+    stderr: () => {
+      attempts++;
+      return Promise.reject(new Deno.errors.BadResource("closed"));
+    },
+  });
+  assertEquals(attempts, 1);
+  assertEquals(output, await renderText("json", data));
 });

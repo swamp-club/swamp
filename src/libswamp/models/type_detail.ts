@@ -60,3 +60,15 @@ export async function createModelTypeDetailLookup(): Promise<
     return modelTypeDetail(modelRegistry.get(modelType));
   };
 }
+
+/**
+ * Synchronous on purpose: loading the registry would describe the type through
+ * the current repo's extensions, which say nothing about another workspace.
+ */
+export function builtInModelTypeDetail(
+  type: string,
+): ModelTypeDetail | undefined {
+  return modelRegistry.isBuiltIn(type)
+    ? modelTypeDetail(modelRegistry.get(type))
+    : undefined;
+}

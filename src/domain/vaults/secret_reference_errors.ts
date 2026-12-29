@@ -23,6 +23,7 @@ import {
   isSecretNotFoundError,
   SecretNotFoundError,
 } from "./secret_not_found_error.ts";
+import { isVaultUnavailableError } from "./vault_unavailable_error.ts";
 import type { SecretReference } from "./secret_bag_registry.ts";
 
 export class SecretReferenceUnavailableError extends UserError {
@@ -78,8 +79,8 @@ export function oneLineReason(error: unknown): string {
 }
 
 /**
- * a vault access refusal keeps its vault_access_denied code and a missing key
- * its secret_not_found code; any other error keeps its text on one line
+ * a vault access refusal, an unavailable vault and a missing key keep their
+ * codes; any other error keeps its text on one line
  */
 export function secretReferenceError(
   context: string,
@@ -88,7 +89,9 @@ export function secretReferenceError(
 ): Error {
   if (error instanceof SecretReferenceUnavailableError) return error;
   const message = `${context}: ${oneLineReason(error)}`;
-  if (error instanceof VaultAccessDeniedError) {
+  if (
+    error instanceof VaultAccessDeniedError || isVaultUnavailableError(error)
+  ) {
     return new UserError(message, error.code);
   }
   if (isSecretNotFoundError(error)) {

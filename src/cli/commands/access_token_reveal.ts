@@ -25,7 +25,6 @@ import {
 } from "../context.ts";
 import { requireInitializedRepoUnlocked } from "../repo_context.ts";
 import { UserError } from "../../domain/errors.ts";
-import { isCustomDatastoreConfig } from "../../domain/datastore/datastore_config.ts";
 import { consumeStream, withDefaults } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import {
@@ -46,6 +45,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { AccessTokenRevealResponse } from "../../serve/protocol.ts";
+import { AccessTokenRevealReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -104,6 +104,7 @@ export const accessTokenRevealCommand = withRemoteOptions(
       "revealing a token",
       { server, token },
       { type: "access.token.reveal", payload: { name } },
+      AccessTokenRevealReplySchema,
     );
     renderServerTokenReveal(
       response.data as unknown as ServerTokenRevealData,
@@ -118,12 +119,8 @@ export const accessTokenRevealCommand = withRemoteOptions(
       outputMode: cliCtx.outputMode,
     });
 
-  const namespace = isCustomDatastoreConfig(datastoreConfig)
-    ? datastoreConfig.namespace
-    : undefined;
-
   await initializeControlPlaneVaultForCli(repoDir, syncService, {
-    namespace,
+    datastoreConfig,
     catalogInvalidate: () => repoContext.catalogStore.invalidate(),
   });
 

@@ -17,11 +17,21 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { ExtensionInstallRefusedError } from "../../domain/extensions/extension_install_policy.ts";
 import { dirname, join } from "@std/path";
 import { resolvePulledExtensionsRoot } from "../../infrastructure/persistence/paths.ts";
 import { LockfileRepository } from "../../infrastructure/persistence/lockfile_repository.ts";
 import { cleanupEmptyParentDirs } from "../../infrastructure/persistence/directory_cleanup.ts";
 import { installedDigestMatches } from "../../infrastructure/persistence/installed_extension_digest_reader.ts";
+import {
+  hasOwnCopies,
+  installDirsOf,
+} from "../../infrastructure/persistence/own_copies.ts";
+import {
+  type CheckoutInstallDirs,
+  ownCopyPaths,
+} from "../../domain/extensions/own_copy_paths.ts";
+import { otherLockfileNames } from "../../infrastructure/persistence/installed_entries.ts";
 import { nestedEntryRelDirs } from "../../domain/extensions/install_journal.ts";
 import {
   readManifestDependenciesAt,
@@ -113,6 +123,15 @@ export interface ExtensionInstallDeps {
    * made against the datastore's lockfile
    */
   refreshFromDatastore?: boolean;
+  /** only these entries are considered; the others are left out of the report */
+  onlyNames?: ReadonlySet<string>;
+  /** a restore: entries are kept as they are and no new entry is added */
+  keepLockfileEntries?: boolean;
+  /**
+   * an entry already pinning what is installed is kept, so a shared lockfile
+   * changes only when a pin does; any other entry is still written
+   */
+  keepMatchingLockfileEntries?: boolean;
 }
 
 /**
@@ -144,8 +163,18 @@ export async function* extensionInstall(
       let migrated = 0;
       let upToDate = 0;
       let failed = 0;
+      // read once: the digest leaves out nested roots either lockfile records
+      const otherNames = (await otherLockfileNames(
+        deps.repoDir,
+        lockfileRepository.lockfilePath,
+      ))
+        .names;
+      const knownNames = [
+        ...new Set([...Object.keys(upstream), ...otherNames]),
+      ];
 
       for (const [name, entry] of Object.entries(upstream)) {
+        if (deps.onlyNames && !deps.onlyNames.has(name)) continue;
         const version = entry.version;
         const originalFiles = entry.files ?? [];
 
@@ -153,6 +182,13 @@ export async function* extensionInstall(
           originalFiles,
           deps.repoDir,
           deps.skillsDirsRelative,
+          deps.keepMatchingLockfileEntries
+            ? installDirsOf(
+              deps.repoDir,
+              deps.skillsDirsRelative ?? [],
+              deps.pulledExtensionsRoot,
+            )
+            : undefined,
         );
 
         // presence alone says nothing about which version is sitting on disk,
@@ -185,7 +221,7 @@ export async function* extensionInstall(
               const matches = await installedDigestMatches(
                 extRoot,
                 entry.filesChecksum,
-                nestedEntryRelDirs(name, Object.keys(upstream)),
+                nestedEntryRelDirs(name, knownNames),
               );
               if (matches !== true) {
                 needs = "install";
@@ -232,6 +268,13 @@ export async function* extensionInstall(
           // queried for it and the rewritten entry keeps it.
           if (entry.channel) {
             installCtx.channel = entry.channel;
+          }
+          if (deps.keepLockfileEntries) {
+            installCtx.keepLockfileEntry = true;
+            installCtx.refuseUnlockedInstalls = true;
+          }
+          if (deps.keepMatchingLockfileEntries) {
+            installCtx.keepMatchingLockfileEntry = true;
           }
           const ref = parseExtensionRef(`${name}@${version}`);
           const install = deps.installExtensionFn ?? installExtension;
@@ -282,16 +325,18 @@ export async function* extensionInstall(
             name,
             version,
             status: "failed",
-            error: String(error),
+            error: error instanceof ExtensionInstallRefusedError
+              ? error.message
+              : String(error),
           });
           failed++;
         }
       }
 
-      // a lockfile written on another OS reads the same but its paths differ
-      // from what this checkout writes: rewrite it once so the committed file
-      // stops changing between checkouts; the managed lockfile is not committed
-      if (!isManagedLockfile(deps.lockfilePath)) {
+      // a lockfile from another OS has paths this checkout writes differently:
+      // rewrite it once so the committed file stops changing between checkouts;
+      // the managed lockfile is not committed, and a restore never rewrites it
+      if (!isManagedLockfile(deps.lockfilePath) && !deps.keepLockfileEntries) {
         await lockfileRepository.normalize();
       }
 
@@ -338,20 +383,24 @@ export async function needsInstallOrMigration(
   files: string[],
   repoDir: string,
   skillsDirsRelative?: string[],
+  own?: CheckoutInstallDirs,
 ): Promise<"install" | "migrate" | "up_to_date"> {
   let hasLegacy = false;
   for (const file of files) {
     assertContainedPath(file, repoDir);
     const absolutePath = join(repoDir, file);
+    const recordedElsewhere = own !== undefined &&
+      ownCopyPaths(file, own).length > 0;
     try {
       await Deno.stat(absolutePath);
     } catch (error) {
       if (error instanceof Deno.errors.NotFound) {
+        if (await hasOwnCopies(repoDir, file, own)) continue;
         return "install";
       }
       throw error;
     }
-    if (isSkillDirEntryMulti(file, skillsDirsRelative)) {
+    if (recordedElsewhere || isSkillDirEntryMulti(file, skillsDirsRelative)) {
       continue;
     }
     const generation = classifyExtensionFile(file);

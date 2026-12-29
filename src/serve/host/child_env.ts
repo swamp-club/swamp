@@ -19,7 +19,9 @@
 
 import { isAbsolute, resolve } from "@std/path";
 import { API_KEY_FILE_ENV } from "../../infrastructure/persistence/api_key_source.ts";
+import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
 import { SERVE_ENV_MAP } from "../serve_env_map.ts";
+import { HOST_STARTED_BY_VARIABLE } from "../../domain/serve/host_record.ts";
 
 // the host terminates TLS and checks readiness over plain http on loopback;
 // an empty value outranks a serve.yaml tls: block
@@ -40,12 +42,16 @@ const SERVE_SETTING_NAMES: readonly string[] = [
 
 const HOST_RELATIVE_PATH_NAMES = [API_KEY_FILE_ENV, "SWAMP_CA_CERT"];
 
-// the first four would point every workspace at one repo, datastore or swamp home
+// the first four would point every workspace at one repo, datastore or swamp home;
+// the gate takes effect only at the serve the user started, never in a child;
+// the host's own marker would let a workspace's serve pass for a daemon-run host
 const DROPPED_NAMES: ReadonlySet<string> = new Set([
   "SWAMP_REPO_DIR",
   "SWAMP_DATASTORE",
   "SWAMP_HOME",
   "SWAMP_CONFIG_DIR",
+  SERVE_VIA_HOST_GATE_VARIABLE,
+  HOST_STARTED_BY_VARIABLE,
   ...CHILD_TLS_OFF_NAMES,
   ...SERVE_SETTING_NAMES,
 ]);
@@ -83,6 +89,30 @@ export function hostChildEnv(
   env.SWAMP_CONFIG_DIR = pinned.configDir;
   for (const name of CHILD_TLS_OFF_NAMES) env[name] = "";
   return env;
+}
+
+/** a name the host drops or pins, which a workspace's own environment file cannot set */
+export function isHostControlledEnvName(name: string): boolean {
+  return DROPPED_NAMES.has(name.toUpperCase());
+}
+
+/** `childEnv` with a workspace's own values laid over it */
+export function withWorkspaceEnv(
+  childEnv: Readonly<Record<string, string>>,
+  overlay: Readonly<Record<string, string>>,
+  os: typeof Deno.build.os = Deno.build.os,
+): Record<string, string> {
+  const env = { ...childEnv };
+  if (os === "windows") {
+    // Windows spells names in any case, so Path would sit beside PATH
+    const overridden = new Set(
+      Object.keys(overlay).map((name) => name.toUpperCase()),
+    );
+    for (const name of Object.keys(env)) {
+      if (overridden.has(name.toUpperCase())) delete env[name];
+    }
+  }
+  return { ...env, ...overlay };
 }
 
 /** the serve settings set in the host's environment that no child is given, sorted */

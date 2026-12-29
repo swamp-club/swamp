@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DatastoreSetupReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { isAbsolute, join, resolve } from "@std/path";
 import {
@@ -76,6 +77,10 @@ import {
 } from "../prompt_helpers.ts";
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import { V3_BUCKET_MIN_EXTENSION_VERSION } from "../../domain/datastore/v3_hosting.ts";
+import {
+  SERVED_DATASTORE_MOVE_CODE,
+  SERVED_DATASTORE_MOVE_REFUSAL,
+} from "../../domain/datastore/served_datastore_move.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -88,6 +93,7 @@ async function resolveOutgoingCachePath(
   {
     resolvedRepoDir: string;
     outgoingCachePath?: string;
+    outgoingNamespace?: string;
     outgoingDatastorePath?: string;
   }
 > {
@@ -97,7 +103,11 @@ async function resolveOutgoingCachePath(
     if (isCustomDatastoreConfig(datastoreConfig)) {
       const cachePath = datastoreConfig.cachePath ??
         join(getSwampDataDir(), "repos", marker?.repoId ?? "unknown");
-      return { resolvedRepoDir, outgoingCachePath: cachePath };
+      return {
+        resolvedRepoDir,
+        outgoingCachePath: cachePath,
+        outgoingNamespace: datastoreConfig.namespace,
+      };
     }
     return {
       resolvedRepoDir,
@@ -136,6 +146,17 @@ async function resolveOutgoingCachePath(
   }
 }
 
+export function outgoingBucket(
+  current: DatastoreConfig,
+): { outgoingCachePath?: string; outgoingNamespace?: string } {
+  return isCustomDatastoreConfig(current) && current.cachePath
+    ? {
+      outgoingCachePath: current.cachePath,
+      outgoingNamespace: current.namespace,
+    }
+    : {};
+}
+
 async function nudgeVaultMigration(repoDir: string): Promise<void> {
   try {
     const vaultRepo = new YamlVaultConfigRepository(repoDir);
@@ -164,12 +185,12 @@ async function nudgeVaultMigration(repoDir: string): Promise<void> {
  * an extension datastore can host format 3 is checked once its provider is
  * built.
  */
-function parseSetupFormat(
+export function parseSetupFormat(
   value: unknown,
   type: string,
 ): 2 | 3 | undefined {
-  const format = readDatastoreFormatKey(type, value);
-  return format === 2 ? undefined : format;
+  // an explicit 2 is kept for every type: with no format, setup picks v3
+  return value === 2 ? 2 : readDatastoreFormatKey(type, value);
 }
 
 const datastoreSetupFilesystemCommand = new Command()
@@ -199,8 +220,9 @@ const datastoreSetupFilesystemCommand = new Command()
   )
   .option(
     "--format <format:integer>",
-    "Datastore format: 2 (files, default) or 3 (v3 commit log; needs a new, " +
-      "empty path and a repository with no data; one writer at a time)",
+    "Datastore format: 3 (the default, a v3 commit log; one writer at a " +
+      "time) or 2 (files). With no --format, a repository that has data, or " +
+      "a path that is already a format 2 datastore, is set up as format 2",
   )
   .example(
     "Set up a v3 datastore",
@@ -217,6 +239,7 @@ const datastoreSetupFilesystemCommand = new Command()
     const {
       resolvedRepoDir: repoDir,
       outgoingCachePath,
+      outgoingNamespace,
       outgoingDatastorePath,
     } = await resolveOutgoingCachePath(resolveRepoDir(options.repoDir));
 
@@ -244,8 +267,10 @@ const datastoreSetupFilesystemCommand = new Command()
           [...DEFAULT_DATASTORE_SUBDIRS],
         skipMigration: !!options.skipMigration,
         outgoingCachePath,
+        outgoingNamespace,
         outgoingDatastorePath,
         ...(format !== undefined ? { format } : {}),
+        defaultV3: true,
       }),
       renderer.handlers(),
     );
@@ -298,10 +323,11 @@ const datastoreSetupExtensionCommand = withRemoteOptions(
     )
     .option(
       "--format <format:integer>",
-      "Datastore format: 2 (the default) or 3, the v3 commit log, replicated " +
-        "to the bucket through Litestream. Format 3 needs " +
+      "Datastore format: 3 (the default; 2 with --server) or 2. Format 3 " +
+        "is the v3 commit log, replicated through Litestream. Format 3 " +
+        "needs a datastore extension that hosts v3 (on S3 and GCS, " +
         "@swamp/s3-datastore or @swamp/gcs-datastore " +
-        `${V3_BUCKET_MIN_EXTENSION_VERSION} or later, installed and pinned in ` +
+        `${V3_BUCKET_MIN_EXTENSION_VERSION} or later), installed and pinned in ` +
         "the lockfile (run `swamp extension pull <type>` first, or " +
         "`swamp extension update <type>` if it is installed), a new, empty " +
         "bucket prefix and a " +
@@ -318,8 +344,8 @@ const datastoreSetupExtensionCommand = withRemoteOptions(
   const server = resolveServeUrl(options.server as string | undefined);
   if (server && format === 3) {
     throw new UserError(
-      "--format 3 cannot be set up through --server yet: run the setup in " +
-        "the repository, without --server. Nothing was changed.",
+      SERVED_DATASTORE_MOVE_REFUSAL,
+      SERVED_DATASTORE_MOVE_CODE,
     );
   }
   if (server) {
@@ -354,6 +380,7 @@ const datastoreSetupExtensionCommand = withRemoteOptions(
           timeout: options.timeout,
         },
       },
+      DatastoreSetupReplySchema,
     );
     const renderer = createDatastoreSetupRenderer(cliCtx.outputMode);
     await consumeStream(
@@ -439,9 +466,8 @@ const datastoreSetupExtensionCommand = withRemoteOptions(
     ? parseTimeoutFlag(options.timeout)
     : undefined;
 
-  // Resolve namespace: --namespace flag wins, then --config JSON, then
-  // existing .swamp.yaml value. The namespace MUST survive setup so the
-  // initial pullChanged is scoped and the written config preserves it.
+  // Passed as written: setup resolves an expression and keeps its text in
+  // .swamp.yaml.
   const namespace = typeof options.namespace === "string"
     ? options.namespace
     : typeof configNamespace === "string"
@@ -464,10 +490,9 @@ const datastoreSetupExtensionCommand = withRemoteOptions(
         currentConfig,
         swampPath(repoDir),
       ),
-      ...(isCustomDatastoreConfig(currentConfig) && currentConfig.cachePath
-        ? { outgoingCachePath: currentConfig.cachePath }
-        : {}),
+      ...outgoingBucket(currentConfig),
       ...(format !== undefined ? { format } : {}),
+      defaultV3: true,
     }),
     renderer.handlers(),
   );
@@ -679,6 +704,7 @@ export const datastoreSetupCommand = new Command()
     if (filesystemPath) {
       let resolvedRepoDir: string;
       let outgoingCachePath: string | undefined;
+      let outgoingNamespace: string | undefined;
       let outgoingDatastorePath: string | undefined;
 
       if (currentResolution) {
@@ -690,6 +716,7 @@ export const datastoreSetupCommand = new Command()
               "repos",
               currentResolution.marker?.repoId ?? "unknown",
             );
+          outgoingNamespace = currentResolution.datastoreConfig.namespace;
         } else {
           outgoingDatastorePath = externalFilesystemDatastoreRoot(
             currentResolution.datastoreConfig,
@@ -700,6 +727,7 @@ export const datastoreSetupCommand = new Command()
         const result = await resolveOutgoingCachePath(repoDir);
         resolvedRepoDir = result.resolvedRepoDir;
         outgoingCachePath = result.outgoingCachePath;
+        outgoingNamespace = result.outgoingNamespace;
         outgoingDatastorePath = result.outgoingDatastorePath;
       }
 
@@ -723,7 +751,9 @@ export const datastoreSetupCommand = new Command()
           directories: [...DEFAULT_DATASTORE_SUBDIRS],
           skipMigration: false,
           outgoingCachePath,
+          outgoingNamespace,
           outgoingDatastorePath,
+          defaultV3: true,
         }),
         renderer.handlers(),
       );
@@ -773,6 +803,8 @@ export const datastoreSetupCommand = new Command()
             currentConfig,
             swampPath(resolvedRepoDir),
           ),
+          ...outgoingBucket(currentConfig),
+          defaultV3: true,
         }),
         renderer.handlers(),
       );

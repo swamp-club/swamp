@@ -17,6 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type {
+  ControlPlaneEntry,
+  ControlPlaneSnapshot,
+  ControlPlaneSnapshotOptions,
+  DatastoreSyncService,
+  RemoteIndexEntry,
+  RemoteIndexOptions,
+} from "./datastore_types.ts";
 import {
   assertEquals,
   assertRejects,
@@ -35,6 +43,7 @@ import {
   assertVerifierConformance,
   type SyncServiceRoundTripFactory,
   type SyncServiceRoundTripFixture,
+  type SyncServiceRoundTripOptions,
 } from "./datastore_conformance.ts";
 import { createDatastoreTestContext } from "./datastore_test_context.ts";
 import type {
@@ -231,7 +240,10 @@ function inMemoryRemoteFactory(
     const secondCache = join(dir, "second");
     await Deno.mkdir(firstCache);
     await Deno.mkdir(secondCache);
-    const remote = createInMemoryRemote(remoteOptions);
+    const remote = createInMemoryRemote({
+      controlPlane: true,
+      ...remoteOptions,
+    });
     const fixture: InMemoryRoundTripFixture = {
       first: {
         service: remote.connect(firstCache, { instance: "first" }),
@@ -248,11 +260,78 @@ function inMemoryRemoteFactory(
         ? () => remote.failNext("fetch", undefined, { instance: "second" })
         : undefined,
       namespace: "conformance-ns",
+      remoteWrites: () => remote.writeCount(),
+      removeRemoteObject: (objectKey) => remote.removeObject(objectKey),
+      putRootKeyObject: (namespace, relPath, bytes) =>
+        remote.putRootKeyObject(namespace, relPath, bytes),
+      md5: "content-digest",
+      replaceRemoteObject: (objectKey, bytes) =>
+        remote.storeObject(objectKey, bytes),
+      reconnectSecond: () =>
+        remote.connect(secondCache, { instance: "second" }),
+      putControlPlaneObject: (namespace, key, bytes) =>
+        remote.seedControlPlane(key, bytes, { namespace }),
+      putFormatMarker: (bytes) =>
+        remote.seedControlPlane("datastore-format", bytes),
       cleanup: () => removeTempDir(dir),
     };
     return breakFixture ? breakFixture(fixture) : fixture;
   };
 }
+
+function MIGRATION_READ_CASE_NAMES(namespaced: boolean): string[] {
+  const suffix = namespaced ? "-namespaced" : "";
+  return [
+    "read-only-methods-make-no-writes",
+    "remote-index-matches-push",
+    "remote-index-reports-missing-object",
+    "local-sync-state-dirty",
+    "local-sync-state-file-record",
+    "local-sync-state-writes-nothing",
+    "internal-paths",
+    "remote-index-version-changes",
+    "remote-index-reads-the-listing",
+    "local-sync-state-persists",
+  ].map((name) => `${name}${suffix}`);
+}
+
+/** The control-plane read and index-version cases. */
+const CONTROL_PLANE_CASE_NAMES = [
+  "control-plane-read-scopes",
+  "control-plane-read-never-binds",
+  "control-plane-read-makes-no-writes",
+  "control-plane-read-skips",
+  "control-plane-versions-move",
+  "control-plane-candidates-not-merged",
+  "index-versions-move",
+];
+
+/** One migration-nonce case per read method. */
+const MIGRATION_NONCE_CASE_NAMES = [
+  "migration-nonce-remote-index",
+  "migration-nonce-control-plane",
+  "migration-nonce-fetch",
+];
+
+/** The remote-index cases run again on a monolith index. */
+const MONOLITH = [
+  "remote-index-matches-push-monolith",
+  "remote-index-reports-missing-object-monolith",
+  "control-plane-candidates-not-merged-monolith",
+];
+
+/** Gives the in-memory remote's monolith index to the monolith cases. */
+const WITH_MONOLITH = {
+  monolithFactory: inMemoryRemoteFactory({ monolithIndex: true }),
+};
+
+const PATH_SCOPED_PUSH_CASES = [
+  "path-scoped-push",
+  "path-scoped-push-unmarked",
+  "path-scoped-push-under-bulk",
+  "path-scoped-push-keeps-pull",
+  "path-scoped-push-failed-keeps-marks",
+];
 
 const ALL_ROUND_TRIP_CASES = [
   "round-trip",
@@ -269,6 +348,7 @@ const ALL_ROUND_TRIP_CASES = [
   "mark-between-prepare-and-commit",
   "remark-between-prepare-and-commit",
   "bulk-between-prepare-and-commit",
+  "push-keeps-a-mark-made-while-it-runs",
   "vanish-during-walk",
   "clear-dirty",
   "repair-unpushed",
@@ -277,7 +357,32 @@ const ALL_ROUND_TRIP_CASES = [
   "repair-unpushed-classifies",
   "repair-unpushed-peer-deleted",
   "repair-unpushed-already-present",
+  ...PATH_SCOPED_PUSH_CASES,
+  "scoped-pull-confined",
+  ...MIGRATION_READ_CASE_NAMES(false),
+  ...MIGRATION_READ_CASE_NAMES(true),
+  "remote-index-object-keys-namespaced",
+  ...CONTROL_PLANE_CASE_NAMES,
+  ...MIGRATION_NONCE_CASE_NAMES,
+  ...MONOLITH,
 ];
+
+/** A remote that honors pushes of named paths. */
+const PATH_SCOPED = { twoPhaseSync: true, pathScopedPush: true } as const;
+
+/** Skipped for a service that does not declare the capability each needs. */
+const UNDECLARED = [...PATH_SCOPED_PUSH_CASES, "scoped-pull-confined"];
+
+/** Capabilities and semantics of a remote whose scoped pulls are confined. */
+const CONFINED = {
+  capabilities: {
+    twoPhaseSync: true,
+    scopedSync: true,
+    scopedPullConfined: true,
+    pathScopedPush: true,
+  },
+  semantics: { confinesScopedPulls: true },
+} as const;
 
 /** Cases that skip on this OS whatever the fixture. */
 const OS_SKIPPED = Deno.build.os === "windows" ? ["vanish-during-walk"] : [];
@@ -285,17 +390,20 @@ const OS_SKIPPED = Deno.build.os === "windows" ? ["vanish-during-walk"] : [];
 Deno.test("assertSyncServiceRoundTripConformance: the default in-memory remote passes and skips only pull-deletes", async () => {
   const result = await assertSyncServiceRoundTripConformance(
     inMemoryRemoteFactory(),
+    WITH_MONOLITH,
   );
   // Known gap: like the S3 and GCS datastores, the remote does not pass
   // pull-deletes, so it is skipped by default.
   assertEquals(result.skipped.map((s) => s.name), [
     "pull-deletes",
     ...OS_SKIPPED,
+    ...UNDECLARED,
   ]);
   assertEquals(
     result.passed,
     ALL_ROUND_TRIP_CASES.filter((name) =>
-      name !== "pull-deletes" && !OS_SKIPPED.includes(name)
+      name !== "pull-deletes" && !OS_SKIPPED.includes(name) &&
+      !UNDECLARED.includes(name)
     ),
   );
 });
@@ -309,13 +417,18 @@ Deno.test("assertSyncServiceRoundTripConformance: skips failed-push-retry withou
     "failed-push-retry",
     "fetch-content-error",
     ...OS_SKIPPED,
+    ...UNDECLARED,
+    ...MONOLITH,
   ]);
 });
 
-Deno.test("assertSyncServiceRoundTripConformance: a remote whose pulls delete passes every case", async () => {
+Deno.test("assertSyncServiceRoundTripConformance: a remote whose pulls delete and stay confined passes every case", async () => {
   const result = await assertSyncServiceRoundTripConformance(
-    inMemoryRemoteFactory({ semantics: { pullDeletes: true } }),
-    { expectPullDeletes: true },
+    inMemoryRemoteFactory({
+      capabilities: CONFINED.capabilities,
+      semantics: { pullDeletes: true, ...CONFINED.semantics },
+    }),
+    { expectPullDeletes: true, ...WITH_MONOLITH },
   );
   assertEquals(result.skipped.map((s) => s.name), OS_SKIPPED);
   assertEquals(
@@ -379,6 +492,8 @@ Deno.test("assertSyncServiceRoundTripConformance: a fetchContent that returns a 
   assertEquals(result.skipped.map((s) => s.name), [
     "pull-deletes",
     ...OS_SKIPPED,
+    ...UNDECLARED,
+    ...MONOLITH,
   ]);
   assertEquals(result.passed.includes("fetch-content"), true);
   assertEquals(result.passed.includes("fetch-content-error"), true);
@@ -396,6 +511,13 @@ Deno.test("assertSyncServiceRoundTripConformance: skips fetch-content-namespace 
     "pull-deletes",
     "fetch-content-namespace",
     ...OS_SKIPPED,
+    ...UNDECLARED,
+    ...MIGRATION_READ_CASE_NAMES(true),
+    "remote-index-object-keys-namespaced",
+    ...CONTROL_PLANE_CASE_NAMES.filter((name) =>
+      name !== "index-versions-move"
+    ),
+    ...MONOLITH,
   ]);
   assertEquals(result.passed.includes("fetch-content"), true);
 });
@@ -612,7 +734,7 @@ interface BrokenImplementation {
   /** What the broken service gets wrong. */
   bug: string;
   remoteOptions?: InMemoryRemoteOptions;
-  options?: { expectPullDeletes?: boolean };
+  options?: SyncServiceRoundTripOptions;
   /** Whether the case skips on this OS, so the break cannot show. */
   ignore?: boolean;
   breakFixture: (
@@ -883,6 +1005,30 @@ const BROKEN_IMPLEMENTATIONS: BrokenImplementation[] = [
     },
   },
   {
+    caseName: "push-keeps-a-mark-made-while-it-runs",
+    bug: "a mark made while a push runs is cleared with the push's own entries",
+    breakFixture: (fixture) => {
+      const { service } = fixture.first;
+      let pushing = 0;
+      return withFirst(fixture, {
+        ...service,
+        markDirty: async (options) => {
+          if (pushing === 0) await service.markDirty(options);
+        },
+        pushChanged: async (options) => {
+          pushing++;
+          try {
+            // the walk is slow enough that the caller's next marks land in it
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            return await service.pushChanged(options);
+          } finally {
+            pushing--;
+          }
+        },
+      });
+    },
+  },
+  {
     caseName: "vanish-during-walk",
     bug:
       "an entry that vanishes mid-walk deletes its marked directory, as extensions through 2026.10.20.2 do",
@@ -1017,7 +1163,625 @@ const BROKEN_IMPLEMENTATIONS: BrokenImplementation[] = [
       });
     },
   },
+  {
+    caseName: "path-scoped-push",
+    bug: "a push of named paths pushes every marked path",
+    remoteOptions: { capabilities: PATH_SCOPED },
+    breakFixture: (fixture) => {
+      const { service } = fixture.first;
+      return withFirst(fixture, {
+        ...service,
+        pushChanged: (options) =>
+          service.pushChanged(
+            options?.relPaths ? { ...options, relPaths: undefined } : options,
+          ),
+      });
+    },
+  },
+  {
+    caseName: "path-scoped-push-unmarked",
+    bug: "a push of named paths pushes only those that are marked",
+    remoteOptions: { capabilities: PATH_SCOPED },
+    breakFixture: (fixture) => {
+      const { service } = fixture.first;
+      const marked = new Set<string>();
+      return withFirst(fixture, {
+        ...service,
+        markDirty: async (options) => {
+          if (options?.relPath) marked.add(options.relPath);
+          await service.markDirty(options);
+        },
+        pushChanged: async (options) => {
+          if (!options?.relPaths) return await service.pushChanged(options);
+          const relPaths = options.relPaths.filter((path) =>
+            [...marked].some((mark) =>
+              mark === path || mark.startsWith(`${path}/`)
+            )
+          );
+          if (relPaths.length === 0) return 0;
+          return await service.pushChanged({ ...options, relPaths });
+        },
+      });
+    },
+  },
+  {
+    caseName: "path-scoped-push-under-bulk",
+    bug: "under a bulk mark a push of named paths walks the whole cache",
+    remoteOptions: { capabilities: PATH_SCOPED },
+    breakFixture: (fixture) => {
+      const { service } = fixture.first;
+      let bulk = false;
+      return withFirst(fixture, {
+        ...service,
+        markDirty: async (options) => {
+          if (!options?.relPath) bulk = true;
+          await service.markDirty(options);
+        },
+        pushChanged: async (options) => {
+          const whole = !options?.relPaths || bulk;
+          if (whole) bulk = false;
+          return await service.pushChanged(
+            whole ? { ...options, relPaths: undefined } : options,
+          );
+        },
+      });
+    },
+  },
+  {
+    caseName: "path-scoped-push-keeps-pull",
+    bug: "a pull after a push of named paths takes the fast path",
+    remoteOptions: { capabilities: PATH_SCOPED },
+    breakFixture: (fixture) => {
+      const { service } = fixture.first;
+      let armed = false;
+      return withFirst(fixture, {
+        ...service,
+        pushChanged: async (options) => {
+          const pushed = await service.pushChanged(options);
+          armed = options?.relPaths !== undefined;
+          return pushed;
+        },
+        pullChanged: (options) =>
+          armed ? Promise.resolve(0) : service.pullChanged(options),
+      });
+    },
+  },
+  {
+    caseName: "path-scoped-push-failed-keeps-marks",
+    bug: "a rejected push of named paths drops their marks",
+    remoteOptions: { capabilities: PATH_SCOPED },
+    breakFixture: (fixture) => {
+      const { service } = fixture.first;
+      return withFirst(fixture, {
+        ...service,
+        pushChanged: async (options) => {
+          try {
+            return await service.pushChanged(options);
+          } catch (error) {
+            if (options?.relPaths) await service.clearDirty!(options.relPaths);
+            throw error;
+          }
+        },
+      });
+    },
+  },
+  {
+    caseName: "scoped-pull-confined",
+    bug:
+      "a service declares confined scoped pulls but pulls every behavior, as the S3 and GCS fallback for a behavior with no data shard does",
+    remoteOptions: { capabilities: CONFINED.capabilities },
+    breakFixture: (fixture) => fixture,
+  },
+  ...migrationReadBreaks(false),
+  ...migrationReadBreaks(true),
+  {
+    caseName: "remote-index-object-keys-namespaced",
+    bug:
+      "a namespace's root-key entry reports the namespaced key, which holds no object",
+    breakFixture: (fixture) =>
+      withRemoteIndex(
+        fixture,
+        "second",
+        (entry) =>
+          entry.objectKey === entry.relPath
+            ? { ...entry, objectKey: `conformance-ns/${entry.relPath}` }
+            : entry,
+        true,
+      ),
+  },
+  ...controlPlaneBreaks(),
+  ...migrationNonceBreaks(),
+  {
+    caseName: "remote-index-matches-push-monolith",
+    bug: "on a monolith index the offered md5 is not the bytes' MD5",
+    options: {
+      monolithFactory: inMemoryRemoteFactory(
+        { monolithIndex: true },
+        true,
+        (fixture) => withRemoteIndex(fixture, "second", wrongMd5),
+      ),
+    },
+    breakFixture: (fixture) => fixture,
+  },
+  {
+    caseName: "remote-index-reports-missing-object-monolith",
+    bug: "on a monolith index an entry whose object is gone still reports one",
+    options: {
+      monolithFactory: inMemoryRemoteFactory(
+        { monolithIndex: true },
+        true,
+        (fixture) => withRemoteIndex(fixture, "second", inventObject),
+      ),
+    },
+    breakFixture: (fixture) => fixture,
+  },
+  {
+    caseName: "control-plane-candidates-not-merged-monolith",
+    bug:
+      "readControlPlane merges the root candidates into the namespace's own keys",
+    options: {
+      monolithFactory: inMemoryRemoteFactory(
+        { monolithIndex: true },
+        true,
+        (fixture) =>
+          withControlPlane(fixture, async (read, options) => {
+            const snapshot = await read(options);
+            const own: ControlPlaneEntry[] = [];
+            for await (const entry of snapshot.own) own.push(entry);
+            for (const candidate of snapshot.rootCandidates) {
+              own.push({ ...candidate, bytes: new Uint8Array() });
+            }
+            return {
+              own: (async function* () {
+                yield* own;
+              })(),
+              rootCandidates: snapshot.rootCandidates,
+            };
+          }),
+      ),
+    },
+    breakFixture: (fixture) => fixture,
+  },
 ];
+
+/** Rewrites each entry `readRemoteIndex` yields on one of the services. */
+function withRemoteIndex(
+  fixture: InMemoryRoundTripFixture,
+  which: "first" | "second",
+  change: (entry: RemoteIndexEntry) => RemoteIndexEntry,
+  namespacedOnly = false,
+): SyncServiceRoundTripFixture {
+  const service = fixture[which].service;
+  const broken = {
+    ...service,
+    readRemoteIndex: async (options?: RemoteIndexOptions) => {
+      const snapshot = await service.readRemoteIndex!(options);
+      if (namespacedOnly && options?.namespace === undefined) return snapshot;
+      return {
+        fingerprint: snapshot.fingerprint,
+        entries: (async function* () {
+          for await (const entry of snapshot.entries) yield change(entry);
+        })(),
+      };
+    },
+  };
+  return which === "first"
+    ? withFirst(fixture, broken)
+    : withSecond(fixture, broken);
+}
+
+/** A 32-hex md5 that is not the object's MD5. */
+const wrongMd5 = (entry: RemoteIndexEntry): RemoteIndexEntry =>
+  entry.object === undefined
+    ? entry
+    : { ...entry, object: { ...entry.object, md5: "0".repeat(32) } };
+
+/** An object made up from the index entry, as if the listing were not read. */
+const inventObject = (entry: RemoteIndexEntry): RemoteIndexEntry => ({
+  ...entry,
+  object: entry.object ?? { size: entry.size, version: "invented" },
+});
+
+type ReadControlPlane = NonNullable<DatastoreSyncService["readControlPlane"]>;
+
+/** The second service with `readControlPlane` replaced by `change`. */
+function withControlPlane(
+  fixture: InMemoryRoundTripFixture,
+  change: (
+    read: ReadControlPlane,
+    options?: ControlPlaneSnapshotOptions,
+  ) => Promise<ControlPlaneSnapshot>,
+): SyncServiceRoundTripFixture {
+  const service = fixture.second.service;
+  const read = service.readControlPlane!.bind(service) as ReadControlPlane;
+  return withSecond(fixture, {
+    ...service,
+    readControlPlane: (options?: ControlPlaneSnapshotOptions) =>
+      change(read, options),
+  });
+}
+
+/** a break applied to the second service and every one reconnected on its cache */
+function withEverySecond(
+  fixture: InMemoryRoundTripFixture,
+  wrap: (service: DatastoreSyncService) => DatastoreSyncService,
+): SyncServiceRoundTripFixture {
+  const reconnect = fixture.reconnectSecond;
+  return {
+    ...withSecond(fixture, wrap(fixture.second.service)),
+    ...(reconnect ? { reconnectSecond: () => wrap(reconnect()) } : {}),
+  };
+}
+
+/** Each read method dropping the migration nonce it was given. */
+function migrationNonceBreaks(): BrokenImplementation[] {
+  return [
+    {
+      caseName: "migration-nonce-remote-index",
+      bug: "readRemoteIndex drops the migration nonce",
+      breakFixture: (fixture) =>
+        withEverySecond(fixture, (service) => ({
+          ...service,
+          readRemoteIndex: (options?: RemoteIndexOptions) =>
+            service.readRemoteIndex!({ ...options, migrationNonce: undefined }),
+        })),
+    },
+    {
+      caseName: "migration-nonce-control-plane",
+      bug: "readControlPlane drops the migration nonce",
+      breakFixture: (fixture) =>
+        withEverySecond(fixture, (service) => ({
+          ...service,
+          readControlPlane: (options?: ControlPlaneSnapshotOptions) =>
+            service.readControlPlane!({
+              ...options,
+              migrationNonce: undefined,
+            }),
+        })),
+    },
+    {
+      caseName: "migration-nonce-fetch",
+      bug: "fetchContent drops the migration nonce",
+      breakFixture: (fixture) =>
+        withEverySecond(fixture, (service) => ({
+          ...service,
+          fetchContent: (relPath: string, options?: DatastoreSyncOptions) =>
+            service.fetchContent!(relPath, {
+              ...options,
+              migrationNonce: undefined,
+            }),
+        })),
+    },
+  ];
+}
+
+/** The breaks for the control-plane read and index-version cases, in order. */
+function controlPlaneBreaks(): BrokenImplementation[] {
+  return [
+    {
+      caseName: "control-plane-read-scopes",
+      bug: "readControlPlane ignores the namespace and reads the root plane",
+      breakFixture: (fixture) => withControlPlane(fixture, (read) => read()),
+    },
+    {
+      caseName: "control-plane-read-never-binds",
+      bug: "readControlPlane binds the service to the namespace it reads",
+      breakFixture: (fixture) => {
+        const reconnect = fixture.reconnectSecond!;
+        return {
+          ...fixture,
+          reconnectSecond: () => {
+            const service = reconnect() as InMemorySyncService;
+            const read = service.readControlPlane!.bind(service);
+            return {
+              ...service,
+              readControlPlane: async (
+                options?: ControlPlaneSnapshotOptions,
+              ) => {
+                // the store binds an unbound service, as S3's does
+                await service.controlPlaneStore!().list("");
+                return await read(options);
+              },
+            };
+          },
+        };
+      },
+    },
+    {
+      caseName: "control-plane-read-makes-no-writes",
+      bug: "readControlPlane writes a control-plane record",
+      breakFixture: (fixture) =>
+        withControlPlane(fixture, async (read, options) => {
+          await fixture.second.service.controlPlaneStore!().put(
+            "conformance/written",
+            new Uint8Array([1]),
+          );
+          return await read(options);
+        }),
+    },
+    {
+      caseName: "control-plane-read-skips",
+      bug: "readControlPlane reads keys under skipPrefixes",
+      breakFixture: (fixture) =>
+        withControlPlane(fixture, (read, options) =>
+          read(
+            options === undefined
+              ? undefined
+              : { namespace: options.namespace, signal: options.signal },
+          )),
+    },
+    {
+      caseName: "control-plane-versions-move",
+      bug: "readControlPlane gives every key the same version",
+      breakFixture: (fixture) =>
+        withControlPlane(fixture, async (read, options) => {
+          const snapshot = await read(options);
+          return {
+            own: (async function* () {
+              for await (const entry of snapshot.own) {
+                yield { ...entry, version: "1" };
+              }
+            })(),
+            rootCandidates: snapshot.rootCandidates,
+          };
+        }),
+    },
+    {
+      caseName: "control-plane-candidates-not-merged",
+      bug: "readControlPlane lists the namespace's own keys as root candidates",
+      breakFixture: (fixture) =>
+        withControlPlane(fixture, async (read, options) => {
+          // only on a namespaced read, so control-plane-read-scopes passes first
+          if (options?.namespace === undefined) return await read(options);
+          const snapshot = await read(options);
+          const own: ControlPlaneEntry[] = [];
+          for await (const entry of snapshot.own) own.push(entry);
+          return {
+            own: (async function* () {
+              yield* own;
+            })(),
+            rootCandidates: [
+              ...snapshot.rootCandidates,
+              ...own.map(({ key, objectKey, version, bytes }) => ({
+                key,
+                objectKey,
+                version,
+                bytes,
+              })),
+            ],
+          };
+        }),
+    },
+    {
+      caseName: "index-versions-move",
+      bug: "readRemoteIndex reports index versions that never move",
+      breakFixture: (fixture) => {
+        const service = fixture.second.service;
+        return withSecond(fixture, {
+          ...service,
+          readRemoteIndex: async (options?: RemoteIndexOptions) => ({
+            ...(await service.readRemoteIndex!(options)),
+            indexVersions: { "index": "1" },
+          }),
+        });
+      },
+    },
+  ];
+}
+
+/** The breaks for the read-only migration members, for both namespace forms. */
+function migrationReadBreaks(namespaced: boolean): BrokenImplementation[] {
+  const suffix = namespaced ? "-namespaced" : "";
+  // A namespaced break shows only on namespaced calls, so the plain case,
+  // which runs first, still passes.
+  const breaks = (options?: { namespace?: string }) =>
+    !namespaced || options?.namespace !== undefined;
+  return [
+    {
+      caseName: `read-only-methods-make-no-writes${suffix}`,
+      bug: "readRemoteIndex re-publishes the index it read",
+      breakFixture: (fixture) => {
+        const { service } = fixture.second;
+        return withSecond(fixture, {
+          ...service,
+          readRemoteIndex: async (options) => {
+            const snapshot = await service.readRemoteIndex!(options);
+            if (!breaks(options)) return snapshot;
+            const relPath =
+              `data/conformance/republished-${crypto.randomUUID()}/raw`;
+            const ns = options?.namespace;
+            const rel = ns === undefined ? relPath : `${ns}/${relPath}`;
+            await service.markDirty({ relPath: rel, namespace: ns });
+            await Deno.mkdir(
+              dirname(join(fixture.second.cacheDir, ...rel.split("/"))),
+              { recursive: true },
+            );
+            await Deno.writeFile(
+              join(fixture.second.cacheDir, ...rel.split("/")),
+              new Uint8Array([1]),
+            );
+            await service.pushChanged(
+              ns === undefined ? undefined : { namespace: ns },
+            );
+            return snapshot;
+          },
+        });
+      },
+    },
+    {
+      caseName: `remote-index-matches-push${suffix}`,
+      bug: "the offered md5 is 32 hex but not the bytes' MD5",
+      breakFixture: (fixture) =>
+        withRemoteIndex(fixture, "second", wrongMd5, namespaced),
+    },
+    {
+      caseName: `remote-index-reports-missing-object${suffix}`,
+      bug: "an entry whose object is gone still reports one",
+      breakFixture: (fixture) =>
+        withRemoteIndex(fixture, "second", inventObject, namespaced),
+    },
+    {
+      caseName: `local-sync-state-dirty${suffix}`,
+      bug: "localSyncState never reports unpushed work",
+      breakFixture: (fixture) => {
+        const { service } = fixture.first;
+        return withFirst(fixture, {
+          ...service,
+          localSyncState: async (options) => {
+            const state = await service.localSyncState!(options);
+            return breaks(options) ? { ...state, dirty: false } : state;
+          },
+        });
+      },
+    },
+    {
+      caseName: `local-sync-state-file-record${suffix}`,
+      bug: "a file's record names a version other than the one it read",
+      breakFixture: (fixture) => {
+        const { service } = fixture.second;
+        return withSecond(fixture, {
+          ...service,
+          localSyncState: async (options) => {
+            const state = await service.localSyncState!(options);
+            if (!breaks(options)) return state;
+            return {
+              ...state,
+              fileRecord: (relPath: string) => {
+                const record = state.fileRecord(relPath);
+                return record && { ...record, readVersion: "not-read" };
+              },
+            };
+          },
+        });
+      },
+    },
+    {
+      caseName: `local-sync-state-writes-nothing${suffix}`,
+      bug: "localSyncState rewrites a cache file with the same bytes and times",
+      // Windows reports no inode, so a rewrite that keeps the times cannot show.
+      ignore: Deno.build.os === "windows",
+      breakFixture: (fixture) => {
+        const { service, cacheDir } = fixture.second;
+        return withSecond(fixture, {
+          ...service,
+          localSyncState: async (options) => {
+            const state = await service.localSyncState!(options);
+            if (!breaks(options)) return state;
+            for await (const path of walkFiles(cacheDir)) {
+              const bytes = await Deno.readFile(path);
+              const { atime, mtime } = await Deno.stat(path);
+              const temp = `${path}.rewrite`;
+              await Deno.writeFile(temp, bytes);
+              await Deno.rename(temp, path);
+              // Same bytes and times: only the inode shows the rewrite.
+              await Deno.utime(path, atime ?? new Date(), mtime ?? new Date());
+              break;
+            }
+            return state;
+          },
+        });
+      },
+    },
+    {
+      caseName: `internal-paths${suffix}`,
+      bug: "isInternalPath calls pushed data bookkeeping",
+      breakFixture: (fixture) => {
+        const { service } = fixture.second;
+        // isInternalPath takes no options, so a namespaced break keys on
+        // the namespace the last pull used.
+        let lastNamespace: string | undefined;
+        return withSecond(fixture, {
+          ...service,
+          pullChanged: (options) => {
+            lastNamespace = options?.namespace;
+            return service.pullChanged(options);
+          },
+          isInternalPath: (relPath) =>
+            breaks({ namespace: lastNamespace }) ||
+            service.isInternalPath!(relPath),
+        });
+      },
+    },
+    {
+      caseName: `remote-index-version-changes${suffix}`,
+      bug:
+        "the version is a constant, as a GCS metageneration is for every fresh object",
+      breakFixture: (fixture) => {
+        const listed = withRemoteIndex(
+          fixture,
+          "second",
+          (entry) =>
+            entry.object === undefined
+              ? entry
+              : { ...entry, object: { ...entry.object, version: "1" } },
+          namespaced,
+        );
+        const { service } = listed.second;
+        return {
+          ...listed,
+          second: {
+            ...listed.second,
+            service: {
+              ...service,
+              localSyncState: async (options) => {
+                const state = await service.localSyncState!(options);
+                if (!breaks(options)) return state;
+                return {
+                  ...state,
+                  fileRecord: (relPath: string) => {
+                    const record = state.fileRecord(relPath);
+                    return record && { ...record, readVersion: "1" };
+                  },
+                };
+              },
+            },
+          },
+        };
+      },
+    },
+    {
+      caseName: `remote-index-reads-the-listing${suffix}`,
+      bug: "the object's size is taken from the index entry, not the listing",
+      breakFixture: (fixture) =>
+        withRemoteIndex(
+          fixture,
+          "second",
+          (entry) =>
+            entry.object === undefined
+              ? entry
+              : { ...entry, object: { ...entry.object, size: entry.size } },
+          namespaced,
+        ),
+    },
+    {
+      caseName: `local-sync-state-persists${suffix}`,
+      bug: "the download records live only in the service that made them",
+      breakFixture: (fixture) => ({
+        ...fixture,
+        reconnectSecond: () => {
+          const service = fixture.reconnectSecond!();
+          return {
+            ...service,
+            localSyncState: async (options) => {
+              const state = await service.localSyncState!(options);
+              return breaks(options)
+                ? { ...state, fileRecord: () => undefined }
+                : state;
+            },
+          };
+        },
+      }),
+    },
+  ];
+}
+
+async function* walkFiles(dir: string): AsyncGenerator<string> {
+  for await (const item of Deno.readDir(dir)) {
+    const path = join(dir, item.name);
+    if (item.isDirectory) yield* walkFiles(path);
+    else yield path;
+  }
+}
 
 Deno.test("assertSyncServiceRoundTripConformance: the broken implementations cover every case", () => {
   assertEquals(
@@ -1062,8 +1826,60 @@ Deno.test("assertSyncServiceRoundTripConformance: an option-skipped case never c
   assertEquals(
     result.skipped.map((s) => s.name),
     Deno.build.os === "windows"
-      ? ["pull-deletes", "vanish-during-walk"]
-      : ["pull-deletes"],
+      ? ["pull-deletes", "vanish-during-walk", ...UNDECLARED, ...MONOLITH]
+      : ["pull-deletes", ...UNDECLARED, ...MONOLITH],
   );
-  assertEquals(calls, ALL_ROUND_TRIP_CASES.length - 1);
+  // Neither the option-skipped case nor a monolith case without a factory builds one.
+  assertEquals(calls, ALL_ROUND_TRIP_CASES.length - 1 - MONOLITH.length);
+});
+
+for (
+  const [bug, change, reason] of [
+    [
+      "the md5 is left as base64, never a candidate",
+      (entry: RemoteIndexEntry): RemoteIndexEntry =>
+        entry.object === undefined ? entry : {
+          ...entry,
+          object: {
+            ...entry.object,
+            md5: Buffer.from(entry.object.md5 ?? "", "hex").toString("base64"),
+          },
+        },
+      // Every case that reads the index refuses a malformed md5 first.
+      "an offered md5 must be exactly 32 lowercase hex",
+    ],
+    [
+      "the md5 is omitted",
+      (entry: RemoteIndexEntry): RemoteIndexEntry =>
+        entry.object === undefined
+          ? entry
+          : { ...entry, object: { ...entry.object, md5: undefined } },
+      'sync round-trip case "remote-index-matches-push" failed:',
+    ],
+  ] as const
+) {
+  Deno.test(`assertSyncServiceRoundTripConformance: a content-digest backend fails when ${bug}`, async () => {
+    const error = await assertRejects(
+      () =>
+        assertSyncServiceRoundTripConformance(
+          inMemoryRemoteFactory(
+            undefined,
+            true,
+            (fixture) => withRemoteIndex(fixture, "second", change),
+          ),
+        ),
+      Error,
+    );
+    assertStringIncludes(error.message, reason);
+  });
+}
+
+Deno.test("assertSyncServiceRoundTripConformance: a not-digest backend's 32-hex tags that are not MD5s pass remote-index-matches-push", async () => {
+  const result = await assertSyncServiceRoundTripConformance(
+    inMemoryRemoteFactory(undefined, true, (fixture) => ({
+      ...withRemoteIndex(fixture, "second", wrongMd5),
+      md5: "not-digest",
+    })),
+  );
+  assertEquals(result.passed.includes("remote-index-matches-push"), true);
 });

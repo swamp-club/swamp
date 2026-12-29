@@ -23,6 +23,7 @@ import { ModelType } from "../domain/models/model_type.ts";
 import { partitionOf } from "../domain/datastore_v3/partition_key.ts";
 import type { PartitionKey } from "../domain/datastore_v3/partition_key.ts";
 import { CommitsCompactedError } from "../domain/datastore_v3/commit_store.ts";
+import type { Commit } from "../domain/datastore_v3/commit.ts";
 import { initializeLogging } from "../infrastructure/logging/logger.ts";
 import {
   ServeCommitEffects,
@@ -39,7 +40,12 @@ const GRANT = partitionOf({
 });
 
 function fakeSource() {
-  const rows: { cursor: number; partition: PartitionKey }[] = [];
+  const rows: {
+    cursor: number;
+    partition: PartitionKey;
+    principal?: string;
+    fence?: number;
+  }[] = [];
   let compactedTo = 0;
   let unappliedFrom: number | undefined;
   const listeners = new Set<(replaced: boolean) => void>();
@@ -59,7 +65,11 @@ function fakeSource() {
               row,
             ) => ({
               cursor: row.cursor,
-              commit: { partition: row.partition },
+              commit: {
+                partition: row.partition,
+                principal: row.principal,
+                fence: row.fence,
+              },
             })),
           );
         },
@@ -86,11 +96,22 @@ function fakeSource() {
     restored() {
       for (const listener of listeners) listener(true);
     },
-    landQuietly(partition: PartitionKey) {
+    landQuietly(
+      partition: PartitionKey,
+      stamp: { principal?: string; fence?: number } = {},
+    ) {
       rows.push({
         cursor: (rows.at(-1)?.cursor ?? compactedTo) + 1,
         partition,
+        ...stamp,
       });
+    },
+    landStamped(
+      partition: PartitionKey,
+      stamp: { principal?: string; fence?: number },
+    ) {
+      this.landQuietly(partition, stamp);
+      for (const listener of listeners) listener(false);
     },
     replace(cursor: number) {
       rows.length = 0;
@@ -502,4 +523,530 @@ Deno.test("ServeCommitEffects: a delegation commit reloads the delegation direct
       await effects.stop();
     }
   }
+});
+
+const RELEASE = partitionOf({
+  kind: "model",
+  type: ModelType.create("swamp/policy-release"),
+  id: ID,
+});
+
+function releaseSetup(
+  options: {
+    unreadable?: boolean;
+    head?: { principal?: string; fence?: number };
+  } = {},
+) {
+  const store = fakeSource();
+  const calls = { policy: 0, applied: 0, narrowed: 0 };
+  let leaderFence: number | undefined = 7;
+  const effects = new ServeCommitEffects({
+    source: store.source,
+    reloadPolicy: () => {
+      calls.policy++;
+      return Promise.resolve();
+    },
+    checkConfig: () => {},
+    isFollower: () => true,
+    releases: {
+      leaderFence: () => leaderFence,
+      headReleaseCommit: () =>
+        Promise.resolve(
+          options.head === undefined ? undefined : {
+            partition: RELEASE,
+            ...options.head,
+          } as unknown as Commit,
+        ),
+      applyRelease: () => {
+        if (options.unreadable) {
+          return Promise.reject(new Error("not a policy release"));
+        }
+        calls.applied++;
+        return Promise.resolve();
+      },
+      narrowRelease: () => {
+        calls.narrowed++;
+        return Promise.resolve();
+      },
+    },
+  });
+  effects.start();
+  return {
+    store,
+    calls,
+    effects,
+    takeover(fence: number) {
+      leaderFence = fence;
+    },
+  };
+}
+
+async function pass(
+  store: ReturnType<typeof fakeSource>,
+  effects: ServeCommitEffects,
+) {
+  effects.poke();
+  await effects.settled();
+  store.applied();
+}
+
+const STEP_LEASE = partitionOf({
+  kind: "model",
+  type: ModelType.create("swamp/step-lease"),
+  id: ID,
+});
+
+Deno.test("ServeCommitEffects: a follower enforcing the leader's release only narrows for a grant commit the leader may be holding", async () => {
+  const { store, calls, effects } = releaseSetup();
+  try {
+    store.landStamped(RELEASE, { fence: 7 });
+    await pass(store, effects);
+    // applied, then narrowed against the latest grants
+    assertEquals(calls, { policy: 0, applied: 1, narrowed: 1 });
+    assertEquals(effects.followsLeaderRelease(), true);
+    store.landStamped(GRANT, { fence: 7 });
+    await pass(store, effects);
+    assertEquals(calls, { policy: 0, applied: 1, narrowed: 2 });
+  } finally {
+    await effects.stop();
+  }
+});
+
+Deno.test("ServeCommitEffects: a step lease or worker commit never rebuilds a follower's policy", async () => {
+  const { store, calls, effects } = setup();
+  try {
+    store.land(STEP_LEASE);
+    store.land(partitionOf({
+      kind: "model",
+      type: ModelType.create("swamp/worker"),
+      id: ID,
+    }));
+    await pass(store, effects);
+    assertEquals(calls.policy, 0);
+  } finally {
+    await effects.stop();
+  }
+});
+
+Deno.test("ServeCommitEffects: until the current leader has released, a follower rebuilds for grant commits so revokes reach it", async () => {
+  const { store, calls, effects, takeover } = releaseSetup();
+  try {
+    store.landStamped(GRANT, { fence: 7 });
+    await pass(store, effects);
+    assertEquals(calls.policy, 1);
+    store.landStamped(RELEASE, { fence: 7 });
+    await pass(store, effects);
+    assertEquals(effects.followsLeaderRelease(), true);
+    takeover(8);
+    assertEquals(effects.followsLeaderRelease(), false);
+    store.landStamped(GRANT, { fence: 8 });
+    await pass(store, effects);
+    assertEquals(calls.policy, 2);
+  } finally {
+    await effects.stop();
+  }
+});
+
+Deno.test("ServeCommitEffects: a release with a principal, or under another fence, is not enforced", async () => {
+  const { store, calls, effects } = releaseSetup();
+  try {
+    store.landStamped(RELEASE, { fence: 7, principal: "user:mallory" });
+    store.landStamped(RELEASE, { fence: 6 });
+    await pass(store, effects);
+    assertEquals(calls.applied, 0);
+    assertEquals(effects.followsLeaderRelease(), false);
+  } finally {
+    await effects.stop();
+  }
+});
+
+Deno.test("ServeCommitEffects: a release that cannot be read rebuilds the policy at once instead of refusing reads", async () => {
+  const { store, calls, effects } = releaseSetup({ unreadable: true });
+  try {
+    store.landStamped(RELEASE, { fence: 7 });
+    await pass(store, effects);
+    assertEquals(calls, { policy: 1, applied: 0, narrowed: 0 });
+    assertEquals(effects.policyKnown(), true);
+    assertEquals(effects.followsLeaderRelease(), false);
+  } finally {
+    await effects.stop();
+  }
+});
+
+Deno.test("ServeCommitEffects.adoptLeaderRelease: a starting follower enforces the head release only when the current leader wrote it", async () => {
+  const matching = releaseSetup({ head: { fence: 7 } });
+  const stale = releaseSetup({ head: { fence: 5 } });
+  try {
+    assertEquals(await matching.effects.adoptLeaderRelease(), true);
+    assertEquals(matching.calls.applied, 1);
+    assertEquals(await stale.effects.adoptLeaderRelease(), false);
+    assertEquals(stale.calls.applied, 0);
+  } finally {
+    await matching.effects.stop();
+    await stale.effects.stop();
+  }
+});
+
+Deno.test("ServeCommitEffects: a release is narrowed as it is applied, and a head that moved meanwhile is checked before it is kept", async () => {
+  const store = fakeSource();
+  const order: string[] = [];
+  const heads = [
+    { partition: RELEASE, fence: 7, seq: 1 },
+    { partition: RELEASE, fence: 7, seq: 2 },
+    { partition: RELEASE, fence: 7, seq: 2 },
+  ];
+  const effects = new ServeCommitEffects({
+    source: store.source,
+    reloadPolicy: () => Promise.resolve(),
+    checkConfig: () => {},
+    isFollower: () => true,
+    releases: {
+      leaderFence: () => 7,
+      headReleaseCommit: () =>
+        Promise.resolve(heads.shift() as unknown as Commit),
+      applyRelease: () => {
+        order.push("apply");
+        return Promise.resolve();
+      },
+      narrowRelease: () => {
+        order.push("narrow");
+        return Promise.resolve();
+      },
+    },
+  });
+  try {
+    assertEquals(await effects.adoptLeaderRelease(), true);
+    assertEquals(order, ["apply", "narrow", "apply", "narrow"]);
+  } finally {
+    await effects.stop();
+  }
+});
+
+Deno.test("ServeCommitEffects: a release refused before the follower knew its leader's fence is adopted at the next grant commit, not rebuilt past", async () => {
+  const { store, calls, effects, takeover } = releaseSetup({
+    head: { fence: 8 },
+  });
+  try {
+    store.landStamped(RELEASE, { fence: 8 });
+    await pass(store, effects);
+    assertEquals(calls.applied, 0);
+    // now it learns the new leader's fence; the leader then writes a held grant
+    takeover(8);
+    store.landStamped(GRANT, { fence: 8 });
+    await pass(store, effects);
+    assertEquals(calls, { policy: 0, applied: 1, narrowed: 1 });
+    assertEquals(effects.followsLeaderRelease(), true);
+  } finally {
+    await effects.stop();
+  }
+});
+
+function standingSetup(
+  options: {
+    failPolicy?: () => boolean;
+    scheduleRetry?: ServeCommitEffectsDeps["scheduleRetry"];
+  } = {},
+) {
+  const store = fakeSource();
+  const calls = { policy: 0, integrations: 0, delegations: 0, config: 0 };
+  let settling = false;
+  let moving: "resets" | "handle" | undefined;
+  let resets = 0;
+  let handle: object = {};
+  let led = false;
+  const effects = new ServeCommitEffects({
+    source: store.source,
+    reloadPolicy: () => {
+      calls.policy++;
+      return options.failPolicy?.()
+        ? Promise.reject(new Error("unreadable"))
+        : Promise.resolve();
+    },
+    reloadIntegrations: () => {
+      calls.integrations++;
+      return Promise.resolve();
+    },
+    reloadDelegations: () => {
+      calls.delegations++;
+      return Promise.resolve();
+    },
+    checkConfig: () => calls.config++,
+    isFollower: () => true,
+    // moving: every read sees a reset or a reopened handle since the last
+    standing: () => {
+      if (led) return undefined;
+      if (moving === "resets") resets++;
+      if (moving === "handle") handle = {};
+      return { settling, handle, resets };
+    },
+    scheduleRetry: options.scheduleRetry,
+  });
+  effects.start();
+  return {
+    store,
+    calls,
+    effects,
+    settle(value: boolean) {
+      settling = value;
+    },
+    move(kind: "resets" | "handle" | undefined) {
+      moving = kind;
+    },
+    lead() {
+      led = true;
+    },
+  };
+}
+
+const grantPartition = () =>
+  partitionOf({ kind: "model", type: ModelType.create("swamp/grant"), id: ID });
+
+Deno.test("ServeCommitEffects: a pass that read a settling read model leaves the policy suspect and unknown, and the next pass reloads every effect though no commit landed", async () => {
+  const { store, calls, effects, settle } = standingSetup();
+  try {
+    settle(true);
+    store.land(grantPartition());
+    effects.poke();
+    await waitFor(() => calls.policy === 1, "the grant pass ran");
+    await effects.settled();
+    assertEquals(effects.policySuspect(), true);
+    assertEquals(effects.policyKnown(), false);
+
+    settle(false);
+    const before = { ...calls };
+    effects.poke();
+    await waitFor(
+      () => !effects.policySuspect(),
+      "a clean pass clears the suspicion",
+    );
+    await effects.settled();
+    assertEquals(calls.policy > before.policy, true, "the policy reloaded");
+    assertEquals(calls.integrations > before.integrations, true);
+    assertEquals(calls.delegations > before.delegations, true);
+    assertEquals(calls.config > before.config, true);
+    assertEquals(effects.policyKnown(), true);
+  } finally {
+    await effects.stop();
+  }
+});
+
+Deno.test("ServeCommitEffects: a reset that begins and ends within one pass, or a reopened handle, makes the pass suspect", async () => {
+  for (const kind of ["resets", "handle"] as const) {
+    const { store, calls, effects, move } = standingSetup();
+    try {
+      move(kind);
+      store.land(grantPartition());
+      effects.poke();
+      await waitFor(() => calls.policy === 1, "the grant pass ran");
+      await effects.settled();
+      assertEquals(effects.policySuspect(), true, kind);
+    } finally {
+      await effects.stop();
+    }
+  }
+});
+
+Deno.test("ServeCommitEffects: a read model that stays settled never forces a reload", async () => {
+  const { store, calls, effects } = standingSetup();
+  try {
+    store.land(
+      partitionOf({
+        kind: "model",
+        type: ModelType.create("swamp/integration"),
+        id: ID,
+      }),
+    );
+    effects.poke();
+    await waitFor(() => calls.integrations === 1, "the directory reloaded");
+    await effects.settled();
+    assertEquals(calls.policy, 0);
+    assertEquals(effects.policySuspect(), false);
+  } finally {
+    await effects.stop();
+  }
+});
+
+Deno.test("ServeCommitEffects: a node that stops being a follower is no longer suspect, and its next commit reloads only that commit's effect", async () => {
+  const { store, calls, effects, settle, lead } = standingSetup();
+  try {
+    settle(true);
+    store.land(grantPartition());
+    effects.poke();
+    await waitFor(() => calls.policy === 1, "the grant pass ran");
+    await effects.settled();
+    assertEquals(effects.policySuspect(), true);
+
+    lead();
+    effects.poke();
+    await waitFor(() => !effects.policySuspect(), "the suspicion clears");
+    await effects.settled();
+    const before = { ...calls };
+    store.land(
+      partitionOf({
+        kind: "model",
+        type: ModelType.create("swamp/integration"),
+        id: ID,
+      }),
+    );
+    effects.poke();
+    await waitFor(
+      () => calls.integrations > before.integrations,
+      "the integration commit applied",
+    );
+    await effects.settled();
+    assertEquals(calls.delegations, before.delegations);
+    assertEquals(calls.config, before.config);
+  } finally {
+    await effects.stop();
+  }
+});
+
+function fakeRetries() {
+  const armed: { ms: number; fire: () => void; done: boolean }[] = [];
+  return {
+    armed,
+    delays: () => armed.map((entry) => entry.ms),
+    schedule(fire: () => void, ms: number) {
+      const entry = { ms, fire, done: false };
+      armed.push(entry);
+      return () => {
+        entry.done = true;
+      };
+    },
+    fire() {
+      const pending = armed.filter((entry) => !entry.done);
+      assertEquals(pending.length, 1, "one retry pending");
+      pending[0].done = true;
+      pending[0].fire();
+    },
+  };
+}
+
+async function suspectFollower(
+  options: Parameters<typeof standingSetup>[0],
+) {
+  const setup = standingSetup(options);
+  setup.settle(true);
+  setup.store.land(grantPartition());
+  setup.effects.poke();
+  await waitFor(() => setup.calls.policy === 1, "the grant pass ran");
+  await setup.effects.settled();
+  assertEquals(setup.effects.policySuspect(), true);
+  return setup;
+}
+
+Deno.test("ServeCommitEffects: a held follower whose retried reload fails retries it again with no new commit, and is released once it succeeds (swamp-club#5223)", async () => {
+  let failures = 0;
+  const { calls, effects, settle } = await suspectFollower({
+    failPolicy: () => failures-- > 0,
+  });
+  try {
+    settle(false);
+    failures = 1;
+    await waitFor(
+      () => !effects.policySuspect(),
+      "the follower is released after the failed retry",
+    );
+    await effects.settled();
+    assertEquals(
+      calls.policy,
+      3,
+      "the grant pass, the failed retry, the retry after it",
+    );
+    assertEquals(effects.policyKnown(), true);
+  } finally {
+    await effects.stop();
+  }
+});
+
+Deno.test("ServeCommitEffects: consecutive failed reloads of a held follower back off, doubling to a cap (swamp-club#5223)", async () => {
+  const retries = fakeRetries();
+  let fail = false;
+  const { calls, effects, settle } = await suspectFollower({
+    failPolicy: () => fail,
+    scheduleRetry: retries.schedule,
+  });
+  fail = true;
+  try {
+    settle(false);
+    for (let failure = 1; failure <= 7; failure++) {
+      retries.fire();
+      await effects.settled();
+      assertEquals(calls.policy, 1 + failure, "one reload per retry");
+      assertEquals(effects.policySuspect(), true);
+    }
+    assertEquals(retries.delays(), [
+      1_000,
+      1_000,
+      2_000,
+      4_000,
+      8_000,
+      16_000,
+      30_000,
+      30_000,
+    ]);
+  } finally {
+    await effects.stop();
+  }
+});
+
+Deno.test("ServeCommitEffects: a successful pass resets the backoff, and one that read while still settling keeps the follower held (swamp-club#5223)", async () => {
+  const retries = fakeRetries();
+  let fail = false;
+  const { calls, effects, settle } = await suspectFollower({
+    failPolicy: () => fail,
+    scheduleRetry: retries.schedule,
+  });
+  try {
+    fail = true;
+    for (let failure = 0; failure < 3; failure++) {
+      retries.fire();
+      await effects.settled();
+    }
+    assertEquals(retries.delays(), [1_000, 1_000, 2_000, 4_000]);
+
+    fail = false;
+    retries.fire();
+    await effects.settled();
+    assertEquals(effects.policySuspect(), true, "still settling");
+    assertEquals(retries.delays().at(-1), 1_000, "the backoff was reset");
+
+    fail = true;
+    retries.fire();
+    await effects.settled();
+    assertEquals(retries.delays().at(-1), 1_000, "the first failure again");
+
+    fail = false;
+    settle(false);
+    const reloads = calls.policy;
+    retries.fire();
+    await effects.settled();
+    assertEquals(calls.policy, reloads + 1);
+    assertEquals(effects.policySuspect(), false);
+    assertEquals(retries.armed.every((entry) => entry.done), true);
+  } finally {
+    await effects.stop();
+  }
+});
+
+Deno.test("ServeCommitEffects.stop: cancels a retry pending after a failed reload, and a retry that fires late reloads nothing (swamp-club#5223)", async () => {
+  const retries = fakeRetries();
+  let fail = false;
+  const { calls, effects, settle } = await suspectFollower({
+    failPolicy: () => fail,
+    scheduleRetry: retries.schedule,
+  });
+  fail = true;
+  settle(false);
+  retries.fire();
+  await effects.settled();
+  assertEquals(calls.policy, 2);
+  const pending = retries.armed.at(-1)!;
+  assertEquals(pending.done, false);
+
+  await effects.stop();
+  assertEquals(pending.done, true, "stop cancelled the retry");
+  pending.fire();
+  await effects.settled();
+  assertEquals(calls.policy, 2);
 });

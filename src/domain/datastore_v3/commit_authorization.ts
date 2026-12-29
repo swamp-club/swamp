@@ -34,7 +34,11 @@ import {
   workflowAccessResource,
 } from "../access/access_resources.ts";
 import { controlPlaneRecordResource } from "../access/control_plane_records.ts";
-import { isControlPlaneModelType } from "../models/control_plane_types.ts";
+import {
+  isControlPlaneModelType,
+  isGrantModelType,
+  isPolicyReleaseModelType,
+} from "../models/control_plane_types.ts";
 import type { DefinitionLookupResult } from "../models/model_lookup.ts";
 import { ModelType } from "../models/model_type.ts";
 import {
@@ -55,17 +59,24 @@ import type { RecordKey } from "./record_key.ts";
 
 export const RUN_INITIATOR_MISMATCH_REASON = "run-initiator-mismatch";
 
+/** a create of an auto-definition whose name another one holds */
+export const NAME_TAKEN_REASON = "name-taken";
+
 export const RUN_INITIATOR_MISMATCH_CODE = "run_initiator_mismatch";
 
 export type CommitRefusalReason =
   | KeyBindingRefusal
   | "lease-op"
+  | "serve-only-record"
+  | "grant-history-append-only"
   | "intent-partition-mismatch"
   | "data-version-unpaired"
   | "definition-type-mismatch"
   | "key-owned-elsewhere"
   | "forbidden"
   | "content-refused"
+  | "version-out-of-range"
+  | typeof NAME_TAKEN_REASON
   | typeof RUN_INITIATOR_MISMATCH_REASON;
 
 export interface CommitRefusal {
@@ -101,6 +112,8 @@ export interface AggregateResourceResolver {
   workflow(workflowId: string): Promise<ResolvedWorkflow | undefined>;
   keyOwner(key: string): Promise<KeyOwnership | undefined>;
   isRestrictedType(type: ModelType): boolean;
+  /** the type's own declaration, where isRestrictedType is the operator's list */
+  isAdminDefinedType(type: ModelType): Promise<boolean>;
   /** serve-driven or holding a decision; a record it cannot read counts */
   runRecordGuarded(workflowId: string, runId: string): Promise<boolean>;
 }
@@ -147,7 +160,9 @@ export function isContentChecked(op: Op): op is PutOp {
 
 export interface ContentRefusal {
   readonly message: string;
-  readonly reason?: typeof RUN_INITIATOR_MISMATCH_REASON;
+  readonly reason?:
+    | typeof NAME_TAKEN_REASON
+    | typeof RUN_INITIATOR_MISMATCH_REASON;
 }
 
 /**
@@ -156,6 +171,7 @@ export interface ContentRefusal {
  */
 export interface ContentAuthority {
   check(op: PutOp, commit: readonly Op[]): Promise<ContentRefusal | undefined>;
+  removing?(op: TombstoneOp): Promise<void>;
 }
 
 /**
@@ -170,11 +186,115 @@ export const ADMIN_RESOURCE: AccessResource = {
   fields: {},
 };
 
+const GRANT_HISTORY_REMOVALS: ReadonlySet<string> = new Set([
+  "data.delete",
+  "data.gc",
+  "data.rename",
+  "grant.create",
+  "grant.revoke",
+]);
+
+/**
+ * how far above a data name's high-water mark before the commit one client
+ * commit may name a version: an absolute cap would leave a name at the cap
+ */
+export const MAX_VERSION_RAISE = 1_000_000;
+
+/** a mark pushed toward 2^53 would leave the name no safe version to allocate */
+export async function checkVersionRaise(
+  ops: readonly Op[],
+  highWaterOf: (name: string) => Promise<number>,
+): Promise<CommitAuthorization> {
+  const marks = new Map<string, number>();
+  for (const [index, op] of ops.entries()) {
+    const named = versionedNameOf(op);
+    if (named === undefined) continue;
+    let mark = marks.get(named.name);
+    if (mark === undefined) {
+      mark = await highWaterOf(named.name);
+      marks.set(named.name, mark);
+    }
+    if (named.version > mark + MAX_VERSION_RAISE) {
+      return refuse(
+        "version-out-of-range",
+        index,
+        `Data ${named.name} version ${named.version} is more than ${MAX_VERSION_RAISE} above the name's high-water mark ${mark}`,
+      );
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * a put of a version's file counts though it raises no mark: a checkout that
+ * materialises it allocates above it
+ */
+function versionedNameOf(
+  op: Op,
+): { readonly name: string; readonly version: number } | undefined {
+  if (op.kind === "data-version") {
+    return { name: op.metadata.name, version: op.metadata.version };
+  }
+  if (
+    op.kind === "tombstone" &&
+    (op.intent.kind === "data.delete" || op.intent.kind === "data.gc") &&
+    op.intent.version !== undefined
+  ) {
+    return { name: op.intent.name, version: op.intent.version };
+  }
+  if (op.kind === "put") return versionFileOf(op.key.toString());
+  return undefined;
+}
+
+/** a segment past the safe integers is still a version, and far out of range */
+function versionFileOf(
+  key: string,
+): { readonly name: string; readonly version: number } | undefined {
+  const segments = key.split("/");
+  const file = segments[segments.length - 1];
+  const segment = segments[segments.length - 2];
+  if (
+    segments[0] !== "data" || (file !== "raw" && file !== "metadata.yaml") ||
+    !/^[1-9][0-9]*$/.test(segment ?? "")
+  ) {
+    return undefined;
+  }
+  return { name: segments[segments.length - 3], version: Number(segment) };
+}
+
 export function checkCommitBindings(
   partition: PartitionKey,
   ops: readonly Op[],
 ): CommitAuthorization {
   let definitionType: string | undefined;
+  // followers enforce this record, so only serve writes it, whatever the grants
+  if (
+    partition.identity.kind === "model" &&
+    isPolicyReleaseModelType(partition.identity.type)
+  ) {
+    return refuse(
+      "serve-only-record",
+      0,
+      "Only serve writes the policy release",
+    );
+  }
+  // a grant is never deleted: a removal could drop a deny serve wrote from a
+  // file, and only a new version's content can be checked for that
+  if (
+    partition.identity.kind === "model" &&
+    isGrantModelType(partition.identity.type)
+  ) {
+    for (const [index, op] of ops.entries()) {
+      if (op.kind === "data-version" || op.kind === "lease") continue;
+      if (GRANT_HISTORY_REMOVALS.has(op.intent.kind)) {
+        return refuse(
+          "grant-history-append-only",
+          index,
+          `Op ${index} would remove or rewrite grant history; a grant only gains versions`,
+        );
+      }
+    }
+  }
   for (const [index, op] of ops.entries()) {
     if (op.kind === "lease") {
       return refuse(
@@ -197,6 +317,16 @@ export function checkCommitBindings(
         binding.reason,
         index,
         `Op ${index} (${op.intent.kind} ${op.kind}) cannot write ${op.key}`,
+      );
+    }
+    if (
+      binding.type !== undefined &&
+      isPolicyReleaseModelType(binding.type.normalized)
+    ) {
+      return refuse(
+        "serve-only-record",
+        index,
+        "Only serve writes the policy release",
       );
     }
     if (isBehaviorDefinition(op.intent) && binding.type !== undefined) {
@@ -275,6 +405,7 @@ export async function authorizeCommit(
   }
   if (content === "deferred") return { ok: true };
   for (const [index, op] of ops.entries()) {
+    if (op.kind === "tombstone") await content.removing?.(op);
     if (!isContentChecked(op)) continue;
     const refusal = await content.check(op, ops);
     if (refusal !== undefined) {
@@ -391,6 +522,9 @@ export async function writeAccessOf(
     ) {
       return { action: "admin", resource: ADMIN_RESOURCE };
     }
+    if (await removesAdminDefined(op, resolver)) {
+      return { action: "admin", resource: ADMIN_RESOURCE };
+    }
     const write = await definitionAccessOf(op, intent.definition, resolver);
     // a saved evaluation is decided as model.evaluate and workflow.evaluate
     // decide saving one: run on what it evaluates
@@ -407,7 +541,8 @@ export async function writeAccessOf(
     }
     if (
       isControlPlaneModelType(modelType.normalized) ||
-      resolver.isRestrictedType(modelType)
+      resolver.isRestrictedType(modelType) ||
+      await removesAdminDefined(op, resolver)
     ) {
       return { action: "admin", resource: ADMIN_RESOURCE };
     }
@@ -860,6 +995,17 @@ function vaultDefinitionMethod(intent: Intent): VaultMethod {
     default:
       return "edit";
   }
+}
+
+/** a removal carries no content, so the content check that asks this never sees it */
+async function removesAdminDefined(
+  op: PutOp | TombstoneOp,
+  resolver: AggregateResourceResolver,
+): Promise<boolean> {
+  if (op.kind !== "tombstone") return false;
+  const binding = bindKey(op.intent, op.kind, op.key);
+  return binding.ok && binding.type !== undefined &&
+    await resolver.isAdminDefinedType(binding.type);
 }
 
 async function definitionAccessOf(

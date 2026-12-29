@@ -29,12 +29,11 @@ import { parse as parseYaml } from "@std/yaml";
 import { collect } from "../src/libswamp/testing.ts";
 import { createLibSwampContext } from "../src/libswamp/context.ts";
 import { createRepoInitDeps, repoInit } from "../src/libswamp/repo/init.ts";
-import { bundleExtension } from "../src/domain/models/bundle.ts";
 import {
   startVectorRegistry,
   type VectorRegistry,
 } from "./dependency_input_vectors_registry.ts";
-import { SHARED_SWAMP_DENO_CACHE } from "./test_helpers.ts";
+import { SHARED_SWAMP_DENO_CACHE, warmSharedEsbuild } from "./test_helpers.ts";
 
 const HERE = dirname(fromFileUrl(import.meta.url));
 
@@ -148,26 +147,6 @@ async function runDriver(
 }
 
 /**
- * installs esbuild in the shared cache from the real npm registry: the driver
- * points npm at the vector registry, which does not serve it, so deno bundle
- * would fail every vector
- */
-async function warmEsbuild(): Promise<void> {
-  const dir = await Deno.makeTempDir({ prefix: "swamp-input-vector-warm-" });
-  try {
-    const entry = join(dir, "warm.ts");
-    await Deno.writeTextFile(entry, "export const warm = 1;\n");
-    await bundleExtension(entry, Deno.execPath(), {
-      env: { DENO_DIR: SHARED_SWAMP_DENO_CACHE },
-    });
-  } finally {
-    await Deno.remove(dir, { recursive: true }).catch((error) => {
-      if (Deno.build.os !== "windows") throw error;
-    });
-  }
-}
-
-/**
  * removes what Deno cached for this registry's port in the shared cache; runs
  * before the vectors too, since another suite's registry on that port may have
  * left a stale packument
@@ -192,7 +171,7 @@ for await (const entry of Deno.readDir(VECTORS_DIR)) {
 vectorNames.sort();
 
 Deno.test("dependency input vectors", async (t) => {
-  await warmEsbuild();
+  await warmSharedEsbuild();
   const registry = await startVectorRegistry();
   try {
     await forgetRegistry(registry);

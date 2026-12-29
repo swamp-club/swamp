@@ -25,11 +25,13 @@ import {
   assertStrictEquals,
   assertStringIncludes,
 } from "@std/assert";
+import { walk } from "@std/fs";
 import { dirname, join, relative, SEPARATOR } from "@std/path";
 import { hostname } from "node:os";
 import { processHostIdentity } from "../runtime/process.ts";
 import {
   ACCEPTED_SHORT_CONTENT_TTL_MS,
+  checksumOf,
   FileSystemUnifiedDataRepository,
   sortedSubdirectoryNames,
   VERSION_FLOOR_SUFFIX,
@@ -56,6 +58,8 @@ import { findSpan, withObservedSpans } from "../tracing/span_test_helpers.ts";
 import type { AtomicWriteSync } from "./atomic_write.ts";
 import { SyncFailedError } from "./sync_directory.ts";
 import { runInUnitOfWork } from "./unit_of_work_scope.ts";
+import { unitOfWorkBinding } from "./unit_of_work_binding.ts";
+import type { MarkDirtyHook } from "../../domain/datastore/datastore_sync_service.ts";
 import { createCommitLogUnitOfWork } from "../datastore_v3/commit_log_unit_of_work.ts";
 import {
   contextHook,
@@ -64,6 +68,8 @@ import {
 } from "../datastore_v3/commit_log_test_helpers.ts";
 import { MemoryStorage } from "../../domain/datastore_v3/v3_test_helpers.ts";
 import { captureUnreadableWarnings } from "./unreadable_records_test_helpers.ts";
+import { v3OwedFileHook } from "../datastore_v3/lazy_hydration.ts";
+import { fakeLazyHydration } from "../datastore_v3/lazy_hydration_test_helpers.ts";
 
 const testType = ModelType.create("test/model");
 
@@ -109,6 +115,45 @@ Deno.test("record reads: metadata and content symlinks cannot escape the request
         PathTraversalError,
       );
     }
+  });
+});
+
+Deno.test("getContentPrefix: reads only the first bytes, and a content symlink cannot escape the requested model", async () => {
+  await withTempRepo(async (repo) => {
+    for (const model of ["own", "other"]) {
+      await repo.save(
+        testType,
+        model,
+        makeJsonData("state"),
+        new TextEncoder().encode(`{"model":"${model}"}`),
+      );
+    }
+    assertEquals(
+      new TextDecoder().decode(
+        await repo.getContentPrefix(testType, "own", "state", 1, 5) ??
+          undefined,
+      ),
+      '{"mod',
+    );
+    assertEquals(
+      await repo.getContentPrefix(testType, "own", "state", 1, 1000),
+      await repo.getContent(testType, "own", "state", 1),
+    );
+    assertEquals(
+      await repo.getContentPrefix(testType, "own", "state", 9, 10),
+      null,
+    );
+    const own = join(repo.getPath(testType, "own", "state", 1), "raw");
+    await Deno.remove(own);
+    await Deno.symlink(
+      join(repo.getPath(testType, "other", "state", 1), "raw"),
+      own,
+      { type: "file" },
+    );
+    await assertRejects(
+      () => repo.getContentPrefix(testType, "own", "state", 1, 5),
+      PathTraversalError,
+    );
   });
 });
 
@@ -685,6 +730,149 @@ Deno.test("findAllForModelSync returns all data items", async () => {
   }
 });
 
+function makeSpecData(name: string, specName: string): Data {
+  return Data.create({
+    name,
+    contentType: "application/json",
+    lifetime: "infinite",
+    garbageCollection: 100,
+    tags: { type: "resource", specName },
+    ownerDefinition: owner,
+  });
+}
+
+async function withSpecRepo(
+  fn: (
+    repo: FileSystemUnifiedDataRepository,
+    dir: string,
+    write: (name: string, specName: string) => Promise<Data>,
+  ) => Promise<void>,
+): Promise<void> {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-test-" });
+  const catalogStore = new CatalogStore(join(dir, "_catalog.db"));
+  try {
+    const repo = new FileSystemUnifiedDataRepository(
+      dir,
+      undefined,
+      catalogStore,
+    );
+    const write = async (name: string, specName: string) => {
+      const saved = await repo.save(
+        testType,
+        "model-1",
+        makeSpecData(name, specName),
+        new TextEncoder().encode("{}"),
+      );
+      return (await repo.findByName(testType, "model-1", name, saved.version))!;
+    };
+    await fn(repo, dir, write);
+  } finally {
+    catalogStore.close();
+    if (Deno.build.os === "windows") {
+      // Best-effort: EBUSY can fire when V8 hasn't GC'd native
+      // sqlite handles yet. Temp dir is ephemeral, OS reclaims.
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+}
+
+const specVersions = (items: Data[]) =>
+  items.map((d) => [d.name, d.version, d.tags["specName"]]).sort((a, b) =>
+    `${a[0]}${a[1]}`.localeCompare(`${b[0]}${b[1]}`)
+  );
+
+Deno.test("findSpecLatestForModelSync: each name's latest plus the newest version of every other spec it holds", async () => {
+  await withSpecRepo(async (repo, _dir, write) => {
+    await write("x", "metrics");
+    await write("x", "metrics");
+    await write("x", "server");
+    await write("y", "metrics");
+
+    assertEquals(
+      specVersions(repo.findSpecLatestForModelSync(testType, "model-1")),
+      [["x", 2, "metrics"], ["x", 3, "server"], ["y", 1, "metrics"]],
+    );
+  });
+});
+
+Deno.test("findSpecLatestForModelSync: a deletion marker ends every spec of the name", async () => {
+  await withSpecRepo(async (repo, _dir, write) => {
+    await write("x", "metrics");
+    const server = await write("x", "server");
+    await repo.save(
+      testType,
+      "model-1",
+      server.withDeletionMarker({ version: server.version + 1 }),
+      new TextEncoder().encode("{}"),
+    );
+    await write("x", "server");
+
+    assertEquals(
+      specVersions(repo.findSpecLatestForModelSync(testType, "model-1")),
+      [["x", 4, "server"]],
+    );
+  });
+});
+
+Deno.test("findSpecLatestForModelSync: a catalog without the name's rows reads as findAllForModelSync", async () => {
+  await withSpecRepo(async (_repo, dir, write) => {
+    await write("x", "metrics");
+    await write("x", "server");
+
+    const emptyCatalog = new CatalogStore(join(dir, "_empty.db"));
+    try {
+      const behind = new FileSystemUnifiedDataRepository(
+        dir,
+        undefined,
+        emptyCatalog,
+      );
+      assertEquals(
+        specVersions(behind.findSpecLatestForModelSync(testType, "model-1")),
+        [["x", 2, "server"]],
+      );
+    } finally {
+      emptyCatalog.close();
+    }
+  });
+});
+
+Deno.test("findSpecLatestForModelSync: a catalog that missed a later delete and write adds no older spec", async () => {
+  await withSpecRepo(async (repo, dir, write) => {
+    const metrics = await write("x", "metrics");
+
+    // another writer's catalog sees the delete and the new spec; this one never does
+    const otherCatalog = new CatalogStore(join(dir, "_other.db"));
+    try {
+      const other = new FileSystemUnifiedDataRepository(
+        dir,
+        undefined,
+        otherCatalog,
+      );
+      await other.save(
+        testType,
+        "model-1",
+        metrics.withDeletionMarker({ version: 2 }),
+        new TextEncoder().encode("{}"),
+      );
+      await other.save(
+        testType,
+        "model-1",
+        makeSpecData("x", "server"),
+        new TextEncoder().encode("{}"),
+      );
+    } finally {
+      otherCatalog.close();
+    }
+
+    assertEquals(
+      specVersions(repo.findSpecLatestForModelSync(testType, "model-1")),
+      [["x", 3, "server"]],
+    );
+  });
+});
+
 Deno.test("findAllForModelSync returns empty for missing model", async () => {
   await withTempRepo((repo) => {
     const results = repo.findAllForModelSync(testType, "missing-model");
@@ -1101,7 +1289,17 @@ Deno.test("mutations call markDirty before and after writing", async () => {
       "mark-dirty-alloc",
       version,
     );
-    assertEquals(calls.slice(4), [finalDir, finalDir]);
+    const finalLatest = join(
+      repo.getDataNameDir(testType, "model-1", "mark-dirty-alloc"),
+      "latest",
+    );
+    // the marker is signalled inside the version's own before and after
+    assertEquals(calls.slice(4, 8), [
+      finalDir,
+      finalLatest,
+      finalLatest,
+      finalDir,
+    ]);
 
     // append marks before the streaming-configured check throws, so the signal
     // lands even though the operation aborts; the throw is tolerated
@@ -1115,7 +1313,7 @@ Deno.test("mutations call markDirty before and after writing", async () => {
     } catch {
       // Expected — mark-dirty-save isn't streaming-configured.
     }
-    assertEquals(calls.slice(6), [saveDir, saveDir]);
+    assertEquals(calls.slice(8), [saveDir, saveDir]);
     const afterAppend = calls.length;
 
     await repo.rename(testType, "model-1", "mark-dirty-save", "mark-dirty-ren");
@@ -1253,12 +1451,14 @@ Deno.test("delete: deleting the last version also signals the latest marker's re
     calls.length = 0;
 
     await repo.delete(testType, "m1", "last-ver", 1);
-    // An older version leaves the marker in place.
+    // An older version rewrites the marker in place, signalled like any write:
+    // unsignalled, v3 recovery would walk the whole checkout.
     const latest = join(
       repo.getDataNameDir(testType, "m1", "last-ver"),
       "latest",
     );
-    assertEquals(calls.includes(latest), false);
+    assertEquals(calls.includes(latest), true);
+    calls.length = 0;
 
     await repo.delete(testType, "m1", "last-ver", 2);
     // The last one removes it, and a synced datastore must hear of it.
@@ -2003,6 +2203,37 @@ Deno.test(
 );
 
 Deno.test(
+  "iterateDataNames: a model whose every version lost its metadata.yaml is still walked, and reads find none of its data",
+  async () => {
+    await withDataRepo(async (repo) => {
+      const bytes = new TextEncoder().encode("x");
+      await repo.save(testType, "model-1", makeData("kept"), bytes);
+      for (const name of ["lost-a", "207333"]) {
+        await repo.save(testType, "model-2", makeData(name), bytes);
+        await Deno.remove(repo.getMetadataPath(testType, "model-2", name, 1));
+      }
+
+      const names = await Array.fromAsync(repo.iterateDataNames());
+
+      assertEquals(
+        names.map((n) => `${n.type.normalized}/${n.modelId}/${n.dataName}`)
+          .sort(),
+        [
+          `${testType.normalized}/model-1/kept`,
+          `${testType.normalized}/model-2/207333`,
+          `${testType.normalized}/model-2/lost-a`,
+        ],
+      );
+      assertEquals(
+        (await repo.findAllGlobal()).map((f) => f.data.name),
+        ["kept"],
+      );
+      assertEquals(repo.findAllGlobalSync().map((f) => f.data.name), ["kept"]);
+    });
+  },
+);
+
+Deno.test(
   "findAllGlobal: numeric and named data coexist under one model",
   async () => {
     await withDataRepo(async (repo) => {
@@ -2074,6 +2305,102 @@ Deno.test("rename: records the rename forward in the catalog", async () => {
         r.model_id === modelId && r.data_name === "old" && r.is_latest === 1
       ),
       false,
+    );
+  });
+});
+
+/** every file under the behavior's data, and its rows and forwards */
+async function renameState(
+  repo: FileSystemUnifiedDataRepository,
+  catalogStore: CatalogStore,
+  modelId: string,
+  names: readonly string[],
+) {
+  const root = dirname(repo.getDataNameDir(testType, modelId, "any"));
+  const files: Record<string, string> = {};
+  for await (const entry of walk(root, { includeDirs: false })) {
+    files[relative(root, entry.path)] = await Deno.readTextFile(entry.path);
+  }
+  return {
+    files,
+    rows: [...catalogStore.iterate()].map((r) =>
+      `${r.data_name}@${r.version}:${r.is_latest}`
+    ).sort(),
+    forwards: names.map((name) =>
+      catalogStore.findRenameTarget(
+        SOLO_NAMESPACE,
+        testType.normalized,
+        modelId,
+        name,
+      )
+    ),
+  };
+}
+
+Deno.test("rename: a name already renamed is refused naming its current name, and nothing changes (swamp-club#6508)", async () => {
+  await withRenameRepo(async (repo, catalogStore, modelId) => {
+    const names = ["old", "mid", "now", "other"];
+    const bytes = (n: number) => new Uint8Array([48 + n]);
+    for (const n of [1, 2, 3]) {
+      await repo.save(testType, modelId, makeData("old"), bytes(n));
+    }
+    await repo.rename(testType, modelId, "old", "mid");
+    const once = await renameState(repo, catalogStore, modelId, names);
+    await assertRejects(
+      () => repo.rename(testType, modelId, "old", "other"),
+      Error,
+      'Data "old" is already renamed to "mid". Rename "mid" instead',
+    );
+    assertEquals(
+      await renameState(repo, catalogStore, modelId, names),
+      once,
+    );
+
+    await repo.rename(testType, modelId, "mid", "now");
+    const twice = await renameState(repo, catalogStore, modelId, names);
+    for (const name of ["old", "mid"]) {
+      await assertRejects(
+        () => repo.rename(testType, modelId, name, "other"),
+        Error,
+        `Data "${name}" is already renamed to "now". Rename "now" instead`,
+      );
+    }
+    assertEquals(
+      await renameState(repo, catalogStore, modelId, names),
+      twice,
+    );
+    assertEquals(await repo.getContent(testType, modelId, "now"), bytes(3));
+  });
+});
+
+Deno.test("rename: a renamed name whose new name was deleted is refused (swamp-club#6508)", async () => {
+  await withRenameRepo(async (repo, _catalogStore, modelId) => {
+    await repo.save(testType, modelId, makeData("old"), new Uint8Array([1]));
+    await repo.rename(testType, modelId, "old", "new");
+    await repo.delete(testType, modelId, "new");
+    await assertRejects(
+      () => repo.rename(testType, modelId, "old", "other"),
+      Error,
+      'Data "old" is already deleted or renamed',
+    );
+    assertEquals(await repo.listVersions(testType, modelId, "other"), []);
+  });
+});
+
+Deno.test("rename: a name saved again after its rename renames its own newest version (swamp-club#6508)", async () => {
+  await withRenameRepo(async (repo, _catalogStore, modelId) => {
+    await repo.save(testType, modelId, makeData("old"), new Uint8Array([1]));
+    await repo.rename(testType, modelId, "old", "new");
+    await repo.save(testType, modelId, makeData("old"), new Uint8Array([2]));
+    const result = await repo.rename(testType, modelId, "old", "other");
+    assertEquals(result.copiedVersion, 3);
+    assertEquals(
+      await repo.getContent(testType, modelId, "other"),
+      new Uint8Array([2]),
+    );
+    assertEquals(
+      await repo.getContent(testType, modelId, "new"),
+      new Uint8Array([1]),
     );
   });
 });
@@ -2293,6 +2620,19 @@ Deno.test("findAllGlobal: walks types, model ids and data names in name order", 
       (await repo.findAllForType(testType)).map(key),
       expected.slice(1),
     );
+  });
+});
+
+Deno.test("findAllGlobal: an aborted signal stops the walk before it reads a model", async () => {
+  await withTempRepo(async (repo) => {
+    await saveNamed(repo, testType, "model-a", ["m"]);
+    const controller = new AbortController();
+    controller.abort();
+    const error = await assertRejects(() =>
+      repo.findAllGlobal({ signal: controller.signal })
+    );
+    assertEquals((error as DOMException).name, "AbortError");
+    assertEquals((await repo.findAllGlobal()).length, 1);
   });
 });
 
@@ -5109,4 +5449,478 @@ Deno.test("collectGarbage: a version gap, as an offline write renumbered past a 
       await Deno.remove(tmpDir, { recursive: true });
     }
   }
+});
+
+async function withOwedHook(
+  answer: UserError | undefined,
+  fn: (
+    repo: FileSystemUnifiedDataRepository,
+    owe: (path: string) => void,
+    lazy: ReturnType<typeof fakeLazyHydration>,
+    asked: string[],
+  ) => Promise<void>,
+): Promise<void> {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-test-" });
+  const catalogStore = new CatalogStore(join(dir, "_catalog.db"));
+  const asked: string[] = [];
+  const owedPaths = new Set<string>();
+  const lazy = fakeLazyHydration({
+    owedPaths,
+    onHydrate: async (absPath) => {
+      await Deno.mkdir(dirname(absPath), { recursive: true });
+      await Deno.writeTextFile(absPath, "owed-content");
+    },
+  });
+  try {
+    await fn(
+      new FileSystemUnifiedDataRepository(
+        dir,
+        undefined,
+        catalogStore,
+        undefined,
+        v3OwedFileHook(lazy),
+        SOLO_NAMESPACE,
+        false,
+        undefined,
+        undefined,
+        (absPath) => {
+          asked.push(absPath);
+          return Promise.resolve(answer);
+        },
+      ),
+      (path) => owedPaths.add(path),
+      lazy,
+      asked,
+    );
+  } finally {
+    catalogStore.close();
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+}
+
+Deno.test("ensureContentLocal: an owed-only hook writes an owed file, and a path it does not owe still fails loudly through the unreadable-content lookup", async () => {
+  const unreadable = new UserError(
+    "unreadable",
+    "datastore_v3_record_unreadable",
+  );
+  await withOwedHook(unreadable, async (repo, owe, _lazy, asked) => {
+    await repo.save(testType, "model-1", makeData("owed"), new Uint8Array([1]));
+    await repo.save(testType, "model-1", makeData("lost"), new Uint8Array([1]));
+    const owedPath = repo.getContentPath(testType, "model-1", "owed", 1);
+    const lostPath = repo.getContentPath(testType, "model-1", "lost", 1);
+    await Deno.remove(owedPath);
+    await Deno.remove(lostPath);
+    owe(owedPath);
+
+    assertEquals(
+      await repo.ensureContentLocal(testType, "model-1", "owed", 1),
+      "current",
+    );
+    assertEquals(await Deno.readTextFile(owedPath), "owed-content");
+    const error = await assertRejects(() =>
+      repo.ensureContentLocal(testType, "model-1", "lost", 1)
+    );
+    assert(error === unreadable);
+    assertEquals(asked, [lostPath]);
+  });
+});
+
+Deno.test("getContent: an owed-only hook writes an owed file before the read, and missing content it does not owe reads as absent when the lookup does not know it", async () => {
+  await withOwedHook(undefined, async (repo, owe) => {
+    await repo.save(testType, "model-1", makeData("owed"), new Uint8Array([1]));
+    await repo.save(testType, "model-1", makeData("gone"), new Uint8Array([1]));
+    const owedPath = repo.getContentPath(testType, "model-1", "owed", 1);
+    await Deno.remove(owedPath);
+    await Deno.remove(repo.getContentPath(testType, "model-1", "gone", 1));
+    owe(owedPath);
+
+    const content = await repo.getContent(testType, "model-1", "owed", 1);
+    assertEquals(new TextDecoder().decode(content!), "owed-content");
+    assertEquals(await repo.getContent(testType, "model-1", "gone", 1), null);
+    assertEquals(
+      await repo.ensureContentLocal(testType, "model-1", "gone", 1),
+      "current",
+    );
+  });
+});
+
+Deno.test("ensureContentLocal and isContentAcceptedSync: an owed-only hook never refreshes a present or short file", async () => {
+  await withOwedHook(undefined, async (repo, _owe, lazy) => {
+    await repo.save(
+      testType,
+      "model-1",
+      makeData("short"),
+      new TextEncoder().encode("full content"),
+    );
+    const contentPath = repo.getContentPath(testType, "model-1", "short", 1);
+    await Deno.writeTextFile(contentPath, "full");
+
+    assertEquals(
+      await repo.ensureContentLocal(testType, "model-1", "short", 1, 12),
+      "current",
+    );
+    assertEquals(
+      repo.isContentAcceptedSync(testType, "model-1", "short", 1, 12),
+      true,
+    );
+    assertEquals(await Deno.readTextFile(contentPath), "full");
+    assertEquals(lazy.calls.paths, []);
+    assertEquals(repo.contentMayBeOwed(), true);
+  });
+});
+
+Deno.test("checksumOf: hashes a view at an offset and a multi-slice buffer as their bytes (swamp-club#5180)", async () => {
+  const hex = async (bytes: Uint8Array) =>
+    Array.from(
+      new Uint8Array(await crypto.subtle.digest("SHA-256", bytes.slice())),
+      (b) => b.toString(16).padStart(2, "0"),
+    ).join("");
+  const whole = new Uint8Array(40 * 1024 * 1024);
+  for (let i = 0; i < whole.length; i += 4096) whole[i] = (i / 4096) % 251;
+  const view = whole.subarray(7, 7 + 33 * 1024 * 1024);
+  assertEquals(await checksumOf(view), await hex(view));
+  assertEquals(await checksumOf(new Uint8Array()), await hex(new Uint8Array()));
+});
+
+async function withLaggingMarker(
+  fn: (repo: FileSystemUnifiedDataRepository, nameDir: string) => Promise<void>,
+): Promise<void> {
+  await withTempRepo(async (repo) => {
+    for (const stage of ["implement", "verify"]) {
+      await repo.save(
+        testType,
+        "m1",
+        makeJsonData("run"),
+        new TextEncoder().encode(`{"stage":"${stage}"}`),
+      );
+    }
+    const nameDir = repo.getDataNameDir(testType, "m1", "run");
+    await Deno.writeTextFile(join(nameDir, "latest"), "1");
+    await fn(repo, nameDir);
+  });
+}
+
+Deno.test("findByName: a latest marker below the catalog's latest reads the version data query shows", async () => {
+  await withLaggingMarker(async (repo) => {
+    assertEquals((await repo.findByName(testType, "m1", "run"))?.version, 2);
+    assertEquals(repo.findByNameSync(testType, "m1", "run")?.version, 2);
+    assertEquals(repo.getLatestVersionSync(testType, "m1", "run"), 2);
+    assertEquals(
+      new TextDecoder().decode(
+        await repo.getContent(testType, "m1", "run") ?? undefined,
+      ),
+      '{"stage":"verify"}',
+    );
+  });
+});
+
+Deno.test("findByName: a lagging marker is kept when the catalog's latest has no metadata on disk", async () => {
+  await withLaggingMarker(async (repo) => {
+    await Deno.remove(
+      join(repo.getPath(testType, "m1", "run", 2), "metadata.yaml"),
+    );
+    assertEquals((await repo.findByName(testType, "m1", "run"))?.version, 1);
+    assertEquals(repo.getLatestVersionSync(testType, "m1", "run"), 1);
+  });
+});
+
+Deno.test("findByName: a lagging marker is kept when the catalog's latest has no content on disk", async () => {
+  await withLaggingMarker(async (repo) => {
+    await Deno.remove(repo.getContentPath(testType, "m1", "run", 2));
+    assertEquals((await repo.findByName(testType, "m1", "run"))?.version, 1);
+    assertEquals(repo.getLatestVersionSync(testType, "m1", "run"), 1);
+  });
+});
+
+Deno.test("findByName: a version directory above the marker with no catalog row is not read as latest", async () => {
+  await withTempRepo(async (repo) => {
+    await repo.save(
+      testType,
+      "m1",
+      makeJsonData("run"),
+      new TextEncoder().encode('{"stage":"implement"}'),
+    );
+    // A save that crashed before publishing: files on disk, no marker, no row.
+    const crashed = repo.getPath(testType, "m1", "run", 2);
+    await Deno.mkdir(crashed);
+    for (const file of ["metadata.yaml", "raw"]) {
+      await Deno.copyFile(
+        join(repo.getPath(testType, "m1", "run", 1), file),
+        join(crashed, file),
+      );
+    }
+    assertEquals((await repo.findByName(testType, "m1", "run"))?.version, 1);
+    assertEquals(repo.getLatestVersionSync(testType, "m1", "run"), 1);
+  });
+});
+
+Deno.test("findByName: a deferred version above the marker is not read as latest before it is promoted", async () => {
+  await withStepRepo(async (repo) => {
+    await repo.save(testType, "m1", stepData("s1"), bytes("a"));
+    await repo.saveDeferred(testType, "m1", stepData("s1"), bytes("b"));
+    assertEquals((await repo.findByName(testType, "m1", "out"))?.version, 1);
+    assertEquals(repo.getLatestVersionSync(testType, "m1", "out"), 1);
+  });
+});
+
+Deno.test("save: a write over a lagging marker moves the marker to the new version", async () => {
+  await withLaggingMarker(async (repo, nameDir) => {
+    const { version } = await repo.save(
+      testType,
+      "m1",
+      makeJsonData("run"),
+      new TextEncoder().encode('{"stage":"done"}'),
+    );
+    assertEquals(version, 3);
+    assertEquals(await Deno.readTextFile(join(nameDir, "latest")), "3");
+    assertEquals((await repo.findByName(testType, "m1", "run"))?.version, 3);
+  });
+});
+
+Deno.test("findByName: a v3 repository reads its marker without consulting the catalog, which may be closed", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-test-" });
+  try {
+    const catalog = new CatalogStore(join(dir, "_catalog.db"));
+    const v2 = new FileSystemUnifiedDataRepository(dir, undefined, catalog);
+    for (const text of ["a", "b"]) {
+      await v2.save(testType, "m1", makeJsonData("run"), bytes(text));
+    }
+    await Deno.writeTextFile(
+      join(v2.getDataNameDir(testType, "m1", "run"), "latest"),
+      "1",
+    );
+    catalog.close();
+    const markDirty: MarkDirtyHook = () => Promise.resolve();
+    unitOfWorkBinding.requireUnit(markDirty);
+    const v3 = new FileSystemUnifiedDataRepository(
+      dir,
+      undefined,
+      catalog,
+      markDirty,
+    );
+    assertEquals(v3.getLatestVersionSync(testType, "m1", "run"), 1);
+    assertEquals((await v3.findByName(testType, "m1", "run"))?.version, 1);
+  } finally {
+    if (Deno.build.os === "windows") {
+      // Best-effort: EBUSY can fire when V8 hasn't GC'd native
+      // sqlite handles yet. Temp dir is ephemeral, OS reclaims.
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+});
+
+async function withTwoSpecName(
+  options: { garbageCollection: number | string; writeGc?: boolean },
+  fn: (ctx: {
+    repo: FileSystemUnifiedDataRepository;
+    write: (specName: string) => Promise<Data>;
+    versions: () => Promise<number[]>;
+    readBySpec: () => (string | number)[][];
+  }) => Promise<void>,
+): Promise<void> {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-test-" });
+  const catalogStore = new CatalogStore(join(dir, "_catalog.db"));
+  try {
+    const repo = new FileSystemUnifiedDataRepository(
+      dir,
+      undefined,
+      catalogStore,
+      undefined,
+      undefined,
+      SOLO_NAMESPACE,
+      options.writeGc ?? false,
+    );
+    const write = async (specName: string) => {
+      const saved = await repo.save(
+        testType,
+        "model-1",
+        Data.create({
+          name: "x",
+          contentType: "application/json",
+          lifetime: "infinite",
+          garbageCollection: options.garbageCollection,
+          tags: { type: "resource", specName },
+          ownerDefinition: owner,
+        }),
+        new TextEncoder().encode(`{"spec":"${specName}"}`),
+      );
+      return (await repo.findByName(testType, "model-1", "x", saved.version))!;
+    };
+    await fn({
+      repo,
+      write,
+      versions: () => repo.listVersions(testType, "model-1", "x"),
+      readBySpec: () =>
+        specVersions(repo.findSpecLatestForModelSync(testType, "model-1")),
+    });
+  } finally {
+    catalogStore.close();
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+}
+
+Deno.test("collectGarbage: keeps another spec's newest version that the N newest of the name push out", async () => {
+  await withTwoSpecName(
+    { garbageCollection: 3 },
+    async ({ repo, write, versions, readBySpec }) => {
+      await write("metrics");
+      for (let i = 0; i < 4; i++) await write("server");
+      const before = readBySpec();
+      assertEquals(before, [["x", 1, "metrics"], ["x", 5, "server"]]);
+
+      await repo.collectGarbage(testType, "model-1");
+
+      assertEquals(await versions(), [1, 3, 4, 5]);
+      assertEquals(readBySpec(), before);
+    },
+  );
+});
+
+Deno.test("collectDeclaredGarbageBatch: the swamp data gc pass keeps another spec's newest version", async () => {
+  await withTwoSpecName(
+    { garbageCollection: 3 },
+    async ({ repo, write, versions, readBySpec }) => {
+      await write("metrics");
+      for (let i = 0; i < 4; i++) await write("server");
+      const before = readBySpec();
+
+      const batch = await repo.collectDeclaredGarbageBatch({
+        limit: 100,
+        now: Date.now(),
+      });
+
+      assertEquals(batch.versionsRemoved, 1);
+      assertEquals(await versions(), [1, 3, 4, 5]);
+      assertEquals(readBySpec(), before);
+    },
+  );
+});
+
+Deno.test("collectDeclaredGarbageBatch: a duration limit keeps another spec's newest version past the cutoff", async () => {
+  await withTwoSpecName(
+    { garbageCollection: "1d" },
+    async ({ repo, write, versions, readBySpec }) => {
+      await write("metrics");
+      await write("server");
+      await write("server");
+      const before = readBySpec();
+
+      await repo.collectDeclaredGarbageBatch({
+        limit: 100,
+        now: Date.now() + 2 * 24 * 60 * 60 * 1000,
+      });
+
+      assertEquals(await versions(), [1, 3]);
+      assertEquals(readBySpec(), before);
+    },
+  );
+});
+
+Deno.test("save: write-time pruning keeps another spec's newest version until that spec writes again", async () => {
+  await withTwoSpecName(
+    { garbageCollection: 3, writeGc: true },
+    async ({ write, versions, readBySpec }) => {
+      await write("metrics");
+      for (let i = 0; i < 3; i++) await write("server");
+      assertEquals(await versions(), [1, 2, 3, 4]);
+
+      await write("server");
+      assertEquals(await versions(), [1, 3, 4, 5]);
+      assertEquals(readBySpec(), [["x", 1, "metrics"], ["x", 5, "server"]]);
+
+      await write("metrics");
+      assertEquals(await versions(), [4, 5, 6]);
+      assertEquals(readBySpec(), [["x", 5, "server"], ["x", 6, "metrics"]]);
+    },
+  );
+});
+
+Deno.test("collectGarbage: a deletion marker above lets an older spec's version go", async () => {
+  await withTwoSpecName(
+    { garbageCollection: 3 },
+    async ({ repo, write, versions, readBySpec }) => {
+      await write("metrics");
+      const server = await write("server");
+      await repo.save(
+        testType,
+        "model-1",
+        server.withDeletionMarker({ version: server.version + 1 }),
+        new TextEncoder().encode("{}"),
+      );
+      for (let i = 0; i < 3; i++) await write("server");
+
+      await repo.collectGarbage(testType, "model-1");
+
+      assertEquals(await versions(), [4, 5, 6]);
+      assertEquals(readBySpec(), [["x", 6, "server"]]);
+    },
+  );
+});
+
+Deno.test("advanceLatestMarkers: a deferred write releases its spec's previous version only once promoted", async () => {
+  await withTwoSpecName(
+    { garbageCollection: 3, writeGc: true },
+    async ({ repo, write, versions, readBySpec }) => {
+      await write("metrics");
+      await write("server");
+      await write("server");
+      const receipt = await repo.saveDeferred(
+        testType,
+        "model-1",
+        Data.create({
+          name: "x",
+          contentType: "application/json",
+          lifetime: "infinite",
+          garbageCollection: 3,
+          tags: { type: "resource", specName: "metrics" },
+          ownerDefinition: owner,
+        }),
+        new TextEncoder().encode("{}"),
+      );
+      assertEquals(readBySpec(), [["x", 1, "metrics"], ["x", 3, "server"]]);
+
+      await repo.advanceLatestMarkers([receipt]);
+
+      assertEquals(await versions(), [2, 3, 4]);
+      assertEquals(readBySpec(), [["x", 3, "server"], ["x", 4, "metrics"]]);
+    },
+  );
+});
+
+Deno.test("olderSpecLatestVersions: each other spec's newest version below its name's latest, never the latest's own spec", async () => {
+  await withSpecRepo(async (repo, _dir, write) => {
+    await write("x", "server");
+    await write("x", "server");
+    await write("x", "metrics");
+    await write("y", "metrics");
+
+    assertEquals(await repo.olderSpecLatestVersions(testType, "model-1"), [
+      { dataName: "x", version: 2 },
+    ]);
+  });
+});
+
+Deno.test("olderSpecLatestVersions: nothing below a deletion marker is nominated", async () => {
+  await withSpecRepo(async (repo, _dir, write) => {
+    const server = await write("x", "server");
+    await repo.save(
+      testType,
+      "model-1",
+      server.withDeletionMarker({ version: server.version + 1 }),
+      new TextEncoder().encode("{}"),
+    );
+    await write("x", "metrics");
+
+    assertEquals(await repo.olderSpecLatestVersions(testType, "model-1"), []);
+  });
 });

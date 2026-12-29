@@ -51,18 +51,24 @@ const PINNED = [
   "src/cli/commands/access_token_rotate.ts :: accessTokenRotateCommand",
   "src/cli/commands/data_delete.ts :: dataDeleteCommand",
   "src/cli/commands/data_rename.ts :: dataRenameCommand",
+  "src/cli/commands/model_lifecycle.ts :: lifecycleSetAction",
   "src/cli/commands/datastore_config_migrate.ts :: datastoreConfigMigrateCommand",
   // doctor datastores --repair -y on v2 rolls unreadable data versions back;
   // opened only when there are findings to repair
   "src/cli/commands/doctor_datastores.ts :: createUnreadableVersionsRepairDeps",
+  // doctor datastores --repair -y on v2 drops versions the index lists but
+  // cannot read and moves out-of-step latest markers; opened only to repair
+  "src/cli/commands/doctor_datastores.ts :: createV2IndexDamageRepairDeps",
   "src/cli/commands/model_cancel.ts :: createModelCancelCommand (x2)",
   "src/cli/commands/model_create.ts :: createModelCreateCommand",
   "src/cli/commands/model_delete.ts :: createModelDeleteCommand",
   "src/cli/commands/model_edit.ts :: createModelEditCommand",
+  // writes only on v2; it refuses a v3 datastore before opening it
+  "src/cli/commands/model_reconnect.ts :: createModelReconnectCommand",
   // Saves the evaluated definition.
   "src/cli/commands/model_evaluate.ts :: createModelEvaluateCommand",
   "src/cli/commands/model_method_run.ts :: createModelMethodRunCommand",
-  // Reaps rows and settles orphaned runs with --fix, and verifies indexes.
+  // Opens as a writer only with --fix, which reaps rows and settles orphaned runs.
   "src/cli/commands/run.ts :: runDoctorCommand",
   "src/cli/commands/serve.ts :: serveCommand",
   "src/cli/commands/vault_annotate.ts :: vaultAnnotateCommand",
@@ -73,6 +79,10 @@ const PINNED = [
   "src/cli/commands/vault_put.ts :: vaultPutCommand",
   "src/cli/commands/vault_remove.ts :: vaultRemoveCommand",
   "src/cli/commands/worker_prune.ts :: workerPruneCommand",
+  // hub forget clears the link and the member credential
+  "src/cli/commands/serve_hub_local.ts :: openLocalMember",
+  // member remove writes the member's record
+  "src/cli/commands/serve_member_local.ts :: withLocalHubForMember",
   "src/cli/commands/worker_token_create.ts :: workerTokenCreateCommand",
   // Generates and stores the token encryption key on first use.
   "src/cli/commands/worker_token_reveal.ts :: workerTokenRevealCommand",
@@ -84,7 +94,7 @@ const PINNED = [
   "src/cli/commands/workflow_edit.ts :: workflowEditCommand",
   // Saves the evaluated workflow.
   "src/cli/commands/workflow_evaluate.ts :: workflowEvaluateCommand",
-  "src/cli/commands/workflow_recover.ts :: workflowRecoverCommand",
+  "src/cli/commands/workflow_recover.ts :: recoverLocally",
   "src/cli/commands/workflow_reject.ts :: workflowRejectCommand",
   "src/cli/commands/workflow_resume.ts :: workflowResumeCommand",
   "src/cli/commands/workflow_run.ts :: workflowRunCommand",

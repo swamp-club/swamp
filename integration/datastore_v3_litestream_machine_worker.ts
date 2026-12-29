@@ -25,16 +25,28 @@
 
 import { DatabaseSync } from "node:sqlite";
 import { configure } from "@logtape/logtape";
+import { context } from "@opentelemetry/api";
+import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import { BasicTracerProvider } from "@opentelemetry/sdk-trace-base";
+import { SpanRecorder } from "../src/infrastructure/tracing/span_test_helpers.ts";
 import { dirname, join } from "@std/path";
 import { LOCK_TIMEOUT_ENV_VAR } from "../src/domain/datastore/datastore_config.ts";
 import { V3_REPLICA_ENV } from "../src/infrastructure/datastore_v3/litestream/replica_setting.ts";
-import { setV3ReplicationForTesting } from "../src/infrastructure/datastore_v3/litestream/v3_replication.ts";
+import {
+  setV3ReplicationForTesting,
+  setV3SidecarOwner,
+} from "../src/infrastructure/datastore_v3/litestream/v3_replication.ts";
+import {
+  localProcess,
+  probeProcess,
+} from "../src/infrastructure/datastore_v3/process_identity.ts";
 import { hostLitestreamProcesses } from "../src/infrastructure/datastore_v3/litestream/litestream_processes.ts";
 import {
   closeV3Datastores,
   confirmV3Replicated,
   ensureV3CopyCurrent,
   holdV3Writer,
+  refreshV3FollowerCopy,
   startV3ReplicationUpkeep,
   v3ClaimCommitLog,
   v3DatastoreFor,
@@ -43,6 +55,7 @@ import {
 } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
 import {
   acquireV3WriterLock,
+  holdsCurrentV3WriterLease,
   v3WriterFence,
 } from "../src/infrastructure/datastore_v3/v3_writer_lock.ts";
 import {
@@ -55,6 +68,15 @@ import { createNamespaceListDeps } from "../src/libswamp/datastores/namespace_li
 import { commitIn, TEST_TIMINGS } from "./datastore_v3_litestream_helpers.ts";
 import { DatastoreOwner } from "../src/domain/datastore_v3/datastore_owner.ts";
 import { LOADED } from "./graph_worker.ts";
+import { waitFor } from "@swamp-club/swamp-testing";
+import {
+  applyV3LeaderChanges,
+  type LeaderChange,
+  v3FollowerCopyCursor,
+} from "../src/infrastructure/datastore_v3/serve_feed.ts";
+import { ModelChanges } from "../src/domain/datastore_v3/repository_changes.ts";
+import { MODEL_TYPE } from "../src/domain/datastore_v3/v3_test_helpers.ts";
+import type { CommitLogUnitOfWork } from "../src/domain/datastore_v3/commit_log_unit_of_work.ts";
 
 export type MachineRequest =
   | {
@@ -73,6 +95,8 @@ export type MachineRequest =
      */
     readonly gated?: boolean;
     readonly captureWarnings?: boolean;
+    /** records the spans this machine ends, for `spans` */
+    readonly captureSpans?: boolean;
     readonly binaryMissing?: boolean;
   }
   | {
@@ -84,8 +108,13 @@ export type MachineRequest =
     readonly kind: "write";
     readonly commits: number;
     readonly close: boolean;
+    readonly definition?: string;
+    /** each commit saves version 1 of this data name of this model instead */
+    readonly data?: { readonly model: string; readonly name: string };
   }
   | { readonly kind: "close" }
+  /** sidecars started from here on are owned by this pid, or by nobody */
+  | { readonly kind: "ownSidecars"; readonly pid?: number }
   | { readonly kind: "claim"; readonly address: string }
   | { readonly kind: "release" }
   | { readonly kind: "plantOutboxEntry" }
@@ -105,7 +134,37 @@ export type MachineRequest =
   | { readonly kind: "fence" }
   | { readonly kind: "count" }
   | { readonly kind: "readModel" }
-  | { readonly kind: "warnings" };
+  | { readonly kind: "warnings" }
+  /** the names of the spans ended since the last call */
+  | { readonly kind: "spans" }
+  /** each install's method, in order, from the spans ended so far */
+  | { readonly kind: "installMethods" }
+  /** each read model rebuild's scope and partition count, from the spans ended so far */
+  | { readonly kind: "rebuildScopes" }
+  /** the data files the read model wrote, relative to the checkout */
+  | { readonly kind: "dataFiles" }
+  /** the open copy's high-water cursor, without making it current */
+  | { readonly kind: "highWater" }
+  | {
+    readonly kind: "changes";
+    readonly since: number;
+    /** read from the open copy as it is: no refresh, and no closing sync */
+    readonly open?: boolean;
+  }
+  /** as a serve follower applies a frame of its leader's feed, once its hold is lost */
+  | { readonly kind: "follow"; readonly changes: readonly LeaderChange[] }
+  /** as a serve follower restores its copy when its feed is not current */
+  | { readonly kind: "refresh" }
+  /** as serve's boot takes its hold in team mode: the lease, or follow it */
+  | { readonly kind: "followHold" }
+  /** the cursor a serve follower's commit feed subscribes from */
+  | { readonly kind: "feedCursor" }
+  /** copy.json's inode, which every restore replaces */
+  | { readonly kind: "copyStateInode" }
+  /** copy.json's text, or undefined to read it */
+  | { readonly kind: "copyState"; readonly text?: string }
+  /** for a machine started with binaryMissing: the binary comes back */
+  | { readonly kind: "binaryFound" };
 
 export type MachineResponse =
   | { readonly ok: true; readonly value?: unknown }
@@ -116,10 +175,12 @@ declare const self: Worker;
 self.postMessage(LOADED);
 
 let init: Extract<MachineRequest, { kind: "init" }> | undefined;
+let binaryMissing = false;
 let upkeep: V3ReplicationUpkeep | undefined;
 let leaseRelease: (() => Promise<void>) | undefined;
 const launched = new Set<number>();
 const warnings: string[] = [];
+const spans = new SpanRecorder();
 
 function config(): FilesystemDatastoreConfig {
   return {
@@ -201,10 +262,38 @@ function count(path: string): number {
   }
 }
 
+async function commitData(
+  data: { readonly model: string; readonly name: string },
+  commits: number,
+): Promise<void> {
+  const engine = v3DatastoreFor(init!.repoDir, config()).engineFor(
+    () => Promise.resolve(),
+    () => {
+      throw new Error("no run repository needed");
+    },
+  );
+  const changes = new ModelChanges(MODEL_TYPE, data.model);
+  for (let i = 0; i < commits; i++) {
+    await engine.runRoot({}, async () => {
+      const unit = engine.openUnit() as unknown as CommitLogUnitOfWork;
+      await unit.stageOps([
+        changes.writeContent(
+          { kind: "data.save" },
+          data.name,
+          1,
+          new TextEncoder().encode(crypto.randomUUID()),
+        ),
+      ]);
+      await unit.commit();
+    });
+  }
+}
+
 async function handle(request: MachineRequest): Promise<unknown> {
   switch (request.kind) {
     case "init": {
       init = request;
+      binaryMissing = request.binaryMissing === true;
       setEnvironment({
         [V3_REPLICA_ENV]: request.replica,
         [LOCK_TIMEOUT_ENV_VAR]: String(request.lockTimeoutMs),
@@ -246,6 +335,14 @@ async function handle(request: MachineRequest): Promise<unknown> {
           ],
         });
       }
+      if (request.captureSpans === true) {
+        const provider = new BasicTracerProvider();
+        provider.addSpanProcessor(spans);
+        context.setGlobalContextManager(
+          new AsyncLocalStorageContextManager().enable(),
+        );
+        provider.register();
+      }
       setV3ReplicationForTesting({
         processes: {
           ...hostLitestreamProcesses,
@@ -263,7 +360,9 @@ async function handle(request: MachineRequest): Promise<unknown> {
         ...(request.binaryMissing === true
           ? {
             resolveBinary: () =>
-              Promise.reject(new Error("no Litestream binary on this host")),
+              binaryMissing
+                ? Promise.reject(new Error("no Litestream binary on this host"))
+                : Promise.resolve(Deno.env.get("SWAMP_LITESTREAM_PATH")!),
           }
           : {}),
       });
@@ -279,10 +378,16 @@ async function handle(request: MachineRequest): Promise<unknown> {
     case "write":
       return await inEnv(async () => {
         await holdV3Writer(config(), init!.repoDir);
-        await commitIn(
-          { repoDir: init!.repoDir, config: config() },
-          request.commits,
-        );
+        if (request.data !== undefined) {
+          await commitData(request.data, request.commits);
+        } else {
+          await commitIn(
+            { repoDir: init!.repoDir, config: config() },
+            request.commits,
+            64,
+            request.definition,
+          );
+        }
         if (request.close) await closeV3Datastores();
       });
     case "confirm":
@@ -366,6 +471,21 @@ async function handle(request: MachineRequest): Promise<unknown> {
       await upkeep?.stop();
       upkeep = undefined;
       return undefined;
+    case "ownSidecars": {
+      if (request.pid === undefined) {
+        setV3SidecarOwner(undefined);
+        return;
+      }
+      const startTime = probeProcess(request.pid).startTime;
+      setV3SidecarOwner({
+        pid: request.pid,
+        process: {
+          ...(await localProcess()).identity,
+          ...(startTime !== undefined ? { startTime } : {}),
+        },
+      });
+      return;
+    }
     case "pids":
       return [...launched];
     case "tryCommit":
@@ -395,6 +515,37 @@ async function handle(request: MachineRequest): Promise<unknown> {
       return count(v3CommitsDbPath(init!.datastorePath, init!.repoDir));
     case "warnings":
       return warnings.splice(0);
+    case "spans":
+      return spans.ended.splice(0).map((span) => span.name);
+    case "installMethods":
+      return spans.ended
+        .filter((span) => span.name === "swamp.datastore.v3.restore.install")
+        .map((span) => span.attributes["swamp.datastore.v3.install_method"]);
+    case "rebuildScopes":
+      return spans.ended
+        .filter((span) => span.name === "swamp.datastore.v3.copy.rebuild")
+        .map((span) => ({
+          scope: span.attributes["swamp.datastore.v3.copy.rebuild.scope"],
+          partitions:
+            span.attributes["swamp.datastore.v3.copy.rebuild.partitions"],
+        }));
+    case "dataFiles": {
+      const root = join(init!.repoDir, ".swamp", "data");
+      const found: string[] = [];
+      const walk = async (dir: string, prefix: string) => {
+        try {
+          for await (const entry of Deno.readDir(dir)) {
+            const rel = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
+            if (entry.isDirectory) await walk(join(dir, entry.name), rel);
+            else found.push(rel);
+          }
+        } catch (error) {
+          if (!(error instanceof Deno.errors.NotFound)) throw error;
+        }
+      };
+      await walk(root, "");
+      return found.sort();
+    }
     case "catchUp":
       await v3DatastoreFor(init!.repoDir, config()).catchUp();
       return undefined;
@@ -409,6 +560,66 @@ async function handle(request: MachineRequest): Promise<unknown> {
         await closeV3Datastores();
         return state;
       });
+    case "highWater":
+      return v3DatastoreFor(init!.repoDir, config()).commitStore
+        .highWaterMark().cursor;
+    case "changes":
+      return await inEnv(async () => {
+        if (request.open !== true) {
+          await ensureV3CopyCurrent(init!.repoDir, config(), "read");
+        }
+        const changes = await v3DatastoreFor(init!.repoDir, config())
+          .commitStore.changesSince(request.since, 1000);
+        if (request.open !== true) await closeV3Datastores();
+        return changes.map((change) => ({
+          cursor: change.cursor,
+          commit: change.commit.toJSON(),
+        }));
+      });
+    case "follow":
+      return await inEnv(async () => {
+        await waitFor(
+          () => !holdsCurrentV3WriterLease(init!.datastorePath),
+          "this machine to see its writer lease lost",
+        );
+        await applyV3LeaderChanges(init!.repoDir, config(), request.changes);
+      });
+    case "refresh":
+      return await inEnv(async () => {
+        await refreshV3FollowerCopy(init!.repoDir, config());
+        // serve opened the handle at its start, so the refresh catches it up
+        const handle = v3DatastoreFor(init!.repoDir, config());
+        await handle.catchUp();
+        return handle.readModel.cursor();
+      });
+    case "followHold":
+      return await inEnv(() =>
+        holdV3Writer(config(), init!.repoDir, {
+          follow: true,
+          ownerCheck: { as: "serve", address: undefined },
+        })
+      );
+    case "feedCursor":
+      return v3FollowerCopyCursor(init!.repoDir, config());
+    case "copyStateInode":
+      return (await Deno.stat(
+        (await replicationPathsFor(
+          v3CommitsDbPath(init!.datastorePath, init!.repoDir),
+          init!.privateRoot,
+        )).copy,
+      )).ino;
+    case "copyState": {
+      const path = (await replicationPathsFor(
+        v3CommitsDbPath(init!.datastorePath, init!.repoDir),
+        init!.privateRoot,
+      )).copy;
+      if (request.text === undefined) return await Deno.readTextFile(path);
+      await Deno.writeTextFile(path, request.text);
+      return undefined;
+    }
+    case "binaryFound":
+      binaryMissing = false;
+      return undefined;
     case "namespaces":
       return await inEnv(async () => {
         const deps = await createNamespaceListDeps(config(), init!.repoDir);

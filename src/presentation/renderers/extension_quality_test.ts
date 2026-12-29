@@ -604,7 +604,7 @@ Deno.test("createExtensionQualityRenderer: log prints the dependency details dir
   assertStringIncludes(lines[row + 2], "repository-verified");
 });
 
-Deno.test("createExtensionQualityRenderer: log prints the rubric, then every failed check with its details, then fails", () => {
+Deno.test("createExtensionQualityRenderer: log prints every failed check with its details before the rubric, names the block in the headline, then fails", () => {
   const renderer = createExtensionQualityRenderer("log");
   let thrown: unknown;
   const logs = capture(() => {
@@ -625,9 +625,25 @@ Deno.test("createExtensionQualityRenderer: log prints the rubric, then every fai
   const output = logs.join("\n");
   const rubricAt = output.indexOf("Rubric v3");
   const gatesAt = output.indexOf("Checks that would block a push:");
-  assert(rubricAt >= 0 && gatesAt > rubricAt, output);
-  assertStringIncludes(output, "/ext/files/.notes.md: Hidden files");
-  assertStringIncludes(output, "without the 1 file(s) a check rejected");
+  const detailAt = output.indexOf("/ext/files/.notes.md: Hidden files");
+  const excludedAt = output.indexOf("without the 1 file(s) a check rejected");
+  assert(gatesAt >= 0 && detailAt > gatesAt && rubricAt > detailAt, output);
+  assert(excludedAt > rubricAt, output);
+  assertStringIncludes(
+    output,
+    "Rubric v3 — 12/14 points (85%, grade B, +2 pending server verification: 100% (A) if the registry verifies them, some factors missing, push blocked by 1 check(s))",
+  );
+});
+
+Deno.test("createExtensionQualityRenderer: log names no push block when every check passes", () => {
+  const renderer = createExtensionQualityRenderer("log");
+  const output = capture(() =>
+    renderer.handlers().completed(completedEvent(makeScore()))
+  ).join("\n");
+  assertStringIncludes(output, "Rubric v3");
+  assert(!output.includes("push blocked"), output);
+  assert(!output.includes("Checks that would block a push:"), output);
+  assertEquals(renderer.passed(), true);
 });
 
 Deno.test("createExtensionQualityRenderer: json carries the rubric, gateFailures and registryScorable in one document, then fails", () => {
@@ -648,7 +664,7 @@ Deno.test("createExtensionQualityRenderer: json carries the rubric, gateFailures
   assert(thrown instanceof UserError);
   assertStringIncludes(
     thrown.message,
-    "the registry cannot resolve its bare imports",
+    "its bare imports ship as written, so nothing reading the published source can resolve them",
   );
   assertEquals(logs.length, 1);
   const doc = JSON.parse(logs[0]);
@@ -677,20 +693,19 @@ Deno.test("createExtensionQualityRenderer: an unscorable extension fails in log 
   assert(thrown instanceof UserError);
   assertStringIncludes(
     logs.join("\n"),
-    "would score the documentation factors 0",
+    "This extension's bare imports ship as written, so nothing reading the published source can resolve them.",
   );
 });
 
-const BARE_ZOD_DOC_ERROR =
-  'The registry cannot resolve the bare import "zod"; use an explicit npm: or jsr: specifier (npm:zod@4 for zod).';
+const PARSE_ERROR = "Could not parse models/mod.ts: Unexpected token (2:22)";
 
-Deno.test("createExtensionQualityRenderer: a deno doc failure prints after the rubric and fails, with one reason when bare imports explain it", () => {
+Deno.test("createExtensionQualityRenderer: a documentation failure prints after the rubric and fails beside a bare-import reason", () => {
   const renderer = createExtensionQualityRenderer("log");
   let thrown: unknown;
   const logs = capture(() => {
     try {
       renderer.handlers().completed(
-        completedEvent(makeScore({ docAnalysisError: BARE_ZOD_DOC_ERROR }), {
+        completedEvent(makeScore({ docAnalysisError: PARSE_ERROR }), {
           registryScorable: false,
         }),
       );
@@ -701,16 +716,19 @@ Deno.test("createExtensionQualityRenderer: a deno doc failure prints after the r
   const output = logs.join("\n");
   const rubricAt = output.indexOf("Rubric v3");
   const docAt = output.indexOf(
-    "deno doc could not analyse this extension's source, so the documentation factors score 0:",
+    "An entrypoint could not be read or parsed, so the documentation factors score 0:",
   );
   assert(rubricAt >= 0 && docAt > rubricAt, output);
-  assertStringIncludes(output, BARE_ZOD_DOC_ERROR);
+  assertStringIncludes(output, PARSE_ERROR);
   assert(thrown instanceof UserError);
   assertStringIncludes(thrown.message, "bare imports");
-  assertEquals(thrown.message.includes("deno doc"), false, thrown.message);
+  assertStringIncludes(
+    thrown.message,
+    "an entrypoint could not be read or parsed",
+  );
 });
 
-Deno.test("createExtensionQualityRenderer: a deno doc failure with no bare imports to explain it fails on its own", () => {
+Deno.test("createExtensionQualityRenderer: a documentation failure with no bare imports fails on its own", () => {
   const renderer = createExtensionQualityRenderer("json");
   let thrown: unknown;
   const logs = capture(() => {
@@ -719,8 +737,7 @@ Deno.test("createExtensionQualityRenderer: a deno doc failure with no bare impor
         completedEvent(
           makeScore({
             allPassed: true,
-            docAnalysisError:
-              "Not in the published archive: models/_lib/gone.ts.",
+            docAnalysisError: "Could not read models/mod.ts.",
           }),
         ),
       );
@@ -731,17 +748,14 @@ Deno.test("createExtensionQualityRenderer: a deno doc failure with no bare impor
   assert(thrown instanceof UserError);
   assertEquals(
     thrown.message,
-    "Extension quality failed: deno doc could not analyse the source the registry would score.",
+    "Extension quality failed: an entrypoint could not be read or parsed.",
   );
   const doc = JSON.parse(logs[0]);
   assertEquals(doc.status, "failed");
-  assertEquals(
-    doc.docAnalysisError,
-    "Not in the published archive: models/_lib/gone.ts.",
-  );
+  assertEquals(doc.docAnalysisError, "Could not read models/mod.ts.");
 });
 
-Deno.test("createExtensionQualityRenderer: json docAnalysisError is null when deno doc succeeded", () => {
+Deno.test("createExtensionQualityRenderer: json docAnalysisError is null when every entrypoint parsed", () => {
   const renderer = createExtensionQualityRenderer("json");
   const logs = capture(() =>
     renderer.handlers().completed(completedEvent(makeScore()))

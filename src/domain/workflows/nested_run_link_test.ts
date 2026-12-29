@@ -272,6 +272,40 @@ Deno.test("NestedRunLink: an unfinished child is pending with the gate to approv
   assertEquals(await link.childrenSettled(parent), true);
 });
 
+Deno.test("NestedRunLink.childrenState: a child read here is running or finished, and a missing one is unread where childrenSettled passes it over", async () => {
+  const { parent, child, runs, deps } = linkedPair();
+  const link = new NestedRunLink(deps);
+  assertEquals(await link.childrenState(parent), "running");
+
+  child.getJob("child-job")!.getStep("gate")!.succeed();
+  child.getJob("child-job")!.succeed();
+  child.complete();
+  assertEquals(await link.childrenState(parent), "finished");
+
+  runs.byId.delete(child.id.toLowerCase());
+  assertEquals(await link.childrenSettled(parent), true);
+  assertEquals(await link.childrenState(parent), "unread");
+});
+
+Deno.test("NestedRunLink.childrenState: a broken link or an unreadable child is unread, and nothing is thrown", async () => {
+  const { parent, child, runs, deps } = linkedPair();
+  child.getJob("child-job")!.getStep("gate")!.succeed();
+  child.getJob("child-job")!.succeed();
+  child.complete();
+  const back = child.parentRun;
+  assert(back?.kind === "valid");
+  runs.add(WorkflowRun.fromData({
+    ...child.toData(),
+    parentRun: { ...back.ref, runId: "55555555-5555-4555-8555-555555555555" },
+  }));
+  const link = new NestedRunLink(deps);
+  assertEquals(await link.childrenState(parent), "unread");
+
+  runs.add(child);
+  runs.unreadable.add(child.id.toLowerCase());
+  assertEquals(await link.childrenState(parent), "unread");
+});
+
 Deno.test("NestedRunLink.describeWait: an expired gate is cancelled, not approved", async () => {
   const childWorkflow = gatedChildWorkflow(1);
   const { parent, child, runs, deps } = linkedPair(childWorkflow);
@@ -353,7 +387,7 @@ Deno.test("nestedWaitHint: names the --server form for a serve-owned run", () =>
   assert(hint.includes("swamp workflow resume child --run r-1 --server <url>"));
 });
 
-Deno.test("nestedWaitHint: recover has no --server form, so a serve-owned run is recovered in the server's repository", () => {
+Deno.test("nestedWaitHint: a serve-owned run is recovered through serve, and a local one in its own checkout", () => {
   const target = {
     workflowId: "11111111-1111-4111-8111-111111111111",
     workflowName: "child",
@@ -361,9 +395,15 @@ Deno.test("nestedWaitHint: recover has no --server form, so a serve-owned run is
     serveOwned: true,
   };
   const hint = nestedWaitHint({ kind: "recover", target });
-  assert(hint.includes("'swamp workflow recover child --run r-1'"), hint);
-  assert(!hint.includes("--server"), hint);
-  assert(hint.includes("server's repository"), hint);
+  assert(
+    hint.includes("'swamp workflow recover child --run r-1 --server <url>'"),
+    hint,
+  );
+  const local = nestedWaitHint({
+    kind: "recover",
+    target: { ...target, serveOwned: false },
+  });
+  assert(local.includes("'swamp workflow recover child --run r-1'"), local);
 });
 
 Deno.test("assertNestedWaitsSettled: refuses with every child named, and a generic message for callers that may not reveal them", async () => {

@@ -31,6 +31,7 @@ import {
   pullLatestForIntegrationChange,
   runIntegrationChange,
 } from "../src/cli/commands/access_integration.ts";
+import { setReattachBudgetForTesting } from "../src/cli/remote_run.ts";
 
 import "../src/domain/models/models.ts";
 
@@ -149,11 +150,19 @@ Deno.test("access integration register: refuses a bad ceiling or id before anyth
     const [args, text] of [
       [["--ceiling", "run"], "<actions>=<selector>"],
       [["--ceiling", "write=workflow:*"], "not allowed"],
-      [["--ceiling", "run=model:*"], "only workflow and workspace resources"],
+      [
+        ["--ceiling", "read=vault:*"],
+        "only workflow, workspace, data and behavior resources",
+      ],
+      [
+        ["--ceiling", "approve=behavior:*"],
+        "a behavior entry can allow only read, run",
+      ],
       [
         ["--ceiling", "run=workspace:*"],
         "a workspace entry can allow only read",
       ],
+      [["--ceiling", "run=data:*"], "a data entry can allow only read"],
     ] as const
   ) {
     await refusal(["register", "app", "--name", "A", ...args], text);
@@ -222,13 +231,18 @@ Deno.test("access integration register: a stream that ends with no record warns 
 });
 
 Deno.test("access integration register: a connection lost after the run was accepted warns that it may have registered", async () => {
+  const requested: string[] = [];
   const server = Deno.serve(
     { port: 0, hostname: "127.0.0.1", onListen: () => {} },
     (req) => {
       const { socket, response } = Deno.upgradeWebSocket(req);
       socket.onmessage = (message) => {
         if (answeredList(socket, message.data as string)) return;
-        const { id } = JSON.parse(message.data as string) as { id: string };
+        const { id, type } = JSON.parse(message.data as string) as {
+          id: string;
+          type: string;
+        };
+        requested.push(type);
         socket.send(JSON.stringify({
           type: "event",
           id,
@@ -239,6 +253,8 @@ Deno.test("access integration register: a connection lost after the run was acce
       return response;
     },
   );
+  // any budget above 0 still reattaches once
+  setReattachBudgetForTesting(300);
   try {
     const error = await assertRejects(() =>
       run([
@@ -254,7 +270,10 @@ Deno.test("access integration register: a connection lost after the run was acce
       ])
     ) as Error;
     assertStringIncludes(error.message, "may still have registered");
+    assertEquals(requested[0], "model.method.run");
+    assert(requested.includes("run.attach"), requested.join(", "));
   } finally {
+    setReattachBudgetForTesting(undefined);
     await server.shutdown();
   }
 });
@@ -343,10 +362,10 @@ Deno.test("access integration register: an unauthorized reply doesn't warn", asy
   }
 });
 
+// low, so port 0 never hands it to another process; fetch blocks port 1
+const REFUSED_PORT = 2;
+
 Deno.test("access integration register: an unreachable server doesn't warn that it may have registered", async () => {
-  const unused = Deno.listen({ port: 0, hostname: "127.0.0.1" });
-  const { port } = unused.addr as Deno.NetAddr;
-  unused.close();
   const error = await assertRejects(() =>
     run([
       "register",
@@ -355,7 +374,7 @@ Deno.test("access integration register: an unreachable server doesn't warn that 
       "App",
       "--empty",
       "--server",
-      `ws://127.0.0.1:${port}`,
+      `ws://127.0.0.1:${REFUSED_PORT}`,
       "--token",
       "t.s",
     ])

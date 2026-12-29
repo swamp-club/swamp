@@ -36,13 +36,24 @@ import {
 import { MAX_UNTRUSTED_RECORD_ENTRIES } from "../domain/untrusted_parse.ts";
 import {
   closeSession,
+  listTokenSessions,
+  removeConnection,
   setConnectionCollectives,
+  setConnectionDelegation,
   setConnectionLoginIdentity,
+  setConnectionToken,
+  terminateTokenSessions,
 } from "./handlers/shared.ts";
 import type { ConnectionContext } from "./connection.ts";
 import type { ServerRequest } from "./protocol.ts";
+import type { HoldAuthority } from "./worker_gateway.ts";
 import { initializeLogging } from "../infrastructure/logging/logger.ts";
 import { UserError } from "../domain/errors.ts";
+import {
+  HISTORY_COMPACT_BUDGET_MS,
+  V3MaintenanceBusyError,
+  V3MaintenanceNotLeadingError,
+} from "../infrastructure/datastore_v3/v3_repo_context.ts";
 import { WorkflowSchemaError } from "../domain/workflows/workflow_schema_error.ts";
 import {
   LockTimeoutError,
@@ -65,6 +76,12 @@ import { waitFor } from "@swamp-club/swamp-testing";
 import { ActiveRunRegistry } from "./active_run_registry.ts";
 import { RunEventBuffer } from "./run_event_buffer.ts";
 import type { AuditEvent } from "../domain/serve_audit/audit_event.ts";
+import type { AuditStore } from "../domain/serve_audit/audit_store.ts";
+import {
+  generateHmacKeyBytes,
+  HmacKeyRegistry,
+  importHmacKey,
+} from "../domain/serve_audit/audit_hmac.ts";
 import { Workflow } from "../domain/workflows/workflow.ts";
 import { WorkflowRun } from "../domain/workflows/workflow_run.ts";
 import { Job } from "../domain/workflows/job.ts";
@@ -123,6 +140,23 @@ Deno.test("validateServerRequest accepts a valid workflow.run request", () => {
   };
   const result = validateServerRequest(input);
   assertEquals(typeof result, "object");
+});
+
+Deno.test("validateServerRequest: expectedType is one type or a bounded, non-empty set", () => {
+  const withExpected = (expectedType: unknown) =>
+    typeof validateServerRequest({
+      type: "model.method.run",
+      id: "req-1",
+      payload: { modelIdOrName: "plan", methodName: "x", expectedType },
+    });
+  assertEquals(withExpected("@acme/plan"), "object");
+  assertEquals(withExpected(["@acme/plan", "@acme/other"]), "object");
+  assertEquals(withExpected([]), "string");
+  assertEquals(withExpected([""]), "string");
+  assertEquals(
+    withExpected(Array.from({ length: 51 }, (_, i) => `@acme/t${i}`)),
+    "string",
+  );
 });
 
 Deno.test("validateServerRequest bounds the worker.lease.list payload", () => {
@@ -1088,6 +1122,7 @@ const modeNoneConfig: ServeAuthConfig = {
   approveRequiresExplicitGrant: false,
   signalRequiresExplicitGrant: false,
   tagRequiresExplicitGrant: false,
+  stepsRequireExplicitGrant: false,
 };
 
 const modeTokenConfig: ServeAuthConfig = {
@@ -1102,6 +1137,7 @@ const modeTokenConfig: ServeAuthConfig = {
   approveRequiresExplicitGrant: false,
   signalRequiresExplicitGrant: false,
   tagRequiresExplicitGrant: false,
+  stepsRequireExplicitGrant: false,
 };
 
 const testPrincipal: Principal = { kind: "user", id: "adam" };
@@ -1867,6 +1903,7 @@ const restrictedConfig: ServeAuthConfig = {
   approveRequiresExplicitGrant: false,
   signalRequiresExplicitGrant: false,
   tagRequiresExplicitGrant: false,
+  stepsRequireExplicitGrant: false,
 };
 
 Deno.test("restrictedModelTypes: non-admin denied run on restricted type", async () => {
@@ -2017,6 +2054,7 @@ const restrictedCommandConfig: ServeAuthConfig = {
   approveRequiresExplicitGrant: false,
   signalRequiresExplicitGrant: false,
   tagRequiresExplicitGrant: false,
+  stepsRequireExplicitGrant: false,
 };
 
 Deno.test("restrictedCommands: non-admin denied on restricted command", async () => {
@@ -2352,6 +2390,28 @@ Deno.test("validateServerRequest accepts audit.timeline with options", () => {
     payload: { hours: 4, showAll: true },
   };
   assertEquals(typeof validateServerRequest(input), "object");
+});
+
+Deno.test("validateServerRequest accepts audit.query with newest", () => {
+  const request = validateServerRequest({
+    type: "audit.query",
+    id: "req-aq-newest",
+    payload: { limit: 1000, newest: true },
+  });
+  assertEquals(
+    (request as { payload: Record<string, unknown> }).payload.newest,
+    true,
+  );
+});
+
+Deno.test("validateServerRequest rejects audit.query with a non-boolean newest", () => {
+  const result = validateServerRequest({
+    type: "audit.query",
+    id: "req-aq-newest-bad",
+    payload: { newest: "yes" },
+  });
+  assertEquals(typeof result, "string");
+  assertStringIncludes(String(result), "newest");
 });
 
 Deno.test("validateServerRequest accepts summarise", () => {
@@ -3425,7 +3485,7 @@ Deno.test("handleRunAttach: a nested child run's id reattaches to the run that s
     controller: new AbortController(),
     startedAt: new Date(),
     completion: Promise.resolve(),
-    principalId: null,
+    principalId: "user:adam",
   });
   registry.addNestedRun("run-parent", "run-child");
   buffer.push({ kind: "started", runId: "run-parent" });
@@ -3952,6 +4012,86 @@ Deno.test("validateServerRequest: data.query rejects predicate over 4096 chars",
   const result = validateServerRequest(input);
   assertEquals(typeof result, "string");
   assertStringIncludes(result as string, "predicate");
+});
+
+Deno.test("validateServerRequest: model.search refuses a query over 1024 chars", () => {
+  const result = validateServerRequest({
+    type: "model.search",
+    id: "req-1",
+    payload: { query: "a ".repeat(512) + "a" },
+  });
+  assertEquals(typeof result, "string");
+  assertStringIncludes(result as string, "query");
+});
+
+Deno.test("validateServerRequest: model.search accepts a 1024-char query and no payload", () => {
+  for (
+    const input of [
+      {
+        type: "model.search",
+        id: "req-1",
+        payload: { query: "a".repeat(1024) },
+      },
+      { type: "model.search", id: "req-1" },
+    ]
+  ) {
+    assertEquals(typeof validateServerRequest(input), "object");
+  }
+});
+
+Deno.test("validateServerRequest: audit.query accepts a set of 1 to 32 actions", () => {
+  for (const actions of [["workspace.suspend"], Array(32).fill("a")]) {
+    assertEquals(
+      typeof validateServerRequest({
+        type: "audit.query",
+        id: "req-1",
+        payload: { actions },
+      }),
+      "object",
+    );
+  }
+});
+
+Deno.test("validateServerRequest: audit.query refuses an empty, oversized or overlong set of actions", () => {
+  for (
+    const actions of [
+      [],
+      Array(33).fill("workspace.suspend"),
+      ["a".repeat(129)],
+      [""],
+      "workspace.suspend",
+    ]
+  ) {
+    const result = validateServerRequest({
+      type: "audit.query",
+      id: "req-1",
+      payload: { actions },
+    });
+    assertEquals(typeof result, "string", JSON.stringify(actions));
+    assertStringIncludes(result as string, "actions");
+  }
+});
+
+Deno.test("handleMessage answers an over-length model.search query with invalid_request", () => {
+  const mock = createMockSocket();
+  const active = new Map<string, AbortController>();
+
+  handleMessage(
+    mock as unknown as WebSocket,
+    stubCtx,
+    active,
+    makeEvent(JSON.stringify({
+      type: "model.search",
+      id: "req-long",
+      payload: { query: "a".repeat(1025) },
+    })),
+  );
+
+  assertEquals(mock.sent.length, 1);
+  const msg = parseSent(mock);
+  assertEquals(msg.type, "error");
+  assertEquals(msg.id, "req-long");
+  assertEquals((msg.error as Record<string, unknown>).code, "invalid_request");
 });
 
 Deno.test("validateServerRequest: data.query rejects limit over 10000", () => {
@@ -4729,6 +4869,23 @@ Deno.test("validateServerRequest accepts worker.token.create with unlimited enro
   );
 });
 
+Deno.test("validateServerRequest accepts worker.token.create with bound labels and refuses malformed ones", () => {
+  const request = (labels: Record<string, string>) =>
+    validateServerRequest({
+      type: "worker.token.create",
+      id: "r1",
+      payload: { name: "wt-1", durationMs: 3600000, labels },
+    });
+  assertEquals(typeof request({ fleet: "k3s-prod" }), "object");
+  assertEquals(typeof request({ "a=b": "x" }), "string");
+  assertEquals(typeof request({ "": "x" }), "string");
+  assertEquals(typeof request({ fleet: "" }), "string");
+  assertEquals(typeof request(JSON.parse('{"__proto__": "x"}')), "string");
+  const tooMany: Record<string, string> = {};
+  for (let i = 0; i < 1001; i++) tooMany[`k${i}`] = "v";
+  assertEquals(typeof request(tooMany), "string");
+});
+
 Deno.test("validateServerRequest rejects worker.token.create without durationMs", () => {
   assertEquals(
     typeof validateServerRequest({
@@ -4862,7 +5019,7 @@ Deno.test("validateServerRequest accepts datastore.namespace.list", () => {
   );
 });
 
-Deno.test("authorizeOrReject: access.token.list requires admin on access:*", () => {
+Deno.test("authorizeOrReject: access.token.list requires read on access:token", () => {
   const mock = createMockSocket();
   const active = new Map<string, AbortController>();
   using ctx = makeCtx(modeTokenConfig, []);
@@ -4881,7 +5038,7 @@ Deno.test("authorizeOrReject: access.token.list requires admin on access:*", () 
   assertEquals((msg.error as Record<string, unknown>).code, "unauthorized");
   assertStringIncludes(
     String((msg.error as Record<string, unknown>).message),
-    "admin",
+    "'read' on access:token",
   );
 });
 
@@ -4958,7 +5115,7 @@ Deno.test("authorizeOrReject: worker.token.reveal requires admin on access:*", a
   assertEquals((msg.error as Record<string, unknown>).code, "unauthorized");
 });
 
-Deno.test("authorizeOrReject: worker.token.rotate requires admin on access:*", async () => {
+Deno.test("authorizeOrReject: worker.token.rotate is refused without a grant on the rotate resource or access:*", async () => {
   const mock = createMockSocket();
   const active = new Map<string, AbortController>();
   using ctx = makeCtx(modeTokenConfig, []);
@@ -4983,6 +5140,116 @@ Deno.test("authorizeOrReject: worker.token.rotate requires admin on access:*", a
     String((msg.error as Record<string, unknown>).message),
     "admin",
   );
+});
+
+function rotateGrant(
+  pattern: string,
+  effect: Grant["effect"] = "allow",
+  id = "grant-rotate",
+): Grant {
+  return makeGrant({
+    id,
+    effect,
+    subject: { kind: "user", name: "adam" },
+    resource: { kind: "access", pattern },
+    actions: ["admin"],
+  });
+}
+
+async function sendWorkerRequest(
+  grants: Grant[],
+  request: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const mock = createMockSocket();
+  const active = new Map<string, AbortController>();
+  using ctx = makeCtx(modeTokenConfig, grants);
+  // no token definition exists, so a rotation past authorization is not found
+  const repoContext = {
+    ...stubRepoContext,
+    definitionRepo: {
+      ...stubRepoContext.definitionRepo,
+      findByName: () => Promise.resolve(null),
+    },
+  } as unknown as ConnectionContext["repoContext"];
+  handleMessage(
+    mock as unknown as WebSocket,
+    { ...ctx, repoContext },
+    active,
+    makeEvent(JSON.stringify(request)),
+    testPrincipal,
+  );
+  await waitFor(() => mock.sent.length >= 1, "worker request answered");
+  // let the handler finish before the repo dir is removed
+  await waitFor(() => active.size === 0, "worker request settled");
+  return parseSent(mock);
+}
+
+function errorCode(msg: Record<string, unknown>): unknown {
+  return msg.type === "error"
+    ? (msg.error as Record<string, unknown>).code
+    : undefined;
+}
+
+function assertRotateNotFound(msg: Record<string, unknown>): void {
+  assertEquals(errorCode(msg), "worker_token_rotate_failed");
+  assertStringIncludes(
+    String((msg.error as Record<string, unknown>).message),
+    "not found",
+  );
+}
+
+Deno.test("authorizeOrReject: worker.token.rotate passes on admin on that token's rotate resource", async () => {
+  const msg = await sendWorkerRequest(
+    [rotateGrant("swamp/worker-token-rotate/wt")],
+    { type: "worker.token.rotate", id: "wtr-n1", payload: { name: "wt" } },
+  );
+  assertRotateNotFound(msg);
+});
+
+Deno.test("authorizeOrReject: worker.token.rotate is refused for a token outside the grant's prefix", async () => {
+  const msg = await sendWorkerRequest(
+    [rotateGrant("swamp/worker-token-rotate/web-*")],
+    { type: "worker.token.rotate", id: "wtr-n2", payload: { name: "db-01" } },
+  );
+  assertEquals(errorCode(msg), "unauthorized");
+});
+
+Deno.test("authorizeOrReject: a worker-token rotate grant reaches no other worker token request", async () => {
+  const grants = [rotateGrant("swamp/worker-token-rotate/*")];
+  const requests = [
+    { type: "worker.token.reveal", id: "wtr-n3", payload: { name: "wt" } },
+    { type: "worker.token.revoke", id: "wtr-n4", payload: { name: "wt" } },
+    {
+      type: "worker.token.create",
+      id: "wtr-n5",
+      payload: { name: "wt", durationMs: 3600000 },
+    },
+    { type: "worker.token.list", id: "wtr-n6" },
+  ];
+  for (const request of requests) {
+    const msg = await sendWorkerRequest(grants, request);
+    assertEquals(errorCode(msg), "unauthorized", request.type);
+  }
+});
+
+Deno.test("authorizeOrReject: a deny on one token's rotate resource refuses an access:* admin for that token only", async () => {
+  const grants = [
+    rotateGrant("*", "allow", "grant-admin"),
+    rotateGrant("swamp/worker-token-rotate/wt", "deny", "grant-deny"),
+  ];
+  const denied = await sendWorkerRequest(grants, {
+    type: "worker.token.rotate",
+    id: "wtr-n7",
+    payload: { name: "wt" },
+  });
+  assertEquals(errorCode(denied), "unauthorized");
+
+  const other = await sendWorkerRequest(grants, {
+    type: "worker.token.rotate",
+    id: "wtr-n8",
+    payload: { name: "other" },
+  });
+  assertRotateNotFound(other);
 });
 
 Deno.test("authorizeOrReject: model.edit requires write on model:<name>", async () => {
@@ -5497,11 +5764,46 @@ Deno.test("handleMessage: server.version lists its capabilities", async () => {
     "literal-inputs",
     "resume-from-job",
     "schedule-catch-up",
+    "schedule-timezone",
     "http-actions",
     "gate-attempt",
+    "decision-receipts",
     "data-inputs",
     "data-arguments",
+    "run-gc-workflow",
+    "signal-scope",
+    "signal-start",
+    "data-model-type",
+    "definition-tags",
   ]);
+});
+
+async function versionReply(
+  workspaceName?: string,
+): Promise<{ payload: Record<string, unknown> }> {
+  using ctx = {
+    ...makeCtx(modeTokenConfig, []),
+    ...(workspaceName !== undefined ? { workspaceName } : {}),
+    auditEmitter: { emit: () => {} },
+  } as unknown as ConnectionContext & Disposable;
+  const mock = createMockSocket();
+  handleMessage(
+    mock as unknown as WebSocket,
+    ctx,
+    new Map<string, AbortController>(),
+    makeEvent(JSON.stringify({ type: "server.version", id: "req-ws" })),
+    testPrincipal,
+  );
+  await waitFor(() => mock.sent.length >= 1, "version reply sent");
+  return parseSent(mock) as { payload: Record<string, unknown> };
+}
+
+Deno.test("handleMessage: server.version names the repo's registered workspace", async () => {
+  assertEquals((await versionReply("infra")).payload.workspaceName, "infra");
+});
+
+Deno.test("handleMessage: server.version from an unregistered repo has no workspaceName", async () => {
+  assert(!("workspaceName" in (await versionReply()).payload));
 });
 
 function tracedCtx(lagMs?: number): ConnectionContext & Disposable {
@@ -5517,10 +5819,12 @@ function tracedCtx(lagMs?: number): ConnectionContext & Disposable {
 
 for (
   const type of [
+    "workflow.search",
     "workflow.approvals",
     "workflow.run.summary",
     "model.output.search",
     "model.usage.summary",
+    "execution.search",
     "model.method.history.search",
   ]
 ) {
@@ -5727,6 +6031,123 @@ Deno.test("handleMessage: a datastore.release from a non-admin is refused", asyn
   assertEquals(frame.error.code, "unauthorized");
 });
 
+const HISTORY_ADMIN = () =>
+  makeGrant({
+    subject: { kind: "user", name: "adam" },
+    resource: { kind: "access", pattern: "*" },
+    actions: ["admin"],
+  });
+
+async function historyCompactFrame(
+  ctx: ConnectionContext,
+): Promise<{
+  type: string;
+  payload?: { data: unknown };
+  error?: { code: string; message: string };
+}> {
+  const mock = createMockSocket();
+  handleMessage(
+    mock as unknown as WebSocket,
+    ctx,
+    new Map<string, AbortController>(),
+    makeEvent(
+      JSON.stringify({ type: "datastore.history.compact", id: "compact-1" }),
+    ),
+    testPrincipal,
+  );
+  await waitFor(() => mock.sent.length > 0, "history compaction answered");
+  return JSON.parse(mock.sent[0]);
+}
+
+Deno.test("handleMessage: a datastore.history.compact from a non-admin is refused before it compacts, and audited as datastore history", async () => {
+  const audit: AuditEvent[] = [];
+  let asked = 0;
+  using ctx = {
+    ...makeCtx(modeTokenConfig, []),
+    instanceId: "inst-1",
+    auditEmitter: { emit: (event: AuditEvent) => audit.push(event) },
+    v3HistoryCompaction: {
+      compactNow: () => {
+        asked++;
+        return Promise.reject(new Error("not reached"));
+      },
+    },
+  } as unknown as ConnectionContext & Disposable;
+  const frame = await historyCompactFrame(ctx);
+  assertEquals(frame.type, "error");
+  assertEquals(frame.error?.code, "unauthorized");
+  assertEquals(asked, 0);
+  await waitFor(
+    () => audit.some((e) => e.action === "datastore.history.compact"),
+    "compaction audited",
+  );
+  for (
+    const event of audit.filter((e) => e.action === "datastore.history.compact")
+  ) {
+    assertEquals(event.resourceKind, "datastore");
+    assertEquals(event.resourceName, "history");
+  }
+});
+
+Deno.test("handleMessage: an admin's datastore.history.compact on a v2 serve answers that it does not apply", async () => {
+  using ctx = {
+    ...makeCtx(modeTokenConfig, [HISTORY_ADMIN()]),
+    instanceId: "inst-1",
+  } as unknown as ConnectionContext & Disposable;
+  const frame = await historyCompactFrame(ctx);
+  assertEquals(frame.type, "datastore.history.compact");
+  assertEquals(frame.payload?.data, { applies: false });
+});
+
+Deno.test("handleMessage: an admin's datastore.history.compact runs one compaction with the operator's budget and answers its outcome", async () => {
+  const budgets: number[] = [];
+  using ctx = {
+    ...makeCtx(modeTokenConfig, [HISTORY_ADMIN()]),
+    instanceId: "inst-1",
+    v3HistoryCompaction: {
+      compactNow: (budgetMs: number) => {
+        budgets.push(budgetMs);
+        return Promise.resolve({
+          outcome: "not_due",
+          eligibleCommits: 12,
+          minCommits: 500,
+          retainCommits: 2500,
+        });
+      },
+    },
+  } as unknown as ConnectionContext & Disposable;
+  const frame = await historyCompactFrame(ctx);
+  assertEquals(frame.type, "datastore.history.compact");
+  assertEquals(frame.payload?.data, {
+    applies: true,
+    outcome: "not_due",
+    eligibleCommits: 12,
+    minCommits: 500,
+    retainCommits: 2500,
+  });
+  assertEquals(budgets, [HISTORY_COMPACT_BUDGET_MS]);
+});
+
+Deno.test("handleMessage: a datastore.history.compact refused by the maintenance timer answers maintenance_busy or not_leader, and a failure is sanitized", async () => {
+  for (
+    const [error, code] of [
+      [new V3MaintenanceBusyError(15_000), "maintenance_busy"],
+      [new V3MaintenanceNotLeadingError(), "not_leader"],
+      [new DOMException("stopped", "AbortError"), "cancelled"],
+      [new Error("boom"), "datastore_history_compact_failed"],
+    ] as const
+  ) {
+    using ctx = {
+      ...makeCtx(modeTokenConfig, [HISTORY_ADMIN()]),
+      instanceId: "inst-1",
+      v3HistoryCompaction: { compactNow: () => Promise.reject(error) },
+    } as unknown as ConnectionContext & Disposable;
+    const frame = await historyCompactFrame(ctx);
+    assertEquals(frame.type, "error");
+    assertEquals(frame.error?.code, code, String(error));
+  }
+});
+
 Deno.test("validateServerRequest: data.query accepts a sort and a cursor (swamp-club#4177)", () => {
   const result = validateServerRequest({
     type: "data.query",
@@ -5865,4 +6286,700 @@ Deno.test("handleRunAttach: a parked run serve refused is not retried for, since
 
   assertEquals(sent.some((frame) => frame.type === "run.elsewhere"), false);
   assertEquals((sent[0].error as Record<string, unknown>).code, "not_found");
+});
+
+Deno.test("validateServerRequest: workflow.search takes a query of up to 1024 characters", () => {
+  const search = (query: string) =>
+    validateServerRequest({
+      type: "workflow.search",
+      id: "req-1",
+      payload: { query },
+    });
+  const accepted = search("a ".repeat(512));
+  assertEquals(typeof accepted, "object");
+  const refused = search("a ".repeat(512) + "a");
+  assertEquals(typeof refused, "string");
+  assertStringIncludes(refused as string, "query");
+});
+
+function memoryAuditStore(
+  read: (key: string) => Uint8Array | null = () => null,
+  keys: Record<string, string[]> = {},
+): AuditStore {
+  return {
+    put: () => Promise.resolve(),
+    get: (key) => Promise.resolve().then(() => read(key)),
+    list: (prefix) => Promise.resolve(keys[prefix] ?? []),
+    delete: () => Promise.resolve(),
+  };
+}
+
+const WIDE_RANGE = {
+  since: "2026-01-01T00:00:00Z",
+  until: "2026-12-17T00:00:00Z",
+};
+
+async function sendAuditRequest(
+  type: string,
+  payload: Record<string, unknown>,
+  store: AuditStore = memoryAuditStore(),
+  audit?: AuditEvent[],
+): Promise<Record<string, unknown>[]> {
+  using ctx = {
+    ...makeCtx(modeNoneConfig),
+    auditStores: [store],
+    ...(audit
+      ? { auditEmitter: { emit: (event: AuditEvent) => audit.push(event) } }
+      : {}),
+  } as unknown as ConnectionContext & Disposable;
+  const mock = createMockSocket();
+  await handleMessage(
+    mock as unknown as WebSocket,
+    ctx,
+    new Map<string, AbortController>(),
+    makeEvent(JSON.stringify({ type, id: `${type}-1`, payload })),
+  );
+  return mock.sent.map((frame) => JSON.parse(frame));
+}
+
+function assertSingleError(
+  frames: Record<string, unknown>[],
+  id: string,
+  code: string,
+  message: string,
+): void {
+  assertEquals(frames.length, 1);
+  assertEquals(frames[0].type, "error");
+  assertEquals(frames[0].id, id);
+  const error = frames[0].error as Record<string, unknown>;
+  assertEquals(error.code, code);
+  assertStringIncludes(error.message as string, message);
+}
+
+Deno.test("handleMessage: audit.query over the date range limit replies with an error", async () => {
+  const frames = await sendAuditRequest("audit.query", WIDE_RANGE);
+  assertSingleError(
+    frames,
+    "audit.query-1",
+    "audit_query_failed",
+    "Date range too wide",
+  );
+});
+
+Deno.test("handleMessage: audit.query with an unparseable since replies with an error", async () => {
+  const frames = await sendAuditRequest("audit.query", { since: "not-a-date" });
+  assertSingleError(
+    frames,
+    "audit.query-1",
+    "audit_query_failed",
+    "Invalid 'since' date",
+  );
+});
+
+Deno.test("handleMessage: audit.query within the date range limit still replies with events", async () => {
+  const frames = await sendAuditRequest("audit.query", {
+    since: "2026-03-01T00:00:00Z",
+    until: "2026-03-01T12:00:00Z",
+  });
+  assertEquals(frames.length, 1);
+  assertEquals(frames[0].type, "audit.query");
+  assertEquals((frames[0].payload as Record<string, unknown>).total, 0);
+});
+
+Deno.test("handleMessage: audit.verify over the date range limit replies with an error", async () => {
+  const frames = await sendAuditRequest("audit.verify", WIDE_RANGE);
+  assertSingleError(
+    frames,
+    "audit.verify-1",
+    "audit_verify_failed",
+    "Date range too wide",
+  );
+});
+
+Deno.test("handleMessage: audit.export over the date range limit replies with an error and no done frame", async () => {
+  const frames = await sendAuditRequest("audit.export", {
+    from: WIDE_RANGE.since,
+    to: WIDE_RANGE.until,
+  });
+  assertSingleError(
+    frames,
+    "audit.export-1",
+    "audit_export_failed",
+    "Date range too wide",
+  );
+});
+
+Deno.test("handleMessage: audit.export failing mid-stream ends with an error that withholds the server path", async () => {
+  const event = JSON.stringify({
+    timestamp: "2026-03-01T01:00:00.000Z",
+    sequence: 1,
+  });
+  const store = memoryAuditStore(
+    (key) => {
+      if (key.endsWith("a.ndjson")) return new TextEncoder().encode(event);
+      throw new Error("read failed: /var/lib/swamp/audit/b.ndjson");
+    },
+    {
+      "events/2026-03-01/": [
+        "events/2026-03-01/a.ndjson",
+        "events/2026-03-01/b.ndjson",
+      ],
+    },
+  );
+  const frames = await sendAuditRequest("audit.export", {
+    from: "2026-03-01T00:00:00Z",
+    to: "2026-03-01T12:00:00Z",
+  }, store);
+  assertEquals(frames.length, 2);
+  assertEquals(frames[0].type, "audit.export");
+  const chunk = frames[0].payload as Record<string, unknown>;
+  assertEquals(chunk.count, 1);
+  assertEquals(chunk.done, false);
+  assertSingleError(
+    frames.slice(1),
+    "audit.export-1",
+    "audit_export_failed",
+    "An internal error occurred",
+  );
+});
+
+Deno.test("handleMessage: audit.report over the date range limit replies with an error", async () => {
+  const frames = await sendAuditRequest("audit.report", {
+    name: "access-review",
+    from: WIDE_RANGE.since,
+    to: WIDE_RANGE.until,
+  });
+  assertSingleError(
+    frames,
+    "audit.report-1",
+    "audit_report_failed",
+    "Date range too wide",
+  );
+});
+
+Deno.test("handleMessage: a refused audit.query is audited as a failure", async () => {
+  const audit: AuditEvent[] = [];
+  await sendAuditRequest("audit.query", WIDE_RANGE, undefined, audit);
+  const responses = audit.filter((event) =>
+    event.requestId === "audit.query-1" && event.stage === "response"
+  );
+  assertEquals(responses.length, 1);
+  assertEquals(responses[0].outcome, "failure");
+});
+
+interface RotateKeyFixture {
+  registry: HmacKeyRegistry;
+  puts: string[];
+  audit: AuditEvent[];
+}
+
+async function rotateKeyFixture(): Promise<RotateKeyFixture> {
+  return {
+    registry: new HmacKeyRegistry([{
+      version: 1,
+      key: await importHmacKey(await generateHmacKeyBytes()),
+    }]),
+    puts: [],
+    audit: [],
+  };
+}
+
+async function sendRotateKey(
+  fixture: RotateKeyFixture,
+  put: () => Promise<void> = () => Promise.resolve(),
+): Promise<Record<string, unknown>[]> {
+  using ctx = {
+    ...makeCtx(modeNoneConfig),
+    auditEmitter: {
+      emit: (event: AuditEvent) => fixture.audit.push(event),
+      hmacKeyRegistry: fixture.registry,
+    },
+    auditVaultService: {
+      put: (_vault: string, key: string) => {
+        fixture.puts.push(key);
+        return put();
+      },
+    },
+    auditHmacConfig: { vaultName: "audit-vault", keyName: "audit-hmac" },
+  } as unknown as ConnectionContext & Disposable;
+  const mock = createMockSocket();
+  await handleMessage(
+    mock as unknown as WebSocket,
+    ctx,
+    new Map<string, AbortController>(),
+    makeEvent(
+      JSON.stringify({ type: "audit.rotate-key", id: "audit.rotate-key-1" }),
+    ),
+  );
+  return mock.sent.map((frame) => JSON.parse(frame));
+}
+
+Deno.test("handleMessage: audit.rotate-key whose vault write fails replies with an error that withholds the server path", async () => {
+  const fixture = await rotateKeyFixture();
+  const frames = await sendRotateKey(
+    fixture,
+    () => Promise.reject(new Error("write failed: /var/lib/swamp/vault/key")),
+  );
+  assertSingleError(
+    frames,
+    "audit.rotate-key-1",
+    "audit_rotate_key_failed",
+    "An internal error occurred",
+  );
+  assertEquals(fixture.registry.currentVersion, 1);
+});
+
+Deno.test("handleMessage: audit.rotate-key whose vault write fails replies with the vault's message", async () => {
+  const fixture = await rotateKeyFixture();
+  const frames = await sendRotateKey(
+    fixture,
+    () => Promise.reject(new Error("Vault 'audit-vault' not found")),
+  );
+  assertSingleError(
+    frames,
+    "audit.rotate-key-1",
+    "audit_rotate_key_failed",
+    "Vault 'audit-vault' not found",
+  );
+  assertEquals(fixture.registry.currentVersion, 1);
+});
+
+Deno.test("handleMessage: audit.rotate-key stores the next key version and replies with both versions", async () => {
+  const fixture = await rotateKeyFixture();
+  const frames = await sendRotateKey(fixture);
+  assertEquals(frames.length, 1);
+  assertEquals(frames[0].type, "audit.rotate-key");
+  const payload = frames[0].payload as Record<string, unknown>;
+  assertEquals(payload.previousVersion, 1);
+  assertEquals(payload.newVersion, 2);
+  assertEquals(fixture.puts, ["audit-hmac-v2"]);
+  assertEquals(fixture.registry.currentVersion, 2);
+});
+
+Deno.test("handleMessage: audit.rotate-key after a failed rotation rotates to the version the failure did not take", async () => {
+  const fixture = await rotateKeyFixture();
+  await sendRotateKey(
+    fixture,
+    () => Promise.reject(new Error("vault unavailable")),
+  );
+  const frames = await sendRotateKey(fixture);
+  assertEquals(frames.length, 1);
+  assertEquals(frames[0].type, "audit.rotate-key");
+  assertEquals((frames[0].payload as Record<string, unknown>).newVersion, 2);
+  assertEquals(fixture.puts, ["audit-hmac-v2", "audit-hmac-v2"]);
+  assertEquals(fixture.registry.currentVersion, 2);
+});
+
+Deno.test("handleMessage: a failed audit.rotate-key is audited as a failure", async () => {
+  const fixture = await rotateKeyFixture();
+  await sendRotateKey(
+    fixture,
+    () => Promise.reject(new Error("vault unavailable")),
+  );
+  const responses = fixture.audit.filter((event) =>
+    event.requestId === "audit.rotate-key-1" && event.stage === "response"
+  );
+  assertEquals(responses.length, 1);
+  assertEquals(responses[0].outcome, "failure");
+  assertEquals(responses[0].detail, "handler sent error response");
+});
+
+Deno.test("handleMessage: audit.rotate-key without HMAC replies that HMAC is not enabled", async () => {
+  using ctx = {
+    ...makeCtx(modeNoneConfig),
+    auditEmitter: { emit: () => {} },
+  } as unknown as ConnectionContext & Disposable;
+  const mock = createMockSocket();
+  await handleMessage(
+    mock as unknown as WebSocket,
+    ctx,
+    new Map<string, AbortController>(),
+    makeEvent(
+      JSON.stringify({ type: "audit.rotate-key", id: "audit.rotate-key-1" }),
+    ),
+  );
+  const frames = mock.sent.map((frame) => JSON.parse(frame));
+  assertEquals(frames.length, 1);
+  assertEquals(frames[0].type, "audit.rotate-key");
+  assertEquals(frames[0].payload, {
+    previousVersion: 0,
+    newVersion: 0,
+    message: "HMAC is not enabled for this instance",
+  });
+});
+
+Deno.test("validateServerRequest: model.get takes withLifecycleGraph as a boolean", () => {
+  const request = (withLifecycleGraph: unknown) => ({
+    type: "model.get",
+    id: "req-1",
+    payload: { modelIdOrName: "my-model", withLifecycleGraph },
+  });
+  const accepted = validateServerRequest(request(true));
+  assertEquals(typeof accepted, "object");
+  assertEquals(
+    (accepted as { payload: { withLifecycleGraph?: boolean } }).payload
+      .withLifecycleGraph,
+    true,
+  );
+  assertEquals(typeof validateServerRequest(request("yes")), "string");
+});
+
+Deno.test("validateServerRequest: model.lifecycle.history takes a limit of 1 to 500 and a before of 1 or more", () => {
+  const request = (payload: Record<string, unknown>) => ({
+    type: "model.lifecycle.history",
+    id: "req-1",
+    payload: { modelIdOrName: "change-1", ...payload },
+  });
+  for (const ok of [{}, { limit: 1 }, { limit: 500, before: 3 }]) {
+    assertEquals(
+      typeof validateServerRequest(request(ok)),
+      "object",
+      JSON.stringify(ok),
+    );
+  }
+  for (
+    const bad of [{ limit: 0 }, { limit: 501 }, { limit: 1.5 }, {
+      before: 0,
+    }, { before: "3" }]
+  ) {
+    assertEquals(
+      typeof validateServerRequest(request(bad)),
+      "string",
+      JSON.stringify(bad),
+    );
+  }
+});
+
+Deno.test("validateServerRequest accepts audit.query with newest and a cursor", () => {
+  const result = validateServerRequest({
+    type: "audit.query",
+    id: "req-aq-newest-cursor",
+    payload: { newest: true, cursor: "some-event" },
+  });
+  assert(typeof result !== "string", String(result));
+  assertEquals(
+    (result as { payload: Record<string, unknown> }).payload.cursor,
+    "some-event",
+  );
+});
+
+function auditStoreOfSecondsApart(count: number): AuditStore {
+  const now = Date.now();
+  const lines = new Map<string, string[]>();
+  for (let i = 0; i < count; i++) {
+    const timestamp = new Date(now - (count - i) * 1000).toISOString();
+    const prefix = `events/${timestamp.slice(0, 10)}/`;
+    const day = lines.get(prefix) ?? [];
+    day.push(
+      JSON.stringify({ id: `event-${i}`, timestamp, action: `action-${i}` }),
+    );
+    lines.set(prefix, day);
+  }
+  const files = new Map(
+    [...lines].map((
+      [prefix, day],
+    ) => [`${prefix}batch.jsonl`, new TextEncoder().encode(day.join("\n"))]),
+  );
+  return memoryAuditStore(
+    (key) => files.get(key) ?? null,
+    Object.fromEntries(
+      [...lines.keys()].map((prefix) => [prefix, [`${prefix}batch.jsonl`]]),
+    ),
+  );
+}
+
+Deno.test("handleMessage: audit.query with newest answers with the newest events", async () => {
+  const frames = await sendAuditRequest(
+    "audit.query",
+    { limit: 1000, newest: true },
+    auditStoreOfSecondsApart(1500),
+  );
+
+  assertEquals(frames.length, 1);
+  assertEquals(frames[0].type, "audit.query");
+  const payload = frames[0].payload as {
+    events: { action: string }[];
+    cursor?: string;
+    total: number;
+  };
+  assertEquals(payload.events.length, 1000);
+  assertEquals(payload.events[0].action, "action-500");
+  assertEquals(payload.events[999].action, "action-1499");
+  assertEquals(payload.total, 1500);
+  assertEquals(payload.cursor, "event-500");
+});
+
+Deno.test("handleMessage: audit.query with newest and a cursor answers with the older page before it", async () => {
+  const frames = await sendAuditRequest(
+    "audit.query",
+    { limit: 1000, newest: true, cursor: "event-500" },
+    auditStoreOfSecondsApart(1500),
+  );
+
+  assertEquals(frames.length, 1);
+  assertEquals(frames[0].type, "audit.query");
+  const payload = frames[0].payload as {
+    events: { action: string }[];
+    cursor?: string;
+  };
+  assertEquals(payload.events.length, 500);
+  assertEquals(payload.events[0].action, "action-0");
+  assertEquals(payload.events[499].action, "action-499");
+  assertEquals(payload.cursor, undefined);
+});
+
+Deno.test("handleMessage: approval receipt retries never resume a second time", async () => {
+  const mock = createMockSocket();
+  const { ctx, registry, run, workflow } = makeApproveCtx(true);
+  using _ctx = ctx;
+  const registered: string[] = [];
+  const register = registry.register.bind(registry);
+  registry.register = (entry) => {
+    registered.push(entry.runId);
+    register(entry);
+  };
+  const payload = {
+    workflowIdOrName: workflow.name,
+    runId: run.id,
+    stepName: "gate",
+    suspendedAt: run.getJob("main")!.getStep("gate")!.startedAt!.toISOString(),
+    idempotencyKey: "approval-1",
+  };
+  const send = (id: string) =>
+    handleMessage(
+      mock as unknown as WebSocket,
+      ctx,
+      new Map<string, AbortController>(),
+      makeEvent(JSON.stringify({ type: "workflow.approve", id, payload })),
+      null,
+    );
+  send("first");
+  await waitFor(() => mock.sent.length >= 1, "first decision");
+  const first =
+    (parseSent(mock).payload as { data: Record<string, unknown> }).data;
+  await waitFor(() => registry.get(run.id) === undefined, "resume settled");
+  send("retry");
+  await waitFor(() => mock.sent.length >= 2, "replayed decision");
+  const second =
+    (parseSent(mock, 1).payload as { data: Record<string, unknown> }).data;
+  assertEquals(second.replayed, true);
+  assertEquals(second.decidedAt, first.decidedAt);
+  assertEquals(second.autoResumed, false);
+  assertEquals(registered, [run.id]);
+});
+
+Deno.test("handleMessage: a saved approval can be replayed while the run is reserved", async () => {
+  const mock = createMockSocket();
+  const { ctx, registry, run, workflow } = makeApproveCtx(false);
+  using _ctx = ctx;
+  const payload = {
+    workflowIdOrName: workflow.name,
+    runId: run.id,
+    stepName: "gate",
+    suspendedAt: run.getJob("main")!.getStep("gate")!.startedAt!.toISOString(),
+    idempotencyKey: "approval-1",
+  };
+  const send = (id: string) =>
+    handleMessage(
+      mock as unknown as WebSocket,
+      ctx,
+      new Map<string, AbortController>(),
+      makeEvent(JSON.stringify({ type: "workflow.approve", id, payload })),
+      null,
+    );
+  send("first");
+  await waitFor(() => mock.sent.length >= 1, "first decision");
+  const release = registry.reserve(run.id);
+  assert(release != null);
+  try {
+    send("retry");
+    await waitFor(() => mock.sent.length >= 2, "replayed decision");
+    const reply = parseSent(mock, 1);
+    assertEquals(reply.type, "workflow.approve");
+    assertEquals(
+      (reply.payload as { data: { replayed?: boolean } }).data.replayed,
+      true,
+    );
+  } finally {
+    release();
+  }
+});
+
+Deno.test("handleMessage: a rejection replay returns the original decision", async () => {
+  const mock = createMockSocket();
+  const { ctx, run, workflow } = makeApproveCtx(false);
+  using _ctx = ctx;
+  const dir = await Deno.makeTempDir();
+  try {
+    Object.assign(ctx, { datastoreResolver: { resolvePath: () => dir } });
+    const payload = {
+      workflowIdOrName: workflow.name,
+      runId: run.id,
+      stepName: "gate",
+      suspendedAt: run.getJob("main")!.getStep("gate")!.startedAt!
+        .toISOString(),
+      idempotencyKey: "rejection-1",
+      reason: "not ready",
+    };
+    for (const id of ["first", "retry"]) {
+      handleMessage(
+        mock as unknown as WebSocket,
+        ctx,
+        new Map<string, AbortController>(),
+        makeEvent(JSON.stringify({ type: "workflow.reject", id, payload })),
+        null,
+      );
+      await waitFor(
+        () => mock.sent.length >= (id === "first" ? 1 : 2),
+        "decision reply",
+      );
+    }
+    const first =
+      (parseSent(mock).payload as { data: Record<string, unknown> }).data;
+    const retry =
+      (parseSent(mock, 1).payload as { data: Record<string, unknown> }).data;
+    assertEquals(retry.replayed, true);
+    assertEquals(retry.decidedAt, first.decidedAt);
+    assertEquals(retry.reason, "not ready");
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+});
+
+const EIGHT_HOURS_MS = 8 * 60 * 60 * 1000;
+
+function connectWorkerSession(
+  options: {
+    enrolled?: boolean;
+    bound?: boolean;
+    delegated?: boolean;
+    principal?: Principal | null;
+  } = {},
+) {
+  const { enrolled = true, bound = true, delegated = false } = options;
+  const principal = options.principal === undefined
+    ? { kind: "user", id: "alice" } as const
+    : options.principal;
+  const token = `tok-${crypto.randomUUID()}`;
+  const closes: number[] = [];
+  const authorities: (HoldAuthority | undefined)[] = [];
+  const socket = {
+    readyState: WebSocket.OPEN,
+    send() {},
+    close: (code: number) => closes.push(code),
+  } as unknown as WebSocket;
+  if (bound) {
+    setConnectionToken(socket, {
+      name: token,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      principalId: "user:alice",
+    });
+  }
+  if (delegated) setConnectionDelegation(socket, "delegation-1");
+  const ctx = {
+    workerGateway: {
+      attachTransport: () => ({
+        feed: () => true,
+        closed: (authority?: HoldAuthority) => authorities.push(authority),
+        enrolled,
+      }),
+    },
+  } as unknown as ConnectionContext;
+  handleConnection(socket, ctx, principal);
+  return {
+    socket,
+    token,
+    closes,
+    authorities,
+    /** serve's own close listener unbinds the token before teardown runs */
+    dropped: () => {
+      removeConnection(socket);
+      socket.onclose?.(new CloseEvent("close"));
+    },
+    sessions: () => listTokenSessions().filter((s) => s.name === token),
+    revoke: () =>
+      terminateTokenSessions(token, {
+        code: 4003,
+        reason: "Session revoked: token revoked",
+        cause: "revoked",
+        initiatedBy: "test",
+      }),
+  };
+}
+
+Deno.test("handleConnection: the 8-hour close spares only a worker whose own token is revalidated (swamp-club#6421)", () => {
+  const original = globalThis.setTimeout;
+  const caps: (() => void)[] = [];
+  globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+    if (ms !== EIGHT_HOURS_MS) return original(fn, ms);
+    caps.push(fn);
+    return 0;
+  }) as typeof globalThis.setTimeout;
+  using _restore = {
+    [Symbol.dispose]: () => globalThis.setTimeout = original,
+  };
+  const worker = connectWorkerSession();
+  const client = connectWorkerSession({ enrolled: false });
+  const unbound = connectWorkerSession({ bound: false });
+  const delegated = connectWorkerSession({ delegated: true });
+  assertEquals(caps.length, 4);
+  for (const fire of caps) fire();
+  assertEquals(worker.closes, []);
+  assertEquals(client.closes, [4002]);
+  assertEquals(unbound.closes, [4002]);
+  assertEquals(delegated.closes, [4002]);
+  worker.revoke();
+  assertEquals(worker.closes, [4003]);
+  for (const s of [worker, client, unbound, delegated]) s.dropped();
+});
+
+Deno.test("handleConnection: a drop may be resumed, and a session serve ends may not", () => {
+  const drop = connectWorkerSession();
+  drop.dropped();
+  assertEquals(drop.authorities.map((a) => a !== undefined), [true]);
+
+  const open = connectWorkerSession({ principal: null, bound: false });
+  open.dropped();
+  assertEquals(open.authorities.map((a) => a !== undefined), [true]);
+
+  const revoked = connectWorkerSession();
+  revoked.revoke();
+  revoked.dropped();
+  assertEquals(revoked.authorities, [undefined]);
+
+  const ended = connectWorkerSession();
+  closeSession(ended.socket, 4002, "any other reason");
+  ended.dropped();
+  assertEquals(ended.authorities, [undefined]);
+
+  for (const options of [{ bound: false }, { delegated: true }]) {
+    const session = connectWorkerSession(options);
+    session.dropped();
+    assertEquals(session.authorities, [undefined]);
+  }
+});
+
+Deno.test("handleConnection: a held session stays listed for revalidation, and a revoke ends the hold", () => {
+  const drop = connectWorkerSession();
+  drop.dropped();
+  assertEquals(drop.sessions(), []);
+  let abandoned = 0;
+  const release = drop.authorities[0]!(() => abandoned++);
+  assertEquals(drop.sessions().length, 1);
+  assertEquals(drop.revoke(), 1);
+  assertEquals(abandoned, 1);
+  assertEquals(drop.sessions(), []);
+  release();
+
+  const resumed = connectWorkerSession();
+  resumed.dropped();
+  const releaseResumed = resumed.authorities[0]!(() => abandoned++);
+  releaseResumed();
+  assertEquals(resumed.sessions(), []);
+  assertEquals(resumed.revoke(), 0);
+  assertEquals(abandoned, 1);
 });

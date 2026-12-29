@@ -122,6 +122,21 @@ limits guard against a jump. The subcommand decides the role:
 | **swamp worker connect** | outbound only, no repo                               | A machine id and a content-addressed bundle cache                                                |
 | **dispatch runner**      | `swamp worker exec-dispatch`, one child per dispatch | A scratch directory; reaches serve over the HTTP data plane                                      |
 
+The binary also starts itself as helpers: the telemetry sender, the
+Litestream supervisor, the bundle probe host and the serve host's log relay.
+`main.ts` checks each helper's marker before it loads any of the CLI and loads
+only that helper's runner; anything else loads the CLI through one `import()`
+of `cli_main.ts`. Each helper gets its temp dir from
+`helperProcessEnv` (`src/infrastructure/runtime/helper_process_env.ts`), so the
+compiled binary's V8 code cache in the temp dir is written by the CLI, never by
+a helper that ran first: a helper loads only its own runner, and the cache is
+written once. The helper dir is a private one under the temp dir, or under the
+swamp data dir when that one is unusable; only when neither is does a helper
+share the CLI's temp dir. The log relay needs one too, because after
+`swamp update` swaps the binary, or an attach relaunches a replaced one, the
+relay is the new binary's first process; it hands the `swamp serve host` it
+starts the host's own temp dir back (`parentTempEnv`).
+
 The CLI and serve are two front ends over the same application layer.
 `src/libswamp` has one async-generator use case per verb, and both
 `src/cli/commands` and `src/serve/handlers` consume them. That is why nearly
@@ -160,8 +175,9 @@ Two things new engineers tend to learn the hard way:
 
 ## What swamp deliberately does not do
 
-It runs no MCP server, never calls an LLM API, and knows nothing about CI
-platforms. Agents drive swamp; swamp does not host one. Subsystems that are
+It never calls an LLM API and knows nothing about CI platforms. Agents drive
+swamp; swamp does not host one. Serve can answer MCP clients at `/mcp` when
+turned on, as one more way in to the same requests ([mcp](surfaces/mcp.md)). Subsystems that are
 real code but neither a primitive nor an enabler (telemetry, tracing,
 self-update, issues, quests) get one line each in
 [operations.md](./operations.md).

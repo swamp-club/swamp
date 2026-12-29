@@ -48,7 +48,10 @@ import {
   type ActiveRunData,
   type ActiveRunStatus,
 } from "../../domain/models/active_run.ts";
-import type { RunTrackerRepository } from "../../domain/models/run_tracker_repository.ts";
+import {
+  RunTrackedElsewhereError,
+  type RunTrackerRepository,
+} from "../../domain/models/run_tracker_repository.ts";
 import type { OwnerLiveness } from "../../domain/workflows/orphaned_run_reaper.ts";
 import {
   type OwnerProbe,
@@ -141,7 +144,7 @@ function ownHostIdentity(rowHostname: string): string | null {
 const RETENTION_DAYS = 7;
 /** backstop retention for an interrupted row that no path ever settles */
 const UNSETTLED_RETENTION_DAYS = 90;
-const SCHEMA_VERSION = 10;
+const SCHEMA_VERSION = 11;
 
 /** the serve process that queued a pending run, judged before another replays it */
 export interface PendingRunOwner {
@@ -216,16 +219,31 @@ interface ActiveRunRow {
   host_identity: string | null;
   auto_continued?: string | null;
   owner_start_time?: string | null;
+  triggered_by?: string | null;
+}
+
+export interface RunTrackerOptions {
+  process?: TrackerProcess;
+  /** holds a change that must follow the run's record until that commits */
+  whenRunCommits?: (runId: string, change: () => void) => void;
 }
 
 export class RunTrackerStore implements RunTrackerRepository {
   private db: DatabaseSync;
   private readonly dbPath: string;
   private closed = false;
+  /** put back to running here after their launch ended, so none is live */
+  private readonly reopened = new Set<string>();
   private readonly removeObservationSource: () => void;
   private readonly process: TrackerProcess;
+  private readonly whenRunCommits: NonNullable<
+    RunTrackerOptions["whenRunCommits"]
+  >;
 
-  constructor(dbPath: string, options: { process?: TrackerProcess } = {}) {
+  constructor(dbPath: string, options: RunTrackerOptions = {}) {
+    this.whenRunCommits = options.whenRunCommits ?? ((_runId, change) => {
+      change();
+    });
     this.dbPath = dbPath;
     this.process = options.process ?? localTrackerProcess();
     ensureDirSync(dirname(dbPath));
@@ -423,6 +441,14 @@ export class RunTrackerStore implements RunTrackerRepository {
         );
       }
     }
+
+    if (currentVersion < 11) {
+      const columns = this.db.prepare("PRAGMA table_info(active_runs)")
+        .all() as unknown as { name: string }[];
+      if (columns.length && !columns.some((c) => c.name === "triggered_by")) {
+        this.db.exec("ALTER TABLE active_runs ADD COLUMN triggered_by TEXT");
+      }
+    }
     this.db.prepare(
       "INSERT OR REPLACE INTO run_tracker_meta (key, value) VALUES ('schema_version', ?)",
     ).run(String(SCHEMA_VERSION));
@@ -448,7 +474,8 @@ export class RunTrackerStore implements RunTrackerRepository {
         definition_id TEXT,
         host_identity TEXT,
         auto_continued TEXT,
-        owner_start_time TEXT
+        owner_start_time TEXT,
+        triggered_by TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_active_runs_status
@@ -492,13 +519,39 @@ export class RunTrackerStore implements RunTrackerRepository {
   }
 
   register(run: ActiveRun): void {
+    // one transaction, or another process could judge the same earlier row and
+    // replace the launch this one just registered
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.replaceOrInsert(run);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    this.reopened.delete(run.id);
+  }
+
+  private replaceOrInsert(run: ActiveRun): void {
     const data = run.toData();
+    // serve starts a lost run again under its id, so the row of a launch known
+    // to be over is replaced; one that may be live, here or in another process
+    // of this host, still conflicts
+    const earlier = this.findById(data.id);
+    if (earlier !== null) {
+      const over = earlier.status !== "running" ||
+        earlier.hostname !== hostname() ||
+        this.reopened.has(data.id) ||
+        trackerOwnerGone(earlier, undefined, this.process);
+      if (!over) throw new RunTrackedElsewhereError(data.id, earlier.pid);
+      this.db.prepare("DELETE FROM active_runs WHERE id = ?").run(data.id);
+    }
     this.db.prepare(`
       INSERT INTO active_runs
         (id, run_kind, model_type, method_name, workflow_name,
          pid, hostname, started_at, heartbeat_at, status, initiated_by, instance_id,
-         definition_id, host_identity, owner_start_time)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         definition_id, host_identity, owner_start_time, triggered_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       data.id,
       data.runKind,
@@ -515,6 +568,7 @@ export class RunTrackerStore implements RunTrackerRepository {
       data.definitionId ?? null,
       ownHostIdentity(data.hostname),
       this.ownStartTime(data.pid, data.hostname),
+      data.triggeredBy ?? null,
     );
   }
 
@@ -545,6 +599,45 @@ export class RunTrackerStore implements RunTrackerRepository {
     `).run(status, now, reason ?? null, runId);
   }
 
+  closeWithRecord(
+    runId: string,
+    status: ActiveRunStatus,
+    reason?: string,
+  ): void {
+    this.whenRunCommits(runId, () => {
+      if (!this.closed) {
+        this.closeRow(runId, status, reason);
+        return;
+      }
+      // a command closes its tracker before its unit of work commits
+      const reopened = new RunTrackerStore(this.dbPath);
+      try {
+        reopened.closeRow(runId, status, reason);
+      } finally {
+        reopened.close();
+      }
+    });
+  }
+
+  private closeRow(
+    runId: string,
+    status: ActiveRunStatus,
+    reason: string | undefined,
+  ): void {
+    this.db.prepare(`
+      UPDATE active_runs SET status = ?, completed_at = ?, cancel_reason = ?
+      WHERE id = ? AND status IN ('suspended', 'interrupted')
+    `).run(status, new Date().toISOString(), reason ?? null, runId);
+  }
+
+  reopenSuspended(runId: string): void {
+    this.db.prepare(`
+      UPDATE active_runs
+      SET status = 'suspended', completed_at = NULL, cancel_reason = NULL
+      WHERE id = ? AND status IN ('cancelled', 'failed')
+    `).run(runId);
+  }
+
   /**
    * only a row owned by pid on hostname that this owner ended, never one
    * interrupted or settled by another process
@@ -556,7 +649,9 @@ export class RunTrackerStore implements RunTrackerRepository {
       WHERE id = ? AND pid = ? AND hostname = ? AND run_kind = 'workflow'
         AND status IN ('completed', 'failed', 'cancelled', 'suspended')
     `).run(runId, pid, hostname);
-    return Number(result.changes) > 0;
+    if (result.changes === 0) return false;
+    if (pid === this.process.pid) this.reopened.add(runId);
+    return true;
   }
 
   /** kept for the life of the row, so history shows it after the run ends */
@@ -599,7 +694,8 @@ export class RunTrackerStore implements RunTrackerRepository {
       SET status = 'running', pid = ?, hostname = ?, instance_id = ?,
           host_identity = ?, owner_start_time = ?, heartbeat_at = ?,
           completed_at = NULL
-      WHERE id = ? AND status IN ('suspended', 'failed', 'interrupted')
+      WHERE id = ?
+        AND status IN ('suspended', 'failed', 'interrupted', 'cancelled')
     `).run(
       pid,
       hostname,
@@ -804,8 +900,11 @@ export class RunTrackerStore implements RunTrackerRepository {
     }
   }
 
-  static fromSwampDir(swampDir: string): RunTrackerStore {
-    return new RunTrackerStore(join(swampDir, RUN_TRACKER_DB_NAME));
+  static fromSwampDir(
+    swampDir: string,
+    options: RunTrackerOptions = {},
+  ): RunTrackerStore {
+    return new RunTrackerStore(join(swampDir, RUN_TRACKER_DB_NAME), options);
   }
 
   private rowToData(row: ActiveRunRow): ActiveRunData {
@@ -828,6 +927,7 @@ export class RunTrackerStore implements RunTrackerRepository {
       hostIdentity: row.host_identity,
       autoContinuedFrom: row.auto_continued ?? null,
       ownerStartTime: row.owner_start_time ?? null,
+      triggeredBy: row.triggered_by ?? null,
     };
   }
 }

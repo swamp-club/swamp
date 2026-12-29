@@ -20,8 +20,10 @@
 import { assert, assertEquals } from "@std/assert";
 import { fromFileUrl } from "@std/path";
 import { resolveHttpRoute } from "../src/serve/http_request_span.ts";
+import { WORKER_PROBE_PATH } from "../src/serve/worker_readiness.ts";
 import {
   AUTH_EXCHANGE_PATH,
+  MCP_PATH,
   SERVE_ACTION_PATH,
   SERVE_REQUEST_PATH,
 } from "../src/serve/protocol.ts";
@@ -35,6 +37,8 @@ const ROUTE_CONSTANTS: Readonly<Record<string, string>> = {
   SERVE_REQUEST_PATH,
   SERVE_ACTION_PATH,
   AUTH_EXCHANGE_PATH,
+  MCP_PATH,
+  WORKER_PROBE_PATH,
 };
 
 const LITERAL_ROUTE = /===\s*"(\/[^"]*)"/g;

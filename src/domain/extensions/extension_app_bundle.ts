@@ -33,6 +33,10 @@ import {
   parseAppDescriptor,
 } from "../apps/app_descriptor.ts";
 import { realAppBuildDir } from "../apps/app_build_dir.ts";
+import {
+  declaredPlatformProblem,
+  platformRequirement,
+} from "../apps/app_platform.ts";
 import { markErrorPaths, UserError } from "../errors.ts";
 import { BUN_LOCKFILE } from "@swamp-club/extension-scoring/dependency-audit";
 
@@ -92,6 +96,18 @@ export async function readAppBundle(
   if (appCollective(descriptor.name) !== owner) {
     throw new UserError(
       `App ${descriptor.name} must use the extension's collective @${owner}.`,
+    );
+  }
+  // a published app that claims too old a platform reaches older swamps unrefused
+  const tooOld = declaredPlatformProblem({
+    platform: platformRequirement(descriptor.platform),
+    capabilities: descriptor.capabilities,
+    methods: descriptor.methods,
+  });
+  if (tooOld !== null) {
+    throw markErrorPaths(
+      new UserError(`App ${descriptor.name} cannot be published. ${tooOld}`),
+      [descriptorPath],
     );
   }
   const entryPath = join(appDir, descriptor.entry);
@@ -203,7 +219,10 @@ export async function appBundleFiles(
   const files: string[] = [];
   for (const app of manifest.apps) {
     try {
-      const bundle = await readAppBundle(join(appsDir, app), manifest.name);
+      const bundle = await readAppBundle(
+        join(appsDir, app),
+        manifest.name,
+      );
       for (const file of bundle.files) files.push(file);
     } catch {
       // Push's own gate reports it; a key only has to change with the content.

@@ -57,17 +57,20 @@ newest one, whichever run or step wrote it. So:
 - `latestRun("<workflow>")` takes a workflow name or id as a string literal and
   resolves to its most recent run, as `data list --workflow` reads it. It works
   in `swamp data query` only, not in `data.query()` expressions.
+- `specName == "<spec>"` returns each item's newest version of that spec, even
+  when a later run wrote the item under another spec; its `isLatest` is then
+  `false`.
 
 ### CLI shortcut mapping
 
-| Shortcut                              | Underlying query                                                                            |
-| ------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `swamp data list <m>`                 | `swamp data query 'modelName == "<m>"'`                                                     |
-| `swamp data list <m> --type resource` | `swamp data query 'modelName == "<m>" && dataType == "resource"'`                           |
-| `swamp data list --workflow <w>`      | `swamp data query 'workflowRunId == latestRun("<w>") && version >= 0'`                      |
-| `swamp data list --run <id>`          | `swamp data query 'workflowRunId == "<id>" && version >= 0'`                                |
-| `swamp data versions <m> <n>`         | `swamp data query 'modelName == "<m>" && name == "<n>" && version >= 0' --select 'version'` |
-| `swamp data search --tag env=prod`    | `swamp data query 'tags.env == "prod"'`                                                     |
+| Shortcut                                    | Underlying query                                                                            |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `swamp data list <m>`                       | `swamp data query 'modelName == "<m>"'`                                                     |
+| `swamp data list <m> --type resource`       | `swamp data query 'modelName == "<m>" && dataType == "resource"'`                           |
+| `swamp data list --workflow <w>`            | `swamp data query 'workflowRunId == latestRun("<w>") && version >= 0'`                      |
+| `swamp data list --workflow <w> --run <id>` | `swamp data query 'workflowRunId == "<id>" && version >= 0'`                                |
+| `swamp data versions <m> <n>`               | `swamp data query 'modelName == "<m>" && name == "<n>" && version >= 0' --select 'version'` |
+| `swamp data search --tag env=prod`          | `swamp data query 'tags.env == "prod"'`                                                     |
 
 The shortcut and the equivalent query run through the same catalog and return
 the same `DataRecord` shape. See [references/fields.md](references/fields.md)
@@ -113,9 +116,12 @@ swamp data query 'tags.type == "agent-session"' --select 'tags' --sort tags.star
 ### Finding oversized data
 
 A run that fails with an error starting `Cannot load <behavior>/<name>@v<N>` hit
-data too large to load together. List the largest items without reading their
-content: select only catalog fields, since a query without `--select` loads
-every match.
+data too large to load together. A workflow step that writes such a resource
+still succeeds with a warning; the expression that reads its
+`steps.<name>.outputs` fails with that error instead, so read a smaller resource
+the step also writes through `data.latest()`. List the largest items without
+reading their content: select only catalog fields, since a query without
+`--select` loads every match.
 
 ```bash
 swamp data query 'size > 67108864' --select '{"model": modelName, "name": name, "version": version, "size": size}' --sort size:desc --limit 20
@@ -157,6 +163,18 @@ method outputs). Use both to reclaim full `.swamp/` storage.
 See [references/concepts.md](references/concepts.md) for lifetime types, tags,
 and version GC policies.
 
+## Combining data from several behaviors
+
+To match, look up or group one behavior's data by another's (tickets by their
+assignee's team, instances by their VPC's owner) for a workflow step or
+`forEach`, write a behavior method that reads both with `context.readModelData`,
+combines them in TypeScript and writes one resource; the workflow then reads
+that resource. Don't do it in CEL: swamp's CEL has no sort, distinct or
+group-by, re-reads data inside every lambda, and fails the whole step on one
+unmatched record. For a one-off answer, `swamp data query --json` piped through
+`jq` is enough. Template and warning signs:
+[references/joins.md](references/joins.md).
+
 ## Common Mistakes
 
 | Don't do this                                | Do this instead                                       |
@@ -165,6 +183,7 @@ and version GC policies.
 | `cat .swamp/data/.../raw \| jq`              | `swamp data query '<predicate>' --select content`     |
 | `ls .swamp/data/` to list artifacts          | `swamp data list <model>`                             |
 | Re-fetching data a behavior already produced | Use CEL: `data.latest("<name>", "<data>").attributes` |
+| `data.*` inside a CEL `map`/`filter` lambda  | Combine in a behavior method: references/joins.md     |
 
 Composing with swamp's `--json` output (e.g. piping through `jq` to reshape for
 `--stdin`) is fine — the anti-pattern is bypassing swamp's data layer entirely.

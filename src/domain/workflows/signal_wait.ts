@@ -26,6 +26,19 @@ import {
 import { InputValidationService } from "../inputs/input_validation_service.ts";
 import { extractExpressions } from "../expressions/expression_parser.ts";
 import { quoteShellWord } from "../shell_word.ts";
+import {
+  isWaitKey,
+  RESERVED_PAYLOAD_KEYS,
+  SIGNAL_PAYLOAD_MAX_DEPTH,
+} from "../signal_form.ts";
+import { isWaitScope, WAIT_SCOPE_FORM } from "./wait_scope.ts";
+
+export {
+  isWaitKey,
+  RESERVED_PAYLOAD_KEYS,
+  SIGNAL_PAYLOAD_MAX_DEPTH,
+  WAIT_KEY_PATTERN,
+} from "../signal_form.ts";
 
 /**
  * a deadline further out than a date or its stored form can hold would leave
@@ -40,31 +53,6 @@ export const SIGNAL_WAIT_MAX_TIMEOUT_SECONDS = 365 * 24 * 60 * 60;
 export const SIGNAL_ACCEPT_EARLY_MAX_SECONDS = 60 * 60;
 
 export const SIGNAL_PAYLOAD_MAX_BYTES = 16 * 1024;
-
-export const SIGNAL_PAYLOAD_MAX_DEPTH = 16;
-
-/** the payload is read by guards, and these names are members of every object */
-export const RESERVED_PAYLOAD_KEYS: ReadonlyArray<string> = [
-  "__proto__",
-  "constructor",
-  "prototype",
-];
-
-/**
- * a key becomes one segment of a control-plane key, so it holds no separator or
- * dot and has one spelling on a case-insensitive filesystem
- */
-export const WAIT_KEY_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-
-/**
- * no file can have a Windows device name, so such a key could not be kept on a
- * filesystem datastore there
- */
-const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/;
-
-export function isWaitKey(key: string): boolean {
-  return WAIT_KEY_PATTERN.test(key) && !WINDOWS_DEVICE_NAME.test(key);
-}
 
 export const SIGNAL_KEY_MAX_LENGTH = 64;
 
@@ -100,6 +88,8 @@ export const WAIT_UNREADABLE_STEP_ERROR = "wait_unreadable";
 
 export const WAIT_KEY_HELD_STEP_ERROR = "wait_key_held";
 
+export const WAIT_SCOPE_INVALID_STEP_ERROR = "wait_scope_invalid";
+
 export function openSignalWaitMessage(
   open: { jobName: string; stepName: string; wait: { id: string } },
 ): string {
@@ -107,11 +97,37 @@ export function openSignalWaitMessage(
     `Run "swamp workflow signal ${open.wait.id} --payload '<json>'" first.`;
 }
 
-export function signalByKeyCommand(workflowName: string, key: string): string {
+export function signalByKeyCommand(
+  workflowName: string,
+  key: string,
+  scope?: string,
+): string {
+  // one word with its flag, so a scope that starts with a dash still parses
+  const scoped = scope === undefined
+    ? ""
+    : ` ${quoteShellWord(`--scope=${scope}`)}`;
   return `swamp workflow signal --workflow ${
     quoteShellWord(workflowName)
-  } --key ${quoteShellWord(key)} --payload '<json>'`;
+  } --key ${quoteShellWord(key)}${scoped} --payload '<json>'`;
 }
+
+export const SIGNAL_CHAIN_ID_MAX_LENGTH = 256;
+
+/** the lifecycle chain a service's signal carries; only delivery writes it */
+export const SignalChainSchema = z.object({
+  id: z.string().min(1).max(SIGNAL_CHAIN_ID_MAX_LENGTH),
+  depth: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+});
+
+export type SignalChain = z.infer<typeof SignalChainSchema>;
+
+/**
+ * a stored chain another binary wrote out of these limits reads as none, so a
+ * new chain starts rather than the record failing to read
+ */
+export const StoredSignalChainSchema = SignalChainSchema.optional().catch(
+  undefined,
+);
 
 export const SignalReceiptSchema = z.object({
   id: z.string().uuid(),
@@ -124,12 +140,20 @@ export const SignalReceiptSchema = z.object({
    * outputs and sender replies, whose receipt shape is documented
    */
   heldAsPending: z.literal(true).optional(),
+  /** server-only, as heldAsPending is: receiptForCaller leaves it out */
+  chain: StoredSignalChainSchema,
 });
 
 export type SignalReceipt = z.infer<typeof SignalReceiptSchema>;
 
 export function receiptForCaller(receipt: SignalReceipt): SignalReceipt {
-  const { heldAsPending: _heldAsPending, ...rest } = receipt;
+  const { heldAsPending: _heldAsPending, chain: _chain, ...rest } = receipt;
+  return rest;
+}
+
+/** heldAsPending included, as the run view shows it; the chain never is */
+export function receiptForRunView(receipt: SignalReceipt): SignalReceipt {
+  const { chain: _chain, ...rest } = receipt;
   return rest;
 }
 
@@ -160,6 +184,7 @@ export const SignalWaitSchema = z.object({
   deadline: z.string().datetime(),
   receipt: SignalReceiptSchema.optional(),
   key: z.string().refine(isWaitKey).optional(),
+  scope: z.string().refine(isWaitScope).optional(),
   early: WaitEarlySchema.optional(),
 });
 
@@ -367,6 +392,7 @@ export class SignalWait {
     readonly receipt: SignalReceipt | undefined,
     readonly key: string | undefined,
     readonly early: WaitEarly | undefined = undefined,
+    readonly scope: string | undefined = undefined,
   ) {}
 
   static open(
@@ -375,9 +401,16 @@ export class SignalWait {
     now: Date,
     maxTimeoutSeconds: number = SIGNAL_WAIT_MAX_TIMEOUT_SECONDS,
     key?: string,
+    scope?: string,
   ): SignalWait {
     if (key !== undefined && !isWaitKey(key)) {
       throw new Error(`A wait key must be ${WAIT_KEY_FORM}, got ${key}.`);
+    }
+    if (scope !== undefined && key === undefined) {
+      throw new Error("Only a wait that holds a key has a scope.");
+    }
+    if (scope !== undefined && !isWaitScope(scope)) {
+      throw new Error(`A wait scope must be ${WAIT_SCOPE_FORM}.`);
     }
     const max = Math.min(maxTimeoutSeconds, SIGNAL_WAIT_MAX_TIMEOUT_SECONDS);
     if (!(timeoutSeconds > 0) || !(timeoutSeconds <= max)) {
@@ -391,6 +424,8 @@ export class SignalWait {
       new Date(now.getTime() + timeoutSeconds * 1000),
       undefined,
       key,
+      undefined,
+      scope,
     );
   }
 
@@ -403,6 +438,7 @@ export class SignalWait {
       validated.receipt,
       validated.key,
       validated.early,
+      validated.scope,
     );
   }
 
@@ -417,6 +453,7 @@ export class SignalWait {
       this.receipt,
       this.key,
       { ...early },
+      this.scope,
     );
   }
 
@@ -490,6 +527,7 @@ export class SignalWait {
       { ...receipt },
       this.key,
       this.early,
+      this.scope,
     );
   }
 
@@ -502,6 +540,7 @@ export class SignalWait {
     };
     if (this.receipt) data.receipt = { ...this.receipt };
     if (this.key !== undefined) data.key = this.key;
+    if (this.scope !== undefined) data.scope = this.scope;
     if (this.early !== undefined) data.early = { ...this.early };
     return data;
   }

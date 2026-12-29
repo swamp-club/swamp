@@ -12,6 +12,12 @@
     "note": "Quick Reference table has method run and validate commands"
   },
   {
+    "query": "Run the get method on my existing redmine behavior for ticket 42 and show me the result",
+    "guide": "behavior",
+    "answerable_from_guide": true,
+    "note": "Output Modes: run with --json; the result is in dataArtifacts[].attributes"
+  },
+  {
     "query": "What is the output shape of swamp model create?",
     "guide": "behavior",
     "answerable_from_guide": false,
@@ -340,5 +346,107 @@
     "guide": "app",
     "answerable_from_guide": false,
     "note": "Chart recipes and the gallery template are in references/patterns.md"
+  },
+  {
+    "query": "Which workflow construct runs a job once on every host that runs a matching swamp worker?",
+    "guide": "workflow",
+    "answerable_from_guide": true,
+    "note": "guide.md names fanOut over forEach for fleets and points to reference.md"
+  },
+  {
+    "query": "How do I set a canary batch, a failure budget and a plan approval on a fan-out rollout?",
+    "guide": "workflow",
+    "answerable_from_guide": false,
+    "note": "rollout fields live in reference.md and remote-execution.md"
+  },
+  {
+    "query": "Migrate my .swamp/serve.yaml to version 2",
+    "guide": "serve",
+    "answerable_from_guide": true,
+    "note": "serve.yaml Version 2 section: check-config then --upgrade"
+  },
+  {
+    "query": "Which keys does host.yaml take for swamp serve host?",
+    "guide": "serve",
+    "answerable_from_guide": false,
+    "note": "host.yaml keys are in host.md"
+  },
+  {
+    "query": "Should I join two behaviors' data in a CEL expression or in a behavior method?",
+    "guide": "data",
+    "answerable_from_guide": true,
+    "note": "Combining data from several behaviors section"
+  },
+  {
+    "query": "For a one-off question, how do I combine two behaviors' data without writing a method?",
+    "guide": "data",
+    "answerable_from_guide": true,
+    "note": "Combining data section — data query --json piped through jq"
+  },
+  {
+    "query": "Show me the TypeScript for a behavior method that groups one behavior's records by another behavior's team data and the workflow that reads it",
+    "guide": "data",
+    "answerable_from_guide": false,
+    "note": "template lives in references/joins.md"
+  },
+  {
+    "query": "My workflow's forEach needs tickets grouped by their assignee's team from another behavior; where should that grouping happen?",
+    "guide": "workflow",
+    "answerable_from_guide": true,
+    "note": "Workflow Creation Rules — join data in a method"
+  },
+  {
+    "query": "My workflow mixes API calls with LLM reasoning; what should go in separate steps?",
+    "guide": "workflow",
+    "answerable_from_guide": true,
+    "note": "Design Before You Build section in guide.md"
+  },
+  {
+    "query": "Show me a worked example of a poorly and a well decomposed workflow, and a checklist to review mine",
+    "guide": "workflow",
+    "answerable_from_guide": false,
+    "note": "worked example and review checklist live in references/design.md"
+  },
+  {
+    "query": "I want to use swamp start from my laptop while it runs on my Mac Studio over tailscale",
+    "guide": "start",
+    "answerable_from_guide": true,
+    "note": "Route 1 has the exact tailscale cert and swamp start commands"
+  },
+  {
+    "query": "Why does my remote swamp start page open agents in a window on the host instead of in the page?",
+    "guide": "start",
+    "answerable_from_guide": true,
+    "note": "troubleshooting table: plain HTTP gets no terminal"
+  },
+  {
+    "query": "My browser says this swamp start page belongs to another account — what do I do?",
+    "guide": "start",
+    "answerable_from_guide": true,
+    "note": "troubleshooting table: account mismatch"
+  },
+  {
+    "query": "Which factory extensions do I need for command checks and AI review?",
+    "guide": "factory",
+    "answerable_from_guide": true,
+    "note": "choose-the-parts table"
+  },
+  {
+    "query": "What exact settings does worker-agent's budget take, and their defaults?",
+    "guide": "factory",
+    "answerable_from_guide": false,
+    "note": "in references/catalog.md"
+  },
+  {
+    "query": "I've built my factory; how should the team see its items and stages?",
+    "guide": "factory",
+    "answerable_from_guide": true,
+    "note": "step 8: build a swamp app"
+  },
+  {
+    "query": "Which page of the swamp manual explains how swamp works end-to-end?",
+    "guide": "architecture",
+    "answerable_from_guide": true,
+    "note": "Conceptual References section links the How Swamp Works page"
   }
 ]

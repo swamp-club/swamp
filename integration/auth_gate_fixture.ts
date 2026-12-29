@@ -17,15 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-// a throwaway credential so legacy subprocess-test children pass the auth gate
-// without a network call or a product switch; its proof is signed by a per-run
-// test key
-
 import { join } from "@std/path";
-import {
-  generateTestSigningKey,
-  mintTestProof,
-} from "../src/domain/auth/proof_test_helpers.ts";
 
 export const GATE_FIXTURE_API_KEY = "swamp_integration_fixture_key";
 
@@ -36,27 +28,55 @@ const CREDENTIAL_ENV = [
   "SWAMP_CLUB_URL",
 ];
 
-export async function writeGateCredential(configDir: string): Promise<void> {
-  await Deno.mkdir(configDir, { recursive: true });
-  await Deno.writeTextFile(
-    join(configDir, "auth.json"),
-    JSON.stringify({
-      serverUrl: "https://swamp-club.com",
-      apiKey: GATE_FIXTURE_API_KEY,
-      apiKeyId: "integration-fixture",
-      username: "integration-fixture",
-    }),
+export interface GateCredential extends AsyncDisposable {
+  readonly serverUrl: string;
+}
+
+/** dispose it once every swamp that reads configDir has finished */
+export async function writeGateCredential(
+  configDir: string,
+): Promise<GateCredential> {
+  const controller = new AbortController();
+  // a local whoami, because only pinned keys can sign a proof
+  const server = Deno.serve(
+    {
+      hostname: "127.0.0.1",
+      port: 0,
+      signal: controller.signal,
+      onListen() {},
+    },
+    (req) =>
+      new URL(req.url).pathname === "/api/whoami"
+        ? Response.json({
+          authenticated: true,
+          username: "integration-fixture",
+        })
+        : new Response("not found", { status: 404 }),
   );
-  const now = Math.floor(Date.now() / 1000);
-  const minted = await mintTestProof(
-    await generateTestSigningKey(),
-    GATE_FIXTURE_API_KEY,
-    { iat: now, exp: now + 14 * 86_400 },
-  );
-  await Deno.writeTextFile(
-    join(configDir, "auth_verified.json"),
-    JSON.stringify({ ...minted, cachedAt: new Date().toISOString() }),
-  );
+  const serverUrl = `http://127.0.0.1:${(server.addr as Deno.NetAddr).port}`;
+  const credential: GateCredential = {
+    serverUrl,
+    async [Symbol.asyncDispose]() {
+      controller.abort();
+      await server.finished;
+    },
+  };
+  try {
+    await Deno.mkdir(configDir, { recursive: true });
+    await Deno.writeTextFile(
+      join(configDir, "auth.json"),
+      JSON.stringify({
+        serverUrl,
+        apiKey: GATE_FIXTURE_API_KEY,
+        apiKeyId: "integration-fixture",
+        username: "integration-fixture",
+      }),
+    );
+  } catch (error) {
+    await credential[Symbol.asyncDispose]();
+    throw error;
+  }
+  return credential;
 }
 
 export function withoutCredentialEnv(
@@ -73,7 +93,7 @@ export async function withGateCredentialEnv<T>(
 ): Promise<T> {
   const configDir = await Deno.makeTempDir({ prefix: "swamp-gate-fixture-" });
   try {
-    await writeGateCredential(configDir);
+    await using _credential = await writeGateCredential(configDir);
     return await fn({
       ...withoutCredentialEnv(Deno.env.toObject()),
       SWAMP_CONFIG_DIR: configDir,

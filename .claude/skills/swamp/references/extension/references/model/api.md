@@ -157,13 +157,23 @@ Data is validated against the resource's Zod schema (warns on mismatch, doesn't
 throw). The `instanceName` you pass here is used in CEL:
 `model.<defName>.resource.<specName>.<instanceName>.attributes.<field>`.
 
-**Instance name uniqueness:** Instance names map directly to storage paths on
-disk. If two different specs use the same instance name (e.g.,
-`writeResource("summary", "bixu", ...)` and
-`writeResource("repo", "bixu", ...)`), the second write overwrites the first.
-When a behavior has multiple resource specs, prefix instance names with the spec
-name or use another strategy to ensure uniqueness across all specs within a
-method execution.
+**Instance names across specs:** Data is stored by instance name, so two specs
+that write one name (e.g. `writeResource("summary", "bixu", ...)` and
+`writeResource("repo", "bixu", ...)`) share one version history:
+
+- Within one method execution the second write is refused.
+- In a later execution it is written, with a `data_spec_change_warning` in the
+  run output on every such write.
+- A read by name (`data.latest`, `swamp data get`, `swamp data list`) returns
+  the newest version of any spec, here `repo`.
+- A read by spec (`specName == "summary"` in a query, `readModelData` or
+  `queryData` with a spec, `data.findBySpec`,
+  `model.<def>.resource.summary.bixu`) returns the newest `summary` version.
+- Retention still counts versions per name, so later writes of one spec can
+  remove another spec's only version. Deleting the name ends every spec's
+  history.
+
+Give each spec its own instance names to avoid all of this.
 
 **Portable instance names:** Because instance names become directory names, keep
 them valid on Windows too: no `< > : " | ? *` or control characters, no reserved
@@ -172,11 +182,11 @@ about such a name on Linux and macOS and refuses one with a forbidden character
 on Windows. Join parts with `-`, not `:` (e.g. `owner-repo-branches`).
 
 ```typescript
-// Wrong — "bixu" collides across specs on disk
+// Avoid — "bixu" holds both specs' versions
 await context.writeResource("summary", "bixu", summaryData);
-await context.writeResource("repo", "bixu", repoData); // overwrites!
+await context.writeResource("repo", "bixu", repoData); // refused in one run; warns in a later one
 
-// Correct — prefix ensures unique storage paths
+// Correct — a prefix gives each spec its own names
 await context.writeResource("summary", `summary-${user}`, summaryData);
 await context.writeResource("repo", `repo-${repo}`, repoData);
 ```
@@ -188,6 +198,28 @@ await context.writeResource("repo", `repo-${repo}`, repoData);
 | `lifetime`          | Override lifetime (default from spec)          |
 | `garbageCollection` | Override version retention (default from spec) |
 | `tags`              | Additional tags                                |
+| `lifecycle`         | `"deleted"`: the resource is gone (see below)  |
+
+**Deleting one of several resources.** After a `delete` method succeeds, swamp
+marks every resource of the definition as deleted. When the definition can hold
+several, for example because `list` stores each item, say which one is gone:
+
+```typescript
+await context.writeResource("state", server.id, finalState, {
+  lifecycle: "deleted",
+});
+```
+
+- Swamp then marks nothing else, so mark every record of that item, including
+  one stored under another name and side records such as a credential.
+- Leave the option out when you cannot tell which records are the item's: a
+  record you miss stays `active`.
+- Mark a record only after the provider confirms the item is gone, or that it
+  never existed.
+- Swamp keeps the record's last known fields under the ones you write, except
+  secrets, and adds `deletedByMethod`, and `deletedAt` unless you set it.
+- The option works in a method of any kind, for example a `sync` that finds the
+  item gone. Older swamp versions ignore it.
 
 **Example:**
 
@@ -322,7 +354,9 @@ JSON; the data is still written. Read content through
 `context.dataRepository.getContent` rather than relying on `attributes` in a
 method or report that may write or read many resources. The `--json` result of a
 method run or workflow run applies its own 16 MiB budget and marks artifacts
-past it `attributesOmitted: true`.
+past it `attributesOmitted: true`. A workflow-scope report's `step.dataHandles`
+share one 16 MiB budget across the whole workflow run, so read their content
+through `getContent` too.
 
 **`metadata` sub-fields:**
 
@@ -339,7 +373,9 @@ past it `attributesOmitted: true`.
 
 **UserMethodResult:**
 
-The execute function returns `{ dataHandles?: DataHandle[] }`.
+The execute function returns `{ dataHandles?: DataHandle[] }`. A method that
+produces no data may return nothing or `{}`; when typing against
+`@swamp-club/swamp-testing`, return `{}`.
 
 ---
 
@@ -454,9 +490,59 @@ const subnets = await context.queryData!(
   `(predicate: string, select?: string) => Promise<DataRecord[] | unknown[]>`
 - Same predicate language as `swamp data query` (see
   [data reference](../../../data/reference.md#query-data)). Latest versions
-  only, unless the predicate mentions `version` or `isLatest`.
+  only, unless the predicate mentions `version` or `isLatest`; with
+  `specName == "<spec>"` each name's newest version of that spec.
+- A predicate on `modelType` and `name` should also say `specName == "<spec>"`:
+  without it, a second spec of the type writing the same name leaks into the
+  result, and `swamp extension quality` warns (`unscoped-data-query`).
 - Without `select` it returns `DataRecord[]`; with `select` it returns the
   projected values.
+
+For "the record named X of spec S, in whichever instance of type T holds it",
+use `findResource` instead of writing that predicate by hand.
+
+### findResource — find one spec's record across instances of a type
+
+```typescript
+const { records, invalid } = await context.findResource!({
+  modelType: "@myorg/workers",
+  spec: "run",
+  name: runId,
+});
+if (invalid.length > 0) {
+  context.logger.warning("Skipped {count} invalid run records", {
+    count: invalid.length,
+  });
+}
+if (records.length > 1) throw new Error(`Duplicate run ${runId}`);
+const run = records[0]?.attributes;
+```
+
+Use it for ownership checks and cross-instance lookups. `spec` is required, so
+another spec written later under the same name never matches.
+
+- Signature:
+  `(query: { modelType: string; spec: string; name: string }) => Promise<{ records: FoundResource[]; invalid: InvalidResource[] }>`
+- Returns the **latest** version of each matching item, one per instance. Two
+  entries in `records` mean a real duplicate.
+- Only live resources match: an instance whose resource a `delete` method
+  removed is left out. A renamed name is followed to its new one, as `queryData`
+  does, and the record's `name` is the new name.
+- Each `FoundResource` has `modelName`, `modelId`, `modelType`, `namespace`,
+  `name`, `version` and `attributes`. Results come from every namespace of a
+  shared datastore, like `queryData`, so compare `namespace` when that matters.
+- When `modelType` is your own behavior's type, each record is checked against
+  the spec's schema. A record that fails is listed in `invalid` with a `reason`
+  and masked `issues`, never in `records`. Stored data never makes the call
+  throw. Naming a spec your own type does not declare is an error.
+- Sensitive fields come back as stored vault references, unresolved, and pass
+  the schema check.
+- A resource written with a vary dimension is stored as `<name>-<suffix>`, so
+  look it up by that full name.
+- The lookup's query must fit in 4096 characters, the limit serve applies to
+  queries from workers.
+- All matches load at once; the spec and name usually keep that to a few
+  records.
 
 ### runModel — call another behavior's method
 
@@ -495,28 +581,222 @@ for (const r of [result, created]) {
   arguments with each `${{ ... }}` wrapped in `literal()`, so later runs of that
   definition receive the same text, never an evaluated value. Any `${{ ... }}`
   in a `sensitive` global argument returns `{ ok: false }` there instead.
+- `definitionTags: { key: "value" }` on a `modelType` + `name` call tags the
+  definition when the call creates it. An existing one keeps its tags, with a
+  warning.
 - The target definition's own `${{ ... }}` expressions (`vault.get`, `self.*`,
   CEL) resolve as in a standalone run, within the caller's vault scope (a
   workflow's `vaults` list still applies); if that run would fail, the call
   returns `{ ok: false }`.
 - The target's data belongs to the target definition, not the caller. The
   caller's vault secrets do not propagate.
-- **Authorization:** to call a behavior type from another extension, list that
-  extension under `dependencies` in your `manifest.yaml`. Same-extension,
-  built-in and user-authored behavior types need no declaration.
+- A nested run that starts saves an output record for the target
+  (`swamp behavior output get <target>`) with `triggeredBy: "model"` and a
+  `parentOutputId` naming the caller's record. It and the target's data carry
+  the caller's workflow run and step; a call refused before it runs saves none.
+- The calling method finishes only after every `runModel` call it started has
+  ended, awaited or not, so an unawaited call never outlives its caller.
+- **Other extensions:** any installed behavior type can be called, from any
+  extension. List the target's extension under `dependencies` in your
+  `manifest.yaml` so pulling yours installs it; a type that is not installed
+  returns `{ ok: false }`.
 - **Limits:** 10 nested levels, 100 `runModel` calls per top-level execution,
   and cycles are rejected.
+- **Locking:** the call takes the target behavior's lock first, so it waits for
+  any other run on that behavior, and the target's writes are pushed before the
+  call returns. A call on your own behavior (or one a run above you holds) uses
+  the lock already held. A lock not taken within the lock timeout returns
+  `{ ok: false }`, so two behaviors calling each other fail rather than hang —
+  see [concurrency](../../../behavior/references/concurrency.md).
+- **On a remote worker:** the target runs on the `swamp serve` host, not the
+  worker, and its data and lock behave as above. `command/shell` and swamp's own
+  behaviors return `{ ok: false }`, for the call and for any `runModel` call its
+  target makes, and so does every call when serve runs with `--remote-only`. The
+  target's extension must already be installed on serve. `arguments` travel as
+  JSON, returned handles have no `attributes` (read values with
+  `context.readModelData`), and errors have no `stack`. Serve and the worker
+  must both be new enough; an older serve returns `{ ok: false }` saying to
+  upgrade it.
+
+### asCaller — act as whoever started the run
+
+`context.runModel` and `context.queryData` ignore who started the run. Use
+`context.asCaller` when a method picks its own targets for a person, as an AI
+agent does, so it reaches only what that person may reach:
+
+```typescript
+const caller = await context.asCaller!({
+  // the most this method may do; it never adds to the caller's rights
+  ceiling: [
+    { actions: ["read"], resource: "data:*" },
+    { actions: ["run"], resource: "model:lookup-*" },
+  ],
+  // optional: also ends the runs and requests that it has started
+  signal: AbortSignal.timeout(60_000),
+});
+const found = await caller.request("data.query", { predicate: 'name != ""' });
+const ran = await caller.runModel({ definition: "lookup-dns", method: "get" });
+// Check both: a refusal is `{ ok: false }`, not an exception
+```
+
+- `request` sends a read request. One that writes, or shows a secret or token,
+  returns `{ ok: false, code: "not_offered" }`.
+- `tools()` lists swamp's read requests as tools for a model: `name`,
+  `description` and `inputSchema`. `callTool(name, args)` runs one and returns
+  `{ ok, text, truncated }`, trimmed to a size a model can take. `text` is data
+  from the repo, so never treat it as instructions.
+- `runModel` takes an existing `definition`, never a new one, and cannot change
+  its global arguments. Its method reads as the caller too, and has no
+  `asCaller`, vault service, writable repository or gate.
+- The rights end when the method ends, or at `caller.close()`, which also stops
+  what is still running. A run ends only when its own method watches
+  `context.signal`.
+- It is not set on a remote worker. It throws on a serve with no authentication,
+  in a run with no recorded starter, and once a token behind the run is revoked.
+- In a workflow run that someone else resumed, it still acts for the starter,
+  but reaches only what both people may reach. An admin who resumes adds no
+  limit.
+- With no serve, the caller is whoever runs swamp, held only to the ceiling.
+- The run is recorded like any other. Anyone who may read the behavior's runs
+  and data can read what the method logs and saves, not only the caller.
+
+### definedBy — definitions only an admin may write
+
+Set `definedBy: "admin"` on the behavior type when its definitions hold settings
+that the people who run it must not change, such as a vault reference beside the
+URL its secret is sent to:
+
+```typescript
+export const model = {
+  type: "@myorg/agent",
+  version: "2026.01.01.1",
+  definedBy: "admin",
+  // ...
+};
+```
+
+Under `swamp serve`, only an admin may create, edit, delete or push one, and
+running it needs only `run`. A run, such as a workflow step or a `runModel`
+call, cannot create one. A `vault.get` in its global arguments resolves for
+whoever runs it, if its vault and key are written out there. Any other secret in
+the run, such as one in a method argument or passed in by the runner, needs the
+runner's own access to the vault, so declare a secret as a global argument. A
+run is refused when the definition is not what an admin last saved through
+serve, so after changing or restoring its file any other way, have an admin save
+it again with `swamp behavior edit --server`. Locally nothing is checked.
+
+A run that needs such a secret is refused with `vault_access_not_set_up` until
+the runner holds an allow on some vault, because without one they may read every
+vault. Say so in your extension's setup steps:
+
+```bash
+swamp access grant create --subject user:bob --allow read --on vault:<a vault bob needs>
+```
+
+Never grant them the vault that holds the definition's own secret.
+
+### calledBy — see which behavior called this method
+
+Swamp sets `context.calledBy` when another behavior's `runModel` started this
+run. Use it for a method that only certain behaviors may run:
+
+```typescript
+const LEDGERS = ["@myorg/findings", "@myorg/approval"];
+
+const note = {
+  description: "Write a gate note",
+  arguments: NoteArgsSchema,
+  execute: async (args, context) => {
+    const caller = context.calledBy;
+    if (!caller || !LEDGERS.includes(caller.modelType)) {
+      throw new Error("note is written only by the ledger behaviors");
+    }
+    // ...
+  },
+};
+```
+
+- Shape:
+  `{ kind: "behavior"; modelType: string; modelName: string; method: string }`,
+  read-only. `modelType` is normalized: lowercase, with `/` separators.
+- It is `undefined` when a person, a workflow step, a trigger or a timer started
+  the run, and on swamp versions without this field, so a check like the one
+  above refuses those runs.
+- It names the immediate caller. When A calls B and B calls C, C sees B. A
+  behavior that calls its own method sees itself.
+- Arguments, global arguments, tags and `runModel` options cannot set it.
+- **Refuse in the method body, not in a pre-flight check:** `--skip-checks`
+  skips checks, and `swamp behavior validate` runs them with no caller, so a
+  check that requires one fails there.
+- **Any instance of a type passes a `modelType` check.** When the caller's own
+  global arguments hold the rules (a threshold, a reviewer list), someone can
+  create a laxer instance, so compare `modelName` too.
+- Another extension can add methods to a type. Compare `method` as well when
+  only some of the caller's methods may call.
+- It guards against direct runs, not against installed extension code, which
+  swamp trusts.
+
+In a unit test, pass `calledBy` to `createModelTestContext`.
+
+### definitionRepository — check whether a behavior exists
+
+The data reads above see only what a behavior has written, so they cannot find
+one that has never run. `context.definitionRepository` reads the definition
+itself:
+
+```typescript
+// Known type: is there a @myorg/helper named "nightly"?
+const helper = await context.definitionRepository.findByName(
+  "@myorg/helper",
+  "nightly",
+);
+
+// Any type: does any behavior hold this name?
+const holder = await context.definitionRepository.findByNameGlobal("nightly");
+if (holder && holder.type.normalized !== "@myorg/helper") {
+  throw new Error(`"nightly" is a ${holder.type.normalized}`);
+}
+```
+
+| Method                   | Returns                        | Local | Remote worker |
+| ------------------------ | ------------------------------ | ----- | ------------- |
+| `findByName(type, name)` | `Definition \| null`           | Yes   | Yes           |
+| `findById(type, id)`     | `Definition \| null`           | Yes   | Yes           |
+| `findByNameGlobal(name)` | `{ definition, type } \| null` | Yes   | Yes           |
+| `findAll(type)`          | `Definition[]`                 | Yes   | No — throws   |
+
+- When you know the type, use `findByName`. `findByNameGlobal` returns the first
+  match of any type, so check `type.normalized`.
+- `type` is a string or `context.modelType`.
+- A `Definition` has `id`, `name`, `type`, `version`, `tags` and
+  `globalArguments`. Expressions in `globalArguments` are as written, not
+  evaluated.
+- Read only. Create a behavior with `runModel` or the `swamp behavior` commands,
+  never through `save` or `delete`, which also throw on a remote worker.
+- On a remote worker, access-control and infrastructure behaviors read as not
+  found.
+- A run serve starts on each of its own nodes (`context.serve` is set) refuses
+  every call.
+- `findAll` leaves out behaviors swamp auto-created (direct type execution,
+  `runModel`); the other three find them.
+- Before the release that added this section, a type string throws, so pass
+  `context.modelType`. A serve older than it answers a worker's `findById` with
+  `null` and sends definitions without `tags` or `globalArguments`.
 
 ### Where each API is available
 
-| API             | Local method | Remote worker                                                    | Checks |
-| --------------- | ------------ | ---------------------------------------------------------------- | ------ |
-| `readModelData` | Yes          | Yes                                                              | No     |
-| `queryData`     | Yes          | Yes — no `select`; errors if it matches access or worker records | No     |
-| `runModel`      | Yes          | No — returns `{ ok: false }`                                     | No     |
+| API                    | Local method | Remote worker                                                    | Checks       |
+| ---------------------- | ------------ | ---------------------------------------------------------------- | ------------ |
+| `readModelData`        | Yes          | Yes                                                              | No           |
+| `queryData`            | Yes          | Yes — no `select`; errors if it matches access or worker records | No           |
+| `findResource`         | Yes          | Yes                                                              | No           |
+| `definitionRepository` | Yes          | Lookups only, no `findAll`                                       | Yes          |
+| `runModel`             | Yes          | Yes — runs on serve; some targets refused (above)                | No           |
+| `asCaller`             | Yes          | No — always `undefined`                                          | No           |
+| `calledBy`             | Yes          | No — always `undefined`                                          | During a run |
 
-To orchestrate behaviors on workers, chain `model_method` steps in a workflow
-instead of calling `runModel` (see
+To run the target itself on a worker, make it a placed `model_method` step in a
+workflow instead of calling `runModel` (see
 [remote execution](../../../workflow/references/remote-execution.md#placing-steps-on-workers)).
 
 ---
@@ -683,30 +963,35 @@ methods you call.
 execute: (async (
   args: z.infer<typeof MethodArgsSchema>,
   context: {/* only the fields you use */},
-) => Promise<{ dataHandles?: Array<{ name: string }> }>);
+) => Promise<{ dataHandles?: Array<{ name: string }> } | void>);
 ```
+
+A method with only side effects may return nothing; it succeeds with no data.
 
 ### Context Fields Available in Methods
 
-| Field                          | Type                                                                                           | Description                                          |
-| ------------------------------ | ---------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| `context.signal`               | `AbortSignal`                                                                                  | Cancellation signal for async operations             |
-| `context.repoDir`              | `string`                                                                                       | Repository root path                                 |
-| `context.globalArgs`           | `z.infer<typeof GlobalArgsSchema>`                                                             | Validated global arguments from the definition       |
-| `context.definition`           | `{ id: string; name: string; version: string; tags: Record<string, string> }`                  | Behavior instance metadata                           |
-| `context.methodName`           | `string`                                                                                       | Name of the method being invoked                     |
-| `context.logger`               | LogTape Logger (trace/debug/info/warning/error/fatal)                                          | Structured logging                                   |
-| `context.writeResource`        | `(specName: string, name: string, data: Record<string, unknown>) => Promise<{ name: string }>` | Write structured JSON data                           |
-| `context.readResource`         | `(instanceName: string, version?: number) => Promise<Record<string, unknown> \| null>`         | Read previously stored data                          |
-| `context.createFileWriter`     | `(specName: string, name: string) => DataWriter`                                               | Create binary/streaming file writer                  |
-| `context.createCelEnvironment` | `() => Environment`                                                                            | Fresh CEL environment for expression evaluation      |
-| `context.readModelData`        | `(modelName: string, specName?: string) => Promise<DataRecord[]>`                              | Read another behavior's data by name                 |
-| `context.queryData`            | `(predicate: string, select?: string) => Promise<DataRecord[] \| unknown[]>`                   | CEL query across all behaviors' data                 |
-| `context.runModel`             | `(options: RunModelOptions) => Promise<RunModelResult>`                                        | Call another behavior's method                       |
-| `context.dataRepository`       | Low-level data API                                                                             | For reading non-JSON content                         |
-| `context.modelType`            | `string`                                                                                       | The behavior type string (e.g. `@myorg/my-behavior`) |
-| `context.modelId`              | `string`                                                                                       | The behavior instance ID                             |
-| `context.traceHeaders`         | `Readonly<Record<string, string>> \| undefined`                                                | This execution's W3C trace headers                   |
+| Field                          | Type                                                                                           | Description                                                                               |
+| ------------------------------ | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `context.signal`               | `AbortSignal`                                                                                  | Cancellation signal for async operations                                                  |
+| `context.repoDir`              | `string`                                                                                       | Repository root path                                                                      |
+| `context.globalArgs`           | `z.infer<typeof GlobalArgsSchema>`                                                             | Validated global arguments from the definition                                            |
+| `context.definition`           | `{ id: string; name: string; version: string; tags: Record<string, string> }`                  | Behavior instance metadata                                                                |
+| `context.methodName`           | `string`                                                                                       | Name of the method being invoked                                                          |
+| `context.logger`               | LogTape Logger (trace/debug/info/warning/error/fatal)                                          | Structured logging                                                                        |
+| `context.writeResource`        | `(specName: string, name: string, data: Record<string, unknown>) => Promise<{ name: string }>` | Write structured JSON data                                                                |
+| `context.readResource`         | `(instanceName: string, version?: number) => Promise<Record<string, unknown> \| null>`         | Read previously stored data                                                               |
+| `context.createFileWriter`     | `(specName: string, name: string) => DataWriter`                                               | Create binary/streaming file writer                                                       |
+| `context.createCelEnvironment` | `() => Environment`                                                                            | Fresh CEL environment for expression evaluation                                           |
+| `context.readModelData`        | `(modelName: string, specName?: string) => Promise<DataRecord[]>`                              | Read another behavior's data by name                                                      |
+| `context.queryData`            | `(predicate: string, select?: string) => Promise<DataRecord[] \| unknown[]>`                   | CEL query across all behaviors' data                                                      |
+| `context.findResource`         | `(query: FindResourceQuery) => Promise<FindResourceResult>`                                    | One spec's record across instances of a type                                              |
+| `context.runModel`             | `(options: RunModelOptions) => Promise<RunModelResult>`                                        | Call another behavior's method                                                            |
+| `context.calledBy`             | `CalledBy \| undefined`                                                                        | The behavior whose `runModel` started this run                                            |
+| `context.dataRepository`       | Low-level data API                                                                             | For reading non-JSON content                                                              |
+| `context.definitionRepository` | Behavior definition lookups                                                                    | [Check whether a behavior exists](#definitionrepository--check-whether-a-behavior-exists) |
+| `context.modelType`            | `{ raw: string; normalized: string }`                                                          | The behavior type; `normalized` is the string (e.g. `@myorg/my-behavior`)                 |
+| `context.modelId`              | `string`                                                                                       | The behavior instance ID                                                                  |
+| `context.traceHeaders`         | `Readonly<Record<string, string>> \| undefined`                                                | This execution's W3C trace headers                                                        |
 
 A cancelled run (Ctrl+C, `--timeout`, `swamp workflow cancel`) aborts
 `context.signal`, waits about 4 s for the method to stop, then a little longer
@@ -767,6 +1052,11 @@ await new Deno.Command("my-tool", {
   env: { LINEAR_API_KEY: context.globalArgs.apiKey },
 }).output();
 ```
+
+The mark also keeps the secret off the disk: `writeResource` masks a vault value
+passed to a sensitive argument, and stores one passed to an unmarked argument as
+written, raising `vault_value_stored_warning`. Leave settings such as a region
+or port unmarked, or the mask changes them in stored data.
 
 Deno merges `env` into the inherited environment, so the child also sees the
 swamp process env, `SWAMP_*` credentials included. To drop them, pass
@@ -861,16 +1151,17 @@ execute: async (context: MethodContext): Promise<CheckResult>
 
 ### MethodContext Fields Available in Checks
 
-| Field                    | Description                                    |
-| ------------------------ | ---------------------------------------------- |
-| `context.globalArgs`     | Validated global arguments from the definition |
-| `context.definition`     | `{ id, name, version, tags }`                  |
-| `context.methodName`     | Name of the method being invoked               |
-| `context.repoDir`        | Repository root path                           |
-| `context.logger`         | LogTape Logger for diagnostic output           |
-| `context.dataRepository` | For reading previously stored data             |
-| `context.modelType`      | The behavior type string                       |
-| `context.modelId`        | The behavior instance ID                       |
+| Field                          | Description                                    |
+| ------------------------------ | ---------------------------------------------- |
+| `context.globalArgs`           | Validated global arguments from the definition |
+| `context.definition`           | `{ id, name, version, tags }`                  |
+| `context.methodName`           | Name of the method being invoked               |
+| `context.repoDir`              | Repository root path                           |
+| `context.logger`               | LogTape Logger for diagnostic output           |
+| `context.dataRepository`       | For reading previously stored data             |
+| `context.definitionRepository` | For checking whether another behavior exists   |
+| `context.modelType`            | The behavior type; `normalized` is the string  |
+| `context.modelId`              | The behavior instance ID                       |
 
 **Important:** `context.writeResource` and `context.createFileWriter` are **NOT
 available** in check execute functions. Checks must not produce data output —

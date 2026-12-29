@@ -17,13 +17,17 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { DatastoreEngine } from "../../domain/datastore/datastore_format.ts";
+import type { OrphanedLog } from "../../domain/data/orphaned_logs.ts";
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { join, SEPARATOR } from "@std/path";
 import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
 import {
+  type BehaviorNamesFinding,
   cacheWipeRefusal,
   type CatalogCompletenessSummary,
+  checksNotRun,
   doctorDatastores,
   type DoctorDatastoresDeps,
   type DoctorDatastoresEvent,
@@ -54,6 +58,7 @@ import {
 } from "../../domain/datastore/datastore_sync_service.ts";
 import type { UnreadableDataVersion } from "../../domain/data/unreadable_data_version.ts";
 import type { MixedKindDataName } from "../../domain/data/mixed_kind_data_name.ts";
+import type { RenameDamage } from "../../domain/data/rename_damage.ts";
 import {
   repairDatastoreFormatMarker,
   type RepairDatastoreFormatMarkerDeps,
@@ -72,6 +77,7 @@ function makeDeps(
   vaults: Array<{ name: string; type: string }>,
 ): DoctorDatastoresDeps {
   return {
+    engine: config.format === 3 ? "v3" : "v2",
     getDatastoreConfig: () => Promise.resolve(config),
     checkHealth: () => Promise.resolve(healthResult),
     getVaultConfigs: () => Promise.resolve(vaults),
@@ -221,6 +227,7 @@ Deno.test("doctorDatastores: flags un-migrated data when namespace is set", asyn
     namespace: "infra",
   };
   const deps: DoctorDatastoresDeps = {
+    engine: "v2",
     getDatastoreConfig: () => Promise.resolve(configWithNs),
     checkHealth: () =>
       Promise.resolve({ healthy: true, message: "OK", latencyMs: 1 }),
@@ -251,6 +258,7 @@ Deno.test("doctorDatastores: passes when all data is under namespace", async () 
     namespace: "infra",
   };
   const deps: DoctorDatastoresDeps = {
+    engine: "v2",
     getDatastoreConfig: () => Promise.resolve(configWithNs),
     checkHealth: () =>
       Promise.resolve({ healthy: true, message: "OK", latencyMs: 1 }),
@@ -301,6 +309,7 @@ const customConfigWithNs: DatastoreConfig = {
 
 Deno.test("doctorDatastores: detects namespace contamination", async () => {
   const deps: DoctorDatastoresDeps = {
+    engine: "v2",
     getDatastoreConfig: () => Promise.resolve(customConfigWithNs),
     checkHealth: () =>
       Promise.resolve({ healthy: true, message: "OK", latencyMs: 1 }),
@@ -341,6 +350,7 @@ Deno.test("doctorDatastores: detects namespace contamination", async () => {
 
 Deno.test("doctorDatastores: passes when no contamination found", async () => {
   const deps: DoctorDatastoresDeps = {
+    engine: "v2",
     getDatastoreConfig: () => Promise.resolve(customConfigWithNs),
     checkHealth: () =>
       Promise.resolve({ healthy: true, message: "OK", latencyMs: 1 }),
@@ -374,6 +384,7 @@ Deno.test("doctorDatastores: skips contamination check for filesystem datastores
     namespace: "my-ns",
   };
   const deps: DoctorDatastoresDeps = {
+    engine: "v2",
     getDatastoreConfig: () => Promise.resolve(fsConfigWithNs),
     checkHealth: () =>
       Promise.resolve({ healthy: true, message: "OK", latencyMs: 1 }),
@@ -399,6 +410,7 @@ Deno.test("doctorDatastores: skips contamination check for filesystem datastores
 
 Deno.test("doctorDatastores: skips contamination check when no namespace", async () => {
   const deps: DoctorDatastoresDeps = {
+    engine: "v2",
     getDatastoreConfig: () => Promise.resolve(customConfig),
     checkHealth: () =>
       Promise.resolve({ healthy: true, message: "OK", latencyMs: 1 }),
@@ -1268,6 +1280,7 @@ Deno.test("repairCatalogDuplicateLatest: repairs with confirm", async () => {
 Deno.test("doctorDatastores: reports a namespace named after a layout directory and skips the un-migrated data check", async () => {
   let unmigratedChecked = false;
   const deps: DoctorDatastoresDeps = {
+    engine: "v2",
     getDatastoreConfig: () =>
       Promise.resolve({ ...filesystemConfig, namespace: "data" }),
     checkHealth: () =>
@@ -1305,6 +1318,7 @@ Deno.test("doctorDatastores: reports a namespace named after a layout directory 
 
 Deno.test("doctorDatastores: reports a namespace equal to a configured datastore directory", async () => {
   const deps: DoctorDatastoresDeps = {
+    engine: "v2",
     getDatastoreConfig: () =>
       Promise.resolve({
         ...filesystemConfig,
@@ -1333,6 +1347,7 @@ Deno.test("doctorDatastores: reports a namespace equal to a configured datastore
 
 Deno.test("doctorDatastores: no reserved_namespace finding for an ordinary namespace", async () => {
   const deps: DoctorDatastoresDeps = {
+    engine: "v2",
     getDatastoreConfig: () =>
       Promise.resolve({ ...filesystemConfig, namespace: "infra" }),
     checkHealth: () =>
@@ -2031,6 +2046,69 @@ Deno.test("doctorDatastores: no kept replication lineage passes, and one that ca
   assertStringIncludes(finding!.message, "bucket offline");
 });
 
+Deno.test("doctorDatastores: names two behaviors hold, a behavior under two names and files kept out are listed with how to fix each, and none passes (swamp-club#6580)", async () => {
+  const check = async (finding: BehaviorNamesFinding) => {
+    const events = await collect<DoctorDatastoresEvent>(
+      doctorDatastores(createLibSwampContext(), {
+        ...makeDeps(customConfig, {
+          healthy: true,
+          message: "ok",
+          latencyMs: 1,
+        }, []),
+        checkBehaviorNames: () => Promise.resolve(finding),
+      }),
+    );
+    const completed = events.find((e) => e.kind === "completed");
+    assert(completed?.kind === "completed");
+    return {
+      data: completed.data.behaviorNamesFinding,
+      health: completed.data.healthFindings.find((f) =>
+        f.check === "behavior_names"
+      )!,
+    };
+  };
+  const none = await check({ shared: [], twoNames: [], heldFiles: [] });
+  assertEquals([none.data, none.health.passed], [undefined, true]);
+  const finding = {
+    shared: [{
+      name: "both",
+      holders: [
+        { id: "id-1", type: "a/b", tier: "auto" },
+        { id: "id-2", type: "a/b", tier: "authored" },
+      ],
+    }],
+    twoNames: [{ id: "id-3", type: "a/b", names: ["new", "old"] }],
+    heldFiles: [{ path: "models/x.yaml", name: "x", holderId: "id-4" }],
+    unknown: [
+      {
+        partition: "definition--id-5",
+        id: "id-5",
+        key: "auto-definitions/a/b/id-5.yaml",
+      },
+      { partition: "definition--id-6", id: "id-6" },
+    ],
+  };
+  const { data, health } = await check(finding);
+  assertEquals([data, health.passed], [finding, false]);
+  for (
+    const part of [
+      "Name both is held by 2 behaviors: id-1 (a/b, auto), id-2 (a/b, authored)",
+      "Behavior id-3 holds 2 names: new, old",
+      "models/x.yaml is not in the datastore",
+      "id-4",
+      "Behavior id-5 needs repair",
+      "definition--id-6 needs repair: one of its commits is damaged",
+    ]
+  ) assertStringIncludes(health.message, part);
+  const lost = await check({
+    shared: [],
+    twoNames: [],
+    heldFiles: [],
+    unknown: finding.unknown,
+  });
+  assertEquals(lost.health.passed, false);
+});
+
 async function replicaFinding(
   check: DoctorDatastoresDeps["checkV3ReplicaRestorable"],
 ) {
@@ -2132,6 +2210,7 @@ function unreadable(
     reason: "metadata_empty",
     latest: true,
     readableVersion: 2,
+    rawSurvives: false,
     ...overrides,
   };
 }
@@ -2347,6 +2426,143 @@ Deno.test("repairUnreadableVersions: a delete that throws yields an error, and t
   assertEquals(error.error.code, "unreadable_versions_repair_failed");
   assertStringIncludes(error.error.message, "disk full");
   assertEquals(calls, ["lock", "release"]);
+});
+
+function salvagingDeps(
+  first: UnreadableDataVersion[],
+  underLock: UnreadableDataVersion[] = first,
+  failSalvageOf?: string,
+) {
+  const fake = fakeUnreadableRepairDeps(first, underLock);
+  const deps: RepairUnreadableVersionsDeps = {
+    ...fake.deps,
+    underModelLocks: (models, fn) =>
+      fake.deps.underModelLocks(models, (ops) =>
+        fn({
+          ...ops,
+          salvage: (record, versions) => {
+            if (record.dataName === failSalvageOf) {
+              return Promise.reject(new Error("disk full"));
+            }
+            fake.calls.push(`salvage ${record.dataName}@${versions.join(",")}`);
+            return Promise.resolve(
+              versions.map((version) => ({
+                version,
+                destination: `aside/${record.dataName}/${version}`,
+              })),
+            );
+          },
+        })),
+  };
+  return { deps, calls: fake.calls };
+}
+
+Deno.test("repairUnreadableVersions: the preview lists the raws a removal would delete, or with salvage the versions copied aside (swamp-club#6228)", async () => {
+  const { deps } = salvagingDeps([
+    unreadable({ version: 2, rawSurvives: true }),
+    unreadable({ version: 3 }),
+    unreadable({ version: 4, rawSurvives: true }),
+  ]);
+  const previewed = async (salvage: boolean) => {
+    const events = await collect<RepairUnreadableVersionsEvent>(
+      repairUnreadableVersions(createLibSwampContext(), deps, {
+        confirm: false,
+        salvage,
+      }),
+    );
+    const preview = events.at(-1);
+    assert(preview?.kind === "preview");
+    const { removeVersions, salvageVersions, unsalvagedVersions } =
+      preview.records[0];
+    return { removeVersions, salvageVersions, unsalvagedVersions };
+  };
+  assertEquals(await previewed(false), {
+    removeVersions: [4, 3, 2],
+    salvageVersions: undefined,
+    unsalvagedVersions: [4, 2],
+  });
+  assertEquals(await previewed(true), {
+    removeVersions: [4, 3, 2],
+    salvageVersions: [4, 2],
+    unsalvagedVersions: undefined,
+  });
+});
+
+Deno.test("repairUnreadableVersions: salvage copies every raw the locked scan finds before anything of the record is removed (swamp-club#6228)", async () => {
+  const { deps, calls } = salvagingDeps(
+    [unreadable({ version: 2, rawSurvives: true }), unreadable({ version: 3 })],
+    [
+      unreadable({ version: 2, rawSurvives: true }),
+      unreadable({ version: 3, rawSurvives: true }),
+      unreadable({ version: 4, rawSurvives: true }),
+    ],
+  );
+  const events = await collect<RepairUnreadableVersionsEvent>(
+    repairUnreadableVersions(createLibSwampContext(), deps, {
+      confirm: true,
+      salvage: true,
+    }),
+  );
+  assertEquals(calls, [
+    "lock",
+    "salvage state@3,2",
+    "remove state@3",
+    "remove state@2",
+    "reset state",
+    "release",
+  ]);
+  const completed = events.at(-1);
+  assert(completed?.kind === "completed");
+  assertEquals(completed.result.records[0].salvageVersions, [3, 2]);
+  assertEquals(
+    completed.result.salvaged.map((s) => [
+      s.dataName,
+      s.version,
+      s.destination,
+    ]),
+    [["state", 3, "aside/state/3"], ["state", 2, "aside/state/2"]],
+  );
+});
+
+Deno.test("repairUnreadableVersions: a failed salvage removes nothing of its record and reports only what earlier records lost (swamp-club#6228)", async () => {
+  const { deps, calls } = salvagingDeps(
+    [
+      unreadable({ dataName: "a", rawSurvives: true }),
+      unreadable({ dataName: "b", rawSurvives: true }),
+    ],
+    undefined,
+    "b",
+  );
+  const events = await collect<RepairUnreadableVersionsEvent>(
+    repairUnreadableVersions(createLibSwampContext(), deps, {
+      confirm: true,
+      salvage: true,
+    }),
+  );
+  assertEquals(calls, [
+    "lock",
+    "salvage a@3",
+    "remove a@3",
+    "reset a",
+    "release",
+  ]);
+  const error = events.at(-1);
+  assert(error?.kind === "error");
+  assertStringIncludes(error.error.message, "disk full");
+  assertStringIncludes(error.error.message, "1 unreadable version(s)");
+  assertStringIncludes(error.error.message, ".swamp/salvaged-v2-data");
+});
+
+Deno.test("repairUnreadableVersions: without salvage nothing is copied, even when the port is there (swamp-club#6228)", async () => {
+  const { deps, calls } = salvagingDeps([unreadable({ rawSurvives: true })]);
+  const events = await collect<RepairUnreadableVersionsEvent>(
+    repairUnreadableVersions(createLibSwampContext(), deps, { confirm: true }),
+  );
+  assertEquals(calls, ["lock", "remove state@3", "reset state", "release"]);
+  const completed = events.at(-1);
+  assert(completed?.kind === "completed");
+  assertEquals(completed.result.salvaged, []);
+  assertEquals(completed.result.records[0].unsalvagedVersions, [3]);
 });
 
 function unpushedSummary(
@@ -3038,4 +3254,250 @@ Deno.test("doctorDatastores: a mixed_kind_names scan that throws fails the check
   );
   assertEquals(finding.passed, false);
   assertStringIncludes(finding.message, "catalog locked");
+});
+
+Deno.test("doctorDatastores: a catalog_completeness scan that throws fails the check alone (swamp-club#6535)", async () => {
+  const events = await collect<DoctorDatastoresEvent>(
+    doctorDatastores(createLibSwampContext(), {
+      ...makeDeps(
+        filesystemConfig,
+        { healthy: true, message: "ok", latencyMs: 1 },
+        [],
+      ),
+      checkCatalogCompleteness: () =>
+        Promise.reject(new Error("catalog closed")),
+    }),
+  );
+  const completed = events.find((e) => e.kind === "completed");
+  assert(completed?.kind === "completed");
+  const [health, catalog] = completed.data.healthFindings;
+  assertEquals([health.check, health.passed], ["health", true]);
+  assertEquals(
+    [catalog.check, catalog.passed],
+    ["catalog_completeness", false],
+  );
+  assertStringIncludes(catalog.message, "catalog closed");
+});
+
+Deno.test("checksNotRun: names the missing checks that say something about the datastore, and no other (swamp-club#6535)", () => {
+  const given = makeDeps(
+    filesystemConfig,
+    { healthy: true, message: "ok", latencyMs: 1 },
+    [],
+  );
+  const always = ["mixed_kind_names", "catalog_completeness"];
+  const v3 = [
+    "v3_directories",
+    "v3_content",
+    "v3_kept_lineages",
+    "behavior_names",
+    "v3_replica_restorable",
+  ];
+  const bucket: DatastoreConfig = {
+    type: "@test/bucket",
+    config: {},
+    datastorePath: "bucket",
+  };
+  const cases: [
+    string,
+    DatastoreConfig,
+    boolean,
+    string[],
+    DatastoreEngine?,
+  ][] = [
+    ["format 2 filesystem", filesystemConfig, false, [
+      ...always,
+      "unreadable_versions",
+      "rename_markers",
+      "orphaned_logs",
+    ]],
+    ["format 3 filesystem", { ...filesystemConfig, format: 3 }, false, [
+      ...always,
+      "rename_markers",
+      ...v3,
+    ]],
+    [
+      "format 3 filesystem whose config leaves the format out",
+      filesystemConfig,
+      false,
+      [
+        ...always,
+        "rename_markers",
+        ...v3,
+      ],
+      "v3",
+    ],
+    ["format 2 bucket", bucket, false, [...always, "unpushed_files"]],
+    ["format 3 bucket", { ...bucket, format: 3 }, false, [
+      ...always,
+      "rename_markers",
+      ...v3,
+    ]],
+    ["namespaced format 2 bucket", { ...bucket, namespace: "team" }, false, [
+      ...always,
+      "namespace_migration",
+      "namespace_contamination",
+      "unpushed_files",
+    ]],
+    ["retention asked for", bucket, true, [
+      ...always,
+      "unpushed_files",
+      "retention",
+    ]],
+  ];
+  for (const [name, config, retention, expected, marked] of cases) {
+    const engine = marked ?? (config.format === 3 ? "v3" : "v2");
+    assertEquals(
+      checksNotRun({ ...given, engine }, config, { retention }).sort(),
+      expected.sort(),
+      name,
+    );
+  }
+  assertEquals(
+    checksNotRun(
+      {
+        ...given,
+        checkMixedKindNames: () => Promise.resolve([]),
+        checkCatalogCompleteness: () => Promise.resolve(null),
+      },
+      bucket,
+      {},
+    ),
+    ["unpushed_files"],
+  );
+});
+
+const RENAMED_TWICE: RenameDamage = {
+  modelType: "@test/spec",
+  modelId: "m-1",
+  modelName: "spec",
+  version: 4,
+  oldName: "old",
+  currentName: "now",
+  copyName: "copy",
+  stray: true,
+  hidden: true,
+};
+
+async function renameMarkersCheck(
+  scan: () => Promise<RenameDamage[]>,
+  format?: 3,
+) {
+  const events = await collect<DoctorDatastoresEvent>(
+    doctorDatastores(createLibSwampContext(), {
+      ...makeDeps(
+        { ...filesystemConfig, ...(format ? { format } : {}) },
+        { healthy: true, message: "ok", latencyMs: 1 },
+        [],
+      ),
+      checkRenameMarkers: scan,
+      checkCatalogCompleteness: () =>
+        Promise.resolve({
+          diskRecords: 2,
+          catalogRecords: 1,
+          shortfalls: [{
+            typeNormalized: "@test/spec",
+            diskRecords: 2,
+            catalogRecords: 1,
+          }],
+          surplus: [],
+        }),
+    }),
+  );
+  const completed = events.find((e) => e.kind === "completed");
+  assert(completed?.kind === "completed");
+  const finding = (check: string) =>
+    completed.data.healthFindings.find((f) => f.check === check)!;
+  return {
+    data: completed.data,
+    finding: finding("rename_markers"),
+    catalog: finding("catalog_completeness").message,
+  };
+}
+
+Deno.test("doctorDatastores: the rename_markers check passes when no name was renamed twice (swamp-club#6514)", async () => {
+  const { data, finding } = await renameMarkersCheck(() => Promise.resolve([]));
+  assertEquals(finding.passed, true);
+  assertEquals(data.renameDamageFinding, undefined);
+});
+
+Deno.test("doctorDatastores: the rename_markers check fails with the commands that repair each name (swamp-club#6514)", async () => {
+  const { data, finding } = await renameMarkersCheck(() =>
+    Promise.resolve([RENAMED_TWICE])
+  );
+  const commands = [
+    "swamp data delete m-1 old --version 4",
+    "swamp data delete m-1 now --version 4",
+  ];
+  assertEquals(finding.passed, false);
+  assertStringIncludes(finding.message, "spec/old");
+  assertStringIncludes(finding.message, "Queries leave out 1 item(s)");
+  assertStringIncludes(finding.message, commands.join(" && "));
+  assertEquals(data.renameDamageFinding, {
+    damaged: 1,
+    findings: [{ ...RENAMED_TWICE, commands }],
+  });
+});
+
+Deno.test("doctorDatastores: a rename_markers scan that throws fails the check alone (swamp-club#6514)", async () => {
+  const { data, finding } = await renameMarkersCheck(() =>
+    Promise.reject(new Error("state locked"))
+  );
+  assertEquals(finding.passed, false);
+  assertStringIncludes(finding.message, "state locked");
+  assertEquals(data.renameDamageFinding, undefined);
+});
+
+Deno.test("doctorDatastores: a short catalog advises --repair on format 2 only, and on format 3 points at the renames that explain it (swamp-club#6514)", async () => {
+  const none = () => Promise.resolve([]);
+  const advice = "Run 'swamp doctor datastores --repair'";
+  assertStringIncludes((await renameMarkersCheck(none)).catalog, advice);
+  const unexplained = (await renameMarkersCheck(none, 3)).catalog;
+  assertEquals(unexplained.includes(advice), false);
+  assertStringIncludes(unexplained, "is not available for it");
+  const explained = (await renameMarkersCheck(
+    () => Promise.resolve([RENAMED_TWICE]),
+    3,
+  )).catalog;
+  assertEquals(explained.includes("--repair"), false);
+  assertStringIncludes(explained, "renamed a second time");
+});
+
+async function orphanedLogsCheck(scan: () => Promise<OrphanedLog[]>) {
+  const events = await collect<DoctorDatastoresEvent>(
+    doctorDatastores(createLibSwampContext(), {
+      ...makeDeps(
+        filesystemConfig,
+        { healthy: true, message: "ok", latencyMs: 1 },
+        [],
+      ),
+      checkOrphanedLogs: scan,
+    }),
+  );
+  const completed = events.find((e) => e.kind === "completed");
+  assert(completed?.kind === "completed");
+  return completed.data.healthFindings.find((f) =>
+    f.check === "orphaned_logs"
+  )!;
+}
+
+Deno.test("doctorDatastores: the orphaned_logs check names a log whose output is no longer stored", async () => {
+  const passing = await orphanedLogsCheck(() => Promise.resolve([]));
+  assertEquals(passing.passed, true);
+
+  const finding = await orphanedLogsCheck(() =>
+    Promise.resolve([{
+      modelType: "command/shell",
+      modelId: "m-1",
+      modelName: "my-shell",
+      dataName: "log",
+      version: 3,
+      reason: "missing",
+      message:
+        "the log's stdout is stored in result v3, which is no longer stored",
+    }])
+  );
+  assertEquals(finding.passed, false);
+  assertStringIncludes(finding.message, "my-shell/log v3");
+  assertStringIncludes(finding.message, "swamp data delete");
 });

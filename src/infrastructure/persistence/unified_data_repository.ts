@@ -17,11 +17,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { alreadyRenamedError } from "../../domain/data/already_renamed_error.ts";
+import { createHash } from "node:crypto";
+import { yieldToEventLoop } from "../stream/async_queue.ts";
 import { existsSync } from "@std/fs";
 import { join, relative, resolve, SEPARATOR } from "@std/path";
 import { dirname as posixDirname } from "@std/path/posix";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import {
+  requiresUnitOfWork,
   signalChange,
   stageTyped,
   typedStagingActive,
@@ -31,14 +35,8 @@ import {
 } from "./unit_of_work_scope.ts";
 import type { StagedChange } from "../../domain/datastore/unit_of_work.ts";
 import type {
-  ContentSource,
   TypedChange,
 } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
-import {
-  type FileAccess,
-  fileAccessOf,
-} from "../../domain/datastore_v3/file_access.ts";
-import { MAX_INLINE_BYTES } from "../../domain/datastore_v3/op.ts";
 import {
   type DataRemoval,
   type DataVersionFile,
@@ -57,11 +55,18 @@ import {
 import { makeDirectories } from "./make_directories.ts";
 import { SWAMP_SUBDIRS, swampPath } from "./paths.ts";
 import {
+  type DirectAppend,
+  liveVersionsOf,
+  storedVersionOf,
+} from "./repo_unit_of_work.ts";
+import {
   assertContainedPath,
   assertSafePath,
   resolveRealPath,
 } from "./safe_path.ts";
-import { verifiedContentStream } from "./verified_content_stream.ts";
+import { dataVersionSource } from "./data_version_source.ts";
+import { FileSystemResolvedCopyStore } from "./resolved_copy_store.ts";
+import { materialiseReadablePath } from "../../domain/data/readable_path.ts";
 import { isProcessGone, processHostIdentity } from "../runtime/process.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import {
@@ -80,17 +85,22 @@ import {
 } from "../../domain/models/model_type.ts";
 import { isUuid } from "../../domain/models/model_lookup.ts";
 import { maxOf } from "../../domain/array_extrema.ts";
-import type {
-  HydrateFileHook,
-  MarkDirtyHook,
-  UnreadableContentLookup,
+import {
+  type HydrateFileHook,
+  isOwedFileHook,
+  type MarkDirtyHook,
+  type UnreadableContentLookup,
 } from "../../domain/datastore/datastore_sync_service.ts";
 import type { CatalogStore } from "./catalog_store.ts";
 import { type Namespace, SOLO_NAMESPACE } from "../../domain/data/namespace.ts";
 import {
   type AgedDataVersionPage,
+  type BehaviorRef,
   type ContentAvailability,
+  type DeclaredGarbageBatchOptions,
+  type DeclaredGarbageBatchResult,
   type DeferredWriteReceipt,
+  type FinalizeVersionOptions,
   type FindAllForTypeOptions,
   type FindAllGlobalOptions,
   type FindVersionsCreatedBeforeOptions,
@@ -98,21 +108,41 @@ import {
   type GarbageCollectionResult,
   OwnershipValidationError,
   type RenameForward,
+  type ResolvedCopyStore,
   type UnifiedDataRepository,
 } from "../../domain/data/repositories.ts";
 import type { ResourceLoadGuard } from "../../domain/data/resource_load_guard.ts";
+import { STORED_LOG_MARKER } from "../../domain/data/log_content_ref.ts";
+import {
+  readableContent,
+  readableContentSync,
+  readablePrefix,
+  readableStream,
+} from "../../domain/data/resolved_content.ts";
 import { ResourceSizePolicy } from "../../domain/data/resource_size_policy.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import {
   RepoMarkerRepository,
   resourceSizePolicyFromMarker,
 } from "./repo_marker_repository.ts";
-import { garbageCollectionToColumn } from "../../domain/data/data_metadata.ts";
-import { assertKindContinues } from "../../domain/data/data_kind.ts";
+import {
+  garbageCollectionFromColumn,
+  type GarbageCollectionPolicy,
+  garbageCollectionToColumn,
+} from "../../domain/data/data_metadata.ts";
+import {
+  assertKindContinues,
+  type ReplacedSpec,
+  specChangeOf,
+} from "../../domain/data/data_kind.ts";
+import { ContentRefPins } from "../../domain/data/content_ref_pins.ts";
 import { computeLatestFlags } from "../../domain/data/data_query_service.ts";
 import {
-  isRestatement,
+  specLatestVersions,
+  type VersionFacts,
+  versionFactsOf,
   versionsBeyondKeep,
+  type WrittenVersion,
 } from "../../domain/data/keep_last_versions.ts";
 import { currentDiagnosticTally } from "../../domain/diagnostics/diagnostic_phase.ts";
 import {
@@ -170,17 +200,18 @@ function looksLikeModelId(name: string): boolean {
 }
 
 /**
- * a numeric directory is either a version or a numeric data name, so confirm it
- * holds metadata.yaml; otherwise the walk mistakes the type dir for a model-id
- * dir and drops data, which backfill then deletes
+ * a numeric directory may be a data name, so only one holding metadata.yaml or
+ * raw is a version
  */
-async function hasVersionMetadata(versionDir: string): Promise<boolean> {
-  try {
-    const stat = await Deno.stat(join(versionDir, "metadata.yaml"));
-    return stat.isFile;
-  } catch {
-    return false;
+async function hasVersionFile(versionDir: string): Promise<boolean> {
+  for (const name of DATA_VERSION_FILES) {
+    try {
+      if ((await Deno.stat(join(versionDir, name))).isFile) return true;
+    } catch {
+      // absent or unreadable: try the other file
+    }
   }
+  return false;
 }
 
 /**
@@ -241,11 +272,37 @@ function hasVersionMetadataSync(versionDir: string): boolean {
   }
 }
 
+function hasVersionFileSync(versionDir: string): boolean {
+  for (const name of DATA_VERSION_FILES) {
+    try {
+      if (Deno.statSync(join(versionDir, name)).isFile) return true;
+    } catch {
+      // absent or unreadable: try the other file
+    }
+  }
+  return false;
+}
+
 /**
  * holds a data name's version floor beside its directory; .. never occurs in a
  * data name, so it cannot collide
  */
 export const VERSION_FLOOR_SUFFIX = "..version-floor";
+
+const CHECKSUM_SLICE_BYTES = 16 * 1024 * 1024;
+
+/**
+ * hashed in place, a slice at a time with an event-loop turn between: a copy
+ * of a large record doubles its memory, and one long hash starves a lease's renewal
+ */
+export async function checksumOf(content: Uint8Array): Promise<string> {
+  const hash = createHash("sha256");
+  for (let at = 0; at < content.byteLength; at += CHECKSUM_SLICE_BYTES) {
+    if (at > 0) await yieldToEventLoop();
+    hash.update(content.subarray(at, at + CHECKSUM_SLICE_BYTES));
+  }
+  return hash.digest("hex");
+}
 
 export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
   private readonly baseDir: string;
@@ -278,6 +335,8 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     private readonly durableWriteHooks: AtomicWriteSync = {},
     public readonly loadGuard?: ResourceLoadGuard,
     resourceSizePolicy?: ResourceSizePolicy,
+    /** set only on a v3 context: saveNow commits through it */
+    private readonly directAppend?: DirectAppend,
   ) {
     this.baseDir = baseDir ?? swampPath(repoDir, SWAMP_SUBDIRS.data);
     if (resourceSizePolicy) {
@@ -435,7 +494,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       this.getMetadataPath(type, modelId, dataName, version),
     );
     const metadata = parseYaml(new TextDecoder().decode(metadataBytes));
-    const raw = await this.rawSource(
+    const raw = await dataVersionSource(
       this.getContentPath(type, modelId, dataName, version),
       metadata,
     );
@@ -448,39 +507,6 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       raw: raw.content,
       ...(raw.access === undefined ? {} : { rawAccess: raw.access }),
     });
-  }
-
-  /**
-   * the stream is checked against the file's size and checksum, so a file
-   * changed before the commit is never committed under metadata that does not
-   * describe it
-   */
-  private async rawSource(
-    contentPath: string,
-    metadata: unknown,
-  ): Promise<{ content: ContentSource; access?: FileAccess }> {
-    const { size, mode } = await Deno.stat(contentPath);
-    const access = fileAccessOf(mode);
-    const withAccess = (content: ContentSource) =>
-      access === undefined ? { content } : { content, access };
-    if (size <= MAX_INLINE_BYTES) {
-      return withAccess(await Deno.readFile(contentPath));
-    }
-    const recorded = metadata as { size?: unknown; checksum?: unknown } | null;
-    const sha256 = recorded?.size === size &&
-        typeof recorded.checksum === "string"
-      ? recorded.checksum
-      : undefined;
-    return withAccess(async () =>
-      verifiedContentStream(
-        (await Deno.open(contentPath)).readable,
-        contentPath,
-        {
-          size,
-          ...(sha256 !== undefined ? { sha256 } : {}),
-        },
-      )
-    );
   }
 
   private async readLatestMarkerBytes(
@@ -564,6 +590,50 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     );
   }
 
+  async saveNow(
+    type: ModelType,
+    modelId: string,
+    data: Data,
+    content: Uint8Array,
+  ): Promise<{ version: number; checksum?: string }> {
+    if (this.directAppend === undefined) {
+      return await this.save(type, modelId, data, content);
+    }
+    // written unstaged, so the open unit never holds a version committed here
+    const saved = await this.saveVersion(
+      type,
+      modelId,
+      data,
+      content,
+      undefined,
+    );
+    const why: DataWrite = { kind: "data.save" };
+    const changes = new ModelChanges(type, modelId);
+    const typed = [
+      ...await this.writtenVersionChanges(
+        changes,
+        why,
+        type,
+        modelId,
+        data.name,
+        saved.version,
+      ),
+      ...await this.latestAfterWrite(
+        changes,
+        why,
+        type,
+        modelId,
+        data.name,
+        saved.version,
+      ),
+    ];
+    const outcome = await this.directAppend(typed);
+    if (outcome === "unsupported" || outcome === "no-unit") {
+      await this.stageTypedChanges(type, modelId, () => Promise.resolve(typed));
+    }
+    return saved;
+  }
+
   private async stagePromotedVersion(
     type: ModelType,
     modelId: string,
@@ -590,7 +660,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
           version,
         );
       } else if (existsSync(contentPath)) {
-        const raw = await this.rawSource(contentPath, undefined);
+        const raw = await dataVersionSource(contentPath, undefined);
         files = [
           changes.writeContent(
             why,
@@ -709,6 +779,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       results,
       undefined,
       options?.renames,
+      options?.signal,
     );
 
     return results;
@@ -779,11 +850,13 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     results: Array<{ data: Data; modelType: ModelType; modelId: string }>,
     cutoff?: Date,
     renames?: RenameForward[],
+    signal?: AbortSignal,
   ): Promise<void> {
     try {
       const entries = await listSubdirectories(currentDir);
 
       for (const name of entries) {
+        signal?.throwIfAborted();
         const childPath = join(currentDir, name);
         const childSegments = [...pathSegments, name];
 
@@ -816,6 +889,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
             results,
             cutoff,
             renames,
+            signal,
           );
         }
       }
@@ -933,7 +1007,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         try {
           for await (const subEntry of Deno.readDir(childPath)) {
             if (!subEntry.isDirectory || !/^\d+$/.test(subEntry.name)) continue;
-            if (await hasVersionMetadata(join(childPath, subEntry.name))) {
+            if (await hasVersionFile(join(childPath, subEntry.name))) {
               return true;
             }
           }
@@ -1096,12 +1170,26 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
   async findAllForModel(
     type: ModelTypeInput,
     modelId: string,
+    options?: FindAllGlobalOptions,
   ): Promise<Data[]> {
     if (!isUuid(modelId)) {
       logger
         .debug`findAllForModel called with model name ${modelId} instead of a UUID — use context.readModelData(${modelId}) for cross-model access by name`;
     }
-    return await this.collectModelData(coerceModelType(type), modelId);
+    return await this.collectModelData(
+      coerceModelType(type),
+      modelId,
+      options?.renames,
+    );
+  }
+
+  async listDataNames(type: ModelType, modelId: string): Promise<string[]> {
+    try {
+      return await listSubdirectories(this.getModelDataDir(type, modelId));
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return [];
+      throw error;
+    }
   }
 
   async *iterateForModel(
@@ -1214,7 +1302,9 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     modelId: string,
     data: Data,
     content: Uint8Array,
-  ): Promise<{ version: number; checksum?: string }> {
+  ): Promise<
+    { version: number; checksum?: string; replacedSpec?: ReplacedSpec }
+  > {
     return this.saveVersion(type, modelId, data, content, {
       kind: "data.save",
     });
@@ -1226,7 +1316,9 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     data: Data,
     content: Uint8Array,
     stageAs: DataWrite | undefined,
-  ): Promise<{ version: number; checksum?: string }> {
+  ): Promise<
+    { version: number; checksum?: string; replacedSpec?: ReplacedSpec }
+  > {
     if (isReservedDataName(data.name)) {
       throw new Error(
         `Data name '${data.name}' is reserved for internal use. Use a different name.`,
@@ -1237,7 +1329,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       kind: "write",
       path: this.getDataNameDir(type, modelId, data.name),
     }, async () => {
-      await this.assertWritable(type, modelId, data);
+      const replacedSpec = await this.assertWritable(type, modelId, data);
 
       const { version: newVersion, priorVersions } = await this
         .atomicAllocateVersionDir(
@@ -1313,12 +1405,15 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
           data.name,
           priorVersions,
           data.garbageCollection,
+          versionFactsOf(dataToSave.tags, dataToSave.isDeleted),
         );
       }
 
-      return typedStagingActive(this.markDirty)
-        ? { version: newVersion, checksum }
-        : { version: newVersion };
+      return {
+        version: newVersion,
+        ...(typedStagingActive(this.markDirty) ? { checksum } : {}),
+        ...(replacedSpec ? { replacedSpec } : {}),
+      };
     });
   }
 
@@ -1338,7 +1433,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       kind: "write",
       path: this.getDataNameDir(type, modelId, data.name),
     }, async () => {
-      await this.assertWritable(type, modelId, data);
+      const replacedSpec = await this.assertWritable(type, modelId, data);
 
       const checksum = await this.computeChecksum(content);
       const { version: newVersion } = await this.atomicAllocateVersionDir(
@@ -1387,7 +1482,13 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         throw error;
       }
 
-      return { type, modelId, dataName: data.name, version: newVersion };
+      return {
+        type,
+        modelId,
+        dataName: data.name,
+        version: newVersion,
+        ...(replacedSpec ? { replacedSpec } : {}),
+      };
     });
   }
 
@@ -1527,6 +1628,22 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     const versionToRead = version ??
       await this.getLatestVersion(type, modelId, dataName);
     if (versionToRead === null) return;
+    yield* readableStream(
+      { type, modelId, dataName, version: versionToRead },
+      this.streamStored(type, modelId, dataName, versionToRead),
+      this,
+    );
+  }
+
+  async *streamStored(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): AsyncIterable<Uint8Array> {
+    const versionToRead = version ??
+      await this.getLatestVersion(type, modelId, dataName);
+    if (versionToRead === null) return;
 
     const contentPath = this.getContentPath(
       type,
@@ -1560,6 +1677,23 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
   }
 
   async getContent(
+    type: ModelTypeInput,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): Promise<Uint8Array | null> {
+    type = coerceModelType(type);
+    const versionToRead = version ??
+      await this.getLatestVersion(type, modelId, dataName);
+    if (versionToRead === null) return null;
+    return await readableContent(
+      { type, modelId, dataName, version: versionToRead },
+      await this.getStoredContent(type, modelId, dataName, versionToRead),
+      this,
+    );
+  }
+
+  async getStoredContent(
     type: ModelTypeInput,
     modelId: string,
     dataName: string,
@@ -1599,6 +1733,79 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     }
   }
 
+  /**
+   * getContent bounded to the first maxBytes, behind the same containment
+   * checks and hydration, so a preview never holds the whole body
+   */
+  async getContentPrefix(
+    type: ModelTypeInput,
+    modelId: string,
+    dataName: string,
+    version: number,
+    maxBytes: number,
+  ): Promise<Uint8Array | null> {
+    const modelType = coerceModelType(type);
+    return await readablePrefix(
+      { type: modelType, modelId, dataName, version },
+      await this.storedContentPrefix(
+        modelType,
+        modelId,
+        dataName,
+        version,
+        Math.max(maxBytes, STORED_LOG_MARKER.length),
+      ),
+      maxBytes,
+      () => this.getStoredContent(modelType, modelId, dataName, version),
+      this,
+    );
+  }
+
+  private async storedContentPrefix(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+    maxBytes: number,
+  ): Promise<Uint8Array | null> {
+    const contentPath = this.getContentPath(type, modelId, dataName, version);
+    await this.assertModelReadPath(contentPath, type, modelId);
+    await this.ensureContentFile(type, modelId, dataName, version);
+    await this.assertModelReadPath(contentPath, type, modelId);
+    let file: Deno.FsFile;
+    try {
+      file = await Deno.open(contentPath);
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) {
+        await this.throwIfUnreadable(contentPath);
+        return null;
+      }
+      throw error;
+    }
+    using _file = file;
+    const buffer = new Uint8Array(maxBytes);
+    let filled = 0;
+    while (filled < maxBytes) {
+      const read = await file.read(buffer.subarray(filled));
+      if (read === null) break;
+      filled += read;
+    }
+    return buffer.subarray(0, filled);
+  }
+
+  /** an owed-only hook fills absent files but never refreshes present ones */
+  private get refreshesContent(): boolean {
+    return this.hydrateFile !== undefined && !isOwedFileHook(this.hydrateFile);
+  }
+
+  private async hydrateOwed(contentPath: string): Promise<boolean> {
+    return isOwedFileHook(this.hydrateFile) &&
+      await this.hydrateFile(contentPath);
+  }
+
+  contentMayBeOwed(): boolean {
+    return isOwedFileHook(this.hydrateFile);
+  }
+
   private async throwIfUnreadable(contentPath: string): Promise<void> {
     const error = await this.unreadableContent?.(contentPath);
     if (error !== undefined) throw error;
@@ -1615,7 +1822,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     const modelType = coerceModelType(type);
     const versionToRead = version ??
       await this.getLatestVersion(modelType, modelId, dataName);
-    if (!this.hydrateFile) {
+    if (!this.refreshesContent) {
       // synchronous readers must fail loudly on a record the datastore could
       // not materialise rather than read it as empty; only an absent file is
       // looked up
@@ -1626,7 +1833,10 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
           dataName,
           versionToRead,
         );
-        if ((await fileSize(contentPath)) === null) {
+        if (
+          (await fileSize(contentPath)) === null &&
+          !(await this.hydrateOwed(contentPath))
+        ) {
           await this.throwIfUnreadable(contentPath);
         }
       }
@@ -1649,7 +1859,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     version: number,
     size: number,
   ): boolean {
-    if (!this.hydrateFile) {
+    if (!this.refreshesContent) {
       this.warnShortContent(type, modelId, dataName, version, size);
       return true;
     }
@@ -1661,9 +1871,9 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
   }
 
   /**
-   * with a hydrate hook a missing or short file is downloaded; one still short
-   * after is the remote's copy and is used for the accepted-short TTL. Without
-   * a hook the file is current unlooked-at.
+   * with a hydrate hook a missing or short file is downloaded, but an
+   * owed-only hook fills it only if absent; without a hook the file is current
+   * unlooked-at
    */
   private async ensureContentFile(
     type: ModelType,
@@ -1675,6 +1885,12 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     const hydrate = this.hydrateFile;
     if (!hydrate) return "current";
     const contentPath = this.getContentPath(type, modelId, dataName, version);
+    if (!this.refreshesContent) {
+      if ((await fileSize(contentPath)) === null) {
+        await this.hydrateOwed(contentPath);
+      }
+      return "current";
+    }
     // recorded size is read before the file: a local append writes raw before
     // metadata, so this order never sees a size larger than the file's and
     // replaces a current file
@@ -1794,7 +2010,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
 
         const newLatest = maxOf(promoted);
         if (newLatest !== undefined) {
-          await this.updateLatestMarker(type, modelId, dataName, newLatest);
+          await this.writeLatestMarker(type, modelId, dataName, newLatest);
           const latestData = await this.findByName(
             type,
             modelId,
@@ -1819,7 +2035,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
           // only in-flight deferred writes remain: point at NO_PROMOTED_VERSION
           // so reads find nothing instead of the highest version on disk;
           // promotion moves the marker forward again
-          await this.updateLatestMarker(
+          await this.writeLatestMarker(
             type,
             modelId,
             dataName,
@@ -1969,12 +2185,19 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       kind: "write",
       path: this.getDataNameDir(type, modelId, oldName),
     }, async () => {
-      const oldData = await this.findByName(type, modelId, oldName);
+      // read by its number: without one, a renamed name answers its new name's latest
+      const latest = await this.getLatestVersion(type, modelId, oldName);
+      const oldData = latest === null
+        ? null
+        : await this.findByName(type, modelId, oldName, latest);
       if (!oldData) {
         throw new Error(`Data "${oldName}" not found`);
       }
       if (oldData.isDeleted) {
-        throw new Error(`Data "${oldName}" is already deleted or renamed`);
+        throw alreadyRenamedError(
+          oldName,
+          await this.findByName(type, modelId, oldName),
+        );
       }
 
       const existingNew = await this.findByName(type, modelId, newName);
@@ -1982,7 +2205,8 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         throw new Error(`Data "${newName}" already exists`);
       }
 
-      const content = await this.getContent(
+      // the stored bytes, so a renamed log keeps its reference and tag
+      const content = await this.getStoredContent(
         type,
         modelId,
         oldName,
@@ -2177,7 +2401,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       contentPath: string;
       priorVersions: number[];
       durable?: boolean;
-      syncContent?: (file: Deno.FsFile) => Promise<void>;
+      syncContent?: (file: Deno.FsFile, temp?: string) => Promise<void>;
     }
   > {
     if (isReservedDataName(data.name)) {
@@ -2190,7 +2414,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       kind: "write",
       path: this.getDataNameDir(type, modelId, data.name),
     }, async () => {
-      await this.assertWritable(type, modelId, data);
+      const replacedSpec = await this.assertWritable(type, modelId, data);
 
       const { version: newVersion, priorVersions } = await this
         .atomicAllocateVersionDir(
@@ -2239,9 +2463,10 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         priorVersions,
         durable: sync !== undefined,
         ...(syncFile === undefined ? {} : {
-          syncContent: (file: Deno.FsFile) =>
-            syncFile(file, { temp: contentPath, target: contentPath }),
+          syncContent: (file: Deno.FsFile, temp?: string) =>
+            syncFile(file, { temp: temp ?? contentPath, target: contentPath }),
         }),
+        ...(replacedSpec ? { replacedSpec } : {}),
       };
     });
   }
@@ -2252,8 +2477,8 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     data: Data,
     version: number,
     priorVersions?: number[],
-    options?: { contentSynced?: boolean },
-  ): Promise<{ size: number; checksum: string }> {
+    options?: FinalizeVersionOptions,
+  ): Promise<{ size: number; checksum: string; sha256?: string }> {
     return await this.staged({
       kind: "write",
       path: this.getPath(type, modelId, data.name, version),
@@ -2265,9 +2490,8 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         version,
       );
 
-      const content = await Deno.readFile(contentPath);
-      const size = content.length;
-      const checksum = await this.computeChecksum(content);
+      const { size, checksum } = options?.written ??
+        await this.measureContent(type, modelId, data.name, version);
       const sync = this.durableSync({
         type,
         modelId,
@@ -2302,12 +2526,17 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         await this.syncVersionReach(sync, type, modelId, data.name);
       }
 
-      await this.advanceLatestMarker(
-        type,
-        modelId,
-        data.name,
-        version,
-        () => this.catalogUpsert(type, modelId, dataToSave),
+      // the allocating unit's name signal may belong to another unit
+      await this.staged(
+        { kind: "write", path: this.latestPathOf(type, modelId, data.name) },
+        () =>
+          this.advanceLatestMarker(
+            type,
+            modelId,
+            data.name,
+            version,
+            () => this.catalogUpsert(type, modelId, dataToSave),
+          ),
       );
 
       const why: DataWrite = { kind: "data.save" };
@@ -2342,11 +2571,44 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
           data.name,
           priorVersions,
           data.garbageCollection,
+          versionFactsOf(dataToSave.tags, dataToSave.isDeleted),
         );
       }
 
-      return { size, checksum };
+      return typedStagingActive(this.markDirty)
+        ? { size, checksum, sha256: checksum }
+        : { size, checksum };
     });
+  }
+
+  private async measureContent(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<{ size: number; checksum: string }> {
+    const content = await this.readContentForFinalize(
+      type,
+      modelId,
+      dataName,
+      version,
+    );
+    return {
+      size: content.length,
+      checksum: await this.computeChecksum(content),
+    };
+  }
+
+  /** a seam, so a test can count the reads finalize makes */
+  protected readContentForFinalize(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<Uint8Array> {
+    return Deno.readFile(
+      this.getContentPath(type, modelId, dataName, version),
+    );
   }
 
   async finalizeVersionDeferred(
@@ -2355,7 +2617,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     data: Data,
     version: number,
     _priorVersions?: number[],
-    options?: { contentSynced?: boolean },
+    options?: FinalizeVersionOptions,
   ): Promise<
     { receipt: DeferredWriteReceipt; size: number; checksum: string }
   > {
@@ -2369,9 +2631,8 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         data.name,
         version,
       );
-      const content = await Deno.readFile(contentPath);
-      const size = content.length;
-      const checksum = await this.computeChecksum(content);
+      const { size, checksum } = options?.written ??
+        await this.measureContent(type, modelId, data.name, version);
       const sync = this.durableSync({
         type,
         modelId,
@@ -2490,17 +2751,27 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         // a refused signal outside a unit must not stop the promotion; its
         // staging below reports the refusal
         if (typedStagingActive(this.markDirty)) {
-          await this.staged({
-            kind: "write",
-            path: join(
-              this.getDataNameDir(
+          // the version's own files too: the promoting unit stages them even
+          // when another unit wrote them
+          await this.staged([
+            {
+              kind: "write",
+              path: this.latestPathOf(
                 receipt.type,
                 receipt.modelId,
                 receipt.dataName,
               ),
-              "latest",
-            ),
-          }, advance);
+            },
+            {
+              kind: "write",
+              path: this.getPath(
+                receipt.type,
+                receipt.modelId,
+                receipt.dataName,
+                receipt.version,
+              ),
+            },
+          ], advance);
         } else {
           await advance();
         }
@@ -2571,6 +2842,13 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     const stagingErrors: unknown[] = [];
     for (const receipt of receipts) {
       let rolledBack = false;
+      let staged = true;
+      try {
+        staged = await this.versionStaged(receipt);
+      } catch (error) {
+        logger
+          .warn`Could not tell whether ${receipt.dataName} v${receipt.version} was staged, so it is rolled back as a staged version: ${error}`;
+      }
       try {
         const versionDir = this.getPath(
           receipt.type,
@@ -2604,29 +2882,69 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         logger
           .warn`Failed to rollback version ${receipt.dataName} v${receipt.version}: ${error}`;
       }
-      // an unpromoted version was never staged, so its tombstones are harmless
-      // and keep v3 right should a rollback follow a promotion
       if (rolledBack) {
         try {
-          await this.stageRemovedVersion(
-            "data.delete",
-            receipt.type,
-            receipt.modelId,
-            receipt.dataName,
-            receipt.version,
-          );
-          await this.stageLatestAfterRemoval(
-            "data.delete",
-            receipt.type,
-            receipt.modelId,
-            receipt.dataName,
-          );
+          // a version never staged never moved the marker either: staging either
+          // would retire a number another process may since have been given, or
+          // overwrite that process's version and marker
+          if (staged) {
+            await this.stageRemovedVersion(
+              "data.delete",
+              receipt.type,
+              receipt.modelId,
+              receipt.dataName,
+              receipt.version,
+            );
+            const latestPath = this.latestPathOf(
+              receipt.type,
+              receipt.modelId,
+              receipt.dataName,
+            );
+            // the marker is restated below; a removed name's directory signal
+            // already covers it
+            if (existsSync(latestPath)) {
+              await this.staged(
+                { kind: "write", path: latestPath },
+                () => Promise.resolve(),
+              );
+            }
+            await this.stageLatestAfterRemoval(
+              "data.delete",
+              receipt.type,
+              receipt.modelId,
+              receipt.dataName,
+            );
+          }
         } catch (error) {
           stagingErrors.push(error);
         }
       }
     }
     throwStagingErrors(stagingErrors);
+  }
+
+  /**
+   * read before the rollback removes the row: a finalized or promoted version
+   * has a settled row, or the marker names it when promoted without metadata;
+   * a pending, failed or unfinalized one has neither
+   */
+  private async versionStaged(receipt: DeferredWriteReceipt): Promise<boolean> {
+    if (
+      this.catalogStore.hasSettledVersion(
+        this.namespace,
+        receipt.type.normalized,
+        receipt.modelId,
+        receipt.dataName,
+        receipt.version,
+      )
+    ) {
+      return true;
+    }
+    return await this.readLatestMarker(
+      receipt.type,
+      receipt.modelId,
+      receipt.dataName,
+    ) === receipt.version;
   }
 
   /**
@@ -2672,6 +2990,31 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     return join(this.getPath(type, modelId, dataName, version), "raw");
   }
 
+  private resolvedCopies?: ResolvedCopyStore;
+
+  /** the per-machine store by default; tests hand in one under a temp dir */
+  useResolvedCopyStore(store: ResolvedCopyStore): void {
+    this.resolvedCopies = store;
+  }
+
+  async readablePath(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<string> {
+    this.resolvedCopies ??= new FileSystemResolvedCopyStore();
+    return await materialiseReadablePath(
+      this,
+      this.resolvedCopies,
+      type,
+      modelId,
+      dataName,
+      version,
+      this.getContentPath(type, modelId, dataName, version),
+    );
+  }
+
   getLatestVersionSync(
     type: ModelType,
     modelId: string,
@@ -2681,12 +3024,14 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       this.getDataNameDir(type, modelId, dataName),
       "latest",
     );
+    let marker = NaN;
     try {
-      const content = Deno.readTextFileSync(latestPath);
-      const version = parseInt(content.trim(), 10);
-      if (!isNaN(version)) return version;
+      marker = parseInt((Deno.readTextFileSync(latestPath)).trim(), 10);
     } catch {
       // Not a text file or not found
+    }
+    if (!isNaN(marker)) {
+      return this.catalogLatestAbove(type, modelId, dataName, marker);
     }
     try {
       const linkTarget = Deno.readLinkSync(latestPath);
@@ -2792,6 +3137,22 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     const versionToRead = version ??
       this.getLatestVersionSync(type, modelId, dataName);
     if (versionToRead === null) return null;
+    return readableContentSync(
+      { type, modelId, dataName, version: versionToRead },
+      this.getStoredContentSync(type, modelId, dataName, versionToRead),
+      this,
+    );
+  }
+
+  getStoredContentSync(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): Uint8Array | null {
+    const versionToRead = version ??
+      this.getLatestVersionSync(type, modelId, dataName);
+    if (versionToRead === null) return null;
 
     const contentPath = this.getContentPath(
       type,
@@ -2816,6 +3177,35 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
 
   findAllForModelSync(type: ModelType, modelId: string): Data[] {
     return this.collectModelDataSync(type, modelId);
+  }
+
+  findSpecLatestForModelSync(type: ModelType, modelId: string): Data[] {
+    const results = this.collectModelDataSync(type, modelId);
+    const latestByName = new Map(results.map((data) => [data.name, data]));
+    // a name's older specs come from the catalog only while it knows the
+    // name's latest on disk, so a catalog behind the disk adds nothing
+    for (
+      const row of this.catalogStore.olderSpecLatestVersions(
+        type.normalized,
+        modelId,
+        this.namespace,
+      )
+    ) {
+      const latest = latestByName.get(row.data_name);
+      if (!latest || latest.isDeleted) continue;
+      if (row.known_latest !== latest.version) continue;
+      if (latest.tags["specName"] === row.spec_name) continue;
+      const older = this.findByNameSync(
+        type,
+        modelId,
+        row.data_name,
+        row.version,
+      );
+      if (!older || older.isDeleted) continue;
+      if (older.tags["specName"] !== row.spec_name) continue;
+      results.push(older);
+    }
+    return results;
   }
 
   private collectModelDataSync(
@@ -2997,7 +3387,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         try {
           for (const subEntry of Deno.readDirSync(childPath)) {
             if (!subEntry.isDirectory || !/^\d+$/.test(subEntry.name)) continue;
-            if (hasVersionMetadataSync(join(childPath, subEntry.name))) {
+            if (hasVersionFileSync(join(childPath, subEntry.name))) {
               return true;
             }
           }
@@ -3030,159 +3420,466 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     }
 
     const allData = await this.findAllForModel(type, modelId);
+    const pins = new ContentRefPins(this);
+    let versionsPinned = 0;
+    const pinnedVersions: Array<{ dataName: string; version: number }> = [];
+    // a name kept for a log is tried again once the other names, its log
+    // among them, have had their turn
+    const pinnedNames: Array<{ data: Data; counted: Set<number> }> = [];
 
     for (const data of allData) {
-      // Only promoted versions are counted, kept or pruned.
-      const { promoted: versions } = await this.listPromotedVersions(
+      const result = await this.collectNameGarbage(
         type,
         modelId,
         data.name,
+        data.garbageCollection,
+        { dryRun, pins },
       );
-      if (versions.length <= 1) continue;
-
-      const gc = data.garbageCollection;
-      let versionsToRemove: number[] = [];
-
-      if (typeof gc === "number") {
-        if (versions.length > gc) {
-          versionsToRemove = await versionsBeyondKeep(
-            versions,
-            gc,
-            this.restatesIn(type, modelId, data.name),
-          );
-        }
-      } else {
-        const duration = parseDataDuration(gc);
-        const cutoff = Date.now() - duration;
-        const latestVersion = maxOf(versions);
-
-        for (const version of versions) {
-          const versionData = await this.findByName(
-            type,
-            modelId,
-            data.name,
-            version,
-          );
-          if (versionData && versionData.createdAt.getTime() < cutoff) {
-            if (version !== latestVersion) {
-              versionsToRemove.push(version);
-            }
-          }
-        }
+      versionsRemoved += result.versionsRemoved;
+      bytesReclaimed += result.bytesReclaimed;
+      if (result.versionsPinned > 0) {
+        pinnedNames.push({ data, counted: new Set(result.removed) });
       }
-
-      const removalTasks = versionsToRemove.map((version) => ({
-        version,
-        contentPath: this.getContentPath(type, modelId, data.name, version),
-        versionDir: this.getPath(type, modelId, data.name, version),
-      }));
-      const removed: number[] = [];
-
-      const GC_BATCH_CONCURRENCY = 20;
-      for (let i = 0; i < removalTasks.length; i += GC_BATCH_CONCURRENCY) {
-        const batch = removalTasks.slice(i, i + GC_BATCH_CONCURRENCY);
-        const results = await Promise.allSettled(
-          batch.map(async ({ contentPath, versionDir }) => {
-            let bytes = 0;
-            try {
-              const stat = await Deno.stat(contentPath);
-              bytes = stat.size;
-            } catch {
-              // Ignore stat errors
-            }
-            if (!dryRun) {
-              await this.staged(
-                { kind: "remove", path: versionDir },
-                async () => {
-                  try {
-                    await Deno.remove(versionDir, { recursive: true });
-                  } catch (error) {
-                    if (!(error instanceof Deno.errors.NotFound)) throw error;
-                  }
-                },
-              );
-            }
-            return bytes;
-          }),
-        );
-        for (const [index, result] of results.entries()) {
-          if (result.status === "fulfilled") {
-            bytesReclaimed += result.value;
-            versionsRemoved++;
-            if (!dryRun) removed.push(batch[index].version);
-          } else {
-            logger
-              .error`GC failed to remove version directory: ${result.reason}`;
-          }
-        }
-      }
-      // staged after the parallel removals, outside allSettled, so a v3 staging
-      // error surfaces; one batch per version
-      for (const version of removed) {
-        await this.stageRemovedVersion(
-          "data.gc",
-          type,
-          modelId,
-          data.name,
-          version,
-        );
-      }
-
-      // re-scan actual versions after the parallel deletions to avoid a stale
-      // marker
-      if (!dryRun && versionsToRemove.length > 0) {
-        this.catalogStore.bulkRemoveVersions(
-          this.namespace,
-          type.normalized,
-          modelId,
-          data.name,
-          versionsToRemove,
-          computeLatestFlags,
-        );
-        this.catalogStore.recordLocalWrite();
-
-        const { onDisk, promoted } = await this.listPromotedVersions(
-          type,
-          modelId,
-          data.name,
-        );
-        const latestVersion = maxOf(promoted);
-        if (latestVersion !== undefined) {
-          await this.updateLatestMarker(
-            type,
-            modelId,
-            data.name,
-            latestVersion,
-          );
-          const latestData = await this.findByName(
-            type,
-            modelId,
-            data.name,
-            latestVersion,
-          );
-          if (latestData) {
-            this.catalogUpsert(type, modelId, latestData);
-          }
-        } else if (onDisk.length > 0) {
-          await this.updateLatestMarker(
-            type,
-            modelId,
-            data.name,
-            NO_PROMOTED_VERSION,
-          );
-        } else {
-          const dataNameDir = this.getDataNameDir(type, modelId, data.name);
-          await this.staged(
-            { kind: "remove", path: dataNameDir },
-            () => Deno.remove(dataNameDir, { recursive: true }).catch(() => {}),
-          );
-          this.catalogRemove(type, modelId, data.name);
-        }
-        await this.stageLatestAfterRemoval("data.gc", type, modelId, data.name);
+    }
+    for (const { data, counted } of pinnedNames) {
+      const result = await this.collectNameGarbage(
+        type,
+        modelId,
+        data.name,
+        data.garbageCollection,
+        { dryRun, pins, counted },
+      );
+      versionsRemoved += result.versionsRemoved;
+      bytesReclaimed += result.bytesReclaimed;
+      versionsPinned += result.versionsPinned;
+      for (const version of result.pinned) {
+        pinnedVersions.push({ dataName: data.name, version });
       }
     }
 
-    return { versionsRemoved, bytesReclaimed };
+    return { versionsRemoved, bytesReclaimed, versionsPinned, pinnedVersions };
+  }
+
+  declaredGarbageCandidates(
+    options: { limit: number; cursor?: string },
+  ): Promise<BehaviorRef[]> {
+    type NameKey = {
+      typeNormalized: string;
+      modelId: string;
+      dataName: string;
+    };
+    let after: NameKey | undefined = options.cursor === undefined
+      ? undefined
+      : (JSON.parse(options.cursor) as { after: NameKey | null }).after ??
+        undefined;
+    const behaviors = new Map<string, BehaviorRef>();
+    let examined = 0;
+    while (examined < options.limit) {
+      const page = this.catalogStore.namesOverDeclaredLimit(
+        this.namespace,
+        DECLARED_LIMIT_PAGE_SIZE,
+        after,
+      );
+      for (const row of page) {
+        if (examined >= options.limit) break;
+        examined++;
+        behaviors.set(`${row.type_normalized}\0${row.model_id}`, {
+          modelType: row.type_normalized,
+          modelId: row.model_id,
+        });
+        after = {
+          typeNormalized: row.type_normalized,
+          modelId: row.model_id,
+          dataName: row.data_name,
+        };
+      }
+      if (page.length < DECLARED_LIMIT_PAGE_SIZE) break;
+    }
+    return Promise.resolve([...behaviors.values()]);
+  }
+
+  async collectDeclaredGarbageBatch(
+    options: DeclaredGarbageBatchOptions,
+  ): Promise<DeclaredGarbageBatchResult> {
+    const result: DeclaredGarbageBatchResult = {
+      versionsRemoved: 0,
+      bytesReclaimed: 0,
+      touched: [],
+      failed: 0,
+      versionsPinned: 0,
+    };
+    // one view of the referencing logs per batch, so a log removed earlier in
+    // the batch lets its result go later in it
+    const pins = new ContentRefPins(this);
+    type NameKey = {
+      typeNormalized: string;
+      modelId: string;
+      dataName: string;
+    };
+    // The cursor names the last name fully examined; a name cut off by the
+    // limit is examined again from its first remaining version.
+    let after: NameKey | undefined = options.cursor === undefined
+      ? undefined
+      : (JSON.parse(options.cursor) as { after: NameKey | null }).after ??
+        undefined;
+    const resumeAt = () => JSON.stringify({ after: after ?? null });
+    let examined = 0;
+
+    while (true) {
+      const page = this.catalogStore.namesOverDeclaredLimit(
+        this.namespace,
+        DECLARED_LIMIT_PAGE_SIZE,
+        after,
+      );
+      for (const row of page) {
+        const remaining = options.limit - result.versionsRemoved;
+        if (remaining <= 0 || examined >= options.limit) {
+          return { ...result, cursor: resumeAt() };
+        }
+        examined++;
+        const key: NameKey = {
+          typeNormalized: row.type_normalized,
+          modelId: row.model_id,
+          dataName: row.data_name,
+        };
+        try {
+          if (
+            options.mayChange !== undefined &&
+            !(await options.mayChange(row.type_normalized, row.model_id))
+          ) {
+            // the next batch starts at this name and locks it first
+            if (
+              options.offered?.(row.type_normalized, row.model_id) === false
+            ) {
+              return { ...result, cursor: resumeAt() };
+            }
+            logger
+              .debug`Left ${row.data_name} of ${row.model_id} for a later pass: its behavior is busy`;
+            result.busy = (result.busy ?? 0) + 1;
+            after = key;
+            continue;
+          }
+          const type = ModelType.create(row.type_normalized);
+          const gc = declaredPolicy(row.garbage_collection);
+          if (gc !== undefined) {
+            const times = new Map(
+              this.catalogStore.versionTimes(
+                this.namespace,
+                row.type_normalized,
+                row.model_id,
+                row.data_name,
+              ).map((v) => [v.version, new Date(v.created_at)]),
+            );
+            const named = await this.collectNameGarbage(
+              type,
+              row.model_id,
+              row.data_name,
+              "latest-on-disk",
+              {
+                dryRun: false,
+                pins,
+                maxRemove: remaining,
+                now: options.now,
+                createdAt: async (version) =>
+                  times.get(version) ??
+                    (await this.findByName(
+                      type,
+                      row.model_id,
+                      row.data_name,
+                      version,
+                    ))?.createdAt,
+              },
+            );
+            result.versionsRemoved += named.versionsRemoved;
+            result.bytesReclaimed += named.bytesReclaimed;
+            result.versionsPinned = (result.versionsPinned ?? 0) +
+              named.versionsPinned;
+            if (named.versionsHeld > 0) result.busy = (result.busy ?? 0) + 1;
+            if (named.versionsRemoved > 0) {
+              result.touched.push(
+                [row.type_normalized, row.model_id, row.data_name].join("\0"),
+              );
+            }
+            // A name with versions left that removed none this time is
+            // failing; it is passed over rather than retried every batch.
+            if (!named.finished && named.versionsRemoved > 0) {
+              return { ...result, cursor: resumeAt() };
+            }
+            if (!named.finished) result.failed++;
+          }
+        } catch (error) {
+          logger.error`Declared garbage collection failed for ${
+            [row.type_normalized, row.model_id, row.data_name].join("/")
+          }: ${error instanceof Error ? error.message : String(error)}`;
+          result.failed++;
+        }
+        after = key;
+      }
+      if (page.length < DECLARED_LIMIT_PAGE_SIZE) return result;
+    }
+  }
+
+  /**
+   * applies one name's declared policy; maxRemove caps the oldest removed, and
+   * finished is false when more remain beyond it
+   */
+  private async collectNameGarbage(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    gc: GarbageCollectionPolicy | "latest-on-disk",
+    options: {
+      dryRun: boolean;
+      pins: ContentRefPins;
+      maxRemove?: number;
+      createdAt?: (version: number) => Promise<Date | undefined>;
+      now?: number;
+      /** versions an earlier round of this dry run already counted */
+      counted?: ReadonlySet<number>;
+    },
+  ): Promise<
+    GarbageCollectionResult & {
+      finished: boolean;
+      versionsPinned: number;
+      /** versions another open unit allocated, left for a later pass */
+      versionsHeld: number;
+      pinned: number[];
+      removed: number[];
+    }
+  > {
+    const dryRun = options.dryRun;
+    const nothing = {
+      versionsRemoved: 0,
+      bytesReclaimed: 0,
+      versionsPinned: 0,
+      versionsHeld: 0,
+      pinned: [] as number[],
+      removed: [] as number[],
+    };
+    let versionsRemoved = 0;
+    let bytesReclaimed = 0;
+    const createdAtOf = options.createdAt ??
+      (async (version: number) =>
+        (await this.findByName(type, modelId, dataName, version))?.createdAt);
+    // Only promoted versions are counted, kept or pruned.
+    const { promoted: versions } = await this.listPromotedVersions(
+      type,
+      modelId,
+      dataName,
+    );
+    if (versions.length <= 1) return { ...nothing, finished: true };
+
+    let policy: GarbageCollectionPolicy;
+    if (gc === "latest-on-disk") {
+      // a catalog behind the disk may hold a stale, smaller limit; deletion is
+      // decided by the newest version's own declaration
+      const latest = await this.findByName(
+        type,
+        modelId,
+        dataName,
+        maxOf(versions)!,
+      );
+      if (latest === null) return { ...nothing, finished: true };
+      policy = latest.garbageCollection;
+    } else {
+      policy = gc;
+    }
+
+    let versionsToRemove: number[] = [];
+
+    if (typeof policy === "number") {
+      if (versions.length > policy) {
+        versionsToRemove = await versionsBeyondKeep(
+          versions,
+          policy,
+          this.versionFactsIn(type, modelId, dataName),
+        );
+      }
+    } else {
+      const duration = parseDataDuration(policy);
+      const cutoff = (options.now ?? Date.now()) - duration;
+      const latestVersion = maxOf(versions);
+
+      for (const version of versions) {
+        if (version === latestVersion) continue;
+        const createdAt = await createdAtOf(version);
+        if (createdAt !== undefined && createdAt.getTime() < cutoff) {
+          versionsToRemove.push(version);
+        }
+      }
+      if (versionsToRemove.length > 0) {
+        const specLatest = await specLatestVersions(
+          versions,
+          this.versionFactsIn(type, modelId, dataName),
+        );
+        versionsToRemove = versionsToRemove.filter((v) => !specLatest.has(v));
+      }
+    }
+
+    if (options.counted) {
+      const counted = options.counted;
+      versionsToRemove = versionsToRemove.filter((v) => !counted.has(v));
+    }
+    // a pinned version is kept, not failed, so it never holds a pass open
+    const pinned = versionsToRemove.length === 0
+      ? new Map<number, unknown>()
+      : await options.pins.pinnedVersions(
+        type,
+        modelId,
+        dataName,
+        versionsToRemove,
+      );
+    versionsToRemove = versionsToRemove.filter((v) => !pinned.has(v));
+    // another open unit's version may be uncommitted, its content still to be
+    // read from the directory a removal would delete
+    const allocatedElsewhere = versionFloorSource(this.markDirty)
+      ?.allocatedElsewhere;
+    const held = new Set<number>();
+    if (allocatedElsewhere !== undefined && versionsToRemove.length > 0) {
+      const keys = new ModelChanges(type, modelId);
+      for (const version of versionsToRemove) {
+        const dir = posixDirname(
+          keys.dataKey(dataName, version, "raw").toString(),
+        );
+        if (allocatedElsewhere(dir)) held.add(version);
+      }
+    }
+    if (held.size > 0) {
+      logger
+        .debug`Left ${held.size} version(s) of ${dataName} of ${modelId} for a later pass: another unit has not committed them`;
+      versionsToRemove = versionsToRemove.filter((v) => !held.has(v));
+    }
+
+    versionsToRemove.sort((a, b) => a - b);
+    const finished = options.maxRemove === undefined ||
+      versionsToRemove.length <= options.maxRemove;
+    if (!finished) {
+      versionsToRemove = versionsToRemove.slice(0, options.maxRemove);
+    }
+
+    const removalTasks = versionsToRemove.map((version) => ({
+      version,
+      contentPath: this.getContentPath(type, modelId, dataName, version),
+      versionDir: this.getPath(type, modelId, dataName, version),
+    }));
+    const removed: number[] = [];
+    const counted: number[] = [];
+
+    const GC_BATCH_CONCURRENCY = 20;
+    for (let i = 0; i < removalTasks.length; i += GC_BATCH_CONCURRENCY) {
+      const batch = removalTasks.slice(i, i + GC_BATCH_CONCURRENCY);
+      const results = await Promise.allSettled(
+        batch.map(async ({ contentPath, versionDir }) => {
+          let bytes = 0;
+          try {
+            const stat = await Deno.stat(contentPath);
+            bytes = stat.size;
+          } catch {
+            // Ignore stat errors
+          }
+          if (!dryRun) {
+            await this.staged(
+              { kind: "remove", path: versionDir },
+              async () => {
+                try {
+                  await Deno.remove(versionDir, { recursive: true });
+                } catch (error) {
+                  if (!(error instanceof Deno.errors.NotFound)) throw error;
+                }
+              },
+            );
+          }
+          return bytes;
+        }),
+      );
+      for (const [index, result] of results.entries()) {
+        if (result.status === "fulfilled") {
+          bytesReclaimed += result.value;
+          versionsRemoved++;
+          counted.push(batch[index].version);
+          if (!dryRun) removed.push(batch[index].version);
+        } else {
+          logger
+            .error`GC failed to remove version directory: ${result.reason}`;
+        }
+      }
+    }
+    // the catalog follows the disk before staging, so a staging error never
+    // leaves rows for versions already gone
+    if (!dryRun && removed.length > 0) {
+      this.catalogStore.bulkRemoveVersions(
+        this.namespace,
+        type.normalized,
+        modelId,
+        dataName,
+        removed,
+        computeLatestFlags,
+      );
+      this.catalogStore.recordLocalWrite();
+    }
+    // only a log really removed (or counted as removed, in a dry run) lets go
+    for (const version of counted) {
+      await options.pins.release(type, modelId, dataName, version);
+    }
+    // staged after the parallel removals, outside allSettled, so a v3 staging
+    // error surfaces; one batch per version
+    for (const version of removed) {
+      await this.stageRemovedVersion(
+        "data.gc",
+        type,
+        modelId,
+        dataName,
+        version,
+      );
+    }
+
+    // re-scan actual versions after the parallel deletions to avoid a stale
+    // marker
+    if (!dryRun && versionsToRemove.length > 0) {
+      const { onDisk, promoted } = await this.listPromotedVersions(
+        type,
+        modelId,
+        dataName,
+      );
+      const latestVersion = maxOf(promoted);
+      if (latestVersion !== undefined) {
+        await this.writeLatestMarker(type, modelId, dataName, latestVersion);
+        const latestData = await this.findByName(
+          type,
+          modelId,
+          dataName,
+          latestVersion,
+        );
+        if (latestData) {
+          this.catalogUpsert(type, modelId, latestData);
+        }
+      } else if (onDisk.length > 0) {
+        await this.writeLatestMarker(
+          type,
+          modelId,
+          dataName,
+          NO_PROMOTED_VERSION,
+        );
+      } else {
+        const dataNameDir = this.getDataNameDir(type, modelId, dataName);
+        await this.staged(
+          { kind: "remove", path: dataNameDir },
+          () => Deno.remove(dataNameDir, { recursive: true }).catch(() => {}),
+        );
+        this.catalogRemove(type, modelId, dataName);
+      }
+      await this.stageLatestAfterRemoval("data.gc", type, modelId, dataName);
+    }
+
+    return {
+      versionsRemoved,
+      bytesReclaimed,
+      finished,
+      versionsPinned: pinned.size,
+      versionsHeld: held.size,
+      pinned: [...pinned.keys()],
+      removed: counted,
+    };
   }
 
   private getBaseDir(): string {
@@ -3332,9 +4029,9 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     type: ModelType,
     modelId: string,
     data: Data,
-  ): Promise<void> {
+  ): Promise<ReplacedSpec | undefined> {
     const version = await this.getLatestVersion(type, modelId, data.name);
-    if (version === null) return;
+    if (version === null) return undefined;
     const latest = await this.findByName(type, modelId, data.name, version);
     const owner = latest?.isRenamed
       ? await this.findByName(type, modelId, data.name)
@@ -3347,6 +4044,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       );
     }
     assertKindContinues(latest, data, modelId);
+    return specChangeOf(latest, data);
   }
 
   private async atomicAllocateVersionDir(
@@ -3414,6 +4112,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     dataName: string,
     priorVersions: number[],
     cap: number,
+    written?: WrittenVersion,
   ): Promise<void> {
     const pending = this.catalogStore.pendingVersions(
       this.namespace,
@@ -3425,11 +4124,21 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     if (promoted.length < cap) return;
     // Room for the version being written: cap - 1 prior observations stay,
     // restatements among them not counted.
-    const toRemove = await versionsBeyondKeep(
+    const beyond = await versionsBeyondKeep(
       promoted,
       cap - 1,
-      this.restatesIn(type, modelId, dataName),
+      this.versionFactsIn(type, modelId, dataName),
+      written,
     );
+    const pinned = beyond.length === 0
+      ? new Map<number, unknown>()
+      : await new ContentRefPins(this).pinnedVersions(
+        type,
+        modelId,
+        dataName,
+        beyond,
+      );
+    const toRemove = beyond.filter((v) => !pinned.has(v));
     for (const version of toRemove) {
       const versionDir = this.getPath(type, modelId, dataName, version);
       await this.staged({ kind: "remove", path: versionDir }, async () => {
@@ -3463,27 +4172,31 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
   }
 
   /**
-   * a version that cannot be read counts as an observation, silently: a write
-   * or a collection never fails or warns over it
+   * read from the version's own metadata, never the catalog, which can be
+   * behind the disk; a version that cannot be read is an untagged observation,
+   * silently: a write or a collection never fails or warns over it
    */
-  private restatesIn(
+  private versionFactsIn(
     type: ModelType,
     modelId: string,
     dataName: string,
-  ): (version: number) => Promise<boolean> {
+  ): (version: number) => Promise<VersionFacts> {
     return async (version) => {
       try {
         const path = this.getMetadataPath(type, modelId, dataName, version);
         await this.assertModelReadPath(path, type, modelId);
         const metadata = parseYaml(await Deno.readTextFile(path)) as
-          | { readonly tags?: unknown }
+          | { readonly tags?: unknown; readonly lifecycle?: unknown }
           | null;
         const tags = metadata?.tags;
-        return typeof tags === "object" && tags !== null &&
-          !Array.isArray(tags) &&
-          isRestatement(tags as Readonly<Record<string, string>>);
+        return versionFactsOf(
+          typeof tags === "object" && tags !== null && !Array.isArray(tags)
+            ? tags as Readonly<Record<string, string>>
+            : undefined,
+          metadata?.lifecycle === "deleted",
+        );
       } catch {
-        return false;
+        return versionFactsOf(undefined, false);
       }
     };
   }
@@ -3517,6 +4230,36 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     );
   }
 
+  private catalogLatestAbove(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    marker: number,
+  ): number {
+    // v2 only: a v3 checkout's catalog can be closed while its reads go on
+    if (
+      marker === NO_PROMOTED_VERSION ||
+      requiresUnitOfWork(this.markDirty)
+    ) {
+      return marker;
+    }
+    const latest = this.catalogStore.latestVersion(
+      this.namespace,
+      type.normalized,
+      modelId,
+      dataName,
+    );
+    if (latest === undefined || latest <= marker) return marker;
+    // a pull can leave the marker below a version the catalog promoted; only
+    // a version whose files are here may replace it, unless they hydrate later
+    const present = existsSync(
+      this.getMetadataPath(type, modelId, dataName, latest),
+    ) &&
+      (this.hydrateFile !== undefined ||
+        existsSync(this.getContentPath(type, modelId, dataName, latest)));
+    return present ? latest : marker;
+  }
+
   private async getLatestVersion(
     type: ModelType,
     modelId: string,
@@ -3526,12 +4269,14 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       this.getDataNameDir(type, modelId, dataName),
       "latest",
     );
+    let marker = NaN;
     try {
-      const content = await Deno.readTextFile(latestPath);
-      const version = parseInt(content.trim(), 10);
-      if (!isNaN(version)) return version;
+      marker = parseInt((await Deno.readTextFile(latestPath)).trim(), 10);
     } catch {
       // Not a text file or not found
+    }
+    if (!isNaN(marker)) {
+      return this.catalogLatestAbove(type, modelId, dataName, marker);
     }
     try {
       const linkTarget = await Deno.readLink(latestPath);
@@ -3542,6 +4287,15 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     }
     const versions = await this.listVersions(type, modelId, dataName);
     return maxOf(versions) ?? null;
+  }
+
+  /** never follows a rename, unlike findByName without a version */
+  async ownLatestVersion(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+  ): Promise<number | null> {
+    return await this.getLatestVersion(type, modelId, dataName);
   }
 
   /**
@@ -3759,9 +4513,12 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     dataName: string,
     version: number,
   ): Promise<number | null> {
-    return await fileSize(
-      this.getContentPath(type, modelId, dataName, version),
-    );
+    const path = this.getContentPath(type, modelId, dataName, version);
+    const size = await fileSize(path);
+    if (size !== null || !isOwedFileHook(this.hydrateFile)) return size;
+    // an owed file was never fetched, not lost
+    if (!await this.hydrateFile(path)) return null;
+    return await fileSize(path);
   }
 
   /**
@@ -4163,6 +4920,38 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     });
   }
 
+  olderSpecLatestVersions(
+    type: ModelType,
+    modelId: string,
+  ): Promise<Array<{ dataName: string; version: number }>> {
+    return Promise.resolve(
+      this.catalogStore.olderSpecLatestVersions(
+        type.normalized,
+        modelId,
+        this.namespace,
+      ).map((row) => ({ dataName: row.data_name, version: row.version })),
+    );
+  }
+
+  async isStrayVersion(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<boolean> {
+    const changes = new ModelChanges(type, modelId);
+    const { partition } = changes;
+    const live = await liveVersionsOf(this.markDirty, partition, dataName);
+    if (!live.includes(version)) return false;
+    for (const file of ["metadata.yaml", "raw"] as const) {
+      const key = changes.dataKey(dataName, version, file).toString();
+      if (await storedVersionOf(this.markDirty, partition, key) !== "absent") {
+        return false;
+      }
+    }
+    return true;
+  }
+
   hasPendingVersions(
     type: ModelType,
     modelId: string,
@@ -4282,13 +5071,8 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         computeLatestFlags,
       );
       this.catalogStore.recordLocalWrite();
-      await this.stageRemovedVersion(
-        "data.gc",
-        type,
-        modelId,
-        row.data_name,
-        row.version,
-      );
+      // an orphan its marker does not name was never promoted, so never staged:
+      // a tombstone would only retire a number another process may since hold
       versionsRemoved++;
       names.add(row.data_name);
       logger
@@ -4303,10 +5087,35 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         { kind: "remove", path: dataNameDir },
         () => Deno.remove(dataNameDir, { recursive: true }).catch(() => {}),
       );
+      // emptied only of unpromoted orphans, the name was never staged: staging its
+      // marker's removal would drop another process's rows for it
       this.catalogRemove(type, modelId, name);
-      await this.stageLatestAfterRemoval("data.gc", type, modelId, name);
     }
     return { versionsRemoved, bytesReclaimed };
+  }
+
+  /**
+   * signalled before it lands: an unsignalled marker write makes the next v3
+   * recovery walk the whole checkout
+   */
+  private writeLatestMarker(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<void> {
+    return this.staged(
+      { kind: "write", path: this.latestPathOf(type, modelId, dataName) },
+      () => this.updateLatestMarker(type, modelId, dataName, version),
+    );
+  }
+
+  private latestPathOf(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+  ): string {
+    return join(this.getDataNameDir(type, modelId, dataName), "latest");
   }
 
   private async updateLatestMarker(
@@ -4337,14 +5146,8 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     );
   }
 
-  private async computeChecksum(content: Uint8Array): Promise<string> {
-    const buffer = new ArrayBuffer(content.length);
-    new Uint8Array(buffer).set(content);
-    const hashBuffer = await crypto.subtle.digest("SHA-256", buffer);
-    const hashArray = new Uint8Array(hashBuffer);
-    return Array.from(hashArray)
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("");
+  private computeChecksum(content: Uint8Array): Promise<string> {
+    return checksumOf(content);
   }
 }
 
@@ -4400,4 +5203,19 @@ export function createManualOwner(
     ownerType: "manual",
     ownerRef: description,
   };
+}
+
+const DECLARED_LIMIT_PAGE_SIZE = 100;
+
+/** a column this build cannot read as a limit is left alone */
+function declaredPolicy(column: string): GarbageCollectionPolicy | undefined {
+  const policy = garbageCollectionFromColumn(column);
+  if (typeof policy === "number") {
+    return Number.isSafeInteger(policy) && policy > 0 ? policy : undefined;
+  }
+  try {
+    return parseDataDuration(policy) > 0 ? policy : undefined;
+  } catch {
+    return undefined;
+  }
 }

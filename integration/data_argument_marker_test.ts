@@ -293,7 +293,7 @@ Deno.test("data argument: an --input value holding a resolvable vault.get reache
   });
 });
 
-Deno.test("data argument: an unmarked argument still resolves the same reference, so the method sees the secret and the store holds the mask", async () => {
+Deno.test("data argument: an unmarked argument still resolves the same reference, and the value is stored as the method saw it", async () => {
   await withHarness(async (h) => {
     await define(h, "art", "recordPlain", {});
     const payload = `plan: rotate ${VAULT_REF} next week`;
@@ -306,8 +306,7 @@ Deno.test("data argument: an unmarked argument still resolves the same reference
     );
     const digest = await sha256(`plan: rotate ${VAULT_VALUE} next week`);
     const stored = await storedArtifact(h.dir, digest);
-    assertEquals(stored.payload, "plan: rotate *** next week");
-    assertEquals(await sha256(stored.payload) === stored.digest, false);
+    assertEquals(stored.payload, `plan: rotate ${VAULT_VALUE} next week`);
   });
 });
 

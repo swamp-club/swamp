@@ -62,6 +62,19 @@ import {
 } from "../infrastructure/persistence/push_paths.ts";
 import { datastoreBlockEngine } from "../infrastructure/persistence/datastore_format_guard.ts";
 import { createV3LockfileSync } from "../infrastructure/datastore_v3/v3_lockfile_sync.ts";
+import {
+  findMissingPulledExtensions,
+  findStalePulledExtensions,
+  readInstalledEntries,
+} from "../infrastructure/persistence/installed_entries.ts";
+import {
+  extensionInstall,
+  type ExtensionInstallData,
+} from "../libswamp/extensions/install.ts";
+import { consumeStream } from "../libswamp/stream.ts";
+import { createLibSwampContext } from "../libswamp/context.ts";
+import { LockfilePublishRefusedError } from "../domain/extensions/lockfile_publish_refused_error.ts";
+import { createExtensionInstallDeps } from "./create_extension_install_deps.ts";
 
 /**
  * the local write is kept; the message names the retry, which is swamp
@@ -253,7 +266,6 @@ export function buildManagedLockfileTransaction(
     lockfilePath,
     markDirty,
   });
-  const logger = getSwampLogger(["cli", "managed-config"]);
   return new ManagedLockfileTransaction({
     lockfilePath,
     inRoot: (fn) =>
@@ -280,11 +292,7 @@ export function buildManagedLockfileTransaction(
       },
       release: () => deps.lock.release(),
     },
-    onWarning: (message, error) =>
-      error === undefined ? logger.warn(message) : logger.warn(
-        `${message}: {error}`,
-        { error: error instanceof Error ? error.message : String(error) },
-      ),
+    onWarning: warnOfLockfile,
     sync: {
       hydrate: async () => {
         try {
@@ -387,6 +395,19 @@ function isV3ManagedConfigDatastore(
     datastoreBlockEngine(repoDir, marker.datastore) === "v3";
 }
 
+function warnOfLockfile(message: string, error?: unknown): void {
+  const logger = getSwampLogger(["cli", "managed-config"]);
+  // the message can carry serve's own text, which must not read as a placeholder
+  const text = message.replaceAll("{", "{{").replaceAll("}", "}}");
+  if (error === undefined) {
+    logger.warn(text);
+  } else {
+    logger.warn(`${text}: {error}`, {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 /** the writer lock the repo context holds stands in for the global lock */
 export function buildV3ManagedLockfileTransaction(
   repoContext: RepositoryContext,
@@ -401,25 +422,46 @@ export function buildV3ManagedLockfileTransaction(
       "the datastore's managed config is v3, but the repository did not open as v3",
     );
   }
+  const sync = createV3LockfileSync({
+    markDirty,
+    lockfilePath,
+    configBase,
+    commitLog: repoContext.commitLog,
+  });
+  // one flag for all runs: a command makes its lockfile changes one at a time
+  let refused = false;
   return new ManagedLockfileTransaction({
     lockfilePath,
-    inRoot: (fn) =>
-      runInRootUnitOfWork(
+    inRoot: (fn) => {
+      refused = false;
+      return runInRootUnitOfWork(
         repoContext,
-        { flush: undefined, checkpoint: () => Promise.resolve() },
+        {
+          flush: undefined,
+          checkpoint: () => Promise.resolve(),
+          // committing at the end would send the refused change again
+          commitLog: { disposition: () => refused ? "discard" : "commit" },
+        },
         () => fn(),
-      ),
+      );
+    },
     // The global lock serialises lockfile changes, as on v2, unless this
     // command already holds it.
     lock: getRegisteredLockKeys().includes(GLOBAL_LOCK_KEY)
       ? HELD_LOCK
       : coordinatedGlobalLock(datastoreConfig),
-    sync: createV3LockfileSync({
-      markDirty,
-      lockfilePath,
-      configBase,
-      commitLog: repoContext.commitLog,
-    }),
+    onWarning: warnOfLockfile,
+    sync: {
+      hydrate: () => sync.hydrate(),
+      publish: async (options) => {
+        try {
+          await sync.publish(options);
+        } catch (error) {
+          refused = error instanceof LockfilePublishRefusedError;
+          throw error;
+        }
+      },
+    },
     pending: createRepoPendingLockfileStore(repoDir),
   });
 }
@@ -468,7 +510,8 @@ function lazyLockfileTransaction(
 }
 
 export interface PullManagedConfigAtBootDeps {
-  syncService: Pick<DatastoreSyncService, "pullChanged">;
+  /** absent on v3, which caught up when the repo opened */
+  syncService: Pick<DatastoreSyncService, "pullChanged"> | undefined;
   namespace?: string;
   catalogInvalidate: () => void;
   extensionWorkflowRepo:
@@ -477,6 +520,7 @@ export interface PullManagedConfigAtBootDeps {
   repoDir: string;
   lockfilePath: string;
   pulledExtensionsRoot?: string;
+  restoreMissingExtensions?: () => Promise<void>;
 }
 
 /**
@@ -487,11 +531,16 @@ export interface PullManagedConfigAtBootDeps {
 export async function pullManagedConfigAtBoot(
   deps: PullManagedConfigAtBootDeps,
 ): Promise<void> {
-  await deps.syncService.pullChanged({
-    subdirs: ["config", "auto-definitions"],
-    namespace: deps.namespace,
-  });
-  deps.catalogInvalidate();
+  if (deps.syncService) {
+    await deps.syncService.pullChanged({
+      subdirs: ["config", "auto-definitions"],
+      namespace: deps.namespace,
+    });
+    deps.catalogInvalidate();
+  }
+  if (deps.restoreMissingExtensions) {
+    await deps.restoreMissingExtensions();
+  }
   if (deps.extensionWorkflowRepo) {
     await refreshExtensionWorkflowDirs(
       deps.extensionWorkflowRepo,
@@ -500,4 +549,207 @@ export async function pullManagedConfigAtBoot(
       deps.pulledExtensionsRoot,
     );
   }
+}
+
+export interface RestorePinnedExtensionsDeps {
+  repoDir: string;
+  lockfilePath: string;
+  localLockfilePath: string | undefined;
+  install: (
+    names: ReadonlySet<string>,
+    signal?: AbortSignal,
+  ) => Promise<ExtensionInstallData>;
+  signal?: AbortSignal;
+  /** false when the caller reports the returned failures itself */
+  logFailures?: boolean;
+  /** what a failure message tells the reader to do; defaults to the boot remedy */
+  remedy?: string;
+}
+
+export const POLLER_RESTORE_REMEDY =
+  "The config poller retries it, up to three times for this lockfile version; restarting this node also fetches it.";
+
+export interface PinnedRestoreResult {
+  tried: string[];
+  /** one message per extension that did not restore, naming it and the remedy */
+  failures: string[];
+}
+
+// team entries with nothing on disk or another version's manifest; a partial
+// tree of the pinned version is left alone, as it may hold local edits
+export async function restorePinnedExtensions(
+  deps: RestorePinnedExtensionsDeps,
+): Promise<PinnedRestoreResult> {
+  const logger = getSwampLogger(["serve", "extension", "restore"]);
+  let names: string[];
+  try {
+    const installed = await readInstalledEntries(
+      deps.lockfilePath,
+      deps.localLockfilePath,
+    );
+    const missing = await findMissingPulledExtensions(
+      deps.repoDir,
+      installed,
+      deps.localLockfilePath,
+    );
+    const stale = findStalePulledExtensions(deps.repoDir, installed);
+    names = [
+      ...new Set([
+        ...missing
+          .filter((m) => m.state === "absent" && !m.autoResolved)
+          .map((m) => m.name),
+        ...stale.filter((s) => !s.autoResolved).map((s) => s.name),
+      ]),
+    ];
+  } catch (error) {
+    logger.warn`Cannot check pulled extensions to restore: ${
+      error instanceof Error ? error.message : String(error)
+    }`;
+    return { tried: [], failures: [] };
+  }
+  if (names.length === 0) return { tried: [], failures: [] };
+
+  logger
+    .info`Restoring ${names.length} pinned extension(s) missing on disk or at another version: ${
+    names.join(", ")
+  }`;
+  const remedy = deps.remedy ??
+    "Run 'swamp extension install --server <url>' to retry.";
+  let data: ExtensionInstallData;
+  try {
+    data = await deps.install(new Set(names), deps.signal);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    if (deps.logFailures !== false) {
+      logger.warn`Could not restore pinned extensions ${
+        names.join(", ")
+      }: ${reason}. ${remedy}`;
+    }
+    return {
+      tried: names,
+      failures: [
+        `Could not restore pinned extensions ${
+          names.join(", ")
+        }: ${reason}. ${remedy}`,
+      ],
+    };
+  }
+  const restored = data.entries.filter((e) => e.status !== "failed").length;
+  if (restored > 0) {
+    logger.info`Restored ${restored} pinned extension(s)`;
+  }
+  const failures: string[] = [];
+  for (const entry of data.entries) {
+    if (entry.status === "failed") {
+      const reason = entry.error ?? "unknown error";
+      if (deps.logFailures !== false) {
+        logger
+          .warn`Could not restore ${entry.name}@${entry.version}: ${reason}. ${remedy}`;
+      }
+      failures.push(
+        `Could not restore ${entry.name}@${entry.version}: ${reason}. ${remedy}`,
+      );
+    }
+  }
+  return { tried: names, failures };
+}
+
+// boot waits for the restore before it listens: a lookup or checksum unanswered
+// for this long ends it; a download, which may run long, has its own timeout
+export const PINNED_RESTORE_REQUEST_MS = 20_000;
+
+/** no lockfile transaction: it takes no global lock or writer lease and publishes nothing */
+export function createPinnedExtensionInstaller(
+  repoDir: string,
+  lockfilePath: string,
+  requestMs = PINNED_RESTORE_REQUEST_MS,
+): (
+  names: ReadonlySet<string>,
+  signal?: AbortSignal,
+) => Promise<ExtensionInstallData> {
+  return async (names, signal) => {
+    const logger = getSwampLogger(["serve", "extension", "restore"]);
+    const stalled = new AbortController();
+    let timedOut = false;
+    const stop = () => stalled.abort();
+    if (signal?.aborted) stalled.abort();
+    signal?.addEventListener("abort", stop, { once: true });
+    const timed = async <T>(request: () => Promise<T>): Promise<T> => {
+      const timer = setTimeout(() => {
+        timedOut = true;
+        stalled.abort();
+      }, requestMs);
+      try {
+        return await request();
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    try {
+      return await installPinned(
+        repoDir,
+        lockfilePath,
+        names,
+        stalled.signal,
+        timed,
+      );
+    } finally {
+      signal?.removeEventListener("abort", stop);
+      if (timedOut) {
+        logger
+          .warn`Stopped restoring pinned extensions: a registry request went unanswered for ${requestMs} ms, so serve goes on without the rest`;
+      }
+    }
+  };
+}
+
+async function installPinned(
+  repoDir: string,
+  lockfilePath: string,
+  names: ReadonlySet<string>,
+  signal: AbortSignal,
+  timed: <T>(request: () => Promise<T>) => Promise<T>,
+): Promise<ExtensionInstallData> {
+  const logger = getSwampLogger(["serve", "extension", "restore"]);
+  const deps = await createExtensionInstallDeps(repoDir, logger, {
+    lockfilePath,
+    signal,
+  });
+  const createInstallContext = deps.createInstallContext;
+  deps.createInstallContext = async (name, version) => {
+    const ctx = await createInstallContext(name, version);
+    return {
+      ...ctx,
+      getExtension: (n) => timed(() => ctx.getExtension(n)),
+      getChecksum: (n, v, ch) => timed(() => ctx.getChecksum(n, v, ch)),
+    };
+  };
+  let result: ExtensionInstallData | undefined;
+  await consumeStream(
+    extensionInstall(createLibSwampContext({ logger }), {
+      ...deps,
+      refreshFromDatastore: false,
+      onlyNames: names,
+      keepLockfileEntries: true,
+    }),
+    {
+      resolving: () => {},
+      installing: () => {},
+      migrating: () => {},
+      "orphans-pruned": () => {},
+      completed: (e) => {
+        result = e.data;
+      },
+      error: (e) => {
+        throw e.error;
+      },
+    },
+  );
+  return result ?? {
+    entries: [],
+    installed: 0,
+    migrated: 0,
+    upToDate: 0,
+    failed: 0,
+  };
 }

@@ -21,6 +21,7 @@ import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 import type { DataRecord } from "../../domain/data/data_record.ts";
 import type { DataQueryService } from "../../domain/data/data_query_service.ts";
+import { ownNamespaceTerm } from "../../domain/data/namespace.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import {
   type Binding,
@@ -31,9 +32,11 @@ import {
 } from "../../domain/models/worker/enrollment_token_model.ts";
 import {
   WORKER_MODEL_TYPE,
+  workerDefinitionName,
   WorkerStateSchema,
   type WorkerStatus,
 } from "../../domain/models/worker/worker_model.ts";
+import type { DefinitionRepository } from "../../domain/definitions/repositories.ts";
 
 const TOKEN_DATA_NAME = "token-main";
 const WORKER_STATE_DATA_NAME = "state-main";
@@ -50,6 +53,7 @@ export interface WorkerTokenListItem {
   createdAt: string;
   expiresAt: string;
   maxEnrollments: MaxEnrollments;
+  labels: Record<string, string>;
   bindingCount: number;
   bindings: Binding[];
   vaultName: string;
@@ -78,6 +82,8 @@ export interface WorkerListItem {
   lastSeenAt: string;
   capacity: number;
   activeDispatchIds: string[];
+  /** the event sources it runs; absent only from an older serve's reply */
+  eventSources?: string[];
   disconnectedAt?: string;
 }
 
@@ -105,10 +111,13 @@ export type WorkerListEvent =
 export interface WorkerListDeps {
   query: (predicate: string) => Promise<DataRecord[]>;
   now?: () => number;
+  /** with it, a record under another id than the definition holding its name is a peer's orphan and is left out */
+  namedDefinitionId?: (definitionName: string) => Promise<string | null>;
 }
 
 export function createWorkerListDeps(
   dataQueryService: DataQueryService,
+  definitionRepo?: DefinitionRepository,
 ): WorkerListDeps {
   return {
     query: async (predicate) => {
@@ -117,6 +126,31 @@ export function createWorkerListDeps(
       });
       return results as DataRecord[];
     },
+    ...(definitionRepo === undefined ? {} : {
+      namedDefinitionId: async (definitionName: string) =>
+        (await definitionRepo.findByName(WORKER_MODEL_TYPE, definitionName))
+          ?.id ?? null,
+    }),
+  };
+}
+
+export interface WorkerTokenListDeps {
+  query: (predicate: string) => Promise<DataRecord[]>;
+  /** tokens are listed only for the namespace whose vault holds their secrets */
+  namespace: string;
+  now?: () => number;
+}
+
+export function createWorkerTokenListDeps(
+  dataQueryService: Pick<DataQueryService, "query">,
+  namespace: string,
+): WorkerTokenListDeps {
+  return {
+    namespace,
+    query: async (predicate) =>
+      await dataQueryService.query(predicate, {
+        loadAttributes: true,
+      }) as DataRecord[],
   };
 }
 
@@ -136,7 +170,7 @@ export function effectiveTokenState(
 
 export async function* workerTokenList(
   _ctx: LibSwampContext,
-  deps: WorkerListDeps,
+  deps: WorkerTokenListDeps,
 ): AsyncGenerator<WorkerTokenListEvent> {
   yield* withGeneratorSpan(
     "swamp.worker.token.list",
@@ -146,7 +180,8 @@ export async function* workerTokenList(
       try {
         const records = await deps.query(
           `modelType == "${ENROLLMENT_TOKEN_MODEL_TYPE.normalized}" && ` +
-            `name == "${TOKEN_DATA_NAME}"`,
+            `name == "${TOKEN_DATA_NAME}" && ` +
+            ownNamespaceTerm(deps.namespace),
         );
         const nowMs = (deps.now ?? Date.now)();
         const tokens: WorkerTokenListItem[] = [];
@@ -165,6 +200,7 @@ export async function* workerTokenList(
             createdAt: token.createdAt,
             expiresAt: token.expiresAt,
             maxEnrollments: token.maxEnrollments,
+            labels: token.labels ?? {},
             bindingCount: token.bindings.length,
             bindings: token.bindings,
             vaultName: token.vaultName,
@@ -205,10 +241,24 @@ export async function* workerList(
             `name == "${WORKER_STATE_DATA_NAME}"`,
         );
         const allWorkers: WorkerListItem[] = [];
+        const namedIds = new Map<string, Promise<string | null>>();
+        const namedId = (definitionName: string) => {
+          let id = namedIds.get(definitionName);
+          if (id === undefined) {
+            // a failed lookup lists the record, as a listing without one does
+            id = deps.namedDefinitionId!(definitionName).catch(() => null);
+            namedIds.set(definitionName, id);
+          }
+          return id;
+        };
         for (const record of records) {
           const parsed = WorkerStateSchema.safeParse(record.attributes);
           if (!parsed.success) continue;
           const state = parsed.data;
+          if (deps.namedDefinitionId !== undefined) {
+            const named = await namedId(workerDefinitionName(state.name));
+            if (named !== null && named !== record.modelId) continue;
+          }
           allWorkers.push({
             name: state.name,
             tokenName: state.tokenName,
@@ -221,6 +271,9 @@ export async function* workerList(
             lastSeenAt: state.lastSeenAt,
             capacity: state.capacity ?? 1,
             activeDispatchIds: state.activeDispatchIds ?? [],
+            eventSources: state.status === "disconnected"
+              ? []
+              : [...(state.eventSources ?? [])].sort(),
             // A reconnected worker can carry a stale disconnectedAt; only a
             // disconnected one reports it.
             ...(state.status === "disconnected" &&

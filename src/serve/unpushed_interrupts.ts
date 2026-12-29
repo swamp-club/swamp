@@ -26,6 +26,7 @@
 import { atomicWriteTextFile } from "../infrastructure/persistence/atomic_write.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import { isUuid } from "../domain/models/model_lookup.ts";
+import { suspendedOverCutOff } from "../domain/workflows/run_interruption.ts";
 import type { WorkflowRun } from "../domain/workflows/workflow_run.ts";
 import {
   createWorkflowId,
@@ -132,7 +133,9 @@ export async function markedRunsStillRunning(
     const id = createWorkflowId(workflowId);
     try {
       const run = await findById(id, createWorkflowRunId(runId));
-      if (run?.status === "running") found.push({ run, workflowId: id });
+      if (run?.status === "running" || run?.status === "suspended") {
+        found.push({ run, workflowId: id });
+      }
     } catch (error) {
       logger.warn("Boot: could not read workflow run {runId}: {error}", {
         runId,
@@ -140,7 +143,10 @@ export async function markedRunsStillRunning(
       });
     }
   }
-  return found;
+  const all = found.map(({ run }) => run);
+  return found.filter(({ run }) =>
+    run.status === "running" || suspendedOverCutOff(run, all)
+  );
 }
 
 function parseRuns(text: string): UnpushedRun[] | undefined {

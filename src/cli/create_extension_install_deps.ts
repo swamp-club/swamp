@@ -26,7 +26,11 @@ import { ExtensionApiClient } from "../infrastructure/http/extension_api_client.
 import { loadIdentity } from "./load_identity.ts";
 import type { ExtensionInstallDeps } from "../libswamp/extensions/install.ts";
 import { LockfileRepository } from "../infrastructure/persistence/lockfile_repository.ts";
-import { resolveServerUrl } from "../libswamp/extensions/pull.ts";
+import {
+  resolveServerUrl,
+  versionDependencies,
+} from "../libswamp/extensions/pull.ts";
+import { resolveExtensionInstallPolicy } from "../libswamp/extensions/trust.ts";
 import { resolveManagedLockfileForWrite } from "./repo_context.ts";
 import { createDefaultExtensionArchiveCache } from "../infrastructure/persistence/extension_archive_cache.ts";
 
@@ -35,6 +39,8 @@ export async function createExtensionInstallDeps(
   logger: Logger,
   options?: {
     lockfilePath?: string;
+    /** aborts every registry request the installs make */
+    signal?: AbortSignal;
   },
 ): Promise<ExtensionInstallDeps> {
   // Absolutize up front. Downstream code joins `repoDir` with relative
@@ -76,9 +82,11 @@ export async function createExtensionInstallDeps(
     repoDir: absoluteRepoDir,
     skillsDirsRelative,
     createInstallContext: async (_name, _version) => ({
-      getExtension: (n) => client.getExtension(n, apiKey),
-      downloadArchive: (n, v, ch) => client.downloadArchive(n, v, apiKey, ch),
-      getChecksum: (n, v, ch) => client.getChecksum(n, v, apiKey, ch),
+      getExtension: (n) => client.getExtension(n, apiKey, options?.signal),
+      downloadArchive: (n, v, ch) =>
+        client.downloadArchive(n, v, apiKey, ch, options?.signal),
+      getChecksum: (n, v, ch) =>
+        client.getChecksum(n, v, apiKey, ch, options?.signal),
       archiveCache,
       logger,
       lockfileRepository: await LockfileRepository.create(lockfilePath),
@@ -87,6 +95,8 @@ export async function createExtensionInstallDeps(
       force: true,
       alreadyPulled: new Set(),
       depth: 0,
+      installPolicy: await resolveExtensionInstallPolicy(absoluteRepoDir),
+      getVersionDependencies: versionDependencies(client, apiKey),
     }),
   };
 }

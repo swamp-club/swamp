@@ -458,3 +458,49 @@ Deno.test("createCommandTelemetry: a type the caller names can add concealment b
     assertEquals(JSON.stringify(data).includes("acme-slack"), false);
   });
 });
+
+Deno.test("createCommandTelemetry: sends the resolved type, normalized, on success and failure", async () => {
+  await withActiveService(async (repo) => {
+    const ok = createCommandTelemetry(TARGET);
+    assertExists(ok);
+    ok.resolveType("@Swamp/Agent-Sessions");
+    await ok.finish(null);
+
+    const failed = createCommandTelemetry(TARGET);
+    assertExists(failed);
+    failed.resolveType("@swamp/agent-sessions");
+    await failed.finish(new Error("assess failed"));
+
+    const [first, second] = repo.saved.map((entry) => entry.toData());
+    assertEquals(first.modelType, "@swamp/agent-sessions");
+    assertEquals(second.modelType, "@swamp/agent-sessions");
+    assertEquals(second.result.errorMessage, "assess failed");
+  });
+});
+
+Deno.test("createCommandTelemetry: a concealed run sends its type with no error message", async () => {
+  await withActiveService(async (repo) => {
+    const telemetry = createCommandTelemetry({
+      modelName: "payroll-admins",
+      methodName: "add-member",
+    });
+    assertExists(telemetry);
+    telemetry.resolveType("swamp/group");
+    await telemetry.finish(new Error("Group 'payroll-admins' does not exist"));
+
+    const data = repo.saved[0].toData();
+    assertEquals(data.modelType, "swamp/group");
+    assertEquals(data.result.errorMessage, undefined);
+  });
+});
+
+Deno.test("createCommandTelemetry: a hinted type that never resolved is not sent", async () => {
+  await withActiveService(async (repo) => {
+    const telemetry = createCommandTelemetry(TARGET);
+    assertExists(telemetry);
+    telemetry.hintType("@acme/typo");
+    await telemetry.finish(new UserError("Unknown type"));
+
+    assertEquals("modelType" in repo.saved[0].toData(), false);
+  });
+});

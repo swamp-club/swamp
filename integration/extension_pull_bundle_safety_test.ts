@@ -285,6 +285,8 @@ async function pull(
       repoDir,
       force: false,
       outputMode,
+      installPolicy: null,
+      findMissing: undefined,
       alreadyPulled: new Set(),
       depth: 0,
       // An upgrade asks before replacing the installed version.

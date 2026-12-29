@@ -23,15 +23,11 @@ import type { Definition, DefinitionId } from "../definitions/definition.ts";
 import { createDefinitionId } from "../definitions/definition.ts";
 import type { DefinitionRepository } from "../definitions/repositories.ts";
 import { wordedText, wordedUserError } from "../behavior_wording.ts";
+import { isUuid } from "./uuid.ts";
 
-const UUID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+export { isUuid };
 
 const PARTIAL_ID_PATTERN = /^[0-9a-f-]{3,}$/i;
-
-export function isUuid(value: string): boolean {
-  return UUID_PATTERN.test(value);
-}
 
 export function isPartialId(value: string): boolean {
   return PARTIAL_ID_PATTERN.test(value);
@@ -169,6 +165,51 @@ export async function findDefinitionByIdOrName(
   return findDefinitionByIdGlobal(definitionRepo, idOrName);
 }
 
+/**
+ * fetches a missing auto-definition from the datastore into the local copy;
+ * only "changed" is worth a second lookup, and "unreachable" means a miss
+ * proves nothing about the datastore
+ */
+export type AutoDefinitionRecovery = (
+  target: { type?: ModelType; name?: string },
+) => Promise<"changed" | "unchanged" | "unreachable">;
+
+export async function findDefinitionByIdOrNameRecovering(
+  definitionRepo: DefinitionRepository,
+  idOrName: string,
+  recover: AutoDefinitionRecovery | undefined,
+  type?: ModelType,
+  onUnreachable?: () => void,
+  findByName?: (name: string) => Promise<DefinitionLookupResult | null>,
+): Promise<DefinitionLookupResult | null> {
+  const found = await findDefinitionByIdOrName(
+    definitionRepo,
+    idOrName,
+    findByName,
+  );
+  if (found || !recover) return found;
+  const target = isUuid(idOrName) ? { type } : { type, name: idOrName };
+  const outcome = await recover(target);
+  if (outcome === "unreachable") onUnreachable?.();
+  if (outcome !== "changed") return null;
+  return await findDefinitionByIdOrName(definitionRepo, idOrName, findByName);
+}
+
+/**
+ * reads the repository's name index when one is attached, accepting its
+ * staleness for a file rewritten in place; without one it walks
+ */
+export function findDefinitionByIdOrNameIndexed(
+  definitionRepo: DefinitionRepository,
+  idOrName: string,
+): Promise<DefinitionLookupResult | null> {
+  return findDefinitionByIdOrName(
+    definitionRepo,
+    idOrName,
+    (name) => findByNameFromIndex(definitionRepo, name),
+  );
+}
+
 export async function findDefinitionOfTypeByIdOrName(
   definitionRepo: DefinitionRepository,
   type: ModelType,
@@ -177,6 +218,67 @@ export async function findDefinitionOfTypeByIdOrName(
   const byName = await definitionRepo.findByName(type, idOrName);
   if (byName || !isUuid(idOrName)) return byName;
   return definitionRepo.findById(type, createDefinitionId(idOrName));
+}
+
+// the type the file declares decides, so the spelling a caller used to find
+// it never changes how it is authorized; a file declaring another type is a miss
+function declaredOfType(
+  definition: Definition | null,
+  type: ModelType,
+): DefinitionLookupResult | null {
+  if (!definition) return null;
+  const declared = definition.type ? ModelType.create(definition.type) : type;
+  return declared.normalized === type.normalized
+    ? { definition, type: declared }
+    : null;
+}
+
+/**
+ * by id within one type; ids are not unique, so with expectedName only the
+ * definition of that type with both the name and the id is accepted. A miss
+ * scans every definition, so a caller probing many owners turns it off.
+ */
+export async function findTypedDefinitionById(
+  definitionRepo: DefinitionRepository,
+  type: ModelType,
+  id: string,
+  expectedName?: string,
+  options: { scanOnMiss?: boolean } = {},
+): Promise<DefinitionLookupResult | null> {
+  if (!isUuid(id)) return null;
+  const definitionId = createDefinitionId(id);
+  const inTypeDirectory = expectedName !== undefined
+    ? declaredOfType(await definitionRepo.findByName(type, expectedName), type)
+    : declaredOfType(await definitionRepo.findById(type, definitionId), type);
+  if (inTypeDirectory?.definition.id === definitionId) return inTypeDirectory;
+  if (options.scanOnMiss === false) return null;
+  // a file filed under another type's directory still answers for the type it
+  // declares; the scan by id runs only on a miss
+  for (const found of await findDefinitionsByIdGlobal(definitionRepo, id)) {
+    const declared = found.definition.type
+      ? ModelType.create(found.definition.type)
+      : found.type;
+    if (
+      declared.equals(type) &&
+      (expectedName === undefined || found.definition.name === expectedName)
+    ) {
+      return { definition: found.definition, type: declared };
+    }
+  }
+  return null;
+}
+
+export async function findTypedDefinitionByIdOrName(
+  definitionRepo: DefinitionRepository,
+  type: ModelType,
+  idOrName: string,
+): Promise<DefinitionLookupResult | null> {
+  const byName = declaredOfType(
+    await definitionRepo.findByName(type, idOrName),
+    type,
+  );
+  if (byName) return byName;
+  return await findTypedDefinitionById(definitionRepo, type, idOrName);
 }
 
 function findByNameFromIndex(

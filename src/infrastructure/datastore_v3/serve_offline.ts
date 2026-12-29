@@ -77,6 +77,11 @@ export type ServeOfflineNotice =
     readonly rejected: number;
     readonly quarantined: number;
     readonly rejectedWrites: readonly RejectedWrite[];
+    readonly waitingWrites: readonly {
+      readonly behavior: string;
+      readonly txnId: string;
+      readonly reason: string;
+    }[];
     readonly renumbered: readonly unknown[];
     readonly latest: readonly unknown[];
     readonly latestAtEnd: readonly unknown[];

@@ -23,14 +23,37 @@ type Theme = "light" | "dark" | "system";
 
 const THEME_KEY = "swamp-dashboard-theme";
 
-/** `header` sits on the page's surface, as on `/apps`, instead of the dark sidebar. */
+const browserStorage = (): Storage => localStorage;
+
+function readTheme(storage: () => Storage): Theme {
+  try {
+    const stored = storage().getItem(THEME_KEY);
+    return stored === "light" || stored === "dark" ? stored : "system";
+  } catch {
+    return "system";
+  }
+}
+
+function writeTheme(storage: () => Storage, theme: Theme): void {
+  try {
+    storage().setItem(THEME_KEY, theme);
+  } catch {
+    // Storage blocked: the choice lasts for this page load only.
+  }
+}
+
+/**
+ * `header` sits on the page's surface, as on `/apps`, instead of the dark sidebar.
+ * `storage` is the browser's unless a test passes its own.
+ */
 export function ThemeToggle(
-  { placement = "sidebar" }: { placement?: "sidebar" | "header" } = {},
+  { placement = "sidebar", storage = browserStorage }: {
+    placement?: "sidebar" | "header";
+    storage?: () => Storage;
+  } = {},
 ) {
   const header = placement === "header";
-  const [theme, setTheme] = useState<Theme>(
-    () => (localStorage.getItem(THEME_KEY) as Theme) ?? "system",
-  );
+  const [theme, setTheme] = useState<Theme>(() => readTheme(storage));
 
   useEffect(() => {
     if (theme === "system") {
@@ -38,8 +61,8 @@ export function ThemeToggle(
     } else {
       document.documentElement.setAttribute("data-theme", theme);
     }
-    localStorage.setItem(THEME_KEY, theme);
-  }, [theme]);
+    writeTheme(storage, theme);
+  }, [theme, storage]);
 
   const buttons: { t: Theme; label: string }[] = [
     { t: "light", label: "☀" },
@@ -49,42 +72,17 @@ export function ThemeToggle(
 
   return (
     <div
-      className="theme-toggle"
-      style={{
-        display: "flex",
-        background: header ? "var(--bg)" : "rgba(255,255,255,0.06)",
-        border: header ? "1px solid var(--border)" : undefined,
-        borderRadius: 6,
-        padding: 2,
-        margin: header ? 0 : "0 8px 16px",
-        minWidth: header ? 96 : undefined,
-      }}
+      className={`theme-toggle${header ? " theme-toggle--header" : ""}`}
     >
       {buttons.map(({ t, label }) => (
         <button
           type="button"
           key={t}
+          className="theme-toggle-button"
           onClick={() => setTheme(t)}
           title={t}
           aria-label={`${t} theme`}
           aria-pressed={theme === t}
-          style={{
-            flex: 1,
-            padding: "5px 0",
-            border: "none",
-            background: theme === t
-              ? header ? "var(--surface)" : "rgba(255,255,255,0.1)"
-              : "transparent",
-            color: theme === t
-              ? header ? "var(--text)" : "var(--sidebar-text-active)"
-              : header
-              ? "var(--text-3)"
-              : "var(--sidebar-text)",
-            cursor: "pointer",
-            borderRadius: 4,
-            fontSize: "0.85rem",
-            lineHeight: 1,
-          }}
         >
           {label}
         </button>

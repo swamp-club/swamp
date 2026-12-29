@@ -30,6 +30,7 @@ import {
   findWorkflowById,
   findWorkflowByIdOrName,
   latestRunForWorkflow,
+  workflowsSharingId,
 } from "./workflow_lookup.ts";
 
 function workflow(name: string): Workflow {
@@ -172,4 +173,24 @@ Deno.test("createLatestRunResolver: an unknown workflow is a UserError, and a pa
     "Workflow not found: ../deploy",
   );
   assertEquals(repo.idLookups, []);
+});
+
+Deno.test("workflowsSharingId: returns only the other workflows with the id, with or without findAllById", async () => {
+  const original = workflow("original");
+  const copy = Workflow.fromData({ ...original.toData(), name: "copy" });
+  const all = [original, copy, workflow("unrelated")];
+  const names = (found: Workflow[]) => found.map((w) => w.name);
+  const findAll = () => Promise.resolve(all);
+  assertEquals(names(await workflowsSharingId({ findAll }, original)), [
+    "copy",
+  ]);
+  assertEquals(
+    names(
+      await workflowsSharingId({
+        findAll: () => Promise.reject(new Error("not asked")),
+        findAllById: (id) => Promise.resolve(all.filter((w) => w.id === id)),
+      }, original),
+    ),
+    ["copy"],
+  );
 });

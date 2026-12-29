@@ -31,6 +31,7 @@ import {
   extractFieldsWithMetadata,
   type FieldMetadata,
   findValuesWithMetadata,
+  keyReachesMetadata,
   schemaHoldsMetadata,
   type ValueWithMetadata,
 } from "./zod_field_metadata.ts";
@@ -266,6 +267,54 @@ export function findSensitiveValues(
       value,
       ...(rawInput ? { rawInput } : {}),
     }));
+}
+
+/** the widest reading, for a rule that must refuse rather than miss a value */
+export function findSensitiveArgumentValues(
+  schema: z.ZodTypeAny,
+  args: Record<string, unknown>,
+  options: { anyMember?: boolean } = {},
+): ValueWithMetadata[] {
+  return findValuesWithMetadata(schema, args, isSensitive, {
+    rawInputs: true,
+    reportRoot: true,
+    // a run resolves an expression, and parses JSON text, to any shape
+    fitsAny: (value) =>
+      options.anyMember === true || (typeof value === "string" &&
+        (scanExpressions(value).length > 0 || /^\s*[[{]/.test(value))),
+  });
+}
+
+/** whether an argument of this name may be, or hold, a sensitive field */
+export function isSensitiveArgument(
+  schema: z.ZodTypeAny,
+  name: string,
+): boolean {
+  return keyReachesMetadata(schema, name, isSensitive);
+}
+
+/**
+ * a record loses each key that holds anything sensitive; any other shape with
+ * a sensitive part, a schema sensitive at its root, or a transform that could
+ * have moved a sensitive value, is withheld whole
+ */
+export function withoutSensitiveArguments(
+  schema: z.ZodTypeAny | undefined,
+  value: unknown,
+): unknown {
+  if (!schema) return value;
+  const found = findValuesWithMetadata(schema, value, isSensitive, {
+    reportRoot: true,
+    transformed: true,
+  });
+  if (found.length === 0) return value;
+  const isRecord = typeof value === "object" && value !== null &&
+    !Array.isArray(value);
+  if (!isRecord || found.some(({ keys }) => keys.length === 0)) return null;
+  const withheld = new Set(found.map(({ keys }) => keys[0]));
+  return Object.fromEntries(
+    Object.entries(value).filter(([key]) => !withheld.has(key)),
+  );
 }
 
 export function literalSensitiveGlobalArgsMessage(paths: string[]): string {

@@ -85,8 +85,9 @@ the release workflow checks all five before anything uploads.
 
 Each limit is a release build's size plus about 15 MB, in megabytes (1,000,000
 bytes). Release builds are bundled, with their source maps embedded; the
-unbundled `--no-bundle` build of the same commit is about 4 MB larger and still
-fits, so rolling back the default needs no limit change. A release build includes the dashboard, which `verify-build` does not
+unbundled `--no-bundle` build of the same commit is about 32 MB larger, because
+it embeds the whole folder of every package in `INLINED_NPM_PACKAGES`, so
+rolling back the default raises every limit in the same change. A release build includes the dashboard, which `verify-build` does not
 build, so set limits from
 `deno run build-dashboard && deno run compile --target <target>`. When a size
 increase is intended, raise the limit in the same change so reviewers see it. A
@@ -99,32 +100,67 @@ deno task check-binary-size x86_64-apple-darwin=dist/swamp-darwin-x86_64
 
 # Test shards
 
-`scripts/test_shards.ts` runs the whole suite as several `deno test` processes,
-with the `test` task's flags, and reports one combined result. `verify-build`
-uses it. Test files that run in one process contend on process-wide locks, so
-smaller processes finish sooner and use less CPU. It runs one shard per 8 cores,
-up to 4, and gives each shard its own temp directory. A run fails when any shard
-fails or leaves temp entries behind. With one shard, and on Windows, it runs
-plain `deno test` over what the config includes. Before any shard starts it runs
-the `test-deps` task, and stops if that fails: the `test` task reads npm
-packages from a local `node_modules` (`--node-modules-dir=manual`), because a
-Worker that resolves npm through Deno's process-wide npm resolver can hang
-there, and every later one with it.
+`scripts/test_shards.ts` runs the whole suite as many `deno test` processes, with
+the `test` task's flags, and reports one combined result. `verify-build` uses
+it. A run fails when any process fails or leaves temp entries behind, and it
+refuses to start unless its plan runs every test file exactly once. Before any
+test starts it runs the `test-deps` task, and stops if that fails: the `test`
+task reads npm packages from a local `node_modules` (`--node-modules-dir=manual`),
+because a Worker that resolves npm through Deno's process-wide npm resolver can
+hang there, and every later one with it.
 
-A file in `OWN_PROCESS_FILES` always runs in a `deno test` process of its own,
-beside the shards, so a stalled Worker load in it cannot fail other files'
-tests. The single-shard run leaves it out with
-`--ignore`, which repeats every configured exclude, because Deno's `--ignore`
-replaces the config's `test.exclude`.
+Which process a file runs in depends on its recorded time:
 
-Shards are balanced by `scripts/test_shard_weights.json`, the recorded test
-seconds of each file over 3 s. A file it does not list counts as fast. Stale
-weights only make the balance worse; every test file still runs. Refresh them
-when a shard keeps finishing well after the others:
+- **Heavy files** (`HEAVY_SECONDS` or more) and `OWN_PROCESS_FILES` each get a
+  process of their own. Files in one process contend on process-wide locks, and
+  a stalled Worker load in one can fail the others' tests.
+- **Small files**, those with no recorded time, are grouped: about 20 load into
+  one module graph, so they share global state. The group comes from a hash of
+  the path, so adding a file changes one group.
+- **The rest** share processes, but each keeps a module graph of its own.
+
+Heavy files start longest first, one per core up to 16. The processes that share
+run beside them, at most two at once, because each takes several times the
+memory of a heavy file's. `--shards <n>` lowers the total. With `--shards 1`, on
+Windows and below four cores, it runs plain `deno test` over what the config
+includes. That run leaves the `OWN_PROCESS_FILES` out with `--ignore`, which
+repeats every configured exclude, because Deno's `--ignore` replaces the
+config's `test.exclude`.
+
+## When a test fails only in a group
+
+The summary names the files to run alone. One that passes alone relies on global
+state another file changed. Prefer restoring the state in the test that changes
+it; otherwise add the file to `ISOLATED_FILES`. A file that reconfigures LogTape
+is found by its source and never grouped. The scheduled flaky-test job runs
+every file ungrouped, so it finds a test that passes only because of its group.
+
+## Temp files
+
+Temp files are kept in memory, because the suite's cost is largely disk syncs:
+
+- **Linux**: a private, size-capped tmpfs made with `bwrap`. The memory is freed
+  when the run ends, even by SIGKILL.
+- **macOS**: a RAM disk under `/Volumes/swamp-ts-*`. A run that is force-killed
+  leaves its disk attached, and the next run detaches it.
+
+The runner starts a copy of itself to run the tests there. The copy stops them
+when the runner ends, however it ends.
+
+The normal temp dir is used instead, and the run says so, when neither can be
+made or when free memory is under twice the cap. Tests that make short socket
+paths under `/tmp` always write to disk.
+
+## Weights
+
+`scripts/test_shard_weights.json` holds the recorded test seconds of each file
+over 1 s. Stale weights only make a run slower; every test file still runs.
+Refresh them on a quiet machine when a run's slowest processes are not its
+heaviest files. Recording turns grouping off:
 
 ```sh
 deno task test-shards                        # the whole suite
-deno task test-shards --no-check --shards 2  # extra flags go to deno test
+deno task test-shards --no-check --shards 2  # at most 2 processes at once
 deno task test-shards --record-weights       # rewrite the weights from this run
 ```
 

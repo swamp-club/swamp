@@ -20,10 +20,11 @@
 import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import {
   assertModelsDirEnvConsistent,
-  checkForMissingPulledExtensions,
+  checkPulledExtensionsOnDisk,
   commandNeedsLoaderSetup,
   type DeferredWarning,
   defersExtensionCatalog,
+  emitDeferredWarnings,
   isDispatchRunnerCommand,
   isHookCommand,
   isLocalhostUrl,
@@ -60,6 +61,7 @@ import {
   withMockedEnv,
 } from "../infrastructure/persistence/path_test_helpers.ts";
 import { UserError } from "../domain/errors.ts";
+import type { Logger } from "@logtape/logtape";
 
 Deno.test("resolveModelsDir returns default 'extensions/models' when no config", () => {
   withMockedEnv(
@@ -526,6 +528,48 @@ Deno.test("commandNeedsLoaderSetup returns false for empty args (bare swamp)", (
   assertEquals(commandNeedsLoaderSetup([]), false);
 });
 
+Deno.test("commandNeedsLoaderSetup returns false for a cross-workspace behavior or workflow search", () => {
+  for (
+    const args of [
+      ["behavior", "search", "--all-workspaces"],
+      ["behavior", "search", "aws", "--workspace", "infra"],
+      ["behavior", "search", "--workspace=infra"],
+      ["behavior", "list", "--all-workspaces"],
+      ["behaviour", "search", "--all-workspaces"],
+      ["behaviour", "list", "--workspace=infra"],
+      ["model", "search", "--workspace", "infra", "--json"],
+      ["model", "list", "--workspace=infra"],
+      ["workflow", "search", "--all-workspaces"],
+      ["workflow", "search", "deploy", "--workspace", "infra"],
+      ["workflow", "search", "--workspace=infra"],
+      ["workflow", "search", "--workspace", "infra", "--json"],
+      ["workflow", "list", "--all-workspaces"],
+      ["workflow", "list", "--workspace=infra"],
+    ]
+  ) {
+    assertEquals(commandNeedsLoaderSetup(args), false, args.join(" "));
+  }
+});
+
+Deno.test("commandNeedsLoaderSetup still sets up loaders for a current-repo search", () => {
+  assertEquals(commandNeedsLoaderSetup(["behavior", "search", "aws"]), true);
+  assertEquals(commandNeedsLoaderSetup(["model", "search", "--all"]), true);
+  assertEquals(
+    commandNeedsLoaderSetup(["behavior", "get", "x", "--workspace", "infra"]),
+    true,
+  );
+  assertEquals(commandNeedsLoaderSetup(["workflow", "search", "deploy"]), true);
+  assertEquals(commandNeedsLoaderSetup(["workflow", "list"]), true);
+  assertEquals(
+    commandNeedsLoaderSetup(["workflow", "get", "x", "--workspace", "infra"]),
+    true,
+  );
+  assertEquals(
+    commandNeedsLoaderSetup(["workflow", "run", "x", "--workspace", "infra"]),
+    true,
+  );
+});
+
 Deno.test("commandNeedsLoaderSetup returns false for help", () => {
   assertEquals(commandNeedsLoaderSetup(["help"]), false);
 });
@@ -695,6 +739,56 @@ Deno.test("shouldSuppressMissingExtensionsWarning: does not suppress for extensi
   assertEquals(
     shouldSuppressMissingExtensionsWarning(
       extractCommandInfo(["extension", "pull"]),
+      missingPulledWarning,
+    ),
+    false,
+  );
+});
+
+Deno.test("shouldSuppressMissingExtensionsWarning: suppresses the stale-version warning for extension install only", () => {
+  const stale: DeferredWarning = {
+    kind: "extensions",
+    file: "/repo/upstream_extensions.json",
+    error:
+      "1 pulled extension(s) on disk do not match the lockfile version: @a/b (on disk 1, lockfile pins 2). Run 'swamp extension install' to install the pinned versions.",
+  };
+  assertEquals(
+    shouldSuppressMissingExtensionsWarning(
+      extractCommandInfo(["extension", "install"]),
+      stale,
+    ),
+    true,
+  );
+  assertEquals(
+    shouldSuppressMissingExtensionsWarning(
+      extractCommandInfo(["extension", "pull"]),
+      stale,
+    ),
+    false,
+  );
+});
+
+Deno.test("shouldSuppressMissingExtensionsWarning: hides the unresolved datastore extension warning during pull and a named update only", () => {
+  const datastore: DeferredWarning = {
+    kind: "extensions",
+    file: "/repo/.swamp/config/upstream_extensions.json",
+    error:
+      "The pulled extension for the @a/store datastore, @a/store, is 2025.12.01.1 on disk but the lockfile pins 2026.01.01.1, and the datastore cannot be resolved. Run 'swamp extension pull @a/store@2026.01.01.1 --force' to reinstall it; 'swamp extension install' cannot run until the datastore resolves.",
+  };
+  const hidden = (args: string[]) =>
+    shouldSuppressMissingExtensionsWarning(extractCommandInfo(args), datastore);
+  assertEquals(hidden(["extension", "pull", "@a/store@2026.01.01.1"]), true);
+  assertEquals(hidden(["extension", "update", "@a/store"]), true);
+  // a bare update refuses while the base is unresolved, and install cannot run
+  assertEquals(hidden(["extension", "update"]), false);
+  assertEquals(hidden(["extension", "install"]), false);
+  assertEquals(hidden(["model", "method", "run"]), false);
+});
+
+Deno.test("shouldSuppressMissingExtensionsWarning: a named update leaves the missing-files warning visible", () => {
+  assertEquals(
+    shouldSuppressMissingExtensionsWarning(
+      extractCommandInfo(["extension", "update", "@a/b"]),
       missingPulledWarning,
     ),
     false,
@@ -1183,7 +1277,7 @@ async function withRepoDir(fn: (dir: string) => Promise<void>): Promise<void> {
 const pulledFile = (name: string) =>
   `.swamp/pulled-extensions/${name}/manifest.yaml`;
 
-Deno.test("checkForMissingPulledExtensions: warns for a shared entry gone from disk, naming install", async () => {
+Deno.test("checkPulledExtensionsOnDisk: warns for a shared entry gone from disk, naming install", async () => {
   await withRepoDir(async (dir) => {
     const lockfile = join(dir, "upstream_extensions.json");
     await Deno.writeTextFile(
@@ -1203,7 +1297,7 @@ Deno.test("checkForMissingPulledExtensions: warns for a shared entry gone from d
     );
     const warnings: DeferredWarning[] = [];
 
-    await checkForMissingPulledExtensions(
+    await checkPulledExtensionsOnDisk(
       dir,
       lockfile,
       undefined,
@@ -1219,7 +1313,7 @@ Deno.test("checkForMissingPulledExtensions: warns for a shared entry gone from d
   });
 });
 
-Deno.test("checkForMissingPulledExtensions: a shared entry gone from disk awaits the auto-resolver when a transitional lockfile exists", async () => {
+Deno.test("checkPulledExtensionsOnDisk: a shared entry gone from disk awaits the auto-resolver when a transitional lockfile exists", async () => {
   await withRepoDir(async (dir) => {
     const lockfile = join(dir, "cache", "upstream_extensions.json");
     const local = join(dir, ".swamp", "config", "upstream_extensions.json");
@@ -1236,7 +1330,7 @@ Deno.test("checkForMissingPulledExtensions: a shared entry gone from disk awaits
     );
     const warnings: DeferredWarning[] = [];
 
-    await checkForMissingPulledExtensions(
+    await checkPulledExtensionsOnDisk(
       dir,
       lockfile,
       local,
@@ -1245,4 +1339,205 @@ Deno.test("checkForMissingPulledExtensions: a shared entry gone from disk awaits
 
     assertEquals(warnings, []);
   });
+});
+
+async function writePulledManifest(
+  dir: string,
+  name: string,
+  version: string,
+): Promise<void> {
+  const path = join(dir, pulledFile(name));
+  await Deno.mkdir(join(path, ".."), { recursive: true });
+  await Deno.writeTextFile(path, `name: '${name}'\nversion: ${version}\n`);
+}
+
+Deno.test("checkPulledExtensionsOnDisk: warns for a shared entry whose on-disk version differs from the pin, naming install and both versions", async () => {
+  await withRepoDir(async (dir) => {
+    const lockfile = join(dir, "upstream_extensions.json");
+    await writePulledManifest(dir, "@a/stale", "2026.05.26.1");
+    await writePulledManifest(dir, "@a/current", "2026.10.23.1");
+    await Deno.writeTextFile(
+      lockfile,
+      JSON.stringify({
+        "@a/stale": {
+          version: "2026.10.23.1",
+          pulledAt: "x",
+          files: [pulledFile("@a/stale")],
+        },
+        "@a/current": {
+          version: "2026.10.23.1",
+          pulledAt: "x",
+          files: [pulledFile("@a/current")],
+        },
+      }),
+    );
+    const warnings: DeferredWarning[] = [];
+
+    await checkPulledExtensionsOnDisk(
+      dir,
+      lockfile,
+      undefined,
+      (w) => warnings.push(w),
+    );
+
+    assertEquals(warnings, [{
+      kind: "extensions",
+      file: lockfile,
+      error:
+        "1 pulled extension(s) on disk do not match the lockfile version: @a/stale (on disk 2026.05.26.1, lockfile pins 2026.10.23.1). Run 'swamp extension install' to install the pinned versions.",
+    }]);
+  });
+});
+
+Deno.test("checkPulledExtensionsOnDisk: an auto-resolved entry with a stale version names the paths to remove, not install", async () => {
+  await withRepoDir(async (dir) => {
+    const lockfile = join(dir, "cache", "upstream_extensions.json");
+    const local = join(dir, ".swamp", "config", "upstream_extensions.json");
+    await Deno.mkdir(join(dir, "cache"), { recursive: true });
+    await Deno.mkdir(join(dir, ".swamp", "config"), { recursive: true });
+    await writePulledManifest(dir, "@a/auto", "2026.05.26.1");
+    await Deno.writeTextFile(lockfile, JSON.stringify({}));
+    await Deno.writeTextFile(
+      local,
+      JSON.stringify({
+        "@a/auto": {
+          version: "2026.10.23.1",
+          pulledAt: "x",
+          files: [pulledFile("@a/auto")],
+        },
+      }),
+    );
+    const warnings: DeferredWarning[] = [];
+
+    await checkPulledExtensionsOnDisk(
+      dir,
+      lockfile,
+      local,
+      (w) => warnings.push(w),
+    );
+
+    assertEquals(warnings.length, 1);
+    assertEquals(warnings[0].file, local);
+    assertStringIncludes(
+      warnings[0].error,
+      "1 auto-resolved extension(s) on disk do not match the lockfile version: @a/auto (on disk 2026.05.26.1, lockfile pins 2026.10.23.1).",
+    );
+    assertStringIncludes(warnings[0].error, "the auto-resolver reinstalls it");
+    assertEquals(warnings[0].error.includes("swamp extension install"), false);
+  });
+});
+
+Deno.test("checkPulledExtensionsOnDisk: one call reports both missing files and a stale version", async () => {
+  await withRepoDir(async (dir) => {
+    const lockfile = join(dir, "upstream_extensions.json");
+    await writePulledManifest(dir, "@a/stale", "2026.05.26.1");
+    await Deno.writeTextFile(
+      lockfile,
+      JSON.stringify({
+        "@a/stale": {
+          version: "2026.10.23.1",
+          pulledAt: "x",
+          files: [
+            pulledFile("@a/stale"),
+            ".swamp/pulled-extensions/@a/stale/models/m.ts",
+          ],
+        },
+      }),
+    );
+    const warnings: DeferredWarning[] = [];
+
+    await checkPulledExtensionsOnDisk(
+      dir,
+      lockfile,
+      undefined,
+      (w) => warnings.push(w),
+    );
+
+    assertEquals(warnings.map((w) => w.error.split(":")[0]), [
+      "1 pulled extension(s) have missing source files",
+      "1 pulled extension(s) on disk do not match the lockfile version",
+    ]);
+  });
+});
+
+Deno.test("checkPulledExtensionsOnDisk: an unreadable lockfile reports nothing and does not throw", async () => {
+  await withRepoDir(async (dir) => {
+    const lockfile = join(dir, "upstream_extensions.json");
+    await Deno.writeTextFile(lockfile, "{ not json");
+    const warnings: DeferredWarning[] = [];
+
+    await checkPulledExtensionsOnDisk(
+      dir,
+      lockfile,
+      undefined,
+      (w) => warnings.push(w),
+    );
+
+    assertEquals(warnings, []);
+  });
+});
+
+Deno.test("commandNeedsLoaderSetup: of the workspace commands only promote loads extensions", () => {
+  assertEquals(
+    commandNeedsLoaderSetup(["workspace", "promote", "edge"]),
+    true,
+  );
+  assertEquals(
+    commandNeedsLoaderSetup(["--json", "workspace", "promote", "edge"]),
+    true,
+  );
+  for (const sub of ["create", "import", "list", "get", "remove"]) {
+    assertEquals(commandNeedsLoaderSetup(["workspace", sub, "edge"]), false);
+  }
+  assertEquals(commandNeedsLoaderSetup(["workspace"]), false);
+});
+
+Deno.test("isThinClientCommand: workspace promote is never one, whatever names a server", () => {
+  const info = extractCommandInfo([
+    "workspace",
+    "promote",
+    "edge",
+    "--server",
+    "https://host",
+  ]);
+  assertEquals(isThinClientCommand(info, () => undefined), false);
+  assertEquals(isThinClientCommand(info, () => "https://host"), false);
+  assertEquals(
+    isThinClientCommand(
+      extractCommandInfo(["extension", "promote", "--server", "https://host"]),
+      () => undefined,
+    ),
+    true,
+  );
+});
+
+function recordingLogger(lines: string[]): Logger {
+  const warn = (strings: TemplateStringsArray, ...values: unknown[]) => {
+    lines.push(String.raw({ raw: strings }, ...values));
+  };
+  return { warn } as unknown as Logger;
+}
+
+const DEFERRED: DeferredWarning[] = [
+  {
+    kind: "extensions",
+    file: "",
+    error: "1 pulled extension(s) have missing source files",
+  },
+  { kind: "model", file: "models/a.ts", error: "boom" },
+];
+
+Deno.test("emitDeferredWarnings: emits every warning unless hidden", () => {
+  const lines: string[] = [];
+  emitDeferredWarnings(DEFERRED, false, recordingLogger(lines));
+  assertEquals(lines, [
+    "1 pulled extension(s) have missing source files",
+    "Failed to load user behavior models/a.ts: boom",
+  ]);
+});
+
+Deno.test("emitDeferredWarnings: hidden emits nothing", () => {
+  const lines: string[] = [];
+  emitDeferredWarnings(DEFERRED, true, recordingLogger(lines));
+  assertEquals(lines, []);
 });

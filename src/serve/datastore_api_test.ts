@@ -32,7 +32,11 @@ import {
   V3StorageUnreachableError,
   WriterFencedError,
 } from "../domain/datastore_v3/writer_lease.ts";
-import { modelPartition } from "../domain/datastore_v3/v3_test_helpers.ts";
+import {
+  dataKey,
+  modelPartition,
+} from "../domain/datastore_v3/v3_test_helpers.ts";
+import { CommitRejectedError } from "../domain/datastore_v3/partition.ts";
 import {
   ChunksMissingError,
   PreconditionConflictError,
@@ -40,7 +44,11 @@ import {
   TxnIdReusedError,
 } from "../infrastructure/datastore_v3/forwarded_commit.ts";
 import { ChunkHashMismatchError } from "../infrastructure/datastore_v3/chunk_ingest.ts";
-import { callerReplyHeaders, datastoreErrorResponse } from "./datastore_api.ts";
+import {
+  batchReadGroup,
+  callerReplyHeaders,
+  datastoreErrorResponse,
+} from "./datastore_api.ts";
 import {
   datastoreRouteTemplate,
   matchDatastoreRoute,
@@ -52,6 +60,10 @@ await initializeLogging({});
 
 Deno.test("matchDatastoreRoute: each route, with its segments decoded once", () => {
   const partition = modelPartition().toString();
+  assertEquals(matchDatastoreRoute("/api/v1/datastore/ns/chunks/batch"), {
+    kind: "chunkBatch",
+    namespace: "ns",
+  });
   assertEquals(matchDatastoreRoute("/api/v1/datastore/_default/chunks/has"), {
     kind: "has",
     namespace: "_default",
@@ -170,13 +182,31 @@ Deno.test("datastoreErrorResponse: conflicts are 409s a client can act on", asyn
   assertEquals(precondition.body.code, "precondition_failed");
   assertEquals(precondition.body.changedBy, "user:bob");
   assertEquals(precondition.body.key, "data/x");
-  const reused = await reply(new TxnIdReusedError("t"));
-  assertEquals([reused.status, reused.body.code], [409, "txn_id_reused"]);
+  const reused = await reply(new TxnIdReusedError("t", 7));
+  assertEquals([reused.status, reused.body.code, reused.body.seq], [
+    409,
+    "txn_id_reused",
+    7,
+  ]);
   const missing = await reply(new ChunksMissingError(["c".repeat(64)]));
   assertEquals([missing.status, missing.body.code], [
     409,
     "chunk_missing",
   ]);
+});
+
+Deno.test("datastoreErrorResponse: a commit refusal names the record it was refused for, when it has one (swamp-club#5940)", async () => {
+  const keyed = await reply(
+    new CommitRejectedError("version-reused", "removed", dataKey("vpc", 2)),
+  );
+  assertEquals(keyed.status, 409);
+  assertEquals(keyed.body, {
+    code: "commit_version-reused",
+    message: "removed",
+    key: dataKey("vpc", 2).toString(),
+  });
+  const bare = await reply(new CommitRejectedError("stale-fence", "stale"));
+  assertEquals(bare.body, { code: "commit_stale-fence", message: "stale" });
 });
 
 Deno.test("datastoreErrorResponse: the writer's errors keep the codes serve's other replies use", async () => {
@@ -257,6 +287,8 @@ Deno.test("callerReplyHeaders: a token serve names the caller's principal, encod
       "authorize-only",
       "commit-batch",
       "base-difference",
+      "base-partitions",
+      "chunk-batch",
     ],
   );
   // a header value the Fetch API accepts
@@ -274,6 +306,8 @@ Deno.test("callerReplyHeaders: a serve without authentication names no principal
       "authorize-only",
       "commit-batch",
       "base-difference",
+      "base-partitions",
+      "chunk-batch",
     ],
   );
 });
@@ -308,4 +342,21 @@ Deno.test("matchDatastoreRoute: the base index and a partition's base are their 
     resolveHttpRoute("/api/v1/datastore/ns/base/partition"),
     "/api/v1/datastore/{namespace}/base/partition",
   );
+  assertEquals(matchDatastoreRoute("/api/v1/datastore/ns/base/partitions"), {
+    kind: "base-partitions",
+    namespace: "ns",
+  });
+  assertEquals(
+    resolveHttpRoute("/api/v1/datastore/ns/base/partitions"),
+    "/api/v1/datastore/{namespace}/base/partitions",
+  );
+});
+
+Deno.test("batchReadGroup: one read until a chunk's size is known, then what the budget left holds, never more than the concurrency (swamp-club#5103)", () => {
+  const MiB = 1024 * 1024;
+  assertEquals(batchReadGroup(8 * MiB, 0, 8), 1);
+  assertEquals(batchReadGroup(8 * MiB, 40 * 1024, 8), 8);
+  assertEquals(batchReadGroup(5 * MiB, 3 * MiB, 8), 1);
+  assertEquals(batchReadGroup(-1, 16 * MiB, 8), 0);
+  assertEquals(batchReadGroup(0, 1, 8), 0);
 });

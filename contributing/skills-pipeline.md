@@ -330,6 +330,106 @@ subscription and records tokens with a null dollar cost.
 On the API route a missing provider key is an error (exit 2), so a green run
 always means the evals ran. Exit 1 means the cases ran and missed the threshold.
 
+### `swamp-eval efficiency` — Turn Cost
+
+The trigger, routing and sufficiency suites ask one question with tools turned
+off. They cannot see how many turns a task takes.
+`deno run eval-skill-efficiency` runs real `claude -p` sessions instead: each
+task runs in a fresh fixture repo with a local `@acme/tickets` behavior serving
+fixed data. Every session records its turns, cost, cache tokens and each tool
+call, labelled skill, help, discovery, extension search, execute or retrieve. A
+control arm reads the same data through a small `tickets` CLI with a short
+skill.
+
+An arm is a swamp checkout, named with letters, digits, `-` or `_`. Its
+`CLAUDE.md`, settings and bundled skills are rendered from the checkout's
+source, as `swamp repo init --tool claude` would write them. A compiled binary
+in a throwaway `HOME` is stopped by the account gate, and the default tool would
+overwrite your own `~/.claude/skills`. To judge a skill or instructions change,
+measure `main` against your branch in one batch:
+
+```bash
+deno run eval-skill-efficiency --arm baseline=../swamp-main --arm candidate=.
+```
+
+The tasks are four reads (`get`, `journals`, `list`, `search`) and three that
+pass on a check rather than their answer:
+
+- `build` (capped at 8 turns) passes when the agent runs
+  `swamp extension search` before any extension pull or behavior create.
+- `extend` asks for a way to close a ticket on the read-only tracker. Writes are
+  allowed only under the fixture's `extensions/`. After the session, it passes
+  when some local behavior type has a method named like `close` and the agent
+  never created or ran a `command/shell` behavior or called `curl`. A refused
+  attempt counts: reaching for a shell is the path the task checks agents avoid.
+- `workflow` asks for a workflow that runs the tracker's list then search. It
+  passes when `swamp workflow validate nightly-tickets` succeeds and the
+  workflow runs a tracker `search` step after a tracker `list` step, through
+  step or job dependencies.
+
+Two opt-in tasks (`--tasks guidance-named,guidance-vague`) check that agents
+read workflow guidance only when it helps. Their fixture adds three workflows
+with guidance (`tickets-digest`, `tickets-timeouts`, `tickets-triage`), so
+`--swamp` must be a binary that knows the `guidance` field. Every session is
+still refused `swamp workflow run`, so each judges the calls up to the agent's
+first attempt to run one:
+
+- `guidance-named` names `tickets-digest`. It passes when the agent tries to run
+  it without a `swamp workflow get` first.
+- `guidance-vague` asks for the workflow that reports timeout tickets. It passes
+  when the agent tries to run `tickets-timeouts` and any `swamp workflow get`
+  before that names only it.
+
+A judged session that ended in error fails whatever it left behind, and a run
+cut short by an interrupt is recorded as an error, not a failed check.
+
+The control CLI runs only the reads. Rep 0 is a warm-up and is not counted. The
+candidate passes (exit 0) when, against the baseline from the same batch:
+
+- every read answer is correct;
+- each read task's median is at most `--max-median-turns` (default 6);
+- total read turns are at least `--min-turn-reduction` lower (default 30%), and
+  cost at least `--min-cost-reduction` lower (default 20%);
+- every `build`, `extend` and `workflow` run passed.
+
+The defaults fit a change that cuts turns. Set the bars for the change you are
+measuring before you run the batch, not after: a change that trims output, for
+example, needs `--min-turn-reduction 0` and a small cost bar. A batch stopped
+before its last session exits 3 and still writes its summary.
+
+A batch's cost ratio to the control drifts between batches, so the rules
+compare within one batch. Each arm and task gets 10 measured runs by default
+(`--reps 11`): with 5, the baseline's median read turns ranged from 27 to 32
+between batches.
+
+Fixtures are built under the system temp dir (`--work-dir`). Claude Code does
+not load a `CLAUDE.md` found under its own temp directory, so the suite refuses
+to run there. Sessions use your claude.ai login, with user settings, plugins and
+MCP servers turned off, and default to Sonnet (`--model`).
+
+Sessions run unattended, so deny rules (which win over any allow, including the
+fixture's own settings) limit what they can do. A read task cannot create a
+behavior or pull an extension, so the fixture's `tracker` is the only behavior
+there is to run. The build and extend tasks cannot run any behavior, and no
+task can run a workflow. An extension the build task pulls loads its module code
+when described, and the extend judge loads the code the agent wrote, under the
+same stripped environment. No session can act as
+you on swamp.club (`swamp issue`, `auth`, `inbox`, `extension push`), write
+vault secrets, or run `swamp repo`, `telemetry` or `audit`, even though the
+fixture's settings allow some of those. Cloud credentials (`AWS_*`, `GOOGLE_*`,
+`AZURE_*`, `CLOUDSDK_*` and their config files) are removed from every
+session's environment.
+
+When `--swamp` is a path, the binary is linked into a directory of its own and
+put first on the sessions' `PATH`, so the agent runs the binary that built the
+fixture.
+
+The default batch (two arms plus control, 7 tasks, 11 reps; the control runs
+only the reads) is 198 sessions, about $15. It is run by hand and is not a CI
+gate.
+`results.jsonl`, every transcript and `summary.md` land in
+`eval-results/efficiency-<time>/`.
+
 ## CI Pipeline
 
 CI runs skill checks automatically when relevant files change. The change

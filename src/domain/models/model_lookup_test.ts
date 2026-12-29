@@ -24,15 +24,19 @@ import { z } from "zod";
 import {
   findDefinitionByIdGlobal,
   findDefinitionByIdOrName,
+  findDefinitionByIdOrNameIndexed,
+  findDefinitionByIdOrNameRecovering,
   findDefinitionOfTypeByIdOrName,
   findDefinitionsByIdGlobal,
+  findTypedDefinitionById,
+  findTypedDefinitionByIdOrName,
   isPartialId,
   isUuid,
   matchByPartialId,
 } from "./model_lookup.ts";
 import { Definition, type DefinitionId } from "../definitions/definition.ts";
 import type { DefinitionRepository } from "../definitions/repositories.ts";
-import { ModelType } from "./model_type.ts";
+import { coerceModelType, ModelType } from "./model_type.ts";
 import { modelRegistry } from "./model.ts";
 import { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
 import { DefinitionIdIndex } from "../../infrastructure/persistence/definition_id_index.ts";
@@ -381,7 +385,7 @@ Deno.test("findDefinitionByIdGlobal answers a definition just found by name with
       const scanned: string[] = [];
       const findAll = repo.findAll.bind(repo);
       repo.findAll = (t) => {
-        scanned.push(t.normalized);
+        scanned.push(coerceModelType(t).normalized);
         return findAll(t);
       };
       const byId = await findDefinitionByIdGlobal(repo, definition.id);
@@ -572,7 +576,7 @@ function indexedRepository(dir: string) {
   const calls: string[] = [];
   const findById = repo.findById.bind(repo);
   repo.findById = (type, id) => {
-    calls.push(`findById:${type.normalized}`);
+    calls.push(`findById:${coerceModelType(type).normalized}`);
     return findById(type, id);
   };
   const findByNameGlobal = repo.findByNameGlobal.bind(repo);
@@ -798,6 +802,386 @@ Deno.test("findDefinitionOfTypeByIdOrName: finds only definitions of the given t
     );
     assertEquals(
       await findDefinitionOfTypeByIdOrName(repo, serverToken, definition.id),
+      null,
+    );
+  });
+});
+
+Deno.test("findDefinitionByIdOrNameRecovering: a miss asks the datastore once and finds what it brought", async () => {
+  await withTempDir(async (dir) => {
+    const autoDir = join(dir, "auto-definitions");
+    const repo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      join(dir, "models"),
+      autoDir,
+    );
+    const remote = new YamlDefinitionRepository(dir, undefined, autoDir, false);
+    const type = ModelType.create("command/shell");
+    const definition = Definition.create({
+      name: "item-1",
+      type: type.normalized,
+    });
+    const asked: Array<{ type?: string; name?: string }> = [];
+
+    const found = await findDefinitionByIdOrNameRecovering(
+      repo,
+      "item-1",
+      async (target) => {
+        asked.push({ type: target.type?.normalized, name: target.name });
+        await remote.save(type, definition);
+        return "changed" as const;
+      },
+      type,
+    );
+
+    assertEquals(found?.definition.id, definition.id);
+    assertEquals(asked, [{ type: "command/shell", name: "item-1" }]);
+  });
+});
+
+Deno.test("findDefinitionByIdOrNameRecovering: an id is asked about without a name", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      join(dir, "models"),
+      join(dir, "auto-definitions"),
+    );
+    const asked: Array<{ type?: ModelType; name?: string }> = [];
+    const found = await findDefinitionByIdOrNameRecovering(
+      repo,
+      "46407732-d828-4573-a35b-d95c86faa7ef",
+      (target) => {
+        asked.push(target);
+        return Promise.resolve("unchanged" as const);
+      },
+    );
+    assertEquals(found, null);
+    assertEquals(asked, [{ type: undefined }]);
+  });
+});
+
+Deno.test("findDefinitionByIdOrNameRecovering: a hit or no recovery never asks the datastore", async () => {
+  await withTempDir(async (dir) => {
+    const autoDir = join(dir, "auto-definitions");
+    const repo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      join(dir, "models"),
+      autoDir,
+    );
+    const type = ModelType.create("command/shell");
+    await new YamlDefinitionRepository(dir, undefined, autoDir, false).save(
+      type,
+      Definition.create({ name: "here", type: type.normalized }),
+    );
+    let asked = false;
+    const recover = () => {
+      asked = true;
+      return Promise.resolve("changed" as const);
+    };
+    assertEquals(
+      (await findDefinitionByIdOrNameRecovering(repo, "here", recover))
+        ?.definition.name,
+      "here",
+    );
+    assertEquals(
+      await findDefinitionByIdOrNameRecovering(repo, "absent", undefined),
+      null,
+    );
+    assertEquals(asked, false);
+  });
+});
+
+Deno.test("findDefinitionByIdOrNameRecovering: an unreachable datastore is reported, and the miss stands", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      join(dir, "models"),
+      join(dir, "auto-definitions"),
+    );
+    let reported = 0;
+    const found = await findDefinitionByIdOrNameRecovering(
+      repo,
+      "item-1",
+      () => Promise.resolve("unreachable" as const),
+      ModelType.create("command/shell"),
+      () => reported++,
+    );
+    assertEquals(found, null);
+    assertEquals(reported, 1);
+  });
+});
+
+Deno.test("findDefinitionByIdOrNameIndexed: with a name index attached, a name is read from the index without a walk", async () => {
+  await withTempDir(async (dir) => {
+    await writeDefinitionFile(
+      join(dir, ".swamp", "auto-definitions", "command", "shell", "x-1.yaml"),
+      crypto.randomUUID(),
+      "x-1",
+      "command/shell",
+    );
+    const { repo, calls } = indexedRepository(dir);
+
+    const found = await findDefinitionByIdOrNameIndexed(repo, "x-1");
+    const missing = await findDefinitionByIdOrNameIndexed(repo, "x-2");
+
+    assertEquals(found?.definition.name, "x-1");
+    assertEquals(missing, null);
+    assertEquals(calls, [
+      "findByNameGlobalFromIndex",
+      "findByNameGlobalFromIndex",
+    ]);
+  });
+});
+
+Deno.test("findDefinitionByIdOrNameIndexed: without a name index it walks, as findDefinitionByIdOrName does", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlDefinitionRepository(dir);
+    await repo.save(
+      ModelType.create("command/shell"),
+      Definition.create({ name: "plain", globalArguments: {} }),
+    );
+    const walked: string[] = [];
+    const findByNameGlobal = repo.findByNameGlobal.bind(repo);
+    repo.findByNameGlobal = (name) => {
+      walked.push(name);
+      return findByNameGlobal(name);
+    };
+
+    const found = await findDefinitionByIdOrNameIndexed(repo, "plain");
+
+    assertEquals(found?.definition.name, "plain");
+    assertEquals(walked, ["plain"]);
+  });
+});
+
+Deno.test("findDefinitionByIdOrNameRecovering: a given findByName answers both the first lookup and the one after recovery", async () => {
+  await withTempDir(async (dir) => {
+    const autoDir = join(dir, "auto-definitions");
+    const repo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      join(dir, "models"),
+      autoDir,
+    );
+    const remote = new YamlDefinitionRepository(dir, undefined, autoDir, false);
+    const type = ModelType.create("command/shell");
+    const definition = Definition.create({
+      name: "item-1",
+      type: type.normalized,
+    });
+    const asked: string[] = [];
+
+    const found = await findDefinitionByIdOrNameRecovering(
+      repo,
+      "item-1",
+      async () => {
+        await remote.save(type, definition);
+        return "changed" as const;
+      },
+      type,
+      undefined,
+      (name) => {
+        asked.push(name);
+        return repo.findByNameGlobal(name);
+      },
+    );
+
+    assertEquals(found?.definition.id, definition.id);
+    assertEquals(asked, ["item-1", "item-1"]);
+  });
+});
+
+async function saveSameNamedPair(
+  repo: YamlDefinitionRepository,
+  name: string,
+): Promise<{ member: Definition; share: Definition }> {
+  const member = Definition.create({ name, globalArguments: {} });
+  const share = Definition.create({ name, globalArguments: {} });
+  await repo.save(ModelType.create("test/lookup-member"), member);
+  await repo.save(ModelType.create("test/lookup-share"), share);
+  return { member, share };
+}
+
+Deno.test("findTypedDefinitionByIdOrName: finds the definition of the asked type when another type shares its name", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlDefinitionRepository(dir);
+    const { member, share } = await saveSameNamedPair(repo, "edge-1");
+
+    const shareType = ModelType.create("test/lookup-share");
+    const byName = await findTypedDefinitionByIdOrName(
+      repo,
+      shareType,
+      "edge-1",
+    );
+    const byId = await findTypedDefinitionByIdOrName(
+      repo,
+      ModelType.create("test/lookup-member"),
+      member.id,
+    );
+
+    assertEquals(byName?.definition.id, share.id);
+    assertEquals(byName?.type.normalized, "test/lookup-share");
+    assertEquals(byId?.definition.id, member.id);
+    assertEquals(
+      await findTypedDefinitionByIdOrName(repo, shareType, member.id),
+      null,
+    );
+  });
+});
+
+Deno.test("findTypedDefinitionByIdOrName: a separator spelling of the type finds it, an @ spelling does not", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlDefinitionRepository(dir);
+    const { share } = await saveSameNamedPair(repo, "edge-1");
+
+    for (const spelling of ["test.lookup-share", "test::lookup-share"]) {
+      const found = await findTypedDefinitionByIdOrName(
+        repo,
+        ModelType.create(spelling),
+        "edge-1",
+      );
+      assertEquals(found?.definition.id, share.id);
+      assertEquals(found?.type.normalized, "test/lookup-share");
+    }
+    assertEquals(
+      await findTypedDefinitionByIdOrName(
+        repo,
+        ModelType.create("@test/lookup-share"),
+        "edge-1",
+      ),
+      null,
+    );
+  });
+});
+
+Deno.test("findTypedDefinitionByIdOrName: a file declaring another type is a miss", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlDefinitionRepository(dir);
+    const shell = ModelType.create("command/shell");
+    const definition = Definition.create({
+      name: "misfiled",
+      globalArguments: {},
+    });
+    await repo.save(shell, definition);
+    const path = repo.getPath(shell, definition.id);
+    await Deno.writeTextFile(
+      path,
+      (await Deno.readTextFile(path)).replace(
+        "type: command/shell",
+        "type: test/declared-type",
+      ),
+    );
+
+    assertEquals(
+      await findTypedDefinitionByIdOrName(repo, shell, "misfiled"),
+      null,
+    );
+    assertEquals(
+      await findTypedDefinitionById(repo, shell, definition.id),
+      null,
+    );
+  });
+});
+
+Deno.test("findTypedDefinitionByIdOrName: finds an auto-definition", async () => {
+  await withTempDir(async (dir) => {
+    const autoDir = join(dir, "auto-definitions");
+    const type = ModelType.create("test/typed-auto");
+    const definition = Definition.create({
+      name: "auto-typed",
+      globalArguments: {},
+    });
+    await new YamlDefinitionRepository(dir, undefined, autoDir, false).save(
+      type,
+      definition,
+    );
+    const repo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      undefined,
+      autoDir,
+    );
+
+    assertEquals(
+      (await findTypedDefinitionByIdOrName(repo, type, "auto-typed"))
+        ?.definition.id,
+      definition.id,
+    );
+  });
+});
+
+Deno.test("findTypedDefinitionById: with an expected name accepts only the definition of that type with both", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlDefinitionRepository(dir);
+    const { member, share } = await saveSameNamedPair(repo, "edge-1");
+    const shareType = ModelType.create("test/lookup-share");
+
+    assertEquals(
+      (await findTypedDefinitionById(repo, shareType, share.id, "edge-1"))
+        ?.definition.id,
+      share.id,
+    );
+    assertEquals(
+      await findTypedDefinitionById(repo, shareType, member.id, "edge-1"),
+      null,
+    );
+    assertEquals(
+      await findTypedDefinitionById(repo, shareType, share.id, "other"),
+      null,
+    );
+    assertEquals(
+      await findTypedDefinitionById(repo, shareType, "edge-1"),
+      null,
+    );
+  });
+});
+
+Deno.test("findTypedDefinitionById: a file filed under another type's directory answers by id for the type it declares", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlDefinitionRepository(dir);
+    const shell = ModelType.create("command/shell");
+    const definition = Definition.create({
+      name: "misfiled",
+      globalArguments: {},
+    });
+    await repo.save(shell, definition);
+    const path = repo.getPath(shell, definition.id);
+    await Deno.writeTextFile(
+      path,
+      (await Deno.readTextFile(path)).replace(
+        "type: command/shell",
+        "type: test/declared-type",
+      ),
+    );
+    const declared = ModelType.create("test/declared-type");
+
+    const byIdAndName = await findTypedDefinitionById(
+      repo,
+      declared,
+      definition.id,
+      "misfiled",
+    );
+    const byId = await findTypedDefinitionById(repo, declared, definition.id);
+
+    assertEquals(byIdAndName?.definition.id, definition.id);
+    assertEquals(byIdAndName?.type.normalized, "test/declared-type");
+    assertEquals(byId?.definition.id, definition.id);
+    assertEquals(
+      await findTypedDefinitionById(repo, declared, definition.id, "other"),
+      null,
+    );
+    assertEquals(
+      await findTypedDefinitionByIdOrName(repo, declared, "misfiled"),
+      null,
+    );
+    assertEquals(
+      await findTypedDefinitionById(repo, declared, definition.id, "misfiled", {
+        scanOnMiss: false,
+      }),
       null,
     );
   });

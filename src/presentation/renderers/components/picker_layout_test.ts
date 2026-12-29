@@ -23,17 +23,24 @@ import { computePickerLayout } from "./picker_layout.ts";
 Deno.test("computePickerLayout: bordered-split at large terminal", () => {
   const layout = computePickerLayout(200, 60);
   assertEquals(layout.tier, "bordered-split");
-  assertEquals(layout.resultsWidth, 50);
-  assertEquals(layout.previewWidth, 147);
+  assertEquals(layout.resultsWidth, 88);
+  assertEquals(layout.previewWidth, 109);
   assertEquals(layout.resultsHeight, 54);
   assertEquals(layout.previewHeight, 54);
+});
+
+Deno.test("computePickerLayout: bordered-split results grow with a wide terminal", () => {
+  const layout = computePickerLayout(300, 40);
+  assertEquals(layout.tier, "bordered-split");
+  assertEquals(layout.resultsWidth, 133);
+  assertEquals(layout.previewWidth, 164);
 });
 
 Deno.test("computePickerLayout: bordered-split at 90x16 threshold", () => {
   const layout = computePickerLayout(90, 16);
   assertEquals(layout.tier, "bordered-split");
-  assertEquals(layout.resultsWidth, 34);
-  assertEquals(layout.previewWidth, 53);
+  assertEquals(layout.resultsWidth, 39);
+  assertEquals(layout.previewWidth, 48);
   assertEquals(layout.resultsHeight, 10);
   assertEquals(layout.previewHeight, 10);
 });

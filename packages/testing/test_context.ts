@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type {
+  CalledBy,
   DataHandle,
   DataHandleMetadata,
   DataWriter,
@@ -25,6 +26,7 @@ import type {
   LogLevel,
   MethodContext,
   MethodExecutionEvent,
+  ResourceWriteOverrides,
 } from "./types.ts";
 import { createExtensionCelEnvironment } from "./_cel_environment.ts";
 
@@ -33,6 +35,8 @@ export interface WrittenResource {
   specName: string;
   name: string;
   data: Record<string, unknown>;
+  /** The write options, when the method passed any. */
+  overrides?: ResourceWriteOverrides;
   handle: DataHandle;
 }
 
@@ -92,6 +96,14 @@ export interface ModelTestContextOptions<
   onEvent?: (event: MethodExecutionEvent) => void;
   /** W3C trace headers to expose as context.traceHeaders (default: unset). */
   traceHeaders?: Record<string, string>;
+  /** The serve instance to expose as context.serve, as a share collection sees it (default: unset). */
+  serve?: { instanceId: string };
+  /** The caller to expose as context.calledBy, as a run started by runModel sees it (default: unset). */
+  calledBy?: CalledBy;
+  /**
+   * Stub for context.findResource (default: no records and nothing invalid).
+   */
+  findResource?: MethodContext["findResource"];
 }
 
 /** The return value from createModelTestContext. */
@@ -208,6 +220,7 @@ export function createModelTestContext<
     specName: string,
     name: string,
     data: Record<string, unknown>,
+    overrides?: ResourceWriteOverrides,
   ): Promise<DataHandle> => {
     const content = new TextEncoder().encode(JSON.stringify(data));
     const handle = makeHandle(
@@ -217,7 +230,13 @@ export function createModelTestContext<
       content.length,
       allocateDataId(),
     );
-    writtenResources.push({ specName, name, data, handle });
+    writtenResources.push({
+      specName,
+      name,
+      data,
+      ...(overrides ? { overrides } : {}),
+      handle,
+    });
     // Also store so subsequent readResource calls can find it
     storedResources.set(name, data);
     return Promise.resolve(handle);
@@ -331,11 +350,15 @@ export function createModelTestContext<
     definition,
     methodName: options?.methodName ?? "run",
     traceHeaders: options?.traceHeaders,
+    ...(options?.serve ? { serve: options.serve } : {}),
+    ...(options?.calledBy ? { calledBy: options.calledBy } : {}),
     logger,
     writeResource,
     readResource,
     createFileWriter,
     readModelData: () => Promise.resolve([]),
+    findResource: options?.findResource ??
+      (() => Promise.resolve({ records: [], invalid: [] })),
     createCelEnvironment: createExtensionCelEnvironment,
     onEvent,
   };

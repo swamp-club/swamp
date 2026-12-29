@@ -36,6 +36,7 @@ const PINNED: Readonly<Record<string, Classification>> = {
     "queue",
   "src/libswamp/workflows/scheduled_execution.ts: ScheduledExecutionService: this.deps.executeWorkflow":
     "injected",
+  "src/serve/deps.ts: executeMethodRunWithLock: modelMethodRun": "user-run",
   "src/serve/dispatch_service.ts: DispatchService: modelMethodRun":
     "control-plane",
   "src/serve/handlers/admin_handlers.ts: handleWorkerPrune: modelMethodRun":
@@ -54,6 +55,9 @@ const PINNED: Readonly<Record<string, Classification>> = {
     "user-run",
   "src/serve/resume_launcher.ts: startDetachedResume: service.resume":
     "user-run",
+  "src/serve/signal_start.ts: startSignalRun: execute": "user-run",
+  "src/serve/federation/member_record_store.ts: runServeMethod: modelMethodRun":
+    "control-plane",
   "src/serve/webhook.ts: WebhookService: execute": "user-run",
   "src/serve/webhook.ts: WebhookService: this.executeWorkflow": "queue",
   "src/serve/worker_gateway.ts: WorkerGateway: modelMethodRun": "control-plane",

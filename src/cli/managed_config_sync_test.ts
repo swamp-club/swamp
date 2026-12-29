@@ -32,9 +32,11 @@ import {
   createManagedLockfileTransaction,
   ManagedConfigUnpublishedError,
   ManagedLockfileUnavailableError,
+  POLLER_RESTORE_REMEDY,
   pullManagedConfigAtBoot,
   pushManagedConfigChanges,
   reportManagedConfigCleanupError,
+  restorePinnedExtensions,
   runManagedConfigMutation,
 } from "./managed_config_sync.ts";
 import { UserError } from "../domain/errors.ts";
@@ -876,5 +878,378 @@ Deno.test("pullManagedConfigAtBoot: pulls and invalidates when there is no exten
 
     assertEquals(pullCalls.length, 1);
     assertEquals(invalidations, 1);
+  });
+});
+
+async function writeExtensionWorkflow(
+  workflowsDir: string,
+  name: string,
+): Promise<void> {
+  await ensureDir(workflowsDir);
+  await Deno.writeTextFile(
+    join(workflowsDir, `${name}.yaml`),
+    stringifyYaml({
+      id: crypto.randomUUID(),
+      name,
+      version: 1,
+      jobs: [{
+        name: "deploy",
+        steps: [{
+          name: "run",
+          task: {
+            type: "model_method",
+            modelIdOrName: "thing",
+            methodName: "run",
+          },
+        }],
+      }],
+    }),
+  );
+}
+
+Deno.test("pullManagedConfigAtBoot: a restore runs after the pull and before pulled workflows are enumerated", async () => {
+  await withTempDir(async (repoDir) => {
+    const configBase = join(repoDir, "cache", "config");
+    const lockfilePath = join(configBase, "upstream_extensions.json");
+    const pulledExtensionsRoot = join(
+      repoDir,
+      ".swamp",
+      "config",
+      "pulled-extensions",
+    );
+    const extensionWorkflowRepo = new ExtensionWorkflowRepository(
+      join(repoDir, "workflows"),
+      [],
+    );
+    const calls: string[] = [];
+    let invalidations = 0;
+
+    await pullManagedConfigAtBoot({
+      syncService: {
+        pullChanged: async () => {
+          calls.push("pull");
+          await ensureDir(configBase);
+          await Deno.writeTextFile(
+            lockfilePath,
+            JSON.stringify({
+              "@example/pkg-b": {
+                version: "2026.09.25.1",
+                pulledAt: "2026-09-25T00:00:00Z",
+              },
+            }),
+          );
+          return 1;
+        },
+      },
+      catalogInvalidate: () => invalidations++,
+      extensionWorkflowRepo,
+      repoDir,
+      lockfilePath,
+      pulledExtensionsRoot,
+      restoreMissingExtensions: async () => {
+        calls.push("restore");
+        await writeExtensionWorkflow(
+          join(pulledExtensionsRoot, "@example", "pkg-b", "workflows"),
+          "pkg-b-deploy",
+        );
+      },
+    });
+
+    assertEquals(calls, ["pull", "restore"]);
+    assertEquals(invalidations, 1);
+    const workflows = await extensionWorkflowRepo.findAll();
+    assertEquals(workflows.map((w) => w.name), ["pkg-b-deploy"]);
+  });
+});
+
+async function seedRestoreRepo(repoDir: string): Promise<{
+  lockfilePath: string;
+  localLockfilePath: string;
+}> {
+  // an unregistered repo resolves the unmanaged pulled root
+  const pulled = ".swamp/pulled-extensions";
+  const lockfilePath = join(
+    repoDir,
+    "cache",
+    "config",
+    "upstream_extensions.json",
+  );
+  const localLockfilePath = join(
+    repoDir,
+    ".swamp",
+    "config",
+    "upstream_extensions.json",
+  );
+  const entry = (files: string[]) => ({
+    version: "2026.09.25.1",
+    pulledAt: "2026-09-25T00:00:00Z",
+    files,
+  });
+  await ensureDir(join(repoDir, "cache", "config"));
+  await ensureDir(join(repoDir, ".swamp", "config"));
+  await Deno.writeTextFile(
+    lockfilePath,
+    JSON.stringify({
+      "@t/absent": entry([`${pulled}/@t/absent/manifest.yaml`]),
+      "@t/truncated": entry([
+        `${pulled}/@t/truncated/manifest.yaml`,
+        `${pulled}/@t/truncated/models/a.ts`,
+      ]),
+      "@t/present": entry([`${pulled}/@t/present/manifest.yaml`]),
+    }),
+  );
+  await Deno.writeTextFile(
+    localLockfilePath,
+    JSON.stringify({
+      "@t/local": entry([`${pulled}/@t/local/manifest.yaml`]),
+    }),
+  );
+  for (const name of ["truncated", "present"]) {
+    await ensureDir(join(repoDir, pulled, "@t", name));
+    await Deno.writeTextFile(
+      join(repoDir, pulled, "@t", name, "manifest.yaml"),
+      "",
+    );
+  }
+  return { lockfilePath, localLockfilePath };
+}
+
+const NO_INSTALLS = {
+  entries: [],
+  installed: 0,
+  migrated: 0,
+  upToDate: 0,
+  failed: 0,
+};
+
+Deno.test("restorePinnedExtensions: restores only team entries with nothing on disk", async () => {
+  await withTempDir(async (repoDir) => {
+    const { lockfilePath, localLockfilePath } = await seedRestoreRepo(repoDir);
+    const requested: string[][] = [];
+
+    const restored = await restorePinnedExtensions({
+      repoDir,
+      lockfilePath,
+      localLockfilePath,
+      install: (names) => {
+        requested.push([...names]);
+        return Promise.resolve(NO_INSTALLS);
+      },
+    });
+
+    assertEquals(restored, { tried: ["@t/absent"], failures: [] });
+    assertEquals(requested, [["@t/absent"]]);
+  });
+});
+
+Deno.test("restorePinnedExtensions: a tree at another version than its pin is restored, its auto-resolved and same-version neighbours are not", async () => {
+  await withTempDir(async (repoDir) => {
+    const { lockfilePath, localLockfilePath } = await seedRestoreRepo(repoDir);
+    const pulled = join(repoDir, ".swamp", "pulled-extensions", "@t");
+    const manifest = (name: string, version: string) =>
+      stringifyYaml({ manifestVersion: 1, name, version });
+    await Deno.writeTextFile(
+      join(pulled, "present", "manifest.yaml"),
+      manifest("@t/present", "2026.01.01.1"),
+    );
+    // a truncated tree of the pinned version may hold local edits
+    await Deno.writeTextFile(
+      join(pulled, "truncated", "manifest.yaml"),
+      manifest("@t/truncated", "2026.09.25.1"),
+    );
+    await ensureDir(join(pulled, "local"));
+    await Deno.writeTextFile(
+      join(pulled, "local", "manifest.yaml"),
+      manifest("@t/local", "2026.01.01.1"),
+    );
+    const requested: string[][] = [];
+
+    const restored = await restorePinnedExtensions({
+      repoDir,
+      lockfilePath,
+      localLockfilePath,
+      install: (names) => {
+        requested.push([...names].sort());
+        return Promise.resolve(NO_INSTALLS);
+      },
+    });
+
+    assertEquals(restored.tried.sort(), ["@t/absent", "@t/present"]);
+    assertEquals(requested, [["@t/absent", "@t/present"]]);
+  });
+});
+
+Deno.test("restorePinnedExtensions: hands its signal to the installer", async () => {
+  await withTempDir(async (repoDir) => {
+    const { lockfilePath } = await seedRestoreRepo(repoDir);
+    const controller = new AbortController();
+    let received: AbortSignal | undefined;
+
+    await restorePinnedExtensions({
+      repoDir,
+      lockfilePath,
+      localLockfilePath: undefined,
+      signal: controller.signal,
+      install: (_names, signal) => {
+        received = signal;
+        return Promise.resolve(NO_INSTALLS);
+      },
+    });
+
+    assertEquals(received, controller.signal);
+  });
+});
+
+Deno.test("restorePinnedExtensions: installs nothing when every pinned extension is on disk", async () => {
+  await withTempDir(async (repoDir) => {
+    const lockfilePath = join(repoDir, "upstream_extensions.json");
+    await Deno.writeTextFile(lockfilePath, JSON.stringify({}));
+    let called = false;
+
+    const restored = await restorePinnedExtensions({
+      repoDir,
+      lockfilePath,
+      localLockfilePath: undefined,
+      install: () => {
+        called = true;
+        return Promise.resolve(NO_INSTALLS);
+      },
+    });
+
+    assertEquals(restored, { tried: [], failures: [] });
+    assertEquals(called, false);
+  });
+});
+
+Deno.test("restorePinnedExtensions: a failed install is a warning, not a failed boot", async () => {
+  await withTempDir(async (repoDir) => {
+    const { lockfilePath } = await seedRestoreRepo(repoDir);
+
+    const thrown = await restorePinnedExtensions({
+      repoDir,
+      lockfilePath,
+      localLockfilePath: undefined,
+      install: () => Promise.reject(new Error("registry unreachable")),
+    });
+    const failed = await restorePinnedExtensions({
+      repoDir,
+      lockfilePath,
+      localLockfilePath: undefined,
+      install: () =>
+        Promise.resolve({
+          entries: [{
+            name: "@t/absent",
+            version: "2026.09.25.1",
+            status: "failed" as const,
+            error: "checksum mismatch",
+          }],
+          installed: 0,
+          migrated: 0,
+          upToDate: 0,
+          failed: 1,
+        }),
+    });
+
+    assertEquals(thrown.tried, ["@t/absent"]);
+    assertEquals(thrown.failures.length, 1);
+    assertStringIncludes(thrown.failures[0], "@t/absent");
+    assertStringIncludes(thrown.failures[0], "registry unreachable");
+    assertEquals(failed.tried, ["@t/absent"]);
+    assertEquals(failed.failures.length, 1);
+    assertStringIncludes(
+      failed.failures[0],
+      "@t/absent@2026.09.25.1: checksum mismatch",
+    );
+    assertStringIncludes(failed.failures[0], "swamp extension install");
+  });
+});
+
+Deno.test("restorePinnedExtensions: a caller's remedy replaces the boot remedy in its failures", async () => {
+  await withTempDir(async (repoDir) => {
+    const { lockfilePath } = await seedRestoreRepo(repoDir);
+
+    const result = await restorePinnedExtensions({
+      repoDir,
+      lockfilePath,
+      localLockfilePath: undefined,
+      logFailures: false,
+      remedy: POLLER_RESTORE_REMEDY,
+      install: () => Promise.reject(new Error("registry unreachable")),
+    });
+
+    assertEquals(result.failures.length, 1);
+    assertStringIncludes(result.failures[0], POLLER_RESTORE_REMEDY);
+    assertEquals(result.failures[0].includes("extension install"), false);
+  });
+});
+
+Deno.test("restorePinnedExtensions: an unreadable lockfile restores nothing", async () => {
+  await withTempDir(async (repoDir) => {
+    const lockfilePath = join(repoDir, "upstream_extensions.json");
+    await Deno.writeTextFile(lockfilePath, "{ not json");
+    let called = false;
+
+    const restored = await restorePinnedExtensions({
+      repoDir,
+      lockfilePath,
+      localLockfilePath: undefined,
+      install: () => {
+        called = true;
+        return Promise.resolve(NO_INSTALLS);
+      },
+    });
+
+    assertEquals(restored, { tried: [], failures: [] });
+    assertEquals(called, false);
+  });
+});
+
+Deno.test("pullManagedConfigAtBoot: without a sync service (v3) it still restores and then enumerates pulled workflows, and invalidates nothing", async () => {
+  await withTempDir(async (repoDir) => {
+    const lockfilePath = join(
+      repoDir,
+      ".swamp",
+      "config",
+      "upstream_extensions.json",
+    );
+    const pulledExtensionsRoot = join(
+      repoDir,
+      ".swamp",
+      "config",
+      "pulled-extensions",
+    );
+    await ensureDir(join(repoDir, ".swamp", "config"));
+    await Deno.writeTextFile(
+      lockfilePath,
+      JSON.stringify({
+        "@example/pkg-c": {
+          version: "2026.09.25.1",
+          pulledAt: "2026-09-25T00:00:00Z",
+        },
+      }),
+    );
+    const extensionWorkflowRepo = new ExtensionWorkflowRepository(
+      join(repoDir, "workflows"),
+      [],
+    );
+    let invalidations = 0;
+
+    await pullManagedConfigAtBoot({
+      syncService: undefined,
+      catalogInvalidate: () => invalidations++,
+      extensionWorkflowRepo,
+      repoDir,
+      lockfilePath,
+      pulledExtensionsRoot,
+      restoreMissingExtensions: () =>
+        writeExtensionWorkflow(
+          join(pulledExtensionsRoot, "@example", "pkg-c", "workflows"),
+          "pkg-c-deploy",
+        ),
+    });
+
+    assertEquals(invalidations, 0);
+    const workflows = await extensionWorkflowRepo.findAll();
+    assertEquals(workflows.map((w) => w.name), ["pkg-c-deploy"]);
   });
 });

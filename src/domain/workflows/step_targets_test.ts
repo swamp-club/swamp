@@ -383,6 +383,42 @@ Deno.test("stepBehaviorNames: lists each named behavior once across workflows an
   assertEquals(stepBehaviorNames([computed]), ["db"]);
 });
 
+Deno.test("stepBehaviorNames: adds literal direct-step names only when asked", () => {
+  const workflow = workflowWith([
+    { type: "model_method", modelIdOrName: "db", methodName: "get" },
+    {
+      type: "model_method",
+      modelType: "@acme/thing",
+      modelName: "t1",
+      methodName: "create",
+    },
+    {
+      type: "model_method",
+      modelType: "@acme/thing",
+      modelName: "${{ inputs.name }}",
+      methodName: "create",
+    },
+  ]);
+  assertEquals(stepBehaviorNames([workflow]), ["db"]);
+  assertEquals(stepBehaviorNames([workflow], { direct: true }), ["db", "t1"]);
+});
+
+Deno.test("reachableStepBehaviorNames: passes the direct option to nested workflows", async () => {
+  const child = workflowWith([{
+    type: "model_method",
+    modelType: "@acme/thing",
+    modelName: "inner",
+    methodName: "run",
+  }]);
+  const parent = workflowWith([model("top"), call("child")]);
+  assertEquals(
+    await reachableStepBehaviorNames([parent], lookupOf({ child }), {
+      direct: true,
+    }),
+    ["top", "inner"],
+  );
+});
+
 function model(name: string): Record<string, unknown> {
   return { type: "model_method", modelIdOrName: name, methodName: "run" };
 }

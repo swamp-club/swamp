@@ -58,7 +58,6 @@ import { readOnlyLockFor } from "../../infrastructure/runtime/deno_lockfile_read
 interface ExtensionQualityOptions extends GlobalOptions {
   repoDir?: string;
   extensionsDir?: string;
-  isolated?: boolean;
 }
 
 export const extensionQualityCommand = new Command()
@@ -69,10 +68,6 @@ export const extensionQualityCommand = new Command()
   .example(
     "Score extension",
     "swamp extension quality extensions/behaviors/my-behavior/manifest.yaml",
-  )
-  .example(
-    "Score as the registry does, without the local Deno cache",
-    "swamp extension quality extensions/behaviors/my-behavior/manifest.yaml --isolated",
   )
   .example(
     "Machine-readable output",
@@ -87,10 +82,8 @@ export const extensionQualityCommand = new Command()
     "--extensions-dir <dir:string>",
     "Extensions root: the directory that contains extensions/ (behaviors, workflows and skills resolve from it; env: SWAMP_EXTENSIONS_DIR)",
   )
-  .option(
-    "--isolated",
-    "Run deno doc as the registry does: an empty dependency cache and no registry tokens or npm config from the environment. Slower; use it when a private import or a warm cache could make the local score differ from the registry's",
-  )
+  // accepted so existing scripts keep working; scoring resolves no dependencies
+  .option("--isolated", "No effect; kept for compatibility", { hidden: true })
   .action(
     async function (options: ExtensionQualityOptions, manifestPath: string) {
       const cliCtx = createContext(options, ["extension", "quality"]);
@@ -177,8 +170,14 @@ export const extensionQualityCommand = new Command()
             allReportFiles: resolved.allReportFiles,
             reportEntryPoints: resolved.reportEntryPoints,
             webhooksDir: resolved.webhooksDir,
+            auditSinksDir: resolved.auditSinksDir,
+            eventSourcesDir: resolved.eventSourcesDir,
             allWebhookFiles: resolved.allWebhookFiles,
+            allAuditSinkFiles: resolved.allAuditSinkFiles,
+            allEventSourceFiles: resolved.allEventSourceFiles,
             webhookEntryPoints: resolved.webhookEntryPoints,
+            auditSinkEntryPoints: resolved.auditSinkEntryPoints,
+            eventSourceEntryPoints: resolved.eventSourceEntryPoints,
             appsDir: resolved.appsDir,
             workflowFiles: resolved.workflowFiles,
             skillDirs: resolved.skillDirs,
@@ -231,6 +230,14 @@ export const extensionQualityCommand = new Command()
               ...resolved.allWebhookFiles,
               ...resolved.dataFilesByKind.webhooks,
             ],
+            auditSinkFilePaths: [
+              ...resolved.allAuditSinkFiles,
+              ...resolved.dataFilesByKind.auditSinks,
+            ],
+            eventSourceFilePaths: [
+              ...resolved.allEventSourceFiles,
+              ...resolved.dataFilesByKind.eventSources,
+            ],
             workflowFilePaths: resolved.workflowFiles.map((w) => w.sourcePath),
             additionalFilePaths: [
               ...resolved.additionalFilePaths,
@@ -253,7 +260,6 @@ export const extensionQualityCommand = new Command()
             graphDependencies: resolved.graphDependencies,
             symlinkedPaths: new Set(resolved.symlinkedPaths.keys()),
           },
-          isolated: options.isolated === true,
         }),
         renderer.handlers({ manifestDir, repoDir, cwd }),
       );

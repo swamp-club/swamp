@@ -30,6 +30,11 @@ const logger = getSwampLogger(["serve", "delegation-audit"]);
 const FAILURES = new Set(["refused", "club_end_failed"]);
 
 function outcomeOf(event: DelegationAuditRecord): AuditOutcome {
+  if (
+    event.action === "oauth_reused" ||
+    event.action === "oauth_approved_elsewhere" ||
+    event.action === "oauth_return_refused"
+  ) return "denied";
   if (FAILURES.has(event.action)) {
     return event.action === "refused" ? "denied" : "failure";
   }
@@ -54,6 +59,7 @@ export function delegationAuditDetail(
     `request=${record.club.requestId}`,
     ...(record.club.linkId ? [`link=${record.club.linkId}`] : []),
     `external=${record.external.platform}/${record.external.teamId}/${record.external.userId}`,
+    ...(record.oauth ? [`client_id=${record.oauth.clientId}`] : []),
     ...(extra ? [extra] : []),
   ];
   return parts.join(" ");

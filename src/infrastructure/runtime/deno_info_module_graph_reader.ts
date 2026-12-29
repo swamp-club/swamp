@@ -59,7 +59,11 @@ import {
   nonRegistryDependencies,
   urlImportClosures,
 } from "../../domain/extensions/dependency_resolution/unaudited_code.ts";
-import { jsrDistTag } from "../../domain/extensions/dependency_resolution/specifier.ts";
+import {
+  decodePackageSpecifier,
+  jsrDistTag,
+  unloadableRangeVersion,
+} from "../../domain/extensions/dependency_resolution/specifier.ts";
 import type {
   DistTaggedJsrImport,
   InstalledPackage,
@@ -71,6 +75,7 @@ import type {
   ModuleGraphReaderFactory,
   SourceModuleGraph,
   SpecifierSpan,
+  UnloadablePackageImport,
 } from "../../domain/extensions/extension_source_graph.ts";
 
 const CODE_MEDIA_TYPES: ReadonlySet<string> = new Set([
@@ -96,6 +101,7 @@ interface DenoInfoDependency {
   specifier?: string;
   code?: DenoInfoDependencyTarget;
   type?: DenoInfoDependencyTarget;
+  isDynamic?: boolean;
 }
 
 interface DenoInfoModule {
@@ -349,16 +355,170 @@ function jsrDistTagsOf(
   return [...found.values()];
 }
 
+// only static value imports: the bundler fails on each, while a type import is
+// left to pinning and a dynamic import to the dynamic-import refusal
+function unloadablePackageImportsOf(json: unknown): UnloadablePackageImport[] {
+  const rootDir = denoInfoRootDir(json);
+  const raw = (json as { modules?: DenoInfoModule[] })?.modules;
+  const modules = Array.isArray(raw) ? raw : [];
+  const failed = new Map<string, string>();
+  for (const m of modules) {
+    // zod is the host's: the bundler externalizes a zod 4 range Deno rejects
+    if (
+      m.error && typeof m.specifier === "string" &&
+      !/^npm:\/?zod(?:@|\/|$)/.test(m.specifier) &&
+      unloadableRangeVersion(m.specifier) !== undefined
+    ) {
+      failed.set(m.specifier, m.error);
+    }
+  }
+  if (failed.size === 0) return [];
+  const found = new Map<string, UnloadablePackageImport>();
+  for (const m of modules) {
+    if (!isLocalModuleSpecifier(m.specifier, rootDir)) continue;
+    const importer = fromFileUrl(m.specifier);
+    for (const dep of m.dependencies ?? []) {
+      const raw = dep.code?.specifier;
+      const error = raw ? failed.get(raw) : undefined;
+      if (dep.isDynamic || !raw || error === undefined) continue;
+      const target = decodePackageSpecifier(raw);
+      const specifier = dep.specifier ?? target;
+      found.set(`${importer}\0${specifier}`, {
+        importer,
+        specifier,
+        target,
+        reason: error.replaceAll(raw, target),
+      });
+    }
+  }
+  return [...found.values()];
+}
+
+async function realPackageJsonDir(dir: string): Promise<string> {
+  try {
+    return await Deno.realPath(dir);
+  } catch (error) {
+    throw cannotResolve(dir, error);
+  }
+}
+
+/** the audit cannot be narrowed, so a path it cannot resolve refuses the push */
+function cannotResolve(path: string, error: unknown): UserError {
+  return markErrorPaths(
+    new UserError(
+      `Cannot resolve the real path of ${path} (${
+        error instanceof Error ? error.message : String(error)
+      }), so its installed packages cannot be checked against ` +
+        `package-lock.json or listed in the dependency audit. Check that ` +
+        `the path exists and is readable, and try again.`,
+    ),
+    [path],
+  );
+}
+
 function relativeForward(dir: string, path: string): string {
   return relative(dir, path).split(SEPARATOR).join("/");
 }
 
-async function installedPackagesOf(
+/** a module deno info read, at its real path and as node_modules names it */
+interface ProjectModulePath {
+  real: string;
+  spelled: string;
+}
+
+interface NodeModulesLink {
+  real: string;
+  spelled: string;
+}
+
+interface NodeModulesLayout {
+  nodeModules: NodeModulesLink;
+  entries: NodeModulesLink[];
+}
+
+/** deno info names a package linked from outside node_modules at its target */
+async function nodeModulesLayout(
+  packageDir: string,
+): Promise<NodeModulesLayout | undefined> {
+  const spelledRoot = join(packageDir, "node_modules");
+  const realRoot = await realPathIfPresent(spelledRoot);
+  if (realRoot === undefined) return undefined;
+  const entries: NodeModulesLink[] = [];
+  const consider = async (spelled: string) => {
+    const real = await realPathIfPresent(spelled);
+    // a link into node_modules, or to it or above it, would claim its files
+    if (
+      real !== undefined && !isSameOrUnder(real, realRoot) &&
+      !isSameOrUnder(realRoot, real)
+    ) {
+      entries.push({ real, spelled });
+    }
+  };
+  for (const entry of await dirEntries(spelledRoot)) {
+    if (entry.name.startsWith(".")) continue;
+    const spelled = join(spelledRoot, entry.name);
+    if (entry.name.startsWith("@") && entry.isDirectory) {
+      for (const scoped of await dirEntries(spelled)) {
+        if (scoped.isSymlink) await consider(join(spelled, scoped.name));
+      }
+    } else if (entry.isSymlink) {
+      await consider(spelled);
+    }
+  }
+  return {
+    nodeModules: { real: realRoot, spelled: spelledRoot },
+    entries: entries.sort((a, b) => b.real.length - a.real.length),
+  };
+}
+
+async function dirEntries(dir: string): Promise<Deno.DirEntry[]> {
+  const found: Deno.DirEntry[] = [];
+  try {
+    for await (const entry of Deno.readDir(dir)) found.push(entry);
+  } catch (error) {
+    throw cannotResolve(dir, error);
+  }
+  return found;
+}
+
+function isSameOrUnder(path: string, root: string): boolean {
+  return path === root || path.startsWith(root + SEPARATOR);
+}
+
+/** undefined for a path that is not there or a dangling link */
+async function realPathIfPresent(path: string): Promise<string | undefined> {
+  try {
+    return await Deno.realPath(path);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return undefined;
+    throw cannotResolve(path, error);
+  }
+}
+
+function respelled(real: string, link: NodeModulesLink): string {
+  return link.spelled + real.slice(link.real.length);
+}
+
+function projectModulePaths(
   json: unknown,
+  layout: NodeModulesLayout | undefined,
+): ProjectModulePath[] {
+  return fileModulePaths(json).map((real) => {
+    if (layout === undefined) return { real, spelled: real };
+    if (isSameOrUnder(real, layout.nodeModules.real)) {
+      return { real, spelled: respelled(real, layout.nodeModules) };
+    }
+    const link = layout.entries.find((l) => isSameOrUnder(real, l.real));
+    return { real, spelled: link ? respelled(real, link) : real };
+  });
+}
+
+async function installedPackagesOf(
+  paths: readonly ProjectModulePath[],
   packageDir: string,
 ): Promise<InstalledPackage[]> {
   const dirs = new Set<string>();
-  for (const path of fileModulePaths(json)) {
+  for (const { spelled: path } of paths) {
     const rel = relative(packageDir, path);
     if (rel.startsWith("..") || isAbsolute(rel)) continue;
     const pkg = installedPackageDir(path);
@@ -403,12 +563,25 @@ async function unauditedCodeOf(
   if (packageProject) {
     const paths = fileModulePaths(json);
     for (const dep of nonRegistryDependencies(packageProject.packageJson)) {
-      const prefix = join(packageProject.dir, "node_modules", dep.name) +
-        SEPARATOR;
+      // each dependency is matched at its own link's target, so no other
+      // node_modules entry can take its files out of the audit
+      const spelled = join(packageProject.dir, "node_modules", dep.name);
+      const real = await realPathIfPresent(spelled);
       const modules: Record<string, string> = {};
-      for (const path of paths.filter((p) => p.startsWith(prefix)).sort()) {
-        const sha = await fileSha256(path);
-        if (sha) modules[relativeForward(packageProject.dir, path)] = sha;
+      if (real !== undefined) {
+        const under = paths.filter((p) => p.startsWith(real + SEPARATOR))
+          .sort();
+        for (const path of under) {
+          const sha = await fileSha256(path);
+          if (sha) {
+            modules[
+              relativeForward(
+                packageProject.dir,
+                respelled(path, { real, spelled }),
+              )
+            ] = sha;
+          }
+        }
       }
       if (Object.keys(modules).length > 0) {
         unaudited.push({ kind: dep.kind, origin: dep.spec, modules });
@@ -504,7 +677,15 @@ export class DenoInfoModuleGraphReader implements ModuleGraphReader {
       );
     }
     let packageJson: unknown;
-    if (!project.denoConfigPath && project.packageJsonDir) {
+    // deno info names installed modules by real path: one read through a
+    // symlink would otherwise fall outside the project and leave the audit
+    const realPackageDir = !project.denoConfigPath && project.packageJsonDir
+      ? await realPackageJsonDir(project.packageJsonDir)
+      : undefined;
+    const projectPaths = realPackageDir === undefined
+      ? []
+      : projectModulePaths(json, await nodeModulesLayout(realPackageDir));
+    if (realPackageDir !== undefined && project.packageJsonDir) {
       // read as installed (--node-modules-dir=manual), a bare import names a
       // file in node_modules; name the package installed there instead
       packageJson = await readProjectPackageJson(project.packageJsonDir);
@@ -516,8 +697,8 @@ export class DenoInfoModuleGraphReader implements ModuleGraphReader {
       graph.bareImports = installed.resolutions;
       if (installed.stale.length > 0) graph.staleInstalls = installed.stale;
       graph.installedPackages = await installedPackagesOf(
-        json,
-        project.packageJsonDir,
+        projectPaths,
+        realPackageDir,
       );
     }
     if (
@@ -537,8 +718,8 @@ export class DenoInfoModuleGraphReader implements ModuleGraphReader {
     };
     const unaudited = await unauditedCodeOf(
       json,
-      project.packageJsonDir && !project.denoConfigPath
-        ? { dir: project.packageJsonDir, packageJson }
+      realPackageDir !== undefined
+        ? { dir: realPackageDir, packageJson }
         : undefined,
     );
     if (unaudited.length > 0) graph.unaudited = unaudited;
@@ -546,6 +727,8 @@ export class DenoInfoModuleGraphReader implements ModuleGraphReader {
     if (packageDirs.length > 0) graph.nodeModulesPackageDirs = packageDirs;
     const distTags = jsrDistTagsOf(json, graph.bareImports ?? []);
     if (distTags.length > 0) graph.jsrDistTags = distTags;
+    const unloadable = unloadablePackageImportsOf(json);
+    if (unloadable.length > 0) graph.unloadablePackageImports = unloadable;
     return graph;
   }
 

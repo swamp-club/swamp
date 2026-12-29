@@ -79,10 +79,18 @@ Write in plain English:
 | [expressions](./enablers/expressions.md)                   | behaviors, workflows                | CEL surface                                                          |
 | [typed-secrets](./enablers/typed-secrets.md)               | behaviors, workflows, vaults, serve | Plan: secrets stay references in CEL; expressions.md is current      |
 | [inputs](./enablers/inputs.md)                             | behaviors, workflows                |                                                                      |
+| [lifecycles](./enablers/lifecycles.md)                     | behaviors, workflows                | State machines on behavior types: the gate, records, attach, adopt   |
+| [lifecycle-timers-triggers](./enablers/lifecycle-timers-triggers.md) | behaviors, serve                    | Proposed: timers and triggers that run lifecycle methods under serve |
+| [lifecycle-state-search](./enablers/lifecycle-state-search.md)       | behaviors, serve                    | Proposed: behavior search --state, its read path and cost            |
+| [lifecycle-rules-and-events](./enablers/lifecycle-rules-and-events.md) | behaviors, workflows, serve         | Proposed: limits, conditions, signal triggers, reliable triggers, readable lifecycles |
+| [signals](./enablers/signals.md)                           | workflows, behaviors, serve         | Proposed: swamp sends signals, a signal starts a workflow, one waiting run per item |
+| [event-sources](./enablers/event-sources.md)               | extensions, serve                   | Extensions that emit an external system's events; serve sends each as a workflow signal |
 | [input-pinning](./enablers/input-pinning.md)               | workflows                           | Write-once resume inputs, replay runs on the cache's inputs          |
 | [data-query](./enablers/data-query.md)                     | data                                | `data query`, catalog                                                |
 | [datastores](./enablers/datastores.md)                     | data                                | To be split: operator view / sync contract / locking                 |
 | [output-summary-index](./enablers/output-summary-index.md) | behaviors, serve                    | History reads answered from a derived, checkout-local index          |
+| [cross-workspace-behavior-search](./enablers/cross-workspace-behavior-search.md) | behaviors, serve                    | `behavior search` across every registered workspace, through an index |
+| [cross-workspace-workflow-search](./enablers/cross-workspace-workflow-search.md) | workflows, behaviors, serve         | Proposed: `workflow search` across registered workspaces, with `uses:` |
 | [datastore-litestream](./enablers/datastore-litestream.md) | data                                | v3 `commits.db` replication: sidecar, outbox sync rule, fences       |
 | [remote-execution](./enablers/remote-execution.md)         | serve                               | Workers, leases, runners, data plane; serve protocol to be extracted |
 | [reports](./enablers/reports.md)                           | behaviors, workflows                |                                                                      |
@@ -92,6 +100,7 @@ Write in plain English:
 | [access-control](./enablers/access-control.md)             | serve                               | Principals, grants, subjects, evaluation model, can-i                |
 | [serve-audit](./enablers/serve-audit.md)                   | serve                               | Chain-hashed audit events, write-ahead log, `audit.query`            |
 | [serve-phase-telemetry](./enablers/serve-phase-telemetry.md) | serve                             | Exported phases of costly serve paths, with APL queries              |
+| [serve-federation](./enablers/serve-federation.md)         | serve                               | Experimental: hubs, members, fingerprints, `serve.yaml` version 2    |
 
 ### Surfaces
 
@@ -110,8 +119,13 @@ Write in plain English:
 | [start](./surfaces/start.md)                     | Get started: workspaces, tasks, launching agents  |
 | [local-dashboard](./surfaces/local-dashboard.md) | The dashboard on local repos, no serve running    |
 | [apps](./surfaces/apps.md)                       | Sandboxed React apps inside the dashboard         |
+| [dashboard-themes](./surfaces/dashboard-themes.md) | Repo themes, the picker and white-label         |
 | [workspace](./surfaces/workspace.md)             | The workspace registry and `swamp workspace`      |
 | [serve-workspaces](./surfaces/serve-workspaces.md) | Partly built: one host, a serve per workspace   |
+| [workspace-promotion](./surfaces/workspace-promotion.md) | Partly built: sending a workspace to a host |
+| [serve-via-host](./surfaces/serve-via-host.md) | Planned: `swamp serve` runs its repo as a workspace of one persistent host per user, whose root is `host-root` |
+| [host-console](./surfaces/host-console.md) | Planned: the root page of a gated serve host, one screen for the host and its workspaces |
+| [mcp](./surfaces/mcp.md)                         | Serve's `/mcp`: opt-in, serve tokens or OAuth sign-in, workflow tools |
 
 ## Reading order for a new engineer
 

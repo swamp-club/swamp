@@ -36,11 +36,13 @@ import {
   getSwampLogger,
 } from "../../infrastructure/logging/logger.ts";
 import { displayPath } from "../output/display_path.ts";
+import { escapeControlCharactersInText } from "../../domain/control_characters.ts";
 import { logTextBlock } from "./log_text_block.ts";
 import type { SafetyIssue } from "../../domain/extensions/extension_safety_analyzer.ts";
 import {
   qualityCheckLabel,
   type QualityIssue,
+  qualityRemediation,
 } from "../../domain/extensions/extension_quality_checker.ts";
 import {
   type DependencyTrustIssue,
@@ -48,6 +50,7 @@ import {
   onlyOutagesNotAudited,
 } from "@swamp-club/extension-scoring/dependency-audit";
 import type { ReviewFinding } from "../../domain/extensions/extension_review_rules.ts";
+import { gatesPush } from "../../domain/extensions/extension_rule_catalog.ts";
 import type { ManifestLicenseWarning } from "@swamp-club/extension-scoring/licensing";
 import type { CollectiveMismatch } from "../../domain/extensions/extension_collective_validator.ts";
 import type { CompilationError } from "../../libswamp/extensions/push.ts";
@@ -230,7 +233,11 @@ class LogExtensionPushRenderer implements ExtensionPushRenderer {
   private fieldLine(
     field: { name: string; type: string; required: boolean; sensitive?: true },
   ) {
-    if (field.required && field.sensitive) {
+    if (field.type === "") {
+      // push never marks an argument without a type sensitive
+      if (field.required) this.logger.info`      ${field.name}`;
+      else this.logger.info`      ${field.name} (optional)`;
+    } else if (field.required && field.sensitive) {
       this.logger.info`      ${field.name}: ${field.type} (sensitive)`;
     } else if (field.required) {
       this.logger.info`      ${field.name}: ${field.type}`;
@@ -352,6 +359,18 @@ class LogExtensionPushRenderer implements ExtensionPushRenderer {
         this.namedLine(w);
       }
     }
+    if (data.auditSinks.length > 0) {
+      this.logger.info`Audit sinks (${data.auditSinks.length}):`;
+      for (const s of data.auditSinks) {
+        this.namedLine(s);
+      }
+    }
+    if (data.eventSources.length > 0) {
+      this.logger.info`Event sources (${data.eventSources.length}):`;
+      for (const s of data.eventSources) {
+        this.namedLine(s);
+      }
+    }
     if (data.skills.length > 0) {
       this.logger.info`Skills (${data.skills.length}):`;
       for (const s of data.skills) {
@@ -428,16 +447,26 @@ class LogExtensionPushRenderer implements ExtensionPushRenderer {
   }
 
   renderReviewRuleWarnings(warnings: ReviewFinding[]): void {
-    // No "(non-blocking)" qualifier — these warnings do trigger the push
+    // No "(non-blocking)" qualifier on gated warnings — they trigger the push
     // confirmation prompt, matching the `Safety warnings:` style.
-    this.logger.warn`Extension review warnings:`;
-    for (const w of warnings) {
-      // Render the first line only; multi-line detail (e.g. the report
-      // skeleton) stays in the JSON output.
-      const summary = w.message.split("\n")[0];
-      this.logger
-        .warn`  [${w.severity}] ${w.dimension} — ${this.where(w)}: ${summary}`;
+    const gated = warnings.filter(gatesPush);
+    const advisory = warnings.filter((w) => !gatesPush(w));
+    if (gated.length > 0) {
+      this.logger.warn`Extension review warnings:`;
+      for (const w of gated) this.#renderReviewWarning(w);
     }
+    if (advisory.length > 0) {
+      this.logger.warn`Extension review warnings (non-blocking):`;
+      for (const w of advisory) this.#renderReviewWarning(w);
+    }
+  }
+
+  #renderReviewWarning(w: ReviewFinding): void {
+    // Render the first line only; multi-line detail (e.g. the report
+    // skeleton) stays in the JSON output.
+    const summary = w.message.split("\n")[0];
+    this.logger
+      .warn`  [${w.severity}] ${w.dimension} — ${this.where(w)}: ${summary}`;
   }
 
   renderReviewRuleErrors(errors: ReviewFinding[]): void {
@@ -482,8 +511,7 @@ class LogExtensionPushRenderer implements ExtensionPushRenderer {
       this.logger.error`  ${label} issues:`;
       this.textBlock("error", issue.output, "    ");
     }
-    this.logger
-      .error`Run 'swamp extension fmt <manifest-path>' to fix these issues.`;
+    this.logger.error(escapeLogTemplate(qualityRemediation(issues)));
   }
 
   renderUpgradeChainErrors(issues: QualityIssue[]): void {
@@ -545,9 +573,12 @@ class LogExtensionPushRenderer implements ExtensionPushRenderer {
       this.logger.info("Registry checks:");
       for (const check of data.registryChecks) {
         const label = REGISTRY_CHECK_LABELS[check.name];
-        const line = `  ${label}: ${
-          check.status === "not-run" ? "not run" : check.status
-        } — ${check.message}`;
+        // the message carries whoami and registry text
+        const line = escapeLogTemplate(
+          `  ${label}: ${
+            check.status === "not-run" ? "not run" : check.status
+          } — ${escapeControlCharactersInText(check.message)}`,
+        );
         if (check.status === "failed") {
           this.logger.error(line);
         } else if (check.status === "not-run") {
@@ -611,6 +642,12 @@ class LogExtensionPushRenderer implements ExtensionPushRenderer {
         }
         if (e.data.webhookCount > 0) {
           parts.push(`Webhooks: ${e.data.webhookCount}`);
+        }
+        if (e.data.auditSinkCount > 0) {
+          parts.push(`Audit sinks: ${e.data.auditSinkCount}`);
+        }
+        if (e.data.eventSourceCount > 0) {
+          parts.push(`Event sources: ${e.data.eventSourceCount}`);
         }
         if (e.data.appCount > 0) {
           parts.push(`Apps: ${e.data.appCount}`);
@@ -711,6 +748,14 @@ class JsonExtensionPushRenderer implements ExtensionPushRenderer {
       })),
       reports: data.reports.map((r) => ({ ...r, fileName: abs(r.fileName) })),
       webhooks: data.webhooks.map((w) => ({ ...w, fileName: abs(w.fileName) })),
+      auditSinks: data.auditSinks.map((s) => ({
+        ...s,
+        fileName: abs(s.fileName),
+      })),
+      eventSources: data.eventSources.map((s) => ({
+        ...s,
+        fileName: abs(s.fileName),
+      })),
       additionalFiles: data.additionalFiles.map(abs),
     };
   }

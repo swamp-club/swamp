@@ -91,12 +91,26 @@ export interface SourceModuleGraph {
    * absent when there are none
    */
   jsrDistTags?: DistTaggedJsrImport[];
+  /**
+   * npm: and jsr: imports whose target Deno cannot load, such as a comparator
+   * range; absent when there are none
+   */
+  unloadablePackageImports?: UnloadablePackageImport[];
 }
 
 export interface DistTaggedJsrImport {
   importer: string;
   specifier: string;
   tag: string;
+}
+
+export interface UnloadablePackageImport {
+  importer: string;
+  /** as the importer writes it, an import-map name included */
+  specifier: string;
+  /** the npm: or jsr: target, decoded as written */
+  target: string;
+  reason: string;
 }
 
 export interface InstalledPackage {
@@ -140,7 +154,11 @@ export function mergeSourceGraphs(
   const installedPackages = new Map<string, InstalledPackage>();
   const nodeModulesPackageDirs = new Set<string>();
   const jsrDistTags = new Map<string, DistTaggedJsrImport>();
+  const unloadable = new Map<string, UnloadablePackageImport>();
   for (const graph of graphs) {
+    for (const u of graph.unloadablePackageImports ?? []) {
+      unloadable.set(`${u.importer}\0${u.specifier}`, u);
+    }
     for (const d of graph.nodeModulesPackageDirs ?? []) {
       nodeModulesPackageDirs.add(d);
     }
@@ -195,6 +213,9 @@ export function mergeSourceGraphs(
       ? { nodeModulesPackageDirs: [...nodeModulesPackageDirs].sort() }
       : {}),
     ...(jsrDistTags.size > 0 ? { jsrDistTags: [...jsrDistTags.values()] } : {}),
+    ...(unloadable.size > 0
+      ? { unloadablePackageImports: [...unloadable.values()] }
+      : {}),
     ...(graphs.some((g) => g.installedPackages)
       ? {
         installedPackages: [...installedPackages.values()].sort((a, b) =>
@@ -285,6 +306,13 @@ export function withoutSymlinkedModules(
         : {}),
       ...(graph.jsrDistTags
         ? { jsrDistTags: graph.jsrDistTags.filter((j) => keep(j.importer)) }
+        : {}),
+      ...(graph.unloadablePackageImports
+        ? {
+          unloadablePackageImports: graph.unloadablePackageImports.filter((u) =>
+            keep(u.importer)
+          ),
+        }
         : {}),
     },
     symlinked,

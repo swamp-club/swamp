@@ -17,16 +17,18 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { ExtensionInstallReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
   type GlobalOptions,
   resolveRepoDir,
 } from "../context.ts";
-import { requireInitializedRepoReadOnly } from "../repo_context.ts";
+import {
+  requireInitializedRepoReadOnly,
+  requireRepoMarker,
+} from "../repo_context.ts";
 import { createManagedLockfileTransaction } from "../managed_config_sync.ts";
-import { RepoPath } from "../../domain/repo/repo_path.ts";
-import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import {
@@ -88,14 +90,13 @@ export const extensionInstallCommand = withRemoteOptions(
         type: "extension.install",
         payload: {},
       },
+      ExtensionInstallReplySchema,
     );
     const renderer = createExtensionInstallRenderer(cliCtx.outputMode);
+    const data = response.data as unknown as ExtensionInstallData;
     await consumeStream(
       (async function* () {
-        yield {
-          kind: "completed" as const,
-          data: response.data as unknown as ExtensionInstallData,
-        };
+        yield { kind: "completed" as const, data };
       })(),
       renderer.handlers(),
     );
@@ -103,6 +104,7 @@ export const extensionInstallCommand = withRemoteOptions(
       serveReload: response.serveReload,
       reloadCommand: serverReloadCommand(server),
     }, cliCtx.outputMode);
+    if (data.failed > 0) Deno.exitCode = 1;
     return;
   }
 
@@ -111,25 +113,47 @@ export const extensionInstallCommand = withRemoteOptions(
   // unresolved managed config base reports managed_config_unresolved rather
   // than a raw unknown datastore type.
   const deps = await createExtensionInstallDeps(repoDir, cliCtx.logger);
-  await requireInitializedRepoReadOnly({
-    repoDir,
-    outputMode: cliCtx.outputMode,
-  });
+  const { marker } = await requireRepoMarker(repoDir);
+  // only managed config keeps the lockfile in the datastore, and opening one
+  // may restore the whole copy
+  if (marker?.datastore?.managedConfig === true) {
+    await requireInitializedRepoReadOnly({
+      repoDir,
+      outputMode: cliCtx.outputMode,
+    });
+  }
 
   const ctx = createLibSwampContext({ logger: cliCtx.logger });
   const renderer = createExtensionInstallRenderer(cliCtx.outputMode);
+  const handlers = renderer.handlers();
+  let failed = 0;
 
-  const markerRepo = new RepoMarkerRepository();
-  const marker = await markerRepo.read(RepoPath.create(repoDir));
-  // restores what the datastore's lockfile pins and publishes any rewritten
-  // entry as it lands; the guard already refused an unresolved base.
+  // restores what the datastore's lockfile pins, publishing only an entry that
+  // did not match; the guard already refused an unresolved base.
+  const transaction = createManagedLockfileTransaction(repoDir, marker, {
+    lockfilePath: deps.lockfilePath,
+    publish: true,
+  });
   await withManagedLockfileTransaction(
-    createManagedLockfileTransaction(repoDir, marker, {
-      lockfilePath: deps.lockfilePath,
-      publish: true,
-    }),
-    () => consumeStream(extensionInstall(ctx, deps), renderer.handlers()),
+    transaction,
+    () =>
+      consumeStream(
+        extensionInstall(ctx, {
+          ...deps,
+          keepMatchingLockfileEntries: transaction !== undefined,
+        }),
+        {
+          ...handlers,
+          completed: (e) => {
+            failed = e.data.failed;
+            return handlers.completed(e);
+          },
+        },
+      ),
   );
 
   cliCtx.logger.debug("Extension install command completed");
+  // set only once the lockfile transaction has committed, so a thrown publish
+  // failure keeps its own exit path
+  if (failed > 0) Deno.exitCode = 1;
 });

@@ -38,9 +38,13 @@ import {
 import type { DatastorePathResolver } from "../../domain/datastore/datastore_path_resolver.ts";
 import {
   type DataOwnerLookupDeps,
+  parseRequestedType,
   type RecordedDataOwner,
   recordedOwnerFinder,
   resolveDataOwner,
+  runArtifactOwnerLookup,
+  sameNamedOwnerFinder,
+  typedDefinitionLookup,
 } from "./recorded_owner.ts";
 import type { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
 import type { LibSwampContext } from "../context.ts";
@@ -48,6 +52,7 @@ import { notFound, type SwampError, validationFailed } from "../errors.ts";
 
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import { v3RunArtifactCheck } from "./run_artifact_check.ts";
+import { refuseRunOfBehavior } from "./run_selector.ts";
 export interface DataListItem {
   id: string;
   name: string;
@@ -109,6 +114,15 @@ export interface DataListInput {
   expectedName?: string;
   /** an orphaned owner the caller found and authorized; only it is read */
   recordedOwner?: RecordedDataOwner;
+  /** confines the behavior lookup to this type */
+  modelType?: string;
+  /**
+   * with byId, the name the request used when it named the behavior; only such
+   * a request is checked for a name several types share, an id never is
+   */
+  requestedName?: string;
+  /** owners the caller may not read never make a name ambiguous */
+  canReadOwner?: (owner: RecordedDataOwner) => Promise<boolean>;
   workflowName?: string;
   /**
    * Treat `workflowName` as a workflow id the caller already resolved and
@@ -185,6 +199,16 @@ export function createDataListDeps(
   injectedWorkflowRepo?: WorkflowRepository,
   injectedDefinitionRepo?: YamlDefinitionRepository,
   injectedCatalogStore?: CatalogStore,
+  /**
+   * a catalog used only to find run artifacts' owners; serve passes its own
+   * here and not as injectedCatalogStore, which would also resolve recorded
+   * owners outside serve's authorization
+   */
+  options?: {
+    runArtifactCatalog?: CatalogStore;
+    /** names same-named owners only in a refusal the caller's canReadOwner filters */
+    sameNameCatalog?: CatalogStore;
+  },
 ): DataListDeps {
   const dsPath = (subdir: string): string | undefined =>
     datastoreResolver?.resolvePath(subdir);
@@ -227,6 +251,10 @@ export function createDataListDeps(
     definitionRepo,
     dataRepo,
     v3RunArtifactCheck(datastoreResolver, dataRepo),
+    runArtifactOwnerLookup(
+      options?.runArtifactCatalog ?? injectedCatalogStore ?? ownCatalog,
+      dataRepo,
+    ),
   );
   return {
     namespace,
@@ -234,9 +262,15 @@ export function createDataListDeps(
       findDefinitionByIdOrName(definitionRepo, idOrName),
     lookupDefinitionById: (id, expectedName) =>
       findDefinitionByIdGlobal(definitionRepo, id, expectedName),
+    lookupDefinitionOfType: typedDefinitionLookup(definitionRepo),
     findRecordedOwners: recordedOwnerFinder(
       injectedCatalogStore ?? ownCatalog,
       dataRepo,
+    ),
+    findSameNamedOwners: sameNamedOwnerFinder(
+      options?.sameNameCatalog ?? injectedCatalogStore ?? ownCatalog,
+      dataRepo,
+      definitionRepo,
     ),
     findAllForModel: (type, definitionId) =>
       dataRepo.findAllForModel(type, definitionId),
@@ -412,12 +446,20 @@ async function* modelScopedList(
   input: DataListInput,
 ): AsyncIterable<DataListEvent> {
   const modelIdOrName = input.modelIdOrName!;
+  const requested = parseRequestedType(input.modelType);
+  if (!requested.ok) {
+    yield { kind: "error", error: requested.error };
+    return;
+  }
 
   const owner = await resolveDataOwner("data list", deps, {
     modelIdOrName,
     byId: input.byId,
     expectedName: input.expectedName,
     recordedOwner: input.recordedOwner,
+    modelType: requested.modelType,
+    canReadOwner: input.canReadOwner,
+    requestedName: input.requestedName,
   });
   if (owner.kind === "error") {
     yield { kind: "error", error: owner.error };
@@ -485,6 +527,22 @@ export async function* dataList(
             "Either a behavior name or --workflow is required.",
           ),
         };
+        return;
+      }
+
+      if (input.workflowName && input.modelType !== undefined) {
+        yield {
+          kind: "error",
+          error: validationFailed(
+            "A behavior type narrows a list by behavior, not by --workflow.",
+          ),
+        };
+        return;
+      }
+
+      const runRefused = refuseRunOfBehavior(input);
+      if (runRefused) {
+        yield { kind: "error", error: runRefused };
         return;
       }
 

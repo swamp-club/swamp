@@ -73,6 +73,22 @@ task:
 `globalArgs` is valid only with direct type execution. The schema rejects it
 for `behavior` tasks that name an existing definition.
 
+`definitionTags`, also valid only with direct type execution, sets tags on the
+definition when the step creates it. Each value may hold expressions and resolves
+with the task target. An empty, sensitive or non-scalar value fails the step
+before anything is created. An existing definition keeps its tags, and the step
+warns if it lacks one:
+
+```yaml
+task:
+  type: behavior
+  behaviorType: "@acme/work-item"
+  behaviorName: item-${{ inputs.id }}
+  methodName: open
+  definitionTags:
+    factory: my-team
+```
+
 `inputs` and `globalArgs` each accept a literal YAML record or a single CEL
 expression that evaluates to a record at runtime:
 
@@ -89,6 +105,11 @@ globalArgs: ${{ self.item.implementation.globalArgs }}
 
 A whole-field expression is validated after evaluation. If it produces a
 non-record value (null, array, number, string), the step fails with an error.
+`swamp workflow validate` cannot know which keys an `inputs` expression yields,
+so it passes the step's required inputs with the note
+`(inputs resolved at run time, not checked)`. At run time a behavior step fails
+when a required argument is missing. A nested workflow starts without a missing
+required input and fails only if it reads that input.
 
 For `forEach` steps, `self.*` CEL template expressions resolve in the step
 `name`, `inputs` and `globalArgs`, and in every task target field:
@@ -250,6 +271,17 @@ carries neither `autoResumed` nor `ownerResumes`; serve authorizes that
 request against `run`, so an `approve`-only caller gets the approval saved
 and the resume refused.
 
+**Decision receipts.** Approve and reject accept an optional `--idempotency-key`
+with a full `--run` ID and `--suspended-at` time. If a step name appears in
+more than one job, name the job with `--job`. The key uses the same
+character rules as signal keys. A retry by the same caller for the same gate
+attempt returns the original decision and decision time with `replayed: true`.
+A changed decision or reason is refused. A replay does not resume the workflow.
+Receipts survive gate reset and remain with the run until it is deleted. A run
+holds at most 1024 receipts. Once full, it refuses new keyed decisions.
+Serve checks authorization on every request. Local actor names follow the local
+CLI convention and do not authenticate the caller.
+
 **Auto-resume.** Approve and resume are separate so that resume can take
 inputs. Most gated workflows need none, so serve can continue the run itself.
 When a `workflow.approve` decides the run's last gate (`allGatesDecided` on
@@ -307,10 +339,19 @@ decide anything more on (swamp-club#3108). `decideContinuation`
 (`src/domain/workflows/run_continuation.ts`) reads the run record together
 with the wait outcome records: the run is suspended, no step is still
 running, no gate is undecided, no step waits on a nested run, and every wait
-for a signal has an outcome of any kind. `continueSettledRun`
-(`src/serve/resume_launcher.ts`) then applies the same
-`Workflow.shouldAutoResume` policy and launches the resume through
-`startDetachedResume`. It is called from two places:
+for a signal has an outcome of any kind. A caller allowed to move a parent
+past a finished child passes `NestedRunLink` as a third argument, and then a
+nested wait no longer blocks once its child is read here and has finished
+(`childrenState`). An unfinished child blocks with `nested_run`. A child whose
+record is unreadable or missing, or a broken link, blocks too, since a record
+not yet copied to this instance reads as missing and resuming over it would
+fail the step for good; it is reported as `nested_run_unread`, but only when
+nothing else holds the run back.
+`continueSettledRun` (`src/serve/resume_launcher.ts`) passes it for a signal,
+and then applies the same `Workflow.shouldAutoResume` policy and launches the
+resume through `startDetachedResume`. For the sweep it passes it only to report
+a parent whose own wait timed out, and never launches on that verdict. It is
+called from two places:
 
 - The instance that accepts a signal calls it once the caller has its reply
   (`continueAfterSignal` in `src/serve/signal_delivery.ts`), charged to the
@@ -319,7 +360,12 @@ for a signal has an outcome of any kind. `continueSettledRun`
   fetched: a pull overwrites a local file that differs from the remote, and a
   record that is here may hold a change not pushed yet. The download is made
   under the sync gate and given 30 s (`RUN_RECORD_HYDRATE_TIMEOUT_MS`); a
-  run it gives up on is left to the sweep.
+  run it gives up on is left to the sweep. A run still in `ActiveRunRegistry`,
+  because a sibling step is running or it saved `suspended` and has yet to
+  commit, is continued once it leaves (`continueOnceRunLeaves`), without holding
+  the signal's reply; later signals for it join that one wait, which is charged
+  to the latest signaller. A run aborted meanwhile, by a cancel or its max
+  duration, is not continued. The sweep passes a registered run over.
 - The continuation sweep (`src/serve/continuation_sweep_service.ts`) offers
   it every suspended run this instance has, at boot and then every
   `--continuation-sweep-interval` (default 30 s; `0` disables). The boot pass
@@ -332,7 +378,9 @@ for a signal has an outcome of any kind. `continueSettledRun`
   (swamp-club#3109, see "Timing out" under Wait for Signal): a run held back
   only by a wait past its deadline has that wait settled as `timed_out` and
   continues, so the step fails with `wait_timeout` and its `failed` handlers
-  run with nobody asking. On its first
+  run with nobody asking. A wait past its deadline on a run held back by a
+  nested run is settled too, but that run is not continued (see "Gates inside
+  a nested workflow"). On its first
   boot after an upgrade it therefore launches every run that was already
   settled and left suspended, when the workflow's policy allows.
 
@@ -579,13 +627,40 @@ step still running, every wait for a signal of its own has an outcome, its
 workflow's auto-resume policy is on, and the caller still holds a grant on
 the parent: `approve` when the child was continued by an approval, `signal`
 when it was continued by a signal (swamp-club#3108). The continuation sweep
-never resumes a parent that waits on a nested run, since it has no caller to
-decide that grant for, so a child the sweep continued leaves its parent to be
-resumed by hand, and serve logs the command when that child ends. That grant is decided again,
-with no socket, from the caller's server-token record as of the last
-membership refresh (`decideSubjectAccess` in `src/serve/handlers/shared.ts`).
+never resumes a parent that waits on a nested run, finished or not, since it
+has no caller to decide that grant for, so a child the sweep continued leaves
+its parent to be resumed by hand, and serve logs the command when that child
+ends. A wait of the parent's own that timed out releases nothing past the
+child: a step that depends only on the nested step would otherwise run on
+output the child's caller drove, with no grant on the parent. The sweep settles
+such a wait while the parent still waits on its child, and once every child has
+finished, logs the resume command and audits `workflow.auto_resume_skipped`
+with `reason=nested_run`, once per suspension. When a child's record cannot be
+read it says so instead, with `reason=nested_run_unread`. Either comes only
+after the continuation claim and the record comparison a launch makes first, so
+a copy of a run a peer has already resumed is not named. The command carries
+the workflow's current name and the address of this serve, since a v3 datastore
+refuses a resume that does not go through it. A child whose caller holds the
+grant still resumes the parent after the timeout, as above. That grant is
+decided again, with no socket, from the caller's server-token record as of the
+last membership refresh (`decideSubjectAccess` in `src/serve/handlers/shared.ts`).
 A parent this instance still drives is awaited first. Each skip is audited as
 `workflow.auto_resume_skipped`; no auto-resume starts once shutdown began.
+
+When the child finishes first and the parent's own signal arrives last, that
+signal continues the parent instead (`continueSettledRun` with a signal cause),
+as an approval of the parent's own gate already does: whoever acts last needs
+a grant on the parent, and the signal's sender was authorized to signal the
+parent's workflow, so the child's caller is not asked about the parent then.
+Before it decides, `continueAfterSignal` fetches the record of any child the
+instance does not have, as it fetches a missing parent, under the sync gate
+and best effort. A parent held back only by a child whose record still cannot
+be read stays suspended: serve logs the `swamp workflow resume` command for it
+on each such signal that passes the same checks, and audits
+`workflow.auto_resume_skipped` with `reason=nested_run_unread` once per
+suspension. A parent whose last signal was sent by a local command, or whose
+signal-driven launch was lost, is left to be resumed by hand as well, since the
+sweep does not move it past its child.
 
 When a parent ends while a step still waits on a child (a reject of its own
 gate, a cancel, a supersede), the parent settles itself first: `cancelAndSettle`
@@ -701,6 +776,17 @@ shows the run id, suspended-at time, inputs digest, and ready-to-run
 `SWAMP_SERVE_URL` / `SWAMP_SERVER_URL` through the read-only
 `workflow.approvals` wire-protocol endpoint (`read` authorization verb).
 
+The listing finds suspended runs before it reads any definition: one
+`findGlobalByStatus("suspended")` pass over the workflows that have runs,
+bounded by the search scan permits and cancelled with the request, then
+`findById` for each workflow one of those runs belongs to. With nothing
+suspended it reads no definition, which matters because the dashboard sidebar
+asks for it on every page. The pass takes each workflow's suspended runs from
+its run index snapshot (see "Run Index and Run Search"), which holds what a
+whole read of the index would, so a run with nothing changed since costs two
+stats, not a read of the index. Rows are ordered by workflow name, then oldest
+run first. A suspended run whose definition is gone is not listed.
+
 **Programmatic gate control (not wired):** `MethodContext` declares
 `context.approveWorkflowGate()` / `context.rejectWorkflowGate()`, but nothing in
 production builds the `WorkflowGateService` behind them.
@@ -769,7 +855,10 @@ supplies the value.
 
 A run started with `--last-evaluated` replays the evaluated workflow cache,
 whose steps were resolved when it was written, so it runs and records the
-inputs the cache was evaluated with. The cache records them (`evaluatedInputs`,
+inputs the cache was evaluated with. Runtime expressions (`vault`, `env` and
+clock reads such as `now()`) are kept raw in the cache, so a replay reads the
+current clock rather than the time the cache was written
+(`design/enablers/expressions.md`, Clock). The cache records them (`evaluatedInputs`,
 written by `workflow evaluate` and by every fresh run, after type coercion and
 schema defaults; `{}` for a workflow evaluated with none). The cache is read
 once per start, in the libswamp run path, through the supersede deps'
@@ -944,6 +1033,12 @@ swamp workflow resume release           # continues the run
   (`isWaitKey` in `src/domain/workflows/signal_wait.ts`). It takes no
   expression, so the workflow definition is the list of its valid keys. See
   "Keys" below.
+- `scope` (optional, needs a `key`): the name of one workflow input. Each run
+  then holds the key for its own value of that input, so many runs wait on one
+  key at once, one per value. It is a literal name, not an expression.
+  `workflow validate` refuses a name the workflow does not declare and an input
+  that is not `type: string`, and warns about one that is neither required nor
+  given a default. See "Scopes" below.
 - `acceptEarly` (optional, swamp-club#3212): the number of seconds a signal by
   key may arrive before the wait opens, at most 3600. It needs a `key`, and a
   wait that sets it may hold no expression in its schema, `inputs.*` included:
@@ -968,6 +1063,17 @@ _slot_, the generation of the claim it is meant for, and a _lapse_ is the
 record that takes the place of a pending signal no wait took. These are
 distinct from an approval gate and its `waiting_approval` status.
 
+**Who sends a signal.** A person, through the CLI, serve's HTTP route or its
+WebSocket, and serve's own services, through `createSignalSender`
+(`src/serve/signal_sender.ts`), which lifecycle triggers will call. Serve's three
+transports all go through `deliverAnswerAndContinue`
+(`src/serve/signal_delivery.ts`): the same authorization, response audit and
+continuation. A service's signal carries its lifecycle chain on the receipt,
+which no reply, step output or run view shows. The method steps a run executes
+after a wake carry the chain of the signal that settled its latest wait, and a
+person's signal clears it. A wake inside a nested child counts as the parent's
+once the nested step settles (see [signals](../enablers/signals.md)).
+
 **The wait is state on the step, and its outcome is a record of its own.**
 `WorkflowRun` stays the aggregate root and the run record stays the only source
 for history and `steps.*`. `SignalWait` (`src/domain/workflows/signal_wait.ts`)
@@ -985,7 +1091,8 @@ control-plane store (`src/domain/workflows/signal_wait_records.ts`):
 | `wait-outcomes/<waitId>` | Whoever settles the wait first                 | An accepted signal (receipt and payload), `timed_out`, or `cancelled`      |
 
 A keyed wait has a third family,
-`wait-keys/<workflowId>/<key>/<generation>`, described under "Keys".
+`wait-keys/<workflowId>/<key>/<generation>`, described under "Keys"; a scoped
+one adds a segment for its scope, described under "Scopes".
 
 A signal, a timeout and a cancel each try to create the same outcome key with
 `putIfAbsent`, and exactly one succeeds. Every later attempt reads what is
@@ -1167,6 +1274,57 @@ answered closed and a resume fails the step with `cancelled`. A registration
 that cannot be read is not absent, and its claim keeps the key. The step that
 made the claim still takes its own wait over, whatever the claim's age.
 
+**Scopes.** One open wait holds a key at a time, so twenty change requests
+could not all wait on `approved`. A step that sets `scope: change` claims the
+key for its run's value of the `change` input instead. The rule becomes one key
+and one scope, one open wait: everything under "Keys" and "Early signals" then
+holds for each scope on its own, claims, generations, slots, releases, lapses
+and idempotency keys included. A second run for the same value fails with
+`wait_key_held`, and the holder it names carries `scope`. A key with no `scope`
+is stored and behaves as it did before scopes.
+
+The scope is read from the run's inputs when the step opens its wait
+(`scopeOfInputs` in `src/domain/workflows/wait_scope.ts`). It is 1 to 256
+characters (UTF-16 code units) with no control, invisible formatting or line
+separator character and no unpaired surrogate. It is compared as that exact
+string: nothing trims it, folds its case or normalises it, so one item cannot
+have two scopes by accident of spelling on swamp's side, and a sender must send
+the string the run was started with. A run whose input is missing, is not a
+string, is out of form or holds a value the run knows to be a secret fails the
+step with `wait_scope_invalid` and opens no wait: a scope is stored and shown in
+plaintext. The log says which, and never the value. A wait that is open keeps
+the scope it opened with.
+
+A scoped record adds one segment to its path,
+`wait-keys/<workflowId>/<key>/s-<hash>/<generation>` and
+`wait-pending/<workflowId>/<key>/s-<hash>/<slot>/<number>`. The hash is the
+first 32 hexadecimal digits of the SHA-256 of the scope's UTF-8 bytes, so any
+scope is safe in a path on every platform. The record holds the scope itself,
+and one whose scope does not hash to its path is unreadable. The extra segment
+keeps the two kinds apart both ways: a build from before scopes does not read a
+scoped record as one of its own, and the records of an unscoped key never
+include a scoped one's. Every caller passes one address, `ScopedWaitKey`, whose
+`scopeHash` is required and undefined for an unscoped key, so code cannot drop a
+scope by leaving it out.
+
+A sender chooses the scope, and no run has to exist for it, so early signals
+are limited per key: once 1000 scopes that no wait has claimed hold a pending
+record (`MAX_UNCLAIMED_PENDING_SCOPES`), a scoped signal that would be stored is
+refused `too_many_pending`. The refusal is the same for a scope a run once
+waited for, so it says nothing about runs. An open wait still takes its signal.
+The count is made from two listings of names and is not exact: signals that
+arrive together can pass it together. For the same reason the sweep removes the
+lapse of a scope no wait ever claimed once it is a day old, by the number it
+read. A signaller that read that lapse as the highest record stores above it,
+so its signal is not the one removed. A second signaller that reads the empty
+slot right after the removal, and stores before the first does, is also told its
+signal is held, though only the first one's is taken: the price of not keeping a
+record for every scope a sender makes up. It needs two signals for one scope
+within moments of a removal that comes days after its last signal.
+
+A key under `forEach` stays refused with a scope: the iterations of one run
+share its inputs, and so would share the scope.
+
 The S3 and GCS datastore extensions need no change: key records use `get`,
 `putIfAbsent`, `list` and `delete`, as wait records do.
 `integration/signal_wait_records_rules_test.ts` holds that only
@@ -1195,7 +1353,18 @@ prints the command by key beside the one by wait ID (`signalByKeyCommand` in
 `workflow resume` for the run's own wait, a nested run's wait and the local
 `signal_wait_requested` line, and `workflow waits`. Each carries `--server`
 when the run or listing was on a server. `--json` adds `key` to
-`signalRequired`, `signalWaits[]` and `nestedSignalWaits[]`.
+`signalRequired`, `signalWaits[]` and `nestedSignalWaits[]`. A scoped wait adds
+`--scope=<value>` to the command, as one word so a value that starts with a dash
+is read as the value, and `scope` beside every `key`.
+
+A signal by key for a scoped step names the scope too, with `--scope` or the
+`scope` field of a request. A scope out of form is refused before anything is
+looked up. Whether the signal fits the step is then decided from the
+definition, before any record is read: a signal with no scope for a scoped key,
+or with one for a key that has none, is refused `scope_mismatch` and nothing is
+stored. No message repeats the scope. Telemetry removes typed text from a
+message but leaves values of one or two characters, so the messages say "that
+scope" and the error's details carry it.
 
 Resolving reads and never writes. The workflow is looked up by name, then by
 ID, and must have a `wait_for_signal` step that declares the key in its
@@ -1235,11 +1404,13 @@ Each refusal has its own message:
 | Refusal           | When                                                                                                                |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------- |
 | not found         | No registration, outcome or run record holds a wait with that ID. By key: the workflow does not exist, or no step of it declares the key. |
-| no open wait      | By key only: the workflow declares the key on a step without `acceptEarly` and no open wait holds it. Nothing is stored. With `acceptEarly` the signal is held instead (see "Early signals"). While the claim of the wait that last held the key is still the key's highest record, the error's details carry `lastWait` (the wait ID, how and when it was settled, and the receipt of a signal that settled it) and the message says how and when, which is how a sender that retries after a lost reply tells its signal landed from being early for the next run (`findSettledKeyHolder`, swamp-club#3211). The command's `--json` error carries `refusal` and `lastWait`. A pending answer on a step with `acceptEarly` carries the same `lastWait`. |
+| no open wait      | By key only: the workflow declares the key on a step without `acceptEarly` and no open wait holds it. Nothing is stored. With `acceptEarly` the signal is held instead (see "Early signals"). While the claim of the wait that last held the key is still the key's highest record, the error's details carry `lastWait` (the wait ID, how and when it was settled, the receipt of a signal that settled it, and the deadline of one that timed out) and the message says how and when (for a timed-out wait, its deadline), which is how a sender that retries after a lost reply tells its signal landed from being early for the next run (`findSettledKeyHolder`, swamp-club#3211). The command's `--json` error carries `refusal` and `lastWait`. A pending answer on a step with `acceptEarly` carries the same `lastWait`. |
 | expired           | The deadline has passed. The wait is settled as `timed_out` on the spot; the message names the resume that fails the step. |
 | payload refused   | The payload is not allowed. The validation errors are listed and the wait stays open.                                |
 | already settled   | A signal already settled the wait. The stored receipt is shown.                                                      |
 | already pending   | By key only: the key's step sets `acceptEarly`, no open wait holds the key, and an earlier signal is pending within its age limit. The stored receipt is in the error's details. Nothing is stored. |
+| scope mismatch    | By key only: the step sets `scope` and the signal names none, or the signal names one and the step sets none. Nothing is stored. |
+| too many pending  | By key and scope only: 1000 scopes of the key that no wait has claimed already hold a signal. Nothing is stored. |
 | closed            | The run ended, or its step was reset, before a signal arrived.                                                       |
 | cannot be read    | The outcome does not parse, the registration does not and no run record here can rebuild it, or the run record here shows the step holding an unreadable wait. |
 | not supported     | The datastore cannot hold wait records.                                                                              |
@@ -1247,9 +1418,17 @@ Each refusal has its own message:
 A signal that loses the create to a timeout, a cancel or another signal gets
 the refusal for what is stored. The result reports `awaitingResume`, read from
 the run record as this host has it together with the outcomes of the run's other
-waits. On a host that has no copy of the run it cannot be known: it is reported
-`false` with `runRecordAvailable: false`, and the log output says so instead of
-claiming the run still waits on something else.
+waits and the records of the nested runs it waits on, as serve's continuation
+reads them: a nested run that finished holds nothing back. On a host that has no
+copy of the run it cannot be known: it is reported `false` with
+`runRecordAvailable: false`, and the log output says so instead of claiming the
+run still waits on something else. When nested runs are all that is left,
+`nestedRuns` says how they stand: `finished` (and `awaitingResume` is true) or
+`unread`, when this host has no readable record of one (and `awaitingResume`
+is false). The log output words each by who answered: after a local signal a
+parent past finished nested runs is resumed by hand, since serve moves a parent
+past one only on a signal it took itself; serve's own reply says it resumes the
+run by itself, and for `unread` that it fetches the record where it can.
 
 **Through `swamp serve`.** A signal can also be delivered to a server, with
 `swamp workflow signal --server`, the WebSocket request `workflow.signal`, or
@@ -1640,6 +1819,17 @@ one. There is no guard: upgrade every host that runs, resumes, lists or sweeps
 a workflow, serve instances included, before giving one of its waits
 `acceptEarly`.
 
+A binary from before scopes drops `scope` from the step and from a signal, with
+no error. Running the workflow, it opens the wait under the key alone, so a
+second run of it fails with `wait_key_held` and no scoped signal finds the wait.
+Given a signal with a scope, it delivers it to whichever run holds the key
+unscoped, or holds it for the next one: another item's run. `workflow signal
+--server` guards against this: it asks for the leader's `signal-scope`
+capability first, and sends nothing to a server without it. Two senders have no
+such check: a plain HTTP caller to an older serve, and a newer follower that
+forwards to an older leader. So upgrade every host and serve instance before a
+workflow sets `scope`, and every sender that names one.
+
 The `signal` access action (swamp-club#3094) has a mixed-build hazard of its
 own: a build from before it drops any stored grant that names `signal`,
 including a deny. See "Actions" in
@@ -1736,10 +1926,11 @@ decides whether that fails the job and the run.
 
 Under `swamp serve` the continuation sweep is one more reader that looks
 (swamp-club#3109). When `continueSettledRun` finds a run held back only by
-its waits (`wait_unsettled`: no step running, no gate undecided, no nested
-wait), `settleExpiredWaits` (`src/domain/workflows/signal_wait_cleanup.ts`)
+its waits or its nested runs (`wait_unsettled` or `nested_run`: no step
+running, no gate undecided), `settleExpiredWaits` (`src/domain/workflows/signal_wait_cleanup.ts`)
 settles each wait that is past its deadline, has no outcome and is still
-registered, and the run then continues as a signalled one does: same
+registered, and a run held back by nothing else then continues as a
+signalled one does: same
 auto-resume policy, claim, record comparison and backoff. The resume fails
 the step. The deadline is absolute; how soon after it the handlers run
 depends on serve being up and on the sweep interval, and a wait that expired
@@ -1758,7 +1949,9 @@ that launched the resume settled waits. What the sweep does not do:
   "Continuation claims"), a deadline that passes after boot is noticed as
   before: by the next signal, listing or resume.
 - A nested run whose wait timed out fails, and its parent stays suspended
-  until a manual resume, as after any child the sweep continued.
+  until a manual resume, as after any child the sweep continued. A parent
+  whose own wait timed out is not continued past its nested runs either; it
+  is named for a manual resume (see "Gates inside a nested workflow").
 - An approval gate past its timeout is not failed by the sweep. It stays
   suspended until an approve, a reject or a listing looks.
 - Every instance reads the deadline against its own clock and the first
@@ -1989,6 +2182,23 @@ every iteration would claim it.
 
 **Limits of this version:**
 
+- Adding `scope` to a step, or removing it, while its wait is open strands that
+  wait for senders that name a key, as changing its `key` does: what the
+  definition now asks of a signal no longer names the wait. Signal it by wait
+  ID. Naming another input does not: a wait is found by its value alone.
+- Each scope a wait was opened for leaves one release record after its run is
+  removed, until the workflow is deleted, as each key does.
+- A resume that changes the scope's input before the step opened its wait
+  changes the scope it waits for. Once the wait is open it does not.
+- A sender that may signal a workflow can fill the limit on early signals of a
+  scoped key, which then refuses new ones until those lapse and are swept, about
+  two days. Runs that are waiting still take their signals. While the limit is
+  reached, the refusal also tells a sender that may not read the workflow that
+  no run is waiting for the scope it named; below it, such a sender is answered
+  alike either way.
+- `swamp serve` continues a signalled run by its own `auto-resume` setting only
+  for a workflow that declares no inputs. A scoped workflow always declares one,
+  so it sets `autoResume: true` itself, or is resumed by hand.
 - Without `swamp serve`, or with the workflow's auto-resume policy off, resume
   is manual. Serve continues a run only once every wait on it has an outcome;
   it does not settle a wait that is past its deadline (swamp-club#3109), and
@@ -2610,6 +2820,52 @@ under the workflow's own lock (model type `workflow`, the workflow's id), so
 overlapping runs, by one member or several, take consecutive report versions
 instead of one being refused as a rewrite of a version already live.
 
+## Run Retention
+
+A workflow can keep its own run history for longer or shorter than the
+repository's `garbageCollection.workflowRuns` (swamp-club#5372):
+
+```yaml
+garbageCollection: 14d  # this workflow's finished runs, run logs, snapshots and wait records
+```
+
+- **Value**: a duration only (`m`, `h`, `d`, `w`, `mo`, `y`), positive and at
+  most `1000y` (`src/domain/workflows/workflow_run_retention.ts`). A count is
+  refused. It covers run history, never method outputs, which follow their
+  method's `outputLifetime`.
+- **Precedence** (`effectiveRunRetention`,
+  `src/domain/retention/run_retention.ts`): `--older-than`, then the workflow's
+  own value, then the repository's `workflowRuns`, then `retention`, then the
+  30-day `run gc` default. Copied definitions sharing an ID apply the longest
+  of their values.
+- **Who applies it**: `swamp run gc` always; automatic passes only with
+  `garbageCollection.automatic: true`. With `automatic` on and no repository
+  run retention, a pass collects only the workflows that set their own.
+- **Unreadable definitions**: a workflow file that cannot be read and whose
+  text names `garbageCollection` may declare a longer retention, so its runs
+  are kept while the ID its text names can be found; when no ID can be found,
+  an automatic pass skips runs for that pass and `run gc` warns (`scanOwned`,
+  `RunRetentionOverrides`). A broken file that never names the key changes
+  nothing.
+- **CLI end of command**: with `automatic` on and no repository retention, the
+  repository is opened for a pass only when some workflow file names
+  `garbageCollection` (`mayDeclareRunOverrides`).
+- **Extensions**: a pulled extension's workflow inherits the repository value;
+  its own `garbageCollection` is not applied, since the operator cannot edit it.
+- **Serve**: where members forward run records, an edit that leaves a shorter
+  retention in force than before needs `admin` on the workflow, as a `run gc`
+  with a caller's own cutoff does. Removing an override longer than what then
+  applies counts; "in force" is the value `run gc` applies, its 30-day default
+  included. `workflow.create` takes only a name, so every retention a member
+  sets reaches serve through an edit. Definitions that reach serve as repository
+  files (a git pull, a shared datastore) are trusted as repository content, as
+  every other field is.
+- **Seen in**: the dashboard's workflow page, through serve's `workflow.get`
+  with `withRunRetention` (`runRetention`: duration, source of `workflow`,
+  `repo` or `default`, and whether an automatic pass enforces it). It is
+  derived, so `swamp workflow get` leaves it out: its output is edited and
+  sent back to `workflow edit`, which refuses keys a definition does not have.
+
 Workflows are YAML files in the repository's top-level `workflows/` directory,
 named `workflows/workflow-{name}.yaml` and validated with Zod. Legacy
 `workflow-{uuid}.yaml` files are also supported. Run output is stored in the
@@ -2659,7 +2915,16 @@ Steps with dynamic inputs (a single `${{ ... }}` expression as the whole
 `inputs` value) or dynamic behavior references are skipped, since neither can be
 analysed statically. A nested-workflow step whose target workflow cannot be
 found reports its input check as "skipped", not failed
-(`src/domain/workflows/validation_service.ts`). The validator also checks
+(`src/domain/workflows/validation_service.ts`).
+
+A nested-workflow step's input keys are checked against the child's input
+schema. A `name:json` key whose `name` the child declares fails (the `:json`
+suffix is command-line only), as does any undeclared key when the child sets
+`additionalProperties: false`. An undeclared key to a child that leaves
+`additionalProperties` unset is a warning: the child still receives it. The run
+applies the same key check when it hands inputs to the child, and fails the
+step before the child starts. It checks keys only, because a value there can
+still be an expression the child resolves. The validator also checks
 placement fields (`queueTimeout`, `affinity`, `writes` without a placement) and
 the assert-`expr` interpolation rule above.
 
@@ -2676,6 +2941,32 @@ which keeps its own migration message.
   step level overrides job.
 - Any unknown key gets a did-you-mean suggestion (Levenshtein) and the list of
   valid keys for that entity.
+
+A step's `task` is the exception: its unknown keys are warned about, never
+refused (swamp-club#6276). The task schema always stripped them, so existing
+workflow files and published extension workflows may already hold one, and
+refusing would stop them loading. A stripped key still matters, though. A
+`tags` key meant to tag the behavior a step creates, for example, is dropped,
+and the step runs untagged, so anything that relied on the tag never applies;
+`definitionTags` is the field that sets it.
+
+- `ignoredStepTaskKeys` in `unknown_keys.ts` reads the raw document before
+  parsing and reports each key that is not a field of that task type. The valid
+  keys come from the task schemas (`STEP_TASK_KEYS`), so a new field is never
+  reported. A task the schema refuses outright never gets this far, because no
+  `Workflow` is built from it.
+- `Workflow.fromData` keeps the result as `ignoredTaskKeys`. It is never
+  persisted: `toData` leaves it out and no file is rewritten. A snapshot (the
+  definition cache) and `withoutGuidance` carry it.
+- `workflow validate` shows each key as a warning naming the step, job and path
+  (`jobs[0].steps[0].task.tags`), and the workflow still passes. This is the
+  surface that always shows it, in log and JSON mode.
+- `WorkflowExecutionService.run` logs one warning per key when any run starts:
+  from the CLI, from serve (schedule, signal, webhook, `--server`) or as a
+  nested child. The warning points to `workflow validate` for the valid keys,
+  and the run then goes ahead unchanged. JSON mode does not show the
+  warning. A run on serve logs it on the serve side, and a scheduled workflow
+  repeats it on every run. Resume and recover do not log it again.
 
 These guards — removed driver fields, unknown keys, string-form `dependsOn`
 entries and refused step tasks (e.g. `type: shell`) — report Zod issues rather
@@ -2796,6 +3087,121 @@ Implementation: `vaults` in `src/domain/workflows/workflow.ts`, the check in
 `src/domain/workflows/validation_service.ts`, the scope in
 `src/domain/vaults/run_vault_access.ts`.
 
+### Guidance
+
+A workflow can carry `guidance:`, written for an AI agent choosing and running
+it: when the workflow fits a request, what its inputs mean, and what to confirm
+before and check after a run (swamp-club#5329).
+
+```yaml
+name: rollback
+description: Rolls a service back to its previous release
+guidance:
+  description: Use when a member wants to roll a service back to its last good release.
+  body: |
+    Confirm the service and environment with the member before running.
+    After the run, read the `verify` step's log and report its result.
+jobs:
+# ...
+```
+
+- `description` is required: one line saying when to use the workflow,
+  1–1024 characters, with no line breaks or control characters. It is separate
+  from the workflow's own `description`, which is written for people listing
+  workflows; nothing falls back to it. Aim for 250 characters or fewer.
+- `body` is required markdown, at most 32 KiB in UTF-8 bytes. Write it as one
+  self-contained page, with no links to sibling files and no scripts: it is
+  served as text.
+
+A guidance that breaks these rules is a schema error, so `workflow create`,
+`workflow edit` (and serve's `workflow.edit`, which needs `write` on the
+workflow) and `workflow validate` refuse it. A repository or extension workflow
+carrying one fails to load, like any invalid workflow.
+
+`swamp workflow get` and serve's `workflow.get` return `guidance` whole;
+`workflow search` and `workflow.search` return `guidance: { description }` on
+each result that has it. Both answer only for workflows the caller may `read`,
+under their grants and a delegated token's ceiling, the same decision as the
+rest of the definition. `workflow.search` takes `hasGuidance: true` to list only
+workflows with guidance, counted before paging. Guidance is therefore shown to
+the AI client of anyone who can read the workflow, and an agent follows it once
+read: write it as you would any instruction to an assistant acting for that
+reader. An extension's workflows bring their author's guidance with them; pulling
+the extension is the only approval it gets. Agents reach it through `/mcp`
+([MCP](../surfaces/mcp.md#instructions)) and, locally, through the bundled
+`swamp` skill, which reads it only when choosing a workflow or using one for the
+first time.
+
+Guidance is text, never evaluated: a `${{ ... }}` in it stays as written, and it
+is left out of the evaluated copy a run or `workflow evaluate` writes. It is not
+part of the run fingerprint, so editing it never blocks a resume.
+
+The workflow schema is strict, so a release older than the field rejects a
+workflow file that sets `guidance:`. Upgrade every machine and serve replica
+(followers included) that loads the workflow first. An extension that ships
+workflows with guidance needs its users on that release or later; the manifest
+has no field to say so.
+
+Implementation: `src/domain/workflows/workflow_guidance.ts`, carried by
+`Workflow` in `src/domain/workflows/workflow.ts` and left out by
+`Workflow.withoutGuidance()` before expressions are read.
+
+### Searching Workflows
+
+`swamp workflow search`, serve's `workflow.search` and the `/mcp`
+`workflow_search` tool take the same query language as behavior search, on the
+same tokenizer (`src/domain/models/query_tokens.ts`):
+
+```
+swamp workflow search deploy "web tier" tag:team=platform
+swamp workflow search uses:@swamp/aws/ec2
+```
+
+On the CLI the query may span several arguments, joined with spaces
+(`workflowQueryTextOf`). An argument that already reads as one token with its
+quotes closed, such as `'"web tier"'` or `'tag:tier="web tier"'`, is kept as
+typed. Any other argument is quoted again: a `tag:`, `workspace:` or `uses:`
+argument quotes only its value, so `tag:tier="web tier"` typed bare stays a
+filter, and the rest become one phrase, so a stray `"` stays inside its own
+argument. A single argument is taken as the whole query, unchanged, so
+`swamp workflow search "web tier"` is two terms, where the old substring match
+read it as one.
+
+- Every free-text term must be a case-insensitive substring of the workflow's
+  id, name, description or a tag value. Quotes keep words together, and a
+  backslash escapes a quote inside them.
+- `tag:k=v` and `tag:k` match a tag, ignoring case.
+- `workspace:name` holds only in a repo registered under that name.
+- `uses:x` holds when a step names `x` directly: a definition or nested
+  workflow by name (ignoring case), or a type or a type above it, with
+  `type:`'s normalization and prefix rule from behavior search.
+- `type:` is free text, since a workflow has no type. A filter with an empty
+  value is free text too.
+
+`uses:` reads each step's static reference, one level deep, through
+`workflowStepTargets`. A reference that holds an expression cannot be resolved
+without running the workflow, so it is not recorded: the result sets
+`dynamicReferences: true`, and the CLI notes that the workflow "uses references
+decided at run time". Nested workflows are not followed, and a step that names
+its definition by id is not found by `uses:<name>`.
+
+Each result carries `tags`, `references` (`definitions`, `types` normalized,
+`workflows`), `dynamicReferences`, and `workspace`, the repo's registered name
+and never its folder. `workflowSearch` returns every workflow and the caller
+filters with `filterWorkflowSearchItems`, since the picker widens its query as
+the user types. Filtering a filtered list changes nothing, so the CLI's
+`--server` path filters serve's reply again safely. An older serve's results
+carry none of the new fields and read as empty, so a filter query against it
+matches nothing; an older CLI against a newer serve filters the reply with the
+old substring match. serve matches before access checks and paging, so `total`
+counts matches, and refuses a query over 1024 characters, as `/mcp` does.
+
+Implementation: `WorkflowQuery` in `src/domain/workflows/workflow_query.ts`,
+`WorkflowSummary` in `workflow_summary.ts`, `matchWorkflow` in
+`workflow_match.ts`. See
+[cross-workspace workflow search](../enablers/cross-workspace-workflow-search.md)
+for searching other workspaces.
+
 ### Workflow Triggers
 
 A workflow can declare an optional `trigger` object holding trigger
@@ -2822,7 +3228,14 @@ jobs:
   are accepted.
 - Validated at parse time by building a croner `Cron`
   (`src/domain/workflows/workflow.ts`).
-- Slots follow the host time zone. Across a DST fall-back croner's `nextRun`
+- Slots follow `trigger.timezone` (an IANA name, checked by
+  `ScheduleTimeZoneSchema` in `src/domain/workflows/schedule_time_zone.ts`),
+  else the host time zone. A zone belongs to the schedule it was written for:
+  a serve.yaml override that sets `schedule` uses its own `timezone` or the
+  host's, never the workflow's (`effectiveTimezone` in
+  `src/domain/workflows/workflow_scheduler.ts`). The schedule state records the
+  zone beside the expression, so changing either starts the watermark afresh.
+  Across a DST fall-back croner's `nextRun`
   can return a time at or before its argument, so slot arithmetic goes through
   `nextSlotAfter` (`src/domain/workflows/cron_slots.ts`), which follows
   croner's own chain to the first slot strictly after the instant. Catch-up,
@@ -2850,6 +3263,19 @@ jobs:
   At the default, scheduled runs go one at a time in fire order. Each
   schedule's queue state (`queued`, `oldestQueuedAt`, `lastQueueDelayMs`) is
   reported in the health snapshot (`/api/v1/health`) and the dashboard.
+- **Jitter:** `trigger.jitter` (whole seconds, 1 to 3600, needs `schedule`)
+  holds each fired run in the queue for a uniform offset after its slot, so
+  workflows on the same cron minute do not all start in the same second. The
+  scheduler is untouched: it fires at the slot, the dedup claim and the
+  watermark are taken at once, and only the queued entry waits
+  (`drawJitter` and `heldUntil` in `scheduled_execution.ts`). The offset is
+  drawn below the gap to the next slot, so a held run is always due before the
+  next fire. A reload, a late timer or a host that slept behave exactly as
+  without jitter, and a held run counts as queued, with `lastQueueDelayMs`
+  counted from its release. A drain hands a held run to replay like any queued
+  one, and a replayed run starts at once. Only on-time fires wait: manual, API
+  and webhook runs and catch-up fires start at once. A serve.yaml override that
+  replaces `schedule` keeps the workflow's jitter; overrides cannot set one.
 - **Missed fires and catch-up:** see [Catch-up](#catch-up) below. By default
   serve does not fire a schedule it missed while it was down; it records the
   miss and waits for the next natural cron tick.
@@ -3093,6 +3519,16 @@ through `workflow.baselineInputs` only for trigger-fired runs, those with a
 defaults. The operator supplies inputs, so a manual run that needs a value
 `trigger.inputs` would have supplied passes it with `--input`.
 
+On a scheduled fire, a `trigger.inputs` expression that reads the clock and
+nothing but `env` resolves at fire time (`resolvesOnScheduledFire`,
+`src/domain/workflows/trigger_input_resolver.ts`), so
+`since: "${{ (now() - duration('72h')).format('%F') }}"` gives each fire its own
+rolling window, recorded as the run's input. Every other `trigger.inputs`
+expression reaches a scheduled run as written, as it always has: a fire has no
+payload and binds no vault. A resolved value is not the authored literal, so
+input provenance treats it as data. A catch-up fire reads the clock when it
+runs, not at the slot it makes up for.
+
 #### Webhook Payload Extraction
 
 For webhook runs, `trigger.inputs` values may be CEL expressions that read the
@@ -3180,6 +3616,47 @@ also be declared in a `webhooks:` array in `.swamp/serve.yaml`
 `@vault=` references. CLI `--webhook` flags replace the config-file entries
 completely.
 
+#### Signal Trigger
+
+A workflow can declare that a signal for a key starts a run when no run of the
+item is waiting for it:
+
+```yaml
+inputs:
+  type: object
+  properties:
+    change: { type: string }
+    approvedBy: { type: string }
+  required: [change, approvedBy]
+trigger:
+  signal:
+    key: change-approved
+    scope: change
+    inputs:
+      approvedBy: ${{ signal.payload.approvedBy }}
+```
+
+- `key` is a literal wait key, under the rules a step's key follows.
+- `scope` is optional and names a `type: string` input. A started run gets the
+  signal's scope as that input, so `inputs` may not map it. A step that waits
+  on the trigger key declares the same scope.
+- `inputs` maps the signal through the `signal` namespace (`signal.key`,
+  `signal.scope`, `signal.payload`), which exists only here. A payload that
+  the mapping cannot read, or whose mapped inputs fail the inputs schema, is
+  refused `invalid_payload` before any run exists.
+
+In serve, a signal for the trigger key wakes the item's waiting run, is held for
+the item's run when it is busy until that run waits on the key or ends, and
+otherwise starts a run, answered `started`. One run per item: a scope value, or
+the whole workflow when the trigger declares no scope. A signal held for a run
+that ends without taking it starts the item's next run. The run's
+`triggerSource` is `signal`; it is attributed to the sender and decided as
+`service:signal-trigger`. The local `swamp workflow signal` never starts a run.
+Upgrade every host and serve instance before a workflow declares
+`trigger.signal`: an older swamp ignores it, and `workflow edit` there saves the
+file without it. See
+[signals](../enablers/signals.md#s2-a-signal-starts-a-workflow).
+
 ## Jobs
 
 Each job has a name, a description, a series of steps, and a list of the jobs
@@ -3193,45 +3670,98 @@ and run only if either failed.
 ### Fan-out Jobs (`fanOut`)
 
 A fan-out job runs once per matching worker, as a lane pinned to that worker
-(swamp-club#4379, swamp-club#4506). It needs serve's worker pool, so it runs only
-through `swamp serve` (`--server`). The checks in
-`src/domain/workflows/fan_out_job.ts` run at run start, before any run record
-exists, so CLI, serve, schedule, webhook and nested runs all hit them, and
-again on the cached workflow a `--last-evaluated` run swaps in:
+(swamp-club#4379, swamp-club#4506). It fans one job out across the hosts that
+run `swamp worker`: push a config file to every web host, rotate a certificate
+on every edge proxy, or stage a package update across a fleet, stopping on
+failures and asking a person before it goes wide. Planning, pinning and dispatch
+eligibility are in "Fan-out jobs and lanes" in
+`design/enablers/remote-execution.md`; this section holds the job field, the
+lanes in the run record, and resume.
 
-- `refuseFanOutRun` refuses a run with no registered pool (a local run):
-  "fanOut needs the worker pool of swamp serve; run it with --server".
+| Goal                                          | Use                                     |
+| --------------------------------------------- | --------------------------------------- |
+| Run steps on one matching worker              | placement (`labels`, `target`) on a job |
+| Run a job on every matching worker            | `fanOut` on the job                     |
+| Loop over data (environments, regions, files) | `forEach` on a step                     |
+| Stage hosts, stop on failures, ask a person   | `fanOut` with `rollout`                 |
+
+`forEach` over a list of workers is not a substitute: its instances spread
+across whichever matching workers are free. `fanOut` plans the hosts once, waits
+for the offline ones, and a resume keeps the hosts that passed.
+
+A fan-out job needs serve's worker pool, so it runs only through `swamp serve`
+(`--server`). The checks in `src/domain/workflows/fan_out_job.ts` run at run
+start, before any run record exists, so CLI, serve, schedule, webhook and nested
+runs all hit them, and again on the cached workflow a `--last-evaluated` run
+swaps in:
+
+- `refuseFanOutRun` refuses a run with no registered pool (a local run): "fanOut
+  needs the worker pool of swamp serve; run it with --server".
 - `resume` and `recover` run the same check before they touch the record, so a
-  resume without serve is refused before a fan-out job it has yet to reach
-  would plan.
+  resume without serve is refused before a fan-out job it has yet to reach would
+  plan.
 
-A fan-out workflow may hold `manual_approval`, `wait_for_signal` and nested
-`workflow` steps in other jobs; validation still refuses them inside the
-fan-out job itself.
+#### Glossary
 
-`fanOut` takes the short form `all` or an object parsed by
-`FanOutPolicySchema` (`src/domain/remote/fan_out.ts`): `offline`
-(`wait` | `skip` | `fail`, default `wait`), `minWorkers` (default 1, never 0)
-and an optional `rollout` (`batches`, `maxFailures`, `approve`,
-`approveTimeout`). `all` is stored as
-written and means the defaults. "Rollouts" below says how a run acts on
-`rollout`.
+These terms mean the same thing here, in `design/enablers/remote-execution.md`,
+in events and in `workflow history get`.
+
+| Term             | Meaning                                                                                                                                                                   |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Plan**         | The `fanOutPlan` a job run records once, at job start: its members, batches and budget. A resume reuses it and never re-plans.                                            |
+| **Member**       | A worker the job's selector matched when the plan was made, whatever its state.                                                                                           |
+| **Disposition**  | What the plan does with a member: `dispatch`, `waiting`, `skipped`, `failed` or `excluded` ("Membership and dispositions").                                               |
+| **Lane**         | The job's steps for one `dispatch` or `waiting` member, pinned to that worker. Its step records are named `step[worker]`.                                                 |
+| **Batch**        | A group of lanes a rollout starts together. A batch starts only once every lane of the batches before it has settled. The first batch is the canary.                      |
+| **Error budget** | `maxFailures`: how many lanes may fail before no further lane starts. Fixed when the plan is made.                                                                        |
+| **Held**         | A lane that never started because the budget was spent or a gate was rejected. Its steps are skipped as `job_skipped` and marked `settledByAbort`, so a resume runs them. |
+| **Halt**         | The point where a spent budget stops the rollout. Recorded once in `fanOutHalts` with the failed and held lanes.                                                          |
+| **Gate**         | A `plan` or `canary` approval the job asks for itself (`rollout.approve`), recorded as an approval step named `job[approve-plan]` or `job[approve-canary]`.               |
+
+#### The field and its validation
+
+`fanOut` takes the short form `all` or an object parsed by `FanOutPolicySchema`
+(`src/domain/remote/fan_out.ts`): `offline` (`wait` | `skip` | `fail`, default
+`wait`), `minWorkers` (default 1, never 0), an optional `jitter` and an
+optional `rollout` (`batches`, `maxFailures`, `approve`, `approveTimeout`).
+`all` is stored as written and means the defaults. `jitter` sits beside
+`rollout`, not inside it, so a fan-out with no rollout gets it too
+("Lane start jitter").
+
+```yaml
+jobs:
+  - name: patch
+    labels: { role: web } # the selector
+    queueTimeout: 600 # how long a lane step waits for its worker
+    fanOut:
+      offline: wait
+      minWorkers: 2
+      rollout:
+        batches: [1, "25%", "100%"]
+        maxFailures: 1
+        approve: [plan, canary]
+        approveTimeout: 3600
+    steps: ...
+```
 
 The selector is the job's placement after inheritance: `labels` and `platform`
 merged from the workflow and the job. `fanOut` itself is job-level only. It is
 not a placement field and does not inherit, and the workflow and step schemas
-reject it as an unknown key. Label values may be expressions that resolve at
-run time; any label present counts as a selector at validation.
+reject it as an unknown key. Label values may be expressions that resolve at run
+time; any label present counts as a selector at validation.
 
 The workflow schema refuses these, each with a one-line message, so every load
 path and `workflow validate` report them:
 
 - `fanOut` with a job-level `target` (a target names one worker).
-- No `labels` or `platform` in effect. An explicit `labels: {}` with no
-  platform counts as none. To reach every worker, give them a label and select
-  it.
-- A step that sets `target`, `labels` or `platform` (a lane runs on one
-  worker). A step's `queueTimeout` is allowed.
+- No `labels` or `platform` in effect. An explicit `labels: {}` with no platform
+  counts as none. To reach every worker, give them a label and select it.
+- A label or `platform` that is, or resolves to, the empty string. A single
+  step drops such a value, but a fan-out would then reach every worker the rest
+  of the selector matches, so it is refused instead; the evaluated workflow is
+  checked at run start, before anything is planned.
+- A step that sets `target`, `labels` or `platform` (a lane runs on one worker).
+  A step's `queueTimeout` is allowed.
 - `affinity: true` on the job. Lanes already stay on their workers. Workflow
   `affinity: true` is refused too, unless the fan-out job opts out with
   `affinity: false`: the runtime does not pin a job that opts out.
@@ -3239,102 +3769,125 @@ path and `workflow validate` report them:
 - A task naming one definition (`behavior:` / `model:` by name or id, or
   `modelIdOrName`), since every lane would share it. Use `behaviorType` +
   `behaviorName` so each worker gets its own instance. `assert` steps are fine.
-- `workflow`, `manual_approval` and `wait_for_signal` steps. A fan-out job
-  asks for approval through `rollout.approve` instead (see "Approval gates").
+- `workflow`, `manual_approval` and `wait_for_signal` steps. A fan-out job asks
+  for approval through `rollout.approve` instead ("Approval gates").
 - `approve: [canary]` with a single batch (a canary needs a batch after it),
   `approveTimeout` without `approve`, an `approve` value other than `plan` or
   `canary` or listed twice, and an authored step named like one of the job's
   gates.
 
-**Stored plan.** A job run may hold a `fanOutPlan` section, which
-`JobRun.recordFanOutPlan` writes once, and beside it a `fanOutSnapshot`: the
-selector as authored (labels and platform merged from the definition, not the
-evaluated run) and each lane worker's `self.worker` scope at plan time. The
-snapshot sits outside the plan, so older readers of the plan are unchanged, but
-the run-record judge freezes it with the plan: it is written only in the record
-that first writes the plan, never changed or dropped after, and never held
-without a plan. A run planned before snapshots were recorded keeps having none.
-A resume never re-plans:
+A fan-out workflow may hold `manual_approval`, `wait_for_signal` and nested
+`workflow` steps in other jobs; only the fan-out job itself refuses them.
 
-```yaml
-fanOutPlan:
-  members: # every member planFanOut considered
-    - { worker: host-a, instanceUuid: …, disposition: dispatch, batch: 0 }
-    - { worker: host-b, instanceUuid: …, disposition: waiting, reason: disconnected, batch: 1 }
-    - { worker: host-c, instanceUuid: …, disposition: skipped, reason: draining }
-  plannedLanes: 2
-  maxFailures: 0 # resolved; null means no budget
-  batches: [[host-a], [host-b]] # from planBatches
-  lanes: # one per member with a lane, in batch order
-    - name: "patch[host-a]" # job[worker]
-      worker: host-a
-      instanceUuid: …
-      steps: [] # always empty: lane steps are the job's own steps
-fanOutHalts: # beside the plan; one per attempt a failure budget halted
-  - { batch: 1, maxFailures: 0, failed: [host-a], held: [host-b] }
-```
+#### Membership and dispositions
 
-**Running a fan-out job.** At job start the execution service reads the pool
-through the registered `WorkerPoolReader`, plans with `planFanOut` and
-`planBatches` (with the job's `rollout`, or one batch without it), records
-the plan, replaces
-the job's authored step records with one record per lane step, and saves the
-run before any lane starts. A lane step is named `step[worker]`, for example
-`apply[web-01]`, and is an ordinary step of the job with no forEach template,
-so the step-start journal, interrupt marking, the run-record judge and history
-see it like any step. `fan_out_lanes.ts` refuses a plan whose lane names would
-collide (step and worker names may both hold brackets).
+At job start the execution service reads the pool through the registered
+`WorkerPoolReader` and plans with `planFanOut`
+(`src/domain/remote/scheduler.ts`). Every worker the selector matches is a
+member, in name order, and gets one disposition:
 
-- A refused plan (an empty match, or fewer live members than `minWorkers`)
-  fails the job's authored steps with a message naming the selector and the
-  live count, and nothing is dispatched.
+- `dispatch`: connected and eligible. It gets a lane.
+- `waiting`: not ready, under `offline: wait`. It gets a lane, which waits for
+  the worker ("The offline policy and `minWorkers`").
+- `skipped`: not ready, under `offline: skip`. No lane, and the job does not
+  fail for it.
+- `failed`: not ready, under `offline: fail`. No lane. The other lanes still
+  run, and the job fails when they finish.
+- `excluded`: draining, or unverified with a failed probe (or none coming),
+  whatever its connection. No lane, and the job does not fail for it.
+
+A member is not ready when it is not connected (reason `disconnected`), or when
+it is connected and unverified with its verify-on-enroll probe still running or
+owed (reason `unverified`), such as a worker that reconnected just before the
+plan. One whose probe is pending but whose connection has dropped reads as
+`disconnected`. The
+second case follows the offline policy too, so under `offline: fail` a job fails
+for a worker that is only mid-probe. A waiting lane on such a worker waits for
+the probe, runs once it passes, and fails `worker_ineligible` if it fails.
+
+The job succeeds only if every lane does and no member failed at plan time.
+Plan-time `failed`, `skipped` and `excluded` members never count toward the
+error budget. The plan is the membership for the life of the run: a worker that
+enrolls later is never added, and one that leaves keeps its lane.
+
+#### Lanes, `self.worker` and per-worker instances
+
+The execution service records the plan, replaces the job's authored step records
+with one record per lane step, and saves the run before any lane starts. A lane
+step is named `step[worker]`, for example `apply[web-01]`, and is an ordinary
+step of the job with no forEach template, so the step-start journal, interrupt
+marking, the run-record judge and history see it like any step.
+`fan_out_lanes.ts` refuses a plan whose lane names would collide (step and
+worker names may both hold brackets).
+
 - Each lane walks the job's step DAG on its own, level by level; a lane never
   waits on another lane's level. `job.concurrency`, then `workflow.concurrency`,
   capped by `SWAMP_MAX_CONCURRENT_STEPS`, limits the lanes in flight, and
-  `SWAMP_MAX_CONCURRENT_STEPS` is also one ceiling on the steps in flight
-  across all lanes.
+  `SWAMP_MAX_CONCURRENT_STEPS` is also one ceiling on the steps in flight across
+  all lanes.
 - A lane's `dependsOn` conditions, guards and cleanup rules read only that
-  lane's steps (`JobRun.laneView`). `self.worker` (`name`, `labels`,
-  `platform`, `arch`) is in scope for every step's guard, inputs and global
-  arguments, and `steps.<name>` inside a lane reads that lane's step. A later
-  job cannot read a fan-out job's step outputs through `steps.<name>`, since
-  there is no single value across lanes; it reads lane results through data.
+  lane's steps (`JobRun.laneView`). `self.worker` (`name`, `labels`, `platform`,
+  `arch`) is in scope for every step's guard, inputs and global arguments, and
+  `steps.<name>` inside a lane reads that lane's step. A later job cannot read a
+  fan-out job's step outputs through `steps.<name>`, since there is no single
+  value across lanes; it reads lane results through data.
 - Every behavior step dispatches to the lane's worker. `behaviorName` gets a
-  `-<worker>` suffix unless its authored text is built from
-  `self.worker.name`, the one field unique per lane, so locks and data are per
-  host. A name built from `self.worker.platform` or a label still gets the
-  suffix. A plan in which two workers would run different behaviors as the
-  same instance (behavior `host` on worker `a-b` and `host-a` on worker `b`)
-  is refused, and nothing is sent; a name that is an expression is not known
-  until the step runs, so only literal names are checked. Assert steps evaluate on the orchestrator against what
-  the lane's host steps wrote.
-- A lane fails when one of its steps fails without `allowFailure`. The job
-  succeeds only if every lane does and no member failed at plan time; skipped
-  and excluded members do not fail it. Cancelling a run starts no new lane. A
-  lane not yet started is settled and sends nothing. A started lane settles as
-  a plain job does: its running step fails as stopped by the abort, its
-  cleanup steps (those `runsAfterFailure` allows) still run under the cleanup
-  grace signal, and the rest are settled.
+  `-<worker>` suffix (`nginx-config` becomes `nginx-config-web-01`) unless its
+  authored text is built from `self.worker.name`, the one field unique per lane,
+  so locks and data are per host. A name built from `self.worker.platform` or a
+  label still gets the suffix. A plan in which two workers would run different
+  behaviors as the same instance (behavior `host` on worker `a-b` and `host-a`
+  on worker `b`) is refused, and nothing is sent; a name that is an expression
+  is not known until the step runs, so only literal names are checked.
+- Assert steps evaluate on the orchestrator against what the lane's host steps
+  wrote. A per-host check is an `assert` step inside the lane.
+- A lane fails when one of its steps fails without `allowFailure`. Cancelling a
+  run starts no new lane. A lane not yet started is settled and sends nothing. A
+  started lane settles as a plain job does: its running step fails as stopped by
+  the abort, its cleanup steps (those `runsAfterFailure` allows) still run under
+  the cleanup grace signal, and the rest are settled.
 - A nested workflow holding a fan-out job runs its lanes like a top-level run,
   since the pool reader is module-level and reaches the child's execution
   service. A `workflow` step inside a fan-out job stays refused.
 
-**Rollouts.** A plan with more than one batch, or with a failure budget, runs
-its lanes through `runRolloutLanes` (`fan_out_rollout.ts`). A plan with one
-batch and no budget runs every lane at once, as a job without `rollout` does.
+#### The offline policy and `minWorkers`
+
+`offline` decides what a plan does with a matching worker that is not ready
+when the job starts: not connected, or still being verified (the `waiting`,
+`skipped` and `failed` dispositions above). Under `offline: wait`, a waiting
+lane's steps queue on their worker and fail at the queue timeout if it never
+becomes ready; the run sends a `job_fanout_waiting` event per waiting member,
+with its reason (`disconnected` or `unverified`) and the job's `queueTimeout`,
+or serve's (`WorkerPoolReader.queueTimeoutMs`).
+
+`minWorkers` counts planned lanes, the `dispatch` and `waiting` members. With
+fewer than `minWorkers` (an empty match included, since the minimum is 1), the
+plan is refused: the job's authored steps fail with a message naming the
+selector and the count, and nothing is dispatched.
+
+The policy is applied again when a resumed lane's worker is not connected:
+`offline: wait` waits, and `skip` or `fail` fails that lane at once ("Resume,
+retry, `--from` and recover").
+
+#### Rollouts
+
+A plan with more than one batch, or with a failure budget, runs its lanes
+through `runRolloutLanes` (`fan_out_rollout.ts`), batches from `planBatches`. A
+plan with one batch and no budget runs every lane at once, as a job without
+`rollout` does.
 
 - Batches settle. A batch starts only when every lane of the batches before it
-  has finished, succeeded or failed, its assertions included. Inside a batch
-  the job's `concurrency` caps lanes in flight, and `SWAMP_MAX_CONCURRENT_STEPS`
+  has finished, succeeded or failed, its assertions included. Inside a batch the
+  job's `concurrency` caps lanes in flight, and `SWAMP_MAX_CONCURRENT_STEPS`
   stays the one host ceiling. Lanes are ordered as `planBatches` orders them:
-  connected hosts by name, then waiting hosts last, so the canary is a host
-  that is up. Batch percentages round up, and the last batch is `100%`. There
-  is no bake time between batches; `approve: [canary]` pauses for a decision
-  after the first ("Approval gates").
-- The budget is a fixed number made at plan time: `maxFailures` as a count, or
-  a percentage of `plannedLanes` rounded down (`resolveMaxFailures`). It is
-  not a live rate, and without `maxFailures` there is no budget. A resumed
-  attempt of 2 lanes out of 100 under `maxFailures: 10%` still allows 10.
+  connected hosts by name, then waiting hosts last, so the canary is a host that
+  is up. Batch percentages round up, and the last batch is `100%`. There is no
+  bake time between batches; `approve: [canary]` pauses for a decision after the
+  first ("Approval gates").
+- The budget is a fixed number made at plan time: `maxFailures` as a count, or a
+  percentage of `plannedLanes` rounded down (`resolveMaxFailures`). It is not a
+  live rate, and without `maxFailures` there is no budget. A resumed attempt of
+  2 lanes out of 100 under `maxFailures: 10%` still allows 10.
 - A lane counts as failed when it fails as a lane does (an unallowed failed
   step, a failed assertion, a `queueTimeout`, `worker_ineligible`). Members
   excluded, skipped or failed at plan time never had a lane and never count.
@@ -3348,43 +3901,67 @@ batch and no budget runs every lane at once, as a job without `rollout` does.
   `fanOutHalts`, and fails the job, all in one call, so no save in between can
   hold half a halt. The skip reason enum cannot grow without older binaries
   refusing the record, which is why held lanes reuse `job_skipped`; the halt
-  record and the events carry the meaning. Downstream jobs that need
-  `succeeded` are skipped. A budget spent by the last lanes, with nothing left
-  to hold, fails the job without a halt. A cancel holds no lanes: it settles
-  them as above.
-- The run-record judge freezes `fanOutHalts` (`fanOutHaltRefusal` in
-  `content_bindings.ts`): an entry is appended once, in the record where its
-  job turns failed, and never changed or dropped after. The entry must carry
-  the plan's budget and more failed lanes than it, a batch the plan holds, and
-  only lanes of the plan. A held lane must hold a step skipped as
-  `settledByAbort` and no step that is pending, running, waiting, unknown or a
-  failure that counts; steps a resumed lane finished before (succeeded,
-  skipped, or failed under `allowFailure`) stay. Every failed lane must read as
-  failed in that same record. The entry's `batch` is the first frozen batch
-  that holds a held lane. A resume orders lanes by the entry, so a forwarded record cannot
-  reorder one.
+  record and the events carry the meaning. Downstream jobs that need `succeeded`
+  are skipped. A budget spent by the last lanes, with nothing left to hold,
+  fails the job without a halt. A cancel holds no lanes: it settles them as
+  above.
 - A resume continues the rollout with a fresh budget: only failures in the
   resumed attempt count. `resumeRollout` runs the lanes the last halt failed
-  first, as one batch, then the other re-run lanes in the frozen plan's
-  batches. A batch's membership is read from the plan, never stored twice.
-  Held lanes are reopened through `settledByAbort`, so a `--from` aimed at a
-  later job still runs a fan-out job's held lanes, as it does work an abort
-  settled. Without a halt record (an older swamp dropped it on save, or the
-  run was interrupted and recovered) the re-run lanes walk the frozen batches
-  in plan order.
+  first, as one batch, then the other re-run lanes in the frozen plan's batches.
+  A batch's membership is read from the plan, never stored twice. Held lanes are
+  reopened through `settledByAbort`, so a `--from` aimed at a later job still
+  runs a fan-out job's held lanes, as it does work an abort settled. Without a
+  halt record (an older swamp dropped it on save, or the run was interrupted and
+  recovered) the re-run lanes walk the frozen batches in plan order.
 
-**Approval gates.** `rollout.approve` lists `plan`, `canary` or both, and
-`approveTimeout` gives their timeout in seconds, as a `manual_approval` step's
-`timeout` does. Each gate is an ordinary approval step record in the fan-out
-job, named in the lane form: `patch[approve-plan]` and
-`patch[approve-canary]` for job `patch` (`fanOutGateName` in
-`src/domain/remote/fan_out.ts`). `fan_out_gates.ts` holds the rest.
+#### Lane start jitter
+
+`fanOut.jitter` (whole seconds, 1 to 3600, `JitterSecondsSchema` in
+`src/domain/start_jitter.ts`) spreads the lanes' first dispatches, so a large
+fan-out does not hit serve, and the workers' bundle fetches, in the same second.
+Each lane draws its own uniform offset under the window and waits until its
+batch's start plus that offset before its first step (`delayedLane` in
+`execution_service.ts`). One wrapper covers every path: a plain fan-out (its
+batch starts with the job), each rollout batch (it starts when
+`job_fanout_batch_started` is sent) and the lanes a resume re-runs. Kept lanes
+never wait.
+
+- The wait is inside the lane's concurrency slot, but it counts from the batch's
+  start, not the lane's: a lane that only gets a slot after its offset has
+  passed starts at once. Waves under `concurrency` are not jittered again, and a
+  batch is spread over at most one window.
+- A rollout batch still waits for every lane of the batch before it, so the
+  rollout as a whole takes up to one window longer per batch. For `nextBatch` a
+  waiting lane is running, as it would be after its first dispatch.
+- Each delayed lane sends `job_fanout_lane_delayed` (`worker`, `delayMs`), so
+  the run says why a lane has not dispatched. A lane whose offset has already
+  passed sends nothing.
+- A cancel or a handover ends the wait at once and the lane yields nothing: its
+  steps stay pending, the cancel settles them as it does any unstarted lane, and
+  a parked run's next host re-runs them with a fresh offset.
+
+#### Approval gates
+
+`rollout.approve` lists `plan`, `canary` or both, and `approveTimeout` gives
+their timeout in seconds, as a `manual_approval` step's `timeout` does. Each
+gate is an ordinary approval step record in the fan-out job, named in the lane
+form: `patch[approve-plan]` and `patch[approve-canary]` for job `patch`
+(`fanOutGateName` in `src/domain/remote/fan_out.ts`). `fan_out_gates.ts` holds
+the rest.
+
+zsh treats `[...]` on a command line as a glob and fails with "no matches
+found", so quote a gate name passed to `workflow approve` or `workflow reject`:
+
+```bash
+swamp workflow approve patch-web 'patch[approve-plan]'
+swamp workflow reject patch-web 'patch[approve-canary]' --reason 'canary failed'
+```
 
 - The gate records are written pending with the plan, in the same save
   (`JobRun.expandLanes`). A plan whose lane worker is named `approve-plan` or
   `approve-canary` while that gate is planned is refused, since the lane would
-  share the gate's name. A canary gate is written only when the frozen plan
-  has more than one batch: a small fleet can plan into one batch even when the
+  share the gate's name. A canary gate is written only when the frozen plan has
+  more than one batch: a small fleet can plan into one batch even when the
   rollout lists two. `job_fanout_planned` names the gates the plan holds
   (`approve`). Gates are read from the run, never from the definition, so an
   edit to `approve` after a run planned changes nothing for that run. A record
@@ -3397,115 +3974,247 @@ job, named in the lane form: `patch[approve-plan]` and
   lane path. The canary gate opens through the lane driver's `held` hook: once
   `nextBatch` would start the first lane outside frozen batch 0, every batch-0
   lane has settled, and the budget still allows it. A canary that spends the
-  budget halts as above and the gate never opens; the halt holds the gate
-  record with the lanes (`job_skipped`, `settledByAbort`). A rollout that
-  ends without reaching its canary gate, because every later lane failed
-  before it started, holds the gate record the same way
-  (`JobRun.holdUnreachedFanOutGates`) with no `fanOutHalts` entry, so no
-  finished job keeps a pending gate and a retry asks it again. While the canary
-  gate is undecided, a retry puts only canary lanes the last halt failed ahead
-  of the rest, so the canary always runs before its gate opens; a canary lane
-  that never ran reads as `not_run` in the approver's view.
+  budget halts as above and the gate never opens; the halt holds the gate record
+  with the lanes (`job_skipped`, `settledByAbort`). A rollout that ends without
+  reaching its canary gate, because every later lane failed before it started,
+  holds the gate record the same way (`JobRun.holdUnreachedFanOutGates`) with no
+  `fanOutHalts` entry, so no finished job keeps a pending gate and a retry asks
+  it again. While the canary gate is undecided, a retry puts only canary lanes
+  the last halt failed ahead of the rest, so the canary always runs before its
+  gate opens; a canary lane that never ran reads as `not_run` in the approver's
+  view.
 - A gate opens as `manual_approval` does: `waiting_approval`, an
   `approval_requested` event, and the run suspends. Its `approvalPrompt` is a
-  fixed line naming the gate and the job. The approver's view is built from
-  the run record whenever it is shown (`fanOutGatePrompt`), never stored: the
-  plan gate shows the selector, every member with its disposition, reason and
-  batch, the batches and the budget; the canary gate shows each canary lane's
-  result with its failed steps and failed assertions, the budget used and
-  allowed, and the lanes the next batch starts. `approval_requested`,
-  `suspended`, the JSON `approvalRequired` field and `workflow approvals` rows
-  carry it as `fanOutGate`; log mode prints it under the prompt.
+  fixed line naming the gate and the job. The approver's view is built from the
+  run record whenever it is shown (`fanOutGatePrompt`), never stored: the plan
+  gate shows the selector, every member with its disposition, reason and batch,
+  the batches and the budget; the canary gate shows each canary lane's result
+  with its failed steps and failed assertions, the budget used and allowed, and
+  the lanes the next batch starts. `approval_requested`, `suspended`, the JSON
+  `approvalRequired` field and `workflow approvals` rows carry it as
+  `fanOutGate`; log mode prints it under the prompt, and escapes each line of
+  it, so a step error holding a line break cannot add a line.
 - Approve, the grants that allow it, `approveRequiresExplicitGrant`,
-  `autoResume` and timeouts are those of any gate. The continuation runs on
-  the stored plan as any resume does: `job_fanout_planned` carries `resumed`
-  with every lane re-run, and `resumedLaneVerdict` judges each lane, so under
-  `offline: skip` or `fail` a host that left during the wait fails at once.
-  An approved gate is not asked again, including on a resume after a later
-  halt; a retry with `--from` that resets every lane record of the job asks it
-  again. A canary that failed within the budget before its gate was approved
-  stays counted: the continuation seeds the budget with failed kept lanes,
-  and a halt names them among its failed lanes.
+  `autoResume` and timeouts are those of any gate. The continuation runs on the
+  stored plan as any resume does: `job_fanout_planned` carries `resumed` with
+  every lane re-run, and `resumedLaneVerdict` judges each lane, so under
+  `offline: skip` or `fail` a host that left during the wait fails at once. An
+  approved gate is not asked again, including on a resume after a later halt; a
+  retry with `--from` that resets every lane record of the job asks it again. A
+  canary that failed within the budget before its gate was approved stays
+  counted: the continuation seeds the budget with failed kept lanes, and a halt
+  names them among its failed lanes.
 - Reject calls `JobRun.rejectFanOutGate`: the decision, the failed gate, every
   lane with a step still to run held (`job_skipped`, `settledByAbort`) and the
   failed job, in one call. No `fanOutHalts` entry is written: that entry only
   orders a resume, and a retry of a rejected gate is refused as a rejected
   `manual_approval` is. No run executes at a rejection, so no
-  `job_fanout_halted` event is sent; the reject reply carries `fanOutHeld`
-  (job, held lanes, reason `rejected`). Downstream `succeeded` jobs are
-  skipped.
+  `job_fanout_halted` event is sent; the reject reply carries `fanOutHeld` (job,
+  held lanes, reason `rejected`). Downstream `succeeded` jobs are skipped.
 - A timed-out gate is an expired gate as for `manual_approval`: approve and
   reject are refused, no lane starts, and the run can only be cancelled.
-- The run-record judge (`fanOutGateRefusal`) accepts gate records only in the
-  record that adds the plan, pending, and never their removal. A gate may move
-  to `waiting_approval` only with its fixed prompt line, a plan gate only while
-  every lane step is pending, and a canary gate only once every batch-0 lane
-  has settled and no later lane has started. No lane step leaves pending past
-  an undecided plan gate, and no lane outside batch 0 past an undecided canary
-  gate, except to be held, cancelled, or failed before it started (a lane
-  `resumedLaneVerdict` fails carries no `startedAt`). Log mode escapes each
-  line of the approver's view, so a step error holding a line break cannot add
-  a line to it.
 
-**Resume, retry and recover.** A resumed fan-out job runs on its stored plan:
-`runFanOutJob` skips planning, takes its lanes from the plan's batches and its
-members from the plan, and never adds a worker that enrolled since.
+#### Resume, retry, `--from` and recover
 
+A resumed fan-out job runs on its stored plan: `runFanOutJob` skips planning,
+takes its lanes from the plan's batches and its members from the plan, and never
+adds a worker that enrolled since.
+
+- `--from` takes the authored step name, never a lane record:
+  `swamp workflow resume patch-web --run <run-id> --from apply`, not
+  `apply[web-01]`, which names no step of the workflow.
 - Retry and `--from` map a lane record `step[worker]` to its authored step
   through the plan's lanes (`selectRetryTemplates`, `planFailedRunResume`). In
   the job they enter, a lane whose every step finished without an unallowed
   failure keeps its state and outputs and is never dispatched again
-  (`laneSucceeded`); `--from` resets the step and its lane-local dependents
-  only in the other lanes. To re-run a passed lane, start a new run. A
-  downstream fan-out job that already ran is reset across every lane on its
-  stored plan, as a downstream plain job re-runs every step.
+  (`laneSucceeded`); `--from` resets the step and its lane-local dependents only
+  in the other lanes. To re-run a passed lane, start a new run. A downstream
+  fan-out job that already ran is reset across every lane on its stored plan, as
+  a downstream plain job re-runs every step.
 - A lane binds `self.worker` from the live pool, or from the snapshot when its
   worker has left the pool. Dispatch still pins it by worker name, so a
   restarted process with a new instance UUID is the planned member, and an
-  absent or disconnected worker waits up to the queue timeout. Under `offline:
-  skip` or `offline: fail`, a resumed lane whose worker is not connected fails
-  at once and sends nothing (`resumedLaneVerdict`); a planned lane is never
-  silently skipped.
-- Recover keeps the interrupt rules unchanged: they touch only pending steps,
-  so a finished lane keeps its result and an in-flight lane is unknown until
+  absent or disconnected worker waits up to the queue timeout. Under
+  `offline: skip` or `offline: fail`, a resumed lane whose worker is not
+  connected fails at once and sends nothing (`resumedLaneVerdict`); a planned
+  lane is never silently skipped.
+- Recover keeps the interrupt rules unchanged: they touch only pending steps, so
+  a finished lane keeps its result and an in-flight lane is unknown until
   recovery resets it.
 - The structure checks (`planFailedRunResume`, `checkSuspendedRunResume`, and
   `refuseFanOutRecover` before recover touches the record) refuse, leaving the
   record unchanged: a job whose run holds a plan but whose workflow dropped
-  `fanOut`; a fan-out job that started without a plan (`fanOutPlanMissing`:
-  its plan was refused when the run reached it, `fanOut` was added after it
-  started, or an older swamp dropped the plan when it saved the run); a selector that differs from the snapshot; and a plan with
-  no snapshot selector, from the release that shipped lanes, since an edited
-  selector cannot be ruled out.
+  `fanOut`; a fan-out job that started without a plan (`fanOutPlanMissing`: its
+  plan was refused when the run reached it, `fanOut` was added after it started,
+  or an older swamp dropped the plan when it saved the run); a selector that
+  differs from the snapshot; and a plan with no snapshot selector, from the
+  release that shipped lanes, since an edited selector cannot be ruled out.
 - A retry of a fan-out job that failed because a member was not connected at
   plan time (`offline: fail`) is refused: that member has no lane and a retry
   never adds one.
 
-**Output.** `runFanOutJob` emits `job_fanout_planned` once the plan is recorded
-and again on every resume (selector, offline policy, `minWorkers`,
-`plannedLanes`, every member's worker name with its disposition and reason, and
-on a resume the lanes re-run and kept), a `job_fanout_waiting` per waiting
-member or resumed lane whose worker is not connected (with the job's queue
-timeout, or serve's through `WorkerPoolReader.queueTimeoutMs`), and
-`job_fanout_summary` before `job_completed`. A rollout also emits
-`job_fanout_batch_started` as each of the attempt's batches starts (its index,
-the batch count and its lanes) and `job_fanout_halted` on a halt (the failed
-lanes, the budget and the held lanes). Its `job_fanout_planned` carries the
-frozen `batches` and `maxFailures`, and on a resume `resumed.held` names the
-re-run lanes the last halt held. Its `job_fanout_summary` carries `held` and,
-with a budget, `budget: { used, allowed }`. A job without `rollout` sends none
-of these. Instance UUIDs stay in the record.
-The log renderer prints them in the job's column; JSON mode writes one stderr
-record each. Serve sends these kinds only to a subscriber that lists them in
-`eventKinds` on `workflow.run`, `workflow.resume` or `run.attach`
-(`withheldEventKinds`, applied per subscriber as events leave the shared
-buffer), since a released client has no handler for them; the CLI lists them.
+#### Output and history
+
+`runFanOutJob` emits `job_fanout_planned` once the plan is recorded and again on
+every resume (selector, offline policy, `minWorkers`, `plannedLanes`, every
+member's worker name with its disposition and reason, and on a resume the lanes
+re-run and kept), a `job_fanout_waiting` per waiting member or resumed lane
+whose worker is not connected, or is connected and still being verified (with
+that reason and the job's queue timeout, or serve's through
+`WorkerPoolReader.queueTimeoutMs`), and `job_fanout_summary` before
+`job_completed`. A rollout also emits `job_fanout_batch_started` as each of the
+attempt's batches starts (its index, the batch count and its lanes) and
+`job_fanout_halted` on a halt (the failed lanes, the budget and the held lanes).
+Its `job_fanout_planned` carries the frozen `batches` and `maxFailures`, and on
+a resume `resumed.held` names the re-run lanes the last halt held. Its
+`job_fanout_summary` carries `held` and, with a budget,
+`budget: { used, allowed }`. A job without `rollout` sends none of these.
+Instance UUIDs stay in the record. The log renderer prints them in the job's
+column; JSON mode writes one stderr record each. Serve sends these kinds only to
+a subscriber that lists them in `eventKinds` on `workflow.run`,
+`workflow.resume` or `run.attach` (`withheldEventKinds`, applied per subscriber
+as events leave the shared buffer), since a released client has no handler for
+them; the CLI lists them.
+
+`workflow history get` and serve's `workflow.history.get` add `fanOut` to each
+job that holds a plan. `fanOutJobView` (`src/domain/workflows/fan_out_view.ts`)
+builds it from the record on every read, as `fanOutGatePrompt` builds the gate
+prompt, and nothing is stored. It holds the selector, the batches, the budget
+allowed and used, every member with its disposition, batch and lane result
+(failing steps and assertion messages masked), each recorded halt, a gate
+rejection as a final halt, each gate with its `ApprovalView` or `expired` past
+its `approveTimeout`, and the latest resume's re-run and kept lanes. The record
+keeps only the latest `resumedAt`, so earlier resumes are not shown. `offline`
+and `minWorkers` are not in the record: they come from the run's evaluated
+workflow and are left out when it is gone, never read from the current
+definition. Instance UUIDs stay out. A run with no fan-out job renders as
+before.
+
+#### Run-record fields and what the judge freezes
+
+A job run may hold a `fanOutPlan` section, which `JobRun.recordFanOutPlan`
+writes once, and beside it a `fanOutSnapshot`: the selector as authored (labels
+and platform merged from the definition, not the evaluated run) and each lane
+worker's `self.worker` scope at plan time. The snapshot sits outside the plan,
+so older readers of the plan are unchanged. A run planned before snapshots were
+recorded keeps having none.
+
+```yaml
+fanOutPlan:
+  members: # every member planFanOut considered
+    - { worker: host-a, instanceUuid: …, disposition: dispatch, batch: 0 }
+    - {
+        worker: host-b,
+        instanceUuid: …,
+        disposition: waiting,
+        reason: disconnected,
+        batch: 1,
+      }
+    - {
+        worker: host-c,
+        instanceUuid: …,
+        disposition: excluded,
+        reason: draining,
+      }
+  plannedLanes: 2
+  maxFailures: 0 # resolved; null means no budget
+  batches: [[host-a], [host-b]] # from planBatches
+  lanes: # one per member with a lane, in batch order
+    - name: "patch[host-a]" # job[worker]
+      worker: host-a
+      instanceUuid: …
+      steps: [] # always empty: lane steps are the job's own steps
+fanOutHalts: # beside the plan; one per attempt a failure budget halted
+  - { batch: 1, maxFailures: 0, failed: [host-a], held: [host-b] }
+```
+
+Lane steps are ordinary steps of the job, so the v3 run-record judge
+(`judgeRunRecord` in `src/domain/datastore_v3/content_bindings.ts`) checks their
+outputs and data like any step. It also freezes the fan-out fields:
+
+- **Plan.** A run's first record holds none. A plan may be added only while
+  every step of its job is pending, its lanes carry no steps of their own, and
+  once present it never changes and its job is never dropped.
+- **Snapshot.** Written only in the record that first writes the plan, never
+  changed or dropped after, and never held without a plan.
+- **Halts** (`fanOutHaltRefusal`). An entry is appended once, in the record
+  where its job turns failed, and never changed or dropped after. The entry must
+  carry the plan's budget and more failed lanes than it, a batch the plan holds,
+  and only lanes of the plan. A held lane must hold a step skipped as
+  `settledByAbort` and no step that is pending, running, waiting, unknown or a
+  failure that counts; steps a resumed lane finished before (succeeded, skipped,
+  or failed under `allowFailure`) stay. Every failed lane must read as failed in
+  that same record. The entry's `batch` is the first frozen batch that holds a
+  held lane. A resume orders lanes by the entry, so a forwarded record cannot
+  reorder one.
+- **Gates** (`fanOutGateRefusal`). Gate records are accepted only in the record
+  that adds the plan, pending, and never removed. A gate may move to
+  `waiting_approval` only with its fixed prompt line, a plan gate only while
+  every lane step is pending, and a canary gate only once every batch-0 lane has
+  settled and no later lane has started. No lane step leaves pending past an
+  undecided plan gate, and no lane outside batch 0 past an undecided canary
+  gate, except to be held, cancelled, or failed before it started (a lane
+  `resumedLaneVerdict` fails carries no `startedAt`).
 
 A binary from before fan-out lanes reads an unknown job-run key and drops it on
 its next save, so a run that an older swamp resumes, cancels or approves loses
 its plan and snapshot; the resume refusals above catch it. An older swamp
 reading a workflow file with `fanOut` refuses the key as unknown, rather than
 running the job as a plain job.
+
+#### Environment sent to every host
+
+A dispatch ships serve's environment, minus the denylist, to the worker that
+runs the step ("The execution environment" in
+`design/enablers/remote-execution.md`). A fan-out sends it to every matching
+host, cloud credentials included. Set serve's `dispatch-env-allow` before
+fanning out, so only the listed names ship and each host otherwise keeps its own
+identity. The allowlist is serve-wide: a hosted workspace sets its own in its
+`serve.yaml`, and no allowlist is scoped per label or per token.
+
+#### Fan-out and serve workspaces
+
+A hosted workspace ("A hosted workspace" in
+`design/surfaces/serve-workspaces.md`) is its own serve with its own worker
+pool, so:
+
+- A fan-out job reaches only its own workspace's workers.
+- Its workers connect to `<host>/w/<name>`, with a token that workspace minted.
+- A machine that runs workers for two workspaces runs two workers, each with its
+  own token and `--cache-dir`. `worker daemon enable` installs one system unit
+  and one `--user` unit at most, so a third worker on the same machine runs
+  `swamp worker connect` under the operator's own supervisor.
+- Workspaces share no pool, and a workspace runs on one host.
+
+#### Running jobs that restart hosts
+
+A step that reboots its host, or restarts the worker, takes the worker down
+under the lane:
+
+- The step schedules the restart and returns (`shutdown -r +1`, a delayed
+  `systemctl restart`). A worker lost mid-dispatch after its step wrote data
+  fails that step, and the lane with it.
+- The worker runs as a daemon with a stable `--cache-dir`, so it re-enrolls as
+  the same machine and keeps its place in the plan.
+- The job's `queueTimeout` covers the restart: the lane's next step queues on
+  its worker until it reconnects, and fails at the timeout.
+- A later step in the lane asserts the post-restart state, so a host that came
+  back wrong fails its lane.
+
+#### Known limits
+
+- No bake time between batches. `approve: [canary]` is the pause.
+- The error budget is fixed at plan time, not a live failure rate.
+- A resume never re-plans: a worker that enrolled since is not added, and a
+  member that failed at plan time under `offline: fail` cannot be retried.
+- A passed lane re-runs only in a new run.
+- `workflow`, `manual_approval` and `wait_for_signal` steps are refused inside
+  the fan-out job.
+- `workflow history get` shows only the latest resume.
+- `dispatch-env-allow` is serve-wide, not per label or per token.
+- A fan-out job reaches one workspace's pool.
+- A swamp from before fan-out lanes drops the plan when it saves the run, and
+  refuses a workflow file holding `fanOut`.
 
 ## Steps
 
@@ -3540,11 +4249,15 @@ the same way. The run output names the step it came from.
   is refused on any other step, and `own` is refused beside `target`, `labels`
   or `platform` on the same step.
 - A child that sets `target`, `labels` or `platform` at any level (workflow,
-  job or step, `labels: {}` included) is placed only by its own fields for
-  that step, and drops the inherited pin. Merging field by field would let an
-  inherited `target` outrank the labels the child chose. `labels: {}` is how a
-  child keeps itself on the orchestrator under a placed caller. A child's job
-  with `affinity: false` also drops the inherited pin.
+  job or step, `labels: {}` or an empty-string `target` or `platform`
+  included) is placed only by its own fields for that step, and drops the
+  inherited pin. Merging field by field would let an inherited `target`
+  outrank the labels the child chose. `labels: {}` is how a child keeps itself
+  on the orchestrator under a placed caller. A child's job with
+  `affinity: false` also drops the inherited pin.
+- A calling step whose `target`, `platform` and labels all resolve to the empty
+  string hands down no placement: the child is placed as an unplaced caller's
+  would be.
 - The inherited pin belongs to the caller: the child never releases it, and
   it ends with the caller's job or run. A child resumed after the pin is gone
   binds a new group, as any unbound affinity group does.
@@ -3603,7 +4316,9 @@ steps:
 
 A step can declare a `guard`, a CEL expression evaluated before the step runs.
 A truthy guard skips the step (already done). A falsy or absent guard lets it
-run normally.
+run normally. A guard is a skip condition, not a run condition: the inverse of
+a GitHub Actions `if:`, and of an `assert`, which passes on the same truthy
+value.
 
 Guard is the workflow-level primitive for idempotent steps. It makes resume,
 re-run, and cron scheduling safe without re-running completed steps.
@@ -3684,6 +4399,10 @@ has full access to vault secrets, expression context, and data storage. For
 command/shell behaviors the returned content is `{exitCode, stdout, stderr,
 ...}`, so guards usually read one field such as `.stdout`.
 
+The arguments and the called behavior's `self` apply to that call only. The step,
+other `model.method()` calls and the rest of the run keep the run's own `inputs`
+and the `forEach` item, and a gate stores the run's own inputs when it suspends.
+
 ### forEach compatibility
 
 Guards can reference `self.*` (the forEach variable), so each expanded
@@ -3729,7 +4448,11 @@ In `--json` mode, each guarded skip writes a line with both fields to stderr:
 ```
 
 stdout holds only the run document, where each guard-skipped step carries
-`skipReason: {"kind": "guarded", "expression": ...}`. The renderer writes
+`skipReason: {"kind": "guarded", "expression": ..., "result": true}`. Only a
+boolean result is persisted: the run record is shared through the datastore,
+and a number, text or record from repo or vault data is not masked there.
+`workflow history get`, the verification summary report and the dashboard append
+`→ true` to the expression when the result is recorded. The renderer writes
 through `unguardedConsole` (`src/domain/models/console_guard.ts`), so these
 lines never pass through the console guard of a concurrently running method.
 
@@ -3867,6 +4590,15 @@ a newline. Every reader parses records with `@std/yaml`, so a record written
 by the general dumper (older binaries) and one written by the specialised writer
 decode to the same data, in both directions.
 
+Because the record grows with every step, a save never makes an allocation the
+size of the whole record: it encodes and writes through one fixed 64 KiB buffer
+(`atomicWriteTextFileChunked`), and the run index fingerprints the entry by
+checking that the path still names the file the save wrote (same inode, device,
+size and mtime) instead of reading the record back. A platform with no inode
+(Windows) compares the content as before. Allocations the size of the record,
+made and freed on every step, were held by the allocator's cache of large
+blocks, so a long run's memory grew with the record (swamp-club#4477).
+
 The record is first saved before the run's `started` event is yielded
 (`WorkflowExecutionService.run`), so a consumer that sees `started` can read
 the run by the id the event carries. `swamp workflow run --server --detach`
@@ -3883,6 +4615,45 @@ they have gone unwritten for longer than both the cutoff and seven days: a run
 writes its log before it first saves its record (`YamlWorkflowRunRepository`,
 swamp-club#3266).
 
+### Run Memory
+
+A run keeps in memory only what its expressions can read, so memory grows with
+what later steps use rather than with the data every step writes
+(`StepOutputRetention`, `src/domain/workflows/step_output_retention.ts`):
+
+- At run start, and again on resume, the run analyses every expression it can
+  evaluate: the workflow's own (guards, inputs and bare assert predicates
+  included), expressions inherited from a parent run, and the definitions of
+  every model a step runs or calls through `model.method`. A step key named by
+  `steps.<name>` or `steps['<name>']` keeps its outputs; every other step keeps
+  only its `status` in `steps.*`, and its resources are not read back. Any
+  computed `steps` key, the `steps` map used whole, a model chosen at run time,
+  a definition that cannot be found, or an expression that does not parse keeps
+  every step's outputs.
+- A step's `outputs` are merged as each resource is read
+  (`StepOutputAccumulator`). An untagged record whose every key a later record
+  defines is dropped from the step's sources, since the merged view takes
+  nothing from it; a record with a sensitive-fields tag is always kept, because
+  the accessor adapter validates every source record and could refuse it.
+- A resource the step-end read cannot load, because it is past the load guard
+  or past the byte length text can hold, is not parsed: the step succeeds, the
+  run logs a warning naming it, and its record carries a `tooLargeToLoad`
+  marker in place of attributes. The marker is kept in the sources on the live
+  path and re-derived from storage on resume, and the accessor adapter refuses
+  it: any read of that step's `steps.<name>.outputs`, or of the record through
+  `model.<name>.resource`, fails with `ResourceTooLargeToLoadError` naming the
+  item and its size. The whole outputs map fails, as which keys the unloaded
+  record would have defined cannot be known.
+- The deprecated `model.<name>.resource` and `.file` maps are merged into after
+  a step only when an expression reads that model's data, by name or id, or
+  reads the model map by a computed key. Otherwise the merge would fire the
+  map's lazy loader, which reads every stored resource of the model.
+- The handles kept for workflow-scope reports keep no `attributes` when no
+  selected report reads them (the built-in reports only count handles).
+  Otherwise the run's handles share one 16 MiB `ResourceAttributeBudget`, so a
+  handle past it reaches the report without `attributes`; a report reads that
+  content through `dataRepository.getContent`.
+
 ### Run Index and Run Search
 
 Each workflow keeps a run index, `.runs-index.json`, in the repo-local
@@ -3893,7 +4664,9 @@ holds the whole `RunStartKey` (lookup, salt, fingerprint) and decides, since the
 in no run view. Adding it needed no schema version, as an older entry holds no key. A save updates
 the index of the repository it is made in, so records another repository
 writes to a shared datastore reach this index only through the checks below. A read trusts the index while it lists as many
-runs as there are records. When the counts differ, it stats every record, in
+runs as there are records. It is followed or kept as a snapshot only when it
+lists every record by name: a line a datastore pull dropped, and a save landing
+between the listing and the index read, can make the counts agree. When the counts differ, it stats every record, in
 the index queue, against the fingerprint its entry was built from. It reads
 only the records the index does not list or whose file changed since their
 entry was written, and drops the entries of records that are gone. A new run
@@ -3945,6 +4718,21 @@ is an older index: it is reported stale without being decoded and rebuilt
 from the records, so the first read after an upgrade reads every record once.
 An older binary on the same checkout cannot parse the new file and rebuilds
 its own, so the two rebuild in turn while both run.
+
+**A rejected run.** A failed run whose failing step is a rejected approval
+(an ordinary or fan-out gate, or a nested run its child's rejection failed)
+carries `approvalRejected: true` on its summary, its index entry, its run
+search and history search rows, and the history `--filter` field of that name;
+its status stays `failed`. `parseWorkflowRunSummary` derives it from the
+record's steps with `selectFailedStep`
+(`src/domain/workflows/failed_step_selection.ts`), the rule
+`WorkflowRun.failureInfo` uses, so it always describes the step `failedStep`
+names, and only for a run whose status is `failed`. The entry holds the key
+only when true and is read back only when exactly true. Adding it needed no
+schema version, so an entry written before it reads as not rejected until its
+index is rebuilt from records: a fresh checkout, a v3 recovery or view change,
+or a removed `.runs-index.json`. `verifyIndexes` re-reads only records whose
+file changed, so it never marks an older run.
 
 **Inputs a summary may carry.** A run's inputs are unbounded, so an entry
 keeps only values whose JSON encoding is at most 1 KiB, in key order until the
@@ -4011,11 +4799,43 @@ It does not keep:
   two seconds of the time it was read, or in the future. Deno reports ctime
   in whole seconds, and a rewrite in place that sets the mtime back moves only
   the ctime (swamp-club#3467);
-- one built from the records because there was no usable index;
+- one built from the records because there was no usable index. A workflow
+  with no run records has nothing to index: its empty snapshot is kept, and
+  dropped once the records directory or the index file appears or changes;
 - one whose index could not be brought in step with its records: the
   repaired or rebuilt index could not be written, or a record still has no
   entry (an empty one, say). Each read repairs it again, as before the cache;
 - one read on a platform that reports no mtime.
+
+`findGlobalByStatus` asked for `suspended` alone, behind the approvals listing,
+`workflow.waits`, `workflow signal` and `swamp run`, lists each workflow's
+runs from its snapshot and then reads the records it names; a record still
+decides the status. It does not use `SuspendedRunCache` (below), which can
+leave out a record with no index line for up to 10 minutes. A snapshot's
+directory listings and index reads take search scan permits, with the reader's
+signal, so concurrent requests stay within the search share.
+
+A snapshot built from the index also keeps where that read ended
+(`RunIndexPosition`). When the stamp has moved, the next read lists the records
+directory, reads only the lines appended since (`readRunIndexTail`) and applies
+them to a new snapshot (`RunIndexSnapshot.applying`), which orders runs as a
+whole read would: a run set again keeps its place among equal start times, one
+removed and added again goes last. The result is kept only if it lists exactly
+the run records by name, the check a whole read makes before keeping its
+snapshot. Anything else reads the index whole, as before: the tail reader
+refuses a file replaced, shrunk, changed without growing or grown by more than
+1 MiB, and a line that does not parse; the counts can differ; there may be no
+records. Swamp's index writers only append or replace the file by rename, so
+following sees every change but an in-place rewrite, which the whole read 10
+minutes after the last one (`RUN_INDEX_REVALIDATE_MS`) catches. A snapshot read
+within the two-second window, or while the stamp moved during its load, is kept
+to be followed from but never answers from its stamp alone, and while the
+index file it read was itself that recent, only growth is followed: a rewrite
+in place in the same tick keeps the file's fingerprint, so a follow that finds
+no new bytes reads whole instead. A follow whose
+starting snapshot was replaced meanwhile returns its result without keeping
+it; a snapshot and its position always come from one read, so either may be
+followed from.
 
 On a platform that reports neither ctime nor inode (Windows), a rewrite of the
 index in place that keeps its size and sets its mtime back is not seen until
@@ -4041,15 +4861,63 @@ between records once no other reader needs it. Shutdown does not wait for the
 read in flight to end, though (swamp-club#3468): filesystem reads already
 underway and shared work another reader needs may continue. The warm-up races
 its signal against each dependency's promise and stops waiting at once, even
-if the dependency cannot be cancelled. The continuation sweep reads each
-workflow's index too, to list its suspended runs, and shutdown disposes it after
-the drain. Disposing aborts the sweep's own signal, which reaches that read in the
+if the dependency cannot be cancelled. The continuation sweep lists
+each workflow's suspended runs (see below), which can read its index whole, and
+shutdown disposes it after the drain. Disposing aborts the sweep's own signal,
+which reaches that read in the
 same way (swamp-club#3472): its rebuild or repair stops between records once no
 other reader needs it, and the pass stops waiting at once, even for a read
 queued behind a request's rebuild. A run continuation the pass already started is
 still awaited, so the claim it took is released while the instance is live.
 The run search and run summary handlers pass no signal to their reads, but
 shutdown does not wait for those reads.
+
+**Suspended runs.** The continuation sweep asks for a workflow's suspended runs
+every 30 s, so `findSummariesByStatus(id, "suspended")` must not cost the whole
+history each time (swamp-club#5300). `SuspendedRunCache` keeps, in memory and per
+workflow, the ids the index lists, the entries of suspended runs, and where its
+last read of the index ended (`RunIndexPosition`). While the same stat that
+guards a snapshot shows no change, a pass costs two stats. Otherwise it reads
+only the lines appended since (`readRunIndexTail`). It is never authoritative:
+`continueSettledRun` reads the run's record before acting, so a run listed
+wrongly is harmless, and a doubt about one left out reads the index whole, as
+any other read does:
+
+- the index is missing or parked, or the file is not the one read before: its
+  inode, its header or the bytes before the position differ, it shrank, it
+  changed without growing, or it grew by more than 1 MiB;
+- an appended line does not parse. A last line with no newline yet is left for
+  the next pass;
+- a removal line names a run whose record is still there, as a datastore pull
+  leaves it; an id that is not a UUID, before a path is built from it; or more
+  than 64 runs were removed;
+- records are kept outside the index's directory, their directory moved, and it
+  holds another number of records than the index lists. Beside the index, a
+  writer of a record also appends its line, so the directory is not counted;
+- something changed since the last whole read, and it is 10 minutes old
+  (`SUSPENDED_RUNS_REVALIDATE_MS`);
+- another read of the workflow moved on meanwhile.
+
+So a suspended record with no index line, such as one copied into
+`.swamp/workflow-runs` by hand while serve runs, is seen by the sweep within
+about 10 minutes and one pass; every other read still counts the records.
+
+A line can also be older than its record, after a crash between the two or a
+save overtaken by another process's. When something changed, the cache stats the
+record of each run listed as `pending`, `running` or `interrupted`, reads one
+that has held still for a pass, outside the two-second window, and once per
+change, and corrects its line if the status differs. The stats take the bulk
+share of the scan permits. At most 64 records are read in a pass
+(`MAX_RECORD_CHECKS`): those listed as `pending` or `running` before those
+listed as `interrupted`, and the latest written first, so a backlog of
+interrupted runs does not hold up a newer one. Their lines are appended in one
+queued change, and what they showed is kept when the index is next read whole.
+A repair or rebuild keeps none of it: it reads the records itself, corrects
+their lines and fingerprints them. A check that fails is tried again after the
+next whole read, which a failure makes due. A stale line of an ended run is left
+to a read of that run or to `swamp run doctor`. Only an index returned as read
+is followed, never one repaired or rebuilt, and the cache holds at most 250,000
+runs, as the snapshots do.
 
 Run search and run summary list workflows through
 `WorkflowRepository.findAllListings` (`WorkflowListing`: id, name, whether it
@@ -4059,8 +4927,20 @@ its stat changed, so a listing costs a directory read and a stat per file. A
 broken file is never kept and is skipped with its warning each time.
 `findByName` and `findById` use the listings when their fast paths miss: they
 read only the file that declares the name or id. A name no file declares,
-such as a renamed or deleted workflow's, reads none. The aggregate itself is
-never cached, because a `Workflow` is mutable.
+such as a renamed or deleted workflow's, reads none.
+
+A `Workflow` is mutable, so no aggregate is ever shared between callers.
+Built definitions are kept instead, process-wide, by
+`workflow_definition_cache.ts`: each entry holds a file's full text and the
+workflow's snapshot (`Workflow.snapshot()`, a copy of data that already passed
+the schemas). A read that finds the same text at the same path rebuilds the
+workflow with `Workflow.fromSnapshot`, which skips the schemas and builds from
+its own copy; any other text is parsed and validated again. Matching on text
+rather than stat means an outside edit is seen on the next read, even one that
+keeps the size and mtime. Both the repository's own workflows and extension
+workflows read through it. Broken and empty files are never kept. Entries are
+dropped least recently used first past 16 MiB of kept text, and a file over 1
+MiB is never kept.
 
 ### Run Statuses
 
@@ -4092,10 +4972,12 @@ method-run record it left `running` with the same error its step gets
 on this host as `cancelled` with the reason (`closeStoppedOwnerRuns`,
 `src/cli/commands/workflow_cancel.ts`). An owner still alive is left alone.
 
-**Cancel on a v3 datastore.** A run's owner holds a v3 datastore's writer for
-the whole run, bound directly or as a team member's checkout of serve's
-datastore, so a cancel that took the writer first would wait for the run to
-end (swamp-club#4377 for the member's checkout). Cancel therefore finds its
+**Cancel on a v3 datastore.** A run's owner may hold a v3 datastore's writer for
+the whole run: on a bucket datastore, as a team member's checkout of serve's
+datastore, or as an older swamp. A cancel that took the writer first would wait
+for that run to end (swamp-club#4377 for the member's checkout). A local
+filesystem owner holds the writer only while it commits, but cancel treats
+every owner the same way. Cancel therefore finds its
 runs through a read-only open, stops their owners (`stopLocalRunOwners`), and only then takes
 the writer to settle the records, with the stopped owners passed on so none is
 stopped twice. An owner that stopped on SIGTERM saved its own outcome and
@@ -4103,6 +4985,11 @@ released the writer; one killed after its grace left a lease the writer's open
 takes over on this host. A cancel never answers with
 `datastore_v3_writer_busy`: when another process holds the writer after the
 owners stopped, it says what it stopped and what to do next (swamp-club#4295).
+A dead owner's method output is settled only under its behavior's lock, taken
+without waiting, and the settle commits before that lock is released, so the
+next holder reads it settled. An output whose behavior another process holds is
+left for that process, or the next cancel, and the cancel reports it as
+deferred.
 
 **Which process cancel stops.** A run record is data: a v2 S3 or GCS datastore
 syncs it between members' checkouts, and a serve-mode checkout takes it from
@@ -4738,8 +5625,9 @@ signalled depends on whether swamp has a controlling terminal
   started outlives it. As a consequence, a step cannot open `/dev/tty`.
   Prompts that need it (a `sudo` password, an ssh host key) fail instead of
   waiting; use `sudo -S` or askpass, ssh `BatchMode`, or credential helpers.
-  Any group still alive when swamp calls `Deno.exit` gets SIGKILL, and an
-  offline cancel sends SIGKILL to the groups of the process it stops. The
+  Any group whose command is still running, or is being terminated, when
+  swamp calls `Deno.exit` gets SIGKILL, and an offline cancel sends SIGKILL
+  to the groups of the process it stops. The
   groups are outside swamp's own process group, so a supervisor that
   SIGKILLs swamp or its group directly (`timeout -s KILL`, `kill -9 -- -pgid`)
   leaves them running; stop swamp with SIGTERM or SIGINT so it terminates
@@ -4771,7 +5659,10 @@ signalled depends on whether swamp has a controlling terminal
   `taskkill /T` still reaches it.
 
 A step whose command exits on its own is never signalled: anything it
-deliberately backgrounded keeps running.
+deliberately backgrounded keeps running. Deno reports an exit slightly after it
+happens, so swamp asks the kernel whether the command has exited before it
+signals anything, on an abort and when swamp itself exits (`hasChildExited`,
+`src/infrastructure/runtime/process.ts`).
 
 ### Recovery
 
@@ -4792,6 +5683,11 @@ abort settled without starting keep `settledByAbort`, and the resume reopens
 them. A step that failed on its own before the abort stays `failed`. The
 nested run stays `cancelled`: the parent's step starts a new one when it runs
 again. Cleanup steps that ran after the abort are not run a second time.
+
+A run waiting at a gate in one job while a step of another was cut off is
+interrupted the same way, and keeps its wait. A signal for it is still accepted
+and applied once the run is put back; an approval, a rejection and a cancel are
+refused until then.
 
 The rule is `interrupt`'s, not the shutdown's, so it holds for every interrupt:
 a run whose owner died after its abort stopped a step but before it recorded
@@ -4891,8 +5787,23 @@ acknowledgement.
    reset step's guard is evaluated: truthy (the work finished before the crash)
    skips the step, otherwise it runs again.
 
+A run that still holds an approval or signal wait of its own is not resumed:
+the reset leaves it `suspended` as it was before the interruption, not marked
+`recovered`, and `workflow recover` says so. Its decision or signal wakes it as
+usual, under `autoResume`, and the reset steps run with that resume.
+
 When unknown steps have no guards, `--acknowledge-unknown` accepts the risk of
 re-running steps whose external side effects may already have happened.
+
+Both forms of the command run `workflowRecover`
+(`src/libswamp/workflows/recover.ts`). `--server <url>` sends a
+`workflow.recover` request, which needs `run` on the workflow, also to assess.
+On a v3 datastore it is the only way to recover while serve runs, because serve
+holds the writer lease. Unlike `resume`, only the flag sends it to serve, never
+an address from the environment or `.swamp.yaml`, so a recovery that works on
+the local repository does not move. Serve does not recover a run a team member
+drives: the refusal names the command to run in that member's checkout. A local
+`--assess-only` opens the repository read-only, so it takes no writer lease.
 
 **Automatic continuation by serve (swamp-club#4693):** serve runs the same
 recovery itself, without an operator, when the rule above needs no
@@ -4981,7 +5892,9 @@ under the same run id through the serve resume launcher, under the run's
 recorded principal and vault scope, with every refusal a resume already has
 (such as a run started through a delegation that has ended). A run serve
 recovered but did not resume before it stopped is `recoveredAutomatically`,
-and the continuation sweep finishes it under `autoContinue`. A run reset by
+and the continuation sweep finishes it under `autoContinue`. A run with a wait
+of its own is only reset: serve puts it back to `suspended`, settles its tracker
+row, and leaves the resume to the wait. A run reset by
 `swamp workflow recover` still waits for its operator. `swamp workflow recover`
 takes the same claim before it resets anything. Serve keeps that claim for the
 whole continued run, so recover refuses while the holder is a serve whose
@@ -4992,7 +5905,10 @@ takes over an older one, saying so
 (`tookOverFrom` in `--json`). A recover that fails, its commit included,
 releases its claim when the run still reads interrupted on the claimed key; once
 its reset has reached the record, which may not be published yet, the claim
-stays. A local command's claim left on the interrupted record (a recover
+stays. A recover through serve claims as the same holder as that serve's own
+continuation, so there the active run registry's reservation of the run id keeps
+the two apart: each holds it while it claims and saves, and the other refuses or
+defers. A claim of its own serve is judged by age alone. A local command's claim left on the interrupted record (a recover
 killed before it could release, or a reset not yet published) defers the run
 while it is under five minutes old. After that, where serve's copy of the run
 is current, serve leaves the run to the operator and logs that once with the
@@ -5072,6 +5988,12 @@ Children carry no `commandSpelling`, because no root word was typed for them;
 a direct invocation records the word typed (swamp-club#3411).
 Per-executor and per-behavior-type queries read `workflowContext` directly,
 without joining through the parent.
+
+A child also carries the step's type as a top-level `modelType`, as do direct
+method runs from the CLI and serve's API, so one field counts a behavior type's
+runs wherever they happen. A direct run of an integration or group sends its
+type label in place of its name and its errors without text, as workflow
+children and serve do.
 
 ### Failure Semantics
 

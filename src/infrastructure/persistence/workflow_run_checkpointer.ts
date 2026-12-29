@@ -21,26 +21,37 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { hostname } from "node:os";
 import type { RunTrackerRepository } from "../../domain/models/run_tracker_repository.ts";
 import type { RunCheckpointer } from "../../domain/workflows/run_checkpointer.ts";
-import type { WorkflowRun } from "../../domain/workflows/workflow_run.ts";
+import type { RunPublisher } from "../../domain/workflows/run_publisher.ts";
+import type {
+  StepRunData,
+  WorkflowRun,
+} from "../../domain/workflows/workflow_run.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import {
   appendToOpenUnitOfWork,
   checkpointOpenUnitOfWork,
   commitsThroughCommitLog,
   lastOpenUnitCheckpointAt,
+  type OpenUnitAppend,
   rootCommittedBeforeThrowing,
 } from "./repo_unit_of_work.ts";
 import {
   StepStart,
   StepStartUnrecordedError,
 } from "../../domain/workflows/step_start.ts";
-import { createWorkflowId } from "../../domain/workflows/workflow_id.ts";
+import {
+  createWorkflowId,
+  createWorkflowRunId,
+} from "../../domain/workflows/workflow_id.ts";
 
 import type { YamlWorkflowRunRepository } from "./yaml_workflow_run_repository.ts";
 import type { RepositoryContext } from "./repository_factory.ts";
 import { processRuntimeSlot } from "../runtime/process_runtime.ts";
 
 const logger = getSwampLogger(["workflow", "checkpoint"]);
+
+// well below a commit's op limit and serve's envelope size
+const START_BATCH = 256;
 
 /**
  * each checkpoint stores the whole run record, so one per save would store it
@@ -93,9 +104,18 @@ export class WorkflowRunCheckpointer implements RunCheckpointer {
   /** the starts this process committed, by run, with the save that made each */
   readonly #journal = new Map<
     string,
-    { readonly start: StepStart; readonly save: number }[]
+    { readonly start: StepStart; readonly save: number; ended?: true }[]
   >();
   readonly #appending = new Map<string, Promise<void>>();
+  /** undefined where a commit needs no publishing, as on a local datastore */
+  readonly #publisher: RunPublisher | undefined;
+  /** the journalled starts no publish has covered yet, by run */
+  readonly #unpublished = new Map<string, Set<string>>();
+  #publishing: Promise<void> | undefined;
+  /** the workflow of each run whose journalled ends may still be there */
+  readonly #workflowOf = new Map<string, string>();
+  /** the steps that ran a nested run here: the link goes once that run ends */
+  readonly #nestingSteps = new Set<string>();
   /** serve does not take step starts: starts commit the whole record */
   #journalRefused = false;
   #current: Promise<void> | undefined;
@@ -111,11 +131,29 @@ export class WorkflowRunCheckpointer implements RunCheckpointer {
   #trailing: Promise<void> | undefined;
   #closed = false;
   #warnedFailure = false;
+  #onSaved: (() => void) | undefined;
+  /** the top-level run; published: a publish that succeeded covers its record */
+  #accepted:
+    | { readonly runId: string; committed: boolean; published: boolean }
+    | undefined;
+  #letStepWork = false;
 
   constructor(
     repoContext: CheckpointerContext,
-    options: { intervalMs?: number; now?: () => number } = {},
+    options: {
+      intervalMs?: number;
+      now?: () => number;
+      publisher?: RunPublisher;
+      /**
+       * called once, when a takeover finds the top-level run's record: a
+       * publish covers it, or a commit where nothing is published. A failed or
+       * refused commit never counts, even when the run goes on without it
+       */
+      onSaved?: () => void;
+    } = {},
   ) {
+    this.#publisher = options.publisher;
+    this.#onSaved = options.onSaved;
     this.#repoContext = repoContext;
     const paced = pacing();
     this.#intervalMs = options.intervalMs ?? paced.intervalMs;
@@ -124,6 +162,45 @@ export class WorkflowRunCheckpointer implements RunCheckpointer {
   }
 
   async checkpoint(run: WorkflowRun): Promise<void> {
+    if (run.parentRun === undefined) {
+      this.#accepted ??= { runId: run.id, committed: false, published: false };
+    }
+    await this.#checkpoint(run);
+    if (runningStepsOf(run).length > 0) this.#letStepWork = true;
+    this.#reportSaved();
+  }
+
+  /** true from when a step may do its work, whether or not the run is saved */
+  letStepWork(): boolean {
+    return this.#letStepWork;
+  }
+
+  /** false when the run failed before it had a record */
+  hasRun(): boolean {
+    return this.#accepted !== undefined;
+  }
+
+  /** a commit of this process holds the top-level run's record */
+  #recordCommitted(): boolean {
+    const accepted = this.#accepted;
+    if (accepted === undefined) return false;
+    const saves = this.#runs.get(accepted.runId);
+    return accepted.committed ||
+      (saves !== undefined && saves.first <= this.#committedThrough);
+  }
+
+  #reportSaved(): void {
+    if (this.#onSaved === undefined) return;
+    const saved = this.#publisher === undefined
+      ? this.#recordCommitted() || !commitsThroughCommitLog(this.#repoContext)
+      : this.#accepted?.published === true;
+    if (!saved) return;
+    const onSaved = this.#onSaved;
+    this.#onSaved = undefined;
+    onSaved();
+  }
+
+  async #checkpoint(run: WorkflowRun): Promise<void> {
     const save = ++this.#saves;
     const seen = this.#runs.get(run.id);
     const startedSteps = runningStepsOf(run);
@@ -133,9 +210,19 @@ export class WorkflowRunCheckpointer implements RunCheckpointer {
       unknownSteps: run.unknownStepsIfOrphaned(this.#startsOf(run.id)),
       startedSteps,
     });
+    const parent = run.parentRun;
+    if (parent?.kind === "valid") {
+      const { runId, jobName, stepName } = parent.ref;
+      this.#nestingSteps.add(nestingKeyOf(runId, jobName, stepName));
+    }
+    this.#workflowOf.set(run.id, run.workflowId);
     const before = this.#statuses.get(run.id);
     this.#statuses.set(run.id, run.status);
-    if (this.#refused || this.#closed) return;
+    // starts commit on their own, so a refused batch does not hold them back,
+    // and where they are published none may go unrecorded
+    if (this.#closed || (this.#refused && this.#publisher === undefined)) {
+      return;
+    }
     const checkpointed = this.#checkpointedStarts.get(run.id);
     const newStart = startedSteps.some((step) => !checkpointed?.has(step));
     const journal = this.#usesJournal();
@@ -143,10 +230,18 @@ export class WorkflowRunCheckpointer implements RunCheckpointer {
       if (run.status === "running" && before !== "running") {
         await this.#appendRecord(run);
       }
-      if (newStart && !this.#journalRefused) {
-        await this.#serialized(run.id, () => this.#appendStarts(run, save));
+      if (!this.#journalRefused) {
+        const ends = this.#publisher !== undefined;
+        if (newStart || ends) {
+          await this.#serialized(run.id, async () => {
+            if (ends) await this.#appendEnds(run, newStart);
+            if (newStart) await this.#appendStarts(run, save);
+          });
+        }
+        await this.#publishStarts(run, startedSteps);
       }
     }
+    if (this.#refused) return;
     // A step that ends while a sibling runs has no next start to carry its
     // end, so recovery would count it with the sibling as maybe-run; with a
     // journal that end is paced, and recovery asks about it.
@@ -165,6 +260,10 @@ export class WorkflowRunCheckpointer implements RunCheckpointer {
     const wait = this.#dueIn();
     if (atOnce || wait <= 0) {
       await this.#schedule();
+      if (ended && journal) await this.#dropSettledEnds();
+      if (newStart && (!journal || this.#journalRefused)) {
+        await this.#published(run, startedSteps);
+      }
       return;
     }
     // Started inside the save's unit scope, so the timer's checkpoint finds
@@ -244,6 +343,9 @@ export class WorkflowRunCheckpointer implements RunCheckpointer {
         { withStaged: true },
       );
       if (outcome === "unsupported") this.#journalRefused = true;
+      if (outcome === "committed" && this.#accepted?.runId === run.id) {
+        this.#accepted.committed = true;
+      }
     } catch (error) {
       throw new StepStartUnrecordedError(error, {
         workflowId: run.workflowId,
@@ -257,49 +359,65 @@ export class WorkflowRunCheckpointer implements RunCheckpointer {
     const repo = this.#repoContext.workflowRunRepo!;
     const done = new Set(this.#checkpointedStarts.get(run.id) ?? []);
     const running = new Set(runningStepsOf(run));
+    const pending: { key: string; start: StepStart }[] = [];
     for (const job of run.jobs) {
       for (const step of job.steps) {
         if (step.status !== "running") continue;
         const key = startKeyOf(job.jobName, step);
         if (done.has(key)) continue;
-        const start = StepStart.create({
-          workflowId: run.workflowId,
-          runId: run.id,
-          jobName: job.jobName,
-          stepName: step.stepName,
-          startedAt: step.startedAt?.getTime() ?? this.#now(),
-        });
-        try {
-          const outcome = await appendToOpenUnitOfWork(this.#repoContext, [
-            await repo.writeStepStart(start),
-          ]);
-          if (outcome === "unsupported") {
-            this.#journalRefused = true;
-            return;
-          }
-          // with no open unit nothing commits, a start no more than the rest
-          if (outcome === "no-unit") {
-            done.add(key);
-            continue;
-          }
-        } catch (error) {
-          throw new StepStartUnrecordedError(error, {
+        pending.push({
+          key,
+          start: StepStart.create({
             workflowId: run.workflowId,
-            workflowName: run.workflowName,
             runId: run.id,
-            stepName: step.stepName,
             jobName: job.jobName,
-          });
-        }
+            stepName: step.stepName,
+            startedAt: step.startedAt?.getTime() ?? this.#now(),
+          }),
+        });
+      }
+    }
+    // the starts of steps running together land in one commit, not one each
+    for (let at = 0; at < pending.length; at += START_BATCH) {
+      const batch = pending.slice(at, at + START_BATCH);
+      let outcome: OpenUnitAppend;
+      try {
+        outcome = await appendToOpenUnitOfWork(
+          this.#repoContext,
+          await Promise.all(
+            batch.map(({ start }) => repo.writeStepStart(start)),
+          ),
+        );
+      } catch (error) {
+        const { start } = batch[0];
+        throw new StepStartUnrecordedError(error, {
+          workflowId: run.workflowId,
+          workflowName: run.workflowName,
+          runId: run.id,
+          stepName: start.stepName,
+          jobName: start.jobName,
+        });
+      }
+      if (outcome === "unsupported") {
+        this.#journalRefused = true;
+        return;
+      }
+      for (const { key, start } of batch) {
         // Only a committed start counts: one that failed is started again.
         done.add(key);
+        // with no open unit nothing commits, a start no more than the rest
+        if (outcome === "no-unit") continue;
         const journal = this.#journal.get(run.id) ?? [];
         journal.push({ start, save });
+        if (this.#publisher !== undefined) {
+          const unpublished = this.#unpublished.get(run.id) ?? new Set();
+          this.#unpublished.set(run.id, unpublished.add(key));
+        }
         this.#journal.set(run.id, journal);
         this.#committedUnknownSteps.set(run.id, [
           ...new Set([
             ...this.#committedUnknownSteps.get(run.id) ?? [],
-            step.stepName,
+            start.stepName,
           ]),
         ]);
       }
@@ -308,6 +426,147 @@ export class WorkflowRunCheckpointer implements RunCheckpointer {
       run.id,
       new Set([...done].filter((key) => running.has(key))),
     );
+  }
+
+  /**
+   * before a later start is published, or a finished step would look cut off;
+   * a failure stops that start, and with none waiting the next save tries again
+   */
+  async #appendEnds(run: WorkflowRun, beforeStart: boolean): Promise<void> {
+    const repo = this.#repoContext.workflowRunRepo!;
+    const open = (this.#journal.get(run.id) ?? []).filter((entry) =>
+      !entry.ended
+    );
+    const ended = open.filter(({ start }) => {
+      const step = run.getJob(start.jobName)?.getStep(start.stepName);
+      return step !== undefined &&
+        step.startedAt?.getTime() === start.startedAt &&
+        (step.status === "succeeded" || step.status === "failed");
+    });
+    if (ended.length === 0) return;
+    try {
+      const nested = ended.some(({ start }) =>
+        this.#nestingSteps.has(
+          nestingKeyOf(run.id, start.jobName, start.stepName),
+        )
+      );
+      // a nested run's own last record may still be staged, and goes with this
+      const ends = nested
+        ? undefined
+        : journalledEndsOf(run, ended.map((entry) => entry.start));
+      if (ends === undefined) {
+        await this.#appendRecord(run);
+      } else {
+        for (let at = 0; at < ends.length; at += START_BATCH) {
+          const outcome = await appendToOpenUnitOfWork(
+            this.#repoContext,
+            await Promise.all(
+              ends.slice(at, at + START_BATCH).map((end) =>
+                repo.writeStepStart(end)
+              ),
+            ),
+          );
+          if (outcome === "unsupported") this.#journalRefused = true;
+        }
+      }
+    } catch (error) {
+      if (beforeStart) {
+        if (error instanceof StepStartUnrecordedError) throw error;
+        const { start } = ended[0];
+        throw new StepStartUnrecordedError(error, {
+          workflowId: run.workflowId,
+          workflowName: run.workflowName,
+          runId: run.id,
+          stepName: start.stepName,
+          jobName: start.jobName,
+        });
+      }
+      logger
+        .debug`The end of a step of run ${run.id} could not be committed; the next save tries again: ${error}`;
+      return;
+    }
+    for (const entry of ended) entry.ended = true;
+    const names = new Set(ended.map((entry) => entry.start.stepName));
+    this.#committedUnknownSteps.set(
+      run.id,
+      (this.#committedUnknownSteps.get(run.id) ?? [])
+        .filter((name) => !names.has(name)),
+    );
+    if (!beforeStart) this.#publishSoon();
+  }
+
+  /** also those of a process that died; never fails the run, whose record says the same */
+  async #dropSettledEnds(): Promise<void> {
+    if (this.#publisher === undefined) return;
+    const repo = this.#repoContext.workflowRunRepo!;
+    for (const [runId, workflowId] of this.#workflowOf) {
+      const status = this.#statuses.get(runId);
+      if (status === "pending" || status === "running") continue;
+      if (!this.committedLatest(runId)) continue;
+      try {
+        await repo.removeStepEnds(
+          createWorkflowId(workflowId),
+          createWorkflowRunId(runId),
+          (removals) => appendToOpenUnitOfWork(this.#repoContext, removals),
+        );
+        this.#workflowOf.delete(runId);
+      } catch (error) {
+        logger
+          .debug`The journalled step ends of run ${runId} were not removed: ${error}`;
+      }
+    }
+  }
+
+  /** a start another save committed is waited for too: its step may be next */
+  async #publishStarts(
+    run: WorkflowRun,
+    startedSteps: readonly string[],
+  ): Promise<void> {
+    const unpublished = this.#unpublished.get(run.id);
+    if (unpublished === undefined) return;
+    if (!startedSteps.some((step) => unpublished.has(step))) return;
+    await this.#published(run, startedSteps);
+  }
+
+  async #published(
+    run: WorkflowRun,
+    startedSteps: readonly string[],
+  ): Promise<void> {
+    if (this.#publisher === undefined) return;
+    const covers = [...this.#unpublished.get(run.id) ?? []];
+    const coversRecord = this.#recordCommitted();
+    try {
+      await this.#publisher.published();
+      if (coversRecord) this.#accepted!.published = true;
+    } catch (error) {
+      const waiting = run.jobs.flatMap((job) =>
+        job.steps
+          .filter((step) =>
+            startedSteps.includes(startKeyOf(job.jobName, step))
+          )
+          .map((step) => ({ jobName: job.jobName, stepName: step.stepName }))
+      )[0];
+      throw new StepStartUnrecordedError(error, {
+        workflowId: run.workflowId,
+        workflowName: run.workflowName,
+        runId: run.id,
+        ...waiting,
+      });
+    }
+    const unpublished = this.#unpublished.get(run.id);
+    for (const key of covers) unpublished?.delete(key);
+  }
+
+  /** for an end no start follows yet; one at a time, and never waited for */
+  #publishSoon(): void {
+    if (this.#publisher === undefined || this.#publishing !== undefined) return;
+    this.#publishing = this.#publisher.published()
+      .catch((error) => {
+        logger.debug`A step's end is not published yet: ${error}`;
+      })
+      .finally(() => {
+        this.#publishing = undefined;
+      });
   }
 
   #disarm(): void {
@@ -455,6 +714,51 @@ export class WorkflowRunCheckpointer implements RunCheckpointer {
   }
 }
 
+/**
+ * undefined when the run's whole record has to be committed instead: a value
+ * written as a vault reference is told apart from the same text only there
+ */
+function journalledEndsOf(
+  run: WorkflowRun,
+  starts: readonly StepStart[],
+): StepStart[] | undefined {
+  const data = run.toPersistedData();
+  const referenced = new Set(
+    (data.writtenReferences ?? []).map(({ path }) =>
+      path[0] === "jobs" && path[2] === "steps"
+        ? `${path[1]}/${path[3]}`
+        : undefined
+    ),
+  );
+  const ends: StepStart[] = [];
+  for (const start of starts) {
+    const jobAt = data.jobs.findIndex((job) => job.jobName === start.jobName);
+    const stepAt = data.jobs[jobAt]?.steps.findIndex((step) =>
+      step.stepName === start.stepName
+    ) ?? -1;
+    const step: StepRunData | undefined = data.jobs[jobAt]?.steps[stepAt];
+    if (
+      step === undefined || step.nestedRun !== undefined ||
+      step.wait !== undefined || referenced.has(`${jobAt}/${stepAt}`)
+    ) {
+      return undefined;
+    }
+    ends.push(StepStart.create({
+      ...start.toData(),
+      end: { attempt: run.attempt, step },
+    }));
+  }
+  return ends;
+}
+
+function nestingKeyOf(
+  runId: string,
+  jobName: string,
+  stepName: string,
+): string {
+  return JSON.stringify([runId.toLowerCase(), jobName, stepName]);
+}
+
 /** a step run again keeps its name but not its start time */
 function runningStepsOf(run: WorkflowRun): string[] {
   return run.jobs.flatMap((job) =>
@@ -476,6 +780,6 @@ type CheckpointerContext =
   & {
     readonly workflowRunRepo?: Pick<
       YamlWorkflowRunRepository,
-      "recordChange" | "writeStepStart"
+      "recordChange" | "writeStepStart" | "removeStepEnds"
     >;
   };

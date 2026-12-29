@@ -18,7 +18,13 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert } from "@std/assert";
-import { useRequest, useSwamp } from "./react.tsx";
+import type { AnchorHTMLAttributes } from "react";
+import {
+  useAppLink,
+  useRequest,
+  useSwamp,
+  useUnsavedChanges,
+} from "./react.tsx";
 
 // never rendered: these lines are checked by the compiler, not run
 function typedRequests(): Promise<void> {
@@ -54,4 +60,32 @@ function typedRequests(): Promise<void> {
 
 Deno.test("useRequest: requests are typed by name", () => {
   assert(typeof typedRequests === "function");
+});
+
+// never rendered: an in-app link spreads onto an anchor as is
+function typedLinks() {
+  useSwamp().pageUrl satisfies string | null;
+  const link = useAppLink("/runs/42");
+  link.href satisfies string | undefined;
+  const anchor: AnchorHTMLAttributes<HTMLAnchorElement> = link;
+  return anchor;
+}
+
+Deno.test("useAppLink: its props fit an anchor", () => {
+  assert(typeof typedLinks === "function");
+});
+
+// never rendered: a move adds an entry by default and replaces on request
+function typedMoves() {
+  const { navigate, navigationGuard } = useSwamp();
+  navigate("/runs/42");
+  navigate("/runs/42/overview", { replace: true });
+  // @ts-expect-error replace is a boolean
+  navigate("/runs/42", { replace: "yes" });
+  navigationGuard.supported satisfies boolean;
+  useUnsavedChanges(true);
+}
+
+Deno.test("useSwamp: navigate takes replace, and the guard is typed", () => {
+  assert(typeof typedMoves === "function");
 });

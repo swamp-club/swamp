@@ -106,14 +106,16 @@ Deno.test("CONDITION_FIELDS: a vault is decided by its name, with the request's 
   );
 });
 
-Deno.test("CONDITION_FIELDS: a workspace is decided by its name and the client", () => {
-  assertEquals(
-    CONDITION_FIELDS.workspace.map((f) => [f.name, f.role, f.supplied]),
-    [
-      ["name", "resource", true],
-      ["client", "request", true],
-    ],
-  );
+Deno.test("CONDITION_FIELDS: a workspace, and its log, are decided by its name and the client", () => {
+  for (const kind of ["workspace", "workspace-log"] as const) {
+    assertEquals(
+      CONDITION_FIELDS[kind].map((f) => [f.name, f.role, f.supplied]),
+      [
+        ["name", "resource", true],
+        ["client", "request", true],
+      ],
+    );
+  }
 });
 
 Deno.test("suppliedResourceFields: excludes request and unsupplied fields", () => {

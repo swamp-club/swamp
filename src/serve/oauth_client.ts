@@ -60,7 +60,12 @@ export type DeviceGrantPollErrorCode =
 export class DeviceGrantPollError extends Error {
   readonly code: DeviceGrantPollErrorCode;
 
-  constructor(code: DeviceGrantPollErrorCode, message?: string) {
+  constructor(
+    code: DeviceGrantPollErrorCode,
+    message?: string,
+    /** the HTTP status of an answer that named no known error */
+    readonly status?: number,
+  ) {
     super(message ?? code);
     this.code = code;
     this.name = "DeviceGrantPollError";
@@ -139,6 +144,7 @@ export async function pollForToken(
     throw new DeviceGrantPollError(
       "unknown",
       `Token request failed: ${resp.status} ${data.error ?? resp.statusText}`,
+      resp.status,
     );
   }
   const data = await resp.json();
@@ -254,6 +260,35 @@ export async function registerInstance(
     );
   }
   return await resp.json() as RegisterInstanceResponse;
+}
+
+/** the collective a collective API key belongs to, the only one swamp-club lets it register under */
+export async function lookupKeyCollective(
+  providerUrl: string,
+  apiKey: string,
+  signal: AbortSignal,
+): Promise<string> {
+  const resp = await fetch(`${providerUrl}/api/whoami`, {
+    headers: { "x-api-key": apiKey },
+    signal,
+  });
+  if (!resp.ok) {
+    await resp.body?.cancel();
+    throw new Error(
+      `Looking up the API key's collective failed: ${resp.status} ${resp.statusText}`,
+    );
+  }
+  const data: { collectiveToken?: unknown; collectiveSlug?: unknown } =
+    await resp.json().catch(() => ({}));
+  if (
+    data?.collectiveToken !== true || typeof data.collectiveSlug !== "string" ||
+    !data.collectiveSlug
+  ) {
+    throw new Error(
+      "Looking up the API key's collective failed: swamp-club did not answer with a collective for the key",
+    );
+  }
+  return data.collectiveSlug;
 }
 
 export interface HeartbeatResponse {

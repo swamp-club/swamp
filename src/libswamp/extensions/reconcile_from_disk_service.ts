@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import { getLogger } from "@logtape/logtape";
 import {
   basename as pathBasename,
@@ -38,6 +39,7 @@ import {
 import type { LocalManifestIdentity } from "../../infrastructure/persistence/local_manifest_reader.ts";
 import { readManifestIdentityAt } from "../../infrastructure/persistence/local_manifest_reader.ts";
 import { canonicalizePath } from "../../infrastructure/persistence/canonicalize_path.ts";
+import { ONE_SHOT_WARNING_PROPERTY } from "../../infrastructure/logging/one_shot_warning.ts";
 import { makeSourceLocation } from "../../domain/extensions/source_location.ts";
 import { makeBundleLocation } from "../../domain/extensions/bundle_location.ts";
 import {
@@ -75,6 +77,8 @@ import { vaultKindAdapter } from "../../domain/extensions/vault_kind_adapter.ts"
 import { datastoreKindAdapter } from "../../domain/extensions/datastore_kind_adapter.ts";
 import { reportKindAdapter } from "../../domain/extensions/report_kind_adapter.ts";
 import { webhookKindAdapter } from "../../domain/extensions/webhook_kind_adapter.ts";
+import { auditSinkKindAdapter } from "../../domain/extensions/audit_sink_kind_adapter.ts";
+import { eventSourceKindAdapter } from "../../domain/extensions/event_source_kind_adapter.ts";
 import type { DenoRuntime } from "../../domain/runtime/deno_runtime.ts";
 import {
   collectDirsForKind,
@@ -94,6 +98,8 @@ const KIND_DIRS = [
   "datastores",
   "reports",
   "webhooks",
+  "auditSinks",
+  "eventSources",
 ] as const;
 
 type KindDir = typeof KIND_DIRS[number];
@@ -112,6 +118,8 @@ export interface ReconcileTransition {
   readonly fromState: RowStateTag | null;
   readonly toState: RowStateTag;
   readonly reason: string;
+  /** the failure a re-indexed row had recorded, so doctor can say why it had failed */
+  readonly previousError?: string;
 }
 
 export interface ReconcileResult {
@@ -252,10 +260,12 @@ export class ReconcileFromDiskService {
         this.repository.lastPulledTypeConflicts,
       );
       this.markAllKindsPopulated();
-      logger
-        .info`Extension catalog updated: ${transitions.length} ${
-        transitions.length === 1 ? "entry" : "entries"
-      } repaired`;
+      if (transitions.length === 1) {
+        logger.info`Extension catalog updated: 1 entry repaired`;
+      } else {
+        logger
+          .info`Extension catalog updated: ${transitions.length} entries repaired`;
+      }
     } else if (!dryRun && totalExistingRows === 0) {
       this.markAllKindsPopulated();
     } else if (transitions.length === 0) {
@@ -486,14 +496,16 @@ export class ReconcileFromDiskService {
 
     const config = await readSwampSources(this.repoDir);
     if (config) {
-      const { baseDir, legacyBaseDir } = await resolveSourceBaseDirs(
-        this.repoDir,
-      );
+      const { baseDir, legacyBaseDir, workingTree } =
+        await resolveSourceBaseDirs(
+          this.repoDir,
+        );
       const expanded = await expandSourcePaths(
         config,
         this.repoDir,
         baseDir,
         legacyBaseDir,
+        workingTree,
       );
       const { resolved } = await resolveSourceExtensionDirs(expanded);
       for (const sourceDirs of resolved) {
@@ -711,15 +723,24 @@ export class ReconcileFromDiskService {
           trustPulledCache: originType === "pulled",
         });
         if (!out) continue;
+        // the row still describes the bundle in use; recording the new source
+        // would make it read as fresh and never be retried
+        if (out.bundleKept && existingSource?.state.tag === "Indexed") continue;
 
-        const fp = await computeSourceFingerprint(
-          absolutePath,
-          baseDir,
-          this.repository.getCatalogStore(),
-          cache,
-        );
+        const fp = out.bundleKept
+          ? out.fingerprint
+          : await computeSourceFingerprint(
+            absolutePath,
+            baseDir,
+            this.repository.getCatalogStore(),
+            cache,
+          );
         const bundle = makeBundleLocation(out.bundlePath, fp);
         const fromState = existingSource?.state.tag ?? null;
+        const previousState = existingSource?.state;
+        const previousError = previousState && "lastError" in previousState
+          ? previousState.lastError
+          : "";
 
         ext = observeFreshSource(ext, {
           location: effectiveLoc,
@@ -744,13 +765,15 @@ export class ReconcileFromDiskService {
             reason: fromState === null
               ? "new source discovered on disk"
               : `re-indexed from ${fromState}`,
+            ...(previousError ? { previousError } : {}),
           });
         }
       } catch (error) {
         // recorded below as deterministic, so this is the one time the user is
         // told why the source is missing.
         if (error instanceof ProbeFailedError) {
-          logger.warn`${error.message}`;
+          logger.with({ [ONE_SHOT_WARNING_PROPERTY]: true })
+            .warn`${error.message}`;
         }
         let failFp: string;
         try {
@@ -855,10 +878,13 @@ export class ReconcileFromDiskService {
           | "vault"
           | "datastore"
           | "report"
-          | "webhook";
+          | "webhook"
+          | "auditSink"
+          | "eventSource";
         typeNormalized: string;
         bundlePath: string;
         fingerprint: string;
+        bundleKept?: boolean;
       }
       | null
     >;
@@ -873,6 +899,7 @@ export class ReconcileFromDiskService {
           this.repository,
           this.bundleProber,
           createDenoInfoModuleGraphReader,
+          VERSION,
         );
       case "vaults":
         return new ExtensionLoader(
@@ -883,6 +910,7 @@ export class ReconcileFromDiskService {
           this.repository,
           this.bundleProber,
           createDenoInfoModuleGraphReader,
+          VERSION,
         );
       case "datastores":
         return new ExtensionLoader(
@@ -893,6 +921,7 @@ export class ReconcileFromDiskService {
           this.repository,
           this.bundleProber,
           createDenoInfoModuleGraphReader,
+          VERSION,
         );
       case "reports":
         return new ExtensionLoader(
@@ -903,6 +932,7 @@ export class ReconcileFromDiskService {
           this.repository,
           this.bundleProber,
           createDenoInfoModuleGraphReader,
+          VERSION,
         );
       case "webhooks":
         return new ExtensionLoader(
@@ -913,6 +943,29 @@ export class ReconcileFromDiskService {
           this.repository,
           this.bundleProber,
           createDenoInfoModuleGraphReader,
+          VERSION,
+        );
+      case "auditSinks":
+        return new ExtensionLoader(
+          this.denoRuntime,
+          auditSinkKindAdapter,
+          this.repoDir,
+          undefined,
+          this.repository,
+          this.bundleProber,
+          createDenoInfoModuleGraphReader,
+          VERSION,
+        );
+      case "eventSources":
+        return new ExtensionLoader(
+          this.denoRuntime,
+          eventSourceKindAdapter,
+          this.repoDir,
+          undefined,
+          this.repository,
+          this.bundleProber,
+          createDenoInfoModuleGraphReader,
+          VERSION,
         );
     }
   }
@@ -924,6 +977,8 @@ export class ReconcileFromDiskService {
       "datastore",
       "report",
       "webhook",
+      "auditSink",
+      "eventSource",
     ];
     this.repository.setLayoutVersion(BUNDLE_LAYOUT_VERSION);
     for (const kind of kinds) {

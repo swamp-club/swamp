@@ -364,6 +364,55 @@ Deno.test("rename: creates new entry and tombstones old", async () => {
   assertEquals(content, TEST_CONTENT);
 });
 
+Deno.test("rename: a name already renamed is refused naming its current name, and nothing changes (swamp-club#6508)", async () => {
+  const { repo } = createRepo();
+  const rename = async (from: string, to: string) =>
+    await repo.rename(TEST_TYPE, TEST_MODEL_ID, from, to);
+  const versionsOf = async (name: string) =>
+    await repo.listVersions(TEST_TYPE, TEST_MODEL_ID, name);
+  await repo.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    createTestData({ name: "old" }),
+    TEST_CONTENT,
+  );
+  await rename("old", "mid");
+  await rename("mid", "now");
+  const before = [await versionsOf("old"), await versionsOf("mid")];
+  for (const name of ["old", "mid"]) {
+    await assertRejects(
+      () => rename(name, "other"),
+      Error,
+      `Data "${name}" is already renamed to "now". Rename "now" instead`,
+    );
+  }
+  assertEquals(await versionsOf("other"), []);
+  assertEquals([await versionsOf("old"), await versionsOf("mid")], before);
+
+  await rename("now", "other");
+  assertEquals(
+    await repo.getContent(TEST_TYPE, TEST_MODEL_ID, "other"),
+    TEST_CONTENT,
+  );
+});
+
+Deno.test("rename: a renamed name whose new name was deleted is refused (swamp-club#6508)", async () => {
+  const { repo } = createRepo();
+  await repo.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    createTestData({ name: "old" }),
+    TEST_CONTENT,
+  );
+  await repo.rename(TEST_TYPE, TEST_MODEL_ID, "old", "new");
+  await repo.delete(TEST_TYPE, TEST_MODEL_ID, "new");
+  await assertRejects(
+    async () => await repo.rename(TEST_TYPE, TEST_MODEL_ID, "old", "other"),
+    Error,
+    'Data "old" is already deleted or renamed',
+  );
+});
+
 Deno.test("findAllGlobal: reports the rename markers it walks past", async () => {
   const { repo } = createRepo();
   await repo.save(
@@ -841,4 +890,175 @@ Deno.test("save: after a delete marker a name may be written as another kind (sw
     TEST_CONTENT,
   );
   assertEquals(version, 3);
+});
+
+function specData(specName: string): Data {
+  return Data.create({
+    name: "x",
+    contentType: "application/json",
+    lifetime: "infinite",
+    garbageCollection: 5,
+    tags: { type: "resource", specName, modelName: "test-model" },
+    ownerDefinition: { ownerType: "model-method", ownerRef: "test-ref" },
+  });
+}
+
+Deno.test("InMemoryUnifiedDataRepository.findSpecLatestForModelSync: each spec of a name reads its newest version, until a deletion marker", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+  const type = ModelType.create("test/type");
+  const content = new TextEncoder().encode("{}");
+  const specVersions = () =>
+    repo.findSpecLatestForModelSync(type, "m").map((d) => [
+      d.version,
+      d.tags["specName"],
+    ]).sort((a, b) => Number(a[0]) - Number(b[0]));
+
+  await repo.save(type, "m", specData("metrics"), content);
+  await repo.save(type, "m", specData("metrics"), content);
+  await repo.save(type, "m", specData("server"), content);
+  assertEquals(specVersions(), [[2, "metrics"], [3, "server"]]);
+
+  const server = (await repo.findByName(type, "m", "x"))!;
+  await repo.save(
+    type,
+    "m",
+    server.withDeletionMarker({ version: 4 }),
+    content,
+  );
+  await repo.save(type, "m", specData("server"), content);
+  assertEquals(specVersions(), [[5, "server"]]);
+});
+
+Deno.test("InMemoryUnifiedDataRepository.findSpecLatestForModelSync: a deferred version below a later latest is not read", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+  const type = ModelType.create("test/type");
+  const content = new TextEncoder().encode("{}");
+  const specVersions = () =>
+    repo.findSpecLatestForModelSync(type, "m").map((d) => [
+      d.version,
+      d.tags["specName"],
+    ]).sort((a, b) => Number(a[0]) - Number(b[0]));
+
+  await repo.save(type, "m", specData("metrics"), content);
+  const receipt = await repo.saveDeferred(
+    type,
+    "m",
+    specData("server"),
+    content,
+  );
+  await repo.save(type, "m", specData("metrics"), content);
+  assertEquals(specVersions(), [[3, "metrics"]]);
+
+  await repo.rollbackVersions([receipt]);
+  assertEquals(specVersions(), [[3, "metrics"]]);
+});
+
+Deno.test("InMemoryUnifiedDataRepository.findSpecLatestForModelSync: a version that reuses the number of a deferred version its name's delete removed reads as an older spec", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+  const type = ModelType.create("test/type");
+  const content = new TextEncoder().encode("{}");
+
+  await repo.saveDeferred(type, "m", specData("metrics"), content);
+  await repo.delete(type, "m", "x");
+  const { version } = await repo.save(type, "m", specData("metrics"), content);
+  assertEquals(version, 1);
+  await repo.save(type, "m", specData("server"), content);
+
+  assertEquals(
+    repo.findSpecLatestForModelSync(type, "m").map((d) => [
+      d.version,
+      d.tags["specName"],
+    ]).sort((a, b) => Number(a[0]) - Number(b[0])),
+    [[1, "metrics"], [2, "server"]],
+  );
+});
+
+function cappedSpecData(specName: string, garbageCollection: number): Data {
+  return Data.create({
+    name: "x",
+    contentType: "application/json",
+    lifetime: "infinite",
+    garbageCollection,
+    tags: { type: "resource", specName },
+    ownerDefinition: { ownerType: "model-method", ownerRef: "test-ref" },
+  });
+}
+
+Deno.test("collectGarbage: keeps another spec's newest version that the N newest of the name push out", async () => {
+  const { repo } = createRepo();
+  await repo.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    cappedSpecData("metrics", 3),
+    TEST_CONTENT,
+  );
+  for (let i = 0; i < 4; i++) {
+    await repo.save(
+      TEST_TYPE,
+      TEST_MODEL_ID,
+      cappedSpecData("server", 3),
+      TEST_CONTENT,
+    );
+  }
+
+  const result = await repo.collectGarbage(TEST_TYPE, TEST_MODEL_ID);
+
+  assertEquals(result.versionsRemoved, 1);
+  assertEquals(
+    await repo.listVersions(TEST_TYPE, TEST_MODEL_ID, "x"),
+    [1, 3, 4, 5],
+  );
+});
+
+Deno.test("save: write-time pruning keeps another spec's newest version until that spec writes again", async () => {
+  const repo = new InMemoryUnifiedDataRepository(
+    new CatalogStore(":memory:"),
+    undefined,
+    undefined,
+    true,
+  );
+  await repo.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    cappedSpecData("metrics", 3),
+    TEST_CONTENT,
+  );
+  for (let i = 0; i < 4; i++) {
+    await repo.save(
+      TEST_TYPE,
+      TEST_MODEL_ID,
+      cappedSpecData("server", 3),
+      TEST_CONTENT,
+    );
+  }
+  assertEquals(
+    await repo.listVersions(TEST_TYPE, TEST_MODEL_ID, "x"),
+    [1, 3, 4, 5],
+  );
+
+  await repo.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    cappedSpecData("metrics", 3),
+    TEST_CONTENT,
+  );
+
+  assertEquals(
+    await repo.listVersions(TEST_TYPE, TEST_MODEL_ID, "x"),
+    [4, 5, 6],
+  );
+});
+
+Deno.test("InMemoryUnifiedDataRepository.olderSpecLatestVersions: each other spec's newest version below its name's latest", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+  const type = ModelType.create("test/type");
+  const content = new TextEncoder().encode("{}");
+
+  await repo.save(type, "m", specData("server"), content);
+  await repo.save(type, "m", specData("server"), content);
+  await repo.save(type, "m", specData("metrics"), content);
+
+  assertEquals(await repo.olderSpecLatestVersions(type, "m"), [
+    { dataName: "x", version: 2 },
+  ]);
 });

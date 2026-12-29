@@ -17,14 +17,22 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { join, resolve, SEPARATOR } from "@std/path";
-import { getLogger } from "@logtape/logtape";
-import { Definition } from "../definitions/definition.ts";
 import {
-  extensionDependencyName,
-  parseExtensionManifest,
-} from "../extensions/extension_manifest.ts";
+  DefinitionNameTakenError,
+  MAX_CREATE_ATTEMPTS,
+} from "../definitions/definition_name_taken.ts";
+import { UserError } from "../errors.ts";
+import {
+  type DefinitionSecrets,
+  definitionSecrets,
+  refuseSaveInRun,
+} from "./definition_approval.ts";
+import { currentConfinement } from "./caller_access.ts";
+import { getLogger } from "@logtape/logtape";
+import { hostname } from "node:os";
+import { Definition } from "../definitions/definition.ts";
 import type {
+  DataHandle,
   InvocationTracking,
   MethodContext,
   ModelDefinition,
@@ -34,12 +42,24 @@ import type {
   RunModelResult,
 } from "./model.ts";
 import { ModelType } from "./model_type.ts";
-import type { MethodExecutionService } from "./method_execution_service.ts";
+import {
+  type MethodExecutionService,
+  recoveredDataHandles,
+} from "./method_execution_service.ts";
+import type { WrittenVersion } from "../datastore/datastore_sync_service.ts";
+import {
+  type LentLocks,
+  type LockHolderMarker,
+  processLockHolderMarker,
+} from "../datastore/lock_holder_marker.ts";
 import { findDefinitionByIdOrName } from "./model_lookup.ts";
 import { modelRegistry } from "./model.ts";
 import { resolveModelType } from "../extensions/extension_auto_resolver.ts";
 import { getAutoResolver } from "../extensions/auto_resolver_context.ts";
 import { buildMethodContext } from "./method_context.ts";
+import { ActiveRun } from "./active_run.ts";
+import { cancelCause } from "./cancel_cause.ts";
+import type { RunTrackerRepository } from "./run_tracker_repository.ts";
 import type { CommonMethodContextDeps } from "./method_context.ts";
 import { getObjectShape, isRecordSchema } from "./zod_type_coercion.ts";
 import {
@@ -60,6 +80,15 @@ import {
 import { RunSensitiveValues } from "../secrets/run_sensitive_values.ts";
 import type { SecretBagRegistry } from "../vaults/secret_bag_registry.ts";
 import { VaultSecretBag } from "../vaults/vault_secret_bag.ts";
+import {
+  creationTagsRefusal,
+  unheldCreationTags,
+  unheldCreationTagsText,
+} from "./creation_tags.ts";
+import type { SecretRedactor } from "../secrets/mod.ts";
+import { checkStepAccess } from "../vaults/run_vault_access.ts";
+import type { StepAccessTarget } from "../vaults/run_step_access.ts";
+import type { RunTargetPolicy } from "./worker_run_targets.ts";
 import { InputValidationService } from "../inputs/input_validation_service.ts";
 import {
   extractSensitiveFieldValues,
@@ -76,6 +105,7 @@ import { attachBindingProvenance } from "../expressions/splice_origin.ts";
 import {
   type BehaviorWords,
   markModelWording,
+  type WordedText,
   wordedText,
 } from "../behavior_wording.ts";
 
@@ -94,9 +124,49 @@ function wordedFailure(
   };
 }
 
+function notInstalledHint(type: string): string {
+  if (!ModelType.isUserNamespace(type)) return "";
+  return " If the repository's lockfile lists the extension that provides it, " +
+    "run 'swamp extension install' to restore it. Otherwise install that " +
+    "extension, and list it under dependencies in the calling extension's " +
+    "manifest.yaml so a pull installs it.";
+}
+
+/** a workflow step's lock hook satisfies this, so steps hand in their own */
+export interface NestedRunLockResult {
+  /** pushes the given versions under the lock, then releases it */
+  flush: (written?: readonly WrittenVersion[]) => Promise<void>;
+  heldLockIds?: readonly string[];
+  lentLocks?: LentLocks;
+  leaseLost?: AbortSignal;
+}
+
+export type NestedRunLock = (
+  modelType: string,
+  modelId: string,
+  step?: { readonly methodName: string; readonly behaviorName: string },
+  signal?: AbortSignal,
+) => Promise<NestedRunLockResult>;
+
 export interface ModelInvocationServiceDeps {
   executionService: MethodExecutionService;
+  /**
+   * takes the target's per-behavior lock; absent, nested runs take none, which
+   * only built-in runs whose models never call runModel may rely on
+   */
+  nestedRunLock?: NestedRunLock;
+  lockHolderMarker?: Pick<LockHolderMarker, "holdsModel" | "runHolding">;
   commonDeps: CommonMethodContextDeps;
+  /**
+   * gives each nested run a tracker row of its own, so the cleanup of a dead
+   * process settles a nested record as it does any other run
+   */
+  runTracker?: Pick<
+    RunTrackerRepository,
+    "register" | "heartbeat" | "complete"
+  >;
+  /** the serve instance driving the caller, carried on its nested runs' rows */
+  instanceId?: string;
   evaluationService: Pick<
     ExpressionEvaluationService,
     | "hasDefinitionExpressions"
@@ -106,7 +176,6 @@ export interface ModelInvocationServiceDeps {
     | "secretLoader"
   >;
   repoDir: string;
-  pulledExtensionsRoot?: string;
 }
 
 function isRunModelByType(
@@ -127,6 +196,60 @@ function isResolveSuccess(r: ResolveResult): r is ResolveSuccess {
   return r.ok && "definition" in r;
 }
 
+/**
+ * ephemeral data is never published; a failed method's handles can come from
+ * extension code, so a missing metadata must not throw before the lock's flush
+ */
+function writtenVersionsOf(
+  handles: readonly DataHandle[],
+  modelType: string,
+  modelId: string,
+): WrittenVersion[] {
+  return handles
+    .filter((handle) => handle.metadata?.lifetime !== "ephemeral")
+    .map((handle) => ({
+      modelType,
+      modelId,
+      dataName: handle.name,
+      version: handle.version,
+      dataId: handle.dataId,
+    }));
+}
+
+function failureOf(error: unknown): RunModelResult {
+  return {
+    ok: false,
+    error: {
+      message: error instanceof Error ? error.message : String(error),
+      stack: error instanceof Error ? error.stack : undefined,
+    },
+  };
+}
+
+/** the definition is a plain file, and its tags reach the data it writes */
+function secretTagRefusal(
+  tags: Record<string, string> | undefined,
+  redactor: SecretRedactor | undefined,
+): WordedText | undefined {
+  const key = Object.entries(tags ?? {}).find(([, value]) =>
+    redactor !== undefined && redactor.redactStored(value) !== value
+  )?.[0];
+  return key === undefined
+    ? undefined
+    : wordedText(() =>
+      `Tag '${key}' from definitionTags holds a sensitive value, which a tag cannot store.`
+    );
+}
+
+/** source marks the caller's step output, which a nested run's data is not */
+function nestedTagOverrides(
+  callerTags: Readonly<Record<string, string>> | undefined,
+): Record<string, string> | undefined {
+  if (callerTags === undefined) return undefined;
+  const { source: _source, ...inherited } = callerTags;
+  return inherited;
+}
+
 function ancestorKey(modelType: string, method: string): string {
   return `${modelType}::${method}`;
 }
@@ -136,12 +259,22 @@ interface RoutedArgs {
   methodArgs: Record<string, unknown>;
 }
 
+/** a name every object inherits, such as constructor, is no method */
+function ownMethod(
+  modelDef: ModelDefinition,
+  name: string,
+): ModelDefinition["methods"][string] | undefined {
+  return Object.hasOwn(modelDef.methods, name)
+    ? modelDef.methods[name]
+    : undefined;
+}
+
 function routeArguments(
   args: Record<string, unknown>,
   methodName: string,
   modelDef: ModelDefinition,
 ): RoutedArgs | RunModelResult {
-  const method = modelDef.methods[methodName];
+  const method = ownMethod(modelDef, methodName);
   if (!method) {
     return wordedFailure((w) =>
       `Method "${methodName}" not found on ${w.noun} type "${modelDef.type.normalized}".`
@@ -166,7 +299,10 @@ function routeArguments(
   const unknownKeys: string[] = [];
 
   for (const [key, value] of Object.entries(args)) {
-    if (methodKeys.has(key)) {
+    // assigning it would replace the object's prototype, not add an argument
+    if (key === "__proto__") {
+      unknownKeys.push(key);
+    } else if (methodKeys.has(key)) {
       methodArgs[key] = value;
     } else if (globalKeys.has(key)) {
       globalArgs[key] = value;
@@ -189,6 +325,23 @@ function routeArguments(
   }
 
   return { globalArgs, methodArgs };
+}
+
+function targetTypeRefusal(
+  targets: RunTargetPolicy | undefined,
+  modelType: string,
+): RunModelResult | undefined {
+  switch (targets?.refusal(modelType)) {
+    case "hidden":
+      return wordedFailure((w) =>
+        `A method on a remote worker cannot run swamp's own ${w.noun} type "${modelType}".`
+      );
+    case "refused":
+      return wordedFailure((w) =>
+        `A method on a remote worker cannot run ${w.noun} type "${modelType}" on the orchestrator. ` +
+        `Run the command in the method itself, or in a workflow step placed on a worker.`
+      );
+  }
 }
 
 function isRoutedArgs(
@@ -250,6 +403,7 @@ export class ModelInvocationService {
       breadthCounter: { count: 0 },
     };
     const tracking = callerContext._invocationTracking;
+    const { targets } = tracking;
 
     if (tracking.depth >= MAX_INVOCATION_DEPTH) {
       return wordedFailure((w) =>
@@ -272,16 +426,74 @@ export class ModelInvocationService {
 
     if (isRunModelByType(options)) {
       methodName = options.method;
-      const resolved = await this.#resolveByType(options);
+      const outOfReach = targetTypeRefusal(targets, options.modelType);
+      if (outOfReach) return outOfReach;
+      const tagsRefusal = creationTagsRefusal(
+        options.definitionTags,
+        () => "definitionTags",
+      ) ?? secretTagRefusal(
+        options.definitionTags,
+        callerContext.redactor ?? this.#deps.commonDeps.redactor,
+      );
+      if (tagsRefusal) {
+        return {
+          ok: false,
+          error: markModelWording(
+            { message: tagsRefusal.text },
+            tagsRefusal.modelText,
+          ),
+        };
+      }
+      // before the lookup, which saves a new definition under the name
+      const accessTarget = (tags: Record<string, string>) => ({
+        kind: "behavior" as const,
+        name: options.name,
+        modelType: ModelType.create(options.modelType).normalized,
+        tags,
+        methodName: options.method,
+        typeExecution: true,
+      });
+      const creationTarget = () => ({
+        ...accessTarget(options.definitionTags ?? {}),
+        createdTags: options.definitionTags,
+      });
+      let judged: "existing" | "created" | undefined;
+      const refused = await this.#refusedStep(async () => {
+        const found = await this.#deps.commonDeps.definitionRepository
+          .findByNameGlobal(options.name);
+        judged = found ? "existing" : "created";
+        return found ? accessTarget(found.definition.tags) : creationTarget();
+      });
+      if (refused) return refused;
+      const resolved = await this.#resolveByType(
+        options,
+        async (existing) =>
+          judged === (existing ? "existing" : "created")
+            ? null
+            : await this.#refusedStep(() =>
+              existing ? accessTarget(existing.tags) : creationTarget()
+            ),
+        targets,
+      );
       if (!isResolveSuccess(resolved)) return resolved as RunModelResult;
       definition = resolved.definition;
       modelDef = resolved.modelDef;
     } else {
       methodName = options.method;
-      const resolved = await this.#resolveByDefinition(options);
+      const resolved = await this.#resolveByDefinition(options, targets);
       if (!isResolveSuccess(resolved)) return resolved as RunModelResult;
       definition = resolved.definition;
       modelDef = resolved.modelDef;
+      const target = resolved.definition;
+      const refused = await this.#refusedStep(() => ({
+        kind: "behavior",
+        name: target.name,
+        modelType: resolved.modelDef.type.normalized,
+        tags: target.tags,
+        methodName: options.method,
+        typeExecution: false,
+      }));
+      if (refused) return refused;
     }
 
     const targetType = modelDef.type.normalized;
@@ -296,12 +508,6 @@ export class ModelInvocationService {
         },
       };
     }
-
-    const authError = await this.#checkAuthorization(
-      callerContext,
-      modelDef,
-    );
-    if (authError) return authError;
 
     callerContext.onEvent?.({
       type: "nested_model_invocation",
@@ -320,6 +526,7 @@ export class ModelInvocationService {
       depth: tracking.depth + 1,
       ancestors: childAncestors,
       breadthCounter: tracking.breadthCounter,
+      ...(targets ? { targets } : {}),
     };
 
     let routedGlobalArgs: Record<string, unknown> = {};
@@ -332,8 +539,42 @@ export class ModelInvocationService {
         routed.globalArgs,
       );
       if (refused) return refused;
+      // a definition's settings are its author's, not the asker's
+      if (
+        currentConfinement() !== undefined &&
+        Object.keys(routed.globalArgs).length > 0
+      ) {
+        return {
+          ok: false,
+          error: {
+            message:
+              `asCaller.runModel cannot change the settings of '${definition.name}': ${
+                Object.keys(routed.globalArgs).join(", ")
+              }`,
+          },
+        };
+      }
       routedGlobalArgs = routed.globalArgs;
       routedMethodArgs = routed.methodArgs;
+    }
+
+    let secretsOf: DefinitionSecrets;
+    try {
+      secretsOf = await definitionSecrets(
+        modelDef,
+        definition,
+        Object.keys(routedGlobalArgs).length > 0
+          ? {
+            altered: {
+              reason: "this call changes its settings",
+              remedy: "Leave out the arguments that are its settings.",
+            },
+          }
+          : {},
+      );
+    } catch (error) {
+      if (!(error instanceof UserError)) throw error;
+      return { ok: false, error: { message: error.message } };
     }
 
     const redactor = callerContext.redactor ?? this.#deps.commonDeps.redactor;
@@ -353,6 +594,7 @@ export class ModelInvocationService {
         // typed-secrets option, so every reference is checked anew and no
         // caller sentinel is shared
         callerContext.vaultSecrets?.registry.independent(),
+        secretsOf,
       );
       childDefinition = resolved.definition;
       secretBag = resolved.secretBag;
@@ -371,66 +613,212 @@ export class ModelInvocationService {
       };
     }
 
-    const childContext = buildMethodContext(
-      // buildMethodContext takes the redactor only from the common deps.
-      { ...this.#deps.commonDeps, redactor },
-      {
-        signal: callerContext.signal,
-        repoDir: this.#deps.repoDir,
-        modelType: modelDef.type,
-        modelId: childDefinition.id,
-        globalArgs: childDefinition.globalArguments,
-        definition: {
-          id: childDefinition.id,
-          name: childDefinition.name,
-          version: childDefinition.version,
-          tags: childDefinition.tags ?? {},
-        },
-        methodName,
-        logger: getLogger([
-          "swamp",
-          "model",
-          "run",
-          childDefinition.name,
-          methodName,
-        ]),
-        extensionFilesRoot: modelDef.extensionFilesRoot,
-        // The nested run's own vault values; the caller's bag is never passed.
-        vaultSecrets: secretBag,
-      },
+    // a scope that already holds the target (a self-call, or a call back into
+    // an ancestor's behavior) runs under that lock; taking it again would wait
+    // on ourselves
+    const marker = this.#deps.lockHolderMarker ?? processLockHolderMarker;
+    const target = { modelType: targetType, modelId: childDefinition.id };
+    let lock: NestedRunLockResult | undefined;
+    if (
+      this.#deps.nestedRunLock !== undefined &&
+      !marker.holdsModel(target.modelType, target.modelId)
+    ) {
+      try {
+        lock = await this.#deps.nestedRunLock(
+          target.modelType,
+          target.modelId,
+          { methodName, behaviorName: childDefinition.name },
+          callerContext.signal,
+        );
+      } catch (error) {
+        return failureOf(error);
+      }
+    }
+    const signal = lock?.leaseLost === undefined
+      ? callerContext.signal
+      : AbortSignal.any([callerContext.signal, lock.leaseLost]);
+
+    const inheritedTagOverrides = nestedTagOverrides(
+      callerContext.tagOverrides,
     );
-    childContext._invocationTracking = childTracking;
 
-    const callerModelDef = modelRegistry.get(callerContext.modelType);
-    childContext._invocationProvenance = {
-      triggeredBy: "model",
-      parentOutputId: callerContext._currentOutputId,
-      callerExtension: callerModelDef?.extensionName,
-    };
-
-    try {
-      const result = await this.#deps.executionService.executeWorkflow(
-        childDefinition,
-        modelDef,
-        methodName,
-        childContext,
+    // built inside the run so nothing can throw between the lock and its flush
+    const run = async () => {
+      const childContext = buildMethodContext(
+        // buildMethodContext takes the redactor only from the common deps.
+        { ...this.#deps.commonDeps, redactor },
         {
-          secretLoader: this.#deps.evaluationService.secretLoader(redactor),
-          unreadReferences: sensitiveValues,
-          argumentProvenance,
+          signal,
+          repoDir: this.#deps.repoDir,
+          modelType: modelDef.type,
+          modelId: childDefinition.id,
+          globalArgs: childDefinition.globalArguments,
+          definition: {
+            id: childDefinition.id,
+            name: childDefinition.name,
+            version: childDefinition.version,
+            tags: childDefinition.tags ?? {},
+          },
+          methodName,
+          logger: getLogger([
+            "swamp",
+            "model",
+            "run",
+            childDefinition.name,
+            methodName,
+          ]),
+          extensionFilesRoot: modelDef.extensionFilesRoot,
+          // The nested run's own vault values; the caller's bag is never passed.
+          vaultSecrets: secretBag,
+          runtimeTags: callerContext.runtimeTags,
+          ...(callerContext.wokenChain !== undefined
+            ? { wokenChain: callerContext.wokenChain }
+            : {}),
+          initiatedBy: callerContext.initiatedBy,
+          tagOverrides: inheritedTagOverrides,
+          calledBy: Object.freeze({
+            kind: "behavior" as const,
+            modelType: callerContext.modelType.normalized,
+            modelName: callerContext.definition.name,
+            method: callerContext.methodName,
+          }),
         },
       );
+      childContext._invocationTracking = childTracking;
 
-      return { ok: true, resources: result.dataHandles ?? [] };
+      const callerModelDef = modelRegistry.get(callerContext.modelType);
+      childContext._invocationProvenance = {
+        triggeredBy: "model",
+        parentOutputId: callerContext._currentOutputId,
+        callerExtension: callerModelDef?.extensionName,
+        initiatedBy: inheritedTagOverrides?.initiatedBy,
+        workflowId: inheritedTagOverrides?.workflowId,
+        workflowRunId: inheritedTagOverrides?.workflowRunId,
+        stepName: inheritedTagOverrides?.step,
+      };
+
+      const row = this.#trackNestedRun(childContext, {
+        modelType: modelDef.type.normalized,
+        definitionId: childDefinition.id,
+        methodName,
+        initiatedBy: inheritedTagOverrides?.initiatedBy,
+      });
+      let result: Awaited<
+        ReturnType<MethodExecutionService["executeWorkflow"]>
+      >;
+      try {
+        result = await this.#deps.executionService.executeWorkflow(
+          childDefinition,
+          modelDef,
+          methodName,
+          childContext,
+          {
+            secretLoader: this.#deps.evaluationService.secretLoader(redactor)
+              .scopedTo(secretsOf),
+            unreadReferences: sensitiveValues,
+            argumentProvenance,
+          },
+        );
+      } catch (error) {
+        if (signal.aborted) {
+          row.complete("cancelled", cancelCause(signal));
+        } else {
+          row.complete("failed");
+        }
+        throw error;
+      }
+      row.complete("completed");
+      return result;
+    };
+    if (lock === undefined) {
+      try {
+        const result = await run();
+        return { ok: true, resources: result.dataHandles ?? [] };
+      } catch (error) {
+        return failureOf(error);
+      }
+    }
+
+    let handles: DataHandle[];
+    let outcome: RunModelResult;
+    try {
+      const result = await marker.runHolding(
+        lock.lentLocks ?? lock.heldLockIds ?? [],
+        run,
+        [target],
+      );
+      handles = result.dataHandles ?? [];
+      outcome = { ok: true, resources: handles };
     } catch (error) {
-      return {
-        ok: false,
-        error: {
-          message: error instanceof Error ? error.message : String(error),
-          stack: error instanceof Error ? error.stack : undefined,
-        },
+      handles = recoveredDataHandles(error);
+      outcome = failureOf(error);
+    }
+    try {
+      await lock.flush(
+        writtenVersionsOf(handles, target.modelType, target.modelId),
+      );
+    } catch (error) {
+      if (outcome.ok) return failureOf(error);
+      // the method's own failure is what the caller must see
+      logger.error("Publishing a failed nested run's data failed: {message}", {
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return outcome;
+  }
+
+  #trackNestedRun(
+    childContext: MethodContext,
+    run: {
+      modelType: string;
+      definitionId: string;
+      methodName: string;
+      initiatedBy?: string;
+    },
+  ): {
+    complete(
+      status: "completed" | "failed" | "cancelled",
+      reason?: string,
+    ): void;
+  } {
+    const tracker = this.#deps.runTracker;
+    let rowId: string | undefined;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    if (tracker !== undefined) {
+      childContext._registerNestedRun = (outputId) => {
+        tracker.register(ActiveRun.createModelMethodRun({
+          triggeredBy: "model",
+          ...run,
+          id: outputId,
+          pid: Deno.pid,
+          hostname: hostname(),
+          instanceId: this.#deps.instanceId,
+        }));
+        rowId = outputId;
+        heartbeat = setInterval(() => {
+          try {
+            tracker.heartbeat(outputId);
+          } catch {
+            // a missed heartbeat is not fatal
+          }
+        }, 30_000);
       };
     }
+    return {
+      complete(status, reason) {
+        clearInterval(heartbeat);
+        if (tracker === undefined || rowId === undefined) return;
+        // the run's own outcome stands; a row left running is settled once its process is gone
+        try {
+          tracker.complete(rowId, status, reason);
+        } catch (error) {
+          logger.warn("Could not complete nested run {runId}: {error}", {
+            runId: rowId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      },
+    };
   }
 
   /**
@@ -445,7 +833,8 @@ export class ModelInvocationService {
     routedGlobalArgs: Record<string, unknown>,
     routedMethodArgs: Record<string, unknown>,
     redactor: MethodContext["redactor"],
-    registry?: SecretBagRegistry,
+    registry: SecretBagRegistry | undefined,
+    secretsOf: DefinitionSecrets,
   ): Promise<{
     definition: Definition;
     secretBag: VaultSecretBag;
@@ -519,6 +908,7 @@ export class ModelInvocationService {
         runtimeContext,
         authoredExpressions,
         {
+          secretScope: secretsOf,
           secretBag: stepSecretBag,
           rawGlobalArguments: evaluatedDefinition.globalArguments,
           provenance: executedProvenance,
@@ -564,7 +954,7 @@ export class ModelInvocationService {
       const schemas = [
         [modelDef.globalArguments, resolvedDefinition.globalArguments],
         [
-          modelDef.methods[methodName]?.arguments,
+          ownMethod(modelDef, methodName)?.arguments,
           resolvedDefinition.getMethodArguments(methodName),
         ],
       ] as const;
@@ -586,12 +976,14 @@ export class ModelInvocationService {
 
   async #resolveByDefinition(
     options: RunModelByDefinition,
+    targets?: RunTargetPolicy,
   ): Promise<ResolveResult> {
     const lookup = await findDefinitionByIdOrName(
       this.#deps.commonDeps.definitionRepository,
       options.definition,
     );
-    if (!lookup) {
+    // a hidden target reads as missing
+    if (!lookup || targets?.refusal(lookup.type.normalized) === "hidden") {
       return {
         ok: false,
         error: {
@@ -600,17 +992,21 @@ export class ModelInvocationService {
       };
     }
 
+    const outOfReach = targetTypeRefusal(targets, lookup.type.normalized);
+    if (outOfReach) return outOfReach;
+
     const modelDef = await resolveModelType(
       lookup.type,
-      getAutoResolver(),
+      targets ? null : getAutoResolver(),
     );
     if (!modelDef) {
       return wordedFailure((w) =>
-        `${w.Noun} type "${lookup.type}" not found for definition "${options.definition}".`
+        `${w.Noun} type "${lookup.type}" not found for definition "${options.definition}".` +
+        notInstalledHint(lookup.type.normalized)
       );
     }
 
-    if (!modelDef.methods[options.method]) {
+    if (!ownMethod(modelDef, options.method)) {
       return wordedFailure((w) =>
         `Method "${options.method}" not found on ${w.noun} type "${modelDef.type.normalized}".`
       );
@@ -621,18 +1017,25 @@ export class ModelInvocationService {
 
   async #resolveByType(
     options: RunModelByType,
+    recheck: (
+      existing: Definition | undefined,
+    ) => Promise<RunModelResult | null>,
+    targets?: RunTargetPolicy,
+    mayCreate = false,
+    attempt = 1,
   ): Promise<ResolveResult> {
     const modelDef = await resolveModelType(
       options.modelType,
-      getAutoResolver(),
+      targets ? null : getAutoResolver(),
     );
     if (!modelDef) {
       return wordedFailure((w) =>
-        `${w.Noun} type "${options.modelType}" not found.`
+        `${w.Noun} type "${options.modelType}" not found.` +
+        notInstalledHint(options.modelType)
       );
     }
 
-    if (!modelDef.methods[options.method]) {
+    if (!ownMethod(modelDef, options.method)) {
       return wordedFailure((w) =>
         `Method "${options.method}" not found on ${w.noun} type "${options.modelType}".`
       );
@@ -640,10 +1043,25 @@ export class ModelInvocationService {
 
     const definitionRepo = this.#deps.commonDeps.definitionRepository;
     const existing = await definitionRepo.findByNameGlobal(options.name);
+    if (!existing && !mayCreate && definitionRepo.withCreateLock) {
+      try {
+        return await definitionRepo.withCreateLock(
+          options.name,
+          () => this.#resolveByType(options, recheck, targets, true),
+        );
+      } catch (error) {
+        return failureOf(error);
+      }
+    }
     let definition: Definition;
 
     if (existing) {
       if (existing.type.normalized !== modelDef.type.normalized) {
+        if (targets?.refusal(existing.type.normalized) === "hidden") {
+          return wordedFailure((w) =>
+            `The name "${options.name}" is not available for a ${w.noun} of type "${modelDef.type.normalized}".`
+          );
+        }
         return {
           ok: false,
           error: {
@@ -654,6 +1072,17 @@ export class ModelInvocationService {
         };
       }
       definition = existing.definition;
+      const refused = await recheck(definition);
+      if (refused) return refused;
+      const unheld = unheldCreationTags(
+        options.definitionTags,
+        definition.tags,
+      );
+      if (unheld.length > 0) {
+        logger.warn("{message}", {
+          message: unheldCreationTagsText(definition.name, unheld).text,
+        });
+      }
     } else {
       let globalArgs: Record<string, unknown> = {};
       if (options.arguments && Object.keys(options.arguments).length > 0) {
@@ -677,13 +1106,35 @@ export class ModelInvocationService {
           (e) => literalOccurrence(e.raw),
         ) as Record<string, unknown>;
       }
+      const uncreated = await recheck(undefined);
+      if (uncreated) return uncreated;
+      try {
+        refuseSaveInRun(modelDef, options.name);
+      } catch (error) {
+        return failureOf(error);
+      }
       definition = Definition.create({
         name: options.name,
         type: modelDef.type.normalized,
         typeVersion: modelDef.version,
+        tags: options.definitionTags && { ...options.definitionTags },
         globalArguments: globalArgs,
       });
-      await definitionRepo.save(modelDef.type, definition);
+      try {
+        await (definitionRepo.saveCreated
+          ? definitionRepo.saveCreated(modelDef.type, definition)
+          : definitionRepo.save(modelDef.type, definition));
+      } catch (error) {
+        if (!(error instanceof DefinitionNameTakenError)) throw error;
+        if (attempt === MAX_CREATE_ATTEMPTS) return failureOf(error);
+        return await this.#resolveByType(
+          options,
+          recheck,
+          targets,
+          true,
+          attempt + 1,
+        );
+      }
       logger
         .info`Auto-created definition ${options.name} for type ${options.modelType}`;
     }
@@ -691,99 +1142,16 @@ export class ModelInvocationService {
     return { ok: true, definition, modelDef };
   }
 
-  async #checkAuthorization(
-    callerContext: MethodContext,
-    targetModelDef: ModelDefinition,
+  async #refusedStep(
+    target: () => StepAccessTarget | Promise<StepAccessTarget>,
   ): Promise<RunModelResult | null> {
-    const callerModelDef = modelRegistry.get(callerContext.modelType);
-    if (!callerModelDef) return null;
-
-    if (!callerModelDef.extensionName) return null;
-
-    const targetType = targetModelDef.type.normalized;
-    if (!ModelType.isUserNamespace(targetType)) return null;
-
-    if (targetModelDef.extensionName === callerModelDef.extensionName) {
-      return null;
-    }
-
-    const callerDeps = await this.#loadExtensionDependencies(
-      callerModelDef.extensionName,
-    );
-    if (!callerDeps) {
-      logger
-        .warn`Authorization: could not load manifest for extension ${callerModelDef.extensionName} — rejecting cross-extension runModel call (fail-closed)`;
-      return {
-        ok: false,
-        error: {
-          message:
-            `Cannot verify dependencies for extension "${callerModelDef.extensionName}" — ` +
-            `manifest could not be loaded. Ensure the extension is properly installed.`,
-        },
-      };
-    }
-
-    const targetExtension = targetModelDef.extensionName;
-    if (!targetExtension) return null;
-
-    if (callerDeps.includes(targetExtension)) return null;
-
-    const callerCollective = ModelType.getUserNamespace(
-      callerModelDef.type.normalized,
-    );
-    const targetCollective = ModelType.getUserNamespace(targetType);
-    if (
-      callerCollective && targetCollective &&
-      callerCollective === targetCollective
-    ) {
-      return null;
-    }
-
-    return wordedFailure((w) =>
-      `Extension "${callerModelDef.extensionName}" cannot invoke ${w.noun} type ` +
-      `"${targetType}" from extension "${targetExtension}" — add ` +
-      `"${targetExtension}" to dependencies in manifest.yaml.`
-    );
-  }
-
-  #manifestCache = new Map<string, string[]>();
-
-  async #loadExtensionDependencies(
-    extensionName: string,
-  ): Promise<string[] | null> {
-    const cached = this.#manifestCache.get(extensionName);
-    if (cached) return cached;
-
-    if (
-      extensionName.includes("..") ||
-      extensionName.includes("\0") ||
-      extensionName.includes("\\")
-    ) {
-      return null;
-    }
-
     try {
-      const pulledRoot = this.#deps.pulledExtensionsRoot ?? join(
-        this.#deps.repoDir,
-        ".swamp",
-        "pulled-extensions",
-      );
-      const manifestPath = join(
-        pulledRoot,
-        extensionName,
-        "manifest.yaml",
-      );
-      const resolved = resolve(manifestPath);
-      if (!resolved.startsWith(resolve(pulledRoot) + SEPARATOR)) {
-        return null;
-      }
-      const content = await Deno.readTextFile(manifestPath);
-      const manifest = parseExtensionManifest(content);
-      const names = manifest.dependencies.map(extensionDependencyName);
-      this.#manifestCache.set(extensionName, names);
-      return names;
-    } catch {
+      await checkStepAccess(target);
       return null;
+    } catch (error) {
+      // a target that cannot be built refuses as a failed lookup would
+      const message = error instanceof Error ? error.message : String(error);
+      return { ok: false, error: { message } };
     }
   }
 }

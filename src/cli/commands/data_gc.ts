@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DataGcReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import {
@@ -86,6 +87,7 @@ export const dataGcCommand = withRemoteOptions(
         type: "data.gc",
         payload: { dryRun: !!options.dryRun },
       },
+      DataGcReplySchema,
     );
     const renderer = createDataGcRenderer(cliCtx.outputMode);
     renderer.handlers().completed({

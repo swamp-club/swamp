@@ -174,3 +174,67 @@ Deno.test("authorizeExpressionReferences: env without write is refused, and says
   );
   assertEquals(await check(ctx, { a: "${{ env.HOME }}" }), undefined);
 });
+
+Deno.test("authorizeExpressionReferences: data.lifecycleState reads its behavior's data, judged exactly as data.latest", async () => {
+  const denied = makeCtx([...ALLOW_ALL, DENY_PROD]);
+  const allowed = makeCtx(ALLOW_ALL);
+  for (
+    const [lifecycle, latest] of [
+      [
+        '${{ data.lifecycleState("prod-db") }}',
+        '${{ data.latest("prod-db", "s") }}',
+      ],
+      [
+        '${{ data.lifecycleState("dev-db") }}',
+        '${{ data.latest("dev-db", "s") }}',
+      ],
+      [
+        "${{ data.lifecycleState(inputs.name) }}",
+        "${{ data.latest(inputs.name, 's') }}",
+      ],
+    ]
+  ) {
+    for (const ctx of [denied.ctx, allowed.ctx]) {
+      assertEquals(
+        (await check(ctx, { a: lifecycle })) === undefined,
+        (await check(ctx, { a: latest })) === undefined,
+        lifecycle,
+      );
+    }
+  }
+  assert(
+    await check(denied.ctx, { a: '${{ data.lifecycleState("prod-db") }}' }),
+  );
+  assertEquals(
+    await check(allowed.ctx, { a: '${{ data.lifecycleState("prod-db") }}' }),
+    undefined,
+  );
+});
+
+Deno.test("authorizeExpressionReferences: a grant on one behavior's data allows data.lifecycleState of it, as for data.latest, not of others", async () => {
+  const { Definition } = await import("../../domain/definitions/definition.ts");
+  const { ModelType } = await import("../../domain/models/model_type.ts");
+  const type = ModelType.create("test/db");
+  const named = ["dev-db", "prod-db"].map((name) => ({
+    definition: Definition.create({ name }),
+    type,
+  }));
+  const { ctx: devOnly } = makeCtx([
+    grant({ resource: { kind: "data", pattern: "dev-*" } }),
+    grant({ resource: { kind: "model", pattern: "*" } }),
+  ]);
+  (devOnly.repoContext.definitionRepo as unknown as {
+    findAllGlobal: () => Promise<unknown>;
+  }).findAllGlobal = () => Promise.resolve(named);
+  const allowed = async (expr: string) =>
+    (await check(devOnly, { a: expr })) === undefined;
+  for (const name of ["dev-db", "prod-db"]) {
+    assertEquals(
+      await allowed(`\${{ data.lifecycleState("${name}") }}`),
+      await allowed(`\${{ data.latest("${name}", "s") }}`),
+      name,
+    );
+  }
+  assertEquals(await allowed('${{ data.lifecycleState("dev-db") }}'), true);
+  assertEquals(await allowed('${{ data.lifecycleState("prod-db") }}'), false);
+});

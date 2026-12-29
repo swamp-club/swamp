@@ -288,3 +288,41 @@ Deno.test("clearCommittedAtBoot: with no record left it removes nothing", async 
     assertEquals((await readUnpushedInterrupts(path)).present, true);
   });
 });
+
+Deno.test("markedRunsStillRunning: keeps a suspended run a shutdown cut work of off, and leaves one that only waits", async () => {
+  const wf = Workflow.create({
+    name: `wf-${crypto.randomUUID()}`,
+    jobs: [
+      Job.create({
+        name: "main",
+        steps: [
+          Step.create({ name: "s", task: StepTask.manualApproval("ok?") }),
+        ],
+      }),
+    ],
+  });
+  const suspended = (cut: boolean) => {
+    const run = WorkflowRun.create(wf);
+    run.start();
+    const step = run.jobs[0].steps[0];
+    step.start();
+    if (cut) step.failStoppedByAbort("aborted");
+    else step.waitForApproval("ok?");
+    run.suspend();
+    return run;
+  };
+  const cut = suspended(true);
+  const waiting = suspended(false);
+  const runs = [cut, waiting];
+
+  const found = await markedRunsStillRunning(
+    {
+      present: true,
+      runs: runs.map((run) => ({ runId: run.id, workflowId: wf.id })),
+    },
+    (_workflowId, runId) =>
+      Promise.resolve(runs.find((run) => run.id === runId) ?? null),
+  );
+
+  assertEquals(found.map(({ run }) => run.id), [cut.id]);
+});

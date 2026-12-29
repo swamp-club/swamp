@@ -24,6 +24,7 @@ import { ModelType } from "../models/model_type.ts";
 
 class MockDataRepository {
   findByName = () => Promise.resolve(null);
+  findAllForModel = (): Promise<Data[]> => Promise.resolve([]);
   findAllGlobal: () => Promise<
     Array<{ data: Data; modelType: ModelType; modelId: string }>
   > = () => Promise.resolve([]);
@@ -1004,4 +1005,252 @@ Deno.test("isExpired: workflow lifetime — not expired when workflowId missing"
   });
 
   assertEquals(await service.isExpired(data), false);
+});
+
+Deno.test("deleteVersionsBeyondDeclaredLimits: threads the cursor through the scan and reports more until it is spent", async () => {
+  const cursors: Array<string | undefined> = [];
+  const pages = ["p1", undefined];
+  const repo = Object.assign(new MockDataRepository(), {
+    collectDeclaredGarbageBatch: (options: { cursor?: string }) => {
+      cursors.push(options.cursor);
+      return Promise.resolve({
+        versionsRemoved: 4,
+        bytesReclaimed: 40,
+        touched: ["k"],
+        failed: 0,
+        cursor: pages.shift(),
+      });
+    },
+  });
+  const service = new DefaultDataLifecycleService(
+    repo as never,
+    new MockWorkflowRunRepository() as never,
+  );
+  const scan: { cursor?: string } = {};
+  const first = await service.deleteVersionsBeyondDeclaredLimits({
+    limit: 4,
+    scan,
+    now: 0,
+  });
+  const second = await service.deleteVersionsBeyondDeclaredLimits({
+    limit: 4,
+    scan,
+    now: 0,
+  });
+  assertEquals(cursors, [undefined, "p1"]);
+  assertEquals([first.more, second.more], [true, false]);
+  assertEquals(first.versionsDeleted, 4);
+  assertEquals(scan.cursor, undefined);
+});
+
+Deno.test("deleteVersionsBeyondDeclaredLimits: a repository that cannot page deletes nothing", async () => {
+  const service = new DefaultDataLifecycleService(
+    new MockDataRepository() as never,
+    new MockWorkflowRunRepository() as never,
+  );
+  assertEquals(
+    await service.deleteVersionsBeyondDeclaredLimits({
+      limit: 10,
+      scan: {},
+      now: 0,
+    }),
+    {
+      versionsDeleted: 0,
+      bytesReclaimed: 0,
+      touched: [],
+      failed: 0,
+      more: false,
+    },
+  );
+});
+
+function specVersion(
+  version: number,
+  specName: string,
+  lifetime: string,
+): Data {
+  return Data.create({
+    name: "x",
+    version,
+    contentType: "application/json",
+    lifetime: lifetime as never,
+    garbageCollection: 5,
+    tags: { type: "resource", specName },
+    ownerDefinition: { ownerType: "model-method", ownerRef: "test-ref" },
+    createdAt: new Date("2020-01-01T00:00:00Z"),
+  });
+}
+
+function twoSpecRepo(pending = false) {
+  const repo = new MockDataRepository();
+  const modelType = ModelType.create("test/model");
+  const versions = new Map([
+    [1, specVersion(1, "metrics", "infinite")],
+    [2, specVersion(2, "server", "1h")],
+  ]);
+  const floors: number[] = [];
+  repo.findAllGlobal = () =>
+    Promise.resolve([{ data: versions.get(2)!, modelType, modelId: "m1" }]);
+  repo.listVersions = () => Promise.resolve([1, 2]);
+  Object.assign(repo, {
+    findByName: (_t: ModelType, _m: string, _n: string, version: number) =>
+      Promise.resolve(versions.get(version) ?? null),
+    raiseVersionFloor: (_t: ModelType, _m: string, _n: string, v: number) => {
+      floors.push(v);
+      return Promise.resolve();
+    },
+    hasPendingVersions: () => Promise.resolve(pending),
+  });
+  const service = new DefaultDataLifecycleService(
+    repo as never,
+    new MockWorkflowRunRepository() as never,
+  );
+  return { repo, service, floors, modelType };
+}
+
+Deno.test("expiryOf - an expired spec over a live spec expires only its own versions", async () => {
+  const { service, modelType } = twoSpecRepo();
+  const latest = specVersion(2, "server", "1h");
+  const found = await service.expiryOf(modelType, "m1", latest);
+  assertEquals(found?.versions, [2]);
+  assertEquals(found?.specNames, ["server"]);
+  assertEquals(found?.reason, "duration-expired");
+});
+
+Deno.test("expiryOf - a name with an in-flight deferred write gets no partial expiry", async () => {
+  const { service, modelType } = twoSpecRepo(true);
+  const found = await service.expiryOf(
+    modelType,
+    "m1",
+    specVersion(2, "server", "1h"),
+  );
+  assertEquals(found, null);
+});
+
+Deno.test("expiryOf - a live latest returns null without reading older versions", async () => {
+  const { repo, service, modelType } = twoSpecRepo();
+  let listed = false;
+  repo.listVersions = () => {
+    listed = true;
+    return Promise.resolve([1, 2]);
+  };
+  const found = await service.expiryOf(
+    modelType,
+    "m1",
+    specVersion(2, "metrics", "infinite"),
+  );
+  assertEquals(found, null);
+  assertEquals(listed, false);
+});
+
+Deno.test("deleteExpiredData - deletes only the expired spec's versions, raising the floor first", async () => {
+  const { repo, service, floors } = twoSpecRepo();
+
+  const result = await service.deleteExpiredData();
+
+  assertEquals(floors, [2]);
+  assertEquals(repo.deleteCalls.map((call) => call.version), [2]);
+  assertEquals(result.dataEntriesExpired, 1);
+  assertEquals(result.versionsDeleted, 1);
+  assertEquals(result.expiredEntries[0].versionCount, 1);
+  assertEquals(result.expiredEntries[0].specNames, ["server"]);
+});
+
+Deno.test("deleteExpiredData - a dry run of a partial expiry matches the real pass and changes nothing", async () => {
+  const dry = twoSpecRepo();
+  const preview = await dry.service.findExpiredData();
+  const dryResult = await dry.service.deleteExpiredData({ dryRun: true });
+  assertEquals(dry.repo.deleteCalls, []);
+  assertEquals(dry.floors, []);
+
+  const real = twoSpecRepo();
+  const realResult = await real.service.deleteExpiredData();
+
+  assertEquals(preview.map((item) => item.versions), [[2]]);
+  assertEquals(dryResult.versionsDeleted, realResult.versionsDeleted);
+  assertEquals(dryResult.expiredEntries, realResult.expiredEntries);
+});
+
+function liveLatestRepo(
+  options: { olderLifetime?: string; pending?: boolean } = {},
+) {
+  const repo = new MockDataRepository();
+  const modelType = ModelType.create("test/model");
+  const versions = new Map([
+    [1, specVersion(1, "server", options.olderLifetime ?? "1h")],
+    [2, specVersion(2, "metrics", "infinite")],
+  ]);
+  const floors: number[] = [];
+  const reads: number[] = [];
+  repo.findAllGlobal = () =>
+    Promise.resolve([{ data: versions.get(2)!, modelType, modelId: "m1" }]);
+  repo.listVersions = () => Promise.resolve([1, 2]);
+  Object.assign(repo, {
+    findByName: (_t: ModelType, _m: string, _n: string, version: number) => {
+      reads.push(version);
+      return Promise.resolve(versions.get(version) ?? null);
+    },
+    raiseVersionFloor: (_t: ModelType, _m: string, _n: string, v: number) => {
+      floors.push(v);
+      return Promise.resolve();
+    },
+    hasPendingVersions: () => Promise.resolve(options.pending ?? false),
+    olderSpecLatestVersions: () =>
+      Promise.resolve([{ dataName: "x", version: 1 }]),
+  });
+  const service = new DefaultDataLifecycleService(
+    repo as never,
+    new MockWorkflowRunRepository() as never,
+  );
+  return { repo, service, floors, reads, modelType, latest: versions.get(2)! };
+}
+
+Deno.test("expiryOf - an expired older spec nominated under a live latest expires only its own versions", async () => {
+  const { service, modelType, latest } = liveLatestRepo();
+  const found = await service.expiryOf(modelType, "m1", latest, [1]);
+  assertEquals(found?.versions, [1]);
+  assertEquals(found?.specNames, ["server"]);
+  assertEquals(found?.reason, "duration-expired");
+});
+
+Deno.test("expiryOf - a nominee still live on disk keeps the name", async () => {
+  const { service, modelType, latest } = liveLatestRepo({
+    olderLifetime: "infinite",
+  });
+  assertEquals(await service.expiryOf(modelType, "m1", latest, [1]), null);
+});
+
+Deno.test("expiryOf - a live latest with no nominee reads nothing", async () => {
+  const { service, modelType, latest, reads } = liveLatestRepo();
+  assertEquals(await service.expiryOf(modelType, "m1", latest), null);
+  assertEquals(reads, []);
+});
+
+Deno.test("expiryOf - an expired nominee under a live latest waits for an in-flight deferred write", async () => {
+  const { service, modelType, latest } = liveLatestRepo({ pending: true });
+  assertEquals(await service.expiryOf(modelType, "m1", latest, [1]), null);
+});
+
+Deno.test("deleteExpiredData - an expired older spec under a live latest goes, the latest stays", async () => {
+  const { repo, service } = liveLatestRepo();
+
+  const preview = await service.findExpiredData();
+  const result = await service.deleteExpiredData();
+
+  assertEquals(preview.map((item) => item.versions), [[1]]);
+  assertEquals(repo.deleteCalls.map((call) => call.version), [1]);
+  assertEquals(result.dataEntriesExpired, 1);
+  assertEquals(result.expiredEntries[0].specNames, ["server"]);
+});
+
+Deno.test("deleteExpiredData - a failed nomination read still expires an expired latest", async () => {
+  const { repo, service } = twoSpecRepo();
+  Object.assign(repo, {
+    olderSpecLatestVersions: () => Promise.reject(new Error("catalog down")),
+  });
+
+  const result = await service.deleteExpiredData();
+
+  assertEquals(repo.deleteCalls.map((call) => call.version), [2]);
+  assertEquals(result.expiredEntries[0].specNames, ["server"]);
 });

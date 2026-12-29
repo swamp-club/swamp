@@ -108,6 +108,7 @@ trustedCollectives: # optional, default: ["swamp"]
   - swamp
   - myorg
 trustMemberCollectives: false # optional, default: false
+extensionInstallPolicy: trusted # optional, default: off
 resourceSize: # optional
   warnBytes: 67108864 # default 64 MiB: warn when one resource is larger
   maxBytes: 268435456 # unset by default: refuse a larger resource write
@@ -120,7 +121,10 @@ and ignored. Reads are guarded separately: a run that would exhaust memory
 loading oversized data fails naming the item and its size.
 
 `trustedCollectives` controls which extension collectives auto-resolve on first
-use. Only the first-party `swamp` collective is trusted by default.
+use. Only the first-party `swamp` collective is trusted by default. It limits
+explicit `extension pull`/`install`/`update` too only when
+`extensionInstallPolicy: trusted` is set: then a package or any dependency from
+an untrusted collective is refused before download.
 
 Collectives the user belongs to (cached during `auth login` / `auth whoami`) are
 NOT trusted automatically (swamp-club#465) — trust each one explicitly with
@@ -129,13 +133,16 @@ opt into trusting every membership collective at once. Once a collective is
 trusted, its extensions auto-resolve but are pinned to the version recorded in
 the committed `upstream_extensions.json` lockfile, so a trusted collective
 cannot silently push an updated version — moving versions requires an explicit
-`swamp extension pull` / `swamp extension update`.
+`swamp extension pull` / `swamp extension update`. In a managed-config repo on
+an S3 or GCS datastore, an auto-installed extension is recorded in this checkout
+only; the auto-resolve output names the command that shares it with the team,
+`swamp extension pull <name>@<version> --force`.
 
 Manage trusted collectives via the CLI:
 
 ```bash
 swamp extension trust list                # Show trusted collectives
-swamp extension trust add <collective>    # Add a collective
+swamp extension trust add <collective>    # Add a collective; warns if the registry shows none of its extensions
 swamp extension trust rm <collective>     # Remove a collective
 swamp extension trust auto-trust <on|off> # Toggle membership auto-trust
 ```

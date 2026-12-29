@@ -46,6 +46,7 @@ import {
 import type { VaultService } from "../domain/vaults/vault_service.ts";
 import {
   type ActiveDispatch,
+  bagReferenceId,
   bagReferenceSet,
   DispatchRegistry,
 } from "./dispatch_registry.ts";
@@ -203,6 +204,31 @@ Deno.test("DispatchSecretLoads: an in-bag reference loads, joins the dispatch re
     f.dispatch.redactor.redact(`x ${SECRET}:db-password y`),
     "x *** y",
   );
+});
+
+Deno.test("DispatchSecretLoads: stored data masks a loaded value serve marked, or all where it marked none, never as the request says", async () => {
+  const id = bagReferenceId(IN_BAG.vaultName, IN_BAG.key);
+  for (
+    const { marked, stored } of [
+      { marked: undefined, stored: "***" },
+      { marked: new Set([id]), stored: "***" },
+      { marked: new Set<string>(), stored: `${SECRET}:db-password` },
+    ]
+  ) {
+    const f = fixture();
+    f.dispatch.markedReferences = marked;
+    f.dispatch.runRedactor = new SecretRedactor();
+    const response = await load(
+      f,
+      request({ references: [IN_BAG] }, f.credential),
+    );
+    assertEquals(response.status, 200);
+    await response.body?.cancel();
+    for (const redactor of [f.dispatch.redactor!, f.dispatch.runRedactor]) {
+      assertEquals(redactor.redactStored(`${SECRET}:db-password`), stored);
+      assertEquals(redactor.redact(`${SECRET}:db-password`), "***");
+    }
+  }
 });
 
 Deno.test("DispatchSecretLoads: a missing, forged or control credential reads nothing", async () => {

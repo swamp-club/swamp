@@ -15,10 +15,29 @@
       "description": {
         "type": "string"
       },
+      "guidance": {
+        "type": "object",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "description",
+          "body"
+        ],
+        "additionalProperties": false
+      },
       "trigger": {
         "type": "object",
         "properties": {
           "schedule": {
+            "type": "string"
+          },
+          "timezone": {
             "type": "string"
           },
           "inputs": {
@@ -44,6 +63,34 @@
             },
             "required": [
               "policy"
+            ],
+            "additionalProperties": false
+          },
+          "jitter": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 3600
+          },
+          "signal": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "scope": {
+                "type": "string",
+                "minLength": 1
+              },
+              "inputs": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {}
+              }
+            },
+            "required": [
+              "key"
             ],
             "additionalProperties": false
           }
@@ -177,6 +224,15 @@
                                 "pattern": "^\\$\\{\\{\\s*.+?\\s*\\}\\}\\s*$"
                               }
                             ]
+                          },
+                          "definitionTags": {
+                            "type": "object",
+                            "propertyNames": {
+                              "type": "string"
+                            },
+                            "additionalProperties": {
+                              "type": "string"
+                            }
                           }
                         },
                         "required": [
@@ -322,6 +378,10 @@
                           },
                           "key": {
                             "type": "string"
+                          },
+                          "scope": {
+                            "type": "string",
+                            "minLength": 1
                           },
                           "acceptEarly": {
                             "type": "number",
@@ -618,6 +678,11 @@
                         "batches"
                       ],
                       "additionalProperties": false
+                    },
+                    "jitter": {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 3600
                     }
                   },
                   "required": [
@@ -719,6 +784,9 @@
       },
       "autoContinue": {
         "type": "boolean"
+      },
+      "garbageCollection": {
+        "type": "string"
       },
       "vaults": {
         "type": "array",
@@ -1017,6 +1085,15 @@
                           "pattern": "^\\$\\{\\{\\s*.+?\\s*\\}\\}\\s*$"
                         }
                       ]
+                    },
+                    "definitionTags": {
+                      "type": "object",
+                      "propertyNames": {
+                        "type": "string"
+                      },
+                      "additionalProperties": {
+                        "type": "string"
+                      }
                     }
                   },
                   "required": [
@@ -1162,6 +1239,10 @@
                     },
                     "key": {
                       "type": "string"
+                    },
+                    "scope": {
+                      "type": "string",
+                      "minLength": 1
                     },
                     "acceptEarly": {
                       "type": "number",
@@ -1458,6 +1539,11 @@
                   "batches"
                 ],
                 "additionalProperties": false
+              },
+              "jitter": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 3600
               }
             },
             "required": [
@@ -1891,6 +1977,15 @@
                     "pattern": "^\\$\\{\\{\\s*.+?\\s*\\}\\}\\s*$"
                   }
                 ]
+              },
+              "definitionTags": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "type": "string"
+                }
               }
             },
             "required": [
@@ -2036,6 +2131,10 @@
               },
               "key": {
                 "type": "string"
+              },
+              "scope": {
+                "type": "string",
+                "minLength": 1
               },
               "acceptEarly": {
                 "type": "number",
@@ -2602,6 +2701,15 @@
                 "pattern": "^\\$\\{\\{\\s*.+?\\s*\\}\\}\\s*$"
               }
             ]
+          },
+          "definitionTags": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {
+              "type": "string"
+            }
           }
         },
         "required": [
@@ -2747,6 +2855,10 @@
           },
           "key": {
             "type": "string"
+          },
+          "scope": {
+            "type": "string",
+            "minLength": 1
           },
           "acceptEarly": {
             "type": "number",

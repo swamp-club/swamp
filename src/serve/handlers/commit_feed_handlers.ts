@@ -47,14 +47,18 @@ import type {
   ServerMessage,
 } from "../protocol.ts";
 import { isPeerSocket } from "../peer_auth.ts";
+import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import {
   accessCallerOf,
   callerResourceDecider,
   type ConnectionContext,
   refuseIntegrationCaller,
+  sanitizeErrorForClient,
   send,
   sendError,
 } from "./shared.ts";
+
+const logger = getSwampLogger(["serve", "commit-feed"]);
 
 export const COMMIT_FEED_HEARTBEAT_MS = 5_000;
 
@@ -138,7 +142,11 @@ export async function handleCommitsSubscribe(
     return;
   }
   subscriptions.set(socket, held + 1);
-  const access = isPeerSocket(socket)
+  const peer = isPeerSocket(socket);
+  if (peer && ctx.peerFeedFollowers !== undefined) {
+    ctx.peerFeedFollowers.count++;
+  }
+  const access = peer
     ? "unrestricted" as const
     : accessCallerOf(socket, principal);
   // a subscription's features are fixed when it starts, so read once: a
@@ -176,6 +184,9 @@ export async function handleCommitsSubscribe(
     });
   } finally {
     subscriptions.set(socket, (subscriptions.get(socket) ?? 1) - 1);
+    if (peer && ctx.peerFeedFollowers !== undefined) {
+      ctx.peerFeedFollowers.count--;
+    }
   }
 }
 
@@ -311,6 +322,21 @@ export async function followCommitFeed(
         signal.addEventListener("abort", done, { once: true });
       });
     }
+  } catch (error) {
+    // a stream that ends on a throw still answers, or its subscriber waits on
+    // a feed that will never send again; never rethrown, as it is answered
+    if (signal.aborted || socket.readyState !== WebSocket.OPEN) return;
+    logger
+      .error`Commit feed ${requestId} stopped on an unexpected error at cursor ${cursor}: ${error}`;
+    sendError(
+      socket,
+      requestId,
+      "commit_feed_failed",
+      `The commit feed stopped on an unexpected error; subscribe again from the last cursor: ${
+        sanitizeErrorForClient(error)
+      }`,
+      { cursor },
+    );
   } finally {
     off();
     offSteppingDown?.();

@@ -22,15 +22,16 @@ import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 import {
+  describeListedName,
+  type HostedWorkspaceApprover,
   type HostedWorkspaceDeps,
+  type HostedWorkspaceDetail,
   hostedWorkspaceErrorEvent,
   hostedWorkspaceNames,
   hostedWorkspaceNotFound,
-  type HostedWorkspaceSummary,
-  summarizeListedName,
 } from "./deps.ts";
 
-export type HostedWorkspaceGetData = HostedWorkspaceSummary;
+export type HostedWorkspaceGetData = HostedWorkspaceDetail;
 
 export type HostedWorkspaceGetEvent =
   | { kind: "completed"; data: HostedWorkspaceGetData }
@@ -39,7 +40,12 @@ export type HostedWorkspaceGetEvent =
 export async function* hostedWorkspaceGet(
   ctx: LibSwampContext,
   deps: HostedWorkspaceDeps,
-  input: { name: string },
+  /** the request handler decides rootAdmin and approver; nothing here checks them */
+  input: {
+    name: string;
+    rootAdmin?: boolean;
+    approver?: HostedWorkspaceApprover;
+  },
 ): AsyncIterable<HostedWorkspaceGetEvent> {
   yield* withGeneratorSpan(
     "swamp.hosted_workspace.get",
@@ -51,7 +57,13 @@ export async function* hostedWorkspaceGet(
         if (!names.all.includes(name)) throw hostedWorkspaceNotFound(name);
         yield {
           kind: "completed" as const,
-          data: await summarizeListedName(deps, names, name),
+          data: await describeListedName(
+            deps,
+            names,
+            name,
+            input.rootAdmin === true,
+            input.approver,
+          ),
         };
       } catch (error) {
         yield hostedWorkspaceErrorEvent(ctx, error);

@@ -24,6 +24,7 @@ import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import { modelMethodRun, type ModelMethodRunEvent } from "../models/run.ts";
 import type { RepositoryContext } from "../../infrastructure/persistence/repository_factory.ts";
 import { VaultService } from "../../domain/vaults/vault_service.ts";
+import type { VaultUnavailableError } from "../../domain/vaults/vault_unavailable_error.ts";
 import { createServerTokenRunDeps } from "./run_deps.ts";
 import { findDefinitionOfTypeByIdOrName } from "../../domain/models/model_lookup.ts";
 import { SERVER_TOKEN_MODEL_TYPE } from "../../domain/models/access/server_token_model.ts";
@@ -48,6 +49,7 @@ export interface ServerTokenRotateInput {
 
 export interface ServerTokenRotateDeps {
   listVaultNames: () => Promise<string[]>;
+  vaultRefusal?: (requested: string) => VaultUnavailableError | undefined;
   /** by type as well as name or id, so another behavior with the name is never rotated */
   findTokenDefinition: (
     idOrName: string,
@@ -76,6 +78,7 @@ export async function createServerTokenRotateDeps(
   });
   return {
     listVaultNames: () => Promise.resolve(vaultService.getVaultNames()),
+    vaultRefusal: (requested) => vaultService.unloadedVaultRefusal(requested),
     findTokenDefinition: async (idOrName) => {
       const definition = await findDefinitionOfTypeByIdOrName(
         repoContext.definitionRepo,
@@ -122,6 +125,18 @@ export async function* serverTokenRotate(
       { "token.name": input.name },
       (async function* () {
         if (input.vaultName !== undefined) {
+          const refusal = deps.vaultRefusal?.(input.vaultName);
+          if (refusal) {
+            yield {
+              kind: "error" as const,
+              error: {
+                code: refusal.code,
+                message: refusal.message,
+                cause: refusal,
+              },
+            };
+            return;
+          }
           const available = await deps.listVaultNames();
           if (!available.includes(input.vaultName)) {
             const hint = available.length > 0

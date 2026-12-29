@@ -17,6 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  mcpOAuthClientWarnings,
+  mcpOAuthHostWarning,
+} from "../../serve/mcp/mcp_setting.ts";
+import { McpOAuthClientPolicy } from "../../domain/access/mcp_oauth_client_policy.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
@@ -26,9 +31,14 @@ import {
 import { UserError } from "../../domain/errors.ts";
 import {
   buildServeAuthConfig,
+  findIneffectiveAdmins,
   findIneffectiveRestrictions,
 } from "../../domain/access/serve_auth_config.ts";
 import { serverRequestPayloadFields } from "../../serve/connection.ts";
+import {
+  federationHubEnabled,
+  federationMemberEnabled,
+} from "../../serve/federation/federation_hub.ts";
 import {
   checkRouteFiles,
   shadowedRouteFileMessage,
@@ -37,6 +47,7 @@ import { SECRET_WITHOUT_CLIENT_ID_MESSAGE } from "../../serve/oauth_registration
 import { VaultService } from "../../domain/vaults/vault_service.ts";
 import {
   renderServeCheckConfig,
+  renderServeConfigUpgrade,
   type TokenSecretsKeyCheck,
   type WebhookRouteFileError,
   type WebhookRouteWarning,
@@ -56,7 +67,13 @@ import {
   parseTokenSecretsKeyConfig,
   resolveServePath,
   SERVE_CONFIG_PATH,
+  serveConfigVersion2Readiness,
 } from "../../serve/serve_config.ts";
+import {
+  stampVersion2,
+  writeServeConfig,
+} from "../../serve/serve_config_upgrade.ts";
+import type { OutputMode } from "../../presentation/output/output.ts";
 import {
   OAUTH_CLIENT_SECRET_FILE_FLAG,
   resolveOAuthClientSecret,
@@ -67,6 +84,7 @@ import {
   checkServeGrantFiles,
   checkServeGrantFileUsernames,
   readServeGrantFiles,
+  type ServeGrantFiles,
 } from "../../domain/access/grant_file_loader.ts";
 import {
   unresolvableUsernames,
@@ -80,7 +98,27 @@ import {
 import type { RepoMarkerData } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
-import { webhookRouteExtensionDirs } from "./serve_startup_settings.ts";
+import { resolve } from "@std/path";
+import { eventSourceTypeRegistry } from "../../domain/event_sources/event_source_type_registry.ts";
+import { CompositeWorkflowRepository } from "../../infrastructure/persistence/composite_workflow_repository.ts";
+import { ExtensionWorkflowRepository } from "../../infrastructure/persistence/extension_workflow_repository.ts";
+import { YamlWorkflowRepository } from "../../infrastructure/persistence/yaml_workflow_repository.ts";
+import {
+  checkEventSources,
+  type EventSourceCheck,
+  grantFilesAllowSignal,
+} from "../../serve/event_sources/event_source_check.ts";
+import { configuredEventSources } from "../../serve/event_sources/event_source_config.ts";
+import {
+  loadTrustedCollectives,
+  resolveLockfilePath,
+} from "../../serve/extension_reload.ts";
+import { refreshExtensionWorkflowDirs } from "../repo_context.ts";
+import { resolveWorkflowsDir } from "../resolve_workflows_dir.ts";
+import {
+  parseReservedWorkerLabels,
+  webhookRouteExtensionDirs,
+} from "./serve_startup_settings.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -132,6 +170,48 @@ async function checkWebhookRouteFiles(
       message: shadowedRouteFileMessage(shadow),
     })),
   };
+}
+
+async function checkConfiguredEventSources(
+  repoDir: string,
+  merged: MergedServeOptions,
+  grantFiles: ServeGrantFiles,
+): Promise<EventSourceCheck> {
+  const entries = configuredEventSources(merged);
+  if (entries.length === 0) return { errors: [], warnings: [] };
+  let marker: RepoMarkerData | null = null;
+  try {
+    marker = await new RepoMarkerRepository().read(RepoPath.create(repoDir));
+  } catch {
+    // no marker: the default directories apply, as in serve
+  }
+  const extensionWorkflows = new ExtensionWorkflowRepository(
+    resolve(repoDir, resolveWorkflowsDir(marker)),
+  );
+  await refreshExtensionWorkflowDirs(
+    extensionWorkflows,
+    repoDir,
+    await resolveLockfilePath(repoDir),
+  );
+  return await checkEventSources(entries, {
+    loadType: async (type) => {
+      await eventSourceTypeRegistry.ensureLoaded();
+      await eventSourceTypeRegistry.ensureTypeLoaded(type);
+    },
+    trustedCollectives: () => loadTrustedCollectives(repoDir),
+    openVault: () => VaultService.fromRepository(repoDir),
+    workflowRepo: new CompositeWorkflowRepository(
+      new YamlWorkflowRepository(repoDir),
+      extensionWorkflows,
+    ),
+    ...((merged.authMode ?? "none") === "none" ? {} : {
+      grantFilesAllow: grantFilesAllowSignal(grantFiles, {
+        signalRequiresExplicitGrant: merged.signalRequiresExplicitGrant,
+      }),
+    }),
+    workflowsMayBeElsewhere: marker?.datastore?.managedConfig === true,
+    reservedLabelKeys: parseReservedWorkerLabels(merged.reservedWorkerLabels),
+  });
 }
 
 async function checkTokenSecretsKey(
@@ -187,10 +267,59 @@ export function checkOAuthClientSecret(
   return undefined;
 }
 
+/** --upgrade: version 2 only when it refuses nothing, and never a partial write */
+async function upgradeServeConfig(
+  configPath: string | undefined,
+  outputPath: string | undefined,
+  repoDir: string,
+  outputMode: OutputMode,
+): Promise<void> {
+  const readiness = serveConfigVersion2Readiness(configPath, repoDir);
+  if (readiness === null) {
+    throw new UserError(
+      "There is no serve.yaml to upgrade; a new one should start with version: 2",
+    );
+  }
+  const base = {
+    path: readiness.path,
+    fromVersion: readiness.version,
+    refusals: readiness.refusals,
+  };
+  if (!readiness.ready) {
+    renderServeConfigUpgrade({ ...base, written: null }, outputMode, undefined);
+    Deno.exitCode = 1;
+    return;
+  }
+  if (readiness.version === 2 && outputPath === undefined) {
+    renderServeConfigUpgrade({ ...base, written: null }, outputMode, undefined);
+    return;
+  }
+  const upgraded = stampVersion2(await Deno.readTextFile(readiness.path));
+  if (outputPath === "-") {
+    renderServeConfigUpgrade(
+      {
+        ...base,
+        written: "-",
+        ...(outputMode === "json" ? { text: upgraded } : {}),
+      },
+      outputMode,
+      upgraded,
+    );
+    return;
+  }
+  const target = outputPath === undefined
+    ? readiness.path
+    : resolveServePath(repoDir, outputPath);
+  await writeServeConfig(target, upgraded);
+  renderServeConfigUpgrade({ ...base, written: target }, outputMode, upgraded);
+}
+
 export const checkConfigCommand = new Command()
   .name("check-config")
   .description(
-    "Check a serve config's auth settings and token secrets key without starting the server.\n\n" +
+    "Check a serve config's auth settings, token secrets key and event sources without starting the server.\n\n" +
+      "For a version 1 serve.yaml it also lists every key version 2 would refuse; " +
+      "--upgrade then stamps version: 2 on the file, keeping every other line. " +
       "Loads the auth settings the same way 'swamp serve' does (flags, env vars, then the " +
       "config file), validates them, and in oauth mode looks up every admin and " +
       "allowed-user name on the OAuth provider. Exits non-zero if a name is unknown " +
@@ -204,18 +333,37 @@ export const checkConfigCommand = new Command()
       "that match no type as written are warnings, and stored grants are reported " +
       "by serve at startup. A restricted-model-types entry without a leading " +
       "'@' that is not a built-in type is a warning, since extension types are " +
-      "not loaded here: write an extension type with its '@'. Apart from a " +
+      "not loaded here: write an extension type with its '@'. In token mode an " +
+      "idp-group admin is a warning, since token-mode tokens carry IdP groups " +
+      "only on a hosted workspace whose root signs users in with OAuth. With " +
+      "event-sources it also checks that each source's extension type is installed " +
+      "and trusted, that its config fits the type, and that its workflow loads and " +
+      "declares the signal key, and warns when no grant file lets service:event-source " +
+      "signal it, and when a source is placed on a worker only by what any worker can " +
+      "say of itself; it reads the vault, environment or file values the " +
+      "config refers to without printing them, and leaves the config unchecked, with " +
+      "a warning, when one cannot be read here. Serve would start with such a source " +
+      "stopped. event-sources-enabled: false in the file skips these checks. Apart from a " +
       "--grants-file or --grants-dir outside the repository, it reads only this " +
       "repository's files and never contacts the " +
       "datastore, so it cannot tell whether a control plane was already moved to a " +
       "key (or to a different key), and vaults whose configs arrive through the " +
       "datastore must be synced first; serve checks both at startup. Nothing is " +
       "written to the vault. Nothing is written to the repository either, except " +
-      "that checking a token-secrets key loads vault extensions, which can create " +
+      "the serve.yaml that --upgrade stamps, and except " +
+      "that checking a token-secrets key or event sources loads extensions, which can create " +
       "or refresh swamp's extension catalog (.swamp/_extension_catalog.db) and, " +
-      "when the vault's type is not installed, install its extension.",
+      "when a vault's type is not installed, install its extension.",
   )
   .example("Check the repository's serve config", "swamp serve check-config")
+  .example(
+    "Move a version 1 serve.yaml to version 2",
+    "swamp serve check-config --upgrade",
+  )
+  .example(
+    "Print the upgraded file for a pipeline to apply",
+    "swamp serve check-config --upgrade --output -",
+  )
   .example(
     "Check a config file before deploying it",
     "swamp serve check-config --config deploy/serve.yaml",
@@ -231,6 +379,15 @@ export const checkConfigCommand = new Command()
   .option(
     "--repo-dir <dir:string>",
     "Repository directory (env: SWAMP_REPO_DIR)",
+  )
+  .option(
+    "--upgrade",
+    "Stamp version: 2 on a version 1 serve.yaml, keeping every other line, only when version 2 would refuse none of its keys; runs no other check",
+  )
+  .option(
+    "--output <path:string>",
+    "With --upgrade, write the upgraded file here instead of in place; - prints it (a relative path resolves against the repository)",
+    { depends: ["upgrade"] },
   )
   .option(
     "--auth-mode <mode:string>",
@@ -284,6 +441,15 @@ export const checkConfigCommand = new Command()
       "check-config",
     ]);
     const repoDir = resolveRepoDir(options.repoDir as string | undefined);
+    if (options.upgrade === true) {
+      await upgradeServeConfig(
+        options.config as string | undefined,
+        options.output as string | undefined,
+        repoDir,
+        ctx.outputMode,
+      );
+      return;
+    }
     const configFile = loadServeConfig(
       options.config as string | undefined,
       repoDir,
@@ -293,6 +459,18 @@ export const checkConfigCommand = new Command()
       options,
       parseExplicitFlags(Deno.args),
     );
+    const readiness = configFile !== null && configFile.version !== 2
+      ? serveConfigVersion2Readiness(
+        options.config as string | undefined,
+        repoDir,
+      )
+      : null;
+    const versionReport = {
+      configVersion: configFile?.version ?? 1,
+      ...(readiness === null ? {} : {
+        version2: { ready: readiness.ready, refusals: readiness.refusals },
+      }),
+    };
 
     // judged without loading the model registry so this stays read-only and
     // offline: a bare type is checked against built-in types only, serve checks
@@ -300,7 +478,12 @@ export const checkConfigCommand = new Command()
     const restrictionFindings = findIneffectiveRestrictions({
       restrictedModelTypes: merged.restrictedModelTypes,
       restrictedCommands: merged.restrictedCommands,
-      requestTypes: new Set(serverRequestPayloadFields().keys()),
+      requestTypes: new Set(
+        serverRequestPayloadFields({
+          federationHub: federationHubEnabled(merged.federation),
+          federationMember: federationMemberEnabled(merged.federation),
+        }).keys(),
+      ),
       isBuiltInModelType: (type) => modelRegistry.isBuiltIn(type),
     });
     const restrictionWarnings = restrictionFindings.filter((finding) =>
@@ -336,7 +519,20 @@ export const checkConfigCommand = new Command()
     const webhookWarnings = routeFileCheck.warnings;
     const routeFilesLoad = routeFileCheck.errors.length === 0 &&
       routeFileCheck.directoryError === undefined;
-    const webhookReport = {
+    const eventSourceCheck = await checkConfiguredEventSources(
+      repoDir,
+      merged,
+      checkedGrantFiles,
+    );
+    const eventSourcesRun = eventSourceCheck.errors.length === 0;
+    // advisory for a start: serve starts with such a source or route left out
+    const extrasReport = {
+      ...(eventSourcesRun
+        ? {}
+        : { eventSourceErrors: eventSourceCheck.errors }),
+      ...(eventSourceCheck.warnings.length > 0
+        ? { eventSourceWarnings: eventSourceCheck.warnings }
+        : {}),
       ...(webhookWarnings.length > 0 ? { webhookWarnings } : {}),
       ...(routeFileCheck.errors.length > 0
         ? { webhookRouteFileErrors: routeFileCheck.errors }
@@ -354,6 +550,7 @@ export const checkConfigCommand = new Command()
         checkedMode === "oauth")
     ) {
       renderServeCheckConfig({
+        ...versionReport,
         passed: false,
         authMode: checkedMode,
         entries: [],
@@ -362,7 +559,7 @@ export const checkConfigCommand = new Command()
         refusal: unnamedType.message,
         restrictionWarnings,
         ...grantReport,
-        ...webhookReport,
+        ...extrasReport,
       }, ctx.outputMode);
       Deno.exitCode = 1;
       return;
@@ -381,6 +578,7 @@ export const checkConfigCommand = new Command()
       approveRequiresExplicitGrant: merged.approveRequiresExplicitGrant,
       signalRequiresExplicitGrant: merged.signalRequiresExplicitGrant,
       tagRequiresExplicitGrant: merged.tagRequiresExplicitGrant,
+      stepsRequireExplicitGrant: merged.stepsRequireExplicitGrant,
     });
 
     const tokenSecretsKey = await checkTokenSecretsKey(
@@ -396,18 +594,26 @@ export const checkConfigCommand = new Command()
 
     if (authConfig.mode !== "oauth") {
       const starts = keyUsable && grantsLoad;
+      // check-config runs outside any host, so it cannot see a root address
+      const adminWarnings = findIneffectiveAdmins({
+        mode: authConfig.mode,
+        admins: authConfig.admins,
+        offersSignInExchange: false,
+      });
       renderServeCheckConfig({
-        passed: starts && routeFilesLoad,
+        ...versionReport,
+        passed: starts && routeFilesLoad && eventSourcesRun,
         authMode: authConfig.mode,
         entries: [],
         allowedCollectives: [],
         wouldStart: starts,
         restrictionWarnings,
+        ...(adminWarnings.length > 0 ? { adminWarnings } : {}),
         ...grantReport,
-        ...webhookReport,
+        ...extrasReport,
         ...(tokenSecretsKey ? { tokenSecretsKey } : {}),
       }, ctx.outputMode);
-      if (!starts || !routeFilesLoad) Deno.exitCode = 1;
+      if (!starts || !routeFilesLoad || !eventSourcesRun) Deno.exitCode = 1;
       return;
     }
 
@@ -484,15 +690,29 @@ export const checkConfigCommand = new Command()
         ),
     );
     const notFound = check.entries.filter((e) => e.status === "not-found");
+    const mcpOAuthWarning = mcpOAuthHostWarning({
+      mcp: merged.mcp,
+      authMode: authConfig.mode,
+      trustedHosts: merged.trustedHosts,
+      bindHost: merged.host,
+      trustProxy: merged.trustProxy,
+    });
+    // serve.yaml was validated when the config loaded, so this parse does not refuse
+    const mcpOAuthClientWarningList = mcpOAuthClientWarnings({
+      mcp: merged.mcp,
+      authMode: authConfig.mode,
+      policy: McpOAuthClientPolicy.parse(merged.mcpOAuth),
+    });
     const clientSecretRefusal = checkOAuthClientSecret(
       options.oauthClientSecretFile as string | undefined,
       authConfig.oauthClientId,
     );
     const wouldStart = check.wouldStart && clientSecretRefusal === undefined;
     const passed = wouldStart && notFound.length === 0 && keyUsable &&
-      grantsLoad && routeFilesLoad;
+      grantsLoad && routeFilesLoad && eventSourcesRun;
 
     renderServeCheckConfig({
+      ...versionReport,
       passed,
       authMode: authConfig.mode,
       oauthProvider: providerUrl,
@@ -502,6 +722,10 @@ export const checkConfigCommand = new Command()
       ...(personalCollectives.length > 0
         ? { personalCollectiveWarnings: personalCollectives }
         : {}),
+      ...(mcpOAuthWarning !== null ? { mcpOAuthWarning } : {}),
+      ...(mcpOAuthClientWarningList.length > 0
+        ? { mcpOAuthClientWarnings: mcpOAuthClientWarningList }
+        : {}),
       ...(check.refusal !== undefined
         ? { refusal: check.refusal }
         : clientSecretRefusal !== undefined
@@ -509,7 +733,7 @@ export const checkConfigCommand = new Command()
         : {}),
       restrictionWarnings,
       ...grantReport,
-      ...webhookReport,
+      ...extrasReport,
       ...(tokenSecretsKey ? { tokenSecretsKey } : {}),
     }, ctx.outputMode);
 

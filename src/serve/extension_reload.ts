@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { writeBundleFile } from "../domain/extensions/bundle_file.ts";
+import { VERSION } from "../infrastructure/runtime/build_info.ts";
 import type { SettingsReloadReport } from "./serve_settings_reload.ts";
 import { dirname, isAbsolute, join, resolve } from "@std/path";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
@@ -25,6 +27,8 @@ import { vaultTypeRegistry } from "../domain/vaults/vault_type_registry.ts";
 import { reportRegistry } from "../domain/reports/report_registry.ts";
 import { datastoreTypeRegistry } from "../domain/datastore/datastore_type_registry.ts";
 import { webhookTypeRegistry } from "../domain/webhooks/webhook_type_registry.ts";
+import { auditSinkTypeRegistry } from "../domain/serve_audit/audit_sink_type_registry.ts";
+import { eventSourceTypeRegistry } from "../domain/event_sources/event_source_type_registry.ts";
 import type { WebhookApplyContext, WebhookUpdater } from "./webhook_reload.ts";
 import { ExtensionCatalogStore } from "../infrastructure/persistence/extension_catalog_store.ts";
 import { ExtensionRepository } from "../infrastructure/persistence/extension_repository.ts";
@@ -81,6 +85,8 @@ import { vaultKindAdapter } from "../domain/extensions/vault_kind_adapter.ts";
 import { datastoreKindAdapter } from "../domain/extensions/datastore_kind_adapter.ts";
 import { reportKindAdapter } from "../domain/extensions/report_kind_adapter.ts";
 import { webhookKindAdapter } from "../domain/extensions/webhook_kind_adapter.ts";
+import { auditSinkKindAdapter } from "../domain/extensions/audit_sink_kind_adapter.ts";
+import { eventSourceKindAdapter } from "../domain/extensions/event_source_kind_adapter.ts";
 import type { KindAdapter } from "../domain/extensions/kind_adapter.ts";
 import { pulledExtensionsLock } from "../infrastructure/persistence/pulled_extensions_lock.ts";
 import { transitionalInstalledNames } from "../infrastructure/persistence/installed_entries.ts";
@@ -332,6 +338,7 @@ async function sweepRemovedPulledExtensions(args: {
             repository,
             undefined,
             createDenoInfoModuleGraphReader,
+            VERSION,
           ),
       });
       if (unregistered.size > 0) {
@@ -374,11 +381,12 @@ async function detachRemovedAddOns(args: {
   if (args.extendedTypes.size === 0) return;
   const isRemoved = (sourcePath: string) =>
     args.prefixes.some((prefix) => sourcePath.startsWith(prefix));
-  let loader: ExtensionLoader | undefined;
+  const loader = args.loader();
+  // the removed rows are gone, so a lifecycle they attached no longer refuses
+  loader.refreshLifecycleAttachers();
   for (const type of args.extendedTypes) {
     detachExtensionSources(type, isRemoved);
     if (!modelRegistry.get(type)) continue;
-    loader ??= args.loader();
     await loader.attachPendingExtensionsForType(type);
   }
 }
@@ -417,23 +425,37 @@ async function attachPulledAddOns(args: {
       }
     }
   }
-  let loader: ExtensionLoader | undefined;
+  if (args.names.length === 0) return;
+  const loader = new ExtensionLoader(
+    args.denoRuntime ?? new EmbeddedDenoRuntime(),
+    modelKindAdapter,
+    args.repoDir,
+    undefined,
+    new ExtensionRepository({
+      catalog: args.catalog,
+      lockfileRepository: args.lockfile,
+      repoRoot: args.repoDir,
+      mountedSourceDirs: await mountedSourceDirsForReload(args.repoDir),
+    }),
+    undefined,
+    createDenoInfoModuleGraphReader,
+    VERSION,
+  );
+  // before attaching: a new add-on that fails to load still refuses its target
+  loader.refreshLifecycleAttachers();
+  // a list attacher's row names only its first type; every listed type the
+  // catalog now expects it to attach to is attached too
+  const prefixes = args.names.flatMap((name) =>
+    [...roots].map((root) => pulledPrefix(root, name))
+  );
+  for (const attacher of modelRegistry.allExpectedLifecycleAttachers()) {
+    const paths = [attacher.sourcePath, attacher.catalogSourcePath ?? ""];
+    if (paths.some((p) => prefixes.some((prefix) => p.startsWith(prefix)))) {
+      targets.add(attacher.type);
+    }
+  }
   for (const type of targets) {
     if (isControlPlaneModelType(type) || !modelRegistry.get(type)) continue;
-    loader ??= new ExtensionLoader(
-      args.denoRuntime ?? new EmbeddedDenoRuntime(),
-      modelKindAdapter,
-      args.repoDir,
-      undefined,
-      new ExtensionRepository({
-        catalog: args.catalog,
-        lockfileRepository: args.lockfile,
-        repoRoot: args.repoDir,
-        mountedSourceDirs: await mountedSourceDirsForReload(args.repoDir),
-      }),
-      undefined,
-      createDenoInfoModuleGraphReader,
-    );
     try {
       await loader.attachPendingExtensionsForType(type);
     } catch (err) {
@@ -588,7 +610,7 @@ export async function reloadPulledExtensions(
             noConfig: true,
           });
           await Deno.mkdir(dirname(row.bundle_path), { recursive: true });
-          await Deno.writeTextFile(row.bundle_path, js);
+          await writeBundleFile(row.bundle_path, js);
           catalog.updateSourceFingerprint(row.source_path, currentFp);
           rebundled.add(row.source_path);
         } catch (err) {
@@ -681,6 +703,26 @@ export async function reloadPulledExtensions(
               version: row.version,
             });
             await webhookTypeRegistry.ensureTypeLoaded(row.type_normalized);
+            reloadedCount++;
+          } else if (kind === "auditSink") {
+            auditSinkTypeRegistry.invalidateType(row.type_normalized);
+            auditSinkTypeRegistry.registerLazy({
+              type: row.type_normalized,
+              bundlePath: row.bundle_path,
+              sourcePath: row.source_path,
+              version: row.version,
+            });
+            await auditSinkTypeRegistry.ensureTypeLoaded(row.type_normalized);
+            reloadedCount++;
+          } else if (kind === "eventSource") {
+            eventSourceTypeRegistry.invalidateType(row.type_normalized);
+            eventSourceTypeRegistry.registerLazy({
+              type: row.type_normalized,
+              bundlePath: row.bundle_path,
+              sourcePath: row.source_path,
+              version: row.version,
+            });
+            await eventSourceTypeRegistry.ensureTypeLoaded(row.type_normalized);
             reloadedCount++;
           }
         } catch (err) {
@@ -806,6 +848,15 @@ export interface ServeReloadOptions {
   auditSinkReloader?: (
     config: ServeConfigFile | null | undefined,
   ) => Promise<number>;
+  /**
+   * makes the running event sources those of the settings now in force; last,
+   * so it finds the reloaded types, trust list, workflows and settings
+   */
+  eventSourceReloader?: () => Promise<
+    { readonly active?: number; readonly warnings: readonly string[] }
+  >;
+  /** called once the reload has ended, failed or not; it must not throw or block */
+  onReloaded?: () => void;
 }
 
 export const RELOAD_IN_PROGRESS_ERROR = "Reload already in progress";
@@ -875,6 +926,7 @@ export function performServeReload(
     pulledExtensionsRoot,
   ).finally(() => {
     if (inFlightReload === run) inFlightReload = null;
+    options?.onReloaded?.();
   });
   inFlightReload = run;
   return run;
@@ -894,14 +946,16 @@ async function runServeReload(
   let webhooksReloaded = 0;
   const warnings: string[] = [];
   let localRefreshFailed = false;
+  let localReloaded = 0;
 
   try {
     // forced: an unchanged file listing proves nothing when a separate CLI
     // indexed the source into SQLite or serve's last pass failed to bundle it
     try {
-      await modelRegistry.refreshSources(withExtensionMutation, {
-        force: true,
-      });
+      localReloaded = await modelRegistry.refreshSources(
+        withExtensionMutation,
+        { force: true },
+      );
     } catch (err) {
       localRefreshFailed = true;
       errors.push(
@@ -909,13 +963,14 @@ async function runServeReload(
           (err instanceof Error ? err.message : String(err)),
       );
     }
-    reloadedCount = await withExtensionMutation(() =>
-      reloadPulledExtensions(
-        repoDir,
-        lockfilePath,
-        pulledExtensionsRoot,
-      )
-    );
+    reloadedCount = localReloaded +
+      await withExtensionMutation(() =>
+        reloadPulledExtensions(
+          repoDir,
+          lockfilePath,
+          pulledExtensionsRoot,
+        )
+      );
 
     if (options?.extensionDiscoverer) {
       const discover = options.extensionDiscoverer;
@@ -1047,6 +1102,20 @@ async function runServeReload(
       }
     }
 
+    let eventSources: number | undefined;
+    if (options?.eventSourceReloader && !configReadFailed) {
+      try {
+        const reloaded = await options.eventSourceReloader();
+        eventSources = reloaded.active;
+        for (const warning of reloaded.warnings) warnings.push(warning);
+      } catch (err) {
+        errors.push(
+          "Failed to reload event sources: " +
+            (err instanceof Error ? err.message : String(err)),
+        );
+      }
+    }
+
     return {
       success: !localRefreshFailed,
       ...(localRefreshFailed ? { localRefreshFailed: true } : {}),
@@ -1055,6 +1124,7 @@ async function runServeReload(
       workflowsReloaded,
       webhooksReloaded,
       ...(auditSinks !== undefined ? { auditSinks } : {}),
+      ...(eventSources !== undefined ? { eventSources } : {}),
       ...(settings ? { settings } : {}),
       ...(configRejected ? { configRejected: true } : {}),
       ...(warnings.length > 0 ? { warnings } : {}),
@@ -1127,6 +1197,8 @@ export function createExtensionDiscoverer(
       { type: "datastores", adapter: datastoreKindAdapter },
       { type: "reports", adapter: reportKindAdapter },
       { type: "webhooks", adapter: webhookKindAdapter },
+      { type: "auditSinks", adapter: auditSinkKindAdapter },
+      { type: "eventSources", adapter: eventSourceKindAdapter },
     ];
 
     const catalog = new ExtensionCatalogStore(
@@ -1142,7 +1214,16 @@ export function createExtensionDiscoverer(
         );
         if (dirs.length === 0) continue;
 
-        const loader = new ExtensionLoader(denoRuntime, adapter, repoDir);
+        const loader = new ExtensionLoader(
+          denoRuntime,
+          adapter,
+          repoDir,
+          undefined,
+          undefined,
+          undefined,
+          createDenoInfoModuleGraphReader,
+          VERSION,
+        );
         const [primary, ...rest] = dirs;
         const result = await loader.load(primary, {
           skipAlreadyRegistered: true,

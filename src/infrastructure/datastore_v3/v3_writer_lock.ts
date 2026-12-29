@@ -31,7 +31,9 @@ import {
   LockTimeoutError,
 } from "../../domain/datastore/distributed_lock.ts";
 import {
+  BUCKET_QUEUE_CADENCE,
   type FenceRecord,
+  LOCAL_QUEUE_CADENCE,
   V3_WRITER_BUSY_CODE,
   WRITER_LEASE_CLOCK_SKEW_MS,
   WriterFencedError,
@@ -39,6 +41,7 @@ import {
   WriterLeaseBusyError,
   type WriterLeaseHold,
   type WriterLeaseInspection,
+  type WriterLeaseQueue,
   type WriterLeaseState,
   type WriterLeaseStore,
 } from "../../domain/datastore_v3/writer_lease.ts";
@@ -67,15 +70,29 @@ export const V3_LEGACY_WRITER_LOCK_KEY = join("_control", "writer.lock");
 export { V3_WRITER_BUSY_CODE };
 
 export class V3WriterBusyError extends UserError {
-  constructor(datastorePath: string, cause: LockTimeoutError) {
+  constructor(
+    datastorePath: string,
+    cause: LockTimeoutError,
+    options: { readonly heldByServe?: boolean } = {},
+  ) {
     const holder = cause.holder;
+    const named = holder ? ` (${holder.holder}, pid ${holder.pid})` : "";
     super(
-      `Another swamp process is writing the v3 datastore at ${datastorePath}` +
-        (holder ? ` (${holder.holder}, pid ${holder.pid})` : "") +
-        ". A v3 datastore takes one writer at a time. Wait for it to finish, " +
-        "or, if it is swamp serve, run this command through serve. If that " +
-        "process is gone, `swamp datastore lock status` shows the lock and " +
-        "`swamp datastore lock release --force` clears it. Nothing was changed.",
+      options.heldByServe === true
+        ? `swamp serve${named} holds the writer lease of the v3 datastore at ` +
+          `${datastorePath} for as long as it runs. If this command takes ` +
+          `--server, run it through serve: add --server ${
+            writerLockState().serveAddress ?? "<url>"
+          }. Otherwise run it on the serve host after stopping serve. If ` +
+          "serve is gone, `swamp datastore lock status` shows the " +
+          "lock and `swamp datastore lock release --force` clears it. " +
+          "Nothing was changed."
+        : `Another swamp process is writing the v3 datastore at ${datastorePath}` +
+          named +
+          ". A v3 datastore takes one writer at a time. Wait for it to finish, " +
+          "or, if it is swamp serve, run this command through serve. If that " +
+          "process is gone, `swamp datastore lock status` shows the lock and " +
+          "`swamp datastore lock release --force` clears it. Nothing was changed.",
       V3_WRITER_BUSY_CODE,
     );
     this.name = "V3WriterBusyError";
@@ -88,8 +105,25 @@ export interface V3WriterFenceStore {
   raiseWriterFence(fence: number): Promise<void>;
 }
 
+/** how a lease taker waiting on another holder polls the lease's records */
+export interface V3LeasePoll {
+  readonly retryMs: number;
+  readonly maxRetryMs: number;
+}
+
+// a commit section holds the lease only briefly, so a waiter on the
+// whole-command backoff sleeps through every free window
+export const COMMIT_SECTION_LEASE_POLL: V3LeasePoll = {
+  retryMs: 25,
+  maxRetryMs: 100,
+};
+
 interface WriterLockState {
   readonly held: Map<string, Held>;
+  /** each wait of a lease taker, when a test records them */
+  leaseWaits?: number[];
+  /** the serve a busy error names, when this command knows one */
+  serveAddress?: string;
   readonly holdRetakenListeners: Set<V3HoldRetakenListener>;
   readonly leaseLostListeners: Set<V3LeaseLostListener>;
   readonly leaseTakenListeners: Set<V3LeaseTakenListener>;
@@ -101,6 +135,10 @@ const writerLockState = processRuntimeSlot<WriterLockState>(() => ({
   leaseLostListeners: new Set(),
   leaseTakenListeners: new Set(),
 }));
+
+export function setV3WriterBusyServeAddress(address: string | undefined): void {
+  writerLockState().serveAddress = address === "" ? undefined : address;
+}
 
 interface Held {
   /** the runtime it was taken in, so its timer and retakes never use another's */
@@ -114,18 +152,31 @@ interface Held {
   confirmedAt?: number;
   ttlMs?: number;
   renewNow?: () => void;
+  /** set once the hold is left to lapse: nothing writes it a fresh lease again */
+  renewalStopped?: boolean;
   retaking?: Promise<void>;
   advancing?: Promise<number | undefined>;
   take?: {
     readonly ttlMs: number;
     readonly fenceStore?: V3WriterFenceStore;
+    readonly role?: "serve";
+    readonly poll?: V3LeasePoll;
+    readonly queue?: V3LeaseQueue;
+    readonly serveGraceMs?: number;
   };
   /**
    * a one-shot command's hold just ends: its later commits are refused too, so
    * it fails as a whole rather than landing part of itself
    */
   retakeLost: boolean;
+  /** a joined section released with an outbox entry left: the lease ends unclean */
+  dirty?: boolean;
 }
+
+/** clean: every outbox entry this caller prepared under the lease is settled */
+export type V3WriterLockRelease = (
+  options?: { readonly clean?: boolean },
+) => Promise<void>;
 
 export interface AcquireV3WriterLockOptions {
   readonly maxWaitMs?: number;
@@ -137,7 +188,26 @@ export interface AcquireV3WriterLockOptions {
   readonly fenceStore?: V3WriterFenceStore;
   /** the process's first acquire decides; later ones join its hold */
   readonly retakeLost?: boolean;
+  /** recorded on the lease, so a writer it keeps out is told to go through serve */
+  readonly role?: "serve";
+  /** the whole-command backoff when undefined */
+  readonly poll?: V3LeasePoll;
+  /**
+   * waits in arrival order behind this checkout's other waiting commands; only
+   * an acquire that may wait (maxWaitMs above 0) queues
+   */
+  readonly queue?: V3LeaseQueue;
+  /** refuses this soon once serve is seen to stay; an unqueued acquire only */
+  readonly serveGraceMs?: number;
 }
+
+export interface V3LeaseQueue {
+  /** a limit the user set, which bounds the whole wait */
+  readonly capMs?: number;
+}
+
+/** a safety net far above a realistic queue: a moving one is never failed sooner */
+export const V3_LEASE_QUEUE_CEILING_MS = 10 * 60_000;
 
 /**
  * a lost one-shot hold is never joined: its commits are refused anyway, and a
@@ -147,7 +217,7 @@ export interface AcquireV3WriterLockOptions {
 export async function acquireV3WriterLock(
   datastorePath: string,
   options: AcquireV3WriterLockOptions = {},
-): Promise<() => Promise<void>> {
+): Promise<V3WriterLockRelease> {
   const key = resolve(datastorePath);
   const maxWaitMs = options.maxWaitMs ?? 60_000;
   const state = writerLockState();
@@ -162,6 +232,12 @@ export async function acquireV3WriterLock(
         ttlMs: options.ttlMs ?? DEFAULT_LOCK_TTL_MS,
         ...(options.fenceStore !== undefined
           ? { fenceStore: options.fenceStore }
+          : {}),
+        ...(options.role !== undefined ? { role: options.role } : {}),
+        ...(options.poll !== undefined ? { poll: options.poll } : {}),
+        ...(options.queue !== undefined ? { queue: options.queue } : {}),
+        ...(options.serveGraceMs !== undefined
+          ? { serveGraceMs: options.serveGraceMs }
           : {}),
       },
     };
@@ -202,9 +278,10 @@ export async function acquireV3WriterLock(
   }
   const holding = entry;
   let released = false;
-  return async () => {
+  return async (release = {}) => {
     if (released) return;
     released = true;
+    if (release.clean !== true) holding.dirty = true;
     holding.refs--;
     if (holding.refs > 0) return;
     await endHold(key, holding);
@@ -232,7 +309,7 @@ async function endHold(key: string, entry: Held): Promise<void> {
   if (entry.state.held.get(key) === entry) entry.state.held.delete(key);
   if (entry.renewal !== undefined) clearInterval(entry.renewal);
   await entry.renewing;
-  await entry.hold?.release();
+  await entry.hold?.release({ clean: entry.dirty !== true });
 }
 
 function retaking(
@@ -264,6 +341,12 @@ async function retakeLease(
     ...(retake.fenceStore !== undefined
       ? { fenceStore: retake.fenceStore }
       : {}),
+    ...(retake.role !== undefined ? { role: retake.role } : {}),
+    ...(retake.poll !== undefined ? { poll: retake.poll } : {}),
+    ...(retake.queue !== undefined ? { queue: retake.queue } : {}),
+    ...(retake.serveGraceMs !== undefined
+      ? { serveGraceMs: retake.serveGraceMs }
+      : {}),
   });
   entry.hold = hold;
   entry.confirmedAt = asked;
@@ -285,7 +368,10 @@ export function advanceV3WriterLease(
   datastorePath: string,
 ): Promise<number | undefined> {
   const entry = writerLockState().held.get(resolve(datastorePath));
-  if (entry === undefined || entry.take === undefined) {
+  if (
+    entry === undefined || entry.take === undefined ||
+    entry.renewalStopped === true
+  ) {
     return Promise.resolve(undefined);
   }
   // Callers at once share one move: two would each move the same hold.
@@ -306,7 +392,7 @@ async function advanceHold(
   const take = entry.take!;
   let advanced: number | undefined;
   const move = (async () => {
-    const lease = await writerLease(datastorePath, take.ttlMs);
+    const lease = await writerLease(datastorePath, take.ttlMs, take.role);
     const asked = performance.now();
     const next = await lease.advance(hold);
     if (next === undefined) return;
@@ -525,8 +611,9 @@ export async function v3WriterLeaseHolder(
 }
 
 /**
- * the lease's lapse by this clock: 0 when unheld, undefined without a renewal
- * time; throws when the lease cannot be read
+ * the lease's lapse by this clock, past for an expired lease: 0 with no lease
+ * or a released one, undefined without a renewal time; throws when the lease
+ * cannot be read
  */
 export async function v3WriterLeaseExpiresAt(
   datastorePath: string,
@@ -535,12 +622,14 @@ export async function v3WriterLeaseExpiresAt(
     datastorePath,
     DEFAULT_LOCK_TTL_MS,
   )).inspect();
-  if (inspection === null || inspection.state !== "held") return 0;
+  if (inspection === null || inspection.state === "released") return 0;
   if (inspection.record === undefined || inspection.renewedAt === undefined) {
     return undefined;
   }
-  return Date.parse(inspection.renewedAt) + inspection.record.ttlMs +
+  const lapse = Date.parse(inspection.renewedAt) + inspection.record.ttlMs +
     WRITER_LEASE_CLOCK_SKEW_MS;
+  // a lease whose holder's process is gone lapses now, before its TTL
+  return inspection.state === "expired" ? Math.min(lapse, Date.now()) : lapse;
 }
 
 export type V3WriterLockHandle = Pick<
@@ -584,18 +673,35 @@ async function takeLease(
     readonly maxWaitMs: number;
     readonly ttlMs: number;
     readonly fenceStore?: V3WriterFenceStore;
+    readonly role?: "serve";
+    readonly poll?: V3LeasePoll;
+    readonly queue?: V3LeaseQueue;
+    readonly serveGraceMs?: number;
   },
 ): Promise<WriterLeaseHold> {
-  // a bucket datastore is known to be v3 before its lease is written: every
-  // lease taker comes through here
-  await v3BucketBindingAt(datastorePath)?.confirmMarker();
   await refuseLiveV3LegacyWriter(datastorePath);
   let hold: WriterLeaseHold;
   try {
     const floor = options.fenceStore?.writerFence();
-    hold = await (await writerLease(datastorePath, options.ttlMs)).acquire({
+    const { ttlMs, role, poll } = options;
+    // a bucket datastore is known to be v3 before its lease is written: every
+    // lease taker comes through here, and acquire awaits it before any take
+    const marker = v3BucketBindingAt(datastorePath)?.confirmMarker();
+    // acquire rethrows its failure; this only covers the lease's construction
+    marker?.catch(() => {});
+    // decided per call: the renewal timer's zero-wait retake never queues
+    const queue = options.queue !== undefined && options.maxWaitMs > 0
+      ? queueOf(datastorePath, options.maxWaitMs, options.queue)
+      : undefined;
+    hold = await (await writerLease(datastorePath, ttlMs, role, poll)).acquire({
       maxWaitMs: options.maxWaitMs,
       ...(floor !== undefined ? { floor } : {}),
+      ...(marker !== undefined ? { before: marker } : {}),
+      ...(queue !== undefined ? { queue } : {}),
+      ...(options.serveGraceMs !== undefined
+        ? { serveGraceMs: options.serveGraceMs }
+        : {}),
+      onBusy: (inspection) => warnBusy(datastorePath, inspection),
     });
   } catch (error) {
     if (error instanceof WriterLeaseBusyError) {
@@ -606,6 +712,7 @@ async function takeLease(
           lockInfoOf(error.inspection),
           error.waitedMs,
         ),
+        { heldByServe: error.inspection.record?.role === "serve" },
       );
     }
     throw error;
@@ -617,13 +724,60 @@ async function takeLease(
     throw error;
   }
   // Outside the release-on-error scope: a listener never costs the lease.
-  await notifyLeaseTaken(state, datastorePath, hold.fence);
+  await notifyLeaseTaken(
+    state,
+    datastorePath,
+    hold.fence,
+    hold.predecessorClean,
+  );
   return hold;
+}
+
+function warnBusy(
+  datastorePath: string,
+  inspection: WriterLeaseInspection,
+): void {
+  const { holder, pid } = lockInfoOf(inspection);
+  if (inspection.record?.role === "serve") {
+    logger
+      .warn`Waiting for swamp serve (${holder}, pid ${pid}) to release the v3 datastore at ${datastorePath}`;
+    return;
+  }
+  logger
+    .warn`Waiting for another swamp process (${holder}, pid ${pid}) to finish writing the v3 datastore at ${datastorePath}`;
+}
+
+function queueOf(
+  datastorePath: string,
+  stallMs: number,
+  queue: V3LeaseQueue,
+): WriterLeaseQueue {
+  return {
+    cadence: v3BucketBindingAt(datastorePath) !== undefined
+      ? BUCKET_QUEUE_CADENCE
+      : LOCAL_QUEUE_CADENCE,
+    stallMs,
+    ceilingMs: V3_LEASE_QUEUE_CEILING_MS,
+    ...(queue.capMs !== undefined ? { capMs: queue.capMs } : {}),
+    onWaiting: (waiting) => {
+      if (waiting.holder === undefined) {
+        logger
+          .warn`Waiting for the writer lease of ${datastorePath}: ${waiting.position} of ${waiting.queued} in line`;
+        return;
+      }
+      logger
+        .warn`Waiting for the writer lease of ${datastorePath}: ${waiting.position} of ${waiting.queued} in line, held by ${waiting.holder} for ${
+        Math.round((waiting.heldForMs ?? 0) / 1000)
+      }s`;
+    },
+  };
 }
 
 export type V3LeaseTakenListener = (
   datastorePath: string,
   fence: number,
+  /** the holder before released with nothing left in the outbox */
+  predecessorClean?: boolean,
 ) => Promise<void> | void;
 
 /**
@@ -643,10 +797,11 @@ async function notifyLeaseTaken(
   state: WriterLockState,
   datastorePath: string,
   fence: number,
+  predecessorClean = false,
 ): Promise<void> {
   for (const listener of [...state.leaseTakenListeners]) {
     try {
-      await listener(datastorePath, fence);
+      await listener(datastorePath, fence, predecessorClean);
     } catch (error) {
       logger
         .warn`A listener for the writer lease of the v3 datastore at ${datastorePath} failed: ${error}`;
@@ -708,6 +863,24 @@ function startRenewal(
 }
 
 /**
+ * the hold stays, unrenewed even by a stale confirmation check: it lapses at
+ * its TTL for another writer to take, and a release still ends it sooner
+ */
+export async function stopV3WriterRenewal(
+  datastorePath: string,
+): Promise<void> {
+  const entry = writerLockState().held.get(resolve(datastorePath));
+  if (entry === undefined) return;
+  entry.renewalStopped = true;
+  if (entry.renewal !== undefined) clearInterval(entry.renewal);
+  entry.renewal = undefined;
+  entry.renewNow = undefined;
+  await entry.renewing;
+  // a move that failed leaves the hold as it was, still unrenewed
+  await entry.advancing?.catch(() => {});
+}
+
+/**
  * confirmed within its TTL, the earliest another writer could take it over; a
  * process stopped past that is not, and a renewal is asked for at once
  */
@@ -733,8 +906,10 @@ export function v3WriterLeaseConfirmed(datastorePath: string): boolean {
 function writerLease(
   datastorePath: string,
   ttlMs: number,
+  role?: "serve",
+  poll?: V3LeasePoll,
 ): Promise<WriterLease> {
-  return v3WriterLease(v3ControlPlaneAt(datastorePath), ttlMs);
+  return v3WriterLease(v3ControlPlaneAt(datastorePath), ttlMs, role, poll);
 }
 
 /**
@@ -745,6 +920,8 @@ function writerLease(
 export async function v3WriterLease(
   store: WriterLeaseStore,
   ttlMs: number,
+  role?: "serve",
+  poll?: V3LeasePoll,
 ): Promise<WriterLease> {
   const host = Deno.hostname();
   const local = await localProcess();
@@ -755,10 +932,17 @@ export async function v3WriterLease(
       hostname: host,
       pid: local.pid,
       process: local.identity,
+      ...(role !== undefined ? { role } : {}),
     },
     ttlMs,
     now: () => Date.now(),
-    delay: (ms) => new Promise((done) => setTimeout(done, ms)),
+    delay: (ms) => {
+      writerLockState().leaseWaits?.push(ms);
+      return new Promise((done) => setTimeout(done, ms));
+    },
+    ...(poll !== undefined
+      ? { retryMs: poll.retryMs, maxRetryMs: poll.maxRetryMs }
+      : {}),
     // a holder is gone only when its own kernel says so
     judgeHolder: (record) =>
       judgeRecordedProcess(
@@ -799,7 +983,6 @@ function lockInfoOf(inspection: WriterLeaseInspection): LockInfo {
 function legacyLock(datastorePath: string): FileLock {
   return new FileLock(resolve(datastorePath), {
     lockKey: V3_LEGACY_WRITER_LOCK_KEY,
-    sameHostPidCheck: true,
   });
 }
 
@@ -824,4 +1007,19 @@ export async function refuseLiveV3LegacyWriter(
       new LockTimeoutError(V3_LEGACY_WRITER_LOCK_KEY, holder, 0),
     );
   }
+}
+
+/** records the waits of this runtime's lease takers until disposed */
+export function recordV3LeaseWaitsForTesting(): Disposable & {
+  readonly waits: number[];
+} {
+  const state = writerLockState();
+  const waits: number[] = [];
+  state.leaseWaits = waits;
+  return {
+    waits,
+    [Symbol.dispose]: () => {
+      state.leaseWaits = undefined;
+    },
+  };
 }

@@ -18,32 +18,12 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 /**
- * The per-version analysis factors: what the README and `deno doc` output
- * say about one version of an extension. Pure; the caller runs `deno doc`
- * and reads the README.
+ * The per-version analysis factors: what the README and the documentation
+ * measure say about one version of an extension. Pure; the caller reads the
+ * README and runs the measure.
  */
 
-import { stripAnsi } from "../text.ts";
-
-/**
- * Slow-type diagnostic codes emitted by `deno doc --lint`. When any of
- * these appear the package fails the `fast-check` analysis factor.
- */
-export const SLOW_TYPE_CODES: ReadonlySet<string> = new Set([
-  "missing-return-type",
-  "missing-explicit-type",
-  "private-type-ref",
-  "unsupported-ambient-module",
-  "unsupported-complex-reference",
-  "unsupported-default-export-expr",
-  "unsupported-destructuring",
-  "unsupported-global-module",
-  "unsupported-require",
-  "unsupported-ts-export-assignment",
-  "unsupported-ts-instantiation-expression",
-  "unsupported-ts-namespace-export",
-  "unsupported-using-stmt",
-]);
+import type { DocumentationMeasurement } from "../documentation/measure.ts";
 
 /** True if the markdown text contains a fenced code block. */
 export function hasFencedCodeBlock(md: string): boolean {
@@ -56,73 +36,7 @@ export function countFencedCodeBlocks(md: string): number {
   return matches ? matches.length : 0;
 }
 
-/**
- * Parse the combined stdout+stderr from `deno doc --lint`, strip ANSI,
- * and count how many diagnostics belong to {@link SLOW_TYPE_CODES}.
- * `deno doc --lint` exits 0 even with errors printed, so the caller
- * does NOT rely on exit status — this is the source of truth.
- */
-export function countSlowTypeDiagnostics(rawLintOutput: string): number {
-  const plain = stripAnsi(rawLintOutput);
-  const codes = [...plain.matchAll(/error\[([a-z-]+)\]/g)].map((m) => m[1]);
-  let count = 0;
-  for (const code of codes) {
-    if (SLOW_TYPE_CODES.has(code)) count++;
-  }
-  return count;
-}
-
-/** A single node in `deno doc --json` output. */
-export interface DocNode {
-  module_doc?: { doc?: string };
-  symbols?: Array<{
-    name: string;
-    declarations?: Array<{
-      declarationKind: string;
-      jsDoc?: { doc?: string };
-      kind: string;
-    }>;
-  }>;
-}
-
-/** Full `deno doc --json` shape. */
-export interface DocOutput {
-  version: number;
-  nodes: Record<string, DocNode>;
-}
-
-/**
- * Module-level doc check for a single entrypoint. The entrypointUrl is
- * a `file://` URL — that's how `deno doc` keys its output nodes.
- */
-export function hasModuleDoc(doc: DocOutput, entrypointUrl: string): boolean {
-  const node = doc.nodes[entrypointUrl];
-  return !!(node?.module_doc?.doc && node.module_doc.doc.trim());
-}
-
-/**
- * Count `(totalExports, documentedExports)` for one entrypoint.
- * An exported declaration is any symbol with `declarationKind === "export"`.
- * Overloaded symbols declare multiple declarations — each counts separately.
- */
-export function countExports(
-  doc: DocOutput,
-  entrypointUrl: string,
-): { total: number; documented: number } {
-  const node = doc.nodes[entrypointUrl];
-  let total = 0;
-  let documented = 0;
-  for (const sym of node?.symbols ?? []) {
-    for (const d of sym.declarations ?? []) {
-      if (d.declarationKind !== "export") continue;
-      total++;
-      if (d.jsDoc?.doc?.trim()) documented++;
-    }
-  }
-  return { total, documented };
-}
-
-/** What the README and `deno doc` say about one version. */
+/** What the README and the documentation measure say about one version. */
 export interface AnalysisFactors {
   hasReadme: boolean;
   hasReadmeExamples: boolean;
@@ -136,43 +50,33 @@ export interface AnalysisFactors {
 
 /** Compose the per-version analysis factors. Pure — no I/O. */
 export function computeAnalysisFactors(input: {
-  entrypointUrls: string[];
   readme: string | null;
   hasLicenseFile: boolean;
-  doc: DocOutput;
-  rawLintOutput: string;
-  /** `deno doc` could not analyse the source, so `doc` is empty. */
-  docFailed?: boolean;
+  documentation: DocumentationMeasurement;
 }): AnalysisFactors {
-  const { entrypointUrls, readme, hasLicenseFile, doc, rawLintOutput } = input;
-  const docFailed = input.docFailed === true;
-
-  const moduleDocs = entrypointUrls.map((ep) => ({
-    ep,
-    hasDoc: hasModuleDoc(doc, ep),
-  }));
+  const { readme, hasLicenseFile, documentation } = input;
+  const docFailed = documentation.failure !== null;
+  const entrypoints = docFailed ? [] : documentation.entrypoints;
 
   let totalSymbols = 0;
   let documentedSymbols = 0;
-  for (const ep of entrypointUrls) {
-    const { total, documented } = countExports(doc, ep);
-    totalSymbols += total;
-    documentedSymbols += documented;
+  for (const ep of entrypoints) {
+    totalSymbols += ep.exportedSymbols;
+    documentedSymbols += ep.documentedSymbols;
   }
 
   const hasReadmeFile = readme !== null;
-  const hasReadme = hasReadmeFile || moduleDocs.some((m) => m.hasDoc);
+  const hasReadme = hasReadmeFile || entrypoints.some((e) => e.hasModuleDoc);
   const hasReadmeExamples = readme ? hasFencedCodeBlock(readme) : false;
-  const allEntrypointsDocs = moduleDocs.length > 0 &&
-    moduleDocs.every((m) => m.hasDoc);
-  // an unanalysed source documents nothing; the empty doc would otherwise read as 100%
+  const allEntrypointsDocs = entrypoints.length > 0 &&
+    entrypoints.every((e) => e.hasModuleDoc);
+  // an unmeasured source documents nothing; no symbols would otherwise read as 100%
   const ratio = docFailed
     ? 0
     : totalSymbols === 0
     ? 1
     : documentedSymbols / totalSymbols;
   const percentageDocumentedSymbols = Number(ratio.toFixed(4));
-  const allFastCheck = countSlowTypeDiagnostics(rawLintOutput) === 0;
 
   const readmeLength = readme === null ? null : readme.length;
   const readmeCodeBlockCount = readme === null
@@ -184,7 +88,8 @@ export function computeAnalysisFactors(input: {
     hasReadmeExamples,
     allEntrypointsDocs,
     percentageDocumentedSymbols,
-    allFastCheck,
+    // the slow-types check is retired; its row always earns
+    allFastCheck: true,
     readmeLength,
     readmeCodeBlockCount,
     hasLicenseFile,

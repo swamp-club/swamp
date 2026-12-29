@@ -26,14 +26,18 @@
 import type { LitestreamSyncResponse } from "../../../domain/datastore_v3/litestream_replication.ts";
 
 export class LitestreamControlError extends Error {
+  /** the sidecar's own account of a failed sync, as it reported it */
+  readonly sidecarError: string | undefined;
+
   constructor(
     message: string,
     readonly timedOut: boolean,
-    options: { readonly cause?: unknown } = {},
+    options: { readonly cause?: unknown; readonly sidecarError?: string } = {},
   ) {
     super(message);
     this.name = "LitestreamControlError";
     if (options.cause !== undefined) this.cause = options.cause;
+    this.sidecarError = options.sidecarError;
   }
 }
 
@@ -84,10 +88,9 @@ export const unixLitestreamControl: LitestreamControl = {
     const response = await controlRequest(socketPath, "POST", "/sync", {
       deadlineMs,
       ...(signal === undefined ? {} : { signal }),
-      // Litestream's own wait outlasts ours, so a slow upload ends at this
-      // client's deadline, a timeout that leaves the sidecar uploading.
-      // Litestream's own timeout answer would read as a definite failure
-      // and get the sidecar replaced mid-upload.
+      // Litestream's wait outlasts ours: its timeout answer would get the sidecar
+      // replaced. Our close cancels only this request's sync; the sidecar's own
+      // replication goes on uploading.
       body: {
         path: dbPath,
         wait: true,
@@ -95,12 +98,15 @@ export const unixLitestreamControl: LitestreamControl = {
       },
     });
     if (response.status !== 200) {
-      const detail = typeof response.body.error === "string"
-        ? `: ${response.body.error}`
-        : "";
+      const sidecarError = typeof response.body.error === "string"
+        ? response.body.error
+        : undefined;
       throw new LitestreamControlError(
-        `POST /sync answered ${response.status}${detail}`,
+        `POST /sync answered ${response.status}${
+          sidecarError === undefined ? "" : `: ${sidecarError}`
+        }`,
         false,
+        sidecarError === undefined ? {} : { sidecarError },
       );
     }
     return response.body;

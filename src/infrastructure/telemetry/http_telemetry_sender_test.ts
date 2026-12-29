@@ -479,7 +479,7 @@ Deno.test("HttpTelemetrySender.sendBatch does not send the spool endpoint stamp"
   await server.shutdown();
 });
 
-Deno.test("HttpTelemetrySender.sendBatch sends each entry's own repo and distinct id, and the sender's for older entries", async () => {
+Deno.test("HttpTelemetrySender.sendBatch sends each entry's own repo and distinct id, no repo id for one stamped without, and the sender's for older entries", async () => {
   let capturedBody: string | undefined;
   const server = Deno.serve(
     { port: 0, onListen: () => {} },
@@ -499,9 +499,14 @@ Deno.test("HttpTelemetrySender.sendBatch sends each entry's own repo and distinc
       repoId: "repo-b",
       distinctId: "user-b",
     });
+    const withoutRepo = TelemetryEntry.fromData({
+      ...createTestEntry("without-repo", new Date("2024-03-10T10:00:00Z"))
+        .toData(),
+      distinctId: "user-c",
+    });
 
     const result = await sender.sendBatch(
-      [legacy, stamped],
+      [legacy, stamped, withoutRepo],
       "sender-user",
       "repo-a",
     );
@@ -516,8 +521,82 @@ Deno.test("HttpTelemetrySender.sendBatch sends each entry's own repo and distinc
     assertEquals(events[1].distinct_id, "user-b");
     assertEquals(events[1].properties.$repo_id, "repo-b");
     assertEquals("repoId" in events[1].properties, false);
+    assertEquals(events[2].distinct_id, "user-c");
+    assertEquals("$repo_id" in events[2].properties, false);
     assertEquals("distinctId" in events[1].properties, false);
   } finally {
     await server.shutdown();
   }
+});
+
+Deno.test("HttpTelemetrySender.sendBatch: a redirect is a failed send and the key never reaches its target", async () => {
+  const elsewhere: Array<string | null> = [];
+  const target = Deno.serve({ port: 0, onListen: () => {} }, async (req) => {
+    elsewhere.push(req.headers.get("x-api-key"));
+    await req.body?.cancel();
+    return new Response(null, { status: 202 });
+  });
+  const endpoint = Deno.serve({ port: 0, onListen: () => {} }, async (req) => {
+    await req.body?.cancel();
+    return new Response(null, {
+      status: 307,
+      headers: { location: `http://localhost:${target.addr.port}/ingest` },
+    });
+  });
+  try {
+    const sender = new HttpTelemetrySender(
+      `http://localhost:${endpoint.addr.port}`,
+    );
+    const result = await sender.sendBatch(
+      [createTestEntry("redirected", new Date("2026-12-18T10:00:00Z"))],
+      "repo-uuid-123",
+      undefined,
+      "swamp_key-canary",
+    );
+    assertEquals(result, { ok: false, reason: "HTTP 307" });
+    assertEquals(elsewhere, []);
+  } finally {
+    await endpoint.shutdown();
+    await target.shutdown();
+  }
+});
+
+Deno.test("HttpTelemetrySender.sendBatch sends an entry's modelType in its properties", async () => {
+  let capturedBody: string | undefined;
+  const server = Deno.serve({ port: 0 }, async (req: Request) => {
+    capturedBody = await req.text();
+    return new Response(JSON.stringify({ accepted: 1 }), { status: 202 });
+  });
+
+  const sender = new HttpTelemetrySender(
+    `http://localhost:${server.addr.port}`,
+  );
+  const startedAt = new Date("2024-03-10T10:00:00Z");
+  const entry = TelemetryEntry.create({
+    id: "typed-uuid",
+    invocation: {
+      command: "model",
+      subcommand: "method",
+      args: ["run", "importer", "import"],
+      optionKeys: [],
+      globalOptions: [],
+    },
+    result: { status: "success", exitCode: 0 },
+    startedAt,
+    completedAt: new Date(startedAt.getTime() + 1000),
+    swampVersion: "1.0.0",
+    denoVersion: "2.1.0",
+    platform: "linux",
+    modelType: "@swamp/agent-sessions",
+  });
+
+  const result = await sender.sendBatch([entry], "repo-uuid-123");
+
+  assertEquals(result.ok, true);
+  assertEquals(
+    JSON.parse(capturedBody!).properties.modelType,
+    "@swamp/agent-sessions",
+  );
+
+  await server.shutdown();
 });

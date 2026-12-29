@@ -32,8 +32,10 @@ import {
   renderAutoResolveNetworkError,
   renderAutoResolveNoStableVersion,
   renderAutoResolveNotFound,
+  renderAutoResolveRecordedLocally,
   renderAutoResolveSearching,
   renderAutoResolveTruncated,
+  renderAutoResolveUnrecorded,
 } from "./extension_auto_resolve.ts";
 
 function captureOutput(fn: () => void): string[] {
@@ -461,28 +463,156 @@ Deno.test("renderAutoResolveLegacyInstallation: json mode emits legacy paths", (
   }
 });
 
-Deno.test("renderAutoResolveLocalSourceFailed: log mode shows Error with doctor suggestion", () => {
+const widgetFailure = {
+  file: "extensions/models/widget.ts",
+  error: "deno bundle failed\nerror: SyntaxError: Unexpected token\n",
+};
+
+Deno.test("renderAutoResolveLocalSourceFailed: log mode shows Error, file, indexing error and doctor suggestion", () => {
   const lines = captureOutput(() => {
-    renderAutoResolveLocalSourceFailed("@acme/widget", "log");
+    renderAutoResolveLocalSourceFailed("@acme/widget", widgetFailure, "log");
   });
   const output = lines.join("\n");
   assertStringIncludes(output, "Error");
   assertStringIncludes(output, "local source extension failed to index");
+  assertStringIncludes(output, "extensions/models/widget.ts");
+  assertStringIncludes(output, "deno bundle failed");
+  assertStringIncludes(output, "error: SyntaxError: Unexpected token");
   assertStringIncludes(output, "swamp doctor extensions");
 });
 
-Deno.test("renderAutoResolveLocalSourceFailed: json mode emits local_source_failed reason", () => {
+Deno.test("renderAutoResolveLocalSourceFailed: log mode omits the error line when no error was recorded", () => {
+  const lines = captureOutput(() => {
+    renderAutoResolveLocalSourceFailed(
+      "@acme/widget",
+      { file: "extensions/models/widget.ts", error: "" },
+      "log",
+    );
+  });
+  const output = lines.join("\n");
+  assertStringIncludes(output, "extensions/models/widget.ts");
+  assertStringIncludes(output, "swamp doctor extensions");
+  assertEquals(lines.length, 3);
+});
+
+Deno.test("renderAutoResolveLocalSourceFailed: json mode emits local_source_failed with file and error", () => {
   const logs: string[] = [];
   const origLog = console.log;
   console.log = (msg: string) => logs.push(msg);
   try {
-    renderAutoResolveLocalSourceFailed("@acme/widget", "json");
+    renderAutoResolveLocalSourceFailed("@acme/widget", widgetFailure, "json");
     assertEquals(logs.length, 1);
-    const parsed = JSON.parse(logs[0]);
-    assertEquals(parsed.status, "failed");
-    assertEquals(parsed.reason, "local_source_failed");
-    assertEquals(parsed.type, "@acme/widget");
+    assertEquals(JSON.parse(logs[0]), {
+      event: "auto_resolve",
+      status: "failed",
+      type: "@acme/widget",
+      reason: "local_source_failed",
+      file: "extensions/models/widget.ts",
+      error: widgetFailure.error,
+    });
   } finally {
     console.log = origLog;
   }
+});
+
+Deno.test("renderAutoResolveRecordedLocally: log mode names the versioned forced pull for a repo-trusted install", () => {
+  const output = captureOutput(() => {
+    renderAutoResolveRecordedLocally({
+      name: "@acme/widget",
+      version: "1.2.0",
+      reason: "repo_trusted",
+      shareable: true,
+    }, "log");
+  }).join("\n");
+  assertStringIncludes(output, "recorded in this checkout only");
+  assertStringIncludes(
+    output,
+    "swamp extension pull @acme/widget@1.2.0 --force",
+  );
+});
+
+Deno.test("renderAutoResolveRecordedLocally: json mode carries reason and command", () => {
+  const [line] = captureOutput(() => {
+    renderAutoResolveRecordedLocally({
+      name: "@acme/widget",
+      version: "1.2.0",
+      reason: "repo_trusted",
+      shareable: true,
+    }, "json");
+  });
+  assertEquals(JSON.parse(line), {
+    event: "auto_resolve",
+    status: "recorded_locally",
+    extension: "@acme/widget",
+    version: "1.2.0",
+    reason: "repo_trusted",
+    command: "swamp extension pull @acme/widget@1.2.0 --force",
+  });
+});
+
+Deno.test("renderAutoResolveRecordedLocally: no share command for a login-trusted install or an unresolved base", () => {
+  for (
+    const record of [
+      {
+        name: "@acme/widget",
+        version: "1.2.0",
+        reason: "login_trusted" as const,
+        shareable: true,
+      },
+      {
+        name: "@acme/widget",
+        version: "1.2.0",
+        reason: "repo_trusted" as const,
+        shareable: false,
+      },
+    ]
+  ) {
+    const [line] = captureOutput(() => {
+      renderAutoResolveRecordedLocally(record, "json");
+    });
+    assertEquals(JSON.parse(line).command, undefined);
+  }
+});
+
+Deno.test("renderAutoResolveUnrecorded: json mode reports the files and the forced pull", () => {
+  const [line] = captureOutput(() => {
+    renderAutoResolveUnrecorded(
+      "@acme/widget",
+      "1.2.0",
+      ["models/widget.ts"],
+      true,
+      "json",
+    );
+  });
+  assertEquals(JSON.parse(line), {
+    event: "auto_resolve",
+    status: "failed",
+    extension: "@acme/widget",
+    version: "1.2.0",
+    reason: "unrecorded_on_disk",
+    paths: ["models/widget.ts"],
+    command: "swamp extension pull @acme/widget@1.2.0 --force",
+    shares: true,
+  });
+});
+
+Deno.test("renderAutoResolveUnrecorded: log mode says the pull also shares it only when it does", () => {
+  const sharing = captureOutput(() => {
+    renderAutoResolveUnrecorded("@acme/widget", "1.2.0", ["a.ts"], true, "log");
+  }).join("\n");
+  assertStringIncludes(sharing, "share the extension with the team");
+  const local = captureOutput(() => {
+    renderAutoResolveUnrecorded(
+      "@acme/widget",
+      "1.2.0",
+      ["a.ts"],
+      false,
+      "log",
+    );
+  }).join("\n");
+  assertEquals(local.includes("share"), false);
+  assertStringIncludes(
+    local,
+    "swamp extension pull @acme/widget@1.2.0 --force",
+  );
 });

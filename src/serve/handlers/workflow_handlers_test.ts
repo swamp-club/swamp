@@ -19,11 +19,18 @@
 
 import { RunIndexSnapshot } from "../../domain/workflows/run_index_snapshot.ts";
 import type { WorkflowRunSummary } from "../../domain/workflows/workflow_run_summary.ts";
-import { assert, assertEquals, assertThrows } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
 import type { AuditEvent } from "../../domain/serve_audit/audit_event.ts";
-import { dirname, join } from "@std/path";
+import { dirname, isAbsolute, join } from "@std/path";
 import { stringify as stringifyYaml } from "@std/yaml";
+import { ProcessRuntime } from "../../infrastructure/runtime/process_runtime.ts";
 import { YamlWorkflowRepository } from "../../infrastructure/persistence/yaml_workflow_repository.ts";
+import { workflowDefinitionCacheStatsForTesting } from "../../infrastructure/persistence/workflow_definition_cache.ts";
 import { ExtensionWorkflowRepository } from "../../infrastructure/persistence/extension_workflow_repository.ts";
 import { CompositeWorkflowRepository } from "../../infrastructure/persistence/composite_workflow_repository.ts";
 import { createConditionEvaluator } from "../../domain/access/policy_snapshot_loader.ts";
@@ -34,11 +41,12 @@ import {
   handleWorkflowCreate,
   handleWorkflowDelete,
   handleWorkflowEdit,
+  handleWorkflowGet,
   handleWorkflowHistoryGet,
   handleWorkflowHistoryLogs,
   handleWorkflowRunSearch,
   handleWorkflowRunSummary,
-  handleWorkflowSearch,
+  handleWorkflowSearch as searchWithRealConfig,
   handleWorkflowTriggerGet,
   handleWorkflowTriggerSet,
   handleWorkflowValidate,
@@ -60,9 +68,12 @@ import { Step } from "../../domain/workflows/step.ts";
 import { StepTask } from "../../domain/workflows/step_task.ts";
 import { WorkflowRun } from "../../domain/workflows/workflow_run.ts";
 import { cancelAndSettle } from "../../domain/workflows/abort_settlement.ts";
+import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
 import { nestedChain } from "../../domain/workflows/nested_run_test_helpers.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { YamlWorkflowRunRepository } from "../../infrastructure/persistence/yaml_workflow_run_repository.ts";
+import { createSyncGate, withSyncGate } from "../sync_gate.ts";
+import { YamlEvaluatedWorkflowRepository } from "../../infrastructure/persistence/yaml_evaluated_workflow_repository.ts";
 import {
   SEARCH_SCAN_SHARE,
   withScanPermit,
@@ -106,6 +117,15 @@ import { toRunData } from "../../libswamp/workflows/run.ts";
 import { serializeEvent } from "../serializer.ts";
 import { RunSensitiveValues } from "../../domain/secrets/run_sensitive_values.ts";
 import { SecretBagRegistry } from "../../domain/vaults/secret_bag_registry.ts";
+
+// a search resolves every workspace in the registry, so never the developer's own
+const handleWorkflowSearch = (
+  ...args: Parameters<typeof searchWithRealConfig>
+) =>
+  withMockedEnv(
+    { SWAMP_CONFIG_DIR: join("/nonexistent", crypto.randomUUID()) },
+    () => searchWithRealConfig(...args),
+  );
 
 function makeWorkflowRepo(
   workflows: Map<string, Workflow>,
@@ -221,6 +241,7 @@ const searchAuthBase: Omit<ServeAuthConfig, "mode"> = {
   approveRequiresExplicitGrant: false,
   signalRequiresExplicitGrant: false,
   tagRequiresExplicitGrant: false,
+  stepsRequireExplicitGrant: false,
 };
 
 const searchPrincipal: Principal = { kind: "user", id: "reader" };
@@ -243,15 +264,43 @@ function makeSearchCtx(
   grants?: Grant[],
   runsPerWorkflow = 1,
   workflowCount = 5,
+  guided: readonly number[] = [],
+  decorate: (i: number) => Record<string, unknown> = () => ({}),
+  definitions: { definition: Definition; type: ModelType }[] = [],
 ): ConnectionContext {
-  const workflows = Array.from({ length: workflowCount }, (_, i) => ({
-    id: crypto.randomUUID(),
-    name: `wf-${i}`,
-    jobs: [{ steps: Array.from({ length: i + 1 }, () => ({})) }],
-  }));
+  const workflows = Array.from(
+    { length: workflowCount },
+    (_, i) =>
+      Workflow.fromData(
+        {
+          id: crypto.randomUUID(),
+          name: `wf-${i}`,
+          version: 1,
+          jobs: [{
+            name: "main",
+            steps: Array.from({ length: i + 1 }, (_, k) => ({
+              name: `s${k}`,
+              task: { type: "manual_approval", prompt: "go?" },
+            })),
+          }],
+          ...(guided.includes(i) &&
+            { guidance: { description: `use wf-${i}`, body: "body" } }),
+          ...decorate(i),
+        } as unknown as Parameters<typeof Workflow.fromData>[0],
+      ),
+  );
   const ctx: Record<string, unknown> = {
+    repoDir: join(
+      Deno.cwd(),
+      "unregistered-repo-for-search",
+      crypto.randomUUID(),
+    ),
     authConfig: { ...searchAuthBase, mode: grants ? "token" : "none" },
     repoContext: {
+      definitionRepo: {
+        findAllGlobal: () => Promise.resolve(definitions),
+        findAllIncludingAutoGlobal: () => Promise.resolve(definitions),
+      },
       workflowRepo: {
         findAll: () => Promise.resolve(workflows),
         findById: (id: string) =>
@@ -340,6 +389,284 @@ Deno.test("handleWorkflowSearch: pages after authorization so hidden workflows d
 
   assertEquals(names(frames[0], "name"), ["wf-0", "wf-2"]);
   assertEquals(frames[0].payload?.total, 3);
+});
+
+Deno.test("handleWorkflowSearch: a second search with grants on builds no workflow from unchanged files, and replies the same", async () => {
+  await new ProcessRuntime(crypto.randomUUID()).run(async () => {
+    const dir = await Deno.makeTempDir({ prefix: "swamp-test-" });
+    try {
+      const ctx = makeSearchCtx([
+        readGrant("g0", "wf-0"),
+        readGrant("g2", "wf-2"),
+      ]) as unknown as { repoContext: Record<string, unknown> };
+      const shown = await (ctx.repoContext.workflowRepo as {
+        findAll(): Promise<Workflow[]>;
+      }).findAll();
+      const repo = new YamlWorkflowRepository(dir);
+      for (const workflow of shown) await repo.save(workflow);
+      ctx.repoContext.workflowRepo = repo;
+
+      const search = async () => {
+        const { socket, frames } = makeSearchSocket();
+        await handleWorkflowSearch(
+          socket,
+          ctx as unknown as ConnectionContext,
+          "req-cache",
+          new AbortController(),
+          searchPrincipal,
+        );
+        return frames[0];
+      };
+      const first = await search();
+      const keptAfterFirst = workflowDefinitionCacheStatsForTesting().kept;
+      const second = await search();
+
+      assertEquals(names(second, "name"), ["wf-0", "wf-2"]);
+      assertEquals(second.payload, first.payload);
+      assertEquals(
+        workflowDefinitionCacheStatsForTesting().kept,
+        keptAfterFirst,
+      );
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  });
+});
+
+const QUERY_DECOR: Record<number, Record<string, unknown>> = {
+  0: { description: "Deploy the web tier", tags: { team: "platform" } },
+  1: {
+    description: "Deploy the database",
+    jobs: [{
+      name: "main",
+      steps: [{
+        name: "make",
+        task: {
+          type: "model_method",
+          modelIdOrName: "db-server",
+          methodName: "create",
+        },
+      }],
+    }],
+  },
+  2: { description: "Back up the web tier" },
+  3: {
+    description: "Deploy web caches",
+    jobs: [{
+      name: "main",
+      steps: [{
+        name: "make",
+        task: {
+          type: "model_method",
+          modelIdOrName: "db-server",
+          methodName: "warm",
+        },
+      }],
+    }],
+  },
+};
+
+async function searchFor(
+  payload: Record<string, unknown>,
+  grants?: Grant[],
+): Promise<SentFrame> {
+  const { socket, frames } = makeSearchSocket();
+  await handleWorkflowSearch(
+    socket,
+    makeSearchCtx(grants, 1, 5, [], (i) => QUERY_DECOR[i] ?? {}),
+    "req-q",
+    new AbortController(),
+    grants ? searchPrincipal : null,
+    payload,
+  );
+  assertEquals(frames.length, 1);
+  return frames[0];
+}
+
+Deno.test("handleWorkflowSearch: a multi-word query needs every word, in any order", async () => {
+  const frame = await searchFor({ query: "web deploy" });
+  assertEquals(names(frame, "name"), ["wf-0", "wf-3"]);
+  assertEquals(frame.payload?.total, 2);
+});
+
+Deno.test("handleWorkflowSearch: a quoted term matches as one phrase", async () => {
+  const frame = await searchFor({ query: '"the web tier"' });
+  assertEquals(names(frame, "name"), ["wf-0", "wf-2"]);
+  assertEquals(
+    names(await searchFor({ query: '"web the"' }), "name"),
+    [],
+  );
+});
+
+Deno.test("handleWorkflowSearch: uses: and tag: filter, and results carry references and tags", async () => {
+  const frame = await searchFor({ query: "uses:db-server" });
+  assertEquals(names(frame, "name"), ["wf-1", "wf-3"]);
+  assertEquals(names(frame, "references")[0], {
+    definitions: ["db-server"],
+    types: [],
+    workflows: [],
+  });
+  const tagged = await searchFor({ query: "tag:team=platform" });
+  assertEquals(names(tagged, "name"), ["wf-0"]);
+  assertEquals(names(tagged, "tags"), [{ team: "platform" }]);
+});
+
+Deno.test("handleWorkflowSearch: uses:<type> reaches a definition's type only when the reader may read the definition", async () => {
+  const callsDefinition = (i: number) => ({
+    jobs: [{
+      name: "main",
+      steps: [{
+        name: "s",
+        task: {
+          type: "model_method",
+          modelIdOrName: i === 0 ? "secret-db" : "open-db",
+          methodName: "get",
+        },
+      }],
+    }],
+  });
+  const definitions = [
+    { name: "secret-db", type: "@swamp/aws/rds" },
+    { name: "open-db", type: "command/shell" },
+  ].map(({ name, type }) => ({
+    definition: Definition.create({ name }),
+    type: ModelType.create(type),
+  }));
+  const modelGrant = (pattern: string): Grant => ({
+    ...readGrant(`model-${pattern}`, pattern),
+    resource: { kind: "model", pattern },
+  });
+  const search = async (query: string, grants: Grant[]) => {
+    const { socket, frames } = makeSearchSocket();
+    await handleWorkflowSearch(
+      socket,
+      makeSearchCtx(grants, 1, 2, [], callsDefinition, definitions),
+      "req-types",
+      new AbortController(),
+      searchPrincipal,
+      { query },
+    );
+    return frames[0];
+  };
+
+  const narrow = [readGrant("wf", "*"), modelGrant("open-*")];
+  assertEquals(names(await search("uses:@swamp/aws/rds", narrow), "name"), []);
+  const narrowed = await search("uses:command", narrow);
+  assertEquals(names(narrowed, "name"), ["wf-1"]);
+  assertEquals(names(narrowed, "typesFromDefinitions"), [["command/shell"]]);
+
+  const wide = [readGrant("wf", "*"), modelGrant("*")];
+  assertEquals(names(await search("uses:@swamp/aws/rds", wide), "name"), [
+    "wf-0",
+  ]);
+});
+
+Deno.test("handleWorkflowSearch: only a uses: query reads definitions and authorizes them", async () => {
+  const definitions = [{
+    definition: Definition.create({ name: "open-db" }),
+    type: ModelType.create("command/shell"),
+  }];
+  const callsDefinition = () => ({
+    jobs: [{
+      name: "main",
+      steps: [{
+        name: "s",
+        task: {
+          type: "model_method",
+          modelIdOrName: "open-db",
+          methodName: "get",
+        },
+      }],
+    }],
+  });
+  const grants: Grant[] = [readGrant("wf", "*"), {
+    ...readGrant("model-all", "*"),
+    resource: { kind: "model", pattern: "*" },
+  }];
+  const search = async (payload: Record<string, unknown>) => {
+    const ctx = makeSearchCtx(grants, 1, 2, [0], callsDefinition, definitions);
+    const work = { definitionReads: 0, modelDecisions: 0 };
+    const repo = ctx.repoContext.definitionRepo as unknown as Record<
+      "findAllGlobal" | "findAllIncludingAutoGlobal",
+      () => Promise<unknown>
+    >;
+    for (
+      const method of ["findAllGlobal", "findAllIncludingAutoGlobal"] as const
+    ) {
+      const read = repo[method];
+      repo[method] = () => {
+        work.definitionReads++;
+        return read();
+      };
+    }
+    const service = ctx.policySnapshotLoader!.decisionService;
+    for (const method of ["decide", "explain"] as const) {
+      const decide = service[method].bind(service) as (
+        ...args: Parameters<typeof service.decide>
+      ) => unknown;
+      (service as unknown as Record<string, unknown>)[method] = (
+        ...args: Parameters<typeof service.decide>
+      ) => {
+        if (args[2].kind === "model") work.modelDecisions++;
+        return decide(...args);
+      };
+    }
+    const { socket, frames } = makeSearchSocket();
+    await handleWorkflowSearch(
+      socket,
+      ctx,
+      "req-work",
+      new AbortController(),
+      searchPrincipal,
+      payload,
+    );
+    return { frame: frames[0], work };
+  };
+
+  for (
+    const payload of [
+      {},
+      { query: "wf-1" },
+      { query: "tag:team=platform" },
+      { hasGuidance: true },
+    ]
+  ) {
+    const { frame, work } = await search(payload);
+    assertEquals(work, { definitionReads: 0, modelDecisions: 0 });
+    for (const types of names(frame, "typesFromDefinitions")) {
+      assertEquals(types, undefined);
+    }
+  }
+
+  const { frame, work } = await search({ query: "uses:command" });
+  assertEquals(work.definitionReads > 0, true);
+  assertEquals(work.modelDecisions > 0, true);
+  assertEquals(names(frame, "name"), ["wf-0", "wf-1"]);
+  assertEquals(names(frame, "typesFromDefinitions"), [
+    ["command/shell"],
+    ["command/shell"],
+  ]);
+});
+
+Deno.test("handleWorkflowSearch: total counts matches the reader may see, before paging", async () => {
+  const frame = await searchFor(
+    { query: "uses:db-server deploy", offset: 0, limit: 1 },
+    [readGrant("g1", "wf-1"), readGrant("g3", "wf-3")],
+  );
+  assertEquals(names(frame, "name"), ["wf-1"]);
+  assertEquals(frame.payload?.total, 2);
+  const hidden = await searchFor(
+    { query: "uses:db-server" },
+    [readGrant("g1", "wf-1")],
+  );
+  assertEquals(names(hidden, "name"), ["wf-1"]);
+  assertEquals(hidden.payload?.total, 1);
+});
+
+Deno.test("handleWorkflowSearch: workspace: matches nothing in an unregistered repo", async () => {
+  const frame = await searchFor({ query: "workspace:anything" });
+  assertEquals(names(frame, "name"), []);
+  assertEquals(frame.payload?.total, 0);
 });
 
 Deno.test("handleWorkflowRunSearch: pages newest-first runs and reports total beside data", async () => {
@@ -792,6 +1119,146 @@ Deno.test("handleWorkflowHistoryGet: returns step outputs read from the datastor
       stdout: "hello",
       apiKey: "not-for-you",
     });
+  });
+});
+
+Deno.test("handleWorkflowHistoryGet: names the run file relative to the serve's repo", async () => {
+  await withHistoryRepo(async (dir) => {
+    const workflow = await seedHistoryRun(dir);
+
+    const frame = await historyGet(makeHistoryCtx(dir, workflow), null);
+
+    const data = frame.payload?.data as { id?: string; path?: string };
+    const path = data.path ?? "";
+    assert(!isAbsolute(path), path);
+    assert(!path.startsWith(".."), path);
+    assert(path.endsWith(`workflow-run-${data.id}.yaml`), path);
+  });
+});
+
+async function workflowGetPath(
+  dir: string,
+  filePath: string,
+): Promise<{ path?: string; name?: string }> {
+  const workflow = Workflow.create({ name: "pathed", jobs: [] });
+  const ctx = makeHistoryCtx(dir, workflow);
+  const repoContext = ctx.repoContext as unknown as Record<string, unknown>;
+  repoContext.workflowRepo = {
+    ...makeWorkflowRepo(new Map([[workflow.name, workflow]])),
+    getPath: () => filePath,
+  };
+  const frames: Array<
+    { type: string; payload?: { data: { path?: string; name?: string } } }
+  > = [];
+  const socket = {
+    readyState: WebSocket.OPEN,
+    send: (data: string) => frames.push(JSON.parse(data)),
+  } as unknown as WebSocket;
+  await handleWorkflowGet(
+    socket,
+    ctx,
+    "req-get",
+    { workflowIdOrName: "pathed" },
+    new AbortController(),
+    null,
+  );
+  assertEquals(frames.map((f) => f.type), ["workflow.get"]);
+  return frames[0].payload!.data;
+}
+
+Deno.test("handleWorkflowGet: names the workflow file relative to the serve's repo", async () => {
+  await withHistoryRepo(async (dir) => {
+    const data = await workflowGetPath(
+      dir,
+      join(dir, "workflows", "workflow-pathed.yaml"),
+    );
+    assertEquals(data.name, "pathed");
+    assertEquals(data.path, join("workflows", "workflow-pathed.yaml"));
+  });
+});
+
+Deno.test("handleWorkflowGet: leaves the path out for a workflow file outside the serve's repo", async () => {
+  await withHistoryRepo(async (dir) => {
+    const data = await workflowGetPath(
+      dir,
+      join(dirname(dir), "elsewhere", "workflow-pathed.yaml"),
+    );
+    assertEquals(data.name, "pathed");
+    assertEquals("path" in data, false);
+  });
+});
+
+Deno.test("handleWorkflowHistoryGet: a fan-out job's reply carries its plan, lanes and halt, with the policy from the run's evaluated workflow and no instance ids", async () => {
+  await withHistoryRepo(async (dir) => {
+    const workflow = Workflow.create({
+      name: "history-wf",
+      jobs: [
+        Job.create({
+          name: "patch",
+          fanOut: { offline: "fail", minWorkers: 1 },
+          labels: { role: "web" },
+          steps: [
+            Step.create({
+              name: "apply",
+              task: StepTask.directExecution("command/shell", "host", "run"),
+            }),
+          ],
+        }),
+      ],
+    });
+    const data = WorkflowRun.create(workflow).toData();
+    data.status = "failed";
+    data.runPlan = { fingerprint: "fp", evaluatedWorkflowId: data.id };
+    data.jobs = [{
+      jobName: "patch",
+      status: "failed",
+      steps: [
+        { stepName: "apply[a]", status: "failed", error: "boom" },
+        {
+          stepName: "apply[b]",
+          status: "skipped",
+          skipReason: { kind: "job_skipped" },
+        },
+      ],
+      fanOutPlan: {
+        members: ["a", "b"].map((worker, batch) => ({
+          worker,
+          instanceUuid: `uuid-${worker}`,
+          disposition: "dispatch" as const,
+          batch,
+        })),
+        plannedLanes: 2,
+        maxFailures: 0,
+        batches: [["a"], ["b"]],
+        lanes: ["a", "b"].map((worker) => ({
+          name: `patch[${worker}]`,
+          worker,
+          instanceUuid: `uuid-${worker}`,
+          steps: [],
+        })),
+      },
+      fanOutHalts: [{ batch: 1, maxFailures: 0, failed: ["a"], held: ["b"] }],
+    }];
+    const run = WorkflowRun.fromData(data);
+    await new YamlWorkflowRunRepository(dir).save(workflow.id, run);
+    await new YamlEvaluatedWorkflowRepository(dir).saveForRun(run.id, workflow);
+
+    const frame = await historyGet(makeHistoryCtx(dir, workflow), null);
+
+    const fanOut = (frame.payload?.data.jobs[0] as {
+      fanOut?: {
+        policy?: unknown;
+        members: Array<{ worker: string; lane?: string }>;
+        halts: unknown[];
+      };
+    }).fanOut;
+    assertEquals(fanOut?.policy, { offline: "fail", minWorkers: 1 });
+    assertEquals(
+      fanOut?.members.map((member) => [member.worker, member.lane]),
+      [["a", "failed"], ["b", "held"]],
+    );
+    assertEquals(fanOut?.halts.length, 1);
+    assertEquals(JSON.stringify(frame).includes("uuid-"), false);
   });
 });
 
@@ -2185,6 +2652,216 @@ Deno.test("handleWorkflowDelete: records the deleted workflow and the requesting
   });
 });
 
+async function saveRuns(
+  dir: string,
+  workflow: Workflow,
+  count: number,
+): Promise<YamlWorkflowRunRepository> {
+  const runRepo = new YamlWorkflowRunRepository(dir);
+  for (let i = 0; i < count; i++) {
+    const run = WorkflowRun.create(workflow);
+    run.start();
+    await runRepo.save(workflow.id, run);
+  }
+  return runRepo;
+}
+
+function deleteSocket(
+  onFrame: (frame: { type: string; payload?: unknown }) => void,
+): WebSocket {
+  return {
+    readyState: WebSocket.OPEN,
+    send(data: string) {
+      onFrame(JSON.parse(data));
+    },
+    close() {},
+  } as unknown as WebSocket;
+}
+
+Deno.test("handleWorkflowDelete: takes the sync gate a batch at a time, so a write queued during the delete runs before it ends", async () => {
+  await withWorkflowRepo(async (dir, repo) => {
+    const workflow = await saveEditWorkflow(repo, "big-wf");
+    const runRepo = await saveRuns(dir, workflow, 101);
+    const syncGate = createSyncGate();
+    const order: string[] = [];
+    let queued: Promise<void> | undefined;
+    const socket = deleteSocket((frame) => {
+      if (frame.type === "workflow.delete.part") {
+        const { deleted, total } = frame.payload as {
+          deleted: number;
+          total: number;
+        };
+        order.push(`part:${deleted}/${total}`);
+        queued ??= withSyncGate(syncGate, () => {
+          order.push("other write");
+          return Promise.resolve();
+        });
+      } else {
+        order.push(frame.type);
+      }
+    });
+
+    await handleWorkflowDelete(
+      socket,
+      { ...tracedWorkflowCtx(dir, repo), syncGate } as ConnectionContext,
+      "req-delete-batched",
+      { workflowIdOrName: workflow.id },
+      new AbortController(),
+      null,
+    );
+    await queued;
+
+    assertEquals(order, [
+      "part:50/101",
+      "other write",
+      "part:100/101",
+      "part:101/101",
+      "workflow.delete",
+    ]);
+    assertEquals(await repo.findById(workflow.id), null);
+    assertEquals((await runRepo.findAllByWorkflowId(workflow.id)).length, 0);
+  });
+});
+
+Deno.test("handleWorkflowDelete: a cancel between batches keeps the workflow and the runs not yet deleted", async () => {
+  await withWorkflowRepo(async (dir, repo) => {
+    const workflow = await saveEditWorkflow(repo, "kept-wf");
+    const runRepo = await saveRuns(dir, workflow, 60);
+    const controller = new AbortController();
+    const frames: {
+      type: string;
+      error?: { code: string; message: string };
+    }[] = [];
+    const socket = deleteSocket((frame) => {
+      frames.push(
+        frame as { type: string; error?: { code: string; message: string } },
+      );
+      if (frame.type === "workflow.delete.part") controller.abort();
+    });
+
+    await handleWorkflowDelete(
+      socket,
+      {
+        ...tracedWorkflowCtx(dir, repo),
+        syncGate: createSyncGate(),
+      } as ConnectionContext,
+      "req-delete-cancelled",
+      { workflowIdOrName: workflow.id },
+      controller,
+      null,
+    );
+
+    assertEquals(frames.map((frame) => frame.type), [
+      "workflow.delete.part",
+      "error",
+    ]);
+    assertEquals(frames[1].error!.code, "cancelled");
+    assertStringIncludes(frames[1].error!.message, "after 50 of 60 runs");
+    assertEquals((await repo.findById(workflow.id))?.name, "kept-wf");
+    assertEquals((await runRepo.findAllByWorkflowId(workflow.id)).length, 10);
+  });
+});
+
+Deno.test("handleWorkflowDelete: where members forward records, a run serve starts driving during a write-only delete stops it with the workflow kept", async () => {
+  await withWorkflowRepo(async (dir, repo) => {
+    const workflow = await saveEditWorkflow(repo, "turns-guarded-wf");
+    const runRepo = await saveRuns(dir, workflow, 60);
+    const ids = (await runRepo.findAllByWorkflowId(workflow.id))
+      .map((run) => run.id).sort();
+    const syncGate = createSyncGate();
+    const ctx = {
+      ...workflowEditCtx(dir, repo, [workflowGrant({ actions: ["write"] })]),
+      datastoreResolver: {
+        resolvePath: (subdir: string) => join(dir, ".swamp", subdir),
+      },
+      syncGate,
+    } as unknown as Record<string, unknown>;
+    ctx.repoContext = {
+      workflowRepo: repo,
+      workflowRunRepo: runRepo,
+      takesForwardedRunRecords: true,
+    };
+    const frames: { type: string; error?: { message: string } }[] = [];
+    let guarding: Promise<void> | undefined;
+    const socket = deleteSocket((frame) => {
+      frames.push(frame as { type: string; error?: { message: string } });
+      // queued behind the gate before the second batch asks for it
+      guarding ??= withSyncGate(syncGate, async () => {
+        const run = await runRepo.findById(workflow.id, ids[55]);
+        run!.start(1, "serve-node");
+        await runRepo.save(workflow.id, run!);
+      });
+    });
+
+    await handleWorkflowDelete(
+      socket,
+      ctx as unknown as ConnectionContext,
+      "req-delete-turns-guarded",
+      { workflowIdOrName: workflow.id },
+      new AbortController(),
+      WORKFLOW_EDITOR,
+    );
+    await guarding;
+
+    assertEquals(frames.map((frame) => frame.type), [
+      "workflow.delete.part",
+      "error",
+    ]);
+    assertStringIncludes(frames[1].error!.message, "asks for admin");
+    assertEquals((await repo.findById(workflow.id))?.name, workflow.name);
+    assertEquals((await runRepo.findAllByWorkflowId(workflow.id)).length, 10);
+  });
+});
+
+Deno.test("handleWorkflowDelete: where members forward records, a run that cannot be read during a write-only delete stops it and says why", async () => {
+  await withWorkflowRepo(async (dir, repo) => {
+    const workflow = await saveEditWorkflow(repo, "turns-unreadable-wf");
+    const runRepo = await saveRuns(dir, workflow, 60);
+    const ids = (await runRepo.findAllByWorkflowId(workflow.id))
+      .map((run) => run.id).sort();
+    const syncGate = createSyncGate();
+    const ctx = {
+      ...workflowEditCtx(dir, repo, [workflowGrant({ actions: ["write"] })]),
+      datastoreResolver: {
+        resolvePath: (subdir: string) => join(dir, ".swamp", subdir),
+      },
+      syncGate,
+    } as unknown as Record<string, unknown>;
+    ctx.repoContext = {
+      workflowRepo: repo,
+      workflowRunRepo: runRepo,
+      takesForwardedRunRecords: true,
+    };
+    const frames: { type: string; error?: { message: string } }[] = [];
+    let breaking: Promise<void> | undefined;
+    const socket = deleteSocket((frame) => {
+      frames.push(frame as { type: string; error?: { message: string } });
+      breaking ??= withSyncGate(syncGate, () =>
+        Deno.writeTextFile(
+          runRepo.getPath(workflow.id, ids[55]),
+          "id: [not a run\n",
+        ));
+    });
+
+    await handleWorkflowDelete(
+      socket,
+      ctx as unknown as ConnectionContext,
+      "req-delete-turns-unreadable",
+      { workflowIdOrName: workflow.id },
+      new AbortController(),
+      WORKFLOW_EDITOR,
+    );
+    await breaking;
+
+    assertEquals(frames.map((frame) => frame.type), [
+      "workflow.delete.part",
+      "error",
+    ]);
+    assertStringIncludes(frames[1].error!.message, "could not be read");
+    assertEquals((await repo.findById(workflow.id))?.name, workflow.name);
+  });
+});
+
 function tracedRequest(
   type: string,
   socket: WebSocket,
@@ -2379,6 +3056,108 @@ Deno.test("handleWorkflowRunSearch: traces the search, its run selection, redact
   });
 });
 
+Deno.test("handleWorkflowSearch: traces the search, its definitions load, authorization and send under the request span", async () => {
+  const ctx = makeSearchCtx([
+    readGrant("g0", "wf-0"),
+    readGrant("g2", "wf-2"),
+    readGrant("g3", "wf-3"),
+  ]);
+  await withCapturedSpans(async (spans) => {
+    const { socket, frames } = makeSearchSocket();
+    await tracedRequest(
+      "workflow.search",
+      socket,
+      searchPrincipal,
+      () =>
+        handleWorkflowSearch(
+          socket,
+          ctx,
+          "req-search-traced",
+          new AbortController(),
+          searchPrincipal,
+          { offset: 0, limit: 2 },
+        ),
+    );
+    assertEquals(frames.map((f) => f.type), ["workflow.search"]);
+
+    const request = assertChildren(spans, "swamp.serve.request", [
+      "swamp.workflow.search",
+      "swamp.serve.authorize",
+      "swamp.serve.response.send",
+    ]);
+    const search = assertChildren(spans, "swamp.workflow.search", [
+      "swamp.workflow.definitions.load",
+    ]);
+    assertEquals(search.attributes["search.results"], 5);
+    const load = findSpan(spans, "swamp.workflow.definitions.load");
+    assertEquals(load.attributes["workflows.count"], 5);
+    assertEquals(
+      spans.some((s) => s.name === "swamp.workflow.search.definition_types"),
+      false,
+    );
+
+    const authorize = findSpan(spans, "swamp.serve.authorize");
+    assertEquals(authorize.attributes["workflow_search.considered"], 5);
+    assertEquals(authorize.attributes["workflow_search.readable"], 3);
+    assertEquals(request.attributes["workflow_search.total"], 3);
+    assertEquals(request.attributes["workflow_search.results"], 2);
+    const sendSpan = findSpan(spans, "swamp.serve.response.send");
+    assertEquals(
+      typeof sendSpan.attributes["swamp.serve.response.bytes"],
+      "number",
+    );
+
+    const traceId = request.spanContext().traceId;
+    assertEquals(
+      spans.every((s) => s.spanContext().traceId === traceId),
+      true,
+    );
+    assertEquals(request.parentSpanId, undefined);
+    assertEquals(
+      request.attributes["swamp.serve.request.type"],
+      "workflow.search",
+    );
+  });
+});
+
+Deno.test("handleWorkflowSearch: records the error code of a failed search on the request span", async () => {
+  const ctx = makeSearchCtx();
+  ctx.repoContext = {
+    ...ctx.repoContext,
+    workflowRepo: {
+      ...ctx.repoContext.workflowRepo,
+      findAll: () => Promise.reject(new Error("unreadable workflows")),
+    },
+  } as ConnectionContext["repoContext"];
+  await withCapturedSpans(async (spans) => {
+    const { socket, frames } = makeSearchSocket();
+    await tracedRequest(
+      "workflow.search",
+      socket,
+      null,
+      () =>
+        handleWorkflowSearch(
+          socket,
+          ctx,
+          "req-search-traced-failed",
+          new AbortController(),
+          null,
+        ),
+    );
+    assertEquals(frames[0].error?.code, "workflow_search_failed");
+
+    const request = findSpan(spans, "swamp.serve.request");
+    assertEquals(
+      request.attributes["swamp.serve.response.error_code"],
+      "workflow_search_failed",
+    );
+    assertEquals(
+      spans.some((s) => s.name === "swamp.serve.response.send"),
+      false,
+    );
+  });
+});
+
 Deno.test("handleWorkflowRunSummary: traces the summary, its run selection and send under the request span", async () => {
   await withCapturedSpans(async (spans) => {
     const { socket, frames } = makeSearchSocket();
@@ -2404,11 +3183,15 @@ Deno.test("handleWorkflowRunSummary: traces the summary, its run selection and s
     ]);
     assertChildren(spans, "swamp.workflow.run_summary", [
       "swamp.workflow.run_selection",
+      "swamp.workflow.run_summary.aggregate",
+    ]);
+    assertChildren(spans, "swamp.workflow.run_selection", [
+      "swamp.workflow.run_index.read",
     ]);
   });
 });
 
-Deno.test("handleWorkflowApprovals: traces the approvals read, its definitions load, authorization and send under the request span", async () => {
+Deno.test("handleWorkflowApprovals: traces the approvals read, its suspended-run find and definitions load, authorization and send under the request span", async () => {
   await withHistoryRepo(async (dir) => {
     const workflow = await seedHistoryRun(dir);
     const ctx = {
@@ -2421,7 +3204,7 @@ Deno.test("handleWorkflowApprovals: traces the approvals read, its definitions l
       ...ctx.repoContext,
       workflowRepo: {
         ...ctx.repoContext.workflowRepo,
-        findAll: () => Promise.resolve([workflow]),
+        findById: () => Promise.resolve(workflow),
       },
       workflowRunRepo: new YamlWorkflowRunRepository(dir),
     };
@@ -2447,12 +3230,14 @@ Deno.test("handleWorkflowApprovals: traces the approvals read, its definitions l
         "swamp.serve.authorize",
         "swamp.serve.response.send",
       ]);
+      const approvals = findSpan(spans, "swamp.workflow.approvals");
+      const find = findSpan(spans, "swamp.workflow.suspended_runs.find");
       const load = findSpan(spans, "swamp.workflow.definitions.load");
-      assertEquals(
-        isChildOf(load, findSpan(spans, "swamp.workflow.approvals")),
-        true,
-      );
-      assertEquals(load.attributes["workflows.count"], 1);
+      assertEquals(isChildOf(find, approvals), true);
+      assertEquals(isChildOf(load, approvals), true);
+      // the seeded run is not suspended, so no definition is read
+      assertEquals(find.attributes["runs.count"], 0);
+      assertEquals(load.attributes["workflows.count"], 0);
     });
   });
 });
@@ -2644,13 +3429,13 @@ Deno.test("handleWorkflowApprovals: with authorization off every gate can be dec
 class SignalRecordingRunRepository extends YamlWorkflowRunRepository {
   readonly signals: Array<AbortSignal | undefined> = [];
 
-  override findByStatus(
-    workflowId: WorkflowId,
-    status: string,
+  override findGlobalByStatus(
+    status: string | string[],
+    since?: Date,
     signal?: AbortSignal,
   ) {
     this.signals.push(signal);
-    return super.findByStatus(workflowId, status, signal);
+    return super.findGlobalByStatus(status, since, signal);
   }
 }
 
@@ -2998,6 +3783,7 @@ async function saveScheduledWorkflow(
   name: string,
   trigger: {
     schedule: string;
+    timezone?: string;
     catchUp?: { policy: "none" | "latest"; maxDelay?: string };
   },
 ): Promise<Workflow> {
@@ -3074,6 +3860,25 @@ Deno.test("handleWorkflowTriggerSet: writes the catch-up policy into serve.yaml 
   });
 });
 
+Deno.test("handleWorkflowTriggerSet: keeps serve.yaml's version and federation", async () => {
+  await withWorkflowRepo(async (dir, repo) => {
+    await writeServeConfigFile(dir, {
+      version: 2,
+      federation: { hub: "https://hub.example" },
+    });
+    const frames = await triggerSet(workflowEditCtx(dir, repo), {
+      workflowName: "scan-cves",
+      schedule: "0 3 * * *",
+    });
+
+    assertEquals(frames[0].type, "workflow.trigger.set");
+    const config = await readServeConfigFile(dir);
+    assertEquals(config?.version, 2);
+    assertEquals(config?.federation, { hub: "https://hub.example" });
+    assertEquals(config?.triggers?.["scan-cves"], { schedule: "0 3 * * *" });
+  });
+});
+
 Deno.test("handleWorkflowTriggerSet: an entry without a catch-up policy writes none", async () => {
   await withWorkflowRepo(async (dir, repo) => {
     const frames = await triggerSet(workflowEditCtx(dir, repo), {
@@ -3107,6 +3912,69 @@ Deno.test("handleWorkflowTriggerSet: refuses an invalid catch-up policy and writ
       assertEquals(frames[0].error.code, "workflow_trigger_set_failed");
       assertEquals(await readServeConfigFile(dir), null);
     }
+  });
+});
+
+Deno.test("handleWorkflowTriggerSet: writes the time zone into serve.yaml and the response", async () => {
+  await withWorkflowRepo(async (dir, repo) => {
+    const frames = await triggerSet(workflowEditCtx(dir, repo), {
+      workflowName: "scan-cves",
+      schedule: "0 7 * * *",
+      timezone: "Europe/Berlin",
+    });
+
+    assertEquals(frames[0].type, "workflow.trigger.set");
+    assertEquals(frames[0].payload.data.entry, {
+      schedule: "0 7 * * *",
+      timezone: "Europe/Berlin",
+    });
+    const config = await readServeConfigFile(dir);
+    assertEquals(config?.triggers?.["scan-cves"], {
+      schedule: "0 7 * * *",
+      timezone: "Europe/Berlin",
+    });
+  });
+});
+
+Deno.test("handleWorkflowTriggerSet: refuses an unknown time zone and writes nothing", async () => {
+  await withWorkflowRepo(async (dir, repo) => {
+    const frames = await triggerSet(workflowEditCtx(dir, repo), {
+      workflowName: "scan-cves",
+      schedule: "0 7 * * *",
+      timezone: "Nowhere/Land",
+    });
+
+    assertEquals(frames[0].type, "error");
+    assertEquals(frames[0].error.code, "workflow_trigger_set_failed");
+    assertEquals(await readServeConfigFile(dir), null);
+  });
+});
+
+Deno.test("handleWorkflowTriggerGet: the zone resolves with the schedule it was written for", async () => {
+  await withWorkflowRepo(async (dir, repo) => {
+    await saveScheduledWorkflow(repo, "zoned", {
+      schedule: "0 6 * * *",
+      timezone: "Asia/Tokyo",
+    });
+    await saveScheduledWorkflow(repo, "overridden", {
+      schedule: "0 6 * * *",
+      timezone: "Asia/Tokyo",
+    });
+    await writeServeConfigFile(dir, {
+      triggers: { overridden: { schedule: "0 3 * * *" } },
+    });
+
+    const [zoned] = await triggerGet(workflowEditCtx(dir, repo), "zoned");
+    assertEquals(zoned.payload.data.builtIn.timezone, "Asia/Tokyo");
+    assertEquals(zoned.payload.data.effective.timezone, "Asia/Tokyo");
+
+    const [overridden] = await triggerGet(
+      workflowEditCtx(dir, repo),
+      "overridden",
+    );
+    assertEquals(overridden.payload.data.builtIn.timezone, "Asia/Tokyo");
+    assertEquals(overridden.payload.data.effective.schedule, "0 3 * * *");
+    assertEquals(overridden.payload.data.effective.timezone, null);
   });
 });
 
@@ -3466,6 +4334,32 @@ Deno.test("runStreamFor: a subscriber whose read is cancelled gets the completed
   });
 });
 
+Deno.test("runStreamFor: a run event names its run file relative to the serve's repo, and not at all outside it", async () => {
+  await withHistoryRepo(async (dir) => {
+    const workflow = await seedHistoryRun(dir);
+    const { ctx, slot, close } = await servedHistoryRun(dir, workflow);
+    try {
+      const { socket } = makeSearchSocket();
+      const forClient = runStreamFor(ctx, socket, null, slot);
+      const sentPath = async (path: string) => {
+        const sent = await forClient(serializeEvent({
+          kind: "cancelled",
+          run: toRunData(slot.run!, path),
+        }));
+        return sent.run as Record<string, unknown>;
+      };
+
+      const inRepo = await sentPath(join(dir, ".swamp", "run.yaml"));
+      assertEquals(inRepo.path, join(".swamp", "run.yaml"));
+      const outside = await sentPath(join(dirname(dir), "datastore", "r.yaml"));
+      assertEquals("path" in outside, false);
+      assertEquals(outside.id, slot.run!.id);
+    } finally {
+      close();
+    }
+  });
+});
+
 Deno.test("dataAttributesFor: a completed event its attributes would push past the frame budget is sent name-only", async () => {
   await withHistoryRepo(async (dir) => {
     const workflow = await seedHistoryRun(dir);
@@ -3742,5 +4636,348 @@ Deno.test("windingDownDecisionRuns: picks nothing for a workflow that does not r
     registry.register(heldEntry(run.id, workflow));
 
     assertEquals(await select({ workflowIdOrName: "no-such-workflow" }), []);
+  });
+});
+
+Deno.test("handleWorkflowSearch: hasGuidance keeps only readable workflows with guidance, before paging", async () => {
+  const { socket, frames } = makeSearchSocket();
+  const ctx = makeSearchCtx(
+    [
+      readGrant("g0", "wf-0"),
+      readGrant("g1", "wf-1"),
+      readGrant("g3", "wf-3"),
+      readGrant("g4", "wf-4"),
+    ],
+    1,
+    5,
+    [1, 2, 3, 4],
+  );
+  await handleWorkflowSearch(
+    socket,
+    ctx,
+    "req-guided",
+    new AbortController(),
+    searchPrincipal,
+    { hasGuidance: true, offset: 1, limit: 1 },
+  );
+
+  assertEquals(names(frames[0], "name"), ["wf-3"]);
+  assertEquals(names(frames[0], "guidance"), [{ description: "use wf-3" }]);
+  assertEquals(frames[0].payload?.total, 3);
+});
+
+Deno.test("handleWorkflowEdit: where members forward records, shortening a workflow's run retention needs admin", async () => {
+  const editAs = async (options: {
+    forwards: boolean;
+    actions: Grant["actions"];
+    before?: string;
+    after: string;
+  }) => {
+    let outcome: { stored?: string; frames: { type: string }[] } | undefined;
+    await withWorkflowRepo(async (dir, repo) => {
+      const saved = await saveEditWorkflow(repo, "retention-wf");
+      const workflow = options.before === undefined
+        ? saved
+        : Workflow.fromData({
+          ...saved.toData(),
+          garbageCollection: options.before,
+        });
+      if (options.before !== undefined) await repo.save(workflow);
+      const ctx = workflowEditCtx(dir, repo, [
+        workflowGrant({
+          actions: options.actions,
+          resource: { kind: "workflow", pattern: "retention-wf" },
+        }),
+      ]) as unknown as { repoContext: Record<string, unknown> };
+      ctx.repoContext = {
+        ...ctx.repoContext,
+        takesForwardedRunRecords: options.forwards,
+      };
+      const socket = editSocket();
+      await handleWorkflowEdit(
+        socket,
+        ctx as unknown as ConnectionContext,
+        "req-retention",
+        {
+          workflowIdOrName: "retention-wf",
+          content: workflowYaml(workflow, {
+            garbageCollection: options.after,
+          }),
+        },
+        new AbortController(),
+        WORKFLOW_EDITOR,
+      );
+      outcome = {
+        stored: (await repo.findByName("retention-wf"))?.garbageCollection,
+        frames: sentFrames(socket),
+      };
+    });
+    assert(outcome !== undefined);
+    return outcome;
+  };
+
+  const member = await editAs({
+    forwards: true,
+    actions: ["write"],
+    after: "1m",
+  });
+  assertEquals(member.frames.map((f) => f.type), ["error"]);
+  assertEquals(member.stored, undefined);
+
+  const admin = await editAs({
+    forwards: true,
+    actions: ["write", "admin"],
+    after: "1m",
+  });
+  assertEquals(admin.frames.map((f) => f.type), ["workflow.edit"]);
+  assertEquals(admin.stored, "1m");
+
+  const shortened = await editAs({
+    forwards: true,
+    actions: ["write"],
+    before: "30d",
+    after: "7d",
+  });
+  assertEquals(shortened.stored, "30d");
+
+  const lengthened = await editAs({
+    forwards: true,
+    actions: ["write"],
+    before: "7d",
+    after: "14d",
+  });
+  assertEquals(lengthened.frames.map((f) => f.type), ["workflow.edit"]);
+  assertEquals(lengthened.stored, "14d");
+
+  const unforwarded = await editAs({
+    forwards: false,
+    actions: ["write"],
+    after: "1m",
+  });
+  assertEquals(unforwarded.frames.map((f) => f.type), ["workflow.edit"]);
+  assertEquals(unforwarded.stored, "1m");
+});
+
+Deno.test("handleWorkflowCreate: a create carries no run retention, so a member cannot set one around the edit check", async () => {
+  await withWorkflowRepo(async (dir, repo) => {
+    const ctx = workflowEditCtx(dir, repo, [
+      workflowGrant({
+        actions: ["write"],
+        resource: { kind: "workflow", pattern: "fresh-wf" },
+      }),
+    ]) as unknown as { repoContext: Record<string, unknown> };
+    ctx.repoContext = { ...ctx.repoContext, takesForwardedRunRecords: true };
+    const socket = editSocket();
+
+    await handleWorkflowCreate(
+      socket,
+      ctx as unknown as ConnectionContext,
+      "req-create-retention",
+      { name: "fresh-wf", garbageCollection: "1m" } as unknown as {
+        name: string;
+      },
+      new AbortController(),
+      WORKFLOW_EDITOR,
+    );
+
+    assertEquals(sentFrames(socket).map((f) => f.type), ["workflow.create"]);
+    assertEquals(
+      (await repo.findByName("fresh-wf"))?.garbageCollection,
+      undefined,
+    );
+  });
+});
+
+Deno.test("handleWorkflowSearch: with the definition index, a uses: search reads and authorizes only the definitions steps reference, and answers as a scan of every definition does", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-test-" });
+  try {
+    const primary = join(dir, "models");
+    const repo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      primary,
+      join(dir, ".swamp", "auto-definitions"),
+    );
+    const autoRepo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      join(dir, ".swamp", "auto-definitions"),
+      false,
+    );
+    const shell = ModelType.create("command/shell");
+    const rds = ModelType.create("@swamp/aws/rds");
+    const s3 = ModelType.create("@swamp/aws/s3");
+    const byId = crypto.randomUUID();
+    const upperId = crypto.randomUUID().toUpperCase();
+    await repo.save(shell, Definition.create({ name: "shared" }));
+    await repo.save(rds, Definition.create({ name: "shared" }));
+    await repo.save(shell, Definition.create({ name: "shadowed" }));
+    await autoRepo.save(s3, Definition.create({ name: "shadowed" }));
+    await autoRepo.save(rds, Definition.create({ name: "auto-only" }));
+    await repo.save(s3, definitionOf(byId, "by-id"));
+    await repo.save(rds, definitionOf(upperId, "upper"));
+    await repo.save(shell, Definition.create({ name: "secret-db" }));
+    for (let i = 0; i < 20; i++) {
+      await repo.save(s3, Definition.create({ name: `unreferenced-${i}` }));
+    }
+    const references = [
+      "shared",
+      "shadowed",
+      "auto-only",
+      byId,
+      upperId.toLowerCase(),
+      "secret-db",
+      "missing",
+    ];
+    const callsDefinition = (i: number) => ({
+      jobs: [{
+        name: "main",
+        steps: [{
+          name: "s",
+          task: {
+            type: "model_method",
+            modelIdOrName: references[i],
+            methodName: "get",
+          },
+        }],
+      }],
+    });
+    const modelGrant = (pattern: string): Grant => ({
+      ...readGrant(`model-${pattern}`, pattern),
+      resource: { kind: "model", pattern },
+    });
+
+    const search = async (grants: Grant[], indexed: boolean) => {
+      const ctx = makeSearchCtx(
+        grants,
+        1,
+        references.length,
+        [],
+        callsDefinition,
+      );
+      const work = { scans: 0, reads: [] as string[], decided: [] as string[] };
+      (ctx.repoContext as unknown as Record<string, unknown>).definitionRepo = {
+        findAllGlobal: () => repo.findAllGlobal(),
+        findAllIncludingAutoGlobal: () => {
+          work.scans++;
+          return repo.findAllIncludingAutoGlobal();
+        },
+      };
+      if (indexed) {
+        const index = new DefinitionIdIndex({
+          definitionRoots: () => repo.definitionRoots(),
+          readDefinitionFile: (path, segments, isSymlink) => {
+            work.reads.push(path);
+            return repo.readDefinitionFile(path, segments, isSymlink);
+          },
+        }, { now: () => Date.now() + 60_000 });
+        // the listing a serve's first request makes, read once
+        await index.begin();
+        work.reads.length = 0;
+        ctx.definitionIndex = index;
+      }
+      const service = ctx.policySnapshotLoader!.decisionService;
+      const decide = service.decide.bind(service);
+      service.decide = (...args: Parameters<typeof service.decide>) => {
+        if (args[2].kind === "model") work.decided.push(args[2].name);
+        return decide(...args);
+      };
+      const { socket, frames } = makeSearchSocket();
+      await handleWorkflowSearch(
+        socket,
+        ctx,
+        "req-indexed",
+        new AbortController(),
+        searchPrincipal,
+        { query: "uses:@swamp" },
+      );
+      return {
+        frame: frames[0],
+        work,
+        typesByWorkflow: Object.fromEntries(
+          names(frames[0], "name").map((
+            name,
+            i,
+          ) => [name, names(frames[0], "typesFromDefinitions")[i]]),
+        ),
+      };
+    };
+
+    for (
+      const [wide, grants] of [
+        [true, [readGrant("wf", "*"), modelGrant("*")]],
+        [false, [readGrant("wf", "*"), modelGrant("s*")]],
+      ] satisfies [boolean, Grant[]][]
+    ) {
+      const scanned = await search(grants, false);
+      const indexed = await search(grants, true);
+      assert(scanned.work.scans > 0);
+      assertEquals(indexed.work.scans, 0);
+      assertEquals(
+        indexed.work.reads.filter((path) => path.includes("unreferenced")),
+        [],
+      );
+      assertEquals(
+        indexed.work.decided.filter((name) => name.startsWith("unreferenced")),
+        [],
+      );
+      assert(
+        scanned.work.decided.some((name) => name.startsWith("unreferenced")),
+      );
+
+      // a run calls an id as written, so the upper-case id is not reached
+      const { "wf-4": upper, ...rest } = scanned.typesByWorkflow;
+      assertEquals(upper, wide ? ["@swamp/aws/rds"] : undefined);
+      assertEquals(indexed.typesByWorkflow, rest);
+    }
+
+    const all = await search([readGrant("wf", "*"), modelGrant("*")], true);
+    assertEquals(all.typesByWorkflow, {
+      "wf-0": ["@swamp/aws/rds", "command/shell"],
+      "wf-2": ["@swamp/aws/rds"],
+      "wf-3": ["@swamp/aws/s3"],
+    });
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("handleWorkflowTriggerGet: a workflow's signal trigger is returned with its key, scope and input mapping", async () => {
+  await withWorkflowRepo(async (dir, repo) => {
+    const workflow = Workflow.create({
+      name: "on-pr",
+      inputs: {
+        required: ["pr"],
+        properties: { pr: { type: "string" }, title: { type: "string" } },
+      },
+      trigger: {
+        signal: {
+          key: "pr-opened",
+          scope: "pr",
+          inputs: { title: "${{ signal.payload.title }}" },
+        },
+      },
+      jobs: [
+        Job.create({
+          name: "main",
+          steps: [
+            Step.create({
+              name: "write",
+              task: StepTask.model("writer", "execute"),
+            }),
+          ],
+        }),
+      ],
+    });
+    await repo.save(workflow);
+
+    const [frame] = await triggerGet(workflowEditCtx(dir, repo), "on-pr");
+
+    assertEquals(frame.type, "workflow.trigger.get");
+    assertEquals(frame.payload.data.signal, {
+      key: "pr-opened",
+      scope: "pr",
+      inputs: { title: "${{ signal.payload.title }}" },
+    });
   });
 });

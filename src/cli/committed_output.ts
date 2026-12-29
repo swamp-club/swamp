@@ -101,6 +101,26 @@ export function beginOutcome(): void {
   if (active !== undefined) active.holding = true;
 }
 
+/** for synchronous writers only: what they print stays true when the command fails */
+export function writingOutsideHold<P extends object>(port: P): P {
+  const wrapped = { ...port } as Record<string, unknown>;
+  for (const [name, write] of Object.entries(port)) {
+    if (typeof write !== "function") continue;
+    wrapped[name] = (...args: unknown[]) => {
+      const hold = active;
+      if (hold === undefined) return write(...args);
+      const holding = hold.holding;
+      hold.holding = false;
+      try {
+        return write(...args);
+      } finally {
+        hold.holding = holding;
+      }
+    };
+  }
+  return wrapped as P;
+}
+
 /**
  * Writes what is held so far, ahead of a prompt: a preview the command
  * printed must show before its question. Nothing before a prompt has

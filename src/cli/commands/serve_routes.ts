@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { CommandRoute } from "../command_routes.ts";
+import { isServeViaHostEnabled } from "../../domain/serve/serve_via_host_gate.ts";
 
 // each load is a literal import(): deno compile embeds only literal specifiers,
 // and the order is the group help's listing order
@@ -50,10 +51,11 @@ export const SERVE_ROUTES: readonly CommandRoute[] = [
   {
     name: "host",
     aliases: [],
-    hidden: true,
-    module: "src/cli/commands/serve_host.ts",
+    hidden: false,
+    module: "src/cli/commands/serve_host_group.ts",
     needsFullTree: false,
-    load: async () => (await import("./serve_host.ts")).serveHostCommand,
+    load: async (rest) =>
+      (await import("./serve_host_group.ts")).createServeHostCommand(rest),
   },
   {
     name: "provision-workspace",
@@ -68,13 +70,80 @@ export const SERVE_ROUTES: readonly CommandRoute[] = [
   {
     name: "workspace",
     aliases: [],
-    hidden: true,
+    hidden: false,
     module: "src/cli/commands/serve_workspace.ts",
     needsFullTree: false,
     load: async (rest) =>
       (await import("./serve_workspace.ts")).createServeWorkspaceCommand(rest),
   },
+  {
+    name: "fingerprint",
+    aliases: [],
+    hidden: false,
+    module: "src/cli/commands/serve_fingerprint.ts",
+    needsFullTree: false,
+    load: async () =>
+      (await import("./serve_fingerprint.ts")).serveFingerprintCommand,
+  },
+  {
+    name: "member",
+    aliases: [],
+    hidden: false,
+    module: "src/cli/commands/serve_member.ts",
+    needsFullTree: false,
+    load: async () => (await import("./serve_member.ts")).serveMemberCommand,
+  },
+  {
+    name: "hub",
+    aliases: [],
+    hidden: false,
+    module: "src/cli/commands/serve_hub.ts",
+    needsFullTree: false,
+    load: async () => (await import("./serve_hub.ts")).serveHubCommand,
+  },
 ];
+
+export const SERVE_HOST_ROUTES: readonly CommandRoute[] = [
+  {
+    name: "daemon",
+    aliases: [],
+    hidden: false,
+    module: "src/cli/commands/serve_host_daemon.ts",
+    needsFullTree: false,
+    load: async () =>
+      (await import("./serve_host_daemon.ts")).hostDaemonCommand,
+  },
+];
+
+// behind the serve-via-host gate: with it off they are not registered, hidden or not
+export const SERVE_HOST_GATED_ROUTES: readonly CommandRoute[] = [
+  {
+    name: "status",
+    aliases: [],
+    hidden: false,
+    module: "src/cli/commands/serve_host_status.ts",
+    needsFullTree: false,
+    load: async () =>
+      (await import("./serve_host_status.ts")).serveHostStatusCommand,
+  },
+  {
+    name: "stop",
+    aliases: [],
+    hidden: false,
+    module: "src/cli/commands/serve_host_stop.ts",
+    needsFullTree: false,
+    load: async () =>
+      (await import("./serve_host_stop.ts")).serveHostStopCommand,
+  },
+];
+
+export function serveHostRoutes(
+  env: (name: string) => string | undefined,
+): readonly CommandRoute[] {
+  return isServeViaHostEnabled(env)
+    ? [...SERVE_HOST_ROUTES, ...SERVE_HOST_GATED_ROUTES]
+    : SERVE_HOST_ROUTES;
+}
 
 export const SERVE_WORKSPACE_ROUTES: readonly CommandRoute[] = [
   {
@@ -125,7 +194,7 @@ export const SERVE_WORKSPACE_ROUTES: readonly CommandRoute[] = [
   },
   {
     name: "rm",
-    aliases: [],
+    aliases: ["remove"],
     hidden: false,
     module: "src/cli/commands/serve_workspace_rm.ts",
     needsFullTree: false,

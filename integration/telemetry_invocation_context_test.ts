@@ -88,7 +88,10 @@ async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
 
 function baseChildEnv(): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const key of ["HOME", "PATH", "USER", "TMPDIR", "TMP", "TEMP"]) {
+  // a Windows child without SystemRoot cannot open a socket
+  for (
+    const key of ["HOME", "PATH", "USER", "TMPDIR", "TMP", "TEMP", "SystemRoot"]
+  ) {
     const value = Deno.env.get(key);
     if (value !== undefined) env[key] = value;
   }
@@ -105,7 +108,9 @@ Deno.test("CLI bootstrap stamps invocationContext on persisted telemetry", async
     // config dir so the test never touches the developer's real ~/.config.
     const configDir = join(dir, "xdg");
     // The auth gate needs a swamp-club credential in that config dir.
-    await writeGateCredential(join(configDir, "swamp"));
+    await using _credential = await writeGateCredential(
+      join(configDir, "swamp"),
+    );
     const childEnvWith = (extra: Record<string, string> = {}) => ({
       ...baseChildEnv(),
       // `repo init --tool claude --tool cursor` installs bundled skills into

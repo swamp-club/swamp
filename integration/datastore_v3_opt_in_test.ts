@@ -57,7 +57,10 @@ import { createDatastoreSyncDeps } from "../src/libswamp/datastores/sync.ts";
 import { collect } from "../src/libswamp/testing.ts";
 import { readDatastoreFormatMarker } from "../src/infrastructure/persistence/datastore_format_marker_reader.ts";
 import { plantV3WriterLease } from "../src/infrastructure/datastore_v3/v3_writer_lock_test_helpers.ts";
-import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
+import {
+  assertPathEquals,
+  withMockedEnv,
+} from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { runInRootUnitOfWork } from "../src/infrastructure/persistence/repo_unit_of_work.ts";
 import { swampPath } from "../src/infrastructure/persistence/paths.ts";
 import {
@@ -68,6 +71,7 @@ import {
 import {
   closeV3Datastores,
   v3DatastoreFor,
+  wholeCommandHoldForTesting,
 } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
 import {
   V3WriterBusyError,
@@ -79,10 +83,12 @@ import {
   sendRequest,
 } from "./serve_request_harness.ts";
 import { DatabaseSync } from "node:sqlite";
+import { WAIT_REGISTRATION_PREFIX } from "../src/domain/workflows/signal_wait_records.ts";
 import { readModelStateDir } from "../src/infrastructure/datastore_v3/record_path_guard.ts";
 import { READ_MODEL_STATE_FILE } from "../src/infrastructure/datastore_v3/sqlite_read_model.ts";
 import { runCli, runCliRejecting, UNSET_ENV } from "./usecase_sync_fixtures.ts";
 import { withV3RowRepos } from "./usecase_v3_fixtures.ts";
+import { acquireV3WriterLock } from "../src/infrastructure/datastore_v3/v3_writer_lock.ts";
 
 await initializeLogging({});
 
@@ -160,6 +166,7 @@ Deno.test("v3 opt-in: setup writes the marker first, then commits.db and _blobs,
       names.push(entry.name);
     }
     assertEquals(names.sort(), [
+      ".commits.db.open",
       "_blobs",
       "commits.db",
       "datastore-format.json",
@@ -636,7 +643,7 @@ Deno.test("v3 opt-in: a query on a fresh checkout answers from the read model, n
   });
 });
 
-Deno.test("v3 opt-in: setup refuses to move a repo off its v3 datastore, to v2 or to another v3", async () => {
+Deno.test("v3 opt-in: a repo on an empty v3 datastore moves to v2 with nothing to migrate, and the v3 writer lock is free after", async () => {
   await withTempDir(async (dir) => {
     const repoDir = join(dir, "repo");
     await initRepo(repoDir);
@@ -644,6 +651,95 @@ Deno.test("v3 opt-in: setup refuses to move a repo off its v3 datastore, to v2 o
       errorOf(await setupV3(repoDir, join(dir, "first"))),
       undefined,
     );
+    const toV2 = await collect<DatastoreSetupEvent>(
+      datastoreSetupFilesystem(
+        createLibSwampContext(),
+        createDatastoreSetupDeps(
+          repoDir,
+          resolveConfigTierPath,
+          resolveSetupConfigExpressions,
+        ),
+        {
+          datastorePath: join(dir, "v2"),
+          repoDir,
+          skipMigration: false,
+          format: 2,
+        },
+      ),
+    );
+    assertEquals(errorOf(toV2), undefined);
+    // parsed: YAML escapes a Windows path's backslashes
+    const marker = parseYaml(
+      await Deno.readTextFile(join(repoDir, ".swamp.yaml")),
+    ) as { datastore?: { path?: string; format?: number } };
+    assertPathEquals(marker.datastore?.path ?? "", join(dir, "v2"));
+    assertEquals(marker.datastore?.format, undefined);
+    const release = await acquireV3WriterLock(join(dir, "first"), {
+      maxWaitMs: 0,
+    });
+    await release();
+  });
+});
+
+Deno.test("v3 opt-in: moving off an empty v3 datastore carries .swamp/_control to the new filesystem datastore, never dropping it", async () => {
+  await withTempDir(async (dir) => {
+    const repoDir = join(dir, "repo");
+    await initRepo(repoDir);
+    assertEquals(
+      errorOf(await setupV3(repoDir, join(dir, "first"))),
+      undefined,
+    );
+    const token = join(repoDir, ".swamp", "_control", "tokens", "alice");
+    await Deno.mkdir(join(token, ".."), { recursive: true });
+    await Deno.writeTextFile(token, "{}");
+    // a wait lives beside a v2 filesystem datastore's data, not in the repo
+    const waitKey = `${WAIT_REGISTRATION_PREFIX}run-1`;
+    const wait = join(repoDir, ".swamp", "_control", ...waitKey.split("/"));
+    await Deno.mkdir(join(wait, ".."), { recursive: true });
+    await Deno.writeTextFile(wait, "{}");
+    const toV2 = await collect<DatastoreSetupEvent>(
+      datastoreSetupFilesystem(
+        createLibSwampContext(),
+        createDatastoreSetupDeps(
+          repoDir,
+          resolveConfigTierPath,
+          resolveSetupConfigExpressions,
+        ),
+        {
+          datastorePath: join(dir, "v2"),
+          repoDir,
+          skipMigration: false,
+          format: 2,
+        },
+      ),
+    );
+    assertEquals(errorOf(toV2), undefined);
+    assertEquals(await Deno.readTextFile(token), "{}");
+    assertEquals(
+      await Deno.readTextFile(
+        join(dir, "v2", "_control", ...waitKey.split("/")),
+      ),
+      "{}",
+    );
+    const release = await acquireV3WriterLock(join(dir, "first"), {
+      maxWaitMs: 0,
+    });
+    await release();
+  });
+});
+
+Deno.test("v3 opt-in: setup refuses to move a repo off a v3 datastore that holds data, to v2 or to another v3", async () => {
+  await withTempDir(async (dir) => {
+    const repoDir = join(dir, "repo");
+    await initRepo(repoDir);
+    assertEquals(
+      errorOf(await setupV3(repoDir, join(dir, "first"))),
+      undefined,
+    );
+    // a record makes the v3 datastore non-empty, so setup refuses to move off it
+    const record = join(repoDir, ".swamp", "data", "m", "item");
+    await Deno.mkdir(record, { recursive: true });
+    await Deno.writeTextFile(join(record, "1"), "{}");
     const yaml = await Deno.readTextFile(join(repoDir, ".swamp.yaml"));
 
     assertStringIncludes(
@@ -831,9 +927,10 @@ Deno.test("v3 opt-in: serve's doctor datastores reports a v3 checkout's at-risk 
     );
     try {
       db.exec("PRAGMA busy_timeout=5000");
+      // refused just now, so doctor's catch-up does not retry it
       db.prepare(
-        "INSERT INTO at_risk_copies (namespace, sha256, record_key, blob, size, created_at, last_attempt) VALUES ('', ?, 'data/m/held/1/raw', NULL, 9, 1, 1)",
-      ).run("b".repeat(64));
+        "INSERT INTO at_risk_copies (namespace, sha256, record_key, blob, size, created_at, last_attempt) VALUES ('', ?, 'data/m/held/1/raw', NULL, 9, 1, ?)",
+      ).run("b".repeat(64), Date.now());
     } finally {
       db.close();
     }
@@ -917,6 +1014,8 @@ Deno.test("v3 opt-in: a read-only context refuses any change staged through it",
 });
 
 Deno.test("v3 opt-in: datastore lock status and release act on the writer lease", async () => {
+  // the whole-command hold a bucket writer takes
+  using _wholeCommand = wholeCommandHoldForTesting();
   await withV3RowRepos({}, async (repos, datastorePath) => {
     await withMockedEnv(UNSET_ENV, async () => {
       const json = ["--repo-dir", repos.repoB, "--json"];

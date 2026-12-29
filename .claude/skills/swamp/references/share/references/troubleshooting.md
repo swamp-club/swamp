@@ -79,14 +79,26 @@ swamp datastore setup
 
 ### Datastore Already Configured
 
-If the repo already has a non-filesystem datastore and you want to change it,
-you need to reinitialize:
+To change the datastore of a repo that already has one, run setup again with the
+new one:
 
 ```bash
-swamp repo init --force
+swamp datastore setup filesystem --path <dir>
+swamp datastore setup extension <type> --config '<json>'
 ```
 
-This resets the datastore to filesystem. Then run `swamp datastore setup` again.
+Setup moves the existing data, or changes nothing if it cannot read it. Add
+`--skip-migration` to switch and leave the data in the old datastore.
+
+Before leaving a bucket, stop other swamp commands that use it. Setup downloads
+the whole bucket first, needs disk space for a second copy of the local cache,
+and leaves the old bucket's contents in place. If it refuses because the current
+datastore's records would be left behind, fix access to the old bucket, then
+retry. If the download timed out, pass `--timeout <seconds>` to
+`setup extension`, or raise `SWAMP_DATASTORE_SYNC_TIMEOUT_MS` for
+`setup filesystem`.
+
+`swamp repo init --force` does not change the datastore.
 
 ## Vault Migration Failures
 

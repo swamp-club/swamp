@@ -234,7 +234,7 @@ const PRIMITIVE_SCANS: readonly PrimitiveScan[] = [
   },
   {
     family: "span-status",
-    pattern: /\.setStatus\s*\(|\brecordSpanError\s*\(/,
+    pattern: /\.setStatus\s*\(|\b(?:recordSpanError|setSpanError)\s*\(/,
     floor: 3,
   },
   {
@@ -271,32 +271,30 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       "Holds only serve's feed cursor and partition heads: integers and partition keys, never a value derived from an expression.",
     "src/infrastructure/datastore_v3/litestream/litestream_restorer.ts: checkDatabase":
       READ_ONLY_DB,
-    "src/infrastructure/datastore_v3/litestream/v3_copy.ts: commitsIn":
-      READ_ONLY_DB,
-    "src/infrastructure/datastore_v3/litestream/v3_copy.ts: droppedCommits":
-      READ_ONLY_DB,
-    "src/infrastructure/datastore_v3/litestream/v3_copy.ts: quickCheck":
-      READ_ONLY_DB,
-    "src/infrastructure/datastore_v3/litestream/v3_copy.ts: txnAt":
-      READ_ONLY_DB,
-    "src/infrastructure/datastore_v3/v3_datastore.ts: listV3Namespaces":
-      READ_ONLY_DB,
-    "src/infrastructure/datastore_v3/sqlite_commit_store.ts: peekDatastoreOwner":
-      READ_ONLY_DB,
-    "src/infrastructure/datastore_v3/sqlite_commit_store.ts: peekHighWaterCursor":
-      READ_ONLY_DB,
     "src/infrastructure/datastore_v3/sqlite_commit_outbox.ts: countPendingOutboxEntries":
-      READ_ONLY_DB,
-    "src/infrastructure/datastore_v3/v3_datastore.ts: readCommitLogFacts":
-      READ_ONLY_DB,
-    "src/infrastructure/datastore_v3/v3_content_inspection.ts: inspectV3Content":
       READ_ONLY_DB,
     "src/infrastructure/datastore_v3/v3_datastore.ts: v3CheckoutFilterRefusal":
       READ_ONLY_DB,
+    "src/infrastructure/datastore_v3/base_files_owner_index.ts: WORKER_SOURCE":
+      "Builds an index over rows already stored; it writes no value of its own.",
+    "src/infrastructure/datastore_v3/migration/v2_filesystem_source.ts: pendingVersions":
+      READ_ONLY_DB,
+    "src/infrastructure/datastore_v3/migration/v2_repository_enumerator.ts: v2PendingVersions":
+      READ_ONLY_DB,
     "src/infrastructure/persistence/extension_catalog_store.ts: ExtensionCatalogStore":
       "Indexes installed extension metadata; no expression is evaluated into it.",
+    "src/infrastructure/persistence/behavior_index.ts: BehaviorIndex":
+      "Caches summaries of authored definitions (id, name, type, description, tags, method names) and file stats; never an argument value or a value derived from an expression.",
   },
   "spawn": {
+    "src/infrastructure/datastore_v3/migration/v2_filesystem_source.ts: filesystemTypeOf":
+      "Runs /sbin/mount with no arguments on macOS, or /bin/cat on Linux's fixed /proc/self/mountinfo, to read the mount table's filesystem types; nothing else is passed in.",
+    "src/infrastructure/datastore_v3/migration/disk_space.ts: defaultRun":
+      "Runs df with fixed arguments on a directory path to read free space; nothing else is passed in.",
+    "src/infrastructure/datastore_v3/migration/v2_freeze.ts: defaultRun":
+      "Runs ps with fixed arguments to list processes; nothing is passed in.",
+    "src/infrastructure/datastore_v3/migration/v2_freeze.ts: defaultProcessProbe":
+      "Runs lsof with fixed arguments and a process id to read that process's working directory; nothing else is passed in.",
     "src/cli/commands/app.ts: runVite":
       "Runs the app's own Vite through node with fixed arguments; only NO_COLOR is passed in, never a value derived from an expression.",
     "src/cli/commands/datastore_setup.ts: datastoreSetupCommand":
@@ -313,15 +311,21 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       CLI_REINVOCATION,
     "src/serve/root_workspace_process.ts: childRootWorkspaceCreator":
       CLI_REINVOCATION,
+    "src/serve/detached_host_process.ts: launchDetachedHost":
+      "Re-runs swamp as a detached serve host's log relay with a fixed marker on argv and an allowlisted environment; no expression is evaluated into either.",
+    "src/serve/detached_host_process.ts: runHostLogRelayMain":
+      "Runs swamp serve host with fixed arguments in the relay's own environment, which its launcher allowlisted; no expression is evaluated into either.",
     "src/cli/context.ts: getGitRootSync": TOOLING,
     "src/domain/extensions/dependency_resolution/deno_info.ts: runDenoInfo":
       TOOLING,
     "src/domain/extensions/extension_quality_checker.ts: checkExtensionQuality":
       TOOLING,
-    "src/domain/extensions/extension_rubric_scorer.ts: createRubricScoreDeps":
-      TOOLING,
     "src/domain/models/bundle.ts: bundleExtension": TOOLING,
     "src/infrastructure/daemon/has_systemctl.ts: hasSystemctl": TOOLING,
+    "src/infrastructure/daemon/launchd_job.ts: launchctl": TOOLING,
+    "src/infrastructure/daemon/schtasks.ts: runCommand": TOOLING,
+    "src/infrastructure/daemon/windows_daemon_supervisor.ts: fileSupervisorDeps":
+      "Starts the swamp binary named in a daemon spec that enable wrote from operator-supplied CLI arguments; no expression is evaluated into its argv.",
     "src/infrastructure/daemon/launchd_service_scheduler.ts: LaunchdServiceScheduler":
       TOOLING,
     "src/infrastructure/daemon/launchd_service_scheduler.ts: getUid": TOOLING,
@@ -366,6 +370,21 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/infrastructure/process/process_kill.ts: runPs": TOOLING,
     "src/infrastructure/process/resolve_command.ts: defaultLookupRunner":
       TOOLING,
+    // the agent terminal of swamp start, as the system terminal launcher: no
+    // expression value reaches it, and its environment is SWAMP_*-stripped
+    "src/infrastructure/process/terminal/embedded_terminal.ts: EmbeddedTerminalSession":
+      TOOLING,
+    // swamp start reads a workspace's swampify items and run summaries with
+    // this binary's own data query; no expression value or secret reaches it
+    "src/infrastructure/process/swampify_progress_query.ts: createWorkspaceActivityQuery":
+      TOOLING,
+    // swamp start names what runs in a workspace with this binary's own run
+    // history; no expression value or secret reaches it
+    "src/infrastructure/process/active_runs_query.ts: createActiveRunsQuery":
+      TOOLING,
+    // swamp start makes the swampify extension available with this binary's
+    // own describe and pull; no expression value or secret reaches it
+    "src/infrastructure/process/extension_preparer.ts: succeeds": TOOLING,
     "src/infrastructure/process/terminal/process_list.ts: readMacProcesses":
       TOOLING,
     "src/infrastructure/process/terminal/terminal_launcher.ts: createSystemTerminalLauncher":
@@ -384,7 +403,6 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/infrastructure/update/cron_scheduler.ts: readCrontabForUser": TOOLING,
     "src/infrastructure/update/cron_scheduler.ts: writeCrontab": TOOLING,
     "src/infrastructure/update/cron_scheduler.ts: writeCrontabForUser": TOOLING,
-    "src/infrastructure/update/http_update_checker.ts: extractZip": TOOLING,
     "src/infrastructure/update/http_update_checker.ts: removeQuarantine":
       TOOLING,
     "src/infrastructure/update/launchd_scheduler.ts: LaunchdScheduler": TOOLING,
@@ -399,6 +417,16 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/libswamp/extensions/fmt.ts: createExtensionFmtDeps": TOOLING,
   },
   "temp": {
+    "src/infrastructure/process/terminal/embedded_terminal.ts: EmbeddedTerminalSession":
+      "A private folder holding only the in-page terminal's device path, written by tty and removed when the session ends; no expression value reaches it.",
+    "src/cli/commands/datastore_migrate_v3.ts: refuseRootData":
+      "An empty cache directory for two bucket index reads, which write nothing to it; removed after.",
+    "src/infrastructure/datastore_v3/migration/migration_runner.ts: defaultMigrationVerify":
+      "A copy of the datastore's own records, made beside it to compare them and removed after; it holds nothing the datastore does not already store.",
+    "src/infrastructure/datastore_v3/migration/migration_verify.ts: verifyMigration":
+      "A scratch catalog the migration verifier reads v2 through, removed after; it indexes record names and versions, never a value.",
+    "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: v2StoreFixture":
+      "A test fixture's repository of generated records, removed when the test ends.",
     "src/infrastructure/datastore_v3/v3_bucket_setup.ts: holdsV2RootData":
       "A scratch sync-service cache for v3 setup's v2 probe (swamp-club#3534): fetchContent writes nothing locally, and the directory is removed after.",
     "src/cli/commands/issue_bug.ts: issueBugCommand": UNEVALUATED_TEMP,
@@ -439,10 +467,40 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/serve/sync_gate.ts: runGated": VALUE_FREE_STATUS,
   },
   "file-write": {
+    "src/infrastructure/datastore_v3/litestream/litestream_replicator.ts: SharedHandle":
+      "writes the bridged replica check's timestamps and a scratch Litestream restore config of local paths; no expression value reaches them",
+    "src/infrastructure/datastore_v3/litestream/replication_files.ts: writeBridgeVerification":
+      "writes a replica check verdict: a lineage fence, a TXID, a time and swamp's own error text; never a value derived from an expression",
+    "src/infrastructure/datastore_v3/litestream/replica_bridge.ts: ReplicaBridge":
+      "writes Litestream replica files fetched from the extension's storage, byte for byte as Litestream wrote them from commits.db; no expression value reaches them",
+    "src/infrastructure/persistence/control_plane_copy.ts: writeControlPlaneToFilesystem":
+      "Writes the datastore's own control-plane records byte for byte; nothing is evaluated from an expression.",
+    "src/infrastructure/persistence/control_plane_copy.ts: markControlPlaneMoved":
+      "Writes only the current time as the moved mark; never a value derived from an expression.",
+    "src/infrastructure/datastore_v3/v3_config_adoption.ts: heldNamesChanged":
+      "Writes the paths, names and holder ids of behavior files left out for a held name; never an argument value or a value derived from an expression.",
+    "src/infrastructure/datastore_v3/migration/v3_bucket_seed.ts: writeProgress":
+      "Writes the seed's id, step, counts and timings and the target's type, namespace and config digest; never the config or a value derived from an expression.",
+    "src/infrastructure/datastore_v3/migration/v2_bucket_reader.ts: probeFolding":
+      "Writes two empty probe files to learn how the scratch filesystem folds names; no content at all.",
+    "src/infrastructure/datastore_v3/migration/v2_bucket_reader.ts: writeAtomic":
+      "Writes an object's bytes exactly as the bucket already stores them, into a migration scratch tree; never a value derived from an expression.",
+    "src/infrastructure/datastore_v3/base_files_owner_index.ts: ensureIndexes":
+      "Writes an empty marker file whose mtime records a failed index build; no content at all.",
+    "src/infrastructure/datastore_v3/migration/empty_set_aside.ts: applyEmptySetAside":
+      "Writes a latest marker's version number, never a value derived from an expression.",
+    "src/infrastructure/datastore_v3/migration/empty_set_aside.ts: restoreEmptySetAside":
+      "Puts back a latest marker's own earlier bytes, a version number, never a value derived from an expression.",
+    "src/infrastructure/datastore_v3/migration/migration_runner.ts: copyControlPlane":
+      "Copies serve's control plane key by key, unchanged, from the v2 datastore into the v3 datastore that replaces it; token secrets stay in a swamp datastore's _control, where serve reads them.",
     "src/infrastructure/persistence/filesystem_app_catalog.ts: writeDevRegistration":
       "Writes an app's name, folder and loopback URL, never a value derived from an expression.",
     "src/infrastructure/persistence/pending_publish_store.ts: recordPendingPublish":
       "Writes behavior types and ids, data names, version numbers and data ids, never a data value or a value derived from an expression.",
+    "src/infrastructure/persistence/run_marker_store.ts: writeRunMarker":
+      "Writes a behavior's type and id, a pid, a host identity and the behavior lock's nonce, never a data value or a value derived from an expression.",
+    "src/infrastructure/persistence/run_marker_store.ts: abandonRunMarker":
+      "Rewrites a run marker's behavior type and id, pid, host identity and lock nonce with an abandoned flag, never a data value or a value derived from an expression.",
     "src/infrastructure/datastore_v3/explicit_model_leases.ts: writeExplicitLeases":
       "Holds only lease ids, lock keys, fences, holds, expiry times and data names' version numbers: never a value derived from an expression.",
     "src/infrastructure/datastore_v3/serve_command_leases.ts: commandLeaseRecordsAt":
@@ -496,6 +554,8 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/infrastructure/persistence/extension_update_check_repository.ts: FileExtensionUpdateCheckRepository":
       CONFIG_WRITE,
     "src/infrastructure/persistence/file_lock.ts: FileLock": CONFIG_WRITE,
+    "src/infrastructure/persistence/file_lock.ts: fsLockFileOps":
+      "Creates and removes an empty probe file whose mtime reads the filesystem's clock; no content at all.",
     "src/infrastructure/persistence/filesystem_datastore_verifier.ts: FilesystemDatastoreVerifier":
       CONFIG_WRITE,
     "src/infrastructure/persistence/lockfile_repository.ts: LockfileRepository":
@@ -503,6 +563,8 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/infrastructure/persistence/namespace_manifest.ts: writeNamespaceManifest":
       CONFIG_WRITE,
     "src/infrastructure/persistence/pending_lockfile_publish.ts: markLockfilePublishPending":
+      CONFIG_WRITE,
+    "src/infrastructure/persistence/promotion_record_file_repository.ts: PromotionRecordFileRepository":
       CONFIG_WRITE,
     "src/infrastructure/persistence/repo_marker_repository.ts: RepoMarkerRepository":
       CONFIG_WRITE,
@@ -512,11 +574,49 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       "Writes the host's root workspace record: a fixed workspace name, the " +
       "folder swamp workspace create made and that repo's repoId; no " +
       "expression or secret reaches it.",
+    "src/infrastructure/persistence/host_record_file.ts: writeHostRecord":
+      "Writes the serve host's own pid, process start time, swamp version, " +
+      "capabilities, public address from host.yaml, how it was started and " +
+      "its state; no expression or secret reaches it.",
+    "src/serve/host/attached_env_file.ts: writeAttachedEnvFile":
+      "Writes the invoking shell's environment, without serve settings, the " +
+      "gate or the OAuth client secret, user-only in the host's state folder " +
+      "for the host to start the owner's workspace with; its values come " +
+      "from the shell, never from an expression.",
+    "src/serve/host/host_launch_env_file.ts: writeHostLaunchEnv":
+      "Writes the environment a detached serve host was started with, the " +
+      "launcher's allowlist of the shell's, user-only in the host's state " +
+      "folder for an update to restart the host with; its values come from " +
+      "the shell, never from an expression.",
+    "src/infrastructure/persistence/host_stop_request_file.ts: writeHostStopRequest":
+      "Writes the serve host stop request: the reason stop or restart, a " +
+      "fixed word; no expression or secret reaches it.",
+    "src/serve/host/workspace_logs.ts: createWorkspaceLogs":
+      "The write found here is a workspace log's owner file, which holds " +
+      "only the folder the workspace serves from, already in its wanted " +
+      "file; no expression or secret reaches it.",
     "src/infrastructure/persistence/hosted_workspace_status_file.ts: writeHostedWorkspaceStatus":
       "Writes a hosted workspace's observed state, restart count and a " +
       "reason: a wanted-file or admission message, or the last lines of the " +
       "child serve's own stderr, which the host already logs; no expression " +
       "is evaluated into it.",
+    "src/infrastructure/persistence/hosted_workspace_status_file.ts: writeHostedWorkspaceRetry":
+      "Writes when the host next starts a workspace in backoff and the time " +
+      "of the status write it pairs with: two times the host computes; no " +
+      "expression or secret reaches it.",
+    "src/infrastructure/persistence/hosted_workspace_status_file.ts: writeHostedWorkspaceFacts":
+      "Writes a hosted serve's auth mode, the cause of a refusal from a fixed " +
+      "list, its last exit code and times the host computes, never the " +
+      "refusal's or the exit's own text; no expression or secret reaches it.",
+    "src/infrastructure/persistence/hosted_workspace_status_file.ts: writeHostedWorkspaceRepo":
+      "Writes how a hosted workspace's repo is set up, limited to fields of " +
+      "the fingerprint's allowlist (datastore, deployment mode, vault types, " +
+      "extension versions), with its folder and a time; no vault value, " +
+      "expression or secret reaches it.",
+    "src/infrastructure/persistence/hosted_workspace_status_file.ts: writeHostedWorkspaceApproval":
+      "Writes the approval URL, short-lived code and expiry an OAuth provider " +
+      "gave a hosted serve's device grant, user-only in the host's state " +
+      "folder; they come from the provider, never from an expression.",
     "src/infrastructure/persistence/server_credential_repository.ts: FileServerCredentialRepository":
       CONFIG_WRITE,
     "src/infrastructure/persistence/shared_datastore_write_tracker.ts: SharedDatastoreWriteTracker":
@@ -542,9 +642,12 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       CONFIG_WRITE,
     "src/infrastructure/persistence/yaml_workflow_repository.ts: YamlWorkflowRepository":
       AUTHORED_SOURCE,
-    "src/serve/extension_reload.ts: reloadPulledExtensions": CONFIG_WRITE,
-    "src/serve/serve_config.ts: writeServeConfigFile": CONFIG_WRITE,
+    "src/serve/serve_config.ts: writeServeConfigText": CONFIG_WRITE,
     "src/serve/serve_pid_file.ts: writeServePidFiles": CONFIG_WRITE,
+    "src/serve/token_record_refresh.ts: serverTokenRecordRefreshOver":
+      "Copies the datastore's own bytes of a server-token record (name, " +
+      "principal, times, vault reference and secret fingerprint, never the " +
+      "secret) into the cache; nothing is evaluated into it.",
     "src/serve/unpushed_interrupts.ts: recordUnpushedInterrupts": CONFIG_WRITE,
     "src/worker/bundle_cache.ts: writeAtomically": CONFIG_WRITE,
     "src/worker/connect.ts: loadOrCreateMachineId": CONFIG_WRITE,

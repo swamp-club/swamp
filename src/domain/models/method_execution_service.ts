@@ -17,7 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { StepWithdrawnError } from "../remote/remote_dispatch.ts";
+import { carryApproval } from "./definition_approval.ts";
+import { AsyncLocalStorage } from "node:async_hooks";
+import {
+  type RemoteRunModel,
+  StepWithdrawnError,
+} from "../remote/remote_dispatch.ts";
+import { WORKER_RUN_TARGETS } from "./worker_run_targets.ts";
+import { cancelCause } from "./cancel_cause.ts";
 import { basename } from "@std/path";
 import type { z } from "zod";
 import {
@@ -46,6 +53,10 @@ import type { WrittenVersion } from "../datastore/datastore_sync_service.ts";
 import { markErrorPaths, UserError } from "../errors.ts";
 import type { DataArtifactRef } from "./model_output.ts";
 import { executionErrorFrom, ModelOutput } from "./model_output.ts";
+import {
+  type MarkedSecretReferences,
+  markedSecretReferences,
+} from "./marked_secret_references.ts";
 import { refuseSecretDestinations } from "./secret_destinations.ts";
 import { orderEnrollmentTokenWrite } from "./worker/enrollment_token_write_ordering.ts";
 import { isEnrollmentTokenType } from "./worker/enrollment_token_model.ts";
@@ -54,10 +65,19 @@ import { DefinitionUpgradeService } from "./definition_upgrade_service.ts";
 import { resolveStaleness } from "../definitions/definition_staleness.ts";
 import {
   assertNoReservedRunTags,
+  createResourceReader,
   modelRequiresVault,
   outputSpecTags,
 } from "./data_writer.ts";
-import { sensitiveOutputTargets } from "./sensitive_output_vault.ts";
+import {
+  evaluateRequires,
+  lifecycleExpressionRoot,
+  type RequiresInputs,
+} from "./lifecycle_requires.ts";
+import {
+  reliesOnVaultFallback,
+  sensitiveOutputTargets,
+} from "./sensitive_output_vault.ts";
 import {
   currentVaultAccess,
   VaultAccessDeniedError,
@@ -77,12 +97,57 @@ import {
   ProvenanceMap,
 } from "../expressions/provenance_map.ts";
 import {
+  containsClockExpression,
   containsEnvExpression,
   containsVaultExpression,
+  vaultlessRefusingEvaluate,
 } from "../expressions/expression_evaluation_service.ts";
 import type { Data } from "../data/data.ts";
 import { specNameClashRemedy } from "../data/spec_name_clash.ts";
+import { readLastKnownState } from "./last_known_state.ts";
 import { CONTROL_PLANE_STORED_TYPES } from "./control_plane_types.ts";
+import {
+  decideTransition,
+  type GateDecision,
+  invalidLifecycleRefusal,
+  isInvalidLifecycle,
+  isUnrecordedIntent,
+  LIFECYCLE_ERROR_CODES,
+  LIFECYCLE_INTENT_NAME,
+  LIFECYCLE_LIMITED_TAG,
+  type LifecycleChain,
+  type LifecycleDefinition,
+  type LifecycleIntent,
+  type LifecycleRecord,
+  lifecycleRefusal,
+  lifecycleSetCommand,
+  lostTransitionRefusal,
+  nextLifecycleCounts,
+  remoteTransitionRefusal,
+  requiresRefusal,
+  type ResolvedLifecycle,
+  resolveLifecycle,
+  unreadableRecordRefusal,
+} from "./lifecycle.ts";
+import { trustedRunChain } from "./lifecycle_trigger_firing.ts";
+import {
+  type LifecycleSubjectKey,
+  type LifecycleWriteKey,
+  readLifecycleIntent,
+  readLifecycleRecord,
+  readLifecycleRecordVersioned,
+  writeLifecycleIntent,
+  writeLifecycleRecord,
+} from "./lifecycle_store.ts";
+import { AnchorRefusal, type FiringAnchor } from "./firing_anchor.ts";
+import { adoptRefusal, adoptState } from "./lifecycle_adopt.ts";
+import {
+  clearRunInFlight,
+  countTransition,
+  isRunInFlight,
+  markRunInFlight,
+  transitionCount,
+} from "./lifecycle_runs.ts";
 import type { ExecutionOutput } from "./execution_envelope.ts";
 import { InProcessExecutor } from "./in_process_executor.ts";
 import {
@@ -92,7 +157,6 @@ import {
 import {
   getRemoteStepDispatcher,
   isRemoteOnlyMode,
-  type LegacyStepDelivery,
   remoteOutputsOf,
   type RemoteStepResult,
 } from "../remote/remote_dispatch.ts";
@@ -113,9 +177,11 @@ import {
   maskRefusedIssues,
   type ReportedIssue,
   schemaThrew,
+  withoutSensitiveArguments,
 } from "./sensitive_field_extractor.ts";
 import { type SecretLoader, secretReadKey } from "../vaults/secret_loader.ts";
 import {
+  type SecretBagRegistry,
   type SecretReference,
   SENTINEL_MARK,
 } from "../vaults/secret_bag_registry.ts";
@@ -133,11 +199,6 @@ interface PreparedDelivery {
   context: MethodContext;
   globalArgsParseInput: Record<string, unknown>;
   checkUnresolvedMethodArgs: Record<string, unknown>;
-}
-
-interface RemoteDelivery {
-  legacyDelivery: () => Promise<LegacyStepDelivery>;
-  validated: (() => Promise<void>) | undefined;
 }
 
 /**
@@ -329,6 +390,8 @@ export interface MethodExecutionService {
 }
 
 export interface MethodDeliveryOptions {
+  /** a firing's compare-and-run anchor; without one the gate is unchanged */
+  anchor?: FiringAnchor;
   /**
    * where data sits after the runtime pass, so placeDataSplices keeps data text
    * from being parsed as syntax; required, since leaving it out would run data
@@ -569,6 +632,23 @@ function withStepArguments(
   return copy;
 }
 
+/** a global is checked against its own schema and where the method receives it */
+function markedInStep(
+  modelDef: ModelDefinition,
+  method: MethodDefinition | undefined,
+  globalArgs: Record<string, unknown>,
+  methodArgs: Record<string, unknown>,
+  registry: SecretBagRegistry,
+): MarkedSecretReferences {
+  const received = method && isRecordSchema(method.arguments)
+    ? methodArgs
+    : { ...globalArgs, ...methodArgs };
+  return markedSecretReferences([
+    { schema: modelDef.globalArguments, args: globalArgs },
+    { schema: method?.arguments, args: received },
+  ], registry);
+}
+
 export interface StepSecretDelivery {
   vaultSecrets: VaultSecretBag | undefined;
   sentinelArguments: Record<string, unknown> | undefined;
@@ -619,10 +699,20 @@ export async function deliverStepSecrets(input: {
     });
   }
   const loaded = vaultSecrets?.resolvesAny && input.secretLoader
-    ? await input.secretLoader.load(vaultSecrets, {
-      globalArguments: definition.globalArguments,
-      methodArguments: definition.getMethodArguments(methodName),
-    })
+    ? await input.secretLoader.load(
+      vaultSecrets,
+      {
+        globalArguments: definition.globalArguments,
+        methodArguments: definition.getMethodArguments(methodName),
+      },
+      markedInStep(
+        input.modelDef,
+        input.method,
+        definition.globalArguments,
+        definition.getMethodArguments(methodName),
+        vaultSecrets.registry,
+      ),
+    )
     : vaultSecrets;
   return { vaultSecrets: loaded, sentinelArguments, secrets };
 }
@@ -946,6 +1036,520 @@ function keysHoldingSentinels(
   return keys;
 }
 
+/** a transition the gate allowed, carried to the run's success or failure */
+interface LifecycleRun {
+  key: LifecycleWriteKey;
+  subject: { behavior: string; method: string };
+  owner: string;
+  from: string;
+  to: string;
+  runId: string;
+  startedAt: string;
+  transitionsAtGate: number;
+  /** a live enclosing run's intent, restored if this nested run fails */
+  enclosing?: LifecycleIntent;
+  chain?: LifecycleChain;
+  /** the counts the record this run writes carries */
+  counts?: Record<string, number>;
+  /** the method's limit was used up, so to is the limit's then */
+  limited?: { count: number; times: number };
+}
+
+/** the behavior's state for context.lifecycle, and the run a transition makes */
+interface LifecycleGate {
+  state?: string;
+  run?: LifecycleRun;
+}
+
+/** call only under the behavior lock */
+async function refuseStaleFiring(
+  key: LifecycleSubjectKey,
+  anchor: FiringAnchor,
+  stored: Awaited<ReturnType<typeof readLifecycleRecordVersioned>>,
+  subject: { behavior: string; method: string },
+): Promise<void> {
+  if (stored.kind === "unreadable") throw unreadableRecordRefusal(subject);
+  const intent = await readLifecycleIntent(key);
+  if (intent.kind === "unreadable") {
+    throw unreadableRecordRefusal(subject, LIFECYCLE_INTENT_NAME);
+  }
+  const record = stored.kind === "read" ? stored.value : undefined;
+  if (intent.kind === "read" && isUnrecordedIntent(intent.value, record)) {
+    throw new AnchorRefusal(
+      "transition_pending",
+      `"${subject.behavior}" has a transition that is not recorded yet; method "${subject.method}" is skipped.`,
+    );
+  }
+  if (
+    stored.kind !== "read" || stored.value.state !== anchor.state ||
+    stored.version !== anchor.version
+  ) {
+    throw new AnchorRefusal(
+      "stale",
+      `"${subject.behavior}" changed since this firing was armed in state "${anchor.state}" at record version ${anchor.version}; method "${subject.method}" is skipped.`,
+    );
+  }
+}
+
+/** a condition's result, when the transition has one */
+export interface LifecycleGateCondition {
+  when: string;
+  /** skipped for a run its limit redirects */
+  result: "met" | "not_met" | "failed" | "skipped";
+}
+
+export type LifecycleGateOutcome =
+  | { kind: "ungated" }
+  /** a read or list method always runs; state is absent when it cannot be read */
+  | { kind: "read_only"; state?: string }
+  | {
+    kind: "refused";
+    error: UserError;
+    state?: string;
+    condition?: LifecycleGateCondition;
+  }
+  | {
+    kind: "allowed";
+    state: string;
+    decision: Extract<GateDecision, { outcome: "allowed" }>;
+    resolved: ResolvedLifecycle;
+    key: LifecycleWriteKey;
+    record: LifecycleRecord | undefined;
+    pending?: LifecycleIntent;
+    condition?: LifecycleGateCondition;
+  };
+
+/**
+ * the lifecycle gate's whole decision, shared by a run and by lifecycle check
+ * so the two cannot disagree; a firing's anchor refusals are thrown
+ */
+export async function decideLifecycleGate(input: {
+  definition: Definition;
+  modelDef: ModelDefinition;
+  method: MethodDefinition;
+  methodName: string;
+  dataRepository: MethodContext["dataRepository"];
+  modelType: MethodContext["modelType"];
+  anchor?: FiringAnchor;
+}): Promise<LifecycleGateOutcome> {
+  const { definition, modelDef, method, methodName, anchor } = input;
+  const resolution = resolveLifecycle(modelDef, definition);
+  if (resolution === undefined) {
+    // nothing to compare an anchor with, so the firing never runs
+    if (anchor !== undefined) {
+      throw new AnchorRefusal(
+        "stale",
+        `"${definition.name}" has no lifecycle; method "${methodName}" is skipped.`,
+      );
+    }
+    return { kind: "ungated" };
+  }
+  const kind = inferMethodKind(methodName, method);
+
+  const subject = { behavior: definition.name, method: methodName };
+  // refused before any record is read; a read or list method still runs
+  // unless it carries an anchor
+  if (isInvalidLifecycle(resolution)) {
+    if (anchor !== undefined) {
+      throw new AnchorRefusal(
+        "stale",
+        `"${definition.name}" has an invalid lifecycle; method "${methodName}" is skipped.`,
+      );
+    }
+    if (!isMutatingKind(kind)) return { kind: "read_only" };
+    return {
+      kind: "refused",
+      error: invalidLifecycleRefusal(resolution, subject),
+    };
+  }
+  const resolved = resolution;
+  const key: LifecycleWriteKey = {
+    repo: input.dataRepository,
+    type: input.modelType,
+    modelId: definition.id,
+    behaviorName: definition.name,
+  };
+  const versioned = anchor !== undefined
+    ? await readLifecycleRecordVersioned(key)
+    : undefined;
+  const stored = versioned ?? await readLifecycleRecord(key);
+  const adoption = stored.kind === "absent"
+    ? await adoptState(resolved.lifecycle, {
+      repo: input.dataRepository,
+      type: input.modelType,
+      behavior: { id: definition.id, name: definition.name },
+      resources: modelDef.resources,
+    })
+    : undefined;
+  const adopted = adoption?.kind === "adopted" ? adoption.state : undefined;
+  if (anchor !== undefined && versioned !== undefined) {
+    await refuseStaleFiring(key, anchor, versioned, subject);
+  }
+  // a read or list method always runs, so an unreadable record or a failing
+  // adopt only hides the state from it
+  if (!isMutatingKind(kind)) {
+    if (stored.kind === "unreadable" || adoption?.kind === "invalid") {
+      return { kind: "read_only" };
+    }
+    return {
+      kind: "read_only",
+      state: stored.kind === "read"
+        ? stored.value.state
+        : adopted ?? resolved.lifecycle.initial,
+    };
+  }
+  if (stored.kind === "unreadable") {
+    return { kind: "refused", error: unreadableRecordRefusal(subject) };
+  }
+  const record = stored.kind === "read" ? stored.value : undefined;
+  const state = record?.state ?? adopted ?? resolved.lifecycle.initial;
+
+  const intent = await readLifecycleIntent(key);
+  if (intent.kind === "unreadable") {
+    return {
+      kind: "refused",
+      error: unreadableRecordRefusal(subject, LIFECYCLE_INTENT_NAME),
+      state,
+    };
+  }
+  const pending =
+    intent.kind === "read" && isUnrecordedIntent(intent.value, record)
+      ? intent.value
+      : undefined;
+  if (pending && !isRunInFlight(pending.runId)) {
+    return {
+      kind: "refused",
+      error: lostTransitionRefusal(subject, pending),
+      state,
+    };
+  }
+  if (adoption?.kind === "invalid") {
+    return { kind: "refused", error: adoptRefusal(subject, adoption.reason) };
+  }
+
+  const decision = decideTransition({
+    resolved,
+    record,
+    ...(adopted !== undefined ? { adopted } : {}),
+    method: methodName,
+    kind,
+  });
+  const refusal = lifecycleRefusal(decision, subject);
+  if (refusal || decision.outcome !== "allowed") {
+    return {
+      kind: "refused",
+      error: refusal ??
+        new UserError(`Method "${methodName}" is refused.`),
+      state,
+    };
+  }
+  const requires = Object.hasOwn(resolved.lifecycle.transitions, methodName)
+    ? resolved.lifecycle.transitions[methodName].requires
+    : undefined;
+  let condition: LifecycleGateCondition | undefined;
+  // a run its limit redirected skips the condition, so then is always reachable
+  if (requires !== undefined && decision.limited === true) {
+    condition = { when: requires.when, result: "skipped" };
+  } else if (requires !== undefined) {
+    const outcome = await evaluateRequires(
+      requires,
+      lifecycleRequiresInputs({
+        definition,
+        modelDef,
+        method,
+        methodName,
+        dataRepository: input.dataRepository,
+        modelType: input.modelType,
+        record,
+        state,
+      }),
+      vaultlessRefusingEvaluate(),
+    );
+    if (outcome.kind !== "met") {
+      return {
+        kind: "refused",
+        error: requiresRefusal(outcome, subject),
+        state,
+        condition: { when: requires.when, result: outcome.kind },
+      };
+    }
+    condition = { when: requires.when, result: "met" };
+  }
+  return {
+    kind: "allowed",
+    state,
+    decision,
+    resolved,
+    key,
+    record,
+    ...(pending ? { pending } : {}),
+    ...(condition ? { condition } : {}),
+  };
+}
+
+/** a type without a lifecycle reads nothing here */
+// execute() and executeDispatched() are ungated: they run below executeWorkflow or on a worker after serve gated the step
+async function gateLifecycle(
+  definition: Definition,
+  modelDef: ModelDefinition,
+  method: MethodDefinition,
+  methodName: string,
+  context: MethodContext,
+  anchor?: FiringAnchor,
+): Promise<LifecycleGate | undefined> {
+  const outcome = await decideLifecycleGate({
+    definition,
+    modelDef,
+    method,
+    methodName,
+    dataRepository: context.dataRepository,
+    modelType: context.modelType,
+    ...(anchor !== undefined ? { anchor } : {}),
+  });
+  switch (outcome.kind) {
+    case "ungated":
+      return undefined;
+    case "read_only":
+      return outcome.state === undefined ? {} : { state: outcome.state };
+    case "refused":
+      throw outcome.error;
+  }
+  const { state, decision, resolved, key, record, pending } = outcome;
+  if (decision.to === undefined) return { state };
+
+  const subject = { behavior: definition.name, method: methodName };
+  // the orchestrator cannot tell whether a worker started a body that failed
+  // to report, so it could neither settle nor keep the intent truthfully
+  if (context.placement && hasPlacement(context.placement)) {
+    throw remoteTransitionRefusal(subject);
+  }
+
+  const chain = trustedRunChain(
+    context.tagOverrides?.initiatedBy,
+    context.runtimeTags,
+    context.wokenChain,
+  );
+  return {
+    state,
+    run: {
+      key,
+      subject,
+      owner: resolved.owner,
+      from: decision.from!,
+      to: decision.to,
+      runId: crypto.randomUUID(),
+      startedAt: new Date().toISOString(),
+      transitionsAtGate: transitionCount(key.type.normalized, key.modelId),
+      ...(pending ? { enclosing: pending } : {}),
+      ...(chain ? { chain } : {}),
+      ...limitedRun(resolved.lifecycle, record, methodName, decision),
+    },
+  };
+}
+
+function limitedRun(
+  lifecycle: LifecycleDefinition,
+  record: LifecycleRecord | undefined,
+  method: string,
+  decision: { to?: string; limited?: true },
+): Pick<LifecycleRun, "counts" | "limited"> {
+  const counts = nextLifecycleCounts(
+    lifecycle,
+    record?.counts,
+    method,
+    decision.to!,
+    decision.limited === true,
+  );
+  const limit = lifecycle.transitions[method]?.limit;
+  return {
+    ...(counts === undefined ? {} : { counts }),
+    ...(decision.limited === true && limit !== undefined
+      ? {
+        limited: {
+          count: record?.counts?.[method] ?? 0,
+          times: limit.times,
+        },
+      }
+      : {}),
+  };
+}
+
+/**
+ * what a lifecycle condition reads: the behavior's own definition, record,
+ * named data instances and this run's arguments, sensitive values withheld
+ */
+export function lifecycleRequiresInputs(subject: {
+  definition: Definition;
+  modelDef: ModelDefinition;
+  method: MethodDefinition;
+  methodName: string;
+  dataRepository: MethodContext["dataRepository"];
+  modelType: MethodContext["modelType"];
+  record: LifecycleRecord | undefined;
+  state: string;
+}): RequiresInputs {
+  const { definition, modelDef, method, methodName, record } = subject;
+  const readResource = createResourceReader(
+    subject.dataRepository,
+    subject.modelType,
+    definition.id,
+  );
+  return {
+    self: {
+      id: definition.id,
+      name: definition.name,
+      version: definition.version,
+      tags: { ...definition.tags },
+      globalArguments: withoutSensitiveArguments(
+        modelDef.globalArguments,
+        definition.globalArguments,
+      ),
+    },
+    lifecycle: lifecycleExpressionRoot(subject.state, record),
+    readInstance: async (name) => {
+      const found = await subject.dataRepository.findByName(
+        subject.modelType,
+        definition.id,
+        name,
+      );
+      if (found === null || found.isDeleted) return null;
+      const attributes = await readResource(found.name, found.version);
+      if (attributes === null) return null;
+      return {
+        attributes,
+        version: found.version,
+        createdAt: found.createdAt.toISOString(),
+      };
+    },
+    args: () => {
+      try {
+        const { parsed } = parseMethodArguments(
+          definition,
+          method,
+          methodName,
+          undefined,
+          undefined,
+        );
+        return {
+          ok: true,
+          value: withoutSensitiveArguments(method.arguments, parsed.data),
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+  };
+}
+
+async function beginLifecycleRun(
+  run: LifecycleRun,
+  logger: MethodContext["logger"],
+): Promise<void> {
+  markRunInFlight(run.runId);
+  try {
+    await writeLifecycleIntent(run.key, {
+      runId: run.runId,
+      method: run.subject.method,
+      from: run.from,
+      to: run.to,
+      startedAt: run.startedAt,
+      settled: false,
+    }, { durable: true });
+  } catch (error) {
+    // the body never runs, so an intent that reached the run's unit is settled
+    await settleLifecycleRun(run, logger);
+    throw error;
+  }
+}
+
+/**
+ * only for a body that threw or never ran: its state did not move; a nested
+ * run puts back the live run it interrupted, whose own body may still succeed
+ */
+async function settleLifecycleRun(
+  run: LifecycleRun,
+  logger: MethodContext["logger"],
+): Promise<void> {
+  try {
+    const enclosing = run.enclosing;
+    await writeLifecycleIntent(
+      run.key,
+      enclosing && isRunInFlight(enclosing.runId) ? enclosing : {
+        runId: run.runId,
+        method: run.subject.method,
+        from: run.from,
+        to: run.to,
+        startedAt: run.startedAt,
+        settled: true,
+      },
+      { durable: true },
+    );
+  } catch (error) {
+    logger
+      .warn`Could not settle the lifecycle intent of ${run.subject.behavior}; its next run is refused as a lost transition: ${
+      error instanceof Error ? error.message : String(error)
+    }`;
+  } finally {
+    clearRunInFlight(run.runId);
+  }
+}
+
+/** the body returned, so the intent stays and the next run is refused */
+function abandonLifecycleRun(
+  run: LifecycleRun,
+  logger: MethodContext["logger"],
+): void {
+  clearRunInFlight(run.runId);
+  logger
+    .warn`${run.subject.method} on ${run.subject.behavior} failed after its body returned, so its next run is refused as a lost transition`;
+}
+
+/**
+ * a failed write leaves the intent unsettled: the body's work happened, so the
+ * next run must be refused rather than repeat it
+ */
+async function recordLifecycleTransition(
+  run: LifecycleRun,
+  logger: MethodContext["logger"],
+): Promise<void> {
+  const type = run.key.type.normalized;
+  try {
+    if (transitionCount(type, run.key.modelId) !== run.transitionsAtGate) {
+      logger
+        .warn`A nested run moved ${run.subject.behavior} while ${run.subject.method} ran, so its transition to ${run.to} is not recorded and the nested transition stands`;
+      return;
+    }
+    try {
+      await writeLifecycleRecord(run.key, {
+        state: run.to,
+        previousState: run.from,
+        method: run.subject.method,
+        lifecycleOwner: run.owner,
+        transitionedAt: new Date().toISOString(),
+        runId: run.runId,
+        ...(run.chain ? { chain: run.chain } : {}),
+        ...(run.counts === undefined ? {} : { counts: run.counts }),
+        ...(run.limited === undefined ? {} : { limited: true as const }),
+      });
+    } catch (error) {
+      throw new UserError(
+        `Method "${run.subject.method}" ran on "${run.subject.behavior}" but ` +
+          `its transition to "${run.to}" could not be recorded: ${
+            error instanceof Error ? error.message : String(error)
+          }. Its next run is refused until the state is set with: ` +
+          lifecycleSetCommand(run.subject.behavior),
+        LIFECYCLE_ERROR_CODES.transitionLost,
+      );
+    }
+    countTransition(type, run.key.modelId);
+  } finally {
+    clearRunInFlight(run.runId);
+  }
+}
+
 export class DefaultMethodExecutionService implements MethodExecutionService {
   private readonly dataOutputValidationService =
     new DataOutputValidationService();
@@ -978,6 +1582,7 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
     context: MethodContext,
     onArgumentsValidated?: () => Promise<void>,
     unread?: UnreadReferenceLookup,
+    onBodyReturned?: () => void,
   ): Promise<MethodResult> {
     // deadlock-free only while nothing on the token writer's tail takes a model
     // lock or the run sync gate, which a workflow step holds as it waits here
@@ -990,6 +1595,7 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           context,
           onArgumentsValidated,
           unread,
+          onBodyReturned,
         ),
       context.signal,
     );
@@ -1005,6 +1611,7 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
     context: MethodContext,
     onArgumentsValidated?: () => Promise<void>,
     unread?: UnreadReferenceLookup,
+    onBodyReturned?: () => void,
   ): Promise<MethodResult> {
     const {
       rawMethodArgs,
@@ -1057,12 +1664,15 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           const hasEnv = exprs.some((e) =>
             containsEnvExpression(e.celExpression)
           );
-          // A runtime expression left unresolved is most often one that arrived
-          // as data content rather than being written in the definition — the
-          // runtime pass only resolves author-written references. Say so, rather
-          // than sending the user to check a vault that is working fine.
+          const hasClock = exprs.some((e) =>
+            containsClockExpression(e.celExpression)
+          );
+          // unresolved runtime text is usually data content, never evaluated;
+          // say so rather than blame a working vault
           const hint = hasVault || hasEnv
             ? " (contains a vault.get() or env reference that was not resolved — expression syntax arriving as data content is left as literal text and never evaluated; if you wrote this reference in the definition, check vault configuration and run with --log-level debug for details)"
+            : hasClock
+            ? " (contains a now() call that was not resolved — expression syntax arriving as data content is left as literal text and never evaluated)"
             : "";
           throw new Error(
             `Unresolved expression in globalArguments.${prop}${hint}: ${
@@ -1091,7 +1701,10 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         { ...filteredRawGlobalArgs, ...rawMethodArgs },
     };
 
-    const result = await method.execute(argsResult.data, enrichedContext);
+    // a worker runs a bundle's own execute, so a method that returns nothing reaches here unwrapped
+    const result: MethodResult =
+      (await method.execute(argsResult.data, enrichedContext)) ?? {};
+    onBodyReturned?.();
 
     if (result.dataHandles) {
       const validation = this.dataOutputValidationService.validate(
@@ -1180,17 +1793,46 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
   }
 
   /**
-   * arguments travel with sentinels in place plus the reference behind each, no
-   * value; a version 6 worker loads them itself, a version 5 worker gets the
-   * legacyDelivery frame, built only once a worker is chosen
+   * the worker's request arrives on its socket, outside this run, so the call
+   * is bound here to the step's held locks, vault scope and step grants
    */
+  #remoteRunModel(
+    context: MethodContext,
+    methodName: string,
+  ): RemoteRunModel | undefined {
+    const service = this.modelInvocationService;
+    if (service === undefined) return undefined;
+    // one object for every call and attempt, so the call limits are shared
+    const tracking = {
+      ...(context._invocationTracking ?? {
+        depth: 0,
+        ancestors: new Set<string>(),
+        breadthCounter: { count: 0 },
+      }),
+      targets: WORKER_RUN_TARGETS,
+    };
+    const inCallersScope = AsyncLocalStorage.snapshot();
+    return (options, signal) =>
+      inCallersScope(() =>
+        service.invoke(
+          options,
+          {
+            ...context,
+            methodName,
+            signal: AbortSignal.any([context.signal, signal]),
+            _invocationTracking: tracking,
+          },
+        )
+      );
+  }
+
   async #executeRemotely(
     context: MethodContext,
     executionRequest: import("./execution_envelope.ts").ExecutionRequest,
     modelDef: ModelDefinition,
     currentDefinition: Definition,
     methodName: string,
-    delivery: RemoteDelivery,
+    validated: (() => Promise<void>) | undefined,
     placeData: (args: StepArguments, platform: string) => StepArguments,
   ): Promise<RemoteStepResult> {
     const dispatcher = getRemoteStepDispatcher();
@@ -1248,12 +1890,16 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         definitionName: currentDefinition.name,
         definitionTags: currentDefinition.tags,
         definitionMeta: executionRequest.definitionMeta,
+        ...(context.lifecycle
+          ? { lifecycleState: context.lifecycle.state }
+          : {}),
         globalArgs,
         methodArgs,
         resourceSpecs: executionRequest.resourceSpecs,
         fileSpecs: executionRequest.fileSpecs,
         traceHeaders: injectTraceContext(),
         runtimeTags: context.runtimeTags,
+        initiatedBy: context.initiatedBy,
         tagOverrides: context.tagOverrides,
         dataOutputOverrides: context.dataOutputOverrides,
         workflowName: context.tagOverrides?.workflow,
@@ -1266,10 +1912,18 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         secretReferences: secretReferences.length > 0
           ? secretReferences
           : undefined,
+        markedReferences: secretBag && markedInStep(
+          modelDef,
+          modelDef.methods[methodName],
+          globalArgs,
+          methodArgs,
+          secretBag.registry,
+        ),
         redactorSeeds: redactorSeeds.length > 0 ? redactorSeeds : undefined,
-        legacyDelivery: delivery.legacyDelivery,
+        runRedactor: context.redactor,
+        runModel: this.#remoteRunModel(context, methodName),
         placeArguments: placeData,
-        onArgumentsValidated: reportedOnly(delivery.validated, context),
+        onArgumentsValidated: reportedOnly(validated, context),
         beginLockHandOff: lockHandOffFor(context),
         declaredWrites: context.declaredWrites,
         onEvent: (event: RpcStreamEvent) => {
@@ -1464,7 +2118,7 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
       return;
     }
 
-    // fails here as the method's own parse does: a version 6 worker has no
+    // fails here as the method's own parse does: a worker has no
     // record of the run's unread references; this reads expression text, never
     // a value
     const unreadError = unreadReferenceError(
@@ -1520,112 +2174,6 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         context.redactor,
       );
     }
-  }
-
-  /**
-   * version 5 worker frame, built once a worker is chosen: loads and resolves
-   * references, validates arguments, calls the caller's hook; works on a copy
-   * so the dispatched definition keeps its sentinels
-   */
-  async #legacyDelivery(input: {
-    definition: Definition;
-    context: MethodContext;
-    modelDef: ModelDefinition;
-    method: MethodDefinition;
-    methodName: string;
-    options: MethodDeliveryOptions;
-    validated: (() => Promise<void>) | undefined;
-  }): Promise<LegacyStepDelivery> {
-    const { modelDef, method, methodName, options } = input;
-    const prepared = await this.#prepareDelivery({
-      definition: Definition.fromData(input.definition.toData()),
-      modelDef,
-      method,
-      methodName,
-      context: input.context,
-      secretLoader: options.secretLoader,
-      localPlacement: false,
-      // The refusals ran before the step was scheduled.
-      refuse: false,
-    });
-    const { context, definition } = prepared;
-    // the worker parses the shipped arguments itself; the caller's record of
-    // the evaluation and the redactor still need the parse here, before
-    // anything leaves
-    const { parseInput, parsed } = parseMethodArguments(
-      definition,
-      method,
-      methodName,
-      context.vaultSecrets,
-      context.redactor,
-      options.unreadReferences,
-    );
-    registerDeliveredSecrets(
-      method.arguments,
-      parseInput,
-      parsed.data,
-      context.redactor,
-    );
-    await input.validated?.();
-
-    const unresolvedMethodArgs = definition.getMethodArguments(methodName);
-    const secretBag = context.vaultSecrets;
-    const methodArgs = secretBag?.resolvesAny
-      ? secretBag.resolveDeep(unresolvedMethodArgs) as Record<string, unknown>
-      : unresolvedMethodArgs;
-    const globalArgs = secretBag?.resolvesAny
-      ? secretBag.resolveDeep(
-        definition.globalArguments,
-      ) as Record<string, unknown>
-      : definition.globalArguments;
-
-    // The entries this step delivers: its own, and any the run issued
-    // earlier that its unresolved arguments carry. Nothing else of the run
-    // reaches the worker.
-    const shippedEntries = secretBag?.resolvesAny
-      ? secretBag.entriesFor({
-        methodArgs: unresolvedMethodArgs,
-        globalArgs: definition.globalArguments,
-      })
-      : [];
-    const secretValues = shippedEntries.map((entry) => entry.value);
-    if (modelDef.globalArguments) {
-      // the worker's redactor gets what a local run registers: delivered
-      // secrets less text the parse input held only at plain positions and
-      // schema-declared keys, so a region or port is not masked there
-      const parseInput = secretBag?.resolvesAny
-        ? secretBag.resolveDeep(prepared.globalArgsParseInput) as Record<
-          string,
-          unknown
-        >
-        : prepared.globalArgsParseInput;
-      secretValues.push(
-        ...extractDeliveredSensitiveValues(
-          modelDef.globalArguments,
-          parseInput,
-          globalArgs,
-        ),
-      );
-    }
-    const methodArgSchema = modelDef.methods[methodName]?.arguments;
-    if (methodArgSchema) {
-      secretValues.push(
-        ...extractSensitiveFieldValues(methodArgSchema, methodArgs),
-      );
-    }
-    return {
-      globalArgs,
-      methodArgs,
-      secretValues: secretValues.length > 0 ? secretValues : undefined,
-      // the worker rebuilds the bag from these and resolves the args itself, so
-      // a command/shell step gets its secrets as environment variables there,
-      // as it does locally
-      ...(shippedEntries.length > 0
-        ? { unresolvedMethodArgs, secretBag: shippedEntries }
-        : {}),
-      resolveSecrets: (value) =>
-        secretBag?.resolvesAny ? secretBag.resolveDeep(value) : value,
-    };
   }
 
   /**
@@ -1699,6 +2247,33 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         dataOutputOverrides: context.dataOutputOverrides,
       });
 
+      // callers hold the behavior lock around this call, so the state read
+      // here cannot be stale; it precedes the upgrade save, dispatch and checks
+      const gate = await gateLifecycle(
+        definition,
+        modelDef,
+        method,
+        methodName,
+        context,
+        options.anchor,
+      );
+      const lifecycleRun = gate?.run;
+      if (gate?.state !== undefined) {
+        context = { ...context, lifecycle: { state: gate.state } };
+      }
+      if (lifecycleRun?.limited !== undefined) {
+        const { count, times } = lifecycleRun.limited;
+        context.logger
+          .warn`${methodName} has moved ${lifecycleRun.subject.behavior} ${count} of ${times} times its limit allows, so it goes to ${lifecycleRun.to} instead`;
+        context = {
+          ...context,
+          runtimeTags: {
+            ...context.runtimeTags,
+            [LIFECYCLE_LIMITED_TAG]: "true",
+          },
+        };
+      }
+
       const upgradeService = new DefinitionUpgradeService();
       const upgradeResult = upgradeService.upgrade(definition, modelDef);
       let currentDefinition = upgradeResult.definition;
@@ -1750,6 +2325,11 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
             context.modelType,
             diskUpgrade.definition,
           );
+          await carryApproval(
+            modelDef,
+            originalDefinition,
+            diskUpgrade.definition,
+          );
           context.logger
             .info`Upgraded definition ${definition.name} from typeVersion ${diskUpgrade.fromVersion} to ${diskUpgrade.toVersion}`;
           // saving also moves a legacy uuid-named file to its name-based path
@@ -1776,8 +2356,8 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           `Method '${methodName}' of an enrollment token cannot run with ` +
             `remote placement: only the orchestrator writes enrollment ` +
             `tokens. Remove the step's own placement and clear inherited ` +
-            `labels with labels: {}; an inherited target or platform means ` +
-            `moving the step to a job and workflow that set neither. ` +
+            `labels with labels: {} and an inherited target or platform by ` +
+            `setting it to the empty string. ` +
             `workflow validate names where each field comes from.`,
         );
       }
@@ -1810,7 +2390,6 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
       // secret under globalArguments goes through the environment, never the
       // command line; then refusals, then one load per attempt
       const validated = onceOnly(options.onArgumentsValidated);
-      let remoteDelivery: RemoteDelivery | undefined;
       let checkUnresolvedMethodArgs: Record<string, unknown> = {};
       if (isRemotePlacement) {
         await deliverStepSecrets({
@@ -1831,21 +2410,6 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           options,
           validated,
         });
-        let legacy: Promise<LegacyStepDelivery> | undefined;
-        remoteDelivery = {
-          // Built at most once per attempt, so a re-dispatch to another
-          // version 5 worker reuses its one load, as before.
-          legacyDelivery: () =>
-            legacy ??= this.#legacyDelivery({
-              ...dispatched,
-              modelDef,
-              method,
-              methodName,
-              options,
-              validated,
-            }),
-          validated,
-        };
       } else {
         const prepared = await this.#prepareDelivery({
           definition: currentDefinition,
@@ -1962,7 +2526,17 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         // vault everywhere, and data_writer refuses to store data in it.
         const hasVault = context.vaultService &&
           context.vaultService.getUserVaultNames().length > 0;
-        if (!hasVault) {
+        const implicitRefusal = context.vaultService?.implicitVaultRefusal();
+        if (
+          implicitRefusal &&
+          reliesOnVaultFallback(
+            modelDef.resources,
+            context.dataOutputOverrides,
+          )
+        ) {
+          throw implicitRefusal;
+        }
+        if (!hasVault && !implicitRefusal) {
           throw wordedUserError(
             wordedText((w) =>
               `${w.Noun} "${currentDefinition.name}" has sensitive resource output ` +
@@ -1975,12 +2549,14 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         // every vault its sensitive outputs may land in is decided here; a
         // key-dependent grant outcome is left to the put, which knows the key
         const access = currentVaultAccess();
-        if (access && context.vaultService) {
-          const targets = sensitiveOutputTargets(
+        const targets = context.vaultService
+          ? sensitiveOutputTargets(
             modelDef.resources,
             context.dataOutputOverrides,
             context.vaultService,
-          );
+          )
+          : [];
+        if (access) {
           for (const { vaultName, vaultKey } of targets) {
             for (const action of ["write", "read"] as const) {
               try {
@@ -2004,6 +2580,10 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
               }
             }
           }
+        }
+        // after the access decision, so a refused run learns nothing of a vault
+        for (const { vaultName } of targets) {
+          context.vaultService?.requireLoadedIfConfigsUnread(vaultName);
         }
       }
 
@@ -2099,13 +2679,18 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
       // as parentOutputId for nested runModel() invocations.
       let output: ModelOutput | undefined;
       if (context.outputRepository) {
-        const provenance = context._invocationProvenance
+        const nested = context._invocationProvenance;
+        const provenance = nested
           ? {
             definitionHash,
             modelVersion: modelDef.version,
-            triggeredBy: context._invocationProvenance.triggeredBy,
-            parentOutputId: context._invocationProvenance.parentOutputId,
-            callerExtension: context._invocationProvenance.callerExtension,
+            triggeredBy: nested.triggeredBy,
+            parentOutputId: nested.parentOutputId,
+            callerExtension: nested.callerExtension,
+            workflowId: nested.workflowId,
+            workflowRunId: nested.workflowRunId,
+            stepName: nested.stepName,
+            initiatedBy: nested.initiatedBy,
             bundleFingerprint: modelDef.sourceFingerprint,
           }
           : {
@@ -2120,6 +2705,7 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           status: "running",
           provenance,
         });
+        context._registerNestedRun?.(output.id);
         context._currentOutputId = output.id;
         await context.outputRepository.save(modelDef.type, methodName, output);
       }
@@ -2135,6 +2721,24 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         );
       }
 
+      // set once the body returned; a later failure must not settle the intent
+      let bodyReturned = false;
+      if (lifecycleRun) {
+        try {
+          await beginLifecycleRun(lifecycleRun, context.logger);
+        } catch (error) {
+          if (output && context.outputRepository) {
+            output.markFailed(executionErrorFrom(error, context.redactor));
+            await context.outputRepository.save(
+              modelDef.type,
+              methodName,
+              output,
+            );
+          }
+          throw error;
+        }
+      }
+
       try {
         if (isRemotePlacement) {
           // remote placement runs only the method body on a worker; output
@@ -2148,7 +2752,7 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
               modelDef,
               currentDefinition,
               methodName,
-              remoteDelivery!,
+              validated,
               placeData,
             );
           } catch (error) {
@@ -2171,13 +2775,26 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           isRemoteOnlyMode() &&
           !modelRegistry.isInternal(context.modelType)
         ) {
+          const cleared = context.clearedPlacement ?? [];
           throw wordedUserError(
             wordedText((w) =>
-              `Step '${methodName}' on ${w.noun} '${context.modelType.normalized}' ` +
-              `has no placement but the server is running in remote-only mode. ` +
-              `Add a placement block (target, labels, or platform) to the ` +
-              `workflow step, job, or workflow so it can be dispatched to a ` +
-              `remote worker.`
+              context._invocationProvenance !== undefined
+                ? `Method '${methodName}' on ${w.noun} '${context.modelType.normalized}' ` +
+                  `was called through runModel, which has no placement, and the ` +
+                  `server is running in remote-only mode. Run it as a workflow ` +
+                  `step with a placement block instead.`
+                : cleared.length > 0
+                ? `Method '${methodName}' on ${w.noun} '${context.modelType.normalized}' ` +
+                  `has no placement because ${cleared.join(", ")} ${
+                    cleared.length === 1 ? "is" : "are"
+                  } empty or resolved to empty, which clears placement, ` +
+                  `and the server is running in remote-only mode. Pass a ` +
+                  `non-empty value so it can be dispatched to a remote worker.`
+                : `Method '${methodName}' on ${w.noun} '${context.modelType.normalized}' ` +
+                  `has no placement but the server is running in remote-only mode. ` +
+                  `Add a placement block (target, labels, or platform) to the ` +
+                  `workflow step, job, or workflow so it can be dispatched to a ` +
+                  `remote worker.`
             ),
           );
         } else {
@@ -2192,6 +2809,9 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
                   context,
                   options.onArgumentsValidated,
                   options.unreadReferences,
+                  () => {
+                    bodyReturned = true;
+                  },
                 ),
             },
             currentDefinition,
@@ -2240,12 +2860,21 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           };
         }
       } catch (error) {
+        if (lifecycleRun) {
+          if (bodyReturned) {
+            abandonLifecycleRun(lifecycleRun, context.logger);
+          } else {
+            await settleLifecycleRun(lifecycleRun, context.logger);
+          }
+        }
         // a failed run's writes stay on disk, and the next run writes version 2
         warnOnSpecNameClash(context, recoveredDataHandles(error));
         if (output && context.outputRepository) {
           // a step a planned restart withdrew never ran, so nothing failed
           if (error instanceof StepWithdrawnError) {
             output.markCancelled(error.message);
+          } else if (context.signal.aborted) {
+            output.markCancelled(cancelCause(context.signal) ?? "aborted");
           } else {
             // the record holds the error with every delivered value and, in a
             // typed run, every sentinel, masked
@@ -2261,6 +2890,8 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
       }
 
       warnOnSpecNameClash(context, currentHandles);
+      // nested runs happen only inside the body, so the mark ends with it
+      if (lifecycleRun) clearRunInFlight(lifecycleRun.runId);
 
       const storedArtifacts: DataArtifactRef[] = currentHandles.map((h) => ({
         dataId: h.dataId,
@@ -2291,26 +2922,24 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
             existingData,
             resources,
           );
-          for (const data of resourceData) {
+          // a method that wrote its own markers has said which resources are
+          // gone; read from the store, as a worker's handles do not say
+          const methodMarked = resourceData.some((data) =>
+            data.isDeleted &&
+            currentHandles.some((handle) =>
+              handle.kind === "resource" && handle.name === data.name &&
+              handle.version === data.version
+            )
+          );
+          for (const data of methodMarked ? [] : resourceData) {
             if (!data.isDeleted) {
-              let lastKnownState: Record<string, unknown> = {};
-              if (data.contentType === "application/json") {
-                try {
-                  const activeContent = await context.dataRepository.getContent(
-                    context.modelType,
-                    context.modelId,
-                    data.name,
-                  );
-                  if (activeContent) {
-                    lastKnownState = JSON.parse(
-                      new TextDecoder().decode(activeContent),
-                    ) as Record<string, unknown>;
-                  }
-                } catch {
-                  // Not valid JSON or read error — proceed with empty state
-                }
-              }
-
+              const lastKnownState = await readLastKnownState(
+                context.dataRepository,
+                context.modelType,
+                context.modelId,
+                data,
+                definition.name,
+              );
               const marker = data.withDeletionMarker({
                 version: data.version + 1,
               });
@@ -2347,6 +2976,12 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
             }
           }
         }
+      }
+
+      // last, so a failed record write leaves the output finalized and the
+      // deletion markers written
+      if (lifecycleRun) {
+        await recordLifecycleTransition(lifecycleRun, context.logger);
       }
 
       return {

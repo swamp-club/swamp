@@ -20,9 +20,11 @@
 import { assertEquals } from "@std/assert";
 import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
+import { join } from "@std/path";
 import {
   autoGc,
   type AutoGcLifecycleDeps,
+  createDataGcDepsFrom,
   dataGc,
   type DataGcDeps,
   type DataGcEvent,
@@ -31,6 +33,15 @@ import {
 import { ModelType } from "../../domain/models/model_type.ts";
 import type { GarbageCollectionResult } from "../../domain/data/repositories.ts";
 import type { Data } from "../../domain/data/data.ts";
+import type { ExpiredDataInfo } from "../../domain/data/data_lifecycle_service.ts";
+import { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
+import { FileSystemUnifiedDataRepository } from "../../infrastructure/persistence/unified_data_repository.ts";
+import { YamlWorkflowRunRepository } from "../../infrastructure/persistence/yaml_workflow_run_repository.ts";
+import {
+  SHELL,
+  shellNames,
+  writeRun,
+} from "../../domain/data/content_ref_pins_test_helpers.ts";
 
 function makeDeps(overrides: Partial<DataGcDeps> = {}): DataGcDeps {
   return {
@@ -355,6 +366,8 @@ Deno.test("autoGc: deletes expired data when lifecycle deps provided", async () 
   const deletedNames: string[] = [];
   const lifecycleDeps: AutoGcLifecycleDeps = {
     dataRepo: {
+      listVersions: () => Promise.resolve([1]),
+      findByName: () => Promise.resolve(null),
       findAllForModel: () =>
         Promise.resolve([
           { name: "expired-cache", isDeleted: false, lifetime: "15m" },
@@ -366,9 +379,11 @@ Deno.test("autoGc: deletes expired data when lifecycle deps provided", async () 
       },
     },
     lifecycleService: {
-      isExpired: (data) =>
+      expiryOf: (type, modelId, data) =>
         Promise.resolve(
-          (data as unknown as { lifetime: string }).lifetime !== "infinite",
+          data.lifetime === "infinite"
+            ? null
+            : expiredWhole(type, modelId, data),
         ),
     },
   };
@@ -384,11 +399,13 @@ Deno.test("autoGc: deletes expired data when lifecycle deps provided", async () 
   assertEquals(deletedNames, ["expired-cache"]);
 });
 
-Deno.test("autoGc: skips deleted data entries", async () => {
+Deno.test("autoGc: deletes nothing for a name expiryOf finds unexpired", async () => {
   const repo = makeFakeDataRepo({ versionsRemoved: 0, bytesReclaimed: 0 });
   const deletedNames: string[] = [];
   const lifecycleDeps: AutoGcLifecycleDeps = {
     dataRepo: {
+      listVersions: () => Promise.resolve([1]),
+      findByName: () => Promise.resolve(null),
       findAllForModel: () =>
         Promise.resolve([
           { name: "deleted-entry", isDeleted: true, lifetime: "15m" },
@@ -399,7 +416,7 @@ Deno.test("autoGc: skips deleted data entries", async () => {
       },
     },
     lifecycleService: {
-      isExpired: () => Promise.resolve(true),
+      expiryOf: () => Promise.resolve(null),
     },
   };
 
@@ -418,6 +435,8 @@ Deno.test("autoGc: catches per-entry errors without failing the whole run", asyn
   const repo = makeFakeDataRepo({ versionsRemoved: 2, bytesReclaimed: 512 });
   const lifecycleDeps: AutoGcLifecycleDeps = {
     dataRepo: {
+      listVersions: () => Promise.resolve([1]),
+      findByName: () => Promise.resolve(null),
       findAllForModel: () =>
         Promise.resolve([
           { name: "trouble", isDeleted: false },
@@ -425,7 +444,7 @@ Deno.test("autoGc: catches per-entry errors without failing the whole run", asyn
       delete: () => Promise.resolve(),
     },
     lifecycleService: {
-      isExpired: () => Promise.reject(new Error("network timeout")),
+      expiryOf: () => Promise.reject(new Error("network timeout")),
     },
   };
 
@@ -438,4 +457,237 @@ Deno.test("autoGc: catches per-entry errors without failing the whole run", asyn
 
   assertEquals(result?.versionsRemoved, 2);
   assertEquals(result?.dataEntriesExpired, 0);
+});
+
+function expiredWhole(
+  type: ModelType,
+  modelId: string,
+  data: Data,
+): ExpiredDataInfo {
+  return {
+    type,
+    modelId,
+    dataName: data.name,
+    data,
+    reason: "duration-expired",
+  };
+}
+
+Deno.test("autoGc: deletes only the expired specs' versions and raises the floor first", async () => {
+  const repo = makeFakeDataRepo({ versionsRemoved: 0, bytesReclaimed: 0 });
+  const calls: string[] = [];
+  const lifecycleDeps: AutoGcLifecycleDeps = {
+    dataRepo: {
+      listVersions: () => Promise.resolve([1, 2, 3]),
+      findByName: () => Promise.resolve(null),
+      findAllForModel: () =>
+        Promise.resolve([{ name: "x", isDeleted: false }] as unknown as Data[]),
+      delete: (_type, _modelId, name, version) => {
+        calls.push(`delete ${name} ${version}`);
+        return Promise.resolve();
+      },
+      raiseVersionFloor: (_type, _modelId, name, version) => {
+        calls.push(`floor ${name} ${version}`);
+        return Promise.resolve();
+      },
+    },
+    lifecycleService: {
+      expiryOf: (type, modelId, data) =>
+        Promise.resolve({
+          ...expiredWhole(type, modelId, data),
+          versions: [1, 3],
+          specNames: ["server"],
+        }),
+    },
+  };
+
+  const result = await autoGc(
+    repo,
+    ModelType.create("test/type"),
+    "model-1",
+    lifecycleDeps,
+  );
+
+  assertEquals(result?.dataEntriesExpired, 1);
+  assertEquals(calls, ["floor x 3", "delete x 1", "delete x 3"]);
+});
+
+Deno.test("autoGc: passes each name its older spec versions, read once for the model", async () => {
+  const repo = makeFakeDataRepo({ versionsRemoved: 0, bytesReclaimed: 0 });
+  let reads = 0;
+  const passed: Array<[string, readonly number[] | undefined]> = [];
+  const lifecycleDeps: AutoGcLifecycleDeps = {
+    dataRepo: {
+      listVersions: () => Promise.resolve([]),
+      findByName: () => Promise.resolve(null),
+      findAllForModel: () =>
+        Promise.resolve(
+          [{ name: "x", isDeleted: false }, {
+            name: "y",
+            isDeleted: false,
+          }] as unknown as Data[],
+        ),
+      delete: () => Promise.resolve(),
+      olderSpecLatestVersions: () => {
+        reads++;
+        return Promise.resolve([{ dataName: "x", version: 1 }]);
+      },
+    },
+    lifecycleService: {
+      expiryOf: (_type, _modelId, data, olderSpecLatest) => {
+        passed.push([data.name, olderSpecLatest]);
+        return Promise.resolve(null);
+      },
+    },
+  };
+
+  await autoGc(repo, ModelType.create("test/type"), "model-1", lifecycleDeps);
+
+  assertEquals(reads, 1);
+  assertEquals(passed, [["x", [1]], ["y", undefined]]);
+});
+
+Deno.test("autoGc: a failed older-spec read still checks every name", async () => {
+  const repo = makeFakeDataRepo({ versionsRemoved: 0, bytesReclaimed: 0 });
+  const checked: string[] = [];
+  const lifecycleDeps: AutoGcLifecycleDeps = {
+    dataRepo: {
+      listVersions: () => Promise.resolve([]),
+      findByName: () => Promise.resolve(null),
+      findAllForModel: () =>
+        Promise.resolve([{ name: "x", isDeleted: false }] as unknown as Data[]),
+      delete: () => Promise.resolve(),
+      olderSpecLatestVersions: () => Promise.reject(new Error("catalog down")),
+    },
+    lifecycleService: {
+      expiryOf: (_type, _modelId, data) => {
+        checked.push(data.name);
+        return Promise.resolve(null);
+      },
+    },
+  };
+
+  const result = await autoGc(
+    repo,
+    ModelType.create("test/type"),
+    "model-1",
+    lifecycleDeps,
+  );
+
+  assertEquals(checked, ["x"]);
+  assertEquals(result?.dataEntriesExpired, 0);
+});
+
+function completedOf(events: DataGcEvent[]) {
+  const completed = events.find((e) => e.kind === "completed");
+  if (completed?.kind !== "completed") throw new Error("no completed event");
+  return completed.data;
+}
+
+Deno.test("dataGc: returns the result versions a surviving log keeps, dry run and real", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-gc-pins-" });
+  const catalogStore = new CatalogStore(join(dir, "_catalog.db"));
+  try {
+    const repo = new FileSystemUnifiedDataRepository(
+      dir,
+      undefined,
+      catalogStore,
+    );
+    const modelId = crypto.randomUUID();
+    const names = shellNames({ result: 1, log: 10 });
+    for (const stdout of ["one", "two", "three"]) {
+      await writeRun(repo, names, modelId, stdout);
+    }
+    const deps = createDataGcDepsFrom(
+      catalogStore,
+      repo,
+      new YamlWorkflowRunRepository(dir),
+    );
+    const kept = [1, 2].map((version) => ({
+      modelType: SHELL.normalized,
+      modelId,
+      dataName: "result",
+      version,
+    }));
+
+    for (const dryRun of [true, false]) {
+      const data = completedOf(
+        await collect<DataGcEvent>(
+          dataGc(createLibSwampContext(), deps, {
+            dryRun,
+            dataRetentionMs: 24 * 60 * 60 * 1000,
+          }),
+        ),
+      );
+      assertEquals(data.dryRun, dryRun);
+      assertEquals(data.versionsDeleted, 0);
+      assertEquals(data.versionsPinned, 2);
+      assertEquals(data.pinnedVersions, kept);
+    }
+    assertEquals(await repo.listVersions(SHELL, modelId, "result"), [1, 2, 3]);
+  } finally {
+    catalogStore.close();
+    if (Deno.build.os === "windows") {
+      // Best-effort: EBUSY can fire when V8 hasn't GC'd native
+      // sqlite handles yet. Temp dir is ephemeral, OS reclaims.
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+});
+
+Deno.test("dataGc: a version both retention and expiry kept is reported once", async () => {
+  const pin = (dataName: string, version: number) => ({
+    modelType: "command/shell",
+    modelId: "m1",
+    dataName,
+    version,
+  });
+  const deps = makeDeps({
+    deleteDataOlderThan: (_cutoff, opts) =>
+      Promise.resolve({
+        entriesDeleted: 0,
+        versionsDeleted: 0,
+        bytesReclaimed: 0,
+        versionsPinned: 1,
+        pinnedVersions: [pin("result", 1)],
+        more: false,
+        failed: 0,
+        dryRun: opts.dryRun,
+      }),
+    deleteExpiredData: (opts) =>
+      Promise.resolve({
+        dataEntriesExpired: 0,
+        versionsDeleted: 0,
+        bytesReclaimed: 0,
+        versionsPinned: 2,
+        pinnedVersions: [pin("result", 1), pin("result", 2)],
+        dryRun: opts.dryRun,
+        expiredEntries: [],
+      }),
+  });
+
+  const data = completedOf(
+    await collect<DataGcEvent>(
+      dataGc(createLibSwampContext(), deps, {
+        dryRun: false,
+        dataRetentionMs: 1000,
+      }),
+    ),
+  );
+
+  assertEquals(data.versionsPinned, 2);
+  assertEquals(data.pinnedVersions, [pin("result", 1), pin("result", 2)]);
+});
+
+Deno.test("dataGc: reports no kept versions when nothing is pinned", async () => {
+  const data = completedOf(
+    await collect<DataGcEvent>(
+      dataGc(createLibSwampContext(), makeDeps(), { dryRun: true }),
+    ),
+  );
+
+  assertEquals(data.versionsPinned, 0);
+  assertEquals(data.pinnedVersions, []);
 });

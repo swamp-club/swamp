@@ -17,10 +17,20 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { DEVICE_GRANT_EXPIRED_CODE } from "../../domain/serve/pending_grant.ts";
+import { VaultUnavailableError } from "../../domain/vaults/vault_unavailable_error.ts";
+import { ExtensionInstallRefusedError } from "../../domain/extensions/extension_install_policy.ts";
+import { stripAnsiCode } from "@std/fmt/colors";
+import { hasControlCharacter } from "../../domain/control_characters.ts";
+import {
+  assertEquals,
+  assertNotEquals,
+  assertStringIncludes,
+} from "@std/assert";
 import {
   AppendUnrecordedError,
   COMMIT_LEASE_LOST_CODE,
+  COMMIT_MAY_LAND_CODE,
   COMMIT_PARTLY_COMMITTED_CODE,
   CommitLeaseLostError,
   CommitUnreachableError,
@@ -57,6 +67,7 @@ import {
 } from "../../domain/datastore_v3/litestream_replication.ts";
 import { AuthGateBlockedError } from "../../domain/auth/auth_gate_blocked_error.ts";
 import {
+  LockHeldByParentRunError,
   LockTimeoutError,
   LockWaitCycleError,
 } from "../../domain/datastore/distributed_lock.ts";
@@ -80,6 +91,7 @@ import {
   ReadModelCatchUpUnreachableError,
 } from "../../domain/datastore_v3/read_model.ts";
 import { V3WriterBusyError } from "../../infrastructure/datastore_v3/v3_writer_lock.ts";
+import { COMMIT_STORAGE_UNREADABLE_CODE } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
 import {
   ServeLeaseLapsedLatch,
   ServeLeaseLapsedRequestError,
@@ -305,6 +317,28 @@ Deno.test("renderError: json mode without a held warning adds no warning fields"
   try {
     renderError(new UserError("Model not found"), "json");
     assertEquals(JSON.parse(stderrLogs[0]), { error: "Model not found" });
+  } finally {
+    console.log = originalLog;
+    console.error = originalError;
+  }
+});
+
+Deno.test("renderError: json mode gives an unavailable vault's reason", () => {
+  const stderrLogs: string[] = [];
+  const originalLog = console.log;
+  const originalError = console.error;
+  console.log = () => {};
+  console.error = (...args: unknown[]) => stderrLogs.push(args.join(" "));
+
+  try {
+    renderError(
+      VaultUnavailableError.loadFailed("v", "@acme/kv", new Error("no region")),
+      "json",
+    );
+    const parsed = JSON.parse(stderrLogs[0]);
+    assertEquals(parsed.code, "vault_load_failed");
+    assertEquals(parsed.reason, "no region");
+    assertEquals(parsed.stack, undefined);
   } finally {
     console.log = originalLog;
     console.error = originalError;
@@ -702,6 +736,14 @@ Deno.test("exitCodeForError: returns 75 for a read a follower behind the caller 
   assertEquals(exitCodeForError(new ServeFollowerBehindError()), 75);
 });
 
+Deno.test("exitCodeForError: returns 75 for a device code no one approved in time, which the next start asks for again", () => {
+  assertEquals(
+    exitCodeForError(new UserError("timed out", DEVICE_GRANT_EXPIRED_CODE)),
+    75,
+  );
+  assertEquals(exitCodeForError(new UserError("timed out")), 1);
+});
+
 Deno.test("exitCodeForError: returns 75 for a forced release whose kept lease record stayed (swamp-club#4195)", () => {
   assertEquals(
     exitCodeForError(new UserError("kept record", "lease_record_not_removed")),
@@ -735,6 +777,47 @@ Deno.test("exitCodeForError: a request the command's own lapsed lease stopped ex
 
 Deno.test("exitCodeForError: returns 75 for a copy another command is still setting up (swamp-club#4253)", () => {
   assertEquals(exitCodeForError(new V3CopySetupRacedError("/repo/copy")), 75);
+});
+
+Deno.test("exitCodeForError: returns 1 for a commit the datastore's permissions refused, not the retry-safe 75 (swamp-club#5107)", () => {
+  const error = new CommitUnreachableError(
+    new Deno.errors.PermissionDenied("Permission denied (os error 13)"),
+    { denied: true },
+  );
+  assertEquals(error.code, COMMIT_STORAGE_UNREADABLE_CODE);
+  assertEquals(exitCodeForError(error), 1);
+  assertEquals(exitCodeForError(error, { commandLanded: false }), 1);
+  assertEquals(exitCodeForError(error.afterStepsRan()), 1);
+  assertStringIncludes(
+    error.afterStepsRan().message,
+    "Its steps had already run",
+  );
+});
+
+Deno.test("RunPartlyCommittedError: a refused run end keeps the recover command and says the storage could not be read (swamp-club#5107)", () => {
+  const error = new RunPartlyCommittedError(
+    new Deno.errors.PermissionDenied("Permission denied (os error 13)"),
+    [{ workflowId: "wf", runId: "run-1" }],
+    { denied: true },
+  );
+  assertStringIncludes(error.message, "storage could not be read");
+  assertStringIncludes(error.message, "swamp workflow recover wf --run run-1");
+  assertStringIncludes(error.message, "With the datastore readable again");
+  assertStringIncludes(
+    error.afterStepsRan().message,
+    "Its steps had already run",
+  );
+});
+
+Deno.test("exitCodeForError: serve's busy lease names serve, keeps code datastore_v3_writer_busy and exits 75 (swamp-club#5107)", () => {
+  const error = new V3WriterBusyError(
+    "/data/v3",
+    new LockTimeoutError("_control/writer", null, 0),
+    { heldByServe: true },
+  );
+  assertStringIncludes(error.message, "swamp serve");
+  assertEquals(error.code, "datastore_v3_writer_busy");
+  assertEquals(exitCodeForError(error), 75);
 });
 
 Deno.test("exitCodeForError: returns 75 for LockTimeoutError", () => {
@@ -817,6 +900,17 @@ Deno.test("exitCodeForError: returns 1 for LockWaitCycleError, which a retry can
   assertEquals(buildErrorJson(err).stack, undefined);
 });
 
+Deno.test("exitCodeForError: returns 1 for LockHeldByParentRunError, which a retry cannot clear", () => {
+  const err = new LockHeldByParentRunError({
+    modelType: "@acme/thing",
+    modelId: "id-1",
+    holderPid: 4242,
+  });
+  assertEquals(exitCodeForError(err), 1);
+  assertEquals(buildErrorJson(err).code, "lock_held_by_parent_run");
+  assertEquals(buildErrorJson(err).stack, undefined);
+});
+
 Deno.test("exitCodeForError: returns 1 for UserError without code", () => {
   const err = new UserError("something broke");
   assertEquals(exitCodeForError(err), 1);
@@ -853,10 +947,53 @@ Deno.test("tlsErrorHint: returns hint for UnknownIssuer error", () => {
   assertStringIncludes(hint!, "root CA");
 });
 
-Deno.test("tlsErrorHint: returns hint for invalid peer certificate error", () => {
-  const hint = tlsErrorHint("invalid peer certificate: something");
-  assertEquals(hint !== undefined, true);
-  assertStringIncludes(hint!, "SSL_CERT_FILE");
+Deno.test("tlsErrorHint: points a swamp serve with a private CA at --ca-cert", () => {
+  const hint = tlsErrorHint("invalid peer certificate: UnknownIssuer");
+  assertStringIncludes(hint!, "For a swamp serve signed by a private");
+  assertStringIncludes(hint!, "--ca-cert /path/to/ca.pem");
+  assertStringIncludes(hint!, "SWAMP_CA_CERT=/path/to/ca.pem");
+  assertEquals(
+    hint!.indexOf("--ca-cert") < hint!.indexOf("macOS"),
+    true,
+    "the serve remedy comes before the macOS explanation",
+  );
+});
+
+Deno.test("tlsErrorHint: returns undefined for certificate failures other than an untrusted issuer", () => {
+  for (
+    const message of [
+      "invalid peer certificate: BadSignature",
+      "invalid peer certificate: BadEncoding",
+      "invalid peer certificate: Expired",
+      "invalid peer certificate: certificate expired: verification time 1700000000 (UNIX), but certificate is not valid after 1600000000 (100000000 seconds ago)",
+      "invalid peer certificate: NotValidForName",
+      "invalid peer certificate: Other(OtherError(CaUsedAsEndEntity))",
+      "TLS certificate rejected: invalid peer certificate: BadSignature",
+    ]
+  ) {
+    assertEquals(tlsErrorHint(message), undefined, message);
+  }
+});
+
+Deno.test("renderError: a bad signature gets no root-CA hint in log or json mode", () => {
+  const logs: string[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => logs.push(args.join(" "));
+  const error = new UserError(
+    "TLS certificate rejected: invalid peer certificate: BadSignature",
+  );
+  try {
+    renderError(error);
+    assertEquals(logs.length, 1);
+    assertEquals(logs[0].includes("Hint:"), false);
+
+    logs.length = 0;
+    renderError(error, "json");
+    assertEquals(logs.length, 1);
+    assertEquals(JSON.parse(logs[0]).hint, undefined);
+  } finally {
+    console.error = originalError;
+  }
 });
 
 Deno.test("tlsErrorHint: returns undefined for unrelated errors", () => {
@@ -1119,6 +1256,7 @@ Deno.test("buildErrorJson: a refused signal carries the refusal, and the key's l
     waitId: "6f1c0a52-3f0e-4c4b-9d53-2f6a7c1e8b90",
     settledAs: "timed_out" as const,
     settledAt: "2026-01-01T00:00:30.000Z",
+    deadline: "2026-01-01T00:00:10.000Z",
   };
   assertEquals(
     buildErrorJson(
@@ -1792,4 +1930,126 @@ Deno.test("exitCodeForError: a not-leader reply marked inFlight exits 1, since t
       landed === true ? 1 : 75,
     );
   }
+});
+
+function sqliteError(message: string, errcode: number): Error {
+  return Object.assign(new Error(message), {
+    code: "ERR_SQLITE_ERROR",
+    errcode,
+  });
+}
+
+Deno.test("renderError: a SQLite busy wait that ran out is a coded, retryable refusal, even under a wrapping error", () => {
+  const logs: string[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => logs.push(args.join(" "));
+  try {
+    const busy = sqliteError("database is locked", 5);
+    renderError(
+      new Error("opening the checkout failed", { cause: busy }),
+      "json",
+    );
+    const json = JSON.parse(logs[0]);
+    assertEquals(json.code, "datastore_v3_database_busy");
+    assertEquals(json.stack, undefined);
+    assertStringIncludes(json.error, "run the command again");
+  } finally {
+    console.error = originalError;
+  }
+});
+
+Deno.test("exitCodeForError: a SQLite busy wait exits 75 when nothing of the command landed, 1 when something did, and other SQLite errors are left alone", () => {
+  const busy = sqliteError("database is locked", 5);
+  assertEquals(exitCodeForError(busy), 75);
+  assertEquals(exitCodeForError(busy, { commandLanded: false }), 75);
+  assertEquals(exitCodeForError(busy, { commandLanded: true }), 1);
+  // extended result code SQLITE_BUSY_SNAPSHOT (517) is still busy
+  assertEquals(exitCodeForError(sqliteError("busy", 517)), 75);
+  assertEquals(exitCodeForError(sqliteError("disk I/O error", 10)), 1);
+});
+
+Deno.test("exitCodeForError and renderError: an error with its own meaning keeps it over a SQLite busy cause, and a command that may have landed exits 1", () => {
+  const busy = sqliteError("database is locked", 5);
+  const mayLand = new MayLandLaterError(busy, new Error("outbox"));
+  assertEquals(exitCodeForError(mayLand), 1);
+  assertEquals(exitCodeForError(busy, { commandMayHaveLanded: true }), 1);
+  const logs: string[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => logs.push(args.join(" "));
+  try {
+    renderError(mayLand, "json");
+    const json = JSON.parse(logs[0]);
+    assertNotEquals(json.code, "datastore_v3_database_busy");
+  } finally {
+    console.error = originalError;
+  }
+});
+
+Deno.test("renderError: a SQLite busy wait in a command that may have landed is told as an unknown outcome, not as a retry", () => {
+  const logs: string[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => logs.push(args.join(" "));
+  try {
+    renderError(sqliteError("database is locked", 5), "json", "behavior", {
+      commandMayHaveLanded: true,
+    });
+    const json = JSON.parse(logs[0]);
+    assertEquals(json.code, COMMIT_MAY_LAND_CODE);
+    assertStringIncludes(json.error, "unknown");
+  } finally {
+    console.error = originalError;
+  }
+});
+
+Deno.test("renderError: escapes control characters in a UserError message and keeps its line breaks", () => {
+  const logs: string[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => logs.push(args.join(" "));
+  const hostile = "refused by serve\x1b]0;owned\x07\r\nline two \x1b[2J\x9b";
+  try {
+    renderError(new UserError(hostile));
+    const out = stripAnsiCode(logs.join("\n"));
+    assertStringIncludes(
+      out,
+      "refused by serve\\x1b]0;owned\\x07\nline two \\x1b[2J\\x9b",
+    );
+    assertEquals(hasControlCharacter(out.replaceAll("\n", "")), false);
+  } finally {
+    console.error = originalError;
+  }
+});
+
+Deno.test("renderError: json mode keeps a UserError message exactly as given", () => {
+  const logs: string[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => logs.push(args.join(" "));
+  const hostile = "refused\x1b[2J\x9b";
+  try {
+    renderError(new UserError(hostile), "json");
+    assertEquals(JSON.parse(logs.join("\n")).error, hostile);
+  } finally {
+    console.error = originalError;
+  }
+});
+
+Deno.test("renderError: a refused extension install in json mode lists each refusal", () => {
+  const json = renderedJson(
+    new ExtensionInstallRefusedError([{
+      name: "@acme/helpers",
+      version: "2026.11.22.1",
+      collective: "acme",
+      requiredBy: "@swamp/aws",
+      reason: "untrusted-collective",
+    }]),
+    undefined,
+  );
+  assertEquals(json.code, "extension_install_refused");
+  assertEquals(json.refused, [{
+    name: "@acme/helpers",
+    version: "2026.11.22.1",
+    collective: "acme",
+    requiredBy: "@swamp/aws",
+    reason: "untrusted-collective",
+  }]);
+  assertEquals(json.partial, false);
 });

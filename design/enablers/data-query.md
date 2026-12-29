@@ -58,6 +58,15 @@ recorded under several owner ids is refused with those ids, and passing an id
 reads that owner. A name with no definition and no recorded data is still
 `Behavior not found`.
 
+A workflow-scoped `data get` or `data list` names an item whose definition is
+gone by the item's own `modelName` tag, as `data query` names its row, and by
+the owner id only when the item has no such tag
+(`WorkflowDataService`). Serve authorizes that read on the same name. A
+behavior-scoped read of a gone definition is authorized on every name the
+owner's data was written under, because it can reach any version; a
+workflow-scoped read reaches only the version its run recorded, so that
+version's name is the whole identity.
+
 ### CLI shortcuts
 
 Deprecated `data get` forms map to these queries:
@@ -102,6 +111,24 @@ a workflow's latest run, as `data get --workflow` does without `--run` (see
 `--run` also names this latest-run query, in its deprecation warning and as
 `latestRunQuery` in `--json` output.
 
+The opposite case, a query by name that matches records of more than one spec,
+warns (`predicateConstrainsName` in `query_predicate.ts`, `findSpecCollisions`
+in `spec_collision.ts`). The predicate must have a top-level `name == "<n>"` or
+`name in [...]`, no `specName` or `tags.specName` reference, and no `version`
+or `isLatest` reference, since a history read legitimately returns one item's
+versions of different specs. `DataQueryService.queryPage` checks the records
+`include` accepted before projecting, so a `select` query warns too and no
+unreadable record is named, and returns the collisions as `specCollisions`.
+libswamp turns them into one `warnings` entry, which `swamp data query` logs to
+stderr and puts in `--json` output, and serve's `data.query` carries in its
+reply. An extension's `context.queryData` logs it on the method's logger; a
+worker checks its whole data-plane result itself, since serve refuses a
+worker's `select`. During a workflow run with an ephemeral store,
+`CompositeDataQueryService` checks the merged records; a `select` there keeps
+each store's own collisions, since projections cannot be merged. A sorted or
+cursor-paged query is checked one page at a time, and the CEL `data.*`
+functions and the interactive TUI do not check.
+
 The remaining read subcommands are shortcuts:
 
 | Shortcut                              | Underlying query                                                                            |
@@ -109,7 +136,7 @@ The remaining read subcommands are shortcuts:
 | `swamp data list <m>`                 | `swamp data query 'modelName == "<m>"'`                                                     |
 | `swamp data list <m> --type resource` | `swamp data query 'modelName == "<m>" && dataType == "resource"'`                           |
 | `swamp data list --workflow <w>`      | `swamp data query 'workflowRunId == latestRun("<w>") && version >= 0'`                      |
-| `swamp data list --run <id>`          | `swamp data query 'workflowRunId == "<id>" && version >= 0'`                                |
+| `swamp data list --workflow <w> --run <id>` | `swamp data query 'workflowRunId == "<id>" && version >= 0'`                                |
 | `swamp data versions <m> <n>`         | `swamp data query 'modelName == "<m>" && name == "<n>" && version >= 0' --select 'version'` |
 | `swamp data search --tag env=prod`    | `swamp data query 'tags.env == "prod"'`                                                     |
 
@@ -394,12 +421,15 @@ text when the bytes are valid UTF-8, otherwise base64. `contentEncoding`
 (`utf-8` or `base64`) says which, and exists only in a projection — naming it
 in a predicate is an unknown-field error, since answering it would read every
 candidate's bytes. JSON items keep `content` as the parsed attributes, with
-`contentEncoding` `utf-8`. An item whose bytes are not on this host (any item
-from another namespace in a shared datastore, or a non-JSON item whose file is
-missing) projects `content` and `contentEncoding` as `null`, never as empty
-content. A leading UTF-8 byte-order mark is dropped from `utf-8` content, as
-`data get` drops it. The same rules apply
-to `data.query()` in CEL expressions.
+`contentEncoding` `utf-8`; the projection's result is coerced with
+`coerceBigIntsShared`, which hands back a plain object or array untouched when
+nothing in it needs converting, so a large `--select content` holds the parsed
+content once rather than beside a rebuilt copy. An item whose bytes are not on
+this host (any item from another namespace in a shared datastore, or a non-JSON
+item whose file is missing) projects `content` and `contentEncoding` as `null`,
+never as empty content. A leading UTF-8 byte-order mark is dropped from `utf-8`
+content, as `data get` drops it. The same rules apply to `data.query()` in CEL
+expressions.
 
 ```bash
 # Download a binary item
@@ -420,10 +450,11 @@ To scope results to one workflow run, write the predicate yourself:
 modelName == "dedup" && specName == "episode" && workflowRunId == "run-uuid"
 ```
 
-No data access function scopes by workflow run. Only `data.query()` and
-`context.queryData()` are fully unscoped. The behavior-name helpers and
-`context.readModelData()` add an own-namespace filter (see above) and nothing
-else. Any other scoping must be written into the predicate.
+No data access function scopes by workflow run. Only `data.query()`,
+`context.queryData()` and `context.findResource()` are fully unscoped. The
+behavior-name helpers and `context.readModelData()` add an own-namespace filter
+(see above) and nothing else. Any other scoping must be written into the
+predicate.
 
 **Step-aware versioning:** the catalog keeps two latest flags per row
 (`CatalogStore.upsertNewVersion`, `computeLatestFlags`):
@@ -510,6 +541,10 @@ without `--run` (`WorkflowRunRepository.findLatestByWorkflowId`).
 - Add `version >= 0`, as for any read by `workflowRunId`: a later write
   elsewhere can demote the run's item from latest, and the run still holds it.
   A step that wrote the same name twice in one run then returns both versions.
+  When a latest-only query referencing `workflowRunId` returns no matches,
+  the CLI suggests `&& version >= 0` on stderr, including with `--json`.
+  The hint makes no extra query and does not imply that older versions exist.
+  It skips `--limit 0`, cursor pages and `--single` errors.
 - It is available in `swamp data query` only. The caller passes the resolver
   per query (`DataQueryOptions.latestRunResolver`); `data.query()` in CEL and
   `context.queryData()` pass none, and a query there that calls `latestRun`
@@ -591,6 +626,73 @@ Functions: latestRun("<workflow>"), model("<model name or definition id>"),
   behavior("<behavior name or definition id>")
 ```
 
+The predicate and `--select` are then type-checked against the environment the
+query evaluates in: the view's, with `latestRun()`, `model()` and `behavior()`
+registered (`assertTypeChecks`). A call that environment does not define, such
+as a typo or `now()`, which the query environment leaves out, fails the query
+with cel-js's reason rather than failing on every row and matching nothing:
+
+```
+Error: Invalid query predicate: found no matching overload for 'nosuchfn()'
+Functions: latestRun("<workflow>"), model("<model name or definition id>"),
+  behavior("<behavior name or definition id>")
+```
+
+A `now()` call adds that a query cannot read the clock and should compare
+`timestamp(createdAt)` against a `timestamp("...")` literal.
+
+The same step checks both expressions against the type of each field
+(`src/domain/data/query_field_types.ts`), so a comparison across types fails
+the query even where it would evaluate to `false` or sit behind a
+short-circuit:
+
+```
+Error: Invalid query predicate: no such overload: string == int
+```
+
+- The types are declared in a copy of the environment used only to check;
+  evaluation still sees every field as `dyn`.
+- `size` and `version` are numbers on a record, which CEL reads as `double`.
+  Comparing them with an int literal works, also inside a list or map
+  (`2 in [version]`, `{"s": size} == {"s": 100}`); integer arithmetic needs
+  `int(size) % 2 == 0`.
+- cel-js refuses some of those forms between declared types although they
+  evaluate. `checkFieldTypes` looks at the node it refused: where the operand
+  types can be equal, or the node joins two lists or indexes one by a `double`,
+  it gives the node its result type and checks on. A form no record can match,
+  such as `size in [5u]`, stays refused.
+- Comparing any field with `null` passes, and `dyn(name) != 5` opts a
+  comparison out of the check, which the error says. `dyn()` does not help
+  arithmetic or ordering, which fail on the values too.
+- `swamp workflow validate` and `swamp behavior validate` run the same checks on
+  a `data.query()` whose predicate or select is a string literal
+  (`checkDataQueries`), so a stored query that would fail is reported before a
+  run. An argument built at run time is not known then and is not reported.
+- `attributes`, `content` and `garbageCollection` have no fixed type, so a
+  mismatch on them is still found per row, and that row is skipped.
+- An integer division or modulo by a literal zero fails the query, as does a
+  predicate whose type is neither `bool` nor `dyn`. `--select` may have any
+  type.
+
+The list macros `all`, `exists`, `exists_one`, `filter` and `map` bind a name
+that is in scope only inside the macro body, so it is not checked as a field
+there. The macro's receiver and every other identifier in the body are still
+checked, and the bound name used outside its macro is an unknown field. A bound
+name that matches a field shadows that field inside the body, as cel-js
+evaluates it. This lets a predicate search a list stored in a record's
+attributes, such as the components of a CycloneDX SBOM:
+
+```
+swamp data query 'modelName == "golden-gce" &&
+  attributes.components.exists(c, c.name == "openssl")'
+```
+
+`cel.bind(name, init, body)` follows the same rule: `name` is in scope only in
+`body`, and `init` is checked like any other expression, since cel-js evaluates
+it outside the binding. `cel` is accepted only as the receiver of a
+three-argument `cel.bind` whose first argument is a name; any other use of `cel`
+is an unknown field.
+
 ## Catalog
 
 A SQLite metadata catalog, `_catalog.db`, backs query performance. It lives in
@@ -650,6 +752,7 @@ CREATE INDEX idx_namespace               ON catalog(namespace);
 CREATE INDEX idx_catalog_is_latest       ON catalog(namespace, type_normalized, model_id, data_name, is_latest);
 CREATE INDEX idx_catalog_latest_lookup   ON catalog(model_name, data_name, is_latest, namespace);
 CREATE INDEX idx_catalog_step_latest     ON catalog(model_name, is_step_latest);
+CREATE INDEX idx_catalog_model_id         ON catalog(model_id);
 
 CREATE TABLE catalog_renames (
   namespace       TEXT NOT NULL DEFAULT '',
@@ -724,6 +827,64 @@ The catalog fills incrementally:
    filesystem.
 4. **Self-healing**: if `_catalog.db` is deleted or corrupted, the next query
    triggers a backfill.
+5. **Behavior refresh after a lock pull**: when a step's lock pull in serve was
+   scoped to its behavior on a datastore declaring `scopedPullConfined` (see
+   [datastores](datastores.md)) and changed files,
+   `DataQueryService.refreshModels` re-reads only that behavior from disk and
+   `CatalogStore.replaceModelRows` swaps its rows and rename forwards in one
+   transaction, keeping the `populated` flag and the generation, so the next
+   worker query does not wait for a full backfill. A pull that was not confined
+   or did not count its files, a catalog that is not populated (a backfill in
+   flight may have walked the disk before the pull, and only an invalidation's
+   generation bump rejects it), or a refresh that fails invalidates the whole
+   catalog instead. A runtime-data poll that pulled files still invalidates the
+   whole catalog, since its pull reports a count, not the paths it changed;
+   item 6 keeps serve's `data.query` from waiting on the rebuild that follows.
+6. **Stale reads while a rebuild walks**: a caller that passes
+   `allowStaleCatalog` (`EnsurePopulatedOptions.allowStale` for
+   `ensurePopulated`) does not wait for the backfill when the catalog is
+   unpopulated but was populated before. It starts a walk if none is in flight
+   (an overtaken one counts, since it still upserts what it walked) and reads
+   the rows already stored. Serve's `data.query` handler, and the MCP
+   `data_query` tool through it, are the only callers: a pull from another
+   checkout invalidates the catalog, and their reads would otherwise all stall
+   for one full walk. Every other read still waits: token, grant, delegation,
+   integration and worker lookups, so a revocation pulled from another instance
+   is seen before they answer; CEL `data.query` in run expressions; `data
+   search`, whose listing applies no stale-row filter; reports; GC; and every
+   CLI command. "Populated before" is the `populated_once` key in
+   `catalog_meta`, which holds the generation a population completed at; it
+   counts only while it names the current generation. `markPopulated` sets it,
+   and only this store's own invalidations and row clears carry it to the next
+   generation, so an invalidation by another connection in between, or by a
+   binary that predates the key (whose namespace migration knows nothing of it),
+   leaves it behind and reads wait until the next population. `invalidate({
+   rowsMoved: true })` drops it: serve's datastore setup and the CLI's namespace
+   migration call it because the rows then name paths that no longer hold them.
+   A schema rebuild that drops the table clears it too. So a catalog that never
+   held a complete walk, or whose rows moved, is never read stale. After a
+   stale-started walk fails, the next read on any service of the catalog waits
+   for its own walk, so a failure that persists reaches the caller instead of
+   leaving it on old rows. A stale reader sees data another checkout pushed once
+   the walk commits it; serve's own writes are visible at once through
+   write-through. `DataQueryService.stopBackfills()` aborts the walks of every
+   service on the catalog (between model directories on disk, between model
+   types and between the chunk transactions of the commit and the latest-flag
+   pass) and refuses new ones, so a stale read after it starts no walk and a
+   read that waits fails. Serve calls it before it closes the catalog and waits
+   at most 2 s, so one large model still walking cannot take the time of the
+   stages after it, such as the closing v3 replication sync; an aborted walk
+   writes nothing at its next check. A walk a stale reader starts roots its own
+   trace, since the reader replies before it ends. While a rebuild runs, a read
+   answered stale first yields the event loop for at least one turn, and for as
+   long as the last one ran up to 50 ms: the walk is thousands of small file
+   reads, and back-to-back queries would otherwise take the loop between every
+   one of them and stretch a sub-second rebuild past thirty seconds. Reads are
+   not serialized, so a slow one holds no other back, and a read that waits for
+   the walk is never paced.
+   One gap is accepted: when a pull both adds a record's new version and
+   removes its old version's file, a stale read drops the old row as absent
+   and returns no version of that record until the walk commits the new one.
 
 Every backfill path — full, scoped, and the unpopulated latest-marker refresh —
 indexes what `save()` write-through indexes, so a rebuilt catalog matches a live
@@ -756,19 +917,89 @@ marked populated only after the last chunk, so a part-rebuilt catalog still
 reads as unpopulated. Every `DataQueryService` on one catalog and data
 repository shares the backfill in flight, so the queries that find the catalog
 unpopulated walk the disk once between them; a backfill an invalidation
-overtook is not joined, since it cannot mark the catalog populated
-(swamp-club#4767).
+overtook is not joined by a caller that waits, since it cannot mark the catalog
+populated (swamp-club#4767), though a stale reader (item 6) joins it rather
+than starting a second walk. The population a caller waits on is traced:
+`swamp.data.catalog.populate` names its role (`ran`, `joined` or `stale`), and
+its `swamp.data.catalog.backfill` child carries the records walked, rows
+committed, per-phase durations and outcome (`populated`, `overtaken`,
+`aborted` or `failed`).
 Rows the walk finds are added or updated; rows it cannot see are left alone.
 This is critical for `hydrationStrategy: lazy`, where the local cache is
 incomplete on purpose: data lives in the remote datastore and is fetched on
 demand. Under the old destructive replace, a walk gap meant data loss in the
 catalog. Under additive upsert, a walk gap does nothing to the rows it misses.
 
+Rows a pull deleted are the exception. Before it commits, a full backfill
+removes its namespace's published rows that the walk did not produce and whose
+`metadata.yaml` is not on disk (a stat that fails for any reason but NotFound
+keeps the row). It removes such a row only in two cases. The first is a row
+above its name's latest marker, which the walk read, on any cache: the marker
+only moves forward, and delete, rename and GC lower it only after removing the
+versions above. The second is any such row when the local cache is complete
+(`DataQueryService` option `localCacheComplete`). `repo_context` treats a
+custom datastore configured with `hydrationStrategy: lazy` as incomplete,
+unless its sync service is available and has neither `hydrateFile` nor the
+`lazyHydration` capability. Every other datastore counts as complete. Without
+the removal, a peer's catalog kept the deleted versions after a pull. Queries
+returned them as rows with no file, and a data item written again under the
+same model id (a behavior rewriting data `data delete` removed, or a
+re-registered integration) stayed hidden behind the stale highest version
+(swamp-club#5475).
+
+`CatalogStore.removeVanishedRows` re-checks each row inside its write
+transaction. The row must still be published (a deferred write's pending row is
+never removed), must still carry the id selected (so a save that reused the
+version number is kept), and must still have no metadata. It then recomputes
+the touched names' latest flags and leaves the generation, the populated flag
+and rename forwards alone. The full backfill removes in name-aligned slices, as
+it commits. `refreshTypes`, which serve's access and integration pollers use on
+a populated catalog, removes and upserts in one transaction
+(`removeVanishedAndUpsert`). A behavior refresh after a lock pull already
+replaces that behavior's rows (`replaceModelRows`).
+
 The cost is that rows whose files were moved or removed by hand (a behavior
 type moved to another namespace, say) outlive any backfill, and queries return
 them next to the moved data. `swamp doctor datastores` reports them as catalog
 surplus, and `--repair` removes them; that is the supported reindex
 (swamp-club#4502, see the doctor entry in [datastores](datastores.md)).
+
+#### Former namespaces
+
+A backfill, the vanished-row removal, stale-row filtering and doctor all read
+only the repository's own namespace. So when that namespace changes (`namespace
+migrate`, `namespace unset --migrate`, or a pulled `.swamp.yaml` in another
+checkout), nothing they do reaches the rows recorded under the old one. Queries
+returned those rows next to the rebuilt ones (swamp-club#6571).
+
+On format 2 every published row therefore belongs to the repository's own
+namespace or to one that `datastore catalog pull` recorded (the
+`foreign_synced:<namespace>` key in `catalog_meta`). Any other namespace is a
+**former namespace**. `createCatalogStore` enforces this on every open that has
+a datastore resolver, through `CatalogStore.dropFormerNamespaces`:
+
+- Finding former namespaces costs one index seek per namespace, and a catalog
+  without any is not written.
+- The first transaction invalidates the catalog with `rowsMoved` and deletes
+  their rename forwards. Their rows then go in batches of `DROP_BATCH_ROWS`, so
+  other processes never wait long for the write lock. If the command is killed
+  part-way, the next open finishes the job.
+- Only index rows go, never data files. The next read rebuilds the own
+  namespace from disk.
+- The own namespace's pull entry is deleted, so its rows do not pass as pulled
+  ones after a later change.
+- A pending row is kept, since the process writing it may still be running
+  under the old namespace. If that process died, the row stays, and only a
+  query that opens history can return it.
+- A catalog that is read-only, or that another process keeps locked past
+  `BUSY_TIMEOUT_MS`, opens with the rows still there and logs a warning. A later
+  open drops them.
+- A process started before the change, such as a running `serve`, keeps the old
+  namespace and can write its rows back. Each new command drops them again until
+  that process restarts.
+
+A v3 catalog is never touched: it holds other namespaces' rows from the commit
+log, with no pull entry.
 
 ### Rename Forwards
 
@@ -877,6 +1108,12 @@ pending deferred write, is not published, so it is never unreadable.
   on disk is removed. One left with only unpublished versions has its marker set
   to `NO_PROMOTED_VERSION` and reads as absent. A version that became readable
   again before the locks were taken is kept.
+- **Salvage comes first.** With `--salvage`, each version the rollback is about
+  to remove whose `raw` holds bytes (`rawSurvives` on the finding) is copied
+  aside with a manifest and its number held, through the same code as the v2
+  index damage repair (`salvageUnreadableV2Versions`). The versions are taken
+  from the scan under the locks, and a copy that fails leaves the record as it
+  was. Without the flag the preview counts the raws that would go.
 
 ### Remote Datastores (S3)
 
@@ -913,19 +1150,35 @@ the CEL AST and pushes them into SQL WHERE clauses:
 | --------------------------- | ---------------------- | -------------------------------------------------------- |
 | implicit `isLatest == true` | `WHERE is_latest = 1`  | When the predicate doesn't reference `version` or `isLatest` |
 | implicit, with `latestPerStep` | `WHERE is_step_latest = 1` | `findBySpec`/`findByTag` only; no CEL `isLatest` term |
+| implicit, with `specName == "<literal>"` | `SPEC_LATEST_ROWS` (`SPEC_STEP_LATEST_ROWS` with `latestPerStep`) | Spec-latest: a row no newer version of its own spec, nor a newer deletion or rename marker, replaced; replaces the `is_latest` clause when the predicate doesn't reference `version` or `isLatest` |
 | `modelName == "<literal>"`  | `WHERE model_name = ?` | Top-level AND conjuncts only; `behaviorName` pushes down the same way |
 | `model("<literal>")` | `WHERE type_normalized = ? AND model_id = ?` | Top-level AND conjuncts only, with the resolved definition; `behavior("<literal>")` pushes down the same way |
-| `specName == "<literal>"`   | `WHERE spec_name = ?`  | Top-level AND conjuncts only                             |
+| `specName == "<literal>"`   | `WHERE spec_name = ?`  | Top-level AND conjuncts only; written `+spec_name = ?` beside a pushed `model_name`, `model_id` or `model()`, so the planner searches that narrower index instead of the low-cardinality spec index |
 | `modelType == "<literal>"` | `WHERE type_normalized = ?` | Top-level AND conjuncts only; `modelType` is the column value |
 | `modelId == "<literal>"` | `WHERE model_id = ?` | Top-level AND conjuncts only |
 | `lifecycle == "<literal>"` | `WHERE lifecycle = ?` | Top-level AND conjuncts only; catalog pull stores only `active`, `deleted` or `""`, so the column equals the field |
 | `workflowRunId == latestRun("<literal>")` | `WHERE workflow_run_id = ?` | Top-level AND conjuncts only, with the resolved run id; a workflow with no runs matches nothing |
+| `workflowRunId == "<literal>"` | `WHERE workflow_run_id = ?` | Top-level AND conjuncts only, in latest and history mode; the field is read from the column |
+| `jobName == "<literal>"`, `stepName == "<literal>"` | `WHERE job_name = ?`, `WHERE step_name = ?` | Top-level AND conjuncts only, in latest and history mode; each field is read from its column |
+| `name == "<literal>"` | `WHERE data_name = ?` | History mode only (the predicate references `version` or `isLatest`): a latest-only read by name follows rename forwards, so its rows can carry another `data_name` |
+| `version == <int literal>` | `WHERE version = ?` | Top-level AND conjuncts only, safe-range int literals; a double literal stays in CEL |
 | `tags.type == "<literal>"`, `tags["type"]`, `dataType` | `WHERE data_type = ?` | Top-level AND conjuncts only, non-empty literal; every catalog writer stores the `type` tag or `""` in `data_type`, so the column equals the tag |
 
 All other predicates stay CEL-only and run per row on the narrowed set: OR
 expressions, comparisons, tag filters, `attributes` references, and complex
 expressions. Future versions may push down more patterns (tag equality via
 `json_extract`, comparisons on indexed columns).
+
+A data name's versions may carry several specs, and `isLatest` stays the
+name-wide flag, so a spec-latest row of an overwritten spec carries
+`isLatest: false`. Every read that names a spec takes the rule: `data query`,
+`readModelData`/`queryData`, `data.findBySpec`, serve and MCP queries, and the
+CEL `model.<def>.resource|file.<spec>.<name>` map, which the repositories build
+with `findSpecLatestForModelSync` (the name-wide latest from disk, plus each
+older spec's newest version from the catalog, used only while the catalog knows
+the name's latest on disk). Reads by name (`data.latest`, `data get`,
+`data list`) and the `data.latest` spec-name hints stay name-wide. Retention
+still counts versions per name.
 
 SQL pushdown must return a superset of matching rows. CEL can only narrow,
 never widen. If a translation is uncertain, the conjunct stays
@@ -935,17 +1188,21 @@ in CEL.
 
 ```
 1. Parse predicate into AST
-2. Validate field references
+2. Validate field references, then type-check the predicate and select
+   in the query's final environment
 3. Extract SQL pushdown clauses (isLatest, modelName, specName, modelType,
-   modelId and type tag equality, model()); resolve rename forwards for a
-   latest-only `name == "<literal>"`
+   modelId, workflowRunId, jobName, stepName and type tag equality, model(),
+   and in history mode name and version equality); resolve rename forwards
+   for a latest-only `name == "<literal>"`
 4. Detect whether the filter or the select expression references
    `attributes` or `content` (referencesAttributes / referencesContent)
 5. SELECT * from catalog with WHERE pushdown
-   (via paged LIMIT/OFFSET queries using stmt.all(), or keyset pages in
+   (via rowid keyset pages using stmt.all(), or keyset pages in
    the sort's order for a sorted query; content is never a column, so
-   this is metadata only)
-6. For each row:
+   this is metadata only); an async query reads one snapshot of the
+   catalog, see below
+6. For each row (an async query yields the event loop once a time slice
+   has passed, here and between the matches it hydrates):
    a. Project row into query record
    b. If step 4 found a content reference in the filter:
       load content from disk for this row (a non-text row records a
@@ -959,9 +1216,88 @@ in CEL.
 9. Return results
 ```
 
-Iteration uses paged `stmt.all()` with `LIMIT/OFFSET`, so rows arrive in
-bounded batches. Content loads per row only when needed, and the query stops as
-soon as it reaches the limit.
+Iteration reads pages of 1000 rows with `stmt.all()`, each starting after the
+last rowid read (`rowid > ? ORDER BY rowid LIMIT ?`), so rows arrive in bounded
+batches. Content loads per row only when needed, and the query stops as soon as
+it reaches the limit. A page read is one synchronous call the walk cannot yield
+inside, so its cost is what bounds a stall: when SQLite can walk the rows in
+rowid order (a whole-catalog scan, or a filter on an index such as the
+namespace's), keyset pages cost the same wherever they fall, where
+`LIMIT/OFFSET` stepped past every earlier row and made each later page slower.
+On the live connection, a write between pages can no longer make a walk skip a
+row; a row replaced in between (`INSERT OR REPLACE` gives it a new rowid) is
+read again later, which is why the namespace catalog export, applied in order on
+import, keeps the newer copy. No caller writes to the catalog while it iterates;
+one that did would meet its own rewritten rows again.
+
+A query the predicate cannot narrow walks the whole catalog, so the async path
+(`query`, `queryPage`: serve's `data.query`, the CLI and libswamp) does not
+hold the event loop for the walk. It reads every page through a
+`CatalogReadSnapshot`: a read-only connection to the catalog file inside one
+SQLite transaction, so all pages see the catalog as it stood when the query
+began. It yields to the event loop whenever 20 ms of matching has passed, so
+other serve requests run during a broad query; each yield costs a clamped timer
+turn, which is why the slice is not shorter. The snapshot is released when the
+rows are read, before hydration, which reads files only.
+
+A single turn between slices is not enough: the walk then holds about 90% of
+the loop, and with steady traffic beside it the other requests queue, as any
+queue near saturation does (a 1 s tail at about 80 requests a second). So after
+a slice the walk keeps yielding while its turns come back late, which means
+other work ran in them, and takes its next slice once a turn comes back fast or
+once it has yielded for 100 ms in a row. "Fast" is within twice the shortest
+turn the process has measured, never under 6 ms: the shortest turn is the
+platform timer's floor, so a coarse timer reads as idle, and a walk that starts
+under load judges by what earlier quiet moments measured. An idle server pays
+nothing extra. Under sustained load a broad query gets at least about a sixth of
+the loop, so it can take up to about six times longer and holds its snapshot
+that long; two broad walks running together count each other's slices as other
+work, so they share the loop unevenly while their combined throughput is kept.
+
+The snapshot is what makes yielding safe. Reading the live connection between
+yields could see a replaced row twice (`INSERT OR REPLACE` gives it a new
+rowid, so neither offset nor rowid paging is stable) or two latest versions of
+one name (a stale read runs beside a rebuild that commits latest flags chunk by
+chunk). A query therefore only yields on a snapshot. The store keeps at most 8
+snapshot connections open and 2 idle; past the cap, and for an in-memory
+catalog (an ephemeral run catalog has no second connection to its database), a
+query reads the live connection without yielding, as before, and records
+`swamp.data.query.catalog_read: live` on its span. `close()` and `vacuum()`
+close every snapshot first; a query whose snapshot closed under it fails with
+`CatalogSnapshotClosedError`. Only the row walk reads the snapshot: the rename
+forwards, latest runs and model() targets a query resolves first come from the
+live store, read in the same turn the snapshot opens.
+
+A parked snapshot changes what a checkpoint may wait for. `checkpoint()` runs
+`wal_checkpoint(TRUNCATE)` with no busy timeout: TRUNCATE waits for every
+reader to reach the end of the WAL and holds off writers while it waits, and a
+snapshot's reader may be parked in serve's thread, which that wait would block,
+whether the checkpoint runs on another store in serve (data gc, prune) or in
+another process whose wait stalls serve's next write. A checkpoint a reader is
+behind copies back what it can and returns.
+
+Overlapping snapshots keep the WAL from restarting: while some snapshot is
+always open on an older point of it, no checkpoint can restart it, and it grows
+at the write rate for as long as the overlap lasts. The async path therefore
+takes its snapshot with `acquireReadSnapshot()`, which drains: once the WAL file
+has grown `walDrainBytes` (16 MiB by default, four times SQLite's default
+auto-checkpoint) past where the last drain left it while snapshots are open,
+new readers wait for the open snapshots to finish, and the last one out runs
+the checkpoint, which can then truncate the WAL. Growth is measured from the
+last drain rather than from zero because SQLite reuses a restarted WAL file
+without shrinking it. If a reader in another process keeps that checkpoint
+partial, the baseline moves to the size it left, so the store does not drain in
+a loop; it starts at the size of a WAL an earlier run left, and comes down
+whenever a checkpoint outside a drain (gc, prune, retention) truncates the WAL,
+so the bound does not creep up. `close()` and `vacuum()` end a drain too. The
+wait yields, so the event loop stays free; the costs are that a query arriving
+during a drain, a narrow one included, waits for up to the longest open broad
+query, and that the drain's checkpoint copies the WAL back synchronously on the
+turn of the query that releases last. `openReadSnapshot()` is
+the synchronous primitive behind it, for the store and its tests only.
+
+`querySync`, which CEL data functions in expressions use, reads the live
+connection and never yields.
 
 If neither the predicate nor the projection references `attributes` or
 `content`, no content loads at all. Both ASTs are walked for those identifiers
@@ -1201,8 +1537,12 @@ output shape, and yields typed events. On the `--select` path the renderer
 writes scalar projections verbatim, one per line (objects as indented JSON), so
 content such as base64 file data reaches stdout unchanged at any size; map and
 list projections become a markdown table passed through
-`renderMarkdownToTerminal()`. The default path (no `--select`) builds a Cliffy
-`Table` directly.
+`renderMarkdownToTerminal()`, unless a cell is nested or longer than 1 MiB, or
+a map row is not a record: then every row prints as a value, objects as
+indented JSON, since no table holds it. The default path (no `--select`) builds
+a Cliffy `Table` directly. Over `--server` the CLI asks for the reply in parts
+(see `data.query` in parts in [serve](../primitives/serve.md)), so a remote
+result is no more bounded by V8's maximum string length than a local one.
 
 ## Usage
 
@@ -1316,6 +1656,9 @@ workflow run or method run. It uses a parallel in-memory stack:
 - **`CompositeUnifiedDataRepository`**: wraps the filesystem and in-memory
   repos. Writes route by `data.lifetime === "ephemeral"`. Reads check
   ephemeral first, then persistent, so `data.latest()` resolves transparently.
+  Content is read by name and version, and the two stores number versions
+  apart, so `findSpecLatestForModelSync` takes none of the persistent store's
+  versions of a name the ephemeral store holds.
 - **`CompositeDataQueryService`**: merges query results from both catalogs,
   with deduplication.
 

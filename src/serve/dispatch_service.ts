@@ -24,7 +24,6 @@ import {
   runGeneratorWithoutVaultAccess,
   withoutVaultAccess,
 } from "../domain/vaults/run_vault_access.ts";
-import { isAbsolute, join, relative, SEPARATOR } from "@std/path";
 import {
   dispatchTraceCarrier,
   observeExecutionWork,
@@ -45,16 +44,17 @@ import {
 import { markErrorPaths, UserError } from "../domain/errors.ts";
 import {
   ARGUMENTS_VALIDATED_EVENT,
+  type DispatchExtensionBundle,
   type DispatchParams,
   type DispatchResult,
+  isSupportedRemoteProtocolVersion,
   REMOTE_PROTOCOL_VERSION,
   type RpcStreamEvent,
-  shipsReferencesOnly,
-  type WithheldAsset,
 } from "../domain/remote/protocol.ts";
 import { ChannelClosedError, RpcError } from "../domain/remote/rpc_channel.ts";
 import {
   describePlacement,
+  eligibleWorkers,
   hasPlacement,
   laneDispatchVerdict,
   type ScheduleDecision,
@@ -75,7 +75,9 @@ import {
   bagReferenceSet,
   type DispatchRegistry,
 } from "./dispatch_registry.ts";
-import { type BundleRegistry, hashAssetBytes } from "./bundle_registry.ts";
+import { publishBundle, sha256Hex } from "./bundle_publisher.ts";
+import type { BundleRegistry } from "./bundle_registry.ts";
+import { shippableExtensionMembers } from "../domain/extensions/model_kind_adapter.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import type { RemoteLockHolder } from "../domain/datastore/lock_holder_marker.ts";
 import {
@@ -86,6 +88,7 @@ import { SecretRedactor } from "../domain/secrets/secret_redactor.ts";
 import type { WrittenVersion } from "../domain/datastore/datastore_sync_service.ts";
 import { writtenVersionsOf } from "../domain/models/method_execution_service.ts";
 import { TransitionTail } from "./transition_tail.ts";
+import { DispatchNestedRuns } from "./dispatch_nested_runs.ts";
 import {
   LEASE_END_METHODS,
   methodRunnerLeaseStore,
@@ -113,62 +116,19 @@ export const DEFAULT_QUEUE_TIMEOUT_MS = 600 * 1000;
  */
 const WAIT_FOREVER_POLL_CAP_MS = 60 * 1000;
 
-async function sha256Hex(text: string): Promise<string> {
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(text),
-  );
-  return Array.from(
-    new Uint8Array(digest),
-    (b) => b.toString(16).padStart(2, "0"),
-  ).join("");
-}
-
-type AssetRefusal = WithheldAsset["reason"];
-
 /**
- * the containment check runs on real paths, so a declared file reached through
- * a symlinked directory is refused like a symlinked file
+ * a step with no queue timeout and no worker whose state can be recorded fails
+ * after at least this many refusals spanning UNRECORDED_GIVE_UP_MS, rather than
+ * waiting forever; both, so a brief write failure is ridden out
  */
-async function readShippableAsset(
-  filesRoot: string,
-  realRoot: string | undefined,
-  relPath: string,
-): Promise<Uint8Array | AssetRefusal> {
-  const path = join(filesRoot, relPath);
-  let info: Deno.FileInfo;
-  try {
-    info = await Deno.lstat(path);
-  } catch {
-    return "missing";
-  }
-  if (info.isSymlink) return "a symlink";
-  if (!info.isFile) return "not a regular file";
-  let real: string;
-  try {
-    real = await Deno.realPath(path);
-  } catch {
-    return "missing";
-  }
-  if (realRoot === undefined || !isWithin(realRoot, real)) {
-    return "outside the extension directory";
-  }
-  try {
-    return await Deno.readFile(real);
-  } catch {
-    return "missing";
-  }
-}
-
-function isWithin(root: string, path: string): boolean {
-  const rel = relative(root, path);
-  return rel.length > 0 && !isAbsolute(rel) && rel !== ".." &&
-    !rel.startsWith(`..${SEPARATOR}`);
-}
+export const MAX_UNRECORDED_REFUSALS = 5;
+export const UNRECORDED_GIVE_UP_MS = 60 * 1000;
 
 export interface DispatchGateway {
   workers(): WorkerSnapshot[];
   worker(name: string): WorkerSnapshot | null;
+  // absent reads as not pending: an unverified worker's lane fails at once
+  verificationPending?(name: string): boolean;
   dispatch(
     name: string,
     params: DispatchParams,
@@ -189,11 +149,6 @@ interface DispatchFrame {
   protocolVersion: number;
   globalArgs: Record<string, unknown>;
   methodArgs: Record<string, unknown>;
-  secrets: Pick<
-    DispatchParams,
-    "referenceBag" | "secretValues" | "unresolvedMethodArgs" | "secretBag"
-  >;
-  redactorSeeds: string[] | undefined;
 }
 
 function scrubbedOutputEvent(
@@ -213,6 +168,8 @@ export interface DispatchServiceOptions {
   dispatches: DispatchRegistry;
   bundles: BundleRegistry;
   queueTimeoutMs?: number;
+  /** defaults to UNRECORDED_GIVE_UP_MS */
+  unrecordedGiveUpMs?: number;
   runModelMethod?: ModelMethodRunner;
   /** stamped on each lease and queue entry, so another serve's sweep leaves them while this process lives */
   owner?: OrchestratorOwner;
@@ -307,11 +264,11 @@ export class DispatchService {
   }
 
   #buildDispatchRedactor(
-    secretValues: string[] | undefined,
+    seeds: string[] | undefined,
   ): SecretRedactor | undefined {
-    if (!secretValues || secretValues.length === 0) return undefined;
+    if (!seeds || seeds.length === 0) return undefined;
     const redactor = new SecretRedactor();
-    for (const value of secretValues) {
+    for (const value of seeds) {
       redactor.addSecret(value);
     }
     return redactor;
@@ -355,6 +312,10 @@ export class DispatchService {
     this.#wakePoolWaiters();
   }
 
+  notifyWorkerVerifyFailed(_worker: WorkerSnapshot): void {
+    this.#wakePoolWaiters();
+  }
+
   releaseAffinity(key: string): void {
     this.#affinityPins.delete(key);
     this.#affinityInflight.delete(key);
@@ -365,14 +326,16 @@ export class DispatchService {
    * writes while one exists; the converse is safe, only more conservative
    */
   async recordFirstWrite(dispatch: ActiveDispatch): Promise<void> {
-    if (this.#writesByDispatch.has(dispatch.dispatchId)) {
-      return;
-    }
-    this.#writesByDispatch.add(dispatch.dispatchId);
+    await this.#recordWrite(dispatch.dispatchId, dispatch.leaseId);
+  }
+
+  async #recordWrite(dispatchId: string, leaseId: string): Promise<void> {
+    if (this.#writesByDispatch.has(dispatchId)) return;
+    this.#writesByDispatch.add(dispatchId);
     await this.#leaseTransition(
       "mark_writes",
-      dispatch.leaseId,
-      (leases) => leases.markWrites(dispatch.leaseId),
+      leaseId,
+      (leases) => leases.markWrites(leaseId),
     );
   }
 
@@ -478,6 +441,11 @@ export class DispatchService {
     let affinityResolve: ((name: string | undefined) => void) | null = null;
     let affinityReject: ((err: Error) => void) | null = null;
     let attemptWorker: string | undefined;
+    // workers whose state record could not be written for this step
+    const unrecordable = new Set<string>();
+    // refusals since every candidate was left unrecordable, reset by a dispatch
+    // that reached a worker, which recorded it first
+    let unrecorded: { since: number; refusals: number } | undefined;
     let failure: unknown;
     try {
       const affinityKey = request.placement.affinityKey;
@@ -535,8 +503,13 @@ export class DispatchService {
       const assertPlaceable = () => {
         assertPinHeld();
         if (!lane) return;
+        const worker = this.#gateway!.worker(lane.worker);
         const verdict = laneDispatchVerdict(
-          this.#gateway!.worker(lane.worker),
+          worker === null ? null : {
+            ...worker,
+            verificationPending:
+              this.#gateway!.verificationPending?.(lane.worker) ?? false,
+          },
         );
         if (verdict.kind === "ineligible") {
           throw new WorkerIneligibleError(lane.worker, verdict.reason);
@@ -585,6 +558,7 @@ export class DispatchService {
                 deadline,
                 emitQueued,
                 assertPlaceable,
+                unrecordable,
               ),
           )
           : effectivePlacement.target!;
@@ -601,10 +575,7 @@ export class DispatchService {
           }
         };
         try {
-          // built before anything is acquired, so a version 5 load failure
-          // fails the step with only the reservation to unwind, not as a lost
-          // worker
-          const frame = await this.#frameFor(workerName, request);
+          const frame = this.#frameFor(workerName, request);
           const result = await this.#dispatchOnce(
             workerName,
             request,
@@ -642,6 +613,7 @@ export class DispatchService {
                 writtenVersionsOf(error),
               );
             }
+            unrecorded = undefined;
             logger.warn(
               "Worker {worker} lost a no-write dispatch; re-scheduling",
               { worker: workerName },
@@ -681,6 +653,51 @@ export class DispatchService {
                 dispatchId: lastDispatchId ?? "unknown",
               });
               continue;
+            }
+            if (error instanceof RpcError) unrecorded = undefined;
+            if (refusal === "state_unrecorded") {
+              unrecordable.add(workerName);
+              // another worker can take it now; only a sole candidate is waited on
+              if (this.#offersOtherThan(effectivePlacement, unrecordable)) {
+                endQueue({
+                  state: "dispatched",
+                  dispatchId: lastDispatchId ?? "unknown",
+                });
+                continue;
+              }
+              // a busy worker that never refused may still take the step, so the
+              // count runs only while every candidate is unrecordable; the write
+              // error stays the cause, since its text can name serve-local paths
+              if (
+                deadline === null &&
+                !eligibleWorkers(effectivePlacement, this.#poolSnapshot())
+                  .every((w) => unrecordable.has(w.name))
+              ) {
+                unrecorded = undefined;
+              } else if (deadline === null) {
+                const now = Date.now();
+                unrecorded = {
+                  since: unrecorded?.since ?? now,
+                  refusals: (unrecorded?.refusals ?? 0) + 1,
+                };
+                const giveUpMs = this.#options.unrecordedGiveUpMs ??
+                  UNRECORDED_GIVE_UP_MS;
+                if (
+                  unrecorded.refusals >= MAX_UNRECORDED_REFUSALS &&
+                  now - unrecorded.since >= giveUpMs
+                ) {
+                  throw new Error(
+                    `No worker matching ${
+                      describePlacement(effectivePlacement)
+                    } could have its busy state recorded on ` +
+                      `${unrecorded.refusals} dispatches over ` +
+                      `${Math.round((now - unrecorded.since) / 1000)}s ` +
+                      `(last '${workerName}'), and the step has no queue ` +
+                      `timeout to wait out; the serve log has the write error`,
+                    { cause: error },
+                  );
+                }
+              }
             }
             const remaining = deadline !== null
               ? deadline - Date.now()
@@ -772,10 +789,10 @@ export class DispatchService {
     }, () => this.#dispatchObserved(workerName, request, frame, onRegistered));
   }
 
-  async #frameFor(
+  #frameFor(
     workerName: string,
     request: RemoteStepRequest,
-  ): Promise<DispatchFrame> {
+  ): DispatchFrame {
     const worker = this.#gateway!.worker(workerName);
     // a worker that left the pool after being chosen goes back to the
     // scheduler, as the gateway's own refusal would send it
@@ -783,61 +800,16 @@ export class DispatchService {
       throw new WorkerNotDispatchableError(workerName, "not_in_pool");
     }
     const protocolVersion = worker.protocolVersion ?? REMOTE_PROTOCOL_VERSION;
-    // placed for this worker's shell on every attempt, since a re-dispatch can
-    // choose a worker of another platform
-    const place = (args: Pick<DispatchFrame, "globalArgs" | "methodArgs">) =>
-      request.placeArguments(args, worker.platform);
-    if (shipsReferencesOnly(protocolVersion)) {
-      const placed = place(request);
-      return {
-        protocolVersion,
-        globalArgs: placed.globalArgs,
-        methodArgs: placed.methodArgs,
-        secrets: request.referenceBag
-          ? { referenceBag: request.referenceBag }
-          : {},
-        redactorSeeds: request.redactorSeeds,
-      };
-    }
-    // placed once, on the sentinel form, so a refusal comes before the version
-    // 5 frame reads any vault value; the placer cannot place the resolved text
-    const sentinelPlaced = place(request);
-    const legacy = await request.legacyDelivery?.();
-    const placed = legacy
-      ? {
-        globalArgs: withPlacement(
-          legacy.globalArgs,
-          request.globalArgs,
-          sentinelPlaced.globalArgs,
-          legacy.resolveSecrets,
-        ),
-        methodArgs: withPlacement(
-          legacy.methodArgs,
-          request.methodArgs,
-          sentinelPlaced.methodArgs,
-          legacy.resolveSecrets,
-        ),
-      }
-      : sentinelPlaced;
-    // a worker given a secret bag runs these, not methodArgs
-    const unresolvedMethodArgs = legacy?.unresolvedMethodArgs &&
-      withPlacement(
-        legacy.unresolvedMethodArgs,
-        request.methodArgs,
-        sentinelPlaced.methodArgs,
-        (value) => value,
+    if (!isSupportedRemoteProtocolVersion(protocolVersion)) {
+      throw new Error(
+        `Unsupported worker protocol version ${protocolVersion}. Upgrade and restart worker ${workerName}.`,
       );
-    return {
-      protocolVersion,
-      globalArgs: placed.globalArgs,
-      methodArgs: placed.methodArgs,
-      secrets: {
-        ...(legacy?.secretValues ? { secretValues: legacy.secretValues } : {}),
-        ...(unresolvedMethodArgs ? { unresolvedMethodArgs } : {}),
-        ...(legacy?.secretBag ? { secretBag: legacy.secretBag } : {}),
-      },
-      redactorSeeds: legacy?.secretValues ?? request.redactorSeeds,
-    };
+    }
+    const { globalArgs, methodArgs } = request.placeArguments(
+      request,
+      worker.platform,
+    );
+    return { protocolVersion, globalArgs, methodArgs };
   }
 
   async #dispatchObserved(
@@ -924,9 +896,17 @@ export class DispatchService {
     const leaseId = dispatchId;
     let leaseSettled = false;
 
-    const bundleFingerprint = await observeExecutionWork("dispatch.prepare", {
-      "swamp.dispatch.id": dispatchId,
-    }, () => this.#ensureBundle(request.modelDef));
+    const { bundleFingerprint, extensionBundles } = await observeExecutionWork(
+      "dispatch.prepare",
+      { "swamp.dispatch.id": dispatchId },
+      async () => ({
+        bundleFingerprint: await this.#ensureBundle(request.modelDef),
+        extensionBundles: await this.#ensureExtensionBundles(
+          request.modelDef,
+          request.methodName,
+        ),
+      }),
+    );
 
     await this.#leaseTransition("acquire", leaseId, (leases) =>
       leases.acquire({
@@ -952,7 +932,12 @@ export class DispatchService {
       );
     }
 
-    this.#options.dispatches.register({
+    // marked as a write first: a retry after a lost worker would run it twice
+    const nestedRuns = request.runModel && new DispatchNestedRuns(
+      request.runModel,
+      () => this.#recordWrite(dispatchId, leaseId),
+    );
+    const registered: ActiveDispatch = {
       progress: currentRunProgress(),
       workerName,
       dispatchId,
@@ -964,24 +949,30 @@ export class DispatchService {
       definitionName: request.definitionName,
       definitionTags: request.definitionTags,
       runtimeTags: request.runtimeTags,
+      initiatedBy: request.initiatedBy,
       tagOverrides: request.tagOverrides,
       dataOutputOverrides: request.dataOutputOverrides,
       dataRepo: request.dataRepo,
-      // a workflow step's arguments arrive resolved, so its references come
-      // from its secret bag; a direct caller's literal expressions are read
-      // from the arguments
+      // Workflow arguments carry sentinels. Direct dispatches can still carry expressions.
       allowedSecrets: withVaultReferences(
         extractVaultReferences(frame.globalArgs, frame.methodArgs),
         request.secretReferences,
       ),
       bagReferences: bagReferenceSet(request.secretReferences),
-      redactor: this.#buildDispatchRedactor(frame.redactorSeeds),
-      protocolVersion: frame.protocolVersion,
+      markedReferences: request.markedReferences,
+      redactor: this.#buildDispatchRedactor(request.redactorSeeds),
       traceHeaders: request.traceHeaders,
       // the dispatching run's vault scope, so the worker's secret reads and
       // sensitive writes are held to it
       vaultAccess: currentVaultAccess(),
-    });
+      runRedactor: request.runRedactor,
+      ...(nestedRuns
+        ? {
+          runModel: (options, signal) => nestedRuns.start(options, signal),
+        }
+        : {}),
+    };
+    this.#options.dispatches.register(registered);
 
     const params: DispatchParams = {
       dispatchId,
@@ -997,9 +988,13 @@ export class DispatchService {
         resourceSpecs: request.resourceSpecs,
         fileSpecs: request.fileSpecs,
         traceHeaders: request.traceHeaders,
+        ...(request.lifecycleState === undefined
+          ? {}
+          : { lifecycleState: request.lifecycleState }),
       },
       bundleFingerprint,
       reportBundleFingerprints: [],
+      extensionBundles,
       environmentSnapshot: this.#captureEnvironment(),
       step: {
         workflowName: request.workflowName,
@@ -1007,22 +1002,17 @@ export class DispatchService {
         stepName: request.stepName,
       },
       probeMarker: request.probeMarker,
-      ...frame.secrets,
+      ...(request.referenceBag ? { referenceBag: request.referenceBag } : {}),
       // copied only to drop `readonly` for the schema's inferred type
       lockHolder: lockHolder
         ? { ...lockHolder, lockIds: [...lockHolder.lockIds] }
         : undefined,
     };
 
-    // a v6 worker parse event stands for serve parse on v5: calls the hook at
-    // most once, before the result, never forwarded. A failing hook must not
-    // fail a step whose method ran, or a retry reruns it.
+    // A failing hook must not retry a step whose method already ran.
     let validation: Promise<void> | undefined;
     let resultArrived = false;
-    const referencesOnly = shipsReferencesOnly(frame.protocolVersion);
-    // read per line so it holds every value the load route and resolveSecret
-    // served so far; a v6 run's own redactor never sees them, so this is the
-    // scrub after the worker's own
+    // The load route and direct vault reads can extend the redactor between lines.
     const dispatchRedactor = () => {
       const redactor = this.#options.dispatches.forDispatch(
         workerName,
@@ -1032,7 +1022,7 @@ export class DispatchService {
     };
     const onEvent = (event: RpcStreamEvent) => {
       if (event.kind === ARGUMENTS_VALIDATED_EVENT) {
-        if (referencesOnly && !resultArrived && validation === undefined) {
+        if (!resultArrived && validation === undefined) {
           validation = Promise.resolve()
             .then(() => request.onArgumentsValidated?.())
             .catch((error: unknown) => {
@@ -1081,6 +1071,7 @@ export class DispatchService {
       });
       resultArrived = true;
       await validation;
+      await nestedRuns?.end(false);
       // console output travels in the result, not the stream: forward it as
       // output on success or failure, all as stdout since the capture does not
       // record the method. A throwing listener must not fail the dispatch.
@@ -1154,6 +1145,7 @@ export class DispatchService {
     } catch (dispatchError) {
       resultArrived = true;
       await validation;
+      await nestedRuns?.end(true);
       // every way out throws; the versions the dispatch wrote go with the
       // error, read before the finally releases the dispatch
       let failure: unknown;
@@ -1236,14 +1228,18 @@ export class DispatchService {
     deadline: number | null,
     onQueued?: () => void,
     assertPlaceable?: () => void,
+    avoid: ReadonlySet<string> = new Set(),
   ): Promise<string> {
     while (true) {
       signal?.throwIfAborted();
       assertPlaceable?.();
-      const decision: ScheduleDecision = scheduleStep(
-        placement,
-        this.#poolSnapshot(),
-      );
+      const pool = this.#poolSnapshot();
+      const preferred = avoid.size === 0
+        ? undefined
+        : scheduleStep(placement, pool.filter((w) => !avoid.has(w.name)));
+      const decision: ScheduleDecision = preferred?.kind === "dispatch"
+        ? preferred
+        : scheduleStep(placement, pool);
       if (decision.kind === "dispatch") {
         const current = this.#reserved.get(decision.worker.name) ?? 0;
         this.#reserved.set(decision.worker.name, current + 1);
@@ -1264,6 +1260,16 @@ export class DispatchService {
         await this.#waitForPoolChange(WAIT_FOREVER_POLL_CAP_MS, signal);
       }
     }
+  }
+
+  #offersOtherThan(
+    placement: StepPlacement,
+    avoid: ReadonlySet<string>,
+  ): boolean {
+    return scheduleStep(
+      placement,
+      this.#poolSnapshot().filter((w) => !avoid.has(w.name)),
+    ).kind === "dispatch";
   }
 
   /**
@@ -1343,78 +1349,46 @@ export class DispatchService {
     }
   }
 
-  /**
-   * the declared list and assets are read at each dispatch so a change ships
-   * under a new fingerprint; recorded hashes let the data plane refuse bytes
-   * changed since
-   */
   async #ensureBundle(modelDef: ModelDefinition): Promise<string> {
     if (!modelDef.bundleSourceFactory) {
       // built-in model: the worker's own binary carries it; enrollment already
       // guaranteed version lockstep
       return `${BUILTIN_BUNDLE_PREFIX}${modelDef.type.normalized}`;
     }
-    const js = await modelDef.bundleSourceFactory();
-    const filesRoot = modelDef.extensionFilesRoot;
-    const declared = await modelDef.readExtensionDeclaredAssets?.();
-    const additionalFiles = declared?.additionalFiles;
-    const binaries = declared?.binaries;
-    if (
-      !filesRoot || (!additionalFiles?.length && !binaries?.length)
-    ) {
-      const fingerprint = await sha256Hex(js);
-      this.#options.bundles.register(fingerprint, {
-        js,
-        filesRoot,
-        additionalFiles,
-        binaries,
-      });
-      return fingerprint;
-    }
-    const binarySet = new Set(binaries);
-    const realRoot = await Deno.realPath(filesRoot).catch(() => undefined);
-    const assetHashes = new Map<string, string>();
-    const refused: WithheldAsset[] = [];
-    // additionalFiles keep the relPath:hash part so a bundle without binaries
-    // keeps its fingerprint; bin: makes moving a file between fields a new one
-    const parts: string[] = [js];
-    const declaredPaths = new Set([...additionalFiles ?? [], ...binarySet]);
-    for (const relPath of [...declaredPaths].sort()) {
-      const isBinary = binarySet.has(relPath);
-      const part = isBinary ? `bin:${relPath}` : relPath;
-      const asset = await readShippableAsset(filesRoot, realRoot, relPath);
-      if (typeof asset === "string") {
-        parts.push(`${part}:missing`);
-        refused.push({
-          relPath,
-          field: isBinary ? "binaries" : "additionalFiles",
-          reason: asset,
-        });
+    return await publishBundle(this.#options.bundles, {
+      type: modelDef.type.normalized,
+      bundleSource: modelDef.bundleSourceFactory,
+      filesRoot: modelDef.extensionFilesRoot,
+      readDeclaredAssets: modelDef.readExtensionDeclaredAssets,
+    });
+  }
+
+  /**
+   * ships add-ons only for a method one provides, so a type's own method
+   * builds and carries no add-on bundle; resource-spec add-ons ride along
+   * since the method may write any spec of the type
+   */
+  async #ensureExtensionBundles(
+    modelDef: ModelDefinition,
+    methodName: string,
+  ): Promise<DispatchExtensionBundle[]> {
+    const addOns = shippableExtensionMembers(modelDef.type.normalized);
+    if (!addOns.some((addOn) => addOn.methods.includes(methodName))) return [];
+    const bundles: DispatchExtensionBundle[] = [];
+    for (const addOn of addOns) {
+      if (!addOn.methods.includes(methodName) && addOn.resources.length === 0) {
         continue;
       }
-      const hash = await hashAssetBytes(asset);
-      assetHashes.set(relPath, hash);
-      parts.push(`${part}:${hash}`);
+      const js = await addOn.bundleSource();
+      const fingerprint = await sha256Hex(js);
+      this.#options.bundles.register(fingerprint, { js });
+      bundles.push({
+        fingerprint,
+        methods: [...addOn.methods],
+        resources: [...addOn.resources],
+      });
     }
-    const fingerprint = await sha256Hex(parts.join("\0"));
-    if (this.#options.bundles.get(fingerprint) === null) {
-      for (const { relPath, field, reason } of refused) {
-        logger.warn(
-          "Asset {relPath} declared in {field} of {type} is {reason}; " +
-            "it is not shipped to workers",
-          { relPath, field, reason, type: modelDef.type.normalized },
-        );
-      }
-    }
-    this.#options.bundles.register(fingerprint, {
-      js,
-      filesRoot,
-      additionalFiles,
-      binaries,
-      assetHashes,
-      withheld: refused,
-    });
-    return fingerprint;
+    return bundles;
   }
 
   #pendingTransition(
@@ -1566,24 +1540,4 @@ export class WorkerLostError extends Error {
     this.hadWrites = hadWrites;
     this.dispatchId = dispatchId;
   }
-}
-
-/**
- * a copy of `target` with each key the placement changed or added written over
- * it; the target is the legacy delivery, which a re-dispatch to a worker of
- * another platform reuses, so it is never written into
- */
-function withPlacement(
-  target: Record<string, unknown>,
-  before: Record<string, unknown>,
-  placed: Record<string, unknown>,
-  resolve: (value: unknown) => unknown,
-): Record<string, unknown> {
-  if (placed === before) return target;
-  const result = { ...target };
-  for (const [key, value] of Object.entries(placed)) {
-    if (Object.hasOwn(before, key) && before[key] === value) continue;
-    result[key] = resolve(value);
-  }
-  return result;
 }

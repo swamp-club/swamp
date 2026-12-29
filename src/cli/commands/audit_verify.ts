@@ -26,6 +26,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { AuditVerifyResponse } from "../../serve/protocol.ts";
+import { AuditVerifyReplySchema } from "../../serve/reply_schemas.ts";
 import { renderAuditVerify } from "../../presentation/output/audit_verify_output.ts";
 import { UserError } from "../../domain/errors.ts";
 
@@ -76,6 +77,7 @@ export const auditVerifyCommand = withRemoteOptions(
         until: options.until,
       },
     },
+    AuditVerifyReplySchema,
   );
 
   renderAuditVerify(response, ctx.outputMode);

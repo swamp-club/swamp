@@ -935,3 +935,14 @@ Deno.test("ApprovalPendingError: names the gate and keeps the CLI's approve hint
     'Step "gate" in job "main" is still awaiting approval. Run "swamp workflow approve deploy gate" first.',
   );
 });
+
+Deno.test("nextActionForStatus: an interrupted run serve drove is recovered through serve", () => {
+  assertStringIncludes(
+    nextActionForStatus("interrupted", "deploy", "r-1", { serveOwned: true }),
+    "'swamp workflow recover deploy --server <url>'",
+  );
+  assertStringIncludes(
+    nextActionForStatus("interrupted", "deploy", "r-1"),
+    "'swamp workflow recover deploy'",
+  );
+});

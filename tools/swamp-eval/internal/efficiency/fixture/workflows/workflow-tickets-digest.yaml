@@ -1,0 +1,19 @@
+id: 7d4f3a52-1c0e-4b8a-9f61-2a9e5c3b7d10
+name: tickets-digest
+description: Lists the 25 most recently updated open tickets.
+guidance:
+  description: Use when someone wants a quick look at what changed recently in the ticket tracker.
+  body: |
+    Takes no inputs. After the run, read the `list` step's data and report the
+    ticket ids and subjects, newest first.
+jobs:
+  - name: digest
+    steps:
+      - name: list
+        task:
+          type: model_method
+          modelIdOrName: tracker
+          methodName: list
+          inputs:
+            status: open
+            limit: 25

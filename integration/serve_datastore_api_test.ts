@@ -20,6 +20,21 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
+import {
+  checkPrincipalRate,
+  PrincipalRateLimiter,
+} from "../src/serve/rate_limiter.ts";
+import {
+  ABSENT_CHUNK_TTL_MS,
+  commitIngestsForTesting,
+  commitsInFlightForTesting,
+  CONFIRM_BOUND_MS,
+  MAX_COMMITS_IN_FLIGHT,
+  MAX_CONCURRENT_CHUNK_REQUESTS,
+  MAX_QUEUED_COMMIT_INGESTS,
+  setCommitStageBarrierForTesting,
+} from "../src/serve/datastore_api.ts";
+import { CONFIRM_FLOOR_MS } from "../src/infrastructure/datastore_v3/serve_request_deadlines.ts";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { join } from "@std/path";
 import { stringify as stringifyYaml } from "@std/yaml";
@@ -45,6 +60,11 @@ import { ReadModelIncompleteError } from "../src/domain/datastore_v3/read_model.
 import { CommitsCompactedError } from "../src/domain/datastore_v3/commit_store.ts";
 import { createDefinitionId } from "../src/domain/definitions/definition.ts";
 import { swampPath } from "../src/infrastructure/persistence/paths.ts";
+import {
+  CHUNK_BATCH_CONTENT_TYPE,
+  decodeChunkBatch,
+  MAX_BATCH_CHUNK_BYTES,
+} from "../src/infrastructure/datastore_v3/chunk_ingest.ts";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import { grant } from "./serve_request_harness.ts";
 import {
@@ -409,7 +429,7 @@ Deno.test({
               kind: "put",
               intent,
               key: `${base}/raw`,
-              inline: btoa("{}"),
+              inline: btoa(JSON.stringify(grant({ actions: ["read"] }))),
             }],
             chunks: [],
           }),
@@ -2118,8 +2138,8 @@ async function editDefinition(
   fromSeq: number,
   count: number,
   kind: "definition.create" | "definition.edit" = "definition.edit",
+  id: string = crypto.randomUUID(),
 ): Promise<string[]> {
-  const id = crypto.randomUUID();
   const shas: string[] = [];
   for (let i = 0; i < count; i++) {
     const content = new TextEncoder().encode(
@@ -2297,23 +2317,35 @@ Deno.test({
     await withServer(
       bobReads("*"),
       async (server) => {
-        // A control-plane definition bob may not read, then a same-named one
-        // of an ordinary type he may, edited past the budget in front of it.
+        // a control-plane definition bob may not read beside an ordinary one
+        // he may, which is then edited past the budget in front of it
+        const readable = server.modelType.normalized;
+        const id = crypto.randomUUID();
+        await editDefinition(
+          server,
+          "shared",
+          readable,
+          0,
+          1,
+          "definition.create",
+          id,
+        );
         const [hidden] = await editDefinition(
           server,
           "shared",
           "@swamp/grant",
-          0,
+          1,
           1,
           "definition.create",
         );
         await editDefinition(
           server,
           "shared",
-          server.modelType.normalized,
-          1,
+          readable,
+          2,
           4,
-          "definition.create",
+          "definition.edit",
+          id,
         );
         const guessed = await chunkRead(server, hidden);
         const unnamed = await chunkRead(server, "e".repeat(64));
@@ -2323,6 +2355,152 @@ Deno.test({
       },
       new UploadLedger(),
       { vouchLimits: { partitions: 1024, commits: 2 } },
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "datastore API: a commit's confirmation bound starts once it has landed, so a slow upload does not spend it (swamp-club#5089)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    let confirmStarted = 0;
+    let deadline: number | undefined;
+    setCommitStageBarrierForTesting(async (stage) => {
+      // the upload and the stages before the confirmation take their time
+      if (stage === "envelope") {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      if (stage === "confirm_replicated") confirmStarted = Date.now();
+    });
+    try {
+      await withServer(writer(), async (server) => {
+        server.ctx.confirmReplicated = (deadlineAt?: number) => {
+          deadline = deadlineAt;
+          return Promise.resolve();
+        };
+        const content = new TextEncoder().encode("0123456789abcdef");
+        const sha = await sha256Hex(content);
+        const committed = await post(
+          partitionPath(server),
+          "alice-token",
+          commitBody({
+            expectedSeq: 0,
+            txnId: crypto.randomUUID(),
+            ops: await blobSaveOps(server, "vpc", 1, content),
+            chunks: [{ sha256: sha, size: content.length }],
+          }, [content]),
+        );
+        assertEquals(committed.status, 200, JSON.stringify(committed.json));
+      });
+    } finally {
+      setCommitStageBarrierForTesting(undefined);
+    }
+    assert(deadline !== undefined, "the confirmation had no deadline");
+    assert(
+      deadline >= confirmStarted + CONFIRM_BOUND_MS,
+      `the bound started ${
+        confirmStarted + CONFIRM_BOUND_MS - deadline
+      } ms before the confirmation`,
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "datastore API: a commit whose stages before the confirmation ran long is confirmed only until a forwarder's deadline, never below the floor",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    let confirmStarted = 0;
+    let deadline: number | undefined;
+    setCommitStageBarrierForTesting(async (stage) => {
+      // the locked stages are slow: a queue, a catch-up
+      if (stage === "append") {
+        await new Promise((resolve) => setTimeout(resolve, 4_000));
+      }
+      if (stage === "confirm_replicated") confirmStarted = Date.now();
+    });
+    try {
+      await withServer(writer(), async (server) => {
+        server.ctx.confirmReplicated = (deadlineAt?: number) => {
+          deadline = deadlineAt;
+          return Promise.resolve();
+        };
+        const content = new TextEncoder().encode("0123456789abcdef");
+        const sha = await sha256Hex(content);
+        const committed = await post(
+          partitionPath(server),
+          "alice-token",
+          commitBody({
+            expectedSeq: 0,
+            txnId: crypto.randomUUID(),
+            ops: await blobSaveOps(server, "vpc", 1, content),
+            chunks: [{ sha256: sha, size: content.length }],
+          }, [content]),
+        );
+        assertEquals(committed.status, 200, JSON.stringify(committed.json));
+      });
+    } finally {
+      setCommitStageBarrierForTesting(undefined);
+    }
+    assert(deadline !== undefined, "the confirmation had no deadline");
+    // anchored to the arrival, 4 s before the confirmation started
+    assert(
+      deadline <= confirmStarted + CONFIRM_BOUND_MS - 1_500,
+      `the bound ran ${deadline - confirmStarted} ms from the confirmation`,
+    );
+    assert(deadline >= confirmStarted + CONFIRM_FLOOR_MS);
+  },
+});
+
+Deno.test({
+  name:
+    "datastore API: a commit sent without a content length, as a follower forwards one, is allowed its upload from the bytes serve read",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    let confirmStarted = 0;
+    let deadline: number | undefined;
+    setCommitStageBarrierForTesting(async (stage) => {
+      if (stage === "append") {
+        await new Promise((resolve) => setTimeout(resolve, 4_000));
+      }
+      if (stage === "confirm_replicated") confirmStarted = Date.now();
+    });
+    try {
+      await withServer(writer(), async (server) => {
+        server.ctx.confirmReplicated = (deadlineAt?: number) => {
+          deadline = deadlineAt;
+          return Promise.resolve();
+        };
+        // a large body earns an upload allowance past the whole bound
+        const content = new Uint8Array(4 * 1024 * 1024).fill(7);
+        const sha = await sha256Hex(content);
+        const body = commitBody({
+          expectedSeq: 0,
+          txnId: crypto.randomUUID(),
+          ops: await blobSaveOps(server, "vpc", 1, content),
+          chunks: [{ sha256: sha, size: content.length }],
+        }, [content]);
+        const response = await fetch(partitionPath(server), {
+          method: "POST",
+          headers: {
+            authorization: "Bearer alice-token",
+            "content-type": "application/vnd.swamp.commit+v1",
+          },
+          body: ReadableStream.from([body]),
+        });
+        assertEquals(response.status, 200, await response.text());
+      });
+    } finally {
+      setCommitStageBarrierForTesting(undefined);
+    }
+    assert(deadline !== undefined, "the confirmation had no deadline");
+    assert(
+      deadline >= confirmStarted + CONFIRM_BOUND_MS - 200,
+      `the bound ran ${deadline - confirmStarted} ms from the confirmation`,
     );
   },
 });
@@ -2380,5 +2558,491 @@ Deno.test({
       await reset();
       await initializeLogging({});
     }
+  },
+});
+
+Deno.test({
+  name:
+    "datastore API: a 32-step fan-out's 300 requests from one principal, past the general burst, see no 429 (swamp-club#5062)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(member(), async (server) => {
+      const statuses: number[] = [];
+      let next = 0;
+      await Promise.all(
+        Array.from({ length: 32 }, async () => {
+          while (next < 300) {
+            next++;
+            const read = await getJson(
+              `${partitionPath(server)}?after=0`,
+              "alice-token",
+            );
+            statuses.push(read.status);
+          }
+        }),
+      );
+      assertEquals(statuses.length, 300);
+      assertEquals(statuses.filter((s) => s === 429).length, 0);
+      assertEquals(statuses.every((s) => s === 200), true);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "datastore API: a principal flooding past its data-plane burst is refused 429 with a retry hint (swamp-club#5062)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const small = new PrincipalRateLimiter({ burst: 5, perMinute: 60 });
+    await withServer(
+      member(),
+      async (server) => {
+        const replies = [];
+        for (let i = 0; i < 8; i++) {
+          const response = await fetch(`${partitionPath(server)}?after=0`, {
+            headers: { authorization: "Bearer alice-token" },
+          });
+          await response.body?.cancel();
+          replies.push({
+            status: response.status,
+            retryAfter: response.headers.get("retry-after"),
+          });
+        }
+        assertEquals(replies.slice(0, 5).every((r) => r.status === 200), true);
+        assertEquals(replies.slice(5).every((r) => r.status === 429), true);
+        assert(Number(replies[5].retryAfter) >= 1);
+      },
+      undefined,
+      { dataPlaneRate: (id, now) => small.check(id, now) },
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "datastore API: a principal that spent its general bucket still reaches the data plane (swamp-club#5062)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(member(), async (server) => {
+      while (checkPrincipalRate("user:caller").allowed) {
+        // spend the general bucket, as other routes' traffic would
+      }
+      const read = await getJson(
+        `${partitionPath(server)}?after=0`,
+        "alice-token",
+      );
+      assertEquals(read.status, 200);
+    });
+  },
+});
+
+/** each body held one byte short, so its commit waits in or for an ingest slot */
+async function stalledCommits(
+  server: Server,
+  count: number,
+  held: number,
+): Promise<number[]> {
+  const content = new TextEncoder().encode("sixteen bytes!!!");
+  const sha = await sha256Hex(content);
+  const { promise: release, resolve: open } = Promise.withResolvers<void>();
+  // on a refusal they never all get there, and the bodies are released anyway
+  const watcher = waitFor(
+    () => commitIngestsForTesting("user:caller") >= held,
+    `${held} commits holding or queued for an ingest slot`,
+  ).then(() => open(), () => open());
+  const replies = await Promise.all(
+    Array.from({ length: count }, async (_, i) => {
+      const body = commitBody({
+        expectedSeq: 0,
+        txnId: crypto.randomUUID(),
+        ops: await blobSaveOps(server, `n${i}`, 1, content),
+        chunks: [{ sha256: sha, size: content.length }],
+      }, [content]);
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(body.slice(0, -1));
+          await release;
+          controller.enqueue(body.slice(-1));
+          controller.close();
+        },
+      });
+      const response = await fetch(partitionPath(server), {
+        method: "POST",
+        headers: {
+          authorization: "Bearer alice-token",
+          "content-type": "application/vnd.swamp.commit+v1",
+        },
+        body: stream,
+      });
+      await response.body?.cancel();
+      return response.status;
+    }),
+  );
+  await watcher;
+  return replies;
+}
+
+Deno.test({
+  name:
+    "datastore API: 32 commits one principal sends at once, a fan-out's worth, queue for ingest and none is refused 429 (swamp-club#5062)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(writer(), async (server) => {
+      const replies = await stalledCommits(server, 32, 32);
+      assertEquals(replies.filter((s) => s === 429).length, 0, `${replies}`);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "datastore API: commits past a principal's ingest slots and queue are refused 429, so its held bodies stay bounded (swamp-club#5062)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(writer(), async (server) => {
+      const room = MAX_CONCURRENT_CHUNK_REQUESTS + MAX_QUEUED_COMMIT_INGESTS;
+      const replies = await stalledCommits(server, room + 8, room);
+      assertEquals(replies.filter((s) => s === 429).length, 8, `${replies}`);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "datastore API: a queued commit whose client goes away never keeps a slot: the queue drains once the slots free (swamp-club#5062)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(writer(), async (server) => {
+      const content = new TextEncoder().encode("sixteen bytes!!!");
+      const sha = await sha256Hex(content);
+      const { promise: release, resolve: open } = Promise.withResolvers<
+        void
+      >();
+      const send = async (i: number, abort?: AbortSignal) => {
+        const body = commitBody({
+          expectedSeq: 0,
+          txnId: crypto.randomUUID(),
+          ops: await blobSaveOps(server, `n${i}`, 1, content),
+          chunks: [{ sha256: sha, size: content.length }],
+        }, [content]);
+        const stream = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            controller.enqueue(body.slice(0, -1));
+            await release;
+            controller.enqueue(body.slice(-1));
+            controller.close();
+          },
+        });
+        try {
+          const response = await fetch(partitionPath(server), {
+            method: "POST",
+            headers: {
+              authorization: "Bearer alice-token",
+              "content-type": "application/vnd.swamp.commit+v1",
+            },
+            body: stream,
+            signal: abort,
+          });
+          await response.body?.cancel();
+          return response.status;
+        } catch {
+          return 0;
+        }
+      };
+      const held = Array.from(
+        { length: MAX_CONCURRENT_CHUNK_REQUESTS },
+        (_, i) => send(i),
+      );
+      await waitFor(
+        () =>
+          commitIngestsForTesting("user:caller") ===
+            MAX_CONCURRENT_CHUNK_REQUESTS,
+        "every ingest slot held",
+      );
+      const gone = new AbortController();
+      const queued = send(99, gone.signal);
+      await waitFor(
+        () =>
+          commitIngestsForTesting("user:caller") ===
+            MAX_CONCURRENT_CHUNK_REQUESTS + 1,
+        "one commit queued",
+      );
+      // the server may not see the client leave while its body is unread;
+      // the commit then fails on that body once a slot reaches it
+      gone.abort();
+      open();
+      await Promise.all([...held, queued]);
+      await waitFor(
+        () => commitIngestsForTesting("user:caller") === 0,
+        "every slot freed",
+      );
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "datastore API: commit requests one principal opens past its in-flight cap are refused 429 before their envelopes are read (swamp-club#5062)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(writer(), async (server) => {
+      const { promise: release, resolve: open } = Promise.withResolvers<
+        void
+      >();
+      const watcher = waitFor(
+        () => commitsInFlightForTesting("user:caller") >= MAX_COMMITS_IN_FLIGHT,
+        "every in-flight commit admitted",
+      ).then(() => open(), () => open());
+      const replies = await Promise.all(
+        Array.from({ length: MAX_COMMITS_IN_FLIGHT + 8 }, async () => {
+          // half of the envelope's length prefix, then nothing until released
+          const stream = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(new Uint8Array([0, 0]));
+              await release;
+              controller.close();
+            },
+          });
+          const response = await fetch(partitionPath(server), {
+            method: "POST",
+            headers: {
+              authorization: "Bearer alice-token",
+              "content-type": "application/vnd.swamp.commit+v1",
+            },
+            body: stream,
+          });
+          await response.body?.cancel();
+          return response.status;
+        }),
+      );
+      await watcher;
+      assertEquals(replies.filter((s) => s === 429).length, 8, `${replies}`);
+      await waitFor(
+        () => commitsInFlightForTesting("user:caller") === 0,
+        "every commit released",
+      );
+    });
+  },
+});
+
+async function chunkBatch(
+  server: Server,
+  hashes: readonly string[],
+  token = "bob-token",
+) {
+  const response = await fetch(`${server.url}/chunks/batch`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}` },
+    body: JSON.stringify({ hashes }),
+  });
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  return {
+    status: response.status,
+    contentType: response.headers.get("content-type"),
+    features: response.headers.get("x-swamp-datastore-features") ?? "",
+    bytes,
+  };
+}
+
+Deno.test({
+  name:
+    "datastore API: POST chunks/batch returns the chunks the caller may read, and lists one it may not read and one that is absent alike as missing (swamp-club#5103)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const absent = await sha256Hex(new TextEncoder().encode("never stored"));
+    await withServer(bobReads("web"), async (server) => {
+      const bytes = new TextEncoder().encode("alpha");
+      const sha = await sharedChunk(server, 1, bytes);
+      const reply = await chunkBatch(server, [sha, absent]);
+      assertEquals(reply.status, 200);
+      assertEquals(reply.contentType, CHUNK_BATCH_CONTENT_TYPE);
+      assert(reply.features.split(",").includes("chunk-batch"));
+      const batch = await decodeChunkBatch(reply.bytes);
+      assertEquals([...batch.chunks.keys()], [sha]);
+      assertEquals(batch.chunks.get(sha), bytes);
+      assertEquals(batch.missing, [absent]);
+      assertEquals(batch.undecided, []);
+      assertEquals(batch.deferred, []);
+    });
+    await withServer(bobReads("nothing-here"), async (server) => {
+      const sha = await sharedChunk(
+        server,
+        1,
+        new TextEncoder().encode("alpha"),
+      );
+      const batch = await decodeChunkBatch(
+        (await chunkBatch(server, [sha, absent])).bytes,
+      );
+      assertEquals(batch.chunks.size, 0);
+      assertEquals(batch.missing, [sha, absent]);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "datastore API: POST chunks/batch defers the chunks past its byte cap, and refuses more than 256 hashes (swamp-club#5103)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(bobReads("web"), async (server) => {
+      const size = 3 * 1024 * 1024;
+      const all: Uint8Array[] = [];
+      const ops: unknown[] = [];
+      for (let i = 0; i < 4; i++) {
+        const bytes = crypto.getRandomValues(new Uint8Array(size / 64))
+          .slice();
+        const big = new Uint8Array(size);
+        for (let o = 0; o < size; o += bytes.length) big.set(bytes, o);
+        big[0] = i;
+        all.push(big);
+        ops.push(...await blobSaveOps(server, `out-${i}`, 1, big));
+      }
+      const shas = await Promise.all(all.map((bytes) => sha256Hex(bytes)));
+      const landed = await post(
+        partitionPath(server),
+        "alice-token",
+        commitBody({
+          expectedSeq: 0,
+          txnId: crypto.randomUUID(),
+          ops,
+          chunks: shas.map((sha256, i) => ({ sha256, size: all[i].length })),
+        }, all),
+      );
+      assertEquals(landed.status, 200, JSON.stringify(landed.json));
+      const batch = await decodeChunkBatch(
+        (await chunkBatch(server, shas)).bytes,
+      );
+      const returned = [...batch.chunks.values()].reduce(
+        (sum, bytes) => sum + bytes.length,
+        0,
+      );
+      assert(returned >= MAX_BATCH_CHUNK_BYTES, "filled up to the cap");
+      assertEquals(batch.chunks.size + batch.deferred.length, 4);
+      assert(batch.deferred.length > 0, "the rest is deferred");
+      assertEquals(batch.missing, []);
+
+      const tooMany = await chunkBatch(
+        server,
+        Array.from({ length: 257 }, (_, i) => i.toString(16).padStart(64, "0")),
+      );
+      assertEquals(tooMany.status, 400);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "datastore API: a chunk storage lacks is answered missing without another read until its entry expires, and one a commit carries again is read at once (swamp-club#5219)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    let now = 1_000_000;
+    await withServer(
+      bobReads("web"),
+      async (server) => {
+        // random, so a repeat of this test never meets another run's entry
+        const bytes = crypto.getRandomValues(new Uint8Array(64));
+        const sha = await sharedChunk(server, 1, bytes);
+        const storage = server.v3.storage;
+        await storage.delete("_default", sha, AbortSignal.timeout(10_000));
+        let reads = 0;
+        const get = storage.get.bind(storage);
+        storage.get = (namespace, hash, signal) => {
+          if (hash === sha) reads++;
+          return get(namespace, hash, signal);
+        };
+
+        assertEquals((await chunkRead(server, sha)).status, 404);
+        assertEquals(reads, 1);
+        assertEquals((await chunkRead(server, sha)).status, 404);
+        const batch = await decodeChunkBatch(
+          (await chunkBatch(server, [sha])).bytes,
+        );
+        assertEquals(batch.missing, [sha]);
+        assertEquals(reads, 1, "a repeat miss within the TTL reads nothing");
+
+        now += ABSENT_CHUNK_TTL_MS;
+        assertEquals((await chunkRead(server, sha)).status, 404);
+        assertEquals(reads, 2, "past the TTL storage is read again");
+
+        const landed = await post(
+          partitionPath(server),
+          "alice-token",
+          commitBody({
+            expectedSeq: 1,
+            txnId: crypto.randomUUID(),
+            ops: await blobSaveOps(server, "out", 2, bytes),
+            chunks: [{ sha256: sha, size: bytes.length }],
+          }, [bytes]),
+        );
+        assertEquals(landed.status, 200, JSON.stringify(landed.json));
+        assertEquals((await chunkRead(server, sha)).status, 200);
+      },
+      undefined,
+      { now: () => now },
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "datastore API: a forwarded commit may raise a name's high-water mark by a million at most (swamp-club#6029)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(writer(), async (server) => {
+      const content = new TextEncoder().encode("x");
+      const save = async (version: number, expectedSeq: number) =>
+        await post(
+          partitionPath(server),
+          "alice-token",
+          commitBody({
+            expectedSeq,
+            txnId: crypto.randomUUID(),
+            ops: await blobSaveOps(server, "vpc", version, content),
+            chunks: [{ sha256: await sha256Hex(content), size: 1 }],
+          }, [content]),
+        );
+      const refused = await save(1_000_001, 0);
+      assertEquals(refused.status, 403);
+      assertEquals(refused.json.code, "commit_refused");
+      assertEquals(refused.json.reason, "version-out-of-range");
+      assertEquals((await save(1_000_000, 0)).status, 200);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "datastore API: a forwarded put of a version's file far above the mark is refused, though it names no data-version (swamp-club#6029)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(writer(), async (server) => {
+      const content = new TextEncoder().encode("x");
+      const ops = (await blobSaveOps(server, "vpc", 1_000_001, content))
+        .filter((op) => (op as { kind: string }).kind === "put");
+      const refused = await post(
+        partitionPath(server),
+        "alice-token",
+        commitBody({
+          expectedSeq: 0,
+          txnId: crypto.randomUUID(),
+          ops,
+          chunks: [{ sha256: await sha256Hex(content), size: 1 }],
+        }, [content]),
+      );
+      assertEquals(refused.status, 403);
+      assertEquals(refused.json.reason, "version-out-of-range");
+    });
   },
 });

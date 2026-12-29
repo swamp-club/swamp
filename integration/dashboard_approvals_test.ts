@@ -80,7 +80,8 @@ function dashboard() {
       timers.delete(id);
     },
     probe: () => Promise.resolve(200),
-    fetchAuthInfo: () => Promise.resolve({ mode: "token" }),
+    fetchAuthAnswer: () =>
+      Promise.resolve({ kind: "info", info: { mode: "token" } }),
     onOpen: (socket) => {
       owner = createApprovalsRequest(() => socket.request());
       initial = owner.start();

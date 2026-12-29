@@ -573,6 +573,100 @@ Deno.test("executeReports - varySuffix included as tag", async () => {
   assertEquals(saved[1].tags.varySuffix, "dev");
 });
 
+function makeReportContext(
+  scope: "method" | "model",
+  repo: unknown,
+  methodName: string,
+): ReportContext {
+  return {
+    scope,
+    repoDir: "/tmp/test",
+    logger: {
+      debug: () => {},
+      info: () => {},
+      warn: () => {},
+      error: () => {},
+      fatal: () => {},
+    } as unknown as MethodReportContext["logger"],
+    // deno-lint-ignore no-explicit-any
+    dataRepository: repo as any,
+    // deno-lint-ignore no-explicit-any
+    definitionRepository: {} as any,
+    modelType: ModelType.create("test/model"),
+    modelId: "test-id",
+    definition: { id: "test-id", name: "test", version: 1, tags: {} },
+    globalArgs: {},
+    methodArgs: {},
+    methodName,
+    executionStatus: "succeeded",
+    dataHandles: [],
+    extensionFile: () => {
+      throw new Error("extensionFile not stubbed in this test");
+    },
+  };
+}
+
+Deno.test("executeReports: a method-scope report records the method that wrote it", async () => {
+  const registry = new ReportRegistry();
+  registry.register("method-tag", makeReport("method"));
+  const { repo, saved } = createInMemoryDataRepo();
+
+  await executeReports(
+    registry,
+    makeReportContext("method", repo, "fetch_files"),
+    ModelType.create("test/model"),
+    "test-id",
+    { require: ["method-tag"] },
+    {},
+    undefined,
+    "fetch_files",
+  );
+
+  assertEquals(saved.length, 2);
+  assertEquals(saved[0].tags.methodName, "fetch_files");
+  assertEquals(saved[1].tags.methodName, "fetch_files");
+});
+
+Deno.test("executeReports: a model-scope report carries no method tag", async () => {
+  const registry = new ReportRegistry();
+  registry.register("model-tag", makeReport("model"));
+  const { repo, saved } = createInMemoryDataRepo();
+
+  await executeReports(
+    registry,
+    makeReportContext("model", repo, "fetch_files"),
+    ModelType.create("test/model"),
+    "test-id",
+    { require: ["model-tag"] },
+    {},
+    undefined,
+    "fetch_files",
+  );
+
+  assertEquals(saved.length, 2);
+  assertEquals(saved[0].tags.methodName, undefined);
+  assertEquals(saved[1].tags.methodName, undefined);
+});
+
+Deno.test("executeReports: a missing required method report's error artifact records the method", async () => {
+  const registry = new ReportRegistry();
+  const { repo, saved } = createInMemoryDataRepo();
+
+  await executeReports(
+    registry,
+    makeReportContext("method", repo, "fetch_overview"),
+    ModelType.create("test/model"),
+    "test-id",
+    { require: ["absent-report"] },
+    {},
+    undefined,
+    "fetch_overview",
+  );
+
+  assertEquals(saved.length, 2);
+  assertEquals(saved[0].tags.methodName, "fetch_overview");
+});
+
 Deno.test("executeReports - without varySuffix uses base name", async () => {
   const registry = new ReportRegistry();
   registry.register("no-vary", makeReport("method"));

@@ -28,6 +28,8 @@ import {
 } from "./command_syntax.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
+import { orphanedOwnersFinder } from "../../libswamp/models/orphaned_owners.ts";
+import { unreadableDefinitionsLookup } from "../../libswamp/unreadable_definitions.ts";
 import {
   createModelGetDeps,
   modelGet,
@@ -50,6 +52,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { ModelGetResponse } from "../../serve/protocol.ts";
+import { ModelGetReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -81,6 +84,14 @@ export function createModelGetCommand(syntax: CommandSyntax) {
         }>`,
       )
       .option(
+        "--with-lifecycle-graph",
+        "Include the lifecycle's states, transitions, timers and triggers",
+      )
+      .example(
+        "Include the lifecycle graph",
+        `${syntax.invocation} my-server --with-lifecycle-graph --json`,
+      )
+      .option(
         "--repo-dir <dir:string>",
         "Repository directory (env: SWAMP_REPO_DIR)",
       ),
@@ -100,8 +111,14 @@ export function createModelGetCommand(syntax: CommandSyntax) {
           { server, token },
           {
             type: "model.get",
-            payload: { modelIdOrName },
+            payload: {
+              modelIdOrName,
+              ...(options.withLifecycleGraph
+                ? { withLifecycleGraph: true }
+                : {}),
+            },
           },
+          ModelGetReplySchema,
         );
         renderModelGet(
           response.data as unknown as ModelGetData,
@@ -113,13 +130,25 @@ export function createModelGetCommand(syntax: CommandSyntax) {
 
       cliCtx.logger.debug`Getting model: ${modelIdOrName}`;
 
-      const { repoContext } = await requireInitializedRepoReadOnly({
+      const { repoContext, repoDir } = await requireInitializedRepoReadOnly({
         repoDir: resolveRepoDir(options.repoDir),
         outputMode: cliCtx.outputMode,
       });
 
       const ctx = createLibSwampContext({ logger: cliCtx.logger });
-      const deps = await createModelGetDeps(repoContext.definitionRepo);
+      const deps = await createModelGetDeps(repoContext.definitionRepo, {
+        recover: repoContext.recoverAutoDefinition,
+        orphansReconnectable: repoContext.commitLog === undefined,
+        unreadableDefinitions: unreadableDefinitionsLookup(
+          repoContext.definitionRepo,
+          repoDir,
+        ),
+        dataRepo: repoContext.unifiedDataRepo,
+        findOrphanedOwners: orphanedOwnersFinder(
+          repoContext.definitionRepo,
+          repoContext.dataQueryService,
+        ),
+      });
 
       const renderer = createModelGetRenderer(
         cliCtx.outputMode,
@@ -127,7 +156,9 @@ export function createModelGetCommand(syntax: CommandSyntax) {
       );
       const handlers = renderer.handlers();
       await consumeStream(
-        modelGet(ctx, deps, modelIdOrName),
+        modelGet(ctx, deps, modelIdOrName, {
+          withLifecycleGraph: options.withLifecycleGraph === true,
+        }),
         {
           ...handlers,
           // an edit of it now starts from this version.

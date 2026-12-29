@@ -25,6 +25,8 @@ import {
 } from "@std/assert";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import { UserError } from "../../domain/errors.ts";
+import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
+import { withMockedFetch } from "@swamp-club/swamp-testing";
 import {
   OWNER_STOPPED_STEP_ERROR,
   WorkflowRun,
@@ -56,6 +58,7 @@ import {
   ownerHoldsWriterOf,
   resolveLocalCancelTarget,
   RunNotCancelledError,
+  sendServerCancel,
   SERVER_CANCEL_TIMEOUT_MS,
   serverCancelFailure,
   serverCancelRejection,
@@ -222,6 +225,64 @@ Deno.test("buildServerCancelRequest: includes a bearer token and JSON reason", a
   );
   assertEquals(request.headers.get("authorization"), "Bearer token.secret");
   assertEquals(await request.json(), { reason: "deploy window closed" });
+});
+
+Deno.test("buildServerCancelRequest: sends the pass-through headers", () => {
+  const request = buildServerCancelRequest(
+    "http://127.0.0.1:9000/api/v1/cancel/workflow-run/run-1",
+    "token.secret",
+    undefined,
+    { "Tunnel-Token": "abc123", "X-Proxy-Auth": "def456" },
+  );
+  assertEquals(request.headers.get("tunnel-token"), "abc123");
+  assertEquals(request.headers.get("x-proxy-auth"), "def456");
+  assertEquals(request.headers.get("authorization"), "Bearer token.secret");
+});
+
+Deno.test("buildServerCancelRequest: a pass-through content-type of any casing cannot replace or join JSON", () => {
+  const request = buildServerCancelRequest(
+    "http://127.0.0.1:9000/api/v1/cancel/workflow-run/run-1",
+    undefined,
+    undefined,
+    { "content-TYPE": "text/plain" },
+  );
+  assertEquals(request.headers.get("content-type"), "application/json");
+});
+
+Deno.test("buildServerCancelRequest: refuses to follow a redirect", () => {
+  const request = buildServerCancelRequest(
+    "http://127.0.0.1:9000/api/v1/cancel/workflow-run/run-1",
+    "token.secret",
+    undefined,
+    {},
+  );
+  assertEquals(request.redirect, "manual");
+});
+
+Deno.test("buildServerCancelRequest: reads SWAMP_SERVE_EXTRA_HEADERS by default", () => {
+  withMockedEnv(
+    { SWAMP_SERVE_EXTRA_HEADERS: "Tunnel-Token: abc123\nX-Proxy-Auth: def456" },
+    () => {
+      const request = buildServerCancelRequest(
+        "http://127.0.0.1:9000/api/v1/cancel/workflow-run/run-1",
+        undefined,
+        undefined,
+      );
+      assertEquals(request.headers.get("tunnel-token"), "abc123");
+      assertEquals(request.headers.get("x-proxy-auth"), "def456");
+    },
+  );
+});
+
+Deno.test("buildServerCancelRequest: sends no pass-through headers when SWAMP_SERVE_EXTRA_HEADERS is unset", () => {
+  withMockedEnv({ SWAMP_SERVE_EXTRA_HEADERS: undefined }, () => {
+    const request = buildServerCancelRequest(
+      "http://127.0.0.1:9000/api/v1/cancel/workflow-run/run-1",
+      undefined,
+      undefined,
+    );
+    assertEquals([...request.headers.keys()], ["content-type"]);
+  });
 });
 
 Deno.test("buildCancelUrl: drops userinfo, token query and fragment", () => {
@@ -1323,7 +1384,11 @@ Deno.test("serverCancelFailure: a run id cannot steer a certificate failure's di
 
   assertEquals(
     error.message,
-    "TLS certificate rejected: invalid peer certificate: BadSignature",
+    "TLS certificate rejected: invalid peer certificate: BadSignature — " +
+      "the server's certificate names a trusted CA as its issuer, but that " +
+      "CA did not sign it. If you passed --ca-cert or SWAMP_CA_CERT, check " +
+      "that the file holds the CA that signed the server's certificate; " +
+      "otherwise a proxy that intercepts TLS may be re-signing the connection",
   );
 });
 
@@ -1341,6 +1406,35 @@ Deno.test("serverCancelFailure: shows the cause and no credentials from --server
   assertStringIncludes(error.message, "Connection refused");
   assertEquals(error.message.includes("hunter2"), false);
   assertEquals(error.message.includes("s3cret"), false);
+});
+
+Deno.test("sendServerCancel: a redirect answer names the target and the address to pass", async () => {
+  const server = "http://serve.test:9000";
+  const request = buildServerCancelRequest(
+    buildCancelUrl(server, "run-1"),
+    "token.secret",
+    undefined,
+    {},
+  );
+  await withMockedFetch(
+    () =>
+      new Response(null, {
+        status: 307,
+        headers: {
+          location: "https://serve.test:9000/api/v1/cancel/workflow-run/run-1",
+        },
+      }),
+    async () => {
+      const error = await assertRejects(
+        () => sendServerCancel(server, "run-1", request, undefined),
+        UserError,
+      );
+      assertEquals(
+        error.message,
+        "http://serve.test:9000 redirected to https://serve.test:9000/api/v1/cancel/workflow-run/run-1 (HTTP 307); swamp does not follow redirects, so pass --server https://serve.test:9000",
+      );
+    },
+  );
 });
 
 Deno.test("serverCancelRejection: shows the message of a JSON refusal on its own", () => {
@@ -2733,7 +2827,7 @@ Deno.test("openCancelWriter: answers a busy v3 writer with the cancel's own erro
   );
 });
 
-Deno.test("ownerHoldsWriterOf: on v3 the owner holds the writer, bound directly or as a team member's checkout of serve's datastore", () => {
+Deno.test("ownerHoldsWriterOf: on v3 the owner may hold the writer, bound directly or as a team member's checkout of serve's datastore", () => {
   assertEquals(ownerHoldsWriterOf({ engine: "v3" }), true);
   assertEquals(ownerHoldsWriterOf({ engine: "v2" }), false);
 });

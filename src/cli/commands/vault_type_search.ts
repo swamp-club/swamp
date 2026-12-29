@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { VaultTypeSearchReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
@@ -29,7 +30,8 @@ import { createVaultTypeSearchRenderer } from "../../presentation/renderers/vaul
 import {
   createContext,
   type GlobalOptions,
-  interactiveOutputMode,
+  searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import { listVaultTypes } from "../../domain/vaults/vault_types.ts";
 import { vaultTypeRegistry } from "../../domain/vaults/vault_type_registry.ts";
@@ -52,7 +54,7 @@ export async function vaultTypeSearchAction(
     "vault",
     "type-search",
   ]);
-  const effectiveMode = interactiveOutputMode(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
   const libCtx = createLibSwampContext();
   ctx.logger.debug`Searching vault types with query: ${query ?? "(none)"}`;
 
@@ -68,6 +70,7 @@ export async function vaultTypeSearchAction(
         type: "vault.type.search",
         payload: { query },
       },
+      VaultTypeSearchReplySchema,
     );
     // a remote search prints a plain list and never starts the picker
     const renderer = createVaultTypeSearchRenderer(effectiveMode, {
@@ -87,7 +90,9 @@ export async function vaultTypeSearchAction(
     getVaultTypes: () => vaultTypes,
   };
 
-  const renderer = createVaultTypeSearchRenderer(effectiveMode);
+  const renderer = createVaultTypeSearchRenderer(effectiveMode, {
+    interactive: picker,
+  });
   await consumeStream(
     vaultTypeSearch(libCtx, deps, { query }),
     renderer.handlers(),
@@ -113,3 +118,5 @@ export const vaultTypeSearchCommand = withRemoteOptions(
     .example("Search by keyword", "swamp vault type-search aws")
     .arguments("[query:string]"),
 ).action(vaultTypeSearchAction);
+
+withStdinJsonFallback(vaultTypeSearchCommand);

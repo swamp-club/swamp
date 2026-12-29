@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { Definition } from "../../domain/definitions/definition.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { collect } from "../testing.ts";
@@ -282,4 +282,127 @@ Deno.test("dataList: lists the recorded owner's data when its definition is gone
   assertEquals(data.modelId, orphan.modelId);
   assertEquals(data.modelName, "orphan");
   assertEquals(data.total, 2);
+});
+
+const SHARE_TYPE = ModelType.create("test/share");
+const SHARE = Definition.create({
+  id: "00000000-0000-4000-8000-0000000000c2",
+  name: "my-model",
+  version: 1,
+});
+const SHARE_OWNER = {
+  modelType: SHARE_TYPE.normalized,
+  modelId: SHARE.id,
+  modelName: "my-model",
+};
+
+async function lastListEvent(
+  deps: DataListDeps,
+  input: Parameters<typeof dataList>[2],
+): Promise<DataListEvent> {
+  const events = await collect<DataListEvent>(
+    dataList(createLibSwampContext(), deps, input),
+  );
+  return events[events.length - 1];
+}
+
+Deno.test("dataList: a behavior type lists the owner of that type", async () => {
+  const listed: string[] = [];
+  const deps = makeDeps({
+    lookupDefinitionOfType: (type, idOrName) =>
+      Promise.resolve(
+        type.equals(SHARE_TYPE) && idOrName === "my-model"
+          ? { definition: SHARE, type }
+          : null,
+      ),
+    findAllForModel: (type, id) => {
+      listed.push(`${type.normalized}:${id}`);
+      return Promise.resolve([]);
+    },
+    findSameNamedOwners: () => Promise.reject(new Error("never asked")),
+  });
+
+  const last = await lastListEvent(deps, {
+    modelIdOrName: "my-model",
+    modelType: "test.share",
+  });
+
+  assertEquals(last.kind, "completed");
+  assertEquals(listed, [`test/share:${SHARE.id}`]);
+});
+
+Deno.test("dataList: an untyped name shared by a behavior of another type is refused", async () => {
+  const deps = makeDeps({
+    findSameNamedOwners: () => Promise.resolve([SHARE_OWNER]),
+  });
+
+  const refused = await lastListEvent(deps, { modelIdOrName: "my-model" });
+  const unreadable = await lastListEvent(deps, {
+    modelIdOrName: "my-model",
+    canReadOwner: () => Promise.resolve(false),
+  });
+
+  assertEquals(
+    refused.kind === "error" ? refused.error.code : null,
+    "validation_failed",
+  );
+  assertEquals(unreadable.kind, "completed");
+});
+
+Deno.test("dataList: an invalid behavior type, or one with --workflow, is refused", async () => {
+  for (
+    const input of [
+      { modelIdOrName: "my-model", modelType: "//" },
+      { workflowName: "my-workflow", modelType: "test/share" },
+    ]
+  ) {
+    const last = await lastListEvent(makeDeps(), input);
+    assertEquals(
+      last.kind === "error" ? last.error.code : null,
+      "validation_failed",
+    );
+  }
+});
+
+Deno.test("dataList: a run id with a behavior is refused before anything is looked up", async () => {
+  const lookedUp: string[] = [];
+  const deps = makeDeps({
+    lookupDefinition: () => {
+      lookedUp.push("definition");
+      return Promise.resolve(null);
+    },
+    findAllForModel: () => {
+      lookedUp.push("data");
+      return Promise.resolve([]);
+    },
+  });
+  const events = await collect<DataListEvent>(
+    dataList(createLibSwampContext(), deps, {
+      modelIdOrName: "my-model",
+      runId: "run-1",
+    }),
+  );
+  const last = events.at(-1) as Extract<DataListEvent, { kind: "error" }>;
+  assertEquals(last.kind, "error");
+  assertEquals(last.error.code, "validation_failed");
+  assertStringIncludes(last.error.message, 'workflowRunId == "run-1"');
+  assertEquals(lookedUp, []);
+});
+
+Deno.test("dataList: a run id with a workflow lists that run", async () => {
+  const asked: string[] = [];
+  const deps = makeDeps({
+    findWorkflowRun: (_workflowId, runId) => {
+      asked.push(runId);
+      return Promise.resolve({ id: runId, status: "completed" });
+    },
+  });
+  const events = await collect<DataListEvent>(
+    dataList(createLibSwampContext(), deps, {
+      workflowName: "my-workflow",
+      runId: "run-7",
+    }),
+  );
+  assertEquals(events.at(-1)?.kind, "completed");
+  assertEquals(asked, ["run-7"]);
 });

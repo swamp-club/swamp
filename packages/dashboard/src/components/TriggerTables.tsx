@@ -105,6 +105,8 @@ export interface ScheduleRow {
   workflowName: string;
   cron: string;
   description: string | null;
+  /** The zone the expression is read in, when serve reports it. */
+  timezone?: string;
   nextRun: string | null;
   running: boolean;
   /** Scheduled runs in progress, when known; at least 1 while running. */
@@ -161,6 +163,9 @@ export function ScheduleTable(
                   <span className="cron-badge">{row.cron}</span>
                   {row.description && (
                     <span className="trig-cron-desc">{row.description}</span>
+                  )}
+                  {row.timezone && (
+                    <span className="trig-cron-desc">{row.timezone}</span>
                   )}
                 </span>
               </td>

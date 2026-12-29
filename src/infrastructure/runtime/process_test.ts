@@ -21,11 +21,13 @@ import { assertEquals, assertStringIncludes } from "@std/assert";
 import { hostname } from "node:os";
 import {
   checkOpenFileLimit,
+  childExitedWith,
   getOpenFileSoftLimit,
   isProcessGone,
   type Kernel32Liveness,
   processGoneWith,
   processHostIdentity,
+  raiseOpenFileLimitAtStart,
   tryRaiseOpenFileLimit,
   windowsProcessGone,
 } from "./process.ts";
@@ -133,6 +135,31 @@ Deno.test("isProcessGone: false for a live process of another user", () => {
   assertEquals(isProcessGone(1), false);
 });
 
+Deno.test("childExitedWith: a waitid that fails or is missing leaves the answer to the fallback", () => {
+  for (const waitid of [null, () => -1]) {
+    for (const answer of [true, false]) {
+      assertEquals(childExitedWith(10, waitid, () => answer), answer);
+    }
+  }
+});
+
+Deno.test("childExitedWith: a waitid that succeeds is believed, and reports an exit only once it names a signal", () => {
+  const noFallback = () => {
+    throw new Error("the fallback must not be asked");
+  };
+  const waitidReporting = (signal: number) =>
+  (
+    _idType: number,
+    _id: number,
+    info: BufferSource,
+  ) => {
+    (info as Int32Array)[0] = signal;
+    return 0;
+  };
+  assertEquals(childExitedWith(10, waitidReporting(0), noFallback), false);
+  assertEquals(childExitedWith(10, waitidReporting(17), noFallback), true);
+});
+
 Deno.test("processHostIdentity: is the hostname, plus the pid namespace on Linux", () => {
   const identity = processHostIdentity();
   if (Deno.build.os === "linux") {
@@ -186,4 +213,59 @@ Deno.test("tryRaiseOpenFileLimit: returns raised=false on Windows", () => {
     (result as { raised: false; reason: string }).reason,
     "windows",
   );
+});
+
+function limitLogger() {
+  const info: string[] = [];
+  const warn: string[] = [];
+  const text = (first: string | TemplateStringsArray, values: unknown[]) =>
+    typeof first === "string"
+      ? first
+      : first.reduce((out, part, i) =>
+        out + part + (i < values.length ? String(values[i]) : ""), "");
+  const logger = {
+    info: (first: string | TemplateStringsArray, ...values: unknown[]) =>
+      info.push(text(first, values)),
+    warn: (first: string | TemplateStringsArray, ...values: unknown[]) =>
+      warn.push(text(first, values)),
+  } as unknown as Parameters<typeof raiseOpenFileLimitAtStart>[0];
+  return { info, warn, logger };
+}
+
+Deno.test("raiseOpenFileLimitAtStart: a raise logs one info line and no check", () => {
+  const { info, warn, logger } = limitLogger();
+  let checked = 0;
+  raiseOpenFileLimitAtStart(logger, {
+    raise: () => ({ raised: true, from: 1024, to: 8192 }),
+    check: () => {
+      checked++;
+      return null;
+    },
+  });
+  assertEquals(info, ["raised open-file limit from 1024 to 8192"]);
+  assertEquals(warn, []);
+  assertEquals(checked, 0);
+});
+
+Deno.test("raiseOpenFileLimitAtStart: a limit left too low warns with the reason and the advice", () => {
+  const { info, warn, logger } = limitLogger();
+  raiseOpenFileLimitAtStart(logger, {
+    raise: () => ({ raised: false, reason: "hard limit too low" }),
+    check: () => ({ message: "open-file limit is 1024" }),
+  });
+  assertEquals(info, []);
+  assertEquals(warn, [
+    "could not raise open-file limit automatically (hard limit too low)",
+    "open-file limit is 1024",
+  ]);
+});
+
+Deno.test("raiseOpenFileLimitAtStart: a limit already sufficient logs nothing", () => {
+  const { info, warn, logger } = limitLogger();
+  raiseOpenFileLimitAtStart(logger, {
+    raise: () => ({ raised: false, reason: "already sufficient" }),
+    check: () => null,
+  });
+  assertEquals(info, []);
+  assertEquals(warn, []);
 });

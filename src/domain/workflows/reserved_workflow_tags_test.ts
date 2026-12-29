@@ -265,3 +265,38 @@ Deno.test("reservedWorkflowRunTag: refuses a named definition's reserved tag in 
     "from the tags of model definition 'tagged'",
   );
 });
+
+Deno.test("reservedWorkflowRunTag: refuses a content reference tag in the workflow's tags, a step override, a definition and --tag", async () => {
+  const ref = { "_swamp.contentRef": "forged" };
+  const plain = workflowOf("wf", [{ name: "one", task: model("plain") }]);
+  const cases: Array<[string, Workflow, Record<string, string> | undefined]> = [
+    [
+      "the workflow's tags",
+      workflowOf("wf", [{ name: "one", task: model("plain") }], ref),
+      undefined,
+    ],
+    [
+      "a step override",
+      workflowOf("wf", [{
+        name: "one",
+        task: model("plain"),
+        overrideTags: ref,
+      }]),
+      undefined,
+    ],
+    [
+      "a definition",
+      workflowOf("wf", [{ name: "one", task: model("tagged") }]),
+      undefined,
+    ],
+    ["--tag", plain, ref],
+  ];
+  for (const [label, workflow, runtime] of cases) {
+    const refusal = await reservedWorkflowRunTag(
+      workflow,
+      runtime,
+      lookupsOf({ plain: {}, tagged: ref }),
+    );
+    assertStringIncludes(refusal?.text ?? "", "Tag '_swamp.contentRef'", label);
+  }
+});

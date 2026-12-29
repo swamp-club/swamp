@@ -97,8 +97,9 @@ Deno.test("register: refuses a ceiling naming write, tag, admin or another kind"
       { actions: ["write"], resource: "workflow:*" },
       { actions: ["tag"], resource: "workflow:*" },
       { actions: ["admin"], resource: "workflow:*" },
-      { actions: ["run"], resource: "model:*" },
-      { actions: ["run"], resource: "behavior:*" },
+      { actions: ["approve"], resource: "behavior:*" },
+      { actions: ["run"], resource: "data:*" },
+      { actions: ["read"], resource: "vault:*" },
     ]
   ) {
     const { call, writes } = harness();

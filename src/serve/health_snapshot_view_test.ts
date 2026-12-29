@@ -60,6 +60,7 @@ function snapshot(): HealthSnapshot {
         runId: "r3",
         kind: "method-run",
         resourceName: "echo-model",
+        methodName: "echo",
         durationMs: 5,
         principalId: "user:carol",
       },
@@ -83,6 +84,7 @@ function snapshot(): HealthSnapshot {
           workflowId: "1",
           workflowName: "nightly",
           cronExpression: "0 3 * * *",
+          timezone: "Europe/London",
           nextRun: null,
           running: false,
           queued: 0,
@@ -95,6 +97,7 @@ function snapshot(): HealthSnapshot {
           workflowId: "2",
           workflowName: "secret-flow",
           cronExpression: "0 4 * * *",
+          timezone: "Europe/London",
           nextRun: null,
           running: false,
           queued: 0,
@@ -174,9 +177,17 @@ const RESOLVER: HealthResourceResolver = {
 Deno.test("healthSnapshotFor: an admin gets the snapshot unchanged", async () => {
   const original = snapshot();
   assertStrictEquals(
-    await healthSnapshotFor(original, reader(true), RESOLVER),
+    await healthSnapshotFor(original, reader(true, () => true), RESOLVER),
     original,
   );
+});
+
+Deno.test("healthSnapshotFor: an admin denied read on access:worker sees everything but workers", async () => {
+  const original = snapshot();
+  const view = await healthSnapshotFor(original, reader(true), RESOLVER);
+  assertEquals(view.workers, []);
+  assertEquals(view.components, original.components);
+  assertEquals(view.activeRuns, original.activeRuns);
 });
 
 Deno.test("healthSnapshotFor: a reader with no grants sees no names, routes, principals or deployment detail", async () => {
@@ -192,6 +203,22 @@ Deno.test("healthSnapshotFor: a reader with no grants sees no names, routes, pri
   assertEquals(view.metrics.completions, 4);
 });
 
+Deno.test("healthSnapshotFor: read on access:worker shows workers, and nothing else deployment-wide", async () => {
+  const original = snapshot();
+  const view = await healthSnapshotFor(
+    original,
+    reader(
+      false,
+      (resource) => resource.kind === "access" && resource.name === "worker",
+    ),
+    RESOLVER,
+  );
+  assertEquals(view.workers, original.workers);
+  assertEquals(view.components, []);
+  assertEquals(view.activeRuns, []);
+  assertEquals("retention" in view, false);
+});
+
 Deno.test("healthSnapshotFor: keeps what the reader may read, without run principals", async () => {
   const r = reader(
     false,
@@ -205,6 +232,7 @@ Deno.test("healthSnapshotFor: keeps what the reader may read, without run princi
     view.activeRuns.map((run) => [run.runId, run.principalId]),
     [["r1", null], ["r3", null]],
   );
+  assertEquals(view.activeRuns[1].methodName, "echo");
   assertEquals(
     view.scheduling.schedules.map((s) => s.workflowName),
     ["nightly"],
@@ -527,4 +555,64 @@ Deno.test("healthSnapshotFor: route file status is deployment detail only an adm
   );
   const view = await healthSnapshotFor(full, reader(false), RESOLVER);
   assertEquals("webhookRouteFiles" in view, false);
+});
+
+Deno.test("healthSnapshotFor: skipped optional webhook routes are deployment detail only an admin sees", async () => {
+  const webhookSkippedRoutes = [{
+    route: "/hooks/new",
+    workflow: "deploy",
+    message: "Skipped optional webhook route /hooks/new (workflow deploy): " +
+      "vault 'ops' key 'gh' does not exist",
+  }];
+  const full = { ...snapshot(), webhookSkippedRoutes };
+  assertEquals(
+    (await healthSnapshotFor(full, reader(true), RESOLVER))
+      .webhookSkippedRoutes,
+    webhookSkippedRoutes,
+  );
+  const view = await healthSnapshotFor(full, reader(false), RESOLVER);
+  assertEquals("webhookSkippedRoutes" in view, false);
+});
+
+Deno.test("healthSnapshotFor: event sources are deployment detail only an admin sees", async () => {
+  const eventSources = [{
+    name: "orders",
+    type: "@acme/kafka",
+    workflow: "deploy",
+    state: "stopped",
+    worker: "plant-7",
+    waitingFor: null,
+    lastEventAt: null,
+    restarts: 0,
+    waiting: null,
+    lastError: 'event "e-1": refused',
+  }];
+  const full = { ...snapshot(), eventSources };
+  assertEquals(
+    (await healthSnapshotFor(full, reader(true), RESOLVER)).eventSources,
+    eventSources,
+  );
+  const view = await healthSnapshotFor(full, reader(false), RESOLVER);
+  assertEquals(JSON.stringify(view).includes("@acme/kafka"), false);
+  assertEquals(JSON.stringify(view).includes("plant-7"), false);
+});
+
+Deno.test("healthSnapshotFor: memory is deployment detail only an admin sees", async () => {
+  const memory = {
+    pressure: "warning" as const,
+    liveHeapBytes: 760,
+    liveHeapReadAt: "2026-01-01T00:00:00.000Z",
+    heapUsedBytes: 800,
+    heapLimitBytes: 1000,
+    rssBytes: 1200,
+    loadedBundleVersions: 5,
+    replacedBundleVersions: 4,
+  };
+  const full = { ...snapshot(), memory };
+  assertEquals(
+    (await healthSnapshotFor(full, reader(true), RESOLVER)).memory,
+    memory,
+  );
+  const view = await healthSnapshotFor(full, reader(false), RESOLVER);
+  assertEquals("memory" in view, false);
 });

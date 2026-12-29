@@ -52,7 +52,9 @@ export type ExtensionContentKind =
   | "vault"
   | "datastore"
   | "report"
-  | "webhook";
+  | "webhook"
+  | "auditSink"
+  | "eventSource";
 
 export interface ReviewSource {
   path: string;
@@ -79,6 +81,8 @@ export interface ReviewFinding {
    * entry points without a sibling test so each can be accepted on its own
    */
   files?: string[];
+  /** set only on a stale-acceptance finding: the rule its directive named */
+  acceptedRuleId?: string;
   /**
    * set only on the missing-report finding so JSON consumers get it as an
    * object instead of parsing message
@@ -289,7 +293,15 @@ export const DEFAULT_REVIEW_RULES: ReviewRule[] = [
     id: "testing-completeness",
     dimension: "Testing Completeness",
     severity: "medium",
-    appliesTo: ["model", "vault", "datastore", "report", "webhook"],
+    appliesTo: [
+      "model",
+      "vault",
+      "datastore",
+      "report",
+      "webhook",
+      "auditSink",
+      "eventSource",
+    ],
     detect: (source) => {
       if (!source.isEntryPoint) return [];
       if (source.path.endsWith("_test.ts")) return [];

@@ -198,3 +198,19 @@ Deno.test({
     });
   },
 });
+
+Deno.test({
+  name:
+    "closeV3Datastores: skipCompaction leaves a published log exactly as written, folding nothing (swamp-club#5507)",
+  ignore,
+  async fn() {
+    await withReplicationEnv(async (env) => {
+      await holdV3Writer(env.config, env.repoDir, { retakeLost: true });
+      await commitIn(env, 1);
+      await confirmV3Replicated(env.datastorePath);
+      const compactions = countCompactions(env);
+      await closeV3Datastores({ skipCompaction: true });
+      assertEquals(compactions.calls, 0);
+    });
+  },
+});

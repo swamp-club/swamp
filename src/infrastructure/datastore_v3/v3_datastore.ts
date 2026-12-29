@@ -17,23 +17,43 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { withSpan } from "../tracing/tracer.ts";
+import {
+  type FinishedName,
+  finishedNameChanges,
+  finishedNames,
+} from "./finished_write_recovery.ts";
+import { isUuid } from "../../domain/models/uuid.ts";
+import {
+  ensureV3BaseFilesOwnerIndex,
+  ensureV3BaseFilesRemovedIndex,
+} from "./base_files_owner_index.ts";
+import type { PendingWrites } from "../../domain/datastore_v3/pending_writes.ts";
+import { withSpan, withSyncSpan } from "../tracing/tracer.ts";
 import {
   type FollowCompactionReport,
   ServeCompactionFollower,
 } from "./serve_compaction_follow.ts";
 import { processRuntimeSlot } from "../runtime/process_runtime.ts";
 import { DatabaseSync } from "node:sqlite";
+import {
+  commitsDbGatePath,
+  openGatedDatabase,
+  withGatedDatabase,
+} from "./commits_db_gate.ts";
 import { ensureDirSync } from "@std/fs";
 import { createHash } from "node:crypto";
 import { basename, dirname, join, resolve } from "@std/path";
+import { dirname as posixDirname } from "@std/path/posix";
 import {
   CheckoutCopyAtRiskError,
   ReadModelApplyError,
   ReadModelApplyRefusedError,
   ReadModelCatchUpUnreachableError,
 } from "../../domain/datastore_v3/read_model.ts";
-import { isNetworkFailure } from "./network_failure.ts";
+import {
+  isNetworkFailure,
+  isTransientStorageFailure,
+} from "./network_failure.ts";
 import { CommitRejectedError } from "../../domain/datastore_v3/partition.ts";
 import {
   V3_SERVE_UNREACHABLE_CODE,
@@ -64,26 +84,36 @@ import {
 import {
   type ChunkCollectionReport,
   ChunkCollector,
+  type SweepBatchStats,
 } from "../../domain/datastore_v3/chunk_collector.ts";
-import { ChunkStore } from "../../domain/datastore_v3/chunk_store.ts";
+import {
+  type ChunkReadRetryPolicy,
+  ChunkStore,
+} from "../../domain/datastore_v3/chunk_store.ts";
 import type { ConfigEditBases } from "../../domain/datastore_v3/config_edit_bases.ts";
 import { PartitionKey } from "../../domain/datastore_v3/partition_key.ts";
 import { RecordKey } from "../../domain/datastore_v3/record_key.ts";
 import {
   type CommitOutbox,
   COMPACTED_TXN_RETENTION_MS,
+  OUTBOX_RETRY_BOUND_MS,
+  type OutboxEntry,
 } from "../../domain/datastore_v3/commit_outbox.ts";
 import type {
   CommitStore,
+  CompactionProgress,
   CompactionReport,
 } from "../../domain/datastore_v3/commit_store.ts";
+import type { CommitLogHistory } from "../../domain/datastore_v3/commit_log_entry.ts";
 import {
   compactionBound,
   compactionTarget,
   DEFAULT_COMPACTION_POLICY,
+  type HistoryCompactionRun,
+  notDueRun,
   retentionOf,
+  withheldDue,
 } from "../../domain/datastore_v3/compaction_policy.ts";
-import type { CommitWriter } from "../../domain/datastore_v3/commit.ts";
 import type { WorkflowRunRepository } from "../../domain/workflows/repositories.ts";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import { V3CopySetupRacedError } from "../../domain/datastore_v3/copy_setup_raced_error.ts";
@@ -96,7 +126,7 @@ import {
   ServeCatchUp,
   serveLogCheck,
 } from "./serve_catch_up.ts";
-import { v3WriterFence } from "./v3_writer_lock.ts";
+import { COMMIT_SECTION_LEASE_POLL, v3WriterFence } from "./v3_writer_lock.ts";
 import {
   createServeCommitSink,
   type ServeUpstreamCommitStore,
@@ -110,8 +140,11 @@ import {
   ServeChunkStorage,
 } from "./serve_datastore_storage.ts";
 import {
+  ServeCommitMayLandError,
   ServeCommitRefusedError,
+  ServeCommitsCompactedError,
   ServeNeverReadError,
+  ServePartitionUnreadableError,
   ServeUnreachableError,
 } from "./serve_upstream_errors.ts";
 import {
@@ -127,9 +160,12 @@ import type { OfflineFlushPort } from "./offline_flush.ts";
 import { createQuarantineDeposit } from "./quarantine_deposit.ts";
 import { ModelChanges } from "../../domain/datastore_v3/repository_changes.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
-import { DataMetadataSchema } from "../../domain/data/data_metadata.ts";
+import {
+  type DataMetadata,
+  DataMetadataSchema,
+} from "../../domain/data/data_metadata.ts";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
-import type { Commit } from "../../domain/datastore_v3/commit.ts";
+import { Commit, type CommitWriter } from "../../domain/datastore_v3/commit.ts";
 import { CommitsCompactedError } from "../../domain/datastore_v3/commit_store.ts";
 import {
   emitServeOfflineNotice,
@@ -149,6 +185,7 @@ import {
   dropUnconfirmedServeLease,
   heldServeLeaseOf,
   raiseServeLeaseFloor,
+  shortestServeLeaseLeftMs,
 } from "./serve_lease_registry.ts";
 import { raiseExplicitLeaseFloor } from "./explicit_model_leases.ts";
 import { syncDirectory } from "../persistence/sync_directory.ts";
@@ -170,17 +207,26 @@ import {
   createCommitLogUnitOfWork,
   type DataNameOfKey,
   type ForwardedCommit,
+  type LostWrites,
   type UnitTracker,
 } from "./commit_log_unit_of_work.ts";
 import {
   AppendUnrecordedError,
   type CommitLogUnitOfWork,
+  leaseLostRefusalOf,
   MayLandLaterError,
   PartitionsRefusedError,
   type TypedChange,
 } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
+import { isNameRefusal } from "../../domain/definitions/definition_name_taken.ts";
+import { readPriorFile } from "../persistence/config_staging.ts";
 import { recoverySince } from "./interrupted_writer_recovery.ts";
-import { runInCommitLogRoot, wasThrownAfterCommit } from "./commit_log_root.ts";
+import { intentKindsOfOps } from "./command_landed.ts";
+import {
+  type CommitLogRoot,
+  runInCommitLogRoot,
+  wasThrownAfterCommit,
+} from "./commit_log_root.ts";
 import {
   createOutboxCommitSink,
   type OutboxCommitSink,
@@ -190,18 +236,35 @@ import {
   recoverCommitOutbox,
   registerOwnCommitWriter,
 } from "./commit_outbox_recovery.ts";
+import {
+  type DefinitionNames,
+  definitionNamesOf,
+  namesInChanges,
+} from "./definition_name_claim.ts";
 import { localProcess } from "./process_identity.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import {
   DEEP_SCOPE_SUFFIX,
+  type DroppedWrites,
   scopeCovers,
+  scopeKey,
   TouchedScopeJournal,
   touchedScopeOf,
   WHOLE_CHECKOUT_SCOPE,
 } from "./touched_scope_journal.ts";
+import { writerInstance } from "./writer_instance.ts";
 import { dataNameOfKey } from "../../domain/datastore_v3/recovery_scope.ts";
 import { commandStopSignal } from "../process/shutdown_handlers.ts";
-import { recordLastChange } from "./record_last_change.ts";
+import {
+  recordLastChange,
+  removedUnrecordedSince,
+  tombstonedSince,
+} from "./record_last_change.ts";
+import {
+  type HeldPartitionLocks,
+  partitionLockKey,
+  partitionLocksOf,
+} from "./partition_locks.ts";
 import { readModelStateDir, v3CatalogPath } from "./record_path_guard.ts";
 import { reconcileRefusedRuns } from "./refused_run_records.ts";
 import {
@@ -209,7 +272,9 @@ import {
   SqliteCommitStore,
 } from "./sqlite_commit_store.ts";
 import {
+  type DroppedCommitsRepair,
   NOT_RELEASED,
+  type QueuedOverlay,
   READ_MODEL_STATE_FILE,
   type RecoveryEntry,
   SqliteReadModel,
@@ -278,6 +343,26 @@ export function v3OutboxPath(commitsDbPath: string): string {
 }
 
 const logger = getSwampLogger(["datastore", "v3"]);
+
+/**
+ * under 24 s of backoff in all: a catch-up holds the read model while it waits,
+ * and an outage outlasting this still fails the read
+ */
+export function chunkReadRetryPolicy(
+  overrides: Partial<ChunkReadRetryPolicy> = {},
+): ChunkReadRetryPolicy {
+  return {
+    attempts: 8,
+    baseDelayMs: 250,
+    maxDelayMs: 8_000,
+    isTransient: isTransientStorageFailure,
+    onRetry: ({ namespace, sha256, attempt, attempts, delayMs, error }) => {
+      logger
+        .warn`Reading chunk ${sha256} of storage namespace ${namespace} failed (attempt ${attempt} of ${attempts}); retrying in ${delayMs} ms: ${error}`;
+    },
+    ...overrides,
+  };
+}
 
 /**
  * a compacted version's file larger than this is not restated for an offline
@@ -352,6 +437,79 @@ export function v3CacheRoot(repoDir: string, namespace: string): string {
   return namespace === "" ? swampPath(repoDir) : swampPath(repoDir, namespace);
 }
 
+/**
+ * another checkout's or a rollback's removal of the same number leaves this
+ * checkout's files in place, so a version whose raw is still here was not removed
+ */
+export async function versionsGoneFromCheckout(
+  cacheRoot: string,
+  versionDirs: Iterable<string>,
+): Promise<ReadonlySet<string>> {
+  const gone = new Set<string>();
+  for (const dir of versionDirs) {
+    try {
+      await Deno.lstat(join(cacheRoot, dir, "raw"));
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+      gone.add(dir);
+    }
+  }
+  return gone;
+}
+
+/** a raw file a lazy checkout owes is hydrated first; one that cannot be is left unread */
+export async function compactedVersionInCheckout(
+  readModel: Pick<SqliteReadModel, "recordBytes" | "hydrateOwedPath">,
+  cacheRoot: string,
+  at: {
+    readonly namespace: string;
+    readonly partition: PartitionKey;
+    readonly name: string;
+    readonly version: number;
+  },
+  signal: AbortSignal,
+): Promise<
+  { readonly metadata: DataMetadata; readonly raw?: Uint8Array } | undefined
+> {
+  const identity = at.partition.identity;
+  if (identity.kind !== "model") return undefined;
+  const model = new ModelChanges(ModelType.create(identity.type), identity.id);
+  const keyOf = (file: "metadata.yaml" | "raw") =>
+    model.dataKey(at.name, at.version, file).toString();
+  const read = (file: "metadata.yaml" | "raw") =>
+    readModel.recordBytes(
+      at.namespace,
+      at.partition,
+      keyOf(file),
+      COMPACTED_VERSION_MAX_BYTES,
+    );
+  const metadataFile = await read("metadata.yaml");
+  if (metadataFile === undefined) return undefined;
+  let parsed;
+  try {
+    parsed = DataMetadataSchema.safeParse(
+      parseYaml(new TextDecoder().decode(metadataFile.bytes)),
+    );
+  } catch {
+    return undefined;
+  }
+  if (!parsed.success) return undefined;
+  try {
+    await readModel.hydrateOwedPath(
+      join(cacheRoot, ...keyOf("raw").split("/")),
+      signal,
+    );
+  } catch (error) {
+    logger
+      .debug`Could not hydrate ${at.name}@${at.version} to restate it: ${error}`;
+  }
+  const raw = await read("raw");
+  return {
+    metadata: parsed.data,
+    ...(raw !== undefined ? { raw: raw.bytes } : {}),
+  };
+}
+
 export interface OpenV3DatastoreOptions {
   readonly repoDir: string;
   readonly datastorePath: string;
@@ -368,6 +526,24 @@ export interface OpenV3DatastoreOptions {
    * opened
    */
   readonly writerFence?: () => number | undefined;
+  /**
+   * defined while this process writes a filesystem datastore locally: the lease
+   * is taken only around each commit, so a unit opened then lands inside the
+   * returned section and reads its fence there
+   */
+  readonly commitSection?: () =>
+    | (<T>(land: () => Promise<T>) => Promise<T>)
+    | undefined;
+  /**
+   * the other processes writing this checkout: each token with the writer
+   * instance its commits carry
+   */
+  readonly liveWriters?: () => Promise<ReadonlyMap<string, string>>;
+  /** the journal tokens of the checkout's writers, as their markers judge them */
+  readonly peers?: () => Promise<{
+    readonly live: readonly string[];
+    readonly dead: readonly string[];
+  }>;
   /**
    * throws when the writer lease was taken over or released; checked before
    * each commit is appended
@@ -390,11 +566,30 @@ export interface OpenV3DatastoreOptions {
    */
   readonly replicatedMark?: () => number | undefined;
   /**
+   * syncs the replica and publishes what it confirmed; a compaction the
+   * replicated cursor holds back from a due run asks once before it waits
+   */
+  readonly confirmReplicated?: (signal: AbortSignal) => Promise<boolean>;
+  /**
    * a serve follower's copy: another node's sidecar replicates the lineage, so
    * the copy keeps SQLite's auto-checkpoint until this node starts one
    */
   readonly serveFollower?: boolean;
+  /**
+   * told of each append that failed and each read-model catch-up that failed
+   * or applied a commit; never told of a catch-up that had nothing to apply
+   */
+  readonly onCommitOutcome?: (outcome: V3CommitOutcome) => void;
+  /**
+   * a catch-up leaves data content files owed, written when hydrated; off by
+   * default
+   */
+  readonly lazyModelFiles?: boolean;
 }
+
+export type V3CommitOutcome =
+  | { readonly kind: "applied" }
+  | { readonly kind: "failed"; readonly error: unknown };
 
 export interface CutoffCompaction {
   /** the earlier of the cutoff and the policy's safety window */
@@ -599,8 +794,12 @@ export interface V3Datastore {
   readonly catalogStore: CatalogStore;
   readonly namespace: string;
   readonly writer: CommitWriter;
+  readonly definitionNames: DefinitionNames;
   catchUp(signal?: AbortSignal, options?: CatchUpOptions): Promise<void>;
-  /** a catch-up that first resets the read model to apply every commit again */
+  /**
+   * a catch-up that first resets the read model to apply every commit again,
+   * then removes the files and catalog versions only dropped commits held
+   */
   replayEveryCommit(signal?: AbortSignal): Promise<void>;
   /**
    * with mayGoOffline, a copy that has read serve's feed puts the checkout
@@ -630,8 +829,8 @@ export interface V3Datastore {
    * is its lock; true when the checkout went offline
    */
   goOfflineOnUnreachable?(error: unknown): boolean;
-  /** whether the copy has read serve's feed, so it may go offline */
-  serveHasReadFeed?(): boolean;
+  /** whether the copy finished its first read of serve, so it may go offline */
+  serveFirstReadDone?(): boolean;
   /** the read model alone, for a copy just caught up with catchUpForWrite */
   catchUpReadModel?(
     signal?: AbortSignal,
@@ -640,6 +839,11 @@ export interface V3Datastore {
   serveFeedCursor?(): number;
   sentToServe?(txnId: string): boolean;
   readonly serveUpstreamStore?: ServeUpstreamCommitStore;
+  /** false when serve answers a read of the partition as if it were not there */
+  servePartitionShown?(
+    partition: PartitionKey,
+    signal: AbortSignal,
+  ): Promise<boolean>;
   readonly offlineFlushPort?: OfflineFlushPort;
   readonly serveCopyId?: string;
   /** the principal serve last said this checkout's token acts as */
@@ -657,6 +861,25 @@ export interface V3Datastore {
    */
   raiseWriterFence(fence: number): Promise<void>;
   writerFence(): number | undefined;
+  /** the writer instance this handle's commits carry */
+  readonly commitWriterInstance: string;
+  /** whether a writer left whole versions it had not committed */
+  hasFinishedWrites?(instance: string): boolean;
+  /** the behaviors those versions belong to */
+  finishedWritePartitions?(instance: string): PartitionKey[];
+  /**
+   * run only while this process holds the writer lease. Each behavior's lock is
+   * taken first, or a live run could lose the version number it picked; one
+   * `lockOf` cannot take is deferred
+   */
+  landFinishedWrites?(
+    instance: string,
+    lockOf: (
+      partition: PartitionKey,
+    ) => Promise<(() => Promise<void>) | undefined>,
+    options?: LandFinishedWritesOptions,
+  ): Promise<{ readonly landed: number; readonly deferred: boolean }>;
+  forgetFinishedWrites?(instance: string): void;
   /** run only while this process holds the writer lock */
   recoverInterruptedWriter(
     since: number,
@@ -665,11 +888,42 @@ export interface V3Datastore {
       readonly entry?: RecoveryEntry;
       /** the interrupted writer recorded where it wrote before writing */
       readonly journaled?: boolean;
+      /** the token its journaled scopes carry; every writer's when undefined */
+      readonly instance?: string;
+      /** writers still writing the checkout, whose scopes are kept */
+      readonly liveInstances?: readonly string[];
+      /** every writer judged gone; any other writer's scopes are kept */
+      readonly deadInstances?: readonly string[];
+      /** every writer a marker names; with `pending`, any other has ended */
+      readonly markedInstances?: readonly string[];
+      /** lists the markers again once the journal is read */
+      readonly markedNow?: () => Promise<readonly string[]>;
+      readonly pending?: PendingWrites;
     },
   ): Promise<string[]>;
+  /**
+   * a restore's rebuild limited to the partitions its dropped commits wrote,
+   * whole when that cannot be shown equal; run only while this process holds
+   * the writer lock
+   */
+  repairDroppedCommits?(
+    repair: DroppedCommitsRepair,
+    signal?: AbortSignal,
+  ): Promise<"partitions" | "full">;
   droppedWork():
     | { readonly since: number; readonly openUnits: number }
     | undefined;
+  /** versions this process's flush landed under another number */
+  hasQueuedRetirements?(): boolean;
+  /** false when one could not be retired: the marker stays for the next command */
+  retireQueuedVersions?(signal?: AbortSignal): Promise<boolean>;
+  /**
+   * once per checkout, queues the versions earlier swamp builds left at the
+   * numbers offline writes landed away from, for retireQueuedVersions
+   */
+  queueLeftoverRetirements?(): Promise<void>;
+  /** once per checkout, until a whole walk keeps none: version directories whose every file a commit removed */
+  queueTombstonedRetirements?(until: number): Promise<void>;
   /**
    * run only while this process holds a current writer lease; roots wait while
    * it runs
@@ -678,6 +932,14 @@ export interface V3Datastore {
     signal?: AbortSignal,
   ): Promise<"clean" | "busy" | "recovered">;
   forgetDroppedWork(): void;
+  /**
+   * run only by a holder of the behavior's lock. "may-land" while a commit that
+   * wrote some may still land; "in-use" while another run has uncommitted work
+   * on the same data. Either way the next holder tries again
+   */
+  restoreDroppedWrites(
+    partition: PartitionKey,
+  ): Promise<"none" | "restored" | "may-land" | "in-use">;
   engineFor(
     markDirty: MarkDirtyHook,
     runRepo: () => WorkflowRunRepository,
@@ -690,7 +952,18 @@ export interface V3Datastore {
    * queues behind this process's own commits to the partition; the content must
    * already be stored
    */
-  appendForwarded(forwarded: ForwardedCommit): Promise<void>;
+  appendForwarded(
+    forwarded: ForwardedCommit,
+    held?: HeldPartitionLocks,
+  ): Promise<void>;
+  /**
+   * the locks every writer through this handle appends under: a forwarded
+   * section holds its partitions here, so serve's own units queue behind it
+   */
+  holdPartitions<T>(
+    keys: Iterable<string>,
+    fn: (held: HeldPartitionLocks) => Promise<T>,
+  ): Promise<T>;
   /** run only while this process holds the writer lock */
   collectChunks(
     signal: AbortSignal,
@@ -702,15 +975,49 @@ export interface V3Datastore {
    */
   compactIfDue(signal: AbortSignal): Promise<CompactionReport | undefined>;
   /**
+   * from here on a compaction catches the read model up first, for a serve that
+   * reads its checkout while it compacts; one that cannot finish folds nothing
+   */
+  foldBehindReadModel?(): void;
+  /**
+   * compactIfDue for an operator who asked: says how far off a run that is not
+   * due is. Run only while this process holds the writer lock
+   */
+  compactHistoryNow(
+    signal: AbortSignal,
+    onBatch?: (totals: CompactionProgress) => void,
+  ): Promise<HistoryCompactionRun>;
+  /**
    * never folds a commit inside the default policy's last day; a remove is
    * folded, and its chunks released, only once older than the bound. Run only
    * while this process holds the writer lock
    */
   compactBefore(cutoff: Date, signal: AbortSignal): Promise<CutoffCompaction>;
-  describe(): Promise<{ storedCommits: number; compactedThrough: number }>;
+  describe(): Promise<CommitLogHistory>;
   /** releases settled units whose commits the replica now confirms */
   releaseReplicated(): void;
+  /** see SqliteReadModel.hydrateOwedPath */
+  hydrateOwedPath(
+    absPath: string,
+    signal: AbortSignal,
+  ): Promise<"hydrated" | "not_owed">;
+  hydrateOwedPartition(
+    namespace: string,
+    partition: string,
+    signal: AbortSignal,
+  ): Promise<number>;
+  drainOwed(
+    budgetMs: number,
+    signal: AbortSignal,
+  ): Promise<{ hydrated: number; left: number }>;
+  owedCount(): number;
   close(): Promise<void>;
+}
+
+export interface LandFinishedWritesOptions {
+  /** the records stay until forgetFinishedWrites, so a landing is retried */
+  readonly keepRecords?: boolean;
+  readonly signal?: AbortSignal;
 }
 
 export function processCommitWriter(): CommitWriter {
@@ -727,6 +1034,8 @@ export function processCommitWriter(): CommitWriter {
  */
 interface CheckoutUnits {
   open: number;
+  /** the journal ids of the open units, each once per unit */
+  readonly openJournals: string[];
   droppedSince?: number;
   /**
    * moves with every drop recorded, so a recovery clears only what was dropped
@@ -742,6 +1051,11 @@ interface CheckoutUnits {
    * unapplied ones are kept
    */
   readonly sent: Set<string>;
+  /**
+   * commits to a log this process writes itself, whose files it wrote first;
+   * forgotten once applied, or when their unit drops work over them
+   */
+  readonly wrote: Set<string>;
 }
 
 const datastoreProcessState = processRuntimeSlot<{
@@ -765,6 +1079,8 @@ const datastoreProcessState = processRuntimeSlot<{
 }));
 
 const MAX_FORWARDED_REMEMBERED = 4096;
+/** above the commits a compaction retains, which a serve may be behind by */
+const MAX_WRITTEN_REMEMBERED = 10_000;
 
 function sweepBatchAt(path: string): Promise<void> {
   return datastoreProcessState().sweepBatches.get(path) ?? Promise.resolve();
@@ -777,6 +1093,11 @@ export function resetStaleReadWarningForTesting(): void {
 export interface V3DatastoreFaults {
   readonly wrapStorage?: (storage: DatastoreStorage) => DatastoreStorage;
   readonly wrapSink?: (sink: OutboxCommitSink) => OutboxCommitSink;
+  /** what the read model reads its commits through, so a test can pause a catch-up between pages */
+  readonly wrapReadModelCommits?: (commits: CommitStore) => CommitStore;
+  readonly wrapOutbox?: (outbox: SqliteCommitOutbox) => SqliteCommitOutbox;
+  /** skips queuing retirements, so a test can leave versions behind */
+  readonly retireNothing?: boolean;
 }
 
 export function setV3DatastoreFaultsForTesting(
@@ -805,9 +1126,11 @@ function checkoutUnitsFor(stateDir: string): CheckoutUnits {
   if (units === undefined) {
     units = {
       open: 0,
+      openJournals: [],
       droppedGeneration: 0,
       droppedDirs: new Map(),
       sent: new Set(),
+      wrote: new Set(),
     };
     datastoreProcessState().checkoutUnits.set(stateDir, units);
   }
@@ -823,6 +1146,125 @@ function offlineRefusalFor(partition: PartitionKey): Error {
     );
   }
   return new OfflineConfigEditError(offlineSubjectOf(partition));
+}
+
+const SERVE_COMMIT_READ_TIMEOUT_MS = 30_000;
+
+/**
+ * the entries still queued for serve, oldest first, each with the keys a commit
+ * other than this checkout's own landed offline ones changed after its base
+ */
+export async function queuedOverlayOf(
+  commitStore: Pick<SqliteCommitStore, "landedSeq" | "readPartition">,
+  outbox: SqliteCommitOutbox,
+  namespace: string,
+): Promise<QueuedOverlay[]> {
+  const listing = await outbox.entries();
+  const queued: OutboxEntry[] = [];
+  for (const entry of listing.entries) {
+    const { commit } = entry;
+    if (commit.namespace !== namespace || entry.abandonedAt !== undefined) {
+      continue;
+    }
+    // a prepared entry may still drop until outbox recovery settles it
+    if (entry.state !== "offline") continue;
+    if (
+      await commitStore.landedSeq(namespace, commit.partition, commit.txnId) !==
+        undefined
+    ) {
+      continue;
+    }
+    queued.push(entry);
+  }
+  // each partition is read once, from the oldest base its entries name
+  const oldest = new Map<string, OutboxEntry>();
+  for (const entry of queued) {
+    const key = entry.commit.partition.toString();
+    const seen = oldest.get(key);
+    if (seen === undefined || entry.base.seq < seen.base.seq) {
+      oldest.set(key, entry);
+    }
+  }
+  const histories = new Map<string, ForeignHistory | "all">();
+  for (const [key, entry] of oldest) {
+    histories.set(
+      key,
+      await foreignHistory(
+        commitStore,
+        outbox,
+        namespace,
+        entry.commit.partition,
+        entry.base.seq,
+      ),
+    );
+  }
+  return queued.map((entry) => {
+    const history = histories.get(entry.commit.partition.toString())!;
+    if (history === "all") return { commit: entry.commit, foreignKeys: "all" };
+    const base = entry.base.seq;
+    return {
+      commit: entry.commit,
+      foreignKeys: { has: (key) => (history.get(key) ?? 0) > base },
+    };
+  });
+}
+
+type ForeignHistory = ReadonlyMap<string, number>;
+
+/** "all" when the partition's commits since the base cannot be read */
+async function foreignHistory(
+  commitStore: Pick<SqliteCommitStore, "readPartition">,
+  outbox: SqliteCommitOutbox,
+  namespace: string,
+  partition: PartitionKey,
+  baseSeq: number,
+): Promise<ForeignHistory | "all"> {
+  try {
+    const own = await outbox.landedOfflineTxnIds(
+      namespace,
+      partition.toString(),
+    );
+    const history = new Map<string, number>();
+    for (let from = baseSeq + 1;;) {
+      const page = await commitStore.readPartition(
+        namespace,
+        partition,
+        from,
+        500,
+      );
+      if (page.length === 0) return history;
+      for (const { commit } of page) {
+        if (own.has(commit.txnId)) continue;
+        for (const op of commit.ops) {
+          if (op.kind === "put" || op.kind === "tombstone") {
+            history.set(op.key.toString(), commit.seq);
+          }
+        }
+      }
+      from = page[page.length - 1].commit.seq + 1;
+    }
+  } catch {
+    return "all";
+  }
+}
+
+// a directory every walk keeps (a lasting hold or error) stops costing walks
+const TOMBSTONED_MAX_TRIES = 3;
+
+// failed retires only: a hold ends when the outbox lets the number go
+const QUEUED_LEFTOVER_MAX_TRIES = 3;
+
+function queuedVersionDir(
+  partition: PartitionKey,
+  name: string,
+  version: number,
+): string | undefined {
+  const identity = partition.identity;
+  if (identity.kind !== "model") return undefined;
+  return posixDirname(
+    new ModelChanges(ModelType.create(identity.type), identity.id)
+      .dataKey(name, version, "raw").toString(),
+  );
 }
 
 export function offlineSubjectOf(partition: PartitionKey): string {
@@ -876,14 +1318,24 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       join(dirname(commitsDbPath), SERVE_UPSTREAM_STATE_FILE),
     )
     : undefined;
-  const commitStore = SqliteCommitStore.open(commitsDbPath, {
-    replicated: v3ReplicatesAt(datastorePath) && options.serveFollower !== true,
-    ...(serve !== undefined ? { follower: true } : {}),
-  });
-  const outbox = new SqliteCommitOutbox(v3OutboxPath(commitsDbPath), {
+  // a schema migration runs here, synchronously
+  const commitStore = withSyncSpan(
+    "swamp.datastore.v3.open.commit_store",
+    {},
+    () =>
+      SqliteCommitStore.open(commitsDbPath, {
+        replicated: v3ReplicatesAt(datastorePath) &&
+          options.serveFollower !== true,
+        ...(serve !== undefined ? { follower: true } : {}),
+      }),
+  );
+  const baseOutbox = new SqliteCommitOutbox(v3OutboxPath(commitsDbPath), {
     // recovery judges whether this process still runs by it
     writerProcess: async () => (await localProcess()).identity,
   });
+  const outbox =
+    datastoreProcessState().faultsForTesting?.wrapOutbox?.(baseOutbox) ??
+      baseOutbox;
   const bucket = v3BucketBindingAt(datastorePath);
   const serveClient = serve?.client();
   // a filesystem datastore's storage also sweeps stale temp files; a provider's
@@ -906,38 +1358,72 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
   const storage =
     datastoreProcessState().faultsForTesting?.wrapStorage?.(baseStorage) ??
       baseStorage;
-  const chunkStore = new ChunkStore(storage);
+  const chunkStore = new ChunkStore(storage, {
+    readRetry: chunkReadRetryPolicy(),
+  });
   const stateDir = readModelStateDir(repoDir);
   ensureDirSync(stateDir);
   const units = checkoutUnitsFor(stateDir);
-  const catalogStore = new CatalogStore(v3CatalogPath(repoDir));
-  const readModel = SqliteReadModel.open({
-    commitStore,
-    chunkStore,
-    cacheRoot: (ns) => v3CacheRoot(repoDir, ns),
-    stateDir,
-    catalog: new V3Catalog(catalogStore),
-    // never written onto this checkout's local tier
-    checkout: { namespace, admits },
-    // the checkout-copy guard stores again the chunks that stored commits, the
-    // compacted base or pending commits name, never released ones
-    referencedChunks: (ns, hashes) =>
-      referencedChunksOf(commitStore, outbox, ns, hashes),
-    ...(serve !== undefined ? { follower: true } : {}),
-    // a run record another writer changed leaves a stale entry in its
-    // workflow's run index; the entry is dropped and the next read repairs it.
-    // Only the own namespace is indexed
-    recordsChanged: (ns, keys) =>
-      ns === namespace ? dropRunIndexEntries(repoDir, keys) : Promise.resolve(),
-    writerInstance: writer.instance,
-    // a commit this process sent, met while one of its units is open; a unit
-    // that drops its work forgets the commits it sent, and a recovery's replay
-    // never asks
-    holdsOwnWork: (commit) => units.open > 0 && units.sent.has(commit.txnId),
-    ownWorkApplied: (commit) => {
-      units.sent.delete(commit.txnId);
-    },
-  });
+  const catalogStore = withSyncSpan(
+    "swamp.datastore.v3.open.catalog",
+    {},
+    () => new CatalogStore(v3CatalogPath(repoDir)),
+  );
+  const readModel = withSyncSpan(
+    "swamp.datastore.v3.open.read_model",
+    {},
+    () =>
+      SqliteReadModel.open({
+        commitStore: datastoreProcessState().faultsForTesting
+          ?.wrapReadModelCommits?.(commitStore) ?? commitStore,
+        chunkStore,
+        cacheRoot: (ns) => v3CacheRoot(repoDir, ns),
+        stateDir,
+        catalog: new V3Catalog(catalogStore),
+        // never written onto this checkout's local tier
+        checkout: { namespace, admits },
+        // the checkout-copy guard stores again the chunks that stored commits, the
+        // compacted base or pending commits name, never released ones
+        referencedChunks: (ns, hashes) =>
+          referencedChunksOf(commitStore, outbox, ns, hashes),
+        ...(serve !== undefined ? { follower: true } : {}),
+        // a run record another writer changed leaves a stale entry in its
+        // workflow's run index; the entry is dropped and the next read repairs it.
+        // Only the own namespace is indexed
+        recordsChanged: (ns, keys) =>
+          ns === namespace
+            ? dropRunIndexEntries(repoDir, keys)
+            : Promise.resolve(),
+        writerInstance: writer.instance,
+        queuedOverlay: (ns) => queuedOverlayOf(commitStore, outbox, ns),
+        // a commit this process sent, met while one of its units is open; a unit
+        // that drops its work forgets the commits it sent, and a recovery's replay
+        // never asks
+        holdsOwnWork: (commit) =>
+          units.open > 0 && units.sent.has(commit.txnId),
+        ownWorkApplied: (commit) => {
+          units.sent.delete(commit.txnId);
+          units.wrote.delete(commit.txnId);
+        },
+        ...(serve === undefined
+          ? {
+            ownFiles: {
+              wrote: (commit: Commit) => units.wrote.has(commit.txnId),
+              settled: () => units.open === 0 && units.wrote.size === 0,
+            },
+          }
+          : {}),
+        ...(options.liveWriters !== undefined
+          ? { liveWriters: options.liveWriters }
+          : {}),
+        ...(options.lazyModelFiles === true
+          ? {
+            lazyModelFiles: true,
+            offline: () => serveOfflineAt(options.datastorePath) !== undefined,
+          }
+          : {}),
+      }),
+  );
   // one sink for every engine on this handle, so contexts sharing it queue
   // appends behind each other; it refuses commits once the writer lease is lost
   // and keeps each in the outbox until landed
@@ -973,6 +1459,18 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         .debug`Could not read what serve said of run initiators: ${readError}`;
     }
   }
+  const definitionNames = definitionNamesOf({
+    datastorePath: resolve(datastorePath),
+    namespace,
+    commitStore,
+    readModel,
+    readContent: async (blob, signal) =>
+      new Uint8Array(
+        await new Response(chunkStore.read(unitNamespace, blob, signal))
+          .arrayBuffer(),
+      ),
+    isCopy: serveClient !== undefined,
+  });
   const serveCatchUp = serveClient !== undefined && serveState !== undefined
     ? new ServeCatchUp({
       client: serveClient,
@@ -992,15 +1490,33 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
             outbox,
             commitStore: serveSink.upstream,
             chunkStore,
+            definitionNames,
             ...(offlineFlushPort !== undefined
               ? { offline: offlineFlushPort }
               : {}),
           }, { fence, writer, forwarded: true, signal });
         },
-        // full: the state still holds the dropped commits a targeted
-        // recovery would build on
         rebuildReadModel: async (since, signal) => {
+          definitionNames.forget();
           await readModel.recover(namespace, { since, admits, signal });
+        },
+        repairPartition: async (repair, signal) => {
+          definitionNames.forget();
+          if (repair.scope === undefined) {
+            await readModel.recover(namespace, {
+              since: repair.since,
+              admits,
+              signal,
+            });
+            return;
+          }
+          await readModel.repairPartition(
+            repair.namespace,
+            PartitionKey.parse(repair.partition),
+            repair.fromSeq - 1,
+            repair.scope,
+            { since: repair.since, admits, signal },
+          );
         },
         principal: () => serveState.checkedPrincipal(),
       },
@@ -1016,6 +1532,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       sweepBatch: () => sweepBatchAt(outbox.path),
       signal: () => lifetime.signal,
       leaseOf: (partition) => heldServeLeaseOf(serve!.root, partition),
+      leaseLeftMs: () => shortestServeLeaseLeftMs(serve!.root),
       dropUnconfirmedLease: (partition, leaseId) =>
         dropUnconfirmedServeLease(serve!.root, partition, leaseId),
       // offline, commits queue where the rules allow: the backstop for any
@@ -1053,12 +1570,32 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       },
     })
     : undefined;
+  const retiring: {
+    readonly namespace: string;
+    readonly partition: PartitionKey;
+    readonly name: string;
+    readonly version: number;
+    readonly dir: string;
+    readonly leftover?: true;
+    readonly tombstoned?: true;
+  }[] = [];
+  let sweepingLeftovers = false;
+  // set once a walk saw the whole checkout, so its flag may be marked
+  let tombstonedWalked = false;
   // run by the outbox recovery under the writer hold, once serve is reachable
   const offlineFlushPort: OfflineFlushPort | undefined =
     serveSink !== undefined && serveCatchUp !== undefined
       ? {
         catchUpPartition: async (ns, partition) => {
-          await serveCatchUp.catchUpPartition(ns, partition, lifetime.signal);
+          try {
+            await serveCatchUp.catchUpPartition(ns, partition, lifetime.signal);
+          } catch (error) {
+            // the feed still shows the commits of it the caller may read
+            if (error instanceof ServePartitionUnreadableError) {
+              await serveCatchUp.catchUp(lifetime.signal);
+            }
+            throw error;
+          }
         },
         partitionState: (ns, partition) =>
           commitStore.partitionState(ns, partition),
@@ -1096,6 +1633,12 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
             stringifyYaml(
               JSON.parse(JSON.stringify(metadata)) as Record<string, unknown>,
             ),
+          ),
+        readContent: async (blob) =>
+          new Uint8Array(
+            await new Response(
+              chunkStore.read(unitNamespace, blob, lifetime.signal),
+            ).arrayBuffer(),
           ),
         storeChunks: async (_ns, bytes) => {
           const batch = chunkStore.beginBatch(unitNamespace);
@@ -1142,6 +1685,83 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           }
           : {}),
         markSentMaybe: (key, at) => outbox.markSentMaybe(key, at),
+        clearSentMaybe: (key) => outbox.clearSentMaybe(key),
+        provenNeverRan: (txnId) => serveSink.upstream.provenNeverRan(txnId),
+        heldLease: (_ns, partition) =>
+          heldServeLeaseOf(serve!.root, partition)?.leaseId,
+        serveCommitOf: async (_ns, partition, txnId, afterSeq, signal) => {
+          if (serveClient === undefined) {
+            throw new Error("no serve client to read the commit from");
+          }
+          let compacted: number | undefined;
+          for (let after = afterSeq;;) {
+            let page;
+            try {
+              page = await serveClient.partitionCommits(
+                partition,
+                after,
+                AbortSignal.any([
+                  signal ?? lifetime.signal,
+                  AbortSignal.timeout(SERVE_COMMIT_READ_TIMEOUT_MS),
+                ]),
+              );
+            } catch (error) {
+              // serve compacted from where the read stands: read on past it
+              if (
+                error instanceof ServeCommitsCompactedError &&
+                error.compactedSeq !== undefined && error.compactedSeq > after
+              ) {
+                compacted = error.compactedSeq;
+                after = error.compactedSeq;
+                continue;
+              }
+              throw error;
+            }
+            const from = after;
+            for (const raw of page.commits) {
+              const commit = await Commit.fromJSON(raw);
+              if (commit.txnId === txnId) return commit;
+              after = Math.max(after, commit.seq);
+            }
+            if (after >= page.head) {
+              return compacted === undefined
+                ? undefined
+                : { compactedThrough: compacted };
+            }
+            // serve leaves out commits this reader may not see, so a page
+            // that moves nothing is unread, never proof of absence
+            if (after === from) {
+              throw new Error(`serve's commits after ${after} did not advance`);
+            }
+          }
+        },
+        // retired at teardown, once the landing is applied
+        retireQueued: (queued, renumbered) => {
+          if (datastoreProcessState().faultsForTesting?.retireNothing) return;
+          for (const { name, from, to } of renumbered) {
+            if (from === to) continue;
+            const dir = queuedVersionDir(queued.partition, name, from);
+            if (dir === undefined) continue;
+            // best-effort: the outbox's row still names it if recording fails
+            try {
+              readModel.addQueuedLeftovers(queued.namespace, [{
+                partition: queued.partition.toString(),
+                name,
+                version: from,
+              }]);
+            } catch (error) {
+              logger
+                .warn`Could not record version ${from} of ${name}, which an offline write landed away from, for a later sweep: ${error}`;
+            }
+            retiring.push({
+              namespace: queued.namespace,
+              partition: queued.partition,
+              name,
+              version: from,
+              dir,
+            });
+          }
+        },
         compactedThrough: async (ns, partition) => {
           try {
             await commitStore.readPartition(ns, partition, 1, 1);
@@ -1155,37 +1775,13 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         },
         // A compacted version's metadata and raw bytes, as the checkout's
         // files hold them: its time is then its writer's `createdAt`.
-        compactedVersion: async (ns, partition, name, version) => {
-          const identity = partition.identity;
-          if (identity.kind !== "model") return undefined;
-          const model = new ModelChanges(
-            ModelType.create(identity.type),
-            identity.id,
-          );
-          const read = (file: "metadata.yaml" | "raw") =>
-            readModel.recordBytes(
-              ns,
-              partition,
-              model.dataKey(name, version, file).toString(),
-              COMPACTED_VERSION_MAX_BYTES,
-            );
-          const metadataFile = await read("metadata.yaml");
-          if (metadataFile === undefined) return undefined;
-          let parsed;
-          try {
-            parsed = DataMetadataSchema.safeParse(
-              parseYaml(new TextDecoder().decode(metadataFile.bytes)),
-            );
-          } catch {
-            return undefined;
-          }
-          if (!parsed.success) return undefined;
-          const raw = await read("raw");
-          return {
-            metadata: parsed.data,
-            ...(raw !== undefined ? { raw: raw.bytes } : {}),
-          };
-        },
+        compactedVersion: (ns, partition, name, version) =>
+          compactedVersionInCheckout(
+            readModel,
+            v3CacheRoot(options.repoDir, ns),
+            { namespace: ns, partition, name, version },
+            lifetime.signal,
+          ),
       }
       : undefined;
   const baseSink: OutboxCommitSink = serveSink ??
@@ -1210,8 +1806,36 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       forwarded.delete(forwarded.values().next().value!);
     }
   };
+  const tellOutcome = (outcome: V3CommitOutcome): void => {
+    try {
+      options.onCommitOutcome?.(outcome);
+    } catch (error) {
+      logger.debug`Reporting a v3 commit outcome failed: ${error}`;
+    }
+  };
+  const failedAppend = <T>(append: () => Promise<T>): Promise<T> =>
+    append().catch((error: unknown) => {
+      tellOutcome({ kind: "failed", error });
+      throw error;
+    });
   const batchOf = faultedSink.beginBatch;
-  const sink: OutboxCommitSink = serveSink === undefined ? faultedSink : {
+  const ownSink: OutboxCommitSink = options.onCommitOutcome === undefined
+    ? faultedSink
+    : {
+      ...faultedSink,
+      append: (commit) => failedAppend(() => faultedSink.append(commit)),
+      ...(batchOf === undefined ? {} : {
+        beginBatch: async (slots, batchOptions) => {
+          const batch = await batchOf(slots, batchOptions);
+          return batch === undefined ? undefined : {
+            append: (slot, commit) =>
+              failedAppend(() => batch.append(slot, commit)),
+            skip: (slot) => batch.skip(slot),
+          };
+        },
+      }),
+    };
+  const sink: OutboxCommitSink = serveSink === undefined ? ownSink : {
     ...faultedSink,
     append: (commit) => {
       noteSending(commit);
@@ -1230,6 +1854,20 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       },
     }),
   };
+  // a catch-up with nothing to apply says nothing of whether this node can commit
+  const observedCatchUp = async <T>(catchUp: () => Promise<T>): Promise<T> => {
+    if (options.onCommitOutcome === undefined) return await catchUp();
+    const before = readModel.cursor();
+    let result: T;
+    try {
+      result = await catchUp();
+    } catch (error) {
+      tellOutcome({ kind: "failed", error });
+      throw error;
+    }
+    if (readModel.cursor() > before) tellOutcome({ kind: "applied" });
+    return result;
+  };
   /**
    * a read that cannot reach serve goes on with what the copy holds and says
    * so; a write is refused
@@ -1237,13 +1875,13 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
   let contactRecorded = false;
   let reachedServe = false;
   /**
-   * a copy that has read serve's feed goes offline for the rest of the command
+   * a copy that has finished its first read goes offline for the rest of the command
    * when serve cannot be reached before a write; false when it may not
    */
   const goOfflineOn = (error: unknown): boolean => {
     if (
       !(error instanceof ServeUnreachableError) || serveState === undefined ||
-      !serveState.hasReadFeed()
+      !serveState.firstReadDone()
     ) {
       return false;
     }
@@ -1302,9 +1940,8 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     } catch (error) {
       if (mode === "write" && mayGoOffline && goOfflineOn(error)) return;
       if (mode === "read" && error instanceof ServeUnreachableError) {
-        // A copy that never read serve's feed holds nothing: an empty answer
-        // would pass for an empty datastore.
-        if (serveState !== undefined && !serveState.hasReadFeed()) {
+        // a part of the datastore would pass for all of it
+        if (serveState !== undefined && !serveState.firstReadDone()) {
           throw new ServeNeverReadError(error.serveUrl, error.cause);
         }
         // Said once per command: a command catches up many times.
@@ -1330,7 +1967,10 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       throw error;
     }
   };
-  const journal = new TouchedScopeJournal(v3CatalogPath(repoDir));
+  const journal = new TouchedScopeJournal(
+    v3CatalogPath(repoDir),
+    writerInstance(),
+  );
   const cacheRoot = v3CacheRoot(repoDir, namespace);
   let canonicalRoot: string | undefined;
   const canonicalCacheRoot = () => canonicalRoot ??= canonicalPath(cacheRoot);
@@ -1380,12 +2020,79 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     awaitingReplica = awaitingReplica.filter((unit) => !due.includes(unit));
     for (const unit of due) release(unit.journalId, unit.names);
   };
+  // an entry the unit could not discard may yet land over what it wrote
+  const mayStillLand = async (partition: PartitionKey): Promise<boolean> => {
+    const { entries, unreadable } = await outbox.entries();
+    return unreadable.some(({ key }) =>
+      key.partition === partition.toString()
+    ) ||
+      entries.some((entry) =>
+        entry.abandonedAt === undefined &&
+        entry.commit.namespace === namespace &&
+        entry.commit.partition.equals(partition)
+      );
+  };
+  // what could not be written to the journal, so this process still restores it
+  let unrecorded: (Omit<DroppedWrites, "id"> & { partition: string })[] = [];
+  const droppedOf = (partition: string) => [
+    ...journal.droppedOf(namespace, partition),
+    ...unrecorded.filter((row) => row.partition === partition),
+  ];
+  const recordLost = (lost: LostWrites): void => {
+    const paths = new Map<string, Set<string>>();
+    const add = (partition: string, path: string) => {
+      const held = paths.get(partition);
+      if (held === undefined) paths.set(partition, new Set([path]));
+      else held.add(path);
+    };
+    for (const [partition, keys] of lost.keys) {
+      for (const key of keys) {
+        // only a behavior named by its id has a lock that restores
+        const name = dataNameOfKey(key);
+        if (name === undefined || isUuid(name.modelId)) add(partition, key);
+      }
+    }
+    const addData = (path: string, deep = false) => {
+      const name = dataNameOfKey(path);
+      if (name === undefined || !isUuid(name.modelId)) return;
+      const prefix = `data/${name.type}/${name.modelId}/${name.name}`;
+      // a whole name is listed only for its marker: its versions are named by
+      // their own directories
+      add(
+        PartitionKey.forModel(name.type, name.modelId).toString(),
+        path === prefix && !deep ? `${prefix}/latest` : path,
+      );
+    };
+    for (const dir of lost.versionDirs) addData(dir);
+    if (lost.rootEnded) {
+      for (const scope of journal.recordedFor(lost.journalId, namespace)) {
+        // a whole name's removal cut short may have reached any version
+        addData(scopeKey(scope), scope.endsWith(DEEP_SCOPE_SUFFIX));
+      }
+    }
+    for (const [partition, held] of paths) {
+      try {
+        journal.recordDropped(lost.journalId, namespace, partition, [...held]);
+      } catch (error) {
+        unrecorded.push({
+          unitId: lost.journalId,
+          partition,
+          paths: [...held],
+        });
+        logger
+          .warn`Recording what a run dropped of ${partition} failed; only this process can remove it before it ends: ${error}`;
+      }
+    }
+  };
   const tracker: UnitTracker = {
-    opened: () => {
+    opened: (journalId) => {
       units.open++;
+      units.openJournals.push(journalId);
     },
-    ended: () => {
+    ended: (journalId) => {
       units.open--;
+      const at = units.openJournals.indexOf(journalId);
+      if (at >= 0) units.openJournals.splice(at, 1);
     },
     writing: (journalId, change) => {
       if (change.kind === "bulk") {
@@ -1406,6 +2113,28 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         journalId,
         removesName ? `${scope}${DEEP_SCOPE_SUFFIX}` : scope,
       );
+    },
+    ...(serve === undefined
+      ? {
+        sending: (txnId: string) => {
+          units.wrote.add(txnId);
+          // one forgotten here is replayed over its files, which ends the same
+          if (units.wrote.size > MAX_WRITTEN_REMEMBERED) {
+            units.wrote.delete(units.wrote.values().next().value!);
+          }
+        },
+        notSent: (txnId: string) => {
+          units.wrote.delete(txnId);
+        },
+      }
+      : {}),
+    finished: (journalId, keys) => {
+      try {
+        journal.recordFinished(journalId, namespace, keys.filter(admits));
+      } catch (error) {
+        logger
+          .warn`Recording a finished v3 write failed; a crash before its commit would lose it: ${error}`;
+      }
     },
     staging: (journalId, keys) => {
       const scopes = journal.recordedFor(journalId, namespace);
@@ -1440,10 +2169,23 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       });
       releaseReplicated();
     },
-    dropped: (openedAt, versionDirs, sentTxnIds) => {
+    holdsDropped: (journalId, partition) =>
+      droppedOf(partition.toString()).some((row) => row.unitId === journalId),
+    dropped: (openedAt, versionDirs, sentTxnIds, lost) => {
+      if (lost !== undefined) {
+        recordLost(lost);
+        journal.dropFinished(
+          lost.journalId,
+          namespace,
+          [...lost.keys.values()].flat(),
+        );
+      }
       // its files may hold later writes that never committed over the commits
       // it sent: a catch-up puts those commits back
-      for (const txnId of sentTxnIds) units.sent.delete(txnId);
+      for (const txnId of sentTxnIds) {
+        units.sent.delete(txnId);
+        units.wrote.delete(txnId);
+      }
       units.droppedSince = Math.min(units.droppedSince ?? openedAt, openedAt);
       units.droppedGeneration++;
       if (versionDirs.length === 0) return;
@@ -1467,24 +2209,134 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
   let closed = false;
   const clock = options.clock ?? (() => new Date());
 
+  // a local writer between commits holds no lease, so compaction takes its own
+  // section, as the writer-only work it is
   const compact = async (
     signal: AbortSignal,
     now: Date,
     before?: Date,
   ): Promise<CompactionReport | undefined> => {
+    const run = await compactRun(signal, now, before);
+    return run.due ? run.report : undefined;
+  };
+
+  let foldsBehindReadModel = false;
+
+  // a base loaded over a running serve's files would put older versions back
+  const catchUpPastFold = async (
+    signal: AbortSignal,
+    now: Date,
+    before?: Date,
+  ): Promise<void> => {
     const policy = DEFAULT_COMPACTION_POLICY;
+    const kept = before === undefined ? policy.retainCommits : 0;
+    if (readModel.cursor() >= commitStore.highWaterMark().cursor - kept) return;
+    // without the replicated mark, which may move before the fold reads it
     const through = compactionTarget(
       await commitStore.compactionStatus(retentionOf(policy, now, before)),
       policy,
       before,
     );
-    if (through === undefined) return undefined;
+    if (through === undefined || readModel.cursor() >= through) return;
+    await observedCatchUp(() => readModel.catchUp(catchUpSignal(signal)));
+  };
+
+  const compactRun = async (
+    signal: AbortSignal,
+    now: Date,
+    before?: Date,
+    onBatch?: (totals: CompactionProgress) => void,
+  ): Promise<HistoryCompactionRun> => {
+    if (foldsBehindReadModel) await catchUpPastFold(signal, now, before);
+    const section = options.commitSection?.();
+    return section === undefined
+      ? compactHeld(signal, now, before, onBatch)
+      : section(() => compactHeld(signal, now, before, onBatch));
+  };
+
+  // a CLI process publishes at its closing sync, after the closing compaction,
+  // so a mark this process never published would otherwise hold every run
+  const confirmWithheld = async (
+    signal: AbortSignal,
+    now: Date,
+    before?: Date,
+  ): Promise<string> => {
+    if (options.confirmReplicated === undefined) {
+      return "the replica has not confirmed further";
+    }
+    const policy = DEFAULT_COMPACTION_POLICY;
+    const candidate = await commitStore.compactionStatus(
+      retentionOf(policy, now, before, options.replicatedMark?.()),
+    );
+    if (!withheldDue(candidate, policy, before)) {
+      return "the replica has not confirmed further";
+    }
+    try {
+      return await options.confirmReplicated(signal)
+        ? "the replica has not confirmed further"
+        : "no replication is held to confirm it";
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return `confirming the replica failed: ${
+        error instanceof Error ? error.message : String(error)
+      }`;
+    }
+  };
+  // said at info once per mark and reason, so an interval's repeats stay quiet
+  let heldSaid: string | undefined;
+
+  const compactHeld = async (
+    signal: AbortSignal,
+    now: Date,
+    before?: Date,
+    onBatch?: (totals: CompactionProgress) => void,
+  ): Promise<HistoryCompactionRun> => {
+    const holdReason = await confirmWithheld(signal, now, before);
+    const policy = DEFAULT_COMPACTION_POLICY;
+    // read once: the mark only grows, so a run folding toward it stays safe
+    const replicated = options.replicatedMark?.();
+    const candidate = await commitStore.compactionStatus(
+      retentionOf(policy, now, before, replicated),
+    );
+    const target = compactionTarget(candidate, policy, before);
+    const through = target !== undefined && foldsBehindReadModel
+      ? Math.min(target, readModel.cursor())
+      : target;
+    if (withheldDue(candidate, policy, before)) {
+      const head = commitStore.highWaterMark().cursor;
+      const said = `${replicated}\0${holdReason}`;
+      if (said !== heldSaid) {
+        heldSaid = said;
+        logger
+          .info`Compacting the v3 datastore at ${options.datastorePath} is held at the replicated cursor ${replicated} (head ${head}) because ${holdReason}; the rest folds once the replica confirms it`;
+      } else {
+        logger
+          .debug`Compacting the v3 datastore at ${options.datastorePath} is still held at the replicated cursor ${replicated} (head ${head}) because ${holdReason}`;
+      }
+    } else {
+      heldSaid = undefined;
+    }
+    if (through === undefined) return notDueRun(candidate, policy, before);
+    // serve builds it at boot; a store no serve opens has it from its first due fold
+    await ensureV3BaseFilesRemovedIndex(commitStore, commitsDbPath);
     const fence = options.writerFence?.();
     return await withSpan("swamp.datastore.v3.compact", {}, async (span) => {
+      let longestBatchMs = 0;
+      let rebuilds = 0;
       const report = await commitStore.compactHistory(through, {
         signal,
         clock,
         ...(fence !== undefined ? { fence } : {}),
+        onBatch: (totals) => {
+          if (totals.lastBatch !== undefined) {
+            longestBatchMs = Math.max(
+              longestBatchMs,
+              totals.lastBatch.durationMs,
+            );
+            rebuilds += totals.lastBatch.rebuilds;
+          }
+          onBatch?.(totals);
+        },
         // No retry, from a unit or the outbox, is older than the bound.
         pruneTxnsBefore: new Date(now.getTime() - COMPACTED_TXN_RETENTION_MS),
         pruneRemovedBefore: new Date(now.getTime() - policy.retainMs),
@@ -1495,10 +2347,53 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         report.partitions ?? 0,
       );
       span.setAttribute("swamp.datastore.v3.compact.batches", report.batches);
-      return report;
+      span.setAttribute(
+        "swamp.datastore.v3.compact.longest_batch_ms",
+        Math.round(longestBatchMs),
+      );
+      span.setAttribute("swamp.datastore.v3.compact.rebuilds", rebuilds);
+      return { due: true, report };
     });
   };
 
+  const landFinishedName = async (
+    finished: FinishedName,
+    signal: AbortSignal | undefined,
+  ): Promise<number | "deferred"> => {
+    const { partition } = finished.changes;
+    const { changes, versions } = await finishedNameChanges(
+      cacheRoot,
+      finished,
+      sink.dataHighWater === undefined
+        ? await commitStore.dataHighWater(namespace, partition, finished.name)
+        : await sink.dataHighWater(namespace, partition, finished.name),
+    );
+    if (versions === 0) return 0;
+    const fence = options.writerFence?.();
+    // untracked: the dead writer's own scopes already cover these files
+    const unit = createCommitLogUnitOfWork(() => Promise.resolve(), {
+      admits,
+      sink,
+      chunkStore,
+      namespace: unitNamespace,
+      writer,
+      signal: signal === undefined
+        ? lifetime.signal
+        : AbortSignal.any([lifetime.signal, signal]),
+      ...(fence === undefined ? {} : { fence }),
+    });
+    try {
+      await unit.stageOps(changes);
+      await unit.commit();
+      return versions;
+    } catch (error) {
+      if (leaseLostRefusalOf(error) !== undefined) return "deferred";
+      if (!(error instanceof PartitionsRefusedError)) throw error;
+      logger
+        .warn`Data ${finished.name} of ${partition.toString()} that an interrupted command had written was refused by the datastore, so it is removed: ${error}`;
+      return 0;
+    }
+  };
   return {
     // The path as configured: the writer lock and callers key on it.
     datastorePath: options.datastorePath,
@@ -1511,8 +2406,26 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     catalogStore,
     namespace,
     writer,
+    definitionNames,
     ...(serveSink !== undefined
       ? { serveUpstreamStore: serveSink.upstream }
+      : {}),
+    ...(serveCatchUp !== undefined
+      ? {
+        servePartitionShown: async (
+          partition: PartitionKey,
+          signal: AbortSignal,
+        ) => {
+          if (serveOfflineAt(options.datastorePath) !== undefined) return true;
+          try {
+            await serveCatchUp.catchUpPartition(namespace, partition, signal);
+            return true;
+          } catch (error) {
+            if (error instanceof ServePartitionUnreadableError) return false;
+            throw error;
+          }
+        },
+      }
       : {}),
     ...(offlineFlushPort !== undefined ? { offlineFlushPort } : {}),
     ...(serveState !== undefined
@@ -1527,17 +2440,21 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       : {}),
     async catchUp(signal, catchUpOptions) {
       await catchUpFromServe(catchUpSignal(signal, catchUpOptions), "read");
-      await unreachableAsCatchUpError(() =>
-        readModel.catchUp(catchUpSignal(signal, catchUpOptions))
+      await observedCatchUp(() =>
+        unreachableAsCatchUpError(() =>
+          readModel.catchUp(catchUpSignal(signal, catchUpOptions))
+        )
       );
     },
     async replayEveryCommit(signal) {
+      const shown = readModel.shownOutputs();
       // Before any await: a restore does not run again once its copy state is written.
       readModel.markReplayPending();
       await catchUpFromServe(catchUpSignal(signal), "read");
       await unreachableAsCatchUpError(() =>
         readModel.catchUp(catchUpSignal(signal))
       );
+      await readModel.removeNoLongerShown(shown, catchUpSignal(signal));
     },
     ...(serveCatchUp !== undefined
       ? {
@@ -1577,23 +2494,34 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
             commitStore,
             copyDir: dirname(commitsDbPath),
             namespace,
+            readModelRebuilding: () => readModel.rebuildInProgress(),
+            ensureOwnerIndex: () =>
+              ensureV3BaseFilesOwnerIndex(commitStore, commitsDbPath),
           }).follow(budgetMs, () => readModel.cursor()),
         goOfflineOnUnreachable: (error: unknown) => goOfflineOn(error),
-        serveHasReadFeed: () => serveState?.hasReadFeed() === true,
+        serveFirstReadDone: () => serveState?.firstReadDone() === true,
         async catchUpReadModel(
           signal?: AbortSignal,
           catchUpOptions?: CatchUpOptions,
         ) {
-          await unreachableAsCatchUpError(() =>
-            readModel.catchUp(catchUpSignal(signal, catchUpOptions))
+          await observedCatchUp(() =>
+            unreachableAsCatchUpError(() =>
+              readModel.catchUp(catchUpSignal(signal, catchUpOptions))
+            )
           );
         },
       }
       : {}),
     async catchUpUnlessComplete(lockWaitMs, writerPid) {
       await catchUpFromServe(catchUpSignal(), "read");
-      await unreachableAsCatchUpError(() =>
-        readModel.catchUpUnlessComplete(catchUpSignal(), lockWaitMs, writerPid)
+      await observedCatchUp(() =>
+        unreachableAsCatchUpError(() =>
+          readModel.catchUpUnlessComplete(
+            catchUpSignal(),
+            lockWaitMs,
+            writerPid,
+          )
+        )
       );
     },
     async raiseWriterFence(fence) {
@@ -1608,8 +2536,60 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           v3ReplicaFor(datastorePath) !== undefined,
       });
     },
+    commitWriterInstance: writer.instance,
+    hydrateOwedPath: (absPath, signal) =>
+      readModel.hydrateOwedPath(absPath, signal),
+    hydrateOwedPartition: (ns, partition, signal) =>
+      readModel.hydrateOwedPartition(ns, partition, signal),
+    drainOwed: (budgetMs, signal) => readModel.drainOwed(budgetMs, signal),
+    owedCount: () => readModel.owedCount(),
     writerFence() {
       return commitStore.writerFence();
+    },
+    hasFinishedWrites: (instance) =>
+      journal.finishedBy(instance, namespace).length > 0,
+    forgetFinishedWrites: (instance) =>
+      journal.forgetFinishedBy(instance, namespace),
+    finishedWritePartitions: (instance) => [
+      ...new Map(
+        finishedNames(journal.finishedBy(instance, namespace)).map((
+          { changes: { partition } },
+        ) => [partition.toString(), partition]),
+      ).values(),
+    ],
+    async landFinishedWrites(instance, lockOf, landOptions = {}) {
+      const partitions = Map.groupBy(
+        finishedNames(journal.finishedBy(instance, namespace)),
+        ({ changes }) => changes.partition.toString(),
+      );
+      let landed = 0;
+      let deferred = false;
+      for (const names of partitions.values()) {
+        const release = await lockOf(names[0].changes.partition);
+        if (release === undefined) {
+          deferred = true;
+          continue;
+        }
+        try {
+          for (const finished of names) {
+            landOptions.signal?.throwIfAborted();
+            const outcome = await landFinishedName(
+              finished,
+              landOptions.signal,
+            );
+            if (outcome === "deferred") deferred = true;
+            else {
+              landed += outcome;
+              if (landOptions.keepRecords !== true) {
+                journal.forgetFinishedBy(instance, namespace, finished.keys);
+              }
+            }
+          }
+        } finally {
+          await release();
+        }
+      }
+      return { landed, deferred };
     },
     recoverInterruptedWriter(since, signal, recoverOptions) {
       return readModel.recover(namespace, {
@@ -1623,7 +2603,33 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           ? { entry: recoverOptions.entry }
           : {}),
         ...(recoverOptions?.journaled === true ? { journaled: true } : {}),
+        ...(recoverOptions?.instance !== undefined
+          ? { instance: recoverOptions.instance }
+          : {}),
+        ...(recoverOptions?.liveInstances !== undefined
+          ? { liveInstances: recoverOptions.liveInstances }
+          : {}),
+        ...(recoverOptions?.deadInstances !== undefined
+          ? { deadInstances: recoverOptions.deadInstances }
+          : {}),
+        ...(recoverOptions?.markedInstances !== undefined
+          ? { markedInstances: recoverOptions.markedInstances }
+          : {}),
+        ...(recoverOptions?.markedNow !== undefined
+          ? { markedNow: recoverOptions.markedNow }
+          : {}),
+        ...(recoverOptions?.pending !== undefined
+          ? { pending: recoverOptions.pending }
+          : {}),
         targeted: true,
+      });
+    },
+    repairDroppedCommits(repair, signal) {
+      // as a restore's rebuild, which is not run again once the copy names it
+      return readModel.repairDroppedCommits(namespace, repair, {
+        since: 0,
+        admits,
+        signal: signal ?? lifetime.signal,
       });
     },
     droppedWork() {
@@ -1631,11 +2637,248 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         ? undefined
         : { since: units.droppedSince, openUnits: units.open };
     },
+    hasQueuedRetirements: () => retiring.length > 0,
+    async queueLeftoverRetirements() {
+      if (
+        sweepingLeftovers ||
+        datastoreProcessState().faultsForTesting?.retireNothing
+      ) {
+        return;
+      }
+      // an incomplete read model may not show a version another member holds
+      // at the number yet, so the retire would take it for a leftover
+      if (!readModel.isComplete() || readModel.rebuildInProgress()) return;
+      const recorded = readModel.queuedLeftovers(namespace).map((row) => ({
+        partition: row.partition,
+        name: row.name,
+        from: row.version,
+        recorded: true,
+      }));
+      const swept = readModel.leftoversSwept(namespace);
+      if (swept && recorded.length === 0) return;
+      // the outbox's rows are read once per namespace, for what an older swamp
+      // landed before it recorded leftovers itself
+      const fromOutbox = swept ? [] : await outbox.renumberedAway(namespace);
+      const seen = new Set<string>();
+      const candidates = [...recorded, ...fromOutbox].filter((found) => {
+        const key = `${found.partition}\0${found.name}\0${found.from}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      if (candidates.length === 0) {
+        readModel.markLeftoversSwept(namespace);
+        return;
+      }
+      const drop = (found: (typeof candidates)[number]) => {
+        if (!("recorded" in found)) return;
+        readModel.removeQueuedLeftover(namespace, {
+          partition: found.partition,
+          name: found.name,
+          version: found.from,
+        });
+      };
+      for (const found of candidates) {
+        // the landing queued it this command: a second entry counts its tries twice
+        if (
+          retiring.some((due) =>
+            due.namespace === namespace &&
+            due.partition.toString() === found.partition &&
+            due.name === found.name && due.version === found.from
+          )
+        ) {
+          continue;
+        }
+        let partition: PartitionKey;
+        try {
+          partition = PartitionKey.parse(found.partition);
+        } catch {
+          drop(found);
+          continue;
+        }
+        const dir = queuedVersionDir(partition, found.name, found.from);
+        if (dir === undefined) {
+          drop(found);
+          continue;
+        }
+        retiring.push({
+          namespace,
+          partition,
+          name: found.name,
+          version: found.from,
+          dir,
+          leftover: true,
+        });
+      }
+      sweepingLeftovers = true;
+    },
+    async queueTombstonedRetirements(until) {
+      if (
+        retiring.some((due) => due.tombstoned === true) ||
+        readModel.tombstonedVersionsSwept(namespace) ||
+        datastoreProcessState().faultsForTesting?.retireNothing
+      ) {
+        return;
+      }
+      const { dirs, finished } = await readModel.tombstonedVersionDirs(
+        namespace,
+        { signal: lifetime.signal, until },
+      );
+      if (
+        finished && dirs.length === 0 &&
+        !readModel.tombstonedLeftInWalk(namespace) &&
+        !readModel.tombstonedPending(namespace)
+      ) {
+        readModel.markTombstonedVersionsSwept(namespace);
+        readModel.clearTombstonedTries(namespace);
+        return;
+      }
+      // a teardown that skips or loses the retire leaves these due, and the
+      // walk has saved its place past them
+      for (const found of dirs) {
+        readModel.setTombstonedPending(namespace, found.dir, true);
+      }
+      for (const found of dirs) {
+        retiring.push({
+          namespace,
+          partition: found.partition,
+          name: found.name,
+          version: found.version,
+          dir: found.dir,
+          leftover: true,
+          tombstoned: true,
+        });
+      }
+      tombstonedWalked = finished;
+    },
+    async retireQueuedVersions(signal) {
+      const stop = signal ?? lifetime.signal;
+      let all = true;
+      let leftoversRemoved = 0;
+      let tombstonedRemoved = 0;
+      // a leftover left in place needs no recovery, so keeps no marker
+      let leftoversLeft = false;
+      let tombstonedLeft = false;
+      const keepTombstoned = (dir: string) => {
+        const tries = readModel.bumpTombstonedTries(namespace, dir);
+        if (tries < TOMBSTONED_MAX_TRIES) {
+          tombstonedLeft = true;
+          return;
+        }
+        if (tries === TOMBSTONED_MAX_TRIES) {
+          logger
+            .warn`Gave up removing ${dir}: ${tries} walks kept it, though a commit removed its files`;
+        }
+      };
+      // each leaves the list once handled, so an abort keeps the rest due;
+      // teardown is the one caller, so no two runs share the list
+      while (retiring.length > 0) {
+        const due = retiring[0];
+        try {
+          if (
+            await outbox.holdsQueuedVersion(
+              due.namespace,
+              due.partition.toString(),
+              due.name,
+              due.version,
+            )
+          ) {
+            if (due.tombstoned === true) {
+              readModel.setTombstonedPending(namespace, due.dir, false);
+              keepTombstoned(due.dir);
+            } else if (due.leftover === true) leftoversLeft = true;
+            else all = false;
+            retiring.shift();
+            continue;
+          }
+          const removed = await readModel.retireQueuedVersion(
+            due.namespace,
+            due.partition,
+            due,
+            { admits, signal: stop },
+          );
+          if (due.tombstoned === true) {
+            readModel.setTombstonedPending(namespace, due.dir, false);
+            if (removed > 0) tombstonedRemoved++;
+          } else {
+            readModel.removeQueuedLeftover(due.namespace, {
+              partition: due.partition.toString(),
+              name: due.name,
+              version: due.version,
+            });
+            if (due.leftover === true && removed > 0) leftoversRemoved++;
+          }
+        } catch (error) {
+          if (stop.aborted) throw error;
+          if (due.tombstoned === true) {
+            readModel.setTombstonedPending(namespace, due.dir, false);
+            keepTombstoned(due.dir);
+          } else {
+            const leftover = {
+              partition: due.partition.toString(),
+              name: due.name,
+              version: due.version,
+            };
+            let givenUp = false;
+            // the rest of the list still runs if the bookkeeping fails
+            try {
+              const tries = readModel.bumpQueuedLeftoverTries(
+                due.namespace,
+                leftover,
+              );
+              if (tries >= QUEUED_LEFTOVER_MAX_TRIES) {
+                readModel.removeQueuedLeftover(due.namespace, leftover);
+                givenUp = true;
+                logger
+                  .warn`Gave up removing ${due.dir}: ${tries} retires failed, though an offline write landed away from it`;
+              }
+            } catch (bookkeeping) {
+              logger
+                .debug`Counting a failed retire of ${due.dir} failed: ${bookkeeping}`;
+            }
+            if (!givenUp) {
+              if (due.leftover === true) leftoversLeft = true;
+              else all = false;
+            }
+          }
+          retiring.shift();
+          logger
+            .debug`Retiring ${due.dir}, renumbered when its offline write landed, failed: ${error}`;
+          continue;
+        }
+        retiring.shift();
+      }
+      if (leftoversRemoved > 0) {
+        logger
+          .info`Removed ${leftoversRemoved} versions an earlier swamp left at the numbers offline writes were queued under`;
+      }
+      // a sweep left undone is queued again by the next writing command
+      if (sweepingLeftovers && !leftoversLeft) {
+        readModel.markLeftoversSwept(namespace);
+      }
+      sweepingLeftovers = false;
+      if (tombstonedRemoved > 0) {
+        logger
+          .info`Removed ${tombstonedRemoved} versions whose files a commit had already removed`;
+      }
+      // a candidate kept by any command of this walk holds the flag back
+      if (tombstonedLeft) readModel.noteTombstonedLeft(namespace);
+      if (
+        tombstonedWalked && !readModel.tombstonedLeftInWalk(namespace) &&
+        !readModel.tombstonedPending(namespace)
+      ) {
+        readModel.markTombstonedVersionsSwept(namespace);
+        readModel.clearTombstonedTries(namespace);
+      }
+      tombstonedWalked = false;
+      return all;
+    },
     async recoverDroppedWork(signal) {
       const since = units.droppedSince;
       const generation = units.droppedGeneration;
       if (since === undefined) return "clean";
       if (units.open > 0) return "busy";
+      const peers = await options.peers?.();
       const recovery = readModel.recover(namespace, {
         since: recoverySince(since),
         admits,
@@ -1646,6 +2889,11 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         droppedDirs: [...units.droppedDirs.get(namespace) ?? []],
         // this process's own units, which all record their writes
         journaled: true,
+        ...(peers === undefined ? {} : {
+          instance: writerInstance(),
+          liveInstances: peers.live,
+          deadInstances: [...peers.dead, writerInstance()],
+        }),
         targeted: true,
       });
       units.recovering = recovery;
@@ -1661,11 +2909,43 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       }
       return "recovered";
     },
+    async restoreDroppedWrites(partition) {
+      const dropped = droppedOf(partition.toString());
+      if (dropped.length === 0) return "none";
+      const restore = async () => {
+        if (await mayStillLand(partition)) return "may-land";
+        const live = new Set((await options.peers?.())?.live ?? []);
+        const own = writerInstance();
+        const whole = await readModel.restoreDropped(
+          namespace,
+          partition,
+          [...new Set(dropped.flatMap((row) => row.paths))],
+          {
+            admits,
+            keeps: (scope) =>
+              scope.instance === own
+                ? units.openJournals.includes(scope.unitId)
+                : live.has(scope.instance),
+            signal: lifetime.signal,
+          },
+        );
+        return whole ? "restored" : "in-use";
+      };
+      const section = options.commitSection?.();
+      const outcome = section === undefined
+        ? await restore()
+        : await section(restore);
+      if (outcome === "restored") {
+        journal.forgetDropped(dropped.filter((row) => "id" in row));
+        unrecorded = unrecorded.filter((row) => !dropped.includes(row));
+      }
+      return outcome;
+    },
     forgetDroppedWork() {
       units.droppedSince = undefined;
       units.droppedDirs.clear();
     },
-    appendForwarded(forwarded) {
+    appendForwarded(forwarded, held) {
       const fence = options.writerFence?.();
       return appendForwardedCommit({
         sink,
@@ -1674,10 +2954,21 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         writer,
         signal: lifetime.signal,
         ...(fence === undefined ? {} : { fence }),
+        ...(held === undefined ? {} : { held }),
       }, forwarded);
+    },
+    holdPartitions(keys, fn) {
+      return partitionLocksOf(sink).hold(keys, fn);
     },
     engineFor(markDirty, runRepo, engineOptions = {}) {
       const fenced = () => {
+        const commitSection = options.commitSection?.();
+        if (commitSection !== undefined) {
+          return {
+            commitSection,
+            fenceNow: () => options.writerFence?.(),
+          };
+        }
         const fence = options.writerFence?.();
         return fence === undefined ? {} : { fence };
       };
@@ -1692,6 +2983,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         namespace: unitNamespace,
         writer,
         signal: lifetime.signal,
+        definitionNames,
         tracker,
         configEditBases,
         lastChangeOf: (partition: PartitionKey, key: string) =>
@@ -1701,6 +2993,40 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
             partition,
             key,
           ),
+        tombstonedSince: (
+          partition: PartitionKey,
+          key: string,
+          sinceMs: number,
+        ) =>
+          tombstonedSince(
+            commitStore,
+            unitNamespace.toString(),
+            partition,
+            key,
+            sinceMs,
+          ),
+        removedUnrecordedSince: async (
+          partition: PartitionKey,
+          versionDirs: readonly string[],
+          sinceMs: number,
+        ) => {
+          // a copy behind serve would miss the removal serve refused for
+          await serveCatchUp?.catchUpPartition(
+            unitNamespace.toString(),
+            partition,
+            lifetime.signal,
+          );
+          return await versionsGoneFromCheckout(
+            v3CacheRoot(repoDir, namespace),
+            await removedUnrecordedSince(
+              commitStore,
+              unitNamespace.toString(),
+              partition,
+              versionDirs,
+              sinceMs,
+            ),
+          );
+        },
         // a serve-mode commit records when it ran and serve's clock then, so
         // one queued offline is judged by when it ran
         ...(serveClient !== undefined && serveState !== undefined
@@ -1711,6 +3037,76 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
                 serveState.lastContact()?.clockOffsetMs,
           }
           : {}),
+      };
+      /** this behavior's own copies that are not under its id, by key */
+      const copiesByName = async (
+        partition: PartitionKey,
+      ): Promise<readonly string[]> => {
+        const { identity } = partition;
+        if (identity.kind !== "model") return [];
+        // the log's, as the read model learns of this process's commits only at
+        // its next catch-up
+        return (await commitStore.liveRecordKeys(
+          unitNamespace.toString(),
+          partition,
+          "definitions-evaluated/",
+        )).filter((key) => !key.endsWith(`/${identity.id}.yaml`));
+      };
+      /**
+       * removes the evaluated copies an older swamp kept under this behavior's
+       * names, on its own so a refusal never costs the run its data, and with no
+       * outbox so one that fails is never sent later: the next run tries again
+       */
+      const removeCopiesByName = async (
+        partition: PartitionKey,
+        fence: ReturnType<typeof fenced>,
+      ): Promise<void> => {
+        const { identity } = partition;
+        if (
+          identity.kind !== "model" ||
+          serveOfflineAt(options.datastorePath) !== undefined
+        ) return;
+        try {
+          const keys = await copiesByName(partition);
+          if (keys.length === 0) return;
+          // files first: while a record stands the next run tries again, but a
+          // file left with none would refuse every replay
+          for (const key of keys) {
+            const path = join(cacheRoot, ...key.split("/"));
+            if ((await readPriorFile(path))?.id === identity.id) {
+              await Deno.remove(path);
+            }
+          }
+          const changes = new ModelChanges(
+            ModelType.create(identity.type),
+            identity.id,
+          );
+          await partitionLocksOf(sink).hold(
+            [partitionLockKey(unitNamespace, partition)],
+            async (held) => {
+              const { outbox: _outbox, ...withoutOutbox } = sink;
+              const unit = createCommitLogUnitOfWork(() => Promise.resolve(), {
+                admits,
+                sink: withoutOutbox,
+                chunkStore,
+                namespace: unitNamespace,
+                writer,
+                signal: lifetime.signal,
+                held,
+                ...fence,
+              });
+              await unit.stageOps(
+                keys.map((key) =>
+                  changes.removeEvaluatedDefinition(RecordKey.create(key))
+                ),
+              );
+              await unit.commit();
+            },
+          );
+        } catch (error) {
+          logger
+            .debug`An older copy of ${partition.toString()}'s evaluation was not removed; its next run tries again: ${error}`;
+        }
       };
       // by root: in serve one engine flushes every run's own root
       const checkpointedAt = new WeakMap<UnitOfWork, number>();
@@ -1759,6 +3155,33 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
             | undefined;
           root?.acknowledgeRefusals(partitions);
         },
+        commitsInSections: () => options.commitSection?.() !== undefined,
+        openUnitSettlement(partitions, whenSettled, since) {
+          const root = commitLogRootFor(markDirty, currentUnitOfWork()) as
+            | CommitLogUnitOfWork
+            | undefined;
+          return root?.settlementOf(partitions, whenSettled, since) ??
+            "no-unit";
+        },
+        whenRunCommits(runId, fn) {
+          const unit = commitLogParentFor(markDirty, currentUnitOfWork()) as
+            | CommitLogUnitOfWork
+            | undefined;
+          if (unit === undefined) fn();
+          else unit.whenRunCommits(runId, fn);
+        },
+        openUnitRefusalCount() {
+          const root = commitLogRootFor(markDirty, currentUnitOfWork()) as
+            | CommitLogUnitOfWork
+            | undefined;
+          return root?.refusalCount() ?? 0;
+        },
+        openUnitKeptFor(partition) {
+          const root = commitLogRootFor(markDirty, currentUnitOfWork()) as
+            | CommitLogUnitOfWork
+            | undefined;
+          return root?.keptFor(partition) ?? false;
+        },
         lastCheckpointAt: () => {
           const root = commitLogRootFor(markDirty, currentUnitOfWork());
           return root === undefined ? undefined : checkpointedAt.get(root);
@@ -1792,10 +3215,26 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
                 );
                 continue;
               }
+              if (
+                refused && isNameRefusal(error) && serveCatchUp !== undefined
+              ) {
+                // the caller looks up what holds the name at serve
+                try {
+                  await catchUpFromServe(lifetime.signal, "write");
+                  for (const name of namesInChanges(changes)) {
+                    await definitionNames.catchUp(name, lifetime.signal);
+                  }
+                } catch (catchUpError) {
+                  // the refusal is what the user needs to see
+                  logger
+                    .debug`Catching up after a refused create failed: ${catchUpError}`;
+                }
+              }
               throw new AppendUnrecordedError(error, refused);
             }
           }
         },
+        admitsKey: admits,
         async storedVersion(partition, key) {
           // The commit store, not the read model, which applies this
           // process's own commits only at its next catch-up.
@@ -1806,6 +3245,12 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           );
           return sha256 === undefined ? "absent" : { sha256 };
         },
+        liveVersions: (partition, dataName) =>
+          commitStore.liveDataVersions(
+            unitNamespace.toString(),
+            partition,
+            dataName,
+          ),
         async staleConfigEdits(partition) {
           const ns = unitNamespace.toString();
           const stale = [];
@@ -1856,9 +3301,18 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           } finally {
             units.open--;
           }
-          return await runInCommitLogRoot<T>({ markDirty }, {
+          const evaluated = new Map<string, PartitionKey>();
+          const noteEvaluated = (changes: readonly TypedChange[]) => {
+            for (const change of changes) {
+              if (!changesEvaluatedCopy(change)) continue;
+              evaluated.set(change.partition.toString(), change.partition);
+            }
+          };
+          let view: CommitLogRoot | undefined;
+          const value = await runInCommitLogRoot<T>({ markDirty }, {
             ...unitOptions,
             ...fenced(),
+            onGroupLanded: (_partition, changes) => noteEvaluated(changes),
             ...(rootOptions.disposition !== undefined
               ? { disposition: rootOptions.disposition }
               : {}),
@@ -1871,9 +3325,28 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
               ? { onEnded: rootOptions.onEnded }
               : {}),
             ...(rootOptions.releaseWithEnd !== undefined
-              ? { endRelease: rootOptions.releaseWithEnd }
+              ? {
+                // the removal below needs the lease, so then the run's own
+                // release gives it back
+                endRelease: async () => {
+                  noteEvaluated(view?.stagedOps() ?? []);
+                  for (const partition of evaluated.values()) {
+                    if ((await copiesByName(partition)).length > 0) {
+                      return undefined;
+                    }
+                  }
+                  return rootOptions.releaseWithEnd!();
+                },
+              }
               : {}),
-          }, (root) => fn(root));
+          }, (root) => {
+            view = root;
+            return fn(root);
+          });
+          for (const partition of evaluated.values()) {
+            await removeCopiesByName(partition, fenced());
+          }
+          return value;
         },
       };
     },
@@ -1881,9 +3354,14 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       options.assertCopyCurrent?.();
       await options.assertCollectable?.();
       const sweeper = crypto.randomUUID();
+      // a staged name past the longest a unit retries names no chunk still to land
+      const stagedSince = clock().getTime() - OUTBOX_RETRY_BOUND_MS;
+      await outbox.pruneStagedChunks(stagedSince);
+      let lastBatch: SweepBatchStats | undefined;
       return await new ChunkCollector({
         // a chunk an outbox entry names is about to be committed, or was by a
-        // writer that died before its check
+        // writer that died before its check; a staged one, by a writer in
+        // another process that has not prepared yet
         commitStore: {
           async referencedChunks(ns, hashes, releasedSince) {
             const names = await commitStore.referencedChunks(
@@ -1891,8 +3369,14 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
               hashes,
               releasedSince,
             );
-            const rest = hashes.filter((hash) => !names.has(hash));
+            let rest = hashes.filter((hash) => !names.has(hash));
             for (const hash of await outbox.referencedChunks(ns, rest)) {
+              names.add(hash);
+            }
+            rest = rest.filter((hash) => !names.has(hash));
+            for (
+              const hash of await outbox.stagedChunks(ns, rest, stagedSince)
+            ) {
               names.add(hash);
             }
             return names;
@@ -1904,22 +3388,53 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           begin: () => outbox.beginSweep(sweeper, Date.now()),
           heartbeat: () => outbox.heartbeatSweep(sweeper, Date.now()),
           end: () => outbox.endSweep(sweeper),
-          // writers that may overlap a batch wait for it
-          async batch(run) {
-            const done = run();
-            const settled = done.then(() => {}, () => {});
-            datastoreProcessState().sweepBatches.set(outbox.path, settled);
-            try {
-              return await done;
-            } finally {
-              if (
-                datastoreProcessState().sweepBatches.get(outbox.path) ===
-                  settled
-              ) {
-                datastoreProcessState().sweepBatches.delete(outbox.path);
-              }
-            }
+          // writers in this process that may overlap a batch wait for it; a
+          // local writer's batch runs in a lease section, which a writer in
+          // another process waits for to prepare
+          batch(run) {
+            return withSpan(
+              "swamp.datastore.v3.chunks.sweep_batch",
+              {},
+              async (span) => {
+                const section = options.commitSection?.();
+                const done = section === undefined ? run() : section(run);
+                const settled = done.then(() => {}, () => {});
+                datastoreProcessState().sweepBatches.set(outbox.path, settled);
+                try {
+                  return await done;
+                } finally {
+                  if (
+                    datastoreProcessState().sweepBatches.get(outbox.path) ===
+                      settled
+                  ) {
+                    datastoreProcessState().sweepBatches.delete(outbox.path);
+                  }
+                  if (lastBatch !== undefined) {
+                    span.setAttributes({
+                      "swamp.datastore.v3.chunks.storage_calls":
+                        lastBatch.storageCalls,
+                      "swamp.datastore.v3.chunks.deleted": lastBatch.deleted,
+                      "swamp.datastore.v3.chunks.duration_ms":
+                        lastBatch.durationMs,
+                      "swamp.datastore.v3.chunks.carried": lastBatch.carried,
+                    });
+                    lastBatch = undefined;
+                  }
+                }
+              },
+            );
           },
+          batchDone: (stats) => {
+            lastBatch = stats;
+          },
+          // a writer in another process polls for the section: the pause
+          // outlasts its longest backoff, so it takes the section first
+          betweenBatches: () =>
+            options.commitSection?.() === undefined
+              ? Promise.resolve()
+              : new Promise<void>((resolve) =>
+                setTimeout(resolve, COMMIT_SECTION_LEASE_POLL.maxRetryMs + 25)
+              ),
         },
         ...(options.assertCopyCurrent !== undefined
           ? { assertMayDelete: options.assertCopyCurrent }
@@ -1935,8 +3450,14 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           : {}),
       });
     },
+    foldBehindReadModel() {
+      foldsBehindReadModel = true;
+    },
     compactIfDue(signal) {
       return compact(signal, clock());
+    },
+    compactHistoryNow(signal, onBatch) {
+      return compactRun(signal, clock(), undefined, onBatch);
     },
     async compactBefore(cutoff, signal) {
       const now = clock();
@@ -1973,6 +3494,16 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
   };
 }
 
+function changesEvaluatedCopy(change: TypedChange): boolean {
+  const kinds = "put" in change
+    ? [change.put.intent.kind]
+    : intentKindsOfOps([change.op]);
+  return kinds.some((kind) =>
+    kind === "evaluated-definition.save" ||
+    kind === "evaluated-definition.delete"
+  );
+}
+
 /**
  * what a setup that stopped after writing the marker leaves; a missing or blank
  * marker is taken only under a stricter check, so no datastore with history
@@ -1986,6 +3517,7 @@ export async function isFreshV3Skeleton(
     COMMITS_DB_FILE,
     `${COMMITS_DB_FILE}-wal`,
     `${COMMITS_DB_FILE}-shm`,
+    basename(commitsDbGatePath(COMMITS_DB_FILE)),
     "_blobs",
     // a writer's Litestream sidecar state, present only when replication is on
     replicationDirName(COMMITS_DB_FILE),
@@ -2082,23 +3614,19 @@ export function listV3Namespaces(
     if (error instanceof Deno.errors.NotFound) return [];
     throw error;
   }
-  return queryNamespaces(new DatabaseSync(path, { readOnly: true }));
+  return withGatedDatabase(path, { readOnly: true }, queryNamespaces);
 }
 
 function queryNamespaces(db: DatabaseSync): string[] {
-  try {
-    // A reader can meet a writer's lock while the WAL index is rebuilt.
-    db.exec("PRAGMA busy_timeout=5000");
-    // A partition head is written with every commit and never deleted, so
-    // it names each namespace that ever committed, compacted or not.
-    const rows = db.prepare(
-      "SELECT DISTINCT namespace FROM partition_heads WHERE namespace != '' " +
-        "ORDER BY namespace",
-    ).all() as { namespace: string }[];
-    return rows.map((row) => row.namespace);
-  } finally {
-    db.close();
-  }
+  // A reader can meet a writer's lock while the WAL index is rebuilt.
+  db.exec("PRAGMA busy_timeout=5000");
+  // A partition head is written with every commit and never deleted, so
+  // it names each namespace that ever committed, compacted or not.
+  const rows = db.prepare(
+    "SELECT DISTINCT namespace FROM partition_heads WHERE namespace != '' " +
+      "ORDER BY namespace",
+  ).all() as { namespace: string }[];
+  return rows.map((row) => row.namespace);
 }
 
 /**
@@ -2320,6 +3848,22 @@ export async function v3MarkerState(
   }
 }
 
+/**
+ * whether anything was committed to a v3 datastore: a commit, a compaction or a
+ * content chunk; read while holding its writer lock, so the answer stands
+ */
+export async function hasV3Commits(datastorePath: string): Promise<boolean> {
+  try {
+    for await (const _ of Deno.readDir(join(datastorePath, "_blobs"))) {
+      return true;
+    }
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+  const facts = readCommitLogFacts(join(datastorePath, COMMITS_DB_FILE));
+  return (facts.partitionHeads ?? 0) > 0 || facts.compactionPoint > 0;
+}
+
 interface CommitLogFacts {
   readonly schemaVersion: number;
   readonly partitionHeads: number | undefined;
@@ -2336,7 +3880,8 @@ interface CommitLogFacts {
  * read-only open refuses to do; its schema is never changed
  */
 function readCommitLogFacts(path: string): CommitLogFacts {
-  const db = new DatabaseSync(path);
+  const connection = openGatedDatabase(path);
+  const db = connection.db;
   try {
     db.exec("PRAGMA busy_timeout=5000");
     const schemaVersion =
@@ -2368,7 +3913,7 @@ function readCommitLogFacts(path: string): CommitLogFacts {
         get("PRAGMA journal_mode") === "wal");
     return { schemaVersion, partitionHeads, compactionPoint, unschemaed };
   } finally {
-    db.close();
+    connection.close();
   }
 }
 
@@ -2416,8 +3961,16 @@ const DIRECT_APPEND_BACKOFF_MS = 250;
  * a commit that may have landed is retried too: it lands the same bytes again;
  * serve unreachable is not retried, as the run stops at that commit
  */
-function isTransientAppendFailure(error: unknown): boolean {
+export function isTransientAppendFailure(error: unknown): boolean {
   if (fromUnreachableServe(error)) return false;
+  // serve holds it and could not confirm it, even when re-sent: a retry would
+  // append it again under a new txnId
+  if (
+    error instanceof MayLandLaterError &&
+    causedBy(error, ServeCommitMayLandError)
+  ) {
+    return false;
+  }
   if (isNetworkFailure(error) || error instanceof MayLandLaterError) {
     return true;
   }
@@ -2425,6 +3978,19 @@ function isTransientAppendFailure(error: unknown): boolean {
   const code = (error as { code?: unknown } | undefined)?.code;
   return code === V3_SERVE_UNREACHABLE_CODE ||
     code === V3_STORAGE_UNREACHABLE_CODE;
+}
+
+function causedBy(
+  error: Error,
+  type: abstract new (...args: never[]) => Error,
+): boolean {
+  let current: unknown = error.cause;
+  for (let depth = 0; depth < 8; depth++) {
+    if (current instanceof type) return true;
+    if (!(current instanceof Error)) return false;
+    current = current.cause;
+  }
+  return false;
 }
 
 function fromUnreachableServe(error: unknown): boolean {

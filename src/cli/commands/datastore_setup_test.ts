@@ -17,7 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
+import { outgoingBucket, parseSetupFormat } from "./datastore_setup.ts";
+import { UserError } from "../../domain/errors.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 
 await initializeLogging({});
@@ -72,4 +74,58 @@ Deno.test("datastoreSetupExtensionCommand has --timeout option", async () => {
     "sync timeout",
     "--timeout description should mention sync timeout",
   );
+});
+
+Deno.test("parseSetupFormat: an explicit --format is kept for every datastore type, so --format 2 is never read as no format", () => {
+  for (const type of ["filesystem", "@swamp/s3-datastore"]) {
+    assertEquals(parseSetupFormat(2, type), 2, type);
+    assertEquals(parseSetupFormat(3, type), 3, type);
+    assertEquals(parseSetupFormat(undefined, type), undefined, type);
+  }
+  assertThrows(() => parseSetupFormat(4, "filesystem"), UserError);
+});
+
+Deno.test("outgoingBucket: only an extension datastore has a cache and a namespace to move from", () => {
+  const bucket = {
+    type: "@swamp/s3-datastore",
+    config: { bucket: "b" },
+    datastorePath: "/remote",
+    cachePath: "/cache/r",
+    namespace: "infra",
+  };
+  assertEquals(outgoingBucket(bucket), {
+    outgoingCachePath: "/cache/r",
+    outgoingNamespace: "infra",
+  });
+  assertEquals(outgoingBucket({ ...bucket, cachePath: undefined }), {});
+  assertEquals(
+    outgoingBucket({ type: "filesystem", path: "/repo/.swamp" }),
+    {},
+  );
+});
+
+Deno.test("datastore setup extension: --format 3 through --server refuses before contacting the server, pointing at migrate-v3 where the repository is (swamp-club#5707)", async () => {
+  await initializeLogging({});
+  const { datastoreSetupCommand } = await import("./datastore_setup.ts");
+  const { assertRejects } = await import("@std/assert");
+  const { SERVED_DATASTORE_MOVE_CODE } = await import(
+    "../../domain/datastore/served_datastore_move.ts"
+  );
+  const extension = datastoreSetupCommand.getCommand("extension")!;
+  const error = await assertRejects(
+    () =>
+      extension.parse([
+        "@swamp/s3-datastore",
+        "--format",
+        "3",
+        "--config",
+        '{"bucket":"b"}',
+        // nothing listens here: a request would fail with a connection error
+        "--server",
+        "http://127.0.0.1:9",
+      ]),
+    UserError,
+  );
+  assertEquals(error.code, SERVED_DATASTORE_MOVE_CODE);
+  assertStringIncludes(error.message, "swamp datastore migrate-v3");
 });

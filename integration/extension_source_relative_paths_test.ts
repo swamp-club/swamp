@@ -26,6 +26,7 @@ import {
 } from "../src/infrastructure/persistence/swamp_sources_repository.ts";
 import { createLibSwampContext } from "../src/libswamp/context.ts";
 import { createSourceAddDeps, sourceAdd } from "../src/libswamp/sources/add.ts";
+import { createSourceRemoveDeps } from "../src/libswamp/sources/remove.ts";
 import {
   createSourceListDeps,
   sourceList,
@@ -150,12 +151,55 @@ Deno.test("relative sources: .. never mounts the parent of the git root", async 
   });
 });
 
-Deno.test("relative sources: a linked worktree resolves into the main checkout", async () => {
+Deno.test("relative sources: a linked worktree mounts its own copy of an in-tree source ahead of the main checkout's", async () => {
   await withLayout(async ({ ext, worktree }) => {
     const repo = join(worktree, "example");
     await writeSources(repo, ["../extensions/models"]);
     assertEquals(await resolveMountedSourceDirs(repo), [
+      join(worktree, "extensions", "models"),
       join(ext, "extensions", "models"),
+    ]);
+  });
+});
+
+Deno.test("relative sources: a linked worktree adds and mounts a source only its branch has", async () => {
+  await withLayout(async ({ worktree }) => {
+    const repo = join(worktree, "example");
+    await writeModel(join(repo, "branch-ext", "extensions", "models"));
+    assertEquals((await add(repo, "branch-ext")).kind, "completed");
+    assertEquals(await resolveMountedSourceDirs(repo), [
+      join(repo, "branch-ext", "extensions", "models"),
+    ]);
+    const [entry] = await list(repo);
+    assertEquals(entry.status, "valid");
+    assertEquals(entry.expandedPaths, [join(repo, "branch-ext")]);
+  });
+});
+
+Deno.test("relative sources: a linked worktree still mounts an untracked source only the main checkout has", async () => {
+  await withLayout(async ({ ext, worktree }) => {
+    const repo = join(worktree, "example");
+    await writeModel(join(ext, "example", "vendor", "extensions", "models"));
+    await writeSources(repo, ["vendor"]);
+    assertEquals(await resolveMountedSourceDirs(repo), [
+      join(ext, "example", "vendor", "extensions", "models"),
+    ]);
+    const [entry] = await list(repo);
+    assertEquals(entry.status, "valid");
+  });
+});
+
+Deno.test("relative sources: a linked worktree mounts a source outside the git tree from the main checkout", async () => {
+  await withLayout(async ({ root, ext }) => {
+    // One level deeper than the main checkout, so a worktree-relative ../..
+    // reaches the decoy rather than the sibling.
+    const worktree = join(root, "wts", "deep");
+    await git(ext, "worktree", "add", "--detach", worktree, "HEAD");
+    await writeModel(join(root, "wts", "sibling", "extensions", "models"));
+    const repo = join(worktree, "example");
+    await writeSources(repo, ["../../sibling"]);
+    assertEquals(await resolveMountedSourceDirs(repo), [
+      join(root, "sibling", "extensions", "models"),
     ]);
   });
 });
@@ -178,5 +222,61 @@ Deno.test("relative sources: add does not record a git-root-relative path", asyn
   await withLayout(async ({ repo }) => {
     assertEquals((await add(repo, "extensions/models")).kind, "error");
     assertEquals(await readSwampSources(repo), null);
+  });
+});
+
+Deno.test("relative sources: removing a source in a linked worktree purges both its worktree and main-checkout paths", async () => {
+  await withLayout(async ({ ext, worktree }) => {
+    const repo = join(worktree, "example");
+    const deps = await createSourceRemoveDeps(repo);
+    assertEquals(await deps.expandPath("../extensions/models"), [
+      join(ext, "extensions", "models"),
+      join(worktree, "extensions", "models"),
+    ]);
+  });
+});
+
+Deno.test("relative sources: a linked worktree still mounts a source vendored as a submodule it has not initialised", async () => {
+  await withLayout(async ({ root, ext }) => {
+    const vendored = join(root, "vendored");
+    await Deno.mkdir(vendored);
+    await writeModel(join(vendored, "extensions", "models"));
+    await git(vendored, "init");
+    await git(vendored, "add", ".");
+    await git(vendored, "commit", "-m", "init");
+    await git(
+      ext,
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      vendored,
+      "example/vendor-ext",
+    );
+    await git(ext, "commit", "-m", "vendor");
+    const worktree = join(root, "wt-sub");
+    await git(ext, "worktree", "add", "--detach", worktree, "HEAD");
+    const repo = join(worktree, "example");
+    await writeSources(repo, ["vendor-ext"]);
+    // git worktree add leaves the submodule's folder empty
+    assertEquals([...Deno.readDirSync(join(repo, "vendor-ext"))].length, 0);
+    assertEquals(await resolveMountedSourceDirs(repo), [
+      join(ext, "example", "vendor-ext", "extensions", "models"),
+    ]);
+    const [entry] = await list(repo);
+    assertEquals(entry.status, "valid");
+  });
+});
+
+Deno.test("relative sources: in a linked worktree source list shows every mounted copy, the worktree's first", async () => {
+  await withLayout(async ({ ext, worktree }) => {
+    const repo = join(worktree, "example");
+    await writeSources(repo, ["../extensions/models"]);
+    const [entry] = await list(repo);
+    assertEquals(entry.status, "valid");
+    assertEquals(entry.expandedPaths, [
+      join(worktree, "extensions", "models"),
+      join(ext, "extensions", "models"),
+    ]);
   });
 });

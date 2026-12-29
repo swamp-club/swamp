@@ -54,6 +54,8 @@ export interface NestedRunLinkDeps {
   signalWaits?: SignalWaitSupport;
 }
 
+export type ChildrenState = "finished" | "running" | "unread";
+
 export type ChildResolution =
   | {
     readonly kind: "resolved";
@@ -90,6 +92,7 @@ export type NestedWaitAction =
     readonly waitId: string;
     readonly deadline: string;
     readonly key?: string;
+    readonly scope?: string;
   }
   | { readonly kind: "resume"; readonly target: NestedRunTarget }
   | { readonly kind: "recover"; readonly target: NestedRunTarget }
@@ -269,6 +272,20 @@ export class NestedRunLink {
   }
 
   /**
+   * stricter than `childrenSettled`: a missing child or a broken link is
+   * `unread`, not finished, since a record not yet copied here reads as missing
+   */
+  async childrenState(parent: WorkflowRun): Promise<ChildrenState> {
+    let unread = false;
+    for (const wait of parent.findNestedWaits()) {
+      const resolved = await this.resolveChild(parent, wait);
+      if (resolved.kind !== "resolved") unread = true;
+      else if (!isFinishedRun(resolved.child)) return "running";
+    }
+    return unread ? "unread" : "finished";
+  }
+
+  /**
    * ending parent discards a wait below it as surely as ending the run that
    * holds it; only a child linked both ways is followed
    */
@@ -445,6 +462,9 @@ export class NestedRunLink {
         waitId: openWait.wait.id,
         deadline: openWait.wait.deadline,
         ...(openWait.wait.key !== undefined ? { key: openWait.wait.key } : {}),
+        ...(openWait.wait.scope !== undefined
+          ? { scope: openWait.wait.scope }
+          : {}),
       };
     }
 
@@ -475,6 +495,7 @@ function openWaitOnRecord(
       id: open.wait.id,
       deadline: open.wait.deadline.toISOString(),
       ...(open.wait.key !== undefined ? { key: open.wait.key } : {}),
+      ...(open.wait.scope !== undefined ? { scope: open.wait.scope } : {}),
     },
   };
 }
@@ -506,11 +527,9 @@ export function nestedWaitHint(action: NestedWaitAction): string {
         server(t)
       }'.`;
     case "recover":
-      // recover has no --server form: it rewrites the run file in place, so
-      // a serve-owned child is recovered from the server's repository.
-      return `Nested ${run} was interrupted: 'swamp workflow recover ${t.workflowName} --run ${t.runId}'${
-        t.serveOwned ? ", run in the server's repository" : ""
-      }.`;
+      return `Nested ${run} was interrupted: 'swamp workflow recover ${t.workflowName} --run ${t.runId}${
+        server(t)
+      }'.`;
     case "cancel":
       return `Nested ${run} can no longer be approved: the approval on step "${action.stepName}" timed out. ` +
         `Cancel it with 'swamp workflow cancel ${t.workflowName} --run ${t.runId}${

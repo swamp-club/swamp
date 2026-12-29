@@ -150,7 +150,7 @@ async function withForeignRecord(
     // Populated before the foreign row arrives, so no backfill from disk
     // replaces it — the state a repository is in after a catalog pull.
     repo.catalogStore.markPopulated();
-    repo.catalogStore.upsert(securityRow());
+    repo.catalogStore.bulkUpsertForeign("security", [securityRow()]);
     await repo.definitionRepo.save(
       type,
       Definition.create({
@@ -224,7 +224,7 @@ Deno.test("foreign content: a workflow run reads another namespace's attributes"
 
 Deno.test("foreign content: workflow evaluate saves another namespace's attribute", async () => {
   await withForeignRecord(async ({ dir, resolver, repo, fetcher }) => {
-    repo.catalogStore.upsert(securityRow("second"));
+    repo.catalogStore.bulkUpsertForeign("security", [securityRow("second")]);
     await repo.workflowRepo.save(Workflow.create({
       name: "reads-security",
       jobs: [Job.create({

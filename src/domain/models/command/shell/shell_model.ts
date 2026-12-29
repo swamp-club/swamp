@@ -22,6 +22,7 @@ import { ModelType } from "../../model_type.ts";
 import {
   type DataHandle,
   type DataSpliceArgs,
+  type DataWriter,
   defineModel,
   type MethodContext,
   type MethodResult,
@@ -33,7 +34,17 @@ import type { SecretBagRegistry } from "../../../vaults/secret_bag_registry.ts";
 import { secretOccurrencesOf } from "../../../vaults/secret_occurrences.ts";
 import { coerceMethodArgs } from "../../zod_type_coercion.ts";
 import { SecretDestinationRefusedError } from "../../secret_destinations.ts";
-import { executeProcess } from "../../../../infrastructure/process/process_executor.ts";
+import {
+  executeProcess,
+  STDOUT_SPOOL_PAST_BYTES,
+  stdoutSpoolDir,
+} from "../../../../infrastructure/process/process_executor.ts";
+import {
+  isLongTextSource,
+  type LongTextSource,
+  readLongText,
+  streamsLongText,
+} from "../../long_text_source.ts";
 import { withSpan } from "../../../../infrastructure/tracing/mod.ts";
 import {
   createSafeMethodEnv,
@@ -42,6 +53,27 @@ import {
 import { processLockHolderMarker } from "../../../datastore/lock_holder_marker.ts";
 import { traceHeadersToEnv } from "../../execution_envelope.ts";
 import { selectShellStrategy } from "./shell_strategy.ts";
+import {
+  NESTED_GATE_PASS_ENV,
+  nestedGatePassSecrets,
+} from "../../../auth/nested_gate_pass.ts";
+import { OutputMask } from "../../../secrets/output_mask.ts";
+import { SecretRedactor } from "../../../secrets/secret_redactor.ts";
+import {
+  CONTENT_REF_KIND_SHELL_STDOUT,
+  type ContentRef,
+  ContentRefError,
+  digestStream,
+  formatStoredLog,
+  serializeContentRef,
+} from "../../../data/log_content_ref.ts";
+import {
+  ContentRefNotStampedError,
+  referencedChecksum,
+  SENSITIVE_FIELDS_TAG,
+  STAMP_CONTENT_REF,
+  stampsContentRef,
+} from "../../data_writer.ts";
 import {
   placeShellData,
   shellDialectFor,
@@ -242,24 +274,65 @@ function assertNoNulInEnvironment(
   }
 }
 
+/**
+ * a command prints what it is given, so what this one stores masks every vault
+ * value it was given, marked or not; scoped to this execution, as another
+ * step's output may hold the same text as plain data
+ */
+function secretsPlacedIn(
+  args: ShellInputAttributes,
+  context: MethodContext,
+): SecretRedactor {
+  const placed = new SecretRedactor();
+  if (!context.redactor) return placed;
+  const { run, env } = context.unresolvedMethodArgs ?? {};
+  for (const value of context.vaultSecrets?.valuesIn([run, env]) ?? []) {
+    placed.addSecret(value);
+  }
+  // a calling behavior passes values, not references to them
+  if (context.calledBy !== undefined) {
+    for (const text of [args.run, ...Object.values(args.env ?? {})]) {
+      for (const value of context.redactor.shownSecretsIn(text)) {
+        placed.addSecret(value);
+      }
+    }
+  }
+  return placed;
+}
+
 async function executeCommand(
   args: ShellInputAttributes,
   context: MethodContext,
 ): Promise<MethodResult> {
-  let stdout = "";
+  let stdout: string | LongTextSource = "";
+  let spool: AsyncDisposable | undefined;
   let stderr = "";
   let exitCode = 0;
   let durationMs = 0;
   let stoppedByCancel = false;
 
-  const redact = (text: string) =>
-    context.redactor?.hasSecrets ? context.redactor.redact(text) : text;
+  let shellEnv = args.env ?? {};
+  // the step still gets the pass, for a swamp it starts, but nothing it prints
+  // may record it
+  const passValue = shellEnv[NESTED_GATE_PASS_ENV] ??
+    Deno.env.get(NESTED_GATE_PASS_ENV);
+  const outputMask = passValue === undefined
+    ? undefined
+    : OutputMask.of(nestedGatePassSecrets(passValue));
+  const placed = secretsPlacedIn(args, context);
+  const masksStored = () =>
+    placed.hasStoredSecrets || context.redactor?.hasStoredSecrets === true;
+  const redact = (text: string) => {
+    const redacted = context.redactor && masksStored()
+      ? context.redactor.redactStored(text, placed)
+      : text;
+    return outputMask ? outputMask.mask(redacted) : redacted;
+  };
 
   // sentinels become env var references and raw values go via the process
   // environment, so the shell never parses secret content; done before the lock
   // hand-off so a refusal writes no result
   let shellCommand = args.run;
-  let shellEnv = args.env ?? {};
   let envNames: ReadonlyMap<string, string> = new Map();
   const secretBag = context.vaultSecrets;
   if (secretBag?.resolvesAny && context.unresolvedMethodArgs) {
@@ -319,6 +392,16 @@ async function executeCommand(
     () => processLockHolderMarker.beginChildHandOff(),
   );
 
+  // redaction needs the whole string, and only the in-process writer stores a
+  // spool; a remote worker's or a wrapped writeResource never carries the mark
+  const spoolStdout = !masksStored() &&
+      streamsLongText(context.writeResource)
+    ? {
+      dir: stdoutSpoolDir(context.repoDir),
+      pastBytes: STDOUT_SPOOL_PAST_BYTES,
+    }
+    : undefined;
+
   try {
     const invocation = shellStrategy.buildInvocation(shellCommand);
     // This execution's own trace context and held locks override whatever
@@ -343,12 +426,20 @@ async function executeCommand(
           signal: context.signal,
           logger: context.logger,
           redactor: context.redactor,
+          outputMask,
           terminateProcessTree: true,
           normalizeCrlf: shellStrategy.normalizesCrlfOutput,
+          spoolStdout,
         }),
     );
 
-    stdout = redact(result.stdout);
+    spool = result.stdoutSpool;
+    // a secret registered while the command ran is redacted from the whole string
+    stdout = result.stdoutSpool === undefined
+      ? redact(result.stdout)
+      : masksStored() || result.stdoutSpoolNeedsMask
+      ? redact(readLongText(result.stdoutSpool))
+      : result.stdoutSpool;
     stderr = redact(result.stderr);
     exitCode = result.exitCode;
     durationMs = result.durationMs;
@@ -359,6 +450,35 @@ async function executeCommand(
     stoppedByCancel = context.signal.aborted;
   }
 
+  try {
+    return await writeOutputs(
+      args,
+      context,
+      { exitCode, durationMs, stdout, stderr, stoppedByCancel },
+      lockHandOff,
+      redact,
+      masksStored,
+    );
+  } finally {
+    await spool?.[Symbol.asyncDispose]();
+  }
+}
+
+async function writeOutputs(
+  args: ShellInputAttributes,
+  context: MethodContext,
+  outcome: {
+    exitCode: number;
+    durationMs: number;
+    stdout: string | LongTextSource;
+    stderr: string;
+    stoppedByCancel: boolean;
+  },
+  lockHandOff: { end(signal?: AbortSignal): Promise<void> },
+  redact: (text: string) => string,
+  masksStored: () => boolean,
+): Promise<MethodResult> {
+  const { exitCode, durationMs, stdout, stderr, stoppedByCancel } = outcome;
   // take the locks back before writing under them; a cancel-stopped command
   // does not wait for work still under them, one that finished first does, so a
   // later cancel keeps its output
@@ -380,15 +500,6 @@ async function executeCommand(
     stderr,
   };
 
-  const outputLogParts: string[] = [];
-  if (stdout) {
-    outputLogParts.push(`[stdout]\n${stdout}`);
-  }
-  if (stderr) {
-    outputLogParts.push(`[stderr]\n${stderr}`);
-  }
-  const outputLogContent = outputLogParts.join("\n");
-
   const resultHandle = await context.writeResource!(
     "result",
     "result",
@@ -396,7 +507,17 @@ async function executeCommand(
   );
 
   const logWriter = context.createFileWriter!("log", "log");
-  const logHandle = await logWriter.writeText(outputLogContent);
+  // the writer redacts the result's JSON text again, so its stdout can differ
+  const storedLog = masksStored() ? undefined : await referencingLog(
+    context,
+    resultHandle,
+    logWriter,
+    stdout,
+    stderr,
+  );
+  const logHandle = storedLog === undefined
+    ? await logWriter.writeStream(outputLogStream(stdout, stderr))
+    : await writeReferencingLog(context, logWriter, storedLog, stdout, stderr);
 
   if (exitCode !== 0 && !args.ignoreExitCode) {
     // the handles ride on the error; the execution service turns them into data
@@ -413,6 +534,161 @@ async function executeCommand(
   return { dataHandles: [resultHandle, logHandle] };
 }
 
+/** stdout at or below this many UTF-8 bytes stays inline in the log */
+export const STORED_LOG_PAST_BYTES = 64 * 1024;
+
+/**
+ * the stored log pointing at the result's stdout, with the writer stamped;
+ * undefined writes the whole log, as a writer that cannot stamp, a result
+ * without a checksum or a sensitive result could never be resolved
+ */
+async function referencingLog(
+  context: MethodContext,
+  result: DataHandle,
+  writer: DataWriter,
+  stdout: string | LongTextSource,
+  stderr: string,
+): Promise<Uint8Array | undefined> {
+  if (!stampsContentRef(writer)) return undefined;
+  if (Object.hasOwn(result.tags, SENSITIVE_FIELDS_TAG)) return undefined;
+  if (!utf8LengthExceeds(stdout, STORED_LOG_PAST_BYTES)) return undefined;
+  const sha256 = await referencedChecksum(
+    context.dataRepository,
+    context.modelType,
+    context.modelId,
+    result,
+  );
+  if (sha256 === undefined) return undefined;
+  const logical = await digestStream(outputLogStream(stdout, stderr));
+  const ref: ContentRef = {
+    kind: CONTENT_REF_KIND_SHELL_STDOUT,
+    modelType: context.modelType.normalized,
+    modelId: context.modelId,
+    dataId: result.dataId,
+    name: result.name,
+    version: result.version,
+    sha256,
+    logicalSize: logical.size,
+    logicalSha256: logical.sha256,
+  };
+  let stored: Uint8Array;
+  try {
+    stored = formatStoredLog(ref, stderr, context.definition.name);
+  } catch (error) {
+    if (error instanceof ContentRefError) return undefined;
+    throw error;
+  }
+  writer[STAMP_CONTENT_REF](serializeContentRef(ref));
+  return stored;
+}
+
+/** a store that took the open without the reference gets the whole inline log */
+async function writeReferencingLog(
+  context: MethodContext,
+  writer: DataWriter,
+  storedLog: Uint8Array,
+  stdout: string | LongTextSource,
+  stderr: string,
+): Promise<DataHandle> {
+  try {
+    return await writer.writeAll(storedLog);
+  } catch (error) {
+    if (!(error instanceof ContentRefNotStampedError)) throw error;
+    return await context.createFileWriter!("log", "log").writeStream(
+      outputLogStream(stdout, stderr),
+    );
+  }
+}
+
+/** counts encoded bytes up to the limit, never encoding the text */
+function utf8LengthExceeds(
+  text: string | LongTextSource,
+  limit: number,
+): boolean {
+  if (isLongTextSource(text)) return text.byteLength > limit;
+  // every UTF-16 unit encodes to at least one byte
+  if (text.length > limit) return true;
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i);
+    if (unit < 0x80) bytes += 1;
+    else if (unit < 0x800) bytes += 2;
+    else if (
+      isHighSurrogate(unit) && i + 1 < text.length &&
+      isLowSurrogate(text.charCodeAt(i + 1))
+    ) {
+      bytes += 4;
+      i++;
+    } else bytes += 3;
+    if (bytes > limit) return true;
+  }
+  return false;
+}
+
+/** UTF-16 units encoded at a time, so the log never holds a second whole copy of the output */
+export const OUTPUT_LOG_SLICE_UNITS = 1024 * 1024;
+
+/**
+ * the bytes of `[stdout]\n<stdout>\n[stderr]\n<stderr>`, an empty stream
+ * leaving its section out, one slice at a time
+ */
+export function outputLogStream(
+  stdout: string | LongTextSource,
+  stderr: string,
+  sliceUnits: number = OUTPUT_LOG_SLICE_UNITS,
+): ReadableStream<Uint8Array> {
+  const sections: (string | LongTextSource)[] = [];
+  const stdoutUnits = isLongTextSource(stdout) ? stdout.units : stdout.length;
+  if (stdoutUnits > 0) sections.push("[stdout]\n", stdout);
+  if (stderr) {
+    sections.push(sections.length > 0 ? "\n[stderr]\n" : "[stderr]\n", stderr);
+  }
+  // two units, so a slice ending on a high surrogate still moves forward
+  const units = Math.max(2, sliceUnits);
+  const encoder = new TextEncoder();
+  const slices = (function* (): Generator<string> {
+    for (const section of sections) {
+      yield* isLongTextSource(section)
+        ? section.textSlices(units)
+        : slicesOf(section, units);
+    }
+  })();
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      const next = slices.next();
+      if (next.done) controller.close();
+      else controller.enqueue(encoder.encode(next.value));
+    },
+  });
+}
+
+function* slicesOf(text: string, units: number): Generator<string> {
+  let offset = 0;
+  while (offset < text.length) {
+    let end = Math.min(text.length, offset + units);
+    // a pair split across slices would encode as two U+FFFD
+    if (end < text.length && isHighSurrogate(text.charCodeAt(end - 1))) end--;
+    yield text.slice(offset, end);
+    offset = end;
+  }
+}
+
+function isHighSurrogate(unit: number): boolean {
+  return unit >= 0xd800 && unit <= 0xdbff;
+}
+
+function isLowSurrogate(unit: number): boolean {
+  return unit >= 0xdc00 && unit <= 0xdfff;
+}
+
+export const SHELL_LOG_VERSION_LIMIT = 10;
+
+/**
+ * a released swamp's GC has no pin, so the result keeps more versions than the
+ * log and such a GC reaches a referenced result only after its log
+ */
+export const SHELL_RESULT_VERSION_LIMIT = SHELL_LOG_VERSION_LIMIT + 5;
+
 export const shellModel: ModelDefinition = defineModel({
   type: SHELL_MODEL_TYPE,
   version: "2026.02.09.1",
@@ -422,7 +698,7 @@ export const shellModel: ModelDefinition = defineModel({
         "Shell command execution result (exit code, timing, command)",
       schema: ShellDataAttributesSchema,
       lifetime: "infinite",
-      garbageCollection: 10,
+      garbageCollection: SHELL_RESULT_VERSION_LIMIT,
     },
   },
   files: {
@@ -430,7 +706,7 @@ export const shellModel: ModelDefinition = defineModel({
       description: "Shell command output (stdout and stderr)",
       contentType: "text/plain",
       lifetime: "infinite",
-      garbageCollection: 10,
+      garbageCollection: SHELL_LOG_VERSION_LIMIT,
       streaming: true,
     },
   },

@@ -51,19 +51,26 @@ import {
   createWorkflowRunClaims,
   createWorkflowRunLock,
   datastoreGlobalLockOptions,
+  detachedUploads,
   type DrainWaits,
   ensureManagedConfigBase,
   flushSinglePhasePush,
   flushTwoPhasePush,
+  localCacheComplete,
   type LockProgressWriter,
+  managedConfigResolutionFailure,
   ManagedConfigUnresolvedError,
+  MODEL_LOCK_HEAD_MAX_BACKOFF_MS,
   MODEL_LOCK_MAX_BACKOFF_MS,
   MODEL_LOCK_RETRY_INTERVAL_MS,
+  peekRepoDatastoreEngine,
   type PerModelLockScan,
+  pushOverrunHoldMs,
   reclaimModelLocks,
   requireInitializedRepo,
   requireInitializedRepoReadOnly,
   requireInitializedRepoUnlocked,
+  requireRepoMarker,
   resolveContinuationClaims,
   resolveDatastoreForRepo,
   resolveManagedConfigPaths,
@@ -111,6 +118,8 @@ import {
   getRegisteredLockKeys,
 } from "../infrastructure/persistence/datastore_sync_coordinator.ts";
 import { FileLock } from "../infrastructure/persistence/file_lock.ts";
+import { localProcess } from "../infrastructure/datastore_v3/process_identity.ts";
+import type { ProcessIdentity } from "../domain/datastore_v3/process_liveness.ts";
 import {
   assertPathEquals,
   withMockedEnv,
@@ -688,6 +697,28 @@ Deno.test("resolveDatastoreForRepo - orphaned .swamp/ without marker reports dis
   });
 });
 
+Deno.test("repo openers refuse a .swamp.yaml without settings instead of using the local datastore", async () => {
+  await withTempDir(async (dir) => {
+    await ensureDir(join(dir, ".swamp"));
+    const options = { repoDir: dir, outputMode: "json" as const };
+    for (const content of ["", "# nothing set\n", "{}\n", "- a\n"]) {
+      await Deno.writeTextFile(join(dir, ".swamp.yaml"), content);
+      for (
+        const open of [
+          () => resolveDatastoreForRepo(dir),
+          () => requireRepoMarker(dir),
+          () => requireInitializedRepo(options),
+          () => requireInitializedRepoReadOnly(options),
+          () => requireInitializedRepoUnlocked(options),
+        ]
+      ) {
+        const error = await assertRejects(open, UserError, "holds no settings");
+        assertStringIncludes(error.message, ".swamp.yaml");
+      }
+    }
+  });
+});
+
 Deno.test("requireInitializedRepoUnlocked - returns context with datastoreConfig", async () => {
   await withTempDir(async (dir) => {
     await initializeRepo(dir);
@@ -940,6 +971,34 @@ Deno.test("createModelLock - on a durable v3 filesystem datastore that may keep 
       // Every data key is committed, so replay recreates the directories.
       assertEquals(await syncs({ durable: true }), false);
     });
+  });
+});
+
+Deno.test("createModelLock - queues waiters in arrival order only on a v3 filesystem datastore", async () => {
+  await withTempDir(async (dir) => {
+    const lockOf = async (config: DatastoreConfig) =>
+      (await createModelLock(config, "aws-ec2", "my-server")) as FileLock;
+    const v3 = await lockOf({ type: "filesystem", path: dir, format: 3 });
+    assertEquals(v3.fairQueue, true);
+    assertEquals(v3.headMaxBackoffMs, MODEL_LOCK_HEAD_MAX_BACKOFF_MS);
+    assertEquals(v3.maxBackoffMs, MODEL_LOCK_MAX_BACKOFF_MS);
+    for (
+      const config of [
+        { type: "filesystem", path: dir },
+        { type: "filesystem", path: dir, format: 2 },
+      ] as const
+    ) {
+      const lock = await lockOf(config);
+      assertEquals(lock.fairQueue, false, JSON.stringify(config));
+      assertEquals(lock.headMaxBackoffMs, MODEL_LOCK_MAX_BACKOFF_MS);
+    }
+    await initializeRepo(dir);
+    const { datastoreConfig } = await resolveDatastoreForRepo(dir);
+    const runLock = await createWorkflowRunLock(
+      datastoreConfig,
+      crypto.randomUUID(),
+    );
+    assertEquals((runLock as FileLock).fairQueue, false);
   });
 });
 
@@ -4890,6 +4949,210 @@ Deno.test("ensureManagedConfigBase: an unloadable datastore leaves the fallback 
   );
 });
 
+async function writeMemberMarker(
+  dir: string,
+  datastore: RepoMarkerData["datastore"],
+): Promise<RepoMarkerData> {
+  await initializeRepo(dir);
+  const repoPath = RepoPath.create(dir);
+  const markers = new RepoMarkerRepository();
+  const marker = await markers.read(repoPath);
+  const member: RepoMarkerData = {
+    ...marker!,
+    datastore,
+    serverAddress: "http://serve.test:9090",
+  };
+  await markers.write(repoPath, member);
+  return member;
+}
+
+function memberEnv(dir: string): Record<string, string | undefined> {
+  return {
+    SWAMP_SERVE_URL: undefined,
+    SWAMP_SERVER_URL: undefined,
+    SWAMP_SERVER_TOKEN: undefined,
+    SWAMP_SERVER_TOKEN_FILE: undefined,
+    SWAMP_DATASTORE: undefined,
+    SWAMP_CONFIG_DIR: join(dir, "config"),
+  };
+}
+
+async function fullOpenConfigBase(dir: string): Promise<string> {
+  const { datastoreConfig } = await resolveDatastoreForRepo(dir);
+  return new DefaultDatastorePathResolver(dir, datastoreConfig).resolvePath(
+    "config",
+  );
+}
+
+async function peekAs(
+  dir: string,
+  commandPath: readonly string[],
+  env: Record<string, string | undefined> = {},
+): Promise<{ engine: string; fetches: number }> {
+  setServeUpstreamCommandPath(commandPath);
+  try {
+    const { result, calls } = await withMockedFetch(
+      () => new Response("serve was asked", { status: 500 }),
+      () =>
+        withMockedEnv(
+          { ...memberEnv(dir), ...env },
+          () => peekRepoDatastoreEngine(dir),
+        ),
+    );
+    return { engine: result, fetches: calls.length };
+  } finally {
+    resetServeUpstreamCommandPath();
+  }
+}
+
+Deno.test("peekRepoDatastoreEngine: a team member checkout is v3 though its storage is not on this machine (swamp-club#6439)", async () => {
+  for (
+    const datastore of [
+      { type: "filesystem", path: "missing-store", format: 3 },
+      { type: `@test/absent-${crypto.randomUUID()}`, config: {}, format: 3 },
+    ] as RepoMarkerData["datastore"][]
+  ) {
+    await withTempDir(async (dir) => {
+      await writeMemberMarker(dir, datastore);
+      assertEquals(
+        await peekAs(dir, ["behavior", "reconnect"]),
+        { engine: "v3", fetches: 0 },
+        datastore?.type,
+      );
+    });
+  }
+});
+
+Deno.test("peekRepoDatastoreEngine: serve decides only for a format-3 checkout whose command goes through it (swamp-club#6439)", async () => {
+  await withTempDir(async (dir) => {
+    const store = { type: "filesystem", path: join(dir, "missing-store") };
+    const reconnect = ["behavior", "reconnect"];
+    await writeMemberMarker(dir, { ...store, format: 3 });
+    const v2 = { engine: "v2", fetches: 0 };
+    assertEquals(await peekAs(dir, ["datastore", "migrate-index"]), v2);
+    assertEquals(
+      await peekAs(dir, reconnect, {
+        SWAMP_DATASTORE: `filesystem:${join(dir, "override-store")}`,
+      }),
+      v2,
+    );
+  });
+  await withTempDir(async (dir) => {
+    await writeMemberMarker(dir, {
+      type: "filesystem",
+      path: join(dir, "missing-store"),
+    });
+    assertEquals(
+      await peekAs(dir, ["behavior", "reconnect"]),
+      { engine: "v2", fetches: 0 },
+    );
+  });
+});
+
+for (
+  const [label, outsidePath] of [
+    ["a missing", (base: string) => join(base, "missing", ".swamp")],
+    ["an empty", (base: string) => join(base, "outside-empty")],
+  ] as const
+) {
+  Deno.test(`ensureManagedConfigBase: a team member checkout with ${label} datastore path outside it keeps the lockfile in the full open's config base`, async () => {
+    await withTempDir(async (base) => {
+      const dir = join(base, "member");
+      await ensureDir(dir);
+      const path = outsidePath(base);
+      if (label === "an empty") await ensureDir(path);
+      const marker = await writeMemberMarker(dir, {
+        type: "filesystem",
+        path,
+        format: 3,
+        managedConfig: true,
+      });
+      setServeUpstreamCommandPath(["extension", "pull"]);
+      try {
+        await withMockedEnv(memberEnv(base), async () => {
+          assertEquals(await ensureManagedConfigBase(dir, marker), true);
+          const { lockfilePath } = resolveManagedConfigPaths(dir, marker);
+          const configBase = await fullOpenConfigBase(dir);
+          assertPathEquals(configBase, join(dir, ".swamp", "config"));
+          assertPathEquals(
+            lockfilePath,
+            join(configBase, "upstream_extensions.json"),
+          );
+        });
+      } finally {
+        resetServeUpstreamCommandPath();
+      }
+      await flushDatastoreSync();
+    });
+  });
+}
+
+Deno.test("ensureManagedConfigBase: a format-3 checkout with a serve address under SWAMP_DATASTORE keeps the override's config base", async () => {
+  await withTempDir(async (base) => {
+    const dir = join(base, "member");
+    await ensureDir(dir);
+    const marker = await writeMemberMarker(dir, {
+      type: "filesystem",
+      path: join(base, "missing", ".swamp"),
+      format: 3,
+      managedConfig: true,
+    });
+    const override = join(base, "override-store");
+    setServeUpstreamCommandPath(["extension", "pull"]);
+    try {
+      await withMockedEnv(
+        { ...memberEnv(base), SWAMP_DATASTORE: `filesystem:${override}` },
+        async () => {
+          assertEquals(await ensureManagedConfigBase(dir, marker), true);
+          const { lockfilePath } = resolveManagedConfigPaths(dir, marker);
+          assertPathEquals(
+            lockfilePath,
+            join(override, "config", "upstream_extensions.json"),
+          );
+        },
+      );
+    } finally {
+      resetServeUpstreamCommandPath();
+    }
+    await flushDatastoreSync();
+  });
+});
+
+Deno.test("ensureManagedConfigBase: a format-3 checkout without a serve address keeps its datastore's config base", async () => {
+  await withTempDir(async (base) => {
+    const dir = join(base, "solo");
+    await ensureDir(dir);
+    const store = join(base, "missing", ".swamp");
+    await initializeRepo(dir);
+    const repoPath = RepoPath.create(dir);
+    const markers = new RepoMarkerRepository();
+    const marker: RepoMarkerData = {
+      ...(await markers.read(repoPath))!,
+      datastore: {
+        type: "filesystem",
+        path: store,
+        format: 3,
+        managedConfig: true,
+      },
+    };
+    await markers.write(repoPath, marker);
+    setServeUpstreamCommandPath(["extension", "pull"]);
+    try {
+      await withMockedEnv(memberEnv(base), async () => {
+        assertEquals(await ensureManagedConfigBase(dir, marker), true);
+        const { lockfilePath } = resolveManagedConfigPaths(dir, marker);
+        assertPathEquals(
+          lockfilePath,
+          join(store, "config", "upstream_extensions.json"),
+        );
+      });
+    } finally {
+      resetServeUpstreamCommandPath();
+    }
+    await flushDatastoreSync();
+  });
+});
+
 Deno.test("assertManagedConfigWritable: throws a typed error for an unresolved extension datastore", async () => {
   const repo = resolve(`/repo-guard-${crypto.randomUUID()}`);
   const type = `@t${crypto.randomUUID().slice(0, 8)}/ds`;
@@ -4917,6 +5180,39 @@ Deno.test("assertManagedConfigWritable: throws a typed error for an unresolved e
       "automatically",
   );
   assertEquals(caught.message.includes("Available types"), false);
+});
+
+Deno.test("managedConfigResolutionFailure: names the last failure until the base resolves", async () => {
+  const repo = resolve(`/repo-reason-${crypto.randomUUID()}`);
+  const marker = managedMarker(`@t${crypto.randomUUID().slice(0, 8)}/ds`);
+  assertEquals(managedConfigResolutionFailure(repo), undefined);
+  // a type that did not load gives no reason: the caller reports the tree
+  await ensureManagedConfigBase(repo, marker, undefined, {
+    autoResolve: false,
+  });
+  assertEquals(managedConfigResolutionFailure(repo), undefined);
+  const failing = {
+    resolvePath: (): string => {
+      throw new Error("config rejected.");
+    },
+    localPath: () => "",
+    datastorePath: () => "",
+    isDatastoreSubdir: () => false,
+    isExcluded: () => false,
+    config: () => ({ type: "filesystem", path: "/cache" }) as DatastoreConfig,
+  };
+  assertEquals(await ensureManagedConfigBase(repo, marker, failing), false);
+  assertEquals(managedConfigResolutionFailure(repo), "config rejected");
+  const resolver = {
+    resolvePath: (subdir: string) => join("/cache/ns", subdir),
+    localPath: () => "",
+    datastorePath: () => "",
+    isDatastoreSubdir: () => false,
+    isExcluded: () => false,
+    config: () => ({ type: "filesystem", path: "/cache" }) as DatastoreConfig,
+  };
+  assertEquals(await ensureManagedConfigBase(repo, marker, resolver), true);
+  assertEquals(managedConfigResolutionFailure(repo), undefined);
 });
 
 Deno.test("assertManagedConfigWritable: drops the legacy s3 pull hint from the reason", async () => {
@@ -5070,12 +5366,14 @@ async function withRecordingAutoResolver(
       },
       extensionInstaller: {
         inspectInstallation: () => Promise.resolve({ state: "missing" }),
-        install: () => Promise.resolve(null),
+        install: () => Promise.resolve({ kind: "none" as const }),
         hotLoadModels: () => Promise.resolve(0),
         hotLoadVaults: () => Promise.resolve(),
         hotLoadDatastores: () => Promise.resolve(),
         hotLoadWebhooks: () => Promise.resolve(),
-        failedLocalSourceMatchesType: () => false,
+        hotLoadAuditSinks: () => Promise.resolve(),
+        hotLoadEventSources: () => Promise.resolve(),
+        findFailedLocalSource: () => null,
         withInstallLock: (fn) => fn(),
         providesType: () => Promise.resolve(false),
       },
@@ -6291,6 +6589,43 @@ Deno.test("reclaimModelLocks: does not wait on a structural command on this host
   });
 });
 
+Deno.test("reclaimModelLocks: a structural command that names its process is judged by that identity, not its host name", async () => {
+  await withTempDir(async (dir) => {
+    const lock = new FileLock(dir, { lockKey: "a.lock", ttlMs: 60_000 });
+    await lock.acquire();
+    const { identity } = await localProcess();
+    const run = async (process: ProcessIdentity) => {
+      const global = globalLockReturning([
+        {
+          ...globalInfo([lock.heldNonce!]),
+          hostname: hostname(),
+          // above every platform's pid limit, so no process can have it
+          pid: 2147483647,
+          process,
+        },
+        null,
+      ]);
+      await reclaimModelLocks([lock], global, {
+        pollMs: 1,
+        progressWriter: () => {},
+        isProcessDead: () => {
+          throw new Error("asked about a pid the identity already places");
+        },
+      });
+      return global.inspects();
+    };
+
+    assertEquals(await run(identity), 1, "gone on this kernel");
+    // a container sharing this host name, whose pids are its own
+    assertEquals(
+      await run({ ...identity, host: `${hostname()}#pid:[1]` }),
+      2,
+      "another pid namespace",
+    );
+    await lock.release();
+  });
+});
+
 Deno.test("reclaimModelLocks: reads a global lock caught mid-write again instead of proceeding", async () => {
   await withTempDir(async (dir) => {
     const lock = new FileLock(dir, { lockKey: "a.lock", ttlMs: 60_000 });
@@ -6643,4 +6978,217 @@ Deno.test("tryAcquireWithin: returns the lock it took, and rethrows other failur
     Error,
     "disk full",
   );
+});
+
+Deno.test("acquireModelLocks: syncedModels names the behaviors whose confined scoped pulls changed the cache, and is absent when a changing pull was unconfined, unscoped or uncounted", async () => {
+  const { datastoreTypeRegistry } = await import(
+    "../domain/datastore/datastore_type_registry.ts"
+  );
+  const cases: Array<{
+    label: string;
+    scopedSync: boolean;
+    confined: boolean;
+    pulled: Record<string, number | undefined>;
+    synced: boolean;
+    syncedModels: string[] | undefined;
+  }> = [
+    {
+      label: "scoped, one changed",
+      scopedSync: true,
+      confined: true,
+      pulled: { "server-1": 2, "server-2": 0 },
+      synced: true,
+      syncedModels: ["aws-ec2/server-1"],
+    },
+    {
+      label: "scoped, none changed",
+      scopedSync: true,
+      confined: true,
+      pulled: { "server-1": 0, "server-2": 0 },
+      synced: false,
+      syncedModels: [],
+    },
+    {
+      label: "scoped, a pull that did not count",
+      scopedSync: true,
+      confined: true,
+      pulled: { "server-1": 1, "server-2": undefined },
+      synced: true,
+      syncedModels: undefined,
+    },
+    {
+      label: "scoped but not confined, one changed",
+      scopedSync: true,
+      confined: false,
+      pulled: { "server-1": 2, "server-2": 0 },
+      synced: true,
+      syncedModels: undefined,
+    },
+    {
+      label: "scoped but not confined, none changed",
+      scopedSync: true,
+      confined: false,
+      pulled: { "server-1": 0, "server-2": 0 },
+      synced: false,
+      syncedModels: [],
+    },
+    {
+      label: "unscoped, one changed",
+      scopedSync: false,
+      confined: false,
+      pulled: { "server-1": 0, "server-2": 3 },
+      synced: true,
+      syncedModels: undefined,
+    },
+    {
+      label: "unscoped, none changed",
+      scopedSync: false,
+      confined: false,
+      pulled: { "server-1": 0, "server-2": 0 },
+      synced: false,
+      syncedModels: [],
+    },
+  ];
+  for (const c of cases) {
+    const typeName = `test-synced-models-${crypto.randomUUID()}`;
+    const order = ["server-1", "server-2"];
+    let calls = 0;
+    datastoreTypeRegistry.register({
+      type: typeName,
+      name: "Test synced models",
+      description: "Reports a set pull count per behavior",
+      isBuiltIn: false,
+      createProvider: () => ({
+        createLock: () => ({
+          acquire: () => Promise.resolve(),
+          release: () => Promise.resolve(),
+          withLock: <T>(fn: () => Promise<T>) => fn(),
+          inspect: () => Promise.resolve(null),
+          forceRelease: () => Promise.resolve(true),
+        }),
+        createVerifier: () => ({
+          verify: () =>
+            Promise.resolve({
+              healthy: true,
+              message: "ok",
+              latencyMs: 1,
+              datastoreType: typeName,
+            }),
+        }),
+        resolveDatastorePath: (repoDir: string) => `${repoDir}/.test-store`,
+        resolveCachePath: (repoDir: string) => `${repoDir}/.test-cache`,
+        createSyncService: () => ({
+          pullChanged: (options?: DatastoreSyncOptions) => {
+            // an unscoped pull names no behavior; answer in lock order
+            const modelId = options?.context?.models?.[0]?.modelId ??
+              order[calls];
+            calls++;
+            return Promise.resolve(c.pulled[modelId]);
+          },
+          pushChanged: () => Promise.resolve(0),
+          markDirty: () => Promise.resolve(),
+          capabilities: () => ({
+            scopedSync: c.scopedSync,
+            scopedPullConfined: c.confined,
+          }),
+        }),
+      }),
+    });
+    try {
+      await withTempDir(async (dir) => {
+        await initializeRepo(dir);
+        await configureExtensionDatastore(dir, typeName);
+        const { datastoreConfig } = await resolveDatastoreForRepo(dir);
+        const lockResult = await acquireModelLocks(datastoreConfig, [
+          { modelType: "aws-ec2", modelId: "server-2" },
+          { modelType: "aws-ec2", modelId: "server-1" },
+        ], dir);
+        try {
+          assertEquals(lockResult.synced, c.synced, c.label);
+          assertEquals(
+            lockResult.syncedModels?.map((m) => `${m.modelType}/${m.modelId}`),
+            c.syncedModels,
+            c.label,
+          );
+        } finally {
+          await lockResult.release();
+        }
+      });
+    } finally {
+      datastoreTypeRegistry.invalidateType(typeName);
+    }
+  }
+});
+
+Deno.test("localCacheComplete: only a lazy datastore whose sync may hydrate later is incomplete", () => {
+  const custom = (hydrationStrategy?: "lazy" | "full") => ({
+    type: "@test/remote",
+    config: {},
+    datastorePath: "/remote",
+    ...(hydrationStrategy ? { hydrationStrategy } : {}),
+  });
+  const hydrateFile = () => Promise.resolve(true);
+  assertEquals(
+    localCacheComplete({ type: "filesystem", path: "/repo" }, undefined),
+    true,
+  );
+  assertEquals(localCacheComplete(custom(), undefined), true);
+  assertEquals(localCacheComplete(custom("full"), { hydrateFile }), true);
+  assertEquals(localCacheComplete(custom("lazy"), undefined), false);
+  assertEquals(localCacheComplete(custom("lazy"), { hydrateFile }), false);
+  assertEquals(
+    localCacheComplete(custom("lazy"), {
+      capabilities: () => ({ lazyHydration: true }),
+    }),
+    false,
+  );
+  assertEquals(
+    localCacheComplete(custom("lazy"), { capabilities: () => ({}) }),
+    true,
+  );
+});
+
+const DETACHED_MODELS = [{ modelType: "test/m", modelId: "m1" }];
+
+Deno.test("pushOverrunHoldMs: half the sync timeout, at most 30 s, so a push ends by 1.5x its timeout", () => {
+  assertEquals(pushOverrunHoldMs(10_000), 5_000);
+  assertEquals(pushOverrunHoldMs(1), 0);
+  assertEquals(pushOverrunHoldMs(300_000), 30_000);
+  assertEquals(pushOverrunHoldMs(21_600_000), 30_000);
+  for (const timeout of [1, 999, 10_000, 59_999, 60_000, 300_000]) {
+    assertEquals(pushOverrunHoldMs(timeout) <= timeout / 2, true, `${timeout}`);
+  }
+});
+
+Deno.test("detachedUploads: nothing tracked is not pending", () => {
+  assertEquals(detachedUploads(1_000, DETACHED_MODELS).pending, false);
+});
+
+Deno.test("detachedUploads: a tracked push that resolves in the bound is published", async () => {
+  const uploads = detachedUploads(1_000, DETACHED_MODELS);
+  uploads.track(Promise.resolve(3), true);
+  assertEquals(uploads.pending, true);
+  assertEquals(await uploads.settle(), "published");
+});
+
+Deno.test("detachedUploads: an upload whose commit never ran is not published", async () => {
+  const uploads = detachedUploads(1_000, DETACHED_MODELS);
+  uploads.track(Promise.resolve({}), false);
+  assertEquals(await uploads.settle(), "failed");
+});
+
+Deno.test("detachedUploads: a tracked call that rejects has failed", async () => {
+  const uploads = detachedUploads(1_000, DETACHED_MODELS);
+  uploads.track(Promise.reject(new Error("upload failed")), true);
+  assertEquals(await uploads.settle(), "failed");
+});
+
+Deno.test("detachedUploads: a call still running at the bound is running, and one settle serves every caller", async () => {
+  const held = Promise.withResolvers<void>();
+  const uploads = detachedUploads(10, DETACHED_MODELS);
+  uploads.track(held.promise, true);
+  const first = uploads.settle();
+  assertEquals(uploads.settle(), first);
+  assertEquals(await first, "running");
+  held.resolve();
 });

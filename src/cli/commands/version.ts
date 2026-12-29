@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { ServerVersionReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
@@ -34,6 +35,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import { GIT_SHA, VERSION } from "../../infrastructure/runtime/build_info.ts";
+import { escapeControlCharacters } from "../../domain/control_characters.ts";
 
 export function getVersionData(): VersionData {
   return { version: VERSION };
@@ -60,6 +62,7 @@ export const versionCommand = withRemoteOptions(
     >(
       { server, token },
       { type: "server.version" },
+      ServerVersionReplySchema,
     );
     if (cliCtx.outputMode === "json") {
       console.log(JSON.stringify({
@@ -67,7 +70,11 @@ export const versionCommand = withRemoteOptions(
         client: { version: VERSION, gitSha: GIT_SHA },
       }));
     } else {
-      console.log(`server: ${response.version} (${response.gitSha})`);
+      console.log(
+        `server: ${escapeControlCharacters(String(response.version))} (${
+          escapeControlCharacters(String(response.gitSha))
+        })`,
+      );
       console.log(`client: ${VERSION} (${GIT_SHA})`);
     }
     return;

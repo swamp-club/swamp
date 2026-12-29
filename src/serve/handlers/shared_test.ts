@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  MemberMembershipIndex,
+  registerMemberMembershipIndex,
+} from "../member_membership_index.ts";
 import { UserError } from "../../domain/errors.ts";
+import { join } from "@std/path";
 import {
   assertEquals,
   assertInstanceOf,
@@ -51,6 +56,7 @@ import {
   authorizeAnyOrReject,
   authorizeOrReject,
   authorizeRetag,
+  bindAuthenticatedConnection,
   cancelActor,
   cancelReasonFor,
   captureDecisionSubject,
@@ -63,9 +69,11 @@ import {
   connectionActorIdentity,
   type ConnectionContext,
   decideSubjectAccess,
+  describeErrorForClient,
   emitRunCancelAudit,
   emitSystemAuditEvent,
   filterByResources,
+  getConnectionCollectives,
   isAccessModelType,
   isAdminOnlyModelType,
   isAuthorized,
@@ -76,6 +84,8 @@ import {
   markUncappedSocket,
   MAX_STREAM_SESSIONS_PER_PRINCIPAL,
   MAX_STREAM_SESSIONS_PER_TOKEN,
+  mintedSessionMemberships,
+  mintedSessionPrincipals,
   paginate,
   pushChangedToRemote,
   registerStreamSession,
@@ -89,6 +99,8 @@ import {
   sendError,
   sendSerialized,
   sendTraced,
+  servedRepoPath,
+  setConnectionAgent,
   setConnectionClient,
   setConnectionCollectives,
   setConnectionCompression,
@@ -103,6 +115,10 @@ import {
   withCommittedUnknownSteps,
 } from "./shared.ts";
 import type { ServerMessage } from "../protocol.ts";
+import {
+  observeDiagnosticPhase,
+  withDiagnosticArea,
+} from "../../domain/diagnostics/diagnostic_phase.ts";
 import { delegationSessionName } from "../delegated_token_auth.ts";
 import type { TokenAdmissionChecker } from "../token_admission.ts";
 import type { AuditEvent } from "../../domain/serve_audit/audit_event.ts";
@@ -115,6 +131,7 @@ import {
   findSpan,
   isChildOf,
   withCapturedSpans,
+  withObservedSpans,
 } from "../../infrastructure/tracing/span_test_helpers.ts";
 
 function makeGrant(overrides: Partial<Grant> = {}): Grant {
@@ -164,6 +181,7 @@ function makeCtx(
       approveRequiresExplicitGrant: false,
       signalRequiresExplicitGrant: false,
       tagRequiresExplicitGrant: false,
+      stepsRequireExplicitGrant: false,
     },
   };
 }
@@ -555,6 +573,49 @@ Deno.test("send: opted-in socket gets large frames as gzip binary that round-tri
   assertInstanceOf(frame, Uint8Array);
   const decoded = new TextDecoder().decode(gunzipSync(frame));
   assertEquals(decoded, JSON.stringify(message));
+});
+
+Deno.test("send: a reply inside a diagnostic phase records its serialize and send work and its uncompressed bytes", async () => {
+  await withObservedSpans(async (spans) => {
+    const { socket, frames } = makeFrameSocket();
+    setConnectionCompression(socket, "gzip");
+    const message = largeMessage();
+    await withDiagnosticArea(
+      "output_search",
+      () =>
+        observeDiagnosticPhase("response", {}, () => {
+          send(socket, message);
+          return Promise.resolve();
+        }),
+    );
+
+    assertInstanceOf(frames[0], Uint8Array);
+    const attributes = findSpan(spans, "swamp.diagnostic.response").attributes;
+    assertEquals(
+      attributes["swamp.diagnostic.reply_bytes"],
+      new TextEncoder().encode(JSON.stringify(message)).byteLength,
+    );
+    assertEquals(
+      typeof attributes["swamp.diagnostic.serialize_work_ms"],
+      "number",
+    );
+    assertEquals(typeof attributes["swamp.diagnostic.send_work_ms"], "number");
+  });
+});
+
+Deno.test("send: a reply outside any diagnostic phase records nothing on one", async () => {
+  await withObservedSpans(async (spans) => {
+    const { socket, frames } = makeFrameSocket();
+    await withDiagnosticArea("output_search", async () => {
+      send(socket, largeMessage());
+      await observeDiagnosticPhase("response", {}, () => Promise.resolve());
+    });
+
+    assertEquals(frames.length, 1);
+    const attributes = findSpan(spans, "swamp.diagnostic.response").attributes;
+    assertEquals(attributes["swamp.diagnostic.reply_bytes"], undefined);
+    assertEquals(attributes["swamp.diagnostic.send_work_ms"], undefined);
+  });
 });
 
 Deno.test("send: opted-in socket keeps small frames as text", () => {
@@ -1172,6 +1233,56 @@ Deno.test("updateCollectivesForPrincipal: ends that principal's streams so they 
   theirs.unregister();
 });
 
+Deno.test("updateCollectivesForPrincipal: a login refresh leaves minted sessions alone, and a minted update touches only them", () => {
+  const principal = `user:${crypto.randomUUID()}`;
+  const login = {} as WebSocket;
+  const minted = {} as WebSocket;
+  bindAuthenticatedConnection(login, {
+    principalId: principal,
+    collectives: ["old"],
+    groups: [],
+    tokenName: `login-${crypto.randomUUID()}`,
+    tokenCreatedAt: MINT_1,
+    oauthIdentity: { email: "member@example.com" },
+  });
+  bindAuthenticatedConnection(minted, {
+    principalId: principal,
+    collectives: [],
+    groups: [],
+    tokenName: `minted-${crypto.randomUUID()}`,
+    tokenCreatedAt: MINT_1,
+  });
+  const mintedStream = registerStreamSession(
+    {
+      name: `tok-${crypto.randomUUID()}`,
+      createdAt: MINT_1,
+      principalId: principal,
+      client: undefined,
+      borrowed: { collectives: [], groups: [] },
+    },
+    { sourceIp: "192.0.2.20", close: () => {} },
+  );
+  try {
+    assertEquals([...mintedSessionPrincipals()].includes(principal), true);
+
+    updateCollectivesForPrincipal(principal, ["login-new"], ["g"]);
+    assertEquals(getConnectionCollectives(login), ["login-new"]);
+    assertEquals(getConnectionCollectives(minted), []);
+
+    updateCollectivesForPrincipal(principal, ["borrowed"], ["bg"], true);
+    assertEquals(getConnectionCollectives(login), ["login-new"]);
+    assertEquals(mintedSessionMemberships(principal), [{
+      collectives: ["borrowed"],
+      groups: ["bg"],
+    }]);
+  } finally {
+    mintedStream?.();
+    removeConnection(login);
+    removeConnection(minted);
+  }
+  assertEquals([...mintedSessionPrincipals()].includes(principal), false);
+});
+
 function recordingSocket(): { socket: WebSocket; frames: string[] } {
   const frames: string[] = [];
   const socket = {
@@ -1766,6 +1877,43 @@ Deno.test("decideSubjectAccess: refuses a revoked, expired, rotated, foreign or 
   }
 });
 
+Deno.test("decideSubjectAccess: a service principal with no token is decided from its own grants, as serve itself names it", async () => {
+  const trigger = { kind: "service", id: "lifecycle-trigger" } as const;
+  const signalDeploy = makeGrant({
+    subject: { kind: "service", name: "lifecycle-trigger" },
+    actions: ["signal"],
+    resource: { kind: "workflow", pattern: "deploy" },
+  });
+  const ctx = withTokenRecord(makeCtx([signalDeploy]), null);
+  assertEquals(
+    await decideSubjectAccess(
+      ctx,
+      { principal: trigger },
+      "signal",
+      deployWorkflow,
+    ),
+    true,
+  );
+  assertEquals(
+    await decideSubjectAccess(
+      ctx,
+      { principal: trigger },
+      "approve",
+      deployWorkflow,
+    ),
+    false,
+  );
+  assertEquals(
+    await decideSubjectAccess(
+      withTokenRecord(makeCtx([approveDeploy]), null),
+      { principal: trigger },
+      "signal",
+      deployWorkflow,
+    ),
+    false,
+  );
+});
+
 Deno.test("decideSubjectAccess: refuses a subject with no token or no principal, and allows everything with auth off", async () => {
   const ctx = withTokenRecord(makeCtx([approveDeploy]), {});
   assertEquals(
@@ -1908,6 +2056,7 @@ async function captureWithheldErrors(fn: () => void): Promise<LogRecord[]> {
 for (
   const [label, message] of [
     ["an absolute Unix path", "deno bundle failed for /tmp/abc/m.ts"],
+    ["a path on a macOS volume", "Invalid vault config in /Volumes/w/r/a.yaml"],
     ["a .swamp path", "cannot read repo/.swamp/data/x/raw"],
     ["a Windows path", "cannot open C:\\Users\\me\\m.ts"],
   ]
@@ -2016,6 +2165,35 @@ Deno.test("confirmRequest: run events pass while the reply is held", async () =>
   confirm.calls[0].resolve();
   await done;
   assertEquals(sent.map((m) => m.type), ["event", "done"]);
+});
+
+Deno.test("confirmRequest: workflow delete progress parts pass while the reply is held, and other parts wait", async () => {
+  const { socket, sent } = messageSocket();
+  const confirm = manualConfirm();
+  const done = confirmRequest(confirm, socket, "r1", () => {
+    send(socket, {
+      type: "workflow.delete.part",
+      id: "r1",
+      payload: { deleted: 50, total: 120 },
+    });
+    send(socket, {
+      type: "data.query.part",
+      id: "r1",
+      payload: {},
+    } as unknown as ServerMessage);
+    send(socket, { type: "done", id: "r1" });
+    return Promise.resolve();
+  });
+  assertEquals(sent.map((m) => m.type), ["workflow.delete.part"]);
+  await Promise.resolve();
+  await Promise.resolve();
+  confirm.calls[0].resolve();
+  await done;
+  assertEquals(sent.map((m) => m.type), [
+    "workflow.delete.part",
+    "data.query.part",
+    "done",
+  ]);
 });
 
 Deno.test("confirmRequest: replaces the held success with the replication error", async () => {
@@ -2480,6 +2658,58 @@ Deno.test("sendTraced: sends the message inside a swamp.serve.response.send chil
     const request = findSpan(spans, "test.request");
     const sendSpan = findSpan(spans, "swamp.serve.response.send");
     assertEquals(isChildOf(sendSpan, request), true);
+  });
+});
+
+Deno.test("sendTraced: records the UTF-8 size of the frame it sent on the send span", async () => {
+  await withCapturedSpans(async (spans) => {
+    const { socket } = messageSocket();
+    const message = {
+      type: "done",
+      id: "r1",
+      payload: { name: "déploiement ✓" },
+    } as unknown as ServerMessage;
+    await sendTraced(socket, message);
+
+    const sendSpan = findSpan(spans, "swamp.serve.response.send");
+    assertEquals(
+      sendSpan.attributes["swamp.serve.response.bytes"],
+      new TextEncoder().encode(JSON.stringify(message)).byteLength,
+    );
+  });
+});
+
+Deno.test("sendTraced: a reply held for its commit, or one a sent error already answered, records no size", async () => {
+  await withCapturedSpans(async (spans) => {
+    const { socket, sent } = messageSocket();
+    await confirmRequest(
+      { holdRepliesUntilCommitted: true },
+      socket,
+      "held",
+      () => sendTraced(socket, { type: "done", id: "held" }),
+    );
+
+    await assertRejects(() =>
+      confirmRequest(
+        { holdRepliesUntilCommitted: true },
+        socket,
+        "errored",
+        () => Promise.reject(new Error("commit failed")),
+      )
+    );
+    await sendTraced(socket, { type: "done", id: "errored" });
+
+    assertEquals(sent.map((m) => `${m.type}:${m.id}`), [
+      "done:held",
+      "error:errored",
+    ]);
+    const sendSpans = spans.filter((s) =>
+      s.name === "swamp.serve.response.send"
+    );
+    assertEquals(sendSpans.length, 2);
+    for (const span of sendSpans) {
+      assertEquals(span.attributes["swamp.serve.response.bytes"], undefined);
+    }
   });
 });
 
@@ -3010,6 +3240,24 @@ Deno.test("decideSubjectAccess: refuses a token whose person is no longer admitt
   );
 });
 
+Deno.test("decideSubjectAccess: a decision captured on an agent's connection keeps the agent's ceiling", async () => {
+  const ctx = withTokenRecord(makeCtx([approveDeploy]), {});
+  const subject = subjectOn();
+  assertEquals(
+    await decideSubjectAccess(ctx, subject, "approve", deployWorkflow),
+    true,
+  );
+  const socket = makeSocket();
+  setConnectionToken(socket, subject.token!);
+  setConnectionAgent(socket, "helper");
+  const captured = captureDecisionSubject(socket, subject.principal);
+  assertEquals(captured.agent, "helper");
+  assertEquals(
+    await decideSubjectAccess(ctx, captured, "approve", deployWorkflow),
+    false,
+  );
+});
+
 Deno.test("decideSubjectAccess: refuses a delegation whose person is no longer admitted", async () => {
   const ctx = makeCtx([approveDeploy]);
   ctx.delegationDirectory = {
@@ -3116,4 +3364,93 @@ Deno.test("confirmRunReplicated: a not-leader refusal at a run's terminal carrie
   );
   assertEquals(unconfirmed?.code, "serve_not_leader");
   assertEquals(unconfirmed?.details, { inFlight: true });
+});
+
+Deno.test("servedRepoPath: a file in the repo is named relative to it", () => {
+  const repo = join(Deno.cwd(), "repo");
+  assertEquals(
+    servedRepoPath(repo, join(repo, "workflows", "workflow-a.yaml")),
+    join("workflows", "workflow-a.yaml"),
+  );
+  assertEquals(
+    servedRepoPath(repo, join(repo, "..hidden", "a.yaml")),
+    join("..hidden", "a.yaml"),
+  );
+});
+
+Deno.test("servedRepoPath: a file outside the repo, or the repo itself, is not named", () => {
+  const repo = join(Deno.cwd(), "repo");
+  assertEquals(
+    servedRepoPath(repo, join(Deno.cwd(), "datastore", "run.yaml")),
+    undefined,
+  );
+  assertEquals(servedRepoPath(repo, Deno.cwd()), undefined);
+  assertEquals(servedRepoPath(repo, repo), undefined);
+});
+
+Deno.test("decideSubjectAccess: a minted token is judged with the memberships it borrows, so a collective deny refuses it", async () => {
+  const ctx = withTokenRecord(
+    makeCtx([
+      approveDeploy,
+      makeGrant({
+        effect: "deny",
+        subject: { kind: "collective", name: "acme" },
+        actions: ["approve"],
+        resource: { kind: "workflow", pattern: "deploy" },
+      }),
+    ]),
+    {},
+  );
+  assertEquals(
+    await decideSubjectAccess(ctx, subjectOn(), "approve", deployWorkflow),
+    true,
+  );
+  registerMemberMembershipIndex(
+    ctx.repoContext,
+    new MemberMembershipIndex({
+      readTokens: () =>
+        Promise.resolve([{
+          name: "oauth-1a2b3c4d",
+          state: "active",
+          principalId: "user:adam",
+          principalEmail: "adam@example.com",
+          collectives: ["acme"],
+          groups: [],
+          createdAt: "2026-01-01T00:00:00.000Z",
+          expiresAt: "2999-01-01T00:00:00.000Z",
+          vaultName: "v",
+          secretKey: "k",
+        }]),
+      links: () => [],
+      isStanding: () => true,
+    }),
+  );
+  assertEquals(
+    await decideSubjectAccess(ctx, subjectOn(), "approve", deployWorkflow),
+    false,
+  );
+});
+
+Deno.test("describeErrorForClient: a server path in a refusal is replaced, and the cause is kept (swamp-club#5707)", () => {
+  assertEquals(
+    describeErrorForClient(
+      "/private/tmp/x/home/.swamp/repos/823d holds records. A v3 datastore starts empty.",
+    ),
+    "<server path> holds records. A v3 datastore starts empty.",
+  );
+  assertEquals(
+    describeErrorForClient(
+      "The plane at /Users/a/b/_control could not be read (timeout).",
+    ),
+    "The plane at <server path> could not be read (timeout).",
+  );
+  assertEquals(
+    describeErrorForClient("C:\\Users\\a\\repo holds records."),
+    "<server path> holds records.",
+  );
+  assertEquals(
+    describeErrorForClient("repo/.swamp/data holds records."),
+    "<server path> holds records.",
+  );
+  assertEquals(describeErrorForClient("no paths here"), "no paths here");
 });

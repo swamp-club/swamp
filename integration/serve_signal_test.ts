@@ -27,6 +27,9 @@ import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import { Workflow } from "../src/domain/workflows/workflow.ts";
 import { Job } from "../src/domain/workflows/job.ts";
 import { Step } from "../src/domain/workflows/step.ts";
+import { MAX_UNCLAIMED_PENDING_SCOPES } from "../src/domain/workflows/early_signal.ts";
+import { timedOutOutcome } from "../src/domain/workflows/signal_wait_records.ts";
+import { waitScopeHash } from "../src/domain/workflows/wait_scope.ts";
 import { StepTask } from "../src/domain/workflows/step_task.ts";
 import {
   createWorkflowId,
@@ -1455,6 +1458,74 @@ Deno.test({
   },
 });
 
+async function timeOutLate(
+  repo: ServeRepo,
+  workflow: Workflow,
+): Promise<{ waitId: string; deadline: string; settledAt: string }> {
+  const runs = await repo.repoContext.workflowRunRepo
+    .findSummariesByStatus(workflow.id, "suspended");
+  assertEquals(runs.length, 1);
+  const run = await repo.repoContext.workflowRunRepo.findById(
+    workflow.id,
+    createWorkflowRunId(runs[0].id),
+  );
+  const wait = run!.findSignalWaits()[0].wait;
+  assert(wait, "the run holds a readable wait");
+  const waits = repo.repoContext.signalWaits;
+  assert(waits?.supported, "the datastore holds wait records");
+  const deadline = wait.deadline.toISOString();
+  const noticed = new Date(wait.deadline.getTime() + 105_000);
+  await waits.store.settle(timedOutOutcome({
+    waitId: wait.id,
+    workflowId: workflow.id,
+    runId: run!.id,
+    deadline,
+  }, noticed));
+  return { waitId: wait.id, deadline, settledAt: noticed.toISOString() };
+}
+
+Deno.test({
+  name:
+    "serve signal by key: after a wait that timed out, the refusal and the pending reply name its deadline, not when the timeout was noticed",
+  ...opts,
+  fn: async () => {
+    await withServeRepo(async (repo) => {
+      const w = await keyed(repo);
+      const settled = await timeOutLate(repo, w.workflow);
+      const lastWait = { ...settled, settledAs: "timed_out" };
+      const payload = { verdict: "ship" };
+      const reader = ctxWith(repo, [workflowGrant(["signal", "read"])]);
+      for (
+        const ctx of [ctxWith(repo, [workflowGrant(["signal"])]), reader]
+      ) {
+        const refusal = refusalOf(
+          await signalByKey(ctx, w.workflow.name, KEY, payload),
+        );
+        assertEquals(refusal.details, { refusal: "no_open_wait", lastWait });
+        assertStringIncludes(
+          refusal.message,
+          `expired unsignalled at ${settled.deadline}.`,
+        );
+        assertEquals(refusal.message.includes(settled.settledAt), false);
+      }
+
+      const early = await saveEarly(repo);
+      await runThroughServe(repo, early);
+      const earlySettled = await timeOutLate(repo, early);
+      const frames = await signalByKey(reader, early.name, KEY, payload);
+      const reply = frames.find((f) => f.type === "workflow.signal");
+      const pending = reply?.payload?.pending as
+        | { lastWait?: unknown }
+        | undefined;
+      assertEquals(
+        pending?.lastWait,
+        { ...earlySettled, settledAs: "timed_out" },
+        JSON.stringify(frames),
+      );
+    });
+  },
+});
+
 Deno.test({
   name:
     "serve signal by key: a run grant alone does not deliver when the server requires an explicit grant",
@@ -2165,6 +2236,247 @@ Deno.test({
         ((await stepOf(repo, w)).step.output as { payload: unknown }).payload,
         payload,
       );
+    });
+  },
+});
+
+async function saveScoped(
+  repo: ServeRepo,
+  defaultChange?: string,
+): Promise<Workflow> {
+  const workflow = Workflow.create({
+    name: `signal-${crypto.randomUUID().slice(0, 8)}`,
+    inputs: {
+      ...(defaultChange === undefined ? { required: ["change"] } : {}),
+      properties: {
+        change: {
+          type: "string",
+          ...(defaultChange !== undefined ? { default: defaultChange } : {}),
+        },
+      },
+    },
+    jobs: [
+      Job.create({
+        name: "main",
+        steps: [
+          Step.create({
+            name: "review",
+            task: StepTask.waitForSignal(3600, SCHEMA, KEY, 600, "change"),
+          }),
+        ],
+      }),
+    ],
+  });
+  await repo.repoContext.workflowRepo.save(workflow);
+  return workflow;
+}
+
+function runForChange(repo: ServeRepo, workflow: Workflow, change: string) {
+  return sendRequest(createServeCtx(repo), {
+    type: "workflow.run",
+    id: `run-${crypto.randomUUID()}`,
+    payload: { workflowIdOrName: workflow.name, inputs: { change } },
+  }, null);
+}
+
+function signalForScope(
+  ctx: ConnectionContext,
+  workflow: Workflow,
+  scope: unknown,
+): Promise<Frame[]> {
+  return sendRequest(ctx, {
+    type: "workflow.signal",
+    id: `signal-${crypto.randomUUID()}`,
+    payload: {
+      workflow: workflow.name,
+      key: KEY,
+      ...(scope !== undefined ? { scope } : {}),
+      payload: { verdict: "ship" },
+      acceptsPending: true,
+      acceptsReceipt: true,
+    },
+  } as never);
+}
+
+Deno.test({
+  name:
+    "serve signal scope: over the WebSocket and HTTP a signal reaches only the run of its value, and a reader is told the scope",
+  ...opts,
+  fn: async () => {
+    await withServeRepo(async (repo) => {
+      resetRateLimitState();
+      const workflow = await saveScoped(repo);
+      for (const change of ["CHG-1", "CHG-2", "CHG-3"]) {
+        assert(sawSuspended(await runForChange(repo, workflow, change)));
+      }
+      const ctx = ctxWith(repo, [workflowGrant(["signal", "read"])]);
+
+      const overSocket = dataOf(await signalForScope(ctx, workflow, "CHG-2"));
+      assertEquals(overSocket.scope, "CHG-2");
+      const posted = await postByKey(ctx, {
+        workflow: workflow.name,
+        key: KEY,
+        scope: "CHG-3",
+        payload: { verdict: "ship" },
+      });
+      assertEquals(posted.status, 200, JSON.stringify(posted.body));
+      const data = (posted.body as { data: Record<string, unknown> }).data;
+      assertEquals(data.scope, "CHG-3");
+
+      const waits = ctx.repoContext.signalWaits!;
+      assert(waits.supported);
+      assertEquals(
+        (await waits.store.listOutcomes()).map((o) => o.waitId).sort(),
+        [overSocket.waitId, data.waitId].sort(),
+      );
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve signal scope: a scope out of form, missing or not declared is a 400, never repeats the scope, and stores nothing",
+  ...opts,
+  fn: async () => {
+    await withServeRepo(async (repo) => {
+      resetRateLimitState();
+      const scoped = await saveScoped(repo);
+      const bare = await saveEarly(repo);
+      const ctx = ctxWith(repo, [workflowGrant(["signal", "read"])]);
+      const post = (workflow: Workflow, scope: unknown) =>
+        postByKey(ctx, {
+          workflow: workflow.name,
+          key: KEY,
+          ...(scope !== undefined ? { scope } : {}),
+          payload: { verdict: "ship" },
+        });
+
+      for (const scope of ["", "zq\n", `zq${"x".repeat(256)}`, 7, null]) {
+        const refused = await post(scoped, scope);
+        assertEquals(refused.status, 400);
+        assertStringIncludes(JSON.stringify(refused.body), "scope");
+        assertEquals(JSON.stringify(refused.body).includes("zq"), false);
+        const frame = errorFrame(await signalForScope(ctx, scoped, scope));
+        assert(frame, "the socket refuses it too");
+        assertEquals(JSON.stringify(frame).includes("zq"), false);
+      }
+      for (const [workflow, scope] of [[scoped], [bare, "zq"]] as const) {
+        const refused = await post(workflow, scope);
+        assertEquals(refused.status, 400);
+        assertEquals(
+          (refused.body as Record<string, unknown>).status,
+          "scope_mismatch",
+        );
+        assertEquals(JSON.stringify(refused.body).includes("zq"), false);
+        assertEquals(
+          (refusalOf(await signalForScope(ctx, workflow, scope))
+            .details as Record<string, unknown>).refusal,
+          "scope_mismatch",
+        );
+      }
+      const waits = ctx.repoContext.signalWaits!;
+      assert(waits.supported);
+      assertEquals(await waits.store.listPendingAddresses(), []);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve signal scope: the audit of a held, taken and delivered signal ends with the scope as one quoted field",
+  ...opts,
+  fn: async () => {
+    await withServeRepo(async (repo) => {
+      const workflow = await saveScoped(repo);
+      const audit: AuditEvent[] = [];
+      const ctx = ctxWith(repo, [workflowGrant(["signal"])], { audit });
+      auditTakenSignals(ctx);
+      const scope = 'CHG 1 run=forged key="x"';
+
+      acceptedOf(await signalForScope(ctx, workflow, scope));
+      assertEquals(
+        sawSuspended(await runForChange(repo, workflow, scope)),
+        false,
+      );
+      assert(sawSuspended(await runForChange(repo, workflow, "CHG 2")));
+      acceptedOf(await signalForScope(ctx, workflow, "CHG 2"));
+
+      const detail = (action: string) =>
+        audit.find((event) => event.action === action)?.detail ?? "";
+      for (
+        const [action, value] of [
+          ["workflow.signal.pending", scope],
+          ["workflow.signal.taken", scope],
+          ["workflow.signal.delivered", "CHG 2"],
+        ]
+      ) {
+        const text = detail(action);
+        const suffix = ` scope=${JSON.stringify(value)}`;
+        assert(text.endsWith(suffix), `${action}: ${text}`);
+        assertEquals(text.slice(0, -suffix.length).includes("forged"), false);
+      }
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve signal scope: a run started without the input waits for the input's default",
+  ...opts,
+  fn: async () => {
+    await withServeRepo(async (repo) => {
+      const workflow = await saveScoped(repo, "main");
+      assert(sawSuspended(await runThroughServe(repo, workflow)));
+      const ctx = ctxWith(repo, [workflowGrant(["signal", "read"])]);
+      const data = dataOf(await signalForScope(ctx, workflow, "main"));
+      assertEquals(data.scope, "main");
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve signal scope: a key whose early signals are full refuses a new one as 409 too_many_pending on both routes, and still delivers to an open wait",
+  ...opts,
+  fn: async () => {
+    await withServeRepo(async (repo) => {
+      resetRateLimitState();
+      const workflow = await saveScoped(repo);
+      assert(sawSuspended(await runForChange(repo, workflow, "CHG-1")));
+      const ctx = ctxWith(repo, [workflowGrant(["signal", "read"])]);
+      const waits = ctx.repoContext.signalWaits!;
+      assert(waits.supported);
+      const full = new Set(
+        Array.from(
+          { length: MAX_UNCLAIMED_PENDING_SCOPES },
+          (_, i) => waitScopeHash(`made up ${i}`),
+        ),
+      );
+      Object.assign(waits.store, {
+        listPendingScopes: () => Promise.resolve(full),
+      });
+
+      const refused = await postByKey(ctx, {
+        workflow: workflow.name,
+        key: KEY,
+        scope: "zq",
+        payload: { verdict: "ship" },
+      });
+      assertEquals(refused.status, 409);
+      assertEquals(
+        (refused.body as Record<string, unknown>).status,
+        "too_many_pending",
+      );
+      assertEquals(JSON.stringify(refused.body).includes("zq"), false);
+      assertEquals(
+        (refusalOf(await signalForScope(ctx, workflow, "zq"))
+          .details as Record<string, unknown>).refusal,
+        "too_many_pending",
+      );
+      assertEquals(await waits.store.listPendingAddresses(), []);
+
+      const open = dataOf(await signalForScope(ctx, workflow, "CHG-1"));
+      assertEquals(open.scope, "CHG-1");
     });
   },
 });

@@ -34,7 +34,7 @@ import {
   answersWithoutConfirm,
   serveRequestDeadlineMs,
 } from "../infrastructure/datastore_v3/serve_datastore_client.ts";
-import { SERVE_REQUEST_SYNC_DEADLINE_MS } from "../infrastructure/datastore_v3/serve_request_deadlines.ts";
+import { FORWARD_COMMIT_RESPONSE_BASE_MS } from "../infrastructure/datastore_v3/serve_request_deadlines.ts";
 import { endOnAbort } from "./stream_abort.ts";
 import { TEAM_PEER_HEADER } from "./peer_auth.ts";
 import { MAX_LOCK_WAIT_MS } from "./datastore_locks.ts";
@@ -48,12 +48,7 @@ const logger = getSwampLogger(["serve", "leader-link"]);
  */
 export const FORWARD_RESPONSE_BASE_MS = 7_000;
 
-/**
- * a forward that may wait for the leader to confirm a replicated write: past
- * that deadline and a margin, under the member's own for it
- */
-export const FORWARD_COMMIT_RESPONSE_BASE_MS = SERVE_REQUEST_SYNC_DEADLINE_MS +
-  3_000;
+export { FORWARD_COMMIT_RESPONSE_BASE_MS };
 
 /**
  * timeouts in a row that mark a leader frozen, where a never-sent forward marks
@@ -169,6 +164,13 @@ export interface ForwardOptions {
 export class LeaderLink {
   readonly #options: LeaderLinkOptions;
   readonly #clients = new Map<string, Deno.HttpClient | undefined>();
+  // clients replaced while in use; each closes when its last user is done
+  readonly #retired = new Set<Deno.HttpClient>();
+  readonly #uses = new Map<Deno.HttpClient, number>();
+  readonly #sockets = new Map<
+    WebSocket,
+    { instanceId: string; end: () => void }
+  >();
   readonly #closed = new AbortController();
   // writes until their reply is relayed; a GET may stream for as long as its caller reads
   readonly #inFlight = new Set<Promise<void>>();
@@ -219,13 +221,20 @@ export class LeaderLink {
     if (req.method !== "GET" && req.method !== "HEAD") {
       this.#inFlight.add(relayed.promise);
     }
+    let releaseClient = () => {};
     const settle = () => {
       this.#inFlight.delete(relayed.promise);
       relayed.resolve();
+      releaseClient();
     };
     let streaming = false;
     try {
-      const reply = await this.#forward(req, options, settle);
+      const reply = await this.#forward(
+        req,
+        options,
+        settle,
+        (client) => releaseClient = this.#use(client),
+      );
       streaming = reply.streaming;
       return reply.response;
     } finally {
@@ -237,6 +246,7 @@ export class LeaderLink {
     req: Request,
     options: ForwardOptions,
     onRelayed: () => void,
+    onClient: (client: Deno.HttpClient | undefined) => void,
   ): Promise<{ response: Response; streaming: boolean }> {
     const leader = this.#options.leader();
     const address = leader?.address;
@@ -275,6 +285,7 @@ export class LeaderLink {
       options.body,
     );
     const client = this.client(address);
+    onClient(client);
     const admitted = this.#admit(key, responseMs, lockWaitMs);
     if (admitted === "refuse") {
       return {
@@ -327,10 +338,13 @@ export class LeaderLink {
         abandoned: req.signal.aborted || this.#closed.signal.aborted ||
           superseded.aborted,
       });
-      logger
-        .info`Forwarding ${req.method} ${url.pathname} to the leader at ${address} failed${
-        inFlight ? " after it was sent" : ""
-      }: ${error}`;
+      if (inFlight) {
+        logger
+          .info`Forwarding ${req.method} ${url.pathname} to the leader at ${address} failed after it was sent: ${error}`;
+      } else {
+        logger
+          .info`Forwarding ${req.method} ${url.pathname} to the leader at ${address} failed: ${error}`;
+      }
       return {
         response: notLeaderResponse(
           new ServeNotLeaderError(leader, false, inFlight),
@@ -379,6 +393,18 @@ export class LeaderLink {
     superseded.abort(
       new DOMException("This node took the lead", "AbortError"),
     );
+    this.#endSockets(() => true);
+  }
+
+  /** ends the sockets open to any other serve: a frozen one never closes them */
+  leaderNamed(instanceId: string): void {
+    this.#endSockets((other) => other !== instanceId);
+  }
+
+  #endSockets(ends: (instanceId: string) => boolean): void {
+    for (const open of [...this.#sockets.values()]) {
+      if (ends(open.instanceId)) open.end();
+    }
   }
 
   /** a mark or count kept for another leader ends when the leader changes */
@@ -490,6 +516,34 @@ export class LeaderLink {
     };
   }
 
+  /** new forwards open their own connection; those in flight keep the old one */
+  renewClients(): void {
+    for (const client of this.#clients.values()) {
+      if (client === undefined) continue;
+      if (this.#uses.has(client)) this.#retired.add(client);
+      else closeClient(client);
+    }
+    this.#clients.clear();
+  }
+
+  /** returns what ends the use; calling it again does nothing */
+  #use(client: Deno.HttpClient | undefined): () => void {
+    if (client === undefined) return () => {};
+    this.#uses.set(client, (this.#uses.get(client) ?? 0) + 1);
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      const left = (this.#uses.get(client) ?? 1) - 1;
+      if (left > 0) {
+        this.#uses.set(client, left);
+        return;
+      }
+      this.#uses.delete(client);
+      if (this.#retired.delete(client)) closeClient(client);
+    };
+  }
+
   #dropClient(address: string): void {
     const client = this.#clients.get(address);
     if (!this.#clients.delete(address)) return;
@@ -503,6 +557,8 @@ export class LeaderLink {
   openSocket(
     pathAndQuery: string,
     headers: Readonly<Record<string, string>>,
+    /** called when the leader changes, without waiting for the socket to close */
+    onLeaderChanged?: () => void,
   ): { socket: WebSocket; leader: ServeLeader } | undefined {
     const leader = this.#options.leader();
     const address = leader?.address;
@@ -523,6 +579,21 @@ export class LeaderLink {
         : { ...headers, [TEAM_PEER_HEADER]: peer },
       ...(client !== undefined ? { client } : {}),
     } as unknown as string[]);
+    const release = this.#use(client);
+    const forget = () => {
+      this.#sockets.delete(socket);
+      release();
+    };
+    socket.addEventListener("close", forget, { once: true });
+    if (onLeaderChanged !== undefined) {
+      this.#sockets.set(socket, {
+        instanceId: leader.instanceId,
+        end: () => {
+          forget();
+          onLeaderChanged();
+        },
+      });
+    }
     return { socket, leader };
   }
 
@@ -557,6 +628,16 @@ export class LeaderLink {
       }
     }
     this.#clients.clear();
+    for (const client of this.#retired) closeClient(client);
+    this.#retired.clear();
+  }
+}
+
+function closeClient(client: Deno.HttpClient): void {
+  try {
+    client.close();
+  } catch {
+    // Already closed.
   }
 }
 

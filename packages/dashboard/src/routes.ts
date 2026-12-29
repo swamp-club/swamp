@@ -33,10 +33,18 @@ export type DetailView =
   | { kind: "run"; workflowName: string; runId?: string }
   | { kind: "workflow"; workflowName: string }
   | { kind: "model"; modelName: string }
-  | { kind: "data"; modelName: string; dataName: string; version?: number }
+  | {
+    kind: "data";
+    modelName: string;
+    /** the behavior's type, for a name behaviors of several types share */
+    modelType?: string;
+    dataName: string;
+    version?: number;
+  }
   | {
     kind: "report";
     modelName: string;
+    modelType?: string;
     reportName: string;
     variant?: string;
   }
@@ -171,28 +179,38 @@ export function parseRoute(pathname: string): RouteState {
   const firstView = SEGMENT_VIEWS.get(first);
 
   if (firstView === "models" && name !== undefined) {
-    if (section === "data" && item !== undefined) {
-      const version = sub === "versions" ? parseVersion(subItem) : undefined;
+    // an optional type/<type> section names the behavior's type
+    const typed = section === "type" && item !== undefined;
+    const modelType = typed ? item : undefined;
+    const [itemSection, itemName, itemSub, itemSubName] = typed
+      ? segments.slice(4)
+      : [section, item, sub, subItem];
+    if (itemSection === "data" && itemName !== undefined) {
+      const version = itemSub === "versions"
+        ? parseVersion(itemSubName)
+        : undefined;
       return {
         view: "models",
         detail: {
           kind: "data",
           modelName: name,
-          dataName: item,
+          ...(modelType !== undefined && { modelType }),
+          dataName: itemName,
           ...(version !== undefined && { version }),
         },
       };
     }
-    if (section === "reports" && item !== undefined) {
-      const variant = sub === "variants" && subItem !== undefined
-        ? subItem
+    if (itemSection === "reports" && itemName !== undefined) {
+      const variant = itemSub === "variants" && itemSubName !== undefined
+        ? itemSubName
         : undefined;
       return {
         view: "models",
         detail: {
           kind: "report",
           modelName: name,
-          reportName: item,
+          ...(modelType !== undefined && { modelType }),
+          reportName: itemName,
           ...(variant !== undefined && { variant }),
         },
       };
@@ -272,7 +290,7 @@ function detailPath(detail: NonNullable<DetailView>): string {
         : base;
     }
     case "data": {
-      const base = `${BEHAVIORS}/${encodeSegment(detail.modelName)}/data/${
+      const base = `${behaviorBase(detail)}/data/${
         encodeSegment(detail.dataName)
       }`;
       return detail.version !== undefined
@@ -280,7 +298,7 @@ function detailPath(detail: NonNullable<DetailView>): string {
         : base;
     }
     case "report": {
-      const base = `${BEHAVIORS}/${encodeSegment(detail.modelName)}/reports/${
+      const base = `${behaviorBase(detail)}/reports/${
         encodeSegment(detail.reportName)
       }`;
       return detail.variant !== undefined
@@ -302,6 +320,15 @@ function detailPath(detail: NonNullable<DetailView>): string {
       return detail.path === "/" ? base : `${base}${detail.path}`;
     }
   }
+}
+
+function behaviorBase(
+  detail: { modelName: string; modelType?: string },
+): string {
+  const base = `${BEHAVIORS}/${encodeSegment(detail.modelName)}`;
+  return detail.modelType === undefined
+    ? base
+    : `${base}/type/${encodeSegment(detail.modelType)}`;
 }
 
 export function buildPath(state: RouteState): string {

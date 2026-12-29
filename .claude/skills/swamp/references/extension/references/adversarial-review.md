@@ -191,6 +191,8 @@ These apply to **all** extension types (behaviors, vaults, datastores).
 - **API tokens, passwords, service-specific secrets**: Store in vault and mark
   schema fields with `.meta({ sensitive: true })`. Use `sensitiveOutput: true`
   on output specs that are entirely secret.
+- **Mark every argument that takes a secret** `sensitive`. A vault value passed
+  to an unmarked argument is stored in cleartext if the method writes it.
 - **Cloud provider credentials (AWS, GCP, Azure)**: Prefer environment-based
   auth (IAM roles, instance profiles, env var credential chains) over vault
   storage. Don't store what you don't need to.

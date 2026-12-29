@@ -34,6 +34,11 @@ export interface PushPreviewSummary {
 
 export interface SyncCapabilities {
   scopedSync?: boolean;
+  /**
+   * a scoped pull changes only the named behaviors' data, never another's, so
+   * core refreshes only their catalog rows instead of rebuilding the catalog
+   */
+  scopedPullConfined?: boolean;
   lazyHydration?: boolean;
   /**
    * scopes the index walk and upload to {namespace}/; extensions without it
@@ -47,6 +52,11 @@ export interface SyncCapabilities {
    * under the global lock
    */
   twoPhaseSync?: boolean;
+  /**
+   * pushChanged honors relPaths; core sends relPaths only to an extension that
+   * declares this, and otherwise pushes the namespace
+   */
+  pathScopedPush?: boolean;
   /**
    * a dry-run that returns file counts without uploading anything; core uses it
    * to gate sync --push behind a confirmation prompt
@@ -83,7 +93,14 @@ export interface DatastoreSyncOptions {
    * Forward-slash-normalized, so convert to native separators on Windows
    */
   relPath?: string;
+  /** pushChanged only, under pathScopedPush; contract in packages/testing/datastore_types.ts */
+  relPaths?: readonly string[];
   context?: SyncContext;
+  /**
+   * for fetchContent: the run's own marker passes only with this nonce, as its
+   * migrating.nonce or a moved marker's top-level nonce; all else refuses
+   */
+  migrationNonce?: string;
   /**
    * orthogonal to context: namespace scopes which subtree to sync, context
    * scopes which models within it; undefined or empty syncs everything (solo
@@ -119,14 +136,15 @@ export interface DatastoreSyncService {
   /**
    * called before and after each cache write; an absent file means delete, no
    * relPath means bulk (full walk) and overrides per-path marks, and a restart
-   * loses an in-memory set so the first push walks fully
+   * loses an in-memory set so the first push walks fully; a mark made while a
+   * push runs survives it, even of a path that push already holds
    */
   markDirty(options?: DatastoreSyncOptions): Promise<void>;
 
   /**
-   * drops marks for changes core undid after a refused push: exact keys only,
-   * only marks made before the call, bulk and overflow stay, nothing remote is
-   * touched, idempotent
+   * drops marks for changes core undid after a refused push, or kept for a
+   * locked publish after a failed one: exact keys only, only marks made before
+   * the call, bulk and overflow stay, nothing remote is touched, idempotent
    */
   clearDirty?(relPaths: readonly string[]): Promise<void>;
 
@@ -210,6 +228,153 @@ export interface DatastoreSyncService {
   migrateMonolithToShards?(
     options?: DatastoreSyncOptions,
   ): Promise<MigrateIndexResult>;
+
+  /**
+   * no write of any kind; throws rather than repairs an unreadable index
+   * (index_shard_missing for a lost shard); the index it reports is consistent
+   * only while the caller holds the datastore lock
+   */
+  readRemoteIndex?(options?: RemoteIndexOptions): Promise<RemoteIndexSnapshot>;
+
+  /** parses the cache's own records as they stand; writes nothing */
+  localSyncState?(options?: RemoteIndexOptions): Promise<LocalSyncState>;
+
+  /** for a namespace-relative path: true when it is the sync's own bookkeeping, not data */
+  isInternalPath?(relPath: string): boolean;
+
+  /**
+   * never binds the service and writes nothing; root candidates are read but
+   * kept apart, unjudged, since whether they moved lives only in a cache's sidecar
+   */
+  readControlPlane?(
+    options?: ControlPlaneSnapshotOptions,
+  ): Promise<ControlPlaneSnapshot>;
+}
+
+export interface ControlPlaneSnapshotOptions extends RemoteIndexOptions {
+  /** keys under these prefixes are neither read nor listed */
+  readonly skipPrefixes?: readonly string[];
+}
+
+/** a namespace's control plane, and the root keys a move would carry to it */
+export interface ControlPlaneSnapshot {
+  readonly own: AsyncIterable<ControlPlaneEntry>;
+  /** empty for a solo read, or when the move's own guard does not hold */
+  readonly rootCandidates: readonly ControlPlaneCandidate[];
+}
+
+export interface ControlPlaneEntry {
+  /** relative to the control plane, without _control/ */
+  readonly key: string;
+  readonly objectKey: string;
+  /** from the read that returned these bytes */
+  readonly version: string;
+  readonly bytes: Uint8Array;
+}
+
+export interface ControlPlaneCandidate {
+  /** relative to the control plane, without _control/ */
+  readonly key: string;
+  readonly objectKey: string;
+  readonly version: string;
+  /** the root object's own bytes, never the namespace's copy */
+  readonly bytes: Uint8Array;
+}
+
+export interface RemoteIndexOptions {
+  readonly namespace?: string;
+  readonly signal?: AbortSignal;
+  /**
+   * the run's own marker passes the strict read with its nonce: a migrating
+   * marker's migrating.nonce, or a moved marker's top-level nonce
+   */
+  readonly migrationNonce?: string;
+}
+
+/** the remote index and, joined to it, the object listing, as one read saw them */
+export interface RemoteIndexSnapshot {
+  /** the index's commit sequence or ETag, compared with the cache's own */
+  readonly fingerprint: string;
+  readonly entries: AsyncIterable<RemoteIndexEntry>;
+  /** each index object the read used, by key; its key set moves with the layout */
+  readonly indexVersions?: Readonly<Record<string, string>>;
+  /** read-only, without the sync's own files; absent when it cannot be listed */
+  readonly unindexed?: AsyncIterable<RemoteUnindexedObject>;
+}
+
+export interface RemoteUnindexedObject {
+  /** namespace-relative, as the cache holds it */
+  readonly relPath: string;
+  readonly objectKey: string;
+  readonly size: number;
+}
+
+export interface RemoteIndexEntry {
+  /** namespace-relative, as the cache holds it */
+  readonly relPath: string;
+  /** the bucket key; a root key for a namespace whose data has not moved */
+  readonly objectKey: string;
+  readonly size: number;
+  readonly sha256?: string;
+  /** absent when the listing holds no object for the entry */
+  readonly object?: RemoteObjectState;
+}
+
+export interface RemoteObjectState {
+  readonly size: number;
+  /** the listing's raw ETag or generation, compared only as a raw string */
+  readonly version: string;
+  /** 32 lowercase hex or absent; proves local bytes only by equality, so a non-MD5 ETag just fetches */
+  readonly md5?: string;
+}
+
+export interface LocalSyncState {
+  /** unpushed work of any kind, a whole-cache invalidation included */
+  readonly dirty: boolean;
+  readonly dirtyPaths: readonly string[];
+  readonly dirtyPathsOverflowed: boolean;
+  /** some content was never downloaded */
+  readonly lazy: boolean;
+  readonly peerDeleted: readonly string[];
+  readonly dataKeyMigrated?: boolean;
+  /** the root-to-namespace move will not run again from this cache; absent is unknown */
+  readonly controlPlaneKeysMigrated?: boolean;
+  /** the remote fingerprint at the last sync, when the cache recorded one */
+  readonly fingerprint?: string;
+  /** a snapshot taken when localSyncState was called */
+  fileRecord(relPath: string): LocalFileRecord | undefined;
+}
+
+/** the members migrating a v2 datastore from its cache needs, in the order checked */
+export const MIGRATION_READ_MEMBERS = [
+  "readRemoteIndex",
+  "localSyncState",
+  "isInternalPath",
+  "fetchContent",
+  "controlPlaneStore",
+] as const;
+
+/** empty when the service has them all */
+export function missingMigrationReadMembers(
+  service: DatastoreSyncService,
+): string[] {
+  return MIGRATION_READ_MEMBERS.filter((member) =>
+    typeof service[member] !== "function"
+  );
+}
+
+/**
+ * trusted only by identity: readVersion equal to the listed version, else an md5
+ * candidate equal to the bytes' MD5, else fetched; mtime and size never trust,
+ * they only qualify the record, which counts while they equal the file's stat
+ */
+export interface LocalFileRecord {
+  readonly mtime: string;
+  readonly size: number;
+  /** the version the download returned; absent for files older extensions wrote */
+  readonly readVersion?: string;
+  /** false when the record was seeded from size and mtime, never hashed: it vouches for nothing */
+  readonly sha256Verified: boolean;
 }
 
 export interface NamespaceContaminationSummary {
@@ -317,6 +482,19 @@ export type HydrateFileHook = (
   absPath: string,
   options?: { signal?: AbortSignal },
 ) => Promise<boolean>;
+
+/**
+ * fills only an absent file the datastore owes this checkout and never
+ * refreshes a present one; false means the file is not owed
+ */
+export type OwedFileHook = HydrateFileHook & { readonly owedOnly: true };
+
+export function isOwedFileHook(
+  hook: HydrateFileHook | undefined,
+): hook is OwedFileHook {
+  return hook !== undefined &&
+    (hook as Partial<OwedFileHook>).owedOnly === true;
+}
 
 /**
  * consulted only after a read found no file; the repository throws the returned
@@ -459,7 +637,7 @@ export interface LostModelLock {
 /**
  * thrown instead of a push when a model lock was lost: another run may have
  * written the same version, so nothing is pushed and the run's versions are
- * discarded from this cache
+ * discarded from this cache. A datastore with no push keeps them (dataKept)
  */
 export class ModelLockLostError extends UserError {
   readonly lost: readonly LostModelLock[];
@@ -468,7 +646,7 @@ export class ModelLockLostError extends UserError {
 
   constructor(
     lost: readonly LostModelLock[],
-    options: { unconfirmedBy?: unknown } = {},
+    options: { unconfirmedBy?: unknown; dataKept?: boolean } = {},
   ) {
     const unconfirmed = "unconfirmedBy" in options;
     const names = lost.map((l) =>
@@ -494,10 +672,17 @@ export class ModelLockLostError extends UserError {
         `force-released or taken over by another process, which may have ` +
         `written the same data version.`;
     const worded = wordedText((w) =>
-      `${opening}\nNothing was pushed: this run's data ` +
-      `was discarded from this host, and the ${w.noun}'s data is refreshed ` +
-      `from the datastore when it can be reached. Run the method or ` +
-      `workflow again.`
+      options.dataKept === true
+        ? `This run lost its lock on ${names} while it was working: the lock ` +
+          `was force-released, or expired because this run was paused or its ` +
+          `datastore stopped answering. Another run may have worked on the ` +
+          `${w.noun} at the same time.\nWhat this run did and saved was ` +
+          `kept. Check the ${w.noun}'s data and what it manages before ` +
+          `running the method or workflow again.`
+        : `${opening}\nNothing was pushed: this run's data ` +
+          `was discarded from this host, and the ${w.noun}'s data is refreshed ` +
+          `from the datastore when it can be reached. Run the method or ` +
+          `workflow again.`
     );
     super(worded.text, "model_lock_lost");
     markModelWording(this, worded.modelText);
@@ -536,6 +721,45 @@ export class DataVersionConflictError extends UserError {
     this.name = "DataVersionConflictError";
     this.versions = versions;
     this.publishFailure = options.publishFailure;
+  }
+}
+
+/** the datastore refused a step's writes, so none of them was recorded */
+export class StepWritesRefusedError extends UserError {
+  constructor(behaviors: string) {
+    super(
+      `The datastore refused what this step wrote to ${behaviors}, so none of ` +
+        "it was recorded. Run it again",
+      "datastore_step_writes_refused",
+    );
+    this.name = "StepWritesRefusedError";
+  }
+}
+
+/** dropped writes stay while another run has uncommitted work on the data */
+export class OpenWorkElsewhereError extends Error {
+  constructor() {
+    super("another run is still writing the same data");
+    this.name = "OpenWorkElsewhereError";
+  }
+}
+
+export class DroppedWritesNotRestoredError extends UserError {
+  constructor(cause: unknown) {
+    super(
+      "An earlier run on this behavior left uncommitted files in this " +
+        "checkout, and they could not be removed, so this run did not start " +
+        `and nothing was changed: ${
+          cause instanceof Error ? cause.message : String(cause)
+        }. ${
+          cause instanceof OpenWorkElsewhereError
+            ? "Run it again once that run has finished"
+            : "Run it again; if it keeps failing, run 'swamp doctor datastores'"
+        }`,
+      "datastore_dropped_writes_not_restored",
+    );
+    this.name = "DroppedWritesNotRestoredError";
+    this.cause = cause;
   }
 }
 

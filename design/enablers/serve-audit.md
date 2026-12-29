@@ -1,7 +1,7 @@
 ---
 audience: everyone
 enables: [serve]
-last-verified: 2026-10-05 @ HEAD
+last-verified: 2026-12-17 @ 9c42db963
 ---
 
 # Serve Audit
@@ -80,19 +80,93 @@ Handler → authorizeOrReject / audited() → AuditEmitter → RingBuffer → [c
    delivery, and like live segments they are deleted only once a checkpoint
    confirms them. Delivery is at least once: a crash after the store put but
    before the checkpoint deletes the segment, live or replayed, sends it
-   again on the next start, so the store holds those sequences twice and
-   `swamp audit verify` reports the chain broken there. Max size is
+   again on the next start, so the store holds those events twice;
+   `swamp audit verify` accepts exact copies. Max size is
    configurable (default 100MB).
 6. **StoreSink** batches events and, on a timer or a full batch, writes
-   date-partitioned JSONL (`events/YYYY-MM-DD/<uuid>.jsonl`) to every
-   configured **AuditStore** target. Each target can set its own retention
-   (`retention.days`); a target without one takes the repository's
-   `.swamp.yaml` `garbageCollection.audit` (else `retention`) when
-   `automatic` is on, rounded up to
-   whole days (swamp-club#3473). Old date partitions are deleted
-   automatically. The repository default is read when serve starts, so a
-   change to it needs a restart.
+   date-partitioned JSONL (`events/YYYY-MM-DD/<sequence>-<uuid>.jsonl`) to
+   every configured **AuditStore** target. `<sequence>` is the highest sequence
+   in the object, 16 digits with leading zeros, so a listing shows which object
+   is newest (see [Recovering the chain head](#recovering-the-chain-head)).
+   Each target can set its own retention (`retention.days`); a target without
+   one takes the repository's `.swamp.yaml` `garbageCollection.audit` (else
+   `retention`) when `automatic` is on, rounded up to whole days
+   (swamp-club#3473). Old date partitions are deleted automatically. The
+   repository default is read when serve starts, so a change to it needs a
+   restart.
 7. **RemoteAuditStore** adapts `ControlPlaneStore` with a key prefix.
+
+## Recovering the chain head
+
+A serve that starts with neither WAL segments nor `chain-state.json`, such as a
+container with an empty disk, takes the chain position from its first audit
+store before it listens (`recoverChainHead`, swamp-club#6428). It lists the
+newest day that has events, up to 14 days back, and reads objects from the
+highest sequence in the name downwards until no remaining name is higher than
+the best event found. That is normally one read, however many events the day
+holds. The name only orders the reads: sequence and digest come from the event.
+
+Objects named `<uuid>.jsonl`, with no sequence, are those written by earlier
+versions. Any of them may hold the head, also while a node on an earlier
+version still writes to the store, so all of that day's are read, 16 at a time.
+Earlier versions read every object of the day whatever its name, so both can
+share a store and nothing is migrated.
+
+If a read fails, the chain starts again from sequence 1.
+
+## Verifying forked chains
+
+A store holds a tree of chains, not one chain. A serve continues from the head
+it finds, so two serves alive at the same time, in a team or for a moment during
+a rolling restart, both write the sequence after that head and fork the chain.
+An `instanceId` does not name a chain either: a chain runs through every
+instance that continued it.
+
+`audit.verify` therefore links by digest. Every event must follow some event one
+sequence lower, whichever serve wrote it, or the seed for sequence 1. The event
+format records nothing about chains, so stores written by earlier versions
+verify too. The message counts the chains when there are several, and a break
+names the instance that wrote the event when several wrote the range.
+
+A chain can begin before the range. When the first event of an instance has no
+parent in the range, verify looks for it in earlier days, newest first, up to 90
+days back, and reports a break if it is not there. Two cases are left unchecked
+instead, are not counted as checked, and are named in the message when there is
+more than one: the lowest event of a range that does not start at sequence 1,
+and the start of a chain that retention cut.
+
+Retention is taken to have cut a chain only when all of these hold, because the
+`instanceId` of an edited event proves nothing:
+
+- No earlier day in reach has events, and the event is on the oldest day in the
+  range that has any.
+- That day has no sequence 1, which would mean the log is complete.
+- Another event follows it.
+- No chain ends at a lower sequence before that following event was written. An
+  edited or deleted event leaves such an end behind it.
+
+What verify cannot see:
+
+- The last events of a chain can be deleted unnoticed, and each fork has such an
+  end.
+- On the oldest day left by retention, an edit to the first event of a fork goes
+  unnoticed when another chain continues from the same parent, as does an edit
+  to one of the unchecked events.
+- The digest has no key, so someone who can write to the store can add a chain
+  that verifies. The chain count shows it.
+
+The lookback has no cap on what it reads: past a cap, an edited event would have
+to be left unchecked. A quiet serve beside a busy one can make a short range read
+every day back to the quiet serve's last event.
+
+An untouched log still reads as broken in these cases:
+
+- A serve writes again after more than 90 days, or after retention removed its
+  last event, while others kept writing.
+- On the oldest day left by retention, a chain ended before a cut chain with
+  higher sequences wrote its second event.
+- The only event left of a cut chain is on that day.
+- A chain started over at sequence 1 on that day, beside a cut chain.
 
 ## Delivery to sinks
 
@@ -147,6 +221,11 @@ other sink:
   sink. `flush` and `close` respect it, so events still pending for a sink
   that is backing off at shutdown are not delivered to that sink; they do not
   appear in its drop count.
+- **Reload swaps before it closes.** A reload builds the new external sinks,
+  flushes the emitter, swaps the sinks, and only then flushes and closes the old
+  ones, because a closed sink accepts events and drops them. If any new sink
+  cannot be built, those already built are closed and the running ones stay. An
+  event whose write is in flight at the swap may reach the destination twice.
 
 ## Configuration
 
@@ -189,12 +268,72 @@ A store entry without `type` + `config` uses the repo's existing control-plane
 store (the shared datastore). That works for development but logs a startup
 warning; production should use a dedicated store.
 
-An external sink (`audit.sinks`, webhook or syslog) may take a `filter` block
+An external sink (`audit.sinks`: webhook, syslog or an extension type) may take a `filter` block
 with `categories`, `tier` (`management`, `data` or `all`) and `outcomes`.
 Startup and hot-reload warn about each bad value: a filter that is not a
 mapping, an unknown key, a list given as a single value, or an unknown
 category, tier or outcome. The config still loads, and the sink filters by the
 value as written, so a misspelt `tier` still means the sink receives nothing.
+
+A syslog sink's `hostname` is sent as the RFC 5424 HOSTNAME field, `swamp-serve`
+when absent. It is taken literally, and a value the field cannot carry refuses
+the config: it must be 1 to 255 printable ASCII characters without spaces.
+
+Sinks receive events only while audit is on, which needs at least one entry in
+`audit.stores`. `audit.sinks` without stores does nothing.
+
+## Extension sinks
+
+An `audit.sinks` entry whose `type` is `@collective/name` is an extension's
+[audit sink type](../primitives/extensions.md#vaults-datastores-reports-webhooks-audit-sinks-and-event-sources):
+
+```yaml
+audit:
+  sinks:
+    - type: "@acme/kafka"
+      config:
+        topic: audit
+        password: "@vault=siem:kafka-password"
+      filter:
+        tier: all
+```
+
+`config` belongs to the extension. serve resolves every `@env=`, `@file=` and
+`@vault=` string in it, at any depth, then checks it against the type's
+`configSchema`. A setting beside `type`, `config` and `filter` is unknown.
+
+The extension implements `AuditSinkWriter` (`write`, optional `flush` and
+`close`), not `AuditSink`. `ExtensionAuditSink` keeps serve's rules outside
+third-party code:
+
+- **Never durable.** serve refuses requests while a durable sink is stuck, so
+  whatever the extension returns, it is delivered to like a webhook.
+- **Its name is its type**, so an extension cannot take another sink's name.
+- **Filtered copies.** The filter runs before `write`, an empty batch is never
+  written, and events are cloned, so a sink that changes one changes nothing
+  another sink or the store receives.
+- **Bounded.** `write` has the emitter's 30s timeout. `createSink`, `flush` and
+  `close` have 5s each, so a hung sink cannot hold up startup, a reload or
+  shutdown. The `signal` passed to `createSink` is aborted when serve is done
+  with the sink, whether or not `close` returned.
+- **Redacted errors.** Resolved secrets, and the value of every config field the
+  sink's schema marks `sensitive`, are removed from every message a sink or its
+  schema raises, since a failed `fetch` quotes its URL.
+- **Trusted.** The type must be local or from a trusted collective, by the same
+  rule as [webhook schemes](../primitives/serve.md). It is checked when
+  the sink is built and again on every write against the trust list in force, so
+  a sink whose collective leaves the list closes at its next write even when the
+  reload that removed it kept the old sinks.
+
+A failed `write` is retried with the same events, so a destination can see an
+event twice; its `id` identifies it. A pulled extension updated on a running
+serve keeps its old sink code until `swamp serve reload`, which refreshes pulled
+types and then builds the sinks again. A reload does not reread a local sink's
+source, as with local webhooks; restart serve after editing one.
+
+Events reach every external sink in plain text, `principalUsername`,
+`principalEmail` and `sourceIp` included. HMAC, when enabled, covers
+`resourceName`, `methodName` and `detail`, never those three.
 
 ## What is audited
 
@@ -251,13 +390,23 @@ webhook, a worker's secret load, a login, or serve ending a token's sessions on
 its own, has none, and neither does a token
 issued before clients.
 
+What a method does through `context.asCaller` is recorded under the person who
+started its run, with `agent`, the name of the behavior acting for them, and
+`agentRunId`, the run it acted in. That covers its requests, the behaviors it
+runs, and what it was refused. A behavior it runs is a `model.method.run` event.
+The run's own event has neither, since the person asked for that run.
+
 These fields are added only when set, so the chain digest of an event without
 them is unchanged, and the digest covers them when they are set. JSON outputs (`swamp audit log --json`, JSON export,
 webhook, store and WebSocket sinks) carry them. Syslog, CEF, CSV export and the
 `swamp audit log` table keep their fixed fields for the username and email, but
 carry `client`: a `client=` key in syslog, `cs4` with `cs4Label=client` in CEF,
 a `client` column after `initiatedBy` in CSV, so consumers must parse CSV by its
-header, and a last `CLIENT` column in the table. The dashboard's Activity view
+header, and a `CLIENT` column in the table. They carry `agent` and `agentRunId`
+where an agent acted: under those names in syslog, `cs5` and `cs6` with their
+labels in CEF, and a last `AGENT` column in the table, which is there only when a
+row has one. CSV has no column for them, so an export where no agent acted keeps
+its format: `detail` starts with `agent=` and `agentRunId=`. The dashboard's Activity view
 names the actor by username, email, or both, falling back to `initiatedBy`, and
 appends `via <client>` for a client that is not `direct:*`; the expanded event
 shows any client. Run detail does the same for who started the run and for each
@@ -297,9 +446,27 @@ Every `audit.*` request needs `admin` on `access:audit`, except
 `audit.unsubscribe`, which only ends the caller's own stream.
 
 - `audit.query`: paginated query filtered by time range, principal, category,
-  action, resource and outcome.
+  action, resource and outcome. `actions` takes a set of up to 32 actions and
+  matches an event whose action is any of them, read in the model spelling as
+  `action` is; the host console's Activity view selects with it. Pages run
+  oldest first, and `cursor` continues from the last event of the previous
+  page. With `newest`, the reply is the newest events of the window, still
+  oldest first, and its `cursor`, set while older events remain, is the
+  oldest event of the page; `newest` with that cursor returns the events just
+  before it, so a reader pages back from the end of the window and new events
+  do not move the pages it has yet to read. The dashboard's Activity history
+  asks for `newest` and reads one page; the host console's Activity view
+  pages back. Without `since`, the window
+  starts at midnight UTC of the previous day. A query keeps at most 50,000
+  matching events, the oldest in the window, or with `newest` the newest,
+  applying the filters as it reads, so events it leaves out do not use up that
+  cap. It stops reading at the first date boundary past 500,000 events read,
+  so a narrow filter over a wide window stays bounded. When either limit cuts
+  the read, the reply carries `truncated: true` and `total` is a lower bound.
 - `audit.verify`: checks chain integrity for a time range and reports broken
-  chains or missing events.
+  chains or missing events. It checks each batch file as it reads it and keeps
+  only the ends of each run of linked events, so a range of any size is checked
+  whole. See [Verifying forked chains](#verifying-forked-chains).
 - `audit.timeline`: the agent command audit behind `swamp audit --server` (see
   `design/surfaces/audit.md`).
 
@@ -308,8 +475,16 @@ Every `audit.*` request needs `admin` on `access:audit`, except
 - `swamp audit log`: query the audit log with `--since`, `--until`,
   `--principal`, `--category`, `--action`, `--outcome`, `--limit`.
 - `swamp audit verify`: check chain integrity for a time range.
-- `swamp audit log --follow`: after the initial query, stream new events live
-  until Ctrl+C.
+- `swamp audit log --follow`: print the newest `--limit` events of the window,
+  oldest first, then stream new events live until Ctrl+C. It subscribes before
+  it reads, so an event is never printed twice. The only events it can miss
+  were emitted shortly before the subscription and not yet written to the
+  store when the query read it: at most one audit flush interval, 5 seconds by
+  default. With `--cursor` it starts from that cursor instead. A serve that
+  predates `newest` returns the oldest page, and log mode says so. It is
+  recognised by its cursor, which is the last event of the page instead of the
+  first; a one-event page cannot tell the two apart and carries no note. In
+  JSON mode the output is one event object per line and carries neither note.
 
 ## Behavior spelling
 
@@ -368,14 +543,15 @@ Actions:
   principal's sessions and streams without one
 
 `DeviceAuthDeps` carries the `AuditEmitter` and `instanceId`. The serve HTTP
-handler resolves `sourceIp` (honouring `trustProxy` / `X-Forwarded-For`) and
-passes it on. With no `auditEmitter`, the emit helper does nothing.
+handler resolves `sourceIp` once per request (`requestClientAddress`: behind
+`--trust-proxy` the rightmost `X-Forwarded-For` entry after the trusted
+proxies) and passes it on. With no `auditEmitter`, the emit helper does nothing.
 
 The `access.token.revoke` WebSocket handler audits token revocation under the
 `admin` category.
 
 Successful `auth.token.used` events hold the token name, principal, source IP
-and ingress metadata, never the secret. They are best-effort and cannot
+and ingress metadata (`mcp` for a request to `/mcp`), never the secret. They are best-effort and cannot
 interrupt authentication. Like other events, they record the token's principal
 as its kind in `principalKind` and its bare id in `principalId` (a worker token
 `worker:build-1` is `principalKind: "worker"`, `principalId: "build-1"`), with
@@ -437,13 +613,56 @@ workflow as the resource:
   requests on the workflow (`workflow.schedule.pause`,
   `workflow.schedule.resume`).
 - `workflow.webhook.fire`: a webhook run started. Detail carries `route` and
-  `run`; source IP is the sender's (`X-Forwarded-For` when `--trust-proxy`).
+  `run`; source IP is the sender's (the rightmost `X-Forwarded-For` entry after
+  the trusted proxies when `--trust-proxy`).
 - `workflow.webhook.rejected`: a delivery was refused before it queued (missing
   header, invalid signature, oversized body, queue full, shutting down, handler
   failure). Outcome `failure`; detail carries `route` and `reason`. Because
   this traffic is unauthenticated, rejections are coalesced per route and reason:
   one event per 60 s window, with `suppressed=<n>` counting those dropped since
   the previous event (`src/serve/webhook_audit_coalescer.ts`).
+- `behavior.lifecycle.timer.fire`: a lifecycle timer started a run, as
+  `service:lifecycle-timer`, with the behavior as the resource
+  (`resourceKind: "model"`). Detail carries `timer`, `in`, `run`,
+  `anchorVersion`, `dueAt`, `lateMs` and `runId`. A firing whose method failed
+  has outcome `failure` and an `errorCode`, and no `runId` when the run reported
+  none. Emitted by the leading serve.
+- `behavior.lifecycle.timer.skipped`: a timer firing did not run. Outcome
+  `success` for `reason=stale`, `wrong_state`, `claimed` or `paused`, and
+  `failure` for `transition_pending`, `too_late` or `remote_unsupported`,
+  where a due firing was lost (`src/serve/trigger_audit.ts`).
+- `behavior.lifecycle.trigger.fire`: a lifecycle trigger started a run, as
+  `service:lifecycle-trigger`, with the behavior as the resource. Detail
+  carries `trigger`, `event` (the schedule slot or the source record),
+  `run`, `depth` and `runId`. Emitted by the leading serve.
+- `behavior.lifecycle.trigger.skipped`: a trigger firing did not run. Outcome
+  `success` for `reason=stale`, `wrong_state`, `claimed` or `paused`, and
+  `failure` for every other reason, including `claim_failed`,
+  `trigger_chain_too_deep`, `trigger_chain_repeated` and the `target_*`
+  reasons, where a firing was
+  lost.
+- `behavior.lifecycle.trigger.signalled`: a trigger sent a workflow signal
+  instead of running a method, with the behavior as the resource. Detail carries
+  `trigger`, `event`, `workflow`, `key`, `scope`, `outcome` (`accepted`, `held`,
+  `started`, `duplicate` or `refused`) and `depth`, and for a refusal its
+  `errorCode` and `message`. The payload is never recorded. Outcome `failure`
+  only for `refused`. A signal that is sent again after a passing refusal is
+  audited here once, with its last outcome.
+- `workflow.event_source.start` and `workflow.event_source.stop`: an
+  [event source](event-sources.md) began or ended, as `service:event-source`,
+  with its workflow as the resource. Detail carries `source` and `type`, and for
+  a stop `reason` (`ended`, `returned`, `failed`, `stopped`, or `worker_gone` when
+  its worker left or drained), `errorCode` and `event`. For a source on a worker
+  both carry `worker`. Every reason but `ended` has outcome `failure`.
+- `workflow.event_source.refused`: an event was refused for a reason that may
+  pass, so its source waits and sends it again; once per event. Detail carries
+  `source`, `type`, `errorCode` and `event`, never the
+  payload. Each signal a source sends is audited as any other signal is, one
+  event per send, so an event that waits has one for every try.
+- `behavior.lifecycle.trigger.versions_skipped`: a look found more new
+  versions of a behavior's lifecycle record than it offers (the newest 50), so
+  the older ones were never offered to its triggers. Outcome `failure`; detail
+  carries `from`, `to` and `count`.
 
 A run refused by authorization is an `access` denial (`action: run`, outcome
 `denied`, with the decision), like a refused WebSocket request. Audit writes for
@@ -496,6 +715,15 @@ body, response body or value reaches it, whatever the policy picks, and a
 `none` rule drops it as for any other event. Implementation: `#audit` in
 `src/serve/dispatch_secret_loads.ts`; serve hands the route its emitter through
 `DataPlane.setAudit`.
+
+A capability read or `runModel` call a worker makes outside a dispatch
+(`readDefinition`, `resolveModel`, `readOutput`, `listVersions` or `runModel`
+with no active dispatch, or with several and no `dispatchId`) is refused and writes one event: category `access`,
+action `worker.capability.refused`, outcome `denied`, principal kind `worker`
+and `resourceKind` `worker`, both naming the worker. The channel carries no
+address, so `sourceIp` is `unknown`. Its `detail` holds the verb and the reason.
+Implementation: `#auditRefusal` in `src/serve/capability_service.ts`; serve hands
+it the emitter through `CapabilityService.setAudit`.
 
 ## System events
 
@@ -569,9 +797,12 @@ hot-reload of external sinks.
 | AlertAction             | Value Object       | `src/domain/serve_audit/`         |
 | AuditSinkHotReloader    | Domain Service     | `src/domain/serve_audit/`         |
 
-## Future phases
+## Phase 6 (completed)
 
-- **Phase 6**: Extension sink API. Extension authors could register custom audit
-  sinks (Kafka, Elasticsearch, etc.) through the AuditSink interface. This needs
-  design work on the trust model, discovery and packaging, sandbox, and
-  lifecycle.
+Extension sinks: see [Extension sinks](#extension-sinks).
+
+| Concept               | DDD Building Block | Location                  |
+| --------------------- | ------------------ | ------------------------- |
+| AuditSinkWriter       | Port Interface     | `src/domain/serve_audit/` |
+| AuditSinkTypeRegistry | Registry           | `src/domain/serve_audit/` |
+| ExtensionAuditSink    | Adapter            | `src/serve/audit_sinks/`  |

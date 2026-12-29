@@ -216,13 +216,15 @@ All extension types follow the same lifecycle:
 
 ## Discovery & Loading
 
-| Type      | Location                        | Export name              | Bundle cache                |
-| --------- | ------------------------------- | ------------------------ | --------------------------- |
-| Behavior  | `extensions/behaviors/**/*.ts`  | `export const behavior`  | (bundled inline)            |
-| Vault     | `extensions/vaults/**/*.ts`     | `export const vault`     | `.swamp/vault-bundles/`     |
-| Datastore | `extensions/datastores/**/*.ts` | `export const datastore` | `.swamp/datastore-bundles/` |
-| Report    | `extensions/reports/*.ts`       | `export const report`    | (bundled inline)            |
-| Webhook   | `extensions/webhooks/**/*.ts`   | `export const webhook`   | `.swamp/webhook-bundles/`   |
+| Type         | Location                          | Export name                | Bundle cache                   |
+| ------------ | --------------------------------- | -------------------------- | ------------------------------ |
+| Behavior     | `extensions/behaviors/**/*.ts`    | `export const behavior`    | (bundled inline)               |
+| Vault        | `extensions/vaults/**/*.ts`       | `export const vault`       | `.swamp/vault-bundles/`        |
+| Datastore    | `extensions/datastores/**/*.ts`   | `export const datastore`   | `.swamp/datastore-bundles/`    |
+| Report       | `extensions/reports/*.ts`         | `export const report`      | (bundled inline)               |
+| Webhook      | `extensions/webhooks/**/*.ts`     | `export const webhook`     | `.swamp/webhook-bundles/`      |
+| Audit sink   | `extensions/auditSinks/**/*.ts`   | `export const auditSink`   | `.swamp/audit-sink-bundles/`   |
+| Event source | `extensions/eventSources/**/*.ts` | `export const eventSource` | `.swamp/event-source-bundles/` |
 
 Behaviors also load from `extensions/models/**/*.ts`, and either directory
 accepts `export const model` as well as `export const behavior` (see
@@ -232,6 +234,14 @@ skipped. When a file fails to load, swamp emits `swamp-warning:` on stderr.
 
 If an extension doesn't appear after creation, delete stale bundles
 (`rm -rf .swamp/<type>-bundles/`) and retry.
+
+To see which npm and JSR packages an extension contains, run
+`swamp extension list --packages --json`. Each installed extension gets a
+`packages` inventory, and the repository's own extension code a `local` one,
+read from the built bundles and sources on disk with no network. An inventory
+whose `completeness` is not `complete` (for example `bundle-missing` before the
+extension has first loaded) is not the full list. zod is never listed: swamp
+supplies its own to every extension.
 
 ## Quality Scorecard
 
@@ -252,11 +262,11 @@ or local package.json code), and `secret-safe-docs`: README, manifest
 description and describe strings keep secrets in a vault
 (`${{ vault.get(<vault>, <key>) }}`).
 
-Run `swamp extension quality manifest.yaml --json` for a local self-check; add
-`--isolated` to run `deno doc` without the local cache and credentials, as the
-registry does. Dependency trust is evaluated automatically — npm dependencies
-are audited against OSV.dev advisories and trust signals (downloads, license,
-recency, maintainer count). HIGH/CRITICAL vulnerabilities block push.
+Run `swamp extension quality manifest.yaml --json` for a local self-check; it
+measures documentation from the archive's own source, as the registry does.
+Dependency trust is evaluated automatically — npm dependencies are audited
+against OSV.dev advisories and trust signals (downloads, license, recency,
+maintainer count). HIGH/CRITICAL vulnerabilities block push.
 
 See [references/quality/rubric.md](references/quality/rubric.md) for the full
 rubric and [references/quality/templates.md](references/quality/templates.md)
@@ -276,6 +286,11 @@ Behaviors have the richest API surface. For behavior-specific guidance:
 - **Cross-behavior reads and calls** (`readModelData`, `queryData`, `runModel`)
   — never shell out to `swamp` from a method:
   [references/model/api.md](references/model/api.md#cross-behavior-access)
+- **Restricting a method to certain callers** (`calledBy`):
+  [references/model/api.md](references/model/api.md#calledby--see-which-behavior-called-this-method)
+- **Ownership and cross-instance lookups** (`findResource`): the record of one
+  spec under one name, in whichever instances of a type hold it —
+  [references/model/api.md](references/model/api.md#findresource--find-one-specs-record-across-instances-of-a-type)
 - **Factory behaviors**: multiple outputs from one spec —
   [references/model/scenarios.md](references/model/scenarios.md#scenario-3-factory-behavior-for-discovery)
 - **CRUD lifecycle**: create/update/delete/sync patterns —
@@ -317,6 +332,9 @@ the vault instance name, the second is the parsed config.
   [references/datastore/examples.md](references/datastore/examples.md)
 - **Testing**:
   [references/datastore/testing.md](references/datastore/testing.md)
+- **Add v3 support or the control plane** to an existing datastore extension,
+  step by step, and which backends can host v3:
+  [references/datastore/v3-support.md](references/datastore/v3-support.md)
 - **Troubleshooting**:
   [references/datastore/troubleshooting.md](references/datastore/troubleshooting.md)
 

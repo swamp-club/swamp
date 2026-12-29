@@ -86,6 +86,12 @@ const GUARDED_PINNED = [
   "src/cli/last_evaluated_trust.ts:realDeps",
   "src/cli/commands/datastore_catalog_pull.ts:datastoreCatalogPullCommand",
   "src/cli/commands/datastore_gc.ts:datastoreGcCommand",
+  // the config comes from requireInitializedRepoReadOnly, format-checked
+  "src/cli/commands/datastore_log.ts:datastoreLogCommand",
+  // a revert lists the restored copy of a v3 target the seed formatted itself
+  "src/infrastructure/datastore_v3/migration/v3_bucket_seed.ts:inspectPublishedV3",
+  // serve's own datastore, format-checked when serve started
+  "src/serve/handlers/admin_handlers.ts:handleDatastoreLog",
   // through serve it reads the checkout's copy, resolved and format-checked by
   // resolveDatastoreForRepo
   "src/cli/commands/datastore_status.ts:datastoreStatusCommand (x2)",
@@ -95,14 +101,23 @@ const GUARDED_PINNED = [
   "src/infrastructure/datastore_v3/v3_bucket_setup.ts:holdsV2RootData",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:takeV3WriterHold (x5)",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:holdV3Writer",
+  // reached only through holdV3Writer, whose callers ran the format guard
+  "src/infrastructure/datastore_v3/v3_repo_context.ts:takeCommitSection (x3)",
+  "src/infrastructure/datastore_v3/v3_repo_context.ts:outboxClean",
+  // teardown of a writer that holdV3Writer let in
+  "src/infrastructure/datastore_v3/v3_repo_context.ts:takeTeardownSections",
   "src/infrastructure/datastore_v3/serve_upstream_binding.ts:resetCopyForCaller",
   "src/infrastructure/datastore_v3/checkout_view.ts:leaseUnlessAligned",
   "src/infrastructure/datastore_v3/serve_catch_up.ts:ServeCatchUp",
   // runs only on a handle the command opened behind the guard
   "src/infrastructure/datastore_v3/serve_compaction_follow.ts:ServeCompactionFollower",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:ensureV3CopyCurrentNow",
+  "src/infrastructure/datastore_v3/v3_repo_context.ts:ensureV3BaseFilesOwnerIndexAt",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:startV3ReplicationUpkeep",
-  "src/infrastructure/datastore_v3/v3_repo_context.ts:recoverAndMark",
+  "src/infrastructure/datastore_v3/v3_repo_context.ts:recoverAndMarkTraced",
+  // on the handle its read-only command already opened past the guard
+  "src/infrastructure/datastore_v3/v3_repo_context.ts:landFinishedWhileReading",
+  "src/infrastructure/datastore_v3/v3_repo_context.ts:landFinishedOnReplica",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:refuseUnlessOwner",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:v3ClaimCommitLog",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:followV3Datastore",
@@ -111,10 +126,26 @@ const GUARDED_PINNED = [
   "src/infrastructure/datastore_v3/v3_repo_context.ts:v3CommitFeedSource",
   "src/infrastructure/datastore_v3/serve_feed.ts:applyV3LeaderChanges",
   "src/infrastructure/datastore_v3/serve_feed.ts:v3FollowerCopyCursor",
-  "src/infrastructure/datastore_v3/v3_repo_context.ts:v3RepositoryFactoryConfig",
+  "src/infrastructure/datastore_v3/v3_repo_context.ts:v3RepositoryFactoryConfig (x2)",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:v3RetentionHistory",
+  // datastore compact --history, after requireInitializedRepo's guard
+  "src/infrastructure/datastore_v3/v3_repo_context.ts:compactV3HistoryNow",
+  // the bucket migration's freeze: its caller resolved the v2 datastore behind
+  // the guard, and the freeze's own marker refuses v2 clients
+  "src/infrastructure/datastore_v3/migration/bucket_freeze.ts:refuseHeldModelLocks",
+  // whether a bridged datastore's lock can be kept; the freeze opens it next
+  "src/infrastructure/datastore_v3/migration/bucket_freeze.ts:refuseExtension",
+  "src/infrastructure/datastore_v3/migration/bucket_freeze.ts:takeLock",
+  // frees only the v2 locks a switch recorded under its own nonces
+  "src/infrastructure/datastore_v3/migration/bucket_switch.ts:releaseRecorded",
+  // reads only the format marker, inside a push the caller already guarded
+  "src/infrastructure/persistence/v2_push_format_guard.ts:guardV2Pushes (x2)",
   "src/infrastructure/datastore_v3/v3_config_adoption.ts:planV3ConfigAdoption",
   "src/serve/handlers/admin_handlers.ts:handleDatastoreStatus",
+  // catches up the handle serve opened past the guard
+  "src/serve/handlers/admin_handlers.ts:handleDoctorDatastores (x2)",
+  // reads the names; doctor opens the datastore past the guard first
+  "src/infrastructure/datastore_v3/definition_name_inspection.ts:inspectBehaviorNames",
   "src/cli/commands/datastore_lock.ts:datastoreLockReleaseCommand (x2)",
   "src/cli/commands/datastore_lock.ts:datastoreLockStatusCommand (x4)",
   "src/cli/commands/datastore_namespace.ts:buildMigrateDeps",
@@ -122,13 +153,27 @@ const GUARDED_PINNED = [
   "src/cli/commands/doctor_datastores.ts:createDoctorDatastoresDeps (x2)",
   "src/cli/commands/doctor_datastores.ts:createRepairDeps",
   "src/cli/commands/doctor_datastores.ts:createUnpushedRepairSetup",
-  "src/cli/commands/serve.ts:serveCommand (x8)",
+  // builds a sync service to scan the remote index, and reads the format marker
+  // before writing; writes go through requireInitializedRepoUnlocked
+  "src/cli/commands/doctor_datastores.ts:createV2IndexDamageRepairDeps (x2)",
+  "src/cli/commands/serve.ts:serveCommand (x9)",
+  // serve and the token commands pass a config from resolveDatastoreForRepo or
+  // requireInitializedRepoUnlocked; it only reads the root's control plane
+  "src/cli/root_control_plane_store.ts:openRootControlPlaneStore",
+  // its config comes from resolveDatastoreForRepo; it reads capabilities and
+  // never locks, pulls or pushes
+  "src/cli/commands/serve_fingerprint.ts:fingerprintDatastoreFacts",
   "src/cli/retention_teardown.ts:runRetentionAtCommandEnd",
+  // its config comes from requireInitializedRepoReadOnly; it reads files and
+  // never locks, pulls or pushes
+  "src/cli/workspace_promote_run.ts:requireReachableDatastore (x2)",
   "src/cli/managed_config_sync.ts:coordinatedGlobalLock",
   "src/cli/repo_context.ts:acquireModelLocks (x5)",
   "src/cli/repo_context.ts:pullModelsUnlocked (x3)",
   "src/cli/repo_context.ts:createModelLock (x2)",
   "src/cli/repo_context.ts:createWorkflowRunLock (x2)",
+  // calls ensureSupportedDatastoreFormat before the global lock it inspects
+  "src/cli/repo_context.ts:tryAcquireModelLock",
   "src/cli/repo_context.ts:flushSinglePhasePush",
   "src/cli/repo_context.ts:flushTwoPhasePush",
   "src/cli/repo_context.ts:requireInitializedRepo (x3)",
@@ -142,8 +187,25 @@ const GUARDED_PINNED = [
   "src/infrastructure/persistence/server_token_lock.ts:withServerTokenLock",
   "src/libswamp/datastores/migrate_index.ts:createMigrateIndexDeps",
   "src/libswamp/datastores/lock.ts:scanCustomModelLocks",
-  "src/libswamp/datastores/setup.ts:datastoreSetupExtension",
+  "src/libswamp/datastores/setup.ts:datastoreSetupExtension (x2)",
   "src/libswamp/datastores/sync.ts:createDatastoreSyncDeps",
+  // reads the current datastore's plane, which setup has already checked is v2;
+  // and locks the empty repo-local v3 log setup moves off, whose marker it read
+  "src/libswamp/datastores/setup.ts:createDatastoreSetupDeps (x2)",
+  // reads the target's marker first and goes on only for an empty prefix,
+  // which it then marks format 3, or a prefix its own seed id marked
+  "src/infrastructure/datastore_v3/migration/v3_bucket_seed.ts:seedV3BucketDatastore (x2)",
+  // takes no lock and writes no datastore state; every read it makes runs the
+  // strict format read first, and the freeze checks the marker before it writes
+  "src/cli/commands/datastore_migrate_v3.ts:bucketContext (x3)",
+  // an extension's place, for the scan; migrate-v3 resolved this config already
+  "src/cli/migrate_v3_process_scope.ts:keysOf",
+  // resolves the v3 target's provider for the seed and switch, which the
+  // freeze guards; it opens nothing of its own
+  "src/cli/commands/datastore_migrate_v3.ts:migrateCommand (x3)",
+  // only inspects the lock a live freeze would hold; writes no more than the
+  // marker its own run replaced or wrote
+  "src/infrastructure/datastore_v3/migration/migration_runner.ts:revertBucketRun",
 ];
 
 Deno.test("every production path that opens a datastore is behind the format guard", async () => {

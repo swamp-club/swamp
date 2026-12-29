@@ -513,16 +513,16 @@ Deno.test("typed local behavior: run delivers the exact value of every canary cl
       assertEquals(last.args.note, f.stored.password, canary.class);
       assertEquals(last.globalArgs.token, f.stored.token, canary.class);
       assertStringIncludes(String(last.unresolved?.password), "__SWAMP_VSEC_");
-      // One probe for the reference, then one load for the attempt.
-      assertEquals(f.counting.readsOf(keyOf(i)) - before, 2, canary.class);
+      // One probe for the reference, whose read serves the attempt's load.
+      assertEquals(f.counting.readsOf(keyOf(i)) - before, 1, canary.class);
       assertValueFree(
         f,
         JSON.stringify(events),
         `run events (${canary.class})`,
       );
     }
-    // A second attempt of the same definition is a new run: it probes and
-    // loads again.
+    // A second attempt of the same definition is a new run: it probes again,
+    // and the probe's read serves its load.
     const before = f.counting.readsOf(keyOf(0));
     await collect<ModelMethodRunEvent>(
       modelMethodRun(createLibSwampContext(), f.runDeps(), {
@@ -532,7 +532,7 @@ Deno.test("typed local behavior: run delivers the exact value of every canary cl
         lastEvaluated: false,
       }),
     );
-    assertEquals(f.counting.readsOf(keyOf(0)) - before, 2);
+    assertEquals(f.counting.readsOf(keyOf(0)) - before, 1);
     assertEquals(f.received.at(-1)!.args.password, f.canaries[0].value);
     await assertNoPlaintextOnDisk(f);
   });
@@ -587,13 +587,13 @@ Deno.test("typed local behavior: --last-evaluated replays the cache as reference
     assertEquals(error, undefined, JSON.stringify(error));
     // The replay restored references and loaded the current value at
     // delivery: one load per data-origin reference (authorized, not probed),
-    // a probe and a load for the runtime vault.get.
+    // and one probe for the runtime vault.get, whose read serves its load.
     const last = f.received.at(-1)!;
     assertEquals(last.args.note, `n-${rotated}`);
     assertEquals(last.globalArgs.token, rotated);
     assertEquals(last.args.password, f.canaries[0].value);
     assertEquals(f.counting.readsOf(f.stored.key) - storedBefore, 1);
-    assertEquals(f.counting.readsOf(keyOf(0)) - canaryBefore, 2);
+    assertEquals(f.counting.readsOf(keyOf(0)) - canaryBefore, 1);
     assertStringIncludes(String(last.unresolved?.note), "__SWAMP_VSEC_");
     assertValueFree(f, JSON.stringify(events), "replay events");
     await assertNoPlaintextOnDisk(f);
@@ -659,17 +659,17 @@ Deno.test("typed local behavior: context.runModel rechecks under its own registr
     const first = await f.access(invoke);
     assertEquals(first.ok, true, JSON.stringify(first));
     assertEquals(f.received.at(-1)!.args.password, f.canaries[1].value);
-    assertEquals(f.counting.readsOf(keyOf(1)) - before, 2);
+    assertEquals(f.counting.readsOf(keyOf(1)) - before, 1);
     // A retry is a new attempt on a new independent registry: it checks the
-    // reference anew and loads again.
+    // reference anew, and that probe's read serves its load.
     const second = await f.access(invoke);
     assertEquals(second.ok, true);
-    assertEquals(f.counting.readsOf(keyOf(1)) - before, 4);
+    assertEquals(f.counting.readsOf(keyOf(1)) - before, 2);
     assertEquals([...callerRegistry.all()].length, 1);
     assertEquals(callerRegistry.entryOf(callerSentinel) !== undefined, true);
     const refused = await f.access(invoke, ["other-vault"]);
     assertEquals(refused.ok, false);
-    assertEquals(f.counting.readsOf(keyOf(1)) - before, 4);
+    assertEquals(f.counting.readsOf(keyOf(1)) - before, 2);
     assertValueFree(f, JSON.stringify(refused), "the refusal");
     await assertNoPlaintextOnDisk(f);
   });
@@ -781,10 +781,11 @@ Deno.test("typed local behavior: validate reports value-free diagnostics, delive
     assertStringIncludes(String(seen.unresolved?.token), "__SWAMP_VSEC_");
     assertStringIncludes(String(seen.unresolved?.note), "__SWAMP_VSEC_");
     assertEquals(seen.loaded, true);
-    // One probe and one load per reference: canary-2's probe was paid by the
-    // diagnostics definition, whose misuse was refused before any load.
-    assertEquals(f.counting.readsOf(keyOf(2)) - before2, 2);
-    assertEquals(f.counting.readsOf(keyOf(3)) - before3, 2);
+    // One probe per reference, whose read serves the load: canary-2's probe
+    // was paid by the diagnostics definition, whose misuse was refused before
+    // any load, and the validation run's shared registry kept its value.
+    assertEquals(f.counting.readsOf(keyOf(2)) - before2, 1);
+    assertEquals(f.counting.readsOf(keyOf(3)) - before3, 1);
 
     const checksBefore = f.checked.length;
     const before4 = f.counting.readsOf(keyOf(4));
@@ -829,7 +830,7 @@ Deno.test("typed local behavior: validate reports value-free diagnostics, delive
       JSON.stringify(defaulted.results),
     );
     assertEquals(f.checked.at(-1)!.globalArgs.token, f.canaries[8].value);
-    assertEquals(f.counting.readsOf(keyOf(8)) - before8, 2);
+    assertEquals(f.counting.readsOf(keyOf(8)) - before8, 1);
 
     const envless = await deps.validateModel(envlessDef, f.model, f.type);
     assertEquals(
@@ -896,7 +897,7 @@ Deno.test("typed local behavior: validate reports value-free diagnostics, delive
       `\${{ env.${unsetVariable} }}`,
     );
     assertEquals(f.checked.at(-1)!.loaded, true);
-    assertEquals(f.counting.readsOf(keyOf(5)) - before5, 2);
+    assertEquals(f.counting.readsOf(keyOf(5)) - before5, 1);
 
     // A refused destination beside an unset variable is refused whichever
     // of the two is evaluated first.
@@ -1304,7 +1305,7 @@ Deno.test("typed local behavior: model.method inputs arrive at the trusted metho
       "__SWAMP_VSEC_",
     );
     assertEquals(f.received.at(-1)!.args.password, f.canaries[5].value);
-    assertEquals(f.counting.readsOf(keyOf(5)) - before, 2);
+    assertEquals(f.counting.readsOf(keyOf(5)) - before, 1);
     await assertNoPlaintextOnDisk(f);
   });
 });

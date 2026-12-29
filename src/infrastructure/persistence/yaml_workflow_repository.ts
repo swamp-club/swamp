@@ -33,11 +33,19 @@ import {
   stagingTierOf,
 } from "./config_staging.ts";
 import { resolveEffectiveWorkflowsDir } from "./paths.ts";
+import {
+  isPrimaryWorkflowFileName,
+  parseWorkflowText,
+} from "./workflow_file_parse.ts";
 import { getLogger } from "@logtape/logtape";
+import { cachedWorkflow, keepWorkflow } from "./workflow_definition_cache.ts";
 import { atomicWriteTextFile } from "./atomic_write.ts";
 import { isIoError } from "./io_errors.ts";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
-import type { WorkflowRepository } from "../../domain/workflows/repositories.ts";
+import type {
+  OwnedWorkflowScan,
+  WorkflowRepository,
+} from "../../domain/workflows/repositories.ts";
 import { assertSafePath } from "./safe_path.ts";
 import { readDirSorted } from "./sorted_dir_entries.ts";
 import {
@@ -46,8 +54,7 @@ import {
 } from "../../domain/workflows/workflow_id.ts";
 import {
   isFilenameSafeName,
-  Workflow,
-  type WorkflowData,
+  type Workflow,
 } from "../../domain/workflows/workflow.ts";
 import { WorkflowSchemaError } from "../../domain/workflows/workflow_schema_error.ts";
 import {
@@ -56,10 +63,12 @@ import {
 } from "../../domain/workflows/workflow_listing.ts";
 import {
   fingerprintMatches,
+  isRacyStat,
   type RecordFingerprint,
   statRecord,
 } from "./workflow_run_index.ts";
 import { errorPaths, markErrorPaths, UserError } from "../../domain/errors.ts";
+import type { UnreadableConfigFile } from "../../domain/unreadable_config_file.ts";
 import type { EventBus } from "../../domain/events/event_bus.ts";
 import type { MarkDirtyHook } from "../../domain/datastore/datastore_sync_service.ts";
 import {
@@ -70,19 +79,25 @@ import {
 
 const logger = getLogger(["workflow-repo"]);
 
-/**
- * a listing for a file modified this recently is not kept: an edit within one
- * tick of a coarse file clock could leave its stat unchanged
- */
-const LISTING_RACY_WINDOW_MS = 2_000;
-
 interface CachedListing {
   fingerprint: RecordFingerprint;
   listing: WorkflowListing;
 }
 
-export function isPrimaryWorkflowFileName(name: string): boolean {
-  return name.startsWith("workflow-") && name.endsWith(".yaml");
+export { isPrimaryWorkflowFileName };
+
+function workflowOfFile(path: string, text: string): Workflow | null {
+  const cached = cachedWorkflow(path, text);
+  if (cached) return cached;
+  const parsed = parseWorkflowText(text);
+  if (parsed.kind === "broken") throw parsed.error;
+  if (parsed.kind === "empty") return null;
+  keepWorkflow(path, text, parsed.workflow);
+  return parsed.workflow;
+}
+
+function warnEmptyWorkflowFile(path: string): void {
+  logger.warn`Skipping empty workflow file ${path}`;
 }
 
 /**
@@ -95,6 +110,8 @@ function namingWorkflowFile(error: unknown, path: string): unknown {
     ? markErrorPaths(error.inFile(basename(path)), [path])
     : error;
 }
+
+const WORKFLOW_ID_LINE = /^id:\s*["']?([0-9a-fA-F-]{36})["']?\s*$/m;
 
 export class YamlWorkflowRepository implements WorkflowRepository {
   private readonly baseDir: string;
@@ -117,6 +134,7 @@ export class YamlWorkflowRepository implements WorkflowRepository {
     private readonly eventBus?: EventBus,
     baseDir?: string,
     private readonly markDirtyHook?: MarkDirtyHook,
+    private readonly now: () => number = Date.now,
   ) {
     this.baseDir = baseDir ?? resolveEffectiveWorkflowsDir(repoDir);
   }
@@ -127,9 +145,8 @@ export class YamlWorkflowRepository implements WorkflowRepository {
     const legacyPath = this.getLegacyPath(id);
     try {
       const content = await Deno.readTextFile(legacyPath);
-      const data = parseYaml(content) as WorkflowData | null;
-      if (data) {
-        const workflow = Workflow.fromData(data);
+      const workflow = workflowOfFile(legacyPath, content);
+      if (workflow) {
         if (workflow.id === id) {
           this.idToActualPath.set(id, legacyPath);
           return workflow;
@@ -145,9 +162,8 @@ export class YamlWorkflowRepository implements WorkflowRepository {
     if (cachedPath && cachedPath !== legacyPath) {
       try {
         const content = await Deno.readTextFile(cachedPath);
-        const data = parseYaml(content) as WorkflowData | null;
-        if (data) {
-          const workflow = Workflow.fromData(data);
+        const workflow = workflowOfFile(cachedPath, content);
+        if (workflow) {
           if (workflow.id === id) return workflow;
         }
       } catch (error) {
@@ -173,9 +189,8 @@ export class YamlWorkflowRepository implements WorkflowRepository {
       const namePath = this.getNamePath(name);
       try {
         const content = await Deno.readTextFile(namePath);
-        const data = parseYaml(content) as WorkflowData | null;
-        if (data) {
-          const workflow = Workflow.fromData(data);
+        const workflow = workflowOfFile(namePath, content);
+        if (workflow) {
           if (workflow.name !== name) {
             // File content doesn't match filename — fall through to slow path
           } else {
@@ -238,11 +253,8 @@ export class YamlWorkflowRepository implements WorkflowRepository {
   ): Promise<Workflow | null> {
     try {
       if (!(await Deno.lstat(path)).isFile) return null;
-      const content = await Deno.readTextFile(path);
-      const data = parseYaml(content) as WorkflowData | null;
-      if (!data) return null;
-      const workflow = Workflow.fromData(data);
-      if (!wanted(workflow)) return null;
+      const workflow = workflowOfFile(path, await Deno.readTextFile(path));
+      if (!workflow || !wanted(workflow)) return null;
       this.idToActualPath.set(workflow.id as WorkflowId, path);
       return workflow;
     } catch {
@@ -252,6 +264,30 @@ export class YamlWorkflowRepository implements WorkflowRepository {
 
   findAll(): Promise<Workflow[]> {
     return this.readAll();
+  }
+
+  async scanOwned(): Promise<OwnedWorkflowScan> {
+    const unreadable: OwnedWorkflowScan["unreadable"] = [];
+    const workflows = await this.readAll(undefined, (path, reason, content) => {
+      // an empty file declares no retention
+      if (reason === "empty") return;
+      // a file whose text never names the key cannot declare a retention
+      if (content !== undefined && !content.includes("garbageCollection")) {
+        return;
+      }
+      const id = content?.match(WORKFLOW_ID_LINE)?.[1]?.toLowerCase();
+      unreadable.push(id === undefined ? { path } : { path, id });
+    });
+    return { workflows, unreadable };
+  }
+
+  async findUnreadableWorkflows(): Promise<UnreadableConfigFile[]> {
+    const root = this.getWorkflowsDir();
+    const unreadable: UnreadableConfigFile[] = [];
+    await this.readAll(undefined, (path, reason) => {
+      if (reason !== "gone") unreadable.push({ path, root, reason });
+    });
+    return unreadable;
   }
 
   async findAllListings(): Promise<WorkflowListing[]> {
@@ -286,6 +322,7 @@ export class YamlWorkflowRepository implements WorkflowRepository {
       // Stat before reading: a change after the stat makes the next stat
       // differ, so the listing read here is never kept past it.
       let fingerprint: RecordFingerprint | undefined | null;
+      const statAt = this.now();
       try {
         fingerprint = await statRecord(path);
       } catch (error) {
@@ -306,20 +343,21 @@ export class YamlWorkflowRepository implements WorkflowRepository {
 
       let workflow: Workflow | null;
       try {
-        const content = await Deno.readTextFile(path);
-        const data = parseYaml(content) as WorkflowData | null;
-        workflow = data ? Workflow.fromData(data) : null;
+        workflow = workflowOfFile(path, await Deno.readTextFile(path));
       } catch (error) {
         this.skipUnreadable(path, error);
         continue;
       }
-      if (!workflow) continue;
+      if (!workflow) {
+        warnEmptyWorkflowFile(path);
+        continue;
+      }
       this.idToActualPath.set(workflow.id as WorkflowId, path);
       const listing = workflowListingOf(workflow);
       listed.push({ path, listing });
       if (
         fingerprint &&
-        fingerprint.mtimeMs <= Date.now() - LISTING_RACY_WINDOW_MS
+        !isRacyStat(fingerprint, statAt)
       ) {
         this.listingsByPath.set(path, { fingerprint, listing });
       }
@@ -344,6 +382,12 @@ export class YamlWorkflowRepository implements WorkflowRepository {
 
   private async readAll(
     mayMatch?: (content: string) => boolean,
+    onUnreadable?: (
+      path: string,
+      // gone: deleted between the listing and the read
+      reason: "empty" | "broken" | "gone",
+      content: string | undefined,
+    ) => void,
   ): Promise<Workflow[]> {
     const dir = this.getWorkflowsDir();
     const workflows: Workflow[] = [];
@@ -352,16 +396,22 @@ export class YamlWorkflowRepository implements WorkflowRepository {
       for (const entry of await readDirSorted(dir)) {
         if (entry.isFile && isPrimaryWorkflowFileName(entry.name)) {
           const path = join(dir, entry.name);
+          let content: string | undefined;
           try {
-            const content = await Deno.readTextFile(path);
+            content = await Deno.readTextFile(path);
             if (mayMatch && !mayMatch(content)) continue;
-            const data = parseYaml(content) as WorkflowData | null;
-            if (!data) continue;
-            const workflow = Workflow.fromData(data);
+            const workflow = workflowOfFile(path, content);
+            if (!workflow) {
+              warnEmptyWorkflowFile(path);
+              onUnreadable?.(path, "empty", content);
+              continue;
+            }
             this.idToActualPath.set(workflow.id as WorkflowId, path);
             workflows.push(workflow);
           } catch (error) {
             this.skipUnreadable(path, error);
+            const gone = error instanceof Deno.errors.NotFound;
+            onUnreadable?.(path, gone ? "gone" : "broken", content);
           }
         }
       }

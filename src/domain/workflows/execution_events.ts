@@ -54,6 +54,7 @@ export const FAN_OUT_EVENT_KINDS = [
   "job_fanout_waiting",
   "job_fanout_summary",
   "job_fanout_batch_started",
+  "job_fanout_lane_delayed",
   "job_fanout_halted",
 ] as const;
 
@@ -67,10 +68,12 @@ export type WorkflowExecutionEvent =
      */
     parentRunId?: string;
     workflowName: string;
+    /** from the run record, so a continued run's started keeps the first start */
+    startedAt: string;
     logPath: string;
     jobs: WorkflowJobInfo[];
   }
-  | { kind: "job_started"; jobId: string }
+  | { kind: "job_started"; jobId: string; startedAt: string }
   | { kind: "job_completed"; jobId: string; status: string }
   | { kind: "job_skipped"; jobId: string }
   | {
@@ -96,6 +99,8 @@ export type WorkflowExecutionEvent =
     kind: "job_fanout_waiting";
     jobId: string;
     worker: string;
+    // absent from events of an older serve; read as disconnected
+    reason?: "disconnected" | "unverified";
     /** null when serve's default applies and the domain cannot read it */
     queueTimeoutSeconds: number | null;
   }
@@ -122,6 +127,13 @@ export type WorkflowExecutionEvent =
     lanes: string[];
   }
   | {
+    kind: "job_fanout_lane_delayed";
+    jobId: string;
+    worker: string;
+    /** how long this lane waits before its first step, from fanOut.jitter */
+    delayMs: number;
+  }
+  | {
     kind: "job_fanout_halted";
     jobId: string;
     failed: string[];
@@ -132,6 +144,7 @@ export type WorkflowExecutionEvent =
     kind: "step_started";
     jobId: string;
     stepId: string;
+    startedAt: string;
     forEachTemplate?: string;
     forEachIndex?: number;
   }
@@ -187,6 +200,7 @@ export type WorkflowExecutionEvent =
     waitId: string;
     deadline: string;
     key?: string;
+    scope?: string;
   }
   | {
     kind: "step_failed";
@@ -250,6 +264,15 @@ export type WorkflowExecutionEvent =
     stepId: string;
     modelName: string;
     envVars: EnvVarUsageDetail[];
+    message: string;
+  }
+  | {
+    /** the behavior existed, so the step's definitionTags were not set on it */
+    kind: "definition_tags_not_applied";
+    jobId: string;
+    stepId: string;
+    definitionName: string;
+    tagKeys: string[];
     message: string;
   }
   | {
@@ -344,7 +367,7 @@ export type WorkflowExecutionEvent =
      * of its own; jobId and stepId are then the nested step
      */
     nested?: { workflowName: string; runId: string };
-    wait?: { id: string; deadline: string; key?: string };
+    wait?: { id: string; deadline: string; key?: string; scope?: string };
     /**
      * each at the innermost run that has to act; none for a nested run that has
      * a gate to decide first; set whichever step jobId and stepId name
@@ -361,12 +384,14 @@ export interface NestedSignalWait {
   waitId: string;
   deadline: string;
   key?: string;
+  scope?: string;
 }
 
 export interface WaitKeyHolder {
   workflowId: string;
   workflowName: string;
   key: string;
+  scope?: string;
   runId: string;
   stepName: string;
   waitId: string;

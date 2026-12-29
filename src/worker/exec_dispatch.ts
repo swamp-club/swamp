@@ -32,29 +32,35 @@ import type { DataHandle } from "../domain/models/model.ts";
 import { withConsoleGuard } from "../domain/models/console_guard.ts";
 import { wordedError, wordedText } from "../domain/behavior_wording.ts";
 import {
+  DataPlaneCapability,
   dispatchErrorCode,
   dispatchErrorPaths,
   type DispatchExecution,
   type DispatchOutput,
   type DispatchResult,
-  plaintextFieldsOf,
 } from "../domain/remote/protocol.ts";
 import { RpcChannel } from "../domain/remote/rpc_channel.ts";
 import {
   createStdioReader,
   StdioTransport,
 } from "../domain/remote/stdio_transport.ts";
-import { createDataPlaneFetch, DataPlaneClient } from "./data_plane_client.ts";
+import {
+  createDataPlaneFetch,
+  createFreshDataPlaneFetch,
+  DataPlaneClient,
+  resolveDataPlaneTimeoutMs,
+} from "./data_plane_client.ts";
 import { WorkerBundleCache } from "./bundle_cache.ts";
+import { mergeExtensionMembers } from "./extension_merge.ts";
+import { RUNNER_CALL_TIMEOUT_MS } from "./runner_bridge.ts";
 import {
   createRemoteMethodContext,
-  dispatchMethodArgs,
-  dispatchRedactor,
   dispatchSecretLoader,
-  loadsOwnSecrets,
 } from "./remote_method_context.ts";
+import { SecretRedactor } from "../domain/secrets/mod.ts";
 import {
   RUNNER_ARGUMENTS_VALIDATED,
+  RUNNER_RECONNECTED,
   type RunnerBootstrapParams,
   RunnerBootstrapParamsSchema,
 } from "./runner_protocol.ts";
@@ -121,7 +127,9 @@ export async function runDispatchRunner(
   options: { retainRedactorUntilExit?: boolean } = {},
 ): Promise<void> {
   const transport = new StdioTransport(stdout);
-  const channel = new RpcChannel(transport);
+  const channel = new RpcChannel(transport, {
+    callTimeoutMs: RUNNER_CALL_TIMEOUT_MS,
+  });
   const cancelController = new AbortController();
 
   let bootstrapParams: RunnerBootstrapParams | null = null;
@@ -136,8 +144,16 @@ export async function runDispatchRunner(
     stdin,
     (data) => {
       if (bootstrapParams === null) {
-        bootstrapParams = RunnerBootstrapParamsSchema.parse(JSON.parse(data));
-        bootstrapResolve!();
+        try {
+          bootstrapParams = RunnerBootstrapParamsSchema.parse(JSON.parse(data));
+          bootstrapResolve!();
+        } catch (error) {
+          bootstrapReject!(
+            error instanceof Error
+              ? error
+              : new Error("Invalid runner bootstrap"),
+          );
+        }
       } else {
         channel.handleRaw(data);
       }
@@ -152,6 +168,12 @@ export async function runDispatchRunner(
 
   channel.register("runner.cancel", () => {
     cancelController.abort();
+    return Promise.resolve({});
+  });
+
+  let client: DataPlaneClient | undefined;
+  channel.register(RUNNER_RECONNECTED, () => {
+    client?.reconnected();
     return Promise.resolve({});
   });
 
@@ -176,41 +198,56 @@ export async function runDispatchRunner(
   // one redactor for the dispatch, registered process-wide so stderr and
   // console output are masked before a line leaves; CLI entry points keep it
   // until exit because buffered traces flush later
-  const redactor = dispatchRedactor(dispatch.secretValues);
+  const redactor = new SecretRedactor();
   const redactorHandle = runFileSink.registerRedactor(redactor);
 
   try {
-    // A version 6 dispatch loads its own secrets and carries none; one that
-    // does is refused before anything reads it.
-    const referencesOnly = loadsOwnSecrets(dispatch);
-    const plaintext = referencesOnly ? plaintextFieldsOf(dispatch) : [];
-    if (plaintext.length > 0) {
-      throw new Error(
-        `Refusing a protocol version ${execution.protocolVersion} dispatch that carries ${
-          plaintext.join(", ")
-        }: such a dispatch carries vault references only`,
-      );
-    }
     // Built inside the try so a TLS client failure fails this dispatch
     // instead of crashing the runner before it reports a result.
-    const client = new DataPlaneClient({
+    const dataPlane = client = new DataPlaneClient({
       baseUrl: params.dataPlaneUrl,
       credential: () => params.sessionCredential,
       extraHeaders: resolveExtraHeaders(),
       fetchImpl: createDataPlaneFetch(params.caCerts),
+      freshFetch: () => createFreshDataPlaneFetch(params.caCerts),
+      writeOnce: params.dataPlaneCapabilities?.includes(
+        DataPlaneCapability.writeOnce,
+      ),
+      timeoutMs: resolveDataPlaneTimeoutMs(),
     });
-    const bundleCache = new WorkerBundleCache(params.cacheDirPath, client);
+    const bundleCache = new WorkerBundleCache(
+      params.cacheDirPath,
+      dataPlane,
+    );
 
     const { modelDef, filesDir, withheldAssets } = await observeExecutionWork(
       "worker.prepare",
       {
         "swamp.dispatch.id": dispatch.dispatchId,
       },
-      () =>
-        bundleCache.load(
+      async () => {
+        const loaded = await bundleCache.load(
           dispatch.bundleFingerprint,
           signal,
-        ),
+        );
+        const shipped = await Promise.all(
+          dispatch.extensionBundles.map(async (bundle) => ({
+            bundle,
+            extension: await bundleCache.loadExtension(
+              bundle.fingerprint,
+              signal,
+            ),
+          })),
+        );
+        return {
+          ...loaded,
+          modelDef: mergeExtensionMembers(
+            loaded.modelDef,
+            execution.modelType,
+            shipped,
+          ),
+        };
+      },
     );
     const method = modelDef.methods[execution.methodName];
     if (!method) {
@@ -223,14 +260,14 @@ export async function runDispatchRunner(
 
     const methodArgs = dispatch.probeMarker !== undefined &&
         execution.modelType === "swamp/fleet-probe"
-      ? { ...dispatchMethodArgs(dispatch), probeMarker: dispatch.probeMarker }
-      : dispatchMethodArgs(dispatch);
+      ? { ...execution.methodArgs, probeMarker: dispatch.probeMarker }
+      : execution.methodArgs;
 
     const definition = definitionFromExecution(execution, methodArgs);
 
     const remote = createRemoteMethodContext({
       channel,
-      client,
+      client: dataPlane,
       dispatch,
       scratchDir,
       extensionFilesDir: filesDir ?? modelDef.extensionFilesRoot,
@@ -238,6 +275,7 @@ export async function runDispatchRunner(
       resourceSpecs: modelDef.resources,
       signal,
       redactor,
+      dataPlaneCapabilities: params.dataPlaneCapabilities ?? [],
       onEvent: (event) => {
         channel.call("runner.event", { event: { ...event } }, {
           timeoutMs: null,
@@ -251,26 +289,33 @@ export async function runDispatchRunner(
     // references load once through the protected route before arguments are
     // validated on this worker; serve learns the parse passed from the runner
     // itself, never from a method's events
-    const run = referencesOnly
-      ? () =>
-        executor.executeDispatched(
-          definition,
-          modelDef,
-          execution.methodName,
-          remote.context,
-          {
-            secretLoader: dispatchSecretLoader(client, redactor, signal),
-            onArgumentsValidated: () =>
-              reportArgumentsValidated(channel, signal),
-          },
-        )
-      : () => executor.execute(definition, method, remote.context);
+    const run = () =>
+      executor.executeDispatched(
+        definition,
+        modelDef,
+        execution.methodName,
+        remote.context,
+        {
+          secretLoader: dispatchSecretLoader(dataPlane, redactor, signal),
+          onArgumentsValidated: () => reportArgumentsValidated(channel, signal),
+        },
+      );
     const methodResult = await observeExecutionWork("worker.execute", {
       "swamp.dispatch.id": dispatch.dispatchId,
       "swamp.lease.id": dispatch.leaseId,
     }, (observation) => {
       completionTrace = observation.carrier;
-      return withConsoleGuard(run, logs, { jsonMode: true });
+      return withConsoleGuard(
+        async () => {
+          try {
+            return await run();
+          } finally {
+            await remote.endNestedRuns();
+          }
+        },
+        logs,
+        { jsonMode: true },
+      );
     });
 
     const handles = methodResult.dataHandles?.length
@@ -281,7 +326,7 @@ export async function runDispatchRunner(
     result = {
       status: "success",
       outputs: toOutputs(handles),
-      logs: logs.map((line) => redactor.redact(line)),
+      logs: logs.map((line) => redactor.redactLog(line)),
       durationMs,
     };
   } catch (error) {
@@ -296,7 +341,7 @@ export async function runDispatchRunner(
       errorPaths: dispatchErrorPaths(error),
       errorCode: code === undefined ? undefined : redactor.redact(code),
       outputs: toOutputs(getHandles()),
-      logs: logs.map((line) => redactor.redact(line)),
+      logs: logs.map((line) => redactor.redactLog(line)),
       durationMs,
     };
   } finally {

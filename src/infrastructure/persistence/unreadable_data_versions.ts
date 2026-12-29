@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { join } from "@std/path";
 import { ModelType } from "../../domain/models/model_type.ts";
 import type { Namespace } from "../../domain/data/namespace.ts";
 import type { UnreadableDataVersion } from "../../domain/data/unreadable_data_version.ts";
@@ -106,6 +107,7 @@ export async function scanUnreadableVersions(
         version: null,
         reason: "marker_unreadable",
         latest: true,
+        rawSurvives: false,
       });
     }
     for (const version of [...published.keys()].sort((a, b) => a - b)) {
@@ -130,6 +132,9 @@ export async function scanUnreadableVersions(
         version,
         reason: inspection.reason,
         latest,
+        rawSurvives: await rawHoldsBytes(
+          dataRepo.getPath(type, modelId, dataName, version),
+        ),
       });
     }
     if (found.length === 0) continue;
@@ -150,6 +155,16 @@ export async function scanUnreadableVersions(
     compare(a.dataName, b.dataName) ||
     (a.version ?? 0) - (b.version ?? 0)
   );
+}
+
+async function rawHoldsBytes(versionDir: string): Promise<boolean> {
+  try {
+    const info = await Deno.lstat(join(versionDir, "raw"));
+    return info.isFile && info.size > 0;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
 }
 
 function compare(a: string, b: string): number {

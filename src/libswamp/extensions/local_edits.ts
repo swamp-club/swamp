@@ -40,6 +40,8 @@ export async function detectLocalEditsForExtension(
   name: string,
   lockfilePath: string,
   pulledExtensionsRoot?: string,
+  /** names from another lockfile whose nested roots also sit outside this digest */
+  extraNames: readonly string[] = [],
 ): Promise<LocalEditsStatus> {
   try {
     const repo = await LockfileRepository.create(lockfilePath);
@@ -51,7 +53,9 @@ export async function detectLocalEditsForExtension(
     const matches = await installedDigestMatches(
       extRoot,
       stored,
-      nestedEntryRelDirs(name, Object.keys(repo.getAllEntries())),
+      nestedEntryRelDirs(name, [
+        ...new Set([...Object.keys(repo.getAllEntries()), ...extraNames]),
+      ]),
     );
     if (matches === null) return "no-anchor";
     return matches ? "match" : "mismatch";

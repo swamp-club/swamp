@@ -19,6 +19,7 @@
 
 import type { Data } from "./data.ts";
 import type { DataId } from "./data_id.ts";
+import type { ReplacedSpec } from "./data_kind.ts";
 import type { ModelType, ModelTypeInput } from "../models/model_type.ts";
 import { isForeignToReader, type Namespace } from "./namespace.ts";
 import type { ResourceLoadGuard } from "./resource_load_guard.ts";
@@ -98,6 +99,20 @@ export class EphemeralBudgetExceededError extends Error {
 export interface GarbageCollectionResult {
   versionsRemoved: number;
   bytesReclaimed: number;
+  /** versions past their limit kept because a surviving log still shows them */
+  versionsPinned?: number;
+  /** the versions versionsPinned counts */
+  pinnedVersions?: Array<{ dataName: string; version: number }>;
+}
+
+export interface FinalizeVersionOptions {
+  /**
+   * the caller synced content on the handle that wrote it; otherwise a durable
+   * repository syncs it before publishing the version
+   */
+  readonly contentSynced?: boolean;
+  /** what the caller counted and hashed as it wrote, so the content is not read back */
+  readonly written?: { readonly size: number; readonly checksum: string };
 }
 
 export interface DeferredWriteReceipt {
@@ -105,6 +120,7 @@ export interface DeferredWriteReceipt {
   readonly modelId: string;
   readonly dataName: string;
   readonly version: number;
+  readonly replacedSpec?: ReplacedSpec;
 }
 
 export interface RenameForward {
@@ -116,6 +132,8 @@ export interface RenameForward {
 
 export interface FindAllGlobalOptions {
   renames?: RenameForward[];
+  /** checked between model directories, so a walk stops within one model */
+  signal?: AbortSignal;
 }
 
 export interface UnreadableModelRecord {
@@ -149,12 +167,65 @@ export interface FindVersionsCreatedBeforeOptions {
   excludeTypes?: readonly string[];
 }
 
+export interface BehaviorRef {
+  modelType: string;
+  modelId: string;
+}
+
+/**
+ * false leaves a behavior's data for a later pass: a writer may be changing it,
+ * and a latest marker rewritten under it would move backwards
+ */
+export type BehaviorDataGuard = (
+  modelType: string,
+  modelId: string,
+) => Promise<boolean>;
+
+export interface DeclaredGarbageBatchOptions {
+  /** versions removed per call, and names examined, at most */
+  limit: number;
+  cursor?: string;
+  /** the clock a duration limit is judged by */
+  now: number;
+  mayChange?: BehaviorDataGuard;
+  /**
+   * whether the guard was asked to lock the behavior before the batch; a
+   * refusal it was never offered ends the batch rather than counting as busy
+   */
+  offered?: (modelType: string, modelId: string) => boolean;
+}
+
+export interface DeclaredGarbageBatchResult {
+  versionsRemoved: number;
+  bytesReclaimed: number;
+  /** names that lost versions, so a pass can count each name once */
+  touched: string[];
+  failed: number;
+  /** names left for a later pass because their behavior was busy */
+  busy?: number;
+  /** versions past their limit kept because a surviving log still shows them */
+  versionsPinned?: number;
+  /** absent once every name has been examined */
+  cursor?: string;
+}
+
 export interface UnifiedDataRepository {
   /**
    * catalog rows this repository produces, at runtime and in backfill, are
    * stamped with it; SOLO_NAMESPACE ('') in solo mode
    */
   readonly namespace: Namespace;
+
+  /**
+   * save, committed now as its own commit instead of joining the open unit;
+   * where writes are already durable or cannot commit early, an ordinary save
+   */
+  saveNow?(
+    type: ModelType,
+    modelId: string,
+    data: Data,
+    content: Uint8Array,
+  ): Promise<{ version: number; checksum?: string }>;
 
   /**
    * not scoped to namespace and never touches local storage; absent when the
@@ -199,7 +270,17 @@ export interface UnifiedDataRepository {
     dataName: string,
   ): Promise<number[]>;
 
-  findAllForModel(type: ModelTypeInput, modelId: string): Promise<Data[]>;
+  findAllForModel(
+    type: ModelTypeInput,
+    modelId: string,
+    options?: FindAllGlobalOptions,
+  ): Promise<Data[]>;
+
+  /**
+   * every data name stored under the model, including one renamed away;
+   * absent where only findAllForModel can list names
+   */
+  listDataNames?(type: ModelType, modelId: string): Promise<string[]>;
 
   /**
    * reads each data name only when the consumer asks for it, so a caller that
@@ -212,7 +293,9 @@ export interface UnifiedDataRepository {
     modelId: string,
     data: Data,
     content: Uint8Array,
-  ): Promise<{ version: number; checksum?: string }>;
+  ): Promise<
+    { version: number; checksum?: string; replacedSpec?: ReplacedSpec }
+  >;
 
   append(
     type: ModelType,
@@ -236,6 +319,24 @@ export interface UnifiedDataRepository {
   ): Promise<Uint8Array | null>;
 
   /**
+   * the bytes as stored, never resolved through a content reference: for
+   * checksums, copies and restatement of the version itself
+   */
+  getStoredContent(
+    type: ModelTypeInput,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): Promise<Uint8Array | null>;
+
+  streamStored(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): AsyncIterable<Uint8Array>;
+
+  /**
    * a lazily hydrating cache can hold metadata without content, or older
    * content; a missing or short file is downloaded via the hydrate hook.
    * acceptedShort: still short after a refresh, so the remote's is short too
@@ -247,6 +348,12 @@ export interface UnifiedDataRepository {
     version?: number,
     knownSize?: number,
   ): Promise<ContentAvailability>;
+
+  /**
+   * true when an absent content file may be one the datastore owes this
+   * checkout, filled on an async read; a synchronous read must not judge it gone
+   */
+  contentMayBeOwed?(): boolean;
 
   /**
    * true when the file is not shorter than size, or a recent refresh found the
@@ -281,7 +388,8 @@ export interface UnifiedDataRepository {
   /**
    * deferred registers the version as pending before any content is written;
    * durable means content written through the caller's own handle is synced on
-   * it before finalizing, via syncContent when set
+   * it before finalizing, via syncContent when set, naming the temp file the
+   * handle wrote when it is not contentPath
    */
   allocateVersion(
     type: ModelType,
@@ -294,13 +402,13 @@ export interface UnifiedDataRepository {
       contentPath: string;
       priorVersions: number[];
       durable?: boolean;
-      syncContent?: (file: Deno.FsFile) => Promise<void>;
+      syncContent?: (file: Deno.FsFile, temp?: string) => Promise<void>;
+      replacedSpec?: ReplacedSpec;
     }
   >;
 
   /**
-   * contentSynced means the caller synced content on the handle that wrote it;
-   * otherwise a durable repository syncs it before publishing the version
+   * sha256 is set where save would report its checksum
    */
   finalizeVersion(
     type: ModelType,
@@ -308,8 +416,8 @@ export interface UnifiedDataRepository {
     data: Data,
     version: number,
     priorVersions?: number[],
-    options?: { contentSynced?: boolean },
-  ): Promise<{ size: number; checksum: string }>;
+    options?: FinalizeVersionOptions,
+  ): Promise<{ size: number; checksum: string; sha256?: string }>;
 
   /**
    * inserts a catalog row with both latest flags 0, so the data is invisible to
@@ -328,7 +436,7 @@ export interface UnifiedDataRepository {
     data: Data,
     version: number,
     priorVersions?: number[],
-    options?: { contentSynced?: boolean },
+    options?: FinalizeVersionOptions,
   ): Promise<{ receipt: DeferredWriteReceipt; size: number; checksum: string }>;
 
   /**
@@ -348,12 +456,24 @@ export interface UnifiedDataRepository {
     version: number,
   ): string;
 
+  /** the stored content's file, never a resolved copy */
   getContentPath(
     type: ModelType,
     modelId: string,
     dataName: string,
     version: number,
   ): string;
+
+  /**
+   * a local file holding what getContent returns: the stored file, or for a
+   * referenced log a resolved copy materialised on first use
+   */
+  readablePath(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<string>;
 
   collectGarbage(
     type: ModelType,
@@ -401,7 +521,20 @@ export interface UnifiedDataRepository {
     version?: number,
   ): Uint8Array | null;
 
+  getStoredContentSync(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): Uint8Array | null;
+
   findAllForModelSync(type: ModelType, modelId: string): Data[];
+
+  /**
+   * findAllForModelSync, plus the newest live version of each other spec a
+   * name's history holds since its last deletion marker
+   */
+  findSpecLatestForModelSync(type: ModelType, modelId: string): Data[];
 
   findAllGlobalSync(options?: FindAllGlobalOptions): Array<
     { data: Data; modelType: ModelType; modelId: string }
@@ -437,6 +570,22 @@ export interface UnifiedDataRepository {
   ): Promise<AgedDataVersionPage>;
 
   /**
+   * applies each name's declared garbageCollection a bounded batch at a time,
+   * resuming from cursor; absent when the repository has no catalog to page
+   */
+  collectDeclaredGarbageBatch?(
+    options: DeclaredGarbageBatchOptions,
+  ): Promise<DeclaredGarbageBatchResult>;
+
+  /**
+   * read-only: the behaviors of the names the next declared-limit batch from
+   * cursor examines, at most limit names
+   */
+  declaredGarbageCandidates?(
+    options: { limit: number; cursor?: string },
+  ): Promise<BehaviorRef[]>;
+
+  /**
    * a version written but not yet promoted or rolled back; deleting the name
    * would lose it
    */
@@ -445,4 +594,59 @@ export interface UnifiedDataRepository {
     modelId: string,
     dataName: string,
   ): Promise<boolean>;
+
+  /**
+   * the commit log counts the version as live but holds no record of it, so a
+   * delete of it loses nothing; only a format 3 datastore can answer true
+   */
+  isStrayVersion?(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<boolean>;
+
+  /**
+   * each tagged spec's newest live version that is not its name's latest; a
+   * nomination only, read the version itself before acting on it
+   */
+  olderSpecLatestVersions?(
+    type: ModelType,
+    modelId: string,
+  ): Promise<Array<{ dataName: string; version: number }>>;
+}
+
+/**
+ * which log version a copy resolves, and from which bytes: one log's copy
+ * never answers for another's, and a copy is never stale
+ */
+export interface ResolvedCopyKey {
+  readonly modelType: string;
+  readonly modelId: string;
+  readonly logDataId: string;
+  readonly logVersion: number;
+  readonly storedChecksum: string;
+  readonly resultSha256: string;
+}
+
+/**
+ * per-machine files holding resolved logs for path readers, evicted least
+ * recently used; kept outside every cache and directory a datastore syncs
+ */
+export interface ResolvedCopyStore {
+  /** a complete copy's path, marked as used; null when there is none */
+  lookup(key: ResolvedCopyKey): Promise<string | null>;
+
+  /**
+   * writes content to a temp file renamed in once it matches expected, then
+   * evicts beyond the store's budget, never the copy just written
+   */
+  put(
+    key: ResolvedCopyKey,
+    content: ReadableStream<Uint8Array>,
+    expected: { readonly size: number; readonly sha256: string },
+  ): Promise<string>;
+
+  /** the copy gone, if there was one */
+  remove(key: ResolvedCopyKey): Promise<void>;
 }

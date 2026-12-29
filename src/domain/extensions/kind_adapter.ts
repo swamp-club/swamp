@@ -23,6 +23,7 @@ import type {
   ExtensionKind,
   ExtensionTypeRow,
 } from "../../infrastructure/persistence/extension_catalog_store.ts";
+import type { ExpectedLifecycleAttacher } from "../models/model.ts";
 import type { DenoRuntime } from "../runtime/deno_runtime.ts";
 import type { FreshnessKind } from "./bundle_freshness.ts";
 import type { ExtensionContributor } from "./extension_precedence.ts";
@@ -30,12 +31,23 @@ import type { SourceSnapshot } from "./source_snapshot.ts";
 import type { ExtensionOrigin } from "./extension_origin.ts";
 import { UserError } from "../errors.ts";
 
+export type LifecycleDeclaration = "declares" | "none" | "unknown";
+
+export interface CatalogLifecycleDeclarations {
+  declaring: ReadonlySet<string>;
+  unverified: ReadonlySet<string>;
+  /** every model type the catalog has a row for */
+  known: ReadonlySet<string>;
+}
+
 export type LoaderKind =
   | "model"
   | "vault"
   | "datastore"
   | "report"
-  | "webhook";
+  | "webhook"
+  | "auditSink"
+  | "eventSource";
 
 export type ValidationResult =
   | { success: true; data: Record<string, unknown> }
@@ -58,6 +70,8 @@ export interface BundleIndexResult {
   bundlePath: string;
   fingerprint: string;
   fromCache: boolean;
+  /** a local source that no longer bundles, indexed from its previous bundle */
+  bundleKept?: boolean;
 }
 
 export interface RegistrationContext {
@@ -73,6 +87,21 @@ export interface RegistrationContext {
   sourceFingerprint?: string;
   sourceSnapshot?: SourceSnapshot;
 }
+
+/** an add-on's bundle is built from this only when a worker needs it */
+export type AddOnSource =
+  & Pick<
+    RegistrationContext,
+    | "absolutePath"
+    | "denoRuntime"
+    | "pulled"
+    | "extensionName"
+    | "sourceSnapshot"
+  >
+  & {
+    /** the pulled extension's name, else the repo-relative source path */
+    lifecycleOwner?: string;
+  };
 
 export interface KindAdapter {
   readonly kind: LoaderKind;
@@ -96,6 +125,33 @@ export interface KindAdapter {
   formatValidationError(error: z.ZodError): string;
 
   normalizeType(validated: Record<string, unknown>): string;
+
+  /** static: whether a file's add-on export has a lifecycle key, whatever its value */
+  attachesLifecycle?(source: string): boolean;
+
+  /**
+   * static: whether a file's own type export has a lifecycle key; unknown when
+   * a spread, a computed key or a non-literal export hides its keys
+   */
+  declaresLifecycle?(source: string): LifecycleDeclaration;
+
+  /** static: the types a file's add-on export lists, or its one type */
+  lifecycleTargets?(source: string): string[];
+
+  /** the catalog's lifecycle declarations, replacing those recorded before */
+  recordLifecycleDeclarations?(
+    declarations: CatalogLifecycleDeclarations,
+  ): void;
+
+  /** static; unknown when the export or its lifecycle hides its keys */
+  declaresTimers?(source: string): LifecycleDeclaration;
+
+  recordTimerDeclarations?(declarations: CatalogLifecycleDeclarations): void;
+
+  /** the catalog's attaching add-ons, replacing those recorded before */
+  recordExpectedLifecycleAttachers?(
+    attachers: readonly ExpectedLifecycleAttacher[],
+  ): void;
 
   extractTypeFromSource(
     source: string,
@@ -140,7 +196,8 @@ export interface KindAdapter {
   /**
    * contributor ranks it against other extensions adding the same member;
    * attach, when known, marks the catalog source attached so later attach
-   * passes skip it
+   * passes skip it; source, when known, lets the members it wins ship to
+   * workers
    */
   processSecondaryExport?(
     file: string,
@@ -148,6 +205,7 @@ export interface KindAdapter {
     result: ExtensionLoadResult,
     contributor: ExtensionContributor,
     attach?: { readonly sourcePath: string; readonly fingerprint: string },
+    source?: AddOnSource,
   ): void;
 
   findExtensionsForType?(
@@ -166,6 +224,7 @@ export interface KindAdapter {
     ) => Promise<Record<string, unknown>>,
     result: ExtensionLoadResult,
     contributor: ExtensionContributor,
+    source?: AddOnSource,
   ): Promise<void>;
 
   attachPendingExtensionsForType?(
@@ -179,6 +238,7 @@ export interface KindAdapter {
       },
     ) => Promise<Record<string, unknown>>,
     contributorFor: (sourcePath: string) => ExtensionContributor,
+    sourceFor?: (sourcePath: string) => Promise<AddOnSource>,
   ): Promise<void>;
 
   migrateOldFlatBundles?(repoDir: string, additionalDirs?: string[]): void;

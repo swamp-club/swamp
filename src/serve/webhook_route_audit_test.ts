@@ -165,3 +165,17 @@ Deno.test("webhookRoutesAppliedDetail: a file name cannot forge a detail field",
     "trigger=poll refused=file:x%20added%3D/hooks/admin%28file:y%29%0A.yaml",
   );
 });
+
+Deno.test("webhookRoutesAppliedDetail: lists skipped optional routes by route only, escaped and bounded", () => {
+  const detail = webhookRoutesAppliedDetail(audit({
+    context: { trigger: "startup" },
+    diff: { added: [], changed: [], removed: [] },
+    skipped: [
+      { route: "/hooks/a b" },
+      ...Array.from({ length: 51 }, (_, i) => ({ route: `/hooks/s${i}` })),
+    ],
+  }));
+
+  assertStringIncludes(detail, "trigger=startup skipped=/hooks/a%20b(config),");
+  assertStringIncludes(detail, ",+2 more");
+});

@@ -35,10 +35,12 @@ import { UserError } from "../errors.ts";
 import {
   ControlPlaneVaultProvider,
   hasCoLocatedTokenKey,
+  reencryptTokenSecretRecord,
   TOKEN_SECRETS_VAULT_NAME,
 } from "./control_plane_vault_provider.ts";
 import {
   classifyTokenKeyRecord,
+  serializeTokenKeyMarker,
   tokenKeyFingerprint,
   TokenSecretsKeyError,
 } from "./token_secrets_key.ts";
@@ -103,6 +105,41 @@ Deno.test("ControlPlaneVaultProvider: get throws for missing secret", async () =
   );
   assertEquals(error.code, SECRET_NOT_FOUND_CODE);
   assertEquals(error.key, "nonexistent");
+});
+
+Deno.test("ControlPlaneVaultProvider.holdsSecret: true for a stored secret, false for a missing one", async () => {
+  const provider = new ControlPlaneVaultProvider(createMockStore());
+  await provider.initialize();
+
+  await provider.put("present", "value");
+  assertEquals(await provider.holdsSecret("present"), true);
+  assertEquals(await provider.holdsSecret("absent"), false);
+});
+
+Deno.test("ControlPlaneVaultProvider.holdsSecret: an entry that no longer decrypts still counts", async () => {
+  const store = createMockStore();
+  const provider = new ControlPlaneVaultProvider(store);
+  await provider.initialize();
+
+  await store.put(
+    "token-secrets/values/undecryptable",
+    new TextEncoder().encode("not an encrypted blob"),
+  );
+  await assertRejects(() => provider.get("undecryptable"));
+  assertEquals(await provider.holdsSecret("undecryptable"), true);
+});
+
+Deno.test("ControlPlaneVaultProvider.holdsSecret: a store failure rejects rather than reading as absent", async () => {
+  const failing: ControlPlaneStore = {
+    ...createMockStore(),
+    get: () => Promise.reject(new Error("store unreachable")),
+  };
+  const unreachable = new ControlPlaneVaultProvider(failing);
+  await assertRejects(
+    () => unreachable.holdsSecret("any"),
+    Error,
+    "store unreachable",
+  );
 });
 
 Deno.test("ControlPlaneVaultProvider: delete removes a secret", async () => {
@@ -459,4 +496,36 @@ Deno.test("ControlPlaneVaultProvider: does not implement VaultExistenceProvider"
   // ask. See the class doc.
   const provider = new ControlPlaneVaultProvider(createMockStore());
   assertEquals(isVaultExistenceProvider(provider), false);
+});
+
+Deno.test("reencryptTokenSecretRecord: a secret sealed under one key reads under the other", async () => {
+  const from = new Uint8Array(32).fill(1);
+  const to = new Uint8Array(32).fill(2);
+  const sealed = new TextEncoder().encode(
+    JSON.stringify(await aesGcmEncrypt("secret", await importAesKey(from))),
+  );
+  const moved = await reencryptTokenSecretRecord(sealed, from, to);
+  assert(moved !== null);
+  const blob: EncryptedBlob = JSON.parse(new TextDecoder().decode(moved));
+  assertEquals(await aesGcmDecrypt(blob, await importAesKey(to)), "secret");
+});
+
+Deno.test("reencryptTokenSecretRecord: null for a secret the source key cannot read, or an external-key marker", async () => {
+  const from = new Uint8Array(32).fill(1);
+  const to = new Uint8Array(32).fill(2);
+  const sealed = new TextEncoder().encode(
+    JSON.stringify(await aesGcmEncrypt("secret", await importAesKey(to))),
+  );
+  assertEquals(await reencryptTokenSecretRecord(sealed, from, to), null);
+  const marker = serializeTokenKeyMarker({
+    vault: "keys",
+    key: "token",
+    fingerprint: "d".repeat(64),
+    migratedAt: "2026-02-01T00:00:00.000Z",
+  });
+  assertEquals(await reencryptTokenSecretRecord(sealed, to, marker), null);
+  assertEquals(
+    await reencryptTokenSecretRecord(new TextEncoder().encode("{"), from, to),
+    null,
+  );
 });

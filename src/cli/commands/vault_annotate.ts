@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { VaultAnnotateReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
@@ -37,6 +38,7 @@ import {
   requireInitializedRepoUnlocked,
 } from "../repo_context.ts";
 import { UserError } from "../../domain/errors.ts";
+import { assertLabelKeyAllowed } from "./worker_shared.ts";
 import {
   requestServerResponse,
   resolveServerTokenFromOptions,
@@ -67,6 +69,7 @@ export function parseLabels(
         `Invalid label: key cannot be empty in '${label}'.`,
       );
     }
+    assertLabelKeyAllowed(key, label);
     result[key] = value;
   }
   return result;
@@ -180,6 +183,7 @@ existing fields are preserved. Use --clear to remove all annotations.`,
         type: "vault.annotate",
         payload: input satisfies VaultAnnotatePayload,
       },
+      VaultAnnotateReplySchema,
     );
     const renderer = createVaultAnnotateRenderer(cliCtx.outputMode);
     await consumeStream(

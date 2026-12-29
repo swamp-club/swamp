@@ -45,6 +45,7 @@ import {
   loadServeCaCerts,
   MAX_CANCEL_BODY_BYTES,
   parseContinuationSweepInterval,
+  parseDashboardIdleTimeout,
   parseDatastorePollInterval,
   parseMaxSignalWaitTimeout,
   parseShutdownDrainTimeout,
@@ -56,13 +57,14 @@ import {
   readTlsFile,
   resolveServeStartupSettings,
   respondToBulkCancel,
-  ROOT_CONTROL_PLANE_IMPORT_PREFIXES,
   shouldWarnGroupRefreshIgnored,
   teamModeManagedConfigWarning,
+  unclaimedHubWarning,
   validateDashboardSessionOrigin,
   validateNoAuthApiRequest,
   validateWebSocketOrigin,
 } from "./serve.ts";
+import { ROOT_CONTROL_PLANE_IMPORT_PREFIXES } from "../../infrastructure/persistence/root_control_plane_import.ts";
 import {
   type ActiveRun,
   ActiveRunRegistry,
@@ -198,8 +200,11 @@ Deno.test("serveCommand has hidden host-child options that serve daemon enable d
     const name of [
       "host-workspaces-dir",
       "host-address",
+      "host-console",
       "root-address",
+      "root-listener",
       "hosted-workspace",
+      "json-log-lines",
     ]
   ) {
     const opt = serveCommand.getOptions(true).find((o) => o.name === name);
@@ -419,6 +424,28 @@ Deno.test("parseMaxSignalWaitTimeout: refuses zero and anything above one year",
     UserError,
     "--max-signal-wait-timeout (2y) is more than the one year",
   );
+});
+
+Deno.test("parseDashboardIdleTimeout: unset gives 24 hours", () => {
+  assertEquals(parseDashboardIdleTimeout(undefined), 24 * 60 * 60 * 1000);
+});
+
+Deno.test("parseDashboardIdleTimeout: accepts 1h to 30d in any unit", () => {
+  assertEquals(parseDashboardIdleTimeout("1h"), 60 * 60 * 1000);
+  assertEquals(parseDashboardIdleTimeout("3600"), 60 * 60 * 1000);
+  assertEquals(parseDashboardIdleTimeout("7d"), 7 * 24 * 60 * 60 * 1000);
+  assertEquals(parseDashboardIdleTimeout("30d"), 30 * 24 * 60 * 60 * 1000);
+});
+
+Deno.test("parseDashboardIdleTimeout: refuses values outside 1h to 30d", () => {
+  assertThrows(() => parseDashboardIdleTimeout("59m"), UserError);
+  for (const value of ["31d", "0", "0h"]) {
+    assertThrows(
+      () => parseDashboardIdleTimeout(value),
+      UserError,
+      "--dashboard-idle-timeout must be between 1h and 30d",
+    );
+  }
 });
 
 Deno.test("parseWebhookRoutesPoll: unset and off leave polling off", () => {
@@ -1212,6 +1239,14 @@ Deno.test("collectServeExtraArgs: forwards --dispatch-env-allow names", () => {
   ]);
 });
 
+Deno.test("collectServeExtraArgs: forwards --reserved-worker-labels, so a daemon re-launch keeps them", () => {
+  assertEquals(
+    collectServeExtraArgs({ reservedWorkerLabels: "fleet,region" }),
+    ["--reserved-worker-labels", "fleet,region"],
+  );
+  assertEquals(collectServeExtraArgs({ reservedWorkerLabels: "" }), []);
+});
+
 Deno.test("collectServeExtraArgs: forwards --max-signal-wait-timeout", () => {
   assertEquals(collectServeExtraArgs({ maxSignalWaitTimeout: "7d" }), [
     "--max-signal-wait-timeout",
@@ -1255,6 +1290,11 @@ Deno.test("collectServeExtraArgs: forwards --auto-resume", () => {
   assertEquals(args, ["--auto-resume"]);
 });
 
+Deno.test("collectServeExtraArgs: forwards --restart-on-heap-pressure", () => {
+  const args = collectServeExtraArgs({ restartOnHeapPressure: true });
+  assertEquals(args, ["--restart-on-heap-pressure"]);
+});
+
 Deno.test("collectServeExtraArgs: forwards --approve-requires-explicit-grant", () => {
   const args = collectServeExtraArgs({ approveRequiresExplicitGrant: true });
   assertEquals(args, ["--approve-requires-explicit-grant"]);
@@ -1275,6 +1315,16 @@ Deno.test("collectServeExtraArgs: omits --signal-requires-explicit-grant when no
   assertEquals(args.includes("--signal-requires-explicit-grant"), false);
 });
 
+Deno.test("collectServeExtraArgs: forwards --steps-require-explicit-grant", () => {
+  const args = collectServeExtraArgs({ stepsRequireExplicitGrant: true });
+  assertEquals(args, ["--steps-require-explicit-grant"]);
+});
+
+Deno.test("collectServeExtraArgs: omits --steps-require-explicit-grant when not set", () => {
+  const args = collectServeExtraArgs({});
+  assertEquals(args.includes("--steps-require-explicit-grant"), false);
+});
+
 Deno.test("collectServeExtraArgs: forwards --tag-requires-explicit-grant", () => {
   const args = collectServeExtraArgs({ tagRequiresExplicitGrant: true });
   assertEquals(args, ["--tag-requires-explicit-grant"]);
@@ -1285,9 +1335,20 @@ Deno.test("collectServeExtraArgs: omits --tag-requires-explicit-grant when not s
   assertEquals(args.includes("--tag-requires-explicit-grant"), false);
 });
 
+Deno.test("collectServeExtraArgs: forwards --mcp", () => {
+  assertEquals(collectServeExtraArgs({ mcp: true }), ["--mcp"]);
+});
+
 Deno.test("collectServeExtraArgs: forwards --enable-internal-api", () => {
   const args = collectServeExtraArgs({ enableInternalApi: true });
   assertEquals(args, ["--enable-internal-api"]);
+});
+
+Deno.test("collectServeExtraArgs: forwards --min-workers", () => {
+  assertEquals(collectServeExtraArgs({ minWorkers: 2 }), [
+    "--min-workers",
+    "2",
+  ]);
 });
 
 Deno.test("collectServeExtraArgs: forwards --max-concurrent-runs", () => {
@@ -1302,6 +1363,11 @@ Deno.test("collectServeExtraArgs: forwards --max-concurrent-scheduled-runs", () 
 
 Deno.test("collectServeExtraArgs: leaves out --max-concurrent-scheduled-runs when unset", () => {
   assertEquals(collectServeExtraArgs({}), []);
+});
+
+Deno.test("collectServeExtraArgs: forwards --max-concurrent-signal-runs", () => {
+  const args = collectServeExtraArgs({ maxConcurrentSignalRuns: 6 });
+  assertEquals(args, ["--max-concurrent-signal-runs", "6"]);
 });
 
 Deno.test("collectServeExtraArgs: forwards --max-concurrent-webhook-runs", () => {
@@ -2166,6 +2232,7 @@ for (const effect of ["deny", null] as const) {
             groups: ["ops"],
             client: undefined,
             delegation: undefined,
+            agent: undefined,
           },
           "admin",
           { kind: "access", name: "*", fields: {} },
@@ -2273,6 +2340,68 @@ function mergedServeOptions(flags: Record<string, unknown> = {}) {
   );
 }
 
+Deno.test("resolveServeStartupSettings: refuses more than one trusted proxy hop without trust-proxy", () => {
+  assertThrows(
+    () =>
+      resolveServeStartupSettings(mergedServeOptions({ trustedProxyHops: 2 })),
+    UserError,
+    "set trust-proxy as well",
+  );
+  resolveServeStartupSettings(
+    mergedServeOptions({ trustProxy: true, trustedProxyHops: 2 }),
+  );
+  resolveServeStartupSettings(mergedServeOptions({ trustedProxyHops: 1 }));
+});
+
+Deno.test("resolveServeStartupSettings: refuses a plain-http advertise address off loopback unless allowed", () => {
+  assertThrows(
+    () =>
+      resolveServeStartupSettings(
+        mergedServeOptions({ advertiseAddress: "http://10.0.0.5:9090" }),
+      ),
+    UserError,
+    "--allow-cleartext-advertise",
+  );
+  assertThrows(
+    () =>
+      resolveServeStartupSettings(
+        mergedServeOptions({ advertiseAddress: "HTTP://10.0.0.5:9090" }),
+      ),
+    UserError,
+    "--allow-cleartext-advertise",
+  );
+  const allowed = resolveServeStartupSettings(
+    mergedServeOptions({
+      advertiseAddress: "http://10.0.0.5:9090",
+      allowCleartextAdvertise: true,
+    }),
+  );
+  assertEquals(allowed.advertiseAddress, "http://10.0.0.5:9090");
+  for (
+    const advertiseAddress of [
+      "http://127.0.0.1:9090",
+      "http://127.1:9090",
+      "https://node-1.internal:9090",
+    ]
+  ) {
+    resolveServeStartupSettings(mergedServeOptions({ advertiseAddress }));
+  }
+  resolveServeStartupSettings(mergedServeOptions({}));
+});
+
+Deno.test("resolveServeStartupSettings: refuses a trusted proxy hop count below 1", () => {
+  for (const trustedProxyHops of [0, -2]) {
+    assertThrows(
+      () =>
+        resolveServeStartupSettings(
+          mergedServeOptions({ trustProxy: true, trustedProxyHops }),
+        ),
+      UserError,
+      "--trusted-proxy-hops must be an integer of at least 1",
+    );
+  }
+});
+
 Deno.test("resolveServeStartupSettings: applies the startup defaults", () => {
   const settings = resolveServeStartupSettings(mergedServeOptions());
   assertEquals(settings.authConfig.mode, "none");
@@ -2334,6 +2463,50 @@ Deno.test("resolveServeStartupSettings: rejects a max-concurrent-webhook-runs be
         ),
       UserError,
       `--max-concurrent-webhook-runs must be a positive integer, got ${value}`,
+    );
+  }
+});
+
+Deno.test("resolveServeStartupSettings: rejects a max-concurrent-signal-runs below 1 or not an integer, and keeps a valid one", () => {
+  for (const value of [0, -1, 1.5]) {
+    assertThrows(
+      () =>
+        resolveServeStartupSettings(
+          mergedServeOptions({ maxConcurrentSignalRuns: value }),
+        ),
+      UserError,
+      `--max-concurrent-signal-runs must be a positive integer, got ${value}`,
+    );
+  }
+  assertEquals(
+    resolveServeStartupSettings(
+      mergedServeOptions({ maxConcurrentSignalRuns: 4 }),
+    ).maxConcurrentSignalRuns,
+    4,
+  );
+});
+
+Deno.test("resolveServeStartupSettings: min-workers is unset by default and kept when set", () => {
+  assertEquals(
+    resolveServeStartupSettings(mergedServeOptions()).minWorkers,
+    undefined,
+  );
+  assertEquals(
+    resolveServeStartupSettings(mergedServeOptions({ minWorkers: 2 }))
+      .minWorkers,
+    2,
+  );
+});
+
+Deno.test("resolveServeStartupSettings: rejects a min-workers below 1 or not an integer", () => {
+  for (const value of [0, -1, 1.5]) {
+    assertThrows(
+      () =>
+        resolveServeStartupSettings(
+          mergedServeOptions({ minWorkers: value }),
+        ),
+      UserError,
+      `--min-workers must be a positive integer, got ${value}`,
     );
   }
 });
@@ -2523,6 +2696,27 @@ Deno.test("serve check-config: a refused route file is named in the json report 
   }
 });
 
+Deno.test("resolveServeStartupSettings: reserved-worker-labels defaults to none and refuses key=value", () => {
+  assertEquals(
+    resolveServeStartupSettings(mergedServeOptions()).reservedWorkerLabels,
+    [],
+  );
+  assertEquals(
+    resolveServeStartupSettings(
+      mergedServeOptions({ reservedWorkerLabels: " fleet , region ," }),
+    ).reservedWorkerLabels,
+    ["fleet", "region"],
+  );
+  assertThrows(
+    () =>
+      resolveServeStartupSettings(
+        mergedServeOptions({ reservedWorkerLabels: "fleet=a" }),
+      ),
+    UserError,
+    "reserved-worker-labels",
+  );
+});
+
 Deno.test("resolveServeStartupSettings: parses group refresh and dispatch-env-allow, so reload refuses what startup refuses", () => {
   const defaults = resolveServeStartupSettings(mergedServeOptions());
   assertEquals(defaults.groupRefreshMs, 4 * 60 * 60 * 1000);
@@ -2613,4 +2807,13 @@ Deno.test("forwardedPrefixOf: takes the first of several values and ignores an e
     forwardedPrefixOf(new Request("http://serve/"), true),
     undefined,
   );
+});
+
+Deno.test("unclaimedHubWarning: only a hub on an unclaimed v3 datastore warns, and the warning names the claim", () => {
+  const warning = unclaimedHubWarning("v3", true, false);
+  assertStringIncludes(warning ?? "", "access:swamp/federation");
+  assertStringIncludes(warning ?? "", "swamp datastore claim");
+  assertEquals(unclaimedHubWarning("v3", true, true), undefined);
+  assertEquals(unclaimedHubWarning("v3", false, false), undefined);
+  assertEquals(unclaimedHubWarning("v2", true, false), undefined);
 });

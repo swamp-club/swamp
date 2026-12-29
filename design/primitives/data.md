@@ -31,9 +31,10 @@ namespaced paths, locking).
   (`src/infrastructure/persistence/catalog_store.ts`).
 - **Sensitive fields never land in data.** `sensitive` values are moved to a
   vault before serialisation and replaced with a vault expression. A redactor
-  scrubs any already-known secret from the written bytes
-  (`src/domain/models/data_writer.ts`). Data files can be synced, copied and
-  queried freely; vault contents cannot.
+  scrubs from the written bytes any secret already known from a `sensitive`
+  argument or field (`src/domain/models/data_writer.ts`). A vault value that
+  nothing marks `sensitive` is stored as written, with a warning
+  ([vaults.md §Expression Security](vaults.md#expression-security)).
 
 ## The record
 
@@ -46,7 +47,7 @@ stored as `metadata.yaml` and validated by `DataMetadataSchema`
 | Field                    | Meaning                                                                                                                                      | Source                                                   |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
 | `type` / `modelId`       | Owning behavior type (directory-normalised) and definition UUID; part of the path, not of `metadata.yaml`                                    | `unified_data_repository.ts` `getDataNameDir`            |
-| `name`                   | Instance name. No `..`, `/`, `\`, NUL; `latest` is reserved (any case). Writers check Windows portability: a forbidden character is refused on Windows and warned about elsewhere; a reserved device name or trailing dot/space only warns | `data_metadata.ts`; `data.ts` `isReservedDataName`, `dataNamePortability` |
+| `name`                   | Instance name. No `..`, `/`, `\`, NUL; `latest` is reserved (any case). Writers check Windows portability: a forbidden character is refused on Windows and warned about elsewhere; a reserved device name or trailing dot/space only warns. A Windows v3 member skips materialising a name with a forbidden character or a bare device name another member committed, keeping it indexed | `data_metadata.ts`; `data.ts` `isReservedDataName`, `dataNamePortability` |
 | `id`                     | UUID shared by every version of one name                                                                                                     | `data_id.ts`                                             |
 | `version`                | Positive integer from 1, allocated by `mkdir` claim                                                                                          | `unified_data_repository.ts` `atomicAllocateVersionDir`  |
 | `namespace`              | Which repo wrote it in a shared datastore; `""` in solo mode. Catalog column `namespace`, `ns` in CEL                                        | `namespace.ts`; `catalog_store.ts`                       |
@@ -83,7 +84,12 @@ The suffix is also part of a sensitive field's generated vault key (below).
 
 **`latest`.** Each name directory holds a plain-text `latest` file with the
 current version number. Reads without a version use it (`getLatestVersion`,
-falling back to a symlink for older layouts, then a directory scan). Promoting a
+falling back to a symlink for older layouts, then a directory scan). When the
+catalog's `is_latest` row names a higher version whose metadata is on disk, the
+read takes that version instead (`catalogLatestAbove`, format 2 only): a pull can leave the
+marker behind a version the catalog holds, and a read that disagrees with
+`data query` would refuse every write that expects what the query shows. The
+next save moves the marker past it. Promoting a
 version (`save`, `finalizeVersion`, deferred advance) only moves the marker
 forward (`advanceLatestMarker`), so parallel writers that finish out of order
 leave it on the highest version; delete, rename and GC set it explicitly. The
@@ -178,8 +184,10 @@ subprocess is synced by `finalizeVersion` (`contentSynced: false`).
 **Durable** means two things here (swamp-club#4017):
 
 - **It survives a process or worker crash.** Every write lands when its `await`
-  returns, in every format. Nothing is held back to commit at the end, so a
-  method that writes and then throws keeps its writes
+  returns, in every format, so a method that writes and then throws keeps its
+  writes. On v3 the commit that other checkouts read comes later, at the
+  command's end or a checkpoint; if the process is killed first, the next
+  command in the checkout commits the versions it had finished writing
   ([remote-execution.md](../enablers/remote-execution.md#writes-are-immediately-durable-not-staged)).
 - **It survives a power cut.** A version's content, and the directory entries
   that reach it, are on disk before anything publishes it: the `latest` marker
@@ -221,15 +229,32 @@ stores. Rollback attempts both stores even when one fails
 
 **Tags** are resolved in a fixed order (`data_writer.ts`): the `type`
 auto-tag, the definition's `tags`, the spec's default tags, per-call
-`overrides.tags`, the `specName` and `modelName` auto-tags, then workflow step
-tag overrides (which also feed `ownerDefinition.workflowRunId` etc.). Next come
-runtime tags from `--tag KEY=VALUE` on `swamp behavior run` /
-`swamp workflow run` (`src/cli/commands/model_method_run.ts`,
-`workflow_run.ts`). Last is the definition-level `dataOutputOverrides` for that
-spec: lifetime, GC, tags, vary, vault name (`data_output_override.ts`). After
-every source, each writer stamps `_swamp.kind` (`resource` or `file`,
-`RECORD_KIND_TAG`), and the resource writer adds `_swamp.sensitiveFields` when
-it vaults a field.
+`overrides.tags`, the `specName` auto-tag, then workflow step tag overrides
+(which also feed `ownerDefinition.workflowRunId` etc.). Next come runtime tags
+from `--tag KEY=VALUE` on `swamp behavior run` / `swamp workflow run`
+(`src/cli/commands/model_method_run.ts`, `workflow_run.ts`). Last is the
+definition-level `dataOutputOverrides` for that spec: lifetime, GC, tags, vary,
+vault name (`data_output_override.ts`). After every source, each writer stamps
+`_swamp.kind` (`resource` or `file`, `RECORD_KIND_TAG`) and the `modelName`
+auto-tag, and the resource writer adds `_swamp.sensitiveFields` when it vaults a
+field.
+
+`modelName` is a writer-stamped key (`WRITER_STAMPED_TAG_KEYS` in `data.ts`):
+the catalog's `model_name`, `data query` and serve's authorization of data whose
+definition is gone all name the data by it, so only the writer sets it
+(swamp-club#5135). Unlike a reserved key, a user source that sets it is not
+refused: configurations that set it kept running when it became stamped. The
+value is dropped from the data, and the source keeps its own tag (a workflow's
+or definition's tags still apply to it for grants and search). The drop is
+warned, naming the key and source and never the value
+(`stampedRunTagNotices`): `behavior validate` warns on the definition's tags and
+spec defaults, `workflow validate` on the workflow's tags and each step's data
+output overrides, and a run emits a `stamped_tag_ignored` event once per source
+per method run (`stampedTagWarningsOnce` shares it between a method's resource
+and file writers), so a workflow-level source warns once per writing step. A write
+through serve's data plane is stamped but not warned, as the data plane passes
+no event sink. A writer with no definition name (swamp's own control-plane
+records) stamps no `modelName`.
 
 Tag keys under the `_swamp.` prefix are reserved for swamp. Readers trust them
 as swamp's own: `_swamp.sensitiveFields` chooses which fields resolve vault
@@ -287,7 +312,7 @@ warns when one does not (swamp-club#3805).
 `modelRequiresVault()` (`data_writer.ts`) tells callers up front whether a
 behavior has such a spec. With no vault configured, the write fails rather than
 saving the secret. The whole serialised payload then passes through the
-run's `SecretRedactor`, which also scrubs log output
+run's `SecretRedactor`, which masks the values marked secret
 (`src/domain/secrets/secret_redactor.ts`), except the vault references just
 written: a derived key embeds the instance name, which can hold a value
 resolved from a vault, and masking it would point the reference at a key the
@@ -298,7 +323,12 @@ expands the references and registers the values with the redactor
 **Deletion by a method.** When a `delete`-kind method succeeds,
 `method_execution_service.ts` writes a tombstone version (`lifecycle: deleted`)
 for every declared resource: the last known attributes plus `deletedAt` /
-`deletedByMethod`. `data.latest()` still returns the final state, which keeps
+`deletedByMethod`. A definition may hold several resources, so a method can say
+which is gone: `writeResource(..., { lifecycle: "deleted" })` makes the record
+it writes the tombstone, over the last known attributes without their secrets,
+and then nothing else is marked. The stored version
+decides that, not the handle, because a worker's handle does not carry the
+lifecycle. `data.latest()` still returns the final state, which keeps
 workflow re-runs idempotent, and `data query` returns the tombstone as the
 name's latest record — on a rebuilt catalog too (see
 [data-query.md](../enablers/data-query.md#population-strategy)). Filter it out
@@ -335,6 +365,16 @@ the hard form and removes every version.
   the old UUID: first by `modelName` tag, then, only when the type has a single
   definition, by that definition. This "orphan recovery" is a read-time
   convenience, never a delete.
+- **Lookup by spec in a method**: `context.findResource({ modelType, spec,
+  name })` returns the latest record of one spec under one data name in every
+  instance of a type, unscoped like `queryData`, with `namespace` on each entry
+  (`src/domain/data/resource_lookup.ts`). The spec is required so a later spec
+  written under the same name never matches, and only resource rows that are
+  not deletion markers match, so a deleted instance is no owner. Records of the caller's own type
+  are checked against the spec's schema, ignoring vault references at sensitive
+  places; one that fails is returned in `invalid`, never thrown, since the
+  writer only warns on a mismatch. The in-process executor binds it to
+  `DataQueryService`, and a worker to the `queryData` data-plane call.
 - **CLI**: `swamp data query '<predicate>' [--select] [--limit]` is the read
   path, e.g. `model("<m>") && name == "<n>"` with `--select content` for
   one item's content, or `workflowRunId`, `jobName` and `stepName` to pick one
@@ -346,7 +386,10 @@ the hard form and removes every version.
   (`src/domain/data/data_query_command.ts`). The `--workflow` form takes the
   highest-versioned match (the first step on a tie) when several steps wrote
   the name (swamp-club#2948) and warns
-  with the other matches. `data get`, serve's `data.get` and
+  with the other matches. A run id selects a workflow's run, so `data get` and
+  `data list` refuse one given with a behavior, and serve's `data.get` and
+  `data.list` do too (`src/libswamp/data/run_selector.ts`). `data get`,
+  serve's `data.get` and
   `swamp behavior output data` return content without loss: text when the
   stored bytes are valid UTF-8 (less a leading byte-order mark), otherwise
   base64, with a `contentEncoding` of `utf-8` or `base64` saying which
@@ -355,6 +398,25 @@ the hard form and removes every version.
   (`src/cli/commands/data_*.ts`). `search` takes free text plus `--type`,
   `--lifetime`, `--owner-type`, `--workflow`, `--behavior`, `--content-type`,
   `--since`, `--output`, `--run`, `--tag KEY=VALUE`, `--streaming`, `--limit`.
+  `--behavior-type <type>` on `get`, `list`, `versions`, `delete` and
+  `rename` (`modelType` on serve's matching requests) confines the name, id
+  and recorded-owner lookups to that type, for a name behaviors of several
+  types share (a federation hub's `swamp/serve-member` and `swamp/serve-share`
+  per member). The type the definition file declares is the one authorized and
+  acted on, whatever spelling was sent. Without a type, a name that live
+  behaviors of other types also hold data under is refused, naming the types
+  the caller may read; one the caller may not read never makes a name
+  ambiguous. Other owners are found through the catalog, not by walking every
+  definition, so a same-named behavior with no data is not counted, nor one
+  whose data was all recorded under an earlier name (`resolveDataOwner` in
+  `src/libswamp/data/recorded_owner.ts`). `delete` and
+  `rename` resolve the owner this way once, without the recorded-owner
+  fallback, and hand the service its id, name and type. Serve resolves the
+  owner itself and hands libswamp the type it resolved, so a request by id
+  reads exactly that owner and is never ambiguous; only a request that named
+  the behavior without a type is checked. A serve without the
+  `data-model-type` capability would drop the type, so `delete` and `rename`
+  with `--behavior-type --server` check for it before writing.
   `--behavior` on `get`, `list`, `versions`, `delete`, `rename` and `search`
   has `--model` as its alias, and `--owner-type behavior-method` means
   `model-method`, the owner type data records keep storing (swamp-club#3410).
@@ -362,22 +424,81 @@ the hard form and removes every version.
   the filesystem repository (`src/libswamp/data/{get,list,versions}.ts`). Every
   `swamp data` subcommand accepts `--server` to run against a serve instance.
 
-**Load guard.** Every path that decodes stored content into memory (`fromRow`,
-`fromData` and `fromResourceHandle` in `data_record_mapper.ts`, CEL
+**Load guard.** The paths that decode stored data content into memory
+(`fromRow`, `fromData` and `fromResourceHandle` in `data_record_mapper.ts`, CEL
 `model.<name>.resource` in `model_resolver.ts`, `readResource`, the workflow
-step output reader, typed step results and `data get`) first asks the
-repository's `ResourceLoadGuard` (`resource_load_guard.ts`) whether the item
-fits: it refuses when the heap in use plus three times the item's size (one
-copy decoded, one to two parsed) would pass V8's heap limit. It checks the
-recorded `size` before reading, and the byte length after reading when the size
-is unrecorded; the raw bytes live outside the V8 heap. Items under 64 MiB are
-never refused. A refusal is `ResourceTooLargeToLoadError`, a user error naming
-the item and its size and pointing at `swamp data query ... --sort size:desc`,
-so a run ends with a diagnosis instead of a V8 abort. The heap figures go to the
-log only, as serve relays the error to remote callers. A query records a refusal
-against its row, as it does a binary-content violation, and raises it only if
-the caller's `include` accepts that row; a row the caller may not read is
-dropped without being named.
+step output reader, typed step results, `data get`, `behavior output data`,
+`behavior output logs`, report get, and in `DataQueryService` the `--select content` projection and the
+hydration of another namespace's content) first ask the repository's
+`ResourceLoadGuard` (`resource_load_guard.ts`) whether the item fits: it refuses
+when the heap in use plus three times the item's size (one copy decoded, one to
+two parsed) would pass V8's heap limit. It checks the recorded `size` before
+reading, and the byte length after reading when the size is unrecorded; the raw
+bytes live outside the V8 heap. After the read, content the path will parse as
+JSON is also priced by its structure (`assertParsable`, `parseRefusalFor`): the
+bytes plus V8's cost of what the parse builds, counted in one pass, with a tenth
+added for measurement noise, and the larger of that and the three-times estimate
+decides. The pass prices each object (as a dictionary, per member, once it is
+wider than V8 keeps in fast mode), array and array element; each value string of
+more than 10 bytes in the JSON text, which V8 never shares, at its length in
+UTF-16 units, doubled for a string holding a character past Latin-1, which V8
+holds at two bytes each (the decoded text then too); distinct keys and distinct
+short values once each, at the average length of the distinct ones, counted
+exactly up to 4096 and past that by linear counting over a bitmap off the V8
+heap, sized to the content and allocated only then, so repeated keys and values
+add nothing beyond their slots; and each fraction or wide integer in an object
+field, or in an array that also holds a non-number, as its own heap number.
+Escapes count as their bytes, which errs high. JSON dense in small objects or
+arrays, or in unique keys or strings, which parses to many times its size, is
+then refused rather than aborting V8. Only what `JSON.parse` can build is
+priced: content that does not start with an object or array costs nothing, the
+scan ends with the first top-level value, since the parse fails on whatever
+follows it, so NDJSON or log text is not charged for every brace in it, and
+containers still open at the end are priced as if they closed there. Braces and
+commas inside strings cost only the string's length. The costs are measured on
+the Deno and V8 build swamp ships and would need re-measuring if V8 changed its
+layouts. Items under 64 MiB are never refused or scanned. A refusal is
+`ResourceTooLargeToLoadError`, a user error naming the item and its size and
+pointing at `swamp data query ... --sort size:desc`, so a run ends with a
+diagnosis instead of a V8 abort. The heap figures go to the log only, as serve
+relays the error to remote callers. `refusalFor` also refuses an item past
+`maxDecodableBytes` (V8's maximum string length; `TextDecoder` refuses more
+bytes than that) and returns the refusal rather than throwing it. A read that
+holds several items at once passes the bytes it already holds (`heldBytes`) to
+`refusalFor` and `parseRefusalFor`: they count toward the 64 MiB floor but not
+the heap estimate, which already sees them in the heap in use. The
+`--select content` projection holds every body of a page until it is written, so
+it passes its running total, and a page of items each under the floor is refused
+by name once the heap runs short. `encodeLoadableContent` (`content_encoding.ts`) is the guarded form of
+`encodeContent` that the projection and `data get` share: it also refuses a body
+whose UTF-8 text or base64 form would pass the maximum string length.
+`behavior output logs` splits each log into lines, so `splitRefusalFor` prices
+the bytes plus a cost per line (`SPLIT_LINE_BYTES`, counted from the raw bytes),
+and applies the 64 MiB floor to that estimate, so a log of short lines under the
+floor is still priced. The earlier logs, with their line cost, are its
+`heldBytes`. With `--tail N` it splits nothing: it decodes one log at a time,
+keeps at most N last lines, prices only those, and counts as held the logs whose
+lines it still keeps, since a kept line is a slice that pins its whole decoded
+log; a tail under one reads every line, and a fractional one its whole part. The
+interactive `data search` preview reads only the first 64 KiB of a body through
+`getContentPrefix`, which hydrates the body and checks its path the way
+`getContent` does, so it never holds the whole body or needs the guard, and it
+says when it is truncated. A refusal's message carries optional detail that its
+stored marker does not: the bytes the read already holds, a remedy the caller
+supplies, or the base64 length that passed the text limit. A query's page
+remedy is a `pageRemedy` option that only `dataQuery` (the CLI command and
+serve's `data.query`, which take a limit) sets, to a smaller `--limit`; CEL
+`data.query` and worker reads have no limit, so their page refusals advise
+reading fewer items. `behavior output logs` names `--tail`, or a smaller one,
+for a refused log; with nothing held, only when the per-line cost tipped the
+refusal, since a tail pays the decode too. The step-end record
+(`fromResourceHandle`) and the workflow step output reader use it, so a step's
+resource too large to load is marked on its record and refused where an
+expression reads it, never decoded into empty attributes; the `delete` method
+warns and writes its deletion marker without the last known state. A query
+records a refusal against its row, as it does a binary-content violation, and
+raises it only if the caller's `include` accepts that row; a row the caller may
+not read is dropped without being named.
 
 ## Versioning and lifecycle
 
@@ -390,16 +511,26 @@ count toward a keep-last-N cap: walking down from the highest version, every
 version is kept until N observations are kept, and everything below the N-th
 observation goes, restatements included (`keep_last_versions.ts`). So with N of
 1 or more the highest version is never collected, and a rebased write is not
-collected just because restatements sit above it. These remove versions:
+collected just because restatements sit above it. A count or duration policy
+also never collects a version a read by spec returns: for each spec of the name,
+its newest version with no deletion or rename marker above it. These are kept on
+top of the N observations, so a name k specs write holds at most N + k − 1, and
+the write-time cap counts the spec of the version being written. Protection is
+per spec, not per step: a per-step read (`latestPerStep`) can still lose an
+older version of a spec that is newest for one step. The spec and
+marker come from each version's metadata on disk. The repo-wide data retention
+cutoff (`deleteDataOlderThan`) gives no such protection: it is an age policy, and
+an aged version goes whatever its spec. These remove versions:
 
 | Mechanism                       | Removes                                                                                                                                                | Source                                                                         |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
 | Write-time cap (`autoGc: true`) | On each save, and when a deferred write is promoted, versions beyond an **integer** `garbageCollection` cap — for direct runs and workflow steps alike | `unified_data_repository.ts` `pruneExcessVersions`; `.swamp.yaml` `autoGc`     |
 | Post-run GC (`autoGc: true`)    | After each `behavior run`: the behavior's `collectGarbage` plus lifetime expiry of its names                                                           | `src/libswamp/models/run.ts`; `src/libswamp/data/gc.ts` `autoGc`               |
-| `swamp data gc`                 | Phase 1: whole names whose `lifetime` expired. Phase 2: per-name version GC                                                                            | `src/domain/data/data_lifecycle_service.ts` `deleteExpiredData`                |
+| `swamp data gc`                 | Phase 1: each spec of a name whose `lifetime` expired, the whole name once no spec is left. Phase 2: per-name version GC                              | `src/domain/data/data_lifecycle_service.ts` `deleteExpiredData`                |
 | `swamp data delete`             | One version, one name, `--prefix` many names, or `--all` for a behavior                                                                                | `src/domain/data/data_delete_service.ts`; `src/libswamp/data/delete.ts`        |
 | `swamp data prune`              | Every name under a `(type, modelId)` whose definition no longer resolves                                                                               | `data_lifecycle_service.ts` `deleteOrphanedData`; `src/libswamp/data/prune.ts` |
 | `swamp run gc`                  | Old `outputs/` and `workflow-runs/` records and their run snapshots; never `data/`                                                                     | `src/domain/data/run_lifecycle_service.ts`                                     |
+| Declared limits (serve retention) | Hourly in serve, automatic or not (`.swamp.yaml` `garbageCollection.versionLimits: false` turns it off): versions beyond each name's count or duration, in bounded batches | `unified_data_repository.ts` `collectDeclaredGarbageBatch`; `src/libswamp/retention/` |
 | Retention (`garbageCollection.data`) | Every version older than the cutoff, the latest included, except built-in access/serve types and names with an unpromoted write | `data_lifecycle_service.ts` `deleteDataOlderThan`; `src/libswamp/retention/`   |
 
 Post-run GC applies both count and duration caps; its failures warn and never
@@ -422,8 +553,23 @@ at `createdAt + duration`; `infinite` never; `workflow` and `job` when the
 owning workflow run record is gone; `ephemeral` never reaches the persistent
 store. Lifetime expiry (phase 1, `data_lifecycle_service.ts`) skips tombstones
 (`lifecycle: deleted`), so a deleted resource's final state stays until it is
-explicitly removed. Phase 2 `collectGarbage` still prunes older versions under
-a tombstoned name.
+explicitly removed. It looks past the latest version when that version has
+expired, or when the repository's `olderSpecLatestVersions` (the catalog's
+spec-latest rows below a name's latest, one read per model) nominates an older
+spec's newest version that, read from disk, has expired. Then each spec of the
+name is judged by its own newest version above the newest marker, the version a
+read by spec returns (`spec_lifetime_expiry.ts`); the catalog only nominates,
+and every decision is made from versions read from disk. Every version of an
+expired spec goes; the name goes whole only when no spec is left unexpired, so
+a name one spec writes expires by its latest. Untagged versions count as one
+group, judged only once the latest has expired: the catalog never nominates
+them, so under a live latest they are left to version GC. A partial expiry's
+entry names the expired specs in `specNames`, empty when only versions written
+without a spec expired. After a partial expiry that deletes the latest, the
+newest version of a live spec becomes the name's latest, and the version floor
+is raised first so a later write never reuses a deleted number. A name with an
+in-flight deferred write is left for a later pass. Phase 2 `collectGarbage`
+still prunes older versions under a tombstoned name.
 
 What each removal keeps:
 
@@ -443,7 +589,12 @@ What each removal keeps:
   (`src/domain/data/data_rename_service.ts`, `unified_data_repository.ts`),
   and so does a latest-only `data query` with an exact `name == "<old>"` term,
   through the catalog's rename forwards
-  ([data-query.md](../enablers/data-query.md#rename-forwards)).
+  ([data-query.md](../enablers/data-query.md#rename-forwards)). A name whose
+  latest version is such a tombstone is refused, naming the name its data has
+  now, so a tombstone always carries the name it is stored under. Stores an
+  older swamp let rename a name twice are found and repaired as
+  [datastores.md](../enablers/datastores.md#what-a-second-rename-left-behind)
+  describes.
 
 `gc`, `prune` and `delete` take the global datastore lock. On a remote
 datastore they push their deletions in the same sync. `gc --dry-run` and
@@ -559,6 +710,16 @@ workflow-runs/{workflow-id}/workflow-run-{run-id}.yaml
   checks the other store, so a lifetime change cannot switch a name's kind
   between the ephemeral and persistent stores. `swamp doctor datastores`
   reports names already holding both kinds (`mixed_kind_names`).
+- A name's live versions may carry several specs. `save`, `saveDeferred` and
+  `allocateVersion` report a version whose spec differs from the latest's as
+  `replacedSpec` (`data_kind.ts` `specChangeOf`), from the read the kind check
+  makes. The writers raise it as `data_spec_change_warning` once such a write
+  is finalized (a deferred one before its step promotes it), and serve returns
+  it to a remote worker on the response that commits the version. The
+  composite repository compares against the latest a read by name sees, the
+  ephemeral store's when it holds the name. Two concurrent writes can read the
+  same latest, so the warning is best-effort. Within one method execution a
+  second spec for a name is still refused (`ExecutionOutputNames`).
 - Names never contain path separators, `..` or NUL, and `latest` is reserved.
   The repository also asserts that every computed path stays under its base
   directory (`assertSafePath`, `assertPathContained`).
@@ -604,7 +765,8 @@ workflow-runs/{workflow-id}/workflow-run-{run-id}.yaml
   (`data_access_service.ts`).
 - `swamp data delete` and `swamp data gc` cannot reach data whose definition is
   gone. Only `swamp data prune` can, and it infers orphans: a definition missing
-  during a branch switch looks orphaned
+  during a branch switch looks orphaned. It refuses while a definition file that
+  is there cannot be read, or an extension's workflow file is missing
   ([datastores.md](../enablers/datastores.md#orphaned-data-reclamation-swamp-data-prune)).
 - The data plane's `Content-Length` check measures the body a worker sends,
   which carries sensitive values in full, while the writer measures the stored
@@ -618,6 +780,11 @@ workflow-runs/{workflow-id}/workflow-run-{run-id}.yaml
   64 MiB near the limit can be refused that V8 would have fit after a
   collection. CEL `model.<name>.resource` still loads every latest resource of
   the behavior on first access, not just the one referenced.
+- Only the `--select content` projection counts what a query already holds. A
+  query without `--select`, or one whose select reads attributes, hydrates each
+  match, local or from another namespace, against the floor on its own size, so
+  a page of many matches each under 64 MiB is not refused before the heap runs
+  out.
 - The repository constructor still defaults its namespace to solo. The in-code
   note on `FileSystemUnifiedDataRepository` says every direct construction site
   must pass the configured namespace via `namespaceFromResolver`, or it will

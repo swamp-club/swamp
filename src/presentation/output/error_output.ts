@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DEVICE_GRANT_EXPIRED_CODE } from "../../domain/serve/pending_grant.ts";
+import { isVaultUnavailableError } from "../../domain/vaults/vault_unavailable_error.ts";
 import {
   OFFLINE_CONFIG_EDIT_CODE,
   OFFLINE_LEASE_REQUIRED_CODE,
@@ -32,11 +34,13 @@ import { SignalRefusedUserError } from "../../domain/workflows/signal_refused_us
 import type { OutputMode } from "./output.ts";
 import type { CommandSurface } from "../command_surface.ts";
 import { messageFor } from "../../domain/behavior_wording.ts";
+import { escapeControlCharactersInText } from "../../domain/control_characters.ts";
 import {
   ConfigEditConflictError,
   configEditConflictOf,
 } from "../../domain/datastore_v3/config_edit_conflict.ts";
 import { takeAuthGateWarning } from "../renderers/auth_gate_warning.ts";
+import { ExtensionInstallRefusedError } from "../../domain/extensions/extension_install_policy.ts";
 import { V3_REPLICATION_UNCONFIRMED_CODE } from "../../domain/datastore_v3/litestream_replication.ts";
 import {
   SERVE_FOLLOWER_BEHIND_CODE,
@@ -54,6 +58,8 @@ import {
 } from "../../domain/datastore_v3/writer_lease.ts";
 import {
   CATCH_UP_UNREACHABLE_CODE,
+  DATABASE_BUSY_CODE,
+  DatabaseBusyError,
   READ_MODEL_BUSY_CODE,
 } from "../../domain/datastore_v3/read_model.ts";
 import {
@@ -127,6 +133,7 @@ const MAY_LAND_OUTAGE_CODES: ReadonlySet<string> = new Set([
   SERVE_NOT_LEADER_CODE,
   V3_STORAGE_UNREACHABLE_CODE,
   CATCH_UP_UNREACHABLE_CODE,
+  DATABASE_BUSY_CODE,
 ]);
 
 /** keyed on the top-level code, so a wrapper is covered; lease-lost keeps its own */
@@ -163,6 +170,37 @@ const FENCED_NOTHING_COMMITTED: ReadonlySet<WriterFencedReason> = new Set([
   "released",
   "copy-restoring",
 ]);
+
+// SQLITE_BUSY and SQLITE_LOCKED, by their primary result code
+const SQLITE_BUSY_CODES: ReadonlySet<number> = new Set([5, 6]);
+
+/**
+ * a SQLite busy wait that ran out, under plain wrappers only: an error with its
+ * own code or meaning (may land, partly committed) keeps it
+ */
+function databaseBusyOf(error: unknown): DatabaseBusyError | undefined {
+  if (error instanceof DatabaseBusyError) return error;
+  let current = error;
+  for (let depth = 0; depth < 8; depth++) {
+    if (!(current instanceof Error)) return undefined;
+    const code = (current as { code?: unknown }).code;
+    if (code === "ERR_SQLITE_ERROR") {
+      const errcode = (current as { errcode?: unknown }).errcode;
+      const busy = typeof errcode === "number"
+        ? SQLITE_BUSY_CODES.has(errcode & 0xff)
+        : /database (table )?is locked/i.test(current.message);
+      return busy ? new DatabaseBusyError(error) : undefined;
+    }
+    if (current instanceof UserError || typeof code === "string") {
+      return undefined;
+    }
+    if (/database (table )?is locked/i.test(current.message)) {
+      return new DatabaseBusyError(error);
+    }
+    current = current.cause;
+  }
+  return undefined;
+}
 
 /** a lost or lapsed lease, as the coded error the user is shown */
 function leaseErrorOf(error: unknown): Error | undefined {
@@ -221,12 +259,17 @@ export function buildErrorJson(
       ? "lock_timeout"
       : maybeCode;
   }
+  if (isVaultUnavailableError(err)) data.reason = err.reason;
   if (forwardedInFlight(err) || mayLandInFlight(err)) data.inFlight = true;
   if (err instanceof AuthGateBlockedError) {
     // Why the auth gate blocked, as data: `kind` plus any retry or age hint,
     // so scripts and agents can branch without parsing the message.
     data.reason = { ...err.reason };
     data.temporary = err.temporary;
+  }
+  if (err instanceof ExtensionInstallRefusedError) {
+    data.refused = err.refused.map((refusal) => ({ ...refusal }));
+    data.partial = err.partial;
   }
   if (err instanceof ConfigEditConflictError) {
     data.conflicts = err.conflicts.map((conflict) => ({ ...conflict }));
@@ -281,7 +324,9 @@ export function exitCodeForError(
   error: unknown,
   context: ErrorPresentationContext = {},
 ): number {
-  if (mayLandRelabelOf(error, context) !== undefined) return 1;
+  if (mayLandRelabelOf(databaseBusyOf(error) ?? error, context) !== undefined) {
+    return 1;
+  }
   const nothingLanded = context.commandLanded === false;
   if (isLapsedServeRequest(error)) {
     return context.commandLanded === true ? 1 : 75;
@@ -305,10 +350,20 @@ export function exitCodeForError(
   // commits a sync could not confirm are saved and the next write replicates
   // them: a temporary failure
   if (code === V3_REPLICATION_UNCONFIRMED_CODE) return 75;
+  // the next start asks for a new code, and a serve host keeps trying on 75
+  if (code === DEVICE_GRANT_EXPIRED_CODE) return 75;
   // Writer lease contention: nothing changed, so a retry is safe.
   if (code === V3_WRITER_BUSY_CODE) return 75;
   // Another process's catch-up outlasted the wait: nothing was read.
   if (code === READ_MODEL_BUSY_CODE) return 75;
+  // Another process held the database past SQLite's busy wait: this step
+  // changed nothing, though an earlier commit of the command may have.
+  if (databaseBusyOf(error) !== undefined) {
+    return context.commandLanded === true ||
+        context.commandMayHaveLanded === true
+      ? 1
+      : 75;
+  }
   // A commit given up because the storage was unreachable: nothing of it
   // landed, though an earlier commit of the command may have.
   if (code === COMMIT_UNREACHABLE_CODE) {
@@ -353,23 +408,24 @@ export function exitCodeForError(
 }
 
 /**
- * compiled binaries read only static macOS keychain entries, not full trust
- * evaluation, so OTA-distributed roots are invisible; the hint points to the
- * SSL_CERT_FILE workaround.
+ * only an untrusted issuer means a missing root: a private CA needs --ca-cert,
+ * and on macOS compiled binaries read only static keychain entries, so
+ * OTA-distributed roots need the SSL_CERT_FILE workaround
  */
 export function tlsErrorHint(message: string): string | undefined {
-  if (
-    !message.includes("UnknownIssuer") &&
-    !message.includes("invalid peer certificate")
-  ) {
+  if (!message.includes("UnknownIssuer")) {
     return undefined;
   }
   return [
     "The TLS certificate was rejected because its root CA is not in Deno's trust store.",
-    "On macOS, Deno does not use the operating system's full certificate trust",
-    "evaluation, so some certificates trusted by curl and browsers are not recognized.",
     "",
-    "Workaround: set SSL_CERT_FILE to a PEM file containing the missing root CA:",
+    "For a swamp serve signed by a private or self-signed CA, pass that CA:",
+    "  --ca-cert /path/to/ca.pem   (or SWAMP_CA_CERT=/path/to/ca.pem)",
+    "",
+    "For a server with a public CA on macOS: Deno does not use the operating",
+    "system's full certificate trust evaluation, so some certificates trusted by",
+    "curl and browsers are not recognized. Set SSL_CERT_FILE to a PEM file",
+    "containing the missing root CA:",
     "  export SSL_CERT_FILE=/path/to/root-ca.pem",
     "",
     "This is a known Deno limitation — see https://github.com/denoland/deno/issues/36402",
@@ -420,11 +476,12 @@ export function renderError(
   surface: CommandSurface = "behavior",
   context: ErrorPresentationContext = {},
 ): void {
-  const relabelled = mayLandRelabelOf(error, context);
+  const busy = databaseBusyOf(error);
+  const relabelled = mayLandRelabelOf(busy ?? error, context);
   // a refused stale config edit is the user's to resolve, not a crash
   const leaseError = relabelled === undefined ? leaseErrorOf(error) : undefined;
   const err = relabelled ?? configEditConflictOf(error) ?? leaseError ??
-    runInitiatorMismatchOf(error) ??
+    runInitiatorMismatchOf(error) ?? busy ??
     (error instanceof Error ? error : new Error(String(error)));
   const message = messageFor(err, surface);
   // A certificate-store failure is an environment problem the user can fix,
@@ -453,7 +510,10 @@ export function renderError(
   }
 
   if (err instanceof UserError || certStoreHint) {
-    console.error(`\n${red(bold("Error:"))} ${message}`);
+    // a UserError message can carry server, registry or datastore text
+    console.error(
+      `\n${red(bold("Error:"))} ${escapeControlCharactersInText(message)}`,
+    );
   } else if (err instanceof ValidationError) {
     logger.fatal("Error: {message}", { message });
   } else {
@@ -461,6 +521,8 @@ export function renderError(
   }
 
   if (hint) {
-    console.error(`\n${yellow(bold("Hint:"))} ${dim(hint)}`);
+    console.error(
+      `\n${yellow(bold("Hint:"))} ${dim(escapeControlCharactersInText(hint))}`,
+    );
   }
 }

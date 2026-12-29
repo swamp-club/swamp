@@ -24,7 +24,8 @@ import { InstanceNotRegisteredError } from "./oauth_client.ts";
 
 const logger = getSwampLogger(["serve", "club-heartbeat"]);
 
-export const DEFAULT_CLUB_HEARTBEAT_INTERVAL_MS = 60 * 60 * 1000;
+// swamp-club shows an instance as active for an hour after a beat, so three fit
+export const DEFAULT_CLUB_HEARTBEAT_INTERVAL_MS = 20 * 60 * 1000;
 const CLUB_CALL_TIMEOUT_MS = 30_000;
 
 export interface ClubHeartbeatDeps {
@@ -47,7 +48,6 @@ export interface ClubHeartbeatDeps {
   /** undefined leaves the field out, so swamp-club keeps what it stored */
   reportedIntegrations?(): readonly ReportedIntegration[] | undefined;
 
-  /** registers this process again, with the request it registered at boot */
   reregister(accessToken: string, signal: AbortSignal): Promise<unknown>;
 }
 
@@ -73,7 +73,7 @@ export class ClubHeartbeatService {
       },
     );
     this.#timer = runDetached(() =>
-      // through beatNow's queue, so an hourly beat never lands after a newer list
+      // through beatNow's queue, so a timed beat never lands after a newer list
       setInterval(() => this.beatNow(), this.#deps.intervalMs)
     );
     Deno.unrefTimer(this.#timer);

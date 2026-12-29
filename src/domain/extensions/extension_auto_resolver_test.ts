@@ -17,14 +17,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import {
   type AutoResolveOutputPort,
   ExtensionAutoResolver,
   type ExtensionInstallerPort,
   type ExtensionLookupInfo,
   type ExtensionLookupPort,
+  type FailedLocalSource,
   type InstallationInspection,
+  type LocalRecordInfo,
   resolveDatastoreType,
   resolveModelType,
   resolveVaultType,
@@ -85,11 +87,19 @@ function createMockOutput(): AutoResolveOutputPort & { calls: string[] } {
     legacyInstallation(ext: string, paths: string[]) {
       calls.push(`legacyInstallation:${ext}:${paths.join(",")}`);
     },
+    recordedLocally(record: LocalRecordInfo) {
+      calls.push(
+        `recordedLocally:${record.name}@${record.version}:${record.reason}:${record.shareable}`,
+      );
+    },
+    unrecorded(ext: string, ver: string, paths: string[], shares: boolean) {
+      calls.push(`unrecorded:${ext}@${ver}:${paths.join(",")}:${shares}`);
+    },
     collectiveNotTrusted(collective: string, type: string) {
       calls.push(`collectiveNotTrusted:${collective}:${type}`);
     },
-    localSourceFailed(type: string) {
-      calls.push(`localSourceFailed:${type}`);
+    localSourceFailed(type: string, failure: FailedLocalSource) {
+      calls.push(`localSourceFailed:${type}:${failure.file}:${failure.error}`);
     },
     noStableVersion(extension: string) {
       calls.push(`noStableVersion:${extension}`);
@@ -137,6 +147,8 @@ function createMockInstaller(
   options: {
     providesType?: boolean;
     lockError?: Error;
+    localRecords?: LocalRecordInfo[];
+    conflict?: { version: string; paths: string[]; shares: boolean };
   } = {},
 ): ExtensionInstallerPort & {
   installCalls: string[];
@@ -171,8 +183,18 @@ function createMockInstaller(
     install(extensionName: string) {
       installCalls.push(extensionName);
       events.push("install");
-      if (!shouldSucceed) return Promise.resolve(null);
-      return Promise.resolve({ version });
+      if (options.conflict) {
+        return Promise.resolve({
+          kind: "conflict" as const,
+          ...options.conflict,
+        });
+      }
+      if (!shouldSucceed) return Promise.resolve({ kind: "none" as const });
+      return Promise.resolve({
+        kind: "installed" as const,
+        version,
+        localRecords: options.localRecords ?? [],
+      });
     },
     hotLoadModels() {
       events.push("hotLoadModels");
@@ -187,10 +209,19 @@ function createMockInstaller(
     hotLoadWebhooks() {
       return Promise.resolve();
     },
-    failedLocalSourceMatchesType(typeNormalized: string) {
-      return failedLocalSourceTypes.some((t) =>
+    hotLoadAuditSinks() {
+      return Promise.resolve();
+    },
+    hotLoadEventSources() {
+      return Promise.resolve();
+    },
+    findFailedLocalSource(typeNormalized: string) {
+      const match = failedLocalSourceTypes.find((t) =>
         typeNormalized.includes(t) || t.includes(typeNormalized)
       );
+      return match === undefined
+        ? null
+        : { file: `extensions/models/${match}.ts`, error: `broken ${match}` };
     },
   };
 }
@@ -993,7 +1024,9 @@ Deno.test("ExtensionAutoResolver - untrusted collective with matching failed loc
 
   const result = await resolver.resolve("@myorg/tools/widget");
   assertEquals(result, false);
-  assertEquals(output.calls, ["localSourceFailed:@myorg/tools/widget"]);
+  assertEquals(output.calls, [
+    "localSourceFailed:@myorg/tools/widget:extensions/models/myorg/tools.ts:broken myorg/tools",
+  ]);
 });
 
 Deno.test("ExtensionAutoResolver - untrusted collective with non-matching failed local source emits collectiveNotTrusted", async () => {
@@ -1322,13 +1355,19 @@ Deno.test("ExtensionAutoResolver - installs once when two types from one extensi
       installCalls.push(name);
       await Promise.resolve();
       installed = true;
-      return { version: "2026.03.16.1" };
+      return {
+        kind: "installed" as const,
+        version: "2026.03.16.1",
+        localRecords: [],
+      };
     },
     hotLoadModels: () => Promise.resolve(installed ? 1 : 0),
     hotLoadVaults: () => Promise.resolve(),
     hotLoadDatastores: () => Promise.resolve(),
     hotLoadWebhooks: () => Promise.resolve(),
-    failedLocalSourceMatchesType: () => false,
+    hotLoadAuditSinks: () => Promise.resolve(),
+    hotLoadEventSources: () => Promise.resolve(),
+    findFailedLocalSource: () => null,
   };
   const output = createMockOutput();
   const resolver = new ExtensionAutoResolver({
@@ -1374,6 +1413,8 @@ const ONE_PASSWORD_METADATA = {
   datastores: [],
   reports: [],
   webhooks: [],
+  auditSinks: [],
+  eventSources: [],
   skills: [],
 };
 
@@ -1486,6 +1527,8 @@ function metadataProviding(
     datastores: [],
     reports: [],
     webhooks: [],
+    auditSinks: [],
+    eventSources: [],
     skills: [],
   };
   for (const type of types) {
@@ -1786,7 +1829,7 @@ Deno.test("ExtensionAutoResolver - a failed resolution fails its waiting callers
   const install = installer.install;
   installer.install = async (name: string, info: ExtensionLookupInfo) => {
     const result = await install(name, info);
-    return installSucceeds ? result : null;
+    return installSucceeds ? result : { kind: "none" as const };
   };
   const resolver = new ExtensionAutoResolver({
     allowedCollectives: ["swamp"],
@@ -2069,3 +2112,217 @@ Deno.test("ExtensionAutoResolver - registry lookup and hot-load run in their own
     findSpan(spans, "swamp.extension.hot_load");
   });
 });
+
+Deno.test("ExtensionAutoResolver.resolve: reports each entry an install recorded only in this checkout", async () => {
+  const output = createMockOutput();
+  const resolver = new ExtensionAutoResolver({
+    allowedCollectives: ["swamp"],
+    extensionLookup: createMockLookup(AWS_LOOKUP),
+    extensionInstaller: createMockInstaller(
+      true,
+      "2026.03.16.1",
+      {
+        state: "missing",
+      },
+      [],
+      {
+        localRecords: [
+          {
+            name: "@swamp/aws",
+            version: "2026.03.16.1",
+            reason: "repo_trusted",
+            shareable: true,
+          },
+          {
+            name: "@swamp/aws-lib",
+            version: "2026.03.01.1",
+            reason: "dependency",
+            shareable: true,
+          },
+        ],
+      },
+    ),
+    output,
+  });
+
+  assertEquals(await resolver.resolve("@swamp/aws/ec2/instance"), true);
+  assertEquals(
+    output.calls.filter((c) => c.startsWith("recordedLocally:")),
+    [
+      "recordedLocally:@swamp/aws@2026.03.16.1:repo_trusted:true",
+      "recordedLocally:@swamp/aws-lib@2026.03.01.1:dependency:true",
+    ],
+  );
+});
+
+Deno.test("ExtensionAutoResolver.resolve: files already on disk report unrecorded and do not resolve", async () => {
+  const output = createMockOutput();
+  const resolver = new ExtensionAutoResolver({
+    allowedCollectives: ["swamp"],
+    extensionLookup: createMockLookup(AWS_LOOKUP),
+    extensionInstaller: createMockInstaller(
+      true,
+      "2026.03.16.1",
+      {
+        state: "missing",
+      },
+      [],
+      {
+        conflict: {
+          version: "2026.03.16.1",
+          paths: [".swamp/pulled-extensions/@swamp/aws/models/ec2.ts"],
+          shares: false,
+        },
+      },
+    ),
+    output,
+  });
+
+  assertEquals(await resolver.resolve("@swamp/aws/ec2/instance"), false);
+  assertEquals(
+    output.calls.filter((c) => c.startsWith("unrecorded:")),
+    [
+      "unrecorded:@swamp/aws@2026.03.16.1:.swamp/pulled-extensions/@swamp/aws/models/ec2.ts:false",
+    ],
+  );
+  assertEquals(
+    output.calls.some((c) => c.startsWith("installed:")),
+    false,
+  );
+});
+
+Deno.test("ExtensionAutoResolver.resolve: an install that records nothing locally reports no local record", async () => {
+  const output = createMockOutput();
+  const resolver = new ExtensionAutoResolver({
+    allowedCollectives: ["swamp"],
+    extensionLookup: createMockLookup(AWS_LOOKUP),
+    extensionInstaller: createMockInstaller(),
+    output,
+  });
+
+  assertEquals(await resolver.resolve("@swamp/aws/ec2/instance"), true);
+  assertEquals(
+    output.calls.some((c) => c.startsWith("recordedLocally:")),
+    false,
+  );
+});
+
+Deno.test("ExtensionAutoResolver.setAfterInstall: runs the hook after a successful install, outside the lock and the scheduler", async () => {
+  const installer = createMockInstaller();
+  const resolver = new ExtensionAutoResolver({
+    allowedCollectives: ["swamp"],
+    extensionLookup: createMockLookup(AWS_LOOKUP),
+    extensionInstaller: installer,
+    output: createMockOutput(),
+  });
+  resolver.setInstallScheduler(async <T>(fn: () => Promise<T>) => {
+    installer.events.push("turn");
+    try {
+      return await fn();
+    } finally {
+      installer.events.push("end turn");
+    }
+  });
+  resolver.setAfterInstall(() => {
+    installer.events.push("after install");
+    return Promise.resolve();
+  });
+
+  assertEquals(await resolver.resolve("@swamp/aws/ec2/instance"), true);
+  assertEquals(installer.events.slice(-3), [
+    "end turn",
+    "unlock",
+    "after install",
+  ]);
+});
+
+Deno.test("ExtensionAutoResolver.setAfterInstall: a failed install never runs the hook", async () => {
+  const installer = createMockInstaller(false);
+  const resolver = new ExtensionAutoResolver({
+    allowedCollectives: ["swamp"],
+    extensionLookup: createMockLookup(AWS_LOOKUP),
+    extensionInstaller: installer,
+    output: createMockOutput(),
+  });
+  let hookRuns = 0;
+  resolver.setAfterInstall(() => {
+    hookRuns++;
+    return Promise.resolve();
+  });
+
+  assertEquals(await resolver.resolve("@swamp/aws/ec2/instance"), false);
+  assertEquals(hookRuns, 0);
+});
+
+Deno.test("ExtensionAutoResolver.setAfterInstall: a hook that throws leaves the type resolved", async () => {
+  const resolver = new ExtensionAutoResolver({
+    allowedCollectives: ["swamp"],
+    extensionLookup: createMockLookup(AWS_LOOKUP),
+    extensionInstaller: createMockInstaller(),
+    output: createMockOutput(),
+  });
+  resolver.setAfterInstall(() => Promise.reject(new Error("rescan failed")));
+
+  assertEquals(await resolver.resolve("@swamp/aws/ec2/instance"), true);
+});
+
+Deno.test("ExtensionAutoResolver - a failed local source of a trusted collective is reported and nothing is looked up or installed (swamp-club#6316)", async () => {
+  const output = createMockOutput();
+  const installer = createMockInstaller(true, "2026.03.16.1", undefined, [
+    "@swamp/aws/ec2",
+  ]);
+  const asked: unknown[] = [];
+  const find = installer.findFailedLocalSource;
+  installer.findFailedLocalSource = (type, options) => {
+    asked.push(options);
+    return find(type, options);
+  };
+  const resolver = new ExtensionAutoResolver({
+    allowedCollectives: ["swamp"],
+    extensionLookup: {
+      getExtension: () => Promise.reject(new Error("must not be asked")),
+      searchExtensions: () => Promise.reject(new Error("must not be asked")),
+    },
+    extensionInstaller: installer,
+    output,
+  });
+
+  assertEquals(await resolver.resolve("@swamp/aws/ec2"), false);
+  assertEquals(output.calls, [
+    "localSourceFailed:@swamp/aws/ec2:extensions/models/@swamp/aws/ec2.ts:broken @swamp/aws/ec2",
+  ]);
+  assertEquals(installer.installCalls, []);
+  assertEquals(asked, [{ definesType: true }]);
+});
+
+for (const state of ["missing", "intact"] as const) {
+  Deno.test(`resolveModelType: a type that fails to load after the hot load rejects with that error (${state}, swamp-club#6316)`, async () => {
+    const type = `@swamp/load-error-${crypto.randomUUID()}`;
+    const output = createMockOutput();
+    const installer = createMockInstaller(
+      true,
+      "2026.03.16.1",
+      state === "missing" ? { state } : { state, path: "/ext" },
+    );
+    installer.providesType = () =>
+      Promise.reject(new TypeError("broken bundle"));
+    const resolver = new ExtensionAutoResolver({
+      allowedCollectives: ["swamp"],
+      extensionLookup: createMockLookup({
+        [type]: { description: "", latestVersion: "2026.03.16.1" },
+      }),
+      extensionInstaller: installer,
+      output,
+    });
+
+    await assertRejects(
+      () => resolveModelType(type, resolver),
+      TypeError,
+      "broken bundle",
+    );
+    assertEquals(
+      output.calls.filter((c) => /^(notFound|networkError|installed:)/.test(c)),
+      [],
+    );
+  });
+}

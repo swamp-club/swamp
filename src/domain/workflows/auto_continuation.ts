@@ -91,7 +91,7 @@ export async function decideAutoContinuation(
     return { kind: "ineligible" };
   }
   const recover =
-    `Decide with 'swamp workflow recover ${run.workflowName} --run ${run.id}'.`;
+    `Decide with 'swamp workflow recover ${run.workflowName} --run ${run.id} --server <url>'.`;
   const refuse = (
     reason: AutoContinuationRefusalReason,
     problem: string,

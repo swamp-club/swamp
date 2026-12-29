@@ -32,6 +32,8 @@ import { SWAMP_MARKER_FILE } from "../infrastructure/persistence/paths.ts";
 import { CLUB_API_KEY_FILE_FLAG } from "../infrastructure/persistence/api_key_source.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import type { OutputMode } from "../presentation/output/output.ts";
+import { consumesNextArg } from "./boolean_flags.ts";
+import type { AnyCommand } from "./cli_schema.ts";
 
 export type Verbosity = "quiet" | "normal" | "verbose";
 
@@ -102,17 +104,80 @@ export function createContext(
   };
 }
 
+export interface SearchOutputMode {
+  mode: OutputMode;
+  /** in log mode, false prints a plain list */
+  picker: boolean;
+}
+
 /**
- * Returns the effective output mode for commands that use interactive Ink UIs.
- * Falls back to "json" when stdin is not a TTY, since Ink requires raw mode
- * on stdin and will crash with "Raw mode is not supported" in non-TTY contexts
- * (piped input, CI, AI agents).
+ * Ink needs a TTY on stdin; the picker also needs one on stdout, or it waits
+ * unseen
  */
-export function interactiveOutputMode(ctx: CommandContext): OutputMode {
-  if (ctx.outputMode === "json" || !isStdinTty()) {
-    return "json";
+export function resolveSearchOutputMode(
+  outputMode: OutputMode,
+  stdinIsTty: boolean,
+  stdoutIsTty: boolean,
+): SearchOutputMode {
+  if (outputMode === "json" || !stdinIsTty) {
+    return { mode: "json", picker: false };
+  }
+  return { mode: "log", picker: stdoutIsTty };
+}
+
+export function searchOutputMode(ctx: CommandContext): SearchOutputMode {
+  return resolveSearchOutputMode(ctx.outputMode, isStdinTty(), isStdoutTty());
+}
+
+// marked at definition time and keyed by command identity, so it counts as a
+// constant, not per-process state
+const stdinJsonFallbackCommands = new WeakSet<AnyCommand>();
+
+/** a command that calls searchOutputMode declares it here, so startup can hide notices before it runs */
+export function withStdinJsonFallback<T extends AnyCommand>(command: T): T {
+  stdinJsonFallbackCommands.add(command);
+  return command;
+}
+
+export function invokedCommandOf(
+  root: AnyCommand,
+  commandPath: readonly string[] | undefined,
+): AnyCommand | undefined {
+  if (commandPath === undefined || commandPath.length === 0) return undefined;
+  let current: AnyCommand = root;
+  for (const name of commandPath) {
+    const child = current.getCommand(name, true);
+    if (child === undefined) return undefined;
+    current = child;
+  }
+  return current;
+}
+
+/**
+ * the output mode for the notices startup and teardown print on stderr: a
+ * command that falls back to JSON off a terminal hides them as --json does
+ */
+export function noticeOutputMode(
+  explicitMode: OutputMode,
+  invoked: AnyCommand | undefined,
+  stdinIsTty: () => boolean = isStdinTty,
+): OutputMode {
+  if (explicitMode === "json") return "json";
+  if (invoked !== undefined && stdinJsonFallbackCommands.has(invoked)) {
+    return stdinIsTty() ? "log" : "json";
   }
   return "log";
+}
+
+/**
+ * explicit JSON leaves startup warnings to the logger, whose JSON-mode sinks
+ * (log lines, OTel) still take them; only a fallback drops them outright
+ */
+export function fallbackHidesStartupWarnings(
+  explicitMode: OutputMode,
+  noticeMode: OutputMode,
+): boolean {
+  return explicitMode === "log" && noticeMode === "json";
 }
 
 export function getOutputModeFromArgs(
@@ -314,7 +379,7 @@ export function findAncestorRepoDir(startDir: string): string | null {
  * symlinks are resolved because node:sqlite refuses a database path through a
  * symlink; Windows keeps the path as given
  */
-function explicitRepoDir(path: string): string {
+export function explicitRepoDir(path: string): string {
   return Deno.build.os === "windows" ? resolve(path) : canonicalize(path);
 }
 
@@ -551,13 +616,23 @@ function declaresClubApiKeyFile(
 ): boolean {
   if (commandInfo.command === "auth") {
     return commandInfo.subcommand === "oauth-client" &&
-      args[args.indexOf("oauth-client") + 1] === "register";
+      positionalWords(args)[2] === "register";
   }
   if (commandInfo.command !== "serve") return false;
   const sub = commandInfo.subcommand;
   if (sub === undefined || sub === "check-config") return true;
-  if (sub !== "daemon") return false;
-  return args[args.indexOf("daemon") + 1] === "enable";
+  const after = positionalWords(args).slice(2);
+  if (sub === "daemon") return after[0] === "enable";
+  return sub === "host" && after[0] === "daemon" && after[1] === "enable";
+}
+
+function positionalWords(args: string[]): string[] {
+  const words: string[] = [];
+  for (let i = 0; i < args.length && args[i] !== "--"; i++) {
+    if (!args[i].startsWith("-")) words.push(args[i]);
+    else if (consumesNextArg(args[i], args[i + 1])) i++;
+  }
+  return words;
 }
 
 export function resolveExtensionsDir(

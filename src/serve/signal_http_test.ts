@@ -625,6 +625,7 @@ function delegatedDeps(): SignalHttpDeps {
         tokenCreatedAt: "2026-01-01T00:00:00.000Z",
         client: "integration:acme-slack",
         delegation: "d-7c1e",
+        agent: undefined,
       }),
   };
 }

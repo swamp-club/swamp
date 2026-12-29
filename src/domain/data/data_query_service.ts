@@ -18,12 +18,17 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { getLogger } from "@logtape/logtape";
+import { join } from "@std/path";
 import { Environment } from "cel-js";
-import { coerceBigInts } from "../../infrastructure/cel/cel_evaluator.ts";
-import type {
-  CatalogRow,
-  CatalogSortOrder,
-  CatalogStore,
+import { coerceBigIntsShared } from "../../infrastructure/cel/cel_evaluator.ts";
+import {
+  type CatalogRow,
+  type CatalogRowSource,
+  type CatalogSortOrder,
+  type CatalogStore,
+  type PublishedRowRef,
+  SPEC_LATEST_ROWS,
+  SPEC_STEP_LATEST_ROWS,
 } from "../../infrastructure/persistence/catalog_store.ts";
 import { UserError } from "../errors.ts";
 import {
@@ -32,6 +37,12 @@ import {
   querySortTagKey,
 } from "./query_sort.ts";
 import { isUnreadableContentError } from "../datastore/unreadable_content.ts";
+import {
+  runDetached,
+  setActiveSpanAttributes,
+  withSpan,
+} from "../../infrastructure/tracing/mod.ts";
+import { isSafePathSegment } from "./foreign_catalog_export.ts";
 import {
   type ContentAvailability,
   type ForeignContentFetcher,
@@ -43,12 +54,14 @@ import {
 export type { ForeignContentFetcher };
 import type { DataRecord } from "./data_record.ts";
 import {
+  assertTypeChecks,
   type ASTNode,
   buildSpecNameFallback,
   calledModelFunctions,
   collectLatestRunWorkflows,
   collectModelReferences,
   collectRootIdentifiers,
+  extractIntegerEquality,
   extractModelCall,
   extractModelNameEquality,
   extractStringEquality,
@@ -58,6 +71,7 @@ import {
   LATEST_RUN_FUNCTION,
   MODEL_FUNCTION,
   MODEL_FUNCTIONS,
+  predicateConstrainsName,
   referencesAttributes,
   referencesContent,
   selectReadsContent,
@@ -65,16 +79,26 @@ import {
   validateFieldReferences,
 } from "./query_predicate.ts";
 import { isJsonMediaType, isTextContentType } from "./content_type.ts";
+import { findSpecCollisions, type SpecCollision } from "./spec_collision.ts";
 import {
   type QueryProgram,
   type QueryView,
   QueryViewRefusal,
 } from "./query_view.ts";
-import { type ContentEncoding, encodeContent } from "./content_encoding.ts";
+import {
+  type ContentEncoding,
+  encodeLoadableContent,
+} from "./content_encoding.ts";
 import { BinaryContentPredicateError } from "./binary_content_predicate_error.ts";
-import { ResourceTooLargeToLoadError } from "./resource_load_guard.ts";
+import {
+  type LoadedItemRef,
+  resourceLoadGuardOf,
+  ResourceTooLargeToLoadError,
+} from "./resource_load_guard.ts";
 import { ModelType } from "../models/model_type.ts";
 import type { Data } from "./data.ts";
+import { isContentRef } from "./log_content_ref.ts";
+import { ensureReferencedResultLocal } from "./readable_path.ts";
 import {
   decodeRecordContent,
   fromRow,
@@ -82,6 +106,12 @@ import {
 } from "./data_record_mapper.ts";
 import { specNameClashRemedy } from "./spec_name_clash.ts";
 import { garbageCollectionToColumn } from "./data_metadata.ts";
+import { logicalSizeOf } from "./log_content_ref.ts";
+import {
+  readableOrStored,
+  readableOrStoredSync,
+  type StoredVersion,
+} from "./resolved_content.ts";
 
 export { type QueryProgram, type QueryView, QueryViewRefusal };
 
@@ -122,6 +152,42 @@ function latestRunUnavailable(): UserError {
     `${LATEST_RUN_FUNCTION}() is only available in swamp data query; ` +
       `here, compare workflowRunId with the run id as a string, e.g. ` +
       `workflowRunId == "<run-id>"`,
+  );
+}
+
+/**
+ * throws what a data.query() call with these arguments throws before it reads a
+ * record; an argument left out is not known yet
+ */
+export function assertDataQueryArguments(
+  env: Environment,
+  { predicate, select }: { predicate?: string; select?: string },
+): void {
+  const ast = predicate === undefined
+    ? undefined
+    : env.parse(predicate).ast as ASTNode;
+  const selectAst = select ? env.parse(select).ast as ASTNode : undefined;
+  for (const part of [ast, selectAst]) {
+    if (part && collectLatestRunWorkflows(part).length > 0) {
+      throw latestRunUnavailable();
+    }
+  }
+  if (ast) {
+    validateFieldReferences(collectRootIdentifiers(ast));
+    if (collectModelReferences(ast).length > 0) throw modelUnavailable(ast);
+  }
+  if (selectAst) assertSelectNamesNoModel(selectAst);
+  if (predicate !== undefined) {
+    assertTypeChecks(env, predicate, "query predicate");
+  }
+  if (select) assertTypeChecks(env, select, "--select");
+}
+
+function assertSelectNamesNoModel(selectAst: ASTNode): void {
+  if (!collectModelReferencesLenient(selectAst)) return;
+  throw new UserError(
+    `${modelFunctionAsTyped(selectAst)}() can only be used in the ` +
+      `query predicate, not in --select`,
   );
 }
 
@@ -189,18 +255,91 @@ const backfillsByCatalog = new WeakMap<
 
 const BACKFILL_CHUNK_ROWS = 1000;
 
+const POPULATE_ROLE = "swamp.data.catalog.populate.role";
+
+interface BackfillWalk {
+  controller: AbortController;
+  /** never rejects */
+  settled: Promise<void>;
+}
+
+// per catalog, not per service: a stop or a failed stale walk must reach every
+// service on it, and after a failed one the next read waits, so a failure that
+// persists reaches a caller
+const walksByCatalog = new WeakMap<
+  CatalogStore,
+  { stopped: boolean; staleWalkFailed: boolean; walks: Set<BackfillWalk> }
+>();
+
+function walksOf(catalog: CatalogStore) {
+  let state = walksByCatalog.get(catalog);
+  if (!state) {
+    state = { stopped: false, staleWalkFailed: false, walks: new Set() };
+    walksByCatalog.set(catalog, state);
+  }
+  return state;
+}
+
+const STALE_READ_IDLE_CAP_MS = 50;
+
+export interface EnsurePopulatedOptions {
+  /**
+   * a catalog that was complete before is read as it stands while a walk
+   * rebuilds it; only reads that back no authorization, deletion or
+   * completeness decision may pass it
+   */
+  allowStale?: boolean;
+}
+
+function storedVersionOf(record: DataRecord): StoredVersion {
+  return {
+    type: ModelType.create(record.modelType),
+    modelId: record.modelId,
+    dataName: record.name,
+    version: record.version,
+  };
+}
+
 function yieldToEventLoop(): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, 0));
 }
 
+// a turn back within the larger of this and twice the timer's floor found
+// nothing else queued; a coarse platform timer must not read as load
+const RESUME_IDLE_FLOOR_MS = 6;
+// a walk yields at most this long in a row, so it finishes on a busy server
+const DEFAULT_MATCH_YIELD_CAP_MS = 100;
+// the shortest turn measured in this process: the platform timer's floor,
+// which it only approaches from above, so a walk starting under load knows idle
+let timerFloorMs = Infinity;
+
+// yields until a turn comes back fast, so queued requests run before the next
+// slice
+async function yieldUntilDrained(capMs: number): Promise<void> {
+  const started = performance.now();
+  while (true) {
+    const before = performance.now();
+    await yieldToEventLoop();
+    const back = performance.now() - before;
+    timerFloorMs = Math.min(timerFloorMs, back);
+    if (back <= Math.max(RESUME_IDLE_FLOOR_MS, 2 * timerFloorMs)) return;
+    if (performance.now() - started >= capMs) return;
+  }
+}
+
+type NamedRow = Pick<
+  CatalogRow,
+  "namespace" | "type_normalized" | "model_id" | "data_name"
+>;
+
 /** rows of one data name are contiguous, as collectRows produces them */
-export function nameAlignedChunks(
-  rows: readonly CatalogRow[],
+export function nameAlignedChunks<T extends NamedRow>(
+  rows: readonly T[],
   size: number,
-): CatalogRow[][] {
-  const chunks: CatalogRow[][] = [];
-  let chunk: CatalogRow[] = [];
-  let previous: CatalogRow | undefined;
+): T[][] {
+  const chunks: T[][] = [];
+  let chunk: T[] = [];
+  let previous: T | undefined;
   for (const row of rows) {
     const sameName = previous !== undefined &&
       previous.namespace === row.namespace &&
@@ -239,8 +378,13 @@ type ResolvedModels = ReadonlyMap<string, ResolvedModelReference>;
 
 const NO_MODELS: ResolvedModels = new Map();
 
+/** serve refuses a longer query predicate from a worker */
+export const MAX_CAPABILITY_PREDICATE_LENGTH = 4096;
+
 export interface DataQueryOptions {
   limit?: number;
+  /** advice for a page refused on what it already holds, from a caller with a limit */
+  pageRemedy?: string;
   select?: string;
   loadAttributes?: boolean;
   /**
@@ -283,11 +427,15 @@ export interface DataQueryOptions {
   view?: QueryView;
   sort?: QuerySort;
   after?: QueryCursorPosition;
+  /** see EnsurePopulatedOptions.allowStale */
+  allowStaleCatalog?: boolean;
 }
 
 export interface DataQueryPage {
   results: DataRecord[] | unknown[];
   last?: QueryCursorPosition;
+  /** found before projection, among records include accepted; absent when none */
+  specCollisions?: SpecCollision[];
 }
 
 export interface LatestRecordOptions {
@@ -307,6 +455,22 @@ interface QueryViolation {
   error?: ResourceTooLargeToLoadError;
 }
 
+const ROW_MATCHED = "row";
+/** the catalog is no longer read: hydration reads files only */
+const ROWS_READ = "rows-read";
+type MatchStep = typeof ROW_MATCHED | typeof ROWS_READ;
+
+const QUERY_CATALOG_READ = "swamp.data.query.catalog_read";
+const QUERY_SNAPSHOT_WAIT_MS = "swamp.data.query.snapshot_wait_ms";
+
+/** one query's time spent waiting for a snapshot, across all its passes */
+interface SnapshotWait {
+  ms: number;
+}
+// slices of the event loop a match holds before it yields; each yield costs
+// a clamped timer turn, so shorter slices slow a broad query
+const DEFAULT_MATCH_SLICE_MS = 20;
+
 interface MatchResult {
   records: DataRecord[];
   selectParsed?: (ctx: Record<string, unknown>) => unknown;
@@ -320,6 +484,7 @@ interface MatchResult {
   violations: QueryViolation[];
   hitLimit: boolean;
   positions: QueryCursorPosition[];
+  constrainsName: boolean;
 }
 
 interface ProjectedContent {
@@ -327,12 +492,7 @@ interface ProjectedContent {
   contentEncoding: ContentEncoding | null;
 }
 
-function isSafePathSegment(segment: string): boolean {
-  return segment !== "" && segment !== "." && segment !== ".." &&
-    !/[/\\\0]/.test(segment);
-}
-
-function catalogRowKey(row: CatalogRow): string {
+function catalogRowKey(row: NamedRow & { version: number }): string {
   return [
     row.namespace,
     row.type_normalized,
@@ -349,6 +509,21 @@ export interface DataQueryServiceOptions {
    * the context catches up and marks populated before any query
    */
   backfill?: boolean;
+  /**
+   * the local cache holds every file the datastore does (no lazy hydration),
+   * so a rebuild may drop a row whose metadata is gone; without it only rows
+   * above a walked name's latest marker are dropped
+   */
+  localCacheComplete?: boolean;
+  /** tests pass 0 to yield after every row */
+  matchSliceMs?: number;
+  /** tests raise it so coarse timers cannot cut a drain short */
+  matchYieldCapMs?: number;
+}
+
+function nameKeyOf(row: NamedRow): string {
+  return [row.namespace, row.type_normalized, row.model_id, row.data_name]
+    .join("\0");
 }
 
 export function createQueryEnvironment(): Environment {
@@ -372,11 +547,24 @@ function recordIdentity(record: DataRecord): RecordContentIdentity {
   };
 }
 
+function loadedItemOf(record: DataRecord): LoadedItemRef {
+  return {
+    modelType: record.modelType,
+    modelName: record.modelName,
+    dataName: record.name,
+    version: record.version,
+  };
+}
+
 export class DataQueryService {
   private readonly queryEnv: Environment;
   private readonly foreignContentCache = new Map<string, Uint8Array>();
   private readonly filterStaleRows: boolean;
   private readonly backfill: boolean;
+  private readonly localCacheComplete: boolean;
+  private staleIdleUntil = 0;
+  private readonly matchSliceMs: number;
+  private readonly matchYieldCapMs: number;
 
   constructor(
     private readonly catalogStore: CatalogStore,
@@ -385,6 +573,10 @@ export class DataQueryService {
   ) {
     this.filterStaleRows = options?.filterStaleRows ?? false;
     this.backfill = options?.backfill ?? true;
+    this.localCacheComplete = options?.localCacheComplete ?? false;
+    this.matchSliceMs = options?.matchSliceMs ?? DEFAULT_MATCH_SLICE_MS;
+    this.matchYieldCapMs = options?.matchYieldCapMs ??
+      DEFAULT_MATCH_YIELD_CAP_MS;
     this.queryEnv = createQueryEnvironment();
   }
 
@@ -406,6 +598,55 @@ export class DataQueryService {
       modelId: row.model_id,
       modelName: row.model_name,
     }));
+  }
+
+  /** backfills an unpopulated catalog first; reads only this repository's namespace */
+  async findRunArtifactOwners(
+    modelName: string,
+    dataName: string,
+  ): Promise<Array<{ modelType: string; modelId: string }>> {
+    await this.ensurePopulated();
+    return this.catalogStore.ownersByModelName(
+      modelName,
+      dataName,
+      this.dataRepo.namespace,
+    ).map((row) => ({ modelType: row.type_normalized, modelId: row.model_id }));
+  }
+
+  /**
+   * recorded owners a query would still return data for: where stale rows are
+   * filtered, an owner whose files a clone sharing the datastore deleted is
+   * no owner; content the datastore may still owe keeps its owner
+   */
+  async findRecordedOwnersWithData(
+    idOrName: string,
+  ): Promise<RecordedDataOwner[]> {
+    const owners = await this.findRecordedOwners(idOrName);
+    if (!this.filterStaleRows || this.dataRepo.contentMayBeOwed?.() === true) {
+      return owners;
+    }
+    return owners.filter((owner) => {
+      const type = ModelType.create(owner.modelType);
+      return this.catalogStore.latestOwnerVersions(
+        owner.modelType,
+        owner.modelId,
+        this.dataRepo.namespace,
+      ).some((row) => {
+        try {
+          Deno.statSync(
+            this.dataRepo.getContentPath(
+              type,
+              owner.modelId,
+              row.data_name,
+              row.version,
+            ),
+          );
+          return true;
+        } catch {
+          return false;
+        }
+      });
+    });
   }
 
   async findRecordedNames(
@@ -438,7 +679,7 @@ export class DataQueryService {
         options?.excludeModelTypes,
       );
 
-    const inFlight = populated ? undefined : this.backfillInFlight();
+    const inFlight = populated ? undefined : this.backfillInFlight(false);
     if (inFlight) {
       await inFlight;
       return await this.buildRecordFromRow(latestRow(), includePath);
@@ -500,8 +741,6 @@ export class DataQueryService {
     // rows above the marker gone from disk would outrank its version in
     // upsertNewVersion; a higher promoted version still on disk means the
     // marker lags, so the row stands. Unpromoted deferred writes do not count
-    const higherWhere =
-      "namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ? AND version > ?";
     const higherParams = [
       row.namespace,
       row.type_normalized,
@@ -509,6 +748,9 @@ export class DataQueryService {
       row.data_name,
       latest,
     ];
+    // +namespace keeps SQLite off idx_namespace, which walks the whole namespace
+    const higherWhere =
+      "+namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ? AND version > ?";
     // A pending row (an in-flight deferred write) may have no metadata on
     // disk yet; it is not stale.
     const gone = [
@@ -553,7 +795,7 @@ export class DataQueryService {
    * only, fetches the raw file instead of the row being mistaken for stale
    */
   private async rowHasContent(row: CatalogRow): Promise<boolean> {
-    const content = await this.dataRepo.getContent(
+    const content = await this.dataRepo.getStoredContent(
       ModelType.create(row.type_normalized),
       row.model_id,
       row.data_name,
@@ -711,7 +953,7 @@ export class DataQueryService {
       record.contentType !== "application/json" ||
       Object.keys(record.attributes).length > 0
     ) return;
-    const bytes = await this.foreignContent(record);
+    const bytes = await this.guardedForeignContent(record, 0, undefined);
     if (!bytes) return;
     const text = decodeRecordContent(bytes, recordIdentity(record));
     try {
@@ -719,6 +961,46 @@ export class DataQueryService {
     } catch {
       // Invalid JSON — leave attributes empty
     }
+  }
+
+  /**
+   * refused on its recorded size before the fetch, so an oversized body is
+   * never downloaded; a JSON body is then priced on its parsed structure
+   */
+  private async guardedForeignContent(
+    record: DataRecord,
+    heldBytes: number,
+    remedy: string | undefined,
+  ): Promise<Uint8Array | null> {
+    if (
+      !this.dataRepo.fetchForeignContent ||
+      !isForeignNamespace(record.namespace, this.dataRepo)
+    ) return null;
+    const guard = resourceLoadGuardOf(this.dataRepo);
+    const item = loadedItemOf(record);
+    const isJson = record.contentType === "application/json";
+    // JSON past the text-length limit keeps the decode's own error code, as
+    // fromRow's does, so it is fetched and refused there
+    const sizeRefusal = guard.refusalFor(
+      item,
+      logicalSizeOf(record) ?? 0,
+      heldBytes,
+      remedy,
+    );
+    if (sizeRefusal && (sizeRefusal.reason === "memory" || !isJson)) {
+      throw sizeRefusal;
+    }
+    const bytes = await this.foreignContent(record);
+    if (bytes && isJson) {
+      const refusal = guard.parseRefusalFor(
+        item,
+        bytes,
+        heldBytes,
+        remedy,
+      );
+      if (refusal?.reason === "memory") throw refusal;
+    }
+    return bytes;
   }
 
   /**
@@ -786,9 +1068,14 @@ export class DataQueryService {
       name: row.data_name,
       version: row.version,
       size: row.size,
+      tags: row.tags,
     });
   }
 
+  /**
+   * a referenced log's result is made local with it, as the synchronous
+   * readers resolve the log from the result
+   */
   private async ensureContentOf(item: {
     namespace: string;
     modelType: string;
@@ -796,18 +1083,31 @@ export class DataQueryService {
     name: string;
     version: number;
     size: number;
+    tags?: string | Record<string, string>;
   }): Promise<ContentAvailability | undefined> {
     if (
       item.namespace !== this.dataRepo.namespace ||
       typeof this.dataRepo.ensureContentLocal !== "function"
     ) return undefined;
-    return await this.dataRepo.ensureContentLocal(
-      ModelType.create(item.modelType),
+    const type = ModelType.create(item.modelType);
+    const availability = await this.dataRepo.ensureContentLocal(
+      type,
       item.modelId,
       item.name,
       item.version,
       item.size,
     );
+    const tags = typeof item.tags === "string"
+      ? parseRowTags(item.tags)
+      : item.tags;
+    if (availability !== "missing" && tags && isContentRef(tags)) {
+      await ensureReferencedResultLocal(this.dataRepo, type, item.modelId, {
+        name: item.name,
+        version: item.version,
+        tags,
+      });
+    }
+    return availability;
   }
 
   private async scopedBackfill(
@@ -825,36 +1125,124 @@ export class DataQueryService {
     }
   }
 
-  async ensurePopulated(): Promise<void> {
-    if (this.catalogStore.isPopulated()) return;
-    const inFlight = this.backfillInFlight();
-    if (inFlight) {
-      await inFlight;
-      return;
-    }
-    const generation = this.catalogStore.generation();
-    const promise = this.backfillAsync();
-    const entry = { dataRepo: this.dataRepo, generation, promise };
-    backfillsByCatalog.set(this.catalogStore, entry);
+  /** true when the read is answered stale */
+  async ensurePopulated(options?: EnsurePopulatedOptions): Promise<boolean> {
+    if (this.catalogStore.isPopulated() || !this.backfill) return false;
+    const stale = options?.allowStale === true &&
+      !walksOf(this.catalogStore).staleWalkFailed &&
+      this.catalogStore.wasPopulated();
+    await withSpan(
+      "swamp.data.catalog.populate",
+      { "swamp.data.catalog.generation": this.catalogStore.generation() },
+      async (span) => {
+        if (stale) {
+          span.setAttribute(POPULATE_ROLE, "stale");
+          // a walk in flight, even an overtaken one, refreshes these rows, so
+          // never a second; once stopped, a walk would outlive the catalog
+          if (
+            !walksOf(this.catalogStore).stopped && !this.backfillInFlight(true)
+          ) {
+            this.startBackfill(true);
+          }
+          return;
+        }
+        const inFlight = this.backfillInFlight(false);
+        span.setAttribute(POPULATE_ROLE, inFlight ? "joined" : "ran");
+        await (inFlight ?? this.startBackfill(false));
+      },
+    );
+    return stale;
+  }
+
+  /** covers every service's walks on this catalog, not only this one's */
+  async backfillsSettled(): Promise<void> {
+    const { walks } = walksOf(this.catalogStore);
+    await Promise.all([...walks].map((walk) => walk.settled));
+  }
+
+  /**
+   * aborts every service's walks on this catalog and refuses new ones; resolves
+   * once each settled or waitMs passed, as an aborted walk writes nothing past
+   * its next yield
+   */
+  async stopBackfills(options?: { waitMs?: number }): Promise<void> {
+    const state = walksOf(this.catalogStore);
+    state.stopped = true;
+    for (const walk of state.walks) walk.controller.abort();
+    const settled = this.backfillsSettled();
+    if (options?.waitMs === undefined) return await settled;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const waited = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, options.waitMs);
+    });
     try {
-      await promise;
+      await Promise.race([settled, waited]);
     } finally {
-      if (backfillsByCatalog.get(this.catalogStore) === entry) {
-        backfillsByCatalog.delete(this.catalogStore);
-      }
+      clearTimeout(timer);
     }
   }
 
   // shared by every service on this catalog that reads the same data, so the
   // queries that find it unpopulated walk the disk once between them; one an
-  // invalidation overtook cannot populate, so it is not joined
-  private backfillInFlight(): Promise<void> | undefined {
+  // invalidation overtook cannot populate, so only a stale reader joins it
+  private backfillInFlight(
+    anyGeneration: boolean,
+  ): Promise<void> | undefined {
     if (!this.backfill) return undefined;
     const entry = backfillsByCatalog.get(this.catalogStore);
-    return entry?.dataRepo === this.dataRepo &&
-        entry.generation === this.catalogStore.generation()
+    if (entry?.dataRepo !== this.dataRepo) return undefined;
+    return anyGeneration || entry.generation === this.catalogStore.generation()
       ? entry.promise
       : undefined;
+  }
+
+  private startBackfill(stale: boolean): Promise<void> {
+    const state = walksOf(this.catalogStore);
+    if (state.stopped) {
+      // the catalog is about to close, so a read that waits fails instead
+      return Promise.reject(
+        new DOMException("The data catalog is closing", "AbortError"),
+      );
+    }
+    const generation = this.catalogStore.generation();
+    const controller = new AbortController();
+    const entry = {
+      dataRepo: this.dataRepo,
+      generation,
+      promise: Promise.resolve(),
+    };
+    const walk = () => this.backfillAsync(generation, controller.signal);
+    // a stale reader replies before the walk ends, so the walk roots its own
+    // trace; the flag is set before the entry goes, so a read after a failure
+    // either joins it and gets its error or sees the flag and waits
+    entry.promise = (stale ? runDetached(walk) : walk()).then(
+      () => {
+        state.staleWalkFailed = false;
+      },
+      (error) => {
+        if (stale && !controller.signal.aborted) state.staleWalkFailed = true;
+        throw error;
+      },
+    ).finally(() => {
+      if (backfillsByCatalog.get(this.catalogStore) === entry) {
+        backfillsByCatalog.delete(this.catalogStore);
+      }
+    });
+    backfillsByCatalog.set(this.catalogStore, entry);
+    const tracked: BackfillWalk = {
+      controller,
+      settled: entry.promise.then(
+        () => {},
+        (error) => {
+          // a waiting caller receives the error itself
+          if (!stale || controller.signal.aborted) return;
+          logger
+            .warn`Rebuilding the data catalog failed; queries answer from the previous catalog and the next one waits for a retry: ${error}`;
+        },
+      ).finally(() => state.walks.delete(tracked)),
+    };
+    state.walks.add(tracked);
+    return entry.promise;
   }
 
   specNameFallback(predicate: string): SpecNameFallback | null {
@@ -886,6 +1274,26 @@ export class DataQueryService {
     return this.runQuery(predicate, options);
   }
 
+  // a stale read beside a rebuild first yields the event loop for at least a
+  // turn, and as long as the last one ran up to a cap, so back-to-back reads
+  // cannot starve the walk's I/O
+  private async paced<T>(run: () => Promise<T>): Promise<T> {
+    if (this.backfillInFlight(true)) {
+      const idleMs = Math.max(0, this.staleIdleUntil - performance.now());
+      await new Promise((resolve) => setTimeout(resolve, idleMs));
+    }
+    const started = performance.now();
+    try {
+      return await run();
+    } finally {
+      const ended = performance.now();
+      this.staleIdleUntil = Math.max(
+        this.staleIdleUntil,
+        ended + Math.min(ended - started, STALE_READ_IDLE_CAP_MS),
+      );
+    }
+  }
+
   private async runQuery(
     predicate: string,
     options?: DataQueryOptions,
@@ -894,9 +1302,22 @@ export class DataQueryService {
     // resolve its runs fails without a backfill.
     const latestRuns = await this.resolveLatestRuns(predicate, options);
     const models = await this.resolveModels(predicate, options);
-    await this.ensurePopulated();
+    const stale = await this.ensurePopulated({
+      allowStale: options?.allowStaleCatalog,
+    });
+    const match = () => this.matchPage(predicate, options, latestRuns, models);
+    return stale ? await this.paced(match) : await match();
+  }
+
+  private async matchPage(
+    predicate: string,
+    options: DataQueryOptions | undefined,
+    latestRuns: LatestRuns,
+    models: ResolvedModels,
+  ): Promise<DataQueryPage> {
     let results: DataRecord[] | unknown[];
     let last: QueryCursorPosition | undefined;
+    let specCollisions: SpecCollision[] = [];
     // limit applies to returned records so hidden or stale rows never shorten a
     // page: match in growing batches until met, never the whole catalog;
     // without include the first batch is the limit
@@ -907,6 +1328,7 @@ export class DataQueryService {
       : undefined;
     // Shared across batches, so a row is downloaded at most once.
     const tried = new Set<string>();
+    const snapshotWait: SnapshotWait = { ms: 0 };
     while (true) {
       const matched = await this.matchWithHydration(
         predicate,
@@ -917,6 +1339,7 @@ export class DataQueryService {
         latestRuns,
         tried,
         models,
+        snapshotWait,
       );
       // walk violations and matches in evaluation order and stop where the page
       // fills; a violation the caller may not read is dropped so the error
@@ -959,10 +1382,17 @@ export class DataQueryService {
             await this.hydrateForeignRecord(record);
           }
         }
+        if (matched.constrainsName) {
+          specCollisions = findSpecCollisions(accepted);
+        }
         results = this.project(
           accepted,
           matched.selectParsed,
-          await this.projectedContents(accepted, matched.selectReadsContent),
+          await this.projectedContents(
+            accepted,
+            matched.selectReadsContent,
+            options?.pageRemedy,
+          ),
           options,
         );
         last = lastAccepted;
@@ -971,7 +1401,14 @@ export class DataQueryService {
       batch *= 4;
     }
 
-    return last ? { results, last } : { results };
+    setActiveSpanAttributes({
+      [QUERY_SNAPSHOT_WAIT_MS]: Math.round(snapshotWait.ms),
+    });
+    return {
+      results,
+      ...(last && { last }),
+      ...(specCollisions.length > 0 && { specCollisions }),
+    };
   }
 
   querySync(
@@ -988,7 +1425,14 @@ export class DataQueryService {
     predicate: string,
     options?: DataQueryOptions,
   ): DataRecord[] | unknown[] {
-    const matched = this.executeMatch(predicate, options);
+    const matched = this.executeMatch(
+      predicate,
+      options,
+      undefined,
+      undefined,
+      undefined,
+      true,
+    );
     if (matched.violations.length > 0) {
       const [{ record, error }] = matched.violations;
       throw error ?? new BinaryContentPredicateError(record);
@@ -997,7 +1441,7 @@ export class DataQueryService {
       matched.records,
       matched.selectParsed,
       matched.selectReadsContent
-        ? new Map(matched.records.map((r) => [r, this.projectedContent(r)]))
+        ? this.projectedContentsSync(matched.records, options?.pageRemedy)
         : undefined,
       options,
     );
@@ -1158,17 +1602,19 @@ export class DataQueryService {
     latestRuns: LatestRuns,
     tried = new Set<string>(),
     models: ResolvedModels = NO_MODELS,
+    snapshotWait: SnapshotWait = { ms: 0 },
   ): Promise<MatchResult> {
     let collectLimit = options?.limit;
     let downloadedBefore = false;
     while (true) {
       const missing = new Map<string, CatalogRow>();
-      const matched = this.executeMatch(
+      const matched = await this.executeMatchAsync(
         predicate,
         { ...options, limit: collectLimit },
         missing,
         latestRuns,
         models,
+        snapshotWait,
       );
       let hydrated = false;
       for (const [key, row] of missing) {
@@ -1184,13 +1630,16 @@ export class DataQueryService {
         if (await this.rowHasContent(row)) hydrated = true;
       }
       if (!hydrated) {
-        return collectLimit === options?.limit ? matched : this.executeMatch(
-          predicate,
-          options,
-          undefined,
-          latestRuns,
-          models,
-        );
+        return collectLimit === options?.limit
+          ? matched
+          : await this.executeMatchAsync(
+            predicate,
+            options,
+            undefined,
+            latestRuns,
+            models,
+            snapshotWait,
+          );
       }
       // This pass reached rows a previous download had not: the rows that
       // download synced stopped matching, so widen the window.
@@ -1207,7 +1656,70 @@ export class DataQueryService {
     missingContent?: Map<string, CatalogRow>,
     latestRuns: LatestRuns = NO_LATEST_RUNS,
     models: ResolvedModels = NO_MODELS,
+    synchronous = false,
   ): MatchResult {
+    const steps = this.matchSteps(
+      predicate,
+      options,
+      missingContent,
+      latestRuns,
+      models,
+      synchronous,
+      this.catalogStore,
+    );
+    let step = steps.next();
+    while (!step.done) step = steps.next();
+    return step.value;
+  }
+
+  // the walk yields only on a snapshot: a yielding read of the live catalog
+  // could see a replaced row twice or two latest versions of one name
+  private async executeMatchAsync(
+    predicate: string,
+    options: DataQueryOptions | undefined,
+    missingContent: Map<string, CatalogRow> | undefined,
+    latestRuns: LatestRuns,
+    models: ResolvedModels,
+    snapshotWait: SnapshotWait,
+  ): Promise<MatchResult> {
+    const waitStarted = performance.now();
+    using snapshot = await this.catalogStore.acquireReadSnapshot();
+    snapshotWait.ms += performance.now() - waitStarted;
+    setActiveSpanAttributes({
+      [QUERY_CATALOG_READ]: snapshot ? "snapshot" : "live",
+    });
+    const steps = this.matchSteps(
+      predicate,
+      options,
+      missingContent,
+      latestRuns,
+      models,
+      false,
+      snapshot ?? this.catalogStore,
+    );
+    let sliceStart = performance.now();
+    let step = steps.next();
+    while (!step.done) {
+      if (step.value === ROWS_READ) snapshot?.[Symbol.dispose]();
+      if (snapshot && performance.now() - sliceStart >= this.matchSliceMs) {
+        await yieldUntilDrained(this.matchYieldCapMs);
+        sliceStart = performance.now();
+      }
+      step = steps.next();
+    }
+    return step.value;
+  }
+
+  /** yields between rows and hydrated matches, so a driver may pause there */
+  private *matchSteps(
+    predicate: string,
+    options: DataQueryOptions | undefined,
+    missingContent: Map<string, CatalogRow> | undefined,
+    latestRuns: LatestRuns,
+    models: ResolvedModels,
+    synchronous: boolean,
+    source: CatalogRowSource,
+  ): Generator<MatchStep, MatchResult> {
     if (options?.after && !options.sort) {
       throw new UserError("A query cursor needs the sort it was made with");
     }
@@ -1250,13 +1762,7 @@ export class DataQueryService {
     let currentRow: CatalogRow | null = null;
     const modelReferences = collectModelReferences(userAst);
     if (options?.select) {
-      const selectAst = base.parse(options.select).ast as ASTNode;
-      if (collectModelReferencesLenient(selectAst)) {
-        throw new UserError(
-          `${modelFunctionAsTyped(selectAst)}() can only be used in the ` +
-            `query predicate, not in --select`,
-        );
-      }
+      assertSelectNamesNoModel(base.parse(options.select).ast as ASTNode);
     }
     if (modelReferences.length > 0) {
       // Every call must have been resolved: an unregistered call would fail
@@ -1278,15 +1784,21 @@ export class DataQueryService {
       userParsed = env.parse(predicate);
     }
 
+    assertTypeChecks(env, predicate, "query predicate");
+    if (options?.select) assertTypeChecks(env, options.select, "--select");
+
     // unless the predicate references version or isLatest at root, restrict to
     // latest rows; the AST walk means string literals do not opt out.
-    // latestPerStep filters on is_step_latest and omits isLatest == true
+    // latestPerStep filters on is_step_latest and omits isLatest == true; so
+    // does a pinned spec, whose latest is the newest version of that spec
     const opensHistory = rootIds.some((id) => HISTORY_OPT_IN_FIELDS.has(id));
     const latestPerStep = options?.latestPerStep ?? false;
-    const effectivePredicate = opensHistory || latestPerStep
+    const specNameLiteral = extractStringEquality(userAst, "specName");
+    const specLatest = !opensHistory && !!specNameLiteral;
+    const effectivePredicate = opensHistory || latestPerStep || specLatest
       ? predicate
       : `(${predicate}) && isLatest == true`;
-    const parsed = opensHistory || latestPerStep
+    const parsed = opensHistory || latestPerStep || specLatest
       ? userParsed
       : env.parse(effectivePredicate);
     const filterAst = parsed.ast as ASTNode;
@@ -1322,7 +1834,11 @@ export class DataQueryService {
     const whereClauses: string[] = [];
     const whereParams: (string | number)[] = [];
 
-    if (!opensHistory) {
+    if (specLatest) {
+      whereClauses.push(
+        latestPerStep ? SPEC_STEP_LATEST_ROWS : SPEC_LATEST_ROWS,
+      );
+    } else if (!opensHistory) {
       whereClauses.push(latestPerStep ? "is_step_latest = ?" : "is_latest = ?");
       whereParams.push(1);
     }
@@ -1342,12 +1858,6 @@ export class DataQueryService {
     if (modelNameLiteral !== null) {
       whereClauses.push("model_name = ?");
       whereParams.push(modelNameLiteral);
-    }
-
-    const specNameLiteral = extractStringEquality(userAst, "specName");
-    if (specNameLiteral !== null) {
-      whereClauses.push("spec_name = ?");
-      whereParams.push(specNameLiteral);
     }
 
     // modelType and modelId map straight to these columns
@@ -1370,6 +1880,37 @@ export class DataQueryService {
       whereParams.push(lifecycleLiteral);
     }
 
+    // The predicate reads these fields from the row's own columns
+    // (rowToRecord) and the rename overlay replaces only name, so a literal
+    // equality pushes down exactly in either mode.
+    for (
+      const [field, column] of [
+        ["workflowRunId", "workflow_run_id"],
+        ["jobName", "job_name"],
+        ["stepName", "step_name"],
+      ] as const
+    ) {
+      const literal = extractStringEquality(userAst, field);
+      if (literal !== null) {
+        whereClauses.push(`${column} = ?`);
+        whereParams.push(literal);
+      }
+    }
+    // Only history mode: a latest-only read by name follows rename forwards,
+    // matching rows whose data_name differs from the literal.
+    if (opensHistory) {
+      const historyName = extractStringEquality(userAst, "name");
+      if (historyName !== null) {
+        whereClauses.push("data_name = ?");
+        whereParams.push(historyName);
+      }
+      const versionLiteral = extractIntegerEquality(userAst, "version");
+      if (versionLiteral !== null) {
+        whereClauses.push("version = ?");
+        whereParams.push(versionLiteral);
+      }
+    }
+
     // data_type is the type tag or "" on every catalog writer, so an
     // equality with a non-empty literal pushes down exactly.
     const typeTagLiteral = extractTypeTagEquality(userAst);
@@ -1383,6 +1924,14 @@ export class DataQueryService {
     if (modelTarget) {
       whereClauses.push("type_normalized = ?", "model_id = ?");
       whereParams.push(modelTarget.modelType, modelTarget.modelId);
+    }
+    if (specNameLiteral !== null) {
+      // beside a model name or id, +spec_name keeps the planner off the
+      // low-cardinality spec index and on the narrower one
+      const narrower = modelNameLiteral !== null || modelIdLiteral !== null ||
+        modelTarget !== undefined;
+      whereClauses.push(narrower ? "+spec_name = ?" : "spec_name = ?");
+      whereParams.push(specNameLiteral);
     }
 
     // A latest-only read by exact name follows rename forwards, as an
@@ -1407,6 +1956,7 @@ export class DataQueryService {
           violations: [],
           hitLimit: false,
           positions: [],
+          constrainsName: predicateConstrainsName(userAst),
         };
       }
       whereClauses.push("workflow_run_id = ?");
@@ -1416,7 +1966,7 @@ export class DataQueryService {
     const sort = options?.sort;
     const sortKeys = new WeakMap<CatalogRow, string>();
     const sortedRows = (order: CatalogSortOrder) => {
-      const sorted = this.catalogStore.iterateSorted(
+      const sorted = source.iterateSorted(
         whereClauses.join(" AND "),
         whereParams,
         order,
@@ -1436,11 +1986,11 @@ export class DataQueryService {
         after: options?.after,
       })
       : whereClauses.length > 0
-      ? this.catalogStore.iterateFiltered(
+      ? source.iterateFiltered(
         whereClauses.join(" AND "),
         whereParams,
       )
-      : this.catalogStore.iterate();
+      : source.iterate();
     const positions: QueryCursorPosition[] = [];
     const positionOf = (row: CatalogRow): QueryCursorPosition => ({
       key: sortKeys.get(row) ?? "",
@@ -1461,6 +2011,7 @@ export class DataQueryService {
     const needsHydration = !needsAttributes && !selectParsed;
     const matchedRows: CatalogRow[] = [];
     for (const row of rows) {
+      yield ROW_MATCHED;
       // The old name's latest version is a confirmed rename marker, so a row
       // still under that name (left by a sync or a failed catalog write) is
       // not its latest version: data get reads the forwarded item instead.
@@ -1597,6 +2148,8 @@ export class DataQueryService {
       }
     }
 
+    yield ROWS_READ;
+
     // hydrate matched records when the predicate did not need attributes; with
     // filterStaleRows, rows whose backing file is absent are dropped, since a
     // stale isLatest row with empty content would win [0] selection
@@ -1607,6 +2160,7 @@ export class DataQueryService {
       const keptBefore: number[] = [];
       const hydrationViolations: QueryViolation[] = [];
       for (let i = 0; i < results.length; i++) {
+        yield ROW_MATCHED;
         keptBefore.push(writeIndex);
         const row = matchedRows[i];
         if (this.filterStaleRows && row.namespace === ownNamespace) {
@@ -1616,9 +2170,18 @@ export class DataQueryService {
             row.data_name,
             row.version,
           );
+          let absent = false;
           try {
             Deno.statSync(contentPath);
           } catch {
+            absent = true;
+          }
+          // a synchronous match cannot fill a file the datastore owes, so it
+          // keeps the row, as a lazy v2 datastore's match does
+          if (
+            absent &&
+            !(synchronous && this.dataRepo.contentMayBeOwed?.() === true)
+          ) {
             // the async path ensures it, which fails loudly when the v3
             // datastore could not materialise it; absent content stays dropped
             reportMissing(row)?.();
@@ -1666,6 +2229,7 @@ export class DataQueryService {
       violations,
       hitLimit,
       positions,
+      constrainsName: predicateConstrainsName(userAst),
     };
   }
 
@@ -1739,7 +2303,7 @@ export class DataQueryService {
           } else if (r.contentType === "application/json") {
             selectCtx["content"] = r.attributes;
           }
-          return coerceBigInts(selectParsed(selectCtx));
+          return coerceBigIntsShared(selectParsed(selectCtx));
         } catch (error) {
           // A refusal the view raised fails the query, never a null.
           if (error instanceof QueryViewRefusal) throw error;
@@ -1768,26 +2332,93 @@ export class DataQueryService {
     return undefined;
   }
 
-  private encodeProjected(bytes: Uint8Array | null): ProjectedContent {
-    return bytes
-      ? encodeContent(bytes)
-      : { content: null, contentEncoding: null };
+  /**
+   * a page of items each under the guard's floor is still refused before the
+   * heap runs out
+   */
+  private encodeProjected(
+    record: DataRecord,
+    bytes: Uint8Array | null,
+    heldBytes: number,
+    remedy: string | undefined,
+  ): ProjectedContent {
+    if (!bytes) return { content: null, contentEncoding: null };
+    return encodeLoadableContent(
+      resourceLoadGuardOf(this.dataRepo),
+      loadedItemOf(record),
+      bytes,
+      heldBytes,
+      remedy,
+    );
+  }
+
+  // string length stands in for bytes; it only moves where the floor is reached
+  private heldBy(record: DataRecord, projected: ProjectedContent): number {
+    if (projected.content === null) return 0;
+    return typeof projected.content === "string"
+      ? projected.content.length
+      : record.size ?? 0;
+  }
+
+  private assertProjectable(
+    record: DataRecord,
+    heldBytes: number,
+    remedy: string | undefined,
+  ): void {
+    const refusal = resourceLoadGuardOf(this.dataRepo).refusalFor(
+      loadedItemOf(record),
+      logicalSizeOf(record) ?? 0,
+      heldBytes,
+      remedy,
+    );
+    if (refusal) throw refusal;
+  }
+
+  private projectedContentsSync(
+    records: DataRecord[],
+    remedy: string | undefined,
+  ): Map<DataRecord, ProjectedContent> {
+    const contents = new Map<DataRecord, ProjectedContent>();
+    let heldBytes = 0;
+    for (const record of records) {
+      const projected = this.projectedContent(record, heldBytes, remedy);
+      contents.set(record, projected);
+      heldBytes += this.heldBy(record, projected);
+    }
+    return contents;
   }
 
   /**
    * read synchronously from local disk; the querySync path cannot download
    * lazily-synced bodies
    */
-  private projectedContent(record: DataRecord): ProjectedContent {
+  private projectedContent(
+    record: DataRecord,
+    heldBytes: number,
+    remedy: string | undefined,
+  ): ProjectedContent {
     const known = this.projectedContentWithoutBytes(record);
     if (known) return known;
+    this.assertProjectable(record, heldBytes, remedy);
     let bytes: Uint8Array | null = null;
+    const at = storedVersionOf(record);
     try {
-      bytes = this.dataRepo.getContentSync(
-        ModelType.create(record.modelType),
-        record.modelId,
-        record.name,
-        record.version,
+      bytes = readableOrStoredSync(
+        at,
+        () =>
+          this.dataRepo.getContentSync(
+            at.type,
+            at.modelId,
+            at.dataName,
+            at.version,
+          ),
+        () =>
+          this.dataRepo.getStoredContentSync(
+            at.type,
+            at.modelId,
+            at.dataName,
+            at.version,
+          ),
       );
     } catch (error) {
       logger
@@ -1795,7 +2426,7 @@ export class DataQueryService {
         String(error)
       }`;
     }
-    return this.encodeProjected(bytes);
+    return this.encodeProjected(record, bytes, heldBytes, remedy);
   }
 
   /**
@@ -1806,9 +2437,19 @@ export class DataQueryService {
   private async projectedContents(
     records: DataRecord[],
     readsContent: boolean,
+    remedy: string | undefined,
   ): Promise<Map<DataRecord, ProjectedContent> | undefined> {
     if (!readsContent) return undefined;
     const contents = new Map<DataRecord, ProjectedContent>();
+    let heldBytes = 0;
+    const hold = (
+      record: DataRecord,
+      projected: ProjectedContent,
+      held = this.heldBy(record, projected),
+    ) => {
+      contents.set(record, projected);
+      heldBytes += held;
+    };
     for (const record of records) {
       // Only a v3 checkout reads another namespace's body from local disk;
       // a v2 sync fetcher would download it, so its rows stay null below.
@@ -1816,14 +2457,20 @@ export class DataQueryService {
         this.dataRepo.fetchForeignContent?.readsSoloNamespace === true &&
         isForeignNamespace(record.namespace, this.dataRepo)
       ) {
-        contents.set(record, await this.projectedForeignContent(record));
+        const { projected, held } = await this.projectedForeignContent(
+          record,
+          heldBytes,
+          remedy,
+        );
+        hold(record, projected, held);
         continue;
       }
       const known = this.projectedContentWithoutBytes(record);
       if (known) {
-        contents.set(record, known);
+        hold(record, known);
         continue;
       }
+      this.assertProjectable(record, heldBytes, remedy);
       await this.ensureContentOf({
         namespace: record.namespace,
         modelType: record.modelType,
@@ -1831,41 +2478,73 @@ export class DataQueryService {
         name: record.name,
         version: record.version,
         size: record.size,
+        tags: record.tags,
       });
-      contents.set(
+      const at = storedVersionOf(record);
+      hold(
         record,
         this.encodeProjected(
-          await this.dataRepo.getContent(
-            ModelType.create(record.modelType),
-            record.modelId,
-            record.name,
-            record.version,
+          record,
+          await readableOrStored(
+            at,
+            () =>
+              this.dataRepo.getContent(
+                at.type,
+                at.modelId,
+                at.dataName,
+                at.version,
+              ),
+            () =>
+              this.dataRepo.getStoredContent(
+                at.type,
+                at.modelId,
+                at.dataName,
+                at.version,
+              ),
           ),
+          heldBytes,
+          remedy,
         ),
       );
     }
     return contents;
   }
 
+  /**
+   * a fetched body counts its fetched bytes, not the recorded size another
+   * namespace wrote
+   */
   private async projectedForeignContent(
     record: DataRecord,
-  ): Promise<ProjectedContent> {
+    heldBytes: number,
+    remedy: string | undefined,
+  ): Promise<{ projected: ProjectedContent; held: number }> {
     if (
       record.contentType === "application/json" &&
       Object.keys(record.attributes).length > 0
     ) {
-      return { content: record.attributes, contentEncoding: "utf-8" };
+      const projected: ProjectedContent = {
+        content: record.attributes,
+        contentEncoding: "utf-8",
+      };
+      return { projected, held: record.size ?? 0 };
     }
-    const bytes = await this.foreignContent(record);
+    const bytes = await this.guardedForeignContent(record, heldBytes, remedy);
     if (bytes && record.contentType === "application/json") {
       const text = decodeRecordContent(bytes, recordIdentity(record));
+      let content: unknown;
       try {
-        return { content: JSON.parse(text), contentEncoding: "utf-8" };
+        content = JSON.parse(text);
       } catch {
-        return { content: {}, contentEncoding: "utf-8" };
+        content = {};
       }
+      return {
+        projected: { content, contentEncoding: "utf-8" },
+        held: bytes.length,
+      };
     }
-    return this.encodeProjected(bytes);
+    const projected = this.encodeProjected(record, bytes, heldBytes, remedy);
+    return { projected, held: this.heldBy(record, projected) };
   }
 
   private rowToRecord(
@@ -1885,56 +2564,222 @@ export class DataQueryService {
     );
   }
 
-  private async backfillAsync(): Promise<void> {
+  private async backfillAsync(
+    generation: number,
+    signal: AbortSignal,
+  ): Promise<void> {
     if (!this.backfill) return;
-    // generation is read before walking the disk; the walk is in name order at
-    // every level so rows get the same rowids on every filesystem
-    const generation = this.catalogStore.generation();
-    const renames: RenameForward[] = [];
-    const allData = await this.dataRepo.findAllGlobal({ renames });
+    await withSpan(
+      "swamp.data.catalog.backfill",
+      { "swamp.data.catalog.generation": generation },
+      async (span) => {
+        const started = performance.now();
+        let phase = "walk";
+        try {
+          // the walk is in name order at every level so rows get the same
+          // rowids on every filesystem
+          const renames: RenameForward[] = [];
+          const allData = await this.dataRepo.findAllGlobal({
+            renames,
+            signal,
+          });
+          const walked = performance.now();
+          signal.throwIfAborted();
 
-    // Group by model type so we can yield to the event loop between types,
-    // giving V8 GC a chance to reclaim intermediate YAML/Zod allocations.
-    const byType = new Map<
-      string,
-      Array<{ data: Data; modelType: ModelType; modelId: string }>
-    >();
-    for (const item of allData) {
-      const key = item.modelType.normalized;
-      let group = byType.get(key);
-      if (!group) {
-        group = [];
-        byType.set(key, group);
-      }
-      group.push(item);
-    }
+          // grouped by type to yield between types, so V8 can reclaim parsing
+          // allocations
+          const byType = new Map<
+            string,
+            Array<{ data: Data; modelType: ModelType; modelId: string }>
+          >();
+          for (const item of allData) {
+            const key = item.modelType.normalized;
+            let group = byType.get(key);
+            if (!group) {
+              group = [];
+              byType.set(key, group);
+            }
+            group.push(item);
+          }
 
-    // gather all rows before committing any; interleaving slow async metadata
-    // reads with single writes leaves the database partly populated and hits
-    // 'database is locked' under contention
-    const rows: CatalogRow[] = [];
-    for (const [, items] of byType) {
-      await this.collectRows(items, rows);
-      // Yield to the event loop between model types so V8 can run a major
-      // GC cycle and reclaim intermediate objects from metadata parsing.
-      await yieldToEventLoop();
-    }
+          // gather all rows before committing any; interleaving slow async
+          // metadata reads with single writes leaves the database partly
+          // populated and hits 'database is locked' under contention
+          phase = "collect";
+          const rows: CatalogRow[] = [];
+          for (const [, items] of byType) {
+            await this.collectRows(items, rows);
+            await yieldToEventLoop();
+            signal.throwIfAborted();
+          }
+          const collected = performance.now();
 
-    await this.commitRows(rows);
-    this.recordRenameForwards(renames);
-    this.catalogStore.markPopulated(generation);
+          phase = "commit";
+          const vanished = this.vanishedCandidates(
+            rows,
+            this.#latestMarkers(allData),
+          );
+          for (
+            const slice of nameAlignedChunks(vanished, BACKFILL_CHUNK_ROWS)
+          ) {
+            this.catalogStore.removeVanishedRows(slice, this.#metadataGone);
+            await yieldToEventLoop();
+            signal.throwIfAborted();
+          }
+          await this.commitRows(rows, signal);
+          signal.throwIfAborted();
+          this.recordRenameForwards(renames);
+          this.catalogStore.markPopulated(generation);
+          span.setAttributes({
+            "swamp.data.catalog.backfill.records": allData.length,
+            "swamp.data.catalog.backfill.rows": rows.length,
+            "swamp.data.catalog.backfill.walk_ms": Math.round(
+              walked - started,
+            ),
+            "swamp.data.catalog.backfill.collect_ms": Math.round(
+              collected - walked,
+            ),
+            "swamp.data.catalog.backfill.commit_ms": Math.round(
+              performance.now() - collected,
+            ),
+            "swamp.data.catalog.backfill.outcome":
+              this.catalogStore.generation() === generation
+                ? "populated"
+                : "overtaken",
+          });
+        } catch (error) {
+          span.setAttributes({
+            "swamp.data.catalog.backfill.outcome": signal.aborted
+              ? "aborted"
+              : "failed",
+            "swamp.data.catalog.backfill.phase": phase,
+          });
+          throw error;
+        }
+      },
+    );
   }
+
+  /**
+   * published rows of this namespace the walk did not produce that may have
+   * vanished: any of them when the cache is complete, else only those above a
+   * walked name's latest marker, which only moves forward
+   */
+  private vanishedCandidates(
+    walked: readonly CatalogRow[],
+    markers: ReadonlyMap<string, number>,
+    types?: readonly string[],
+  ): PublishedRowRef[] {
+    const produced = new Set(walked.map(catalogRowKey));
+    return this.catalogStore.listPublishedRows(this.dataRepo.namespace, types)
+      .filter((row) => {
+        if (produced.has(catalogRowKey(row))) return false;
+        if (!this.localCacheComplete) {
+          const marker = markers.get(nameKeyOf(row));
+          if (marker === undefined || row.version <= marker) return false;
+        }
+        // checked before the write lock too, so the lock is held only for rows
+        // already gone; the removal checks each again inside its transaction
+        return this.#metadataGone(row);
+      })
+      .sort((a, b) => {
+        // code units: collation may ignore the separator and interleave names
+        const x = nameKeyOf(a);
+        const y = nameKeyOf(b);
+        return x < y ? -1 : x > y ? 1 : 0;
+      });
+  }
+
+  #latestMarkers(
+    items: readonly { data: Data; modelType: ModelType; modelId: string }[],
+  ): Map<string, number> {
+    const namespace = this.dataRepo.namespace;
+    return new Map(items.map(({ data, modelType, modelId }) => [
+      nameKeyOf({
+        namespace,
+        type_normalized: modelType.normalized,
+        model_id: modelId,
+        data_name: data.name,
+      }),
+      data.version,
+    ]));
+  }
+
+  // only NotFound is gone: an unreadable cache keeps its rows
+  readonly #metadataGone = (row: PublishedRowRef): boolean => {
+    try {
+      Deno.statSync(
+        join(
+          this.dataRepo.getPath(
+            ModelType.create(row.type_normalized),
+            row.model_id,
+            row.data_name,
+            row.version,
+          ),
+          "metadata.yaml",
+        ),
+      );
+      return false;
+    } catch (error) {
+      return error instanceof Deno.errors.NotFound;
+    }
+  };
 
   // rename forwards are not recorded: access records are never renamed
   async refreshTypes(types: readonly ModelType[]): Promise<void> {
     if (!this.backfill || !this.catalogStore.isPopulated()) return;
     const rows: CatalogRow[] = [];
+    const found: { data: Data; modelType: ModelType; modelId: string }[] = [];
     for (const type of types) {
-      await this.collectRows(await this.dataRepo.findAllForType(type), rows);
+      const items = await this.dataRepo.findAllForType(type);
+      for (const item of items) found.push(item);
+      await this.collectRows(items, rows);
     }
     // one transaction: the catalog is populated, so a reader between an
     // upsert and its flag pass would see two latest rows for one name
-    this.catalogStore.upsertNamesRecomputingFlags(rows);
+    this.catalogStore.removeVanishedAndUpsert(
+      this.vanishedCandidates(
+        rows,
+        this.#latestMarkers(found),
+        types.map((type) => type.normalized),
+      ),
+      this.#metadataGone,
+      rows,
+    );
+  }
+
+  /**
+   * re-reads these behaviors from disk, rows and rename forwards, without a
+   * global walk; false when the catalog is not populated, and the caller must
+   * invalidate, since a backfill in flight may have walked before the change
+   */
+  async refreshModels(
+    models: ReadonlyArray<{ modelType: string; modelId: string }>,
+  ): Promise<boolean> {
+    if (!this.backfill || !this.catalogStore.isPopulated()) return false;
+    const namespace = this.dataRepo.namespace;
+    for (const { modelType, modelId } of models) {
+      const type = ModelType.create(modelType);
+      const renames: RenameForward[] = [];
+      const items = (await this.dataRepo.findAllForModel(type, modelId, {
+        renames,
+      })).map((data) => ({ data, modelType: type, modelId }));
+      const rows: CatalogRow[] = [];
+      await this.collectRows(items, rows);
+      const replaced = this.catalogStore.replaceModelRows(
+        { namespace, typeNormalized: type.normalized, modelId },
+        rows,
+        renames.map((rename) => ({
+          namespace,
+          type_normalized: rename.modelType.normalized,
+          model_id: rename.modelId,
+          data_name: rename.dataName,
+          renamed_to: rename.renamedTo,
+        })),
+      );
+      if (!replaced) return false;
+    }
+    return true;
   }
 
   private async collectRows(
@@ -1990,12 +2835,20 @@ export class DataQueryService {
    * chunks; each name's flags are recomputed against its stored rows as its
    * chunk commits, so a reader that does not wait never sees two latest rows
    */
-  private async commitRows(rows: readonly CatalogRow[]): Promise<void> {
+  private async commitRows(
+    rows: readonly CatalogRow[],
+    signal?: AbortSignal,
+  ): Promise<void> {
     for (const chunk of nameAlignedChunks(rows, BACKFILL_CHUNK_ROWS)) {
       this.catalogStore.upsertNamesRecomputingFlags(chunk);
       await yieldToEventLoop();
+      signal?.throwIfAborted();
     }
-    await this.catalogStore.enforceUniqueLatestInChunks(computeLatestFlags);
+    await this.catalogStore.enforceUniqueLatestInChunks(
+      computeLatestFlags,
+      undefined,
+      signal,
+    );
   }
 
   private backfillSync(): void {
@@ -2060,6 +2913,10 @@ export class DataQueryService {
         }
       }
     }
+    this.catalogStore.removeVanishedRows(
+      this.vanishedCandidates(rows, this.#latestMarkers(allData)),
+      this.#metadataGone,
+    );
     this.catalogStore.bulkUpsert(rows, computeLatestFlags);
     this.catalogStore.enforceUniqueLatest(computeLatestFlags);
     this.recordRenameForwards(renames);
@@ -2113,5 +2970,16 @@ export class DataQueryService {
       step_name: data.ownerDefinition.stepName ?? "",
       source: data.ownerDefinition.source ?? "",
     };
+  }
+}
+
+function parseRowTags(raw: string): Record<string, string> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed !== null && typeof parsed === "object"
+      ? parsed as Record<string, string>
+      : undefined;
+  } catch {
+    return undefined;
   }
 }

@@ -19,9 +19,20 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
-import { assert, assertStringIncludes } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { renderToStaticMarkup } from "react-dom/server";
-import { Sidebar } from "./Sidebar.tsx";
+import { MemoryStorage } from "../client/memory_storage_test_helpers.ts";
+import {
+  PLAIN_SERVE_NOTE,
+  Sidebar,
+  workspaceSwitcherKind,
+} from "./Sidebar.tsx";
+import type { AuthMode } from "../client/connection.ts";
+import {
+  type ServerVersion,
+  serverVersionFrom,
+} from "../client/server_version.ts";
+import type { HealthSnapshot } from "../client/useHealthStream.ts";
 import { NAV_ICONS } from "./nav_icons.tsx";
 import type { LogoutStep } from "./logout_confirm.ts";
 
@@ -35,26 +46,35 @@ function render(
     agentSessionsVisible?: boolean;
     swampifyVisible?: boolean;
     appCount?: number;
-    canManageApps?: boolean;
+    canReviewApps?: boolean;
+    serverVersion?: ServerVersion | null;
+    health?: HealthSnapshot | null;
+    expanded?: boolean;
+    workspace?: string | null;
+    authMode?: AuthMode | null;
   } = {},
 ): string {
   return renderToStaticMarkup(
     <Sidebar
       activeView="overview"
       onNavigate={() => {}}
-      health={null}
+      health={options.health ?? null}
+      serverVersion={options.serverVersion}
       approvalCount={0}
       agentSessionsVisible={options.agentSessionsVisible}
       swampifyVisible={options.swampifyVisible}
       appCount={options.appCount}
-      canManageApps={options.canManageApps}
+      canReviewApps={options.canReviewApps}
       local={options.local}
       onLogout={() => {}}
-      collapsed
+      collapsed={!options.expanded}
+      authMode={options.authMode ?? null}
+      workspace={options.workspace ?? null}
       onToggleCollapsed={() => {}}
       drawerOpen={false}
       onCloseDrawer={() => {}}
       initialLogoutStep={options.logoutStep}
+      themeStorage={() => new MemoryStorage()}
     />,
   );
 }
@@ -122,12 +142,269 @@ Deno.test("Sidebar: Swampify uses the shared Swampify icon", () => {
   assertStringIncludes(html, NAV_ICONS.swampify);
 });
 
-Deno.test("Sidebar: apps open under /apps; only a manager sees Manage apps", () => {
+Deno.test("Sidebar: apps open under /apps; only a manager or reviewer sees Manage apps", () => {
   const viewer = render({ appCount: 2 });
   assert(viewer.includes('href="/apps"'));
   assert(!viewer.includes("Manage apps"));
-  const manager = render({ canManageApps: true });
-  assert(manager.includes("Manage apps"));
-  assert(!manager.includes('href="/apps"'));
+  const reviewer = render({ canReviewApps: true });
+  assert(reviewer.includes("Manage apps"));
+  assert(!reviewer.includes('href="/apps"'));
   assert(!render().includes('href="/apps"'));
+});
+
+Deno.test("workspaceSwitcherKind: the local hub's list on a local workspace page, the host's on a hosted page or a host root, only the page's own elsewhere", () => {
+  const kind = (
+    workspace: string | null,
+    local: boolean,
+    hostRoot: boolean,
+    authMode: "none" | "token" | "oauth" | null = "oauth",
+  ) => workspaceSwitcherKind({ workspace, local, hostRoot, authMode });
+  assertEquals(kind("repo1", true, false, "none"), "local");
+  assertEquals(kind(null, true, false, "none"), null);
+  assertEquals(kind("edge-dns", false, false), "host");
+  assertEquals(kind(null, false, true), "host");
+  assertEquals(kind(null, false, false), "single");
+  // before /auth/info answers, a local page is not yet known to be local
+  assertEquals(kind("repo1", false, false, null), "single");
+  assertEquals(kind(null, false, true, null), "single");
+});
+
+const RELEASE = serverVersionFrom({
+  version: "20261207.185327.0-sha.acf28990",
+  gitSha: "acf28990",
+})!;
+
+Deno.test("Sidebar: the footer shows the version, leaving the SHA to the tooltip", () => {
+  const html = render({ serverVersion: RELEASE });
+  assertStringIncludes(
+    html,
+    '<span class="sidebar-meta-label">version:</span> 20261207.185327.0<',
+  );
+  assert(!html.includes("sha:"));
+  assertStringIncludes(
+    html,
+    'title="swamp 20261207.185327.0-sha.acf28990 (acf28990)"',
+  );
+});
+
+Deno.test("Sidebar: the footer labels the instance id and uptime", () => {
+  const html = render({
+    health: {
+      instanceId: "f62ed8ff-0000-4000-8000-000000000000",
+      uptimeMs: 297_000,
+      ready: true,
+    } as HealthSnapshot,
+  });
+  assertStringIncludes(
+    html,
+    '<span class="sidebar-meta-label">instance:</span> f62ed8ff<',
+  );
+  assertStringIncludes(
+    html,
+    '<span class="sidebar-meta-label">up:</span> 4m 57s<',
+  );
+});
+
+Deno.test("Sidebar: the footer shows no version line when serve gave none", () => {
+  assert(!render({ serverVersion: null }).includes("sidebar-version"));
+  assert(!render().includes("sidebar-version"));
+});
+
+Deno.test("Sidebar: before /auth/info answers, the switcher offers only the page's workspace, with no note", () => {
+  const html = render({ expanded: true, workspace: "demo-shop" });
+  assertStringIncludes(
+    html,
+    '<option value="demo-shop" selected="">demo-shop</option></select>',
+  );
+  assertStringIncludes(html, `disabled=""`);
+  assert(!html.includes("workspace-switcher-note"));
+});
+
+Deno.test("Sidebar: a local dashboard offers only its workspace before its list arrives", () => {
+  const html = render({
+    expanded: true,
+    local: true,
+    authMode: "none",
+    workspace: "demo-shop",
+  });
+  assertStringIncludes(
+    html,
+    '<option value="demo-shop" selected="">demo-shop</option>',
+  );
+  assertStringIncludes(html, `disabled=""`);
+});
+
+Deno.test("Sidebar: a plain serve, with no workspace, shows the switcher holding default and why it cannot switch", () => {
+  const html = render({ expanded: true, workspace: null, authMode: "token" });
+  assertStringIncludes(
+    html,
+    '<option value="default" selected="">default</option>',
+  );
+  assertStringIncludes(html, `disabled=""`);
+  assertStringIncludes(html, PLAIN_SERVE_NOTE);
+});
+
+Deno.test("Sidebar: a plain serve in a registered repo shows the name serve sent", () => {
+  const html = render({
+    expanded: true,
+    workspace: null,
+    authMode: "token",
+    serverVersion: serverVersionFrom({
+      version: "1.2.3",
+      workspaceName: "infra",
+    }),
+  });
+  assertStringIncludes(
+    html,
+    '<option value="infra" selected="">infra</option>',
+  );
+  assert(!html.includes(">default<"));
+});
+
+Deno.test("Sidebar: the page's own workspace beats the name serve sent", () => {
+  const html = render({
+    expanded: true,
+    workspace: "demo-shop",
+    serverVersion: serverVersionFrom({
+      version: "1.2.3",
+      workspaceName: "infra",
+    }),
+  });
+  assertStringIncludes(
+    html,
+    '<option value="demo-shop" selected="">demo-shop</option>',
+  );
+  assert(!html.includes(">infra<"));
+});
+
+Deno.test("Sidebar: the local hub's start page, with no workspace, shows no switcher", () => {
+  const html = render({
+    expanded: true,
+    local: true,
+    authMode: "none",
+    workspace: null,
+  });
+  assert(!html.includes("workspace-switcher"));
+});
+
+Deno.test("Sidebar: the collapsed rail hides the workspace name", () => {
+  const html = render({ workspace: "demo-shop" });
+  assert(!html.includes("demo-shop"));
+});
+
+Deno.test("Sidebar: the console variant shows Workspaces and Logout, and none of the repo's views", () => {
+  const html = renderToStaticMarkup(
+    <Sidebar
+      variant="console"
+      activeView="workspaces"
+      onNavigate={() => {}}
+      hostList={{ kind: "loading" }}
+      views={{ activity: false, access: false }}
+      hostRoot
+      authMode="oauth"
+      onLogout={() => {}}
+      collapsed
+      onToggleCollapsed={() => {}}
+      drawerOpen={false}
+      onCloseDrawer={() => {}}
+      themeStorage={() => new MemoryStorage()}
+      workspace={null}
+    />,
+  );
+  assertStringIncludes(html, ">Workspaces<");
+  assertStringIncludes(html, 'href="/dashboard/"');
+  assertStringIncludes(html, 'aria-current="page"');
+  assertStringIncludes(html, 'aria-label="Logout"');
+  assertStringIncludes(html, NAV_ICONS.workspaces);
+  for (
+    const repoView of [
+      ">Workflows<",
+      ">Executions<",
+      ">Schedules<",
+      ">Data<",
+      ">Vaults<",
+      ">System<",
+    ]
+  ) {
+    assert(!html.includes(repoView), `${repoView} is listed`);
+  }
+});
+
+Deno.test("Sidebar: the console variant lists Host after Workspaces, and marks the one shown", () => {
+  const consoleSidebar = (activeView: "workspaces" | "host") =>
+    renderToStaticMarkup(
+      <Sidebar
+        variant="console"
+        activeView={activeView}
+        onNavigate={() => {}}
+        hostList={{ kind: "loading" }}
+        views={{ activity: false, access: false }}
+        hostRoot
+        authMode="oauth"
+        onLogout={() => {}}
+        collapsed
+        onToggleCollapsed={() => {}}
+        drawerOpen={false}
+        onCloseDrawer={() => {}}
+        themeStorage={() => new MemoryStorage()}
+        workspace={null}
+      />,
+    );
+  const onHost = consoleSidebar("host");
+  assertStringIncludes(onHost, 'href="/dashboard/host"');
+  const entry = (label: string) => onHost.indexOf(`nav-label">${label}<`);
+  assert(entry("Workspaces") >= 0 && entry("Workspaces") < entry("Host"));
+  const current = /<a[^>]*aria-current="page"[^>]*>/.exec(onHost)?.[0] ?? "";
+  assertStringIncludes(current, 'href="/dashboard/host"');
+  const onWorkspaces = consoleSidebar("workspaces");
+  const currentThere =
+    /<a[^>]*aria-current="page"[^>]*>/.exec(onWorkspaces)?.[0] ?? "";
+  assertStringIncludes(currentThere, 'href="/dashboard/"');
+});
+
+Deno.test("Sidebar: the repo variant lists no Workspaces entry", () => {
+  const html = render({ expanded: true });
+  assertStringIncludes(html, ">Workflows<");
+  assert(!html.includes(">Workspaces<"));
+});
+
+Deno.test("Sidebar: the console variant lists Activity and Access only when the root says the caller may open them, in the design's order", () => {
+  const consoleSidebar = (
+    views: { activity: boolean; access: boolean },
+    activeView: "workspaces" | "activity" | "access" = "workspaces",
+  ) =>
+    renderToStaticMarkup(
+      <Sidebar
+        variant="console"
+        activeView={activeView}
+        onNavigate={() => {}}
+        hostList={{ kind: "loading" }}
+        views={views}
+        hostRoot
+        authMode="oauth"
+        onLogout={() => {}}
+        collapsed
+        onToggleCollapsed={() => {}}
+        drawerOpen={false}
+        onCloseDrawer={() => {}}
+        themeStorage={() => new MemoryStorage()}
+        workspace={null}
+      />,
+    );
+  const neither = consoleSidebar({ activity: false, access: false });
+  assert(!neither.includes(">Activity<"));
+  assert(!neither.includes(">Access<"));
+  const onlyAccess = consoleSidebar({ activity: false, access: true });
+  assert(!onlyAccess.includes(">Activity<"));
+  assertStringIncludes(onlyAccess, 'href="/dashboard/access"');
+
+  const both = consoleSidebar({ activity: true, access: true }, "activity");
+  const entry = (label: string) => both.indexOf(`nav-label">${label}<`);
+  assert(entry("Workspaces") >= 0);
+  assert(entry("Workspaces") < entry("Activity"));
+  assert(entry("Activity") < entry("Access"));
+  assert(entry("Access") < entry("Host"));
+  assertStringIncludes(both, NAV_ICONS.access);
+  const current = /<a[^>]*aria-current="page"[^>]*>/.exec(both)?.[0] ?? "";
+  assertStringIncludes(current, 'href="/dashboard/activity"');
 });

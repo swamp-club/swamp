@@ -113,3 +113,21 @@ Deno.test("Semaphore: release after abort does not double-count", async () => {
   sem.release();
   await pending;
 });
+
+Deno.test("Semaphore: tryAcquire takes a free permit and refuses when none is free", async () => {
+  const sem = new Semaphore(1);
+  assertEquals(sem.tryAcquire(), true);
+  assertEquals(sem.tryAcquire(), false);
+  let acquired = false;
+  const waiting = sem.acquire().then(() => acquired = true);
+  sem.release();
+  await waiting;
+  assertEquals(acquired, true);
+  assertEquals(
+    sem.tryAcquire(),
+    false,
+    "the released permit went to the waiter",
+  );
+  sem.release();
+  assertEquals(sem.tryAcquire(), true);
+});

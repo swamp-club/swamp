@@ -89,6 +89,7 @@ export {
   unpublishedSpecifiers,
   UNREADABLE_MODULE_REASON,
   withUnauditedCode,
+  withWrittenUrlImports,
 } from "./evaluate.ts";
 export { MAX_LOCKFILE_BYTES, parseDenoLockfile } from "./lockfile.ts";
 export {

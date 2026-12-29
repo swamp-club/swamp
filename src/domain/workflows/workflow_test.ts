@@ -17,7 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
+import { fromFileUrl, join } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
 import {
   isFilenameSafeName,
@@ -969,6 +975,100 @@ Deno.test("Workflow.fromData rejects an invalid trigger.catchUp", () => {
   );
 });
 
+Deno.test("Workflow.fromData parses trigger.timezone and exposes it as timezone", () => {
+  const workflow = Workflow.fromData({
+    ...createTestWorkflowData(),
+    inputs: undefined,
+    trigger: { schedule: "0 7 * * *", timezone: "Europe/Berlin" },
+  });
+  assertEquals(workflow.timezone, "Europe/Berlin");
+
+  const restored = Workflow.fromData(workflow.toData());
+  assertEquals(restored.timezone, "Europe/Berlin");
+});
+
+Deno.test("Workflow.timezone is undefined without trigger.timezone", () => {
+  const workflow = Workflow.fromData({
+    ...createTestWorkflowData(),
+    inputs: undefined,
+    trigger: { schedule: "0 7 * * *" },
+  });
+  assertEquals(workflow.timezone, undefined);
+});
+
+Deno.test("Workflow.fromData rejects trigger.timezone without trigger.schedule", () => {
+  const error = assertThrows(
+    () =>
+      Workflow.fromData({
+        ...createTestWorkflowData(),
+        inputs: undefined,
+        trigger: { timezone: "Europe/Berlin" },
+      }),
+    Error,
+  );
+  assertStringIncludes(
+    error.message,
+    "trigger.timezone requires trigger.schedule",
+  );
+});
+
+Deno.test("Workflow.fromData parses trigger.jitter and exposes it as jitter", () => {
+  const workflow = Workflow.fromData({
+    ...createTestWorkflowData(),
+    inputs: undefined,
+    trigger: { schedule: "0 7 * * *", jitter: 15 },
+  });
+  assertEquals(workflow.jitter, 15);
+  assertEquals(Workflow.fromData(workflow.toData()).jitter, 15);
+});
+
+Deno.test("Workflow.fromData rejects trigger.jitter without trigger.schedule", () => {
+  const error = assertThrows(
+    () =>
+      Workflow.fromData({
+        ...createTestWorkflowData(),
+        inputs: undefined,
+        trigger: { jitter: 15 },
+      }),
+    Error,
+  );
+  assertStringIncludes(
+    error.message,
+    "trigger.jitter requires trigger.schedule",
+  );
+});
+
+Deno.test("Workflow.fromData rejects a trigger.jitter that is not whole seconds from 1 to 3600", () => {
+  for (const jitter of [0, -1, 2.5, 3601, "15s"]) {
+    assertThrows(
+      () =>
+        Workflow.fromData(
+          {
+            ...createTestWorkflowData(),
+            inputs: undefined,
+            trigger: { schedule: "0 7 * * *", jitter },
+          } as Parameters<typeof Workflow.fromData>[0],
+        ),
+      Error,
+      undefined,
+      String(jitter),
+    );
+  }
+});
+
+Deno.test("Workflow.fromData rejects an unknown trigger.timezone", () => {
+  const error = assertThrows(
+    () =>
+      Workflow.fromData({
+        ...createTestWorkflowData(),
+        inputs: undefined,
+        trigger: { schedule: "0 7 * * *", timezone: "+02:00" },
+      }),
+    Error,
+  );
+  assertStringIncludes(error.message, "IANA time zone name");
+});
+
 Deno.test("Workflow.create creates workflow with trigger.inputs", () => {
   const workflow = Workflow.create({
     name: "scheduled-with-inputs",
@@ -1677,4 +1777,278 @@ Deno.test("Workflow.fromData: a job with fanOut and labels round-trips through t
   } as unknown as WorkflowInput);
   const again = Workflow.fromData(workflow.toData());
   assertEquals(again.jobs[0].fanOut, { offline: "fail", minWorkers: 2 });
+});
+
+const GUIDANCE = {
+  description: "Use when a member asks to roll back a release.",
+  body: "# Rollback\n\nConfirm the service with the member first.\n",
+};
+
+Deno.test("Workflow.fromData: keeps guidance through toData", () => {
+  const workflow = Workflow.fromData({
+    ...createTestWorkflowData(),
+    guidance: GUIDANCE,
+  } as WorkflowInput);
+  assertEquals(workflow.guidance, GUIDANCE);
+  assertEquals(workflow.toData().guidance, GUIDANCE);
+  assertEquals(Workflow.fromData(workflow.toData()).guidance, GUIDANCE);
+});
+
+Deno.test("Workflow.fromData: a workflow without guidance has none", () => {
+  const workflow = Workflow.fromData(createTestWorkflowData() as WorkflowInput);
+  assertEquals(workflow.guidance, undefined);
+  assertEquals(workflow.toData().guidance, undefined);
+});
+
+Deno.test("Workflow.fromData: refuses oversized guidance with a schema error", () => {
+  const error = assertThrows(
+    () =>
+      Workflow.fromData({
+        ...createTestWorkflowData(),
+        guidance: { description: "d", body: "a".repeat(32 * 1024 + 1) },
+      } as WorkflowInput),
+    WorkflowSchemaError,
+  );
+  assertStringIncludes(error.message, "guidance.body must be at most 32 KiB");
+});
+
+Deno.test("Workflow.create: refuses guidance without a description", () => {
+  assertThrows(() =>
+    Workflow.create({
+      name: "test-workflow",
+      jobs: [createTestJob("job1")],
+      guidance: { body: "text" } as unknown as typeof GUIDANCE,
+    })
+  );
+});
+
+Deno.test("Workflow.fromData: reads guidance written as YAML block scalars", () => {
+  const data = parseYaml(`
+id: 550e8400-e29b-41d4-a716-446655440000
+name: test-workflow
+guidance:
+  description: Use when a member asks to roll back a release.
+  body: |
+    # Rollback
+
+    Show \${{ inputs.service }} back to the member before you run it.
+jobs:
+  - name: job1
+    steps:
+      - name: step1
+        task:
+          type: model_method
+          modelIdOrName: test-model
+          methodName: run
+`) as WorkflowInput;
+  const workflow = Workflow.fromData(data);
+  assertStringIncludes(workflow.guidance?.body ?? "", "${{ inputs.service }}");
+});
+
+Deno.test("Workflow.withoutGuidance: drops guidance and keeps everything else", () => {
+  const workflow = Workflow.fromData({
+    ...createTestWorkflowData(),
+    description: "Rolls back",
+    tags: { team: "ops" },
+    vaults: ["ops"],
+    guidance: GUIDANCE,
+  } as unknown as WorkflowInput);
+  const stripped = workflow.withoutGuidance();
+  const { guidance: _dropped, ...rest } = workflow.toData();
+  assertEquals(stripped.guidance, undefined);
+  assertEquals({ ...stripped.toData(), guidance: undefined }, {
+    ...rest,
+    guidance: undefined,
+  });
+  assertEquals(workflow.guidance, GUIDANCE);
+});
+
+Deno.test("Workflow.withoutGuidance: returns the same workflow when it has none", () => {
+  const workflow = Workflow.fromData(createTestWorkflowData() as WorkflowInput);
+  assertEquals(workflow.withoutGuidance(), workflow);
+});
+
+Deno.test("Workflow garbageCollection: round-trips through toData", () => {
+  const workflow = Workflow.create({
+    name: "reconciler",
+    jobs: [createTestJob("main")],
+    garbageCollection: "14d",
+  });
+  assertEquals(workflow.garbageCollection, "14d");
+  const data = workflow.toData();
+  assertEquals(data.garbageCollection, "14d");
+  assertEquals(Workflow.fromData(data).garbageCollection, "14d");
+  assertEquals(workflow.withoutGuidance().garbageCollection, "14d");
+});
+
+Deno.test("Workflow garbageCollection: unset stays unset", () => {
+  const workflow = Workflow.fromData(
+    createTestWorkflowData() as unknown as WorkflowInput,
+  );
+  assertEquals(workflow.garbageCollection, undefined);
+  assertEquals(workflow.toData().garbageCollection, undefined);
+});
+
+Deno.test("Workflow garbageCollection: refuses a count, zero, a bad unit and an over-cap value", () => {
+  for (
+    const [value, message] of [
+      [10, "takes a duration like 14d"],
+      ["0d", "greater than zero"],
+      ["14x", "must be a duration"],
+      ["1001y", "at most 1000y"],
+    ] as const
+  ) {
+    const error = assertThrows(
+      () =>
+        Workflow.fromData({
+          ...createTestWorkflowData(),
+          garbageCollection: value,
+        } as unknown as WorkflowInput),
+      WorkflowSchemaError,
+    );
+    assertStringIncludes(error.message, message);
+  }
+});
+
+Deno.test("Workflow.fromSnapshot: every workflow file in the repo rebuilds equal to its schema-built self", async () => {
+  const root = fromFileUrl(new URL("../../../", import.meta.url));
+  const files: string[] = [];
+  for (
+    const dir of [
+      "verification",
+      "tools/swamp-eval/internal/efficiency/fixture/workflows",
+    ]
+  ) {
+    for await (const entry of Deno.readDir(join(root, dir))) {
+      if (entry.isFile && /^workflow-.*\.yaml$/.test(entry.name)) {
+        files.push(join(root, dir, entry.name));
+      }
+    }
+  }
+  assert(files.length > 0);
+  let checked = 0;
+  for (const path of files) {
+    const data = parseYaml(await Deno.readTextFile(path));
+    let workflow: Workflow;
+    try {
+      workflow = Workflow.fromData(data as WorkflowInput);
+    } catch {
+      continue;
+    }
+    assertEquals(Workflow.fromSnapshot(workflow.snapshot()), workflow, path);
+    checked++;
+  }
+  assert(checked > 0);
+});
+
+Deno.test("WorkflowObjectSchema: a refused cron schedule reports the same issue it always has", () => {
+  const result = WorkflowObjectSchema.safeParse({
+    id: "550e8400-e29b-41d4-a716-446655440000",
+    name: "bad-schedule",
+    trigger: { schedule: "not a cron expression" },
+    jobs: [],
+  });
+  assertEquals(result.success, false);
+  const issues = result.error!.issues.filter((issue) =>
+    issue.path.join(".") === "trigger.schedule"
+  );
+  assertEquals(
+    issues.map((issue) => ({
+      code: issue.code,
+      path: issue.path,
+      message: issue.message,
+    })),
+    [{
+      code: "custom",
+      path: ["trigger", "schedule"],
+      message: "Invalid cron expression",
+    }],
+  );
+});
+
+Deno.test("Workflow.declaresSignalKey: finds a key on a wait step or on trigger.signal, and no other", () => {
+  const data = createTestWorkflowData();
+  const waiting = Workflow.fromData(
+    {
+      ...data,
+      trigger: { signal: { key: "start" } },
+      jobs: [{
+        name: "main",
+        steps: [
+          {
+            name: "gate",
+            task: {
+              type: "wait_for_signal",
+              timeout: 60,
+              key: "approved",
+              schema: { type: "object", properties: {} },
+            },
+          },
+          {
+            name: "unkeyed",
+            task: {
+              type: "wait_for_signal",
+              timeout: 60,
+              schema: { type: "object", properties: {} },
+            },
+          },
+        ],
+      }],
+    } as unknown as Parameters<typeof Workflow.fromData>[0],
+  );
+  assert(waiting.declaresSignalKey("approved"));
+  assert(waiting.declaresSignalKey("start"));
+  assertEquals(waiting.declaresSignalKey("other"), false);
+  assertEquals(
+    Workflow.create({ name: "plain", jobs: [createTestJob("job1")] })
+      .declaresSignalKey("approved"),
+    false,
+  );
+});
+
+function workflowWithIgnoredTaskKeys(): Workflow {
+  return Workflow.fromData({
+    id: crypto.randomUUID(),
+    name: "ignored-task-keys",
+    guidance: { description: "For agents", body: "Run it." },
+    jobs: [{
+      name: "main",
+      steps: [{
+        name: "s",
+        task: {
+          type: "behavior",
+          behaviorType: "command/shell",
+          behaviorName: "probe-shell",
+          methodName: "execute",
+          tags: { team: "alpha" },
+          inputs: { run: "echo hi" },
+        },
+      }],
+    }],
+  } as unknown as WorkflowInput);
+}
+
+Deno.test("Workflow.fromData: keeps the task keys its schema dropped, and never writes them back", () => {
+  const workflow = workflowWithIgnoredTaskKeys();
+  assertEquals(workflow.ignoredTaskKeys.map((k) => k.path), [
+    "jobs[0].steps[0].task.tags",
+  ]);
+  const task = workflow.toData().jobs[0].steps[0].task as Record<
+    string,
+    unknown
+  >;
+  assertEquals("tags" in task, false);
+  assertEquals(Workflow.fromData(workflow.toData()).ignoredTaskKeys, []);
+});
+
+Deno.test("Workflow: the ignored task keys survive a snapshot and withoutGuidance, and a created workflow has none", () => {
+  const workflow = workflowWithIgnoredTaskKeys();
+  const rebuilt = Workflow.fromSnapshot(workflow.snapshot());
+  assertEquals(rebuilt, workflow);
+  assertEquals(rebuilt.ignoredTaskKeys, workflow.ignoredTaskKeys);
+  assertEquals(
+    workflow.withoutGuidance().ignoredTaskKeys,
+    workflow.ignoredTaskKeys,
+  );
+  assertEquals(Workflow.create({ name: "built-in-code" }).ignoredTaskKeys, []);
 });

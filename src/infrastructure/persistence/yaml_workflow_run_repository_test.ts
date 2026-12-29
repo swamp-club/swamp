@@ -34,12 +34,14 @@ import { YamlWorkflowRunRepository } from "./yaml_workflow_run_repository.ts";
 import { SCAN_CONCURRENCY, SEARCH_SCAN_SHARE } from "./scan_permits.ts";
 import {
   compactRunIndex,
+  dropRunIndexEntries,
   getIndexPath,
   INDEX_COMPACTION_FLOOR_BYTES,
   INDEX_SCHEMA_VERSION,
   markRunIndexesForRepair,
   readRunIndex,
   RUNS_INDEX_REPAIR_FILENAME,
+  statRecord,
   withIndexQueue,
   writeRunIndex,
 } from "./workflow_run_index.ts";
@@ -92,6 +94,7 @@ import {
   type ReadableSpan,
   withCapturedSpans,
 } from "../tracing/span_test_helpers.ts";
+import { SpanStatusCode } from "../tracing/mod.ts";
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const tempDir = await Deno.makeTempDir();
@@ -1235,6 +1238,82 @@ Deno.test("save: index entry includes triggerSource from run", async () => {
   });
 });
 
+function rejectedRun(workflow: Workflow): WorkflowRun {
+  const run = WorkflowRun.create(workflow);
+  run.start();
+  const step = run.getJob("job1")!.getStep("step1")!;
+  step.recordApprovalDecision({
+    approved: false,
+    decidedAt: new Date().toISOString(),
+  });
+  step.fail("Approval rejected");
+  run.getJob("job1")!.fail();
+  run.complete();
+  return run;
+}
+
+Deno.test("save: index entry marks a run stopped by a rejected approval, and only that run", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createTestWorkflow();
+    const rejected = rejectedRun(workflow);
+    await repo.save(workflow.id, rejected);
+    const errored = WorkflowRun.create(workflow);
+    errored.start();
+    errored.getJob("job1")!.getStep("step1")!.fail("boom");
+    errored.getJob("job1")!.fail();
+    errored.complete();
+    await repo.save(workflow.id, errored);
+
+    const runsDir = join(dir, ".swamp", "workflow-runs", workflow.id);
+    const index = await readRunIndex(runsDir);
+    assertEquals(index!.entries[rejected.id]?.status, "failed");
+    assertEquals(index!.entries[rejected.id]?.approvalRejected, true);
+    assertEquals(index!.entries[errored.id]?.status, "failed");
+    assert(!("approvalRejected" in index!.entries[errored.id]!));
+
+    const summaries = await repo.findAllSummariesFromIndex(workflow.id);
+    const byId = new Map(summaries.map((s) => [s.id, s]));
+    assertEquals(byId.get(rejected.id)?.approvalRejected, true);
+    assertEquals(byId.get(errored.id)?.approvalRejected, undefined);
+  });
+});
+
+Deno.test("findAllSummariesFromIndex: reads approvalRejected only when it is exactly true", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createTestWorkflow();
+    const run = rejectedRun(workflow);
+    await repo.save(workflow.id, run);
+
+    const runsDir = join(dir, ".swamp", "workflow-runs", workflow.id);
+    const index = await readRunIndex(runsDir);
+    await writeRunIndex(runsDir, {
+      [run.id]: { ...index!.entries[run.id]!, approvalRejected: "yes" },
+    });
+
+    const summaries = await repo.findAllSummariesFromIndex(workflow.id);
+    assertEquals(summaries.length, 1);
+    assertEquals(summaries[0].approvalRejected, undefined);
+  });
+});
+
+Deno.test("findAllSummariesFromIndex: a rebuild from records marks a rejected run an older entry left unmarked", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createTestWorkflow();
+    const run = rejectedRun(workflow);
+    await repo.save(workflow.id, run);
+
+    const runsDir = join(dir, ".swamp", "workflow-runs", workflow.id);
+    await Deno.remove(getIndexPath(runsDir));
+
+    const summaries = await repo.findAllSummariesFromIndex(workflow.id);
+    assertEquals(summaries.length, 1);
+    assertEquals(summaries[0].approvalRejected, true);
+  });
+});
+
 Deno.test("save: updates index entry on status change", async () => {
   await withTempDir(async (dir) => {
     const repo = new YamlWorkflowRunRepository(dir);
@@ -1389,6 +1468,63 @@ Deno.test("runIndexSnapshot: reuses the snapshot while the index and records are
     const settled = await repo.runIndexSnapshot(workflow.id);
     assertStrictEquals(await repo.runIndexSnapshot(workflow.id), settled);
     assertEquals(settled.runs.map((r) => r.summary.id), [run.id]);
+  });
+});
+
+Deno.test("runIndexSnapshot: keeps the empty snapshot of a workflow that has never run, and reloads once its first run is saved", async () => {
+  await withTempDir(async (dir) => {
+    let offset = 0;
+    const repo = new YamlWorkflowRunRepository(
+      dir,
+      undefined,
+      undefined,
+      undefined,
+      () => Date.now() + offset,
+    );
+    const workflow = createTestWorkflow();
+
+    const empty = await repo.runIndexSnapshot(workflow.id);
+    assertEquals(empty.size, 0);
+    assertStrictEquals(await repo.runIndexSnapshot(workflow.id), empty);
+
+    const run = WorkflowRun.create(workflow);
+    run.start();
+    await repo.save(workflow.id, run);
+    offset = 60_000;
+    const settled = await repo.runIndexSnapshot(workflow.id);
+    assertEquals(settled.runs.map((r) => r.summary.id), [run.id]);
+    assertStrictEquals(await repo.runIndexSnapshot(workflow.id), settled);
+  });
+});
+
+Deno.test("runIndexSnapshot: keeps the empty snapshot of a records directory with no records once its mtime is settled, and sees a record saved into it", async () => {
+  await withTempDir(async (dir) => {
+    let offset = 0;
+    const repo = new YamlWorkflowRunRepository(
+      dir,
+      undefined,
+      undefined,
+      undefined,
+      () => Date.now() + offset,
+    );
+    const workflow = createTestWorkflow();
+    await Deno.mkdir(runsDirOf(dir, workflow.id), { recursive: true });
+
+    // Just created: too recent to trust, so each read builds a new one.
+    const fresh = await repo.runIndexSnapshot(workflow.id);
+    assertEquals(fresh.size, 0);
+    assertNotStrictEquals(await repo.runIndexSnapshot(workflow.id), fresh);
+
+    offset = 60_000;
+    const empty = await repo.runIndexSnapshot(workflow.id);
+    assertEquals(empty.size, 0);
+    assertStrictEquals(await repo.runIndexSnapshot(workflow.id), empty);
+
+    const run = WorkflowRun.create(workflow);
+    run.start();
+    await repo.save(workflow.id, run);
+    const saved = await repo.runIndexSnapshot(workflow.id);
+    assertEquals(saved.runs.map((r) => r.summary.id), [run.id]);
   });
 });
 
@@ -1731,6 +1867,40 @@ Deno.test("findSummariesByStatus: rebuilds stale index", async () => {
   });
 });
 
+Deno.test("findSummariesByStatus: a pulled run is not left out when a save lands between the listing and the index read", async () => {
+  await withTempDir(async (dir) => {
+    const writer = new YamlWorkflowRunRepository(dir);
+    const reader = new YamlWorkflowRunRepository(dir);
+    const workflow = createTestWorkflow();
+    const runsDir = join(dir, ".swamp", "workflow-runs", workflow.id);
+    const suspend = async () => {
+      const run = WorkflowRun.create(workflow);
+      run.start();
+      run.suspend();
+      await writer.save(workflow.id, run);
+      return run;
+    };
+    const suspendedIds = async () =>
+      (await reader.findSummariesByStatus(workflow.id, "suspended"))
+        .map((s) => s.id).sort();
+
+    const pulled = await suspend();
+    assertEquals(await suspendedIds(), [pulled.id]);
+    await dropRunIndexEntries(dir, [
+      `workflow-runs/${workflow.id}/workflow-run-${pulled.id}.yaml`,
+    ]);
+    const saved = await suspend();
+    // the reader lists the records before the save writes its record, and
+    // reads the index after the save appends its line
+    const record = join(runsDir, `workflow-run-${saved.id}.yaml`);
+    await Deno.rename(record, `${record}.unlisted`);
+    await suspendedIds();
+    await Deno.rename(`${record}.unlisted`, record);
+
+    assertEquals(await suspendedIds(), [pulled.id, saved.id].sort());
+  });
+});
+
 Deno.test("findSummariesByStatus: an aborted signal stops a rebuild before it writes the index", async () => {
   await withTempDir(async (dir) => {
     const repo = new YamlWorkflowRunRepository(dir);
@@ -1825,7 +1995,7 @@ Deno.test("findLatestByWorkflowId: uses index without loading all runs", async (
     const runsDir = join(dir, ".swamp", "workflow-runs", workflow.id);
     const index = await readRunIndex(runsDir);
     assertNotEquals(index, null);
-    assertEquals(Object.keys(index!).length, 2);
+    assertEquals(Object.keys(index!.entries).length, 2);
 
     const latest = await repo.findLatestByWorkflowId(workflow.id);
     assertNotEquals(latest, null);
@@ -1882,6 +2052,42 @@ Deno.test("findGlobalByStatus: returns only runs matching the target status", as
     assertEquals(found.length, 1);
     assertEquals(found[0].run.id, running.id);
     assertEquals(found[0].run.status, "running");
+  });
+});
+
+Deno.test("findGlobalByStatus: finds the same runs with a live signal as without one", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createTestWorkflow();
+    const running = WorkflowRun.create(workflow);
+    running.start();
+    await repo.save(workflow.id, running);
+
+    const found = await repo.findGlobalByStatus(
+      "running",
+      undefined,
+      new AbortController().signal,
+    );
+
+    assertEquals(found.map((f) => f.run.id), [running.id]);
+  });
+});
+
+Deno.test("findGlobalByStatus: an aborted signal rejects with its reason", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createTestWorkflow();
+    const running = WorkflowRun.create(workflow);
+    running.start();
+    await repo.save(workflow.id, running);
+    const controller = new AbortController();
+    controller.abort(new DOMException("client went away", "AbortError"));
+
+    await assertRejects(
+      () => repo.findGlobalByStatus("running", undefined, controller.signal),
+      DOMException,
+      "client went away",
+    );
   });
 });
 
@@ -2688,6 +2894,49 @@ Deno.test("findGlobalById: repairs an index entry that disagrees with the record
   });
 });
 
+Deno.test("findGlobalById: a repaired entry is judged by the clock at its stat, not after a slow read (swamp-club#5016)", async () => {
+  await withTempDir(async (dir) => {
+    let past = false;
+    const repo = new YamlWorkflowRunRepository(
+      dir,
+      undefined,
+      undefined,
+      undefined,
+      () => past ? Date.now() + 60_000 : Date.now(),
+    );
+    const workflow = createTestWorkflow();
+    const run = WorkflowRun.create(workflow);
+    run.start();
+    await repo.save(workflow.id, run);
+    const path = repo.getPath(workflow.id, run.id);
+    const runningRecord = await Deno.readTextFile(path);
+    run.interruptOrphaned("test", []);
+    await repo.save(workflow.id, run);
+    await replaceRecord(repo, workflow.id, run, runningRecord);
+
+    // The second read of the record is the repair's own, after its first stat:
+    // the clock leaves the window there, as a slow read would.
+    const original = Deno.readTextFile;
+    let reads = 0;
+    Deno.readTextFile = (...args: Parameters<typeof original>) => {
+      if (String(args[0]) === path && ++reads === 2) past = true;
+      return original(...args);
+    };
+    try {
+      await repo.findGlobalById(run.id);
+    } finally {
+      Deno.readTextFile = original;
+    }
+
+    assert(past, "the repair read the record");
+    const index = await readRunIndex(
+      join(dir, ".swamp", "workflow-runs", workflow.id),
+    );
+    assertEquals(index?.entries[run.id]?.status, "running");
+    assertEquals(index?.entries[run.id]?.record, undefined);
+  });
+});
+
 Deno.test("findGlobalByStatus: repairs an entry the index lists under a status its record left", async () => {
   await withTempDir(async (dir) => {
     const repo = new YamlWorkflowRunRepository(dir);
@@ -2830,6 +3079,17 @@ Deno.test("verifyIndexes: a workflow with an unreadable record does not stop the
   });
 });
 
+/** a clock past the racy window, so a record saved by the test is fingerprinted */
+function settledRepo(dir: string): YamlWorkflowRunRepository {
+  return new YamlWorkflowRunRepository(
+    dir,
+    undefined,
+    undefined,
+    undefined,
+    () => Date.now() + 60_000,
+  );
+}
+
 async function saveRunningRuns(
   repo: YamlWorkflowRunRepository,
   workflow: Workflow,
@@ -2869,7 +3129,7 @@ Deno.test("verifyIndexes: writes no index whose entries all match their records 
 
 Deno.test("verifyIndexes: reads and fingerprints entries written without a fingerprint", async () => {
   await withTempDir(async (dir) => {
-    const repo = new YamlWorkflowRunRepository(dir);
+    const repo = settledRepo(dir);
     const workflow = createTestWorkflow();
     const runs = await saveRunningRuns(repo, workflow, 2);
     const indexDir = join(dir, ".swamp", "workflow-runs", workflow.id);
@@ -2936,6 +3196,66 @@ Deno.test("verifyIndexes: catches a record replaced with one of the same size an
       join(dir, ".swamp", "workflow-runs", workflow.id),
     );
     assertEquals(index?.entries[run.id]?.status, "pending");
+  });
+});
+
+Deno.test("verifyIndexes: catches a record rewritten in place with the same size and mtime in the second it was saved (swamp-club#3470)", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createTestWorkflow();
+    const [run] = await saveRunningRuns(repo, workflow, 1);
+    const path = repo.getPath(workflow.id, run.id);
+    const original = await Deno.stat(path);
+    if (original.mtime === null) return;
+    const content = await Deno.readTextFile(path);
+    const swapped = content.replace(/^status: running$/m, "status: pending");
+    assertNotEquals(swapped, content);
+    // Rewritten through the same inode, as cp -p or rsync --inplace -t would.
+    const file = await Deno.open(path, { write: true, truncate: true });
+    try {
+      await file.write(new TextEncoder().encode(swapped));
+    } finally {
+      file.close();
+    }
+    await Deno.utime(path, original.mtime, original.mtime);
+    const rewritten = await Deno.stat(path);
+    assertEquals(rewritten.size, original.size);
+    assertEquals(rewritten.ino, original.ino);
+
+    await repo.verifyIndexes();
+
+    const index = await readRunIndex(
+      join(dir, ".swamp", "workflow-runs", workflow.id),
+    );
+    assertEquals(index?.entries[run.id]?.status, "pending");
+  });
+});
+
+Deno.test("verifyIndexes: fingerprints an entry saved inside the racy window once the window has passed", async () => {
+  await withTempDir(async (dir) => {
+    const workflow = createTestWorkflow();
+    const indexDir = join(dir, ".swamp", "workflow-runs", workflow.id);
+    const [run] = await saveRunningRuns(
+      new YamlWorkflowRunRepository(dir),
+      workflow,
+      1,
+    );
+    const saved = await readRunIndex(indexDir);
+    // Windows reports no ctime, but a just-written mtime is racy as well.
+    assertEquals(saved?.entries[run.id]?.record, undefined);
+
+    const later = settledRepo(dir);
+    await later.verifyIndexes();
+    const healed = await readRunIndex(indexDir);
+    assert(healed?.entries[run.id]?.record, "entry has a fingerprint");
+
+    const indexPath = getIndexPath(indexDir);
+    const past = new Date("2020-01-01T00:00:00Z");
+    await Deno.utime(indexPath, past, past);
+    const before = await Deno.readTextFile(indexPath);
+    await later.verifyIndexes();
+    assertEquals((await Deno.stat(indexPath)).mtime?.getTime(), past.getTime());
+    assertEquals(await Deno.readTextFile(indexPath), before);
   });
 });
 
@@ -3017,6 +3337,107 @@ Deno.test("save: an entry is not fingerprinted against a record another writer r
       "running",
     );
   });
+});
+
+Deno.test("save: fingerprints the entry with the record it wrote", async () => {
+  await withTempDir(async (dir) => {
+    const repo = settledRepo(dir);
+    const workflow = createTestWorkflow();
+    const [run] = await saveRunningRuns(repo, workflow, 1);
+    run.complete();
+    await repo.save(workflow.id, run);
+
+    const entry = (await readRunIndex(localRunsDir(dir, workflow.id)))
+      ?.entries[run.id];
+    assertEquals(entry?.status, "failed");
+    assert(entry?.record, "entry has a fingerprint");
+    assertEquals(
+      entry.record,
+      await statRecord(repo.getPath(workflow.id, run.id)),
+    );
+  });
+});
+
+/**
+ * holds the index queue while the save of a completed run writes, then renames
+ * the file `replace` returns over the record, as another writer would
+ */
+async function saveAgainstRenamedRecord(
+  dir: string,
+  replace: (path: string, runningRecord: string) => Promise<string>,
+): Promise<
+  { repo: YamlWorkflowRunRepository; run: WorkflowRun; indexDir: string }
+> {
+  const repo = settledRepo(dir);
+  const workflow = createTestWorkflow();
+  const indexDir = localRunsDir(dir, workflow.id);
+  const [run] = await saveRunningRuns(repo, workflow, 1);
+  const path = repo.getPath(workflow.id, run.id);
+  const runningRecord = await Deno.readTextFile(path);
+  run.complete();
+
+  const release = Promise.withResolvers<void>();
+  const held = withIndexQueue(indexDir, () => release.promise);
+  const saving = repo.save(workflow.id, run);
+  try {
+    await waitFor(
+      async () => (await Deno.readTextFile(path)).includes("status: failed"),
+      "the save to write its record",
+    );
+    await Deno.rename(await replace(path, runningRecord), path);
+  } finally {
+    release.resolve();
+    await Promise.all([held, saving]);
+  }
+  return { repo, run, indexDir };
+}
+
+Deno.test("save: an entry is not fingerprinted against a record another writer renamed over it", async () => {
+  await withTempDir(async (dir) => {
+    const { repo, run, indexDir } = await saveAgainstRenamedRecord(
+      dir,
+      async (path, runningRecord) => {
+        const replacement = join(dirname(path), "replacement.tmp");
+        await Deno.writeTextFile(replacement, runningRecord);
+        return replacement;
+      },
+    );
+
+    assertEquals(
+      (await readRunIndex(indexDir))?.entries[run.id]?.record,
+      undefined,
+    );
+    await repo.verifyIndexes();
+    assertEquals(
+      (await readRunIndex(indexDir))?.entries[run.id]?.status,
+      "running",
+    );
+  });
+});
+
+Deno.test({
+  name:
+    "save: an entry is not fingerprinted against another file renamed over the record with its bytes and mtime",
+  // Windows reports no inode, so the save compares content there instead.
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withTempDir(async (dir) => {
+      const { run, indexDir } = await saveAgainstRenamedRecord(
+        dir,
+        async (path) => {
+          const written = await Deno.stat(path);
+          const replacement = join(dirname(path), "replacement.tmp");
+          await Deno.writeFile(replacement, await Deno.readFile(path));
+          await Deno.utime(replacement, written.atime!, written.mtime!);
+          return replacement;
+        },
+      );
+
+      const entry = (await readRunIndex(indexDir))?.entries[run.id];
+      assertEquals(entry?.status, "failed");
+      assertEquals(entry?.record, undefined);
+    });
+  },
 });
 
 Deno.test("verifyIndexes: a record whose body names another run is not rewritten each time", async () => {
@@ -3468,8 +3889,8 @@ Deno.test("YamlWorkflowRunRepository.deleteAllByWorkflowId: removes the repo-loc
 for (const missing of [true, false]) {
   Deno.test(`repairIndex: queued readers share one ${missing ? "rebuild" : "validation"} across repository instances (swamp-club#3857)`, async () => {
     await withTempDir(async (dir) => {
-      const repo = new YamlWorkflowRunRepository(dir);
-      const other = new YamlWorkflowRunRepository(dir);
+      const repo = settledRepo(dir);
+      const other = settledRepo(dir);
       const workflow = createTestWorkflow();
       const indexDir = localRunsDir(dir, workflow.id);
       const indexPath = getIndexPath(indexDir);
@@ -3884,7 +4305,7 @@ Deno.test("repairIndex: a shared parse failure reaches every reader and the next
 
 Deno.test("getValidatedIndex: a count mismatch reads only the records the index does not list", async () => {
   await withTempDir(async (dir) => {
-    const repo = new YamlWorkflowRunRepository(dir);
+    const repo = settledRepo(dir);
     const workflow = createTestWorkflow();
     const indexDir = join(dir, ".swamp", "workflow-runs", workflow.id);
     const runs = await saveRunningRuns(repo, workflow, 3);
@@ -3954,7 +4375,7 @@ Deno.test("getValidatedIndex: a count mismatch drops the entries of records that
 
 Deno.test("getValidatedIndex: a reader that counted before a save's entry landed reads no record and writes no index", async () => {
   await withTempDir(async (dir) => {
-    const repo = new YamlWorkflowRunRepository(dir);
+    const repo = settledRepo(dir);
     const workflow = createTestWorkflow();
     const indexDir = join(dir, ".swamp", "workflow-runs", workflow.id);
     const indexPath = getIndexPath(indexDir);
@@ -4411,9 +4832,71 @@ Deno.test("findAllSummariesByWorkflowId: a read_summaries span records the recor
   });
 });
 
-Deno.test("getValidatedIndex: a repair span records the records it reads and its queue wait", async () => {
+async function assertNoReadSummariesSpan(
+  repo: YamlWorkflowRunRepository,
+  workflowId: WorkflowId,
+): Promise<void> {
+  await withCapturedSpans(async (spans) => {
+    assertEquals(await repo.findAllSummariesByWorkflowId(workflowId), []);
+    assertEquals(await repo.findLatestByWorkflowId(workflowId), null);
+    assertEquals(await repo.findAllSummariesFromIndex(workflowId), []);
+    assertEquals((await repo.runIndexSnapshot(workflowId)).size, 0);
+    assertEquals(
+      await repo.findSummariesByStatus(workflowId, "suspended"),
+      [],
+    );
+    assertEquals(
+      await repo.findSummariesByStatus(workflowId, "running"),
+      [],
+    );
+    assertEquals(
+      spans.filter((s) => s.name === "swamp.workflow_runs.read_summaries"),
+      [],
+    );
+  });
+}
+
+Deno.test("YamlWorkflowRunRepository: a workflow with no runs directory emits no read_summaries span", async () => {
   await withTempDir(async (dir) => {
     const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createWorkflowWithId(crypto.randomUUID(), "never-run");
+    await assertNoReadSummariesSpan(repo, workflow.id);
+  });
+});
+
+Deno.test("YamlWorkflowRunRepository: a runs directory with no run records emits no read_summaries span", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createWorkflowWithId(crypto.randomUUID(), "no-records");
+    const runsDir = runsDirOf(dir, workflow.id);
+    await ensureDir(join(runsDir, "workflow-run-not-a-file.yaml"));
+    await Deno.writeTextFile(join(runsDir, "notes.txt"), "not a run");
+    await Deno.writeTextFile(join(runsDir, "workflow-run-x.yml"), "x: 1");
+    await assertNoReadSummariesSpan(repo, workflow.id);
+  });
+});
+
+Deno.test("YamlWorkflowRunRepository: a runs directory that cannot be listed still records a failed read_summaries span", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createWorkflowWithId(crypto.randomUUID(), "unlistable");
+    const runsDir = runsDirOf(dir, workflow.id);
+    await ensureDir(dirname(runsDir));
+    await Deno.writeTextFile(runsDir, "a file where the directory belongs");
+
+    await withCapturedSpans(async (spans) => {
+      await assertRejects(() => repo.findAllSummariesByWorkflowId(workflow.id));
+      const read = findSpan(spans, "swamp.workflow_runs.read_summaries");
+      assertEquals(read.attributes["workflow.id"], workflow.id);
+      assertEquals(read.attributes["workflow_runs.records_read"], 0);
+      assertEquals(read.status.code, SpanStatusCode.ERROR);
+    });
+  });
+});
+
+Deno.test("getValidatedIndex: a repair span records the records it reads and its queue wait", async () => {
+  await withTempDir(async (dir) => {
+    const repo = settledRepo(dir);
     const workflow = createWorkflowWithId(crypto.randomUUID(), "repair");
     const indexDir = runsDirOf(dir, workflow.id);
     const runs = await saveRunningRuns(repo, workflow, 3);
@@ -4729,7 +5212,7 @@ Deno.test("YamlWorkflowRunRepository.deleteOlderThan: keeps the index entry of a
 
 Deno.test("YamlWorkflowRunRepository.findAllSummariesFromIndex: records removed by an interrupted cleanup are dropped from the index without reading a record (swamp-club#3856)", async () => {
   await withTempDir(async (dir) => {
-    const repo = new YamlWorkflowRunRepository(dir);
+    const repo = settledRepo(dir);
     const workflow = createWorkflowWithId(crypto.randomUUID(), "interrupted");
     const indexDir = runsDirOf(dir, workflow.id);
     const { old, kept } = await saveRetentionHistory(dir, repo, workflow, 3, 5);
@@ -5472,6 +5955,56 @@ Deno.test("YamlWorkflowRunRepository.withdrawSettledStepStarts: keeps the start 
       );
     });
   }
+});
+
+Deno.test("YamlWorkflowRunRepository.isRunCommitted: false while the record's file is written and its commit is not", async () => {
+  await withTempDir(async (dir) => {
+    let stored: PutExpect = "absent";
+    let admitted = true;
+    const { markDirty, uow } = typedRecordingUnitOfWork();
+    const repo = new YamlWorkflowRunRepository(
+      dir,
+      undefined,
+      undefined,
+      markDirty,
+    );
+    const asked: string[] = [];
+    bindCommitLogEngine(markDirty, {
+      admitsKey: () => admitted,
+      storedVersion: (_partition: unknown, key: string) => {
+        asked.push(key);
+        return Promise.resolve(stored);
+      },
+    } as unknown as CommitLogEngine);
+    const workflow = createTestWorkflow();
+    const run = WorkflowRun.create(workflow);
+    const committed = () => repo.isRunCommitted(workflow.id, run.id);
+
+    stored = { sha256: "0".repeat(64) };
+    assertEquals(await committed(), false, "no record at all");
+    stored = "absent";
+    await runInUnitOfWork(uow, () => repo.save(workflow.id, run));
+    assertEquals(await committed(), false);
+    assertStringIncludes(asked[0], `workflow-run-${run.id}.yaml`);
+    stored = { sha256: "0".repeat(64) };
+    assertEquals(await committed(), true);
+
+    // a key the datastore leaves out is never committed
+    stored = "absent";
+    admitted = false;
+    assertEquals(await committed(), true);
+  });
+});
+
+Deno.test("YamlWorkflowRunRepository.isRunCommitted: off v3 the saved file is enough", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createTestWorkflow();
+    const run = WorkflowRun.create(workflow);
+    assertEquals(await repo.isRunCommitted(workflow.id, run.id), false);
+    await repo.save(workflow.id, run);
+    assertEquals(await repo.isRunCommitted(workflow.id, run.id), true);
+  });
 });
 
 Deno.test("YamlWorkflowRunRepository.withdrawSettledStepStarts: off v3 it withdraws nothing", async () => {
@@ -6487,5 +7020,155 @@ Deno.test("markRunIndexesForRepair: a run saved while the index is parked leaves
       running.map((found) => found.run.id).sort(),
       [first.id, later.id].sort(),
     );
+  });
+});
+
+async function saveCancelledRunId(
+  repo: YamlWorkflowRunRepository,
+  workflow: Workflow,
+): Promise<string> {
+  const run = WorkflowRun.create(workflow);
+  run.start();
+  run.endAsCancelled("test");
+  await repo.save(workflow.id, run);
+  return run.id;
+}
+
+Deno.test("YamlWorkflowRunRepository.deleteOlderThan: cutoffFor sets each workflow's cutoff, and undefined keeps its runs", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const target = createTestWorkflow();
+    const other = createTestWorkflow2();
+    const targetRun = await saveCancelledRunId(repo, target);
+    const otherRun = await saveCancelledRunId(repo, other);
+    const past = new Date(Date.now() - 60_000);
+    const future = new Date(Date.now() + 60_000);
+
+    const kept = await repo.deleteOlderThan(future, {
+      cutoffFor: (id) => id === target.id ? past : undefined,
+    });
+    assertEquals(kept.deletedRunIds, []);
+
+    const result = await repo.deleteOlderThan(past, {
+      cutoffFor: (id) => id === target.id ? future : undefined,
+    });
+    assertEquals(result.deletedRunIds, [targetRun]);
+    assertEquals(await repo.listRunIds(), new Set([otherRun]));
+  });
+});
+
+Deno.test("YamlWorkflowRunRepository.deleteOlderThan: a scope collects only the named workflows, on a dry run too", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const target = createTestWorkflow();
+    const other = createTestWorkflow2();
+    const targetRun = await saveCancelledRunId(repo, target);
+    const otherRun = await saveCancelledRunId(repo, other);
+    const running = WorkflowRun.create(target);
+    running.start();
+    await repo.save(target.id, running);
+    const cutoff = new Date(Date.now() + 60_000);
+    const scope = new Set([target.id.toUpperCase()]);
+
+    const preview = await repo.deleteOlderThan(cutoff, {
+      dryRun: true,
+      workflowIds: scope,
+    });
+    assertEquals(preview.deletedRunIds, [targetRun]);
+    assertEquals((await repo.listRunIds()).size, 3);
+
+    const result = await repo.deleteOlderThan(cutoff, { workflowIds: scope });
+    assertEquals(result.deletedRunIds, [targetRun]);
+    assertEquals(await repo.listRunIds(), new Set([otherRun, running.id]));
+  });
+});
+
+Deno.test("YamlWorkflowRunRepository.deleteOlderThan: a scoped call leaves another workflow's orphaned log", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const target = createTestWorkflow();
+    const other = createTestWorkflow2();
+    await saveCancelledRunId(repo, target);
+    const orphanDir = join(dir, ".swamp", "workflow-runs", other.id);
+    await ensureDir(orphanDir);
+    const orphanLog = join(
+      orphanDir,
+      `workflow-run-${crypto.randomUUID()}.log`,
+    );
+    await Deno.writeTextFile(orphanLog, "log");
+    const old = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    await Deno.utime(orphanLog, old, old);
+    const cutoff = new Date(Date.now() + 60_000);
+
+    await repo.deleteOlderThan(cutoff, { workflowIds: new Set([target.id]) });
+    assertEquals((await Deno.stat(orphanLog)).isFile, true);
+
+    await repo.deleteOlderThan(cutoff);
+    await assertRejects(() => Deno.stat(orphanLog), Deno.errors.NotFound);
+  });
+});
+
+Deno.test("YamlWorkflowRunRepository.deleteByIds removes only the named runs and skips ids with no record", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createTestWorkflow();
+    const runs = [];
+    for (let i = 0; i < 3; i++) {
+      const run = WorkflowRun.create(workflow);
+      run.start();
+      await repo.save(workflow.id, run);
+      runs.push(run);
+    }
+    const missing = crypto.randomUUID();
+
+    const removed = await repo.deleteByIds(workflow.id, [
+      runs[0].id,
+      missing,
+      "../escape",
+      runs[2].id,
+    ]);
+
+    assertEquals(removed, [runs[0].id, runs[2].id]);
+    const left = await repo.findAllByWorkflowId(workflow.id);
+    assertEquals(left.map((run) => run.id), [runs[1].id]);
+  });
+});
+
+Deno.test("runIndexSnapshot: deleteByIds drops the removed runs and keeps the rest", async () => {
+  await withTempDir(async (dir) => {
+    const repo = keepingRepo(dir);
+    const workflow = createTestWorkflow();
+    const kept = WorkflowRun.create(workflow);
+    kept.start();
+    await repo.save(workflow.id, kept);
+    const gone = WorkflowRun.create(workflow);
+    gone.start();
+    await repo.save(workflow.id, gone);
+    await settleRunIndex(dir, workflow.id);
+    assertEquals((await repo.runIndexSnapshot(workflow.id)).size, 2);
+
+    await repo.deleteByIds(workflow.id, [gone.id]);
+
+    const snapshot = await repo.runIndexSnapshot(workflow.id);
+    assertEquals(snapshot.runs.map((r) => r.summary.id), [kept.id]);
+  });
+});
+
+Deno.test("YamlWorkflowRunRepository.deleteAllByWorkflowId sweeps starts that outlived their records once every record is gone", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createTestWorkflow();
+    const run = WorkflowRun.create(workflow);
+    run.start();
+    await repo.save(workflow.id, run);
+    const runsDir = join(dir, ".swamp", "workflow-runs", workflow.id);
+    const strayStarts = join(runsDir, "starts", crypto.randomUUID());
+    await Deno.mkdir(strayStarts, { recursive: true });
+    await Deno.writeTextFile(join(strayStarts, "step.yaml"), "step: s1\n");
+    await repo.deleteByIds(workflow.id, [run.id]);
+
+    assertEquals(await repo.deleteAllByWorkflowId(workflow.id), 0);
+
+    await assertRejects(() => Deno.stat(runsDir), Deno.errors.NotFound);
   });
 });

@@ -25,6 +25,7 @@
 
 import { createHash } from "node:crypto";
 import { resolve } from "@std/path";
+import { ReplicaBridge } from "./litestream/replica_bridge.ts";
 import {
   type CustomDatastoreConfig,
   DEFAULT_SNAPSHOT_INTERVAL_MS,
@@ -46,6 +47,7 @@ import {
 } from "../../domain/datastore/datastore_format.ts";
 import {
   assertV3Hosting,
+  bridgesV3Replica,
   V3HostingUnsupportedError,
 } from "../../domain/datastore/v3_hosting.ts";
 import { litestreamAvailability } from "../../domain/datastore_v3/litestream_release.ts";
@@ -56,6 +58,7 @@ import {
   setV3BucketLockRoot,
 } from "../persistence/datastore_lock_target.ts";
 import { swampPath } from "../persistence/paths.ts";
+import { processRuntimeSlot } from "../runtime/process_runtime.ts";
 import { datastoreWriterLeaseStore } from "./datastore_writer_lease_store.ts";
 import { serveUpstreamAt } from "./serve_upstream_registry.ts";
 import { LITESTREAM_PIN } from "./litestream/litestream_pin.ts";
@@ -95,6 +98,8 @@ export interface V3BucketBinding {
   readonly controlPlane: WritableDatastoreControlPlaneStore;
   readonly replica: V3ReplicaSetting;
   readonly replicaPaths: V3ReplicaPaths | undefined;
+  /** present when the extension has no replica target: core ships the replica through storage() */
+  readonly bridge?: ReplicaBridge;
   readonly snapshotIntervalMs: number;
   /**
    * runs before this process takes the writer lease or makes its copy current,
@@ -139,8 +144,31 @@ export function v3ReplicatesAt(datastorePath: string): boolean {
 export function v3ControlPlaneAt(
   datastorePath: string,
 ): WritableDatastoreControlPlaneStore {
-  return v3BucketBindingAt(datastorePath)?.controlPlane ??
+  const store = v3BucketBindingAt(datastorePath)?.controlPlane ??
     new FileSystemControlPlaneStore(resolve(datastorePath));
+  const wrap = controlPlaneWrap().wrap;
+  return wrap === undefined ? store : wrap(store);
+}
+
+type ControlPlaneWrap = (
+  store: WritableDatastoreControlPlaneStore,
+) => WritableDatastoreControlPlaneStore;
+
+const controlPlaneWrap = processRuntimeSlot(
+  (): { wrap?: ControlPlaneWrap } => ({}),
+);
+
+/** every store v3ControlPlaneAt hands out passes through `wrap` until disposed */
+export function wrapV3ControlPlaneForTesting(
+  wrap: ControlPlaneWrap,
+): Disposable {
+  const slot = controlPlaneWrap();
+  slot.wrap = wrap;
+  return {
+    [Symbol.dispose]: () => {
+      slot.wrap = undefined;
+    },
+  };
 }
 
 export function v3BucketNamespacedStore(
@@ -187,6 +215,8 @@ export interface V3DatastoreLocation {
   readonly namespace?: string;
   readonly directories?: string[];
   readonly exclude?: string[];
+  /** model data files are owed and written when first read, never up front */
+  readonly lazyModelFiles?: boolean;
 }
 
 /**
@@ -212,7 +242,8 @@ function canonicalDir(path: string): string {
 
 /**
  * checks run in the order setup reports; resolves with the provider's own
- * replica, whatever the internal replica setting says
+ * replica, whatever the internal replica setting says, or undefined when core
+ * bridges the replica through the provider's storage()
  */
 export function assertV3BucketHost(
   provider: DatastoreProvider,
@@ -221,7 +252,7 @@ export function assertV3BucketHost(
     os: Deno.build.os,
     arch: Deno.build.arch,
   },
-): V3ReplicaSetting {
+): V3ReplicaSetting | undefined {
   assertV3Hosting(provider, datastoreType);
   const availability = litestreamAvailability(
     LITESTREAM_PIN,
@@ -234,6 +265,19 @@ export function assertV3BucketHost(
         `replicates through Litestream, and ${lowerFirst(availability.reason)}`,
     );
   }
+  return v3BucketReplicaOf(provider, datastoreType);
+}
+
+/**
+ * where a v3 bucket datastore's replica lives, undefined when it is bridged;
+ * needs no Litestream, so finding a local copy works on every platform
+ */
+export function v3BucketReplicaOf(
+  provider: DatastoreProvider,
+  datastoreType: string,
+): V3ReplicaSetting | undefined {
+  assertV3Hosting(provider, datastoreType);
+  if (bridgesV3Replica(provider)) return undefined;
   return resolveV3ProviderReplica(provider, datastoreType);
 }
 
@@ -243,6 +287,13 @@ function lowerFirst(text: string): string {
 
 export interface BindV3BucketOptions {
   readonly platform?: { readonly os: string; readonly arch: string };
+  /** a bridged datastore's identity, read from its control plane before binding */
+  readonly bridgeIdentity?: string;
+}
+
+/** the lineage root of a bridged datastore: its identity, never a local path */
+export function v3BridgedReplicaRoot(type: string, identity: string): string {
+  return `bridge:${type}:${identity}`;
 }
 
 export function bindV3BucketDatastore(
@@ -255,10 +306,15 @@ export function bindV3BucketDatastore(
   if (known !== undefined) return known;
   // the local root stays keyed on the root as written, so no existing copy
   // moves
-  const ownRoot = replicaRootOf(
-    assertV3BucketHost(provider, config.type, options.platform),
-  ).value;
-  const replica = resolveV3ReplicaSetting(provider, config.type);
+  const direct = assertV3BucketHost(provider, config.type, options.platform);
+  if (direct === undefined && options.bridgeIdentity === undefined) {
+    throw new Error(
+      `Internal error: the ${config.type} datastore replicates through its storage, and was bound without its identity`,
+    );
+  }
+  const ownRoot = direct === undefined
+    ? v3BridgedReplicaRoot(config.type, options.bridgeIdentity!)
+    : replicaRootOf(direct).value;
   const root = resolve(v3BucketLocalRoot(repoDir, ownRoot));
   const existing = bindings.get(root);
   if (existing !== undefined) {
@@ -287,6 +343,17 @@ export function bindV3BucketDatastore(
     throw new V3HostingUnsupportedError(config.type, ["storage()"]);
   }
   const storage = retryingStorage(providerStorage);
+  // beside the copy, never inside it: the copy's directory is datastore content
+  const bridge = direct === undefined
+    ? new ReplicaBridge({ storage, controlPlane }, `${root}-replica`)
+    : undefined;
+  const replica: V3ReplicaSetting = bridge === undefined
+    ? resolveV3ReplicaSetting(provider, config.type)
+    : v3ReplicaSetting() ??
+      { type: "file", path: bridge.localRoot, root: ownRoot };
+  const replicaPaths: V3ReplicaPaths | undefined = bridge === undefined
+    ? resolveV3ReplicaPaths(provider, config.type)
+    : { root: ownRoot, store: bridge.pathStore() };
   let confirming: Promise<void> | undefined;
   const binding: V3BucketBinding = {
     type: config.type,
@@ -295,7 +362,8 @@ export function bindV3BucketDatastore(
     storage,
     controlPlane,
     replica,
-    replicaPaths: resolveV3ReplicaPaths(provider, config.type),
+    replicaPaths,
+    ...(bridge !== undefined ? { bridge } : {}),
     snapshotIntervalMs: config.snapshotIntervalMs ??
       DEFAULT_SNAPSHOT_INTERVAL_MS,
     confirmMarker() {
@@ -368,6 +436,32 @@ export async function confirmV3BucketMarker(
   if (marker.format !== V3_DATASTORE_FORMAT) {
     throw new DatastoreFormatMismatchError(V3_DATASTORE_FORMAT, marker.format);
   }
+  if (marker.seed !== undefined && !allowedSeeds().has(marker.seed)) {
+    throw new V3DatastoreBeingSeededError(datastoreType, marker.seed);
+  }
+}
+
+export const V3_DATASTORE_BEING_SEEDED_CODE = "datastore_v3_being_seeded";
+
+export class V3DatastoreBeingSeededError extends UserError {
+  constructor(readonly datastoreType: string, readonly seed: string) {
+    super(
+      `This ${datastoreType} v3 datastore is being seeded by migration run ${seed}, and opens once the migration switches to it. Nothing was changed.`,
+      V3_DATASTORE_BEING_SEEDED_CODE,
+    );
+    this.name = "V3DatastoreBeingSeededError";
+  }
+}
+
+const allowedSeeds = processRuntimeSlot(() => new Set<string>());
+
+/**
+ * only the migration run that is seeding a datastore, and its verification,
+ * may open it while its marker names that run
+ */
+export function allowV3SeededDatastore(seedId: string): Disposable {
+  allowedSeeds().add(seedId);
+  return { [Symbol.dispose]: () => allowedSeeds().delete(seedId) };
 }
 
 export function resetV3BucketBindingsForTesting(): void {

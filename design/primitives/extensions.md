@@ -130,6 +130,42 @@ including on custom registries, and pause explicit-private publishing while
 rolling back to an older service. Public or omitted requests still work with
 older servers, including their old visibility-lookup fallback.
 
+## Minimum Swamp Version
+
+An extension can name the oldest swamp release it runs on with
+`minSwampVersion` in `manifest.yaml`. The value is a release version as
+`swamp version` prints it, without the `-sha` suffix: `YYYYMMDD.HHMMSS.PATCH`,
+for example `20261211.120000.0`. Push refuses any other form, and carries the
+field in the archive's manifest and in the push metadata. An extension without
+it behaves as before, in every path. A `null`, an empty string or a
+whitespace-only string means no minimum, as on the registry.
+
+A swamp older than the minimum refuses the extension with `swamp_too_old`. The
+message names the extension and its version, the minimum and the running
+swamp:
+
+- Pull, install, update and auto-resolve refuse it when the archive's manifest
+  is read, before anything is written. A dependency is refused the same way; its
+  parent then rolls forward as it does for any failed dependency.
+- An extension already pulled is refused when its code would load for use: a
+  run of one of its types fails with `swamp_too_old`. Indexing still records its
+  types, so the refusal names the extension rather than reporting an unknown
+  type or a broken bundle, and commands that never load it print nothing.
+  The installed manifest is read at each such load, so a long-lived process
+  sees a later pull or update. Indexing in-process, without a bundle prober,
+  still imports the bundle to learn its type name, so its top-level code runs;
+  none of its methods do.
+- An extension that attaches to another type and is refused leaves that type as
+  if the extension were not installed.
+
+A development build, one whose version has no `-sha.` stamp, is never refused:
+its version is the source tree's fixed past stamp, so comparing it would refuse
+every extension that declares a minimum.
+
+The running version is checked against the extension's own manifest, so the
+registry need not understand the field. Binaries released before this field
+existed drop it from the manifest and cannot refuse anything.
+
 ## Release Channels
 
 Extensions have three release channels with a strict promotion order:
@@ -160,9 +196,13 @@ the archive bytes and checksum stay the same.
 Before uploading, push runs the registry checks: authentication, collective
 membership, reserved collective (`@swamp`, `@si` need the registry's own word
 on membership), private entitlement when the intent is private, and version
-exists. The version check asks the versions endpoint for every channel, because
-a version is unique across them. A rejected key fails authentication; it never
-falls back to the username.
+exists. The version check, and promote's lookup of where a version lives, ask
+the registry for that one version (`GET /api/v1/extensions/{name}@{version}`),
+which answers on whatever channel the version is published, yanked or not,
+because a version is unique across channels; a 404 means it is not published.
+Pull still pages the versions listing across every channel to find several
+versions at once. A rejected key fails authentication; it never falls back to
+the username.
 
 Private entitlement is decided from the `collectiveEntitlements` the same
 whoami call returns (Lab #1544), never from a cached plan. The entry read is
@@ -244,8 +284,9 @@ parsing and the account gate) leaves exactly one document on stdout.
 `extension quality` packages through the same prepare phase, on a cache hit
 too, but skips the registry checks and makes no registry call. It runs the
 local gates in `collect` mode (`localGates`): each failed gate (content
-collectives, the additionalFiles allowlist, safety, dependency trust,
-skills, fmt/lint, upgrade chain, review errors, archive size) is recorded
+collectives, the additionalFiles allowlist, safety, source syntax, workflow
+schema, dependency trust, skills, fmt/lint, upgrade chain, review errors,
+archive size) is recorded
 instead of thrown, files a check rejected (hidden, symlink, disallowed type,
 oversized, unreadable, disallowed additionalFiles) are left out of the
 archive (never copied into it), and the rubric is scored and printed beside
@@ -254,13 +295,20 @@ fmt, lint and review would read a symlink's target and quote it. Such an
 archive is never cached or uploaded. A push enforces: the first failure
 throws.
 
-The rubric runs `deno doc` on the archive as the registry does, with the
-author's config stripped. When the source does not resolve (a bare import
-that ships as written, a module missing from the archive), the failure is
-scored the way the registry scores it (swamp-club#3370), not thrown: lint is
-skipped, the documentation factors score 0, and `docAnalysisError` names
-what did not resolve. Quality then fails; a bare-specifiers finding, when
-there is one, is the reason given.
+The workflow schema gate loads every packaged workflow through
+`Workflow.fromData` and refuses one that does not parse or fails the schema,
+naming the file and the failing key. It checks against the pushing binary's
+schema only, so a key a newer swamp added (such as `guidance`) passes even
+though an older swamp refuses it; serve logs each extension workflow it
+cannot load once, naming the file and the reason.
+
+The rubric measures documentation by parsing the archive's own source, with
+no subprocess and no dependency download (swamp-club#5493): module docs carry
+an `@module` tag, a declaration is documented by the last JSDoc before its
+statement, and re-exports are followed only between files inside the
+archive. An entrypoint that cannot be read or parsed is scored, not thrown:
+the documentation factors score 0, `docAnalysisError` names the file, and
+quality fails.
 
 The rubric and every rule it rests on live in the
 `@swamp-club/extension-scoring` package (`packages/extension-scoring`,
@@ -268,16 +316,16 @@ swamp-club#3781), which swamp builds from source as a workspace member and the
 registry imports from JSR: the factor table and `composeScore`, the archive
 layout rules (README and LICENSE names matched exactly against a listing,
 entrypoints always prefixed with their kind directory, the manifest-root search,
-the `deno doc` arguments), the SPDX license policy, the secret-docs detector and
-the files it reads, the dependency audit's extraction, resolution, record and
-evaluation, and the doc-failure describer. Swamp keeps only the I/O around it:
-extracting the archive, running `deno doc`, reading files and fetching from npm,
-OSV and JSR. The package ships the vectors both sides test against
-(`vectors/*.json`) and stays pure TypeScript with no runtime APIs, which
-`integration/extension_scoring_package_rules_test.ts` enforces. A rule change
-that can move a score bumps `RUBRIC_VERSION` (v5 is the first shared rubric; v6, swamp-club#3970, frees a locked range of the loose point).
-`swamp extension quality --isolated` runs `deno doc` with an empty cache and a
-minimal environment, as the registry does.
+the documentation measure), the SPDX license policy, the secret-docs detector
+and the files it reads, and the dependency audit's extraction, resolution,
+record and evaluation. Swamp keeps only the I/O around it: extracting the
+archive, reading files and fetching from npm, OSV and JSR. The package ships
+the vectors both sides test against (`vectors/*.json`) and stays pure TypeScript
+with no runtime APIs, which `integration/extension_scoring_package_rules_test.ts`
+enforces. A rule change that can move a score bumps `RUBRIC_VERSION` (v5 is the
+first shared rubric; v6, swamp-club#3970, frees a locked range of the loose
+point; v7, swamp-club#5493, measures documentation from source).
+`swamp extension quality --isolated` is accepted and has no effect.
 
 The package cache (`.swamp/cache/packages/<hash>/`) records the swamp
 version that wrote each entry and is reused only by that version, because a
@@ -343,6 +391,10 @@ conflict document carries `name`, `current`, `incoming` (each `{version,
 channel, publishedChannel}`), `change` and `channelChanged`, and a successful
 pull's first document carries `channel`, `publishedChannel`, `previous`,
 `change` and `channelChanged`.
+
+Pull keeps the archive's `dependency-audit.json` beside the installed extension,
+read-only like `manifest.yaml` and listed in the lockfile entry, after checking
+it against the bundles as before. An archive without one installs as before.
 
 ### Search and Versions
 
@@ -494,7 +546,9 @@ read makes an initial attempt plus at most five retries, waiting 1s, 2s, 4s, 8s
 and 16s with up to 25% jitter (or the Retry-After when longer), with a 15s
 timeout per attempt and 150s in total (room for two capped Retry-After waits); an
 archive download gets 120s per attempt
-and 300s in total, and its fetch and body read are retried together. One loop,
+and 300s in total, and its fetch and body read are retried together. Every
+other registry read buffers its body inside the attempt too, so a connection
+lost mid-body is retried as a connection failure. One loop,
 one retry count and one total budget cover every kind of failure, so rate-limit
 and transient retries never multiply. Writes — push, upload, confirm, yank,
 deprecate, promote — are never retried, nor are other statuses or a caller's
@@ -506,8 +560,11 @@ swamp-club's `whoami` retries the same way, with the same ceiling and budget, as
 not fail them. A 401 is an answer and is not retried. What runs ahead of every
 command asks once, so commands stay fast when swamp-club is unreachable: the
 auth gate's identity check (`verifyIdentity`) and startup scope resolution
-(`whoami` with `retry: false`). swamp-club's other requests keep a single
-attempt.
+(`whoami` with `retry: false`). swamp-club's other reads that a user's command
+waits on retry the same way: issue get and search, the quest passes, the
+collective token list, and inbox list and get. swamp-club's writes keep a single
+attempt, as do the inbox summary and account-notice polls, which run behind
+every command and are bounded by its signal.
 
 Before each wait one warning names the service, request, reason, wait and count,
 for example
@@ -593,16 +650,27 @@ Two more optional fields appear whether or not enrichment ran
 - `onDiskVersion` is present when the version in the extension's on-disk
   manifest differs from the version the lockfile pins, so the loaded code is not
   what the lockfile pins. Log mode shows `(on disk vX)` on the row, then a
-  remedy line.
+  remedy line. `findStalePulledExtensions`
+  (`src/infrastructure/persistence/installed_entries.ts`) applies the same rule
+  for the startup warning, which names each such extension with both versions
+  and `swamp extension install`, or the reinstall paths for an auto-resolved
+  one. Like the missing-files warning it runs once per process at startup, so a
+  teammate's pin bump warns on every command until this checkout runs install.
+  Both need a resolved managed config base; while an extension-backed datastore
+  cannot resolve, only its own extension is checked, from the in-repo lockfile,
+  and the remedy is `swamp extension pull <name>@<pin> --force`, since install
+  refuses until the base resolves.
 - `autoResolved: true` marks an entry that comes only from the transitional
   in-repo auto-resolve lockfile, not the team's. Log mode shows
   `(auto-resolved)` on the row. `update`, `rm` and `install` act on the team's
   lockfile only, so they do not see such an entry. It is never checked for
   updates (no `latestVersion` or `updateStatus`), and log mode ends with a
-  footer saying `update` and `rm` do not manage it. Until swamp-club#2495, it is
-  repaired by deleting what it installed so the auto-resolver reinstalls it;
-  `extension pull` would pin it in the team's lockfile. Once its directory and
-  source files are all gone it is not listed, since it awaits that reinstall.
+  footer saying it is recorded in this checkout only. A row whose collective
+  the repo trusts (`trust: "repo"`) names the share command,
+  `swamp extension pull <name>@<version> --force`, and says when that
+  overwrites local edits (`localEdits`); a `trust: "login"` row stays local.
+  Once its directory and source files are all gone it is not listed, since it
+  awaits reinstall on next use.
 - `removeToReinstall` accompanies `autoResolved`: the repo-relative paths to
   delete for that reinstall, namely the extension's directory and any pulled
   skill dirs it tracks. A skill dir another extension also claims is shared,
@@ -615,11 +683,39 @@ Two more optional fields appear whether or not enrichment ran
   its files do. Log mode shows `(absent on disk)` or `(truncated on disk)` on
   the row and a footer naming `swamp extension install`. An absent entry the
   auto-resolver reinstalls on next use also carries `installsOnNextUse: true`,
-  shows `(absent on disk, installed on next use)` and is left out of that
-  footer, matching doctor, which reports it as advisory. The classification is
+  shows `(absent on disk, installed when one of its behavior types is next
+  needed)` and is left out of that footer, matching doctor, which reports it as
+  advisory. Only resolving one of the extension's behavior types installs it: a
+  workflow lookup and `type describe` never do. A managed-config serve
+  restores the team-pinned ones at boot instead. The classification is
   `findMissingPulledExtensions`
   (`src/infrastructure/persistence/installed_entries.ts`), the same one the
   startup warning and `doctor extensions` use.
+
+`--packages` adds the packages inside each installed extension (`packages` on
+each entry) and inside the repository's own extension code (`local`), read from
+disk only, so it works offline and for every existing install
+(`src/infrastructure/persistence/installed_extension_packages.ts`). The bundles
+are the source: each built bundle keeps a module comment per module, which names
+the registry, package and exact version of every package it holds, indirect ones
+included. The installed sources mark which packages the extension imports
+directly (`direct`). A `dependency-audit.json` kept by pull adds `locked` for the
+packages it records, which are the direct imports, and code from URLs or git
+(`otherCode`). zod is never listed, since swamp externalizes it and supplies
+its own. `completeness` is `complete` only when the extension is on disk, every
+kind of its code has a built bundle, every bundle was read and every dependency
+module in it was read as a package at a known version; otherwise it names the
+worst gap: `not-installed`, `bundle-missing`, `bundle-unreadable`,
+`no-module-comments`, `modules-unrecognised` or `versions-unknown`. So a
+`complete` empty list always means none. A package from a hoisted
+`node_modules` path carries no version, takes the installed one from a kept
+record, and is otherwise listed by name in `unversioned`.
+Every value is the extension author's text: names and versions outside the npm
+and JSR grammar are dropped and counted in `unrecognised`, reads stay inside the
+install directory without following links and are size-capped, and log output
+escapes control characters. `--packages` reads this checkout only, so it is
+refused whenever the command would route to a serve, by `--server` or
+implicitly.
 
 ### `swamp extension outdated`
 
@@ -742,6 +838,9 @@ which keeps working unchanged:
   `swamp extension search --content-type behaviors` asks the registry for
   `models` (swamp-club#3410). A list that names both collapses to one
   `models`; a list without the behavior spelling is kept as typed.
+  `--content-type` takes every kind an extension can ship
+  (`EXTENSION_CONTENT_TYPES`), with `audit-sinks` for `auditSinks` and
+  `event-sources` for `eventSources`.
   `behaviours` is not a synonym and is refused naming the value.
 - **Directory.** `extensions/behaviors/` loads beside `extensions/models/`
   only while the models directory is the default. Once `SWAMP_MODELS_DIR`,
@@ -789,7 +888,7 @@ and how to package them.
 - `name`: scoped name (`@collective/name`).
 - `version`: CalVer version string.
 - At least one of `models` (or `behaviors`), `workflows`, `vaults`,
-  `datastores`, `reports`, `webhooks` or `skills`.
+  `datastores`, `reports`, `webhooks`, `auditSinks`, `eventSources` or `skills`.
 
 ### Path Safety
 
@@ -829,15 +928,19 @@ check rejects, since it refuses any tar entry containing `..` or starting with
   etc.). Always resolved relative to the manifest's own directory.
 - `platforms`: supported platform identifiers (e.g.,
   `["darwin-aarch64", "linux-x86_64"]`). Informational only; shown during pull.
+- `minSwampVersion`: the oldest swamp release this extension runs on. See
+  "Minimum Swamp Version" above.
 - `labels`: categorization labels (e.g., `["aws", "kubernetes"]`), at most
   `MAX_LABELS = 20` (`src/domain/extensions/extension_manifest.ts`).
 - `dependencies`: extension names (`@collective/name`) this extension needs.
-  They are pulled automatically.
+  They are pulled automatically. They grant nothing at runtime:
+  `context.runModel()` may call any installed behavior.
 
 A pulled manifest is another author's, so `parseExtensionManifest` bounds it
 before it parses anything (swamp-club#3862). The file may be at most
 `MAX_MANIFEST_BYTES` (1 MiB). Each list (`models`, `behaviors`, `workflows`,
-`vaults`, `drivers`, `datastores`, `reports`, `webhooks`, `skills`, `include`,
+`vaults`, `drivers`, `datastores`, `reports`, `webhooks`, `auditSinks`, `eventSources`,
+`skills`, `include`,
 `additionalFiles`, `binaries`, `platforms` and `dependencies`) may hold at most
 `MAX_MANIFEST_LIST_ENTRIES` (1000) entries. A refusal lists at most
 `MAX_REPORTED_MANIFEST_ISSUES` (20) issues, then a count of the rest.
@@ -918,12 +1021,40 @@ matching kind directory.
 ### Source Path Resolution
 
 A relative `path` in `.swamp-sources.yaml` is relative to the swamp repository
-directory, the same base the duplicate check against default extension
-directories in `extension source add` assumes. In a linked git worktree it
-resolves against the repository's counterpart in the main checkout
-(`resolveSourceBaseDirs`), so a worktree mounts the same sibling sources as the
-main checkout (swamp-club#1174). For a repository at the git root the two are
-the same directory.
+directory (the one holding `.swamp.yaml`), not the git root. The duplicate check
+against default extension directories in `extension source add` assumes the same
+base, and compares the real directories, so a trailing slash, an absolute path or
+a symlink to a default directory is refused too. For a repository at the git
+root the two are the same directory. A shared folder at the git root of a
+monorepo is reached from a nested repository with a `../` path.
+
+Resolution happens in two steps (`resolveSourceBaseDirs`, `expandSourcePaths`):
+
+1. The path resolves against the repository's place under the git common dir's
+   parent. In a linked worktree that is the repository's counterpart in the
+   main checkout, so a worktree mounts the same sibling sources as the main
+   checkout (swamp-club#1174). For an ordinary checkout it is the repository
+   itself, and nothing else happens.
+2. When the repository sits in a different checkout from that parent (a linked
+   worktree, a submodule, a separate git dir), the checkout's own copy of each
+   resolved path is mounted just before it whenever that copy is a folder
+   (`overlayWorkingTree`). The main path stays mounted behind it, unless it does
+   not exist. A glob keeps every match from step 1 in its order, each preceded
+   by its copy, then adds matches only the checkout has. A path leaving the
+   parent has no copy and resolves as in step 1.
+
+Mounts load in order and an earlier mount wins a type conflict, so a branch's
+edits to a source load in its worktree, a source only that branch has can be
+added and loaded, and everything step 1 mounts still loads behind it: an
+untracked or generated file in the main checkout's copy, an uninitialised
+submodule's contents, an extension the branch's copy lacks. One consequence: an
+extension the branch deleted still loads from the main checkout, as it did
+before swamp-club#5197, when a worktree always loaded only the main checkout's
+copy.
+
+A repository run with `--repo-dir` (or `SWAMP_REPO_DIR`) pointing at the main
+checkout, as when a worktree holds only code, resolves from the main checkout
+and never reaches step 2.
 
 Releases from swamp-club#1174 until swamp-club#4027 resolved relative paths
 against the git root even when the swamp repository sat below it, so `..` from
@@ -1029,6 +1160,12 @@ dependency graph exists. Zod stays external so extensions share swamp's zod
 instance, which schema `instanceof` checks require. Dynamic `import()` is not
 supported; all imports must be static and top-level. Bundles are JavaScript
 files stored next to their sources under `bundles/`.
+
+Several processes can bundle one source at once, so the bundle cache is only
+written by replacing the whole file: a reader sees the old bundle or the new
+one, never part of one. A cached bundle that does not parse, or has no exports,
+is rebuilt from its source once. If that fails, the error names the source and
+the cause (`src/domain/extensions/bundle_file.ts`).
 
 **Specifier kinds:** `deno bundle` handles `npm:`, `jsr:` and
 `https:` natively and alike. All are inlined, cached by Deno's module cache, and
@@ -1185,6 +1322,20 @@ extension loader, which never calls it, is unchanged.
   import-map target from the graph (`jsrDistTag` in `specifier.ts`) and
   refuses one naming a tag before bundling, with the fix: drop the tag (an
   unpinned `jsr:` import ships pinned exact) or pin a version.
+- **Ranges Deno cannot load.** In an `npm:` or `jsr:` specifier Deno loads an
+  exact version, a caret, a tilde or an x-range, but not a comparator
+  (`=1.2.3`, `>=1.0.0 <2`), hyphen or `||` range (`unloadableRangeVersion` in
+  `specifier.ts`). Push names the range and the forms Deno accepts at the two
+  places such an import already failed, and nowhere else. A static value
+  import, which the bundler would fail on its percent-encoded target, is
+  refused before bundling (`unloadablePackageImportsOf` in the graph reader
+  lists the `deno info` module errors of `code` targets; a dynamic import is
+  left to the dynamic-import refusal). An import site the bundler erases, such
+  as `import type`, reaches pinning, which names the range instead of asking
+  for a lock that Deno would never write. A `/// <reference types>` directive,
+  a `@ts-types` pragma and a zod import are never pinned, and ship as written;
+  a zod value import is left to the bundler, which externalizes a zod 4
+  range. An import from a remote module keeps the bundler's error.
 - **deno.json beside package.json.** A Deno config wins, and the graph read
   that names the bundle's versions also reads `node_modules/` when Deno does,
   so a bare import that resolves to an installed copy ships, bundles and is
@@ -1249,13 +1400,16 @@ Because of bootstrap order it always uses the local path: it loads the
 datastore extensions that configure the resolver. Without a resolver (e.g.
 during `repo init` or in tests), loaders fall back to the local `.swamp/` path.
 
-### Vaults, Datastores, Reports, and Webhooks
+### Vaults, Datastores, Reports, Webhooks, Audit Sinks, and Event Sources
 
-Vault, datastore, report and webhook entry points are bundled like behaviors.
+Vault, datastore, report, webhook, audit sink and event source entry points are
+bundled like behaviors.
 Each gets a compiled `.js` file in its `-bundles/` directory (`vault-bundles/`,
-`datastore-bundles/`, `report-bundles/`, `webhook-bundles/`). Local imports are
+`datastore-bundles/`, `report-bundles/`, `webhook-bundles/`, `audit-sink-bundles/`,
+`event-source-bundles/`). Local imports are
 followed as for behaviors, wherever they live. The install-time `KIND_DIRS`
-array covers `["models", "vaults", "datastores", "reports", "webhooks"]`.
+array covers `["models", "vaults", "datastores", "reports", "webhooks",
+"auditSinks", "eventSources"]`.
 
 Each bundle's export is validated against a Zod schema:
 
@@ -1269,11 +1423,25 @@ Each bundle's export is validated against a Zod schema:
   optional `configSchema`, and `createHandler`. `createHandler` returns the
   handler for `swamp serve` webhook endpoints whose scheme is the type (see
   [serve](serve.md))
+- **Audit sinks**: `export const auditSink` with `type`, `name`,
+  `description`, optional `configSchema`, and `createSink`. `createSink`
+  returns the writer for an `audit.sinks` entry of that type (see
+  [Extension sinks](../enablers/serve-audit.md#extension-sinks)). The type must
+  start with `@`. Push requires `minSwampVersion` in a manifest with
+  `auditSinks`: a swamp without the kind ignores the key and would install an
+  extension that does nothing
+- **Event sources**: `export const eventSource` with `type`, `name`,
+  `description`, optional `configSchema`, and `create`. `create` returns the
+  object whose `run` emits an external system's events (see
+  [event sources](../enablers/event-sources.md)). The type must start with `@`,
+  and push requires `minSwampVersion`, as for audit sinks. Swamp loads, checks
+  and lists these types; nothing runs them yet
 
 ### Collective Validation
 
 Push checks that all content (behavior types, vault types, workflow names,
-datastore types, report names, webhook types) uses the extension name's
+datastore types, report names, webhook types, audit sink types, event source
+types) uses the extension name's
 collective, so an extension cannot register types under another collective.
 
 ### Workflows
@@ -1345,7 +1513,7 @@ source-mode callers get the absolute path and a pointer to the manifest entry.
 ## Import Resolution
 
 When packaging, the CLI reads each entry point's module graph (behavior, vault,
-datastore, report or webhook) with `deno info`, under the same project config
+datastore, report, webhook, audit sink or event source) with `deno info`, under the same project config
 `deno bundle` uses, so the archive's source copy holds every local module the
 bundle was built from (swamp-club#3376). That covers static, side-effect, type
 and literal dynamic imports, and JSON, text or bytes imports, wherever the
@@ -1464,7 +1632,8 @@ through the `checkBundle` scan, only when:
 Workers still build their own self-contained bundle, with zod inlined, from the
 registered source (`createBundleSourceFactory`), since no host provides zod
 there. Its top-level versions are the pinned ones; transitive versions resolve
-fresh.
+fresh. Each attached behavior add-on file is bundled the same way and ships
+beside the type it extends (see `design/enablers/remote-execution.md`).
 
 ### Pull scans the bundles that run
 
@@ -1637,8 +1806,8 @@ package.json declares for the package (`dependencies`, then
 `deno install` layouts resolve the same way.
 
 The registry's dependency scan then audits these imports as `npm:`/`jsr:`
-specifiers, `deno doc` resolves them so the extension is scored, and a pulled
-extension's source rebundles without the author's config.
+specifiers, and a pulled extension's source rebundles without the author's
+config.
 
 ## Per-Subdirectory Extension Identity
 
@@ -1707,6 +1876,11 @@ path ran (swamp-club#2562):
    `.swamp-sources.yaml` entry wins.
 3. Within one tier, the lexicographically smaller canonical path wins, the same
    tie-break as I2.
+
+An `export const extension` may also attach a `lifecycle`, and then `methods`
+is optional. Two extensions attaching lifecycles to one type are not ranked:
+both are listed as a `lifecycle` member collision, and the type's mutating
+methods are refused until one is removed. See the lifecycles design.
 
 The behavior kind adapter records which extension contributed each member, along
 with the definition it contributed. When a higher-ranked extension attaches
@@ -2032,6 +2206,56 @@ rule-wide or file-wide acceptance of a site-scoped rule is not expressible.
   an interactive push, but it changes no extractor and no error gate: the
   extractors stay as they are, since the version-drift and upgrade-chain checks
   read the same version (swamp-club#2486).
+- **Partial method listings** (`unlistedMethods` in
+  `src/domain/extensions/method_listing_gap.ts`): the metadata reads each
+  model's `methods` from its export object, its last definition winning, keyed
+  or spread in, and each method from source text, resolving a `const`, a member
+  of one, a shorthand property, a spread, or the object literal a function
+  returns, with a capped depth and a memo per listing. A name the file imports
+  is followed to the file that declares it (`ListingModules` in
+  `src/domain/extensions/listing_modules.ts`): only named relative imports and
+  re-exports, and only to code files push hands it, which are the ones the
+  archive ships and never a symlink. Every piece of text keeps the file it was
+  read from, since names in it are resolved there. A method's description and
+  arguments are also read through spreads in its object. Methods that only
+  another file names stop at the registry's limit; keys written in the entry
+  point never do. A method it cannot resolve (a package, default or namespace
+  import, a wrapped call) is listed by name with no description or arguments, a
+  spread or `methods` value it cannot resolve adds nothing, and a repeated key
+  keeps its first position and last definition. `unlistedMethods` reads the same
+  listing (`readMethodListing`) and `runQualityFindings` reports one file-scoped
+  `partial-method-listing` warning per entry point that has any of these, or an
+  argument it could not read in full. It is acceptable with a file comment,
+  since a method built by code can only be listed by name, and advisory in push
+  (`advisoryInPush` in the rule catalog, read by `gatesPush`): shown as
+  non-blocking, never counted toward the confirmation prompt. A longer listing
+  can still newly cross a `registry-listing-limit`, which does gate. A stale
+  acceptance of an advisory rule is advisory too, so reading more never adds a
+  prompt.
+- **Argument listings** (`SchemaReader` and `listSchemaArguments` in
+  `src/domain/extensions/extension_content_extractor.ts`): method arguments,
+  global arguments and vault and datastore config fields list every top-level
+  key of the schema. The reader follows consts, in the file or imported as
+  above, `.shape` spreads and literal `extend` calls. An argument whose schema
+  is out of reach is listed by name with an empty type. A schema passed through
+  a function, as in `wrap(z.string()).optional()`, takes its type from the
+  schema passed in and its settings from the calls after the function, then from
+  that schema. The type is left empty when another argument holds a schema too,
+  or when a `const` is passed with other arguments. A function that returns
+  another type than it is given is listed with the one it is given, and a
+  description passed to it as an extra argument is not read. Calls with type
+  arguments (`wrap<string>(...)`, `z.custom<Foo>()`) and curried calls are not
+  read past, so they list as required. An unreadable object or
+  spread adds nothing; `pick`, `omit`, `partial` and `merge` keep the base's
+  list and are reported, since their effect is not read. Listing more never
+  moves a score, although `secret-safe-docs` reads types and sensitive marks
+  from the listing. An argument that only this reader finds, and not the older
+  pattern for fields written inline in a `z.object`, carries no sensitive mark,
+  and no type when `namesSecretValue` accepts its name. A field found inside
+  another field's schema is dropped unless that check reads it. Newly found
+  arguments stop at the registry's limit, past which the whole listing is
+  discarded. Config fields are read from their own file only and get no warning
+  (swamp-club#6401).
 - **Registry listing limits** (`registryListingLimitBreaches` in
   `src/domain/extensions/registry_listing_limits.ts`): the registry rejects the
   whole content metadata on the first list over one of its limits and falls
@@ -2097,7 +2321,18 @@ pulled automatically.
 
 - The manifest lists dependencies by scoped name (e.g., `@keeb/network`).
 - Each is checked against `upstream_extensions.json` and pulled recursively if
-  not installed.
+  not listed there.
+- A listed one is not installed again, even when its files are missing, as in a
+  git clone: the lockfile is committed and `.swamp/` is not. A local pull, also
+  one from `extension search`, then ends by naming it, in `--json` as
+  `missingDependencies`, and `swamp extension install` restores it at the locked
+  version. The check is `findMissingPulledExtensions`, as for `extension list`,
+  so a dependency with only some of its files is named too. One the
+  auto-resolver installs is not. Neither is a missing dependency of a dependency
+  that was already there, since the pull reads only the manifests it installs;
+  `extension list` shows it. A pull through serve (`--server`) names none.
+- With a shared (managed) lockfile, a listed dependency with missing files is
+  installed at the version it pins, since another checkout may have listed it.
 - Recursion stops at depth 10 to prevent circular dependency loops.
 - An `alreadyPulled` set tracks extensions visited in one pull session to avoid
   repeat work.
@@ -2144,7 +2379,10 @@ trustedCollectives:
 Trust also gates use, not only installation: `swamp serve` refuses a webhook
 route whose extension scheme is a pulled type from an untrusted collective,
 however the extension was installed (see the webhook section of
-[serve](serve.md)). Local extensions are always trusted.
+[serve](serve.md)). The same rule (`evaluateExtensionTypeTrust`,
+`src/domain/extensions/extension_type_trust.ts`) covers audit sink types and
+event source types, checked on every event. Local extensions are always
+trusted.
 
 Membership collectives are cached in `auth.json` during `auth login` and
 `auth whoami`; a run authenticated by an API key source (`SWAMP_API_KEY`,
@@ -2152,6 +2390,49 @@ Membership collectives are cached in `auth.json` during `auth login` and
 `env_identity_cache.json` instead. `trustMemberCollectives: true` trusts every
 collective you belong to (the old default); prefer trusting them one by one. Set
 `trustedCollectives` to `[]` to turn off automatic resolution.
+
+#### Install policy
+
+On its own, the trust list governs auto-resolution only: an explicit
+`extension pull`, `install` or `update` installs from any collective. A
+repository opts into enforcing it on every install with:
+
+```yaml
+extensionInstallPolicy: trusted # off (the default) | trusted
+```
+
+Under `trusted`, an install is refused unless every package it would install,
+the requested one and each dependency at any depth, comes from a trusted
+collective (`trustedCollectives`, plus membership collectives when
+`trustMemberCollectives` is on). The check covers every route that installs
+from the registry: pull, install (including from the committed lockfile),
+update, the search prompt, doctor repair, repo upgrade, auto-resolution and
+serve's admin pull/install/update. Under `trusted`, auto-resolution also refuses
+an untrusted dependency of a trusted package. Local sources in
+`.swamp-sources.yaml` are not affected.
+
+The tree is resolved from the registry's per-version dependency lists before
+any archive is downloaded, using the same version choice the install makes
+(lockfile pin, otherwise latest, then beta, then rc). A dependency already
+installed is checked for its collective but not walked. If the registry does
+not say what a version depends on, the install is refused rather than made
+unchecked. As a backstop, each archive's own manifest is checked before that
+package is written; that only refuses when the registry and the archive
+disagree, and then packages higher in the tree may already be installed. A
+missing key and `off` behave as before; an unrecognised value refuses every
+install. `swamp repo init` does not write the key.
+
+There is no bypass flag. The refusal names each package, its collective and the
+package that requires it, and the fix (`swamp extension trust add <collective>`),
+so the decision is recorded in `.swamp.yaml` where review sees it. A refused
+pull or update's `--json` error carries
+`refused: [{ name, version, collective, requiredBy, reason }]`; `extension
+install` reports the message on the failed entry. `extension trust list` shows
+the active mode.
+
+The policy proves who published every package in the tree, by collective. It
+does not review code, and the registry's repository verification is not part of
+it: that check only confirms the declared repository URL is public.
 
 A trusted collective's extensions auto-resolve, but the installed version is
 **pinned to the committed lockfile** (see
@@ -2165,9 +2446,17 @@ Manage trusted collectives with the `swamp extension trust` commands:
 ```bash
 swamp extension trust list                # Show explicit, membership, and resolved collectives
 swamp extension trust add <collective>    # Add a collective to the trusted list
-swamp extension trust rm <collective>     # Remove a collective from the trusted list
+swamp extension trust rm <collective>     # Remove a collective from the trusted list (alias: remove)
 swamp extension trust auto-trust <on|off> # Opt in/out of trusting all membership collectives
 ```
+
+`trust add` saves the name, then asks the registry for up to five seconds
+whether it shows any extensions from that collective, so a misspelled name is
+noticed. Finding none is a warning, not a refusal: the registry does not reveal
+private collectives, and a new one may have published nothing. A check that
+fails, because the registry is unreachable or answers with an error, is reported
+and does not fail the command either. `--json` carries the answer as
+`registryCheck`: `found`, `no_extensions` or `unavailable`.
 
 `auto-trust` also accepts `true`/`enable` and `false`/`disable`
 (`src/cli/commands/extension_trust_auto_trust.ts`).
@@ -2191,17 +2480,29 @@ instead of installing the changed bytes.
 The first resolve (no lockfile entry yet) installs the latest version and
 writes the entry, which then pins later resolves.
 
+The resolver's messages go to stdout as they happen. A command on a v3 datastore
+holds its result until its root commits and drops it on failure, but never holds
+these messages (`writingOutsideHold` in `src/cli/committed_output.ts`): they say
+why a type did not resolve, and an extension that was installed stays installed.
+
 ### Resolution Algorithm
 
 1. **Local registry**: is the type already registered locally?
-2. **Direct lookup**: try the full type as an extension name, then strip
+2. **Failed local source**: does a local source that defines the type exist but
+   fail to build or validate? A local source outranks a published extension even
+   while it is broken, so the resolver reports `localSourceFailed` with the file
+   and the error, and installs nothing. `behavior create` repeats both in its
+   own error, so that the error explains itself. An add-on that extends the
+   type, or a source that only mentions it, does not count.
+3. **Direct lookup**: try the full type as an extension name, then strip
    trailing segments for shorter candidates (e.g., `@swamp/aws/ec2/instance` →
    `@swamp/aws/ec2/instance` → `@swamp/aws/ec2` → `@swamp/aws`). For
    two-segment types like `@keeb/mongodb-datastore`, the full type is the only
    candidate; stripping more would leave a bare collective.
-3. **Search fallback**: otherwise, search the type's collective and take the
+4. **Search fallback**: otherwise, search the type's collective and take the
    highest-ranked of the top 5 results whose latest version's published metadata
-   lists the type among its behaviors, vaults, datastores or webhooks. Search
+   lists the type among its behaviors, vaults, datastores, webhooks, audit
+   sinks or event sources. Search
    ranks by words, so an unchecked hit can be unrelated (a made-up type once
    installed `@swamp/gcp/realtimebidding`). When no result lists the type,
    resolution reports not-found and installs nothing (swamp-club#3246).
@@ -2290,6 +2591,9 @@ extension rows and calls the extension-attach primitive for each base that is
 now fully registered. A user extension targeting `@swamp/aws/ec2/instance`
 works as soon as auto-resolve pulls `@swamp/aws`, with no separate command.
 
+A type that fails to load after the hot-load fails the command with its own
+error. It is not reported as missing from the registry.
+
 ### Re-Entrancy Guard
 
 A process runs one auto-resolution per type at a time. A caller that asks for
@@ -2373,11 +2677,21 @@ acceptable on its own (see Declared acceptances):
   shapes only), the describe strings of every non-test code module, and the
   manifest's parsed `description`, reported on its `description:` line. A
   secret argument is one a schema (`extensions:` methods included) marks
-  sensitive, or an undeclared name that reads as a secret. Linear-time
+  sensitive, or a name that reads as a secret and is undeclared or listed only
+  with an empty type (its schema could not be read). Linear-time
   patterns, a line-length cap and file caps (1 MiB, 10,000 files; unread
   documentation fails the factor and cannot be accepted), since the registry
   runs the same check on archives it did not author. An unaccepted finding
   loses the `secret-safe-docs` point (swamp-club#3757)
+- `unscoped-data-query` (`src/domain/extensions/unscoped_data_queries.ts`,
+  appended in `runQualityFindings`): a `queryData` call whose first argument is
+  a string or template literal picking records by `modelType` and `name` (`==`
+  or `in`) with no `specName`, which reads another spec's records once a second
+  spec of the type writes the same data name. Every non-test code module outside
+  the `*bundles/` directories is parsed; a predicate built at runtime is not
+  read. Same caps as `secret-unsafe-docs` (1 MiB, 10,000 files; unscanned source
+  is one `(extension)` finding). It warns, moves no score and is advisory in
+  push, so it never asks to continue (swamp-club#5979)
 
 ### Binaries
 
@@ -2440,7 +2754,7 @@ minimal and avoid auto-granting future Deno permission categories:
 | `--allow-run`   | Subprocess spawning (`Deno.Command`)       |
 | `--allow-sys`   | System info (hostname, OS, memory)         |
 | `--allow-net`   | Network access (HTTP, TCP, UDP)            |
-| `--allow-ffi`   | Foreign function interface (libc `getrlimit`/`setrlimit` for fd-limit raising at serve startup; libc and libproc for the auth gate's nested-run ancestry check; libc for the `/proc` reads that find a deferred write whose process died) |
+| `--allow-ffi`   | Foreign function interface (libc `getrlimit`/`setrlimit` for fd-limit raising at serve startup; libc and libproc for the auth gate's nested-run ancestry check; libc for the `/proc` reads that find a deferred write whose process died; libc `waitid` to tell that a shell step's command has exited before signalling its process group) |
 
 `scripts/compile.ts` has the authoritative flag list.
 
@@ -2527,11 +2841,12 @@ span, beside the relative and bare-import rewrites above
   archive, push checks every `npm:`/`jsr:` import its source writes with the
   shared `canonicalShippedSpecifierIssue`; a failure there is a bug in push.
 - No `deno.json`, `deno.jsonc`, `deno.lock`, `package.json`,
-  `package-lock.json`, `.npmrc` or anything under `node_modules/` ships, from
-  a kind directory, an include or `additionalFiles`. Push leaves each out
-  before any gate runs, drops it from the manifest's `additionalFiles`, and
-  warns with `archive-project-file` naming it. Pull refuses such files, and
-  the pinned source needs none.
+  `package-lock.json`, `.npmrc` or anything under `node_modules/` ships. One
+  listed in `additionalFiles` or reached through an include is left out before
+  any gate runs, dropped from the manifest's `additionalFiles`, and named in an
+  `archive-project-file` warning. A kind directory packages only the modules
+  its entry points import, so a config there that no module imports is never
+  packaged. Pull refuses such files, and the pinned source needs none.
 - A consumer rebuild of pulled source (the loader's rebundle and recovery of
   a missing bundle, serve hot-reload, a worker's self-contained bundle) runs
   `deno bundle` with `--no-config` and never looks a config up, so a
@@ -2623,7 +2938,9 @@ and push read it: its bundle and module graph read run `--frozen` against the
 lock the project has and `--no-lock` when it has none. A stale lock does not
 stop the extension loading: the loader warns with the same `deno install
 --entrypoint` command and bundles with `--no-lock`, leaving the lock unchanged.
-`serve` reload and self-contained bundles pass no project config, so they run
+Only the run that bundles warns, so the warning is one-shot: it still prints
+when a search command falls back to JSON off a terminal and drops its other
+startup warnings (swamp-club#5575). `serve` reload and self-contained bundles pass no project config, so they run
 `--no-lock`.
 
 The audit summary carries the source text (`specifier`; for a mapped import,
@@ -2725,6 +3042,11 @@ shipped form. The rules, writer and reader both, live in
   or the package.json spec as written; `modules` a SHA-256 of each module the
   bundle holds, keyed by URL or by path from the package.json directory.
   No local absolute path is written.
+  The registry does not take the list on trust for URL imports: a URL the
+  archive's source imports that no entry names is not audited all the same
+  (`withWrittenUrlImports`). Git and local package.json code leaves no trace
+  in the shipped source, so those entries are trusted as written, as is
+  anything only the bundles show.
 - Everything is sorted, so the record is the same on every push. It is
   always written, with empty lists when there is nothing to list, so the
   registry can tell such an archive from one that predates the record. It is
@@ -2782,10 +3104,7 @@ only: a v2 archive whose source breaks the canonical form; push again),
 `unexpected` (the audit threw) or `other`. Only an `outage` clears on a re-run,
 so `extension quality`'s dependency-trust row and the quality and push
 not-audited headers say to re-run only when every unaudited dependency's fix is
-`outage`. When `deno doc` fails and its output names nothing (one unpublished
-npm version fails all of deno's npm resolution, and deno names whichever import
-it was resolving), quality's `docAnalysisError` names the `specifier`
-dependencies instead.
+`outage`.
 
 ### jsr Dependencies
 
@@ -2843,8 +3162,9 @@ versions pullable.
 
 Push has three phases:
 
-1. **Initiate**: `POST /api/v1/extensions/push` declares intent and returns a
-   presigned S3 upload URL.
+1. **Initiate**: `POST /api/v1/extensions/push` declares intent and the
+   archive's size (`archiveSize`), and returns a presigned S3 upload URL that
+   can bind `Content-Length` to it.
 2. **Upload**: `PUT {uploadUrl}` uploads the tar.gz archive straight to S3.
 3. **Confirm**: `POST /api/v1/extensions/confirm` finalizes the version.
 
@@ -2857,6 +3177,13 @@ Push has three phases:
 3. **Verify**: `GET /api/v1/extensions/{name}@{version}/checksum` returns the
    SHA-256 checksum.
 
+A registry call that carries a key (`x-api-key`, or the bearer identity) never
+follows a redirect: `ExtensionApiClient` fails it with `redirect_refused`, so
+the key cannot reach the host a redirect names. The download step reads its
+302 itself and fetches the signed URL with no identity headers. Calls with no
+key follow redirects. `SwampClubClient` refuses every redirect, since
+sign-in carries a password in its body.
+
 ## Upstream Extensions Tracking
 
 On pull, the extension's metadata and extracted file list are recorded in
@@ -2867,11 +3194,12 @@ datastore, the cache's `config/` for S3 or GCS, with the namespace in front of
 `config/` when one is set (`<path>/<namespace>/config`;
 `resolveManagedConfigPaths`, `src/cli/repo_context.ts`). On managed config,
 pulled sources stay in the repo's `.swamp/config/pulled-extensions` whatever
-the datastore; otherwise they live in `.swamp/pulled-extensions`. Until
-swamp-club#2495, the auto-resolver in an S3/GCS managed repo records installs
-in the in-repo `.swamp/config/upstream_extensions.json` instead, and readers
-merge it in read-only (see datastores "Extension commands and the
-chicken-and-egg", swamp-club#2483). The file supports clean removal, conflict
+the datastore; otherwise they live in `.swamp/pulled-extensions`. The
+auto-resolver in an S3/GCS managed repo records installs in the in-repo
+`.swamp/config/upstream_extensions.json` instead and never publishes them;
+readers merge it in read-only, and an explicit `extension pull` shares an entry
+and clears the in-repo copy (see datastores "Extension commands and the
+chicken-and-egg"). The file supports clean removal, conflict
 detection and **integrity-anchored restore** (see the `checksum` field below).
 
 ### Structure
@@ -2919,6 +3247,10 @@ now serves. Integrity checks apply only to lockfile-restore flows.
 
 ### Restore Reconciliation
 
+The command opens the datastore only with managed config, which keeps the
+lockfile there; otherwise it reads the checkout's own files alone, since opening
+a replicated datastore can restore the whole copy.
+
 `swamp extension install` decides per entry whether the disk already matches the
 lockfile. File presence is not enough: another version's files may occupy the
 per-extension subtree, left by an earlier pull or by `doctor extensions`
@@ -2948,6 +3280,54 @@ current layout, install compares:
 `doctor extensions --repair` restores the pinned version for the same reason:
 re-pulling the latest would rewrite the entry and silently drop the pin.
 Extensions with no lockfile entry have no pin and still resolve latest.
+
+An entry that fails is reported with its error and the rest still install.
+`swamp extension install` then exits 1 after its report, locally and with
+`--server`, so CI stops at the restore rather than at a later missing type;
+`repo init` and serve's boot restore keep going.
+
+**Restore mode.** `extensionInstall` takes `onlyNames`, which limits the pass to
+the named entries and leaves the rest out of the report, and
+`keepLockfileEntries`, which sets `InstallContext.keepLockfileEntry` on every
+install it runs, along with `refuseUnlockedInstalls`, so a dependency the
+lockfile does not list is refused rather than added. With that flag,
+`installExtension` never writes the lockfile, and `normalize()` is skipped too.
+Before anything is written it refuses (`RestoreUnpinnedRefusedError`) an
+extension whose entry is missing, pins another version, or records another
+checksum; an entry with no checksum is accepted. An entry whose canonical file
+set differs from the archive's is kept as it is, with a warning naming
+`extension install --server` as the way to rewrite it under the writer lease.
+The kept entry counts as landed for the stage-and-swap settle, so the settle
+direction follows the step that failed. A failure before the lockfile-write
+point (writing skills, say) rolls back to no files, as does any failure for an
+entry with no checksum. A failure after it (a dependency install) rolls forward
+and keeps the restored files, which match the pinned entry. The entry is left as
+it was either way. A restore opens no managed lockfile transaction, so a
+dependency with a lockfile entry counts as installed and restoring its parent
+never reinstalls it: a partly present dependency, which may hold local edits, is
+left to the startup warning. A managed-config serve runs this at boot (see
+[Serve](serve.md)).
+
+**Keeping matching entries.** On a managed lockfile, the CLI's
+`extension install` and `repo upgrade` pass `keepMatchingLockfileEntries`. An
+entry that pins the installed version and archive checksum (or has no checksum)
+is not rewritten, so restoring the team's pins publishes nothing and needs no
+access to the lockfile. An entry that pins something else, records a legacy
+layout or does not exist is written as before. `extension install --server`
+rewrites entries, and an entry with no checksum gains one from it or from
+`extension pull`, not from a restore.
+
+An entry's `files` name paths of the checkout that wrote it: its skill dirs,
+which depend on its `tools`, and `.swamp/pulled-extensions/` when it pulled
+before managedConfig moved that root to `.swamp/config/pulled-extensions/`. A
+reader on a managed lockfile therefore counts a recorded path as present when
+this checkout holds it where it installs it (`ownCopyPaths` in
+`src/domain/extensions/own_copy_paths.ts`, `hasOwnCopies` in
+`src/infrastructure/persistence/own_copies.ts`). `extension rm` follows a listed
+source file to this checkout's pulled root, but only names the copies it leaves
+in this checkout's own skill dirs, which may be the user's. When an installed
+tree's digest differs from the kept entry's `filesChecksum`, install warns,
+since the next install repeats.
 
 ### Concurrency Safety
 
@@ -3030,8 +3410,13 @@ swamp-club#2838). The command sets it up with `withManagedLockfileTransaction`.
 lock, never inside apply. A transaction takes the global lock, fetches the
 shared lockfile, replays any change an earlier transaction failed to publish,
 runs the section, then records the change as a `LockfileDelta` and publishes the
-lockfile. Nested sections, such as dependency installs, join the outer
-transaction. A dependency that the fetched lockfile lists but that is missing
+lockfile. A replayed entry older (by `pulledAt`) than the one the datastore holds
+is dropped with a warning, so an old pin does not replace a newer one; a
+replayed removal carries no time and still applies. A publish refused for
+lack of access (`LockfilePublishRefusedError`) is final: the record is cleared
+and the fetched entries are put back, so the refusal cannot block later
+commands. Any other failed publish stays recorded. Nested sections, such as
+dependency installs, join the outer transaction. A dependency that the fetched lockfile lists but that is missing
 from this checkout is installed at its pinned version, as a pending
 dependency of the parent, so a rollback restores the pinned entry it replaced.
 The files-present check applies only to a lockfile a transaction governs; an
@@ -3170,7 +3555,14 @@ with force for the extension's own files but still refuses a skill dir
 conflict for the upgraded extension: `UpgradeExtensionService` sets
 `refuseSkillConflicts`, and the update reports that extension as not updated,
 naming the dir and the `extension pull` of that version, which asks first.
-A dependency the upgrade installs still merges, as it does on pull. The
+A dependency the upgrade installs still merges, as it does on pull. Through
+serve, `extension.update` also accepts `admin` on
+`access:swamp/extension-update`; under that grant alone the install context
+sets `refuseUnlockedInstalls`, and `applyInstall` refuses, before the swap, a
+dependency the lockfile does not list (`UnlockedDependencyRefusedError`), so the
+extension stays at its old version, or an extension removed since the update
+chose it (`UnlockedExtensionRefusedError`). See
+[Access resources](../enablers/access-control.md#access-resources). The
 auto-resolver retries conflicts on pulled skill dirs, and
 on skill dirs the pinned entry records, with force, as it does for stale bundle
 output.
@@ -3409,7 +3801,11 @@ whose first path segment is a kind dir or `manifest.yaml` (`@a/b/models`) is
 refused, whichever of the two is installed second: the parent's own files live
 there, and the swap would move them aside and commit would delete them. Such a
 layout installed before this change; remove one of the two to install the
-other. The installed-extension digest (`filesChecksum`) leaves nested entry
+other. `apps/` is the exception: a nested entry there (`@a/b/apps`) is refused
+only while the parent ships apps (its manifest lists any, its archive or
+lockfile entry has files under `apps/`, or, with no entry, its `apps/` holds
+files outside the entries nested there). Nothing else of the parent's lives there and no loader scans it for
+code. The installed-extension digest (`filesChecksum`) leaves nested entry
 roots out, so installing `@a/b/c` does not make `@a/b` look locally edited. A
 digest stored before this rule covered the nested root too. While a root has
 nested entries, the local-edits check and the `extension install` content check
@@ -4062,11 +4458,20 @@ free of infrastructure.
 loads every behavior type that an extension row targets, so extensions attach
 and collisions resolve. The report's `memberCollisions` array lists each
 collision with its winner (null when a base-behavior member wins) and its
-losers. Each warning keeps the category it was raised with
-(`TypeExtractionFailed`, `MemberCollision`, or `ExtensionAttachFailed`). Both
-are advisory and never change `overallStatus`. The CLI and the serve admin
+losers. Each warning keeps the category it was raised with:
+`TypeExtractionFailed`, `MemberCollision`, `ExtensionAttachFailed`, or
+`RebundleFailed` for a pulled source. Warnings and collisions are advisory and
+never change `overallStatus`. The CLI and the serve admin
 handler build these through the same helpers, `toDoctorWarnings` and
 `extensionMemberDoctorDeps`.
+
+**Kept bundles:** a local source that no longer bundles runs its previous build,
+and its row stays `Indexed`, since that bundle is in use. Doctor therefore reads
+the `RebundleFailed` load warnings, not the row state: each one becomes a
+`keptBundles` entry (`sourcePath`, `registry`, `error`) and fails its registry
+and `overallStatus`, as the same source does with no earlier bundle. JSON output
+always has the array. A pulled source's failure is an advisory warning. The CLI
+and the serve admin handler share `toDoctorKeptBundles`.
 
 **Missing pinned extensions:** the report's `missingExtensions` array, always
 present, lists every lockfile entry whose tracked source files are not on disk,
@@ -4096,7 +4501,9 @@ time stays constant however many extensions are installed.
 indexes every known bundle type. Each row stores the normalized type
 (`type_normalized`), bundle path, source path, source mtime, source fingerprint
 (sha-256 content hash), version, the RowState discriminant (`state`) and, for
-extensions, the base type it targets (`extends_type`)
+extensions, the base type it targets (`extends_type`), and whether it attaches
+a lifecycle (`attaches_lifecycle`, trusted only while `lifecycle_fingerprint`
+matches the source fingerprint)
 (`src/infrastructure/persistence/extension_catalog_store.ts`). The content
 fingerprint decides freshness; `source_mtime` is kept only for observability.
 The catalog sits at the `.swamp` root because all registry types (behaviors,
@@ -4171,6 +4578,21 @@ has been fully indexed.
        specifiers. `bundleWithCache` logs at debug and reconcile emits the one
        warning `Bundle could not be regenerated for <file> — source fingerprint
        preserved, will retry on next command`.
+
+     When a local source changed since it was indexed, the failure is also
+     recorded as a `RebundleFailed` load warning, which doctor reads, and the log
+     line carries `JSON_MODE_WARNING_PROPERTY`: JSON mode drops every other
+     warning but writes that one to stderr as `swamp-warning:`. A source that is
+     unchanged (a rebundle attempted offline, say) still matches its bundle, so
+     nothing is recorded.
+
+     The same rule holds outside the warm path: a fingerprint is stored only
+     beside the bundle built from that source. `ReconcileFromDiskService` leaves
+     an `Indexed` row as it is when the bundle was kept, and a row created while
+     the source is broken (a rebuilt catalog) stores `kept-<hash>`
+     (`keptBundleFingerprint`), which never equals a real fingerprint, so every
+     scan retries it. This covers local sources only; a pulled extension's
+     bundle ships in its archive.
 
      The fingerprint is kept the same way in all three cases. The reconcile log
      fires only when stored and new fingerprints differ, never on a normal
@@ -4320,8 +4742,8 @@ exited. Listing them needs `pgrep`, so where it is missing they are left
 running. Until then such a process holds the
 host's output pipes open, so stopping a host reads its last output for a short
 grace period rather than to the end. Starting one costs a
-process start of the swamp binary (about half a second, as `main.ts` loads
-the CLI before it reads the marker), paid once per pass that probes.
+process start of the swamp binary, paid once per pass that probes; `main.ts`
+reads the marker before it loads any of the CLI.
 
 ### Self-Healing
 

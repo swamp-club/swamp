@@ -24,6 +24,7 @@
 
 import type { z } from "zod";
 import { findClosestMatch } from "../string_distance.ts";
+import { STEP_TASK_KEYS } from "./step_task.ts";
 
 export type WorkflowEntity = "workflow" | "job" | "step";
 
@@ -77,4 +78,65 @@ export function rejectUnknownKeys(
     }
     return data;
   };
+}
+
+export interface IgnoredTaskKey {
+  readonly jobName: string;
+  readonly stepName: string;
+  readonly taskType: string;
+  readonly key: string;
+  readonly path: string;
+  readonly suggestion: string | undefined;
+  readonly validKeys: readonly string[];
+}
+
+export function ignoredTaskKeyMessage(ignored: IgnoredTaskKey): string {
+  const didYouMean = ignored.suggestion
+    ? ` Did you mean '${ignored.suggestion}'?`
+    : "";
+  return `Unknown key '${ignored.key}' in the task of step '${ignored.stepName}' ` +
+    `in job '${ignored.jobName}' (${ignored.path}) is ignored, so the step runs ` +
+    `without it.${didYouMean} Valid ${ignored.taskType} task keys: ` +
+    ignored.validKeys.join(", ");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * read from the raw document because the task schema strips these keys; only
+ * warned, since refusing would stop a workflow that loads today from loading
+ */
+export function ignoredStepTaskKeys(raw: unknown): IgnoredTaskKey[] {
+  if (!isRecord(raw) || !Array.isArray(raw.jobs)) return [];
+  const found: IgnoredTaskKey[] = [];
+  raw.jobs.forEach((job, jobIndex) => {
+    if (!isRecord(job) || !Array.isArray(job.steps)) return;
+    job.steps.forEach((step, stepIndex) => {
+      if (!isRecord(step) || !isRecord(step.task)) return;
+      const task = step.task;
+      if (
+        typeof task.type !== "string" ||
+        !Object.hasOwn(STEP_TASK_KEYS, task.type)
+      ) {
+        return;
+      }
+      const validKeys = STEP_TASK_KEYS[task.type];
+      for (const key of Object.keys(task)) {
+        // a key left undefined holds nothing, as the task refusals also read it
+        if (validKeys.includes(key) || task[key] === undefined) continue;
+        found.push(Object.freeze({
+          jobName: String(job.name),
+          stepName: String(step.name),
+          taskType: task.type,
+          key,
+          path: `jobs[${jobIndex}].steps[${stepIndex}].task.${key}`,
+          suggestion: findClosestMatch(key, [...validKeys]),
+          validKeys,
+        }));
+      }
+    });
+  });
+  return found;
 }

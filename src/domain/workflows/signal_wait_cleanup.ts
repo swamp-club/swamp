@@ -40,10 +40,20 @@ import {
   heldUntil,
   PENDING_SIGNAL_LAPSE_GRACE_MS,
   type PendingAddress,
+  pendingAddressOf,
   type PendingLapse,
+  type PendingRecord,
   type PendingSignalRecords,
+  type PendingSlot,
   takePendingSignal,
 } from "./pending_signal.ts";
+import { scopedWaitKeyPath } from "./wait_scope.ts";
+import {
+  endSignalStartOfRun,
+  endSignalStartsOfRuns,
+} from "./signal_start_claim.ts";
+import { findTakerOf } from "./early_signal.ts";
+import { cancelledByShutdown } from "./run_interruption.ts";
 
 /**
  * age alone never proves absence from a shared datastore: an accepted outcome
@@ -69,7 +79,12 @@ export function waitRefOf(
     runId: run.id,
     deadline: wait.deadline.toISOString(),
     ...(wait.key !== undefined && wait.early !== undefined
-      ? { key: wait.key, early: wait.early, schema: wait.schema }
+      ? {
+        key: wait.key,
+        ...(wait.scope !== undefined ? { scope: wait.scope } : {}),
+        early: wait.early,
+        schema: wait.schema,
+      }
       : {}),
   };
 }
@@ -146,15 +161,17 @@ export async function findRegistrationOfStep(
 export interface OpenWaitRef {
   jobName: string;
   stepName: string;
-  wait: { id: string; deadline: string; key?: string };
+  wait: { id: string; deadline: string; key?: string; scope?: string };
 }
 
 function openWaitOf(ref: WaitRef, step: StepRun): OpenWaitRef["wait"] {
   const key = step.signalWait?.key;
+  const scope = step.signalWait?.scope;
   return {
     id: ref.waitId,
     deadline: ref.deadline,
     ...(key !== undefined ? { key } : {}),
+    ...(scope !== undefined ? { scope } : {}),
   };
 }
 
@@ -341,7 +358,12 @@ export function closeWaitsOfEndedRun(
   now: () => Date = () => new Date(),
 ): (run: WorkflowRun) => Promise<void> {
   return async (run) => {
-    if (isEndedRunStatus(run.status)) await closeRunWaits(store, run, now());
+    if (!isEndedRunStatus(run.status)) return;
+    await closeRunWaits(store, run, now());
+    // a run a signal started holds its item until it ends, wherever it ends
+    if (run.triggerSource === "signal" && !cancelledByShutdown(run)) {
+      await endSignalStartOfRun(store, run, now());
+    }
   };
 }
 
@@ -375,9 +397,11 @@ export async function removeWaitRecordsOfRuns(
   store: SignalWaitStore,
   runIds: ReadonlySet<string>,
   now: Date = new Date(),
+  workflowId?: string,
 ): Promise<number> {
   if (runIds.size === 0) return 0;
   await releaseKeyClaims(store, (claim) => runIds.has(claim.runId), now);
+  await endSignalStartsOfRuns(store, runIds, now, workflowId);
   const waitIds = new Set<string>();
   for (const registration of await store.listRegistrations()) {
     if (runIds.has(registration.runId)) waitIds.add(registration.waitId);
@@ -416,21 +440,33 @@ export interface WaitRecordSweep {
  */
 export async function removeSupersededPendingSignal(
   store: Pick<PendingSignalRecords, "removePendingRecord">,
-  stored: PendingAddress,
+  stored: PendingRecord,
 ): Promise<void> {
   if (stored.number <= 1) return;
   await store.removePendingRecord({
-    workflowId: stored.workflowId,
-    key: stored.key,
-    slot: stored.slot,
+    ...pendingAddressOf(stored),
     number: stored.number - 1,
   });
 }
 
 /**
- * reads key records, never a run record, so it is safe on every datastore; a
- * slot's highest record is never deleted, since a reused number would let two
- * signallers both store a signal
+ * a signal held for a run is kept until its run takes it or it starts the
+ * item's next run, which supersedes it with a lapse
+ */
+async function heldForRun(
+  store: SignalWaitStore,
+  slotAt: PendingSlot,
+): Promise<boolean> {
+  const head = await store.highestPendingRecord(slotAt);
+  if (head.kind !== "found" || head.record.kind !== "pending") return false;
+  if (head.record.forRun === undefined) return false;
+  return await findTakerOf(store, head.record) === undefined;
+}
+
+/**
+ * never reads a run record, so it is safe on every datastore; a slot's highest
+ * record stays, or two signallers could both store a signal, except a day-old
+ * lapse of a scope no wait claimed, which senders could otherwise multiply
  */
 export async function sweepPendingSignals(
   store: SignalWaitStore,
@@ -438,13 +474,14 @@ export async function sweepPendingSignals(
 ): Promise<number> {
   const bySlot = new Map<string, PendingAddress[]>();
   for (const at of await store.listPendingAddresses()) {
-    const id = `${at.workflowId}/${at.key}/${at.slot}`;
+    const id = `${scopedWaitKeyPath(at)}${at.slot}`;
     bySlot.set(id, [...(bySlot.get(id) ?? []), at]);
   }
   let removed = 0;
   for (const addresses of bySlot.values()) {
-    const { workflowId, key, slot } = addresses[0];
-    const highest = await store.highestKeyRecord(workflowId, key);
+    const { number: _number, ...slotAt } = addresses[0];
+    const { slot } = slotAt;
+    const highest = await store.highestKeyRecord(slotAt);
     if (highest.kind === "unreadable") continue;
     const generation = highest.kind === "found" ? highest.record.generation : 0;
     const live = generation < slot ||
@@ -455,10 +492,11 @@ export async function sweepPendingSignals(
       // only grow and a claim reads no further than one below its own
       const readers = await claimsReadingSlot(
         store,
-        { workflowId, key, slot },
+        slotAt,
         highest.kind === "found" ? highest.record : undefined,
       );
       if (readers.unreadable || readers.claims.length > 0) continue;
+      if (await heldForRun(store, slotAt)) continue;
       for (const at of addresses) {
         await store.removePendingRecord(at);
         removed++;
@@ -466,18 +504,21 @@ export async function sweepPendingSignals(
       continue;
     }
 
-    const head = await store.highestPendingRecord({ workflowId, key, slot });
+    const head = await store.highestPendingRecord(slotAt);
     if (head.kind !== "found") continue;
     let floor = head.record.number;
     if (
-      head.record.kind === "pending" &&
+      head.record.kind === "pending" && head.record.forRun === undefined &&
       now.getTime() >
         heldUntil(head.record).getTime() + PENDING_SIGNAL_LAPSE_GRACE_MS
     ) {
       const lapse: PendingLapse = {
         kind: "lapse",
-        workflowId,
-        key,
+        workflowId: head.record.workflowId,
+        key: head.record.key,
+        ...(head.record.scope !== undefined
+          ? { scope: head.record.scope }
+          : {}),
         slot,
         number: floor + 1,
         recordedAt: now.toISOString(),
@@ -490,6 +531,16 @@ export async function sweepPendingSignals(
     for (const at of addresses) {
       if (at.number >= floor) continue;
       await store.removePendingRecord(at);
+      removed++;
+    }
+    if (
+      slotAt.scopeHash !== undefined && highest.kind === "none" &&
+      head.record.kind === "lapse" &&
+      now.getTime() >
+        new Date(head.record.recordedAt).getTime() +
+          PENDING_SIGNAL_LAPSE_GRACE_MS
+    ) {
+      await store.removePendingRecord(pendingAddressOf(head.record));
       removed++;
     }
   }

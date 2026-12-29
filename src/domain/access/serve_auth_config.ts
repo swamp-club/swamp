@@ -40,6 +40,8 @@ export interface ServeAuthConfig {
   approveRequiresExplicitGrant: boolean;
   signalRequiresExplicitGrant: boolean;
   tagRequiresExplicitGrant: boolean;
+  /** a run's steps are judged against its principal, as a direct run is */
+  stepsRequireExplicitGrant: boolean;
 }
 
 const VALID_AUTH_MODES: ReadonlySet<string> = new Set([
@@ -63,6 +65,7 @@ export interface ServeAuthConfigInput {
   approveRequiresExplicitGrant?: boolean;
   signalRequiresExplicitGrant?: boolean;
   tagRequiresExplicitGrant?: boolean;
+  stepsRequireExplicitGrant?: boolean;
 }
 
 /**
@@ -174,12 +177,14 @@ export function buildServeAuthConfig(
     approveRequiresExplicitGrant: input.approveRequiresExplicitGrant ?? false,
     signalRequiresExplicitGrant: input.signalRequiresExplicitGrant ?? false,
     tagRequiresExplicitGrant: input.tagRequiresExplicitGrant ?? false,
+    stepsRequireExplicitGrant: input.stepsRequireExplicitGrant ?? false,
   };
 }
 
 /** the default and the HTTPS rule serve applies to --oauth-provider */
 export function resolveOAuthProviderUrl(
   oauthProvider: string | undefined,
+  setting = "--oauth-provider",
 ): string {
   const provider = oauthProvider ?? DEFAULT_OAUTH_PROVIDER;
   let providerUrl: URL;
@@ -187,7 +192,7 @@ export function resolveOAuthProviderUrl(
     providerUrl = new URL(provider);
   } catch {
     throw new UserError(
-      `Invalid --oauth-provider URL "${provider}": expected a valid URL`,
+      `Invalid ${setting} URL "${provider}": expected a valid URL`,
     );
   }
   const isLocalhost = providerUrl.hostname === "localhost" ||
@@ -195,7 +200,7 @@ export function resolveOAuthProviderUrl(
     providerUrl.hostname === "::1";
   if (providerUrl.protocol !== "https:" && !isLocalhost) {
     throw new UserError(
-      `--oauth-provider must use HTTPS (got ${provider}). ` +
+      `${setting} must use HTTPS (got ${provider}). ` +
         "HTTP is only allowed for localhost development.",
     );
   }
@@ -280,6 +285,44 @@ export function findIneffectiveRestrictions(
           `restricted-commands entry "${entry}" is not a server command and restricts nothing — command names match exactly`,
       });
     }
+  }
+  return found;
+}
+
+export interface IneffectiveAdmin {
+  readonly entry: string;
+  readonly message: string;
+}
+
+export interface IneffectiveAdminInput {
+  readonly mode: AuthMode;
+  readonly admins: readonly string[];
+  /**
+   * a hosted workspace's sign-in exchange copies its root token's IdP groups,
+   * the only way a token-mode token comes to carry them
+   */
+  readonly offersSignInExchange: boolean;
+}
+
+/** advisory: validateAdmins still accepts these entries, so a serve that lists one keeps starting */
+export function findIneffectiveAdmins(
+  input: IneffectiveAdminInput,
+): IneffectiveAdmin[] {
+  if (input.mode !== "token" || input.offersSignInExchange) return [];
+  const found: IneffectiveAdmin[] = [];
+  for (const entry of input.admins) {
+    let kind;
+    try {
+      kind = parseSubject(entry).kind;
+    } catch {
+      continue;
+    }
+    if (kind !== "idp-group") continue;
+    found.push({
+      entry,
+      message:
+        `--admins entry "${entry}" matches no one in token mode: token-mode tokens carry IdP groups only on a hosted workspace whose root signs users in with OAuth; list these admins as user:<id> or group:<name>`,
+    });
   }
   return found;
 }

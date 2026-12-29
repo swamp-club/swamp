@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { AuditTimelineReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { isAbsolute, join, resolve } from "@std/path";
 import {
@@ -56,6 +57,7 @@ import {
 import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { resolvePrimaryTool } from "../../domain/repo/primary_tool.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
+import { Utf8StreamDecoder } from "../../domain/utf8_stream_decoder.ts";
 import {
   auditTimeline,
   type AuditTimelineData,
@@ -71,12 +73,14 @@ import { auditReportCommand } from "./audit_report.ts";
 import { auditRotateKeyCommand } from "./audit_rotate_key.ts";
 import { auditVerifyCommand } from "./audit_verify.ts";
 
-async function readStdin(): Promise<string> {
-  const decoder = new TextDecoder();
+export async function readHookStream(
+  stream: ReadableStream<Uint8Array>,
+): Promise<string> {
+  const decoder = new Utf8StreamDecoder();
   const chunks: string[] = [];
 
-  for await (const chunk of Deno.stdin.readable) {
-    chunks.push(decoder.decode(chunk, { stream: true }));
+  for await (const chunk of stream) {
+    chunks.push(decoder.decode(chunk));
   }
 
   return chunks.join("");
@@ -91,7 +95,7 @@ function readHookInput(tool: HookTool): Promise<string> {
     const envInput = Deno.env.get("USER_PROMPT");
     if (envInput) return Promise.resolve(envInput);
   }
-  return readStdin();
+  return readHookStream(Deno.stdin.readable);
 }
 
 export interface AuditHookTarget {
@@ -294,6 +298,7 @@ export const auditCommand = withRemoteOptions(
           includeDiagnostic: options.includeDiagnostic ?? false,
         },
       },
+      AuditTimelineReplySchema,
     );
     const renderer = createAuditTimelineRenderer(ctx.outputMode);
     renderer.handlers().completed({

@@ -27,6 +27,7 @@ import {
   raisedFloor,
   raiseServeLeaseFloor,
   resetServeLeasesForTesting,
+  shortestServeLeaseLeftMs,
 } from "./serve_lease_registry.ts";
 
 Deno.test("raisedFloor: a landed version raises its name's mark, adds a new name, and never lowers one (swamp-club#4121)", () => {
@@ -103,6 +104,39 @@ Deno.test("dropUnconfirmedServeLease: forgets only that lease while it is unconf
     dropUnconfirmedServeLease(root, partition, "lease-1");
     assertEquals(heldServeLeaseOf(root, partition)?.unconfirmed, undefined);
     assertEquals(heldServeLeaseOf(root, partition)?.leaseId, "lease-1");
+  } finally {
+    resetServeLeasesForTesting();
+  }
+});
+
+Deno.test("shortestServeLeaseLeftMs: the least time left of a root's leases, read afresh, kept over a raised floor, and undefined when none ends", () => {
+  resetServeLeasesForTesting();
+  const root = "/checkout/root";
+  const partition = modelPartition();
+  const lockKey = leaseLockKeyOfPartition(partition)!;
+  const lease = (leaseId: string) => ({ leaseId, fence: 1, floor: [] });
+  try {
+    assertEquals(shortestServeLeaseLeftMs(root), undefined);
+    holdServeLease(root, "no-deadline", lease("a"));
+    holdServeLease(root, "lapsed-timer", {
+      ...lease("b"),
+      remainingMs: () => undefined,
+    });
+    assertEquals(shortestServeLeaseLeftMs(root), undefined);
+    let left = 4_000;
+    holdServeLease(root, lockKey, { ...lease("c"), remainingMs: () => left });
+    holdServeLease(root, "longer", {
+      ...lease("d"),
+      remainingMs: () => 9_000,
+    });
+    holdServeLease(`${root}-other`, lockKey, {
+      ...lease("e"),
+      remainingMs: () => 1,
+    });
+    raiseServeLeaseFloor(root, partition, "c", [{ name: "vpc", version: 1 }]);
+    assertEquals(shortestServeLeaseLeftMs(root), 4_000);
+    left = 12_000;
+    assertEquals(shortestServeLeaseLeftMs(root), 9_000);
   } finally {
     resetServeLeasesForTesting();
   }

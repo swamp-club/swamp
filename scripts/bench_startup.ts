@@ -19,6 +19,8 @@
 
 import { parseArgs } from "@std/cli/parse-args";
 import { basename, join } from "@std/path";
+import { SUPERVISOR_MARKER } from "../src/infrastructure/datastore_v3/litestream/litestream_processes.ts";
+import { BUNDLE_PROBE_HOST_MARKER } from "../src/infrastructure/runtime/bundle_probe_host_marker.ts";
 import { senderArgs } from "../src/infrastructure/telemetry/telemetry_sender_process.ts";
 import { childEnv, preflight } from "./swamp_child_env.ts";
 
@@ -113,6 +115,12 @@ export interface BenchContext {
 export interface BenchCommand {
   label: string;
   args(context: BenchContext): string[];
+  /** a helper that refuses right after loading its runner exits non-zero */
+  exitCode?: number;
+}
+
+export function expectedExitCode(command: BenchCommand): number {
+  return command.exitCode ?? 0;
 }
 
 export const BENCH_MODEL = "bench-shell";
@@ -137,6 +145,18 @@ export const BENCH_COMMANDS: readonly BenchCommand[] = [
         userAgent: "swamp-bench-startup",
         keepFlushed: false,
       }),
+  },
+  {
+    label: "litestream supervisor",
+    // no --db or other options, so it refuses them and exits 2 once loaded
+    args: () => [SUPERVISOR_MARKER],
+    exitCode: 2,
+  },
+  {
+    label: "bundle probe host",
+    // childEnv drops SWAMP_BUNDLE_PROBE_FRAME, so it exits 2 once loaded
+    args: () => [BUNDLE_PROBE_HOST_MARKER],
+    exitCode: 2,
   },
 ];
 
@@ -276,7 +296,11 @@ interface RunSite {
 
 const decoder = new TextDecoder();
 
-async function measure(site: RunSite, args: string[]): Promise<Measurement> {
+async function measure(
+  site: RunSite,
+  args: string[],
+  exitCode: number,
+): Promise<Measurement> {
   const stdoutFile = join(site.outDir, "stdout");
   const stderrFile = join(site.outDir, "stderr");
   let output: Deno.CommandOutput;
@@ -315,9 +339,11 @@ async function measure(site: RunSite, args: string[]): Promise<Measurement> {
   if (report.timedOut) {
     throw new Error(`${invocation} timed out after ${site.timeoutMs} ms`);
   }
-  if (report.exitCode !== 0) {
+  if (report.exitCode !== exitCode) {
     const stderr = await Deno.readTextFile(stderrFile);
-    throw new Error(`${invocation} exited ${report.exitCode}:\n${stderr}`);
+    throw new Error(
+      `${invocation} exited ${report.exitCode}, not ${exitCode}:\n${stderr}`,
+    );
   }
   return {
     wallMs: report.wallNs / 1e6,
@@ -402,12 +428,13 @@ async function benchCommand(
   cachePath: string,
 ): Promise<BenchRow> {
   const context: BenchContext = { newToken: () => crypto.randomUUID() };
+  const exitCode = expectedExitCode(command);
   const cold: Measurement[] = [];
   for (let i = 0; i < runs; i++) {
     await removeIfPresent(cachePath);
-    cold.push(await measure(site, command.args(context)));
+    cold.push(await measure(site, command.args(context), exitCode));
   }
-  await measure(site, command.args(context));
+  await measure(site, command.args(context), exitCode);
   if (!await exists(cachePath)) {
     // without this, a Deno that moved its cache would report cold equal to warm
     throw new Error(
@@ -416,7 +443,7 @@ async function benchCommand(
   }
   const warm: Measurement[] = [];
   for (let i = 0; i < runs; i++) {
-    warm.push(await measure(site, command.args(context)));
+    warm.push(await measure(site, command.args(context), exitCode));
   }
   return { label: command.label, cold: summarize(cold), warm: summarize(warm) };
 }

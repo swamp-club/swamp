@@ -199,6 +199,14 @@ throws fails the Global arguments item. Arguments holding a swamp expression are
 not upgraded in validation: the run upgrades their evaluated values, and the
 schema check skips them until then (swamp-club#3196).
 
+Only `swamp behavior validate` requires every required global argument: a field
+absent from a definition in `models/` that has no default and is not optional
+fails the Global arguments item, even when other fields hold expressions. An
+auto-definition is exempt, and so are the check before a workflow step and the
+method run itself, which stay lenient so direct type execution can make
+instances with only some global arguments (the `requireGlobalArguments` option
+of `ModelValidationOptions`).
+
 That save happens on whichever method runs first, including one that only reads.
 It changes the definition file and nothing else about it, and the run logs it.
 `YamlDefinitionRepository.save()` keeps the file's own text wherever its value
@@ -389,6 +397,11 @@ YAML, are edited with `behavior edit`, and are version-controlled in git. Good
 for static configuration that rarely changes, definitions with CEL expressions
 in global arguments, and definitions shared across several workflow steps.
 
+`behavior create` refuses a partial set of literal global arguments, but a
+create with none, or with some holding expressions, succeeds and reports the
+required fields still absent as `missingGlobalArguments`, so the file can be
+filled in afterwards; `behavior validate` fails until they are set.
+
 These definitions live in the repository's top-level `models/` directory, under
 a directory for the normalized type. The file is `<name>.yaml` when the name is
 filename-safe, for example `models/aws/ec2/vpc/my-vpc.yaml`. Other names fall
@@ -442,6 +455,14 @@ the places it skipped, so nothing it did not check is evaluated.
 differ from the stored definition, the definition is updated and saved. This
 way parameterized workflows that vary inputs per run always use current values.
 
+A run that gives any global argument gives the whole set: a stored one it leaves
+out is dropped from an auto-created definition, even when the given ones are
+unchanged. A run that gives none keeps the stored set. A definition in `models/`
+still supplies what the run leaves out as long as the given values match it,
+since someone wrote those values. A global argument the method's own argument of
+the same name hides cannot be given through `--input`, so a run that routes its
+inputs never drops it. `workflow validate` follows the same rules.
+
 **Storage:** Auto-created definitions live in `.swamp/auto-definitions/`, not
 `models/`. They give behavior data an ownership boundary without a hand-written
 definition file. They are local runtime state, are not tracked in git, and do
@@ -452,6 +473,27 @@ and workflow references can find them by name. `behavior get` shows
 `.swamp/auto-definitions/`; it never moves into `models/`. They are kept until
 removed, unless `.swamp.yaml` sets `garbageCollection.autoDefinitions`, which
 removes the idle ones (see [repo.md](../surfaces/repo.md#retention)).
+
+### Tags at Creation
+
+Every path that creates a definition can set its tags: `behavior create --tag`,
+`behavior run @type ... --definition-tag`, a workflow step's `definitionTags`
+and `runModel` with `definitionTags`. A lifecycle attached with `select.tags`
+then applies from the behavior's first method.
+
+Tags are set only by the call that creates the definition. When it already
+exists, or a concurrent run created it first, its tags stay as they are and the
+run warns if it lacks a requested one, since a lifecycle or grant selecting on
+that tag does not apply. `--tag` on `behavior run` is unrelated: it tags the
+data the run writes. Definition tags also reach that data.
+
+`creationTagsRefusal` (`src/domain/models/creation_tags.ts`) is the one check
+for all of them: string values, no reserved key, no empty value and no
+expression text, because the stored definition is read back as authored source.
+Over serve the CLI sends tags only to a server listing the `definition-tags`
+capability, since an older one would drop them and create the behavior untagged.
+An app cannot set them. Who may set which tags is in
+[access-control.md](../enablers/access-control.md).
 
 ### Choosing Between the Two
 
@@ -499,7 +541,9 @@ Methods are called on instantiated behaviors. Each method declares a required
 arguments plus per-method arguments) first and a `MethodContext` second.
 `MethodContext` includes `globalArgs`, `definition` metadata (id, name, version,
 tags), `methodName`, and an optional `redactor` (`SecretRedactor`) that strips
-vault secrets from output.
+vault secrets from output. Its `definitionRepository` lets a method or check see
+a behavior that has a definition but no data; its lookups take a type string or
+a `ModelType`, as `dataRepository` does.
 
 If the `arguments` schema is a `z.record()` rather than `z.object()`, global
 arguments are not merged in; the method gets only per-method arguments. This
@@ -559,6 +603,9 @@ check fails closed and reaches values nested inside object-typed arguments:
 (`${{ 1 }}`), are refused too. Another templating system's text, such as
 `${{ github.sha }}`, passes through.
 
+`definitionTags` on a call by type and name are set on the definition when the
+call creates it (see [Tags at Creation](#tags-at-creation)).
+
 A call by type and name that creates the definition saves its global-arg
 values, and a saved definition is read back as authored source. Each
 occurrence is saved inside a `literal()` call of its own, so every later load
@@ -576,6 +623,28 @@ inside X.
 **Failure semantics:** Y's failure reaches X as `{ ok: false }`, and X decides
 how to handle it. Data X and Y already saved stays.
 
+**Locking:** The nested run takes Y's per-behavior lock before Y's method
+runs, as a workflow step does, so it serializes with any other run on Y. It
+pushes Y's writes under that lock and releases it before X resumes. When the
+call chain already holds Y's lock (X calling a method on its own behavior, or
+on the behavior of a run further up the chain), the nested run uses that lock
+instead of waiting on itself. A call by type and name that finds no definition
+creates one under the per-name create lock a direct run and a workflow step use
+(`withCreateLock` on the definition repository), looking the name up again
+inside it, so overlapping first calls share one definition and its one lock.
+First calls from two checkouts of one datastore share one too: the commit of the
+second is refused, and it uses the first's definition (see "The commit decides
+who owns a name" in [datastores](../enablers/datastores.md)). A
+lock that cannot be taken within the lock timeout returns `{ ok: false }`: two
+behaviors whose methods call each other fail this way rather than hang. The
+lock comes from the `nestedRunLock` the
+run's `ModelInvocationService` is built with;
+`integration/model_lock_scope_rules_test.ts` pins the sites that supply it. In a
+child `swamp` process the call chain does not reach the parent's, so a nested
+run on a behavior the parent run holds is refused when that run waits for the
+child (see "Per-behavior acquires in
+a child" in [datastores](../enablers/datastores.md)).
+
 **Depth and cycle limits:** At most 10 levels deep, matching workflow nesting.
 Cycles are detected through an ancestor chain of `(modelType, method)` pairs.
 At most 100 total `runModel` calls per top-level execution, matching follow-up
@@ -592,18 +661,58 @@ vault, a missing key, a failed expression in the invoked method's arguments —
 the call returns `{ ok: false }`. Resolved sensitive values are registered with
 the caller's run redactor.
 
-**Runtime authorization:** Extension behaviors must declare dependencies in
-`manifest.yaml` to invoke behaviors from other extensions. Built-in types and
-user-authored behaviors are unrestricted, and same-extension calls are always
-allowed. Unauthorized calls return `{ ok: false }` with an actionable error
-message.
+**Runtime authorization:** A behavior may call any installed behavior, from
+any extension or collective, with no manifest declaration. Extension code
+already runs in the swamp process with its permissions, so a manifest rule would
+bind only well-behaved callers. The bounds are the caller's vault access scope,
+serve's step grants under `--steps-require-explicit-grant` (each `runModel`
+call is judged against the run's triggering principal), cycle detection and the
+depth and breadth limits. Manifest `dependencies` only make a pull install the
+extensions a caller needs; a call to a collective type that is not installed
+returns `{ ok: false }` with a hint to install it and declare it.
 
-**Remote execution:** `context.runModel()` is not available on remote workers.
-Behaviors that need it should run locally or use a workflow for orchestration.
+**Caller identity:** The nested run's context carries `calledBy`: the calling
+behavior's `modelType` (normalized) and `modelName`, and the calling `method`,
+under `kind: "behavior"`. `ModelInvocationService` builds it from the caller's
+own context, never from arguments, global arguments, tags or the `runModel`
+options, and freezes it. It names the immediate caller only, and is absent from
+a run that a person, a workflow step, a trigger or a timer starts. A method can
+use it to accept only some callers. It should refuse in its body, because a run
+flag can skip pre-flight checks and `behavior validate` runs them with no
+caller. The field tells a method who called it; it does not guard against
+extension code, which is trusted in the swamp process (see **Runtime
+authorization** above).
 
-**Output lineage:** Nested invocations produce `ModelOutput` records with
-`triggeredBy: "model"`, a `parentOutputId` pointing to the caller's output, and
-`callerExtension` for provenance tracking.
+**Remote execution:** A method on a remote worker can call `context.runModel()`.
+The nested run happens on the orchestrator, in the calling step's context, with
+the rules above. A worker cannot target swamp's own types or `command/shell`, or a type that is not installed,
+and a `--remote-only` serve refuses every nested run. See
+[Nested runs from a worker](../enablers/remote-execution.md#nested-runs-from-a-worker).
+
+**Output lineage:** A nested invocation that starts saves a `ModelOutput` record
+for its target with `triggeredBy: "model"`, a `parentOutputId` pointing to the
+caller's output, and `callerExtension` for provenance tracking; a call refused
+before the run starts (an unknown target, a failed expression, a lock timeout, a
+depth or cycle limit) saves none. The record and the target's data carry the
+caller's `initiatedBy` and, under a workflow step, its workflow, run, job and
+step, so nested data is found with the run that produced it. They do not carry
+the step's `source` tag: nested data is not the step's own output. The caller's
+runtime tags and the workflow's own tags pass down with them, and nested data
+with a `workflow` or `job` lifetime expires with the caller's run. A caller's
+run ends only after every nested run it started has ended, awaited or not, so a
+nested run never outlives its caller; a `runModel` call made after the caller
+ended is refused. Each nested run that saves a record also has a tracker row of
+its own, under the process it runs in, completed with how it ended: when that
+process dies, the orphaned-run cleanup (`run doctor --fix`, a cancel, serve's
+boot) settles the nested record from its own row as it does any other method
+run, whatever became of its caller's row, and `run doctor` counts it. A `model
+cancel` that picks a nested run's row stops the process it runs in, so its
+caller, and any workflow run that process drives, stops with it; the command
+names each run it stops alongside (`alsoStopped` in JSON). Cancelling a run
+whose process is already dead also cancels every method run that process left
+running, its nested runs among them (`alsoCancelled`); one whose behavior lock
+another process holds, one whose record cannot be saved, and the process's
+workflow runs are named as left for `run doctor --fix` (`alsoLeft`).
 
 ### Execution Identity
 
@@ -995,13 +1104,16 @@ Lightweight reference to data already persisted:
 | `dataId`   | Unique ID for this data                   |
 | `version`  | Version number of this write              |
 | `size`     | Size of the written content in bytes      |
-| `tags`     | Tags from the writer options, plus the reserved tags the writer stamps (`specName`, `_swamp.kind`, and `_swamp.display` for a `display: false` spec) |
+| `tags`     | Tags from the writer options, plus the reserved tags the writer stamps (`specName`, `_swamp.kind`, and `_swamp.display` for a `display: false` spec) and the stamped `modelName`, which no user tag source can set |
 | `metadata` | Full metadata for the data artifact       |
 | `attributes` | Top-level resource attributes (resource kind only, optional) |
 
 A run keeps at most 16 MiB of resource content, counted in stored bytes, as
 parsed attributes (`ResourceAttributeBudget`). Once a run's resources pass that
-cap, their handles carry no `attributes`; separately, the result of a method
+cap, their handles carry no `attributes`. A workflow run applies one such budget
+across all its steps to the handles it keeps for workflow-scope reports, and
+keeps none when no selected report reads them (see
+[workflows](workflows.md#run-memory)); separately, the result of a method
 run, and of a workflow run or resume, lists the artifacts past its own 16 MiB
 budget with `attributesOmitted: true` instead of their content. A run that
 writes thousands of resources therefore keeps bounded memory and a `--json`

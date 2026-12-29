@@ -18,6 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { CLEANUP_GRACE_TIMEOUT_MS } from "../models/cancel_cause.ts";
+import { MAX_WORKFLOW_NESTING_DEPTH } from "./nested_run_ref.ts";
+import type { WorkflowRun } from "./workflow_run.ts";
 
 /**
  * an abort that interrupts a run rather than cancels it: the run will be
@@ -28,6 +30,23 @@ export class RunInterruption extends Error {
     super(interruptReason.replaceAll("_", " "));
     this.name = "RunInterruption";
   }
+}
+
+/** the reason every shutdown abort carries, which a user cancel never does */
+export const SHUTDOWN_ABORT_MESSAGE = "server shutdown";
+
+/**
+ * cancelled only until shutdown saves it interrupted, so it has not ended: the
+ * next serve may continue it
+ */
+export function cancelledByShutdown(
+  run: {
+    readonly status: string;
+    readonly tags: Readonly<Record<string, string>>;
+  },
+): boolean {
+  return run.status === "cancelled" &&
+    run.tags["cancel_reason"] === SHUTDOWN_ABORT_MESSAGE;
 }
 
 export function isInterruption(signal: AbortSignal | undefined): boolean {
@@ -49,4 +68,25 @@ export function stopGraceFor(
     if (run.controller.signal.aborted) return cleanupGraceMs + abortGraceMs;
   }
   return abortGraceMs;
+}
+
+/**
+ * a suspended run whose own step was cut off, or that waits on one of `among`
+ * that was: interrupted together, as only serve's continuation of an
+ * interrupted parent follows a child it continued itself
+ */
+export function suspendedOverCutOff(
+  run: WorkflowRun,
+  among: readonly WorkflowRun[],
+  cutOff: (nested: WorkflowRun) => boolean = (nested) =>
+    nested.status === "running",
+  depth = 0,
+): boolean {
+  if (run.status !== "suspended") return false;
+  if (run.holdsCutOffStep) return true;
+  if (depth >= MAX_WORKFLOW_NESTING_DEPTH) return false;
+  return among.some((nested) =>
+    run.awaitsNestedRun(nested) &&
+    (cutOff(nested) || suspendedOverCutOff(nested, among, cutOff, depth + 1))
+  );
 }

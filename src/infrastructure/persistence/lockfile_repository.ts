@@ -88,8 +88,9 @@ export class LockfileRepository {
     this.cache = await readUpstreamExtensions(this.lockfilePath);
   }
 
+  /** own keys only, so a name such as constructor is never an entry */
   getEntry(name: string): UpstreamExtensionEntry | null {
-    return this.cache[name] ?? null;
+    return Object.hasOwn(this.cache, name) ? this.cache[name] : null;
   }
 
   getAllEntries(): UpstreamExtensionsMap {
@@ -97,7 +98,7 @@ export class LockfileRepository {
   }
 
   getLockedVersion(name: string): string | null {
-    return this.cache[name]?.version ?? null;
+    return this.getEntry(name)?.version ?? null;
   }
 
   async writeEntry(

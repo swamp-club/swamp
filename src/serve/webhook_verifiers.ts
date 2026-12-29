@@ -19,10 +19,8 @@
 
 import type { WebhookHandler } from "../domain/webhooks/webhook_handler.ts";
 import { webhookTypeRegistry } from "../domain/webhooks/webhook_type_registry.ts";
-import {
-  evaluateWebhookTypeTrust,
-  untrustedWebhookSchemeMessage,
-} from "../domain/webhooks/webhook_type_trust.ts";
+import { evaluateExtensionTypeTrust } from "../domain/extensions/extension_type_trust.ts";
+import { untrustedWebhookSchemeMessage } from "../domain/webhooks/webhook_type_trust.ts";
 
 const TIMESTAMP_TOLERANCE_SECONDS = 300;
 
@@ -266,7 +264,7 @@ export function webhookSchemeKeepRefusal(
   if (!info) {
     return `its scheme '${config.scheme}' is no longer installed`;
   }
-  const trust = evaluateWebhookTypeTrust(
+  const trust = evaluateExtensionTypeTrust(
     config.scheme,
     info.origin,
     trustedCollectives,
@@ -290,7 +288,7 @@ export function resolveWebhookHandler(
   }
   const info = webhookTypeRegistry.get(config.scheme);
   if (!info) return { kind: "missing" };
-  const trust = evaluateWebhookTypeTrust(
+  const trust = evaluateExtensionTypeTrust(
     config.scheme,
     info.origin,
     trustedCollectives,

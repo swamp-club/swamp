@@ -78,7 +78,6 @@ function makeDeps(overrides: Partial<AdminAuthDeps> = {}): AdminAuthDeps {
     // deno-lint-ignore no-explicit-any
     repoContext: {} as any,
     policySnapshotLoader: null,
-    trustProxy: false,
     ...overrides,
   };
 }
@@ -136,21 +135,6 @@ Deno.test("authenticateAdmin: returns 401 with invalid token", async () => {
   }
 });
 
-Deno.test("authenticateAdmin: trustProxy passes x-forwarded-for through auth flow", async () => {
-  const deps = makeDeps({ trustProxy: true });
-  const req = new Request("http://localhost/api/v1/health", {
-    headers: {
-      authorization: "Bearer not-a-valid-token",
-      "x-forwarded-for": `${freshClientAddr()}, 192.168.1.1`,
-    },
-  });
-  const result = await authenticateAdmin(req, "127.0.0.1", deps);
-  assertEquals(result.ok, false);
-  if (!result.ok) {
-    assertEquals(result.response.status, 401);
-  }
-});
-
 Deno.test("authenticateToken: no-auth mode is anonymous with no token binding", async () => {
   const deps = makeDeps({ authMode: "none" });
   const req = new Request("http://localhost/api/v1/health/stream");
@@ -163,14 +147,35 @@ Deno.test("authenticateToken: no-auth mode is anonymous with no token binding", 
   }
 });
 
-Deno.test("authenticateToken: trustProxy reports the forwarded client address", async () => {
-  const deps = makeDeps({ authMode: "none", trustProxy: true });
+Deno.test("authenticateToken: reports the address it is given and never reads X-Forwarded-For", async () => {
+  const deps = makeDeps({ authMode: "none" });
   const req = new Request("http://localhost/api/v1/health/stream", {
-    headers: { "x-forwarded-for": "10.0.0.9, 192.168.1.1" },
+    headers: { "x-forwarded-for": "203.0.113.66, 192.168.1.1" },
   });
-  const result = await authenticateToken(req, "127.0.0.1", deps);
+  const result = await authenticateToken(req, "192.0.2.10", deps);
   assertEquals(result.ok, true);
-  if (result.ok) assertEquals(result.clientAddr, "10.0.0.9");
+  if (result.ok) assertEquals(result.clientAddr, "192.0.2.10");
+});
+
+Deno.test("authenticateAdmin: requests that differ only in X-Forwarded-For share the resolved address's limits", async () => {
+  const deps = makeDeps();
+  const clientAddr = freshClientAddr();
+  const statuses: number[] = [];
+  for (let attempt = 0; attempt < 51; attempt++) {
+    const result = await authenticateAdmin(
+      new Request("http://localhost/api/v1/serve/config", {
+        headers: {
+          authorization: "Bearer not-a-valid-token",
+          "x-forwarded-for": `203.0.113.${attempt}, 192.168.1.1`,
+        },
+      }),
+      clientAddr,
+      deps,
+    );
+    statuses.push(result.ok ? 200 : result.response.status);
+  }
+  assertEquals(statuses[0], 401);
+  assertEquals(statuses.at(-1), 429);
 });
 
 Deno.test("authenticateToken: returns 401 without a bearer token", async () => {
@@ -227,22 +232,12 @@ Deno.test("authenticateDashboardSessionToken: marks revoked backing tokens for s
 });
 
 Deno.test("checkDashboardSessionIpBurst: limits unknown dashboard cookie probes before session lookup", () => {
-  const request = new Request("https://serve.test/api/v1/health", {
-    headers: { cookie: `swamp-dashboard-session=${"a".repeat(64)}` },
-  });
   const clientAddr = freshClientAddr();
   for (let attempt = 0; attempt < 50; attempt++) {
-    assertEquals(
-      checkDashboardSessionIpBurst(request, clientAddr, makeDeps()).ok,
-      true,
-    );
+    assertEquals(checkDashboardSessionIpBurst(clientAddr).ok, true);
   }
 
-  const limited = checkDashboardSessionIpBurst(
-    request,
-    clientAddr,
-    makeDeps(),
-  );
+  const limited = checkDashboardSessionIpBurst(clientAddr);
   assertEquals(limited.ok, false);
   if (!limited.ok) assertEquals(limited.response.status, 429);
 });
@@ -390,23 +385,4 @@ Deno.test("authenticateDashboardSessionToken: refuses a person who is no longer 
     assertEquals(result.response.status, 401);
     assertEquals(result.invalidateSession, false);
   }
-});
-
-Deno.test("authenticateToken: reads trustProxy on every request, so a reload that turns it off stops trusting the header", async () => {
-  let trustProxy = true;
-  const deps = {
-    ...makeDeps({ authMode: "none" }),
-    get trustProxy() {
-      return trustProxy;
-    },
-  };
-  const forwarded = () =>
-    new Request("http://localhost/api/v1/health/stream", {
-      headers: { "x-forwarded-for": "10.0.0.9" },
-    });
-  const before = await authenticateToken(forwarded(), "127.0.0.1", deps);
-  trustProxy = false;
-  const after = await authenticateToken(forwarded(), "127.0.0.1", deps);
-  assertEquals(before.ok && before.clientAddr, "10.0.0.9");
-  assertEquals(after.ok && after.clientAddr, "127.0.0.1");
 });

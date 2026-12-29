@@ -36,6 +36,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkflowTriggerRemoveResponse } from "../../serve/protocol.ts";
+import { WorkflowTriggerRemoveReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -74,6 +75,7 @@ export const workflowTriggerRemoveCommand = withRemoteOptions(
         type: "workflow.trigger.remove",
         payload: { workflowName },
       },
+      WorkflowTriggerRemoveReplySchema,
     );
     renderWorkflowTriggerRemove(cliCtx.outputMode, { workflowName });
     return;

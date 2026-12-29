@@ -76,6 +76,8 @@ function recordingServer(payload: Record<string, unknown>): {
 const ANSWER = {
   principal: "user:adam",
   subject: "user:adam",
+  action: "run",
+  resource: "workflow:@acme/deploy",
   decisions: [],
   grants: [],
   events: [],
@@ -506,6 +508,9 @@ Deno.test({
         [["models", "reports", "behaviors"], ["models", "reports"]],
         [["models", "models"], ["models", "models"]],
         [["reports"], ["reports"]],
+        [["audit-sinks", "webhooks"], ["auditSinks", "webhooks"]],
+        [["event-sources"], ["eventSources"]],
+        [["skills", "apps"], ["skills", "apps"]],
       ]
     ) {
       const payload = await sentPayloadOf(

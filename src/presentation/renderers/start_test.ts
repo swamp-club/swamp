@@ -23,11 +23,16 @@ import {
   createStartRenderer,
   exposedWarning,
   formatCreated,
+  idleWait,
   pageReadyLine,
   sshHint,
   stopHint,
+  stoppedLine,
   taskDetail,
 } from "./start.ts";
+
+const AT = new Date("2026-12-15T19:10:01.000Z");
+const STAMP = "19:10:01 UTC";
 
 Deno.test("formatCreated: the local date and time a task was created", () => {
   // Built from local fields, so the test holds in any time zone.
@@ -46,6 +51,7 @@ Deno.test("taskDetail: when the task was created, and how far it got", () => {
     createdAt,
     launchedAt: null,
     briefFile: null,
+    closedAt: null,
   };
   assertEquals(
     taskDetail({ ...base, step: "agent" }),
@@ -91,7 +97,7 @@ function captureStdout(run: () => void): string[] {
 }
 
 Deno.test("pageReady: proxy URLs come before the stop hint, which stays the last line", () => {
-  const renderer = createStartRenderer("log");
+  const renderer = createStartRenderer("log", () => AT);
   const url = "http://127.0.0.1:1/dashboard/w/r#token=t";
   assertEquals(
     captureStdout(() =>
@@ -102,7 +108,7 @@ Deno.test("pageReady: proxy URLs come before the stop hint, which stays the last
     ),
     [
       "",
-      pageReadyLine(false, true),
+      `${STAMP} ${pageReadyLine(false, true)}`,
       `  ${url}`,
       "Through your proxy (it must serve HTTPS), open:",
       "  https://a.example/dashboard/w/r#token=t",
@@ -112,7 +118,7 @@ Deno.test("pageReady: proxy URLs come before the stop hint, which stays the last
   );
   assertEquals(captureStdout(() => renderer.pageReady(url, false, true)), [
     "",
-    pageReadyLine(false, true),
+    `${STAMP} ${pageReadyLine(false, true)}`,
     `  ${url}`,
     "Press Ctrl-C to stop it. Closing this terminal leaves it running.",
   ]);
@@ -125,11 +131,11 @@ Deno.test("pageReady: proxy URLs come before the stop hint, which stays the last
 });
 
 Deno.test("pageReady: on loopback only, the output is unchanged unless this is an SSH session", () => {
-  const renderer = createStartRenderer("log");
+  const renderer = createStartRenderer("log", () => AT);
   const url = "http://127.0.0.1:1/dashboard/start#token=t";
   assertEquals(captureStdout(() => renderer.pageReady(url, false)), [
     "",
-    pageReadyLine(false, false),
+    `${STAMP} ${pageReadyLine(false, false)}`,
     `  ${url}`,
     stopHint(false),
   ]);
@@ -143,7 +149,7 @@ Deno.test("pageReady: on loopback only, the output is unchanged unless this is a
     ),
     [
       "",
-      pageReadyLine(false, false),
+      `${STAMP} ${pageReadyLine(false, false)}`,
       `  ${url}`,
       sshHint(false),
       stopHint(false),
@@ -152,7 +158,7 @@ Deno.test("pageReady: on loopback only, the output is unchanged unless this is a
 });
 
 Deno.test("pageReady: served to other machines, lists their URLs and warns before the stop hint", () => {
-  const renderer = createStartRenderer("log");
+  const renderer = createStartRenderer("log", () => AT);
   const url = "http://127.0.0.1:8765/dashboard/start#token=t";
   assertEquals(
     captureStdout(() =>
@@ -167,7 +173,7 @@ Deno.test("pageReady: served to other machines, lists their URLs and warns befor
     ),
     [
       "",
-      pageReadyLine(false, false),
+      `${STAMP} ${pageReadyLine(false, false)}`,
       `  ${url}`,
       "From another machine, open:",
       "  http://devbox:8765/dashboard/start#token=t",
@@ -179,7 +185,7 @@ Deno.test("pageReady: served to other machines, lists their URLs and warns befor
 });
 
 Deno.test("pageReady: served on one network address, warns even with no other URL to list", () => {
-  const renderer = createStartRenderer("log");
+  const renderer = createStartRenderer("log", () => AT);
   const url = "http://192.168.1.40:8765/dashboard/start#token=t";
   assertEquals(
     captureStdout(() =>
@@ -191,7 +197,7 @@ Deno.test("pageReady: served on one network address, warns even with no other UR
     ),
     [
       "",
-      pageReadyLine(false, false),
+      `${STAMP} ${pageReadyLine(false, false)}`,
       `  ${url}`,
       `! ${exposedWarning(false)}`,
       stopHint(false),
@@ -211,6 +217,8 @@ Deno.test("sshHint and exposedWarning: name the command that serves the page", (
   assertEquals(exposedWarning(false).includes("launches agents"), true);
   assertEquals(exposedWarning(true).includes("workflows"), true);
   assertEquals(exposedWarning(true).includes("unencrypted (HTTP)"), true);
+  assertEquals(exposedWarning(false, true).includes("unencrypted"), false);
+  assertEquals(exposedWarning(false, true).includes("sign in"), true);
 });
 
 Deno.test("stopHint: swamp start says its terminal keeps the page; swamp dashboard says closing it leaves it running", () => {
@@ -221,5 +229,107 @@ Deno.test("stopHint: swamp start says its terminal keeps the page; swamp dashboa
   assertEquals(
     stopHint(true),
     "Press Ctrl-C to stop it. Closing this terminal leaves it running.",
+  );
+});
+
+Deno.test("taskDetail: a closed task says when it was closed", () => {
+  const createdAt = new Date(2026, 9, 12, 9, 30).toISOString();
+  const closedAt = new Date(2026, 9, 14, 17, 0).toISOString();
+  assertEquals(
+    taskDetail({
+      id: "t",
+      title: "List my pods",
+      step: "task",
+      harness: null,
+      harnessDisplayName: null,
+      createdAt,
+      launchedAt: null,
+      briefFile: null,
+      closedAt,
+    }),
+    "created 2026-10-12 09:30 · not started · closed 2026-10-14 17:00",
+  );
+});
+
+Deno.test("closureHandlers: log names the task and workspace; json prints the result", () => {
+  const data = {
+    taskId: "t-1",
+    workspace: "misty-heron",
+    workspacePath: "/w/misty-heron",
+    title: "Back up postgres",
+    closedAt: "2026-10-14T17:00:00.000Z",
+  };
+  const event = { kind: "completed" as const, data };
+  assertEquals(
+    captureStdout(() =>
+      createStartRenderer("log").closureHandlers("close").completed(event)
+    ),
+    ['✓ Closed "Back up postgres" in misty-heron.'],
+  );
+  assertEquals(
+    captureStdout(() =>
+      createStartRenderer("log").closureHandlers("reopen").completed({
+        kind: "completed",
+        data: { ...data, closedAt: null },
+      })
+    ),
+    ['✓ Reopened "Back up postgres" in misty-heron.'],
+  );
+  assertEquals(
+    JSON.parse(
+      captureStdout(() =>
+        createStartRenderer("json").closureHandlers("close").completed(event)
+      ).join("\n"),
+    ),
+    data,
+  );
+});
+
+Deno.test("idleWait: seconds under a minute, whole minutes from a minute up", () => {
+  assertEquals(idleWait(20), "under a second");
+  assertEquals(idleWait(1_000), "1 second");
+  assertEquals(idleWait(45_500), "45 seconds");
+  assertEquals(idleWait(60_000), "1 minute");
+  assertEquals(idleWait(10 * 60_000), "10 minutes");
+});
+
+Deno.test("paused: the stop line carries the time, and an idle stop says how long no page was open", () => {
+  const renderer = createStartRenderer("log", () => AT);
+  assertEquals(captureStdout(() => renderer.paused()), [
+    "",
+    `${STAMP} Stopped. Run \`swamp start\` to get back to your workspaces.`,
+  ]);
+  assertEquals(captureStdout(() => renderer.paused(false, 10 * 60_000)), [
+    "",
+    `${STAMP} Stopped after 10 minutes with no page open. Run \`swamp start\` to get back to your workspaces.`,
+  ]);
+  assertEquals(captureStdout(() => renderer.paused(true)), [
+    "",
+    `${STAMP} ${stoppedLine(true)}`,
+  ]);
+  assertEquals(
+    stoppedLine(true),
+    "Stopped. Run `swamp dashboard` to open it again.",
+  );
+  assertEquals(
+    captureStdout(() => createStartRenderer("json").paused(false, 1)),
+    [],
+  );
+});
+
+Deno.test("pageReady: with start's own certificate, a trusted name is not called a proxy", () => {
+  const lines = captureStdout(() =>
+    createStartRenderer("log", () => AT).pageReady(
+      "https://100.64.0.1:8765/dashboard/start#token=t",
+      false,
+      false,
+      ["https://studio.example.ts.net:8765/dashboard/start#token=t"],
+      { exposed: true, networkUrls: [], sshHint: false, tls: true },
+    )
+  );
+  assertEquals(lines.includes("By name, open:"), true);
+  assertEquals(
+    lines.some((line) => line.includes("Through your proxy")),
+    false,
   );
 });

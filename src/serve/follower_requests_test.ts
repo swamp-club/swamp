@@ -146,11 +146,38 @@ Deno.test("followerHttpForward: without a route to the leader, or for a stale re
   assertEquals(calls, []);
 });
 
+Deno.test("follower requests: a recover goes to the leader, which alone writes run records", () => {
+  assertEquals(FOLLOWER_FORWARDED_REQUESTS.has("workflow.recover"), true);
+});
+
 Deno.test("follower requests: attaching to a run goes to the leader, the commit feed is answered here", () => {
   assertEquals(FOLLOWER_FORWARDED_REQUESTS.has("run.attach"), true);
   assertEquals(FOLLOWER_READ_REQUESTS.has("run.attach"), false);
   assertEquals(FOLLOWER_READ_REQUESTS.has("commits.subscribe"), true);
   assertEquals(FOLLOWER_READ_REQUESTS.has("commits.head"), true);
+});
+
+Deno.test("follower requests: a history compaction goes to the leader, which alone maintains the datastore", () => {
+  assertEquals(
+    FOLLOWER_FORWARDED_REQUESTS.has("datastore.history.compact"),
+    true,
+  );
+  assertEquals(FOLLOWER_READ_REQUESTS.has("datastore.history.compact"), false);
+  const refusal = followerRefusal(
+    "datastore.history.compact",
+    gate("follower"),
+  );
+  assertInstanceOf(refusal, ServeNotLeaderError);
+  assertEquals(refusal.reads, false);
+  assertEquals(
+    followerRefusal("datastore.history.compact", gate("leader")),
+    undefined,
+  );
+});
+
+Deno.test("follower requests: a commit log listing goes to the leader, whose log is whole", () => {
+  assertEquals(FOLLOWER_FORWARDED_REQUESTS.has("datastore.log"), true);
+  assertEquals(FOLLOWER_READ_REQUESTS.has("datastore.log"), false);
 });
 
 Deno.test("followerRefusal: a version check for the leader is forwarded, and only on a follower", () => {

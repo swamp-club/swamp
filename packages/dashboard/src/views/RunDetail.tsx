@@ -94,6 +94,7 @@ import {
   STEP_PARAM,
 } from "./run_links.ts";
 import { RunItemDrawer } from "./RunItemDrawer.tsx";
+import { indexDefinition } from "../components/step_definition.ts";
 import { Fact, RunByFact } from "./RunHeaderFacts.tsx";
 
 interface LogsData {
@@ -269,15 +270,9 @@ function RunPage({ workflowName, runId, health, onBack }: RunDetailProps) {
         : null,
     [run, definition],
   );
-  const taskTypes = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const job of definition?.jobs ?? []) {
-      for (const step of job.steps ?? []) {
-        if (step.task?.type) map.set(step.name, step.task.type);
-      }
-    }
-    return map;
-  }, [definition]);
+  const definitionIndex = useMemo(() => indexDefinition(definition), [
+    definition,
+  ]);
 
   // ── URL state: tab, selected job, open item, failure focus ────────────
   const [tab, setTab] = useQueryState<Tab>("tab", "graph", parseTab);
@@ -385,7 +380,7 @@ function RunPage({ workflowName, runId, health, onBack }: RunDetailProps) {
     now,
     onOpenItem: openItem,
     onNavigate: navigateTo,
-    taskTypes,
+    definition: definitionIndex,
     focusStep: focusTarget && selectedRun?.name === focusTarget.job
       ? focusTarget.step
       : null,

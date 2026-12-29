@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { VaultCreateReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
@@ -140,6 +141,7 @@ than the server's defaults. Leave them out and the server's defaults are used.`,
             auditReads: options.auditReads,
           },
         },
+        VaultCreateReplySchema,
       );
       const renderer = createVaultCreateRenderer(cliCtx.outputMode);
       renderer.handlers().completed({

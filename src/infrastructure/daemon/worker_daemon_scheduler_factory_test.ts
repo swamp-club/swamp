@@ -21,28 +21,46 @@ import { assertEquals, assertInstanceOf, assertRejects } from "@std/assert";
 import { UserError } from "../../domain/errors.ts";
 import { createWorkerDaemonScheduler } from "./worker_daemon_scheduler_factory.ts";
 import { LaunchdWorkerScheduler } from "./launchd_worker_scheduler.ts";
+import { WindowsTaskWorkerScheduler } from "./windows_task_worker_scheduler.ts";
+import { WindowsServiceWorkerScheduler } from "./windows_service_worker_scheduler.ts";
+import { WindowsExclusiveScheduler } from "./windows_service_scheduler.ts";
 
-Deno.test("createWorkerDaemonScheduler: windows status reports not configured with the reason", async () => {
-  const scheduler = await createWorkerDaemonScheduler({ os: "windows" });
+Deno.test("createWorkerDaemonScheduler: windows installs the sign-in task per user and the service system-wide", async () => {
+  const user = await createWorkerDaemonScheduler({
+    os: "windows",
+    mode: "agent",
+  });
+  assertInstanceOf(user, WindowsExclusiveScheduler);
+  assertInstanceOf(user.primary, WindowsTaskWorkerScheduler);
+  const system = await createWorkerDaemonScheduler({
+    os: "windows",
+    mode: "daemon",
+  });
+  assertInstanceOf(system, WindowsExclusiveScheduler);
+  assertInstanceOf(system.primary, WindowsServiceWorkerScheduler);
+});
+
+Deno.test("createWorkerDaemonScheduler: an OS with no service manager reports not configured with the reason", async () => {
+  const scheduler = await createWorkerDaemonScheduler({ os: "freebsd" });
   const status = await scheduler.status();
   assertEquals(status, {
     enabled: false,
     running: false,
-    unsupportedReason: "swamp worker daemon is not yet supported on windows",
+    unsupportedReason: "swamp worker daemon is not yet supported on freebsd",
   });
 });
 
-Deno.test("createWorkerDaemonScheduler: windows enable and disable still refuse", async () => {
-  const scheduler = await createWorkerDaemonScheduler({ os: "windows" });
+Deno.test("createWorkerDaemonScheduler: enable and disable refuse on an OS with no service manager", async () => {
+  const scheduler = await createWorkerDaemonScheduler({ os: "freebsd" });
   await assertRejects(
     () => scheduler.enable({ binaryPath: "swamp" }),
     UserError,
-    "swamp worker daemon is not yet supported on windows",
+    "swamp worker daemon is not yet supported on freebsd",
   );
   await assertRejects(
     () => scheduler.disable(),
     UserError,
-    "swamp worker daemon is not yet supported on windows",
+    "swamp worker daemon is not yet supported on freebsd",
   );
 });
 

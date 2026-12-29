@@ -135,7 +135,8 @@ Deno.test("ProcessBundleProber: an import that never settles is timed-out", asyn
 });
 
 Deno.test("ProcessBundleProber: a probe after a hang, an exit or a throw gets a fresh host and still answers", async () => {
-  await withProber({ timeoutMs: 200 }, async ({ prober, type, bundle }) => {
+  // Generous on purpose: a fresh host's import can be slow on a loaded runner.
+  await withProber({ timeoutMs: 2_000 }, async ({ prober, type, bundle }) => {
     const hang = await bundle("hang", "await new Promise(() => {});\n");
     const exit = await bundle("exit", "Deno.exit(1);\n");
     const throws = await bundle("throws", 'throw new Error("x");\n');

@@ -17,11 +17,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { bold, dim, green, red } from "@std/fmt/colors";
+import { bold, dim, green, red, yellow } from "@std/fmt/colors";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import type { WorkerDaemonStatus } from "../../domain/worker/worker_daemon_scheduler.ts";
 import type { OutputMode } from "./output.ts";
-import { type ServiceMode, serviceModeLabel } from "./serve_daemon_output.ts";
+import {
+  type ServiceMode,
+  serviceModeLabel,
+  userServiceStartLine,
+  writeAlsoInstalled,
+} from "./serve_daemon_output.ts";
 
 /**
  * `extraHeaderNames` lists the SWAMP_SERVE_EXTRA_HEADERS names written into
@@ -59,7 +64,9 @@ export function renderWorkerDaemonEnabled(
       );
       writeOutput(
         dim(
-          "  To start at boot: loginctl enable-linger $USER (Linux) or re-run with sudo (macOS)",
+          userServiceStartLine(
+            "loginctl enable-linger $USER (Linux) or re-run with sudo (macOS)",
+          ),
         ),
       );
     }
@@ -78,12 +85,17 @@ export function renderWorkerDaemonEnabled(
 export function renderWorkerDaemonDisabled(
   mode: OutputMode,
   serviceMode: ServiceMode,
+  alsoInstalledAs?: ServiceMode,
 ): void {
   if (mode === "json") {
     // deno-lint-ignore no-console
     console.log(
       JSON.stringify(
-        { enabled: false, serviceMode },
+        {
+          enabled: false,
+          serviceMode,
+          ...(alsoInstalledAs === undefined ? {} : { alsoInstalledAs }),
+        },
         null,
         2,
       ),
@@ -93,8 +105,11 @@ export function renderWorkerDaemonDisabled(
     writeOutput(
       `${green("✓")} Worker daemon disabled — ${label} definition removed`,
     );
+    writeAlsoInstalled(alsoInstalledAs, WORKER_DAEMON_COMMAND);
   }
 }
+
+const WORKER_DAEMON_COMMAND = "swamp worker daemon";
 
 export function renderWorkerDaemonStatus(
   status: WorkerDaemonStatus,
@@ -109,6 +124,23 @@ export function renderWorkerDaemonStatus(
 
   const label = serviceModeLabel(serviceMode);
 
+  if (!status.enabled && status.running) {
+    writeOutput(
+      `${dim(`Status (${label}):`)} ${
+        yellow("not configured")
+      }, but still running${
+        status.pid === undefined ? "" : ` as PID ${status.pid}`
+      }`,
+    );
+    writeOutput(
+      `${dim("Run")} ${bold("swamp worker daemon disable")} ${
+        dim("to stop it")
+      }`,
+    );
+    writeAlsoInstalled(status.alsoInstalledAs, WORKER_DAEMON_COMMAND);
+    return;
+  }
+
   if (!status.enabled) {
     writeOutput(
       `${dim(`Status (${label}):`)} ${dim("not configured")}`,
@@ -122,6 +154,7 @@ export function renderWorkerDaemonStatus(
         dim("to set up the daemon")
       }`,
     );
+    writeAlsoInstalled(status.alsoInstalledAs, WORKER_DAEMON_COMMAND);
     return;
   }
 
@@ -140,4 +173,5 @@ export function renderWorkerDaemonStatus(
   if (status.logPath) {
     writeOutput(`${dim("Logs:")}    ${status.logPath}`);
   }
+  writeAlsoInstalled(status.alsoInstalledAs, WORKER_DAEMON_COMMAND);
 }

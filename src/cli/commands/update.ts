@@ -48,7 +48,11 @@ import {
   restartDaemonsAfterUpdate,
 } from "../../infrastructure/update/daemon_restart.ts";
 import { createWorkerDaemonScheduler } from "../../infrastructure/daemon/worker_daemon_scheduler_factory.ts";
-import { createServiceScheduler } from "../../infrastructure/daemon/service_scheduler_factory.ts";
+import { isElevated } from "../../infrastructure/daemon/windows_security.ts";
+import {
+  createHostServiceScheduler,
+  createServiceScheduler,
+} from "../../infrastructure/daemon/service_scheduler_factory.ts";
 import {
   createScheduler,
   isRunningAsRoot,
@@ -353,14 +357,46 @@ export function daemonRestartTargets(
     serve: (
       mode: LaunchdMode,
     ) => Promise<{ restart(): Promise<DaemonRestartOutcome> }>;
+    host: (
+      mode: LaunchdMode,
+    ) => Promise<{ restart(): Promise<DaemonRestartOutcome> }>;
   } = {
     worker: (mode) => createWorkerDaemonScheduler({ mode }),
     serve: (mode) => createServiceScheduler({ mode }),
+    host: (mode) => createHostServiceScheduler({ mode }),
   },
+  os: typeof Deno.build.os = Deno.build.os,
+  elevated: () => boolean = isElevated,
 ): DaemonRestartTarget[] {
-  return [
+  const targets: DaemonRestartTarget[] = [
     { name: "worker", scheduler: () => orNotInstalled(factories.worker(mode)) },
     { name: "serve", scheduler: () => orNotInstalled(factories.serve(mode)) },
+    {
+      name: "serve host",
+      scheduler: () => orNotInstalled(factories.host(mode)),
+    },
+  ];
+  if (os !== "windows" || mode === "daemon") return targets;
+  // either kind may be installed on Windows; a non-elevated update cannot
+  // control a service, and cannot have replaced an admin-owned binary either
+  const service = (
+    create: () => Promise<{ restart(): Promise<DaemonRestartOutcome> }>,
+  ) =>
+  () => elevated() ? orNotInstalled(create()) : Promise.resolve(NOT_INSTALLED);
+  return [
+    ...targets,
+    {
+      name: "worker service",
+      scheduler: service(() => factories.worker("daemon")),
+    },
+    {
+      name: "serve service",
+      scheduler: service(() => factories.serve("daemon")),
+    },
+    {
+      name: "serve host service",
+      scheduler: service(() => factories.host("daemon")),
+    },
   ];
 }
 
@@ -380,13 +416,34 @@ async function orNotInstalled<T>(
   }
 }
 
+/** fires on a live record that says startedBy detached, not on the gate, which a background update runs without */
+export function detachedHostRestartTarget(
+  execPath: string,
+  version: string,
+  load: () => Promise<
+    {
+      realDetachedHostRestart: (
+        execPath: string,
+        version: string,
+      ) => () => Promise<DaemonRestartOutcome>;
+    }
+  > = () => import("../../serve/host/detached_host_restart.ts"),
+): DaemonRestartTarget {
+  return {
+    name: "serve host (background)",
+    scheduler: async () => ({
+      restart: (await load()).realDetachedHostRestart(execPath, version),
+    }),
+  };
+}
+
 async function daemonRestartScope(): Promise<
-  { mode: LaunchdMode } | { error: string } | null
+  { mode: LaunchdMode; execPath: string } | { error: string } | null
 > {
   try {
     const prefs = await new UpdatePreferencesFileRepository().read();
     if (!prefs.restartDaemons) return null;
-    return { mode: await resolveLaunchdMode() };
+    return { mode: await resolveLaunchdMode(), execPath: Deno.execPath() };
   } catch (err) {
     return { error: err instanceof Error ? err.message : String(err) };
   }
@@ -440,9 +497,13 @@ async function runBackgroundUpdate(
     if (restartScope && "error" in restartScope) {
       entry.daemonRestartError = restartScope.error;
     } else if (restartScope) {
-      const result = await restartDaemonsAfterUpdate(
-        daemonRestartTargets(restartScope.mode),
-      );
+      const result = await restartDaemonsAfterUpdate([
+        ...daemonRestartTargets(restartScope.mode),
+        detachedHostRestartTarget(
+          restartScope.execPath,
+          entry.versionAfter ?? "",
+        ),
+      ]);
       entry.daemonsRestarted = result.restarted;
       if (result.error) entry.daemonRestartError = result.error;
     }

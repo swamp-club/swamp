@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { ModelType } from "../domain/models/model_type.ts";
+import { isUuid } from "../domain/models/uuid.ts";
 import {
   dispatchTraceCarrier,
   dispatchTraceCoverage,
@@ -33,7 +34,6 @@ import { createDataId } from "../domain/data/data_id.ts";
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
 import { runInRootUnitOfWork } from "../infrastructure/persistence/repo_unit_of_work.ts";
 import { VaultService } from "../domain/vaults/vault_service.ts";
-import { SecretRedactor } from "../domain/secrets/secret_redactor.ts";
 import {
   type DefinitionLookupResult,
   findDefinitionByIdOrName,
@@ -48,6 +48,7 @@ import {
   SECRET_NOT_FOUND_CODE,
   SecretNotFoundError,
 } from "../domain/vaults/secret_not_found_error.ts";
+import type { DataHandle, RunModelResult } from "../domain/models/model.ts";
 import { createModelOutputId } from "../domain/models/model_output.ts";
 import { createDefinitionId } from "../domain/definitions/definition.ts";
 import {
@@ -72,8 +73,10 @@ import {
   ResolveModelParamsSchema,
   type ResolveSecretParams,
   ResolveSecretParamsSchema,
-  shipsReferencesOnly,
+  type RunModelParams,
+  RunModelParamsSchema,
 } from "../domain/remote/protocol.ts";
+import { MAX_CAPABILITY_PREDICATE_LENGTH } from "../domain/data/data_query_service.ts";
 import {
   type RpcChannel,
   RpcError,
@@ -81,16 +84,23 @@ import {
 } from "../domain/remote/rpc_channel.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import { jsonSafeClone } from "./serializer.ts";
-import type { ActiveDispatch, DispatchRegistry } from "./dispatch_registry.ts";
+import {
+  type ActiveDispatch,
+  bagReferenceId,
+  type DispatchRegistry,
+  registerDeliveredSecret,
+} from "./dispatch_registry.ts";
+import type { AuditEmitter } from "../domain/serve_audit/audit_emitter.ts";
+import { buildAuditEvent } from "../domain/serve_audit/audit_event_builder.ts";
 import {
   isHiddenFromWorker,
   workerHiddenStoredTypes,
 } from "./worker_control_plane_visibility.ts";
+import { namesServerPath } from "../domain/server_path.ts";
 import { parseUntrustedOrThrow } from "../domain/untrusted_parse.ts";
 import {
   assertSecretKeyNotDenied,
   assertVaultNotDenied,
-  ResourceClaimVerifier,
 } from "./dispatch_secret_authorization.ts";
 
 const capLogger = getSwampLogger(["serve", "capability"]);
@@ -104,21 +114,15 @@ function inVaultScope<T>(
 
 const SLOW_HANDLER_WARN_MS = 5_000;
 
-const MAX_CAPABILITY_PREDICATE_LENGTH = 4096;
-
 /** records or outputs serve holds per worker list read at a time */
 export const WORKER_READ_PAGE_SIZE = 1000;
 
 // createdAt has an index and identity breaks ties, so pages form a total order
 const WORKER_READ_SORT: QuerySort = { field: "createdAt", direction: "asc" };
 
-const RPC_PATH_PATTERN =
-  /(?:^|[\s"'`(])\/(?:opt|home|var|tmp|etc|usr|root|Users|private)\//;
-const RPC_SWAMP_PATH_PATTERN = /\/.swamp\//;
-
 export function sanitizeRpcError(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
-  if (RPC_PATH_PATTERN.test(raw) || RPC_SWAMP_PATH_PATTERN.test(raw)) {
+  if (namesServerPath(raw)) {
     return "Capability verb failed — internal error";
   }
   if (raw.length > 200) {
@@ -147,12 +151,27 @@ export function dataContentPath(
   }/${version}`;
 }
 
+/** attributes are not redacted as the stored record is, so they stay here */
+function workerHandle(handle: DataHandle): Omit<DataHandle, "attributes"> {
+  const { attributes: _attributes, ...rest } = handle;
+  return rest;
+}
+
+export const WORKER_READ_REFUSED_AUDIT_ACTION = "worker.capability.refused";
+
+export interface CapabilityServiceAudit {
+  emitter: AuditEmitter;
+  instanceId: string;
+}
+
 export interface CapabilityServiceOptions {
   repoDir: string;
   repoContext: RepositoryContext;
   dispatches?: DispatchRegistry;
   createVaultService?: () => Promise<VaultService>;
   readPageSize?: number;
+  /** read per refusal, since serve creates its emitter after this service */
+  audit?: () => CapabilityServiceAudit | undefined;
 }
 
 /**
@@ -165,8 +184,8 @@ export class CapabilityService {
   readonly #dispatches: DispatchRegistry | undefined;
   readonly #createVaultService: () => Promise<VaultService>;
   #vaultService: Promise<VaultService> | null = null;
-  readonly #claims: ResourceClaimVerifier;
   readonly #readPageSize: number;
+  #audit: (() => CapabilityServiceAudit | undefined) | undefined;
 
   constructor(options: CapabilityServiceOptions) {
     this.#repoDir = options.repoDir;
@@ -178,11 +197,55 @@ export class CapabilityService {
     this.#dispatches = options.dispatches;
     this.#createVaultService = options.createVaultService ??
       (() => VaultService.fromRepository(this.#repoDir));
-    this.#claims = new ResourceClaimVerifier({
-      verb: "resolveSecret",
-      repoFor: (dispatch) =>
-        this.#repoForWorker(dispatch.workerName, dispatch.dispatchId),
-    });
+    this.#audit = options.audit;
+  }
+
+  setAudit(audit: () => CapabilityServiceAudit | undefined): void {
+    this.#audit = audit;
+  }
+
+  /**
+   * a worker read outside a dispatch is refused and audited, as an enrolled
+   * worker that has no step must not read definitions or run records
+   */
+  #readableDispatch(
+    workerName: string,
+    dispatchId: string | undefined,
+    verb: string,
+  ): ActiveDispatch | null {
+    if (!this.#dispatches) return null;
+    let dispatch: ActiveDispatch | null;
+    try {
+      dispatch = this.#resolveDispatch(workerName, dispatchId, verb);
+    } catch (error) {
+      this.#auditRefusal(workerName, verb, "ambiguous dispatch");
+      throw error;
+    }
+    if (!dispatch) {
+      this.#auditRefusal(workerName, verb, "no active dispatch");
+      throw new Error(`${verb}: worker '${workerName}' has no active dispatch`);
+    }
+    return dispatch;
+  }
+
+  #auditRefusal(workerName: string, verb: string, reason: string): void {
+    const audit = this.#audit?.();
+    if (audit === undefined) return;
+    audit.emitter.emit(buildAuditEvent({
+      instanceId: audit.instanceId,
+      category: "access",
+      stage: "response",
+      outcome: "denied",
+      action: WORKER_READ_REFUSED_AUDIT_ACTION,
+      resourceKind: "worker",
+      resourceName: workerName,
+      principalKind: "worker",
+      principalId: workerName,
+      initiatedBy: `worker:${workerName}`,
+      sourceIp: "unknown",
+      requestId: crypto.randomUUID(),
+      detail: `${verb}; ${reason}`,
+    }));
   }
 
   #vault(): Promise<VaultService> {
@@ -229,21 +292,6 @@ export class CapabilityService {
     throw new Error(
       `${verb}: worker '${workerName}' has ${dispatches.length} active dispatches — dispatchId is required`,
     );
-  }
-
-  /**
-   * never throws: a worker with no dispatch, or several and no dispatchId, gets
-   * null and every control-plane type is hidden
-   */
-  #visibleDispatch(
-    workerName: string,
-    dispatchId: string | undefined,
-  ): ActiveDispatch | null {
-    try {
-      return this.#resolveDispatch(workerName, dispatchId, "read");
-    } catch {
-      return null;
-    }
   }
 
   /**
@@ -466,12 +514,17 @@ export class CapabilityService {
     workerName: string,
     params: ListVersionsParams & { dispatchId?: string },
   ): Promise<number[]> {
-    if (
-      isHiddenFromWorker(
-        params.modelType,
-        this.#visibleDispatch(workerName, params.dispatchId),
-      )
-    ) {
+    let dispatch: ActiveDispatch | null;
+    try {
+      dispatch = this.#readableDispatch(
+        workerName,
+        params.dispatchId,
+        "listVersions",
+      );
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    if (isHiddenFromWorker(params.modelType, dispatch)) {
       return Promise.resolve([]);
     }
     const repo = this.#repoForWorker(workerName, params.dispatchId);
@@ -549,44 +602,14 @@ export class CapabilityService {
           `resolveSecret: worker '${workerName}' has no active dispatch`,
         );
       }
-      // a version 6 runner loads references and sensitive fields through the
-      // protected route, so a claim never arrives for it; a method's own vault
-      // read still does, held to the allowlist below
+    }
+    if (params.resource !== undefined) {
+      throw new Error(
+        `resolveSecret: read a resource's sensitive fields through ${DISPATCH_SECRETS_PATH}, not resolveSecret`,
+      );
+    }
+    if (dispatch) {
       if (
-        params.resource !== undefined &&
-        dispatch.protocolVersion !== undefined &&
-        shipsReferencesOnly(dispatch.protocolVersion)
-      ) {
-        throw new Error(
-          `resolveSecret: a protocol version ${dispatch.protocolVersion} dispatch reads a resource's sensitive fields through ${DISPATCH_SECRETS_PATH}, not resolveSecret`,
-        );
-      }
-      if (params.resource !== undefined) {
-        // A claim admits a secret value only; the reader never asks for an
-        // annotation, so one with a claim is malformed and fails closed.
-        if (params.annotation) {
-          throw new Error(
-            "resolveSecret: a resource claim admits a secret value, not an annotation",
-          );
-        }
-        // A claim adds authority; it never removes access the arguments
-        // already grant. This also preserves reads of legacy records whose
-        // tags predate the write-path guards required for a verified claim.
-        if (
-          !this.#secretInAllowlist(
-            dispatch,
-            params.vaultName,
-            params.secretKey,
-          )
-        ) {
-          await this.#claims.verify(
-            dispatch,
-            params.resource,
-            params.vaultName,
-            params.secretKey,
-          );
-        }
-      } else if (
         !this.#secretInAllowlist(
           dispatch,
           params.vaultName,
@@ -617,9 +640,16 @@ export class CapabilityService {
       );
       // the dispatch's redactor must know the value before the reply leaves,
       // since the data plane scrubs resource writes with it; a step with no
-      // pre-dispatch secrets gets its redactor here
+      // pre-dispatch secrets gets its redactor here; a value the method reads
+      // itself is marked only when a marked argument carries it too
       if (dispatch) {
-        (dispatch.redactor ??= new SecretRedactor()).addSecret(value);
+        registerDeliveredSecret(
+          dispatch,
+          value,
+          dispatch.markedReferences?.has(
+            bagReferenceId(params.vaultName, params.secretKey),
+          ) === true,
+        );
       }
       return { value };
     });
@@ -681,17 +711,25 @@ export class CapabilityService {
     if (
       isHiddenFromWorker(
         params.definitionType,
-        this.#visibleDispatch(workerName, params.dispatchId),
+        this.#readableDispatch(workerName, params.dispatchId, "readDefinition"),
       )
     ) {
       return { found: false, definition: null };
     }
     const type = ModelType.create(params.definitionType);
-    const definition = await this.#repoContext.definitionRepo.findByName(
-      type,
-      params.idOrName,
-    );
-    return jsonSafeClone({ found: definition !== null, definition });
+    const definitionRepo = this.#repoContext.definitionRepo;
+    let definition = await definitionRepo.findByName(type, params.idOrName);
+    // findById builds a file path from the id, which a worker chose
+    if (definition === null && isUuid(params.idOrName)) {
+      definition = await definitionRepo.findById(
+        type,
+        createDefinitionId(params.idOrName),
+      );
+    }
+    return jsonSafeClone({
+      found: definition !== null,
+      definition: definition?.toData() ?? null,
+    });
   }
 
   async readOutput(
@@ -729,7 +767,11 @@ export class CapabilityService {
     workerName: string,
     params: ReadOutputParams & { dispatchId?: string },
   ): AsyncGenerator<unknown[]> {
-    const dispatch = this.#visibleDispatch(workerName, params.dispatchId);
+    const dispatch = this.#readableDispatch(
+      workerName,
+      params.dispatchId,
+      "readOutput",
+    );
     if (isHiddenFromWorker(params.modelType, dispatch)) return;
     const pages = this.#repoContext.outputRepo.findPages(
       ModelType.create(params.modelType),
@@ -758,7 +800,7 @@ export class CapabilityService {
   ): boolean {
     return isHiddenFromWorker(
       params.modelType,
-      this.#visibleDispatch(workerName, params.dispatchId),
+      this.#readableDispatch(workerName, params.dispatchId, "readOutput"),
     );
   }
 
@@ -768,7 +810,7 @@ export class CapabilityService {
   ): Promise<unknown> {
     const resolved = await this.#findVisibleDefinition(
       params.modelIdOrName,
-      this.#visibleDispatch(workerName, params.dispatchId),
+      this.#readableDispatch(workerName, params.dispatchId, "resolveModel"),
     );
     if (!resolved) {
       return { found: false };
@@ -776,8 +818,44 @@ export class CapabilityService {
     return jsonSafeClone({
       found: true,
       modelType: resolved.type.normalized,
-      definition: resolved.definition,
+      definition: resolved.definition.toData(),
     });
+  }
+
+  /**
+   * a failed run is a value the calling method reads, so it is not thrown,
+   * which would cut its message; the stack names serve's files and stays here
+   */
+  async runModel(
+    workerName: string,
+    params: RunModelParams & { dispatchId?: string },
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    const { dispatchId, ...options } = params;
+    const dispatch = this.#readableDispatch(workerName, dispatchId, "runModel");
+    if (!dispatch?.runModel) {
+      throw new Error("runModel: this dispatch cannot start nested runs");
+    }
+    const result = await dispatch.runModel(options, signal);
+    return jsonSafeClone(
+      result.ok
+        ? { ok: true, resources: result.resources.map(workerHandle) }
+        : {
+          ok: false,
+          error: { message: this.#workerMessage(dispatch, result) },
+        },
+    );
+  }
+
+  #workerMessage(
+    dispatch: ActiveDispatch,
+    { error }: RunModelResult & { ok: false },
+  ): string {
+    let message = error.message;
+    for (const redactor of [dispatch.runRedactor, dispatch.redactor]) {
+      message = redactor?.redact(message) ?? message;
+    }
+    return message.replaceAll(this.#repoDir, "<repo>");
   }
 
   /**
@@ -787,7 +865,7 @@ export class CapabilityService {
   registerHandlers(channel: RpcChannel, workerName: string): void {
     const safe = <T>(
       verb: string,
-      fn: (params: unknown) => Promise<T>,
+      fn: (params: unknown, ctx: RpcHandlerContext) => Promise<T>,
     ): (params: unknown, ctx: RpcHandlerContext) => Promise<T> =>
     async (params, ctx) => {
       const start = performance.now();
@@ -818,12 +896,15 @@ export class CapabilityService {
           },
           (observation) => {
             ctx.responseTrace = observation.carrier;
-            return fn(params);
+            return fn(params, ctx);
           },
           dispatchTraceCarrier(dispatch?.traceHeaders, ctx.trace),
         );
         const elapsedMs = Math.round(performance.now() - start);
-        if (elapsedMs >= SLOW_HANDLER_WARN_MS) {
+        // a nested run takes as long as its method does
+        if (
+          elapsedMs >= SLOW_HANDLER_WARN_MS && verb !== RemoteMethod.runModel
+        ) {
           capLogger.warn(
             "Handler slow: {verb} for worker {worker} took {elapsedMs}ms (request {requestId})",
             { verb, worker: workerName, elapsedMs, requestId: ctx.requestId },
@@ -947,6 +1028,17 @@ export class CapabilityService {
             ...parseUntrustedOrThrow(ResolveModelParamsSchema, params),
             dispatchId: extractDispatchId(params),
           }),
+      ),
+    );
+    channel.register(
+      RemoteMethod.runModel,
+      safe(
+        RemoteMethod.runModel,
+        (params, ctx) =>
+          this.runModel(workerName, {
+            ...parseUntrustedOrThrow(RunModelParamsSchema, params),
+            dispatchId: extractDispatchId(params),
+          }, ctx.signal),
       ),
     );
   }

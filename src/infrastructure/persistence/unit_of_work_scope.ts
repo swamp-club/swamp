@@ -25,9 +25,17 @@ import type {
 } from "../../domain/datastore/unit_of_work.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import { resourceRootUrl } from "../runtime/resource_root.ts";
-import type { TypedChange } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
+import {
+  AppendUnrecordedError,
+  type TypedChange,
+} from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
+import {
+  DefinitionNameTakenError,
+  isNameRefusal,
+} from "../../domain/definitions/definition_name_taken.ts";
 import { legacyUnitOfWorkTarget } from "./legacy_unit_of_work.ts";
 import {
+  directAppenders,
   typedStagers,
   unitAdmissions,
   unitOfWorkBinding,
@@ -202,6 +210,58 @@ export async function stageTyped(
 }
 
 /**
+ * commits a new auto-definition or throws, never staging it past a failure: a
+ * run would otherwise commit data under an id whose definition never lands
+ */
+export async function commitCreated(
+  markDirty: MarkDirtyHook | undefined,
+  name: string,
+  changes: readonly TypedChange[],
+): Promise<void> {
+  // the unit staging would use, which one a use case opened may hide
+  const unit = markDirty && boundTypedStager(markDirty)?.unit;
+  const append = markDirty && directAppenders.of(markDirty);
+  try {
+    if (
+      unit !== undefined && append !== undefined &&
+      await runInUnitOfWork(unit, () => append(changes))
+    ) return;
+  } catch (error) {
+    const cause = error instanceof AppendUnrecordedError ? error.cause : error;
+    if (isNameRefusal(cause)) {
+      throw new DefinitionNameTakenError(name);
+    }
+    throw cause;
+  }
+  throw new Error(
+    `The definition ${name} could not be committed on its own, so nothing was saved`,
+  );
+}
+
+/**
+ * commits the changes that give a definition a new name, before any file is
+ * written. False when they are left for the unit to commit: a repository with
+ * no hook of its own, or `orStage` and any failure but a taken name
+ */
+export async function commitClaim(
+  markDirty: MarkDirtyHook | undefined,
+  name: string,
+  changes: readonly TypedChange[],
+  orStage: boolean,
+): Promise<boolean> {
+  if (markDirty === undefined) return false;
+  try {
+    await commitCreated(markDirty, name, changes);
+    return true;
+  } catch (error) {
+    if (!orStage || error instanceof DefinitionNameTakenError) throw error;
+    logger
+      .warn`Saving ${name} at once failed, so it is saved when the open work commits: ${error}`;
+    return false;
+  }
+}
+
+/**
  * removes a file that exists, signalled first; one already absent throws
  * NotFound unsignalled, so a hook is never told of a path nothing removed
  */
@@ -229,6 +289,12 @@ export function typedStagingActive(
   if (markDirty === undefined) return adoptingStager() !== undefined;
   return unitOfWorkBinding.requiresUnit(markDirty) &&
     boundTypedStager(markDirty) !== undefined;
+}
+
+export function requiresUnitOfWork(
+  markDirty: MarkDirtyHook | undefined,
+): boolean {
+  return markDirty !== undefined && unitOfWorkBinding.requiresUnit(markDirty);
 }
 
 /**

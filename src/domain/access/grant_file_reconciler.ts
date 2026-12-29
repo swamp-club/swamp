@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DefinitionNameTakenError } from "../definitions/definition_name_taken.ts";
+import { findOrCreateRecord } from "../definitions/find_or_create_record.ts";
 import { getLogger } from "@logtape/logtape";
 import {
   type Grant,
@@ -61,7 +63,7 @@ function grantIdentityKey(grant: Grant): string {
   return `${subject}|${grant.effect}|${actions}|${resource}|${condition}`;
 }
 
-function buildFileGrant(entry: GrantFileEntry, filename: string): Grant {
+export function buildFileGrant(entry: GrantFileEntry, filename: string): Grant {
   return {
     id: crypto.randomUUID(),
     subject: entry.subject,
@@ -212,6 +214,11 @@ function reconcileOneFile(
       store.ensureDefinition(instanceName).then((modelId) => {
         const grant = buildFileGrant(entry, filename);
         return store.writeGrant(modelId, instanceName, grant);
+      }).catch((error) => {
+        if (!(error instanceof DefinitionNameTakenError)) throw error;
+        result.created--;
+        logger
+          .warn`A file grant from ${filename} was not created: another behavior has the name ${instanceName}. It is tried again at the next start or reload`;
       }),
     );
     result.created++;
@@ -272,7 +279,6 @@ export async function reconcileAllFileGrants(
 
   const perFile = new Map<string, MaterializeResult>();
   const allWrites: Promise<void>[] = [];
-  let totalCreated = 0;
   let totalUpdated = 0;
   let totalRevoked = 0;
   let totalReactivated = 0;
@@ -288,7 +294,6 @@ export async function reconcileAllFileGrants(
     );
     perFile.set(filename, result);
     allWrites.push(...writes);
-    totalCreated += result.created;
     totalUpdated += result.updated;
     totalRevoked += result.revoked;
     totalReactivated += result.reactivated;
@@ -316,7 +321,6 @@ export async function reconcileAllFileGrants(
     }
     perFile.set(filename, result);
     allWrites.push(...writes);
-    totalCreated += result.created;
     totalUpdated += result.updated;
     totalRevoked += result.revoked;
     totalReactivated += result.reactivated;
@@ -325,6 +329,9 @@ export async function reconcileAllFileGrants(
 
   await Promise.all(allWrites);
 
+  // counted once the writes settled, which take back a grant whose name is held
+  const totalCreated = [...perFile.values()]
+    .reduce((sum, { created }) => sum + created, 0);
   return {
     totalCreated,
     totalUpdated,
@@ -373,22 +380,23 @@ export function createFileGrantStore(
     },
 
     async ensureDefinition(instanceName: string) {
-      let def = await readRepo.findByName(
-        GRANT_MODEL_TYPE,
-        instanceName,
-      );
-      if (!def) {
-        def = Definition.create({
-          type: GRANT_MODEL_TYPE.normalized,
-          name: instanceName,
-          // stamped at creation because persistence does not; absent,
-          // DefinitionUpgradeService declines to migrate the definition
-          typeVersion: grantModel.version,
-        });
-        await writeRepo.save(GRANT_MODEL_TYPE, def);
-        onDefinitionSaved?.(writeRepo.getPath(GRANT_MODEL_TYPE, def.id));
+      const { definition: { id }, created } = await findOrCreateRecord({
+        find: () => readRepo.findByName(GRANT_MODEL_TYPE, instanceName),
+        create: () =>
+          Definition.create({
+            type: GRANT_MODEL_TYPE.normalized,
+            name: instanceName,
+            // stamped at creation because persistence does not; absent,
+            // DefinitionUpgradeService declines to migrate the definition
+            typeVersion: grantModel.version,
+          }),
+        save: (definition) =>
+          writeRepo.save(GRANT_MODEL_TYPE, definition, { orStage: true }),
+      });
+      if (created) {
+        onDefinitionSaved?.(writeRepo.getPath(GRANT_MODEL_TYPE, id));
       }
-      return def.id;
+      return id;
     },
 
     async writeGrant(modelId: string, instanceName: string, grant: Grant) {

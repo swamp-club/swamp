@@ -35,7 +35,9 @@ the work yourself step by step rather than author a swamp workflow.
   quoting. Strings passed as `${value}` render as `"value"` in log output;
   wrapping them in literal quotes (`"${value}"`) doubles the quotes to
   `""value""`. Numbers and other primitives render unquoted, so a bare
-  `${count}` is correct in all cases.
+  `${count}` is correct in all cases. Never interpolate prose: when a phrase or
+  a plural form depends on a condition, choose between two log calls, since an
+  interpolated `""` or `" after it was sent"` prints quoted too.
 
 - Copy between SQLite databases through a second `node:sqlite` connection, not
   `ATTACH DATABASE`: Deno refuses `ATTACH` without full permissions for the
@@ -138,11 +140,15 @@ a pre-PR gate — the verification workflows cover all of them.
 
 - Follows domain driven design principles. Use the `ddd` skill when designing or
   reviewing code.
+- `main.ts` dispatches helper processes from light marker modules and loads the
+  CLI through exactly one `import()` of `cli_main.ts`: a compiled binary writes
+  its V8 code cache once, when the first module graph finishes loading, so a
+  module loaded later runs uncached (`integration/main_entry_rules_test.ts`)
 - Uses Cliffy for the command line; top-level commands load lazily through
   `src/cli/root_routes.ts`, never by a static import from startup code, and
   `data`, `workflow`, `behavior`, `model`, `model method`, `extension`, `vault`,
-  `datastore`, `access`, `access token`, `serve` and `serve workspace`
-  subcommands through their group's `*_routes.ts` table
+  `datastore`, `access`, `access token`, `serve`, `serve host` and
+  `serve workspace` subcommands through their group's `*_routes.ts` table
 - Uses Ink for interactive terminal UIs (search, TUI dashboard)
 - Uses LogTape for logging and non-interactive output (`"log"` mode)
 - Uses JSON for structured output (`"json"` mode via `--json`)
@@ -150,6 +156,8 @@ a pre-PR gate — the verification workflows cover all of them.
 - Start at `design/README.md` (the six primitives and the index) and
   `design/architecture.md` to understand the design
 
+- Serve's MCP endpoint lives in `src/serve/mcp/`, the only place the MCP SDK is
+  imported; see `design/surfaces/mcp.md`
 - Swamp apps run sandboxed and reach serve only through the broker; see
   `design/surfaces/apps.md` before changing what they can reach
 
@@ -194,12 +202,18 @@ generators, tests in `src/libswamp/`) may import names `mod.ts` does not list.
   `integration/test_helpers.ts` first. The bundler's `DENO_DIR` lives under
   `SWAMP_HOME`, so an empty one makes `deno bundle` download esbuild from npm on
   every run — a network dependency `withMockedFetch` cannot stub.
+- A test that bundles with `NPM_CONFIG_REGISTRY` pointed at a dead address calls
+  `warmSharedEsbuild()` from `integration/test_helpers.ts` first. Test files run
+  sharded, so no other file can be relied on to have put esbuild in the shared
+  cache.
 - **Integration tests** (`integration/`): wire real components together
   in-process — repositories on a real temp filesystem, services + event buses,
   port-0 mock servers. Must NOT spawn the CLI as a subprocess.
 - **Architecture fitness tests** (`integration/*_rules_test.ts`,
+  `integration/architecture*_test.ts`, `src/**/*_arch_test.ts`,
   `arch_fitness_helpers.ts`): static rules over the source tree (layer
   boundaries, libswamp encapsulation, json-mode conformance, license headers).
+  Run all of them while iterating, not only in `verify-build`.
 - **Property tests** (`*_property_test.ts`, fast-check): invariants and
   round-trips for parsers, serialization, and data lifecycle.
 - **Contract/conformance tests** (`packages/testing/` suites): run first-party
@@ -240,6 +254,10 @@ changes that aren't tied to a single building block:
   elapsed times); assert on work done (call counts, events) instead.
 - Never sleep to advance a file's mtime — set it explicitly with `Deno.utime`.
 - Generate unique test IDs with `crypto.randomUUID()`, not `Date.now()`.
+- A test that needs a refused connection dials the fixed port 2, never a port it
+  opened and closed: another process can be given that port and answer. When the
+  server starts later, bind it to port 0 and switch the address through a
+  `SwampTransport` or the `createSocket` option.
 - Keep tests correct under `deno test --repeats`, which the scheduled flaky-test
   job runs: each repeat must exercise the code path again, not pass against
   state an earlier repeat left behind. A test that registers a type in a
@@ -303,6 +321,14 @@ changes that aren't tied to a single building block:
   replicate pass a `privateRoot`, never the real `/tmp/swamp-<uid>`.
   `verify-build` runs the suite under a fresh `TMPDIR` and fails on anything
   left in it.
+- A test restores the global state it changes (registries, `console`, logging):
+  `test-shards` loads small test files into one module graph. A file that needs
+  fresh state goes in `ISOLATED_FILES` in `scripts/test_shards.ts`; see **Test
+  shards** in `scripts/README.md`.
+- A fixture path a test hands to code that reads or writes the disk is a temp
+  dir of the test's own or a path no test creates, never a fixed shared path
+  such as `/tmp/repo`: other processes on the host write there and leave files
+  behind, and the code under test reads them.
 
 IMPORTANT: CLI command tests require logging initialization and model barrel
 imports before they can run. See `src/cli/commands/data_get_test.ts` for the

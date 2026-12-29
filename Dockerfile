@@ -7,14 +7,14 @@
 # ADD --checksum needs BuildKit (docker buildx, or Docker 23+); the classic
 # builder is not supported. TARGETARCH picks the stage for the platform built.
 FROM scratch AS litestream-amd64
-ADD --checksum=sha256:cfb371176d164437ae869f8351cfde49bd1804ae71c61923f75c9cba9c9c006d https://github.com/benbjohnson/litestream/releases/download/v0.5.17/litestream-0.5.17-linux-x86_64.tar.gz /litestream.tar.gz
+ADD --checksum=sha256:4e1688865b0b3e064de9ca3c6b4145389c4835b05c416e584f034b9c3bf424f6 https://github.com/benbjohnson/litestream/releases/download/v0.5.20/litestream-0.5.20-linux-x86_64.tar.gz /litestream.tar.gz
 
 FROM scratch AS litestream-arm64
-ADD --checksum=sha256:f8ca4a050095c1efbda2c4365172e61bf9d955ea0d9ac42f448b52e51819baa5 https://github.com/benbjohnson/litestream/releases/download/v0.5.17/litestream-0.5.17-linux-arm64.tar.gz /litestream.tar.gz
+ADD --checksum=sha256:3d6161620c67fbaa040e17a3cc829216199ecb6b0e0773d77ea93b0c75230328 https://github.com/benbjohnson/litestream/releases/download/v0.5.20/litestream-0.5.20-linux-arm64.tar.gz /litestream.tar.gz
 
 FROM litestream-${TARGETARCH} AS litestream
 
-FROM denoland/deno:2.9.8
+FROM denoland/deno:2.9.9
 
 ARG SWAMP_VERSION="dev"
 ARG VCS_REF=""

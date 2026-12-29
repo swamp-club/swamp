@@ -429,3 +429,52 @@ Deno.test({
     }, { bHoldsRecords: false });
   },
 });
+
+Deno.test({
+  name:
+    "v3 join: a member routed to serve implicitly moves its own records aside locally and writes nothing to the datastore, and an explicit --server still goes to serve (swamp-club#5567)",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withJoiningCheckout(async ({ repoB, datastorePath }) => {
+      // a dead address: any request routed to serve fails
+      const deadServe = "http://127.0.0.1:9";
+      const json = ["--repo-dir", repoB, "--json"];
+      const datastoreBefore = await snapshot(datastorePath);
+      const recordsBefore = await snapshot(swampPath(repoB, "data"));
+
+      await withMockedEnv(
+        { ...UNSET_ENV, SWAMP_SERVE_URL: deadServe },
+        async () => {
+          await runCliRejecting({
+            args: [
+              "doctor",
+              "datastores",
+              "--repair",
+              "--yes",
+              "--server",
+              deadServe,
+              ...json,
+            ],
+          });
+          assertEquals(
+            await snapshot(swampPath(repoB, "data")),
+            recordsBefore,
+            "an explicit --server goes to serve and moves nothing here",
+          );
+
+          const moved = JSON.parse(
+            (await runCli({
+              args: ["doctor", "datastores", "--repair", "--yes", ...json],
+            })).join("\n"),
+          );
+          assertEquals(moved.status, "pre_v3_records_moved");
+        },
+      );
+      assertEquals(
+        await snapshot(datastorePath),
+        datastoreBefore,
+        "the shared datastore is untouched",
+      );
+    }, { bHoldsRecords: true });
+  },
+});

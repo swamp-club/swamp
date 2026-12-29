@@ -145,3 +145,19 @@ export function recordedSkillsDirs(files: readonly string[]): string[] {
   }
   return result;
 }
+
+/**
+ * where this checkout keeps a skill path recorded under another tool's dir. The
+ * path is repo-controlled, so callers contain each result before using it
+ */
+export function ownSkillPaths(
+  file: string,
+  ownDirs: readonly string[],
+): string[] {
+  const path = file.replaceAll("\\", "/");
+  const own = ownDirs.map((dir) => dir.replaceAll("\\", "/"));
+  const [recordedDir] = recordedSkillsDirs([path]);
+  if (recordedDir === undefined || own.includes(recordedDir)) return [];
+  const rest = path.slice(recordedDir.length);
+  return own.map((dir) => `${dir}${rest}`);
+}

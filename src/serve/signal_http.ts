@@ -31,9 +31,6 @@ import {
   type ControlTelemetry,
   createControlTelemetry,
 } from "./telemetry.ts";
-import { resolveActorIdentity } from "../domain/serve_audit/actor_identity.ts";
-import type { AuditOutcome } from "../domain/serve_audit/audit_event.ts";
-import { buildAuditEvent } from "../domain/serve_audit/audit_event_builder.ts";
 import {
   IDEMPOTENCY_KEY_FORM,
   isIdempotencyKey,
@@ -41,13 +38,16 @@ import {
   SIGNAL_PAYLOAD_MAX_BYTES,
   SIGNAL_WORKFLOW_MAX_LENGTH,
 } from "../domain/workflows/signal_wait.ts";
+import {
+  isWaitScope,
+  WAIT_SCOPE_FORM,
+} from "../domain/workflows/wait_scope.ts";
 import { normalizeWaitId } from "../domain/workflows/signal_wait_records.ts";
 import {
   type AccessCaller,
   type ConnectionContext,
   isCallerAuthorized,
   isRestrictedCommand,
-  resolveDisplayPrincipal,
   type TokenSessionBinding,
 } from "./handlers/shared.ts";
 import {
@@ -56,12 +56,15 @@ import {
   limitFailedAttempts,
 } from "./rate_limiter.ts";
 import {
-  continueAfterSignal,
-  deliverSignalForCaller,
+  deliverAnswerAndContinue,
+  emitSignalResponseAudit,
   type SignalDeliveryAddress,
   type SignalDeliveryResult,
 } from "./signal_delivery.ts";
-import type { ServerTokenAuthResult } from "./token_auth.ts";
+import {
+  type ServerTokenAuthResult,
+  tokenRefusedResponse,
+} from "./token_auth.ts";
 import { readBodyWithLimit } from "./webhook.ts";
 import { followerHttpForward } from "./follower_requests.ts";
 
@@ -115,12 +118,17 @@ export const SIGNAL_STATUS: Record<SignalDeliveryResult["status"], number> = {
   pending: 202,
   // Received, for a caller who is not told whether a wait took it.
   accepted: 202,
+  // A run was started for it, and is not finished.
+  started: 202,
   // Not reached over HTTP: this route always reads an `accepted` answer.
   upgrade_required: 426,
   not_found: 404,
   invalid_payload: 422,
   already_settled: 409,
   already_pending: 409,
+  too_many_pending: 409,
+  // the request does not fit what the step declares, whatever its runs do
+  scope_mismatch: 400,
   // The key is declared and nothing waits on it now: the request is right
   // and the workflow's state refuses it. The body's `status` tells it from
   // a wait that is already settled.
@@ -128,6 +136,10 @@ export const SIGNAL_STATUS: Record<SignalDeliveryResult["status"], number> = {
   expired: 410,
   closed: 410,
   unsupported: 501,
+  // nothing was stored: the server would not start a run now
+  busy: 503,
+  // an operator's grant, which no retry clears
+  start_denied: 403,
   unreadable: 500,
   failed: 500,
 };
@@ -173,6 +185,7 @@ export async function handleSignalHttpRequest(
     collectives: [],
     groups: [],
     sourceIp,
+    agent: undefined,
   };
 
   if (ctx.authConfig.mode !== "none") {
@@ -189,7 +202,7 @@ export async function handleSignalHttpRequest(
     if (guarded.limited) return tooManyRequests(guarded.retryAfterSeconds);
     const auth = guarded.result;
     if (!auth.ok) {
-      return new Response(`Unauthorized: ${auth.reason}`, { status: 401 });
+      return tokenRefusedResponse();
     }
     tokenBinding = {
       name: auth.tokenName,
@@ -204,6 +217,7 @@ export async function handleSignalHttpRequest(
       loginIdentity: auth.oauthIdentity,
       client: auth.client,
       delegation: auth.delegation,
+      agent: undefined,
     };
   }
 
@@ -338,7 +352,11 @@ async function answerSignal(
   } else {
     // Only the shape is judged here. Whether the two name anything is
     // decided after the caller is authorized, and answered 404.
-    const { workflow, key } = body as { workflow?: unknown; key?: unknown };
+    const { workflow, key, scope } = body as {
+      workflow?: unknown;
+      key?: unknown;
+      scope?: unknown;
+    };
     if (
       typeof workflow !== "string" || workflow.length === 0 ||
       workflow.length > SIGNAL_WORKFLOW_MAX_LENGTH ||
@@ -350,7 +368,15 @@ async function answerSignal(
         `Request body must be {"workflow": ..., "key": ..., "payload": ...}: a workflow name or ID of at most ${SIGNAL_WORKFLOW_MAX_LENGTH} characters, a key of at most ${SIGNAL_KEY_MAX_LENGTH}, and no "waitId"`,
       );
     }
-    address = { workflow, key };
+    if (
+      scope !== undefined && (typeof scope !== "string" || !isWaitScope(scope))
+    ) {
+      return refuse(
+        "invalid_request",
+        `"scope" must be ${WAIT_SCOPE_FORM}, or left out`,
+      );
+    }
+    address = { workflow, key, ...(scope !== undefined ? { scope } : {}) };
   }
 
   // What names the signal across the sender's retries, in the header HTTP
@@ -366,71 +392,32 @@ async function answerSignal(
   // The wait ID, or the workflow a key address names: as sent until it
   // resolves, then under its canonical name, as its denial is audited.
   let named = "waitId" in address ? address.waitId : address.workflow;
-  const result = await deliverSignalForCaller(ctx, caller, {
+  const result = await deliverAnswerAndContinue(ctx, caller, {
     requestId,
     ...address,
     payload: (body as { payload: unknown }).payload,
     ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
   }, {
+    principal: caller.principal,
+    ...(tokenBinding ? { token: tokenBinding } : {}),
+  }, {
     onWorkflowResolved: (name) => {
       named = name;
     },
-  });
-  emitResponseAudit(ctx, caller, requestId, named, result);
-  await continueAfterSignal(ctx, result, {
-    principal: caller.principal,
-    ...(tokenBinding ? { token: tokenBinding } : {}),
+    answer: (result) =>
+      emitSignalResponseAudit(ctx, caller, requestId, named, result),
   });
 
   // The run is for the server alone; the caller is told it only in `data`.
-  const { status, run: _run, workflow: _workflow, ...rest } = result as
+  const {
+    status,
+    run: _run,
+    workflow: _workflow,
+    started: _started,
+    ...rest
+  } = result as
     & typeof result
-    & { run?: unknown; workflow?: unknown };
+    & { run?: unknown; workflow?: unknown; started?: unknown };
   outcome.code = status;
   return Response.json({ status, ...rest }, { status: SIGNAL_STATUS[status] });
-}
-
-/**
- * the resource is the workflow once the caller was told it, otherwise the name
- * as sent or its canonical name once resolved. A denial is audited separately
- * where it is decided.
- */
-function emitResponseAudit(
-  ctx: ConnectionContext,
-  caller: AccessCaller,
-  requestId: string,
-  named: string,
-  result: SignalDeliveryResult,
-): void {
-  if (!ctx.auditEmitter) return;
-  const { principal, sourceIp } = caller;
-  const outcome: AuditOutcome =
-    result.status === "delivered" || result.status === "pending" ||
-      result.status === "accepted"
-      ? "success"
-      : "failure";
-  ctx.auditEmitter.emit(buildAuditEvent({
-    instanceId: ctx.instanceId ?? "unknown",
-    category: "execution",
-    stage: "response",
-    outcome,
-    action: "workflow.signal",
-    resourceKind: "workflow",
-    resourceName: (result.status === "delivered" || result.status === "pending"
-      ? result.data.workflowName
-      : undefined) ??
-      named,
-    principalKind: principal?.kind ?? "anonymous",
-    principalId: principal?.id ?? "anonymous",
-    initiatedBy: principal ? resolveDisplayPrincipal(principal, ctx) : "ghost",
-    actor: resolveActorIdentity(
-      principal,
-      ctx.resolvedUserNames,
-      caller.loginIdentity,
-    ),
-    client: caller.client,
-    sourceIp,
-    requestId,
-    detail: result.status === "delivered" ? undefined : result.status,
-  }));
 }

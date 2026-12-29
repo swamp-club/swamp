@@ -21,6 +21,7 @@ import { dirname, fromFileUrl, join } from "@std/path";
 import { ensureDir } from "@std/fs";
 import { stringify as stringifyYaml } from "@std/yaml";
 import { waitFor } from "@swamp-club/swamp-testing";
+import { bundleExtension } from "../src/domain/models/bundle.ts";
 import { getSwampDataDir } from "../src/infrastructure/persistence/paths.ts";
 import { SENDER_LOCK_FILE } from "../src/infrastructure/telemetry/telemetry_sender_process.ts";
 import { withGateCredentialEnv } from "./auth_gate_fixture.ts";
@@ -120,6 +121,36 @@ export async function linkSharedSwampDenoCache(
   }
 }
 
+let esbuildWarmed: Promise<void> | undefined;
+
+/**
+ * installs esbuild in the shared cache from the real npm registry; call before
+ * bundling with npm pointed at a dead registry, since the file that would
+ * otherwise have warmed the cache may run in another shard
+ */
+export function warmSharedEsbuild(): Promise<void> {
+  esbuildWarmed ??= bundleWarmModule().catch((error) => {
+    esbuildWarmed = undefined;
+    throw error;
+  });
+  return esbuildWarmed;
+}
+
+async function bundleWarmModule(): Promise<void> {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-esbuild-warm-" });
+  try {
+    const entry = join(dir, "warm.ts");
+    await Deno.writeTextFile(entry, "export const warm = 1;\n");
+    await bundleExtension(entry, Deno.execPath(), {
+      env: { DENO_DIR: SHARED_SWAMP_DENO_CACHE },
+    });
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch((error) => {
+      if (Deno.build.os !== "windows") throw error;
+    });
+  }
+}
+
 export const CLI_ARGS = [
   "run",
   "--config",
@@ -130,6 +161,8 @@ export const CLI_ARGS = [
   "--allow-env",
   "--allow-run",
   "--allow-sys",
+  // loopback only, for the gate fixture's whoami
+  "--allow-net=127.0.0.1",
   join(PROJECT_ROOT, "main.ts"),
 ];
 

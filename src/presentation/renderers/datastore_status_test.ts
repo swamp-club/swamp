@@ -69,6 +69,25 @@ Deno.test("datastore status renderer: serve's explicit leases are listed with ho
   );
 });
 
+Deno.test("datastore status renderer: a v3 commit log shows its head cursor in both modes, and a serve that sends none shows no head line", () => {
+  const data: DatastoreStatusData = {
+    ...STATUS,
+    format: 3,
+    commitLog: { storedCommits: 7, compactedThrough: 2, headCursor: 9 },
+  };
+  const log = render("log", data);
+  assertStringIncludes(log, "Commits: 7 stored, compacted through 2");
+  assertStringIncludes(log, "Head:    cursor 9");
+  assertEquals(JSON.parse(render("json", data)).commitLog.headCursor, 9);
+  assertEquals(
+    render("log", {
+      ...data,
+      commitLog: { storedCommits: 7, compactedThrough: 2 },
+    }).includes("Head:"),
+    false,
+  );
+});
+
 Deno.test("datastore status renderer: a local status lists no lease section", () => {
   assertEquals(render("log", STATUS).includes("Explicit Leases"), false);
 });
@@ -209,4 +228,23 @@ Deno.test("datastore status renderer: a rejected entry lists each version that d
   assertEquals(json.outbox[0].writes, data.outbox![0].writes);
   assertEquals(json.outbox[0].retryable, true);
   assertEquals(json.outbox[0].next, next);
+});
+
+Deno.test("datastore status renderer: a config file serve does not show the member is named with the grant to ask for, in both modes (swamp-club#6579)", () => {
+  const data: DatastoreStatusData = {
+    ...STATUS,
+    configNotShown: [{
+      path: "vaults/local_encryption/default.yaml",
+      kind: "vault",
+      name: "default",
+      resource: "vault:default",
+    }],
+  };
+  const log = render("log", data);
+  assertStringIncludes(log, "vaults/local_encryption/default.yaml");
+  assertStringIncludes(log, "--allow read --on vault:default");
+  assertEquals(
+    JSON.parse(render("json", data)).configNotShown[0].name,
+    "default",
+  );
 });

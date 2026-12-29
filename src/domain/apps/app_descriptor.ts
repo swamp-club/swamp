@@ -19,8 +19,13 @@
 
 import { parse as parseYaml } from "@std/yaml";
 import { z } from "zod";
-import { isAppReadCapability } from "@swamp-club/app-sdk/capabilities";
+import { isAppCapability } from "@swamp-club/app-sdk/capabilities";
 import { BRIDGE_VERSION } from "@swamp-club/app-sdk/bridge";
+import {
+  FILES_CAPABILITY,
+  FILES_MAX_PATTERNS,
+  patternProblem,
+} from "@swamp-club/app-sdk/repo_files";
 import { markErrorPaths, UserError } from "../errors.ts";
 import { PlatformFieldSchema } from "./app_platform.ts";
 
@@ -49,8 +54,8 @@ const safeEntry = z.string().min(1).max(500).refine(
 
 const methodName = z.string().min(1).max(200);
 
-// one type per behavior, so the broker always knows which type to pin; the
-// method names are the grant, so any other method of the behavior is refused
+// a named entry pins one type per behavior and an unnamed one grants every
+// behavior of its type; either way the grant, never the app, names the type
 const MethodGrantSchema = z.strictObject({
   behavior: z.string().min(1).max(200).optional(),
   model: z.string().min(1).max(200).optional(),
@@ -61,12 +66,6 @@ const MethodGrantSchema = z.strictObject({
     ctx.addIssue({
       code: "custom",
       message: "name the behavior under behavior: or model:, not both",
-    });
-  } else if (entry.behavior === undefined && entry.model === undefined) {
-    ctx.addIssue({
-      code: "custom",
-      path: ["behavior"],
-      message: "each entry names its behavior under behavior:",
     });
   }
   if (entry.methods === undefined || entry.methods.length === 0) {
@@ -83,29 +82,83 @@ const MethodGrantSchema = z.strictObject({
       message: "lists a method more than once",
     });
   }
-}).transform((entry) => ({
-  behavior: entry.behavior ?? entry.model ?? "",
-  type: entry.type,
-  methods: entry.methods ?? [],
-}));
-
-export const AppDescriptorSchema = z.strictObject({
-  name: AppNameSchema,
-  title: z.string().min(1).max(100),
-  entry: safeEntry.default("dist/index.html"),
-  bridge: z.literal(BRIDGE_VERSION),
-  // left out of the capability key, so a platform bump never sends an app back for approval
-  platform: PlatformFieldSchema.default(1),
-  capabilities: z.array(
-    z.string().refine(isAppReadCapability, "Unknown capability"),
-  ).max(20).default([]),
-  run: z.array(z.string().min(1).max(200)).max(50).default([]),
-  methods: z.array(MethodGrantSchema).max(50).default([]).refine(
-    (methods) =>
-      new Set(methods.map((m) => m.behavior)).size === methods.length,
-    "methods lists a behavior more than once",
-  ),
+}).transform((entry) => {
+  const behavior = entry.behavior ?? entry.model;
+  return {
+    ...(behavior !== undefined ? { behavior } : {}),
+    type: entry.type,
+    methods: entry.methods ?? [],
+  };
 });
+
+const FilePatternSchema = z.string().superRefine((pattern, ctx) => {
+  const problem = patternProblem(pattern);
+  if (problem !== null) ctx.addIssue({ code: "custom", message: problem });
+});
+
+function descriptorSchema(acceptsCapability: (value: string) => boolean) {
+  return z.strictObject({
+    name: AppNameSchema,
+    title: z.string().min(1).max(100),
+    entry: safeEntry.default("dist/index.html"),
+    bridge: z.literal(BRIDGE_VERSION),
+    // left out of the capability key, so a platform bump never sends an app back for approval
+    platform: PlatformFieldSchema.default(1),
+    capabilities: z.array(
+      z.string().refine(acceptsCapability, "Unknown capability"),
+    ).max(20).default([]),
+    run: z.array(z.string().min(1).max(200)).max(50).default([]),
+    methods: z.array(MethodGrantSchema).max(50).default([]).superRefine(
+      (methods, ctx) => {
+        const named = methods.flatMap((m) =>
+          m.behavior !== undefined ? [m.behavior] : []
+        );
+        if (new Set(named).size !== named.length) {
+          ctx.addIssue({
+            code: "custom",
+            message: "methods lists a behavior more than once",
+          });
+        }
+        const typeWide = methods.flatMap((m) =>
+          m.behavior === undefined ? [m.type] : []
+        );
+        const repeated = typeWide.find((type, index) =>
+          typeWide.indexOf(type) !== index
+        );
+        if (repeated !== undefined) {
+          ctx.addIssue({
+            code: "custom",
+            message:
+              `methods has more than one entry for any behavior of type ${repeated}`,
+          });
+        }
+      },
+    ),
+    files: z.array(FilePatternSchema).max(FILES_MAX_PATTERNS).default([])
+      .refine(
+        (files) => new Set(files).size === files.length,
+        "files lists a pattern more than once",
+      ),
+  }).superRefine((descriptor, ctx) => {
+    const asks = descriptor.capabilities.includes(FILES_CAPABILITY);
+    if (asks && descriptor.files.length === 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["files"],
+        message:
+          'files:read needs a files: list of the paths it may read, e.g. files: ["docs/**"]',
+      });
+    } else if (!asks && descriptor.files.length > 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["capabilities"],
+        message: "files: needs files:read in capabilities",
+      });
+    }
+  });
+}
+
+export const AppDescriptorSchema = descriptorSchema(isAppCapability);
 
 export type AppDescriptor = z.infer<typeof AppDescriptorSchema>;
 
@@ -145,24 +198,31 @@ export function capabilityKey(
     readonly capabilities: readonly string[];
     readonly run: readonly string[];
     readonly methods?: readonly {
-      behavior: string;
+      behavior?: string;
       type: string;
       methods: readonly string[];
     }[];
+    readonly files?: readonly string[];
   },
   origin: "extension" | "source" | "local",
 ): string {
   const sorted = (values: readonly string[]) => [...new Set(values)].sort();
+  // only when present: an empty files key would void every stored approval
+  const files = descriptor.files !== undefined && descriptor.files.length > 0
+    ? { files: sorted(descriptor.files) }
+    : {};
   return JSON.stringify({
     origin,
     capabilities: sorted(descriptor.capabilities),
     run: sorted(descriptor.run),
-    // a tuple, so a space inside a name cannot move a field boundary
+    // a tuple, so a space inside a name cannot move a field boundary; null
+    // marks a type-wide entry, which no named entry can produce
     methods: sorted(
       (descriptor.methods ?? []).map(({ behavior, type, methods }) =>
-        JSON.stringify([behavior, type, sorted(methods)])
+        JSON.stringify([behavior ?? null, type, sorted(methods)])
       ),
     ),
+    ...files,
   });
 }
 

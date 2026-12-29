@@ -120,6 +120,51 @@ Deno.test("modelLeaseRelease: reports whether the checkout held a lease on the b
   }]);
 });
 
+Deno.test("modelLeaseRelease: counts the changes saved offline under the lease before releasing it, and reports them only when it released one", async () => {
+  const order: string[] = [];
+  const events = await collect(
+    modelLeaseRelease(
+      ctx,
+      deps({
+        queuedOfflineUnder: () => {
+          order.push("count");
+          return Promise.resolve(2);
+        },
+        release: () => {
+          order.push("release");
+          return Promise.resolve(true);
+        },
+      }),
+      { behavior: "web" },
+    ),
+  );
+  assertEquals(order, ["count", "release"]);
+  assertEquals(events, [{
+    kind: "completed",
+    data: {
+      behavior: BEHAVIOR,
+      lockKey: LEASE.lockKey,
+      released: true,
+      queuedOffline: 2,
+    },
+  }]);
+
+  const none = await collect(
+    modelLeaseRelease(
+      ctx,
+      deps({
+        queuedOfflineUnder: () => Promise.resolve(0),
+        release: () => Promise.resolve(true),
+      }),
+      { behavior: "web" },
+    ),
+  );
+  assertEquals(none, [{
+    kind: "completed",
+    data: { behavior: BEHAVIOR, lockKey: LEASE.lockKey, released: true },
+  }]);
+});
+
 Deno.test("modelLeaseStatus: a lease past its expiry reads as expired", async () => {
   const stale = { ...LEASE, expiresAt: "2026-10-29T11:00:00.000Z" };
   const events = await collect(

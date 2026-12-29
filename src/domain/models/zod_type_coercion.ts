@@ -413,6 +413,34 @@ export function parseGlobalArgumentsLeniently(
   return { success: true, data };
 }
 
+/**
+ * the issues of each field absent from args whose schema refuses undefined; a
+ * present key is never missing, and a schema without an object shape reports none
+ */
+export function missingRequiredGlobalArgumentIssues(
+  schema: z.ZodTypeAny,
+  args: Record<string, unknown>,
+): z.ZodIssue[] {
+  const shape = getObjectShape(schema);
+  if (!shape) return [];
+  const issues: z.ZodIssue[] = [];
+  for (const [key, fieldSchema] of Object.entries(shape)) {
+    if (Object.hasOwn(args, key)) continue;
+    let result;
+    try {
+      result = fieldSchema.safeParse(undefined, argumentParseContext());
+    } catch {
+      // an async or throwing check cannot say whether undefined is accepted
+      continue;
+    }
+    if (result.success) continue;
+    for (const issue of result.error.issues) {
+      issues.push({ ...issue, path: [key, ...issue.path] } as z.ZodIssue);
+    }
+  }
+  return issues;
+}
+
 /** Names a value's kind, never its content. */
 function describeShape(value: unknown): string {
   if (value === null) return "null";

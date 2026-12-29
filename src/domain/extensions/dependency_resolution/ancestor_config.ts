@@ -96,7 +96,7 @@ export function ancestorConfigRefusal(
     }, or write the specifier in full.`;
 }
 
-function isSameOrUnder(path: string, root: string): boolean {
+export function isSameOrUnder(path: string, root: string): boolean {
   if (path === root) return true;
   if (!path.startsWith(root)) return false;
   // A filesystem root (`/`, `C:\`) already ends in a separator.

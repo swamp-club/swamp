@@ -22,6 +22,9 @@ import { Data } from "../../domain/data/data.ts";
 import type { DatastorePathResolver } from "../../domain/datastore/datastore_path_resolver.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { WorkflowRun } from "../../domain/workflows/workflow_run.ts";
+import { InMemoryUnifiedDataRepository } from "../../infrastructure/persistence/in_memory_data_repository.ts";
+import { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
+import { writeReferencedRun } from "../../domain/data/referenced_log_test_helpers.ts";
 import {
   outputArtifactCheck,
   sha256Hex,
@@ -64,7 +67,7 @@ function fixture() {
 Deno.test("v3RunArtifactCheck: a v2 datastore takes no check", () => {
   assertEquals(
     v3RunArtifactCheck(resolver("v2"), {
-      getContent: () => Promise.resolve(CONTENT),
+      getStoredContent: () => Promise.resolve(CONTENT),
     }),
     undefined,
   );
@@ -73,7 +76,7 @@ Deno.test("v3RunArtifactCheck: a v2 datastore takes no check", () => {
 Deno.test("v3RunArtifactCheck: a ref's sha256 decides on v3", async () => {
   const { run, data, owner } = fixture();
   const check = v3RunArtifactCheck(resolver("v3"), {
-    getContent: () => Promise.resolve(CONTENT),
+    getStoredContent: () => Promise.resolve(CONTENT),
   })!;
   const ref = {
     dataId: data.id,
@@ -95,7 +98,7 @@ Deno.test("v3RunArtifactCheck: a ref's sha256 decides on v3", async () => {
 Deno.test("v3RunArtifactCheck: missing content is not available", async () => {
   const { run, data, owner } = fixture();
   const check = v3RunArtifactCheck(resolver("v3"), {
-    getContent: () => Promise.resolve(null),
+    getStoredContent: () => Promise.resolve(null),
   })!;
   assertEquals(
     await check(
@@ -116,7 +119,7 @@ Deno.test("outputArtifactCheck: the ref's sha256 decides against the version's c
       reads.push(version);
       return Promise.resolve(data);
     },
-    getContent: (_type, _id, _name, version) => {
+    getStoredContent: (_type, _id, _name, version) => {
       reads.push(version);
       return Promise.resolve(CONTENT);
     },
@@ -148,7 +151,7 @@ Deno.test("outputArtifactCheck: a version that no longer exists is unavailable",
   let contentReads = 0;
   const check = outputArtifactCheck({
     findByName: () => Promise.resolve(null),
-    getContent: () => {
+    getStoredContent: () => {
       contentReads++;
       return Promise.resolve(CONTENT);
     },
@@ -161,4 +164,37 @@ Deno.test("outputArtifactCheck: a version that no longer exists is unavailable",
   }, { startedAt: new Date(0) });
   assertEquals(resolution.kind, "unavailable");
   assertEquals(contentReads, 0);
+});
+
+Deno.test("run artifact checks: a referenced log's artifact is live, checked on its stored bytes", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+  const type = ModelType.create("test/check");
+  const modelId = crypto.randomUUID();
+  const written = await writeReferencedRun(
+    repo,
+    type,
+    modelId,
+    "out\n".repeat(100),
+    "warn\n",
+  );
+  const { run } = fixture();
+  const log = (await repo.findByName(type, modelId, "log"))!;
+  const ref = {
+    dataId: log.id,
+    name: "log",
+    version: written.logVersion,
+    tags: {},
+    sha256: await sha256Hex(written.stored),
+  };
+  const v3Check = v3RunArtifactCheck(resolver("v3"), repo)!;
+  assertEquals(
+    await v3Check(ref, log, { modelType: type, modelId }, run),
+    true,
+  );
+  const outputCheck = outputArtifactCheck(repo);
+  const resolution = await outputCheck(type, modelId, ref, {
+    workflowRunId: run.id,
+    startedAt: new Date(0),
+  });
+  assertEquals(resolution.kind, "available");
 });

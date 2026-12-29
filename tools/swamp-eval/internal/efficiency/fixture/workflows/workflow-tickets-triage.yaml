@@ -1,0 +1,19 @@
+id: 7d4f3a52-1c0e-4b8a-9f61-2a9e5c3b7d12
+name: tickets-triage
+description: Lists every open ticket for triage.
+guidance:
+  description: Use when someone is triaging the whole open backlog, not a single topic.
+  body: |
+    Takes no inputs. It lists up to 500 open tickets, which is slow to read;
+    summarise counts by status before listing individual tickets.
+jobs:
+  - name: triage
+    steps:
+      - name: list
+        task:
+          type: model_method
+          modelIdOrName: tracker
+          methodName: list
+          inputs:
+            status: open
+            limit: 500

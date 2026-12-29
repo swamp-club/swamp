@@ -42,6 +42,7 @@ const arbStep = fc.record({
   ),
   fired: fc.boolean(),
   expression: fc.constantFrom("* * * * *", "*/5 * * * *"),
+  timezone: fc.constantFrom(undefined, "UTC", "Europe/Berlin"),
 });
 
 Deno.test("advanceScheduleState: the watermark never moves back, a lost fire's count stays within the cap, and a fired later slot leaves no older miss", () => {
@@ -60,6 +61,7 @@ Deno.test("advanceScheduleState: the watermark never moves back, a lost fire's c
         state = advanceScheduleState(before, id, "wf", fireTime, {
           lastMissed,
           cronExpression: step.expression,
+          timezone: step.timezone,
           fired: step.fired,
         });
 
@@ -78,6 +80,7 @@ Deno.test("advanceScheduleState: the watermark never moves back, a lost fire's c
         if (
           before?.lastMissed && kept !== before.lastMissed &&
           before.cronExpression === step.expression &&
+          before.timezone === step.timezone &&
           kept.reason === before.lastMissed.reason && !kept.caughtUp &&
           !before.lastMissed.caughtUp &&
           Date.parse(kept.fireTime) > Date.parse(before.lastMissed.fireTime) &&

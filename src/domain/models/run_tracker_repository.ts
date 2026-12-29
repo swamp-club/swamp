@@ -17,9 +17,24 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { UserError } from "../errors.ts";
 import type { ActiveRun, ActiveRunStatus } from "./active_run.ts";
 
+export const RUN_TRACKED_ELSEWHERE_CODE = "run_already_in_progress";
+
+/** a launch that may still be running has this id */
+export class RunTrackedElsewhereError extends UserError {
+  constructor(runId: string, pid: number) {
+    super(
+      `Run ${runId} was not started: process ${pid} is already running it.`,
+      RUN_TRACKED_ELSEWHERE_CODE,
+    );
+    this.name = "RunTrackedElsewhereError";
+  }
+}
+
 export interface RunTrackerRepository {
+  /** throws RunTrackedElsewhereError while a launch under this id may be live */
   register(run: ActiveRun): void;
 
   markAutoContinued?(runId: string, interruptReason: string): void;
@@ -27,6 +42,21 @@ export interface RunTrackerRepository {
   heartbeat(runId: string): void;
 
   complete(runId: string, status: ActiveRunStatus, reason?: string): void;
+
+  /**
+   * gives a suspended or interrupted row the status its run record ended with,
+   * for a run ended by something other than its owner. complete ignores an
+   * interrupted row, so a run serve's shutdown aborted stays interrupted. Takes
+   * effect once the record's change commits, never when it is dropped.
+   */
+  closeWithRecord(
+    runId: string,
+    status: ActiveRunStatus,
+    reason?: string,
+  ): void;
+
+  /** puts a cancelled or failed row back for a run whose record is suspended */
+  reopenSuspended(runId: string): void;
 
   /**
    * marks an interrupted row's run record settled so retention may purge it;
@@ -51,15 +81,14 @@ export interface RunTrackerRepository {
 
   /**
    * moves a row its owner completed as cancelled to interrupted with reason,
-   * for a run whose record shutdown interrupted after the run settled; a
-   * cancelled row is never reactivated, so a resume would leave it terminal
+   * for a run whose record shutdown interrupted after the run settled
    */
   interruptCancelled(runId: string, reason: string): void;
 
   /**
-   * hands a suspended, failed or interrupted row to the resuming process as
-   * running with a fresh heartbeat. Interrupted counts because recover resets
-   * the record but not the row. False if the row is gone.
+   * hands a row that is not running or completed to the resuming process as
+   * running with a fresh heartbeat. The record decides whether a run may resume,
+   * so a row that says cancelled is only out of date. False if the row is gone.
    */
   reactivate(
     runId: string,

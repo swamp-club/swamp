@@ -50,6 +50,7 @@ import type { WorkflowRunEvent, WorkflowRunInput } from "./run.ts";
 function createTestWorkflow(
   name: string,
   schedule?: string,
+  timezone?: string,
 ): Workflow {
   const step = Step.fromData({
     name: "step1",
@@ -70,7 +71,9 @@ function createTestWorkflow(
   });
   return Workflow.create({
     name,
-    trigger: schedule ? { schedule } : undefined,
+    trigger: schedule
+      ? { schedule, ...(timezone ? { timezone } : {}) }
+      : undefined,
     jobs: [job],
   });
 }
@@ -987,6 +990,70 @@ Deno.test("ScheduledExecutionService: trigger override replaces existing schedul
   await service.stop();
 });
 
+Deno.test("ScheduledExecutionService: registers a workflow's schedule in its trigger.timezone", async () => {
+  const wf = createTestWorkflow("zoned-wf", "0 7 * * *", "Europe/Berlin");
+  const events: ScheduledExecutionEvent[] = [];
+
+  const service = new ScheduledExecutionService({
+    workflowRepo: createMockWorkflowRepo([wf]),
+    repoDir: "/tmp/nonexistent-test-repo",
+    executeWorkflow: () => Promise.resolve(),
+  });
+
+  await service.start((e) => events.push(e));
+
+  const [schedule] = service.listSchedules();
+  assertEquals(schedule.timezone, "Europe/Berlin");
+  const nextRun = schedule.nextRun!;
+  assertEquals(
+    new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Europe/Berlin",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(nextRun),
+    "07:00",
+  );
+  const registered = events.find((e) => e.kind === "schedule_registered");
+  assertEquals(
+    registered?.kind === "schedule_registered" ? registered.timezone : null,
+    "Europe/Berlin",
+  );
+
+  await service.stop();
+});
+
+Deno.test("ScheduledExecutionService: an override schedule is read in the override's zone, never the workflow's", async () => {
+  const unzoned = createTestWorkflow("unzoned-wf", "0 12 * * *", "Asia/Tokyo");
+  const zoned = createTestWorkflow("zoned-wf", "0 12 * * *", "Asia/Tokyo");
+  const inputsOnly = createTestWorkflow(
+    "inputs-wf",
+    "0 12 * * *",
+    "Asia/Tokyo",
+  );
+
+  const service = new ScheduledExecutionService({
+    workflowRepo: createMockWorkflowRepo([unzoned, zoned, inputsOnly]),
+    repoDir: "/tmp/nonexistent-test-repo",
+    executeWorkflow: () => Promise.resolve(),
+    triggerOverrides: new Map([
+      ["unzoned-wf", { schedule: "0 3 * * *" }],
+      ["zoned-wf", { schedule: "0 3 * * *", timezone: "Europe/Berlin" }],
+      ["inputs-wf", { inputs: { a: 1 } }],
+    ]),
+  });
+
+  await service.start();
+
+  const zones = new Map(
+    service.listSchedules().map((s) => [s.workflowName, s.timezone]),
+  );
+  assertEquals(zones.get("unzoned-wf"), undefined);
+  assertEquals(zones.get("zoned-wf"), "Europe/Berlin");
+  assertEquals(zones.get("inputs-wf"), "Asia/Tokyo");
+
+  await service.stop();
+});
+
 Deno.test("ScheduledExecutionService: trigger override for unknown workflow is skipped", async () => {
   const events: ScheduledExecutionEvent[] = [];
 
@@ -1160,6 +1227,34 @@ Deno.test("updateTriggerOverrides: changing an override re-registers with new sc
 
   assertEquals(changed, 1);
   assertEquals(service.listSchedules()[0].cronExpression, "0 6 * * *");
+
+  await service.stop();
+});
+
+Deno.test("updateTriggerOverrides: a zone-only change re-registers the schedule in the new zone", async () => {
+  const wf = createTestWorkflow("scheduled-wf", "0 12 * * *");
+
+  const service = new ScheduledExecutionService({
+    workflowRepo: createMockWorkflowRepo([wf]),
+    repoDir: "/tmp/nonexistent-test-repo",
+    executeWorkflow: () => Promise.resolve(),
+    triggerOverrides: new Map([
+      ["scheduled-wf", { schedule: "0 3 * * *" }],
+    ]),
+  });
+
+  await service.start();
+  assertEquals(service.listSchedules()[0].timezone, undefined);
+
+  const changed = await service.updateTriggerOverrides(
+    new Map([["scheduled-wf", {
+      schedule: "0 3 * * *",
+      timezone: "America/New_York",
+    }]]),
+  );
+
+  assertEquals(changed, 1);
+  assertEquals(service.listSchedules()[0].timezone, "America/New_York");
 
   await service.stop();
 });
@@ -2472,4 +2567,80 @@ Deno.test("ScheduledExecutionService: a run parked for a restart is reported nei
     ),
     [],
   );
+});
+
+Deno.test("ScheduledExecutionService: a kept entry is deleted once its run is saved, and the run has the entry's id", async () => {
+  for (const outcome of ["saved", "over", undefined] as const) {
+    const deleted: string[] = [];
+    const inputs: { runId?: string; runIdRequired?: boolean }[] = [];
+    const held = new Set<string>();
+    const service = new ScheduledExecutionService({
+      workflowRepo: createMockWorkflowRepo([createTestWorkflow("wf")]),
+      repoDir: "/tmp/nonexistent-test-repo",
+      keepsUntilSaved: true,
+      heldPendingIds: held,
+      executeWorkflow: (input, _signal, _onEvent, onAccepted) => {
+        assertEquals(deleted, []);
+        inputs.push(input);
+        if (outcome !== undefined) onAccepted?.(outcome);
+        return Promise.resolve();
+      },
+      pendingRunHook: {
+        enqueue: () => Promise.resolve(),
+        delete: (id) => {
+          deleted.push(id);
+          return Promise.resolve();
+        },
+      },
+    });
+    const entry = { pendingRunId: "p-1", workflowIdOrName: "wf" };
+    assertEquals(service.enqueueForReplay(entry), true);
+    assertEquals(held.has("p-1"), true);
+    await waitFor(() => held.size === 0, "the run's end");
+    await service.stop();
+    assertEquals(deleted, outcome === undefined ? [] : ["p-1"]);
+    assertEquals(
+      inputs.map(({ runId, runIdRequired }) => [
+        runId,
+        runIdRequired,
+      ]),
+      [["p-1", true]],
+    );
+  }
+});
+
+Deno.test("ScheduledExecutionService: a rebuilt scheduler starts no run the one before it still runs, and takes what that one dropped", async () => {
+  const held = new Set<string>();
+  const runs: (string | undefined)[] = [];
+  const gate = Promise.withResolvers<void>();
+  const build = () =>
+    new ScheduledExecutionService({
+      workflowRepo: createMockWorkflowRepo([createTestWorkflow("wf")]),
+      repoDir: "/tmp/nonexistent-test-repo",
+      keepsUntilSaved: true,
+      heldPendingIds: held,
+      executeWorkflow: async (input) => {
+        runs.push(input.runId);
+        await gate.promise;
+      },
+      pendingRunHook: {
+        enqueue: () => Promise.resolve(),
+        delete: () => Promise.resolve(),
+      },
+    });
+  const first = build();
+  const running = { pendingRunId: "p-1", workflowIdOrName: "wf" };
+  const waiting = { pendingRunId: "p-2", workflowIdOrName: "wf" };
+  first.enqueueForReplay(running);
+  first.enqueueForReplay(waiting);
+  await waitFor(() => runs.length === 1, "the first run");
+  await first.drain(0);
+  const second = build();
+  assertEquals(second.enqueueForReplay(running), false);
+  assertEquals(second.enqueueForReplay(waiting), true);
+  gate.resolve();
+  await waitFor(() => held.size === 0, "both runs' end");
+  await first.stop();
+  await second.stop();
+  assertEquals(runs, ["p-1", "p-2"]);
 });

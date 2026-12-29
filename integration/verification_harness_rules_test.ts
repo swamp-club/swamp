@@ -162,6 +162,76 @@ Deno.test("verify-build: the test step is capped and skips type checking, and a 
   );
 });
 
+interface StepScript {
+  readonly workflow: string;
+  readonly step: string;
+  readonly run: string;
+}
+
+async function verificationScripts(): Promise<readonly StepScript[]> {
+  const found: string[] = [];
+  const scripts: StepScript[] = [];
+  const verificationDir = join(ROOT, "verification");
+  for await (const entry of Deno.readDir(verificationDir)) {
+    if (!entry.isFile || !entry.name.endsWith(".yaml")) continue;
+    const workflow = parseYaml(
+      await Deno.readTextFile(join(verificationDir, entry.name)),
+    ) as ReviewsWorkflow;
+    const own = (workflow.jobs ?? []).flatMap((job) => job.steps ?? [])
+      .flatMap((step) => {
+        const run = step.task?.inputs?.run;
+        return typeof run === "string"
+          ? [{ workflow: entry.name, step: step.name ?? "<unnamed>", run }]
+          : [];
+      });
+    assertEquals(own.length > 0, true, `${entry.name} has no shell steps`);
+    found.push(entry.name);
+    scripts.push(...own);
+  }
+  assertEquals(found.sort(), [
+    "workflow-verify-build.yaml",
+    "workflow-verify-reviews.yaml",
+    "workflow-verify-skills.yaml",
+  ]);
+  return scripts;
+}
+
+// each lists its folder as a workspace of the user; a checkout is throwaway
+const WORKSPACE_REGISTERING_COMMAND =
+  /\bswamp\s+(?:repo\s+(?:init|upgrade)|init|workspace\s+(?:create|import))\b/;
+
+Deno.test("verification workflows: no step runs a command that registers a workspace", async () => {
+  for (
+    const command of [
+      'swamp init "$DIR"',
+      'swamp repo init "$DIR"',
+      'swamp repo upgrade "$DIR"',
+      "swamp workspace create x",
+      'swamp workspace import "$DIR"',
+    ]
+  ) {
+    assertEquals(WORKSPACE_REGISTERING_COMMAND.test(command), true, command);
+  }
+
+  const violations: string[] = [];
+  for (const { workflow, run } of await verificationScripts()) {
+    for (const line of run.split("\n")) {
+      if (line.trimStart().startsWith("#")) continue;
+      if (WORKSPACE_REGISTERING_COMMAND.test(line)) {
+        violations.push(`${workflow}: ${line.trim()}`);
+      }
+    }
+  }
+  assertEquals(violations, []);
+});
+
+Deno.test("verification workflows: no step sets pipefail, which dash as sh refuses", async () => {
+  const violations = (await verificationScripts())
+    .filter(({ run }) => /\bpipefail\b/.test(run))
+    .map(({ workflow, step }) => `${workflow}: ${step}`);
+  assertEquals(violations, []);
+});
+
 Deno.test("flaky test detection: every test command skips type checking", async () => {
   const source = await Deno.readTextFile(
     join(ROOT, ".github", "workflows", "flaky-tests.yml"),
@@ -257,6 +327,31 @@ Deno.test("verify-reviews: every review step delegates its verdict to the shared
       `"${label}"`,
       `review step ${name} must pass its review label to ${VERDICT_SCRIPT}`,
     );
+  }
+});
+
+Deno.test("verify-reviews: the exit status each step checks is the reviewer's own, never a pipe's", async () => {
+  const steps = reviewSteps(await readReviewsWorkflow());
+  assertEquals(steps.length, Object.keys(EXPECTED_REVIEW_STEPS).length);
+  for (const step of steps) {
+    const lines = step.task!.inputs!.run!.replaceAll("\\\n", " ").split("\n")
+      .map((line) => line.trim());
+    const checked = lines.flatMap((line, index) =>
+      line === "REVIEW_EXIT=$?" ? [lines[index - 1]] : []
+    );
+    assertEquals(
+      checked.map((command) => command.split(" ")[0]),
+      ["codex", "claude"],
+      `review step ${step.name}`,
+    );
+    for (const command of checked) {
+      assertEquals(
+        command.includes("|"),
+        false,
+        `review step ${step.name} pipes its reviewer, so a failed reviewer ` +
+          "would be scored on the last command of the pipe",
+      );
+    }
   }
 });
 

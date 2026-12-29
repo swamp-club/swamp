@@ -39,6 +39,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkflowHistoryLogsResponse } from "../../serve/protocol.ts";
+import { WorkflowHistoryLogsReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -82,6 +83,7 @@ export const workflowHistoryLogsCommand = withRemoteOptions(
         type: "workflow.history.logs",
         payload: { runIdOrWorkflow, tail },
       },
+      WorkflowHistoryLogsReplySchema,
     );
     const renderer = createWorkflowHistoryLogsRenderer(cliCtx.outputMode);
     await consumeStream(

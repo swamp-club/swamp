@@ -42,6 +42,7 @@ import {
 import { maskLiteralCalls } from "../../domain/expressions/cel_string_lexer.ts";
 import { scanExpressions } from "../../domain/expressions/expression_scanner.ts";
 import {
+  containsClockExpression,
   containsRuntimeExpression,
   partitionAuthoredAt,
 } from "../../domain/expressions/expression_evaluation_service.ts";
@@ -283,8 +284,8 @@ export function createWorkflowEvaluateDeps(
 }
 
 /**
- * vault expressions are left for runtime resolution, and forEach-related ones
- * (self.*, forEach.in) stay raw for runtime expansion
+ * a forEach expands here, binding self, but a clock read in forEach.in is never
+ * expanded here; runtime expressions outside forEach.in stay raw
  */
 async function evaluateWorkflowInternal(
   ctx: LibSwampContext,
@@ -293,6 +294,7 @@ async function evaluateWorkflowInternal(
   inputs: Record<string, unknown>,
   save = true,
 ): Promise<WorkflowEvaluateItemData> {
+  workflow = workflow.withoutGuidance();
   const workflowData = workflow.toData();
   const expressions = extractExpressions(workflowData, "", isAssertExprPath);
   // Persisted with the cache so `workflow run --last-evaluated` can vouch
@@ -310,8 +312,13 @@ async function evaluateWorkflowInternal(
     : coerceInputTypes(inputs, workflow.inputs);
 
   if (workflow.inputs) {
-    const validation = new InputValidationService().validate(
-      coercedInputs,
+    const validationService = new InputValidationService();
+    const validation = validationService.validate(
+      validationService.defaultsForCheck(
+        coerceInputTypes(inputs, workflow.inputs),
+        workflow.inputs,
+        containsExpression,
+      ),
       workflow.inputs,
     );
     if (!validation.valid) {
@@ -456,7 +463,8 @@ async function evaluateWorkflowInternal(
       }
 
       const inSpan = scanExpressions(stepData.forEach.in)[0];
-      if (!inSpan) {
+      // expanded here, a clock read's items would be replayed from the cache
+      if (!inSpan || containsClockExpression(inSpan.inner)) {
         expandedSteps.push(stepData);
         expandedStepMaps.push(stepMap);
         continue;
@@ -637,8 +645,8 @@ async function evaluateWorkflowInternal(
         workflowData.jobs.find((wj) => wj.name === j.name)?.steps.length,
   );
 
-  // Save the expanded workflow (forEach resolved, expressions evaluated)
-  // so --last-evaluated can run without inputs or further expansion
+  // a --last-evaluated run replays this without inputs; what is still raw
+  // resolves when its step runs
   const workflowToSave = forEachExpanded
     ? Workflow.fromData(expandedWorkflowData as WorkflowData)
     : evaluatedWorkflow;

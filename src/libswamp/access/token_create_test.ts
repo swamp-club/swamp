@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
+import { VaultService } from "../../domain/vaults/vault_service.ts";
 import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
 import type { ModelMethodRunEvent } from "../models/run.ts";
@@ -283,3 +284,44 @@ Deno.test("serverTokenCreate: refuses a service principal before minting", async
   assertStringIncludes(error.error.message, "built-in service principal");
   assertEquals(mintCalls, 0);
 });
+
+for (const vaultName of [undefined, "broken"]) {
+  Deno.test(`serverTokenCreate: an unreadable vault file refuses vault ${vaultName} with its code and mints nothing`, async () => {
+    let minted = false;
+    const service = new VaultService();
+    service.registerVault({ name: "main-vault", type: "mock", config: {} });
+    service.recordConfigFailure(new Error("bad file"));
+    const deps = makeDeps({
+      vaultRefusal: (requested) =>
+        requested === undefined
+          ? service.implicitVaultRefusal()
+          : service.unloadedVaultRefusal(requested),
+      runMint: async function* (input) {
+        minted = true;
+        for (const event of mintEvents(input.name)) {
+          yield await Promise.resolve(event);
+        }
+      },
+    });
+    const run = (vaultName?: string) =>
+      collect<ServerTokenCreateEvent>(
+        serverTokenCreate(createLibSwampContext(), deps, {
+          name: "tok",
+          principalId: "user:bob",
+          principalEmail: "bob@example.com",
+          durationMs: 1000,
+          vaultName,
+        }),
+      );
+    const events = await run(vaultName);
+    assertEquals(events.length, 1);
+    const error = events[0] as Extract<
+      ServerTokenCreateEvent,
+      { kind: "error" }
+    >;
+    assertEquals(error.error.code, "vault_config_unreadable");
+    assertEquals(minted, false);
+
+    assertEquals((await run("main-vault"))[1].kind, "completed");
+  });
+}

@@ -17,7 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
+import fc from "fast-check";
 import {
   decideFile,
   finalKeyStates,
@@ -26,6 +27,7 @@ import {
   lexicalRefusal,
   type NetReplayPlan,
   NetReplayPlanner,
+  unstorableKeyReason,
 } from "./materialisation.ts";
 import type { PutOp } from "./op.ts";
 import { RecordKey } from "./record_key.ts";
@@ -128,6 +130,7 @@ function planOf(
   options: {
     readonly ignored?: (key: string) => boolean;
     readonly present?: readonly string[];
+    readonly foreign?: readonly string[];
   } = {},
 ): NetReplayPlan {
   const planner = new NetReplayPlanner((_, key) =>
@@ -137,7 +140,10 @@ function planOf(
     planner.add({ namespace: "", partition, position: i + 1, changes })
   );
   const present = new Set(options.present ?? []);
-  return planner.finish((_, segment) => !present.has(segment));
+  return planner.finish(
+    (_, segment) => !present.has(segment),
+    (_, key) => !(options.foreign ?? []).includes(key),
+  );
 }
 
 Deno.test("NetReplayPlanner: skips a write a later put or the owner's tombstone replaces, never the final one (swamp-club#3803)", () => {
@@ -190,6 +196,74 @@ Deno.test("NetReplayPlanner: a key whose directory was there before replays in f
   assertEquals(plan.skipsRemoval("", "outputs/z", 3), true);
 });
 
+Deno.test("NetReplayPlanner: a config file whose directory was there skips what a later write replaces, and no last change", () => {
+  const plan = planOf([
+    ["p", [change("config/k", true)]],
+    ["p", [change("config/k", false), change("config/gone", true)]],
+    ["p", [change("config/k", true)]],
+    ["p", [change("config/k", true)]],
+    ["p", [change("config/gone", false)]],
+  ], { present: ["config"] });
+  assertEquals(plan.skipsWrite("", "config/k", 1), true);
+  assertEquals(plan.skipsRemoval("", "config/k", 2), true);
+  assertEquals(plan.skipsWrite("", "config/k", 3), true);
+  assertEquals(plan.skipsWrite("", "config/k", 4), false);
+  assertEquals(plan.skipsWrite("", "config/gone", 2), true);
+  assertEquals(plan.skipsRemoval("", "config/gone", 5), false);
+  assertEquals(plan.leavesInPlace("", "config/k", 2), true);
+  assertEquals(plan.leavesInPlace("", "config/k", 4), false);
+  assertEquals(plan.keptForDirectory, 0);
+});
+
+Deno.test("NetReplayPlanner.note: a key only the state shows still excludes one it collides with", () => {
+  for (const noted of ["config/K", "config/k/under"]) {
+    const planner = new NetReplayPlanner(() => false);
+    for (const position of [1, 2]) {
+      planner.add({
+        namespace: "",
+        partition: "p",
+        position,
+        changes: [change("config/k", true)],
+      });
+    }
+    planner.note("", noted);
+    const plan = planner.finish(() => false, () => true);
+    assertEquals(plan.skipsWrite("", "config/k", 1), false, noted);
+  }
+});
+
+Deno.test("NetReplayPlanner: a config file the read model did not put there replays in full", () => {
+  const plan = planOf([
+    ["p", [change("config/k", true)]],
+    ["p", [change("config/k", true)]],
+  ], { present: ["config"], foreign: ["config/k"] });
+  assertEquals(plan.skipsWrite("", "config/k", 1), false);
+  assertEquals(plan.leavesInPlace("", "config/k", 1), false);
+  assertEquals(plan.keptForDirectory, 1);
+});
+
+Deno.test("NetReplayPlanner: a removal with no later write in the plan runs, whichever partition wrote the config file", () => {
+  const plan = planOf([
+    ["p", [change("config/k", true)]],
+    ["q", [change("config/k", true)]],
+    ["p", [change("config/k", false)]],
+    ["q", [change("config/k", false)]],
+  ], { present: ["config"] });
+  assertEquals(plan.skipsWrite("", "config/k", 2), true);
+  assertEquals(plan.skipsRemoval("", "config/k", 4), false);
+});
+
+Deno.test("NetReplayPlanner.seed: a config file the base lacks and the tail writes is left in place at the base's position", () => {
+  const plan = basePlanOf(
+    [["config/old", "p", 3, true]],
+    [["p", [change("config/new", true), change("config/old", true)]]],
+    { present: ["config"] },
+  );
+  assertEquals(plan.leavesInPlace("", "config/new", 10), true);
+  assertEquals(plan.skipsWrite("", "config/old", 3), true);
+  assertEquals(plan.leavesInPlace("", "config/other", 10), false);
+});
+
 Deno.test("NetReplayPlanner: skips nothing past its bound, and nothing of a key it leaves alone (swamp-club#3803)", () => {
   const plan = planOf([
     ["p", [change("data/x", true)]],
@@ -234,7 +308,10 @@ function basePlanOf(
     planner.add({ namespace: "", partition, position: i + 11, changes })
   );
   const present = new Set(options.present ?? []);
-  return planner.finish((_, segment) => !present.has(segment));
+  return planner.finish(
+    (_, segment) => !present.has(segment),
+    () => true,
+  );
 }
 
 Deno.test("NetReplayPlanner.seed: a base file the tail replaces or its owner removes is skipped, one it leaves is not (swamp-club#3916)", () => {
@@ -299,4 +376,99 @@ Deno.test("NetReplayPlanner: keys whose directories differ only by case or compo
   ]);
   assertEquals(plan.skipsWrite("", "data/a/1/raw", 2), false);
   assertEquals(plan.skipsWrite("", "data/b/1/raw", 4), true);
+});
+
+Deno.test("NetReplayPlanner.finishInSlices: pausing between keys gives the plan finish does", async () => {
+  const keys = [
+    "data/x",
+    "data/X",
+    "data/x/1",
+    "data/y",
+    "config/a",
+    "config/b",
+  ];
+  const commits: [string, KeyChange[]][] = [];
+  for (let i = 0; i < 24; i++) {
+    commits.push([
+      i % 3 === 0 ? "p" : "q",
+      [change(keys[i % keys.length], i % 5 !== 0)],
+    ]);
+  }
+  const plan = (sliced: boolean) => {
+    const planner = new NetReplayPlanner(() => false);
+    commits.forEach(([partition, changes], i) =>
+      planner.add({ namespace: "", partition, position: i + 1, changes })
+    );
+    const absent = (_: string, segment: string) => segment !== "config";
+    let pauses = 0;
+    return sliced
+      ? planner.finishInSlices(absent, () => {
+        pauses++;
+        return Promise.resolve();
+      }).then((p) => ({ p, pauses }))
+      : Promise.resolve({ p: planner.finish(absent), pauses });
+  };
+  const whole = await plan(false);
+  const sliced = await plan(true);
+  assert(sliced.pauses > 0, "finishInSlices never paused");
+  const decisions = (p: NetReplayPlan) => ({
+    bound: p.bound,
+    replaceable: p.replaceable,
+    keptForPrefix: p.keptForPrefix,
+    keptForDirectory: p.keptForDirectory,
+    writes: keys.flatMap((key) =>
+      commits.map((_, i) => p.skipsWrite("", key, i + 1))
+    ),
+    removals: keys.flatMap((key) =>
+      commits.map((_, i) => p.skipsRemoval("", key, i + 1))
+    ),
+  });
+  assertEquals(decisions(sliced.p), decisions(whole.p));
+});
+
+Deno.test("unstorableKeyReason: on Windows, a segment with a forbidden character or a device name says which rule applied (swamp-club#5450)", () => {
+  const colon = unstorableKeyReason("data/t/id/host:8080/1/raw", "windows");
+  assert(colon?.includes("host:8080") && colon.includes("':'"), colon);
+  const device = unstorableKeyReason("data/t/id/NUL/latest", "windows");
+  assert(device?.includes("NUL") && device.includes("device name"), device);
+  assertEquals(
+    unstorableKeyReason("data/t/id/host-8080/1/raw", "windows"),
+    undefined,
+  );
+  // Windows 11 creates these, and the writer only warns about them
+  assertEquals(
+    unstorableKeyReason("data/t/id/aux.json/1/raw", "windows"),
+    undefined,
+  );
+  for (const os of ["linux", "darwin"] as const) {
+    assertEquals(
+      unstorableKeyReason("data/t/id/host:8080/1/raw", os),
+      undefined,
+    );
+    assertEquals(unstorableKeyReason("data/t/id/NUL/latest", os), undefined);
+  }
+});
+
+Deno.test("unstorableKeyReason (property): off Windows never; on Windows exactly when a segment has a forbidden character or is a device name", () => {
+  const segment = fc.oneof(
+    fc.string({ minLength: 1, maxLength: 8 }).filter((s) => !s.includes("/")),
+    fc.constantFrom("CON", "nul", "Com3", "lpt1.txt", "a:b", "x?y"),
+  );
+  fc.assert(
+    fc.property(fc.array(segment, { minLength: 1, maxLength: 6 }), (segs) => {
+      const key = segs.join("/");
+      for (const os of ["linux", "darwin"] as const) {
+        assertEquals(unstorableKeyReason(key, os), undefined);
+      }
+      // restated here on purpose, so the test checks the rule against itself
+      const expected = segs.some((s) =>
+        [...s].some((c) =>
+          '<>:"|?*'.includes(c) ||
+          (c.charCodeAt(0) >= 1 && c.charCodeAt(0) <= 31)
+        ) ||
+        /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(s)
+      );
+      assertEquals(unstorableKeyReason(key, "windows") !== undefined, expected);
+    }),
+  );
 });

@@ -81,7 +81,7 @@ import {
   bindingProvenanceOf,
   spliceOrigin,
 } from "./splice_origin.ts";
-import { BINDING_MACROS, freeRoots } from "./cel_grammar.ts";
+import { BINDING_MACROS, callsFreeFunction, freeRoots } from "./cel_grammar.ts";
 import {
   lexSegments,
   maskLiteralCalls,
@@ -96,7 +96,7 @@ import type {
 } from "../secrets/mod.ts";
 import { SecretBagRegistry } from "../vaults/secret_bag_registry.ts";
 import { secretOccurrencesOf } from "../vaults/secret_occurrences.ts";
-import type { SecretLoader } from "../vaults/secret_loader.ts";
+import type { SecretLoader, SecretScope } from "../vaults/secret_loader.ts";
 import type { ProbeRedactor } from "../vaults/secret_reference_check.ts";
 import { VaultSecretBag } from "../vaults/vault_secret_bag.ts";
 import {
@@ -123,6 +123,8 @@ const VAULT_PATTERN = /(?<![.\w])vault\b/;
  * the persist phase, where the context also carries the process environment
  */
 const ENV_PATTERN = /(?<![.\w])env\b/;
+
+const NOW_CALL_PATTERN = /(?<![.\w])now\s*\(/;
 
 /**
  * a view of the run's registry when the context carries the run's sensitive
@@ -239,10 +241,20 @@ export function containsEnvExpression(celExpression: string): boolean {
   }
 }
 
+/**
+ * a clock read is runtime so no evaluated workflow or persisted definition
+ * stores its value and a replay reads the clock again
+ */
+export function containsClockExpression(celExpression: string): boolean {
+  return callsFreeFunction(celExpression, "now") ??
+    NOW_CALL_PATTERN.test(stripStringLiterals(celExpression));
+}
+
 export function containsRuntimeExpression(celExpression: string): boolean {
   return isDeferredExpression(celExpression) ||
     containsVaultExpression(celExpression) ||
-    containsEnvExpression(celExpression);
+    containsEnvExpression(celExpression) ||
+    containsClockExpression(celExpression);
 }
 
 /**
@@ -288,6 +300,12 @@ function overlaps(a: string, b: string): boolean {
 
 let constantEvaluator: CelEvaluator | undefined;
 
+/** for CEL with no free roots only: it is evaluated against an empty context */
+export function evaluateConstant(cel: string): unknown {
+  constantEvaluator ??= new CelEvaluator();
+  return constantEvaluator.evaluate(cel, {});
+}
+
 interface ConstantOutputs {
   byConstant: Map<string, Set<string>>;
   all: Set<string>;
@@ -312,8 +330,7 @@ function constantOutputs(authored: ReadonlySet<string>): ConstantOutputs {
     if (cel === null || freeRoots(cel)?.size !== 0) continue;
     let value: unknown;
     try {
-      constantEvaluator ??= new CelEvaluator();
-      value = constantEvaluator.evaluate(cel, {});
+      value = evaluateConstant(cel);
     } catch {
       continue;
     }
@@ -464,6 +481,7 @@ interface UnevaluatedPolicy {
 }
 
 interface RuntimePassOptions {
+  secretScope?: SecretScope;
   skipPath?: (path: string) => boolean;
   unevaluated?: UnevaluatedPolicy;
 }
@@ -513,6 +531,27 @@ export interface PassEvaluator
   extends CelExpressionEvaluator, CelExpressionValidator {
   /** call it before evaluate; evaluateAsync prepares and authorizes for itself */
   prepare(content: unknown, context: Record<string, unknown>): Promise<void>;
+}
+
+/**
+ * for an expression whose roots cannot reach a vault, such as a lifecycle
+ * condition: a result holding a secret is refused, as passEvaluatorFor refuses
+ */
+export function vaultlessRefusingEvaluate(): (
+  cel: string,
+  context: Record<string, unknown>,
+) => Promise<unknown> {
+  const evaluator = new CelEvaluator();
+  const scope: EvaluationScope = {
+    secretBag: new VaultSecretBag(new SecretBagRegistry()),
+    secretResult: "refuse",
+  };
+  return (cel, context) =>
+    evaluator.evaluateAsync(
+      cel,
+      context as Parameters<CelEvaluator["evaluateAsync"]>[1],
+      scope,
+    );
 }
 
 export class ExpressionEvaluationService {
@@ -1205,6 +1244,8 @@ export class ExpressionEvaluationService {
        * with nothing substituted into them even from a shared raw text
        */
       methodName?: string;
+      /** absent: every secret is read in the run's own vault scope */
+      secretScope?: SecretScope;
       /**
        * true leaves a failed expression as its authored text, records it in
        * failedExpressions and goes on; false, the default, fails the pass with
@@ -1269,6 +1310,7 @@ export class ExpressionEvaluationService {
           isDescription(path) ||
           (methodName !== undefined &&
             isOutsideMethodDelivery(path, methodName)),
+        secretScope: options.secretScope,
         unevaluated: options.keepUnevaluated &&
           { keep: options.keepUnevaluated, into: failedExpressions },
       },
@@ -1583,9 +1625,18 @@ export class ExpressionEvaluationService {
 
     const values = new Map<string, unknown>();
     const origins = new Map<string, SpliceOrigin>();
+    const { secretScope } = pass;
+    // a value is shared by every place with the same text, so one place outside
+    // the scope keeps them all out of it
+    const unscoped = new Set(
+      expressions.filter((expr) => !secretScope?.holdsExpression(expr))
+        .map((expr) => expr.raw),
+    );
     for (const expr of expressions) {
       try {
-        const value = await resolve(expr, context);
+        const value = secretScope === undefined || unscoped.has(expr.raw)
+          ? await resolve(expr, context)
+          : await secretScope.within(() => resolve(expr, context));
         values.set(expr.raw, value);
         // A deferred reference left unresolved is the authored text itself.
         if (value !== expr.raw) {

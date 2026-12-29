@@ -32,6 +32,12 @@ import {
   serveIdKey,
   type WantedServeState,
 } from "../../domain/serve/managed_serve.ts";
+import type { HostedRepoFacts } from "../../domain/serve/hosted_repo_facts.ts";
+import {
+  MAX_GRANT_LIFETIME_MS,
+  type PendingGrant,
+} from "../../domain/serve/pending_grant.ts";
+import type { WorkspaceRefusal } from "../../domain/serve/workspace_refusal.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import type { ListenedServe } from "../listening_line.ts";
 import type {
@@ -46,6 +52,11 @@ const logger = getSwampLogger(["serve", "host", "supervisor"]);
 export const DEFAULT_READY_TIMEOUT_MS = 120_000;
 // must exceed a default serve shutdown, drain timeout included
 export const DEFAULT_STOP_GRACE_MS = 120_000;
+// each report writes a status file, which wakes a rescan of every workspace
+export const REPO_REPORT_INTERVAL_MS = 5_000;
+
+// past a grant's expiry, so the serve can say itself that the code ran out
+export const GRANT_EXIT_GRACE_MS = 15_000;
 
 export interface SupervisorClock {
   now(): number;
@@ -60,11 +71,11 @@ const SYSTEM_CLOCK: SupervisorClock = {
   },
 };
 
-/** null admits the child; a reason stops it and holds it until wanted running */
+/** null admits the child; a refusal stops it and holds it until wanted running */
 export type ServeAdmission = (
   spec: ServeChildSpec,
   listened: ListenedServe,
-) => string | null;
+) => WorkspaceRefusal | null;
 
 export interface ServeSupervisorOptions {
   readonly processPort: ServeProcessPort;
@@ -77,20 +88,39 @@ export interface ServeSupervisorOptions {
   readonly onStatus?: (status: ServeStatus) => void;
 }
 
+/** how a serve's repo is set up, as its child last said */
+export interface ServeRepoReport {
+  readonly facts: HostedRepoFacts;
+  /** the folder the child ran in */
+  readonly repoDir: string;
+  /** epoch ms the host took it */
+  readonly at: number;
+}
+
 export interface ServeStatus {
   readonly id: ServeId;
   readonly wanted: WantedServeState;
   readonly observed: ObservedServeState;
   /** set only while the serve is ready */
   readonly port: number | null;
-  /** what the live child reported on its listening line */
+  /** what its last child to listen in this folder reported, kept once that child exits */
   readonly authMode: AuthMode | null;
+  /** what its last child to report from this folder said, kept once that child exits */
+  readonly repo: ServeRepoReport | null;
   /** why admission stopped the serve; cleared when it is wanted running */
-  readonly refusal: string | null;
+  readonly refusal: WorkspaceRefusal | null;
   readonly crashCount: number;
   /** spawns after an exit the host did not ask for, over the host's lifetime */
   readonly restarts: number;
   readonly lastExit: ServeChildExit | null;
+  /** epoch ms of lastExit */
+  readonly lastExitAt: number | null;
+  /** epoch ms the serve became ready; set only while it is */
+  readonly readyAt: number | null;
+  /** epoch ms of the next spawn; set only in backoff */
+  readonly retryAt: number | null;
+  /** the OAuth approval it waits on; set only while it is starting */
+  readonly grant: PendingGrant | null;
 }
 
 export interface ServeSupervisor {
@@ -110,11 +140,16 @@ export interface ServeSupervisor {
 
 interface LiveChild {
   readonly handle: ServeChild;
+  readonly repoDir: string;
   port: number | null;
-  authMode: AuthMode | null;
   terminating: boolean;
   /** a stop the caller asked for; any other exit is logged as a crash */
   requested: boolean;
+  repoFacts: HostedRepoFacts | null;
+  /** the latest report since the last one taken, while cancelRepoWait is set */
+  repoWaiting: HostedRepoFacts | null;
+  cancelRepoWait: (() => void) | null;
+  grant: PendingGrant | null;
 }
 
 interface Entry {
@@ -122,7 +157,11 @@ interface Entry {
   serve: ManagedServe;
   child: LiveChild | null;
   lastExit: ServeChildExit | null;
-  refusal: string | null;
+  lastExitAt: number | null;
+  readyAt: number | null;
+  reportedAuth: { readonly mode: AuthMode; readonly repoDir: string } | null;
+  reportedRepo: ServeRepoReport | null;
+  refusal: WorkspaceRefusal | null;
   cancelRetry: (() => void) | null;
   /** the ready deadline, then the kill escalation, of the live child */
   cancelStopTimer: (() => void) | null;
@@ -182,6 +221,13 @@ export function createServeSupervisor(
     settle(entry);
   };
 
+  // a name can be given another repo, which an earlier report is not about
+  const reportedHere = <T extends { readonly repoDir: string }>(
+    report: T | null,
+    { child, spec }: Entry,
+  ): T | null =>
+    report?.repoDir === (child?.repoDir ?? spec.repoDir) ? report : null;
+
   const statusOf = (entry: Entry): ServeStatus => {
     const { serve, child } = entry;
     return {
@@ -189,11 +235,16 @@ export function createServeSupervisor(
       wanted: serve.wanted,
       observed: serve.observed,
       port: serve.observed === "ready" ? child?.port ?? null : null,
-      authMode: child?.authMode ?? null,
+      authMode: reportedHere(entry.reportedAuth, entry)?.mode ?? null,
+      repo: reportedHere(entry.reportedRepo, entry),
       refusal: entry.refusal,
       crashCount: serve.crashCount,
       restarts: entry.restarts,
       lastExit: entry.lastExit,
+      lastExitAt: entry.lastExitAt,
+      readyAt: serve.observed === "ready" ? entry.readyAt : null,
+      retryAt: serve.observed === "backoff" ? serve.retryAt ?? null : null,
+      grant: serve.observed === "starting" ? child?.grant ?? null : null,
     };
   };
 
@@ -205,11 +256,17 @@ export function createServeSupervisor(
     }
     if (onStatus === undefined) return;
     const status = statusOf(entry);
+    // the times, the exit and a live child's auth mode never change alone:
+    // a ready, an exit or a refusal changes a field below too
     const key = JSON.stringify([
       status.wanted,
       status.observed,
       status.refusal,
       status.restarts,
+      status.retryAt,
+      status.grant,
+      entry.child === null ? status.authMode : null,
+      status.repo?.at ?? null,
     ]);
     if (key === entry.notified) return;
     entry.notified = key;
@@ -244,48 +301,80 @@ export function createServeSupervisor(
     }
   };
 
+  const takeRepoFacts = (
+    entry: Entry,
+    child: LiveChild,
+    facts: HostedRepoFacts,
+  ) => {
+    if (child.repoFacts?.equals(facts)) return;
+    child.repoFacts = facts;
+    entry.reportedRepo = { facts, repoDir: child.repoDir, at: clock.now() };
+  };
+
+  const onRepoFacts = (
+    entry: Entry,
+    child: LiveChild,
+    facts: HostedRepoFacts,
+  ) => {
+    if (entry.child !== child) return;
+    if (child.cancelRepoWait !== null) {
+      child.repoWaiting = facts;
+      return;
+    }
+    takeRepoFacts(entry, child, facts);
+    child.cancelRepoWait = clock.setTimer(() => {
+      child.cancelRepoWait = null;
+      const waiting = child.repoWaiting;
+      child.repoWaiting = null;
+      if (waiting !== null) onRepoFacts(entry, child, waiting);
+    }, REPO_REPORT_INTERVAL_MS);
+    settle(entry);
+  };
+
   const spawn = (entry: Entry) => {
     if (entry.unrequestedExit) entry.restarts++;
     entry.unrequestedExit = false;
     let handle: ServeChild;
     try {
-      handle = processPort.spawn(entry.spec);
+      handle = processPort.spawn(entry.spec, {
+        onRepoFacts: (facts) => onRepoFacts(entry, child, facts),
+        onGrant: (grant) => onGrant(entry, child, grant),
+      });
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       entry.lastExit = { code: null, stderrTail: [reason] };
+      entry.lastExitAt = clock.now();
       entry.unrequestedExit = true;
       apply(entry, { kind: "exited", code: null });
       return;
     }
     const child: LiveChild = {
       handle,
+      repoDir: entry.spec.repoDir,
       port: null,
-      authMode: null,
       terminating: false,
       requested: false,
+      repoFacts: null,
+      repoWaiting: null,
+      cancelRepoWait: null,
+      grant: null,
     };
     entry.child = child;
-    entry.cancelStopTimer?.();
-    entry.cancelStopTimer = clock.setTimer(() => {
-      entry.cancelStopTimer = null;
-      if (entry.child !== child) return;
-      logger.warn("Serve {serve} was not ready within {ms} ms; stopping it", {
-        serve: serveIdKey(entry.spec.id),
-        ms: readyTimeoutMs,
-      });
-      terminate(entry, false);
-    }, readyTimeoutMs);
+    setReadyDeadline(entry, child);
 
     track(handle.listening.then((listened) => {
       if (entry.child !== child) return;
       child.port = listened.port;
-      child.authMode = listened.authMode;
+      entry.reportedAuth = {
+        mode: listened.authMode,
+        repoDir: child.repoDir,
+      };
       const refusal = admission(entry.spec, listened);
       if (refusal === null || child.terminating) return;
       entry.refusal = refusal;
       logger.warn("Serve {serve} was refused: {reason}", {
         serve: serveIdKey(entry.spec.id),
-        reason: refusal,
+        reason: refusal.reason,
       });
       apply(entry, { kind: "wanted", wanted: "suspended" });
     }, () => {}));
@@ -293,21 +382,65 @@ export function createServeSupervisor(
       if (entry.child !== child || child.terminating) return;
       entry.cancelStopTimer?.();
       entry.cancelStopTimer = null;
+      child.grant = null;
+      entry.readyAt = clock.now();
       apply(entry, { kind: "ready" });
     }, () => {}));
     track(handle.exited.then((exit) => onExited(entry, child, exit)));
+  };
+
+  const setReadyDeadline = (entry: Entry, child: LiveChild) => {
+    const { grant } = child;
+    const ms = grant === null
+      ? readyTimeoutMs
+      : Math.max(0, Date.parse(grant.expiresAt) - clock.now()) +
+        GRANT_EXIT_GRACE_MS;
+    entry.cancelStopTimer?.();
+    entry.cancelStopTimer = clock.setTimer(() => {
+      entry.cancelStopTimer = null;
+      if (entry.child !== child) return;
+      if (grant === null) {
+        logger.warn("Serve {serve} was not ready within {ms} ms; stopping it", {
+          serve: serveIdKey(entry.spec.id),
+          ms,
+        });
+      } else {
+        logger.warn(
+          "Serve {serve} still waited on an OAuth approval after its code expired; stopping it",
+          { serve: serveIdKey(entry.spec.id) },
+        );
+      }
+      terminate(entry, false);
+      settle(entry);
+    }, ms);
+  };
+
+  /** a person approves in their own time, so the ready deadline waits for the code to be used or to expire */
+  const onGrant = (
+    entry: Entry,
+    child: LiveChild,
+    grant: PendingGrant | null,
+  ) => {
+    // the deadline shares its timer with the kill of a child being stopped
+    if (entry.child !== child || child.terminating) return;
+    if (entry.serve.observed !== "starting") return;
+    if (grant === null && child.grant === null) return;
+    child.grant = grant === null ? null : cutToLimit(grant, clock.now());
+    setReadyDeadline(entry, child);
+    settle(entry);
   };
 
   // a check that throws refuses: a child is never admitted by an error
   const admission = (
     spec: ServeChildSpec,
     listened: ListenedServe,
-  ): string | null => {
+  ): WorkspaceRefusal | null => {
     if (admit === undefined) return null;
     try {
       return admit(spec, listened);
     } catch (error) {
-      return error instanceof Error ? error.message : String(error);
+      const reason = error instanceof Error ? error.message : String(error);
+      return { cause: null, reason };
     }
   };
 
@@ -317,8 +450,15 @@ export function createServeSupervisor(
     const wasReady = entry.serve.observed === "ready";
     entry.cancelStopTimer?.();
     entry.cancelStopTimer = null;
+    child.cancelRepoWait?.();
+    child.cancelRepoWait = null;
+    if (child.repoWaiting !== null) {
+      takeRepoFacts(entry, child, child.repoWaiting);
+    }
     entry.child = null;
     entry.lastExit = exit;
+    entry.lastExitAt = clock.now();
+    entry.readyAt = null;
     entry.unrequestedExit = !child.requested;
     if (exit.code === SAFE_RESTART_EXIT_CODE && wasReady) {
       logger.info("Serve {serve} exited for a safe restart", {
@@ -339,6 +479,7 @@ export function createServeSupervisor(
     child.requested ||= requested;
     if (child.terminating) return;
     child.terminating = true;
+    child.grant = null;
     child.handle.terminate();
     entry.cancelStopTimer?.();
     entry.cancelStopTimer = clock.setTimer(() => {
@@ -366,6 +507,10 @@ export function createServeSupervisor(
         serve: ManagedServe.create(spec.id, policy),
         child: null,
         lastExit: null,
+        lastExitAt: null,
+        readyAt: null,
+        reportedAuth: null,
+        reportedRepo: null,
         refusal: null,
         cancelRetry: null,
         cancelStopTimer: null,
@@ -403,6 +548,7 @@ export function createServeSupervisor(
         positiveWhole("stopGraceMs", spec.stopGraceMs);
       }
       entry.spec = spec;
+      settle(entry);
     },
 
     lookup(id) {
@@ -447,6 +593,13 @@ export function createServeSupervisor(
       return shutdownDone;
     },
   };
+}
+
+function cutToLimit(grant: PendingGrant, nowMs: number): PendingGrant {
+  const latest = nowMs + MAX_GRANT_LIFETIME_MS;
+  return Date.parse(grant.expiresAt) <= latest
+    ? grant
+    : { ...grant, expiresAt: new Date(latest).toISOString() };
 }
 
 function positiveWhole(field: string, value: number): number {

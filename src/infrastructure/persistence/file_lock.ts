@@ -28,6 +28,7 @@ import type {
 } from "../../domain/datastore/distributed_lock.ts";
 import { markErrorPaths } from "../../domain/errors.ts";
 import {
+  assertRetainTtl,
   LockTimeoutError,
   MAX_LOCK_SKIPPING,
 } from "../../domain/datastore/distributed_lock.ts";
@@ -35,7 +36,21 @@ import { atomicWriteTextFile } from "./atomic_write.ts";
 import { makeDirectories } from "./make_directories.ts";
 import { syncDirectoryStrict } from "./sync_directory.ts";
 import { getSwampLogger } from "../logging/logger.ts";
-import { isProcessGone } from "../runtime/process.ts";
+import {
+  parseProcessIdentity,
+  type ProcessIdentity,
+} from "../../domain/datastore_v3/process_liveness.ts";
+import {
+  judgeRecorded,
+  localProcess,
+} from "../datastore_v3/process_identity.ts";
+import {
+  defaultTicketTtlMs,
+  fsLockQueueOps,
+  LockQueue,
+  lockQueueDir,
+  type LockQueueOps,
+} from "./lock_queue.ts";
 import { currentRunProgress } from "../../domain/remote/run_progress.ts";
 import {
   observeDiagnosticPhase,
@@ -57,12 +72,6 @@ const MAX_CLAIM_DEPTH = 4;
 
 export interface FileLockOptions extends LockOptions {
   maxBackoffMs?: number;
-  /**
-   * judge a holder on another host by TTL alone, since on a shared mount its
-   * pid means nothing here; the v3 writer lock sets it, other locks clear a
-   * holder whose pid is not running
-   */
-  sameHostPidCheck?: boolean;
   diagnosticKind?: "auto_definition" | "file";
   /**
    * create the lock directory one level at a time, syncing each created
@@ -75,6 +84,19 @@ export interface FileLockOptions extends LockOptions {
    * itself, so waiting is not news on every attempt
    */
   contentionLogLevel?: "warn" | "debug";
+  /**
+   * waiters take the lock in arrival order through a ticket queue beside it;
+   * only the queue's head tries the lock, so it alone polls at headMaxBackoffMs
+   */
+  fairQueue?: boolean;
+  headMaxBackoffMs?: number;
+  /** how long a queued ticket's heartbeat may stand still before it is dead */
+  ticketTtlMs?: number;
+  /**
+   * called once when the file is found gone or naming another holder while this
+   * lock is held; heldBy is that holder, undefined when the file is gone
+   */
+  onLost?: (heldBy: LockInfo | undefined) => void;
 }
 
 /**
@@ -102,6 +124,7 @@ export function nextBackoffSleep(
 function buildLockInfo(
   ttlMs: number,
   nonce: string,
+  process: ProcessIdentity | undefined,
   skipping?: readonly string[],
 ): LockInfo {
   const host = hostname();
@@ -112,6 +135,7 @@ function buildLockInfo(
     acquiredAt: new Date().toISOString(),
     ttlMs,
     nonce,
+    ...(process !== undefined ? { process } : {}),
     ...(skipping && skipping.length > 0 ? { skipping: [...skipping] } : {}),
   };
 }
@@ -212,6 +236,11 @@ export interface LockFileOps {
   /** null when a file is already at the path */
   createExclusive(path: string): Promise<LockFileHandle | null>;
   remove(path: string): Promise<void>;
+  /**
+   * how long ago the file was written, by the clock of the filesystem that
+   * stamped it; undefined when that cannot be told
+   */
+  msSinceWrite(path: string): Promise<number | undefined>;
 }
 
 export const fsLockFileOps: LockFileOps = {
@@ -230,6 +259,22 @@ export const fsLockFileOps: LockFileOps = {
     };
   },
   remove: (path) => Deno.remove(path),
+  msSinceWrite: async (path) => {
+    // named as an atomic write's temp file, which sync and sweeps ignore
+    const probe = join(dirname(path), `.${crypto.randomUUID()}.tmp`);
+    try {
+      const written = (await Deno.stat(path)).mtime;
+      await Deno.writeTextFile(probe, "", { createNew: true });
+      const now = (await Deno.stat(probe)).mtime;
+      return written === null || now === null
+        ? undefined
+        : now.getTime() - written.getTime();
+    } catch {
+      return undefined;
+    } finally {
+      await Deno.remove(probe).catch(() => {});
+    }
+  },
 };
 
 type PresentLockFileState = Exclude<LockFileState, { kind: "absent" }>;
@@ -267,8 +312,8 @@ export async function reclaimClaimName(
 }
 
 /**
- * staleness: if acquiredAt + ttlMs < now the holder is assumed crashed; the
- * heartbeat rewrites the file every ttlMs/3
+ * staleness: a holder that has not rewritten the file for ttlMs is assumed
+ * crashed; the heartbeat rewrites it every ttlMs/3
  */
 export class FileLock implements DistributedLock {
   private readonly lockPath: string;
@@ -280,24 +325,41 @@ export class FileLock implements DistributedLock {
   readonly retryIntervalMs: number;
   readonly maxBackoffMs: number;
   private readonly maxWaitMs: number;
-  private readonly sameHostPidCheck: boolean;
   private readonly diagnosticKind: "auto_definition" | "file";
   readonly syncCreatedDirectories: boolean;
   private readonly contentionLogLevel: "warn" | "debug";
+  readonly fairQueue: boolean;
+  readonly headMaxBackoffMs: number;
+  private readonly ticketTtlMs: number;
+  private readonly basePath: string;
+  private readonly namespace: string | undefined;
+  private readonly lockFile: string;
   private heartbeatId: ReturnType<typeof setInterval> | undefined;
   private held = false;
   private releasing = false;
   private nonce: string | undefined;
+  /** kept from the create, so no rewrite awaits between its check and its write */
+  private identity: ProcessIdentity | undefined;
   private skipping: readonly string[] | undefined;
+  private lost = false;
+  private readonly onLost: FileLockOptions["onLost"];
+  private readonly observations = new Map<
+    string,
+    { readonly record: string; readonly writtenMs: number }
+  >();
   private rewrites: Promise<unknown> = Promise.resolve();
 
   constructor(
     basePath: string,
     options?: FileLockOptions,
     private readonly ops: LockFileOps = fsLockFileOps,
+    private readonly queueOps: LockQueueOps = fsLockQueueOps,
   ) {
     const lockFile = options?.lockKey ?? DEFAULT_LOCK_PATH;
     const ns = options?.namespace;
+    this.basePath = basePath;
+    this.namespace = ns;
+    this.lockFile = lockFile;
     this.lockPath = ns
       ? join(basePath, ns, lockFile)
       : join(basePath, lockFile);
@@ -306,10 +368,13 @@ export class FileLock implements DistributedLock {
       DEFAULT_RETRY_INTERVAL_MS;
     this.maxBackoffMs = options?.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
     this.maxWaitMs = options?.maxWaitMs ?? DEFAULT_MAX_WAIT_MS;
-    this.sameHostPidCheck = options?.sameHostPidCheck ?? false;
     this.diagnosticKind = options?.diagnosticKind ?? "file";
     this.syncCreatedDirectories = options?.syncCreatedDirectories ?? false;
     this.contentionLogLevel = options?.contentionLogLevel ?? "warn";
+    this.fairQueue = options?.fairQueue ?? false;
+    this.headMaxBackoffMs = options?.headMaxBackoffMs ?? this.maxBackoffMs;
+    this.ticketTtlMs = options?.ticketTtlMs ?? defaultTicketTtlMs();
+    this.onLost = options?.onLost;
   }
 
   private async ensureLockDir(): Promise<void> {
@@ -362,6 +427,23 @@ export class FileLock implements DistributedLock {
     await this.ensureLockDir();
 
     const nonce = crypto.randomUUID();
+    if (this.fairQueue) {
+      const queue = new LockQueue(
+        await lockQueueDir(this.basePath, this.namespace, this.lockFile),
+        this.ticketTtlMs,
+        this.queueOps,
+      );
+      if (await queue.isEmpty() && await this.tryCreate(nonce)) return;
+      await this.acquireQueued(
+        queue,
+        nonce,
+        startTime,
+        details,
+        attempts,
+        signal,
+      );
+      return;
+    }
     let contentionLogged = false;
     let retryCount = 0;
     let currentBackoff = this.retryIntervalMs;
@@ -379,17 +461,7 @@ export class FileLock implements DistributedLock {
       }
 
       if (await this.tryCreate(nonce)) {
-        if (retryCount > 0) {
-          const waitMs = Date.now() - startTime;
-          const logger = getSwampLogger(["datastore", "lock"]);
-          if (this.contentionLogLevel === "debug") {
-            logger
-              .debug`Acquired lock ${this.lockPath} after ${retryCount} retries (${waitMs}ms)`;
-          } else {
-            logger
-              .info`Acquired lock ${this.lockPath} after ${retryCount} retries (${waitMs}ms)`;
-          }
-        }
+        this.logAcquired(retryCount, startTime);
         return;
       }
 
@@ -403,15 +475,7 @@ export class FileLock implements DistributedLock {
         : undefined;
 
       if (holder !== "unreadable" && !contentionLogged) {
-        const ageMs = Date.now() - new Date(holder.acquiredAt).getTime();
-        const logger = getSwampLogger(["datastore", "lock"]);
-        if (this.contentionLogLevel === "debug") {
-          logger
-            .debug`Waiting for lock ${this.lockPath} held by ${holder.holder} (pid ${holder.pid}, acquired ${ageMs}ms ago)`;
-        } else {
-          logger
-            .warn`Waiting for lock ${this.lockPath} held by ${holder.holder} (pid ${holder.pid}, acquired ${ageMs}ms ago)`;
-        }
+        this.logWaiting(holder);
         contentionLogged = true;
       }
 
@@ -427,9 +491,115 @@ export class FileLock implements DistributedLock {
     }
   }
 
-  async tryAcquire(): Promise<boolean> {
+  /**
+   * the ticket is left only once the lock file exists, so a newcomer sees a
+   * queue or a held lock, never a gap it can take the lock through first
+   */
+  private async acquireQueued(
+    queue: LockQueue,
+    nonce: string,
+    startTime: number,
+    details: { holderRunId?: string },
+    attempts: { retries: number },
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    let contentionLogged = false;
+    let retryCount = 0;
+    let currentBackoff = this.retryIntervalMs;
+    let wasHead = false;
+    await queue.enqueue();
+    try {
+      while (true) {
+        signal?.throwIfAborted();
+        const elapsed = Date.now() - startTime;
+        if (elapsed >= this.maxWaitMs) {
+          const existing = await this.readLockFile();
+          throw markErrorPaths(
+            new LockTimeoutError(this.lockPath, existing, elapsed),
+            [this.lockPath],
+          );
+        }
+
+        const position = await queue.headCheck();
+        let holder: "cleared" | "unreadable" | LockInfo | null;
+        if (position.head) {
+          if (!wasHead) currentBackoff = this.retryIntervalMs;
+          wasHead = true;
+          if (await this.tryCreate(nonce)) {
+            this.logAcquired(retryCount, startTime);
+            return;
+          }
+          holder = await this.clearStaleHolder();
+        } else {
+          wasHead = false;
+          const state = await this.ops.readState(this.lockPath, this.ttlMs);
+          holder = state.kind === "readable" ? state.info : null;
+        }
+        retryCount++;
+        attempts.retries = retryCount;
+        if (holder === "cleared") continue;
+        if (holder !== null && holder !== "unreadable") {
+          details.holderRunId = holder.nonce
+            ? observedOwners.get(holder.nonce)
+            : undefined;
+          if (!contentionLogged) {
+            this.logWaiting(holder);
+            contentionLogged = true;
+          }
+        }
+
+        const remaining = this.maxWaitMs - (Date.now() - startTime);
+        const { sleepMs, nextBackoffMs } = nextBackoffSleep(
+          currentBackoff,
+          Math.random(),
+          remaining,
+          position.head ? this.headMaxBackoffMs : this.maxBackoffMs,
+        );
+        if (sleepMs > 0) await sleepUnlessAborted(sleepMs, signal);
+        currentBackoff = nextBackoffMs;
+      }
+    } finally {
+      await queue.leave();
+    }
+  }
+
+  private logAcquired(retryCount: number, startTime: number): void {
+    if (retryCount === 0) return;
+    const waitMs = Date.now() - startTime;
+    const logger = getSwampLogger(["datastore", "lock"]);
+    if (this.contentionLogLevel === "debug") {
+      logger
+        .debug`Acquired lock ${this.lockPath} after ${retryCount} retries (${waitMs}ms)`;
+    } else {
+      logger
+        .info`Acquired lock ${this.lockPath} after ${retryCount} retries (${waitMs}ms)`;
+    }
+  }
+
+  private logWaiting(holder: LockInfo): void {
+    const ageMs = Date.now() - new Date(holder.acquiredAt).getTime();
+    const logger = getSwampLogger(["datastore", "lock"]);
+    if (this.contentionLogLevel === "debug") {
+      logger
+        .debug`Waiting for lock ${this.lockPath} held by ${holder.holder} (pid ${holder.pid}, acquired ${ageMs}ms ago)`;
+    } else {
+      logger
+        .warn`Waiting for lock ${this.lockPath} held by ${holder.holder} (pid ${holder.pid}, acquired ${ageMs}ms ago)`;
+    }
+  }
+
+  /** yieldToQueue: with a fair queue, a waiter already queued keeps its turn */
+  async tryAcquire(options?: { yieldToQueue?: boolean }): Promise<boolean> {
     this.releasing = false;
     await this.ensureLockDir();
+    if (options?.yieldToQueue === true && this.fairQueue) {
+      const queue = new LockQueue(
+        await lockQueueDir(this.basePath, this.namespace, this.lockFile),
+        this.ticketTtlMs,
+        this.queueOps,
+      );
+      if (!(await queue.isEmpty())) return false;
+    }
     const nonce = crypto.randomUUID();
     if (await this.tryCreate(nonce)) return true;
     if (await this.clearStaleHolder() !== "cleared") return false;
@@ -447,10 +617,14 @@ export class FileLock implements DistributedLock {
     await this.rewrites;
 
     if (!this.held) return;
+    // overtaken since the last heartbeat: the file is another holder's to remove
+    const overtaken = this.nonce !== undefined &&
+      (await this.readOwnership(this.nonce)).kind === "lost";
     this.held = false;
     if (this.nonce) observedOwners.delete(this.nonce);
     this.nonce = undefined;
     this.skipping = undefined;
+    if (overtaken) return;
 
     try {
       await Deno.remove(this.lockPath);
@@ -495,7 +669,7 @@ export class FileLock implements DistributedLock {
       const retired = this.nonce!;
       const nonce = crypto.randomUUID();
       await this.replaceLockFile(
-        buildLockInfo(this.ttlMs, nonce, this.skipping),
+        buildLockInfo(this.ttlMs, nonce, this.identity, this.skipping),
       );
       if (!await this.keptAfterWrite()) return undefined;
       this.nonce = nonce;
@@ -511,7 +685,7 @@ export class FileLock implements DistributedLock {
       if (!await this.stillOwned()) return;
       this.skipping = nonces.slice(0, MAX_LOCK_SKIPPING);
       await this.replaceLockFile(
-        buildLockInfo(this.ttlMs, this.nonce!, this.skipping),
+        buildLockInfo(this.ttlMs, this.nonce!, this.identity, this.skipping),
       );
       await this.keptAfterWrite();
     });
@@ -528,16 +702,57 @@ export class FileLock implements DistributedLock {
     return run;
   }
 
+  /**
+   * reads the file again, so a loss since the last heartbeat is found before
+   * the work under the lock is called done; a lock already released is not lost
+   */
+  confirmHeld(): Promise<"held" | "lost" | "unknown" | "released"> {
+    return this.rewriting(async () => {
+      if (this.lost) return "lost";
+      if (!this.held || !this.nonce || this.releasing) return "released";
+      if (await this.stillOwned()) return "held";
+      if (this.releasing) return "released";
+      return this.lost ? "lost" : "unknown";
+    });
+  }
+
+  /** a file that is gone is lost; one that cannot be read, or holds no record, proves nothing */
+  private async readOwnership(nonce: string): Promise<
+    { kind: "ours" | "unknown" } | { kind: "lost"; heldBy?: LockInfo }
+  > {
+    let content: string;
+    try {
+      content = await Deno.readTextFile(this.lockPath);
+    } catch (error) {
+      return {
+        kind: error instanceof Deno.errors.NotFound ? "lost" : "unknown",
+      };
+    }
+    try {
+      const info: unknown = JSON.parse(content);
+      if (typeof info !== "object" || info === null) return { kind: "unknown" };
+      const heldBy = info as LockInfo;
+      return heldBy.nonce === nonce ? { kind: "ours" } : {
+        kind: "lost",
+        heldBy,
+      };
+    } catch {
+      return { kind: "unknown" };
+    }
+  }
+
   private async stillOwned(): Promise<boolean> {
     if (!this.held || !this.nonce || this.releasing) return false;
-    const current = await this.readLockFile();
-    if (!current || current.nonce !== this.nonce) {
+    const owner = await this.readOwnership(this.nonce);
+    if (this.releasing) return false;
+    if (owner.kind === "lost") {
       observedOwners.delete(this.nonce);
       this.held = false;
+      this.lost = true;
       this.stopHeartbeat();
-      return false;
+      this.onLost?.(owner.heldBy);
     }
-    return !this.releasing;
+    return owner.kind === "ours";
   }
 
   /**
@@ -584,17 +799,54 @@ export class FileLock implements DistributedLock {
     };
   }
 
+  /**
+   * queued behind any heartbeat rewrite, so no tick can follow it with a
+   * short TTL. A waiter on this kernel still takes the lock once this process
+   * exits: the retain holds only against other kernels
+   */
+  async retain(ttlMs: number): Promise<void> {
+    assertRetainTtl(ttlMs);
+    await this.rewriting(async () => {
+      if (!await this.stillOwned()) {
+        throw markErrorPaths(
+          new Error(
+            `Lock ${this.lockPath} is not held, so it cannot be retained`,
+          ),
+          [this.lockPath],
+        );
+      }
+      const nonce = this.nonce!;
+      this.stopHeartbeat();
+      this.held = false;
+      this.nonce = undefined;
+      observedOwners.delete(nonce);
+      await this.replaceLockFile(
+        buildLockInfo(ttlMs, nonce, this.identity, this.skipping),
+      );
+      this.skipping = undefined;
+    });
+  }
+
   async forceRelease(expectedNonce: string): Promise<boolean> {
     const state = await this.ops.readState(this.lockPath, this.ttlMs);
     if (state.kind !== "readable" || state.info.nonce !== expectedNonce) {
       return false;
     }
-    const after = await this.removeUnderClaim(this.lockPath, state, () => true);
+    const after = await this.removeUnderClaim(
+      this.lockPath,
+      state,
+      () => Promise.resolve(true),
+    );
     return after === "removed" || after.kind === "absent";
   }
 
   private async tryCreate(nonce: string): Promise<boolean> {
-    const content = JSON.stringify(buildLockInfo(this.ttlMs, nonce), null, 2);
+    this.identity = (await localProcess()).identity;
+    const content = JSON.stringify(
+      buildLockInfo(this.ttlMs, nonce, this.identity),
+      null,
+      2,
+    );
     const file = await this.ops.createExclusive(this.lockPath);
     if (!file) return false;
     try {
@@ -608,6 +860,7 @@ export class FileLock implements DistributedLock {
     file.close();
     this.nonce = nonce;
     this.held = true;
+    this.lost = false;
     const progress = currentRunProgress();
     if (progress) observedOwners.set(nonce, progress.identity.runId);
     this.startHeartbeat();
@@ -619,7 +872,7 @@ export class FileLock implements DistributedLock {
   > {
     const state = await this.ops.readState(this.lockPath, this.ttlMs);
     if (state.kind === "absent") return "cleared";
-    if (!this.isStale(state)) {
+    if (!await this.isStale(this.lockPath, state)) {
       return state.kind === "readable" ? state.info : "unreadable";
     }
     let after: "removed" | LockFileState;
@@ -627,7 +880,7 @@ export class FileLock implements DistributedLock {
       after = await this.removeUnderClaim(
         this.lockPath,
         state,
-        (current) => this.isStale(current),
+        (current) => this.isStale(this.lockPath, current),
       );
     } catch {
       // A stale file that cannot be removed now is waited on like a holder.
@@ -646,17 +899,41 @@ export class FileLock implements DistributedLock {
 
   /**
    * an unreadable file may be a live holder mid-write, so only one untouched
-   * for a full TTL is stale: removing a fresh one lets two holders in at once
+   * for a full TTL is stale: removing a fresh one lets two holders in at once.
+   * acquiredAt is compared with this clock only for a holder on this kernel.
    */
-  private isStale(state: LockFileState): boolean {
+  private async isStale(path: string, state: LockFileState): Promise<boolean> {
     if (state.kind === "absent") return false;
     if (state.kind === "unreadable") return !state.fresh;
     const info = state.info;
-    const pidDead = this.sameHostPidCheck && info.hostname !== hostname()
-      ? false
-      : isProcessGone(info.pid);
-    return pidDead ||
-      Date.now() - new Date(info.acquiredAt).getTime() > info.ttlMs;
+    const process = parseProcessIdentity(info.process);
+    const verdict = await judgeRecorded({
+      pid: info.pid,
+      ...(process !== undefined ? { process } : {}),
+    });
+    if (verdict === "gone") return true;
+    if (verdict === "alive") {
+      return Date.now() - new Date(info.acquiredAt).getTime() > info.ttlMs;
+    }
+    return await this.unwrittenForTtl(path, info);
+  }
+
+  /**
+   * no two hosts' clocks are compared: the filesystem gives the file's age when
+   * a record is first seen, and this process's monotonic clock counts on from it
+   */
+  private async unwrittenForTtl(
+    path: string,
+    info: LockInfo,
+  ): Promise<boolean> {
+    const record = JSON.stringify(info);
+    let seen = this.observations.get(path);
+    if (seen?.record !== record) {
+      const ageMs = Math.max(0, await this.ops.msSinceWrite(path) ?? 0);
+      seen = { record, writtenMs: performance.now() - ageMs };
+      this.observations.set(path, seen);
+    }
+    return performance.now() - seen.writtenMs > info.ttlMs;
   }
 
   /**
@@ -667,23 +944,24 @@ export class FileLock implements DistributedLock {
   private async removeUnderClaim(
     path: string,
     observed: PresentLockFileState,
-    shouldRemove: (current: PresentLockFileState) => boolean,
+    shouldRemove: (current: PresentLockFileState) => Promise<boolean>,
     depth = 0,
   ): Promise<"removed" | LockFileState> {
     const claimPath = join(
       dirname(path),
       await reclaimClaimName(basename(path), lockFileIdentity(observed)),
     );
+    const { identity } = await localProcess();
     let claim = await this.ops.createExclusive(claimPath);
     if (!claim) {
       if (depth >= MAX_CLAIM_DEPTH) return observed;
       const held = await this.ops.readState(claimPath, this.ttlMs);
       if (held.kind !== "absent") {
-        if (!this.isStale(held)) return observed;
+        if (!await this.isStale(claimPath, held)) return observed;
         await this.removeUnderClaim(
           claimPath,
           held,
-          (current) => this.isStale(current),
+          (current) => this.isStale(claimPath, current),
           depth + 1,
         );
       }
@@ -694,7 +972,9 @@ export class FileLock implements DistributedLock {
       try {
         await claim.write(
           new TextEncoder().encode(
-            JSON.stringify(buildLockInfo(this.ttlMs, crypto.randomUUID())),
+            JSON.stringify(
+              buildLockInfo(this.ttlMs, crypto.randomUUID(), identity),
+            ),
           ),
         );
       } finally {
@@ -704,7 +984,7 @@ export class FileLock implements DistributedLock {
       if (current.kind === "absent") return current;
       if (
         lockFileIdentity(current) !== lockFileIdentity(observed) ||
-        !shouldRemove(current)
+        !await shouldRemove(current)
       ) {
         return current;
       }
@@ -729,7 +1009,7 @@ export class FileLock implements DistributedLock {
       // Replaced whole, like every rewrite of a held lock: a reader that
       // caught the file mid-write would take the lock for absent.
       await this.replaceLockFile(
-        buildLockInfo(this.ttlMs, this.nonce!, this.skipping),
+        buildLockInfo(this.ttlMs, this.nonce!, this.identity, this.skipping),
       );
 
       // if release ran while the write was in flight, remove the lock just

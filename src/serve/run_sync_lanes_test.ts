@@ -98,3 +98,48 @@ Deno.test("RunSyncLanes: an aborted wait leaves the queue and lets the waiters b
 Deno.test("RunSyncLanes: release without a holder throws", () => {
   assertThrows(() => new RunSyncLanes().release(), Error, "without a holder");
 });
+
+Deno.test("RunSyncLanes: an ahead push joins the active push lane past a queued pull", async () => {
+  const lanes = new RunSyncLanes();
+  await lanes.acquire("push");
+  const pull = lanes.acquire("pull");
+  await lanes.acquire("push", undefined, true);
+  assertEquals([lanes.active, lanes.holders], ["push", 2]);
+  lanes.release(true);
+  lanes.release();
+  assertEquals(await settled(pull), true);
+});
+
+Deno.test("RunSyncLanes: an ahead push waits for an active pull lane, then goes before the waiters queued earlier", async () => {
+  const lanes = new RunSyncLanes();
+  await lanes.acquire("pull");
+  const queuedPush = lanes.acquire("push");
+  const queuedPull = lanes.acquire("pull");
+  const ahead = lanes.acquire("push", undefined, true);
+  assertEquals(await settled(ahead), false);
+  assertEquals(lanes.waiters, 3);
+  lanes.release();
+  assertEquals(await settled(ahead), true);
+  assertEquals(await settled(queuedPush), true);
+  assertEquals(await settled(queuedPull), false);
+  lanes.release(true);
+  lanes.release();
+  assertEquals(await settled(queuedPull), true);
+});
+
+Deno.test("RunSyncLanes: an ahead push arriving while another ahead hold is active waits in turn", async () => {
+  const lanes = new RunSyncLanes();
+  await lanes.acquire("push");
+  const pull = lanes.acquire("pull");
+  await lanes.acquire("push", undefined, true);
+  const second = lanes.acquire("push", undefined, true);
+  assertEquals(await settled(second), false);
+  lanes.release(true);
+  lanes.release();
+  assertEquals(await settled(pull), true);
+  assertEquals(await settled(second), false);
+  lanes.release();
+  assertEquals(await settled(second), true);
+  lanes.release(true);
+  assertEquals(lanes.holders, 0);
+});

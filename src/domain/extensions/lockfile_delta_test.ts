@@ -23,6 +23,7 @@ import {
   diffLockfileEntries,
   emptyLockfileDelta,
   isEmptyLockfileDelta,
+  withoutSupersededUpserts,
 } from "./lockfile_delta.ts";
 
 interface Entry {
@@ -75,5 +76,29 @@ Deno.test("emptyLockfileDelta: is empty and applies as identity", () => {
   assert(isEmptyLockfileDelta(delta));
   assertEquals(applyLockfileDelta({ "@a/x": { version: "1" } }, delta), {
     "@a/x": { version: "1" },
+  });
+});
+
+Deno.test("withoutSupersededUpserts: keeps removals, new names and entries with an unreadable timestamp", () => {
+  const at = (pulledAt: string) => ({ version: "1", pulledAt });
+  const upserts = {
+    "@a/old": at("2026-01-01T00:00:00.000Z"),
+    "@a/new": at("2026-01-01T00:00:00.000Z"),
+    "@a/unreadable": at("not a date"),
+  };
+  const result = withoutSupersededUpserts(
+    {
+      "@a/old": at("2026-02-01T00:00:00.000Z"),
+      "@a/unreadable": at("2026-02-01T00:00:00.000Z"),
+    },
+    { upserts, removals: ["@a/gone"] },
+  );
+  assertEquals(result.superseded, ["@a/old"]);
+  assertEquals(result.delta, {
+    upserts: {
+      "@a/new": upserts["@a/new"],
+      "@a/unreadable": upserts["@a/unreadable"],
+    },
+    removals: ["@a/gone"],
   });
 });

@@ -25,6 +25,8 @@ import {
   readConditionTypeLiterals,
   validateGrantCondition,
 } from "./grant_condition_environment.ts";
+import { CONDITION_FIELDS } from "../../domain/access/condition_fields.ts";
+import type { ResourceKind } from "../../domain/access/resource_selector.ts";
 
 const EFFECTS = ["allow", "deny"] as const;
 
@@ -754,4 +756,22 @@ Deno.test("validateGrantCondition: a client prefix naming a direct id warns", ()
     validateGrantCondition('client.startsWith("direct:")', "data").warnings,
     undefined,
   );
+});
+
+Deno.test("validateGrantCondition: a condition cannot read the clock, so a decision never depends on when it is made", () => {
+  for (const kind of Object.keys(CONDITION_FIELDS) as ResourceKind[]) {
+    for (
+      const condition of [
+        'now() > timestamp("2020-01-01T00:00:00Z")',
+        'timestamp("2020-01-01T00:00:00Z").format("%F") == "2020-01-01"',
+        'principal.sub == "x" || now() < timestamp("2020-01-01T00:00:00Z")',
+      ]
+    ) {
+      assertEquals(
+        validateGrantCondition(condition, kind).valid,
+        false,
+        `${kind}: ${condition}`,
+      );
+    }
+  }
 });

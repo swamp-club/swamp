@@ -24,11 +24,28 @@ import {
   bindCommitLogEngine,
   type CommitLogEngine,
   type CommitLogRootRunOptions,
+  type OpenUnitAppend,
   repoUnitOfWorkFactory,
   runInRootUnitOfWork,
 } from "./repo_unit_of_work.ts";
+import {
+  AutoDefinitionChanges,
+  recordKeyOf,
+} from "../../domain/datastore_v3/repository_changes.ts";
+import {
+  AppendUnrecordedError,
+  type TypedChange,
+} from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
+import { DefinitionNameTakenError } from "../../domain/definitions/definition_name_taken.ts";
+import {
+  commitClaim,
+  commitCreated,
+  currentUnitOfWork,
+  runInUnitOfWork,
+} from "./unit_of_work_scope.ts";
+import { typedRecordingUnitOfWork } from "./test_helpers/staged_change_helpers.ts";
 import { createRepositoryContext } from "./repository_factory.ts";
-import { unitOfWorkBinding } from "./unit_of_work_binding.ts";
+import { typedStagers, unitOfWorkBinding } from "./unit_of_work_binding.ts";
 import { createLegacyUnitOfWork } from "./legacy_unit_of_work.ts";
 
 function fakeEngine() {
@@ -175,4 +192,163 @@ Deno.test("createRepositoryContext: a v3 context gets a hook of its own, marked 
   } finally {
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }
+});
+
+async function claimThrough(
+  append: (() => Promise<OpenUnitAppend>) | undefined,
+  orStage: boolean,
+): Promise<{ committed: boolean; staged: number }> {
+  const { markDirty, uow, batches } = typedRecordingUnitOfWork();
+  bindCommitLogEngine(markDirty, {
+    ...fakeEngine(),
+    ...(append === undefined ? {} : { appendToOpenUnit: append }),
+  });
+  const committed = await runInUnitOfWork(
+    uow,
+    () => commitClaim(markDirty, "a", [newDefinition()], orStage),
+  );
+  return { committed, staged: batches.length };
+}
+
+for (const outcome of ["committed", "queued", "excluded"] as const) {
+  Deno.test(`commitClaim: a new name that comes back ${outcome} is not left for the unit`, async () => {
+    assertEquals(
+      await claimThrough(() => Promise.resolve(outcome), false),
+      { committed: true, staged: 0 },
+    );
+  });
+}
+
+for (
+  const [what, append] of [
+    ["finds no unit", () => Promise.resolve("no-unit" as const)],
+    ["is not supported", () => Promise.resolve("unsupported" as const)],
+    ["fails", () => Promise.reject(new Error("unreachable"))],
+    ["has no engine to take it", undefined],
+  ] as const
+) {
+  Deno.test(`commitClaim: a commit that ${what} throws, or leaves the change for the unit when asked to`, async () => {
+    await assertRejects(() => claimThrough(append, false), Error);
+    assertEquals(
+      await claimThrough(append, true),
+      { committed: false, staged: 0 },
+    );
+  });
+}
+
+Deno.test("commitClaim: a taken name throws even when other failures are left for the unit", async () => {
+  await assertRejects(
+    () =>
+      claimThrough(
+        () =>
+          Promise.reject(
+            new AppendUnrecordedError(
+              Object.assign(new Error("taken"), { reason: "name-taken" }),
+              true,
+            ),
+          ),
+        true,
+      ),
+    DefinitionNameTakenError,
+  );
+});
+
+Deno.test("commitClaim: a repository with no hook leaves its change for the open unit", async () => {
+  assertEquals(await commitClaim(undefined, "a", [], false), false);
+});
+
+for (
+  const { reason, thrown } of [
+    { reason: "name-taken", thrown: DefinitionNameTakenError },
+    { reason: "key-owned-elsewhere", thrown: DefinitionNameTakenError },
+    { reason: "forbidden", thrown: Error },
+  ]
+) {
+  Deno.test(`commitCreated: a create refused as ${reason} throws and is never staged`, async () => {
+    const { markDirty, uow, batches } = typedRecordingUnitOfWork();
+    const refusal = Object.assign(new Error(`refused: ${reason}`), { reason });
+    bindCommitLogEngine(markDirty, {
+      ...fakeEngine(),
+      appendToOpenUnit: () => {
+        return Promise.reject(new AppendUnrecordedError(refusal, true));
+      },
+    });
+    const change = new AutoDefinitionChanges(crypto.randomUUID()).write(
+      recordKeyOf(["auto-definitions", "test", "a.yaml"]),
+      new Uint8Array([1]),
+    );
+    const error = await assertRejects(
+      () => runInUnitOfWork(uow, () => commitCreated(markDirty, "a", [change])),
+      thrown,
+    );
+    if (thrown === Error) assertEquals(error, refusal);
+    assertEquals(batches, []);
+  });
+}
+
+function newDefinition(): TypedChange {
+  return new AutoDefinitionChanges(crypto.randomUUID()).write(
+    recordKeyOf(["auto-definitions", "test", "a.yaml"]),
+    new Uint8Array([1]),
+  );
+}
+
+for (const outcome of ["no-unit", "unsupported", undefined] as const) {
+  Deno.test(`commitCreated: a create ${outcome === undefined ? "the engine takes no direct append for" : `that comes back ${outcome}`} throws and is never staged`, async () => {
+    const { markDirty, uow, batches } = typedRecordingUnitOfWork();
+    bindCommitLogEngine(markDirty, {
+      ...fakeEngine(),
+      ...(outcome === undefined
+        ? {}
+        : { appendToOpenUnit: () => Promise.resolve(outcome) }),
+    });
+    await assertRejects(
+      () =>
+        runInUnitOfWork(
+          uow,
+          () => commitCreated(markDirty, "a", [newDefinition()]),
+        ),
+      Error,
+      "could not be committed on its own",
+    );
+    assertEquals(batches, []);
+  });
+}
+
+Deno.test("commitCreated: commits through the v3 unit around an unbound one, as staging does", async () => {
+  const { markDirty, uow, batches } = typedRecordingUnitOfWork();
+  typedStagers.register(
+    uow,
+    (changes) => Promise.resolve(void batches.push(changes)),
+    () => uow,
+  );
+  const through: unknown[] = [];
+  bindCommitLogEngine(markDirty, {
+    ...fakeEngine(),
+    appendToOpenUnit: () => {
+      through.push(currentUnitOfWork() === uow);
+      return Promise.resolve("committed");
+    },
+  });
+  await runInUnitOfWork(uow, () =>
+    runInUnitOfWork(
+      createLegacyUnitOfWork(undefined, { flush: undefined }),
+      () => commitCreated(markDirty, "a", [newDefinition()]),
+    ));
+  assertEquals(through, [true]);
+  assertEquals(batches, []);
+});
+
+Deno.test("commitCreated: with no hook inside an open unit it throws and is never staged", async () => {
+  const { uow, batches } = typedRecordingUnitOfWork();
+  await assertRejects(
+    () =>
+      runInUnitOfWork(
+        uow,
+        () => commitCreated(undefined, "a", [newDefinition()]),
+      ),
+    Error,
+    "could not be committed on its own",
+  );
+  assertEquals(batches, []);
 });

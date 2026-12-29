@@ -31,10 +31,12 @@ Deno.test("dataDeleteCommand module loads", async () => {
 
 Deno.test("dataDeleteCommand has correct description", async () => {
   const { dataDeleteCommand } = await import("./data_delete.ts");
+  const description = dataDeleteCommand.getDescription();
   assertEquals(
-    dataDeleteCommand.getDescription(),
+    description.split("\n")[0],
     "Delete data artifacts: one by name, many by prefix, or all for a behavior",
   );
+  assertEquals(description.includes("lifecycle_reserved"), true);
 });
 
 Deno.test("dataDeleteCommand is registered as subcommand of dataCommand", async () => {
@@ -105,4 +107,13 @@ Deno.test("dataDeleteCommand has --dry-run option", async () => {
   const options = dataDeleteCommand.getOptions();
   const dryRunOpt = options.find((o) => o.name === "dry-run");
   assertEquals(dryRunOpt !== undefined, true);
+});
+
+Deno.test("dataDeleteCommand has --behavior-type option", async () => {
+  const mod = await import("./data_delete.ts");
+  const command = Object.values(mod).find((v) =>
+    typeof (v as { getOptions?: unknown }).getOptions === "function"
+  ) as { getOptions: () => Array<{ name: string; flags: string[] }> };
+  const option = command.getOptions().find((o) => o.name === "behavior-type");
+  assertEquals(option?.flags, ["--behavior-type"]);
 });

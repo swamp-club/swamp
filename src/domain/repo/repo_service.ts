@@ -239,7 +239,7 @@ export interface RepoInitOptions {
   /**
    * when given, init creates the default local_encryption vault unless one
    * exists and records it as defaultVault (a force reinit keeps the recorded
-   * one); omitted means no vault
+   * one, and sets none up when managedConfig is on); omitted means no vault
    */
   defaultVaultStore?: DefaultVaultStore;
 }
@@ -472,11 +472,12 @@ export class RepoService {
     const isAlreadyInit = await this.isInitialized(repoPath);
 
     let removedTools: string[] = [];
-    let existingDefaultVault: string | undefined;
+    let existingMarker: RepoMarkerData | null = null;
 
     if (isAlreadyInit) {
-      const existingMarker = await this.markerRepo.read(repoPath);
-      existingDefaultVault = existingMarker?.defaultVault;
+      existingMarker = options.force
+        ? await this.markerRepo.readUnlessEmpty(repoPath)
+        : await this.markerRepo.read(repoPath);
       const existingTools = existingMarker?.tools ?? [];
 
       if (!options.force) {
@@ -485,7 +486,8 @@ export class RepoService {
             `Repository already initialized at ${repoPath.value} ` +
               `(tools: ${formatToolsList(existingTools)}). ` +
               "To change the enrolled tools, run: swamp repo upgrade --tool <tool>. " +
-              "To reinitialize from scratch, run: swamp repo init --force --tool <tool>",
+              "To rewrite swamp's files for a tool and keep the other settings in " +
+              ".swamp.yaml, run: swamp repo init --force --tool <tool>",
           ),
           [repoPath.value],
         );
@@ -498,7 +500,10 @@ export class RepoService {
 
     await ensureDir(repoPath.value);
 
-    const markerData = this.markerRepo.createInitMarker(this.currentVersion);
+    const markerData = existingMarker
+      ? this.markerRepo.createUpgradeMarker(existingMarker, this.currentVersion)
+      : this.markerRepo.createInitMarker(this.currentVersion);
+    markerData.repoId ??= crypto.randomUUID();
     markerData.tools = tools;
     if (options.serverAddress) {
       markerData.serverAddress = options.serverAddress;
@@ -507,9 +512,14 @@ export class RepoService {
     await this.createDataDirectoryStructure(repoPath);
 
     let vault: RepoInitVault | null = null;
-    if (options.defaultVaultStore) {
+    // under managedConfig vault configs live in the datastore's config tier,
+    // which this store does not write
+    if (
+      options.defaultVaultStore &&
+      existingMarker?.datastore?.managedConfig !== true
+    ) {
       vault = await this.ensureDefaultVault(options.defaultVaultStore);
-      markerData.defaultVault = existingDefaultVault ?? vault.name;
+      markerData.defaultVault ??= vault.name;
     }
 
     let skillsCopied = await this.installGlobalSkills(tools);
@@ -1373,7 +1383,7 @@ This repository is managed with [swamp](https://github.com/swamp-club/swamp).
 
 ## Rules
 
-1. **Search before you build.** When automating AWS, APIs, or any external service: (a) search community extensions with \`swamp extension search <query>\` — prefer \`@swamp/*\` official extensions first, (b) search local/installed types with \`swamp behavior type search <query>\`, (c) if a community extension exists, install it with \`swamp extension pull <package>\` instead of building from scratch, (d) extend an existing type if it covers the domain but lacks the method you need, (e) only create a custom extension behavior in \`extensions/models/\` as a last resort. ${
+1. **Search before you build.** To use a behavior the repo already has, run it — \`swamp behavior list <keyword> --json\` shows its methods and arguments. When building new automation for AWS, APIs, or any external service: (a) search community extensions with \`swamp extension search <query>\` — prefer \`@swamp/*\` official extensions first, (b) search local/installed types with \`swamp behavior type search <query>\`, (c) if a community extension exists, install it with \`swamp extension pull <package>\` instead of building from scratch, (d) extend an existing type if it covers the domain but lacks the method you need, (e) only create a custom extension behavior in \`extensions/models/\` as a last resort. ${
       skillAction("swamp", "Use")
     } for guidance. The \`command/shell\` behavior is ONLY for ad-hoc one-off shell commands, NEVER for wrapping CLI tools or building integrations.
 2. **Extend, don't be clever.** When a behavior covers the domain but lacks the method you need, extend it with \`export const extension\` — don't bypass it with shell scripts, CLI tools, or multi-step hacks. One method, one purpose. Use \`swamp behavior type describe <type> --json\` to check available methods.
@@ -1388,7 +1398,7 @@ This repository is managed with [swamp](https://github.com/swamp-club/swamp).
 9. **"Workflow" means a swamp workflow.** In this repository the word "workflow" (and "create/run/execute/validate/debug workflow", "automate", "orchestrate", "automated/nightly job") refers to a swamp workflow — a declarative YAML DAG of behavior-method steps authored via \`swamp workflow create\`. ${
       skillAction("swamp", "Load and follow")
     } for these requests. Do NOT interpret these as a request to build an agent task list, spin up worktrees, or schedule a cron/remote agent. Only use those orchestration mechanisms when the user explicitly names one (e.g. "task list", "subagent", "worktree", "cron", "remote agent") or explicitly asks you to do the work yourself step by step rather than author a swamp workflow.
-10. **Use swamp, don't bypass it.** Always work through swamp commands — don't go around them with raw shell tools. Use \`swamp data query\` to find data, not \`grep\`/\`find\` on \`.swamp/\` files. Use behavior methods to interact with resources, not \`curl\`/\`aws\`/\`gcloud\`/\`kubectl\` when a behavior type already wraps that API — check with \`swamp behavior type search\`. Use \`swamp help\` for CLI discovery, not guesswork. Composing with swamp output is fine (e.g. piping \`--json\` through \`jq\`) — the anti-pattern is bypassing swamp entirely.
+10. **Use swamp, don't bypass it.** Always work through swamp commands — don't go around them with raw shell tools. Use \`swamp data query\` to find data, not \`grep\`/\`find\` on \`.swamp/\` files. Use behavior methods to interact with resources, not \`curl\`/\`aws\`/\`gcloud\`/\`kubectl\` when a behavior type already wraps that API — check with \`swamp behavior type search\`. Learn a behavior's methods and arguments from \`swamp behavior list <keyword> --json\` or \`swamp behavior type describe <type> --compact --json\`; use \`swamp help\` for a flag you have not seen or when a command is rejected, not guesswork. Composing with swamp output is fine (e.g. piping \`--json\` through \`jq\`) — the anti-pattern is bypassing swamp entirely.
 11. **Inspect reports after failures.** When a behavior method or workflow run fails, inspect its generated reports before retrying or changing definitions. Reports run even on failure and capture structured diagnostics — error messages, execution status, arguments, and data output pointers. Use \`swamp report get @swamp/method-summary --model <model> --json\` for method failures or \`swamp report get @swamp/workflow-summary --workflow <workflow> --json\` for workflow failures. Run \`swamp help report get\` to confirm current retrieval syntax.
 
 ## Skills

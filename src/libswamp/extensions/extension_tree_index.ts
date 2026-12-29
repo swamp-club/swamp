@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import { join, relative, SEPARATOR } from "@std/path";
 import type { BundleIndexResult } from "../../domain/extensions/kind_adapter.ts";
 import { ExtensionLoader } from "../../domain/extensions/extension_loader.ts";
@@ -25,6 +26,8 @@ import { vaultKindAdapter } from "../../domain/extensions/vault_kind_adapter.ts"
 import { datastoreKindAdapter } from "../../domain/extensions/datastore_kind_adapter.ts";
 import { reportKindAdapter } from "../../domain/extensions/report_kind_adapter.ts";
 import { webhookKindAdapter } from "../../domain/extensions/webhook_kind_adapter.ts";
+import { auditSinkKindAdapter } from "../../domain/extensions/audit_sink_kind_adapter.ts";
+import { eventSourceKindAdapter } from "../../domain/extensions/event_source_kind_adapter.ts";
 import type { KindAdapter } from "../../domain/extensions/kind_adapter.ts";
 import type { DenoRuntime } from "../../domain/runtime/deno_runtime.ts";
 import type { RuntimeContentType } from "../../domain/extensions/extension_collective_validator.ts";
@@ -39,6 +42,8 @@ export const EXTENSION_KIND_DIRS = [
   "datastores",
   "reports",
   "webhooks",
+  "auditSinks",
+  "eventSources",
 ] as const;
 
 export type ExtensionKindDir = typeof EXTENSION_KIND_DIRS[number];
@@ -49,6 +54,8 @@ const ADAPTERS: Record<ExtensionKindDir, KindAdapter> = {
   datastores: datastoreKindAdapter,
   reports: reportKindAdapter,
   webhooks: webhookKindAdapter,
+  auditSinks: auditSinkKindAdapter,
+  eventSources: eventSourceKindAdapter,
 };
 
 export interface ExtensionTreeSource {
@@ -130,6 +137,7 @@ export function createExtensionTreeIndexer(options: {
             options.repository,
             prober,
             createDenoInfoModuleGraphReader,
+            VERSION,
           );
           loaders.set(kindDir, loader);
         }
@@ -223,6 +231,8 @@ const INDEXED_KINDS: ReadonlySet<string> = new Set<BundleIndexResult["kind"]>([
   "datastore",
   "report",
   "webhook",
+  "auditSink",
+  "eventSource",
 ]);
 
 export function toStoredArchiveIndex(

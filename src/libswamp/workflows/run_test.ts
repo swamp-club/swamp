@@ -55,6 +55,7 @@ import { RunSensitiveValues } from "../../domain/secrets/run_sensitive_values.ts
 import { SecretBagRegistry } from "../../domain/vaults/secret_bag_registry.ts";
 import { VaultSecretBag } from "../../domain/vaults/vault_secret_bag.ts";
 import { StepOutputResolver } from "../../domain/workflows/step_output_resolver.ts";
+import { ResourceTooLargeToLoadError } from "../../domain/data/resource_load_guard.ts";
 import type { WorkflowExecutionEvent } from "../../domain/workflows/execution_service.ts";
 import type { DataHandle } from "../../domain/models/model.ts";
 import {
@@ -175,6 +176,12 @@ class InMemoryWorkflowRunRepository implements WorkflowRunRepository {
     this.runs.delete(wfId);
     return Promise.resolve(runs.length);
   }
+  deleteByIds(
+    _wfId: WorkflowId,
+    _runIds: readonly string[],
+  ): Promise<string[]> {
+    return Promise.resolve([]);
+  }
   deleteOlderThan(
     _cutoff: Date,
     _options?: { dryRun?: boolean },
@@ -247,6 +254,7 @@ Deno.test("workflowRun yields validating_inputs and evaluating_workflow prefix e
       kind: "started",
       runId: run.id,
       workflowName: "test-workflow",
+      startedAt: "2026-01-01T00:00:00.000Z",
       logPath: "/tmp/log",
       jobs: [],
     },
@@ -438,11 +446,21 @@ Deno.test("workflowRun forwards job and step events", async () => {
       kind: "started",
       runId: run.id,
       workflowName: "test-workflow",
+      startedAt: "2026-01-01T00:00:00.000Z",
       logPath: "/tmp/log",
       jobs: [],
     },
-    { kind: "job_started", jobId: "job1" },
-    { kind: "step_started", jobId: "job1", stepId: "step1" },
+    {
+      kind: "job_started",
+      jobId: "job1",
+      startedAt: "2026-01-01T00:00:00.000Z",
+    },
+    {
+      kind: "step_started",
+      jobId: "job1",
+      stepId: "step1",
+      startedAt: "2026-01-01T00:00:00.000Z",
+    },
     {
       kind: "step_completed",
       jobId: "job1",
@@ -477,6 +495,7 @@ Deno.test("workflowRun started event includes jobs array from domain event", asy
       kind: "started",
       runId: run.id,
       workflowName: "test-workflow",
+      startedAt: "2026-01-01T00:00:00.000Z",
       logPath: "/tmp/log",
       jobs: [
         { id: "job1", stepCount: 2, dependsOn: [] },
@@ -514,11 +533,21 @@ Deno.test("workflowRun passes through report event jobId and stepId", async () =
       kind: "started",
       runId: run.id,
       workflowName: "test-workflow",
+      startedAt: "2026-01-01T00:00:00.000Z",
       logPath: "/tmp/log",
       jobs: [],
     },
-    { kind: "job_started", jobId: "job1" },
-    { kind: "step_started", jobId: "job1", stepId: "step1" },
+    {
+      kind: "job_started",
+      jobId: "job1",
+      startedAt: "2026-01-01T00:00:00.000Z",
+    },
+    {
+      kind: "step_started",
+      jobId: "job1",
+      stepId: "step1",
+      startedAt: "2026-01-01T00:00:00.000Z",
+    },
     {
       kind: "report_completed",
       reportName: "@swamp/method-summary",
@@ -562,6 +591,7 @@ Deno.test("workflowRun completed event contains WorkflowRunData", async () => {
       kind: "started",
       runId: run.id,
       workflowName: "test-workflow",
+      startedAt: "2026-01-01T00:00:00.000Z",
       logPath: "/tmp/log",
       jobs: [],
     },
@@ -810,6 +840,48 @@ Deno.test("toRunData: maps rejected approval decision", () => {
   assertEquals(stepView.approval?.reason, "Needs review");
 });
 
+Deno.test("toRunData: an approved decision carries its reason, and has none when none was given", () => {
+  const workflow = Workflow.create({
+    name: "approve-wf",
+    jobs: [
+      Job.create({
+        name: "job1",
+        steps: [
+          Step.create({
+            name: "with-reason",
+            task: StepTask.manualApproval("Please approve"),
+          }),
+          Step.create({
+            name: "without-reason",
+            task: StepTask.manualApproval("Please approve"),
+          }),
+        ],
+      }),
+    ],
+  });
+  const run = WorkflowRun.create(workflow);
+  const job = run.getJob("job1")!;
+  job.getStep("with-reason")!.recordApprovalDecision({
+    approved: true,
+    reason: "approved, also update the README",
+    decidedBy: "user:xyz789",
+    decidedAt: "2026-09-10T02:20:00.000Z",
+  });
+  job.getStep("without-reason")!.recordApprovalDecision({
+    approved: true,
+    decidedBy: "user:xyz789",
+    decidedAt: "2026-09-10T02:20:00.000Z",
+  });
+
+  const [withReason, withoutReason] = toRunData(run).jobs[0].steps.map((s) =>
+    s.approval
+  );
+  assertEquals(withReason?.status, "approved");
+  assertEquals(withReason?.reason, "approved, also update the README");
+  assertEquals(withoutReason?.status, "approved");
+  assertEquals("reason" in withoutReason!, false);
+});
+
 Deno.test("toRunData: step without approval has no approval field", () => {
   const workflow = createTestWorkflow();
   const run = WorkflowRun.create(workflow);
@@ -986,6 +1058,32 @@ Deno.test("resolveRunStepOutputs: resolves every step keyed by job and step", as
   });
 });
 
+Deno.test("resolveRunStepOutputs: under the display budget, a resource too large to load leaves the rendered outputs and omissions unchanged, its marker kept in the sources only", async () => {
+  const run = createModelMethodRun();
+  const budget = new RunAttributeBudget();
+  const resolver = new StepOutputResolver({
+    readAttributes: budget.wrap(() =>
+      Promise.reject(
+        new ResourceTooLargeToLoadError(
+          { modelType: "test/model", dataName: "audience" },
+          600_000_000,
+          "text-length",
+        ),
+      )
+    ),
+  });
+
+  const resolved = await resolveRunStepOutputs(run, resolver, budget);
+
+  assertEquals(resolved.job1.step1.outputs, undefined);
+  assertEquals(resolved.job1.step1.attributesByDataId, {});
+  assertEquals(resolved.job1.step1.attributesOmitted, undefined);
+  assertEquals(resolved.job1.step1.sources?.[0].records[0].tooLargeToLoad, {
+    bytes: 600_000_000,
+    reason: "text-length",
+  });
+});
+
 Deno.test("toRunData: includes references on run", () => {
   const workflow = createTestWorkflow();
   const run = WorkflowRun.create(workflow);
@@ -1102,6 +1200,7 @@ Deno.test("workflowRun coerces string inputs to match schema types", async () =>
       kind: "started",
       runId: run.id,
       workflowName: "coerce-wf",
+      startedAt: "2026-01-01T00:00:00.000Z",
       logPath: "/tmp/log",
       jobs: [],
     },
@@ -1153,6 +1252,74 @@ Deno.test("workflowRun yields error for missing required input", async () => {
   }
 });
 
+Deno.test("workflowRun refuses an input file's :json key with the command-line hint", async () => {
+  const workflow = Workflow.create({
+    name: "json-key-wf",
+    inputs: {
+      properties: {
+        args: { type: "object", default: {} },
+      },
+    },
+    jobs: [
+      Job.create({
+        name: "job1",
+        steps: [
+          Step.create({ name: "step1", task: StepTask.model("m", "run") }),
+        ],
+      }),
+    ],
+  });
+
+  const deps = createTestDeps(workflow, []);
+  const ctx = createLibSwampContext();
+  const events = await collect(workflowRun(ctx, deps, {
+    workflowIdOrName: "json-key-wf",
+    inputs: { "args:json": '{"unit":"u"}' },
+  }));
+
+  const last = events[events.length - 1];
+  assertEquals(last.kind, "error");
+  if (last.kind === "error") {
+    assertEquals(last.error.code, "input_validation_failed");
+    assertStringIncludes(last.error.message, "args:json is not an input");
+    assertStringIncludes(last.error.message, "give args its value directly");
+  }
+});
+
+Deno.test("workflowRun passes an object input given under its own name", async () => {
+  const workflow = Workflow.create({
+    name: "json-key-ok-wf",
+    inputs: {
+      properties: {
+        args: { type: "object", default: {} },
+      },
+    },
+    jobs: [
+      Job.create({
+        name: "job1",
+        steps: [
+          Step.create({ name: "step1", task: StepTask.model("m", "run") }),
+        ],
+      }),
+    ],
+  });
+  const run = WorkflowRun.create(workflow);
+  run.start();
+  run.complete();
+
+  const captured: { options?: Record<string, unknown> } = {};
+  const deps = createTestDepsWithCapture(workflow, [
+    { kind: "completed", run },
+  ], captured);
+  const ctx = createLibSwampContext();
+  await collect(workflowRun(ctx, deps, {
+    workflowIdOrName: "json-key-ok-wf",
+    inputs: { args: { unit: "u" } },
+  }));
+
+  assertEquals(captured.options?.inputs, { args: { unit: "u" } });
+});
+
 Deno.test("workflowRun applies default values from schema", async () => {
   const workflow = Workflow.create({
     name: "defaults-wf",
@@ -1180,6 +1347,7 @@ Deno.test("workflowRun applies default values from schema", async () => {
       kind: "started",
       runId: run.id,
       workflowName: "defaults-wf",
+      startedAt: "2026-01-01T00:00:00.000Z",
       logPath: "/tmp/log",
       jobs: [],
     },
@@ -1224,6 +1392,7 @@ Deno.test("workflowRun with lastEvaluated skips validation but still coerces", a
       kind: "started",
       runId: run.id,
       workflowName: "last-eval-wf",
+      startedAt: "2026-01-01T00:00:00.000Z",
       logPath: "/tmp/log",
       jobs: [],
     },
@@ -1254,11 +1423,21 @@ Deno.test("workflowRun forwards model_resolved, method_executing, and method_out
       kind: "started",
       runId: run.id,
       workflowName: "test-workflow",
+      startedAt: "2026-01-01T00:00:00.000Z",
       logPath: "/tmp/log",
       jobs: [],
     },
-    { kind: "job_started", jobId: "job1" },
-    { kind: "step_started", jobId: "job1", stepId: "step1" },
+    {
+      kind: "job_started",
+      jobId: "job1",
+      startedAt: "2026-01-01T00:00:00.000Z",
+    },
+    {
+      kind: "step_started",
+      jobId: "job1",
+      stepId: "step1",
+      startedAt: "2026-01-01T00:00:00.000Z",
+    },
     {
       kind: "model_resolved",
       jobId: "job1",
@@ -1325,11 +1504,21 @@ Deno.test("workflowRun forwards method_event events", async () => {
       kind: "started",
       runId: run.id,
       workflowName: "test-workflow",
+      startedAt: "2026-01-01T00:00:00.000Z",
       logPath: "/tmp/log",
       jobs: [],
     },
-    { kind: "job_started", jobId: "job1" },
-    { kind: "step_started", jobId: "job1", stepId: "step1" },
+    {
+      kind: "job_started",
+      jobId: "job1",
+      startedAt: "2026-01-01T00:00:00.000Z",
+    },
+    {
+      kind: "step_started",
+      jobId: "job1",
+      stepId: "step1",
+      startedAt: "2026-01-01T00:00:00.000Z",
+    },
     {
       kind: "method_event",
       jobId: "job1",
@@ -1391,11 +1580,21 @@ Deno.test("workflowRun collects report_completed events from execution service",
       kind: "started",
       runId: run.id,
       workflowName: "test-workflow",
+      startedAt: "2026-01-01T00:00:00.000Z",
       logPath: "/tmp/log",
       jobs: [],
     },
-    { kind: "job_started", jobId: "job1" },
-    { kind: "step_started", jobId: "job1", stepId: "step1" },
+    {
+      kind: "job_started",
+      jobId: "job1",
+      startedAt: "2026-01-01T00:00:00.000Z",
+    },
+    {
+      kind: "step_started",
+      jobId: "job1",
+      stepId: "step1",
+      startedAt: "2026-01-01T00:00:00.000Z",
+    },
     {
       kind: "model_resolved",
       jobId: "job1",
@@ -1465,11 +1664,21 @@ Deno.test("workflowRun collects report_failed events from execution service", as
       kind: "started",
       runId: run.id,
       workflowName: "test-workflow",
+      startedAt: "2026-01-01T00:00:00.000Z",
       logPath: "/tmp/log",
       jobs: [],
     },
-    { kind: "job_started", jobId: "job1" },
-    { kind: "step_started", jobId: "job1", stepId: "step1" },
+    {
+      kind: "job_started",
+      jobId: "job1",
+      startedAt: "2026-01-01T00:00:00.000Z",
+    },
+    {
+      kind: "step_started",
+      jobId: "job1",
+      stepId: "step1",
+      startedAt: "2026-01-01T00:00:00.000Z",
+    },
     {
       kind: "report_failed",
       reportName: "broken-report",
@@ -1518,11 +1727,21 @@ Deno.test("workflowRun keeps an empty-markdown report in the completed run's rep
       kind: "started",
       runId: run.id,
       workflowName: "test-workflow",
+      startedAt: "2026-01-01T00:00:00.000Z",
       logPath: "/tmp/log",
       jobs: [],
     },
-    { kind: "job_started", jobId: "job1" },
-    { kind: "step_started", jobId: "job1", stepId: "step1" },
+    {
+      kind: "job_started",
+      jobId: "job1",
+      startedAt: "2026-01-01T00:00:00.000Z",
+    },
+    {
+      kind: "step_started",
+      jobId: "job1",
+      stepId: "step1",
+      startedAt: "2026-01-01T00:00:00.000Z",
+    },
     { kind: "report_started", reportName: "quiet-report", scope: "method" },
     {
       kind: "report_completed",
@@ -1644,6 +1863,7 @@ Deno.test("workflowRun bridge finalizes in-flight invocations when execution ser
             kind: "started",
             runId: "run-throw",
             workflowName: "test-workflow",
+            startedAt: "2026-01-01T00:00:00.000Z",
             logPath: "/tmp/log",
             jobs: [],
           };
@@ -1881,6 +2101,7 @@ Deno.test("mapWorkflowExecutionEvent: carries a nested run's parentRunId on star
     runId: "run-1",
     ...(parentRunId !== undefined ? { parentRunId } : {}),
     workflowName: "wf",
+    startedAt: "2026-01-01T00:00:00.000Z",
     logPath: "/tmp/wf.log",
     jobs: [{ id: "main", stepCount: 1, dependsOn: [] }],
   });
@@ -1891,14 +2112,52 @@ Deno.test("mapWorkflowExecutionEvent: carries a nested run's parentRunId on star
     runId: "run-1",
     parentRunId: "parent-1",
     workflowName: "wf",
+    startedAt: "2026-01-01T00:00:00.000Z",
     jobs: [{ id: "main", stepCount: 1, dependsOn: [] }],
   });
   assertEquals(mapWorkflowExecutionEvent(started(), repo), {
     kind: "started",
     runId: "run-1",
     workflowName: "wf",
+    startedAt: "2026-01-01T00:00:00.000Z",
     jobs: [{ id: "main", stepCount: 1, dependsOn: [] }],
   });
+});
+
+Deno.test("mapWorkflowExecutionEvent: keeps the recorded startedAt on started, job_started and step_started", () => {
+  const repo = new InMemoryWorkflowRunRepository();
+  const started = mapWorkflowExecutionEvent({
+    kind: "started",
+    runId: "run-1",
+    workflowName: "wf",
+    startedAt: "2026-03-04T05:06:07.000Z",
+    logPath: "/tmp/wf.log",
+    jobs: [],
+  }, repo);
+  const job = mapWorkflowExecutionEvent({
+    kind: "job_started",
+    jobId: "main",
+    startedAt: "2026-03-04T05:06:08.000Z",
+  }, repo);
+  const step = mapWorkflowExecutionEvent({
+    kind: "step_started",
+    jobId: "main",
+    stepId: "first",
+    startedAt: "2026-03-04T05:06:09.000Z",
+  }, repo);
+
+  assertEquals(
+    started.kind === "started" ? started.startedAt : undefined,
+    "2026-03-04T05:06:07.000Z",
+  );
+  assertEquals(
+    job.kind === "job_started" ? job.startedAt : undefined,
+    "2026-03-04T05:06:08.000Z",
+  );
+  assertEquals(
+    step.kind === "step_started" ? step.startedAt : undefined,
+    "2026-03-04T05:06:09.000Z",
+  );
 });
 
 Deno.test("workflowRun: byId looks the workflow up by id only and passes byId to the execution service", async () => {
@@ -1919,6 +2178,7 @@ Deno.test("workflowRun: byId looks the workflow up by id only and passes byId to
       kind: "started",
       runId: run.id,
       workflowName: target.name,
+      startedAt: "2026-01-01T00:00:00.000Z",
       logPath: "/tmp/log",
       jobs: [],
     },
@@ -2060,6 +2320,7 @@ Deno.test("workflowRun records a parent step and a concurrent same-named nested 
             kind: "started",
             runId: "parent-run",
             workflowName: "parent",
+            startedAt: "2026-01-01T00:00:00.000Z",
             logPath: "/tmp/log",
             jobs: [],
           };
@@ -2076,6 +2337,7 @@ Deno.test("workflowRun records a parent step and a concurrent same-named nested 
             runId: "child-run",
             parentRunId: "parent-run",
             workflowName: "child",
+            startedAt: "2026-01-01T00:00:00.000Z",
             logPath: "/tmp/log",
             jobs: [],
           };
@@ -2321,7 +2583,11 @@ Deno.test("deferCompletedForOutputs: resolves the completed run only after the s
   let saved = false;
   const savedWhenResolved: boolean[] = [];
   async function* source(): AsyncGenerator<WorkflowExecutionEvent> {
-    yield { kind: "job_started", jobId: "job1" };
+    yield {
+      kind: "job_started",
+      jobId: "job1",
+      startedAt: "2026-01-01T00:00:00.000Z",
+    };
     yield { kind: "completed", run };
     saved = true;
   }
@@ -2398,7 +2664,11 @@ Deno.test("deferCompletedForOutputs: without a resolver the events pass through 
   const run = createModelMethodRun();
   async function* source(): AsyncGenerator<WorkflowExecutionEvent> {
     yield { kind: "completed", run };
-    yield { kind: "job_started", jobId: "late" };
+    yield {
+      kind: "job_started",
+      jobId: "late",
+      startedAt: "2026-01-01T00:00:00.000Z",
+    };
   }
 
   const seen = await Array.fromAsync(deferCompletedForOutputs(source()));
@@ -2556,7 +2826,11 @@ Deno.test("workflowRun: onCompletedRun is handed the live run before the complet
   const order: string[] = [];
   const deps = createTestDeps(createTestWorkflow(), [
     { kind: "completed", run },
-    { kind: "job_started", jobId: "after" },
+    {
+      kind: "job_started",
+      jobId: "after",
+      startedAt: "2026-01-01T00:00:00.000Z",
+    },
   ]);
   deps.onCompletedRun = (live) => {
     order.push(live === run ? "hook:live" : "hook:other");

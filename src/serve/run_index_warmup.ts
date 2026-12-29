@@ -27,6 +27,12 @@ export interface RunIndexWarmupDeps {
   countRunRecords(workflowId: string, signal: AbortSignal): Promise<number>;
   maxRuns: number;
   warm(workflowId: string, signal: AbortSignal): Promise<unknown>;
+  /** read after the workflows; stopped and waited for with them */
+  directRuns: {
+    refresh(): Promise<void>;
+    stop(): void;
+    settled(): Promise<void>;
+  };
 }
 
 /**
@@ -49,11 +55,14 @@ export class RunIndexWarmup {
    */
   start(): void {
     if (this.#running || this.#abort.signal.aborted) return;
-    this.#running = this.#warmAll(this.#abort.signal);
+    this.#running = this.#warmAll(this.#abort.signal).then(() =>
+      this.#warmDirectRuns(this.#abort.signal)
+    );
   }
 
   async finished(): Promise<void> {
     if (this.#running) await this.#running;
+    await this.#deps.directRuns.settled();
   }
 
   /**
@@ -62,6 +71,7 @@ export class RunIndexWarmup {
    */
   stop(): void {
     this.#abort.abort();
+    this.#deps.directRuns.stop();
   }
 
   async dispose(): Promise<void> {
@@ -112,5 +122,17 @@ export class RunIndexWarmup {
     logger.info`Run index warm-up read ${warmed} workflows in ${
       Date.now() - started
     } ms`;
+  }
+
+  async #warmDirectRuns(signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return;
+    const started = Date.now();
+    try {
+      await this.#deps.directRuns.refresh();
+      logger.info`Direct behavior runs read in ${Date.now() - started} ms`;
+    } catch (error) {
+      if (signal.aborted) return;
+      logger.warn`Direct behavior runs could not be read: ${error}`;
+    }
   }
 }

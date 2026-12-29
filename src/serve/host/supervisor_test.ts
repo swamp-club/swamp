@@ -20,6 +20,7 @@
 import { assert, assertEquals, assertThrows } from "@std/assert";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { UserError } from "../../domain/errors.ts";
+import { HostedRepoFacts } from "../../domain/serve/hosted_repo_facts.ts";
 import {
   type ManagedServePolicy,
   ROOT_SERVE,
@@ -28,15 +29,22 @@ import {
   workspaceServe,
 } from "../../domain/serve/managed_serve.ts";
 import type { AuthMode } from "../../domain/access/serve_auth_config.ts";
+import {
+  MAX_GRANT_LIFETIME_MS,
+  type PendingGrant,
+} from "../../domain/serve/pending_grant.ts";
 import type { ListenedServe } from "../listening_line.ts";
 import type {
   ServeChild,
+  ServeChildEvents,
   ServeChildExit,
   ServeChildSpec,
   ServeProcessPort,
 } from "./serve_process.ts";
 import {
   createServeSupervisor,
+  GRANT_EXIT_GRACE_MS,
+  REPO_REPORT_INTERVAL_MS,
   type ServeAdmission,
   type ServeStatus,
   type ServeSupervisor,
@@ -67,12 +75,19 @@ class FakeChild implements ServeChild {
   readonly #ready = Promise.withResolvers<void>();
   readonly #exited = Promise.withResolvers<ServeChildExit>();
 
-  constructor(readonly spec: ServeChildSpec) {
+  constructor(
+    readonly spec: ServeChildSpec,
+    readonly events: ServeChildEvents = {},
+  ) {
     this.listening = this.#listening.promise;
     this.ready = this.#ready.promise;
     this.exited = this.#exited.promise;
     this.listening.catch(() => {});
     this.ready.catch(() => {});
+  }
+
+  grant(grant: PendingGrant | null): void {
+    this.events.onGrant?.(grant);
   }
 
   listen(port: number, authMode: AuthMode = "token"): void {
@@ -114,12 +129,12 @@ class FakePort implements ServeProcessPort {
   readonly children: FakeChild[] = [];
   throwOnNextSpawn = false;
 
-  spawn(spec: ServeChildSpec): ServeChild {
+  spawn(spec: ServeChildSpec, events?: ServeChildEvents): ServeChild {
     if (this.throwOnNextSpawn) {
       this.throwOnNextSpawn = false;
       throw new Error("no such binary");
     }
-    const child = new FakeChild(spec);
+    const child = new FakeChild(spec, events);
     this.children.push(child);
     return child;
   }
@@ -285,6 +300,44 @@ Deno.test("createServeSupervisor: an exit 75 restarts after the restart delay wi
   await supervisor.shutdown();
 });
 
+Deno.test("createServeSupervisor: a backoff reports when the next spawn is due, and each new window again", async () => {
+  const seen: ServeStatus[] = [];
+  const { port, clock, supervisor } = harness(
+    undefined,
+    (status) => seen.push(status),
+  );
+  supervisor.add(spec(EDGE));
+  assertEquals(supervisor.lookup(EDGE)?.retryAt, null);
+
+  port.last(EDGE).exit(1);
+  await waitFor(
+    () => supervisor.lookup(EDGE)?.observed === "backoff",
+    "the first backoff",
+  );
+  const first = clock.armed(POLICY.initialBackoffMs);
+  assertEquals(supervisor.lookup(EDGE)?.retryAt, first.at);
+  assertEquals(seen.at(-1)?.retryAt, first.at);
+
+  clock.fire(first);
+  assertEquals(supervisor.lookup(EDGE)?.observed, "starting");
+  assertEquals(supervisor.lookup(EDGE)?.retryAt, null);
+
+  port.last(EDGE).exit(1);
+  await waitFor(
+    () => supervisor.lookup(EDGE)?.observed === "backoff",
+    "the second backoff",
+  );
+  const second = clock.armed(POLICY.initialBackoffMs * 2);
+  assertEquals(supervisor.lookup(EDGE)?.retryAt, second.at);
+  assertEquals(seen.at(-1)?.retryAt, second.at);
+
+  supervisor.setWanted(EDGE, "suspended");
+  assertEquals(supervisor.lookup(EDGE)?.observed, "stopped");
+  assertEquals(supervisor.lookup(EDGE)?.retryAt, null);
+  assertEquals(seen.at(-1)?.retryAt, null);
+  await supervisor.shutdown();
+});
+
 Deno.test("createServeSupervisor: an exit 75 before ready backs off and keeps retrying without a crash", async () => {
   const { port, clock, supervisor } = harness();
   supervisor.add(spec(EDGE));
@@ -440,6 +493,7 @@ Deno.test("createServeSupervisor: a spawn that throws counts as a crash", async 
     code: null,
     stderrTail: ["no such binary"],
   });
+  assertEquals(status?.lastExitAt, clock.t);
 
   clock.fire(clock.armed(POLICY.initialBackoffMs));
   assertEquals(port.of(EDGE).length, 1);
@@ -619,7 +673,9 @@ Deno.test("createServeSupervisor: reload asks only the ready children, never one
 });
 
 const REFUSE_NONE: ServeAdmission = (_spec, listened) =>
-  listened.authMode === "none" ? "auth mode none is not allowed here" : null;
+  listened.authMode === "none"
+    ? { cause: "auth_none", reason: "auth mode none is not allowed here" }
+    : null;
 
 Deno.test("createServeSupervisor: an admitted child reports its auth mode and no refusal", async () => {
   const { port, supervisor } = harness(REFUSE_NONE);
@@ -647,7 +703,11 @@ Deno.test("createServeSupervisor: a refused child is stopped as asked, holds sto
   assertEquals(status?.observed, "stopped");
   assertEquals(status?.port, null);
   assertEquals(status?.crashCount, 0);
-  assertEquals(status?.refusal, "auth mode none is not allowed here");
+  assertEquals(status?.refusal, {
+    cause: "auth_none",
+    reason: "auth mode none is not allowed here",
+  });
+  assertEquals(status?.authMode, "none", "kept once the child has exited");
   assertEquals(port.of(EDGE).length, 1, "no restart");
   assertEquals(clock.active().length, 0, "no retry or kill timer left");
   await supervisor.shutdown();
@@ -679,7 +739,10 @@ Deno.test("createServeSupervisor: an admission check that throws refuses the chi
     () => supervisor.lookup(EDGE)?.observed === "stopped",
     "the refused serve to stop",
   );
-  assertEquals(supervisor.lookup(EDGE)?.refusal, "cannot decide");
+  assertEquals(supervisor.lookup(EDGE)?.refusal, {
+    cause: null,
+    reason: "cannot decide",
+  });
   await supervisor.shutdown();
 });
 
@@ -837,5 +900,282 @@ Deno.test("createServeSupervisor: resuming a failed serve is no restart", async 
   supervisor.resume(EDGE);
   assertEquals(supervisor.lookup(EDGE)?.observed, "starting");
   assertEquals(supervisor.lookup(EDGE)?.restarts, before);
+  await supervisor.shutdown();
+});
+
+Deno.test("createServeSupervisor: the ready time lasts until the child exits, and the exit's time is kept after it", async () => {
+  const { port, clock, supervisor } = harness();
+  supervisor.add(spec(EDGE));
+  assertEquals(supervisor.lookup(EDGE)?.readyAt, null);
+  clock.t = 2_000_000;
+  const child = await startReady(port, supervisor, EDGE, 41_001);
+  assertEquals(supervisor.lookup(EDGE)?.readyAt, 2_000_000);
+  assertEquals(supervisor.lookup(EDGE)?.lastExitAt, null);
+
+  clock.t = 3_000_000;
+  child.exit(1);
+  await waitFor(
+    () => supervisor.lookup(EDGE)?.observed === "backoff",
+    "the serve to back off",
+  );
+  assertEquals(supervisor.lookup(EDGE)?.readyAt, null);
+  assertEquals(supervisor.lookup(EDGE)?.lastExitAt, 3_000_000);
+
+  clock.fire(clock.armed(POLICY.initialBackoffMs));
+  await startReady(port, supervisor, EDGE, 41_002);
+  assertEquals(supervisor.lookup(EDGE)?.readyAt, clock.t);
+  assertEquals(supervisor.lookup(EDGE)?.lastExitAt, 3_000_000);
+  await supervisor.shutdown();
+});
+
+Deno.test("createServeSupervisor: a name given another folder does not keep the old repo's auth mode", async () => {
+  const seen: ServeStatus[] = [];
+  const { port, supervisor } = harness(undefined, (s) => seen.push(s));
+  supervisor.add(spec(EDGE));
+  await startReady(port, supervisor, EDGE, 41_001);
+  const moved = spec(EDGE, { repoDir: "/elsewhere/edge-dns" });
+  supervisor.setSpec(moved);
+  assertEquals(
+    supervisor.lookup(EDGE)?.authMode,
+    "token",
+    "a live child still runs in its own folder",
+  );
+  supervisor.setWanted(EDGE, "suspended");
+  await waitFor(
+    () => supervisor.lookup(EDGE)?.observed === "stopped",
+    "the serve to stop",
+  );
+  assertEquals(supervisor.lookup(EDGE)?.authMode, null);
+  assertEquals(seen.at(-1)?.authMode, null);
+
+  supervisor.setSpec(spec(EDGE));
+  assertEquals(seen.at(-1)?.authMode, "token", "a stopped serve's is reported");
+  await supervisor.shutdown();
+});
+
+Deno.test("createServeSupervisor: what onStatus last reported is what lookup says after each ready, exit and refusal", async () => {
+  let last: ServeStatus | undefined;
+  const { port, clock, supervisor } = harness(REFUSE_NONE, (s) => last = s);
+  const settled = async (observed: string) => {
+    await waitFor(
+      () => supervisor.lookup(EDGE)?.observed === observed,
+      `the serve to be ${observed}`,
+    );
+    assertEquals(last, supervisor.lookup(EDGE), observed);
+  };
+  supervisor.add(spec(EDGE));
+  const first = await startReady(port, supervisor, EDGE, 41_001);
+  await settled("ready");
+  first.exit(3);
+  await settled("backoff");
+  clock.fire(clock.armed(POLICY.initialBackoffMs));
+  port.last(EDGE).listen(41_002, "none");
+  await settled("stopped");
+  assertEquals(last?.refusal?.cause, "auth_none");
+  await supervisor.shutdown();
+});
+
+function repoWith(version: string): HostedRepoFacts {
+  const facts = HostedRepoFacts.parse({
+    deploymentMode: "local",
+    datastoreKind: "filesystem",
+    datastoreFormat: "v3",
+    vaultKinds: [],
+    extensions: [{ name: "@swamp/git", version }],
+    extensionsTotal: 1,
+  });
+  assert(facts !== null);
+  return facts;
+}
+
+function repoVersion(status: ServeStatus | undefined): string | null {
+  return status?.repo?.facts.toJSON().extensions[0].version ?? null;
+}
+
+Deno.test("createServeSupervisor: a child's repo report causes a status, with its folder and time, and is kept once the child exits", async () => {
+  const seen: ServeStatus[] = [];
+  const { port, clock, supervisor } = harness(undefined, (s) => seen.push(s));
+  supervisor.add(spec(EDGE));
+  const child = await startReady(port, supervisor, EDGE, 41_001);
+  assertEquals(supervisor.lookup(EDGE)?.repo, null);
+  const before = seen.length;
+  clock.t = 2_000_000;
+  child.events.onRepoFacts?.(repoWith("1"));
+  assertEquals(seen.length, before + 1);
+  assertEquals(repoVersion(seen.at(-1)), "1");
+  assertEquals(seen.at(-1)?.repo?.at, 2_000_000);
+  assertEquals(seen.at(-1)?.repo?.repoDir, "/host/edge-dns");
+
+  child.exit(1);
+  await waitFor(
+    () => supervisor.lookup(EDGE)?.observed === "backoff",
+    "the serve to exit",
+  );
+  assertEquals(repoVersion(supervisor.lookup(EDGE)), "1");
+  assertEquals(
+    clock.active().filter((t) => t.ms === REPO_REPORT_INTERVAL_MS),
+    [],
+    "no timer outlives the child",
+  );
+
+  clock.fire(clock.armed(POLICY.initialBackoffMs));
+  child.events.onRepoFacts?.(repoWith("9"));
+  assertEquals(repoVersion(supervisor.lookup(EDGE)), "1", "from a past child");
+  const at = clock.t;
+  port.last(EDGE).events.onRepoFacts?.(repoWith("1"));
+  assertEquals(supervisor.lookup(EDGE)?.repo?.at, at, "a new child's own");
+  await supervisor.shutdown();
+});
+
+Deno.test("createServeSupervisor: a child that reports often is heard once per interval, with its latest", async () => {
+  const seen: ServeStatus[] = [];
+  const { port, clock, supervisor } = harness(undefined, (s) => seen.push(s));
+  supervisor.add(spec(EDGE));
+  const child = await startReady(port, supervisor, EDGE, 41_001);
+  const before = seen.length;
+  for (const version of ["1", "2", "3"]) {
+    child.events.onRepoFacts?.(repoWith(version));
+  }
+  assertEquals([seen.length, repoVersion(seen.at(-1))], [before + 1, "1"]);
+  clock.fire(clock.armed(REPO_REPORT_INTERVAL_MS));
+  assertEquals([seen.length, repoVersion(seen.at(-1))], [before + 2, "3"]);
+  child.events.onRepoFacts?.(repoWith("3"));
+  clock.fire(clock.armed(REPO_REPORT_INTERVAL_MS));
+  assertEquals(seen.length, before + 2, "the same facts again say nothing");
+
+  child.events.onRepoFacts?.(repoWith("4"));
+  child.events.onRepoFacts?.(repoWith("5"));
+  child.exit(1);
+  await waitFor(
+    () => supervisor.lookup(EDGE)?.observed === "backoff",
+    "the serve to exit",
+  );
+  assertEquals(repoVersion(seen.at(-1)), "5", "one still waiting is kept");
+  await supervisor.shutdown();
+});
+
+Deno.test("createServeSupervisor: a name given another folder does not keep the old repo's report", async () => {
+  const { port, supervisor } = harness();
+  supervisor.add(spec(EDGE));
+  const child = await startReady(port, supervisor, EDGE, 41_001);
+  child.events.onRepoFacts?.(repoWith("1"));
+  supervisor.setSpec(spec(EDGE, { repoDir: "/elsewhere/edge-dns" }));
+  assertEquals(repoVersion(supervisor.lookup(EDGE)), "1", "still running");
+  supervisor.setWanted(EDGE, "suspended");
+  await waitFor(
+    () => supervisor.lookup(EDGE)?.observed === "stopped",
+    "the serve to stop",
+  );
+  assertEquals(supervisor.lookup(EDGE)?.repo, null);
+  await supervisor.shutdown();
+});
+
+function grantFor(
+  clock: FakeClock,
+  ms: number,
+  userCode = "ABCD",
+): PendingGrant {
+  return {
+    url: "https://club.example/device",
+    userCode,
+    expiresAt: new Date(clock.now() + ms).toISOString(),
+  };
+}
+
+Deno.test("createServeSupervisor: a child waiting on an approval is given until its code expires, then a new ready deadline", async () => {
+  const seen: ServeStatus[] = [];
+  const { port, clock, supervisor } = harness(undefined, (s) => seen.push(s));
+  supervisor.add(spec(EDGE));
+  const child = port.last(EDGE);
+  const grant = grantFor(clock, 900_000);
+  child.grant(grant);
+  assertEquals(supervisor.lookup(EDGE)?.observed, "starting");
+  assertEquals(supervisor.lookup(EDGE)?.grant, grant);
+  assertEquals(seen.at(-1)?.grant, grant);
+  assertEquals(clock.active().length, 1, "the ready deadline is replaced");
+  clock.armed(900_000 + GRANT_EXIT_GRACE_MS);
+
+  child.grant(null);
+  assertEquals(supervisor.lookup(EDGE)?.grant, null);
+  assertEquals(seen.at(-1)?.grant, null);
+  assertEquals(clock.active().length, 1);
+  clock.armed(READY_TIMEOUT_MS);
+
+  await startReady(port, supervisor, EDGE, 41_001);
+  assertEquals(clock.active(), []);
+  child.grant(grant);
+  assertEquals(
+    supervisor.lookup(EDGE)?.grant,
+    null,
+    "a ready child waits on none",
+  );
+  assertEquals(clock.active(), []);
+  await supervisor.shutdown();
+});
+
+Deno.test("createServeSupervisor: a code that ran out and exits 75 is asked for again without a crash, however often", async () => {
+  const { port, clock, supervisor } = harness();
+  supervisor.add(spec(EDGE));
+  for (let round = 0; round < POLICY.maxCrashesInWindow + 2; round++) {
+    const child = port.last(EDGE);
+    child.grant(grantFor(clock, 900_000, `CODE-${round}`));
+    child.exit(SAFE_RESTART_EXIT_CODE);
+    await waitFor(
+      () => supervisor.lookup(EDGE)?.observed === "backoff",
+      "the serve to back off",
+    );
+    assertEquals(supervisor.lookup(EDGE)?.grant, null);
+    assertEquals(supervisor.lookup(EDGE)?.crashCount, 0);
+    clock.fire(clock.active()[0]);
+  }
+  assertEquals(supervisor.lookup(EDGE)?.observed, "starting");
+  await supervisor.shutdown();
+});
+
+Deno.test("createServeSupervisor: a child that outlives its code is stopped, and its approval goes at once", async () => {
+  const seen: ServeStatus[] = [];
+  const { port, clock, supervisor } = harness(undefined, (s) => seen.push(s));
+  supervisor.add(spec(EDGE));
+  const child = port.last(EDGE);
+  child.ignoresTerminate = true;
+  child.grant(grantFor(clock, 60_000));
+  clock.fire(clock.armed(60_000 + GRANT_EXIT_GRACE_MS));
+  assertEquals(child.terminated, 1);
+  assertEquals(seen.at(-1)?.grant, null);
+  child.grant(grantFor(clock, 60_000));
+  assertEquals(supervisor.lookup(EDGE)?.grant, null, "it is being stopped");
+  const kill = clock.armed(STOP_GRACE_MS);
+  clock.fire(kill);
+  assertEquals(child.killed, 1, "a late grant does not put off the kill");
+  await supervisor.shutdown();
+});
+
+Deno.test("createServeSupervisor: a suspend ends the wait, and an earlier child's grant is ignored", async () => {
+  const { port, clock, supervisor } = harness();
+  supervisor.add(spec(EDGE));
+  const first = port.last(EDGE);
+  first.grant(grantFor(clock, 900_000));
+  supervisor.setWanted(EDGE, "suspended");
+  assertEquals(supervisor.lookup(EDGE)?.grant, null);
+  await waitFor(
+    () => supervisor.lookup(EDGE)?.observed === "stopped",
+    "the serve to stop",
+  );
+  supervisor.setWanted(EDGE, "running");
+  assertEquals(port.of(EDGE).length, 2);
+  first.grant(grantFor(clock, 900_000));
+  assertEquals(supervisor.lookup(EDGE)?.grant, null);
+  await supervisor.shutdown();
+});
+
+Deno.test("createServeSupervisor: a grant cannot hold a start open past the limit", async () => {
+  const { port, clock, supervisor } = harness();
+  supervisor.add(spec(EDGE));
+  port.last(EDGE).grant(grantFor(clock, 30 * 86_400_000));
+  clock.armed(MAX_GRANT_LIFETIME_MS + GRANT_EXIT_GRACE_MS);
+  assertEquals(
+    supervisor.lookup(EDGE)?.grant?.expiresAt,
+    new Date(clock.now() + MAX_GRANT_LIFETIME_MS).toISOString(),
+  );
   await supervisor.shutdown();
 });

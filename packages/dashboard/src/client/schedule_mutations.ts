@@ -39,6 +39,7 @@ export interface ScheduleMutations {
     workflowName: string,
     schedule: string,
     inputs: Record<string, unknown>,
+    timezone?: string,
   ) => Promise<string | null>;
   /** Removes the serve override so the workflow file's schedule applies. */
   reset: (workflowName: string) => Promise<boolean>;
@@ -99,10 +100,16 @@ export function useScheduleMutations(
   );
 
   const save = useCallback(
-    (workflowName: string, schedule: string, inputs: Record<string, unknown>) =>
+    (
+      workflowName: string,
+      schedule: string,
+      inputs: Record<string, unknown>,
+      timezone?: string,
+    ) =>
       run(workflowName, "save", "workflow.trigger.set", {
         workflowName,
         schedule,
+        ...(timezone ? { timezone } : {}),
         inputs,
       }),
     [run],

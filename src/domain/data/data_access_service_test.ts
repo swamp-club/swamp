@@ -651,6 +651,31 @@ Deno.test("DataAccessService.readModelData: returns data written before the mode
   });
 });
 
+Deno.test("DataAccessService.readModelData: a spec reads its newest version after another spec wrote the same data name", async () => {
+  await withCatalogDataRepo(async (dataRepo, dataQueryService) => {
+    await saveTagged(dataRepo, TEST_MODEL_ID, "x", "metrics", TEST_MODEL_NAME);
+    await saveTagged(dataRepo, TEST_MODEL_ID, "x", "server", TEST_MODEL_NAME);
+    const service = new DataAccessService(
+      createMockDefinitionRepo([
+        { definition: createTestDefinition(), type: TEST_MODEL_TYPE },
+      ]),
+      dataRepo,
+      undefined,
+      undefined,
+      dataQueryService,
+    );
+
+    const read = async (specName: string) =>
+      (await service.readModelData(TEST_MODEL_NAME, specName)).map((r) => [
+        r.name,
+        r.version,
+        r.specName,
+      ]);
+    assertEquals(await read("metrics"), [["x", 1, "metrics"]]);
+    assertEquals(await read("server"), [["x", 2, "server"]]);
+  });
+});
+
 Deno.test("DataAccessService.readModelData: returns each item once when the name tag and identity both match", async () => {
   await withCatalogDataRepo(async (dataRepo, dataQueryService) => {
     await saveTagged(

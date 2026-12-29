@@ -24,9 +24,15 @@ import { buildPath, isPlainLeftClick } from "../routes.ts";
 import { BEHAVIORS_LABEL } from "../lib/behavior_labels.ts";
 import { formatCompactCount, formatDuration } from "../lib/format.ts";
 import { Logo } from "./Logo.tsx";
+import { useBrandName } from "../theme/useCustomTheme.ts";
 import { NavIcon } from "./nav_icons.tsx";
 import { ThemeToggle } from "./ThemeToggle.tsx";
-import { WorkspaceSwitcher } from "./WorkspaceSwitcher.tsx";
+import { ThemePicker } from "../theme/ThemePicker.tsx";
+import {
+  SingleWorkspaceSwitcher,
+  WorkspaceSwitcher,
+} from "./WorkspaceSwitcher.tsx";
+import { HostWorkspaceSwitcher } from "./HostWorkspaceSwitcher.tsx";
 import { operationsOff, showsLogout } from "./sidebar_state.ts";
 import type { AuthMode } from "../client/connection.ts";
 import {
@@ -36,7 +42,14 @@ import {
   nextLogoutStep,
 } from "./logout_confirm.ts";
 import { PAGE_WORKSPACE } from "../client/workspace_path.ts";
+import { type ConsoleView, consoleViewPath } from "../client/console_route.ts";
+import type { ConsoleViews } from "../client/host_console_workspaces.ts";
+import type { RootListView } from "../client/root_workspace_reader.ts";
 import { APPS_BASE } from "../apps/apps_routes.ts";
+import {
+  type ServerVersion,
+  serverVersionTitle,
+} from "../client/server_version.ts";
 
 export type { View };
 
@@ -64,7 +77,7 @@ function NavItem(
   return (
     <a
       href={buildPath({ view, detail: null })}
-      className={`nav-item${active ? " active" : ""}${
+      className={`nav-item sidebar-nav-item${active ? " active" : ""}${
         off ? " nav-item-off" : ""
       }`}
       aria-current={active ? "page" : undefined}
@@ -76,68 +89,13 @@ function NavItem(
         e.preventDefault();
         onClick(view);
       }}
-      style={{
-        display: "flex",
-        alignItems: "center",
-        gap: 10,
-        padding: "8px 12px",
-        borderRadius: 6,
-        color: active ? "var(--sidebar-text-active)" : "var(--sidebar-text)",
-        background: active ? "var(--sidebar-active)" : "transparent",
-        cursor: "pointer",
-        textDecoration: "none",
-        fontSize: "0.88rem",
-        fontWeight: 500,
-        position: "relative",
-        userSelect: "none",
-        transition: "background 0.15s, color 0.15s",
-      }}
     >
-      {active && (
-        <span
-          style={{
-            position: "absolute",
-            left: 0,
-            top: "50%",
-            transform: "translateY(-50%)",
-            width: 3,
-            height: 16,
-            borderRadius: "0 2px 2px 0",
-            background: "var(--sidebar-accent)",
-          }}
-        />
-      )}
-      <NavIcon
-        name={view}
-        style={{
-          flexShrink: 0,
-          opacity: off ? (active ? 0.6 : 0.4) : active ? 1 : 0.7,
-        }}
-      />
-      <span
-        className="nav-label"
-        style={off ? { opacity: active ? 0.7 : 0.5 } : undefined}
-      >
-        {label}
-      </span>
+      {active && <span className="sidebar-nav-indicator" />}
+      <NavIcon name={view} className="sidebar-nav-icon" />
+      <span className="nav-label">{label}</span>
       {off && (
         <>
-          <span
-            className="nav-off"
-            aria-hidden="true"
-            style={{
-              marginLeft: "auto",
-              fontFamily: "'JetBrains Mono', monospace",
-              fontSize: "0.6rem",
-              fontWeight: 500,
-              letterSpacing: "0.06em",
-              textTransform: "uppercase",
-              padding: "1px 6px",
-              borderRadius: 4,
-              border: "1px solid currentColor",
-              opacity: 0.45,
-            }}
-          >
+          <span className="nav-off" aria-hidden="true">
             {off.hint}
           </span>
           <span id={describedBy} className="visually-hidden">
@@ -146,20 +104,7 @@ function NavItem(
         </>
       )}
       {badge !== undefined && badge > 0 && (
-        <span
-          className="nav-badge"
-          aria-hidden="true"
-          style={{
-            marginLeft: "auto",
-            fontFamily: "'JetBrains Mono', monospace",
-            fontSize: "0.65rem",
-            fontWeight: 500,
-            padding: "1px 7px",
-            borderRadius: 10,
-            background: "var(--sidebar-accent)",
-            color: "var(--sidebar-bg)",
-          }}
-        >
+        <span className="nav-badge" aria-hidden="true">
           {formatCompactCount(badge)}
         </span>
       )}
@@ -216,30 +161,18 @@ function flyoutAnchorFor(button: HTMLElement): FlyoutAnchor {
   };
 }
 
-interface SidebarProps {
-  activeView: View;
-  onNavigate: (view: View) => void;
-  health: HealthSnapshot | null;
-  approvalCount: number;
-  /**
-   * True when the viewer can read at least one agent session. The Agent
-   * sessions item shows only then; see the comment on the item.
-   */
-  agentSessionsVisible?: boolean;
-  /** True when the viewer can read a Swampify candidate set; hidden like Agent sessions. */
-  swampifyVisible?: boolean;
-  /** False once serve said it runs without an audit log. */
-  auditEnabled?: boolean;
-  /** How many apps the viewer can open, under `/apps`. */
-  appCount?: number;
-  canManageApps?: boolean;
-  /** Apps waiting for approval; only a manager is told. */
-  pendingAppCount?: number;
+export type { ConsoleView };
+
+interface SidebarChromeProps {
+  /** The serve's `server.version` reply, or null when it gave none. */
+  serverVersion?: ServerVersion | null;
   /**
    * True on the local dashboard: no serve behind it, so schedules and
    * webhooks are off and there is no login to leave.
    */
   local?: boolean;
+  /** The page's serve is a host's root; from its `/auth/info`. */
+  hostRoot?: boolean;
   authMode?: AuthMode | null;
   onLogout: () => void;
   collapsed: boolean;
@@ -252,32 +185,101 @@ interface SidebarProps {
    * it shapes only a static render.
    */
   initialLogoutStep?: LogoutStep;
+  /** Where the theme choice is kept; the browser's storage unless a test passes its own. */
+  themeStorage?: () => Storage;
+  /** The page's workspace; read from the URL unless a test passes its own. */
+  workspace?: string | null;
 }
 
-export function Sidebar({
-  activeView,
-  appCount = 0,
-  canManageApps = false,
-  pendingAppCount = 0,
-  onNavigate,
-  health,
-  approvalCount,
-  agentSessionsVisible = false,
-  swampifyVisible = false,
-  auditEnabled = true,
-  local = false,
-  authMode = null,
-  onLogout,
-  collapsed,
-  onToggleCollapsed,
-  drawerOpen,
-  onCloseDrawer,
-  initialLogoutStep = "idle",
-}: SidebarProps) {
+interface RepoNavProps {
+  activeView: View;
+  onNavigate: (view: View) => void;
+  approvalCount: number;
+  /**
+   * True when the viewer can read at least one agent session. The Agent
+   * sessions item shows only then; see the comment on the item.
+   */
+  agentSessionsVisible?: boolean;
+  /** True when the viewer can read a Swampify candidate set; hidden like Agent sessions. */
+  swampifyVisible?: boolean;
+  /** False once serve said it runs without an audit log. */
+  auditEnabled?: boolean;
+  /** How many apps the viewer can open, under `/apps`. */
+  appCount?: number;
+  /** True for a manager, or a reviewer who sees the catalog read-only. */
+  canReviewApps?: boolean;
+  /** Apps waiting for approval; only a manager or reviewer is told. */
+  pendingAppCount?: number;
+  local?: boolean;
+}
+
+interface RepoSidebarProps extends SidebarChromeProps, RepoNavProps {
+  variant?: "repo";
+  health: HealthSnapshot | null;
+}
+
+interface ConsoleSidebarProps extends SidebarChromeProps {
+  variant: "console";
+  activeView: ConsoleView;
+  onNavigate: (view: ConsoleView) => void;
+  /** the console's own read of the root's list, so the switcher reads nothing itself */
+  hostList: RootListView;
+  /** the views the root says this caller may open */
+  views: ConsoleViews;
+}
+
+type SidebarProps = RepoSidebarProps | ConsoleSidebarProps;
+
+/** The switcher's name for a plain serve whose repo is not a registered workspace. */
+export const DEFAULT_WORKSPACE_NAME = "default";
+
+export const PLAIN_SERVE_NOTE =
+  "This serve runs one workspace. Run swamp serve host to serve several.";
+
+/**
+ * Which list the switcher reads: the local hub's, a serve host's root, or
+ * only the page's own. Only its own until `/auth/info` answers, so a local
+ * page never asks a root; none on the local hub's start page.
+ */
+export function workspaceSwitcherKind(
+  { workspace, local, hostRoot, authMode }: {
+    workspace: string | null;
+    local: boolean;
+    hostRoot: boolean;
+    authMode: AuthMode | null;
+  },
+): "local" | "host" | "single" | null {
+  if (authMode === null) return "single";
+  if (local) return workspace === null ? null : "local";
+  return workspace !== null || hostRoot ? "host" : "single";
+}
+
+export function Sidebar(props: SidebarProps) {
+  const {
+    serverVersion = null,
+    local = false,
+    hostRoot = false,
+    authMode = null,
+    onLogout,
+    collapsed,
+    onToggleCollapsed,
+    drawerOpen,
+    onCloseDrawer,
+    initialLogoutStep = "idle",
+    themeStorage,
+    workspace = PAGE_WORKSPACE,
+  } = props;
+  const health = props.variant === "console" ? null : props.health;
+  const brand = useBrandName();
   const [tooltip, setTooltip] = useState<RailTooltip | null>(null);
   const [logoutStep, setLogoutStep] = useState<LogoutStep>(initialLogoutStep);
   const [flyout, setFlyout] = useState<FlyoutAnchor | null>(null);
-  const off = operationsOff({ auditEnabled, local });
+  const switcher = workspaceSwitcherKind({
+    workspace,
+    local,
+    hostRoot,
+    authMode,
+  });
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const footerRef = useRef<HTMLDivElement>(null);
   const confirmRef = useRef<HTMLDivElement>(null);
@@ -339,7 +341,7 @@ export function Sidebar({
   return (
     <nav
       id={SIDEBAR_ID}
-      className="sidebar"
+      className="sidebar sidebar-frame"
       aria-label="Main navigation"
       onMouseOver={collapsed ? (e) => setTooltip(tooltipFor(e)) : undefined}
       onMouseLeave={() => setTooltip(null)}
@@ -352,34 +354,10 @@ export function Sidebar({
           setFlyout(flyoutAnchorFor(logoutButtonRef.current));
         }
       }}
-      style={{
-        background: "var(--sidebar-bg)",
-        borderRight: "1px solid rgba(255,255,255,0.06)",
-        display: "flex",
-        flexDirection: "column",
-        overflowY: "auto",
-      }}
     >
-      <div
-        className="sidebar-header"
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 10,
-        }}
-      >
+      <div className="sidebar-header">
         <Logo size="md" />
-        <span
-          className="sidebar-brand-text"
-          style={{
-            fontWeight: 600,
-            fontSize: "0.82rem",
-            color: "var(--sidebar-text)",
-            letterSpacing: "0.02em",
-          }}
-        >
-          Swamp
-        </span>
+        <span className="sidebar-brand-text">{brand}</span>
         <button
           type="button"
           className="sidebar-icon-button sidebar-collapse-toggle"
@@ -423,218 +401,73 @@ export function Sidebar({
         </button>
       </div>
 
-      {PAGE_WORKSPACE !== null && !collapsed && (
-        <WorkspaceSwitcher current={PAGE_WORKSPACE} />
+      {!collapsed && switcher === "local" && workspace !== null && (
+        <WorkspaceSwitcher current={workspace} />
+      )}
+      {!collapsed && switcher === "single" && (
+        <SingleWorkspaceSwitcher
+          name={workspace ?? serverVersion?.workspaceName ??
+            DEFAULT_WORKSPACE_NAME}
+          note={authMode === null ? undefined : PLAIN_SERVE_NOTE}
+        />
+      )}
+      {!collapsed && switcher === "host" && (
+        <HostWorkspaceSwitcher
+          current={workspace}
+          listed={props.variant === "console" ? props.hostList : undefined}
+        />
       )}
 
-      <div style={{ padding: "0 8px", marginBottom: 24 }}>
-        <SectionLabel text="Overview" />
-        <NavItem
-          label="Dashboard"
-          view="overview"
-          active={activeView === "overview"}
-          onClick={onNavigate}
-        />
-      </div>
-
-      <div style={{ padding: "0 8px", marginBottom: 24 }}>
-        <SectionLabel text="Automation" />
-        <NavItem
-          label="Workflows"
-          view="workflows"
-          active={activeView === "workflows"}
-          onClick={onNavigate}
-        />
-        <NavItem
-          label="Executions"
-          view="executions"
-          active={activeView === "executions"}
-          onClick={onNavigate}
-        />
-        <NavItem
-          label={BEHAVIORS_LABEL}
-          view="models"
-          active={activeView === "models"}
-          onClick={onNavigate}
-        />
-      </div>
-
-      <div style={{ padding: "0 8px", marginBottom: 24 }}>
-        <SectionLabel text="Operations" />
-        <NavItem
-          label="Schedules"
-          view="schedules"
-          active={activeView === "schedules"}
-          onClick={onNavigate}
-          off={off.schedules}
-        />
-        <NavItem
-          label="Webhooks"
-          view="webhooks"
-          active={activeView === "webhooks"}
-          onClick={onNavigate}
-          off={off.webhooks}
-        />
-        <NavItem
-          label="Approvals & Signals"
-          view="approvals"
-          active={activeView === "approvals"}
-          onClick={onNavigate}
-          badge={approvalCount > 0 ? approvalCount : undefined}
-          badgeLabel="pending"
-        />
-        <NavItem
-          label="Activity"
-          view="activity"
-          active={activeView === "activity"}
-          onClick={onNavigate}
-          off={off.activity}
-        />
-        {
-          // Hidden, not "Off": this deliberately departs from the faded
-          // items operationsOff() gives (swamp-club#4155). A Preview page
-          // shows only when the viewer can read session data; with none,
-          // there is nothing to turn on here. Hiding is not access control:
-          // the route still answers a direct URL, and every request it
-          // sends is read-gated by serve.
-          agentSessionsVisible && (
-            <NavItem
-              label="Agent sessions"
-              view="agent-sessions"
-              active={activeView === "agent-sessions"}
-              onClick={onNavigate}
-            />
-          )
-        }
-        {swampifyVisible && (
-          <NavItem
-            label="Swampify"
-            view="swampify"
-            active={activeView === "swampify"}
-            onClick={onNavigate}
+      {props.variant === "console"
+        ? (
+          <ConsoleNav
+            activeView={props.activeView}
+            onNavigate={props.onNavigate}
+            views={props.views}
           />
-        )}
-      </div>
+        )
+        : <RepoNav {...props} local={local} />}
 
-      {(appCount > 0 || canManageApps) && (
-        <div style={{ padding: "0 8px", marginBottom: 24 }}>
-          <SectionLabel text="Apps" />
-          {appCount > 0 && (
-            <a
-              href={APPS_BASE}
-              className="nav-item"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 10,
-                padding: "8px 12px",
-                borderRadius: 6,
-                color: "var(--sidebar-text)",
-                textDecoration: "none",
-                fontSize: "0.85rem",
-              }}
-            >
-              <span className="nav-label">Open apps</span>
-            </a>
-          )}
-          {canManageApps && (
-            <NavItem
-              label="Manage apps"
-              view="apps"
-              active={activeView === "apps"}
-              onClick={onNavigate}
-              badge={pendingAppCount > 0 ? pendingAppCount : undefined}
-              badgeLabel="pending"
-            />
-          )}
-        </div>
-      )}
-
-      <div style={{ padding: "0 8px", marginBottom: 24 }}>
-        <SectionLabel text="System" />
-        <NavItem
-          label="Data"
-          view="data"
-          active={activeView === "data"}
-          onClick={onNavigate}
-        />
-        <NavItem
-          label="Vaults"
-          view="vaults"
-          active={activeView === "vaults"}
-          onClick={onNavigate}
-        />
-        <NavItem
-          label="Extensions"
-          view="extensions"
-          active={activeView === "extensions"}
-          onClick={onNavigate}
-        />
-        <NavItem
-          label="Workers"
-          view="workers"
-          active={activeView === "workers"}
-          onClick={onNavigate}
-        />
-        <NavItem
-          label="System"
-          view="system"
-          active={activeView === "system"}
-          onClick={onNavigate}
-        />
-      </div>
-
-      <ThemeToggle />
+      <ThemePicker />
+      <ThemeToggle storage={themeStorage} />
 
       <div
         ref={footerRef}
         className="sidebar-footer"
-        style={{
-          marginTop: "auto",
-          padding: 16,
-          borderTop: "1px solid rgba(255,255,255,0.06)",
-        }}
       >
         {health && (
           <>
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 8,
-                fontSize: "0.75rem",
-                color: "var(--sidebar-text)",
-              }}
-            >
+            <div className="sidebar-health">
               <span
-                style={{
-                  width: 7,
-                  height: 7,
-                  borderRadius: "50%",
-                  background: health.ready
-                    ? "var(--sidebar-accent)"
-                    : "var(--warning)",
-                  flexShrink: 0,
-                }}
+                className={`sidebar-health-dot ${
+                  health.ready ? "is-ready" : "is-degraded"
+                }`}
               />
               <span className="sidebar-health-text">
                 {health.ready ? "Instance healthy" : "Degraded"}
               </span>
             </div>
-            <div
-              className="sidebar-health-text"
-              style={{
-                fontFamily: "'JetBrains Mono', monospace",
-                fontSize: "0.65rem",
-                color: "var(--sidebar-text)",
-                opacity: 0.6,
-                marginTop: 4,
-              }}
-            >
-              {health.instanceId.slice(0, 8)} &middot;{" "}
-              {formatDuration(health.uptimeMs)} uptime
+            <div className="sidebar-health-text sidebar-health-meta">
+              <span className="sidebar-meta-label">instance:</span>{" "}
+              {health.instanceId.slice(0, 8)}
+            </div>
+            <div className="sidebar-health-text sidebar-health-meta sidebar-meta-line">
+              <span className="sidebar-meta-label">up:</span>{" "}
+              {formatDuration(health.uptimeMs)}
             </div>
           </>
+        )}
+        {serverVersion && (
+          <div
+            className="sidebar-health-text sidebar-health-meta sidebar-meta-line sidebar-version"
+            title={serverVersionTitle(
+              serverVersion,
+              health?.uptimeMs ?? null,
+            )}
+          >
+            <span className="sidebar-meta-label">version:</span>{" "}
+            {serverVersion.shortVersion}
+          </div>
         )}
         {/* The local dashboard has no login to leave. */}
         {showsLogout(local, authMode) && (
@@ -653,21 +486,6 @@ export function Sidebar({
             aria-expanded={logoutStep === "confirming"}
             title="Logout"
             data-tooltip={logoutStep === "idle" ? "Logout" : undefined}
-            style={{
-              marginTop: 12,
-              width: "100%",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: 6,
-              padding: "6px 0",
-              border: "1px solid rgba(255,255,255,0.1)",
-              borderRadius: 5,
-              background: "transparent",
-              color: "var(--sidebar-text)",
-              fontSize: "0.75rem",
-              cursor: "pointer",
-              fontFamily: "inherit",
-            }}
           >
             <svg
               width="12"
@@ -678,7 +496,7 @@ export function Sidebar({
               strokeWidth="1.6"
               strokeLinecap="round"
               strokeLinejoin="round"
-              style={{ flexShrink: 0 }}
+              className="sidebar-logout-icon"
             >
               {/* A power symbol: an arrow here read as "expand sidebar". */}
               <path d="M4.5 4.5a5 5 0 1 0 7 0M8 2v6" />
@@ -736,21 +554,216 @@ export function Sidebar({
   );
 }
 
-function SectionLabel({ text }: { text: string }) {
+function RepoNav({
+  activeView,
+  appCount = 0,
+  canReviewApps = false,
+  pendingAppCount = 0,
+  onNavigate,
+  approvalCount,
+  agentSessionsVisible = false,
+  swampifyVisible = false,
+  auditEnabled = true,
+  local = false,
+}: RepoNavProps) {
+  const off = operationsOff({ auditEnabled, local });
   return (
-    <div
-      className="sidebar-section-label"
-      style={{
-        fontFamily: "'JetBrains Mono', monospace",
-        fontSize: "0.6rem",
-        fontWeight: 500,
-        letterSpacing: "0.1em",
-        textTransform: "uppercase",
-        color: "var(--sidebar-text)",
-        padding: "0 12px 8px",
-      }}
-    >
-      {text}
+    <>
+      <div className="sidebar-section">
+        <SectionLabel text="Overview" />
+        <NavItem
+          label="Dashboard"
+          view="overview"
+          active={activeView === "overview"}
+          onClick={onNavigate}
+        />
+      </div>
+
+      <div className="sidebar-section">
+        <SectionLabel text="Automation" />
+        <NavItem
+          label="Workflows"
+          view="workflows"
+          active={activeView === "workflows"}
+          onClick={onNavigate}
+        />
+        <NavItem
+          label="Executions"
+          view="executions"
+          active={activeView === "executions"}
+          onClick={onNavigate}
+        />
+        <NavItem
+          label={BEHAVIORS_LABEL}
+          view="models"
+          active={activeView === "models"}
+          onClick={onNavigate}
+        />
+      </div>
+
+      <div className="sidebar-section">
+        <SectionLabel text="Operations" />
+        <NavItem
+          label="Schedules"
+          view="schedules"
+          active={activeView === "schedules"}
+          onClick={onNavigate}
+          off={off.schedules}
+        />
+        <NavItem
+          label="Webhooks"
+          view="webhooks"
+          active={activeView === "webhooks"}
+          onClick={onNavigate}
+          off={off.webhooks}
+        />
+        <NavItem
+          label="Approvals & Signals"
+          view="approvals"
+          active={activeView === "approvals"}
+          onClick={onNavigate}
+          badge={approvalCount > 0 ? approvalCount : undefined}
+          badgeLabel="pending"
+        />
+        <NavItem
+          label="Activity"
+          view="activity"
+          active={activeView === "activity"}
+          onClick={onNavigate}
+          off={off.activity}
+        />
+        {
+          // Hidden, not "Off": this deliberately departs from the faded
+          // items operationsOff() gives (swamp-club#4155). A Preview page
+          // shows only when the viewer can read session data; with none,
+          // there is nothing to turn on here. Hiding is not access control:
+          // the route still answers a direct URL, and every request it
+          // sends is read-gated by serve.
+          agentSessionsVisible && (
+            <NavItem
+              label="Agent sessions"
+              view="agent-sessions"
+              active={activeView === "agent-sessions"}
+              onClick={onNavigate}
+            />
+          )
+        }
+        {swampifyVisible && (
+          <NavItem
+            label="Swampify"
+            view="swampify"
+            active={activeView === "swampify"}
+            onClick={onNavigate}
+          />
+        )}
+      </div>
+
+      {(appCount > 0 || canReviewApps) && (
+        <div className="sidebar-section">
+          <SectionLabel text="Apps" />
+          {appCount > 0 && (
+            <a href={APPS_BASE} className="nav-item sidebar-apps-link">
+              <span className="nav-label">Open apps</span>
+            </a>
+          )}
+          {canReviewApps && (
+            <NavItem
+              label="Manage apps"
+              view="apps"
+              active={activeView === "apps"}
+              onClick={onNavigate}
+              badge={pendingAppCount > 0 ? pendingAppCount : undefined}
+              badgeLabel="pending"
+            />
+          )}
+        </div>
+      )}
+
+      <div className="sidebar-section">
+        <SectionLabel text="System" />
+        <NavItem
+          label="Data"
+          view="data"
+          active={activeView === "data"}
+          onClick={onNavigate}
+        />
+        <NavItem
+          label="Vaults"
+          view="vaults"
+          active={activeView === "vaults"}
+          onClick={onNavigate}
+        />
+        <NavItem
+          label="Extensions"
+          view="extensions"
+          active={activeView === "extensions"}
+          onClick={onNavigate}
+        />
+        <NavItem
+          label="Workers"
+          view="workers"
+          active={activeView === "workers"}
+          onClick={onNavigate}
+        />
+        <NavItem
+          label="System"
+          view="system"
+          active={activeView === "system"}
+          onClick={onNavigate}
+        />
+      </div>
+    </>
+  );
+}
+
+function ConsoleNav(
+  { activeView, onNavigate, views }: {
+    activeView: ConsoleView;
+    onNavigate: (view: ConsoleView) => void;
+    views: ConsoleViews;
+  },
+) {
+  const entries: readonly {
+    view: ConsoleView;
+    icon: string;
+    label: string;
+  }[] = [
+    { view: "workspaces", icon: "workspaces", label: "Workspaces" },
+    ...(views.activity
+      ? [{ view: "activity" as const, icon: "activity", label: "Activity" }]
+      : []),
+    ...(views.access
+      ? [{ view: "access" as const, icon: "access", label: "Access" }]
+      : []),
+    { view: "host", icon: "system", label: "Host" },
+  ];
+  return (
+    <div className="sidebar-section">
+      <SectionLabel text="Host" />
+      {entries.map(({ view, icon, label }) => {
+        const active = activeView === view;
+        return (
+          <a
+            key={view}
+            href={consoleViewPath(view)}
+            className={`nav-item sidebar-nav-item${active ? " active" : ""}`}
+            aria-current={active ? "page" : undefined}
+            onClick={(e) => {
+              if (!isPlainLeftClick(e)) return;
+              e.preventDefault();
+              onNavigate(view);
+            }}
+          >
+            {active && <span className="sidebar-nav-indicator" />}
+            <NavIcon name={icon} className="sidebar-nav-icon" />
+            <span className="nav-label">{label}</span>
+          </a>
+        );
+      })}
     </div>
   );
+}
+
+function SectionLabel({ text }: { text: string }) {
+  return <div className="sidebar-section-label">{text}</div>;
 }

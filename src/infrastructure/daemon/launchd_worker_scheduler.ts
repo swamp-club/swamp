@@ -29,6 +29,12 @@ import { escapeXml } from "../update/launchd_scheduler.ts";
 import { atomicWriteTextFile } from "../persistence/atomic_write.ts";
 import { homeDirectory } from "../persistence/paths.ts";
 import {
+  bootstrapJob,
+  LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS,
+  stopLoadedJob,
+  type StopLoadedJobOptions,
+} from "./launchd_job.ts";
+import {
   launchdKickstartArgs,
   plistHasWorkerCacheDir,
   WORKER_DAEMON_NEEDS_REENABLE,
@@ -120,7 +126,7 @@ ${args.join("\n")}
   <key>ThrottleInterval</key>
   <integer>10</integer>
   <key>ExitTimeOut</key>
-  <integer>300</integer>${workingDirBlock}${userNameEntry}${envBlock}
+  <integer>${LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS}</integer>${workingDirBlock}${userNameEntry}${envBlock}
   <key>StandardOutPath</key>
   <string>${stdoutLog}</string>
   <key>StandardErrorPath</key>
@@ -143,12 +149,16 @@ async function getUid(): Promise<string> {
 export class LaunchdWorkerScheduler implements WorkerDaemonScheduler {
   readonly mode: LaunchdMode;
 
-  constructor(mode: LaunchdMode = "agent") {
+  constructor(
+    mode: LaunchdMode = "agent",
+    private readonly stopOptions: StopLoadedJobOptions = {},
+  ) {
     this.mode = mode;
   }
 
   async enable(config: WorkerDaemonConfig): Promise<void> {
-    await this.disable();
+    const domain = await this.launchctlDomain();
+    await stopLoadedJob(`${domain}/${LABEL}`, this.stopOptions);
 
     const path = plistPathForMode(this.mode);
     await Deno.mkdir(dirname(path), { recursive: true });
@@ -157,18 +167,7 @@ export class LaunchdWorkerScheduler implements WorkerDaemonScheduler {
       mode: 0o600,
     });
 
-    const domain = await this.launchctlDomain();
-    const cmd = new Deno.Command("launchctl", {
-      args: ["bootstrap", domain, path],
-      stdout: "null",
-      stderr: "null",
-    });
-    const result = await cmd.output();
-    if (!result.success) {
-      throw new Error(
-        `launchctl bootstrap failed with exit code ${result.code}`,
-      );
-    }
+    await bootstrapJob(domain, path);
   }
 
   async disable(): Promise<void> {

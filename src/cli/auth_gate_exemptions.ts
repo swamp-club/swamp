@@ -39,6 +39,9 @@ const UNGATED_COMMANDS: ReadonlySet<string> = new Set([
   "version",
   "update",
   "start",
+  // reaches no swamp-club service; the serve or worker it starts is gated
+  // itself, and its refusal lands in the daemon log a gated supervisor never opens
+  "daemon-supervisor",
 ]);
 
 const HELP_OR_VERSION_FLAGS: ReadonlySet<string> = new Set([

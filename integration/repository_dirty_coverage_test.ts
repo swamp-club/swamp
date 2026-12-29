@@ -74,11 +74,9 @@ await initializeLogging({});
  * gap fails the test until it is pinned here on purpose
  */
 const KNOWN_UNMARKED: readonly string[] = [
-  "UnifiedData.delete(version,latest-of-two): data/command/shell/<id>/item/latest",
   "UnifiedData.advanceLatestMarkers: data/command/shell/<id>/item/latest",
   "UnifiedData.rollbackVersions: data/command/shell/<id>/item/<v>/metadata.yaml",
   "UnifiedData.rollbackVersions: data/command/shell/<id>/item/<v>/raw",
-  "UnifiedData.finalizeVersion(standalone): data/command/shell/<id>/item/latest",
   "WorkflowRun.deleteOlderThan(terminal): workflow-runs/<id>/workflow-run-<id>.log",
   "WorkflowRun.deleteOlderThan(unparseable): workflow-runs/<id>/workflow-run-<id>.log",
   "WorkflowRun.deleteOlderThan(legacy-index): workflow-runs/<id>/.runs-index.json",
@@ -875,6 +873,22 @@ const workflowRunRows: Row[] = [
       await h.ctx.workflowRunRepo.save(workflow.id, makeTerminalRun(workflow));
       await h.ctx.workflowRunRepo.save(workflow.id, makeTerminalRun(workflow));
       return () => h.ctx.workflowRunRepo.deleteAllByWorkflowId(workflow.id);
+    },
+  },
+  {
+    repo: "WorkflowRun",
+    method: "deleteByIds",
+    prepare: async (h) => {
+      const workflow = makeWorkflow(crypto.randomUUID(), "probe");
+      const run = makeTerminalRun(workflow);
+      await h.ctx.workflowRunRepo.save(workflow.id, run);
+      await h.ctx.workflowRunRepo.save(workflow.id, makeTerminalRun(workflow));
+      return async () => {
+        assertEquals(
+          await h.ctx.workflowRunRepo.deleteByIds(workflow.id, [run.id]),
+          [run.id],
+        );
+      };
     },
   },
   {

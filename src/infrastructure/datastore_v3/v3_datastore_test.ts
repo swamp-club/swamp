@@ -17,15 +17,22 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { WHOLE_CHECKOUT_SCOPE } from "./touched_scope_journal.ts";
+import type { DeferredWriteReceipt } from "../../domain/data/repositories.ts";
+import { DefaultDataLifecycleService } from "../../domain/data/data_lifecycle_service.ts";
 import { RunStartChanges } from "../../domain/datastore_v3/repository_changes.ts";
 import {
   AppendUnrecordedError,
+  MayLandLaterError,
   type TypedChange,
 } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
+import { ServeCommitMayLandError } from "./serve_upstream_errors.ts";
 import { CommitRejectedError } from "../../domain/datastore_v3/partition.ts";
 import {
+  hasV3Commits,
   setV3DatastoreFaultsForTesting,
   type V3Datastore,
+  versionsGoneFromCheckout,
 } from "./v3_datastore.ts";
 import {
   assert,
@@ -35,6 +42,7 @@ import {
   assertThrows,
 } from "@std/assert";
 import { join } from "@std/path";
+import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { WorkflowRunCheckpointer } from "../persistence/workflow_run_checkpointer.ts";
 import { WorkflowRun } from "../../domain/workflows/workflow_run.ts";
@@ -59,10 +67,12 @@ import {
 } from "../persistence/repo_unit_of_work.ts";
 import {
   COMMITS_DB_FILE,
+  compactedVersionInCheckout,
   datastoreKeyFilter,
   DroppedWorkRecoveryRunningError,
   initializeV3Datastore,
   isFreshV3Skeleton,
+  isTransientAppendFailure,
   listV3Namespaces,
   offlineSubjectOf,
   openV3Datastore,
@@ -78,12 +88,18 @@ import {
   ReadModelCatchUpUnreachableError,
 } from "../../domain/datastore_v3/read_model.ts";
 import { readModelStateDir, v3CatalogPath } from "./record_path_guard.ts";
+import type { LiveRecordWriter } from "./read_model_state.ts";
+import { fakeLazyHydration } from "./lazy_hydration_test_helpers.ts";
+import { ModelType } from "../../domain/models/model_type.ts";
+import { stringify as stringifyYaml } from "@std/yaml";
 import { READ_MODEL_STATE_FILE } from "./sqlite_read_model.ts";
 import { writerAliveFrom } from "./commit_outbox_recovery.ts";
 import { localProcess } from "./process_identity.ts";
 import { DatabaseSync } from "node:sqlite";
+import { exists } from "@std/fs";
 import {
   COMMIT_STORE_SCHEMA_VERSION,
+  COMPACTION_BATCH,
   openCommitsDatabase,
   stopAutoCheckpointAt,
   storeConnectionsAt,
@@ -103,6 +119,7 @@ import {
   MODEL_ID,
   MODEL_TYPE,
   modelCommit,
+  modelPartition,
   savePut,
   versionOp,
 } from "../../domain/datastore_v3/v3_test_helpers.ts";
@@ -177,6 +194,29 @@ Deno.test("openV3Datastore: a root commits typed changes the read model of anoth
       await writer.close();
       await reader.close();
     }
+  });
+});
+
+Deno.test("openV3Datastore: opening the commit store, catalog and read model each records a span, so a slow open is never unattributed", async () => {
+  await withTempDir(async (dir) => {
+    const datastorePath = join(dir, "datastore");
+    await initializeV3Datastore(datastorePath, "test");
+    await withCapturedSpans(async (spans) => {
+      const v3 = openV3Datastore({ repoDir: join(dir, "a"), datastorePath });
+      try {
+        for (
+          const name of [
+            "swamp.datastore.v3.open.commit_store",
+            "swamp.datastore.v3.open.catalog",
+            "swamp.datastore.v3.open.read_model",
+          ]
+        ) {
+          findSpan(spans, name);
+        }
+      } finally {
+        await v3.close();
+      }
+    });
   });
 });
 
@@ -263,6 +303,7 @@ Deno.test("openV3Datastore: chunk GC and compaction run on an empty datastore", 
       assertEquals(await handle.describe(), {
         storedCommits: 0,
         compactedThrough: 0,
+        headCursor: 0,
       });
     } finally {
       await handle.close();
@@ -517,6 +558,7 @@ Deno.test("openV3Datastore: compactBefore folds a quiet history up to the cutoff
       assertEquals(await handle.describe(), {
         storedCommits: 1,
         compactedThrough: 3,
+        headCursor: 4,
       });
       assertEquals((await handle.collectChunks(signal())).deleted, 0);
       now += DAY_MS + 60 * 60 * 1000;
@@ -542,6 +584,7 @@ Deno.test("openV3Datastore: compactBefore folds a quiet history up to the cutoff
       assertEquals(await handle.describe(), {
         storedCommits: 1,
         compactedThrough: 4,
+        headCursor: 5,
       });
       const again = await handle.compactBefore(new Date(now), signal());
       assertEquals(again.report, undefined);
@@ -581,15 +624,20 @@ Deno.test("openV3Datastore: a compaction stopped between batches keeps what it f
         check();
       };
       await assertRejects(() => handle.compactIfDue(signal));
-      assertEquals(await handle.describe(), {
-        storedCommits: 3250,
-        compactedThrough: 250,
-      });
+      // a batch is cut by time, so only its bounds are certain
+      const stopped = await handle.describe();
+      assert(
+        stopped.compactedThrough > 0 &&
+          stopped.compactedThrough <= COMPACTION_BATCH,
+        `${stopped.compactedThrough}`,
+      );
+      assertEquals(stopped.storedCommits + stopped.compactedThrough, 3500);
       const report = await handle.compactIfDue(new AbortController().signal);
       assertEquals(report?.point, 1000);
       assertEquals(await handle.describe(), {
         storedCommits: 2500,
         compactedThrough: 1000,
+        headCursor: 3500,
       });
     } finally {
       await handle.close();
@@ -624,6 +672,7 @@ Deno.test("openV3Datastore: compactIfDue folds commits written moments ago once 
       assertEquals(await handle.describe(), {
         storedCommits: 2500,
         compactedThrough: 500,
+        headCursor: 3000,
       });
       assertEquals(await handle.commitStore.append(await commit(1)), {
         kind: "duplicate",
@@ -637,6 +686,59 @@ Deno.test("openV3Datastore: compactIfDue folds commits written moments ago once 
         kind: "appended",
         seq: 3001,
       });
+    } finally {
+      await handle.close();
+    }
+  });
+});
+
+Deno.test("openV3Datastore: compactHistoryNow says how far a history short of the floor is, then folds one that reaches it, reporting each batch", async () => {
+  await withTempDir(async (dir) => {
+    const datastorePath = join(dir, "datastore");
+    await initializeV3Datastore(datastorePath, "test");
+    const now = Date.parse("2030-01-01T00:00:00.000Z");
+    const handle = openV3Datastore({
+      repoDir: join(dir, "a"),
+      datastorePath,
+      clock: () => new Date(now),
+    });
+    const signal = () => new AbortController().signal;
+    const commit = async (seq: number) =>
+      modelCommit(seq, [await savePut("a", seq), versionOp("a", seq)], {
+        at: new Date(now - 60_000).toISOString(),
+      });
+    try {
+      for (let seq = 1; seq <= 2800; seq++) {
+        await handle.commitStore.append(await commit(seq));
+      }
+      assertEquals(await handle.compactHistoryNow(signal()), {
+        due: false,
+        eligibleCommits: 300,
+        minCommits: 500,
+        retainCommits: 2500,
+      });
+      for (let seq = 2801; seq <= 3100; seq++) {
+        await handle.commitStore.append(await commit(seq));
+      }
+      const batches: number[] = [];
+      assertEquals(handle.commitStore.hasBaseFilesRemovedIndex(), false);
+      const run = await handle.compactHistoryNow(
+        signal(),
+        (totals) => batches.push(totals.compacted),
+      );
+      assert(run.due);
+      // no serve opens this store, so its first fold builds what expiry needs
+      assertEquals(handle.commitStore.hasBaseFilesRemovedIndex(), true);
+      assertEquals(run.report.compacted, 600);
+      assertEquals(run.report.point, 600);
+      // a batch is cut by time, so only its bounds are certain
+      assert(batches.length > 0);
+      for (const [i, total] of batches.entries()) {
+        const step = total - (batches[i - 1] ?? 0);
+        assert(step > 0 && step <= COMPACTION_BATCH, `${batches}`);
+      }
+      assertEquals(batches.at(-1), 600);
+      assertEquals(await handle.compactIfDue(signal()), undefined);
     } finally {
       await handle.close();
     }
@@ -946,7 +1048,12 @@ Deno.test("initializeV3Datastore: a resume racing another resume past a blank ma
         `otherWrote=${otherWrote}`,
       );
       assertEquals(synced.at(-1), dir, "the marker's directory is synced");
-      assertEquals(await names(dir), ["_blobs", COMMITS_DB_FILE, MARKER]);
+      assertEquals(await names(dir), [
+        `.${COMMITS_DB_FILE}.open`,
+        "_blobs",
+        COMMITS_DB_FILE,
+        MARKER,
+      ]);
       assert(await isFreshV3Skeleton(dir));
     });
   }
@@ -966,7 +1073,12 @@ Deno.test("restoreV3FormatMarker: a restore past a blank marker never deletes th
       },
     });
     assertEquals(await Deno.readTextFile(path), winner);
-    assertEquals(await names(dir), ["_blobs", COMMITS_DB_FILE, MARKER]);
+    assertEquals(await names(dir), [
+      `.${COMMITS_DB_FILE}.open`,
+      "_blobs",
+      COMMITS_DB_FILE,
+      MARKER,
+    ]);
   });
 });
 
@@ -1164,7 +1276,7 @@ Deno.test("restoreV3FormatMarker: refuses a commits.db that is missing, not a re
     await refused("is not a v3 commit log");
     await Deno.remove(commitsDb);
     const newer = openCommitsDatabase(commitsDb);
-    newer.exec(`PRAGMA user_version=${COMMIT_STORE_SCHEMA_VERSION + 1}`);
+    newer.db.exec(`PRAGMA user_version=${COMMIT_STORE_SCHEMA_VERSION + 1}`);
     newer.close();
     await refused(`newer than this swamp's ${COMMIT_STORE_SCHEMA_VERSION}`);
     await Deno.remove(commitsDb);
@@ -2177,7 +2289,11 @@ Deno.test("openV3Datastore: a flush made from a nested unit, as a step's batch i
 /** a checkout whose tracking predates the units the test runs */
 async function trackedCheckout(
   dir: string,
-  options: { readonly replicatedMark?: () => number | undefined } = {},
+  options: {
+    readonly replicatedMark?: () => number | undefined;
+    readonly confirmReplicated?: (signal: AbortSignal) => Promise<boolean>;
+    readonly clock?: () => Date;
+  } = {},
 ) {
   await initializeV3Datastore(join(dir, "datastore"), "test");
   const repoDir = join(dir, "a");
@@ -2207,11 +2323,36 @@ async function trackedCheckout(
     SOLO_NAMESPACE,
     true,
   );
+  // without write-time pruning, so a name can hold more than it declares
+  const unpruned = new FileSystemUnifiedDataRepository(
+    repoDir,
+    swampPath(repoDir, "data"),
+    catalog,
+    hook,
+    undefined,
+    SOLO_NAMESPACE,
+    false,
+  );
   await handle.catchUp();
   return {
     handle,
     engine,
     catalog,
+    data,
+    saveDeclaring: (name: string, garbageCollection: number) =>
+      unpruned.save(
+        MODEL_TYPE,
+        MODEL_ID,
+        Data.create({
+          name,
+          contentType: "text/plain",
+          lifetime: "infinite",
+          garbageCollection,
+          tags: { type: "resource" },
+          ownerDefinition: { ownerType: "manual", ownerRef: "test" },
+        }),
+        new TextEncoder().encode("v"),
+      ),
     save: (name: string) =>
       data.save(
         MODEL_TYPE,
@@ -2296,5 +2437,517 @@ Deno.test("openV3Datastore: a unit that dropped its work keeps what it touched f
       () => checkout.save("dropped"),
     );
     assertEquals(checkout.scopes(), [dataPrefix("dropped")]);
+  });
+});
+
+/** every scope a unit records while it runs, the whole checkout included */
+async function scopesDuring(
+  checkout: Awaited<ReturnType<typeof trackedCheckout>>,
+  work: () => Promise<unknown>,
+): Promise<string[]> {
+  let during: string[] = [];
+  await checkout.engine.runRoot({}, async () => {
+    await work();
+    during = checkout.scopes();
+  });
+  return during;
+}
+
+Deno.test("openV3Datastore: deleting one version records that name, never the whole checkout (swamp-club#5022)", async () => {
+  await withTempDir(async (dir) => {
+    await using checkout = await trackedCheckout(dir);
+    for (let i = 0; i < 3; i++) {
+      await checkout.engine.runRoot({}, () => checkout.save("one"));
+    }
+    const scopes = await scopesDuring(
+      checkout,
+      () => checkout.data.delete(MODEL_TYPE, MODEL_ID, "one", 1),
+    );
+    assertEquals(scopes.includes(WHOLE_CHECKOUT_SCOPE), false, `${scopes}`);
+    assertEquals(
+      scopes.every((scope) => scope.startsWith(dataPrefix("one"))),
+      true,
+      `${scopes}`,
+    );
+  });
+});
+
+Deno.test("openV3Datastore: age-based data retention records the names it trims, never the whole checkout (swamp-club#5022)", async () => {
+  await withTempDir(async (dir) => {
+    await using checkout = await trackedCheckout(dir);
+    for (let i = 0; i < 3; i++) {
+      await checkout.engine.runRoot({}, () => checkout.save("aged"));
+    }
+    const service = new DefaultDataLifecycleService(
+      checkout.data,
+      {} as never,
+    );
+    const scopes = await scopesDuring(
+      checkout,
+      () =>
+        service.deleteDataOlderThan(new Date(Date.now() + 60_000), {
+          dryRun: false,
+          isExempt: () => false,
+        }),
+    );
+    assertEquals(scopes.includes(WHOLE_CHECKOUT_SCOPE), false, `${scopes}`);
+    assertEquals(scopes.length > 0, true);
+  });
+});
+
+Deno.test("openV3Datastore: a declared-limit batch records the names it trims, never the whole checkout (swamp-club#5022)", async () => {
+  await withTempDir(async (dir) => {
+    await using checkout = await trackedCheckout(dir);
+    for (let i = 0; i < 4; i++) {
+      await checkout.engine.runRoot(
+        {},
+        () => checkout.saveDeclaring("capped", 1),
+      );
+    }
+    let removed = 0;
+    const scopes = await scopesDuring(checkout, async () => {
+      const batch = await checkout.data.collectDeclaredGarbageBatch({
+        limit: 100,
+        now: Date.now(),
+      });
+      removed = batch.versionsRemoved;
+    });
+    assertEquals(removed > 0, true);
+    assertEquals(scopes.includes(WHOLE_CHECKOUT_SCOPE), false, `${scopes}`);
+  });
+});
+
+async function allocated(
+  checkout: Awaited<ReturnType<typeof trackedCheckout>>,
+  name: string,
+) {
+  const slot = await checkout.data.allocateVersion(
+    MODEL_TYPE,
+    MODEL_ID,
+    dataNamed(name),
+  );
+  await Deno.writeFile(slot.contentPath, new TextEncoder().encode("v"));
+  return slot;
+}
+
+/** allocated, and deferred-finalized when asked, in a unit of its own */
+async function allocatedInEarlierUnit(
+  checkout: Awaited<ReturnType<typeof trackedCheckout>>,
+  name: string,
+  deferred: boolean,
+) {
+  let slot!: Awaited<ReturnType<typeof allocated>>;
+  let receipt: DeferredWriteReceipt | undefined;
+  await checkout.engine.runRoot({}, async () => {
+    slot = await allocated(checkout, name);
+    if (deferred) {
+      receipt = (await checkout.data.finalizeVersionDeferred(
+        MODEL_TYPE,
+        MODEL_ID,
+        dataNamed(name),
+        slot.version,
+        slot.priorVersions,
+      )).receipt;
+    }
+  });
+  return { slot, receipt };
+}
+
+Deno.test("openV3Datastore: finalizeVersion in a unit other than the allocating one records its name, never the whole checkout (swamp-club#5022)", async () => {
+  await withTempDir(async (dir) => {
+    await using checkout = await trackedCheckout(dir);
+    await checkout.engine.runRoot({}, () => checkout.save("streamed"));
+    const { slot } = await allocatedInEarlierUnit(checkout, "streamed", false);
+    const scopes = await scopesDuring(
+      checkout,
+      () =>
+        checkout.data.finalizeVersion(
+          MODEL_TYPE,
+          MODEL_ID,
+          dataNamed("streamed"),
+          slot.version,
+          slot.priorVersions,
+        ),
+    );
+    assertEquals(scopes.includes(WHOLE_CHECKOUT_SCOPE), false, `${scopes}`);
+  });
+});
+
+Deno.test("openV3Datastore: promoting a deferred write in a later unit records its name, never the whole checkout (swamp-club#5022)", async () => {
+  await withTempDir(async (dir) => {
+    await using checkout = await trackedCheckout(dir);
+    await checkout.engine.runRoot({}, () => checkout.save("deferred"));
+    const { receipt } = await allocatedInEarlierUnit(
+      checkout,
+      "deferred",
+      true,
+    );
+    const scopes = await scopesDuring(
+      checkout,
+      () => checkout.data.advanceLatestMarkers([receipt!]),
+    );
+    assertEquals(scopes.includes(WHOLE_CHECKOUT_SCOPE), false, `${scopes}`);
+  });
+});
+
+Deno.test("openV3Datastore: rolling back a deferred write in a later unit records its name, never the whole checkout (swamp-club#5022)", async () => {
+  await withTempDir(async (dir) => {
+    await using checkout = await trackedCheckout(dir);
+    await checkout.engine.runRoot({}, () => checkout.save("rolled"));
+    const { receipt } = await allocatedInEarlierUnit(checkout, "rolled", true);
+    const scopes = await scopesDuring(
+      checkout,
+      () => checkout.data.rollbackVersions([receipt!]),
+    );
+    assertEquals(scopes.includes(WHOLE_CHECKOUT_SCOPE), false, `${scopes}`);
+  });
+});
+
+Deno.test("isTransientAppendFailure: a may-land serve could not confirm even when re-sent is never retried under a new txnId; another may-land still is", () => {
+  const unconfirmed = new ServeCommitMayLandError(
+    3,
+    "datastore_v3_replication_unconfirmed",
+    "the replicated state could not be published",
+  );
+  assertEquals(
+    isTransientAppendFailure(
+      new MayLandLaterError(unconfirmed, new Error("not asked")),
+    ),
+    false,
+  );
+  assertEquals(
+    isTransientAppendFailure(
+      new MayLandLaterError(new Error("reset"), new Error("not read")),
+    ),
+    true,
+  );
+  assertEquals(
+    isTransientAppendFailure(
+      new MayLandLaterError(
+        new Error("wrapped", { cause: unconfirmed }),
+        new Error("not asked"),
+      ),
+    ),
+    false,
+  );
+});
+
+Deno.test("compactedVersionInCheckout: a raw file a lazy checkout owes is hydrated before it is read, so the version can be restated", async () => {
+  const cacheRoot = join("checkout", ".swamp");
+  const modelId = crypto.randomUUID();
+  const partition = partitionOf({
+    kind: "model",
+    type: ModelType.create("test/model"),
+    id: modelId,
+  });
+  const metadataKey = `data/test/model/${modelId}/state/3/metadata.yaml`;
+  const rawKey = `data/test/model/${modelId}/state/3/raw`;
+  const rawPath = join(cacheRoot, ...rawKey.split("/"));
+  const metadata = new TextEncoder().encode(stringifyYaml({
+    name: "state",
+    id: crypto.randomUUID(),
+    version: 3,
+    contentType: "application/json",
+    lifetime: "1d",
+    garbageCollection: 5,
+    streaming: false,
+    tags: { type: "resource" },
+    ownerDefinition: { ownerType: "manual", ownerRef: "test" },
+    createdAt: new Date(0).toISOString(),
+  }));
+  const raw = new TextEncoder().encode('{"a":1}');
+  const lazy = fakeLazyHydration({ owedPaths: [rawPath] });
+  const readModel = {
+    hydrateOwedPath: lazy.hydrateOwedPath,
+    recordBytes: (_ns: string, _partition: unknown, key: string) => {
+      const bytes = key === metadataKey
+        ? metadata
+        : key === rawKey && lazy.calls.paths.length > 0
+        ? raw
+        : undefined;
+      return Promise.resolve(
+        bytes === undefined ? undefined : {
+          record: {} as LiveRecordWriter,
+          bytes,
+        },
+      );
+    },
+  };
+
+  const found = await compactedVersionInCheckout(
+    readModel,
+    cacheRoot,
+    { namespace: "", partition, name: "state", version: 3 },
+    new AbortController().signal,
+  );
+
+  assertEquals(found?.metadata.version, 3);
+  assertEquals(found?.raw, raw);
+  assertEquals(lazy.calls.paths.map((p) => p.absPath), [rawPath]);
+});
+
+async function skewedCheckout(
+  dir: string,
+  commits: number,
+  replicatedMark?: () => number | undefined,
+  confirmReplicated?: (signal: AbortSignal) => Promise<boolean>,
+) {
+  let skewMs = 0;
+  const checkout = await trackedCheckout(dir, {
+    ...(replicatedMark !== undefined ? { replicatedMark } : {}),
+    ...(confirmReplicated !== undefined ? { confirmReplicated } : {}),
+    clock: () => new Date(Date.now() + skewMs),
+  });
+  for (let i = 0; i < commits; i++) {
+    await checkout.engine.runRoot({}, () => checkout.save(`n${i}`));
+  }
+  skewMs = 2 * DAY_MS;
+  return {
+    checkout,
+    head: () => checkout.handle.commitStore.highWaterMark().cursor,
+    compact: async () =>
+      (await checkout.handle.compactBefore(
+        new Date(Date.now() + skewMs),
+        AbortSignal.timeout(30_000),
+      )).compactedThrough,
+  };
+}
+
+Deno.test("openV3Datastore: a replicating datastore never compacts past the replicated cursor, and folds the rest once the replica confirms it (swamp-club#5375)", async () => {
+  await withTempDir(async (dir) => {
+    let mark = -1;
+    const env = await skewedCheckout(dir, 1, () => mark);
+    await using _ = env.checkout;
+    mark = env.head();
+    for (let i = 0; i < 4; i++) {
+      await env.checkout.engine.runRoot({}, () => env.checkout.save(`m${i}`));
+    }
+    assert(env.head() > mark);
+    assertEquals(await env.compact(), mark);
+    mark = env.head();
+    assertEquals(await env.compact(), mark);
+  });
+});
+
+Deno.test("openV3Datastore: a datastore with no replica compacts every commit the retention allows (swamp-club#5375)", async () => {
+  await withTempDir(async (dir) => {
+    const env = await skewedCheckout(dir, 5);
+    await using _ = env.checkout;
+    assertEquals(await env.compact(), env.head());
+  });
+});
+
+Deno.test("openV3Datastore: a replica that confirmed nothing yet holds compaction without failing (swamp-club#5375)", async () => {
+  await withTempDir(async (dir) => {
+    const env = await skewedCheckout(dir, 5, () => -1);
+    await using _ = env.checkout;
+    const point = await env.checkout.handle.commitStore.compactionPoint();
+    assertEquals(await env.compact(), point);
+    assertEquals(
+      await env.checkout.handle.compactIfDue(AbortSignal.timeout(30_000)),
+      undefined,
+    );
+  });
+});
+
+Deno.test("openV3Datastore: a compaction the replicated cursor holds back from a due run confirms the replica once, then folds what it confirmed (swamp-club#5375)", async () => {
+  await withTempDir(async (dir) => {
+    let mark = -1;
+    let confirms = 0;
+    let head = () => -1;
+    const env = await skewedCheckout(dir, 5, () => mark, () => {
+      confirms++;
+      mark = head();
+      return Promise.resolve(true);
+    });
+    head = env.head;
+    await using _ = env.checkout;
+    assertEquals(await env.compact(), env.head());
+    assertEquals(confirms, 1);
+    assertEquals(await env.compact(), env.head());
+    assertEquals(confirms, 1);
+  });
+});
+
+Deno.test("openV3Datastore: a replica that cannot confirm holds compaction at its cursor without failing (swamp-club#5375)", async () => {
+  await withTempDir(async (dir) => {
+    const env = await skewedCheckout(
+      dir,
+      5,
+      () => -1,
+      () => Promise.reject(new Error("sidecar not answering")),
+    );
+    await using _ = env.checkout;
+    const point = await env.checkout.handle.commitStore.compactionPoint();
+    assertEquals(await env.compact(), point);
+  });
+});
+
+Deno.test("openV3Datastore: a held compaction says why at info once per replicated cursor and reason, then only at debug (swamp-club#5375)", async () => {
+  await withTempDir(async (dir) => {
+    let failing = false;
+    const env = await skewedCheckout(
+      dir,
+      5,
+      () => -1,
+      () =>
+        failing
+          ? Promise.reject(new Error("sidecar not answering"))
+          : Promise.resolve(false),
+    );
+    await using _ = env.checkout;
+    const captured: LogRecord[] = [];
+    await configure({
+      sinks: { capture: (record: LogRecord) => captured.push(record) },
+      loggers: [
+        {
+          category: ["datastore", "v3"],
+          lowestLevel: "info",
+          sinks: ["capture"],
+        },
+        { category: ["logtape", "meta"], lowestLevel: "error", sinks: [] },
+      ],
+      reset: true,
+    });
+    try {
+      const held = () =>
+        captured
+          .map((r) => r.message.map((p) => String(p)).join(""))
+          .filter((m) => m.includes("is held at the replicated cursor"));
+      await env.compact();
+      await env.compact();
+      assertEquals(held().length, 1);
+      assertStringIncludes(held()[0], "no replication is held to confirm it");
+      failing = true;
+      await env.compact();
+      await env.compact();
+      assertEquals(held().length, 2);
+      assertStringIncludes(
+        held()[1],
+        "confirming the replica failed: sidecar not answering",
+      );
+    } finally {
+      await reset();
+    }
+  });
+});
+
+/** a version file at a queued number no commit holds, and its recorded row */
+async function leftoverAt(
+  checkout: Awaited<ReturnType<typeof trackedCheckout>>,
+  version: number,
+) {
+  await checkout.engine.runRoot({}, () => checkout.save("out"));
+  const dir = join(
+    checkout.data.getDataNameDir(MODEL_TYPE, MODEL_ID, "out"),
+    String(version),
+  );
+  await Deno.mkdir(dir, { recursive: true });
+  await Deno.writeTextFile(join(dir, "raw"), "left at a queued number");
+  checkout.handle.readModel.addQueuedLeftovers(checkout.handle.namespace, [{
+    partition: modelPartition().toString(),
+    name: "out",
+    version,
+  }]);
+  return join(dir, "raw");
+}
+
+Deno.test("openV3Datastore: a version left at a queued number is not swept while the read model is incomplete, and is once a catch-up completes it (swamp-club#5449)", async () => {
+  await withTempDir(async (dir) => {
+    await using checkout = await trackedCheckout(dir);
+    const handle = checkout.handle;
+    const file = await leftoverAt(checkout, 5);
+    assert(handle.readModel.isComplete());
+    // as a reset or an interrupted rebuild leaves it: another member's version
+    // at the number may not be applied yet
+    const state = new DatabaseSync(
+      join(readModelStateDir(join(dir, "a")), "_read_model_v3.db"),
+    );
+    try {
+      state.prepare("DELETE FROM meta WHERE key = 'complete'").run();
+    } finally {
+      state.close();
+    }
+    assertEquals(handle.readModel.isComplete(), false);
+    await handle.queueLeftoverRetirements!();
+    assertEquals(handle.hasQueuedRetirements!(), false);
+    await handle.retireQueuedVersions!();
+    assert(await exists(file), "an incomplete read model sweeps nothing");
+    assertEquals(handle.readModel.queuedLeftovers(handle.namespace).length, 1);
+
+    await handle.catchUp();
+    assert(handle.readModel.isComplete());
+    await handle.queueLeftoverRetirements!();
+    assertEquals(handle.hasQueuedRetirements!(), true);
+    assertEquals(await handle.retireQueuedVersions!(), true);
+    assertEquals(await exists(file), false);
+    assertEquals(handle.readModel.queuedLeftovers(handle.namespace), []);
+  });
+});
+
+Deno.test("openV3Datastore: a recorded leftover the sweep cannot place is dropped, never retried (swamp-club#5449)", async () => {
+  await withTempDir(async (dir) => {
+    await using checkout = await trackedCheckout(dir);
+    const handle = checkout.handle;
+    await checkout.engine.runRoot({}, () => checkout.save("out"));
+    handle.readModel.addQueuedLeftovers(handle.namespace, [
+      { partition: "not a partition", name: "out", version: 2 },
+    ]);
+    await handle.queueLeftoverRetirements!();
+    assertEquals(handle.hasQueuedRetirements!(), false);
+    assertEquals(handle.readModel.queuedLeftovers(handle.namespace), []);
+  });
+});
+
+Deno.test({
+  name:
+    "openV3Datastore: a recorded leftover whose retire keeps failing is given up after three tries (swamp-club#5449)",
+  // an unreadable directory makes the retire fail; Windows has no such mode
+  ignore: Deno.build.os === "windows",
+  async fn() {
+    await withTempDir(async (dir) => {
+      await using checkout = await trackedCheckout(dir);
+      const handle = checkout.handle;
+      const file = await leftoverAt(checkout, 5);
+      const versionDir = join(file, "..");
+      await Deno.chmod(versionDir, 0o000);
+      try {
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          await handle.queueLeftoverRetirements!();
+          assertEquals(handle.hasQueuedRetirements!(), true, `try ${attempt}`);
+          await handle.retireQueuedVersions!();
+          assertEquals(
+            handle.readModel.queuedLeftovers(handle.namespace).length,
+            attempt < 3 ? 1 : 0,
+            `try ${attempt}`,
+          );
+        }
+      } finally {
+        await Deno.chmod(versionDir, 0o755);
+      }
+    });
+  },
+});
+
+Deno.test("hasV3Commits: a new v3 datastore has none, and one holding a content chunk has", async () => {
+  await withTempDir(async (dir) => {
+    const datastorePath = join(dir, "datastore");
+    await initializeV3Datastore(datastorePath, "test");
+    assertEquals(await hasV3Commits(datastorePath), false);
+    await Deno.writeTextFile(join(datastorePath, "_blobs", "chunk"), "x");
+    assertEquals(await hasV3Commits(datastorePath), true);
+  });
+});
+
+Deno.test("versionsGoneFromCheckout: keeps only the versions whose raw this checkout no longer holds (swamp-club#5940)", async () => {
+  await withTempDir(async (root) => {
+    const held = "data/command/shell/m1/result/2";
+    const removed = "data/command/shell/m1/result/3";
+    await Deno.mkdir(join(root, held), { recursive: true });
+    await Deno.writeTextFile(join(root, held, "raw"), "ours");
+    assertEquals(
+      await versionsGoneFromCheckout(root, [held, removed]),
+      new Set([removed]),
+    );
   });
 });

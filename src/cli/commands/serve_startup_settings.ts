@@ -42,15 +42,30 @@ import {
   mergeServeOptions,
   parseExplicitFlags,
 } from "../../serve/serve_config.ts";
-import { OAUTH_CLIENT_SECRET_FILE_FLAG } from "../../serve/oauth_client_secret_source.ts";
+import {
+  OAUTH_CLIENT_SECRET_FILE_ENV,
+  OAUTH_CLIENT_SECRET_FILE_FLAG,
+} from "../../serve/oauth_client_secret_source.ts";
+import { OAUTH_CLIENT_SECRET_ENV } from "../../domain/auth/auth_credentials.ts";
+import { SERVE_ENV_MAP } from "../../serve/serve_env_map.ts";
+import {
+  DASHBOARD_SESSION_IDLE_MS,
+  DASHBOARD_SESSION_MAX_MS,
+} from "../../serve/dashboard_session_store.ts";
 import { join, resolve } from "@std/path";
 import type { RepoMarkerData } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import {
   getSwampConfigDir,
   getSwampDataDir,
 } from "../../infrastructure/persistence/paths.ts";
+import { SHUTDOWN_AFTER_DRAIN_MAX_MS } from "../../serve/shutdown_deadline.ts";
+import { LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS } from "../../infrastructure/daemon/launchd_job.ts";
+import { WINDOWS_SERVE_STOP_TIMEOUT_SECONDS } from "../../infrastructure/daemon/windows_stop_timeouts.ts";
 import { DEFAULT_CONTINUATION_SWEEP_INTERVAL_MS } from "../../serve/continuation_sweep_service.ts";
-import { normalizeAdvertiseAddress } from "../../domain/datastore_v3/serve_leader.ts";
+import {
+  cleartextTeamRefusal,
+  normalizeAdvertiseAddress,
+} from "../../domain/datastore_v3/serve_leader.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -58,6 +73,19 @@ type AnyOptions = any;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 
 export const RECONCILIATION_JITTER_MS = 500;
+
+export function parseReservedWorkerLabels(
+  raw: string | undefined,
+): readonly string[] {
+  const keys = parseDispatchEnvAllow(raw) ?? [];
+  const malformed = keys.find((key) => key.includes("="));
+  if (malformed !== undefined) {
+    throw new UserError(
+      `Invalid reserved-worker-labels key '${malformed}': give label keys only, without '=value'`,
+    );
+  }
+  return keys;
+}
 
 export function assertOffLoopbackSecurity(
   host: string,
@@ -198,6 +226,9 @@ export function collectServeExtraArgs(options: AnyOptions): string[] {
   if (options.tagRequiresExplicitGrant) {
     args.push("--tag-requires-explicit-grant");
   }
+  if (options.stepsRequireExplicitGrant) {
+    args.push("--steps-require-explicit-grant");
+  }
   if (options.keepOauthClientInVault) {
     args.push("--keep-oauth-client-in-vault");
   }
@@ -207,8 +238,20 @@ export function collectServeExtraArgs(options: AnyOptions): string[] {
       options.groupRefreshInterval as string,
     );
   }
+  if (options.dashboardIdleTimeout) {
+    args.push(
+      "--dashboard-idle-timeout",
+      options.dashboardIdleTimeout as string,
+    );
+  }
   if (options.trustProxy) {
     args.push("--trust-proxy");
+  }
+  if (options.allowCleartextAdvertise) {
+    args.push("--allow-cleartext-advertise");
+  }
+  if (options.trustedProxyHops !== undefined) {
+    args.push("--trusted-proxy-hops", String(options.trustedProxyHops));
   }
   if (options.wsIdleTimeout) {
     args.push("--ws-idle-timeout", options.wsIdleTimeout as string);
@@ -224,6 +267,12 @@ export function collectServeExtraArgs(options: AnyOptions): string[] {
   }
   if (options.dispatchEnvAllow) {
     args.push("--dispatch-env-allow", options.dispatchEnvAllow as string);
+  }
+  if (options.reservedWorkerLabels) {
+    args.push(
+      "--reserved-worker-labels",
+      options.reservedWorkerLabels as string,
+    );
   }
   if (options.heartbeatInterval) {
     args.push("--heartbeat-interval", options.heartbeatInterval as string);
@@ -291,6 +340,9 @@ export function collectServeExtraArgs(options: AnyOptions): string[] {
       String(options.maxConcurrentRuns),
     );
   }
+  if (options.minWorkers !== undefined) {
+    args.push("--min-workers", String(options.minWorkers));
+  }
   if (options.maxConcurrentScheduledRuns !== undefined) {
     args.push(
       "--max-concurrent-scheduled-runs",
@@ -301,6 +353,12 @@ export function collectServeExtraArgs(options: AnyOptions): string[] {
     args.push(
       "--max-concurrent-webhook-runs",
       String(options.maxConcurrentWebhookRuns),
+    );
+  }
+  if (options.maxConcurrentSignalRuns !== undefined) {
+    args.push(
+      "--max-concurrent-signal-runs",
+      String(options.maxConcurrentSignalRuns),
     );
   }
   if (options.maxRunsPerPrincipal !== undefined) {
@@ -318,11 +376,17 @@ export function collectServeExtraArgs(options: AnyOptions): string[] {
   if (options.enableInternalApi) {
     args.push("--enable-internal-api");
   }
+  if (options.mcp) {
+    args.push("--mcp");
+  }
   if (options.dashboard) {
     args.push("--dashboard");
   }
   if (options.autoResume) {
     args.push("--auto-resume");
+  }
+  if (options.restartOnHeapPressure) {
+    args.push("--restart-on-heap-pressure");
   }
   return args;
 }
@@ -360,7 +424,101 @@ export function validateServeDaemonArgs(
     parseExplicitFlags(unitArgs),
     (name) => unitEnv[name],
   );
-  return resolveServeStartupSettings(merged);
+  const settings = resolveServeStartupSettings(merged);
+  // Judged on the id alone: the secret file may not be mounted until boot.
+  if (
+    settings.authConfig.mode === "oauth" && options.oauthClientSecretFile &&
+    !settings.authConfig.oauthClientId
+  ) {
+    throw new UserError(
+      `${OAUTH_CLIENT_SECRET_FILE_FLAG} was given without a client id, so the daemon would fail on every start. ` +
+        "Set --oauth-client-id, or auth.oauth-client-id in serve.yaml, to the client the secret belongs to " +
+        `(${SERVE_ENV_MAP.oauthClientId} in this shell is not passed to the service).`,
+    );
+  }
+  return settings;
+}
+
+export interface DaemonOAuthFlagOptions {
+  readonly oauthClientId?: unknown;
+  readonly oauthClientSecretFile?: unknown;
+}
+
+const DAEMON_OAUTH_ENV_FLAGS: ReadonlyArray<{
+  readonly env: string;
+  readonly option: keyof DaemonOAuthFlagOptions;
+  readonly sources: string;
+}> = [
+  {
+    env: SERVE_ENV_MAP.oauthClientId,
+    option: "oauthClientId",
+    sources: "--oauth-client-id or auth.oauth-client-id in serve.yaml",
+  },
+  {
+    env: OAUTH_CLIENT_SECRET_FILE_ENV,
+    option: "oauthClientSecretFile",
+    sources: OAUTH_CLIENT_SECRET_FILE_FLAG,
+  },
+  {
+    env: OAUTH_CLIENT_SECRET_ENV,
+    option: "oauthClientSecretFile",
+    sources: OAUTH_CLIENT_SECRET_FILE_FLAG,
+  },
+];
+
+// a lost client id registers a stray client and a lost secret fails every start
+export function daemonOAuthEnvWarnings(
+  lookupEnv: (name: string) => string | undefined,
+  options: DaemonOAuthFlagOptions,
+  authConfig: ServeAuthConfig,
+): string[] {
+  if (authConfig.mode !== "oauth") return [];
+  const warnings: string[] = [];
+  for (const { env, option, sources } of DAEMON_OAUTH_ENV_FLAGS) {
+    const value = lookupEnv(env)?.trim();
+    if (!value || options[option]) continue;
+    // serve.yaml names the same client, so the daemon loses nothing
+    if (option === "oauthClientId" && value === authConfig.oauthClientId) {
+      continue;
+    }
+    warnings.push(
+      `${env} is set in this shell but is not passed to the daemon, which takes this setting only from ${sources}.`,
+    );
+  }
+  return warnings;
+}
+
+const STOP_LIMITS: Partial<
+  Record<typeof Deno.build.os, { seconds: number; killer: string }>
+> = {
+  darwin: {
+    seconds: LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS,
+    killer: "launchd kills",
+  },
+  windows: {
+    seconds: WINDOWS_SERVE_STOP_TIMEOUT_SECONDS,
+    killer: "the Windows daemon supervisor ends",
+  },
+};
+
+/** A stop launchd or the Windows supervisor cuts short loses the runs still draining. */
+export function daemonStopTimeoutWarnings(
+  shutdownDrainTimeoutMs: number,
+  os: typeof Deno.build.os,
+): string[] {
+  const limit = STOP_LIMITS[os];
+  if (limit === undefined) return [];
+  const limitMs = limit.seconds * 1000;
+  const longestDrainMs = limitMs - SHUTDOWN_AFTER_DRAIN_MAX_MS;
+  if (shutdownDrainTimeoutMs <= longestDrainMs) return [];
+  return [
+    `The shutdown drain timeout is ${
+      shutdownDrainTimeoutMs / 1000
+    } s, but ${limit.killer} a stopping daemon after ${limit.seconds} s, ` +
+    `so runs still draining may be cut off. Set --shutdown-drain-timeout, or its key in serve.yaml, to ${
+      longestDrainMs / 1000
+    } s or less.`,
+  ];
 }
 
 const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS = 30_000;
@@ -411,6 +569,27 @@ export function parseWebhookRoutesPoll(
 }
 
 const DEFAULT_GROUP_REFRESH_MS = 4 * 60 * 60 * 1000;
+
+const MIN_DASHBOARD_IDLE_MS = 60 * 60 * 1000;
+
+export function parseDashboardIdleTimeout(raw: string | undefined): number {
+  if (raw === undefined) return DASHBOARD_SESSION_IDLE_MS;
+  const outOfRange = new UserError(
+    `--dashboard-idle-timeout must be between 1h and 30d; got ${raw}`,
+  );
+  let ms: number;
+  try {
+    ms = parseTimeout(raw, "--dashboard-idle-timeout");
+  } catch (error) {
+    // zero parses as a duration but is refused as not positive; name the range instead
+    if (/^\s*0+[a-z]*\s*$/i.test(raw)) throw outOfRange;
+    throw error;
+  }
+  if (ms < MIN_DASHBOARD_IDLE_MS || ms > DASHBOARD_SESSION_MAX_MS) {
+    throw outOfRange;
+  }
+  return ms;
+}
 
 export function parseContinuationSweepInterval(
   raw: string | undefined,
@@ -502,10 +681,14 @@ export interface ServeStartupSettings {
   tokenGcSettings: TokenGcSettings;
   /** 0 when group refresh is off */
   groupRefreshMs: number;
+  dashboardIdleMs: number;
   dispatchEnvAllow?: readonly string[];
+  reservedWorkerLabels: readonly string[];
   maxConcurrentRuns?: number;
+  minWorkers?: number;
   maxConcurrentScheduledRuns?: number;
   maxConcurrentWebhookRuns?: number;
+  maxConcurrentSignalRuns?: number;
   maxRunsPerPrincipal?: number;
   maxRunDurationMs?: number;
   grantReloadMode: "manual" | "auto";
@@ -521,12 +704,31 @@ export function resolveServeStartupSettings(
     );
   }
   const tlsEnabled = Boolean(certFile && keyFile);
+  if (
+    !Number.isInteger(merged.trustedProxyHops) || merged.trustedProxyHops < 1
+  ) {
+    throw new UserError(
+      `--trusted-proxy-hops must be an integer of at least 1, got ${merged.trustedProxyHops}`,
+    );
+  }
+  if (merged.trustedProxyHops > 1 && !merged.trustProxy) {
+    throw new UserError(
+      "--trusted-proxy-hops counts the proxies --trust-proxy trusts; set trust-proxy as well, or remove trusted-proxy-hops",
+    );
+  }
   const ownerAddress = merged.address === undefined
     ? undefined
     : normalizeOwnerAddress(merged.address);
   const advertiseAddress = merged.advertiseAddress === undefined
     ? undefined
     : normalizeAdvertiseAddress(merged.advertiseAddress);
+  // an advertise address declares a team: refused before the repository opens
+  const cleartextRefusal = cleartextTeamRefusal({
+    ...(advertiseAddress !== undefined ? { publishes: advertiseAddress } : {}),
+    teamMode: advertiseAddress !== undefined,
+    allowCleartext: merged.allowCleartextAdvertise,
+  });
+  if (cleartextRefusal !== undefined) throw new UserError(cleartextRefusal);
 
   const wsIdleTimeoutRaw = merged.wsIdleTimeout;
   let wsIdleTimeoutSeconds: number | undefined;
@@ -597,6 +799,9 @@ export function resolveServeStartupSettings(
   );
 
   const dispatchEnvAllow = parseDispatchEnvAllow(merged.dispatchEnvAllow);
+  const reservedWorkerLabels = parseReservedWorkerLabels(
+    merged.reservedWorkerLabels,
+  );
 
   let groupRefreshMs = DEFAULT_GROUP_REFRESH_MS;
   if (merged.groupRefreshInterval !== undefined) {
@@ -610,6 +815,10 @@ export function resolveServeStartupSettings(
     );
   }
 
+  const dashboardIdleMs = parseDashboardIdleTimeout(
+    merged.dashboardIdleTimeout,
+  );
+
   const maxConcurrentRuns = merged.maxConcurrentRuns;
   if (
     maxConcurrentRuns !== undefined &&
@@ -617,6 +826,15 @@ export function resolveServeStartupSettings(
   ) {
     throw new UserError(
       `--max-concurrent-runs must be a positive integer, got ${maxConcurrentRuns}`,
+    );
+  }
+  const minWorkers = merged.minWorkers;
+  if (
+    minWorkers !== undefined &&
+    (!Number.isInteger(minWorkers) || minWorkers < 1)
+  ) {
+    throw new UserError(
+      `--min-workers must be a positive integer, got ${minWorkers}`,
     );
   }
   const maxConcurrentScheduledRuns = merged.maxConcurrentScheduledRuns;
@@ -637,6 +855,16 @@ export function resolveServeStartupSettings(
   ) {
     throw new UserError(
       `--max-concurrent-webhook-runs must be a positive integer, got ${maxConcurrentWebhookRuns}`,
+    );
+  }
+  const maxConcurrentSignalRuns = merged.maxConcurrentSignalRuns;
+  if (
+    maxConcurrentSignalRuns !== undefined &&
+    (!Number.isInteger(maxConcurrentSignalRuns) ||
+      maxConcurrentSignalRuns < 1)
+  ) {
+    throw new UserError(
+      `--max-concurrent-signal-runs must be a positive integer, got ${maxConcurrentSignalRuns}`,
     );
   }
   const maxRunsPerPrincipal = merged.maxRunsPerPrincipal;
@@ -665,6 +893,7 @@ export function resolveServeStartupSettings(
     approveRequiresExplicitGrant: merged.approveRequiresExplicitGrant,
     signalRequiresExplicitGrant: merged.signalRequiresExplicitGrant,
     tagRequiresExplicitGrant: merged.tagRequiresExplicitGrant,
+    stepsRequireExplicitGrant: merged.stepsRequireExplicitGrant,
   });
 
   assertOffLoopbackSecurity(merged.host, tlsEnabled, authConfig.mode);
@@ -695,10 +924,14 @@ export function resolveServeStartupSettings(
     maxSignalWaitTimeoutSeconds,
     tokenGcSettings,
     groupRefreshMs,
+    dashboardIdleMs,
     ...(dispatchEnvAllow !== undefined ? { dispatchEnvAllow } : {}),
+    reservedWorkerLabels,
     maxConcurrentRuns,
+    minWorkers,
     maxConcurrentScheduledRuns,
     maxConcurrentWebhookRuns,
+    maxConcurrentSignalRuns,
     maxRunsPerPrincipal,
     maxRunDurationMs,
     grantReloadMode,

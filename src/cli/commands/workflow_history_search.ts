@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { WorkflowHistorySearchReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
@@ -35,8 +36,9 @@ import type { YamlWorkflowRunRepository } from "../../infrastructure/persistence
 import {
   createContext,
   type GlobalOptions,
-  interactiveOutputMode,
   resolveRepoDir,
+  searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import { checkUnmigratedNamespaceData } from "../resolve_datastore.ts";
@@ -84,7 +86,7 @@ export async function workflowHistorySearchAction(
     options as GlobalOptions,
     ["workflow", "history", "search"],
   );
-  const effectiveMode = interactiveOutputMode(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
 
   const server = resolveServeUrl(options.server as string | undefined);
   if (server) {
@@ -108,6 +110,7 @@ export async function workflowHistorySearchAction(
           filter: options.filter as string | undefined,
         },
       },
+      WorkflowHistorySearchReplySchema,
     );
     // a remote search prints a plain list and never starts the picker
     const renderer = createWorkflowHistorySearchRenderer(
@@ -152,13 +155,12 @@ export async function workflowHistorySearchAction(
     retentionWatermarks: repoContext.retentionWatermarks,
   };
 
-  const fetchPreview = effectiveMode === "log"
-    ? createHistoryFetchPreview(runRepo)
-    : undefined;
+  const fetchPreview = picker ? createHistoryFetchPreview(runRepo) : undefined;
 
   const renderer = createWorkflowHistorySearchRenderer(
     effectiveMode,
     fetchPreview,
+    { interactive: picker },
   );
   const parsedInputs = options.input
     ? parseTags(options.input as string[])
@@ -235,6 +237,10 @@ export const workflowHistorySearchCommand = withRemoteOptions(
       "Filter failed runs",
       "swamp workflow history search --filter 'status == \"failed\"'",
     )
+    .example(
+      "Failed runs that no approval rejected",
+      "swamp workflow history search --filter 'status == \"failed\" && !approvalRejected'",
+    )
     .arguments("[query:string]")
     .option(
       "--repo-dir <dir:string>",
@@ -251,6 +257,8 @@ export const workflowHistorySearchCommand = withRemoteOptions(
     )
     .option(
       "--filter <expression:string>",
-      "Filter results with a CEL expression over run metadata (inputs, tags, status, timing)",
+      "Filter results with a CEL expression over run metadata (inputs, tags, status, timing, approvalRejected)",
     ),
 ).action(workflowHistorySearchAction);
+
+withStdinJsonFallback(workflowHistorySearchCommand);

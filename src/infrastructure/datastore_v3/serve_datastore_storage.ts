@@ -33,13 +33,22 @@ import {
 import {
   CHUNK_BYTES,
   type PrefetchingStorage,
+  type PrefetchReport,
 } from "../../domain/datastore_v3/chunk_store.ts";
 import { UserError } from "../../domain/errors.ts";
 import {
   FileSystemStorage,
   type FileSystemStorageOptions,
 } from "../persistence/fs_datastore_storage.ts";
-import type { ServeDatastoreClient } from "./serve_datastore_client.ts";
+import type { DecodedChunkBatch } from "./chunk_ingest.ts";
+import {
+  ChunkBatchUnsupportedError,
+  type ServeDatastoreClient,
+} from "./serve_datastore_client.ts";
+import {
+  ServeRateLimitedError,
+  ServeUnreachableError,
+} from "./serve_upstream_errors.ts";
 
 export const SERVE_STORAGE_UNSUPPORTED_CODE =
   "datastore_v3_serve_storage_unsupported";
@@ -57,10 +66,21 @@ export class ServeStorageUnsupportedError extends UserError {
   }
 }
 
-type ChunkClient = Pick<
-  ServeDatastoreClient,
-  "hasChunks" | "getChunk" | "putChunk" | "namespace"
->;
+type ChunkClient =
+  & Pick<
+    ServeDatastoreClient,
+    "hasChunks" | "getChunk" | "putChunk" | "namespace"
+  >
+  & Partial<Pick<ServeDatastoreClient, "getChunks" | "takesChunkBatch">>;
+
+export interface BatchReadingStorage {
+  /** undefined when the other side has no batch read */
+  getMany(
+    namespace: string,
+    hashes: readonly string[],
+    signal: AbortSignal,
+  ): Promise<DecodedChunkBatch | undefined>;
+}
 
 export class ServeChunkStorage implements DatastoreStorage {
   readonly contract = STORAGE_CONTRACT;
@@ -105,6 +125,27 @@ export class ServeChunkStorage implements DatastoreStorage {
     return await this.#client.getChunk(sha256, signal);
   }
 
+  async getMany(
+    namespace: string,
+    hashes: readonly string[],
+    signal: AbortSignal,
+  ): Promise<DecodedChunkBatch | undefined> {
+    signal.throwIfAborted();
+    const client = this.#client;
+    if (
+      !this.#bound(namespace) || client.getChunks === undefined ||
+      client.takesChunkBatch?.() !== true
+    ) {
+      return undefined;
+    }
+    try {
+      return await client.getChunks(hashes, signal);
+    } catch (error) {
+      if (error instanceof ChunkBatchUnsupportedError) return undefined;
+      throw error;
+    }
+  }
+
   list(_namespace: string, signal: AbortSignal): AsyncIterable<StoredChunk> {
     return {
       [Symbol.asyncIterator]() {
@@ -146,6 +187,18 @@ export function storageNamespaceOf(namespace: string): string {
 }
 
 const PREFETCH_CONCURRENCY = 8;
+/** hashes per batch read; serve caps the bytes and defers the rest */
+export const PREFETCH_BATCH_HASHES = 128;
+/** tries for a chunk serve refused with 429 because its chunk slots were full */
+export const PREFETCH_ATTEMPTS = 3;
+/** chunks, or batch reads, failing in a row before the prefetch gives up on serve */
+export const PREFETCH_STOP_AFTER = 3;
+const PREFETCH_RETRY_MS = 200;
+/**
+ * how long a batch's report that a chunk is missing answers its reads, so a
+ * page that fails before releaseFetched never hides a chunk for long
+ */
+export const MISSING_CHUNK_MEMORY_MS = 60_000;
 
 export class CachedServeStorage extends FileSystemStorage
   implements PrefetchingStorage {
@@ -153,6 +206,9 @@ export class CachedServeStorage extends FileSystemStorage
   readonly #offline: () => boolean;
   /** chunks read from serve and not since stored here, by namespace */
   readonly #fetched = new Map<string, Set<string>>();
+  /** chunks a batch read reported missing, by namespace, with when it said so */
+  readonly #missing = new Map<string, Map<string, number>>();
+  readonly #now: () => number;
 
   constructor(
     cacheRoot: string,
@@ -163,11 +219,33 @@ export class CachedServeStorage extends FileSystemStorage
        * storing content never waits on serve
        */
       readonly offline?: () => boolean;
+      readonly now?: () => number;
     } = {},
   ) {
     super(cacheRoot, options);
     this.#remote = remote;
     this.#offline = options.offline ?? (() => false);
+    this.#now = options.now ?? Date.now;
+  }
+
+  #noteMissing(namespace: string, sha256: string): void {
+    let missing = this.#missing.get(namespace);
+    if (missing === undefined) {
+      this.#missing.set(namespace, missing = new Map());
+    }
+    missing.set(sha256, this.#now());
+  }
+
+  #forgetMissing(namespace: string, sha256: string): void {
+    this.#missing.get(namespace)?.delete(sha256);
+  }
+
+  #knownMissing(namespace: string, sha256: string): boolean {
+    const at = this.#missing.get(namespace)?.get(sha256);
+    if (at === undefined) return false;
+    if (this.#now() - at < MISSING_CHUNK_MEMORY_MS) return true;
+    this.#forgetMissing(namespace, sha256);
+    return false;
   }
 
   override async has(
@@ -188,26 +266,72 @@ export class CachedServeStorage extends FileSystemStorage
     namespace: string,
     hashes: readonly string[],
     signal: AbortSignal,
-  ): Promise<void> {
-    if (this.#offline()) return;
+  ): Promise<PrefetchReport> {
+    const report: PrefetchReport = {
+      requested: 0,
+      fetched: 0,
+      retries: 0,
+      failed: 0,
+    };
+    if (this.#offline()) return report;
     let local: Set<string>;
     try {
       local = await super.has(namespace, hashes, signal);
     } catch {
-      return;
+      return report;
     }
-    const rest = hashes.filter((hash) => !local.has(hash));
+    let rest = hashes.filter((hash) => !local.has(hash));
+    report.requested = rest.length;
+    const remote = this.#remote as Partial<BatchReadingStorage>;
+    if (remote.getMany !== undefined && rest.length > 0) {
+      const left = await this.#prefetchBatches(
+        remote as BatchReadingStorage,
+        namespace,
+        rest,
+        signal,
+        report,
+      );
+      if (left === "stop") return report;
+      rest = left;
+    }
     let next = 0;
-    let failed = false;
-    const worker = async () => {
-      while (next < rest.length && !failed && !signal.aborted) {
-        const hash = rest[next++];
+    let failingInARow = 0;
+    let unreachable = false;
+    const fetchOne = async (
+      hash: string,
+    ): Promise<"fetched" | "failed" | "unreachable"> => {
+      for (let attempt = 1;; attempt++) {
         try {
           await this.get(namespace, hash, signal);
-        } catch {
-          // A hung serve would cost every chunk a timeout: stop, and the read
-          // that needs a chunk fetches it and reports why.
-          failed = true;
+          return "fetched";
+        } catch (error) {
+          if (error instanceof ServeUnreachableError) return "unreachable";
+          if (
+            !(error instanceof ServeRateLimitedError) ||
+            attempt >= PREFETCH_ATTEMPTS || signal.aborted
+          ) {
+            return "failed";
+          }
+          report.retries++;
+          await abortableDelay(PREFETCH_RETRY_MS * attempt, signal);
+        }
+      }
+    };
+    const worker = async () => {
+      // one bad chunk never ends the prefetch; an unreachable serve or a run of
+      // failures does, so a hung serve costs one timeout, not one per chunk
+      while (
+        next < rest.length && !unreachable &&
+        failingInARow < PREFETCH_STOP_AFTER && !signal.aborted
+      ) {
+        const outcome = await fetchOne(rest[next++]);
+        if (outcome === "fetched") {
+          report.fetched++;
+          failingInARow = 0;
+        } else {
+          report.failed++;
+          failingInARow++;
+          if (outcome === "unreachable") unreachable = true;
         }
       }
     };
@@ -217,6 +341,123 @@ export class CachedServeStorage extends FileSystemStorage
         worker,
       ),
     );
+    return report;
+  }
+
+  /**
+   * fetches in batches, many chunks per round trip; returns the hashes still
+   * to fetch one at a time (all of them when serve has no batch read), or
+   * stop when serve is unreachable or failing
+   */
+  async #prefetchBatches(
+    remote: BatchReadingStorage,
+    namespace: string,
+    hashes: readonly string[],
+    signal: AbortSignal,
+    report: PrefetchReport,
+  ): Promise<string[] | "stop"> {
+    const queue = [...hashes];
+    const singly: string[] = [];
+    let unsupported = false;
+    let stop = false;
+    let failingInARow = 0;
+    const fetchBatch = async (
+      batch: string[],
+    ): Promise<DecodedChunkBatch | undefined | "failed"> => {
+      for (let attempt = 1;; attempt++) {
+        try {
+          return await remote.getMany(namespace, batch, signal);
+        } catch (error) {
+          if (error instanceof ServeUnreachableError) {
+            stop = true;
+            return "failed";
+          }
+          if (
+            !(error instanceof ServeRateLimitedError) ||
+            attempt >= PREFETCH_ATTEMPTS || signal.aborted
+          ) {
+            return "failed";
+          }
+          report.retries++;
+          await abortableDelay(PREFETCH_RETRY_MS * attempt, signal);
+        }
+      }
+    };
+    const worker = async () => {
+      while (
+        queue.length > 0 && !unsupported && !stop &&
+        failingInARow < PREFETCH_STOP_AFTER && !signal.aborted
+      ) {
+        const batch = queue.splice(0, PREFETCH_BATCH_HASHES);
+        const result = await fetchBatch(batch);
+        if (result === undefined) {
+          unsupported = true;
+          for (const hash of batch) singly.push(hash);
+          return;
+        }
+        report.batches = (report.batches ?? 0) + 1;
+        if (result === "failed") {
+          // read one at a time later, unless serve stopped
+          for (const hash of batch) singly.push(hash);
+          failingInARow++;
+          continue;
+        }
+        if (result.chunks.size === 0 && result.deferred.length > 0) {
+          // a serve that only defers would loop: read these one at a time
+          for (const hash of result.deferred) singly.push(hash);
+          for (const hash of result.undecided) singly.push(hash);
+          failingInARow++;
+          continue;
+        }
+        failingInARow = 0;
+        for (const [sha256, bytes] of result.chunks) {
+          try {
+            await this.#keepFetched(namespace, sha256, bytes, signal);
+            report.fetched++;
+          } catch {
+            // its read fetches it again and reports why
+            report.failed++;
+          }
+        }
+        for (const hash of result.deferred) queue.push(hash);
+        // a shared vouch budget may run out: each of these gets its own read
+        for (const hash of result.undecided) singly.push(hash);
+        report.missing = (report.missing ?? 0) + result.missing.length;
+        // read singly, each would only be told the same until the page ends
+        for (const hash of result.missing) this.#noteMissing(namespace, hash);
+      }
+    };
+    await Promise.all(
+      Array.from(
+        {
+          length: Math.min(
+            PREFETCH_CONCURRENCY,
+            Math.ceil(queue.length / PREFETCH_BATCH_HASHES),
+          ),
+        },
+        worker,
+      ),
+    );
+    if (stop || failingInARow >= PREFETCH_STOP_AFTER) {
+      report.failed += queue.length;
+      return "stop";
+    }
+    return unsupported ? queue.concat(singly) : singly;
+  }
+
+  async #keepFetched(
+    namespace: string,
+    sha256: string,
+    bytes: Uint8Array,
+    signal: AbortSignal,
+  ): Promise<void> {
+    await super.put(namespace, sha256, bytes, signal);
+    this.#forgetMissing(namespace, sha256);
+    let fetched = this.#fetched.get(namespace);
+    if (fetched === undefined) {
+      this.#fetched.set(namespace, fetched = new Set());
+    }
+    fetched.add(sha256);
   }
 
   override async get(
@@ -226,15 +467,11 @@ export class CachedServeStorage extends FileSystemStorage
   ): Promise<Uint8Array | null> {
     const local = await super.get(namespace, sha256, signal);
     if (local !== null || this.#offline()) return local;
+    if (this.#knownMissing(namespace, sha256)) return null;
     const bytes = await this.#remote.get(namespace, sha256, signal);
     // The client checked the bytes' hash; keep them for the next read.
     if (bytes !== null) {
-      await super.put(namespace, sha256, bytes, signal);
-      let fetched = this.#fetched.get(namespace);
-      if (fetched === undefined) {
-        this.#fetched.set(namespace, fetched = new Set());
-      }
-      fetched.add(sha256);
+      await this.#keepFetched(namespace, sha256, bytes, signal);
     }
     return bytes;
   }
@@ -246,6 +483,7 @@ export class CachedServeStorage extends FileSystemStorage
     signal: AbortSignal,
   ): Promise<void> {
     this.#fetched.get(namespace)?.delete(sha256);
+    this.#forgetMissing(namespace, sha256);
     await super.put(namespace, sha256, bytes, signal);
   }
 
@@ -266,6 +504,7 @@ export class CachedServeStorage extends FileSystemStorage
       ...stage,
       put: (sha256, bytes, signal) => {
         this.#fetched.get(namespace)?.delete(sha256);
+        this.#forgetMissing(namespace, sha256);
         return stage.put(sha256, bytes, signal);
       },
     };
@@ -273,10 +512,11 @@ export class CachedServeStorage extends FileSystemStorage
 
   /**
    * removes the chunks read from serve once the files made from them are
-   * durable: serve keeps them, so a later read fetches again. A chunk this
-   * checkout stored itself (its own commits, sent or not) is never removed
+   * durable, and forgets which ones a batch reported missing, so a later read
+   * asks serve again; a chunk this checkout stored itself is never removed
    */
   async releaseFetched(signal: AbortSignal): Promise<void> {
+    this.#missing.clear();
     for (const [namespace, hashes] of this.#fetched) {
       for (const sha256 of [...hashes]) {
         signal.throwIfAborted();
@@ -285,4 +525,16 @@ export class CachedServeStorage extends FileSystemStorage
       }
     }
   }
+}
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, ms);
+    function done() {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    }
+    signal.addEventListener("abort", done, { once: true });
+  });
 }

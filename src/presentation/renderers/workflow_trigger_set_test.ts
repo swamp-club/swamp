@@ -109,6 +109,18 @@ Deno.test("renderWorkflowTriggerSet: log mode prints the catch-up policy when se
   assertStringIncludes(catchUp[0], "latest (max delay 6h)");
 });
 
+Deno.test("renderWorkflowTriggerSet: log mode prints the time zone when set", () => {
+  const lines = captureLog(() =>
+    renderWorkflowTriggerSet("log", {
+      workflowName: "daily-report",
+      entry: { schedule: "0 7 * * *", timezone: "Europe/Berlin" },
+    })
+  );
+  const zone = lines.filter((l) => l.includes("time zone:"));
+  assertEquals(zone.length, 1);
+  assertStringIncludes(zone[0], "Europe/Berlin");
+});
+
 Deno.test("renderWorkflowTriggerSet: log mode prints no catch-up line without a policy", () => {
   const lines = captureLog(() =>
     renderWorkflowTriggerSet("log", {

@@ -25,11 +25,14 @@ jobs:
         with:
           filters: |
             core:
+              - 'src/cli/**'
               - 'src/domain/**'
               - 'src/infrastructure/**'
               - 'src/libswamp/**'
               - 'src/serve/**'
               - 'src/worker/**'
+              - 'packages/client/**'
+              - 'packages/extension-scoring/**'
             ci:
               - '.github/workflows/**'
               # Local composite actions, e.g. the adversarial review's prompt
@@ -321,7 +324,7 @@ jobs:
           fi
           head_sha="${{ github.event.pull_request.head.sha }}"
           domain_changes=$(gh api "repos/${{ github.repository }}/compare/${approved_sha}...${head_sha}" \
-            --jq '[.files[].filename | select(test("^src/(domain|infrastructure|libswamp|serve|worker)/"))] | length' 2>/dev/null) || domain_changes=1
+            --jq '[.files[].filename | select(test("^(src/(cli|domain|infrastructure|libswamp|serve|worker)|packages/(client|extension-scoring))/"))] | length' 2>/dev/null) || domain_changes=1
           if [ "$domain_changes" -gt 0 ]; then
             echo "skip=false" >> "$GITHUB_OUTPUT"
           else

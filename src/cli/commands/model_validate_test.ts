@@ -98,6 +98,7 @@ Deno.test({
     assertEquals(
       await runModelValidateAgainst({
         modelName: "my-server",
+        type: "test/server",
         passed: false,
         validations: [
           { name: "schema", passed: false, message: "missing field" },
@@ -116,6 +117,7 @@ Deno.test({
     assertEquals(
       await runModelValidateAgainst({
         modelName: "my-server",
+        type: "test/server",
         passed: true,
         validations: [{ name: "schema", passed: true }],
       }),

@@ -201,3 +201,136 @@ Deno.test("JsonDatastoreSyncRenderer: error event throws UserError", () => {
     "Sync failed",
   );
 });
+
+Deno.test("datastore sync renderers: hydrate reports the files hydrated in log and json modes", async () => {
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (msg: string) => logs.push(msg);
+  const events: DatastoreSyncEvent[] = [
+    { kind: "syncing", mode: "hydrate" },
+    { kind: "completed", data: { mode: "hydrate", filesHydrated: 12 } },
+  ];
+  try {
+    await consumeStream(
+      toStream(events),
+      createDatastoreSyncRenderer("log").handlers(),
+    );
+    assertEquals(logs, [
+      "Hydrating the files this checkout is owed...",
+      "Hydrated 12 files",
+    ]);
+    logs.length = 0;
+    await consumeStream(
+      toStream(events),
+      createDatastoreSyncRenderer("json").handlers(),
+    );
+    assertEquals(logs.length, 1);
+    assertEquals(JSON.parse(logs[0]), { mode: "hydrate", filesHydrated: 12 });
+  } finally {
+    console.log = originalLog;
+  }
+});
+
+Deno.test("LogDatastoreSyncRenderer: names the recorded versions published and dropped", () => {
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (msg: string) => logs.push(msg);
+  try {
+    const renderer = createDatastoreSyncRenderer("log");
+    renderer.handlers().completed({
+      kind: "completed",
+      data: {
+        mode: "push",
+        filesPushed: 4,
+        recordedVersionsPublished: 2,
+        recordedVersionsDropped: 1,
+      },
+    });
+  } finally {
+    console.log = originalLog;
+  }
+  const out = logs.join("\n");
+  assertEquals(out.includes("Published 2 data version(s) left over"), true);
+  assertEquals(out.includes("dropped 1 data version(s)"), true);
+  assertEquals(out.includes("Pushed 4 files"), true);
+});
+
+Deno.test("JsonDatastoreSyncRenderer: carries the recorded version counts", () => {
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (msg: string) => logs.push(msg);
+  try {
+    createDatastoreSyncRenderer("json").handlers().completed({
+      kind: "completed",
+      data: {
+        mode: "sync",
+        filesPulled: 0,
+        filesPushed: 0,
+        recordedVersionsPublished: 3,
+        recordedVersionsDropped: 0,
+        errors: [],
+      },
+    });
+  } finally {
+    console.log = originalLog;
+  }
+  const parsed = JSON.parse(logs[0]);
+  assertEquals(parsed.recordedVersionsPublished, 3);
+  assertEquals(parsed.recordedVersionsDropped, 0);
+});
+
+Deno.test("LogDatastoreSyncRenderer: names the interrupted runs it published", () => {
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (msg: string) => logs.push(msg);
+  try {
+    createDatastoreSyncRenderer("log").handlers().completed({
+      kind: "completed",
+      data: { mode: "push", filesPushed: 0, interruptedRunsPublished: 1 },
+    });
+  } finally {
+    console.log = originalLog;
+  }
+  assertEquals(
+    logs.join("\n").includes("Published what 1 interrupted run(s) left"),
+    true,
+  );
+});
+
+Deno.test("datastore sync renderers: a preview after publishing what earlier runs left reports it, and that nothing else was uploaded", () => {
+  const data = {
+    mode: "push" as const,
+    summary: { total: 2, new: 2, changed: 0, deleted: 0 },
+    recordedVersionsPublished: 3,
+    interruptedRunsPublished: 1,
+  };
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (msg: string) => logs.push(msg);
+  try {
+    createDatastoreSyncRenderer("log").handlers().preview({
+      kind: "preview",
+      data,
+    });
+    createDatastoreSyncRenderer("json").handlers().preview({
+      kind: "preview",
+      data,
+    });
+  } finally {
+    console.log = originalLog;
+  }
+  const out = logs.join("\n");
+  assertEquals(out.includes("Published 3 data version(s) left over"), true);
+  assertEquals(out.includes("Published what 1 interrupted run(s) left"), true);
+  assertEquals(out.includes("nothing else uploaded"), true);
+  assertEquals(out.includes("no data uploaded"), false);
+  const parsed = JSON.parse(logs[logs.length - 1]);
+  assertEquals(
+    [
+      parsed.pushed,
+      parsed.recordedVersionsPublished,
+      parsed.interruptedRunsPublished,
+    ],
+    [false, 3, 1],
+  );
+});

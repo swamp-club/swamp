@@ -25,6 +25,7 @@ import {
   type WorkflowSignalAddress,
   type WorkflowSignalData,
   type WorkflowSignalPendingData,
+  type WorkflowSignalStartedData,
 } from "../../libswamp/workflows/signal.ts";
 import { userErrorFromSwampError } from "../../libswamp/errors.ts";
 import {
@@ -48,6 +49,7 @@ import {
   commandTargetOf,
   DECIDED_ON_SERVE_OPTION_TEXTS,
   requestNewerServerResponse,
+  requireSignalScope,
   resolveServerTokenFromOptions,
   resolveServeUrl,
   ServerResponseError,
@@ -59,7 +61,9 @@ import type {
   WorkflowSignalPendingResponseData,
   WorkflowSignalResponse,
   WorkflowSignalResponseData,
+  WorkflowSignalStartedResponseData,
 } from "../../serve/protocol.ts";
+import { WorkflowSignalReplySchema } from "../../serve/reply_schemas.ts";
 import { SERVER_WAITS_COMMAND } from "../../serve/protocol.ts";
 import {
   IDEMPOTENCY_KEY_FORM,
@@ -68,8 +72,13 @@ import {
   SIGNAL_WORKFLOW_MAX_LENGTH,
   WAIT_KEY_FORM,
 } from "../../domain/workflows/signal_wait.ts";
+import {
+  isWaitScope,
+  WAIT_SCOPE_FORM,
+} from "../../domain/workflows/wait_scope.ts";
 import { normalizeWaitId } from "../../domain/workflows/signal_wait_records.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
+import { escapeControlCharacters } from "../../domain/control_characters.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -92,14 +101,24 @@ export function parseSignalPayload(raw: string): unknown {
 
 export function parseSignalAddress(
   waitId: string | undefined,
-  options: { workflow?: string; key?: string },
+  options: { workflow?: string; key?: string; scope?: string },
 ): WorkflowSignalAddress {
-  const { workflow, key } = options;
+  const { workflow, key, scope } = options;
+  if (scope !== undefined && (workflow === undefined || key === undefined)) {
+    throw new UserError(
+      waitId !== undefined
+        ? "--scope goes with --workflow and --key: a wait ID already names one wait."
+        : "--scope goes with --workflow and --key: it names one item of a key.",
+    );
+  }
+  if (scope !== undefined && !isWaitScope(scope)) {
+    throw new UserError(`--scope must be ${WAIT_SCOPE_FORM}.`);
+  }
   if (waitId !== undefined && workflow === undefined && key === undefined) {
     return { waitId };
   }
   if (waitId === undefined && workflow !== undefined && key !== undefined) {
-    return { workflow, key };
+    return { workflow, key, ...(scope !== undefined ? { scope } : {}) };
   }
   throw new UserError(
     waitId === undefined && workflow === undefined && key === undefined
@@ -128,12 +147,14 @@ export function parseIdempotencyKey(
  * goes through writeOutput, not the logger, so it can be copied as printed.
  * `--quiet` hides it, as it hides the logger's info lines. `commandTarget`
  * is appended to that command in both modes, so it reaches the same
- * repository from another directory.
+ * repository from another directory. `via` says whether serve answered, and so
+ * may act on the run itself after a nested run finished.
  */
 export function renderSignalResult(
   cliCtx: CommandContext,
   result: WorkflowSignalData,
   commandTarget = "",
+  via: "local" | "serve" = "local",
 ): void {
   const data = {
     ...result,
@@ -143,9 +164,21 @@ export function renderSignalResult(
     console.log(JSON.stringify(data));
     return;
   }
+  const resumeCommand = escapeControlCharacters(data.resumeCommand);
+  const resumeHint = data.nestedRuns === "finished" && via === "local"
+    ? `Its nested runs have finished, but swamp serve does not move a parent past a nested run after a local signal. Resume the run: ${resumeCommand}`
+    : `swamp serve resumes the run by itself where auto-resume applies. Otherwise: ${resumeCommand}`;
+  const unreadHint = via === "serve"
+    ? `The server has no copy yet of a nested run the run waits on. swamp serve fetches it where it can, and resumes the run by itself if that run has finished and auto-resume applies. ` +
+      `Otherwise, once it has finished: ${resumeCommand}`
+    : `The run waits on a nested run this host has no copy of, so it cannot tell whether that run finished. ` +
+      `Once it has, resume the run where it is: ${resumeCommand}`;
   if (data.key === undefined) {
     cliCtx.logger
       .info`Signalled step ${data.stepName} in workflow ${data.workflowName}`;
+  } else if (data.scope !== undefined) {
+    cliCtx.logger
+      .info`Signalled step ${data.stepName} in workflow ${data.workflowName}: wait ${data.waitId} holding key ${data.key} for scope ${data.scope}, signal ${data.signal.id}`;
   } else {
     // By key the caller never typed the wait ID, so the line names the wait
     // that took the signal and the receipt.
@@ -155,10 +188,12 @@ export function renderSignalResult(
   if (cliCtx.verbosity === "quiet") return;
   if (data.duplicate) {
     writeOutput(
-      `A signal with this idempotency key was already received at ${data.signal.receivedAt} and settled the wait. This one was not delivered again.` +
+      `A signal with this idempotency key was already received at ${
+        escapeControlCharacters(data.signal.receivedAt)
+      } and settled the wait. This one was not delivered again.` +
         // The reply that was lost is where the sender would have read this.
         (data.awaitingResume
-          ? ` If the run was not resumed since: ${data.resumeCommand}`
+          ? ` If the run was not resumed since: ${resumeCommand}`
           : ""),
     );
     return;
@@ -168,10 +203,12 @@ export function renderSignalResult(
     // it to a wait that was open already. Only the run tells the two apart.
     writeOutput(
       data.awaitingResume
-        ? `The step's wait took the signal while its run was suspended. swamp serve resumes the run by itself where auto-resume applies. Otherwise: ${data.resumeCommand}`
+        ? `The step's wait took the signal while its run was suspended. ${resumeHint}`
         : !data.runRecordAvailable
         ? `The step's wait took the signal. This host has no copy of the run, so it cannot tell whether the run went on by itself. ` +
-          `Check with "swamp workflow waits", and if the run is suspended resume it where it is: ${data.resumeCommand}`
+          `Check with "swamp workflow waits", and if the run is suspended resume it where it is: ${resumeCommand}`
+        : data.nestedRuns === "unread"
+        ? `The step's wait took the signal. ${unreadHint}`
         : "The step took the signal, and its run has nothing to resume: it went on without waiting, or it still waits on something else.",
     );
     return;
@@ -179,11 +216,13 @@ export function renderSignalResult(
   // The step shows as waiting until the resume applies the signal.
   writeOutput(
     data.awaitingResume
-      ? `swamp serve resumes the run by itself where auto-resume applies. Otherwise: ${data.resumeCommand}`
+      ? resumeHint
       : !data.runRecordAvailable
       ? `This host has no copy of the run, so it cannot tell whether the run still waits on something else. ` +
-        `Check with "swamp workflow waits", then resume where the run is: ${data.resumeCommand}`
-      : `The run still waits on something else. Once that settles: ${data.resumeCommand}`,
+        `Check with "swamp workflow waits", then resume where the run is: ${resumeCommand}`
+      : data.nestedRuns === "unread"
+      ? unreadHint
+      : `The run still waits on something else. Once that settles: ${resumeCommand}`,
   );
 }
 
@@ -199,7 +238,16 @@ export function renderPendingSignalResult(
     console.log(JSON.stringify({ ...data, pending: true }));
     return;
   }
-  if (data.key !== undefined && data.workflowName !== undefined) {
+  if (data.heldForRun) {
+    cliCtx.logger
+      .info`Signal ${data.signal.id} is held until the item's busy run ends`;
+  } else if (
+    data.key !== undefined && data.workflowName !== undefined &&
+    data.scope !== undefined
+  ) {
+    cliCtx.logger
+      .info`Signal ${data.signal.id} is held for key ${data.key} and scope ${data.scope} of workflow ${data.workflowName} until ${data.heldUntil}`;
+  } else if (data.key !== undefined && data.workflowName !== undefined) {
     cliCtx.logger
       .info`Signal ${data.signal.id} is held for key ${data.key} of workflow ${data.workflowName} until ${data.heldUntil}`;
   } else {
@@ -209,21 +257,37 @@ export function renderPendingSignalResult(
   if (cliCtx.verbosity === "quiet") return;
   if (data.duplicate) {
     writeOutput(
-      `A signal with this idempotency key was already received at ${data.signal.receivedAt} and is the one held. Nothing more was stored.`,
+      `A signal with this idempotency key was already received at ${
+        escapeControlCharacters(data.signal.receivedAt)
+      } and is the one held. Nothing more was stored.`,
+    );
+    return;
+  }
+  if (data.heldForRun) {
+    writeOutput(
+      "A run that this workflow's signal trigger started holds the item and is busy. It takes the signal when it waits on the key; if it ends without taking it, the signal starts the item's next run.",
     );
     return;
   }
   writeOutput(
-    "No wait holds the key yet. A step that opens its wait by then takes the signal and does not wait; after that the signal is ignored.",
+    `No wait holds the key${
+      data.scope !== undefined ? " for that scope" : ""
+    } yet. A step that opens its wait by then takes the signal and does not wait; after that the signal is ignored.`,
   );
   // A retry after a lost reply is held as a second signal. The wait that
   // last held the key says whether the first one landed.
   const last = data.lastWait;
   if (last?.settledAs === "accepted") {
     writeOutput(
-      `The last wait under the key was settled by ${
-        last.receipt ? `signal ${last.receipt.id}` : "a signal"
-      } at ${last.settledAt}. If this is a retry of a signal sent at about that time, the first one landed and this one is held for the next run.`,
+      `The last wait under the key${
+        data.scope !== undefined ? " for that scope" : ""
+      } was settled by ${
+        last.receipt
+          ? `signal ${escapeControlCharacters(last.receipt.id)}`
+          : "a signal"
+      } at ${
+        escapeControlCharacters(last.settledAt)
+      }. If this is a retry of a signal sent at about that time, the first one landed and this one is held for the next run.`,
     );
   }
 }
@@ -289,12 +353,15 @@ export function remoteSignalPayload(
   return {
     workflow: address.workflow,
     key: address.key,
+    ...(address.scope !== undefined ? { scope: address.scope } : {}),
     payload,
     // This command reads a pending reply; a server holds no signal for a
     // client that does not say so.
     acceptsPending: true,
     // Nor does it answer one with the receipt alone.
     acceptsReceipt: true,
+    // Nor one that tells it the signal started a run.
+    acceptsStarted: true,
     ...keyed,
   };
 }
@@ -319,6 +386,7 @@ export function renderRemoteSignalResult(
       {
         waitId: data.waitId,
         ...(data.key !== undefined ? { key: data.key } : {}),
+        ...(data.scope !== undefined ? { scope: data.scope } : {}),
         workflowId: data.workflowId,
         workflowName: data.workflowName,
         runId: data.runId,
@@ -327,11 +395,15 @@ export function renderRemoteSignalResult(
         signal: data.signal,
         awaitingResume: data.awaitingResume ?? false,
         runRecordAvailable: data.runRecordAvailable ?? false,
+        ...(data.nestedRuns !== undefined
+          ? { nestedRuns: data.nestedRuns }
+          : {}),
         resumeCommand: data.resumeCommand,
         ...(data.taken ? { taken: true as const } : {}),
         ...(data.duplicate ? { duplicate: true as const } : {}),
       },
       commandTarget,
+      "serve",
     );
     return;
   }
@@ -344,7 +416,9 @@ export function renderRemoteSignalResult(
   if (cliCtx.verbosity === "quiet") return;
   if (data.duplicate) {
     writeOutput(
-      `A signal with this idempotency key was already received at ${data.signal.receivedAt} and settled the wait. This one was not delivered again.`,
+      `A signal with this idempotency key was already received at ${
+        escapeControlCharacters(data.signal.receivedAt)
+      } and settled the wait. This one was not delivered again.`,
     );
     return;
   }
@@ -372,12 +446,51 @@ export function renderAcceptedSignalResult(
   if (cliCtx.verbosity === "quiet") return;
   if (data.duplicate) {
     writeOutput(
-      `A signal with this idempotency key was already received at ${data.signal.receivedAt}. Nothing more was done with this one.`,
+      `A signal with this idempotency key was already received at ${
+        escapeControlCharacters(data.signal.receivedAt)
+      }. Nothing more was done with this one.`,
     );
     return;
   }
   writeOutput(
     "The server does not tell this token whether a step was waiting. A step that waits on the key takes the signal; otherwise it is held for a step that opens its wait in time.",
+  );
+}
+
+/**
+ * a signal for a workflow's signal trigger key that started a run of its item;
+ * only serve starts one
+ */
+export function renderStartedSignalResult(
+  cliCtx: CommandContext,
+  data: WorkflowSignalStartedResponseData | WorkflowSignalStartedData,
+  commandTarget = "",
+): void {
+  if (cliCtx.outputMode === "json") {
+    console.log(JSON.stringify({ ...data, started: true }));
+    return;
+  }
+  cliCtx.logger.info`Signal ${data.signal.id} started run ${data.runId}`;
+  if (cliCtx.verbosity === "quiet") return;
+  writeOutput(
+    data.duplicate
+      ? `A signal with this idempotency key already started run ${
+        escapeControlCharacters(data.runId)
+      } of workflow ${
+        escapeControlCharacters(data.workflowName)
+      }. Nothing more was done with this one.`
+      : `No run of workflow ${
+        escapeControlCharacters(data.workflowName)
+      } was waiting on key ${escapeControlCharacters(data.key)}${
+        data.scope !== undefined
+          ? ` for scope ${JSON.stringify(escapeControlCharacters(data.scope))}`
+          : ""
+      }, so the signal started run ${escapeControlCharacters(data.runId)}.`,
+  );
+  writeOutput(
+    `Follow it: swamp workflow history get ${
+      escapeControlCharacters(data.runId)
+    }${commandTarget}`,
   );
 }
 
@@ -449,6 +562,10 @@ export const workflowSignalCommand = withRemoteOptions(
       `swamp workflow signal --workflow release --key release-verdict --payload '{"verdict":"ship"}'`,
     )
     .example(
+      "Answer the wait of one item, when runs wait on a key once per item",
+      `swamp workflow signal --workflow change --key approved --scope CHG-1042 --payload '{"verdict":"ship"}'`,
+    )
+    .example(
       "Answer a wait a server holds",
       `swamp workflow signal 6f1c0a52-3f0e-4c4b-9d53-2f6a7c1e8b90 --payload '{"verdict":"ship"}' --server wss://swamp.example.com`,
     )
@@ -467,7 +584,11 @@ export const workflowSignalCommand = withRemoteOptions(
     )
     .option(
       "--key <key:string>",
-      "With --workflow, in place of a wait ID: the key a wait_for_signal step declares. A step that sets acceptEarly holds a signal sent before its wait opens",
+      "With --workflow, in place of a wait ID: the key a wait_for_signal step declares. A step that sets acceptEarly holds a signal sent before its wait opens. Through --server, a key the workflow's signal trigger declares starts a run when none is waiting",
+    )
+    .option(
+      "--scope <value:string>",
+      "With --key, the item to signal, when the step sets scope: the value the run was given for the input the step names. Write --scope=<value> for one that starts with a dash",
     )
     .option(
       "--payload <json:string>",
@@ -489,6 +610,7 @@ export const workflowSignalCommand = withRemoteOptions(
     const address = parseSignalAddress(waitId, {
       workflow: options.workflow as string | undefined,
       key: options.key as string | undefined,
+      scope: options.scope as string | undefined,
     });
     const idempotencyKey = parseIdempotencyKey(
       options.idempotencyKey as string | undefined,
@@ -498,6 +620,9 @@ export const workflowSignalCommand = withRemoteOptions(
     if (server) {
       const named = remoteSignalPayload(address, payload, idempotencyKey);
       const token = await resolveServerTokenFromOptions(server, options);
+      if ("workflow" in named && named.scope !== undefined) {
+        await requireSignalScope({ server, token });
+      }
       let response: WorkflowSignalResponse;
       try {
         response = await requestNewerServerResponse<WorkflowSignalResponse>(
@@ -505,6 +630,7 @@ export const workflowSignalCommand = withRemoteOptions(
           "waitId" in named ? "signals" : "signalling by workflow and key",
           { server, token },
           { type: "workflow.signal", payload: named },
+          WorkflowSignalReplySchema,
         );
       } catch (error) {
         throw remoteSignalUserError(error, commandTargetOf(options));
@@ -515,6 +641,14 @@ export const workflowSignalCommand = withRemoteOptions(
       }
       if (response.accepted !== undefined) {
         renderAcceptedSignalResult(cliCtx, response.accepted);
+        return;
+      }
+      if (response.started !== undefined) {
+        renderStartedSignalResult(
+          cliCtx,
+          response.started,
+          commandTargetOf(options),
+        );
         return;
       }
       // A reply of a kind added since this build has none of them.
@@ -556,6 +690,10 @@ export const workflowSignalCommand = withRemoteOptions(
         },
         pending: (e) => {
           renderPendingSignalResult(cliCtx, e.data);
+        },
+        // This command builds its deps without startRun, so none arrives.
+        started: (e) => {
+          renderStartedSignalResult(cliCtx, e.data);
         },
         error: (e) => {
           throw signalUserError(e.error);

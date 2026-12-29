@@ -22,6 +22,7 @@ import { createLibSwampContext } from "../libswamp/context.ts";
 import type { ModelDeleteDeps } from "../libswamp/models/delete.ts";
 import { Definition } from "../domain/definitions/definition.ts";
 import type { DataRecord } from "../domain/data/data_record.ts";
+import { coerceModelType } from "../domain/models/model_type.ts";
 import { SERVER_TOKEN_MODEL_TYPE } from "../domain/models/access/server_token_model.ts";
 import { TOKEN_SECRETS_VAULT_NAME } from "../domain/vaults/control_plane_vault_provider.ts";
 import {
@@ -150,7 +151,8 @@ function harness(opts: {
       definitionRepo: {
         findByName: (type, name) =>
           Promise.resolve(
-            type.normalized === SERVER_TOKEN_MODEL_TYPE.normalized &&
+            coerceModelType(type).normalized ===
+                SERVER_TOKEN_MODEL_TYPE.normalized &&
               owner?.name === name
               ? owner
               : null,

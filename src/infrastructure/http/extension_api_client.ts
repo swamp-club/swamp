@@ -20,6 +20,7 @@
 import { UserError } from "../../domain/errors.ts";
 import type { ExtensionContentMetadata } from "../../domain/extensions/extension_content.ts";
 import { parseRegistryAcceptances } from "../../domain/extensions/registry_acceptances.ts";
+import { isValidMinimumSwampVersion } from "../../domain/extensions/minimum_swamp_version.ts";
 import {
   RegistryServerError,
   RegistryUnavailableError,
@@ -33,6 +34,8 @@ import {
   mergeIdentityHeaders,
 } from "./client_identity.ts";
 import type { Fetcher } from "./recording_fetcher.ts";
+import { refusedRedirectError } from "./refused_redirect.ts";
+import { isRedirectStatus } from "../../domain/auth/server_url.ts";
 import {
   hasCredential,
   rateLimitError,
@@ -75,8 +78,11 @@ export interface PushMetadata {
   binaries?: string[];
   channel?: string;
   license?: string;
+  minSwampVersion?: string;
   /** The registry only accepts explicit private intent; public is omitted. */
   visibility?: "private";
+  /** the registry can sign Content-Length into the upload URL from it */
+  archiveSize?: number;
 }
 
 export type ExtensionVisibility = "public" | "private";
@@ -156,6 +162,8 @@ export interface LatestVersionDetail {
   publishedAt: string;
   channel?: string;
   license?: string | null;
+  /** the version's declared minimum swamp; absent when none or not well formed */
+  minSwampVersion?: string;
   contentMetadata: ExtensionContentMetadata | null;
 }
 
@@ -279,6 +287,8 @@ export interface VersionEntry {
   /** Set when the version is yanked; an older registry omits it. */
   yankedAt?: string | null;
   yankReason?: string | null;
+  /** undefined when the answer did not carry a readable list */
+  dependencies?: string[];
 }
 
 export interface ListVersionsResponse {
@@ -298,6 +308,8 @@ export class ExtensionApiClient {
   ) {}
 
   private readonly retryOutcomes = new WeakMap<Response, RetryOutcome>();
+  // a buffered response is rebuilt and loses its url, which errors still name
+  private readonly responseUrls = new WeakMap<Response, string>();
 
   async getLatestVersion(
     name: string,
@@ -331,6 +343,7 @@ export class ExtensionApiClient {
   async getLatestVersionDetail(
     name: string,
     apiKey?: string,
+    signal?: AbortSignal,
   ): Promise<LatestVersionDetail | null> {
     const encodedName = encodeURIComponent(name);
     const headers = apiKey ? this.authHeaders(apiKey) : {};
@@ -339,6 +352,7 @@ export class ExtensionApiClient {
       {
         method: "GET",
         headers,
+        ...(signal ? { signal } : {}),
       },
     );
 
@@ -361,6 +375,12 @@ export class ExtensionApiClient {
         // Printed by `extension info`, so cleaned where it enters.
         ? { license: registryReason(detail.license) }
         : {}),
+      // printed by `extension info`; the release-version form also keeps
+      // registry text that is not one from reaching the terminal
+      ...(typeof detail.minSwampVersion === "string" &&
+          isValidMinimumSwampVersion(detail.minSwampVersion)
+        ? { minSwampVersion: detail.minSwampVersion }
+        : {}),
       contentMetadata: {
         models: detail.models ?? [],
         extensions: detail.extensions ?? [],
@@ -369,6 +389,8 @@ export class ExtensionApiClient {
         datastores: detail.datastores ?? [],
         reports: detail.reports ?? [],
         webhooks: detail.webhooks ?? [],
+        auditSinks: detail.auditSinks ?? [],
+        ...(detail.eventSources ? { eventSources: detail.eventSources } : {}),
         skills: detail.skills ?? [],
         ...(acceptances ? { acceptances } : {}),
       },
@@ -462,6 +484,7 @@ export class ExtensionApiClient {
   async searchExtensions(
     params: ExtensionSearchParams,
     apiKey?: string,
+    signal?: AbortSignal,
   ): Promise<ExtensionSearchResponse> {
     const qs = new URLSearchParams();
     if (params.q) qs.set("q", params.q);
@@ -481,7 +504,11 @@ export class ExtensionApiClient {
     const path = `/api/v1/extensions/search${query ? `?${query}` : ""}`;
     const headers = apiKey ? this.authHeaders(apiKey) : {};
 
-    const res = await this.fetch(path, { method: "GET", headers });
+    const res = await this.fetch(path, {
+      method: "GET",
+      headers,
+      ...(signal ? { signal } : {}),
+    });
     await this.checkResponse(res);
     return await res.json();
   }
@@ -853,6 +880,51 @@ export class ExtensionApiClient {
     return listed;
   }
 
+  async getVersion(
+    name: string,
+    version: string,
+    apiKey?: string,
+  ): Promise<VersionEntry | null> {
+    const encodedName = encodeURIComponent(name);
+    const encodedVersion = encodeURIComponent(version);
+    const path = `/api/v1/extensions/${encodedName}@${encodedVersion}`;
+    const headers = apiKey ? this.authHeaders(apiKey) : {};
+    const res = await this.fetch(path, { method: "GET", headers });
+
+    if (res.status === 404) {
+      await res.body?.cancel();
+      return null;
+    }
+
+    await this.checkResponse(res);
+    const data = await res.json().catch(() => null);
+    const entry = data?.version;
+    // a missing answer must never read as not published
+    if (
+      typeof entry !== "object" || entry === null ||
+      entry.version !== version || typeof entry.channel !== "string"
+    ) {
+      throw new RegistryUnavailableError(
+        `The answer from ${this.serverUrl} (GET ${
+          describeRequestTarget(path)
+        }) did not describe version ${version} of ${name}. A proxy or an older registry may be answering; retry, or check the registry URL.`,
+      );
+    }
+    return {
+      version: entry.version,
+      channel: entry.channel,
+      publishedAt: typeof entry.publishedAt === "string"
+        ? entry.publishedAt
+        : "",
+      yankedAt: entry.yankedAt ?? null,
+      // printed by push and promote, so cleaned where it enters
+      yankReason: registryReason(entry.yankReason),
+      ...(isStringArray(entry.dependencies)
+        ? { dependencies: [...entry.dependencies] }
+        : {}),
+    };
+  }
+
   private authHeaders(apiKey: string): Record<string, string> {
     return { "x-api-key": apiKey };
   }
@@ -867,6 +939,7 @@ export class ExtensionApiClient {
     }
 
     let serverMessage = body;
+    let serverCode: string | undefined;
     const contentType = res.headers.get("content-type") ?? "";
     if (
       contentType.includes("text/html") || body.trimStart().startsWith("<!")
@@ -878,6 +951,13 @@ export class ExtensionApiClient {
         const parsed = JSON.parse(body);
         if (parsed.message) serverMessage = parsed.message;
         if (parsed.error) serverMessage = parsed.error;
+        // only a short snake_case code passes, so a registry cannot inject text
+        if (
+          typeof parsed.code === "string" &&
+          /^[a-z][a-z0-9_]{0,63}$/.test(parsed.code)
+        ) {
+          serverCode = parsed.code;
+        }
         // A refusal may carry why in `reason`, as a yank's does. Some
         // already repeat it inside `error`, so it is added only when missing.
         const reason = registryReason(parsed.reason);
@@ -905,23 +985,24 @@ export class ExtensionApiClient {
     }
 
     if (res.status === 409) {
-      throw new UserError(serverMessage);
+      throw new UserError(serverMessage, serverCode);
     }
 
     if (res.status === 422) {
-      throw new UserError(serverMessage);
+      throw new UserError(serverMessage, serverCode);
     }
 
     const retried = retriedSuffix(this.retryOutcomes.get(res));
+    const responseUrl = this.responseUrls.get(res) ?? res.url;
     if (res.status >= 500) {
       throw new RegistryServerError({
         status: res.status,
         retried,
         serverMessage,
-        url: res.url || undefined,
+        url: responseUrl || undefined,
       });
     }
-    const endpoint = res.url ? ` [${res.url}]` : "";
+    const endpoint = responseUrl ? ` [${responseUrl}]` : "";
     throw new UserError(
       `Extension API error (HTTP ${res.status}${retried}): ${serverMessage}${endpoint}`,
     );
@@ -933,11 +1014,28 @@ export class ExtensionApiClient {
     // per-call x-api-key or Authorization override the constructor identity
     const headers = mergeIdentityHeaders(this.identity, init.headers);
     const doFetch = this.options.fetch ?? globalThis.fetch;
+    const buffered = (init.method ?? "GET").toUpperCase() === "GET";
+    // a followed redirect would carry the key to whatever host it names
+    const refuseRedirect = init.redirect === undefined &&
+      hasCredential(headers);
+    const redirect = refuseRedirect ? "manual" : init.redirect;
+    let responseUrl = "";
     try {
       // Each attempt gets its own timeout, combined with the caller's
       // signal, so a retry wait never eats into the next request's budget.
       const { response: res, outcome } = await fetchWithTransientRetry(
-        (signal) => doFetch(url, { ...init, headers, signal }),
+        async (signal) => {
+          const res = await doFetch(url, {
+            ...init,
+            headers,
+            signal,
+            ...(redirect ? { redirect } : {}),
+          });
+          responseUrl = res.url;
+          if (!buffered) return res;
+          // read inside the attempt so a connection lost mid-body is retried
+          return await bufferResponse(res);
+        },
         {
           method: init.method,
           target: describeRequestTarget(path),
@@ -945,6 +1043,16 @@ export class ExtensionApiClient {
           sleep: this.options.sleep,
         },
       );
+      if (refuseRedirect && isRedirectStatus(res.status)) {
+        await res.body?.cancel();
+        throw refusedRedirectError(
+          this.serverUrl,
+          init.method ?? "GET",
+          path,
+          res.status,
+          res.headers.get("location"),
+        );
+      }
       if (res.status === 429) {
         throw new RegistryUnavailableError(
           rateLimitError({
@@ -954,6 +1062,7 @@ export class ExtensionApiClient {
         );
       }
       this.retryOutcomes.set(res, outcome);
+      if (responseUrl) this.responseUrls.set(res, responseUrl);
       return res;
     } catch (error) {
       if (error instanceof UserError) throw error;
@@ -995,6 +1104,21 @@ export class ExtensionApiClient {
   }
 }
 
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
+async function bufferResponse(res: Response): Promise<Response> {
+  const init = {
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+  };
+  if (NULL_BODY_STATUSES.has(res.status)) {
+    await res.body?.cancel();
+    return new Response(null, init);
+  }
+  return new Response(await res.arrayBuffer(), init);
+}
+
 async function readArchiveBody(
   res: Response,
   label: string,
@@ -1034,4 +1158,8 @@ async function readArchiveBody(
     offset += chunk.byteLength;
   }
   return bytes;
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((v) => typeof v === "string");
 }

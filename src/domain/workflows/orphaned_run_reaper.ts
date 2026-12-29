@@ -35,6 +35,7 @@ import {
   type WorkflowRunId,
 } from "./workflow_id.ts";
 import type { UnreadableRun } from "./unreadable_run_record.ts";
+import { trackerStatusForRun } from "./tracker_status.ts";
 import { WorkflowRun } from "./workflow_run.ts";
 
 const logger = getSwampLogger(["workflows", "orphaned-runs"]);
@@ -82,7 +83,8 @@ export async function reapOrphanedWorkflowRuns(
   let skipped = 0;
 
   for (const { run, workflowId } of runs) {
-    if (run.status !== "running") continue;
+    // a suspended one is passed only when a shutdown cut work of it off
+    if (run.status !== "running" && run.status !== "suspended") continue;
 
     const tracked = trackerLookup(run.id);
     // a row of one instance against a record another instance now owns says
@@ -441,11 +443,17 @@ export interface RunRecordStore {
   listWorkflowIds(): Promise<WorkflowId[]>;
 }
 
+/** thisWorkflowOnly reads the row's own workflow, never every run directory */
+export type RunRecordLookup = (
+  row: Pick<ActiveRun, "id" | "workflowName">,
+  options?: { thisWorkflowOnly?: boolean },
+) => Promise<RunRecord | null>;
+
 export function runRecordFinder(
   runRepo: RunRecordStore,
   workflowRepo: Pick<WorkflowRepository, "findByName">,
-): (row: ActiveRun) => Promise<RunRecord | null> {
-  return async (row) => {
+): RunRecordLookup {
+  return async (row, options) => {
     const runId = createWorkflowRunId(row.id);
     const workflow = row.workflowName
       ? await workflowRepo.findByName(row.workflowName)
@@ -454,6 +462,7 @@ export function runRecordFinder(
       const run = await runRepo.findById(workflow.id, runId);
       if (run) return { run, workflowId: workflow.id };
     }
+    if (options?.thisWorkflowOnly) return null;
     // listed afresh for each miss, never from a snapshot: a record arriving
     // meanwhile must not have its row settled as missing
     for (const workflowId of await runRepo.listWorkflowIds()) {
@@ -465,6 +474,12 @@ export function runRecordFinder(
   };
 }
 
+function rowContradictsRecord(row: ActiveRun, run: WorkflowRun): boolean {
+  if (run.status === "succeeded" || run.status === "cancelled") return true;
+  // a failed run can be retried, which hands its suspended row over
+  return run.status === "failed" && row.status === "interrupted";
+}
+
 /**
  * safe while other swamp processes run: an interrupted row is never taken back
  * by its owner and only its record decides; a row whose record is still running
@@ -472,28 +487,47 @@ export function runRecordFinder(
  */
 export async function settleInterruptedWorkflowRows(
   runTracker: RunTrackerRepository,
-  findRecord: (row: ActiveRun) => Promise<RunRecord | null>,
+  findRecord: RunRecordLookup,
 ): Promise<number> {
   let settled = 0;
   for (const row of runTracker.findAll()) {
     if (
-      row.runKind !== "workflow" || row.status !== "interrupted" ||
-      row.settled
+      row.runKind !== "workflow" || row.status === "running" ||
+      row.status === "completed"
     ) continue;
+    const unsettled = row.status === "interrupted" && !row.settled;
     let record: RunRecord | null;
     try {
-      record = await findRecord(row);
+      record = await findRecord(row, { thisWorkflowOnly: !unsettled });
     } catch (error) {
       logger.warn(
-        "Could not read the run record of interrupted run {runId}: {error}",
+        "Could not read the run record of {status} run {runId}: {error}",
         {
+          status: row.status,
           runId: row.id,
           error: error instanceof Error ? error.message : String(error),
         },
       );
       continue;
     }
-    if (record?.run.status === "running") continue;
+    if (row.status === "cancelled" || row.status === "failed") {
+      // the commit that would have ended the run failed after its row changed
+      if (record?.run.status === "suspended") {
+        runTracker.reopenSuspended(row.id);
+        settled++;
+      }
+      continue;
+    }
+    if (record !== null && rowContradictsRecord(row, record.run)) {
+      runTracker.closeWithRecord(
+        row.id,
+        trackerStatusForRun(record.run.status),
+        record.run.tags["cancel_reason"],
+      );
+      settled++;
+      continue;
+    }
+    if (!unsettled || record?.run.status === "running") continue;
     runTracker.markSettled(
       row.id,
       record ? "record_settled" : "record_missing",
@@ -647,7 +681,15 @@ export interface MethodRunCancellation {
   readonly closed: ActiveRun[];
   readonly failed: ActiveRun[];
   readonly errors: unknown[];
+  /** left for the process holding the behavior's lock, or the next cancel */
+  readonly deferred: ActiveRun[];
 }
+
+/** null when another process holds the behavior's lock */
+export type TryBehaviorLock = (
+  type: ModelType,
+  modelId: string,
+) => Promise<{ release(): Promise<void> } | null>;
 
 /**
  * a failed read or save is collected, not thrown, so the cancel can still
@@ -657,26 +699,57 @@ export async function cancelOrphanedMethodRuns(
   outputRepo: MethodRunOutputs,
   rows: readonly ActiveRun[],
   reason: string,
+  tryBehaviorLock?: TryBehaviorLock,
 ): Promise<MethodRunCancellation> {
   let match: MethodRunMatch;
   try {
     match = await matchMethodRunOutputs(outputRepo, rows);
   } catch (error) {
-    return { closed: [], failed: [...rows], errors: [error] };
+    return { closed: [], failed: [...rows], errors: [error], deferred: [] };
   }
   const closed = [...match.done];
   const failed: ActiveRun[] = [];
   const errors: unknown[] = [];
+  const deferred: ActiveRun[] = [];
   for (const orphan of match.running) {
     try {
-      await settleOrphanedMethodRun(outputRepo, orphan, reason);
+      if (tryBehaviorLock === undefined) {
+        await settleOrphanedMethodRun(outputRepo, orphan, reason);
+        closed.push(orphan.row);
+        continue;
+      }
+      const lock = await tryBehaviorLock(
+        orphan.type,
+        orphan.output.definitionId,
+      );
+      if (lock === null) {
+        deferred.push(orphan.row);
+        continue;
+      }
+      try {
+        // read again under the lock: another process may have settled it since
+        const current = await matchMethodRunOutputs(outputRepo, [orphan.row]);
+        for (const still of current.running) {
+          await settleOrphanedMethodRun(outputRepo, still, reason);
+        }
+      } finally {
+        await lock.release();
+      }
       closed.push(orphan.row);
     } catch (error) {
       failed.push(orphan.row);
       errors.push(error);
     }
   }
-  return { closed, failed, errors };
+  return { closed, failed, errors, deferred };
+}
+
+export function warnDeferredMethodRuns(rows: readonly ActiveRun[]): void {
+  if (rows.length === 0) return;
+  logger.warn(
+    "Another process holds the behavior lock of {count} method run(s) whose owner stopped, so their output was left to it; once it finishes, run 'swamp run doctor --fix' to settle them",
+    { count: rows.length },
+  );
 }
 
 export function warnUnsettledMethodRuns(

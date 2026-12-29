@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DataDeleteReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
   type BatchDeleteFilter,
@@ -30,6 +31,7 @@ import { consumeStream } from "../../libswamp/stream.ts";
 import {
   createDataBatchDeleteRenderer,
   createDataDeleteRenderer,
+  dataDeletePreviewError,
   renderDataDeleteCancelled,
 } from "../../presentation/renderers/data_delete.ts";
 import {
@@ -42,13 +44,17 @@ import {
   libSwampContextForRepo,
   requireInitializedRepoUnlocked,
 } from "../repo_context.ts";
-import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
 import {
   requestServerResponse,
+  requireDataModelType,
   resolveServerTokenFromOptions,
   resolveServeUrl,
   withRemoteOptions,
 } from "../remote_run.ts";
+import {
+  findOwnerToLock,
+  refuseIgnoredBehaviorType,
+} from "../behavior_type_option.ts";
 import type { DataDeleteResponse } from "../../serve/protocol.ts";
 import { UserError } from "../../domain/errors.ts";
 import { runCommandInRootUnit } from "../command_root_unit.ts";
@@ -61,7 +67,13 @@ export const dataDeleteCommand = withRemoteOptions(
   new Command()
     .name("delete")
     .description(
-      "Delete data artifacts: one by name, many by prefix, or all for a behavior",
+      `Delete data artifacts: one by name, many by prefix, or all for a behavior
+
+Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes this command reports when deleting one artifact by name (match on "code", not the message):
+
+    lifecycle_reserved  The data is a behavior's lifecycle record, which swamp keeps
+    validation_failed   Behaviors of several types share the name (pass --behavior-type), or --behavior-type is not a type
+    not_found           No behavior of that name (and type) exists`,
     )
     .example(
       "Delete an artifact (prompts for confirmation)",
@@ -89,7 +101,11 @@ export const dataDeleteCommand = withRemoteOptions(
     )
     .example(
       "Skip the confirmation prompt",
-      "swamp data delete my-server hetzner-state --force",
+      "swamp data delete my-server hetzner-state --yes",
+    )
+    .example(
+      "Delete a result a log still shows (the log then says its output is gone)",
+      "swamp data delete my-shell result --version 3 --force",
     )
     .arguments("[behavior_id_or_name:string] [data_name:string]")
     .option(
@@ -99,6 +115,10 @@ export const dataDeleteCommand = withRemoteOptions(
     .option(
       "--behavior, --model <behavior:string>",
       "Behavior name or ID (alternative to positional argument; --model is the kept legacy spelling)",
+    )
+    .option(
+      "--behavior-type <type:string>",
+      "Act on the behavior of this type, when behaviors of several types share the name",
     )
     .option(
       "--name <name:string>",
@@ -112,7 +132,10 @@ export const dataDeleteCommand = withRemoteOptions(
     .option("--all", "Delete all data for the behavior")
     .option("--dry-run", "Show what would be deleted without deleting")
     .option("-y, --yes", "Skip confirmation prompt")
-    .option("-f, --force", "Skip confirmation prompt (alias for --yes)"),
+    .option(
+      "-f, --force",
+      "Skip confirmation, and delete even a result a log still shows (not an alias for --yes)",
+    ),
 ).action(
   async function (
     options: AnyOptions,
@@ -183,6 +206,9 @@ export const dataDeleteCommand = withRemoteOptions(
         server,
         options,
       );
+      if (options.behaviorType !== undefined) {
+        await requireDataModelType({ server, token });
+      }
       const response = await requestServerResponse<DataDeleteResponse>(
         { server, token },
         {
@@ -191,8 +217,16 @@ export const dataDeleteCommand = withRemoteOptions(
             modelIdOrName: modelIdOrName!,
             dataName: dataName!,
             version: options.version as number | undefined,
+            ...(options.force ? { force: true } : {}),
+            modelType: options.behaviorType as string | undefined,
           },
         },
+        DataDeleteReplySchema,
+      );
+      refuseIgnoredBehaviorType(
+        options.behaviorType as string | undefined,
+        response.data as { modelType?: string; modelName?: string },
+        { wrote: true },
       );
       const renderer = createDataDeleteRenderer(cliCtx.outputMode);
       await consumeStream(
@@ -219,13 +253,11 @@ export const dataDeleteCommand = withRemoteOptions(
       outputMode: cliCtx.outputMode,
     });
 
-    const preResult = await findDefinitionByIdOrName(
+    const preResult = await findOwnerToLock(
       repoContext.definitionRepo,
       modelIdOrName!,
+      options.behaviorType as string | undefined,
     );
-    if (!preResult) {
-      throw new UserError(`Behavior not found: ${modelIdOrName}`);
-    }
 
     const lockResult = await acquireModelLocks(
       datastoreConfig,
@@ -265,6 +297,8 @@ export const dataDeleteCommand = withRemoteOptions(
           repoDir,
           datastoreResolver,
           repoContext.unifiedDataRepo,
+          undefined,
+          { sameNameCatalog: repoContext.catalogStore },
         );
 
         if (isBatchMode) {
@@ -280,12 +314,11 @@ export const dataDeleteCommand = withRemoteOptions(
             try {
               preview = await dataBatchDeletePreview(ctx, deps, {
                 modelIdOrName: modelIdOrName!,
+                modelType: options.behaviorType as string | undefined,
                 filter,
               });
             } catch (error) {
-              throw new UserError(
-                error instanceof Error ? error.message : String(error),
-              );
+              throw dataDeletePreviewError(error);
             }
 
             const filterDesc = filter.kind === "prefix"
@@ -304,8 +337,10 @@ export const dataDeleteCommand = withRemoteOptions(
           await consumeStream(
             dataBatchDelete(ctx, deps, {
               modelIdOrName: modelIdOrName!,
+              modelType: options.behaviorType as string | undefined,
               filter,
               dryRun: dryRun ?? false,
+              force: options.force === true,
             }),
             renderer.handlers(),
           );
@@ -317,12 +352,12 @@ export const dataDeleteCommand = withRemoteOptions(
             try {
               preview = await dataDeletePreview(ctx, deps, {
                 modelIdOrName: modelIdOrName!,
+                modelType: options.behaviorType as string | undefined,
                 dataName: dataName!,
+                version: options.version,
               });
             } catch (error) {
-              throw new UserError(
-                error instanceof Error ? error.message : String(error),
-              );
+              throw dataDeletePreviewError(error);
             }
 
             const target = options.version !== undefined
@@ -340,8 +375,10 @@ export const dataDeleteCommand = withRemoteOptions(
           await consumeStream(
             dataDelete(ctx, deps, {
               modelIdOrName: modelIdOrName!,
+              modelType: options.behaviorType as string | undefined,
               dataName: dataName!,
               version: options.version,
+              force: options.force === true,
             }),
             renderer.handlers(),
           );

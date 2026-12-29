@@ -30,11 +30,13 @@ import {
   findKeyHolder,
   releaseKeyClaims,
   waitKeyAddressFromKey,
+  waitKeyAddressOf,
   type WaitKeyClaim,
   type WaitKeyRecord,
   waitKeyRecordKey,
   waitRefOfClaim,
 } from "./wait_key_claim.ts";
+import { scopedWaitKey } from "./wait_scope.ts";
 
 const NOW = new Date("2026-01-01T00:00:00.000Z");
 const DEADLINE = "2026-01-01T01:00:00.000Z";
@@ -66,20 +68,27 @@ Deno.test("wait key record: any record survives its stored form and is found onl
   fc.assert(
     fc.property(recordArb, (record) => {
       const bytes = encodeWaitKeyRecord(record);
-      assertEquals(decodeWaitKeyRecord(bytes, record), {
+      assertEquals(decodeWaitKeyRecord(bytes, waitKeyAddressOf(record)), {
         kind: "found",
         record,
       });
-      assertEquals(waitKeyAddressFromKey(waitKeyRecordKey(record)), {
-        workflowId: record.workflowId,
-        key: record.key,
-        generation: record.generation,
-      });
       assertEquals(
-        decodeWaitKeyRecord(bytes, {
-          ...record,
-          generation: record.generation + 1,
-        }).kind,
+        waitKeyAddressFromKey(waitKeyRecordKey(waitKeyAddressOf(record))),
+        {
+          scopeHash: undefined,
+          workflowId: record.workflowId,
+          key: record.key,
+          generation: record.generation,
+        },
+      );
+      assertEquals(
+        decodeWaitKeyRecord(
+          bytes,
+          waitKeyAddressOf({
+            ...record,
+            generation: record.generation + 1,
+          }),
+        ).kind,
         "unreadable",
       );
     }),
@@ -89,9 +98,17 @@ Deno.test("wait key record: any record survives its stored form and is found onl
 Deno.test("wait key: a store key is one path below the family for every valid key, and no invalid key builds one (property)", () => {
   fc.assert(
     fc.property(fc.string({ maxLength: 80 }), (key) => {
-      const at = { workflowId: "wf", key, generation: 1 };
+      const at = {
+        workflowId: "wf",
+        key,
+        scopeHash: undefined,
+        generation: 1,
+      };
       if (isWaitKey(key)) {
-        assertEquals(waitKeyRecordKey(at).split("/").length, 4);
+        assertEquals(
+          waitKeyRecordKey(at).split("/").length,
+          4,
+        );
       } else {
         let threw = false;
         try {
@@ -180,7 +197,9 @@ Deno.test("wait key: over any order of claims, settlements and collections one w
         } else if (step.op === "sweep") {
           await releaseKeyClaims(store, () => false, NOW);
         }
-        const highest = await store.highestKeyRecord("wf", "verdict");
+        const highest = await store.highestKeyRecord(
+          scopedWaitKey({ workflowId: "wf", key: "verdict" }),
+        );
         if (open) {
           assert(highest.kind === "found");
           assertEquals(highest.record, open);
@@ -189,7 +208,10 @@ Deno.test("wait key: over any order of claims, settlements and collections one w
         // nothing to find it.
         const before = [store.keyRecords.size, store.outcomes.size];
         assertEquals(
-          await findKeyHolder(store, "wf", "verdict"),
+          await findKeyHolder(
+            store,
+            scopedWaitKey({ workflowId: "wf", key: "verdict" }),
+          ),
           open ? { kind: "held", claim: open } : { kind: "free" },
         );
         assertEquals([store.keyRecords.size, store.outcomes.size], before);

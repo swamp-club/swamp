@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { RouteState } from "../routes.ts";
-import type { SearchItem } from "../views/artifact_links.ts";
+import { displayDataName, type SearchItem } from "../views/artifact_links.ts";
 import { reportDataName } from "../views/report_name.ts";
 import { pluralize } from "../lib/format.ts";
 import type {
@@ -52,6 +52,7 @@ export interface MethodInfo {
   name: string;
   description?: string;
   arguments?: object;
+  kind?: string;
 }
 
 /** Mirrors ModelGetData in src/libswamp/models/get.ts. */
@@ -65,6 +66,8 @@ export interface ModelInfo {
   globalArguments?: Record<string, unknown>;
   globalArgumentsSchema?: object;
   methods?: MethodInfo[];
+  /** Per-method argument values the definition sets, sensitive ones redacted. */
+  configuredMethods?: Record<string, { arguments?: Record<string, unknown> }>;
   typeVersion?: string;
   currentTypeVersion?: string;
   staleness?: string;
@@ -160,6 +163,7 @@ function argumentNodes(model: ModelInfo): DiagramNode[] {
       kind: "argument",
       to: null,
       description: asSchema(prop)?.description,
+      inspect: { kind: "argument", name: key },
     }));
   }
   return Object.entries(model.globalArguments ?? {}).map(([key, value]) => ({
@@ -168,6 +172,7 @@ function argumentNodes(model: ModelInfo): DiagramNode[] {
     detail: valueTypeLabel(value),
     kind: "argument",
     to: null,
+    inspect: { kind: "argument", name: key },
   }));
 }
 
@@ -182,6 +187,7 @@ function methodNodes(model: ModelInfo): DiagramNode[] {
       kind: "method",
       to: null,
       description: m.description,
+      inspect: { kind: "method", name: m.name },
     };
   });
 }
@@ -190,10 +196,21 @@ function isReportRow(row: ModelDataRow): boolean {
   return row.tags?.type === "report" || row.type === "report";
 }
 
-function dataRoute(modelName: string, dataName: string): RouteState {
+// each link takes its own row's type: rows searched by name can belong to
+// behaviors of several types
+function dataRoute(
+  modelName: string,
+  dataName: string,
+  modelType?: string,
+): RouteState {
   return {
     view: "models",
-    detail: { kind: "data", modelName, dataName },
+    detail: {
+      kind: "data",
+      modelName,
+      ...(modelType !== undefined && { modelType }),
+      dataName,
+    },
   };
 }
 
@@ -209,8 +226,12 @@ function outputNodes(model: ModelInfo, rows: ModelDataRow[]): DiagramNode[] {
         .filter((row) =>
           row.tags?.specName === spec.specName || row.name === spec.specName
         )
-        .map((row) => row.name)
-        .sort();
+        // the page's own behavior's rows first, then by name
+        .sort((a, b) =>
+          Number(b.modelType === model.type) -
+            Number(a.modelType === model.type) ||
+          (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+        );
       const parts: string[] = [spec.kind];
       if (spec.kind === "file" && spec.contentType) {
         parts.push(spec.contentType);
@@ -227,7 +248,9 @@ function outputNodes(model: ModelInfo, rows: ModelDataRow[]): DiagramNode[] {
         label: spec.specName,
         detail: parts.join(" · "),
         kind: spec.kind,
-        to: written.length > 0 ? dataRoute(model.name, written[0]) : null,
+        to: written.length > 0
+          ? dataRoute(model.name, written[0].name, written[0].modelType)
+          : null,
         description: spec.description,
       };
     });
@@ -246,10 +269,10 @@ function outputNodes(model: ModelInfo, rows: ModelDataRow[]): DiagramNode[] {
     if (row.contentType) parts.push(row.contentType);
     nodes.push({
       id: `data:${row.name}`,
-      label: row.name,
+      label: displayDataName(row.name),
       detail: parts.join(" · "),
       kind,
-      to: dataRoute(model.name, row.name),
+      to: dataRoute(model.name, row.name, row.modelType),
     });
   }
   return nodes.sort(byLabel);
@@ -259,12 +282,14 @@ function reportRoute(
   modelName: string,
   reportName: string,
   variant?: string,
+  modelType?: string,
 ): RouteState {
   return {
     view: "models",
     detail: {
       kind: "report",
       modelName,
+      ...(modelType !== undefined && { modelType }),
       reportName,
       ...(variant && { variant }),
     },
@@ -291,7 +316,7 @@ function reportNodes(model: ModelInfo, rows: ModelDataRow[]): DiagramNode[] {
       label: variant ? `${tags.reportName} · ${variant}` : tags.reportName,
       detail: decl ? `${scope} · generated` : scope,
       kind: "report",
-      to: reportRoute(model.name, tags.reportName, variant),
+      to: reportRoute(model.name, tags.reportName, variant, row.modelType),
       description: decl?.description,
     });
   }
@@ -304,12 +329,15 @@ function reportNodes(model: ModelInfo, rows: ModelDataRow[]): DiagramNode[] {
       label: r.name,
       detail: "not generated yet",
       kind: "report",
-      to: reportRoute(model.name, r.name),
+      to: reportRoute(model.name, r.name, undefined, model.type),
       description: r.description,
     });
   }
   return [...nodes.values()].sort(byLabel);
 }
+
+/** The built-in report every method writes. */
+export const METHOD_SUMMARY_REPORT = "@swamp/method-summary";
 
 function placeholder(id: string, label: string): DiagramNode {
   return { id, label, kind: "placeholder", to: null };
@@ -351,16 +379,21 @@ export function buildDiagramSpec(
   }
   groups.push({
     key: "outputs",
-    title: "Outputs",
+    title: "Saved items",
     side: "out",
     nodes: outputs.length > 0
       ? outputs
-      : [placeholder("none", "No outputs yet")],
+      : [placeholder("none", "No saved items yet")],
   });
-  if (reports.length > 0) {
+  // The standard summary alone needs no column: it becomes a link, and the
+  // saved items get the room.
+  const onlySummary = reports.length === 1 &&
+    reports[0].id === `report:${METHOD_SUMMARY_REPORT}` &&
+    (model.reports ?? []).length === 0;
+  if (reports.length > 0 && !onlySummary) {
     groups.push({
       key: "reports",
-      title: "Reports",
+      title: "Report types",
       side: "out",
       nodes: reports,
     });
@@ -379,6 +412,9 @@ export function buildDiagramSpec(
     },
     groups,
     extension: modelExtension(model),
+    ...(onlySummary && reports[0].to
+      ? { summaryReport: { label: "Method summary", to: reports[0].to } }
+      : {}),
   };
 }
 
@@ -414,6 +450,9 @@ export function describeDiagram(spec: DiagramSpec): string {
         }: ${names.join(", ")}.`,
       );
     }
+  }
+  if (spec.summaryReport) {
+    sentences.push("Generates the method summary report.");
   }
   return sentences.join(" ");
 }

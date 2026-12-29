@@ -30,9 +30,12 @@ export function endOnAbort(
   const reader = body.getReader();
   let ended = false;
   let told = false;
+  let unlink = () => {};
   const tell = () => {
     if (told) return;
     told = true;
+    // the signal may live as long as the serve, and a listener keeps the body
+    unlink();
     onEnd();
   };
   return new ReadableStream<Uint8Array>({
@@ -48,8 +51,9 @@ export function endOnAbort(
         }
         tell();
       };
-      if (signal.aborted) end();
-      else signal.addEventListener("abort", end, { once: true });
+      if (signal.aborted) return end();
+      unlink = () => signal.removeEventListener("abort", end);
+      signal.addEventListener("abort", end, { once: true });
     },
     async pull(controller) {
       try {

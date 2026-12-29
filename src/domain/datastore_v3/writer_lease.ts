@@ -26,6 +26,7 @@
 import type { ControlPlaneStore } from "../datastore/control_plane_store.ts";
 import { FENCE_DIGITS, MAX_FENCE } from "../datastore/replica_path_store.ts";
 import { UserError } from "../errors.ts";
+import { settleConcurrently } from "./concurrent_reads.ts";
 import {
   parseProcessIdentity,
   type ProcessIdentity,
@@ -114,6 +115,8 @@ export interface WriterLeaseHolder {
    * in an older record, which is judged by its TTL alone
    */
   readonly process?: ProcessIdentity;
+  /** set by swamp serve, which holds the lease for its whole life */
+  readonly role?: "serve";
 }
 
 export interface FenceRecord extends WriterLeaseHolder {
@@ -141,6 +144,12 @@ export interface WriterLeaseRecords {
   readonly record?: FenceRecord;
   readonly renewedAt?: number;
   readonly released: boolean;
+  /**
+   * the highest fence was released by its holder with every outbox entry it
+   * prepared settled; a release from before this field, a forced one, an expiry
+   * or a crash is not clean
+   */
+  readonly releasedClean?: boolean;
 }
 
 export type WriterLeaseVerdict =
@@ -335,6 +344,105 @@ export interface AcquireWriterLeaseOptions {
    * even when the lease's records were lost.
    */
   readonly floor?: number;
+  /**
+   * work that must succeed before any fence is taken, run alongside the first
+   * read of the lease; its failure is thrown in preference to the read's
+   */
+  readonly before?: Promise<void>;
+  /**
+   * waits in arrival order behind the other queued waiters, and gives up only
+   * when the queue stops moving rather than after maxWaitMs
+   */
+  readonly queue?: WriterLeaseQueue;
+  /**
+   * past this long, an unqueued wait gives up on a serve it has seen renew: one
+   * that crashed or stopped never renews, and is waited for until it lapses
+   */
+  readonly serveGraceMs?: number;
+  /** told of the holder while an unqueued wait goes on */
+  readonly onBusy?: (
+    inspection: WriterLeaseInspection,
+    waitedMs: number,
+  ) => void;
+}
+
+/** waiter tickets live apart from writer/, which the lease's readers list */
+export const WRITER_LEASE_QUEUE_PREFIX = "writer-queue/";
+
+export interface WriterLeaseQueueCadence {
+  /** how often the head looks for a free lease */
+  readonly headPollMs: number;
+  /** how often a waiter behind the head looks at the queue */
+  readonly pollMs: number;
+  /** how often a waiter shows it is alive by changing its ticket */
+  readonly refreshMs: number;
+  /** a ticket unchanged this long, across a reader's own polls, is skipped */
+  readonly ticketTtlMs: number;
+  /** how often a waiter behind the head reads the lease for grants */
+  readonly leaseReadMs: number;
+}
+
+/** a local store's ops cost little, so the head can poll often */
+export const LOCAL_QUEUE_CADENCE: WriterLeaseQueueCadence = {
+  headPollMs: 50,
+  pollMs: 500,
+  refreshMs: 500,
+  ticketTtlMs: 10_000,
+  leaseReadMs: 500,
+};
+
+/** a bucket object takes about one update a second, and each op is a request */
+export const BUCKET_QUEUE_CADENCE: WriterLeaseQueueCadence = {
+  headPollMs: 500,
+  pollMs: 2_000,
+  refreshMs: 2_000,
+  ticketTtlMs: 12_000,
+  leaseReadMs: 10_000,
+};
+
+export interface WriterLeaseWaiting {
+  /** 1 for the head */
+  readonly position: number;
+  readonly queued: number;
+  readonly waitedMs: number;
+  readonly holder?: string;
+  readonly heldForMs?: number;
+}
+
+export interface WriterLeaseQueue {
+  readonly cadence: WriterLeaseQueueCadence;
+  /** no grant for this long, since queueing or the last grant, gives up */
+  readonly stallMs: number;
+  /** a safety net far above a realistic queue */
+  readonly ceilingMs: number;
+  /** a limit the caller set, which bounds the whole wait */
+  readonly capMs?: number;
+  readonly onWaiting?: (waiting: WriterLeaseWaiting) => void;
+  /** how often onWaiting is told */
+  readonly noticeMs?: number;
+}
+
+const WAITING_NOTICE_MS = 10_000;
+const FIRST_BUSY_NOTICE_MS = 1_000;
+
+/** compares a holder's renewal times only with each other, never with a clock */
+class RenewalWatch {
+  #fence: number | undefined;
+  #first: number | undefined;
+  #renewed = false;
+
+  sawRenewal(records: WriterLeaseRecords): boolean {
+    if (records.fence !== this.#fence) {
+      this.#fence = records.fence;
+      this.#first = undefined;
+      this.#renewed = false;
+    }
+    if (records.renewedAt !== undefined) {
+      this.#first ??= records.renewedAt;
+      if (records.renewedAt !== this.#first) this.#renewed = true;
+    }
+    return this.#renewed;
+  }
 }
 
 export class WriterLease {
@@ -345,25 +453,194 @@ export class WriterLease {
   }
 
   async acquire(options: AcquireWriterLeaseOptions): Promise<WriterLeaseHold> {
+    if (options.queue !== undefined) {
+      return await this.#acquireQueued(options, options.queue);
+    }
     const o = this.#options;
     const started = o.now();
     let retry = o.retryMs ?? 250;
+    let before = options.before;
+    let noticeAt = FIRST_BUSY_NOTICE_MS;
+    const renewals = new RenewalWatch();
     for (;;) {
-      let records = await this.#read();
+      let records: WriterLeaseRecords;
+      if (before !== undefined) {
+        records = await this.#readAlongside(before);
+        before = undefined;
+      } else {
+        records = await this.#read();
+      }
       if (this.#judge(records).kind !== "held") {
         const next = Math.max(records.fence ?? 0, options.floor ?? 0) + 1;
-        const hold = await this.#take(next);
+        const hold = await this.#take(next, records.releasedClean === true);
         if (hold !== undefined) return hold;
         // Another writer took it first, or a higher fence appeared: that
         // writer holds the lease now, so wait for it like any other.
         records = await this.#read();
       }
       const waited = o.now() - started;
-      if (waited >= options.maxWaitMs) {
+      const renewed = renewals.sawRenewal(records);
+      const serveStays = options.serveGraceMs !== undefined &&
+        records.record?.role === "serve" && renewed &&
+        waited >= options.serveGraceMs;
+      if (waited >= options.maxWaitMs || serveStays) {
         throw new WriterLeaseBusyError(inspectionOf(records, "held"), waited);
+      }
+      if (waited >= noticeAt) {
+        noticeAt = waited + WAITING_NOTICE_MS;
+        options.onBusy?.(inspectionOf(records, "held"), waited);
       }
       await o.delay(Math.min(retry, options.maxWaitMs - waited));
       retry = Math.min(retry * 2, o.maxRetryMs ?? 2_000);
+    }
+  }
+
+  /**
+   * a free lease goes to the oldest live ticket only; the fence still decides
+   * who holds, so the queue orders who tries and never makes two holders
+   */
+  async #acquireQueued(
+    options: AcquireWriterLeaseOptions,
+    queue: WriterLeaseQueue,
+  ): Promise<WriterLeaseHold> {
+    const o = this.#options;
+    const store = o.store;
+    const cadence = queue.cadence;
+    const started = o.now();
+    // tickets are written only once the first read, and so `before`, is done;
+    // the queue is listed beside that read, so a free lease costs no extra trip
+    const reading = options.before !== undefined
+      ? this.#readAlongside(options.before)
+      : this.#read();
+    const listing = store.list(WRITER_LEASE_QUEUE_PREFIX);
+    const [read, listed] = await Promise.allSettled([reading, listing]);
+    if (read.status === "rejected") throw read.reason;
+    if (listed.status === "rejected") throw listed.reason;
+    let records = read.value;
+    const takeIfFree = async (): Promise<WriterLeaseHold | undefined> => {
+      if (this.#judge(records).kind === "held") return undefined;
+      const next = Math.max(records.fence ?? 0, options.floor ?? 0) + 1;
+      return await this.#take(next, records.releasedClean === true);
+    };
+    // a queued acquire always looks at the queue, even with the lease free
+    if (listed.value.length === 0) {
+      const hold = await takeIfFree();
+      if (hold !== undefined) return hold;
+      records = await this.#read();
+    }
+    const enqueue = async (): Promise<string> => {
+      const key = `${WRITER_LEASE_QUEUE_PREFIX}${
+        String(Math.max(0, Math.floor(o.now()))).padStart(16, "0")
+      }-${o.nonce()}`;
+      await store.putIfAbsent(key, encode({ ...o.holder, n: 0 }));
+      return key;
+    };
+    let mine = await enqueue();
+    let counter = 0;
+    let refreshedAt = o.now();
+    let lastGrant = started;
+    let seenHolder = holderOf(records);
+    let leaseReadAt = o.now();
+    let noticeAt = started;
+    let paused = false;
+    const seen = new Map<string, { value: string; since: number }>();
+    try {
+      for (;;) {
+        const now = o.now();
+        const waited = now - started;
+        if (
+          now - lastGrant >= queue.stallMs || waited >= queue.ceilingMs ||
+          (queue.capMs !== undefined && waited >= queue.capMs)
+        ) {
+          throw new WriterLeaseBusyError(
+            records.fence === undefined
+              ? { fence: 0, state: "held" }
+              : inspectionOf(records, "held"),
+            waited,
+          );
+        }
+        const keys = await store.list(WRITER_LEASE_QUEUE_PREFIX);
+        if (!keys.includes(mine)) {
+          // another reader took this ticket for dead: queue again at the back
+          mine = await enqueue();
+          continue;
+        }
+        let ahead = 0;
+        for (const key of keys.filter((key) => key < mine).sort()) {
+          const data = await store.get(key);
+          if (data === null || data === undefined) continue;
+          const value = new TextDecoder().decode(data);
+          // a waiter killed in line leaves its ticket: one whose process is
+          // known gone goes at once, so a later lone command never waits on it
+          if (this.#ticketGone(data)) {
+            await store.delete(key).catch(() => {});
+            seen.delete(key);
+            continue;
+          }
+          const at = o.now();
+          const known = seen.get(key);
+          if (known === undefined || known.value !== value || paused) {
+            seen.set(key, { value, since: at });
+            ahead++;
+          } else if (at - known.since <= cadence.ticketTtlMs) {
+            ahead++;
+          } else {
+            // deleted, not skipped, so the next lone command never waits a
+            // TTL on it again; a live waiter this slow queues again at the back
+            await store.delete(key).catch(() => {});
+            seen.delete(key);
+          }
+        }
+        paused = false;
+        const head = ahead === 0;
+        if (head || o.now() - leaseReadAt >= cadence.leaseReadMs) {
+          records = await this.#read();
+          leaseReadAt = o.now();
+          // a holder retaking its own lease raises the fence but grants nobody
+          const holder = holderOf(records);
+          if (holder !== undefined && holder !== seenHolder) {
+            seenHolder = holder;
+            lastGrant = o.now();
+          }
+        }
+        if (head) {
+          const hold = await takeIfFree();
+          if (hold !== undefined) return hold;
+        }
+        if (o.now() - refreshedAt >= cadence.refreshMs) {
+          counter++;
+          await store.put(mine, encode({ ...o.holder, n: counter }));
+          refreshedAt = o.now();
+        }
+        if (
+          queue.onWaiting !== undefined &&
+          o.now() - noticeAt >= (queue.noticeMs ?? WAITING_NOTICE_MS)
+        ) {
+          noticeAt = o.now();
+          const renewed = records.record === undefined
+            ? undefined
+            : Date.parse(records.record.acquiredAt);
+          queue.onWaiting({
+            position: ahead + 1,
+            queued: keys.length,
+            waitedMs: o.now() - started,
+            ...(records.record !== undefined
+              ? { holder: records.record.holder }
+              : {}),
+            ...(renewed !== undefined && Number.isFinite(renewed)
+              ? { heldForMs: o.now() - renewed }
+              : {}),
+          });
+        }
+        const pollMs = head ? cadence.headPollMs : cadence.pollMs;
+        const sleeping = o.now();
+        await o.delay(pollMs);
+        // a sleep that overran by half a TTL means this process was paused and
+        // watched no ticket meanwhile: their clocks start again, none judged dead
+        paused = o.now() - sleeping - pollMs > cadence.ticketTtlMs / 2;
+      }
+    } finally {
+      await store.delete(mine).catch(() => {});
     }
   }
 
@@ -417,7 +694,10 @@ export class WriterLease {
     return next;
   }
 
-  async #take(fence: number): Promise<WriterLeaseHold | undefined> {
+  async #take(
+    fence: number,
+    predecessorClean = false,
+  ): Promise<WriterLeaseHold | undefined> {
     const o = this.#options;
     const record: FenceRecord = {
       ...o.holder,
@@ -429,7 +709,7 @@ export class WriterLease {
     if (!await o.store.putIfAbsent(fenceKey(fence), encode(record))) {
       return undefined;
     }
-    const hold = new WriterLeaseHold(this.#options, record);
+    const hold = new WriterLeaseHold(this.#options, record, predecessorClean);
     let renewed: "held" | "fenced";
     try {
       renewed = await hold.renew();
@@ -445,31 +725,66 @@ export class WriterLease {
       await hold.release();
       return undefined;
     }
-    await this.#prune(fence);
+    await this.#prune(fence, checkedListings.get(hold) ?? []);
     return hold;
   }
 
   /**
-   * Deletes the records of fences older than the one before `fence`. The
-   * previous fence's records stay, so a writer that read the lease before
-   * this takeover cannot create the fence this one replaced.
+   * the previous fence's records stay, so a writer that read the lease before
+   * this takeover cannot create the fence it replaced
    */
-  async #prune(fence: number): Promise<void> {
+  async #prune(fence: number, listed: readonly string[]): Promise<void> {
     const store = this.#options.store;
-    for (const key of await store.list(WRITER_LEASE_PREFIX)) {
+    const stale = listed.filter((key) => {
       const parsed = parseWriterLeaseKey(key);
-      if (parsed !== undefined && parsed.fence < fence - 1) {
-        try {
-          await store.delete(key);
-        } catch {
-          // Left for the next takeover.
-        }
-      }
-    }
+      return parsed !== undefined && parsed.fence < fence - 1;
+    });
+    // a failed delete is left for the next takeover
+    await Promise.allSettled(stale.map((key) => store.delete(key)));
   }
 
-  async #read(): Promise<WriterLeaseRecords> {
-    return await readWriterLeaseRecords(this.#options.store);
+  async #read(signal?: AbortSignal): Promise<WriterLeaseRecords> {
+    return await readWriterLeaseRecords(
+      this.#options.store,
+      signal !== undefined ? { signal } : {},
+    );
+  }
+
+  async #readAlongside(before: Promise<void>): Promise<WriterLeaseRecords> {
+    const group = new AbortController();
+    const [read, ready] = await Promise.allSettled([
+      this.#read(group.signal),
+      before.catch((error) => {
+        group.abort(error);
+        throw error;
+      }),
+    ]);
+    if (ready.status === "rejected") throw ready.reason;
+    if (read.status === "rejected") throw read.reason;
+    return read.value;
+  }
+
+  #ticketGone(data: Uint8Array): boolean {
+    const ticket = decode(data);
+    if (ticket === undefined) return false;
+    const process = parseProcessIdentity(ticket.process);
+    const { holder, hostname, pid } = ticket;
+    if (
+      process === undefined || typeof holder !== "string" ||
+      typeof hostname !== "string" || typeof pid !== "number"
+    ) {
+      return false;
+    }
+    return this.#options.judgeHolder({
+      holder,
+      hostname,
+      pid,
+      process,
+      fence: 0,
+      nonce: "",
+      ttlMs: 0,
+      acquiredAt: "",
+    }) === "gone";
   }
 
   #judge(records: WriterLeaseRecords): WriterLeaseVerdict {
@@ -490,12 +805,22 @@ export class WriterLease {
 export class WriterLeaseHold {
   readonly #options: WriterLeaseOptions;
   readonly record: FenceRecord;
+  /**
+   * the fence before this one was released by its holder with nothing left in
+   * the outbox, so this take need not recover it
+   */
+  readonly predecessorClean: boolean;
   #lost: WriterFencedError | undefined;
   #released = false;
 
-  constructor(options: WriterLeaseOptions, record: FenceRecord) {
+  constructor(
+    options: WriterLeaseOptions,
+    record: FenceRecord,
+    predecessorClean = false,
+  ) {
     this.#options = options;
     this.record = record;
+    this.predecessorClean = predecessorClean;
   }
 
   get fence(): number {
@@ -533,7 +858,7 @@ export class WriterLeaseHold {
    * Gives the lease up: marks the fence released, then removes the
    * heartbeat. The fence record stays, so the fence is never reused.
    */
-  async release(): Promise<void> {
+  async release(options: { readonly clean?: boolean } = {}): Promise<void> {
     if (this.#released) return;
     this.#released = true;
     const store = this.#options.store;
@@ -544,6 +869,7 @@ export class WriterLeaseHold {
           fence: this.fence,
           releasedAt: new Date(this.#options.now()).toISOString(),
           by: "holder",
+          ...(options.clean === true ? { clean: true } : {}),
         }),
       );
       this.#lost = new WriterFencedError(this.fence, undefined, "released");
@@ -554,7 +880,9 @@ export class WriterLeaseHold {
   async #check(): Promise<WriterFencedError | undefined> {
     let highest = this.fence;
     let released = false;
-    for (const key of await this.#options.store.list(WRITER_LEASE_PREFIX)) {
+    const listed = await this.#options.store.list(WRITER_LEASE_PREFIX);
+    checkedListings.set(this, listed);
+    for (const key of listed) {
       const parsed = parseWriterLeaseKey(key);
       if (parsed === undefined) continue;
       if (parsed.kind === "fence" && parsed.fence > highest) {
@@ -573,8 +901,17 @@ export class WriterLeaseHold {
   }
 }
 
+/** the listing a hold's last lease check read, which its take's prune reuses */
+const checkedListings = new WeakMap<WriterLeaseHold, readonly string[]>();
+
+/**
+ * a released fence is expired whatever its heartbeat says, so only then is the
+ * heartbeat left unread; a possibly live one's is read even when unlisted, so a
+ * renewal that lands after the listing is still seen
+ */
 export async function readWriterLeaseRecords(
   store: Pick<WriterLeaseStore, "get" | "list">,
+  options: { readonly signal?: AbortSignal } = {},
 ): Promise<WriterLeaseRecords> {
   let fence: number | undefined;
   const released = new Set<number>();
@@ -589,18 +926,43 @@ export async function readWriterLeaseRecords(
     if (parsed.kind === "released") released.add(parsed.fence);
   }
   if (fence === undefined) return { released: false };
-  const record = parseFenceRecord(await store.get(fenceKey(fence)), fence);
-  const heartbeat = parseHeartbeat(
-    await store.get(heartbeatKey(fence)),
-    fence,
-    record?.nonce,
-  );
+  const top = fence;
+  const read = (key: string) => (signal: AbortSignal) =>
+    store.get(key, { signal });
+  const unread = () => Promise.resolve(null);
+  const [recordData, releasedData, heartbeatData] = await settleConcurrently([
+    read(fenceKey(top)),
+    released.has(top) ? read(releasedKey(top)) : unread,
+    released.has(top) ? unread : read(heartbeatKey(top)),
+  ], options.signal);
+  const record = parseFenceRecord(recordData, top);
+  const releasedClean = released.has(top) && parseReleasedClean(releasedData);
+  const heartbeat = parseHeartbeat(heartbeatData, top, record?.nonce);
   return {
-    fence,
+    fence: top,
     ...(record !== undefined ? { record } : {}),
     ...(heartbeat !== undefined ? { renewedAt: heartbeat } : {}),
-    released: released.has(fence),
+    released: released.has(top),
+    ...(releasedClean ? { releasedClean } : {}),
   };
+}
+
+function parseReleasedClean(bytes: Uint8Array | null | undefined): boolean {
+  if (bytes === undefined || bytes === null) return false;
+  try {
+    const value = JSON.parse(new TextDecoder().decode(bytes));
+    return value !== null && typeof value === "object" &&
+      value.by === "holder" && value.clean === true;
+  } catch {
+    return false;
+  }
+}
+
+function holderOf(records: WriterLeaseRecords): string | undefined {
+  const record = records.record;
+  return record === undefined
+    ? undefined
+    : `${record.holder}\u0000${record.hostname}\u0000${record.pid}`;
 }
 
 function inspectionOf(
@@ -656,6 +1018,7 @@ function parseFenceRecord(
     hostname: value.hostname,
     pid: value.pid as number,
     ...(process !== undefined ? { process } : {}),
+    ...(value.role === "serve" ? { role: "serve" as const } : {}),
     nonce: value.nonce,
     ttlMs: value.ttlMs as number,
     acquiredAt: value.acquiredAt,

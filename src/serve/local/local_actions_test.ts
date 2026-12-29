@@ -295,6 +295,10 @@ Deno.test("FORWARDED_READS: writes to app approvals never reach the child", () =
   assertEquals(FORWARDED_READS.has("app.revoke"), false);
 });
 
+Deno.test("FORWARDED_READS: the behavior page's method details reach the child", () => {
+  assertEquals(FORWARDED_READS.has("model.method.describe"), true);
+});
+
 Deno.test("FORWARDED_READS: an app's data.subscribe reaches the child, run.attach does not", () => {
   assertEquals(FORWARDED_READS.has("data.subscribe"), true);
   // the child starts no runs, so run.attach there could only answer not_found

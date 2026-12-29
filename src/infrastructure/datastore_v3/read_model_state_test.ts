@@ -126,7 +126,7 @@ Deno.test("ReadModelState: a schema-5 state migrates to the checkout filter tabl
     } finally {
       check.close();
     }
-    assertEquals(READ_MODEL_STATE_SCHEMA_VERSION, 9);
+    assertEquals(READ_MODEL_STATE_SCHEMA_VERSION, 13);
   });
 });
 
@@ -310,6 +310,56 @@ Deno.test("ReadModelState.stageBase: prepares no statement however many entries 
   }
 });
 
+Deno.test("ReadModelState: a base load's per-file and per-name reads and its done list prepare no statement however many they read (swamp-club#5122)", async () => {
+  await withStatePath((path) => {
+    const state = ReadModelState.open(path);
+    try {
+      const names = 20;
+      state.stageBase(baseEntries(names));
+      const partition = modelPartition().toString();
+      const prepare = DatabaseSync.prototype.prepare;
+      let prepared = 0;
+      DatabaseSync.prototype.prepare = function (
+        this: DatabaseSync,
+        ...args: Parameters<typeof prepare>
+      ) {
+        prepared++;
+        return prepare.apply(this, args);
+      };
+      const read: unknown[] = [];
+      try {
+        for (let i = 0; i < names; i++) {
+          const key = `data/name-${i}/1/raw`;
+          read.push(
+            state.loadContent("", key),
+            state.loadFile("", key),
+            state.loadCatalogName({
+              namespace: "",
+              partition,
+              name: `name-${i}`,
+            }).forward,
+          );
+          state.markLoadDone([{ namespace: "", record_key: key }], {
+            point: 1,
+            boot: "b",
+          });
+        }
+      } finally {
+        DatabaseSync.prototype.prepare = prepare;
+      }
+      assertEquals(prepared, 0);
+      assertEquals(read.slice(0, 3), [
+        { inline: "eA==" },
+        { owner: partition, mark: 1, present: true },
+        "name-0-new",
+      ]);
+      assertEquals(state.loadDoneCount({ point: 1, boot: "b" }), names);
+    } finally {
+      state.close();
+    }
+  });
+});
+
 Deno.test("ReadModelState.presentKeyCount: counts a namespace's present keys as presentKeys lists them (swamp-club#4702)", async () => {
   await withStatePath((path) => {
     const state = ReadModelState.open(path);
@@ -341,6 +391,348 @@ Deno.test("ReadModelState.presentKeyCount: counts a namespace's present keys as 
       assertEquals(state.presentKeyCount(""), 1);
     } finally {
       state.close();
+    }
+  });
+});
+
+Deno.test("ReadModelState.loadStage: keeps how far the base at a point was staged and its catalog applied, across a reopen, until a new or finished load clears it; a reset drops only the catalog's place (swamp-club#5234)", async () => {
+  await withStatePath((path) => {
+    let state = ReadModelState.open(path);
+    try {
+      assertEquals(state.loadStage(), undefined);
+      state.beginLoad();
+      state.stageBase(baseEntries(2), { point: 7, next: "cursor-1" });
+      assertEquals(state.loadStage(), {
+        point: 7,
+        next: "cursor-1",
+        complete: false,
+        catalogDone: 0,
+        catalogLast: undefined,
+      });
+      state.stageBase([], { point: 7, next: undefined });
+      state.markCatalogApplied(2, "last-name");
+    } finally {
+      state.close();
+    }
+    state = ReadModelState.open(path);
+    try {
+      assertEquals(state.loadStage(), {
+        point: 7,
+        next: undefined,
+        complete: true,
+        catalogDone: 2,
+        catalogLast: "last-name",
+      });
+      assertEquals(state.loadCatalogNames().length, 2, "the staged rows stay");
+      state.reset(1);
+      assertEquals(state.loadStage()?.catalogDone, 0);
+      assertEquals(state.loadStage()?.catalogLast, undefined);
+      assertEquals(state.loadStage()?.complete, true);
+      state.beginLoad();
+      assertEquals(state.loadStage(), undefined);
+      state.stageBase(baseEntries(1), { point: 8, next: undefined });
+      state.finishLoad(8);
+      assertEquals(state.loadStage(), undefined);
+    } finally {
+      state.close();
+    }
+  });
+});
+
+Deno.test("ReadModelState.shownConfigKeys: lists the config files shown present, and those a reset forgot, but no other key", async () => {
+  await withStatePath((path) => {
+    const state = ReadModelState.open(path);
+    const key = (record_key: string) => ({ namespace: "", record_key });
+    try {
+      state.recordApplied({
+        namespace: "",
+        partition: "p",
+        seq: 1,
+        records: new Map(),
+        versions: new Map(),
+        files: new Map([
+          ["config/a.yaml", { owner: "p", mark: 1, present: true }],
+          ["config/gone.yaml", { owner: "p", mark: 1, present: false }],
+          ["configs/b.yaml", { owner: "p", mark: 1, present: true }],
+          ["data/c/1/raw", { owner: "p", mark: 1, present: true }],
+        ]),
+      });
+      assertEquals(state.shownConfigKeys(), [key("config/a.yaml")]);
+      state.reset(2);
+      assertEquals(state.shownConfigKeys(), [key("config/a.yaml")]);
+      state.markComplete();
+      assertEquals(state.shownConfigKeys(), []);
+    } finally {
+      state.close();
+    }
+  });
+});
+
+Deno.test("ReadModelState.finishLoad: a key left in place stays a removal candidate until the feed is applied", async () => {
+  await withStatePath((path) => {
+    const state = ReadModelState.open(path);
+    const left = { namespace: "", record_key: "config/a.yaml" };
+    try {
+      state.beginLoad();
+      state.stageBase(baseEntries(1), { point: 3, next: undefined });
+      state.finishLoad(3, [], undefined, [left]);
+      state.beginLoad();
+      assertEquals(
+        state.loadRemovals().filter((k) => k.record_key === left.record_key),
+        [left],
+      );
+      state.markComplete();
+      assertEquals(
+        state.loadRemovals().filter((k) => k.record_key === left.record_key),
+        [],
+      );
+    } finally {
+      state.close();
+    }
+  });
+});
+
+Deno.test("ReadModelState.loadRemovals: leaves out what this boot removed at this point, lists it again for another boot or point, and a finished load counts it unsynced (swamp-club#5234)", async () => {
+  await withStatePath((path) => {
+    const state = ReadModelState.open(path);
+    const a = { namespace: "", record_key: "data/a/1/raw" };
+    const b = { namespace: "", record_key: "data/b/1/raw" };
+    const resume = { point: 3, boot: "boot-1" };
+    try {
+      state.recordApplied({
+        namespace: "",
+        partition: "p",
+        seq: 1,
+        records: new Map(),
+        versions: new Map(),
+        files: new Map([
+          [a.record_key, { owner: "p", mark: 1, present: true }],
+          [b.record_key, { owner: "p", mark: 1, present: true }],
+        ]),
+      });
+      state.beginLoad();
+      state.stageBase([], { point: 3, next: undefined });
+      assertEquals(state.loadRemovals(resume), [a, b]);
+      state.markLoadRemoved([a], resume);
+      assertEquals(state.loadRemovals(resume), [b]);
+      assertEquals(state.loadRemovedCount(resume), 1);
+      assertEquals(state.loadRemovals({ point: 3, boot: "boot-2" }), [a, b]);
+      assertEquals(state.loadRemovals({ point: 4, boot: "boot-1" }), [a, b]);
+      assertEquals(state.loadRemovals(), [a, b]);
+      state.finishLoad(3, [], { keys: [b], boot: "boot-1" });
+      assertEquals(state.unsyncedKeys(10), [a, b]);
+      assertEquals(state.loadRemovedCount(resume), 0);
+    } finally {
+      state.close();
+    }
+  });
+});
+
+Deno.test("ReadModelState.markRebuildStarted: keeps why the rebuild began and the sweep's place across a reopen, and clearing or starting again drops them (swamp-club#5234)", async () => {
+  await withStatePath((path) => {
+    let state = ReadModelState.open(path);
+    try {
+      state.markRebuildStarted(true, 11, {
+        reason: "scope_too_large",
+        detail: "120 dirty names",
+      });
+      state.setSweepCheckpoint(["data", "x"]);
+    } finally {
+      state.close();
+    }
+    state = ReadModelState.open(path);
+    try {
+      assertEquals(state.rebuildInProgress(), {
+        resumable: true,
+        since: 11,
+        reason: { reason: "scope_too_large", detail: "120 dirty names" },
+      });
+      assertEquals(state.sweepCheckpoint(), ["data", "x"]);
+      state.markRebuildStarted(false, 12, { reason: "entry" });
+      assertEquals(state.rebuildInProgress(), {
+        resumable: false,
+        since: 12,
+        reason: { reason: "entry" },
+      });
+      assertEquals(state.sweepCheckpoint(), undefined);
+      state.setSweepCheckpoint(["config"]);
+      state.clearRebuild();
+      assertEquals(state.rebuildInProgress(), undefined);
+      assertEquals(state.sweepCheckpoint(), undefined);
+    } finally {
+      state.close();
+    }
+  });
+});
+
+Deno.test("ReadModelState: a state from before rebuild checkpoints migrates in place, keeping a rebuild in progress and its staged base (swamp-club#5234)", async () => {
+  await withStatePath((path) => {
+    const state = ReadModelState.open(path);
+    try {
+      state.beginLoad();
+      state.stageBase(baseEntries(2));
+      state.markRebuildStarted(true, 5);
+    } finally {
+      state.close();
+    }
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(
+        "DROP TABLE load_stage; DROP TABLE load_removed; DROP TABLE rebuild_progress;",
+      );
+      db.exec(`PRAGMA user_version=${READ_MODEL_STATE_SCHEMA_VERSION - 1}`);
+    } finally {
+      db.close();
+    }
+    const migrated = ReadModelState.open(path);
+    try {
+      assertEquals(migrated.rebuildInProgress(), {
+        resumable: true,
+        since: 5,
+      });
+      assertEquals(
+        migrated.loadStage(),
+        undefined,
+        "no place, so staging restarts",
+      );
+      assertEquals(migrated.loadCatalogNames().length, 2);
+      assertEquals(migrated.sweepCheckpoint(), undefined);
+    } finally {
+      migrated.close();
+    }
+    const read = new DatabaseSync(path, { readOnly: true });
+    try {
+      assertEquals(
+        (read.prepare("PRAGMA user_version").get() as { user_version: number })
+          .user_version,
+        READ_MODEL_STATE_SCHEMA_VERSION,
+      );
+    } finally {
+      read.close();
+    }
+  });
+});
+
+Deno.test("ReadModelState.reset: an unreadable file's done mark goes with its record, so a rebuild reads it again; other done marks stay (swamp-club#5234)", async () => {
+  await withStatePath((path) => {
+    const state = ReadModelState.open(path);
+    const resume = { point: 1, boot: "boot-1" };
+    try {
+      state.beginLoad();
+      state.stageBase(baseEntries(2));
+      state.markLoadDone([
+        { namespace: "", record_key: "data/name-0/1/raw" },
+        { namespace: "", record_key: "data/name-1/1/raw" },
+      ], resume);
+      state.noteUnreadableAttempts([{
+        namespace: "",
+        recordKey: "data/name-1/1/raw",
+        partition: modelPartition().toString(),
+        seq: 0,
+        position: 1,
+        chunk: "c".repeat(64),
+        reason: "missing",
+        lastAttempt: new Date(0),
+      }]);
+      assertEquals(state.loadDoneCount(resume), 2);
+      state.reset(1);
+      assertEquals(state.loadDoneCount(resume), 1);
+      assertEquals(state.loadWrites(resume), [
+        { namespace: "", record_key: "data/name-1/1/raw" },
+      ]);
+    } finally {
+      state.close();
+    }
+  });
+});
+
+Deno.test("ReadModelState.queuedLeftovers: kept per namespace across reopens and resets, each removed alone, and the swept flag per namespace with the older global one read as swept (swamp-club#5449)", async () => {
+  const P = modelPartition().toString();
+  await withStatePath((path) => {
+    const state = ReadModelState.open(path);
+    try {
+      state.addQueuedLeftovers("", [
+        { partition: P, name: "out", version: 3 },
+        { partition: P, name: "out", version: 4 },
+      ]);
+      state.addQueuedLeftovers("team", [
+        { partition: P, name: "out", version: 3 },
+      ]);
+      state.addQueuedLeftovers("", [{ partition: P, name: "out", version: 3 }]);
+      state.markLeftoversSwept("team");
+      state.reset(3);
+    } finally {
+      state.close();
+    }
+    const reopened = ReadModelState.open(path);
+    try {
+      assertEquals(reopened.queuedLeftovers(""), [
+        { partition: P, name: "out", version: 3 },
+        { partition: P, name: "out", version: 4 },
+      ]);
+      reopened.removeQueuedLeftover("", {
+        partition: P,
+        name: "out",
+        version: 3,
+      });
+      assertEquals(reopened.queuedLeftovers(""), [
+        { partition: P, name: "out", version: 4 },
+      ]);
+      assertEquals(reopened.queuedLeftovers("team"), [
+        { partition: P, name: "out", version: 3 },
+      ]);
+      // a reset clears the flags, so each namespace sweeps the outbox again
+      assertEquals(reopened.leftoversSwept("team"), false);
+      reopened.markLeftoversSwept("team");
+      assertEquals(reopened.leftoversSwept("team"), true);
+      assertEquals(reopened.leftoversSwept(""), false);
+    } finally {
+      reopened.close();
+    }
+    // the one flag an older swamp kept covers every namespace
+    const db = new DatabaseSync(path);
+    try {
+      db.prepare(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('queued_leftovers_swept', 1)",
+      ).run();
+    } finally {
+      db.close();
+    }
+    const legacy = ReadModelState.open(path);
+    try {
+      assertEquals(legacy.leftoversSwept(""), true);
+      assertEquals(legacy.leftoversSwept("other"), true);
+    } finally {
+      legacy.close();
+    }
+  });
+});
+
+Deno.test("ReadModelState.open: an older swamp's state at the current schema version opens with the queued leftovers table added, its version unchanged (swamp-club#5449)", async () => {
+  await withStatePath((path) => {
+    ReadModelState.open(path).close();
+    const db = new DatabaseSync(path);
+    try {
+      db.exec("DROP TABLE queued_leftovers");
+    } finally {
+      db.close();
+    }
+    const state = ReadModelState.open(path);
+    try {
+      assertEquals(state.queuedLeftovers(""), []);
+    } finally {
+      state.close();
+    }
+    const check = new DatabaseSync(path);
+    try {
+      assertEquals(
+        (check.prepare("PRAGMA user_version").get() as {
+          user_version: number;
+        }).user_version,
+        READ_MODEL_STATE_SCHEMA_VERSION,
+      );
+    } finally {
+      check.close();
     }
   });
 });

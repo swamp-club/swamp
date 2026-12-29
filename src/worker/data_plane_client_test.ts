@@ -28,16 +28,24 @@ import {
 } from "../infrastructure/tracing/execution_observer.ts";
 import {
   createDataPlaneFetch,
+  DATA_PLANE_TIMEOUT_MS,
   DataPlaneClient,
+  type DataPlaneClientOptions,
   dataPlaneUrlFromConnectUrl,
   DispatchSecretLoadError,
+  resolveDataPlaneTimeoutMs,
+  WORKER_QUERY_TIMEOUT_ENV_VAR,
 } from "./data_plane_client.ts";
+import { withMockedEnv } from "../infrastructure/persistence/path_test_helpers.ts";
 import {
   DISPATCH_SECRETS_PATH,
   DispatchSecretLoadRequestSchema,
   MAX_DISPATCH_SECRET_CLAIMS,
   MAX_DISPATCH_SECRET_LOADS,
+  WRITE_OPEN_FROM_HEADER,
+  WRITE_SEQ_HEADER,
 } from "../domain/remote/protocol.ts";
+import { waitFor } from "@swamp-club/swamp-testing";
 import { secretReadKey } from "../domain/vaults/secret_loader.ts";
 
 interface RecordedRequest {
@@ -531,8 +539,51 @@ Deno.test("DataPlaneClient: a read past the read timeout fails at the read bound
   );
   assertEquals(
     error.message,
-    "Serve did not answer GET /data/t/m/result/1 within 0.005s",
+    "Serve did not answer GET /data/t/m/result/1 within 0.005s; set SWAMP_WORKER_QUERY_TIMEOUT_MS on the worker to wait longer",
   );
+});
+
+Deno.test("DataPlaneClient: a data query past the read timeout names the variable that raises it", async () => {
+  const client = slowClient({
+    answerAfterMs: 60_000,
+    timeoutMs: 5,
+    writeTimeoutMs: 60_000,
+  });
+  const error = await assertRejects(
+    () => client.queryData({ predicate: 'modelName == "m"' }),
+    Error,
+  );
+  assertEquals(
+    error.message,
+    "Serve did not answer POST /data/query within 0.005s; set SWAMP_WORKER_QUERY_TIMEOUT_MS on the worker to wait longer",
+  );
+});
+
+Deno.test("resolveDataPlaneTimeoutMs: a positive integer replaces the default and anything else keeps it", () => {
+  const cases: Array<[string | undefined, number]> = [
+    [undefined, DATA_PLANE_TIMEOUT_MS],
+    ["", DATA_PLANE_TIMEOUT_MS],
+    ["180000", 180_000],
+    [" 90000 ", 90_000],
+    ["0", DATA_PLANE_TIMEOUT_MS],
+    ["-5", DATA_PLANE_TIMEOUT_MS],
+    ["1.5", DATA_PLANE_TIMEOUT_MS],
+    ["90s", DATA_PLANE_TIMEOUT_MS],
+    ["1e6", DATA_PLANE_TIMEOUT_MS],
+    ["2147483647", 2_147_483_647],
+    ["2147483648", DATA_PLANE_TIMEOUT_MS],
+    ["99999999999999999999", DATA_PLANE_TIMEOUT_MS],
+  ];
+  for (const [value, expected] of cases) {
+    assertEquals(
+      withMockedEnv(
+        { [WORKER_QUERY_TIMEOUT_ENV_VAR]: value },
+        resolveDataPlaneTimeoutMs,
+      ),
+      expected,
+      `value ${JSON.stringify(value)}`,
+    );
+  }
 });
 
 Deno.test("DataPlaneClient: a cancelled write keeps the caller's abort reason", async () => {
@@ -825,5 +876,267 @@ Deno.test("DataPlaneClient.queryData: reassembles a record spread over many chun
     assertEquals(await client.queryData({ predicate: "true" }), [big, {
       id: "next",
     }]);
+  }
+});
+
+interface HeldRequest {
+  method: string;
+  path: string;
+  headers: Headers;
+  fetch: number;
+  signal: AbortSignal;
+  reply: (response: Response) => void;
+}
+
+/** every request waits for the test's reply, and says which fetch carried it */
+function heldClient(options: Partial<DataPlaneClientOptions> = {}) {
+  const requests: HeldRequest[] = [];
+  let fetches = 0;
+  const makeFetch = () => {
+    const fetch = fetches++;
+    return ((input: URL | Request | string, init?: RequestInit) => {
+      const { promise, resolve, reject } = Promise.withResolvers<Response>();
+      const signal = init!.signal!;
+      signal.addEventListener("abort", () => reject(signal.reason));
+      requests.push({
+        method: init!.method!,
+        path: new URL(String(input)).pathname,
+        headers: new Headers(init!.headers),
+        fetch,
+        signal,
+        reply: resolve,
+      });
+      return promise;
+    }) as typeof globalThis.fetch;
+  };
+  const client = new DataPlaneClient({
+    baseUrl: "http://orchestrator.test",
+    credential: () => "cred",
+    fetchImpl: makeFetch(),
+    freshFetch: makeFetch,
+    writeOnce: true,
+    ...options,
+  });
+  return { client, requests };
+}
+
+const RESOURCE = { specName: "s", name: "n", data: {} };
+
+Deno.test("DataPlaneClient: a reconnect sends an unanswered write again, under its number, on a new connection (swamp-club#6430)", async () => {
+  const { client, requests } = heldClient();
+  const write = client.writeResource(RESOURCE);
+  client.reconnected();
+  assertEquals(requests.map((r) => r.fetch), [0, 1]);
+  assertEquals(
+    requests.map((r) => r.headers.get(WRITE_SEQ_HEADER)),
+    ["1", "1"],
+  );
+  requests[1].reply(Response.json({ version: 1 }));
+  assertEquals((await write).version, 1);
+  assertEquals(requests[0].signal.aborted, true);
+  client.reconnected();
+  assertEquals(requests.length, 2);
+});
+
+Deno.test("DataPlaneClient: each write names the lowest number still without a reply", async () => {
+  const { client, requests } = heldClient();
+  const first = client.writeResource(RESOURCE);
+  const second = client.deleteResource({ name: "n" });
+  requests[1].reply(new Response(null, { status: 204 }));
+  await second;
+  const third = client.writeLine("w", "line");
+  requests[0].reply(Response.json({}));
+  await first;
+  const fourth = client.finalizeWriter("w");
+  assertEquals(
+    requests.map((r) => [
+      r.headers.get(WRITE_SEQ_HEADER),
+      r.headers.get(WRITE_OPEN_FROM_HEADER),
+    ]),
+    [["1", "1"], ["2", "1"], ["3", "1"], ["4", "3"]],
+  );
+  requests[2].reply(new Response("{}"));
+  requests[3].reply(Response.json({}));
+  await Promise.all([third, fourth]);
+});
+
+Deno.test("DataPlaneClient: a serve that cannot run a write once is sent it once, unnumbered, while a read is still repeated", async () => {
+  const { client, requests } = heldClient({ writeOnce: false });
+  const write = client.writeResource(RESOURCE);
+  const read = client.queryData({ predicate: "true" });
+  client.reconnected();
+  assertEquals(requests.map((r) => r.path), [
+    "/data/resource",
+    "/data/query",
+    "/data/query",
+  ]);
+  assertEquals(requests[0].headers.has(WRITE_SEQ_HEADER), false);
+  requests[0].reply(Response.json({}));
+  requests[2].reply(new Response('{"count":0}\n'));
+  await Promise.all([write, read]);
+});
+
+Deno.test("DataPlaneClient: an upload whose reply was lost ends with the file serve saved, and is never sent again (swamp-club#6430)", async () => {
+  const { client, requests } = heldClient({ uploadCheckMs: 1 });
+  const upload = client.writeContent("w", "content");
+  client.reconnected();
+  assertEquals(requests.map((r) => [r.method, r.path]), [
+    ["POST", "/data/writers/w/content"],
+    ["GET", "/data/writers/w"],
+  ]);
+  requests[1].reply(
+    Response.json({ state: "saved", receivedBytes: 7, handle: { version: 3 } }),
+  );
+  assertEquals((await upload).version, 3);
+  assertEquals(requests[0].signal.aborted, true);
+});
+
+Deno.test("DataPlaneClient: an upload that stopped arriving is discarded, and the error says it was not saved (swamp-club#6430)", async () => {
+  const { client, requests } = heldClient({
+    uploadCheckMs: 1,
+    uploadStallMs: 1,
+  });
+  const upload = client.writeContent("w", "content");
+  upload.catch(() => {});
+  client.reconnected();
+  let answered = 1;
+  await waitFor(() => {
+    for (; answered < requests.length; answered++) {
+      requests[answered].reply(
+        Response.json(
+          requests[answered].method === "DELETE"
+            ? { state: "failed", receivedBytes: 2, error: "discarded" }
+            : { state: "receiving", receivedBytes: 2 },
+        ),
+      );
+    }
+    return requests.at(-1)!.method === "DELETE";
+  }, "the upload was discarded");
+  await assertRejects(() => upload, Error, "the file was not saved");
+  assertEquals(
+    requests.filter((r) => r.path.endsWith("/content")).length,
+    1,
+  );
+});
+
+Deno.test("DataPlaneClient: an upload still getting through after a reconnect finishes by its own reply", async () => {
+  const { client, requests } = heldClient({ uploadCheckMs: 1 });
+  const upload = client.writeContent("w", "content");
+  client.reconnected();
+  requests[1].reply(Response.json({ state: "saving", receivedBytes: 7 }));
+  requests[0].reply(Response.json({ version: 9 }));
+  assertEquals((await upload).version, 9);
+});
+
+Deno.test("DataPlaneClient: a cancel ends an upload being checked with the caller's reason", async () => {
+  const cancel = new AbortController();
+  const { client } = heldClient();
+  const upload = client.writeContent("w", "content", cancel.signal);
+  client.reconnected();
+  cancel.abort(new DOMException("step cancelled", "AbortError"));
+  await assertRejects(() => upload, DOMException, "step cancelled");
+});
+
+Deno.test("DataPlaneClient: an upload serve no longer knows of ends instead of being checked for good (swamp-club#6430)", async () => {
+  const { client, requests } = heldClient({ uploadCheckMs: 1 });
+  const upload = client.writeContent("w", "content");
+  upload.catch(() => {});
+  client.reconnected();
+  requests[1].reply(new Response("Unknown writer 'w'", { status: 404 }));
+  await assertRejects(() => upload, Error, "whether it was saved is unknown");
+  assertEquals(requests.length, 2);
+});
+
+Deno.test("DataPlaneClient: writes that fall silent are sent again under their numbers on one new connection, with one repeat of each open at a time (swamp-club#6444)", async () => {
+  const { client, requests } = heldClient({
+    writeSilentMs: 1,
+    writeResendMs: 1,
+  });
+  const writes = [client.writeResource(RESOURCE), client.writeLine("w", "x")];
+  await waitFor(() => requests.length >= 8, "each was sent again repeatedly");
+  const seqs = requests.map((r) => r.headers.get(WRITE_SEQ_HEADER));
+  assertEquals([...new Set(seqs)].sort(), ["1", "2"]);
+  // the two first repeats share the connection that replaced the silent one
+  assertEquals(requests.slice(0, 4).map((r) => r.fetch), [0, 0, 1, 1]);
+  for (const seq of ["1", "2"]) {
+    const open = requests.filter((r) =>
+      r.headers.get(WRITE_SEQ_HEADER) === seq && !r.signal.aborted
+    );
+    assertEquals(open.length, 2);
+  }
+  // the slow original still wins
+  requests[0].reply(Response.json({ version: 5 }));
+  requests[1].reply(new Response("{}"));
+  const [saved] = await Promise.all(writes);
+  assertEquals((saved as { version: number }).version, 5);
+  assertEquals(requests.every((r, i) => i < 2 || r.signal.aborted), true);
+});
+
+Deno.test("DataPlaneClient: silence repeats no read, and no write serve cannot run once", async () => {
+  const silence = { writeSilentMs: 1, writeResendMs: 1 };
+  const old = heldClient({ ...silence, writeOnce: false });
+  const write = old.client.writeResource(RESOURCE);
+  const current = heldClient(silence);
+  const read = current.client.queryData({ predicate: "true" });
+  const other = current.client.writeResource(RESOURCE);
+  // the numbered write's repeats show that the silence has passed
+  await waitFor(() => current.requests.length >= 4, "the write was repeated");
+  assertEquals(old.requests.length, 1);
+  assertEquals(
+    current.requests.filter((r) => r.path === "/data/query").length,
+    1,
+  );
+  old.requests[0].reply(Response.json({}));
+  current.requests[0].reply(new Response('{"count":0}\n'));
+  current.requests[1].reply(Response.json({}));
+  await Promise.all([write, read, other]);
+});
+
+Deno.test("DataPlaneClient: an upload that falls silent is checked on a new connection, and is never sent again (swamp-club#6444)", async () => {
+  const { client, requests } = heldClient({ writeSilentMs: 1 });
+  const upload = client.writeContent("w", "content");
+  await waitFor(() => requests.length === 2, "the upload was checked");
+  assertEquals(requests.map((r) => [r.method, r.fetch]), [
+    ["POST", 0],
+    ["GET", 1],
+  ]);
+  requests[1].reply(
+    Response.json({ state: "saved", receivedBytes: 7, handle: { version: 3 } }),
+  );
+  assertEquals((await upload).version, 3);
+});
+
+Deno.test("DataPlaneClient: loadSourceConfig posts the run's credential, and a refusal leaves the reply's text out", async () => {
+  const requests: [string, string, string | null][] = [];
+  let reply = () => Response.json({ config: { a: 1 }, secrets: ["zq"] });
+  const client = new DataPlaneClient({
+    baseUrl: "http://serve.test",
+    credential: () => "run-credential",
+    fetchImpl: (input, init) => {
+      const request = new Request(input, init);
+      requests.push([
+        request.method,
+        new URL(request.url).pathname,
+        request.headers.get("authorization"),
+      ]);
+      return Promise.resolve(reply());
+    },
+  });
+  assertEquals(await client.loadSourceConfig(), {
+    config: { a: 1 },
+    secrets: ["zq"],
+  });
+  assertEquals(requests, [
+    ["POST", "/data/source-config", "Bearer run-credential"],
+  ]);
+  for (
+    const refused of [
+      () => new Response("zq-text", { status: 403 }),
+      () => Response.json({ config: "zq-text" }),
+    ]
+  ) {
+    reply = refused;
+    const error = await assertRejects(() => client.loadSourceConfig(), Error);
+    assertEquals(error.message.includes("zq-text"), false);
   }
 });

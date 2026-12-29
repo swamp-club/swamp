@@ -29,7 +29,9 @@ import type { TelemetryService } from "../domain/telemetry/telemetry_service.ts"
 
 import type { DatastoreConfigData } from "../domain/datastore/datastore_config.ts";
 import type { VaultConfigData } from "../domain/vaults/vault_config.ts";
-import { isBooleanFlag } from "./boolean_flags.ts";
+import { containsExpressions } from "../domain/expressions/contains_expressions.ts";
+import { consumesNextArg } from "./boolean_flags.ts";
+import { processRuntimeSlot } from "../infrastructure/runtime/process_runtime.ts";
 
 const BUILTIN_VAULT_TYPES = new Set(["local_encryption", "mock"]);
 
@@ -45,6 +47,14 @@ export function isExternalVaultConfigured(
   return vaults.some((v) => !BUILTIN_VAULT_TYPES.has(v.type));
 }
 
+// an expression can name a secret, and a secret can be UUID-shaped, so it is
+// withheld rather than resolved and validated
+export function telemetryRepoId(
+  repoId: string | undefined,
+): string | undefined {
+  return containsExpressions(repoId) ? undefined : repoId;
+}
+
 /**
  * set once at the top of runCli and cleared in its finally; commands that emit
  * child telemetry read it via `getActiveTelemetryService()`
@@ -58,7 +68,7 @@ let activeTelemetryService: TelemetryService | null = null;
 export interface TelemetryContext {
   service: TelemetryService;
   userId: string | null;
-  /** undefined outside a swamp repo; the event is then keyed solely by userId */
+  /** undefined outside a swamp repo or when the marker's is an expression */
   repoId: string | undefined;
   telemetryEndpoint: string;
   keepFlushed: boolean;
@@ -90,6 +100,22 @@ export function clearActiveTelemetryContext(): void {
 
 export function getActiveTelemetryContext(): TelemetryContext | null {
   return activeTelemetryContext;
+}
+
+const methodRunType = processRuntimeSlot<{ modelType: string | undefined }>(
+  () => ({ modelType: undefined }),
+);
+
+export function noteInvocationModelType(modelType: string): void {
+  methodRunType().modelType = modelType;
+}
+
+export function invocationModelType(): string | undefined {
+  return methodRunType().modelType;
+}
+
+export function clearInvocationModelType(): void {
+  methodRunType().modelType = undefined;
 }
 
 /**
@@ -246,18 +272,6 @@ export function extractCommandInfo(args: string[]): CommandInvocationData {
   }
 
   return result;
-}
-
-/**
- * an option written `--log-level=debug` carries its value, so the next argument
- * is the command; swallowing it would misparse `--log-level=debug invite link`
- * and corrupt stdout routing
- */
-function consumesNextArg(arg: string, next: string | undefined): boolean {
-  return next !== undefined &&
-    !next.startsWith("-") &&
-    !isBooleanFlag(arg) &&
-    !arg.includes("=");
 }
 
 export function isTelemetryDisabled(args: string[]): boolean {

@@ -23,11 +23,13 @@ import { join } from "@std/path";
 import {
   AUTO_RESOLVE_INSTALL_DEADLINE_MS,
   createAutoResolveInstallerAdapter,
+  createAutoResolveOutputAdapter,
   EXTENSION_INSTALL_LOCK_MAX_WAIT_MS,
   hotLoadDatastoreDirs,
   isBundleArtifactPath,
   isPulledSkillPath,
 } from "./auto_resolver_adapters.ts";
+import { openOutputHold } from "./committed_output.ts";
 import { createTarGz } from "../infrastructure/archive/tar_archive.ts";
 import { computeChecksum } from "../domain/models/checksum.ts";
 import type { ExtensionArchiveCache } from "../domain/extensions/extension_archive_cache.ts";
@@ -46,6 +48,16 @@ import { modelRegistry } from "../domain/models/model.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import type { ModelDefinition } from "../domain/models/model.ts";
 import { z } from "zod";
+import type {
+  AutoResolveOutputPort,
+  ExtensionInstallOutcome,
+} from "../domain/extensions/extension_auto_resolver.ts";
+
+function installedVersion(
+  outcome: ExtensionInstallOutcome,
+): string | undefined {
+  return outcome.kind === "installed" ? outcome.version : undefined;
+}
 
 // import the models barrel so command/shell is registered and does not collide
 // with user-fixture registrations
@@ -906,7 +918,7 @@ Deno.test("auto_resolver_adapters: install treats a dependency in the resolved l
       registryRecord(parent, version),
     );
 
-    assertEquals(result?.version, version);
+    assertEquals(installedVersion(result), version);
     // the root's record comes from the resolver
     assertEquals(fetched, []);
     const recorded = await LockfileRepository.create(lockfilePath);
@@ -992,7 +1004,7 @@ Deno.test("auto_resolver_adapters: install shares one registry deadline across a
       registryRecord(parent, version),
     );
 
-    assertEquals(result?.version, version);
+    assertEquals(installedVersion(result), version);
     assertEquals(new Set(calls.map((c) => c.name)), new Set([parent, dep]));
     assertEquals(
       new Set(calls.map((c) => c.call)),
@@ -1049,7 +1061,7 @@ Deno.test("auto_resolver_adapters: a forced re-run after a skill conflict keeps 
     });
     const result = await adapter.install(name, registryRecord(name, version));
 
-    assertEquals(result?.version, version);
+    assertEquals(installedVersion(result), version);
     assertEquals(signals.length, 4);
     assertEquals(signals.every((s) => s === signals[0]), true);
   } finally {
@@ -1433,7 +1445,7 @@ Deno.test("auto_resolver_adapters: install retries past a skill dir another exte
     });
     const result = await adapter.install(name, registryRecord(name, version));
 
-    assertEquals(result?.version, version);
+    assertEquals(installedVersion(result), version);
     assertEquals(await Deno.readTextFile(join(skillDir, "SKILL.md")), "x");
     assertEquals(await Deno.readTextFile(join(skillDir, "other.md")), "other");
   } finally {
@@ -1506,7 +1518,7 @@ Deno.test("auto_resolver_adapters: install re-installs a pinned beta entry on it
       latestBeta: version,
     });
 
-    assertEquals(result?.version, version);
+    assertEquals(installedVersion(result), version);
     assertEquals(channels, ["beta", "beta"]);
     const recorded = await LockfileRepository.create(lockfilePath);
     assertEquals(recorded.getEntry(name)?.channel, "beta");
@@ -1670,7 +1682,7 @@ for (const skillSurvives of [true, false]) {
           registryRecord(name, version),
         );
 
-        assertEquals(result?.version, version);
+        assertEquals(installedVersion(result), version);
         assertEquals(
           await Deno.readTextFile(join(repoDir, skillPath, "SKILL.md")),
           "x",
@@ -1731,7 +1743,7 @@ Deno.test("auto_resolver_adapters: install merges into a skill dir the resolved 
     });
     const result = await adapter.install(name, registryRecord(name, version));
 
-    assertEquals(result?.version, version);
+    assertEquals(installedVersion(result), version);
     assertEquals(
       await Deno.readTextFile(join(repoDir, skillPath, "SKILL.md")),
       "x",
@@ -1771,7 +1783,7 @@ Deno.test("auto_resolver_adapters: install puts a pinned entry without a recorde
     });
     const result = await adapter.install(name, registryRecord(name, version));
 
-    assertEquals(result?.version, version);
+    assertEquals(installedVersion(result), version);
     assertEquals(
       await Deno.readTextFile(
         swampPath(repoDir, SWAMP_SUBDIRS.pulledSkills, "foo", "SKILL.md"),
@@ -1827,10 +1839,8 @@ Deno.test("auto_resolver_adapters: install refuses a skill conflict the pinned e
       resolvedLockfilePath: () => resolvedPath,
     });
 
-    assertEquals(
-      await adapter.install(name, registryRecord(name, version)),
-      null,
-    );
+    const outcome = await adapter.install(name, registryRecord(name, version));
+    assertEquals(outcome.kind, "conflict");
     assertEquals(
       await Deno.readTextFile(
         join(repoDir, ".claude", "skills", "bar", "SKILL.md"),
@@ -1880,7 +1890,7 @@ Deno.test("auto_resolver_adapters: install keeps a new dependency's skill out of
       registryRecord(parent, version),
     );
 
-    assertEquals(result?.version, version);
+    assertEquals(installedVersion(result), version);
     assertEquals(await Deno.readTextFile(userSkill), "mine");
     assertEquals(
       await Deno.readTextFile(
@@ -2036,7 +2046,7 @@ Deno.test("auto_resolver_adapters: install reads and fills the archive cache", a
 
     const result = await adapter.install(name, registryRecord(name, version));
 
-    assertEquals(result?.version, version);
+    assertEquals(installedVersion(result), version);
     assertEquals(gets, [checksum]);
     assertEquals(puts, [checksum]);
   } finally {
@@ -2084,3 +2094,85 @@ Deno.test("auto_resolver_adapters: a skill dir linking outside the repo is refus
     await Deno.remove(outside, { recursive: true }).catch(() => {});
   }
 });
+
+Deno.test("auto_resolver_adapters: inspectInstallation finds a shared entry's skill in this checkout's own tool dir", async () => {
+  const tmpDir = await Deno.makeTempDir({ prefix: "swamp_test_" });
+  try {
+    const kept = [".swamp/pulled-extensions/@fake/skilled/models/x.ts"];
+    const lockfilePath = await seedLockfile(tmpDir, {
+      "@fake/skilled": [...kept, ".claude/skills/skilled"],
+    });
+    await seedPulledTree(tmpDir, "@fake/skilled", kept);
+    await ensureDir(join(tmpDir, ".kiro", "skills", "skilled"));
+    await Deno.writeTextFile(
+      join(tmpDir, ".swamp.yaml"),
+      `swampVersion: "1"\ninitializedAt: "2026-01-01T00:00:00.000Z"\n` +
+        `tools:\n  - kiro\ndatastore:\n  type: filesystem\n  path: store\n` +
+        `  format: 3\n  managedConfig: true\n`,
+    );
+    const adapter = createAutoResolveInstallerAdapter({
+      ...stubCallbacks,
+      lockfilePath,
+      repoDir: tmpDir,
+      denoRuntime: stubDenoRuntime,
+    });
+
+    assertEquals(
+      (await adapter.inspectInstallation("@fake/skilled")).state,
+      "intact",
+    );
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+
+const MESSAGES: {
+  [K in keyof AutoResolveOutputPort]: Parameters<AutoResolveOutputPort[K]>;
+} = {
+  searching: ["@a/b"],
+  installing: ["@a/b", "1", undefined],
+  installed: ["@a/b", "1", 1],
+  notFound: ["@a/b"],
+  networkError: ["@a/b", "offline"],
+  alreadyInstalledButFailed: ["@a/b", "path"],
+  installedWithoutType: ["@a/b", "@a/b/c", "1", "2"],
+  alreadyInstalledTruncated: ["@a/b", "path", ["x.ts"]],
+  legacyInstallation: ["@a/b", ["path"]],
+  recordedLocally: [{
+    name: "@a/b",
+    version: "1",
+    reason: "repo_trusted",
+    shareable: true,
+  }],
+  unrecorded: ["@a/b", "1", ["path"], true],
+  collectiveNotTrusted: ["a", "@a/b"],
+  localSourceFailed: ["@a/b", { file: "x.ts", error: "broken" }],
+  noStableVersion: ["@a/b"],
+  installBusy: ["@a/b", "@a/b", null, 10],
+};
+
+for (const mode of ["log", "json"] as const) {
+  Deno.test(`createAutoResolveOutputAdapter: every message survives a root that did not commit, in ${mode} mode (swamp-club#6359)`, () => {
+    const output = createAutoResolveOutputAdapter(mode);
+    assertEquals(Object.keys(output).sort(), Object.keys(MESSAGES).sort());
+    const saved = console.log;
+    let lines = 0;
+    console.log = () => lines++;
+    const hold = openOutputHold("held");
+    const silent: string[] = [];
+    try {
+      for (const [name, args] of Object.entries(MESSAGES)) {
+        const before = lines;
+        const write = output[name as keyof AutoResolveOutputPort] as (
+          ...args: unknown[]
+        ) => void;
+        write(...args);
+        if (lines === before) silent.push(name);
+      }
+    } finally {
+      hold.end(false);
+      console.log = saved;
+    }
+    assertEquals(silent, []);
+  });
+}

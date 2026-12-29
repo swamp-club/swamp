@@ -33,6 +33,7 @@ import {
   DEFAULT_QUEUE_TIMEOUT_MS,
   type DispatchGateway,
   DispatchService,
+  MAX_UNRECORDED_REFUSALS,
   withWrittenVersions,
   WorkerAffinityLostError,
   WorkerIneligibleError,
@@ -56,6 +57,11 @@ import type { OrchestratorOwner } from "../domain/models/worker/orchestrator_own
 import { errorPaths, UserError } from "../domain/errors.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import type { ModelDefinition } from "../domain/models/model.ts";
+import { modelRegistry } from "../domain/models/model.ts";
+import {
+  modelKindAdapter,
+  removeAttachedExtensionsForType,
+} from "../domain/extensions/model_kind_adapter.ts";
 import type { WrittenVersion } from "../domain/datastore/datastore_sync_service.ts";
 import { writtenVersionsOf } from "../domain/models/method_execution_service.ts";
 import {
@@ -75,7 +81,6 @@ import {
   RpcError,
 } from "../domain/remote/rpc_channel.ts";
 import {
-  type LegacyStepDelivery,
   remoteOutputsOf,
   type RemoteStepRequest,
 } from "../domain/remote/remote_dispatch.ts";
@@ -123,11 +128,13 @@ type DispatchBehavior = (
 function createHarness(options?: {
   workers?: WorkerSnapshot[];
   queueTimeoutMs?: number;
+  unrecordedGiveUpMs?: number;
   holdTransition?: (
     methodName: string,
     inputs: Record<string, unknown>,
   ) => Promise<void>;
   owner?: OrchestratorOwner;
+  verificationPending?: (name: string) => boolean;
 }) {
   const pool = new Map<string, WorkerSnapshot>(
     (options?.workers ?? [snapshot({ name: "w1" })]).map((w) => [w.name, w]),
@@ -163,9 +170,15 @@ function createHarness(options?: {
       if (entry) pool.set(name, { ...entry, status: "busy" });
       return behavior(name, params, options).finally(() => {
         const after = pool.get(name);
-        if (after) pool.set(name, { ...after, status: "idle" });
+        // a status the behavior set itself, such as a re-enrollment, stands
+        if (after?.status === "busy") {
+          pool.set(name, { ...after, status: "idle" });
+        }
       });
     },
+    ...(options?.verificationPending
+      ? { verificationPending: options.verificationPending }
+      : {}),
   };
 
   const dispatches = new DispatchRegistry();
@@ -177,6 +190,7 @@ function createHarness(options?: {
     dispatches,
     bundles,
     queueTimeoutMs: options?.queueTimeoutMs ?? 2_000,
+    unrecordedGiveUpMs: options?.unrecordedGiveUpMs,
     runModelMethod: (input) => {
       transitions.push({
         typeArg: input.typeArg,
@@ -1975,12 +1989,12 @@ Deno.test("executeRemote: a refused affinity step fails when its pinned worker h
 // a failed first affinity step settles waiting steps by why it failed, never as
 // a lost worker named 'unknown'; w2 has more free capacity so an unbound step
 // picks it, a bound one goes to w1
-function affinityFailureHarness(options?: { w1ProtocolVersion?: number }) {
+function affinityFailureHarness() {
   return createHarness({
     workers: [
       snapshot({
         name: "w1",
-        protocolVersion: options?.w1ProtocolVersion ?? REMOTE_PROTOCOL_VERSION,
+        protocolVersion: REMOTE_PROTOCOL_VERSION,
       }),
       snapshot({ name: "w2", capacity: 2 }),
     ],
@@ -2023,34 +2037,6 @@ Deno.test("executeRemote: a waiting affinity step runs on the worker its first s
   const result = await good;
   assertEquals(result.workerName, "w1");
   assertEquals(h.dispatchCalls.map((c) => c.name), ["w1", "w1"]);
-});
-
-Deno.test("executeRemote: a version 5 first affinity step refused in its frame binds its waiting step to the chosen worker (swamp-club#4113)", async () => {
-  const h = affinityFailureHarness({ w1ProtocolVersion: 5 });
-  const affinityKey = `run-${crypto.randomUUID()}:job-j`;
-  const frameHeld = Promise.withResolvers<void>();
-  let framesBuilt = 0;
-
-  const bad = h.service.executeRemote(stepRequest({
-    placement: { labels: {}, platform: "linux", affinityKey, target: "w1" },
-    stepName: "bad",
-    legacyDelivery: async () => {
-      framesBuilt++;
-      await frameHeld.promise;
-      throw new Error("Method arguments validation failed: Too small");
-    },
-  }));
-  const good = h.service.executeRemote(stepRequest({
-    placement: { labels: {}, platform: "linux", affinityKey },
-    stepName: "good",
-  }));
-  await waitFor(() => framesBuilt === 1, "the first step's frame building");
-  frameHeld.resolve();
-
-  await assertRejects(() => bad, Error, "Method arguments validation failed");
-  const result = await good;
-  assertEquals(result.workerName, "w1");
-  assertEquals(h.dispatchCalls.map((c) => c.name), ["w1"]);
 });
 
 Deno.test("executeRemote: a later affinity step runs on the worker a failed first step bound (swamp-club#4113)", async () => {
@@ -2440,6 +2426,11 @@ for (
       (name: string) => new WorkerNotDispatchableError(name, "at_capacity"),
     ],
     [
+      "an unwritable state record",
+      (name: string) =>
+        new WorkerNotDispatchableError(name, "state_unrecorded"),
+    ],
+    [
       "worker_busy",
       (_name: string) =>
         new RpcError({ code: "worker_busy", message: "at capacity" }),
@@ -2565,7 +2556,9 @@ Deno.test("executeRemote: dataOutputOverrides and tagOverrides are stored on the
   await h.service.executeRemote(stepRequest({
     dataOutputOverrides: overrides,
     tagOverrides: tags,
+    initiatedBy: "user:caller",
   }));
+  assertEquals(capturedDispatch!.initiatedBy, "user:caller");
   assertEquals(capturedDispatch!.dataOutputOverrides, overrides);
   assertEquals(capturedDispatch!.tagOverrides, tags);
 });
@@ -2652,56 +2645,7 @@ Deno.test("DispatchService: revoking the worker's token mid-dispatch fails the s
   gateway.dispose();
 });
 
-Deno.test("DispatchService: a version 5 worker receives the frame the legacy delivery builds, with its plaintext (swamp-club#2760)", async () => {
-  const h = createHarness({
-    workers: [snapshot({ name: "w1", protocolVersion: 5 })],
-  });
-  const sentinel = `__SWAMP_VSEC_${"0a1b2c3d".repeat(4)}_0__`;
-  const registered: Array<Record<string, unknown>> = [];
-  h.setBehavior((name) => {
-    for (const entry of h.dispatches.forWorker(name)) {
-      registered.push({ ...entry });
-    }
-    return Promise.resolve<DispatchResult>({
-      status: "success",
-      outputs: [],
-      logs: [],
-      durationMs: 1,
-    });
-  });
-
-  await h.service.executeRemote(stepRequest({
-    methodArgs: { run: `echo ${sentinel}` },
-    legacyDelivery: () =>
-      Promise.resolve({
-        globalArgs: {},
-        methodArgs: { run: "echo s3cret" },
-        unresolvedMethodArgs: { run: `echo ${sentinel}` },
-        secretBag: [{ sentinel, value: "s3cret", dataOrigin: false }],
-        secretValues: ["s3cret"],
-        resolveSecrets: (value) => value,
-      }),
-  }));
-
-  const params = h.dispatchCalls[0].params;
-  assertEquals(params.execution.protocolVersion, 5);
-  assertEquals(params.execution.methodArgs, { run: "echo s3cret" });
-  assertEquals(params.unresolvedMethodArgs, { run: `echo ${sentinel}` });
-  assertEquals(params.secretBag, [{
-    sentinel,
-    value: "s3cret",
-    dataOrigin: false,
-  }]);
-  assertEquals(params.secretValues, ["s3cret"]);
-  assertEquals(params.referenceBag, undefined);
-  // The bag goes to the worker only; the dispatch registry never holds it.
-  assertEquals(registered.length, 1);
-  assertEquals("secretBag" in registered[0], false);
-  assertEquals("unresolvedMethodArgs" in registered[0], false);
-  assertEquals(registered[0].protocolVersion, 5);
-});
-
-Deno.test("DispatchService: a version 6 worker receives the arguments with their sentinels and the references behind them, and nothing is loaded (typed-secrets 5.2)", async () => {
+Deno.test("DispatchService: a worker receives the arguments with their sentinels and the references behind them, and nothing is loaded (typed-secrets 5.2)", async () => {
   const h = createHarness();
   const sentinel = `__SWAMP_VSEC_${"0a1b2c3d".repeat(4)}_0__`;
   const referenceBag = [{
@@ -2721,20 +2665,14 @@ Deno.test("DispatchService: a version 6 worker receives the arguments with their
       durationMs: 1,
     });
   });
-  let legacyCalls = 0;
   await h.service.executeRemote(stepRequest({
     globalArgs: { region: "us-east" },
     methodArgs: { run: `echo ${sentinel}` },
     referenceBag,
     secretReferences: [{ vaultName: "v", key: "token" }],
     redactorSeeds: ["literal-sensitive"],
-    legacyDelivery: () => {
-      legacyCalls++;
-      return Promise.reject(new Error("a version 6 frame loads nothing"));
-    },
   }));
 
-  assertEquals(legacyCalls, 0);
   const params = h.dispatchCalls[0].params;
   assertEquals(params.execution.protocolVersion, REMOTE_PROTOCOL_VERSION);
   assertEquals(params.execution.globalArgs, { region: "us-east" });
@@ -2744,7 +2682,6 @@ Deno.test("DispatchService: a version 6 worker receives the arguments with their
   for (const field of ["secretValues", "secretBag", "unresolvedMethodArgs"]) {
     assertEquals(field in params, false);
   }
-  assertEquals(registered[0].protocolVersion, REMOTE_PROTOCOL_VERSION);
   assertEquals([...registered[0].bagReferences ?? []], [
     bagReferenceId("v", "token"),
   ]);
@@ -2754,62 +2691,13 @@ Deno.test("DispatchService: a version 6 worker receives the arguments with their
   );
 });
 
-Deno.test("DispatchService: a step re-dispatched across versions sends each worker its own frame, and the legacy delivery runs at most once (typed-secrets 5.2)", async () => {
-  const h = createHarness({
-    workers: [
-      snapshot({ name: "old-1", protocolVersion: 5 }),
-      snapshot({ name: "old-2", protocolVersion: 5 }),
-      snapshot({ name: "new", protocolVersion: 6 }),
-    ],
-  });
-  const sentinel = `__SWAMP_VSEC_${"0a1b2c3d".repeat(4)}_0__`;
-  let legacyCalls = 0;
-  let legacy: Promise<LegacyStepDelivery> | undefined;
-  h.setBehavior((name) => {
-    if (h.dispatchCalls.length < 3) {
-      h.pool.delete(name);
-      return Promise.reject(new WorkerNotDispatchableError(name, "draining"));
-    }
-    return Promise.resolve<DispatchResult>({
-      status: "success",
-      outputs: [],
-      logs: [],
-      durationMs: 1,
-    });
-  });
-  await h.service.executeRemote(stepRequest({
-    methodArgs: { run: `echo ${sentinel}` },
-    legacyDelivery: () =>
-      legacy ??= (legacyCalls++,
-        Promise.resolve({
-          globalArgs: {},
-          methodArgs: { run: "echo s3cret" },
-          secretValues: ["s3cret"],
-          resolveSecrets: (value) => value,
-        })),
-  }));
-  assertEquals(h.dispatchCalls.length, 3);
-  for (const { name, params } of h.dispatchCalls) {
-    if (name.startsWith("old")) {
-      assertEquals(params.execution.protocolVersion, 5);
-      assertEquals(params.execution.methodArgs, { run: "echo s3cret" });
-    } else {
-      assertEquals(params.execution.protocolVersion, 6);
-      assertEquals(params.execution.methodArgs, { run: `echo ${sentinel}` });
-      assertEquals(plaintextFieldsOf(params), []);
-    }
-  }
-  assertEquals(legacyCalls, 1);
-});
-
 Deno.test("DispatchService: a worker that re-enrolled at another version before the send gets a frame built for its new version (typed-secrets 5.2)", async () => {
   const h = createHarness({
-    workers: [snapshot({ name: "w1", protocolVersion: 5 })],
+    workers: [snapshot({ name: "w1", protocolVersion: 6 })],
   });
-  let legacyCalls = 0;
   h.setBehavior((name, params) => {
-    if (params.execution.protocolVersion === 5) {
-      h.pool.set(name, snapshot({ name, protocolVersion: 6 }));
+    if (params.execution.protocolVersion === 6) {
+      h.pool.set(name, snapshot({ name, protocolVersion: 7 }));
       return Promise.reject(
         new WorkerNotDispatchableError(name, "version_changed"),
       );
@@ -2821,39 +2709,41 @@ Deno.test("DispatchService: a worker that re-enrolled at another version before 
       durationMs: 1,
     });
   });
-  await h.service.executeRemote(stepRequest({
-    legacyDelivery: () => {
-      legacyCalls++;
-      return Promise.resolve({
-        globalArgs: {},
-        methodArgs: { value: 1 },
-        secretValues: ["s3cret"],
-        resolveSecrets: (value) => value,
-      });
-    },
-  }));
+  await h.service.executeRemote(stepRequest());
   assertEquals(
     h.dispatchCalls.map((call) => call.params.execution.protocolVersion),
-    [5, 6],
+    [6, 7],
   );
   assertEquals(plaintextFieldsOf(h.dispatchCalls[1].params), []);
-  assertEquals(legacyCalls, 1);
 });
 
-Deno.test("DispatchService: a version 5 frame that cannot be built fails the step before any lease, registration or send, and frees the worker (typed-secrets 5.2)", async () => {
+Deno.test("DispatchService: a stale v5 worker is refused before acquiring a lease or sending a dispatch", async () => {
   const h = createHarness({
     workers: [snapshot({ name: "w1", protocolVersion: 5 })],
   });
   await assertRejects(
+    () => h.service.executeRemote(stepRequest()),
+    Error,
+    "Unsupported worker protocol version 5",
+  );
+  assertEquals(h.dispatchCalls, []);
+  assertEquals(h.transitions.filter((t) => t.methodName === "acquire"), []);
+  assertEquals(h.dispatches.forWorker("w1"), []);
+});
+
+Deno.test("DispatchService: a placement refusal fails before acquiring a lease and frees the worker", async () => {
+  const h = createHarness({
+    workers: [snapshot({ name: "w1" })],
+  });
+  await assertRejects(
     () =>
       h.service.executeRemote(stepRequest({
-        legacyDelivery: () =>
-          Promise.reject(
-            new Error("Method arguments validation failed: bad"),
-          ),
+        placeArguments: () => {
+          throw new Error("placement refused");
+        },
       })),
     Error,
-    "Method arguments validation failed: bad",
+    "placement refused",
   );
   assertEquals(h.dispatchCalls.length, 0);
   assertEquals(
@@ -2865,7 +2755,7 @@ Deno.test("DispatchService: a version 5 frame that cannot be built fails the ste
   assertEquals(h.dispatchCalls.length, 1);
 });
 
-Deno.test("DispatchService: a version 6 worker's arguments_validated event calls the hook once before the result, and is never forwarded (swamp-club#3681)", async () => {
+Deno.test("DispatchService: a worker's arguments_validated event calls the hook once before the result, and is never forwarded (swamp-club#3681)", async () => {
   const h = createHarness();
   const order: string[] = [];
   const forwarded: RpcStreamEvent[] = [];
@@ -2890,32 +2780,9 @@ Deno.test("DispatchService: a version 6 worker's arguments_validated event calls
   }));
   assertEquals(order, ["result", "validated"]);
   assertEquals(forwarded.map((event) => event.kind), ["method_event"]);
-
-  // A version 5 worker's event stands for nothing: its frame's builder
-  // already called the hook.
-  const v5 = createHarness({
-    workers: [snapshot({ name: "w1", protocolVersion: 5 })],
-  });
-  let v5Calls = 0;
-  v5.setBehavior((_name, _params, options) => {
-    options?.onEvent?.({ kind: ARGUMENTS_VALIDATED_EVENT });
-    return Promise.resolve<DispatchResult>({
-      status: "success",
-      outputs: [],
-      logs: [],
-      durationMs: 1,
-    });
-  });
-  await v5.service.executeRemote(stepRequest({
-    onArgumentsValidated: () => {
-      v5Calls++;
-      return Promise.resolve();
-    },
-  }));
-  assertEquals(v5Calls, 0);
 });
 
-Deno.test("DispatchService: a hook that fails after a version 6 worker validated leaves the step the method's outcome, its console output forwarded, and a method's own failure is reported", async () => {
+Deno.test("DispatchService: a hook that fails after a worker validated leaves the step the method's outcome, its console output forwarded, and a method's own failure is reported", async () => {
   const h = createHarness();
   h.setBehavior((_name, _params, options) => {
     options?.onEvent?.({ kind: ARGUMENTS_VALIDATED_EVENT });
@@ -3634,191 +3501,6 @@ Deno.test("DispatchService: a worker gone before its frame is built sends the st
   assertEquals(h.dispatchCalls.length, 1);
 });
 
-const V5_SENTINEL = `__SWAMP_VSEC_${"0a1b2c3d".repeat(4)}_0__`;
-const V5_SENTINEL_RUN = `m="${V5_SENTINEL}"; printf %s "$m"`;
-
-/** refuses run text other than the sentinel form, as dataSplicePlacer does */
-function sentinelOnlyPlacer(where: "global" | "method") {
-  return (
-    args: {
-      globalArgs: Record<string, unknown>;
-      methodArgs: Record<string, unknown>;
-    },
-    platform: string,
-  ) => {
-    const run = where === "global" ? args.globalArgs.run : args.methodArgs.run;
-    if (run !== V5_SENTINEL_RUN) {
-      throw new Error("shell_data_placement_refused");
-    }
-    const reference = platform === "windows"
-      ? "$env:__SWAMP_IN_0"
-      : "${__SWAMP_IN_0}";
-    const placedRun = `m="${reference}"; printf %s "$m"`;
-    const env = { __SWAMP_IN_0: V5_SENTINEL };
-    return where === "global"
-      ? {
-        globalArgs: { ...args.globalArgs, run: placedRun },
-        methodArgs: { ...args.methodArgs, env },
-      }
-      : {
-        globalArgs: args.globalArgs,
-        methodArgs: { ...args.methodArgs, run: placedRun, env },
-      };
-  };
-}
-
-function resolveV5Sentinel(value: unknown): unknown {
-  return JSON.parse(JSON.stringify(value).replaceAll(V5_SENTINEL, "s3cret"));
-}
-
-const V5_RESOLVED_RUN = V5_SENTINEL_RUN.replace(V5_SENTINEL, "s3cret");
-
-Deno.test("DispatchService: a version 5 frame carries the placement made on the sentinel form, with values resolved, instead of placing the resolved text (swamp-club#4887)", async () => {
-  const h = createHarness({
-    workers: [snapshot({ name: "w1", protocolVersion: 5 })],
-  });
-  await h.service.executeRemote(stepRequest({
-    globalArgs: { region: "raw" },
-    methodArgs: { run: V5_SENTINEL_RUN },
-    placeArguments: sentinelOnlyPlacer("method"),
-    legacyDelivery: () =>
-      Promise.resolve({
-        globalArgs: { region: "parsed" },
-        methodArgs: { run: V5_RESOLVED_RUN },
-        unresolvedMethodArgs: { run: V5_SENTINEL_RUN },
-        secretBag: [{
-          sentinel: V5_SENTINEL,
-          value: "s3cret",
-          dataOrigin: false,
-        }],
-        secretValues: ["s3cret"],
-        resolveSecrets: resolveV5Sentinel,
-      }),
-  }));
-
-  const params = h.dispatchCalls[0].params;
-  assertEquals(params.execution.protocolVersion, 5);
-  assertEquals(params.execution.globalArgs, { region: "parsed" });
-  assertEquals(params.execution.methodArgs, {
-    run: 'm="${__SWAMP_IN_0}"; printf %s "$m"',
-    env: { __SWAMP_IN_0: "s3cret" },
-  });
-  assertEquals(params.unresolvedMethodArgs, {
-    run: 'm="${__SWAMP_IN_0}"; printf %s "$m"',
-    env: { __SWAMP_IN_0: V5_SENTINEL },
-  });
-});
-
-Deno.test("DispatchService: a version 5 frame whose run is a global argument gets the placed run among its globals and the generated env in the args its worker runs (swamp-club#4887)", async () => {
-  const h = createHarness({
-    workers: [snapshot({ name: "w1", protocolVersion: 5 })],
-  });
-  await h.service.executeRemote(stepRequest({
-    globalArgs: { run: V5_SENTINEL_RUN },
-    methodArgs: {},
-    placeArguments: sentinelOnlyPlacer("global"),
-    legacyDelivery: () =>
-      Promise.resolve({
-        globalArgs: { run: V5_RESOLVED_RUN },
-        methodArgs: {},
-        unresolvedMethodArgs: {},
-        secretBag: [{
-          sentinel: V5_SENTINEL,
-          value: "s3cret",
-          dataOrigin: false,
-        }],
-        secretValues: ["s3cret"],
-        resolveSecrets: resolveV5Sentinel,
-      }),
-  }));
-
-  const params = h.dispatchCalls[0].params;
-  assertEquals(params.execution.globalArgs, {
-    run: 'm="${__SWAMP_IN_0}"; printf %s "$m"',
-  });
-  assertEquals(params.execution.methodArgs, {
-    env: { __SWAMP_IN_0: "s3cret" },
-  });
-  assertEquals(params.unresolvedMethodArgs, {
-    env: { __SWAMP_IN_0: V5_SENTINEL },
-  });
-});
-
-Deno.test("DispatchService: a placement refused on the sentinel form fails a version 5 step before its frame loads anything (swamp-club#4887)", async () => {
-  const h = createHarness({
-    workers: [snapshot({ name: "w1", protocolVersion: 5 })],
-  });
-  let legacyCalls = 0;
-  await assertRejects(
-    () =>
-      h.service.executeRemote(stepRequest({
-        methodArgs: { run: "echo authored-differently" },
-        placeArguments: sentinelOnlyPlacer("method"),
-        legacyDelivery: () => {
-          legacyCalls++;
-          return Promise.reject(new Error("loaded a vault"));
-        },
-      })),
-    Error,
-    "shell_data_placement_refused",
-  );
-  assertEquals(legacyCalls, 0);
-  assertEquals(h.dispatchCalls, []);
-});
-
-Deno.test("DispatchService: a version 5 step re-dispatched to a worker of another platform is placed for each, from one legacy delivery left as it was built (swamp-club#4887)", async () => {
-  const h = createHarness({
-    workers: [
-      snapshot({ name: "w1", platform: "linux", protocolVersion: 5 }),
-      snapshot({ name: "w2", platform: "windows", protocolVersion: 5 }),
-    ],
-  });
-  let attempts = 0;
-  h.setBehavior((name) => {
-    attempts++;
-    if (attempts === 1) {
-      h.pool.delete(name);
-      h.service.notifyGraceExpired(snapshot({ name }));
-      return Promise.reject(new ChannelClosedError("control socket closed"));
-    }
-    return Promise.resolve({
-      status: "success",
-      outputs: [],
-      logs: [],
-      durationMs: 1,
-    });
-  });
-  const delivered = {
-    globalArgs: {},
-    methodArgs: { run: V5_RESOLVED_RUN },
-    unresolvedMethodArgs: { run: V5_SENTINEL_RUN },
-    secretBag: [{ sentinel: V5_SENTINEL, value: "s3cret", dataOrigin: false }],
-    secretValues: ["s3cret"],
-    resolveSecrets: resolveV5Sentinel,
-  };
-  let legacy: Promise<typeof delivered> | undefined;
-  let legacyCalls = 0;
-  await h.service.executeRemote(stepRequest({
-    placement: { labels: {} },
-    methodArgs: { run: V5_SENTINEL_RUN },
-    placeArguments: sentinelOnlyPlacer("method"),
-    legacyDelivery: () =>
-      legacy ??= (legacyCalls++, Promise.resolve(delivered)),
-  }));
-
-  assertEquals(legacyCalls, 1);
-  assertEquals(h.dispatchCalls.map((c) => c.name), ["w1", "w2"]);
-  assertEquals(
-    h.dispatchCalls.map((c) => c.params.execution.methodArgs.run),
-    [
-      'm="${__SWAMP_IN_0}"; printf %s "$m"',
-      'm="$env:__SWAMP_IN_0"; printf %s "$m"',
-    ],
-  );
-  assertEquals(delivered.methodArgs, { run: V5_RESOLVED_RUN });
-  assertEquals(delivered.unresolvedMethodArgs, { run: V5_SENTINEL_RUN });
-});
-
 Deno.test("DispatchService.queueTimeoutMs: reports the reloaded value, and the default when cleared", () => {
   const h = createHarness({ queueTimeoutMs: 600_000 });
   assertEquals(h.service.queueTimeoutMs, 600_000);
@@ -4005,5 +3687,455 @@ Deno.test("DispatchService: a step refused for its own cause during a planned re
         }),
       ),
     WorkerIneligibleError,
+  );
+});
+
+function laneRequest(onEvent?: (event: RpcStreamEvent) => void) {
+  return stepRequest({
+    workflowRunId: "run-1",
+    jobName: "main",
+    placement: { labels: {}, platform: "linux", lane: { worker: "w1" } },
+    onEvent,
+  });
+}
+
+Deno.test("DispatchService: a lane whose unverified worker is still being verified queues, and is sent once the worker is promoted", async () => {
+  let pending = true;
+  const h = createHarness({
+    workers: [snapshot({ name: "w1", status: "unverified" })],
+    queueTimeoutMs: 60_000,
+    verificationPending: () => pending,
+  });
+  const events: RpcStreamEvent[] = [];
+  const result = h.service.executeRemote(laneRequest((e) => events.push(e)));
+  await waitFor(
+    () => events.some((e) => e.kind === "queued"),
+    "the lane to queue",
+  );
+  assertEquals(h.dispatchCalls.length, 0);
+
+  pending = false;
+  h.pool.set("w1", snapshot({ name: "w1" }));
+  h.service.notifyWorkerIdle(snapshot({ name: "w1" }));
+  await result;
+  assertEquals(h.dispatchCalls.map((c) => c.name), ["w1"]);
+});
+
+Deno.test("DispatchService: a lane waiting on a worker whose verification then fails is woken and fails as ineligible, never sent", async () => {
+  let pending = true;
+  const h = createHarness({
+    workers: [snapshot({ name: "w1", status: "unverified" })],
+    queueTimeoutMs: 60_000,
+    verificationPending: () => pending,
+  });
+  const events: RpcStreamEvent[] = [];
+  const result = h.service.executeRemote(laneRequest((e) => events.push(e)));
+  await waitFor(
+    () => events.some((e) => e.kind === "queued"),
+    "the lane to queue",
+  );
+
+  pending = false;
+  h.service.notifyWorkerVerifyFailed(
+    snapshot({ name: "w1", status: "unverified" }),
+  );
+  const error = await assertRejects(() => result, WorkerIneligibleError);
+  assertEquals(error.reason, "unverified");
+  assertEquals(h.dispatchCalls.length, 0);
+});
+
+Deno.test("DispatchService: a lane whose worker re-enrolled between scheduling and the send re-queues while its verification is pending", async () => {
+  let pending = false;
+  const h = createHarness({
+    queueTimeoutMs: 60_000,
+    verificationPending: () => pending,
+  });
+  h.setBehavior((name) => {
+    if (h.dispatchCalls.length === 1) {
+      pending = true;
+      h.pool.set(name, snapshot({ name, status: "unverified" }));
+      return Promise.reject(new WorkerNotDispatchableError(name, "unverified"));
+    }
+    return Promise.resolve<DispatchResult>({
+      status: "success",
+      outputs: [],
+      logs: [],
+      durationMs: 1,
+    });
+  });
+  let failure: unknown;
+  const result = h.service.executeRemote(laneRequest());
+  result.catch((e: unknown) => {
+    failure = e;
+  });
+  await waitFor(() => h.dispatchCalls.length === 1, "the first send");
+  // the refused send waits for a pool change; keep waking it until it queues
+  await waitFor(() => {
+    if (failure !== undefined) throw failure;
+    h.service.notifyWorkerIdle(snapshot({ name: "w2" }));
+    return h.transitions.some((t) => t.methodName === "enqueue");
+  }, "the refused lane to queue on its re-enrolled worker");
+  assertEquals(h.dispatchCalls.length, 1);
+
+  pending = false;
+  h.pool.set("w1", snapshot({ name: "w1" }));
+  h.service.notifyWorkerIdle(snapshot({ name: "w1" }));
+  await result;
+  assertEquals(h.dispatchCalls.map((c) => c.name), ["w1", "w1"]);
+});
+
+Deno.test("DispatchService: a gateway that cannot say whether verification is pending fails an unverified worker's lane at once", async () => {
+  const h = createHarness({
+    workers: [snapshot({ name: "w1", status: "unverified" })],
+    queueTimeoutMs: 60_000,
+  });
+  const error = await assertRejects(
+    () => h.service.executeRemote(laneRequest()),
+    WorkerIneligibleError,
+  );
+  assertEquals(error.reason, "unverified");
+  assertEquals(h.dispatchCalls.length, 0);
+});
+
+async function withAddOnType(
+  fn: (ctx: {
+    type: ModelType;
+    attachAddOn: (
+      sourcePath: string,
+      methods: string[],
+      snapshot?: { files: string[]; signature: string },
+    ) => void;
+    denoResolutions: () => number;
+  }) => Promise<void>,
+): Promise<void> {
+  const type = ModelType.create(
+    `@test/dispatch-addon-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  modelRegistry.register({
+    ...builtinModelDef,
+    type,
+    methods: {
+      run: {
+        description: "the type's own method",
+        arguments: z.object({}),
+        execute: () => Promise.resolve({ dataHandles: [] }),
+      },
+    },
+  });
+  let denoResolutions = 0;
+  const attachAddOn = (
+    sourcePath: string,
+    methods: string[],
+    snapshot?: { files: string[]; signature: string },
+  ) => {
+    modelKindAdapter.processSecondaryExport!(
+      sourcePath,
+      {
+        type: type.normalized,
+        methods: methods.map((name) => ({
+          [name]: {
+            description: name,
+            arguments: z.object({}),
+            execute: () => Promise.resolve({ dataHandles: [] }),
+          },
+        })),
+      },
+      { loaded: [], extended: [], failed: [] },
+      { sourcePath, pulled: false },
+      undefined,
+      {
+        absolutePath: sourcePath,
+        denoRuntime: {
+          ensureDeno: () => {
+            denoResolutions++;
+            return Promise.reject(new Error("no deno in this test"));
+          },
+          getDenoEnv: () => ({}),
+        },
+        sourceSnapshot: snapshot,
+      },
+    );
+  };
+  try {
+    await fn({ type, attachAddOn, denoResolutions: () => denoResolutions });
+  } finally {
+    modelRegistry.invalidateType(type.normalized);
+    removeAttachedExtensionsForType(type.normalized);
+  }
+}
+
+const STALE = { files: ["/nonexistent/addon.ts"], signature: "as-loaded" };
+
+Deno.test("DispatchService: an add-on that cannot be bundled fails a dispatch of a method it provides, before any dispatch", async () => {
+  await withAddOnType(async ({ type, attachAddOn }) => {
+    attachAddOn("/repo/extensions/models/addon.ts", ["extra"], STALE);
+    const h = createHarness();
+    const error = await assertRejects(() =>
+      h.service.executeRemote(stepRequest({
+        modelDef: modelRegistry.get(type.normalized)!,
+        modelType: type,
+        methodName: "extra",
+      }))
+    );
+    assertEquals((error as Error).name, "StaleExtensionSourceError");
+    assertEquals(h.dispatchCalls.length, 0);
+  });
+});
+
+Deno.test("DispatchService: a dispatch of the type's own method builds no add-on bundle and ships none", async () => {
+  await withAddOnType(async ({ type, attachAddOn, denoResolutions }) => {
+    attachAddOn("/repo/extensions/models/addon.ts", ["extra"]);
+    const h = createHarness();
+    await h.service.executeRemote(stepRequest({
+      modelDef: modelRegistry.get(type.normalized)!,
+      modelType: type,
+      methodName: "run",
+    }));
+    assertEquals(h.dispatchCalls.length, 1);
+    assertEquals(h.dispatchCalls[0].params.extensionBundles, []);
+    assertEquals(denoResolutions(), 0);
+  });
+});
+
+Deno.test("DispatchService: a type without add-ons dispatches with no extension bundles", async () => {
+  const h = createHarness();
+  await h.service.executeRemote(stepRequest());
+  assertEquals(h.dispatchCalls[0].params.extensionBundles, []);
+});
+
+Deno.test("DispatchService: a worker whose state cannot be recorded gives the step to another idle worker at once", async () => {
+  const h = createHarness({
+    workers: [snapshot({ name: "w1" }), snapshot({ name: "w2" })],
+    queueTimeoutMs: 500,
+  });
+  h.setBehavior((name) =>
+    name === "w1"
+      ? Promise.reject(new WorkerNotDispatchableError(name, "state_unrecorded"))
+      : Promise.resolve({
+        status: "success",
+        outputs: [],
+        logs: [],
+        durationMs: 1,
+      })
+  );
+  const result = await h.service.executeRemote(stepRequest());
+  assertEquals(result.workerName, "w2");
+  assertEquals(h.dispatchCalls.map((c) => c.name), ["w1", "w2"]);
+});
+
+// wakes the step's pool wait so its retries need not sit out the 5 s backstop
+function nudgePool(h: ReturnType<typeof createHarness>): () => void {
+  const timer = setInterval(
+    () => h.service.notifyWorkerIdle(snapshot({ name: "w1" })),
+    1,
+  );
+  return () => clearInterval(timer);
+}
+
+function unrecorded(name: string, cause?: Error): Promise<never> {
+  return Promise.reject(
+    new WorkerNotDispatchableError(
+      name,
+      "state_unrecorded",
+      cause === undefined ? undefined : { cause },
+    ),
+  );
+}
+
+const succeeded = () =>
+  Promise.resolve({
+    status: "success" as const,
+    outputs: [],
+    logs: [],
+    durationMs: 1,
+  });
+
+Deno.test("DispatchService: a step with no queue timeout fails once no worker's state can be recorded for MAX_UNRECORDED_REFUSALS refusals over the give-up time", async () => {
+  const h = createHarness({ queueTimeoutMs: 0, unrecordedGiveUpMs: 0 });
+  const writeError = new Error("No space left at /var/serve/cache/state-main");
+  h.setBehavior((name) => unrecorded(name, writeError));
+  const stop = nudgePool(h);
+  try {
+    const failure = await assertRejects(
+      () => h.service.executeRemote(stepRequest()),
+      Error,
+      `could have its busy state recorded on ${MAX_UNRECORDED_REFUSALS} dispatches`,
+    );
+    assertStringIncludes(failure.message, "(last 'w1')");
+    assertEquals(h.dispatchCalls.length, MAX_UNRECORDED_REFUSALS);
+    assertEquals(failure.message.includes("/var/serve"), false);
+    assertEquals(
+      ((failure.cause as Error).cause as Error).message,
+      writeError.message,
+    );
+  } finally {
+    stop();
+  }
+});
+
+Deno.test("DispatchService: with every worker unrecordable at once, a step with no queue timeout counts only the refusals after the last candidate", async () => {
+  const workers = ["w1", "w2", "w3", "w4", "w5", "w6"].map((name) =>
+    snapshot({ name })
+  );
+  const h = createHarness({
+    workers,
+    queueTimeoutMs: 0,
+    unrecordedGiveUpMs: 0,
+  });
+  h.setBehavior((name) => unrecorded(name));
+  const stop = nudgePool(h);
+  try {
+    await assertRejects(
+      () => h.service.executeRemote(stepRequest()),
+      Error,
+      `on ${MAX_UNRECORDED_REFUSALS} dispatches`,
+    );
+    // one refusal from each worker before the step has no other to try
+    assertEquals(
+      h.dispatchCalls.length,
+      workers.length - 1 + MAX_UNRECORDED_REFUSALS,
+    );
+  } finally {
+    stop();
+  }
+});
+
+Deno.test("DispatchService: a step with no queue timeout rides out MAX_UNRECORDED_REFUSALS quick refusals within the give-up time", async () => {
+  const h = createHarness({ queueTimeoutMs: 0 });
+  let refusals = 0;
+  h.setBehavior((name) =>
+    ++refusals <= MAX_UNRECORDED_REFUSALS + 1 ? unrecorded(name) : succeeded()
+  );
+  const stop = nudgePool(h);
+  try {
+    const result = await h.service.executeRemote(stepRequest());
+    assertEquals(result.workerName, "w1");
+    assertEquals(h.dispatchCalls.length, MAX_UNRECORDED_REFUSALS + 2);
+  } finally {
+    stop();
+  }
+});
+
+Deno.test("DispatchService: a dispatch that reached the worker restarts the unrecorded count, and a gateway refusal of another kind does not", async () => {
+  const h = createHarness({ queueTimeoutMs: 0, unrecordedGiveUpMs: 0 });
+  const script = [
+    ...Array(MAX_UNRECORDED_REFUSALS - 1).fill("unrecorded"),
+    "worker_busy",
+    ...Array(MAX_UNRECORDED_REFUSALS - 1).fill("unrecorded"),
+    "at_capacity",
+    "unrecorded",
+  ];
+  h.setBehavior((name) => {
+    const next = script.shift();
+    if (next === "unrecorded") return unrecorded(name);
+    if (next === "worker_busy") {
+      return Promise.reject(
+        new RpcError({ code: "worker_busy", message: "at capacity" }),
+      );
+    }
+    if (next === "at_capacity") {
+      return Promise.reject(
+        new WorkerNotDispatchableError(name, "at_capacity"),
+      );
+    }
+    return succeeded();
+  });
+  const stop = nudgePool(h);
+  try {
+    await assertRejects(
+      () => h.service.executeRemote(stepRequest()),
+      Error,
+      `on ${MAX_UNRECORDED_REFUSALS} dispatches`,
+    );
+    assertEquals(script, []);
+  } finally {
+    stop();
+  }
+});
+
+Deno.test("DispatchService: a step with a queue timeout keeps waiting past MAX_UNRECORDED_REFUSALS refusals for its sole worker", async () => {
+  const h = createHarness({ queueTimeoutMs: 60_000, unrecordedGiveUpMs: 0 });
+  let refusals = 0;
+  h.setBehavior((name) =>
+    ++refusals <= MAX_UNRECORDED_REFUSALS + 1 ? unrecorded(name) : succeeded()
+  );
+  const stop = nudgePool(h);
+  try {
+    const result = await h.service.executeRemote(stepRequest());
+    assertEquals(result.workerName, "w1");
+    assertEquals(h.dispatchCalls.length, MAX_UNRECORDED_REFUSALS + 2);
+  } finally {
+    stop();
+  }
+});
+
+Deno.test("DispatchService: a step with no queue timeout never gives up while a matching worker that never refused is only busy", async () => {
+  const h = createHarness({
+    workers: [
+      snapshot({ name: "w1" }),
+      snapshot({ name: "w2", status: "busy", activeDispatchIds: ["other"] }),
+    ],
+    queueTimeoutMs: 0,
+    unrecordedGiveUpMs: 0,
+  });
+  h.setBehavior((name) => name === "w1" ? unrecorded(name) : succeeded());
+  const stop = nudgePool(h);
+  try {
+    const step = h.service.executeRemote(stepRequest());
+    await waitFor(
+      () => h.dispatchCalls.length >= MAX_UNRECORDED_REFUSALS + 2,
+      "refusals past the give-up count",
+    );
+    h.pool.set("w2", snapshot({ name: "w2" }));
+    const result = await step;
+    assertEquals(result.workerName, "w2");
+  } finally {
+    stop();
+  }
+});
+
+Deno.test("DispatchService: forwards a lifecycle state, and sends no such key for a step without one", async () => {
+  const h = createHarness();
+  await h.service.executeRemote(
+    stepRequest({ lifecycleState: "draft" } as Partial<RemoteStepRequest>),
+  );
+  await h.service.executeRemote(stepRequest());
+  assertEquals(h.dispatchCalls[0].params.execution.lifecycleState, "draft");
+  assertEquals("lifecycleState" in h.dispatchCalls[1].params.execution, false);
+});
+
+Deno.test("DispatchService: a worker lost during a nested run cancels it, waits for it and is not retried", async () => {
+  const h = createHarness({
+    workers: [snapshot({ name: "w1" }), snapshot({ name: "w2" })],
+  });
+  const order: string[] = [];
+  h.setBehavior(async (name, params) => {
+    const dispatch = h.dispatches.forDispatch(name, params.dispatchId)!;
+    dispatch.runModel!(
+      { definition: "ledger", method: "record" },
+      new AbortController().signal,
+    ).catch(() => {});
+    await waitFor(() => order.includes("started"), "the nested run to start");
+    h.pool.delete(name);
+    throw new ChannelClosedError("gone");
+  });
+  await assertRejects(() =>
+    h.service.executeRemote(stepRequest({
+      runModel: (_options, signal) => {
+        order.push("started");
+        return new Promise((_, reject) =>
+          signal.addEventListener("abort", () => {
+            order.push("cancelled");
+            reject(signal.reason);
+          })
+        );
+      },
+    }))
+  );
+  assertEquals(order, ["started", "cancelled"]);
+  assertEquals(h.dispatchCalls.length, 1);
+  assertEquals(
+    h.transitions.map((t) => t.methodName),
+    ["acquire", "mark_writes", "fail"],
   );
 });

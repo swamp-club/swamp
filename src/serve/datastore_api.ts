@@ -29,8 +29,9 @@
  * | `POST chunks/has` | `{hashes}`: the ones serve holds that the caller may reference, touched for GC |
  * | `PUT chunks/{sha256}` | one chunk, to resume a large upload |
  * | `GET chunks/{sha256}` | a chunk's bytes, with `Range` |
+ * | `POST chunks/batch` | `{hashes}`: many chunks' bytes in one framed reply, the rest missing, undecided or deferred |
  * | `POST partitions/{p}/commits` | one commit and its missing chunks, framed: `{seq}` or a conflict |
- * | `GET partitions/{p}/commits?after=&held=` | a partition's commits after a seq; a follower behind `held`, the seq the caller's copy holds, refuses as behind |
+ * | `GET partitions/{p}/commits?after=&held=&bounded=` | a partition's commits after a seq; a follower behind `held`, the seq the caller's copy holds, refuses as behind |
  * | `GET changes?cursor=` | every commit since a cursor the caller may read |
  * | `GET base?after=` | the compacted base, a page at a time, filtered to what the caller may read |
  * | `POST locks` | take serve's model or workflow-run lock for the caller: a lease |
@@ -49,6 +50,10 @@
  * @module
  */
 
+import { NO_SUCH_NAMESPACE } from "../domain/datastore_v3/serve_upstream.ts";
+import { adminDefinedTypes } from "./admin_defined_types.ts";
+import { processRuntimeSlot } from "../infrastructure/runtime/process_runtime.ts";
+import { checkPrincipalDataPlaneRate, type RateCheck } from "./rate_limiter.ts";
 import type { AccessResource } from "../domain/access/access_decision_service.ts";
 import { unresolvedAccessResource } from "../domain/access/access_resources.ts";
 import type { Action } from "../domain/access/action.ts";
@@ -74,6 +79,8 @@ import {
   baseDataReadAccessOf,
   baseRecordReadAccessOf,
   type CallerAuthority,
+  checkVersionRaise,
+  type CommitAuthorization,
   type CommitRefusal,
   definitionRecordReadAccessOf,
   partitionReadAccessOf,
@@ -83,6 +90,8 @@ import {
 } from "../domain/datastore_v3/commit_authorization.ts";
 import { storageNamespaceOf } from "../domain/datastore_v3/chunk_store.ts";
 import {
+  type BaseIndexEntry,
+  type CommitChange,
   CommitsCompactedError,
   type CompactedBaseEntry,
   InvalidBasePageTokenError,
@@ -126,25 +135,31 @@ import {
   ServeUpstreamError,
 } from "../infrastructure/datastore_v3/serve_upstream_errors.ts";
 import {
+  MAX_PARTITION_KEY_LENGTH,
   PartitionKey,
   partitionOf,
 } from "../domain/datastore_v3/partition_key.ts";
 import { ReadModelIncompleteError } from "../domain/datastore_v3/read_model.ts";
+import { storageFailureCause } from "./leader_commit_health.ts";
 import { RecordKey } from "../domain/datastore_v3/record_key.ts";
 import {
-  isControlPlaneModelType,
   isDelegationModelType,
   isIntegrationModelType,
+  isPolicyModelType,
 } from "../domain/models/control_plane_types.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import { createWorkflowRunId } from "../domain/workflows/workflow_id.ts";
 import type { YamlWorkflowRunRepository } from "../infrastructure/persistence/yaml_workflow_run_repository.ts";
 import {
+  CHUNK_BATCH_CONTENT_TYPE,
   ChunkIngestError,
   chunkReadResponse,
+  encodeChunkBatch,
   FramedReader,
   ingestChunk,
   isSha256Hex,
+  MAX_BATCH_CHUNK_BYTES,
+  MAX_BATCH_CHUNK_HASHES,
   parseRange,
 } from "../infrastructure/datastore_v3/chunk_ingest.ts";
 import { CarriedBytesBudget } from "./carried_bytes_budget.ts";
@@ -157,6 +172,19 @@ import {
   StaleSeqError,
   TxnIdReusedError,
 } from "../infrastructure/datastore_v3/forwarded_commit.ts";
+import {
+  definitionNameLockKey,
+  type HeldPartitionLocks,
+  isRunIdLockKey,
+  partitionLockKey,
+  runIdLockKey,
+  runIdLockKeysOf,
+} from "../infrastructure/datastore_v3/partition_locks.ts";
+import {
+  type ForwardedCommitClass,
+  forwardedCommitClass,
+} from "../domain/datastore_v3/forwarded_commit_class.ts";
+import { forwardedCommitGateOf } from "./forwarded_commit_gate.ts";
 import type {
   UploadLedger,
   UploadReservation,
@@ -164,13 +192,18 @@ import type {
 import {
   AUTHORIZE_ONLY_FEATURE,
   BASE_DIFFERENCE_FEATURE,
+  BASE_PARTITIONS_FEATURE,
+  CHUNK_BATCH_FEATURE,
   COMMIT_BATCH_FEATURE,
+  HEAD_BASE_FEATURE,
   LEASE_HOLDER_FEATURE,
   LEASE_OPS_FEATURE,
+  MAX_BASE_PARTITIONS,
   MAX_BATCH_COMMITS,
   RUN_INITIATOR_FEATURE,
   SERVE_DATASTORE_ACCESS_HEADER,
   SERVE_DATASTORE_FEATURES_HEADER,
+  SERVE_DATASTORE_LOCK_GRACE_HEADER,
   SERVE_DATASTORE_LOG_HEADER,
   SERVE_DATASTORE_PRINCIPAL_HEADER,
   STEP_STARTS_FEATURE,
@@ -210,7 +243,6 @@ import {
   type LeaseBase,
   type LeaseHolder,
   LeaseRecordNotRemovedError,
-  type LeaseView,
   type LockHolder,
   lockKeyOf,
   type LockTarget,
@@ -220,7 +252,16 @@ import {
 import { LEASE_RECORD_NOT_REMOVED_CODE } from "../domain/datastore_v3/persisted_lease.ts";
 import { ServeNotLeaderError } from "../domain/datastore_v3/serve_leader.ts";
 import { holdsCurrentV3WriterLease } from "../infrastructure/datastore_v3/v3_writer_lock.ts";
+import { commitConfirmDeadlineAt } from "../infrastructure/datastore_v3/serve_request_deadlines.ts";
 import { followerBehindResponse, notLeaderResponse } from "./leader_link.ts";
+import {
+  type BaseMarksSource,
+  type BaseReadFilter,
+  projectBaseEntry,
+  projectCompactedPartition,
+} from "../infrastructure/datastore_v3/head_base/base_entry_projection.ts";
+import type { HeadBaseSource } from "../infrastructure/datastore_v3/head_base/head_base_driver.ts";
+import { streamHeadBase } from "./head_base/head_base_route.ts";
 
 const logger = getSwampLogger(["serve", "datastore-api"]);
 
@@ -229,6 +270,10 @@ export const MAX_LISTED_LEASES = 512;
 
 /** The largest commit envelope, before it is parsed. */
 export const MAX_ENVELOPE_BYTES = 4 * 1024 * 1024;
+
+// a landed commit's confirmation answers within this, short of a follower's
+// forward deadline, so a slow confirmation is a may-land, never a timeout
+export const CONFIRM_BOUND_MS = 10_000;
 /** The most chunks one commit request carries. */
 export const MAX_CHUNKS_PER_COMMIT = 1024;
 /** The largest commit request body: envelope and chunks. */
@@ -243,8 +288,19 @@ export const MAX_QUARANTINE_REQUEST_BYTES =
 export const MAX_HAS_HASHES = 1024;
 /** The largest page of commits or changes. */
 export const MAX_PAGE = 1000;
+/** base entries one page may hold; a reply too large is asked again at half */
+export const MAX_BASE_PAGE = 5000;
+/** a base page stops once its entries pass this many bytes of JSON */
+export const MAX_BASE_PAGE_BYTES = 8 * 1024 * 1024;
+const BASE_STORE_PAGE = 500;
 /** The most feed rows one changes request scans, kept or filtered. */
 export const MAX_CHANGES_SCAN = 10_000;
+/** a page of commits ends before the commit that takes its JSON past this, unless it is the first */
+export const MAX_COMMIT_PAGE_BYTES = 8 * 1024 * 1024;
+/** a page of commits ends here, well inside the time a member waits for a reply to start */
+export const COMMIT_PAGE_BUDGET_MS = 2_000;
+/** small, as a page's time is checked only between store reads */
+const COMMIT_STORE_PAGE = 10;
 /** The most compacted base entries one base request scans, kept or filtered. */
 export const MAX_BASE_SCAN = 10_000;
 /** The referencing partitions a chunk read fetches at a time. */
@@ -329,6 +385,21 @@ export class VouchBudget {
 /** The most chunk requests one principal has in flight. */
 export const MAX_CONCURRENT_CHUNK_REQUESTS = 8;
 
+/**
+ * Commits one principal may have waiting for an ingest slot beyond its
+ * MAX_CONCURRENT_CHUNK_REQUESTS: a member's fan-out queues, unread, instead of
+ * being refused, so the memory bound stays the slots'.
+ */
+export const MAX_QUEUED_COMMIT_INGESTS = 64;
+
+/**
+ * Commit requests one principal may have open at once, counted before the
+ * envelope is read: each may hold an envelope of up to MAX_ENVELOPE_BYTES, so
+ * this, not the rate bucket, bounds what one principal's commits pin.
+ */
+export const MAX_COMMITS_IN_FLIGHT = MAX_CONCURRENT_CHUNK_REQUESTS +
+  MAX_QUEUED_COMMIT_INGESTS;
+
 export const CARRIED_PUT_CONCURRENCY = 4;
 
 /** read chunks waiting on storage, across every request: a slow bucket stalls reads */
@@ -363,6 +434,10 @@ export interface DatastoreApiDeps {
     sourceIp: string,
   ) => Promise<ServerTokenAuthResult>;
   readonly ledger: UploadLedger;
+  /** this node's head base, on a follower with a current fold */
+  readonly headBase?: HeadBaseSource;
+  /** the team's followers stream head bases: the same on every node */
+  readonly headBaseOffered?: boolean;
   /** The model and workflow-run locks serve holds for callers. */
   readonly locks: DatastoreLockLeases;
   /**
@@ -370,6 +445,8 @@ export interface DatastoreApiDeps {
    * admin (swamp-club#4195); absent when serve keeps none.
    */
   readonly quarantine?: QuarantineStore;
+  /** the data plane's per-principal rate; tests inject a small bucket */
+  readonly dataPlaneRate?: RateCheck;
   readonly now?: () => number;
   /**
    * The budget each decision of which chunks a caller may reference gets
@@ -390,11 +467,55 @@ export interface DatastoreApiDeps {
 
 type ApiCaller = HttpCaller;
 
-/** Chunk requests in flight, by principal. */
-const chunkRequestsInFlight = new Map<string, number>();
+interface IngestQueue {
+  waiting: (() => void)[];
+}
+
+/** one slot, so a handed-on slot and its queue always move together */
+const chunkSlots = processRuntimeSlot(() => ({
+  inFlight: new Map<string, number>(),
+  queues: new Map<string, IngestQueue>(),
+}));
+
+const commitsInFlight = processRuntimeSlot(() => new Map<string, number>());
+
+/** how long a chunk storage lacked is answered as missing without reading again */
+export const ABSENT_CHUNK_TTL_MS = 15_000;
+const ABSENT_CHUNK_LIMIT = 65_536;
+
+/** expiry by storage namespace and hash, oldest first */
+const absentChunks = processRuntimeSlot(() => new Map<string, number>());
+
+function absentChunkKey(storageNamespace: string, sha256: string): string {
+  return `${storageNamespace}\0${sha256}`;
+}
+
+export function commitsInFlightForTesting(principal: string): number {
+  return commitsInFlight().get(principal) ?? 0;
+}
+
+/** commits of a principal holding or waiting for an ingest slot */
+export function commitIngestsForTesting(principal: string): number {
+  const slots = chunkSlots();
+  return (slots.inFlight.get(principal) ?? 0) +
+    (slots.queues.get(principal)?.waiting.length ?? 0);
+}
 
 /** Catches serve's checkout up once per batch of commits that landed. */
 const catchUps = new WeakMap<V3Datastore, CatchUpCoalescer>();
+
+/**
+ * serve's read model caught up as a commit reply does, sharing its run: work
+ * that commits outside a reply (retention) pays for its own replay this way
+ */
+export function catchUpServeReadModel(v3: V3Datastore): Promise<void> {
+  let coalescer = catchUps.get(v3);
+  if (coalescer === undefined) {
+    coalescer = new CatchUpCoalescer(() => v3.catchUp());
+    catchUps.set(v3, coalescer);
+  }
+  return coalescer.catchUp();
+}
 
 /**
  * Answers a request {@link matchDatastoreRoute} matched. The caller is
@@ -428,6 +549,9 @@ export async function handleDatastoreRequest(
         authMode: deps.ctx.authConfig.mode,
         authenticate: deps.authenticate,
         now: deps.now,
+        principalRate: deps.dataPlaneRate ?? checkPrincipalDataPlaneRate,
+        authorizes: () => deps.ctx.admission?.authorizes() !== false,
+        notReadyCause: () => deps.ctx.admission?.notReadyCause() ?? "starting",
       });
     },
   );
@@ -516,6 +640,7 @@ async function answerAuthenticated(
     const header of callerReplyHeaders(
       deps.ctx.authConfig.mode,
       authenticated.principal,
+      deps.headBaseOffered === true ? [HEAD_BASE_FEATURE] : [],
     )
   ) {
     headers.push(header);
@@ -530,6 +655,7 @@ async function answerAuthenticated(
 export function callerReplyHeaders(
   authMode: string,
   principal: string,
+  extraFeatures: readonly string[] = [],
 ): [string, string][] {
   if (authMode === "none") {
     return [[
@@ -540,6 +666,9 @@ export function callerReplyHeaders(
         AUTHORIZE_ONLY_FEATURE,
         COMMIT_BATCH_FEATURE,
         BASE_DIFFERENCE_FEATURE,
+        BASE_PARTITIONS_FEATURE,
+        CHUNK_BATCH_FEATURE,
+        ...extraFeatures,
       ].join(","),
     ]];
   }
@@ -553,6 +682,9 @@ export function callerReplyHeaders(
         AUTHORIZE_ONLY_FEATURE,
         COMMIT_BATCH_FEATURE,
         BASE_DIFFERENCE_FEATURE,
+        BASE_PARTITIONS_FEATURE,
+        CHUNK_BATCH_FEATURE,
+        ...extraFeatures,
       ].join(","),
     ],
     [SERVE_DATASTORE_PRINCIPAL_HEADER, encodeURIComponent(principal)],
@@ -560,6 +692,26 @@ export function callerReplyHeaders(
 }
 
 const MAX_AUTHORIZE_BODY_BYTES = 256 * 1024;
+
+/** chunks one batch read asks storage for at once */
+const BATCH_READ_CONCURRENCY = 8;
+
+/**
+ * how many chunks to read next: none once the budget is spent, one until a
+ * chunk's size is known, then as many as the largest seen fits in the budget
+ */
+export function batchReadGroup(
+  budgetLeft: number,
+  largestSeen: number,
+  concurrency: number,
+): number {
+  if (budgetLeft <= 0) return 0;
+  if (largestSeen === 0) return 1;
+  return Math.max(
+    1,
+    Math.min(concurrency, Math.floor(budgetLeft / largestSeen)),
+  );
+}
 const MAX_AUTHORIZED_COMMITS = 16;
 const MAX_AUTHORIZED_OPS = 64;
 
@@ -602,6 +754,13 @@ function readerFeatures(req: Request): ReaderFeatures {
   };
 }
 
+/** POSTed only because their request is a list: reads, never writes */
+const POST_READS: ReadonlySet<DatastoreRoute["kind"]> = new Set([
+  "has",
+  "chunkBatch",
+  "base-partitions",
+]);
+
 /**
  * The reply a serve follower gives a datastore API request it does not
  * answer itself: a write is the leader's reply to it, forwarded with the
@@ -618,19 +777,24 @@ function followerDatastoreRefusal(
 ): Promise<Response> | undefined {
   const gate = ctx.followerGate;
   if (gate === undefined) return undefined;
+  // the head base answers for itself: a node without a current fold, a leader
+  // or a stale follower, says 409 so the caller asks another node
+  if (route.kind === "head-base") return undefined;
+  // Leases live on the leader, so listing them is the leader's to answer
+  const reads = (req.method === "GET" && route.kind !== "locks") ||
+    POST_READS.has(route.kind);
   if (gate.role === "leader") {
     // never sent on: a leader that may have been taken over neither answers
-    // from its copy nor changes it
-    return gate.leadUnconfirmed?.() === true
+    // from its copy nor changes it; one that cannot commit sends writers on to
+    // the leader that takes over
+    return gate.leadUnconfirmed?.() === true ||
+        (req.method !== "GET" && !POST_READS.has(route.kind) &&
+          ctx.commitHealth?.cannotCommit() !== undefined)
       ? Promise.resolve(
         notLeaderResponse(new ServeNotLeaderError(undefined), false),
       )
       : undefined;
   }
-  // Leases live on the leader, so listing them is the leader's to answer
-  // (swamp-club#4121).
-  const reads = (req.method === "GET" && route.kind !== "locks") ||
-    route.kind === "has";
   if (reads && !gate.isStale()) return undefined;
   if (!reads && ctx.leaderLink !== undefined) {
     return ctx.leaderLink.forward(req, { clientIp: sourceIp });
@@ -660,11 +824,12 @@ function callerReadAccess(
 ): string | undefined {
   if (ctx.authConfig.mode === "none") return UNRESTRICTED_READ_ACCESS;
   const loader = ctx.policySnapshotLoader;
-  const { principal, collectives, groups, client, delegation } = caller.access;
+  const { principal, collectives, groups, client, delegation, agent } =
+    caller.access;
   if (!loader || !principal) return NO_READ_ACCESS;
   try {
     return loader.decisionService.readAccessFingerprint(
-      { principal, collectives, groups, client, delegation },
+      { principal, collectives, groups, client, delegation, agent },
       ctx.authConfig.restrictedModelTypes,
     );
   } catch (error) {
@@ -729,7 +894,7 @@ async function answerDatastoreRequest(
     );
   }
   if (route.namespace !== storageNamespaceOf(namespaceOf(v3))) {
-    return failure(404, "not_found", "No such datastore namespace");
+    return failure(404, "not_found", NO_SUCH_NAMESPACE);
   }
   const api = new DatastoreApi(v3, caller, deps);
   try {
@@ -737,6 +902,10 @@ async function answerDatastoreRequest(
       case "has":
         return req.method === "POST"
           ? await api.has(req)
+          : methodNotAllowed("POST");
+      case "chunkBatch":
+        return req.method === "POST"
+          ? await api.getChunks(req)
           : methodNotAllowed("POST");
       case "chunk":
         if (req.method === "PUT") return await api.putChunk(req, route.sha256);
@@ -770,10 +939,16 @@ async function answerDatastoreRequest(
         return req.method === "GET"
           ? await api.baseIndex()
           : methodNotAllowed("GET");
+      case "head-base":
+        return req.method === "GET" ? api.headBase() : methodNotAllowed("GET");
       case "base-partition":
         return req.method === "GET"
           ? await api.basePartition(req)
           : methodNotAllowed("GET");
+      case "base-partitions":
+        return req.method === "POST"
+          ? await api.basePartitions(req)
+          : methodNotAllowed("POST");
       case "locks":
         return req.method === "POST"
           ? await api.acquireLock(req)
@@ -812,8 +987,25 @@ async function answerDatastoreRequest(
           : methodNotAllowed("GET");
     }
   } catch (error) {
-    return datastoreErrorResponse(error);
+    const writes = req.method !== "GET" && !POST_READS.has(route.kind);
+    if (writes) ctx.commitHealth?.recordFailure(error);
+    return (writes ? storageFailureResponse(error, ctx) : undefined) ??
+      datastoreErrorResponse(error);
   }
+}
+
+/**
+ * a write that failed on this leader's own storage is refused as not the
+ * leader: nothing is acknowledged, and a retry reaches the leader that takes
+ * over, or finds the commit by its txnId if it landed
+ */
+function storageFailureResponse(
+  error: unknown,
+  ctx: Pick<ConnectionContext, "commitHealth">,
+): Response | undefined {
+  if (ctx.commitHealth === undefined) return undefined;
+  if (storageFailureCause(error) === undefined) return undefined;
+  return notLeaderResponse(new ServeNotLeaderError(undefined), false);
 }
 
 /** One request's view of the datastore, as one caller. */
@@ -825,6 +1017,8 @@ class DatastoreApi {
   readonly #namespace: string;
   readonly #storageNamespace: string;
   readonly #requestId = crypto.randomUUID();
+  // learned before a commit's lock, so no type is loaded under it
+  readonly #adminDefined = adminDefinedTypes();
   readonly #readers = new Map<Action, (resource: AccessResource) => boolean>();
 
   constructor(v3: V3Datastore, caller: ApiCaller, deps: DatastoreApiDeps) {
@@ -833,7 +1027,97 @@ class DatastoreApi {
     this.#deps = deps;
     this.#namespace = v3.namespace;
     this.#storageNamespace = storageNamespaceOf(namespaceOf(v3));
-    this.#resolver = memoized(serveResolver(deps.ctx, v3));
+    this.#resolver = this.#freshResolver();
+  }
+
+  #freshResolver(): AggregateResourceResolver {
+    return memoized(
+      serveResolver(this.#deps.ctx, this.#v3, this.#adminDefined),
+    );
+  }
+
+  /**
+   * `POST chunks/batch`: many chunks in one reply, decided as `GET chunks`
+   * decides each, under one slot and one vouch budget
+   */
+  async getChunks(req: Request): Promise<Response> {
+    const body = await readJson(req, 256 * 1024);
+    const hashes = (body as { hashes?: unknown })?.hashes;
+    if (
+      !Array.isArray(hashes) || hashes.length > MAX_BATCH_CHUNK_HASHES ||
+      !hashes.every((hash) => typeof hash === "string" && isSha256Hex(hash))
+    ) {
+      return failure(
+        400,
+        "invalid_request",
+        `Body must be {"hashes": [...]} with at most ${MAX_BATCH_CHUNK_HASHES} SHA-256 hex digests`,
+      );
+    }
+    return await this.#withChunkSlot(async () => {
+      const budget = this.#vouchBudget();
+      const chunks: { sha256: string; size: number }[] = [];
+      const carried: { bytes: Uint8Array }[] = [];
+      const missing: string[] = [];
+      const undecided: string[] = [];
+      const deferred: string[] = [];
+      let bytesOut = 0;
+      const readable: string[] = [];
+      for (const sha256 of new Set(hashes as string[])) {
+        const vouch = await this.#mayReference(sha256, budget);
+        if (vouch === "undecided") undecided.push(sha256);
+        else if (vouch === "refused") missing.push(sha256);
+        else readable.push(sha256);
+      }
+      // read a few at a time from storage that may be a bucket, never more
+      // than the byte budget left can take; the cut is made only among
+      // readable chunks, so it says nothing about the others
+      let largest = 0;
+      for (let i = 0; i < readable.length;) {
+        const take = batchReadGroup(
+          MAX_BATCH_CHUNK_BYTES - bytesOut,
+          largest,
+          BATCH_READ_CONCURRENCY,
+        );
+        if (take === 0) {
+          for (const sha256 of readable.slice(i)) deferred.push(sha256);
+          break;
+        }
+        const group = readable.slice(i, i + take);
+        i += group.length;
+        const read = await Promise.all(
+          group.map((sha256) => this.#readChunk(sha256, req.signal)),
+        );
+        for (const [k, bytes] of read.entries()) {
+          const sha256 = group[k];
+          if (bytes === null) {
+            missing.push(sha256);
+            continue;
+          }
+          if (bytesOut >= MAX_BATCH_CHUNK_BYTES) {
+            deferred.push(sha256);
+            continue;
+          }
+          if (await sha256Hex(bytes) !== sha256) {
+            logger.error`Stored chunk ${sha256} does not hold its own bytes`;
+            return failure(500, "chunk_corrupt", "The stored chunk is damaged");
+          }
+          chunks.push({ sha256, size: bytes.byteLength });
+          carried.push({ bytes });
+          bytesOut += bytes.byteLength;
+          largest = Math.max(largest, bytes.byteLength);
+        }
+      }
+      return new Response(
+        encodeChunkBatch({ chunks, missing, undecided, deferred }, carried),
+        {
+          status: 200,
+          headers: {
+            "content-type": CHUNK_BATCH_CONTENT_TYPE,
+            "cache-control": "no-store",
+          },
+        },
+      );
+    });
   }
 
   /** `POST chunks/has`. */
@@ -973,11 +1257,7 @@ class DatastoreApi {
       if (vouch === "refused") {
         return failure(404, "not_found", "No such chunk");
       }
-      const bytes = await this.#v3.storage.get(
-        this.#storageNamespace,
-        sha256,
-        req.signal,
-      );
+      const bytes = await this.#readChunk(sha256, req.signal);
       if (bytes === null) return failure(404, "not_found", "No such chunk");
       if (await sha256Hex(bytes) !== sha256) {
         logger.error`Stored chunk ${sha256} does not hold its own bytes`;
@@ -1059,7 +1339,19 @@ class DatastoreApi {
   }
 
   /** `POST partitions/{p}/commits`. */
-  async commit(req: Request, partitionSegment: string): Promise<Response> {
+  commit(req: Request, partitionSegment: string): Promise<Response> {
+    const arrivedAt = Date.now();
+    return this.#admitCommit(
+      req,
+      () => this.#commit(req, partitionSegment, arrivedAt),
+    );
+  }
+
+  async #commit(
+    req: Request,
+    partitionSegment: string,
+    arrivedAt: number,
+  ): Promise<Response> {
     const partition = parsePartition(partitionSegment);
     if (partition === undefined) {
       return failure(400, "invalid_request", "Not a partition key");
@@ -1069,12 +1361,18 @@ class DatastoreApi {
     });
     const landed = await this.#commitOne(reader, partition, req.signal, true);
     if (landed instanceof Response) return landed;
-    const unconfirmed = await this.#confirmLanded([landed]);
+    const unconfirmed = await this.#confirmLanded(
+      [landed],
+      req,
+      arrivedAt,
+      reader.consumed,
+    );
     if (unconfirmed !== undefined) {
       return Response.json({ ...unconfirmed, seq: landed.result.seq }, {
         status: 503,
       });
     }
+    this.#noteLanded([landed]);
     return Response.json(await this.#landedReply(req, landed));
   }
 
@@ -1083,7 +1381,12 @@ class DatastoreApi {
    * order through the single route's own checks, stopping at the first that
    * does not land, and confirmed as replicated once for all of them
    */
-  async commitBatch(req: Request): Promise<Response> {
+  commitBatch(req: Request): Promise<Response> {
+    const arrivedAt = Date.now();
+    return this.#admitCommit(req, () => this.#commitBatch(req, arrivedAt));
+  }
+
+  async #commitBatch(req: Request, arrivedAt: number): Promise<Response> {
     const reader = new FramedReader(req.body ?? ReadableStream.from([]), {
       maxBytes: MAX_COMMIT_BODY_BYTES,
     });
@@ -1127,9 +1430,12 @@ class DatastoreApi {
             partition,
             req.signal,
             index === header.items.length - 1,
+            true,
           );
       } catch (error) {
-        outcome = datastoreErrorResponse(error);
+        this.#deps.ctx.commitHealth?.recordFailure(error);
+        outcome = storageFailureResponse(error, this.#deps.ctx) ??
+          datastoreErrorResponse(error);
       }
       if (outcome instanceof Response) {
         await reader.cancel();
@@ -1138,9 +1444,25 @@ class DatastoreApi {
       }
       landed.push(outcome);
     }
+    if (landed.some((commit) => commit.caughtUp === false)) {
+      const warning = await withSpan(
+        "swamp.serve.datastore.after_commit",
+        { "swamp.serve.datastore.commits": landed.length },
+        () => this.#catchUpAfterBatch(),
+      );
+      for (const [index, commit] of landed.entries()) {
+        if (commit.caughtUp !== false) continue;
+        landed[index] = {
+          partition: commit.partition,
+          result: commit.result,
+          ...(warning === undefined ? {} : { warning }),
+        };
+      }
+    }
     const unconfirmed = landed.length === 0
       ? undefined
-      : await this.#confirmLanded(landed);
+      : await this.#confirmLanded(landed, req, arrivedAt, reader.consumed);
+    if (unconfirmed === undefined) this.#noteLanded(landed);
     const results: BatchItemReply[] = [];
     for (const commit of landed) {
       results.push(
@@ -1234,6 +1556,9 @@ class DatastoreApi {
   /** undefined once every commit is replicated; the client's error otherwise */
   async #confirmLanded(
     landed: readonly LandedCommit[],
+    req: Request,
+    arrivedAt: number,
+    bodyRead: number,
   ): Promise<{ code: string; message: string } | undefined> {
     const ctx = this.#deps.ctx;
     const confirmReplicated = ctx.confirmReplicated?.bind(ctx);
@@ -1241,11 +1566,24 @@ class DatastoreApi {
     if (commitStageBarrier !== undefined) {
       await commitStageBarrier("confirm_replicated");
     }
+    // answered before the forwarder's and the member's deadlines, which run
+    // from the send, as this runs from the arrival; a forward carries no
+    // content-length, so the bytes read count too
+    const declared = Number(req.headers.get("content-length") ?? 0);
+    const deadlineAt = commitConfirmDeadlineAt(
+      arrivedAt,
+      Date.now(),
+      CONFIRM_BOUND_MS,
+      Math.max(
+        Number.isSafeInteger(declared) && declared > 0 ? declared : 0,
+        bodyRead,
+      ),
+    );
     try {
       await withSpan(
         "swamp.serve.datastore.confirm_replicated",
         {},
-        () => confirmReplicated(),
+        () => confirmReplicated(deadlineAt),
       );
       return undefined;
     } catch (error) {
@@ -1271,43 +1609,51 @@ class DatastoreApi {
     partition: PartitionKey,
     signal: AbortSignal,
     last: boolean,
+    inBatch = false,
   ): Promise<Response | LandedCommit> {
-    const envelopeLength = await reader.readUint32BE(signal);
-    if (envelopeLength > MAX_ENVELOPE_BYTES) {
-      await reader.cancel();
-      return failure(
-        413,
-        "envelope_too_large",
-        `The commit envelope exceeds ${MAX_ENVELOPE_BYTES} bytes`,
-      );
-    }
-    let envelope: CommitEnvelope;
-    let ops: Op[];
-    try {
-      envelope = parseEnvelope(
-        JSON.parse(
-          new TextDecoder().decode(
-            await reader.readExactly(envelopeLength, signal),
+    // reading the envelope waits on the client's upload
+    const read = await commitStage("envelope", async () => {
+      const envelopeLength = await reader.readUint32BE(signal);
+      if (envelopeLength > MAX_ENVELOPE_BYTES) {
+        await reader.cancel();
+        return failure(
+          413,
+          "envelope_too_large",
+          `The commit envelope exceeds ${MAX_ENVELOPE_BYTES} bytes`,
+        );
+      }
+      try {
+        const envelope = parseEnvelope(
+          JSON.parse(
+            new TextDecoder().decode(
+              await reader.readExactly(envelopeLength, signal),
+            ),
           ),
-        ),
-      );
-      ops = await Promise.all(envelope.ops.map((op) => opFromJSON(op)));
-    } catch (error) {
-      await reader.cancel();
-      if (error instanceof ChunkIngestError) throw error;
-      return failure(
-        400,
-        "invalid_request",
-        `Malformed commit: ${error instanceof Error ? error.message : error}`,
-      );
-    }
+        );
+        const ops: Op[] = await Promise.all(
+          envelope.ops.map((op) => opFromJSON(op)),
+        );
+        return { envelope, ops };
+      } catch (error) {
+        await reader.cancel();
+        if (error instanceof ChunkIngestError) throw error;
+        return failure(
+          400,
+          "invalid_request",
+          `Malformed commit: ${error instanceof Error ? error.message : error}`,
+        );
+      }
+    });
+    if (read instanceof Response) return read;
+    const { envelope, ops } = read;
     // Key ownership is read from serve's read model: catch it up first, so
     // it includes everything serve itself committed. Content is checked
     // once it has arrived, below; this pass refuses early on access alone.
     let authorization;
     try {
       authorization = await commitStage("authorize", async () => {
-        await this.#catchUp();
+        // access facts move only with exclusive commits, which #freshFor sees
+        if (!inBatch || !this.#freshFor([partition])) await this.#catchUp();
         return await authorizeCommit(
           partition,
           ops,
@@ -1333,9 +1679,9 @@ class DatastoreApi {
       return adoptionPendingResponse();
     }
     const referenced = referencedChunks(ops);
-    // Every chunk named and not carried is checked under the forwarded
-    // lock, which every caller's commits share: bound that work, before
-    // any carried chunk is read. The envelope lists what the body carries.
+    // Every chunk named and not carried is checked again in the commit's
+    // forwarded section: bound that work, before any carried chunk is read.
+    // The envelope lists what the body carries.
     const declared = new Set(envelope.chunks.map((chunk) => chunk.sha256));
     if (
       referenced.filter((hash) => !declared.has(hash)).length >
@@ -1357,8 +1703,9 @@ class DatastoreApi {
       provided = await commitStage(
         "ingest",
         () =>
-          this.#withChunkSlot(() =>
-            this.#ingestCarried(reader, envelope.chunks, signal, last)
+          this.#withQueuedChunkSlot(
+            signal,
+            () => this.#ingestCarried(reader, envelope.chunks, signal, last),
           ),
       );
     } catch (error) {
@@ -1378,147 +1725,207 @@ class DatastoreApi {
       principal: this.#caller.principal,
       ops,
     };
-    // Content is checked outside the forwarded lock, which every caller's
-    // commits share: the checks read definitions and the catalog. Every
-    // record they read is guarded below. A retry of a commit that already
-    // landed is answered as it, without judging its content again.
+    // Content is checked before the section, which guards every record it
+    // read; a retry of a commit that landed is answered as it, unjudged.
     let content: ForwardedContentAuthority | undefined;
     const landedBefore = await commitStage(
       "landed_lookup",
       () => landedForwardedCommit(this.#v3, request),
     );
     if (landedBefore === undefined) {
-      await commitStage("content_catch_up", () => this.#catchUp());
-      const resolver = memoized(serveResolver(this.#deps.ctx, this.#v3));
-      // Possession is decided once, before the content check reads any of
-      // it, so a chunk the budget cannot decide is answered as not
-      // provided (the client sends its bytes) rather than refused as
-      // content (swamp-club#4260).
-      const uncarried = referenced.filter((hash) => !carried.has(hash)).length;
-      const possession = this.#commitVouchBudget(uncarried);
-      const vouched = new Set<string>();
-      const refused = new Set<string>();
-      const undecided = await commitStage("possession", async () => {
-        for (const hash of referenced) {
-          if (carried.has(hash)) continue;
-          const vouch = await this.#mayReference(hash, possession, resolver);
-          if (vouch === "vouched") vouched.add(hash);
-          else if (vouch === "refused") refused.add(hash);
-          else return hash;
-        }
-        return undefined;
-      });
-      if (undecided !== undefined) return chunkNotProvided(undecided);
-      const judging = new ForwardedContentAuthority({
-        ctx: this.#deps.ctx,
-        v3: this.#v3,
-        partition,
-        caller: this.#caller.access,
-        requestId: this.#requestId,
-        resolver,
-        possesses: async (hash) =>
-          carried.has(hash) || vouched.has(hash) ||
-          (!refused.has(hash) &&
-            await this.#mayReference(hash, possession, resolver) ===
-              "vouched"),
-        signal: signal,
-      });
-      content = judging;
-      const checked = await commitStage("content_check", () =>
-        authorizeCommit(
+      const judge = async (): Promise<Response | ForwardedContentAuthority> => {
+        const resolver = this.#freshResolver();
+        // decided once: a chunk the budget cannot decide is not provided,
+        // never refused as content
+        const uncarried = referenced.filter((hash) =>
+          !carried.has(hash)
+        ).length;
+        const possession = this.#commitVouchBudget(uncarried);
+        const vouched = new Set<string>();
+        const refused = new Set<string>();
+        const undecided = await commitStage("possession", async () => {
+          for (const hash of referenced) {
+            if (carried.has(hash)) continue;
+            const vouch = await this.#mayReference(hash, possession, resolver);
+            if (vouch === "vouched") vouched.add(hash);
+            else if (vouch === "refused") refused.add(hash);
+            else return hash;
+          }
+          return undefined;
+        });
+        if (undecided !== undefined) return chunkNotProvided(undecided);
+        const judging = new ForwardedContentAuthority({
+          ctx: this.#deps.ctx,
+          v3: this.#v3,
           partition,
-          ops,
+          caller: this.#caller.access,
+          requestId: this.#requestId,
           resolver,
-          this.#writeAuthority(),
-          judging,
-        ));
-      if (!checked.ok) return refusalResponse(checked);
-    }
-    // Authorised again under the datastore's forwarded-commit lock, once the
-    // content is in: key ownership cannot change between the check and the
-    // append, and a grant revoked during the upload applies.
-    const lockWaitFrom = performance.now();
-    const landed = await withForwardedLock(this.#v3, async () => {
-      setActiveSpanAttributes({
-        "swamp.serve.datastore.lock_wait_ms": Math.round(
-          performance.now() - lockWaitFrom,
-        ),
-      });
-      await commitStage("locked_catch_up", () => this.#catchUp());
-      // A retry of a commit that landed is answered before proof of
-      // possession: its chunks may since have left the upload ledger.
-      const duplicate = await commitStage(
-        "locked_landed_lookup",
-        () => landedForwardedCommit(this.#v3, request),
-      );
-      if (duplicate !== undefined) return { result: duplicate };
-      if (content === undefined) return { contentChanged: true as const };
-      // Looked up afresh: a definition retagged during the upload is judged
-      // as it is now.
-      const resolver = memoized(serveResolver(this.#deps.ctx, this.#v3));
-      const recheck = await commitStage(
-        "locked_authorize",
-        () =>
+          possesses: async (hash) =>
+            carried.has(hash) || vouched.has(hash) ||
+            (!refused.has(hash) &&
+              await this.#mayReference(hash, possession, resolver) ===
+                "vouched"),
+          signal: signal,
+        });
+        const checked = await commitStage("content_check", () =>
           authorizeCommit(
             partition,
             ops,
             resolver,
             this.#writeAuthority(),
-            "deferred",
+            judging,
+          ));
+        return checked.ok ? judging : refusalResponse(checked);
+      };
+      await commitStage(
+        "content_catch_up",
+        () =>
+          inBatch && this.#freshFor([partition])
+            ? Promise.resolve()
+            : this.#catchUp(),
+      );
+      let judged = await judge();
+      // A batch judges against what it has applied: a verdict the locked
+      // section would not take afresh is judged again once caught up.
+      if (
+        inBatch && this.#readModelBehind() &&
+        !this.#judgedFresh(partition, ops, judged)
+      ) {
+        await commitStage("content_catch_up", () =>
+          this.#catchUp());
+        judged = await judge();
+      }
+      if (judged instanceof Response) {
+        return judged;
+      }
+      content = judged;
+    }
+    // Authorised again in the commit's forwarded section, once the
+    // content is in: key ownership cannot change between the check and the
+    // append, and a grant revoked during the upload applies.
+    const commitClass = content?.usedPredicate() === true
+      ? "exclusive"
+      : forwardedCommitClass(partition, ops);
+    const lockKeys = forwardedLockKeys(
+      this.#v3.namespace,
+      partition,
+      ops,
+      content,
+    );
+    const lockWaitFrom = performance.now();
+    const landed = await withForwardedSection(
+      this.#v3,
+      commitClass,
+      lockKeys,
+      async (held) => {
+        setActiveSpanAttributes({
+          "swamp.serve.datastore.lock_wait_ms": Math.round(
+            performance.now() - lockWaitFrom,
           ),
-      );
-      if (!recheck.ok) return recheck;
-      // The records the content was judged against must not have moved.
-      const judged = content;
-      if (!(await commitStage("locked_unchanged", () => judged.unchanged()))) {
-        return { contentChanged: true as const };
-      }
-      // Proof of possession under the lock too, so a read grant revoked
-      // during the upload no longer vouches for a chunk. Its own budget
-      // bounds the work done under the lock (swamp-club#4260); a chunk it
-      // cannot decide is not provided, and the client sends its bytes.
-      const underLock = this.#commitVouchBudget(
-        referenced.filter((hash) => !carried.has(hash)).length,
-      );
-      const notProvided = await commitStage("locked_possession", async () => {
-        for (const hash of referenced) {
-          if (
-            carried.has(hash) ||
-            (await this.#mayReference(hash, underLock, resolver) === "vouched")
-          ) {
-            continue;
-          }
-          return hash;
-        }
-        return undefined;
-      });
-      if (notProvided !== undefined) return { notProvided };
-      // Judged under the forwarded lock, as leases change hands between
-      // commits: the live fenced lease covering the partition decides, once
-      // any kept lease on it is adopted.
-      if (this.#adoptionPendingOn(partition)) {
-        return { adoptionPending: true as const };
-      }
-      const lease = this.#leaseOpFor(partition, envelope.lease);
-      if (lease === "lost") return { leaseLost: true as const };
-      const result = await commitStage("append", async () => {
-        // a request that passed the entry gate before this process stopped
-        // appends only while its lease is confirmed by time; a follower takes
-        // over no sooner than TTL plus the clock skew after that confirmation
-        if (this.#leadUnconfirmed()) return undefined;
-        return await commitForwarded(
-          this.#v3,
-          {
-            ...request,
-            ...(lease === undefined ? {} : { lease }),
-            stored: carried,
-          },
-          signal,
+          "swamp.serve.datastore.commit_class": commitClass,
+          "swamp.serve.datastore.lock_keys": lockKeys.length,
+        });
+        await commitStage("locked_catch_up", async () => {
+          // Held partitions move only by this append, and exclusive writes not
+          // while it runs. A run id is looked up across every workflow's runs,
+          // which no partition check covers.
+          const fresh = commitClass === "shared" &&
+            !lockKeys.some(isRunIdLockKey) &&
+            this.#freshFor([partition, ...(content?.partitionsRead() ?? [])]);
+          setActiveSpanAttributes({ "swamp.serve.datastore.fresh": fresh });
+          if (!fresh) await this.#catchUp();
+        });
+        // A retry of a commit that landed is answered before proof of
+        // possession: its chunks may since have left the upload ledger.
+        const duplicate = await commitStage(
+          "locked_landed_lookup",
+          () => landedForwardedCommit(this.#v3, request),
         );
-      });
-      if (result === undefined) return { leadUnconfirmed: true as const };
-      return { result };
-    });
+        if (duplicate !== undefined) return { result: duplicate };
+        if (content === undefined) return { contentChanged: true as const };
+        // Looked up afresh: a definition retagged during the upload is judged
+        // as it is now.
+        const resolver = this.#freshResolver();
+        const recheck = await commitStage(
+          "locked_authorize",
+          () =>
+            authorizeCommit(
+              partition,
+              ops,
+              resolver,
+              this.#writeAuthority(),
+              "deferred",
+            ),
+        );
+        if (!recheck.ok) return recheck;
+        const raise = await commitStage(
+          "locked_version_raise",
+          () => this.#versionRaise(partition, ops),
+        );
+        if (!raise.ok) return raise;
+        // The records the content was judged against must not have moved.
+        const judged = content;
+        if (
+          !(await commitStage("locked_unchanged", () => judged.unchanged()))
+        ) {
+          return { contentChanged: true as const };
+        }
+        // A recheck that read a partition this section does not hold was judged
+        // against something another writer may be moving: judge it again.
+        if (!coveredBy(lockKeys, this.#v3.namespace, judged)) {
+          return { contentChanged: true as const };
+        }
+        // Possession again, so a read grant revoked during the upload vouches
+        // for nothing; its own budget bounds the work, and a chunk it cannot
+        // decide is not provided, so the client sends its bytes.
+        const underLock = this.#commitVouchBudget(
+          referenced.filter((hash) => !carried.has(hash)).length,
+        );
+        const notProvided = await commitStage("locked_possession", async () => {
+          for (const hash of referenced) {
+            if (
+              carried.has(hash) ||
+              (await this.#mayReference(hash, underLock, resolver) ===
+                "vouched")
+            ) {
+              continue;
+            }
+            return hash;
+          }
+          return undefined;
+        });
+        if (notProvided !== undefined) return { notProvided };
+        // Judged in the forwarded section, as leases change hands between
+        // commits: the live fenced lease covering the partition decides, once
+        // any kept lease on it is adopted.
+        if (this.#adoptionPendingOn(partition)) {
+          return { adoptionPending: true as const };
+        }
+        const lease = this.#leaseOpFor(partition, envelope.lease);
+        if (lease === "lost") return { leaseLost: true as const };
+        const result = await commitStage("append", async () => {
+          // a request that passed the entry gate before this process stopped
+          // appends only while its lease is confirmed by time; a follower takes
+          // over no sooner than TTL plus the clock skew after that confirmation
+          if (this.#leadUnconfirmed()) return undefined;
+          const appended = await commitForwarded(
+            this.#v3,
+            {
+              ...request,
+              ...(lease === undefined ? {} : { lease }),
+              stored: carried,
+            },
+            signal,
+            held,
+          );
+          if (!appended.duplicate) await judged.landed();
+          return appended;
+        });
+        if (result === undefined) return { leadUnconfirmed: true as const };
+        return { result };
+      },
+    );
     if ("leadUnconfirmed" in landed) {
       return notLeaderResponse(new ServeNotLeaderError(undefined), false);
     }
@@ -1542,6 +1949,11 @@ class DatastoreApi {
     if ("ok" in landed) return refusalResponse(landed);
     const { result } = landed;
     this.#deps.ledger.release(this.#storageNamespace, referenced);
+    // A batch catches up once at its end; a reload is not deferred, so the
+    // batch's later commits are judged under it.
+    if (inBatch && !reloadsAfterCommit(partition)) {
+      return { partition, result, caughtUp: false };
+    }
     // Outside the lock: the next forwarded commit catches up before it
     // authorises anyway, so holding the lock for this one gains nothing.
     const warning = await withSpan(
@@ -1550,6 +1962,78 @@ class DatastoreApi {
       () => this.#afterCommit(partition),
     );
     return { partition, result, ...(warning === undefined ? {} : { warning }) };
+  }
+
+  /** a failure is a warning on each commit it covers */
+  async #catchUpAfterBatch(): Promise<string | undefined> {
+    try {
+      await this.#catchUp();
+      return undefined;
+    } catch (error) {
+      logger
+        .warn`Commits forwarded in one batch landed, but catching serve up failed: ${error}`;
+      return "catch_up_failed";
+    }
+  }
+
+  #readModelBehind(): boolean {
+    return this.#v3.readModel.cursor() < this.#v3.commitStore.lastCursor();
+  }
+
+  /** whether the locked section would take `judged` as judged, uncaught-up */
+  #judgedFresh(
+    partition: PartitionKey,
+    ops: readonly Op[],
+    judged: Response | ForwardedContentAuthority,
+  ): boolean {
+    if (judged instanceof Response) return false;
+    if (judged.usedPredicate()) return false;
+    if (forwardedCommitClass(partition, ops) !== "shared") return false;
+    if (
+      forwardedLockKeys(this.#v3.namespace, partition, ops, judged).some(
+        isRunIdLockKey,
+      )
+    ) {
+      return false;
+    }
+    return this.#freshFor([partition, ...judged.partitionsRead()]);
+  }
+
+  /**
+   * only once confirmed replicated; a commit whose catch-up failed after it
+   * landed says the read model cannot, and a retry answered from the store
+   * wrote nothing
+   */
+  #noteLanded(landed: readonly LandedCommit[]): void {
+    if (
+      landed.some((commit) =>
+        commit.warning === undefined && !commit.result.duplicate
+      )
+    ) {
+      this.#deps.ctx.commitHealth?.recordSuccess();
+    }
+  }
+
+  /**
+   * the read model has applied every commit to `partitions` and every commit
+   * that changes what others are judged against; a revoke applies to each
+   * section that starts after it lands
+   */
+  #freshFor(partitions: readonly PartitionKey[]): boolean {
+    const store = this.#v3.commitStore;
+    const applied = this.#v3.readModel.cursor();
+    if (applied < store.authorityCursor()) return false;
+    return partitions.every((partition) => {
+      const head = store.partitionHeadCursor(this.#namespace, partition);
+      return head === "none" || (head !== "compacted" && applied >= head);
+    });
+  }
+
+  /** checked again after the entry gate, before a grant or renewal is answered */
+  #leadLostSinceEntry(): boolean {
+    const gate = this.#deps.ctx.followerGate;
+    return gate !== undefined &&
+      (gate.role !== "leader" || gate.leadUnconfirmed?.() === true);
   }
 
   /** a loss the renewal already saw keeps its own fenced refusal */
@@ -1584,31 +2068,42 @@ class DatastoreApi {
     if (heldParam !== null && held === undefined) {
       return failure(400, "invalid_request", "held must be an integer");
     }
-    if (
-      !(await this.#mayRead(
-        await partitionReadAccessOf(partition, this.#resolver),
-      ))
-    ) {
-      return failure(404, "not_found", "No such partition");
+    const required = await partitionReadAccessOf(partition, this.#resolver);
+    if (!this.#mayRead(required)) {
+      return failure(
+        404,
+        "not_found",
+        partitionReadRefusal(required, (access) => this.#mayRead([access])),
+      );
     }
     // Only once the caller may read the partition, so the refusal tells
     // nothing of one it may not.
     if (held !== undefined && await this.#behindCaller(partition, held)) {
       return followerBehindResponse();
     }
-    const page = await this.#v3.commitStore.readPartition(
-      this.#namespace,
+    // a caller that did not ask would skip what a shortened page left out
+    const bounded = params.get("bounded") === "1";
+    const page = bounded
+      ? await this.#boundedPartitionPage(partition, after, limit)
+      : await this.#v3.commitStore.readPartition(
+        this.#namespace,
+        partition,
+        after + 1,
+        limit,
+      );
+    const through = bounded ? page.at(-1)?.commit.seq : undefined;
+    const head = await this.#partitionHeadShown(
       partition,
-      after + 1,
-      limit,
+      (await this.#v3.commitStore.head(this.#namespace, partition)).seq,
+      held ?? after,
     );
-    const head = await this.#v3.commitStore.head(this.#namespace, partition);
     // Each commit is filtered as the changes feed filters it: a partition
     // can hold commits its identity alone cannot tell apart, such as a
     // control-plane definition sharing a name with an ordinary one
     // (swamp-club#3938).
     const commits: unknown[] = [];
     for (const change of page) {
+      if (change.commit.seq > head) break;
       if (
         await this.#mayReadCommit(change.commit.partition, change.commit.ops)
       ) {
@@ -1616,7 +2111,89 @@ class DatastoreApi {
         if (json !== undefined) commits.push(json);
       }
     }
-    return Response.json({ head: head.seq, commits });
+    return Response.json({
+      head,
+      commits,
+      ...(through !== undefined && page.length < limit && through < head
+        ? { through }
+        : {}),
+    });
+  }
+
+  async #boundedPartitionPage(
+    partition: PartitionKey,
+    after: number,
+    limit: number,
+  ): Promise<readonly CommitChange[]> {
+    const store = this.#v3.commitStore;
+    const until = this.#now() + COMMIT_PAGE_BUDGET_MS;
+    const page: CommitChange[] = [];
+    let generation = store.fileGeneration();
+    let next = after;
+    let bytes = 0;
+    while (page.length < limit) {
+      if (page.length > 0 && this.#now() >= until) break;
+      const want = Math.min(COMMIT_STORE_PAGE, limit - page.length);
+      const read = await store.readPartition(
+        this.#namespace,
+        partition,
+        next + 1,
+        want,
+      );
+      // a replaced file is another history: one page never joins the two
+      if (store.fileGeneration() !== generation) {
+        if (page.length > 0) break;
+        generation = store.fileGeneration();
+        continue;
+      }
+      for (const change of read) {
+        bytes += jsonBytesOf(change.commit);
+        if (page.length > 0 && bytes > MAX_COMMIT_PAGE_BYTES) return page;
+        page.push(change);
+        next = change.commit.seq;
+      }
+      if (read.length < want) break;
+    }
+    return page;
+  }
+
+  /**
+   * a leader shows a partition only through its commits a takeover would keep,
+   * never below what the caller holds, which would read to it as a rewind
+   */
+  async #partitionHeadShown(
+    partition: PartitionKey,
+    head: number,
+    holds: number,
+  ): Promise<number> {
+    if (this.#deps.ctx.followerGate?.role === "follower") return head;
+    const bound = this.#deps.ctx.commitFeed?.bound();
+    if (bound === undefined || head <= holds) return head;
+    const shown = async (seq: number): Promise<boolean> => {
+      try {
+        const [change] = await this.#v3.commitStore.readPartition(
+          this.#namespace,
+          partition,
+          seq,
+          1,
+        );
+        return change === undefined || change.commit.seq !== seq ||
+          change.cursor <= bound;
+      } catch (error) {
+        // compacted away: only replicated state is ever compacted
+        if (error instanceof CommitsCompactedError) return true;
+        throw error;
+      }
+    };
+    if (await shown(head)) return head;
+    let low = Math.max(holds, 0);
+    let high = head;
+    while (high - low > 1) {
+      const mid = Math.floor((low + high) / 2);
+      if (await shown(mid)) low = mid;
+      else high = mid;
+    }
+    return low;
   }
 
   /**
@@ -1675,7 +2252,12 @@ class DatastoreApi {
       ? undefined
       : await this.#anchorVerdict(anchor);
     if (verdict instanceof Response) return verdict;
-    const page = await this.#changesPage(req, cursor, limit);
+    const page = await this.#changesPage(
+      req,
+      cursor,
+      limit,
+      MAX_COMMIT_PAGE_BYTES,
+    );
     return Response.json({
       ...page,
       ...(verdict === undefined ? {} : { anchor: verdict }),
@@ -1683,31 +2265,43 @@ class DatastoreApi {
   }
 
   /**
-   * the changes feed after `cursor`, as the caller may read it; `maxBytes`
-   * ends a page early, with more to read
+   * the changes feed after `cursor`, as the caller may read it; `maxBytes` or
+   * COMMIT_PAGE_BUDGET_MS ends a page early, with more to read
    */
   async #changesPage(
     req: Request,
     cursor: number,
     limit: number,
-    maxBytes?: number,
+    maxBytes: number,
   ): Promise<{ changes: ChangeEntryJson[]; cursor: number; more: boolean }> {
-    // A follower pages only to the last commit whose effects it applied:
-    // a commit past it would be filtered under a policy older than it, and
-    // the cursor would move past it for good (swamp-club#4207).
-    const bound = this.#deps.ctx.followerGate?.role === "follower"
-      ? this.#deps.ctx.commitFeed?.bound()
-      : undefined;
+    // a follower stops at the last commit whose effects it applied, as a later
+    // one would be filtered under an older policy; a leader stops at what it
+    // replicated, which a takeover keeps
+    const bound = this.#deps.ctx.commitFeed?.bound();
     const kept: ChangeEntryJson[] = [];
     let next = cursor;
     let scanned = 0;
     let bytes = 0;
     let more = true;
+    const store = this.#v3.commitStore;
+    const until = this.#now() + COMMIT_PAGE_BUDGET_MS;
+    let generation = store.fileGeneration();
     scan: while (kept.length < limit && scanned < MAX_CHANGES_SCAN) {
-      const page = await this.#v3.commitStore.changesSince(
+      if (scanned > 0 && this.#now() >= until) break;
+      const page = await store.changesSince(
         next,
-        Math.min(MAX_PAGE, MAX_CHANGES_SCAN - scanned),
+        Math.min(
+          COMMIT_STORE_PAGE,
+          limit - kept.length,
+          MAX_CHANGES_SCAN - scanned,
+        ),
       );
+      // a replaced file is another history: one page never joins the two
+      if (store.fileGeneration() !== generation) {
+        if (scanned > 0) break;
+        generation = store.fileGeneration();
+        continue;
+      }
       if (page.length === 0) {
         more = false;
         break;
@@ -1726,14 +2320,9 @@ class DatastoreApi {
         ) {
           const commit = commitJSONFor(change.commit, readerFeatures(req));
           if (commit !== undefined) {
-            if (maxBytes !== undefined) {
-              const size =
-                new TextEncoder().encode(JSON.stringify(commit)).byteLength;
-              // the cursor stays before this commit, which the next read
-              // brings
-              if (kept.length > 0 && bytes + size > maxBytes) break scan;
-              bytes += size;
-            }
+            bytes += jsonBytesOf(commit);
+            // the cursor stays before this commit, which the next read brings
+            if (kept.length > 0 && bytes > maxBytes) break scan;
             scanned++;
             next = change.cursor;
             kept.push({ cursor: change.cursor, commit });
@@ -1856,7 +2445,7 @@ class DatastoreApi {
   async compactedBase(req: Request): Promise<Response> {
     const params = new URL(req.url).searchParams;
     const after = params.get("after") ?? undefined;
-    const limit = pageLimit(params.get("limit"));
+    const limit = pageLimit(params.get("limit"), MAX_BASE_PAGE);
     if (limit === undefined) {
       return failure(400, "invalid_request", "limit must be an integer");
     }
@@ -1867,12 +2456,17 @@ class DatastoreApi {
     let point: number | undefined;
     let scanned = 0;
     let kept = 0;
-    while (kept < limit && scanned < MAX_BASE_SCAN) {
+    let bytes = 0;
+    // read in store pages small enough that the byte budget, checked between
+    // them, bounds what one reply holds while next stays exact
+    while (
+      kept < limit && scanned < MAX_BASE_SCAN && bytes < MAX_BASE_PAGE_BYTES
+    ) {
       let page;
       try {
         page = await store.readCompactedBase(
           next,
-          Math.min(limit - kept, MAX_BASE_SCAN - scanned),
+          Math.min(limit - kept, MAX_BASE_SCAN - scanned, BASE_STORE_PAGE),
         );
       } catch (error) {
         if (!(error instanceof InvalidBasePageTokenError)) throw error;
@@ -1890,7 +2484,9 @@ class DatastoreApi {
         const readable = await this.#readableBaseEntry(entry, announced);
         if (readable === undefined) continue;
         for (const sent of readable) {
-          entries.push(observedBaseEntryToJSON(sent));
+          const json = observedBaseEntryToJSON(sent);
+          bytes += JSON.stringify(json).length;
+          entries.push(json);
         }
         kept++;
       }
@@ -1910,15 +2506,22 @@ class DatastoreApi {
    * partition owns a key under its records.
    */
   async baseIndex(): Promise<Response> {
-    const partitions = [];
-    for (
-      const entry of await this.#v3.commitStore.readBaseIndex(this.#namespace)
-    ) {
-      if (!await this.#mayReadAnyOf(PartitionKey.parse(entry.partition))) {
-        continue;
+    const partitions: BaseIndexEntry[] = [];
+    await withSpan("swamp.serve.datastore.base_index", {}, async (span) => {
+      const entries = await this.#v3.commitStore.readBaseIndex(
+        this.#namespace,
+      );
+      for (const entry of entries) {
+        if (!await this.#mayReadAnyOf(PartitionKey.parse(entry.partition))) {
+          continue;
+        }
+        partitions.push(entry);
       }
-      partitions.push(entry);
-    }
+      span.setAttributes({
+        "swamp.serve.datastore.base_index.partitions": entries.length,
+        "swamp.serve.datastore.base_index.readable": partitions.length,
+      });
+    });
     return Response.json({
       point: await this.#v3.commitStore.compactionPoint(),
       partitions,
@@ -1966,29 +2569,181 @@ class DatastoreApi {
         "limit must be a positive integer",
       );
     }
-    if (!await this.#mayReadAnyOf(partition)) {
-      return failure(404, "not_found", "No such compacted partition");
+    const read = await this.#partitionBase(partition, since, limit);
+    switch (read.kind) {
+      case "not-found":
+        return failure(404, "not_found", "No such compacted partition");
+      case "gone":
+        return failure(
+          410,
+          "difference_gone",
+          "The partition's removals before this seq were forgotten; read its whole base",
+        );
+      case "too-large":
+        return failure(
+          413,
+          "partition_base_too_large",
+          "The partition's base or difference is larger than the limit",
+        );
+      case "invalid-base":
+        return failure(
+          500,
+          "invalid_base",
+          "Serve's compacted base holds a removed record key it cannot read",
+        );
+      case "read":
+        return Response.json(read.reply);
     }
+  }
+
+  /**
+   * `POST base/partitions` with `{"partitions": [{"partition", "since"?}],
+   * "limit"?}`: each partition as `GET base/partition` reads it, its access
+   * judged as it is read; what the row limit leaves is `deferred`
+   */
+  async basePartitions(req: Request): Promise<Response> {
+    // room for every partition's key at the longest a key may be
+    const body = await readJson(
+      req,
+      MAX_BASE_PARTITIONS * (MAX_PARTITION_KEY_LENGTH + 64),
+    ) as
+      | { partitions?: unknown; limit?: unknown }
+      | undefined;
+    const asked = body?.partitions;
+    const limit = body?.limit === undefined
+      ? MAX_PARTITION_BASE_ROWS
+      : typeof body.limit === "number" && Number.isSafeInteger(body.limit) &&
+          body.limit > 0
+      ? body.limit
+      : undefined;
+    const requests: { partition: PartitionKey; since?: number }[] = [];
+    if (
+      limit !== undefined && Array.isArray(asked) &&
+      asked.length <= MAX_BASE_PARTITIONS
+    ) {
+      for (const item of asked) {
+        const since = (item as { since?: unknown })?.since;
+        if (
+          since !== undefined &&
+          !(typeof since === "number" && Number.isSafeInteger(since) &&
+            since >= 0)
+        ) {
+          break;
+        }
+        try {
+          requests.push({
+            partition: PartitionKey.parse(
+              String((item as { partition?: unknown })?.partition ?? ""),
+            ),
+            ...(since === undefined ? {} : { since }),
+          });
+        } catch {
+          break;
+        }
+      }
+    }
+    if (
+      limit === undefined || !Array.isArray(asked) ||
+      requests.length !== asked.length
+    ) {
+      return failure(
+        400,
+        "invalid_request",
+        `Body must be {"partitions": [{"partition", "since"?}], "limit"?} with at most ${MAX_BASE_PARTITIONS} partitions`,
+      );
+    }
+    let left = Math.min(limit, MAX_PARTITION_BASE_ROWS);
+    const partitions: Record<string, unknown>[] = [];
+    const timing = { storeMs: 0 };
+    let invalid = false;
+    await withSpan("swamp.serve.datastore.base_partitions", {
+      "swamp.serve.datastore.base_partitions.asked": requests.length,
+    }, async (span) => {
+      const started = performance.now();
+      for (const { partition, since } of requests) {
+        const name = partition.toString();
+        if (left <= 0) {
+          partitions.push({ partition: name, outcome: "deferred" });
+          continue;
+        }
+        const read = await this.#partitionBase(partition, since, left, timing);
+        switch (read.kind) {
+          case "read":
+            left -= read.rows;
+            partitions.push({
+              partition: name,
+              outcome: "read",
+              ...read.reply,
+            });
+            break;
+          case "too-large":
+            // too large for what this reply has left, not for a reply of its own
+            partitions.push({
+              partition: name,
+              outcome: left < MAX_PARTITION_BASE_ROWS
+                ? "deferred"
+                : "too-large",
+            });
+            break;
+          case "invalid-base":
+            invalid = true;
+            return;
+          default:
+            partitions.push({ partition: name, outcome: read.kind });
+        }
+      }
+      // the store's reads apart from judging what the caller may read
+      span.setAttributes({
+        "swamp.serve.datastore.base_partitions.rows":
+          Math.min(limit, MAX_PARTITION_BASE_ROWS) - left,
+        "swamp.serve.datastore.base_partitions.store_ms": Math.round(
+          timing.storeMs,
+        ),
+        "swamp.serve.datastore.base_partitions.judge_ms": Math.round(
+          performance.now() - started - timing.storeMs,
+        ),
+      });
+    });
+    if (invalid) {
+      return failure(
+        500,
+        "invalid_base",
+        "Serve's compacted base holds a removed record key it cannot read",
+      );
+    }
+    return Response.json({ partitions });
+  }
+
+  /** one partition's base as the caller may read it, judged as it is read */
+  async #partitionBase(
+    partition: PartitionKey,
+    since: number | undefined,
+    limit: number,
+    timing?: { storeMs: number },
+  ): Promise<
+    | { kind: "not-found" | "gone" | "too-large" | "invalid-base" }
+    | {
+      kind: "read";
+      rows: number;
+      reply: {
+        seq: number;
+        horizon: number;
+        entries: Record<string, unknown>[];
+        removed: unknown[];
+      };
+    }
+  > {
+    if (!await this.#mayReadAnyOf(partition)) return { kind: "not-found" };
+    const reading = performance.now();
     const read = await this.#v3.commitStore.readBaseOfPartition(
       this.#namespace,
       partition.toString(),
       since,
       Math.min(limit, MAX_PARTITION_BASE_ROWS),
     );
-    if (read === "gone") {
-      return failure(
-        410,
-        "difference_gone",
-        "The partition's removals before this seq were forgotten; read its whole base",
-      );
-    }
-    if (read === "too-large") {
-      return failure(
-        413,
-        "partition_base_too_large",
-        "The partition's base or difference is larger than the limit",
-      );
-    }
+    if (timing !== undefined) timing.storeMs += performance.now() - reading;
+    if (read === "gone") return { kind: "gone" };
+    if (read === "too-large") return { kind: "too-large" };
     const announced = new Set<string>([partition.toString()]);
     const marks = await this.#compactedPartition(partition);
     const entries: Record<string, unknown>[] = marks === undefined
@@ -2012,20 +2767,15 @@ class DatastoreApi {
           )
           : dataAccess;
       } catch {
-        return failure(
-          500,
-          "invalid_base",
-          "Serve's compacted base holds a removed record key it cannot read",
-        );
+        return { kind: "invalid-base" };
       }
       if (this.#mayRead(required)) removed.push(removal);
     }
-    return Response.json({
-      seq: read.seq,
-      horizon: read.horizon,
-      entries,
-      removed,
-    });
+    return {
+      kind: "read",
+      rows: read.entries.length + read.removed.length,
+      reply: { seq: read.seq, horizon: read.horizon, entries, removed },
+    };
   }
 
   /** `GET base/partition?partition=P&paged=1[&after=T]`: P's whole base, a page at a time */
@@ -2080,65 +2830,71 @@ class DatastoreApi {
   }
 
   /**
-   * The entries to send for `entry`: none when the caller may not read it,
-   * else the entry, after its partition's when that was not sent yet.
+   * `GET head-base`: a base folded through this follower's applied head, as
+   * one stream filtered for this caller by the paged base's rule; a node with
+   * no current fold answers 409 so the caller asks another
    */
-  async #readableBaseEntry(
+  headBase(): Response {
+    return streamHeadBase(
+      this.#deps.headBase,
+      this.#namespace,
+      this.#caller.principal,
+      // fresh per page: a policy snapshot that changed mid-stream applies from
+      // the next page, as it would to the next paged base read
+      () => this.#readFilterNow(),
+      this.#deps.ctx.followerGate?.role === "follower" ||
+        (this.#deps.ctx.peerFeedFollowers?.count ?? 0) > 0,
+    );
+  }
+
+  #readFilterNow(): BaseReadFilter {
+    const readers = new Map<string, (resource: AccessResource) => boolean>();
+    return {
+      resolver: this.#freshResolver(),
+      mayRead: (required) =>
+        required.every(({ action, resource }) => {
+          let decide = readers.get(action);
+          if (decide === undefined) {
+            decide = callerResourceDecider(
+              this.#caller.access,
+              action,
+              this.#deps.ctx,
+            );
+            readers.set(action, decide);
+          }
+          return decide(resource);
+        }),
+    };
+  }
+
+  #readableBaseEntry(
     entry: CompactedBaseEntry,
     announced: Set<string>,
   ): Promise<ObservedBaseEntry[] | undefined> {
-    if (entry.kind === "partition") {
-      const partition = PartitionKey.parse(entry.partition);
-      if (
-        !this.#mayRead(await partitionReadAccessOf(partition, this.#resolver))
-      ) {
-        return undefined;
-      }
-      const marks = await this.#compactedPartition(partition);
-      if (marks === undefined) return undefined;
-      announced.add(entry.partition);
-      return [marks];
-    }
-    const owner = entry.kind === "file"
-      ? entry.ownership.owner
-      : entry.partition;
-    const partition = PartitionKey.parse(owner);
-    const required = entry.kind === "record" || entry.kind === "file"
-      ? await baseRecordReadAccessOf(
-        partition,
-        RecordKey.create(entry.key),
-        this.#resolver,
-      )
-      : await baseDataReadAccessOf(partition, this.#resolver);
-    if (!this.#mayRead(required)) return undefined;
-    if (announced.has(owner)) return [entry];
-    announced.add(owner);
-    const marks = await this.#compactedPartition(partition);
-    return marks === undefined ? [entry] : [marks, entry];
+    return projectBaseEntry(entry, announced, this.#marksOfLiveStore(), {
+      resolver: this.#resolver,
+      mayRead: (required) => this.#mayRead(required),
+    });
   }
 
-  /**
-   * A compacted partition's entry: its compacted seq, and its data names'
-   * marks when the caller may read its data.
-   */
-  async #compactedPartition(
+  #compactedPartition(
     partition: PartitionKey,
   ): Promise<ObservedBaseEntry | undefined> {
-    const marks = await this.#v3.commitStore.compactedPartition(
+    return projectCompactedPartition(
       this.#namespace,
       partition,
+      this.#marksOfLiveStore(),
+      {
+        resolver: this.#resolver,
+        mayRead: (required) => this.#mayRead(required),
+      },
     );
-    if (marks === undefined) return undefined;
-    const names = marks.names.length > 0 &&
-        this.#mayRead(await baseDataReadAccessOf(partition, this.#resolver))
-      ? marks.names
-      : [];
+  }
+
+  #marksOfLiveStore(): BaseMarksSource {
     return {
-      kind: "partition",
-      namespace: this.#namespace,
-      partition: partition.toString(),
-      seq: marks.seq,
-      names,
+      compactedPartition: (namespace, key) =>
+        this.#v3.commitStore.compactedPartition(namespace, key),
     };
   }
 
@@ -2156,6 +2912,7 @@ class DatastoreApi {
    * writer must know which versions are used. Names and numbers only.
    */
   async acquireLock(req: Request): Promise<Response> {
+    const receivedAt = performance.now();
     const body = await readJson(req, 16 * 1024);
     const fields = typeof body === "object" && body !== null &&
         !Array.isArray(body)
@@ -2196,9 +2953,13 @@ class DatastoreApi {
         );
       }
     }
+    // a command lease's teamTtlMs is granted only where a takeover waits out
+    // command leases; elsewhere it would only cost renewals
+    const team = holdMs === undefined && fields.teamTtlMs !== undefined &&
+      this.#deps.locks.takesOverWithGrace;
     const ttlMs = holdMs !== undefined
       ? holdMs as number
-      : this.#ttlOf(fields.ttlMs);
+      : this.#ttlOf(team ? fields.teamTtlMs : fields.ttlMs);
     if (ttlMs instanceof Response) return ttlMs;
     const waitMs = fields.waitMs ?? 0;
     if (
@@ -2243,11 +3004,19 @@ class DatastoreApi {
         "catchUp must be {cursor, anchor?}",
       );
     }
-    const refused = await this.#authorizeLock(target);
+    const refused = await this.#authorizeLock(target, "acquire");
     if (refused !== undefined) return refused;
     // A kept lease on this key not adopted yet holds it (swamp-club#4258).
     if (this.#deps.locks.adoptionPendingFor(target)) {
       return adoptionPendingResponse();
+    }
+    // a command lease the leader before this one granted may still be held
+    const graceMs = this.#deps.locks.takeoverGraceRemainingMs();
+    if (graceMs > 0) {
+      return withHeaders(adoptionPendingResponse(), [
+        ["Retry-After", String(Math.ceil(graceMs / 1000))],
+        [SERVE_DATASTORE_LOCK_GRACE_HEADER, String(Math.ceil(graceMs))],
+      ]);
     }
     const outcome = await this.#deps.locks.acquire({
       principal: this.#caller.principal,
@@ -2259,12 +3028,22 @@ class DatastoreApi {
       ...(holdMs !== undefined ? { holdMs: holdMs as number } : {}),
       ...(budgetMs !== undefined ? { budgetMs: budgetMs as number } : {}),
       ...(requestId !== undefined ? { requestId: requestId as string } : {}),
+      receivedAt,
     });
     switch (outcome.kind) {
       case "acquired": {
         const page = catchUp === undefined
           ? undefined
           : await this.#lockCatchUp(req, catchUp);
+        // a command grant made as the lead went unconfirmed is undone; a held
+        // one is kept, and a next leader may already have adopted its record
+        if (holdMs === undefined && this.#leadLostSinceEntry()) {
+          await this.#deps.locks.release(
+            this.#caller.principal,
+            outcome.lease.leaseId,
+          );
+          return notLeaderResponse(new ServeNotLeaderError(undefined), false);
+        }
         return Response.json({
           ...outcome.lease,
           ...(page === undefined ? {} : { catchUp: page }),
@@ -2276,6 +3055,8 @@ class DatastoreApi {
           "too_many_leases",
           "This caller holds too many locks: release some before taking another",
         );
+      case "not-leading":
+        return adoptionPendingResponse();
       case "not-kept":
         return withHeaders(
           failure(
@@ -2381,18 +3162,24 @@ class DatastoreApi {
     const ttlMs = (holdMs as number | undefined) ?? held.view.holdMs ??
       this.#ttlOf(fields.ttlMs);
     if (ttlMs instanceof Response) return ttlMs;
-    const refused = await this.#authorizeLock(held.target);
+    const refused = await this.#authorizeLock(held.target, "renew");
     if (refused !== undefined) {
       await this.#deps.locks.release(principal, leaseId);
       return refused;
     }
-    const renewed: LeaseView | undefined = await this.#deps.locks.renew(
+    const renewed = await this.#deps.locks.renew(
       principal,
       leaseId,
       ttlMs,
       holdMs as number | undefined,
     );
-    return renewed === undefined ? leaseNotFound() : Response.json(renewed);
+    if (renewed === undefined) return leaseNotFound();
+    if (renewed === "not-leading") return adoptionPendingResponse();
+    // kept: a leader that regains its lead still holds it for the caller
+    if (this.#leadLostSinceEntry()) {
+      return notLeaderResponse(new ServeNotLeaderError(undefined), false);
+    }
+    return Response.json(renewed);
   }
 
   /**
@@ -3017,6 +3804,11 @@ class DatastoreApi {
             batch,
           );
           await batch.commit(signal);
+          this.#forgetAbsent(
+            (blob.parts ?? [{ sha256: blob.sha256 }]).map((part) =>
+              part.sha256
+            ),
+          );
           return blob;
         } finally {
           await batch.discard();
@@ -3032,6 +3824,18 @@ class DatastoreApi {
         return Promise.resolve();
       },
     };
+  }
+
+  /** judged under the commit's forwarded section, against marks it holds still */
+  #versionRaise(
+    partition: PartitionKey,
+    ops: readonly Op[],
+  ): Promise<CommitAuthorization> {
+    return checkVersionRaise(
+      ops,
+      (name) =>
+        this.#v3.commitStore.dataHighWater(this.#v3.namespace, partition, name),
+    );
   }
 
   /**
@@ -3054,7 +3858,7 @@ class DatastoreApi {
     const partition = commit.partition;
     const ops = commit.ops;
     await this.#catchUp();
-    const resolver = memoized(serveResolver(this.#deps.ctx, this.#v3));
+    const resolver = this.#freshResolver();
     const author = authorAccessOf(record, this.#caller.access.sourceIp);
     // Proof of possession, as a forwarded commit gives it: a chunk the
     // deposit did not carry is the rebase restating the current latest,
@@ -3123,29 +3927,41 @@ class DatastoreApi {
       principal: record.principal,
       ops,
     };
-    const landed = await withForwardedLock(this.#v3, async () => {
-      await this.#catchUp();
-      const recheck = await authorizeCommit(
-        partition,
-        ops,
-        memoized(serveResolver(this.#deps.ctx, this.#v3)),
-        this.#writeAuthority(),
-        "deferred",
-      );
-      if (!recheck.ok) return recheck;
-      if (!(await content.unchanged())) return "content-changed" as const;
-      // A kept lease on the partition not adopted yet covers it, as a live
-      // one does (swamp-club#4258).
-      if (this.#adoptionPendingOn(partition)) return "lease-lost" as const;
-      const lease = this.#leaseOpFor(partition, undefined);
-      if (lease === "lost") return "lease-lost" as const;
-      try {
-        return await commitForwarded(this.#v3, request, signal);
-      } catch (error) {
-        if (error instanceof StaleSeqError) return "seq-gap" as const;
-        throw error;
-      }
-    });
+    const landed = await withForwardedSection(
+      this.#v3,
+      "exclusive",
+      // serve's own creates do not wait on the gate, only on the name
+      content.namesClaimed().map((name) =>
+        definitionNameLockKey(this.#v3.namespace, name)
+      ),
+      async () => {
+        await this.#catchUp();
+        const recheck = await authorizeCommit(
+          partition,
+          ops,
+          this.#freshResolver(),
+          this.#writeAuthority(),
+          "deferred",
+        );
+        if (!recheck.ok) return recheck;
+        const raise = await this.#versionRaise(partition, ops);
+        if (!raise.ok) return raise;
+        if (!(await content.unchanged())) return "content-changed" as const;
+        // A kept lease on the partition not adopted yet covers it, as a live
+        // one does.
+        if (this.#adoptionPendingOn(partition)) return "lease-lost" as const;
+        const lease = this.#leaseOpFor(partition, undefined);
+        if (lease === "lost") return "lease-lost" as const;
+        try {
+          const appended = await commitForwarded(this.#v3, request, signal);
+          if (!appended.duplicate) await content.landed();
+          return appended;
+        } catch (error) {
+          if (error instanceof StaleSeqError) return "seq-gap" as const;
+          throw error;
+        }
+      },
+    );
     if (landed === "seq-gap" || landed === "content-changed") {
       throw new CommitRejectedError(
         "seq-gap",
@@ -3225,6 +4041,7 @@ class DatastoreApi {
         "requestId must be 1 to 64 letters, digits or dashes",
       );
     }
+    if (this.#deps.locks.handoverPending) return adoptionPendingResponse();
     const outcome = await this.#deps.locks.cancelRequest(
       this.#caller.principal,
       requestId,
@@ -3352,8 +4169,16 @@ class DatastoreApi {
    * a run `run` on its workflow. A behavior or run serve does not know is
    * decided on its id, so only a wildcard grant matches it.
    */
-  async #authorizeLock(target: LockTarget): Promise<Response | undefined> {
-    await this.#catchUp();
+  async #authorizeLock(
+    target: LockTarget,
+    mode: "acquire" | "renew",
+  ): Promise<Response | undefined> {
+    // A lease lets nothing land: every commit under it is authorized in its
+    // own section. So a renewal waits only for a change of access to apply.
+    const fresh = mode === "renew"
+      ? this.#v3.readModel.cursor() >= this.#v3.commitStore.authorityCursor()
+      : this.#lockTargetFresh(target);
+    if (!fresh) await this.#catchUp();
     const required = await this.#lockAccessOf(target);
     if (this.#writeAuthority().allows(required.action, required.resource)) {
       return undefined;
@@ -3363,6 +4188,18 @@ class DatastoreApi {
       "forbidden",
       `Holding this lock needs ${required.action} on ${required.resource.kind}:${required.resource.name}`,
     );
+  }
+
+  /** a run's claim looks its run up across every workflow, so only a full read model will do */
+  #lockTargetFresh(target: LockTarget): boolean {
+    if (target.kind !== "model") return false;
+    return this.#freshFor([
+      partitionOf({
+        kind: "model",
+        type: ModelType.create(target.modelType),
+        id: target.modelId,
+      }),
+    ]);
   }
 
   /** What holding `target`'s lock needs: what a write to its partition does. */
@@ -3416,7 +4253,7 @@ class DatastoreApi {
       ) {
         await ctx.delegationDirectory?.reload();
       } else if (
-        identity.kind === "model" && isControlPlaneModelType(identity.type)
+        identity.kind === "model" && isPolicyModelType(identity.type)
       ) {
         await ctx.policySnapshotLoader?.load();
       }
@@ -3457,13 +4294,7 @@ class DatastoreApi {
   }
 
   #catchUp(): Promise<void> {
-    let coalescer = catchUps.get(this.#v3);
-    if (coalescer === undefined) {
-      const v3 = this.#v3;
-      coalescer = new CatchUpCoalescer(() => v3.catchUp());
-      catchUps.set(v3, coalescer);
-    }
-    return coalescer.catchUp();
+    return catchUpServeReadModel(this.#v3);
   }
 
   /**
@@ -3790,6 +4621,7 @@ class DatastoreApi {
       if (last) await reader.assertEnd(signal);
       if (staged.size === 0) return new Set();
       await batch.commit(signal);
+      this.#forgetAbsent(staged.keys());
       // Recorded once durable: a batch discarded on a later failure leaves
       // nothing counting toward the quota.
       for (const [sha256, reservation] of staged) {
@@ -3806,6 +4638,44 @@ class DatastoreApi {
       await Promise.allSettled([...inFlight]);
       for (const reservation of reservations) reservation.cancel();
       await batch.discard();
+    }
+  }
+
+  /**
+   * storage's bytes for a chunk the caller was vouched for; one storage just
+   * lacked answers null until its entry expires, so a repeat ask costs no read
+   */
+  async #readChunk(
+    sha256: string,
+    signal: AbortSignal,
+  ): Promise<Uint8Array | null> {
+    const absent = absentChunks();
+    const key = absentChunkKey(this.#storageNamespace, sha256);
+    const expiresAt = absent.get(key);
+    if (expiresAt !== undefined) {
+      if (this.#now() < expiresAt) return null;
+      absent.delete(key);
+    }
+    const bytes = await this.#v3.storage.get(
+      this.#storageNamespace,
+      sha256,
+      signal,
+    );
+    if (bytes !== null) return bytes;
+    absent.delete(key);
+    absent.set(key, this.#now() + ABSENT_CHUNK_TTL_MS);
+    for (const oldest of absent.keys()) {
+      if (absent.size <= ABSENT_CHUNK_LIMIT) break;
+      absent.delete(oldest);
+    }
+    return null;
+  }
+
+  /** after a commit of stored chunks: a read racing the puts may have noted one absent */
+  #forgetAbsent(hashes: Iterable<string>): void {
+    const absent = absentChunks();
+    for (const sha256 of hashes) {
+      absent.delete(absentChunkKey(this.#storageNamespace, sha256));
     }
   }
 
@@ -3843,24 +4713,113 @@ class DatastoreApi {
       }
       signal.throwIfAborted();
       await batch.commit(signal);
+      this.#forgetAbsent(chunks.map((chunk) => chunk.sha256));
     } finally {
       await batch.discard();
     }
   }
 
-  async #withChunkSlot<T>(fn: () => Promise<T>): Promise<T | Response> {
+  /** refused before its body is read once the principal has its most open */
+  async #admitCommit(
+    req: Request,
+    fn: () => Promise<Response>,
+  ): Promise<Response> {
     const principal = this.#caller.principal;
-    const inFlight = chunkRequestsInFlight.get(principal) ?? 0;
-    if (inFlight >= MAX_CONCURRENT_CHUNK_REQUESTS) {
+    const open = commitsInFlight();
+    const inFlight = open.get(principal) ?? 0;
+    if (inFlight >= MAX_COMMITS_IN_FLIGHT) {
+      await req.body?.cancel().catch(() => {});
       return tooManyRequests(1);
     }
-    chunkRequestsInFlight.set(principal, inFlight + 1);
+    open.set(principal, inFlight + 1);
     try {
       return await fn();
     } finally {
-      const left = (chunkRequestsInFlight.get(principal) ?? 1) - 1;
-      if (left <= 0) chunkRequestsInFlight.delete(principal);
-      else chunkRequestsInFlight.set(principal, left);
+      const left = (open.get(principal) ?? 1) - 1;
+      if (left <= 0) open.delete(principal);
+      else open.set(principal, left);
+    }
+  }
+
+  async #withChunkSlot<T>(fn: () => Promise<T>): Promise<T | Response> {
+    const principal = this.#caller.principal;
+    const inFlight = chunkSlots().inFlight.get(principal) ?? 0;
+    if (inFlight >= MAX_CONCURRENT_CHUNK_REQUESTS) {
+      return tooManyRequests(1);
+    }
+    chunkSlots().inFlight.set(principal, inFlight + 1);
+    return await this.#holdingChunkSlot(principal, fn);
+  }
+
+  /**
+   * a commit waits for one of its principal's chunk slots instead of being
+   * refused, up to MAX_QUEUED_COMMIT_INGESTS waiting; its body stays unread
+   * while it waits, so the slots still bound what serve holds
+   */
+  async #withQueuedChunkSlot<T>(
+    signal: AbortSignal,
+    fn: () => Promise<T>,
+  ): Promise<T | Response> {
+    const principal = this.#caller.principal;
+    if (
+      (chunkSlots().inFlight.get(principal) ?? 0) >=
+        MAX_CONCURRENT_CHUNK_REQUESTS
+    ) {
+      const queues = chunkSlots().queues;
+      let queue = queues.get(principal);
+      if ((queue?.waiting.length ?? 0) >= MAX_QUEUED_COMMIT_INGESTS) {
+        return tooManyRequests(1);
+      }
+      // an abort listener added now would never fire
+      signal.throwIfAborted();
+      if (queue === undefined) {
+        queue = { waiting: [] };
+        queues.set(principal, queue);
+      }
+      const waiting = queue;
+      await new Promise<void>((resolve, reject) => {
+        const wake = () => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        const onAbort = () => {
+          const at = waiting.waiting.indexOf(wake);
+          if (at !== -1) waiting.waiting.splice(at, 1);
+          if (waiting.waiting.length === 0) queues.delete(principal);
+          reject(signal.reason);
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        waiting.waiting.push(wake);
+      });
+      // woken holding the slot its releaser handed over
+    } else {
+      chunkSlots().inFlight.set(
+        principal,
+        (chunkSlots().inFlight.get(principal) ?? 0) + 1,
+      );
+    }
+    return await this.#holdingChunkSlot(principal, fn);
+  }
+
+  /** runs fn in a slot already counted, and hands it on or frees it after */
+  async #holdingChunkSlot<T>(principal: string, fn: () => Promise<T>) {
+    try {
+      return await fn();
+    } finally {
+      const queues = chunkSlots().queues;
+      const queue = queues.get(principal);
+      const next = queue?.waiting.shift();
+      if (queue !== undefined && queue.waiting.length === 0) {
+        queues.delete(principal);
+      }
+      if (next !== undefined) {
+        // handed straight to the longest-waiting commit: the count stays
+        next();
+      } else {
+        const left = (chunkSlots().inFlight.get(principal) ?? 1) - 1;
+        if (left <= 0) chunkSlots().inFlight.delete(principal);
+        else chunkSlots().inFlight.set(principal, left);
+      }
     }
   }
 
@@ -3873,27 +4832,65 @@ class DatastoreApi {
   }
 }
 
-/** Forwarded commits of each datastore, one at a time. */
-const forwardedLocks = new WeakMap<V3Datastore, Promise<unknown>>();
+/**
+ * an exclusive section holds the gate alone; a shared one holds its partition
+ * locks, which serve's own units also take, under the gate's shared side
+ */
+async function withForwardedSection<T>(
+  v3: V3Datastore,
+  kind: ForwardedCommitClass,
+  keys: readonly string[],
+  fn: (held: HeldPartitionLocks | undefined) => Promise<T>,
+): Promise<T> {
+  return await forwardedCommitGateOf(v3).run(
+    kind,
+    () => keys.length === 0 ? fn(undefined) : v3.holdPartitions(keys, fn),
+  );
+}
 
 /**
- * Runs `fn` once every forwarded commit to `v3` before it has finished:
- * the check of a key's owner and the append that relies on it are not
- * interleaved with another forwarded commit's.
+ * the write partition, every partition the content check read, and each run
+ * id the commit is judged against across every workflow (a first record's id,
+ * a snapshot's key, which names the run id alone), and each name it creates
  */
-async function withForwardedLock<T>(
-  v3: V3Datastore,
-  fn: () => Promise<T>,
-): Promise<T> {
-  const before = forwardedLocks.get(v3) ?? Promise.resolve();
-  const run = before.then(fn);
-  const tail = run.catch(() => {});
-  forwardedLocks.set(v3, tail);
-  try {
-    return await run;
-  } finally {
-    if (forwardedLocks.get(v3) === tail) forwardedLocks.delete(v3);
+function forwardedLockKeys(
+  namespace: string,
+  partition: PartitionKey,
+  ops: readonly Op[],
+  content: ForwardedContentAuthority | undefined,
+): string[] {
+  const keys = new Set([partitionLockKey(namespace, partition)]);
+  for (const read of content?.partitionsRead() ?? []) {
+    keys.add(partitionLockKey(namespace, read));
   }
+  for (const runId of content?.runIdsJudged() ?? []) {
+    keys.add(runIdLockKey(namespace, runId));
+  }
+  for (const name of content?.namesClaimed() ?? []) {
+    keys.add(definitionNameLockKey(namespace, name));
+  }
+  for (
+    const key of runIdLockKeysOf(
+      namespace,
+      ops.flatMap((op) =>
+        op.kind === "put" || op.kind === "tombstone" ? [op.intent] : []
+      ),
+    )
+  ) {
+    keys.add(key);
+  }
+  return [...keys];
+}
+
+function coveredBy(
+  keys: readonly string[],
+  namespace: string,
+  content: ForwardedContentAuthority,
+): boolean {
+  const held = new Set(keys);
+  return content.partitionsRead().every((read) =>
+    held.has(partitionLockKey(namespace, read))
+  );
 }
 
 /** Deposits to each quarantine store, one at a time. */
@@ -4031,6 +5028,17 @@ interface LandedCommit {
   readonly partition: PartitionKey;
   readonly result: ForwardedCommitResult;
   readonly warning?: string;
+  /** false when its batch's catch-up is still to run */
+  readonly caughtUp?: false;
+}
+
+/** a commit whose landing reloads a directory or snapshot later commits are judged under */
+function reloadsAfterCommit(partition: PartitionKey): boolean {
+  const identity = partition.identity;
+  return identity.kind === "model" &&
+    (isIntegrationModelType(identity.type) ||
+      isDelegationModelType(identity.type) ||
+      isPolicyModelType(identity.type));
 }
 
 interface BatchHeader {
@@ -4281,6 +5289,7 @@ function authorAccessOf(
     collectives: [],
     groups: [],
     sourceIp,
+    agent: undefined,
   };
 }
 
@@ -4369,12 +5378,13 @@ function nonNegative(value: string): number | undefined {
   return Number(value);
 }
 
-function pageLimit(value: string | null): number | undefined {
+function pageLimit(
+  value: string | null,
+  max: number = MAX_PAGE,
+): number | undefined {
   if (value === null) return MAX_PAGE;
   const limit = nonNegative(value);
-  return limit === undefined || limit === 0
-    ? undefined
-    : Math.min(limit, MAX_PAGE);
+  return limit === undefined || limit === 0 ? undefined : Math.min(limit, max);
 }
 
 /** A JSON body of at most `maxBytes`; undefined when it is not JSON. */
@@ -4386,6 +5396,10 @@ async function readJson(req: Request, maxBytes: number): Promise<unknown> {
   } catch {
     return undefined;
   }
+}
+
+function jsonBytesOf(value: unknown): number {
+  return new TextEncoder().encode(JSON.stringify(value)).byteLength;
 }
 
 async function sha256Hex(bytes: Uint8Array): Promise<string> {
@@ -4415,7 +5429,11 @@ export function datastoreErrorResponse(error: unknown): Response {
     }, { status: 409 });
   }
   if (error instanceof TxnIdReusedError) {
-    return failure(409, error.code, error.message);
+    return Response.json({
+      code: error.code,
+      message: error.message,
+      ...(error.seq === undefined ? {} : { seq: error.seq }),
+    }, { status: 409 });
   }
   if (error instanceof ChunksMissingError) {
     return Response.json({
@@ -4440,7 +5458,11 @@ export function datastoreErrorResponse(error: unknown): Response {
     }, { status: 410 });
   }
   if (error instanceof CommitRejectedError) {
-    return failure(409, `commit_${error.reason}`, error.message);
+    return Response.json({
+      code: `commit_${error.reason}`,
+      message: error.message,
+      ...(error.key === undefined ? {} : { key: error.key.toString() }),
+    }, { status: 409 });
   }
   const { code, message } = replicationErrorForClient(error, "internal_error");
   if (code === "internal_error") {
@@ -4492,4 +5514,26 @@ function methodNotAllowed(allow: string): Response {
     { code: "method_not_allowed", message: "Method not allowed" },
     { status: 405, headers: { allow } },
   );
+}
+
+/**
+ * a caller who may read part of a partition already knows it exists, so it is
+ * told which read it lacks; one who may read none of it learns nothing
+ */
+export function partitionReadRefusal(
+  required: readonly RequiredAccess[],
+  mayRead: (access: RequiredAccess) => boolean,
+): string {
+  const missing = required.filter((access) => !mayRead(access));
+  if (missing.length === 0 || missing.length === required.length) {
+    return "No such partition";
+  }
+  const named = missing.map((access) =>
+    `${access.action} on ${access.resource.kind}:${access.resource.name}`
+  );
+  return `Reading this partition also needs ${
+    named.join(" and ")
+  }; ask an admin for that grant (swamp access grant create --subject <you> --allow ${
+    missing[0].action
+  } --on ${missing[0].resource.kind}:${missing[0].resource.name})`;
 }

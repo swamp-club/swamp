@@ -17,12 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import {
   agentScreenHeading,
   agentsToggleLabel,
   allTasksLabel,
   backRequest,
+  checkStartToken,
+  closedLabel,
   contentsLabel,
   contentsNames,
   createdLabel,
@@ -72,8 +74,10 @@ import {
   showExtrasOpen,
   showPastSessions,
   sortWorkspaces,
+  splitClosedTasks,
   splitHarnesses,
   splitTask,
+  START_EXAMPLES,
   startErrorText,
   swampifyWorkspaceName,
   taskCreatedLabel,
@@ -174,6 +178,27 @@ Deno.test("orderExamples: moves examples with a present signal first", () => {
   assertEquals(
     orderExamples(EXAMPLES, signals({ gcloudAdc: true })).map((e) => e.id),
     ["pods", "aws", "gha"],
+  );
+});
+
+Deno.test("START_EXAMPLES: distinct cards, each with a first line", () => {
+  const ids = START_EXAMPLES.map((e) => e.id);
+  assertEquals(new Set(ids).size, ids.length);
+  for (const example of START_EXAMPLES) {
+    assertEquals(firstLine(example.text) !== "", true, example.id);
+  }
+});
+
+Deno.test("START_EXAMPLES: a card that needs no account leads unless a signal is present", () => {
+  const none = orderExamples(START_EXAMPLES, signals({}));
+  assertEquals(none[0].signal, undefined);
+  assertEquals(none.some((e) => e.signal === "kubeconfig"), true);
+
+  const kube = orderExamples(START_EXAMPLES, signals({ kubeconfig: true }));
+  assertEquals(kube[0].signal, "kubeconfig");
+  assertEquals(
+    kube.slice(1).filter((e) => e.signal === undefined).map((e) => e.id),
+    none.filter((e) => e.signal === undefined).map((e) => e.id),
   );
 });
 
@@ -1277,4 +1302,48 @@ Deno.test("toLaunchEvent: carries what a launch tried, dropping malformed entrie
     },
   );
   assertEquals(toLaunchFailure({ reason: "elsewhere", tried: "x" }), {});
+});
+
+Deno.test("taskStatusLabel: a closed task says when it was closed, whatever its step", () => {
+  const now = new Date("2026-10-11T12:00:00Z");
+  assertEquals(
+    taskStatusLabel(
+      taskSummary({ step: "agent", closedAt: "2026-10-11T09:00:00Z" }),
+      now,
+    ),
+    closedLabel("2026-10-11T09:00:00Z", now),
+  );
+  assert(closedLabel("2026-10-11T09:00:00Z", now).startsWith("Closed "));
+  assertEquals(closedLabel("not a date", now), "Closed");
+});
+
+Deno.test("splitClosedTasks: open and closed tasks, each in the order given", () => {
+  const a = taskSummary({ id: "a" });
+  const b = taskSummary({ id: "b", closedAt: "2026-10-11T09:00:00Z" });
+  const c = taskSummary({ id: "c", closedAt: null });
+  const d = taskSummary({ id: "d", closedAt: "2026-10-10T09:00:00Z" });
+  const { open, closed } = splitClosedTasks([a, b, c, d]);
+  assertEquals(open.map((t) => t.id), ["a", "c"]);
+  assertEquals(closed.map((t) => t.id), ["b", "d"]);
+});
+
+Deno.test("checkStartToken: 204 is accepted, 401 refused, and anything else or no answer unreachable", async () => {
+  const signal = new AbortController().signal;
+  const offered: Array<string | null> = [];
+  const answer = (status: number | "down"): typeof fetch => (_input, init) => {
+    offered.push(new Headers(init?.headers).get("x-swamp-start-token"));
+    return status === "down"
+      ? Promise.reject(new TypeError("Failed to fetch"))
+      : Promise.resolve(
+        new Response(status === 204 ? null : "x", { status }),
+      );
+  };
+  assertEquals(await checkStartToken(answer(204), "t", signal), "accepted");
+  assertEquals(await checkStartToken(answer(401), "t", signal), "refused");
+  assertEquals(await checkStartToken(answer(421), "t", signal), "unreachable");
+  assertEquals(
+    await checkStartToken(answer("down"), "t", signal),
+    "unreachable",
+  );
+  assertEquals(offered, ["t", "t", "t", "t"]);
 });

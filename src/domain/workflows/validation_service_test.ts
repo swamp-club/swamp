@@ -18,13 +18,14 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
+import type { InputsSchema } from "../definitions/definition.ts";
 import {
   DefaultWorkflowValidationService,
   type MethodResolution,
   type ModelMethodResolver,
   WorkflowValidationResult,
 } from "./validation_service.ts";
-import { Workflow } from "./workflow.ts";
+import { Workflow, type WorkflowInput } from "./workflow.ts";
 import { Job } from "./job.ts";
 import { Step } from "./step.ts";
 import { StepTask } from "./step_task.ts";
@@ -1386,6 +1387,230 @@ Deno.test("validateStepInputs: nested workflow with no required inputs passes", 
   assertEquals(inputResult?.passed, true);
 });
 
+async function nestedInputResult(
+  childInputs: Record<string, unknown> | undefined,
+  inputs: Record<string, unknown> | string | undefined,
+) {
+  const child = Workflow.create({
+    name: "child",
+    inputs: childInputs,
+    jobs: [
+      Job.create({
+        name: "deploy",
+        steps: [
+          Step.create({ name: "run", task: StepTask.model("test", "run") }),
+        ],
+      }),
+    ],
+  });
+  const svc = new DefaultWorkflowValidationService(
+    undefined,
+    mockWorkflowRepo({ child }),
+  );
+  const workflow = Workflow.create({
+    name: "test",
+    jobs: [
+      Job.create({
+        name: "job1",
+        steps: [
+          Step.create({
+            name: "step1",
+            task: StepTask.fromData({
+              type: "workflow",
+              workflowIdOrName: "child",
+              inputs,
+            }),
+          }),
+        ],
+      }),
+    ],
+  });
+  const results = await svc.validate(workflow);
+  return results.find((r) => r.name.includes("Step inputs"));
+}
+
+const INPUTS_NOT_CHECKED = "(inputs resolved at run time, not checked)";
+
+Deno.test("validateStepInputs: a nested workflow's inputs given as one expression are not checked", async () => {
+  const properties = { decision: { type: "string" } };
+  for (
+    const childInputs of [
+      { properties, required: ["decision"] },
+      { properties, additionalProperties: false },
+    ]
+  ) {
+    const result = await nestedInputResult(childInputs, "${{ inputs.answer }}");
+    assertEquals(result?.passed, true, result?.error);
+    assertEquals(result?.warning, false);
+    assertStringIncludes(result?.name ?? "", INPUTS_NOT_CHECKED);
+  }
+});
+
+Deno.test("validateStepInputs: expression inputs to a nested workflow that declares none pass without the note", async () => {
+  const result = await nestedInputResult(undefined, "${{ inputs.answer }}");
+  assertEquals(result?.passed, true);
+  assertEquals(result?.name.includes(INPUTS_NOT_CHECKED), false);
+});
+
+Deno.test("validateStepInputs: omitted inputs and a literal map holding expressions still fail on a nested workflow's missing input", async () => {
+  const childInputs = {
+    properties: { decision: { type: "string" }, subject: { type: "string" } },
+    required: ["decision", "subject"],
+  };
+  const omitted = await nestedInputResult(childInputs, undefined);
+  assertEquals(omitted?.passed, false);
+  assertEquals(
+    omitted?.error,
+    "Missing required workflow inputs: decision, subject",
+  );
+  const literal = await nestedInputResult(childInputs, {
+    decision: "${{ inputs.answer.decision }}",
+  });
+  assertEquals(literal?.passed, false);
+  assertEquals(literal?.error, "Missing required workflow inputs: subject");
+});
+
+async function behaviorExpressionInputResults(resolution: MethodResolution) {
+  const svc = new DefaultWorkflowValidationService(
+    mockResolver({ "my-model.deploy": resolution }),
+  );
+  return await svc.validate(Workflow.create({
+    name: "test",
+    jobs: [
+      Job.create({
+        name: "job1",
+        steps: [
+          Step.create({
+            name: "step1",
+            task: StepTask.fromData({
+              type: "model_method",
+              modelIdOrName: "my-model",
+              methodName: "deploy",
+              inputs: "${{ inputs.answer }}",
+            }),
+          }),
+        ],
+      }),
+    ],
+  }));
+}
+
+Deno.test("validateStepInputs: a behavior step's inputs given as one expression are not checked, and the definition's own problem is still reported", async () => {
+  const results = await behaviorExpressionInputResults({
+    status: "resolved",
+    requiredArgs: ["environment"],
+    literalSensitiveGlobals: ["token"],
+  });
+  const inputs = results.find((r) => r.name.startsWith("Step inputs"));
+  assertEquals(inputs?.passed, true, inputs?.error);
+  assertStringIncludes(inputs?.name ?? "", INPUTS_NOT_CHECKED);
+  const globals = results.find((r) => r.name.startsWith("Global arguments"));
+  assertEquals(globals?.passed, false);
+});
+
+Deno.test("validateStepInputs: a behavior step with expression inputs still fails on an unknown method", async () => {
+  const results = await behaviorExpressionInputResults({
+    status: "method_not_found",
+    modelType: "my-type",
+  });
+  const inputs = results.find((r) => r.name.startsWith("Step inputs"));
+  assertEquals(inputs?.passed, false);
+  assertStringIncludes(inputs?.error ?? "", "Method 'deploy' not found");
+});
+
+const objectArgsChild = {
+  properties: {
+    operation: { type: "string" },
+    args: { type: "object", default: {} },
+  },
+};
+
+Deno.test("validateStepInputs: fails on a :json key whose base name the nested workflow declares, with the hint", async () => {
+  const result = await nestedInputResult(objectArgsChild, {
+    operation: "x",
+    "args:json": "{}",
+  });
+  assertEquals(result?.passed, false);
+  assertStringIncludes(result?.error ?? "", "args:json is not an input");
+  assertStringIncludes(result?.error ?? "", "give args its value directly");
+});
+
+Deno.test("validateStepInputs: fails on a :json key for a nested workflow written without the properties wrapper", async () => {
+  const result = await nestedInputResult({ args: { type: "object" } }, {
+    "args:json": "{}",
+  });
+  assertEquals(result?.passed, false);
+  assertStringIncludes(result?.error ?? "", "give args its value directly");
+});
+
+Deno.test("validateStepInputs: fails on an undeclared key for a strict nested workflow", async () => {
+  const result = await nestedInputResult(
+    { ...objectArgsChild, additionalProperties: false },
+    { operation: "x", extra: "y" },
+  );
+  assertEquals(result?.passed, false);
+  assertStringIncludes(
+    result?.error ?? "",
+    "extra is not a valid input property",
+  );
+});
+
+Deno.test("validateStepInputs: warns on an undeclared key for a nested workflow that leaves additionalProperties unset", async () => {
+  const result = await nestedInputResult(objectArgsChild, {
+    operation: "x",
+    extra: "y",
+  });
+  assertEquals(result?.passed, true);
+  assertEquals(result?.warning, true);
+  assertStringIncludes(
+    result?.error ?? "",
+    'Passes input(s) workflow "child" does not declare: extra (the child still receives them)',
+  );
+});
+
+Deno.test("validateStepInputs: no warning for undeclared keys to a nested workflow that allows them or declares no inputs", async () => {
+  for (
+    const childInputs of [
+      { ...objectArgsChild, additionalProperties: true },
+      { ...objectArgsChild, additionalProperties: { type: "string" } },
+      undefined,
+    ]
+  ) {
+    const result = await nestedInputResult(childInputs, { extra: "y" });
+    assertEquals(result?.passed, true);
+    assertEquals(result?.warning, false);
+  }
+});
+
+Deno.test("validateStepInputs: a :json key for a required input is explained beside the missing input", async () => {
+  const result = await nestedInputResult(
+    { ...objectArgsChild, required: ["args"] },
+    { operation: "x", "args:json": "{}" },
+  );
+  assertEquals(result?.passed, false);
+  assertStringIncludes(
+    result?.error ?? "",
+    "Missing required workflow inputs: args",
+  );
+  assertStringIncludes(result?.error ?? "", "give args its value directly");
+});
+
+Deno.test("validateStepInputs: warns on every key to a nested workflow with an empty input schema", async () => {
+  const result = await nestedInputResult({}, { a: 1, b: 2 });
+  assertEquals(result?.passed, true);
+  assertEquals(result?.warning, true);
+  assertStringIncludes(result?.error ?? "", "does not declare: a, b");
+});
+
+Deno.test("validateStepInputs: declared keys to a nested workflow without required inputs pass", async () => {
+  const result = await nestedInputResult(objectArgsChild, {
+    operation: "x",
+    args: { unit: "u" },
+  });
+  assertEquals(result?.passed, true);
+  assertEquals(result?.warning, false);
+});
+
 Deno.test("validateStepInputs: direct-execution step with resolved type and valid inputs passes", async () => {
   const resolver = mockResolverWithType({
     "type:@swamp/test/model.deploy": {
@@ -1824,6 +2049,89 @@ Deno.test("validateStepInputs: direct-execution step with globalArgs satisfying 
   const results = await svc.validate(workflow);
   const inputResult = results.find((r) => r.name.includes("Step inputs"));
   assertEquals(inputResult?.passed, true);
+});
+
+function directStepWorkflow(
+  modelName: string,
+  inputs: Record<string, unknown>,
+  workflowInputs?: Workflow["inputs"],
+): Workflow {
+  return Workflow.create({
+    name: "test",
+    inputs: workflowInputs,
+    jobs: [Job.create({
+      name: "job1",
+      steps: [Step.create({
+        name: "step1",
+        task: StepTask.directExecution(
+          "@swamp/test/model",
+          modelName,
+          "create",
+          inputs,
+        ),
+      })],
+    })],
+  });
+}
+
+Deno.test("validateStepInputs: a direct-execution step counts what its adopted instance supplies", async () => {
+  const svc = new DefaultWorkflowValidationService(mockResolverWithType({
+    "type:@swamp/test/model.create": {
+      status: "resolved",
+      requiredArgs: ["name", "clientId"],
+      instanceProvidedArgs: ["clientId"],
+    },
+  }));
+  const results = await svc.validate(
+    directStepWorkflow("my-instance", { name: "n" }),
+  );
+  const inputResult = results.find((r) => r.name.includes("Step inputs"));
+  assertEquals(inputResult?.passed, true, inputResult?.error);
+});
+
+Deno.test("validateStepInputs: a direct-execution step naming an instance of another type fails", async () => {
+  const svc = new DefaultWorkflowValidationService(mockResolverWithType({
+    "type:@swamp/test/model.create": {
+      status: "type_mismatch",
+      modelType: "@swamp/test/model",
+      message: "Definition 'my-instance' exists with type 'x/y'",
+    },
+  }));
+  const results = await svc.validate(directStepWorkflow("my-instance", {}));
+  const inputResult = results.find((r) => r.name.includes("Step inputs"));
+  assertEquals(inputResult?.passed, false);
+  assertEquals(
+    inputResult?.error,
+    "Definition 'my-instance' exists with type 'x/y'. " +
+      "Delete the existing definition or use a different name",
+  );
+});
+
+Deno.test("validateStepInputs: a direct-execution step named by an input resolves at its default, else by the expression", async () => {
+  const asked: string[] = [];
+  const svc = new DefaultWorkflowValidationService({
+    resolve(modelIdOrName, _methodName, _modelType, step) {
+      asked.push(`${modelIdOrName}:${JSON.stringify(step?.inputs)}`);
+      return Promise.resolve({
+        status: "resolved" as const,
+        requiredArgs: [],
+      });
+    },
+  });
+  await svc.validate(directStepWorkflow(
+    "${{ inputs.target }}",
+    { name: "n" },
+    { properties: { target: { type: "string", default: "yt" } } },
+  ));
+  await svc.validate(directStepWorkflow(
+    "${{ inputs.target }}",
+    { name: "n" },
+    { properties: { target: { type: "string" } } },
+  ));
+  assertEquals(asked, [
+    'yt:{"name":"n"}',
+    '${{ inputs.target }}:{"name":"n"}',
+  ]);
 });
 
 Deno.test("validateStepInputs: direct-execution step with CEL expression in globalArgs passes", async () => {
@@ -3421,6 +3729,79 @@ Deno.test("fails literal() output a run would refuse to save in a direct step's 
   }
 });
 
+Deno.test("fails swamp expression text a constant builds in a direct step's globalArgs", async () => {
+  for (
+    const value of [
+      "${{ literal('${{') }} inputs.version }}",
+      "${{ '${{ inputs.version }}' }}",
+      "${{ '$' + '{{ inputs.version }}' }}",
+      "${{ literal('$') }}{{ inputs.version }}",
+    ]
+  ) {
+    const results = await service.validate(foreignTextWorkflow(
+      StepTask.directExecution("command/shell", "emit-model", "execute", {}, {
+        env: { V: value },
+      }),
+    ));
+    assertEquals(results.filter((r) => !r.passed).map((r) => r.error), [
+      "globalArgs.env.V holds expression text a constant built that a run refuses to save in the step's definition:\n" +
+      "  globalArgs.env.V: ${{ inputs.version }} (reads a swamp namespace)\n" +
+      "A global argument stores another system's expression text as text, and refuses swamp's own expressions. " +
+      "Pass the value as a step input for a method argument instead",
+    ], value);
+  }
+});
+
+Deno.test("passes a constant delimiter beside an expression that reads a binding in a direct step's globalArgs", async () => {
+  const results = await service.validate(foreignTextWorkflow(
+    StepTask.directExecution("command/shell", "emit-model", "execute", {}, {
+      env: { V: "${{ literal('${{') }}${{ inputs.x }}" },
+    }),
+  ));
+  assertEquals(
+    results.filter((r) => !r.passed && r.error?.includes("constant built")),
+    [],
+  );
+});
+
+Deno.test("passes a constant delimiter beside a constant that fails to evaluate in a direct step's globalArgs", async () => {
+  const results = await service.validate(foreignTextWorkflow(
+    StepTask.directExecution("command/shell", "emit-model", "execute", {}, {
+      env: { V: "${{ literal('${{') }}${{ int('x') }}" },
+    }),
+  ));
+  assertEquals(
+    results.filter((r) => !r.passed && r.error?.includes("constant built")),
+    [],
+  );
+});
+
+Deno.test("reports literal() output in a whole-field record of a direct step's globalArgs once", async () => {
+  const results = await service.validate(foreignTextWorkflow(
+    StepTask.directExecution("command/shell", "emit-model", "execute", {}, {
+      env: "${{ {'V': literal('${{ inputs.version }}')} }}",
+    }),
+  ));
+  assertEquals(results.filter((r) => !r.passed).length, 1);
+});
+
+Deno.test("passes another system's expression text a constant builds in a direct step's globalArgs", async () => {
+  for (
+    const value of [
+      "${{ literal('${{') }} github.sha }}",
+      "${{ '${{ github.sha }}' }}",
+      "${{ literal('$') }}{{ github.sha }}",
+    ]
+  ) {
+    const results = await service.validate(foreignTextWorkflow(
+      StepTask.directExecution("command/shell", "emit-model", "execute", {}, {
+        env: { V: value },
+      }),
+    ));
+    assertEquals(results.filter((r) => !r.passed), [], value);
+  }
+});
+
 Deno.test("passes literal() output of another system's text in a direct step's globalArgs, whatever it would evaluate to", async () => {
   for (
     const produced of [
@@ -3561,6 +3942,33 @@ Deno.test("validate: fails a reserved key in a later step's data output override
     "from the data output override for spec 'result' is reserved",
   );
   assertEquals(results.find((r) => r.name === "Tags"), undefined);
+});
+
+Deno.test("validate: a modelName in the workflow's tags or a step's data output override warns it is not written to the data, without failing", async () => {
+  const results = await service.validate(
+    twoStepWorkflow({
+      tags: { modelName: "forged-workflow-name" },
+      overrideTags: { modelName: "forged-override-name" },
+    }),
+  );
+  const warnings = results.filter((r) => r.warning);
+  const own = warnings.find((r) => r.name === "Tags");
+  const step = warnings.find((r) => r.name === "Tags for 'b' in job 'b'");
+  assertEquals(own?.passed, true);
+  assertStringIncludes(
+    own?.error ?? "",
+    "Tag 'modelName' from the workflow's tags is not written to the data",
+  );
+  assertEquals(step?.passed, true);
+  assertStringIncludes(
+    step?.error ?? "",
+    "from the data output override for spec 'result' is not written to the data",
+  );
+  assertEquals(
+    warnings.some((r) => (r.error ?? "").includes("forged-")),
+    false,
+  );
+  assertEquals(results.every((r) => r.passed), true);
 });
 
 Deno.test("validateStepInputs: fails a step whose type's spec defaults hold a reserved tag", async () => {
@@ -3937,7 +4345,11 @@ Deno.test("validate: forEach.in reading data written by an earlier job does not 
 function tokenStepWorkflow(placement: {
   workflow?: { target?: string; labels?: Record<string, string> };
   job?: { platform?: string; labels?: Record<string, string> };
-  step?: { labels?: Record<string, string> };
+  step?: {
+    target?: string;
+    platform?: string;
+    labels?: Record<string, string>;
+  };
 }): Workflow {
   return Workflow.create({
     name: "rotate-fleet",
@@ -3995,6 +4407,271 @@ Deno.test("validateStepInputs: an enrollment token step whose inherited labels a
   );
 });
 
+Deno.test("validateStepInputs: an enrollment token step that clears an inherited target and platform with empty values passes", async () => {
+  const svc = new DefaultWorkflowValidationService(tokenResolver());
+  const results = await svc.validate(
+    tokenStepWorkflow({
+      workflow: { target: "w1" },
+      job: { platform: "linux" },
+      step: { target: "", platform: "" },
+    }),
+  );
+  assertEquals(
+    results.find((r) => r.name.startsWith("Placement for")),
+    undefined,
+  );
+});
+
+Deno.test("validateStepInputs: the enrollment token refusal says an inherited target or platform is cleared with an empty value", async () => {
+  const svc = new DefaultWorkflowValidationService(tokenResolver());
+  const results = await svc.validate(
+    tokenStepWorkflow({ workflow: { target: "w1" } }),
+  );
+  const placement = results.find((r) => r.name.startsWith("Placement for"));
+  assertStringIncludes(
+    placement?.error ?? "",
+    "an inherited target or platform by setting it to the empty string",
+  );
+});
+
+function placementInputWorkflow(
+  worker: Record<string, unknown>,
+  placement: {
+    target?: string;
+    labels?: Record<string, string>;
+    stepTarget?: string;
+  },
+): Workflow {
+  return Workflow.create({
+    name: "placement-input",
+    inputs: { properties: { worker } },
+    ...(placement.labels ? { labels: placement.labels } : {}),
+    jobs: [
+      Job.create({
+        name: "main",
+        ...(placement.target !== undefined ? { target: placement.target } : {}),
+        steps: [
+          Step.create({
+            name: "collect",
+            task: StepTask.model("test-model", "run"),
+            ...(placement.stepTarget !== undefined
+              ? { target: placement.stepTarget }
+              : {}),
+          }),
+        ],
+      }),
+    ],
+  });
+}
+
+async function placementInputWarnings(workflow: Workflow): Promise<string[]> {
+  return (await service.validate(workflow))
+    .filter((r) => r.warning && r.name.endsWith(" may be empty"))
+    .map((r) => r.name);
+}
+
+const WORKER = "${{ inputs.worker }}";
+
+Deno.test("validate: warns when a placement field is exactly an input a caller can set to the empty string", async () => {
+  assertEquals(
+    await placementInputWarnings(
+      placementInputWorkflow({ type: "string" }, { target: WORKER }),
+    ),
+    ["Placement target on job 'main' may be empty"],
+  );
+  assertEquals(
+    await placementInputWarnings(
+      placementInputWorkflow({ type: "string" }, { labels: { host: WORKER } }),
+    ),
+    ["Placement labels.host on the workflow may be empty"],
+  );
+  assertEquals(
+    await placementInputWarnings(
+      placementInputWorkflow({ type: "string" }, { stepTarget: WORKER }),
+    ),
+    ["Placement target on step 'collect' in job 'main' may be empty"],
+  );
+});
+
+Deno.test("validate: warns when platform is exactly an input a caller can set to the empty string", async () => {
+  const workflow = Workflow.create({
+    name: "placement-input",
+    inputs: { properties: { os: { type: "string" } } },
+    platform: "${{ inputs.os }}",
+    jobs: [
+      Job.create({
+        name: "main",
+        steps: [
+          Step.create({
+            name: "collect",
+            task: StepTask.model("test-model", "run"),
+          }),
+        ],
+      }),
+    ],
+  });
+  assertEquals(await placementInputWarnings(workflow), [
+    "Placement platform on the workflow may be empty",
+  ]);
+});
+
+Deno.test("validate: a non-empty default does not silence the placement input warning, since a caller can still pass an empty string", async () => {
+  for (
+    const worker of [
+      { type: "string", default: "w1" },
+      { type: "string", pattern: ".*" },
+      {},
+    ]
+  ) {
+    assertEquals(
+      await placementInputWarnings(
+        placementInputWorkflow(worker, { target: WORKER }),
+      ),
+      ["Placement target on job 'main' may be empty"],
+      JSON.stringify(worker),
+    );
+  }
+});
+
+Deno.test("validate: no placement input warning when the input opts in with default '' or cannot be empty", async () => {
+  for (
+    const worker of [
+      { type: "string", default: "" },
+      { type: "string", enum: ["w1", "w2"] },
+      { type: "string", enum: ["", "w1"] },
+      { type: "string", const: "w1" },
+      { type: "string", minLength: 1 },
+      { type: "string", pattern: "^w" },
+      { type: "boolean" },
+      { type: "integer" },
+    ]
+  ) {
+    assertEquals(
+      await placementInputWarnings(
+        placementInputWorkflow(worker, { target: WORKER }),
+      ),
+      [],
+      JSON.stringify(worker),
+    );
+  }
+});
+
+Deno.test("validate: no placement input warning for a level every step overrides", async () => {
+  const workflow = Workflow.create({
+    name: "placement-input",
+    inputs: { properties: { worker: { type: "string" } } },
+    target: WORKER,
+    jobs: [
+      Job.create({
+        name: "main",
+        target: "w1",
+        steps: [
+          Step.create({
+            name: "collect",
+            task: StepTask.model("test-model", "run"),
+          }),
+        ],
+      }),
+    ],
+  });
+  assertEquals(await placementInputWarnings(workflow), []);
+});
+
+Deno.test("validate: no label placement input warning for a step with a named target, which stands in for labels", async () => {
+  const workflow = Workflow.create({
+    name: "placement-input",
+    inputs: { properties: { worker: { type: "string" } } },
+    labels: { host: WORKER },
+    jobs: [
+      Job.create({
+        name: "main",
+        target: "w1",
+        steps: [
+          Step.create({
+            name: "collect",
+            task: StepTask.model("test-model", "run"),
+          }),
+        ],
+      }),
+    ],
+  });
+  assertEquals(await placementInputWarnings(workflow), []);
+});
+
+Deno.test("validate: a placement input warning names one source once, however many steps use it", async () => {
+  const workflow = Workflow.create({
+    name: "placement-input",
+    inputs: { properties: { worker: { type: "string" } } },
+    target: WORKER,
+    jobs: ["a", "b"].map((name) =>
+      Job.create({
+        name,
+        steps: [
+          Step.create({
+            name: "one",
+            task: StepTask.model("test-model", "run"),
+          }),
+          Step.create({
+            name: "two",
+            task: StepTask.model("test-model", "run"),
+          }),
+        ],
+      })
+    ),
+  });
+  assertEquals(await placementInputWarnings(workflow), [
+    "Placement target on the workflow may be empty",
+  ]);
+});
+
+Deno.test("validate: a label placement input warning says the label is dropped, not that the step is unplaced", async () => {
+  const result = (await service.validate(
+    placementInputWorkflow({ type: "string" }, { labels: { host: WORKER } }),
+  )).find((r) =>
+    r.name === "Placement labels.host on the workflow may be empty"
+  );
+  assertStringIncludes(
+    result?.error ?? "",
+    "drops that label from the selector",
+  );
+});
+
+Deno.test("validate: no placement input warning for an expression that is more than a bare input", async () => {
+  assertEquals(
+    await placementInputWarnings(
+      placementInputWorkflow({ type: "string" }, {
+        target: "${{ 'w-' + inputs.worker }}",
+      }),
+    ),
+    [],
+  );
+});
+
+Deno.test("validate: warns when queueTimeout is set and the only placement is an empty target", async () => {
+  const workflow = Workflow.create({
+    name: "test-workflow",
+    jobs: [
+      Job.create({
+        name: "main",
+        steps: [
+          Step.create({
+            name: "collect",
+            task: StepTask.model("test-model", "run"),
+            queueTimeout: 30,
+            target: "",
+          }),
+        ],
+      }),
+    ],
+  });
+
+  const results = await service.validate(workflow);
+  const warning = results.find((r) =>
+    r.name.includes("queueTimeout without placement")
+  );
+  assertEquals(warning?.warning, true);
+});
+
 Deno.test("validateStepInputs: another type's step keeps its inherited placement", async () => {
   const svc = new DefaultWorkflowValidationService(
     mockResolver({
@@ -4012,4 +4689,361 @@ Deno.test("validateStepInputs: another type's step keeps its inherited placement
     results.find((r) => r.name.startsWith("Placement for")),
     undefined,
   );
+});
+
+function inputSchemaWorkflow(inputs: InputsSchema): Workflow {
+  return Workflow.create({
+    name: "input-schema",
+    inputs,
+    jobs: [
+      Job.create({
+        name: "main",
+        steps: [
+          Step.create({
+            name: "collect",
+            task: StepTask.model("test-model", "run"),
+          }),
+        ],
+      }),
+    ],
+  });
+}
+
+async function inputSchemaResults(workflow: Workflow) {
+  return (await service.validate(workflow)).filter((r) =>
+    r.name === "Input schema"
+  );
+}
+
+Deno.test("validate: Input schema passes for enforced keywords and is absent without inputs", async () => {
+  const results = await inputSchemaResults(inputSchemaWorkflow({
+    properties: { sha: { type: "string", pattern: "^[0-9a-f]{40}$" } },
+  }));
+  assertEquals(results.map((r) => [r.passed, r.warning]), [[true, false]]);
+  const none = Workflow.create({
+    name: "no-inputs",
+    jobs: [
+      Job.create({
+        name: "main",
+        steps: [
+          Step.create({
+            name: "collect",
+            task: StepTask.model("test-model", "run"),
+          }),
+        ],
+      }),
+    ],
+  });
+  assertEquals(await inputSchemaResults(none), []);
+});
+
+Deno.test("validate: Input schema fails a pattern that does not compile and a default its schema refuses", async () => {
+  const [result] = await inputSchemaResults(inputSchemaWorkflow({
+    properties: {
+      branch: { type: "string", pattern: "([a-z]" },
+      sha: { type: "string", pattern: "^[0-9a-f]+$", default: "XYZ" },
+    },
+  }));
+  assertEquals(result.passed, false);
+  assertStringIncludes(
+    result.error ?? "",
+    "inputs.branch.pattern: pattern is not a valid regular expression",
+  );
+  assertStringIncludes(result.error ?? "", "inputs.sha.default:");
+});
+
+Deno.test("validate: Input schema warns on a keyword that is not enforced", async () => {
+  const results = await inputSchemaResults(inputSchemaWorkflow({
+    properties: { email: { type: "string", format: "email" } },
+  }));
+  assertEquals(results.map((r) => [r.passed, r.warning]), [
+    [true, false],
+    [true, true],
+  ]);
+  assertStringIncludes(results[1].error ?? "", "inputs.email.format");
+});
+
+function scopedWorkflow(
+  scope: string,
+  inputs?: InputsSchema,
+): Workflow {
+  return Workflow.create({
+    name: "change",
+    ...(inputs ? { inputs } : {}),
+    jobs: [Job.create({
+      name: "main",
+      steps: [Step.create({
+        name: "approval",
+        task: StepTask.waitForSignal(
+          60,
+          { type: "object" },
+          "approved",
+          undefined,
+          scope,
+        ),
+      })],
+    })],
+  });
+}
+
+const scopeResults = async (workflow: Workflow) =>
+  (await service.validate(workflow)).filter((r) =>
+    r.name.startsWith("Wait scope in")
+  );
+
+Deno.test("accepts a wait scope that names a string input every run has", async () => {
+  assertEquals(
+    await scopeResults(scopedWorkflow("change", {
+      required: ["change"],
+      properties: { change: { type: "string" } },
+    })),
+    [],
+  );
+  assertEquals(
+    await scopeResults(scopedWorkflow("change", {
+      properties: { change: { type: "string", default: "main" } },
+    })),
+    [],
+  );
+});
+
+Deno.test("fails a wait scope that names no declared input, or one that is not a string", async () => {
+  for (
+    const [workflow, reason] of [
+      [scopedWorkflow("change"), "not an input"],
+      [
+        scopedWorkflow("toString", {
+          properties: { change: { type: "string" } },
+        }),
+        "not an input",
+      ],
+      [
+        scopedWorkflow("change", {
+          required: ["change"],
+          properties: { change: { type: "integer" } },
+        }),
+        "type: string",
+      ],
+    ] as const
+  ) {
+    const results = await scopeResults(workflow);
+    assertEquals(results.length, 1);
+    assertEquals(results[0].passed, false);
+    assertEquals(results[0].error?.includes(reason), true, results[0].error);
+  }
+});
+
+Deno.test("warns about a wait scope whose input a run may leave out", async () => {
+  const results = await scopeResults(scopedWorkflow("change", {
+    properties: { change: { type: "string" } },
+  }));
+  assertEquals(results.length, 1);
+  assertEquals(results[0].warning, true);
+});
+
+function signalTriggerWorkflow(options: {
+  trigger: { key: string; scope?: string; inputs?: Record<string, unknown> };
+  inputs?: InputsSchema;
+  waitScope?: string;
+  modelArgs?: Record<string, unknown>;
+}): Workflow {
+  return Workflow.create({
+    name: "on-pr",
+    ...(options.inputs ? { inputs: options.inputs } : {}),
+    trigger: { signal: options.trigger },
+    jobs: [Job.create({
+      name: "main",
+      steps: [
+        Step.create({
+          name: "build",
+          task: StepTask.model(
+            "test-model",
+            "run",
+            options.modelArgs,
+          ),
+        }),
+        ...(options.waitScope !== undefined ||
+            options.trigger.scope === undefined
+          ? [Step.create({
+            name: "next",
+            task: StepTask.waitForSignal(
+              60,
+              { type: "object" },
+              options.trigger.key,
+              undefined,
+              options.waitScope,
+            ),
+          })]
+          : []),
+      ],
+    })],
+  });
+}
+
+const PR_INPUTS: InputsSchema = {
+  required: ["pr"],
+  properties: { pr: { type: "string" }, title: { type: "string" } },
+};
+
+const signalTriggerResults = async (workflow: Workflow) =>
+  (await service.validate(workflow)).filter((r) =>
+    !r.passed &&
+    (r.name.startsWith("Signal") || r.name.startsWith("Signal trigger"))
+  );
+
+Deno.test("validate: a scoped signal trigger whose scope names a string input passes", async () => {
+  assertEquals(
+    await signalTriggerResults(signalTriggerWorkflow({
+      trigger: {
+        key: "pr-opened",
+        scope: "pr",
+        inputs: { title: "${{ signal.payload.title }}" },
+      },
+      inputs: PR_INPUTS,
+      waitScope: "pr",
+    })),
+    [],
+  );
+});
+
+Deno.test("validate: a signal trigger scope that names no string input fails", async () => {
+  for (
+    const [inputs, reason] of [
+      [undefined, "not an input"],
+      [
+        { properties: { pr: { type: "integer" } } } as InputsSchema,
+        "type: string",
+      ],
+    ] as const
+  ) {
+    const results = await signalTriggerResults(signalTriggerWorkflow({
+      trigger: { key: "pr-opened", scope: "pr" },
+      ...(inputs ? { inputs } : {}),
+    }));
+    assertEquals(results.length, 1, JSON.stringify(results));
+    assertStringIncludes(results[0].error ?? "", reason);
+  }
+});
+
+Deno.test("validate: a signal trigger that maps its scope input in inputs fails", async () => {
+  const results = await signalTriggerResults(signalTriggerWorkflow({
+    trigger: {
+      key: "pr-opened",
+      scope: "pr",
+      inputs: { pr: "${{ signal.payload.pr }}" },
+    },
+    inputs: PR_INPUTS,
+  }));
+  assertEquals(results.map((r) => r.name), ["Signal trigger inputs"]);
+});
+
+Deno.test("validate: a step that waits on the trigger key under another scope fails", async () => {
+  const results = await signalTriggerResults(signalTriggerWorkflow({
+    trigger: { key: "pr-opened", scope: "pr" },
+    inputs: { ...PR_INPUTS, required: ["pr", "title"] },
+    waitScope: "title",
+  }));
+  assertEquals(results.map((r) => r.name), ["Signal trigger key 'pr-opened'"]);
+});
+
+Deno.test("validate: the signal namespace outside trigger.signal.inputs fails", async () => {
+  const results = await signalTriggerResults(signalTriggerWorkflow({
+    trigger: { key: "pr-opened" },
+    modelArgs: { title: "${{ signal.payload.title }}" },
+  }));
+  assertEquals(results.length, 1, JSON.stringify(results));
+  assertStringIncludes(results[0].name, "Signal expression at");
+});
+
+Deno.test("Workflow: a signal trigger refuses a key that is not a wait key and a scope that is an expression", () => {
+  const parse = (signal: Record<string, unknown>) =>
+    Workflow.fromData(
+      {
+        id: crypto.randomUUID(),
+        name: "bad-trigger",
+        trigger: { signal },
+        jobs: [{
+          name: "main",
+          steps: [{
+            name: "build",
+            task: {
+              type: "model_method",
+              modelIdOrName: "m",
+              methodName: "run",
+            },
+          }],
+        }],
+      } as unknown as Parameters<typeof Workflow.fromData>[0],
+    );
+  assertEquals(
+    parse({ key: "pr-opened", scope: "pr", inputs: { a: 1 } }).signalTrigger,
+    { key: "pr-opened", scope: "pr", inputs: { a: 1 } },
+  );
+  for (
+    const signal of [
+      { key: "has space" },
+      { key: "pr-opened", scope: "${{ inputs.pr }}" },
+      { key: "pr-opened", extra: true },
+    ]
+  ) {
+    let threw = false;
+    try {
+      parse(signal);
+    } catch {
+      threw = true;
+    }
+    assertEquals(threw, true, JSON.stringify(signal));
+  }
+});
+
+Deno.test("validate: an unknown task key is a warning naming its path, and the workflow still passes", async () => {
+  const workflow = Workflow.fromData({
+    id: crypto.randomUUID(),
+    name: "ignored-task-keys",
+    jobs: [{
+      name: "main",
+      steps: [{
+        name: "s",
+        task: {
+          type: "behavior",
+          behavior: "probe-shell",
+          methodName: "execute",
+          tags: { team: "alpha" },
+          bogusKey: 1,
+        },
+      }],
+    }],
+  } as unknown as WorkflowInput);
+
+  const results = await service.validate(workflow);
+  const ignored = results.filter((r) =>
+    r.name === "Task keys for 's' in job 'main'"
+  );
+
+  assertEquals(ignored.map((r) => [r.passed, r.warning]), [
+    [true, true],
+    [true, true],
+  ]);
+  assertStringIncludes(ignored[0].error ?? "", "jobs[0].steps[0].task.tags");
+  assertStringIncludes(ignored[0].error ?? "", "the step runs without it");
+  assertStringIncludes(
+    ignored[1].error ?? "",
+    "jobs[0].steps[0].task.bogusKey",
+  );
+  assertEquals(results.every((r) => r.passed), true);
+});
+
+Deno.test("validate: a workflow whose tasks hold only their own keys has no task key warning", async () => {
+  const results = await service.validate(Workflow.fromData({
+    id: crypto.randomUUID(),
+    name: "clean-task-keys",
+    jobs: [{
+      name: "main",
+      steps: [{
+        name: "s",
+        task: { type: "behavior", behavior: "probe", methodName: "execute" },
+      }],
+    }],
+  } as unknown as WorkflowInput));
+  assertEquals(results.filter((r) => r.name.startsWith("Task keys")), []);
 });

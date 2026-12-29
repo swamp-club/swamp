@@ -94,6 +94,10 @@ interface StrandedRun {
   runId: string;
 }
 
+interface TrackedStrandedRun extends StrandedRun {
+  tracker: RunTrackerStore;
+}
+
 async function strandedWorkflowRun(repos: RowRepos): Promise<StrandedRun> {
   const model = await saveModel(repos.serveRepo, "m1");
   const workflow = await saveWorkflow(repos.serveRepo, "stranded", model);
@@ -364,6 +368,19 @@ function workflowDeleteRow(managedConfig: boolean): AnyRow {
   return row({
     name: `workflow delete${managedConfig ? " (managedConfig)" : ""}`,
     rootUnit: { cli: true, serve: true },
+    // serve stages each batch in a root of its own, never a use-case unit
+    outsideUseCase: {
+      serve: [
+        "markDirty workflows-evaluated/workflow-<id>.yaml",
+        "markDirty workflows-evaluated/workflow-<id>.yaml",
+        ...(managedConfig
+          ? [
+            "markDirty config/workflows/workflow-wf1.yaml",
+            "markDirty config/workflows/workflow-wf1.yaml",
+          ]
+          : []),
+      ],
+    },
     syncOrder: { cli: ["pull", "push", "release"], serve: ["push", "release"] },
     options: { managedConfig },
     seed: seedModelAndWorkflow,
@@ -728,8 +745,8 @@ const ROWS: AnyRow[] = [
   }),
   row({
     name: "workflow recover",
-    rootUnit: { cli: true },
-    syncOrder: { cli: [] },
+    rootUnit: { cli: true, serve: true },
+    syncOrder: { cli: [], serve: ["push", "release"] },
     outsideUseCase: {
       cli: [
         "markDirty workflow-runs/<id>/workflow-run-<id>.yaml",
@@ -737,9 +754,20 @@ const ROWS: AnyRow[] = [
         "markDirty workflow-runs/<id>/workflow-run-<id>.yaml",
         "markDirty workflow-runs/<id>/workflow-run-<id>.yaml",
       ],
+      serve: [
+        "markDirty workflow-runs/<id>/workflow-run-<id>.yaml",
+        "markDirty workflow-runs/<id>/workflow-run-<id>.yaml",
+        "markDirty workflow-runs/<id>/workflow-run-<id>.yaml",
+        "markDirty workflow-runs/<id>/workflow-run-<id>.yaml",
+      ],
     },
-    seed: (repos: RowRepos) => strandedWorkflowRun(repos),
-    cli: (repos, run: StrandedRun) => ({
+    seed: async (repos: RowRepos) => ({
+      ...await strandedWorkflowRun(repos),
+      tracker: RunTrackerStore.fromSwampDir(swampPath(repos.a.repoDir)),
+    }),
+    serveCtx: ({ tracker }: TrackedStrandedRun) => ({ runTracker: tracker }),
+    verify: (_repos, { tracker }) => Promise.resolve(tracker.close()),
+    cli: (repos, run: TrackedStrandedRun) => ({
       args: [
         "workflow",
         "recover",
@@ -750,7 +778,14 @@ const ROWS: AnyRow[] = [
         ...json(repos),
       ],
     }),
-    serve: null,
+    serve: (_repos, run: TrackedStrandedRun) => ({
+      type: "workflow.recover",
+      payload: {
+        workflowIdOrName: run.workflowName,
+        runId: run.runId,
+        acknowledgeUnknown: true,
+      },
+    }),
   }),
   row({
     name: "run doctor --fix",
@@ -774,7 +809,8 @@ const ROWS: AnyRow[] = [
   row({
     name: "model cancel",
     rootUnit: { cli: true },
-    syncOrder: { cli: [] },
+    // the dead owner's output is settled under its behavior's lock
+    syncOrder: { cli: ["release"] },
     outsideUseCase: {
       cli: [
         "markDirty outputs/<type>/noop/<id>-<time>.yaml",
@@ -1383,7 +1419,20 @@ const EXPECTED: Record<string, PinnedRow> = {
       ],
       "remote": { "added": [], "removed": [], "changed": [] },
     },
-    serve: null,
+    serve: {
+      "ops": [
+        "markDirty workflow-runs/<id>/workflow-run-<id>.yaml",
+        "markDirty workflow-runs/<id>/workflow-run-<id>.yaml",
+        "markDirty workflow-runs/<id>/workflow-run-<id>.yaml",
+        "markDirty workflow-runs/<id>/workflow-run-<id>.yaml",
+        "push[1]",
+      ],
+      "remote": {
+        "added": [],
+        "removed": [],
+        "changed": ["workflow-runs/<id>/workflow-run-<id>.yaml"],
+      },
+    },
   },
   "run doctor --fix": {
     cli: {

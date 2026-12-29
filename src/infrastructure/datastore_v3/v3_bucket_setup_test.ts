@@ -26,8 +26,11 @@ import {
   DatastoreFormatMismatchError,
 } from "../../domain/datastore/datastore_format.ts";
 import {
+  clearV3SeedMarker,
   initializeV3BucketDatastore,
   inspectV3BucketTarget,
+  inspectV3SeedTarget,
+  restoreV3SeedMarker,
   V2_ROOT_INDEX_KEYS,
 } from "./v3_bucket_setup.ts";
 
@@ -267,5 +270,131 @@ Deno.test("inspectV3BucketTarget: an extension's format refusal never reaches th
       undefined,
     );
     assertEquals(state, { kind: "refused", reason }, refuseFetch);
+  }
+});
+
+Deno.test("inspectV3SeedTarget: an empty prefix is new, and only the seed id that marked it resumes, whatever it already holds (swamp-club#5507)", async () => {
+  const { remote, provider: p } = provider();
+  assertEquals(
+    await inspectV3SeedTarget(p, "@test/bucket", "/repo", undefined, "run-1"),
+    { kind: "new" },
+  );
+  await initializeV3BucketDatastore(p, "@test/bucket", "1.0.0", {
+    seed: "run-1",
+  });
+  await remote.datastoreControlPlaneStore!().put(
+    "writer/fence-000000000001",
+    new Uint8Array(),
+  );
+  await remote.storage!().put(
+    "_default",
+    "a".repeat(64),
+    new Uint8Array([1]),
+    AbortSignal.timeout(5_000),
+  );
+  assertEquals(
+    await inspectV3SeedTarget(p, "@test/bucket", "/repo", undefined, "run-1"),
+    { kind: "resume" },
+  );
+  const other = await inspectV3SeedTarget(
+    p,
+    "@test/bucket",
+    "/repo",
+    undefined,
+    "run-2",
+  );
+  assertEquals(other.kind, "refused");
+  assertStringIncludes(
+    other.kind === "refused" ? other.reason : "",
+    "another migration run (run-1)",
+  );
+});
+
+Deno.test("inspectV3SeedTarget: a v3 datastore a plain setup marked, or v2 data, is refused (swamp-club#5507)", async () => {
+  const setUp = provider();
+  await initializeV3BucketDatastore(setUp.provider, "@test/bucket", "1.0.0");
+  assertEquals(
+    await inspectV3SeedTarget(
+      setUp.provider,
+      "@test/bucket",
+      "/repo",
+      undefined,
+      "run-1",
+    ),
+    { kind: "refused", reason: "it is already a v3 datastore" },
+  );
+  const v2 = provider({ rootFiles: { ".datastore-index.json": "{}" } });
+  assertEquals(
+    (await inspectV3SeedTarget(
+      v2.provider,
+      "@test/bucket",
+      "/repo",
+      undefined,
+      "run-1",
+    )).kind,
+    "refused",
+  );
+});
+
+Deno.test("restoreV3SeedMarker: puts back the seed a switch cleared, keeping the rest of the marker; a re-run is a no-op and another run's seed or format refuses (swamp-club#5512)", async () => {
+  const { remote, provider: p } = provider();
+  const store = remote.datastoreControlPlaneStore!();
+  const marker = async () =>
+    JSON.parse(
+      new TextDecoder().decode(
+        (await store.get(DATASTORE_FORMAT_MARKER_KEY))!,
+      ),
+    );
+  await initializeV3BucketDatastore(p, "@test/bucket", "1.0.0", {
+    seed: "run-1",
+  });
+  const seeded = await marker();
+  assertEquals(await clearV3SeedMarker(p, "@test/bucket", "run-1"), "cleared");
+  assertEquals((await marker()).seed, undefined);
+  assertEquals(
+    await restoreV3SeedMarker(p, "@test/bucket", "run-1"),
+    "restored",
+  );
+  assertEquals(await marker(), seeded);
+  assertEquals(
+    await restoreV3SeedMarker(p, "@test/bucket", "run-1"),
+    "already_seeded",
+  );
+  const other = await assertRejects(
+    () => restoreV3SeedMarker(p, "@test/bucket", "run-2"),
+    Error,
+  );
+  assertStringIncludes(other.message, "names migration run run-1");
+  assertEquals(await marker(), seeded);
+  await store.put(
+    DATASTORE_FORMAT_MARKER_KEY,
+    new TextEncoder().encode('{"format":2}'),
+  );
+  await assertRejects(
+    () => restoreV3SeedMarker(p, "@test/bucket", "run-1"),
+    DatastoreFormatMismatchError,
+  );
+  await store.delete(DATASTORE_FORMAT_MARKER_KEY);
+  await assertRejects(
+    () => restoreV3SeedMarker(p, "@test/bucket", "run-1"),
+    Error,
+    "is missing",
+  );
+});
+
+Deno.test("inspectV3BucketTarget: a provider that says it holds v2 data is refused as the bucket layout is, and its own answer replaces the key probe", async () => {
+  for (const holds of [true, false]) {
+    const { provider: p, fetched } = provider();
+    const state = await inspectV3BucketTarget(
+      { ...p, holdsV2Data: () => Promise.resolve(holds) },
+      "@test/store",
+      "/repo",
+      undefined,
+    );
+    assertEquals(
+      state,
+      holds ? { kind: "refused", reason: "it holds v2 data" } : { kind: "new" },
+    );
+    assertEquals(fetched, [], "no bucket key was probed");
   }
 });

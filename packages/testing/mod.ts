@@ -21,7 +21,8 @@
  * @swamp-club/swamp-testing — Test utilities for swamp extensions.
  *
  * Provides test factories and conformance suites for all extension types:
- * models, vaults, datastores, reports, and webhooks.
+ * models, vaults, datastores, reports, webhooks, audit sinks, and event
+ * sources.
  *
  * - **Factories** create in-memory fakes for unit testing without infrastructure
  * - **Conformance suites** verify that real implementations satisfy their contracts
@@ -42,17 +43,26 @@ export type {
 } from "./test_context.ts";
 
 export type {
+  AsCaller,
+  CalledBy,
+  CeilingEntry,
   DataHandle,
   DataHandleMetadata,
   DataWriter,
   DefinitionInfo,
+  FindResourceQuery,
+  FindResourceResult,
+  FoundResource,
   GarbageCollectionPolicy,
+  InvalidResource,
   Lifetime,
   LogLevel,
   MethodContext,
   MethodExecutionEvent,
   MethodResult,
   OwnerDefinition,
+  ReportedIssue,
+  ResourceWriteOverrides,
 } from "./types.ts";
 
 // --- Model authoring (escape hatch for strict-mode extensions) ---
@@ -134,6 +144,48 @@ export type {
   WebhookRequestFixture,
 } from "./webhook_conformance.ts";
 
+// --- Audit sinks ---
+
+export type {
+  AuditSinkContext,
+  AuditSinkEvent,
+  AuditSinkEventDecision,
+  AuditSinkWriter,
+} from "./audit_sink_types.ts";
+
+export {
+  assertAuditSinkExportConformance,
+  createTestAuditEvent,
+} from "./audit_sink_conformance.ts";
+
+export type {
+  AuditSinkExport,
+  AuditSinkExportConformanceOptions,
+} from "./audit_sink_conformance.ts";
+
+// --- Event sources ---
+
+export type {
+  EventSource,
+  EventSourceRunContext,
+  SourceEvent,
+} from "./event_source_types.ts";
+
+export { assertEventSourceExportConformance } from "./event_source_conformance.ts";
+
+export type {
+  EventSourceExport,
+  EventSourceExportConformanceOptions,
+} from "./event_source_conformance.ts";
+
+export { createFakeEventUpstream } from "./fake_event_upstream.ts";
+
+export type {
+  EventUpstream,
+  FakeEventUpstream,
+  FakeUpstreamMessage,
+} from "./fake_event_upstream.ts";
+
 // --- Datastores ---
 
 export { createDatastoreTestContext } from "./datastore_test_context.ts";
@@ -146,7 +198,11 @@ export type {
 } from "./datastore_test_context.ts";
 
 export type {
+  ControlPlaneCandidate,
+  ControlPlaneEntry,
   ControlPlaneReadOptions,
+  ControlPlaneSnapshot,
+  ControlPlaneSnapshotOptions,
   ControlPlaneStore,
   DatastoreControlPlaneStore,
   DatastoreHealthResult,
@@ -155,9 +211,18 @@ export type {
   DatastoreSyncOptions,
   DatastoreSyncService,
   DatastoreVerifier,
+  DatastoreWriteErrorShape,
   DistributedLock,
+  LocalFileRecord,
+  LocalSyncState,
   LockInfo,
   LockOptions,
+  MigrationLocator,
+  RemoteIndexEntry,
+  RemoteIndexOptions,
+  RemoteIndexSnapshot,
+  RemoteObjectState,
+  RemoteUnindexedObject,
   RepairUnpushedFilesOptions,
   ReplicaPathStore,
   StorageCapabilities,
@@ -172,6 +237,7 @@ export type {
 export {
   assertDatastoreExportConformance,
   assertLockConformance,
+  assertLockRetainConformance,
   assertLockTimeoutConformance,
   assertSyncServiceConformance,
   assertSyncServiceRoundTripConformance,
@@ -311,3 +377,10 @@ export {
   type AppBridgeGrant,
   type AppBridgePort,
 } from "./app_bridge_conformance.ts";
+
+export { assertV3HostingConformance } from "./v3_hosting_conformance.ts";
+export type {
+  V3HostingBranch,
+  V3HostingConformanceOptions,
+  V3HostingConformanceResult,
+} from "./v3_hosting_conformance.ts";

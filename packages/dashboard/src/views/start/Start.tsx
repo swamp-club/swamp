@@ -51,8 +51,14 @@ import {
   useAction,
   useHandOff,
   useLaunch,
+  workspacePanelId,
   WorkspaceSections,
+  type WorkspaceTab,
+  workspaceTabId,
+  WorkspaceTabs,
 } from "./parts.tsx";
+import { BehaviorSearchPanel } from "./BehaviorSearch.tsx";
+import { showSearchTabs } from "./behavior_search.ts";
 import {
   PastSessionsHero,
   PastSessionsPanel,
@@ -60,6 +66,12 @@ import {
   takePastSessionsReopen,
 } from "./PastSessions.tsx";
 import { StartClient } from "./client.ts";
+import { EmbeddedLaunched } from "./EmbeddedTerminal.tsx";
+import {
+  FlowHomeScreen,
+  FlowTaskScreen,
+  FlowWorkspaceScreen,
+} from "./Flow.tsx";
 import {
   dashboardBaseFor,
   forgetLocalToken,
@@ -71,6 +83,8 @@ import {
   allTasksLabel,
   type BackRequest,
   backRequest,
+  checkStartToken,
+  closedLabel,
   contentsLabel,
   contentsNames,
   createdLabel,
@@ -113,8 +127,11 @@ import {
   showExtrasOpen,
   showPastSessions,
   sortWorkspaces,
+  splitClosedTasks,
   splitHarnesses,
   splitTask,
+  START_EXAMPLES,
+  START_PING_TIMEOUT_MS,
   START_TOKEN_KEY,
   taskCreatedLabel,
   taskStatusLabel,
@@ -129,8 +146,9 @@ import {
   type WorkspaceOrder,
   type WorkspaceSortKey,
 } from "./helpers.ts";
+import { pageSignInStatus } from "./page_sign_in.ts";
+import { PageSignIn } from "./PageSignIn.tsx";
 import type {
-  ExamplePrompt,
   HarnessList,
   LaunchEvent,
   LaunchFailure,
@@ -142,33 +160,10 @@ import type {
   WorkspaceSummary,
 } from "./types.ts";
 
-const EXAMPLES: ExamplePrompt[] = [
-  {
-    id: "pods",
-    signal: "kubeconfig",
-    text: "Show me which pods are failing in staging.\n\n" +
-      "For each one, include the namespace, how many times it restarted in " +
-      "the last 24 hours, and the last error from its logs. Ignore anything " +
-      "in kube-system.",
-  },
-  {
-    id: "aws",
-    signal: "awsConfig",
-    text: "List the VPCs in my dev AWS account.\n\n" +
-      "Flag any that have no flow logs enabled, and any default VPC that " +
-      "still has resources in it.",
-  },
-  {
-    id: "gha",
-    text: "Summarise yesterday's failed GitHub Actions runs.\n\n" +
-      "Group them by repository and workflow, show the step that failed and " +
-      "the first error line, and call out anything that failed more than " +
-      "once.",
-  },
-];
-
 const STOPPED_MESSAGE =
   "This page has stopped. Run `swamp start` to come back.";
+const RESTARTED_MESSAGE =
+  "The `swamp start` serving this page restarted, so this link no longer works. Open the new link it printed.";
 
 interface PageToken {
   token: string | null;
@@ -226,24 +221,98 @@ export function Start() {
       <StartFrame>
         <div className="login-card start-card">
           <p className="start-lead">
-            {withCode("This page is only available from `swamp start`.")}
+            {withCode(
+              "This page is only available from `swamp start`. Open it from the link it prints.",
+            )}
           </p>
         </div>
       </StartFrame>
     );
   }
 
-  return <StartSession token={token} />;
+  return <PageSignInGate token={token} />;
 }
 
-type Phase = "connecting" | "ready" | "stopped";
+/**
+ * A page served over HTTPS to another machine signs in as this machine's
+ * swamp-club account before it connects; anywhere else it connects at once.
+ */
+function PageSignInGate({ token }: { token: string }) {
+  const [gate, setGate] = useState<"checking" | "open" | "sign_in">(
+    "checking",
+  );
+  useEffect(() => {
+    let live = true;
+    pageSignInStatus(fetch, token)
+      .then((status) => {
+        if (live) {
+          setGate(status.required && !status.signedIn ? "sign_in" : "open");
+        }
+      })
+      .catch(() => {
+        if (live) setGate("open");
+      });
+    return () => {
+      live = false;
+    };
+  }, [token]);
+  const signedIn = useCallback(() => setGate("open"), []);
+  if (gate === "checking") return <StartFrame>{null}</StartFrame>;
+  if (gate === "sign_in") {
+    return (
+      <StartFrame>
+        <PageSignIn token={token} onSignedIn={signedIn} />
+      </StartFrame>
+    );
+  }
+  return <StartSession token={token} onSignedOut={() => setGate("sign_in")} />;
+}
 
-function StartSession({ token }: { token: string }) {
+type Phase = "connecting" | "ready" | "stopped" | "restarted";
+
+/** stopped, or restarted when another swamp start on this port refuses the token */
+async function endPhase(token: string): Promise<"stopped" | "restarted"> {
+  const check = await checkStartToken(
+    fetch,
+    token,
+    AbortSignal.timeout(START_PING_TIMEOUT_MS),
+  );
+  return check === "refused" ? "restarted" : "stopped";
+}
+
+function StartSession(
+  { token, onSignedOut }: { token: string; onSignedOut?: () => void },
+) {
+  const signedOut = useRef(onSignedOut);
+  signedOut.current = onSignedOut;
   const [phase, setPhase] = useState<Phase>("connecting");
   const [status, setStatus] = useState<StartStatus | null>(null);
   const [client, setClient] = useState<StartClient | null>(null);
+  const [classic, setClassic] = useState(true);
 
   useEffect(() => {
+    let active = true;
+    let ending = false;
+    const end = () => {
+      if (ending) return;
+      ending = true;
+      // a page whose sign-in ended is asked to sign in again, token kept
+      pageSignInStatus(fetch, token)
+        .then((status) => {
+          if (!active) return;
+          if (status.required && !status.signedIn) {
+            signedOut.current?.();
+            return;
+          }
+          forgetLocalToken(token);
+          return endPhase(token).then((next) => {
+            if (active) setPhase(next);
+          });
+        })
+        .catch(() => {
+          if (active) setPhase("stopped");
+        });
+    };
     const c = new StartClient(StartClient.urlFor(location), token, {
       onReconnect: () => {
         c.request<StartStatus>("start.status")
@@ -252,27 +321,34 @@ function StartSession({ token }: { token: string }) {
             // The next request surfaces the problem on its own screen.
           });
       },
-      onStopped: () => {
-        forgetLocalToken(token);
-        setPhase("stopped");
+      onStopped: () => end(),
+      onSignedOut: () => {
+        if (active) signedOut.current?.();
       },
     });
-    let active = true;
     c.connect()
       .catch((err) => {
         // The socket was refused (a stale token) or swamp start is gone.
         if (active) forgetLocalToken(token);
         throw err;
       })
-      .then(() => c.request<StartStatus>("start.status"))
-      .then((s) => {
+      .then(() =>
+        Promise.all([
+          c.request<StartStatus>("start.status"),
+          // no answer (an older start) keeps the classic pages, as does
+          // SWAMP_CLASSIC_FLOW=1; only `classic: false` shows the guided flow
+          c.request<{ classic?: boolean }>("start.ui").catch(() => null),
+        ])
+      )
+      .then(([s, ui]) => {
         if (!active) return;
+        setClassic(ui?.classic !== false);
         setStatus(s);
         setClient(c);
         setPhase("ready");
       })
       .catch(() => {
-        if (active) setPhase("stopped");
+        if (active) end();
       });
     return () => {
       active = false;
@@ -280,11 +356,42 @@ function StartSession({ token }: { token: string }) {
     };
   }, [token]);
 
-  if (phase === "stopped") {
+  // A supervisor can bring a new run up after the page gave up, so a
+  // stopped page asks again when the user comes back to it.
+  useEffect(() => {
+    if (phase !== "stopped") return;
+    let live = true;
+    let checking = false;
+    const recheck = () => {
+      if (checking || document.visibilityState !== "visible") return;
+      checking = true;
+      endPhase(token)
+        .then((next) => {
+          if (live && next === "restarted") setPhase(next);
+        })
+        .catch(() => {})
+        .finally(() => {
+          checking = false;
+        });
+    };
+    document.addEventListener("visibilitychange", recheck);
+    globalThis.addEventListener("focus", recheck);
+    return () => {
+      live = false;
+      document.removeEventListener("visibilitychange", recheck);
+      globalThis.removeEventListener("focus", recheck);
+    };
+  }, [phase, token]);
+
+  if (phase === "stopped" || phase === "restarted") {
     return (
       <StartFrame>
         <div className="login-card start-card">
-          <p className="start-lead">{withCode(STOPPED_MESSAGE)}</p>
+          <p className="start-lead">
+            {withCode(
+              phase === "restarted" ? RESTARTED_MESSAGE : STOPPED_MESSAGE,
+            )}
+          </p>
         </div>
       </StartFrame>
     );
@@ -303,7 +410,9 @@ function StartSession({ token }: { token: string }) {
 
   return (
     <StartFrame>
-      <ScreenView status={status} client={client} onStatus={setStatus} />
+      <ClassicFlow.Provider value={classic}>
+        <ScreenView status={status} client={client} onStatus={setStatus} />
+      </ClassicFlow.Provider>
     </StartFrame>
   );
 }
@@ -376,11 +485,17 @@ const RAIL_STEPS = [
   { label: "Launch", screens: ["agent", "trust", "launched", "handed_off"] },
 ] as const;
 
+const GUIDED_RAIL_STEPS = [
+  { label: "Workspace", screens: ["workspace"] },
+  { label: "Your task", screens: ["task", "agent", "trust"] },
+  { label: "Agent builds it", screens: ["launched", "handed_off"] },
+] as const;
+
+type RailSteps = typeof RAIL_STEPS | typeof GUIDED_RAIL_STEPS;
+
 /** The step a screen belongs to, or -1 for screens outside the steps. */
-function railStep(key: string): number {
-  return RAIL_STEPS.findIndex((s) =>
-    (s.screens as readonly string[]).includes(key)
-  );
+function railStep(key: string, steps: RailSteps = RAIL_STEPS): number {
+  return steps.findIndex((s) => (s.screens as readonly string[]).includes(key));
 }
 
 /** The step each rail entry leads back to, in rail order. */
@@ -391,7 +506,8 @@ const RAIL_TARGETS = ["workspace", "task", null] as const;
  * done step is a link when `linkFor` has somewhere to send it.
  */
 function StepRail(
-  { current, linkFor, disabled }: {
+  { current, linkFor, disabled, steps = RAIL_STEPS }: {
+    steps?: RailSteps;
     current: number;
     linkFor: (i: number) => (() => void) | null;
     disabled: boolean;
@@ -400,7 +516,7 @@ function StepRail(
   return (
     <nav className="start-rail" aria-label="Getting started">
       <ol>
-        {RAIL_STEPS.map((step, i) => {
+        {steps.map((step, i) => {
           const state = i < current
             ? "done"
             : i === current
@@ -661,6 +777,7 @@ function useStartNav(
 }
 
 function ScreenView(props: ScreenProps) {
+  const classic = useContext(ClassicFlow);
   const key = screenComponentKey(props.status.screen);
   const root = useRef<HTMLDivElement>(null);
   const shown = useRef<string | null>(null);
@@ -724,26 +841,31 @@ function ScreenView(props: ScreenProps) {
     return request ? () => void nav.go(request) : null;
   };
 
-  const step = nav.launchStep ? RAIL_STEPS.length - 1 : railStep(key);
+  const railSteps = classic ? RAIL_STEPS : GUIDED_RAIL_STEPS;
+  const step = nav.launchStep ? railSteps.length - 1 : railStep(key, railSteps);
+  // An agent running in the page needs the width more than the step rail.
+  const terminalWide = key === "launched" &&
+    props.status.launch?.method === "embedded_terminal";
   return (
     <NavReportContext.Provider value={nav.setReport}>
-      {step < 0
+      {step < 0 || terminalWide
         ? (
           <div ref={root} className="start-content start-content-wide">
             {navNotice}
-            {renderScreen(key, props)}
+            {renderScreen(key, props, classic)}
           </div>
         )
         : (
           <div className="start-layout">
             <StepRail
+              steps={railSteps}
               current={step}
               linkFor={linkFor}
               disabled={nav.busy || pending !== null}
             />
             <div ref={root} className="start-content">
               {navNotice}
-              {renderScreen(key, props)}
+              {renderScreen(key, props, classic)}
             </div>
           </div>
         )}
@@ -751,7 +873,8 @@ function ScreenView(props: ScreenProps) {
   );
 }
 
-function renderScreen(
+/** The previous start pages, unchanged: the default until the guided flow is. */
+function renderClassicScreen(
   key: ReturnType<typeof screenComponentKey>,
   props: ScreenProps,
 ): ReactNode {
@@ -764,8 +887,6 @@ function renderScreen(
       return <SignInScreen {...props} />;
     case "blocked":
       return <BlockedScreen {...props} />;
-    // One element for both, so a choose that moves agent to trust keeps the
-    // screen's state mid-launch.
     case "agent":
     case "trust":
       return <AgentScreen {...props} />;
@@ -775,6 +896,59 @@ function renderScreen(
       return <HandedOffScreen {...props} />;
     case "home":
       return <HomeScreen {...props} />;
+    case "unknown":
+      return renderScreen(key, props);
+  }
+}
+
+/** True under SWAMP_CLASSIC_FLOW=1: the previous pages, unchanged. */
+const ClassicFlow = createContext(false);
+
+function renderScreen(
+  key: ReturnType<typeof screenComponentKey>,
+  props: ScreenProps,
+  classic = false,
+): ReactNode {
+  if (classic) return renderClassicScreen(key, props);
+  switch (key) {
+    case "workspace":
+      return <FlowWorkspaceScreen {...props} Chips={StatusChips} />;
+    // keyed by workspace, so another workspace starts with an empty problem
+    case "task":
+      return (
+        <FlowTaskScreen
+          key={props.status.workspacePath ?? ""}
+          {...props}
+          Chips={StatusChips}
+        />
+      );
+    case "sign_in":
+      return <SignInScreen {...props} />;
+    case "blocked":
+      return <BlockedScreen {...props} />;
+    // One element for both, so a choose that moves agent to trust keeps the
+    // screen's state mid-launch.
+    case "agent":
+    case "trust":
+      return (
+        <FlowTaskScreen
+          key={props.status.workspacePath ?? ""}
+          {...props}
+          Chips={StatusChips}
+        />
+      );
+    case "launched":
+      return <LaunchedScreen {...props} />;
+    case "handed_off":
+      return <HandedOffScreen {...props} />;
+    case "home":
+      return (
+        <FlowHomeScreen
+          key={props.status.workspacePath ?? ""}
+          {...props}
+          Chips={StatusChips}
+        />
+      );
     case "unknown":
       return (
         <div className="login-card start-card">
@@ -1378,10 +1552,33 @@ function WorkspaceScreen({ status, client, onStatus }: ScreenProps) {
     null,
   );
   const closePast = useCallback(() => setPastOpen(false), []);
+  const [tab, setTab] = useState<WorkspaceTab>("workspaces");
+  // Mounted from the first visit on, hidden while the tabs are, so its query
+  // and results outlive a tab switch, a form or the past-sessions panel.
+  const [searchSeen, setSearchSeen] = useState(false);
+  const chooseTab = (next: WorkspaceTab) => {
+    setTab(next);
+    if (next === "behaviors") setSearchSeen(true);
+  };
+  const closeSearch = useCallback(() => setTab("workspaces"), []);
+  const tabsShown = showSearchTabs({
+    listLoaded: list !== null,
+    workspaces: existing.length,
+    firstRun,
+    formOpen: formOverList,
+    pastOpen,
+  });
+  const searchOpen = tabsShown && tab === "behaviors";
   useNavReport(
     false,
     busy,
-    pastOpen ? closePast : formOverList ? cancelForm : null,
+    pastOpen
+      ? closePast
+      : formOverList
+      ? cancelForm
+      : searchOpen
+      ? closeSearch
+      : null,
     pastOpen,
   );
   const now = new Date();
@@ -1712,11 +1909,24 @@ function WorkspaceScreen({ status, client, onStatus }: ScreenProps) {
             backSlot={pastBackSlot}
           />
         )}
+        tabs={tabsShown && (
+          <WorkspaceTabs
+            tab={tab}
+            onChange={chooseTab}
+            searchMounted={searchSeen}
+          />
+        )}
         workspaces={!pastOpen && list !== null && (
           <form
             ref={formRef}
             className={`start-workspace-form${firstRun ? " start-panel" : ""}`}
             onSubmit={submit}
+            role={tabsShown ? "tabpanel" : undefined}
+            id={tabsShown ? workspacePanelId("workspaces") : undefined}
+            aria-labelledby={tabsShown
+              ? workspaceTabId("workspaces")
+              : undefined}
+            hidden={searchOpen}
           >
             {firstRun
               ? (
@@ -1840,6 +2050,21 @@ function WorkspaceScreen({ status, client, onStatus }: ScreenProps) {
               </p>
             )}
           </form>
+        )}
+        search={searchSeen && existing.length > 0 && (
+          <div
+            role="tabpanel"
+            id={workspacePanelId("behaviors")}
+            aria-labelledby={workspaceTabId("behaviors")}
+            hidden={!searchOpen}
+          >
+            <BehaviorSearchPanel
+              client={client}
+              workspaces={existing.map((w) => w.name)}
+              disabled={busy}
+              onOpen={open}
+            />
+          </div>
         )}
         after={!pastOpen && list !== null && firstRun && <FirstRunSteps />}
       />
@@ -2089,7 +2314,7 @@ function WorkspaceRow(
 function TaskScreen({ status, client, onStatus }: ScreenProps) {
   const [text, setText] = useState(status.task?.text ?? "");
   const { busy, error, run } = useAction(onStatus);
-  const examples = orderExamples(EXAMPLES, status.signals);
+  const examples = orderExamples(START_EXAMPLES, status.signals);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   // One idea per visit, so the placeholder doesn't change while shown.
   const [idea] = useState(() => pickFirstTaskIdea(Math.random()));
@@ -2129,6 +2354,11 @@ function TaskScreen({ status, client, onStatus }: ScreenProps) {
         : (
           <>
             <h2 tabIndex={-1}>What do you want Swamp to do?</h2>
+            <p>
+              Describe a goal. Your agent turns it into a reusable behavior,
+              runs it and shows you the output, and you can run it again
+              whenever you need it.
+            </p>
             <p>
               Write as much as you like. All of it goes into the brief for your
               agent.
@@ -3099,6 +3329,24 @@ function LaunchedScreen({ status, client, onStatus }: ScreenProps) {
     !opened,
   );
   const [showCommand, setShowCommand] = useState(false);
+  const embedded = status.launch?.method === "embedded_terminal";
+  if (embedded) {
+    return (
+      <EmbeddedLaunched
+        status={status}
+        client={client}
+        onStatus={onStatus}
+        chips={
+          <StatusChips status={status} client={client} onStatus={onStatus} />
+        }
+        name={name}
+        dashboardHref={taskDashboardHref(status)}
+        dashboardName={taskDashboardName(status)}
+        relaunch={() => launch()}
+        running={running}
+      />
+    );
+  }
   const failure = !opened && status.launch
     ? launchFailureLine(status.launch, repeated)
     : undefined;
@@ -3345,9 +3593,19 @@ function HomeScreen({ status, client, onStatus }: ScreenProps) {
   const launched = launchedLabel(status.launch?.at, now);
   const created = taskCreatedLabel(status.task?.createdAt, now);
   const tasks = status.tasks ?? [];
-  const isLaunched = status.launch !== undefined;
+  const { open: openTasks, closed: closedTasks } = splitClosedTasks(tasks);
+  const closedAt = status.task?.closedAt;
+  // A closed task offers only Reopen, so none of the launch controls show.
+  const isLaunched = status.launch !== undefined && !closedAt;
   const openTask = (id: string) =>
     void run(() => client.request<StartStatus>("start.task.open", { id }));
+  const setClosed = (id: string, close: boolean) =>
+    void run(() =>
+      client.request<StartStatus>(
+        close ? "start.task.close" : "start.task.reopen",
+        { id },
+      )
+    );
   const contents = contentsLabel(status.contents);
   const enrolled = status.enrolledTools ?? [];
 
@@ -3441,7 +3699,27 @@ function HomeScreen({ status, client, onStatus }: ScreenProps) {
             </div>
           )}
           {created && <div className="start-task-created">{created}</div>}
-          {isLaunched
+          {closedAt
+            ? (
+              <>
+                <p className="start-guidance">
+                  {closedLabel(closedAt, now)}. Reopen it to work on it again.
+                </p>
+                <ErrorBox message={actionError} />
+                <div className="start-actions start-actions-start">
+                  <button
+                    type="button"
+                    className="start-primary"
+                    disabled={busy || status.taskId === undefined}
+                    onClick={() =>
+                      status.taskId && setClosed(status.taskId, false)}
+                  >
+                    Reopen
+                  </button>
+                </div>
+              </>
+            )
+            : isLaunched
             ? (
               <div className="start-resume-meta">
                 {taskHarness && <AgentBadge id={taskHarness} size="md" />}
@@ -3593,11 +3871,23 @@ function HomeScreen({ status, client, onStatus }: ScreenProps) {
               </button>
             </div>
           )}
+          {!closedAt && status.taskId !== undefined && (
+            <div className="start-actions start-actions-start">
+              <button
+                type="button"
+                className="start-link"
+                disabled={busy || working}
+                onClick={() => status.taskId && setClosed(status.taskId, true)}
+              >
+                Close task
+              </button>
+            </div>
+          )}
         </section>
         <aside className="start-resume-aside" aria-label="This workspace">
           <div className="start-aside-head">
             <span className="start-aside-title">Tasks</span>
-            <span className="start-hint">{tasks.length}</span>
+            <span className="start-hint">{openTasks.length}</span>
           </div>
           <button
             type="button"
@@ -3610,7 +3900,7 @@ function HomeScreen({ status, client, onStatus }: ScreenProps) {
             New task in this workspace
           </button>
           <div className="start-task-rows" aria-label="Tasks in this workspace">
-            {tasks.map((t) => (
+            {openTasks.map((t) => (
               <TaskRow
                 key={t.id}
                 task={t}
@@ -3621,6 +3911,31 @@ function HomeScreen({ status, client, onStatus }: ScreenProps) {
               />
             ))}
           </div>
+          {closedTasks.length > 0 && (
+            <details
+              className="start-aside-section start-closed-tasks"
+              open={closedTasks.some((t) => t.id === status.taskId)}
+            >
+              <summary className="start-field-label">
+                Closed ({closedTasks.length})
+              </summary>
+              <div
+                className="start-task-rows"
+                aria-label="Closed tasks in this workspace"
+              >
+                {closedTasks.map((t) => (
+                  <TaskRow
+                    key={t.id}
+                    task={t}
+                    now={now}
+                    selected={t.id === status.taskId}
+                    disabled={busy || working}
+                    onOpen={() => openTask(t.id)}
+                  />
+                ))}
+              </div>
+            </details>
+          )}
           {contents && (
             <div className="start-aside-section">
               <div className="start-field-label">Built so far</div>

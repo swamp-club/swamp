@@ -184,6 +184,7 @@ export async function* workflowHistoryLogs(
                 ),
                 "workflowRuns",
                 deps.retentionWatermarks,
+                reference.workflow.id,
               ),
             };
             return;

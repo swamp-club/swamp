@@ -18,7 +18,11 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { SwampClient, type SwampClientOptions } from "./client.ts";
+import {
+  SwampClient,
+  type SwampClientOptions,
+  WebSocketTransport,
+} from "./client.ts";
 import { SwampClientError } from "./stream.ts";
 
 // ── Constructor ─────────────────────────────────────────────────────────
@@ -1002,12 +1006,8 @@ function fakeClock(random = 0.5) {
   };
 }
 
-function closedPort(): number {
-  const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-  const port = (listener.addr as Deno.NetAddr).port;
-  listener.close();
-  return port;
-}
+// low, so port 0 never hands it to another process; fetch blocks port 1
+const REFUSED_PORT = 2;
 
 const completedRun = (id: string): Frame =>
   event(id, {
@@ -1064,17 +1064,22 @@ async function withRestartingServer(
 const accept = () => undefined;
 
 Deno.test("SwampClient - connect retries a refused connection until serve listens", async () => {
-  const port = closedPort();
-  let server: Deno.HttpServer | undefined;
+  let port = REFUSED_PORT;
+  let server: Deno.HttpServer<Deno.NetAddr> | undefined;
   const sleeps: number[] = [];
-  const client = new SwampClient(`ws://127.0.0.1:${port}/ws`, {
+  const client = new SwampClient({
+    reopens: true,
+    open: (handlers) =>
+      new WebSocketTransport(`ws://127.0.0.1:${port}/ws`).open(handlers),
+  }, {
     random: () => 0.5,
     sleep: (ms) => {
       sleeps.push(ms);
       server ??= Deno.serve(
-        { hostname: "127.0.0.1", port, onListen: () => {} },
+        { hostname: "127.0.0.1", port: 0, onListen: () => {} },
         (req) => Deno.upgradeWebSocket(req).response,
       );
+      port = server.addr.port;
       return Promise.resolve();
     },
   });
@@ -1089,7 +1094,7 @@ Deno.test("SwampClient - connect retries a refused connection until serve listen
 
 Deno.test("SwampClient - connect gives up on a refused connection when its budget runs out", async () => {
   const clock = fakeClock(1);
-  const client = new SwampClient(`ws://127.0.0.1:${closedPort()}/ws`, {
+  const client = new SwampClient(`ws://127.0.0.1:${REFUSED_PORT}/ws`, {
     retryBudgetMs: 2_000,
     ...clock.options,
   });

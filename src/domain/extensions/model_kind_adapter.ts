@@ -18,18 +18,25 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { z } from "zod";
-import { dirname, join, resolve } from "@std/path";
+import { join } from "@std/path";
 import { getLogger } from "@logtape/logtape";
 import { isZodSchemaLike } from "../zod_compat.ts";
-import { bundleExtension } from "../models/bundle.ts";
 import { ModelType } from "../models/model_type.ts";
 import { isControlPlaneModelType } from "../models/control_plane_types.ts";
 import { CalVer } from "../models/calver.ts";
 import {
+  type LifecycleDefinition,
+  LifecycleDefinitionSchema,
+  type LifecycleSelect,
+  LifecycleSelectSchema,
+  unknownLifecycleFields,
+  validateLifecycle,
+} from "../models/lifecycle.ts";
+import {
   type CheckDefinition,
   type CheckResult,
   type DataHandle,
-  type DeclaredExtensionAssets,
+  type ExpectedLifecycleAttacher,
   type ExtensionMemberSet,
   FileOutputSpecSchema,
   type MethodContext,
@@ -52,18 +59,23 @@ import {
   SWAMP_SUBDIRS,
 } from "../../infrastructure/persistence/paths.ts";
 import type {
+  AddOnSource,
+  CatalogLifecycleDeclarations,
   ExtensionLoadResult,
   KindAdapter,
+  LifecycleDeclaration,
   RegistrationContext,
   ValidationResult,
 } from "./kind_adapter.ts";
+import { primaryExport } from "./kind_adapter.ts";
 import {
   declaresExport,
   EXPORT_DECLARATION_PATTERNS,
+  findExportDeclaration,
   sourceFromExportDeclaration,
 } from "./export_declaration.ts";
+import { stripCommentsAndStrings } from "./extension_quality_checker.ts";
 import { emitExtensionLoadWarning } from "../../infrastructure/logging/extension_load_warnings.ts";
-import { parseExtensionManifest } from "./extension_manifest.ts";
 import { hasBehaviorDefinition } from "./extension_content_extractor.ts";
 import {
   compareExtensionPrecedence,
@@ -72,9 +84,10 @@ import {
 } from "./extension_precedence.ts";
 import { evictRemovedBundles } from "./bundle_eviction.ts";
 import {
-  sourceSnapshotChanged,
-  StaleExtensionSourceError,
-} from "./source_snapshot.ts";
+  createBundleSourceFactory,
+  createDeclaredAssetsReader,
+  resolveExtensionAssets,
+} from "./worker_bundle_source.ts";
 import { realCanonicalPath } from "../../infrastructure/persistence/canonicalize_path.ts";
 import { markErrorPaths } from "../errors.ts";
 import { findLoaderDenoConfig } from "./dependency_resolution/extension_project.ts";
@@ -95,7 +108,22 @@ function liveExtensionRows(
 ): ExtensionTypeRow[] {
   const live: ExtensionTypeRow[] = [];
   const removed: ExtensionTypeRow[] = [];
-  for (const row of catalog.findExtensionsForType(typeNormalized)) {
+  const rows = catalog.findExtensionsForType(typeNormalized);
+  // an extension listing several types is catalogued under its first one;
+  // its other types find it through the attachers the catalog expects
+  const seen = new Set(rows.map((row) => row.source_path));
+  const { expected } = modelRegistry.lifecycleAttachmentsOf(typeNormalized);
+  for (const attacher of expected.values()) {
+    const path = attacher.catalogSourcePath;
+    if (path === undefined || seen.has(path)) continue;
+    const row = catalog.findBySourcePath(path);
+    if (row?.kind !== "extension" || (row.state ?? "Indexed") !== "Indexed") {
+      continue;
+    }
+    seen.add(path);
+    rows.push(row);
+  }
+  for (const row of rows) {
     try {
       Deno.statSync(row.source_path);
     } catch (error) {
@@ -123,9 +151,14 @@ export type ExtensionMemberKind = "method" | "check" | "resource";
 interface MemberProvenance {
   readonly contributor: ExtensionContributor;
   readonly definition: unknown;
+  /** absent when the attach path gave no source, so the member cannot ship */
+  readonly bundleSource?: () => Promise<string>;
 }
 
 const memberProvenance: Map<string, Map<string, MemberProvenance>> = new Map();
+
+/** two extensions attaching lifecycles to one type are reported as this member */
+const LIFECYCLE_MEMBER_KEY = "lifecycle:attached";
 
 /**
  * A member name that more than one source provides for one model type, as
@@ -134,7 +167,7 @@ const memberProvenance: Map<string, Map<string, MemberProvenance>> = new Map();
  */
 export interface ExtensionMemberCollision {
   readonly type: string;
-  readonly memberKind: ExtensionMemberKind;
+  readonly memberKind: ExtensionMemberKind | "lifecycle";
   readonly name: string;
   readonly winner: string | null;
   readonly losers: readonly string[];
@@ -151,6 +184,7 @@ export function clearAttachedExtensions(): void {
   attachedExtensions.clear();
   memberProvenance.clear();
   memberCollisions.clear();
+  modelRegistry.clearLifecycleAttachments();
 }
 
 export function removeAttachedExtensionsForType(
@@ -159,6 +193,7 @@ export function removeAttachedExtensionsForType(
   attachedExtensions.delete(typeNormalized);
   memberProvenance.delete(typeNormalized);
   memberCollisions.delete(typeNormalized);
+  modelRegistry.removeLifecycleAttachments(typeNormalized);
 }
 
 /**
@@ -171,6 +206,10 @@ export function detachExtensionSources(
   isRemoved: (sourcePath: string) => boolean,
 ): boolean {
   let changed = false;
+
+  // a removed attacher ungates every type it targets; records stay for a
+  // re-attach
+  modelRegistry.removeLifecycleAttachmentsBySource(isRemoved);
 
   const provenance = memberProvenance.get(typeNormalized);
   if (provenance) {
@@ -211,6 +250,14 @@ export function detachExtensionSources(
     }
   }
 
+  // a source listing several types was marked attached on each of them
+  for (const [type, paths] of attachedExtensions) {
+    if (type === typeNormalized) continue;
+    for (const sourcePath of [...paths.keys()]) {
+      if (isRemoved(sourcePath)) paths.delete(sourcePath);
+    }
+  }
+
   const attached = attachedExtensions.get(typeNormalized);
   if (attached) {
     for (const sourcePath of [...attached.keys()]) {
@@ -236,7 +283,7 @@ export function getExtensionMemberCollisions(): ExtensionMemberCollision[] {
       const sep = key.indexOf(":");
       out.push({
         type,
-        memberKind: key.slice(0, sep) as ExtensionMemberKind,
+        memberKind: key.slice(0, sep) as ExtensionMemberKind | "lifecycle",
         name: key.slice(sep + 1),
         winner: state.winner,
         losers: [...state.losers].sort(),
@@ -251,6 +298,63 @@ export function getExtensionMemberCollisions(): ExtensionMemberCollision[] {
     byCodeUnit(a.memberKind, b.memberKind) ||
     byCodeUnit(a.name, b.name)
   );
+}
+
+/** members are the ones the file wins now, not every one it declares */
+export interface ShippableExtension {
+  readonly sourcePath: string;
+  readonly bundleSource: () => Promise<string>;
+  readonly methods: readonly string[];
+  readonly resources: readonly string[];
+}
+
+/**
+ * checks are left out since a placed step skips them; a member whose attach
+ * gave no source is left out too, so a worker reports it missing
+ */
+export function shippableExtensionMembers(
+  typeNormalized: string,
+): ShippableExtension[] {
+  const provenance = memberProvenance.get(typeNormalized);
+  const current = modelRegistry.get(typeNormalized);
+  if (!provenance || !current) return [];
+  const byFile = new Map<string, {
+    contributor: ExtensionContributor;
+    bundleSource: () => Promise<string>;
+    methods: string[];
+    resources: string[];
+  }>();
+  for (const [key, prov] of provenance) {
+    if (prov.bundleSource === undefined) continue;
+    const sep = key.indexOf(":");
+    const kind = key.slice(0, sep) as ExtensionMemberKind;
+    const name = key.slice(sep + 1);
+    const live = kind === "method"
+      ? current.methods[name]
+      : kind === "resource"
+      ? current.resources?.[name]
+      : undefined;
+    if (live === undefined || live !== prov.definition) continue;
+    let entry = byFile.get(prov.contributor.sourcePath);
+    if (!entry) {
+      entry = {
+        contributor: prov.contributor,
+        bundleSource: prov.bundleSource,
+        methods: [],
+        resources: [],
+      };
+      byFile.set(prov.contributor.sourcePath, entry);
+    }
+    (kind === "method" ? entry.methods : entry.resources).push(name);
+  }
+  return [...byFile.values()]
+    .sort((a, b) => compareExtensionPrecedence(a.contributor, b.contributor))
+    .map(({ contributor, bundleSource, methods, resources }) => ({
+      sourcePath: contributor.sourcePath,
+      bundleSource,
+      methods: methods.sort(),
+      resources: resources.sort(),
+    }));
 }
 
 function collisionState(type: string, key: string): CollisionState {
@@ -280,6 +384,331 @@ function recordCollision(
   state.winner = winner;
   state.losers.add(loser);
   if (winner !== null) state.losers.delete(winner);
+}
+
+/** like writesAfterDeclaration, through any chain of properties, so model.lifecycle.timers = ... counts */
+function writesThroughDeclaration(source: string, name: string): boolean {
+  const code = stripCommentsAndStrings(source);
+  return new RegExp(
+    `(?<![.\\w$])${name}(?:\\s*(?:\\.\\s*[A-Za-z_$][\\w$]*|\\[[^\\]]*\\]))+\\s*=(?!=)` +
+      `|Object\\.(?:assign|defineProperty|defineProperties)\\(\\s*${name}\\b`,
+  ).test(code);
+}
+
+function objectShapeAt(
+  source: string,
+  code: string,
+  open: number,
+): { keys: string[]; opaque: boolean } {
+  const keys: string[] = [];
+  let depth = 0;
+  let expectKey = false;
+  let opaque = false;
+  for (let i = open; i < code.length; i++) {
+    const c = code[i];
+    if (depth === 1 && expectKey && (c === "[" || c === ".")) opaque = true;
+    if (c === "{" || c === "[" || c === "(") {
+      depth++;
+      if (depth === 1) expectKey = true;
+      continue;
+    }
+    if (c === "}" || c === "]" || c === ")") {
+      depth--;
+      if (depth === 0) break;
+      continue;
+    }
+    if (depth !== 1) continue;
+    if (c === ",") {
+      expectKey = true;
+      continue;
+    }
+    if (!expectKey) continue;
+    // a quoted key is blanked in code, so it is read from the source
+    const quote = source[i];
+    if (/\s/.test(c) && quote !== '"' && quote !== "'") continue;
+    expectKey = false;
+    if (quote === '"' || quote === "'") {
+      const end = source.indexOf(quote, i + 1);
+      if (end !== -1) keys.push(source.slice(i + 1, end));
+      continue;
+    }
+    const name = /^[A-Za-z_$][\w$]*/.exec(code.slice(i));
+    if (name) keys.push(name[0]);
+  }
+  return { keys, opaque };
+}
+
+/** a property write or Object.assign on the export may add keys the literal lacks; an alias is not seen */
+function writesAfterDeclaration(source: string, name: string): boolean {
+  const code = stripCommentsAndStrings(source);
+  return new RegExp(
+    `(?<![.\\w$])${name}\\s*(?:\\.\\s*[A-Za-z_$][\\w$]*|\\[[^\\]]*\\])\\s*=(?!=)` +
+      `|Object\\.(?:assign|defineProperty|defineProperties)\\(\\s*${name}\\b`,
+  ).test(code);
+}
+
+/**
+ * the keys topLevelObjectEntries reads, and whether some key cannot be read:
+ * a spread, a computed key, or an export that is not an object literal
+ */
+function topLevelObjectShape(
+  source: string,
+  declaration: number,
+): { keys: Array<{ name: string; end: number }>; opaque: boolean } {
+  const code = stripCommentsAndStrings(source);
+  const assign = code.indexOf("=", declaration);
+  const open = assign === -1 ? -1 : code.indexOf("{", assign);
+  // anything between = and { (a call, a ternary, a name) hides the real keys
+  if (open === -1 || code.slice(assign + 1, open).trim() !== "") {
+    return { keys: [], opaque: true };
+  }
+  let depth = 0;
+  let expectKey = false;
+  let opaque = false;
+  for (let i = open; i < code.length; i++) {
+    const c = code[i];
+    if (depth === 1 && expectKey && (c === "[" || c === ".")) opaque = true;
+    if (c === "{" || c === "[" || c === "(") {
+      depth++;
+      if (depth === 1) expectKey = true;
+      continue;
+    }
+    if (c === "}" || c === "]" || c === ")") {
+      depth--;
+      if (depth === 0) break;
+      continue;
+    }
+    if (depth !== 1) continue;
+    if (c === ",") {
+      expectKey = true;
+      continue;
+    }
+    if (expectKey && !/\s/.test(c)) expectKey = false;
+  }
+  return { keys: topLevelObjectEntries(source, declaration), opaque };
+}
+
+/** the keys of the object literal a declaration assigns, read past comments and strings */
+function topLevelObjectKeys(source: string, declaration: number): string[] {
+  return topLevelObjectEntries(source, declaration).map((entry) => entry.name);
+}
+
+/** each top-level key and the offset just past it, read past comments and strings */
+function topLevelObjectEntries(
+  source: string,
+  declaration: number,
+): Array<{ name: string; end: number }> {
+  const code = stripCommentsAndStrings(source);
+  const assign = code.indexOf("=", declaration);
+  if (assign === -1) return [];
+  const open = code.indexOf("{", assign);
+  // an export assigned a name declared elsewhere cannot be read statically
+  if (open === -1 || code.slice(assign, open).includes(";")) return [];
+  const keys: Array<{ name: string; end: number }> = [];
+  let depth = 0;
+  let expectKey = false;
+  for (let i = open; i < code.length; i++) {
+    const c = code[i];
+    if (c === "{" || c === "[" || c === "(") {
+      depth++;
+      if (depth === 1) expectKey = true;
+      continue;
+    }
+    if (c === "}" || c === "]" || c === ")") {
+      depth--;
+      if (depth === 0) break;
+      continue;
+    }
+    if (depth !== 1) continue;
+    if (c === ",") {
+      expectKey = true;
+      continue;
+    }
+    if (!expectKey) continue;
+    // a quoted key is blanked in code, so it is read from the source
+    const quote = source[i];
+    if (/\s/.test(c) && quote !== '"' && quote !== "'") continue;
+    expectKey = false;
+    if (quote === '"' || quote === "'") {
+      const end = source.indexOf(quote, i + 1);
+      if (end !== -1) {
+        keys.push({ name: source.slice(i + 1, end), end: end + 1 });
+      }
+      continue;
+    }
+    const name = /^[A-Za-z_$][\w$]*/.exec(code.slice(i));
+    if (name) keys.push({ name: name[0], end: i + name[0].length });
+  }
+  return keys;
+}
+
+/** the type names a top-level type key holds as a literal string or list */
+function topLevelTypeNames(source: string, declaration: number): string[] {
+  const entry = topLevelObjectEntries(source, declaration).find((e) =>
+    e.name === "type"
+  );
+  if (entry === undefined) return [];
+  const code = stripCommentsAndStrings(source);
+  const colon = /^\s*:/.exec(code.slice(entry.end));
+  if (colon === null) return [];
+  // a string is blanked in code, so whitespace is skipped in the source
+  let at = entry.end + colon[0].length;
+  while (at < source.length && /\s/.test(source[at])) at++;
+  const quoted = (text: string) =>
+    [...text.matchAll(/"([^"]+)"|'([^']+)'/g)].map((m) => m[1] ?? m[2]);
+  if (code[at] === "[") {
+    const close = code.indexOf("]", at);
+    return close === -1 ? [] : quoted(source.slice(at, close + 1));
+  }
+  const quote = source[at];
+  if (quote !== '"' && quote !== "'") return [];
+  const end = source.indexOf(quote, at + 1);
+  return end === -1 ? [] : [source.slice(at + 1, end)];
+}
+
+function warnUnknownLifecycleFields(exported: unknown, file: string): void {
+  if (typeof exported !== "object" || exported === null) return;
+  const lifecycle = (exported as { lifecycle?: unknown }).lifecycle;
+  if (lifecycle === undefined) return;
+  for (const issue of unknownLifecycleFields(lifecycle)) {
+    emitExtensionLoadWarning({
+      kind: "extension",
+      file,
+      error: issue.message,
+      category: "LifecycleUnknownField",
+    });
+  }
+}
+
+/**
+ * records what one extension attaches, so resolveLifecycle sees it: a type's
+ * own lifecycle wins, validity is checked here, and a second
+ * attacher is a collision that refuses the type until one is removed
+ */
+function recordLifecycleAttachment(
+  typeKey: string,
+  lifecycle: LifecycleDefinition | undefined,
+  contributor: ExtensionContributor,
+  owner: string,
+  target: ModelDefinition | undefined,
+  ownTypes: readonly string[],
+  select?: LifecycleSelect,
+): void {
+  const sourcePath = contributor.sourcePath;
+  if (lifecycle === undefined) {
+    modelRegistry.recordLifecycleAttachment(typeKey, { sourcePath, owner });
+    return;
+  }
+  // a listed type not loaded yet is checked when it loads; resolveLifecycle
+  // lets an own lifecycle win either way
+  if (target?.lifecycle !== undefined) {
+    // recorded as not attaching, so the catalog's expectation does not refuse
+    modelRegistry.recordLifecycleAttachment(typeKey, { sourcePath, owner });
+    emitExtensionLoadWarning({
+      kind: "extension",
+      file: sourcePath,
+      error:
+        `'${typeKey}' declares its own lifecycle, which wins; the lifecycle ` +
+        `attached by ${owner} is ignored`,
+      category: "MemberCollision",
+    });
+    return;
+  }
+  let refusal: string | undefined;
+  const issues = validateLifecycle(lifecycle, {
+    ownTypes,
+  });
+  if (issues.length > 0) {
+    refusal = `Extension "${owner}" attaches an invalid lifecycle to ` +
+      `behavior type "${typeKey}": ` +
+      issues.map((issue) => issue.message).join(" ");
+  }
+  modelRegistry.recordLifecycleAttachment(typeKey, {
+    sourcePath,
+    owner,
+    lifecycle,
+    ...(refusal === undefined ? {} : { refusal }),
+    ...(select === undefined ? {} : { select }),
+  });
+  // selected lifecycles overlap per definition, so only two without a select
+  // collide on the whole type
+  if (select !== undefined) return;
+  const others = [
+    ...modelRegistry.lifecycleAttachmentsOf(typeKey).applied.values(),
+  ].filter((a) =>
+    a.sourcePath !== sourcePath && a.lifecycle !== undefined &&
+    a.select === undefined
+  );
+  for (const other of others) {
+    recordCollision(typeKey, LIFECYCLE_MEMBER_KEY, null, other.sourcePath);
+    recordCollision(typeKey, LIFECYCLE_MEMBER_KEY, null, sourcePath);
+    emitExtensionLoadWarning({
+      kind: "extension",
+      file: sourcePath,
+      error: `lifecycle on '${typeKey}' is also attached by ${other.owner}; ` +
+        `its mutating methods are refused until one is removed`,
+      category: "MemberCollision",
+    });
+  }
+}
+
+function attachLifecycleToTypes(
+  file: string,
+  types: readonly string[],
+  ext: {
+    lifecycle?: LifecycleDefinition;
+    select?: LifecycleSelect;
+    methods?: unknown[];
+    checks?: unknown[];
+    resources?: Record<string, unknown>;
+  },
+  result: ExtensionLoadResult,
+  contributor: ExtensionContributor,
+  owner: string,
+  attach: AttachRecord | undefined,
+): void {
+  const members = (ext.methods?.length ?? 0) + (ext.checks?.length ?? 0) +
+    Object.keys(ext.resources ?? {}).length;
+  if (ext.lifecycle === undefined || members > 0) {
+    result.failed.push({
+      file,
+      error: "An extension listing several types attaches only a lifecycle; " +
+        "methods, checks and resources take a single type",
+    });
+    return;
+  }
+  // every name is checked before any is attached, so a refusal leaves none
+  const typeKeys: string[] = [];
+  for (const type of types) {
+    if (isControlPlaneModelType(type)) {
+      result.failed.push({
+        file,
+        error: `Cannot extend control-plane behavior type: ${type}`,
+      });
+      return;
+    }
+    try {
+      typeKeys.push(ModelType.create(type).normalized);
+    } catch (error) {
+      result.failed.push({ file, error: String(error) });
+      return;
+    }
+  }
+  for (const typeKey of typeKeys) {
+    recordLifecycleAttachment(
+      typeKey,
+      ext.lifecycle,
+      contributor,
+      owner,
+      modelRegistry.get(typeKey),
+      typeKeys,
+      ext.select,
+    );
+    if (attach !== undefined) {
+      markExtensionAttached(typeKey, attach.sourcePath, attach.fingerprint);
+    }
+  }
+  result.extended.push(file);
 }
 
 function precedenceReason(
@@ -386,7 +815,7 @@ interface UserMethodResult {
 type UserExecuteFn = (
   args: Record<string, unknown>,
   context: MethodContext,
-) => Promise<UserMethodResult>;
+) => Promise<UserMethodResult | void>;
 
 const MethodKindSchema = z.enum([
   "create",
@@ -435,6 +864,9 @@ const UserModelSchema = z.object({
   checks: z.record(z.string(), UserCheckSchema).optional(),
   upgrades: z.array(UserUpgradeSchema).optional(),
   reports: z.array(z.string()).optional(),
+  lifecycle: LifecycleDefinitionSchema.optional(),
+  // any value loads, since an extension may already have a field of this name
+  definedBy: z.unknown().optional(),
 }).superRefine((model, ctx) => {
   if (!model.upgrades || model.upgrades.length === 0) return;
   const last = model.upgrades[model.upgrades.length - 1];
@@ -450,10 +882,15 @@ const UserModelSchema = z.object({
 });
 
 const UserExtensionSchema = z.object({
-  type: z.string(),
+  // a list attaches one lifecycle to each type; refused with methods, checks
+  // or resources, which stay single-type
+  type: z.union([z.string(), z.array(z.string()).min(1)]),
+  select: LifecycleSelectSchema.optional(),
   resources: z.record(z.string(), ResourceOutputSpecSchema).optional(),
-  methods: z.array(z.record(z.string(), UserMethodSchema)),
+  // optional, so an extension can attach only a lifecycle
+  methods: z.array(z.record(z.string(), UserMethodSchema)).optional(),
   checks: z.array(z.record(z.string(), UserCheckSchema)).optional(),
+  lifecycle: LifecycleDefinitionSchema.optional(),
 });
 
 function formatUserModelError(error: z.ZodError): string {
@@ -616,7 +1053,7 @@ function wrapUserExecute(
 ) => Promise<MethodResult> {
   return async (args, context): Promise<MethodResult> => {
     const userResult = await userExecuteFn(args, context);
-    return { dataHandles: userResult.dataHandles };
+    return { dataHandles: userResult?.dataHandles };
   };
 }
 
@@ -660,6 +1097,12 @@ function convertToModelDefinition(
     )
     : undefined;
 
+  const { definedBy } = userModel;
+  if (definedBy !== undefined && definedBy !== "admin") {
+    logger
+      .warn`Type ${modelType.normalized} sets definedBy to something other than "admin", so it is ignored`;
+  }
+
   return {
     type: modelType,
     version: userModel.version,
@@ -670,6 +1113,8 @@ function convertToModelDefinition(
     ...(checks ? { checks } : {}),
     ...(upgrades && upgrades.length > 0 ? { upgrades } : {}),
     ...(userModel.reports ? { reports: userModel.reports } : {}),
+    ...(userModel.lifecycle ? { lifecycle: userModel.lifecycle } : {}),
+    ...(definedBy === "admin" ? { definedBy } : {}),
   };
 }
 
@@ -680,105 +1125,6 @@ function validateUserCollective(rawType: string): string | undefined {
     return `Behavior type '${rawType}' must have at least 2 segments. Expected format: @<collective>/<name> or <collective>/<name> (e.g., @myorg/my-model or myorg/my-model)`;
   }
   return undefined;
-}
-
-interface ExtensionAssets {
-  filesRoot: string;
-  manifestPath: string;
-}
-
-function resolveExtensionAssets(
-  sourcePath: string,
-  repoDir: string | null,
-): ExtensionAssets | undefined {
-  let currentDir = dirname(sourcePath);
-  const root = resolve("/");
-  while (true) {
-    const manifestPath = join(currentDir, "manifest.yaml");
-    try {
-      Deno.lstatSync(manifestPath);
-      const normalized = currentDir.replace(/\\/g, "/");
-      const isPulled = normalized.includes(
-        `/${SWAMP_DATA_DIR}/pulled-extensions/`,
-      ) || normalized.includes(
-        `/${SWAMP_DATA_DIR}/config/pulled-extensions/`,
-      );
-      const filesRoot = isPulled ? join(currentDir, "files") : currentDir;
-      return { filesRoot, manifestPath };
-    } catch {
-      // Not here; walk up.
-    }
-
-    if (repoDir && resolve(currentDir) === resolve(repoDir)) break;
-    const parent = dirname(currentDir);
-    if (parent === currentDir || parent === root) return undefined;
-    currentDir = parent;
-  }
-  return undefined;
-}
-
-/**
- * read on every call so a dispatch ships what the manifest declares now; an
- * unreadable manifest declares nothing, as it would after a restart
- */
-function createDeclaredAssetsReader(
-  manifestPath: string,
-): () => Promise<DeclaredExtensionAssets> {
-  return async () => {
-    try {
-      const content = await Deno.readTextFile(manifestPath);
-      const manifest = parseExtensionManifest(content);
-      return {
-        additionalFiles: manifest.additionalFiles,
-        binaries: manifest.binaries,
-      };
-    } catch {
-      logger
-        .warn`Failed to parse manifest at ${manifestPath} for declared assets; defaulting to empty`;
-      return { additionalFiles: [], binaries: [] };
-    }
-  };
-}
-
-/**
- * bundles only the source the type was registered from: once that changed on
- * disk it refuses until a reload re-registers, so workers never get code the
- * process does not run
- */
-function createBundleSourceFactory(
-  typeNormalized: string,
-  context: RegistrationContext,
-): () => Promise<string> {
-  let bundlePromise: Promise<string> | undefined;
-  return () => {
-    bundlePromise ??= (async () => {
-      if (
-        context.sourceSnapshot &&
-        await sourceSnapshotChanged(context.sourceSnapshot)
-      ) {
-        throw new StaleExtensionSourceError(
-          typeNormalized,
-          context.extensionName,
-        );
-      }
-      const denoPath = await context.denoRuntime.ensureDeno();
-      return bundleExtension(
-        context.absolutePath,
-        denoPath,
-        {
-          selfContained: true,
-          noConfig: context.pulled === true,
-          env: context.denoRuntime.getDenoEnv(),
-        },
-      );
-    })().catch((error) => {
-      bundlePromise = undefined;
-      logger
-        .warn`Failed to create self-contained bundle for ${context.absolutePath}: ${error}`;
-      throw error;
-    });
-    return bundlePromise;
-  };
 }
 
 export const modelKindAdapter: KindAdapter = {
@@ -810,7 +1156,10 @@ export const modelKindAdapter: KindAdapter = {
   formatValidationError: formatUserModelError,
 
   normalizeType(validated: Record<string, unknown>): string {
-    return ModelType.create(String(validated.type)).normalized;
+    const type = Array.isArray(validated.type)
+      ? validated.type[0]
+      : validated.type;
+    return ModelType.create(String(type)).normalized;
   },
 
   extractTypeFromSource(source: string) {
@@ -838,14 +1187,17 @@ export const modelKindAdapter: KindAdapter = {
     );
     const name = spelledModel === null ? "behavior" : "(?:model|extension)";
 
-    const typeMatch = declaration.match(
+    // the export's own literal type names the row, a list by its first type;
+    // only a non-literal type falls back to the first type key in the export
+    const topLevel = topLevelTypeNames(declaration, 0)[0];
+    const typeMatch = topLevel ?? declaration.match(
       new RegExp(
         `export\\s+const\\s+${name}\\b[\\s\\S]*?=\\s*\\{[\\s\\S]*?type\\s*:\\s*["']([^"']+)["']`,
       ),
-    );
+    )?.[1];
     if (!typeMatch) return null;
 
-    const typeNormalized = ModelType.create(typeMatch[1]).normalized;
+    const typeNormalized = ModelType.create(typeMatch).normalized;
     const versionMatch = declaration.match(
       new RegExp(
         `export\\s+const\\s+${name}\\b[\\s\\S]*?=\\s*\\{[\\s\\S]*?version\\s*:\\s*["']([^"']+)["']`,
@@ -862,15 +1214,118 @@ export const modelKindAdapter: KindAdapter = {
     };
   },
 
+  // a top-level lifecycle key of the export, whatever its value, so only a
+  // spread hides one; a key in a comment, a string or a nested object is not
+  attachesLifecycle(source: string): boolean {
+    const offset = findExportDeclaration(
+      source,
+      /export\s+const\s+extension\s*[=:]/,
+    );
+    if (offset === -1) return false;
+    return topLevelObjectKeys(source, offset).includes("lifecycle");
+  },
+
+  declaresLifecycle(source: string): LifecycleDeclaration {
+    // the export primaryExport reads: model, else behavior in a file that is
+    // not an add-on, so an unrelated behavior beside a model is ignored
+    let name = "model";
+    let offset = findExportDeclaration(source, /export\s+const\s+model\s*[=:]/);
+    if (
+      offset === -1 &&
+      !declaresExport(source, /export\s+const\s+extension\s*[=:]/)
+    ) {
+      name = "behavior";
+      offset = findExportDeclaration(
+        source,
+        /export\s+const\s+behavior\s*[=:]/,
+      );
+    }
+    if (offset === -1) return "none";
+    const shape = topLevelObjectShape(source, offset);
+    if (shape.keys.some((key) => key.name === "lifecycle")) return "declares";
+    if (shape.opaque || writesAfterDeclaration(source, name)) return "unknown";
+    return "none";
+  },
+
+  // every type an extension's literal type lists, or its one type
+  lifecycleTargets(source: string): string[] {
+    const offset = findExportDeclaration(
+      source,
+      /export\s+const\s+extension\s*[=:]/,
+    );
+    if (offset === -1) return [];
+    const targets: string[] = [];
+    // only the export's own type key: a nested type in a schema is not a target
+    for (const type of topLevelTypeNames(source, offset)) {
+      try {
+        targets.push(ModelType.create(type).normalized);
+      } catch {
+        // a malformed name is reported by the extension's own load
+      }
+    }
+    return [...new Set(targets)];
+  },
+
+  recordExpectedLifecycleAttachers(
+    attachers: readonly ExpectedLifecycleAttacher[],
+  ): void {
+    modelRegistry.setExpectedLifecycleAttachers(attachers);
+  },
+
+  recordLifecycleDeclarations(
+    declarations: CatalogLifecycleDeclarations,
+  ): void {
+    modelRegistry.setCatalogLifecycleDeclarations(declarations);
+  },
+
+  recordTimerDeclarations(declarations: CatalogLifecycleDeclarations): void {
+    modelRegistry.setCatalogTimerDeclarations(declarations);
+  },
+
+  declaresTimers(source: string): LifecycleDeclaration {
+    // the export primaryExport reads, as declaresLifecycle chooses it
+    let name = "model";
+    let offset = findExportDeclaration(source, /export\s+const\s+model\s*[=:]/);
+    if (
+      offset === -1 &&
+      !declaresExport(source, /export\s+const\s+extension\s*[=:]/)
+    ) {
+      name = "behavior";
+      offset = findExportDeclaration(
+        source,
+        /export\s+const\s+behavior\s*[=:]/,
+      );
+    }
+    if (offset === -1) return "none";
+    const shape = topLevelObjectShape(source, offset);
+    const written = writesThroughDeclaration(source, name);
+    const lifecycle = shape.keys.find((key) => key.name === "lifecycle");
+    if (lifecycle === undefined) {
+      return shape.opaque || written ? "unknown" : "none";
+    }
+    const code = stripCommentsAndStrings(source);
+    const value = /^\s*:\s*/.exec(code.slice(lifecycle.end));
+    const open = value === null ? -1 : lifecycle.end + value[0].length;
+    // a shorthand, a name, a call or a spread hides the lifecycle's keys
+    if (open === -1 || code[open] !== "{") return "unknown";
+    const inner = objectShapeAt(source, code, open);
+    if (inner.keys.includes("timers")) return "declares";
+    return inner.opaque || shape.opaque || written ? "unknown" : "none";
+  },
+
   validateNamespace: validateUserCollective,
 
   register(
     _typeNormalized: string,
     validated: Record<string, unknown>,
-    _module: Record<string, unknown>,
+    module: Record<string, unknown>,
     context: RegistrationContext,
   ): void {
     const userModel = validated as z.infer<typeof UserModelSchema>;
+    warnUnknownLifecycleFields(
+      primaryExport(module, modelKindAdapter),
+      context.absolutePath,
+    );
     const modelDef = convertToModelDefinition(userModel);
     const assets = resolveExtensionAssets(
       context.absolutePath,
@@ -915,10 +1370,14 @@ export const modelKindAdapter: KindAdapter = {
   promoteFromLazy(
     _typeNormalized: string,
     validated: Record<string, unknown>,
-    _module: Record<string, unknown>,
+    module: Record<string, unknown>,
     context: RegistrationContext,
   ): void {
     const userModel = validated as z.infer<typeof UserModelSchema>;
+    warnUnknownLifecycleFields(
+      primaryExport(module, modelKindAdapter),
+      context.absolutePath,
+    );
     const modelDef = convertToModelDefinition(userModel);
     const assets = resolveExtensionAssets(
       context.absolutePath,
@@ -953,6 +1412,7 @@ export const modelKindAdapter: KindAdapter = {
     result: ExtensionLoadResult,
     contributor: ExtensionContributor,
     attach?: AttachRecord,
+    source?: AddOnSource,
   ): void {
     const parsed = UserExtensionSchema.safeParse(exported);
     if (!parsed.success) {
@@ -960,10 +1420,32 @@ export const modelKindAdapter: KindAdapter = {
       return;
     }
 
-    const ext = parsed.data;
+    const parsedExt = parsed.data;
+    warnUnknownLifecycleFields(exported, contributor.sourcePath);
+    if (parsedExt.select !== undefined && parsedExt.lifecycle === undefined) {
+      result.failed.push({
+        file,
+        error: "An extension's select chooses definitions for its lifecycle, " +
+          "so it needs a lifecycle",
+      });
+      return;
+    }
+    if (Array.isArray(parsedExt.type)) {
+      attachLifecycleToTypes(
+        file,
+        parsedExt.type,
+        parsedExt,
+        result,
+        contributor,
+        source?.lifecycleOwner ?? contributor.sourcePath,
+        attach,
+      );
+      return;
+    }
+    const ext = { ...parsedExt, type: parsedExt.type };
 
     const flatMethods: Record<string, z.infer<typeof UserMethodSchema>> = {};
-    for (const methodRecord of ext.methods) {
+    for (const methodRecord of ext.methods ?? []) {
       for (const [name, method] of Object.entries(methodRecord)) {
         if (Object.hasOwn(flatMethods, name)) {
           result.failed.push({
@@ -997,6 +1479,16 @@ export const modelKindAdapter: KindAdapter = {
     }
 
     const typeKey = ModelType.create(ext.type).normalized;
+
+    recordLifecycleAttachment(
+      typeKey,
+      ext.lifecycle,
+      contributor,
+      source?.lifecycleOwner ?? contributor.sourcePath,
+      targetModel,
+      [typeKey],
+      ext.select,
+    );
 
     const incomingMethods: Record<string, MethodDefinition> = {};
     for (const [name, method] of Object.entries(flatMethods)) {
@@ -1168,8 +1660,23 @@ export const modelKindAdapter: KindAdapter = {
       provenance = new Map();
       memberProvenance.set(typeKey, provenance);
     }
+    // one memoised factory per attach, shared by every member this file won
+    const bundleSource = source === undefined
+      ? undefined
+      : createBundleSourceFactory(typeKey, source, { addOn: true });
     for (const { key, definition } of claimed) {
-      provenance.set(key, { contributor, definition });
+      provenance.set(key, { contributor, definition, bundleSource });
+    }
+    // a member this attach did not claim is one the edited file dropped: the
+    // old bundle is stale and the new one lacks it, so it does not ship
+    const claimedKeys = new Set(claimed.map(({ key }) => key));
+    for (const [key, prov] of provenance) {
+      if (
+        prov.contributor.sourcePath === contributor.sourcePath &&
+        !claimedKeys.has(key) && prov.bundleSource !== undefined
+      ) {
+        provenance.set(key, { ...prov, bundleSource: undefined });
+      }
     }
     for (const { key, label, name, prior } of overridden) {
       recordCollision(typeKey, key, contributor.sourcePath, prior.sourcePath);
@@ -1204,6 +1711,7 @@ export const modelKindAdapter: KindAdapter = {
     ) => Promise<Record<string, unknown>>,
     result: ExtensionLoadResult,
     contributor: ExtensionContributor,
+    source?: AddOnSource,
   ): Promise<void> {
     const module = await importFn({
       bundlePath: entry.bundle_path,
@@ -1242,6 +1750,7 @@ export const modelKindAdapter: KindAdapter = {
         sourcePath: entry.source_path,
         fingerprint: entry.source_fingerprint ?? "",
       },
+      source,
     );
 
     for (const failure of result.failed) {
@@ -1261,6 +1770,7 @@ export const modelKindAdapter: KindAdapter = {
       },
     ) => Promise<Record<string, unknown>>,
     contributorFor: (sourcePath: string) => ExtensionContributor,
+    sourceFor?: (sourcePath: string) => Promise<AddOnSource>,
   ): Promise<void> {
     const base = modelRegistry.get(typeNormalized);
     if (!base) return;
@@ -1292,6 +1802,7 @@ export const modelKindAdapter: KindAdapter = {
           importFn,
           result,
           contributor,
+          await sourceFor?.(entry.source_path),
         );
       } catch (error) {
         logger

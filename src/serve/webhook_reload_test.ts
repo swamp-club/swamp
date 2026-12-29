@@ -36,6 +36,7 @@ import {
   createWebhookUpdater,
   FLAG_ROUTES_WARNING,
   type WebhookRouteApplyRecord,
+  type WebhookRouteTableDeps,
 } from "./webhook_reload.ts";
 
 function entry(route: string): WebhookConfigEntry {
@@ -719,6 +720,9 @@ Deno.test("createWebhookRouteApplier: health reports the startup table before an
     parse: () => Promise.resolve([]),
     initialTable: {
       endpoints: [],
+      skipped: [],
+      keptOptional: [],
+      retryEntries: [],
       refused: [{
         file: "a.yaml",
         message: "Refused webhook route file a.yaml",
@@ -833,4 +837,329 @@ Deno.test("createWebhookRouteApplier: a refusal whose message changes between po
 
   assertEquals(first.errors[0] === second.errors[0], false);
   assertEquals(records.length, 1);
+});
+
+function optionalEntry(route: string, secret = "@vault=hooks:optional") {
+  return { route, workflow: "deploy", secret, optional: true };
+}
+
+function optionalHarness(files: string[] = []) {
+  const state = {
+    missing: new Set<string>(),
+    down: new Set<string>(),
+    files: [...files],
+  };
+  const service = new WebhookService({
+    repoDir: "/tmp/fake",
+    syncGate: undefined,
+    repoContext: {} as RepositoryContext,
+    datastoreConfig: {} as DatastoreConfig,
+    endpoints: [],
+  });
+  const records: WebhookRouteApplyRecord[] = [];
+  const deps: WebhookRouteTableDeps = {
+    source: "config",
+    parse: (configs) => {
+      // route files share paths with operator entries; only operator entries fail
+      for (const c of configs.filter((c) => c.secret !== "@vault=hooks:key")) {
+        if (state.down.has(c.route)) {
+          return Promise.reject(
+            new WebhookEnvironmentError(`vault for ${c.route} timed out`),
+          );
+        }
+        if (state.missing.has(c.route)) {
+          return Promise.reject(
+            new Error(`vault key for ${c.route} does not exist`),
+          );
+        }
+      }
+      return Promise.resolve(configs.map((c) => endpoint(c.route)));
+    },
+    loadRouteFiles: () =>
+      Promise.resolve({
+        files: state.files.map((name) =>
+          routeFile(`${name}.yaml`, `/hooks/${name}`)
+        ),
+        refused: [],
+      }),
+  };
+  const start = async (configs: readonly WebhookConfigEntry[]) => {
+    const initialTable = await buildWebhookRouteTable(deps, configs);
+    service.updateEndpoints(initialTable.endpoints);
+    const applier = createWebhookRouteApplier({
+      ...deps,
+      service,
+      initialTable,
+      onApplied: (record) => records.push(record),
+    });
+    return { initialTable, applier };
+  };
+  return { state, service, records, start };
+}
+
+Deno.test("buildWebhookRouteTable: an optional route whose secret is missing is skipped and the rest load", async () => {
+  const { state, service, start } = optionalHarness();
+  state.missing.add("/hooks/new");
+
+  const { initialTable, applier } = await start([
+    entry("/hooks/op"),
+    optionalEntry("/hooks/new"),
+  ]);
+
+  assertEquals(routes(service), [["/hooks/op", "config"]]);
+  assertEquals(initialTable.skipped, [{
+    route: "/hooks/new",
+    workflow: "deploy",
+    message: "Skipped optional webhook route /hooks/new (workflow deploy): " +
+      "vault key for /hooks/new does not exist",
+  }]);
+  assertEquals(applier.status().skipped.map((s) => s.route), ["/hooks/new"]);
+});
+
+Deno.test("buildWebhookRouteTable: a required route whose secret is missing still fails", async () => {
+  const { state, start } = optionalHarness();
+  state.missing.add("/hooks/op");
+
+  let message = "";
+  try {
+    await start([entry("/hooks/op"), optionalEntry("/hooks/new")]);
+  } catch (error) {
+    message = (error as Error).message;
+  }
+
+  assertEquals(message, "vault key for /hooks/op does not exist");
+});
+
+Deno.test("buildWebhookRouteTable: routes keep their serve config order when some are optional", async () => {
+  const { service, start } = optionalHarness();
+
+  await start([
+    optionalEntry("/hooks/a"),
+    entry("/hooks/b"),
+    optionalEntry("/hooks/c"),
+    entry("/hooks/d"),
+  ]);
+
+  assertEquals(
+    routes(service).map(([route]) => route),
+    ["/hooks/a", "/hooks/b", "/hooks/c", "/hooks/d"],
+  );
+});
+
+Deno.test("buildWebhookRouteTable: a skipped optional route keeps its path from a route file", async () => {
+  const { state, service, start } = optionalHarness(["new", "other"]);
+  state.missing.add("/hooks/new");
+
+  const { initialTable } = await start([optionalEntry("/hooks/new")]);
+
+  assertEquals(routes(service), [["/hooks/other", "file"]]);
+  assertEquals(initialTable.shadowed, [{
+    file: "new.yaml",
+    route: "/hooks/new",
+    by: "config",
+  }]);
+});
+
+Deno.test("createWebhookRouteApplier: a poll keeps a skipped optional route and its path", async () => {
+  const { state, service, records, start } = optionalHarness(["new"]);
+  state.missing.add("/hooks/new");
+  const { applier } = await start([optionalEntry("/hooks/new")]);
+
+  const polled = await applier.reapplyRouteFiles({ trigger: "poll" });
+
+  assertEquals(routes(service), []);
+  assertEquals(applier.status().skipped.map((s) => s.route), ["/hooks/new"]);
+  assertEquals(applier.status().shadowed.map((s) => s.route), ["/hooks/new"]);
+  assertEquals(polled.warnings.length, 1);
+  assertEquals(records, []);
+});
+
+Deno.test("createWebhookRouteApplier: an optional route goes live on the reload after its secret appears", async () => {
+  const { state, service, records, start } = optionalHarness();
+  state.missing.add("/hooks/new");
+  const config = [entry("/hooks/op"), optionalEntry("/hooks/new")];
+  const { applier } = await start(config);
+
+  state.missing.delete("/hooks/new");
+  const result = await applier.update(config);
+
+  assertEquals(routes(service), [["/hooks/op", "config"], [
+    "/hooks/new",
+    "config",
+  ]]);
+  assertEquals(applier.status().skipped, []);
+  assertEquals(result.warnings, []);
+  assertEquals(result.errors, []);
+  assertEquals(records.map((r) => r.diff.added.map((c) => c.route)), [[
+    "/hooks/new",
+  ]]);
+});
+
+Deno.test("createWebhookRouteApplier: a reload reports a skipped optional route as a warning, not an error", async () => {
+  const { state, service, records, start } = optionalHarness();
+  const config = [entry("/hooks/op"), optionalEntry("/hooks/new")];
+  const { applier } = await start(config);
+
+  state.missing.add("/hooks/new");
+  const result = await applier.update(config);
+
+  assertEquals(routes(service), [["/hooks/op", "config"]]);
+  assertEquals(result.errors, []);
+  assertEquals(result.warnings, [
+    "Skipped optional webhook route /hooks/new (workflow deploy): " +
+    "vault key for /hooks/new does not exist",
+  ]);
+  assertEquals(result.retryable, undefined);
+  assertEquals(records.length, 1);
+  assertEquals(records[0].skipped.map((s) => s.route), ["/hooks/new"]);
+  assertEquals(records[0].diff.removed.map((c) => c.route), ["/hooks/new"]);
+  assertEquals(records[0].outcome, "success");
+});
+
+Deno.test("createWebhookRouteApplier: an outage keeps an unchanged optional route live", async () => {
+  const { state, service, start } = optionalHarness();
+  const config = [optionalEntry("/hooks/new")];
+  const { applier } = await start(config);
+
+  state.down.add("/hooks/new");
+  const result = await applier.update(config);
+
+  assertEquals(routes(service), [["/hooks/new", "config"]]);
+  assertEquals(applier.status().skipped, []);
+  assertEquals(result.warnings, [
+    "Kept the live endpoint for optional webhook route /hooks/new, " +
+    "unchanged since it last loaded: vault for /hooks/new timed out",
+  ]);
+  assertEquals(result.retryable, undefined);
+});
+
+Deno.test("createWebhookRouteApplier: an optional route edited during an outage is skipped", async () => {
+  const { state, service, start } = optionalHarness();
+  const { applier } = await start([optionalEntry("/hooks/new")]);
+
+  state.down.add("/hooks/new");
+  await applier.update([optionalEntry("/hooks/new", "@vault=hooks:other")]);
+
+  assertEquals(routes(service), []);
+  assertEquals(applier.status().skipped.map((s) => [s.route, s.outage]), [[
+    "/hooks/new",
+    true,
+  ]]);
+});
+
+Deno.test("createWebhookRouteApplier: announceStartup audits skipped optional routes once", async () => {
+  const { state, records, start } = optionalHarness();
+  state.missing.add("/hooks/new");
+  const { applier } = await start([
+    entry("/hooks/op"),
+    optionalEntry("/hooks/new"),
+  ]);
+
+  applier.announceStartup();
+
+  assertEquals(records.length, 1);
+  assertEquals(records[0].context, { trigger: "startup" });
+  assertEquals(records[0].skipped.map((s) => s.route), ["/hooks/new"]);
+  assertEquals(records[0].outcome, "success");
+});
+
+Deno.test("createWebhookRouteApplier: announceStartup is silent when nothing was skipped", async () => {
+  const { records, start } = optionalHarness();
+  const { applier } = await start([optionalEntry("/hooks/new")]);
+
+  applier.announceStartup();
+
+  assertEquals(records, []);
+});
+
+Deno.test("createWebhookRouteApplier: a skipped optional route never carries its literal secret into output", async () => {
+  const { state, records, start } = optionalHarness();
+  state.missing.add("/hooks/new");
+  const secret = "literal-optional-s3cret";
+  const { applier } = await start([optionalEntry("/hooks/new", secret)]);
+  applier.announceStartup();
+  const result = await applier.update([optionalEntry("/hooks/new", secret)]);
+
+  const output = JSON.stringify([applier.status(), records, result]);
+  assertEquals(output.includes(secret), false);
+});
+
+Deno.test("createWebhookRouteApplier: a poll retries an optional route skipped on an outage until it loads", async () => {
+  const { state, service, records, start } = optionalHarness();
+  state.down.add("/hooks/new");
+  const { initialTable, applier } = await start([
+    entry("/hooks/op"),
+    optionalEntry("/hooks/new"),
+  ]);
+  assertEquals(initialTable.retryable, true);
+  assertEquals(applier.retryPending(), true);
+
+  const during = await applier.reapplyRouteFiles({ trigger: "poll" });
+  assertEquals(during.retryable, true);
+  assertEquals(routes(service), [["/hooks/op", "config"]]);
+  assertEquals(applier.status().skipped.map((s) => [s.route, s.outage]), [[
+    "/hooks/new",
+    true,
+  ]]);
+  assertEquals(records, []);
+
+  state.down.delete("/hooks/new");
+  const after = await applier.reapplyRouteFiles({ trigger: "poll" });
+
+  assertEquals(after.retryable, undefined);
+  assertEquals(applier.retryPending(), false);
+  assertEquals(routes(service), [["/hooks/op", "config"], [
+    "/hooks/new",
+    "config",
+  ]]);
+  assertEquals(applier.status().skipped, []);
+  assertEquals(records.length, 1);
+  assertEquals(records[0].context.trigger, "poll");
+  assertEquals(records[0].diff.added.map((c) => c.route), ["/hooks/new"]);
+});
+
+Deno.test("createWebhookRouteApplier: a retried optional route refused by an answer stops being retried", async () => {
+  const { state, service, start } = optionalHarness();
+  state.down.add("/hooks/new");
+  const { applier } = await start([optionalEntry("/hooks/new")]);
+
+  state.down.delete("/hooks/new");
+  state.missing.add("/hooks/new");
+  const answered = await applier.reapplyRouteFiles({ trigger: "poll" });
+  assertEquals(answered.retryable, undefined);
+  assertEquals(applier.status().skipped.map((s) => [s.route, s.outage]), [[
+    "/hooks/new",
+    undefined,
+  ]]);
+
+  state.missing.delete("/hooks/new");
+  await applier.reapplyRouteFiles({ trigger: "poll" });
+  assertEquals(routes(service), []);
+  assertEquals(applier.status().skipped.map((s) => s.route), ["/hooks/new"]);
+});
+
+Deno.test("createWebhookRouteApplier: a reload replaces the retried entries with its own", async () => {
+  const { state, service, start } = optionalHarness();
+  state.down.add("/hooks/new");
+  const { applier } = await start([optionalEntry("/hooks/new")]);
+
+  await applier.update([]);
+  state.down.delete("/hooks/new");
+  const polled = await applier.reapplyRouteFiles({ trigger: "poll" });
+
+  assertEquals(polled.retryable, undefined);
+  assertEquals(routes(service), []);
+  assertEquals(applier.status().skipped, []);
+});
+
+Deno.test("createWebhookRouteApplier: an outage-skipped optional route never carries its literal secret into output", async () => {
+  const { state, records, start } = optionalHarness();
+  const secret = "literal-outage-s3cret";
+  state.down.add("/hooks/new");
+  const { applier } = await start([optionalEntry("/hooks/new", secret)]);
+  applier.announceStartup();
+  const polled = await applier.reapplyRouteFiles({ trigger: "poll" });
+
+  const output = JSON.stringify([applier.status(), records, polled]);
+  assertEquals(output.includes(secret), false);
 });

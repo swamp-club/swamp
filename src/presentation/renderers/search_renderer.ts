@@ -26,8 +26,10 @@ export interface SearchRenderer<E extends StreamEvent, T> extends Renderer<E> {
 
 export interface SearchRendererOptions {
   /**
-   * false prints a plain list; remote (`--server`) searches pass false because
-   * they never start the picker
+   * false prints a plain list: remote (`--server`) searches never start the
+   * picker, nor does a search whose stdout is not a terminal
    */
   interactive?: boolean;
+  /** the reply came over `--server`, so warnings never advise a local-only flag */
+  remote?: boolean;
 }

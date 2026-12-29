@@ -44,6 +44,7 @@ import {
 } from "../../../domain/datastore_v3/replica_verification.ts";
 import { DEFAULT_SNAPSHOT_INTERVAL_MS } from "../../../domain/datastore/datastore_config.ts";
 import { atomicWriteTextFile } from "../../persistence/atomic_write.ts";
+import { commitsDbGatePath } from "../commits_db_gate.ts";
 import type { V3ReplicaSetting } from "./replica_setting.ts";
 
 export function replicationDirName(commitsDbFile: string): string {
@@ -367,11 +368,17 @@ export function verifyTempPath(
 }
 
 export function verifyTempFiles(temp: string): string[] {
-  return [temp, `${temp}-wal`, `${temp}-shm`, `${temp}.tmp`];
+  return [
+    temp,
+    `${temp}-wal`,
+    `${temp}-shm`,
+    `${temp}.tmp`,
+    commitsDbGatePath(temp),
+  ];
 }
 
 const VERIFY_TEMP_NAME =
-  /^verify-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.db(-wal|-shm|\.tmp)?$/;
+  /^\.?verify-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.db(-wal|-shm|\.tmp|\.open)?$/;
 
 /**
  * only a new supervisor calls it, under the supervisor lock, so no check is
@@ -455,6 +462,48 @@ export async function readReplicaVerification(
   }
 }
 
+/**
+ * a bridged replica's checks run in swamp, beside the sidecar's own, and keep
+ * their verdict apart so the sidecar's check of the local replica never hides it
+ */
+export function bridgeVerificationPath(
+  paths: Pick<ReplicationPaths, "verify">,
+): string {
+  return join(dirname(paths.verify), "replica-verify-bridge.json");
+}
+
+export async function writeBridgeVerification(
+  paths: Pick<ReplicationPaths, "verify">,
+  verification: ReplicaVerification,
+): Promise<void> {
+  await atomicWriteTextFile(
+    bridgeVerificationPath(paths),
+    JSON.stringify(verification),
+  );
+}
+
+/** the sidecar's verdict, unless the bridge found the same or a newer lineage broken */
+export async function readEffectiveReplicaVerification(
+  paths: Pick<ReplicationPaths, "verify">,
+): Promise<ReplicaVerification | undefined> {
+  const own = await readReplicaVerification(paths);
+  let bridged: ReplicaVerification | undefined;
+  try {
+    bridged = parseReplicaVerification(
+      JSON.parse(await Deno.readTextFile(bridgeVerificationPath(paths))),
+    );
+  } catch {
+    bridged = undefined;
+  }
+  if (
+    bridged !== undefined && !bridged.ok &&
+    (own === undefined || bridged.lineageFence >= own.lineageFence)
+  ) {
+    return bridged;
+  }
+  return own;
+}
+
 export async function writeReplicaVerification(
   paths: Pick<ReplicationPaths, "verify">,
   verification: ReplicaVerification,
@@ -510,6 +559,11 @@ export function renderLitestreamConfig(
     // Only replication takes snapshots, so the restore config leaves it out.
     "snapshot:",
     `  interval: ${goMinutes(snapshotIntervalMs)}`,
+    // Litestream's defaults, written out so an upstream change cannot move them
+    "levels:",
+    "  - interval: 30s",
+    "  - interval: 5m",
+    "  - interval: 1h",
     ...databaseConfigLines(paths.commitsDb, replica, replicaPath),
   ].join("\n") + "\n";
 }

@@ -46,6 +46,8 @@ function makeManifest(
     datastores: [],
     reports: [],
     webhooks: [],
+    auditSinks: [],
+    eventSources: [],
     skills: [],
     apps: [],
     include: [],
@@ -74,6 +76,8 @@ async function makeHashInput(
     datastoreFilePaths: [],
     reportFilePaths: [],
     webhookFilePaths: [],
+    auditSinkFilePaths: [],
+    eventSourceFilePaths: [],
     workflowFilePaths: [],
     additionalFilePaths: [],
     binaryFilePaths: [],
@@ -155,6 +159,32 @@ Deno.test("computePackageCacheHash: a declared license joins the hash", async ()
     });
     assertNotEquals(mit, omitted);
     assertNotEquals(mit, apache);
+  } finally {
+    await Deno.remove(tmp, { recursive: true });
+  }
+});
+
+// pinned: a manifest without minSwampVersion keeps its hash, so cached
+// packages stay valid
+Deno.test("computePackageCacheHash: minSwampVersion joins the hash only when declared", async () => {
+  const tmp = await Deno.makeTempDir();
+  try {
+    const input = await makeHashInput(tmp);
+    const omitted = await computePackageCacheHash(input);
+    assertEquals(
+      omitted,
+      "f98ad53d69b8806b6a3ed87acd0400396bdc07ce32715a7d5dffe8cbff0a1eb7",
+    );
+    const declared = await computePackageCacheHash({
+      ...input,
+      manifest: { ...input.manifest, minSwampVersion: "20261211.120000.0" },
+    });
+    const later = await computePackageCacheHash({
+      ...input,
+      manifest: { ...input.manifest, minSwampVersion: "20261212.120000.0" },
+    });
+    assertNotEquals(declared, omitted);
+    assertNotEquals(declared, later);
   } finally {
     await Deno.remove(tmp, { recursive: true });
   }
@@ -684,5 +714,38 @@ Deno.test("computePackageCacheHash: exact pins, installed copies and zod keep an
     assertEquals(withGraph, without);
   } finally {
     await Deno.remove(tmp, { recursive: true });
+  }
+});
+
+Deno.test("ExtensionPackageCache: an entry the previous swamp wrote with a minSwampVersion guard record still reads as a hit", async () => {
+  const tmp = await Deno.makeTempDir();
+  try {
+    const cache = new ExtensionPackageCache(
+      join(tmp, "packages"),
+      "20261218.1",
+    );
+    const bytes = new Uint8Array([0x1f, 0x8b, 0x01]);
+    await cache.put("guarded", bytes, {
+      extensionName: "@example/test",
+      extensionVersion: "2026.01.01.0",
+      rubricVersion: 1,
+    });
+    const metadataPath = join(tmp, "packages", "guarded", "metadata.json");
+    const metadata = JSON.parse(await Deno.readTextFile(metadataPath));
+    await Deno.writeTextFile(
+      metadataPath,
+      JSON.stringify({
+        ...metadata,
+        minSwampVersionGuard: {
+          filled: { version: "20261217.162408.0", field: "transition.limit" },
+        },
+      }),
+    );
+    const hit = await cache.get("guarded");
+    assert(hit !== null);
+    assertEquals(hit.archiveBytes, bytes);
+    assertEquals(hit.metadata.extensionName, "@example/test");
+  } finally {
+    await Deno.remove(tmp, { recursive: true }).catch(() => {});
   }
 });

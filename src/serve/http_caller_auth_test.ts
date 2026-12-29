@@ -84,20 +84,31 @@ Deno.test("authenticateHttpCaller: a request without a bearer token is refused w
   assertEquals((await response.json()).code, "unauthorized");
 });
 
-Deno.test("authenticateHttpCaller: a token the server rejects is refused with 401 naming the reason", async () => {
-  const response = await authenticateHttpCaller(
-    request(`Bearer ${crypto.randomUUID()}`),
-    uniqueIp(),
-    {
-      authMode: "token",
-      authenticate: () =>
-        Promise.resolve({ ok: false, error: "gone", reason: "revoked" }),
-    },
-  );
-
-  assertInstanceOf(response, Response);
-  assertEquals(response.status, 401);
-  assertEquals((await response.json()).message, "Unauthorized: revoked");
+Deno.test("authenticateHttpCaller: every token refusal is the same 401, whatever the reason", async () => {
+  const replies: { status: number; body: string }[] = [];
+  for (
+    const reason of [
+      "no-definition",
+      "secret-mismatch",
+      "revoked",
+      "expired",
+      "invalid-format",
+    ] as const
+  ) {
+    const response = await authenticateHttpCaller(
+      request(`Bearer ${crypto.randomUUID()}`),
+      uniqueIp(),
+      {
+        authMode: "token",
+        authenticate: () =>
+          Promise.resolve({ ok: false, error: "refused", reason }),
+      },
+    );
+    assertInstanceOf(response, Response);
+    replies.push({ status: response.status, body: await response.text() });
+  }
+  for (const reply of replies) assertEquals(reply, replies[0]);
+  assertEquals(replies[0].status, 401);
 });
 
 Deno.test("authenticateHttpCaller: a valid token gives its principal, memberships and token identity", async () => {
@@ -297,11 +308,14 @@ const DASHBOARD_ORIGIN = "https://serve.test";
 
 function sessionStore(): DashboardSessionStore & {
   sessions: Map<string, DashboardSession>;
+  touched: string[];
   add(tokenName?: string): DashboardSession;
 } {
   const sessions = new Map<string, DashboardSession>();
+  const touched: string[] = [];
   return {
     sessions,
+    touched,
     add(tokenName = "laptop") {
       const id = crypto.randomUUID().replaceAll("-", "").padEnd(64, "0");
       const session: DashboardSession = {
@@ -317,6 +331,10 @@ function sessionStore(): DashboardSessionStore & {
     },
     create: () => Promise.reject(new Error("not used")),
     get: (id) => Promise.resolve(sessions.get(id) ?? null),
+    touch: (session) => {
+      touched.push(session.id);
+      return Promise.resolve();
+    },
     delete: (id) => {
       sessions.delete(id);
       return Promise.resolve();
@@ -366,6 +384,7 @@ Deno.test("authenticateHttpCaller: a dashboard session from its own origin gives
   );
 
   assertEquals(auth.asked, [session]);
+  assertEquals(store.touched, [session.id]);
   assertEquals((caller as HttpCaller).principal, "user:adam");
   assertEquals((caller as HttpCaller).token?.name, "laptop");
 });
@@ -392,6 +411,7 @@ Deno.test("authenticateHttpCaller: a dashboard session is refused without an Ori
     assertEquals((await response.json()).code, "forbidden");
   }
   assertEquals(auth.asked, []);
+  assertEquals(store.touched, []);
 });
 
 Deno.test("authenticateHttpCaller: an unknown dashboard session is refused with 401", async () => {
@@ -580,4 +600,63 @@ Deno.test("authenticateHttpCaller: a request that presents no credential does no
     await response.body?.cancel();
   }
   assertEquals(checkIpBurst(ip).allowed, true);
+});
+
+Deno.test("authenticateHttpCaller: while this node cannot check a credential, a dashboard session is answered not_ready and kept", async () => {
+  resetRateLimitState();
+  const store = sessionStore();
+  const session = store.add();
+  const auth = sessionAuth(store, {
+    ok: false,
+    error: "Authentication failed",
+    reason: "no-definition",
+  });
+  for (let attempt = 0; attempt < 7; attempt++) {
+    const response = await authenticateHttpCaller(
+      cookieRequest(session.id, DASHBOARD_ORIGIN),
+      "203.0.113.9",
+      {
+        authMode: "token",
+        authenticate: rejectBearer,
+        dashboardSession: auth,
+        authorizes: () => false,
+      },
+    );
+    assertInstanceOf(response, Response);
+    assertEquals(response.status, 503);
+    assertEquals((await response.json()).code, "not_ready");
+  }
+  assertEquals(auth.asked, []);
+  assertEquals(store.sessions.has(session.id), true);
+});
+
+Deno.test("authenticateHttpCaller: not_ready refusals charge neither the IP burst nor the token's failed attempts", async () => {
+  resetRateLimitState();
+  const ip = "203.0.113.10";
+  let authorizing = false;
+  const deps = {
+    authMode: "token",
+    authenticate: () =>
+      Promise.resolve<ServerTokenAuthResult>({
+        ok: false,
+        error: "Authentication failed",
+        reason: "secret-mismatch",
+      }),
+    authorizes: () => authorizing,
+  };
+  const req = () =>
+    new Request("https://serve.test/api/v1/request", {
+      method: "POST",
+      headers: { authorization: "Bearer member.wrong" },
+    });
+  // one past the IP burst of 50
+  for (let attempt = 0; attempt < 51; attempt++) {
+    const refused = await authenticateHttpCaller(req(), ip, deps);
+    assertInstanceOf(refused, Response);
+    assertEquals(refused.status, 503);
+  }
+  authorizing = true;
+  const checked = await authenticateHttpCaller(req(), ip, deps);
+  assertInstanceOf(checked, Response);
+  assertEquals(checked.status, 401);
 });

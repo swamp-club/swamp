@@ -37,6 +37,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkflowScheduleResumeResponse } from "../../serve/protocol.ts";
+import { WorkflowScheduleResumeReplySchema } from "../../serve/reply_schemas.ts";
 import { localWorkflowScheduleDeps } from "./workflow_schedule_deps.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -75,6 +76,7 @@ export const workflowScheduleResumeCommand = withRemoteOptions(
         type: "workflow.schedule.resume",
         payload: { workflowIdOrName },
       },
+      WorkflowScheduleResumeReplySchema,
     );
     renderWorkflowScheduleResume(cliCtx.outputMode, response.data);
     return;

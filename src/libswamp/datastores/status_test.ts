@@ -17,10 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { assertCompletes, collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
 import {
+  configResourceOf,
   createDatastoreStatusDeps,
   datastoreStatus,
   type DatastoreStatusDeps,
@@ -30,6 +31,10 @@ import {
 } from "./status.ts";
 import type { DatastoreConfig } from "../../domain/datastore/datastore_config.ts";
 import { Commit } from "../../domain/datastore_v3/commit.ts";
+import {
+  parseResourceSelector,
+  resourceSelectorMatches,
+} from "../../domain/access/resource_selector.ts";
 import { opFromJSON } from "../../domain/datastore_v3/op.ts";
 import { partitionOf } from "../../domain/datastore_v3/partition_key.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
@@ -136,7 +141,7 @@ Deno.test("datastoreStatus: includes exclude patterns", async () => {
 Deno.test("datastoreStatus: a v3 datastore reports its format and commit log", async () => {
   const deps = makeDeps({
     describeCommitLog: () =>
-      Promise.resolve({ storedCommits: 7, compactedThrough: 2 }),
+      Promise.resolve({ storedCommits: 7, compactedThrough: 2, headCursor: 9 }),
   });
   const events = await collect<DatastoreStatusEvent>(
     datastoreStatus(createLibSwampContext(), deps),
@@ -149,6 +154,7 @@ Deno.test("datastoreStatus: a v3 datastore reports its format and commit log", a
   assertEquals(completed.data.commitLog, {
     storedCommits: 7,
     compactedThrough: 2,
+    headCursor: 9,
   });
 });
 
@@ -244,6 +250,64 @@ Deno.test("datastoreStatus: lists serve's quarantined changes and says when acce
     assertEquals(event.data.quarantine, [change]);
     assertEquals(event.data.quarantineTruncated, true);
   }
+});
+
+Deno.test("configResourceOf: names each kind as a grant takes it, matching what serve checks (swamp-club#6579)", () => {
+  for (
+    const [kind, checked] of [
+      ["behavior", "model"],
+      ["workflow", "workflow"],
+      ["vault", "vault"],
+    ] as const
+  ) {
+    const selector = parseResourceSelector(
+      configResourceOf({ kind, name: "web" }),
+    );
+    assertEquals(selector.kind, checked);
+    assert(resourceSelectorMatches(selector, "web"));
+  }
+});
+
+Deno.test("outboxEntryStatusesOf: data queued under a behavior not created yet names the create it waits for (swamp-club#6579)", async () => {
+  const data = fixtureCommit({
+    seq: 1,
+    txnId: "44444444-4444-4444-8444-444444444444",
+    ops: await saveOps({ name: "out", version: 1 }),
+  });
+  const { identity } = data.partition;
+  assert(identity.kind === "model");
+  const create = Commit.create({
+    seq: 1,
+    partition: partitionOf({ kind: "definition", id: identity.id }),
+    namespace: "",
+    txnId: "55555555-5555-4555-8555-555555555555",
+    writer: { host: "h", pid: 1, instance: "i" },
+    at: "2026-10-30T12:00:00.000Z",
+    ops: [
+      await opFromJSON({
+        kind: "put",
+        intent: {
+          kind: "auto-definition.save",
+          autoDefinition: { id: identity.id },
+        },
+        key: "auto-definitions/aws/ec2/probe.yaml",
+        inline: btoa("name: probe"),
+      }),
+    ],
+  });
+  const entry = (commit: Commit, sequence: number) => ({
+    commit,
+    sequence,
+    unitId: "u",
+    createdAt: Date.parse("2026-10-30T12:00:00.000Z"),
+    base: { seq: 0, txnId: undefined },
+    state: "offline" as const,
+  });
+  assertEquals(
+    outboxEntryStatusesOf([entry(create, 1), entry(data, 2)])
+      .map(({ txnId, waitsFor }) => [txnId, waitsFor]),
+    [[create.txnId, undefined], [data.txnId, create.txnId]],
+  );
 });
 
 Deno.test("outboxEntryStatusesOf: lists kept entries only, and quarantineStatusOf names the author (swamp-club#4195)", async () => {

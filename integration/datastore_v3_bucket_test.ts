@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { CustomDatastoreConfig } from "../src/domain/datastore/datastore_config.ts";
+import { V3HostingUnsupportedError } from "../src/domain/datastore/v3_hosting.ts";
 import { logBucketWriteRetriesAt } from "../src/infrastructure/datastore_v3/bucket_write_retry.ts";
 import "../src/domain/models/models.ts";
 import { readModelStateDir } from "../src/infrastructure/datastore_v3/record_path_guard.ts";
@@ -35,6 +37,8 @@ import {
   type InMemoryRemote,
 } from "../packages/testing/in_memory_remote.ts";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
+import { waitFor } from "@swamp-club/swamp-testing";
+import { serveRunPublisher } from "../src/serve/run_publisher.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { withSpan } from "../src/infrastructure/tracing/tracer.ts";
 import {
@@ -63,8 +67,13 @@ import {
 } from "../src/domain/datastore/datastore_format.ts";
 import { datastoreTypeRegistry } from "../src/domain/datastore/datastore_type_registry.ts";
 import type { DatastoreProvider } from "../src/domain/datastore/datastore_provider.ts";
+import type { WritableDatastoreControlPlaneStore } from "../src/domain/datastore/control_plane_store.ts";
+import {
+  type ControlPlaneRequest,
+  countingControlPlane,
+} from "../src/infrastructure/datastore_v3/counting_control_plane_test_helpers.ts";
 import type { V3ReplicaTarget } from "../src/domain/datastore/replica_target.ts";
-import { V3_BUCKET_MIN_EXTENSION_VERSION } from "../src/domain/datastore/v3_hosting.ts";
+import { V3_HOSTING_MEMBERS } from "../src/domain/datastore/v3_hosting.ts";
 import {
   V3_STORAGE_UNREACHABLE_CODE,
   WriterFencedError,
@@ -93,6 +102,7 @@ import { createMigrateIndexDeps } from "../src/libswamp/datastores/migrate_index
 import { collect } from "../src/libswamp/testing.ts";
 import { registerTestDatastoreType } from "../src/infrastructure/testing/test_datastore_type.ts";
 import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
+import { ProcessRuntime } from "../src/infrastructure/runtime/process_runtime.ts";
 import { RepoMarkerRepository } from "../src/infrastructure/persistence/repo_marker_repository.ts";
 import { swampPath } from "../src/infrastructure/persistence/paths.ts";
 import { datastoreWriterLeaseStore } from "../src/infrastructure/datastore_v3/datastore_writer_lease_store.ts";
@@ -102,6 +112,7 @@ import {
 } from "../src/infrastructure/datastore_v3/v3_datastore_binding.ts";
 import {
   closeV3Datastores,
+  confirmV3CommandReplicated,
   confirmV3Replicated,
   holdV3Writer,
   v3DatastoreConfigOf,
@@ -127,7 +138,11 @@ import { setV3RestoreWatchForTesting } from "../src/infrastructure/datastore_v3/
 import { CATCH_UP_UNREACHABLE_CODE } from "../src/domain/datastore_v3/read_model.ts";
 import { inspectV3KeptLineages } from "../src/infrastructure/datastore_v3/v3_content_inspection.ts";
 import { V3_REPLICA_ENV } from "../src/infrastructure/datastore_v3/litestream/replica_setting.ts";
-import { replicationPathsFor } from "../src/infrastructure/datastore_v3/litestream/replication_files.ts";
+import {
+  readEffectiveReplicaVerification,
+  replicationPathsFor,
+} from "../src/infrastructure/datastore_v3/litestream/replication_files.ts";
+import type { ReplicatorTimings } from "../src/infrastructure/datastore_v3/litestream/litestream_replicator.ts";
 import {
   localProcess,
   setLocalProcessForTesting,
@@ -165,23 +180,50 @@ function createBucket(
     readonly replicaPaths?: boolean;
     readonly namespaces?: () => string[];
     readonly replicaTarget?: V3ReplicaTarget;
+    /** no replicaTarget() or replicaPaths(): core ships the replica through storage() */
+    readonly bridged?: boolean;
+    readonly holdsV2Data?: () => Promise<boolean>;
     readonly mutationRateLimit?: InMemoryMutationRateLimit;
+    /** every datastore-wide control-plane store the provider hands out */
+    readonly wrapControlPlane?: (
+      store: WritableDatastoreControlPlaneStore,
+    ) => WritableDatastoreControlPlaneStore;
   } = {},
 ): Bucket & { dispose(): void } {
   const remote = createInMemoryRemote({
     controlPlane: true,
     storage: true,
-    replicaTarget: options.replicaTarget ??
-      { type: "s3", bucket: "team-bucket", prefix: "" },
-    replicaPaths: options.replicaPaths ?? true,
+    ...(options.bridged === true ? {} : {
+      replicaTarget: options.replicaTarget ??
+        { type: "s3", bucket: "team-bucket", prefix: "" },
+      replicaPaths: options.replicaPaths ?? true,
+    }),
     ...(options.mutationRateLimit !== undefined
       ? { mutationRateLimit: options.mutationRateLimit }
       : {}),
   });
-  const type = registerTestDatastoreType(remote, {
-    datastoreWideLease: true,
-    listNamespaces: () => Promise.resolve(options.namespaces?.() ?? []),
-  });
+  const wrap = options.wrapControlPlane;
+  const type = registerTestDatastoreType(
+    wrap === undefined ? remote : {
+      connect: (...args) => remote.connect(...args),
+      datastoreControlPlaneStore: () =>
+        wrap(remote.datastoreControlPlaneStore!()),
+      storage: () => remote.storage!(),
+      ...(remote.replicaTarget
+        ? { replicaTarget: () => remote.replicaTarget!() }
+        : {}),
+      ...(remote.replicaPaths
+        ? { replicaPaths: () => remote.replicaPaths!() }
+        : {}),
+    },
+    {
+      datastoreWideLease: true,
+      listNamespaces: () => Promise.resolve(options.namespaces?.() ?? []),
+      ...(options.holdsV2Data !== undefined
+        ? { holdsV2Data: options.holdsV2Data }
+        : {}),
+    },
+  );
   return {
     remote,
     typeName: type.typeName,
@@ -490,7 +532,7 @@ Deno.test({
 
 Deno.test({
   name:
-    "v3 bucket: setup refuses an extension without the v3 capabilities, naming the minimum version, and writes nothing (swamp-club#3534)",
+    "v3 bucket: setup refuses an extension without the v3 capabilities, naming what v3 needs, and writes nothing (swamp-club#3534)",
   ignore: Deno.build.os === "windows",
   async fn() {
     await withRoot(async (root, bucket) => {
@@ -499,7 +541,7 @@ Deno.test({
       const before = await Deno.readTextFile(join(repoDir, ".swamp.yaml"));
       const message = errorOf(await setupBucket(repoDir, bucket)) ?? "";
       assertStringIncludes(message, "replicaPaths()");
-      assertStringIncludes(message, V3_BUCKET_MIN_EXTENSION_VERSION);
+      assertStringIncludes(message, V3_HOSTING_MEMBERS.join(", "));
       assertEquals(bucket.remote.controlPlaneRecords().size, 0);
       assertEquals(
         await Deno.readTextFile(join(repoDir, ".swamp.yaml")),
@@ -890,24 +932,42 @@ Deno.test({
   },
 });
 
+/** runs `body` as a swamp command of its own process would */
+type AsCommand = <T>(body: () => Promise<T>) => Promise<T>;
+
 async function withSidecar(
   root: string,
-  fn: () => Promise<void>,
-  options: { readonly providerReplica?: boolean } = {},
+  fn: (asCommand: AsCommand) => Promise<void>,
+  options: {
+    readonly providerReplica?: boolean;
+    readonly timings?: Partial<ReplicatorTimings>;
+  } = {},
 ): Promise<void> {
   const started = new Set<number>();
-  setV3ReplicationForTesting({
-    processes: {
-      ...hostLitestreamProcesses,
-      launch: (launch) => {
-        const pid = hostLitestreamProcesses.launch(launch);
-        started.add(pid);
-        return pid;
+  const replicate = () =>
+    setV3ReplicationForTesting({
+      processes: {
+        ...hostLitestreamProcesses,
+        launch: (launch) => {
+          const pid = hostLitestreamProcesses.launch(launch);
+          started.add(pid);
+          return pid;
+        },
       },
-    },
-    privateRoot: join(root, "priv"),
-    timings: TEST_TIMINGS,
-  }, { syncDeadlineMs: 10_000 });
+      privateRoot: join(root, "priv"),
+      timings: { ...TEST_TIMINGS, ...options.timings },
+    }, { syncDeadlineMs: 10_000 });
+  replicate();
+  const asCommand: AsCommand = (body) =>
+    new ProcessRuntime(`command-${crypto.randomUUID()}`).run(async () => {
+      replicate();
+      try {
+        return await body();
+      } finally {
+        await closeV3Datastores().catch(() => {});
+        setV3ReplicationForTesting(undefined);
+      }
+    });
   try {
     await withMockedEnv(
       {
@@ -915,7 +975,7 @@ async function withSidecar(
           ? undefined
           : JSON.stringify({ type: "file", path: join(root, "replica") }),
       },
-      fn,
+      () => fn(asCommand),
     );
   } finally {
     await closeV3Datastores().catch(() => {});
@@ -1007,6 +1067,75 @@ async function recordsIn(repoDir: string, subdir: string): Promise<string[]> {
   return names.sort();
 }
 
+/** a command's control-plane requests, as "op key" lines in the order made */
+function requestsOf(
+  requests: readonly ControlPlaneRequest[],
+  from: number,
+): string[] {
+  return requests.slice(from).map((request) => `${request.op} ${request.key}`);
+}
+
+Deno.test({
+  name:
+    "v3 bucket: a writing command's hold and a reading command each make a pinned set of control-plane requests (swamp-club#5213)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    const requests: ControlPlaneRequest[] = [];
+    await withRoot(async (root, bucket) => {
+      const first = join(root, "first");
+      await initRepo(first);
+      assertEquals(errorOf(await setupBucket(first, bucket)), undefined);
+      await withSidecar(root, async (asCommand) => {
+        await asCommand(() => writeIn(first, 1));
+        await asCommand(() => writeIn(first, 1));
+        const writeFrom = requests.length;
+        await asCommand(() => writeIn(first, 1));
+        const write = requestsOf(requests, writeFrom);
+        const readFrom = requests.length;
+        assertEquals(await asCommand(() => restoredCommits(first)), 3);
+        const read = requestsOf(requests, readFrom);
+        assertEquals(write, [
+          // the marker and the waiter queue are read alongside the lease
+          "get datastore-format",
+          "list writer/",
+          "list writer-queue/",
+          "get writer/fence-000000000002",
+          "get writer/released-000000000002",
+          "putIfAbsent writer/fence-000000000003",
+          "list writer/",
+          "put writer/heartbeat-000000000003",
+          // the prune deletes what the lease check listed
+          "delete writer/fence-000000000001",
+          "delete writer/released-000000000001",
+          // the copy refresh reads the registry under the lease
+          "list lineage/",
+          "get lineage/000000000001/started.json",
+          "get lineage/000000000001/confirmed.json",
+          "get lineage/000000000001/head-000000000002.json",
+          // the lineage step only lists it
+          "list lineage/",
+          "get datastore-format",
+          // the confirmation the registry holds is not asked for again
+          "put lineage/000000000001/head-000000000003.json",
+          "list writer/",
+          "putIfAbsent writer/released-000000000003",
+          "delete writer/heartbeat-000000000003",
+        ]);
+        assertEquals(read, [
+          "get datastore-format",
+          "list lineage/",
+          "get lineage/000000000001/started.json",
+          "get lineage/000000000001/confirmed.json",
+          "get lineage/000000000001/head-000000000003.json",
+          "get datastore-format",
+        ]);
+      });
+    }, {
+      wrapControlPlane: (store) => countingControlPlane(store, requests).store,
+    });
+  },
+});
+
 async function restoredCommits(repoDir: string): Promise<number> {
   await requireInitializedRepoReadOnly({ repoDir, outputMode: "json" });
   const { datastoreConfig } = await resolveDatastoreForRepo(repoDir);
@@ -1049,6 +1178,170 @@ Deno.test({
     });
   },
 });
+
+Deno.test({
+  name:
+    "v3 bucket: a datastore with no replica target replicates through its storage: write, clone, restore, take over, and the first restores (swamp-club#5635)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withRoot(async (root, bucket) => {
+      const first = join(root, "first");
+      await initRepo(first);
+      assertEquals(errorOf(await setupBucket(first, bucket)), undefined);
+      const second = join(root, "second");
+      await cloneRepo(first, second);
+      await withSidecar(root, async () => {
+        await writeIn(first, 2);
+        assertEquals(await restoredCommits(second), 2);
+        await writeIn(second, 1);
+        assertEquals(await restoredCommits(first), 3);
+      }, { providerReplica: true });
+      const keys = [...bucket.remote.controlPlaneRecords().keys()];
+      assert(
+        keys.some((key) => key.startsWith("_control/replica/lineages/")),
+        "the replica's files are recorded in the control plane",
+      );
+      assert(keys.includes("_control/replica/identity"));
+      const replicaChunks = [];
+      for await (
+        const chunk of bucket.remote.storage!().list(
+          "_replica",
+          AbortSignal.timeout(5_000),
+        )
+      ) {
+        replicaChunks.push(chunk);
+      }
+      assert(replicaChunks.length > 0, "the replica's bytes are in storage");
+      assertEquals(
+        [...bucket.remote.files().keys()].filter((key) =>
+          key.includes("_litestream/")
+        ),
+        [],
+        "nothing wrote to the bucket directly",
+      );
+    }, { bridged: true });
+  },
+});
+
+Deno.test({
+  name:
+    "v3 bucket: a write whose replica cannot be stored through the extension is unconfirmed, and its commits ship with the next write (swamp-club#5635)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    let refuse = false;
+    await withRoot(async (root, bucket) => {
+      const first = join(root, "first");
+      await initRepo(first);
+      assertEquals(errorOf(await setupBucket(first, bucket)), undefined);
+      const second = join(root, "second");
+      await cloneRepo(first, second);
+      await withSidecar(root, async () => {
+        await writeIn(first, 1);
+        refuse = true;
+        const error = await assertRejects(() => writeIn(first, 1));
+        assertStringIncludes(
+          String((error as Error).message),
+          "could not be stored through the datastore extension",
+        );
+        refuse = false;
+        await writeIn(first, 1);
+        assertEquals(await restoredCommits(second), 3);
+      }, { providerReplica: true });
+    }, {
+      bridged: true,
+      wrapControlPlane: (store) => ({
+        ...store,
+        get: (key, options) => store.get(key, options),
+        list: (prefix) => store.list(prefix),
+        putIfAbsent: (key, data) => store.putIfAbsent(key, data),
+        delete: (key) => store.delete(key),
+        put: (key, data) =>
+          refuse && key.startsWith("replica/lineages/")
+            ? Promise.reject(new Error("the store is unavailable"))
+            : store.put(key, data),
+      }),
+    });
+  },
+});
+
+/**
+ * a write that syncs while it still holds the datastore and keeps it until the
+ * bridge's check has a verdict: a close stops a check still running
+ */
+async function writeUntilBridgeVerdict(root: string, repoDir: string) {
+  await requireInitializedRepo({ repoDir, outputMode: "json" });
+  try {
+    const { datastoreConfig } = await resolveDatastoreForRepo(repoDir);
+    const location = await v3DatastoreConfigOf(repoDir, datastoreConfig);
+    await commitThrough(repoDir, location, 1);
+    await flushDatastoreSync();
+    const paths = await replicationPathsFor(
+      v3CommitsDbPath(location.path, repoDir),
+      join(root, "priv"),
+    );
+    await confirmV3CommandReplicated();
+    let verdict: Awaited<ReturnType<typeof readEffectiveReplicaVerification>>;
+    await waitFor(
+      async () => {
+        verdict = await readEffectiveReplicaVerification(paths);
+        return verdict?.ok === false;
+      },
+      "the bridge's check to find the damage",
+      { timeoutMs: 30_000 },
+    );
+    return verdict;
+  } finally {
+    await closeV3Datastores();
+  }
+}
+
+for (
+  const [damage, found] of [
+    ["deleted", "missing chunks in storage"],
+    ["corrupted", "missing or damaged in storage"],
+  ] as const
+) {
+  Deno.test({
+    name:
+      `v3 bucket: a bridged replica chunk ${damage} in the extension's storage is found by the writer's own check, and the lineage restarts so a clone restores every commit (swamp-club#5658)`,
+    ignore: SIDECAR_TESTS_IGNORED,
+    async fn() {
+      await withRoot(async (root, bucket) => {
+        const first = join(root, "first");
+        await initRepo(first);
+        assertEquals(errorOf(await setupBucket(first, bucket)), undefined);
+        const second = join(root, "second");
+        await cloneRepo(first, second);
+        await withSidecar(root, async () => {
+          await writeIn(first, 1);
+          const storage = bucket.remote.storage!();
+          const signal = AbortSignal.timeout(5_000);
+          for await (const chunk of storage.list("_replica", signal)) {
+            if (damage === "deleted") {
+              await storage.delete("_replica", chunk.sha256, signal);
+            } else {
+              await storage.put(
+                "_replica",
+                chunk.sha256,
+                new TextEncoder().encode("not these bytes"),
+                signal,
+              );
+            }
+            break;
+          }
+          const verdict = await writeUntilBridgeVerdict(root, first);
+          assertEquals(verdict?.ok, false, JSON.stringify(verdict));
+          assertStringIncludes(verdict?.error ?? "", found);
+          await writeIn(first, 1);
+          assertEquals(await restoredCommits(second), 3);
+        }, {
+          providerReplica: true,
+          timings: { verifyIntervalMs: 0, bridgeFullVerifyIntervalMs: 0 },
+        });
+      }, { bridged: true });
+    },
+  });
+}
 
 Deno.test({
   name:
@@ -1111,6 +1404,17 @@ Deno.test({
             findSpan(spans, "swamp.datastore.v3.restore.attempt")
               .attributes["swamp.datastore.v3.restore_outcome"],
             "ok",
+          );
+          const install = findSpan(spans, "swamp.datastore.v3.restore.install");
+          assertEquals(
+            install.attributes["swamp.datastore.v3.install_method"],
+            "link",
+          );
+          assert(
+            isChildOf(
+              findSpan(spans, "swamp.datastore.v3.restore.compare"),
+              install,
+            ),
           );
           const catchUps = spans.filter((span) =>
             span.name === "swamp.datastore.v3.readmodel.catchup" &&
@@ -1421,6 +1725,60 @@ Deno.test({
   },
 });
 
+Deno.test({
+  name:
+    "v3 bucket: a run of short steps is slowed to GCS's per-object mutation rate, and every step's start is published (swamp-club#6492)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    const steps = 6;
+    const clock = phasedClock();
+    await withRoot(async (root, bucket) => {
+      const repoDir = join(root, "repo");
+      await initRepo(repoDir);
+      assertEquals(errorOf(await setupBucket(repoDir, bucket)), undefined);
+      const follower = join(root, "follower");
+      await cloneRepo(repoDir, follower);
+      await withSidecar(root, async () => {
+        await writeIn(repoDir, 1);
+        const { repoContext } = await requireInitializedRepo({
+          repoDir,
+          outputMode: "json",
+        });
+        const { datastoreConfig } = await resolveDatastoreForRepo(repoDir);
+        const location = await v3DatastoreConfigOf(repoDir, datastoreConfig);
+        await holdV3Writer(location, repoDir, { retakeLost: true });
+        const publisher = await serveRunPublisher(
+          repoDir,
+          repoContext,
+          datastoreConfig,
+        );
+        assert(publisher !== undefined, "a bucket datastore publishes");
+        clock.enforce();
+        for (let step = 0; step < steps; step++) {
+          await commitThrough(repoDir, location, 1);
+          await publisher.published();
+        }
+        const heads = bucket.remote.mutations().filter((m) =>
+          HEAD_KEY.test(m.key)
+        );
+        const refused = heads.filter((m) => m.refused);
+        assert(refused.length > 0, "the bucket refused no head write");
+        const late = refused.filter((m) => m.at - refused[0].at > 3_000);
+        assertEquals(late, [], `${refused.length} refused head writes`);
+        await closeV3Datastores();
+        clock.stop();
+        assertEquals(await restoredCommits(follower), 1 + steps);
+      });
+    }, {
+      mutationRateLimit: {
+        intervalMs: 1_000,
+        provider: "gcs",
+        now: clock.now,
+      },
+    });
+  },
+});
+
 async function headRefused(
   clock: ReturnType<typeof phasedClock>,
   captured: LogRecord[],
@@ -1478,7 +1836,8 @@ async function headRefused(
     const retries = lines.filter(([level]) => level === "info");
     const failures = lines.filter(([level]) => level === "warning");
     assert(retries.length > 0, "no retry was logged");
-    assertEquals(failures.length, 1);
+    // a round failed by a rate-limited head is tried once more
+    assertEquals(failures.length, 2);
     assertStringIncludes(failures[0][1], "bucket_write_rate_limited");
     assertStringIncludes(failures[0][1], "head-");
   }
@@ -1968,3 +2327,163 @@ for (
     },
   });
 }
+
+Deno.test({
+  name:
+    "v3 bucket: setup leaves the repo's own .swamp/_control to serve's import, and refuses keys in an outside datastore's plane (swamp-club#5574)",
+  ignore: Deno.build.os === "windows",
+  async fn() {
+    await withRoot(async (root, bucket) => {
+      const repoDir = join(root, "repo");
+      await initRepo(repoDir);
+      const own = swampPath(repoDir, "_control", "dashboard-sessions", "s1");
+      await Deno.mkdir(dirname(own), { recursive: true });
+      await Deno.writeTextFile(own, "{}");
+      const outside = join(root, "outside");
+      const key = join(outside, "_control", "waits", "w1.json");
+      await Deno.mkdir(dirname(key), { recursive: true });
+      await Deno.writeTextFile(key, "{}");
+      assertStringIncludes(
+        errorOf(
+          await setupBucket(repoDir, bucket, {
+            outgoingDatastorePath: outside,
+          }),
+        ) ?? "",
+        "_control holds 1 control-plane keys (waits/w1.json)",
+      );
+    });
+    await withRoot(async (root, bucket) => {
+      const repoDir = join(root, "repo");
+      await initRepo(repoDir);
+      const own = swampPath(repoDir, "_control", "dashboard-sessions", "s1");
+      await Deno.mkdir(dirname(own), { recursive: true });
+      await Deno.writeTextFile(own, "{}");
+      assertEquals(errorOf(await setupBucket(repoDir, bucket)), undefined);
+    });
+  },
+});
+
+Deno.test("v3 bucket: opening a datastore whose extension cannot host v3 refuses before anything is written to it, naming what v3 needs (swamp-club#5658)", async () => {
+  // no sidecar runs here, so the system temp directory serves on every OS
+  const root = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "swamp-v3-unhosted-" }),
+  );
+  // a control plane and a lease, but no storage(): not a v3 host
+  const remote = createInMemoryRemote({ controlPlane: true });
+  const type = registerTestDatastoreType(remote, { datastoreWideLease: true });
+  try {
+    const repoDir = join(root, "repo");
+    await initRepo(repoDir);
+    await assertRejects(
+      () =>
+        v3DatastoreConfigOf(repoDir, {
+          type: type.typeName,
+          config: {},
+          format: 3,
+        } as CustomDatastoreConfig),
+      V3HostingUnsupportedError,
+      "storage()",
+    );
+    assertEquals(
+      [...remote.controlPlaneRecords().keys()].filter((key) =>
+        key.includes("replica/")
+      ),
+      [],
+      "no replica identity was written",
+    );
+  } finally {
+    resetV3BucketBindingsForTesting();
+    type.dispose();
+    await Deno.remove(root, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test({
+  name:
+    "v3 bucket: with no --format, a bridged extension gets v3 for a repository with no data, v2 with the migrate-v3 warning for one with data, and v2 when it holds v2 data (swamp-club#5652)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  sanitizeResources: false,
+  sanitizeOps: false,
+  async fn() {
+    const cases: [
+      string,
+      Parameters<typeof createBucket>[0],
+      ((repoDir: string) => Promise<void>) | undefined,
+      2 | 3,
+      string | undefined,
+    ][] = [
+      ["no data", { bridged: true }, undefined, 3, undefined],
+      [
+        "records in the repo",
+        { bridged: true },
+        async (repoDir) => {
+          const record = swampPath(repoDir, "data", "some", "record.yaml");
+          await Deno.mkdir(dirname(record), { recursive: true });
+          await Deno.writeTextFile(record, "x: 1\n");
+        },
+        2,
+        "swamp datastore migrate-v3",
+      ],
+      [
+        "v2 data in the extension",
+        { bridged: true, holdsV2Data: () => Promise.resolve(true) },
+        undefined,
+        2,
+        undefined,
+      ],
+    ];
+    for (const [name, options, seed, format, warning] of cases) {
+      // a v2 setup pushes the repo's records, so withRoot's no-v2-sync check
+      // does not apply
+      const root = await Deno.realPath(
+        await Deno.makeTempDir({ dir: "/tmp", prefix: "swamp-v3-default-" }),
+      );
+      const bucket = createBucket(options);
+      try {
+        const repoDir = join(root, "repo");
+        await initRepo(repoDir);
+        await seed?.(repoDir);
+        const events = await setupBucket(repoDir, bucket, {
+          format: undefined,
+          defaultV3: true,
+        });
+        const last = events.at(-1);
+        assertEquals(
+          last?.kind,
+          "completed",
+          `${name}: ${JSON.stringify(last)}`,
+        );
+        assertEquals(
+          last?.kind === "completed" ? last.data.format ?? 2 : undefined,
+          format,
+          name,
+        );
+        const warnings = events
+          .filter((e) => e.kind === "warning")
+          .map((e) => e.kind === "warning" ? e.data.message : "");
+        if (warning === undefined) {
+          assertEquals(
+            warnings.filter((w) => w.includes("migrate-v3")),
+            [],
+            name,
+          );
+        } else {
+          assert(
+            warnings.some((w) => w.includes(warning)),
+            `${name}: ${warnings}`,
+          );
+        }
+        const marker = await bucket.remote.datastoreControlPlaneStore!().get(
+          "datastore-format",
+          { signal: AbortSignal.timeout(5_000) },
+        );
+        assertEquals(marker !== null, format === 3, `${name}: v3 marker`);
+      } finally {
+        await closeV3Datastores().catch(() => {});
+        resetV3BucketBindingsForTesting();
+        bucket.dispose();
+        await Deno.remove(root, { recursive: true }).catch(() => {});
+      }
+    }
+  },
+});

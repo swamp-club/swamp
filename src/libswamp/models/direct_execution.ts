@@ -68,11 +68,35 @@ import {
   sensitiveGlobalArgPaths,
   withheldSensitiveTextLine,
 } from "../../domain/models/sensitive_field_extractor.ts";
+import {
+  type CreationTags,
+  creationTagsRefusal,
+  unheldCreationTags,
+} from "../../domain/models/creation_tags.ts";
 import { DefaultModelValidationService } from "../../domain/models/validation_service.ts";
+import {
+  jsonSuffixedInputBase,
+  jsonSuffixHint,
+} from "../../domain/inputs/input_validation_service.ts";
 import type { SwampError } from "../errors.ts";
-import { validationFailed, wordedSwampError } from "../errors.ts";
+import {
+  DEFINITION_NAME_TAKEN_CODE,
+  DefinitionNameTakenError,
+  MAX_CREATE_ATTEMPTS,
+} from "../../domain/definitions/definition_name_taken.ts";
+import type { UnreadableDefinitionsLookup } from "../unreadable_definitions.ts";
+import {
+  behaviorOrphaned,
+  validationFailed,
+  wordedSwampError,
+} from "../errors.ts";
+import type { RecordedDataOwner } from "../../domain/data/data_query_service.ts";
 import { wordedText } from "../../domain/behavior_wording.ts";
-import { FileLock } from "../../infrastructure/persistence/file_lock.ts";
+import {
+  AUTO_DEFINITION_LOCK_RETRY_INTERVAL_MS,
+  autoDefinitionLockKey,
+  createAutoDefinitionLock,
+} from "../../infrastructure/persistence/auto_definition_lock.ts";
 import { LockTimeoutError } from "../../domain/datastore/distributed_lock.ts";
 import {
   observeDiagnosticPhase,
@@ -86,8 +110,32 @@ export interface DirectExecutionDeps {
   getModelDef: (
     type: ModelType,
   ) => ModelDefinition | undefined | Promise<ModelDefinition | undefined>;
-  saveDefinition: (type: ModelType, definition: Definition) => Promise<void>;
+  /**
+   * `creates` is true for a definition no lookup found: it goes to the
+   * repository's saveCreated, which throws DefinitionNameTakenError when
+   * another checkout's create won
+   */
+  saveDefinition: (
+    type: ModelType,
+    definition: Definition,
+    creates: boolean,
+  ) => Promise<void>;
   getDefinitionPath: (type: ModelType, id: string) => string;
+  /** absent, a global argument the run leaves out keeps its stored value */
+  isAutoDefinition?: (
+    definition: Definition,
+    type: ModelType,
+  ) => Promise<boolean>;
+  /** false on a v3 datastore, where reconnect refuses */
+  orphansReconnectable?: boolean;
+  /** true once the lookup could not reach the datastore */
+  datastoreUnchecked?: () => boolean;
+  unreadableDefinitions?: UnreadableDefinitionsLookup;
+  /** absent where no catalog is at hand; a create then checks nothing */
+  findOrphanedOwners?: (
+    name: string,
+    type: ModelType,
+  ) => Promise<readonly RecordedDataOwner[]>;
 }
 
 export interface RoutedInputs {
@@ -105,6 +153,7 @@ export type DirectExecutionResult =
     definitionPath: string;
     routedInputs: RoutedInputs;
     globalArgsUpdated?: boolean;
+    unheldTags?: string[];
     /**
      * Raw text of every expression in the definition as it was stored on
      * disk, before any caller-supplied global arguments were applied. Empty
@@ -163,10 +212,18 @@ export function routeInputsBySchema(
 
   if (unknownKeys.length > 0) {
     const allValid = [...methodKeys, ...globalKeys];
+    const hints = unknownKeys.flatMap((key) => {
+      const base = jsonSuffixedInputBase(
+        key,
+        (name) => methodKeys.has(name) || globalKeys.has(name),
+      );
+      return base === undefined ? [] : [`${key}: ${jsonSuffixHint(base)}`];
+    });
     return {
       error: validationFailed(
         `Unknown input(s): ${unknownKeys.join(", ")}. ` +
-          `Valid inputs are: ${allValid.join(", ") || "none"}`,
+          `Valid inputs are: ${allValid.join(", ") || "none"}` +
+          hints.map((hint) => `. ${hint}`).join(""),
       ),
     };
   }
@@ -203,34 +260,11 @@ function withRealGlobals(
   return inMemory;
 }
 
-/**
- * flattens '/' from scoped names so the lock path gets no intermediate
- * directories
- */
-export function autoDefinitionLockKey(name: string): string {
-  const sanitized = name.replace(/\//g, "--");
-  return `.auto-definition-create/${sanitized}.lock`;
-}
-
-/**
- * short initial interval: the lock guards only a re-check and a save, so the
- * FileLock default made race losers sleep through a release that came
- * milliseconds later; matches the per-model lock interval
- */
-export const AUTO_DEFINITION_LOCK_RETRY_INTERVAL_MS = 25;
-
-export function createAutoDefinitionLock(
-  lockDir: string,
-  name: string,
-): FileLock {
-  return new FileLock(lockDir, {
-    lockKey: autoDefinitionLockKey(name),
-    diagnosticKind: "auto_definition",
-    ttlMs: 5_000,
-    maxWaitMs: 10_000,
-    retryIntervalMs: AUTO_DEFINITION_LOCK_RETRY_INTERVAL_MS,
-  });
-}
+export {
+  AUTO_DEFINITION_LOCK_RETRY_INTERVAL_MS,
+  autoDefinitionLockKey,
+  createAutoDefinitionLock,
+};
 
 /**
  * expressions that arrived through data substitution, not written by an author;
@@ -311,6 +345,27 @@ function unvouchedGlobalArgsMessage(
   }\nA global argument stores another system's expression text as text, and refuses swamp's own expressions and any expression text in a sensitive field. Write the expression into the definition itself, or pass the value as a method argument instead of a global argument.`;
 }
 
+/** a run that gives no global arguments leaves none out: it keeps the stored set */
+export function leftOutGlobalArgs(
+  stored: Record<string, unknown>,
+  routed: Record<string, unknown>,
+  hiddenKeys: ReadonlySet<string>,
+): string[] {
+  if (Object.keys(routed).length === 0) return [];
+  return Object.keys(stored).filter((key) =>
+    !Object.hasOwn(routed, key) && !hiddenKeys.has(key)
+  );
+}
+
+/** global argument names an input cannot reach, since the method has its own */
+export function globalArgsHiddenByMethod(
+  modelDef: ModelDefinition,
+  methodName: string,
+): ReadonlySet<string> {
+  const shape = getObjectShape(modelDef.methods[methodName].arguments);
+  return new Set(Object.keys(shape ?? {}));
+}
+
 /**
  * shared by the lookup fast path and the locked re-check, where a caller that
  * lost the auto-creation race adopts the winner's definition and applies its
@@ -332,9 +387,11 @@ async function adoptDefinition(
   resolvedType: ModelType,
   modelDef: ModelDefinition,
   routed: RoutedInputs,
+  hiddenKeys: ReadonlySet<string>,
   authoredExpressions: AuthoredExpressions,
   persistedGlobal: Record<string, unknown> = routed.globalArguments,
   dataRangeCheck: () => ExpressionLocation[] = () => [],
+  creation?: CreationTags,
 ): Promise<DirectExecutionResult> {
   if (existing.type.normalized !== resolvedType.normalized) {
     return {
@@ -346,6 +403,8 @@ async function adoptDefinition(
       ),
     };
   }
+
+  await creation?.recheck?.(existing.definition);
 
   const storedExpressions = collectAuthoredExpressions(
     existing.definition.toData(),
@@ -366,10 +425,19 @@ async function adoptDefinition(
     ],
     sensitiveGlobalArgPaths(modelDef.globalArguments, persistedGlobal),
   );
-  const globalArgsDiffer = Object.keys(routedGlobal).length > 0 &&
-    !Object.entries(routedGlobal).every(([k, v]) =>
-      JSON.stringify(storedGlobal?.[k]) === JSON.stringify(v)
-    );
+  const valuesDiffer = Object.entries(routedGlobal).some(([k, v]) =>
+    JSON.stringify(storedGlobal?.[k]) !== JSON.stringify(v)
+  );
+  const leftOut = leftOutGlobalArgs(
+    storedGlobal ?? {},
+    routedGlobal,
+    hiddenKeys,
+  );
+  // a models/ file still supplies what the run leaves out: someone wrote it
+  const globalArgsDiffer = valuesDiffer ||
+    (leftOut.length > 0 &&
+      await deps.isAutoDefinition?.(existing.definition, existing.type) ===
+        true);
 
   if (globalArgsDiffer) {
     if (unvouched.length > 0) {
@@ -380,10 +448,8 @@ async function adoptDefinition(
         ),
       };
     }
-    for (const key of Object.keys(storedGlobal ?? {})) {
-      if (!(key in routedGlobal)) {
-        existing.definition.removeGlobalArgument(key);
-      }
+    for (const key of leftOut) {
+      existing.definition.removeGlobalArgument(key);
     }
     for (const [key, value] of Object.entries(routedGlobal)) {
       existing.definition.setGlobalArgument(key, value);
@@ -403,7 +469,7 @@ async function adoptDefinition(
     };
   }
   if (globalArgsDiffer) {
-    await deps.saveDefinition(existing.type, existing.definition);
+    await deps.saveDefinition(existing.type, existing.definition, false);
   }
 
   return {
@@ -418,6 +484,7 @@ async function adoptDefinition(
     ),
     routedInputs: routed,
     globalArgsUpdated: globalArgsDiffer,
+    unheldTags: unheldCreationTags(creation?.tags, existing.definition.tags),
     authoredExpressions: storedExpressions,
   };
 }
@@ -440,8 +507,20 @@ export async function resolveOrCreateDefinition(
   authoredExpressions: AuthoredExpressions = "unrestricted",
   sensitiveValues?: RunSensitiveValues,
   provenance?: DirectInputsProvenance,
+  creation?: CreationTags,
 ): Promise<DirectExecutionResult> {
+  const tagsRefusal = creationTagsRefusal(
+    creation?.tags,
+    () => "the requested definition tags",
+  );
+  if (tagsRefusal) {
+    return {
+      ok: false,
+      error: wordedSwampError("validation_failed", tagsRefusal),
+    };
+  }
   let routed: RoutedInputs;
+  let hiddenKeys: ReadonlySet<string> = new Set();
   if (explicitGlobalArgs) {
     const method = modelDef.methods[methodName];
     if (!method) {
@@ -473,6 +552,7 @@ export async function resolveOrCreateDefinition(
       return { ok: false, error: routeResult.error };
     }
     routed = routeResult;
+    hiddenKeys = globalArgsHiddenByMethod(modelDef, methodName);
   }
 
   // A parent-scoped runtime expression only resolves against the run that
@@ -537,10 +617,36 @@ export async function resolveOrCreateDefinition(
       resolvedType,
       modelDef,
       routed,
+      hiddenKeys,
       vouched,
       persistedGlobal,
       dataRangeCheck,
+      creation,
     );
+  }
+
+  // data recorded under the name with no definition is a run whose binding
+  // was lost: a new id would leave it orphaned for good
+  if (
+    deps.findOrphanedOwners &&
+    !isIntegrationModelType(resolvedType.normalized)
+  ) {
+    const orphaned = await deps.findOrphanedOwners(
+      definitionName,
+      resolvedType,
+    );
+    if (orphaned.length > 0) {
+      return {
+        ok: false,
+        error: behaviorOrphaned(
+          definitionName,
+          orphaned,
+          deps.orphansReconnectable,
+          deps.datastoreUnchecked?.(),
+          await deps.unreadableDefinitions?.(),
+        ),
+      };
+    }
   }
 
   // Only a new definition must meet the naming rule; an existing one whose
@@ -641,6 +747,7 @@ export async function resolveOrCreateDefinition(
   }
 
   const createResult = async (): Promise<DirectExecutionResult> => {
+    await creation?.recheck?.(undefined);
     const definition = Definition.create({
       id: isIntegrationModelType(resolvedType.normalized)
         ? await integrationDefinitionId(definitionName)
@@ -648,11 +755,12 @@ export async function resolveOrCreateDefinition(
       name: definitionName,
       type: resolvedType.normalized,
       typeVersion: modelDef.version,
+      tags: creation && { ...creation.tags },
       globalArguments: storedGlobal,
     });
     await observeDiagnosticPhase("definition_save", {
       "swamp.diagnostic.definition_outcome": "created",
-    }, () => deps.saveDefinition(resolvedType, definition));
+    }, () => deps.saveDefinition(resolvedType, definition, true));
     return {
       ok: true,
       definition: withRealGlobals(definition, routed.globalArguments),
@@ -665,39 +773,63 @@ export async function resolveOrCreateDefinition(
     };
   };
 
+  const adoptRaceWinner = async (): Promise<DirectExecutionResult | null> => {
+    // Re-check under lock — race losers adopt the winner's definition,
+    // then apply their own global arguments to it: forEach iterations
+    // sharing one modelName can each pass different globalArgs, so a
+    // loser must not run with the winner's.
+    const raceWinner = await withDiagnosticAttributes(
+      { "swamp.diagnostic.lookup_attempt": "recheck" },
+      () => deps.lookupDefinition(definitionName),
+    );
+    if (raceWinner) {
+      return await adoptExistingDefinition(
+        deps,
+        raceWinner,
+        typeArg,
+        definitionName,
+        resolvedType,
+        modelDef,
+        routed,
+        hiddenKeys,
+        // Compared and stored in persisted form, as on the fast path, so
+        // the occurrences dataRangeCheck finds are positions in the value
+        // that is stored.
+        vouched,
+        persistedGlobal,
+        dataRangeCheck,
+        creation,
+      );
+    }
+    return null;
+  };
+
+  // the lock orders this checkout's creates; another checkout's commit can
+  // still come first, and its definition is then the one to run
+  const adoptOrCreate = async (): Promise<DirectExecutionResult> => {
+    for (let attempt = 1;; attempt++) {
+      const adopted = await adoptRaceWinner();
+      if (adopted !== null) return adopted;
+      try {
+        return await createResult();
+      } catch (error) {
+        if (!(error instanceof DefinitionNameTakenError)) throw error;
+        if (attempt === MAX_CREATE_ATTEMPTS) {
+          return {
+            ok: false,
+            error: { code: DEFINITION_NAME_TAKEN_CODE, message: error.message },
+          };
+        }
+      }
+    }
+  };
+
   // Serialize auto-creation with a name-based file lock so concurrent
   // processes converge on a single definition instead of creating duplicates.
   if (lockDir) {
     const lock = createAutoDefinitionLock(lockDir, definitionName);
     try {
-      return await lock.withLock(async () => {
-        // Re-check under lock — race losers adopt the winner's definition,
-        // then apply their own global arguments to it: forEach iterations
-        // sharing one modelName can each pass different globalArgs, so a
-        // loser must not run with the winner's.
-        const raceWinner = await withDiagnosticAttributes(
-          { "swamp.diagnostic.lookup_attempt": "recheck" },
-          () => deps.lookupDefinition(definitionName),
-        );
-        if (raceWinner) {
-          return await adoptExistingDefinition(
-            deps,
-            raceWinner,
-            typeArg,
-            definitionName,
-            resolvedType,
-            modelDef,
-            routed,
-            // Compared and stored in persisted form, as on the fast path, so
-            // the occurrences dataRangeCheck finds are positions in the value
-            // that is stored.
-            vouched,
-            persistedGlobal,
-            dataRangeCheck,
-          );
-        }
-        return await createResult();
-      });
+      return await lock.withLock(adoptOrCreate);
     } catch (e) {
       if (e instanceof LockTimeoutError) {
         return {
@@ -714,5 +846,5 @@ export async function resolveOrCreateDefinition(
     }
   }
 
-  return await createResult();
+  return await adoptOrCreate();
 }

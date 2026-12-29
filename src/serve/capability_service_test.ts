@@ -19,17 +19,13 @@
 
 import { assertRejects } from "@std/assert";
 import { assertEquals, assertStringIncludes } from "@std/assert";
-import { CapabilityService } from "./capability_service.ts";
-import { DispatchRegistry } from "./dispatch_registry.ts";
+import { CapabilityService, sanitizeRpcError } from "./capability_service.ts";
+import { bagReferenceId, DispatchRegistry } from "./dispatch_registry.ts";
 import type { ActiveDispatch } from "./dispatch_registry.ts";
 import { ModelType } from "../domain/models/model_type.ts";
-import { computeChecksum } from "../domain/models/checksum.ts";
+import { Definition } from "../domain/definitions/definition.ts";
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
 import type { VaultExtractionResult } from "../domain/expressions/vault_reference_extractor.ts";
-import {
-  SENSITIVE_FIELDS_VERSION,
-  SENSITIVE_FIELDS_VERSION_TAG,
-} from "../domain/models/data_writer.ts";
 import { SecretRedactor } from "../domain/secrets/secret_redactor.ts";
 import {
   currentVaultAccess,
@@ -44,6 +40,8 @@ import {
 import { RpcChannel, RpcError } from "../domain/remote/rpc_channel.ts";
 import { SECRET_NOT_FOUND_CODE } from "../domain/vaults/secret_not_found_error.ts";
 import { RemoteMethod } from "../domain/remote/protocol.ts";
+import type { AuditEmitter } from "../domain/serve_audit/audit_emitter.ts";
+import type { AuditEvent } from "../domain/serve_audit/audit_event.ts";
 
 interface StubQueryOptions {
   limit?: number;
@@ -139,6 +137,19 @@ function withDispatch(dispatches: DispatchRegistry, workerName = "worker-1") {
     definitionTags: {},
   });
 }
+
+Deno.test("sanitizeRpcError: withholds a message that names a server path, and passes one that does not", () => {
+  for (const path of ["/tmp/r/a.yaml", "/Volumes/w/a.yaml", "/mnt/w/a.yaml"]) {
+    assertEquals(
+      sanitizeRpcError(new Error(`cannot read '${path}'`)),
+      "Capability verb failed — internal error",
+    );
+  }
+  assertEquals(
+    sanitizeRpcError(new Error("Model not found: my-model")),
+    "Model not found: my-model",
+  );
+});
 
 Deno.test("registerHandlers: refuses malformed capability params before the verb runs", async () => {
   const workerSide: RpcChannel = new RpcChannel({
@@ -677,6 +688,35 @@ Deno.test("resolveSecret: registers the delivered value with the dispatch redact
   );
 });
 
+Deno.test("resolveSecret: a value the method reads is kept in stored data unless the step also takes it as a marked argument", async () => {
+  for (const isMarked of [false, true]) {
+    const dispatches = new DispatchRegistry();
+    withDispatchAndSecrets(dispatches, {
+      staticRefs: [{ vaultName: "default", secretKey: "api-key" }],
+      hasDynamicRefs: false,
+    });
+    const dispatch = dispatches.forDispatch("worker-1", "d-1")!;
+    dispatch.runRedactor = new SecretRedactor();
+    dispatch.markedReferences = new Set(
+      isMarked ? [bagReferenceId("default", "api-key")] : [],
+    );
+    const service = createServiceWithVault(dispatches, {
+      "api-key": "learned-value",
+    });
+    await service.resolveSecret("worker-1", {
+      vaultName: "default",
+      secretKey: "api-key",
+    });
+    for (const redactor of [dispatch.redactor!, dispatch.runRedactor]) {
+      assertEquals(redactor.redact("learned-value"), "***");
+      assertEquals(
+        redactor.redactStored("learned-value"),
+        isMarked ? "***" : "learned-value",
+      );
+    }
+  }
+});
+
 Deno.test("resolveSecret: creates the dispatch redactor when the step shipped no secrets", async () => {
   const dispatches = new DispatchRegistry();
   withDispatchAndSecrets(dispatches, {
@@ -861,7 +901,7 @@ function recordingRepoContext(opts: {
     definitionRepo: {
       findByName: (type: ModelType) => {
         recorded.definitionReads.push(type.normalized);
-        return Promise.resolve({ id: "def-1" });
+        return Promise.resolve(Definition.create({ name: "my-invoice" }));
       },
       findByNameGlobal: () => Promise.resolve(opts.byNameGlobal ?? null),
       findAllGlobal: () => Promise.resolve(opts.allDefinitions ?? []),
@@ -1039,6 +1079,115 @@ Deno.test("readDefinition: a control-plane type reads as not found without touch
   assertEquals(recorded.definitionReads, ["@acme/invoices"]);
 });
 
+function definitionLookups(
+  hits: { byName?: Definition; byId?: Definition } = {},
+): { service: CapabilityService; lookups: string[] } {
+  const lookups: string[] = [];
+  const dispatches = new DispatchRegistry();
+  withDispatch(dispatches);
+  const recorded = recordingRepoContext();
+  recorded.context.definitionRepo.findByName = (_type, name) => {
+    lookups.push(`name:${name}`);
+    return Promise.resolve(hits.byName ?? null);
+  };
+  recorded.context.definitionRepo.findById = (_type, id) => {
+    lookups.push(`id:${id}`);
+    return Promise.resolve(hits.byId ?? null);
+  };
+  return { service: recordingService(recorded, dispatches), lookups };
+}
+
+Deno.test("readDefinition: a UUID no definition is named by is looked up as an id", async () => {
+  const definition = Definition.create({ name: "my-invoice" });
+  const { service, lookups } = definitionLookups({ byId: definition });
+  const result = await service.readDefinition("worker-1", {
+    definitionType: "@acme/invoices",
+    idOrName: definition.id,
+  }) as { found: boolean; definition: { name: string } };
+  assertEquals(result.found, true);
+  assertEquals(result.definition.name, "my-invoice");
+  assertEquals(lookups, [`name:${definition.id}`, `id:${definition.id}`]);
+});
+
+Deno.test("readDefinition: a definition named by a UUID wins over one holding it as id", async () => {
+  const uuid = crypto.randomUUID();
+  const { service, lookups } = definitionLookups({
+    byName: Definition.create({ name: uuid }),
+    byId: Definition.create({ id: uuid, name: "holds-the-id" }),
+  });
+  const result = await service.readDefinition("worker-1", {
+    definitionType: "@acme/invoices",
+    idOrName: uuid,
+  }) as { definition: { name: string } };
+  assertEquals(result.definition.name, uuid);
+  assertEquals(lookups, [`name:${uuid}`]);
+});
+
+Deno.test("readDefinition: only a whole UUID reaches the lookup by id, which builds a path from it", async () => {
+  const uuid = crypto.randomUUID();
+  for (
+    const idOrName of [
+      "my-invoice",
+      `../../${uuid}`,
+      `${uuid}/../secret`,
+      `${uuid}\n`,
+      "",
+    ]
+  ) {
+    const { service, lookups } = definitionLookups({
+      byId: Definition.create({ name: "never" }),
+    });
+    assertEquals(
+      await service.readDefinition("worker-1", {
+        definitionType: "@acme/invoices",
+        idOrName,
+      }),
+      { found: false, definition: null },
+    );
+    assertEquals(lookups, [`name:${idOrName}`]);
+  }
+});
+
+Deno.test("readDefinition: a control-plane id is refused before either lookup", async () => {
+  const grant = Definition.create({ name: "grant" });
+  const { service, lookups } = definitionLookups({ byId: grant });
+  assertEquals(
+    await service.readDefinition("worker-1", {
+      definitionType: "@swamp/grant",
+      idOrName: grant.id,
+    }),
+    { found: false, definition: null },
+  );
+  assertEquals(lookups, []);
+});
+
+Deno.test("readDefinition and resolveModel: send the definition's data form, not its private fields", async () => {
+  const definition = Definition.create({
+    type: "@acme/invoices",
+    name: "my-invoice",
+    tags: { owner: "team-a" },
+    globalArguments: { region: "eu" },
+    methods: { run: { arguments: { dryRun: true } } },
+  });
+  const { service } = definitionLookups({ byName: definition });
+  const read = await service.readDefinition("worker-1", {
+    definitionType: "@acme/invoices",
+    idOrName: "my-invoice",
+  }) as { definition: unknown };
+  assertEquals(read.definition, definition.toData());
+
+  const dispatches = new DispatchRegistry();
+  withDispatch(dispatches);
+  const recorded = recordingRepoContext({
+    byNameGlobal: { definition, type: ModelType.create("@acme/invoices") },
+  });
+  const resolved = await recordingService(recorded, dispatches).resolveModel(
+    "worker-1",
+    { modelIdOrName: "my-invoice" },
+  ) as { definition: unknown };
+  assertEquals(resolved.definition, definition.toData());
+});
+
 Deno.test("readOutput: a control-plane type reads as empty in each branch's shape", async () => {
   const dispatches = new DispatchRegistry();
   withDispatch(dispatches);
@@ -1101,11 +1250,11 @@ Deno.test("resolveModel: a control-plane record named like a user model does not
   const dispatches = new DispatchRegistry();
   withDispatch(dispatches);
   const grant = {
-    definition: { id: "g-1", name: "shared" },
+    definition: Definition.create({ name: "shared" }),
     type: ModelType.create("@swamp/grant"),
   };
   const userModel = {
-    definition: { id: "u-1", name: "shared" },
+    definition: Definition.create({ name: "shared" }),
     type: ModelType.create("@acme/invoices"),
   };
   const recorded = recordingRepoContext({
@@ -1124,7 +1273,7 @@ Deno.test("resolveModel: a control-plane record alone resolves as not found", as
   const dispatches = new DispatchRegistry();
   withDispatch(dispatches);
   const grant = {
-    definition: { id: "g-1", name: "admins" },
+    definition: Definition.create({ name: "admins" }),
     type: ModelType.create("@swamp/grant"),
   };
   const recorded = recordingRepoContext({
@@ -1139,17 +1288,19 @@ Deno.test("resolveModel: a control-plane record alone resolves as not found", as
   );
 });
 
-Deno.test("readDefinition: an ambiguous dispatch hides control-plane types instead of failing", async () => {
+Deno.test("readDefinition: an ambiguous dispatch is refused until the read names its dispatch", async () => {
   const dispatches = new DispatchRegistry();
   withTypedDispatch(dispatches, "swamp/fleet-probe", "d-1");
   withTypedDispatch(dispatches, "swamp/fleet-probe", "d-2");
   const service = recordingService(recordingRepoContext(), dispatches);
-  assertEquals(
-    await service.readDefinition("worker-1", {
-      definitionType: "swamp/fleet-probe",
-      idOrName: "probe",
-    }),
-    { found: false, definition: null },
+  await assertRejects(
+    () =>
+      service.readDefinition("worker-1", {
+        definitionType: "swamp/fleet-probe",
+        idOrName: "probe",
+      }),
+    Error,
+    "dispatchId is required",
   );
   const scoped = await service.readDefinition("worker-1", {
     definitionType: "swamp/fleet-probe",
@@ -1157,6 +1308,152 @@ Deno.test("readDefinition: an ambiguous dispatch hides control-plane types inste
     dispatchId: "d-2",
   }) as { found: boolean };
   assertEquals(scoped.found, true);
+});
+
+function auditedService(
+  recorded: RecordingContext,
+  dispatches: DispatchRegistry,
+): { service: CapabilityService; events: AuditEvent[] } {
+  const events: AuditEvent[] = [];
+  const service = new CapabilityService({
+    repoDir: "/tmp/test",
+    repoContext: recorded.context,
+    dispatches,
+    createVaultService: () => Promise.reject(new Error("no vault")),
+    audit: () => ({
+      emitter: {
+        emit: (e: AuditEvent) => events.push(e),
+      } as unknown as AuditEmitter,
+      instanceId: "serve-1",
+    }),
+  });
+  return { service, events };
+}
+
+const IDLE_READS: Array<
+  [
+    string,
+    (service: CapabilityService, dispatchId?: string) => Promise<unknown>,
+  ]
+> = [
+  [
+    "readDefinition",
+    (service, dispatchId) =>
+      service.readDefinition("worker-1", {
+        definitionType: "@acme/invoices",
+        idOrName: "my-invoice",
+        dispatchId,
+      }),
+  ],
+  [
+    "resolveModel",
+    (service, dispatchId) =>
+      service.resolveModel("worker-1", { modelIdOrName: "u-1", dispatchId }),
+  ],
+  ["readOutput", (service, dispatchId) =>
+    service.readOutput("worker-1", {
+      modelType: "@acme/invoices",
+      methodName: "run",
+      outputId: crypto.randomUUID(),
+      dispatchId,
+    })],
+  ["readOutput", (service, dispatchId) =>
+    service.readOutput("worker-1", {
+      modelType: "@acme/invoices",
+      definitionId: crypto.randomUUID(),
+      latestOnly: true,
+      dispatchId,
+    })],
+  ["readOutput", (service, dispatchId) =>
+    service.readOutput("worker-1", {
+      modelType: "@acme/invoices",
+      dispatchId,
+    })],
+  ["listVersions", (service, dispatchId) =>
+    service.listVersions("worker-1", {
+      modelType: "@acme/invoices",
+      modelId: "m-1",
+      dataName: "result",
+      dispatchId,
+    })],
+];
+
+function userModelRepo(): RecordingContext {
+  const userModel = {
+    definition: Definition.create({ name: "my-invoice" }),
+    type: ModelType.create("@acme/invoices"),
+  };
+  return recordingRepoContext({
+    byNameGlobal: userModel,
+    allDefinitions: [userModel],
+  });
+}
+
+Deno.test("worker reads: a worker with no active dispatch is refused, reads nothing and is audited", async () => {
+  for (const [verb, read] of IDLE_READS) {
+    const recorded = userModelRepo();
+    const { service, events } = auditedService(
+      recorded,
+      new DispatchRegistry(),
+    );
+    await assertRejects(
+      () => read(service),
+      Error,
+      `${verb}: worker 'worker-1' has no active dispatch`,
+    );
+    assertEquals(recorded.definitionReads, [], verb);
+    assertEquals(recorded.outputReads, [], verb);
+    assertEquals(events.length, 1, verb);
+    assertEquals(events[0].outcome, "denied");
+    assertEquals(events[0].action, "worker.capability.refused");
+    assertEquals(events[0].principalKind, "worker");
+    assertEquals(events[0].principalId, "worker-1");
+    assertEquals(events[0].detail, `${verb}; no active dispatch`);
+  }
+});
+
+Deno.test("worker reads: a dispatch released before the read is refused", async () => {
+  for (const [verb, read] of IDLE_READS) {
+    const dispatches = new DispatchRegistry();
+    withDispatch(dispatches);
+    dispatches.unregister("worker-1", "d-1");
+    const { service } = auditedService(userModelRepo(), dispatches);
+    await assertRejects(
+      () => read(service, "d-1"),
+      Error,
+      "no active dispatch",
+      verb,
+    );
+  }
+});
+
+Deno.test("worker reads: a worker running a step reads as before and is not audited", async () => {
+  for (const [verb, read] of IDLE_READS) {
+    for (const dispatchId of [undefined, "d-1"]) {
+      const dispatches = new DispatchRegistry();
+      withDispatch(dispatches);
+      const { service, events } = auditedService(userModelRepo(), dispatches);
+      await read(service, dispatchId);
+      assertEquals(events, [], verb);
+    }
+  }
+});
+
+Deno.test("worker reads: several dispatches without an id are refused and audited", async () => {
+  for (const [verb, read] of IDLE_READS) {
+    const dispatches = new DispatchRegistry();
+    withTypedDispatch(dispatches, "acme/invoices", "d-1");
+    withTypedDispatch(dispatches, "acme/invoices", "d-2");
+    const { service, events } = auditedService(userModelRepo(), dispatches);
+    await assertRejects(() => read(service), Error, "dispatchId is required");
+    assertEquals(events.map((e) => e.detail), [`${verb}; ambiguous dispatch`]);
+  }
+});
+
+Deno.test("worker reads: without a dispatch registry every read is answered", async () => {
+  for (const [, read] of IDLE_READS) {
+    await read(recordingService(userModelRepo()));
+  }
 });
 
 function scopeCheckingVault(): CapabilityService {
@@ -1258,344 +1555,9 @@ for (const { name, call } of SCOPED_CALLS) {
   });
 }
 
-const CLAIM_DISPATCH_TYPE = ModelType.create("acme/invoices");
-
-interface StoredRecord {
-  name: string;
-  version: number;
-  tags: Record<string, string>;
-  content: unknown;
-  metadata?: {
-    name?: string;
-    version?: number;
-    ownerRef?: string;
-    checksum?: string | null;
-  };
-}
-
-function createServiceWithRecord(
-  dispatches: DispatchRegistry,
-  record: StoredRecord | null,
-  secrets: Record<string, string> = {},
-): { service: CapabilityService; lookups: unknown[][] } {
-  const lookups: unknown[][] = [];
-  const encode = (content: unknown) =>
-    new TextEncoder().encode(
-      typeof content === "string" ? content : JSON.stringify(content),
-    );
-  const repoContext = {
-    dataQueryService: {
-      query: () => Promise.resolve([]),
-      querySync: () => [],
-    },
-    unifiedDataRepo: {
-      findByName: async (
-        type: ModelType,
-        modelId: string,
-        name: string,
-        version?: number,
-      ) => {
-        lookups.push([type.normalized, modelId, name, version]);
-        const found = record !== null && record.name === name &&
-          (version === undefined || version === record.version);
-        return found
-          ? {
-            name: record.metadata?.name ?? name,
-            version: record.metadata?.version ?? record.version,
-            tags: record.tags,
-            checksum: record.metadata?.checksum === null
-              ? undefined
-              : record.metadata?.checksum ??
-                await computeChecksum(encode(record.content)),
-            ownerDefinition: {
-              ownerType: "model-method",
-              ownerRef: record.metadata?.ownerRef ?? modelId,
-            },
-          }
-          : null;
-      },
-      getContent: (_type: ModelType, _modelId: string, name: string) =>
-        Promise.resolve(
-          record !== null && record.name === name
-            ? encode(record.content)
-            : null,
-        ),
-    },
-  } as unknown as RepositoryContext;
-  const service = new CapabilityService({
-    repoDir: "/tmp/test",
-    repoContext,
-    dispatches,
-    createVaultService: () =>
-      Promise.resolve({
-        get: (_vault: string, key: string) =>
-          key in secrets
-            ? Promise.resolve(secrets[key])
-            : Promise.reject(new Error(`secret not found: ${key}`)),
-        getAnnotation: () => Promise.resolve({ note: "annotated" }),
-        put: () => Promise.resolve(),
-        putAnnotation: () => Promise.resolve(),
-        deleteAnnotation: () => Promise.resolve(),
-      } as never),
-  });
-  return { service, lookups };
-}
-
-const TAGGED: StoredRecord = {
-  name: "state-main",
-  version: 2,
-  tags: {
-    "_swamp.sensitiveFields": JSON.stringify(["password"]),
-    [SENSITIVE_FIELDS_VERSION_TAG]: SENSITIVE_FIELDS_VERSION,
-  },
-  content: {
-    password: "${{ vault.get('default', 'generated-key') }}",
-    note: "${{ vault.get('default', 'untagged-key') }}",
-  },
-};
-
-const EMPTY_ALLOWLIST: VaultExtractionResult = {
-  staticRefs: [],
-  hasDynamicRefs: false,
-};
-
-Deno.test("resolveSecret: a resource claim preserves independently allowlisted reads of legacy or missing records", async () => {
-  for (
-    const allowedSecrets of [
-      undefined,
-      { staticRefs: [], hasDynamicRefs: true },
-      {
-        staticRefs: [{ vaultName: "default", secretKey: "legacy-key" }],
-        hasDynamicRefs: false,
-      },
-    ]
-  ) {
-    const dispatches = new DispatchRegistry();
-    withDispatchAndSecrets(dispatches, allowedSecrets);
-    const { service, lookups } = createServiceWithRecord(dispatches, null, {
-      "legacy-key": "already-authorized",
-    });
-    assertEquals(
-      await service.resolveSecret("worker-1", {
-        vaultName: "default",
-        secretKey: "legacy-key",
-        resource: { name: "legacy", version: 1 },
-      }),
-      { value: "already-authorized" },
-    );
-    assertEquals(lookups, []);
-  }
-});
-
-Deno.test("resolveSecret: a verified resource claim admits a tagged field's reference the allowlist does not name, looked up under the dispatch's own model", async () => {
-  const dispatches = new DispatchRegistry();
-  withDispatchAndSecrets(dispatches, EMPTY_ALLOWLIST);
-  const { service, lookups } = createServiceWithRecord(dispatches, TAGGED, {
-    "generated-key": "s3cret",
-  });
-  const result = await service.resolveSecret("worker-1", {
-    vaultName: "default",
-    secretKey: "generated-key",
-    resource: { name: "state-main", version: 2 },
-  });
-  assertEquals(result.value, "s3cret");
-  assertEquals(lookups, [[
-    CLAIM_DISPATCH_TYPE.normalized,
-    "m-1",
-    "state-main",
-    2,
-  ]]);
-  await assertRejects(
-    () =>
-      service.resolveSecret("worker-1", {
-        vaultName: "default",
-        secretKey: "generated-key",
-      }),
-    Error,
-    "not referenced by the dispatched step",
-  );
-});
-
-Deno.test("resolveSecret: a claim is refused for a missing resource, a wrong version, an untagged record, a reference outside the tagged fields, and a non-JSON record", async () => {
-  const cases: Array<
-    {
-      record: StoredRecord | null;
-      claim: { name: string; version: number };
-      key: string;
-      reason: string;
-    }
-  > = [
-    ...[
-      { name: "other-resource" },
-      { version: 3 },
-      { ownerRef: "other-model" },
-    ].map((metadata) => ({
-      record: { ...TAGGED, metadata },
-      claim: { name: "state-main", version: 2 },
-      key: "generated-key",
-      reason: "the record identity does not match the dispatched behavior",
-    })),
-    {
-      record: null,
-      claim: { name: "state-main", version: 2 },
-      key: "generated-key",
-      reason: "no such resource of the dispatched behavior",
-    },
-    {
-      record: TAGGED,
-      claim: { name: "state-main", version: 1 },
-      key: "generated-key",
-      reason: "no such resource of the dispatched behavior",
-    },
-    {
-      record: { ...TAGGED, tags: {} },
-      claim: { name: "state-main", version: 2 },
-      key: "generated-key",
-      reason: "the record has no sensitive fields",
-    },
-    {
-      record: { ...TAGGED, metadata: { checksum: null } },
-      claim: { name: "state-main", version: 2 },
-      key: "generated-key",
-      reason: "the record has no content checksum",
-    },
-    {
-      record: { ...TAGGED, metadata: { checksum: "0".repeat(64) } },
-      claim: { name: "state-main", version: 2 },
-      key: "generated-key",
-      reason: "the record content does not match its checksum",
-    },
-    ...[undefined, "0", "2"].map((version) => ({
-      record: {
-        ...TAGGED,
-        tags: {
-          "_swamp.sensitiveFields": JSON.stringify(["password"]),
-          ...(version === undefined
-            ? {}
-            : { [SENSITIVE_FIELDS_VERSION_TAG]: version }),
-        },
-      },
-      claim: { name: "state-main", version: 2 },
-      key: "generated-key",
-      reason: "the record predates verified sensitive-field writes",
-    })),
-    {
-      record: TAGGED,
-      claim: { name: "state-main", version: 2 },
-      key: "untagged-key",
-      reason: "its sensitive fields do not reference it",
-    },
-    {
-      record: { ...TAGGED, content: "not json" },
-      claim: { name: "state-main", version: 2 },
-      key: "generated-key",
-      reason: "the record is not JSON",
-    },
-    {
-      record: { ...TAGGED, content: ["list"] },
-      claim: { name: "state-main", version: 2 },
-      key: "generated-key",
-      reason: "the record is not an object",
-    },
-  ];
-  for (const { record, claim, key, reason } of cases) {
-    const dispatches = new DispatchRegistry();
-    withDispatchAndSecrets(dispatches, EMPTY_ALLOWLIST);
-    const { service } = createServiceWithRecord(dispatches, record, {
-      [key]: "value",
-    });
-    await assertRejects(
-      () =>
-        service.resolveSecret("worker-1", {
-          vaultName: "default",
-          secretKey: key,
-          resource: claim,
-        }),
-      Error,
-      `resolveSecret: secret '${key}' is not a tagged sensitive field of resource '${claim.name}' (${reason})`,
-    );
-  }
-});
-
-Deno.test("resolveSecret: a claim never admits an annotation read or a denylisted key", async () => {
-  const dispatches = new DispatchRegistry();
-  withDispatchAndSecrets(dispatches, EMPTY_ALLOWLIST);
-  const { service, lookups } = createServiceWithRecord(dispatches, {
-    ...TAGGED,
-    content: {
-      password: "${{ vault.get('default', 'server-token-x') }}",
-      note: "n",
-    },
-  }, { "server-token-x": "token", "generated-key": "s3cret" });
-  await assertRejects(
-    () =>
-      service.resolveSecret("worker-1", {
-        vaultName: "default",
-        secretKey: "server-token-x",
-        resource: { name: "state-main", version: 2 },
-      }),
-    Error,
-    "infrastructure secrets are not accessible",
-  );
-  await assertRejects(
-    () =>
-      service.resolveSecret("worker-1", {
-        vaultName: "default",
-        secretKey: "generated-key",
-        annotation: true,
-        resource: { name: "state-main", version: 2 },
-      }),
-    Error,
-    "a resource claim admits a secret value, not an annotation",
-  );
-  assertEquals(lookups, []);
-});
-
-Deno.test("resolveSecret: a record's verified references are read once per dispatch, record and version", async () => {
-  const dispatches = new DispatchRegistry();
-  withDispatchAndSecrets(dispatches, EMPTY_ALLOWLIST);
-  const { service, lookups } = createServiceWithRecord(dispatches, {
-    ...TAGGED,
-    tags: { ...TAGGED.tags, "_swamp.sensitiveFields": "*" },
-    content: {
-      password: "${{ vault.get('default', 'generated-key') }}",
-      "dotted.key": "${{ vault.get('default', 'dotted-key') }}",
-      nested: { deep: "${{ vault.get('default', 'nested-key') }}" },
-    },
-  }, { "generated-key": "s3cret", "dotted-key": "d0tted", "nested-key": "n" });
-  const claim = { name: "state-main", version: 2 };
-  const read = (secretKey: string) =>
-    service.resolveSecret("worker-1", {
-      vaultName: "default",
-      secretKey,
-      resource: claim,
-    });
-  assertEquals((await read("generated-key")).value, "s3cret");
-  // Under the star tag a dotted top-level key is a location of its own,
-  // and a reference nested below a key is not one the writer made.
-  assertEquals((await read("dotted-key")).value, "d0tted");
-  await assertRejects(
-    () => read("nested-key"),
-    Error,
-    "its sensitive fields do not reference it",
-  );
-  assertEquals(lookups.length, 1);
-  await assertRejects(
-    () =>
-      service.resolveSecret("worker-1", {
-        vaultName: "default",
-        secretKey: "generated-key",
-        resource: { name: "state-main", version: 3 },
-      }),
-    Error,
-    "no such resource of the dispatched behavior",
-  );
-  assertEquals(lookups.length, 2);
-});
-
-Deno.test("resolveSecret: a protocol version 6 dispatch's resource claim is refused before any vault read, while its method's own reads, its annotations and a version 5 dispatch are answered as before (typed-secrets 5.2)", async () => {
+Deno.test("resolveSecret: refuses resource claims before a vault read and allows direct reads and annotations", async () => {
   const reads: string[] = [];
-  const serviceFor = (protocolVersion: number) => {
+  const serviceFor = () => {
     const dispatches = new DispatchRegistry();
     dispatches.register({
       workerName: "worker-1",
@@ -1607,9 +1569,7 @@ Deno.test("resolveSecret: a protocol version 6 dispatch's resource claim is refu
       methodName: "run",
       definitionName: "my-invoice",
       definitionTags: {},
-      // An allowlist that admits everything, so only the version refuses.
       allowedSecrets: { staticRefs: [], hasDynamicRefs: true },
-      protocolVersion,
     });
     return new CapabilityService({
       repoDir: "/tmp/test",
@@ -1628,38 +1588,31 @@ Deno.test("resolveSecret: a protocol version 6 dispatch's resource claim is refu
 
   await assertRejects(
     () =>
-      serviceFor(6).resolveSecret("worker-1", {
+      serviceFor().resolveSecret("worker-1", {
         vaultName: "default",
         secretKey: "token",
         resource: { name: "state-main", version: 1 },
       }),
     Error,
-    "reads a resource's sensitive fields through /data/secrets",
+    "read a resource's sensitive fields through /data/secrets",
   );
   assertEquals(reads, []);
   assertEquals(
-    await serviceFor(6).resolveSecret("worker-1", {
+    await serviceFor().resolveSecret("worker-1", {
       vaultName: "default",
       secretKey: "token",
     }),
     { value: "s3cret" },
   );
   assertEquals(
-    await serviceFor(6).resolveSecret("worker-1", {
+    await serviceFor().resolveSecret("worker-1", {
       vaultName: "default",
       secretKey: "token",
       annotation: true,
     }),
     { value: "a note" },
   );
-  assertEquals(
-    await serviceFor(5).resolveSecret("worker-1", {
-      vaultName: "default",
-      secretKey: "token",
-    }),
-    { value: "s3cret" },
-  );
-  assertEquals(reads, ["token", "token"]);
+  assertEquals(reads, ["token"]);
 });
 
 function pagedService(
@@ -1949,4 +1902,84 @@ Deno.test("CapabilityService: a read page size below one pages one record at a t
     service.streamQueryData("worker-1", { predicate: "true" }),
   );
   assertEquals(pages.map((page) => page.length), [1, 1, 1]);
+});
+
+function runModelService(run?: ActiveDispatch["runModel"]) {
+  const dispatches = new DispatchRegistry();
+  withDispatchAndSecrets(dispatches);
+  const dispatch = dispatches.forDispatch("worker-1", "d-1")!;
+  dispatch.runModel = run;
+  return { dispatch, service: createService(dispatches) };
+}
+
+const RUN_REQUEST = { definition: "ledger", method: "record" };
+const RUN_PARAMS = { ...RUN_REQUEST, dispatchId: "d-1" };
+
+Deno.test("CapabilityService: runModel is refused without a dispatch that can start runs", async () => {
+  const { service } = runModelService();
+  const signal = new AbortController().signal;
+  await assertRejects(() =>
+    service.runModel("worker-1", { ...RUN_PARAMS, dispatchId: "other" }, signal)
+  );
+  await assertRejects(() => service.runModel("worker-1", RUN_PARAMS, signal));
+});
+
+Deno.test("CapabilityService: runModel passes the request on and returns handles without attributes", async () => {
+  const seen: unknown[] = [];
+  const { service } = runModelService((options) => {
+    seen.push(options);
+    return Promise.resolve({
+      ok: true,
+      resources: [{ name: "entry", attributes: { raw: "x" } }] as never,
+    });
+  });
+  const result = await service.runModel(
+    "worker-1",
+    RUN_PARAMS,
+    new AbortController().signal,
+  );
+  assertEquals(result as unknown, { ok: true, resources: [{ name: "entry" }] });
+  assertEquals(seen, [RUN_REQUEST]);
+});
+
+Deno.test("CapabilityService: a failed nested run reaches the worker whole, masked, with no stack or repo path", async () => {
+  const long = "x".repeat(500);
+  const { service, dispatch } = runModelService(() =>
+    Promise.resolve({
+      ok: false,
+      error: {
+        message: `/tmp/test/models/a.yaml run-canary step-canary ${long}`,
+        stack: "at /tmp/test/a.ts",
+      },
+    })
+  );
+  dispatch.runRedactor = new SecretRedactor();
+  dispatch.runRedactor.addSecret("run-canary");
+  dispatch.redactor = new SecretRedactor();
+  dispatch.redactor.addSecret("step-canary");
+  assertEquals(
+    await service.runModel(
+      "worker-1",
+      RUN_PARAMS,
+      new AbortController().signal,
+    ),
+    {
+      ok: false,
+      error: { message: `<repo>/models/a.yaml *** *** ${long}` },
+    },
+  );
+});
+
+Deno.test("CapabilityService: a secret read by the worker is masked by the run's redactor too", async () => {
+  const dispatches = new DispatchRegistry();
+  withDispatchAndSecrets(dispatches, { staticRefs: [], hasDynamicRefs: true });
+  const dispatch = dispatches.forDispatch("worker-1", "d-1")!;
+  dispatch.runRedactor = new SecretRedactor();
+  const service = createServiceWithVault(dispatches, { key: "loaded-canary" });
+  await service.resolveSecret("worker-1", {
+    vaultName: "v",
+    secretKey: "key",
+    dispatchId: "d-1",
+  });
+  assertEquals(dispatch.runRedactor.redact("a loaded-canary"), "a ***");
 });

@@ -34,18 +34,22 @@ import {
   V3ReplicationError,
   V3ReplicationUnavailableError,
 } from "../src/domain/datastore_v3/litestream_replication.ts";
-import { join } from "@std/path";
+import { basename, dirname, join, relative } from "@std/path";
 import { waitFor } from "@swamp-club/swamp-testing";
 import {
   bytesUnder,
   commitCount,
   commitIn,
   logicalBytes,
+  LONG_IDLE,
   presenceOf,
   restoredCommitCount,
+  runThenTearDown,
   SIDECAR_TESTS_IGNORED,
+  stopSidecarsAtTeardown,
   TEST_TIMINGS,
   withReplicationEnv,
+  withStandInOwner,
   writeCommand,
 } from "./datastore_v3_litestream_helpers.ts";
 import { replicaPathFor } from "../src/domain/datastore_v3/replication_lineage.ts";
@@ -56,7 +60,10 @@ import {
   ensureV3CopyCurrent,
   holdV3Writer,
   reportedV3Failure,
+  setV3TeardownTimingForTesting,
   startV3ReplicationUpkeep,
+  STORAGE_PROBE_GRACE_MS,
+  UNREACHABLE_RELEASE_BOUND_MS,
   v3CommandCommits,
   v3DatastoreFor,
 } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
@@ -106,7 +113,7 @@ Deno.test({
         ),
         local,
       );
-    });
+    }, { timings: LONG_IDLE });
   },
 });
 
@@ -157,7 +164,7 @@ Deno.test({
         ),
         3,
       );
-    });
+    }, { timings: LONG_IDLE });
   },
 });
 
@@ -188,7 +195,7 @@ Deno.test({
         ),
         2,
       );
-    });
+    }, { timings: LONG_IDLE });
   },
 });
 
@@ -253,7 +260,7 @@ Deno.test({
         ),
         2,
       );
-    }, { timings: { startWaitMs: 3_000 } });
+    }, { timings: { ...LONG_IDLE, startWaitMs: 3_000 } });
   },
 });
 
@@ -278,7 +285,7 @@ Deno.test({
       );
       const fresh = (await presenceOf(env))!;
       assertNotEquals(fresh.supervisorPid, old.supervisorPid);
-    });
+    }, { timings: LONG_IDLE });
   },
 });
 
@@ -304,7 +311,7 @@ Deno.test({
       await writeCommand(env, 1);
       assert(hostLitestreamProcesses.isAlive(Deno.ppid));
       assertNotEquals((await presenceOf(env))!.supervisorPid, Deno.ppid);
-    });
+    }, { timings: LONG_IDLE });
   },
 });
 
@@ -313,17 +320,23 @@ Deno.test({
   ignore,
   async fn() {
     await withReplicationEnv(async (env) => {
-      await writeCommand(env, 1);
-      const first = (await presenceOf(env))!;
-      const link = join(env.root, "ds-link");
-      await Deno.symlink(env.datastorePath, link, { type: "dir" });
-      await holdV3Writer(
-        { type: "filesystem", path: link },
-        join(env.root, "repo2"),
-      );
-      await closeV3Datastores();
-      assertEquals((await presenceOf(env))!.supervisorPid, first.supervisorPid);
-    });
+      await runThenTearDown(async () => {
+        await writeCommand(env, 1);
+        const first = (await presenceOf(env))!;
+        const link = join(env.root, "ds-link");
+        await Deno.symlink(env.datastorePath, link, { type: "dir" });
+        await holdV3Writer({ type: "filesystem", path: link }, env.repoDir);
+        await closeV3Datastores();
+        assertEquals(env.launchedSupervisors(), [first.supervisorPid]);
+        const copy = dirname((await env.paths()).commitsDb);
+        assertEquals(
+          (await Array.fromAsync(Deno.readDir(dirname(copy)))).map((e) =>
+            e.name
+          ),
+          [basename(copy)],
+        );
+      }, () => stopSidecarsAtTeardown(env.launchedSupervisors()));
+    }, { timings: LONG_IDLE });
   },
 });
 
@@ -355,7 +368,7 @@ Deno.test({
         } bytes of a ${dbBytes}-byte database`,
       );
       assertEquals(await restoredCommitCount(env, path), 41);
-    });
+    }, { timings: LONG_IDLE });
   },
 });
 
@@ -426,7 +439,7 @@ Deno.test({
       const later = (await presenceOf(env))!;
       assertEquals(later.lineageFence, first.lineageFence);
       assertEquals(later.supervisorPid, first.supervisorPid);
-    });
+    }, { timings: LONG_IDLE });
   },
 });
 
@@ -436,8 +449,11 @@ Deno.test({
   ignore,
   async fn() {
     await withReplicationEnv(async (env) => {
-      await writeCommand(env, 4, { bytes: 256 * 1024 });
+      await holdV3Writer(env.config, env.repoDir);
+      await commitIn(env, 4, 256 * 1024);
+      // read while held: released, the sidecar may idle out before the read
       const first = (await presenceOf(env))!;
+      await closeV3Datastores();
       const path = replicaPathFor(env.replicaRoot, first.lineageFence);
       await waitFor(
         () => !hostLitestreamProcesses.isAlive(first.supervisorPid),
@@ -666,7 +682,7 @@ Deno.test({
           first.supervisorPid,
         );
       });
-    });
+    }, { timings: LONG_IDLE });
   },
 });
 
@@ -786,29 +802,6 @@ Deno.test({
   },
 });
 
-/** a stand-in for the serve that owns a sidecar */
-async function withStandInOwner(
-  fn: (owner: Deno.ChildProcess) => Promise<void>,
-): Promise<void> {
-  const owner = new Deno.Command("sleep", {
-    args: ["600"],
-    stdin: "null",
-    stdout: "null",
-    stderr: "null",
-  }).spawn();
-  try {
-    await fn(owner);
-  } finally {
-    try {
-      owner.kill("SIGCONT");
-      owner.kill("SIGKILL");
-    } catch {
-      // Exited already.
-    }
-    await owner.status;
-  }
-}
-
 async function replicaFiles(dir: string): Promise<Set<string>> {
   const names = new Set<string>();
   const walk = async (at: string): Promise<void> => {
@@ -820,6 +813,39 @@ async function replicaFiles(dir: string): Promise<Set<string>> {
   };
   await walk(dir);
   return names;
+}
+
+// .tmp: an upload a SIGKILL cut short
+const LTX_NAME = /^([0-9a-f]{16})-([0-9a-f]{16})\.ltx(\.tmp)?$/;
+
+function maxTxidOf(path: string): bigint | undefined {
+  const match = LTX_NAME.exec(basename(path));
+  return match === null ? undefined : BigInt(`0x${match[2]}`);
+}
+
+/**
+ * the files written after `before` that are not a rewrite of what the lineage
+ * already held: TXIDs order only within one lineage, so any new file outside
+ * it counts
+ */
+function newDataSince(
+  before: Set<string>,
+  after: Set<string>,
+  lineage: string,
+): string[] {
+  let held: bigint | undefined;
+  for (const path of before) {
+    if (relative(lineage, path).startsWith("..")) continue;
+    const txid = maxTxidOf(path);
+    if (txid !== undefined && (held === undefined || txid > held)) held = txid;
+  }
+  assert(held !== undefined, "the lineage held replicated commits");
+  return [...after].filter((path) => {
+    if (before.has(path)) return false;
+    if (relative(lineage, path).startsWith("..")) return true;
+    const txid = maxTxidOf(path);
+    return txid === undefined || txid > held;
+  });
 }
 
 function sidecarGone(presence: {
@@ -873,11 +899,16 @@ Deno.test({
           "the owned sidecar to stop once its owner is gone",
           { timeoutMs: 5_000 },
         );
-        const after = await replicaFiles(env.replicaRoot);
+        // a compaction may land in the tick before the owner is judged gone;
+        // it rewrites only commits the lineage held
         assertEquals(
-          [...after].filter((name) => !atDeath.has(name)),
+          newDataSince(
+            atDeath,
+            await replicaFiles(env.replicaRoot),
+            replicaPathFor(env.replicaRoot, presence.lineageFence),
+          ),
           [],
-          "nothing is uploaded after the owner died",
+          "nothing newer than the lineage held is uploaded after the owner died",
         );
         assertEquals(await presenceOf(env), undefined);
       });
@@ -902,17 +933,8 @@ Deno.test({
           pid: other.pid,
           process: { ...here, startTime: "not-its-start-time" },
         });
-        // the owner-gone kill may cut off this closing sync, or come before Litestream answers
-        await writeCommand(env, 1).catch((error) => {
-          const cutOff = error instanceof V3ReplicationError &&
-            error.message.includes("the Litestream sidecar failed");
-          const neverAnswered =
-            error instanceof V3ReplicationUnavailableError &&
-            error.message.includes(
-              "the Litestream sidecar exited before it started",
-            );
-          if (!cutOff && !neverAnswered) throw error;
-        });
+        // the command holds the sidecar, so its closing sync is never cut off
+        await writeCommand(env, 1);
         // the sidecar may already have judged its owner gone and removed this
         const litestreamPid = (await presenceOf(env))?.litestreamPid;
         const supervisors = env.launchedSupervisors();
@@ -976,6 +998,54 @@ Deno.test({
 
 Deno.test({
   name:
+    "v3 replication: a command sharing an owned sidecar still confirms its commits when the owner dies under it, and the sidecar goes once it is released (swamp-club#6495)",
+  ignore,
+  async fn() {
+    await withReplicationEnv(async (env) => {
+      await withStandInOwner(async (owner) => {
+        setV3SidecarOwner(await ownerOf(owner));
+        await writeCommand(env, 1);
+        const owned = (await presenceOf(env))!;
+        // from here on this process is a CLI command, which owns no sidecar
+        setV3SidecarOwner(undefined);
+        await holdV3Writer(env.config, env.repoDir);
+        assertEquals(
+          (await presenceOf(env))?.supervisorPid,
+          owned.supervisorPid,
+        );
+        owner.kill("SIGKILL");
+        await owner.status;
+        // the ticks an unused sidecar would stop in, the command still writing
+        const goneSince = Date.now();
+        let commits = 1;
+        while (Date.now() - goneSince < 6 * TEST_TIMINGS.tickMs) {
+          await commitIn(env, 1);
+          commits++;
+          await new Promise((done) => setTimeout(done, 50));
+        }
+        assert(!sidecarGone(owned), "the command still uses the sidecar");
+        // fails unless the closing sync confirms every commit
+        await closeV3Datastores();
+        await waitFor(
+          () => sidecarGone(owned),
+          "the owned sidecar to stop once no command uses it",
+          { timeoutMs: 5_000 },
+        );
+        assertEquals(await presenceOf(env), undefined);
+        assertEquals(
+          await restoredCommitCount(
+            env,
+            replicaPathFor(env.replicaRoot, owned.lineageFence),
+          ),
+          commits,
+        );
+      });
+    }, { timings: OWNED_TIMINGS });
+  },
+});
+
+Deno.test({
+  name:
     "v3 replication: an owned acquire stops a running unowned sidecar gracefully and starts its own",
   ignore,
   async fn() {
@@ -1000,5 +1070,30 @@ Deno.test({
         );
       });
     }, { timings: OWNED_TIMINGS });
+  },
+});
+
+Deno.test({
+  name:
+    "v3 replication: a command's closing compaction confirms the replica it has not yet published to, then folds what is due (swamp-club#5375)",
+  ignore,
+  async fn() {
+    // the confirm's sync and the fold share the closing budget, which a
+    // loaded host can spend on the sync alone
+    setV3TeardownTimingForTesting({
+      probeGraceMs: STORAGE_PROBE_GRACE_MS,
+      releaseBoundMs: UNREACHABLE_RELEASE_BOUND_MS,
+      closingCompactionBudgetMs: 60_000,
+    });
+    try {
+      await withReplicationEnv(async (env) => {
+        // the default policy keeps the newest 2,500 and folds at least 500
+        await writeCommand(env, 3_001);
+        const local = commitCount((await env.paths()).commitsDb);
+        assert(local < 3_001, `nothing was compacted: ${local} commits stored`);
+      }, { timings: LONG_IDLE });
+    } finally {
+      setV3TeardownTimingForTesting(undefined);
+    }
   },
 });

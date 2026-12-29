@@ -26,6 +26,7 @@ import {
   type AuthGateDeps,
   blockMessage,
   createGatePassKeeper,
+  diagnoseHookGate,
   type NestedGateDeps,
   nestedGatePassValue,
   orchestratorBlockedError,
@@ -43,12 +44,16 @@ import type {
   WhoamiResponse,
 } from "../infrastructure/http/swamp_club_client.ts";
 import {
+  generateTestPostQuantumKey,
   generateTestSigningKey,
   type MintedProof,
   mintTestProof,
   type TestSigningKey,
   toSigninToken,
+  trustedKeysFor,
 } from "../domain/auth/proof_test_helpers.ts";
+import type { TrustedSigningKeys } from "../domain/auth/trusted_signing_keys.ts";
+import { verifyPostQuantumSignature } from "../domain/auth/proof_verifier.ts";
 
 const NOW = 1_800_000_000;
 const DAY = 86_400;
@@ -62,9 +67,12 @@ interface Harness {
   readonly dir: string;
   readonly repo: AuthVerificationRepository;
   readonly key: TestSigningKey;
+  /** trusts the harness key only */
+  readonly trusted: TrustedSigningKeys;
   readonly calls: AbortSignal[];
   deps(options?: {
     credential?: AuthGateCredential | null;
+    trustedKeys?: TrustedSigningKeys;
     answer?: IdentityCheckResult;
     now?: number;
     canWrite?: boolean;
@@ -85,10 +93,12 @@ async function withHarness(
       getSigninToken: () => token,
     });
     const calls: AbortSignal[] = [];
+    const trusted = trustedKeysFor(key);
     await fn({
       dir,
       repo,
       key,
+      trusted,
       calls,
       deps: (options = {}) => ({
         loadCredential: () =>
@@ -96,6 +106,7 @@ async function withHarness(
             options.credential === undefined ? CREDENTIAL : options.credential,
           ),
         verificationRepo: repo,
+        trustedKeys: options.trustedKeys ?? trusted,
         verifyIdentity: (_credential, signal) => {
           calls.push(signal);
           return Promise.resolve(
@@ -523,6 +534,13 @@ Deno.test("runAuthGate: a refresh attempt suppresses the next for an hour", asyn
   });
 });
 
+Deno.test("blockMessage: a redirected check names the address remedy, not a retry", () => {
+  const message = blockMessage({ kind: "refused", status: 307 });
+  assertStringIncludes(message, "with a redirect (HTTP 307)");
+  assertStringIncludes(message, "SWAMP_CLUB_URL (or swamp auth login --club)");
+  assertEquals(message.includes("Try again shortly"), false);
+});
+
 Deno.test("blockMessage: waits read in sensible units and days are pluralised", () => {
   assertStringIncludes(
     blockMessage({ kind: "refused", status: 429, retryAfterSeconds: 3600 }),
@@ -614,16 +632,8 @@ function nestedFrom(
   };
 }
 
-async function cacheTestKey(h: Harness): Promise<void> {
-  await saveProof(
-    h,
-    await mintTestProof(h.key, "some_other_key", { iat: NOW - DAY }),
-  );
-}
-
 Deno.test("runAuthGate: no credential with a valid nested pass passes and hands it on", async () => {
   await withHarness(async (h) => {
-    await cacheTestKey(h);
     const parentProof = await mintTestProof(h.key, "parent_key", {
       iat: NOW - DAY,
       exp: NOW + 13 * DAY,
@@ -644,7 +654,6 @@ Deno.test("runAuthGate: no credential with a valid nested pass passes and hands 
 
 Deno.test("runAuthGate: a nested pass is accepted past its exp under an ancestor started before it", async () => {
   await withHarness(async (h) => {
-    await cacheTestKey(h);
     const expired = await mintTestProof(h.key, "parent_key", {
       iat: NOW - 31 * DAY,
       exp: NOW - 17 * DAY,
@@ -664,7 +673,6 @@ Deno.test("runAuthGate: a nested pass is accepted past its exp under an ancestor
 
 Deno.test("runAuthGate: a nested pass whose proof expired before its ancestor started blocks", async () => {
   await withHarness(async (h) => {
-    await cacheTestKey(h);
     const old = await mintTestProof(h.key, "parent_key", {
       iat: NOW - 31 * DAY,
       exp: NOW - 17 * DAY,
@@ -678,7 +686,6 @@ Deno.test("runAuthGate: a nested pass whose proof expired before its ancestor st
 
 Deno.test("runAuthGate: a nested pass without exp (a signin token) blocks", async () => {
   await withHarness(async (h) => {
-    await cacheTestKey(h);
     const token = await mintTestProof(h.key, "parent_key", { iat: NOW - DAY });
     const outcome = await runAuthGate(
       h.deps({ credential: null, nested: nestedFrom(token) }),
@@ -689,7 +696,6 @@ Deno.test("runAuthGate: a nested pass without exp (a signin token) blocks", asyn
 
 Deno.test("runAuthGate: a nested pass signed by an untrusted key blocks", async () => {
   await withHarness(async (h) => {
-    await cacheTestKey(h);
     const forged = await mintTestProof(
       await generateTestSigningKey(h.key.publicKey.kid),
       "parent_key",
@@ -704,7 +710,6 @@ Deno.test("runAuthGate: a nested pass signed by an untrusted key blocks", async 
 
 Deno.test("runAuthGate: a nested pass from a pid that is not a live swamp ancestor blocks", async () => {
   await withHarness(async (h) => {
-    await cacheTestKey(h);
     const parentProof = await mintTestProof(h.key, "parent_key", {
       iat: NOW,
       exp: NOW + 14 * DAY,
@@ -724,7 +729,6 @@ Deno.test("runAuthGate: a nested pass from a pid that is not a live swamp ancest
 
 Deno.test("runAuthGate: a credential takes precedence over a nested pass", async () => {
   await withHarness(async (h) => {
-    await cacheTestKey(h);
     const parentProof = await mintTestProof(h.key, "parent_key", { iat: NOW });
     const nested = nestedFrom(parentProof);
     const outcome = await runAuthGate(
@@ -811,7 +815,6 @@ Deno.test("runAuthGate: a pass on a signin token hands down the file proof, neve
 Deno.test("runAuthGate: a pass on a signin token alone hands nothing down", async () => {
   await withHarness(
     async (h) => {
-      await cacheTestKey(h);
       const outcome = await runAuthGate(
         h.deps({ answer: { outcome: { kind: "unreachable", reason: "dns" } } }),
       );
@@ -837,7 +840,6 @@ Deno.test("nestedGatePassValue: names this run for its own proof, the issuer for
 
 Deno.test("runAuthGate: a grandchild passes under a daemon that outlived its proof", async () => {
   await withHarness(async (h) => {
-    await cacheTestKey(h);
     // the daemon was admitted on a proof that has since expired; the nested run
     // in between started later
     const daemonStart = NOW - 20 * DAY;
@@ -897,13 +899,12 @@ function orchestratorPass(minted: MintedProof): string {
 
 Deno.test("admitOrchestratorPass: a signed proof valid at the gate admits the worker, naming itself", async () => {
   await withHarness(async (h) => {
-    await cacheTestKey(h);
     const serveProof = await mintTestProof(h.key, "serve_key", {
       iat: NOW - DAY,
       exp: NOW + 13 * DAY,
     });
     const admission = await admitOrchestratorPass(
-      h.repo,
+      h.trusted,
       orchestratorPass(serveProof),
       NOW,
     );
@@ -920,26 +921,94 @@ Deno.test("admitOrchestratorPass: a signed proof valid at the gate admits the wo
   });
 });
 
-Deno.test("admitOrchestratorPass: a key neither cached nor embedded blocks", async () => {
+// the threat: anyone who can write the config dir
+async function cacheForgedProof(
+  h: Harness,
+  apiKey: string,
+): Promise<{ forger: TestSigningKey; forged: MintedProof }> {
+  const forger = await generateTestSigningKey();
+  const forged = await mintTestProof(forger, apiKey, {
+    iat: NOW - DAY,
+    exp: NOW + 365 * DAY,
+    scopes: ["vault:*"],
+  });
+  await saveProof(h, forged);
+  return { forger, forged };
+}
+
+Deno.test("admitOrchestratorPass: a pass signed by a key cached in auth_verified.json but not trusted blocks", async () => {
   await withHarness(async (h) => {
-    // Nothing cached, and the binary does not embed the test key: the serve's
-    // proof is never checked against a key the pass itself could supply.
-    const serveProof = await mintTestProof(h.key, "serve_key", {
+    const { forger } = await cacheForgedProof(h, "some_other_key");
+    const serveProof = await mintTestProof(forger, "serve_key", {
       iat: NOW - DAY,
       exp: NOW + 13 * DAY,
     });
     const admission = await admitOrchestratorPass(
-      h.repo,
+      h.trusted,
       orchestratorPass(serveProof),
       NOW,
     );
-    assertEquals(admission.kind, "block");
+    assert(admission.kind === "block");
+    assertEquals(admission.cause, "rejected_pass");
+  });
+});
+
+Deno.test("runAuthGate: a file proof signed by its own cached key is invalid, so the gate checks live", async () => {
+  await withHarness(async (h) => {
+    await cacheForgedProof(h, API_KEY);
+    const offline = await runAuthGate(h.deps());
+    assert(offline.kind === "block");
+    assertEquals(h.calls.length, 1);
+
+    const online = await runAuthGate(h.deps({ answer: verifiedWith() }));
+    assert(online.kind === "pass");
+    assertEquals(online.authMode, "verified");
+    assertEquals(online.proofScopes, undefined);
+    assertEquals(online.handoff, undefined);
+  });
+});
+
+Deno.test("runAuthGate: a signin token signed by a key cached in auth_verified.json is invalid", async () => {
+  let forger: TestSigningKey | undefined;
+  await withHarness(
+    async (h) => {
+      // the file proof is only there to cache the forger's key
+      const minted = await mintTestProof(forger!, "some_other_key", {
+        iat: NOW - DAY,
+      });
+      await saveProof(h, minted);
+      const outcome = await runAuthGate(h.deps());
+      assert(outcome.kind === "block");
+      assertEquals(h.calls.length, 1);
+    },
+    async () => {
+      forger = await generateTestSigningKey();
+      return toSigninToken(
+        await mintTestProof(forger, API_KEY, {
+          iat: NOW - DAY,
+          scopes: ["vault:*"],
+        }),
+      );
+    },
+  );
+});
+
+Deno.test("runAuthGate: a nested pass signed by a key cached in auth_verified.json blocks", async () => {
+  await withHarness(async (h) => {
+    const { forger } = await cacheForgedProof(h, "parent_key");
+    const parentProof = await mintTestProof(forger, "parent_key", {
+      iat: NOW - DAY,
+      exp: NOW + 13 * DAY,
+    });
+    const nested = nestedFrom(parentProof);
+    const outcome = await runAuthGate(h.deps({ credential: null, nested }));
+    assertEquals(outcome.kind, "block");
+    assertEquals(nested.checked, []);
   });
 });
 
 Deno.test("admitOrchestratorPass: no pass, a malformed pass or a nested pass blocks", async () => {
   await withHarness(async (h) => {
-    await cacheTestKey(h);
     const serveProof = await mintTestProof(h.key, "serve_key", {
       iat: NOW - DAY,
       exp: NOW + 13 * DAY,
@@ -952,7 +1021,7 @@ Deno.test("admitOrchestratorPass: no pass, a malformed pass or a nested pass blo
         formatNestedGatePass({ parentPid: 42, ...serveProof }),
       ]
     ) {
-      const admission = await admitOrchestratorPass(h.repo, value, NOW);
+      const admission = await admitOrchestratorPass(h.trusted, value, NOW);
       assert(admission.kind === "block", String(value));
       assertEquals(
         admission.cause,
@@ -964,7 +1033,6 @@ Deno.test("admitOrchestratorPass: no pass, a malformed pass or a nested pass blo
 
 Deno.test("admitOrchestratorPass: a forged signature, no exp, or an exp at or before the gate blocks", async () => {
   await withHarness(async (h) => {
-    await cacheTestKey(h);
     const forged = await mintTestProof(
       await generateTestSigningKey(h.key.publicKey.kid),
       "serve_key",
@@ -983,7 +1051,7 @@ Deno.test("admitOrchestratorPass: a forged signature, no exp, or an exp at or be
       ] as const
     ) {
       const admission = await admitOrchestratorPass(
-        h.repo,
+        h.trusted,
         orchestratorPass(minted),
         NOW,
       );
@@ -1007,7 +1075,12 @@ Deno.test("orchestratorBlockedError: reports no_credential with the orchestrator
 
 Deno.test("admitOrchestratorPass: a serve that refused for want of a proof blocks as such", async () => {
   await withHarness(async (h) => {
-    const admission = await admitOrchestratorPass(h.repo, undefined, NOW, true);
+    const admission = await admitOrchestratorPass(
+      h.trusted,
+      undefined,
+      NOW,
+      true,
+    );
     assert(admission.kind === "block");
     assertEquals(admission.cause, "serve_without_proof");
     assertStringIncludes(admission.detail, "no signed pass to give");
@@ -1198,5 +1271,262 @@ Deno.test("createGatePassKeeper: stop clears the timer and waits for a check in 
     await stopped;
     await ticking;
     assertEquals(keeper.current()?.proof, fresh.proof);
+  });
+});
+
+const PROOF_SCOPES = ["serve:*", "datastore:*"];
+
+Deno.test("runAuthGate: a file proof pass with no network call carries the proof's scopes", async () => {
+  await withHarness(async (h) => {
+    await saveProof(
+      h,
+      await mintTestProof(h.key, API_KEY, {
+        iat: NOW - DAY,
+        exp: NOW + DAY,
+        scopes: PROOF_SCOPES,
+      }),
+    );
+    const outcome = await runAuthGate(h.deps());
+    assert(outcome.kind === "pass");
+    assertEquals(h.calls.length, 0);
+    assertEquals(outcome.proofScopes, PROOF_SCOPES);
+  });
+});
+
+Deno.test("runAuthGate: a signin token pass inside its hour carries the token's scopes", async () => {
+  await withHarness(
+    async (h) => {
+      await runAuthGate(h.deps({ answer: verifiedWith() }));
+      const outcome = await runAuthGate(h.deps({ now: NOW + 60 * 59 }));
+      assert(outcome.kind === "pass");
+      assertEquals(h.calls.length, 1);
+      assertEquals(outcome.proofScopes, PROOF_SCOPES);
+    },
+    async (key) =>
+      toSigninToken(
+        await mintTestProof(key, API_KEY, {
+          iat: NOW - 90 * DAY,
+          scopes: PROOF_SCOPES,
+        }),
+      ),
+  );
+});
+
+Deno.test("runAuthGate: an offline pass on a valid proof carries the proof's scopes", async () => {
+  await withHarness(
+    async (h) => {
+      const outcome = await runAuthGate(
+        h.deps({ answer: { outcome: { kind: "unreachable", reason: "dns" } } }),
+      );
+      assert(outcome.kind === "pass");
+      assertEquals(outcome.authMode, "offline");
+      assertEquals(outcome.proofScopes, PROOF_SCOPES);
+    },
+    async (key) =>
+      toSigninToken(
+        await mintTestProof(key, API_KEY, {
+          iat: NOW - 90 * DAY,
+          scopes: PROOF_SCOPES,
+        }),
+      ),
+  );
+});
+
+Deno.test("runAuthGate: a verified pass carries the proof's scopes beside the live answer", async () => {
+  await withHarness(
+    async (h) => {
+      const outcome = await runAuthGate(h.deps({ answer: verifiedWith() }));
+      assert(outcome.kind === "pass");
+      assertEquals(outcome.liveResponse?.username, "u");
+      assertEquals(outcome.proofScopes, PROOF_SCOPES);
+    },
+    async (key) =>
+      toSigninToken(
+        await mintTestProof(key, API_KEY, {
+          iat: NOW - 90 * DAY,
+          scopes: PROOF_SCOPES,
+        }),
+      ),
+  );
+});
+
+Deno.test("runAuthGate: a fail-open pass with no proof carries no scopes", async () => {
+  await withHarness(async (h) => {
+    const outcome = await runAuthGate(
+      h.deps({ answer: { outcome: { kind: "server_error", status: 503 } } }),
+    );
+    assert(outcome.kind === "pass");
+    assertEquals(outcome.authMode, "offline");
+    assertEquals(outcome.proofScopes, undefined);
+  });
+});
+
+Deno.test("runAuthGate: a nested pass carries no scopes", async () => {
+  await withHarness(async (h) => {
+    const parentProof = await mintTestProof(h.key, "parent_key", {
+      iat: NOW - DAY,
+      exp: NOW + 13 * DAY,
+      scopes: PROOF_SCOPES,
+    });
+    const outcome = await runAuthGate(
+      h.deps({ credential: null, nested: nestedFrom(parentProof) }),
+    );
+    assert(outcome.kind === "pass");
+    assertEquals(outcome.proofScopes, undefined);
+  });
+});
+
+Deno.test("runAuthGate: a proof for another key lends no scopes", async () => {
+  await withHarness(async (h) => {
+    await saveProof(
+      h,
+      await mintTestProof(h.key, "swamp_some_other_key", {
+        iat: NOW - DAY,
+        exp: NOW + DAY,
+        scopes: PROOF_SCOPES,
+      }),
+    );
+    const outcome = await runAuthGate(h.deps({ answer: verifiedWith() }));
+    assert(outcome.kind === "pass");
+    assertEquals(outcome.proofScopes, undefined);
+  });
+});
+
+Deno.test("gate passes: a dual-signed proof keeps its pq through the nested and orchestrator passes", async () => {
+  await withHarness(async (h) => {
+    const ml = await generateTestPostQuantumKey();
+    const trusted = trustedKeysFor(h.key, ml);
+    const minted = await mintTestProof(h.key, "parent_key", {
+      iat: NOW - DAY,
+      exp: NOW + 13 * DAY,
+      pq: ml,
+    });
+
+    const nestedValue = formatNestedGatePass({
+      parentPid: PARENT_PID,
+      proof: minted.proof,
+      signature: minted.signature,
+    });
+    assertEquals(parseNestedGatePass(nestedValue)?.proof, minted.proof);
+    const nested = await runAuthGate(
+      h.deps({
+        credential: null,
+        trustedKeys: trusted,
+        nested: nestedFrom(minted),
+      }),
+    );
+    assert(nested.kind === "pass" && nested.handoff);
+    assertEquals(
+      await verifyPostQuantumSignature(nested.handoff.proof, trusted),
+      "verified",
+    );
+
+    const admission = await admitOrchestratorPass(
+      trusted,
+      orchestratorPass(minted),
+      NOW,
+    );
+    assert(admission.kind === "pass");
+    assertEquals(admission.handoff.proof, minted.proof);
+    assertEquals(
+      await verifyPostQuantumSignature(admission.handoff.proof, trusted),
+      "verified",
+    );
+  });
+});
+
+async function configDirEntries(dir: string): Promise<string[]> {
+  const names: string[] = [];
+  for await (const entry of Deno.readDir(dir)) names.push(entry.name);
+  return names.sort();
+}
+
+Deno.test("diagnoseHookGate: a valid cached proof passes", async () => {
+  await withHarness(async (h) => {
+    await saveProof(
+      h,
+      await mintTestProof(h.key, API_KEY, { iat: NOW - DAY, exp: NOW + DAY }),
+    );
+    const diagnosis = await diagnoseHookGate(
+      h.deps({ canWrite: false }),
+      h.dir,
+      true,
+    );
+    assertEquals(diagnosis, { kind: "pass" });
+    assertEquals(h.calls.length, 0);
+  });
+});
+
+Deno.test("diagnoseHookGate: no credential is blocked as no_credential", async () => {
+  await withHarness(async (h) => {
+    const diagnosis = await diagnoseHookGate(
+      h.deps({ credential: null, canWrite: false }),
+      h.dir,
+      true,
+    );
+    assertEquals(diagnosis, {
+      kind: "blocked",
+      proof: { kind: "no_credential" },
+      configDir: h.dir,
+      configDirOwned: true,
+    });
+  });
+});
+
+Deno.test("diagnoseHookGate: no cached proof is blocked as missing and writes nothing", async () => {
+  await withHarness(async (h) => {
+    const before = await configDirEntries(h.dir);
+    const diagnosis = await diagnoseHookGate(
+      h.deps({ canWrite: false }),
+      h.dir,
+      false,
+    );
+    assertEquals(diagnosis, {
+      kind: "blocked",
+      proof: { kind: "missing" },
+      configDir: h.dir,
+      configDirOwned: false,
+    });
+    assertEquals(await configDirEntries(h.dir), before);
+  });
+});
+
+Deno.test("diagnoseHookGate: an expired cached proof is blocked as expired", async () => {
+  await withHarness(async (h) => {
+    await saveProof(
+      h,
+      await mintTestProof(h.key, API_KEY, {
+        iat: NOW - 20 * DAY,
+        exp: NOW - DAY,
+      }),
+    );
+    const diagnosis = await diagnoseHookGate(
+      h.deps({ canWrite: false }),
+      h.dir,
+      true,
+    );
+    assertEquals(diagnosis.kind, "blocked");
+    if (diagnosis.kind === "blocked") {
+      assertEquals(diagnosis.proof, { kind: "expired" });
+    }
+  });
+});
+
+Deno.test("diagnoseHookGate: a proof signed by an unpinned key is blocked as invalid", async () => {
+  await withHarness(async (h) => {
+    const other = await generateTestSigningKey();
+    await saveProof(
+      h,
+      await mintTestProof(other, API_KEY, { iat: NOW - DAY, exp: NOW + DAY }),
+    );
+    const diagnosis = await diagnoseHookGate(
+      h.deps({ canWrite: false }),
+      h.dir,
+      true,
+    );
+    assertEquals(diagnosis.kind, "blocked");
+    if (diagnosis.kind === "blocked") {
+      assertEquals(diagnosis.proof.kind, "invalid");
+    }
   });
 });

@@ -33,7 +33,12 @@ import {
   relative,
   SEPARATOR,
 } from "@std/path";
-import { stringify as stringifyYaml } from "@std/yaml";
+import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
+import {
+  Workflow,
+  type WorkflowInput,
+} from "../../domain/workflows/workflow.ts";
+import { WorkflowSchemaError } from "../../domain/workflows/workflow_schema_error.ts";
 import {
   createTarGz,
   extractTarGz,
@@ -161,6 +166,22 @@ export interface ResolvedWebhookEntry {
   description?: string;
 }
 
+export interface ResolvedAuditSinkEntry {
+  /** Absent when neither the source text nor loading it gave a type. */
+  type?: string;
+  fileName: string;
+  name?: string;
+  description?: string;
+}
+
+export interface ResolvedEventSourceEntry {
+  /** Absent when neither the source text nor loading it gave a type. */
+  type?: string;
+  fileName: string;
+  name?: string;
+  description?: string;
+}
+
 export interface ExtensionPushResolvedData {
   name: string;
   version: string;
@@ -176,6 +197,8 @@ export interface ExtensionPushResolvedData {
   datastores: ResolvedDatastoreEntry[];
   reports: ResolvedReportEntry[];
   webhooks: ResolvedWebhookEntry[];
+  auditSinks: ResolvedAuditSinkEntry[];
+  eventSources: ResolvedEventSourceEntry[];
   skills: Array<{ name: string; fileCount: number }>;
   /** Folders listed under `apps:` in the manifest. */
   apps: string[];
@@ -206,6 +229,8 @@ export interface ExtensionPushSuccessData {
   datastoreCount: number;
   reportCount: number;
   webhookCount: number;
+  auditSinkCount: number;
+  eventSourceCount: number;
   skillCount: number;
   appCount: number;
   channel: string;
@@ -243,8 +268,14 @@ export interface ExtensionPushPrepareInput {
   allReportFiles: string[];
   reportEntryPoints: string[];
   webhooksDir: string;
+  auditSinksDir: string;
+  eventSourcesDir: string;
   allWebhookFiles: string[];
+  allAuditSinkFiles: string[];
+  allEventSourceFiles: string[];
   webhookEntryPoints: string[];
+  auditSinkEntryPoints: string[];
+  eventSourceEntryPoints: string[];
   /** base for the folders listed under `apps:` */
   appsDir: string;
   workflowFiles: Array<{ sourcePath: string; archiveName: string }>;
@@ -325,10 +356,12 @@ export type LocalGatesMode = "enforce" | "collect";
 
 export type LocalGate =
   | "content-collectives"
+  | "min-swamp-version"
   | "additional-files"
   | "apps"
   | "safety"
   | "source-syntax"
+  | "workflow-schema"
   | "dependency-trust"
   | "skills"
   | "fmt-lint"
@@ -403,6 +436,8 @@ export interface ExtensionPushCounts {
   datastores: number;
   reports: number;
   webhooks: number;
+  auditSinks: number;
+  eventSources: number;
   skills: number;
   apps: number;
 }
@@ -459,6 +494,11 @@ export interface ExtensionPushPrepareDeps {
     reportsDir: string,
     webhookFiles: string[],
     webhooksDir: string,
+    auditSinkFiles: string[],
+    auditSinksDir: string,
+    eventSourceFiles: string[],
+    eventSourcesDir: string,
+    sources?: ListingSources,
   ) => Promise<ExtensionContentMetadata>;
   analyzeExtensionSafety: (
     files: string[],
@@ -532,6 +572,7 @@ export interface ExtensionPushMetadata {
   binaries?: string[];
   channel?: string;
   license?: string;
+  minSwampVersion?: string;
   /** Public/default selection is represented by omission on the wire. */
   visibility?: "private";
   contentMetadata?: ExtensionContentMetadata;
@@ -543,7 +584,7 @@ export interface ExtensionPushExecuteDeps {
   >;
   initiatePush: (
     serverUrl: string,
-    metadata: ExtensionPushMetadata,
+    metadata: ExtensionPushMetadata & { archiveSize: number },
     apiKey: string,
   ) => Promise<{ uploadUrl: string }>;
   uploadArchive: (
@@ -589,6 +630,7 @@ import {
 import {
   checkExtensionQuality,
   checkUpgradeChainConsistency,
+  qualityFailureMessage,
 } from "../../domain/extensions/extension_quality_checker.ts";
 import {
   extractDependencySpecifiers,
@@ -603,9 +645,12 @@ import {
   type ReadOnlyLock,
 } from "../../domain/models/bundle.ts";
 import {
+  type ArgumentGap,
   contentFileName,
   extractContentMetadata,
+  type ListingSources,
 } from "../../domain/extensions/extension_content_extractor.ts";
+import { ListingModules } from "../../domain/extensions/listing_modules.ts";
 import { remediationFor } from "../../domain/extensions/extension_rule_catalog.ts";
 import {
   type ArchiveFile,
@@ -618,6 +663,14 @@ import {
   SECRET_UNSAFE_DOCS_RULE,
   secretDocsTargets,
 } from "@swamp-club/extension-scoring/secret-docs";
+import {
+  dataQueryTargets,
+  detectUnscopedDataQueries,
+  MAX_DATA_QUERY_FILE_BYTES,
+  MAX_DATA_QUERY_FILES,
+  MAX_SCANNED_DATA_QUERY_FINDINGS,
+  UNSCOPED_DATA_QUERY_RULE,
+} from "../../domain/extensions/unscoped_data_queries.ts";
 import { isAuditedCodeFile } from "@swamp-club/extension-scoring/dependency-audit";
 import { parseExtensionModule } from "@swamp-club/extension-scoring/source";
 import { declaresExport } from "../../domain/extensions/export_declaration.ts";
@@ -626,7 +679,12 @@ import {
   modelCatalogGap,
 } from "../../domain/extensions/model_catalog_gap.ts";
 import {
+  type MethodListingGap,
+  unlistedMethods,
+} from "../../domain/extensions/method_listing_gap.ts";
+import {
   type ListingLimitBreach,
+  REGISTRY_LISTING_LIMITS,
   registryListingLimitBreaches,
 } from "../../domain/extensions/registry_listing_limits.ts";
 import {
@@ -869,6 +927,16 @@ function buildReviewFileRefs(
       all: input.allWebhookFiles,
       entry: input.webhookEntryPoints,
     },
+    {
+      kind: "auditSink",
+      all: input.allAuditSinkFiles,
+      entry: input.auditSinkEntryPoints,
+    },
+    {
+      kind: "eventSource",
+      all: input.allEventSourceFiles,
+      entry: input.eventSourceEntryPoints,
+    },
   ];
   for (const group of groups) {
     const entrySet = new Set(group.entry);
@@ -888,6 +956,8 @@ function contentKindsPresent(
   if (input.allDatastoreFiles.length > 0) kinds.push("datastore");
   if (input.allReportFiles.length > 0) kinds.push("report");
   if (input.allWebhookFiles.length > 0) kinds.push("webhook");
+  if (input.allAuditSinkFiles.length > 0) kinds.push("auditSink");
+  if (input.allEventSourceFiles.length > 0) kinds.push("eventSource");
   return kinds;
 }
 
@@ -1101,6 +1171,7 @@ export async function extensionPushPrepare(
   const readable = symlinked.size > 0
     ? withoutFiles(input, new Set(symlinked.keys()))
     : input;
+  const listingSources = await readListingSources(readable);
   let contentMetadata: ExtensionContentMetadata | undefined;
   try {
     // entry points under the behaviors directory are read from it, so each
@@ -1124,6 +1195,11 @@ export async function extensionPushPrepare(
       readable.reportsDir,
       readable.allWebhookFiles,
       readable.webhooksDir,
+      readable.allAuditSinkFiles,
+      readable.auditSinksDir,
+      readable.allEventSourceFiles,
+      readable.eventSourcesDir,
+      listingSources,
     );
     if (behaviorEntryPoints.length > 0) {
       const fromBehaviors = await deps.extractContentMetadata(
@@ -1138,6 +1214,11 @@ export async function extensionPushPrepare(
         "",
         [],
         "",
+        [],
+        "",
+        [],
+        "",
+        listingSources,
       );
       contentMetadata = {
         ...contentMetadata,
@@ -1149,7 +1230,9 @@ export async function extensionPushPrepare(
       };
     }
     ctx.logger
-      .debug`Extracted content metadata: ${contentMetadata.models.length} models, ${contentMetadata.workflows.length} workflows, ${contentMetadata.vaults.length} vaults, ${contentMetadata.datastores.length} datastores, ${contentMetadata.reports.length} reports, ${contentMetadata.webhooks.length} webhooks`;
+      .debug`Extracted content metadata: ${contentMetadata.models.length} models, ${contentMetadata.workflows.length} workflows, ${contentMetadata.vaults.length} vaults, ${contentMetadata.datastores.length} datastores, ${contentMetadata.reports.length} reports, ${contentMetadata.webhooks.length} webhooks, ${contentMetadata.auditSinks.length} audit sinks, ${
+      contentMetadata.eventSources?.length ?? 0
+    } event sources`;
   } catch {
     ctx.logger.debug`Content metadata extraction failed, skipping`;
   }
@@ -1173,6 +1256,29 @@ export async function extensionPushPrepare(
             expectedCollective,
             mismatches: collectiveResult.mismatches,
           },
+        ),
+      );
+    }
+  }
+
+  // an older swamp ignores the unknown key and installs an extension that does
+  // nothing; only the declared minimum makes it refuse.
+  if (input.manifest.minSwampVersion === undefined) {
+    const nouns = {
+      auditSinks: "audit sink",
+      eventSources: "event source",
+    } as const;
+    const fields = (Object.keys(nouns) as (keyof typeof nouns)[])
+      .filter((field) => input.manifest[field].length > 0);
+    if (fields.length > 0) {
+      failGate(
+        "min-swamp-version",
+        validationFailed(
+          `An extension with ${fields.join(" and ")} must set ` +
+            "minSwampVersion in its manifest, so a swamp without " +
+            `${fields.map((field) => nouns[field]).join(" and ")} ` +
+            "extensions refuses to install it. " +
+            "Use the version printed by 'swamp version', without its -sha suffix.",
         ),
       );
     }
@@ -1260,15 +1366,21 @@ export async function extensionPushPrepare(
     ...input.allDatastoreFiles,
     ...input.allReportFiles,
     ...input.allWebhookFiles,
+    ...input.allAuditSinkFiles,
+    ...input.allEventSourceFiles,
     ...input.workflowFiles.map((wf) => wf.sourcePath),
     ...input.additionalFilePaths,
   ];
+  // an include: entry can name a file an entry point already imports; a second
+  // scan would double its findings and leave its acceptance reported stale.
   const allFiles = [
-    ...qualityFiles,
-    ...Object.values(input.dataFilesByKind ?? {}).flat(),
-    ...input.includeFilePaths,
-    ...input.binaryFilePaths,
-    ...(sidecar ? [sidecar.path] : []),
+    ...new Set([
+      ...qualityFiles,
+      ...Object.values(input.dataFilesByKind ?? {}).flat(),
+      ...input.includeFilePaths,
+      ...input.binaryFilePaths,
+      ...(sidecar ? [sidecar.path] : []),
+    ]),
   ];
   const binaryExemptSet = new Set(input.binaryFilePaths);
   // a file with a symlink on its path is refused by the symlink rule without
@@ -1330,6 +1442,44 @@ export async function extensionPushPrepare(
   }
   if (unparsed.length > 0) {
     failGate("source-syntax", validationFailed(unparsed.join("\n")));
+  }
+
+  // checked against this binary's schema only: a workflow it accepts can still
+  // carry a key an older swamp refuses
+  const invalidWorkflows: string[] = [];
+  for (const wf of input.workflowFiles) {
+    if (rejectedFiles.has(wf.sourcePath) || symlinked.has(wf.sourcePath)) {
+      continue;
+    }
+    const name = relative(input.repoDir, wf.sourcePath);
+    let text: string;
+    try {
+      text = await Deno.readTextFile(wf.sourcePath);
+    } catch {
+      continue;
+    }
+    try {
+      Workflow.fromData(parseYaml(text) as WorkflowInput);
+    } catch (error) {
+      rejectedFiles.add(wf.sourcePath);
+      invalidWorkflows.push(
+        error instanceof WorkflowSchemaError
+          ? error.inFile(name).message
+          : `${name}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+      );
+    }
+  }
+  if (invalidWorkflows.length > 0) {
+    failGate(
+      "workflow-schema",
+      validationFailed(
+        `Extension workflows fail the workflow schema; fix them and try again:\n${
+          invalidWorkflows.join("\n")
+        }`,
+      ),
+    );
   }
 
   // a rejected file (only collect mode gets here) is left out of later gates
@@ -1438,7 +1588,7 @@ export async function extensionPushPrepare(
       capabilities: [...descriptor.capabilities],
       run: [...descriptor.run],
       methods: descriptor.methods.map(({ behavior, type, methods }) => ({
-        behavior,
+        ...(behavior !== undefined ? { behavior } : {}),
         type,
         methods: [...methods],
       })),
@@ -1465,7 +1615,7 @@ export async function extensionPushPrepare(
       failGate(
         "fmt-lint",
         validationFailed(
-          "Extension has formatting or lint issues. Run 'swamp extension fmt <manifest-path>' to fix.",
+          qualityFailureMessage(qualityResult.issues),
           { qualityErrors: qualityResult.issues },
         ),
       );
@@ -1493,6 +1643,7 @@ export async function extensionPushPrepare(
     sidecar,
     safetyWarnings: safetyResult.warnings,
     files: allFiles.filter(notRejected),
+    listingSources,
     ...(contentMetadata
       ? { argumentSchemas: argumentSchemas(contentMetadata), contentMetadata }
       : {}),
@@ -1543,7 +1694,8 @@ export async function extensionPushPrepare(
     totalBundles = input.modelEntryPoints.length +
       input.vaultEntryPoints.length +
       input.datastoreEntryPoints.length + input.reportEntryPoints.length +
-      input.webhookEntryPoints.length;
+      input.webhookEntryPoints.length + input.auditSinkEntryPoints.length +
+      input.eventSourceEntryPoints.length;
     archiveBytes = input.cachedArchive!;
   } else {
     const built = await bundleAndArchive(
@@ -1727,6 +1879,8 @@ export async function extensionPushPrepare(
       datastores: input.datastoreEntryPoints.length,
       reports: input.reportEntryPoints.length,
       webhooks: input.webhookEntryPoints.length,
+      auditSinks: input.auditSinkEntryPoints.length,
+      eventSources: input.eventSourceEntryPoints.length,
       skills: input.skillDirs.length,
       apps: input.manifest.apps.length,
     },
@@ -1756,6 +1910,8 @@ function withoutEntryPoints(
     datastoreEntryPoints: input.datastoreEntryPoints.filter(keep),
     reportEntryPoints: input.reportEntryPoints.filter(keep),
     webhookEntryPoints: input.webhookEntryPoints.filter(keep),
+    auditSinkEntryPoints: input.auditSinkEntryPoints.filter(keep),
+    eventSourceEntryPoints: input.eventSourceEntryPoints.filter(keep),
   };
 }
 
@@ -1786,7 +1942,11 @@ function withoutFiles(
     allReportFiles: input.allReportFiles.filter(keep),
     reportEntryPoints: input.reportEntryPoints.filter(keep),
     allWebhookFiles: input.allWebhookFiles.filter(keep),
+    allAuditSinkFiles: input.allAuditSinkFiles.filter(keep),
+    allEventSourceFiles: input.allEventSourceFiles.filter(keep),
     webhookEntryPoints: input.webhookEntryPoints.filter(keep),
+    auditSinkEntryPoints: input.auditSinkEntryPoints.filter(keep),
+    eventSourceEntryPoints: input.eventSourceEntryPoints.filter(keep),
     workflowFiles: input.workflowFiles.filter((wf) => keep(wf.sourcePath)),
     // A skill directory holding a rejected path (a symlink inside it, or
     // the directory itself) goes with it.
@@ -1866,6 +2026,8 @@ export interface QualityFindingsInput {
   files: string[];
   argumentSchemas?: ArgumentSchemas;
   contentMetadata?: ExtensionContentMetadata;
+  /** what contentMetadata was read from, so its warnings match its listing */
+  listingSources?: ListingSources;
 }
 
 /**
@@ -1885,9 +2047,8 @@ export function bareImportResolverFor(
 }
 
 export function bareSpecifiersMessage(names: string[]): string {
-  return "Extension has bare imports that ship as written, which the " +
-    "registry's scorer cannot resolve, so it would score the documentation " +
-    "factors 0: " +
+  return "Extension has bare imports that ship as written, which nothing " +
+    "reading the published source can resolve: " +
     `${names.map((n) => JSON.stringify(n)).join(", ")}. Push rewrites a ` +
     "bare import only when the project's Deno config (deno.json or " +
     "deno.jsonc imports, an importMap file, a scope covering the module, " +
@@ -1915,6 +2076,93 @@ function uncataloguedModelMessage(
     } in its export const ${exportName} object`;
   return `${cause}, so the registry catalog will not list this behavior type. ` +
     "The extension still installs and the behavior still runs.";
+}
+
+function partialMethodListingMessage(gap: MethodListingGap): string {
+  const parts: string[] = [];
+  if (gap.bare.length > 0) {
+    parts.push(
+      `lists ${gap.bare.join(", ")} by name only, without description or ` +
+        "arguments",
+    );
+  }
+  const spreads = gap.omitted.filter((s) => s.startsWith("..."));
+  const values = gap.omitted.filter((s) => !s.startsWith("..."));
+  if (values.length > 0) {
+    parts.push(`lists none of the methods in ${values.join(", ")}`);
+  }
+  if (spreads.length > 0) {
+    parts.push(`leaves out every method spread in from ${spreads.join(", ")}`);
+  }
+  const sentences: string[] = [];
+  if (parts.length > 0) {
+    sentences.push(
+      `The registry listing for this file ${parts.join(", and ")}: push ` +
+        "reads method definitions from the extension's source text and could " +
+        "not resolve them.",
+    );
+  }
+  if (gap.overLimit.length > 0) {
+    sentences.push(
+      `The registry listing for this file leaves out ${
+        shortList(gap.overLimit)
+      }, since the registry discards a listing with more than ${REGISTRY_LISTING_LIMITS.methodsPerModel} methods.`,
+    );
+  }
+  if (gap.arguments.length > 0) {
+    const subject = sentences.length > 0
+      ? "It is also missing"
+      : "The registry listing for this file is missing";
+    sentences.push(
+      `${subject} argument details, which push reads from the extension's source text: ${
+        shortList(gap.arguments.map(argumentGapMessage), "; ")
+      }.`,
+    );
+  }
+  return `${sentences.join(" ")} The methods still install and run.`;
+}
+
+const MAX_LISTED_NAMES = 8;
+
+function shortList(names: string[], separator = ", "): string {
+  const more = names.length - MAX_LISTED_NAMES;
+  return names.slice(0, MAX_LISTED_NAMES).join(separator) +
+    (more > 0 ? `${separator}and ${more} more` : "");
+}
+
+function argumentGapMessage(gap: ArgumentGap): string {
+  const owner = gap.method === undefined
+    ? "global arguments"
+    : `method ${gap.method}`;
+  const parts: string[] = [];
+  if (gap.untyped.length > 0) {
+    parts.push(`no type for ${shortList(gap.untyped)}`);
+  }
+  if (gap.undescribed.length > 0) {
+    parts.push(`no description for ${shortList(gap.undescribed)}`);
+  }
+  if (gap.unread.length > 0) {
+    parts.push(`nothing from ${shortList(gap.unread)}`);
+  }
+  if (gap.approximate.length > 0) {
+    parts.push(
+      `the list may be wrong as well as short, since the effect of ${
+        shortList([...new Set(gap.approximate)])
+      } is not read`,
+    );
+  }
+  if (gap.overLimit.length > 0) {
+    parts.push(
+      `${
+        shortList(gap.overLimit)
+      } left out, since the registry discards a listing with more than ${
+        gap.method === undefined
+          ? REGISTRY_LISTING_LIMITS.globalArgumentsPerModel
+          : REGISTRY_LISTING_LIMITS.argumentsPerMethod
+      }`,
+    );
+  }
+  return `${owner} (${parts.join("; ")})`;
 }
 
 function exportNameOf(source: string): "model" | "behavior" {
@@ -1959,15 +2207,13 @@ async function behaviorSpellingUses(
 }
 
 /**
- * symlinks are never read. Documentation a cap leaves unread is reported as one
- * finding no acceptance can cover, since the registry fails the factor while
- * any is unchecked.
+ * the archive path of every packaged file, mapped back to the author's file;
+ * symlinks and unreadable entries are left out
  */
-async function secretUnsafeDocs(
+async function archiveListing(
   input: ExtensionPushPrepareInput,
   files: string[],
-  schemas: ArgumentSchemas | undefined,
-): Promise<ReviewFinding[]> {
+): Promise<{ authorOf: Map<string, string>; listing: ArchiveFile[] }> {
   const candidates = new Set([
     ...files,
     ...input.sourcePlan.entries.map((e) => e.sourcePath),
@@ -1988,6 +2234,72 @@ async function secretUnsafeDocs(
     authorOf.set(archivePath, file);
     listing.push({ path: archivePath, size });
   }
+  return { authorOf, listing };
+}
+
+// symlinks are never read; source a cap leaves unscanned is one finding
+async function unscopedDataQueries(
+  input: ExtensionPushPrepareInput,
+  files: string[],
+): Promise<ReviewFinding[]> {
+  const { authorOf, listing } = await archiveListing(input, files);
+  const { targets, unread } = dataQueryTargets(listing);
+  const findings: ReviewFinding[] = [];
+  let capped = false;
+  for (const path of targets) {
+    const file = authorOf.get(path)!;
+    const content = await readUnlessSymlink(file);
+    if (content === undefined) continue;
+    for (const f of detectUnscopedDataQueries(path, content)) {
+      if (findings.length >= MAX_SCANNED_DATA_QUERY_FINDINGS) {
+        capped = true;
+        break;
+      }
+      findings.push({
+        ruleId: UNSCOPED_DATA_QUERY_RULE,
+        dimension: "Data access",
+        severity: "medium",
+        file,
+        line: f.line,
+        message: f.message,
+        remediation: remediationFor(UNSCOPED_DATA_QUERY_RULE),
+      });
+    }
+    if (capped) break;
+  }
+  if (unread.length > 0 || capped) {
+    findings.push({
+      ruleId: UNSCOPED_DATA_QUERY_RULE,
+      dimension: "Data access",
+      severity: "medium",
+      file: "(extension)",
+      message: capped
+        ? `Source not fully checked for unscoped data queries: the scan ` +
+          `stops after ${MAX_SCANNED_DATA_QUERY_FINDINGS} findings.`
+        : `Source not checked for unscoped data queries: ${
+          unread.slice(0, 3).join(", ")
+        }${unread.length > 3 ? ` and ${unread.length - 3} more` : ""}. ` +
+          `Files over ${MAX_DATA_QUERY_FILE_BYTES / (1024 * 1024)} MiB, or ` +
+          `past ${MAX_DATA_QUERY_FILES} files, are not read.`,
+      remediation: capped
+        ? "Scope the flagged queries by specName."
+        : "Split or shrink the listed files.",
+    });
+  }
+  return findings;
+}
+
+/**
+ * symlinks are never read. Documentation a cap leaves unread is reported as one
+ * finding no acceptance can cover, since the registry fails the factor while
+ * any is unchecked.
+ */
+async function secretUnsafeDocs(
+  input: ExtensionPushPrepareInput,
+  files: string[],
+  schemas: ArgumentSchemas | undefined,
+): Promise<ReviewFinding[]> {
+  const { authorOf, listing } = await archiveListing(input, files);
 
   const importedMarkdown = new Set<string>();
   for (const { path } of listing) {
@@ -2101,6 +2413,7 @@ export async function runQualityFindings(
     files,
     argumentSchemas: schemas,
     contentMetadata,
+    listingSources,
   }: QualityFindingsInput,
 ): Promise<QualityFindings> {
   // report findings are warnings: a missing or stale report prompts rather than
@@ -2134,15 +2447,15 @@ export async function runQualityFindings(
   }
   const reviewRulesResult = await deps.checkReviewRules(reviewInput);
 
-  // the server-side scorer cannot resolve bare imports that ship as written;
-  // push rewrites those Deno resolves or an installed package.json dependency
-  // covers, so only the rest count.
+  // only bare imports push cannot rewrite count: the archive ships no config to resolve them
   const sourceFiles = [
     ...input.allModelFiles,
     ...input.allVaultFiles,
     ...input.allDatastoreFiles,
     ...input.allReportFiles,
     ...input.allWebhookFiles,
+    ...input.allAuditSinkFiles,
+    ...input.allEventSourceFiles,
   ];
   const resolver = bareImportResolverFor(input);
   const bareSpecifiers = new Set<string>();
@@ -2207,8 +2520,8 @@ export async function runQualityFindings(
     });
   }
 
-  // an entry point whose type or version the metadata cannot read ships in the
-  // archive but is left out of the registry catalog, so say so per file.
+  // an entry point whose type, version or methods the metadata cannot read
+  // ships in the archive but is listed partly or not at all, so say so per file.
   for (const file of input.modelEntryPoints) {
     let src: string;
     try {
@@ -2225,6 +2538,17 @@ export async function runQualityFindings(
         file,
         message: uncataloguedModelMessage(gap, exportNameOf(src)),
         remediation: remediationFor("uncatalogued-model"),
+      });
+    }
+    const listingGap = unlistedMethods(src, listingSources?.file(file, src));
+    if (listingGap) {
+      reviewRulesResult.warnings.push({
+        ruleId: "partial-method-listing",
+        dimension: "Registry catalog",
+        severity: "medium",
+        file,
+        message: partialMethodListingMessage(listingGap),
+        remediation: remediationFor("partial-method-listing"),
       });
     }
   }
@@ -2265,6 +2589,9 @@ export async function runQualityFindings(
   }
 
   for (const finding of await secretUnsafeDocs(input, files, schemas)) {
+    reviewRulesResult.warnings.push(finding);
+  }
+  for (const finding of await unscopedDataQueries(input, files)) {
     reviewRulesResult.warnings.push(finding);
   }
 
@@ -2392,7 +2719,8 @@ function collapseTestingCompleteness(
   const files = untested.map((w) => w.file);
   const total = input.modelEntryPoints.length + input.vaultEntryPoints.length +
     input.datastoreEntryPoints.length + input.reportEntryPoints.length +
-    input.webhookEntryPoints.length;
+    input.webhookEntryPoints.length + input.auditSinkEntryPoints.length +
+    input.eventSourceEntryPoints.length;
   const listed = files.slice(0, TESTING_COMPLETENESS_LISTED).map((f) =>
     fileRelativeToManifest(input.manifestDir, f, input.repoDir)
   );
@@ -2526,6 +2854,8 @@ function archivePathFor(
     ["datastores", input.allDatastoreFiles],
     ["reports", input.allReportFiles],
     ["webhooks", input.allWebhookFiles],
+    ["auditSinks", input.allAuditSinkFiles],
+    ["eventSources", input.allEventSourceFiles],
   ];
   for (const [kind, files] of typed) {
     if (!files.includes(file)) continue;
@@ -2624,6 +2954,9 @@ export async function* extensionPush(
           : {}),
         ...(input.channel ? { channel: input.channel } : {}),
         ...(input.manifest.license ? { license: input.manifest.license } : {}),
+        ...(input.manifest.minSwampVersion !== undefined
+          ? { minSwampVersion: input.manifest.minSwampVersion }
+          : {}),
         ...(requestedVisibility === "private"
           ? { visibility: requestedVisibility }
           : {}),
@@ -2635,7 +2968,7 @@ export async function* extensionPush(
       try {
         initResult = await deps.initiatePush(
           credentials.serverUrl,
-          pushMetadata,
+          { ...pushMetadata, archiveSize: input.archiveBytes.length },
           credentials.apiKey,
         );
       } catch (error) {
@@ -2730,6 +3063,8 @@ export async function* extensionPush(
           datastoreCount: input.counts.datastores,
           reportCount: input.counts.reports,
           webhookCount: input.counts.webhooks,
+          auditSinkCount: input.counts.auditSinks,
+          eventSourceCount: input.counts.eventSources,
           skillCount: input.counts.skills,
           appCount: input.counts.apps,
           channel: input.channel ?? "stable",
@@ -2791,7 +3126,7 @@ export async function readQualitySidecar(
 
 const CONTENT_COLLECTIVES_MESSAGE =
   "Extension content uses collectives that don't match the extension package. " +
-  "All behavior types, vault types, workflow names, datastore types, report names, and webhook types must use the same collective as the extension.";
+  "All behavior types, vault types, workflow names, datastore types, report names, webhook types, audit sink types, and event source types must use the same collective as the extension.";
 
 /**
  * the bundles are the ones this push just built, so the indexer loads them
@@ -2900,6 +3235,12 @@ function unverifiedCollectiveWarnings(
     ...(contentMetadata?.webhooks ?? []).map((w) =>
       loadedKey("webhooks", w.fileName)
     ),
+    ...(contentMetadata?.auditSinks ?? []).map((w) =>
+      loadedKey("auditSinks", w.fileName)
+    ),
+    ...(contentMetadata?.eventSources ?? []).map((w) =>
+      loadedKey("eventSources", w.fileName)
+    ),
   ]);
   const sources = entryPointsByKey(input);
   const unverified: Array<{ file: string; reason: string }> = [];
@@ -2955,6 +3296,18 @@ function entryPointsByKey(
   for (const f of input.webhookEntryPoints) {
     out.set(loadedKey("webhooks", contentFileName(input.webhooksDir, f)), f);
   }
+  for (const f of input.auditSinkEntryPoints) {
+    out.set(
+      loadedKey("auditSinks", contentFileName(input.auditSinksDir, f)),
+      f,
+    );
+  }
+  for (const f of input.eventSourceEntryPoints) {
+    out.set(
+      loadedKey("eventSources", contentFileName(input.eventSourcesDir, f)),
+      f,
+    );
+  }
   return out;
 }
 
@@ -2985,6 +3338,12 @@ function buildResolvedData(
   );
   const extractedWebhooksByFile = new Map(
     (contentMetadata?.webhooks ?? []).map((w) => [w.fileName, w]),
+  );
+  const extractedAuditSinksByFile = new Map(
+    (contentMetadata?.auditSinks ?? []).map((w) => [w.fileName, w]),
+  );
+  const extractedEventSourcesByFile = new Map(
+    (contentMetadata?.eventSources ?? []).map((w) => [w.fileName, w]),
   );
   // a type the static metadata could not read is shown as the loaded source
   // registers it, never as the file's path.
@@ -3059,6 +3418,30 @@ function buildResolvedData(
       description: extracted?.description,
     };
   });
+  const resolvedAuditSinks = input.auditSinkEntryPoints.map((f) => {
+    const relPath = relative(input.repoDir, f);
+    const name = contentFileName(input.auditSinksDir, f);
+    const extracted = extractedAuditSinksByFile.get(name);
+    const type = extracted?.type ?? loaded.get(loadedKey("auditSinks", name));
+    return {
+      ...(type !== undefined ? { type } : {}),
+      fileName: relPath,
+      name: extracted?.name,
+      description: extracted?.description,
+    };
+  });
+  const resolvedEventSources = input.eventSourceEntryPoints.map((f) => {
+    const relPath = relative(input.repoDir, f);
+    const name = contentFileName(input.eventSourcesDir, f);
+    const extracted = extractedEventSourcesByFile.get(name);
+    const type = extracted?.type ?? loaded.get(loadedKey("eventSources", name));
+    return {
+      ...(type !== undefined ? { type } : {}),
+      fileName: relPath,
+      name: extracted?.name,
+      description: extracted?.description,
+    };
+  });
 
   const resolvedReleaseNotes = input.releaseNotes ??
     input.manifest.releaseNotes;
@@ -3079,6 +3462,8 @@ function buildResolvedData(
     datastores: resolvedDatastores,
     reports: resolvedReports,
     webhooks: resolvedWebhooks,
+    auditSinks: resolvedAuditSinks,
+    eventSources: resolvedEventSources,
     apps: input.manifest.apps,
     skills: input.skillDirs.map((s) => ({
       name: s.name,
@@ -3092,6 +3477,31 @@ function buildResolvedData(
     labels: input.manifest.labels,
     dependencies: input.manifest.dependencies,
   };
+}
+
+/** the files of every kind, since a model can import a file listed under another one */
+async function readListingSources(
+  readable: ExtensionPushPrepareInput,
+): Promise<ListingSources> {
+  const texts = new Map<string, string>();
+  for (
+    const file of [
+      ...readable.allModelFiles,
+      ...readable.allVaultFiles,
+      ...readable.allDatastoreFiles,
+      ...readable.allReportFiles,
+      ...readable.allWebhookFiles,
+      ...readable.allAuditSinkFiles,
+      ...readable.allEventSourceFiles,
+    ]
+  ) {
+    try {
+      texts.set(file, await Deno.readTextFile(file));
+    } catch {
+      // the gates report a file that cannot be read
+    }
+  }
+  return new ListingModules(texts);
 }
 
 /**
@@ -3220,6 +3630,30 @@ async function bundleAndArchive(
     ctx,
     "webhook",
   );
+  const auditSinkBundles = new Map<string, string>();
+  await bundleEntryPoints(
+    input.auditSinkEntryPoints,
+    input.auditSinksDir,
+    auditSinkBundles,
+    compilationErrors,
+    deps,
+    denoPath,
+    bundleOptions,
+    ctx,
+    "auditSink",
+  );
+  const eventSourceBundles = new Map<string, string>();
+  await bundleEntryPoints(
+    input.eventSourceEntryPoints,
+    input.eventSourcesDir,
+    eventSourceBundles,
+    compilationErrors,
+    deps,
+    denoPath,
+    bundleOptions,
+    ctx,
+    "eventSource",
+  );
 
   if (compilationErrors.length > 0) {
     throw validationFailed(
@@ -3234,10 +3668,13 @@ async function bundleAndArchive(
     datastoreBundles,
     reportBundles,
     webhookBundles,
+    auditSinkBundles,
+    eventSourceBundles,
   ]);
 
   const totalBundles = bundles.size + vaultBundles.size +
-    datastoreBundles.size + reportBundles.size + webhookBundles.size;
+    datastoreBundles.size + reportBundles.size + webhookBundles.size +
+    auditSinkBundles.size + eventSourceBundles.size;
 
   const archiveBytes = await createArchive(
     input,
@@ -3246,6 +3683,8 @@ async function bundleAndArchive(
     datastoreBundles,
     reportBundles,
     webhookBundles,
+    auditSinkBundles,
+    eventSourceBundles,
     shippedImports,
     ctx,
   );
@@ -3324,6 +3763,8 @@ async function createArchive(
   datastoreBundles: Map<string, string>,
   reportBundles: Map<string, string>,
   webhookBundles: Map<string, string>,
+  auditSinkBundles: Map<string, string>,
+  eventSourceBundles: Map<string, string>,
   shippedImports: ShippedImport[],
   ctx: LibSwampContext,
 ): Promise<Uint8Array> {
@@ -3342,7 +3783,11 @@ async function createArchive(
       "reports",
       "report-bundles",
       "webhooks",
+      "auditSinks",
+      "eventSources",
       "webhook-bundles",
+      "audit-sink-bundles",
+      "event-source-bundles",
       "skills",
       "apps",
       "files",
@@ -3364,6 +3809,9 @@ async function createArchive(
         ...(input.manifest.visibility
           ? { visibility: input.manifest.visibility }
           : {}),
+        ...(input.manifest.minSwampVersion !== undefined
+          ? { minSwampVersion: input.manifest.minSwampVersion }
+          : {}),
         ...(input.manifest.repository
           ? { repository: input.manifest.repository }
           : {}),
@@ -3378,6 +3826,12 @@ async function createArchive(
         ...(input.manifest.webhooks.length > 0
           ? { webhooks: input.manifest.webhooks }
           : {}),
+        ...(input.manifest.auditSinks.length > 0
+          ? { auditSinks: input.manifest.auditSinks }
+          : {}),
+        ...(input.manifest.eventSources.length > 0
+          ? { eventSources: input.manifest.eventSources }
+          : {}),
         ...(input.manifest.skills.length > 0
           ? { skills: input.manifest.skills }
           : {}),
@@ -3386,6 +3840,9 @@ async function createArchive(
           : {}),
         ...(input.manifest.apps.length > 0
           ? { apps: input.manifest.apps }
+          : {}),
+        ...(input.manifest.shares !== undefined
+          ? { shares: input.manifest.shares }
           : {}),
         additionalFiles: input.manifest.additionalFiles,
         ...(input.manifest.binaries.length > 0
@@ -3419,6 +3876,8 @@ async function createArchive(
       ...input.allDatastoreFiles,
       ...input.allReportFiles,
       ...input.allWebhookFiles,
+      ...input.allAuditSinkFiles,
+      ...input.allEventSourceFiles,
     ]);
     const shippedSites: { written: string; shipped: string; file: string }[] =
       [];
@@ -3529,6 +3988,17 @@ async function createArchive(
       await Deno.writeTextFile(destPath, js);
     }
 
+    for (const [entryName, js] of auditSinkBundles) {
+      const destPath = join(extDir, "audit-sink-bundles", `${entryName}.js`);
+      await Deno.mkdir(dirname(destPath), { recursive: true });
+      await Deno.writeTextFile(destPath, js);
+    }
+    for (const [entryName, js] of eventSourceBundles) {
+      const destPath = join(extDir, "event-source-bundles", `${entryName}.js`);
+      await Deno.mkdir(dirname(destPath), { recursive: true });
+      await Deno.writeTextFile(destPath, js);
+    }
+
     // always written, so an empty record tells "nothing to audit" from an
     // archive that predates it; the bundle format lets a consumer tell it can
     // run these bundles.
@@ -3549,6 +4019,8 @@ async function createArchive(
         ["datastore-bundles", datastoreBundles],
         ["report-bundles", reportBundles],
         ["webhook-bundles", webhookBundles],
+        ["audit-sink-bundles", auditSinkBundles],
+        ["event-source-bundles", eventSourceBundles],
       ]),
       unaudited: input.graphDependencies?.unaudited ?? [],
     });

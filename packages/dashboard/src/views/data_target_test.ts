@@ -19,6 +19,7 @@
 
 import { assertEquals } from "@std/assert";
 import {
+  behaviorTarget,
   contentBytes,
   contentKind,
   type DataItem,
@@ -31,6 +32,7 @@ import {
   reportJsonName,
   resolveRunReportRefs,
   type RunView,
+  typeOfLink,
 } from "./data_target.ts";
 
 const SUMMARY = "@swamp/workflow-summary";
@@ -282,4 +284,26 @@ Deno.test("isRequestedReport: an empty varySuffix counts as no variant", () => {
   });
   assertEquals(isRequestedReport(emptySuffix, SUMMARY), true);
   assertEquals(isRequestedReport(emptySuffix, SUMMARY, "eu"), false);
+});
+
+Deno.test("behaviorTarget: a typed link always sends its type, an untyped one never does", () => {
+  assertEquals(
+    behaviorTarget({ modelName: "edge-1", modelType: "swamp/serve-share" }),
+    { modelIdOrName: "edge-1", modelType: "swamp/serve-share" },
+  );
+  assertEquals(behaviorTarget({ modelName: "edge-1" }), {
+    modelIdOrName: "edge-1",
+  });
+});
+
+Deno.test("typeOfLink: a page's links take the item's type as read, else the link's", () => {
+  assertEquals(
+    typeOfLink({ modelType: "swamp/serve-share" }, { modelName: "edge-1" }),
+    { modelType: "swamp/serve-share" },
+  );
+  assertEquals(
+    typeOfLink(null, { modelName: "edge-1", modelType: "swamp/serve-member" }),
+    { modelType: "swamp/serve-member" },
+  );
+  assertEquals(typeOfLink(null, { modelName: "edge-1" }), {});
 });

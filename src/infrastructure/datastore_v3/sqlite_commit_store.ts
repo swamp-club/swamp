@@ -46,18 +46,17 @@
  * @module
  */
 
-import {
-  DatabaseSync,
-  type SQLInputValue,
-  type StatementSync,
-} from "node:sqlite";
+import type { DatabaseSync, SQLInputValue, StatementSync } from "node:sqlite";
 import { dirname, resolve } from "@std/path";
-import { ensureDirSync } from "@std/fs";
+import { ensureDirSync, existsSync } from "@std/fs";
 import { maxOf } from "../../domain/array_extrema.ts";
 import { BlobRef } from "../../domain/datastore_v3/blob_ref.ts";
 import { readFileAccess } from "../../domain/datastore_v3/file_access.ts";
-import type { LiveDataVersion } from "../../domain/datastore_v3/catalog_projection.ts";
-import type { CatalogNameState } from "../../domain/datastore_v3/catalog_state.ts";
+import type {
+  LiveDataVersion,
+  LiveVersionChanges,
+} from "../../domain/datastore_v3/catalog_projection.ts";
+import type { CatalogNameChange } from "../../domain/datastore_v3/catalog_state.ts";
 import { DEFAULT_CHUNK_GRACE_MS } from "../../domain/datastore_v3/chunk_collector.ts";
 import { Commit } from "../../domain/datastore_v3/commit.ts";
 import type { HeadIdentity } from "../../domain/datastore_v3/commit_outbox.ts";
@@ -85,6 +84,8 @@ import {
   type PartitionLeaseMarks,
   type PartitionPageOfNames,
 } from "../../domain/datastore_v3/commit_store.ts";
+import type { CommitLogHistory } from "../../domain/datastore_v3/commit_log_entry.ts";
+import { TimeSlice } from "../persistence/scan_permits.ts";
 import {
   catalogNamesOfCommit,
   catalogNamesOfRawCommit,
@@ -112,7 +113,15 @@ import {
 import { WriterFencedError } from "../../domain/datastore_v3/writer_lease.ts";
 import { DatastoreOwner } from "../../domain/datastore_v3/datastore_owner.ts";
 import { UserError } from "../../domain/errors.ts";
-import { PartitionKey } from "../../domain/datastore_v3/partition_key.ts";
+import {
+  DEFINITION_PARTITION_RANGE,
+  MODEL_CONFIG_PARTITION_RANGE,
+  PartitionKey,
+  RUN_PARTITION_RANGE,
+  SHARED_KEY_PARTITION_RANGE,
+} from "../../domain/datastore_v3/partition_key.ts";
+import { forwardedCommitClass } from "../../domain/datastore_v3/forwarded_commit_class.ts";
+import { withSpan, withSyncSpan } from "../tracing/tracer.ts";
 import type { RecordKey } from "../../domain/datastore_v3/record_key.ts";
 import type { ObservedBaseEntry } from "../../domain/datastore_v3/observed_base.ts";
 import { VersionRanges } from "../../domain/datastore_v3/version_ranges.ts";
@@ -121,7 +130,13 @@ import {
   runMigration,
   type SqliteMigration,
 } from "./sqlite_migration.ts";
-import { useWalJournal } from "./sqlite_wal.ts";
+import { useWalJournal } from "../persistence/sqlite_wal.ts";
+import {
+  type CommitsDbGate,
+  commitsDbGatePath,
+  type GatedDatabase,
+  openGatedDatabase,
+} from "./commits_db_gate.ts";
 
 /**
  * The schema migrations, in order. Migration `i` takes a database at
@@ -563,6 +578,72 @@ const MIGRATIONS: readonly SqliteMigration[] = [
   },
 ];
 
+/**
+ * a run lock knows only the run id, the tail of its partition key. Outside the
+ * migrations: every checkout shares a filesystem datastore's commits.db, and a
+ * schema bump would lock an older swamp out of all of them
+ */
+const RUN_TAIL_INDEX = `
+  CREATE INDEX IF NOT EXISTS partition_heads_by_tail
+    ON partition_heads (namespace, substr(partition, -36));
+`;
+
+/**
+ * outside the migrations, as RUN_TAIL_INDEX is, and never built at open, being
+ * slow on a large store. Its queries say +namespace, or the planner takes the key
+ */
+export const BASE_FILES_OWNER_INDEX = `
+  CREATE INDEX IF NOT EXISTS base_files_by_owner
+    ON base_files (owner, namespace, record_key);
+`;
+
+/**
+ * the rows of deleted files, by when each was removed; outside the migrations
+ * and built as BASE_FILES_OWNER_INDEX is. No row expires without it
+ */
+export const BASE_FILES_REMOVED_INDEX = `
+  CREATE INDEX IF NOT EXISTS base_files_removed
+    ON base_files (owner, namespace, COALESCE(changed_seq, 0)) WHERE present = 0;
+`;
+
+/** a namespace whose last batch read serve refused; outside the migrations, so no schema bump */
+const FOLLOW_BATCH_REFUSED = `
+  CREATE TABLE IF NOT EXISTS follow_batch_refused (
+    namespace TEXT PRIMARY KEY
+  ) STRICT, WITHOUT ROWID;
+`;
+
+/** at least one chunk, then on until `until`; false when it came with more to do */
+function inChunks(
+  until: number,
+  change: (limit: number) => number | bigint,
+): boolean {
+  while (Number(change(REMOVED_FILES_CHUNK)) === REMOVED_FILES_CHUNK) {
+    if (performance.now() >= until) return false;
+  }
+  return true;
+}
+
+function hasSharedKeys(partition: string): boolean {
+  const { from, to } = SHARED_KEY_PARTITION_RANGE;
+  return partition >= from && partition < to;
+}
+
+/**
+ * a definition's row stays while another partition holds a record at its key: a
+ * copy may yet replay that put, which only the row's mark refuses
+ */
+const NOT_HELD_ELSEWHERE =
+  "AND f.record_key NOT IN (SELECT r.record_key FROM base_records AS r " +
+  `WHERE r.namespace = ?2 AND r.partition >= '${SHARED_KEY_PARTITION_RANGE.from}' ` +
+  `AND r.partition < '${SHARED_KEY_PARTITION_RANGE.to}') `;
+
+function hasIndex(db: DatabaseSync, name: string): boolean {
+  return db.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
+  ).get(name) !== undefined;
+}
+
 /** The owner row of `db` (swamp-club#4063), undefined when it holds none. */
 function readOwner(db: DatabaseSync): DatastoreOwner | undefined {
   const row = db.prepare(
@@ -586,18 +667,39 @@ function readOwner(db: DatabaseSync): DatastoreOwner | undefined {
  * read under the lease, decides.
  */
 export function peekDatastoreOwner(path: string): DatastoreOwner | undefined {
-  let db: DatabaseSync;
+  let connection: GatedDatabase;
   try {
-    db = new DatabaseSync(path, { readOnly: true });
+    connection = openGatedDatabase(path, { readOnly: true });
   } catch {
     return undefined;
   }
   try {
-    return readOwner(db);
+    return readOwner(connection.db);
   } catch {
     return undefined;
   } finally {
-    db.close();
+    connection.close();
+  }
+}
+
+/**
+ * The owner the `commits.db` at `path` names, for a check no lease decides:
+ * undefined when none is named (an absent file, a store from before owners,
+ * an unclaimed one); a read failure throws, so the guarded write is refused.
+ */
+export function readDatastoreOwnerStrict(
+  path: string,
+): DatastoreOwner | undefined {
+  if (!existsSync(path)) return undefined;
+  const connection = openGatedDatabase(path, { readOnly: true });
+  try {
+    const table = connection.db.prepare(
+      "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'datastore_owner'",
+    ).get();
+    if (table === undefined) return undefined;
+    return readOwner(connection.db);
+  } finally {
+    connection.close();
   }
 }
 
@@ -606,29 +708,65 @@ export function peekDatastoreOwner(path: string): DatastoreOwner | undefined {
  * open as a store (a restored replica); undefined when it cannot be read
  */
 export function peekHighWaterCursor(path: string): number | undefined {
-  let db: DatabaseSync;
+  return peekCopy(path)?.mark.cursor;
+}
+
+export interface PeekedCopy {
+  readonly mark: HighWaterMark;
+  readonly writerFence?: number;
+}
+
+/**
+ * highWaterMark() and writerFence() of a file this process does not open as a
+ * store, read together; undefined when it cannot be read
+ */
+export function peekCopy(path: string): PeekedCopy | undefined {
+  let connection: GatedDatabase;
   try {
-    db = new DatabaseSync(path, { readOnly: true });
+    connection = openGatedDatabase(path, { readOnly: true });
   } catch {
     return undefined;
   }
+  const db = connection.db;
   try {
     db.exec("BEGIN");
     try {
       const row = db.prepare(
-        "SELECT cursor FROM commits ORDER BY cursor DESC LIMIT 1",
-      ).get() as { cursor: number } | undefined;
-      if (row !== undefined) return row.cursor;
-      return (db.prepare("SELECT point FROM compaction WHERE id = 1").get() as
-        | { point: number }
-        | undefined)?.point ?? 0;
+        "SELECT cursor, namespace, partition, seq, txn_id FROM commits ORDER BY cursor DESC LIMIT 1",
+      ).get() as Omit<CommitRow, "body"> | undefined;
+      const point = row !== undefined
+        ? undefined
+        : db.prepare("SELECT point FROM compaction WHERE id = 1").get() as
+          | { point: number }
+          | undefined;
+      // a replica an older swamp wrote may have no such table
+      const fenced = db.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'writer_fence'",
+      ).get() !== undefined;
+      const fence = fenced
+        ? db.prepare("SELECT fence FROM writer_fence WHERE id = 1").get() as
+          | { fence: number }
+          | undefined
+        : undefined;
+      return {
+        mark: row === undefined ? { cursor: point?.point ?? 0 } : {
+          cursor: row.cursor,
+          commit: {
+            namespace: row.namespace,
+            partition: row.partition,
+            seq: row.seq,
+            txnId: row.txn_id,
+          },
+        },
+        ...(fence === undefined ? {} : { writerFence: fence.fence }),
+      };
     } finally {
       db.exec("COMMIT");
     }
   } catch {
     return undefined;
   } finally {
-    db.close();
+    connection.close();
   }
 }
 
@@ -638,6 +776,62 @@ export const COMMIT_STORE_SCHEMA_NEWER_CODE = "datastore_v3_schema_newer";
 /** The schema version this store writes. */
 export const COMMIT_STORE_SCHEMA_VERSION = MIGRATIONS.length;
 
+export interface DefinitionOpRow {
+  readonly partition: string;
+  readonly seq: number;
+  readonly kind: string | null;
+  readonly key: string | null;
+  /** base64 content; for an auto-definition only when its file is named by an id */
+  readonly inline: string | null;
+  /** what names chunked content, as JSON; for the same files */
+  readonly blob: string | null;
+}
+
+/** where a log stands: equal marks of one store mean nothing was committed */
+export interface LogMark {
+  readonly cursor: number;
+  readonly point: number;
+  /** changes when the store's content is replaced in place */
+  readonly generation: number;
+}
+
+export interface DefinitionHead {
+  readonly partition: string;
+  readonly seq: number;
+  /** the seq its compacted base holds; commits kept at or below it are history */
+  readonly compacted: number;
+}
+
+export interface DefinitionBaseRow {
+  readonly partition: string;
+  readonly key: string;
+  readonly inline: string | null;
+  readonly blob: string | null;
+}
+
+const UUID_FILE_GLOB = `*/${
+  [8, 4, 4, 4, 12].map((n) => "?".repeat(n)).join("-")
+}.yaml`;
+
+const NAMED_BY_CONTENT =
+  `(c.partition >= 'config' AND c.partition < 'confih') OR json_extract(op.value, '$.key') GLOB '${UUID_FILE_GLOB}'`;
+
+const DEFINITION_OPS_SQL = "SELECT c.partition AS partition, c.seq AS seq, " +
+  "json_extract(op.value, '$.kind') AS kind, " +
+  "json_extract(op.value, '$.key') AS key, " +
+  `CASE WHEN ${NAMED_BY_CONTENT} THEN json_extract(op.value, '$.inline') END AS inline, ` +
+  `CASE WHEN ${NAMED_BY_CONTENT} THEN json_extract(op.value, '$.blob') END AS blob ` +
+  "FROM json_each(?) AS w CROSS JOIN commits AS c ON c.namespace = ? " +
+  "AND c.partition = json_extract(w.value, '$[0]') " +
+  "AND c.seq > json_extract(w.value, '$[1]') " +
+  "LEFT JOIN json_each(CASE WHEN json_valid(c.body) THEN c.body ELSE '{}' END, " +
+  "'$.ops') AS op ON op.type = 'object' ORDER BY c.partition, c.seq, op.key";
+
+/** by partition_heads_by_tail, so a lookup reads only the run's own rows */
+export const RUN_PARTITIONS_SQL =
+  "SELECT partition FROM partition_heads WHERE namespace = ? " +
+  "AND substr(partition, -36) = ? AND partition >= ? AND partition < ?";
+
 /** How many rebuilt partitions a store keeps by default. */
 export const DEFAULT_CACHED_PARTITIONS = 1024;
 
@@ -645,13 +839,26 @@ export const DEFAULT_CACHED_PARTITIONS = 1024;
 export const DEFAULT_SNAPSHOT_INTERVAL = 1000;
 
 /** Rows read per query while rebuilding a partition. */
-const REBUILD_PAGE = 500;
+// a page holds whole commit bodies, so a large commit's page stays short
+const REBUILD_PAGE = 50;
 
 /**
  * Commits folded per compaction transaction by default. The fold runs
  * synchronously inside the transaction, like an append's fsync.
  */
 export const COMPACTION_BATCH = 250;
+
+const FOLD_SLICE_MS = 50;
+/** how long one transaction spends forgetting deleted files' rows; the rest wait for the next */
+const REMOVED_FILES_SLICE_MS = 10;
+const REMOVED_FILES_CHUNK = 500;
+
+/**
+ * a batch stops taking work once it has held the store's queue this long, so
+ * an append queued behind it waits about this long, as the chunk sweep's
+ * SWEEP_BATCH_BUDGET_MS bounds a writer's wait on a sweep batch
+ */
+export const COMPACTION_BATCH_BUDGET_MS = 1_000;
 
 /** Hashes looked up per query by `referencedChunks`. */
 const REF_LOOKUP_PAGE = 500;
@@ -713,6 +920,45 @@ export interface SqliteCommitStoreOptions {
    * (`integration/datastore_v3_rules_test.ts`).
    */
   readonly follower?: boolean;
+  /**
+   * A mirror of a log that validated every commit already: an append applies
+   * as a replay does, so a version its seed marks removed may be recorded
+   * again. Only serve's head-base fold opens one (`integration/head_base_rules_test.ts`).
+   */
+  readonly replayed?: boolean;
+  /** for tests: called before each step of {@link SqliteCommitStore.installFileFrom}; a throw is a fault there */
+  readonly installFault?: (step: InstallFileStep) => void;
+  /** for tests: awaited between the pages of a paged commit read */
+  readonly betweenReadPages?: () => Promise<void>;
+}
+
+export type InstallFileStep =
+  | "prepare"
+  | "close"
+  | "rename"
+  | "sync"
+  | "reopen";
+
+export type FileInstallMethod = "rename" | "rows";
+
+/**
+ * the store's file was replaced while a paged read was under way, so the pages
+ * read so far describe another file; reading again from the start is safe
+ */
+export class CommitStoreReplacedError extends Error {
+  readonly retryable = true;
+
+  constructor() {
+    super("commits.db was replaced while it was read; read it again");
+    this.name = "CommitStoreReplacedError";
+  }
+}
+
+/** a base index and the file generation and point it was built at */
+interface BuiltBaseIndex {
+  readonly generation: number;
+  readonly point: number;
+  readonly entries: readonly BaseIndexEntry[];
 }
 
 /**
@@ -812,7 +1058,15 @@ interface CommitRow {
  * {@link GROUP_COMMIT_MAX_COMMITS} share one.
  */
 export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
-  readonly #db: DatabaseSync;
+  #db: DatabaseSync;
+  /** held shared for the connection's life; undefined only for a store opened without one */
+  #gate: CommitsDbGate | undefined;
+  /** {@link SqliteCommitStoreOptions.replicated} as opened */
+  #replicated = false;
+  /** moves whenever the file under the connection is replaced: by rename or by rows */
+  #generation = 0;
+  #installFault: ((step: InstallFileStep) => void) | undefined;
+  #betweenReadPages: (() => Promise<void>) | undefined;
   readonly #cachedPartitions: number;
   readonly #snapshotInterval: number;
   /** Rebuilt partitions, least recently used first. */
@@ -822,9 +1076,15 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
   readonly #afterAppendWrites: ((commit: Commit) => void) | undefined;
   /** {@link SqliteCommitStoreOptions.follower}. */
   readonly #follower: boolean;
-  readonly #indexCache = new Map<
+  readonly #indexCache = new Map<string, BuiltBaseIndex>();
+  /** base index builds under way, one per namespace, joined by every request for that point */
+  readonly #indexBuilds = new Map<
     string,
-    { point: number; entries: readonly BaseIndexEntry[] }
+    {
+      generation: number;
+      point: number;
+      build: Promise<readonly BaseIndexEntry[]>;
+    }
   >();
   #connectionKey: string | undefined;
   /** Append transactions committed; see {@link appendTransactions}. */
@@ -834,6 +1094,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
   readonly #headListeners = new Set<(replaced: boolean) => void>();
   /** The leader's cursor {@link appendFromLeader} inserts its commit at. */
   #leaderCursor: number | undefined;
+  readonly #replayed: boolean;
   #queue: Promise<unknown> = Promise.resolve();
   /**
    * The appends queued since the last other queued work, not yet started:
@@ -841,32 +1102,42 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
    */
   #openGroup: PendingAppend[] | undefined;
   #closed = false;
+  /** set by an install that failed midway, which closed the connection itself */
+  #connectionClosed = false;
 
-  readonly #selectHead: StatementSync;
-  readonly #selectTxnSeq: StatementSync;
-  readonly #selectTxnUpTo: StatementSync;
-  readonly #selectTxnAtSeq: StatementSync;
-  readonly #selectMaxSeq: StatementSync;
-  readonly #insertCommit: StatementSync;
-  readonly #upsertHead: StatementSync;
-  readonly #selectPartitionPage: StatementSync;
-  readonly #selectNewestAfter: StatementSync;
-  readonly #selectChanges: StatementSync;
-  readonly #selectSnapshot: StatementSync;
-  readonly #upsertSnapshot: StatementSync;
-  readonly #insertChunkRef: StatementSync;
-  readonly #insertChunkPartition: StatementSync;
-  readonly #selectChunkPartitions: StatementSync;
-  readonly #selectChunkPartitionsAfter: StatementSync;
-  readonly #selectBaseKeysNaming: StatementSync;
+  #selectHead!: StatementSync;
+  #selectTxnSeq!: StatementSync;
+  #selectTxnUpTo!: StatementSync;
+  #selectTxnAtSeq!: StatementSync;
+  #selectMaxSeq!: StatementSync;
+  #insertCommit!: StatementSync;
+  #selectHeadCursor!: StatementSync;
+  #selectLastCursor!: StatementSync;
+  /**
+   * the cursor of the newest commit that changes what other commits are judged
+   * against; set at insert, so one rolled back may leave it past the last
+   * cursor, which authorityCursor clamps
+   */
+  #authorityCursor: number;
+  #upsertHead!: StatementSync;
+  #selectPartitionPage!: StatementSync;
+  #selectNewestAfter!: StatementSync;
+  #selectChanges!: StatementSync;
+  #selectSnapshot!: StatementSync;
+  #upsertSnapshot!: StatementSync;
+  #insertChunkRef!: StatementSync;
+  #insertChunkPartition!: StatementSync;
+  #selectChunkPartitions!: StatementSync;
+  #selectChunkPartitionsAfter!: StatementSync;
+  #selectBaseKeysNaming!: StatementSync;
   /** `referencedChunks` for a full page of {@link REF_LOOKUP_PAGE} hashes. */
-  readonly #selectRefPage: StatementSync;
-  readonly #selectPoint: StatementSync;
-  readonly #selectCompactedSeq: StatementSync;
-  readonly #selectWriterFence: StatementSync;
-  readonly #upsertWriterFence: StatementSync;
+  #selectRefPage!: StatementSync;
+  #selectPoint!: StatementSync;
+  #selectCompactedSeq!: StatementSync;
+  #selectWriterFence!: StatementSync;
+  #upsertWriterFence!: StatementSync;
   /** The compacted base's tables (swamp-club#3258). */
-  readonly #base: SqliteCompactedBase;
+  #base!: SqliteCompactedBase;
 
   private constructor(
     db: DatabaseSync,
@@ -876,14 +1147,25 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     boundTxnIds: boolean,
     afterAppendWrites: ((commit: Commit) => void) | undefined,
     follower: boolean,
+    replayed: boolean,
   ) {
     this.#db = db;
     this.#follower = follower;
+    this.#replayed = replayed;
     this.#cachedPartitions = cachedPartitions;
     this.#snapshotInterval = snapshotInterval;
     this.#groupCommit = groupCommit;
     this.#boundTxnIds = boundTxnIds;
     this.#afterAppendWrites = afterAppendWrites;
+    this.#bind(db);
+    // Opened with history whose kind is not known: every commit so far counts.
+    this.#authorityCursor = this.lastCursor();
+  }
+
+  /** points the connection, every prepared statement and the base at `db` */
+  #bind(db: DatabaseSync): void {
+    this.#db = db;
+    const follower = this.#follower;
     this.#selectHead = db.prepare(
       "SELECT seq, highest_fence FROM partition_heads WHERE namespace = ? AND partition = ?",
     );
@@ -910,6 +1192,12 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     );
     this.#insertCommit = db.prepare(
       "INSERT INTO commits (namespace, partition, seq, txn_id, fence, at, body) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    );
+    this.#selectHeadCursor = db.prepare(
+      "SELECT cursor FROM commits WHERE namespace = ? AND partition = ? ORDER BY seq DESC LIMIT 1",
+    );
+    this.#selectLastCursor = db.prepare(
+      "SELECT MAX(cursor) AS cursor FROM commits",
     );
     this.#upsertHead = db.prepare(
       "INSERT INTO partition_heads (namespace, partition, seq, highest_fence) VALUES (?, ?, ?, ?) " +
@@ -998,18 +1286,30 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       DEFAULT_SNAPSHOT_INTERVAL;
     requirePositive(snapshotInterval, "snapshotInterval");
     const key = resolve(path);
-    const store = new SqliteCommitStore(
-      openCommitsDatabase(path, {
-        replicated: options.replicated === true ||
-          autoCheckpointOffAt.has(key),
-      }),
-      cachedPartitions,
-      snapshotInterval,
-      options.groupCommit ?? true,
-      options.boundTxnIds ?? true,
-      options.afterAppendWrites,
-      options.follower === true,
-    );
+    const connection = openCommitsDatabase(path, {
+      replicated: options.replicated === true ||
+        autoCheckpointOffAt.has(key),
+    });
+    let store: SqliteCommitStore;
+    try {
+      store = new SqliteCommitStore(
+        connection.db,
+        cachedPartitions,
+        snapshotInterval,
+        options.groupCommit ?? true,
+        options.boundTxnIds ?? true,
+        options.afterAppendWrites,
+        options.follower === true,
+        options.replayed === true,
+      );
+    } catch (error) {
+      connection.close();
+      throw error;
+    }
+    store.#gate = connection.gate;
+    store.#replicated = options.replicated === true;
+    store.#installFault = options.installFault;
+    store.#betweenReadPages = options.betweenReadPages;
     store.#connectionKey = key;
     let connections = storeConnections.get(key);
     if (connections === undefined) {
@@ -1027,6 +1327,16 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
    */
   get appendTransactions(): number {
     return this.#appendTransactions;
+  }
+
+  /** the transaction's COMMIT is its fsync; the span counts what it covered */
+  #commitAppends(commits: number): void {
+    withSyncSpan(
+      "swamp.datastore.v3.commit_store.fsync",
+      { "swamp.datastore.v3.commits": commits },
+      () => this.#db.exec("COMMIT"),
+    );
+    this.#appendTransactions++;
   }
 
   /** for tests */
@@ -1117,6 +1427,11 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     });
   }
 
+  /** moves whenever the file under this store is replaced, as a restore does */
+  fileGeneration(): number {
+    return this.#generation;
+  }
+
   /**
    * The highest writer fence this store has seen (swamp-club#3359), or
    * undefined while no fenced writer has written it.
@@ -1124,6 +1439,57 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
   writerFence(): number | undefined {
     this.#assertOpen();
     return this.#storedWriterFence();
+  }
+
+  hasBaseFilesOwnerIndex(): boolean {
+    this.#assertOpen();
+    return hasIndex(this.#db, "base_files_by_owner");
+  }
+
+  hasBaseFilesRemovedIndex(): boolean {
+    this.#assertOpen();
+    return hasIndex(this.#db, "base_files_removed");
+  }
+
+  /**
+   * true when this call built it: slow on a large store, so the caller picks
+   * when. `build` runs on a connection of its own while the store's queue is
+   * held, so this process's writes wait in it rather than on SQLite's busy timeout.
+   */
+  ensureBaseFilesOwnerIndex(
+    build?: (path: string, sql: string) => Promise<void>,
+  ): Promise<boolean> {
+    return this.#ensureIndex(
+      () => this.hasBaseFilesOwnerIndex(),
+      BASE_FILES_OWNER_INDEX,
+      build,
+    );
+  }
+
+  /** as {@link ensureBaseFilesOwnerIndex}, for the index expiry reads */
+  ensureBaseFilesRemovedIndex(
+    build?: (path: string, sql: string) => Promise<void>,
+  ): Promise<boolean> {
+    return this.#ensureIndex(
+      () => this.hasBaseFilesRemovedIndex(),
+      BASE_FILES_REMOVED_INDEX,
+      build,
+    );
+  }
+
+  #ensureIndex(
+    built: () => boolean,
+    sql: string,
+    build: ((path: string, sql: string) => Promise<void>) | undefined,
+  ): Promise<boolean> {
+    if (this.#closed) return Promise.reject(closedError());
+    return this.#enqueue(async () => {
+      if (built()) return false;
+      const path = this.#connectionKey;
+      if (build === undefined || path === undefined) this.#db.exec(sql);
+      else await build(path, sql);
+      return true;
+    });
   }
 
   /**
@@ -1185,17 +1551,31 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     name: string,
   ): Promise<number> {
     if (this.#closed) return Promise.reject(closedError());
-    return this.#enqueue(async () => {
-      let partition = await this.#partition(namespace, key);
-      const head = this.#selectHead.get(namespace, key.toString()) as
-        | { seq: number }
-        | undefined;
-      if ((head?.seq ?? 0) !== partition.seq) {
-        this.#cache.delete(cacheKeyOf(namespace, key.toString()));
-        partition = await this.#partition(namespace, key);
-      }
-      return partition.highWater(name);
-    });
+    return this.#enqueue(async () =>
+      (await this.#currentPartition(namespace, key)).highWater(name)
+    );
+  }
+
+  /** read from the file, as dataHighWater is */
+  liveDataVersions(
+    namespace: string,
+    key: PartitionKey,
+    name: string,
+  ): Promise<readonly number[]> {
+    if (this.#closed) return Promise.reject(closedError());
+    return this.#enqueue(async () =>
+      (await this.#currentPartition(namespace, key)).versions(name)
+    );
+  }
+
+  async #currentPartition(namespace: string, key: PartitionKey) {
+    const partition = await this.#partition(namespace, key);
+    const head = this.#selectHead.get(namespace, key.toString()) as
+      | { seq: number }
+      | undefined;
+    if ((head?.seq ?? 0) === partition.seq) return partition;
+    this.#cache.delete(cacheKeyOf(namespace, key.toString()));
+    return await this.#partition(namespace, key);
   }
 
   /**
@@ -1291,28 +1671,50 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
    */
   partitionState(namespace: string, key: PartitionKey): Promise<Partition> {
     if (this.#closed) return Promise.reject(closedError());
-    return this.#enqueue(async () => {
-      let partition = await this.#partition(namespace, key);
-      const head = this.#selectHead.get(namespace, key.toString()) as
-        | { seq: number }
-        | undefined;
-      if ((head?.seq ?? 0) !== partition.seq) {
-        this.#cache.delete(cacheKeyOf(namespace, key.toString()));
-        partition = await this.#partition(namespace, key);
-      }
-      return Partition.restore(key, partition.snapshot(), () => false);
-    });
+    return this.#enqueue(async () =>
+      Partition.restore(
+        key,
+        (await this.#partitionAtHead(namespace, key)).snapshot(),
+        () => false,
+      )
+    );
+  }
+
+  /** the partition's live records under a prefix, at the head */
+  liveRecordKeys(
+    namespace: string,
+    key: PartitionKey,
+    prefix: string,
+  ): Promise<readonly string[]> {
+    if (this.#closed) return Promise.reject(closedError());
+    return this.#enqueue(async () =>
+      (await this.#partitionAtHead(namespace, key)).recordKeys()
+        .filter((record) => record.startsWith(prefix))
+    );
+  }
+
+  async #partitionAtHead(
+    namespace: string,
+    key: PartitionKey,
+  ): Promise<Partition> {
+    const partition = await this.#partition(namespace, key);
+    const head = this.#selectHead.get(namespace, key.toString()) as
+      | { seq: number }
+      | undefined;
+    if ((head?.seq ?? 0) === partition.seq) return partition;
+    this.#cache.delete(cacheKeyOf(namespace, key.toString()));
+    return await this.#partition(namespace, key);
   }
 
   /**
    * Appends a commit a team follower received from its leader's commit feed
    * (swamp-club#4120) at the leader's own `cursor`, so cursors mean the same
-   * commit on every node. The commit goes through the same rules as any
-   * append: the partition's next seq, and a fence no lower than the
-   * store's. A cursor this store already holds is a duplicate when it holds
-   * the same commit there (a resubscribe overlapped), else the copy has
-   * diverged from the leader: {@link FeedDivergedError}, and the follower
-   * restores from the lineage instead.
+   * commit on every node. The commit is judged as a replay: the partition's
+   * next seq and a fence no lower than the store's, but not version-reused,
+   * which the leader judged. A cursor this store already holds is a
+   * duplicate when it holds the same commit there (a resubscribe overlapped),
+   * else the copy has diverged from the leader: {@link FeedDivergedError},
+   * and the follower restores from the lineage instead.
    *
    * @throws FeedDivergedError when the copy cannot take the commit in order
    */
@@ -1688,7 +2090,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       partition,
       Math.min(seq, latest?.seq ?? 0),
     );
-    const mark = this.#markBelowLater(namespace, partition, seq);
+    const mark = this.#lastFolded(namespace, partition, seq);
     const rows = this.#stagedRows();
     const compacted = this.#compactedSeq(namespace, partition);
 
@@ -1732,7 +2134,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
           "SELECT ?, ?, name, renamed_to FROM staged_forwards",
       ).run(...scope);
       this.#db.prepare(
-        "DELETE FROM base_files WHERE namespace = ? AND owner = ?",
+        "DELETE FROM base_files WHERE +namespace = ? AND owner = ?",
       ).run(...scope);
       this.#db.prepare(
         "INSERT OR REPLACE INTO base_files (namespace, record_key, owner, mark, present) " +
@@ -1789,6 +2191,22 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     }
   }
 
+  installPartitionBases(
+    installs: readonly PartitionBaseInstall[],
+  ): Promise<PartitionInstallOutcome[]> {
+    if (this.#closed) return Promise.reject(closedError());
+    if (!this.#follower) {
+      return Promise.reject(
+        new Error(
+          "Internal error: only a serve-mode copy installs serve's base by partition",
+        ),
+      );
+    }
+    return this.#enqueue(() => this.#installPartitions(installs)).finally(() =>
+      this.#notifyHeadMoved(true)
+    );
+  }
+
   /** never folds past what the read model applied or the copy's own head */
   installPartitionBase(
     install: PartitionBaseInstall,
@@ -1809,6 +2227,80 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
   async #installPartition(
     install: PartitionBaseInstall,
   ): Promise<PartitionInstallOutcome> {
+    const prepared = await this.#prepareBaseInstall(install);
+    if ("kind" in prepared) return prepared;
+    const { namespace, partition } = install;
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      const outcome = this.#applyInstall(prepared);
+      this.#db.exec("COMMIT");
+      this.#cache.delete(cacheKeyOf(namespace, partition));
+      return outcome;
+    } catch (error) {
+      rollbackQuietly(this.#db);
+      this.#cache.delete(cacheKeyOf(namespace, partition));
+      throw error;
+    }
+  }
+
+  /**
+   * every install prepared first, then all applied in one transaction: one
+   * that fails rolls back the batch, which the caller installs one by one
+   */
+  async #installPartitions(
+    installs: readonly PartitionBaseInstall[],
+  ): Promise<PartitionInstallOutcome[]> {
+    const outcomes: (PartitionInstallOutcome | undefined)[] = [];
+    const prepared: { at: number; prepared: PreparedInstall }[] = [];
+    const partitions = {
+      "swamp.datastore.v3.follow.partitions": installs.length,
+    };
+    await withSpan(
+      "swamp.datastore.v3.follow.prepare",
+      partitions,
+      async () => {
+        for (const install of installs) {
+          const ready = await this.#prepareBaseInstall(install);
+          if ("kind" in ready) outcomes.push(ready);
+          else {
+            outcomes.push(undefined);
+            prepared.push({ at: outcomes.length - 1, prepared: ready });
+          }
+        }
+      },
+    );
+    if (prepared.length > 0) {
+      // the wait for the copy's write lock, apart from the writes
+      withSyncSpan(
+        "swamp.datastore.v3.follow.begin",
+        partitions,
+        () => this.#db.exec("BEGIN IMMEDIATE"),
+      );
+      try {
+        withSyncSpan("swamp.datastore.v3.follow.apply", partitions, () => {
+          for (const { at, prepared: one } of prepared) {
+            outcomes[at] = this.#applyInstall(one);
+          }
+          this.#db.exec("COMMIT");
+        });
+      } catch (error) {
+        rollbackQuietly(this.#db);
+        throw error;
+      } finally {
+        for (const { prepared: one } of prepared) {
+          this.#cache.delete(
+            cacheKeyOf(one.install.namespace, one.install.partition),
+          );
+        }
+      }
+    }
+    return outcomes as PartitionInstallOutcome[];
+  }
+
+  /** the reads and the rebuild an install needs, outside its transaction */
+  async #prepareBaseInstall(
+    install: PartitionBaseInstall,
+  ): Promise<PreparedInstall | PartitionInstallOutcome> {
     const { namespace, partition, seq } = install;
     const key = PartitionKey.parse(partition);
     const compacted = this.#compactedSeq(namespace, partition);
@@ -1844,138 +2336,149 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       through = Math.min(seq, latest?.seq ?? 0);
     }
     const removing = await this.#foldable(namespace, partition, through);
-    const mark = this.#markBelowLater(namespace, partition, seq);
+    const mark = this.#lastFolded(namespace, partition, seq);
+    return { install, key, compacted, snapshot, removing, mark };
+  }
 
-    this.#db.exec("BEGIN IMMEDIATE");
-    try {
-      if (this.#compactedSeq(namespace, partition) !== compacted) {
-        throw new Error(
-          `Partition ${partition} was compacted during its base install: another process is writing the store`,
-        );
-      }
-      const base = this.#base;
-      base.begin(Date.now());
-      let written = 0;
-      if (install.mode === "whole") {
-        for (
-          const row of this.#db.prepare(
-            "SELECT record_key FROM base_records WHERE namespace = ? AND partition = ?",
-          ).all(namespace, partition) as { record_key: string }[]
-        ) {
-          base.deleteRecord(namespace, partition, row.record_key);
-        }
-        for (
-          const table of ["base_versions", "base_catalog", "base_forwards"]
-        ) {
-          this.#db.prepare(
-            `DELETE FROM ${table} WHERE namespace = ? AND partition = ?`,
-          ).run(namespace, partition);
-        }
-        this.#db.prepare(
-          "DELETE FROM base_files WHERE namespace = ? AND owner = ?",
-        ).run(namespace, partition);
-      } else {
-        for (const removal of install.removed) {
-          written++;
-          if (removal.section === "record") {
-            base.deleteRecord(namespace, partition, removal.key);
-            continue;
-          }
-          if (removal.section === "forward") {
-            this.#db.prepare(
-              "DELETE FROM base_forwards WHERE namespace = ? AND partition = ? AND name = ?",
-            ).run(namespace, partition, removal.key);
-            continue;
-          }
-          const split = removal.key.indexOf("/");
-          const version = Number(removal.key.slice(0, split));
-          const name = removal.key.slice(split + 1);
-          this.#db.prepare(
-            `DELETE FROM ${
-              removal.section === "version" ? "base_versions" : "base_catalog"
-            } WHERE namespace = ? AND partition = ? AND name = ? AND version = ?`,
-          ).run(namespace, partition, name, version);
-        }
-      }
-      for (const entry of install.entries) {
-        if (entry.namespace !== namespace) {
-          throw new Error(
-            `A base entry of namespace ${entry.namespace} is not this copy's`,
-          );
-        }
-        if (entry.kind !== "file" && entry.partition !== partition) {
-          throw new Error(
-            `A base entry of partition ${entry.partition} came in the install of ${partition}`,
-          );
-        }
-        written++;
-        switch (entry.kind) {
-          case "partition":
-            break;
-          case "record":
-            base.putRecord(namespace, partition, entry.key, entry.record);
-            break;
-          case "version":
-            this.#db.prepare(
-              "INSERT OR REPLACE INTO base_versions (namespace, partition, name, version, metadata) VALUES (?, ?, ?, ?, ?)",
-            ).run(
-              namespace,
-              partition,
-              entry.version.metadata.name,
-              entry.version.version,
-              JSON.stringify(entry.version.metadata),
-            );
-            break;
-          case "catalog-row":
-            this.#db.prepare(
-              "INSERT OR REPLACE INTO base_catalog (namespace, partition, name, version) VALUES (?, ?, ?, ?)",
-            ).run(
-              namespace,
-              partition,
-              entry.metadata.name,
-              entry.metadata.version,
-            );
-            break;
-          case "forward":
-            this.#db.prepare(
-              "INSERT OR REPLACE INTO base_forwards (namespace, partition, name, renamed_to) VALUES (?, ?, ?, ?)",
-            ).run(namespace, partition, entry.name, entry.to);
-            break;
-          case "file":
-            if (entry.ownership.owner !== partition) {
-              throw new Error(
-                `A file owned by ${entry.ownership.owner} came in the install of ${partition}`,
-              );
-            }
-            base.setFileOwnership(namespace, entry.key, {
-              ...entry.ownership,
-              mark,
-            });
-            break;
-        }
-      }
-      if (snapshot !== undefined) {
-        this.#upsertSnapshot.run(
-          namespace,
-          partition,
-          snapshot.seq,
-          snapshot.body,
-        );
-      }
-      this.#finishInstall(base, namespace, partition, seq, removing);
-      this.#assertChunkCounts(namespace, base.touched);
-      this.#db.exec("COMMIT");
-      this.#cache.delete(cacheKeyOf(namespace, partition));
-      return {
-        kind: "installed",
-        rows: written,
-        commitsRemoved: removing.rows.length,
-      };
-    } catch (error) {
-      rollbackQuietly(this.#db);
-      this.#cache.delete(cacheKeyOf(namespace, partition));
-      throw error;
+  /** inside the caller's transaction */
+  #applyInstall(prepared: PreparedInstall): PartitionInstallOutcome {
+    const { install, compacted, snapshot, removing, mark } = prepared;
+    const { namespace, partition, seq } = install;
+    if (this.#compactedSeq(namespace, partition) !== compacted) {
+      throw new Error(
+        `Partition ${partition} was compacted during its base install: another process is writing the store`,
+      );
     }
+    const base = this.#base;
+    base.begin(Date.now());
+    let written = 0;
+    if (install.mode === "whole") {
+      for (
+        const row of this.#db.prepare(
+          "SELECT record_key FROM base_records WHERE namespace = ? AND partition = ?",
+        ).all(namespace, partition) as { record_key: string }[]
+      ) {
+        base.deleteRecord(namespace, partition, row.record_key);
+      }
+      for (
+        const table of ["base_versions", "base_catalog", "base_forwards"]
+      ) {
+        this.#db.prepare(
+          `DELETE FROM ${table} WHERE namespace = ? AND partition = ?`,
+        ).run(namespace, partition);
+      }
+      this.#db.prepare(
+        "DELETE FROM base_files WHERE +namespace = ? AND owner = ?",
+      ).run(namespace, partition);
+    } else {
+      base.stampRemovedFiles(
+        namespace,
+        partition,
+        compacted,
+        REMOVED_FILES_SLICE_MS,
+      );
+      for (const removal of install.removed) {
+        written++;
+        if (removal.section === "record") {
+          base.deleteRecord(namespace, partition, removal.key);
+          continue;
+        }
+        if (removal.section === "forward") {
+          this.#db.prepare(
+            "DELETE FROM base_forwards WHERE namespace = ? AND partition = ? AND name = ?",
+          ).run(namespace, partition, removal.key);
+          continue;
+        }
+        const split = removal.key.indexOf("/");
+        const version = Number(removal.key.slice(0, split));
+        const name = removal.key.slice(split + 1);
+        this.#db.prepare(
+          `DELETE FROM ${
+            removal.section === "version" ? "base_versions" : "base_catalog"
+          } WHERE namespace = ? AND partition = ? AND name = ? AND version = ?`,
+        ).run(namespace, partition, name, version);
+      }
+    }
+    for (const entry of install.entries) {
+      if (entry.namespace !== namespace) {
+        throw new Error(
+          `A base entry of namespace ${entry.namespace} is not this copy's`,
+        );
+      }
+      if (entry.kind !== "file" && entry.partition !== partition) {
+        throw new Error(
+          `A base entry of partition ${entry.partition} came in the install of ${partition}`,
+        );
+      }
+      written++;
+      switch (entry.kind) {
+        case "partition":
+          break;
+        case "record":
+          base.putRecord(namespace, partition, entry.key, entry.record);
+          break;
+        case "version":
+          this.#db.prepare(
+            "INSERT OR REPLACE INTO base_versions (namespace, partition, name, version, metadata) VALUES (?, ?, ?, ?, ?)",
+          ).run(
+            namespace,
+            partition,
+            entry.version.metadata.name,
+            entry.version.version,
+            JSON.stringify(entry.version.metadata),
+          );
+          break;
+        case "catalog-row":
+          this.#db.prepare(
+            "INSERT OR REPLACE INTO base_catalog (namespace, partition, name, version) VALUES (?, ?, ?, ?)",
+          ).run(
+            namespace,
+            partition,
+            entry.metadata.name,
+            entry.metadata.version,
+          );
+          break;
+        case "forward":
+          this.#db.prepare(
+            "INSERT OR REPLACE INTO base_forwards (namespace, partition, name, renamed_to) VALUES (?, ?, ?, ?)",
+          ).run(namespace, partition, entry.name, entry.to);
+          break;
+        case "file":
+          if (entry.ownership.owner !== partition) {
+            throw new Error(
+              `A file owned by ${entry.ownership.owner} came in the install of ${partition}`,
+            );
+          }
+          base.setFileOwnership(namespace, entry.key, {
+            ...entry.ownership,
+            mark,
+          });
+          break;
+      }
+    }
+    if (snapshot !== undefined) {
+      this.#upsertSnapshot.run(
+        namespace,
+        partition,
+        snapshot.seq,
+        snapshot.body,
+      );
+    }
+    if (install.mode === "difference" && install.horizon !== undefined) {
+      base.pruneRemovedFilesOf(
+        namespace,
+        partition,
+        install.horizon,
+        REMOVED_FILES_SLICE_MS,
+      );
+    }
+    this.#finishInstall(base, namespace, partition, seq, removing);
+    this.#assertChunkCounts(namespace, base.touched);
+    return {
+      kind: "installed",
+      rows: written,
+      commitsRemoved: removing.rows.length,
+    };
   }
 
   /**
@@ -2017,15 +2520,20 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     return { rows, commits };
   }
 
-  /** below every later write of the partition, which alone compare against it */
-  #markBelowLater(namespace: string, partition: string, seq: number): number {
-    const after = this.#db.prepare(
-      "SELECT MIN(cursor) AS cursor FROM commits WHERE namespace = ? AND partition = ? AND seq > ?",
+  /**
+   * where the last commit an install folds stands in this copy: serve folds the
+   * feed in order, so a put its base does not show, of any partition, is later.
+   * With none left here, where the partition's files already stood
+   */
+  #lastFolded(namespace: string, partition: string, seq: number): number {
+    const held = this.#db.prepare(
+      "SELECT MAX(cursor) AS cursor FROM commits WHERE namespace = ? AND partition = ? AND seq <= ?",
     ).get(namespace, partition, seq) as { cursor: number | null };
-    const last = (this.#db.prepare(
-      "SELECT seq FROM sqlite_sequence WHERE name = 'commits'",
-    ).get() as { seq: number } | undefined)?.seq ?? 0;
-    return after.cursor === null ? last : after.cursor - 1;
+    if (held.cursor !== null) return held.cursor;
+    const stood = this.#db.prepare(
+      "SELECT MAX(mark) AS mark FROM base_files WHERE +namespace = ? AND owner = ?",
+    ).get(namespace, partition) as { mark: number | null };
+    return Math.max(stood.mark ?? 0, this.#point());
   }
 
   #finishInstall(
@@ -2056,10 +2564,11 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     folding: readonly CommitRow[],
   ): void {
     const current = this.#point();
+    // nothing at or below the point is unfolded: the history-only commits there are skipped
     const unfolded = this.#db.prepare(
-      "SELECT MIN(c.cursor) AS cursor FROM commits AS c WHERE NOT EXISTS (SELECT 1 FROM compacted_partitions AS p " +
+      "SELECT MIN(c.cursor) AS cursor FROM commits AS c WHERE c.cursor > ? AND NOT EXISTS (SELECT 1 FROM compacted_partitions AS p " +
         "WHERE p.namespace = c.namespace AND p.partition = c.partition AND p.seq >= c.seq)",
-    ).get() as { cursor: number | null };
+    ).get(current) as { cursor: number | null };
     const highest = (this.#db.prepare(
       "SELECT MAX(cursor) AS cursor FROM commits",
     ).get() as { cursor: number | null }).cursor ?? current;
@@ -2208,8 +2717,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
         (written) => snapshot = written,
       );
       if (outcome !== "stale" && outcome.kind === "appended") {
-        this.#db.exec("COMMIT");
-        this.#appendTransactions++;
+        this.#commitAppends(1);
       } else {
         this.#db.exec("ROLLBACK");
       }
@@ -2360,8 +2868,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
         const result = outcome;
         settle.push(() => entry.resolve(result));
       }
-      this.#db.exec("COMMIT");
-      this.#appendTransactions++;
+      this.#commitAppends(settle.length);
     } catch (error) {
       rollbackQuietly(this.#db);
       // Every partition the group touched may be ahead of the file.
@@ -2505,7 +3012,10 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     const before = partition.seq;
     const applied = this.#follower
       ? partition.appendObserved(commit)
-      : partition.append(commit);
+      : partition.append(commit, {
+        // the leader judged its commits, some under the rules of an older swamp
+        replay: this.#replayed || this.#leaderCursor !== undefined,
+      });
     if (applied.kind === "appended" && !this.#follower) {
       // After the partition's own rules, so their refusal is the one a
       // commit they refuse reports. The partition has taken the commit by
@@ -2548,7 +3058,10 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
   ): void {
     const namespace = commit.namespace;
     const partitionKey = commit.partition.toString();
+    const authority = forwardedCommitClass(commit.partition, commit.ops) ===
+      "exclusive";
     if (this.#leaderCursor !== undefined) {
+      if (authority) this.#authorityCursor = this.#leaderCursor;
       // A team follower keeps the leader's cursor, so a cursor a client
       // read from either node means the same commit (swamp-club#4120).
       this.#db.prepare(
@@ -2564,7 +3077,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
         JSON.stringify(commit.toJSON()),
       );
     } else {
-      this.#insertCommit.run(
+      const inserted = this.#insertCommit.run(
         namespace,
         partitionKey,
         commit.seq,
@@ -2573,6 +3086,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
         commit.at,
         JSON.stringify(commit.toJSON()),
       );
+      if (authority) this.#authorityCursor = Number(inserted.lastInsertRowid);
     }
     // In the commit's own transaction, so a refused or rolled-back append
     // leaves no reference behind.
@@ -2604,8 +3118,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     try {
       outcome = this.#applyUnloadedInTransaction(commit);
       if (outcome !== "load" && outcome.kind === "appended") {
-        this.#db.exec("COMMIT");
-        this.#appendTransactions++;
+        this.#commitAppends(1);
       } else {
         this.#db.exec("ROLLBACK");
       }
@@ -2781,7 +3294,9 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       }
     }
     let fromSeq = partition.seq + 1;
+    const slice = new TimeSlice(undefined, FOLD_SLICE_MS);
     while (true) {
+      if (slice.over) await slice.next();
       const rows = this.#selectPartitionPage.all(
         namespace,
         key.toString(),
@@ -2895,6 +3410,157 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     return Promise.resolve(keys);
   }
 
+  /** every partition the namespace holds a head for, in key order, a page at a time */
+  partitionKeys(
+    namespace: string,
+    limit: number,
+    after?: string,
+  ): Promise<readonly PartitionKey[]> {
+    if (this.#closed) return Promise.reject(closedError());
+    try {
+      requirePositive(limit, "limit");
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const rows = (after === undefined
+      ? this.#db.prepare(
+        "SELECT partition FROM partition_heads WHERE namespace = ? ORDER BY partition LIMIT ?",
+      ).all(namespace, limit)
+      : this.#db.prepare(
+        "SELECT partition FROM partition_heads WHERE namespace = ? AND partition > ? ORDER BY partition LIMIT ?",
+      ).all(namespace, after, limit)) as { partition: string }[];
+    const keys: PartitionKey[] = [];
+    for (const row of rows) {
+      try {
+        keys.push(PartitionKey.parse(row.partition));
+      } catch (error) {
+        return Promise.reject(
+          new CommitStoreCorruptError(
+            namespace,
+            row.partition,
+            0,
+            `partition_heads holds it, but it is not a partition key: ${
+              errorMessage(error)
+            }`,
+          ),
+        );
+      }
+    }
+    return Promise.resolve(keys);
+  }
+
+  logMark(): LogMark {
+    this.#assertOpen();
+    const { cursor } = this.#db.prepare(
+      "SELECT MAX(cursor) AS cursor FROM commits",
+    ).get() as { cursor: number | null };
+    return {
+      cursor: cursor ?? this.#point(),
+      point: this.#point(),
+      generation: this.#generation,
+    };
+  }
+
+  /** the auto-definition partitions with commits past the cursor */
+  definitionPartitionsAfter(
+    namespace: string,
+    cursor: number,
+  ): readonly string[] {
+    this.#assertOpen();
+    return (this.#db.prepare(
+      "SELECT DISTINCT partition FROM commits WHERE cursor > ? AND namespace = ? AND partition >= ? AND partition < ?",
+    ).all(
+      cursor,
+      namespace,
+      DEFINITION_PARTITION_RANGE.from,
+      DEFINITION_PARTITION_RANGE.to,
+    ) as { partition: string }[]).map((row) => row.partition);
+  }
+
+  /** every authored behavior's partition, by its name */
+  authoredDefinitionPartitions(namespace: string): readonly string[] {
+    this.#assertOpen();
+    return (this.#db.prepare(
+      "SELECT partition FROM partition_heads WHERE namespace = ? AND partition >= ? AND partition < ?",
+    ).all(
+      namespace,
+      MODEL_CONFIG_PARTITION_RANGE.from,
+      MODEL_CONFIG_PARTITION_RANGE.to,
+    ) as { partition: string }[]).map((row) => row.partition);
+  }
+
+  /**
+   * each auto-definition partition's head, and the seq its base holds; of the
+   * partitions given, which may be of another kind, when there are any
+   */
+  definitionHeads(
+    namespace: string,
+    partitions?: readonly string[],
+  ): readonly DefinitionHead[] {
+    this.#assertOpen();
+    const columns = "SELECT h.partition AS partition, h.seq AS seq, " +
+      "COALESCE((SELECT p.seq FROM compacted_partitions AS p WHERE p.namespace = h.namespace AND p.partition = h.partition), 0) AS compacted " +
+      "FROM partition_heads AS h WHERE h.namespace = ? AND ";
+    return (partitions === undefined
+      ? this.#db.prepare(`${columns} h.partition >= ? AND h.partition < ?`)
+        .all(
+          namespace,
+          DEFINITION_PARTITION_RANGE.from,
+          DEFINITION_PARTITION_RANGE.to,
+        )
+      : this.#db.prepare(
+        `${columns} h.partition IN (SELECT value FROM json_each(?))`,
+      ).all(
+        namespace,
+        JSON.stringify(partitions),
+      )) as unknown as DefinitionHead[];
+  }
+
+  /**
+   * the ops of every commit past each given seq, by partition and seq, without
+   * building the commits: a create reads those of every definition it has not
+   * read before. A body that is no commit gives one row with no kind
+   */
+  definitionOpsAfter(
+    namespace: string,
+    after: readonly { readonly partition: string; readonly seq: number }[],
+  ): readonly DefinitionOpRow[] {
+    this.#assertOpen();
+    return this.#db.prepare(DEFINITION_OPS_SQL).all(
+      JSON.stringify(after.map(({ partition, seq }) => [partition, seq])),
+      namespace,
+    ) as unknown as DefinitionOpRow[];
+  }
+
+  /** what the compacted base holds of each partition's files */
+  baseDefinitionRecords(
+    namespace: string,
+    partitions: readonly string[],
+  ): readonly DefinitionBaseRow[] {
+    this.#assertOpen();
+    return this.#db.prepare(
+      "SELECT b.partition AS partition, b.record_key AS key, b.inline AS inline, b.blob AS blob " +
+        "FROM json_each(?) AS w CROSS JOIN base_records AS b ON b.namespace = ? AND b.partition = w.value",
+    ).all(
+      JSON.stringify(partitions),
+      namespace,
+    ) as unknown as DefinitionBaseRow[];
+  }
+
+  /** a run's partition names its workflow too, which a lock on the run lacks */
+  runPartitionsOf(namespace: string, runId: string): readonly PartitionKey[] {
+    this.#assertOpen();
+    const rows = this.#db.prepare(
+      RUN_PARTITIONS_SQL,
+    ).all(
+      namespace,
+      runId.toLowerCase(),
+      RUN_PARTITION_RANGE.from,
+      RUN_PARTITION_RANGE.to,
+    ) as { partition: string }[];
+    return rows.map((row) => PartitionKey.parse(row.partition));
+  }
+
   baseRecordKeysNaming(
     namespace: string,
     partition: PartitionKey,
@@ -2951,40 +3617,80 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     this.#assertOpen();
     requirePositive(fromSeq, "fromSeq");
     requirePositive(limit, "limit");
-    const rows = this.#readTransaction(() => {
-      const compacted = this.#compactedSeq(namespace, partition.toString());
-      if (fromSeq <= compacted) {
-        throw new CommitsCompactedError(
-          this.#point(),
-          `Partition ${partition} is compacted through seq ${compacted}; commits from seq ${fromSeq} cannot be read`,
-          compacted,
-        );
-      }
-      return this.#selectPartitionPage.all(
+    for (let attempt = 1;; attempt++) {
+      const read = await this.#readPartitionOfNamesOnce(
         namespace,
-        partition.toString(),
+        partition,
         fromSeq,
         limit,
-      ) as unknown as CommitRow[];
-    });
-    const changes: CommitChange[] = [];
-    for (const row of rows) {
-      let touched: string[] | undefined;
-      try {
-        touched = catalogNamesOfRawCommit(JSON.parse(row.body));
-      } catch {
-        touched = undefined;
-      }
-      // a row the filter cannot read is decoded, so parseRow reports it
-      if (touched !== undefined && !touched.some((name) => names.has(name))) {
-        continue;
-      }
-      const commit = await parseRow(row);
-      if (catalogNamesOfCommit(commit).some((name) => names.has(name))) {
-        changes.push({ cursor: row.cursor, commit });
+        names,
+      );
+      if (read !== undefined) return read;
+      if (attempt === REPLACED_READ_ATTEMPTS) {
+        throw new CommitStoreReplacedError();
       }
     }
-    return { changes, seqs: rows.map((row) => row.seq) };
+  }
+
+  /** undefined when the file was replaced mid-read: its pages are dropped */
+  async #readPartitionOfNamesOnce(
+    namespace: string,
+    partition: PartitionKey,
+    fromSeq: number,
+    limit: number,
+    names: ReadonlySet<string>,
+  ): Promise<PartitionPageOfNames | undefined> {
+    // in pieces, each checked from where it starts; filled to the limit, so a
+    // short page still means the partition's end
+    const slice = new TimeSlice(undefined, FOLD_SLICE_MS);
+    const changes: CommitChange[] = [];
+    const seqs: number[] = [];
+    const generation = this.#generation;
+    let from = fromSeq;
+    while (seqs.length < limit) {
+      if (slice.over) await slice.next();
+      if (from !== fromSeq) await this.#betweenReadPages?.();
+      const want = Math.min(REBUILD_PAGE, limit - seqs.length);
+      const rows = this.#readTransaction(() => {
+        if (this.#generation !== generation) return undefined;
+        const compacted = this.#compactedSeq(namespace, partition.toString());
+        if (from <= compacted) {
+          throw new CommitsCompactedError(
+            this.#point(),
+            `Partition ${partition} is compacted through seq ${compacted}; commits from seq ${from} cannot be read`,
+            compacted,
+          );
+        }
+        return this.#selectPartitionPage.all(
+          namespace,
+          partition.toString(),
+          from,
+          want,
+        ) as unknown as CommitRow[];
+      });
+      if (rows === undefined) return undefined;
+      for (const row of rows) {
+        if (slice.over) await slice.next();
+        seqs.push(row.seq);
+        let touched: string[] | undefined;
+        try {
+          touched = catalogNamesOfRawCommit(JSON.parse(row.body));
+        } catch {
+          touched = undefined;
+        }
+        // a row the filter cannot read is decoded, so parseRow reports it
+        if (touched !== undefined && !touched.some((name) => names.has(name))) {
+          continue;
+        }
+        const commit = await parseRow(row);
+        if (catalogNamesOfCommit(commit).some((name) => names.has(name))) {
+          changes.push({ cursor: row.cursor, commit });
+        }
+      }
+      if (rows.length < want) break;
+      from = rows[rows.length - 1].seq + 1;
+    }
+    return { changes, seqs };
   }
 
   /**
@@ -3031,6 +3737,33 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     return Promise.resolve(row?.seq);
   }
 
+  lastCursor(): number {
+    return (this.#selectLastCursor.get() as { cursor: number | null }).cursor ??
+      0;
+  }
+
+  /** a read model applied through it holds every fact a shared commit is judged against */
+  authorityCursor(): number {
+    return Math.min(this.#authorityCursor, this.lastCursor());
+  }
+
+  /**
+   * the cursor of the partition's last stored commit; "none" for a partition
+   * never written, "compacted" when its last commit was folded away
+   */
+  partitionHeadCursor(
+    namespace: string,
+    partition: PartitionKey,
+  ): number | "none" | "compacted" {
+    const row = this.#selectHeadCursor.get(namespace, partition.toString()) as
+      | { cursor: number }
+      | undefined;
+    if (row !== undefined) return row.cursor;
+    return this.#selectHead.get(namespace, partition.toString()) === undefined
+      ? "none"
+      : "compacted";
+  }
+
   head(namespace: string, partition: PartitionKey): Promise<PartitionHead> {
     if (this.#closed) return Promise.reject(closedError());
     const row = this.#selectHead.get(namespace, partition.toString()) as
@@ -3051,19 +3784,48 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       throw new Error(`cursor must be a non-negative integer: ${cursor}`);
     }
     requirePositive(limit, "limit");
-    const rows = this.#readTransaction(() => {
-      const point = this.#point();
-      if (cursor < point) {
-        throw new CommitsCompactedError(
-          point,
-          `The change feed from cursor ${cursor} cannot be read`,
-        );
+    for (let attempt = 1;; attempt++) {
+      const read = await this.#changesSinceOnce(cursor, limit);
+      if (read !== undefined) return read;
+      if (attempt === REPLACED_READ_ATTEMPTS) {
+        throw new CommitStoreReplacedError();
       }
-      return this.#selectChanges.all(cursor, limit) as unknown as CommitRow[];
-    });
+    }
+  }
+
+  /** undefined when the file was replaced mid-read: its pages are dropped */
+  async #changesSinceOnce(
+    cursor: number,
+    limit: number,
+  ): Promise<CommitChange[] | undefined> {
+    // read in pieces, each checked against the point from where it starts:
+    // stored commits above the point never change, so the pieces join up
     const changes: CommitChange[] = [];
-    for (const row of rows) {
-      changes.push({ cursor: row.cursor, commit: await parseRow(row) });
+    const slice = new TimeSlice(undefined, FOLD_SLICE_MS);
+    const generation = this.#generation;
+    let from = cursor;
+    while (changes.length < limit) {
+      if (slice.over) await slice.next();
+      if (from !== cursor) await this.#betweenReadPages?.();
+      const want = Math.min(REBUILD_PAGE, limit - changes.length);
+      const rows = this.#readTransaction(() => {
+        if (this.#generation !== generation) return undefined;
+        const point = this.#point();
+        if (from < point) {
+          throw new CommitsCompactedError(
+            point,
+            `The change feed from cursor ${from} cannot be read`,
+          );
+        }
+        return this.#selectChanges.all(from, want) as unknown as CommitRow[];
+      });
+      if (rows === undefined) return undefined;
+      for (const row of rows) {
+        if (slice.over) await slice.next();
+        changes.push({ cursor: row.cursor, commit: await parseRow(row) });
+      }
+      if (rows.length < want) break;
+      from = rows[rows.length - 1].cursor;
     }
     return changes;
   }
@@ -3081,15 +3843,77 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
    * (swamp-club#3279): the commits stored above the compaction point, and
    * the point itself.
    */
-  history(): Promise<{ storedCommits: number; compactedThrough: number }> {
+  history(): Promise<CommitLogHistory> {
     if (this.#closed) return Promise.reject(closedError());
     return Promise.resolve(this.#readTransaction(() => {
       const point = this.#point();
       const stored = (this.#db.prepare(
         "SELECT COUNT(*) AS n FROM commits WHERE cursor > ?",
       ).get(point) as { n: number }).n;
-      return { storedCommits: stored, compactedThrough: point };
+      // sqlite_sequence outlives a truncation, so the head never goes back
+      // within this file; only an installed replacement file can lower it
+      const issued = (this.#db.prepare(
+        "SELECT seq FROM sqlite_sequence WHERE name = 'commits'",
+      ).get() as { seq: number } | undefined)?.seq ?? 0;
+      return {
+        storedCommits: stored,
+        compactedThrough: point,
+        headCursor: Math.max(point, issued),
+      };
     }));
+  }
+
+  storedCursorRange(): Promise<
+    { oldest?: number; newest?: number; compactedThrough: number }
+  > {
+    if (this.#closed) return Promise.reject(closedError());
+    return Promise.resolve(this.#readTransaction(() => {
+      const point = this.#point();
+      const row = this.#db.prepare(
+        "SELECT MIN(cursor) AS oldest, MAX(cursor) AS newest FROM commits WHERE cursor > ?",
+      ).get(point) as { oldest: number | null; newest: number | null };
+      return {
+        ...(row.oldest !== null ? { oldest: row.oldest } : {}),
+        ...(row.newest !== null ? { newest: row.newest } : {}),
+        compactedThrough: point,
+      };
+    }));
+  }
+
+  /** the newest stored commits, oldest first; never reaches below the point */
+  async newestChanges(limit: number): Promise<readonly CommitChange[]> {
+    this.#assertOpen();
+    requirePositive(limit, "limit");
+    for (let attempt = 1;; attempt++) {
+      const read = await this.#newestChangesOnce(limit);
+      if (read !== undefined) return read;
+      if (attempt === REPLACED_READ_ATTEMPTS) {
+        throw new CommitStoreReplacedError();
+      }
+    }
+  }
+
+  /** undefined when the file was replaced before the read */
+  async #newestChangesOnce(
+    limit: number,
+  ): Promise<CommitChange[] | undefined> {
+    const generation = this.#generation;
+    // the change feed's filter: a follower's folded commits are not news
+    const rows = this.#readTransaction(() =>
+      this.#generation !== generation ? undefined : this.#db.prepare(
+        "SELECT c.cursor, c.namespace, c.partition, c.seq, c.txn_id, c.body FROM commits AS c WHERE c.cursor > ? " +
+          (this.#follower
+            ? "AND NOT EXISTS (SELECT 1 FROM compacted_partitions AS p WHERE p.namespace = c.namespace AND p.partition = c.partition AND p.seq >= c.seq) "
+            : "") +
+          "ORDER BY c.cursor DESC LIMIT ?",
+      ).all(this.#point(), limit) as unknown as CommitRow[]
+    );
+    if (rows === undefined) return undefined;
+    const changes: CommitChange[] = [];
+    for (const row of rows.reverse()) {
+      changes.push({ cursor: row.cursor, commit: await parseRow(row) });
+    }
+    return changes;
   }
 
   /**
@@ -3119,6 +3943,17 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
         ),
       );
     }
+    const replicated = retention.replicatedThrough;
+    if (
+      replicated !== undefined &&
+      (!Number.isSafeInteger(replicated) || replicated < -1)
+    ) {
+      return Promise.reject(
+        new Error(
+          `retention.replicatedThrough must be an integer of at least -1: ${replicated}`,
+        ),
+      );
+    }
     return Promise.resolve(this.#readTransaction(() => {
       const point = this.#point();
       // The newest `commits` are kept: the highest compactable cursor is the
@@ -3132,17 +3967,27 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       const firstRecent = (this.#db.prepare(
         "SELECT MIN(cursor) AS cursor FROM commits WHERE cursor > ? AND at >= ?",
       ).get(point, retention.since) as { cursor: number | null }).cursor;
-      let through = byCount;
-      if (through !== undefined && firstRecent !== null) {
-        through = Math.min(through, firstRecent - 1);
+      let allowed = byCount;
+      if (allowed !== undefined && firstRecent !== null) {
+        allowed = Math.min(allowed, firstRecent - 1);
       }
-      if (through === undefined || through <= point) {
+      if (allowed === undefined || allowed <= point) {
         return { point, through: undefined, commits: 0 };
       }
-      const commits = (this.#db.prepare(
+      const count = this.#db.prepare(
         "SELECT COUNT(*) AS n FROM commits WHERE cursor > ? AND cursor <= ?",
-      ).get(point, through) as { n: number }).n;
-      return { point, through, commits };
+      );
+      const allowedCommits = (count.get(point, allowed) as { n: number }).n;
+      if (replicated === undefined || replicated >= allowed) {
+        return { point, through: allowed, commits: allowedCommits };
+      }
+      // counted over the capped range, so minCommits weighs only what may fold
+      const withheld = { through: allowed, commits: allowedCommits };
+      if (replicated <= point) {
+        return { point, through: undefined, commits: 0, withheld };
+      }
+      const commits = (count.get(point, replicated) as { n: number }).n;
+      return { point, through: replicated, commits, withheld };
     }));
   }
 
@@ -3180,6 +4025,12 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     }
     const batchSize = options.batchSize ?? COMPACTION_BATCH;
     requirePositive(batchSize, "batchSize");
+    const budgetMs = options.batchBudgetMs ?? COMPACTION_BATCH_BUDGET_MS;
+    if (!Number.isFinite(budgetMs) || budgetMs < 0) {
+      throw new Error(
+        `batchBudgetMs must be a non-negative number: ${budgetMs}`,
+      );
+    }
     const retention = options.releasedRetentionMs ?? DEFAULT_CHUNK_GRACE_MS;
     if (!Number.isSafeInteger(retention) || retention < 0) {
       throw new Error(
@@ -3196,7 +4047,14 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     for (;;) {
       this.#assertOpen();
       const folded = await this.#enqueue(() =>
-        this.#compactBatch(through, batchSize, retention, options, totals)
+        this.#compactBatch(
+          through,
+          batchSize,
+          budgetMs,
+          retention,
+          options,
+          totals,
+        )
       );
       if (!folded) break;
     }
@@ -3220,11 +4078,15 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
   async #compactBatch(
     through: number,
     batchSize: number,
+    budgetMs: number,
     retention: number,
     options: SqliteCompactHistoryOptions,
     totals: CompactionTotals,
   ): Promise<boolean> {
     options.signal?.throwIfAborted();
+    const started = performance.now();
+    const spent = (phase: "read" | "rebuild" | "fold") =>
+      options.batchElapsedMs?.(phase) ?? performance.now() - started;
     // Never past the last cursor assigned: a point above it would cover
     // commits not yet written. Read each turn, since appends land between.
     const last = (this.#db.prepare("SELECT MAX(cursor) AS cursor FROM commits")
@@ -3232,42 +4094,87 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     const target = Math.min(through, last);
     const point = this.#point();
     if (point >= target) return false;
-    const rows = this.#db.prepare(
+    const page = this.#db.prepare(
       "SELECT cursor, namespace, partition, seq, txn_id, body FROM commits " +
         "WHERE cursor > ? AND cursor <= ? ORDER BY cursor LIMIT ?",
-    ).all(point, target, batchSize) as unknown as CommitRow[];
+    );
+    // in pages, a turn between them: each row carries a whole commit body
+    const reading = new TimeSlice(undefined, FOLD_SLICE_MS);
+    const rows: CommitRow[] = [];
+    let after = point;
+    while (rows.length < batchSize) {
+      // a quarter of the budget for reading, so rebuilds and the fold get the rest
+      if (rows.length > 0 && spent("read") >= budgetMs / 4) break;
+      if (reading.over) await reading.next();
+      const want = Math.min(REBUILD_PAGE, batchSize - rows.length);
+      const read = page.all(after, target, want) as unknown as CommitRow[];
+      for (const row of read) rows.push(row);
+      if (read.length < want) break;
+      after = read[read.length - 1].cursor;
+    }
     if (rows.length === 0) return false;
+    const read = rows.length;
     const commits: Commit[] = [];
-    for (const row of rows) commits.push(await parseRow(row));
+    for (const row of rows) {
+      if (commits.length > 0 && spent("read") >= budgetMs / 4) break;
+      if (reading.over) await reading.next();
+      commits.push(await parseRow(row));
+    }
+    rows.length = commits.length;
 
-    // Each partition's last seq in the batch becomes its compacted seq. A
-    // rebuild must never need a deleted commit, so a partition whose latest
-    // snapshot is older gets one at that seq.
+    // A partition whose snapshot is older than its last seq here gets one, so a
+    // rebuild never needs a deleted commit; in order of each partition's first
+    // row, so a batch cut short keeps the rows before the first left without.
     const lastSeq = new Map<string, Commit>();
     for (const commit of commits) {
-      totals.partitions.add(
-        cacheKeyOf(commit.namespace, commit.partition.toString()),
-      );
       lastSeq.set(
         cacheKeyOf(commit.namespace, commit.partition.toString()),
         commit,
       );
     }
-    const snapshots: {
-      namespace: string;
-      partition: string;
-      seq: number;
-      body: string;
-    }[] = [];
-    for (const commit of lastSeq.values()) {
+    const turn = () => new Promise((resolve) => setTimeout(resolve, 0));
+    // Each snapshot lands in its own transaction before any of the batch's
+    // commits is deleted, as an append's snapshot does, so a rebuild never
+    // needs a deleted commit; written as it is rebuilt, so the budget counts it.
+    const writeSnapshot = async (
+      namespace: string,
+      partition: string,
+      seq: number,
+      body: string,
+    ): Promise<void> => {
+      await turn();
+      this.#db.exec("BEGIN IMMEDIATE");
+      try {
+        if (this.#point() !== point) {
+          throw new Error(
+            "The compaction point moved during compaction: another process is writing the store",
+          );
+        }
+        this.#checkWriterFence(options.fence);
+        this.#upsertSnapshot.run(namespace, partition, seq, body);
+        this.#db.exec("COMMIT");
+      } catch (error) {
+        rollbackQuietly(this.#db);
+        this.#cache.clear();
+        throw error;
+      }
+    };
+    let rebuilds = 0;
+    let unsnapshotted: string | undefined;
+    for (const [key, commit] of lastSeq) {
       const partition = commit.partition.toString();
       const current = this.#selectSnapshot.get(commit.namespace, partition) as
         | { seq: number }
         | undefined;
       if (current !== undefined && current.seq >= commit.seq) continue;
+      // the first rebuild always runs, so every batch folds at least one row
+      if (rebuilds > 0 && spent("rebuild") >= budgetMs / 2) {
+        unsnapshotted = key;
+        break;
+      }
+      rebuilds++;
       // a rebuild costs the partition's size, so a spent budget stops before
-      // one; nothing of this batch is written yet, and the first batch of a
-      // run always finishes, so a backlog still folds run by run
+      // one; the first batch of a run always finishes, so a backlog still folds
       if (totals.batches > 0) options.signal?.throwIfAborted();
       const rebuilt = await this.#rebuild(
         commit.namespace,
@@ -3280,65 +4187,113 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
           `Partition ${partition} changed in commits.db during compaction: another process is writing the store`,
         );
       }
-      snapshots.push({
-        namespace: commit.namespace,
+      await writeSnapshot(
+        commit.namespace,
         partition,
-        seq: commit.seq,
-        body: JSON.stringify(rebuilt.snapshot()),
-      });
+        commit.seq,
+        JSON.stringify(rebuilt.snapshot()),
+      );
+    }
+    if (unsnapshotted !== undefined) {
+      const cut = commits.findIndex((commit) =>
+        cacheKeyOf(commit.namespace, commit.partition.toString()) ===
+          unsnapshotted
+      );
+      rows.length = cut;
+      commits.length = cut;
     }
 
     const now = (options.clock ?? (() => new Date()))().getTime();
     const pruneTxnsBefore = options.pruneTxnsBefore?.getTime();
     const pruneRemovedBefore = options.pruneRemovedBefore?.getTime();
-    this.#db.exec("BEGIN IMMEDIATE");
-    try {
-      if (this.#point() !== point) {
-        throw new Error(
-          "The compaction point moved during compaction: another process is writing the store",
-        );
+    const sliceMs = options.sliceMs ?? FOLD_SLICE_MS;
+    // The batch then folds in transactions of about a slice each, the loop
+    // turning between them; each leaves the point at its last commit, as a
+    // smaller batch would.
+    let expected = point;
+    let next = 0;
+    let cut = false;
+    this.#base.begin(now);
+    while (next < rows.length) {
+      if (next > 0) await turn();
+      const from = next;
+      this.#db.exec("BEGIN IMMEDIATE");
+      try {
+        if (this.#point() !== expected) {
+          throw new Error(
+            "The compaction point moved during compaction: another process is writing the store",
+          );
+        }
+        // Compaction is the writer's: one that lost its lease, or holds none
+        // once the store has a fence, stops here.
+        this.#checkWriterFence(options.fence);
+        this.#base.beginSlice();
+        const until = performance.now() + sliceMs;
+        do {
+          foldCommit(
+            this.#base,
+            commits[next],
+            rows[next].cursor,
+            MATERIALISED_SUBDIRS,
+          );
+          next++;
+        } while (next < rows.length && performance.now() < until);
+        for (let i = from; i < next; i++) {
+          this.#base.compactCommit(
+            rows[i],
+            commits[i].chunkRefs(),
+            Date.parse(commits[i].at),
+          );
+        }
+        this.#base.setPoint(rows[next - 1]);
+        totals.released += this.#base.finish(now - retention);
+        // the batch's last slice prunes, a cut one too, so a run every batch of
+        // which the budget cuts still prunes
+        cut = next < rows.length && spent("fold") >= budgetMs;
+        if (next === rows.length || cut) {
+          if (pruneTxnsBefore !== undefined) {
+            totals.prunedTxns += this.#base.pruneTxns(pruneTxnsBefore);
+          }
+          if (pruneRemovedBefore !== undefined) {
+            this.#base.pruneRemoved(pruneRemovedBefore, BASE_REMOVED_CAP);
+            this.#base.pruneRemovedFiles(
+              options.removedFilesSliceMs ?? REMOVED_FILES_SLICE_MS,
+            );
+          }
+        }
+        options.beforeCommit?.();
+        this.#db.exec("COMMIT");
+      } catch (error) {
+        rollbackQuietly(this.#db);
+        // Cached partitions are unaffected by a rolled-back batch, but drop
+        // them anyway so nothing rebuilt around it is trusted.
+        this.#cache.clear();
+        throw error;
       }
-      // Compaction is the writer's: one that lost its lease, or holds none
-      // once the store has a fence, stops here.
-      this.#checkWriterFence(options.fence);
-      this.#base.begin(now);
-      rows.forEach((row, i) => {
-        foldCommit(this.#base, commits[i], row.cursor, MATERIALISED_SUBDIRS);
-      });
-      for (let i = 0; i < rows.length; i++) {
-        this.#base.compactCommit(
-          rows[i],
-          commits[i].chunkRefs(),
-          Date.parse(commits[i].at),
-        );
-      }
-      for (const snapshot of snapshots) {
-        this.#upsertSnapshot.run(
-          snapshot.namespace,
-          snapshot.partition,
-          snapshot.seq,
-          snapshot.body,
-        );
-      }
-      this.#base.setPoint(rows[rows.length - 1]);
-      totals.released += this.#base.finish(now - retention);
-      if (pruneTxnsBefore !== undefined) {
-        totals.prunedTxns += this.#base.pruneTxns(pruneTxnsBefore);
-      }
-      if (pruneRemovedBefore !== undefined) {
-        this.#base.pruneRemoved(pruneRemovedBefore, BASE_REMOVED_CAP);
-      }
-      options.beforeCommit?.();
-      this.#db.exec("COMMIT");
-    } catch (error) {
-      rollbackQuietly(this.#db);
-      // Cached partitions are unaffected by a rolled-back batch, but drop
-      // them anyway so nothing rebuilt around it is trusted.
-      this.#cache.clear();
-      throw error;
+      totals.compacted += next - from;
+      expected = rows[next - 1].cursor;
+      // left as a smaller batch would leave it; the next batch rebuilds none of it
+      if (cut) break;
     }
-    totals.compacted += rows.length;
+    for (let i = 0; i < next; i++) {
+      totals.partitions.add(
+        cacheKeyOf(commits[i].namespace, commits[i].partition.toString()),
+      );
+    }
     totals.batches++;
+    options.onBatch?.({
+      point: this.#point(),
+      compacted: totals.compacted,
+      batches: totals.batches,
+      released: totals.released,
+      partitions: totals.partitions.size,
+      lastBatch: {
+        durationMs: performance.now() - started,
+        folded: next,
+        rebuilds,
+        carried: read - next,
+      },
+    });
     return true;
   }
 
@@ -3390,23 +4345,125 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     }
   }
 
-  readBaseIndex(namespace: string): Promise<readonly BaseIndexEntry[]> {
-    if (this.#closed) return Promise.reject(closedError());
-    try {
-      return Promise.resolve(
-        this.#readTransaction(() => {
-          // the base changes only when a fold moves the point, so one read per point
-          const point = this.#point();
-          const cached = this.#indexCache.get(namespace);
-          if (cached?.point === point) return cached.entries;
-          const entries = this.#base.readIndex(namespace);
-          this.#indexCache.set(namespace, { point, entries });
-          return entries;
-        }),
-      );
-    } catch (error) {
-      return Promise.reject(error);
+  async readBaseIndex(
+    namespace: string,
+    slice: BaseIndexSlice = BASE_INDEX_SLICE,
+  ): Promise<readonly BaseIndexEntry[]> {
+    if (this.#closed) throw closedError();
+    // the base changes only when a fold moves the point or the file is
+    // replaced, so one build per point of one file
+    const generation = this.#generation;
+    const point = this.#readTransaction(() => this.#point());
+    const cached = this.#indexCache.get(namespace);
+    if (cached?.point === point && cached.generation === generation) {
+      return cached.entries;
     }
+    const running = this.#indexBuilds.get(namespace);
+    if (running?.point === point && running.generation === generation) {
+      return await running.build;
+    }
+    const build = this.#buildBaseIndex(namespace, slice).then((built) => {
+      // a build that finished after the file was replaced describes the old one
+      if (built.generation === this.#generation) {
+        this.#indexCache.set(namespace, built);
+      }
+      return built.entries;
+    });
+    this.#indexBuilds.set(namespace, { generation, point, build });
+    try {
+      return await build;
+    } finally {
+      if (this.#indexBuilds.get(namespace)?.build === build) {
+        this.#indexBuilds.delete(namespace);
+      }
+    }
+  }
+
+  /**
+   * builds the index in slices, each its own read transaction with the event
+   * loop free between them; a fold moving the point mid-build starts it again
+   */
+  async #buildBaseIndex(
+    namespace: string,
+    slice: BaseIndexSlice,
+  ): Promise<BuiltBaseIndex> {
+    for (let attempt = 1; attempt <= BASE_INDEX_BUILD_ATTEMPTS; attempt++) {
+      const built = await this.#buildBaseIndexAt(namespace, slice);
+      if (built !== undefined) return built;
+    }
+    // folds outran every sliced build: one blocking read is still correct
+    return this.#readTransaction(() => ({
+      generation: this.#generation,
+      point: this.#point(),
+      entries: this.#base.readIndex(namespace),
+    }));
+  }
+
+  async #buildBaseIndexAt(
+    namespace: string,
+    slice: BaseIndexSlice,
+  ): Promise<BuiltBaseIndex | undefined> {
+    let point = 0;
+    const generation = this.#generation;
+    // a slice after a fold or a file replacement starts the build again
+    const sliceAt = async <T>(body: () => T): Promise<T | undefined> => {
+      await yieldToLoop();
+      if (this.#closed) throw closedError();
+      return this.#readTransaction(() =>
+        this.#point() === point && this.#generation === generation
+          ? body()
+          : undefined
+      );
+    };
+    const first = this.#readTransaction(() => {
+      point = this.#point();
+      return {
+        partitions: this.#base.indexPartitions(namespace),
+        horizons: this.#base.indexHorizons(namespace),
+      };
+    });
+    const counts = new Map<string, number>();
+    const add = (from: ReadonlyMap<string, number>) => {
+      for (const [partition, n] of from) {
+        counts.set(partition, (counts.get(partition) ?? 0) + n);
+      }
+    };
+    const contested = new Set<string>();
+    const { partitions } = first;
+    for (let i = 0; i < partitions.length; i += slice.partitions) {
+      const range = partitions.slice(i, i + slice.partitions);
+      const part = await sliceAt(() =>
+        this.#base.indexPartitionCounts(
+          namespace,
+          range[0].partition,
+          range[range.length - 1].partition,
+        )
+      );
+      if (part === undefined) return undefined;
+      add(part.counts);
+      for (const partition of part.contested) contested.add(partition);
+    }
+    let after: string | undefined;
+    for (;;) {
+      const page = await sliceAt(() =>
+        this.#base.indexFileOwners(namespace, after, slice.files)
+      );
+      if (page === undefined) return undefined;
+      add(page.owners);
+      if (page.last === undefined) break;
+      after = page.last;
+    }
+    return {
+      generation,
+      point,
+      entries: partitions.map((row) => ({
+        partition: row.partition,
+        seq: row.seq,
+        rows: counts.get(row.partition) ?? 0,
+        horizon: first.horizons.get(row.partition) ?? 0,
+        contested: contested.has(row.partition),
+      })),
+    };
   }
 
   /** when this copy last asked serve's index, and whether it found nothing to do */
@@ -3434,6 +4491,28 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       this.#db.prepare(
         "INSERT OR REPLACE INTO follow_state (namespace, checked_at, idle) VALUES (?, ?, ?)",
       ).run(namespace, checkedAt, idle ? 1 : 0);
+      return Promise.resolve();
+    });
+  }
+
+  /** whether serve refused this copy's last batch read of its bases */
+  batchReadRefused(namespace: string): Promise<boolean> {
+    if (this.#closed) return Promise.reject(closedError());
+    return Promise.resolve(
+      this.#db.prepare(
+        "SELECT 1 AS refused FROM follow_batch_refused WHERE namespace = ?",
+      ).get(namespace) !== undefined,
+    );
+  }
+
+  setBatchReadRefused(namespace: string, refused: boolean): Promise<void> {
+    if (this.#closed) return Promise.reject(closedError());
+    return this.#enqueue(() => {
+      this.#db.prepare(
+        refused
+          ? "INSERT OR REPLACE INTO follow_batch_refused (namespace) VALUES (?)"
+          : "DELETE FROM follow_batch_refused WHERE namespace = ?",
+      ).run(namespace);
       return Promise.resolve();
     });
   }
@@ -3530,6 +4609,18 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
         | Record<string, unknown>
         | undefined;
       return Promise.resolve(row === undefined ? undefined : baseRecordOf(row));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  baseFileOwnership(
+    namespace: string,
+    key: string,
+  ): Promise<FileOwnership | undefined> {
+    if (this.#closed) return Promise.reject(closedError());
+    try {
+      return Promise.resolve(this.#base.fileOwnership(namespace, key));
     } catch (error) {
       return Promise.reject(error);
     }
@@ -4004,14 +5095,204 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
    * Every table is copied row by row from a connection to the restored
    * file (ATTACH DATABASE needs full permissions for the path, which the
    * compiled binary does not have), `sqlite_sequence` last so cursors are
-   * never reused, and `writer_fence` like any other (the caller raises it
-   * after).
+   * never reused, and `writer_fence` like any other, raised to `writerFence`
+   * in the same transaction when given.
    * Queued behind appends in flight. Rebuilt partitions are dropped.
    */
-  replaceContentFrom(path: string): Promise<void> {
+  replaceContentFrom(
+    path: string,
+    options: { readonly writerFence?: number } = {},
+  ): Promise<void> {
     if (this.#closed) return Promise.reject(closedError());
-    return this.#enqueue(() => this.#replaceContent(path)).finally(() =>
-      this.#notifyHeadMoved(true)
+    try {
+      requireFence(options.writerFence);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return this.#enqueue(() => this.#replaceContent(path, options.writerFence))
+      .finally(() => this.#notifyHeadMoved(true));
+  }
+
+  /**
+   * by rename, else by {@link replaceContentFrom} wherever another connection
+   * could stay on the old file; a failure after the old connection closed
+   * leaves the store {@link closed} on the old file or the new one, whole
+   */
+  installFileFrom(
+    temp: string,
+    options: { readonly writerFence?: number } = {},
+  ): Promise<FileInstallMethod> {
+    if (this.#closed) return Promise.reject(closedError());
+    try {
+      requireFence(options.writerFence);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return this.#enqueue(() => this.#installFile(temp, options.writerFence))
+      .finally(() => this.#notifyHeadMoved(true));
+  }
+
+  /** true once closed, by {@link close} or by an install that failed midway */
+  get closed(): boolean {
+    return this.#closed;
+  }
+
+  #installFile(
+    temp: string,
+    writerFence: number | undefined,
+    renameOnlyIf?: () => boolean,
+  ): FileInstallMethod {
+    const rows = (): FileInstallMethod => {
+      this.#replaceContent(temp, writerFence);
+      return "rows";
+    };
+    const key = this.#connectionKey;
+    const gate = this.#gate;
+    if (
+      Deno.build.os === "windows" || key === undefined || gate === undefined
+    ) {
+      return rows();
+    }
+    if (!this.#prepareInstall(temp, key, writerFence)) return rows();
+    if (storeConnections.get(key)?.size !== 1) return rows();
+    if (!gate.tryExclusive()) return rows();
+    let swapped = false;
+    try {
+      // judged under the exclusive hold, so no writer lands between it and the swap
+      if (renameOnlyIf === undefined || renameOnlyIf()) {
+        swapped = this.#swapFile(temp, key, gate);
+      }
+    } finally {
+      if (!gate.released) gate.shared();
+    }
+    return swapped ? "rename" : rows();
+  }
+
+  /**
+   * the temp opened read-write as its last connection, so its WAL is
+   * checkpointed and removed at close; false when it cannot go in by rename
+   */
+  #prepareInstall(
+    temp: string,
+    target: string,
+    writerFence: number | undefined,
+  ): boolean {
+    this.#installFault?.("prepare");
+    const connection = openGatedDatabase(temp);
+    try {
+      const db = connection.db;
+      db.exec("PRAGMA busy_timeout=5000");
+      const version = (db.prepare("PRAGMA user_version").get() as {
+        user_version: number;
+      }).user_version;
+      // the rows path migrates an older file and refuses a newer one
+      if (version !== COMMIT_STORE_SCHEMA_VERSION) return false;
+      // a staging file goes in whole, so its own tables must not
+      db.exec(
+        "DROP TABLE IF EXISTS staging_progress; DROP TABLE IF EXISTS staging_partitions",
+      );
+      if (writerFence !== undefined) {
+        db.prepare(
+          "INSERT INTO writer_fence (id, fence) VALUES (1, ?) " +
+            "ON CONFLICT (id) DO UPDATE SET fence = max(fence, excluded.fence)",
+        ).run(writerFence);
+      }
+      db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+    } finally {
+      connection.close();
+    }
+    if (pathExists(`${temp}-wal`)) return false;
+    const mode = Deno.statSync(target).mode;
+    if (mode !== null) Deno.chmodSync(temp, mode & 0o7777);
+    return true;
+  }
+
+  /**
+   * synchronous from the close to the rebind, so nothing in this process reads
+   * between; false, with the old file reopened, when it cannot rename
+   */
+  #swapFile(temp: string, key: string, gate: CommitsDbGate): boolean {
+    const reopen = () => {
+      const db = openCommitsDatabase(key, {
+        replicated: this.#replicated || autoCheckpointOffAt.has(key),
+        heldGate: gate,
+      }).db;
+      const connections = storeConnections.get(key);
+      connections?.delete(this.#db);
+      this.#bind(db);
+      connections?.add(db);
+    };
+    try {
+      this.#installFault?.("close");
+      this.#db.close();
+      // a connection this process cannot see keeps the WAL: it would go on
+      // with the old inode
+      if (pathExists(`${key}-wal`)) {
+        reopen();
+        return false;
+      }
+      try {
+        this.#installFault?.("rename");
+        Deno.renameSync(temp, key);
+      } catch {
+        reopen();
+        return false;
+      }
+      this.#installFault?.("sync");
+      syncDirectorySync(dirname(key));
+      this.#installFault?.("reopen");
+      reopen();
+      this.#replaced();
+      return true;
+    } catch (error) {
+      this.#failInternally();
+      throw error;
+    }
+  }
+
+  #replaced(): void {
+    this.#dropReadState();
+    this.#authorityCursor = this.lastCursor();
+  }
+
+  /** what was read from the file before it was replaced no longer holds */
+  #dropReadState(): void {
+    this.#cache.clear();
+    this.#indexCache.clear();
+    this.#indexBuilds.clear();
+    this.#generation++;
+  }
+
+  /** closed, deregistered and the gate released: the caller evicts the store */
+  #failInternally(): void {
+    this.#closed = true;
+    this.#connectionClosed = true;
+    this.#dropReadState();
+    try {
+      this.#db.close();
+    } catch {
+      // already closed by the step that failed
+    }
+    const key = this.#connectionKey;
+    const connections = key === undefined
+      ? undefined
+      : storeConnections.get(key);
+    connections?.delete(this.#db);
+    if (key !== undefined && connections?.size === 0) {
+      storeConnections.delete(key);
+    }
+    this.#gate?.release();
+  }
+
+  /** this file's identity rows, for a store built from its base elsewhere */
+  fileIdentityRows(): Promise<ObservedBaseFileRows> {
+    if (this.#closed) return Promise.reject(closedError());
+    return this.#enqueue(() =>
+      Promise.resolve({
+        logId: this.logId(),
+        fence: this.#db.prepare("SELECT * FROM writer_fence").all(),
+        owner: this.#db.prepare("SELECT * FROM datastore_owner").all(),
+      })
     );
   }
 
@@ -4042,7 +5323,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
   installObservedBase(
     staging: ObservedBaseStaging,
     point: number,
-  ): Promise<void> {
+  ): Promise<FileInstallMethod> {
     if (this.#closed) return Promise.reject(closedError());
     if (!this.#follower) {
       return Promise.reject(
@@ -4069,13 +5350,26 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
         fence: this.#db.prepare("SELECT * FROM writer_fence").all(),
         owner: this.#db.prepare("SELECT * FROM datastore_owner").all(),
       });
-      this.#replaceContent(staging.path);
+      // a copy holding nothing takes the staged file whole: the staging is
+      // this process's own, built by the base-entry parser, never wire bytes
+      staging.close();
+      return this.#installFile(
+        staging.path,
+        undefined,
+        () => this.#holdsNothing(),
+      );
     }).finally(() => this.#notifyHeadMoved(true));
   }
 
-  #replaceContent(path: string): void {
+  #holdsNothing(): boolean {
+    return this.#point() === 0 &&
+      this.#db.prepare("SELECT 1 FROM commits LIMIT 1").get() === undefined;
+  }
+
+  #replaceContent(path: string, writerFence?: number): void {
     // Opened as open() opens a store: migrated, or refused when newer.
-    const restored = openCommitsDatabase(path);
+    const connection = openCommitsDatabase(path);
+    const restored = connection.db;
     try {
       // Read from a connection of its own: ATTACH DATABASE is disabled
       // without full permissions for the path, which the compiled binary
@@ -4112,15 +5406,20 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
             insert.run(...columns.map((column) => values[column]));
           }
         }
+        if (writerFence !== undefined) {
+          const stored = this.#storedWriterFence();
+          this.#upsertWriterFence.run(Math.max(stored ?? 0, writerFence));
+        }
         this.#db.exec("COMMIT");
       } catch (error) {
         rollbackQuietly(this.#db);
         throw error;
       }
+      this.#authorityCursor = this.lastCursor();
     } finally {
-      this.#cache.clear();
+      this.#dropReadState();
       rollbackQuietly(restored);
-      restored.close();
+      connection.close();
     }
   }
 
@@ -4128,6 +5427,8 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     if (this.#closed) return;
     this.#closed = true;
     await this.#queue;
+    // an install that failed while this waited closed it already
+    if (this.#connectionClosed) return;
     this.#cache.clear();
     const key = this.#connectionKey;
     const connections = key === undefined
@@ -4137,7 +5438,11 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     if (key !== undefined && connections?.size === 0) {
       storeConnections.delete(key);
     }
-    this.#db.close();
+    try {
+      this.#db.close();
+    } finally {
+      this.#gate?.release();
+    }
   }
 
   #assertOpen(): void {
@@ -4174,26 +5479,43 @@ export function storeConnectionsAt(path: string): readonly DatabaseSync[] {
  * and its schema when absent: WAL, `synchronous=FULL` so a commit is durable
  * when append returns, a busy timeout, and SQLite's default auto-checkpoint,
  * off when Litestream replicates the file
- * ({@link SqliteCommitStoreOptions.replicated}). Exported for tests, which
- * check these settings on the store's own connection.
+ * ({@link SqliteCommitStoreOptions.replicated}); under the file's gate, held
+ * until the connection's close. Exported for tests, which check these
+ * settings on the store's own connection.
  */
 export function openCommitsDatabase(
   path: string,
-  options: { readonly replicated?: boolean } = {},
-): DatabaseSync {
+  options: {
+    readonly replicated?: boolean;
+    readonly heldGate?: CommitsDbGate;
+  } = {},
+): GatedDatabase {
   ensureDirSync(dirname(path));
-  const db = new DatabaseSync(path);
+  const connection = openGatedDatabase(
+    path,
+    options.heldGate === undefined ? {} : { heldGate: options.heldGate },
+  );
+  const db = connection.db;
   try {
     db.exec("PRAGMA busy_timeout=5000");
     useWalJournal(db);
     db.exec("PRAGMA synchronous=FULL");
     if (options.replicated === true) db.exec("PRAGMA wal_autocheckpoint=0");
     migrate(db);
-    return db;
+    db.exec(RUN_TAIL_INDEX);
+    db.exec(FOLLOW_BATCH_REFUSED);
+    return connection;
   } catch (error) {
-    db.close();
+    connection.close();
     throw error;
   }
+}
+
+export function migrateCommitsDatabase(
+  path: string,
+  options: { readonly replicated?: boolean } = {},
+): void {
+  openCommitsDatabase(path, options).close();
 }
 
 /**
@@ -4256,6 +5578,58 @@ function selectRefsSql(count: number): string {
   const list = Array.from({ length: count }, () => "?").join(", ");
   return `SELECT sha256 FROM chunk_refs WHERE namespace = ? AND sha256 IN (${list}) ` +
     `UNION SELECT sha256 FROM released_chunks WHERE namespace = ? AND sha256 IN (${list}) AND released_at >= ?`;
+}
+
+export interface BaseIndexSlice {
+  readonly partitions: number;
+  readonly files: number;
+}
+
+export const BASE_INDEX_SLICE: BaseIndexSlice = {
+  partitions: 256,
+  files: 5_000,
+};
+
+const BASE_INDEX_BUILD_ATTEMPTS = 3;
+
+// a paged read restarted on a file replaced this often gives up, retryable
+const REPLACED_READ_ATTEMPTS = 3;
+
+function yieldToLoop(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function requireFence(fence: number | undefined): void {
+  if (fence !== undefined && (!Number.isSafeInteger(fence) || fence < 1)) {
+    throw new Error(`A writer fence must be an integer from 1: ${fence}`);
+  }
+}
+
+function pathExists(path: string): boolean {
+  try {
+    Deno.statSync(path);
+    return true;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
+}
+
+function syncDirectorySync(dir: string): void {
+  let file: Deno.FsFile;
+  try {
+    file = Deno.openSync(dir, { read: true });
+  } catch {
+    // a directory that cannot be opened cannot be synced; the rename stands
+    return;
+  }
+  try {
+    file.syncSync();
+  } catch {
+    // not every filesystem syncs a directory; the rename is still atomic
+  } finally {
+    file.close();
+  }
 }
 
 function closedError(): Error {
@@ -4364,10 +5738,25 @@ interface CompactionTotals {
 /** Test hooks for {@link SqliteCommitStore.compactHistory}. */
 interface CompactionTestHooks {
   /**
-   * Called inside each batch's transaction just before it commits. Tests
-   * use it to fail or stop a batch there.
+   * Called inside each of a batch's transactions just before it commits.
+   * Tests use it to fail or stop a batch there.
    */
   readonly beforeCommit?: () => void;
+  /** how long one of a batch's transactions folds before the loop turns */
+  readonly sliceMs?: number;
+  /** how long a batch spends forgetting deleted files' rows; one chunk goes at any budget */
+  readonly removedFilesSliceMs?: number;
+  /** stands in for the batch's measured time, per phase of the batch */
+  readonly batchElapsedMs?: (phase: "read" | "rebuild" | "fold") => number;
+}
+
+interface PreparedInstall {
+  readonly install: PartitionBaseInstall;
+  readonly key: PartitionKey;
+  readonly compacted: number;
+  readonly snapshot: { seq: number; body: string } | undefined;
+  readonly removing: { rows: CommitRow[]; commits: Commit[] };
+  readonly mark: number;
 }
 
 /** {@link CompactHistoryOptions} with the SQLite store's test hooks. */
@@ -4478,6 +5867,8 @@ export interface PartitionBaseInstall {
   readonly entries: readonly ObservedBaseEntry[];
   readonly removed: readonly BaseRemoval[];
   readonly mode: "whole" | "difference";
+  /** serve's difference horizon: what it removed at or below it, it has forgotten */
+  readonly horizon?: number;
   /** the read model's applied cursor: nothing it has not applied is folded */
   readonly readModelCursor: number;
 }
@@ -4529,12 +5920,17 @@ class SqliteCompactedBase implements CompactedBaseWriter {
   readonly #selectRecordBlob: StatementSync;
   readonly #upsertRecord: StatementSync;
   readonly #deleteRecord: StatementSync;
-  readonly #selectVersions: StatementSync;
-  readonly #deleteVersions: StatementSync;
+  readonly #selectGreatestVersions: StatementSync;
+  readonly #selectVersion: StatementSync;
+  readonly #deleteVersion: StatementSync;
   readonly #insertVersion: StatementSync;
-  readonly #selectCatalog: StatementSync;
-  readonly #deleteCatalog: StatementSync;
+  readonly #updateVersion: StatementSync;
+  readonly #selectCatalogVersions: StatementSync;
+  readonly #selectGreatestCatalogRows: StatementSync;
+  readonly #selectCatalogRow: StatementSync;
+  readonly #deleteCatalogRow: StatementSync;
   readonly #insertCatalog: StatementSync;
+  readonly #stampCatalogRow: StatementSync;
   readonly #selectForward: StatementSync;
   readonly #upsertForward: StatementSync;
   readonly #deleteForward: StatementSync;
@@ -4569,15 +5965,11 @@ class SqliteCompactedBase implements CompactedBaseWriter {
   #at: number | null = null;
   /** chunks whose counts the batch changed, for an install's invariant check */
   readonly touched = new Set<string>();
-  /**
-   * Live versions and catalog state read or written in the batch, by name:
-   * a batch folds many commits of a few names, and parsing every live
-   * version's metadata again for each commit would dominate it.
-   */
-  readonly #versions = new Map<string, readonly LiveDataVersion[]>();
-  readonly #catalog = new Map<string, CatalogNameState>();
+  /** each metadata object is serialised once: a fold compares a name's live versions on every commit */
+  readonly #serialized = new WeakMap<object, string>();
   /** Chunks released in the batch so far. */
   #released = 0;
+  #removedFilesAfter = { owner: "", namespace: "" };
 
   constructor(db: DatabaseSync) {
     this.#db = db;
@@ -4591,25 +5983,40 @@ class SqliteCompactedBase implements CompactedBaseWriter {
     this.#deleteRecord = db.prepare(
       "DELETE FROM base_records WHERE namespace = ? AND partition = ? AND record_key = ?",
     );
-    this.#selectVersions = db.prepare(
-      "SELECT metadata FROM base_versions WHERE namespace = ? AND partition = ? AND name = ? ORDER BY version",
+    this.#selectGreatestVersions = db.prepare(
+      "SELECT version, metadata FROM base_versions WHERE namespace = ? AND partition = ? AND name = ? ORDER BY version DESC LIMIT ?",
     );
-    this.#deleteVersions = db.prepare(
-      "DELETE FROM base_versions WHERE namespace = ? AND partition = ? AND name = ?",
+    this.#selectVersion = db.prepare(
+      "SELECT metadata FROM base_versions WHERE namespace = ? AND partition = ? AND name = ? AND version = ?",
+    );
+    this.#deleteVersion = db.prepare(
+      "DELETE FROM base_versions WHERE namespace = ? AND partition = ? AND name = ? AND version = ?",
     );
     this.#insertVersion = db.prepare(
       "INSERT INTO base_versions (namespace, partition, name, version, metadata, changed_seq) VALUES (?, ?, ?, ?, ?, ?)",
     );
-    this.#selectCatalog = db.prepare(
-      "SELECT c.version, v.metadata FROM base_catalog AS c LEFT JOIN base_versions AS v " +
-        "USING (namespace, partition, name, version) " +
-        "WHERE c.namespace = ? AND c.partition = ? AND c.name = ? ORDER BY c.version",
+    this.#updateVersion = db.prepare(
+      "UPDATE base_versions SET metadata = ?, changed_seq = ? WHERE namespace = ? AND partition = ? AND name = ? AND version = ?",
     );
-    this.#deleteCatalog = db.prepare(
-      "DELETE FROM base_catalog WHERE namespace = ? AND partition = ? AND name = ?",
+    this.#selectCatalogVersions = db.prepare(
+      "SELECT version FROM base_catalog WHERE namespace = ? AND partition = ? AND name = ? ORDER BY version",
+    );
+    this.#selectGreatestCatalogRows = db.prepare(
+      "SELECT version FROM base_catalog WHERE namespace = ? AND partition = ? AND name = ? ORDER BY version DESC LIMIT ?",
+    );
+    this.#selectCatalogRow = db.prepare(
+      "SELECT v.metadata FROM base_catalog AS c LEFT JOIN base_versions AS v " +
+        "USING (namespace, partition, name, version) " +
+        "WHERE c.namespace = ? AND c.partition = ? AND c.name = ? AND c.version = ?",
+    );
+    this.#deleteCatalogRow = db.prepare(
+      "DELETE FROM base_catalog WHERE namespace = ? AND partition = ? AND name = ? AND version = ?",
     );
     this.#insertCatalog = db.prepare(
       "INSERT INTO base_catalog (namespace, partition, name, version, changed_seq) VALUES (?, ?, ?, ?, ?)",
+    );
+    this.#stampCatalogRow = db.prepare(
+      "UPDATE base_catalog SET changed_seq = ? WHERE namespace = ? AND partition = ? AND name = ? AND version = ?",
     );
     this.#selectForward = db.prepare(
       "SELECT renamed_to FROM base_forwards WHERE namespace = ? AND partition = ? AND name = ?",
@@ -4726,6 +6133,113 @@ class SqliteCompactedBase implements CompactedBaseWriter {
     this.#deleteRemovedBefore.run(cutoff);
   }
 
+  /**
+   * forgets deleted files' rows no difference can name any more, as every later
+   * put is past the mark; a call its budget cuts short is resumed by the next
+   */
+  pruneRemovedFiles(budgetMs: number): void {
+    if (!hasIndex(this.#db, "base_files_removed")) return;
+    // only partitions holding such rows, never every one that has a horizon
+    const following = this.#db.prepare(
+      "SELECT owner, namespace FROM base_files INDEXED BY base_files_removed " +
+        "WHERE present = 0 AND (owner, namespace) > (?, ?) ORDER BY owner, namespace LIMIT 1",
+    );
+    const horizonOf = this.#db.prepare(
+      "SELECT seq FROM difference_horizons WHERE namespace = ? AND partition = ?",
+    );
+    const until = performance.now() + budgetMs;
+    do {
+      const { owner, namespace } = this.#removedFilesAfter;
+      const next = following.get(owner, namespace) as
+        | { owner: string; namespace: string }
+        | undefined;
+      if (next === undefined) {
+        this.#removedFilesAfter = { owner: "", namespace: "" };
+        return;
+      }
+      const horizon = horizonOf.get(next.namespace, next.owner) as
+        | { seq: number }
+        | undefined;
+      if (
+        horizon !== undefined &&
+        !this.#deleteRemovedFiles(
+          next.namespace,
+          next.owner,
+          horizon.seq,
+          until,
+          hasSharedKeys(next.owner) ? NOT_HELD_ELSEWHERE : "",
+        )
+      ) return;
+      this.#removedFilesAfter = next;
+    } while (performance.now() < until);
+  }
+
+  /**
+   * for a copy of a partition serve holds at `horizon`. A definition's rows wait
+   * for a whole install: the put they refuse may be in a commit not yet folded
+   */
+  pruneRemovedFilesOf(
+    namespace: string,
+    partition: string,
+    horizon: number,
+    budgetMs: number,
+  ): void {
+    if (
+      hasSharedKeys(partition) || !hasIndex(this.#db, "base_files_removed")
+    ) return;
+    this.#deleteRemovedFiles(
+      namespace,
+      partition,
+      horizon,
+      performance.now() + budgetMs,
+      // a row this install wrote is not stamped yet
+      "AND f.changed_seq IS NOT NULL ",
+    );
+  }
+
+  /**
+   * a copy learns no row's own seq, only that serve had removed it by `seq`;
+   * a row left for a later install gets a later seq, so it only stays longer
+   */
+  stampRemovedFiles(
+    namespace: string,
+    partition: string,
+    seq: number,
+    budgetMs: number,
+  ): void {
+    if (!hasIndex(this.#db, "base_files_removed")) return;
+    const stamp = this.#db.prepare(
+      "UPDATE base_files SET changed_seq = ? WHERE (namespace, record_key) IN (" +
+        "SELECT f.namespace, f.record_key FROM base_files AS f INDEXED BY base_files_removed " +
+        "WHERE f.owner = ? AND f.namespace = ? AND COALESCE(f.changed_seq, 0) = 0 " +
+        "AND f.changed_seq IS NULL AND f.present = 0 LIMIT ?)",
+    );
+    inChunks(
+      performance.now() + budgetMs,
+      (limit) => stamp.run(seq, partition, namespace, limit).changes,
+    );
+  }
+
+  /** false when `until` came with rows left */
+  #deleteRemovedFiles(
+    namespace: string,
+    partition: string,
+    horizon: number,
+    until: number,
+    only: string,
+  ): boolean {
+    const drop = this.#db.prepare(
+      "DELETE FROM base_files WHERE (namespace, record_key) IN (" +
+        "SELECT f.namespace, f.record_key FROM base_files AS f INDEXED BY base_files_removed " +
+        "WHERE f.owner = ?1 AND f.namespace = ?2 AND COALESCE(f.changed_seq, 0) <= ?3 " +
+        `AND f.present = 0 ${only}LIMIT ?4)`,
+    );
+    return inChunks(
+      until,
+      (limit) => drop.run(partition, namespace, horizon, limit).changes,
+    );
+  }
+
   atCommit(_namespace: string, _partition: string, seq: number): void {
     this.#at = seq;
   }
@@ -4762,11 +6276,13 @@ class SqliteCompactedBase implements CompactedBaseWriter {
   /** Starts a batch at time `now` (epoch milliseconds). */
   begin(now: number): void {
     this.#now = now;
+    this.beginSlice();
+  }
+
+  beginSlice(): void {
     this.#at = null;
     this.touched.clear();
     this.#released = 0;
-    this.#versions.clear();
-    this.#catalog.clear();
   }
 
   putRecord(
@@ -4807,55 +6323,40 @@ class SqliteCompactedBase implements CompactedBaseWriter {
     for (const sha256 of before) this.#release(namespace, partition, sha256);
   }
 
-  liveVersions(
+  greatestLiveVersion(
     namespace: string,
     partition: string,
     name: string,
-  ): readonly LiveDataVersion[] {
-    const key = nameKey(namespace, partition, name);
-    const cached = this.#versions.get(key);
-    if (cached !== undefined) return cached;
-    const versions = (this.#selectVersions.all(namespace, partition, name) as {
-      metadata: string;
-    }[]).map((row) => {
-      const metadata = parseMetadata(row.metadata);
-      return { version: metadata.version, metadata };
-    });
-    this.#versions.set(key, versions);
-    return versions;
+    excluding: ReadonlySet<number>,
+  ): LiveDataVersion | undefined {
+    for (
+      const row of this.#selectGreatestVersions.all(
+        namespace,
+        partition,
+        name,
+        excluding.size + 1,
+      ) as { version: number; metadata: string }[]
+    ) {
+      if (excluding.has(row.version)) continue;
+      return { version: row.version, metadata: parseMetadata(row.metadata) };
+    }
+    return undefined;
   }
 
-  setLiveVersions(
+  applyLiveVersions(
     namespace: string,
     partition: string,
     name: string,
-    versions: readonly LiveDataVersion[],
+    changes: LiveVersionChanges,
   ): void {
-    const kept = new Set(versions.map((v) => v.version));
-    const gone = this.#at === null
-      ? []
-      : this.liveVersions(namespace, partition, name).filter((v) =>
-        !kept.has(v.version)
-      );
-    this.#versions.set(nameKey(namespace, partition, name), versions);
-    this.#deleteVersions.run(namespace, partition, name);
-    for (const { version, metadata } of versions) {
-      this.#insertVersion.run(
+    for (const version of changes.removed) {
+      const deleted = this.#deleteVersion.run(
         namespace,
         partition,
         name,
         version,
-        JSON.stringify(metadata),
-        this.#at,
-      );
-      this.#written(
-        namespace,
-        partition,
-        "version",
-        versionRowKey(name, version),
-      );
-    }
-    for (const { version } of gone) {
+      ).changes;
+      if (Number(deleted) === 0) continue;
       this.#removed(
         namespace,
         partition,
@@ -4863,98 +6364,181 @@ class SqliteCompactedBase implements CompactedBaseWriter {
         versionRowKey(name, version),
       );
     }
-  }
-
-  catalogName(
-    namespace: string,
-    partition: string,
-    name: string,
-  ): CatalogNameState {
-    const key = nameKey(namespace, partition, name);
-    const cached = this.#catalog.get(key);
-    if (cached !== undefined) return cached;
-    const rows = (this.#selectCatalog.all(namespace, partition, name) as {
-      version: number;
-      metadata: string | null;
-    }[]).map((row) => {
-      if (row.metadata === null) {
-        throw new Error(
-          `The compacted base has a catalog row for ${name}@${row.version} that is not a live version`,
+    for (const { version, metadata } of changes.put) {
+      const before = this.#liveVersion(namespace, partition, name, version);
+      if (before === undefined) {
+        this.#insertVersion.run(
+          namespace,
+          partition,
+          name,
+          version,
+          this.#serialize(metadata),
+          this.#at,
         );
-      }
-      return parseMetadata(row.metadata);
-    });
-    const forward = this.#selectForward.get(namespace, partition, name) as
-      | { renamed_to: string }
-      | undefined;
-    const state = { rows, forward: forward?.renamed_to };
-    this.#catalog.set(key, state);
-    return state;
-  }
-
-  setCatalogName(
-    namespace: string,
-    partition: string,
-    name: string,
-    state: CatalogNameState,
-  ): void {
-    // Rows are versions of base_versions and share their metadata. The
-    // fold sets a name's live versions before its catalog state, so a row
-    // that is not the live version is a broken invariant: refuse it rather
-    // than let the row vanish or change.
-    const live = new Map(
-      this.liveVersions(namespace, partition, name).map((v) => [
-        v.version,
-        v.metadata,
-      ]),
-    );
-    for (const metadata of state.rows) {
-      const shown = live.get(metadata.version);
-      if (
-        shown === undefined ||
-        JSON.stringify(shown) !== JSON.stringify(metadata)
-      ) {
-        throw new Error(
-          `A catalog row of ${name}@${metadata.version} is not the live version's metadata`,
+      } else if (!this.#same(before, metadata)) {
+        this.#updateVersion.run(
+          this.#serialize(metadata),
+          this.#at,
+          namespace,
+          partition,
+          name,
+          version,
         );
+      } else {
+        continue;
       }
+      this.#written(
+        namespace,
+        partition,
+        "version",
+        versionRowKey(name, version),
+      );
     }
-    const previous = this.#at === null
-      ? undefined
-      : this.catalogName(namespace, partition, name);
-    this.#catalog.set(nameKey(namespace, partition, name), state);
-    this.#deleteCatalog.run(namespace, partition, name);
-    for (const metadata of state.rows) {
-      this.#insertCatalog.run(
+  }
+
+  #liveVersion(
+    namespace: string,
+    partition: string,
+    name: string,
+    version: number,
+  ): LiveDataVersion["metadata"] | undefined {
+    const row = this.#selectVersion.get(namespace, partition, name, version) as
+      | { metadata: string }
+      | undefined;
+    return row === undefined ? undefined : parseMetadata(row.metadata);
+  }
+
+  #serialize(metadata: LiveDataVersion["metadata"]): string {
+    let text = this.#serialized.get(metadata);
+    if (text === undefined) {
+      text = JSON.stringify(metadata);
+      this.#serialized.set(metadata, text);
+    }
+    return text;
+  }
+
+  #same(
+    a: LiveDataVersion["metadata"],
+    b: LiveDataVersion["metadata"],
+  ): boolean {
+    return a === b || this.#serialize(a) === this.#serialize(b);
+  }
+
+  greatestCatalogRow(
+    namespace: string,
+    partition: string,
+    name: string,
+    excluding: ReadonlySet<number>,
+  ): number | undefined {
+    for (
+      const row of this.#selectGreatestCatalogRows.all(
         namespace,
         partition,
         name,
-        metadata.version,
-        this.#at,
+        excluding.size + 1,
+      ) as { version: number }[]
+    ) {
+      if (!excluding.has(row.version)) return row.version;
+    }
+    return undefined;
+  }
+
+  catalogRow(
+    namespace: string,
+    partition: string,
+    name: string,
+    version: number,
+  ): LiveDataVersion["metadata"] | undefined {
+    const row = this.#selectCatalogRow.get(
+      namespace,
+      partition,
+      name,
+      version,
+    ) as { metadata: string | null } | undefined;
+    if (row === undefined) return undefined;
+    if (row.metadata === null) {
+      throw new Error(
+        `The compacted base has a catalog row for ${name}@${version} that is not a live version`,
       );
+    }
+    return parseMetadata(row.metadata);
+  }
+
+  catalogForward(
+    namespace: string,
+    partition: string,
+    name: string,
+  ): string | undefined {
+    return (this.#selectForward.get(namespace, partition, name) as
+      | { renamed_to: string }
+      | undefined)?.renamed_to;
+  }
+
+  applyCatalogChange(
+    namespace: string,
+    partition: string,
+    name: string,
+    change: CatalogNameChange,
+  ): void {
+    const remove = (version: number) => {
+      const deleted = this.#deleteCatalogRow.run(
+        namespace,
+        partition,
+        name,
+        version,
+      ).changes;
+      if (Number(deleted) === 0) return;
+      this.#removed(
+        namespace,
+        partition,
+        "catalog",
+        versionRowKey(name, version),
+      );
+    };
+    if (change.cleared) {
+      for (
+        const { version } of this.#selectCatalogVersions.all(
+          namespace,
+          partition,
+          name,
+        ) as { version: number }[]
+      ) {
+        if (!change.put.has(version)) remove(version);
+      }
+    }
+    for (const version of change.removed) remove(version);
+    for (const [version, { metadata, before }] of change.put) {
+      // a row that is not its live version is a broken invariant: refused
+      const shown = this.#liveVersion(namespace, partition, name, version);
+      if (shown === undefined || !this.#same(shown, metadata)) {
+        throw new Error(
+          `A catalog row of ${name}@${version} is not the live version's metadata`,
+        );
+      }
+      if (before === undefined) {
+        this.#insertCatalog.run(namespace, partition, name, version, this.#at);
+      } else if (!this.#same(before, metadata)) {
+        // its metadata is read through base_versions: a difference resends it
+        this.#stampCatalogRow.run(
+          this.#at,
+          namespace,
+          partition,
+          name,
+          version,
+        );
+      } else {
+        continue;
+      }
       this.#written(
         namespace,
         partition,
         "catalog",
-        versionRowKey(name, metadata.version),
+        versionRowKey(name, version),
       );
     }
-    if (previous !== undefined) {
-      const shown = new Set(state.rows.map((row) => row.version));
-      for (const row of previous.rows) {
-        if (!shown.has(row.version)) {
-          this.#removed(
-            namespace,
-            partition,
-            "catalog",
-            versionRowKey(name, row.version),
-          );
-        }
-      }
-    }
-    if (state.forward === undefined) {
+    if (change.forward === undefined) {
       this.#deleteForward.run(namespace, partition, name);
-      if (previous?.forward !== undefined) {
+      if (change.forwardBefore !== undefined) {
         this.#removed(namespace, partition, "forward", name);
       }
     } else {
@@ -4962,7 +6546,7 @@ class SqliteCompactedBase implements CompactedBaseWriter {
         namespace,
         partition,
         name,
-        state.forward,
+        change.forward,
         this.#at,
       );
       this.#written(namespace, partition, "forward", name);
@@ -5055,6 +6639,79 @@ class SqliteCompactedBase implements CompactedBaseWriter {
     return this.#released;
   }
 
+  indexPartitions(namespace: string): { partition: string; seq: number }[] {
+    return this.#db.prepare(
+      "SELECT partition, seq FROM compacted_partitions WHERE namespace = ? ORDER BY partition",
+    ).all(namespace) as { partition: string; seq: number }[];
+  }
+
+  indexHorizons(namespace: string): Map<string, number> {
+    return new Map(
+      (this.#db.prepare(
+        "SELECT partition, seq FROM difference_horizons WHERE namespace = ?",
+      ).all(namespace) as { partition: string; seq: number }[]).map((
+        row,
+      ) => [row.partition, row.seq]),
+    );
+  }
+
+  indexPartitionCounts(
+    namespace: string,
+    first: string,
+    last: string,
+  ): { counts: Map<string, number>; contested: Set<string> } {
+    const counts = new Map<string, number>();
+    for (
+      const table of [
+        "base_records",
+        "base_versions",
+        "base_catalog",
+        "base_forwards",
+      ]
+    ) {
+      for (
+        const row of this.#db.prepare(
+          `SELECT partition, COUNT(*) AS n FROM ${table} ` +
+            "WHERE namespace = ? AND partition >= ? AND partition <= ? GROUP BY partition",
+        ).all(namespace, first, last) as { partition: string; n: number }[]
+      ) {
+        counts.set(row.partition, (counts.get(row.partition) ?? 0) + row.n);
+      }
+    }
+    const contested = new Set(
+      (this.#db.prepare(
+        "SELECT DISTINCT r.partition AS partition FROM base_records AS r JOIN base_files AS f " +
+          "ON f.namespace = r.namespace AND f.record_key = r.record_key " +
+          "WHERE r.namespace = ? AND r.partition >= ? AND r.partition <= ? AND f.owner != r.partition",
+      ).all(namespace, first, last) as { partition: string }[]).map((row) =>
+        row.partition
+      ),
+    );
+    return { counts, contested };
+  }
+
+  indexFileOwners(
+    namespace: string,
+    after: string | undefined,
+    limit: number,
+  ): { owners: Map<string, number>; last: string | undefined } {
+    const rows = this.#db.prepare(
+      "SELECT record_key, owner FROM base_files WHERE namespace = ? AND record_key > ? " +
+        "ORDER BY record_key LIMIT ?",
+    ).all(namespace, after ?? "", limit) as {
+      record_key: string;
+      owner: string;
+    }[];
+    const owners = new Map<string, number>();
+    for (const row of rows) {
+      owners.set(row.owner, (owners.get(row.owner) ?? 0) + 1);
+    }
+    return {
+      owners,
+      last: rows.length < limit ? undefined : rows[rows.length - 1].record_key,
+    };
+  }
+
   readIndex(namespace: string): BaseIndexEntry[] {
     const counts = new Map<string, number>();
     const add = (sql: string) => {
@@ -5126,6 +6783,7 @@ class SqliteCompactedBase implements CompactedBaseWriter {
     while (section < BASE_SECTIONS.length) {
       const { table, join, keys, entry } = BASE_SECTIONS[section];
       const owner = table === "base_files" ? "owner" : "partition";
+      const scope = table === "base_files" ? "+t.namespace" : "t.namespace";
       const order = keys.map((k) => `t.${k}`).join(", ");
       const from = key === undefined
         ? ""
@@ -5134,7 +6792,7 @@ class SqliteCompactedBase implements CompactedBaseWriter {
       const rows = this.#db.prepare(
         `SELECT ${columns} FROM ${table} AS t ${
           join ?? ""
-        } WHERE t.namespace = ? AND t.${owner} = ?${from} ORDER BY ${order} LIMIT ?`,
+        } WHERE ${scope} = ? AND t.${owner} = ?${from} ORDER BY ${order} LIMIT ?`,
       ).all(
         namespace,
         partition,
@@ -5184,11 +6842,12 @@ class SqliteCompactedBase implements CompactedBaseWriter {
     for (const { table, join, keys, entry } of BASE_SECTIONS) {
       if (table === "compacted_partitions") continue;
       const owner = table === "base_files" ? "owner" : "partition";
+      const scope = table === "base_files" ? "+t.namespace" : "t.namespace";
       const columns = join === undefined ? "t.*" : "t.*, v.metadata";
       const rows = this.#db.prepare(
         `SELECT ${columns} FROM ${table} AS t ${
           join ?? ""
-        } WHERE t.namespace = ? AND t.${owner} = ?${changed} ORDER BY ${
+        } WHERE ${scope} = ? AND t.${owner} = ?${changed} ORDER BY ${
           keys.map((k) => `t.${k}`).join(", ")
         } LIMIT ?`,
       ).all(...args(namespace, partition), room()) as Record<string, unknown>[];
@@ -5340,6 +6999,7 @@ export interface ObservedBaseFileRows {
  */
 export class ObservedBaseStaging {
   readonly path: string;
+  readonly #connection: GatedDatabase;
   readonly #db: DatabaseSync;
   readonly #namespace: string;
   /** Each partition's compacted seq and its data names' marks. */
@@ -5349,16 +7009,107 @@ export class ObservedBaseStaging {
   >();
   #closed = false;
 
-  private constructor(path: string, db: DatabaseSync, namespace: string) {
+  private constructor(
+    path: string,
+    connection: GatedDatabase,
+    namespace: string,
+  ) {
     this.path = path;
-    this.#db = db;
+    this.#connection = connection;
+    this.#db = connection.db;
     this.#namespace = namespace;
   }
 
   /** A fresh staging file at `path`, removing whatever a cut-off load left. */
   static create(path: string, namespace: string): ObservedBaseStaging {
     removeDatabaseFiles(path);
-    return new ObservedBaseStaging(path, openCommitsDatabase(path), namespace);
+    const connection = openCommitsDatabase(path);
+    try {
+      connection.db.exec(STAGING_PROGRESS_SCHEMA);
+      // built while empty, so the copy a fresh load renames into place has them
+      connection.db.exec(BASE_FILES_OWNER_INDEX);
+      connection.db.exec(BASE_FILES_REMOVED_INDEX);
+    } catch (error) {
+      connection.close();
+      throw error;
+    }
+    return new ObservedBaseStaging(path, connection, namespace);
+  }
+
+  /**
+   * The staging file a cut-off load left at `path`, to page on from where it
+   * stopped; undefined, with the file removed, unless it staged part of the
+   * same serve's base of the same namespace and reads back whole
+   */
+  static resume(
+    path: string,
+    namespace: string,
+    serve: string,
+  ): { staging: ObservedBaseStaging; progress: StagingProgress } | undefined {
+    try {
+      Deno.statSync(path);
+    } catch {
+      return undefined;
+    }
+    let connection: GatedDatabase | undefined;
+    try {
+      connection = openCommitsDatabase(path);
+      const db = connection.db;
+      const check = db.prepare("PRAGMA quick_check").get() as
+        | { quick_check: string }
+        | undefined;
+      const row = check?.quick_check === "ok"
+        ? db.prepare(
+          "SELECT namespace, serve, point, next, pages FROM staging_progress WHERE id = 1",
+        ).get() as
+          | {
+            namespace: string;
+            serve: string;
+            point: number;
+            next: string;
+            pages: number;
+          }
+          | undefined
+        : undefined;
+      if (
+        row === undefined || row.namespace !== namespace ||
+        row.serve !== serve
+      ) {
+        connection.close();
+        removeDatabaseFiles(path);
+        return undefined;
+      }
+      const staging = new ObservedBaseStaging(path, connection, namespace);
+      for (
+        const partition of db.prepare(
+          "SELECT partition, seq, names FROM staging_partitions",
+        ).all() as { partition: string; seq: number; names: string }[]
+      ) {
+        staging.#partitions.set(partition.partition, {
+          seq: partition.seq,
+          names: JSON.parse(partition.names) as DataNameMarks[],
+        });
+      }
+      return {
+        staging,
+        progress: { point: row.point, next: row.next, pages: row.pages },
+      };
+    } catch {
+      // unreadable: the load starts over
+      try {
+        connection?.close();
+      } catch { /* already closed */ }
+      removeDatabaseFiles(path);
+      return undefined;
+    }
+  }
+
+  heads(): { namespace: string; partition: string; seq: number }[] {
+    return [...this.#partitions].map(([partition, { seq }]) => ({
+      namespace: this.#namespace,
+      partition,
+      seq,
+    }));
   }
 
   /** Removes the staging file at `path` and its WAL, if there. */
@@ -5370,8 +7121,14 @@ export class ObservedBaseStaging {
    * Adds one page of serve's entries. A partition named twice with another
    * seq is refused: one point has one seq per partition.
    */
-  add(entries: readonly ObservedBaseEntry[]): void {
+  add(
+    entries: readonly ObservedBaseEntry[],
+    progress?: { readonly serve: string } & StagingProgress,
+  ): void {
     this.#assertOpen();
+    const insertPartition = this.#db.prepare(
+      "INSERT OR REPLACE INTO staging_partitions (partition, seq, names) VALUES (?, ?, ?)",
+    );
     const base = new SqliteCompactedBase(this.#db);
     const insertVersion = this.#db.prepare(
       "INSERT OR REPLACE INTO base_versions (namespace, partition, name, version, metadata) VALUES (?, ?, ?, ?, ?)",
@@ -5404,6 +7161,11 @@ export class ObservedBaseStaging {
               names: entry.names,
             });
             base.setCompactedSeq(entry.namespace, entry.partition, entry.seq);
+            insertPartition.run(
+              entry.partition,
+              entry.seq,
+              JSON.stringify(entry.names),
+            );
             break;
           }
           case "record":
@@ -5443,6 +7205,19 @@ export class ObservedBaseStaging {
             base.setFileOwnership(entry.namespace, entry.key, entry.ownership);
             break;
         }
+      }
+      // in the page's own transaction: a cut-off load resumes at a page boundary
+      if (progress !== undefined) {
+        this.#db.prepare(
+          "INSERT OR REPLACE INTO staging_progress (id, namespace, serve, point, next, pages) " +
+            "VALUES (1, ?, ?, ?, ?, ?)",
+        ).run(
+          this.#namespace,
+          progress.serve,
+          progress.point,
+          progress.next,
+          progress.pages,
+        );
       }
       this.#db.exec("COMMIT");
     } catch (error) {
@@ -5550,13 +7325,37 @@ export class ObservedBaseStaging {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
-    this.#db.close();
+    this.#connection.close();
   }
 
   #assertOpen(): void {
     if (this.#closed) throw new Error("The base staging file is closed");
   }
 }
+
+/** where a staging file's load stopped: the next page of serve's base at `point` */
+export interface StagingProgress {
+  readonly point: number;
+  readonly next: string;
+  readonly pages: number;
+}
+
+// staging-only tables: a row install skips them and a rename install drops them
+const STAGING_PROGRESS_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS staging_progress (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    namespace TEXT NOT NULL,
+    serve TEXT NOT NULL,
+    point INTEGER NOT NULL,
+    next TEXT NOT NULL,
+    pages INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS staging_partitions (
+    partition TEXT PRIMARY KEY,
+    seq INTEGER NOT NULL,
+    names TEXT NOT NULL
+  );
+`;
 
 /** Replaces every row of `table` with `rows`. */
 function copyRows(
@@ -5575,11 +7374,15 @@ function copyRows(
   }
 }
 
-/** Removes a SQLite database file and its journals, if there. */
 function removeDatabaseFiles(path: string): void {
-  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+  for (
+    const file of [
+      ...["", "-wal", "-shm", "-journal"].map((suffix) => path + suffix),
+      commitsDbGatePath(path),
+    ]
+  ) {
     try {
-      Deno.removeSync(path + suffix);
+      Deno.removeSync(file);
     } catch (error) {
       if (!(error instanceof Deno.errors.NotFound)) throw error;
     }
@@ -5627,10 +7430,6 @@ function baseRecordOf(row: Record<string, unknown>): BaseRecord {
 
 function parseMetadata(text: string): DataMetadata {
   return DataMetadataSchema.parse(JSON.parse(text));
-}
-
-function nameKey(namespace: string, partition: string, name: string): string {
-  return JSON.stringify([namespace, partition, name]);
 }
 
 function distinctChunks(blob: BlobRef | undefined): readonly string[] {

@@ -32,6 +32,8 @@ import {
 import { isEnrollmentTokenType } from "../models/worker/enrollment_token_model.ts";
 import { describePlacement } from "../remote/scheduler.ts";
 import { createWorkflowId } from "./workflow_id.ts";
+import { InputValidationService } from "../inputs/input_validation_service.ts";
+import { inputSchemaIssues } from "../inputs/input_schema_issues.ts";
 import { schemaExpressions } from "./signal_wait.ts";
 import {
   CyclicDependencyError,
@@ -48,7 +50,12 @@ import { inputDescriptionPaths } from "../expressions/description_paths.ts";
 import type { DataOutputOverride } from "../models/data_output_override.ts";
 import { FOREIGN_TEMPLATE_WARNING_NAME } from "../models/validation_service.ts";
 import { literalSensitiveGlobalArgsMessage } from "../models/sensitive_field_extractor.ts";
+import {
+  stampedRunTagNotices,
+  stampedTagNotice,
+} from "../models/data_writer.ts";
 import { findForeignTaskText } from "./expression_evaluators.ts";
+import { ignoredTaskKeyMessage } from "./unknown_keys.ts";
 import {
   atSteps,
   type ReservedTagLookups,
@@ -56,19 +63,73 @@ import {
 } from "./reserved_workflow_tags.ts";
 
 import {
+  AUTHORED_ORIGIN,
   containsExpression,
   extractExpressions,
   isAssertExprPath,
+  isSignalTriggerInputsPath,
+  replaceExpressionsTracked,
+  type SpliceOrigin,
 } from "../expressions/expression_parser.ts";
+import type { ExpressionLocation } from "../expressions/expression.ts";
+import { evaluateConstant } from "../expressions/expression_evaluation_service.ts";
+import { isAtOrUnder, ProvenanceMap } from "../expressions/provenance_map.ts";
+import { spliceOrigin } from "../expressions/splice_origin.ts";
 import type { SecretMisuseFinding } from "../models/validation_service.ts";
 import { freeRoots, literalCallTexts } from "../expressions/cel_grammar.ts";
 import {
+  expressionRoots,
   isForeignExpression,
   refusedOccurrenceLine,
   storedTextRefusal,
 } from "../expressions/swamp_namespaces.ts";
 
+const INPUTS_NOT_CHECKED = " (inputs resolved at run time, not checked)";
+
 const STORED_DATA_ROOTS = ["data", "model", "file"];
+
+function describeScope(scope: string | undefined): string {
+  return scope === undefined ? "none" : `'${scope}'`;
+}
+
+/** splices as a run does; data-range text is saved only as foreign text */
+function constantSpliceOccurrences(
+  globalArgs: Record<string, unknown>,
+): ExpressionLocation[] {
+  const values = new Map<string, unknown>();
+  const origins = new Map<string, SpliceOrigin>();
+  const unspliced = new Set<string>();
+  for (const expr of extractExpressions(globalArgs)) {
+    if (values.has(expr.raw)) continue;
+    if (freeRoots(expr.celExpression)?.size !== 0) {
+      unspliced.add(expr.raw);
+      continue;
+    }
+    let value: unknown;
+    try {
+      value = evaluateConstant(expr.celExpression);
+    } catch {
+      unspliced.add(expr.raw);
+      continue;
+    }
+    values.set(expr.raw, value);
+    origins.set(expr.raw, spliceOrigin(expr.celExpression, {}, value));
+  }
+  if (values.size === 0) return [];
+  const { data, provenance } = replaceExpressionsTracked(
+    globalArgs,
+    values,
+    ProvenanceMap.authored(),
+    (raw) => origins.get(raw) ?? AUTHORED_ORIGIN,
+  );
+  return extractExpressions(data).filter((expr) =>
+    (expr.start === undefined || expr.end === undefined
+      ? provenance.hasDataAtOrBelow(expr.path)
+      : provenance.overlapsData(expr.path, expr.start, expr.end)) &&
+    // its end depends on a value validation never evaluates
+    ![...unspliced].some((raw) => raw !== expr.raw && expr.raw.includes(raw))
+  );
+}
 
 export class WorkflowValidationResult {
   private constructor(
@@ -124,6 +185,8 @@ export type MethodResolution =
     requiredArgs: string[];
     definitionProvidedArgs?: string[];
     definitionProvidedArgValues?: Record<string, unknown>;
+    /** what a type step's existing named instance supplies when run adopts it */
+    instanceProvidedArgs?: string[];
     literalSensitiveGlobals?: string[];
     /**
      * the definition's own tags are checked with the workflow's through
@@ -136,13 +199,19 @@ export type MethodResolution =
   }
   | { status: "model_not_found" }
   | { status: "method_not_found"; modelType: string }
-  | { status: "type_unresolvable"; modelType: string };
+  | { status: "type_unresolvable"; modelType: string }
+  /** a type step names an instance of another type, which its run refuses */
+  | { status: "type_mismatch"; modelType: string; message: string };
+
+/** a step's argument record, or "unknown" when given as a whole-field expression */
+export type StepArgumentRecord = Record<string, unknown> | "unknown";
 
 export interface ModelMethodResolver {
   resolve(
     modelIdOrName: string,
     methodName: string,
     modelType?: string,
+    step?: { inputs?: StepArgumentRecord; globalArgs?: StepArgumentRecord },
   ): Promise<MethodResolution>;
 }
 
@@ -186,10 +255,35 @@ function placementOrigins(
     const level = levels.find(([, fields]) => fields?.[field] !== undefined);
     if (level === undefined) continue;
     const value = level[1]?.[field];
-    if (typeof value === "object" && Object.keys(value).length === 0) continue;
+    if (value === "") continue;
+    if (
+      typeof value === "object" &&
+      Object.values(value).every((label) => label === "")
+    ) continue;
     origins.push(`${field} set on ${level[0]}`);
   }
   return origins;
+}
+
+// a default only fills an omitted input, so a non-empty one does not rule out
+// an empty value; default '' is the author choosing it
+function mayBeEmptyInput(schema: unknown): boolean {
+  if (typeof schema !== "object" || schema === null) return false;
+  const property = schema as Record<string, unknown>;
+  if (property.type !== undefined && property.type !== "string") return false;
+  if (property.default === "") return false;
+  if (Array.isArray(property.enum) || "const" in property) return false;
+  if (typeof property.minLength === "number" && property.minLength >= 1) {
+    return false;
+  }
+  if (typeof property.pattern === "string") {
+    try {
+      if (!new RegExp(property.pattern, "u").test("")) return false;
+    } catch {
+      // a pattern that does not compile rules nothing out, so the warning stands
+    }
+  }
+  return true;
 }
 
 /** guards and assert exprs written without ${{ }} are CEL all the same */
@@ -271,6 +365,13 @@ export class DefaultWorkflowValidationService
     const results: WorkflowValidationResult[] = [];
 
     results.push(this.validateSchema(workflow));
+    for (const result of this.validateIgnoredTaskKeys(workflow)) {
+      results.push(result);
+    }
+
+    for (const result of this.validateInputSchema(workflow)) {
+      results.push(result);
+    }
 
     results.push(this.validateUniqueJobNames(workflow));
 
@@ -296,6 +397,10 @@ export class DefaultWorkflowValidationService
 
     results.push(...this.validateQueueTimeoutPlacement(workflow));
 
+    for (const result of this.validatePlacementInputs(workflow)) {
+      results.push(result);
+    }
+
     results.push(...this.validateAssertExprNotInterpolated(workflow));
     for (const result of this.validateWaitSchemaExpressions(workflow)) {
       results.push(result);
@@ -306,6 +411,7 @@ export class DefaultWorkflowValidationService
     for (const result of this.validateWaitKeys(workflow)) {
       results.push(result);
     }
+    results.push(...this.validateSignalTrigger(workflow));
 
     results.push(...this.validateAffinityPlacement(workflow));
 
@@ -334,6 +440,9 @@ export class DefaultWorkflowValidationService
     for (const result of await this.validateReservedTags(workflow)) {
       results.push(result);
     }
+    for (const result of this.validateStampedTags(workflow)) {
+      results.push(result);
+    }
 
     for (const result of this.validateDirectGlobalArgLiterals(workflow)) {
       results.push(result);
@@ -358,23 +467,44 @@ export class DefaultWorkflowValidationService
           taskData?.type !== "model_method" || !taskData.modelType ||
           typeof taskData.globalArgs !== "object"
         ) continue;
+        const reported: [string, string][] = [];
+        const refuse = (
+          path: string,
+          raw: string,
+          reason: string,
+          by: string,
+        ) => {
+          reported.push([path, raw]);
+          results.push(WorkflowValidationResult.fail(
+            `Task expressions in job '${job.name}' step '${step.name}'`,
+            `globalArgs.${path} holds ${by} that a run refuses to save in the step's definition:\n${
+              refusedOccurrenceLine(`globalArgs.${path}`, raw, reason)
+            }\nA global argument stores another system's expression text as text, and refuses swamp's own expressions. Pass the value as a step input for a method argument instead`,
+          ));
+        };
         for (const authored of extractExpressions(taskData.globalArgs)) {
           if (!authored.celExpression.includes("literal")) continue;
           const produced = literalCallTexts(authored.celExpression) ?? [];
           for (const expr of produced.flatMap((t) => extractExpressions(t))) {
             const reason = storedTextRefusal(expr.celExpression);
             if (reason === undefined) continue;
-            results.push(WorkflowValidationResult.fail(
-              `Task expressions in job '${job.name}' step '${step.name}'`,
-              `globalArgs.${authored.path} holds literal() output that a run refuses to save in the step's definition:\n${
-                refusedOccurrenceLine(
-                  `globalArgs.${authored.path}`,
-                  expr.raw,
-                  reason,
-                )
-              }\nA global argument stores another system's expression text as text, and refuses swamp's own expressions. Pass the value as a step input for a method argument instead`,
-            ));
+            refuse(authored.path, expr.raw, reason, "literal() output");
           }
+        }
+        for (const expr of constantSpliceOccurrences(taskData.globalArgs)) {
+          if (
+            reported.some(([path, raw]) =>
+              raw === expr.raw && isAtOrUnder(expr.path, path)
+            )
+          ) continue;
+          const reason = storedTextRefusal(expr.celExpression);
+          if (reason === undefined) continue;
+          refuse(
+            expr.path,
+            expr.raw,
+            reason,
+            "expression text a constant built",
+          );
         }
       }
     }
@@ -415,7 +545,7 @@ export class DefaultWorkflowValidationService
 
   /**
    * only jobs are read: workflow input values and schema defaults are inert,
-   * and trigger.inputs are evaluated only when a webhook route fires the run
+   * and trigger.inputs are evaluated only when a trigger fires the run
    */
   private validateExpressionTypes(
     workflow: Workflow,
@@ -450,6 +580,50 @@ export class DefaultWorkflowValidationService
             overloadHint(reason, location.path),
         ),
       );
+    }
+    return results;
+  }
+
+  /** a warning, never a failure: a file that loads today must keep loading */
+  private validateIgnoredTaskKeys(
+    workflow: Workflow,
+  ): WorkflowValidationResult[] {
+    return workflow.ignoredTaskKeys.map((ignored) =>
+      WorkflowValidationResult.warning(
+        `Task keys for '${ignored.stepName}' in job '${ignored.jobName}'`,
+        ignoredTaskKeyMessage(ignored),
+      )
+    );
+  }
+
+  /** only the data's copy is dropped; the workflow keeps its tags */
+  private validateStampedTags(workflow: Workflow): WorkflowValidationResult[] {
+    const results = stampedRunTagNotices({ tagOverrides: workflow.tags }).map(
+      (notice) => WorkflowValidationResult.warning("Tags", notice.text),
+    );
+    for (const job of workflow.jobs) {
+      for (const step of job.steps) {
+        const task = step.task?.data;
+        const creation = stampedTagNotice(
+          task?.type === "model_method" ? task.definitionTags : undefined,
+          () => "the step's definitionTags",
+        );
+        for (
+          const notice of [
+            ...(creation ? [creation] : []),
+            ...stampedRunTagNotices({
+              dataOutputOverrides: step.dataOutputOverrides,
+            }),
+          ]
+        ) {
+          results.push(
+            WorkflowValidationResult.warning(
+              `Tags for '${step.name}' in job '${job.name}'`,
+              notice.text,
+            ),
+          );
+        }
+      }
     }
     return results;
   }
@@ -593,6 +767,67 @@ export class DefaultWorkflowValidationService
           } to vaults or point the output at a listed vault`,
         ));
       }
+    }
+    return results;
+  }
+
+  private validatePlacementInputs(
+    workflow: Workflow,
+  ): WorkflowValidationResult[] {
+    const properties = workflow.inputs?.properties ?? {};
+    // only the level each step takes a field from, so an overridden one is quiet
+    const inEffect = new Map<string, [string, string, string]>();
+    for (const job of workflow.jobs) {
+      for (const step of job.steps) {
+        const levels: [string, PlacementFields][] = [
+          [`step '${step.name}' in job '${job.name}'`, step.placementFields],
+          [`job '${job.name}'`, job.placementFields],
+          ["the workflow", workflow.placementFields],
+        ];
+        const target = levels.find(([, fields]) => fields.target !== undefined)
+          ?.[1].target;
+        // a named worker stands in for labels and platform, as in scheduling
+        const fixedTarget = target !== undefined && target !== "" &&
+          !containsExpression(target);
+        for (const field of ["target", "labels", "platform"] as const) {
+          if (fixedTarget && field !== "target") continue;
+          const level = levels.find(([, fields]) =>
+            fields[field] !== undefined
+          );
+          if (level === undefined) continue;
+          const [where, fields] = level;
+          const values: [string, string][] = field === "labels"
+            ? Object.entries(fields.labels ?? {}).map((
+              [key, value],
+            ): [string, string] => [`labels.${key}`, value])
+            : [[field, fields[field] ?? ""]];
+          for (const [name, value] of values) {
+            inEffect.set(`${where}\0${name}`, [where, name, value]);
+          }
+        }
+      }
+    }
+    const results: WorkflowValidationResult[] = [];
+    for (const [where, field, value] of inEffect.values()) {
+      const name = extractWholeFieldInputRef(value);
+      if (name === null || !Object.hasOwn(properties, name)) continue;
+      if (!mayBeEmptyInput(properties[name])) continue;
+      const effect = field.startsWith("labels.")
+        ? `An empty value drops that label from the selector, which widens ` +
+          `the match to the remaining labels, or leaves the step unplaced ` +
+          `if it was the only one.`
+        : `An empty value clears that field, so with nothing else in effect ` +
+          `the step runs as if unplaced: on the orchestrator, or refused ` +
+          `when serve is remote-only.`;
+      results.push(
+        WorkflowValidationResult.warning(
+          `Placement ${field} on ${where} may be empty`,
+          `${field} on ${where} is inputs.${name}, which a caller can set ` +
+            `to the empty string. ${effect} Limit the input with an enum of ` +
+            `worker names or minLength: 1, or set default: '' if that is ` +
+            `intended`,
+        ),
+      );
     }
     return results;
   }
@@ -945,6 +1180,10 @@ export class DefaultWorkflowValidationService
             ),
           );
         }
+        if (taskData.scope !== undefined) {
+          const refusal = this.waitScopeIssue(workflow, taskData.scope, place);
+          if (refusal) results.push(refusal);
+        }
       }
     }
     for (const [key, places] of declaredBy) {
@@ -958,6 +1197,134 @@ export class DefaultWorkflowValidationService
         ),
       );
     }
+    return results;
+  }
+
+  /**
+   * one delivery decides one item, so a step waiting on the trigger key shares
+   * its scope; the signal's own scope value fills the scope input, so the
+   * mapping may not set it as well
+   */
+  private validateSignalTrigger(
+    workflow: Workflow,
+  ): WorkflowValidationResult[] {
+    const results: WorkflowValidationResult[] = [];
+    const trigger = workflow.signalTrigger;
+    if (trigger?.scope !== undefined) {
+      const refusal = this.waitScopeIssue(
+        workflow,
+        trigger.scope,
+        "trigger.signal",
+        { name: "Signal trigger scope", warnUnset: false },
+      );
+      if (refusal) results.push(refusal);
+      if (trigger.inputs && Object.hasOwn(trigger.inputs, trigger.scope)) {
+        results.push(
+          WorkflowValidationResult.fail(
+            "Signal trigger inputs",
+            `trigger.signal.inputs maps '${trigger.scope}', the scope input. ` +
+              `A started run takes it from the signal's scope; remove it ` +
+              `from inputs`,
+          ),
+        );
+      }
+    }
+    if (trigger) {
+      for (const job of workflow.jobs) {
+        for (const step of job.steps) {
+          const taskData = step.task?.data;
+          if (taskData?.type !== "wait_for_signal") continue;
+          if (taskData.key !== trigger.key) continue;
+          if (taskData.scope === trigger.scope) continue;
+          results.push(
+            WorkflowValidationResult.fail(
+              `Signal trigger key '${trigger.key}'`,
+              `job '${job.name}' step '${step.name}' waits on the trigger ` +
+                `key with scope ${describeScope(taskData.scope)}, and the ` +
+                `trigger declares ${describeScope(trigger.scope)}. A signal ` +
+                `wakes or starts the run for one item, so both name the same ` +
+                `scope`,
+            ),
+          );
+        }
+      }
+    }
+    const data = workflow.toData() as Record<string, unknown>;
+    for (
+      const expr of extractExpressions(
+        data,
+        "",
+        (path) => isSignalTriggerInputsPath(path),
+      )
+    ) {
+      if (!expressionRoots(expr.celExpression)?.has("signal")) continue;
+      results.push(
+        WorkflowValidationResult.fail(
+          `Signal expression at ${expr.path}`,
+          `the signal namespace exists only inside trigger.signal.inputs, ` +
+            `where a signal that starts a run is mapped onto its inputs`,
+        ),
+      );
+    }
+    return results;
+  }
+
+  private waitScopeIssue(
+    workflow: Workflow,
+    scope: string,
+    place: string,
+    options: { name?: string; warnUnset?: boolean } = {},
+  ): WorkflowValidationResult | undefined {
+    const name = options.name ?? `Wait scope in ${place}`;
+    const properties = workflow.inputs?.properties ?? {};
+    const input = Object.hasOwn(properties, scope)
+      ? properties[scope]
+      : undefined;
+    if (input === undefined) {
+      return WorkflowValidationResult.fail(
+        name,
+        `scope names '${scope}', which is not an input the workflow declares`,
+      );
+    }
+    if (input.type !== "string") {
+      return WorkflowValidationResult.fail(
+        name,
+        `scope names input '${scope}', which must declare type: string: a ` +
+          `signal names its scope as text`,
+      );
+    }
+    if (
+      options.warnUnset !== false &&
+      input.default === undefined &&
+      !workflow.inputs?.required?.includes(scope)
+    ) {
+      return WorkflowValidationResult.warning(
+        name,
+        `scope names input '${scope}', which is neither required nor given a ` +
+          `default: a run started without it fails at this step`,
+      );
+    }
+    return undefined;
+  }
+
+  private validateInputSchema(workflow: Workflow): WorkflowValidationResult[] {
+    if (!workflow.inputs) return [];
+    const name = "Input schema";
+    const { errors, warnings } = inputSchemaIssues(
+      workflow.inputs,
+      containsExpression,
+    );
+    const results = warnings.map((issue) =>
+      WorkflowValidationResult.warning(name, `${issue.path}: ${issue.message}`)
+    );
+    results.unshift(
+      errors.length === 0
+        ? WorkflowValidationResult.pass(name)
+        : WorkflowValidationResult.fail(
+          name,
+          errors.map((issue) => `${issue.path}: ${issue.message}`).join("; "),
+        ),
+    );
     return results;
   }
 
@@ -1185,11 +1552,11 @@ export class DefaultWorkflowValidationService
                 modelRef,
                 taskData.methodName,
                 typeof taskData.inputs === "string"
-                  ? undefined
+                  ? "unknown"
                   : taskData.inputs,
                 taskData.modelType,
                 typeof taskData.globalArgs === "string"
-                  ? undefined
+                  ? "unknown"
                   : taskData.globalArgs,
                 workflow.inputs?.properties,
                 placementOrigins(workflow, job, step),
@@ -1202,7 +1569,7 @@ export class DefaultWorkflowValidationService
               job.name,
               step.name,
               taskData.workflowIdOrName,
-              typeof taskData.inputs === "string" ? undefined : taskData.inputs,
+              typeof taskData.inputs === "string" ? "unknown" : taskData.inputs,
             ),
           );
         }
@@ -1217,9 +1584,9 @@ export class DefaultWorkflowValidationService
     stepName: string,
     modelIdOrName: string,
     methodName: string,
-    inputs: Record<string, unknown> | undefined,
+    inputs: StepArgumentRecord | undefined,
     modelType?: string,
-    globalArgs?: Record<string, unknown>,
+    globalArgs?: StepArgumentRecord,
     inputProperties?: Record<string, { default?: unknown }>,
     stepPlacement: readonly string[] = [],
   ): Promise<WorkflowValidationResult[]> {
@@ -1231,32 +1598,32 @@ export class DefaultWorkflowValidationService
       ),
     ];
 
-    // dynamic CEL references cannot be resolved statically; for modelType steps
-    // only the type matters, and a single input target with a literal default
-    // is checked at that default
+    // dynamic CEL references cannot be resolved statically; a single input
+    // target with a literal default is checked at that default
     let target = modelIdOrName;
     let atDefault = "";
-    if (modelType) {
-      if (modelType.includes("${{")) return notChecked;
-    } else if (modelIdOrName.includes("${{")) {
+    if (modelType?.includes("${{")) return notChecked;
+    if (modelIdOrName.includes("${{")) {
       const inputName = extractWholeFieldInputRef(modelIdOrName);
       const fallback = inputName === null
         ? undefined
         : inputProperties?.[inputName]?.default;
       if (
-        typeof fallback !== "string" || fallback === "" ||
-        fallback.includes("${{")
+        typeof fallback === "string" && fallback !== "" &&
+        !fallback.includes("${{")
       ) {
+        target = fallback;
+        atDefault = `With input '${inputName}' at its default '${fallback}': `;
+      } else if (!modelType) {
         return notChecked;
       }
-      target = fallback;
-      atDefault = `With input '${inputName}' at its default '${fallback}': `;
     }
 
     const resolution = await this.methodResolver!.resolve(
       target,
       methodName,
       modelType,
+      { inputs, globalArgs },
     );
 
     switch (resolution.status) {
@@ -1281,6 +1648,14 @@ export class DefaultWorkflowValidationService
               `Behavior type '${resolution.modelType}' could not be resolved — ` +
               `ensure the extension is available so its step ` +
               `inputs can be validated`,
+          ),
+        ];
+      case "type_mismatch":
+        return [
+          WorkflowValidationResult.fail(
+            checkName,
+            atDefault + resolution.message +
+              ". Delete the existing definition or use a different name",
           ),
         ];
       case "method_not_found":
@@ -1326,10 +1701,9 @@ export class DefaultWorkflowValidationService
                 `Only the orchestrator writes enrollment tokens, so this ` +
                 `step cannot run with remote placement (${
                   stepPlacement.join("; ")
-                }). Remove placement set on the step; a step can clear ` +
-                `inherited labels with labels: {}, but not an inherited ` +
-                `target or platform: move the step to a job and workflow ` +
-                `that set neither`,
+                }). Remove placement set on the step; a step clears ` +
+                `inherited labels with labels: {} and an inherited target ` +
+                `or platform by setting it to the empty string`,
             ),
           ]
           : [];
@@ -1339,14 +1713,21 @@ export class DefaultWorkflowValidationService
           ...placement,
         ];
         const provided = new Set<string>([
-          ...Object.keys(inputs ?? {}),
-          ...Object.keys(globalArgs ?? {}),
+          ...Object.keys(typeof inputs === "object" ? inputs : {}),
+          ...Object.keys(typeof globalArgs === "object" ? globalArgs : {}),
           ...(resolution.definitionProvidedArgs ?? []),
+          ...(resolution.instanceProvidedArgs ?? []),
         ]);
         const missing = resolution.requiredArgs.filter((arg) =>
           !provided.has(arg)
         );
         if (missing.length > 0) {
+          if (inputs === "unknown") {
+            return [
+              ...definitionProblems,
+              WorkflowValidationResult.pass(checkName + INPUTS_NOT_CHECKED),
+            ];
+          }
           return [
             ...definitionProblems,
             WorkflowValidationResult.fail(
@@ -1367,7 +1748,7 @@ export class DefaultWorkflowValidationService
     jobName: string,
     stepName: string,
     workflowIdOrName: string,
-    inputs: Record<string, unknown> | undefined,
+    inputs: StepArgumentRecord | undefined,
   ): Promise<WorkflowValidationResult[]> {
     const checkName =
       `Step inputs for '${stepName}' in job '${jobName}' (workflow: ${workflowIdOrName})`;
@@ -1395,18 +1776,43 @@ export class DefaultWorkflowValidationService
       ];
     }
 
-    const requiredInputs = nested.inputs?.required ?? [];
-    if (requiredInputs.length === 0) {
-      return [WorkflowValidationResult.pass(checkName)];
+    const schema = nested.inputs;
+    if (inputs === "unknown") {
+      return [
+        WorkflowValidationResult.pass(
+          schema ? checkName + INPUTS_NOT_CHECKED : checkName,
+        ),
+      ];
     }
-
+    const requiredInputs = schema?.required ?? [];
     const inputKeys = new Set(Object.keys(inputs ?? {}));
     const missing = requiredInputs.filter((arg) => !inputKeys.has(arg));
-    if (missing.length > 0) {
+    const service = new InputValidationService();
+    // the same key check the run applies when it hands inputs to the child,
+    // reported beside a missing input so an args:json key explains a missing args
+    const undeclared = schema && inputs
+      ? service.undeclaredInputs(inputs, schema)
+      : [];
+    if (missing.length > 0 || undeclared.length > 0) {
+      const problems = [
+        ...(missing.length > 0
+          ? [`Missing required workflow inputs: ${missing.join(", ")}`]
+          : []),
+        ...undeclared.map((e) => e.message),
+      ];
+      return [WorkflowValidationResult.fail(checkName, problems.join("; "))];
+    }
+
+    const ignored = schema && schema.additionalProperties === undefined
+      ? [...inputKeys].filter((key) => !service.declaresInput(key, schema))
+      : [];
+    if (ignored.length > 0) {
       return [
-        WorkflowValidationResult.fail(
+        WorkflowValidationResult.warning(
           checkName,
-          `Missing required workflow inputs: ${missing.join(", ")}`,
+          `Passes input(s) workflow "${nested.name}" does not declare: ${
+            ignored.join(", ")
+          } (the child still receives them)`,
         ),
       ];
     }

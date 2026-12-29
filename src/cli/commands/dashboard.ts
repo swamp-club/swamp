@@ -49,7 +49,10 @@ import { RunMetricsTracker } from "../../serve/run_metrics_tracker.ts";
 import { ComponentHealthChecker } from "../../serve/component_health_checker.ts";
 import { HealthCollector } from "../../serve/health_collector.ts";
 import type { ConnectionContext } from "../../serve/handlers/shared.ts";
+import { ModelType } from "../../domain/models/model_type.ts";
+import { createDefinitionId } from "../../domain/definitions/definition.ts";
 import {
+  directRunTracker,
   startLocalDashboardServer,
   trackedWorkflowRuns,
 } from "../../serve/local/local_dashboard_server.ts";
@@ -134,17 +137,26 @@ async function runChild(options: AnyOptions): Promise<void> {
   });
   ctx.healthCollector = healthCollector;
 
+  const liveDirectRuns = directRunTracker(async (type, definitionId) =>
+    (await repo.repoContext.definitionRepo.findById(
+      ModelType.create(type),
+      createDefinitionId(definitionId),
+    ))?.name
+  );
   const server = startLocalDashboardServer({
     ctx,
     healthCollector,
     hubToken,
+    repoDir: repo.repoDir,
     busy: () => activeRunRegistry.list().length > 0,
-    trackedRuns: () =>
-      trackedWorkflowRuns(
-        runTracker.findAllRunning(),
-        Date.now(),
-        STALE_TTL_MS,
-      ),
+    trackedRuns: async () => {
+      const running = runTracker.findAllRunning();
+      const now = Date.now();
+      return [
+        ...trackedWorkflowRuns(running, now, STALE_TTL_MS),
+        ...await liveDirectRuns(running, now, STALE_TTL_MS),
+      ];
+    },
   });
   let interrupted!: () => void;
   const interrupt = new Promise<void>((resolve) => interrupted = resolve);
@@ -172,6 +184,7 @@ async function runChild(options: AnyOptions): Promise<void> {
         createWorkflowId(id),
         signal,
       ),
+    directRuns: repo.repoContext.outputRepo.directRuns,
     maxRuns: RUN_INDEX_CACHE_MAX_RUNS,
     warm: (id, signal) =>
       repo.repoContext.workflowRunRepo.runIndexSnapshot(
@@ -206,9 +219,10 @@ async function runChild(options: AnyOptions): Promise<void> {
 export const dashboardCommand = new Command()
   .name("dashboard")
   .description(
-    "Open this repo's dashboard in your browser, with no swamp serve\n" +
-      "running. It shows only this repo and does not add it to your\n" +
-      "swamp start workspaces.",
+    "Open this repo's dashboard in your browser, with no swamp serve running.\n" +
+      "It shows only this repo and does not add it to your swamp start\n" +
+      "workspaces or offer workspace switching. Use swamp start to open a\n" +
+      "dashboard with a workspace switcher.",
   )
   .option("--repo-dir <dir:string>", "Repository directory", {
     default: Deno.env.get("SWAMP_REPO_DIR"),

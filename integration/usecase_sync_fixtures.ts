@@ -61,6 +61,7 @@ import {
   registerTestDatastoreType,
 } from "../src/infrastructure/testing/test_datastore_type.ts";
 import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
+import type { RunTrackerRepository } from "../src/domain/models/run_tracker_repository.ts";
 import type { UnitOfWork } from "../src/domain/datastore/unit_of_work.ts";
 import {
   createLegacyUnitOfWork,
@@ -74,6 +75,7 @@ import {
 import { ReadWriteLock } from "../src/infrastructure/stream/read_write_lock.ts";
 import { ActiveRunRegistry } from "../src/serve/active_run_registry.ts";
 import type { ConnectionContext } from "../src/serve/handlers/shared.ts";
+import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import {
   createServeCtx,
   errorFrame,
@@ -549,14 +551,19 @@ export interface ServeInvocation {
 
 export function serveCtx(
   repos: RowRepos,
-  options: { activeRunRegistry?: ActiveRunRegistry } = {},
+  options: {
+    activeRunRegistry?: ActiveRunRegistry;
+    runTracker?: RunTrackerRepository;
+    grants?: Grant[];
+  } = {},
 ): ConnectionContext {
   const managed = repos.a.marker?.datastore?.managedConfig === true;
-  return createServeCtx(repos.serveRepo, undefined, {
+  return createServeCtx(repos.serveRepo, options.grants, {
     syncService: repos.a.syncService,
     syncGate: new ObservedSyncGate(repos),
     activeRunRegistry: options.activeRunRegistry ?? new ActiveRunRegistry(),
     vaultsDir: repos.a.vaultsDir,
+    ...(options.runTracker ? { runTracker: options.runTracker } : {}),
     ...(managed
       ? {
         managedDefinitionsDir: join(
@@ -646,7 +653,10 @@ export interface UseCaseRow<S = void> {
   seed?: (repos: RowRepos, composition: Composition) => Promise<S>;
   cli: ((repos: RowRepos, seed: S) => CliInvocation) | null;
   serve: ((repos: RowRepos, seed: S) => ServeInvocation) | null;
-  serveCtx?: (seed: S) => { activeRunRegistry?: ActiveRunRegistry };
+  serveCtx?: (seed: S) => {
+    activeRunRegistry?: ActiveRunRegistry;
+    runTracker?: RunTrackerRepository;
+  };
   verify?: (
     repos: RowRepos,
     seed: S,

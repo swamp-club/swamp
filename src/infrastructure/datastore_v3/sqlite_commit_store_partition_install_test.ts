@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import type { Commit } from "../../domain/datastore_v3/commit.ts";
@@ -33,6 +33,7 @@ import {
   versionOp,
 } from "../../domain/datastore_v3/v3_test_helpers.ts";
 import { SqliteCommitOutbox } from "./sqlite_commit_outbox.ts";
+import { withCapturedSpans } from "../tracing/span_test_helpers.ts";
 import { COMMIT_OUTBOX_FILE } from "./v3_datastore.ts";
 import {
   CommitStoreTruncateRefusedError,
@@ -121,6 +122,7 @@ function installOf(
     entries: read.entries as ObservedBaseEntry[],
     removed: read.removed,
     mode,
+    horizon: read.horizon,
     readModelCursor,
   };
 }
@@ -523,6 +525,41 @@ Deno.test("SqliteCommitStore.readBaseIndex: answers from one read per compaction
   });
 });
 
+Deno.test("SqliteCommitStore.readBaseIndex: builds in slices with the event loop free between them, and matches a one-slice build (swamp-club#5083)", async () => {
+  await withStores(async (serve, _copy, paths) => {
+    for (let s = 1; s <= 6; s++) await serve.append(await save(`n${s}`, 1, s));
+    await serve.compactHistory(6);
+    let ticks = 0;
+    const timer = setInterval(() => ticks++, 0);
+    let sliced;
+    try {
+      sliced = await serve.readBaseIndex("", { partitions: 1, files: 1 });
+    } finally {
+      clearInterval(timer);
+    }
+    assertEquals(ticks > 0, true, "timers ran while the index was built");
+    const fresh = SqliteCommitStore.open(paths.serve);
+    try {
+      assertEquals(sliced, await fresh.readBaseIndex(""));
+    } finally {
+      fresh.close();
+    }
+  });
+});
+
+Deno.test("SqliteCommitStore.readBaseIndex: a fold that moves the point mid-build is answered at the new point (swamp-club#5083)", async () => {
+  await withStores(async (serve) => {
+    for (let s = 1; s <= 6; s++) await serve.append(await save(`n${s}`, 1, s));
+    await serve.compactHistory(6);
+    const building = serve.readBaseIndex("", { partitions: 1, files: 1 });
+    await serve.append(await save("n7", 1, 7));
+    await serve.compactHistory(7);
+    const entries = await building;
+    assertEquals(entries[0].seq, 7);
+    assertEquals(await serve.readBaseIndex(""), entries);
+  });
+});
+
 Deno.test("SqliteCommitStore.installPartitionBase: a whole install below the copy's newest snapshot keeps that snapshot, never rebuilding from commits a base already took", async () => {
   await withStores(async (serve, copy, paths) => {
     for (let seq = 1; seq <= 3; seq++) {
@@ -560,4 +597,215 @@ Deno.test("SqliteCommitStore.installPartitionBase: a whole install below the cop
       [7, 8, 9],
     );
   }, { snapshotInterval: 4 });
+});
+
+/** every base table, every partition: what installs leave behind */
+function wholeBaseOf(path: string): unknown {
+  return {
+    records: rows(
+      path,
+      "SELECT partition, record_key, sha256, inline, blob FROM base_records ORDER BY partition, record_key",
+    ),
+    versions: rows(
+      path,
+      "SELECT partition, name, version, metadata FROM base_versions ORDER BY partition, name, version",
+    ),
+    catalog: rows(
+      path,
+      "SELECT partition, name, version FROM base_catalog ORDER BY partition, name, version",
+    ),
+    files: rows(
+      path,
+      "SELECT record_key, owner, present FROM base_files ORDER BY record_key",
+    ),
+    seqs: rows(
+      path,
+      "SELECT partition, seq FROM compacted_partitions ORDER BY partition",
+    ),
+    commits: rows(path, "SELECT partition, seq FROM commits ORDER BY cursor"),
+    snapshots: rows(
+      path,
+      "SELECT partition, seq FROM partition_snapshots ORDER BY partition",
+    ),
+  };
+}
+
+/** serve and two copies holding a model partition and a lease-only one */
+async function withTwoPartitions(
+  fn: (
+    serve: SqliteCommitStore,
+    copies: [SqliteCommitStore, SqliteCommitStore],
+    paths: { copies: [string, string] },
+    other: string,
+  ) => Promise<void>,
+): Promise<void> {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-partition-installs-" });
+  const serve = SqliteCommitStore.open(join(dir, "serve.db"));
+  const copyPaths: [string, string] = [
+    join(dir, "copy-a.db"),
+    join(dir, "copy-b.db"),
+  ];
+  const copies: [SqliteCommitStore, SqliteCommitStore] = [
+    SqliteCommitStore.open(copyPaths[0], { follower: true }),
+    SqliteCommitStore.open(copyPaths[1], { follower: true }),
+  ];
+  const other = partitionOf({
+    kind: "config",
+    definitionKind: "model",
+    name: "z",
+  });
+  try {
+    const all = async (commit: Commit) => {
+      await serve.append(commit);
+      for (const copy of copies) await copy.append(commit);
+    };
+    for (let seq = 1; seq <= 4; seq++) await all(await save("a", seq, seq));
+    for (let seq = 1; seq <= 3; seq++) {
+      await all(
+        modelCommit(seq, [leaseOp({ holder: "serve", fence: seq })], {
+          partition: other,
+          fence: seq,
+          txnId: `lease-${seq}`,
+        }),
+      );
+    }
+    await serve.compactHistory(serve.highWaterMark().cursor - 1);
+    await fn(serve, copies, { copies: copyPaths }, other.toString());
+  } finally {
+    await serve.close();
+    for (const copy of copies) await copy.close();
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+}
+
+async function wholeInstallOf(
+  serve: SqliteCommitStore,
+  partition: string,
+): Promise<PartitionBaseInstall> {
+  const read = await serve.readBaseOfPartition("", partition, undefined, 1e5);
+  if (typeof read === "string") throw new Error(`base read ${read}`);
+  return {
+    namespace: "",
+    partition,
+    seq: read.seq,
+    entries: read.entries as ObservedBaseEntry[],
+    removed: read.removed,
+    mode: "whole",
+    readModelCursor: Number.MAX_SAFE_INTEGER,
+  };
+}
+
+Deno.test("SqliteCommitStore.installPartitionBases: partitions installed together leave the copy as installing them one at a time does (swamp-club#5451)", async () => {
+  await withTwoPartitions(async (serve, [batched, single], paths, other) => {
+    const installs = [
+      await wholeInstallOf(serve, PARTITION),
+      await wholeInstallOf(serve, other),
+    ];
+    const together = await batched.installPartitionBases(installs);
+    const apart = [];
+    for (const install of installs) {
+      apart.push(await single.installPartitionBase(install));
+    }
+    assertEquals(together, apart);
+    assertEquals(together.map((o) => o.kind), ["installed", "installed"]);
+    assertEquals(wholeBaseOf(paths.copies[0]), wholeBaseOf(paths.copies[1]));
+    assertEquals(
+      await batched.compactionPoint(),
+      await single.compactionPoint(),
+    );
+  });
+});
+
+Deno.test("SqliteCommitStore.installPartitionBases: one install that fails rolls the batch back, leaving every partition as it was (swamp-club#5451)", async () => {
+  await withTwoPartitions(async (serve, [copy], paths, other) => {
+    const before = wholeBaseOf(paths.copies[0]);
+    const good = await wholeInstallOf(serve, PARTITION);
+    const bad = await wholeInstallOf(serve, other);
+    // an entry of another partition is refused inside the transaction
+    const refused: PartitionBaseInstall = {
+      ...bad,
+      entries: [
+        ...bad.entries,
+        ...good.entries.filter((e) => e.kind === "record"),
+      ],
+    };
+    await assertRejects(() => copy.installPartitionBases([good, refused]));
+    assertEquals(wholeBaseOf(paths.copies[0]), before);
+    // and the good one alone still installs
+    assertEquals((await copy.installPartitionBase(good)).kind, "installed");
+  });
+});
+
+Deno.test("SqliteCommitStore.installPartitionBases: the prepares, the wait for the write lock and the writes each have a span naming the batch's size (swamp-club#5451)", async () => {
+  await withTwoPartitions(async (serve, [copy], _paths, other) => {
+    const installs = [
+      await wholeInstallOf(serve, PARTITION),
+      await wholeInstallOf(serve, other),
+    ];
+    await withCapturedSpans(async (spans) => {
+      await copy.installPartitionBases(installs);
+      for (
+        const name of [
+          "swamp.datastore.v3.follow.prepare",
+          "swamp.datastore.v3.follow.begin",
+          "swamp.datastore.v3.follow.apply",
+        ]
+      ) {
+        const found = spans.filter((span) => span.name === name);
+        assertEquals(found.length, 1, name);
+        assertEquals(
+          found[0].attributes["swamp.datastore.v3.follow.partitions"],
+          2,
+        );
+      }
+    });
+  });
+});
+
+Deno.test("SqliteCommitStore.installPartitionBase: a copy that follows by difference forgets a deleted file once serve's horizon passes it, and never before serve does (swamp-club#6427)", async () => {
+  await withStores(async (serve, copy, paths) => {
+    await serve.ensureBaseFilesRemovedIndex();
+    await copy.ensureBaseFilesRemovedIndex();
+    const files = (path: string, present: number) =>
+      rows(
+        path,
+        `SELECT record_key FROM base_files WHERE present = ${present} ORDER BY record_key`,
+      ).map((row) => String(row.record_key));
+    let seq = 0;
+    let since: number | undefined;
+    const held: number[] = [];
+    // each round saves a version, deletes the one before it, folds and follows
+    for (let round = 1; round <= 6; round++) {
+      await both(serve, copy, await save("a", round, ++seq));
+      if (round > 1) {
+        await both(
+          serve,
+          copy,
+          modelCommit(++seq, [deleteVersion("a", round - 1)], {
+            fence: 1,
+            txnId: `txn-${seq}`,
+          }),
+        );
+      }
+      await serve.compactHistory(serve.highWaterMark().cursor, {
+        clock: () => new Date(round * 1_000),
+        // what the round before the last removed
+        pruneRemovedBefore: new Date((round - 1) * 1_000),
+        // a loaded host outlasts the default budget
+        removedFilesSliceMs: 600_000,
+      });
+      const read = await readOf(serve, since);
+      const outcome = await copy.installPartitionBase(
+        installOf(read, since === undefined ? "whole" : "difference"),
+      );
+      assertEquals(outcome.kind, "installed");
+      since = read.seq;
+      assertEquals(files(paths.copy, 1), files(paths.serve, 1));
+      const copied = files(paths.copy, 0);
+      for (const key of files(paths.serve, 0)) assert(copied.includes(key));
+      held.push(copied.length);
+    }
+    // the last removal, and the one before it until the next horizon passes it
+    assertEquals(held, [0, 1, 2, 2, 2, 2]);
+  });
 });

@@ -28,6 +28,8 @@ import { join } from "@std/path";
 import { resolveLockTimeoutMs } from "../../domain/datastore/datastore_config.ts";
 import { Commit } from "../../domain/datastore_v3/commit.ts";
 import type { HeadIdentity } from "../../domain/datastore_v3/commit_outbox.ts";
+import type { ObservedBasePage } from "../../domain/datastore_v3/observed_base.ts";
+import { catalogNamesOfCommit } from "../../domain/datastore_v3/name_history_replay.ts";
 import { PartitionKey } from "../../domain/datastore_v3/partition_key.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import type {
@@ -42,7 +44,10 @@ import {
   type ServeDivergedCommit,
   type ServeDivergence,
   type ServeLostCommit,
+  ServePartitionUnreadableError,
+  ServeRateLimitedError,
   ServeReplyTooLargeError,
+  ServeUnreachableError,
   ServeUpstreamDivergedError,
   ServeUpstreamError,
   ServeUpstreamUpgradeRequiredError,
@@ -53,6 +58,7 @@ import {
   type ServeCopyAccess,
   type ServeCopyRepair,
   type ServeFeedAnchor,
+  type ServeRepairScope,
   type ServeUpstreamState,
 } from "./serve_upstream_state.ts";
 import {
@@ -62,8 +68,15 @@ import {
 import {
   ObservedBaseStaging,
   type SqliteCommitStore,
+  type StagingProgress,
 } from "./sqlite_commit_store.ts";
 import { withSpan } from "../tracing/tracer.ts";
+import { HeadBaseRefusedError } from "../../domain/datastore_v3/head_base/head_base_manifest.ts";
+import {
+  headBaseReadAttributes,
+  newHeadBaseReadStats,
+  stageHeadBase,
+} from "./head_base_reader.ts";
 import { acquireV3WriterLock } from "./v3_writer_lock.ts";
 
 const logger = getSwampLogger(["datastore", "v3", "serve"]);
@@ -163,11 +176,17 @@ export class LockCatchUpBehindError extends Error {
   }
 }
 
-export const SERVE_BASE_PAGE = 1000;
+export const SERVE_BASE_PAGE = 5000;
 
 export const BASE_LOAD_ATTEMPTS = 3;
 
+/** asks, each on a fresh connection, so a single follower is still found before paging */
+export const HEAD_BASE_ATTEMPTS = 5;
+
 export const OBSERVED_BASE_STAGING_PREFIX = "base_staging";
+/** the one staging file a cut-off base load leaves for the next to resume */
+export const RESUMABLE_STAGING_FILE =
+  `${OBSERVED_BASE_STAGING_PREFIX}-resumable.db`;
 
 const loadsInProcess = new Map<string, Promise<void>>();
 
@@ -188,18 +207,22 @@ export interface ServeCopyRepairPort {
   resendOutbox(signal: AbortSignal): Promise<void>;
   /**
    * the read model's full rebuild, sweeping files no commit owns written from
-   * `since`; the seam for a targeted rebuild of the repaired partition
+   * `since`, for a note that does not say what the dropped commits touched
    */
   rebuildReadModel(since: number, signal: AbortSignal): Promise<void>;
+  // a scoped note's partition only; rebuilds whole when the rollback is unproven
+  repairPartition(repair: ServeCopyRepair, signal: AbortSignal): Promise<void>;
   /** the principal this checkout writes as, when serve named it */
   principal?(): string | undefined;
 }
 
 export interface ServeCatchUpOptions {
-  readonly client: Pick<
-    ServeDatastoreClient,
-    "baseUrl" | "changes" | "partitionCommits" | "compactedBase"
-  >;
+  readonly client:
+    & Pick<
+      ServeDatastoreClient,
+      "baseUrl" | "changes" | "partitionCommits" | "compactedBase"
+    >
+    & Partial<Pick<ServeDatastoreClient, "takesHeadBase" | "headBase">>;
   readonly commitStore: Pick<
     SqliteCommitStore,
     | "append"
@@ -216,6 +239,7 @@ export interface ServeCatchUpOptions {
     | "feedAnchor"
     | "serveHead"
     | "recordServeHead"
+    | "serveLogId"
     | "recordBaseLoaded"
     | "basePoint"
     | "repairs"
@@ -249,6 +273,7 @@ export interface ServeCatchUpReport {
 }
 
 export class ServeCatchUp {
+  #headBaseTried = false;
   readonly #client: ServeCatchUpOptions["client"];
   readonly #commitStore: ServeCatchUpOptions["commitStore"];
   readonly #state: ServeCatchUpOptions["state"];
@@ -325,6 +350,11 @@ export class ServeCatchUp {
     delivered: DeliveredCatchUp | undefined,
     maxCommits: number | undefined,
   ): Promise<ServeCatchUpReport> {
+    // a fresh copy starts from a follower's head base, so it replays no
+    // retained tail even where serve has not compacted yet
+    if (delivered === undefined && maxCommits === undefined) {
+      await this.#headBaseFirst(signal);
+    }
     const anchor = this.#state.feedAnchor();
     const overtaken = delivered !== undefined &&
         !sameRequest(delivered.requested, this.request())
@@ -445,6 +475,7 @@ export class ServeCatchUp {
           last === undefined ? undefined : anchorOf(last),
           basePoint,
           repairs,
+          !page.more,
         )
       ) {
         continue;
@@ -481,6 +512,34 @@ export class ServeCatchUp {
     };
   }
 
+  async #headBaseFirst(signal: AbortSignal): Promise<void> {
+    if (
+      this.#headBaseTried || this.#client.headBase === undefined ||
+      this.#client.takesHeadBase?.() !== true ||
+      this.#state.feedCursor() !== 0 || this.#state.basePoint() !== 0
+    ) {
+      return;
+    }
+    const key = this.#copyDir;
+    const previous = loadsInProcess.get(key);
+    let finished!: () => void;
+    const mine = new Promise<void>((resolve) => finished = resolve);
+    const chained = (previous ?? Promise.resolve()).then(() => mine);
+    loadsInProcess.set(key, chained);
+    try {
+      await previous;
+      const release = await this.#lockCopy();
+      try {
+        await this.#loadHeadBase(signal);
+      } finally {
+        await release();
+      }
+    } finally {
+      finished();
+      if (loadsInProcess.get(key) === chained) loadsInProcess.delete(key);
+    }
+  }
+
   async #loadBase(
     compacted: ServeCommitsCompactedError,
     signal: AbortSignal,
@@ -513,15 +572,33 @@ export class ServeCatchUp {
     compacted: ServeCommitsCompactedError,
     signal: AbortSignal,
   ): Promise<void> {
-    removeStagingFiles(this.#copyDir);
+    const resumable = join(this.#copyDir, RESUMABLE_STAGING_FILE);
+    removeStagingFiles(this.#copyDir, RESUMABLE_STAGING_FILE);
+    if (await this.#loadHeadBase(signal)) return;
     for (let attempt = 1;; attempt++) {
-      const path = join(
-        this.#copyDir,
-        `${OBSERVED_BASE_STAGING_PREFIX}-${crypto.randomUUID()}.db`,
+      const resumed = ObservedBaseStaging.resume(
+        resumable,
+        this.#namespace,
+        this.#client.baseUrl,
       );
-      const staging = ObservedBaseStaging.create(path, this.#namespace);
+      const staging = resumed?.staging ??
+        ObservedBaseStaging.create(resumable, this.#namespace);
+      // kept only when the load was cut off by something that passes, so the
+      // next command pages on from it; a refusal that would repeat starts over
+      let keep = false;
       try {
-        const loaded = await this.#stageBase(staging, compacted, signal);
+        let loaded;
+        try {
+          loaded = await this.#stageBase(
+            staging,
+            compacted,
+            resumed?.progress,
+            signal,
+          );
+        } catch (error) {
+          keep = signal.aborted || isTransientBaseLoadError(error);
+          throw error;
+        }
         if (loaded !== undefined) {
           await this.#commitStore.installObservedBase(staging, loaded.point);
           this.#state.recordBaseLoaded(loaded.point, loaded.heads);
@@ -531,7 +608,7 @@ export class ServeCatchUp {
         }
       } finally {
         staging.close();
-        ObservedBaseStaging.remove(path);
+        if (!keep) ObservedBaseStaging.remove(resumable);
       }
       if (attempt >= BASE_LOAD_ATTEMPTS) {
         throw new ServeUpstreamError(
@@ -544,13 +621,111 @@ export class ServeCatchUp {
     }
   }
 
+  /** false falls back to paging; its staging is never resumed, only discarded */
+  async #loadHeadBase(signal: AbortSignal): Promise<boolean> {
+    // asked once per catch-up: a refusal is not asked again on compaction
+    if (this.#headBaseTried) return false;
+    this.#headBaseTried = true;
+    const client = this.#client;
+    const headBase = client.headBase?.bind(client);
+    if (
+      headBase === undefined || client.takesHeadBase?.() !== true ||
+      this.#state.feedCursor() !== 0 || this.#state.basePoint() !== 0
+    ) {
+      return false;
+    }
+    return await withSpan(
+      "swamp.datastore.v3.serve.head_base",
+      {},
+      async (span) => {
+        for (let attempt = 1; attempt <= HEAD_BASE_ATTEMPTS; attempt++) {
+          span.setAttribute("swamp.datastore.v3.head_base.attempts", attempt);
+          const path = join(
+            this.#copyDir,
+            `${OBSERVED_BASE_STAGING_PREFIX}-head-${crypto.randomUUID()}.db`,
+          );
+          const staging = ObservedBaseStaging.create(path, this.#namespace);
+          let installed = false;
+          const asked = performance.now();
+          const stats = newHeadBaseReadStats();
+          let headersMs: number | undefined;
+          try {
+            const read = await headBase(
+              signal,
+              (body) => {
+                headersMs = Math.round(performance.now() - asked);
+                return stageHeadBase(
+                  body,
+                  this.#namespace,
+                  staging,
+                  signal,
+                  undefined,
+                  stats,
+                );
+              },
+            );
+            if (read.kind === "elsewhere") {
+              if (read.retry) continue;
+              span.setAttribute(
+                "swamp.datastore.v3.head_base.no_follower",
+                true,
+              );
+              return false;
+            }
+            const manifest = read.value;
+            if (manifest.logId !== this.#state.serveLogId()) {
+              throw new HeadBaseRefusedError("it is of another log");
+            }
+            const installing = performance.now();
+            const method = await this.#commitStore.installObservedBase(
+              staging,
+              manifest.head,
+            );
+            installed = true;
+            span.setAttribute(
+              "swamp.datastore.v3.head_base.install_ms",
+              Math.round(performance.now() - installing),
+            );
+            span.setAttribute("swamp.datastore.v3.head_base.install", method);
+            this.#state.recordBaseLoaded(manifest.head, staging.heads());
+            span.setAttributes({
+              "swamp.datastore.v3.head_base.head": manifest.head,
+              "swamp.datastore.v3.head_base.partitions": staging.heads().length,
+            });
+            logger
+              .debug`Loaded serve's head base at ${manifest.head} into ${this.#copyDir}`;
+            return true;
+          } catch (error) {
+            // past the install, paging from 0 would read the feed over a base
+            // already in place: the command fails, and the next one reads on
+            if (signal.aborted || installed) throw error;
+            span.setAttribute("swamp.datastore.v3.head_base.refused", true);
+            logger
+              .info`Serve's head base could not be used, so this checkout pages serve's base instead: ${error}`;
+            return false;
+          } finally {
+            if (headersMs !== undefined) {
+              span.setAttributes(headBaseReadAttributes(headersMs, stats));
+            }
+            staging.close();
+            ObservedBaseStaging.remove(path);
+          }
+        }
+        span.setAttribute("swamp.datastore.v3.head_base.elsewhere", true);
+        return false;
+      },
+    );
+  }
+
   /**
-   * Pages serve's base into `staging`. Undefined when serve's point moved
-   * between pages: they are parts of two bases.
+   * Pages serve's base into `staging`, from `resumed`'s page when a cut-off
+   * load left one. Undefined when serve's point moved between pages: they are
+   * parts of two bases.
    */
   async #stageBase(
     staging: ObservedBaseStaging,
     compacted: ServeCommitsCompactedError,
+    resumed: StagingProgress | undefined,
     signal: AbortSignal,
   ): Promise<
     | {
@@ -559,51 +734,93 @@ export class ServeCatchUp {
     }
     | undefined
   > {
-    let point: number | undefined;
-    const heads: { namespace: string; partition: string; seq: number }[] = [];
-    let after: string | undefined;
-    let limit = SERVE_BASE_PAGE;
-    do {
-      signal.throwIfAborted();
-      const at = after;
-      let read;
-      try {
-        read = await pageAtMost(
-          "base",
-          at,
-          limit,
-          (size) =>
-            this.#client.compactedBase(at, this.#namespace, signal, size),
-        );
-      } catch (error) {
-        // A serve too old to send its base.
-        if (
-          error instanceof ServeUpstreamError && error.status === 404 &&
-          point === undefined
-        ) {
-          throw compacted;
-        }
-        throw error;
-      }
-      limit = read.limit;
-      const page = read.page;
-      if (point !== undefined && page.point !== point) return undefined;
-      point = page.point;
-      staging.add(page.entries);
-      for (const entry of page.entries) {
-        if (entry.kind === "partition") {
-          heads.push({
-            namespace: entry.namespace,
-            partition: entry.partition,
-            seq: entry.seq,
+    let point: number | undefined = resumed?.point;
+    let after: string | undefined = resumed?.next;
+    let pages = resumed?.pages ?? 0;
+    // cancels the one page read ahead when the load ends before reading it
+    const ahead = new AbortController();
+    const readSignal = AbortSignal.any([signal, ahead.signal]);
+    const readPage = (
+      at: string | undefined,
+      limit: number,
+      first: boolean,
+    ): Promise<BasePageRead> =>
+      pageAtMost(
+        "base",
+        at,
+        limit,
+        (size) =>
+          this.#client.compactedBase(at, this.#namespace, readSignal, size),
+      ).then(
+        (read) => ({ read }),
+        (error) => {
+          // A serve too old to send its base.
+          if (
+            first && error instanceof ServeUpstreamError &&
+            error.status === 404
+          ) {
+            return { error: compacted };
+          }
+          return { error };
+        },
+      );
+    await withSpan(
+      "swamp.datastore.v3.serve.load_base",
+      {},
+      async (span) => {
+        let entries = 0;
+        let pending: Promise<BasePageRead> | undefined;
+        try {
+          signal.throwIfAborted();
+          pending = readPage(after, SERVE_BASE_PAGE, point === undefined);
+          while (pending !== undefined) {
+            const settled: BasePageRead = await pending;
+            pending = undefined;
+            if ("error" in settled) throw settled.error;
+            const page = settled.read.page;
+            if (point !== undefined && page.point !== point) {
+              point = undefined;
+              return;
+            }
+            point = page.point;
+            pages++;
+            entries += page.entries.length;
+            if (page.next !== undefined) {
+              pending = readPage(page.next, settled.read.limit, false);
+              // staging blocks this thread: the next request leaves first
+              await yieldToEventLoop();
+            }
+            staging.add(
+              page.entries,
+              page.next === undefined ? undefined : {
+                serve: this.#client.baseUrl,
+                point,
+                next: page.next,
+                pages,
+              },
+            );
+            after = page.next;
+          }
+        } finally {
+          if (pending !== undefined) {
+            ahead.abort();
+            await pending;
+          }
+          span.setAttributes({
+            "swamp.datastore.v3.serve.load_base.resumed": resumed !== undefined,
+            "swamp.datastore.v3.serve.load_base.resumed_pages":
+              resumed?.pages ??
+                0,
+            "swamp.datastore.v3.serve.load_base.pages": pages,
+            "swamp.datastore.v3.serve.load_base.entries": entries,
           });
         }
-      }
-      after = page.next;
-    } while (after !== undefined);
+      },
+    );
+    if (after !== undefined || point === undefined) return undefined;
     // Serve refused the feed as compacted, so it has a base to send.
-    if (point === undefined || point === 0) throw compacted;
-    return { point, heads };
+    if (point === 0) throw compacted;
+    return { point, heads: staging.heads() };
   }
 
   /**
@@ -1006,7 +1223,8 @@ export class ServeCatchUp {
         serve.head,
       );
     }
-    const stamped = copy.commits.filter((commit) => commit.seq >= first.seq)
+    const dropping = copy.commits.filter((commit) => commit.seq >= first.seq);
+    const stamped = dropping
       .map((commit) => Date.parse(commit.at))
       .filter((at) => Number.isFinite(at));
     const planned: ServeCopyRepair = {
@@ -1018,6 +1236,7 @@ export class ServeCatchUp {
       since: stamped.length === 0
         ? 0
         : Math.max(0, minOf(stamped)! - ACKNOWLEDGED_CLOCK_SLACK_MS),
+      scope: repairScope(dropping, copy.cursors),
     };
     this.#state.beginRepair(planned);
     const removed = await this.#applyRepair(planned, repair, signal);
@@ -1032,14 +1251,16 @@ export class ServeCatchUp {
       "swamp.datastore.v3.repair.reread",
       removed - dropped.length,
     );
-    logger
-      .warn`Repaired this checkout's copy at ${this.#copyDir}: serve at ${this.#client.baseUrl} does not hold ${dropped.length} ${
-      dropped.length === 1 ? "commit" : "commits"
-    } of partition ${diverged.partition} the copy took from seq ${first.seq} (${
-      dropped.map((commit) => `seq ${commit.seq} ${commit.txnId}`).join(", ")
-    }), so ${
-      dropped.length === 1 ? "it was" : "they were"
-    } dropped; serve's head for the partition is ${serve.head}, and the copy reads on from it.`;
+    const droppedList = dropped
+      .map((commit) => `seq ${commit.seq} ${commit.txnId}`)
+      .join(", ");
+    if (dropped.length === 1) {
+      logger
+        .warn`Repaired this checkout's copy at ${this.#copyDir}: serve at ${this.#client.baseUrl} does not hold 1 commit of partition ${diverged.partition} the copy took from seq ${first.seq} (${droppedList}), so it was dropped; serve's head for the partition is ${serve.head}, and the copy reads on from it.`;
+    } else {
+      logger
+        .warn`Repaired this checkout's copy at ${this.#copyDir}: serve at ${this.#client.baseUrl} does not hold ${dropped.length} commits of partition ${diverged.partition} the copy took from seq ${first.seq} (${droppedList}), so they were dropped; serve's head for the partition is ${serve.head}, and the copy reads on from it.`;
+    }
     return true;
   }
 
@@ -1072,7 +1293,11 @@ export class ServeCatchUp {
       }
       this.#state.resetFeedForRepair();
     }
-    await port.rebuildReadModel(repair.since, signal);
+    if (repair.scope === undefined) {
+      await port.rebuildReadModel(repair.since, signal);
+    } else {
+      await port.repairPartition(repair, signal);
+    }
     this.#state.finishRepair();
     return removed;
   }
@@ -1104,7 +1329,14 @@ export class ServeCatchUp {
           at,
           limit,
           (size) =>
-            this.#client.partitionCommits(partition, at, signal, size, held),
+            this.#client.partitionCommits(
+              partition,
+              at,
+              signal,
+              size,
+              held,
+              true,
+            ),
         );
       } catch (error) {
         if (
@@ -1131,7 +1363,8 @@ export class ServeCatchUp {
         txnIds.add(commit.txnId);
         last = Math.max(last, commit.seq);
       }
-      const next = Math.max(last, Math.min(after + limit, head));
+      const next = read.page.through ??
+        Math.max(last, Math.min(after + limit, head));
       if (next >= head || next <= after) return { head, from, bySeq, txnIds };
       after = next;
     }
@@ -1141,8 +1374,13 @@ export class ServeCatchUp {
   async #copyCommits(
     namespace: string,
     partition: PartitionKey,
-  ): Promise<{ readonly from: number; readonly commits: readonly Commit[] }> {
+  ): Promise<{
+    readonly from: number;
+    readonly commits: readonly Commit[];
+    readonly cursors: ReadonlyMap<number, number>;
+  }> {
     const commits: Commit[] = [];
+    const cursors = new Map<number, number>();
     let from = 1;
     let next = 1;
     for (;;) {
@@ -1165,8 +1403,11 @@ export class ServeCatchUp {
         }
         throw error;
       }
-      if (page.length === 0) return { from, commits };
-      for (const change of page) commits.push(change.commit);
+      if (page.length === 0) return { from, commits, cursors };
+      for (const change of page) {
+        commits.push(change.commit);
+        cursors.set(change.commit.seq, change.cursor);
+      }
       next = page[page.length - 1].commit.seq + 1;
     }
   }
@@ -1181,13 +1422,19 @@ export class ServeCatchUp {
       // Commits this caller could not read when the feed passed them (a
       // grant changed since), or that serve filters: read the partition
       // up to this commit.
-      await this.#readPartitionPastBase(
-        commit.namespace,
-        commit.partition,
-        local,
-        signal,
-        commit.seq - 1,
-      );
+      try {
+        await this.#readPartitionPastBase(
+          commit.namespace,
+          commit.partition,
+          local,
+          signal,
+          commit.seq - 1,
+        );
+      } catch (error) {
+        // serve withholds the partition though it showed this commit: what is
+        // missing stays a hole, as a filtered page leaves one
+        if (!(error instanceof ServePartitionUnreadableError)) throw error;
+      }
     }
     if (await this.#append(commit)) applied++;
     return applied;
@@ -1251,7 +1498,14 @@ export class ServeCatchUp {
         at,
         limit,
         (size) =>
-          this.#client.partitionCommits(partition, at, signal, size, held),
+          this.#client.partitionCommits(
+            partition,
+            at,
+            signal,
+            size,
+            held,
+            true,
+          ),
       );
       limit = read.limit;
       const page = read.page;
@@ -1275,8 +1529,9 @@ export class ServeCatchUp {
       }
       const end = through === undefined ? head : Math.min(head, through);
       // A filtered page moves the read on by the limit it was read at,
-      // which a retry may have halved.
-      const next = Math.max(last, Math.min(cursor + limit, end));
+      // which a retry may have halved, or to where serve ended it early.
+      const next = page.through ??
+        Math.max(last, Math.min(cursor + limit, end));
       if (next >= end || next <= cursor) return head;
       cursor = next;
     }
@@ -1371,7 +1626,13 @@ export class ServeCatchUp {
   }
 }
 
-function removeStagingFiles(copyDir: string): void {
+function isTransientBaseLoadError(error: unknown): boolean {
+  if (error instanceof ServeUnreachableError) return true;
+  if (error instanceof ServeRateLimitedError) return true;
+  return error instanceof ServeUpstreamError && error.status >= 500;
+}
+
+function removeStagingFiles(copyDir: string, keep: string): void {
   let entries: Deno.DirEntry[];
   try {
     entries = [...Deno.readDirSync(copyDir)];
@@ -1380,7 +1641,10 @@ function removeStagingFiles(copyDir: string): void {
     throw error;
   }
   for (const entry of entries) {
-    if (entry.isFile && entry.name.startsWith(OBSERVED_BASE_STAGING_PREFIX)) {
+    if (
+      entry.isFile && entry.name.startsWith(OBSERVED_BASE_STAGING_PREFIX) &&
+      !entry.name.startsWith(keep)
+    ) {
       Deno.removeSync(join(copyDir, entry.name));
     }
   }
@@ -1394,6 +1658,30 @@ function repairAttributes(
     "swamp.datastore.v3.repair.from_seq": repair.fromSeq,
     "swamp.datastore.v3.repair.serve_head": repair.serveHead,
   };
+}
+
+function repairScope(
+  dropping: readonly Commit[],
+  cursors: ReadonlyMap<number, number>,
+): ServeRepairScope | undefined {
+  const keys = new Set<string>();
+  const names = new Set<string>();
+  const positions: number[] = [];
+  for (const commit of dropping) {
+    const cursor = cursors.get(commit.seq);
+    // a commit read without its position cannot bound the rollback
+    if (cursor === undefined) return undefined;
+    positions.push(cursor);
+    for (const op of commit.ops) {
+      if (op.kind === "put" || op.kind === "tombstone") {
+        keys.add(op.key.toString());
+      }
+    }
+    for (const name of catalogNamesOfCommit(commit)) names.add(name);
+  }
+  const minCursor = minOf(positions);
+  if (minCursor === undefined) return undefined;
+  return { keys: [...keys].sort(), names: [...names].sort(), minCursor };
 }
 
 /**
@@ -1435,6 +1723,17 @@ function anchorOf(commit: Commit): ServeFeedAnchor {
     seq: commit.seq,
     txnId: commit.txnId,
   };
+}
+
+/** a base page read, settled so a read ahead never rejects unwatched */
+type BasePageRead =
+  | {
+    readonly read: { readonly page: ObservedBasePage; readonly limit: number };
+  }
+  | { readonly error: unknown };
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 async function pageAtMost<T>(

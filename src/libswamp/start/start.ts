@@ -17,6 +17,17 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { WorkspaceActiveRun } from "../../domain/start/active_run.ts";
+import {
+  lastRunsByBehavior,
+  summariseSwampifyProgress,
+  type SwampifyProgress,
+  type SwampifyProgressRow,
+} from "../../domain/start/swampify_progress.ts";
+import {
+  normalizeWorkProfile,
+  WORK_PROFILE_FILE,
+} from "../../domain/start/work_profile.ts";
 import { getLogger } from "@logtape/logtape";
 import type { FolderPicker } from "../../domain/start/folder_picker.ts";
 import { createSystemFolderPicker } from "../../infrastructure/process/folder_picker.ts";
@@ -54,6 +65,7 @@ import {
 } from "../../domain/start/swampify_kickoff.ts";
 import {
   type LaunchMethod,
+  START_TASK_ID_PATTERN,
   StartSession,
   type TrustMode,
 } from "../../domain/start/start_session.ts";
@@ -174,6 +186,7 @@ export interface StartStatus {
     readonly createdAt: string;
     readonly kind: StartTaskKind;
     readonly briefFile?: string;
+    readonly closedAt?: string;
   };
   readonly harness?: {
     readonly id: string;
@@ -208,6 +221,8 @@ export interface StartStatus {
   readonly canPickFolder: boolean;
   readonly apiKeyFromEnv: boolean;
   readonly signals: StartSignals;
+  readonly workProfile?: string;
+  readonly swampify?: SwampifyProgress;
 }
 
 export interface StartContents {
@@ -216,8 +231,19 @@ export interface StartContents {
   readonly modelList: readonly {
     readonly name: string;
     readonly type: string;
+    /** methods the definition configures; empty when it sets none */
+    readonly methods?: readonly string[];
+    /** the workflow that runs it as a step, when one does */
+    readonly stepOf?: string;
+    readonly lastRun?: {
+      readonly method: string;
+      readonly status: string;
+      readonly at: string;
+    };
   }[];
   readonly workflowList: readonly string[];
+  /** each listed workflow's required inputs, by workflow name */
+  readonly workflowInputs?: Readonly<Record<string, readonly string[]>>;
 }
 
 const CONTENTS_LIMIT = 8;
@@ -271,6 +297,23 @@ export interface StartDeps {
     content: string,
   ) => Promise<void>;
   readonly signals: () => Promise<StartSignals>;
+  /** the guided start flow's brief and features; off gives the earlier ones */
+  readonly guidedFlow?: boolean;
+  /**
+   * makes an extension's type and skills available in a workspace before an
+   * agent starts there; false when it could not, and the agent pulls instead
+   */
+  readonly prepareExtension?: (
+    workspacePath: string,
+    extension: string,
+  ) => Promise<boolean>;
+  /** swampify items and last-run summaries; without it neither is shown */
+  readonly workspaceRows?: (
+    workspacePath: string,
+  ) => Promise<readonly SwampifyProgressRow[]>;
+  readonly activeRuns?: (
+    workspacePath: string,
+  ) => Promise<readonly WorkspaceActiveRun[]>;
   readonly signIn: (ctx: LibSwampContext) => AsyncIterable<AuthLoginEvent>;
   readonly now: () => Date;
   readonly randomUUID: () => string;
@@ -286,6 +329,11 @@ export interface StartDeps {
   readonly folderPicker?: FolderPicker;
   /** finds the conversation a launch started, for agents that pick its id */
   readonly agentSessions?: AgentSessionFinder;
+  /** the user's description of their work, shared by every workspace */
+  readonly workProfile?: {
+    load(): Promise<string | null>;
+    save(text: string): Promise<void>;
+  };
 }
 
 /**
@@ -394,6 +442,7 @@ export function buildStartStatus(
           createdAt: session.createdAt,
           kind: task.kind,
           ...(session.briefFile ? { briefFile: session.briefFile } : {}),
+          ...(session.closedAt ? { closedAt: session.closedAt } : {}),
         },
       }
       : {}),
@@ -499,6 +548,7 @@ export interface StartTaskSummary {
   readonly createdAt: string;
   readonly launchedAt: string | null;
   readonly briefFile: string | null;
+  readonly closedAt: string | null;
 }
 
 function summariseTask(session: StartSession): StartTaskSummary | null {
@@ -514,6 +564,7 @@ function summariseTask(session: StartSession): StartTaskSummary | null {
     createdAt: session.createdAt,
     launchedAt: session.launch?.at ?? null,
     briefFile: session.briefFile ?? null,
+    closedAt: session.closedAt ?? null,
   };
 }
 
@@ -525,42 +576,68 @@ async function listTasks(
     .map(summariseTask)
     .filter((t): t is StartTaskSummary => t !== null)
     .sort((a, b) =>
+      Number(a.closedAt !== null) - Number(b.closedAt !== null) ||
       b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id)
     );
 }
 
 async function listContents(workspacePath: string): Promise<StartContents> {
-  let models: { name: string; type: string }[] = [];
+  let models: StartContents["modelList"][number][] = [];
+  let modelCount = 0;
   let workflows: string[] = [];
+  const workflowInputs: Record<string, string[]> = {};
+  const stepOf = new Map<string, string>();
+  try {
+    const found = (await new YamlWorkflowRepository(workspacePath).findAll())
+      .sort((a, b) => a.name.localeCompare(b.name));
+    workflows = found.map((w) => w.name);
+    for (const w of found.slice(0, CONTENTS_LIMIT)) {
+      workflowInputs[w.name] = [...(w.inputs?.required ?? [])];
+      for (const job of w.toData().jobs) {
+        for (const step of job.steps) {
+          const task = step.task as {
+            modelIdOrName?: string;
+            modelName?: string;
+          };
+          const behavior = task.modelIdOrName ?? task.modelName;
+          if (behavior && !stepOf.has(behavior)) stepOf.set(behavior, w.name);
+        }
+      }
+    }
+  } catch {
+    workflows = [];
+  }
   try {
     // Only the workspace's own definitions are listed, so no auto-definition
     // directory (which is datastore-tier) is read.
-    models = (await new YamlDefinitionRepository(
+    const found = (await new YamlDefinitionRepository(
       workspacePath,
       undefined,
       undefined,
       false,
     ).findAllGlobal())
-      .map(({ definition, type }) => ({
+      .sort((a, b) => a.definition.name.localeCompare(b.definition.name));
+    modelCount = found.length;
+    found.splice(CONTENTS_LIMIT);
+    models = found.map(({ definition, type }) => {
+      return {
         name: definition.name,
         type: type.toString(),
-      }))
-      .sort((a, b) => a.name.localeCompare(b.name));
+        methods: Object.keys(definition.methodData),
+        ...(stepOf.has(definition.name)
+          ? { stepOf: stepOf.get(definition.name) }
+          : {}),
+      };
+    });
   } catch {
     models = [];
   }
-  try {
-    workflows = (await new YamlWorkflowRepository(workspacePath).findAll())
-      .map((w) => w.name)
-      .sort((a, b) => a.localeCompare(b));
-  } catch {
-    workflows = [];
-  }
   return {
-    models: models.length,
+    models: modelCount,
     workflows: workflows.length,
     modelList: models.slice(0, CONTENTS_LIMIT),
     workflowList: workflows.slice(0, CONTENTS_LIMIT),
+    ...(Object.keys(workflowInputs).length > 0 ? { workflowInputs } : {}),
   };
 }
 
@@ -570,6 +647,22 @@ async function statusOf(
   session: StartSession | null,
   signedIn?: SignedInState,
 ): Promise<StartStatus> {
+  const registry = await deps.registry.load();
+  const trusted = registry?.isTrusted(workspacePath) ?? false;
+  const listed = await listContents(workspacePath);
+  // the query is a swamp command in the workspace, which can load its own
+  // extension code, so it waits until the user trusts the workspace
+  const rows = deps.workspaceRows && trusted && listed.models > 0
+    ? await deps.workspaceRows(workspacePath)
+    : [];
+  const lastRuns = lastRunsByBehavior(rows);
+  const contents: StartContents = lastRuns.size === 0 ? listed : {
+    ...listed,
+    modelList: listed.modelList.map((m) => {
+      const last = lastRuns.get(m.name);
+      return last ? { ...m, lastRun: last } : m;
+    }),
+  };
   const status = buildStartStatus(
     workspacePath,
     session,
@@ -577,19 +670,51 @@ async function statusOf(
     deps.apiKeyFromEnv(),
     await deps.signals(),
     deps.os,
-    await listContents(workspacePath),
+    contents,
     await deps.repo.enrolledTools(workspacePath),
   );
-  const registry = await deps.registry.load();
+  const swampify = summariseSwampifyProgress(rows);
   const lastAgent = registry?.lastAgent();
   return {
     ...status,
     ...(await deps.isRunning(workspacePath) ? { alsoOpenElsewhere: true } : {}),
     tasks: await listTasks(deps, workspacePath),
-    trusted: registry?.isTrusted(workspacePath) ?? false,
+    trusted,
     ...(lastAgent !== undefined ? { lastAgent } : {}),
     canPickFolder: await canPickFolder(deps),
+    ...(await loadWorkProfile(deps)),
+    ...(swampify ? { swampify } : {}),
   };
+}
+
+async function loadWorkProfile(
+  deps: StartDeps,
+): Promise<{ workProfile?: string }> {
+  const text = await deps.workProfile?.load().catch(() => null);
+  return text ? { workProfile: text } : {};
+}
+
+/**
+ * What swamp is running in a workspace, for the page to name. The query is a
+ * swamp command in the workspace, which can load its own extension code, so a
+ * workspace not yet trusted reads as nothing running.
+ */
+export async function startActiveRuns(
+  deps: StartDeps,
+  workspacePath: string,
+): Promise<readonly WorkspaceActiveRun[]> {
+  if (deps.activeRuns === undefined) return [];
+  const registry = await deps.registry.load();
+  if (!(registry?.isTrusted(workspacePath) ?? false)) return [];
+  return await deps.activeRuns(workspacePath);
+}
+
+/** saves what the user said about their work; empty text removes it */
+export async function startSaveWorkProfile(
+  deps: StartDeps,
+  text: string,
+): Promise<void> {
+  await deps.workProfile?.save(normalizeWorkProfile(text));
 }
 
 /**
@@ -794,6 +919,8 @@ export interface StartSwampifyKickoffInput {
   readonly harness: string;
   /** handed to the user's own agent, so the harness need not be on PATH */
   readonly ownAgent?: boolean;
+  /** run beside the start page's own terminal, after consent given there */
+  readonly inPage?: boolean;
 }
 
 export interface CheckedSwampifyKickoff {
@@ -810,7 +937,11 @@ export async function startCheckSwampifyKickoff(
   // Built here so an oversized text is refused before a workspace opens.
   const task = StartTask.create(
     SwampifyKickoff.create(
-      { windowDays: input.windowDays, exclude: input.exclude ?? [] },
+      {
+        windowDays: input.windowDays,
+        exclude: input.exclude ?? [],
+        inPage: input.inPage === true,
+      },
       deps.os,
     ).render(),
     "swampify",
@@ -1626,6 +1757,14 @@ async function* prepareBrief(
       swampifyPageUrl: input.page
         ? swampifyPageUrl(input.page.origin, input.page.workspaceName)
         : null,
+      ...(deps.guidedFlow
+        ? {
+          guided: true,
+          ...(await loadWorkProfile(deps).then((p) =>
+            p.workProfile ? { aboutWork: p.workProfile } : {}
+          )),
+        }
+        : {}),
     }),
   );
   yield {
@@ -1639,7 +1778,13 @@ async function* prepareBrief(
 export async function* startLaunch(
   _ctx: LibSwampContext,
   deps: StartDeps,
-  input: { workspacePath: string; taskId: string; page?: StartPageAddress },
+  input: {
+    workspacePath: string;
+    taskId: string;
+    page?: StartPageAddress;
+    /** saved by this server's in-page kick-off, never read from the task */
+    inPage?: boolean;
+  },
 ): AsyncIterable<StartLaunchEvent> {
   try {
     yield { kind: "checking" };
@@ -1671,6 +1816,7 @@ export async function* startLaunch(
         session.task!.kind,
         sessionId,
         await sandboxWritableRoots(deps, harness, input.workspacePath),
+        input.inPage === true && deps.terminalLauncher.inPage === true,
       ),
       input.workspacePath,
     );
@@ -1853,6 +1999,12 @@ export async function* startResume(
     if (session.step !== "launched") {
       throw new UserError("This task hasn't been launched yet.");
     }
+    if (session.closed) {
+      throw new UserError(
+        "This task is closed. Reopen it first.",
+        "task_closed",
+      );
+    }
     const { harness, binaryPath, signedIn } = await prepareHarness(
       deps,
       session,
@@ -2027,6 +2179,135 @@ export async function* startOpenAgent(
   }
 }
 
+export interface StartTaskClosure {
+  readonly taskId: string;
+  readonly workspace: string;
+  readonly workspacePath: string;
+  readonly title: string;
+  readonly closedAt: string | null;
+}
+
+export type StartTaskClosureEvent =
+  | { kind: "completed"; data: StartTaskClosure }
+  | { kind: "error"; error: SwampError };
+
+export interface StartTaskClosureInput {
+  readonly taskId: string;
+  /** the start server's open workspace; the CLI leaves it out */
+  readonly workspacePath?: string;
+  readonly workspaceName?: string;
+}
+
+export function startCloseTask(
+  _ctx: LibSwampContext,
+  deps: StartDeps,
+  input: StartTaskClosureInput,
+): AsyncIterable<StartTaskClosureEvent> {
+  return setTaskClosed(deps, input, (s) => s.close(deps.now()));
+}
+
+export function startReopenTask(
+  _ctx: LibSwampContext,
+  deps: StartDeps,
+  input: StartTaskClosureInput,
+): AsyncIterable<StartTaskClosureEvent> {
+  return setTaskClosed(deps, input, (s) => s.reopen());
+}
+
+function setTaskClosed(
+  deps: StartDeps,
+  input: StartTaskClosureInput,
+  apply: (session: StartSession) => void,
+): AsyncIterable<StartTaskClosureEvent> {
+  return (async function* () {
+    try {
+      if (!START_TASK_ID_PATTERN.test(input.taskId)) {
+        throw new UserError(
+          `${JSON.stringify(input.taskId)} isn't a task id. ` +
+            "`swamp start status` lists each task's id.",
+          "invalid_task_id",
+        );
+      }
+      const { name, path } = await findTaskWorkspace(deps, input);
+      // A task from before per-task records is listed but not loadable
+      // until its workspace is converted, as opening it would do.
+      await migrateLegacyTasks(deps, path);
+      const session = await loadTask(deps, path, input.taskId);
+      apply(session);
+      await deps.sessions.save(session);
+      yield {
+        kind: "completed",
+        data: {
+          taskId: session.id,
+          workspace: name,
+          workspacePath: path,
+          title: session.task?.title() ?? "",
+          closedAt: session.closedAt ?? null,
+        },
+      };
+    } catch (error) {
+      yield errorEvent(error);
+    }
+  })();
+}
+
+async function findTaskWorkspace(
+  deps: StartDeps,
+  input: StartTaskClosureInput,
+): Promise<{ name: string; path: string }> {
+  const entries = (await loadWorkspaceRegistry(deps, { readOnly: true }))
+    .list();
+  if (input.workspacePath !== undefined) {
+    const path = input.workspacePath;
+    return {
+      name: entries.find((e) => e.path === path)?.name ?? basename(path),
+      path,
+    };
+  }
+  const wanted = input.workspaceName === undefined
+    ? undefined
+    : parseWorkspaceName(input.workspaceName);
+  const candidates = wanted === undefined
+    ? entries
+    : entries.filter((e) => e.name === wanted);
+  if (wanted !== undefined && candidates.length === 0) {
+    throw new UserError(
+      `No workspace named "${wanted}". \`swamp start status\` lists them.`,
+      "workspace_missing",
+    );
+  }
+  const holders = (await Promise.all(
+    candidates.map(async (entry) => {
+      try {
+        // A registered folder that is gone, not a repo or unreadable is
+        // skipped, as the workspace list does.
+        if (!await deps.repo.isRepo(entry.path)) return null;
+        const tasks = await deps.sessions.list(entry.path);
+        return tasks.some((t) => t.id === input.taskId) ? entry : null;
+      } catch {
+        return null;
+      }
+    }),
+  )).filter((e): e is NonNullable<typeof e> => e !== null);
+  if (holders.length === 0) {
+    throw new UserError(
+      `No task ${input.taskId} in ${
+        wanted === undefined ? "your workspaces" : wanted
+      }. \`swamp start status\` lists each task's id.`,
+      "task_missing",
+    );
+  }
+  if (holders.length > 1) {
+    throw new UserError(
+      `Task ${input.taskId} is in more than one workspace (${
+        holders.map((h) => h.name).join(", ")
+      }). Pick one with --workspace.`,
+      "task_ambiguous",
+    );
+  }
+  return { name: holders[0].name, path: holders[0].path };
+}
+
 export interface StartInspection {
   readonly signedIn: "signed_in" | "not_signed_in" | "blocked" | "unknown";
   readonly username?: string;
@@ -2135,6 +2416,19 @@ export function createStartDeps(options: {
   isRunning: (workspacePath: string) => Promise<boolean>;
   /** the page is served to other machines, so nothing opens on this screen */
   remoteBrowser?: boolean;
+  /** replaces the system terminal, e.g. with one embedded in the page */
+  terminalLauncher?: TerminalLauncher;
+  guidedFlow?: boolean;
+  prepareExtension?: (
+    workspacePath: string,
+    extension: string,
+  ) => Promise<boolean>;
+  workspaceRows?: (
+    workspacePath: string,
+  ) => Promise<readonly SwampifyProgressRow[]>;
+  activeRuns?: (
+    workspacePath: string,
+  ) => Promise<readonly WorkspaceActiveRun[]>;
 }): StartDeps {
   const service = new RepoService(options.version);
   const markers = new RepoMarkerRepository();
@@ -2168,10 +2462,40 @@ export function createStartDeps(options: {
       },
     },
     sessions: new StartSessionFileRepository(),
+    workProfile: {
+      load: async () => {
+        try {
+          return normalizeWorkProfile(
+            await Deno.readTextFile(
+              join(getSwampConfigDir(), WORK_PROFILE_FILE),
+            ),
+          ) || null;
+        } catch (error) {
+          if (error instanceof Deno.errors.NotFound) return null;
+          throw error;
+        }
+      },
+      save: async (text) => {
+        const path = join(getSwampConfigDir(), WORK_PROFILE_FILE);
+        if (text === "") {
+          await Deno.remove(path).catch(() => {});
+          return;
+        }
+        await ensureDir(getSwampConfigDir());
+        await atomicWriteTextFile(path, text + "\n", { mode: 0o600 });
+      },
+    },
     lookup: options.lookup ?? lookupExecutable,
-    terminalLauncher: createSystemTerminalLauncher({
-      remoteBrowser: options.remoteBrowser,
-    }),
+    ...(options.workspaceRows ? { workspaceRows: options.workspaceRows } : {}),
+    ...(options.activeRuns ? { activeRuns: options.activeRuns } : {}),
+    ...(options.guidedFlow ? { guidedFlow: true } : {}),
+    ...(options.prepareExtension
+      ? { prepareExtension: options.prepareExtension }
+      : {}),
+    terminalLauncher: options.terminalLauncher ??
+      createSystemTerminalLauncher({
+        remoteBrowser: options.remoteBrowser,
+      }),
     folderPicker: memoizedAvailability(
       createSystemFolderPicker({ remoteBrowser: options.remoteBrowser }),
     ),

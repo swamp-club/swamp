@@ -49,7 +49,7 @@ Internal data (evaluated definitions, data artifacts, outputs) lives in
 `.swamp/`:
 
 ```
-.swamp/definitions-evaluated/{normalized-type}/{name}.yaml
+.swamp/definitions-evaluated/{normalized-type}/{name}.yaml   # {model-id}.yaml on datastore format 3
 .swamp/data/{normalized-type}/{model-id}/{data-name}/{version}/raw
 .swamp/outputs/{normalized-type}/{model-id}/{output-id}.yaml
 ```
@@ -152,6 +152,11 @@ swamp behavior create aws/ec2/vpc my-vpc \
   --json
 ```
 
+Set tags with `--tag key=value` (repeatable), e.g. so a lifecycle's
+`select.tags` applies from the start. When `behavior run @type` creates the
+behavior, use `--definition-tag key=value`; its `--tag` tags the data produced.
+Neither changes an existing behavior: use `swamp behavior edit`.
+
 Use `${{ vault.get() }}` expressions for secrets — never resolve a secret and
 pass the literal value (see the [vault guide](../vault/guide.md) for details).
 Arguments can be literal or CEL expressions (bare tokens with `.` are
@@ -168,6 +173,8 @@ How a `--global-arg` value is typed (same parser as `--input`):
 
 - `key=value` passes a string.
 - `key:json=<json>` passes the JSON-parsed value: `'tags:json=["a","b"]'`.
+  Command line only: in YAML (step `inputs`, `--input-file`) write the value as
+  a mapping or list; a `key:json` key there is refused.
 - `key=@path` passes the file's contents verbatim, trailing newline included.
   `\@` gives a literal `@`; a scoped name such as `@scope/name` passes through.
 - At create, a string in a **top-level** field is coerced to the type the type's
@@ -280,6 +287,25 @@ methods:
 Inputs are provided at runtime with `--input` or `--input-file` and referenced
 in globalArguments using `${{ inputs.<name> }}` expressions.
 
+Inputs are checked against the same keywords as workflow inputs (`type`, `enum`,
+`const`, `pattern`, `minLength`, `maxLength`, `minimum`, `maximum`,
+`exclusiveMinimum`, `exclusiveMaximum`, and the array and object keywords)
+before the method runs, whether it runs through `behavior run` or a workflow
+step. `behavior run` checks every input it is given, with defaults applied. In a
+step, the check covers only the declared inputs that the definition reads as
+`inputs.<name>` for that method (its arguments, the global arguments, tags and
+other fields, but not other methods), from step inputs or workflow inputs; an
+input nothing reads is not checked, and neither is an author's own unresolved
+expression or a vault secret. A string joining supplied data to such an
+expression fails any constraint beyond `type: string`, since it cannot be
+checked until it resolves. The step delivers the value as given, so a numeric
+string passes a `number` or `integer` input only when it is exactly a finite
+number's text (`3`, not `3.0`, `0x5` or `NaN`; `3.9` passes `number` but not
+`integer`), and a number or boolean meets a `string` input as its text. See the
+workflow reference's Enforced Keywords. `behavior validate` fails a pattern that
+does not compile, a malformed bound or a default its own property refuses, and
+warns on keywords that are not enforced.
+
 **Factory pattern:** Use inputs to create multiple instances from one behavior
 definition — for **data reuse** (same schema, different parameters) and
 **concurrency** (separate instances hold separate locks, so long-running methods
@@ -302,6 +328,20 @@ then edit directly with the Edit tool, then validate with
 A stdin update whose `name` differs from the behavior being edited is refused.
 Add `--allow-rename` to rename on purpose; a name another behavior holds is
 refused either way.
+
+**One name, one behavior (datastore format 3).** A name is taken by any live
+behavior, including one that running a method by type created, so a behavior
+file cannot take such a name for itself. To take one over:
+
+- Same type: set the holder's `id` in your file. It keeps its data.
+- Another type: rename one of them, or free the name with
+  `swamp behavior delete <id>`, which also deletes that behavior's data.
+
+`swamp doctor datastores` lists names that two behaviors already share, renames
+that were cut off, and `models/` files left out for a held name, each with its
+fix. It also lists a behavior whose stored content is lost and that this
+checkout has no copy of: its name is not known, so another behavior may take it
+until the datastore's content is restored.
 
 ## Delete a Behavior
 
@@ -523,6 +563,11 @@ vault and reference it with `vault.get`. Otherwise run without the flag.
 `${{ env.X }}` stays an expression in the cache and resolves at runtime on each
 run, including replay; its value is never cached.
 
+**`--last-evaluated` after a rename, with an older swamp in the team.** If a
+behavior is evaluated under one name by any version, renamed, evaluated again by
+an older swamp, then renamed back, `--last-evaluated` replays the first
+evaluation. Run it once without the flag on a current swamp first.
+
 **Data versioning:** Running a method multiple times creates new data versions
 (v1, v2, ...), never overwrites. Each run's artifacts are preserved. Use
 `swamp data query 'modelName == "<model>" && name == "<data>" && version == <N>' --select content`
@@ -616,6 +661,15 @@ The central command is `swamp run`:
 | Execution history with duration/status      | `swamp behavior history search` |
 
 See `swamp help run history` for the full schema.
+
+`swamp behavior cancel` stops the whole process a run is in. Cancelling a run a
+`runModel` caller started stops the caller too, and any workflow run in that
+process; the command lists those runs first (`alsoStopped` in `--json`).
+Cancelling a run whose process already died also cancels the method runs it left
+running (`alsoCancelled`); any it could not settle, and that process's workflow
+runs, are listed for `swamp run doctor --fix` (`alsoLeft`). Run that rather than
+cancelling the left run's behavior, which would stop whichever live run holds
+its lock.
 
 ## Workflow Example
 

@@ -53,6 +53,7 @@ export interface ModelLeaseReleaseData {
   readonly behavior: LeaseBehavior;
   readonly lockKey: string;
   readonly released: boolean;
+  readonly queuedOffline?: number;
 }
 
 export interface ModelLeaseStatusData {
@@ -84,6 +85,7 @@ export interface ModelLeaseDeps {
     holdMs: number,
   ) => Promise<{ lease: ModelLeaseView; existing: boolean }>;
   readonly release: (lockKey: string) => Promise<boolean>;
+  readonly queuedOfflineUnder?: (lockKey: string) => Promise<number>;
   readonly list: () => Promise<readonly ModelLeaseView[]>;
   readonly now?: () => number;
 }
@@ -163,8 +165,18 @@ export async function* modelLeaseRelease(
         return;
       }
       const lockKey = deps.lockKeyOf(behavior);
+      // read first: the release forgets which lease they were queued under
+      const queuedOffline = await deps.queuedOfflineUnder?.(lockKey) ?? 0;
       const released = await deps.release(lockKey);
-      yield { kind: "completed", data: { behavior, lockKey, released } };
+      yield {
+        kind: "completed",
+        data: {
+          behavior,
+          lockKey,
+          released,
+          ...(released && queuedOffline > 0 ? { queuedOffline } : {}),
+        },
+      };
     })(),
   );
 }

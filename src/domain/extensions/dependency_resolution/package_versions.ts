@@ -20,8 +20,10 @@
 import {
   isPlainSemver,
   parseSpecifier,
+  specifierText,
   type UnauditedDependency,
 } from "@swamp-club/extension-scoring/dependency-audit";
+import { decodePackageSpecifier } from "./specifier.ts";
 
 export interface PackageVersion {
   specifier: string;
@@ -45,6 +47,11 @@ function jsrVersionIn(url: string, name: string): string | undefined {
   return url.slice(at + marker.length).split("/")[0] || undefined;
 }
 
+// keyed as push rewrites a target: decoded, and without the slash Deno writes after npm: or jsr:
+function versionKey(specifier: string): string {
+  return decodePackageSpecifier(specifier).replace(/^(npm|jsr):\//, "$1:");
+}
+
 function exactPackage(specifier: string, target: string): string | undefined {
   const parsed = parseSpecifier(specifier);
   if (!parsed) return undefined;
@@ -66,8 +73,9 @@ export function packageVersionsFromDenoInfo(json: unknown): PackageVersions {
   const versions: Record<string, PackageVersion> = {};
   for (const [from, to] of Object.entries(record(body.redirects))) {
     if (typeof to !== "string") continue;
-    const exact = exactPackage(from, to);
-    if (exact !== undefined) versions[from] = { specifier: exact };
+    const key = versionKey(from);
+    const exact = exactPackage(key, to);
+    if (exact !== undefined) versions[key] = { specifier: exact };
   }
   const modules = Array.isArray(body.modules) ? body.modules : [];
   for (const module of modules) {
@@ -76,12 +84,21 @@ export function packageVersionsFromDenoInfo(json: unknown): PackageVersions {
       const { code, type, npmPackage } = record(dep);
       if (typeof npmPackage !== "string") continue;
       for (const target of [code, type]) {
-        const specifier = record(target).specifier;
-        if (typeof specifier !== "string" || specifier in versions) continue;
+        const raw = record(target).specifier;
+        if (typeof raw !== "string") continue;
+        const specifier = versionKey(raw);
+        if (specifier in versions) continue;
         const exact = exactPackage(specifier, `npm:${npmPackage}`);
         if (exact !== undefined) versions[specifier] = { specifier: exact };
       }
     }
+  }
+  // push records what a dependency shipped as by its root, which a subpath alone would not key
+  for (const [key, version] of Object.entries(versions)) {
+    const parsed = parseSpecifier(key);
+    if (!parsed) continue;
+    const root = specifierText(parsed);
+    if (!(root in versions)) versions[root] = version;
   }
   return versions;
 }

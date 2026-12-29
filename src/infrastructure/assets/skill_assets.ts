@@ -60,6 +60,7 @@ const BUNDLED_SKILLS: SkillInfo[] = [
     name: "swamp",
   },
   { relativePath: "swamp/references/data/references/fields.md", name: "swamp" },
+  { relativePath: "swamp/references/data/references/joins.md", name: "swamp" },
   {
     relativePath: "swamp/references/data/references/output-shapes.md",
     name: "swamp",
@@ -71,6 +72,11 @@ const BUNDLED_SKILLS: SkillInfo[] = [
   { relativePath: "swamp/references/architecture/guide.md", name: "swamp" },
   { relativePath: "swamp/references/behavior/guide.md", name: "swamp" },
   { relativePath: "swamp/references/behavior/reference.md", name: "swamp" },
+  { relativePath: "swamp/references/behavior/lifecycles.md", name: "swamp" },
+  {
+    relativePath: "swamp/references/behavior/lifecycle-timers-triggers.md",
+    name: "swamp",
+  },
   {
     relativePath: "swamp/references/behavior/references/concurrency.md",
     name: "swamp",
@@ -119,6 +125,10 @@ const BUNDLED_SKILLS: SkillInfo[] = [
     name: "swamp",
   },
   {
+    relativePath: "swamp/references/workflow/references/design.md",
+    name: "swamp",
+  },
+  {
     relativePath: "swamp/references/workflow/references/direct-execution.md",
     name: "swamp",
   },
@@ -147,6 +157,10 @@ const BUNDLED_SKILLS: SkillInfo[] = [
   { relativePath: "swamp/references/repo/reference.md", name: "swamp" },
   {
     relativePath: "swamp/references/repo/references/ci-integration.md",
+    name: "swamp",
+  },
+  {
+    relativePath: "swamp/references/repo/references/migrate-v3.md",
     name: "swamp",
   },
   {
@@ -203,11 +217,24 @@ const BUNDLED_SKILLS: SkillInfo[] = [
     name: "swamp",
   },
   {
+    relativePath:
+      "swamp/references/extension/references/datastore/v3-support.md",
+    name: "swamp",
+  },
+  {
     relativePath: "swamp/references/extension/references/model/api.md",
     name: "swamp",
   },
   {
     relativePath: "swamp/references/extension/references/webhook/api.md",
+    name: "swamp",
+  },
+  {
+    relativePath: "swamp/references/extension/references/audit-sink/api.md",
+    name: "swamp",
+  },
+  {
+    relativePath: "swamp/references/extension/references/event-source/api.md",
     name: "swamp",
   },
   {
@@ -376,13 +403,24 @@ const BUNDLED_SKILLS: SkillInfo[] = [
     name: "swamp",
   },
   { relativePath: "swamp/references/serve/guide.md", name: "swamp" },
+  { relativePath: "swamp/references/serve/federation.md", name: "swamp" },
+  { relativePath: "swamp/references/serve/host.md", name: "swamp" },
+  { relativePath: "swamp/references/start/guide.md", name: "swamp" },
   { relativePath: "swamp/references/serve/team-mode.md", name: "swamp" },
+  {
+    relativePath: "swamp/references/serve/dashboard-theme.md",
+    name: "swamp",
+  },
   {
     relativePath: "swamp/references/share/guide.md",
     name: "swamp",
   },
   {
     relativePath: "swamp/references/share/reference.md",
+    name: "swamp",
+  },
+  {
+    relativePath: "swamp/references/share/references/control-plane.md",
     name: "swamp",
   },
   {
@@ -400,6 +438,36 @@ const BUNDLED_SKILLS: SkillInfo[] = [
   {
     relativePath: "swamp-getting-started/references/tracks.md",
     name: "swamp-getting-started",
+  },
+  { relativePath: "swamp/references/factory/guide.md", name: "swamp" },
+  {
+    relativePath: "swamp/references/factory/references/catalog.md",
+    name: "swamp",
+  },
+  {
+    relativePath: "swamp/references/factory/references/operations.md",
+    name: "swamp",
+  },
+  {
+    relativePath: "swamp/references/factory/references/process-and-stages.md",
+    name: "swamp",
+  },
+  {
+    relativePath: "swamp/references/factory/references/recipes.md",
+    name: "swamp",
+  },
+  {
+    relativePath: "swamp/references/factory/references/rules.md",
+    name: "swamp",
+  },
+  {
+    relativePath:
+      "swamp/references/factory/references/example-change-review.md",
+    name: "swamp",
+  },
+  {
+    relativePath: "swamp/references/factory/references/view-app.md",
+    name: "swamp",
   },
 ];
 

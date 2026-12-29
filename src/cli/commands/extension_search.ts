@@ -17,12 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { ExtensionSearchReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { relative } from "@std/path";
 import {
   createContext,
   type GlobalOptions,
-  interactiveOutputMode,
+  searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import {
   requireRepoMarker,
@@ -46,10 +48,26 @@ import {
   type ExtensionSearchDeps,
 } from "../../libswamp/extensions/search.ts";
 import { warnLegacyExtensionLayout } from "../../libswamp/extensions/layout.ts";
+import {
+  createMissingLookup,
+  versionDependencies,
+} from "../../libswamp/extensions/pull.ts";
+import { resolveExtensionInstallPolicy } from "../../libswamp/extensions/trust.ts";
 import { withManagedLockfileTransaction } from "../../libswamp/extensions/managed_lockfile_transaction.ts";
+import {
+  clearAfterPull,
+  findLocalEditsBeforePull,
+} from "../../libswamp/extensions/clear_superseded_local_entries.ts";
+import {
+  renderClearedLocalEntries,
+  renderLocalEditsOverwriteWarning,
+} from "../../presentation/renderers/extension_pull.ts";
 import { createExtensionSearchRenderer } from "../../presentation/renderers/extension_search.tsx";
 import { resolveUniqueLocalSkillsDirs } from "../../domain/repo/skill_dirs.ts";
-import { canonicalExtensionKinds } from "../../domain/repo/swamp_sources.ts";
+import {
+  canonicalExtensionKinds,
+  EXTENSION_CONTENT_TYPES,
+} from "../../domain/repo/swamp_sources.ts";
 import { DEFAULT_SWAMP_CLUB_URL } from "../../domain/auth/auth_credentials.ts";
 import { loadIdentity } from "../load_identity.ts";
 import { createExtensionRegistryLookup } from "../extension_registry_lookup.ts";
@@ -62,6 +80,7 @@ import {
 } from "../remote_run.ts";
 import type { ExtensionSearchResponse } from "../../serve/protocol.ts";
 import { createDefaultExtensionArchiveCache } from "../../infrastructure/persistence/extension_archive_cache.ts";
+import { transitionalLocalLockfilePath } from "../../infrastructure/persistence/installed_entries.ts";
 
 function resolveServerUrl(): string {
   return Deno.env.get("SWAMP_CLUB_URL") ?? DEFAULT_SWAMP_CLUB_URL;
@@ -69,6 +88,28 @@ function resolveServerUrl(): string {
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
+
+/** spellings accepted beside the registry's own names */
+const CONTENT_TYPE_SPELLINGS: ReadonlyMap<string, string> = new Map([
+  ["audit-sinks", "auditSinks"],
+  ["event-sources", "eventSources"],
+]);
+
+export function registryContentTypes(typed: readonly string[]): string[] {
+  const types = canonicalExtensionKinds(
+    typed.map((type) => CONTENT_TYPE_SPELLINGS.get(type) ?? type),
+  );
+  for (const type of types) {
+    if (!EXTENSION_CONTENT_TYPES.includes(type)) {
+      throw new UserError(
+        `Invalid content type: "${type}". Must be one of: ${
+          EXTENSION_CONTENT_TYPES.join(", ")
+        } (behaviors is accepted for models, audit-sinks for auditSinks, event-sources for eventSources)`,
+      );
+    }
+  }
+  return types;
+}
 
 export const extensionSearchCommand = withRemoteOptions(
   new Command()
@@ -86,7 +127,9 @@ export const extensionSearchCommand = withRemoteOptions(
     .option("--label <label:string>", "Filter by label", { collect: true })
     .option(
       "--content-type <contentType:string>",
-      "Filter by content type (behaviors or models, workflows, vaults, datastores, reports)",
+      `Filter by content type (behaviors or ${
+        EXTENSION_CONTENT_TYPES.join(", ")
+      })`,
       { collect: true },
     )
     .option(
@@ -119,6 +162,10 @@ export const extensionSearchCommand = withRemoteOptions(
       "swamp extension search --content-type behaviors",
     )
     .example(
+      "Find audit sinks for serve",
+      "swamp extension search --content-type audit-sinks",
+    )
+    .example(
       "Sort by newest",
       "swamp extension search --sort new",
     ),
@@ -137,26 +184,7 @@ export const extensionSearchCommand = withRemoteOptions(
   // the behavior spelling in the registry's model form, duplicates removed, so
   // both the registry and a serve see `models`.
   if (options.contentType !== undefined) {
-    options.contentType = canonicalExtensionKinds(
-      options.contentType as string[],
-    );
-  }
-
-  const validContentTypes = [
-    "models",
-    "workflows",
-    "vaults",
-    "datastores",
-    "reports",
-  ];
-  for (const ct of options.contentType ?? []) {
-    if (!validContentTypes.includes(ct)) {
-      throw new UserError(
-        `Invalid content type: "${ct}". Must be one of: ${
-          validContentTypes.join(", ")
-        } (behaviors is accepted for models)`,
-      );
-    }
+    options.contentType = registryContentTypes(options.contentType as string[]);
   }
 
   for (const ch of options.channel ?? []) {
@@ -206,8 +234,9 @@ export const extensionSearchCommand = withRemoteOptions(
           page: options.page,
         },
       },
+      ExtensionSearchReplySchema,
     );
-    const effectiveMode = interactiveOutputMode(ctx);
+    const effectiveMode = searchOutputMode(ctx).mode;
     // a remote search prints a plain list and never starts the picker.
     const renderer = createExtensionSearchRenderer(effectiveMode, {
       interactive: false,
@@ -227,7 +256,7 @@ export const extensionSearchCommand = withRemoteOptions(
   const identity = await loadIdentity();
   const serverUrl = resolveServerUrl();
   const client = new ExtensionApiClient(serverUrl, identity);
-  const effectiveMode = interactiveOutputMode(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
   const libCtx = createLibSwampContext();
 
   ctx.logger.debug`Searching extensions with query: ${query ?? "(none)"}`;
@@ -248,7 +277,9 @@ export const extensionSearchCommand = withRemoteOptions(
       ),
   };
 
-  const renderer = createExtensionSearchRenderer(effectiveMode);
+  const renderer = createExtensionSearchRenderer(effectiveMode, {
+    interactive: picker,
+  });
   await consumeStream(
     extensionSearch(
       libCtx,
@@ -313,13 +344,42 @@ export const extensionSearchCommand = withRemoteOptions(
       outputMode: ctx.outputMode,
       alreadyPulled: new Set(),
       depth: 0,
+      installPolicy: await resolveExtensionInstallPolicy(repoDir),
+      getVersionDependencies: versionDependencies(client, apiKey),
       archiveCache: createDefaultExtensionArchiveCache(),
+      findMissing: createMissingLookup(
+        repoDir,
+        lockfilePath,
+        transitionalLocalLockfilePath(repoDir, marker, lockfilePath),
+      ),
     };
 
+    renderLocalEditsOverwriteWarning(
+      await findLocalEditsBeforePull({
+        repoDir,
+        marker,
+        target: selected.name,
+        lockfileWrite,
+      }),
+      ctx.outputMode,
+    );
     // made against the datastore's lockfile and published as it lands.
-    await withManagedLockfileTransaction(
+    const result = await withManagedLockfileTransaction(
       createManagedLockfileTransaction(repoDir, marker, lockfileWrite),
       () => pullExtension({ name: selected.name, version: null }, pullCtx),
     );
+    // a failed clear leaves duplicates the shared entry wins on read
+    try {
+      renderClearedLocalEntries(
+        await clearAfterPull({ repoDir, marker, result, lockfileWrite }),
+        ctx.outputMode,
+      );
+    } catch (error) {
+      ctx.logger.warn`Could not tidy this checkout's own lockfile: ${
+        error instanceof Error ? error.message : String(error)
+      }`;
+    }
   }
 });
+
+withStdinJsonFallback(extensionSearchCommand);

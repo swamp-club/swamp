@@ -78,6 +78,11 @@ export class MockClub {
     | undefined;
   down = false;
   feedCursors: (string | null)[] = [];
+  /** stands in for swamp-club's return-to feature: features, returnTo, tokens */
+  features: string[] = ["return-to"];
+  returnTo = new Map<string, string>();
+  returnTokens = new Map<string, { token: string; redeemed: number }>();
+  redeemCalls = 0;
   #server: Deno.HttpServer<Deno.NetAddr>;
 
   constructor() {
@@ -116,7 +121,34 @@ export class MockClub {
               : {}),
           }, { status: 403 });
         }
-        if (path === "/capabilities") return Response.json({ version: 1 });
+        if (path === "/capabilities") {
+          return Response.json({ version: 1, features: this.features });
+        }
+        const redeem = path.match(/^\/(request-\d+)\/return-token$/);
+        if (redeem && req.method === "POST") {
+          this.redeemCalls++;
+          const { token } = JSON.parse(text) as { token: string };
+          const issued = this.returnTokens.get(redeem[1]);
+          if (issued === undefined || issued.token !== token) {
+            return Response.json({ valid: false, reason: "mismatch" });
+          }
+          issued.redeemed++;
+          if (issued.redeemed > 1) {
+            return Response.json({
+              valid: false,
+              reason: "used",
+              sub: this.identity?.sub ?? "",
+              approvedAt: new Date().toISOString(),
+              firstRedeemedAt: new Date().toISOString(),
+            });
+          }
+          return Response.json({
+            valid: true,
+            outcome: "approved",
+            sub: this.identity?.sub ?? "",
+            approvedAt: new Date().toISOString(),
+          });
+        }
         if (path === "/changes" && req.method === "GET") {
           const since = new URL(req.url).searchParams.get("since");
           this.feedCursors.push(since);
@@ -138,6 +170,10 @@ export class MockClub {
         }
         if (path === "" && req.method === "POST") {
           this.starts++;
+          const started = JSON.parse(text) as { returnTo?: string };
+          if (started.returnTo !== undefined) {
+            this.returnTo.set(`request-${this.starts}`, started.returnTo);
+          }
           return Response.json({
             requestId: `request-${this.starts}`,
             consentUrl: "http://club.test/link?code=consent-code-secret",
@@ -176,6 +212,29 @@ export class MockClub {
         return Response.json({ error: "not_found" }, { status: 404 });
       },
     );
+  }
+
+  /** what swamp-club's Approve sends the approver's browser to */
+  approveReturn(requestId: string): string {
+    const token = Array.from(
+      crypto.getRandomValues(new Uint8Array(32)),
+      (b) => b.toString(16).padStart(2, "0"),
+    ).join("");
+    this.returnTokens.set(requestId, { token, redeemed: 0 });
+    this.status = "approved";
+    const url = new URL(this.returnTo.get(requestId)!);
+    url.searchParams.set("link_request", requestId);
+    url.searchParams.set("outcome", "approved");
+    url.searchParams.set("return_token", token);
+    return url.toString();
+  }
+
+  denyReturn(requestId: string): string {
+    this.status = "denied";
+    const url = new URL(this.returnTo.get(requestId)!);
+    url.searchParams.set("link_request", requestId);
+    url.searchParams.set("outcome", "denied");
+    return url.toString();
   }
 
   get url(): string {

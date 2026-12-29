@@ -58,24 +58,43 @@ methods: # behavior methods the app may run
   - behavior: team-board # behavior name (`model:` also accepted)
     type: "@acme/board" # its type, pinned
     methods: [move_ticket, add_ticket] # required: only these may run
+  - type: "@acme/agent" # no behavior: any behavior of this type (platform "1.10")
+    methods: [run]
 ```
 
 Set `platform:` to the newest minor whose API the app uses: `1` covers
 `useRequest`, `useWorkflowRun`, `useSwamp` (with `navigate`) and the kit;
 `useMethodRun` needs `"1.1"`, `useDataChanges` `"1.2"`, `toast` `"1.3"`, the d3
-interaction and format modules `"1.4"`. `swamp app init` writes the minor of the
-swamp running it and `swamp app build` warns when the line is missing; an older
-swamp than the app needs refuses it rather than failing at load.
+interaction and format modules `"1.4"`, `federation:read` `"1.6"`, the
+`microphone` capability and `useAudioRecorder` `"1.7"`, `files:read` and
+`useRepoFile` `"1.8"`, `clipboard:write` and `useCopyText` `"1.9"`, a `methods:`
+entry with no behavior `"1.10"`, `useAppLink` `"1.11"`, requests held while the
+dashboard connects with the mock host's `connected` option `"1.12"`, and
+`downloads:write` and `useSaveFile` `"1.15"`. `swamp app init` writes the minor
+of the swamp running it and `swamp app build` warns when the line is missing; an
+older swamp than the app needs refuses it rather than failing at load.
 
-| Capability     | Allows                                                                                                    |
-| -------------- | --------------------------------------------------------------------------------------------------------- |
-| `runs:read`    | `workflow.run.search`, `workflow.run.summary`, `workflow.history.*`, `model.usage.summary`, `run.attach`  |
-| `data:read`    | `data.get`, `data.query`, `data.search`, `data.versions`, `model.output.search`, `data.subscribe`         |
-| `catalog:read` | `workflow.search`, `workflow.get`, `model.search`, `model.get`                                            |
-| `health:read`  | `useHealth()`                                                                                             |
-| `workers:read` | `worker.list`                                                                                             |
-| `run: [names]` | `workflow.run` for exactly those workflows                                                                |
-| `methods:`     | `model.method.run` of exactly the listed methods, on those behaviors, only while each has the pinned type |
+| Capability        | Allows                                                                                                    |
+| ----------------- | --------------------------------------------------------------------------------------------------------- |
+| `runs:read`       | `workflow.run.search`, `workflow.run.summary`, `workflow.history.*`, `model.usage.summary`, `run.attach`  |
+| `data:read`       | `data.get`, `data.query`, `data.search`, `data.versions`, `model.output.search`, `data.subscribe`         |
+| `catalog:read`    | `workflow.search`, `workflow.get`, `model.search`, `model.get`                                            |
+| `health:read`     | `useHealth()`                                                                                             |
+| `workers:read`    | `worker.list`                                                                                             |
+| `microphone`      | `useAudioRecorder()`: the dashboard records for the app (platform `"1.7"`)                                |
+| `files:read`      | `file.read`, `file.list` for repository paths the `files:` patterns match (platform `"1.8"`)              |
+| `clipboard:write` | `useCopyText()`: the dashboard copies text for the app after a click or key press (platform `"1.9"`)      |
+| `downloads:write` | `useSaveFile()`: the dashboard downloads a file after a click or key press (platform `"1.15"`)            |
+| `run: [names]`    | `workflow.run` for exactly those workflows                                                                |
+| `methods:`        | `model.method.run` of exactly the listed methods, on those behaviors, only while each has the pinned type |
+
+A `methods:` entry with no `behavior:` grants its methods on every behavior of
+its `type`, for an app that lists behaviors with `model.search` and cannot know
+their names. One such entry per type. An entry naming the requested behavior
+decides alone and is never widened by a type-wide entry, but it does not narrow
+one either: a request by id, or for an unlisted name, takes the type-wide entry.
+A method several type-wide entries list runs on a behavior of any of their
+types; serve refuses any other type.
 
 A request outside them is refused with `app_capability_denied`. Vault, access,
 audit and app-management requests are never available. Ask for the fewest: a new
@@ -129,6 +148,123 @@ run.steps["build/compile"]?.status;
   method runs: disable those controls there, and try write flows under
   `swamp serve --dashboard` or with `createMockHost`.
 
+## Record and play audio
+
+An app's frame cannot use the microphone itself, so the dashboard records for
+it. It needs `microphone` in `capabilities:` and platform `"1.7"`. The browser
+asks the viewer on the first recording, not before; the app draws its own
+recording UI.
+
+```tsx
+import { blobToBase64 } from "@swamp-club/app-sdk";
+import { useAudioRecorder, useMethodRun } from "@swamp-club/app-sdk/react";
+
+const recorder = useAudioRecorder(); // { supported, status, level, error, start, stop }
+const method = useMethodRun();
+
+// start() resolves when the recording ends: stop(), or the 5 min / 4 MB ceiling
+const clip = await recorder.start({ maxSeconds: 60 }); // { blob, mimeType, durationMs, ended }
+await method.run({
+  modelIdOrName: "voice-notes",
+  methodName: "transcribe",
+  inputs: { audio: await blobToBase64(clip.blob), mimeType: clip.mimeType },
+});
+
+// playback: an audio element plays blob:, data: and https: sources
+new Audio(URL.createObjectURL(clip.blob)).play();
+```
+
+- The behavior decodes the base64 and writes the bytes with
+  `context.createFileWriter()` under the clip's `mimeType` (webm/opus in
+  Chromium and Firefox, mp4 in Safari); never assume one format.
+- `start()` rejects with an `AudioRecordError` whose `status` is `denied` (no
+  capability, or the viewer refused), `unsupported` (an older dashboard, or one
+  not on HTTPS or localhost) or `error`.
+
+## Copy to the clipboard
+
+The frame cannot write the clipboard itself, so the dashboard copies for it. It
+needs `clipboard:write` in `capabilities:` and platform `"1.9"`.
+
+```tsx
+import { useCopyText } from "@swamp-club/app-sdk/react";
+
+const { copy, status, error, supported } = useCopyText();
+<Button onClick={() => copy(reference)}>
+  {status === "copied" ? "Copied" : "Copy reference"}
+</Button>;
+```
+
+- Call `copy()` straight from a click or key handler. A copy with no click or
+  key press in the app just before it (on load, on a timer, after a long await)
+  is refused as `no_action`.
+- Plain text only, up to 1,048,576 characters. Reading the clipboard is not
+  offered.
+- `copy()` resolves `true`, or `false` with `error.code` set: `denied` (no
+  capability), `no_action`, `too_large`, `unsupported` (an older dashboard) or
+  `failed` (the browser refused). `status` is `copied` for two seconds
+  (`useCopyText({ resetMs })`), then `idle`.
+
+## Offer a file to save
+
+The sandbox blocks downloads started in the frame (`<a download>` does nothing),
+so the dashboard starts them. It needs `downloads:write` in `capabilities:` and
+platform `"1.15"`.
+
+```tsx
+import { useSaveFile } from "@swamp-club/app-sdk/react";
+
+const { save, status, error, supported } = useSaveFile();
+<Button
+  onClick={() =>
+    save({ name: "fleet.cdx.json", data: JSON.stringify(sbom, null, 2) })}
+>
+  Download CycloneDX
+</Button>;
+```
+
+- Prepare the data first and call `save()` straight from a click or key handler.
+  With no click or key press just before it, or within a second of the last
+  download, it is refused as `no_action`.
+- `data` is a string (saved as UTF-8), `Uint8Array` or `ArrayBuffer`, up to 32
+  MiB. For several files, save one zip.
+- The name's extension sets the content type and must be json, csv, tsv, txt,
+  log, md, xml, yaml, yml, pdf, png, jpg, jpeg, webp, zip, gz, tgz, tar or xlsx.
+  Others, html and svg included, are `refused_name`.
+- `save()` resolves `true` once the browser has the file, or `false` with
+  `error.code` set: `denied` (no capability), `no_action`, `too_large`,
+  `refused_name`, `unsupported` (an older dashboard) or `failed`. The browser
+  never says whether the person kept it, so do not show "Saved".
+
+## Read repository files
+
+```yaml
+platform: "1.8"
+capabilities: [files:read]
+files: ["factories/**/*.yaml", "theme/**"] # relative to the repo root
+```
+
+```tsx
+import { useRepoFile, useRepoFiles } from "@swamp-club/app-sdk/react";
+const { file } = useRepoFile("factories/team.yaml"); // file?.text, file?.digest
+const font = useRepoFile("theme/inter.woff2", { as: "bytes" }); // font.file?.bytes
+const { files, truncated } = useRepoFiles(["theme/**"]); // path, size, mtime
+```
+
+- `*` and `?` stay in one segment, `**` spans folders. Changing a pattern sends
+  the app back for review.
+- Always refused: `.git`, `.swamp*` (including `.swamp.yaml`), root `vaults/`,
+  `.env*`, keys and certificates, paths leaving the repo, and symlinks that
+  point out or into `.git`. The list is a floor: never write a pattern that
+  covers a secret.
+- 2 MiB per read; text must be UTF-8, else read `as: "bytes"`. Load a font with
+  `new FontFace(name, bytes)` (the CSP blocks font URLs outside the app).
+- Poll with `useRepoFile(path, { pollMs: 5000 })`: it sends the last `digest` as
+  `ifDigest`, so an unchanged file costs no content. Off by default; serve
+  audits each read.
+- The viewer needs `read` on `access:swamp/repo-files` under serve; the local
+  dashboard needs nothing.
+
 ## Test
 
 ```ts
@@ -137,6 +273,7 @@ const host = createMockHost({
   app: { capabilities: ["data:read"] }, // refuses what this grant would
   responses: { "data.query": { data: { results: [], total: 0 } } },
   streams: { "workflow.run": [{ kind: "job_started", jobId: "build" }] },
+  // files: { "theme/a.css": "body{}" }, with files:read and files: in app
 });
 const { client } = await connectApp({}, host.port);
 ```
@@ -166,7 +303,11 @@ UI kit is types only, so test logic modules, not rendered kit components.
 - Keep `swampApp()` in `vite.config.ts` and do not set `base`; the app is served
   under a per-launch path.
 - Use `navigate(path)` and `path` from `useSwamp()` for deep links; there is no
-  router to install.
+  router to install. Render each view from `path` so browser Back works, and
+  pass `{ replace: true }` for redirects. Report an edited, unsaved form with
+  `useUnsavedChanges(dirty)` so the dashboard asks before it is lost. Put in-app
+  links on `useAppLink(path)`, never a bare `href`: the frame's own address
+  opens a broken page in a new tab.
 
 ## Enable and ship
 

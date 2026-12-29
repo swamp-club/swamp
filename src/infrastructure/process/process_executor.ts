@@ -17,12 +17,43 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import type { Logger } from "@logtape/logtape";
+import { getLogger, type Logger } from "@logtape/logtape";
 import type { SecretRedactor } from "../../domain/secrets/mod.ts";
 import { escapeLogTemplate } from "../logging/logger.ts";
+import {
+  ASYNC_QUEUE_SLICE_MS,
+  yieldToEventLoop,
+} from "../stream/async_queue.ts";
+import { pendingOutputBackpressure } from "../../domain/models/method_events.ts";
 import { shouldIsolateProcessGroup } from "./process_group_policy.ts";
 import { isProcessAlive } from "./process_kill.ts";
 import { attachProcessJob, type ProcessJob } from "./windows_job.ts";
+import { hasChildExited } from "../runtime/process.ts";
+import { swampPath } from "../persistence/paths.ts";
+import {
+  type SpooledStdout,
+  type StdoutSpoolOptions,
+  StdoutSpoolWriter,
+} from "./spooled_stdout.ts";
+import { Utf8StreamDecoder } from "../../domain/utf8_stream_decoder.ts";
+import type {
+  OutputMask,
+  OutputMaskMatcher,
+} from "../../domain/secrets/output_mask.ts";
+
+const spoolLogger = getLogger(["process", "stdout-spool"]);
+
+/** owned by the repo's .swamp, on the disk its data is stored on, never TMPDIR */
+export function stdoutSpoolDir(repoDir: string): string {
+  return swampPath(repoDir, "cache", "stdout-spool");
+}
+
+/** the resource attribute budget: past it a whole stdout is never kept in memory */
+export const STDOUT_SPOOL_PAST_BYTES = 16 * 1024 * 1024;
+
+export interface StdoutSpoolRequest extends StdoutSpoolOptions {
+  readonly pastBytes: number;
+}
 
 export interface ProcessExecutorOptions {
   command: string;
@@ -36,6 +67,8 @@ export interface ProcessExecutorOptions {
   timeoutMs?: number;
   logger?: Logger;
   redactor?: SecretRedactor;
+  /** masked in live lines and returned text; a spooled stdout is only checked */
+  outputMask?: OutputMask;
   onOutput?: (line: string, stream: "stdout" | "stderr") => void;
   signal?: AbortSignal;
   /**
@@ -51,6 +84,11 @@ export interface ProcessExecutorOptions {
    */
   normalizeCrlf?: boolean;
   attachJob?: (pid: number) => ProcessJob | undefined;
+  /**
+   * stdout past `pastBytes` goes to a file returned as `stdoutSpool`, with
+   * `stdout` empty; the caller disposes it, and every throw removes it
+   */
+  spoolStdout?: StdoutSpoolRequest;
 }
 
 export interface ProcessResult {
@@ -59,7 +97,12 @@ export interface ProcessResult {
   stdout: string;
   stderr: string;
   durationMs: number;
+  stdoutSpool?: SpooledStdout;
+  /** the spooled stdout holds a value of the output mask, still unmasked */
+  stdoutSpoolNeedsMask?: boolean;
 }
+
+type StreamedOutput = string | SpooledStdout;
 
 /**
  * on abort returns the output accumulated so far; with normalizeCrlf only a CR
@@ -70,20 +113,42 @@ export async function streamLines(
   stream: ReadableStream<Uint8Array>,
   onLine?: (line: string) => void,
   signal?: AbortSignal,
-  options: { normalizeCrlf?: boolean } = {},
+  options: Omit<StreamLinesOptions, "spool"> = {},
 ): Promise<string> {
+  return await streamOutput(stream, onLine, signal, options) as string;
+}
+
+export interface StreamLinesOptions {
+  normalizeCrlf?: boolean;
+  /** a consumer far behind on this output: the next chunk waits for it */
+  backpressure?: () => Promise<void> | undefined;
+  spool?: StdoutSpoolRequest;
+  maskMatcher?: OutputMaskMatcher;
+}
+
+/** as streamLines; output past `spool.pastBytes` comes back as a spool the caller disposes */
+export async function streamOutput(
+  stream: ReadableStream<Uint8Array>,
+  onLine?: (line: string) => void,
+  signal?: AbortSignal,
+  options: StreamLinesOptions = {},
+): Promise<StreamedOutput> {
   const reader = stream.getReader();
-  const decoder = new TextDecoder();
-  const lines: string[] = [];
+  let sliceStart = performance.now();
+  const decoder = new Utf8StreamDecoder();
+  // the output is kept as the bytes read and decoded once at the end, so no
+  // per-read strings outlive their lines
+  const output = new OutputBytes(
+    options.normalizeCrlf === true,
+    options.spool,
+  );
   // the unterminated line's pieces, joined once it ends: re-splitting a growing
   // buffer on every read is quadratic in a long line
   let open: string[] = [];
   const emit = (line: string) => {
-    const kept = options.normalizeCrlf && line.endsWith("\r")
-      ? line.slice(0, -1)
-      : line;
-    lines.push(kept);
-    onLine?.(kept);
+    onLine?.(
+      options.normalizeCrlf && line.endsWith("\r") ? line.slice(0, -1) : line,
+    );
   };
 
   const abortPromise = signal
@@ -107,26 +172,40 @@ export async function streamLines(
         : await reader.read();
       if (done) break;
 
-      const text = decoder.decode(value, { stream: true });
-      let start = 0;
-      for (
-        let end = text.indexOf("\n");
-        end !== -1;
-        end = text.indexOf("\n", start)
-      ) {
-        open.push(text.slice(start, end));
-        emit(open.join(""));
-        open = [];
-        start = end + 1;
+      const spooling = output.append(value);
+      if (spooling !== undefined) await spooling;
+      options.maskMatcher?.feed(value);
+      if (onLine) {
+        const text = decoder.decode(value);
+        let start = 0;
+        for (
+          let end = text.indexOf("\n");
+          end !== -1;
+          end = text.indexOf("\n", start)
+        ) {
+          open.push(text.slice(start, end));
+          emit(open.join(""));
+          open = [];
+          start = end + 1;
+        }
+        if (start < text.length) open.push(text.slice(start));
       }
-      if (start < text.length) open.push(text.slice(start));
+
+      // a full pipe's reads resolve without returning to the event loop, so
+      // the line work here would starve timers and I/O, a lease's renewal among them
+      const behind = options.backpressure?.();
+      if (behind !== undefined) await behind;
+      if (performance.now() - sliceStart >= ASYNC_QUEUE_SLICE_MS) {
+        await yieldToEventLoop();
+        sliceStart = performance.now();
+      }
     }
 
     const rest = open.join("");
-    if (rest) {
-      lines.push(rest);
-      onLine?.(rest);
-    }
+    if (rest) onLine?.(rest);
+  } catch (error) {
+    await output.discard();
+    throw error;
   } finally {
     try {
       await reader.cancel();
@@ -140,7 +219,184 @@ export async function streamLines(
     }
   }
 
-  return lines.join("\n");
+  return await output.finish();
+}
+
+/**
+ * past this no decode fits in a string, as each UTF-16 unit takes at most
+ * three bytes; the buffer reserves address space up to it, never memory
+ */
+const MAX_OUTPUT_BYTES = 3 * 2 ** 29;
+
+/**
+ * the bytes read, grown in place, with a CR before an LF dropped if asked;
+ * past a spool's threshold they go to its file instead
+ */
+class OutputBytes {
+  private buffer = new ArrayBuffer(0, {
+    maxByteLength: MAX_OUTPUT_BYTES,
+  });
+  private view = new Uint8Array(this.buffer);
+  private length = 0;
+  private overflowed = false;
+  private spool: StdoutSpoolWriter | undefined;
+  // kept back from the spool, so a CR before the next read's LF can still go
+  private held = 0;
+
+  constructor(
+    private readonly normalizeCrlf: boolean,
+    private spoolRequest?: StdoutSpoolRequest,
+  ) {}
+
+  append(chunk: Uint8Array): Promise<void> | undefined {
+    if (this.overflowed) return;
+    const needed = this.length + chunk.byteLength;
+    if (needed > MAX_OUTPUT_BYTES) {
+      this.overflowed = true;
+      return;
+    }
+    if (this.spool !== undefined) return this.appendToSpool(chunk);
+    if (needed > this.buffer.byteLength) {
+      this.buffer.resize(
+        Math.min(
+          MAX_OUTPUT_BYTES,
+          Math.max(needed, this.buffer.byteLength * 2),
+        ),
+      );
+      this.view = new Uint8Array(this.buffer);
+    }
+    this.length = appendNormalized(
+      this.view,
+      this.length,
+      chunk,
+      this.normalizeCrlf,
+    );
+    if (
+      this.spoolRequest !== undefined &&
+      this.length > this.spoolRequest.pastBytes
+    ) {
+      return this.startSpool(this.spoolRequest);
+    }
+  }
+
+  private async startSpool(request: StdoutSpoolRequest): Promise<void> {
+    let spool: StdoutSpoolWriter | undefined;
+    try {
+      spool = await StdoutSpoolWriter.create(request);
+      await spool.write(this.view.subarray(0, this.length - 1));
+    } catch (error) {
+      // the bytes are still in memory, so the output stays there as it did
+      // before it could be spooled
+      await spool?.discard().catch(() => {});
+      this.stopSpooling(error);
+      return;
+    }
+    this.spool = spool;
+    this.held = this.view[this.length - 1];
+    this.buffer = new ArrayBuffer(0, { maxByteLength: 0 });
+    this.view = new Uint8Array(this.buffer);
+  }
+
+  private async appendToSpool(chunk: Uint8Array): Promise<void> {
+    const out = new Uint8Array(chunk.byteLength + 1);
+    out[0] = this.held;
+    const end = appendNormalized(out, 1, chunk, this.normalizeCrlf);
+    try {
+      await this.spool!.write(out.subarray(0, end - 1));
+    } catch (error) {
+      await this.backToMemory(error);
+      this.append(chunk);
+      return;
+    }
+    this.length += end - 1;
+    this.held = out[end - 1];
+  }
+
+  /** the spooled bytes and the held one come back into memory, which keeps the rest */
+  private async backToMemory(error: unknown): Promise<void> {
+    const spool = this.spool!;
+    this.spool = undefined;
+    const spooled = await spool.recover();
+    this.buffer = new ArrayBuffer(spooled.length + 1, {
+      maxByteLength: MAX_OUTPUT_BYTES,
+    });
+    this.view = new Uint8Array(this.buffer);
+    this.view.set(spooled);
+    this.view[spooled.length] = this.held;
+    this.length = spooled.length + 1;
+    this.stopSpooling(error);
+  }
+
+  private stopSpooling(error: unknown): void {
+    this.spoolRequest = undefined;
+    spoolLogger.warn(
+      "Large stdout is kept in memory: its spool could not be written ({reason})",
+      { reason: error instanceof Error ? error.message : String(error) },
+    );
+  }
+
+  /** the LF ending the output is dropped, as joining its lines drops it */
+  text(): string {
+    // as joining an output too long for a string would
+    if (this.overflowed) throw new RangeError("Invalid string length");
+    // never flushed: a sequence cut off at the end is dropped
+    const text = new TextDecoder().decode(
+      this.view.subarray(0, this.length),
+      { stream: true },
+    );
+    return text.endsWith("\n") ? text.slice(0, -1) : text;
+  }
+
+  /** throws what text() would, having removed any spool */
+  async finish(): Promise<StreamedOutput> {
+    const spool = this.spool;
+    if (spool === undefined) return this.text();
+    if (this.overflowed) {
+      await spool.discard();
+      throw new RangeError("Invalid string length");
+    }
+    try {
+      await spool.write(Uint8Array.of(this.held));
+    } catch (error) {
+      await this.backToMemory(error);
+      return this.text();
+    }
+    return await spool.finish();
+  }
+
+  async discard(): Promise<void> {
+    await this.spool?.discard();
+  }
+}
+
+function appendNormalized(
+  view: Uint8Array,
+  length: number,
+  chunk: Uint8Array,
+  normalizeCrlf: boolean,
+): number {
+  if (!normalizeCrlf) {
+    view.set(chunk, length);
+    return length + chunk.byteLength;
+  }
+  let from = 0;
+  for (
+    let lf = chunk.indexOf(0x0a);
+    lf !== -1;
+    lf = chunk.indexOf(0x0a, lf + 1)
+  ) {
+    view.set(chunk.subarray(from, lf), length);
+    length += lf - from;
+    // a CR is one byte and ends any sequence it interrupts, so dropping its
+    // byte decodes as dropping it from the text
+    if (length > 0 && view[length - 1] === 0x0d) {
+      length--;
+    }
+    view[length++] = 0x0a;
+    from = lf + 1;
+  }
+  view.set(chunk.subarray(from), length);
+  return length + chunk.byteLength - from;
 }
 
 const PIPE_DRAIN_GRACE_MS = 5000;
@@ -163,15 +419,17 @@ interface Spawned {
   job?: ProcessJob;
 }
 
-const liveProcessGroups = new Set<number>();
+const liveProcessGroups = new Map<number, "running" | "terminating">();
 let unloadListenerInstalled = false;
 
 /**
  * runs on unload, which fires on Deno.exit, so no isolated process group
- * outlives swamp
+ * outlives swamp; a command that exited on its own is spared, but a group being
+ * terminated is not, as its leader can be gone before a member ignoring SIGTERM
  */
 export function killLiveProcessGroups(): void {
-  for (const pgid of liveProcessGroups) {
+  for (const [pgid, state] of liveProcessGroups) {
+    if (state === "running" && hasChildExited(pgid)) continue;
     try {
       Deno.kill(-pgid, "SIGKILL");
     } catch { /* group already gone */ }
@@ -184,7 +442,7 @@ function trackProcessGroup(pgid: number): void {
     globalThis.addEventListener("unload", killLiveProcessGroups);
     unloadListenerInstalled = true;
   }
-  liveProcessGroups.add(pgid);
+  liveProcessGroups.set(pgid, "running");
 }
 
 /**
@@ -219,8 +477,10 @@ function createTerminator(
       return status;
     }),
     terminate: () => {
-      if (exited) return;
-      running ??= terminateProcess(child, mode, graceMs, job);
+      if (exited || running) return;
+      // `exited` lags the exit itself, so the kernel is asked before signalling.
+      if (hasChildExited(child.pid)) return;
+      running = terminateProcess(child, mode, graceMs, job);
     },
     settled: () => running ?? Promise.resolve(),
   };
@@ -267,6 +527,7 @@ async function terminateProcess(
 }
 
 async function terminateGroup(pgid: number, graceMs: number): Promise<void> {
+  liveProcessGroups.set(pgid, "terminating");
   try {
     Deno.kill(-pgid, "SIGTERM");
   } catch {
@@ -379,7 +640,10 @@ export async function executeProcess(
     ? "tree"
     : "child";
   const graceMs = options.killGraceMs ?? KILL_GRACE_MS;
-  const lineOptions = { normalizeCrlf: options.normalizeCrlf === true };
+  const lineOptions = {
+    normalizeCrlf: options.normalizeCrlf === true,
+    backpressure: () => pendingOutputBackpressure(options.logger),
+  };
 
   const command = new Deno.Command(options.command, commandOptions);
   const attachJob = options.attachJob ?? attachProcessJob;
@@ -403,7 +667,14 @@ export async function executeProcess(
     liveProcessGroups.delete(child.pid);
   };
 
-  let stdout: string;
+  const maskMatcher = options.outputMask?.matcher();
+  const stdoutOptions = {
+    ...lineOptions,
+    spool: options.spoolStdout,
+    maskMatcher,
+  };
+
+  let stdout: StreamedOutput;
   let stderr: string;
   let exitCode: number;
 
@@ -420,33 +691,14 @@ export async function executeProcess(
       pipeAbort.abort();
     };
 
-    const redact = (line: string) =>
-      options.redactor?.hasSecrets ? options.redactor.redact(line) : line;
-
-    let stdoutOnLine: ((line: string) => void) | undefined;
-    let stderrOnLine: ((line: string) => void) | undefined;
-
-    if (options.logger) {
-      const logger = options.logger;
-      const onOutput = options.onOutput;
-      stdoutOnLine = (line: string) => {
-        const redacted = redact(line);
-        if (onOutput) onOutput(redacted, "stdout");
-        logger.info(escapeLogTemplate(redacted));
-      };
-      stderrOnLine = (line: string) => {
-        const redacted = redact(line);
-        if (onOutput) onOutput(redacted, "stderr");
-        logger.warn(escapeLogTemplate(redacted));
-      };
-    }
+    const { stdoutOnLine, stderrOnLine } = outputLineCallbacks(options);
 
     // Start pipe reading immediately (prevents buffer deadlock)
-    const stdoutPromise = streamLines(
+    const stdoutPromise = streamOutput(
       process.stdout,
       stdoutOnLine,
       pipeAbort.signal,
-      lineOptions,
+      stdoutOptions,
     );
     const stderrPromise = streamLines(
       process.stderr,
@@ -454,6 +706,10 @@ export async function executeProcess(
       pipeAbort.signal,
       lineOptions,
     );
+    // awaited only once the child exits, so a reader failing first must not
+    // be reported unhandled before then
+    stdoutPromise.catch(() => {});
+    stderrPromise.catch(() => {});
 
     let timedOut = false;
     const timeoutId = setTimeout(() => {
@@ -495,104 +751,115 @@ export async function executeProcess(
         clearTimeout(graceTimeout);
       }
     } catch (err) {
-      await Promise.all([
-        stdoutPromise.catch(() => {}),
-        stderrPromise.catch(() => {}),
-      ]);
+      await disposeSettled([stdoutPromise, stderrPromise]);
       throw err;
     } finally {
       clearTimeout(timeoutId);
       detachAbort();
       await release(process, terminator);
     }
-  } else if (options.logger) {
-    const spawned = spawn();
-    const process = spawned.child;
-    const terminator = createTerminator(spawned, mode, graceMs);
-    const pipeAbort = new AbortController();
-
-    const detachAbort = onSignalAbort(options.signal, () => {
-      terminator.terminate();
-      pipeAbort.abort();
-    });
-
-    try {
-      const logger = options.logger;
-      const redact = (line: string) =>
-        options.redactor?.hasSecrets ? options.redactor.redact(line) : line;
-      const onOutput = options.onOutput;
-      const [stdoutResult, stderrResult, status] = await Promise.all([
-        streamLines(
-          process.stdout,
-          (line) => {
-            const redacted = redact(line);
-            if (onOutput) onOutput(redacted, "stdout");
-            logger.info(escapeLogTemplate(redacted));
-          },
-          pipeAbort.signal,
-          lineOptions,
-        ),
-        streamLines(
-          process.stderr,
-          (line) => {
-            const redacted = redact(line);
-            if (onOutput) onOutput(redacted, "stderr");
-            logger.warn(escapeLogTemplate(redacted));
-          },
-          pipeAbort.signal,
-          lineOptions,
-        ),
-        terminator.status,
-      ]);
-
-      stdout = stdoutResult;
-      stderr = stderrResult;
-      exitCode = status.code;
-    } finally {
-      detachAbort();
-      await release(process, terminator);
-    }
-
-    if (options.signal?.aborted) {
-      throw new DOMException("The operation was aborted.", "AbortError");
-    }
   } else {
     const spawned = spawn();
     const process = spawned.child;
     const terminator = createTerminator(spawned, mode, graceMs);
     const pipeAbort = new AbortController();
-
-    const detachAbort = onSignalAbort(options.signal, () => {
+    const stop = () => {
       terminator.terminate();
       pipeAbort.abort();
-    });
+    };
 
+    const detachAbort = onSignalAbort(options.signal, stop);
+
+    const { stdoutOnLine, stderrOnLine } = outputLineCallbacks(options);
+
+    const stdoutPromise = streamOutput(
+      process.stdout,
+      stdoutOnLine,
+      pipeAbort.signal,
+      stdoutOptions,
+    );
+    const stderrPromise = streamLines(
+      process.stderr,
+      stderrOnLine,
+      pipeAbort.signal,
+      lineOptions,
+    );
     try {
       const [stdoutResult, stderrResult, status] = await Promise.all([
-        streamLines(process.stdout, undefined, pipeAbort.signal, lineOptions),
-        streamLines(process.stderr, undefined, pipeAbort.signal, lineOptions),
+        stdoutPromise,
+        stderrPromise,
         terminator.status,
       ]);
       stdout = stdoutResult;
       stderr = stderrResult;
       exitCode = status.code;
+    } catch (error) {
+      // the reader still running may yet return a spool, which is removed
+      stop();
+      await disposeSettled([stdoutPromise, stderrPromise]);
+      throw error;
     } finally {
       detachAbort();
       await release(process, terminator);
     }
 
     if (options.signal?.aborted) {
+      await disposeSettled([stdout]);
       throw new DOMException("The operation was aborted.", "AbortError");
     }
   }
 
   const durationMs = Date.now() - startTime;
+  const mask = (text: string) => options.outputMask?.mask(text) ?? text;
 
   return {
     exitCode,
     success: exitCode === 0,
-    stdout,
-    stderr,
+    stdout: typeof stdout === "string" ? mask(stdout) : "",
+    stderr: mask(stderr),
     durationMs,
+    ...(typeof stdout === "string" ? {} : {
+      stdoutSpool: stdout,
+      ...(maskMatcher?.matched ? { stdoutSpoolNeedsMask: true } : {}),
+    }),
   };
+}
+
+function outputLineCallbacks(options: ProcessExecutorOptions): {
+  stdoutOnLine?: (line: string) => void;
+  stderrOnLine?: (line: string) => void;
+} {
+  const logger = options.logger;
+  if (!logger) return {};
+  const outputMask = options.outputMask;
+  const hide = (line: string) => {
+    const redacted = options.redactor?.hasSecrets
+      ? options.redactor.redact(line)
+      : line;
+    return outputMask ? outputMask.mask(redacted) : redacted;
+  };
+  const onOutput = options.onOutput;
+  return {
+    stdoutOnLine: (line) => {
+      const hidden = hide(line);
+      if (onOutput) onOutput(hidden, "stdout");
+      logger.info(escapeLogTemplate(hidden));
+    },
+    stderrOnLine: (line) => {
+      const hidden = hide(line);
+      if (onOutput) onOutput(hidden, "stderr");
+      logger.warn(escapeLogTemplate(hidden));
+    },
+  };
+}
+
+/** waits for every reader, so no spool is created after this returns, and removes any */
+async function disposeSettled(
+  outputs: readonly (StreamedOutput | Promise<StreamedOutput>)[],
+): Promise<void> {
+  for (const result of await Promise.allSettled(outputs)) {
+    if (result.status === "fulfilled" && typeof result.value !== "string") {
+      await result.value[Symbol.asyncDispose]();
+    }
+  }
 }

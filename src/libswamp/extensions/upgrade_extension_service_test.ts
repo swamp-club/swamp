@@ -131,6 +131,7 @@ function makeInstallContext(
     skillsDirs: [join(repoDir, ".claude", "skills")],
     repoDir,
     force: false,
+    installPolicy: null,
     alreadyPulled: new Set(),
     depth: 0,
   };

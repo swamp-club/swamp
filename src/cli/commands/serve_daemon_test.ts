@@ -21,6 +21,7 @@ import {
   assert,
   assertEquals,
   assertNotEquals,
+  assertStringIncludes,
   assertThrows,
 } from "@std/assert";
 import { isAbsolute, join, resolve } from "@std/path";
@@ -29,7 +30,13 @@ import {
   collectServeExtraArgs,
   validateServeDaemonArgs,
 } from "./serve.ts";
+import { daemonCommand } from "./serve_daemon.ts";
+import {
+  daemonOAuthEnvWarnings,
+  daemonStopTimeoutWarnings,
+} from "./serve_startup_settings.ts";
 import { UserError } from "../../domain/errors.ts";
+import type { ServeAuthConfig } from "../../domain/access/serve_auth_config.ts";
 import {
   getSwampConfigDir,
   getSwampDataDir,
@@ -112,6 +119,18 @@ Deno.test("collectServeExtraArgs: includes OAuth flags", () => {
 Deno.test("collectServeExtraArgs: includes --trust-proxy", () => {
   const args = collectServeExtraArgs({ trustProxy: true });
   assertEquals(args, ["--trust-proxy"]);
+});
+
+Deno.test("collectServeExtraArgs: passes an explicit --trusted-proxy-hops, the default included, so it overrides serve.yaml", () => {
+  assertEquals(
+    collectServeExtraArgs({ trustProxy: true, trustedProxyHops: 2 }),
+    ["--trust-proxy", "--trusted-proxy-hops", "2"],
+  );
+  assertEquals(
+    collectServeExtraArgs({ trustProxy: true, trustedProxyHops: 1 }),
+    ["--trust-proxy", "--trusted-proxy-hops", "1"],
+  );
+  assertEquals(collectServeExtraArgs({ trustProxy: true }), ["--trust-proxy"]);
 });
 
 Deno.test("collectServeExtraArgs: includes --ws-idle-timeout", () => {
@@ -492,4 +511,253 @@ Deno.test("validateServeDaemonArgs: accepts a valid token-mode argument set", as
     assertEquals(settings.maxConcurrentRuns, 4);
     return Promise.resolve();
   });
+});
+
+function oauthOptions(
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return enableOptions({
+    authMode: "oauth",
+    admins: "user:alice",
+    allowedCollectives: "acme",
+    ...overrides,
+  });
+}
+
+Deno.test("validateServeDaemonArgs: refuses an OAuth client secret file without a client id, without reading it", async () => {
+  await withTempDir((repoDir) => {
+    assertThrows(
+      () =>
+        validateServeDaemonArgs(
+          oauthOptions({
+            oauthClientSecretFile: join(repoDir, "not-mounted-yet"),
+          }),
+          repoDir,
+          NO_UNIT_ENV,
+        ),
+      UserError,
+      "--oauth-client-secret-file was given without a client id",
+    );
+    return Promise.resolve();
+  });
+});
+
+Deno.test("validateServeDaemonArgs: refuses a secret file even when the shell sets SWAMP_OAUTH_CLIENT_ID", async () => {
+  await withTempDir((repoDir) => {
+    withMockedEnv({ SWAMP_OAUTH_CLIENT_ID: "client-1" }, () => {
+      assertThrows(
+        () =>
+          validateServeDaemonArgs(
+            oauthOptions({ oauthClientSecretFile: "secret" }),
+            repoDir,
+            NO_UNIT_ENV,
+          ),
+        UserError,
+        "(SWAMP_OAUTH_CLIENT_ID in this shell is not passed to the service)",
+      );
+    });
+    return Promise.resolve();
+  });
+});
+
+Deno.test("validateServeDaemonArgs: accepts an OAuth client secret file with a client id flag", async () => {
+  await withTempDir((repoDir) => {
+    const settings = validateServeDaemonArgs(
+      oauthOptions({
+        oauthClientId: "client-1",
+        oauthClientSecretFile: join(repoDir, "not-mounted-yet"),
+      }),
+      repoDir,
+      NO_UNIT_ENV,
+    );
+    assertEquals(settings.authConfig.oauthClientId, "client-1");
+    return Promise.resolve();
+  });
+});
+
+Deno.test("validateServeDaemonArgs: accepts an OAuth client secret file with a client id from serve.yaml", async () => {
+  await withTempDir(async (repoDir) => {
+    await Deno.mkdir(join(repoDir, ".swamp"));
+    await Deno.writeTextFile(
+      join(repoDir, ".swamp", "serve.yaml"),
+      "auth:\n  oauth-client-id: client-from-yaml\n",
+    );
+    const settings = validateServeDaemonArgs(
+      oauthOptions({ oauthClientSecretFile: "secret" }),
+      repoDir,
+      NO_UNIT_ENV,
+    );
+    assertEquals(settings.authConfig.oauthClientId, "client-from-yaml");
+  });
+});
+
+Deno.test("validateServeDaemonArgs: leaves a secret file alone outside oauth mode", async () => {
+  await withTempDir((repoDir) => {
+    const settings = validateServeDaemonArgs(
+      enableOptions({
+        authMode: "token",
+        admins: "user:alice",
+        oauthClientSecretFile: "secret",
+      }),
+      repoDir,
+      NO_UNIT_ENV,
+    );
+    assertEquals(settings.authConfig.mode, "token");
+    return Promise.resolve();
+  });
+});
+
+function oauthAuthConfig(mode: "oauth" | "token" = "oauth"): ServeAuthConfig {
+  return {
+    mode,
+    admins: ["user:alice"],
+    allowedCollectives: ["acme"],
+    allowedUsers: [],
+    oauthProvider: "https://swamp-club.com",
+    groupsField: "collectives",
+    restrictedModelTypes: [],
+    restrictedCommands: [],
+    approveRequiresExplicitGrant: false,
+    signalRequiresExplicitGrant: false,
+    tagRequiresExplicitGrant: false,
+    stepsRequireExplicitGrant: false,
+  };
+}
+
+function lookupFrom(env: Record<string, string>) {
+  return (name: string): string | undefined => env[name];
+}
+
+Deno.test("daemonOAuthEnvWarnings: warns for each OAuth client variable the unit will not receive, naming no value", () => {
+  const warnings = daemonOAuthEnvWarnings(
+    lookupFrom({
+      SWAMP_OAUTH_CLIENT_ID: "client-value-1",
+      SWAMP_OAUTH_CLIENT_SECRET_FILE: "/run/secret-value-2",
+      SWAMP_OAUTH_CLIENT_SECRET: "secret-value-3",
+    }),
+    {},
+    oauthAuthConfig(),
+  );
+  assertEquals(warnings, [
+    "SWAMP_OAUTH_CLIENT_ID is set in this shell but is not passed to the daemon, which takes this setting only from --oauth-client-id or auth.oauth-client-id in serve.yaml.",
+    "SWAMP_OAUTH_CLIENT_SECRET_FILE is set in this shell but is not passed to the daemon, which takes this setting only from --oauth-client-secret-file.",
+    "SWAMP_OAUTH_CLIENT_SECRET is set in this shell but is not passed to the daemon, which takes this setting only from --oauth-client-secret-file.",
+  ]);
+  for (const warning of warnings) {
+    assert(!/value-\d/.test(warning), warning);
+  }
+});
+
+Deno.test("daemonOAuthEnvWarnings: no warning when the flag is given, the variable is blank, or the mode is not oauth", () => {
+  const env = lookupFrom({
+    SWAMP_OAUTH_CLIENT_ID: "client-1",
+    SWAMP_OAUTH_CLIENT_SECRET: "secret",
+  });
+  const oauth = oauthAuthConfig();
+  assertEquals(
+    daemonOAuthEnvWarnings(
+      env,
+      { oauthClientId: "client-1", oauthClientSecretFile: "secret-file" },
+      oauth,
+    ),
+    [],
+  );
+  assertEquals(
+    daemonOAuthEnvWarnings(
+      lookupFrom({
+        SWAMP_OAUTH_CLIENT_ID: "  ",
+        SWAMP_OAUTH_CLIENT_SECRET: "",
+      }),
+      {},
+      oauth,
+    ),
+    [],
+  );
+  assertEquals(
+    daemonOAuthEnvWarnings(env, {}, oauthAuthConfig("token")),
+    [],
+  );
+});
+
+Deno.test("daemonOAuthEnvWarnings: the shell's client id warns only when serve.yaml names a different one", () => {
+  const env = lookupFrom({ SWAMP_OAUTH_CLIENT_ID: "client-1" });
+  assertEquals(
+    daemonOAuthEnvWarnings(env, {}, {
+      ...oauthAuthConfig(),
+      oauthClientId: "client-1",
+    }),
+    [],
+  );
+  assertEquals(
+    daemonOAuthEnvWarnings(env, {}, {
+      ...oauthAuthConfig(),
+      oauthClientId: "client-2",
+    }).length,
+    1,
+  );
+});
+
+Deno.test("daemonStopTimeoutWarnings: warns on macOS for a drain launchd would cut short", () => {
+  const [warning, ...rest] = daemonStopTimeoutWarnings(35_001, "darwin");
+  assertEquals(rest, []);
+  assertStringIncludes(warning, "35.001 s");
+  assertStringIncludes(warning, "launchd kills a stopping daemon after 60 s");
+  assertStringIncludes(warning, "35 s or less");
+});
+
+Deno.test("daemonStopTimeoutWarnings: no warning for a drain that fits, including 0", () => {
+  for (const drainMs of [0, 30_000, 35_000]) {
+    assertEquals(daemonStopTimeoutWarnings(drainMs, "darwin"), []);
+  }
+});
+
+Deno.test("daemonStopTimeoutWarnings: warns on Windows for a drain the supervisor would cut short", () => {
+  const [warning, ...rest] = daemonStopTimeoutWarnings(35_001, "windows");
+  assertEquals(rest, []);
+  assertStringIncludes(
+    warning,
+    "the Windows daemon supervisor ends a stopping daemon after 60 s",
+  );
+  assertStringIncludes(warning, "35 s or less");
+  assertEquals(daemonStopTimeoutWarnings(35_000, "windows"), []);
+});
+
+Deno.test("daemonStopTimeoutWarnings: never warns where launchd is not the service manager", () => {
+  assertEquals(daemonStopTimeoutWarnings(600_000, "linux"), []);
+});
+
+Deno.test("collectServeExtraArgs: includes --allow-cleartext-advertise", () => {
+  assertEquals(
+    collectServeExtraArgs({ allowCleartextAdvertise: true }),
+    ["--allow-cleartext-advertise"],
+  );
+});
+
+Deno.test("validateServeDaemonArgs: a plain-http advertise address off loopback is refused unless allowed", async () => {
+  await withTempDir((repoDir) => {
+    assertThrows(
+      () =>
+        validateServeDaemonArgs(
+          enableOptions({ advertiseAddress: "http://10.0.0.5:9090" }),
+          repoDir,
+          NO_UNIT_ENV,
+        ),
+      UserError,
+      "allow-cleartext-advertise: true",
+    );
+    validateServeDaemonArgs(
+      enableOptions({
+        advertiseAddress: "http://10.0.0.5:9090",
+        allowCleartextAdvertise: true,
+      }),
+      repoDir,
+      NO_UNIT_ENV,
+    );
+    return Promise.resolve();
+  });
+});
+
+Deno.test("daemonCommand: enable declares --allow-cleartext-advertise", () => {
+  const enable = daemonCommand.getCommand("enable");
+  assert(enable?.getOption("allow-cleartext-advertise") !== undefined);
 });

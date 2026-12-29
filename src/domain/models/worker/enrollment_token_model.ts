@@ -34,6 +34,7 @@ import {
 import { generateOpaqueToken } from "../../remote/session_credential.ts";
 import { timingSafeEqual } from "../../crypto/timing_safe_equal.ts";
 import { isSecretNotFoundError } from "../../vaults/secret_not_found_error.ts";
+import { boundedRecord } from "../../untrusted_parse.ts";
 
 export const ENROLLMENT_TOKEN_MODEL_TYPE = ModelType.create(
   "swamp/enrollment-token",
@@ -58,6 +59,101 @@ export const MaxEnrollmentsSchema = z.union([
 ]);
 
 export type MaxEnrollments = z.infer<typeof MaxEnrollmentsSchema>;
+
+/** labels as an operator writes them at mint: `key=value`, so a key holds no '=' */
+// a record schema skips an own __proto__ key without an error, binding nothing,
+// so the raw object is checked before it is parsed
+export const TokenLabelsSchema = z.custom<Record<string, unknown>>(
+  (input) =>
+    typeof input !== "object" || input === null ||
+    !Object.hasOwn(input, "__proto__"),
+  { message: "'__proto__' is a reserved label key", abort: true },
+).pipe(boundedRecord(
+  z.string().min(1).regex(/^[^=]+$/, "a label key cannot contain '='"),
+  z.string().min(1),
+));
+
+/** what decides a worker's labels; a fleet token's name doubles as its automatic fleet label */
+export interface TokenLabelSource {
+  name: string;
+  maxEnrollments: MaxEnrollments;
+  labels?: Readonly<Record<string, string>>;
+}
+
+export type WorkerLabelRefusal =
+  | { reason: "bound"; key: string; boundValue: string }
+  | { reason: "reserved"; key: string; suppliedValue?: string };
+
+function boundLabels(
+  token: TokenLabelSource,
+): Readonly<Record<string, string>> {
+  return token.labels ?? {};
+}
+
+function automaticFleetLabel(token: TokenLabelSource): Record<string, string> {
+  return token.maxEnrollments !== 1 &&
+      !Object.hasOwn(boundLabels(token), "fleet")
+    ? { fleet: token.name }
+    : {};
+}
+
+export function tokenSuppliedLabels(
+  token: TokenLabelSource,
+): Record<string, string> {
+  return { ...automaticFleetLabel(token), ...boundLabels(token) };
+}
+
+/** bound labels win over the worker's own, which win over the automatic fleet label */
+export function effectiveWorkerLabels(
+  token: TokenLabelSource,
+  offered: Readonly<Record<string, string>>,
+): Record<string, string> {
+  return { ...automaticFleetLabel(token), ...offered, ...boundLabels(token) };
+}
+
+/**
+ * a worker may not override a bound label, and may offer a reserved key only
+ * with the value its token supplies, so only a token can grant a reserved label
+ */
+export function workerLabelRefusal(
+  token: TokenLabelSource,
+  offered: Readonly<Record<string, string>>,
+  reservedKeys: readonly string[],
+): WorkerLabelRefusal | undefined {
+  const bound = boundLabels(token);
+  const supplied = tokenSuppliedLabels(token);
+  for (const [key, value] of Object.entries(offered)) {
+    if (Object.hasOwn(bound, key)) {
+      if (bound[key] !== value) {
+        return { reason: "bound", key, boundValue: bound[key] };
+      }
+      continue;
+    }
+    if (!reservedKeys.includes(key)) continue;
+    if (!Object.hasOwn(supplied, key)) return { reason: "reserved", key };
+    if (supplied[key] !== value) {
+      return { reason: "reserved", key, suppliedValue: supplied[key] };
+    }
+  }
+  return undefined;
+}
+
+// each phrase precedes every quoted key and value, so a quote inside one cannot
+// swallow the phrase when quoted spans are stripped for matching
+export const LABEL_CONFLICT_PHRASE = "label conflicts with the token";
+export const LABEL_RESERVED_PHRASE = "label is reserved by the orchestrator";
+
+function labelRefusalMessage(
+  tokenName: string,
+  refusal: WorkerLabelRefusal,
+): string {
+  if (refusal.reason === "bound") {
+    return `Enrollment token '${tokenName}': ${LABEL_CONFLICT_PHRASE}: it binds '${refusal.key}' to '${refusal.boundValue}'; drop that label or offer that value`;
+  }
+  return refusal.suppliedValue === undefined
+    ? `Enrollment token '${tokenName}': ${LABEL_RESERVED_PHRASE}: only a token can supply '${refusal.key}'; drop that label, or enroll with a token minted with --label`
+    : `Enrollment token '${tokenName}': ${LABEL_RESERVED_PHRASE}: this token supplies '${refusal.key}' as '${refusal.suppliedValue}'; drop that label or offer that value`;
+}
 
 const BindingSchema = z.object({
   machineId: z.string(),
@@ -87,6 +183,8 @@ export const EnrollmentTokenSchema = z.object({
   vaultName: z.string(),
   secretKey: z.string(),
   maxEnrollments: MaxEnrollmentsSchema.default(1),
+  /** labels every worker enrolled with this token carries; fixed for a mint */
+  labels: z.record(z.string(), z.string()).optional(),
   bindings: z.array(BindingSchema).default([]),
   predecessor: PredecessorSchema.optional(),
   /** a default rotation extends by this, since expiresAt minus createdAt grows with each early run */
@@ -111,7 +209,10 @@ export const EnrollmentTokenSchema = z.object({
 
 export type EnrollmentToken = z.output<typeof EnrollmentTokenSchema>;
 
-const TOKEN_DATA_NAME = "token-main";
+export const TOKEN_DATA_NAME = "token-main";
+
+/** the audited purpose of the secret read that decides an enrollment */
+export const ENROLLMENT_TOKEN_REDEEM_PURPOSE = "model:enrollment-token-verify";
 
 export const WORKER_TOKEN_SECRET_KEY_PREFIX = "worker-token-";
 
@@ -132,14 +233,23 @@ export function rotatedTokenSecretKey(
   return `${WORKER_ROTATED_TOKEN_SECRET_KEY_PREFIX}${tokenName}-${createdAtMs}`;
 }
 
-async function readToken(context: MethodContext): Promise<EnrollmentToken> {
-  const raw = await context.readResource!(TOKEN_DATA_NAME);
+export function parseStoredToken(
+  name: string,
+  raw: Record<string, unknown> | null,
+): EnrollmentToken {
   if (raw === null) {
     throw new Error(
-      `Enrollment token '${context.definition.name}' does not exist — mint it first`,
+      `Enrollment token '${name}' does not exist — mint it first`,
     );
   }
   return EnrollmentTokenSchema.parse(raw);
+}
+
+async function readToken(context: MethodContext): Promise<EnrollmentToken> {
+  return parseStoredToken(
+    context.definition.name,
+    await context.readResource!(TOKEN_DATA_NAME),
+  );
 }
 
 function isExpired(token: EnrollmentToken, nowMs: number): boolean {
@@ -175,6 +285,52 @@ export function deliverablePredecessor(
     return undefined;
   }
   return livePredecessor(token, nowMs);
+}
+
+/** why a token admits nobody, before any secret is read; null when it is open */
+export function enrollmentTokenClosed(
+  token: EnrollmentToken,
+  nowMs: number,
+): "revoked" | "expired" | null {
+  if (token.state === "revoked") return "revoked";
+  if (token.state === "expired" || isExpired(token, nowMs)) return "expired";
+  return null;
+}
+
+/**
+ * only a predecessor key a concurrent rotation deleted is no match: no match is
+ * a permanent refusal, so any other read failure must stay retryable
+ */
+export async function presentedTokenMint(
+  token: EnrollmentToken,
+  presented: string,
+  nowMs: number,
+  readSecret: (secretKey: string) => Promise<string>,
+): Promise<{ mint: string; current: boolean } | null> {
+  const secret = await readSecret(token.secretKey);
+  if (timingSafeEqual(secret, presented)) {
+    return { mint: token.createdAt, current: true };
+  }
+  const predecessor = livePredecessor(token, nowMs);
+  if (predecessor === undefined) return null;
+  const previous = await readSecret(predecessor.secretKey).catch(
+    (error: unknown) => {
+      if (isSecretNotFoundError(error)) return null;
+      throw error;
+    },
+  );
+  if (previous === null || !timingSafeEqual(previous, presented)) return null;
+  return { mint: predecessor.createdAt, current: false };
+}
+
+/** a machine already bound re-authenticates; a new one needs a free slot */
+export function admitsMachine(
+  token: EnrollmentToken,
+  machineId: string,
+): boolean {
+  if (token.bindings.some((b) => b.machineId === machineId)) return true;
+  return token.maxEnrollments === "unlimited" ||
+    token.bindings.length < token.maxEnrollments;
 }
 
 export interface EnrollmentMint {
@@ -280,6 +436,9 @@ const MintArgsSchema = z.object({
     "Vault that stores the token plaintext",
   ),
   maxEnrollments: MaxEnrollmentsSchema.default(1),
+  labels: TokenLabelsSchema.default({}).describe(
+    "Labels every worker enrolled with this token carries; a worker offering another value for one is refused",
+  ),
 });
 
 async function mint(
@@ -318,6 +477,7 @@ async function mint(
     vaultName: args.vaultName,
     secretKey,
     maxEnrollments: args.maxEnrollments,
+    labels: args.labels,
     bindings: [] as Binding[],
   };
   const handle = await context.writeResource!("token", TOKEN_DATA_NAME, token);
@@ -337,104 +497,115 @@ async function mint(
 const RedeemArgsSchema = z.object({
   presentedToken: z.string().min(1),
   machineId: z.string().min(1),
+  offeredLabels: boundedRecord(z.string(), z.string()).default({}).describe(
+    "Labels the enrolling worker offers",
+  ),
+  reservedLabelKeys: z.array(z.string().min(1)).default([]).describe(
+    "Label keys the orchestrator lets only a token supply",
+  ),
 });
 
-/**
- * redeems at enrollment or re-authenticates a bound machine; a re-auth writes
- * only when the machine moves between a rotation's mints, and past expiresAt
- * every machine is rejected (hard deadline). Every failure throws.
- */
-async function redeem(
-  args: z.infer<typeof RedeemArgsSchema>,
-  context: MethodContext,
-): Promise<MethodResult> {
-  if (!context.vaultService) {
-    throw new Error("Redeeming an enrollment token requires a vault service");
-  }
-  const token = await readToken(context);
-  const name = context.definition.name;
+export type RedeemArgs = z.output<typeof RedeemArgsSchema>;
 
-  if (token.state === "revoked") {
+/**
+ * null when a re-authentication changes nothing; every refusal throws, with
+ * the text the gateway's codes match
+ */
+export async function redeemedToken(
+  name: string,
+  token: EnrollmentToken,
+  args: RedeemArgs,
+  now: Date,
+  readSecret: (secretKey: string) => Promise<string>,
+): Promise<EnrollmentToken | null> {
+  const closed = enrollmentTokenClosed(token, now.getTime());
+  if (closed === "revoked") {
     throw new Error(`Enrollment token '${name}' has been revoked`);
   }
-  if (token.state === "expired" || isExpired(token, Date.now())) {
+  if (closed === "expired") {
     throw new Error(`Enrollment token '${name}' has expired`);
   }
 
-  const secret = await context.vaultService.get(
-    token.vaultName,
-    token.secretKey,
-    "model:enrollment-token-verify",
+  const opened = await presentedTokenMint(
+    token,
+    args.presentedToken,
+    now.getTime(),
+    readSecret,
   );
-  const matchesCurrent = timingSafeEqual(secret, args.presentedToken);
-  const predecessor = livePredecessor(token, Date.now());
-  let matchesPredecessor = false;
-  if (!matchesCurrent && predecessor !== undefined) {
-    // only a key a concurrent rotation deleted is no match: no match is a
-    // permanent refusal, so any other vault failure must stay retryable
-    const previous = await context.vaultService.get(
-      token.vaultName,
-      predecessor.secretKey,
-      "model:enrollment-token-verify",
-    ).catch((error: unknown) => {
-      if (isSecretNotFoundError(error)) return null;
-      throw error;
-    });
-    matchesPredecessor = previous !== null &&
-      timingSafeEqual(previous, args.presentedToken);
-  }
-  if (!matchesCurrent && !matchesPredecessor) {
+  if (opened === null) {
     throw new Error(`Enrollment token '${name}' does not match`);
   }
-  const mint = matchesCurrent ? token.createdAt : predecessor!.createdAt;
+  const { mint, current: matchesCurrent } = opened;
+
+  // after the secret matches, so bound labels and reserved keys reach only a
+  // holder; before any binding write, so a refusal spends no enrollment
+  const refusal = workerLabelRefusal(
+    token,
+    args.offeredLabels ?? {},
+    args.reservedLabelKeys ?? [],
+  );
+  if (refusal !== undefined) {
+    throw new Error(labelRefusalMessage(name, refusal));
+  }
 
   const existingBinding = token.bindings.find(
     (b) => b.machineId === args.machineId,
   );
   if (existingBinding) {
     if (sameInstant(existingBinding.mint ?? token.createdAt, mint)) {
-      return { dataHandles: [] };
+      return null;
     }
-    const rebound = {
+    return {
       ...token,
       bindings: token.bindings.map((b) =>
         b.machineId === args.machineId ? { ...b, mint } : b
       ),
     };
-    const handle = await context.writeResource!(
-      "token",
-      TOKEN_DATA_NAME,
-      rebound,
-    );
-    return { dataHandles: [handle] };
   }
 
-  if (
-    token.maxEnrollments !== "unlimited" &&
-    token.bindings.length >= token.maxEnrollments
-  ) {
+  if (!admitsMachine(token, args.machineId)) {
     throw new Error(
       `Enrollment token '${name}': enrollment allowance exhausted`,
     );
   }
 
-  const updated = {
+  return {
     ...token,
-    state: "enrolled" as const,
+    state: "enrolled",
     bindings: [
       ...token.bindings,
       {
         machineId: args.machineId,
-        enrolledAt: new Date().toISOString(),
+        enrolledAt: now.toISOString(),
         ...(matchesCurrent ? {} : { mint }),
       },
     ],
   };
-  const handle = await context.writeResource!(
-    "token",
-    TOKEN_DATA_NAME,
-    updated,
+}
+
+async function redeem(
+  args: z.infer<typeof RedeemArgsSchema>,
+  context: MethodContext,
+): Promise<MethodResult> {
+  const vaultService = context.vaultService;
+  if (!vaultService) {
+    throw new Error("Redeeming an enrollment token requires a vault service");
+  }
+  const token = await readToken(context);
+  const next = await redeemedToken(
+    context.definition.name,
+    token,
+    args,
+    new Date(),
+    (secretKey) =>
+      vaultService.get(
+        token.vaultName,
+        secretKey,
+        ENROLLMENT_TOKEN_REDEEM_PURPOSE,
+      ),
   );
+  if (next === null) return { dataHandles: [] };
+  const handle = await context.writeResource!("token", TOKEN_DATA_NAME, next);
   return { dataHandles: [handle] };
 }
 

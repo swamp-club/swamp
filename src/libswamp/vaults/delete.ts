@@ -109,6 +109,7 @@ export function createVaultDeleteDeps(
     },
     supportsDelete: async (vaultName) => {
       const svc = await getVaultService();
+      svc.requireLoaded(vaultName);
       return svc.supportsDelete(vaultName);
     },
     deleteSecret: async (vaultName, key, callerContext) => {

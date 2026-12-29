@@ -27,12 +27,18 @@ import {
 } from "./device_auth_handler.ts";
 import { readBodyWithLimit } from "./webhook.ts";
 import {
+  DASHBOARD_SESSION_IDLE_MS,
   type DashboardSession,
   DashboardSessionCapacityError,
   type DashboardSessionIdentity,
   type DashboardSessionStore,
 } from "./dashboard_session_store.ts";
 import type { FailedAttemptGuard } from "./rate_limiter.ts";
+import { getSwampLogger } from "../infrastructure/logging/logger.ts";
+
+const logger = getSwampLogger(["serve", "dashboard-session"]);
+
+const MAX_SOCKET_TOUCH_INTERVAL_MS = 15 * 60 * 1000;
 
 export function normalizeDashboardOrigin(origin: string): string | null {
   try {
@@ -64,7 +70,45 @@ export async function resolveDashboardSessionForOrigin(
   ) {
     return null;
   }
+  await touchSession(session, sessions);
   return session;
+}
+
+/** sliding is best-effort; a failed write never refuses the request */
+async function touchSession(
+  session: DashboardSession,
+  sessions: DashboardSessionStore,
+): Promise<void> {
+  try {
+    await sessions.touch(session);
+  } catch (error) {
+    logger.warn("Could not extend dashboard session: {error}", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/**
+ * an open dashboard socket is use: it slides the session while open, so an
+ * idle window shorter than the socket's own lifetime never signs it out
+ */
+export function keepDashboardSessionAlive(
+  socket: Pick<WebSocket, "addEventListener">,
+  session: DashboardSession,
+  sessions: DashboardSessionStore,
+  every: (tick: () => void, ms: number) => () => void = unrefInterval,
+): void {
+  const idleMs = session.idleMs ?? DASHBOARD_SESSION_IDLE_MS;
+  const stop = every(() => {
+    touchSession(session, sessions).catch(() => {});
+  }, Math.min(MAX_SOCKET_TOUCH_INTERVAL_MS, idleMs / 10));
+  socket.addEventListener("close", () => stop());
+}
+
+function unrefInterval(tick: () => void, ms: number): () => void {
+  const timer = setInterval(tick, ms);
+  Deno.unrefTimer(timer);
+  return () => clearInterval(timer);
 }
 
 export type UpgradeDashboardSession =
@@ -156,7 +200,13 @@ async function sessionCreatedResponse(
   if (previousSessionId !== null) await deps.sessions.delete(previousSessionId);
   return new Response(null, {
     status: 204,
-    headers: { "set-cookie": deps.cookie.setHeader(session.id, deps.secure) },
+    headers: {
+      "set-cookie": deps.cookie.setHeader(
+        session.id,
+        deps.secure,
+        session.expiresAt,
+      ),
+    },
   });
 }
 

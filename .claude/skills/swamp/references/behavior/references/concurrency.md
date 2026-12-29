@@ -17,6 +17,22 @@ A method acquires its per-instance lock before execution and releases it in a
 `finally` block after the method completes. If the process crashes without
 releasing, the lock expires after the TTL.
 
+## Nested Runs (`context.runModel`)
+
+A nested run takes its target behavior's lock before the target's method runs,
+the same as a workflow step, so it waits for a `swamp behavior run` (or another
+nested run) on that behavior. Its writes are pushed under that lock, which is
+released before the calling method continues.
+
+- A method calling `runModel` on its own behavior, or on a behavior a run
+  further up the call chain holds, uses the lock already held and does not wait
+- Two behaviors whose methods call each other through `runModel` while both run
+  wait on each other's lock; the call fails with a lock timeout
+  (`SWAMP_LOCK_TIMEOUT_MS`, default 60 s) and `runModel` returns
+  `{ ok: false }`. Avoid such cycles, or call in one direction only
+- A child `swamp` process (a shell step, `Deno.Command`) never runs under its
+  parent's lock. See [Child Swamp Processes](#child-swamp-processes)
+
 ## Workflow Step Locking
 
 Workflow steps acquire per-behavior locks individually — the workflow does not
@@ -27,15 +43,36 @@ before execution and releases it after the step completes. This means:
   concurrently
 - Parallel steps on the **same behavior** serialize at the lock (correct —
   concurrent writes to the same behavior are unsafe)
-- Nested processes don't deadlock: a child `swamp` command run from a shell step
-  skips the per-behavior locks held for the run that started it.
-  `SWAMP_LOCK_ANCESTOR_PIDS`, `SWAMP_LOCK_HOLDER_PID` and
-  `SWAMP_LOCK_HOLDER_TOKENS` carry this; don't set or unset them by hand. It
-  still waits on locks the same swamp holds for other runs (parallel steps,
-  other `swamp serve` runs)
-- The same holds through `--server`: a step of a `swamp serve` run that calls
-  `swamp behavior run --server` (or `workflow run`) back into that serve hands
-  its lock on, so a nested command under the requested run skips it
+
+## Child Swamp Processes
+
+A method that starts a `swamp` command (a shell step, `Deno.Command`) holds its
+behavior's lock while the child runs. `SWAMP_LOCK_ANCESTOR_PIDS`,
+`SWAMP_LOCK_HOLDER_PID`, `SWAMP_LOCK_HOLDER_TOKENS` and
+`SWAMP_LOCK_AWAITED_NONCES` tell the child so; don't set or unset them by hand.
+
+- A structural child (e.g. `swamp data gc`) skips the per-behavior locks held
+  for the run that started it, but waits on locks the same swamp holds for other
+  runs (parallel steps, other `swamp serve` runs)
+- A child the method waits for (a shell step, `output()`, `outputSync()`, a step
+  dispatched to a worker) that needs the lock of a behavior that run holds, for
+  example for a method run, a workflow step, `runModel` or `data delete`, fails
+  at once with `lock_held_by_parent_run` (exit 1, not retryable; `runModel`
+  returns `{ ok: false }`). Call `context.runModel` in the method instead, which
+  runs under the lock already held, or move any other command into a workflow
+  step of its own
+- A `spawn()` child waits for the lock. Fire and forget works when the method
+  ends within the lock timeout (raise `SWAMP_LOCK_TIMEOUT_MS` in the child's env
+  for a longer method). A method that awaits such a child on its own behavior
+  blocks until the child exits 75 (`lock_timeout`): use `output()` to get the
+  refusal, or `context.runModel`
+- Also waiting, then exit 75: a child started with `clearEnv` or through
+  `node:child_process`; custom datastores that use their own locks; team-mode
+  checkouts. A timeout that can name the holder says when it is a swamp above
+  the child
+- Through `--server`, a step of a `swamp serve` run that calls back into that
+  serve hands its lock on: a structural command under the requested run skips
+  it, and a run on the step's own behavior waits for it and times out
 - Don't run nested structural commands (e.g. `swamp data gc`) from parallel
   steps: each waits on the other's step lock, so one of them fails within
   seconds with `lock_wait_cycle` (exit 1, not retryable from inside the step).
@@ -66,8 +103,11 @@ swamp behavior lease release my-server
 holds, with the holder's principal and whether each is an explicit lease. When
 another caller's explicit lease outlasts the wait, a command that needs the
 behavior is refused at once (exit 75), naming the holder and when the lease
-ends; a run's renewing lease is waited for. An explicit lease survives a serve
-leader takeover; an admin ends an abandoned one with
+ends; a run's renewing lease is waited for. A planned serve restart or leader
+takeover shorter than the lease (about 9 s in team mode) cancels no run; a serve
+crash or a longer gap does, unless the behavior is held by an explicit lease. A
+method that ends during a planned restart waits to save its result. An admin
+ends an abandoned one with
 `swamp datastore lock release --force --behavior <name>` (or `type/id`).
 
 ### Working offline

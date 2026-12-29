@@ -229,6 +229,7 @@ const PINNED_SERVE_ROOT_ENTRY_POINTS: readonly string[] = [
   "src/serve/handlers/data_handlers.ts: handleDataRename",
   "src/serve/handlers/data_handlers.ts: handleRunGc",
   "src/serve/handlers/workflow_handlers.ts: handleWorkflowApprove",
+  "src/serve/handlers/workflow_handlers.ts: handleWorkflowRecover",
   "src/serve/handlers/workflow_handlers.ts: handleWorkflowReject",
   "src/serve/nested_run_cascade.ts: cascadeEndedRunUnderGate",
   "src/serve/suspended_run_cancel.ts: cancelLocatedRunAndPush",
@@ -246,20 +247,33 @@ const PINNED_SERVE_ROOT_ENTRY_POINTS: readonly string[] = [
   // still pushes through the locks' flush outside the root; the detached resume
   // launches the parent's auto-resume after its root ends
   "src/serve/handlers/model_handlers.ts: handleModelMethodRun (x2)",
+  "src/serve/handlers/model_handlers.ts: handleModelLifecycleSet",
   "src/serve/handlers/workflow_handlers.ts: handleWorkflowResume",
   "src/serve/resume_launcher.ts: startDetachedResume",
   // runs from the boot, lead and reconciliation passes, never inside a root
   "src/serve/interrupted_run_continuation.ts: recordRefusal",
   // Workflow runs from the workflow.run handler, webhooks and the scheduler:
   // the post-run push. Each step's model lock still pushes on its own.
-  "src/serve/deps.ts: executeWorkflowWithLocks",
+  "src/serve/deps.ts: executeLockedWorkflow",
+  // a lifecycle timer's firing, from the timer service's tick, never inside a
+  // run's root
+  "src/serve/deps.ts: executeMethodRunWithLock",
   // the link service, routes and operator end call it from a request handler or
   // a timer, never from inside a run's root
   "src/serve/delegation_store.ts: DelegationStore",
+  // MCP sign-in creates an app's integration from the authorize handler,
+  // never from inside a run's root
+  "src/serve/integration_store.ts: IntegrationStore",
+  // the release publisher's own loop, started at boot, never inside a run's root
+  "src/serve/policy_release_publisher.ts: createPolicyReleaseWriter",
   // hand marks re-staged just before their push via stageWritesThenPush; each
   // root covers only the marks and the push, and the writes before them run in
   // a root of their own with no push
   "src/serve/device_auth_handler.ts: mintServerTokenImpl (x2)",
+  // the login mint's push of its own paths and its namespace fallback, after
+  // mintServerTokenImpl's write root has closed; reached only from the sign-in
+  // routes, never inside a run's root
+  "src/serve/device_auth_handler.ts: runLoginMint (x2)",
   "src/serve/grant_write_tracking.ts: createGrantWriteCommit",
   "src/serve/grant_write_tracking.ts: publishGrantWrites",
   "src/serve/handlers/access_handlers.ts: handleAccessReload (x2)",
@@ -268,6 +282,11 @@ const PINNED_SERVE_ROOT_ENTRY_POINTS: readonly string[] = [
   // batch or collection makes in a finally is the root's flush
   "src/serve/bookkeeping_gc.ts: reapBatch",
   "src/serve/server_token_gc_deps.ts: createServerTokenGcDeps",
+  // a federation hub's member and share record writes, from its HTTP routes,
+  // sweeper, own-record refresh and member remove (request or local), never
+  // inside a root
+  "src/serve/federation/member_record_store.ts: runServeMethod",
+  "src/serve/federation/share_record_store.ts: repoShareRecords",
   // serve shutdown's run interrupts: the push of the interrupted records is the
   // root's flush, bounded by one deadline
   "src/serve/shutdown_interrupt.ts: interruptShutdownRuns",
@@ -287,7 +306,8 @@ const PINNED_SERVE_ROOT_ENTRY_POINTS: readonly string[] = [
   "src/serve/step_lease_ledger.ts: StepLeaseLedger",
   // worker status changes are written directly rather than as method runs:
   // staged into a dispatching run's root, and otherwise sent to the hook
-  "src/serve/worker_status_ledger.ts: WorkerStatusLedger",
+  "src/serve/worker_status_ledger.ts: WorkerStatusLedger (x2)",
+  "src/serve/enrollment_token_ledger.ts: EnrollmentTokenLedger",
   // pending-dispatch transitions are written directly, as worker status changes are
   "src/serve/pending_dispatch_ledger.ts: PendingDispatchLedger",
   // model.validate: model checks receive the hooked repositories.

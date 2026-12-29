@@ -19,9 +19,16 @@
 
 import { assertEquals } from "@std/assert";
 import { resolve } from "@std/path";
+import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
+import { HOST_STARTED_BY_VARIABLE } from "../../domain/serve/host_record.ts";
 import { mergeServeOptions } from "../serve_config.ts";
 import { SERVE_ENV_MAP } from "../serve_env_map.ts";
-import { hostChildEnv, withheldServeSettings } from "./child_env.ts";
+import {
+  hostChildEnv,
+  isHostControlledEnvName,
+  withheldServeSettings,
+  withWorkspaceEnv,
+} from "./child_env.ts";
 
 const HOST_CWD = resolve("host-cwd");
 const PINNED = {
@@ -61,6 +68,36 @@ Deno.test("hostChildEnv: drops what would point every workspace at one repo, dat
     swamp_datastore: "s3://one-for-all",
     SWAMP_HOME: "/wrong",
     SWAMP_CONFIG_DIR: "/wrong",
+  }, PINNED);
+  assertEquals(env, {
+    PATH: "/usr/bin",
+    SWAMP_HOME: "/data/swamp",
+    SWAMP_CONFIG_DIR: "/config/swamp",
+    SWAMP_SERVE_CERT_FILE: "",
+    SWAMP_SERVE_KEY_FILE: "",
+  });
+});
+
+Deno.test("hostChildEnv: drops the serve-via-host gate in any case, so no child takes the attached path", () => {
+  const env = hostChildEnv({
+    PATH: "/usr/bin",
+    [SERVE_VIA_HOST_GATE_VARIABLE]: "1",
+    [SERVE_VIA_HOST_GATE_VARIABLE.toLowerCase()]: "1",
+  }, PINNED);
+  assertEquals(env, {
+    PATH: "/usr/bin",
+    SWAMP_HOME: "/data/swamp",
+    SWAMP_CONFIG_DIR: "/config/swamp",
+    SWAMP_SERVE_CERT_FILE: "",
+    SWAMP_SERVE_KEY_FILE: "",
+  });
+});
+
+Deno.test("hostChildEnv: drops the host's started-by marker in any case, so no child passes for a daemon-run host", () => {
+  const env = hostChildEnv({
+    PATH: "/usr/bin",
+    [HOST_STARTED_BY_VARIABLE]: "daemon",
+    [HOST_STARTED_BY_VARIABLE.toLowerCase()]: "daemon",
   }, PINNED);
   assertEquals(env, {
     PATH: "/usr/bin",
@@ -169,4 +206,75 @@ Deno.test("hostChildEnv: a workspace's stricter serve.yaml policy holds against 
     (name) => env[name],
   );
   assertEquals(merged.approveRequiresExplicitGrant, true);
+});
+
+Deno.test("isHostControlledEnvName: every name the host drops or pins, in any case, and no other", () => {
+  for (
+    const name of [
+      "SWAMP_REPO_DIR",
+      "SWAMP_DATASTORE",
+      "swamp_home",
+      "SWAMP_CONFIG_DIR",
+      "SWAMP_SERVE_CERT_FILE",
+      "SWAMP_SERVE_KEY_FILE",
+      "SWAMP_OAUTH_CLIENT_SECRET",
+      "SWAMP_OAUTH_CLIENT_SECRET_FILE",
+      SERVE_VIA_HOST_GATE_VARIABLE.toLowerCase(),
+      HOST_STARTED_BY_VARIABLE.toLowerCase(),
+      ...Object.values(SERVE_ENV_MAP).filter((name) =>
+        name !== "SWAMP_CA_CERT"
+      ),
+    ]
+  ) {
+    assertEquals(isHostControlledEnvName(name), true, name);
+  }
+  for (
+    const name of [
+      "PATH",
+      "TZ",
+      "KUBECONFIG",
+      "AWS_ACCESS_KEY_ID",
+      "SWAMP_CA_CERT",
+      "SWAMP_API_KEY_FILE",
+      "SWAMP_NO_TELEMETRY",
+    ]
+  ) {
+    assertEquals(isHostControlledEnvName(name), false, name);
+  }
+});
+
+Deno.test("withWorkspaceEnv: a workspace's values add to and override the inherited ones", () => {
+  assertEquals(
+    withWorkspaceEnv(
+      { PATH: "/usr/bin", TZ: "UTC", SWAMP_HOME: "/data/swamp" },
+      { TZ: "Asia/Tokyo", KUBECONFIG: "/team/kube" },
+      "linux",
+    ),
+    {
+      PATH: "/usr/bin",
+      TZ: "Asia/Tokyo",
+      SWAMP_HOME: "/data/swamp",
+      KUBECONFIG: "/team/kube",
+    },
+  );
+});
+
+Deno.test("withWorkspaceEnv: an empty overlay leaves the inherited environment as it is", () => {
+  const inherited = { PATH: "/usr/bin", TZ: "UTC" };
+  assertEquals(withWorkspaceEnv(inherited, {}, "linux"), inherited);
+});
+
+Deno.test("withWorkspaceEnv: on Windows a name replaces an inherited one spelled in another case", () => {
+  assertEquals(
+    withWorkspaceEnv(
+      { Path: "C:\\Windows", TZ: "UTC" },
+      { PATH: "C:\\team" },
+      "windows",
+    ),
+    { TZ: "UTC", PATH: "C:\\team" },
+  );
+  assertEquals(
+    withWorkspaceEnv({ Path: "a" }, { PATH: "b" }, "linux"),
+    { Path: "a", PATH: "b" },
+  );
 });

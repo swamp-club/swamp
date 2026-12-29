@@ -25,20 +25,32 @@ import {
   InputsSchemaSchema,
 } from "../definitions/definition.ts";
 import { addRemovedDriverFieldIssues } from "../removed_driver_fields.ts";
-import { rejectUnknownKeys } from "./unknown_keys.ts";
+import {
+  ignoredStepTaskKeys,
+  type IgnoredTaskKey,
+  rejectUnknownKeys,
+} from "./unknown_keys.ts";
 import { fanOutJobRefusals } from "./fan_out_job.ts";
 import { deepMerge } from "../inputs/input_merge.ts";
 import {
   type ReportSelection,
   ReportSelectionSchema,
 } from "../reports/report_selection.ts";
-import { Cron } from "croner";
+import { isValidCronExpression } from "../cron_expression.ts";
+import { JitterSecondsSchema } from "../start_jitter.ts";
 import { type PlacementFields, PlacementFieldsSchema } from "./placement.ts";
 import { WorkflowSchemaError } from "./workflow_schema_error.ts";
 import {
   type ScheduleCatchUp,
   ScheduleCatchUpSchema,
 } from "./schedule_catch_up.ts";
+import { ScheduleTimeZoneSchema } from "./schedule_time_zone.ts";
+import {
+  type WorkflowGuidance,
+  WorkflowGuidanceSchema,
+} from "./workflow_guidance.ts";
+import { WorkflowGarbageCollectionSchema } from "./workflow_run_retention.ts";
+import { isWaitKey, WAIT_KEY_FORM } from "./signal_wait.ts";
 
 const WORKFLOW_NAME_MAX_LENGTH = 64;
 const WORKFLOW_NAME_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
@@ -95,29 +107,56 @@ export function workflowNameViolation(name: string): string | undefined {
   return result.success ? undefined : result.error.issues[0]?.message;
 }
 
+/**
+ * strict, unlike the rest of the trigger: a misspelt field would leave a
+ * workflow nobody's signal can start
+ */
+export const SignalTriggerSchema = z.object({
+  key: z.string().refine(
+    isWaitKey,
+    `A signal trigger key must be ${WAIT_KEY_FORM}. It takes no expression.`,
+  ),
+  // names the workflow input that says which item a started run is for
+  scope: z.string().min(1).refine(
+    (name) => !name.includes("${{"),
+    "A signal trigger scope is the name of a workflow input. It takes no expression.",
+  ).optional(),
+  inputs: z.record(z.string(), z.unknown()).optional(),
+}).strict();
+
+export type SignalTrigger = z.infer<typeof SignalTriggerSchema>;
+
 export const WorkflowObjectSchema = z.object({
   id: z.string().uuid(),
   name: workflowNameBase,
   description: z.string().optional(),
+  /** for agents choosing and running the workflow; never evaluated */
+  guidance: WorkflowGuidanceSchema.optional(),
   trigger: z.object({
-    schedule: z.string().refine(
-      (expr) => {
-        try {
-          const cron = new Cron(expr);
-          cron.stop();
-          return true;
-        } catch {
-          return false;
-        }
-      },
-      { message: "Invalid cron expression" },
-    ).optional(),
+    schedule: z.string().refine(isValidCronExpression, {
+      message: "Invalid cron expression",
+    }).optional(),
+    /** the zone the schedule is read in; the serve host's zone when absent */
+    timezone: ScheduleTimeZoneSchema.optional(),
     inputs: z.record(z.string(), z.unknown()).optional(),
     catchUp: ScheduleCatchUpSchema.optional(),
+    /** seconds; each scheduled fire waits a random offset under it */
+    jitter: JitterSecondsSchema.optional(),
+    signal: SignalTriggerSchema.optional(),
   }).refine(
     (trigger) =>
       trigger.catchUp === undefined || trigger.schedule !== undefined,
     { message: "trigger.catchUp requires trigger.schedule", path: ["catchUp"] },
+  ).refine(
+    (trigger) =>
+      trigger.timezone === undefined || trigger.schedule !== undefined,
+    {
+      message: "trigger.timezone requires trigger.schedule",
+      path: ["timezone"],
+    },
+  ).refine(
+    (trigger) => trigger.jitter === undefined || trigger.schedule !== undefined,
+    { message: "trigger.jitter requires trigger.schedule", path: ["jitter"] },
   ).optional(),
   tags: z.record(z.string(), z.string()).default({}),
   inputs: InputsSchemaSchema,
@@ -130,6 +169,7 @@ export const WorkflowObjectSchema = z.object({
   autoResume: z.boolean().optional(),
   /** false leaves a run cut off by a serve restart for an operator to recover */
   autoContinue: z.boolean().optional(),
+  garbageCollection: WorkflowGarbageCollectionSchema.optional(),
   /**
    * a run is refused every vault operation on a vault not listed, whoever
    * triggers it; nested workflows intersect their list with their parent's
@@ -171,10 +211,24 @@ export type WorkflowData = z.infer<typeof WorkflowObjectSchema>;
 
 export type WorkflowInput = z.input<typeof WorkflowObjectSchema>;
 
+declare const workflowSnapshot: unique symbol;
+
+/** produced only by Workflow.snapshot */
+export type WorkflowSnapshot = {
+  readonly data: WorkflowData;
+  readonly ignoredTaskKeys: readonly IgnoredTaskKey[];
+  readonly [workflowSnapshot]: true;
+};
+
+const NO_IGNORED_TASK_KEYS: readonly IgnoredTaskKey[] = Object.freeze([]);
+
 export interface WorkflowTrigger {
   schedule?: string;
+  timezone?: string;
   inputs?: Record<string, unknown>;
   catchUp?: ScheduleCatchUp;
+  jitter?: number;
+  signal?: SignalTrigger;
 }
 
 export interface CreateWorkflowProps {
@@ -196,7 +250,9 @@ export interface CreateWorkflowProps {
   queueTimeout?: number;
   autoResume?: boolean;
   autoContinue?: boolean;
+  garbageCollection?: string;
   vaults?: string[];
+  guidance?: WorkflowGuidance;
 }
 
 export class Workflow {
@@ -219,7 +275,11 @@ export class Workflow {
     readonly queueTimeout: number | undefined,
     readonly autoResume: boolean | undefined,
     readonly autoContinue: boolean | undefined,
+    readonly garbageCollection: string | undefined,
     readonly vaults: readonly string[] | undefined,
+    readonly guidance: Readonly<WorkflowGuidance> | undefined,
+    // seen in the raw document a workflow was parsed from; never persisted
+    readonly ignoredTaskKeys: readonly IgnoredTaskKey[] = NO_IGNORED_TASK_KEYS,
   ) {}
 
   static create(props: CreateWorkflowProps): Workflow {
@@ -248,7 +308,9 @@ export class Workflow {
       queueTimeout: props.queueTimeout,
       autoResume: props.autoResume,
       autoContinue: props.autoContinue,
+      garbageCollection: props.garbageCollection,
       vaults: props.vaults,
+      guidance: props.guidance,
     };
 
     // Scoped @collective/name is validated by workflowNameBase (in the schema);
@@ -283,7 +345,9 @@ export class Workflow {
       data.queueTimeout,
       data.autoResume,
       data.autoContinue,
+      data.garbageCollection,
       data.vaults,
+      frozenGuidance(data.guidance),
     );
   }
 
@@ -300,8 +364,39 @@ export class Workflow {
 
   private static reconstitute(data: WorkflowInput): Workflow {
     const validated = WorkflowSchema.parse(data);
-    const jobs = validated.jobs.map((j) => Job.fromData(j));
+    return Workflow.assemble(
+      validated,
+      validated.jobs.map((j) => Job.fromData(j)),
+      Object.freeze(ignoredStepTaskKeys(data)),
+    );
+  }
 
+  /** a copy of this workflow's data that fromSnapshot rebuilds unvalidated */
+  snapshot(): WorkflowSnapshot {
+    return {
+      data: structuredClone(this.toData()),
+      ignoredTaskKeys: this.ignoredTaskKeys,
+    } as WorkflowSnapshot;
+  }
+
+  /**
+   * skips the schemas, as a snapshot only comes from a workflow that passed
+   * them; each call builds from its own copy, so no two workflows share data
+   */
+  static fromSnapshot(snapshot: WorkflowSnapshot): Workflow {
+    const data: WorkflowData = structuredClone(snapshot.data);
+    return Workflow.assemble(
+      data,
+      data.jobs.map((j) => Job.fromValidData(j)),
+      snapshot.ignoredTaskKeys,
+    );
+  }
+
+  private static assemble(
+    validated: WorkflowData,
+    jobs: Job[],
+    ignoredTaskKeys: readonly IgnoredTaskKey[],
+  ): Workflow {
     return new Workflow(
       createWorkflowId(validated.id),
       validated.name,
@@ -321,12 +416,19 @@ export class Workflow {
       validated.queueTimeout,
       validated.autoResume,
       validated.autoContinue,
+      validated.garbageCollection,
       validated.vaults,
+      frozenGuidance(validated.guidance),
+      ignoredTaskKeys,
     );
   }
 
   get schedule(): string | undefined {
     return this.trigger?.schedule;
+  }
+
+  get timezone(): string | undefined {
+    return this.trigger?.timezone;
   }
 
   get triggerInputs(): Record<string, unknown> | undefined {
@@ -335,6 +437,25 @@ export class Workflow {
 
   get catchUp(): ScheduleCatchUp | undefined {
     return this.trigger?.catchUp;
+  }
+
+  get jitter(): number | undefined {
+    return this.trigger?.jitter;
+  }
+
+  get signalTrigger(): SignalTrigger | undefined {
+    return this.trigger?.signal;
+  }
+
+  /** whether a run of this definition can wait on the key or be started by it */
+  declaresSignalKey(key: string): boolean {
+    return this.signalTrigger?.key === key ||
+      this.jobs.some((job) =>
+        job.steps.some((step) => {
+          const task = step.task?.data;
+          return task?.type === "wait_for_signal" && task.key === key;
+        })
+      );
   }
 
   /**
@@ -399,6 +520,35 @@ export class Workflow {
     };
   }
 
+  /** what runs and expressions see: guidance is for agents, never evaluated */
+  withoutGuidance(): Workflow {
+    if (this.guidance === undefined) return this;
+    return new Workflow(
+      this.id,
+      this.name,
+      this.description,
+      this.trigger,
+      this.tags,
+      this.inputs,
+      [...this._jobs],
+      this.version,
+      this.concurrency,
+      this.reports,
+      this.affinity,
+      this.writes,
+      this.target,
+      this.labels,
+      this.platform,
+      this.queueTimeout,
+      this.autoResume,
+      this.autoContinue,
+      this.garbageCollection,
+      this.vaults,
+      undefined,
+      this.ignoredTaskKeys,
+    );
+  }
+
   toData(): WorkflowData {
     return {
       id: this.id,
@@ -419,7 +569,15 @@ export class Workflow {
       queueTimeout: this.queueTimeout,
       autoResume: this.autoResume,
       autoContinue: this.autoContinue,
+      garbageCollection: this.garbageCollection,
       vaults: this.vaults !== undefined ? [...this.vaults] : undefined,
+      guidance: this.guidance !== undefined ? { ...this.guidance } : undefined,
     };
   }
+}
+
+function frozenGuidance(
+  guidance: WorkflowGuidance | undefined,
+): Readonly<WorkflowGuidance> | undefined {
+  return guidance === undefined ? undefined : Object.freeze({ ...guidance });
 }

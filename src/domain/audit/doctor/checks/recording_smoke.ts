@@ -19,7 +19,12 @@
 
 import { ensureDir } from "@std/fs";
 import { todaysAuditFilePath } from "../../audit_path.ts";
-import type { PreflightCheck } from "../check.ts";
+import type {
+  CheckContext,
+  CheckResult,
+  HookGateDiagnosis,
+  PreflightCheck,
+} from "../check.ts";
 import { syntheticPayloadFor } from "../synthetic_payloads.ts";
 
 /**
@@ -46,6 +51,68 @@ async function readAuditRowsFromToday(auditDir: string): Promise<string[]> {
     if (error instanceof Deno.errors.NotFound) return [];
     throw error;
   }
+}
+
+function gateBlockHint(
+  diagnosis: Extract<HookGateDiagnosis, { kind: "blocked" }>,
+): string {
+  const { proof, configDir } = diagnosis;
+  if (!diagnosis.configDirOwned) {
+    return `The swamp config directory ${configDir} is owned by another user, so swamp reads it but never caches the sign-in proof that hooks need. Make it yours (e.g. \`chown -R "$(id -un)" ${configDir}\`), then run any swamp command while online.`;
+  }
+  switch (proof.kind) {
+    case "no_credential":
+      return "No swamp-club credential was found for the hook. Run `swamp auth login`.";
+    case "missing":
+      return `No sign-in proof is cached in ${configDir}. swamp caches one after an online check of your account, so run any swamp command while online; if the proof is still missing afterwards, ${configDir} is not writable by this user.`;
+    case "expired":
+      return "The cached sign-in proof has expired. Run any swamp command while online to refresh it, or `swamp auth login`.";
+    case "invalid":
+      return `The cached sign-in proof is not valid (${proof.reason}). Run \`swamp auth login\` to replace it.`;
+  }
+}
+
+async function diagnoseMissingRow(
+  ctx: CheckContext,
+  expectedCommand: string,
+): Promise<CheckResult> {
+  const details: Record<string, unknown> = { expectedCommand, tool: ctx.tool };
+  let diagnosis: HookGateDiagnosis | undefined;
+  try {
+    diagnosis = await ctx.diagnoseHookGate?.();
+  } catch (error) {
+    details.hookGateError = String(error);
+  }
+
+  if (diagnosis?.kind === "blocked") {
+    return {
+      name: "recording-smoke-test",
+      status: "fail",
+      message:
+        `synthetic ${ctx.tool} payload did NOT land in today's audit JSONL: the swamp-club account check blocks audit hooks, so they record nothing`,
+      hint: gateBlockHint(diagnosis),
+      details: {
+        ...details,
+        hookGate: diagnosis.proof.kind,
+        ...(diagnosis.proof.kind === "invalid"
+          ? { proofError: diagnosis.proof.reason }
+          : {}),
+        configDir: diagnosis.configDir,
+        configDirOwned: diagnosis.configDirOwned,
+      },
+    };
+  }
+
+  return {
+    name: "recording-smoke-test",
+    status: "fail",
+    message:
+      `synthetic ${ctx.tool} payload did NOT land in today's audit JSONL`,
+    hint: details.hookGateError !== undefined
+      ? `Could not check whether the swamp-club account check blocks audit hooks (${details.hookGateError}). If it does not, the hook normalizer in src/domain/audit/hook_input.ts may have drifted from the upstream contract in src/domain/audit/doctor/synthetic_payloads.ts.`
+      : `The hook normalizer in src/domain/audit/hook_input.ts may have drifted from the upstream contract in src/domain/audit/doctor/synthetic_payloads.ts. Compare the two and update one to match the other, or file an issue.`,
+    details,
+  };
 }
 
 export const recordingSmokeTestCheck: PreflightCheck = {
@@ -123,14 +190,6 @@ export const recordingSmokeTestCheck: PreflightCheck = {
       };
     }
 
-    return {
-      name: "recording-smoke-test",
-      status: "fail",
-      message:
-        `synthetic ${ctx.tool} payload did NOT land in today's audit JSONL`,
-      hint:
-        `The hook normalizer in src/domain/audit/hook_input.ts may have drifted from the upstream contract in src/domain/audit/doctor/synthetic_payloads.ts. Compare the two and update one to match the other, or file an issue.`,
-      details: { expectedCommand: payload.expectedCommand, tool: ctx.tool },
-    };
+    return await diagnoseMissingRow(ctx, payload.expectedCommand);
   },
 };

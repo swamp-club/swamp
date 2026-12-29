@@ -38,20 +38,35 @@ import {
 } from "../../domain/datastore_v3/repository_changes.ts";
 import { MAX_COMMIT_OPS } from "../../domain/datastore_v3/commit.ts";
 import { createHash } from "node:crypto";
-import { forwardsToServe, storedVersionOf } from "./repo_unit_of_work.ts";
+import {
+  committedOrFileOnly,
+  forwardsToServe,
+  storedVersionOf,
+} from "./repo_unit_of_work.ts";
 import type { TypedChange } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
 import {
   STEP_STARTS_DIR,
   StepStart,
 } from "../../domain/workflows/step_start.ts";
-import { atomicWriteTextFile } from "./atomic_write.ts";
+import {
+  atomicWriteTextFile,
+  atomicWriteTextFileChunked,
+} from "./atomic_write.ts";
 import {
   type UnreadableRun,
   UnreadableRunRecordError,
 } from "../../domain/workflows/unreadable_run_record.ts";
 import { cleanupEmptyParentDirs } from "./directory_cleanup.ts";
-import { RunIndexCache, type RunIndexStamp } from "./run_index_cache.ts";
+import {
+  type FollowedRunIndex,
+  RunIndexCache,
+  type RunIndexStamp,
+} from "./run_index_cache.ts";
 import { SharedIndexRead } from "./shared_index_read.ts";
+import {
+  type LineCorrection,
+  SuspendedRunCache,
+} from "./suspended_run_cache.ts";
 import {
   appendRunIndexLines,
   countYamlRunFiles,
@@ -61,16 +76,20 @@ import {
   INDEX_SCHEMA_VERSION,
   indexQueueGeneration,
   isIndexStale,
+  isRacyStat,
   isYamlRunFile,
   listDirEntries,
+  listsEveryRecord,
   needsCompaction,
   type ReadIndexResult,
   readRunIndex,
   readRunIndexHeader,
+  readRunIndexTail,
   type RecordFingerprint,
   removeRunIndexFiles,
   runIndexFilesExist,
   type RunIndexLine,
+  type RunIndexPosition,
   statRecord,
   withIndexQueue,
   type WorkflowRunIndex,
@@ -114,7 +133,10 @@ import {
   parseWorkflowRunSummary,
   type WorkflowRunSummary,
 } from "../../domain/workflows/workflow_run_summary.ts";
-import { RunIndexSnapshot } from "../../domain/workflows/run_index_snapshot.ts";
+import {
+  type RunIndexChange,
+  RunIndexSnapshot,
+} from "../../domain/workflows/run_index_snapshot.ts";
 import type { EventBus } from "../../domain/events/event_bus.ts";
 import { isUuid } from "../../domain/models/model_lookup.ts";
 import {
@@ -124,7 +146,7 @@ import {
 } from "../../domain/events/types.ts";
 import { getLogger } from "@logtape/logtape";
 import { z } from "zod";
-import { type Span, withSpan } from "../tracing/mod.ts";
+import { type Span, withSpan, withSpanSince } from "../tracing/mod.ts";
 import {
   NestedRunRefSchema,
   ParentRunRefSchema,
@@ -166,6 +188,8 @@ interface SinceCandidate {
 interface ValidatedIndex {
   entries: WorkflowRunIndex;
   inStep: boolean;
+  /** set only for an index returned as it was read, not repaired or rebuilt */
+  position?: RunIndexPosition;
 }
 
 /**
@@ -201,8 +225,9 @@ function withRecordReadSpan<T>(
   name: string,
   attributes: Record<string, string>,
   fn: (tally: RecordReadTally, span: Span) => Promise<T>,
+  startTime?: number,
 ): Promise<T> {
-  return withSpan(name, attributes, async (span) => {
+  const traced = async (span: Span) => {
     const tally: RecordReadTally = { records: 0, bytesRead: 0 };
     try {
       return await fn(tally, span);
@@ -212,7 +237,10 @@ function withRecordReadSpan<T>(
         "workflow_runs.bytes_read": tally.bytesRead,
       });
     }
-  });
+  };
+  return startTime === undefined
+    ? withSpan(name, attributes, traced)
+    : withSpanSince(name, attributes, startTime, traced);
 }
 
 function withTimedIndexQueue<T>(
@@ -236,6 +264,32 @@ function withTimedIndexQueue<T>(
  */
 type OpenFile = <T>(open: () => Promise<T>) => Promise<T>;
 
+const SUSPENDED_STATUS = "suspended";
+
+function isSuspendedOnly(statuses: ReadonlySet<string>): boolean {
+  return statuses.size === 1 && statuses.has(SUSPENDED_STATUS);
+}
+
+/**
+ * after swamp's own writes the snapshot holds what a whole read of the index
+ * would, so a run left out of it is left out of a whole read too
+ */
+function suspendedIdsOf(
+  snapshot: RunIndexSnapshot,
+  sinceMs: number | undefined,
+): string[] {
+  const ids: string[] = [];
+  for (const run of snapshot.runs) {
+    if (run.summary.status !== SUSPENDED_STATUS) continue;
+    if (
+      sinceMs !== undefined &&
+      (run.startMs === undefined || run.startMs < sinceMs)
+    ) continue;
+    ids.push(run.summary.id);
+  }
+  return ids;
+}
+
 const openDirectly: OpenFile = (open) => open();
 
 const openUnderSearchPermit: OpenFile = (open) =>
@@ -243,6 +297,29 @@ const openUnderSearchPermit: OpenFile = (open) =>
 
 function workflowOfRunsDir(runsDir: string): Record<string, string> {
   return { "workflow.id": basename(runsDir) };
+}
+
+type DeleteOlderThanOptions = NonNullable<
+  Parameters<WorkflowRunRepository["deleteOlderThan"]>[1]
+>;
+
+/** a workflow outside the scope, or with no cutoff, is left alone */
+function directoryCutoff(
+  cutoffMs: number,
+  options: DeleteOlderThanOptions | undefined,
+): (workflowId: string) => number | undefined {
+  const scope = options?.workflowIds === undefined
+    ? undefined
+    : new Set([...options.workflowIds].map((id) => id.toLowerCase()));
+  return (workflowId) => {
+    if (scope !== undefined && !scope.has(workflowId.toLowerCase())) {
+      return undefined;
+    }
+    const ms = options?.cutoffFor === undefined
+      ? cutoffMs
+      : options.cutoffFor(workflowId as WorkflowId)?.getTime();
+    return ms !== undefined && Number.isFinite(ms) ? ms : undefined;
+  };
 }
 
 export class YamlWorkflowRunRepository implements WorkflowRunRepository {
@@ -258,6 +335,8 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
   beforeSave?: (run: WorkflowRun) => Promise<void>;
 
   private readonly runIndexCache: RunIndexCache;
+  private readonly suspendedRunCache: SuspendedRunCache;
+  private readonly now: () => number;
 
   // the status each run object's last landed save wrote, so save need not read the record back
   private readonly lastSavedStatus = new WeakMap<WorkflowRun, string>();
@@ -275,10 +354,52 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     readonly unreadableContent?: UnreadableContentLookup,
   ) {
     this.baseDir = baseDir ?? swampPath(repoDir, SWAMP_SUBDIRS.workflowRuns);
+    this.now = runIndexClock ?? Date.now;
     this.runIndexCache = new RunIndexCache({
-      stamp: (workflowId) => this.stampRunIndex(workflowId as WorkflowId),
+      stamp: (workflowId, signal) =>
+        withScanPermit(
+          "search",
+          () => this.stampRunIndex(workflowId as WorkflowId),
+          signal,
+        ),
+      follow: (workflowId, from, signal) =>
+        this.followRunIndex(workflowId as WorkflowId, from, signal),
       now: runIndexClock,
     });
+    this.suspendedRunCache = new SuspendedRunCache({
+      stamp: (workflowId) => this.stampRunIndex(workflowId as WorkflowId),
+      load: (workflowId, signal) =>
+        this.validateIndex(
+          this.getRunsDir(workflowId as WorkflowId),
+          this.getLocalIndexDir(workflowId as WorkflowId),
+          signal,
+        ),
+      tail: (workflowId, position) =>
+        readRunIndexTail(
+          this.getLocalIndexDir(workflowId as WorkflowId),
+          position,
+        ),
+      recordsBesideIndex: resolve(this.baseDir) ===
+        resolve(this.getLocalRunsDir()),
+      countRecords: (workflowId, signal) =>
+        this.countRunRecords(workflowId as WorkflowId, signal),
+      statRecord: (workflowId, runId, signal) =>
+        withScanPermit(
+          "bulk",
+          () =>
+            statRecord(this.getPath(
+              workflowId as WorkflowId,
+              runId as WorkflowRunId,
+            )),
+          signal,
+        ),
+      correctLines: (workflowId, lineStatuses, signal) =>
+        this.correctIndexLines(
+          workflowId as WorkflowId,
+          lineStatuses,
+          signal,
+        ),
+    }, { now: runIndexClock });
   }
 
   findById(
@@ -385,53 +506,61 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     return summaries;
   }
 
-  private readSummariesByWorkflowId(
+  private async readSummariesByWorkflowId(
     workflowId: WorkflowId,
     open: OpenFile = openDirectly,
   ): Promise<WorkflowRunSummary[]> {
-    return withRecordReadSpan(
-      "swamp.workflow_runs.read_summaries",
-      { "workflow.id": workflowId },
-      (tally) => this.readSummariesUntraced(workflowId, tally, open),
+    // wall clock, as the SDK ends a span given a start time with Date.now();
+    // taken here so the span covers the listing and any permit wait
+    const startTime = Date.now();
+    const dir = this.getRunsDir(workflowId);
+    const traced = (
+      fn: (tally: RecordReadTally) => Promise<WorkflowRunSummary[]>,
+    ) =>
+      withRecordReadSpan(
+        "swamp.workflow_runs.read_summaries",
+        { "workflow.id": workflowId },
+        fn,
+        startTime,
+      );
+    let records: Deno.DirEntry[];
+    try {
+      records = (await open(() => readDirSorted(dir))).filter(isYamlRunFile);
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return [];
+      // a failed listing still gets a span, carrying the error and workflow.id
+      return await traced(() => Promise.reject(error));
+    }
+    // a directory can exist with no run records; a zero-record span says nothing
+    if (records.length === 0) return [];
+    return await traced((tally) =>
+      this.readSummariesUntraced(dir, records, tally, open)
     );
   }
 
   private async readSummariesUntraced(
-    workflowId: WorkflowId,
+    dir: string,
+    records: readonly Deno.DirEntry[],
     tally: RecordReadTally,
     open: OpenFile,
   ): Promise<WorkflowRunSummary[]> {
-    const dir = this.getRunsDir(workflowId);
     const summaries: WorkflowRunSummary[] = [];
 
-    try {
-      for (const entry of await open(() => readDirSorted(dir))) {
-        if (
-          !entry.isFile || !entry.name.startsWith("workflow-run-") ||
-          !entry.name.endsWith(".yaml")
-        ) {
-          continue;
-        }
-        const path = join(dir, entry.name);
+    for (const entry of records) {
+      const path = join(dir, entry.name);
 
-        try {
-          const content = await open(() => Deno.readTextFile(path));
-          tallyRead(tally, content);
-          // parseWorkflowRunSummary keeps only the displayed fields; the heavy
-          // jobs/output subtree in `parseYaml`'s result is dropped and GC'd.
-          const summary = summaryFromRecord(path, content);
-          if (!summary) continue;
-          summaries.push(boundSummaryInputs(summary));
-        } catch (error) {
-          if (error instanceof Deno.errors.NotFound) continue;
-          throw error;
-        }
+      try {
+        const content = await open(() => Deno.readTextFile(path));
+        tallyRead(tally, content);
+        // parseWorkflowRunSummary keeps only the displayed fields; the heavy
+        // jobs/output subtree in `parseYaml`'s result is dropped and GC'd.
+        const summary = summaryFromRecord(path, content);
+        if (!summary) continue;
+        summaries.push(boundSummaryInputs(summary));
+      } catch (error) {
+        if (error instanceof Deno.errors.NotFound) continue;
+        throw error;
       }
-    } catch (error) {
-      if (error instanceof Deno.errors.NotFound) {
-        return [];
-      }
-      throw error;
     }
 
     // Sort by startedAt descending (most recent first) — identical ordering to
@@ -651,10 +780,12 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     return found.filter((result) => result !== undefined);
   }
 
-  private async scanWorkflowIds(): Promise<WorkflowId[]> {
+  private async scanWorkflowIds(
+    open: OpenFile = openUnderSearchPermit,
+  ): Promise<WorkflowId[]> {
     let entries: Deno.DirEntry[];
     try {
-      entries = await openUnderSearchPermit(() => readDirSorted(this.baseDir));
+      entries = await open(() => readDirSorted(this.baseDir));
     } catch (error) {
       if (error instanceof Deno.errors.NotFound) return [];
       throw error;
@@ -738,12 +869,17 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
   async findGlobalByStatus(
     status: string | string[],
     since?: Date,
+    signal?: AbortSignal,
   ): Promise<{ run: WorkflowRun; workflowId: WorkflowId }[]> {
     const statuses = Array.isArray(status) ? status : [status];
     const statusSet = new Set(statuses);
     const sinceMs = since?.getTime();
+    const open: OpenFile = signal === undefined
+      ? openUnderSearchPermit
+      : (opened) => withScanPermit("search", opened, signal);
 
-    const workflowIds = await this.scanWorkflowIds();
+    signal?.throwIfAborted();
+    const workflowIds = await this.scanWorkflowIds(open);
     const matching = (await mapBounded(
       workflowIds,
       SCAN_CONCURRENCY,
@@ -753,7 +889,8 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
             workflowId,
             statusSet,
             sinceMs,
-            openUnderSearchPermit,
+            open,
+            signal,
           );
           return runIds.map((runId) => ({ workflowId, runId }));
         } catch (error) {
@@ -765,11 +902,13 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
               workflowId,
               statusSet,
               sinceMs,
+              open,
             )).map((runId) => ({ workflowId, runId }));
           }
           throw error;
         }
       },
+      signal,
     )).flat();
     const found = await mapBounded(
       matching,
@@ -780,7 +919,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
           run = await this.readById(
             workflowId,
             runId as WorkflowRunId,
-            openUnderSearchPermit,
+            open,
           );
         } catch (error) {
           if (skipUnreadable(error)) return undefined;
@@ -800,6 +939,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
         }
         return { run, workflowId };
       },
+      signal,
     );
     const results = found.filter((result) => result !== undefined);
     // An unreadable run's status is unknown: every one is named.
@@ -898,12 +1038,13 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     workflowId: WorkflowId,
     statusSet: Set<string>,
     sinceMs: number | undefined,
+    open: OpenFile = openUnderSearchPermit,
   ): Promise<string[]> {
     const runsDir = this.getRunsDir(workflowId);
     const ids: string[] = [];
     let entries: Deno.DirEntry[];
     try {
-      entries = await openUnderSearchPermit(() => readDirSorted(runsDir));
+      entries = await open(() => readDirSorted(runsDir));
     } catch (error) {
       if (error instanceof Deno.errors.NotFound) return ids;
       throw error;
@@ -917,9 +1058,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
       }
       const path = join(runsDir, entry.name);
       try {
-        const content = await openUnderSearchPermit(() =>
-          Deno.readTextFile(path)
-        );
+        const content = await open(() => Deno.readTextFile(path));
         const summary = summaryFromRecord(path, content);
         if (!summary || !statusSet.has(summary.status)) continue;
         const startedAtMs = summary.startedAt?.getTime();
@@ -944,13 +1083,20 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     statusSet: Set<string>,
     sinceMs: number | undefined,
     open: OpenFile,
+    signal?: AbortSignal,
   ): Promise<string[]> {
+    if (isSuspendedOnly(statusSet)) {
+      return suspendedIdsOf(
+        await this.runIndexSnapshot(workflowId, signal),
+        sinceMs,
+      );
+    }
     const runsDir = this.getRunsDir(workflowId);
     const indexDir = this.getLocalIndexDir(workflowId);
     const index = await this.getValidatedIndex(
       runsDir,
       indexDir,
-      undefined,
+      signal,
       open,
     );
 
@@ -1035,8 +1181,9 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
       const unchanged = options.alreadyStaged === true &&
         typedStagingActive(this.markDirty) && !created &&
         await readTextIfExists(path) === content;
+      let writtenFile: Deno.FileInfo | undefined;
       if (!unchanged) {
-        await atomicWriteTextFile(path, content);
+        writtenFile = await atomicWriteTextFileChunked(path, content);
         // A stream of the file just written: a later save of the run in the
         // same unit supersedes it before it is read.
         await stageTyped(this.markDirty, () => [
@@ -1050,7 +1197,13 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
       }
       if (this.eventBus) this.lastSavedStatus.set(run, writtenStatus);
 
-      await this.updateIndexEntry(workflowId, run, path, content);
+      await this.updateIndexEntry(
+        workflowId,
+        run,
+        path,
+        content,
+        writtenFile,
+      );
 
       if (this.eventBus) {
         const currentStatus = run.status;
@@ -1084,6 +1237,18 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
         }
       }
     });
+  }
+
+  async isRunCommitted(
+    workflowId: WorkflowId,
+    runId: WorkflowRunId,
+  ): Promise<boolean> {
+    if (await this.findById(workflowId, runId) === null) return false;
+    return await committedOrFileOnly(
+      this.markDirty,
+      new RunChanges(workflowId, runId).partition,
+      this.keyOf(this.getPath(workflowId, runId)).toString(),
+    );
   }
 
   nextId(): WorkflowRunId {
@@ -1256,6 +1421,29 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     );
   }
 
+  /** only once the run's record is committed, or a finished step looks cut off */
+  async removeStepEnds(
+    workflowId: WorkflowId,
+    runId: WorkflowRunId,
+    append: (removals: readonly TypedChange[]) => Promise<unknown>,
+  ): Promise<number> {
+    const dir = this.getStartsDir(workflowId, runId);
+    const ends = (await this.findStepStarts(workflowId, runId))
+      .filter((start) => start.end !== undefined)
+      .map((end) => join(dir, end.fileName));
+    const change = new RunStartChanges(workflowId, runId);
+    for (let at = 0; at < ends.length; at += MAX_COMMIT_OPS) {
+      const batch = ends.slice(at, at + MAX_COMMIT_OPS);
+      await append(batch.map((path) => change.remove(this.keyOf(path))));
+      for (const path of batch) {
+        await Deno.remove(path).catch((error) => {
+          if (!(error instanceof Deno.errors.NotFound)) throw error;
+        });
+      }
+    }
+    return ends.length;
+  }
+
   /**
    * the record as the checkout holds it now, for a caller committing it on its
    * own; undefined when the run has no record
@@ -1365,11 +1553,14 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
   async deleteAllByWorkflowId(workflowId: WorkflowId): Promise<number> {
     const dir = this.getRunsDir(workflowId);
     this.runIndexCache.delete(workflowId);
+    this.suspendedRunCache.delete(workflowId);
 
     const runs = await this.readAllByWorkflowId(workflowId);
     const count = runs.length;
 
-    if (count === 0) {
+    // a directory with no record can still hold starts that outlived theirs,
+    // and its index, so only a missing directory has nothing to sweep
+    if (count === 0 && (await listDirEntries(dir)).length === 0) {
       return 0;
     }
 
@@ -1454,7 +1645,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
 
   async deleteOlderThan(
     cutoff: Date,
-    options?: { dryRun?: boolean; limit?: number },
+    options?: DeleteOlderThanOptions,
   ): Promise<
     {
       deleted: number;
@@ -1510,9 +1701,10 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
       return false;
     };
     const cutoffMs = cutoff.getTime();
+    const dirCutoff = directoryCutoff(cutoffMs, options);
     // An unrepresentable cutoff (a retention too long for a date) is NaN,
     // against which every age check fails: delete nothing rather than all.
-    if (!Number.isFinite(cutoffMs)) {
+    if (options?.cutoffFor === undefined && !Number.isFinite(cutoffMs)) {
       return { deleted: 0, bytesReclaimed: 0, deletedRunIds: [], more: false };
     }
     let deleted = 0;
@@ -1553,6 +1745,8 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
       scan: for (const entry of await listDirEntries(this.baseDir)) {
         if (!entry.isDirectory) continue;
         const workflowId = entry.name as WorkflowId;
+        const dirCutoffMs = dirCutoff(workflowId);
+        if (dirCutoffMs === undefined) continue;
         const dir = this.getRunsDir(workflowId);
 
         try {
@@ -1569,44 +1763,23 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
             try {
               const stat = await Deno.stat(yamlPath);
               const mtimeMs = stat.mtime?.getTime();
-              if (mtimeMs !== undefined && mtimeMs >= cutoffMs) continue;
+              if (mtimeMs !== undefined && mtimeMs >= dirCutoffMs) continue;
 
               const content = await Deno.readTextFile(yamlPath);
               const data = parseYaml(content) as WorkflowRunData | null;
               if (!data) {
                 if (limitReached()) break scan;
-                let fileBytes = stat.size ?? 0;
-                if (!options?.dryRun) {
-                  await withChangeSignalled(
-                    this.markDirty,
-                    {
-                      kind: "remove",
-                      path: yamlPath,
-                    },
-                    { typed: true },
-                    async () => {
-                      try {
-                        await Deno.remove(yamlPath);
-                      } catch (error) {
-                        if (!(error instanceof Deno.errors.NotFound)) {
-                          throw error;
-                        }
-                      }
-                    },
-                  );
-                }
-                fileBytes += await this.removeRunLogs(
-                  workflowId,
-                  yamlPath,
-                  options?.dryRun ?? false,
-                  localLogDirs,
-                );
                 const fileRunId = runIdFromFileName(fileEntry.name);
-                if (!options?.dryRun) {
-                  await cleanupEmptyParentDirs(yamlPath, this.baseDir);
-                  noteRemoved(dir, workflowId, fileRunId);
-                  await this.stageRunRemoval(workflowId, fileRunId, dir);
-                }
+                const fileBytes = (stat.size ?? 0) +
+                  await this.removeRunFile(
+                    workflowId,
+                    dir,
+                    yamlPath,
+                    fileRunId,
+                    options?.dryRun ?? false,
+                    localLogDirs,
+                  );
+                if (!options?.dryRun) noteRemoved(dir, workflowId, fileRunId);
                 deleted++;
                 bytesReclaimed += fileBytes;
                 if (isSinglePathSegment(fileRunId)) {
@@ -1625,46 +1798,27 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
               const timestamp = completedAt ?? startedAt;
               if (
                 timestamp === undefined || Number.isNaN(timestamp) ||
-                timestamp >= cutoffMs
+                timestamp >= dirCutoffMs
               ) continue;
               // Read a parent only for a child old enough to collect.
               if (await keepForParent(data)) continue;
               if (await keepForChild(data)) continue;
               if (limitReached()) break scan;
 
-              let fileBytes = stat.size ?? 0;
-              if (!options?.dryRun) {
-                await withChangeSignalled(
-                  this.markDirty,
-                  {
-                    kind: "remove",
-                    path: yamlPath,
-                  },
-                  { typed: true },
-                  async () => {
-                    try {
-                      await Deno.remove(yamlPath);
-                    } catch (error) {
-                      if (!(error instanceof Deno.errors.NotFound)) throw error;
-                    }
-                  },
-                );
-              }
-              fileBytes += await this.removeRunLogs(
-                workflowId,
-                yamlPath,
-                options?.dryRun ?? false,
-                localLogDirs,
-              );
               // report the id of the file actually deleted (its name, as save()
               // writes it), not the body's id, which could name a live run;
               // only a single safe path segment may name a snapshot directory
               const runId = runIdFromFileName(fileEntry.name);
-              if (!options?.dryRun) {
-                await cleanupEmptyParentDirs(yamlPath, this.baseDir);
-                noteRemoved(dir, workflowId, runId);
-                await this.stageRunRemoval(workflowId, runId, dir);
-              }
+              const fileBytes = (stat.size ?? 0) +
+                await this.removeRunFile(
+                  workflowId,
+                  dir,
+                  yamlPath,
+                  runId,
+                  options?.dryRun ?? false,
+                  localLogDirs,
+                );
+              if (!options?.dryRun) noteRemoved(dir, workflowId, runId);
 
               deleted++;
               bytesReclaimed += fileBytes;
@@ -1690,7 +1844,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     // this batch deleted are already removed with them.
     if (!more) {
       bytesReclaimed += await this.sweepOrphanLogs(
-        cutoffMs,
+        dirCutoff,
         options?.dryRun ?? false,
         localLogDirs,
       );
@@ -1712,6 +1866,80 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     }
 
     return { deleted, bytesReclaimed, deletedRunIds, more };
+  }
+
+  async deleteByIds(
+    workflowId: WorkflowId,
+    runIds: readonly string[],
+  ): Promise<string[]> {
+    const dir = this.getRunsDir(workflowId);
+    const localLogDirs = new Map<string, string>();
+    const removed: string[] = [];
+    for (const runId of runIds) {
+      if (!isSinglePathSegment(runId)) continue;
+      const yamlPath = join(dir, `workflow-run-${runId}.yaml`);
+      try {
+        await Deno.lstat(yamlPath);
+      } catch (error) {
+        if (error instanceof Deno.errors.NotFound) continue;
+        throw error;
+      }
+      await this.removeRunFile(
+        workflowId,
+        dir,
+        yamlPath,
+        runId,
+        false,
+        localLogDirs,
+      );
+      removed.push(runId);
+    }
+    if (removed.length > 0) {
+      if (resolve(dir) !== resolve(this.getLocalIndexDir(workflowId))) {
+        await deleteRunIndex(dir);
+      }
+      await this.dropRemovedIndexEntries(workflowId, dir, removed);
+    }
+    for (const logPath of localLogDirs.values()) {
+      await cleanupEmptyParentDirs(logPath, this.getLocalRunsDir());
+    }
+    return removed;
+  }
+
+  /** removes one run's record, logs and starts, and stages its tombstones */
+  private async removeRunFile(
+    workflowId: WorkflowId,
+    dir: string,
+    yamlPath: string,
+    runId: string,
+    dryRun: boolean,
+    localLogDirs: Map<string, string>,
+  ): Promise<number> {
+    if (!dryRun) {
+      await withChangeSignalled(
+        this.markDirty,
+        { kind: "remove", path: yamlPath },
+        { typed: true },
+        async () => {
+          try {
+            await Deno.remove(yamlPath);
+          } catch (error) {
+            if (!(error instanceof Deno.errors.NotFound)) throw error;
+          }
+        },
+      );
+    }
+    const logBytes = await this.removeRunLogs(
+      workflowId,
+      yamlPath,
+      dryRun,
+      localLogDirs,
+    );
+    if (!dryRun) {
+      await cleanupEmptyParentDirs(yamlPath, this.baseDir);
+      await this.stageRunRemoval(workflowId, runId, dir);
+    }
+    return logBytes;
   }
 
   /**
@@ -1756,15 +1984,18 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
    * checked keeps its log
    */
   private async sweepOrphanLogs(
-    cutoffMs: number,
+    dirCutoff: (workflowId: string) => number | undefined,
     dryRun: boolean,
     localLogDirs: Map<string, string>,
   ): Promise<number> {
     const localRoot = this.getLocalRunsDir();
-    const thresholdMs = Math.min(cutoffMs, Date.now() - ORPHAN_LOG_MIN_AGE_MS);
+    const minAgeMs = Date.now() - ORPHAN_LOG_MIN_AGE_MS;
     let bytes = 0;
     for (const entry of await listDirEntries(localRoot)) {
       if (!entry.isDirectory) continue;
+      const dirCutoffMs = dirCutoff(entry.name);
+      if (dirCutoffMs === undefined) continue;
+      const thresholdMs = Math.min(dirCutoffMs, minAgeMs);
       const localDir = join(localRoot, entry.name);
       const storeDir = join(this.baseDir, entry.name);
       for (const fileEntry of await listDirEntries(localDir)) {
@@ -1907,21 +2138,59 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     return await this.runIndexCache.get(workflowId, async (sharedSignal) => {
       const runsDir = this.getRunsDir(workflowId);
       const indexDir = this.getLocalIndexDir(workflowId);
-      const index = await this.validateIndex(runsDir, indexDir, sharedSignal);
+      const index = await this.validateIndex(
+        runsDir,
+        indexDir,
+        sharedSignal,
+        (opened) => withScanPermit("search", opened, sharedSignal),
+      );
       await this.warnLeftOut(runsDir);
-      if (index) {
-        return {
-          snapshot: RunIndexSnapshot.of(indexToSummaries(index.entries)),
-          fromIndex: index.inStep,
-        };
-      }
+      if (!index) return { snapshot: RunIndexSnapshot.of([]), fromIndex: true };
       return {
-        snapshot: RunIndexSnapshot.of(
-          await this.readSummariesByWorkflowId(workflowId),
-        ),
-        fromIndex: false,
+        snapshot: RunIndexSnapshot.of(indexToSummaries(index.entries)),
+        fromIndex: index.inStep,
+        ...(index.position ? { position: index.position } : {}),
       };
     }, signal);
+  }
+
+  /**
+   * kept only when it lists exactly the run records by name, the check a whole
+   * read makes before its snapshot is kept; follows only appends, as every
+   * other writer replaces the index by rename and the tail reader then refuses
+   */
+  private async followRunIndex(
+    workflowId: WorkflowId,
+    from: FollowedRunIndex,
+    signal: AbortSignal,
+  ): Promise<FollowedRunIndex | null> {
+    const records = await withScanPermit(
+      "search",
+      () => listDirEntries(this.getRunsDir(workflowId)),
+      signal,
+    );
+    const tail = await withScanPermit(
+      "search",
+      () => readRunIndexTail(this.getLocalIndexDir(workflowId), from.position),
+      signal,
+    );
+    signal.throwIfAborted();
+    if (!tail) return null;
+    const changes = tail.lines.map((line): RunIndexChange =>
+      "removed" in line
+        ? { removed: line.id }
+        : { summary: indexToSummaries({ [line.id]: line.entry })[0] }
+    );
+    const snapshot = from.snapshot.applying(changes);
+    const listed = new Set(snapshot.runs.map((run) => run.summary.id));
+    let count = 0;
+    for (const entry of records) {
+      if (!isYamlRunFile(entry)) continue;
+      count++;
+      if (!listed.has(runIdFromFileName(entry.name))) return null;
+    }
+    if (count === 0 || count !== listed.size) return null;
+    return { snapshot, position: tail.position };
   }
 
   /**
@@ -1971,7 +2240,94 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     status: string,
     signal?: AbortSignal,
   ): Promise<WorkflowRunSummary[]> {
-    return this.listByStatus(workflowId, status, signal, openDirectly);
+    return status === "suspended"
+      ? this.listSuspended(workflowId, signal)
+      : this.listByStatus(workflowId, status, signal, openDirectly);
+  }
+
+  private async listSuspended(
+    workflowId: WorkflowId,
+    signal: AbortSignal | undefined,
+  ): Promise<WorkflowRunSummary[]> {
+    const index = await this.suspendedRunCache.get(workflowId, signal);
+    await this.warnLeftOut(this.getRunsDir(workflowId));
+    if (index) return indexToSummaries(index);
+    const all = await this.readSummariesByWorkflowId(workflowId);
+    return all.filter((s) => s.status === "suspended");
+  }
+
+  /**
+   * the lines are appended in one queued change and no index is read: a save
+   * writes its record before it queues its line, so a record read in the queue
+   * is at least as new as every line already written
+   */
+  private async correctIndexLines(
+    workflowId: WorkflowId,
+    lineStatuses: ReadonlyMap<string, string>,
+    signal: AbortSignal | undefined,
+  ): Promise<Map<string, LineCorrection>> {
+    const answers = new Map<string, LineCorrection>();
+    const stale: WorkflowRunId[] = [];
+    for (const [id, lineStatus] of lineStatuses) {
+      signal?.throwIfAborted();
+      const runId = id as WorkflowRunId;
+      const run = await this.findForCorrection(workflowId, runId);
+      if (run && run.status !== lineStatus) stale.push(runId);
+      answers.set(id, run?.status === lineStatus ? "agrees" : "failed");
+    }
+    if (stale.length === 0) return answers;
+    signal?.throwIfAborted();
+    const indexDir = this.getLocalIndexDir(workflowId);
+    try {
+      await withIndexQueue(indexDir, async () => {
+        const lines: RunIndexLine[] = [];
+        for (const runId of stale) {
+          signal?.throwIfAborted();
+          const path = this.getPath(workflowId, runId);
+          const statAt = this.now();
+          const before = await statRecord(path);
+          const run = await this.findForCorrection(workflowId, runId);
+          const after = await statRecord(path);
+          if (!run) continue;
+          const summary = parseWorkflowRunSummary(run.toPersistedData());
+          lines.push({
+            id: runId,
+            entry: indexEntryOf(
+              summary,
+              sameFingerprint(before, after, statAt),
+            ),
+          });
+        }
+        if (lines.length === 0) return;
+        signal?.throwIfAborted();
+        await this.appendIndexLines(
+          this.getRunsDir(workflowId),
+          indexDir,
+          lines,
+          false,
+        );
+        for (const { id } of lines) answers.set(id, "corrected");
+      });
+    } catch (error) {
+      signal?.throwIfAborted();
+      logger
+        .warn`Failed to correct ${stale.length} run index lines of workflow ${workflowId}: ${error}`;
+    }
+    return answers;
+  }
+
+  /** a record that cannot be read is left to the reads that report it */
+  private async findForCorrection(
+    workflowId: WorkflowId,
+    runId: WorkflowRunId,
+  ): Promise<WorkflowRun | null> {
+    try {
+      return await this.findById(workflowId, runId);
+    } catch (error) {
+      logger
+        .debug`Could not check the index line of run ${runId} of workflow ${workflowId}: ${error}`;
+      return null;
+    }
   }
 
   private async listByStatus(
@@ -2051,6 +2407,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     return validated?.entries ?? null;
   }
 
+  /** null only when the runs directory holds no run records */
   private async validateIndex(
     runsDir: string,
     indexDir: string,
@@ -2067,7 +2424,15 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
       return await this.repairIndex(runsDir, indexDir, signal);
     }
 
-    return { entries: result.entries, inStep: true };
+    // not stale: a record named for another body id would repair every read
+    if (!listsEveryRecord(result.entries, entries)) {
+      return { entries: result.entries, inStep: false };
+    }
+    return {
+      entries: result.entries,
+      inStep: true,
+      position: result.position,
+    };
   }
 
   /**
@@ -2250,7 +2615,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
       if (current && fingerprintMatches(entries[runId]?.record, current)) {
         continue;
       }
-      const read = await readIndexedRecord(path, tally);
+      const read = await readIndexedRecord(path, this.now(), tally);
       if (read === null) {
         if (runId in entries) {
           delete entries[runId];
@@ -2359,7 +2724,11 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
           continue;
         }
         count++;
-        const read = await readIndexedRecord(join(runsDir, entry.name), tally);
+        const read = await readIndexedRecord(
+          join(runsDir, entry.name),
+          this.now(),
+          tally,
+        );
         if (!read) continue;
         index[read.summary.id] = indexEntryOf(read.summary, read.record);
       }
@@ -2397,6 +2766,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     run: WorkflowRun,
     path: string,
     written: string,
+    writtenFile?: Deno.FileInfo,
   ): Promise<void> {
     const indexDir = this.getLocalIndexDir(workflowId);
     await withIndexQueue(indexDir, async () => {
@@ -2406,7 +2776,12 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
         // Fingerprinted only while the file still holds what this save
         // wrote: another writer may have replaced it since, and an entry
         // with no fingerprint is read and corrected by verifyIndexes.
-        const record = await fingerprintIfContent(path, written);
+        const record = await fingerprintIfContent(
+          path,
+          written,
+          writtenFile,
+          this.now(),
+        );
         await this.appendIndexLines(
           this.getRunsDir(workflowId),
           indexDir,
@@ -2474,6 +2849,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
   ): Promise<void> {
     const indexDir = this.getLocalIndexDir(workflowId);
     this.runIndexCache.delete(workflowId);
+    this.suspendedRunCache.delete(workflowId);
     if (!await runIndexFilesExist(indexDir)) return;
     await withIndexQueue(indexDir, async () => {
       try {
@@ -2522,6 +2898,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
         // save() writes the record before it queues its entry, so this read
         // is at least as new as every entry already written.
         const path = this.getPath(workflowId, run.id);
+        const statAt = this.now();
         const before = await statRecord(path);
         const current = await this.findById(workflowId, run.id);
         const after = await statRecord(path);
@@ -2530,7 +2907,10 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
         const summary = parseWorkflowRunSummary(current.toPersistedData());
         await this.appendIndexLines(this.getRunsDir(workflowId), indexDir, [{
           id: current.id,
-          entry: indexEntryOf(summary, sameFingerprint(before, after)),
+          entry: indexEntryOf(
+            summary,
+            sameFingerprint(before, after, statAt),
+          ),
         }], false);
       });
     } catch (error) {
@@ -2643,6 +3023,7 @@ function skipUnreadable(error: unknown): boolean {
  */
 async function readIndexedRecord(
   path: string,
+  nowMs: number,
   tally?: RecordReadTally,
 ): Promise<{ summary: WorkflowRunSummary; record?: RecordFingerprint } | null> {
   const before = await statRecord(path);
@@ -2658,28 +3039,50 @@ async function readIndexedRecord(
   const after = await statRecord(path);
   const summary = summaryFromRecord(path, content);
   if (!summary) return null;
-  return { summary, record: sameFingerprint(before, after) };
+  return { summary, record: sameFingerprint(before, after, nowMs) };
 }
 
+/**
+ * a save that knows the file it wrote checks the path still names that file
+ * rather than reading the record back; a platform with no inode reads it
+ */
 async function fingerprintIfContent(
   path: string,
   expected: string,
+  writtenFile: Deno.FileInfo | undefined,
+  nowMs: number,
 ): Promise<RecordFingerprint | undefined> {
   try {
     const before = await statRecord(path);
-    const content = await Deno.readTextFile(path);
+    const holdsWritten = writtenFile !== undefined && writtenFile.ino !== null
+      ? sameFile(writtenFile, await Deno.stat(path))
+      : await Deno.readTextFile(path) === expected;
     const after = await statRecord(path);
-    return content === expected ? sameFingerprint(before, after) : undefined;
+    return holdsWritten ? sameFingerprint(before, after, nowMs) : undefined;
   } catch {
     return undefined;
   }
 }
 
+/** ctime is left out: the rename after the write moves it on some platforms */
+function sameFile(written: Deno.FileInfo, current: Deno.FileInfo): boolean {
+  return written.ino !== null && current.ino === written.ino &&
+    current.dev === written.dev && current.size === written.size &&
+    current.mtime !== null &&
+    current.mtime.getTime() === written.mtime?.getTime();
+}
+
+/**
+ * a racy stat is left unfingerprinted, as git leaves racily clean entries: a
+ * same-size rewrite later in the same ctime second would not move it
+ */
 function sameFingerprint(
   before: RecordFingerprint | undefined | null,
   after: RecordFingerprint | undefined | null,
+  nowMs: number,
 ): RecordFingerprint | undefined {
-  return before && after && fingerprintMatches(before, after)
+  return before && after && fingerprintMatches(before, after) &&
+      !isRacyStat(after, nowMs)
     ? after
     : undefined;
 }
@@ -2709,6 +3112,7 @@ function summaryToIndexEntry(
     triggerSource: summary.triggerSource,
     failedStep: summary.failedStep,
     failureReason: summary.failureReason,
+    ...(summary.approvalRejected ? { approvalRejected: true } : {}),
     stepProgress: summary.stepProgress,
     awaitingResume: summary.awaitingResume,
     parentRun: summary.parentRun,
@@ -2767,6 +3171,7 @@ function indexToSummaries(index: WorkflowRunIndex): WorkflowRunSummary[] {
       triggerSource: entry.triggerSource,
       failedStep: entry.failedStep,
       failureReason: entry.failureReason,
+      approvalRejected: entry.approvalRejected === true ? true : undefined,
       stepProgress: entry.stepProgress,
       awaitingResume: entry.awaitingResume,
       ...indexEntryLinks(entry),

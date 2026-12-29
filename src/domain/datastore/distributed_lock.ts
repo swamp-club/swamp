@@ -32,6 +32,11 @@ export interface LockInfo {
    */
   nonce?: string;
   /**
+   * places pid on the kernel that assigned it; written by another process, so
+   * read it through parseProcessIdentity. Without it nothing says which kernel the pid is from
+   */
+  process?: unknown;
+  /**
    * set when the lock is held but its holder is still writing it: holder,
    * hostname and pid are placeholders, there is no nonce, and it cannot be
    * force-released until readable
@@ -111,6 +116,24 @@ export interface DistributedLock {
    * new lock
    */
   forceRelease(expectedNonce: string): Promise<boolean>;
+
+  /**
+   * rewritten under its nonce with `ttlMs` (at most MAX_RETAIN_TTL_MS), never
+   * over another holder's; it outlives the process until forceRelease(nonce)
+   */
+  retain?(ttlMs: number): Promise<void>;
+}
+
+/** the longest a retained lock keeps others out; finish or revert ends it sooner */
+export const MAX_RETAIN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** a retain past the bound, or of nothing, refuses before any write */
+export function assertRetainTtl(ttlMs: number): void {
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0 || ttlMs > MAX_RETAIN_TTL_MS) {
+    throw new Error(
+      `A lock cannot be retained for ${ttlMs}ms: the limit is ${MAX_RETAIN_TTL_MS}ms`,
+    );
+  }
 }
 
 function isGlobalDatastoreLock(lockKey: string): boolean {
@@ -183,6 +206,53 @@ export class LockWaitCycleError extends UserError {
   }
 }
 
+const RUN_UNDER_PARENT_ADVICE =
+  `To run a method, call context.runModel instead of starting a swamp ` +
+  `command: it runs under the lock already held. Otherwise move the command ` +
+  `into a workflow step of its own.`;
+
+export interface LockHeldByParentRunDetails {
+  modelType: string;
+  modelId: string;
+  behaviorName?: string;
+  holderPid: number;
+}
+
+/**
+ * not a LockTimeoutError; exits 1 rather than 75 because a retry inside the run
+ * that holds the lock meets the same lock
+ */
+export class LockHeldByParentRunError extends UserError {
+  override readonly name = "LockHeldByParentRunError";
+  readonly holderPid: number;
+
+  constructor(details: LockHeldByParentRunDetails) {
+    const behavior = details.behaviorName === undefined
+      ? `${details.modelType}/${details.modelId}`
+      : `"${details.behaviorName}"`;
+    super(
+      `Behavior ${behavior} is locked by the run that started this command ` +
+        `(pid ${details.holderPid}), which keeps the lock until it ends, so ` +
+        `this command did not wait for it. ${RUN_UNDER_PARENT_ADVICE}`,
+      "lock_held_by_parent_run",
+    );
+    this.holderPid = details.holderPid;
+  }
+}
+
+/** the original stays as the cause, which still marks the paths it names */
+export function explainAncestorLockTimeout(
+  error: LockTimeoutError,
+  holderPid: number,
+): LockTimeoutError {
+  return new LockTimeoutError(error.lockKey, error.holder, error.waitedMs, {
+    message: `${error.message}. The holder, swamp pid ${holderPid}, is above ` +
+      `this command: if its run is waiting for this command, neither can ` +
+      `continue. ${RUN_UNDER_PARENT_ADVICE}`,
+    cause: error,
+  });
+}
+
 export interface LockTimeoutErrorOptions {
   message?: string;
   cause?: unknown;
@@ -241,5 +311,9 @@ export function withCoreLockErrors(lock: DistributedLock): DistributedLock {
     withLock: <T>(fn: () => Promise<T>) => lock.withLock(fn).catch(rethrow),
     inspect: () => lock.inspect(),
     forceRelease: (expectedNonce: string) => lock.forceRelease(expectedNonce),
+    // optional: offered exactly when the extension's lock offers it
+    ...(typeof lock.retain === "function"
+      ? { retain: (ttlMs: number) => lock.retain!(ttlMs) }
+      : {}),
   };
 }

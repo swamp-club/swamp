@@ -82,6 +82,7 @@ async function install(
     lockfileRepository: lockfile,
     skillsDirs: [join(repoDir, ".claude", "skills")],
     repoDir,
+    installPolicy: null,
     alreadyPulled: new Set(),
     depth: 0,
     force: false,

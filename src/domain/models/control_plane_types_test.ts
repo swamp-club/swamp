@@ -23,11 +23,13 @@ import {
   CONTROL_PLANE_STORED_TYPES,
   isControlPlaneModelType,
   isDelegationModelType,
+  isNamedWithinType,
   normalizeModelTypeName,
+  TYPES_NAMED_WITHIN_TYPE,
 } from "./control_plane_types.ts";
 import { modelRegistry } from "./models.ts";
 
-Deno.test("CONTROL_PLANE_MODEL_TYPES: pins the ten control-plane types", () => {
+Deno.test("CONTROL_PLANE_MODEL_TYPES: pins the eleven control-plane types", () => {
   assertEquals([...CONTROL_PLANE_MODEL_TYPES].sort(), [
     "swamp/delegation",
     "swamp/enrollment-token",
@@ -36,10 +38,42 @@ Deno.test("CONTROL_PLANE_MODEL_TYPES: pins the ten control-plane types", () => {
     "swamp/group",
     "swamp/integration",
     "swamp/pending-dispatch",
+    "swamp/policy-release",
     "swamp/server-token",
     "swamp/step-lease",
     "swamp/worker",
   ]);
+});
+
+Deno.test("isNamedWithinType: holds for a closed list of types, and any other shares its names with every type", () => {
+  assertEquals([...TYPES_NAMED_WITHIN_TYPE].sort(), [
+    "swamp/delegation",
+    "swamp/grant",
+    "swamp/integration",
+    "swamp/pending-dispatch",
+    "swamp/policy-release",
+    "swamp/serve-member",
+    "swamp/serve-share",
+    "swamp/server-token",
+    "swamp/step-lease",
+    "swamp/worker",
+  ]);
+  for (const type of TYPES_NAMED_WITHIN_TYPE) {
+    assertEquals(isNamedWithinType(type), true, type);
+  }
+  for (
+    const type of [
+      "swamp/enrollment-token",
+      "swamp/group",
+      "swamp/a-type-added-later",
+      "swamp/worker/nested",
+      "acme/worker",
+      "@acme/thing",
+      "",
+    ]
+  ) {
+    assertEquals(isNamedWithinType(type), false, type);
+  }
 });
 
 Deno.test("isControlPlaneModelType: matches every normalized form of a control-plane type", () => {

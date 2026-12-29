@@ -25,6 +25,7 @@ import {
   LocalEncryptionVaultProvider,
 } from "./local_encryption_vault_provider.ts";
 import { getVaultTypes, RENAMED_VAULT_TYPES } from "./vault_types.ts";
+import { UnsupportedVaultTypeError } from "./vault_unavailable_error.ts";
 import {
   describeVaultConfigFields,
   explainVaultConfigIssues,
@@ -69,7 +70,7 @@ export function createVaultProvider(
       );
     default: {
       const allTypes = vaultTypeRegistry.getAll().map((v) => v.type);
-      throw new Error(
+      throw new UnsupportedVaultTypeError(
         `Unsupported vault type: '${type}' (vault '${name}').` +
           suggestVaultType(type, allTypes),
       );

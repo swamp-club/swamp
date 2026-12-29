@@ -25,6 +25,7 @@ import { createLibSwampContext } from "../../libswamp/context.ts";
 import {
   createRepoInitDeps,
   createRepoUpgradeDeps,
+  createRepoWorkspaceRegistrar,
   repoInit,
   repoUpgrade,
 } from "../../libswamp/repo/init.ts";
@@ -48,6 +49,7 @@ import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_mark
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import { VALID_AI_TOOLS } from "../ai_tool_parser.ts";
 import { repoPruneCommand } from "./repo_prune.ts";
+import { repoSchemaCommand } from "./repo_schema.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -92,6 +94,21 @@ export function resolveToolFlag(toolOption: unknown): string[] | undefined {
   return result;
 }
 
+/**
+ * a new repository starts on v3 unless --format says otherwise; one bound to a
+ * serve with --server keeps v2, as setup --server does
+ */
+export function repoInitDatastoreFormat(
+  format: unknown,
+  server: unknown,
+): 2 | 3 {
+  if (format === undefined) return server ? 2 : 3;
+  if (format === 2 || format === 3) return format;
+  throw new UserError(
+    `--format must be 2 or 3, got ${String(format)}. Nothing was changed.`,
+  );
+}
+
 export async function repoInitAction(
   options: AnyOptions,
   pathArg?: string,
@@ -100,9 +117,16 @@ export async function repoInitAction(
   cliCtx.logger.debug`Initializing repository at: ${pathArg ?? "."}`;
 
   const tools = resolveToolFlag(options.tool);
+  const datastoreFormat = repoInitDatastoreFormat(
+    options.format,
+    options.server,
+  );
 
   const ctx = createLibSwampContext({ logger: cliCtx.logger });
-  const deps = createRepoInitDeps(VERSION);
+  const deps = {
+    ...createRepoInitDeps(VERSION),
+    registerWorkspace: createRepoWorkspaceRegistrar(VERSION),
+  };
   const renderer = createRepoInitRenderer(cliCtx.outputMode);
   await consumeStream(
     repoInit(ctx, deps, {
@@ -113,6 +137,7 @@ export async function repoInitAction(
       serverAddress: options.server as string | undefined,
       // --no-vault sets this false; it is absent otherwise.
       vault: options.vault !== false,
+      datastoreFormat,
     }),
     renderer.handlers(),
   );
@@ -128,7 +153,9 @@ const TOOL_FLAG_DESCRIPTION =
   "Custom tools defined via `swamp agent setup` are also accepted.";
 
 export const repoInitCommand = new Command()
-  .description("Initialize a new swamp repository")
+  .description(
+    "Initialize a new swamp repository and add it to your workspaces",
+  )
   .example("Initialize in current directory", "swamp repo init")
   .example("Initialize in a specific path", "swamp repo init ./my-project")
   .example(
@@ -137,10 +164,13 @@ export const repoInitCommand = new Command()
   )
   .example("Force reinitialize", "swamp repo init --force")
   .example("Initialize without the default vault", "swamp repo init --no-vault")
+  .example("Initialize on the format 2 datastore", "swamp repo init --format 2")
   .arguments("[path:string]")
   .option(
     "-f, --force",
-    "Reinitialize if already exists (not an alias for --yes)",
+    "Reinitialize if already exists: replaces the enrolled tools and rewrites " +
+      "swamp's files for them, and keeps the other settings in .swamp.yaml " +
+      "(not an alias for --yes)",
   )
   .type("toolName", new ToolNameType())
   .option("-t, --tool <tool:toolName>", TOOL_FLAG_DESCRIPTION, {
@@ -151,13 +181,21 @@ export const repoInitCommand = new Command()
     "Skip creating the default vault. By default init creates a local_encryption vault named `default` and records it as `defaultVault` in .swamp.yaml",
   )
   .option(
+    "--format <format:integer>",
+    "Datastore format for a new repository: 3 (the default, a v3 commit log " +
+      "in .swamp/commits) or 2 (files). An existing repository keeps its " +
+      "datastore. With --server the default is 2",
+  )
+  .option(
     "--server <url:string>",
     "Default serve URL for this repository — stored in .swamp.yaml as serverAddress (env: SWAMP_SERVE_URL overrides at runtime). A URL with credentials, a query string or a fragment is refused — give remote commands the token with --token, or store it with swamp auth server-login",
   )
   .action(repoInitAction);
 
 export const repoUpgradeCommand = new Command()
-  .description("Upgrade an existing swamp repository")
+  .description(
+    "Upgrade an existing swamp repository and add it to your workspaces, again if it was removed",
+  )
   .example(
     "Upgrade preserving the enrolled tools",
     "swamp repo upgrade",
@@ -183,7 +221,10 @@ export const repoUpgradeCommand = new Command()
     const tools = resolveToolFlag(options.tool);
 
     const ctx = createLibSwampContext({ logger: cliCtx.logger });
-    const deps = createRepoUpgradeDeps(VERSION);
+    const deps = {
+      ...createRepoUpgradeDeps(VERSION),
+      registerWorkspace: createRepoWorkspaceRegistrar(VERSION),
+    };
 
     // build the install deps so the upgrade runs the install pass afterward,
     // which completes any legacy-layout migration.
@@ -217,6 +258,9 @@ export const repoUpgradeCommand = new Command()
         { lockfilePath, publish: true },
       )
       : undefined;
+    if (extensionInstallDeps && lockfileTransaction) {
+      extensionInstallDeps.keepMatchingLockfileEntries = true;
+    }
 
     const renderer = createRepoUpgradeRenderer(cliCtx.outputMode);
     await withManagedLockfileTransaction(
@@ -246,4 +290,5 @@ export const repoCommand = new Command()
   .action(groupCommandAction)
   .command("init", repoInitCommand)
   .command("upgrade", repoUpgradeCommand)
-  .command("prune", repoPruneCommand);
+  .command("prune", repoPruneCommand)
+  .command("schema", repoSchemaCommand);

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { Utf8DecoderStream } from "../domain/utf8_stream_decoder.ts";
 import { createTlsHttpClient } from "../cli/remote_run.ts";
 import {
   observationOutcome,
@@ -28,6 +29,7 @@ import type {
   ResourceWriteOverrides,
 } from "../domain/models/model.ts";
 import {
+  type DataPlaneUploadState,
   DISPATCH_SECRETS_PATH,
   type DispatchSecretLoadReference,
   type DispatchSecretLoadRefusal,
@@ -37,22 +39,55 @@ import {
   MAX_DISPATCH_SECRET_LOADS,
   type QueryDataParams,
   type ReadOutputParams,
+  SOURCE_CONFIG_PATH,
+  type SourceConfigResponse,
+  SourceConfigResponseSchema,
   type WithheldAsset,
   WORKER_OUTPUTS_PATH,
   WORKER_QUERY_PATH,
+  WRITE_OPEN_FROM_HEADER,
+  WRITE_SEQ_HEADER,
 } from "../domain/remote/protocol.ts";
+import {
+  RepeatableRequest,
+  SentBytes,
+  UPLOAD_CHECK_MS,
+  UploadWatch,
+} from "./repeatable_request.ts";
 import { secretReadKey } from "../domain/vaults/secret_loader.ts";
 
 const logger = getSwampLogger(["worker", "data-plane"]);
 
 export const DATA_PLANE_TIMEOUT_MS = 60_000;
 
+export const WORKER_QUERY_TIMEOUT_ENV_VAR = "SWAMP_WORKER_QUERY_TIMEOUT_MS";
+
+// a timer delay above this overflows and fires at once
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
+/** a value that is not a positive integer a timer can hold keeps the default */
+export function resolveDataPlaneTimeoutMs(): number {
+  const value = Deno.env.get(WORKER_QUERY_TIMEOUT_ENV_VAR)?.trim();
+  if (value && /^[0-9]+$/.test(value)) {
+    const parsed = Number(value);
+    if (parsed > 0 && parsed <= MAX_TIMER_DELAY_MS) return parsed;
+  }
+  return DATA_PLANE_TIMEOUT_MS;
+}
+
 /**
  * serve saves an accepted write even if the worker stops waiting and writes are
- * not idempotent, so a write cannot be retried; a short timeout would fail a
- * step whose data was saved
+ * not idempotent, so one is sent again only under its write number; a short
+ * timeout would fail a step whose data was saved
  */
 export const DATA_PLANE_WRITE_TIMEOUT_MS = 15 * 60_000;
+
+/** how long a write goes unanswered before its connection is doubted */
+export const WRITE_SILENT_MS = 30_000;
+export const WRITE_RESEND_MS = 60_000;
+
+/** a fetch on its own HTTP client; closing it leaves its open requests alone */
+export type DataPlaneFetch = typeof fetch & { close?: () => void };
 
 export interface RemoteDataHandle {
   dataId: string;
@@ -61,7 +96,13 @@ export interface RemoteDataHandle {
   kind: "resource" | "file";
   version: number;
   size: number;
+  /** absent from an orchestrator that predates it */
+  sha256?: string;
   tags: Record<string, string>;
+  /** absent from an orchestrator that predates it */
+  specChangeWarnings?: string[];
+  /** absent from an orchestrator that predates it */
+  vaultValueWarnings?: string[];
 }
 
 /**
@@ -128,6 +169,15 @@ export interface DataPlaneClientOptions {
   fetchImpl?: typeof fetch;
   maxCacheEntries?: number;
   extraHeaders?: Record<string, string>;
+  /** a fetch that shares no connection with an earlier one, for a reconnect */
+  freshFetch?: () => DataPlaneFetch;
+  /** serve runs a numbered write once, so one without a reply is sent again */
+  writeOnce?: boolean;
+  uploadCheckMs?: number;
+  uploadStallMs?: number;
+  uploadUnseenMs?: number;
+  writeSilentMs?: number;
+  writeResendMs?: number;
 }
 
 function combineSignals(
@@ -141,6 +191,14 @@ function combineSignals(
   return signals.length === 1 ? signals[0] : AbortSignal.any(signals);
 }
 
+/** the upload can no longer give the step a file */
+class UploadLostError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UploadLostError";
+  }
+}
+
 /** executables is the subset of files declared in the manifest's binaries */
 export interface BundleAssetListing {
   files: string[];
@@ -150,12 +208,16 @@ export interface BundleAssetListing {
 
 export class DataPlaneClient {
   readonly #options: DataPlaneClientOptions;
-  readonly #fetch: typeof fetch;
+  #fetch: DataPlaneFetch;
   readonly #timeoutMs: number;
   readonly #writeTimeoutMs: number;
   readonly #maxCacheEntries: number;
   /** Immutable (contentPath) → bytes. Versioned handles never change. */
   readonly #artifactCache = new Map<string, Uint8Array>();
+  /** what a reconnect does to each request or upload still without a reply */
+  readonly #unanswered = new Set<() => void>();
+  readonly #openWrites = new Set<number>();
+  #nextWrite = 1;
 
   constructor(options: DataPlaneClientOptions) {
     this.#options = options;
@@ -170,6 +232,62 @@ export class DataPlaneClient {
     return this.#artifactCache.size;
   }
 
+  /** the worker's connections may be dead, so nothing waits on them alone */
+  reconnected(): void {
+    this.#renewFetch();
+    for (const again of [...this.#unanswered]) again();
+  }
+
+  #renewFetch(): void {
+    const fresh = this.#options.freshFetch?.();
+    if (fresh === undefined) return;
+    this.#fetch.close?.();
+    this.#fetch = fresh;
+  }
+
+  /** requests that fall silent on one connection share its replacement */
+  #doubt(used: DataPlaneFetch): void {
+    if (used === this.#fetch) this.#renewFetch();
+  }
+
+  /** the reply to `send`, which a reconnect repeats when that is safe */
+  async #reply(
+    send: (fetch: DataPlaneFetch, signal: AbortSignal) => Promise<Response>,
+    how: { repeatable: boolean; onceOnly: boolean },
+    signal: AbortSignal | undefined,
+  ): Promise<Response> {
+    let used = this.#fetch;
+    const request = new RepeatableRequest((attempt) => {
+      used = this.#fetch;
+      return send(used, attempt);
+    }, { signal });
+    if (!how.repeatable) return await request.start();
+    const again = () => request.repeat();
+    this.#unanswered.add(again);
+    let silence: ReturnType<typeof setTimeout> | undefined;
+    // only where serve runs it once: a stalled serve gets the write twice
+    if (how.onceOnly) {
+      const silent = () => {
+        this.#doubt(used);
+        request.repeat();
+        silence = setTimeout(
+          silent,
+          this.#options.writeResendMs ?? WRITE_RESEND_MS,
+        );
+      };
+      silence = setTimeout(
+        silent,
+        this.#options.writeSilentMs ?? WRITE_SILENT_MS,
+      );
+    }
+    try {
+      return await request.start();
+    } finally {
+      clearTimeout(silence);
+      this.#unanswered.delete(again);
+    }
+  }
+
   async #request(
     method: string,
     path: string,
@@ -178,6 +296,8 @@ export class DataPlaneClient {
       signal?: AbortSignal;
       timeoutMs?: number | null;
       write?: boolean;
+      /** a file's content: never sent twice */
+      upload?: boolean;
       headers?: Record<string, string>;
       /**
        * Hand back a reply that is not OK rather than throw on it, for a
@@ -195,6 +315,11 @@ export class DataPlaneClient {
     const timeoutSignal = timeoutMs === null
       ? undefined
       : AbortSignal.timeout(timeoutMs);
+    const signal = combineSignals(timeoutSignal, init?.signal);
+    const writeSeq = this.#options.writeOnce && init?.write && !init.upload
+      ? this.#nextWrite++
+      : undefined;
+    if (writeSeq !== undefined) this.#openWrites.add(writeSeq);
     let response: Response;
     const requestId = crypto.randomUUID();
     const observation = observeExecution("data.client", {
@@ -203,18 +328,33 @@ export class DataPlaneClient {
     });
     try {
       response = await observation.run(() =>
-        this.#fetch(url, {
-          method,
-          body: init?.body,
-          headers: {
-            ...this.#options.extraHeaders,
-            authorization: `Bearer ${this.#options.credential()}`,
-            ...init?.headers,
-            ...observation.carrier,
-            "x-swamp-request-id": requestId,
+        this.#reply(
+          (fetch, attempt) =>
+            fetch(url, {
+              method,
+              body: init?.body,
+              headers: {
+                ...this.#options.extraHeaders,
+                authorization: `Bearer ${this.#options.credential()}`,
+                ...init?.headers,
+                ...observation.carrier,
+                "x-swamp-request-id": requestId,
+                ...(writeSeq === undefined ? {} : {
+                  [WRITE_SEQ_HEADER]: String(writeSeq),
+                  [WRITE_OPEN_FROM_HEADER]: String(
+                    lowestOpen(this.#openWrites),
+                  ),
+                }),
+              },
+              signal: combineSignals(signal, attempt),
+            }),
+          {
+            repeatable: !init?.upload &&
+              (!init?.write || writeSeq !== undefined),
+            onceOnly: writeSeq !== undefined,
           },
-          signal: combineSignals(timeoutSignal, init?.signal),
-        })
+          signal,
+        )
       );
     } catch (error) {
       observation.attributes({
@@ -235,11 +375,17 @@ export class DataPlaneClient {
         throw new Error(
           `Serve did not answer ${method} ${path} within ` +
             `${timeoutMs! / 1000}s` +
-            (init?.write ? "; serve may still have saved this write" : ""),
+            (init?.write
+              ? "; serve may still have saved this write"
+              : init?.timeoutMs === undefined
+              ? `; set ${WORKER_QUERY_TIMEOUT_ENV_VAR} on the worker to wait longer`
+              : ""),
           { cause: error },
         );
       }
       throw error;
+    } finally {
+      if (writeSeq !== undefined) this.#openWrites.delete(writeSeq);
     }
     if (!response.ok && init?.refusalsToCaller) {
       observation.attributes({ "http.response.status_code": response.status });
@@ -358,6 +504,22 @@ export class DataPlaneClient {
     return values;
   }
 
+  /** an event source's config; a refusal's text is left out, as nothing vouches for it */
+  async loadSourceConfig(signal?: AbortSignal): Promise<SourceConfigResponse> {
+    const response = await this.#request("POST", SOURCE_CONFIG_PATH, {
+      signal,
+      refusalsToCaller: true,
+    });
+    const body: unknown = await response.json().catch(() => undefined);
+    const reply = SourceConfigResponseSchema.safeParse(body);
+    if (!response.ok || !reply.success) {
+      throw new Error(
+        `Serve did not hand over the source's config (HTTP ${response.status})`,
+      );
+    }
+    return reply.data;
+  }
+
   async readArtifact(
     contentPath: string,
     signal?: AbortSignal,
@@ -409,16 +571,26 @@ export class DataPlaneClient {
   }
 
   async openWriter(
-    body: { specName: string; name: string; overrides?: FileWriterOverrides },
+    body: {
+      specName: string;
+      name: string;
+      overrides?: FileWriterOverrides;
+      /** a serialized content reference; sent only to a serve that stamps it */
+      contentRef?: string;
+    },
     signal?: AbortSignal,
-  ): Promise<{ writerId: string; dataId: string }> {
+  ): Promise<{ writerId: string; dataId: string; contentRef?: string }> {
     const response = await this.#request("POST", "/data/writers", {
       body: JSON.stringify(body),
       headers: { "content-type": "application/json" },
       signal,
       write: true,
     });
-    return await response.json() as { writerId: string; dataId: string };
+    return await response.json() as {
+      writerId: string;
+      dataId: string;
+      contentRef?: string;
+    };
   }
 
   /** Durable once resolved — the live-log append contract. */
@@ -446,13 +618,131 @@ export class DataPlaneClient {
     content: Uint8Array | ReadableStream<Uint8Array> | string,
     signal?: AbortSignal,
   ): Promise<RemoteDataHandle> {
-    const response = await this.#request(
-      "POST",
-      `/data/writers/${writerId}/content`,
+    const upload = async (
       // Uint8Array views are valid fetch bodies; the lib typing is narrower.
-      { body: content as BodyInit, signal, timeoutMs: null, write: true },
+      body: BodyInit,
+      signal?: AbortSignal,
+    ) => {
+      const response = await this.#request(
+        "POST",
+        `/data/writers/${writerId}/content`,
+        { body, signal, timeoutMs: null, write: true, upload: true },
+      );
+      return await response.json() as RemoteDataHandle;
+    };
+    if (!this.#options.writeOnce) {
+      return await upload(content as BodyInit, signal);
+    }
+    const stallMs = this.#options.uploadStallMs;
+    const { body, sent } = content instanceof ReadableStream
+      ? SentBytes.of(content, stallMs)
+      : {
+        body: content,
+        sent: SentBytes.whole(
+          typeof content === "string"
+            ? new TextEncoder().encode(content).byteLength
+            : content.byteLength,
+          stallMs,
+        ),
+      };
+    // aborts the upload once its outcome is known another way
+    const settled = new AbortController();
+    const checked = Promise.withResolvers<RemoteDataHandle>();
+    checked.promise.catch(() => {});
+    const used = this.#fetch;
+    const progress = new UploadWatch(
+      sent,
+      this.#options.uploadCheckMs,
+      this.#options.uploadUnseenMs,
     );
-    return await response.json() as RemoteDataHandle;
+    let watching = false;
+    const watch = () => {
+      if (watching) return;
+      watching = true;
+      this.#watchUpload(
+        writerId,
+        progress,
+        combineSignals(settled.signal, signal)!,
+      ).then(checked.resolve, (error: unknown) => {
+        // the upload itself reports a cancel or its own end
+        if (!settled.signal.aborted && !signal?.aborted) checked.reject(error);
+      });
+    };
+    const reconnected = () => {
+      progress.reconnected();
+      watch();
+    };
+    this.#unanswered.add(reconnected);
+    const silence = setTimeout(() => {
+      // the checks must not wait on the connection they are to judge
+      this.#doubt(used);
+      watch();
+    }, this.#options.writeSilentMs ?? WRITE_SILENT_MS);
+    try {
+      return await Promise.race([
+        upload(body as BodyInit, combineSignals(settled.signal, signal)),
+        checked.promise,
+      ]);
+    } finally {
+      clearTimeout(silence);
+      this.#unanswered.delete(reconnected);
+      settled.abort();
+    }
+  }
+
+  /** resolves with the saved file, or rejects once the upload is known lost */
+  async #watchUpload(
+    writerId: string,
+    watch: UploadWatch,
+    signal: AbortSignal,
+  ): Promise<RemoteDataHandle> {
+    const checkMs = this.#options.uploadCheckMs ?? UPLOAD_CHECK_MS;
+    const ask = async (method: "GET" | "DELETE") => {
+      const response = await this.#request(
+        method,
+        `/data/writers/${writerId}`,
+        { signal, refusalsToCaller: true },
+      );
+      if (response.status === 404) {
+        await response.body?.cancel();
+        throw new UploadLostError(
+          "Serve no longer knows of the file's upload, so whether it was saved is unknown",
+        );
+      }
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+      }
+      return await response.json() as DataPlaneUploadState;
+    };
+    while (true) {
+      signal.throwIfAborted();
+      const used = this.#fetch;
+      try {
+        const state = await ask("GET");
+        const verdict = watch.observe(state);
+        if (state.state === "saved") return state.handle as RemoteDataHandle;
+        if (state.state === "failed") {
+          // the upload's own reply names the reason, if it can still arrive
+          await pause(checkMs, signal);
+          throw new UploadLostError("Serve could not save the file");
+        }
+        if (verdict === "stalled") {
+          const ended = await ask("DELETE");
+          if (ended.state === "saved") return ended.handle as RemoteDataHandle;
+          throw new UploadLostError(
+            "The file's upload was cut off when the worker lost its connection to serve, and the file was not saved",
+          );
+        }
+      } catch (error) {
+        signal.throwIfAborted();
+        if (error instanceof UploadLostError) throw error;
+        this.#doubt(used);
+        logger.debug("Could not check an upload: {error}", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      await pause(checkMs, signal);
+    }
   }
 
   async finalizeWriter(
@@ -575,7 +865,7 @@ async function readStreamedList(
   let pending: string[] = [];
   if (response.body) {
     for await (
-      const chunk of response.body.pipeThrough(new TextDecoderStream())
+      const chunk of response.body.pipeThrough(new Utf8DecoderStream())
     ) {
       let start = 0;
       let newline = chunk.indexOf("\n");
@@ -610,6 +900,35 @@ export function createDataPlaneFetch(
   }
   const client = createClient({ caCerts });
   return (input, init) => baseFetch(input, { ...init, client });
+}
+
+/** numbers are added in order, so the first is the lowest */
+function lowestOpen(open: ReadonlySet<number>): number {
+  return open.values().next().value!;
+}
+
+/** resolves after `ms`, or as soon as `signal` aborts */
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const end = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", end);
+      resolve();
+    };
+    const timer = setTimeout(end, ms);
+    if (signal.aborted) end();
+    else signal.addEventListener("abort", end, { once: true });
+  });
+}
+
+/** a fetch with connections of its own, which the shared default never has */
+export function createFreshDataPlaneFetch(
+  caCerts: string[] | undefined,
+): DataPlaneFetch {
+  const client = createTlsHttpClient(caCerts?.length ? { caCerts } : {});
+  const onClient: typeof fetch = (input, init) =>
+    fetch(input, { ...init, client });
+  return Object.assign(onClient, { close: () => client.close() });
 }
 
 function routeUrl(baseUrl: string, route: string): URL {

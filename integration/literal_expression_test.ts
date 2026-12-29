@@ -279,3 +279,244 @@ Deno.test("literal(): a deferred expression holding a }} in a string round-trips
     })
   );
 });
+
+Deno.test("literal(): expression text built from constants reaches the method as text where the same expression is also written (swamp-club#3477)", async () => {
+  await withTempDir(async (dir) => {
+    const repo = createRepositoryContext({ repoDir: dir });
+    const type = ModelType.create(`test/literal-built-${crypto.randomUUID()}`);
+    const received = new Map<string, unknown>();
+    modelRegistry.register({
+      type,
+      version: "2026.12.03.1",
+      globalArguments: z.object({ message: z.string().optional() }),
+      methods: {
+        run: {
+          description: "Record the text argument and message global argument",
+          arguments: z.object({ name: z.string(), text: z.string() }),
+          execute: (raw, context) => {
+            const args = raw as { name: string; text: string };
+            received.set(args.name, args.text);
+            if (context.globalArgs.message !== undefined) {
+              received.set(`${args.name}.message`, context.globalArgs.message);
+            }
+            return Promise.resolve({ dataHandles: [] });
+          },
+        },
+      },
+    });
+    try {
+      const forms: [string, string][] = [
+        ["bare", "${{ inputs.version }}"],
+        ["fragment", "${{ literal('${{') }} inputs.version }}"],
+        ["fragment-constant", "${{ literal('${{ ') + 'inputs.version }}' }}"],
+        [
+          "binding-fragment",
+          "${{ inputs.version + ' ' + literal('${{') + ' inputs.version }}' }}",
+        ],
+        ["constant", "${{ '${{ inputs.version }}' }}"],
+        ["dollar", "${{ '$' + '{{ inputs.version }}' }}"],
+        ["split-dollar", "${{ literal('$') }}{{ inputs.version }}"],
+        ["split-braces", "$${{ literal('{{ inputs.version }}') }}"],
+        ["lone-input", "${{ inputs.open }} inputs.version }}"],
+      ];
+      const step = (name: string, text: string) =>
+        Step.create({
+          name,
+          task: StepTask.directExecution(type.normalized, `m-${name}`, "run", {
+            name,
+            text,
+          }),
+        });
+      await repo.workflowRepo.save(Workflow.create({
+        name: "built",
+        inputs: {
+          type: "object",
+          properties: {
+            version: { type: "string", default: "1.2.3" },
+            open: { type: "string", default: "${{" },
+          },
+        },
+        jobs: [Job.create({
+          name: "main",
+          steps: [
+            ...forms.map(([name, text]) => step(name, text)),
+            Step.create({
+              name: "each",
+              forEach: {
+                item: "it",
+                in: "${{ [literal('${{') + ' inputs.version }}'] }}",
+              },
+              task: StepTask.directExecution(type.normalized, "m-each", "run", {
+                name: "each",
+                text: "${{ self.it }}",
+              }),
+            }),
+            Step.create({
+              name: "global",
+              task: StepTask.directExecution(
+                type.normalized,
+                "m-global",
+                "run",
+                { name: "global", text: "x" },
+                { message: "${{ literal('${{') }} github.sha }}" },
+              ),
+            }),
+          ],
+        })],
+      }));
+      await repo.workflowRepo.save(Workflow.create({
+        name: "built-global-swamp",
+        inputs: {
+          type: "object",
+          properties: { version: { type: "string", default: "1.2.3" } },
+        },
+        jobs: [Job.create({
+          name: "main",
+          steps: [
+            step("bare-again", "${{ inputs.version }}"),
+            Step.create({
+              name: "global-swamp",
+              task: StepTask.directExecution(
+                type.normalized,
+                "m-global-swamp",
+                "run",
+                { name: "global-swamp", text: "x" },
+                { message: "${{ literal('${{') }} inputs.version }}" },
+              ),
+            }),
+          ],
+        })],
+      }));
+
+      const deps = await createWorkflowRunDeps(dir, repo, {
+        type: "filesystem",
+        path: join(dir, ".swamp"),
+      });
+      const service = deps.createExecutionService(
+        repo.workflowRepo,
+        repo.workflowRunRepo,
+        dir,
+        repo.catalogStore,
+      );
+
+      // equal to the defaults, so the inputs are authored as defaults are
+      const run = await service.execute("built", {
+        inputs: { version: "1.2.3", open: "${{" },
+      });
+      assertEquals(run.status, "succeeded", JSON.stringify(run.toData()));
+      const text = "${{ inputs.version }}";
+      assertEquals(Object.fromEntries(received), {
+        "bare": "1.2.3",
+        "fragment": text,
+        "fragment-constant": text,
+        "binding-fragment": `1.2.3 ${text}`,
+        "constant": text,
+        "dollar": text,
+        "split-dollar": text,
+        "split-braces": text,
+        "lone-input": text,
+        "each": text,
+        "global": "x",
+        "global.message": "${{ github.sha }}",
+      });
+
+      const refused = await service.execute("built-global-swamp", {
+        inputs: { version: "1.2.3" },
+      });
+      const failed = refused.toData().jobs.flatMap((job) => job.steps)
+        .find((s) => s.stepName === "global-swamp");
+      assertEquals(failed?.status, "failed", JSON.stringify(refused.toData()));
+      assertEquals(
+        String(failed?.error).includes("Refusing to persist definition"),
+        true,
+        String(failed?.error),
+      );
+      assertEquals(received.has("global-swamp"), false);
+    } finally {
+      repo.catalogStore.close();
+    }
+  });
+});
+
+Deno.test("literal(): a nested workflow receives expression text a constant built as text (swamp-club#3477)", async () => {
+  await withTempDir(async (dir) => {
+    const repo = createRepositoryContext({ repoDir: dir });
+    const type = ModelType.create(`test/literal-nested-${crypto.randomUUID()}`);
+    const received = new Map<string, unknown>();
+    modelRegistry.register({
+      type,
+      version: "2026.12.03.1",
+      globalArguments: z.object({}),
+      methods: {
+        run: {
+          description: "Record the text argument",
+          arguments: z.object({ name: z.string(), text: z.string() }),
+          execute: (raw) => {
+            const args = raw as { name: string; text: string };
+            received.set(args.name, args.text);
+            return Promise.resolve({ dataHandles: [] });
+          },
+        },
+      },
+    });
+    try {
+      const capture = (name: string, text: string) =>
+        Step.create({
+          name,
+          task: StepTask.directExecution(type.normalized, `n-${name}`, "run", {
+            name,
+            text,
+          }),
+        });
+      await repo.workflowRepo.save(Workflow.create({
+        name: "child",
+        inputs: {
+          type: "object",
+          properties: {
+            text: { type: "string" },
+            version: { type: "string", default: "1.2.3" },
+          },
+        },
+        jobs: [Job.create({
+          name: "main",
+          steps: [
+            capture("child-bare", "${{ inputs.version }}"),
+            capture("child-text", "${{ inputs.text }}"),
+          ],
+        })],
+      }));
+      await repo.workflowRepo.save(Workflow.create({
+        name: "parent",
+        jobs: [Job.create({
+          name: "main",
+          steps: [Step.create({
+            name: "call",
+            task: StepTask.workflow("child", {
+              text: "${{ literal('${{') }} inputs.version }}",
+              version: "1.2.3",
+            }),
+          })],
+        })],
+      }));
+
+      const deps = await createWorkflowRunDeps(dir, repo, {
+        type: "filesystem",
+        path: join(dir, ".swamp"),
+      });
+      const service = deps.createExecutionService(
+        repo.workflowRepo,
+        repo.workflowRunRepo,
+        dir,
+        repo.catalogStore,
+      );
+      const run = await service.execute("parent");
+      assertEquals(run.status, "succeeded", JSON.stringify(run.toData()));
+      assertEquals(Object.fromEntries(received), {
+        "child-bare": "1.2.3",
+        "child-text": "${{ inputs.version }}",
+      });
+    } finally {
+      repo.catalogStore.close();
+    }
+  });
+});

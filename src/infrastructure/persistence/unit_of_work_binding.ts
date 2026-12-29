@@ -23,7 +23,10 @@ import type {
   UnitOfWork,
   UnitOfWorkBinding,
 } from "../../domain/datastore/unit_of_work.ts";
-import type { TypedChange } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
+import type {
+  DirectAppendOptions,
+  TypedChange,
+} from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
 
 const hooks = new WeakMap<UnitOfWork, MarkDirtyHook>();
 const required = new WeakSet<MarkDirtyHook>();
@@ -59,6 +62,11 @@ export interface VersionFloorSource {
    * work sweeps whatever is left in it, however old its files' mtimes
    */
   allocated(dir: string): void;
+  /**
+   * whether another unit not yet ended allocated the version directory, so its
+   * version may still be uncommitted
+   */
+  allocatedElsewhere?(dir: string): boolean;
 }
 
 const floors = new WeakMap<UnitOfWork, VersionFloorSource>();
@@ -115,4 +123,20 @@ export const typedStagers = {
   stagerOf: (uow: UnitOfWork): TypedStager | undefined => stagers.get(uow),
   openTargetOf: (uow: UnitOfWork): UnitOfWork | undefined =>
     openTargets.get(uow)?.(),
+};
+
+/** resolves false when the changes were not taken and still need staging */
+export type DirectAppender = (
+  changes: readonly TypedChange[],
+  options?: DirectAppendOptions,
+) => Promise<boolean>;
+
+const appenders = new WeakMap<MarkDirtyHook, DirectAppender>();
+
+export const directAppenders = {
+  register(markDirty: MarkDirtyHook, append: DirectAppender): void {
+    appenders.set(markDirty, append);
+  },
+  of: (markDirty: MarkDirtyHook): DirectAppender | undefined =>
+    appenders.get(markDirty),
 };

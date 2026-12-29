@@ -225,6 +225,36 @@ Legacy extension layouts are automatically migrated during upgrade. See
 [references/troubleshooting.md](references/troubleshooting.md) for details on
 legacy layout migration.
 
+## Check `.swamp.yaml`
+
+swamp warns once per command about a `.swamp.yaml` key it does not read, and
+keeps the key as written. When a known key sits in the wrong block, the warning
+says where it belongs:
+
+```
+.swamp.yaml: ignoring "datastore.serverAddress": it belongs at the top level of .swamp.yaml, not under datastore
+```
+
+An unknown key under the `datastore` block of an extension datastore is pointed
+at `datastore.config`, where the provider's own settings (bucket, prefix,
+region) go.
+
+`swamp repo schema get` prints the JSON Schema for `.swamp.yaml` (the same
+output with or without `--json`). The schema refuses unknown keys at the top
+level and in `datastore`, and leaves `datastore.config` open:
+
+```bash
+swamp repo schema get > swamp-yaml.schema.json
+```
+
+- Editors: add a first line to `.swamp.yaml` that reads
+  `# yaml-language-server: $schema=./swamp-yaml.schema.json`.
+- CI: validate `.swamp.yaml` against the saved schema with any JSON Schema
+  validator, such as
+  `check-jsonschema --schemafile swamp-yaml.schema.json .swamp.yaml`.
+
+Regenerate the schema after `swamp update`; it describes the installed version.
+
 ## Start Web Interface
 
 Launch a local web server for browsing and managing the repository.
@@ -246,7 +276,12 @@ swamp repo webapp ./my-automation --json
 ## Datastores
 
 Runtime data (behavior data, workflow runs, outputs, audit logs) is stored in a
-configurable **datastore**. By default, this is the local `.swamp/` directory.
+configurable **datastore**. `swamp repo init` starts a new repository on a
+format 3 (v3) datastore whose commit log is `.swamp/commits` (recorded in
+`.swamp.yaml` as `path: .swamp/commits`, `format: 3`); a clone or new worktree
+creates its own copy there on first use. `swamp repo init --format 2` (and
+`--server <url>`) keeps the format 2 layout in `.swamp/`. An existing repository
+keeps its datastore: init `--force` and `repo upgrade` never change it.
 
 ### Checking Status
 
@@ -269,11 +304,22 @@ swamp datastore status --json
 
 On a format 2 datastore, `swamp doctor datastores --repair --json` (add `-y` to
 apply) prints one object with a key per repair stage: `unmigrated`,
-`unreadableVersions`, `catalog`, `duplicateLatest`, `unpushed` and
-`contamination`. Each holds that stage's `status` object, or `null` when the
-stage did not run (no namespace, or the datastore has no contamination repair).
-A `warnings` array appears when something about the run itself went wrong, such
-as a datastore lock it could not release.
+`v2IndexDamage`, `unreadableVersions`, `catalog`, `duplicateLatest`, `unpushed`
+and `contamination`. `v2IndexDamage` drops listed versions that cannot be read
+and moves each `latest` marker out of step to the newest readable version, as
+`migrate-v3` needs; on a bucket it judges both from the remote index. A version
+the bucket lost but this cache still holds is never dropped: it is listed under
+`cachedOnly`, to restore; when there is nothing to repair but such versions, the
+stage records `v2_index_damage_restore_needed` instead of a preview. With `-y`
+it refuses while a serve heartbeat is fresh, the cache holds unpushed writes, or
+a migration is in progress. An extension that cannot list its remote index
+records `v2_index_damage_skipped`. `unreadableVersions` lists per record the
+versions to remove, with `salvageVersions` under `--salvage` or, without it,
+`unsalvagedVersions`: versions whose raw content is deleted with them. Each key
+holds that stage's `status` object, or `null` when the stage did not run (no
+namespace, or the datastore has no contamination repair). A `warnings` array
+appears when something about the run itself went wrong, such as a datastore lock
+it could not release.
 
 ### Setting Up a Filesystem Datastore
 
@@ -300,6 +346,15 @@ datastore:
   type: "@swamp/gcs-datastore"
   snapshotInterval: 30m
 ```
+
+In team mode a follower restores before it takes over from a stopped leader, so
+the interval bounds failover time. On a small team datastore (tens of MB),
+`snapshotInterval: 10m` measured a takeover of 51-58 s, against over 100 s at
+the default `1h`. It does not help a large one: each restore also checks and
+installs the whole database (about a minute at 585 MB), and each snapshot
+uploads about half the database, 144 times a day at `10m` (about 42 GB a day at
+585 MB). Use `10m` only for a small team datastore that must fail over within a
+minute.
 
 ### Durable Writes
 
@@ -333,15 +388,20 @@ custom `path` where the newest versions must survive a power cut.
 
 ### Setting Up a v3 Filesystem Datastore
 
-`--format 3` creates a v3 datastore: every change is committed to a commit log
+Format 3 is the default: every change is committed to a commit log
 (`commits.db`) and each checkout keeps its records in its own `.swamp/`.
 
 ```bash
-swamp datastore setup filesystem --path /mnt/shared/swamp-v3 --format 3 --json
+swamp datastore setup filesystem --path /mnt/shared/swamp-v3 --json
 ```
 
-- The path must be new or an empty directory, and the repo must hold no data
-  yet: existing data is not migrated to v3.
+- With no `--format`, setup uses v3 when the path is new or empty and the repo
+  holds no data. A repo with data is set up as format 2, its data is moved, and
+  a `format_2_default` warning says to run `swamp datastore migrate-v3`; a path
+  that is already a format 2 datastore is joined as format 2. `--format 3` or
+  `--format 2` is used exactly as given (`--format 3` refuses a repo with data).
+- A repo still on the empty v3 datastore `repo init` made can move to another
+  datastore; one with v3 data cannot.
 - Teammates join by pulling the committed `.swamp.yaml`. A checkout whose
   `.swamp/` already holds records is refused at its first v3 command with
   `v3_checkout_holds_records`, and nothing is changed. Run
@@ -357,7 +417,18 @@ swamp datastore setup filesystem --path /mnt/shared/swamp-v3 --format 3 --json
   (e.g. `swamp serve`) writes the datastore; run it through serve instead.
 - `swamp datastore gc --json` deletes content chunks no commit names; on a v2
   datastore it reports there is nothing to collect.
-- `swamp datastore status --json` shows `format: 3` and the commit log.
+- `swamp datastore status --json` shows `format: 3` and the commit log;
+  `commitLog.headCursor` is the last cursor issued. It never decreases on a
+  filesystem datastore; on a bucket or extension one, a restore from the replica
+  can bring it back to the published head.
+- `swamp datastore log [--since <cursor>] [--limit <n>] --json` lists commits
+  (cursor, time, principal, kind, subject, keys) from the storage `.swamp.yaml`
+  names: run it where that storage is, as on serve's machine. With `--since`,
+  oldest first and paged by `nextCursor`; without it, the newest, with
+  `olderCursor` when older commits are stored. Control plane changes are not
+  commits and do not appear. `--server <url>` (with `--token`) lists a served
+  datastore's commits through serve instead, as an admin; only the flag does
+  that, never `SWAMP_SERVE_URL` or `serverAddress`.
 - A refusal with `datastore_claimed` means `swamp datastore claim` made serve
   the datastore's owner: write through serve by setting `serverAddress` (or
   `SWAMP_SERVE_URL`) to the address the error names and running
@@ -399,22 +470,35 @@ swamp datastore setup filesystem --path /mnt/shared/swamp-v3 --format 3 --json
 
 ### Setting Up a v3 Datastore on S3 or GCS
 
-`--format 3` on `datastore setup extension` creates a v3 datastore on a bucket.
-Each checkout keeps its own copy of the commit log, which Litestream replicates
-to the bucket; one machine writes at a time.
+`datastore setup extension` creates a v3 datastore on a bucket by default. Each
+checkout keeps its own copy of the commit log, which Litestream replicates to
+the bucket; one machine writes at a time.
 
 ```bash
 swamp extension pull @swamp/s3-datastore   # the latest release first
-swamp datastore setup extension @swamp/s3-datastore --format 3 \
+swamp datastore setup extension @swamp/s3-datastore \
   --config '{"bucket":"my-bucket","prefix":"swamp","region":"us-east-1"}' --json
 ```
 
 - Needs `@swamp/s3-datastore` or `@swamp/gcs-datastore` 2026.10.16.5 or later,
-  both installed and pinned in the lockfile; an older one is refused (setup, and
-  every command on a v3 bucket) with `swamp extension update <type>`.
-- The bucket prefix must be new and empty (no v2 data, namespaces, chunks or
-  control-plane records), and the repo must hold no data yet.
-- Not on Windows yet, and not through `--server`.
+  both installed and pinned in the lockfile. With no `--format`, an older or
+  unpinned one sets up format 2 with a `format_2_default` warning naming
+  `swamp extension update <type>`; `--format 3` refuses it.
+- v3 needs a new, empty bucket prefix (no v2 data, namespaces, chunks or
+  control-plane records) and a repo with no data. With no `--format`, a prefix
+  in use or a repo with data is set up as format 2 (with the migrate-v3 warning
+  for data); `--format 2` always sets up format 2.
+- Another extension that hosts v3 without a bucket replica target (swamp ships
+  the replica through its storage) takes the same default. If it reports v2 data
+  (`holdsV2Data`), setup uses format 2.
+- On such an extension, swamp checks the replica in the extension's storage (all
+  chunks present every 15 minutes, a full download and restore daily) only in a
+  process that stays open, such as `swamp serve`. A CLI command stops the checks
+  when it exits, so with CLI use alone they rarely finish, and damage there
+  shows up when a clone or restore fails. The writer's own copy still holds
+  every commit. Datastores with a bucket replica target (S3, GCS) are not
+  affected.
+- Not on Windows yet, and not through `--server` (which sets up format 2).
 - Another machine joins by cloning the repo with its `.swamp.yaml`: its first
   command restores the commit log from the bucket.
 - `swamp datastore sync` is refused: v3 replicates as it commits.
@@ -592,7 +676,8 @@ sources:
      same directory, the repo-root layout wins — the direct-content files at the
      root are ignored to prevent double-loading.
 - `only` — optional filter limiting which extension types to load from this
-  source: `models`, `vaults`, `datastores`, `reports`, `workflows`.
+  source: `models`, `vaults`, `datastores`, `reports`, `webhooks`, `auditSinks`,
+  `eventSources`, `workflows`.
 
 ### Managing Sources
 
@@ -617,8 +702,8 @@ swamp extension source rm "~/code/swamp-extensions/model/aws/*"
 ```
 
 `swamp extension source add` fails with a clear error if the path contributes no
-extensions, so misconfigured paths are caught at add time rather than silently
-ignored. After adding, verify the source loaded:
+extensions or apps, so misconfigured paths are caught at add time rather than
+silently ignored. After adding, verify the source loaded:
 
 ```bash
 swamp extension source list --json  # Confirm the new source appears

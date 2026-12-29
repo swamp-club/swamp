@@ -17,9 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import fc from "fast-check";
-import { streamLines } from "./process_executor.ts";
+import { join } from "@std/path";
+import { streamLines, streamOutput } from "./process_executor.ts";
+import { readLongText } from "../../domain/models/long_text_source.ts";
 import { SecretRedactor } from "../../domain/secrets/secret_redactor.ts";
 
 const text = (maxLength: number) =>
@@ -115,27 +117,25 @@ Deno.test("streamLines: normalizeCrlf output equals the LF form of the input", a
   );
 });
 
-/** reference collector that streamLines must match */
+/** reference collector that streamLines must match, decoding all the bytes at once */
 async function referenceLines(
   pieces: readonly Uint8Array[],
   normalizeCrlf: boolean,
 ): Promise<{ text: string; lines: string[] }> {
-  const decoder = new TextDecoder();
-  const lines: string[] = [];
-  let buffer = "";
+  const bytes = new Uint8Array(
+    pieces.reduce((length, piece) => length + piece.length, 0),
+  );
+  let offset = 0;
   for (const piece of pieces) {
-    buffer += decoder.decode(piece, { stream: true });
-    const bufferLines = buffer.split("\n");
-    for (let i = 0; i < bufferLines.length - 1; i++) {
-      lines.push(
-        normalizeCrlf && bufferLines[i].endsWith("\r")
-          ? bufferLines[i].slice(0, -1)
-          : bufferLines[i],
-      );
-    }
-    buffer = bufferLines[bufferLines.length - 1];
+    bytes.set(piece, offset);
+    offset += piece.length;
   }
-  if (buffer) lines.push(buffer);
+  const split = new TextDecoder().decode(bytes, { stream: true }).split("\n");
+  const lines = split.slice(0, -1).map((line) =>
+    normalizeCrlf && line.endsWith("\r") ? line.slice(0, -1) : line
+  );
+  const rest = split[split.length - 1];
+  if (rest) lines.push(rest);
   return await Promise.resolve({ text: lines.join("\n"), lines });
 }
 
@@ -191,4 +191,205 @@ Deno.test("streamLines: matches the re-splitting collector for any text cut at a
     ),
     { numRuns: 500 },
   );
+});
+
+/** one piece per read; the read at `abort.at` aborts and never settles */
+function pulledStream(
+  pieces: readonly Uint8Array[],
+  abort?: { at: number; controller: AbortController },
+): ReadableStream<Uint8Array> {
+  let next = 0;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (abort && next === abort.at) {
+        abort.controller.abort();
+        return new Promise<void>(() => {});
+      }
+      if (next >= pieces.length) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(pieces[next++]);
+    },
+  }, { highWaterMark: 0 });
+}
+
+Deno.test("streamLines: returns what the line collector returns for any bytes in any reads, invalid UTF-8, CRLF and abort included", async () => {
+  const byte = fc.oneof(
+    fc.constantFrom(
+      0x0a,
+      0x0d,
+      0x61,
+      0xc3,
+      0xa9,
+      0xe2,
+      0x82,
+      0xac,
+      0xf0,
+      0x9f,
+      0x98,
+      0x80,
+      0xef,
+      0xbb,
+      0xbf,
+      0xff,
+      0xed,
+      0xa0,
+    ),
+    fc.integer({ min: 0, max: 255 }),
+  );
+  await fc.assert(
+    fc.asyncProperty(
+      fc.array(
+        fc.array(byte, { maxLength: 12 }).map((bytes) =>
+          Uint8Array.from(bytes)
+        ),
+        { maxLength: 10 },
+      ),
+      fc.boolean(),
+      fc.boolean(),
+      fc.option(fc.nat({ max: 10 }), { nil: undefined }),
+      async (pieces, normalizeCrlf, withOnLine, abortAt) => {
+        const controller = new AbortController();
+        const abort = abortAt === undefined
+          ? undefined
+          : { at: Math.min(abortAt, pieces.length), controller };
+        const seen: string[] = [];
+        const text = await streamLines(
+          pulledStream(pieces, abort),
+          withOnLine ? (line) => seen.push(line) : undefined,
+          abort ? controller.signal : undefined,
+          { normalizeCrlf },
+        );
+        const expected = await referenceLines(
+          abort ? pieces.slice(0, abort.at) : pieces,
+          normalizeCrlf,
+        );
+        assert(
+          text === expected.text,
+          `text ${JSON.stringify(text)} != ${JSON.stringify(expected.text)}`,
+        );
+        if (withOnLine) {
+          assert(
+            JSON.stringify(seen) === JSON.stringify(expected.lines),
+            `lines ${JSON.stringify(seen)} != ${
+              JSON.stringify(expected.lines)
+            }`,
+          );
+        }
+      },
+    ),
+    { numRuns: 2000 },
+  );
+});
+
+async function spoolEntries(dir: string): Promise<string[]> {
+  const names: string[] = [];
+  try {
+    for await (const entry of Deno.readDir(dir)) names.push(entry.name);
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+  return names;
+}
+
+Deno.test("streamOutput: a spooled output decodes to the text streamLines returns, for any bytes in any reads, CRLF on a read edge, invalid UTF-8, an LF before a cut-off sequence and abort included", async () => {
+  const root = await Deno.makeTempDir({ prefix: "swamp-spool-property-" });
+  const dir = join(root, "spool");
+  try {
+    const byte = fc.oneof(
+      fc.constantFrom(
+        0x0a,
+        0x0d,
+        0x61,
+        0xc3,
+        0xa9,
+        0xe2,
+        0x82,
+        0xac,
+        0xf0,
+        0x9f,
+        0x98,
+        0x80,
+        0xef,
+        0xbb,
+        0xbf,
+        0xff,
+        0xed,
+        0xa0,
+      ),
+      fc.integer({ min: 0, max: 255 }),
+    );
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(
+          fc.array(byte, { maxLength: 12 }).map((bytes) =>
+            Uint8Array.from(bytes)
+          ),
+          { maxLength: 10 },
+        ),
+        fc.boolean(),
+        fc.boolean(),
+        fc.option(fc.nat({ max: 10 }), { nil: undefined }),
+        fc.nat({ max: 8 }),
+        fc.integer({ min: 1, max: 9 }),
+        fc.constantFrom<typeof Deno.build.os>("linux", "windows"),
+        async (
+          pieces,
+          normalizeCrlf,
+          withOnLine,
+          abortAt,
+          pastBytes,
+          units,
+          os,
+        ) => {
+          const run = async (spooled: boolean) => {
+            const controller = new AbortController();
+            const abort = abortAt === undefined
+              ? undefined
+              : { at: Math.min(abortAt, pieces.length), controller };
+            const seen: string[] = [];
+            const output = await streamOutput(
+              pulledStream(pieces, abort),
+              withOnLine ? (line) => seen.push(line) : undefined,
+              abort ? controller.signal : undefined,
+              {
+                normalizeCrlf,
+                spool: spooled ? { dir, pastBytes, os } : undefined,
+              },
+            );
+            return { output, seen };
+          };
+          const plain = await run(false);
+          const spooled = await run(true);
+          assertEquals(spooled.seen, plain.seen);
+          const text = plain.output as string;
+          if (typeof spooled.output === "string") {
+            assertEquals(spooled.output, text);
+            return;
+          }
+          const spool = spooled.output;
+          try {
+            assertEquals(spool.units, text.length);
+            assertEquals(readLongText(spool), text);
+            const slices = [...spool.textSlices(units)];
+            assertEquals(slices.join(""), text);
+            for (const slice of slices) {
+              assert(slice.length > 0 && slice.length <= Math.max(2, units));
+              // decoded UTF-8 holds no lone surrogate, so a high one ending a
+              // slice would be a split pair
+              const last = slice.charCodeAt(slice.length - 1);
+              assert(last < 0xd800 || last > 0xdbff, "a slice split a pair");
+            }
+          } finally {
+            await spool[Symbol.asyncDispose]();
+          }
+          assertEquals(await spoolEntries(dir), []);
+        },
+      ),
+      { numRuns: 1500 },
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
 });

@@ -42,7 +42,9 @@ function makeDeps(
     dirExists: () => Promise.resolve(false),
     dirHasDataFiles: () => Promise.resolve(false),
     dirContents: () => Promise.resolve({ catalogFiles: 0, otherEntries: 1 }),
+    isCheckoutLocal: false,
     dirSize: () => Promise.resolve({ fileCount: 0, totalBytes: 0 }),
+    dirHasFiles: () => Promise.resolve(false),
     renameDir: () => Promise.resolve(),
     mergeDirInto: (): Promise<MergeDirResult> =>
       Promise.resolve({ moved: 0, skipped: 0, skippedPaths: [] }),
@@ -885,4 +887,66 @@ Deno.test("datastoreNamespaceMigrate: a failed move leaves stale catalog copies 
 
   assertEquals(events.at(-1)?.kind, "error");
   assertEquals(removals, 0);
+});
+
+Deno.test("datastoreNamespaceMigrate: a failure putting run logs back never hides a migration that succeeded", async () => {
+  const data = join(DS_PATH, "data");
+  const stranded = join(DS_PATH, NAMESPACE, "outputs");
+  let invalidated = false;
+  const deps = makeDeps({
+    isCheckoutLocal: true,
+    dirExists: (path) => Promise.resolve(path === data),
+    dirSize: (path) =>
+      Promise.resolve({
+        fileCount: path === data || path === stranded ? 1 : 0,
+        totalBytes: 0,
+      }),
+    mergeDirInto: (source) =>
+      source === stranded
+        ? Promise.reject(new Error("read-only"))
+        : Promise.resolve({ moved: 1, skipped: 0, skippedPaths: [] }),
+    invalidateCatalog: () => {
+      invalidated = true;
+    },
+  });
+  const events = await collect<NamespaceMigrateEvent>(
+    datastoreNamespaceMigrate(createLibSwampContext({}), deps, {
+      confirm: true,
+      reverse: false,
+    }),
+  );
+  const last = events.at(-1);
+  assertEquals(
+    last?.kind === "completed" && last.data.migratedDirectories,
+    ["data"],
+  );
+  assertEquals(
+    last?.kind === "completed" && last.data.runLogsReturned,
+    undefined,
+  );
+  assertEquals(invalidated, true);
+});
+
+Deno.test("datastoreNamespaceMigrate: a source holding only run logs is not migrated, and only on a checkout's own datastore", async () => {
+  const outputs = join(DS_PATH, "outputs");
+  for (const isCheckoutLocal of [true, false]) {
+    const events = await collect<NamespaceMigrateEvent>(
+      datastoreNamespaceMigrate(
+        createLibSwampContext({}),
+        makeDeps({
+          isCheckoutLocal,
+          dirExists: (path) => Promise.resolve(path === outputs),
+          dirHasFiles: (path, ignore) =>
+            Promise.resolve(path === outputs && !ignore("run.log")),
+        }),
+        { confirm: false, reverse: false },
+      ),
+    );
+    const preview = events[0];
+    assertEquals(
+      preview.kind === "preview" &&
+        preview.data.directories.map((dir) => dir.subdir),
+      isCheckoutLocal ? [] : ["outputs"],
+    );
+  }
 });

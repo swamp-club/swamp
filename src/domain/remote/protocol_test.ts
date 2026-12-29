@@ -26,9 +26,9 @@ import {
   DispatchParamsSchema,
   DispatchResultSchema,
   DispatchSecretLoadRequestSchema,
+  EmitEventParamsSchema,
   EnrollParamsSchema,
   isSupportedRemoteProtocolVersion,
-  LEGACY_PLAINTEXT_PROTOCOL_VERSION,
   MAX_DISPATCH_SECRET_KEY_LENGTH,
   MAX_DISPATCH_SECRET_LOAD_BODY_BYTES,
   MAX_DISPATCH_SECRET_LOADS,
@@ -39,7 +39,9 @@ import {
   REMOTE_PROTOCOL_VERSION,
   ResolveSecretParamsSchema,
   RotateTokenParamsSchema,
-  shipsReferencesOnly,
+  RunModelParamsSchema,
+  RunSourceParamsSchema,
+  SourceSettledParamsSchema,
   WorkerCapability,
 } from "./protocol.ts";
 import { SENTINEL_SOURCE } from "../vaults/secret_bag_registry.ts";
@@ -115,7 +117,7 @@ Deno.test("DispatchParamsSchema: round-trips a dispatch through JSON", () => {
     dispatchId: "d-1",
     leaseId: "l-1",
     execution: {
-      protocolVersion: 1,
+      protocolVersion: REMOTE_PROTOCOL_VERSION,
       modelType: "@acme/widget",
       modelId: "m-1",
       methodName: "create",
@@ -138,89 +140,53 @@ Deno.test("DispatchParamsSchema: round-trips a dispatch through JSON", () => {
   assertEquals(parsed.reportBundleFingerprints, ["fp-rep"]);
 });
 
-function dispatchWithSecretBag(sentinel: string) {
-  return {
+Deno.test("DispatchParamsSchema: a frame without extensionBundles parses with none", () => {
+  const parsed = DispatchParamsSchema.parse({
     dispatchId: "d-1",
     leaseId: "l-1",
     execution: {
       protocolVersion: REMOTE_PROTOCOL_VERSION,
-      modelType: "command/shell",
+      modelType: "@acme/widget",
       modelId: "m-1",
-      methodName: "execute",
+      methodName: "create",
       globalArgs: {},
-      methodArgs: { run: "echo s3cret" },
-      definitionMeta: { id: "m-1", name: "sh", version: 1, tags: {} },
-      resourceSpecs: {},
+      methodArgs: {},
+      definitionMeta: { id: "m-1", name: "widget", version: 2, tags: {} },
     },
-    bundleFingerprint: "builtin:command/shell",
+    bundleFingerprint: "fp-abc",
     environmentSnapshot: {},
-    unresolvedMethodArgs: { run: `echo ${sentinel}` },
-    secretBag: [{ sentinel, value: "s3cret", dataOrigin: false }],
-  };
-}
-
-Deno.test("DispatchParamsSchema: carries the unresolved args and secret bag (swamp-club#2760)", () => {
-  const sentinel = `__SWAMP_VSEC_${"0a1b2c3d".repeat(4)}_0__`;
-  const parsed = DispatchParamsSchema.parse(
-    JSON.parse(JSON.stringify(dispatchWithSecretBag(sentinel))),
-  );
-  assertEquals(parsed.unresolvedMethodArgs, { run: `echo ${sentinel}` });
-  assertEquals(parsed.secretBag, [{
-    sentinel,
-    value: "s3cret",
-    dataOrigin: false,
-  }]);
-  assertEquals(parsed.execution.methodArgs, { run: "echo s3cret" });
-});
-
-Deno.test("DispatchParamsSchema: a secret bag entry carries its JSON-value mark, which a worker that predates it drops (swamp-club#3967)", () => {
-  const sentinel = `__SWAMP_VSEC_${"0a1b2c3d".repeat(4)}_0__`;
-  const dispatch = {
-    ...dispatchWithSecretBag(sentinel),
-    secretBag: [{ sentinel, value: "8080", dataOrigin: true, jsonValue: true }],
-  };
-  const parsed = DispatchParamsSchema.parse(
-    JSON.parse(JSON.stringify(dispatch)),
-  );
-  assertEquals(parsed.secretBag, [{
-    sentinel,
-    value: "8080",
-    dataOrigin: true,
-    jsonValue: true,
-  }]);
-  assertThrows(() =>
-    DispatchParamsSchema.parse({
-      ...dispatch,
-      secretBag: [{ sentinel, value: "8080", dataOrigin: true, jsonValue: 1 }],
-    })
-  );
-});
-
-Deno.test("DispatchParamsSchema: rejects a malformed secret bag sentinel", () => {
-  assertThrows(() =>
-    DispatchParamsSchema.parse(dispatchWithSecretBag("$(touch /tmp/x)"))
-  );
-});
-
-Deno.test("DispatchParamsSchema: a schema without the bag fields keeps the resolved args", () => {
-  // An older worker's schema strips the fields it does not know and runs
-  // the resolved args exactly as before.
-  const olderSchema = DispatchParamsSchema.omit({
-    unresolvedMethodArgs: true,
-    secretBag: true,
   });
-  const parsed = olderSchema.parse(
-    dispatchWithSecretBag(`__SWAMP_VSEC_${"0a1b2c3d".repeat(4)}_0__`),
-  );
-  assertEquals("secretBag" in parsed, false);
-  assertEquals(parsed.execution.methodArgs, { run: "echo s3cret" });
+  assertEquals(parsed.extensionBundles, []);
+});
+
+Deno.test("DispatchParamsSchema: extensionBundles keep each fingerprint with its member names", () => {
+  const extensionBundles = [
+    { fingerprint: "fp-addon", methods: ["extra"], resources: ["audit"] },
+  ];
+  const parsed = DispatchParamsSchema.parse({
+    dispatchId: "d-1",
+    leaseId: "l-1",
+    execution: {
+      protocolVersion: REMOTE_PROTOCOL_VERSION,
+      modelType: "@acme/widget",
+      modelId: "m-1",
+      methodName: "extra",
+      globalArgs: {},
+      methodArgs: {},
+      definitionMeta: { id: "m-1", name: "widget", version: 2, tags: {} },
+    },
+    bundleFingerprint: "fp-abc",
+    extensionBundles,
+    environmentSnapshot: {},
+  });
+  assertEquals(parsed.extensionBundles, extensionBundles);
 });
 
 const minimalDispatch = {
   dispatchId: "d-1",
   leaseId: "l-1",
   execution: {
-    protocolVersion: 1,
+    protocolVersion: REMOTE_PROTOCOL_VERSION,
     modelType: "@acme/widget",
     modelId: "m-1",
     methodName: "create",
@@ -433,25 +399,27 @@ Deno.test("REMOTE_PROTOCOL_VERSION: pins the sentinel format a dispatch's secret
   );
   assertEquals(
     DispatchParamsSchema.safeParse(
-      dispatchWithSecretBag("__SWAMP_VSEC_0a1b2c3d_0__"),
+      {
+        ...minimalDispatch,
+        referenceBag: [{
+          sentinel: "__SWAMP_VSEC_0a1b2c3d_0__",
+          reference: { vaultName: "v", key: "k" },
+          encoding: "raw",
+          dataOrigin: false,
+          location: "methodArguments.run",
+        }],
+      },
     ).success,
     false,
   );
 });
 
-Deno.test("isSupportedRemoteProtocolVersion: serve enrolls versions 5, 6 and 7 until typed-secrets 5.3", () => {
+Deno.test("isSupportedRemoteProtocolVersion: only versions 6 and 7 can enroll", () => {
   assertEquals(
     [4, 5, 6, 7, 8].map(isSupportedRemoteProtocolVersion),
-    [false, true, true, true, false],
+    [false, false, true, true, false],
   );
-  assertEquals(LEGACY_PLAINTEXT_PROTOCOL_VERSION, 5);
   assertEquals(CONTROL_SOCKET_READS_PROTOCOL_VERSION, 6);
-  assertEquals(shipsReferencesOnly(LEGACY_PLAINTEXT_PROTOCOL_VERSION), false);
-  assertEquals(
-    shipsReferencesOnly(CONTROL_SOCKET_READS_PROTOCOL_VERSION),
-    true,
-  );
-  assertEquals(shipsReferencesOnly(REMOTE_PROTOCOL_VERSION), true);
 });
 
 Deno.test("EnrollParamsSchema: capabilities are optional, so an older worker that sends none still enrolls", () => {
@@ -507,8 +475,7 @@ Deno.test("RotateTokenParamsSchema: refuses an empty, oversized or whitespace-be
 
 Deno.test("DispatchParamsSchema: a version 6 reference bag carries the reference, encoding and origin, never a value", () => {
   const sentinel = `__SWAMP_VSEC_${"0a1b2c3d".repeat(4)}_0__`;
-  const { secretBag: _bag, unresolvedMethodArgs: _args, ...base } =
-    dispatchWithSecretBag(sentinel);
+  const base = minimalDispatch;
   const entry = {
     sentinel,
     reference: { vaultName: "v", key: "k" },
@@ -547,17 +514,14 @@ Deno.test("DispatchParamsSchema: a version 6 reference bag carries the reference
   }
 });
 
-Deno.test("plaintextFieldsOf: names each plaintext-bearing field a dispatch carries", () => {
-  const sentinel = `__SWAMP_VSEC_${"0a1b2c3d".repeat(4)}_0__`;
-  const parsed = DispatchParamsSchema.parse({
-    ...dispatchWithSecretBag(sentinel),
-    secretValues: ["s3cret"],
-  });
-  assertEquals(plaintextFieldsOf(parsed), [
-    "secretValues",
-    "secretBag",
-    "unresolvedMethodArgs",
-  ]);
+Deno.test("DispatchParamsSchema: refuses each retired plaintext field before stripping unknown keys", () => {
+  for (const field of ["secretValues", "secretBag", "unresolvedMethodArgs"]) {
+    assertEquals(
+      DispatchParamsSchema.safeParse({ ...minimalDispatch, [field]: [] })
+        .success,
+      false,
+    );
+  }
 });
 
 Deno.test("ResolveSecretParamsSchema: carries an optional resource claim (swamp-club#3529)", () => {
@@ -623,4 +587,60 @@ Deno.test("DispatchSecretLoadRequestSchema: refuses unknown keys, empty requests
       false,
     );
   }
+});
+
+Deno.test("RunModelParamsSchema: keeps both call forms and refuses a request with neither", () => {
+  const byDefinition = {
+    definition: "ledger",
+    method: "record",
+    arguments: { text: "x" },
+  };
+  const byType = {
+    modelType: "@acme/ledger",
+    name: "ledger",
+    method: "record",
+    definitionTags: { team: "a" },
+  };
+  assertEquals(RunModelParamsSchema.parse(byDefinition), byDefinition);
+  assertEquals(RunModelParamsSchema.parse(byType), byType);
+  assertEquals(RunModelParamsSchema.safeParse({ method: "x" }).success, false);
+  assertEquals(
+    RunModelParamsSchema.parse({ ...byDefinition, calledBy: "forged" }),
+    byDefinition,
+  );
+});
+
+Deno.test("RunSourceParamsSchema: a fingerprint must be a hash, as it names a directory on the worker", () => {
+  const params = {
+    runId: "r",
+    source: "orders",
+    type: "@acme/fake",
+    credential: "c",
+  };
+  const accepts = (bundleFingerprint: string) =>
+    RunSourceParamsSchema.safeParse({ ...params, bundleFingerprint }).success;
+  assertEquals(accepts("0a".repeat(32)), true);
+  assertEquals(accepts("../../etc"), false);
+  assertEquals(accepts(""), false);
+});
+
+Deno.test("SourceSettledParamsSchema: names a source", () => {
+  assertEquals(SourceSettledParamsSchema.parse({ source: "orders" }), {
+    source: "orders",
+  });
+  assertEquals(SourceSettledParamsSchema.safeParse({}).success, false);
+});
+
+Deno.test("EmitEventParamsSchema: carries an event or a refusal, never both or neither", () => {
+  const accepts = (emitted: unknown) =>
+    EmitEventParamsSchema.safeParse({ runId: "r", emitted }).success;
+  const refused = { id: "e", problem: "too large" };
+  assertEquals(accepts({ event: { id: "e", body: 1 } }), true);
+  assertEquals(accepts({ refused }), true);
+  assertEquals(accepts({ refused, event: 1 }), false);
+  assertEquals(accepts({}), false);
+  assertEquals(
+    accepts({ refused: { ...refused, id: "x".repeat(2000) } }),
+    false,
+  );
 });

@@ -198,14 +198,15 @@ Deno.test("createNamespaceListDeps: a namespaced v3 datastore lists its namespac
 Deno.test("createNamespaceListDeps: a v3 datastore lists the namespaces its commits name", async () => {
   await withNamespaceTempDir(async (dir) => {
     await initializeV3Datastore(dir, "test");
-    const db = openCommitsDatabase(join(dir, COMMITS_DB_FILE));
+    const connection = openCommitsDatabase(join(dir, COMMITS_DB_FILE));
+    const db = connection.db;
     try {
       db.exec(
         "INSERT INTO partition_heads (namespace, partition, seq) " +
           "VALUES ('team', 'p', 1), ('infra', 'p', 1), ('', 'p', 1)",
       );
     } finally {
-      db.close();
+      connection.close();
     }
     const data = await listFor({
       type: "filesystem",

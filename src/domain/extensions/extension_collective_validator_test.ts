@@ -35,6 +35,8 @@ function makeMetadata(
     datastores: [],
     reports: [],
     webhooks: [],
+    auditSinks: [],
+    eventSources: [],
     skills: [],
     ...overrides,
   };

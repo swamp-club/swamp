@@ -21,10 +21,13 @@ import { basename, dirname, join } from "@std/path";
 import type { WrittenVersion } from "../../domain/datastore/datastore_sync_service.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import { atomicWriteTextFile } from "./atomic_write.ts";
+import type { RunHolder } from "./run_marker_store.ts";
 
 export interface PendingPublish {
   readonly file: string;
   readonly versions: readonly WrittenVersion[];
+  /** absent means no liveness check: any sync may settle the record */
+  readonly holder?: RunHolder;
 }
 
 /**
@@ -35,11 +38,13 @@ export function pendingPublishDir(cachePath: string): string {
   return join(dirname(cachePath), `${basename(cachePath)}.pending-publish`);
 }
 
+/** the record's file name, not its path */
 export async function recordPendingPublish(
   cachePath: string,
   written: readonly WrittenVersion[],
-): Promise<void> {
-  if (written.length === 0) return;
+  holder?: RunHolder,
+): Promise<string | undefined> {
+  if (written.length === 0) return undefined;
   const dir = pendingPublishDir(cachePath);
   await Deno.mkdir(dir, { recursive: true });
   const versions = written.map((w) => ({
@@ -49,37 +54,54 @@ export async function recordPendingPublish(
     version: w.version,
     ...(w.dataId === undefined ? {} : { dataId: w.dataId }),
   }));
+  const file = `${crypto.randomUUID()}.json`;
   await atomicWriteTextFile(
-    join(dir, `${crypto.randomUUID()}.json`),
-    JSON.stringify({ versions }),
+    join(dir, file),
+    JSON.stringify(holder === undefined ? { versions } : { versions, holder }),
   );
+  return file;
 }
 
-/** a record that cannot be read or parsed is skipped and kept */
+/**
+ * every record when no models are given; a record that cannot be read or
+ * parsed is skipped and kept
+ */
 export async function readPendingPublishes(
   cachePath: string,
-  models: ReadonlyArray<{ modelType: string; modelId: string }>,
+  models?: ReadonlyArray<{ modelType: string; modelId: string }>,
 ): Promise<PendingPublish[]> {
   const logger = getSwampLogger(["datastore", "pending-publish"]);
-  const keys = new Set(models.map((m) => modelKey(m.modelType, m.modelId)));
+  const keys = models === undefined
+    ? undefined
+    : new Set(models.map((m) => modelKey(m.modelType, m.modelId)));
   const dir = pendingPublishDir(cachePath);
   const records: PendingPublish[] = [];
   try {
     for await (const entry of Deno.readDir(dir)) {
       if (!entry.isFile || !entry.name.endsWith(".json")) continue;
       let versions: WrittenVersion[];
+      let holder: RunHolder | undefined;
       try {
-        versions = parseVersions(
-          JSON.parse(await Deno.readTextFile(join(dir, entry.name))),
+        const raw = JSON.parse(
+          await Deno.readTextFile(join(dir, entry.name)),
         );
+        versions = parseVersions(raw);
+        holder = parseHolder(raw);
       } catch (error) {
         if (error instanceof Deno.errors.NotFound) continue;
         logger
           .debug`Skipping unreadable pending publish ${entry.name}: ${error}`;
         continue;
       }
-      if (versions.some((v) => keys.has(modelKey(v.modelType, v.modelId)))) {
-        records.push({ file: entry.name, versions });
+      if (
+        keys === undefined ||
+        versions.some((v) => keys.has(modelKey(v.modelType, v.modelId)))
+      ) {
+        records.push({
+          file: entry.name,
+          versions,
+          ...(holder === undefined ? {} : { holder }),
+        });
       }
     }
   } catch (error) {
@@ -129,4 +151,17 @@ function parseVersions(raw: unknown): WrittenVersion[] {
       ...(entry.dataId === undefined ? {} : { dataId: entry.dataId }),
     };
   });
+}
+
+function parseHolder(raw: unknown): RunHolder | undefined {
+  if (raw === null || typeof raw !== "object") return undefined;
+  const h = (raw as Record<string, unknown>).holder;
+  if (h === null || typeof h !== "object") return undefined;
+  const r = h as Record<string, unknown>;
+  if (typeof r.pid !== "number" || typeof r.host !== "string") return undefined;
+  return {
+    pid: r.pid,
+    host: r.host,
+    ...(typeof r.nonce === "string" ? { nonce: r.nonce } : {}),
+  };
 }

@@ -33,6 +33,7 @@ const arbLine: fc.Arbitrary<ServeListeningLine> = fc.record({
   detachRuns: fc.boolean(),
   mode: fc.constantFrom("local", "durable", "durable (limited)"),
   authMode: fc.constantFrom("none", "token", "oauth"),
+  mcp: fc.boolean(),
 });
 
 Deno.test("parseListeningLine: any formatted line parses back to its port and auth mode", () => {

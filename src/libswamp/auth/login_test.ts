@@ -29,6 +29,7 @@ import {
   type AuthLoginInput,
   createAuthLoginDeps,
   DeviceAuthPendingError,
+  DeviceAuthRefusedError,
 } from "./login.ts";
 
 function makeDeps(overrides: Partial<AuthLoginDeps> = {}): AuthLoginDeps {
@@ -876,4 +877,103 @@ Deno.test("authLogin: refreshes account notices after the login is saved and rep
     if (event.kind === "completed") order.push("completed");
   }
   assertEquals(order, ["save", "completed", "refresh"]);
+});
+
+Deno.test("createAuthLoginDeps: signIn reports a two-factor challenge as a UserError", async () => {
+  const deps = createAuthLoginDeps();
+  await withMockedFetch(
+    () => Response.json({ twoFactorRedirect: true }),
+    async () => {
+      await assertRejects(
+        () => deps.signIn(UNREACHABLE, "alice", "pw"),
+        UserError,
+        "two-factor authentication on",
+      );
+    },
+  );
+});
+
+Deno.test("authLogin: a refused password sign-in creates and saves no key", async () => {
+  let created = false;
+  let saved = false;
+  const deps = makeDeps({
+    signIn: () => Promise.reject(new UserError("refused")),
+    createApiKey: () => {
+      created = true;
+      return Promise.resolve({ id: "k", key: "swamp_k" });
+    },
+    saveCredentials: () => {
+      saved = true;
+      return Promise.resolve();
+    },
+  });
+  const input = makeInput({
+    useBrowserFlow: false,
+    username: "alice",
+    password: "pw",
+  });
+  await assertRejects(
+    () => collect(authLogin(createLibSwampContext(), deps, input)),
+    UserError,
+    "refused",
+  );
+  assertEquals(created, false);
+  assertEquals(saved, false);
+});
+
+Deno.test("authLogin: a password sign-in without a username takes it from whoami", async () => {
+  const deps = makeDeps({
+    signIn: () => Promise.resolve({ token: "session-token-abc" }),
+  });
+  const input = makeInput({
+    useBrowserFlow: false,
+    username: "alice@example.com",
+    password: "pw",
+  });
+  const events = await collect<AuthLoginEvent>(
+    authLogin(createLibSwampContext(), deps, input),
+  );
+  const completed = events.at(-1) as Extract<
+    AuthLoginEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.kind, "completed");
+  assertEquals(completed.data.username, "testuser");
+});
+
+async function pollFailure(answer: () => Response): Promise<unknown> {
+  const deps = createAuthLoginDeps();
+  let caught: unknown = null;
+  await withMockedFetch(answer, async () => {
+    caught = await deps.pollDeviceToken(
+      "http://swamp-club.example",
+      "dev",
+      "swamp-cli",
+      new AbortController().signal,
+    ).then(() => null, (error) => error);
+  });
+  return caught;
+}
+
+Deno.test("createAuthLoginDeps: pollDeviceToken marks only swamp-club's refusal of the code as a refusal", async () => {
+  const refusals = [
+    () => new Response("denied", { status: 403 }),
+    () => new Response("gone", { status: 410 }),
+    () => Response.json({ error: "access_denied" }, { status: 400 }),
+    () => Response.json({ error: "expired_token" }, { status: 400 }),
+  ];
+  for (const answer of refusals) {
+    const error = await pollFailure(answer);
+    assertEquals(error instanceof DeviceAuthRefusedError, true);
+  }
+  const passing = [
+    refusedFetch,
+    () => new Response("Bad gateway", { status: 502 }),
+    () => Response.json({ error: "server_error" }, { status: 500 }),
+  ];
+  for (const answer of passing) {
+    const error = await pollFailure(answer);
+    assertEquals(error instanceof UserError, true);
+    assertEquals(error instanceof DeviceAuthRefusedError, false);
+  }
 });

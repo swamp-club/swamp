@@ -26,6 +26,9 @@ import { RECORD_KIND_TAG } from "../../domain/data/data.ts";
 
 const logger = getLogger(["swamp", "persistence", "catalog"]);
 
+// a populated catalog lacking this key gains it at its next population
+const POPULATED_ONCE_KEY = "populated_once";
+
 /**
  * is_latest marks the highest promoted version per group; is_step_latest marks
  * each step's latest and is always set on the is_latest row; is_pending is a
@@ -106,6 +109,20 @@ export interface CatalogVersionKind {
   record_kind: string;
 }
 
+export interface CatalogDeclaredLimitCandidate {
+  type_normalized: string;
+  model_id: string;
+  data_name: string;
+  garbage_collection: string;
+  versions: number;
+}
+
+export interface CatalogVersionTime {
+  version: number;
+  created_at: string;
+  size: number;
+}
+
 export interface CatalogAgedRow {
   row_id: number;
   type_normalized: string;
@@ -126,6 +143,11 @@ export interface CatalogCheckpointStats {
   walPagesTotal: number;
   walPagesCheckpointed: number;
 }
+
+const BUSY_TIMEOUT_MS = 5000;
+
+/** rows one transaction drops, so other processes wait well under BUSY_TIMEOUT_MS */
+export const DROP_BATCH_ROWS = 5000;
 
 /**
  * bump when the table structure changes; a differing stored version drops the
@@ -178,6 +200,8 @@ export interface CatalogStoreOptions {
    * repositories, whose writes then invalidate this catalog
    */
   writeTracker?: SharedDatastoreWriteTracker;
+  /** WAL growth past the last drain that makes new snapshots wait for one */
+  walDrainBytes?: number;
 }
 
 function rowKey(row: {
@@ -192,6 +216,16 @@ function rowKey(row: {
 
 function groupKeyOf(row: CatalogDataName): string {
   return `${row.namespace}\0${row.type_normalized}\0${row.model_id}\0${row.data_name}`;
+}
+
+/** a published catalog row as selected, so a later removal can tell it was not written again */
+export interface PublishedRowRef {
+  readonly namespace: string;
+  readonly type_normalized: string;
+  readonly model_id: string;
+  readonly data_name: string;
+  readonly version: number;
+  readonly id: string;
 }
 
 export interface CatalogRowKey {
@@ -243,6 +277,14 @@ export interface CatalogWriter {
     typeNormalized: string,
     modelId: string,
     dataName: string,
+  ): void;
+  /**
+   * the rows of one name, flagged by computeFlags when the name holds none and
+   * no version repeats, else written one by one as upsertNewVersion writes them
+   */
+  insertNameRows(
+    rows: readonly CatalogRow[],
+    computeFlags: (rows: CatalogRow[]) => void,
   ): void;
   recordRename(row: RenameForwardRow): void;
   removeRename(
@@ -297,6 +339,8 @@ export interface CatalogTouchedScope extends CatalogDataName {
   readonly id: number;
   readonly scope: string;
   readonly unit_id: string;
+  /** the writer's token; empty for an older swamp's rows */
+  readonly instance: string;
 }
 
 /**
@@ -312,11 +356,61 @@ export const TOUCHED_TRACKING_SQL = `
     type_normalized TEXT NOT NULL DEFAULT '',
     model_id        TEXT NOT NULL DEFAULT '',
     data_name       TEXT NOT NULL DEFAULT '',
+    instance        TEXT NOT NULL DEFAULT '',
     UNIQUE (unit_id, namespace, scope)
   );
   CREATE INDEX IF NOT EXISTS idx_catalog_touched_name
     ON catalog_touched(namespace, type_normalized, model_id, data_name);
 `;
+
+/**
+ * what a unit dropped of a behavior, as a JSON list of record keys and
+ * directories, until a holder of the behavior's lock has put it back
+ */
+export const DROPPED_WRITES_SQL = `
+  CREATE TABLE IF NOT EXISTS catalog_dropped_writes (
+    id        INTEGER PRIMARY KEY,
+    unit_id   TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    partition TEXT NOT NULL,
+    paths     TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_catalog_dropped_writes_partition
+    ON catalog_dropped_writes(namespace, partition);
+`;
+
+/**
+ * the data versions a unit finished writing and has not committed, so a
+ * recovery commits them where it removes the rest
+ */
+export const FINISHED_WRITES_SQL = `
+  CREATE TABLE IF NOT EXISTS catalog_finished_writes (
+    id        INTEGER PRIMARY KEY,
+    unit_id   TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    key       TEXT NOT NULL,
+    instance  TEXT NOT NULL,
+    UNIQUE (unit_id, namespace, key)
+  );
+`;
+
+/** a table an older swamp created gains the writer's token, empty in its rows */
+export function ensureTouchedInstanceColumn(db: DatabaseSync): void {
+  const columns = db.prepare("PRAGMA table_info(catalog_touched)").all() as {
+    name: string;
+  }[];
+  if (columns.length === 0 || columns.some((c) => c.name === "instance")) {
+    return;
+  }
+  try {
+    db.exec(
+      "ALTER TABLE catalog_touched ADD COLUMN instance TEXT NOT NULL DEFAULT ''",
+    );
+  } catch (error) {
+    // another process sharing the checkout added it between the look and here
+    if (!/duplicate column name/i.test(String(error))) throw error;
+  }
+}
 
 /** a dirty name held by a commit not known to have landed */
 export interface CatalogDirtyPin extends CatalogDataName {
@@ -377,6 +471,8 @@ const DIRTY_TRACKING_SQL = `
 }
 `;
 
+const CLEAR_PAGE_ROWS = 500;
+
 const DIRTY_NAME_WHERE =
   "namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ?";
 
@@ -394,22 +490,94 @@ const GROUP_STEP_INDEX = "idx_catalog_group_step_version";
 // replaying a name's history costs the square of its versions.
 const STEP_LATEST_FLAG_INDEX = "idx_catalog_group_step_latest_version";
 
-function groupWhere(alias: string): string {
-  return `${alias}.namespace = ? AND ${alias}.type_normalized = ? AND ${alias}.model_id = ? AND ${alias}.data_name = ? AND ${alias}.is_pending = 0`;
-}
+// Led by model_id alone so every identity read pages in rowid order; an index
+// led by type_normalized would make type-only reads re-sort on every page.
+const MODEL_ID_INDEX = "idx_catalog_model_id";
 
 /**
  * is_latest goes on the highest version; a model-method row (empty step_name)
  * is step-latest only as the highest; a step row is step-latest as its step's
  * highest unless a model-method version is higher
  */
-const RECOMPUTE_GROUP_FLAGS_SQL = `
+const NAME_COLUMNS =
+  "namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ?";
+
+// the published maxima, each one seek down an index; nothing is read into JS
+const FLAG_TOP = `WITH top AS (
+  SELECT
+    (SELECT version FROM catalog
+     WHERE ${NAME_COLUMNS} AND is_pending = 0
+     ORDER BY version DESC LIMIT 1) AS overall,
+    (SELECT version FROM catalog
+     WHERE ${NAME_COLUMNS} AND is_pending = 0 AND step_name = ''
+     ORDER BY version DESC LIMIT 1) AS method
+)`;
+
+const TARGET_LATEST =
+  "CASE WHEN catalog.version = top.overall THEN 1 ELSE 0 END";
+
+const TARGET_STEP_LATEST = `CASE
+  WHEN catalog.step_name = '' THEN ${TARGET_LATEST}
+  WHEN top.method IS NOT NULL AND catalog.version < top.method THEN 0
+  WHEN catalog.version = (
+    SELECT s.version FROM catalog s
+    WHERE s.namespace = catalog.namespace
+      AND s.type_normalized = catalog.type_normalized
+      AND s.model_id = catalog.model_id AND s.data_name = catalog.data_name
+      AND s.step_name = catalog.step_name AND s.is_pending = 0
+    ORDER BY s.version DESC LIMIT 1
+  ) THEN 1
+  ELSE 0
+END`;
+
+/**
+ * sets the flags the rules give on the published rows of one name that pick
+ * out `rows`, writing only a row whose flags differ, so the dirty triggers fire
+ * where a full recompute's would
+ */
+function flagUpdate(rows: string): string {
+  return `${FLAG_TOP}
+  UPDATE catalog
+  SET is_latest = ${TARGET_LATEST}, is_step_latest = ${TARGET_STEP_LATEST}
+  FROM top
+  WHERE catalog.namespace = ? AND catalog.type_normalized = ?
+    AND catalog.model_id = ? AND catalog.data_name = ?
+    AND catalog.is_pending = 0 AND ${rows}
+    AND (catalog.is_latest IS NOT ${TARGET_LATEST}
+      OR catalog.is_step_latest IS NOT ${TARGET_STEP_LATEST})`;
+}
+
+// a flag may hold anything a pulled export stored: text sorts above numbers
+const FLAGGED_ROWS = [
+  "catalog.is_latest > 0",
+  "catalog.is_latest < 0",
+  "catalog.is_step_latest > 0",
+  "catalog.is_step_latest < 0",
+].map(flagUpdate);
+
+const OVERALL_MAX_ROW = flagUpdate("catalog.version = top.overall");
+
+const STEP_MAX_ROW = flagUpdate(`catalog.step_name = ? AND catalog.version = (
+  SELECT version FROM catalog
+  WHERE ${NAME_COLUMNS} AND is_pending = 0 AND step_name = ?
+  ORDER BY version DESC LIMIT 1
+)`);
+
+/**
+ * past this many step names a name's seeks cost more than reading its rows
+ * once, so the whole-name statement runs instead
+ */
+export const STEP_SEEK_LIMIT = 8;
+
+const WHOLE_NAME =
+  "namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ? AND is_pending = 0";
+
+// every published row of the name in one pass, rewriting only rows that differ
+const WHOLE_NAME_RECOMPUTE = `
   WITH top AS (
     SELECT
-      (SELECT MAX(version) FROM catalog g WHERE ${groupWhere("g")}) AS overall,
-      (SELECT MAX(version) FROM catalog g WHERE ${
-  groupWhere("g")
-} AND g.step_name = '') AS method
+      (SELECT MAX(version) FROM catalog WHERE ${WHOLE_NAME}) AS overall,
+      (SELECT MAX(version) FROM catalog WHERE ${WHOLE_NAME} AND step_name = '') AS method
   ),
   flags AS (
     SELECT c.rowid AS id,
@@ -425,13 +593,283 @@ const RECOMPUTE_GROUP_FLAGS_SQL = `
         ) THEN 1
         ELSE 0
       END AS step
-    FROM catalog c, top WHERE ${groupWhere("c")}
+    FROM catalog c, top
+    WHERE c.namespace = ? AND c.type_normalized = ? AND c.model_id = ?
+      AND c.data_name = ? AND c.is_pending = 0
   )
   UPDATE catalog SET is_latest = flags.latest, is_step_latest = flags.step
   FROM flags
   WHERE catalog.rowid = flags.id
     AND (catalog.is_latest IS NOT flags.latest OR catalog.is_step_latest IS NOT flags.step)
 `;
+
+const NEXT_STEP_NAME = `SELECT step_name FROM catalog
+  WHERE ${NAME_COLUMNS} AND step_name > ?
+  ORDER BY step_name LIMIT 1`;
+
+const NEWER_OF_SPEC = `SELECT 1 FROM catalog newer
+  WHERE newer.namespace = catalog.namespace
+    AND newer.type_normalized = catalog.type_normalized
+    AND newer.model_id = catalog.model_id
+    AND newer.data_name = catalog.data_name
+    AND newer.version > catalog.version
+    AND newer.is_pending = 0
+    AND (newer.spec_name = catalog.spec_name OR newer.lifecycle = 'deleted')`;
+
+/**
+ * a published row no newer version of its own spec, or deletion marker, has
+ * replaced: the is_latest row of a name whose versions share one spec; a
+ * deletion marker only while it is the name's latest
+ */
+export const SPEC_LATEST_ROWS = `catalog.is_pending = 0
+  AND (catalog.lifecycle != 'deleted' OR catalog.is_latest = 1)
+  AND NOT EXISTS (${NEWER_OF_SPEC})`;
+
+/** the same per step, by the rule is_step_latest follows */
+export const SPEC_STEP_LATEST_ROWS = `catalog.is_pending = 0
+  AND (catalog.lifecycle != 'deleted' OR catalog.is_step_latest = 1)
+  AND NOT EXISTS (${NEWER_OF_SPEC}
+    AND (newer.step_name = catalog.step_name OR newer.step_name = ''
+      OR catalog.step_name = ''))`;
+
+// ordered as idx_catalog_pending is, so the planner reads that partial index;
+// without table statistics it otherwise scans the whole namespace
+export const PENDING_ROWS_SQL = `SELECT * FROM catalog
+  WHERE namespace = ? AND type_normalized = ? AND model_id = ? AND is_pending = 1
+  ORDER BY data_name, version`;
+
+// +namespace keeps SQLite off the namespace-led indexes, which scan nearly
+// every row, so it searches idx_catalog_latest_lookup instead
+export const OWNERS_BY_MODEL_NAME_SQL =
+  `SELECT DISTINCT type_normalized, model_id FROM catalog
+  WHERE model_name = ? AND data_name = ? AND +namespace = ?
+    AND type_normalized != 'workflow'
+  ORDER BY type_normalized, model_id`;
+
+type KeyedRow = CatalogRow & { __catalog_rowid: number };
+
+// pages by rowid, not OFFSET, so every page costs the same and a removed row
+// never shifts the next one; a caller that rewrites rows while iterating would
+// meet them again, since INSERT OR REPLACE gives a row a new rowid
+function* iterateKeysetRowsOf(
+  db: DatabaseSync,
+  whereClause: string,
+  params: readonly (string | number)[],
+): IterableIterator<CatalogRow> {
+  const filter = whereClause ? `(${whereClause}) AND ` : "";
+  const stmt = db.prepare(
+    `SELECT rowid AS __catalog_rowid, * FROM catalog WHERE ${filter}rowid > ? ORDER BY rowid LIMIT ?`,
+  );
+  let after = -Number.MAX_SAFE_INTEGER;
+  while (true) {
+    const page = stmt.all(
+      ...params,
+      after,
+      ITERATE_PAGE_SIZE,
+    ) as unknown as KeyedRow[];
+    if (page.length === 0) return;
+    after = page[page.length - 1].__catalog_rowid;
+    for (const { __catalog_rowid: _rowid, ...row } of page) yield row;
+    if (page.length < ITERATE_PAGE_SIZE) return;
+  }
+}
+
+function iterateRowsOf(db: DatabaseSync): IterableIterator<CatalogRow> {
+  return iterateKeysetRowsOf(db, "", []);
+}
+
+function iterateFilteredRowsOf(
+  db: DatabaseSync,
+  whereClause: string,
+  params: readonly (string | number)[],
+): IterableIterator<CatalogRow> {
+  return iterateKeysetRowsOf(db, whereClause, params);
+}
+
+/**
+ * total order by sort value then row identity; pages start after the previous
+ * last row, not an offset; a tag sort has no index, so pages double in size
+ * up to MAX_SORTED_PAGE_SIZE to keep scans logarithmic
+ */
+function* iterateSortedRowsOf(
+  db: DatabaseSync,
+  whereClause: string,
+  params: readonly (string | number)[],
+  order: CatalogSortOrder,
+): IterableIterator<SortedCatalogRow> {
+  if (order.tagKey !== null && /["\\]/.test(order.tagKey)) {
+    throw new Error(`Invalid sort tag key: ${order.tagKey}`);
+  }
+  const byTag = order.column === undefined && order.tagKey !== null;
+  // zero-padded, so the text key, and a cursor holding it, compares in
+  // numeric order
+  const sortExpr = order.column === "size"
+    ? "printf('%020d', COALESCE(size, 0))"
+    : !byTag
+    ? "created_at"
+    : "COALESCE(CASE WHEN json_valid(tags) THEN CAST(json_extract(tags, ?) AS TEXT) END, '')";
+  const sortParams = byTag ? [`$."${order.tagKey}"`] : [];
+  const dir = order.direction === "desc" ? "DESC" : "ASC";
+  const cmp = order.direction === "desc" ? "<" : ">";
+  const orderBy = [
+    "sort_key",
+    ...CATALOG_IDENTITY_COLUMNS,
+  ].map((column) => `${column} ${dir}`).join(", ");
+  const inner = `SELECT *, ${sortExpr} AS sort_key FROM catalog WHERE ${
+    whereClause || "1"
+  }`;
+  const firstPage = db.prepare(
+    `SELECT * FROM (${inner}) ORDER BY ${orderBy} LIMIT ?`,
+  );
+  const nextPage = db.prepare(
+    `SELECT * FROM (${inner}) WHERE (sort_key, ${
+      CATALOG_IDENTITY_COLUMNS.join(", ")
+    }) ${cmp} (?, ?, ?, ?, ?, ?) ORDER BY ${orderBy} LIMIT ?`,
+  );
+  let after = order.after;
+  let pageSize = ITERATE_PAGE_SIZE;
+  while (true) {
+    const raw = (after
+      ? nextPage.all(
+        ...sortParams,
+        ...params,
+        after.key,
+        ...after.id,
+        pageSize,
+      )
+      : firstPage.all(
+        ...sortParams,
+        ...params,
+        pageSize,
+      )) as unknown as (CatalogRow & { sort_key: string })[];
+    for (const { sort_key: sortKey, ...row } of raw) {
+      yield { row, sortKey };
+    }
+    if (raw.length < pageSize) break;
+    pageSize = Math.min(pageSize * 2, MAX_SORTED_PAGE_SIZE);
+    const last = raw[raw.length - 1];
+    after = {
+      key: last.sort_key,
+      id: [
+        last.namespace,
+        last.type_normalized,
+        last.model_id,
+        last.data_name,
+        last.version,
+      ],
+    };
+  }
+}
+
+function closeQuietly(db: DatabaseSync | undefined): void {
+  try {
+    db?.close();
+  } catch {
+    // already closed
+  }
+}
+
+/** past this many open snapshots a reader uses the main connection */
+export const MAX_OPEN_SNAPSHOTS = 8;
+/** released connections kept for reuse; the rest are closed */
+export const MAX_IDLE_SNAPSHOTS = 2;
+/** four times SQLite's default auto-checkpoint of 1000 4 KiB pages */
+export const WAL_DRAIN_BYTES = 16 * 1024 * 1024;
+
+export class CatalogSnapshotClosedError extends Error {
+  constructor() {
+    super(
+      "The data catalog was closed or compacted while a query was reading it",
+    );
+    this.name = "CatalogSnapshotClosedError";
+  }
+}
+
+/** the catalog reads a query walks, from the live store or one snapshot */
+export interface CatalogRowSource {
+  iterate(): IterableIterator<CatalogRow>;
+  iterateFiltered(
+    whereClause: string,
+    params: readonly (string | number)[],
+  ): IterableIterator<CatalogRow>;
+  iterateSorted(
+    whereClause: string,
+    params: readonly (string | number)[],
+    order: CatalogSortOrder,
+  ): IterableIterator<SortedCatalogRow>;
+}
+
+/**
+ * every page reads the catalog as it stood when the snapshot opened, so a
+ * reader may yield between rows while writers commit
+ */
+export class CatalogReadSnapshot implements CatalogRowSource, Disposable {
+  #db: DatabaseSync | undefined;
+  readonly #release: (db: DatabaseSync, snapshot: CatalogReadSnapshot) => void;
+
+  constructor(
+    db: DatabaseSync,
+    release: (db: DatabaseSync, snapshot: CatalogReadSnapshot) => void,
+  ) {
+    this.#db = db;
+    this.#release = release;
+  }
+
+  iterate(): IterableIterator<CatalogRow> {
+    return this.#guarded(iterateRowsOf(this.#open()));
+  }
+
+  iterateFiltered(
+    whereClause: string,
+    params: readonly (string | number)[],
+  ): IterableIterator<CatalogRow> {
+    return this.#guarded(
+      iterateFilteredRowsOf(this.#open(), whereClause, params),
+    );
+  }
+
+  iterateSorted(
+    whereClause: string,
+    params: readonly (string | number)[],
+    order: CatalogSortOrder,
+  ): IterableIterator<SortedCatalogRow> {
+    return this.#guarded(
+      iterateSortedRowsOf(this.#open(), whereClause, params, order),
+    );
+  }
+
+  /** the store closed the connection under this snapshot */
+  invalidate(): void {
+    closeQuietly(this.#db);
+    this.#db = undefined;
+  }
+
+  // never throws, so it cannot replace the error that ended the walk
+  [Symbol.dispose](): void {
+    const db = this.#db;
+    this.#db = undefined;
+    if (db !== undefined) this.#release(db, this);
+  }
+
+  #open(): DatabaseSync {
+    if (this.#db === undefined) throw new CatalogSnapshotClosedError();
+    return this.#db;
+  }
+
+  // checked before every row, so a page is never read on a closed connection
+  *#guarded<T>(rows: Iterator<T>): IterableIterator<T> {
+    try {
+      while (true) {
+        this.#open();
+        const next = rows.next();
+        if (next.done) return;
+        yield next.value;
+      }
+    } finally {
+      rows.return?.();
+    }
+  }
+}
 
 export class CatalogStore {
   private db: DatabaseSync;
@@ -441,12 +879,135 @@ export class CatalogStore {
   // statements of the current connection only: one prepared on a closed
   // connection throws when run
   #statements = new Map<string, StatementSync>();
+  #openSnapshots = new Set<CatalogReadSnapshot>();
+  #idleSnapshots: DatabaseSync[] = [];
+  readonly #walDrainBytes: number;
+  // the WAL size the last drain left: after a restart SQLite reuses the WAL
+  // file without shrinking it, so growth is measured from here, not from 0
+  #walBaseline = 0;
+  #drain: PromiseWithResolvers<void> | undefined;
 
   constructor(dbPath: string, options: CatalogStoreOptions = {}) {
     this.dbPath = dbPath;
     this.writeTracker = options.writeTracker;
+    this.#walDrainBytes = options.walDrainBytes ?? WAL_DRAIN_BYTES;
     this.db = this.openConnection(dbPath);
     this.initializeWithRetry();
+    // a WAL an earlier run left is old growth, not this store's
+    this.#walBaseline = this.#walBytes();
+  }
+
+  // once the WAL is walDrainBytes past the last drain, new readers wait for the
+  // open snapshots; the last one out checkpoints. The wait yields.
+  async acquireReadSnapshot(): Promise<CatalogReadSnapshot | undefined> {
+    while (true) {
+      if (this.#drain !== undefined) {
+        await this.#drain.promise;
+        continue;
+      }
+      const wal = this.#walBytes();
+      // a checkpoint outside a drain (gc, prune, retention) can truncate it
+      if (wal < this.#walBaseline) this.#walBaseline = wal;
+      if (
+        this.#openSnapshots.size > 0 &&
+        wal - this.#walBaseline > this.#walDrainBytes
+      ) {
+        this.#drain = Promise.withResolvers<void>();
+        continue;
+      }
+      return this.openReadSnapshot();
+    }
+  }
+
+  // callers use acquireReadSnapshot so none skips a drain; undefined
+  // (in-memory, closed, past MAX_OPEN_SNAPSHOTS, cannot open): read live
+  openReadSnapshot(): CatalogReadSnapshot | undefined {
+    if (this.closed || this.dbPath === ":memory:") return undefined;
+    if (this.#openSnapshots.size >= MAX_OPEN_SNAPSHOTS) return undefined;
+    let db: DatabaseSync | undefined;
+    try {
+      db = this.#idleSnapshots.pop() ?? this.#openSnapshotConnection();
+      db.exec("BEGIN");
+      // the first read fixes the snapshot, so a write after this call is unseen
+      db.prepare("SELECT 1 FROM catalog LIMIT 1").get();
+    } catch (error) {
+      logger.debug`Catalog read snapshot unavailable: ${error}`;
+      closeQuietly(db);
+      return undefined;
+    }
+    const snapshot = new CatalogReadSnapshot(
+      db,
+      (released, owner) => this.#releaseSnapshot(released, owner),
+    );
+    this.#openSnapshots.add(snapshot);
+    return snapshot;
+  }
+
+  get snapshotConnections(): { open: number; idle: number } {
+    return {
+      open: this.#openSnapshots.size,
+      idle: this.#idleSnapshots.length,
+    };
+  }
+
+  #openSnapshotConnection(): DatabaseSync {
+    const db = new DatabaseSync(this.dbPath, { readOnly: true });
+    db.exec(`PRAGMA busy_timeout=${BUSY_TIMEOUT_MS}`);
+    return db;
+  }
+
+  // a connection whose transaction did not end is closed, never pooled
+  #releaseSnapshot(db: DatabaseSync, snapshot: CatalogReadSnapshot): void {
+    this.#openSnapshots.delete(snapshot);
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      closeQuietly(db);
+      this.#settleDrain();
+      return;
+    }
+    if (this.closed || this.#idleSnapshots.length >= MAX_IDLE_SNAPSHOTS) {
+      closeQuietly(db);
+    } else {
+      this.#idleSnapshots.push(db);
+    }
+    this.#settleDrain();
+  }
+
+  // the last snapshot out ends the drain: with no reader on an old WAL mark the
+  // checkpoint can restart and truncate the WAL; a reader in another process
+  // can still keep it partial, so the baseline moves to what it left
+  #settleDrain(): void {
+    if (this.#drain === undefined || this.#openSnapshots.size > 0) return;
+    if (!this.closed) {
+      try {
+        this.checkpoint();
+      } catch (error) {
+        logger.debug`Catalog WAL drain checkpoint failed: ${error}`;
+      }
+      this.#walBaseline = this.#walBytes();
+    }
+    const drain = this.#drain;
+    this.#drain = undefined;
+    drain.resolve();
+  }
+
+  #walBytes(): number {
+    try {
+      return Deno.statSync(`${this.dbPath}-wal`).size;
+    } catch {
+      return 0;
+    }
+  }
+
+  // before the main connection closes or its file is swapped: a reader left
+  // open would hold deleted WAL sidecars, or block the rename on Windows
+  #closeSnapshots(): void {
+    for (const snapshot of this.#openSnapshots) snapshot.invalidate();
+    this.#openSnapshots.clear();
+    for (const db of this.#idleSnapshots) closeQuietly(db);
+    this.#idleSnapshots = [];
+    this.#settleDrain();
   }
 
   /**
@@ -456,7 +1017,10 @@ export class CatalogStore {
   private openConnection(path: string): DatabaseSync {
     ensureDirSync(dirname(path));
     const db = new DatabaseSync(path);
-    db.exec("PRAGMA busy_timeout=5000");
+    db.exec(`PRAGMA busy_timeout=${BUSY_TIMEOUT_MS}`);
+    // the statement journals the dirty triggers force stay off disk; they only
+    // undo a failed statement, so durability is still the WAL's
+    db.exec("PRAGMA temp_store=MEMORY");
     return db;
   }
 
@@ -497,6 +1061,7 @@ export class CatalogStore {
         `);
         this.migrateIfNeeded();
         this.createSchema();
+        this.#createModelIdIndex();
         return;
       } catch (error: unknown) {
         const isLock = error instanceof Error &&
@@ -514,6 +1079,24 @@ export class CatalogStore {
         }
         throw error;
       }
+    }
+  }
+
+  // the index only speeds identity reads: a read-only or busy catalog opens
+  // without it rather than waiting on the write lock, and a later open builds it
+  #createModelIdIndex(): void {
+    try {
+      this.db.exec("PRAGMA busy_timeout=0");
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS ${MODEL_ID_INDEX} ON catalog(model_id)`,
+      );
+    } catch (error: unknown) {
+      const skippable = error instanceof Error &&
+        /readonly|database is (locked|busy)/i.test(error.message);
+      if (!skippable) throw error;
+      logger.debug`Catalog index ${MODEL_ID_INDEX} not built: ${error}`;
+    } finally {
+      this.db.exec(`PRAGMA busy_timeout=${BUSY_TIMEOUT_MS}`);
     }
   }
 
@@ -611,8 +1194,8 @@ export class CatalogStore {
         this.createSchema();
         this.writeMeta("schema_version", CATALOG_SCHEMA_VERSION);
         this.db.prepare(
-          "DELETE FROM catalog_meta WHERE key = 'populated'",
-        ).run();
+          "DELETE FROM catalog_meta WHERE key IN ('populated', ?)",
+        ).run(POPULATED_ONCE_KEY);
         this.writeMeta("generation", String(this.generation() + 1));
       }
       this.db.exec("COMMIT");
@@ -768,6 +1351,37 @@ export class CatalogStore {
     });
   }
 
+  #insertNameRows(
+    rows: readonly CatalogRow[],
+    computeFlags: (rows: CatalogRow[]) => void,
+  ): void {
+    if (rows.length === 0) return;
+    const group = dataNameArgs(rows[0]);
+    const key = groupKeyOf(rows[0]);
+    if (rows.some((row) => groupKeyOf(row) !== key)) {
+      throw new Error("insertNameRows takes the rows of one name");
+    }
+    // a version written twice leaves flags that depend on the order of writes
+    const repeated = new Set(rows.map((row) => row.version)).size < rows.length;
+    const oneByOne = repeated || this.#prepareCached(
+          `SELECT 1 FROM catalog WHERE ${DIRTY_NAME_WHERE} LIMIT 1`,
+        ).get(...group) !== undefined;
+    if (oneByOne) {
+      for (const row of rows) this.#upsertNewVersionRows(row);
+      return;
+    }
+    const fresh = rows.map((row) => ({
+      ...row,
+      is_pending: 0,
+      pending_pid: 0,
+      pending_host: "",
+    }));
+    computeFlags(fresh);
+    // the first row upsertNewVersion writes is latest, which ends any forward
+    this.removeRename(group[0], group[1], group[2], group[3]);
+    for (const row of fresh) this.upsert(row);
+  }
+
   /**
    * updates present rows and leaves absent ones, so data the walk can't see
    * (lazy hydration) survives; a pending row is never overwritten, so backfill
@@ -811,6 +1425,248 @@ export class CatalogStore {
       this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  /**
+   * one behavior's rows and forwards become these in one transaction; pending
+   * rows stay, as their writes publish them, and the generation is untouched;
+   * false, writing nothing, when the catalog is not populated
+   */
+  replaceModelRows(
+    model: { namespace: string; typeNormalized: string; modelId: string },
+    rows: readonly CatalogRow[],
+    renames: readonly RenameForwardRow[],
+  ): boolean {
+    const key = [model.namespace, model.typeNormalized, model.modelId];
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (this.readMeta("populated") !== "true") {
+        this.db.exec("ROLLBACK");
+        return false;
+      }
+      this.db.prepare(
+        `DELETE FROM catalog WHERE namespace = ? AND type_normalized = ?
+           AND model_id = ? AND is_pending = 0`,
+      ).run(...key);
+      this.db.prepare(
+        `DELETE FROM catalog_renames WHERE namespace = ? AND type_normalized = ?
+           AND model_id = ?`,
+      ).run(...key);
+      this.#writeUnlessPending(rows);
+      const names = this.db.prepare(
+        `SELECT DISTINCT data_name FROM catalog WHERE namespace = ?
+           AND type_normalized = ? AND model_id = ?`,
+      ).all(...key) as { data_name: string }[];
+      for (const { data_name } of names) {
+        this.recomputeGroupFlags(
+          model.namespace,
+          model.typeNormalized,
+          model.modelId,
+          data_name,
+          () => {},
+        );
+      }
+      const insertRename = this.db.prepare(
+        `INSERT OR REPLACE INTO catalog_renames (
+           namespace, type_normalized, model_id, data_name, renamed_to
+         ) VALUES (?, ?, ?, ?, ?)`,
+      );
+      for (const rename of renames) {
+        insertRename.run(
+          rename.namespace,
+          rename.type_normalized,
+          rename.model_id,
+          rename.data_name,
+          rename.renamed_to,
+        );
+      }
+      this.db.exec("COMMIT");
+      return true;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
+   * drops the published rows and rename forwards of every namespace that is
+   * neither own nor pulled; callers must skip a v3 catalog, which holds other
+   * namespaces without a pull entry
+   */
+  dropFormerNamespaces(own: string): string[] {
+    // left in place, it would pass own's rows off as pulled once own changes
+    if (this.foreignSyncedAt(own) !== null) {
+      this.db.prepare("DELETE FROM catalog_meta WHERE key = ?")
+        .run(`foreign_synced:${own}`);
+    }
+    if (this.#formerNamespaces(own).length === 0) return [];
+    let former: string[];
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      former = this.#formerNamespaces(own);
+      if (former.length > 0) {
+        // before any row goes, so no reader trusts a half-dropped catalog
+        this.invalidate({ rowsMoved: true });
+        const dropRenames = this.db.prepare(
+          "DELETE FROM catalog_renames WHERE namespace = ?",
+        );
+        for (const namespace of former) dropRenames.run(namespace);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    // the pull entry is read again per batch: a pull may land between two
+    const dropRows = this.db.prepare(
+      `DELETE FROM catalog WHERE rowid IN (
+         SELECT rowid FROM catalog WHERE namespace = ? AND is_pending = 0
+         LIMIT ${DROP_BATCH_ROWS}
+       ) AND NOT EXISTS (SELECT 1 FROM catalog_meta WHERE key = ?)`,
+    );
+    for (const namespace of former) {
+      const pullEntry = `foreign_synced:${namespace}`;
+      while (Number(dropRows.run(namespace, pullEntry).changes) > 0);
+    }
+    return former;
+  }
+
+  #formerNamespaces(own: string): string[] {
+    const published = this.db.prepare(
+      "SELECT 1 FROM catalog WHERE namespace = ? AND is_pending = 0 LIMIT 1",
+    );
+    const former = new Set<string>();
+    for (const table of ["catalog", "catalog_renames"]) {
+      // one index seek per namespace, where DISTINCT would scan every row
+      const next = this.db.prepare(
+        `SELECT MIN(namespace) AS namespace FROM ${table} WHERE namespace > ?`,
+      );
+      let found = this.db.prepare(
+        `SELECT MIN(namespace) AS namespace FROM ${table}`,
+      ).get() as { namespace: string | null };
+      while (found.namespace !== null) {
+        const { namespace } = found;
+        if (
+          namespace !== own && this.foreignSyncedAt(namespace) === null &&
+          (table === "catalog_renames" ||
+            published.get(namespace) !== undefined)
+        ) {
+          former.add(namespace);
+        }
+        found = next.get(namespace) as { namespace: string | null };
+      }
+    }
+    return [...former];
+  }
+
+  listPublishedRows(
+    namespace: string,
+    typesNormalized?: readonly string[],
+  ): PublishedRowRef[] {
+    const select =
+      `SELECT namespace, type_normalized, model_id, data_name, version, id
+         FROM catalog WHERE namespace = ? AND is_pending = 0`;
+    if (typesNormalized === undefined) {
+      return this.db.prepare(select).all(
+        namespace,
+      ) as unknown as PublishedRowRef[];
+    }
+    if (typesNormalized.length === 0) return [];
+    const placeholders = typesNormalized.map(() => "?").join(", ");
+    return this.db.prepare(
+      `${select} AND type_normalized IN (${placeholders})`,
+    ).all(namespace, ...typesNormalized) as unknown as PublishedRowRef[];
+  }
+
+  /**
+   * re-checks each row in its transaction (published, same id, still gone);
+   * leaves the generation, populated flag and rename forwards alone
+   */
+  removeVanishedRows(
+    candidates: readonly PublishedRowRef[],
+    stillGone: (row: PublishedRowRef) => boolean,
+  ): number {
+    if (candidates.length === 0) return 0;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const removed = this.#removeVanished(candidates, stillGone);
+      this.db.exec("COMMIT");
+      return removed;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
+   * removeVanishedRows and upsertNamesRecomputingFlags in one transaction, for
+   * a populated catalog that readers keep using
+   */
+  removeVanishedAndUpsert(
+    candidates: readonly PublishedRowRef[],
+    stillGone: (row: PublishedRowRef) => boolean,
+    rows: readonly CatalogRow[],
+  ): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.#removeVanished(candidates, stillGone);
+      const written = this.#writeUnlessPending(rows);
+      const groups = new Map(written.map((row) => [groupKeyOf(row), row]));
+      for (const row of groups.values()) {
+        this.recomputeGroupFlags(
+          row.namespace,
+          row.type_normalized,
+          row.model_id,
+          row.data_name,
+          () => {},
+        );
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  #removeVanished(
+    candidates: readonly PublishedRowRef[],
+    stillGone: (row: PublishedRowRef) => boolean,
+  ): number {
+    const current = this.#prepareCached(
+      `SELECT id FROM catalog WHERE ${NAME_COLUMNS} AND version = ?
+         AND is_pending = 0`,
+    );
+    const remove = this.#prepareCached(
+      `DELETE FROM catalog WHERE ${NAME_COLUMNS} AND version = ?
+         AND is_pending = 0`,
+    );
+    const touched = new Map<string, PublishedRowRef>();
+    let removed = 0;
+    for (const row of candidates) {
+      const key = [
+        row.namespace,
+        row.type_normalized,
+        row.model_id,
+        row.data_name,
+        row.version,
+      ] as const;
+      const now = current.get(...key) as { id: string } | undefined;
+      // a row written again since selection is someone else's to keep
+      if (now === undefined || now.id !== row.id || !stillGone(row)) continue;
+      remove.run(...key);
+      removed++;
+      touched.set(groupKeyOf(row), row);
+    }
+    for (const row of touched.values()) {
+      this.recomputeGroupFlags(
+        row.namespace,
+        row.type_normalized,
+        row.model_id,
+        row.data_name,
+        () => {},
+      );
+    }
+    return removed;
   }
 
   #writeUnlessPending(
@@ -1086,6 +1942,36 @@ export class CatalogStore {
     return new Set(rows.map((r) => r.version));
   }
 
+  hasSettledVersion(
+    namespace: string,
+    typeNormalized: string,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): boolean {
+    return this.db.prepare(
+      `SELECT 1 FROM catalog
+       WHERE namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ?
+         AND version = ? AND is_pending = 0`,
+    ).get(namespace, typeNormalized, modelId, dataName, version) !== undefined;
+  }
+
+  latestVersion(
+    namespace: string,
+    typeNormalized: string,
+    modelId: string,
+    dataName: string,
+  ): number | undefined {
+    const row = this.#prepareCached(
+      `SELECT MAX(version) AS version FROM catalog INDEXED BY idx_catalog_is_latest
+       WHERE namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ?
+         AND is_latest = 1 AND is_pending = 0`,
+    ).get(namespace, typeNormalized, modelId, dataName) as
+      | { version: number | null }
+      | undefined;
+    return row?.version ?? undefined;
+  }
+
   /**
    * published (not pending) versions with latest flag, size and model name;
    * rows of other namespaces are never read; used by doctor datastores and the
@@ -1186,6 +2072,70 @@ export class CatalogStore {
   }
 
   /**
+   * names that may hold more published versions than their latest declares: a
+   * count above an integer limit, or more than one version under a duration.
+   * Paged in key order after `after`; an empty column (unknown) is never listed.
+   */
+  namesOverDeclaredLimit(
+    namespace: string,
+    limit: number,
+    after?: { typeNormalized: string; modelId: string; dataName: string },
+  ): CatalogDeclaredLimitCandidate[] {
+    const clauses = ["c.namespace = ?", "c.is_pending = 0"];
+    const params: (string | number)[] = [namespace];
+    if (after) {
+      clauses.push("(c.type_normalized, c.model_id, c.data_name) > (?, ?, ?)");
+      params.push(after.typeNormalized, after.modelId, after.dataName);
+    }
+    params.push(limit);
+    return (this.db.prepare(
+      `SELECT c.type_normalized, c.model_id, c.data_name,
+              COUNT(*) AS versions,
+              (SELECT l.garbage_collection FROM catalog l
+                WHERE l.namespace = c.namespace
+                  AND l.type_normalized = c.type_normalized
+                  AND l.model_id = c.model_id
+                  AND l.data_name = c.data_name
+                  AND l.is_pending = 0
+                ORDER BY l.version DESC LIMIT 1) AS declared
+       FROM catalog c
+       WHERE ${clauses.join(" AND ")}
+       GROUP BY c.type_normalized, c.model_id, c.data_name
+       HAVING versions > 1 AND declared != ''
+         AND (declared GLOB '*[^0-9]*'
+              OR versions > CAST(declared AS INTEGER))
+       ORDER BY c.type_normalized, c.model_id, c.data_name
+       LIMIT ?`,
+    ).all(...params) as unknown as Array<
+      Omit<CatalogDeclaredLimitCandidate, "garbage_collection"> & {
+        declared: string;
+      }
+    >).map(({ declared, ...row }) => ({
+      ...row,
+      garbage_collection: declared,
+    }));
+  }
+
+  versionTimes(
+    namespace: string,
+    typeNormalized: string,
+    modelId: string,
+    dataName: string,
+  ): CatalogVersionTime[] {
+    return this.db.prepare(
+      `SELECT version, created_at, size FROM catalog
+       WHERE namespace = ? AND type_normalized = ? AND model_id = ?
+         AND data_name = ? AND is_pending = 0
+       ORDER BY version`,
+    ).all(
+      namespace,
+      typeNormalized,
+      modelId,
+      dataName,
+    ) as unknown as CatalogVersionTime[];
+  }
+
+  /**
    * clears the pending mark and writer identity (flags stay 0 until the caller
    * promotes the row), or removes the row when keep is false
    */
@@ -1211,142 +2161,34 @@ export class CatalogStore {
     typeNormalized: string,
     modelId: string,
   ): CatalogRow[] {
-    return [
-      ...this.iterateFiltered(
-        "namespace = ? AND type_normalized = ? AND model_id = ? AND is_pending = 1",
-        [namespace, typeNormalized, modelId],
-      ),
-    ];
+    return this.db.prepare(PENDING_ROWS_SQL).all(
+      namespace,
+      typeNormalized,
+      modelId,
+    ) as unknown as CatalogRow[];
   }
 
-  *iterate(): IterableIterator<CatalogRow> {
-    const stmt = this.db.prepare(
-      "SELECT * FROM catalog ORDER BY rowid LIMIT ? OFFSET ?",
-    );
-    let offset = 0;
-    while (true) {
-      const rows = stmt.all(
-        ITERATE_PAGE_SIZE,
-        offset,
-      ) as unknown as CatalogRow[];
-      if (rows.length === 0) break;
-      yield* rows;
-      if (rows.length < ITERATE_PAGE_SIZE) break;
-      offset += ITERATE_PAGE_SIZE;
-    }
+  iterate(): IterableIterator<CatalogRow> {
+    return iterateRowsOf(this.db);
   }
 
-  *iterateFiltered(
+  iterateFiltered(
     whereClause: string,
     params: readonly (string | number)[],
   ): IterableIterator<CatalogRow> {
-    let offset = 0;
-    while (true) {
-      const stmt = this.db.prepare(
-        `SELECT * FROM catalog WHERE ${whereClause} ORDER BY rowid LIMIT ? OFFSET ?`,
-      );
-      const rows = stmt.all(
-        ...params,
-        ITERATE_PAGE_SIZE,
-        offset,
-      ) as unknown as CatalogRow[];
-      if (rows.length === 0) break;
-      yield* rows;
-      if (rows.length < ITERATE_PAGE_SIZE) break;
-      offset += ITERATE_PAGE_SIZE;
-    }
+    return iterateFilteredRowsOf(this.db, whereClause, params);
   }
 
-  /**
-   * total order by sort value then row identity; pages start after the previous
-   * last row, not an offset; a tag sort has no index, so pages double in size
-   * up to MAX_SORTED_PAGE_SIZE to keep scans logarithmic
-   */
-  *iterateSorted(
+  iterateSorted(
     whereClause: string,
     params: readonly (string | number)[],
     order: CatalogSortOrder,
   ): IterableIterator<SortedCatalogRow> {
-    if (order.tagKey !== null && /["\\]/.test(order.tagKey)) {
-      throw new Error(`Invalid sort tag key: ${order.tagKey}`);
-    }
-    const byTag = order.column === undefined && order.tagKey !== null;
-    // zero-padded, so the text key, and a cursor holding it, compares in
-    // numeric order
-    const sortExpr = order.column === "size"
-      ? "printf('%020d', COALESCE(size, 0))"
-      : !byTag
-      ? "created_at"
-      : "COALESCE(CASE WHEN json_valid(tags) THEN CAST(json_extract(tags, ?) AS TEXT) END, '')";
-    const sortParams = byTag ? [`$."${order.tagKey}"`] : [];
-    const dir = order.direction === "desc" ? "DESC" : "ASC";
-    const cmp = order.direction === "desc" ? "<" : ">";
-    const orderBy = [
-      "sort_key",
-      ...CATALOG_IDENTITY_COLUMNS,
-    ].map((column) => `${column} ${dir}`).join(", ");
-    const inner = `SELECT *, ${sortExpr} AS sort_key FROM catalog WHERE ${
-      whereClause || "1"
-    }`;
-    const firstPage = this.db.prepare(
-      `SELECT * FROM (${inner}) ORDER BY ${orderBy} LIMIT ?`,
-    );
-    const nextPage = this.db.prepare(
-      `SELECT * FROM (${inner}) WHERE (sort_key, ${
-        CATALOG_IDENTITY_COLUMNS.join(", ")
-      }) ${cmp} (?, ?, ?, ?, ?, ?) ORDER BY ${orderBy} LIMIT ?`,
-    );
-    let after = order.after;
-    let pageSize = ITERATE_PAGE_SIZE;
-    while (true) {
-      const raw = (after
-        ? nextPage.all(
-          ...sortParams,
-          ...params,
-          after.key,
-          ...after.id,
-          pageSize,
-        )
-        : firstPage.all(
-          ...sortParams,
-          ...params,
-          pageSize,
-        )) as unknown as (CatalogRow & { sort_key: string })[];
-      for (const { sort_key: sortKey, ...row } of raw) {
-        yield { row, sortKey };
-      }
-      if (raw.length < pageSize) break;
-      pageSize = Math.min(pageSize * 2, MAX_SORTED_PAGE_SIZE);
-      const last = raw[raw.length - 1];
-      after = {
-        key: last.sort_key,
-        id: [
-          last.namespace,
-          last.type_normalized,
-          last.model_id,
-          last.data_name,
-          last.version,
-        ],
-      };
-    }
+    return iterateSortedRowsOf(this.db, whereClause, params, order);
   }
 
-  *iterateNamespace(namespace: string): IterableIterator<CatalogRow> {
-    const stmt = this.db.prepare(
-      "SELECT * FROM catalog WHERE namespace = ? ORDER BY rowid LIMIT ? OFFSET ?",
-    );
-    let offset = 0;
-    while (true) {
-      const rows = stmt.all(
-        namespace,
-        ITERATE_PAGE_SIZE,
-        offset,
-      ) as unknown as CatalogRow[];
-      if (rows.length === 0) break;
-      yield* rows;
-      if (rows.length < ITERATE_PAGE_SIZE) break;
-      offset += ITERATE_PAGE_SIZE;
-    }
+  iterateNamespace(namespace: string): IterableIterator<CatalogRow> {
+    return iterateKeysetRowsOf(this.db, "namespace = ?", [namespace]);
   }
 
   findLatestRow(
@@ -1414,6 +2256,72 @@ export class CatalogStore {
       model_id: row.model_id,
       model_name: row.model_name,
     }));
+  }
+
+  /** the owners with any version of a data name written under a behavior name */
+  ownersByModelName(
+    modelName: string,
+    dataName: string,
+    namespace: string,
+  ): Array<{ type_normalized: string; model_id: string }> {
+    const stmt = this.db.prepare(OWNERS_BY_MODEL_NAME_SQL);
+    return stmt.all(modelName, dataName, namespace) as Array<
+      { type_normalized: string; model_id: string }
+    >;
+  }
+
+  latestOwnerVersions(
+    typeNormalized: string,
+    modelId: string,
+    namespace: string,
+  ): Array<{ data_name: string; version: number }> {
+    const stmt = this.db.prepare(
+      `SELECT data_name, version FROM catalog
+       WHERE type_normalized = ? AND model_id = ? AND namespace = ?
+         AND is_latest = 1 AND lifecycle != 'deleted'`,
+    );
+    return stmt.all(typeNormalized, modelId, namespace) as Array<
+      { data_name: string; version: number }
+    >;
+  }
+
+  /**
+   * the spec-latest versions of one owner that are not their name's latest,
+   * each with the newest published version the catalog knows for the name
+   */
+  olderSpecLatestVersions(
+    typeNormalized: string,
+    modelId: string,
+    namespace: string,
+  ): Array<
+    {
+      data_name: string;
+      version: number;
+      spec_name: string;
+      known_latest: number;
+    }
+  > {
+    const stmt = this.db.prepare(
+      `SELECT data_name, version, spec_name,
+         (SELECT MAX(newest.version) FROM catalog newest
+          WHERE newest.namespace = catalog.namespace
+            AND newest.type_normalized = catalog.type_normalized
+            AND newest.model_id = catalog.model_id
+            AND newest.data_name = catalog.data_name
+            AND newest.is_pending = 0) AS known_latest
+       FROM catalog
+       WHERE type_normalized = ? AND model_id = ? AND namespace = ?
+         AND is_latest = 0 AND lifecycle != 'deleted' AND spec_name != ''
+         AND ${SPEC_LATEST_ROWS}`,
+    );
+    return stmt.all(typeNormalized, modelId, namespace) as Array<
+      {
+        data_name: string;
+        version: number;
+        spec_name: string;
+        known_latest: number;
+      }
+    >;
   }
 
   /** every behavior name any non-deleted version of the owner's data was written under */
@@ -1493,6 +2401,11 @@ export class CatalogStore {
     return this.readMeta("populated") === "true";
   }
 
+  /** invalidate and clearRows carry the key forward; a bump that skips the carry makes this false */
+  wasPopulated(): boolean {
+    return this.readMeta(POPULATED_ONCE_KEY) === String(this.generation());
+  }
+
   /**
    * with ifGeneration, does nothing when the catalog was invalidated since: a
    * backfill that walked the disk before the invalidation must not mark it
@@ -1501,28 +2414,49 @@ export class CatalogStore {
   markPopulated(ifGeneration?: number): void {
     if (ifGeneration === undefined) {
       this.writeMeta("populated", "true");
+      this.writeMeta(POPULATED_ONCE_KEY, String(this.generation()));
       return;
     }
-    // One statement, so an invalidation or rebuild committed by another
-    // connection cannot land between the generation check and the write.
+    // One statement for both keys, so an invalidation or rebuild committed by
+    // another connection cannot land between the generation check and a write.
     this.db.prepare(
       `INSERT OR REPLACE INTO catalog_meta (key, value)
-       SELECT 'populated', 'true'
+       SELECT key, value FROM (
+         SELECT 'populated' AS key, 'true' AS value UNION ALL SELECT ?, ?
+       )
        WHERE CAST(COALESCE(
          (SELECT value FROM catalog_meta WHERE key = 'generation'), '0'
        ) AS INTEGER) = ?`,
-    ).run(ifGeneration);
+    ).run(POPULATED_ONCE_KEY, String(ifGeneration), ifGeneration);
   }
 
-  invalidate(): void {
-    // Advance the generation first: a markPopulated holding the old
-    // generation that lands after it is rejected, and one that lands before
-    // it is undone by the delete below.
-    this.writeMeta("generation", String(this.generation() + 1));
-    const stmt = this.db.prepare(
-      "DELETE FROM catalog_meta WHERE key = 'populated'",
-    );
-    stmt.run();
+  // a no-op unless the key names the generation just left, so a bump that
+  // skipped the carry (an older binary's) leaves it behind until a population
+  private carryPopulatedOnce(previous: number): void {
+    this.db.prepare(
+      "UPDATE catalog_meta SET value = ? WHERE key = ? AND value = ?",
+    ).run(String(previous + 1), POPULATED_ONCE_KEY, String(previous));
+  }
+
+  /**
+   * rowsMoved, when rows name paths that no longer hold them (a namespace
+   * migration, a new datastore), also forgets the catalog was ever complete
+   */
+  invalidate(options?: { rowsMoved?: boolean }): void {
+    // advanced first, in one statement so no bump is lost: a markPopulated of
+    // the old generation is then rejected, and one landing before is undone
+    // by the delete below
+    const { value } = this.db.prepare(
+      `INSERT INTO catalog_meta (key, value) VALUES ('generation', '1')
+       ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1
+       RETURNING value`,
+    ).get() as { value: string | number };
+    if (options?.rowsMoved !== true) {
+      this.carryPopulatedOnce(Number(value) - 1);
+    }
+    this.db.prepare(
+      "DELETE FROM catalog_meta WHERE key IN ('populated', ?)",
+    ).run(options?.rowsMoved === true ? POPULATED_ONCE_KEY : "populated");
   }
 
   /**
@@ -1549,29 +2483,98 @@ export class CatalogStore {
           row.version,
         );
       }
-      const renames = this.db.prepare(
-        "SELECT namespace, type_normalized, model_id, data_name FROM catalog_renames",
-      ).all() as unknown as CatalogRowKey[];
-      const deleteRename = this.db.prepare(
-        "DELETE FROM catalog_renames WHERE namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ?",
-      );
-      for (const row of renames) {
-        if (!clears(row)) continue;
-        deleteRename.run(
-          row.namespace,
-          row.type_normalized,
-          row.model_id,
-          row.data_name,
-        );
-      }
-      const generation = this.generation() + 1;
-      this.writeMeta("generation", String(generation));
+      const generation = this.#clearRenamesAndAdvance(clears);
       this.db.exec("COMMIT");
       return generation;
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  /**
+   * clearRows in several transactions of about sliceMs each, awaiting between
+   * after each but the last; generation advances in the last, so a crash part
+   * way leaves it as it was and every name a slice cleared dirty
+   */
+  async clearRowsInSlices(
+    clears: (row: CatalogRowKey) => boolean,
+    between: () => Promise<void>,
+    sliceMs: number,
+    pageRows = CLEAR_PAGE_ROWS,
+  ): Promise<number> {
+    const columns = "namespace, type_normalized, model_id, data_name, version";
+    const first = this.db.prepare(
+      `SELECT ${columns} FROM catalog ORDER BY ${columns} LIMIT ${pageRows}`,
+    );
+    const after = this.db.prepare(
+      `SELECT ${columns} FROM catalog WHERE (${columns}) > (?, ?, ?, ?, ?) ORDER BY ${columns} LIMIT ${pageRows}`,
+    );
+    const deleteRow = this.db.prepare(
+      "DELETE FROM catalog WHERE namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ? AND version = ?",
+    );
+    let last: Required<CatalogRowKey> | undefined;
+    for (;;) {
+      let done = false;
+      let generation = 0;
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        const until = performance.now() + sliceMs;
+        do {
+          const rows = (last === undefined ? first.all() : after.all(
+            last.namespace,
+            last.type_normalized,
+            last.model_id,
+            last.data_name,
+            last.version,
+          )) as unknown as Required<CatalogRowKey>[];
+          for (const row of rows) {
+            if (!clears(row)) continue;
+            deleteRow.run(
+              row.namespace,
+              row.type_normalized,
+              row.model_id,
+              row.data_name,
+              row.version,
+            );
+          }
+          if (rows.length < pageRows) {
+            done = true;
+            break;
+          }
+          last = rows[rows.length - 1];
+        } while (performance.now() < until);
+        if (done) generation = this.#clearRenamesAndAdvance(clears);
+        this.db.exec("COMMIT");
+      } catch (error) {
+        this.db.exec("ROLLBACK");
+        throw error;
+      }
+      if (done) return generation;
+      await between();
+    }
+  }
+
+  #clearRenamesAndAdvance(clears: (row: CatalogRowKey) => boolean): number {
+    const renames = this.db.prepare(
+      "SELECT namespace, type_normalized, model_id, data_name FROM catalog_renames",
+    ).all() as unknown as CatalogRowKey[];
+    const deleteRename = this.db.prepare(
+      "DELETE FROM catalog_renames WHERE namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ?",
+    );
+    for (const row of renames) {
+      if (!clears(row)) continue;
+      deleteRename.run(
+        row.namespace,
+        row.type_normalized,
+        row.model_id,
+        row.data_name,
+      );
+    }
+    const generation = this.generation() + 1;
+    this.writeMeta("generation", String(generation));
+    this.carryPopulatedOnce(generation - 1);
+    return generation;
   }
 
   generation(): number {
@@ -1606,6 +2609,7 @@ export class CatalogStore {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.db.exec(TOUCHED_TRACKING_SQL);
+      ensureTouchedInstanceColumn(this.db);
       if (this.readMeta("touched_tracking_since") === undefined) {
         this.writeMeta("touched_tracking_since", String(now));
       }
@@ -1625,8 +2629,13 @@ export class CatalogStore {
 
   touchedScopes(): CatalogTouchedScope[] {
     if (!this.#hasTable("catalog_touched")) return [];
+    // a read: a table an older swamp made, not migrated yet, holds only its rows
+    const instance = (this.db.prepare("PRAGMA table_info(catalog_touched)")
+        .all() as { name: string }[]).some((c) => c.name === "instance")
+      ? "instance"
+      : "'' AS instance";
     return (this.db.prepare(
-      "SELECT id, unit_id, namespace, scope, type_normalized, model_id, data_name FROM catalog_touched ORDER BY id",
+      `SELECT id, unit_id, namespace, scope, type_normalized, model_id, data_name, ${instance} FROM catalog_touched ORDER BY id`,
     ).all() as unknown as CatalogTouchedScope[]).map((row) => ({ ...row }));
   }
 
@@ -1665,6 +2674,11 @@ export class CatalogStore {
         }
         this.#prepareCached("DELETE FROM catalog_touched WHERE unit_id = ?")
           .run(unitId);
+      }
+      if (this.#hasTable("catalog_finished_writes")) {
+        this.#prepareCached(
+          "DELETE FROM catalog_finished_writes WHERE unit_id = ?",
+        ).run(unitId);
       }
       if (this.#hasDirtyTable()) {
         const forget = this.#prepareCached(
@@ -1779,23 +2793,37 @@ export class CatalogStore {
     pins: readonly CatalogDirtyPin[],
     landed: readonly { readonly partition: string; readonly txn_id: string }[],
     keepUnits: readonly string[] = [],
+    instance?: string,
   ): void {
     if (!this.#hasDirtyTable()) return;
+    const touched = this.#hasTable("catalog_touched");
+    if (touched && instance !== undefined) ensureTouchedInstanceColumn(this.db);
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const touched = this.#hasTable("catalog_touched");
       if (touched) {
         const keep = new Set(keepUnits);
         const forget = this.#prepareCached(
           "DELETE FROM catalog_touched WHERE unit_id = ?",
         );
+        // another live writer's rows keep its names dirty until it ends
+        const units = instance === undefined
+          ? this.db.prepare("SELECT DISTINCT unit_id FROM catalog_touched")
+            .all()
+          : this.db.prepare(
+            "SELECT DISTINCT unit_id FROM catalog_touched WHERE instance = ?",
+          ).all(instance);
         for (
-          const { unit_id } of this.db.prepare(
-            "SELECT DISTINCT unit_id FROM catalog_touched",
-          ).all() as { unit_id: string }[]
+          const { unit_id } of units as { unit_id: string }[]
         ) {
           if (!keep.has(unit_id)) forget.run(unit_id);
         }
+      }
+      if (
+        instance !== undefined && this.#hasTable("catalog_finished_writes")
+      ) {
+        this.#prepareCached(
+          "DELETE FROM catalog_finished_writes WHERE instance = ?",
+        ).run(instance);
       }
       const pin = this.#prepareCached(
         "INSERT OR IGNORE INTO catalog_dirty_pins (namespace, type_normalized, model_id, data_name, partition, txn_id) VALUES (?, ?, ?, ?, ?, ?)",
@@ -1917,6 +2945,16 @@ export class CatalogStore {
     } finally {
       scratch.close();
     }
+  }
+
+  /** each name's version rows, by its position in names */
+  versionRowCounts(names: readonly CatalogDataName[]): number[] {
+    const count = this.#prepareCached(
+      `SELECT COUNT(*) AS n FROM catalog WHERE ${DIRTY_NAME_WHERE}`,
+    );
+    return names.map((name) =>
+      (count.get(...dataNameArgs(name)) as { n: number }).n
+    );
   }
 
   #nameContents(
@@ -2076,9 +3114,20 @@ export class CatalogStore {
   }
 
   checkpoint(): CatalogCheckpointStats {
-    const row = this.db.prepare(
-      "PRAGMA wal_checkpoint(TRUNCATE)",
-    ).get() as { busy: number; log: number; checkpointed: number };
+    // TRUNCATE waits, holding off writers, for every reader to reach the WAL's
+    // end; a query's snapshot reader may be parked in serve's thread, where the
+    // wait would block the turn it needs to finish, so copy what it can instead
+    this.db.exec("PRAGMA busy_timeout=0");
+    let row: { busy: number; log: number; checkpointed: number };
+    try {
+      row = this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as {
+        busy: number;
+        log: number;
+        checkpointed: number;
+      };
+    } finally {
+      this.db.exec(`PRAGMA busy_timeout=${BUSY_TIMEOUT_MS}`);
+    }
     return {
       walPagesTotal: row.log,
       walPagesCheckpointed: row.checkpointed,
@@ -2130,6 +3179,8 @@ export class CatalogStore {
   ): void {
     const writer: CatalogWriter = {
       upsertNewVersion: (row) => this.#upsertNewVersionRows(row),
+      insertNameRows: (rows, computeFlags) =>
+        this.#insertNameRows(rows, computeFlags),
       removeVersion: (
         namespace,
         typeNormalized,
@@ -2219,6 +3270,7 @@ export class CatalogStore {
     // Swap the rebuilt file into place. Close first so Windows releases the
     // handle, then drop the stale WAL/SHM sidecars of the old file before the
     // rename so they cannot shadow the new database.
+    this.#closeSnapshots();
     this.db.close();
     this.#statements.clear();
     this.removeDbFiles(this.dbPath, { keepMain: true });
@@ -2248,6 +3300,7 @@ export class CatalogStore {
     try {
       this.db = this.openConnection(this.dbPath);
       this.db.exec("PRAGMA journal_mode=WAL");
+      this.#walBaseline = 0;
     } catch (error) {
       this.closed = true;
       throw error;
@@ -2423,6 +3476,7 @@ export class CatalogStore {
   async enforceUniqueLatestInChunks(
     computeFlags: (rows: CatalogRow[]) => void,
     chunkRows: number = ITERATE_PAGE_SIZE,
+    signal?: AbortSignal,
   ): Promise<number> {
     const flagged = "(is_latest = 1 OR is_step_latest = 1)";
     const order =
@@ -2481,13 +3535,14 @@ export class CatalogStore {
       }
       if (done) return changed;
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      signal?.throwIfAborted();
     }
   }
 
   /**
-   * runs in SQL from the primary key and GROUP_STEP_INDEX, so no row is read
-   * into JS, as reading the whole group per removal made replays slow; a test
-   * holds it to computeLatestFlags
+   * reads only the name's maxima and its flagged rows, so a removal costs the
+   * same however many versions the name holds, unless the name has more step
+   * names than seeks pay for; a test holds both paths to computeLatestFlags
    */
   private recomputeGroupFlags(
     namespace: string,
@@ -2495,13 +3550,43 @@ export class CatalogStore {
     modelId: string,
     dataName: string,
     _computeFlags: (rows: CatalogRow[]) => void,
-  ): void {
+  ): "seeks" | "whole-name" {
     const group = [namespace, typeNormalized, modelId, dataName];
-    this.#prepareCached(RECOMPUTE_GROUP_FLAGS_SQL).run(
-      ...group,
-      ...group,
-      ...group,
-    );
+    const steps: string[] = [];
+    const nextStep = this.#prepareCached(NEXT_STEP_NAME);
+    for (let after = ""; steps.length <= STEP_SEEK_LIMIT;) {
+      const next = nextStep.get(...group, after) as
+        | { step_name: string }
+        | undefined;
+      if (next === undefined) break;
+      after = next.step_name;
+      steps.push(after);
+    }
+    if (steps.length > STEP_SEEK_LIMIT) {
+      this.#prepareCached(WHOLE_NAME_RECOMPUTE).run(
+        ...group,
+        ...group,
+        ...group,
+      );
+      return "whole-name";
+    }
+    // a row whose flags must change either carries a flag now or must gain
+    // one, and only a maximum gains one
+    for (const sql of FLAGGED_ROWS) {
+      this.#prepareCached(sql).run(...group, ...group, ...group);
+    }
+    this.#prepareCached(OVERALL_MAX_ROW).run(...group, ...group, ...group);
+    for (const step of steps) {
+      this.#prepareCached(STEP_MAX_ROW).run(
+        ...group,
+        ...group,
+        ...group,
+        step,
+        ...group,
+        step,
+      );
+    }
+    return "seeks";
   }
 
   private writeRecomputedFlags(
@@ -2543,6 +3628,7 @@ export class CatalogStore {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.#closeSnapshots();
     this.#statements.clear();
     this.db.close();
   }

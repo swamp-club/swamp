@@ -26,11 +26,13 @@ import {
 } from "./early_signal.ts";
 import {
   type HighestPendingRecord,
+  pendingAddressOf,
   pendingRecordKey,
   type PendingSignal,
 } from "./pending_signal.ts";
 import { sweepPendingSignals } from "./signal_wait_cleanup.ts";
 import { InMemorySignalWaitStore } from "./signal_wait_store_test_helpers.ts";
+import { scopedWaitKey } from "./wait_scope.ts";
 
 // the listing of held pending signals must agree with the refusal of a second
 // early signal and with the sweep
@@ -105,7 +107,7 @@ async function storeOf(s: KeyState): Promise<InMemorySignalWaitStore> {
     };
     if (head === "unreadable") {
       store.pendingRecords.set(
-        pendingRecordKey(pending),
+        pendingRecordKey(pendingAddressOf(pending)),
         new TextEncoder().encode("{"),
       );
       continue;
@@ -128,12 +130,15 @@ async function storeOf(s: KeyState): Promise<InMemorySignalWaitStore> {
 async function liveHeads(
   store: InMemorySignalWaitStore,
 ): Promise<HighestPendingRecord[]> {
-  const highest = await store.highestKeyRecord(WORKFLOW, KEY);
+  const highest = await store.highestKeyRecord(
+    scopedWaitKey({ workflowId: WORKFLOW, key: KEY }),
+  );
   assert(highest.kind !== "unreadable");
   const heads: HighestPendingRecord[] = [];
   for (const slot of liveSlotsOf(highest).live) {
     heads.push(
       await store.highestPendingRecord({
+        scopeHash: undefined,
         workflowId: WORKFLOW,
         key: KEY,
         slot,
@@ -190,6 +195,7 @@ Deno.test("listHeldPendingSignals: a listed signal is never one the sweep remove
       for (const each of listed) {
         for (let slot = 1; slot <= s.heads.length; slot++) {
           const head = await store.highestPendingRecord({
+            scopeHash: undefined,
             workflowId: WORKFLOW,
             key: KEY,
             slot,
@@ -204,10 +210,13 @@ Deno.test("listHeldPendingSignals: a listed signal is never one the sweep remove
 
       await sweepPendingSignals(store, now);
       for (const record of addresses) {
-        assertEquals(await store.highestPendingRecord(record), {
-          kind: "found",
-          record,
-        });
+        assertEquals(
+          await store.highestPendingRecord(pendingAddressOf(record)),
+          {
+            kind: "found",
+            record,
+          },
+        );
       }
       assertEquals(await listHeldPendingSignals(store, now), listed);
     }),

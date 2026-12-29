@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import { join, resolve } from "@std/path";
 import {
   type ObservedServeState,
@@ -29,7 +29,11 @@ import {
 } from "../../domain/serve/managed_serve.ts";
 import { HostConfig } from "./host_config.ts";
 import { hostLayout } from "./host_layout.ts";
-import { hostDirectory, noAuthAdmission } from "./serve_host.ts";
+import {
+  hostDirectory,
+  noAuthAdmission,
+  requireRootPlacement,
+} from "./serve_host.ts";
 import { ROOT_WORKSPACE_NAME } from "./root_workspace.ts";
 import type { ServeChildSpec } from "./serve_process.ts";
 import type { ServeStatus } from "./supervisor.ts";
@@ -42,10 +46,11 @@ const SPEC: ServeChildSpec = {
   env: {},
 };
 
-function config(yaml: string): HostConfig {
+function config(yaml: string, hostRootOnly = false): HostConfig {
   return HostConfig.parse(
     yaml,
     hostLayout({ configDir: resolve("config"), dataDir: resolve("data") }),
+    { hostRootOnly },
   );
 }
 
@@ -61,10 +66,15 @@ function status(
     observed,
     port: null,
     authMode: null,
+    repo: null,
     refusal: null,
     crashCount: 0,
     restarts: 0,
     lastExit: null,
+    lastExitAt: null,
+    readyAt: null,
+    retryAt: null,
+    grant: null,
     ...extra,
   };
 }
@@ -86,7 +96,7 @@ Deno.test("noAuthAdmission: a host behind a proxy refuses only a child in auth m
     config("address: https://a\ntrust-proxy: true\n"),
   )!;
   assertEquals(
-    admit(SPEC, { port: 1, authMode: "none" })?.includes("trust-proxy"),
+    admit(SPEC, { port: 1, authMode: "none" })?.reason.includes("trust-proxy"),
     true,
   );
   assertEquals(admit(SPEC, { port: 1, authMode: "token" }), null);
@@ -100,7 +110,7 @@ Deno.test("noAuthAdmission: an off-loopback host refuses a child in auth mode no
     ),
   )!;
   assertEquals(
-    admit(SPEC, { port: 1, authMode: "none" })?.includes("off loopback"),
+    admit(SPEC, { port: 1, authMode: "none" })?.reason.includes("off loopback"),
     true,
   );
   assertEquals(admit(SPEC, { port: 1, authMode: "token" }), null);
@@ -115,7 +125,7 @@ Deno.test("hostDirectory: answers each workspace from the supervisor's status", 
       status(workspaceServe("crashed"), "running", "backoff"),
       status(workspaceServe("gone"), "deleted", "stopped"),
       status(workspaceServe("refused"), "suspended", "stopped", {
-        refusal: "auth mode none",
+        refusal: { cause: "auth_none", reason: "auth mode none" },
       }),
       status(ROOT_SERVE, "running", "ready", { port: 41_000 }),
     ]),
@@ -153,12 +163,12 @@ Deno.test("noAuthAdmission: refuses the root workspace in auth mode none with th
     { name: ROOT_WORKSPACE_NAME, folder, created: true, leftFolder: null },
   )!;
   const rootSpec = { ...SPEC, id: ROOT_SERVE, repoDir: folder };
-  const refusal = admit(rootSpec, { port: 1, authMode: "none" }) ?? "";
+  const refusal = admit(rootSpec, { port: 1, authMode: "none" })?.reason ?? "";
   assertStringIncludes(refusal, "trust-proxy");
   assertStringIncludes(refusal, join(folder, ".swamp", "serve.yaml"));
   assertStringIncludes(refusal, "set root: in host.yaml");
   assertEquals(admit(rootSpec, { port: 1, authMode: "token" }), null);
-  const other = admit(SPEC, { port: 1, authMode: "none" }) ?? "";
+  const other = admit(SPEC, { port: 1, authMode: "none" })?.reason ?? "";
   assertEquals(other.includes(ROOT_WORKSPACE_NAME), false);
 });
 
@@ -170,4 +180,42 @@ Deno.test("noAuthAdmission: an explicit root keeps the message every child gets"
     admit({ ...SPEC, id: ROOT_SERVE }, { port: 1, authMode: "none" }),
     admit(SPEC, { port: 1, authMode: "none" }),
   );
+});
+
+Deno.test("noAuthAdmission: with host-root the only root, the root workspace's refusal offers no root:", () => {
+  const folder = resolve("data", "workspaces", ROOT_WORKSPACE_NAME);
+  const admit = noAuthAdmission(
+    config("address: https://a\ntrust-proxy: true\n", true),
+    { name: ROOT_WORKSPACE_NAME, folder, created: true, leftFolder: null },
+  )!;
+  const rootSpec = { ...SPEC, id: ROOT_SERVE, repoDir: folder };
+  const refusal = admit(rootSpec, { port: 1, authMode: "none" })?.reason ?? "";
+  assertStringIncludes(refusal, join(folder, ".swamp", "serve.yaml"));
+  assertStringIncludes(refusal, "set auth.mode there");
+  assertEquals(refusal.includes("root:"), false);
+});
+
+Deno.test("requireRootPlacement: offers root: only while a named root is allowed", () => {
+  const cfg = config("address: http://127.0.0.1:8080\n");
+  const folder = join(cfg.stateDir, ROOT_WORKSPACE_NAME);
+  const root = { name: ROOT_WORKSPACE_NAME, folder };
+  const allowed = assertThrows(() => requireRootPlacement(cfg, root));
+  assertStringIncludes(String(allowed), "Set root: in host.yaml");
+  const gated = assertThrows(() =>
+    requireRootPlacement(config("address: http://127.0.0.1:8080\n", true), root)
+  );
+  assertStringIncludes(String(gated), "cannot be the host's root");
+  assertEquals(String(gated).includes("Set root:"), false);
+});
+
+Deno.test("noAuthAdmission: names its cause for the root and a workspace alike", () => {
+  const admit = noAuthAdmission(
+    config("address: https://a\ntrust-proxy: true\n"),
+  )!;
+  for (const id of [ROOT_SERVE, SPEC.id]) {
+    assertEquals(
+      admit({ ...SPEC, id }, { port: 1, authMode: "none" })?.cause,
+      "auth_none",
+    );
+  }
 });

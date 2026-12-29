@@ -33,6 +33,7 @@ interface ZodDef {
   schema?: z.ZodTypeAny;
   shape?: Record<string, z.ZodTypeAny>;
   element?: z.ZodTypeAny;
+  keyType?: z.ZodTypeAny;
   valueType?: z.ZodTypeAny;
   options?: z.ZodTypeAny[];
   items?: z.ZodTypeAny[];
@@ -191,7 +192,7 @@ const UNPRINTABLE =
  * escaped index, so a path names one place and no control or bidi character
  * reaches the terminal
  */
-function appendKey(path: string, key: string): string {
+export function appendKey(path: string, key: string): string {
   if (!/^[A-Za-z0-9_-]+$/.test(key)) {
     // JSON escapes the C0 controls; DEL, the C1 controls, the line and
     // paragraph separators and the bidirectional marks are escaped here.
@@ -384,6 +385,8 @@ interface ValueWalk {
   rawInputs?: boolean;
   reportRoot?: boolean;
   transformed?: boolean;
+  /** Values that can stand for any shape, so no union member is ruled out. */
+  fitsAny?: (value: unknown) => boolean;
   found: ValueWithMetadata[];
   foundPaths: Map<string, number>;
   /**
@@ -523,8 +526,8 @@ function visitValue(
       // Only code on the input side can carry an input into a marked output
       // under another key. A pipe without any describes one value on both
       // sides, so the branch below reads what its output marks exactly.
-      if (walk.rawInputs && pipe.out && pipeMayReshape(current, pipe.in)) {
-        const outputMeta = matchWithin(walk, pipe.out);
+      if (walk.rawInputs) {
+        const outputMeta = reshapedOutputMatch(walk, current);
         if (outputMeta) {
           // No transform runs here. Any input may contribute to a marked
           // output, so preserve only references or masks for those inputs.
@@ -607,7 +610,10 @@ function visitValue(
     }
   }
   if (schemaType === "union") {
-    for (const option of unionMembers(def, value)) {
+    const options = walk.fitsAny?.(value)
+      ? def.options ?? []
+      : unionMembers(def, value);
+    for (const option of options) {
       visitValue(walk, option, value, path, keys, perElement, atRoot);
     }
     return;
@@ -625,7 +631,8 @@ function visitValue(
   const isArraySchema = schemaType === "array" || schemaType === "tuple";
   if (
     (isObjectSchema && !isPlainObject(value)) ||
-    (isArraySchema && !Array.isArray(value))
+    (isArraySchema && !Array.isArray(value)) ||
+    (walk.rawInputs && (schemaType === "map" || schemaType === "set"))
   ) {
     // The value cannot be walked against the container the schema declares
     // (`tokens: "hunter2"` for an array of tokens), so nothing inside it can
@@ -717,7 +724,86 @@ function pipeMayReshape(
     schemaTransformsValues(input) || chainReshapes(input);
 }
 
-function chainReshapes(node: z.ZodTypeAny): boolean {
+/** what a pipe's output marks, when its input may reach it under another key */
+function reshapedOutputMatch(
+  walk: ValueWalk,
+  pipe: z.ZodTypeAny,
+): FieldMetadata | undefined {
+  const { in: input, out } = getSchemaDef(pipe);
+  return out && pipeMayReshape(pipe, input)
+    ? matchWithin(walk, out)
+    : undefined;
+}
+
+export interface ParseEffects {
+  /** a transform, or a pipe, may build a value of any shape */
+  readonly transforms: boolean;
+  /** an overwrite, catch or coercion may carry a value under another key */
+  readonly moves: boolean;
+  /** a value kept in place may fit another union member afterwards */
+  readonly changes: boolean;
+  /** some of it was not built by this Zod, so nothing is known of it */
+  readonly unreadable: boolean;
+}
+
+/** reads the schema alone; what cannot be read counts as every effect */
+export function parseEffects(schema: z.ZodTypeAny): ParseEffects {
+  let transforms = false;
+  let moves = false;
+  let changes = false;
+  const seen = new Set<z.ZodTypeAny>();
+  const seenAsKey = new Set<z.ZodTypeAny>();
+  const pending: [z.ZodTypeAny, boolean][] = [[schema, false]];
+  while (pending.length > 0) {
+    const [current, asKey] = pending.pop()!;
+    const visited = asKey ? seenAsKey : seen;
+    if (visited.has(current)) continue;
+    visited.add(current);
+    const def = getSchemaDef(current);
+    // a Zod v3 node may hold a schema, or nothing, as its type
+    if (
+      !(current as { _zod?: unknown })._zod || typeof def?.type !== "string"
+    ) {
+      return { transforms: true, moves: true, changes: true, unreadable: true };
+    }
+    if (def.type === "pipe" || def.type === "transform") {
+      transforms = true;
+    } else if (reshapes(current) || def.coerce === true) {
+      changes = true;
+      const core = coreSchema(current);
+      // a scalar stays where it is, unless it is itself a key
+      if (
+        asKey || core === undefined ||
+        !SCALAR_TYPES.includes(getSchemaType(core))
+      ) moves = true;
+    }
+    if (def.keyType) pending.push([def.keyType, true]);
+    for (
+      const child of [
+        def.innerType,
+        def.schema,
+        def.type === "lazy" ? innerSchema(current) : undefined,
+        def.in,
+        def.out,
+        ...Object.values(def.shape ?? {}),
+        def.catchall,
+        def.valueType,
+        def.element,
+        ...(def.items ?? []),
+        def.rest,
+        ...(def.options ?? []),
+        def.left,
+        def.right,
+      ]
+    ) {
+      if (child) pending.push([child, asKey]);
+    }
+  }
+  return { transforms, moves, changes, unreadable: false };
+}
+
+/** follows wrappers, not fields or members */
+export function chainReshapes(node: z.ZodTypeAny): boolean {
   const seen = new Set<z.ZodTypeAny>();
   for (
     let current: z.ZodTypeAny | undefined = node;
@@ -745,6 +831,7 @@ export function findValuesWithMetadata(
     rawInputs?: boolean;
     reportRoot?: boolean;
     transformed?: boolean;
+    fitsAny?: (value: unknown) => boolean;
   } = {},
 ): ValueWithMetadata[] {
   const walk: ValueWalk = {
@@ -752,6 +839,7 @@ export function findValuesWithMetadata(
     rawInputs: options.rawInputs,
     reportRoot: options.reportRoot,
     transformed: options.transformed,
+    fitsAny: options.fitsAny,
     found: [],
     foundPaths: new Map(),
     visited: new Map(),
@@ -760,6 +848,59 @@ export function findValuesWithMetadata(
   };
   visitValue(walk, schema, value, "", [], false, true);
   return walk.found;
+}
+
+/**
+ * reads an object or record schema alone: whether a value under this top-level
+ * key can hold one findValuesWithMetadata reports with rawInputs and reportRoot
+ */
+export function keyReachesMetadata(
+  schema: z.ZodTypeAny,
+  key: string,
+  matches: (meta: FieldMetadata) => boolean,
+): boolean {
+  const walk: ValueWalk = {
+    matches,
+    found: [],
+    foundPaths: new Map(),
+    visited: new Map(),
+    ancestors: new Set(),
+    within: new Map(),
+  };
+  const seen = new Set<z.ZodTypeAny>();
+  const pending: z.ZodTypeAny[] = [schema];
+  while (pending.length > 0) {
+    const current = pending.pop()!;
+    if (seen.has(current)) continue;
+    seen.add(current);
+    const meta = readMetadata(current);
+    if (meta && matches(meta)) return true;
+    const def = getSchemaDef(current);
+    if (!def?.type) continue;
+    if (def.type === "pipe" && reshapedOutputMatch(walk, current)) return true;
+    const shape = def.shape ?? {};
+    const named = def.type === "record"
+      ? def.valueType
+      : Object.hasOwn(shape, key)
+      ? shape[key]
+      : def.catchall;
+    if (named && matchWithin(walk, named)) return true;
+    for (
+      const next of [
+        def.innerType,
+        def.schema,
+        def.type === "lazy" ? innerSchema(current) : undefined,
+        def.in,
+        def.out,
+        ...(def.options ?? []),
+        def.left,
+        def.right,
+      ]
+    ) {
+      if (next) pending.push(next);
+    }
+  }
+  return false;
 }
 
 /**

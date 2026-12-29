@@ -21,6 +21,7 @@ import { type ReactNode, useState } from "react";
 import { useRequest } from "../client/useRequest.ts";
 import { extractObject } from "../client/extract.ts";
 import { CodeBlock } from "../components/CodeBlock.tsx";
+import { downloadFile } from "../components/download.ts";
 import { Markdown } from "../components/Markdown.tsx";
 import { RouteLink } from "../components/RouteLink.tsx";
 import { ShareBar } from "../components/ShareBar.tsx";
@@ -30,8 +31,11 @@ import {
   SkeletonText,
 } from "../components/Skeleton.tsx";
 import { useDocumentTitle } from "../hooks/useDocumentTitle.ts";
+import { currentBackTarget } from "../hooks/back_target.ts";
 import type { DetailView, RouteState } from "../routes.ts";
 import {
+  type BehaviorRef,
+  behaviorTarget,
   contentBytes,
   contentKind,
   type DataItem,
@@ -48,9 +52,14 @@ import {
   resolveRunReportRefs,
   type RunView,
   shortRunId,
+  typeOfLink,
   type VersionInfo,
 } from "./data_target.ts";
 import { reportDataName } from "./report_name.ts";
+import { displayDataName } from "./artifact_links.ts";
+import { StaleNotice } from "./StaleNotice.tsx";
+import { LoadingProgress } from "./LoadingProgress.tsx";
+import { type StaleNoticeText, staleNoticeText } from "./stale_notice.ts";
 import { loadState } from "../client/load_state.ts";
 import { BEHAVIORS_LABEL } from "../lib/behavior_labels.ts";
 import {
@@ -108,19 +117,21 @@ function DataItemPage(
   },
 ) {
   const { modelName, dataName, version } = detail;
+  const behavior = { modelName, modelType: detail.modelType };
   const itemReq = useRequest("data.get", {
-    modelIdOrName: modelName,
+    ...behaviorTarget(behavior),
     dataName,
     ...(version !== undefined && { version }),
     includeContent: true,
   });
   const versionsReq = useRequest("data.versions", {
-    modelIdOrName: modelName,
+    ...behaviorTarget(behavior),
     dataName,
   });
   const item = itemReq.error ? null : extractObject<DataItem>(itemReq.data);
   const versions = versionList(versionsReq.data);
-  const json = useReportJson(modelName, item);
+  const linkType = typeOfLink(item, behavior);
+  const json = useReportJson(behavior, item);
   const error = pageError(
     itemReq.error,
     itemReq.errorInfo,
@@ -128,10 +139,20 @@ function DataItemPage(
   );
   const latest = latestVersion(versions);
   const isReport = item?.tags.type === "report";
+  const stale = version !== undefined && latest !== null && latest > version;
+  const latestReq = useRequest("data.get", {
+    ...behaviorTarget(behavior),
+    dataName,
+    includeContent: false,
+  }, { enabled: stale && isReport });
+  const latestItem = latestReq.error
+    ? null
+    : extractObject<DataItem>(latestReq.data);
 
   return (
     <ItemPage
-      title={isReport ? item.tags.reportName : dataName}
+      title={isReport ? item.tags.reportName : displayDataName(dataName)}
+      rawName={isReport ? undefined : dataName}
       kindLabel={isReport ? "report" : "data"}
       context={modelName}
       onBack={onBack}
@@ -141,7 +162,13 @@ function DataItemPage(
       permalink={version === undefined && item
         ? {
           view: "models",
-          detail: { kind: "data", modelName, dataName, version: item.version },
+          detail: {
+            kind: "data",
+            modelName,
+            modelType: item.modelType,
+            dataName,
+            version: item.version,
+          },
         }
         : undefined}
       loading={loadState(itemReq) === "loading"}
@@ -152,7 +179,12 @@ function DataItemPage(
             <RouteLink
               to={{
                 view: "models",
-                detail: { kind: "data", modelName, dataName },
+                detail: {
+                  kind: "data",
+                  modelName,
+                  ...linkType,
+                  dataName,
+                },
               }}
             >
               View the latest version
@@ -168,12 +200,20 @@ function DataItemPage(
       onRetry={itemReq.refetch}
       item={item}
       json={json}
-      stale={version !== undefined && latest !== null && latest > version
+      stale={stale && item
         ? {
-          latest,
+          text: staleNoticeText(
+            isReport ? item.tags.reportName : undefined,
+            { version: item.version, methodName: item.tags.methodName },
+            latest,
+            latestItem && {
+              version: latestItem.version,
+              methodName: latestItem.tags.methodName,
+            },
+          ),
           to: {
             view: "models",
-            detail: { kind: "data", modelName, dataName },
+            detail: { kind: "data", modelName, ...linkType, dataName },
           },
         }
         : undefined}
@@ -183,7 +223,13 @@ function DataItemPage(
           current: item?.version ?? version,
           linkFor: (v) => ({
             view: "models",
-            detail: { kind: "data", modelName, dataName, version: v },
+            detail: {
+              kind: "data",
+              modelName,
+              ...linkType,
+              dataName,
+              version: v,
+            },
           }),
         }
         : undefined}
@@ -202,14 +248,15 @@ function ModelReportPage(
   },
 ) {
   const { modelName, reportName, variant } = detail;
+  const behavior = { modelName, modelType: detail.modelType };
   const dataName = reportDataName(reportName, variant);
   const itemReq = useRequest("data.get", {
-    modelIdOrName: modelName,
+    ...behaviorTarget(behavior),
     dataName,
     includeContent: true,
   });
   const versionsReq = useRequest("data.versions", {
-    modelIdOrName: modelName,
+    ...behaviorTarget(behavior),
     dataName,
   });
   const fetched = itemReq.error ? null : extractObject<DataItem>(itemReq.data);
@@ -217,7 +264,8 @@ function ModelReportPage(
   const mismatch = fetched !== null &&
     !isRequestedReport(fetched, reportName, variant);
   const item = mismatch ? null : fetched;
-  const json = useReportJson(modelName, item);
+  const linkType = typeOfLink(item, behavior);
+  const json = useReportJson(behavior, item);
   const versions = versionList(versionsReq.data);
   const error: PageError | null = mismatch
     ? { kind: "not-found", entity: "Report" }
@@ -238,6 +286,7 @@ function ModelReportPage(
           detail: {
             kind: "data",
             modelName,
+            modelType: item.modelType,
             dataName: item.name,
             version: item.version,
           },
@@ -261,7 +310,13 @@ function ModelReportPage(
           current: item?.version,
           linkFor: (v) => ({
             view: "models",
-            detail: { kind: "data", modelName, dataName, version: v },
+            detail: {
+              kind: "data",
+              modelName,
+              ...linkType,
+              dataName,
+              version: v,
+            },
           }),
         }
         : undefined}
@@ -381,6 +436,9 @@ function RunReportPage(
         historyReq.refetch();
         mdReq.refetch();
       }}
+      loadingSubject={run
+        ? "the finished run's saved report"
+        : "the run and its saved report"}
       item={item}
       json={json}
     />
@@ -391,19 +449,19 @@ function RunReportPage(
 
 /** Loads the JSON half of a model report, paired to the markdown version. */
 function useReportJson(
-  modelName: string,
+  behavior: BehaviorRef,
   item: DataItem | null,
 ): DataItem | null {
   const jsonName = item ? reportJsonName(item) : null;
   const versionsReq = useRequest("data.versions", {
-    modelIdOrName: modelName,
+    ...behaviorTarget(behavior),
     dataName: jsonName,
   }, { enabled: jsonName !== null });
   const paired = item && jsonName
     ? pairJsonVersion(item.createdAt, versionList(versionsReq.data))
     : null;
   const jsonReq = useRequest("data.get", {
-    modelIdOrName: modelName,
+    ...behaviorTarget(behavior),
     dataName: jsonName,
     version: paired,
     includeContent: true,
@@ -438,6 +496,8 @@ function ModelCrumb({ modelName }: { modelName: string }) {
 
 interface ItemPageProps {
   title: string;
+  /** The stored name, shown to copy when the title decodes it. */
+  rawName?: string;
   kindLabel: string;
   context: string;
   onBack: () => void;
@@ -449,9 +509,11 @@ interface ItemPageProps {
   error: PageError | null;
   errorLinks: ReactNode;
   onRetry: () => void;
+  /** what the page is fetching, for the notice a slow read shows */
+  loadingSubject?: string;
   item: DataItem | null;
   json: DataItem | null;
-  stale?: { latest: number; to: RouteState };
+  stale?: { text: StaleNoticeText; to: RouteState };
   versions?: {
     list: VersionInfo[];
     current?: number;
@@ -466,6 +528,12 @@ interface ItemPageProps {
 
 function ItemPage(props: ItemPageProps) {
   const { title, kindLabel, item, error, loading } = props;
+  // a retry remounts the progress notice, so its elapsed time starts again
+  const [attempt, setAttempt] = useState(0);
+  const retry = () => {
+    setAttempt((n) => n + 1);
+    props.onRetry();
+  };
   useDocumentTitle(
     props.embedded ? null : documentTitle(title, props.context),
   );
@@ -484,15 +552,20 @@ function ItemPage(props: ItemPageProps) {
         : (
           <>
             <div className="page-header">
-              <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+              <div className="page-header-lead">
                 <button
                   type="button"
                   className="back-button"
                   onClick={props.onBack}
                 >
-                  &larr; Back
+                  &larr; {currentBackTarget(props.link.detail).label}
                 </button>
                 <h1 className="item-title">{title}</h1>
+                {props.rawName && props.rawName !== title && (
+                  <code className="item-raw-name" title="Stored name">
+                    {props.rawName}
+                  </code>
+                )}
                 <span className="cron-badge">{kindLabel}</span>
                 {item && <span className="cron-badge">v{item.version}</span>}
                 {!item && loading && !error && <VersionBadgeSkeleton />}
@@ -509,10 +582,15 @@ function ItemPage(props: ItemPageProps) {
         )}
 
       {props.stale && item && (
-        <div className="notice notice-warning">
-          Viewing v{item.version} · latest is v{props.stale.latest}{" "}
-          <RouteLink to={props.stale.to}>View latest &rarr;</RouteLink>
-        </div>
+        <StaleNotice text={props.stale.text} to={props.stale.to} />
+      )}
+
+      {loading && !item && !error && (
+        <LoadingProgress
+          key={attempt}
+          subject={props.loadingSubject ?? `the saved ${kindLabel}`}
+          onRetry={retry}
+        />
       )}
 
       {loading && !item && !error && (
@@ -558,15 +636,19 @@ function ItemPage(props: ItemPageProps) {
 function EmbeddedSkeleton({ label }: { label: string }) {
   return (
     <SkeletonRegion label={label}>
-      <div className="panel" style={{ marginBottom: 16 }}>
+      <div className="panel data-content-panel">
         <div className="panel-header">
           <Skeleton width={90} height={12} />
           <Skeleton width={72} height={22} radius={5} />
         </div>
         <div className="content-body">
-          <Skeleton width="45%" height={18} style={{ marginBottom: 14 }} />
+          <Skeleton width="45%" height={18} className="data-skel-heading" />
           <SkeletonText lines={6} />
-          <Skeleton width="35%" height={14} style={{ margin: "18px 0 12px" }} />
+          <Skeleton
+            width="35%"
+            height={14}
+            className="data-skel-subheading"
+          />
           <SkeletonText lines={4} />
         </div>
       </div>
@@ -650,22 +732,14 @@ function ContentPanel(
 
   const download = () => {
     if (content === undefined) return;
-    const blob = new Blob([
-      new Uint8Array(contentBytes(content, item.contentEncoding)),
-    ], {
+    downloadFile({
+      name: `${item.name}${extensionFor(kind)}`,
       type: item.contentType || "application/octet-stream",
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${item.name}${extensionFor(kind)}`;
-    a.click();
-    // Revoking in the same tick can cancel the download in some browsers.
-    setTimeout(() => URL.revokeObjectURL(url), 0);
+    }, new Uint8Array(contentBytes(content, item.contentEncoding)).buffer);
   };
 
   return (
-    <div className="panel" style={{ marginBottom: 16 }}>
+    <div className="panel data-content-panel">
       <div className="panel-header">
         <div className="panel-title">
           Content

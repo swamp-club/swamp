@@ -30,6 +30,7 @@ import { YamlVaultConfigRepository } from "../../infrastructure/persistence/yaml
 import type { LibSwampContext } from "../context.ts";
 import { notFound, type SwampError, validationFailed } from "../errors.ts";
 import { isSecretNotFoundError } from "../../domain/vaults/secret_not_found_error.ts";
+import { isVaultUnavailableError } from "../../domain/vaults/vault_unavailable_error.ts";
 
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 
@@ -191,6 +192,7 @@ export async function* vaultReadSecret(
       try {
         value = await deps.readSecret(input.vaultName, input.secretKey);
       } catch (err) {
+        if (isVaultUnavailableError(err)) throw err;
         const original = err instanceof Error ? err.message : String(err);
         yield {
           kind: "error",

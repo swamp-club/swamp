@@ -170,6 +170,44 @@ Deno.test("extensionFmtRenderer: json carries a failed check's output unchanged"
   assertEquals(renderer.passed(), false);
 });
 
+const dynamicImportCheckFailed: ExtensionFmtEvent = {
+  kind: "completed",
+  data: {
+    mode: "check",
+    passed: false,
+    issues: [{
+      check: "dynamic-import",
+      output:
+        "/repo/extensions/models/a.ts:1: Dynamic import() is not supported in extensions.",
+    }],
+    staleLockfiles: [],
+  },
+};
+
+Deno.test("extensionFmtRenderer: a check failed only by dynamic imports names static imports, not fmt, in log and json", async () => {
+  for (const mode of ["log", "json"] as const) {
+    const renderer = createExtensionFmtRenderer(mode);
+    await capture(() =>
+      renderer.handlers().completed(dynamicImportCheckFailed)
+    );
+    assertEquals(renderer.passed(), false, mode);
+    assertEquals(
+      renderer.failureMessage(),
+      "Quality checks failed. Replace each dynamic import() with a static top-level import.",
+      mode,
+    );
+  }
+});
+
+Deno.test("extensionFmtRenderer: a check failed by formatting keeps the fmt remediation", async () => {
+  const renderer = createExtensionFmtRenderer("log");
+  await capture(() => renderer.handlers().completed(checkFailed));
+  assertEquals(
+    renderer.failureMessage(),
+    "Quality checks failed. Run 'swamp extension fmt <manifest-path>' to fix.",
+  );
+});
+
 const STALE_LOCK = {
   lockPath: "/repo/deno.lock",
   projectFile: "/repo/deno.json",

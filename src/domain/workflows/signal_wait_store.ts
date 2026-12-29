@@ -27,8 +27,15 @@ import type {
   PendingSignalRecords,
   PendingSignalTakenListener,
 } from "./pending_signal.ts";
+import type { SignalStartRecords } from "./signal_start_claim.ts";
+import type { SignalStartPayloads } from "./signal_start_payload.ts";
 
-export interface SignalWaitStore extends WaitKeyRecords, PendingSignalRecords {
+export interface SignalWaitStore
+  extends
+    WaitKeyRecords,
+    PendingSignalRecords,
+    SignalStartRecords,
+    SignalStartPayloads {
   /**
    * an existing registration is left as it is, so a backfill and the executor
    * never overwrite each other
@@ -123,12 +130,32 @@ export const UNSHARED_SIGNAL_WAITS: SignalWaitStore = {
   createKeyRecord: (record) => Promise.resolve({ kind: "found", record }),
   findKeyRecord: () => Promise.resolve({ kind: "absent" }),
   listKeyRecords: () => Promise.resolve([]),
+  listKeyScopes: () => Promise.resolve(new Set()),
   removeKeyRecord: () => Promise.resolve(),
   removeKeyRecordsOfWorkflow: () => Promise.resolve(),
   highestPendingRecord: () => Promise.resolve({ kind: "none" }),
   createPendingRecord: (record) => Promise.resolve({ kind: "found", record }),
   findPendingRecord: () => Promise.resolve({ kind: "absent" }),
   listPendingAddresses: () => Promise.resolve([]),
+  listPendingScopes: () => Promise.resolve(new Set()),
   removePendingRecord: () => Promise.resolve(),
   removePendingRecordsOfWorkflow: () => Promise.resolve(),
+  createSignalStartRecord: (record) =>
+    Promise.resolve({ kind: "found", record }),
+  findSignalStartRecord: () => Promise.resolve({ kind: "absent" }),
+  listSignalStartItems: () => Promise.resolve([]),
+  listOpenSignalStarts: () => Promise.resolve([]),
+  markSignalStartOpen: () => Promise.resolve(),
+  unmarkSignalStartOpen: () => Promise.resolve(),
+  listSignalStartFloors: () => Promise.resolve([]),
+  createSignalStartFloor: () => Promise.resolve(),
+  removeSignalStartFloor: () => Promise.resolve(),
+  countOpenSignalStarts: () => Promise.resolve(0),
+  listSignalStartGenerations: () => Promise.resolve([]),
+  removeSignalStartRecord: () => Promise.resolve(),
+  removeSignalStartRecordsOfWorkflow: () => Promise.resolve(),
+  saveSignalStartPayload: () => Promise.resolve(),
+  findSignalStartPayload: () => Promise.resolve({ kind: "absent" }),
+  listSignalStartPayloads: () => Promise.resolve([]),
+  removeSignalStartPayload: () => Promise.resolve(),
 };

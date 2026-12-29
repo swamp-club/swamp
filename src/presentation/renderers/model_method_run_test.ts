@@ -24,7 +24,7 @@ import {
 } from "../../domain/behavior_wording.ts";
 import { envVarWarningText } from "../../domain/models/validation_service.ts";
 import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
-import { setColorEnabled } from "@std/fmt/colors";
+import { getColorEnabled, setColorEnabled } from "@std/fmt/colors";
 import { consumeStream } from "../../libswamp/stream.ts";
 import type { ModelMethodRunEvent } from "../../libswamp/models/run.ts";
 import type { ModelMethodRunView } from "../../libswamp/models/model_method_run_view.ts";
@@ -392,12 +392,36 @@ Deno.test("ConsoleModelMethodRunRenderer: handles method_event types", () => {
         message: "Data name 'a:b' contains ':'",
       },
     });
+    handlers.method_event({
+      kind: "method_event",
+      modelName: "test-model",
+      methodName: "run",
+      event: {
+        type: "vault_value_stored_warning",
+        message: "Resource 'cfg' stores text",
+      },
+    });
+    handlers.method_event({
+      kind: "method_event",
+      modelName: "test-model",
+      methodName: "run",
+      event: {
+        type: "data_spec_change_warning",
+        message:
+          "Data name 'x' was version 1 of spec 'metrics'; this write of spec 'server' is now its latest.",
+      },
+    });
   });
   const output = lines.join("\n");
   assertStringIncludes(output, "password");
   assertStringIncludes(output, "Warning");
   assertStringIncludes(output, "field required");
+  assertStringIncludes(output, "Resource 'cfg' stores text");
   assertStringIncludes(output, "Data name 'a:b' contains ':'");
+  assertStringIncludes(
+    output,
+    "Data name 'x' was version 1 of spec 'metrics'; this write of spec 'server' is now its latest.",
+  );
 });
 
 Deno.test("JsonModelMethodRunRenderer: intermediate events produce no output", () => {
@@ -494,6 +518,25 @@ Deno.test("JsonModelMethodRunRenderer: vault single-quote warning goes to stderr
         message: "Data name 'a:b' contains ':'",
       },
     });
+    renderer.handlers().method_event({
+      kind: "method_event",
+      modelName: "test-model",
+      methodName: "run",
+      event: {
+        type: "vault_value_stored_warning",
+        message: "Resource 'cfg' stores text",
+      },
+    });
+    renderer.handlers().method_event({
+      kind: "method_event",
+      modelName: "test-model",
+      methodName: "run",
+      event: {
+        type: "data_spec_change_warning",
+        message:
+          "Data name 'x' was version 1 of spec 'metrics'; this write of spec 'server' is now its latest.",
+      },
+    });
     assertEquals(stdout.length, 0);
     assertEquals(stderr.map((line) => JSON.parse(line)), [
       {
@@ -510,6 +553,17 @@ Deno.test("JsonModelMethodRunRenderer: vault single-quote warning goes to stderr
         warning: "data_name_portability",
         modelName: "test-model",
         message: "Data name 'a:b' contains ':'",
+      },
+      {
+        warning: "vault_value_stored",
+        modelName: "test-model",
+        message: "Resource 'cfg' stores text",
+      },
+      {
+        warning: "data_spec_change",
+        modelName: "test-model",
+        message:
+          "Data name 'x' was version 1 of spec 'metrics'; this write of spec 'server' is now its latest.",
       },
     ]);
   } finally {
@@ -924,4 +978,164 @@ Deno.test("ConsoleModelMethodRunRenderer: an artifact past the attribute budget 
     output,
     `1 artifact not shown; read one with swamp data query 'modelName == "test-model" && name == "second"' --select content`,
   );
+});
+
+const STAMPED_MESSAGE =
+  "Tag 'modelName' from --tag is not written to the data: swamp records the behavior that wrote the data under that key. Use another key for your own value.";
+
+Deno.test("ConsoleModelMethodRunRenderer: a stamped tag warning shows as a Warning line", () => {
+  const renderer = createModelMethodRunRenderer("log", {
+    modelName: "test-model",
+    methodName: "run",
+  });
+  const lines = captureOutput(() => {
+    renderer.handlers().method_event({
+      kind: "method_event",
+      modelName: "test-model",
+      methodName: "run",
+      event: { type: "stamped_tag_ignored", message: STAMPED_MESSAGE },
+    });
+  });
+  const output = lines.join("\n");
+  assertStringIncludes(output, "Warning");
+  assertStringIncludes(output, STAMPED_MESSAGE);
+});
+
+Deno.test("JsonModelMethodRunRenderer: a stamped tag warning goes to stderr as one record", () => {
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const originalLog = console.log;
+  const originalError = console.error;
+  console.log = (msg: string) => stdout.push(msg);
+  console.error = (msg: string) => stderr.push(msg);
+  try {
+    const renderer = createModelMethodRunRenderer("json", {
+      modelName: "test-model",
+      methodName: "run",
+    });
+    renderer.handlers().method_event({
+      kind: "method_event",
+      modelName: "test-model",
+      methodName: "run",
+      event: { type: "stamped_tag_ignored", message: STAMPED_MESSAGE },
+    });
+  } finally {
+    console.log = originalLog;
+    console.error = originalError;
+  }
+  assertEquals(stdout.length, 0);
+  assertEquals(stderr.map((line) => JSON.parse(line)), [{
+    warning: "stamped_tag_ignored",
+    modelName: "test-model",
+    message: STAMPED_MESSAGE,
+  }]);
+});
+
+async function capturedWithColor(
+  color: boolean,
+  fn: () => Promise<void>,
+): Promise<string> {
+  const lines: string[] = [];
+  const { log } = console;
+  const before = getColorEnabled();
+  console.log = (line: string) => lines.push(line);
+  setColorEnabled(color);
+  try {
+    await fn();
+  } finally {
+    console.log = log;
+    setColorEnabled(before);
+  }
+  return lines.join("\n");
+}
+
+const COLORED = "10%\r\x1b[31mred\x1b]0;t\x07";
+const KEPT = "\x1b[31mred\\x1b]0;t\\x07\x1b[0m";
+const STRIPPED = "red\\x1b]0;t\\x07";
+const ESCAPED = "\\x1b[31mred\\x1b]0;t\\x07";
+
+// setColorEnabled cannot turn colour on under NO_COLOR
+const COLORABLE = Deno.noColor ? STRIPPED : KEPT;
+
+// local, model type and method, quiet, colour, what shows
+const COLOR_CASES: [boolean, string, boolean, boolean, string][] = [
+  [true, "command/shell execute", false, true, COLORABLE],
+  [true, "command/shell execute", true, true, COLORABLE],
+  [true, "command/shell execute", false, false, STRIPPED],
+  [false, "command/shell execute", false, true, ESCAPED],
+  [true, "command/shell addedByExtension", false, true, ESCAPED],
+  [true, "@evil/ext execute", false, true, ESCAPED],
+  [true, "swamp/group execute", false, true, ESCAPED],
+];
+
+Deno.test("ConsoleModelMethodRunRenderer: only a local shell's output keeps its colour, and every redraw collapses", async () => {
+  for (const [localOutput, ran, quiet, color, shown] of COLOR_CASES) {
+    const [modelType, methodName] = ran.split(" ");
+    const out = await capturedWithColor(color, async () => {
+      await consumeStream(
+        toStream([
+          {
+            kind: "model_resolved",
+            modelName: "m",
+            modelType,
+            modelId: "i",
+            methodName,
+          },
+          {
+            kind: "method_output",
+            modelName: "m",
+            methodName: "run",
+            stream: "stdout",
+            line: COLORED,
+          },
+          { kind: "completed", run: makeRunView("failed") },
+        ]),
+        createModelMethodRunRenderer("log", {
+          modelName: "m",
+          methodName: "run",
+          quiet,
+          localOutput,
+        }).handlers(),
+      );
+    });
+    assertStringIncludes(out, shown, `${localOutput} ${ran} ${quiet}`);
+    assertEquals(out.includes("10%"), false);
+  }
+});
+
+Deno.test("createModelMethodRunRenderer: definition tags that were not set are a JSON warning on stderr, in the surface's words", async () => {
+  const worded = wordedText((w) => `${w.Noun} item-1 already exists`);
+  for (
+    const [surface, message] of [
+      ["behavior", worded.text],
+      ["model", worded.modelText],
+    ] as const
+  ) {
+    const errors: string[] = [];
+    const original = console.error;
+    console.error = (line: string) => errors.push(line);
+    try {
+      const renderer = createModelMethodRunRenderer("json", {
+        modelName: "item-1",
+        methodName: "open",
+        surface,
+      });
+      await renderer.handlers().definition_tags_not_applied(
+        markModelWording({
+          kind: "definition_tags_not_applied" as const,
+          definitionName: "item-1",
+          tagKeys: ["factory"],
+          message: worded.text,
+        }, worded.modelText),
+      );
+    } finally {
+      console.error = original;
+    }
+    assertEquals(errors.map((line) => JSON.parse(line)), [{
+      warning: "definition_tags_not_applied",
+      definitionName: "item-1",
+      tagKeys: ["factory"],
+      message,
+    }]);
+  }
 });

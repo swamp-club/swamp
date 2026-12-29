@@ -21,6 +21,7 @@ import { assertEquals } from "@std/assert";
 import { assertErrors, collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
 import {
+  createDatastoreHydrateDeps,
   createDatastoreSyncDeps,
   datastoreSync,
   type DatastoreSyncDeps,
@@ -275,6 +276,26 @@ Deno.test("datastoreSync: push without confirm yields preview when previewPush a
   assertEquals(preview.data.summary.new, 12);
 });
 
+Deno.test("datastoreSync: a preview after publishing what earlier runs left carries the counts", async () => {
+  const deps = makeDeps({
+    previewPush: () =>
+      Promise.resolve({ total: 2, new: 2, changed: 0, deleted: 0 }),
+  });
+
+  const events = await collect<DatastoreSyncEvent>(
+    datastoreSync(createLibSwampContext(), deps, {
+      mode: "push",
+      recordedVersions: { published: 3, dropped: 1, runsSettled: 1 },
+    }),
+  );
+
+  const preview = events[0] as Extract<DatastoreSyncEvent, { kind: "preview" }>;
+  assertEquals(preview.kind, "preview");
+  assertEquals(preview.data.recordedVersionsPublished, 3);
+  assertEquals(preview.data.recordedVersionsDropped, 1);
+  assertEquals(preview.data.interruptedRunsPublished, 1);
+});
+
 Deno.test("datastoreSync: push with confirm skips preview and pushes", async () => {
   const deps = makeDeps({
     previewPush: () =>
@@ -397,4 +418,99 @@ Deno.test("datastoreSync: unsupported datastore type yields error", async () => 
     error.message,
     "Datastore sync is only available for sync-capable custom datastores.",
   );
+});
+
+Deno.test("datastoreSync: hydrate mode drains what the checkout owes and reports the count", async () => {
+  let drained = 0;
+  const deps = createDatastoreHydrateDeps(() => {
+    drained++;
+    return Promise.resolve({ hydrated: 7 });
+  });
+
+  const events = await collect<DatastoreSyncEvent>(
+    datastoreSync(createLibSwampContext(), deps, { mode: "hydrate" }),
+  );
+
+  assertEquals(drained, 1);
+  assertEquals(events, [
+    { kind: "syncing", mode: "hydrate" },
+    { kind: "completed", data: { mode: "hydrate", filesHydrated: 7 } },
+  ]);
+});
+
+Deno.test("datastoreSync: hydrate mode on a datastore that owes nothing is refused", async () => {
+  const events = await collect<DatastoreSyncEvent>(
+    datastoreSync(
+      createLibSwampContext(),
+      createDatastoreHydrateDeps(undefined),
+      { mode: "hydrate" },
+    ),
+  );
+  assertEquals(events.length, 1);
+  const [event] = events;
+  assertEquals(event.kind, "error");
+  if (event.kind === "error") {
+    assertEquals(event.error.code, "hydrate_not_supported");
+  }
+});
+
+Deno.test("datastoreSync: push and sync report the recorded versions settled first", async () => {
+  for (const mode of ["push", "sync"] as const) {
+    const events = await collect<DatastoreSyncEvent>(
+      datastoreSync(createLibSwampContext(), makeDeps(), {
+        mode,
+        confirm: true,
+        recordedVersions: { published: 2, dropped: 1 },
+      }),
+    );
+    const completed = events.at(-1) as Extract<
+      DatastoreSyncEvent,
+      { kind: "completed" }
+    >;
+    assertEquals(completed.data.recordedVersionsPublished, 2);
+    assertEquals(completed.data.recordedVersionsDropped, 1);
+  }
+});
+
+Deno.test("datastoreSync: no recorded versions leaves the fields out", async () => {
+  const events = await collect<DatastoreSyncEvent>(
+    datastoreSync(createLibSwampContext(), makeDeps(), {
+      mode: "push",
+      confirm: true,
+      recordedVersions: { published: 0, dropped: 0 },
+    }),
+  );
+  const completed = events.at(-1) as Extract<
+    DatastoreSyncEvent,
+    { kind: "completed" }
+  >;
+  assertEquals("recordedVersionsPublished" in completed.data, false);
+  assertEquals("recordedVersionsDropped" in completed.data, false);
+});
+
+Deno.test("datastoreSync: interrupted runs settled first are reported only when there were any", async () => {
+  const withRuns = await collect<DatastoreSyncEvent>(
+    datastoreSync(createLibSwampContext(), makeDeps(), {
+      mode: "sync",
+      recordedVersions: { published: 0, dropped: 0, runsSettled: 2 },
+    }),
+  );
+  const completed = withRuns.at(-1) as Extract<
+    DatastoreSyncEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.data.interruptedRunsPublished, 2);
+  assertEquals("recordedVersionsPublished" in completed.data, false);
+
+  const without = await collect<DatastoreSyncEvent>(
+    datastoreSync(createLibSwampContext(), makeDeps(), {
+      mode: "sync",
+      recordedVersions: { published: 0, dropped: 0, runsSettled: 0 },
+    }),
+  );
+  const done = without.at(-1) as Extract<
+    DatastoreSyncEvent,
+    { kind: "completed" }
+  >;
+  assertEquals("interruptedRunsPublished" in done.data, false);
 });

@@ -29,8 +29,8 @@ import {
 import { InstanceNotRegisteredError } from "./oauth_client.ts";
 import type { ReportedIntegration } from "../domain/access/integration_directory.ts";
 
-Deno.test("DEFAULT_CLUB_HEARTBEAT_INTERVAL_MS: is 1 hour", () => {
-  assertEquals(DEFAULT_CLUB_HEARTBEAT_INTERVAL_MS, 60 * 60 * 1000);
+Deno.test("DEFAULT_CLUB_HEARTBEAT_INTERVAL_MS: is 20 minutes", () => {
+  assertEquals(DEFAULT_CLUB_HEARTBEAT_INTERVAL_MS, 20 * 60 * 1000);
 });
 
 Deno.test("ClubHeartbeatService: stop is safe to call before start", () => {
@@ -385,7 +385,7 @@ Deno.test("ClubHeartbeatService.beatNow: stop aborts a running extra beat and se
   await service.settled();
 });
 
-Deno.test("ClubHeartbeatService: hourly and extra beats go out one at a time", async () => {
+Deno.test("ClubHeartbeatService: timed and extra beats go out one at a time", async () => {
   let inFlight = 0;
   let most = 0;
   let sent = 0;

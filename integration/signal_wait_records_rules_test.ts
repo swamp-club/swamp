@@ -33,6 +33,11 @@ import {
 } from "../src/domain/workflows/signal_wait_records.ts";
 import { WAIT_KEY_RECORD_PREFIX } from "../src/domain/workflows/wait_key_claim.ts";
 import { PENDING_SIGNAL_PREFIX } from "../src/domain/workflows/pending_signal.ts";
+import {
+  SIGNAL_OPEN_PREFIX,
+  SIGNAL_START_PREFIX,
+} from "../src/domain/workflows/signal_start_claim.ts";
+import { SIGNAL_START_FLOOR_PREFIX } from "../src/domain/workflows/signal_start_floor.ts";
 
 function mentions(source: string, pattern: RegExp): boolean {
   return source.split("\n").some((line) =>
@@ -113,6 +118,41 @@ Deno.test("signal wait rules: the key families are what the pattern looks for", 
   assertEquals(
     mentions('const P = "wait-pending/";', KEY_RECORD_LITERAL),
     false,
+  );
+});
+
+const SIGNAL_START_LITERAL = /["'`]signal-(?:starts|open|start-floors)\//;
+
+Deno.test("signal wait rules: the families of signal starts are what the pattern looks for", () => {
+  for (
+    const prefix of [
+      SIGNAL_START_PREFIX,
+      SIGNAL_OPEN_PREFIX,
+      SIGNAL_START_FLOOR_PREFIX,
+    ]
+  ) {
+    assertEquals(
+      mentions(`const P = "${prefix}";`, SIGNAL_START_LITERAL),
+      true,
+    );
+  }
+  assertEquals(
+    mentions('const P = "signal-start-payloads/";', SIGNAL_START_LITERAL),
+    false,
+  );
+});
+
+Deno.test("only the claim and its floor name the families of signal starts", async () => {
+  assertPinnedSet(
+    await filesMentioning(SIGNAL_START_LITERAL),
+    [
+      "src/domain/workflows/signal_start_claim.ts",
+      "src/domain/workflows/signal_start_floor.ts",
+    ],
+    "signal start family literals",
+    "Read or write the records of a signal trigger's item through a " +
+      "SignalWaitStore and the functions of signal_start_claim.ts, so an " +
+      "item is removed only behind a floor and a retired record.",
   );
 });
 
@@ -216,24 +256,22 @@ Deno.test("an early signal reads who holds a key and writes no key record", asyn
   );
 });
 
-Deno.test("both serve transports deliver a signal through deliverSignalForCaller", async () => {
-  const handlers = await Deno.readTextFile(
-    join(ROOT, "src", "serve", "handlers", "workflow_handlers.ts"),
-  );
-  const http = await Deno.readTextFile(
-    join(ROOT, "src", "serve", "signal_http.ts"),
-  );
+Deno.test("every serve transport delivers a signal through deliverAnswerAndContinue", async () => {
   for (
-    const [name, source] of [["workflow_handlers.ts", handlers], [
-      "signal_http.ts",
-      http,
-    ]]
+    const file of [
+      ["handlers", "workflow_handlers.ts"],
+      ["signal_http.ts"],
+      ["signal_sender.ts"],
+    ]
   ) {
+    const name = file.at(-1)!;
+    const source = await Deno.readTextFile(join(ROOT, "src", "serve", ...file));
     assertEquals(
-      mentions(source, /\bdeliverSignalForCaller\s*\(/),
+      mentions(source, /\bdeliverAnswerAndContinue\s*\(/),
       true,
-      `${name} must deliver a signal through deliverSignalForCaller, the ` +
-        "one place a serve caller is authorized on the wait's workflow.",
+      `${name} must deliver a signal through deliverAnswerAndContinue, which ` +
+        "authorizes the caller on the wait's workflow through " +
+        "deliverSignalForCaller.",
     );
     assertEquals(
       mentions(source, /\bworkflowSignal\s*\(/),

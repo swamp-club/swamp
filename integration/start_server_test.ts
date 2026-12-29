@@ -24,7 +24,7 @@ import {
   assertStringIncludes,
   assertThrows,
 } from "@std/assert";
-import { join } from "@std/path";
+import { dirname, join } from "@std/path";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { captureLogs } from "./remote_secrets_baseline_harness.ts";
 import type { AuthLoginEvent } from "../src/libswamp/auth/login.ts";
@@ -38,10 +38,21 @@ import type {
   StartWorkspaceSummary,
 } from "../src/libswamp/start/start.ts";
 import type { HarnessLaunchSpec } from "../src/domain/start/harness.ts";
+import { IN_PAGE_LAUNCH_LINE } from "../src/domain/start/harness.ts";
+import {
+  type BrowserSignInDeps,
+  createBrowserSignInDeps,
+} from "../src/libswamp/start/browser_sign_in.ts";
+import { DeviceAuthPendingError } from "../src/libswamp/auth/login.ts";
 import type { LaunchOutcome } from "../src/domain/start/terminal_launcher.ts";
 import { CodexSessionFinder } from "../src/infrastructure/process/agent_sessions/codex_session_finder.ts";
 import type { WorkspaceHub } from "../src/serve/local/workspace_hub.ts";
 import { TrustedHosts } from "../src/serve/local/trusted_hosts.ts";
+import {
+  EmbeddedTerminals,
+  type EmbeddedTerminalSession,
+  type EmbeddedTerminalViewer,
+} from "../src/infrastructure/process/terminal/embedded_terminal.ts";
 import { ListenHost } from "../src/serve/local/listen_host.ts";
 import { UserError } from "../src/domain/errors.ts";
 import { StartSessionFileRepository } from "../src/infrastructure/persistence/start_session_file_repository.ts";
@@ -51,6 +62,12 @@ import {
   probeStartServer,
   START_PING_TOKEN_HEADER,
 } from "../src/infrastructure/process/start_instance_probe.ts";
+import {
+  createCrossWorkspaceSearchDeps,
+  type CrossWorkspaceSearchDeps,
+} from "../src/libswamp/workspace/cross_workspace_search.ts";
+import type { WorkspaceBehaviorSource } from "../src/domain/models/workspace_behavior_source.ts";
+import type { StartBehaviorSearchReply } from "../src/serve/start/start_behavior_search.ts";
 import {
   type StartServerEnd,
   type StartServerHandle,
@@ -76,6 +93,8 @@ interface Fakes {
   signInGate: Promise<void> | null;
   launchOpened: boolean;
   signedIn: SignedInState;
+  signedInChecks: number;
+  signedInGate: Promise<void> | null;
   picked: string | null;
   pickGate: Promise<void> | null;
   picks: number;
@@ -96,6 +115,8 @@ function makeFakes(dataDir: string): Fakes {
     signInGate: null,
     launchOpened: true,
     signedIn: { kind: "signed_in", username: "ada", source: "file" },
+    signedInChecks: 0,
+    signedInGate: null,
     picked: null,
     pickGate: null,
     picks: 0,
@@ -116,7 +137,11 @@ function makeFakes(dataDir: string): Fakes {
     dataDir,
     configDir: join(dataDir, "config"),
     os: "darwin",
-    checkSignedIn: () => Promise.resolve(f.signedIn),
+    checkSignedIn: async () => {
+      f.signedInChecks++;
+      if (f.signedInGate) await f.signedInGate;
+      return f.signedIn;
+    },
     apiKeyFromEnv: () => false,
     repo: {
       isRepo: async (path) => {
@@ -231,7 +256,17 @@ async function withStartServer(
   startPage?: boolean,
   serving: Pick<
     StartServerOptions,
-    "port" | "listenHost" | "trustedHosts" | "idleStop"
+    | "port"
+    | "listenHost"
+    | "trustedHosts"
+    | "idleStop"
+    | "behaviorSearch"
+    | "newFlow"
+    | "embeddedTerminals"
+    | "browserSignIn"
+    | "windowLauncher"
+    | "proxyHosts"
+    | "signInTimings"
   > = {},
 ): Promise<void> {
   const dir = await Deno.makeTempDir({ prefix: "swamp-start-server-" });
@@ -344,10 +379,16 @@ async function rawStatus(
 
 function upgradeHeaders(
   port: number,
-  options: { origin?: string; protocol?: string; host?: string },
+  options: {
+    origin?: string;
+    protocol?: string;
+    host?: string;
+    path?: string;
+    cookie?: string;
+  },
 ): string[] {
   return [
-    "GET /start/ws HTTP/1.1",
+    `GET ${options.path ?? "/start/ws"} HTTP/1.1`,
     `Host: ${options.host ?? `127.0.0.1:${port}`}`,
     "Upgrade: websocket",
     "Connection: Upgrade",
@@ -357,7 +398,147 @@ function upgradeHeaders(
     ...(options.protocol
       ? [`Sec-WebSocket-Protocol: ${options.protocol}`]
       : []),
+    ...(options.cookie ? [`Cookie: ${options.cookie}`] : []),
   ];
+}
+
+/** one HTTP request with any Host and Origin, which fetch will not send */
+async function rawRequest(
+  port: number,
+  request: {
+    method: string;
+    path: string;
+    host: string;
+    origin?: string;
+    token?: string;
+    body?: unknown;
+  },
+): Promise<
+  { status: number; headers: Map<string, string>; body: unknown }
+> {
+  const conn = await Deno.connect({ hostname: "127.0.0.1", port });
+  try {
+    const body = request.body === undefined ? "" : JSON.stringify(request.body);
+    const lines = [
+      `${request.method} ${request.path} HTTP/1.1`,
+      `Host: ${request.host}`,
+      ...(request.origin ? [`Origin: ${request.origin}`] : []),
+      ...(request.token ? [`x-swamp-start-token: ${request.token}`] : []),
+      "Content-Type: application/json",
+      `Content-Length: ${new TextEncoder().encode(body).length}`,
+      "Connection: close",
+      "",
+      body,
+    ];
+    await conn.write(new TextEncoder().encode(lines.join("\r\n")));
+    const chunks: Uint8Array[] = [];
+    const buf = new Uint8Array(4096);
+    for (;;) {
+      const n = await conn.read(buf);
+      if (n === null) break;
+      chunks.push(buf.slice(0, n));
+    }
+    const text = new TextDecoder().decode(
+      chunks.reduce((all, c) => {
+        const out = new Uint8Array(all.length + c.length);
+        out.set(all);
+        out.set(c, all.length);
+        return out;
+      }, new Uint8Array()),
+    );
+    const [head, ...rest] = text.split("\r\n\r\n");
+    const [statusLine, ...headerLines] = head.split("\r\n");
+    const headers = new Map<string, string>();
+    for (const line of headerLines) {
+      const at = line.indexOf(":");
+      headers.set(line.slice(0, at).toLowerCase(), line.slice(at + 1).trim());
+    }
+    const raw = rest.join("\r\n\r\n");
+    let parsed: unknown = raw;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      // not JSON
+    }
+    return {
+      status: Number(/^HTTP\/1\.1 (\d{3})/.exec(statusLine)![1]),
+      headers,
+      body: parsed,
+    };
+  } finally {
+    conn.close();
+  }
+}
+
+/**
+ * opens a WebSocket by hand and resolves with the close code the server
+ * sends, or null if the connection simply ends
+ */
+async function heldUpgrade(
+  port: number,
+  headers: string[],
+): Promise<{ status: number; closed: Promise<number | null> }> {
+  const conn = await Deno.connect({ hostname: "127.0.0.1", port });
+  await conn.write(new TextEncoder().encode([...headers, "", ""].join("\r\n")));
+  const buf = new Uint8Array(4096);
+  let head = "";
+  let rest = new Uint8Array();
+  while (!head.includes("\r\n\r\n")) {
+    const n = await conn.read(buf);
+    if (n === null) break;
+    head += new TextDecoder().decode(buf.subarray(0, n));
+    const end = head.indexOf("\r\n\r\n");
+    if (end !== -1) {
+      rest = buf.slice(
+        new TextEncoder().encode(head.slice(0, end + 4)).length,
+        n,
+      );
+    }
+  }
+  const status = Number(/^HTTP\/1\.1 (\d{3})/.exec(head)![1]);
+  // a server close frame is 0x88, a length, then the two-byte code
+  const codeOf = (frame: Uint8Array) =>
+    frame.length >= 4 ? (frame[2] << 8) | frame[3] : null;
+  const closed = (async () => {
+    try {
+      if (rest.length > 0 && rest[0] === 0x88) return codeOf(rest);
+      for (;;) {
+        const n = await conn.read(buf);
+        if (n === null) return null;
+        if (buf[0] === 0x88) return codeOf(buf.subarray(0, n));
+      }
+    } finally {
+      conn.close();
+    }
+  })();
+  return { status, closed };
+}
+
+const ADA = { id: "user-1", username: "ada" };
+
+function fakeBrowserSignIn(
+  signedInAs: { id: string; username: string } = ADA,
+): BrowserSignInDeps & { ended: string[] } {
+  const ended: string[] = [];
+  return {
+    ended,
+    startDeviceAuth: () =>
+      Promise.resolve({
+        deviceCode: "dev",
+        userCode: "ABCD-EFGH",
+        verificationUri: "https://swamp-club.example/device",
+        expiresIn: 600,
+        interval: 0.001,
+      }),
+    pollDeviceToken: () => Promise.resolve({ accessToken: "browser-session" }),
+    sessionAccount: () => Promise.resolve(signedInAs),
+    endSession: (token) => {
+      ended.push(token);
+      return Promise.resolve();
+    },
+    machineAccount: () => Promise.resolve(ADA),
+    now: () => Date.now(),
+  };
 }
 
 type Payload = Partial<StartStatus> & {
@@ -365,6 +546,7 @@ type Payload = Partial<StartStatus> & {
   readonly workspaces?: readonly StartWorkspaceSummary[];
   readonly suggestedName?: string;
   readonly defaultLocation?: string;
+  readonly classic?: boolean;
   readonly field?: string;
   readonly message?: string;
   readonly path?: string | null;
@@ -564,6 +746,991 @@ Deno.test("startStartServer: echoes the bearer subprotocol for the right token",
       await client.close();
     }
   });
+});
+
+Deno.test("startStartServer: the new flow shows home for a workspace that has built something but has no task", async () => {
+  for (
+    const [serving, screen] of [[{}, "task"], [
+      { newFlow: true },
+      "home",
+    ]] as const
+  ) {
+    await withStartServer(
+      async ({ handle, dataDir }) => {
+        const client = await Client.open(handle.port);
+        try {
+          await client.request("start.workspace.choose", {
+            name: "built-here",
+          });
+          const dir = join(
+            workspaceDir(dataDir, "built-here"),
+            "models",
+            "command",
+            "shell",
+          );
+          await Deno.mkdir(dir, { recursive: true });
+          await Deno.writeTextFile(
+            join(dir, "probe.yaml"),
+            [
+              "type: command/shell",
+              "typeVersion: 2026.02.09.1",
+              `id: ${crypto.randomUUID()}`,
+              "name: probe",
+              "version: 1",
+              "tags: {}",
+              "globalArguments: {}",
+              "methods: {}",
+              "",
+            ].join("\n"),
+          );
+          const shown = await client.request("start.tasks.show");
+          assertEquals(shown.contents?.models, 1);
+          assertEquals(shown.screen, screen);
+        } finally {
+          await client.close();
+        }
+      },
+      LONG,
+      undefined,
+      undefined,
+      serving,
+    );
+  }
+});
+
+Deno.test("startStartServer: /start/pty answers 404 when no terminal is offered in the page", async () => {
+  await withStartServer(async ({ handle }) => {
+    assertEquals(
+      await rawStatus(
+        handle.port,
+        upgradeHeaders(handle.port, {
+          path: "/start/pty",
+          origin: `http://127.0.0.1:${handle.port}`,
+          protocol: "bearer." + TOKEN,
+        }),
+      ),
+      404,
+    );
+  });
+});
+
+Deno.test("startStartServer: /start/pty refuses a wrong token and a foreign Origin", async () => {
+  const embeddedTerminals = new EmbeddedTerminals();
+  await withStartServer(
+    async ({ handle }) => {
+      const pty = (origin: string, token: string) =>
+        rawStatus(
+          handle.port,
+          upgradeHeaders(handle.port, {
+            path: "/start/pty",
+            origin,
+            protocol: "bearer." + token,
+          }),
+        );
+      assertEquals(await pty(`http://127.0.0.1:${handle.port}`, "wrong"), 401);
+      assertEquals(await pty("https://evil.example", TOKEN), 403);
+    },
+    LONG,
+    undefined,
+    undefined,
+    { embeddedTerminals },
+  );
+});
+
+Deno.test("startStartServer: /start/pty refuses a page reached through a trusted proxy name when no sign-in is offered", async () => {
+  const embeddedTerminals = new EmbeddedTerminals();
+  await withStartServer(
+    async ({ handle }) => {
+      const through = (path: string) =>
+        rawStatus(
+          handle.port,
+          upgradeHeaders(handle.port, {
+            path,
+            host: "proxy.example",
+            origin: "https://proxy.example",
+            protocol: "bearer." + TOKEN,
+          }),
+        );
+      assertEquals(await through("/start/ws"), 101);
+      assertEquals(await through("/start/pty"), 404);
+    },
+    LONG,
+    undefined,
+    undefined,
+    {
+      embeddedTerminals,
+      trustedHosts: TrustedHosts.parse("proxy.example"),
+    },
+  );
+});
+
+Deno.test("startStartServer: /start/pty marks where the kept output ends and live output begins", async () => {
+  let viewer: EmbeddedTerminalViewer | undefined;
+  const encoder = new TextEncoder();
+  const session = {
+    attach(attached: EmbeddedTerminalViewer) {
+      viewer = attached;
+      attached.size({ cols: 120, rows: 40 });
+      attached.data(encoder.encode("kept one"));
+      attached.data(encoder.encode("kept two"));
+      return () => {};
+    },
+  } as unknown as EmbeddedTerminalSession;
+  class OneSession extends EmbeddedTerminals {
+    override get(): EmbeddedTerminalSession {
+      return session;
+    }
+  }
+  await withStartServer(
+    async ({ handle }) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${handle.port}/start/pty`, [
+        "bearer." + TOKEN,
+      ]);
+      ws.binaryType = "arraybuffer";
+      const frames: string[] = [];
+      ws.onmessage = (event) =>
+        frames.push(
+          event.data instanceof ArrayBuffer
+            ? new TextDecoder().decode(event.data)
+            : String(event.data),
+        );
+      const closed = new Promise((resolve) => ws.onclose = resolve);
+      try {
+        await waitFor(() => frames.length === 4, "the kept output and its end");
+        viewer?.size({ cols: 90, rows: 30 });
+        viewer?.data(encoder.encode("live"));
+        await waitFor(() => frames.length === 6, "the live output");
+        assertEquals(frames, [
+          '{"type":"size","cols":120,"rows":40}',
+          "kept one",
+          "kept two",
+          '{"type":"replayed"}',
+          '{"type":"size","cols":90,"rows":30}',
+          "live",
+        ]);
+      } finally {
+        ws.close();
+        await closed;
+      }
+    },
+    LONG,
+    undefined,
+    undefined,
+    { embeddedTerminals: new OneSession() },
+  );
+});
+
+const PROXY = "studio.example.ts.net";
+
+function proxiedServing(
+  signIn?: BrowserSignInDeps,
+): Pick<
+  StartServerOptions,
+  "embeddedTerminals" | "trustedHosts" | "browserSignIn" | "newFlow"
+> {
+  return {
+    newFlow: true,
+    embeddedTerminals: new EmbeddedTerminals(),
+    trustedHosts: TrustedHosts.parse(PROXY),
+    ...(signIn ? { browserSignIn: signIn } : {}),
+  };
+}
+
+async function signInThroughProxy(
+  port: number,
+): Promise<{ cookie: string | null; result: unknown }> {
+  const begun = await rawRequest(port, {
+    method: "POST",
+    path: "/start/auth/begin",
+    host: PROXY,
+    origin: `https://${PROXY}`,
+    token: TOKEN,
+  });
+  assertEquals(begun.status, 200);
+  const { pendingId, userCode } = begun.body as {
+    pendingId: string;
+    userCode: string;
+  };
+  assertEquals(userCode, "ABCD-EFGH");
+  let polled = { headers: new Map<string, string>(), body: {} as unknown };
+  await waitFor(async () => {
+    polled = await rawRequest(port, {
+      method: "POST",
+      path: "/start/auth/poll",
+      host: PROXY,
+      origin: `https://${PROXY}`,
+      token: TOKEN,
+      body: { pendingId },
+    });
+    return (polled.body as { kind: string }).kind !== "pending";
+  }, "the sign-in to finish");
+  const setCookie = polled.headers.get("set-cookie") ?? null;
+  return {
+    cookie: setCookie === null ? null : setCookie.split(";")[0],
+    result: polled.body,
+  };
+}
+
+Deno.test("startStartServer: a page over HTTPS from elsewhere must sign in before its socket or terminal open", async () => {
+  await withStartServer(
+    async ({ handle }) => {
+      const status = await rawRequest(handle.port, {
+        method: "POST",
+        path: "/start/auth/status",
+        host: PROXY,
+        origin: `https://${PROXY}`,
+        token: TOKEN,
+      });
+      assertEquals(status.body, { required: true, signedIn: false });
+      const through = (path: string, cookie?: string) =>
+        rawStatus(
+          handle.port,
+          upgradeHeaders(handle.port, {
+            path,
+            host: PROXY,
+            origin: `https://${PROXY}`,
+            protocol: "bearer." + TOKEN,
+            ...(cookie ? { cookie } : {}),
+          }),
+        );
+      assertEquals(await through("/start/ws"), 401);
+      assertEquals(await through("/start/pty"), 401);
+      assertEquals(
+        await through(
+          "/start/ws",
+          `swamp-start-session-${handle.port}=made-up`,
+        ),
+        401,
+      );
+    },
+    LONG,
+    undefined,
+    undefined,
+    proxiedServing(fakeBrowserSignIn()),
+  );
+});
+
+Deno.test("startStartServer: signing in as this machine's account opens the socket and the terminal, and the browser's swamp-club session is signed out", async () => {
+  const signIn = fakeBrowserSignIn();
+  await withStartServer(
+    async ({ handle }) => {
+      const { cookie, result } = await signInThroughProxy(handle.port);
+      assertEquals(result, { kind: "signed_in", username: "ada" });
+      assert(cookie !== null, "a session cookie is set");
+      assertEquals(signIn.ended, ["browser-session"]);
+      const through = (path: string) =>
+        rawStatus(
+          handle.port,
+          upgradeHeaders(handle.port, {
+            path,
+            host: PROXY,
+            origin: `https://${PROXY}`,
+            protocol: "bearer." + TOKEN,
+            cookie,
+          }),
+        );
+      assertEquals(await through("/start/ws"), 101);
+      assertEquals(await through("/start/pty"), 101);
+      const status = await rawRequest(handle.port, {
+        method: "POST",
+        path: "/start/auth/status",
+        host: PROXY,
+        origin: `https://${PROXY}`,
+        token: TOKEN,
+      });
+      assertEquals(
+        (status.body as { required: boolean }).required,
+        true,
+      );
+    },
+    LONG,
+    undefined,
+    undefined,
+    proxiedServing(signIn),
+  );
+});
+
+Deno.test("startStartServer: another swamp-club account is refused and gets no session", async () => {
+  const signIn = fakeBrowserSignIn({ id: "user-2", username: "eve" });
+  await withStartServer(
+    async ({ handle }) => {
+      const { cookie, result } = await signInThroughProxy(handle.port);
+      assertEquals(result, {
+        kind: "refused",
+        message: "This page belongs to ada. You signed in as eve.",
+      });
+      assertEquals(cookie, null);
+      assertEquals(signIn.ended, ["browser-session"]);
+    },
+    LONG,
+    undefined,
+    undefined,
+    proxiedServing(signIn),
+  );
+});
+
+Deno.test("startStartServer: no sign-in on this machine or over plain HTTP, and plain HTTP from elsewhere gets no terminal", async () => {
+  await withStartServer(
+    async ({ handle }) => {
+      const local = await rawRequest(handle.port, {
+        method: "POST",
+        path: "/start/auth/status",
+        host: `127.0.0.1:${handle.port}`,
+        token: TOKEN,
+      });
+      // behind a proxy even a loopback peer is not this machine's page
+      assertEquals(local.body, { required: false, signedIn: false });
+      const plain = await rawRequest(handle.port, {
+        method: "POST",
+        path: "/start/auth/begin",
+        host: PROXY,
+        origin: `http://${PROXY}`,
+        token: TOKEN,
+      });
+      assertEquals(plain.status, 404);
+      const through = (path: string) =>
+        rawStatus(
+          handle.port,
+          upgradeHeaders(handle.port, {
+            path,
+            host: PROXY,
+            origin: `http://${PROXY}`,
+            protocol: "bearer." + TOKEN,
+          }),
+        );
+      assertEquals(await through("/start/ws"), 101);
+      assertEquals(await through("/start/pty"), 404);
+    },
+    LONG,
+    undefined,
+    undefined,
+    proxiedServing(fakeBrowserSignIn()),
+  );
+});
+
+Deno.test("startStartServer: the sign-in status is a POST, so a browser always sends its Origin", async () => {
+  await withStartServer(
+    async ({ handle }) => {
+      const asGet = await rawRequest(handle.port, {
+        method: "GET",
+        path: "/start/auth/status",
+        host: PROXY,
+        token: TOKEN,
+      });
+      assertEquals(asGet.status, 405);
+    },
+    LONG,
+    undefined,
+    undefined,
+    proxiedServing(fakeBrowserSignIn()),
+  );
+});
+
+Deno.test("startStartServer: this machine's own names are not a proxy, so its own page still holds the terminal", async () => {
+  await withStartServer(
+    async ({ handle }) => {
+      const status = await rawRequest(handle.port, {
+        method: "POST",
+        path: "/start/auth/status",
+        host: `127.0.0.1:${handle.port}`,
+        origin: `http://127.0.0.1:${handle.port}`,
+        token: TOKEN,
+      });
+      assertEquals(status.body, { required: false, signedIn: false });
+      assertEquals(
+        await rawStatus(
+          handle.port,
+          upgradeHeaders(handle.port, {
+            path: "/start/pty",
+            origin: `http://127.0.0.1:${handle.port}`,
+            protocol: "bearer." + TOKEN,
+          }),
+        ),
+        101,
+      );
+    },
+    LONG,
+    undefined,
+    undefined,
+    {
+      newFlow: true,
+      embeddedTerminals: new EmbeddedTerminals(),
+      // a bind off this machine trusts its own names; no proxy was given
+      trustedHosts: TrustedHosts.parse("studio.local,192.168.1.20"),
+      proxyHosts: TrustedHosts.NONE,
+      browserSignIn: fakeBrowserSignIn(),
+    },
+  );
+});
+
+Deno.test("startStartServer: a browser signed in as this machine's account loses its next socket once the machine's account changes", async () => {
+  const signIn = fakeBrowserSignIn();
+  await withStartServer(
+    async ({ handle }) => {
+      const { cookie } = await signInThroughProxy(handle.port);
+      assert(cookie !== null, "signed in");
+      const through = () =>
+        rawStatus(
+          handle.port,
+          upgradeHeaders(handle.port, {
+            path: "/start/ws",
+            host: PROXY,
+            origin: `https://${PROXY}`,
+            protocol: "bearer." + TOKEN,
+            cookie,
+          }),
+        );
+      assertEquals(await through(), 101);
+      Object.assign(signIn, {
+        machineAccount: () =>
+          Promise.resolve({ id: "user-2", username: "eve" }),
+      });
+      assertEquals(await through(), 401);
+    },
+    LONG,
+    undefined,
+    undefined,
+    { ...proxiedServing(signIn), signInTimings: { machineCheckMs: 0 } },
+  );
+});
+
+Deno.test("startStartServer: a failed look at the machine's account right after sign-in does not sign the browser out", async () => {
+  const signIn = fakeBrowserSignIn();
+  await withStartServer(
+    async ({ handle }) => {
+      const { cookie } = await signInThroughProxy(handle.port);
+      assert(cookie !== null, "signed in");
+      Object.assign(signIn, {
+        machineAccount: () => Promise.reject(new TypeError("swamp-club down")),
+      });
+      assertEquals(
+        await rawStatus(
+          handle.port,
+          upgradeHeaders(handle.port, {
+            path: "/start/ws",
+            host: PROXY,
+            origin: `https://${PROXY}`,
+            protocol: "bearer." + TOKEN,
+            cookie,
+          }),
+        ),
+        101,
+      );
+    },
+    LONG,
+    undefined,
+    undefined,
+    proxiedServing(signIn),
+  );
+});
+
+Deno.test("startStartServer: a socket a signed-in browser holds open is closed once its session idles out", async () => {
+  await withStartServer(
+    async ({ handle }) => {
+      const { cookie } = await signInThroughProxy(handle.port);
+      assert(cookie !== null, "signed in");
+      const held = await heldUpgrade(
+        handle.port,
+        upgradeHeaders(handle.port, {
+          path: "/start/ws",
+          host: PROXY,
+          origin: `https://${PROXY}`,
+          protocol: "bearer." + TOKEN,
+          cookie,
+        }),
+      );
+      assertEquals(held.status, 101);
+      // nothing is sent, so the session idles out and the sweep closes it
+      assertEquals(await held.closed, 4401);
+    },
+    LONG,
+    undefined,
+    undefined,
+    {
+      ...proxiedServing(fakeBrowserSignIn()),
+      signInTimings: { sessionIdleMs: 300, sweepMs: 50 },
+    },
+  );
+});
+
+Deno.test("startStartServer: a network error while polling keeps the code, and the next poll signs in", async () => {
+  let failures = 1;
+  const signIn: BrowserSignInDeps = {
+    ...fakeBrowserSignIn(),
+    pollDeviceToken: () => {
+      // the real client wraps a lost connection in a UserError
+      if (failures-- > 0) {
+        return Promise.reject(
+          new UserError("Could not connect to swamp-club: network down"),
+        );
+      }
+      return Promise.resolve({ accessToken: "browser-session" });
+    },
+  };
+  await withStartServer(
+    async ({ handle }) => {
+      const { result } = await signInThroughProxy(handle.port);
+      assertEquals(result, { kind: "signed_in", username: "ada" });
+    },
+    LONG,
+    undefined,
+    undefined,
+    proxiedServing(signIn),
+  );
+});
+
+Deno.test("startStartServer: a page from elsewhere cannot sign this machine in, so it cannot make itself the account to match", async () => {
+  await withStartServer(
+    async ({ handle }) => {
+      // behind a proxy this socket is not this machine's; it sends no https
+      // Origin, so it opens without a browser sign-in
+      const client = await Client.open(handle.port);
+      try {
+        const refused = await client.requestError("start.signin");
+        assertEquals(refused.code, "not_available");
+        assertStringIncludes(refused.message ?? "", "on the machine itself");
+      } finally {
+        await client.close();
+      }
+    },
+    LONG,
+    undefined,
+    undefined,
+    proxiedServing(fakeBrowserSignIn()),
+  );
+});
+
+Deno.test("startStartServer: with the real device-code client, a swamp-club gateway error keeps the code and only its refusal ends it", async () => {
+  const answers = [
+    () => new Response("Bad gateway", { status: 502 }),
+    () =>
+      new Response(JSON.stringify({ error: "access_denied" }), {
+        status: 403,
+      }),
+  ];
+  let polls = 0;
+  const club = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen: () => {} },
+    (req) => {
+      const path = new URL(req.url).pathname;
+      if (path === "/api/auth/device/code") {
+        return Response.json({
+          device_code: "dev",
+          user_code: "ABCD-EFGH",
+          verification_uri: "https://swamp-club.example/device",
+          expires_in: 600,
+          interval: 0.001,
+        });
+      }
+      if (path === "/api/auth/device/token") {
+        return answers[Math.min(polls++, answers.length - 1)]();
+      }
+      return new Response("Not found", { status: 404 });
+    },
+  );
+  try {
+    await withStartServer(
+      async ({ handle }) => {
+        const begun = await rawRequest(handle.port, {
+          method: "POST",
+          path: "/start/auth/begin",
+          host: PROXY,
+          origin: `https://${PROXY}`,
+          token: TOKEN,
+        });
+        const { pendingId } = begun.body as { pendingId: string };
+        const poll = () =>
+          rawRequest(handle.port, {
+            method: "POST",
+            path: "/start/auth/poll",
+            host: PROXY,
+            origin: `https://${PROXY}`,
+            token: TOKEN,
+            body: { pendingId },
+          });
+        // polls before the interval ask nothing; poll until the 502 is served
+        let after502: unknown = null;
+        await waitFor(async () => {
+          after502 = (await poll()).body;
+          return polls >= 1;
+        }, "swamp-club to answer 502");
+        assertEquals((after502 as { kind: string }).kind, "pending");
+        let last: { kind: string } = { kind: "pending" };
+        await waitFor(async () => {
+          last = (await poll()).body as { kind: string };
+          return last.kind !== "pending";
+        }, "swamp-club's refusal");
+        assertEquals(last.kind, "refused");
+      },
+      LONG,
+      undefined,
+      undefined,
+      proxiedServing(
+        createBrowserSignInDeps(`http://127.0.0.1:${club.addr.port}`),
+      ),
+    );
+  } finally {
+    await club.shutdown();
+  }
+});
+
+Deno.test("startStartServer: the sign-in routes need the page token", async () => {
+  await withStartServer(
+    async ({ handle }) => {
+      for (const path of ["/start/auth/status", "/start/auth/begin"]) {
+        const refused = await rawRequest(handle.port, {
+          method: "POST",
+          path,
+          host: PROXY,
+          origin: `https://${PROXY}`,
+          token: "wrong",
+        });
+        assertEquals(refused.status, 401, path);
+      }
+    },
+    LONG,
+    undefined,
+    undefined,
+    proxiedServing(fakeBrowserSignIn()),
+  );
+});
+
+Deno.test("startStartServer: a page that may not hold the terminal launches its agent in a window", async () => {
+  for (const proxied of [false, true]) {
+    const windowOpened: HarnessLaunchSpec[] = [];
+    await withStartServer(
+      async ({ handle, fakes }) => {
+        fakes.signals = { ...fakes.signals, claudeTranscripts: true };
+        const client = await Client.open(handle.port);
+        try {
+          await client.request("start.swampify.kickoff", {
+            name: "looked",
+            windowDays: 30,
+            harness: "claude",
+          });
+          await client.request("start.launch", { trustConfirmed: true });
+          assertEquals(fakes.opened.length, proxied ? 0 : 1);
+          assertEquals(windowOpened.length, proxied ? 1 : 0);
+        } finally {
+          await client.close();
+        }
+      },
+      LONG,
+      undefined,
+      undefined,
+      {
+        newFlow: true,
+        embeddedTerminals: new EmbeddedTerminals(),
+        windowLauncher: {
+          open: (spec) => {
+            windowOpened.push(spec);
+            return Promise.resolve({
+              method: "macos_terminal",
+              opened: true,
+              command: "cd '/w' && 'claude'",
+            });
+          },
+        },
+        ...(proxied ? { trustedHosts: TrustedHosts.parse(PROXY) } : {}),
+      },
+    );
+  }
+});
+
+Deno.test("startStartServer: saving what you do for work is only for the new flow", async () => {
+  await withStartServer(async ({ handle }) => {
+    const client = await Client.open(handle.port);
+    try {
+      const refused = await client.requestError("start.profile.save", {
+        text: "platform engineer",
+      });
+      assertEquals(refused.code, "not_available");
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+Deno.test("startStartServer: a kick-off says it is in the page only when the page has a terminal", async () => {
+  const cases = [
+    [{ newFlow: true, embeddedTerminals: new EmbeddedTerminals() }, true],
+    [{ newFlow: true }, false],
+    [{ embeddedTerminals: new EmbeddedTerminals() }, false],
+  ] as const;
+  for (const [serving, inPage] of cases) {
+    await withStartServer(
+      async ({ handle, fakes }) => {
+        fakes.signals = { ...fakes.signals, claudeTranscripts: true };
+        const client = await Client.open(handle.port);
+        try {
+          const saved = await client.request("start.swampify.kickoff", {
+            name: "looked",
+            windowDays: 30,
+            harness: "claude",
+            inPage: true,
+          });
+          assertEquals(
+            saved.task?.text.includes(
+              "Run: in the swamp start page, with the user's consent",
+            ),
+            inPage,
+          );
+        } finally {
+          await client.close();
+        }
+      },
+      LONG,
+      undefined,
+      undefined,
+      serving,
+    );
+  }
+});
+
+Deno.test("startStartServer: only the page's own in-page kick-off launches with the page line", async () => {
+  for (const inPage of [true, false]) {
+    await withStartServer(
+      async ({ handle, fakes }) => {
+        fakes.signals = { ...fakes.signals, claudeTranscripts: true };
+        Object.assign(fakes.deps.terminalLauncher, { inPage: true });
+        const client = await Client.open(handle.port);
+        try {
+          await client.request("start.swampify.kickoff", {
+            name: "looked",
+            windowDays: 30,
+            harness: "claude",
+            ...(inPage ? { inPage: true } : {}),
+          });
+          await client.request("start.launch", { trustConfirmed: true });
+          assertEquals(fakes.opened.length, 1);
+          assertEquals(
+            fakes.opened[0].args.at(-1)!.endsWith(IN_PAGE_LAUNCH_LINE),
+            inPage,
+          );
+        } finally {
+          await client.close();
+        }
+      },
+      LONG,
+      undefined,
+      undefined,
+      { newFlow: true, embeddedTerminals: new EmbeddedTerminals() },
+    );
+  }
+});
+
+Deno.test("startStartServer: a slow extension pull before an in-page kick-off holds up no other request", async () => {
+  await withStartServer(
+    async ({ handle, fakes, dataDir }) => {
+      fakes.signals = { ...fakes.signals, claudeTranscripts: true };
+      let release = () => {};
+      const gate = new Promise<void>((resolve) => release = resolve);
+      let prepared = 0;
+      // the server holds this deps object, so it is changed in place
+      Object.assign(fakes.deps, {
+        prepareExtension: async () => {
+          prepared++;
+          await gate;
+          return true;
+        },
+      });
+      const client = await Client.open(handle.port);
+      try {
+        await client.request("start.workspace.choose", { name: "looked" });
+        await new WorkspaceRegistryFileRepository(join(dataDir, ".config"))
+          .update((r) =>
+            r.markTrusted(
+              workspaceDir(dataDir, "looked"),
+              "2026-12-21T10:00:00.000Z",
+            )
+          );
+        const kickoff = client.request("start.swampify.kickoff", {
+          name: "looked",
+          windowDays: 30,
+          harness: "claude",
+          inPage: true,
+        });
+        await waitFor(() => prepared === 1, "the extension pull to start");
+        // answered while the pull is still running
+        const status = await client.request("start.status");
+        assertEquals(status.workspaceName, "looked");
+        release();
+        assertEquals((await kickoff).screen, "trust");
+      } finally {
+        await client.close();
+      }
+    },
+    LONG,
+    undefined,
+    undefined,
+    {
+      newFlow: true,
+      embeddedTerminals: new EmbeddedTerminals(),
+    },
+  );
+});
+
+async function writeBehaviors(ws: string, names: readonly string[]) {
+  const dir = join(ws, "models", "command", "shell");
+  await Deno.mkdir(dir, { recursive: true });
+  for (const name of names) {
+    await Deno.writeTextFile(
+      join(dir, `${name}.yaml`),
+      [
+        "type: command/shell",
+        "typeVersion: 2026.02.09.1",
+        `id: ${crypto.randomUUID()}`,
+        `name: ${name}`,
+        "version: 1",
+        "tags: {}",
+        "globalArguments: {}",
+        "methods: {}",
+        "",
+      ].join("\n"),
+    );
+  }
+}
+
+Deno.test("startStartServer: workspace data is read only once the workspace is trusted, and swampify shows past the listing cap", async () => {
+  await withStartServer(async ({ handle, fakes, dataDir }) => {
+    const reads: string[] = [];
+    // the server holds this deps object, so it is changed in place
+    Object.assign(fakes.deps, {
+      workspaceRows: (path: string) => {
+        reads.push(path);
+        return Promise.resolve([{
+          name: "swampify-candidates",
+          modelName: "swampify",
+          tags: { type: "swampify-candidates" },
+          content: {},
+        }]);
+      },
+    });
+    const client = await Client.open(handle.port);
+    try {
+      await client.request("start.workspace.choose", { name: "looked" });
+      const ws = workspaceDir(dataDir, "looked");
+      // nine behaviors that sort before swampify, so it is past the cap of 8
+      await writeBehaviors(ws, [
+        ..."abcdefghi".split("").map((c) => `a-${c}`),
+        "swampify",
+      ]);
+      const untrusted = await client.request("start.status");
+      assertEquals(untrusted.trusted, false);
+      assertEquals(reads.length, 0);
+      await new WorkspaceRegistryFileRepository(join(dataDir, ".config"))
+        .update((r) => r.markTrusted(ws, "2026-12-21T10:00:00.000Z"));
+      const trusted = await client.request("start.status");
+      assertEquals(trusted.trusted, true);
+      assertEquals(reads.length, 1);
+      assertEquals(trusted.contents?.models, 10);
+      assert(trusted.swampify !== undefined, "swampify progress shows");
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+Deno.test("startStartServer: start.activity names what swamp runs in a trusted workspace, and runs nothing before", async () => {
+  await withStartServer(async ({ handle, fakes, dataDir }) => {
+    const asked: string[] = [];
+    const running = {
+      runKind: "model_method",
+      modelType: "@swamp/agent-sessions",
+      methodName: "import",
+      workflowName: null,
+      elapsedMs: 42_000,
+    };
+    // the server holds this deps object, so it is changed in place
+    Object.assign(fakes.deps, {
+      activeRuns: (path: string) => {
+        asked.push(path);
+        return Promise.resolve([running]);
+      },
+    });
+    const client = await Client.open(handle.port);
+    try {
+      const none = await client.request("start.activity") as {
+        runs?: unknown[];
+      };
+      assertEquals(none.runs, []);
+      await client.request("start.workspace.choose", { name: "looked" });
+      const ws = workspaceDir(dataDir, "looked");
+      const untrusted = await client.request("start.activity") as {
+        runs?: unknown[];
+      };
+      assertEquals(untrusted.runs, []);
+      assertEquals(asked.length, 0);
+      await new WorkspaceRegistryFileRepository(join(dataDir, ".config"))
+        .update((r) => r.markTrusted(ws, "2026-12-22T10:00:00.000Z"));
+      const trusted = await client.request("start.activity") as {
+        runs?: unknown[];
+      };
+      assertEquals(trusted.runs, [running]);
+      assertPathEquals(asked[0], ws);
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+Deno.test("startStartServer: an in-page kick-off in a workspace not yet trusted runs no swamp command there", async () => {
+  await withStartServer(
+    async ({ handle, fakes }) => {
+      fakes.signals = { ...fakes.signals, claudeTranscripts: true };
+      let prepared = 0;
+      Object.assign(fakes.deps, {
+        prepareExtension: () => {
+          prepared++;
+          return Promise.resolve(true);
+        },
+      });
+      const client = await Client.open(handle.port);
+      try {
+        const saved = await client.request("start.swampify.kickoff", {
+          name: "untrusted",
+          windowDays: 30,
+          harness: "claude",
+          inPage: true,
+        });
+        assertEquals(saved.trusted, false);
+        assertEquals(prepared, 0);
+      } finally {
+        await client.close();
+      }
+    },
+    LONG,
+    undefined,
+    undefined,
+    {
+      newFlow: true,
+      embeddedTerminals: new EmbeddedTerminals(),
+    },
+  );
+});
+
+Deno.test("startStartServer: serves the previous start pages unless asked for the new flow", async () => {
+  for (
+    const [serving, classic] of [[{}, true], [
+      { newFlow: true },
+      false,
+    ]] as const
+  ) {
+    await withStartServer(
+      async ({ handle }) => {
+        const client = await Client.open(handle.port);
+        try {
+          assertEquals((await client.request("start.ui")).classic, classic);
+        } finally {
+          await client.close();
+        }
+      },
+      LONG,
+      undefined,
+      undefined,
+      serving,
+    );
+  }
 });
 
 Deno.test("startStartServer: runs workspace choice, task, harness list, choose and launch to the launched screen", async () => {
@@ -885,10 +2052,72 @@ Deno.test("startStartServer: with no start page, / and the start page answer 404
   );
 });
 
-Deno.test("startStartServer: ends paused when no page connects before launch", async () => {
+Deno.test("startStartServer: ends paused, naming the wait, when no page connects before launch", async () => {
   await withStartServer(async ({ handle }) => {
-    assertEquals(await handle.ended, { kind: "paused" });
+    assertEquals(await handle.ended, { kind: "paused", idleMs: 20 });
   }, { ...LONG, beforeLaunchIdleMs: 20 });
+});
+
+Deno.test("startStartServer: a page waiting for its sign-in keeps start up until the code expires", async () => {
+  const signIn: BrowserSignInDeps = {
+    ...fakeBrowserSignIn(),
+    startDeviceAuth: () =>
+      Promise.resolve({
+        deviceCode: "dev",
+        userCode: "ABCD-EFGH",
+        verificationUri: "https://swamp-club.example/device",
+        expiresIn: 0.4,
+        interval: 0.001,
+      }),
+    pollDeviceToken: () => Promise.reject(new DeviceAuthPendingError()),
+  };
+  await withStartServer(
+    async ({ handle }) => {
+      const begun = await rawRequest(handle.port, {
+        method: "POST",
+        path: "/start/auth/begin",
+        host: PROXY,
+        origin: `https://${PROXY}`,
+        token: TOKEN,
+      });
+      const { pendingId } = begun.body as { pendingId: string };
+      let ended = false;
+      handle.ended.then(() => ended = true, () => ended = true);
+      let polls = 0;
+      // with no page socket open, start would stop 20ms in; it must not
+      // while the code still waits
+      await waitFor(async () => {
+        const polled = await rawRequest(handle.port, {
+          method: "POST",
+          path: "/start/auth/poll",
+          host: PROXY,
+          origin: `https://${PROXY}`,
+          token: TOKEN,
+          body: { pendingId },
+        });
+        polls++;
+        const kind = (polled.body as { kind: string }).kind;
+        assert(
+          kind === "expired" || !ended,
+          "start stopped with a code waiting",
+        );
+        return kind === "expired";
+      }, "the code to expire");
+      assert(polls > 1, "start stayed up through several polls");
+      assertEquals(await handle.ended, { kind: "paused", idleMs: 20 });
+    },
+    { ...LONG, beforeLaunchIdleMs: 20 },
+    undefined,
+    undefined,
+    proxiedServing(signIn),
+  );
+});
+
+Deno.test("startStartServer: a shutdown ends paused with no wait named", async () => {
+  await withStartServer(async ({ handle, shutdown }) => {
+    await shutdown();
+    assertEquals(await handle.ended, { kind: "paused" });
+  });
 });
 
 Deno.test("startStartServer: ends launched once the page closes after a launch", async () => {
@@ -942,6 +2171,71 @@ Deno.test("startStartServer: a dashboard tab keeps the server up after a launch,
     hub,
   );
   assertEquals(hub.shutdowns, 1);
+});
+
+function stuckHub(): WorkspaceHub & {
+  entered: boolean;
+  release: () => void;
+} {
+  let release = () => {};
+  const answered = new Promise<Response>((resolve) => {
+    release = () => resolve(new Response("late"));
+  });
+  const hub = {
+    entered: false,
+    release: () => release(),
+    handle: (req: Request) => {
+      if (new URL(req.url).pathname !== "/api/local/workspaces") {
+        return Promise.resolve(null);
+      }
+      hub.entered = true;
+      return answered;
+    },
+    shutdown: () => Promise.resolve(),
+  };
+  return hub;
+}
+
+Deno.test("startStartServer: shutdown stops waiting on a request that never finishes, and still releases the workspace", async () => {
+  const hub = stuckHub();
+  const logs = await captureLogs(() =>
+    withStartServer(
+      async ({ handle, claims, shutdown }) => {
+        await handle.openWorkspace("first-workspace");
+        const client = new AbortController();
+        const pending = fetch(
+          `http://127.0.0.1:${handle.port}/api/local/workspaces`,
+          { signal: client.signal },
+        ).catch(() => null);
+        try {
+          await waitFor(() => hub.entered, "the stuck handler is entered");
+          client.abort();
+          await pending;
+          await shutdown();
+          assertEquals(claims.released.length, 1);
+        } finally {
+          hub.release();
+        }
+      },
+      { ...LONG, shutdownGraceMs: 50 },
+      hub,
+    )
+  );
+  assertEquals(
+    logs.filter((l) => l.text.includes("never finished")).map((l) => l.level),
+    ["warning"],
+  );
+});
+
+Deno.test("startStartServer: shutdown with no open request waits for the server and warns of nothing", async () => {
+  const logs = await captureLogs(() =>
+    withStartServer(async ({ handle, claims, shutdown }) => {
+      await handle.openWorkspace("first-workspace");
+      await shutdown();
+      assertEquals(claims.released.length, 1);
+    }, { ...LONG, shutdownGraceMs: 60_000 })
+  );
+  assertEquals(logs.filter((l) => l.text.includes("never finished")), []);
 });
 
 Deno.test("startStartServer: Back from a hand-off returns to the agent step, and choosing again does not show the prompt", async () => {
@@ -1023,19 +2317,19 @@ Deno.test("startStartServer: a hand-off ends paused, not launched, even after a 
     assertEquals(handed.screen, "handed_off");
     await client.request("start.copied");
     await client.close();
-    assertEquals(await handle.ended, { kind: "paused" });
+    assertEquals(await handle.ended, { kind: "paused", idleMs: 20 });
     assertEquals(fakes.opened, []);
   }, { ...LONG, afterLaunchIdleMs: 20, beforeLaunchIdleMs: 20 });
 });
 
-Deno.test("startStartServer: ends paused once the page closes after a copy-command launch", async () => {
+Deno.test("startStartServer: ends paused, naming the wait, once the page closes after a copy-command launch", async () => {
   await withStartServer(async ({ handle, fakes }) => {
     const client = await Client.open(handle.port);
     await walkToTrust(client);
     fakes.launchOpened = false;
     await client.request("start.launch", { trustConfirmed: true });
     await client.close();
-    assertEquals(await handle.ended, { kind: "paused" });
+    assertEquals(await handle.ended, { kind: "paused", idleMs: 20 });
   }, { ...LONG, afterLaunchIdleMs: 20 });
 });
 
@@ -1171,7 +2465,7 @@ Deno.test("startStartServer: leaving a workspace after a launch ends paused, not
     await client.request("start.launch", { trustConfirmed: true });
     await client.request("start.workspace.leave");
     await client.close();
-    assertEquals(await handle.ended, { kind: "paused" });
+    assertEquals(await handle.ended, { kind: "paused", idleMs: 20 });
   }, { ...LONG, afterLaunchIdleMs: 20, beforeLaunchIdleMs: 20 });
 });
 
@@ -1445,7 +2739,7 @@ Deno.test("startStartServer: pings from other instances never count as a page or
     }
     await ended;
     assert(pings > 0);
-    assertEquals(end, { kind: "paused" });
+    assertEquals(end, { kind: "paused", idleMs: 100 });
   }, { ...LONG, beforeLaunchIdleMs: 100 });
 });
 
@@ -1925,7 +3219,7 @@ Deno.test("startStartServer: with idleStop off, no page open never ends it, whil
     async (off) => {
       await withStartServer(async (on) => {
         // Both timers would be due by the time the later one fires.
-        assertEquals(await on.handle.ended, { kind: "paused" });
+        assertEquals(await on.handle.ended, { kind: "paused", idleMs: 1 });
         assertEquals(await settlesWithin(off.handle.ended, 0), false);
       }, idle);
       const tab = new WebSocket(`ws://127.0.0.1:${off.handle.port}/w/x/`);
@@ -1942,36 +3236,49 @@ Deno.test("startStartServer: with idleStop off, no page open never ends it, whil
 });
 
 Deno.test("startStartServer: listens on the port it is given, and a port in use is a UserError naming it", async () => {
-  const taken = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-  const port = (taken.addr as Deno.NetAddr).port;
-  try {
-    const error = await assertRejects(
-      () =>
-        withStartServer(() => Promise.resolve(), LONG, undefined, false, {
-          port,
-        }),
-      UserError,
-    );
-    assertStringIncludes(error.message, `Port ${port}`);
-  } finally {
-    taken.close();
-  }
-  await withStartServer(
-    async ({ handle }) => {
-      assertEquals(handle.port, port);
-      assertEquals(
-        await rawStatus(port, [
-          "GET /dashboard/w/x/ HTTP/1.1",
-          `Host: 127.0.0.1:${port}`,
-        ]),
-        200,
+  const attempts = 5;
+  for (let attempt = 1;; attempt++) {
+    const taken = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+    const port = (taken.addr as Deno.NetAddr).port;
+    try {
+      const error = await assertRejects(
+        () =>
+          withStartServer(() => Promise.resolve(), LONG, undefined, false, {
+            port,
+          }),
+        UserError,
       );
-    },
-    LONG,
-    undefined,
-    false,
-    { port },
-  );
+      assertStringIncludes(error.message, `Port ${port}`);
+    } finally {
+      taken.close();
+    }
+    let started = false;
+    try {
+      await withStartServer(
+        async ({ handle }) => {
+          started = true;
+          assertEquals(handle.port, port);
+          assertEquals(
+            await rawStatus(port, [
+              "GET /dashboard/w/x/ HTTP/1.1",
+              `Host: 127.0.0.1:${port}`,
+            ]),
+            200,
+          );
+        },
+        LONG,
+        undefined,
+        false,
+        { port },
+      );
+      return;
+    } catch (error) {
+      // a parallel test can take the port between the close and the start
+      const lostRace = !started && error instanceof UserError &&
+        error.message.includes(`Port ${port} `);
+      if (!lostRace || attempt === attempts) throw error;
+    }
+  }
 });
 
 Deno.test("startStartServer: serves a trusted Host on any port and in any case, and still answers every other Host with 421", async () => {
@@ -2475,4 +3782,466 @@ Deno.test("startStartServer: under swamp dashboard a 421 names swamp dashboard",
     undefined,
     false,
   );
+});
+
+interface SearchRegistry {
+  readonly configDir: string;
+  readonly dataDir: string;
+  readonly repos: string;
+  /** source swaps the scan for a test double */
+  factory(options?: {
+    source?: WorkspaceBehaviorSource;
+  }): () => CrossWorkspaceSearchDeps & Disposable;
+  factoryCalls: number;
+  disposals: number;
+}
+
+async function writeFile(path: string, text: string): Promise<void> {
+  await Deno.mkdir(dirname(path), { recursive: true });
+  await Deno.writeTextFile(path, text);
+}
+
+function behaviorYaml(
+  name: string,
+  extra: { description?: string; tags?: Record<string, string> } = {},
+): string {
+  const lines = [
+    `id: ${crypto.randomUUID()}`,
+    `name: ${JSON.stringify(name)}`,
+    "version: 1",
+  ];
+  if (extra.description !== undefined) {
+    lines.push(`description: ${JSON.stringify(extra.description)}`);
+  }
+  if (extra.tags !== undefined) {
+    lines.push("tags:");
+    for (const [key, value] of Object.entries(extra.tags)) {
+      lines.push(`  ${key}: ${JSON.stringify(value)}`);
+    }
+  }
+  return lines.join("\n") + "\n";
+}
+
+async function withSearchRegistry(
+  fn: (registry: SearchRegistry) => Promise<void>,
+): Promise<void> {
+  const dir = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "swamp-start-search-" }),
+  );
+  try {
+    const repos = join(dir, "repos");
+    const shell = (repo: string, file: string) =>
+      join(repos, repo, "models", "command", "shell", file);
+    for (const repo of ["infra", "apps"]) {
+      await writeFile(join(repos, repo, ".swamp.yaml"), "swampVersion: '1'\n");
+    }
+    await writeFile(
+      shell("infra", "web.yaml"),
+      behaviorYaml("web", {
+        description: "serves pages",
+        tags: { env: "prod" },
+      }),
+    );
+    await writeFile(
+      shell("infra", "db.yaml"),
+      behaviorYaml("db", { tags: { env: "dev" } }),
+    );
+    await writeFile(shell("apps", "api.yaml"), behaviorYaml("api"));
+    await writeFile(
+      shell("apps", "hostile.yaml"),
+      behaviorYaml("hostile", {
+        description: "<img src=x onerror=alert(1)> [run](javascript:alert(1))",
+      }),
+    );
+    const configDir = join(dir, "config");
+    const dataDir = join(dir, "data");
+    await new WorkspaceRegistryFileRepository(configDir).update((r) => {
+      for (const name of ["infra", "apps", "gone"]) {
+        r.register({
+          name,
+          path: join(repos, name),
+          createdAt: "2026-12-01T10:00:00.000Z",
+          origin: "imported",
+        });
+      }
+      r.markTrusted(join(repos, "infra"), "2026-12-01T11:00:00.000Z");
+    });
+    const registry: SearchRegistry = {
+      configDir,
+      dataDir,
+      repos,
+      factoryCalls: 0,
+      disposals: 0,
+      factory: (options = {}) => () => {
+        registry.factoryCalls++;
+        const real = createCrossWorkspaceSearchDeps({
+          configDir,
+          dataDir,
+          // files a test writes are always within the racy window of a real clock
+          indexClock: () => Date.now() + 60_000,
+        });
+        return {
+          ...real,
+          ...(options.source ? { source: options.source } : {}),
+          [Symbol.dispose]: () => {
+            registry.disposals++;
+            real[Symbol.dispose]();
+          },
+        };
+      },
+    };
+    await fn(registry);
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+}
+
+/** an aborted search stops waiting on a held scan, released or not */
+function holdingSource(): {
+  source: WorkspaceBehaviorSource;
+  held: boolean;
+  calls: number;
+  release: () => void;
+} {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const holder = {
+    held: true,
+    calls: 0,
+    release,
+    source: {
+      summaries: async (workspace) => {
+        holder.calls++;
+        if (holder.held) await gate;
+        return {
+          kind: "scanned",
+          workspace,
+          summaries: [],
+          brokenFiles: 0,
+        };
+      },
+    } as WorkspaceBehaviorSource,
+  };
+  return holder;
+}
+
+function searchReply(payload: unknown): StartBehaviorSearchReply {
+  return payload as StartBehaviorSearchReply;
+}
+
+Deno.test("startStartServer: start.behaviors.search returns results, scanned and skipped for a temp registry", async () => {
+  await withSearchRegistry(async (registry) => {
+    await withStartServer(
+      async ({ handle }) => {
+        const client = await Client.open(handle.port);
+        const reply = searchReply(
+          await client.request("start.behaviors.search", { query: "" }),
+        );
+        assertEquals(
+          reply.results.map((r) => [r.workspace.name, r.name, r.trusted]),
+          [
+            ["apps", "api", false],
+            ["apps", "hostile", false],
+            ["infra", "db", true],
+            ["infra", "web", true],
+          ],
+        );
+        const web = reply.results.find((r) => r.name === "web");
+        assertEquals(Object.keys(web ?? {}).sort(), [
+          "description",
+          "id",
+          "methodOverrides",
+          "name",
+          "tags",
+          "trusted",
+          "type",
+          "workspace",
+        ]);
+        assertEquals(web?.workspace, {
+          name: "infra",
+          folder: join(registry.repos, "infra"),
+        });
+        assertEquals(web?.type, "command/shell");
+        assertEquals(web?.description, "serves pages");
+        assertEquals(web?.tags, { env: "prod" });
+        assertEquals(reply.total, 4);
+        assertEquals(reply.scanned, [
+          { workspace: "apps", brokenFiles: 0, matched: 2 },
+          { workspace: "infra", brokenFiles: 0, matched: 2 },
+        ]);
+        assertEquals(reply.skipped, [{ workspace: "gone", reason: "missing" }]);
+        // escaping is the page's job: the server returns the text as written
+        assertEquals(
+          reply.results.find((r) => r.name === "hostile")?.description,
+          "<img src=x onerror=alert(1)> [run](javascript:alert(1))",
+        );
+        assertEquals(registry.disposals, registry.factoryCalls);
+        await client.close();
+      },
+      LONG,
+      undefined,
+      undefined,
+      { behaviorSearch: registry.factory() },
+    );
+  });
+});
+
+Deno.test("startStartServer: start.behaviors.search narrows by filters and a workspace selection, and refuses an unknown workspace", async () => {
+  await withSearchRegistry(async (registry) => {
+    await withStartServer(
+      async ({ handle }) => {
+        const client = await Client.open(handle.port);
+        const names = async (payload: unknown) =>
+          searchReply(await client.request("start.behaviors.search", payload))
+            .results.map((r) => `${r.workspace.name}/${r.name}`);
+
+        assertEquals(await names({ query: "tag:env=prod" }), ["infra/web"]);
+        assertEquals(await names({ query: "workspace:apps" }), [
+          "apps/api",
+          "apps/hostile",
+        ]);
+        assertEquals(await names({ query: "type:command/shell pages" }), [
+          "infra/web",
+        ]);
+        assertEquals(await names({ query: "", workspaces: ["infra"] }), [
+          "infra/db",
+          "infra/web",
+        ]);
+
+        const unknown = await client.requestError("start.behaviors.search", {
+          query: "",
+          workspaces: ["nope"],
+        });
+        assertEquals(unknown.code, "not_found");
+        // a failed search does not block the next one on the socket
+        assertEquals(await names({ query: "api" }), ["apps/api"]);
+
+        assertEquals(
+          (await client.requestError("start.behaviors.search", {
+            query: "x".repeat(1025),
+          })).code,
+          "invalid_request",
+        );
+        await client.close();
+      },
+      LONG,
+      undefined,
+      undefined,
+      { behaviorSearch: registry.factory() },
+    );
+  });
+});
+
+Deno.test("startStartServer: start.behaviors.search needs sign-in and a configured search", async () => {
+  await withSearchRegistry(async (registry) => {
+    await withStartServer(
+      async ({ handle, fakes }) => {
+        const client = await Client.open(handle.port);
+        fakes.signedIn = { kind: "not_signed_in" };
+        assertEquals(
+          (await client.requestError("start.behaviors.search", { query: "" }))
+            .code,
+          "not_signed_in",
+        );
+        assertEquals(registry.factoryCalls, 0);
+        await client.close();
+      },
+      LONG,
+      undefined,
+      undefined,
+      { behaviorSearch: registry.factory() },
+    );
+  });
+  await withStartServer(async ({ handle }) => {
+    const client = await Client.open(handle.port);
+    assertEquals(
+      (await client.requestError("start.behaviors.search", { query: "" }))
+        .code,
+      "unavailable",
+    );
+    await client.close();
+  });
+});
+
+Deno.test("startStartServer: start.behaviors.search is never reached without the start token or without the start page", async () => {
+  await withSearchRegistry(async (registry) => {
+    await withStartServer(
+      async ({ handle }) => {
+        const origin = `http://127.0.0.1:${handle.port}`;
+        assertEquals(
+          await rawStatus(handle.port, upgradeHeaders(handle.port, { origin })),
+          401,
+        );
+      },
+      LONG,
+      undefined,
+      undefined,
+      { behaviorSearch: registry.factory() },
+    );
+    await withStartServer(
+      async ({ handle }) => {
+        const origin = `http://127.0.0.1:${handle.port}`;
+        assertEquals(
+          await rawStatus(
+            handle.port,
+            upgradeHeaders(handle.port, {
+              origin,
+              protocol: "bearer." + TOKEN,
+            }),
+          ),
+          404,
+        );
+      },
+      LONG,
+      undefined,
+      false,
+      { behaviorSearch: registry.factory() },
+    );
+    assertEquals(registry.factoryCalls, 0);
+  });
+});
+
+Deno.test("startStartServer: a newer start.behaviors.search cancels the older one on its socket only", async () => {
+  await withSearchRegistry(async (registry) => {
+    const holder = holdingSource();
+    try {
+      await withStartServer(
+        async ({ handle }) => {
+          const first = await Client.open(handle.port);
+          const second = await Client.open(handle.port);
+          const heldId = first.send("start.behaviors.search", { query: "" });
+          await waitFor(
+            () => holder.calls > 0,
+            "the held search to reach its scan",
+          );
+
+          holder.held = false;
+          const other = searchReply(
+            await second.request("start.behaviors.search", { query: "" }),
+          );
+          // the double scans every registered workspace, the missing one too
+          assertEquals(other.scanned.length, 3);
+          assertEquals(first.frames.some((f) => f.id === heldId), false);
+
+          const newer = first.send("start.behaviors.search", { query: "" });
+          const cancelled = await first.frame((f) => f.id === heldId);
+          assertEquals(cancelled.type, "error");
+          assertEquals(cancelled.error?.code, "cancelled");
+          const answered = await first.frame((f) => f.id === newer);
+          assertEquals(answered.type, "start.behaviors.search");
+          await waitFor(
+            () => registry.disposals === registry.factoryCalls,
+            "every search to close its index",
+          );
+          await first.close();
+          await second.close();
+        },
+        LONG,
+        undefined,
+        undefined,
+        { behaviorSearch: registry.factory({ source: holder.source }) },
+      );
+    } finally {
+      holder.release();
+    }
+  });
+});
+
+Deno.test("startStartServer: shutdown ends a running start.behaviors.search and closes its index", async () => {
+  await withSearchRegistry(async (registry) => {
+    const holder = holdingSource();
+    try {
+      await withStartServer(
+        async ({ handle, shutdown }) => {
+          const client = await Client.open(handle.port);
+          client.send("start.behaviors.search", { query: "" });
+          await waitFor(
+            () => holder.calls > 0,
+            "the held search to reach its scan",
+          );
+          await shutdown();
+          assertEquals(registry.factoryCalls, 1);
+          assertEquals(registry.disposals, 1);
+        },
+        LONG,
+        undefined,
+        undefined,
+        { behaviorSearch: registry.factory({ source: holder.source }) },
+      );
+    } finally {
+      holder.release();
+    }
+  });
+});
+
+Deno.test("startStartServer: a start.behaviors.search still checking sign-in when shutdown begins never opens the index", async () => {
+  await withSearchRegistry(async (registry) => {
+    await withStartServer(
+      async ({ handle, fakes, shutdown }) => {
+        const client = await Client.open(handle.port);
+        let release!: () => void;
+        fakes.signedInGate = new Promise((resolve) => (release = resolve));
+        const before = fakes.signedInChecks;
+        client.send("start.behaviors.search", { query: "" });
+        await waitFor(
+          () => fakes.signedInChecks > before,
+          "the search to check sign-in",
+        );
+        const stopped = shutdown();
+        release();
+        await stopped;
+        assertEquals(registry.factoryCalls, 0);
+      },
+      LONG,
+      undefined,
+      undefined,
+      { behaviorSearch: registry.factory() },
+    );
+  });
+});
+
+Deno.test("startStartServer: a closed task stays on home and refuses edits until reopened", async () => {
+  await withStartServer(async ({ handle }) => {
+    const client = await Client.open(handle.port);
+    try {
+      await client.request("start.workspace.choose", {
+        name: "first-workspace",
+      });
+      const saved = await client.request("start.task.save", {
+        text: "list my pods",
+      });
+      const id = saved.taskId!;
+      const closed = await client.request("start.task.close", { id });
+      assertEquals(closed.screen, "home");
+      assertEquals(closed.taskId, id);
+      assert(closed.task?.closedAt);
+      assert(closed.tasks?.[0].closedAt);
+
+      // Still at its agent step, yet it opens on home, not its editor.
+      await client.request("start.tasks.show");
+      const opened = await client.request("start.task.open", { id });
+      assertEquals(opened.screen, "home");
+      const refused = await client.requestError("start.harness.choose", {
+        id: "claude",
+      });
+      assertEquals(refused.code, "task_closed");
+
+      const reopened = await client.request("start.task.reopen", { id });
+      assertEquals(reopened.task?.closedAt, undefined);
+      assertEquals(reopened.tasks?.[0].closedAt, null);
+      assertEquals(reopened.screen, "home");
+      const resumed = await client.request("start.task.open", { id });
+      assertEquals(resumed.screen, "agent");
+      const chosen = await client.request("start.harness.choose", {
+        id: "claude",
+      });
+      assertEquals(chosen.screen, "trust");
+    } finally {
+      await client.close();
+    }
+  });
 });

@@ -26,6 +26,7 @@ import {
   assertThrows,
 } from "@std/assert";
 import { join } from "@std/path";
+import { ModelType } from "../../domain/models/model_type.ts";
 import { DatabaseSync } from "node:sqlite";
 import { BlobRef } from "../../domain/datastore_v3/blob_ref.ts";
 import type { Commit } from "../../domain/datastore_v3/commit.ts";
@@ -39,6 +40,7 @@ import {
 import {
   type PartitionKey,
   partitionOf,
+  RUN_PARTITION_RANGE,
 } from "../../domain/datastore_v3/partition_key.ts";
 import { CommitRejectedError } from "../../domain/datastore_v3/partition.ts";
 import { RecordKey } from "../../domain/datastore_v3/record_key.ts";
@@ -59,6 +61,7 @@ import { catalogNamesOfCommit } from "../../domain/datastore_v3/name_history_rep
 import {
   CommitsCompactedError,
   CommitStoreCorruptError,
+  type CompactionProgress,
   InvalidBasePageTokenError,
   ObservedDropRefusedError,
 } from "../../domain/datastore_v3/commit_store.ts";
@@ -67,7 +70,10 @@ import { metadata as fixtureMetadata } from "../../domain/datastore_v3/v3_test_h
 import {
   COMMIT_STORE_SCHEMA_VERSION,
   CommitStoreTruncateRefusedError,
+  type InstallFileStep,
   ObservedBaseStaging,
+  readDatastoreOwnerStrict,
+  RUN_PARTITIONS_SQL,
   SqliteCommitStore,
   type SqliteCommitStoreOptions,
   stopAutoCheckpointAt,
@@ -221,6 +227,32 @@ Deno.test("SqliteCommitStore.highWaterMark: is the compaction point once every c
   });
 });
 
+async function rowsWrittenByOneFold(live: number): Promise<number> {
+  let written = 0;
+  await withStore(async (store, path) => {
+    for (let seq = 1; seq <= live; seq++) {
+      await store.append(modelCommit(seq, [versionOp("n", seq)]));
+    }
+    await store.compactHistory(live);
+    await store.append(
+      modelCommit(live + 1, [versionOp("n", live + 1), deleteVersion("n", 1)]),
+    );
+    const [db] = storeConnectionsAt(path);
+    const changes = () =>
+      (db.prepare("SELECT total_changes() AS n").get() as { n: number }).n;
+    const before = changes();
+    await store.compactHistory(live + 1);
+    written = changes() - before;
+  });
+  return written;
+}
+
+Deno.test("SqliteCommitStore.compactHistory: folding a commit writes only the versions and catalog rows it changes, however many versions its name holds (swamp-club#4981)", async () => {
+  const small = await rowsWrittenByOneFold(20);
+  const large = await rowsWrittenByOneFold(200);
+  assertEquals(large, small);
+});
+
 Deno.test("stopAutoCheckpointAt: turns auto-checkpoint off on every open store at the path and on stores opened there later, never at another path (swamp-club#4679)", async () => {
   await withTempDir(async (dir) => {
     const path = join(dir, "commits.db");
@@ -299,6 +331,44 @@ Deno.test("SqliteCommitStore.compactHistory: never folds past its target, though
     assertEquals(report.point, 3);
     assertEquals(report.compacted, 3);
     assertEquals((await store.history()).storedCommits, 1 + extra);
+  });
+});
+
+async function basePages(store: SqliteCommitStore): Promise<unknown[]> {
+  const pages: unknown[] = [];
+  let after: string | undefined;
+  do {
+    const page = await store.readCompactedBase(after, 100);
+    pages.push({ ...page, next: undefined });
+    after = page.next;
+  } while (after !== undefined);
+  return pages;
+}
+
+Deno.test("SqliteCommitStore.compactHistory: a batch stopped in its second transaction keeps the first's fold, and the next compaction ends where one transaction does", async () => {
+  await withStore(async (whole) => {
+    await withStore(async (sliced) => {
+      for (let seq = 1; seq <= 4; seq++) {
+        await whole.append(await save(seq));
+        await sliced.append(await save(seq));
+      }
+      await whole.compactHistory(4);
+      let transactions = 0;
+      await assertRejects(() =>
+        sliced.compactHistory(4, {
+          sliceMs: 0,
+          beforeCommit: () => {
+            if (++transactions === 2) throw new Error("stopped");
+          },
+        })
+      );
+      assertEquals(await sliced.compactionPoint(), 1);
+      assertEquals((await sliced.history()).storedCommits, 3);
+      const report = await sliced.compactHistory(4, { sliceMs: 0 });
+      assertEquals(report.compacted, 3);
+      assertEquals(await sliced.compactionPoint(), 4);
+      assertEquals(await basePages(sliced), await basePages(whole));
+    });
   });
 });
 
@@ -499,6 +569,92 @@ Deno.test("SqliteCommitStore.truncateAfter: later appends continue each partitio
     assertEquals(
       (await store.readPartition("", modelPartition(), 3, 10)).length,
       1,
+    );
+  });
+});
+
+Deno.test("SqliteCommitStore.history: the head cursor is the last cursor issued, and neither a compaction folding every commit nor a truncation lowers it", async () => {
+  await withStore(async (store) => {
+    assertEquals(await store.history(), {
+      storedCommits: 0,
+      compactedThrough: 0,
+      headCursor: 0,
+    });
+    for (let seq = 1; seq <= 4; seq++) {
+      await store.append(leaseCommit(seq, 1));
+    }
+    assertEquals((await store.history()).headCursor, 4);
+    const mark = store.highWaterMark();
+    await store.append(leaseCommit(5, 1));
+    await store.append(leaseCommit(6, 1));
+    await store.truncateAfter(mark);
+    assertEquals(await store.history(), {
+      storedCommits: 4,
+      compactedThrough: 0,
+      headCursor: 6,
+    });
+    await store.compactHistory(4);
+    assertEquals(await store.history(), {
+      storedCommits: 0,
+      compactedThrough: 4,
+      headCursor: 6,
+    });
+    await store.append(leaseCommit(5, 1));
+    assertEquals((await store.history()).headCursor, 7);
+  });
+});
+
+Deno.test("SqliteCommitStore.storedCursorRange: spans the stored rows above the compaction point, not the head a truncation leaves behind", async () => {
+  await withStore(async (store) => {
+    assertEquals(await store.storedCursorRange(), { compactedThrough: 0 });
+    for (let seq = 1; seq <= 4; seq++) {
+      await store.append(leaseCommit(seq, 1));
+    }
+    const mark = store.highWaterMark();
+    await store.append(leaseCommit(5, 1));
+    await store.truncateAfter(mark);
+    assertEquals(await store.storedCursorRange(), {
+      oldest: 1,
+      newest: 4,
+      compactedThrough: 0,
+    });
+    assertEquals((await store.history()).headCursor, 5);
+    await store.compactHistory(2);
+    assertEquals(await store.storedCursorRange(), {
+      oldest: 3,
+      newest: 4,
+      compactedThrough: 2,
+    });
+  });
+});
+
+Deno.test("SqliteCommitStore.newestChanges: the newest commits above the compaction point, oldest first, a full page across cursor gaps", async () => {
+  await withStore(async (store) => {
+    await store.append(await save(1));
+    await store.append(await save(2));
+    const mark = store.highWaterMark();
+    await store.append(await save(3));
+    await store.truncateAfter(mark);
+    // a removed version number stays held, so the later ones are new
+    for (const [seq, version] of [[3, 5], [4, 6]]) {
+      await store.append(
+        modelCommit(
+          seq,
+          [await savePut("a", version), versionOp("a", version)],
+          {
+            fence: 1,
+          },
+        ),
+      );
+    }
+    assertEquals(
+      (await store.newestChanges(3)).map((c) => c.cursor),
+      [2, 4, 5],
+    );
+    await store.compactHistory(2);
+    assertEquals(
+      (await store.newestChanges(10)).map((c) => c.commit.seq),
+      [3, 4],
     );
   });
 });
@@ -748,6 +904,34 @@ Deno.test("SqliteCommitStore.dataHighWater: reads a partition another connection
   });
 });
 
+Deno.test("SqliteCommitStore.liveDataVersions: reads a partition another connection wrote", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "commits.db");
+    const reader = SqliteCommitStore.open(path);
+    const writer = SqliteCommitStore.open(path);
+    try {
+      await reader.append(await save(1));
+      assertEquals(await reader.liveDataVersions("", modelPartition(), "a"), [
+        1,
+      ]);
+      await writer.append(await save(2));
+      await writer.append(await save(3));
+      assertEquals(await reader.liveDataVersions("", modelPartition(), "a"), [
+        1,
+        2,
+        3,
+      ]);
+      assertEquals(
+        await reader.liveDataVersions("", modelPartition(), "b"),
+        [],
+      );
+    } finally {
+      await writer.close();
+      await reader.close();
+    }
+  });
+});
+
 Deno.test("SqliteCommitStore.recordSha256: reads a record's digest as the file holds it, after another connection wrote (swamp-club#4097)", async () => {
   await withTempDir(async (dir) => {
     const path = join(dir, "commits.db");
@@ -832,7 +1016,10 @@ function allTables(path: string): Record<string, unknown> {
     ).all() as { name: string }[]).map((row) => row.name);
     const rows: Record<string, unknown> = {};
     for (const table of tables) {
-      rows[table] = db.prepare(`SELECT * FROM "${table}" ORDER BY 1, 2`).all();
+      const columns = db.prepare(`PRAGMA table_info("${table}")`).all().length;
+      const order = Array.from({ length: columns }, (_, i) => i + 1).join(", ");
+      rows[table] = db.prepare(`SELECT * FROM "${table}" ORDER BY ${order}`)
+        .all();
     }
     return rows;
   } finally {
@@ -1463,6 +1650,43 @@ Deno.test("SqliteCommitStore.owner: a store from before owners migrates with non
     );
     // A swamp at schema 9 would write past a claim it cannot see.
     assertGreater(COMMIT_STORE_SCHEMA_VERSION, 9);
+  });
+});
+
+Deno.test("readDatastoreOwnerStrict: reads none for an absent file or a store from before owners, and the claim once one is made", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "commits.db");
+    assertEquals(readDatastoreOwnerStrict(path), undefined);
+    const store = SqliteCommitStore.open(path);
+    try {
+      assertEquals(readDatastoreOwnerStrict(path), undefined);
+      await store.claimOwner(1, owner());
+      // read while the writer still holds its connection open
+      assertEquals(
+        readDatastoreOwnerStrict(path)?.address,
+        "https://swamp.example.com",
+      );
+    } finally {
+      await store.close();
+    }
+    const db = new DatabaseSync(path);
+    try {
+      db.exec("DROP TABLE datastore_owner");
+    } finally {
+      db.close();
+    }
+    assertEquals(readDatastoreOwnerStrict(path), undefined);
+  });
+});
+
+Deno.test("readDatastoreOwnerStrict: a file that cannot be read as a store throws instead of reading no owner", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "commits.db");
+    await Deno.writeTextFile(
+      path,
+      "not a sqlite database, long enough to be read as one",
+    );
+    assertThrows(() => readDatastoreOwnerStrict(path));
   });
 });
 
@@ -2216,7 +2440,11 @@ Deno.test("SqliteCommitStore.readPartitionOfNames: holds exactly the page's comm
               : step.kind === "put"
               ? [await savePut(step.name, version)]
               : [deleteVersion(step.name, Math.max(1, version - 1))];
+            // a removed number is never recorded after, so saves go above it
             if (step.kind === "save") versions.set(step.name, version);
+            if (step.kind === "delete") {
+              versions.set(step.name, Math.max(version - 1, 1));
+            }
             await store.append(modelCommit(i + 1, ops, { fence: 1 }));
           }
           const names = new Set(chosen);
@@ -2353,6 +2581,56 @@ Deno.test("SqliteCommitStore.compactHistory: a budget spent inside a batch stops
   });
 });
 
+Deno.test("SqliteCommitStore.compactHistory: onBatch hears each committed batch's running totals, and the last matches the report", async () => {
+  await withStore(async (store) => {
+    await interleavedHistory(store);
+    const heard: CompactionProgress[] = [];
+    const report = await store.compactHistory(Number.MAX_SAFE_INTEGER, {
+      batchSize: 2,
+      onBatch: (totals) => heard.push(totals),
+    });
+    assertEquals(heard.map((t) => t.batches), [1, 2, 3]);
+    assertEquals(heard.map((t) => t.compacted), [2, 4, 6]);
+    assertEquals(heard.map((t) => t.point), [2, 4, 6]);
+    const last = heard.at(-1)!;
+    assertEquals(
+      {
+        point: last.point,
+        compacted: last.compacted,
+        batches: last.batches,
+        released: last.released,
+        partitions: last.partitions,
+      },
+      {
+        point: report.point,
+        compacted: report.compacted,
+        batches: report.batches,
+        released: report.released,
+        partitions: report.partitions,
+      },
+    );
+  });
+});
+
+Deno.test("SqliteCommitStore.compactHistory: a run stopped by its budget has told onBatch what its committed batches folded", async () => {
+  await withStore(async (store) => {
+    await interleavedHistory(store);
+    const heard: CompactionProgress[] = [];
+    await assertRejects(() =>
+      store.compactHistory(Number.MAX_SAFE_INTEGER, {
+        batchSize: 2,
+        signal: budgetOf(2),
+        onBatch: (totals) => heard.push(totals),
+      })
+    );
+    assertEquals(heard.at(-1)?.compacted, 2);
+    assertEquals(
+      heard.at(-1)?.point,
+      (await store.history()).compactedThrough,
+    );
+  });
+});
+
 Deno.test("SqliteCommitStore.compactHistory: budgeted runs each fold at least one batch, so a backlog still folds run by run (swamp-club#4702)", async () => {
   await withStore(async (store) => {
     await interleavedHistory(store);
@@ -2368,6 +2646,152 @@ Deno.test("SqliteCommitStore.compactHistory: budgeted runs each fold at least on
       });
     }
     assertEquals((await store.history()).compactedThrough, 6);
+  });
+});
+
+async function baseOf(store: SqliteCommitStore): Promise<unknown[]> {
+  const entries: unknown[] = [];
+  let after: string | undefined;
+  do {
+    const page = await store.readCompactedBase(after, 100);
+    entries.push(...page.entries.map((entry) => JSON.stringify(entry)));
+    after = page.next;
+  } while (after !== undefined);
+  return entries;
+}
+
+Deno.test("SqliteCommitStore.compactHistory: a batch whose rebuilds spend half its budget folds only rows of partitions it snapshotted, and the next batch rebuilds none of them (swamp-club#5375)", async () => {
+  await withStore(async (store) => {
+    await interleavedHistory(store);
+    const heard: CompactionProgress[] = [];
+    const report = await store.compactHistory(Number.MAX_SAFE_INTEGER, {
+      batchBudgetMs: 100,
+      batchElapsedMs: (phase) => phase === "rebuild" ? 100 : 0,
+      onBatch: (totals) => heard.push(totals),
+    });
+    assertEquals(heard.map((t) => t.compacted), [1, 6]);
+    assertEquals(heard.map((t) => t.partitions), [1, 2]);
+    assertEquals(
+      heard.map((t) => t.lastBatch && { ...t.lastBatch, durationMs: 0 }),
+      [
+        { durationMs: 0, folded: 1, rebuilds: 1, carried: 5 },
+        { durationMs: 0, folded: 5, rebuilds: 1, carried: 0 },
+      ],
+    );
+    assertEquals(report.point, 6);
+    await withStore(async (whole) => {
+      await interleavedHistory(whole);
+      await whole.compactHistory(Number.MAX_SAFE_INTEGER);
+      assertEquals(await baseOf(store), await baseOf(whole));
+    });
+  });
+});
+
+Deno.test("SqliteCommitStore.compactHistory: a batch whose fold spends its budget ends after the slice, and an append queued meanwhile lands before the next batch (swamp-club#5375)", async () => {
+  await withStore(async (store) => {
+    await interleavedHistory(store);
+    const heard: CompactionProgress[] = [];
+    let landed = false;
+    let append: Promise<unknown> | undefined;
+    const report = await store.compactHistory(6, {
+      batchBudgetMs: 100,
+      sliceMs: 0,
+      batchElapsedMs: (phase) => phase === "fold" ? 100 : 0,
+      onBatch: (totals) => {
+        if (totals.batches === 2) assertEquals(landed, true);
+        heard.push(totals);
+        append ??= store.append(leaseCommit(4, 1)).then(() => {
+          landed = true;
+        });
+      },
+    });
+    await append;
+    assertEquals(heard.map((t) => t.compacted), [1, 2, 3, 4, 5, 6]);
+    assertEquals(
+      heard.map((t) => t.lastBatch?.rebuilds),
+      [2, 0, 0, 0, 0, 0],
+    );
+    assertEquals(report.point, 6);
+    assertEquals(store.highWaterMark().cursor, 7);
+  });
+});
+
+Deno.test("SqliteCommitStore.compactHistory: a batch whose reads spend a quarter of its budget takes the rows read so far, at least one (swamp-club#5375)", async () => {
+  await withStore(async (store) => {
+    await interleavedHistory(store);
+    const heard: CompactionProgress[] = [];
+    await store.compactHistory(Number.MAX_SAFE_INTEGER, {
+      batchBudgetMs: 100,
+      batchElapsedMs: (phase) => phase === "read" ? 25 : 0,
+      onBatch: (totals) => heard.push(totals),
+    });
+    assertEquals(heard.map((t) => t.lastBatch?.folded), [1, 1, 1, 1, 1, 1]);
+    assertEquals((await store.history()).compactedThrough, 6);
+  });
+});
+
+Deno.test("SqliteCommitStore.compactHistory: the snapshots a batch writes count against its budget, so it stops rebuilding once they spent half (swamp-club#5375)", async () => {
+  await withStore(async (store, path) => {
+    await interleavedHistory(store);
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      const written = () =>
+        (db.prepare("SELECT COUNT(*) AS n FROM partition_snapshots").get() as {
+          n: number;
+        }).n;
+      const heard: CompactionProgress[] = [];
+      await store.compactHistory(Number.MAX_SAFE_INTEGER, {
+        batchBudgetMs: 100,
+        // each snapshot written costs 60 ms of a 100 ms budget
+        batchElapsedMs: (phase) => phase === "rebuild" ? written() * 60 : 0,
+        onBatch: (totals) => heard.push(totals),
+      });
+      assertEquals(heard[0].lastBatch?.rebuilds, 1);
+      assertEquals(heard[0].lastBatch?.folded, 1);
+      assertEquals((await store.history()).compactedThrough, 6);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+Deno.test("SqliteCommitStore.compactHistory: a run its budget stops while the fold budget cuts every batch still prunes compacted txnIds (swamp-club#5375)", async () => {
+  await withStore(async (store, path) => {
+    await interleavedHistory(store);
+    // two looks at the run budget: the first and second batches' starts
+    await assertRejects(() =>
+      store.compactHistory(6, {
+        batchBudgetMs: 100,
+        sliceMs: 0,
+        batchElapsedMs: (phase) => phase === "fold" ? 100 : 0,
+        signal: budgetOf(2),
+        pruneTxnsBefore: new Date(Date.now() + 60_000),
+      })
+    );
+    assertEquals((await store.history()).compactedThrough, 2);
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      // all but the compaction point's own commit's
+      assertEquals(
+        (db.prepare("SELECT COUNT(*) AS n FROM compacted_txns").get() as {
+          n: number;
+        }).n,
+        1,
+      );
+    } finally {
+      db.close();
+    }
+  });
+});
+
+Deno.test("SqliteCommitStore.compactHistory: refuses a negative batch budget", async () => {
+  await withStore(async (store) => {
+    await interleavedHistory(store);
+    await assertRejects(
+      () => store.compactHistory(6, { batchBudgetMs: -1 }),
+      Error,
+      "batchBudgetMs",
+    );
   });
 });
 
@@ -2390,7 +2814,7 @@ Deno.test("SqliteCommitStore.compactHistory: each base row a fold writes carries
         "SELECT version, changed_seq FROM base_versions ORDER BY version",
       )
         .map((row) => row.changed_seq),
-      [2, 2],
+      [1, 2],
     );
     assertEquals(rawRows(path, "SELECT * FROM base_removed"), []);
   });
@@ -2520,5 +2944,735 @@ Deno.test("SqliteCommitStore.compactHistory: pruning removals raises each partit
     });
     assertEquals(removed(), 0);
     assertEquals(horizon(), [3]);
+  });
+});
+
+const FUTURE = new Date(8_000_000_000_000);
+
+/** a loaded host outlasts the default budget, which leaves rows for the next fold */
+const UNHURRIED_MS = 600_000;
+
+const removedFiles = (path: string) =>
+  rawRows(
+    path,
+    "SELECT record_key FROM base_files WHERE present = 0 ORDER BY record_key",
+  ).map((r) => String(r.record_key));
+
+const presentFiles = (path: string) =>
+  rawRows(
+    path,
+    "SELECT record_key FROM base_files WHERE present = 1 ORDER BY record_key",
+  ).map((r) => String(r.record_key));
+
+Deno.test("SqliteCommitStore.compactHistory: a deleted file's row goes once its removal is past the retention, and not before (swamp-club#6427)", async () => {
+  await withStore(async (store, path) => {
+    await store.ensureBaseFilesRemovedIndex();
+    const at = (ms: number) => () => new Date(ms);
+    for (let seq = 1; seq <= 3; seq++) await store.append(await save(seq));
+    await store.append(modelCommit(4, [deleteVersion("a", 1)], { fence: 1 }));
+    await store.compactHistory(4, { clock: at(1_000) });
+    await store.append(modelCommit(5, [deleteVersion("a", 2)], { fence: 1 }));
+    await store.compactHistory(5, {
+      clock: at(2_000),
+      pruneRemovedBefore: new Date(500),
+      removedFilesSliceMs: UNHURRIED_MS,
+    });
+    assertEquals(removedFiles(path), [
+      dataKey("a", 1).toString(),
+      dataKey("a", 2).toString(),
+    ]);
+    await store.append(await save(6));
+    await store.compactHistory(6, {
+      clock: at(3_000),
+      pruneRemovedBefore: new Date(1_500),
+      removedFilesSliceMs: UNHURRIED_MS,
+    });
+    assertEquals(removedFiles(path), [dataKey("a", 2).toString()]);
+    await store.append(await save(7));
+    await store.compactHistory(7, {
+      clock: at(4_000),
+      pruneRemovedBefore: new Date(2_500),
+      removedFilesSliceMs: UNHURRIED_MS,
+    });
+    assertEquals(removedFiles(path), []);
+    assertEquals(
+      presentFiles(path),
+      [3, 6, 7].map((version) => dataKey("a", version).toString()),
+    );
+  });
+});
+
+/** one commit saving `count` versions, one deleting them all, folded */
+async function deletedVersions(
+  store: SqliteCommitStore,
+  count: number,
+): Promise<void> {
+  const versions = Array.from({ length: count }, (_, i) => i + 1);
+  await store.append(
+    modelCommit(
+      1,
+      await Promise.all(versions.map((version) => savePut("a", version))),
+      { fence: 1 },
+    ),
+  );
+  await store.append(
+    modelCommit(2, versions.map((version) => deleteVersion("a", version)), {
+      fence: 1,
+    }),
+  );
+  await store.compactHistory(2, { pruneRemovedBefore: FUTURE });
+}
+
+Deno.test("SqliteCommitStore.compactHistory: rows an older swamp left go a chunk a batch once the index is built, whether or not they carry a seq (swamp-club#6427)", async () => {
+  await withStore(async (store, path) => {
+    // without the index nothing expires and nothing fails
+    await deletedVersions(store, 1_100);
+    assertEquals(removedFiles(path).length, 1_100);
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(
+        "UPDATE base_files SET changed_seq = NULL WHERE record_key LIKE '%7/raw'",
+      );
+    } finally {
+      db.close();
+    }
+    assertEquals(await store.ensureBaseFilesRemovedIndex(), true);
+    const left: number[] = [];
+    for (let seq = 3; seq <= 6; seq++) {
+      await store.append(
+        modelCommit(seq, [await savePut("b", seq)], { fence: 1 }),
+      );
+      await store.compactHistory(seq, {
+        pruneRemovedBefore: FUTURE,
+        removedFilesSliceMs: 0,
+      });
+      left.push(removedFiles(path).length);
+    }
+    assertEquals(left, [600, 100, 0, 0]);
+    assertEquals(presentFiles(path).length, 4);
+  });
+});
+
+Deno.test("SqliteCommitStore.compactHistory: a batch whose budget ran out goes on at the next partition, and round to the first again (swamp-club#6427)", async () => {
+  await withStore(async (store, path) => {
+    await store.ensureBaseFilesRemovedIndex();
+    const ids = [1, 2, 3].map((n) => `${n}e2d3c4b-5a69-4878-9a6b-5c4d3e2f1a0b`);
+    const cursor = { seq: 0 };
+    const removeOne = async () => {
+      cursor.seq += 2;
+      for (const id of ids) {
+        const partition = partitionOf({ kind: "model", type: MODEL_TYPE, id });
+        const key = RecordKey.create(
+          `data/${MODEL_TYPE.normalized}/${id}/a/${cursor.seq}/raw`,
+        );
+        const intent = (kind: "data.save" | "data.delete") =>
+          createIntent({
+            kind,
+            name: "a",
+            version: cursor.seq,
+            model: modelRef(MODEL_TYPE, id),
+          });
+        const fields = { partition, fence: 1 };
+        await store.append(modelCommit(cursor.seq - 1, [
+          await putOp({ intent: intent("data.save"), key, inline: btoa("a") }),
+        ], { ...fields, txnId: `save-${id}-${cursor.seq}` }));
+        await store.append(modelCommit(cursor.seq, [
+          tombstoneOp({ intent: intent("data.delete"), key }),
+        ], { ...fields, txnId: `delete-${id}-${cursor.seq}` }));
+      }
+    };
+    const left: number[] = [];
+    const fold = async () => {
+      await store.compactHistory(store.lastCursor(), {
+        pruneRemovedBefore: FUTURE,
+        removedFilesSliceMs: 0,
+      });
+      left.push(removedFiles(path).length);
+    };
+    await removeOne();
+    await fold();
+    for (let seq = 1; seq <= 2; seq++) {
+      await store.append(await save(seq));
+      await fold();
+    }
+    assertEquals(left, [2, 1, 0]);
+    // the walk stands past the last partition, so one batch only turns it round
+    await removeOne();
+    await fold();
+    await store.append(await save(3));
+    await fold();
+    assertEquals(left.slice(3), [3, 2]);
+  });
+});
+
+Deno.test("SqliteCommitStore.compactHistory: a deleted definition's row stays while another partition still holds a record at its key (swamp-club#6427)", async () => {
+  await withStore(async (store, path) => {
+    await store.ensureBaseFilesRemovedIndex();
+    const key = RecordKey.create(
+      "config/models/aws/3f0e7d1c-2b4a-4c6d-8e9f-0a1b2c3d4e5f.yaml",
+    );
+    const commit = async (name: string, seq: number, put: boolean) => {
+      const definition = { kind: "model" as const, name };
+      await store.append(modelCommit(seq, [
+        put
+          ? await putOp({
+            intent: { kind: "definition.edit", definition },
+            key,
+            inline: btoa(name),
+          })
+          : tombstoneOp({
+            intent: { kind: "definition.delete", definition },
+            key,
+          }),
+      ], {
+        partition: partitionOf({
+          kind: "config",
+          definitionKind: "model",
+          name,
+        }),
+        fence: 1,
+        txnId: `${name}-${seq}`,
+      }));
+      await store.compactHistory(store.lastCursor(), {
+        pruneRemovedBefore: FUTURE,
+        removedFilesSliceMs: UNHURRIED_MS,
+      });
+    };
+    await commit("old", 1, true);
+    await commit("new", 1, true);
+    await commit("new", 2, false);
+    assertEquals(removedFiles(path), [key.toString()]);
+    await commit("old", 2, false);
+    assertEquals(removedFiles(path), []);
+  });
+});
+
+function grantLeaseCommit(seq: number): Commit {
+  return modelCommit(seq, [leaseOp({ holder: "serve", fence: 1 })], {
+    partition: partitionOf({
+      kind: "model",
+      type: ModelType.create("@swamp/grant"),
+      id: "2e3d4c5b-6a79-4888-9b7c-6d5e4f3a2b1c",
+    }),
+    fence: 1,
+    txnId: `grant-${seq}`,
+  });
+}
+
+Deno.test("SqliteCommitStore.authorityCursor: moves with a commit that changes what others are judged against, not with any other", async () => {
+  await withStore(async (store) => {
+    assertEquals(store.authorityCursor(), 0);
+    await store.append(await save(1));
+    assertEquals(store.authorityCursor(), 0);
+    await store.append(grantLeaseCommit(1));
+    const granted = store.lastCursor();
+    assertEquals(store.authorityCursor(), granted);
+    await store.append(await save(2));
+    assert(store.lastCursor() > granted);
+    assertEquals(store.authorityCursor(), granted);
+  });
+});
+
+Deno.test("SqliteCommitStore.authorityCursor: a store opened on history counts all of it", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "commits.db");
+    const first = SqliteCommitStore.open(path);
+    await first.append(await save(1));
+    await first.append(await save(2));
+    await first.close();
+    const reopened = SqliteCommitStore.open(path);
+    try {
+      assertEquals(reopened.authorityCursor(), reopened.lastCursor());
+      assert(reopened.lastCursor() > 0);
+    } finally {
+      await reopened.close();
+    }
+  });
+});
+
+Deno.test("SqliteCommitStore.partitionHeadCursor: names its last commit, or says it was never written", async () => {
+  await withStore(async (store) => {
+    assertEquals(store.partitionHeadCursor("", otherPartition()), "none");
+    await store.append(await save(1));
+    const [{ commit }] = await store.readPartition(
+      "",
+      (await save(1)).partition,
+      1,
+      1,
+    );
+    assertEquals(
+      store.partitionHeadCursor("", commit.partition),
+      store.lastCursor(),
+    );
+  });
+});
+
+Deno.test("SqliteCommitStore.runPartitionsOf: finds a run's partition by its id alone, per namespace", async () => {
+  await withStore(async (store) => {
+    const workflowId = "0b6c4bb4-9d61-4f0c-9a43-6f0c1f7b2a82";
+    const runId = "0b6c4bb4-9d61-4f0c-9a43-6f0c1f7b2a83";
+    const otherRunId = "0b6c4bb4-9d61-4f0c-9a43-6f0c1f7b2a84";
+    const run = partitionOf({ kind: "run", workflowId, runId });
+    const otherRun = partitionOf({
+      kind: "run",
+      workflowId,
+      runId: otherRunId,
+    });
+    const commits: ReadonlyArray<readonly [PartitionKey, string]> = [
+      [run, ""],
+      [otherRun, "acme"],
+    ];
+    for (const [partition, namespace] of commits) {
+      const identity = partition.identity;
+      if (identity.kind !== "run") throw new Error("not a run partition");
+      const start = await putOp({
+        intent: createIntent({
+          kind: "run-start.save",
+          run: { workflowId: identity.workflowId, runId: identity.runId },
+        }),
+        key: RecordKey.create(
+          `workflow-runs/${identity.workflowId}/starts/${identity.runId}/a`,
+        ),
+        inline: btoa("a"),
+      });
+      await store.append(
+        modelCommit(1, [start], { partition, namespace, fence: 1 }),
+      );
+    }
+    await store.append(await save(1));
+    assertEquals(
+      store.runPartitionsOf("", runId.toUpperCase()).map(String),
+      [run.toString()],
+    );
+    assertEquals(store.runPartitionsOf("acme", runId), []);
+    assertEquals(store.runPartitionsOf("", otherRunId), []);
+    assertEquals(
+      store.runPartitionsOf("acme", otherRunId).map(String),
+      [otherRun.toString()],
+    );
+  });
+});
+
+Deno.test("SqliteCommitStore.runPartitionsOf: reads a run's rows through the run-tail index, not every run's head", async () => {
+  await withStore(async (store, path) => {
+    const workflowId = "0b6c4bb4-9d61-4f0c-9a43-6f0c1f7b2a82";
+    let last = "";
+    for (let i = 0; i < 200; i++) {
+      const runId = crypto.randomUUID();
+      last = runId;
+      const start = await putOp({
+        intent: createIntent({
+          kind: "run-start.save",
+          run: { workflowId, runId },
+        }),
+        key: RecordKey.create(`workflow-runs/${workflowId}/starts/${runId}/a`),
+        inline: btoa("a"),
+      });
+      await store.append(
+        modelCommit(1, [start], {
+          partition: partitionOf({ kind: "run", workflowId, runId }),
+          fence: 1,
+          txnId: `run-${i}`,
+        }),
+      );
+    }
+    assertEquals(store.runPartitionsOf("", last).length, 1);
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      const plan = db.prepare(`EXPLAIN QUERY PLAN ${RUN_PARTITIONS_SQL}`).all(
+        "",
+        last,
+        RUN_PARTITION_RANGE.from,
+        RUN_PARTITION_RANGE.to,
+      ) as { detail: string }[];
+      // a search keyed on the run id's tail, never a range over every run
+      assertEquals(plan.length, 1);
+      assertStringIncludes(
+        plan[0].detail,
+        "partition_heads_by_tail (namespace=? AND <expr>=?",
+      );
+    } finally {
+      db.close();
+    }
+  });
+});
+
+Deno.test("SqliteCommitStore.open: the run-tail index is made without raising the schema, so an older swamp still opens a shared commits.db", async () => {
+  await withStore((_store, path) => {
+    const indexes = rawRows(
+      path,
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'partition_heads_by_tail'",
+    );
+    assertEquals(indexes.length, 1);
+    // the version main's swamp writes: every checkout of a filesystem
+    // datastore shares this file, so no checkout may move it on alone
+    assertEquals(COMMIT_STORE_SCHEMA_VERSION, 14);
+    assertEquals(
+      rawRows(path, "PRAGMA user_version")[0].user_version,
+      14,
+    );
+    return Promise.resolve();
+  });
+});
+
+Deno.test("SqliteCommitStore.setBatchReadRefused: a refused batch read is remembered per namespace until cleared, and refused once closed (swamp-club#5489)", async () => {
+  await withTempDir(async (dir) => {
+    const store = SqliteCommitStore.open(join(dir, "commits.db"), {
+      follower: true,
+    });
+    assertEquals(await store.batchReadRefused("ns"), false);
+    await store.setBatchReadRefused("ns", true);
+    await store.setBatchReadRefused("ns", true);
+    assertEquals(await store.batchReadRefused("ns"), true);
+    assertEquals(await store.batchReadRefused("other"), false);
+    await store.setBatchReadRefused("ns", false);
+    assertEquals(await store.batchReadRefused("ns"), false);
+    await store.close();
+    await assertRejects(() => store.batchReadRefused("ns"));
+    await assertRejects(() => store.setBatchReadRefused("ns", true));
+  });
+});
+
+Deno.test("SqliteCommitStore.open: the refused-batch table is made without raising the schema, on a schema-14 file that lacks it (swamp-club#5489)", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "commits.db");
+    await SqliteCommitStore.open(path).close();
+    const db = new DatabaseSync(path);
+    try {
+      db.exec("DROP TABLE follow_batch_refused");
+    } finally {
+      db.close();
+    }
+    const store = SqliteCommitStore.open(path);
+    try {
+      await store.setBatchReadRefused("", true);
+      assertEquals(await store.batchReadRefused(""), true);
+    } finally {
+      await store.close();
+    }
+    assertEquals(rawRows(path, "PRAGMA user_version")[0].user_version, 14);
+  });
+});
+
+Deno.test("SqliteCommitStore.installObservedBase: a copy holding nothing takes the staged base whole by rename, and reads it back", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "commits.db");
+    const store = SqliteCommitStore.open(path, { follower: true });
+    try {
+      const logId = store.logId();
+      const staging = await stageBase(dir, 7, [{ name: "a", highWater: 9 }], [
+        3,
+      ]);
+      let method;
+      try {
+        method = await store.installObservedBase(staging, 4);
+      } finally {
+        staging.close();
+      }
+      assertEquals(
+        method,
+        Deno.build.os === "windows" ? "rows" : "rename",
+      );
+      assertEquals(store.logId(), logId);
+      assertEquals(await store.compactionPoint(), 4);
+      const page = await store.readCompactedBase(undefined, 100);
+      assertEquals(page.entries.some((entry) => entry.kind === "record"), true);
+    } finally {
+      await store.close();
+    }
+  });
+});
+
+Deno.test("SqliteCommitStore.installObservedBase: a copy that holds a commit keeps the row copy", async () => {
+  await withTempDir(async (dir) => {
+    const store = SqliteCommitStore.open(join(dir, "commits.db"), {
+      follower: true,
+    });
+    try {
+      await store.append(await save(1));
+      const staging = await stageBase(dir, 7, [{ name: "a", highWater: 9 }]);
+      try {
+        assertEquals(await store.installObservedBase(staging, 4), "rows");
+      } finally {
+        staging.close();
+      }
+    } finally {
+      await store.close();
+    }
+  });
+});
+
+Deno.test("SqliteCommitStore.installObservedBase: another connection to the copy, as a racing command holds one, keeps the row copy", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "commits.db");
+    const store = SqliteCommitStore.open(path, { follower: true });
+    const racer = SqliteCommitStore.open(path, { follower: true });
+    try {
+      const staging = await stageBase(dir, 7, [{ name: "a", highWater: 9 }]);
+      try {
+        assertEquals(await store.installObservedBase(staging, 4), "rows");
+      } finally {
+        staging.close();
+      }
+      assertEquals(await racer.compactionPoint(), 4);
+    } finally {
+      await racer.close();
+      await store.close();
+    }
+  });
+});
+
+function stagingTables(path: string): string[] {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    return (db.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('staging_progress', 'staging_partitions') ORDER BY name",
+    ).all() as { name: string }[]).map((row) => row.name);
+  } finally {
+    db.close();
+  }
+}
+
+Deno.test({
+  name:
+    "SqliteCommitStore.installObservedBase: a rename install leaves none of the staging file's own tables in the copy",
+  ignore: Deno.build.os === "windows",
+  async fn() {
+    await withTempDir(async (dir) => {
+      const path = join(dir, "commits.db");
+      const store = SqliteCommitStore.open(path, { follower: true });
+      const staging = await stageBase(dir, 7, [{ name: "a", highWater: 9 }]);
+      try {
+        assertEquals(stagingTables(staging.path).length > 0, true);
+        assertEquals(await store.installObservedBase(staging, 4), "rename");
+      } finally {
+        staging.close();
+        await store.close();
+      }
+      assertEquals(stagingTables(path), []);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "SqliteCommitStore.installObservedBase: a commit another process lands after the staging is finished keeps the row copy",
+  ignore: Deno.build.os === "windows",
+  async fn() {
+    await withTempDir(async (dir) => {
+      const source = join(dir, "source.db");
+      const writer = SqliteCommitStore.open(source);
+      await writer.append(await save(1));
+      await writer.close();
+      const reader = new DatabaseSync(source, { readOnly: true });
+      const row = reader.prepare("SELECT * FROM commits").get() as Record<
+        string,
+        string | number | Uint8Array | null
+      >;
+      reader.close();
+
+      const path = join(dir, "commits.db");
+      let landed = false;
+      const store = SqliteCommitStore.open(path, {
+        follower: true,
+        // after finish, before the exclusive hold: as another process's write
+        installFault: (step) => {
+          if (step !== "prepare") return;
+          const other = new DatabaseSync(path);
+          try {
+            const columns = Object.keys(row);
+            other.prepare(
+              `INSERT INTO commits (${columns.join(", ")}) VALUES (${
+                columns.map(() => "?").join(", ")
+              })`,
+            ).run(...columns.map((column) => row[column]));
+          } finally {
+            other.close();
+          }
+          landed = true;
+        },
+      });
+      const staging = await stageBase(dir, 7, [{ name: "a", highWater: 9 }]);
+      try {
+        assertEquals(await store.installObservedBase(staging, 4), "rows");
+        assertEquals(landed, true);
+        assertEquals(await store.compactionPoint(), 4);
+      } finally {
+        staging.close();
+        await store.close();
+      }
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "SqliteCommitStore.installObservedBase: a fault at any install step leaves the empty copy or the staged base whole, and the next command installs or reads it",
+  ignore: Deno.build.os === "windows",
+  async fn() {
+    const steps: readonly InstallFileStep[] = [
+      "prepare",
+      "close",
+      "rename",
+      "sync",
+      "reopen",
+    ];
+    await withTempDir(async (dir) => {
+      for (const step of steps) {
+        const path = join(dir, `${step}.db`);
+        const store = SqliteCommitStore.open(path, {
+          follower: true,
+          installFault: (at) => {
+            if (at === step) throw new Error(`fault at ${at}`);
+          },
+        });
+        await Deno.mkdir(join(dir, step));
+        const staging = await stageBase(join(dir, step), 7, [{
+          name: "a",
+          highWater: 9,
+        }]);
+        let outcome: string;
+        try {
+          outcome = await store.installObservedBase(staging, 4);
+        } catch (error) {
+          outcome = (error as Error).message;
+        } finally {
+          staging.close();
+        }
+        const closedByFault = store.closed;
+        await store.close();
+        assertEquals(storeConnectionsAt(path).length, 0, step);
+        const expected = {
+          prepare: ["fault at prepare", false],
+          close: ["fault at close", true],
+          rename: ["rows", false],
+          sync: ["fault at sync", true],
+          reopen: ["fault at reopen", true],
+        }[step];
+        assertEquals([outcome, closedByFault], expected, step);
+
+        const next = SqliteCommitStore.open(path, { follower: true });
+        try {
+          if (await next.compactionPoint() === 0) {
+            await Deno.mkdir(join(dir, `${step}-again`));
+            const again = await stageBase(join(dir, `${step}-again`), 7, [{
+              name: "a",
+              highWater: 9,
+            }]);
+            try {
+              await next.installObservedBase(again, 4);
+            } finally {
+              again.close();
+            }
+          }
+          assertEquals(await next.compactionPoint(), 4, step);
+          const page = await next.readCompactedBase(undefined, 100);
+          assertEquals(
+            page.entries.some((entry) => entry.kind === "record"),
+            true,
+            step,
+          );
+        } finally {
+          await next.close();
+        }
+        assertEquals(stagingTables(path), [], step);
+      }
+    });
+  },
+});
+
+Deno.test("SqliteCommitStore.baseDefinitionRecords: gives what a compaction folded of each definition's files, and nothing of other partitions", async () => {
+  await withStore(async (store) => {
+    const id = "00000000-0000-4000-8000-000000000001";
+    const partition = partitionOf({ kind: "definition", id });
+    const key = RecordKey.create(`auto-definitions/test/${id}.yaml`);
+    const inline = btoa(`name: "@acme/a"`);
+    await store.append(modelCommit(1, [
+      await putOp({
+        intent: createIntent({
+          kind: "auto-definition.save",
+          autoDefinition: { id },
+        }),
+        key,
+        inline,
+      }),
+    ], { partition, txnId: "definition" }));
+    await store.append(modelCommit(1, [await savePut("a", 1)]));
+    const read = () => store.baseDefinitionRecords("", [partition.toString()]);
+    assertEquals(read(), []);
+    await store.compactHistory(Number.MAX_SAFE_INTEGER);
+    assertEquals(
+      read().map((row) => ({ ...row })),
+      [{
+        partition: partition.toString(),
+        key: key.toString(),
+        inline,
+        blob: null,
+      }],
+    );
+  });
+});
+
+Deno.test("SqliteCommitStore.definitionOpsAfter: gives each op past the seq asked for, with content only for a file named by an id", async () => {
+  await withStore(async (store, path) => {
+    const [named, byId, other] = [1, 2, 3].map((n) =>
+      `00000000-0000-4000-8000-00000000000${n}`
+    );
+    const partition = (id: string) => partitionOf({ kind: "definition", id });
+    const intent = (kind: string, id: string) =>
+      createIntent({ kind, autoDefinition: { id } });
+    const file = (name: string) =>
+      RecordKey.create(`auto-definitions/test/${name}.yaml`);
+    const save = async (seq: number, id: string, name: string) =>
+      await store.append(modelCommit(seq, [
+        await putOp({
+          intent: intent("auto-definition.save", id),
+          key: file(name),
+          inline: btoa(`name: ${name}`),
+        }),
+      ], { partition: partition(id), txnId: `${id}-${seq}` }));
+    await save(1, named, "a");
+    await save(2, named, "b");
+    await store.append(modelCommit(3, [
+      tombstoneOp({
+        intent: intent("auto-definition.delete", named),
+        key: file("b"),
+      }),
+    ], { partition: partition(named), txnId: "gone" }));
+    await save(1, byId, byId);
+    await save(1, other, "not-asked-for");
+    const read = () =>
+      store.definitionOpsAfter("", [
+        { partition: partition(named).toString(), seq: 1 },
+        { partition: partition(byId).toString(), seq: 0 },
+      ]).map((row) => ({ ...row }));
+    const saved = {
+      partition: partition(byId).toString(),
+      seq: 1,
+      kind: "put",
+      key: file(byId).toString(),
+      inline: btoa(`name: ${byId}`),
+      blob: null,
+    };
+    const at = {
+      partition: partition(named).toString(),
+      inline: null,
+      blob: null,
+    };
+    const key = file("b").toString();
+    assertEquals(read(), [
+      { ...at, seq: 2, kind: "put", key },
+      { ...at, seq: 3, kind: "tombstone", key },
+      saved,
+    ]);
+
+    const db = new DatabaseSync(path);
+    db.prepare("UPDATE commits SET body = 'damaged' WHERE seq = 2").run();
+    db.close();
+    assertEquals(read(), [
+      { ...at, seq: 2, kind: null, key: null },
+      { ...at, seq: 3, kind: "tombstone", key },
+      saved,
+    ]);
   });
 });

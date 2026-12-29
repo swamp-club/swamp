@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { WorkerListReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
@@ -49,7 +50,7 @@ export const workerListCommand = withRemoteOptions(
   new Command()
     .name("list")
     .description(
-      "List workers in the pool: status, labels, platform, and last seen",
+      "List workers in the pool: status, event sources, labels, platform, and last seen",
     )
     .example("List connected workers", "swamp worker list")
     .example("Include disconnected workers", "swamp worker list --all")
@@ -77,6 +78,7 @@ export const workerListCommand = withRemoteOptions(
         type: "worker.list",
         payload: { showAll },
       },
+      WorkerListReplySchema,
     );
     renderWorkerList(
       response.data as unknown as WorkerListData,
@@ -91,7 +93,10 @@ export const workerListCommand = withRemoteOptions(
   });
 
   const libCtx = createLibSwampContext({ logger: cliCtx.logger });
-  const deps = createWorkerListDeps(repoContext.dataQueryService);
+  const deps = createWorkerListDeps(
+    repoContext.dataQueryService,
+    repoContext.definitionRepo,
+  );
 
   await consumeStream(
     workerList(libCtx, deps, {

@@ -101,6 +101,8 @@ export const FRAME_TOO_LARGE = "frame_too_large";
 
 export interface RpcChannelOptions {
   maxFrameBytes?: number;
+  /** for a call that names no limit; defaults to DEFAULT_CALL_TIMEOUT_MS */
+  callTimeoutMs?: number;
 }
 
 type SendOutcome =
@@ -137,11 +139,13 @@ export class RpcChannel {
   readonly #pending = new Map<string, PendingCall>();
   readonly #inflight = new Map<string, AbortController>();
   readonly #maxFrameBytes: number;
+  readonly #callTimeoutMs: number;
   #closed = false;
 
   constructor(transport: RpcTransport, options?: RpcChannelOptions) {
     this.#transport = transport;
     this.#maxFrameBytes = options?.maxFrameBytes ?? MAX_RPC_FRAME_BYTES;
+    this.#callTimeoutMs = options?.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
   }
 
   /** Register the handler for an inbound method. Last registration wins. */
@@ -163,7 +167,7 @@ export class RpcChannel {
       "swamp.rpc.operation": observedRpcOperation(method),
     });
     const timeoutMs = options?.timeoutMs === undefined
-      ? DEFAULT_CALL_TIMEOUT_MS
+      ? this.#callTimeoutMs
       : options.timeoutMs;
 
     return new Promise<T>((resolve, reject) => {

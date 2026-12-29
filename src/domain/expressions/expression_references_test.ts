@@ -371,21 +371,49 @@ function syncReads(cel: string) {
       [name, read],
     ) => [name, {
       resource: read.resource,
+      allResources: read.allResources,
+      resourceSpecs: [...read.resourceSpecs].sort(),
+      resourceInstances: Object.fromEntries(
+        [...read.resourceInstances].sort(([a], [b]) => a.localeCompare(b))
+          .map(([spec, instances]) => [spec, [...instances].sort()]),
+      ),
       allFiles: read.allFiles,
       fileSpecs: [...read.fileSpecs].sort(),
     }]),
   );
 }
 
-const RESOURCE_ONLY = { resource: true, allFiles: false, fileSpecs: [] };
-const FILES_ONLY = { resource: false, allFiles: true, fileSpecs: [] };
-const BOTH = { resource: true, allFiles: true, fileSpecs: [] };
+const NO_RESOURCE = {
+  resource: false,
+  allResources: false,
+  resourceSpecs: [],
+  resourceInstances: {},
+};
+const ALL_RESOURCES = { ...NO_RESOURCE, resource: true, allResources: true };
+const RESOURCE_ONLY = { ...ALL_RESOURCES, allFiles: false, fileSpecs: [] };
+const FILES_ONLY = { ...NO_RESOURCE, allFiles: true, fileSpecs: [] };
+const BOTH = { ...ALL_RESOURCES, allFiles: true, fileSpecs: [] };
+
+function narrowed(
+  resourceSpecs: string[],
+  resourceInstances: Record<string, string[]>,
+) {
+  return {
+    resource: true,
+    allResources: false,
+    resourceSpecs,
+    resourceInstances,
+    allFiles: false,
+    fileSpecs: [],
+  };
+}
 
 Deno.test("analyzeExpression: syncDataReads records model map resource and file reads", () => {
   assertEquals(
     syncReads("model.vpc.resource.state.main.attributes.vpcId"),
-    { vpc: RESOURCE_ONLY },
+    { vpc: narrowed([], { state: ["main"] }) },
   );
+  assertEquals(syncReads("model.vpc.resource"), { vpc: RESOURCE_ONLY });
   assertEquals(syncReads("model.vpc.file.log.main.path"), {
     vpc: FILES_ONLY,
   });
@@ -395,11 +423,11 @@ Deno.test("analyzeExpression: syncDataReads records model map resource and file 
 Deno.test("analyzeExpression: syncDataReads sees bracket, hyphenated, id and aliased forms", () => {
   assertEquals(
     syncReads('model["vpc"].resource.state.main.attributes.vpcId'),
-    { vpc: RESOURCE_ONLY },
+    { vpc: narrowed([], { state: ["main"] }) },
   );
   assertEquals(
     syncReads("model.web-1a.resource.state.main.attributes.x"),
-    { "web-1a": RESOURCE_ONLY },
+    { "web-1a": narrowed([], { state: ["main"] }) },
   );
   const id = "3f2c6a8e-9b1d-4c7e-8f0a-1b2c3d4e5f60";
   assertEquals(syncReads(`model["${id}"].resource`), {
@@ -411,9 +439,76 @@ Deno.test("analyzeExpression: syncDataReads sees bracket, hyphenated, id and ali
   );
 });
 
+Deno.test("analyzeExpression: syncDataReads narrows a literal resource spec and instance", () => {
+  const blob0 = narrowed([], { blob: ["blob-0"] });
+  for (
+    const cel of [
+      'model.big.resource.blob["blob-0"].attributes',
+      'model["big"].resource["blob"]["blob-0"].attributes',
+      'model.big["resource"].blob["blob-0"]',
+      'model.big.resource.?blob[?"blob-0"].attributes',
+      'model.big.resource.blob["blob-0"].attributes.x == 1',
+    ]
+  ) {
+    assertEquals(syncReads(cel), { big: blob0 }, cel);
+  }
+  const id = "3f2c6a8e-9b1d-4c7e-8f0a-1b2c3d4e5f60";
+  assertEquals(syncReads(`model["${id}"].resource.blob["blob-0"]`), {
+    [id]: blob0,
+  });
+  for (
+    const cel of [
+      "model.big.resource.blob",
+      "model.big.resource.blob[self.instance]",
+      "model.big.resource.blob.size()",
+      "has(model.big.resource.blob)",
+      '"blob-0" in model.big.resource.blob',
+      "model.big.resource.blob.exists(k, k == self.instance)",
+    ]
+  ) {
+    assertEquals(syncReads(cel), { big: narrowed(["blob"], {}) }, cel);
+  }
+  assertEquals(
+    syncReads("model.resource.resource.resource.resource"),
+    { resource: narrowed([], { resource: ["resource"] }) },
+  );
+});
+
+Deno.test("analyzeExpression: syncDataReads reads the whole resource map for any other use", () => {
+  for (
+    const cel of [
+      "model.big.resource[self.spec].main",
+      "model.big.resource[self.spec][self.instance]",
+      "model.big.resource.size()",
+      "cel.bind(r, model.big.resource, r.blob.main)",
+      "model.big.resource.exists(s, s == 'blob')",
+      "model.big",
+      "model.big.resource.blob.main + model.big.resource",
+    ]
+  ) {
+    assertEquals(syncReads(cel).big?.allResources, true, cel);
+  }
+  assertEquals(
+    syncReads(
+      'model.big.resource.blob["blob-0"] + model.big.resource.blob["blob-1"] + model.big.resource.state + model.big.file.log',
+    ),
+    {
+      big: {
+        ...narrowed(["state"], { blob: ["blob-0", "blob-1"] }),
+        allFiles: true,
+      },
+    },
+  );
+  const computedModel = analyzeExpression(
+    'model[self.name].resource.blob["blob-0"]',
+  );
+  assertEquals(computedModel.dataWide, true);
+  assertEquals(computedModel.syncDataReads.size, 0);
+});
+
 Deno.test("analyzeExpression: syncDataReads records file.contents by spec", () => {
   assertEquals(syncReads('file.contents("vpc", "log")'), {
-    vpc: { resource: false, allFiles: false, fileSpecs: ["log"] },
+    vpc: { ...NO_RESOURCE, allFiles: false, fileSpecs: ["log"] },
   });
   assertEquals(syncReads('file.contents("vpc", self.spec)'), {
     vpc: FILES_ONLY,

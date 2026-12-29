@@ -26,6 +26,7 @@
 import { loginHintFor } from "../auth/workspace_sign_in_notes.ts";
 import {
   COMMIT_MAY_LAND_CODE,
+  type ReasonWithoutOutcome,
 } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
 import { CommitsCompactedError } from "../../domain/datastore_v3/commit_store.ts";
 import {
@@ -55,10 +56,12 @@ export type ServeRequestSent = "never" | "maybe";
  * "maybe" means it may have reached serve. Nothing goes around serve to the
  * datastore's storage, which is never reached another way
  */
-export class ServeUnreachableError extends UserError {
+export class ServeUnreachableError extends UserError
+  implements ReasonWithoutOutcome {
   declare readonly code:
     | typeof V3_SERVE_UNREACHABLE_CODE
     | typeof LEASE_LAPSED_CODE;
+  readonly reasonWithoutOutcome: string;
 
   constructor(
     readonly serveUrl: string,
@@ -96,6 +99,11 @@ export class ServeUnreachableError extends UserError {
     );
     this.name = "ServeUnreachableError";
     this.cause = cause;
+    this.reasonWithoutOutcome = lapsed !== undefined
+      ? `this command's lease on ${lapsed.lease} at serve lapsed unrenewed`
+      : sent === "never"
+      ? `swamp could not reach serve at ${serveUrl} (${reason})`
+      : `swamp lost its connection to serve at ${serveUrl} (${reason})`;
   }
 }
 
@@ -139,20 +147,24 @@ function formatRequestBytes(bytes: number): string {
 }
 
 /**
- * a read in a checkout that never read from serve, while serve is unreachable:
- * its copy is empty, so an empty answer would look like an empty datastore.
- * Exits 75
+ * a read in a checkout whose first read of the datastore from serve never
+ * finished, while serve does not answer: its copy holds nothing or only a part,
+ * which would look like the whole datastore. Exits 75
  */
 export class ServeNeverReadError extends UserError {
   declare readonly code: typeof V3_SERVE_UNREACHABLE_CODE;
 
   constructor(readonly serveUrl: string, cause: unknown) {
     const reason = cause instanceof Error ? cause.message : String(cause);
+    const unfinished = `this checkout has not finished its first read of ` +
+      `this datastore from serve, so there is nothing complete to show`;
     super(
-      `Swamp could not reach serve at ${serveUrl} (${reason}), and this ` +
-        `checkout has not read this datastore from serve yet, so there is ` +
-        `nothing local to show. Run the command again once serve is ` +
-        `reachable.`,
+      cause instanceof Error && cause.name === "TimeoutError"
+        ? `Serve at ${serveUrl} did not answer in time (${reason}), and ` +
+          `${unfinished}. Serve may be busy or stopped. Run the command ` +
+          `again: the read continues where it stopped.`
+        : `Swamp could not reach serve at ${serveUrl} (${reason}), and ` +
+          `${unfinished}. Run the command again once serve is reachable.`,
       V3_SERVE_UNREACHABLE_CODE,
     );
     this.name = "ServeNeverReadError";
@@ -304,10 +316,34 @@ export class ServeUpstreamError extends UserError {
   }
 }
 
+/** serve answers alike for a partition that is not there and one withheld */
+export class ServePartitionUnreadableError extends ServeUpstreamError {
+  constructor(
+    code: string,
+    readonly partition: string,
+    readonly serveMessage: string,
+  ) {
+    super(
+      404,
+      code,
+      `This checkout cannot read partition ${partition} at serve: ${serveMessage}`,
+    );
+    this.name = "ServePartitionUnreadableError";
+  }
+}
+
 export class ServeAuthFailedError extends ServeUpstreamError {
   constructor(readonly serveUrl: string, readonly serveMessage: string) {
     super(401, "unauthorized", loginHintFor(serveUrl));
     this.name = "ServeAuthFailedError";
+  }
+}
+
+/** `landedSeq` absent from a serve that predates it */
+export class ServeTxnIdReusedError extends ServeUpstreamError {
+  constructor(message: string, readonly landedSeq?: number) {
+    super(409, "txn_id_reused", message);
+    this.name = "ServeTxnIdReusedError";
   }
 }
 
@@ -346,8 +382,13 @@ export class ServePreconditionFailedError extends CommitRejectedError {
 export class ServeCommitRejectedError extends CommitRejectedError {
   readonly status = 409;
 
-  constructor(reason: CommitRejection, readonly code: string, message: string) {
-    super(reason, message);
+  constructor(
+    reason: CommitRejection,
+    readonly code: string,
+    message: string,
+    key?: RecordKey,
+  ) {
+    super(reason, message, key);
     this.name = "ServeCommitRejectedError";
   }
 }
@@ -462,6 +503,7 @@ const COMMIT_REJECTIONS: Readonly<Record<CommitRejection, true>> = {
   "partition-mismatch": true,
   "seq-gap": true,
   "stale-fence": true,
+  "name-taken": true,
   "stale-lease": true,
   "lease-lost": true,
   "unfenced": true,
@@ -512,6 +554,9 @@ export function serveErrorFromReply(
   const seq = seqField(fields, "seq");
   if (status === 401) return new ServeAuthFailedError(serveUrl, message);
   if (status === 409) {
+    if (code === "txn_id_reused") {
+      return new ServeTxnIdReusedError(message, seq);
+    }
     if (code === "stale_seq" && seq !== undefined) {
       return new ServeStaleSeqError(seq, message);
     }
@@ -536,7 +581,12 @@ export function serveErrorFromReply(
     if (code?.startsWith("commit_")) {
       const reason = code.slice("commit_".length);
       if (isCommitRejection(reason)) {
-        return new ServeCommitRejectedError(reason, code, message);
+        return new ServeCommitRejectedError(
+          reason,
+          code,
+          message,
+          key === undefined ? undefined : recordKeyOrUndefined(key),
+        );
       }
     }
   }

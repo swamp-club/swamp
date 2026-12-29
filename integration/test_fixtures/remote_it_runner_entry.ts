@@ -19,8 +19,11 @@
 
 import "../../src/domain/models/models.ts";
 import "../remote_execution_test_model.ts";
+import "../remote_run_model_test_models.ts";
 import { initializeLogging } from "../../src/infrastructure/logging/logger.ts";
 import { runDispatchRunner } from "../../src/worker/exec_dispatch.ts";
+import { runSourceRunner } from "../../src/worker/exec_source.ts";
+import { EVENT_SOURCE_FLAG } from "../../src/worker/runner_protocol.ts";
 
 const encoder = new TextEncoder();
 const write = (line: string) => {
@@ -41,7 +44,14 @@ await initializeLogging({
   stderrOnly: true,
 });
 
-await runDispatchRunner(Deno.stdin.readable, Deno.stdout.writable);
+if (Deno.args.includes(EVENT_SOURCE_FLAG)) {
+  await runSourceRunner(Deno.stdin.readable, Deno.stdout.writable, {
+    exit: Deno.exit,
+    keepGuards: true,
+  });
+} else {
+  await runDispatchRunner(Deno.stdin.readable, Deno.stdout.writable);
+}
 // The runner returns once its result frame is flushed; the open stdin reader
 // would otherwise keep this process alive.
 Deno.exit(0);

@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { errorPaths, markErrorPaths, UserError } from "../domain/errors.ts";
+import type { UnreadableFilesText } from "./unreadable_definitions.ts";
 import {
   carryModelWording,
   markModelWording,
@@ -96,18 +97,33 @@ export function wordedSwampError(
   code: string,
   worded: WordedText,
   details?: unknown,
+  cause?: Error,
 ): SwampError {
-  const error: SwampError = details === undefined
-    ? { code, message: worded.text }
-    : { code, message: worded.text, details };
+  const error: SwampError = {
+    code,
+    message: worded.text,
+    ...(details === undefined ? {} : { details }),
+    ...(cause === undefined ? {} : { cause }),
+  };
   return markModelWording(error, worded.modelText);
 }
 
-export function behaviorNotFound(idOrName: string): SwampError {
+export function behaviorNotFound(
+  idOrName: string,
+  modelType?: string,
+): SwampError {
   return wordedSwampError(
     "not_found",
-    wordedText((w) => `${w.Noun} not found: ${idOrName}`),
-    { entityType: "Model", idOrName },
+    modelType === undefined
+      ? wordedText((w) => `${w.Noun} not found: ${idOrName}`)
+      : wordedText((w) =>
+        `${w.Noun} not found: ${idOrName} of type ${modelType}`
+      ),
+    {
+      entityType: "Model",
+      idOrName,
+      ...(modelType !== undefined && { modelType }),
+    },
   );
 }
 
@@ -124,6 +140,68 @@ export function ambiguousBehavior(
       `instead of the name.`
     ),
     { name, owners: owners.map((o) => ({ ...o })) },
+  );
+}
+
+export function ambiguousBehaviorType(
+  name: string,
+  owners: readonly { modelType: string; modelId: string }[],
+): SwampError {
+  const types = owners.map((o) => o.modelType).join(", ");
+  return wordedSwampError(
+    "validation_failed",
+    wordedText((w) =>
+      `${w.Noun}s of several types are named ${name} (${types}). Pass ` +
+      "--behavior-type (modelType on serve's data requests) to choose one."
+    ),
+    { name, owners: owners.map((o) => ({ ...o })) },
+  );
+}
+
+export function behaviorOrphaned(
+  idOrName: string,
+  owners: readonly { modelType: string; modelId: string; modelName: string }[],
+  // reconnect refuses a v3 datastore, so there only the prune is named
+  reconnectable = true,
+  // the definition may be on a datastore this checkout could not reach, so
+  // nothing that deletes data is suggested
+  datastoreUnchecked = false,
+  // one of these files may hold the definition, so nothing that deletes data
+  // is suggested
+  unreadable?: UnreadableFilesText,
+): SwampError {
+  const byId = owners.some((o) => o.modelId === idOrName);
+  const name = owners[0]?.modelName ?? idOrName;
+  const listed = owners.map((o) => `${o.modelId} (${o.modelType})`).join(", ");
+  return wordedSwampError(
+    "behavior_orphaned",
+    wordedText((w) =>
+      (byId
+        ? `No ${w.noun} definition holds id ${idOrName}, but data for ` +
+          `${name} (${owners[0].modelType}) is recorded under it. `
+        : `No ${w.noun} definition is named ${idOrName}, but its data is ` +
+          `recorded under ${listed}, which no definition holds. `) +
+      (unreadable !== undefined
+        ? `The definition may be in a file that could not be read: ` +
+          `${unreadable.text}. Fix or restore each file, then run the ` +
+          `command again.`
+        : datastoreUnchecked
+        ? `This checkout could not reach the datastore, so the definition ` +
+          `may be there: run the command again once the datastore is reachable.`
+        : reconnectable
+        ? `Run 'swamp ${w.noun} reconnect ${name}${
+          owners.length > 1 ? " --id <id>" : ""
+        }' to bind the name to that id, or 'swamp data prune' to delete ` +
+          `that data and start afresh.`
+        : `Run 'swamp data prune' to delete that data and start afresh.`)
+    ),
+    {
+      idOrName,
+      owners: owners.map((o) => ({ ...o })),
+      ...(datastoreUnchecked ? { datastoreUnchecked } : {}),
+    },
+    unreadable &&
+      markErrorPaths(new UserError(unreadable.text), unreadable.paths),
   );
 }
 
@@ -148,6 +226,30 @@ export function forbidden(message: string): SwampError {
     code: "forbidden",
     message,
   };
+}
+
+// non-enumerable, so JSON output and serve replies never see it
+const DATA_SERVICE_FALLBACK = Symbol("swamp.dataServiceFallback");
+
+/** a data service's refusal; only the lifecycle reservation keeps its own code */
+export function dataServiceError(error: unknown): SwampError {
+  const message = error instanceof Error ? error.message : String(error);
+  if (error instanceof UserError && error.code === "lifecycle_reserved") {
+    return { code: error.code, message };
+  }
+  return Object.defineProperty(
+    validationFailed(message),
+    DATA_SERVICE_FALLBACK,
+    {
+      value: true,
+      enumerable: false,
+    },
+  );
+}
+
+/** a dataServiceError code that names no stable cause, so the CLI prints none */
+export function isDataServiceFallback(error: SwampError): boolean {
+  return Object.hasOwn(error, DATA_SERVICE_FALLBACK);
 }
 
 export function validationFailed(

@@ -32,6 +32,11 @@ export const RetentionWatermarkSchema = z.object({
   complete: z.boolean(),
   deleted: z.number().int().nonnegative(),
   bytesReclaimed: z.number().int().nonnegative(),
+  /**
+   * workflowRuns only: the cutoff applied to each workflow with its own
+   * retention, by workflow ID, in place of cutoff
+   */
+  workflowCutoffs: z.record(z.string(), z.string().datetime()).optional(),
 });
 
 export type RetentionWatermark = z.infer<typeof RetentionWatermarkSchema>;
@@ -69,9 +74,13 @@ export function lastPassAt(
 export function reapedBefore(
   watermarks: readonly RetentionWatermark[],
   kind: RetentionKind,
+  workflowId?: string,
 ): Date | null {
   const watermark = watermarks.find((w) => w.kind === kind);
   if (!watermark) return null;
-  const cutoff = Date.parse(watermark.cutoff);
+  const own = workflowId === undefined
+    ? undefined
+    : watermark.workflowCutoffs?.[workflowId.toLowerCase()];
+  const cutoff = Date.parse(own ?? watermark.cutoff);
   return Number.isNaN(cutoff) ? null : new Date(cutoff);
 }

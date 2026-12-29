@@ -18,9 +18,9 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 /**
- * the WebSocket and HTTP signal routes both call this so a signal is
- * authorized, delivered, answered and audited the same way; it decides who the
- * caller is and what they learn, workflowSignal decides acceptance
+ * every signal transport calls this so a signal is authorized, delivered,
+ * answered and audited alike; it decides who the caller is and what they
+ * learn, workflowSignal decides acceptance
  */
 
 import { consumeStream } from "../libswamp/stream.ts";
@@ -35,22 +35,30 @@ import {
   type WorkflowSignalData,
   type WorkflowSignalEvent,
   type WorkflowSignalPendingData,
+  type WorkflowSignalStartedData,
 } from "../libswamp/workflows/signal.ts";
 import type { AccessResource } from "../domain/access/access_decision_service.ts";
 import { principalToString } from "../domain/access/principal.ts";
 import { resolveActorIdentity } from "../domain/serve_audit/actor_identity.ts";
+import type { AuditOutcome } from "../domain/serve_audit/audit_event.ts";
 import { buildAuditEvent } from "../domain/serve_audit/audit_event_builder.ts";
 import {
   isWaitKey,
   SIGNAL_PAYLOAD_MAX_BYTES,
   SIGNAL_WORKFLOW_MAX_LENGTH,
 } from "../domain/workflows/signal_wait.ts";
-import type { SignalReceipt } from "../domain/workflows/signal_wait.ts";
+import type {
+  SignalChain,
+  SignalReceipt,
+} from "../domain/workflows/signal_wait.ts";
 import { normalizeWaitId } from "../domain/workflows/signal_wait_records.ts";
 import { SIGNAL_WAITS_NOT_CONFIGURED } from "../domain/workflows/signal_wait_store.ts";
 import { declaredEarlyWait } from "../domain/workflows/early_signal.ts";
 import type { Workflow } from "../domain/workflows/workflow.ts";
-import { findWorkflowById } from "../domain/workflows/workflow_lookup.ts";
+import {
+  findWorkflowById,
+  workflowsSharingId,
+} from "../domain/workflows/workflow_lookup.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import {
   type AccessCaller,
@@ -74,8 +82,11 @@ import type {
   WorkflowSignalAcceptedResponseData,
   WorkflowSignalPendingResponseData,
   WorkflowSignalResponseData,
+  WorkflowSignalStartedResponseData,
 } from "./protocol.ts";
+import { createSignalRunStarter, heldSignalDropAudit } from "./signal_start.ts";
 import { SERVER_WAITS_COMMAND } from "./protocol.ts";
+import { fetchMissingRunUnderGate } from "./nested_run_cascade.ts";
 import { continueSettledRun } from "./resume_launcher.ts";
 import { withSyncGate } from "./sync_gate.ts";
 import {
@@ -96,6 +107,8 @@ export type SignalDeliveryAddress =
   | {
     readonly workflow: string;
     readonly key: string;
+    /** already in the form of one; each transport refuses any other */
+    readonly scope?: string;
   };
 
 export type SignalDeliveryRequest = SignalDeliveryAddress & {
@@ -113,10 +126,18 @@ export type SignalDeliveryRequest = SignalDeliveryAddress & {
    */
   readonly acceptsReceipt?: boolean;
   /**
+   * false for a caller that cannot read a started answer: a signal that starts
+   * a run is answered with the receipt alone, or refused upgrade_required when
+   * that is unreadable too. Defaults to true.
+   */
+  readonly acceptsStarted?: boolean;
+  /**
    * The sender's idempotency key, already in the form of one. A signal
    * whose key matches one already received is answered with that signal.
    */
   readonly idempotencyKey?: string;
+  /** set only by serve's own sender; no request body carries one */
+  readonly chain?: SignalChain;
 };
 
 export interface SignalDeliveryHooks {
@@ -126,6 +147,12 @@ export interface SignalDeliveryHooks {
    * one resource. Never sent to the caller.
    */
   readonly onWorkflowResolved?: (name: string) => void;
+  /**
+   * the workflow the caller may not signal, before that is answered as
+   * not_found; after a failed lookup a grant may exist and not have matched.
+   * Only for a sender inside serve, never sent to a caller.
+   */
+  readonly onSignalDenied?: (workflow: string, lookupFailed: boolean) => void;
 }
 
 export type SignalRefusalStatus =
@@ -133,9 +160,13 @@ export type SignalRefusalStatus =
   | "expired"
   | "already_settled"
   | "already_pending"
+  | "scope_mismatch"
+  | "too_many_pending"
   | "closed"
   | "unreadable"
-  | "unsupported";
+  | "unsupported"
+  | "busy"
+  | "start_denied";
 
 export type SignalDeliveryResult =
   | {
@@ -179,6 +210,18 @@ export type SignalDeliveryResult =
       readonly runId: string;
       readonly recordAvailable: boolean;
     };
+    /**
+     * the run the signal started, for the server's own use: never continued,
+     * since it is already running
+     */
+    readonly started?: { readonly workflowId: string; readonly runId: string };
+  }
+  /** by key, for a reader: the signal started a run of its item */
+  | {
+    readonly status: "started";
+    readonly data: WorkflowSignalStartedResponseData;
+    readonly workflow: { readonly id: string; readonly name: string };
+    readonly started: { readonly workflowId: string; readonly runId: string };
   }
   | { readonly status: "upgrade_required"; readonly message: string }
   | { readonly status: "not_found"; readonly message: string }
@@ -213,11 +256,28 @@ const GENERIC_REFUSAL: Record<SignalRefusalStatus, string> = {
   already_settled: "The wait is already settled.",
   already_pending:
     "A signal is already pending for that key, so this one was not stored.",
+  scope_mismatch:
+    "The signal does not match that key: either the key is waited for once per scope and the signal names none, or the key has no scope and the signal names one. Nothing was stored.",
+  too_many_pending:
+    "That key already holds signals for too many scopes, so this one was not stored.",
   closed: "The wait was closed before a signal arrived.",
   unreadable:
     "The wait's stored record cannot be read, so no signal can be delivered to it.",
   unsupported: "This server's datastore cannot hold waits for a signal.",
+  busy:
+    "The signal did not start a run, and nothing was stored. Send it again later.",
+  start_denied:
+    "The signal did not start a run, and nothing was stored: this server's grants do not let a signal start that workflow. Sending it again will not help until an operator changes them.",
 };
+
+/** the receipt says who sent the signal, so only a reader is given it */
+function lastWaitFor(last: SignalLastWait, readable: boolean): SignalLastWait {
+  const { receipt, ...settled } = last;
+  return {
+    ...settled,
+    ...(readable && receipt ? { receipt: { ...receipt } } : {}),
+  };
+}
 
 /**
  * how and when the last wait settled, never by which signal, so a client
@@ -229,7 +289,7 @@ function genericLastWait(last: SignalLastWait): string {
     case "accepted":
       return ` The last wait under the key was settled by a signal at ${last.settledAt}. A signal you sent at about that time has landed; one meant for a later run is early.`;
     case "timed_out":
-      return ` The last wait under the key expired unsignalled at ${last.settledAt}.`;
+      return ` The last wait under the key expired unsignalled at ${last.deadline}.`;
     case "cancelled":
       return ` The last wait under the key was closed at ${last.settledAt}, before a signal arrived.`;
   }
@@ -328,6 +388,10 @@ async function authorizeKeyTarget(
     hooks.onWorkflowResolved?.(resolution.name);
   }
   if (!isCallerAuthorized(caller, requestId, "signal", resource, ctx)) {
+    hooks.onSignalDenied?.(
+      resolution.status === "found" ? resolution.name : workflow,
+      resolution.status === "failed",
+    );
     return NOT_FOUND;
   }
   if (resolution.status === "failed") {
@@ -341,20 +405,13 @@ async function authorizeKeyTarget(
   if (resolution.status !== "found") return NOT_FOUND;
 
   // Asked only of a caller who may signal the workflow they named: one
-  // listing of the workflow files, never of runs. A repository that can
-  // find the workflows with an ID without building every workflow is asked
-  // for just those.
+  // listing of the workflow files, never of runs.
   let sharing: AccessResource[];
   try {
-    const repo = ctx.repoContext.workflowRepo;
-    const sameId = repo.findAllById
-      ? await repo.findAllById(createWorkflowId(resolution.id))
-      : (await repo.findAll()).filter((other) => other.id === resolution.id);
-    sharing = sameId
-      .filter((other) =>
-        other.id === resolution.id && other.name !== resolution.name
-      )
-      .map(workflowAccessResource);
+    sharing = (await workflowsSharingId(
+      ctx.repoContext.workflowRepo,
+      resolution,
+    )).map(workflowAccessResource);
   } catch (error) {
     logger.warn(
       "Signal by key refused: workflows could not be listed: {error}",
@@ -366,6 +423,7 @@ async function authorizeKeyTarget(
   }
   for (const other of sharing) {
     if (!isCallerAuthorized(caller, requestId, "signal", other, ctx)) {
+      hooks.onSignalDenied?.(other.name, false);
       return NOT_FOUND;
     }
   }
@@ -457,6 +515,7 @@ async function deliverSignal(
   // decided from the same definition.
   let keyWorkflow: Workflow | null = null;
   let receiptOnly = false;
+  let startedAsReceipt = false;
   if (keyTarget && !("waitId" in request)) {
     try {
       keyWorkflow = await findWorkflowById(
@@ -471,9 +530,17 @@ async function deliverSignal(
       });
       return { status: "failed", message: "Signal delivery failed" };
     }
+    // On a trigger key every answer would otherwise tell a non-reader whether
+    // the item's run is waiting, busy or not there.
+    const triggerKey = keyWorkflow?.signalTrigger?.key === request.key;
     receiptOnly = !keyTarget.readable && keyWorkflow !== null &&
-      declaredEarlyWait(keyWorkflow, request.key) !== undefined;
-    if (receiptOnly && request.acceptsReceipt === false) {
+      (declaredEarlyWait(keyWorkflow, request.key) !== undefined || triggerKey);
+    startedAsReceipt = receiptOnly ||
+      (triggerKey && request.acceptsStarted === false);
+    if (
+      (receiptOnly || (triggerKey && request.acceptsStarted === false)) &&
+      request.acceptsReceipt === false
+    ) {
       return {
         status: "upgrade_required",
         message: SIGNAL_UPGRADE_REQUIRED_MESSAGE,
@@ -544,14 +611,23 @@ async function deliverSignal(
     // by its id and accepted only under the authorized name, so neither a
     // workflow named with that id nor a copy that shares it is reached.
     ...(keyTarget ? { findWorkflow: () => Promise.resolve(keyWorkflow) } : {}),
+    startRun: createSignalRunStarter(ctx, {
+      principal: caller.principal,
+      sourceIp: caller.sourceIp,
+    }),
+    onHeldSignalDropped: heldSignalDropAudit(ctx),
+    ...(ctx.signalStartOwner ? { startOwner: ctx.signalStartOwner } : {}),
   };
-  const address = "waitId" in request
-    ? { waitId: waitId! }
-    : { workflow: request.workflow, key: request.key };
+  const address = "waitId" in request ? { waitId: waitId! } : {
+    workflow: request.workflow,
+    key: request.key,
+    ...(request.scope !== undefined ? { scope: request.scope } : {}),
+  };
 
   let result: SignalDeliveryResult | undefined;
   let delivered: WorkflowSignalData | undefined;
   let held: WorkflowSignalPendingData | undefined;
+  let started: WorkflowSignalStartedData | undefined;
   try {
     await consumeStream<WorkflowSignalEvent>(
       workflowSignal(handlerLibSwampContext(ctx), deps, {
@@ -575,6 +651,7 @@ async function deliverSignal(
         ...(request.idempotencyKey !== undefined
           ? { idempotencyKey: request.idempotencyKey }
           : {}),
+        ...(request.chain !== undefined ? { chain: request.chain } : {}),
       }),
       {
         resolving: () => {},
@@ -583,6 +660,9 @@ async function deliverSignal(
         },
         pending: (event) => {
           held = event.data;
+        },
+        started: (event) => {
+          started = event.data;
         },
         error: (event) => {
           const kind = signalRefusalKind(event.error);
@@ -654,18 +734,7 @@ async function deliverSignal(
                   },
                 }
                 : {}),
-              ...(last
-                ? {
-                  lastWait: {
-                    waitId: last.waitId,
-                    settledAs: last.settledAs,
-                    settledAt: last.settledAt,
-                    ...(readable && last.receipt
-                      ? { receipt: { ...last.receipt } }
-                      : {}),
-                  },
-                }
-                : {}),
+              ...(last ? { lastWait: lastWaitFor(last, readable) } : {}),
             };
           }
         },
@@ -694,26 +763,46 @@ async function deliverSignal(
       data: {
         signal: { ...held.signal },
         heldUntil: held.heldUntil,
+        ...(held.heldForRun ? { heldForRun: true as const } : {}),
         ...(held.duplicate ? { duplicate: true as const } : {}),
         ...(readable
           ? {
             key: held.key,
+            ...(held.scope !== undefined ? { scope: held.scope } : {}),
             workflowId: held.workflowId,
             workflowName: held.workflowName,
           }
           : {}),
         ...(held.lastWait
-          ? {
-            lastWait: {
-              waitId: held.lastWait.waitId,
-              settledAs: held.lastWait.settledAs,
-              settledAt: held.lastWait.settledAt,
-              ...(readable && held.lastWait.receipt
-                ? { receipt: { ...held.lastWait.receipt } }
-                : {}),
-            },
-          }
+          ? { lastWait: lastWaitFor(held.lastWait, readable) }
           : {}),
+      },
+    };
+  }
+  if (started !== undefined) {
+    emitStarted(ctx, caller, request.requestId, started);
+    const run = { workflowId: started.workflowId, runId: started.runId };
+    const workflow = { id: started.workflowId, name: started.workflowName };
+    if (startedAsReceipt) {
+      return {
+        status: "accepted",
+        workflow,
+        started: run,
+        data: acceptedData(started.signal, started.duplicate),
+      };
+    }
+    return {
+      status: "started",
+      workflow,
+      started: run,
+      data: {
+        signal: { ...started.signal },
+        key: started.key,
+        ...(started.scope !== undefined ? { scope: started.scope } : {}),
+        workflowId: started.workflowId,
+        workflowName: started.workflowName,
+        runId: started.runId,
+        ...(started.duplicate ? { duplicate: true as const } : {}),
       },
     };
   }
@@ -748,6 +837,7 @@ async function deliverSignal(
       ...(readable
         ? {
           ...(delivered.key !== undefined ? { key: delivered.key } : {}),
+          ...(delivered.scope !== undefined ? { scope: delivered.scope } : {}),
           workflowId: delivered.workflowId,
           workflowName: delivered.workflowName,
           runId: delivered.runId,
@@ -755,12 +845,23 @@ async function deliverSignal(
           stepName: delivered.stepName,
           awaitingResume: delivered.awaitingResume,
           runRecordAvailable: delivered.runRecordAvailable,
+          ...(delivered.nestedRuns !== undefined
+            ? { nestedRuns: delivered.nestedRuns }
+            : {}),
           resumeCommand: delivered.resumeCommand,
           ...(delivered.taken ? { taken: true as const } : {}),
         }
         : {}),
     },
   };
+}
+
+/**
+ * last and quoted: a scope is the sender's text and may hold spaces and equals
+ * signs, which must not read as another field
+ */
+function scopeDetail(scope: string | undefined): string {
+  return scope === undefined ? "" : ` scope=${JSON.stringify(scope)}`;
 }
 
 /**
@@ -799,7 +900,8 @@ function emitDelivered(
       `wait=${delivered.waitId} receipt=${delivered.signal.id} run=${delivered.runId}` +
       (delivered.key !== undefined ? ` key=${delivered.key}` : "") +
       (delivered.taken ? " taken=true" : "") +
-      (delivered.duplicate ? " duplicate=true" : ""),
+      (delivered.duplicate ? " duplicate=true" : "") +
+      scopeDetail(delivered.scope),
   }));
 }
 
@@ -836,7 +938,43 @@ function emitHeld(
     requestId,
     detail:
       `receipt=${held.signal.id} key=${held.key} heldUntil=${held.heldUntil}` +
-      (held.duplicate ? " duplicate=true" : ""),
+      (held.duplicate ? " duplicate=true" : "") +
+      scopeDetail(held.scope),
+  }));
+}
+
+/** the receipt and the run it started, never the payload */
+function emitStarted(
+  ctx: ConnectionContext,
+  caller: AccessCaller,
+  requestId: string,
+  started: WorkflowSignalStartedData,
+): void {
+  if (!ctx.auditEmitter) return;
+  const { principal } = caller;
+  ctx.auditEmitter.emit(buildAuditEvent({
+    instanceId: ctx.instanceId ?? "unknown",
+    category: "execution",
+    stage: "response",
+    outcome: "success",
+    action: "workflow.signal.started",
+    resourceKind: "workflow",
+    resourceName: started.workflowName,
+    principalKind: principal?.kind ?? "anonymous",
+    principalId: principal?.id ?? "anonymous",
+    initiatedBy: principal ? resolveDisplayPrincipal(principal, ctx) : "ghost",
+    actor: resolveActorIdentity(
+      principal,
+      ctx.resolvedUserNames,
+      caller.loginIdentity,
+    ),
+    client: caller.client,
+    sourceIp: caller.sourceIp,
+    requestId,
+    detail:
+      `receipt=${started.signal.id} key=${started.key} run=${started.runId}` +
+      (started.duplicate ? " duplicate=true" : "") +
+      scopeDetail(started.scope),
   }));
 }
 
@@ -852,14 +990,15 @@ export function auditTakenSignals(ctx: ConnectionContext): void {
     emitSystemAuditEvent(
       ctx,
       "workflow.signal.taken",
-      `receipt=${taken.receiptId} key=${taken.key} wait=${taken.waitId} run=${taken.runId} workflow=${taken.workflowId}`,
+      `receipt=${taken.receiptId} key=${taken.key} wait=${taken.waitId} run=${taken.runId} workflow=${taken.workflowId}` +
+        scopeDetail(taken.scope),
     );
 }
 
 /**
- * never throws: the signal is stored and the continuation sweep retries
- * whatever is not launched here. The HTTP route calls it before building its
- * reply and waits only for the launch.
+ * never throws: the signal is stored and the sweep retries a launch lost here,
+ * except one moving a parent past a finished nested run. The HTTP route calls
+ * it before building its reply and waits only for the launch.
  */
 export async function continueAfterSignal(
   ctx: ConnectionContext,
@@ -873,6 +1012,7 @@ export async function continueAfterSignal(
   if (run === undefined) return;
   try {
     if (!run.recordAvailable) await hydrateMissingRun(ctx, run);
+    await hydrateMissingChildren(ctx, run);
     await continueSettledRun(ctx, run, {
       kind: "signal",
       principalId: subject.principal
@@ -894,6 +1034,77 @@ export async function continueAfterSignal(
   }
 }
 
+export interface SignalTransportHooks extends SignalDeliveryHooks {
+  /**
+   * audits the response, and sends a transport's reply if it has one, before
+   * the run is continued
+   */
+  readonly answer: (result: SignalDeliveryResult) => void | Promise<void>;
+}
+
+/**
+ * every transport, the HTTP route, the WebSocket and serve's own sender, sends
+ * a signal through this, so none can skip the audit or the continuation
+ */
+export async function deliverAnswerAndContinue(
+  ctx: ConnectionContext,
+  caller: AccessCaller,
+  request: SignalDeliveryRequest,
+  subject: DecisionSubject,
+  hooks: SignalTransportHooks,
+): Promise<SignalDeliveryResult> {
+  const result = await deliverSignalForCaller(ctx, caller, request, hooks);
+  await hooks.answer(result);
+  await continueAfterSignal(ctx, result, subject);
+  return result;
+}
+
+/**
+ * the resource is the workflow once the caller was told it, otherwise the name
+ * as sent or its canonical name once resolved. A denial is audited separately
+ * where it is decided.
+ */
+export function emitSignalResponseAudit(
+  ctx: ConnectionContext,
+  caller: AccessCaller,
+  requestId: string,
+  named: string,
+  result: SignalDeliveryResult,
+): void {
+  if (!ctx.auditEmitter) return;
+  const { principal, sourceIp } = caller;
+  const outcome: AuditOutcome =
+    result.status === "delivered" || result.status === "pending" ||
+      result.status === "accepted" || result.status === "started"
+      ? "success"
+      : "failure";
+  ctx.auditEmitter.emit(buildAuditEvent({
+    instanceId: ctx.instanceId ?? "unknown",
+    category: "execution",
+    stage: "response",
+    outcome,
+    action: "workflow.signal",
+    resourceKind: "workflow",
+    resourceName: (result.status === "delivered" ||
+        result.status === "pending" || result.status === "started"
+      ? result.data.workflowName
+      : undefined) ??
+      named,
+    principalKind: principal?.kind ?? "anonymous",
+    principalId: principal?.id ?? "anonymous",
+    initiatedBy: principal ? resolveDisplayPrincipal(principal, ctx) : "ghost",
+    actor: resolveActorIdentity(
+      principal,
+      ctx.resolvedUserNames,
+      caller.loginIdentity,
+    ),
+    client: caller.client,
+    sourceIp,
+    requestId,
+    detail: result.status === "delivered" ? undefined : result.status,
+  }));
+}
+
 /**
  * fetch only a missing record: a local one may hold an unpushed change a
  * download would overwrite. Taken under the sync gate and bounded so a stall
@@ -913,5 +1124,36 @@ async function hydrateMissingRun(
     await hydrate(runRepo.getPath(workflowId, runId), {
       signal: AbortSignal.timeout(RUN_RECORD_HYDRATE_TIMEOUT_MS),
     });
+  });
+}
+
+/**
+ * a finished child not yet copied here reads as missing, and the continuation
+ * cannot then move its parent; best effort, as for the parent
+ */
+async function hydrateMissingChildren(
+  ctx: ConnectionContext,
+  target: { workflowId: string; runId: string },
+): Promise<void> {
+  if (!ctx.repoContext.hydrateFile) return;
+  let children: { workflowId: string; runId: string }[];
+  try {
+    const run = await ctx.repoContext.workflowRunRepo.findById(
+      createWorkflowId(target.workflowId),
+      createWorkflowRunId(target.runId),
+    );
+    children = run?.findNestedWaits().flatMap((wait) =>
+      wait.link.kind === "valid" ? [wait.link.ref] : []
+    ) ?? [];
+  } catch (error) {
+    logger.debug("Nested runs of run {runId} were not fetched: {error}", {
+      runId: target.runId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return;
+  }
+  if (children.length === 0) return;
+  await withSyncGate(ctx.syncGate, async () => {
+    for (const child of children) await fetchMissingRunUnderGate(ctx, child);
   });
 }

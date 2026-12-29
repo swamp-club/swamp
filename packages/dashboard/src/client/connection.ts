@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { serverPath, withLocalToken } from "./workspace_path.ts";
+import {
+  LOCAL_TOKEN_HEADER,
+  PAGE_WORKSPACE,
+  serverPath,
+  withLocalToken,
+} from "./workspace_path.ts";
 import {
   backoffDelayMs,
   type CloseAction,
@@ -38,7 +43,23 @@ export interface AuthInfo {
   local?: true;
   /** a host's workspace that takes a sign-in code from its root at `/auth/exchange` */
   exchange?: true;
+  /** a serve host's root, which answers `workspace.list` */
+  hostRoot?: true;
+  /** a gated serve host's root, whose root page is the host console */
+  console?: true;
 }
+
+/** Why a workspace page has no workspace to sign in to. */
+export type WorkspaceAbsence =
+  | { readonly kind: "absent" }
+  | { readonly kind: "unavailable"; readonly state: string | null }
+  /** tokenOffered: the hub refused a token the page sent, not a missing one */
+  | { readonly kind: "refused"; readonly tokenOffered: boolean };
+
+/** A page's `/auth/info` answer: a usable body, or why there is none. */
+export type AuthAnswer =
+  | { readonly kind: "info"; readonly info: AuthInfo }
+  | WorkspaceAbsence;
 
 /** Aborts a token probe or `/auth/info` request that has not answered. */
 export const CHECK_TIMEOUT_MS = 10_000;
@@ -65,7 +86,7 @@ export interface ConnectionDeps<S extends SocketLike> extends Timers {
   /** Asks serve over HTTP whether it accepts `token`. */
   probe(token: string | null, signal: AbortSignal): Promise<ProbeResult>;
   /** One `/auth/info` request; null when serve did not answer usefully. */
-  fetchAuthInfo(signal: AbortSignal): Promise<AuthInfo | null>;
+  fetchAuthAnswer(signal: AbortSignal): Promise<AuthAnswer | null>;
   random?: () => number;
   checkTimeoutMs?: number;
   onOpen(socket: S): void;
@@ -79,6 +100,11 @@ export interface ConnectionDeps<S extends SocketLike> extends Timers {
   onReauth(): void;
   /** Serve came back in a different auth mode. The controller has stopped. */
   onAuthModeChanged(info: AuthInfo): void;
+  /**
+   * The local hub refused the page's token. The controller has stopped.
+   * Left out, a refusal is retried like no answer.
+   */
+  onRefused?(): void;
 }
 
 export interface Connection {
@@ -201,11 +227,12 @@ export function createConnection<S extends SocketLike>(
       case "reauth":
         // Serve may have come back in another token-based mode; re-read it
         // so login shows the right flow.
-        check<AuthInfo | null>(
-          (signal) => deps.fetchAuthInfo(signal),
+        check<AuthAnswer | null>(
+          (signal) => deps.fetchAuthAnswer(signal),
           null,
-          (info) => {
+          (answer) => {
             halt();
+            const info = answer?.kind === "info" ? answer.info : null;
             if (info !== null && info.mode !== authMode) {
               deps.onAuthModeChanged(info);
             }
@@ -227,10 +254,16 @@ export function createConnection<S extends SocketLike>(
         return;
       }
       case "recheck-mode":
-        check<AuthInfo | null>(
-          (signal) => deps.fetchAuthInfo(signal),
+        check<AuthAnswer | null>(
+          (signal) => deps.fetchAuthAnswer(signal),
           null,
-          (info) => {
+          (answer) => {
+            if (answer?.kind === "refused" && deps.onRefused) {
+              halt();
+              deps.onRefused();
+              return;
+            }
+            const info = answer?.kind === "info" ? answer.info : null;
             if (info !== null && info.mode !== authMode) {
               halt();
               deps.onAuthModeChanged(info);
@@ -323,16 +356,22 @@ export function socketProtocols(
 /** Validates an `/auth/info` body. */
 export function parseAuthInfo(value: unknown): AuthInfo | null {
   if (typeof value !== "object" || value === null) return null;
-  const { mode, verificationBaseUri, local, exchange } = value as Record<
-    string,
-    unknown
-  >;
+  const {
+    mode,
+    verificationBaseUri,
+    local,
+    exchange,
+    hostRoot,
+    console: hostConsole,
+  } = value as Record<string, unknown>;
   if (mode !== "none" && mode !== "token" && mode !== "oauth") return null;
   return {
     mode,
     ...(typeof verificationBaseUri === "string" ? { verificationBaseUri } : {}),
     ...(local === true ? { local } : {}),
     ...(exchange === true ? { exchange } : {}),
+    ...(hostRoot === true ? { hostRoot } : {}),
+    ...(hostConsole === true ? { console: hostConsole } : {}),
   };
 }
 
@@ -343,16 +382,64 @@ export async function requestAuthInfo(
   fetchFn: FetchFn,
   signal: AbortSignal,
 ): Promise<AuthInfo | null> {
+  const answer = await requestAuthAnswer(fetchFn, signal, null);
+  return answer?.kind === "info" ? answer.info : null;
+}
+
+/** A serve host's JSON refusal (`host_reply.ts`), or null for any other body. */
+async function hostRefusal(
+  response: Response,
+): Promise<Record<string, unknown> | null> {
+  try {
+    const body: unknown = await response.json();
+    return typeof body === "object" && body !== null && "error" in body &&
+        typeof body.error === "string"
+      ? body as Record<string, unknown>
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * One `/auth/info` request for a page. On a workspace page, a 401 is the local
+ * hub refusing the page's token, a 404 from anything says the workspace is not
+ * there, and the host's JSON 503 says it is not running; the hub's plain-text
+ * 503 stays retryable. Null on a network error or unusable answer.
+ */
+export async function requestAuthAnswer(
+  fetchFn: FetchFn,
+  signal: AbortSignal,
+  workspace: string | null = PAGE_WORKSPACE,
+  headers: Record<string, string> = withLocalToken(),
+): Promise<AuthAnswer | null> {
   try {
     const response = await fetchFn(serverPath("/auth/info"), {
       signal,
-      headers: withLocalToken(),
+      headers,
     });
-    if (!response.ok) {
-      await response.body?.cancel();
-      return null;
+    if (response.ok) {
+      const info = parseAuthInfo(await response.json());
+      return info === null ? null : { kind: "info", info };
     }
-    return parseAuthInfo(await response.json());
+    if (workspace !== null && response.status === 401) {
+      await response.body?.cancel();
+      return { kind: "refused", tokenOffered: LOCAL_TOKEN_HEADER in headers };
+    }
+    if (workspace !== null && response.status === 404) {
+      await response.body?.cancel();
+      return { kind: "absent" };
+    }
+    if (workspace !== null && response.status === 503) {
+      const refusal = await hostRefusal(response);
+      if (refusal === null) return null;
+      return {
+        kind: "unavailable",
+        state: typeof refusal.state === "string" ? refusal.state : null,
+      };
+    }
+    await response.body?.cancel();
+    return null;
   } catch {
     return null;
   }
@@ -397,15 +484,18 @@ export async function requestTokenProbe(
 
 /**
  * Reads `/auth/info`, retrying with backoff until serve answers with a valid
- * mode. Returns a function that cancels it.
+ * mode, a workspace is reported absent, or the local hub refuses the page. A
+ * workspace that is not running is reported and retried, so the page recovers
+ * once it starts. Returns a function that cancels it.
  */
 export function loadAuthInfo(
   deps: Timers & {
-    fetchAuthInfo(signal: AbortSignal): Promise<AuthInfo | null>;
+    fetchAuthAnswer(signal: AbortSignal): Promise<AuthAnswer | null>;
     random?: () => number;
     checkTimeoutMs?: number;
   },
   onLoaded: (info: AuthInfo) => void,
+  onAbsence: (absence: WorkspaceAbsence) => void = () => {},
 ): () => void {
   const random = deps.random ?? Math.random;
   const checkTimeoutMs = deps.checkTimeoutMs ?? CHECK_TIMEOUT_MS;
@@ -415,17 +505,21 @@ export function loadAuthInfo(
   let cancelRequest: (() => void) | null = null;
 
   const run = () => {
-    cancelRequest = attemptWithTimeout<AuthInfo | null>(
+    cancelRequest = attemptWithTimeout<AuthAnswer | null>(
       deps,
       checkTimeoutMs,
-      (signal) => deps.fetchAuthInfo(signal),
+      (signal) => deps.fetchAuthAnswer(signal),
       null,
-      (info) => {
+      (answer) => {
         cancelRequest = null;
         if (cancelled) return;
-        if (info !== null) {
-          onLoaded(info);
+        if (answer?.kind === "info") {
+          onLoaded(answer.info);
           return;
+        }
+        if (answer !== null) {
+          onAbsence(answer);
+          if (answer.kind !== "unavailable") return;
         }
         retryTimer = deps.setTimer(() => {
           retryTimer = null;

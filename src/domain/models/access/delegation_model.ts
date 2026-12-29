@@ -106,6 +106,28 @@ const RetiredLinkSchema = z.object({
 
 export type RetiredLink = z.infer<typeof RetiredLinkSchema>;
 
+export const MAX_RETIRED_REFRESH_HASHES = 50;
+
+/** an MCP client's sign-in: what the authorization code is bound to */
+export const DelegationOAuthSchema = z.object({
+  clientId: z.string().min(1).max(512),
+  confidential: z.boolean(),
+  redirectUri: z.string().min(1).max(512),
+  // base64url SHA-256 of the verifier: PKCE S256 only
+  codeChallenge: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+  resource: z.string().min(1).max(512),
+  state: z.string().max(1024).optional(),
+  // the browser that started the sign-in; only it may collect the code
+  browserHash: HASH,
+  codeHash: HASH.optional(),
+  codeExpiresAt: z.string().datetime().optional(),
+  // a public client's refresh rotates; presenting any of these again ends the link
+  retiredRefreshHashes: z.array(HASH).max(MAX_RETIRED_REFRESH_HASHES)
+    .optional(),
+});
+
+export type DelegationOAuth = z.infer<typeof DelegationOAuthSchema>;
+
 export const DelegationSchema = z.object({
   id: ID,
   integrationId: z.string().regex(INTEGRATION_ID_PATTERN),
@@ -157,6 +179,7 @@ export const DelegationSchema = z.object({
   }).optional(),
   // on a pending link a relink absorbed: the delegation it was folded into
   mergedInto: ID.optional(),
+  oauth: DelegationOAuthSchema.optional(),
 });
 
 export type DelegationRecord = z.infer<typeof DelegationSchema>;
@@ -179,7 +202,7 @@ export type DelegationSyncRecord = z.infer<typeof DelegationSyncSchema>;
  */
 export const delegationModel: ModelDefinition = defineModel({
   type: DELEGATION_MODEL_TYPE,
-  version: "2026.11.10.1",
+  version: "2026.11.30.1",
   resources: {
     "delegation": {
       description:

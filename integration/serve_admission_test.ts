@@ -237,3 +237,189 @@ test("the HTTP action route answers 503 with Retry-After while starting and whil
     }
   });
 });
+
+test("a token the node cannot check yet is answered not_ready while starting, never 401, and charges no failed attempts", async () => {
+  await withAdmission(async (repo, ctx, admission) => {
+    const name = `gated-${crypto.randomUUID()}`;
+    await saveGatedWorkflow(repo, name, "gate");
+    // a booting follower's copy holds no token definitions yet
+    admission.holdAuthorization();
+    let authenticated = 0;
+    let definitionsLoaded = false;
+    const server = Deno.serve(
+      { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+      (req) =>
+        handleHttpActionRequest(req, "127.0.0.1", {
+          ctx,
+          authenticate: () => {
+            authenticated++;
+            return definitionsLoaded ? authenticate() : Promise.resolve({
+              ok: false,
+              error: "Authentication failed",
+              reason: "no-definition",
+            });
+          },
+        }),
+    );
+    const post = async (key: string) => {
+      const response = await fetch(
+        `http://127.0.0.1:${server.addr.port}${SERVE_ACTION_PATH}`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: "Bearer caller.secret",
+          },
+          body: JSON.stringify({
+            type: "workflow.run",
+            payload: { workflowIdOrName: name, idempotencyKey: key },
+          }),
+        },
+      );
+      const body = await response.json();
+      return { status: response.status, body, headers: response.headers };
+    };
+    try {
+      // past the five failed attempts that would lock the key out
+      for (let attempt = 0; attempt < 7; attempt++) {
+        const starting = await post(`starting-${attempt}`);
+        assertEquals(starting.status, 503, JSON.stringify(starting.body));
+        assertEquals(starting.body.code, "not_ready");
+        assertEquals(starting.headers.get("retry-after"), "2");
+      }
+      assertEquals(authenticated, 0, "no token was checked while starting");
+
+      definitionsLoaded = true;
+      admission.open();
+      const ready = await post("ready");
+      assertEquals(ready.status, 202, JSON.stringify(ready.body));
+    } finally {
+      await server.shutdown();
+    }
+  });
+});
+
+test("an invalid token is still answered 401 and counted once the node is open", async () => {
+  await withAdmission(async (_repo, ctx, admission) => {
+    admission.open();
+    const server = Deno.serve(
+      { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+      (req) =>
+        handleHttpActionRequest(req, "127.0.0.1", {
+          ctx,
+          authenticate: () =>
+            Promise.resolve({
+              ok: false,
+              error: "Authentication failed",
+              reason: "secret-mismatch",
+            }),
+        }),
+    );
+    const post = async () => {
+      const response = await fetch(
+        `http://127.0.0.1:${server.addr.port}${SERVE_ACTION_PATH}`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: "Bearer caller.wrong",
+          },
+          body: JSON.stringify({
+            type: "workflow.run",
+            payload: { workflowIdOrName: "any" },
+          }),
+        },
+      );
+      await response.body?.cancel();
+      return response.status;
+    };
+    try {
+      const statuses: number[] = [];
+      for (let attempt = 0; attempt < 6; attempt++) statuses.push(await post());
+      assertEquals(statuses, [401, 401, 401, 401, 401, 429]);
+    } finally {
+      await server.shutdown();
+    }
+  });
+});
+
+function actionPoster(port: number) {
+  return async (key: string, token = "caller.secret") => {
+    const response = await fetch(
+      `http://127.0.0.1:${port}${SERVE_ACTION_PATH}`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          type: "workflow.run",
+          payload: { workflowIdOrName: "any", idempotencyKey: key },
+        }),
+      },
+    );
+    const body = await response.json();
+    return { status: response.status, body };
+  };
+}
+
+test("a held node that drains before it ever opened still checks no token and counts nothing", async () => {
+  await withAdmission(async (_repo, ctx, admission) => {
+    admission.holdAuthorization();
+    admission.beginDraining();
+    let authenticated = 0;
+    const server = Deno.serve(
+      { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+      (req) =>
+        handleHttpActionRequest(req, "127.0.0.1", {
+          ctx,
+          authenticate: () => {
+            authenticated++;
+            return Promise.resolve({
+              ok: false,
+              error: "Authentication failed",
+              reason: "no-definition",
+            });
+          },
+        }),
+    );
+    const post = actionPoster(server.addr.port);
+    try {
+      for (let attempt = 0; attempt < 7; attempt++) {
+        const draining = await post(`draining-${attempt}`);
+        assertEquals(draining.status, 503, JSON.stringify(draining.body));
+        assertEquals(draining.body.code, "not_ready");
+      }
+      assertEquals(authenticated, 0);
+    } finally {
+      await server.shutdown();
+    }
+  });
+});
+
+test("a node that holds no authorization still checks tokens while starting", async () => {
+  await withAdmission(async (_repo, ctx) => {
+    let authenticated = 0;
+    const server = Deno.serve(
+      { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+      (req) =>
+        handleHttpActionRequest(req, "127.0.0.1", {
+          ctx,
+          authenticate: () => {
+            authenticated++;
+            return authenticate();
+          },
+        }),
+    );
+    const post = actionPoster(server.addr.port);
+    try {
+      const starting = await post("starting");
+      assertEquals(starting.status, 503, JSON.stringify(starting.body));
+      assertEquals(starting.body.code, "not_ready");
+      assertEquals(authenticated, 1, "the token was checked");
+    } finally {
+      await server.shutdown();
+    }
+  });
+});

@@ -637,7 +637,8 @@ function Main {
     # a new user needs; sign-in is not prompted for or listed separately.
     Write-Info "Next steps:"
     Write-Info ""
-    Write-Info "  1. Get started (signs you in to swamp-club.com and opens your browser):"
+    Write-Info "  1. Build automation with your AI agent, from any folder, for a new or an"
+    Write-Info "     existing repo (signs you in to swamp-club.com and opens your browser):"
     Write-Info "       swamp start"
     Write-Info "     In CI or for daemons, set SWAMP_API_KEY and SWAMP_SIGNIN_TOKEN instead:"
     Write-Info "       https://swamp-club.com/manual/reference/swamp-account-requirement"

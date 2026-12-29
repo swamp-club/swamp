@@ -93,6 +93,7 @@ import {
   principalToString,
 } from "../../domain/access/principal.ts";
 import { VaultConfigParseError } from "../../infrastructure/persistence/yaml_vault_config_repository.ts";
+import { isVaultUnavailableError } from "../../domain/vaults/vault_unavailable_error.ts";
 import { isSecretNotFoundError } from "../../domain/vaults/secret_not_found_error.ts";
 import { listVaultTypes } from "../../domain/vaults/vault_types.ts";
 import { vaultTypeRegistry } from "../../domain/vaults/vault_type_registry.ts";
@@ -169,6 +170,16 @@ function sendVaultSwampError(
       : sanitizeErrorForClient(clientError),
     clientErrorDetails(clientError),
   );
+}
+
+export function sendVaultUnavailable(
+  socket: WebSocket,
+  requestId: string,
+  error: unknown,
+): boolean {
+  if (!isVaultUnavailableError(error)) return false;
+  sendError(socket, requestId, error.code, error.message);
+  return true;
 }
 
 export { vaultAccessResource };
@@ -425,6 +436,7 @@ export async function handleVaultPut(
       },
     });
   } catch (error) {
+    if (sendVaultUnavailable(socket, requestId, error)) return;
     if (error instanceof DOMException && error.name === "AbortError") {
       sendError(socket, requestId, "cancelled", "Operation was cancelled");
     } else if (isSwampError(error)) {
@@ -538,6 +550,7 @@ export async function handleVaultDelete(
     // always-local paths outside the datastore cache; add a push if either ever
     // moves into it
   } catch (error) {
+    if (sendVaultUnavailable(socket, requestId, error)) return;
     if (error instanceof DOMException && error.name === "AbortError") {
       sendError(socket, requestId, "cancelled", "Operation was cancelled");
     } else if (isSwampError(error)) {
@@ -709,6 +722,7 @@ export async function handleVaultInspect(
       payload: { data: result },
     });
   } catch (error) {
+    if (sendVaultUnavailable(socket, requestId, error)) return;
     const message = sanitizeErrorForClient(error);
     sendError(socket, requestId, "vault_inspect_failed", message);
   }
@@ -776,6 +790,7 @@ export async function handleVaultListKeys(
       payload: { data: result ?? {} },
     });
   } catch (error) {
+    if (sendVaultUnavailable(socket, requestId, error)) return;
     const message = sanitizeErrorForClient(error);
     sendError(socket, requestId, "vault_list_keys_failed", message);
   }
@@ -930,6 +945,7 @@ export async function handleVaultAnnotate(
     // always-local paths outside the datastore cache; add a push if either ever
     // moves into it
   } catch (error) {
+    if (sendVaultUnavailable(socket, requestId, error)) return;
     const message = sanitizeErrorForClient(error);
     sendError(socket, requestId, "vault_annotate_failed", message);
   }
@@ -1350,6 +1366,7 @@ export async function handleVaultReadSecret(
       payload: { data: result ?? {} },
     });
   } catch (error) {
+    if (sendVaultUnavailable(socket, requestId, error)) return;
     const message = sanitizeErrorForClient(error);
     sendError(socket, requestId, "vault_read_secret_failed", message);
   }

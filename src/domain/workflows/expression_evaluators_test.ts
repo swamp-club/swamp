@@ -1646,3 +1646,49 @@ Deno.test("DefinitionExpressionEvaluator: splices the sanitized copy into a dist
     "eu",
   );
 });
+
+function guidedWorkflow(body: string): Workflow {
+  return Workflow.create({
+    name: "guided",
+    guidance: { description: "Use when rolling back.", body },
+    jobs: [
+      Job.create({
+        name: "j",
+        steps: [
+          Step.create({ name: "s", task: StepTask.model("m", "run") }),
+        ],
+      }),
+    ],
+  });
+}
+
+const GUIDANCE_WITH_EXPRESSIONS =
+  "Show ${{ inputs.service }} and ${{ github.sha }} to the member; an unclosed ${{ stays text.";
+
+Deno.test("WorkflowExpressionEvaluator: never evaluates guidance and leaves it out of the evaluated workflow", async () => {
+  const evaluator = new WorkflowExpressionEvaluator(new ThrowingEvaluator());
+  const result = await evaluator.evaluate(
+    guidedWorkflow(GUIDANCE_WITH_EXPRESSIONS),
+    emptyContext(),
+    "unrestricted",
+  );
+  assertEquals(result.expressionsEvaluated, 0);
+  assertEquals(result.diagnostics.expressionOccurrences, 0);
+  assertEquals(result.workflow.guidance, undefined);
+});
+
+Deno.test("collectWorkflowAuthoredExpressions: ignores expressions in guidance", () => {
+  assertEquals(
+    collectWorkflowAuthoredExpressions(
+      guidedWorkflow(GUIDANCE_WITH_EXPRESSIONS),
+    ),
+    new Set(),
+  );
+});
+
+Deno.test("findForeignTaskText: ignores another templating system's text in guidance", () => {
+  const found = findForeignTaskText(guidedWorkflow(GUIDANCE_WITH_EXPRESSIONS));
+  assertEquals(found.arguments, []);
+  assertEquals(found.unlisted, []);
+  assertEquals(found.unresolvable, []);
+});

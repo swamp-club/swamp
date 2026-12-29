@@ -27,7 +27,9 @@ import {
   type AuditStatus,
   auditStatus,
   classifyAuditError,
+  mergeAuditHistory,
 } from "./audit_state.ts";
+import { randomId } from "../../../client/random_id.ts";
 
 export interface AuditEvent {
   id: string;
@@ -45,6 +47,8 @@ export interface AuditEvent {
   principalUsername?: string;
   principalEmail?: string;
   client?: string;
+  agent?: string;
+  agentRunId?: string;
   sourceIp: string;
   requestId: string;
   methodName?: string;
@@ -104,10 +108,10 @@ export function useAuditStream(): AuditStream {
         const result = await request<{
           events: AuditEvent[];
           total?: number;
-        }>("audit.query", { limit: maxEvents });
+        }>("audit.query", { limit: maxEvents, newest: true });
         if (!cancelled) {
-          setEvents(
-            (result.events ?? []).slice(-maxEvents) as AuditEvent[],
+          setEvents((shown) =>
+            mergeAuditHistory(result.events ?? [], shown, maxEvents)
           );
         }
       } catch (err) {
@@ -134,7 +138,7 @@ export function useAuditStream(): AuditStream {
         if (wsRef.current.readyState === WebSocket.OPEN) {
           wsRef.current.send(JSON.stringify({
             type: "audit.unsubscribe",
-            id: crypto.randomUUID(),
+            id: randomId(),
           }));
           wsRef.current.close();
         } else {
@@ -165,7 +169,7 @@ export function useAuditStream(): AuditStream {
       }
       ws.send(JSON.stringify({
         type: "audit.subscribe",
-        id: crypto.randomUUID(),
+        id: randomId(),
       }));
     };
 
@@ -239,7 +243,7 @@ export function useAuditStream(): AuditStream {
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({
           type: "audit.unsubscribe",
-          id: crypto.randomUUID(),
+          id: randomId(),
         }));
         ws.close();
       }

@@ -17,7 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
+import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { join } from "@std/path";
 import { hostname } from "node:os";
 import { waitFor } from "@swamp-club/swamp-testing";
@@ -40,11 +47,15 @@ import {
   advanceV3WriterLease,
   assertV3WriterCurrent,
   checkV3WriterLease,
+  COMMIT_SECTION_LEASE_POLL,
   holdsCurrentV3WriterLease,
   holdsV3WriterLock,
   onV3HoldRetaken,
   onV3LeaseLost,
   onV3LeaseTaken,
+  recordV3LeaseWaitsForTesting,
+  setV3WriterBusyServeAddress,
+  stopV3WriterRenewal,
   tryAcquireV3WriterLock,
   V3_LEGACY_WRITER_LOCK_KEY,
   V3_WRITER_LEASE_DIR,
@@ -53,6 +64,7 @@ import {
   type V3WriterFenceStore,
   v3WriterLeaseConfirmed,
   v3WriterLeaseExpiresAt,
+  v3WriterLeaseHolder,
   v3WriterLockHandle,
 } from "./v3_writer_lock.ts";
 import { ProcessRuntime } from "../runtime/process_runtime.ts";
@@ -220,6 +232,37 @@ Deno.test("acquireV3WriterLock: a hold in another runtime is contended for, neve
     } finally {
       await releaseOther();
       stopListening();
+    }
+  });
+});
+
+Deno.test("acquireV3WriterLock: a queued acquire waits in line with a ticket it removes, and a zero-wait one never writes one", async () => {
+  await withTempDir(async (dir) => {
+    const other = new ProcessRuntime(`other-${crypto.randomUUID()}`);
+    const tickets = () =>
+      new FileSystemControlPlaneStore(dir).list("writer-queue/");
+    const release = await acquireV3WriterLock(dir);
+    try {
+      await other.run(async () => {
+        await assertRejects(
+          () => acquireV3WriterLock(dir, { maxWaitMs: 0, queue: {} }),
+          V3WriterBusyError,
+        );
+        assertEquals(await tickets(), []);
+        const waiting = acquireV3WriterLock(dir, {
+          maxWaitMs: 1_500,
+          queue: {},
+        });
+        const refused = assertRejects(() => waiting, V3WriterBusyError);
+        await waitFor(
+          async () => (await tickets()).length === 1,
+          "the waiter queued",
+        );
+        await refused;
+        assertEquals(await tickets(), []);
+      });
+    } finally {
+      await release();
     }
   });
 });
@@ -765,4 +808,228 @@ Deno.test("v3WriterLeaseExpiresAt: 0 with no lease or a released one; a held lea
     await release();
     assertEquals(await v3WriterLeaseExpiresAt(dir), 0);
   });
+});
+
+Deno.test("v3WriterLeaseExpiresAt: a lease expired by its TTL reads as its past lapse, not 0; one whose holder is gone lapses now; a released one reads 0", async () => {
+  await withTempDir(async (dir) => {
+    const ttlMs = 1_000;
+    const acquiredAt = new Date(
+      Date.now() - 60_000 - ttlMs - WRITER_LEASE_CLOCK_SKEW_MS,
+    );
+    const expired = await plantV3WriterLease(dir, {
+      pid: Deno.pid,
+      ttlMs,
+      acquiredAt,
+    });
+    assertEquals(
+      await v3WriterLeaseExpiresAt(dir),
+      acquiredAt.getTime() + ttlMs + WRITER_LEASE_CLOCK_SKEW_MS,
+    );
+    await expired.release();
+    assertEquals(await v3WriterLeaseExpiresAt(dir), 0);
+
+    const before = Date.now();
+    const gone = await plantV3WriterLease(dir, { pid: 2147483647 });
+    const expiresAt = await v3WriterLeaseExpiresAt(dir);
+    assert(
+      expiresAt !== undefined && expiresAt >= before &&
+        expiresAt <= Date.now(),
+      `${expiresAt} within [${before}, now]`,
+    );
+    await gone.release();
+    assertEquals(await v3WriterLeaseExpiresAt(dir), 0);
+  });
+});
+
+Deno.test("stopV3WriterRenewal: the hold lapses unrenewed, and a release still ends it", async () => {
+  await withTempDir(async (dir) => {
+    const ttlMs = 300;
+    const release = await acquireV3WriterLock(dir, { ttlMs });
+    try {
+      await stopV3WriterRenewal(dir);
+      const expiresAt = await v3WriterLeaseExpiresAt(dir);
+      assert(expiresAt !== undefined && expiresAt > 0);
+      // a stale confirmation check would otherwise ask for a renewal
+      await waitFor(
+        () => !v3WriterLeaseConfirmed(dir),
+        "the unrenewed lease to pass its TTL",
+      );
+      assertEquals(v3WriterLeaseConfirmed(dir), false);
+      assertEquals(await v3WriterLeaseExpiresAt(dir), expiresAt);
+      assert(holdsCurrentV3WriterLease(dir));
+    } finally {
+      await release();
+    }
+    assertEquals(await v3WriterLeaseExpiresAt(dir), 0);
+  });
+});
+
+Deno.test("acquireV3WriterLock: a lease serve holds refuses with --server, naming the serve address when one is known", async () => {
+  await withTempDir(async (dir) => {
+    await plantV3WriterLease(dir, {
+      pid: 2147483647,
+      hostname: `other-host-${crypto.randomUUID()}`,
+      role: "serve",
+    });
+    try {
+      const unnamed = await assertRejects(
+        () => acquireV3WriterLock(dir, { maxWaitMs: 0 }),
+        V3WriterBusyError,
+      );
+      assertEquals(unnamed.code, "datastore_v3_writer_busy");
+      assertStringIncludes(unnamed.message, "swamp serve (test@other-host-");
+      assertStringIncludes(unnamed.message, "add --server <url>");
+      assertStringIncludes(unnamed.message, "Nothing was changed.");
+
+      setV3WriterBusyServeAddress("https://serve.example.com");
+      const named = await assertRejects(
+        () => acquireV3WriterLock(dir, { maxWaitMs: 0 }),
+        V3WriterBusyError,
+      );
+      assertStringIncludes(
+        named.message,
+        "add --server https://serve.example.com",
+      );
+    } finally {
+      setV3WriterBusyServeAddress(undefined);
+    }
+  });
+});
+
+Deno.test("acquireV3WriterLock: a lease another process holds refuses without --server, even with a serve address known", async () => {
+  await withTempDir(async (dir) => {
+    await plantV3WriterLease(dir, {
+      pid: 2147483647,
+      hostname: `other-host-${crypto.randomUUID()}`,
+    });
+    setV3WriterBusyServeAddress("https://serve.example.com");
+    try {
+      const error = await assertRejects(
+        () => acquireV3WriterLock(dir, { maxWaitMs: 0 }),
+        V3WriterBusyError,
+      );
+      assert(!error.message.includes("--server"), error.message);
+      assertStringIncludes(
+        error.message,
+        "Wait for it to finish, or, if it is swamp serve, run this command through serve.",
+      );
+    } finally {
+      setV3WriterBusyServeAddress(undefined);
+    }
+  });
+});
+
+Deno.test("acquireV3WriterLock: a hold taken as serve records its role, keeps it when it advances, and refuses another runtime with --server", async () => {
+  await withTempDir(async (dir) => {
+    const release = await acquireV3WriterLock(dir, {
+      retakeLost: true,
+      role: "serve",
+    });
+    try {
+      assertEquals((await v3WriterLeaseHolder(dir))?.record?.role, "serve");
+      const advanced = await advanceV3WriterLease(dir);
+      assert(advanced !== undefined);
+      const holder = await v3WriterLeaseHolder(dir);
+      assertEquals(holder?.fence, advanced);
+      assertEquals(holder?.record?.role, "serve");
+
+      const other = new ProcessRuntime(`other-${crypto.randomUUID()}`);
+      const error = await other.run(() =>
+        assertRejects(
+          () => acquireV3WriterLock(dir, { maxWaitMs: 0 }),
+          V3WriterBusyError,
+        )
+      );
+      assertStringIncludes(error.message, "add --server <url>");
+    } finally {
+      await release();
+    }
+    const plain = await acquireV3WriterLock(dir);
+    try {
+      assertEquals((await v3WriterLeaseHolder(dir))?.record?.role, undefined);
+    } finally {
+      await plain();
+    }
+  });
+});
+
+Deno.test("acquireV3WriterLock: a commit section waiting on another holder polls in short steps, a whole-command take on the long backoff", async () => {
+  for (const poll of [COMMIT_SECTION_LEASE_POLL, undefined]) {
+    await withTempDir(async (dir) => {
+      const other = new ProcessRuntime(`other-${crypto.randomUUID()}`);
+      const release = await acquireV3WriterLock(dir);
+      try {
+        await other.run(async () => {
+          using recorded = recordV3LeaseWaitsForTesting();
+          await assertRejects(
+            () =>
+              acquireV3WriterLock(dir, {
+                maxWaitMs: 400,
+                ...(poll !== undefined ? { poll } : {}),
+              }),
+            V3WriterBusyError,
+          );
+          if (poll !== undefined) {
+            assertEquals(recorded.waits[0], poll.retryMs);
+            assert(
+              recorded.waits.every((ms) => ms <= poll.maxRetryMs),
+              `waits ${recorded.waits}`,
+            );
+          } else {
+            assertEquals(recorded.waits[0], 250);
+          }
+        });
+      } finally {
+        await release();
+      }
+    });
+  }
+});
+
+Deno.test("acquireV3WriterLock: a wait for serve warns that it waits for swamp serve, then refuses with --server once serve renews past the grace", async () => {
+  const captured: LogRecord[] = [];
+  await configure({
+    sinks: { capture: (record: LogRecord) => captured.push(record) },
+    loggers: [
+      {
+        category: ["datastore", "v3"],
+        lowestLevel: "warning",
+        sinks: ["capture"],
+      },
+      { category: ["logtape", "meta"], lowestLevel: "error", sinks: [] },
+    ],
+    reset: true,
+  });
+  try {
+    await withTempDir(async (dir) => {
+      const release = await acquireV3WriterLock(dir, {
+        role: "serve",
+        ttlMs: 900,
+      });
+      try {
+        const other = new ProcessRuntime(`other-${crypto.randomUUID()}`);
+        const error = await other.run(() =>
+          assertRejects(
+            () =>
+              acquireV3WriterLock(dir, {
+                maxWaitMs: 60_000,
+                poll: COMMIT_SECTION_LEASE_POLL,
+                serveGraceMs: 4_000,
+              }),
+            V3WriterBusyError,
+          )
+        );
+        assertEquals(error.code, "datastore_v3_writer_busy");
+        assertStringIncludes(error.message, "add --server <url>");
+      } finally {
+        await release();
+      }
+    });
+  } finally {
+    await reset();
+  }
+  const waiting = captured.map((record) => record.message.join(""))
+    .filter((message) => message.startsWith("Waiting for"));
+  assertEquals(waiting.length, 1);
+  assertStringIncludes(waiting[0], "Waiting for swamp serve (");
 });

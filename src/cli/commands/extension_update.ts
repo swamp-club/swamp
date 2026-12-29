@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { ExtensionUpdateReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { relative } from "@std/path";
 import {
@@ -114,6 +115,7 @@ export const extensionUpdateCommand = withRemoteOptions(
           checkOnly: !!options.check,
         },
       },
+      ExtensionUpdateReplySchema,
     );
     const renderer = createExtensionUpdateRenderer(cliCtx.outputMode);
     const mode = options.check ? "check" : "update";

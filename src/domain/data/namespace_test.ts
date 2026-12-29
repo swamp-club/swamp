@@ -25,6 +25,7 @@ import {
   isForeignToReader,
   isReservedNamespaceName,
   namespaceCollidesWithLayout,
+  ownNamespaceTerm,
   parseNamespacedModelName,
   RESERVED_NAMESPACE_NAMES,
   restoreNamespace,
@@ -381,4 +382,10 @@ Deno.test("isForeignToReader: a solo row is a namespaced reader's own unless it 
     isForeignToReader("", { namespace: "eng", readsSoloNamespace: true }),
     true,
   );
+});
+
+Deno.test("ownNamespaceTerm: quotes and escapes the namespace as a CEL string", () => {
+  assertEquals(ownNamespaceTerm("team-a"), 'ns == "team-a"');
+  assertEquals(ownNamespaceTerm(""), 'ns == ""');
+  assertEquals(ownNamespaceTerm('a"b\\c'), 'ns == "a\\"b\\\\c"');
 });

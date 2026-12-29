@@ -33,9 +33,16 @@ import {
   type ResourceLoadGuard,
   resourceLoadGuardOf,
 } from "../../domain/data/resource_load_guard.ts";
+import { getLogger } from "@logtape/logtape";
+import {
+  ContentRefError,
+  logicalSizeOf,
+  readRef,
+} from "../../domain/data/log_content_ref.ts";
 import {
   type ContentEncoding,
-  encodeContent,
+  type EncodedContent,
+  encodeLoadableContent,
 } from "../../domain/data/content_encoding.ts";
 import { createWorkflowId } from "../../domain/workflows/workflow_id.ts";
 import { findWorkflowById } from "../../domain/workflows/workflow_lookup.ts";
@@ -55,19 +62,30 @@ import {
 import type { DatastorePathResolver } from "../../domain/datastore/datastore_path_resolver.ts";
 import {
   type DataOwnerLookupDeps,
+  parseRequestedType,
   type RecordedDataOwner,
   recordedOwnerFinder,
   resolveDataOwner,
+  runArtifactOwnerLookup,
+  sameNamedOwnerFinder,
+  typedDefinitionLookup,
 } from "./recorded_owner.ts";
 import type { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 import { notFound, validationFailed } from "../errors.ts";
+import {
+  isWindowsDeviceName,
+  windowsForbiddenCharacter,
+} from "../../domain/data/data.ts";
 import { withReapedHint } from "../retention/reaped.ts";
 import type { RetentionWatermarkRepository } from "../../domain/retention/retention_watermark.ts";
 
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import { v3RunArtifactCheck } from "./run_artifact_check.ts";
+import { refuseRunOfBehavior } from "./run_selector.ts";
+const logger = getLogger(["swamp", "data", "get"]);
+
 export interface DataGetData {
   id: string;
   name: string;
@@ -93,6 +111,8 @@ export interface DataGetData {
   };
   createdAt: string;
   size?: number;
+  /** a referenced log's resolved size; size stays the stored pointer's */
+  logicalSize?: number;
   checksum?: string;
   contentPath: string;
   content?: string;
@@ -138,6 +158,16 @@ export interface DataGetInput {
   expectedName?: string;
   /** an orphaned owner the caller found and authorized; only it is read */
   recordedOwner?: RecordedDataOwner;
+  /**
+   * with byId, the name the request used when it named the behavior; only such
+   * a request is checked for a name several types share, an id never is
+   */
+  requestedName?: string;
+  /**
+   * confines the behavior lookup to this type, for a name that behaviors of
+   * several types share
+   */
+  modelType?: string;
   dataName?: string;
   workflowName?: string;
   runId?: string;
@@ -269,7 +299,19 @@ export interface DataGetDeps extends DataOwnerLookupDeps {
     name: string,
     version: number,
   ) => string;
+  /**
+   * the file a user reads, a resolved copy for a referenced log; absent means
+   * the stored content path
+   */
+  readablePath?: (
+    modelType: ModelType,
+    modelId: string,
+    name: string,
+    version: number,
+  ) => Promise<string>;
   toRelativePath: (repoDir: string, absolutePath: string) => string;
+  /** the host whose file-name rules decide which data a checkout can hold */
+  os?: typeof Deno.build.os;
   /**
    * where retention records how far it has reaped; with it, a not-found data
    * item or run says what retention has reaped
@@ -284,6 +326,16 @@ export function createDataGetDeps(
   injectedWorkflowRepo?: WorkflowRepository,
   injectedDefinitionRepo?: YamlDefinitionRepository,
   injectedCatalogStore?: CatalogStore,
+  /**
+   * a catalog used only to find run artifacts' owners; serve passes its own
+   * here and not as injectedCatalogStore, which would also resolve recorded
+   * owners outside serve's authorization
+   */
+  options?: {
+    runArtifactCatalog?: CatalogStore;
+    /** names same-named owners only in a refusal the caller's canReadOwner filters */
+    sameNameCatalog?: CatalogStore;
+  },
 ): DataGetDeps {
   const dsPath = (subdir: string): string | undefined =>
     datastoreResolver?.resolvePath(subdir);
@@ -326,15 +378,25 @@ export function createDataGetDeps(
     definitionRepo,
     dataRepo,
     v3RunArtifactCheck(datastoreResolver, dataRepo),
+    runArtifactOwnerLookup(
+      options?.runArtifactCatalog ?? injectedCatalogStore ?? ownCatalog,
+      dataRepo,
+    ),
   );
   return {
     lookupDefinition: (idOrName) =>
       findDefinitionByIdOrName(definitionRepo, idOrName),
     lookupDefinitionById: (id, expectedName) =>
       findDefinitionByIdGlobal(definitionRepo, id, expectedName),
+    lookupDefinitionOfType: typedDefinitionLookup(definitionRepo),
     findRecordedOwners: recordedOwnerFinder(
       injectedCatalogStore ?? ownCatalog,
       dataRepo,
+    ),
+    findSameNamedOwners: sameNamedOwnerFinder(
+      options?.sameNameCatalog ?? injectedCatalogStore ?? ownCatalog,
+      dataRepo,
+      definitionRepo,
     ),
     findWorkflow: async (idOrName) =>
       await workflowRepo.findByName(idOrName) ??
@@ -388,23 +450,50 @@ export function createDataGetDeps(
     loadGuard: dataRepo.loadGuard,
     getContentPath: (modelType, modelId, name, version) =>
       dataRepo.getContentPath(modelType, modelId, name, version),
+    readablePath: (modelType, modelId, name, version) =>
+      dataRepo.readablePath(modelType, modelId, name, version),
     toRelativePath,
   };
 }
 
+// a resolved copy lives outside the repository, so it is shown absolute
+/**
+ * resolved after the content read, so the size guard decides first; a log
+ * whose output is gone shows its stored path rather than failing the read
+ */
+async function readableDisplayedPath(
+  repoDir: string,
+  deps: Pick<DataGetDeps, "toRelativePath">,
+  storedPath: string,
+  read: () => Promise<string> | undefined,
+): Promise<string> {
+  let readable: string | undefined;
+  try {
+    readable = await read();
+  } catch (error) {
+    if (!(error instanceof ContentRefError)) throw error;
+    logger
+      .warn`The path of ${storedPath} names its stored log: ${error.message}`;
+  }
+  if (readable === undefined || readable === storedPath) {
+    return deps.toRelativePath(repoDir, storedPath);
+  }
+  return readable;
+}
+
 // the recorded size is decided before the read; the byte length covers an
 // item whose size was never recorded
-async function readGuardedContent(
+async function readEncodedContent(
   deps: Pick<DataGetDeps, "loadGuard">,
   item: LoadedItemRef,
   recordedSize: number | undefined,
   read: () => Promise<Uint8Array | null>,
-): Promise<Uint8Array | null> {
+): Promise<EncodedContent | null> {
   const guard = resourceLoadGuardOf(deps);
-  guard.assertLoadable(item, recordedSize ?? 0);
+  const refusal = guard.refusalFor(item, recordedSize ?? 0);
+  if (refusal) throw refusal;
   const bytes = await read();
-  if (bytes) guard.assertLoadable(item, bytes.length);
-  return bytes;
+  return bytes ? encodeLoadableContent(guard, item, bytes) : null;
 }
 
 export async function* dataGet(
@@ -438,6 +527,29 @@ export async function* dataGet(
         };
         return;
       }
+      const runRefused = refuseRunOfBehavior(input);
+      if (runRefused) {
+        yield { kind: "error", error: runRefused };
+        return;
+      }
+      let modelType: ModelType | undefined;
+      if (input.modelType !== undefined) {
+        if (workflowName) {
+          yield {
+            kind: "error",
+            error: validationFailed(
+              "A behavior type narrows a read by behavior, not by --workflow.",
+            ),
+          };
+          return;
+        }
+        const requested = parseRequestedType(input.modelType);
+        if (!requested.ok) {
+          yield { kind: "error", error: requested.error };
+          return;
+        }
+        modelType = requested.modelType;
+      }
 
       const events = workflowName
         ? workflowScopedGet(deps, input, workflowName, repoDir, version)
@@ -451,6 +563,9 @@ export async function* dataGet(
           input.byId ?? false,
           input.expectedName,
           input.recordedOwner,
+          modelType,
+          input.canReadOwner,
+          input.requestedName,
         );
       for await (const event of events) {
         yield event.kind === "error"
@@ -669,12 +784,13 @@ async function* workflowScopedGet(
     ownerDefinition: item.data.ownerDefinition,
     createdAt: item.data.createdAt.toISOString(),
     size: item.data.size,
+    ...referencedLogSize(item.data),
     checksum: item.data.checksum,
     contentPath: deps.toRelativePath(repoDir, item.contentPath),
   };
 
   if (input.includeContent) {
-    const rawContent = await readGuardedContent(
+    const encoded = await readEncodedContent(
       deps,
       {
         modelType: item.modelType.normalized,
@@ -682,7 +798,7 @@ async function* workflowScopedGet(
         dataName: item.data.name,
         version: item.data.version,
       },
-      item.data.size,
+      logicalSizeOf(item.data),
       () =>
         deps.getContent(
           item.modelType,
@@ -691,12 +807,23 @@ async function* workflowScopedGet(
           item.data.version,
         ),
     );
-    if (rawContent) {
-      const { content, contentEncoding } = encodeContent(rawContent);
-      output.content = content;
-      output.contentEncoding = contentEncoding;
+    if (encoded) {
+      output.content = encoded.content;
+      output.contentEncoding = encoded.contentEncoding;
     }
   }
+  output.contentPath = await readableDisplayedPath(
+    repoDir,
+    deps,
+    item.contentPath,
+    () =>
+      deps.readablePath?.(
+        item.modelType,
+        item.modelId,
+        item.data.name,
+        item.data.version,
+      ),
+  );
 
   const replacement = replacementFor(
     item.data,
@@ -736,6 +863,9 @@ async function* modelScopedGet(
   byId: boolean,
   expectedName?: string,
   recordedOwner?: RecordedDataOwner,
+  requestedType?: ModelType,
+  canReadOwner?: (owner: DataOwnerInfo) => Promise<boolean>,
+  requestedName?: string,
 ): AsyncIterable<DataGetEvent> {
   if (!dataName) {
     yield {
@@ -753,6 +883,9 @@ async function* modelScopedGet(
     expectedName,
     recordedOwner,
     dataName,
+    modelType: requestedType,
+    canReadOwner,
+    requestedName,
   });
   if (owner.kind === "error") {
     yield { kind: "error", error: owner.error };
@@ -760,21 +893,32 @@ async function* modelScopedGet(
   }
 
   const { modelType } = owner;
-  const data = await deps.findDataByName(
-    modelType,
-    owner.modelId,
-    dataName,
-    version,
-  );
+  const skipped = unstorableDataNameNote(dataName, deps.os ?? Deno.build.os);
+  let data: Awaited<ReturnType<DataGetDeps["findDataByName"]>>;
+  try {
+    data = await deps.findDataByName(
+      modelType,
+      owner.modelId,
+      dataName,
+      version,
+    );
+  } catch (error) {
+    // Windows may refuse even to look such a name up
+    if (skipped === undefined) throw error;
+    data = null;
+  }
 
   if (!data) {
     const versionInfo = version ? ` (version ${version})` : "";
+    const error = notFound(
+      "Data",
+      `"${dataName}" for behavior "${modelIdOrName}"${versionInfo}`,
+    );
     yield {
       kind: "error",
-      error: notFound(
-        "Data",
-        `"${dataName}" for behavior "${modelIdOrName}"${versionInfo}`,
-      ),
+      error: skipped === undefined
+        ? error
+        : { ...error, message: `${error.message}. ${skipped}` },
     };
     return;
   }
@@ -802,12 +946,13 @@ async function* modelScopedGet(
     ownerDefinition: data.ownerDefinition,
     createdAt: data.createdAt.toISOString(),
     size: data.size,
+    ...referencedLogSize(data),
     checksum: data.checksum,
     contentPath: deps.toRelativePath(repoDir, absoluteContentPath),
   };
 
   if (includeContent) {
-    const rawContent = await readGuardedContent(
+    const encoded = await readEncodedContent(
       deps,
       {
         modelType: modelType.normalized,
@@ -815,16 +960,27 @@ async function* modelScopedGet(
         dataName: resolvedName,
         version: data.version,
       },
-      data.size,
+      logicalSizeOf(data),
       () =>
         deps.getContent(modelType, owner.modelId, resolvedName, data.version),
     );
-    if (rawContent) {
-      const { content, contentEncoding } = encodeContent(rawContent);
-      output.content = content;
-      output.contentEncoding = contentEncoding;
+    if (encoded) {
+      output.content = encoded.content;
+      output.contentEncoding = encoded.contentEncoding;
     }
   }
+  output.contentPath = await readableDisplayedPath(
+    repoDir,
+    deps,
+    absoluteContentPath,
+    () =>
+      deps.readablePath?.(
+        modelType,
+        owner.modelId,
+        resolvedName,
+        data.version,
+      ),
+  );
 
   const replacement = replacementFor(
     data,
@@ -841,6 +997,18 @@ async function* modelScopedGet(
   output.warnings = [deprecationWarning(replacement, version === undefined)];
 
   yield { kind: "completed", data: output };
+}
+
+function referencedLogSize(
+  data: Pick<DataItem, "tags">,
+): { logicalSize?: number } {
+  try {
+    const ref = readRef(data.tags);
+    return ref === undefined ? {} : { logicalSize: ref.logicalSize };
+  } catch (error) {
+    if (error instanceof ContentRefError) return {};
+    throw error;
+  }
 }
 
 function replacementFor(
@@ -1027,4 +1195,22 @@ function matchesPin(
     location.item.modelType.normalized === pin.modelType &&
     location.item.modelId === pin.modelId &&
     location.item.data.version === pin.version;
+}
+
+/**
+ * a Windows checkout skips data whose name it cannot store as a file, so its
+ * absence there is not the data being missing
+ */
+export function unstorableDataNameNote(
+  dataName: string,
+  os: typeof Deno.build.os,
+): string | undefined {
+  if (os !== "windows") return undefined;
+  if (
+    windowsForbiddenCharacter(dataName) === undefined &&
+    !isWindowsDeviceName(dataName)
+  ) {
+    return undefined;
+  }
+  return "This Windows host cannot store that name as a file, so its data is not kept here; read it on a Linux or macOS host, or through a serve running on one";
 }

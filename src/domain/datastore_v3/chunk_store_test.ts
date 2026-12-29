@@ -30,6 +30,8 @@ import {
   ChunkIntegrityError,
   ChunkMissingError,
   ChunkPutError,
+  type ChunkReadRetry,
+  type ChunkReadRetryPolicy,
   ChunkStore,
   type ContentRangeReader,
   storageNamespaceOf,
@@ -818,21 +820,306 @@ Deno.test("ChunkStore.prefetch: one chunk is left to its read", async () => {
   assertEquals(storage.asked, []);
 });
 
-Deno.test("ChunkStore.prefetch: a storage that does not keep what it fetches is not read ahead", async () => {
+Deno.test("ChunkStore.prefetch: a storage without a prefetch of its own is read ahead, and the reads take what it got", async () => {
   const storage = new MemoryStorage();
+  const store = new ChunkStore(storage);
+  const signal = new AbortController().signal;
+  const a = await store.write(SOLO_NAMESPACE, bytesOf(10), signal);
+  const b = await store.write(SOLO_NAMESPACE, bytesOf(20), signal);
   const reads: string[] = [];
   const get = storage.get.bind(storage);
-  storage.get = (namespace, sha256, signal) => {
+  storage.get = (namespace, sha256, getSignal) => {
     reads.push(sha256);
+    return get(namespace, sha256, getSignal);
+  };
+  assert(!store.nativePrefetch);
+  const report = await store.prefetch(SOLO_NAMESPACE, [a, b], signal);
+  assertEquals(report?.fetched, 2);
+  assertEquals(reads.length, 2);
+  assertEquals(
+    await readAll(store.read(SOLO_NAMESPACE, a, signal)),
+    bytesOf(10),
+  );
+  assertEquals(
+    await readAll(store.read(SOLO_NAMESPACE, b, signal)),
+    bytesOf(20),
+  );
+  assertEquals(reads.length, 2);
+  await readAll(store.read(SOLO_NAMESPACE, a, signal));
+  assertEquals(reads.length, 3);
+});
+
+Deno.test("ChunkStore.prefetch: a chunk read ahead as missing reads as ChunkMissingError without a second get", async () => {
+  const storage = new MemoryStorage();
+  const store = new ChunkStore(storage);
+  const signal = new AbortController().signal;
+  const kept = await store.write(SOLO_NAMESPACE, bytesOf(10), signal);
+  const lost = BlobRef.create({ sha256: HASH("c"), size: 4 });
+  let gets = 0;
+  const get = storage.get.bind(storage);
+  storage.get = (namespace, sha256, getSignal) => {
+    gets++;
+    return get(namespace, sha256, getSignal);
+  };
+  const report = await store.prefetch(SOLO_NAMESPACE, [kept, lost], signal);
+  assertEquals(report?.missing, 1);
+  assertEquals(gets, 2);
+  await assertRejects(
+    () => readAll(store.read(SOLO_NAMESPACE, lost, signal)),
+    ChunkMissingError,
+  );
+  assertEquals(gets, 2);
+});
+
+Deno.test("ChunkStore.prefetch: bytes read ahead are checked as a read checks them", async () => {
+  const storage = new MemoryStorage();
+  const store = new ChunkStore(storage);
+  const signal = new AbortController().signal;
+  const good = await store.write(SOLO_NAMESPACE, bytesOf(10), signal);
+  const other = await store.write(SOLO_NAMESPACE, bytesOf(11), signal);
+  // the storage answers the first chunk's hash with other bytes of its size
+  const get = storage.get.bind(storage);
+  storage.get = async (namespace, sha256, getSignal) =>
+    sha256 === good.sha256
+      ? new Uint8Array(10).fill(9)
+      : await get(namespace, sha256, getSignal);
+  await store.prefetch(SOLO_NAMESPACE, [good, other], signal);
+  await assertRejects(
+    () => readAll(store.read(SOLO_NAMESPACE, good, signal)),
+    ChunkIntegrityError,
+  );
+});
+
+Deno.test("ChunkStore.releaseFetched and discardReadAhead drop chunks read ahead but never read", async () => {
+  for (const drop of ["release", "discard"] as const) {
+    const storage = new MemoryStorage();
+    const store = new ChunkStore(storage);
+    const signal = new AbortController().signal;
+    const a = await store.write(SOLO_NAMESPACE, bytesOf(10), signal);
+    const b = await store.write(SOLO_NAMESPACE, bytesOf(20), signal);
+    let gets = 0;
+    const get = storage.get.bind(storage);
+    storage.get = (namespace, sha256, getSignal) => {
+      gets++;
+      return get(namespace, sha256, getSignal);
+    };
+    await store.prefetch(SOLO_NAMESPACE, [a, b], signal);
+    if (drop === "release") await store.releaseFetched(signal);
+    else store.discardReadAhead();
+    await readAll(store.read(SOLO_NAMESPACE, a, signal));
+    assertEquals(gets, 3, drop);
+  }
+});
+
+Deno.test("ChunkStore.prefetch: a storage with a prefetch of its own is never read ahead in memory", async () => {
+  const storage = new MemoryStorage();
+  const asked: string[][] = [];
+  const prefetching = Object.assign(storage, {
+    prefetch: (_ns: string, hashes: readonly string[]) => {
+      asked.push([...hashes]);
+      return Promise.resolve({
+        requested: hashes.length,
+        fetched: 0,
+        retries: 0,
+        failed: 0,
+      });
+    },
+  });
+  const store = new ChunkStore(prefetching);
+  const signal = new AbortController().signal;
+  const a = await store.write(SOLO_NAMESPACE, bytesOf(10), signal);
+  const b = await store.write(SOLO_NAMESPACE, bytesOf(20), signal);
+  let gets = 0;
+  const get = storage.get.bind(storage);
+  storage.get = (namespace, sha256, getSignal) => {
+    gets++;
+    return get(namespace, sha256, getSignal);
+  };
+  assert(store.nativePrefetch);
+  await store.prefetch(SOLO_NAMESPACE, [a, b], signal);
+  assertEquals(asked.length, 1);
+  assertEquals(gets, 0);
+});
+
+const httpError = (status: number, message = `HTTP ${status}`) =>
+  Object.assign(new Error(message), { httpStatusCode: status });
+
+// throws the queued failures, one per get, before reading the chunk
+function failingGets(storage: MemoryStorage, failures: unknown[]): {
+  gets: () => number;
+} {
+  let gets = 0;
+  const get = storage.get.bind(storage);
+  storage.get = (namespace, sha256, signal) => {
+    gets++;
+    if (failures.length > 0) return Promise.reject(failures.shift());
     return get(namespace, sha256, signal);
   };
-  await new ChunkStore(storage).prefetch(
-    SOLO_NAMESPACE,
-    [
-      BlobRef.create({ sha256: HASH("a"), size: 1 }),
-      BlobRef.create({ sha256: HASH("b"), size: 1 }),
-    ],
-    new AbortController().signal,
+  return { gets: () => gets };
+}
+
+function retryPolicy(
+  sleeps: number[],
+  overrides: Partial<ChunkReadRetryPolicy> = {},
+): ChunkReadRetryPolicy {
+  return {
+    attempts: 4,
+    baseDelayMs: 100,
+    maxDelayMs: 300,
+    isTransient: (error) => {
+      const status = (error as { httpStatusCode?: unknown }).httpStatusCode;
+      return typeof status === "number" && status >= 500;
+    },
+    sleep: (ms) => {
+      sleeps.push(ms);
+      return Promise.resolve();
+    },
+    ...overrides,
+  };
+}
+
+Deno.test("ChunkStore.read: a transient failure is retried after a backoff and the content delivered", async () => {
+  const storage = new MemoryStorage();
+  const sleeps: number[] = [];
+  const retries: ChunkReadRetry[] = [];
+  const store = new ChunkStore(storage, {
+    readRetry: retryPolicy(sleeps, { onRetry: (r) => retries.push(r) }),
+  });
+  const content = bytesOf(10);
+  const ref = await store.write(NS, content, live());
+  const unavailable = httpError(503);
+  const { gets } = failingGets(storage, [unavailable]);
+  assertEquals(await readAll(store.read(NS, ref, live())), content);
+  assertEquals(gets(), 2);
+  assertEquals(sleeps.length, 1);
+  assert(sleeps[0] >= 50 && sleeps[0] <= 100, `${sleeps[0]} within [50, 100]`);
+  assertEquals(
+    retries.map(({ sha256, attempt, attempts, error }) => ({
+      sha256,
+      attempt,
+      attempts,
+      error,
+    })),
+    [{ sha256: ref.sha256, attempt: 1, attempts: 4, error: unavailable }],
   );
-  assertEquals(reads, []);
+});
+
+Deno.test("ChunkStore.read: a missing chunk, an integrity mismatch and a 4xx are read once, never retried", async () => {
+  const sleeps: number[] = [];
+  const missing = new MemoryStorage();
+  const missingStore = new ChunkStore(missing, {
+    readRetry: retryPolicy(sleeps),
+  });
+  const ref = await missingStore.write(NS, bytesOf(10), live());
+  missing.chunks.clear();
+  const missingGets = failingGets(missing, []);
+  await assertRejects(
+    () => readAll(missingStore.read(NS, ref, live())),
+    ChunkMissingError,
+  );
+  assertEquals(missingGets.gets(), 1);
+
+  const corrupt = new MemoryStorage();
+  const corruptStore = new ChunkStore(corrupt, {
+    readRetry: retryPolicy(sleeps),
+  });
+  await corruptStore.write(NS, bytesOf(10), live());
+  corrupt.chunks.set(`team-a/${ref.sha256}`, bytesOf(10).fill(1));
+  const corruptGets = failingGets(corrupt, []);
+  await assertRejects(
+    () => readAll(corruptStore.read(NS, ref, live())),
+    ChunkIntegrityError,
+  );
+  assertEquals(corruptGets.gets(), 1);
+
+  const refused = new MemoryStorage();
+  const refusedStore = new ChunkStore(refused, {
+    readRetry: retryPolicy(sleeps),
+  });
+  await refusedStore.write(NS, bytesOf(10), live());
+  const notFound = httpError(404);
+  const refusedGets = failingGets(refused, [notFound]);
+  const error = await assertRejects(() =>
+    readAll(refusedStore.read(NS, ref, live()))
+  );
+  assertEquals(error, notFound);
+  assertEquals(refusedGets.gets(), 1);
+  assertEquals(sleeps, []);
+});
+
+Deno.test("ChunkStore.read: retries stop at the attempt limit with backoff growing to its cap, and the last failure surfaces", async () => {
+  const storage = new MemoryStorage();
+  const sleeps: number[] = [];
+  const store = new ChunkStore(storage, { readRetry: retryPolicy(sleeps) });
+  const ref = await store.write(NS, bytesOf(10), live());
+  const { gets } = failingGets(
+    storage,
+    [1, 2, 3, 4, 5].map((n) => httpError(503, `failure ${n}`)),
+  );
+  await assertRejects(
+    () => readAll(store.read(NS, ref, live())),
+    Error,
+    "failure 4",
+  );
+  assertEquals(gets(), 4);
+  assertEquals(sleeps.length, 3);
+  sleeps.forEach((ms, index) => {
+    const ceiling = Math.min(300, 100 * 2 ** index);
+    assert(
+      ms >= ceiling / 2 && ms <= ceiling,
+      `retry ${index + 1}: ${ms} within [${ceiling / 2}, ${ceiling}]`,
+    );
+  });
+});
+
+Deno.test("ChunkStore.read: an abort during the backoff rejects at once with its reason", async () => {
+  const storage = new MemoryStorage();
+  const controller = new AbortController();
+  const store = new ChunkStore(storage, {
+    readRetry: {
+      attempts: 6,
+      baseDelayMs: 60_000,
+      maxDelayMs: 60_000,
+      isTransient: () => true,
+      // aborted only once the backoff's wait has begun
+      onRetry: () =>
+        queueMicrotask(() => controller.abort(new Error("stopped"))),
+    },
+  });
+  const ref = await store.write(NS, bytesOf(10), live());
+  const { gets } = failingGets(storage, [httpError(503), httpError(503)]);
+  await assertRejects(
+    () => readAll(store.read(NS, ref, controller.signal)),
+    Error,
+    "stopped",
+  );
+  assertEquals(gets(), 1);
+});
+
+Deno.test("ChunkStore.read: without a retry policy a failed read surfaces at once", async () => {
+  const storage = new MemoryStorage();
+  const store = new ChunkStore(storage);
+  const ref = await store.write(NS, bytesOf(10), live());
+  const unavailable = httpError(503);
+  const { gets } = failingGets(storage, [unavailable]);
+  const error = await assertRejects(() => readAll(store.read(NS, ref, live())));
+  assertEquals(error, unavailable);
+  assertEquals(gets(), 1);
+});
+
+Deno.test("ChunkStore: refuses a read retry with no attempts or a cap below its base delay", () => {
+  for (
+    const policy of [
+      retryPolicy([], { attempts: 0 }),
+      retryPolicy([], { attempts: 1.5 }),
+      retryPolicy([], { baseDelayMs: -1 }),
+      retryPolicy([], { maxDelayMs: 50 }),
+    ]
+  ) {
+    assertThrows(
+      () => new ChunkStore(new MemoryStorage(), { readRetry: policy }),
+      Error,
+      "chunk read retry",
+    );
+  }
 });

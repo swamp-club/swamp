@@ -19,7 +19,7 @@
 
 import { Command } from "@cliffy/command";
 import { ensureDir, walk } from "@std/fs";
-import { dirname, join } from "@std/path";
+import { dirname, join, resolve } from "@std/path";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import {
@@ -48,6 +48,7 @@ import {
   RepoMarkerRepository,
 } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
+import { swampPath } from "../../infrastructure/persistence/paths.ts";
 import {
   catalogDbPath,
   createCatalogStore,
@@ -70,6 +71,7 @@ import { UserError } from "../../domain/errors.ts";
 import {
   compareFiles,
   dirContents,
+  dirHasFiles,
   findFileCollisions,
   mergeDirInto,
   removeCatalogFiles,
@@ -342,6 +344,7 @@ export const datastoreNamespaceUnsetCommand = new Command()
 
 async function dirSize(
   path: string,
+  ignore: (name: string) => boolean = () => false,
 ): Promise<{ fileCount: number; totalBytes: number }> {
   let fileCount = 0;
   let totalBytes = 0;
@@ -349,6 +352,7 @@ async function dirSize(
     for await (
       const entry of walk(path, { includeFiles: true, includeDirs: false })
     ) {
+      if (ignore(entry.name)) continue;
       fileCount++;
       try {
         const stat = await Deno.stat(entry.path);
@@ -364,6 +368,14 @@ async function dirSize(
     throw e;
   }
   return { fileCount, totalBytes };
+}
+
+function realPathOf(path: string): string {
+  try {
+    return Deno.realPathSync(path);
+  } catch {
+    return resolve(path);
+  }
 }
 
 function buildMigrateDeps(
@@ -401,19 +413,28 @@ function buildMigrateDeps(
       return false;
     },
     dirContents: (path: string) => dirContents(path),
+    isCheckoutLocal: !isExtension &&
+      realPathOf(dsBasePath) === realPathOf(swampPath(repoDir)),
+    dirHasFiles: async (path, ignore) => {
+      try {
+        return await dirHasFiles(path, ignore);
+      } catch (error) {
+        if (error instanceof Deno.errors.NotFound) return false;
+        throw error;
+      }
+    },
     dirSize,
     // flagged first, so a move never happens unflagged
     renameDir: async (source: string, destination: string) => {
       requireFullV3Recovery(repoDir);
       await Deno.rename(source, destination);
     },
-    findFileCollisions: (source: string, destination: string) =>
-      findFileCollisions(source, destination),
+    findFileCollisions,
     compareFiles: (a: string, b: string) => compareFiles(a, b),
     removeFile: (path: string) => Deno.remove(path),
-    mergeDirInto: (source: string, destination: string) => {
+    mergeDirInto: (source, destination, leave) => {
       requireFullV3Recovery(repoDir);
-      return mergeDirInto(source, destination);
+      return mergeDirInto(source, destination, leave);
     },
     ensureDir: (path: string) => ensureDir(path),
     removeOrphanedCatalogFiles: (namespaceDataDir: string) =>
@@ -421,7 +442,7 @@ function buildMigrateDeps(
     invalidateCatalog: () => {
       catalogStore = createCatalogStore(repoDir);
       try {
-        catalogStore.invalidate();
+        catalogStore.invalidate({ rowsMoved: true });
       } finally {
         catalogStore.close();
       }

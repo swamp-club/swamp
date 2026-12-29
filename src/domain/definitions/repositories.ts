@@ -17,13 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import type { ModelType } from "../models/model_type.ts";
+import type { ModelType, ModelTypeInput } from "../models/model_type.ts";
+import type { UnreadableConfigFile } from "../unreadable_config_file.ts";
 import type { Definition, DefinitionId } from "./definition.ts";
 
 /**
- * finds definitions declaring an id without reading every definition on each
- * request; answers as findAllIncludingAutoGlobal filtered by id would when the
- * view began
+ * finds definitions declaring an id or name without reading every definition
+ * on each request; answers as findAllIncludingAutoGlobal filtered by that id
+ * or name would when the view began
  */
 export interface DefinitionOwnerIndex {
   begin(signal?: AbortSignal): Promise<DefinitionOwnerView>;
@@ -40,15 +41,35 @@ export interface DefinitionOwnerView {
    * Every definition declaring `id`, each as its file declares it now, primary
    * definitions first, in the order a scan of every definition reads them.
    */
-  findAllById(id: DefinitionId): Promise<DefinitionOwner[]>;
+  findAllById(id: DefinitionId): Promise<DefinitionOwnerMatch[]>;
+  /** Every definition declaring `name`, ordered as findAllById orders them. */
+  findAllByName(name: string): Promise<DefinitionOwnerMatch[]>;
+}
+
+export interface DefinitionOwnerMatch extends DefinitionOwner {
+  // false for an auto-definition
+  primary: boolean;
+}
+
+export interface SaveDefinitionOptions {
+  /**
+   * a new name that cannot be committed at once, other than one that is taken,
+   * commits with the open unit: for a record its writer cannot go on without
+   */
+  readonly orStage?: boolean;
+  /**
+   * the name a rename moves it from, whose file goes even when the new name's
+   * already holds this content, as a rename that was cut off leaves it
+   */
+  readonly renamedFrom?: string;
 }
 
 export interface DefinitionRepository {
-  findById(type: ModelType, id: DefinitionId): Promise<Definition | null>;
+  findById(type: ModelTypeInput, id: DefinitionId): Promise<Definition | null>;
 
-  findAll(type: ModelType): Promise<Definition[]>;
+  findAll(type: ModelTypeInput): Promise<Definition[]>;
 
-  findByName(type: ModelType, name: string): Promise<Definition | null>;
+  findByName(type: ModelTypeInput, name: string): Promise<Definition | null>;
 
   findByNameGlobal(
     name: string,
@@ -81,11 +102,18 @@ export interface DefinitionRepository {
 
   /**
    * one scan for a caller that needs findAllByIdGlobal for many ids: it groups
-   * this by id instead of scanning once per id
+   * this by id instead of scanning once per id. Primary definitions come
+   * first; auto-definitions are marked.
    */
   findAllIncludingAutoGlobal?(): Promise<
-    { definition: Definition; type: ModelType }[]
+    { definition: Definition; type: ModelType; auto?: true }[]
   >;
+
+  /**
+   * every file that may hold a definition no lookup can return; optional: a
+   * repository without files has none
+   */
+  findUnreadableDefinitions?(): Promise<UnreadableConfigFile[]>;
 
   /**
    * reads from where the repository last saw it, without scanning; null when
@@ -107,7 +135,28 @@ export interface DefinitionRepository {
     name: string,
   ): Promise<{ definition: Definition; type: ModelType } | null>;
 
-  save(type: ModelType, definition: Definition): Promise<void>;
+  /**
+   * runs fn while no other process creates a definition under this name; fn
+   * looks the name up again before it creates one
+   */
+  withCreateLock?<T>(name: string, fn: () => Promise<T>): Promise<T>;
+
+  /**
+   * saves a definition a run by type has just created where every clone
+   * sharing the datastore finds it, as a CLI run by type does
+   */
+  saveCreated?(type: ModelType, definition: Definition): Promise<void>;
+
+  /**
+   * a name the definition does not have yet is committed before its file is
+   * written: DefinitionNameTakenError when another definition holds it, and no
+   * file changes
+   */
+  save(
+    type: ModelType,
+    definition: Definition,
+    options?: SaveDefinitionOptions,
+  ): Promise<void>;
 
   /**
    * only files declaring id are removed; deleting a definition that does not

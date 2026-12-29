@@ -273,7 +273,7 @@ Deno.test("assertV3BucketHost: refuses a provider without the v3 capabilities, W
     "a custom apiEndpoint has no Litestream equivalent",
   );
   assertEquals(
-    assertV3BucketHost(bucketProvider().provider, "@test/bucket", LINUX).type,
+    assertV3BucketHost(bucketProvider().provider, "@test/bucket", LINUX)?.type,
     "s3",
   );
 });

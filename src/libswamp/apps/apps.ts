@@ -40,6 +40,7 @@ import {
 } from "../../domain/apps/app_launch.ts";
 import type { LibSwampContext } from "../context.ts";
 import {
+  declaredPlatformProblem,
   formatRequirement,
   type HeldPlatform,
   platformRefusal,
@@ -57,9 +58,9 @@ export interface AppDeps {
   platforms?: () => Promise<readonly HeldPlatform[]>;
 }
 
-/** A behavior an app may call, and the only methods of it the app may run. */
+/** Methods an app may run on one behavior, or with no behavior on any of the type; a request by a named entry's name is decided by that entry alone. */
 export interface AppMethod {
-  readonly behavior: string;
+  readonly behavior?: string;
   readonly type: string;
   readonly methods: readonly string[];
 }
@@ -75,6 +76,8 @@ export interface AppSummary {
   readonly capabilities: readonly string[];
   readonly run: readonly string[];
   readonly methods: readonly AppMethod[];
+  /** Repository paths it may read, as `app.yaml`'s `files:` patterns. */
+  readonly files: readonly string[];
   /** What `approve` must be sent, so an operator approves what they saw. */
   readonly capabilityKey: string;
   readonly approvedBy?: string;
@@ -83,6 +86,8 @@ export interface AppSummary {
   readonly platform: string;
   /** Why this swamp cannot run it, when its platform is not one it serves. */
   readonly platformProblem?: string;
+  /** Set when `app.yaml` claims an older platform than a capability it names. */
+  readonly declaredPlatformProblem?: string;
 }
 
 export interface AppListData {
@@ -105,6 +110,11 @@ async function summarize(
   const platformProblem = held === undefined
     ? null
     : platformRefusal(requirement, held);
+  const declared = declaredPlatformProblem({
+    platform: requirement,
+    capabilities: app.descriptor.capabilities,
+    methods: app.descriptor.methods,
+  });
   return {
     name: app.descriptor.name,
     title: app.descriptor.title,
@@ -117,12 +127,14 @@ async function summarize(
     capabilities: app.descriptor.capabilities,
     run: app.descriptor.run,
     methods: app.descriptor.methods,
+    files: app.descriptor.files,
     capabilityKey: key,
     ...(approval !== null
       ? { approvedBy: approval.approvedBy, approvedAt: approval.approvedAt }
       : {}),
     platform: formatRequirement(requirement),
     ...(platformProblem !== null ? { platformProblem } : {}),
+    ...(declared !== null ? { declaredPlatformProblem: declared } : {}),
   };
 }
 
@@ -168,6 +180,7 @@ export interface AppApproveData {
   readonly capabilities: readonly string[];
   readonly run: readonly string[];
   readonly methods: readonly AppMethod[];
+  readonly files: readonly string[];
   readonly capabilityKey: string;
   readonly approvedBy: string;
   readonly approvedAt: string;
@@ -179,7 +192,7 @@ export type AppApproveEvent =
 
 export async function* appApprove(
   _ctx: LibSwampContext,
-  deps: Pick<AppDeps, "catalog" | "approvals" | "now">,
+  deps: Pick<AppDeps, "catalog" | "approvals" | "now" | "platforms">,
   input: AppApproveInput,
 ): AsyncIterable<AppApproveEvent> {
   yield* withGeneratorSpan(
@@ -201,6 +214,21 @@ export async function* appApprove(
         };
         return;
       }
+      if (deps.platforms !== undefined) {
+        const refusal = platformRefusal(
+          platformRequirement(app.descriptor.platform),
+          await deps.platforms(),
+        );
+        if (refusal !== null) {
+          yield {
+            kind: "error",
+            error: validationFailed(
+              `${input.name} cannot be enabled here. ${refusal}`,
+            ),
+          };
+          return;
+        }
+      }
       const approvedAt = deps.now().toISOString();
       await deps.approvals.save({
         name: input.name,
@@ -215,6 +243,7 @@ export async function* appApprove(
           capabilities: app.descriptor.capabilities,
           run: app.descriptor.run,
           methods: app.descriptor.methods,
+          files: app.descriptor.files,
           capabilityKey: key,
           approvedBy: input.approvedBy,
           approvedAt,
@@ -266,6 +295,7 @@ export interface AppLaunchData {
   readonly capabilities: readonly string[];
   readonly run: readonly string[];
   readonly methods: readonly AppMethod[];
+  readonly files: readonly string[];
 }
 
 export type AppLaunchEvent =
@@ -294,6 +324,7 @@ export async function* appLaunch(
         capabilities: app.descriptor.capabilities,
         run: app.descriptor.run,
         methods: app.descriptor.methods,
+        files: app.descriptor.files,
       };
       if (app.devUrl !== undefined) {
         yield { kind: "completed", data: { ...shared, url: app.devUrl } };

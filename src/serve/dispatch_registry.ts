@@ -24,10 +24,11 @@ import type { ModelType } from "../domain/models/model_type.ts";
 import type {
   VaultExtractionResult,
 } from "../domain/expressions/vault_reference_extractor.ts";
-import type { SecretRedactor } from "../domain/secrets/secret_redactor.ts";
+import { SecretRedactor } from "../domain/secrets/secret_redactor.ts";
 import type { RunVaultAccess } from "../domain/vaults/run_vault_access.ts";
 import type { SecretReference } from "../domain/vaults/secret_bag_registry.ts";
 import type { RunProgress } from "../domain/remote/run_progress.ts";
+import type { RemoteRunModel } from "../domain/remote/remote_dispatch.ts";
 
 export interface ActiveDispatch {
   /** Captured by serve; never supplied by the worker. */
@@ -42,6 +43,7 @@ export interface ActiveDispatch {
   definitionName: string;
   definitionTags: Record<string, string>;
   runtimeTags?: Record<string, string>;
+  initiatedBy?: string;
   tagOverrides?: Record<string, string>;
   dataOutputOverrides?: DataOutputOverride[];
   dataRepo?: UnifiedDataRepository;
@@ -52,17 +54,16 @@ export interface ActiveDispatch {
    * set admits nothing
    */
   bagReferences?: ReadonlySet<string>;
-  /**
-   * seeded with the secret values the step was dispatched with and grown with
-   * every value resolveSecret or the protected load route delivers afterwards;
-   * the data plane scrubs resource writes with it
-   */
+  /** the bag references whose values stored data must not hold */
+  markedReferences?: ReadonlySet<string>;
+  // Authored sensitive literals seed the redactor before the first secret load.
   redactor?: SecretRedactor;
-  /**
-   * a version 6 dispatch carries references only, so resolveSecret reads no
-   * value for it: its runner loads through the protected route
-   */
-  protocolVersion?: number;
+  /** the run's redactor, which must also learn each value the worker loads */
+  runRedactor?: SecretRedactor;
+  /** the specs already warned about, as each write builds its own writer */
+  readValueWarned?: Set<string>;
+  /** absent when the dispatch cannot start nested runs */
+  runModel?: RemoteRunModel;
   /**
    * recorded by serve so a worker's request can never choose the trace its work
    * joins
@@ -85,6 +86,25 @@ export function bagReferenceSet(
   return new Set(
     (references ?? []).map((ref) => bagReferenceId(ref.vaultName, ref.key)),
   );
+}
+
+/**
+ * both redactors must know a value before the reply that carries it leaves; one
+ * not marked is masked in all the run shows, but kept in stored data
+ */
+export function registerDeliveredSecret(
+  dispatch: ActiveDispatch,
+  value: string,
+  marked: boolean,
+): void {
+  const redactor = dispatch.redactor ??= new SecretRedactor();
+  if (marked) {
+    redactor.addSecret(value);
+    dispatch.runRedactor?.addSecret(value);
+  } else {
+    redactor.addShownSecret(value);
+    dispatch.runRedactor?.addShownSecret(value);
+  }
 }
 
 export class DispatchRegistry {

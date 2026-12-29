@@ -40,6 +40,9 @@ export function isBriefFile(path: string): boolean {
 
 export const BRIEF_HEADER = "<!-- swamp start brief v1 -->";
 
+/** pinned on both sides: the getting-started skill reads this section */
+export const ABOUT_WORK_HEADING = "# About my work";
+
 /** the line the swampify skill reads the page's address from; pinned on both sides */
 export const SWAMPIFY_PAGE_LINE_PREFIX = "- Swampify page: ";
 
@@ -67,8 +70,8 @@ export function swampifyPageUrl(
 }
 
 /**
- * Renders the brief the agent reads. The task goes in verbatim; no other
- * user input appears anywhere in it.
+ * Renders the brief the agent reads. The task and the user's description of
+ * their work go in verbatim; no other user input appears anywhere in it.
  */
 export function renderBrief(input: {
   task: StartTask;
@@ -77,6 +80,9 @@ export function renderBrief(input: {
   imported?: boolean;
   /** swampify briefs only; the line is left out without it */
   swampifyPageUrl?: string | null;
+  aboutWork?: string;
+  /** the guided flow's steps and About my work; without it, the earlier brief */
+  guided?: boolean;
 }): string {
   if (input.task.kind === "swampify") {
     // The Swampify task carries its own steps, and is always the user's repo.
@@ -110,13 +116,32 @@ export function renderBrief(input: {
     workspaceLine,
     `- Agent: ${input.harnessDisplayName}`,
     "",
+    ...(input.guided && input.aboutWork
+      ? [ABOUT_WORK_HEADING, "", input.aboutWork, ""]
+      : []),
     "# How to work on this",
     "",
     "1. Before you run anything that touches a real system, confirm the target with",
     "   the user: which account, cluster, project or repository.",
     "2. Use the swamp-getting-started skill from its brief entry point.",
-    "3. Prefer a method that reads (get, list, describe) for the first run.",
-    "4. Show the user the result in this conversation.",
+    ...(!input.guided
+      ? [
+        "3. Prefer a method that reads (get, list, describe) for the first run.",
+        "4. Show the user the result in this conversation.",
+      ]
+      : [
+        ...(input.aboutWork
+          ? [
+            '3. If the task asks what to automate, read "About my work" and suggest',
+            "   three things to build, each backed by an existing extension and able",
+            "   to start read-only; let the user pick one.",
+          ]
+          : ["3. Build the task as a behavior the user can rerun."]),
+        "4. The first run reads only: a method such as get, list or check, against",
+        "   one target, asking for no new credentials.",
+        "5. After it, explain in one short paragraph what you built: the behavior's",
+        "   name, what it recorded as data, and that `swamp dashboard` shows every run.",
+      ]),
     "",
   ].join("\n");
 }

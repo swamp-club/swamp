@@ -19,10 +19,10 @@
 
 import "../src/domain/models/models.ts";
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
-import { ensureDir } from "@std/fs";
 import { join } from "@std/path";
+import { Command } from "@cliffy/command";
+import { repoUpgradeCommand } from "../src/cli/commands/repo_init.ts";
 import { withMockedFetch } from "@swamp-club/swamp-testing";
-import { createTarGz } from "../src/infrastructure/archive/tar_archive.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { swampPath } from "../src/infrastructure/persistence/paths.ts";
@@ -35,7 +35,12 @@ import {
   UNSET_ENV,
 } from "./usecase_sync_fixtures.ts";
 import { linkSharedSwampDenoCache } from "./test_helpers.ts";
+import {
+  buildExtensionArchive,
+  registryHandler,
+} from "./extension_registry_fixture.ts";
 import { datastoreRecords, withV3RowRepos } from "./usecase_v3_fixtures.ts";
+import { grant, sendRequest } from "./serve_request_harness.ts";
 import { openV3Datastore } from "../src/infrastructure/datastore_v3/v3_datastore.ts";
 
 await initializeLogging({});
@@ -46,98 +51,28 @@ const V2 = "2026.02.01.1";
 const REGISTRY = "https://registry.test";
 const ARCHIVE_HOST = "https://archives.test";
 
-async function buildArchive(version: string): Promise<Uint8Array> {
-  const dir = await Deno.makeTempDir({ prefix: "swamp_3279_arc_" });
-  try {
-    const extDir = join(dir, "extension");
-    await ensureDir(join(extDir, "models"));
-    await Deno.writeTextFile(
-      join(extDir, "manifest.yaml"),
-      `manifestVersion: 1\nname: "${EXTENSION}"\nversion: "${version}"\n` +
-        `models:\n  - m.ts\n`,
-    );
-    await Deno.writeTextFile(
-      join(extDir, "models", "m.ts"),
-      `export const model = { type: "${EXTENSION}/m", version: "${version}", methods: {} };\n`,
-    );
-    await createTarGz(extDir, join(dir, "a.tar.gz"));
-    return await Deno.readFile(join(dir, "a.tar.gz"));
-  } finally {
-    await Deno.remove(dir, { recursive: true }).catch(() => {});
-  }
-}
+const buildArchive = (version: string) =>
+  buildExtensionArchive(EXTENSION, version);
 
-function registry(
+const registry = (
   archives: Map<string, Uint8Array>,
   latest: { version: string },
-): (request: Request) => Response {
-  const name = encodeURIComponent(EXTENSION);
-  return (request) => {
-    const url = new URL(request.url);
-    const path = decodeURIComponent(url.pathname);
-    if (url.origin === ARCHIVE_HOST) {
-      const archive = archives.get(path.slice(1));
-      if (archive) return new Response(new Uint8Array(archive));
-    }
-    if (url.origin === REGISTRY) {
-      if (
-        path === `/api/v1/extensions/${EXTENSION}` ||
-        url.pathname === `/api/v1/extensions/${name}`
-      ) {
-        return Response.json({
-          id: "ext-1",
-          name: EXTENSION,
-          namespace: "@test",
-          description: "v3 lockfile fixture",
-          repository: null,
-          homepageUrl: null,
-          license: null,
-          platforms: [],
-          labels: [],
-          contentTypes: ["models"],
-          contentNames: [],
-          latestVersion: latest.version,
-          author: null,
-          createdAt: "2026-01-01T00:00:00Z",
-          updatedAt: "2026-01-01T00:00:00Z",
-          yankedAt: null,
-          yankReason: null,
-          deprecatedAt: null,
-          deprecatedByUserId: null,
-          deprecationReason: null,
-          supersededBy: null,
-          repositoryVerified: null,
-          repositoryVerifiedAt: null,
-          repositoryVerifiedUrl: null,
-          pullCount: 0,
-        });
-      }
-      const download = path.match(/^\/api\/v1\/extensions\/.+@(.+)\/download$/);
-      if (download) {
-        return new Response(null, {
-          status: 302,
-          headers: { location: `${ARCHIVE_HOST}/${download[1]}` },
-        });
-      }
-      if (path.endsWith("/checksum")) {
-        return new Response(null, { status: 404 });
-      }
-      if (path.endsWith("/latest")) {
-        return Response.json({ version: latest.version });
-      }
-    }
-    throw new Error(
-      `unexpected network request: ${request.method} ${request.url}`,
-    );
-  };
-}
+) =>
+  registryHandler({
+    name: EXTENSION,
+    archives,
+    latest,
+    registry: REGISTRY,
+    archiveHost: ARCHIVE_HOST,
+  });
 
 async function withV3Registry(
   latest: { version: string },
   fn: (repos: RowRepos, datastorePath: string) => Promise<void>,
+  v1Archive?: Uint8Array,
 ): Promise<void> {
   const archives = new Map([
-    [V1, await buildArchive(V1)],
+    [V1, v1Archive ?? await buildArchive(V1)],
     [V2, await buildArchive(V2)],
   ]);
   const home = await Deno.makeTempDir({ prefix: "swamp_3279_home_" });
@@ -315,5 +250,170 @@ Deno.test({
         `${EXTENSION}@${V1}`,
       );
     });
+  },
+});
+
+const DEPENDENCY = "@test/lockpub-v3-dep";
+
+const UPDATE_ONLY = grant({
+  actions: ["admin"],
+  resource: { kind: "access", pattern: "swamp/extension-update" },
+});
+
+const MODEL_ADMIN = grant({
+  actions: ["admin"],
+  resource: { kind: "model", pattern: "*" },
+});
+
+/** V2 of the extension declares a dependency the lockfile does not list */
+async function withDependencyRegistry(
+  fn: (repos: RowRepos) => Promise<void>,
+): Promise<void> {
+  const latest = { version: V1 };
+  const extension = registryHandler({
+    name: EXTENSION,
+    archives: new Map([
+      [V1, await buildArchive(V1)],
+      [V2, await buildExtensionArchive(EXTENSION, V2, [DEPENDENCY])],
+    ]),
+    latest,
+    registry: REGISTRY,
+    archiveHost: ARCHIVE_HOST,
+  });
+  const dependency = registryHandler({
+    name: DEPENDENCY,
+    archives: new Map([[V1, await buildExtensionArchive(DEPENDENCY, V1)]]),
+    latest: { version: V1 },
+    registry: REGISTRY,
+    archiveHost: ARCHIVE_HOST,
+  });
+  const home = await Deno.makeTempDir({ prefix: "swamp_5330_home_" });
+  try {
+    await linkSharedSwampDenoCache(home);
+    await withMockedEnv(
+      {
+        ...UNSET_ENV,
+        SWAMP_CLUB_URL: REGISTRY,
+        HOME: home,
+        SWAMP_HOME: home,
+        SWAMP_CONFIG_DIR: join(home, ".config", "swamp"),
+      },
+      () =>
+        withMockedFetch(
+          (request) => {
+            const path = decodeURIComponent(new URL(request.url).pathname);
+            return path.includes(DEPENDENCY)
+              ? dependency(request)
+              : extension(request);
+          },
+          () =>
+            withV3RowRepos({ managedConfig: true }, async (repos) => {
+              await runCli({
+                args: cli(repos, "extension", "pull", `${EXTENSION}@${V1}`),
+              });
+              latest.version = V2;
+              await fn(repos);
+            }),
+        ),
+    );
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(home, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(home, { recursive: true });
+    }
+  }
+}
+
+async function updateAs(repos: RowRepos, grants: ReturnType<typeof grant>[]) {
+  return await sendRequest(serveCtx(repos, { grants }), {
+    type: "extension.update",
+    id: crypto.randomUUID(),
+    payload: { extensionName: EXTENSION },
+  });
+}
+
+Deno.test({
+  name:
+    "extension update grant: serve refuses an update that would add a dependency, and keeps the old version",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withDependencyRegistry(async (repos) => {
+      const frames = await updateAs(repos, [UPDATE_ONLY]);
+      assertStringIncludes(JSON.stringify(frames), "may not add an extension");
+      assertEquals(await lockfileEntries(repos.repoA), [`${EXTENSION}@${V1}`]);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "extension update grant: a model-kind admin's update installs the new dependency",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withDependencyRegistry(async (repos) => {
+      await updateAs(repos, [MODEL_ADMIN]);
+      assertEquals(await lockfileEntries(repos.repoA), [
+        `${DEPENDENCY}@${V1}`,
+        `${EXTENSION}@${V2}`,
+      ]);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "v3 extension lockfile: repo upgrade restores into this checkout's own tool dir and leaves the shared entry as it is (swamp-club#6291)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const skill = "lockpub-skill";
+    const archive = await buildExtensionArchive(
+      EXTENSION,
+      V1,
+      [],
+      undefined,
+      skill,
+    );
+    await withV3Registry({ version: V1 }, async (repos) => {
+      const marker = join(repos.repoA, ".swamp.yaml");
+      const setTool = async (tool: string) =>
+        await Deno.writeTextFile(
+          marker,
+          (await Deno.readTextFile(marker)).replace(
+            /^tools:.*\n(?: +- .*\n)*/m,
+            `tools:\n  - ${tool}\n`,
+          ),
+        );
+      await setTool("claude");
+      await runCli({
+        args: cli(repos, "extension", "pull", `${EXTENSION}@${V1}`),
+      });
+      const lockfile = swampPath(
+        repos.repoA,
+        "config",
+        "upstream_extensions.json",
+      );
+      const shared = await Deno.readTextFile(lockfile);
+      assertStringIncludes(shared, `.claude/skills/${skill}`);
+
+      await setTool("kiro");
+      await Deno.remove(join(repos.repoA, ".claude"), { recursive: true });
+      const upgrade = new Command()
+        .globalOption("--json", "JSON output")
+        .command("cmd", repoUpgradeCommand);
+      const log = console.log;
+      console.log = () => {};
+      try {
+        await upgrade.parse(["cmd", repos.repoA, "--json"]);
+      } finally {
+        console.log = log;
+      }
+
+      await Deno.stat(join(repos.repoA, ".kiro", "skills", skill, "SKILL.md"));
+      assertEquals(await Deno.readTextFile(lockfile), shared);
+    }, archive);
   },
 });

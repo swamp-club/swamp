@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   test:
-    name: Test --repeats 3 (${{ matrix.os }})
+    name: Test --repeats 3 (${{ matrix.os }}, shard ${{ matrix.shard }}/3)
     if: github.repository == 'swamp-club/swamp'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
@@ -28,6 +28,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+        # one runner cannot finish the whole suite three times within the
+        # timeout, so each shard runs a weight-balanced third of the files
+        shard: [1, 2, 3]
 
     steps:
       - name: Checkout code
@@ -55,16 +58,24 @@ jobs:
         shell: bash
         env:
           NO_COLOR: "1"
-        run: deno task test --no-check --repeats 3 2>&1 | tee test.log
+          SHARD: ${{ matrix.shard }}
+        run: |
+          # a file, not a process substitution, so a failed listing stops the
+          # step instead of running the whole suite; macOS bash has no mapfile
+          deno run --allow-read scripts/test_shard_files.ts "${SHARD}/3" > shard-files.txt
+          files=()
+          while IFS= read -r file; do files+=("$file"); done < shard-files.txt
+          deno task test --no-check --repeats 3 "${files[@]}" 2>&1 | tee test.log
 
       - name: Summarise failures
         if: failure()
         shell: bash
         env:
           MATRIX_OS: ${{ matrix.os }}
+          SHARD: ${{ matrix.shard }}
         run: |
           {
-            echo "## Flaky test detection failed on ${MATRIX_OS}"
+            echo "## Flaky test detection failed on ${MATRIX_OS}, shard ${SHARD}/3"
             echo
             echo '```'
             if [ -f test.log ] && grep -Eq '^ *FAILURES *$' test.log; then
@@ -148,7 +159,7 @@ jobs:
 
               const body = [
                 "The scheduled flaky-test detection workflow (.github/workflows/flaky-tests.yml) failed.",
-                "It runs `deno task test --no-check --repeats 3` on Linux and macOS every 6 hours; the run summary lists the failing tests per OS.",
+                "It runs `deno task test --no-check --repeats 3` on Linux and macOS every 6 hours, in three shards per OS; the run summary lists the failing tests per shard.",
                 "",
                 `Run: ${runUrl}`,
                 "",

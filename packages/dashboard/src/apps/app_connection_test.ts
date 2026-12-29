@@ -30,6 +30,8 @@ import type {
   HostMessage,
 } from "../../../app-sdk/bridge.ts";
 import {
+  APP_REQUEST_HOLD_LIMIT,
+  APP_REQUEST_HOLD_MS,
   AppConnection,
   type AppConnectionDeps,
   appConnectionStart,
@@ -49,10 +51,17 @@ function harness(
 ) {
   const sockets: FakeSocket[] = [];
   const states: boolean[] = [];
+  const timers = new Map<number, { fn: () => void; ms: number }>();
+  let timerIds = 0;
   let ids = 0;
   const deps: AppConnectionDeps = {
-    setTimer: () => 0,
-    clearTimer: () => {},
+    setTimer: (fn, ms) => {
+      timers.set(++timerIds, { fn, ms });
+      return timerIds;
+    },
+    clearTimer: (id) => {
+      timers.delete(id);
+    },
     createSocket: (protocols, handlers) => {
       const socket: FakeSocket = {
         protocols,
@@ -82,7 +91,17 @@ function harness(
   };
   const deliver = (socket: FakeSocket, frame: WireFrame) =>
     socket.handlers.onMessage(JSON.stringify(frame));
-  return { connection, sockets, states, open, deliver };
+  /** Runs every pending timer of this length, as if that much time passed. */
+  const elapse = (ms: number) => {
+    for (const [id, timer] of [...timers]) {
+      if (timer.ms !== ms) continue;
+      timers.delete(id);
+      timer.fn();
+    }
+  };
+  const holdTimers = () =>
+    [...timers.values()].filter((t) => t.ms === APP_REQUEST_HOLD_MS).length;
+  return { connection, sockets, states, open, deliver, elapse, holdTimers };
 }
 
 async function drain(): Promise<void> {
@@ -132,14 +151,170 @@ Deno.test("AppConnection: replies reach the request until a terminal frame", () 
   assertEquals(got.map((f) => f.type), ["event", "done"]);
 });
 
-Deno.test("AppConnection: a frame sent before the socket opens is refused", () => {
-  const { connection } = harness();
+Deno.test("AppConnection: frames sent before the socket opens go out in order when it opens", () => {
+  const { connection, sockets, states, deliver, holdTimers } = harness();
   const got: WireFrame[] = [];
   connection.sendFrame(
     { type: "workflow.search", id: "a" },
     (f) => got.push(f),
   );
-  assertEquals(got[0].error?.code, "disconnected");
+  connection.sendFrame({ type: "model.search", id: "b" }, (f) => got.push(f));
+  assertEquals(got, []);
+  assertEquals(holdTimers(), 2);
+  connection.start({ token: "", authMode: "oauth" });
+  const socket = sockets.at(-1)!;
+  assertEquals(socket.sent, []);
+  socket.handlers.onOpen();
+  assertEquals(socket.sent.map((f) => f.id), ["a", "b"]);
+  assertEquals(holdTimers(), 0);
+  assertEquals(states, [true]);
+  deliver(socket, { type: "workflow.search", id: "a", payload: { data: 1 } });
+  assertEquals(got, [{
+    type: "workflow.search",
+    id: "a",
+    payload: { data: 1 },
+  }]);
+});
+
+Deno.test("AppConnection: a held frame fails once the hold runs out", () => {
+  const { connection, elapse } = harness();
+  const got: WireFrame[] = [];
+  connection.sendFrame(
+    { type: "workflow.search", id: "a" },
+    (f) => got.push(f),
+  );
+  elapse(APP_REQUEST_HOLD_MS);
+  assertEquals(got, [{
+    type: "error",
+    id: "a",
+    error: {
+      code: "disconnected",
+      message: "Not connected: swamp did not connect within 30 s",
+    },
+  }]);
+});
+
+Deno.test("AppConnection: a request past the hold limit is refused at once", () => {
+  const { connection } = harness();
+  const got: WireFrame[] = [];
+  for (let i = 0; i <= APP_REQUEST_HOLD_LIMIT; i++) {
+    connection.sendFrame(
+      { type: "workflow.search", id: `r${i}` },
+      (f) => got.push(f),
+    );
+  }
+  assertEquals(got.map((f) => [f.id, f.error?.code]), [
+    [`r${APP_REQUEST_HOLD_LIMIT}`, "too_many_requests"],
+  ]);
+});
+
+Deno.test("AppConnection: cancelling a held frame drops it and sends nothing", () => {
+  const { connection, open, holdTimers } = harness();
+  const got: WireFrame[] = [];
+  connection.sendFrame(
+    { type: "workflow.search", id: "a" },
+    (f) => got.push(f),
+  );
+  connection.sendFrame({ type: "cancel", id: "a" }, () => {});
+  assertEquals(holdTimers(), 0);
+  const socket = open();
+  assertEquals(socket.sent, []);
+  assertEquals(got, []);
+});
+
+Deno.test("AppConnection: an attempt that never opened keeps what is held and reports nothing", () => {
+  const { connection, sockets, states } = harness();
+  const got: WireFrame[] = [];
+  connection.start({ token: "", authMode: "oauth" });
+  connection.sendFrame(
+    { type: "workflow.search", id: "a" },
+    (f) => got.push(f),
+  );
+  sockets.at(-1)!.handlers.onClose(1006);
+  assertEquals(got, []);
+  assertEquals(states, []);
+  connection.start({ token: "", authMode: "oauth" });
+  const socket = sockets.at(-1)!;
+  socket.handlers.onOpen();
+  assertEquals(socket.sent.map((f) => f.id), ["a"]);
+});
+
+Deno.test("AppConnection: holds before the first session, as the dashboard's sign-in restores", () => {
+  const { connection, open } = harness();
+  connection.start(null);
+  const got: WireFrame[] = [];
+  connection.sendFrame(
+    { type: "workflow.search", id: "a" },
+    (f) => got.push(f),
+  );
+  assertEquals(got, []);
+  assertEquals(open().sent.map((f) => f.id), ["a"]);
+});
+
+Deno.test("AppConnection: a reconnect holds new requests; those on the dropped socket fail", () => {
+  const { connection, sockets, open } = harness();
+  const first = open();
+  const got: WireFrame[] = [];
+  connection.sendFrame(
+    { type: "workflow.search", id: "a" },
+    (f) => got.push(f),
+  );
+  first.handlers.onClose(1006);
+  connection.sendFrame({ type: "model.search", id: "b" }, (f) => got.push(f));
+  assertEquals(got.map((f) => [f.id, f.error?.code]), [["a", "disconnected"]]);
+  open();
+  assertEquals(sockets.at(-1)!.sent.map((f) => f.id), ["b"]);
+});
+
+Deno.test("AppConnection: signing out fails what is held, so it never runs as the next viewer", () => {
+  const { connection, open } = harness();
+  open();
+  connection.start(null);
+  const got: WireFrame[] = [];
+  connection.start({ token: "", authMode: "oauth" });
+  connection.sendFrame(
+    { type: "workflow.search", id: "a" },
+    (f) => got.push(f),
+  );
+  connection.start(null);
+  assertEquals(got, [{
+    type: "error",
+    id: "a",
+    error: {
+      code: "disconnected",
+      message: "Signed out before swamp connected",
+    },
+  }]);
+  connection.sendFrame({ type: "model.search", id: "b" }, (f) => got.push(f));
+  assertEquals(got.at(-1)?.error?.message, "Not connected");
+  assertEquals(open().sent, []);
+});
+
+Deno.test("AppConnection: new credentials fail what was held for the old ones", () => {
+  const { connection } = harness();
+  connection.start({ token: "one", authMode: "token" });
+  const got: WireFrame[] = [];
+  connection.sendFrame(
+    { type: "workflow.search", id: "a" },
+    (f) => got.push(f),
+  );
+  connection.start({ token: "two", authMode: "token" });
+  assertEquals(got.map((f) => f.error), [{
+    code: "disconnected",
+    message: "Signed in again before swamp connected",
+  }]);
+});
+
+Deno.test("AppConnection: closing fails what is held and stops its timers", () => {
+  const { connection, holdTimers } = harness();
+  const got: WireFrame[] = [];
+  connection.sendFrame(
+    { type: "workflow.search", id: "a" },
+    (f) => got.push(f),
+  );
+  connection.close();
+  assertEquals(got.map((f) => f.error?.message), ["WebSocket closed"]);
+  assertEquals(holdTimers(), 0);
 });
 
 Deno.test("AppConnection: a dropped socket fails its requests and reports it", () => {
@@ -172,13 +347,37 @@ Deno.test("AppConnection: a read goes over HTTP while the socket is open", async
     reads.push(request);
     return Promise.resolve({ kind: "payload", value: { data: 1 } });
   });
-  await assertRejects(() => connection.request("data.get"), Error);
   const socket = open();
   assertEquals(await connection.request("data.get", { name: "n" }), {
     data: 1,
   });
   assertEquals(reads, [{ type: "data.get", id: "x1", payload: { name: "n" } }]);
   assertEquals(socket.sent.length, 0);
+});
+
+Deno.test("AppConnection: a read sent before the socket opens waits for it", async () => {
+  const reads: HttpReadRequest[] = [];
+  const { connection, open } = harness((request) => {
+    reads.push(request);
+    return Promise.resolve({ kind: "payload", value: { data: 1 } });
+  });
+  const reply = connection.request("data.get");
+  await drain();
+  assertEquals(reads, []);
+  open();
+  assertEquals(await reply, { data: 1 });
+  assertEquals(reads.length, 1);
+});
+
+Deno.test("AppConnection: a held read fails once the hold runs out", async () => {
+  const { connection, elapse } = harness();
+  const reply = connection.request("data.get");
+  elapse(APP_REQUEST_HOLD_MS);
+  await assertRejects(
+    () => reply,
+    Error,
+    "Not connected: swamp did not connect within 30 s",
+  );
 });
 
 Deno.test("AppConnection: a read serve sends back to the socket goes on the app's own", async () => {
@@ -199,7 +398,10 @@ Deno.test("AppConnection: a signed-out read is an error", async () => {
   await assertRejects(() => connection.request("data.get"), Error, "gone");
 });
 
-function brokerOn(connection: AppConnection) {
+function brokerOn(
+  connection: AppConnection,
+  isHttpRead: (type: string) => boolean = () => false,
+) {
   const make = (): BridgePort & { peer?: BridgePort } => ({
     onmessage: null,
     postMessage(message) {
@@ -218,7 +420,7 @@ function brokerOn(connection: AppConnection) {
       name: "@acme/cost",
       title: "Cost",
       local: false,
-      capabilities: ["runs:read"],
+      capabilities: ["runs:read", "data:read"],
       run: [],
       methods: [],
     },
@@ -227,7 +429,7 @@ function brokerOn(connection: AppConnection) {
     path: "/",
     host: {
       sendFrame: (frame, onFrame) => connection.sendFrame(frame, onFrame),
-      isHttpRead: () => false,
+      isHttpRead,
       request: (type, payload) => connection.request(type, payload),
       subscribeHealth: () => () => {},
       navigate: () => {},
@@ -244,6 +446,59 @@ function brokerOn(connection: AppConnection) {
     );
   return { broker, post, framesFor };
 }
+
+Deno.test("AppConnection: an app's requests at start are answered once its socket opens", async () => {
+  const { connection, open, deliver } = harness(() =>
+    Promise.resolve({ kind: "payload", value: { data: "read" } })
+  );
+  const { post, framesFor } = brokerOn(
+    connection,
+    (type) => type === "data.get",
+  );
+  await post({ type: "workflow.run.search", id: "search" });
+  await post({ type: "data.get", id: "read", payload: { name: "n" } });
+  assertEquals(framesFor("search"), []);
+  assertEquals(framesFor("read"), []);
+  const socket = open();
+  await drain();
+  assertEquals(socket.sent.map((f) => f.type), ["workflow.run.search"]);
+  deliver(socket, {
+    type: "workflow.run.search",
+    id: socket.sent[0].id,
+    payload: { data: 1 },
+  });
+  await drain();
+  assertEquals(framesFor("search"), [{
+    type: "workflow.run.search",
+    id: "search",
+    payload: { data: 1 },
+  }]);
+  assertEquals(framesFor("read"), [{
+    type: "data.get",
+    id: "read",
+    payload: { data: "read" },
+  }]);
+});
+
+Deno.test("AppConnection: an app's cancel of a held request ends it without reaching serve", async () => {
+  const { connection, open } = harness();
+  const { post, framesFor } = brokerOn(connection);
+  await post({ type: "workflow.run.search", id: "search" });
+  await post({ type: "cancel", id: "search" });
+  assertEquals(framesFor("search").map((f) => f.error?.code), ["cancelled"]);
+  assertEquals(open().sent, []);
+});
+
+Deno.test("AppConnection: an app's held request reaches it as disconnected when the hold runs out", async () => {
+  const { connection, elapse } = harness();
+  const { post, framesFor } = brokerOn(connection);
+  await post({ type: "workflow.run.search", id: "search" });
+  elapse(APP_REQUEST_HOLD_MS);
+  await drain();
+  assertEquals(framesFor("search").map((f) => f.error?.code), [
+    "disconnected",
+  ]);
+});
 
 Deno.test("AppConnection: closing the broker closes the app's socket", () => {
   const { connection, open } = harness();

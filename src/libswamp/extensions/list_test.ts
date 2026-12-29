@@ -31,6 +31,11 @@ import { LockfileRepository } from "../../infrastructure/persistence/lockfile_re
 import { resolvePulledExtensionsRoot } from "../../infrastructure/persistence/paths.ts";
 import { assertPathEquals } from "../../infrastructure/persistence/path_test_helpers.ts";
 import type { UpstreamExtensionsMap } from "../../infrastructure/persistence/upstream_extensions.ts";
+import { readInstalledExtensionDigest } from "../../infrastructure/persistence/installed_extension_digest_reader.ts";
+import {
+  findStalePulledExtensions,
+  readInstalledEntries,
+} from "../../infrastructure/persistence/installed_entries.ts";
 
 function makeDeps(upstream?: UpstreamExtensionsMap): ExtensionListDeps {
   const cache: UpstreamExtensionsMap = upstream ?? {
@@ -339,4 +344,168 @@ Deno.test("createExtensionListDeps marks a shared entry gone from disk as instal
     assertEquals(withoutLocal.missing, "absent");
     assertEquals("installsOnNextUse" in withoutLocal, false);
   });
+});
+
+async function writeAutoResolved(
+  dir: string,
+  names: string[],
+  checksums: Record<string, string> = {},
+): Promise<{ managed: string; local: string }> {
+  const managed = join(dir, "cache", "upstream_extensions.json");
+  const local = join(dir, ".swamp", "config", "upstream_extensions.json");
+  await Deno.mkdir(join(dir, "cache"), { recursive: true });
+  await Deno.mkdir(join(dir, ".swamp", "config"), { recursive: true });
+  await Deno.writeTextFile(managed, "{}");
+  const entries: Record<string, unknown> = {};
+  for (const name of names) {
+    await Deno.mkdir(join(resolvePulledExtensionsRoot(dir), name), {
+      recursive: true,
+    });
+    entries[name] = {
+      version: "1",
+      pulledAt: "x",
+      files: [],
+      ...(checksums[name] ? { filesChecksum: checksums[name] } : {}),
+    };
+  }
+  await Deno.writeTextFile(local, JSON.stringify(entries));
+  return { managed, local };
+}
+
+Deno.test("createExtensionListDeps classifies auto-resolved rows by the repository's trusted collectives", async () => {
+  await withTempDir(async (dir) => {
+    const { managed, local } = await writeAutoResolved(dir, [
+      "@swamp/aws",
+      "@acme/tool",
+    ]);
+    const exts = await listed(
+      await createExtensionListDeps(dir, managed, local, {
+        repoTrustedCollectives: ["swamp"],
+      }),
+    );
+    assertEquals(exts.map((e) => [e.name, e.trust]), [
+      ["@acme/tool", "login"],
+      ["@swamp/aws", "repo"],
+    ]);
+  });
+});
+
+Deno.test("createExtensionListDeps reports no trust when the caller passes none", async () => {
+  await withTempDir(async (dir) => {
+    const { managed, local } = await writeAutoResolved(dir, ["@swamp/aws"]);
+    const exts = await listed(
+      await createExtensionListDeps(dir, managed, local),
+    );
+    assertEquals("trust" in exts[0], false);
+    assertEquals("localEdits" in exts[0], false);
+  });
+});
+
+Deno.test("createExtensionListDeps flags an auto-resolved row whose files differ from what was recorded", async () => {
+  await withTempDir(async (dir) => {
+    const root = join(resolvePulledExtensionsRoot(dir), "@swamp/aws");
+    await Deno.mkdir(root, { recursive: true });
+    await Deno.writeTextFile(join(root, "m.ts"), "original");
+    const checksum = await readInstalledExtensionDigest(root) ?? "";
+    const { managed, local } = await writeAutoResolved(dir, ["@swamp/aws"], {
+      "@swamp/aws": checksum,
+    });
+    const deps = () =>
+      createExtensionListDeps(dir, managed, local, {
+        repoTrustedCollectives: ["swamp"],
+      });
+
+    assertEquals("localEdits" in (await listed(await deps()))[0], false);
+    await Deno.writeTextFile(join(root, "m.ts"), "edited");
+    assertEquals((await listed(await deps()))[0].localEdits, true);
+  });
+});
+
+Deno.test("createExtensionListDeps: onDiskVersion names the same entries the startup stale-version check reports", async () => {
+  await withTempDir(async (dir) => {
+    const lockfile = join(dir, "upstream_extensions.json");
+    const root = resolvePulledExtensionsRoot(dir);
+    const manifests: Record<string, string> = {
+      "@ns/older": "2026.05.26.1",
+      "@ns/matching": "2026.10.23.1",
+      "@ns/newer": "2026.12.01.1",
+      "@ns/ranged": "2026.05.26.1",
+    };
+    for (const [name, version] of Object.entries(manifests)) {
+      await Deno.mkdir(join(root, name), { recursive: true });
+      await Deno.writeTextFile(
+        join(root, name, "manifest.yaml"),
+        `name: '${name}'\nversion: ${version}\n`,
+      );
+    }
+    await Deno.writeTextFile(
+      lockfile,
+      JSON.stringify({
+        "@ns/older": { version: "2026.10.23.1", pulledAt: "x" },
+        "@ns/matching": { version: "2026.10.23.1", pulledAt: "x" },
+        "@ns/newer": { version: "2026.10.23.1", pulledAt: "x" },
+        "@ns/ranged": { version: "^2026.10.23.1", pulledAt: "x" },
+        "@ns/no-manifest": { version: "2026.10.23.1", pulledAt: "x" },
+      }),
+    );
+
+    const exts = await listed(await createExtensionListDeps(dir, lockfile));
+    const fromList = exts
+      .filter((e) => e.onDiskVersion !== undefined)
+      .map((e) => [e.name, e.onDiskVersion])
+      .sort();
+    const fromStartup = findStalePulledExtensions(
+      dir,
+      await readInstalledEntries(lockfile),
+    ).map((s) => [s.name, s.onDiskVersion]).sort();
+
+    assertEquals(fromList, [
+      ["@ns/newer", "2026.12.01.1"],
+      ["@ns/older", "2026.05.26.1"],
+    ]);
+    assertEquals(fromStartup, fromList);
+  });
+});
+
+Deno.test("extensionList adds each extension's packages and the repository's own when asked", async () => {
+  const inventory = {
+    packages: [],
+    otherCode: [],
+    apps: [],
+    completeness: "complete" as const,
+    unrecognised: 0,
+    unversioned: [],
+  };
+  const asked: string[] = [];
+  const deps: ExtensionListDeps = {
+    ...makeDeps(),
+    readPackages: (name) => {
+      asked.push(name);
+      return Promise.resolve(name === "@ns/beta" ? null : inventory);
+    },
+    readLocalPackages: () => Promise.resolve(inventory),
+  };
+  const events = await collect<ExtensionListEvent>(
+    extensionList(createLibSwampContext(), deps),
+  );
+  const completed = events[1] as Extract<
+    ExtensionListEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(asked.sort(), ["@ns/alpha", "@ns/beta"]);
+  assertEquals(completed.data.extensions[0].packages, inventory);
+  assertEquals(completed.data.extensions[1].packages, null);
+  assertEquals(completed.data.local, inventory);
+});
+
+Deno.test("extensionList leaves packages out unless asked", async () => {
+  const events = await collect<ExtensionListEvent>(
+    extensionList(createLibSwampContext(), makeDeps()),
+  );
+  const completed = events[1] as Extract<
+    ExtensionListEvent,
+    { kind: "completed" }
+  >;
+  assertEquals("packages" in completed.data.extensions[0], false);
+  assertEquals("local" in completed.data, false);
 });

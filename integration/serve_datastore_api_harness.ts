@@ -23,6 +23,7 @@
  * write
  */
 
+import type { HeadBaseSource } from "../src/infrastructure/datastore_v3/head_base/head_base_driver.ts";
 import { assert, assertEquals } from "@std/assert";
 import { stringify as stringifyYaml } from "@std/yaml";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
@@ -50,13 +51,17 @@ import {
   createModelLock,
   createWorkflowRunLock,
 } from "../src/cli/repo_context.ts";
-import { resetRateLimitState } from "../src/serve/rate_limiter.ts";
+import {
+  type RateCheck,
+  resetRateLimitState,
+} from "../src/serve/rate_limiter.ts";
 import { encodeCommitBody } from "../src/infrastructure/datastore_v3/chunk_ingest.ts";
 import { UploadLedger } from "../src/infrastructure/datastore_v3/upload_ledger.ts";
 import type {
   V3Datastore,
 } from "../src/infrastructure/datastore_v3/v3_datastore.ts";
 import {
+  holdV3Writer,
   v3DatastoreConfigOf,
   v3DatastoreFor,
 } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
@@ -113,6 +118,14 @@ export async function withServer(
     vouchBudget?: () => VouchBudget;
     /** Serve's vouch limits, in place of its defaults (swamp-club#4260). */
     vouchLimits?: { partitions: number; commits: number };
+    /** the data plane's per-principal bucket, in place of serve's */
+    dataPlaneRate?: RateCheck;
+    /** serve's clock, in place of Date.now */
+    now?: () => number;
+    /** the head base this serve streams, built over its own store */
+    headBase?: (server: Server) => HeadBaseSource;
+    /** followers subscribed to this serve's commit feed, as a leader counts them */
+    peerFollowers?: number;
   } = {},
 ): Promise<void> {
   resetRateLimitState();
@@ -129,6 +142,9 @@ export async function withServer(
       repo.datastoreConfig,
     );
     assert(location !== undefined, "the fixture repository is v3");
+    // serve holds the lease for its life, as swamp serve does, whatever hold
+    // the fixture's own command took
+    await holdV3Writer(location, repo.repoDir, { retakeLost: true });
     const v3 = v3DatastoreFor(repo.repoDir, location);
     const base = createServeCtx(repo, grants);
     const createLock = async (target: LockTarget): Promise<TryLock> =>
@@ -161,6 +177,9 @@ export async function withServer(
     };
     const ctx = {
       ...base,
+      ...(options.peerFollowers === undefined
+        ? {}
+        : { peerFeedFollowers: { count: options.peerFollowers } }),
       quarantine,
       policySnapshotLoader: Object.assign(
         Object.create(base.policySnapshotLoader ?? null),
@@ -173,6 +192,7 @@ export async function withServer(
         },
       ),
     } as ConnectionContext;
+    const headBase = options.headBase?.(server);
     const handle = async (req: Request): Promise<Response> => {
       if ((req.headers.get("upgrade") ?? "").toLowerCase() === "websocket") {
         return requestSocket(req, ctx);
@@ -187,6 +207,9 @@ export async function withServer(
         quarantine,
         vouchBudget: options.vouchBudget,
         vouchLimits: options.vouchLimits,
+        dataPlaneRate: options.dataPlaneRate,
+        ...(options.now === undefined ? {} : { now: options.now }),
+        ...(headBase === undefined ? {} : { headBase, headBaseOffered: true }),
         authenticate: (token) => {
           const principalId = TOKENS[token];
           return Promise.resolve(

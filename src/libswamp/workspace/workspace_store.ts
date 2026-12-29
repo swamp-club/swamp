@@ -499,21 +499,13 @@ export async function importWorkspace(
         alreadyRegistered: true,
       };
     }
-    let name = wanted ?? nameFromFolder(basename(real));
-    if (registry.get(name)) {
-      if (wanted) {
-        throw new UserError(
-          `A workspace named "${name}" already exists. Choose another name.`,
-          "name_taken",
-        );
-      }
-      const base = name;
-      for (let n = 2; registry.get(name); n++) {
-        const suffix = `-${n}`;
-        // Names are at most 63 characters, suffix included.
-        name = `${base.slice(0, 63 - suffix.length)}${suffix}`;
-      }
+    if (wanted && registry.get(wanted)) {
+      throw new UserError(
+        `A workspace named "${wanted}" already exists. Choose another name.`,
+        "name_taken",
+      );
     }
+    const name = wanted ?? importedWorkspaceName(registry, real);
     registry.register({
       name,
       path: real,
@@ -575,6 +567,21 @@ export function parseWorkspaceNameWithCode(name: string): string {
 function isUnder(path: string, dir: string): boolean {
   const rel = relative(dir, path);
   return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+/** the name import gives `folder` when no name is asked for and it is not registered */
+export function importedWorkspaceName(
+  registry: Pick<WorkspaceRegistry, "get">,
+  folder: string,
+): string {
+  const base = nameFromFolder(basename(folder));
+  let name = base;
+  for (let n = 2; registry.get(name); n++) {
+    const suffix = `-${n}`;
+    // Names are at most 63 characters, suffix included.
+    name = `${base.slice(0, 63 - suffix.length)}${suffix}`;
+  }
+  return name;
 }
 
 function nameFromFolder(folder: string): string {

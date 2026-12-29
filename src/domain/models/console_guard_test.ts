@@ -702,3 +702,37 @@ Deno.test("withConsoleGuard: a stderr write failing for another reason still thr
     setConsoleGuardStderrWriter(undefined);
   }
 });
+
+Deno.test("withConsoleGuard: masks restored JSON in capture and stderr before inspection", async () => {
+  const redactor = new SecretRedactor();
+  const value = { token: "private-token", enabled: false, pin: 482913 };
+  redactor.addSecret(JSON.stringify(value));
+  redactor.registerSensitiveJson(value);
+  const handle = runFileSink.registerRedactor(redactor);
+  const stderr: string[] = [];
+  setConsoleGuardStderrWriter((line) => stderr.push(line));
+  const logs: string[] = [];
+  try {
+    await withConsoleGuard(
+      () => {
+        console.log(`token ${value.token}`);
+        console.log(JSON.stringify(value));
+        value.token = "changed";
+        console.dir(value);
+        console.assert(value.enabled, value);
+        console.table([value]);
+      },
+      logs,
+      { jsonMode: true },
+    );
+    for (const output of [logs, stderr]) {
+      assertEquals(output.length, 5);
+      assertStringIncludes(output[0], "token ***");
+      assertEquals(output.join("").includes("482913"), false);
+      assertEquals(output.join("").includes("changed"), false);
+    }
+  } finally {
+    setConsoleGuardStderrWriter(undefined);
+    runFileSink.unregisterRedactor(handle);
+  }
+});

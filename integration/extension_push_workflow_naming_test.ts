@@ -55,6 +55,8 @@ const prepareDeps: ExtensionPushPrepareDeps = {
       datastores: [],
       reports: [],
       webhooks: [],
+      auditSinks: [],
+      eventSources: [],
       skills: [],
     }),
   analyzeExtensionSafety: () => Promise.resolve({ errors: [], warnings: [] }),
@@ -86,7 +88,8 @@ async function stageRepo(root: string): Promise<void> {
   );
   await Deno.mkdir(join(root, "workflows"), { recursive: true });
   for (const n of WORKFLOWS) {
-    const body = `name: "@test/repro-${n}"\njobs: {}\n`;
+    const body = `id: ${crypto.randomUUID()}\nname: "@test/repro-${n}"\n` +
+      "jobs:\n  - name: main\n    steps:\n      - name: echo\n        task:\n          type: model_method\n          modelIdOrName: echo\n          methodName: run\n";
     await Deno.writeTextFile(
       join(root, "workflows", `workflow-repro-${n}.yaml`),
       body,
@@ -164,9 +167,15 @@ for (const variant of variants) {
         allReportFiles: resolved.allReportFiles,
         reportEntryPoints: resolved.reportEntryPoints,
         webhooksDir: resolved.webhooksDir,
+        auditSinksDir: resolved.auditSinksDir,
+        eventSourcesDir: resolved.eventSourcesDir,
         appsDir: resolved.appsDir,
         allWebhookFiles: resolved.allWebhookFiles,
+        allAuditSinkFiles: resolved.allAuditSinkFiles,
+        allEventSourceFiles: resolved.allEventSourceFiles,
         webhookEntryPoints: resolved.webhookEntryPoints,
+        auditSinkEntryPoints: resolved.auditSinkEntryPoints,
+        eventSourceEntryPoints: resolved.eventSourceEntryPoints,
         workflowFiles: resolved.workflowFiles,
         skillDirs: resolved.skillDirs,
         allSkillFiles: resolved.allSkillFiles,

@@ -60,6 +60,8 @@ function recordingOutput(): AutoResolveOutputPort & {
     installedWithoutType: record("installedWithoutType"),
     alreadyInstalledTruncated: record("alreadyInstalledTruncated"),
     legacyInstallation: record("legacyInstallation"),
+    recordedLocally: record("recordedLocally"),
+    unrecorded: record("unrecorded"),
     collectiveNotTrusted: record("collectiveNotTrusted"),
     localSourceFailed: record("localSourceFailed"),
     noStableVersion: record("noStableVersion"),
@@ -79,7 +81,9 @@ function installerWaitingOn(dir: string): ExtensionInstallerPort {
     hotLoadVaults: () => Promise.resolve(),
     hotLoadDatastores: () => Promise.resolve(),
     hotLoadWebhooks: () => Promise.resolve(),
-    failedLocalSourceMatchesType: () => false,
+    hotLoadAuditSinks: () => Promise.resolve(),
+    hotLoadEventSources: () => Promise.resolve(),
+    findFailedLocalSource: () => null,
     providesType: () => Promise.resolve(false),
     async withInstallLock<T>(fn: () => Promise<T>): Promise<T> {
       const lock = new FileLock(dir, {

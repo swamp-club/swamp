@@ -18,16 +18,18 @@ piece in the output.
 
 Reach for a doctor command when the symptom maps to a known integration:
 
-| Symptom                                                     | Run                       |
-| ----------------------------------------------------------- | ------------------------- |
-| Audit log empty after init/upgrade or after AI-tool change  | `swamp doctor audit`      |
-| Hooks aren't firing for the configured AI tool              | `swamp doctor audit`      |
-| Extension behavior/vault/datastore/report missing from CLI  | `swamp doctor extensions` |
-| `swamp-warning:` line on stderr mentioning a load failure   | `swamp doctor extensions` |
-| Pulled extension has missing source files (startup warning) | `swamp doctor extensions` |
-| Workflow YAML fails to parse or construct                   | `swamp doctor workflows`  |
-| `swamp workflow get` errors on a file that search finds     | `swamp doctor workflows`  |
-| CI preflight needs to gate on integration health            | any, with `--json`        |
+| Symptom                                                                           | Run                                                      |
+| --------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| Audit log empty after init/upgrade or after AI-tool change                        | `swamp doctor audit`                                     |
+| Hooks aren't firing for the configured AI tool                                    | `swamp doctor audit`                                     |
+| Extension behavior/vault/datastore/report missing from CLI                        | `swamp doctor extensions`                                |
+| `swamp-warning:` line on stderr mentioning a load failure                         | `swamp doctor extensions`                                |
+| Pulled extension has missing source files (startup warning)                       | `swamp doctor extensions`                                |
+| Pulled extension on disk does not match the lockfile version (startup warning)    | `swamp extension install`                                |
+| Datastore extension broken and the datastore cannot be resolved (startup warning) | the `swamp extension pull <name>@<pin> --force` it names |
+| Workflow YAML fails to parse or construct                                         | `swamp doctor workflows`                                 |
+| `swamp workflow get` errors on a file that search finds                           | `swamp doctor workflows`                                 |
+| CI preflight needs to gate on integration health                                  | any, with `--json`                                       |
 
 If the symptom is generic ("command errored", "method failed"), skip Tier 1 and
 go to Tier 2 (error inspection).
@@ -225,6 +227,14 @@ The error string identifies the cause. Most failures fall into these buckets:
 | Syntax / unresolvable import           | Fix the file so `~/.swamp/deno/deno check` passes                                                                         |
 | `<registry> loader>: …`                | The loader itself threw — read the message; usually a config issue in the source's `deno.json` or a missing native binary |
 
+### Sources running an older build
+
+`keptBundles` (always present in JSON) lists each local source that no longer
+bundles while an earlier build of it exists. Swamp keeps running that earlier
+build, so runs succeed with the old code. Each entry has `sourcePath`,
+`registry` and `error`, and fails that registry. Fix the bundler error in the
+source and run doctor again; deleting the bundle does not help.
+
 ### Missing pinned extensions
 
 `missingExtensions` (always present in JSON) lists each lockfile entry whose
@@ -246,10 +256,24 @@ The fix is in each entry's `remedy`: `install` means run
 `removeToReinstall` so the auto-resolver reinstalls it (pulling would pin it in
 the team lockfile). Entries with `installsOnNextUse: true` (`remedy: nextUse`)
 are advisory: the auto-resolver installs them when a command needs one of their
-types. A fresh clone without a managed config has every pinned extension absent,
-so run `swamp extension install` before `doctor extensions` in CI.
+behavior types. A workflow lookup does not install them, and a managed-config
+`swamp serve` restores the team-pinned ones at boot. A fresh clone without a
+managed config has every pinned extension absent, so run
+`swamp extension install` before `doctor extensions` in CI. Install exits 1
+after its report when any pinned extension fails to install.
 `swamp extension list` marks the same entries `(absent on disk)`,
-`(truncated on disk)` or `(absent on disk, installed on next use)`.
+`(truncated on disk)` or
+`(absent on disk, installed when one of its behavior types is next needed)`.
+
+### Lifecycle findings
+
+`lifecycleFindings` (in JSON only when there are any) lists advisory problems of
+lifecycle timers and triggers as `{ kind, type, message }`; they never fail the
+run. For what the `signal_*` kinds mean and how a local run differs from
+`--server`, see
+[lifecycle-timers-triggers.md](../../behavior/lifecycle-timers-triggers.md). A
+`SignalTriggerCheckSkipped` entry in `warnings` means the workflows or grants
+could not be read, so signal triggers were not fully checked.
 
 For the deeper "extension not in type search" walkthrough (stderr inspection,
 source registration, `deno.json` discovery), see
@@ -396,3 +420,12 @@ Tier 1 cannot diagnose:
   [tracing.md](tracing.md).
 - A "how does X work internally" question, or a Tier-1-clean integration that
   still misbehaves → go to Tier 4: [source-reading.md](source-reading.md).
+
+When `recording-smoke-test` fails with "the swamp-club account check blocks
+audit hooks", the hook is not broken: in hook mode the account check never calls
+swamp-club, so it passes only on a cached sign-in proof, and without one every
+agent hook silently records nothing. `details.hookGate` names the proof state
+(`no_credential`, `missing`, `expired`, `invalid`) and `details.configDirOwned`
+whether the user owns the config dir. Follow the `hint` (usually
+`swamp auth login`, or fixing the config dir's ownership or permissions); do not
+edit the hook normalizer.

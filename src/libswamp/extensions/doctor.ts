@@ -36,17 +36,27 @@ import type { ExtensionCatalogStore } from "../../infrastructure/persistence/ext
 import type { ExtensionLoadWarningEvent } from "../../infrastructure/logging/extension_load_warnings.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
 import { getExtensionMemberCollisions } from "../../domain/extensions/model_kind_adapter.ts";
+import {
+  type DeclaredSignalTrigger,
+  declaredSignalTriggers,
+  type LifecycleFinding,
+  lifecycleFindings,
+  lifecyclesWithTimersOrTriggers,
+} from "../../domain/models/lifecycle_doctor.ts";
+import {
+  checkSignalTriggers,
+  type SignalTriggerContext,
+} from "./doctor_signal_triggers.ts";
 
-/**
- * extension is a sub-kind of the model loader and folds into the model row, so
- * only five registries are user-facing
- */
+/** extension is a sub-kind of the model loader and folds into the model row */
 export type DoctorRegistryName =
   | "model"
   | "vault"
   | "datastore"
   | "report"
-  | "webhook";
+  | "webhook"
+  | "auditSink"
+  | "eventSource";
 
 export const DOCTOR_REGISTRY_ORDER: ReadonlyArray<DoctorRegistryName> = [
   "model",
@@ -54,6 +64,8 @@ export const DOCTOR_REGISTRY_ORDER: ReadonlyArray<DoctorRegistryName> = [
   "datastore",
   "report",
   "webhook",
+  "auditSink",
+  "eventSource",
 ];
 
 export interface DoctorRegistryResult {
@@ -105,12 +117,26 @@ export interface DoctorWarning {
   message: string;
 }
 
+/** a type whose attached lifecycle cannot be used: its mutating methods are refused */
+export interface DoctorLifecycleRefusal {
+  type: string;
+  reason: string;
+  attachers: readonly string[];
+}
+
 export interface DoctorMemberCollision {
   type: string;
-  memberKind: "method" | "check" | "resource";
+  memberKind: "method" | "check" | "resource" | "lifecycle";
   name: string;
   winner: string | null;
   losers: readonly string[];
+}
+
+/** a local source that no longer bundles, so an older build of it runs */
+export interface DoctorKeptBundle {
+  sourcePath: string;
+  registry: DoctorRegistryName;
+  error: string;
 }
 
 /**
@@ -137,10 +163,17 @@ export interface DoctorExtensionsReport {
   repairReport?: RepairReport;
   rescanSkipped?: DoctorRescanSkipped;
   recentTransitions: readonly ReconcileTransition[];
-  loaderErrors?: ReadonlyMap<DoctorRegistryName, string>;
+  /** a record, since a Map does not survive the JSON a serve replies in */
+  loaderErrors?: Partial<Record<DoctorRegistryName, string>>;
   /** advisory only: overallStatus is unchanged by warnings */
   warnings: readonly DoctorWarning[];
   memberCollisions: readonly DoctorMemberCollision[];
+  /** any entry makes its registry and overallStatus fail */
+  keptBundles?: readonly DoctorKeptBundle[];
+  /** any entry makes overallStatus fail: the type's mutating methods are refused */
+  lifecycleRefusals?: readonly DoctorLifecycleRefusal[];
+  /** advisory: overallStatus is unchanged by findings; absent when there are none */
+  lifecycleFindings?: readonly LifecycleFinding[];
 }
 
 /**
@@ -184,6 +217,7 @@ export interface DoctorExtensionsDeps {
   ) => Promise<RepairReport>;
   getRecentTransitions?: () => readonly ReconcileTransition[];
   getWarnings?: () => readonly DoctorWarning[];
+  getKeptBundles?: () => readonly DoctorKeptBundle[];
   /**
    * called at the start of each doctor run so stale warnings from the CLI
    * bootstrap do not leak into the output
@@ -191,6 +225,12 @@ export interface DoctorExtensionsDeps {
   resetWarnings?: () => void;
   attachExtensionMembers?: () => Promise<readonly DoctorWarning[]>;
   getMemberCollisions?: () => readonly DoctorMemberCollision[];
+  getLifecycleRefusals?: () => readonly DoctorLifecycleRefusal[];
+  getLifecycleFindings?: () => readonly LifecycleFinding[];
+  getSignalTriggers?: () => readonly DeclaredSignalTrigger[];
+  /** called only when a loaded lifecycle declares a signal trigger */
+  openSignalTriggerContext?: () => Promise<SignalTriggerContext>;
+  loadLifecycleTypes?: () => Promise<void>;
   findMissingExtensions?: () => Promise<DoctorMissingExtensionsResult>;
   rescanSkipped?: DoctorRescanSkipped;
 }
@@ -370,12 +410,50 @@ export async function* doctorExtensions(
     ...attachWarnings,
     ...(missingResult.warning ? [missingResult.warning] : []),
   ];
-  const memberCollisions = deps.getMemberCollisions?.() ?? [];
+  const collisions = deps.getMemberCollisions?.() ?? [];
+  const memberCollisions = collisions.filter((c) =>
+    c.memberKind !== "lifecycle"
+  );
+  const lifecycleRefusals: DoctorLifecycleRefusal[] = [
+    ...collisions.filter((c) => c.memberKind === "lifecycle").map((c) => ({
+      type: c.type,
+      reason:
+        "attached by more than one extension; its mutating methods are refused until all but one are removed",
+      attachers: c.losers,
+    })),
+    ...(deps.getLifecycleRefusals?.() ?? []),
+  ];
 
+  if (!deps.abortSignal.aborted) await deps.loadLifecycleTypes?.();
+  const findings = [...(deps.getLifecycleFindings?.() ?? [])];
+  // lifecycle types load late; only their unknown_field warnings join here
+  const seen = new Set(warnings.map((w) => `${w.sourcePath}\0${w.message}`));
+  for (const w of deps.getWarnings?.() ?? []) {
+    if (w.category !== "LifecycleUnknownField") continue;
+    if (seen.has(`${w.sourcePath}\0${w.message}`)) continue;
+    warnings.push(w);
+  }
+  if (!deps.abortSignal.aborted && deps.openSignalTriggerContext) {
+    const check = await checkSignalTriggers(
+      deps.getSignalTriggers?.() ?? [],
+      deps.openSignalTriggerContext,
+    );
+    for (const finding of check.findings) findings.push(finding);
+    if (check.skipped !== undefined) {
+      warnings.push({
+        sourcePath: deps.repoDir,
+        category: "SignalTriggerCheckSkipped",
+        message: check.skipped,
+      });
+    }
+  }
+
+  const keptBundles = deps.getKeptBundles?.() ?? [];
   const results: DoctorRegistryResult[] = DOCTOR_REGISTRY_ORDER.map((name) => ({
     registry: name,
     status: (loaderErrors.has(name) ||
-        registryHasFailures(name, aggregateState))
+        registryHasFailures(name, aggregateState) ||
+        keptBundles.some((k) => k.registry === name))
       ? "fail" as const
       : "pass" as const,
   }));
@@ -387,7 +465,9 @@ export async function* doctorExtensions(
   yield {
     kind: "completed",
     report: {
-      overallStatus: overallStatus(results, missingExtensions),
+      overallStatus: lifecycleRefusals.length > 0
+        ? "fail"
+        : overallStatus(results, missingExtensions),
       registries,
       orphanFiles,
       missingExtensions,
@@ -395,9 +475,14 @@ export async function* doctorExtensions(
       repairReport,
       rescanSkipped: deps.rescanSkipped,
       recentTransitions,
-      loaderErrors: loaderErrors.size > 0 ? loaderErrors : undefined,
+      loaderErrors: loaderErrors.size > 0
+        ? Object.fromEntries(loaderErrors)
+        : undefined,
       warnings,
       memberCollisions,
+      ...(keptBundles.length > 0 ? { keptBundles } : {}),
+      ...(lifecycleRefusals.length > 0 ? { lifecycleRefusals } : {}),
+      ...(findings.length > 0 ? { lifecycleFindings: findings } : {}),
     },
   };
 }
@@ -406,10 +491,24 @@ export async function* doctorExtensions(
 export function toDoctorWarnings(
   events: ReadonlyArray<ExtensionLoadWarningEvent>,
 ): DoctorWarning[] {
-  return events.map((w) => ({
+  return events.filter((w) => !isLocalRebundleFailure(w)).map((w) => ({
     sourcePath: w.file,
     category: w.category ?? "TypeExtractionFailed",
     message: w.error,
+  }));
+}
+
+function isLocalRebundleFailure(event: ExtensionLoadWarningEvent): boolean {
+  return event.category === "RebundleFailed" && !event.pulled;
+}
+
+export function toDoctorKeptBundles(
+  events: ReadonlyArray<ExtensionLoadWarningEvent>,
+): DoctorKeptBundle[] {
+  return events.filter(isLocalRebundleFailure).map((w) => ({
+    sourcePath: w.file,
+    registry: w.kind === "extension" ? "model" : w.kind,
+    error: w.error,
   }));
 }
 
@@ -417,7 +516,12 @@ export function extensionMemberDoctorDeps(
   catalog: Pick<ExtensionCatalogStore, "findByKind">,
 ): Pick<
   DoctorExtensionsDeps,
-  "attachExtensionMembers" | "getMemberCollisions"
+  | "attachExtensionMembers"
+  | "getMemberCollisions"
+  | "getLifecycleRefusals"
+  | "getLifecycleFindings"
+  | "getSignalTriggers"
+  | "loadLifecycleTypes"
 > {
   return {
     attachExtensionMembers: async () => {
@@ -443,6 +547,36 @@ export function extensionMemberDoctorDeps(
       return failures;
     },
     getMemberCollisions: () => getExtensionMemberCollisions(),
+    loadLifecycleTypes: async () => {
+      const { bearing, unverified } = modelRegistry.lifecycleBearingTypes();
+      for (const type of [...bearing, ...unverified]) {
+        if (modelRegistry.get(type) !== undefined) continue;
+        try {
+          await modelRegistry.getOrLoad(type);
+        } catch {
+          // advisory: doctor's loader check reports a type that will not load
+        }
+      }
+    },
+    getLifecycleFindings: () =>
+      lifecycleFindings(
+        lifecyclesWithTimersOrTriggers(
+          modelRegistry.types(),
+          (type) => modelRegistry.get(type)?.lifecycle,
+        ),
+      ),
+    getSignalTriggers: () =>
+      declaredSignalTriggers(
+        modelRegistry.types(),
+        (type) => modelRegistry.get(type)?.lifecycle,
+        (type) => modelRegistry.lifecycleAttachmentsOf(type).applied.values(),
+      ),
+    getLifecycleRefusals: () =>
+      modelRegistry.lifecycleAttachmentRefusals().map((r) => ({
+        type: r.type,
+        reason: r.refusal,
+        attachers: [r.sourcePath],
+      })),
   };
 }
 

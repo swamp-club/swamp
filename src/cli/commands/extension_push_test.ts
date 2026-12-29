@@ -26,7 +26,10 @@ import {
 } from "../../infrastructure/http/extension_api_client.ts";
 import type { ExtensionPushPrepareDeps } from "../../libswamp/extensions/push.ts";
 import type { OutputMode } from "../../presentation/output/output.ts";
-import type { WarningsWaiver } from "../../presentation/renderers/extension_push.ts";
+import {
+  acceptedWarningCount,
+  type WarningsWaiver,
+} from "../../presentation/renderers/extension_push.ts";
 import {
   buildAcceptedWarnings,
   lookupPublishedBaseline,
@@ -425,6 +428,8 @@ Deno.test("lookupPublishedBaseline: a published version maps to its model versio
           datastores: [],
           reports: [],
           webhooks: [],
+          auditSinks: [],
+          eventSources: [],
           skills: [],
         },
       });
@@ -510,4 +515,54 @@ Deno.test("lookupPublishedBaseline: a 401 or 403 from the registry is authentica
       reason: error.message,
     });
   }
+});
+
+Deno.test("buildAcceptedWarnings: an advisory review warning neither counts toward the push gate nor is recorded", () => {
+  const record = buildAcceptedWarnings({
+    safetyWarnings: [],
+    reviewRulesResult: {
+      warnings: [{
+        ruleId: "partial-method-listing",
+        dimension: "Registry catalog",
+        severity: "medium",
+        file: "extensions/models/a.ts",
+        message: "The registry listing for this file lists run by name only",
+      }],
+    },
+    dependencyTrustResult: { warnings: [] },
+  });
+
+  assertEquals(record, { safety: [], review: [] });
+  assertEquals(
+    resolveWarningsGate({
+      warningCount: acceptedWarningCount(record),
+      waiver: undefined,
+      dryRun: false,
+      outputMode: "log",
+    }),
+    { kind: "proceed" },
+  );
+});
+
+Deno.test("buildAcceptedWarnings: a stale acceptance gates the push only when the rule it named does", () => {
+  const stale = (acceptedRuleId: string) => ({
+    ruleId: "stale-acceptance",
+    acceptedRuleId,
+    dimension: "Acceptances",
+    severity: "medium" as const,
+    file: `models/${acceptedRuleId}.ts`,
+    message: "matches nothing",
+  });
+  const record = buildAcceptedWarnings({
+    safetyWarnings: [],
+    reviewRulesResult: {
+      warnings: [
+        stale("partial-method-listing"),
+        stale("unscoped-data-query"),
+        stale("deno-command"),
+      ],
+    },
+    dependencyTrustResult: { warnings: [] },
+  });
+  assertEquals(record.review.map((w) => w.file), ["models/deno-command.ts"]);
 });

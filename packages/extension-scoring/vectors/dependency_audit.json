@@ -1,5 +1,5 @@
 {
-  "about": "Shared vectors for the dependency audit (swamp-club#3352 push, swamp-club#3353 scorecard, swamp-club#3354 and swamp-club#3682 scoring). Shipped in @swamp-club/extension-scoring as vectors/dependency_audit.json; swamp and the registry both test against the package's copy. `resolution`: the version that ships for a specifier; `locked` lists every version a lockfile records for the package, `lockedFor` the version it records for this specifier itself. `findings`: the exact findings push reports for one specifier (`expect`) and the registry's scorecard stores (`scorecard`), given npm's packument (`npm`; absent means npm answers 404, `npmStatus` an error status), JSR's meta.json (`jsr`) and OSV's answer (`osv`; absent means no vulnerabilities). The packument's `time.modified` is the moment the test runs, and weekly downloads are 50,000. Each expected finding's `pointsLost` is what it alone costs the rubric's 2-point dependency-trust factor: 2 for every error, `not-audited`, `deprecated-version` and `jsr-yanked`, 1 for `loose-specifier` (an unpinned, range or dist-tag specifier that no valid lock fixed; a locked one costs nothing, swamp-club#3970), 0 otherwise. Push only warns on the warning causes. `scoring`: the factor's earned points (0, 1 or 2) for a combination of findings: any finding costing 2 gives 0; otherwise any loose finding gives 1, however many; otherwise 2. `loose-specifier` findings count per distinct dependency. `installed`, on a resolution or record vector, is the version a package.json project holds in node_modules (swamp-club#3630). `record`: the dependency-audit.json entry push writes for one import (swamp-club#3662); `source` says how the source wrote it (`written` as npm:/jsr:, `import-map` as a bare import the Deno config resolves, `package-json` as a bare import resolved to the installed package), `spec` is the version the audit reads (for `package-json`, the range package.json declares, or the installed version when it declares none), and `expect` is the entry, or null when none is written. The entry's `spec` is what the shipped source writes after `@`: package.json-mode imports ship pinned to the installed version. `recordEntries`: whether the registry uses a record entry as the version that ships (`use`) or ignores it and resolves the dependency itself (`ignore`): it uses one only when the registry is npm or jsr, the version is a plain semver (no `v` or `=`), the spec admits it (an exact spec names it, a range contains it, a dist-tag or no spec admits any version), and `published` lists it. `written`: the npm: and jsr: dependencies a code module writes (swamp-club#3983), read from its syntax tree: `path` picks TypeScript, JavaScript or JSX, and `expect` lists each dependency once, in source order. `expect` is null for a module that does not parse: its imports are unknown, and the scorecard counts the module as not audited (`scorecardResult`'s `unreadable`). `recordV2`: the v2 record push writes from the canonical shipped form (swamp-club#3970), given each import push audited (`imports`: the package, how the author wrote it, and the version the bundle holds with its source and whether a valid lock fixed it), the bundle hashes and the unaudited code; `expect` is the record's `dependencies`, and its `bundles` and `unaudited` when given. One entry per shipped package version, `spec` equal to `version`, the weakest `from` across its imports, `locked` only when every import was locked. `canonical`: whether a specifier as an archive's source writes it keeps the canonical form against the record's entries (`record`, null for no record): `accept`, or a `not-audited` finding with its message. Every `npm:` and `jsr:` import names one plain semver version the record lists; zod is the one exception, and anything else (relative, `node:`) is outside the rule. `canonicalScoring`: how the registry scores a v2 archive (swamp-club#4018), given a code module's `source` at `path`, and its v2 `record`, with npm's packuments and JSR's meta.json from `canonicalRegistry`; OSV lists no vulnerabilities, and `locked`, when given, is a lock the v2 path never reads. Only an exact specifier the record lists is audited, with no live range resolution; anything else is not audited under the canonical-form message. OSV, deprecation and yank checks still run on the listed version. An entry whose `from` is `registry`, or `installed` without `locked`, costs the loose point under the non-exact spelling its `writtenAs` keeps. Each `unaudited` entry is not audited under its origin, made safe for one line. `expect` is the scorecard's `blockers`, `warnings` and `notAudited`, in order, and its earned points. `unauditedCode`: the warnings `swamp extension quality` and push add for code from outside npm and JSR (`withUnauditedCode`), one per origin, and the dependency-trust points that leaves.",
+  "about": "Shared vectors for the dependency audit (swamp-club#3352 push, swamp-club#3353 scorecard, swamp-club#3354 and swamp-club#3682 scoring). Shipped in @swamp-club/extension-scoring as vectors/dependency_audit.json; swamp and the registry both test against the package's copy. `resolution`: the version that ships for a specifier; `locked` lists every version a lockfile records for the package, `lockedFor` the version it records for this specifier itself. `findings`: the exact findings push reports for one specifier (`expect`) and the registry's scorecard stores (`scorecard`), given npm's packument (`npm`; absent means npm answers 404, `npmStatus` an error status), JSR's meta.json (`jsr`) and OSV's answer (`osv`; absent means no vulnerabilities). The packument's `time.modified` is the moment the test runs, and weekly downloads are 50,000. Each expected finding's `pointsLost` is what it alone costs the rubric's 2-point dependency-trust factor: 2 for every error, `not-audited`, `deprecated-version` and `jsr-yanked`, 1 for `loose-specifier` (an unpinned, range or dist-tag specifier that no valid lock fixed; a locked one costs nothing, swamp-club#3970), 0 otherwise. Push only warns on the warning causes. `scoring`: the factor's earned points (0, 1 or 2) for a combination of findings: any finding costing 2 gives 0; otherwise any loose finding gives 1, however many; otherwise 2. `loose-specifier` findings count per distinct dependency. `installed`, on a resolution or record vector, is the version a package.json project holds in node_modules (swamp-club#3630). `record`: the dependency-audit.json entry push writes for one import (swamp-club#3662); `source` says how the source wrote it (`written` as npm:/jsr:, `import-map` as a bare import the Deno config resolves, `package-json` as a bare import resolved to the installed package), `spec` is the version the audit reads (for `package-json`, the range package.json declares, or the installed version when it declares none), and `expect` is the entry, or null when none is written. The entry's `spec` is what the shipped source writes after `@`: package.json-mode imports ship pinned to the installed version. `recordEntries`: whether the registry uses a record entry as the version that ships (`use`) or ignores it and resolves the dependency itself (`ignore`): it uses one only when the registry is npm or jsr, the version is a plain semver (no `v` or `=`), the spec admits it (an exact spec names it, a range contains it, a dist-tag or no spec admits any version), and `published` lists it. `written`: the npm: and jsr: dependencies a code module writes (swamp-club#3983), read from its syntax tree: `path` picks TypeScript, JavaScript or JSX, and `expect` lists each dependency once, in source order. `expect` is null for a module that does not parse: its imports are unknown, and the scorecard counts the module as not audited (`scorecardResult`'s `unreadable`). `recordV2`: the v2 record push writes from the canonical shipped form (swamp-club#3970), given each import push audited (`imports`: the package, how the author wrote it, and the version the bundle holds with its source and whether a valid lock fixed it), the bundle hashes and the unaudited code; `expect` is the record's `dependencies`, and its `bundles` and `unaudited` when given. One entry per shipped package version, `spec` equal to `version`, the weakest `from` across its imports, `locked` only when every import was locked. `canonical`: whether a specifier as an archive's source writes it keeps the canonical form against the record's entries (`record`, null for no record): `accept`, or a `not-audited` finding with its message. Every `npm:` and `jsr:` import names one plain semver version the record lists; zod is the one exception, and anything else (relative, `node:`) is outside the rule. `canonicalScoring`: how the registry scores a v2 archive (swamp-club#4018), given a code module's `source` at `path`, and its v2 `record`, with npm's packuments and JSR's meta.json from `canonicalRegistry`; OSV lists no vulnerabilities, and `locked`, when given, is a lock the v2 path never reads. Only an exact specifier the record lists is audited, with no live range resolution; anything else is not audited under the canonical-form message. OSV, deprecation and yank checks still run on the listed version. An entry whose `from` is `registry`, or `installed` without `locked`, costs the loose point under the non-exact spelling its `writtenAs` keeps. Each `unaudited` entry is not audited under its origin, made safe for one line. A URL the source imports that no `unaudited` entry names is not audited under it too (`withWrittenUrlImports`), compared with scheme and host case, dot segments and fragment ignored. `expect` is the scorecard's `blockers`, `warnings` and `notAudited`, in order, and its earned points. `unauditedCode`: the warnings `swamp extension quality` and push add for code from outside npm and JSR (`withUnauditedCode`), one per origin, and the dependency-trust points that leaves.",
   "resolution": [
     {
       "name": "exact pin",
@@ -2974,7 +2974,7 @@
     },
     {
       "name": "an unaudited origin with control characters is named on one line",
-      "source": "import x from \"https://example.com/x.ts\";\n",
+      "source": "export const x = 1;\n",
       "record": {
         "recordVersion": 2,
         "bundles": {},
@@ -2999,6 +2999,75 @@
           }
         ],
         "earnedPoints": 0
+      },
+      "path": "model.ts"
+    },
+    {
+      "name": "a URL import the record leaves out is not audited",
+      "source": "import x from \"https://example.com/x.ts\";\n",
+      "record": {
+        "recordVersion": 2,
+        "bundles": {},
+        "dependencies": [],
+        "unaudited": []
+      },
+      "expect": {
+        "blockers": [],
+        "warnings": [],
+        "notAudited": [
+          {
+            "packageName": "https://example.com/x.ts",
+            "reason": "a URL import, from outside npm and JSR: no registry audit covers it. Replace it with an npm: or jsr: package."
+          }
+        ],
+        "earnedPoints": 0
+      },
+      "path": "model.ts"
+    },
+    {
+      "name": "a URL import spelled differently from the record is still the one entry",
+      "source": "import x from \"HTTPS://EXAMPLE.COM/lib/../x.ts#types\";\n",
+      "record": {
+        "recordVersion": 2,
+        "bundles": {},
+        "dependencies": [],
+        "unaudited": [
+          {
+            "kind": "url",
+            "origin": "https://example.com/x.ts",
+            "modules": {
+              "https://example.com/x.ts": "sha256:00"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "blockers": [],
+        "warnings": [],
+        "notAudited": [
+          {
+            "packageName": "https://example.com/x.ts",
+            "reason": "a URL import, from outside npm and JSR: no registry audit covers it. Replace it with an npm: or jsr: package."
+          }
+        ],
+        "earnedPoints": 0
+      },
+      "path": "model.ts"
+    },
+    {
+      "name": "a URL in a comment or a string is not an import",
+      "source": "// import x from \"https://example.com/x.ts\";\nexport const u = \"https://example.com/x.ts\";\n",
+      "record": {
+        "recordVersion": 2,
+        "bundles": {},
+        "dependencies": [],
+        "unaudited": []
+      },
+      "expect": {
+        "blockers": [],
+        "warnings": [],
+        "notAudited": [],
+        "earnedPoints": 2
       },
       "path": "model.ts"
     }

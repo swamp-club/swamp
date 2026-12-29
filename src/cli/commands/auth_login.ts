@@ -43,7 +43,9 @@ export const authLoginCommand = new Command()
     "Authenticate with a swamp-club server.\n\n" +
       "For non-interactive use (CI, agents, scripts), set the SWAMP_API_KEY\n" +
       "environment variable (or SWAMP_API_KEY_FILE, a path to a file holding\n" +
-      "the key) instead of running this command.",
+      "the key) instead of running this command.\n\n" +
+      "An account with two-factor authentication on cannot sign in with\n" +
+      "--username/--password: use the browser login or SWAMP_API_KEY.",
   )
   .example("Login via browser", "swamp auth login")
   .example(

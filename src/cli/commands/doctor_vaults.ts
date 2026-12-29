@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DoctorVaultsReplySchema } from "../../serve/reply_schemas.ts";
 import { join } from "@std/path";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
@@ -77,6 +78,7 @@ export const doctorVaultsCommand = withRemoteOptions(
         type: "doctor.vaults",
         payload: {},
       },
+      DoctorVaultsReplySchema,
     );
     const renderer = createDoctorVaultsRenderer(cliCtx.outputMode);
     await consumeStream(

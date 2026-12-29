@@ -184,16 +184,28 @@ Deno.test("settleOrphanedNestedRun: a run with no parent, or one still awaited, 
   assertEquals(runs.saved, []);
 });
 
-Deno.test("settleOrphanedNestedRun: a suspended run whose parent ended is cancelled, saved and its tracker row completed", async () => {
+Deno.test("settleOrphanedNestedRun: a suspended run whose parent ended is cancelled, saved and its tracker row closed", async () => {
   const { chain, runs, workflowRepo, workflows } = nestedChain();
   cancelAndSettle(chain[0], undefined, "stop");
   runs.add(chain[0]);
   const completed: unknown[][] = [];
+  const closed: unknown[][] = [];
   const refusal = await settleOrphanedNestedRun(
     {
       runRepo: runs,
       workflowRepo,
-      runTracker: { complete: (...args) => void completed.push(args) },
+      runTracker: {
+        findById: () => null,
+        complete: (...args) => void completed.push(args),
+        closeWithRecord: (...args) => {
+          assertEquals(
+            runs.saved,
+            [chain[1].id],
+            "the row is closed after the save",
+          );
+          closed.push(args);
+        },
+      },
     },
     chain[1],
     workflows[1],
@@ -208,9 +220,11 @@ Deno.test("settleOrphanedNestedRun: a suspended run whose parent ended is cancel
   assertEquals(stored.tags["cancel_reason"], PARENT_ENDED_CANCEL_REASON);
   assert(!JSON.stringify(stored.toData().tags).includes(chain[0].id));
   assertEquals(stored.findWaitingApprovalStep(), undefined);
-  assertEquals(completed.map((c) => c.slice(0, 2)), [[
+  assertEquals(completed, []);
+  assertEquals(closed, [[
     chain[1].id,
     "cancelled",
+    PARENT_ENDED_CANCEL_REASON,
   ]]);
 });
 

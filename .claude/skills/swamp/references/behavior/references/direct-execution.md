@@ -26,6 +26,11 @@ ambiguous keys, unknown keys are rejected.
 **Subsequent runs:** finds the existing definition, verifies the type matches
 (safety check), and runs. No new definition created.
 
+**Give every global argument each run.** Giving some replaces the whole stored
+set, so one you leave out (such as `force=true`) no longer applies. Giving none
+keeps the stored set. Values in a hand-written `models/` definition still apply
+when left out, as long as the ones you give match it.
+
 ## Storage
 
 Auto-created definitions live in `.swamp/auto-definitions/{type}/{name}.yaml`.
@@ -37,6 +42,13 @@ requiring a hand-authored definition file.
 - Findable by name for `behavior get`, `behavior run`, workflows
 - `swamp behavior get` shows `Auto-created: yes` for these definitions
 - Synced via datastores when configured (shared across team)
+- On a datastore that syncs a local cache (S3, GCS, Azure), a run or `get` that
+  finds no local definition fetches it from the datastore before creating one,
+  and a first run pushes the definition it creates
+- A run refuses to create a definition (`behavior_orphaned`) when data for the
+  name is recorded under an id no definition holds;
+  `swamp behavior reconnect
+  <name>` binds the name back to that id
 
 ## Input Routing
 

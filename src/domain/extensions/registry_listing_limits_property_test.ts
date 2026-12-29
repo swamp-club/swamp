@@ -100,6 +100,8 @@ Deno.test("registryListingLimitBreaches: breaches are exactly the lists longer t
           datastores: [],
           reports: [],
           webhooks: [],
+          auditSinks: [],
+          eventSources: [],
           skills: [],
         };
         const breaches = registryListingLimitBreaches(metadata);

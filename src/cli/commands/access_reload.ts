@@ -38,6 +38,7 @@ import {
   TOKEN_FILE_DESCRIPTION,
 } from "../../cli/remote_run.ts";
 import type { AccessReloadResponse } from "../../serve/protocol.ts";
+import { AccessReloadReplySchema } from "../../serve/reply_schemas.ts";
 import { createAccessReloadRenderer } from "../../presentation/renderers/access_reload.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -94,6 +95,7 @@ export const accessReloadCommand = new Command()
       const response = await requestServerResponse<AccessReloadResponse>(
         { server, ...(token ? { token } : {}) },
         { type: "access.reload" },
+        AccessReloadReplySchema,
       );
 
       if (!response.success) {

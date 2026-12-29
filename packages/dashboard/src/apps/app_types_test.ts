@@ -33,6 +33,7 @@ const entry = (over: Partial<AppEntry>): AppEntry => ({
   dev: false,
   capabilities: [],
   run: [],
+  files: [],
   methods: [],
   capabilityKey: "k",
   platform: "1",
@@ -47,8 +48,19 @@ Deno.test("launchableApps: only enabled, built apps this swamp can serve open", 
       entry({ name: "@a/changed", state: "changed" }),
       entry({ name: "@a/unbuilt", built: false }),
       entry({ name: "@a/old", platformProblem: "Upgrade swamp." }),
+      entry({ name: "@a/misdeclared", declaredPlatformProblem: "Set it." }),
     ]).map((app) => app.name),
-    ["@a/on"],
+    ["@a/on", "@a/misdeclared"],
+  );
+});
+
+Deno.test("launchableApps: a reviewer's catalog offers only the apps the viewer may open", () => {
+  assertEquals(
+    launchableApps(
+      [entry({ name: "@a/mine" }), entry({ name: "@a/theirs" })],
+      ["@a/mine"],
+    ).map((app) => app.name),
+    ["@a/mine"],
   );
 });
 
@@ -57,6 +69,7 @@ Deno.test("capabilityLabels: names what a run may start", () => {
     capabilityLabels({
       capabilities: ["runs:read"],
       run: ["@a/nightly"],
+      files: [],
       methods: [{
         behavior: "plan",
         type: "@a/plan",
@@ -68,5 +81,17 @@ Deno.test("capabilityLabels: names what a run may start", () => {
       "run: @a/nightly",
       "methods of plan (@a/plan): [tick, add]",
     ],
+  );
+});
+
+Deno.test("capabilityLabels: a type-wide entry reads as any behavior of its type", () => {
+  assertEquals(
+    capabilityLabels({
+      capabilities: [],
+      run: [],
+      files: [],
+      methods: [{ type: "@swamp/agent", methods: ["run", "resetHistory"] }],
+    }),
+    ["methods run, resetHistory on any behavior of type @swamp/agent"],
   );
 });

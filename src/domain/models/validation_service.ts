@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  type InputSchemaIssue,
+  inputSchemaIssues,
+} from "../inputs/input_schema_issues.ts";
 import type { z } from "zod";
 import type { MethodContext, ModelDefinition } from "./model.ts";
 import { modelRegistry } from "./model.ts";
@@ -26,6 +30,7 @@ import { DefinitionSchema } from "../definitions/definition.ts";
 import type { DefinitionRepository } from "../definitions/repositories.ts";
 import type { DataQueryService } from "../data/data_query_service.ts";
 import {
+  containsExpression,
   dataAccessorAlternation,
   extractExpressions,
   stripExpressionFields,
@@ -61,12 +66,17 @@ import {
 } from "./definition_upgrade_service.ts";
 import { UserError } from "../errors.ts";
 import { SecretRedactor } from "../secrets/secret_redactor.ts";
-import { outputSpecTags, reservedRunTagRefusal } from "./data_writer.ts";
+import {
+  outputSpecTags,
+  reservedRunTagRefusal,
+  stampedRunTagNotices,
+} from "./data_writer.ts";
 import {
   acceptsMethodArgumentKey,
   coerceMethodArgs,
   getObjectShape,
   isRecordSchema,
+  missingRequiredGlobalArgumentIssues,
   parseGlobalArgumentsLeniently,
 } from "./zod_type_coercion.ts";
 import {
@@ -135,6 +145,10 @@ export function envVarWarningText(): WordedText {
 export const UNCHECKED_SECRET_REFERENCES_WARNING_NAME =
   "Secret references not checked";
 
+export const STAMPED_TAG_WARNING_NAME = "Tag not written to data";
+
+export const INPUT_SCHEMA_CHECK_NAME = "Input schema";
+
 export class ValidationWarning {
   private constructor(
     readonly name: string,
@@ -159,6 +173,23 @@ export class ValidationWarning {
       undefined,
       message,
       references,
+    );
+  }
+
+  static stampedTag(notice: WordedText): ValidationWarning {
+    return new ValidationWarning(
+      STAMPED_TAG_WARNING_NAME,
+      notice.text,
+      undefined,
+      undefined,
+      notice.modelText,
+    );
+  }
+
+  static inputSchema(issue: InputSchemaIssue): ValidationWarning {
+    return new ValidationWarning(
+      INPUT_SCHEMA_CHECK_NAME,
+      `${issue.path}: ${issue.message}`,
     );
   }
 
@@ -327,12 +358,18 @@ export interface ModelValidationOptions {
     location: string,
     embedded?: boolean,
   ) => readonly SecretMisuseFinding[];
+  /** the reason a data.query() written in the expression fails on any data */
+  checkDataQueries?: (expression: string) => string | undefined;
   /**
    * validate as a run of this method: checks read only the global arguments and
    * this method's arguments; another method's problems are its own run's to
    * fail. Ignored for an undefined method.
    */
   method?: string;
+  // set only by behavior validate: a run checks the values it is given instead
+  checkInputSchema?: boolean;
+  /** asked only when a required field is absent; true fails Global arguments for it */
+  requireGlobalArguments?: () => Promise<boolean>;
 }
 
 export interface SecretMisuseFinding {
@@ -526,7 +563,11 @@ export class DefaultModelValidationService implements ModelValidationService {
       : [];
     const globalArgsResult = upgrade.failure
       ? Promise.resolve(upgrade.failure)
-      : this.validateGlobalArguments(upgrade.definition, modelDef);
+      : this.validateGlobalArguments(
+        upgrade.definition,
+        modelDef,
+        options?.requireGlobalArguments,
+      );
     const method = options?.method !== undefined &&
         Object.hasOwn(modelDef.methods, options.method)
       ? options.method
@@ -580,6 +621,7 @@ export class DefaultModelValidationService implements ModelValidationService {
           definitionRepo,
           templateScan.malformed,
           foreignExpressions,
+          options?.checkDataQueries,
         ),
       );
     }
@@ -602,6 +644,21 @@ export class DefaultModelValidationService implements ModelValidationService {
 
     validations.push(this.validateTags(definition, modelDef));
 
+    const inputIssues = options?.checkInputSchema && definition.inputs
+      ? inputSchemaIssues(definition.inputs, containsExpression)
+      : undefined;
+    if (inputIssues) {
+      validations.push(Promise.resolve(
+        inputIssues.errors.length === 0
+          ? ValidationResult.pass(INPUT_SCHEMA_CHECK_NAME)
+          : ValidationResult.fail(
+            INPUT_SCHEMA_CHECK_NAME,
+            inputIssues.errors.map((issue) => `${issue.path}: ${issue.message}`)
+              .join("; "),
+          ),
+      ));
+    }
+
     const results = await Promise.all(validations);
 
     let checkWarnings: ValidationWarning[] = [];
@@ -622,12 +679,20 @@ export class DefaultModelValidationService implements ModelValidationService {
     }
 
     const warnings = [
+      ...stampedRunTagNotices({
+        modelType: modelDef.type,
+        definitionTags: definition.tags,
+        specs: outputSpecTags(modelDef),
+      }).map((notice) => ValidationWarning.stampedTag(notice)),
       ...this.detectEnvVarUsage(definition),
       ...this.foreignTemplateWarnings([
         ...templateScan.foreign.map(({ path, text }) => ({ path, text })),
         ...foreignExpressions,
       ]),
       ...checkWarnings,
+      ...(inputIssues?.warnings ?? []).map((issue) =>
+        ValidationWarning.inputSchema(issue)
+      ),
     ];
 
     return { results, warnings };
@@ -930,12 +995,24 @@ export class DefaultModelValidationService implements ModelValidationService {
     );
   }
 
-  private validateGlobalArguments(
+  private async validateGlobalArguments(
     definition: Definition,
     modelDef: ModelDefinition,
+    requireGlobalArguments?: () => Promise<boolean>,
   ): Promise<ValidationResult> {
     if (!modelDef.globalArguments) {
-      return Promise.resolve(ValidationResult.pass("Global arguments"));
+      return ValidationResult.pass("Global arguments");
+    }
+    const globalArgsSchema = modelDef.globalArguments;
+    let missing = missingRequiredGlobalArgumentIssues(
+      globalArgsSchema,
+      definition.globalArguments,
+    );
+    if (
+      missing.length > 0 &&
+      !(requireGlobalArguments && await requireGlobalArguments())
+    ) {
+      missing = [];
     }
 
     // Strip fields that contain expressions - they will be validated after evaluation.
@@ -947,19 +1024,24 @@ export class DefaultModelValidationService implements ModelValidationService {
       containsSwampExpression,
     );
 
-    // If any fields were stripped (contain expressions), skip schema validation entirely.
-    // Expression paths are validated separately, and full schema validation will happen
-    // at runtime when the evaluated definition is executed.
+    // With any field stripped, values are checked at run time once evaluated;
+    // only absent required fields can be reported now.
     const totalFields = Object.keys(definition.globalArguments).length;
     const staticFields = Object.keys(staticArgs).length;
     if (staticFields < totalFields) {
-      return Promise.resolve(ValidationResult.pass("Global arguments"));
+      return missing.length > 0
+        ? ValidationResult.fail(
+          "Global arguments",
+          formatZodError({
+            issues: maskRefusedIssues(globalArgsSchema, staticArgs, missing),
+          }),
+        )
+        : ValidationResult.pass("Global arguments");
     }
 
     // All fields are static — reject unknown keys explicitly so the check
     // also catches schemas wrapped in .refine()/.transform() (no .strict()
     // available on ZodEffects) and is not bypassed by prototype-chain keys.
-    const globalArgsSchema = modelDef.globalArguments;
     const shape = getObjectShape(globalArgsSchema);
     if (shape) {
       const unknownKeys = Object.keys(staticArgs).filter(
@@ -967,37 +1049,36 @@ export class DefaultModelValidationService implements ModelValidationService {
       );
       if (unknownKeys.length > 0) {
         const validKeys = Object.keys(shape).join(", ");
-        return Promise.resolve(ValidationResult.fail(
+        return ValidationResult.fail(
           "Global arguments",
           `Unknown global argument(s): ${
             unknownKeys.join(", ")
           }. Valid arguments are: ${validKeys || "none"}`,
-        ));
+        );
       }
     }
     const coerced = coerceMethodArgs(staticArgs, globalArgsSchema);
     // lenient: validate provided fields, don't require missing ones, since
-    // direct execution and steps create ephemeral instances (create has its own
-    // strict check). Failures are described as a run's refusal is.
+    // direct execution and steps create ephemeral instances. Failures are
+    // described as a run's refusal is.
     let result: ReturnType<typeof parseGlobalArgumentsLeniently>;
     try {
       result = parseGlobalArgumentsLeniently(globalArgsSchema, coerced);
     } catch (error) {
-      return Promise.resolve(ValidationResult.fail(
+      return ValidationResult.fail(
         "Global arguments",
         schemaThrowMessage(error, globalArgsSchema, "Global arguments"),
-      ));
+      );
     }
-    return Promise.resolve(
-      result.success
-        ? ValidationResult.pass("Global arguments")
-        : ValidationResult.fail(
-          "Global arguments",
-          formatZodError({
-            issues: maskRefusedIssues(globalArgsSchema, coerced, result.issues),
-          }),
-        ),
-    );
+    const issues = [...missing, ...(result.success ? [] : result.issues)];
+    return issues.length === 0
+      ? ValidationResult.pass("Global arguments")
+      : ValidationResult.fail(
+        "Global arguments",
+        formatZodError({
+          issues: maskRefusedIssues(globalArgsSchema, coerced, issues),
+        }),
+      );
   }
 
   private validateMethodArguments(
@@ -1117,6 +1198,7 @@ export class DefaultModelValidationService implements ModelValidationService {
     definitionRepo: DefinitionRepository,
     malformed: TemplateSyntaxFinding[],
     foreign: ForeignTemplateDetail[],
+    checkDataQueries: ModelValidationOptions["checkDataQueries"],
   ): Promise<ValidationResult> {
     const errors: ExpressionPathError[] = malformed.map((m) => {
       const { issue, suggestion, remedy } =
@@ -1154,6 +1236,15 @@ export class DefaultModelValidationService implements ModelValidationService {
       ) {
         if (!isDeclaredForeign(path)) foreign.push({ path, text: raw });
         continue;
+      }
+
+      const queryRefusal = checkDataQueries?.(celExpression);
+      if (queryRefusal !== undefined) {
+        errors.push({
+          expression: raw,
+          error:
+            `The data.query() in "${celExpression}" at "${path}" fails whatever data it reads: ${queryRefusal}`,
+        });
       }
 
       // An unquoted vault.get argument holding a "." is evaluated as CEL, so
@@ -1251,9 +1342,8 @@ export class DefaultModelValidationService implements ModelValidationService {
       return null;
     }
 
-    // an expression reading nothing, like literal('{{a}}') + ' x', always
-    // evaluates to the same value, so it is valid when every function it calls
-    // exists: not now(), not literal(123)
+    // an expression reading no binding is valid if it type checks: not
+    // today(), not literal(123)
     if (
       freeRoots(celExpression)?.size === 0 &&
       typeChecksAsConstant(celExpression)

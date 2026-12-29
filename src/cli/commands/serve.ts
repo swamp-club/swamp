@@ -17,6 +17,21 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  entryRunRecorded,
+  PendingRunEntries,
+} from "../../serve/pending_run_entries.ts";
+import { runCallerAccess } from "../../serve/agent/caller_access.ts";
+import { RunningAgents } from "../../domain/agents/running_agents.ts";
+import { FIRE_CLAIM_TTL_MS } from "../../serve/fire_claim_ttl.ts";
+import { HeadBaseDriver } from "../../infrastructure/datastore_v3/head_base/head_base_driver.ts";
+import { InProcessFolder } from "../../infrastructure/datastore_v3/head_base/head_base_folder_port.ts";
+import {
+  HEAD_BASE_FOLD_DIR,
+  HEAD_BASE_SWITCH_ENV,
+  HEAD_BASE_TICK_MS,
+  removeFoldGeneration,
+} from "../../infrastructure/datastore_v3/head_base/head_base_fold.ts";
 import { ServeBootTrace } from "../../serve/serve_boot_trace.ts";
 import { logBucketWriteRetriesAt } from "../../infrastructure/datastore_v3/bucket_write_retry.ts";
 import { IntegrationDirectory } from "../../domain/access/integration_directory.ts";
@@ -25,8 +40,25 @@ import {
   registerDelegationLookup,
 } from "../../serve/delegated_token_auth.ts";
 import { RESERVED_TOKEN_NAMES } from "../../domain/access/delegated_token.ts";
+import {
+  borrowsMemberships,
+  MemberMembershipIndex,
+  MintedSessionRefresh,
+  registerMemberMembershipIndex,
+  serverTokensOfPrincipal,
+} from "../../serve/member_membership_index.ts";
 import { DelegationStore } from "../../serve/delegation_store.ts";
 import { createRecordLock } from "../../serve/deps.ts";
+import {
+  createPolicyReleaseWriter,
+  PolicyReleasePublisher,
+} from "../../serve/policy_release_publisher.ts";
+import { PolicyRelease } from "../../domain/access/policy_release.ts";
+import {
+  POLICY_RELEASE_DATA_NAME,
+  POLICY_RELEASE_ID,
+  POLICY_RELEASE_MODEL_TYPE,
+} from "../../domain/models/access/policy_release_model.ts";
 import {
   continueInterruptedRuns,
   type InterruptedRunContinuationCause,
@@ -40,9 +72,12 @@ import {
 } from "../../serve/host_root_workspaces.ts";
 import {
   HOST_ADDRESS_FLAG,
+  HOST_CONSOLE_FLAG,
   HOST_WORKSPACES_DIR_FLAG,
   HOSTED_WORKSPACE_FLAG,
+  JSON_LOG_LINES_FLAG,
   ROOT_ADDRESS_FLAG,
+  ROOT_LISTENER_FLAG,
 } from "../../serve/host/serve_process.ts";
 import {
   authInfoBody,
@@ -50,6 +85,7 @@ import {
   exchangeTarget,
   handleAuthExchange,
 } from "../../serve/auth_exchange_handler.ts";
+import { createRootTransport } from "../../serve/root_transport.ts";
 import { createSignInCodeRedeemClient } from "../../serve/sign_in_code_redeem_client.ts";
 import { AUTH_EXCHANGE_PATH } from "../../serve/protocol.ts";
 import { DelegationSyncService } from "../../serve/delegation_sync_service.ts";
@@ -59,6 +95,12 @@ import {
   matchDelegationRoute,
 } from "../../serve/delegation_routes.ts";
 import { checkDelegationCapability } from "../../serve/delegation_capability_check.ts";
+import { checkPeerCapability } from "../../serve/peer_capability_check.ts";
+import {
+  createSignalFleetGuard,
+  LIFECYCLE_SIGNALS_CAPABILITY,
+} from "../../serve/signal_fleet_guard.ts";
+import { createSignalSender } from "../../serve/signal_sender.ts";
 import { createDelegationAuditor } from "../../serve/delegation_audit.ts";
 import { DelegationDirectory } from "../../domain/access/delegation_directory.ts";
 import {
@@ -69,23 +111,44 @@ import {
   INTEGRATION_DATA_NAME,
   INTEGRATION_MODEL_TYPE,
 } from "../../domain/models/access/integration_model.ts";
-import { cachedAppCatalog, serveAppRoute } from "../../serve/app_assets.ts";
-import {
-  readHeldPlatforms,
-  serveAppPlatformRoute,
-} from "../../serve/app_platform_assets.ts";
+import { cachedAppCatalog, serveAppPaths } from "../../serve/app_assets.ts";
+import { readHeldPlatforms } from "../../serve/app_platform_assets.ts";
 import { ControlPlaneAppApprovalRepository } from "../../infrastructure/persistence/control_plane_app_store.ts";
 import { VaultAppLaunchKey } from "../../serve/app_launch_key.ts";
 import { FilesystemAppCatalog } from "../../infrastructure/persistence/filesystem_app_catalog.ts";
 import { resolveMountedSourceRoots } from "../../infrastructure/persistence/swamp_sources_repository.ts";
 import { RunIndexWarmup } from "../../serve/run_index_warmup.ts";
 import { EventLoopLagMonitor } from "../../serve/event_loop_lag.ts";
+import { HeapPressureMonitor } from "../../serve/heap_pressure_monitor.ts";
+import { HeapPressureRestart } from "../../serve/heap_pressure_restart.ts";
+import { restartWindowMs, takeRestartTurn } from "../../serve/restart_turn.ts";
+import { releaseReplacedBundles } from "../../domain/extensions/bundle_module.ts";
+import {
+  bundleReplacements,
+  loadedBundleCounts,
+} from "../../domain/extensions/loaded_bundles.ts";
+import { SAFE_RESTART_EXIT_CODE } from "../../domain/serve/managed_serve.ts";
+import {
+  heapSizeLimitBytes,
+  heapUsedBytes,
+  liveHeapBytes,
+} from "../../infrastructure/runtime/live_heap.ts";
 import { RUN_INDEX_CACHE_MAX_RUNS } from "../../infrastructure/persistence/run_index_cache.ts";
 import { listWorkflows } from "../../domain/workflows/workflow_listing.ts";
 import {
   getDashboardDistDir,
   serveDashboardRoute,
 } from "../../serve/dashboard_assets.ts";
+import {
+  hostedDashboardRedirect,
+  hostedPageUrl,
+  hostRootDashboardWarning,
+  rootDashboardOffResponder,
+} from "../../serve/hosted_dashboard_route.ts";
+import {
+  DashboardThemeStore,
+  serveDashboardTheme,
+} from "../../serve/dashboard_theme.ts";
 import {
   validateNoAuthHttpRequest,
   validateWebSocketOrigin,
@@ -96,8 +159,11 @@ import type { DatastoreEngine } from "../../domain/datastore/datastore_format.ts
 import {
   createContext,
   type GlobalOptions,
+  resolveExtensionsDir,
   resolveRepoDir,
 } from "../context.ts";
+import { ownExtensionDirs } from "../extension_code_dirs.ts";
+import { isServeViaHostEnabled } from "../../domain/serve/serve_via_host_gate.ts";
 import {
   attachSignalWaits,
   cacheRelativeMarkPath,
@@ -111,8 +177,16 @@ import {
   resolveSignalWaitSupport,
   runRecordCurrencyOver,
   runsLiveInDatastore,
+  tryAcquireModelLock,
 } from "../repo_context.ts";
-import { pullManagedConfigAtBoot } from "../managed_config_sync.ts";
+import { closeServeCatalog } from "../v3_teardown.ts";
+import {
+  createPinnedExtensionInstaller,
+  POLLER_RESTORE_REMEDY,
+  pullManagedConfigAtBoot,
+  restorePinnedExtensions,
+} from "../managed_config_sync.ts";
+import { transitionalLocalLockfilePath } from "../../infrastructure/persistence/installed_entries.ts";
 import {
   createWorkflowId,
   createWorkflowRunId,
@@ -121,6 +195,7 @@ import {
 } from "../../domain/workflows/workflow_id.ts";
 import { errorPaths, markErrorPaths, UserError } from "../../domain/errors.ts";
 import {
+  findIneffectiveAdmins,
   findIneffectiveRestrictions,
   type ServeAuthConfig,
 } from "../../domain/access/serve_auth_config.ts";
@@ -144,7 +219,48 @@ import {
   readableNestedCascade,
 } from "../../serve/handlers/nested_run_redaction.ts";
 import type { CancelTargetWorkflow } from "../../libswamp/workflows/cancel_suspended.ts";
-import { createTriggerAuthorizer } from "../../serve/trigger_authorizer.ts";
+import {
+  createBehaviorRunAuthorizer,
+  createTriggerAuthorizer,
+} from "../../serve/trigger_authorizer.ts";
+import { timerRunTags } from "../../domain/models/lifecycle_timer.ts";
+import {
+  triggerId,
+  triggerLabel,
+  triggerRunTags,
+} from "../../domain/models/lifecycle_trigger_firing.ts";
+import { LifecycleTriggerService } from "../../serve/lifecycle_trigger_service.ts";
+import { onTransitionRecorded } from "../../domain/models/lifecycle_runs.ts";
+import { lifecycleTriggerTargetResolver } from "../../serve/lifecycle_trigger_target_resolver.ts";
+import {
+  lifecycleTriggerDeclarations,
+  lifecycleTriggerRecordReader,
+  lifecycleTriggerVersionReader,
+  lifecycleTriggerWatch,
+  lifecycleTriggerWatches,
+} from "../../serve/lifecycle_trigger_wiring.ts";
+import {
+  authorizeTriggerFiring,
+  fireTrigger,
+} from "../../serve/lifecycle_trigger_actions.ts";
+import { reapTriggerFires } from "../../serve/lifecycle_trigger_claims.ts";
+import {
+  countChainDepth,
+  reapTriggerChains,
+  triggerChainKey,
+} from "../../serve/lifecycle_trigger_chains.ts";
+import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
+import { LifecycleTimerIndex } from "../../serve/lifecycle_timer_index.ts";
+import { LifecycleTimerService } from "../../serve/lifecycle_timer_service.ts";
+import {
+  fireAsRegisteredRun,
+  lifecycleTimerIndexDeps,
+  timerFiringSubject,
+} from "../../serve/lifecycle_timer_wiring.ts";
+import {
+  claimTimerFire,
+  reapTimerFires,
+} from "../../serve/lifecycle_timer_claims.ts";
 import {
   runVaultScopeContext,
   serviceRunVaultScope,
@@ -154,12 +270,32 @@ import {
   runOutsideAmbientContext,
 } from "../../infrastructure/runtime/ambient_context.ts";
 import {
+  auditLifecycleTimerEvent,
+  auditLifecycleTriggerEvent,
   auditScheduledEvent,
   auditWebhookEvent,
   createScheduledRunAuthorizer,
   createWebhookRunAuthorizer,
+  emitTriggerDenial,
+  LOCAL_SOURCE_IP,
 } from "../../serve/trigger_audit.ts";
 import { WebhookRejectionCoalescer } from "../../serve/webhook_audit_coalescer.ts";
+import {
+  FEDERATION_HUB_ROUTES,
+  isFederationHubPath,
+  routeFederationRequest,
+} from "../../serve/federation/hub_routes.ts";
+import { buildServeFederationHub } from "./serve_federation_hub.ts";
+import { buildServeFederationMember } from "./serve_federation_member.ts";
+import { buildServeHostedRepoReporter } from "./serve_hosted_repo_reporter.ts";
+import {
+  federationHubEnabled,
+  federationMemberEnabled,
+} from "../../serve/federation/federation_hub.ts";
+import {
+  serveTeamFacts,
+  serveTeamMode,
+} from "../../serve/federation/serve_team.ts";
 import {
   buildWebhookRouteTable,
   createWebhookRouteApplier,
@@ -183,6 +319,7 @@ import {
   type AuditConfigChanges,
   auditPolicyFrom,
   diffAuditConfig,
+  runningAuditConfig,
 } from "../../serve/serve_audit_reload.ts";
 import {
   emitServeConfigNotLanded,
@@ -228,6 +365,8 @@ import {
   withReportedIntegrations,
 } from "../../serve/club_integration_report.ts";
 import {
+  LIFECYCLE_TIMER_PRINCIPAL,
+  LIFECYCLE_TRIGGER_PRINCIPAL,
   SCHEDULER_PRINCIPAL,
   WEBHOOK_PRINCIPAL,
 } from "../../domain/access/service_principal.ts";
@@ -249,6 +388,8 @@ import {
   isRestrictedCommand,
   listTokenSessions,
   MAX_CANCEL_REASON_LENGTH,
+  mintedSessionMemberships,
+  mintedSessionPrincipals,
   NOT_ADMITTED_REASON,
   refuseIntegrationCaller,
   registerStreamSession,
@@ -275,10 +416,12 @@ import {
   createExchangeTokenMinter,
   handleDeviceAuth,
 } from "../../serve/device_auth_handler.ts";
+import { createDeviceTokenRedemptions } from "../../serve/device_token_redemptions.ts";
 import { handleSignInCodeRedeem } from "../../serve/sign_in_code_redeem_handler.ts";
 import {
   dashboardSessionLimited,
   handleDashboardSession,
+  keepDashboardSessionAlive,
   normalizeDashboardOrigin,
   resolveDashboardSessionForOrigin,
   resolveUpgradeDashboardSession,
@@ -302,11 +445,14 @@ import {
 import {
   authenticateDashboardSession,
   authenticateServerToken,
+  createServerTokenAuthDeps,
   extractDashboardSessionId,
   extractWebSocketToken,
   readServerTokenRecord,
+  setServerTokenRecordRefresh,
   setTokenRefusalNodeState,
   shouldInvalidateDashboardSession,
+  tokenRefusedResponse,
 } from "../../serve/token_auth.ts";
 import {
   addUnknownUsernames,
@@ -333,7 +479,10 @@ import {
 import { matchDatastoreRoute } from "../../serve/datastore_routes.ts";
 import { asTryLock, DatastoreLockLeases } from "../../serve/datastore_locks.ts";
 import { setOwnLockGate } from "../../infrastructure/datastore_v3/own_lock_gate.ts";
-import { ControlPlaneLeaseStore } from "../../infrastructure/datastore_v3/control_plane_lease_store.ts";
+import {
+  ControlPlaneCommandLeaseTtlStore,
+  ControlPlaneLeaseStore,
+} from "../../infrastructure/datastore_v3/control_plane_lease_store.ts";
 import { ControlPlaneQuarantineStore } from "../../infrastructure/datastore_v3/control_plane_quarantine_store.ts";
 import { UploadLedger } from "../../infrastructure/datastore_v3/upload_ledger.ts";
 import {
@@ -350,9 +499,17 @@ import {
   ServeHandover,
 } from "../../serve/serve_handover.ts";
 import { LeaderSteppingDown } from "../../serve/leader_stepping_down.ts";
-import { executeWorkflowWithLocks } from "../../serve/deps.ts";
+import {
+  leaderUnreadyReason,
+  probeStorage,
+  wireLeaderCommitHealth,
+} from "../../serve/leader_commit_health.ts";
+import {
+  executeMethodRunWithLock,
+  executeWorkflowWithLocks,
+} from "../../serve/deps.ts";
 import { DaemonTelemetryFlushService } from "../../serve/telemetry_flush.ts";
-import { runDetached } from "../../infrastructure/tracing/mod.ts";
+import { runDetached, withSpan } from "../../infrastructure/tracing/mod.ts";
 import { getActiveTelemetryContext } from "../telemetry_integration.ts";
 import { currentAuthGateSession } from "../auth_gate_session.ts";
 import {
@@ -364,6 +521,7 @@ import { HttpTelemetrySender } from "../../infrastructure/telemetry/http_telemet
 import { USER_AGENT } from "../load_identity.ts";
 import { CapabilityService } from "../../serve/capability_service.ts";
 import {
+  DEFAULT_GRACE_WINDOW_MS,
   fleetMemberSuffix,
   WorkerGateway,
 } from "../../serve/worker_gateway.ts";
@@ -372,13 +530,15 @@ import {
   DEFAULT_WORKER_GC_GRACE_PERIOD_MS,
   DEFAULT_WORKER_GC_INITIAL_DELAY_MS,
   DEFAULT_WORKER_GC_INTERVAL_MS,
-  workerGcListPredicate,
   WorkerGcService,
 } from "../../serve/worker_gc_service.ts";
+import { createWorkerPruneListing } from "../../serve/worker_prune_listing.ts";
+import { serverTokenRecordRefreshOver } from "../../serve/token_record_refresh.ts";
 import {
   createBookkeepingRecordQuery,
   createWorkerTokenNameQuery,
   reapEndedBookkeepingRecords,
+  type VanishedRecordRow,
 } from "../../serve/bookkeeping_gc.ts";
 import { resolveAuditStoreRetentionDays } from "../../domain/audit/audit_service.ts";
 import { RetentionPolicy } from "../../domain/retention/retention_policy.ts";
@@ -401,6 +561,7 @@ import {
   setRemoteStepDispatcher,
 } from "../../domain/remote/remote_dispatch.ts";
 import { setWorkerPoolReader } from "../../domain/remote/worker_pool.ts";
+import { ENROLLMENT_TOKEN_REDEEM_PURPOSE } from "../../domain/models/worker/enrollment_token_model.ts";
 import { setEnrollmentTokenWriteOrdering } from "../../domain/models/worker/enrollment_token_write_ordering.ts";
 import { createServeWorkerPoolReader } from "../../serve/worker_pool_reader.ts";
 import { isDeniedEnvVar } from "../../domain/remote/environment_snapshot.ts";
@@ -415,14 +576,11 @@ import {
   resolveApiKey,
 } from "../../infrastructure/persistence/api_key_source.ts";
 import { consumeStream, withDefaults } from "../../libswamp/stream.ts";
+import { createCurrentWorkspaceLookup } from "../../libswamp/workspace/current_workspace.ts";
 import {
   createModelDeleteDeps,
   modelDelete,
 } from "../../libswamp/models/delete.ts";
-import {
-  createWorkerListDeps,
-  workerTokenList,
-} from "../../libswamp/worker/list.ts";
 import { createWorkerModelRunDeps } from "../../libswamp/worker/run_deps.ts";
 import type { DetachedNestedRunData } from "../../libswamp/workflows/nested_runs.ts";
 import {
@@ -447,14 +605,15 @@ import {
   type WorkerPruneDeps,
   type WorkerPruneResult,
 } from "../../libswamp/worker/prune.ts";
-import { WorkerStateSchema } from "../../domain/models/worker/worker_model.ts";
-import type { DataRecord } from "../../domain/data/data_record.ts";
+import {
+  WORKER_MODEL_TYPE,
+  WORKER_STATE_DATA_NAME,
+} from "../../domain/models/worker/worker_model.ts";
 import {
   isSensitiveHeader,
   parseWebhookFlag,
   readBodyWithLimit,
   resolveExtensionWebhookEndpoints,
-  resolveSecret,
   type WebhookEndpoint,
   WebhookService,
 } from "../../serve/webhook.ts";
@@ -487,11 +646,11 @@ import {
   type AuditStore,
   AuditWal,
 } from "../../domain/serve_audit/mod.ts";
+import { recoverChainHead } from "../../serve/audit_chain_recovery.ts";
 import { StoreSink } from "../../serve/audit_sinks/store_sink.ts";
 import { WalSink } from "../../serve/audit_sinks/wal_sink.ts";
 import { WebSocketSink } from "../../serve/audit_sinks/websocket_sink.ts";
-import { WebhookSink } from "../../serve/audit_sinks/webhook_sink.ts";
-import { SyslogSink } from "../../serve/audit_sinks/syslog_sink.ts";
+import { buildExternalAuditSinks } from "../../serve/audit_sinks/external_sinks.ts";
 import {
   AlertRuleEngine,
   AuditSinkHotReloader,
@@ -500,7 +659,6 @@ import {
   HmacKeyRegistry,
   type HmacKeyVersion,
   importHmacKey,
-  parseSinkFilter,
 } from "../../domain/serve_audit/mod.ts";
 import { RemoteAuditStore } from "../../infrastructure/persistence/remote_audit_store.ts";
 import { resolveDatastoreExpressions } from "../datastore_expression_resolver.ts";
@@ -526,6 +684,15 @@ import {
 import { ServeShutdownRun } from "../../serve/serve_shutdown_run.ts";
 import { stdinShutdownTrigger } from "../../serve/stdin_close_trigger.ts";
 import { formatListeningLine } from "../../serve/listening_line.ts";
+import { createMcpRoute } from "../../serve/mcp/mcp_route.ts";
+import { createMcpOAuthRoute } from "../../serve/mcp/oauth/oauth_route.ts";
+import { McpOAuthClientPolicy } from "../../domain/access/mcp_oauth_client_policy.ts";
+import { IntegrationStore } from "../../serve/integration_store.ts";
+import {
+  mcpOAuthClientWarnings,
+  mcpSettingRefusal,
+} from "../../serve/mcp/mcp_setting.ts";
+import { splitWorkspaceAddress } from "../../domain/workspace/workspace_address.ts";
 import { ServeRunWriteFence } from "../../serve/run_write_fence.ts";
 import {
   clearCommittedAtBoot,
@@ -535,13 +702,26 @@ import {
   UNPUSHED_INTERRUPTS_FILE,
   type UnpushedInterrupts,
 } from "../../serve/unpushed_interrupts.ts";
-import { pushNamespaceCounted } from "../../infrastructure/persistence/push_paths.ts";
+import {
+  pushBoundOf,
+  pushNamespace,
+  pushNamespaceCounted,
+} from "../../infrastructure/persistence/push_paths.ts";
 import { runBoundedSync } from "../../infrastructure/persistence/datastore_sync_coordinator.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
+import { ModelType } from "../../domain/models/model_type.ts";
+import { createDefinitionId } from "../../domain/definitions/definition.ts";
 import { ActiveRunRegistry } from "../../serve/active_run_registry.ts";
-import { ServeAdmission } from "../../serve/serve_admission.ts";
+import {
+  readinessRefusal,
+  refusedUnauthorizable,
+  replayAwareGate,
+  ServeAdmission,
+} from "../../serve/serve_admission.ts";
+import { FollowerHold } from "../../serve/follower_hold.ts";
 import { checkReusePortListen } from "../../infrastructure/runtime/reuse_port_check.ts";
 import {
+  type PendingOwnerAlive,
   pendingOwnerLiveness,
   PendingReplaySweep,
   withStoreDeadline,
@@ -556,12 +736,17 @@ import {
 } from "../../serve/trigger_run_metrics.ts";
 import { ComponentHealthChecker } from "../../serve/component_health_checker.ts";
 import { HealthCollector } from "../../serve/health_collector.ts";
+import {
+  WORKER_PROBE_PATH,
+  workerReadinessProbe,
+} from "../../serve/worker_readiness.ts";
 import { createRetentionHealthProvider } from "../../serve/retention_health.ts";
 import { createHealthStreamResponse } from "../../serve/health_stream.ts";
 import {
   cachedHealthResourceResolver,
   createHealthResourceResolver,
   healthSnapshotFor,
+  readHealthFor,
 } from "../../serve/health_snapshot_view.ts";
 import {
   type AdminAuthDeps,
@@ -583,7 +768,12 @@ import { vaultTypeRegistry } from "../../domain/vaults/vault_type_registry.ts";
 import { reportRegistry } from "../../domain/reports/report_registry.ts";
 import { datastoreTypeRegistry } from "../../domain/datastore/datastore_type_registry.ts";
 import { webhookTypeRegistry } from "../../domain/webhooks/webhook_type_registry.ts";
-import { resolveWebhookType } from "../../domain/extensions/extension_auto_resolver.ts";
+import { auditSinkTypeRegistry } from "../../domain/serve_audit/audit_sink_type_registry.ts";
+import { eventSourceTypeRegistry } from "../../domain/event_sources/event_source_type_registry.ts";
+import {
+  resolveAuditSinkType,
+  resolveWebhookType,
+} from "../../domain/extensions/extension_auto_resolver.ts";
 import { getAutoResolver } from "../../domain/extensions/auto_resolver_context.ts";
 import {
   createExtensionDiscoverer,
@@ -599,11 +789,16 @@ import {
 import { refreshLocalModelsForRun } from "../../serve/local_model_refresh.ts";
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import {
+  lookupKeyCollective,
   registerInstance,
   type RegisterInstanceRequest,
   resolveUsername,
   sendInstanceHeartbeat,
 } from "../../serve/oauth_client.ts";
+import {
+  type ClubRegistration,
+  setUpClubRegistration,
+} from "../../serve/club_registration.ts";
 import {
   adminSubjectsOf,
   allowedUsersPartialReason,
@@ -615,7 +810,11 @@ import {
   ClubHeartbeatService,
   DEFAULT_CLUB_HEARTBEAT_INTERVAL_MS,
 } from "../../serve/club_heartbeat_service.ts";
-import { SERVE_ACTION_PATH, SERVE_REQUEST_PATH } from "../../serve/protocol.ts";
+import {
+  MCP_PATH,
+  SERVE_ACTION_PATH,
+  SERVE_REQUEST_PATH,
+} from "../../serve/protocol.ts";
 import { handleHttpActionRequest } from "../../serve/http_action_route.ts";
 import { handleHttpRequest } from "../../serve/http_request_route.ts";
 import {
@@ -655,8 +854,14 @@ import {
   createGrantWriteTracking,
 } from "../../serve/grant_write_tracking.ts";
 import {
+  applyGrantConfigAtLead as applyGrantConfigAtLeadSteps,
+  applyGrantConfigThenBuildPolicy,
+  GrantConfigPublish,
+} from "../../serve/grant_config_publish.ts";
+import {
   commitsThroughCommitLog,
   runInRootUnitOfWork,
+  whenRunCommits,
 } from "../../infrastructure/persistence/repo_unit_of_work.ts";
 import { withServerTokenLock } from "../../infrastructure/persistence/server_token_lock.ts";
 import { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
@@ -698,6 +903,7 @@ import {
   typeScopedCatalogRefresh,
 } from "../../serve/access_data_poller.ts";
 import { ConfigPoller } from "../../serve/config_poller.ts";
+import { createManagedConfigExtensionReloader } from "../../serve/managed_config_extension_reloader.ts";
 import { computeFileContentHashIfExists } from "../../domain/extensions/extension_package_cache.ts";
 import { RuntimeDataPoller } from "../../serve/runtime_data_poller.ts";
 import { createSyncGate } from "../../serve/sync_gate.ts";
@@ -706,7 +912,11 @@ import {
   InstanceHeartbeatService,
   STOPPED_HEARTBEAT_WRITE_TIMEOUT_MS,
 } from "../../serve/instance_heartbeat.ts";
-import { ServeLeadership } from "../../serve/serve_leadership.ts";
+import {
+  FOLLOW_HUNG_AFTER_MS,
+  ServeLeadership,
+  withLeadStepSpan,
+} from "../../serve/serve_leadership.ts";
 import { FileSystemControlPlaneStore } from "../../infrastructure/persistence/fs_control_plane_store.ts";
 import { ControlPlaneSchedulePauseRepository } from "../../infrastructure/persistence/control_plane_schedule_pause_repository.ts";
 import { ControlPlaneScheduleStateRepository } from "../../infrastructure/persistence/control_plane_schedule_state_repository.ts";
@@ -717,10 +927,9 @@ import {
 import type { ControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
 import { installUnhandledRejectionGuard } from "../../serve/unhandled_rejection_guard.ts";
 import {
-  checkOpenFileLimit,
   isProcessGone,
   processHostIdentity,
-  tryRaiseOpenFileLimit,
+  raiseOpenFileLimitAtStart,
 } from "../../infrastructure/runtime/process.ts";
 import {
   reapOrphanedWorkflowRuns,
@@ -746,11 +955,13 @@ import {
   heldSignalSweeper,
   sweepContinuations,
 } from "../../serve/continuation_sweep_service.ts";
+import { signalStartSweeper } from "../../serve/signal_start.ts";
 import { auditTakenSignals } from "../../serve/signal_delivery.ts";
 import { FilesystemDatastoreVerifier } from "../../infrastructure/persistence/filesystem_datastore_verifier.ts";
 import { YamlVaultConfigRepository } from "../../infrastructure/persistence/yaml_vault_config_repository.ts";
 import {
-  type DatastoreClassification,
+  classifyDatastore,
+  classifyVaults,
   resolveDeploymentMode,
   type VaultClassification,
 } from "../../domain/serve/deployment_mode.ts";
@@ -759,28 +970,43 @@ import {
   compactRetentionQuietly,
   confirmV3Replicated,
   enableV3ServeTeamMode,
+  ensureV3BaseFilesOwnerIndexAt,
   holdV3Writer,
   keepV3WriterMarkers,
+  onV3CommitOutcome,
+  openV3DatastoreAt,
+  peekV3DatastoreOwner,
   refreshV3FollowerCopy,
   startV3ReplicationUpkeep,
   v3CommitFeedSource,
   v3CommitMark,
+  v3CopyDirAt,
   type V3DatastoreConfig,
   v3DatastoreConfigOf,
   v3DatastoreFor,
+  v3FollowerCopyTrails,
   V3MaintenanceTimer,
+  v3ReadModelStanding,
   v3ReplicatesAt,
   v3ServeControlPlaneAt,
 } from "../../infrastructure/datastore_v3/v3_repo_context.ts";
 import {
   holdsCurrentV3WriterLease,
   onV3LeaseLost,
+  stopV3WriterRenewal,
   v3WriterFence,
   v3WriterLeaseConfirmed,
   v3WriterLeaseExpiresAt,
   v3WriterLeaseHolder,
 } from "../../infrastructure/datastore_v3/v3_writer_lock.ts";
 import { importCheckoutControlPlane } from "../../infrastructure/persistence/checkout_control_plane_import.ts";
+import {
+  importRootControlPlane,
+  readRootControlPlane,
+  ROOT_IMPORT_SENTINEL,
+  type RootControlPlaneRead,
+} from "../../infrastructure/persistence/root_control_plane_import.ts";
+import { openRootControlPlaneStore } from "../root_control_plane_store.ts";
 import { v3EvaluationTrust } from "../../infrastructure/datastore_v3/trusted_evaluations.ts";
 import { pushChangedToRemote } from "../../serve/handlers/shared.ts";
 import {
@@ -789,8 +1015,11 @@ import {
   RetentionGcService,
 } from "../../serve/retention_gc_service.ts";
 import { runRepoRetention } from "../../libswamp/retention/run.ts";
+import { loadRunRetentionOverrides } from "../../libswamp/retention/run_overrides.ts";
+import type { DeclaredLimitScan } from "../../domain/data/data_lifecycle_service.ts";
 import { serveAutoDefinitionRetentionSources } from "../../serve/deps.ts";
 import { withSharedSyncGate, withSyncGate } from "../../serve/sync_gate.ts";
+import { serveRetentionBatch } from "../../serve/retention_batch.ts";
 import { GcMutex } from "../../serve/gc_mutex.ts";
 import { takeRetentionCandidate } from "../retention_candidate.ts";
 import {
@@ -798,12 +1027,19 @@ import {
   setV3ClosingDeadline,
 } from "../../infrastructure/datastore_v3/litestream/v3_replication.ts";
 import { followerHttpForward } from "../../serve/follower_requests.ts";
+import {
+  dataPlaneOnFollower,
+  forwardDeviceTokenPoll,
+  forwardedDashboardOrigin,
+  refuseExchangeOnFollower,
+} from "../../serve/follower_http_routes.ts";
 import { LeaderLink } from "../../serve/leader_link.ts";
 import {
   FollowerFeed,
   followerUnreadyReason,
 } from "../../serve/follower_feed.ts";
 import { awaitFirstFollowerCatchUp } from "../../serve/follower_ready.ts";
+import type { DeviceGrantOptions } from "../../serve/device_grant.ts";
 import type { ServeCommitEffects } from "../../serve/serve_commit_effects.ts";
 import { wireFollowerPolicy } from "../../serve/follower_policy_wiring.ts";
 import {
@@ -819,26 +1055,28 @@ import {
   isPeerToken,
   markPeerSocket,
   requestClientAddress,
+  TEAM_PEER_HEADER,
   TeamPeerKey,
   withoutTeamPeerHeader,
 } from "../../serve/peer_auth.ts";
 import {
   advertiseAddressInCleartext,
+  followerCleartextRefusal,
   serializeServeLeader,
   SERVE_LEADER_KEY,
   type ServeLeader,
 } from "../../domain/datastore_v3/serve_leader.ts";
 import { SERVE_WRITER_LEASE_TTL_MS } from "../../domain/datastore_v3/writer_lease.ts";
-import {
-  coLocatedTokenKeyWarning,
-  TOKEN_SECRETS_KEY_RECORD,
-} from "../../serve/token_key_exposure.ts";
+import { coLocatedTokenKeyWarningFor } from "../../serve/token_key_exposure.ts";
+import { reapWebhookDeliveryClaims } from "../../serve/webhook_delivery_claims.ts";
 import {
   ADDRESS_DESCRIPTION,
   ADVERTISE_ADDRESS_DESCRIPTION,
+  ALLOW_CLEARTEXT_ADVERTISE_DESCRIPTION,
   CLUB_API_KEY_FILE_DESCRIPTION,
   DISPATCH_ENV_ALLOW_HELP,
   OAUTH_CLIENT_SECRET_FILE_DESCRIPTION,
+  RESERVED_WORKER_LABELS_HELP,
   SERVE_CA_CERT_DESCRIPTION,
   SERVE_DESCRIPTION,
 } from "./serve_options.ts";
@@ -854,6 +1092,13 @@ import {
 } from "./serve_check_config.ts";
 import { reloadCommand } from "./serve_reload.ts";
 import { daemonCommand } from "./serve_daemon.ts";
+import { configuredEventSources } from "../../serve/event_sources/event_source_config.ts";
+import {
+  createServeEventSources,
+  eventSourceHealth,
+} from "../../serve/event_sources/event_source_wiring.ts";
+import { SourcePlacements } from "../../serve/event_sources/source_placements.ts";
+import { SourceRuns } from "../../serve/source_runs.ts";
 import { writeServeJsonLine } from "./serve_json_line.ts";
 export { checkOAuthClientSecret } from "./serve_check_config.ts";
 export {
@@ -861,6 +1106,7 @@ export {
   buildServeDaemonEnv,
   collectServeExtraArgs,
   parseContinuationSweepInterval,
+  parseDashboardIdleTimeout,
   parseDatastorePollInterval,
   parseMaxSignalWaitTimeout,
   parseShutdownDrainTimeout,
@@ -1003,6 +1249,7 @@ export function authorizeCancelRequest(
       groups: [...request.groups],
       client: request.client,
       delegation: request.delegation,
+      agent: undefined,
     },
     "admin",
     { kind: "access", name: "*", fields: {} },
@@ -1220,61 +1467,6 @@ export async function respondToRunCancel(
       callerNestedRunReadDecider(ctx, caller),
     ),
   }, reason));
-}
-
-const CHAIN_RECONSTRUCT_LOOKBACK_DAYS = 14;
-
-async function reconstructChainStateFromStore(
-  store: AuditStore,
-): Promise<{ sequence: number; previousDigest: string } | null> {
-  try {
-    let latestSeq = -1;
-    let latestDigest = "";
-    let found = false;
-    for (let d = 0; d < CHAIN_RECONSTRUCT_LOOKBACK_DAYS; d++) {
-      const date = new Date(Date.now() - d * 86_400_000).toISOString().slice(
-        0,
-        10,
-      );
-      const keys = await store.list(`events/${date}/`);
-      for (const key of keys) {
-        const data = await store.get(key);
-        if (!data) continue;
-        const text = new TextDecoder().decode(data);
-        for (const line of text.split("\n")) {
-          if (!line.trim()) continue;
-          try {
-            const event = JSON.parse(line) as Record<string, unknown>;
-            const seq = event.sequence;
-            const digest = event.digest;
-            if (
-              event.version === 1 &&
-              typeof seq === "number" &&
-              typeof digest === "string"
-            ) {
-              if (seq > latestSeq) {
-                latestSeq = seq;
-                latestDigest = digest;
-                found = true;
-              }
-            }
-          } catch {
-            // skip malformed
-          }
-        }
-      }
-      if (found) break;
-    }
-    if (found) {
-      return {
-        sequence: latestSeq,
-        previousDigest: latestDigest,
-      };
-    }
-  } catch {
-    // best-effort reconstruction
-  }
-  return null;
 }
 
 function cancelNotFoundMessage(
@@ -1794,19 +1986,6 @@ export async function readTlsFile(
   }
 }
 
-/**
- * the writer lease and format marker are datastore-wide, one per datastore, so
- * never copied into a namespace
- */
-export const ROOT_CONTROL_PLANE_IMPORT_PREFIXES: readonly string[] = [
-  "token-secrets/",
-  "pending-runs/",
-  "heartbeats/",
-  "active-runs/",
-  "fire-records/",
-  "claims/",
-];
-
 export function isUnreachableBindHost(host: string): boolean {
   const bare = host.replace(/^\[|\]$/g, "").toLowerCase();
   return bare === "0.0.0.0" || bare === "::" || bare === "localhost" ||
@@ -1855,6 +2034,15 @@ export function teamModeManagedConfigWarning(
   return "Team mode needs managedConfig on this v3 datastore. Without it, behavior definitions stay in each checkout, and serve refuses a workflow run a member drives when its behaviors exist only in their checkout; runs serve starts itself (--server, triggers, schedules) are unaffected, so a serve no member writes through can ignore this. To keep definitions in the datastore, run `swamp datastore config migrate`";
 }
 
+export function unclaimedHubWarning(
+  engine: DatastoreEngine,
+  federationHub: boolean,
+  claimed: boolean,
+): string | undefined {
+  if (engine !== "v3" || !federationHub || claimed) return undefined;
+  return "This federation hub's v3 datastore is not claimed: a checkout holding its storage credentials can create and revoke join tokens directly, without admin on access:swamp/federation. To send those writes through serve, stop it and run `swamp datastore claim --address <this serve's address>`; a claim sends every checkout's direct writes through serve, not only these";
+}
+
 export const serveCommand = new Command()
   .name("serve")
   .description(SERVE_DESCRIPTION)
@@ -1894,11 +2082,24 @@ export const serveCommand = new Command()
     "--advertise-address <url:string>",
     `${ADVERTISE_ADDRESS_DESCRIPTION} (env: SWAMP_SERVE_ADVERTISE_ADDRESS)`,
   )
+  .option("--allow-cleartext-advertise", ALLOW_CLEARTEXT_ADVERTISE_DESCRIPTION)
   .option(
     "--ca-cert <path:string>",
     `${SERVE_CA_CERT_DESCRIPTION} (env: SWAMP_CA_CERT)`,
   )
   .option("--no-schedule", "Disable scheduled workflow execution")
+  .option(
+    "--no-lifecycle-timers",
+    "Do not fire lifecycle timers (manual method runs are unaffected)",
+  )
+  .option(
+    "--no-lifecycle-triggers",
+    "Do not fire lifecycle triggers (manual method runs are unaffected)",
+  )
+  .option(
+    "--no-event-sources",
+    "Do not run the event sources in serve.yaml",
+  )
   .option(
     "--cert-file <path:string>",
     "Path to PEM-encoded TLS certificate (env: SWAMP_SERVE_CERT_FILE; a relative path resolves against the repository)",
@@ -2017,6 +2218,14 @@ export const serveCommand = new Command()
       "(env: SWAMP_TAG_REQUIRES_EXPLICIT_GRANT)",
   )
   .option(
+    "--steps-require-explicit-grant",
+    "Judge each step a workflow run reaches (its behavior, a nested workflow, " +
+      "a model.method or runModel call) against the principal that started the " +
+      "run, as a direct run is judged; a run grant on the workflow alone no " +
+      "longer covers them. Off by default. Requires --auth-mode token or oauth " +
+      "(env: SWAMP_STEPS_REQUIRE_EXPLICIT_GRANT)",
+  )
+  .option(
     "--keep-oauth-client-in-vault",
     "Leave oauth-client-id and oauth-client-secret in the user vault when " +
       "moving OAuth secrets into the datastore, so a vault seeded with them " +
@@ -2030,12 +2239,22 @@ export const serveCommand = new Command()
       "Accepts seconds (14400), explicit units (4h, 30m), or 0 to disable. Default: 4h. Requires --auth-mode oauth.",
   )
   .option(
+    "--dashboard-idle-timeout <duration:string>",
+    "How long a dashboard sign-in may go unused before it ends (env: SWAMP_DASHBOARD_IDLE_TIMEOUT). " +
+      "Accepts seconds (86400) or explicit units (24h, 7d), from 1h to 30d; a sign-in still ends 30 days after it began. " +
+      "Default: 24h. A change applies to sign-ins made after it.",
+  )
+  .option(
     "--trust-proxy",
-    "Trust X-Forwarded-For for client IP in token auth rate limiting, and X-Forwarded-Prefix for the path prefix workers send their data plane under (enable when behind a reverse proxy)",
+    "Trust the reverse proxy in front: the client IP for rate limiting and audit is the rightmost X-Forwarded-For entry after the trusted proxies, and X-Forwarded-Prefix sets the path prefix workers send their data plane under (enable when behind a reverse proxy)",
+  )
+  .option(
+    "--trusted-proxy-hops <count:integer>",
+    "With --trust-proxy, how many proxies in front each append to X-Forwarded-For (default 1). Above 1, the inner proxies must be reachable only through the outer ones, or a client can pick its address",
   )
   .option(
     "--ws-idle-timeout <duration:string>",
-    "WebSocket idle timeout — how long the server waits for a pong before closing the connection (env: SWAMP_WS_IDLE_TIMEOUT). " +
+    "WebSocket idle timeout — how long the server waits for a pong before closing a client's or worker's connection (env: SWAMP_WS_IDLE_TIMEOUT). " +
       "Accepts seconds (30), explicit units (2m, 5m), or 0 to disable. Default: 30s",
   )
   .option(
@@ -2057,6 +2276,10 @@ export const serveCommand = new Command()
   .option(
     "--dispatch-env-allow <names:string>",
     DISPATCH_ENV_ALLOW_HELP,
+  )
+  .option(
+    "--reserved-worker-labels <keys:string>",
+    RESERVED_WORKER_LABELS_HELP,
   )
   .option(
     "--detach-runs",
@@ -2137,6 +2360,12 @@ export const serveCommand = new Command()
       "(env: SWAMP_MAX_CONCURRENT_RUNS)",
   )
   .option(
+    "--min-workers <count:integer>",
+    "Workers this serve needs to run steps; a remote-only serve needs 1 when unset. Below it, admin health shows " +
+      "an unhealthy workers component and reads degraded. Setting it also serves GET /ready/workers, 503 too_few_workers " +
+      "below the minimum; /ready never counts workers, so keep load balancers on /ready (env: SWAMP_MIN_WORKERS)",
+  )
+  .option(
     "--max-concurrent-scheduled-runs <count:integer>",
     "Maximum number of scheduled workflow runs in flight at once. Different " +
       "workflows run together up to this limit; a workflow never overlaps " +
@@ -2149,6 +2378,12 @@ export const serveCommand = new Command()
       "routes; deliveries to the same route may overlap. Separate from " +
       "--max-concurrent-runs. Default: 1. " +
       "(env: SWAMP_MAX_CONCURRENT_WEBHOOK_RUNS)",
+  )
+  .option(
+    "--max-concurrent-signal-runs <count:integer>",
+    "Maximum workflow runs started by signals executing at once; further " +
+      "signals that would start a run are refused until one finishes. " +
+      "Default: 20 (env: SWAMP_MAX_CONCURRENT_SIGNAL_RUNS)",
   )
   .option(
     "--max-runs-per-principal <count:integer>",
@@ -2184,6 +2419,11 @@ export const serveCommand = new Command()
     "The host's public address, under which each workspace is reached",
     { hidden: true },
   )
+  .option(
+    HOST_CONSOLE_FLAG,
+    "This root's page is the host console",
+    { hidden: true },
+  )
   // the host gives this to its workspaces: no serve.yaml key or env var
   .option(
     `${ROOT_ADDRESS_FLAG} <url:string>`,
@@ -2191,14 +2431,31 @@ export const serveCommand = new Command()
     { hidden: true },
   )
   .option(
+    `${ROOT_LISTENER_FLAG} <url:string>`,
+    "The host's plain http listener, where this workspace reaches the root directly",
+    { hidden: true },
+  )
+  .option(
     HOSTED_WORKSPACE_FLAG,
     "This serve is a workspace a host runs, sharing its browser origin with other serves",
+    { hidden: true },
+  )
+  // read from the raw arguments before parsing: no serve.yaml key or env var
+  .option(
+    JSON_LOG_LINES_FLAG,
+    "With --json, write log records to stdout as JSON lines for the host to log",
     { hidden: true },
   )
   .option(
     "--enable-internal-api",
     "Enable the /internal/runs endpoint for full run history access " +
       "(env: SWAMP_ENABLE_INTERNAL_API)",
+  )
+  .option(
+    "--mcp",
+    "Answer MCP clients at /mcp with workflow tools that read, start and steer runs, " +
+      "as the member signed in with a serve token or, under --auth-mode oauth, " +
+      "an OAuth sign-in. Refused with --auth-mode none (env: SWAMP_MCP)",
   )
   .option(
     "--remote-only",
@@ -2214,8 +2471,9 @@ export const serveCommand = new Command()
   )
   .option(
     "--dashboard",
-    "Enable the web dashboard at /dashboard " +
-      "(env: SWAMP_DASHBOARD)",
+    "Enable the web dashboard at /dashboard (env: SWAMP_DASHBOARD). " +
+      "On a standalone serve it shows only this repo, without workspace switching. " +
+      "Use swamp start for local workspace switching.",
   )
   .option(
     "--auto-resume",
@@ -2223,6 +2481,12 @@ export const serveCommand = new Command()
       "Applies to workflows that declare no inputs; a workflow with inputs " +
       "must set autoResume: true itself, and autoResume: false opts out " +
       "(env: SWAMP_AUTO_RESUME)",
+  )
+  .option(
+    "--restart-on-heap-pressure",
+    "Drain and exit 75 once replaced extension versions nearly fill the heap, for a supervisor to start serve again; " +
+      "without a supervisor serve stays stopped. Nodes sharing a datastore restart one at a time. " +
+      "Off by default: serve only warns (env: SWAMP_RESTART_ON_HEAP_PRESSURE)",
   )
   .example(
     "Enable TLS",
@@ -2263,6 +2527,11 @@ export const serveCommand = new Command()
       "--cert-file server.crt --key-file server.key --auth-mode token",
   )
   .action(async function (options: AnyOptions) {
+    releaseReplacedBundles();
+    if (isServeViaHostEnabled((name) => Deno.env.get(name))) {
+      const { runServeAttach } = await import("./serve_attach.ts");
+      return await runServeAttach(options, this.getBaseOptions(true));
+    }
     using bootTrace = new ServeBootTrace();
     const ctx = createContext(options as GlobalOptions, ["serve"]);
     const repoDir = resolveRepoDir(options.repoDir as string | undefined);
@@ -2299,6 +2568,7 @@ export const serveCommand = new Command()
       {
         dir: options.hostWorkspacesDir as string | undefined,
         address: options.hostAddress as string | undefined,
+        console: options.hostConsole as boolean | undefined,
         repoDir,
       },
       Deno.env.toObject(),
@@ -2331,6 +2601,7 @@ export const serveCommand = new Command()
     const signInExchange = exchangeTarget(
       options.rootAddress as string | undefined,
       options.address as string | undefined,
+      options.rootListener as string | undefined,
     );
 
     const port = merged.port;
@@ -2355,10 +2626,14 @@ export const serveCommand = new Command()
       maxSignalWaitTimeoutSeconds,
       tokenGcSettings,
       groupRefreshMs,
+      dashboardIdleMs,
       dispatchEnvAllow,
+      reservedWorkerLabels,
       maxConcurrentRuns,
+      minWorkers: startupMinWorkers,
       maxConcurrentScheduledRuns,
       maxConcurrentWebhookRuns,
+      maxConcurrentSignalRuns,
       maxRunsPerPrincipal,
       maxRunDurationMs,
       grantReloadMode,
@@ -2370,6 +2645,7 @@ export const serveCommand = new Command()
     // reload replaces these; everything that reads them reads them when used
     let shutdownDrainTimeoutMs = startupShutdownDrainTimeoutMs;
     let shutdownListenerGraceMs = startupShutdownListenerGraceMs;
+    let minWorkers = startupMinWorkers;
     // each loop reads the interval in force when it next schedules itself
     const liveIntervals = {
       reconciliationMs: reconciliationIntervalMs ?? 60_000,
@@ -2377,6 +2653,7 @@ export const serveCommand = new Command()
       tokenGcMs: tokenGcSettings.intervalMs,
       tokenGcGraceMs: tokenGcSettings.gracePeriodMs,
       groupRefreshMs: 0,
+      dashboardIdleMs,
     };
     let reconciliationLoopRunning = false;
     let rearmReconciliation = (): void => {};
@@ -2397,21 +2674,11 @@ export const serveCommand = new Command()
       key = await readTlsFile("private key", keyFile);
     }
     const caCerts = await loadServeCaCerts(merged.caCert);
-    let redeemHttpClient: Deno.HttpClient | undefined;
     const signInCodeRedeemer = signInExchange === undefined
       ? undefined
       : createSignInCodeRedeemClient({
-        ...signInExchange,
-        ...(caCerts !== undefined && caCerts.length > 0
-          ? {
-            fetch: (input, init) => {
-              redeemHttpClient ??= Deno.createHttpClient({
-                caCerts: [...caCerts],
-              });
-              return fetch(input, { ...init, client: redeemHttpClient });
-            },
-          }
-          : {}),
+        workspace: signInExchange.workspace,
+        transport: createRootTransport(signInExchange, { caCerts }),
       });
 
     if (cert) {
@@ -2423,12 +2690,26 @@ export const serveCommand = new Command()
       checkReusePortListen({ port, hostname: host, cert, key });
     }
     let trustProxy = merged.trustProxy;
+    let trustedProxyHops = merged.trustedProxyHops;
+
+    const mcpRefusal = mcpSettingRefusal(merged.mcp, authConfig.mode);
+    if (mcpRefusal !== null) throw new UserError(mcpRefusal);
 
     if (authConfig.mode === "none" && authConfig.admins.length > 0) {
       logger.warn(
         "--admins is set but --auth-mode is {mode} — admins will have no effect",
         { mode: authConfig.mode },
       );
+    }
+
+    for (
+      const finding of findIneffectiveAdmins({
+        mode: authConfig.mode,
+        admins: authConfig.admins,
+        offersSignInExchange: exchangeOffered(signInExchange, authConfig.mode),
+      })
+    ) {
+      logger.warn("{warning}", { warning: finding.message });
     }
 
     if (
@@ -2474,6 +2755,15 @@ export const serveCommand = new Command()
     ) {
       logger.warn(
         "--tag-requires-explicit-grant is set but --auth-mode is {mode} — tag policy will have no effect",
+        { mode: authConfig.mode },
+      );
+    }
+
+    if (
+      authConfig.mode === "none" && authConfig.stepsRequireExplicitGrant
+    ) {
+      logger.warn(
+        "--steps-require-explicit-grant is set but --auth-mode is {mode} — step policy will have no effect",
         { mode: authConfig.mode },
       );
     }
@@ -2525,6 +2815,13 @@ export const serveCommand = new Command()
       }
     }
 
+    if (reservedWorkerLabels.length > 0) {
+      logger
+        .info`reserved-worker-labels: a worker may carry ${
+        reservedWorkerLabels.join(", ")
+      } only with the value its enrollment token supplies`;
+    }
+
     if (merged.reusePort && Deno.build.os !== "linux") {
       logger.warn(
         "--reuse-port: only Linux lets two processes share a port, so on {os} a second serve cannot start beside this one",
@@ -2533,18 +2830,7 @@ export const serveCommand = new Command()
     }
     const rejectionGuard = installUnhandledRejectionGuard();
 
-    const raiseResult = tryRaiseOpenFileLimit();
-    if (raiseResult.raised) {
-      logger
-        .info`raised open-file limit from ${raiseResult.from} to ${raiseResult.to}`;
-    } else {
-      const fileLimitWarning = checkOpenFileLimit();
-      if (fileLimitWarning) {
-        logger
-          .warn`could not raise open-file limit automatically (${raiseResult.reason})`;
-        logger.warn(fileLimitWarning.message);
-      }
-    }
+    raiseOpenFileLimitAtStart(logger);
 
     bootTrace.phase("config");
     ctx.logger.info`Initializing repository at ${repoDir}`;
@@ -2577,8 +2863,8 @@ export const serveCommand = new Command()
     takeRetentionCandidate();
 
     // one gate per serve process, shared by pollers, WebSocket mutation
-    // handlers and the device-auth mint path, so a pull never lands between a
-    // local delete and its push
+    // handlers and the login mints, so a pull never lands between a local
+    // delete and its push
     const syncGate = syncService ? createSyncGate() : undefined;
 
     const datastoreEngine = resolverEngine(repoDatastoreResolver);
@@ -2589,10 +2875,26 @@ export const serveCommand = new Command()
     const v3Maintenance = v3Location !== undefined
       ? new V3MaintenanceTimer(v3DatastoreFor(resolvedRepoDir, v3Location))
       : undefined;
-    // only the leader writes, so only the leader maintains
+    // only the leader compacts and sweeps; a follower syncs its own files
     const v3Follows = v3Role === "follower";
     let serveLeadership: ServeLeadership | undefined;
+    let stopCommitHealth: (() => void) | undefined;
     let serveFollowerFeed: FollowerFeed | undefined;
+    let serveHeadBase:
+      | { driver: HeadBaseDriver; timer: ReturnType<typeof setInterval> }
+      | undefined;
+    // the same on every node of a bucket team, so a member's client never sees
+    // the feature come and go between replies
+    const headBaseOffered = v3Location !== undefined &&
+      v3ReplicatesAt(v3Location.path) &&
+      Deno.env.get(HEAD_BASE_SWITCH_ENV) !== "off";
+    const stopHeadBase = async (): Promise<void> => {
+      const running = serveHeadBase;
+      serveHeadBase = undefined;
+      if (running === undefined) return;
+      clearInterval(running.timer);
+      await running.driver.stop();
+    };
     let serveFollowerEffectsReachNow: (() => () => boolean) | undefined;
     // the leader's timers a follower starts once it first leads; a leader that
     // loses the lead shuts down, which stops them
@@ -2612,18 +2914,51 @@ export const serveCommand = new Command()
         : v3Follows;
     if (!v3Follows) v3Maintenance?.start();
     const datastoreApiLedger = new UploadLedger();
+    // the advertised address when given; otherwise the listener's, left out
+    // when a wildcard or loopback bind names nothing another host can reach,
+    // with an IPv6 literal bracketed for the URL
+    const leaderAddress = advertiseAddress ??
+      (isUnreachableBindHost(host)
+        ? undefined
+        : `${tlsEnabled ? "https" : "http"}://${
+          host.includes(":") && !host.startsWith("[") ? `[${host}]` : host
+        }:${port}`);
+    if (v3Location !== undefined && v3Follows) {
+      const refusal = await followerCleartextRefusal(
+        () => v3ServeControlPlaneAt(v3Location).get(SERVE_LEADER_KEY),
+        merged.allowCleartextAdvertise,
+      );
+      if (refusal !== undefined) throw new UserError(refusal);
+    }
     // serve's own model and workflow-run locks for the CLI's serve upstream, so
     // client work and serve runs exclude each other; on v3 the leases live in
     // the control plane under the writer fence so a new leader adopts them
+    const keptLeases = v3Location === undefined
+      ? undefined
+      : new ControlPlaneLeaseStore(v3ServeControlPlaneAt(v3Location));
     const datastoreApiLocks = new DatastoreLockLeases({
-      ...(v3Location !== undefined
+      ...(v3Location !== undefined && keptLeases !== undefined
         ? {
           persistence: {
-            store: new ControlPlaneLeaseStore(
-              v3ServeControlPlaneAt(v3Location),
-            ),
+            store: keptLeases,
             leaderFence: () => v3WriterFence(v3Location.path),
+            handover: {
+              store: keptLeases,
+              leads: () => v3WriterLeaseConfirmed(v3Location.path),
+            },
           },
+          // a node no peer can reach serves alone
+          ...(leaderAddress !== undefined
+            ? {
+              takeoverGrace: {
+                store: new ControlPlaneCommandLeaseTtlStore(
+                  v3ServeControlPlaneAt(v3Location),
+                ),
+                leads: () => v3WriterLeaseConfirmed(v3Location.path),
+                address: leaderAddress,
+              },
+            }
+            : {}),
         }
         : {}),
       createLock: async (target) =>
@@ -2644,10 +2979,14 @@ export const serveCommand = new Command()
         datastoreApiLocks.whenAdopted(lockKey, maxWaitMs)
       );
     }
-    // takes over the explicit leases the previous leader kept; a lease whose
+    // takes over the leases the previous leader left; a lease whose
     // partition recorded a later fence was superseded and is not adopted
-    const adoptKeptLeases = async (location: V3DatastoreConfig) => {
+    const adoptKeptLeases = async (
+      location: V3DatastoreConfig,
+      takeover: boolean,
+    ) => {
       await datastoreApiLocks.adopt({
+        takeover,
         leaseFenceOf: async (target) =>
           (await leaseBaseOf(
             v3DatastoreFor(resolvedRepoDir, location),
@@ -2661,7 +3000,8 @@ export const serveCommand = new Command()
       : undefined;
     const confirmReplicated = v3Location !== undefined &&
         v3ReplicatesAt(v3Location.path)
-      ? ((path: string) => () => confirmV3Replicated(path))(v3Location.path)
+      ? ((path: string) => (deadlineAt?: number) =>
+        confirmV3Replicated(path, deadlineAt))(v3Location.path)
       : undefined;
     const replicationMark = confirmReplicated !== undefined &&
         v3Location !== undefined
@@ -2671,6 +3011,7 @@ export const serveCommand = new Command()
     let configPoller: ConfigPoller | null = null;
     let serveCommitEffects: ServeCommitEffects | undefined;
     let accessDataPoller: AccessDataPoller | null = null;
+    let policyReleasePublisher: PolicyReleasePublisher | undefined;
     let integrationDataPoller: AccessDataPoller | null = null;
     let delegationDataPoller: AccessDataPoller | null = null;
     let runtimeDataPoller: RuntimeDataPoller | null = null;
@@ -2688,6 +3029,13 @@ export const serveCommand = new Command()
     if (managedConfigWarning !== undefined) {
       logger.warn(managedConfigWarning);
     }
+    const hubClaimWarning = unclaimedHubWarning(
+      datastoreEngine,
+      federationHubEnabled(merged.federation),
+      v3Location !== undefined &&
+        peekV3DatastoreOwner(resolvedRepoDir, v3Location) !== undefined,
+    );
+    if (hubClaimWarning !== undefined) logger.warn(hubClaimWarning);
     const extensionLockfilePath = managedLockfilePath;
 
     const dispatchRegistry = new DispatchRegistry();
@@ -2726,35 +3074,64 @@ export const serveCommand = new Command()
       : undefined;
     // Armed detached so the keeper's checks never join swamp.cli's trace.
     runDetached(() => gatePassKeeper?.start(GATE_PASS_KEEPER_INTERVAL_MS));
+    // bound once boot builds the owner check below
+    const workerOwnerCheck: { alive?: PendingOwnerAlive } = {};
+    const sourceRuns = new SourceRuns();
     const workerGateway = new WorkerGateway({
+      workerOwnerAlive: (owner) =>
+        workerOwnerCheck.alive?.(owner) ?? Promise.resolve(true),
       acceptsWorkers: () => !isFollowing(),
       owner: pendingRunOwner,
       repoDir: resolvedRepoDir,
       repoContext,
       capabilityService,
+      sourceRuns,
+      ...(syncService
+        ? {
+          pushWorkerRecords: () =>
+            withSyncGate(syncGate, () =>
+              pushNamespace(
+                syncService,
+                isCustomDatastoreConfig(datastoreConfig)
+                  ? datastoreConfig.namespace
+                  : undefined,
+                pushBoundOf(datastoreConfig),
+              )),
+        }
+        : {}),
       onWorkerIdle: (worker) => dispatchService.notifyWorkerIdle(worker),
       onGraceExpired: (worker) => dispatchService.notifyGraceExpired(worker),
-      onWorkerRemoved: (worker) => dispatchService.notifyWorkerRemoved(worker),
+      onWorkerRemoved: (worker) => {
+        sourcePlacements.workerRemoved(worker);
+        dispatchService.notifyWorkerRemoved(worker);
+      },
       onWorkerEnrolled: (worker) =>
         dispatchService.notifyWorkerEnrolled(worker),
       onWorkerDraining: (worker) =>
         dispatchService.notifyWorkerDraining(worker),
+      onWorkerVerifyFailed: (worker) =>
+        dispatchService.notifyWorkerVerifyFailed(worker),
       // reload changes it; each enrollment reads the one in force
       get verifyOnEnroll() {
         return verifyOnEnroll;
       },
+      reservedLabelKeys: reservedWorkerLabels,
       gatePass: () => {
         const pass = gatePassKeeper?.current();
         return pass ? formatOrchestratorGatePass(pass) : undefined;
       },
-      readTokenSecret: async (vaultName, secretKey) =>
+      readTokenSecret: async (vaultName, secretKey, purpose) =>
         await (await VaultService.fromRepository(resolvedRepoDir, {
           vaultsDir,
         }))
           .get(
             vaultName,
             secretKey,
-            "serve:worker-token-rotate",
+            purpose === "verify"
+              ? "serve:worker-token-verify"
+              : purpose === "redeem"
+              ? ENROLLMENT_TOKEN_REDEEM_PURPOSE
+              : "serve:worker-token-rotate",
           ),
       verifyWorker: async (workerName) => {
         const probe = await dispatchFleetProbe(
@@ -2774,6 +3151,13 @@ export const serveCommand = new Command()
             : (probe.failures ?? []).join("; ") || "probe failed",
         };
       },
+    });
+    const sourcePlacements = new SourcePlacements({
+      gateway: workerGateway,
+      runs: sourceRuns,
+      bundles: bundleRegistry,
+      holdMs: DEFAULT_GRACE_WINDOW_MS,
+      now: Date.now,
     });
     dispatchService.bindGateway(workerGateway);
     setRemoteStepDispatcher(dispatchService);
@@ -2816,6 +3200,7 @@ export const serveCommand = new Command()
       sessions: workerGateway.sessions,
       dispatches: dispatchRegistry,
       bundles: bundleRegistry,
+      sourceRuns,
       workerReads: capabilityService,
       onFirstWrite: (dispatch) => dispatchService.recordFirstWrite(dispatch),
     });
@@ -2826,10 +3211,37 @@ export const serveCommand = new Command()
       dataPlane.writtenVersions(dispatchId, DISPATCH_WRITES_SETTLE_TIMEOUT_MS)
     );
 
-    // pull config/ and auto-definitions/ before loading extensions: loaders
-    // scan managed dirs, and model resolution needs definitions prior serve
-    // instances created
-    if (repoMarker?.datastore?.managedConfig && syncService) {
+    // boot and the config poller fetch pinned extensions by one rule
+    const restorePinned = (
+      options: {
+        signal?: AbortSignal;
+        logFailures?: boolean;
+        remedy?: string;
+      } = {},
+    ) =>
+      withSpan(
+        "swamp.serve.extension_restore",
+        {},
+        () =>
+          restorePinnedExtensions({
+            repoDir: resolvedRepoDir,
+            lockfilePath: extensionLockfilePath,
+            localLockfilePath: transitionalLocalLockfilePath(
+              resolvedRepoDir,
+              repoMarker,
+              extensionLockfilePath,
+            ),
+            install: createPinnedExtensionInstaller(
+              resolvedRepoDir,
+              extensionLockfilePath,
+            ),
+            ...options,
+          }),
+      );
+    // pull config/ and auto-definitions/ before loading extensions: loaders scan
+    // managed dirs, and model resolution needs definitions prior serve instances
+    // created. v3 has no sync service but still restores pulled sources here.
+    if (repoMarker?.datastore?.managedConfig) {
       await pullManagedConfigAtBoot({
         syncService,
         namespace: isCustomDatastoreConfig(datastoreConfig)
@@ -2839,6 +3251,9 @@ export const serveCommand = new Command()
         extensionWorkflowRepo: repoContext.extensionWorkflowRepo,
         repoDir: resolvedRepoDir,
         lockfilePath: extensionLockfilePath,
+        restoreMissingExtensions: async () => {
+          await restorePinned();
+        },
       });
     }
     // The extension set the registries load below. The config poller reloads
@@ -2882,6 +3297,8 @@ export const serveCommand = new Command()
       datastoreTypeRegistry.ensureLoaded(),
       reportRegistry.ensureLoaded(),
       webhookTypeRegistry.ensureLoaded(),
+      auditSinkTypeRegistry.ensureLoaded(),
+      eventSourceTypeRegistry.ensureLoaded(),
     ]);
     await recordPulledTypes();
     // the first check of local models records their current state so the first
@@ -2891,12 +3308,21 @@ export const serveCommand = new Command()
     // an auto-install takes its turn with that refresh and hot-reload, so a
     // run's refresh never rebundles a half-installed extension
     getAutoResolver()?.setInstallScheduler(withExtensionMutation);
+    // an auto-installed extension's workflows are found without a reload
+    if (reloadExtensionWorkflows) {
+      getAutoResolver()?.setAfterInstall(reloadExtensionWorkflows);
+    }
 
     if (authConfig.mode !== "none") {
       const findings = findIneffectiveRestrictions({
         restrictedModelTypes: merged.restrictedModelTypes,
         restrictedCommands: merged.restrictedCommands,
-        requestTypes: new Set(serverRequestPayloadFields().keys()),
+        requestTypes: new Set(
+          serverRequestPayloadFields({
+            federationHub: federationHubEnabled(merged.federation),
+            federationMember: federationMemberEnabled(merged.federation),
+          }).keys(),
+        ),
         isKnownModelType: (type) => modelRegistry.has(type),
       });
       for (const finding of findings) {
@@ -2904,26 +3330,21 @@ export const serveCommand = new Command()
       }
     }
 
-    const datastoreClass: DatastoreClassification =
+    const datastoreClass = classifyDatastore(
       isCustomDatastoreConfig(datastoreConfig)
         ? {
-          kind: "remote",
-          type: datastoreConfig.type,
+          customType: datastoreConfig.type,
           hasControlPlane: v3Location !== undefined ||
             !!syncService?.capabilities?.().controlPlane,
         }
-        : { kind: "filesystem" };
+        : { customType: undefined, hasControlPlane: false },
+    );
 
     let vaultClass: VaultClassification = { kind: "none" };
     try {
       const vaultRepo = new YamlVaultConfigRepository(resolvedRepoDir);
       const vaults = await vaultRepo.findAll();
-      if (vaults.length > 0) {
-        const remoteVault = vaults.find((v) => v.type !== "local_encryption");
-        vaultClass = remoteVault
-          ? { kind: "remote", type: remoteVault.type }
-          : { kind: "local" };
-      }
+      vaultClass = classifyVaults(vaults.map((v) => v.type));
     } catch (e: unknown) {
       logger.warn("Could not probe vault configuration: {error}", {
         error: e instanceof Error ? e.message : String(e),
@@ -3075,41 +3496,15 @@ export const serveCommand = new Command()
       : undefined;
     let runRecordsCurrentAtBoot = !isCustomDatastoreConfig(datastoreConfig) ||
       v3Location !== undefined;
-    const MIGRATION_SENTINEL = "migration/root-import-complete";
     if (hasRemoteControlPlane && syncService) {
-      // Read root records with a separate short-lived sync service:
-      // ensureBound() binds a namespace irrevocably, so the main service must
-      // not bind to root.
-      const rootRecords = new Map<string, Uint8Array>();
-      const rootReadErrors: Array<{ prefix: string; error: Error }> = [];
-      if (serveNamespace && isCustomDatastoreConfig(datastoreConfig)) {
-        const typeInfo = datastoreTypeRegistry.get(datastoreConfig.type);
-        const rootProvider = typeInfo?.createProvider
-          ? typeInfo.createProvider(datastoreConfig.config)
-          : undefined;
-        const rootSyncService = rootProvider && datastoreConfig.cachePath
-          ? rootProvider.createSyncService?.(
-            resolvedRepoDir,
-            datastoreConfig.cachePath,
-          )
-          : undefined;
-        if (rootSyncService?.controlPlaneStore) {
-          const rootStore = rootSyncService.controlPlaneStore();
-          for (const prefix of ROOT_CONTROL_PLANE_IMPORT_PREFIXES) {
-            try {
-              const keys = await rootStore.list(prefix);
-              for (const key of keys) {
-                const data = await rootStore.get(key);
-                if (data) rootRecords.set(key, new Uint8Array(data));
-              }
-            } catch (err) {
-              rootReadErrors.push({
-                prefix,
-                error: err instanceof Error ? err : new Error(String(err)),
-              });
-            }
-          }
-        }
+      let rootRecords: ReadonlyMap<string, Uint8Array> = new Map();
+      let rootReadErrors: RootControlPlaneRead["errors"] = [];
+      const rootStore = serveNamespace
+        ? openRootControlPlaneStore(resolvedRepoDir, datastoreConfig)
+        : undefined;
+      if (rootStore) {
+        ({ records: rootRecords, errors: rootReadErrors } =
+          await readRootControlPlane(rootStore));
       }
 
       // a managedConfig instance has no state but its datastore, so it retries
@@ -3128,7 +3523,7 @@ export const serveCommand = new Command()
 
       if (serveNamespace && rootReadErrors.length > 0) {
         const namespacedStore = syncService.controlPlaneStore!();
-        const sentinel = await namespacedStore.get(MIGRATION_SENTINEL);
+        const sentinel = await namespacedStore.get(ROOT_IMPORT_SENTINEL);
         if (sentinel) {
           for (const { prefix, error } of rootReadErrors) {
             logger.debug(
@@ -3145,30 +3540,25 @@ export const serveCommand = new Command()
         }
       }
 
-      if (
-        serveNamespace && rootRecords.size > 0 && rootReadErrors.length === 0
-      ) {
-        const namespacedStore = syncService.controlPlaneStore!();
-        const sentinel = await namespacedStore.get(MIGRATION_SENTINEL);
-        if (!sentinel) {
-          let migrated = 0;
-          for (const [key, data] of rootRecords) {
-            const existing = await namespacedStore.get(key);
-            if (!existing) {
-              await namespacedStore.put(key, data);
-              migrated++;
-            }
-          }
-          await namespacedStore.put(
-            MIGRATION_SENTINEL,
-            new TextEncoder().encode(new Date().toISOString()),
+      if (serveNamespace && rootStore && rootReadErrors.length === 0) {
+        const imported = await importRootControlPlane(
+          rootRecords,
+          syncService.controlPlaneStore!(),
+        );
+        if (imported.created > 0) {
+          logger.info(
+            "Migrated {count} control-plane record(s) from root to namespace {namespace}",
+            { count: imported.created, namespace: serveNamespace },
           );
-          if (migrated > 0) {
-            logger.info(
-              "Migrated {count} control-plane record(s) from root to namespace {namespace}",
-              { count: migrated, namespace: serveNamespace },
-            );
-          }
+        }
+        if (imported.tokenSecretsSkipped > 0) {
+          logger.warn(
+            "{count} token secret(s) at the datastore root were not imported into namespace {namespace}: the namespace or the root uses an external token key, which the import cannot re-encrypt with, or a secret did not decrypt under the root's key. Mint those tokens again in the namespace.",
+            {
+              namespace: serveNamespace,
+              count: imported.tokenSecretsSkipped,
+            },
+          );
         }
       }
 
@@ -3214,38 +3604,48 @@ export const serveCommand = new Command()
         lockfileHash: () =>
           computeFileContentHashIfExists(extensionLockfilePath),
         baselineLockfileHash: bootLockfileHash,
-        extensionReloader: async () => {
-          // the shared options exist once serve is listening; a poll before
-          // then reloads extensions only
-          const result = await performServeReload(
-            resolvedRepoDir,
-            extensionLockfilePath,
-            sharedServeReloadOptions?.({ trigger: "poll" }) ?? {
-              extensionDiscoverer,
-              workflowReloader: reloadExtensionWorkflows,
-              trustedCollectivesUpdater,
-            },
-          );
-          if (result.success && result.reloadedCount > 0) {
-            logger.info(
-              "Config poller: reloaded {count} extension type(s)",
-              { count: result.reloadedCount },
+        extensionReloader: createManagedConfigExtensionReloader({
+          // a follower cannot be reached by extension install --server, which
+          // lands on the leader
+          restore: (signal) =>
+            restorePinned({
+              signal,
+              logFailures: false,
+              remedy: POLLER_RESTORE_REMEDY,
+            }),
+          reload: async () => {
+            // the shared options exist once serve is listening; a poll before
+            // then reloads extensions only
+            const result = await performServeReload(
+              resolvedRepoDir,
+              extensionLockfilePath,
+              sharedServeReloadOptions?.({ trigger: "poll" }) ?? {
+                extensionDiscoverer,
+                workflowReloader: reloadExtensionWorkflows,
+                trustedCollectivesUpdater,
+              },
             );
-          }
-          const status = serveReloadStatus(result);
-          // A successful reload's errors are soft (one discoverer failed)
-          // and logged here. A failed reload's go to the poller, which
-          // warns only on its first and last attempt.
-          if (status === "ok") {
-            for (const err of result.errors) {
-              logger.warn`Config poller extension reload: ${err}`;
+            if (result.success && result.reloadedCount > 0) {
+              logger.info(
+                "Config poller: reloaded {count} extension type(s)",
+                { count: result.reloadedCount },
+              );
             }
-          }
-          return {
-            status,
-            errors: status === "failed" ? result.errors : [],
-          };
-        },
+            const status = serveReloadStatus(result);
+            // A successful reload's errors are soft (one discoverer failed)
+            // and logged here. A failed reload's go to the poller, which
+            // warns only on its first and last attempt.
+            if (status === "ok") {
+              for (const err of result.errors) {
+                logger.warn`Config poller extension reload: ${err}`;
+              }
+            }
+            return {
+              status,
+              errors: status === "failed" ? result.errors : [],
+            };
+          },
+        }),
         namespace: serveNamespace,
       });
       configPoller.start();
@@ -3270,7 +3670,7 @@ export const serveCommand = new Command()
       );
       // a node that leads from boot adopts the explicit leases kept before it
       // before it listens; a follower adopts them when it takes the lead
-      if (!v3Follows) await adoptKeptLeases(v3Location);
+      if (!v3Follows) await adoptKeptLeases(v3Location, false);
     } else if (hasRemoteControlPlane && syncService?.controlPlaneStore) {
       controlPlaneStore = syncService.controlPlaneStore();
       logger.info("Control-plane store: remote datastore");
@@ -3348,20 +3748,30 @@ export const serveCommand = new Command()
       hasRemoteControlPlane,
     });
 
-    // team mode keeps token secrets in the datastore: a co-located key lets
-    // read access decrypt every secret and write access sign a leader record
-    // that followers forward credentials to; warn, never refuse
-    if (v3Location !== undefined) {
-      const warning = coLocatedTokenKeyWarning(
-        await controlPlaneStore.get(TOKEN_SECRETS_KEY_RECORD).catch(() => null),
-        advertiseAddress !== undefined || v3Follows,
-      );
-      if (warning !== undefined) logger.warn(warning);
-    }
+    // a shared control plane keeps token secrets in the datastore: a co-located
+    // key lets read access decrypt every secret, and in team mode write access
+    // sign a leader record that followers forward credentials to; warn, never refuse
+    const tokenKeyWarning = await coLocatedTokenKeyWarningFor(
+      controlPlaneStore,
+      {
+        sharedControlPlane: hasRemoteControlPlane,
+        team: v3Location !== undefined &&
+          (advertiseAddress !== undefined || v3Follows),
+      },
+    );
+    if (tokenKeyWarning !== undefined) logger.warn(tokenKeyWarning);
 
+    const refreshTokenRecord = serverTokenRecordRefreshOver(
+      datastoreConfig,
+      syncService,
+      repoContext,
+      (fn) => withSyncGate(syncGate, fn),
+    );
+    setServerTokenRecordRefresh(refreshTokenRecord);
     await sweepTokenConsistency({
       repoContext,
       tokenSecretsProvider,
+      ...(refreshTokenRecord ? { refreshRecord: refreshTokenRecord } : {}),
       knownUndecryptable: new Set(healthResult.undecryptable),
       probeVaultSecret: async (vaultName, secretKey) => {
         try {
@@ -3425,6 +3835,21 @@ export const serveCommand = new Command()
     let grantUsernameResolver: GrantUsernameResolver = unresolvableUsernames(
       usernameSubjectsNeedOAuthMessage(authConfig.mode),
     );
+    // a hosted workspace's log is read by callers who may not see a code, so the host is told instead
+    const reportsGrants = options.hostedWorkspace === true && isJson;
+    const grantPrompt = async (
+      log: (url: string, userCode: string) => void,
+    ): Promise<
+      Pick<DeviceGrantOptions, "onPending" | "onEnded" | "expiredCode">
+    > => {
+      if (!reportsGrants) {
+        return { onPending: ({ url, userCode }) => log(url, userCode) };
+      }
+      const { hostedGrantPrompt } = await import(
+        "../../serve/hosted_grant_prompt.ts"
+      );
+      return hostedGrantPrompt(writeServeJsonLine);
+    };
     if (authConfig.mode === "oauth") {
       const oauthVaultService = await VaultService.fromRepository(
         resolvedRepoDir,
@@ -3467,68 +3892,23 @@ export const serveCommand = new Command()
                 };
               }
 
-              const { startDeviceGrant, pollForToken } = await import(
-                "../../serve/oauth_client.ts"
+              const { runDeviceGrant } = await import(
+                "../../serve/device_grant.ts"
               );
               const { BOOTSTRAP_CLIENT_ID } = await import(
                 "../../serve/oauth_registration.ts"
               );
-              const { DeviceGrantPollError } = await import(
-                "../../serve/oauth_client.ts"
-              );
-
-              const grant = await startDeviceGrant(
+              const tokenResponse = await runDeviceGrant({
                 providerUrl,
-                BOOTSTRAP_CLIENT_ID,
-                signal,
-              );
-
-              const verifyUrl = grant.verificationUriComplete ||
-                grant.verificationUri;
-              logger.info(
-                "First-time OAuth setup — visit {uri} and verify code: {code}",
-                { uri: verifyUrl, code: grant.userCode },
-              );
-
-              let currentIntervalMs = (grant.interval || 5) * 1000;
-              const deadline = Date.now() + grant.expiresIn * 1000;
-              let tokenResponse;
-              while (Date.now() < deadline) {
-                try {
-                  tokenResponse = await pollForToken(
-                    providerUrl,
-                    BOOTSTRAP_CLIENT_ID,
-                    "",
-                    grant.deviceCode,
-                    signal,
-                  );
-                  break;
-                } catch (err) {
-                  if (err instanceof DeviceGrantPollError) {
-                    if (err.code === "slow_down") {
-                      currentIntervalMs += 5000;
-                    }
-                    if (
-                      err.code === "authorization_pending" ||
-                      err.code === "slow_down"
-                    ) {
-                      await new Promise((resolve) =>
-                        setTimeout(resolve, currentIntervalMs)
-                      );
-                      continue;
-                    }
-                    throw new UserError(
-                      `OAuth bootstrap failed: ${err.message}`,
-                    );
-                  }
-                  throw err;
-                }
-              }
-              if (!tokenResponse) {
-                throw new UserError(
-                  "OAuth bootstrap failed: device grant timed out",
-                );
-              }
+                clientId: BOOTSTRAP_CLIENT_ID,
+                failure: "OAuth bootstrap failed",
+                ...await grantPrompt((url, userCode) =>
+                  logger.info(
+                    "First-time OAuth setup — visit {uri} and verify code: {code}",
+                    { uri: url, code: userCode },
+                  )
+                ),
+              });
 
               const resp = await fetch(
                 `${providerUrl}/api/auth/oauth2/register`,
@@ -3544,7 +3924,8 @@ export const serveCommand = new Command()
                     grant_types: ["authorization_code"],
                     scope: "openid profile email collectives",
                   }),
-                  signal,
+                  // the caller's signal has run through the wait for approval
+                  signal: AbortSignal.timeout(60_000),
                 },
               );
               if (!resp.ok) {
@@ -3643,70 +4024,29 @@ export const serveCommand = new Command()
             "OAuth user config changed — device grant required to resolve: {admins}",
             { admins: missingNames },
           );
-          logger.info(
-            "A serve run by a process manager cannot complete a device grant; set SWAMP_API_KEY or --club-api-key-file so it can look usernames up",
-          );
-
-          const { startDeviceGrant, pollForToken, DeviceGrantPollError } =
-            await import(
-              "../../serve/oauth_client.ts"
+          if (!reportsGrants) {
+            logger.info(
+              "A serve run by a process manager cannot complete a device grant; set SWAMP_API_KEY or --club-api-key-file so it can look usernames up",
             );
+          }
+
+          const { runDeviceGrant } = await import(
+            "../../serve/device_grant.ts"
+          );
           const { BOOTSTRAP_CLIENT_ID } = await import(
             "../../serve/oauth_registration.ts"
           );
-          const grantSignal = AbortSignal.timeout(300_000);
-          const grant = await startDeviceGrant(
-            authConfig.oauthProvider,
-            BOOTSTRAP_CLIENT_ID,
-            grantSignal,
-          );
-
-          const verifyUrl = grant.verificationUriComplete ||
-            grant.verificationUri;
-          logger.info(
-            "Visit {uri} and verify code: {code}",
-            { uri: verifyUrl, code: grant.userCode },
-          );
-
-          let currentIntervalMs = (grant.interval || 5) * 1000;
-          const deadline = Date.now() + grant.expiresIn * 1000;
-          let tokenResponse;
-          while (Date.now() < deadline) {
-            try {
-              tokenResponse = await pollForToken(
-                authConfig.oauthProvider,
-                BOOTSTRAP_CLIENT_ID,
-                "",
-                grant.deviceCode,
-                grantSignal,
-              );
-              break;
-            } catch (err) {
-              if (err instanceof DeviceGrantPollError) {
-                if (err.code === "slow_down") {
-                  currentIntervalMs += 5000;
-                }
-                if (
-                  err.code === "authorization_pending" ||
-                  err.code === "slow_down"
-                ) {
-                  await new Promise((resolve) =>
-                    setTimeout(resolve, currentIntervalMs)
-                  );
-                  continue;
-                }
-                throw new UserError(
-                  `OAuth re-registration failed: ${err.message}`,
-                );
-              }
-              throw err;
-            }
-          }
-          if (!tokenResponse) {
-            throw new UserError(
-              "OAuth re-registration failed: device grant timed out",
-            );
-          }
+          const tokenResponse = await runDeviceGrant({
+            providerUrl: authConfig.oauthProvider,
+            clientId: BOOTSTRAP_CLIENT_ID,
+            failure: "OAuth re-registration failed",
+            ...await grantPrompt((url, userCode) =>
+              logger.info(
+                "Visit {uri} and verify code: {code}",
+                { uri: url, code: userCode },
+              )
+            ),
+          });
           accessToken = tokenResponse.accessToken;
         }
       }
@@ -4063,30 +4403,11 @@ export const serveCommand = new Command()
     // publish the grant config commits before serving as leader: a follower
     // restoring the published head without them loads a policy with no grants;
     // the wait is bounded and unconfirmed commits ship with the next sync
-    const publishGrantConfig = async (): Promise<void> => {
-      if (confirmReplicated === undefined) return;
-      const timeoutMs = resolveLockTimeoutMs();
-      const confirmed = confirmReplicated();
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const outcome = await Promise.race([
-          confirmed.then(() => "confirmed" as const),
-          new Promise<"timeout">((done) => {
-            timer = setTimeout(() => done("timeout"), timeoutMs);
-          }),
-        ]);
-        if (outcome === "timeout") {
-          logger
-            .warn`The grant config was not confirmed replicated within ${timeoutMs}ms; it ships with the next sync`;
-          confirmed.catch(() => {});
-        }
-      } catch (error) {
-        logger
-          .warn`Replicating the grant config failed; it ships with the next sync: ${error}`;
-      } finally {
-        clearTimeout(timer);
-      }
-    };
+    const grantConfigPublish = new GrantConfigPublish({
+      confirmReplicated,
+      timeoutMs: resolveLockTimeoutMs,
+    });
+    const publishGrantConfig = () => grantConfigPublish.publish();
 
     // one unit under the exclusive sync gate: a pull landing between these
     // writes and their push can undo them; a failed push only warns, since
@@ -4143,6 +4464,22 @@ export const serveCommand = new Command()
       { eventBus: repoContext.eventBus },
     );
     registerDelegationLookup(repoContext, delegationDirectory);
+    // only OAuth sign-ins carry memberships, so only there can a minted token
+    // borrow them
+    const memberMembershipIndex = authConfig.mode === "oauth"
+      ? new MemberMembershipIndex({
+        readTokens: (principalId) =>
+          serverTokensOfPrincipal(repoContext, principalId),
+        links: () => delegationDirectory.all(),
+        isStanding: (record) =>
+          delegationDirectory.standingOf(record.id).kind === "standing",
+      })
+      : undefined;
+    if (memberMembershipIndex !== undefined) {
+      registerMemberMembershipIndex(repoContext, memberMembershipIndex);
+    }
+    // empty until a run starts one, and an unknown agent is refused
+    const runningAgents = new RunningAgents();
     const policySnapshotLoader = new PolicySnapshotLoader(
       repoContext.unifiedDataRepo,
       repoContext.eventBus,
@@ -4153,10 +4490,42 @@ export const serveCommand = new Command()
         writeImpliesTag: !authConfig.tagRequiresExplicitGrant,
         integrations: integrationDirectory,
         delegations: delegationDirectory,
+        agents: runningAgents,
+        ...(memberMembershipIndex !== undefined
+          ? {
+            rememberedMemberships: (principal) =>
+              principal.principal.kind === "user"
+                ? memberMembershipIndex.cached(
+                  `user:${principal.principal.id}`,
+                )?.remembered
+                : undefined,
+          }
+          : {}),
       },
       readConditionTypeLiterals,
       readConditionFindings,
     );
+    // a v3 leader publishes the policy it enforces, and its followers enforce
+    // that release; created here, so its writes never join a caller's unit
+    if (v3Location !== undefined) {
+      const publisher = new PolicyReleasePublisher({
+        fence: () => v3WriterFence(v3Location.path),
+        write: createPolicyReleaseWriter({
+          repoDir: resolvedRepoDir,
+          repoContext,
+          lock: createRecordLock(
+            resolvedRepoDir,
+            repoContext,
+            datastoreConfig,
+            syncService,
+            syncGate,
+          ),
+          confirmReplicated,
+        }),
+      });
+      policyReleasePublisher = publisher;
+      policySnapshotLoader.onBuilt((release) => publisher.offer(release));
+    }
     // created before the boot load so on a filesystem datastore it fingerprints
     // the access data first, and a peer write landing after the load still
     // reads as a change
@@ -4304,18 +4673,20 @@ export const serveCommand = new Command()
         connectionCtx.grantsDir = sources.externalGrantsDir;
       },
     });
-    const applyGrantConfigAtLead = async (): Promise<void> => {
-      await commitGrantWrites(async () => {
-        await materializeAdmins(
-          authConfig.mode,
-          authConfig.admins,
-          grantWrites.adminGrantStore,
-          grantSettingsReload.leadOptions(),
-        );
+    const applyGrantConfigAtLead = () =>
+      applyGrantConfigAtLeadSteps({
+        commit: () =>
+          commitGrantWrites(async () => {
+            await materializeAdmins(
+              authConfig.mode,
+              authConfig.admins,
+              grantWrites.adminGrantStore,
+              grantSettingsReload.leadOptions(),
+            );
+          }),
+        reconcile: () => grantsDirectoryPoller.reconcileNow({ lead: true }),
+        publish: grantConfigPublish,
       });
-      await grantsDirectoryPoller?.reconcileNow();
-      await publishGrantConfig();
-    };
 
     accessDataPoller?.start();
     integrationDataPoller?.start();
@@ -4327,6 +4698,9 @@ export const serveCommand = new Command()
         syncGate,
         pollIntervalMs: datastorePollIntervalMs,
         catalogInvalidate: () => repoContext.catalogStore.invalidate(),
+        onPulled: async (changedFiles) => {
+          await workerGateway.reassertAfterPull(changedFiles);
+        },
         namespace: serveNamespace,
       });
       runtimeDataPoller.start();
@@ -4355,7 +4729,33 @@ export const serveCommand = new Command()
     );
     const cancelRegistry = new RunCancelRegistry(cancelIntents);
     const detachRuns = merged.detachRuns;
-    const admission = new ServeAdmission();
+    const followerStanding = () =>
+      v3Location === undefined || serveLeadership?.role === "leader"
+        ? undefined
+        : v3ReadModelStanding(resolvedRepoDir, v3Location);
+    // a read that spans a reset may have seen rolled-back rows
+    const rollbackGuard = () => {
+      const before = followerStanding();
+      return () => {
+        const after = followerStanding();
+        return before === undefined || after === undefined ||
+          (before.handle === after.handle && before.resets === after.resets);
+      };
+    };
+    const followerHold = new FollowerHold({
+      role: () => serveLeadership?.role,
+      followsAtBoot: v3Follows,
+      settlingCause: () =>
+        v3Location === undefined
+          ? undefined
+          : v3ReadModelStanding(resolvedRepoDir, v3Location).cause,
+      policySuspect: () => serveCommitEffects?.policySuspect() ?? false,
+    });
+    const admission = new ServeAdmission({
+      rebuilding: () => followerHold.holding(),
+    });
+    // a follower's copy cannot check a credential until its first catch-up
+    if (v3Follows) admission.holdAuthorization();
     const activeRunRegistry = new ActiveRunRegistry({
       maxConcurrent: maxConcurrentRuns,
       maxPerPrincipal: maxRunsPerPrincipal,
@@ -4372,15 +4772,6 @@ export const serveCommand = new Command()
       );
     }
 
-    // the advertised address when given; otherwise the listener's, left out
-    // when a wildcard or loopback bind names nothing another host can reach,
-    // with an IPv6 literal bracketed for the URL
-    const leaderAddress = advertiseAddress ??
-      (isUnreachableBindHost(host)
-        ? undefined
-        : `${tlsEnabled ? "https" : "http"}://${
-          host.includes(":") && !host.startsWith("[") ? `[${host}]` : host
-        }:${port}`);
     // a node that took the lease at boot records itself as leader before
     // listening: a stalled former leader judges peers by the record and would
     // otherwise count this node gone
@@ -4447,49 +4838,71 @@ export const serveCommand = new Command()
           ),
       )
       : undefined;
-    const clubRegistration: RegisterInstanceRequest | undefined =
-      authConfig.mode === "oauth" &&
-        authConfig.oauthClientId &&
-        authConfig.allowedCollectives.length > 0 &&
-        clubApiKey
-        ? withReportedIntegrations({
-          oauthClientId: authConfig.oauthClientId,
-          instanceId,
-          collectiveSlugs: [...authConfig.allowedCollectives],
-          hostname: Deno.hostname(),
-          version: VERSION,
-          deploymentMode: deploymentMode.mode,
-        }, integrationDirectory)
-        : undefined;
     // a reload replaces the list's contents in place, so the getter stays current
     setServeCollectivesSource(() => authConfig.allowedCollectives);
-    // a reload changes the collectives, so every registration sends the ones in force
-    const clubRegistrationNow = (
-      oauthClientId: string,
-    ): RegisterInstanceRequest =>
-      withReportedIntegrations({
-        oauthClientId,
-        instanceId,
-        collectiveSlugs: [...authConfig.allowedCollectives],
-        hostname: Deno.hostname(),
-        version: VERSION,
-        deploymentMode: deploymentMode.mode,
-      }, integrationDirectory);
-    if (clubRegistration !== undefined && clubApiKey) {
+    const clubSetup = authConfig.mode === "oauth"
+      ? setUpClubRegistration({
+        providerUrl: authConfig.oauthProvider,
+        oauthClientId: authConfig.oauthClientId,
+        apiKey: clubApiKey,
+        allowedCollectives: () => authConfig.allowedCollectives,
+        lookupKeyCollective,
+        build: (oauthClientId, collectiveSlugs) =>
+          withReportedIntegrations({
+            oauthClientId,
+            instanceId,
+            collectiveSlugs,
+            hostname: Deno.hostname(),
+            version: VERSION,
+            deploymentMode: deploymentMode.mode,
+          }, integrationDirectory),
+      })
+      : undefined;
+    const clubRegistration = clubSetup && "registration" in clubSetup
+      ? clubSetup.registration
+      : undefined;
+    const clubSkipReason = clubSetup && "skipReason" in clubSetup
+      ? clubSetup.skipReason
+      : clubRegistration?.skipReason();
+    const registerWithClub = async (
+      registration: ClubRegistration,
+      accessToken: string,
+      signal: AbortSignal,
+    ): Promise<RegisterInstanceRequest> => {
+      const request = await registration.request(signal);
+      await registerInstance(
+        authConfig.oauthProvider,
+        accessToken,
+        request,
+        signal,
+      );
+      return request;
+    };
+    let clubRegisteredIntegrations: RegisterInstanceRequest["integrations"];
+    if (clubSkipReason !== undefined) {
+      logger.info(
+        "Not registering this serve instance with swamp-club: {reason}",
+        { reason: clubSkipReason },
+      );
+    } else if (clubRegistration !== undefined) {
       try {
-        await registerInstance(
-          authConfig.oauthProvider,
-          clubApiKey,
+        // one deadline covers the key's collective lookup and the registration
+        const request = await registerWithClub(
           clubRegistration,
+          clubRegistration.apiKey,
           AbortSignal.timeout(30_000),
         );
+        clubRegisteredIntegrations = request.integrations;
         logger.info(
-          "Registered serve instance with swamp-club (clientId: {clientId})",
-          { clientId: authConfig.oauthClientId },
+          "Registered serve instance with swamp-club (clientId: {clientId}, collectives: {collectives})",
+          {
+            clientId: clubRegistration.oauthClientId,
+            collectives: request.collectiveSlugs.join(", "),
+          },
         );
       } catch (err) {
         logger.warn(
-          "Failed to register serve instance with swamp-club: {error}",
+          "Failed to register serve instance with swamp-club, will retry at the next heartbeat: {error}",
           { error: err instanceof Error ? err.message : String(err) },
         );
       }
@@ -4560,8 +4973,7 @@ export const serveCommand = new Command()
         tokenSecretsVaultName: TOKEN_SECRETS_VAULT_NAME,
         vaultService: migrationVaultService,
         dataQueryService: repoContext.dataQueryService,
-        userVaultName: migrationVaultService.getDefaultVaultName() ??
-          migrationVaultService.getUserVaultNames()[0],
+        userVaultName: migrationVaultService.implicitUserVaultName(),
         ...migrationLockDeps,
       });
 
@@ -4601,6 +5013,7 @@ export const serveCommand = new Command()
           createWorkflowId(id),
           signal,
         ),
+      directRuns: repoContext.outputRepo.directRuns,
       maxRuns: RUN_INDEX_CACHE_MAX_RUNS,
       warm: (id, signal) =>
         repoContext.workflowRunRepo.runIndexSnapshot(
@@ -4612,6 +5025,10 @@ export const serveCommand = new Command()
     logger.info("Boot: reaping stale runs via tracker");
     const runTracker = RunTrackerStore.fromSwampDir(
       swampPath(resolvedRepoDir),
+      {
+        whenRunCommits: (runId, change) =>
+          whenRunCommits(repoContext, runId, change),
+      },
     );
     const scrubbedHeaders = runTracker.scrubPendingRunHeaders(
       isSensitiveHeader,
@@ -4669,6 +5086,15 @@ export const serveCommand = new Command()
     const syncedCachePath = isCustomDatastoreConfig(datastoreConfig)
       ? datastoreConfig.cachePath
       : undefined;
+    const loginMint = {
+      ...(syncedCachePath !== undefined
+        ? {
+          toMarkPath: (absPath: string) =>
+            cacheRelativeMarkPath(absPath, syncedCachePath, resolvedRepoDir),
+        }
+        : {}),
+      redemptions: createDeviceTokenRedemptions(),
+    };
     const refreshRunRecord = runRecordsSynced && syncService?.hydrateFile &&
         syncedCachePath !== undefined
       ? async (workflowId: WorkflowId, runId: WorkflowRunId) => {
@@ -4743,11 +5169,12 @@ export const serveCommand = new Command()
       });
     const bootOwnerAlive = ownerLiveness("gone");
     const sweepOwnerAlive = ownerLiveness("alive");
+    workerOwnerCheck.alive = sweepOwnerAlive;
     // queued and parked runs only: serve beats before it queues or parks any
     const bootRunOwnerAlive = ownerLiveness("gone", true);
     const sweepRunOwnerAlive = ownerLiveness("alive", true);
-    // the sweep can run while workers enroll: worker records go through the
-    // gateway's write ordering, and one the gateway holds is never settled
+    // the sweep can run while workers enroll: it is ordered with enrollments,
+    // and a worker the gateway holds is never settled
     const workerWrites = {
       serialize: <T>(fn: () => Promise<T>) =>
         workerGateway.serializeWorkerWrites(fn),
@@ -4826,7 +5253,7 @@ export const serveCommand = new Command()
       );
       if (reapResult.reaped > 0) {
         logger.warn(
-          "Boot: {reaped} workflow run(s) interrupted by crash — serve continues each one that is safe to repeat once boot settles; each one it leaves is logged with the 'swamp workflow recover' command that decides it",
+          "Boot: {reaped} workflow run(s) interrupted by crash — serve continues each one that is safe to repeat once boot settles; each one it leaves is logged with the 'swamp workflow recover --server <url>' command that decides it",
           { reaped: reapResult.reaped },
         );
       }
@@ -4906,6 +5333,9 @@ export const serveCommand = new Command()
     // of every definition
     repoContext.definitionRepo.useNameIndex(definitionIndex);
     repoContext.definitionRepo.useIdIndex(definitionIndex);
+    repoContext.definitionRepo.observeSaves((path) =>
+      definitionIndex.noteWritten(path)
+    );
     // a follower's route to its team's leader: writes it takes pass on through
     // it with the caller's own credentials
     const leaderLink = v3Location === undefined ? undefined : new LeaderLink({
@@ -4930,7 +5360,10 @@ export const serveCommand = new Command()
         lists: () => authConfig,
         hasStoredLogin: (token) =>
           withoutVaultAccess(async () =>
-            await hasOAuthAccessToken(await admissionVaults(), token)
+            await hasOAuthAccessToken({
+              tokenSecrets: tokenSecretsProvider,
+              vaults: admissionVaults,
+            }, token)
           ),
       })
       : null;
@@ -4939,20 +5372,33 @@ export const serveCommand = new Command()
       sourceDirs: () => resolveMountedSourceRoots(resolvedRepoDir),
     });
     const appRouteCatalog = cachedAppCatalog(appCatalog);
+    // a registry that cannot be read leaves the dashboard naming it default
+    const workspaceName = await createCurrentWorkspaceLookup(resolvedRepoDir)()
+      .then((found) => found?.name)
+      .catch((error: unknown) => {
+        logger.debug`Workspace name lookup failed: ${String(error)}`;
+        return undefined;
+      });
     const connectionCtx: import("../../serve/connection.ts").ConnectionContext =
       {
         handover: serveHandover,
+        signalStartOwner: pendingRunOwner,
         steppingDown: leaderSteppingDown,
         tokenAdmission,
+        runningAgents,
         integrationDirectory,
         delegationDirectory,
         repoDir: resolvedRepoDir,
+        ...(workspaceName !== undefined ? { workspaceName } : {}),
         repoContext,
         gcMutex,
         eventLoopLag,
         definitionIndex,
         ...(v3Location !== undefined
           ? { quarantine: datastoreQuarantine }
+          : {}),
+        ...(v3Maintenance !== undefined
+          ? { v3HistoryCompaction: v3Maintenance }
           : {}),
         explicitLeases: () =>
           datastoreApiLocks.list().filter((lease) => lease.explicit).map((
@@ -4976,6 +5422,9 @@ export const serveCommand = new Command()
         authConfig,
         cancelRegistry,
         activeRunRegistry,
+        ...(maxConcurrentSignalRuns !== undefined && {
+          maxConcurrentSignalRuns,
+        }),
         admission,
         runTracker,
         dispatchService,
@@ -5017,7 +5466,15 @@ export const serveCommand = new Command()
           }
           : {}),
       };
+    connectionCtx.runCallerAccess = runCallerAccess(connectionCtx);
     auditTakenSignals(connectionCtx);
+    capabilityService.setAudit(() => {
+      const emitter = connectionCtx.auditEmitter;
+      if (emitter === undefined || connectionCtx.instanceId === undefined) {
+        return undefined;
+      }
+      return { emitter, instanceId: connectionCtx.instanceId };
+    });
     dataPlane.setAudit(() => {
       const emitter = connectionCtx.auditEmitter;
       if (emitter === undefined || connectionCtx.instanceId === undefined) {
@@ -5195,9 +5652,7 @@ export const serveCommand = new Command()
           );
         }
         if (!chainState) {
-          const reconstructed = await reconstructChainStateFromStore(
-            auditStores[0],
-          );
+          const reconstructed = await recoverChainHead(auditStores[0]);
           if (reconstructed) {
             chainState = new AuditChainState(
               reconstructed.sequence,
@@ -5211,105 +5666,44 @@ export const serveCommand = new Command()
         }
 
         const webSocketSink = new WebSocketSink();
-        const auditSinks: AuditSink[] = [walSink, webSocketSink];
-
-        let auditVaultService: VaultService | null = null;
-        const needsVault = auditConfig.sinks.length > 0 ||
-          auditConfig.hmacEnabled;
-        if (needsVault) {
+        let openedAuditVault: VaultService | undefined;
+        const openAuditVault = async (): Promise<VaultService | undefined> => {
+          if (openedAuditVault) return openedAuditVault;
           try {
-            auditVaultService = await VaultService.fromRepository(
+            openedAuditVault = await VaultService.fromRepository(
               resolvedRepoDir,
               { defaultVaultName: repoMarker?.defaultVault },
             );
           } catch {
             logger.warn("Could not initialize vault for audit sinks/HMAC");
           }
+          return openedAuditVault;
+        };
+        const auditVaultService = auditConfig.hmacEnabled
+          ? await openAuditVault()
+          : undefined;
+        const sinkOptions = {
+          openVault: openAuditVault,
+          signal: ac.signal,
+          namespace: serveNamespace,
+          extensions: {
+            resolveType: (type: string) =>
+              resolveAuditSinkType(type, getAutoResolver()),
+            trustedCollectives: () => trustedCollectives,
+          },
+        };
+        const externalSinks = await buildExternalAuditSinks(
+          auditConfig.sinks,
+          { ...sinkOptions, skipFailed: auditConfig.failOpen },
+        );
+        for (const sink of externalSinks) {
+          logger.info("Audit sink enabled: {sink}", { sink: sink.name });
         }
-
-        for (const sinkEntry of auditConfig.sinks) {
-          try {
-            if (sinkEntry.type === "webhook") {
-              const cfg = sinkEntry.config;
-              let auth: {
-                type: "bearer" | "basic" | "header";
-                value: string;
-                headerName?: string;
-              } | undefined;
-              const authCfg = cfg.auth as Record<string, unknown> | undefined;
-              if (authCfg) {
-                const authType = authCfg.type as string;
-                const rawValue =
-                  (authCfg.token ?? authCfg.value ?? authCfg.password ??
-                    "") as string;
-                const resolvedValue = await resolveSecret(
-                  rawValue,
-                  auditVaultService ?? undefined,
-                );
-                auth = {
-                  type: authType as "bearer" | "basic" | "header",
-                  value: resolvedValue,
-                  headerName: authCfg["header-name"] as string | undefined,
-                };
-              }
-              const batchCfg = cfg.batch as Record<string, unknown> | undefined;
-              const retryCfg = cfg.retry as Record<string, unknown> | undefined;
-              auditSinks.push(
-                new WebhookSink({
-                  url: cfg.url as string,
-                  format: (cfg.format as "json" | "cef") ?? "json",
-                  auth,
-                  filter: parseSinkFilter(cfg),
-                  batchSize: batchCfg?.size as number | undefined,
-                  batchIntervalMs: batchCfg?.["interval-ms"] as
-                    | number
-                    | undefined,
-                  maxAttempts: retryCfg?.["max-attempts"] as number | undefined,
-                  backoffMs: retryCfg?.["backoff-ms"] as number | undefined,
-                  maxPending: cfg["max-pending"] as number | undefined,
-                  signal: ac.signal,
-                  namespace: serveNamespace,
-                }),
-              );
-              logger.info("Audit webhook sink enabled: {url}", {
-                url: cfg.url,
-              });
-            } else if (sinkEntry.type === "syslog") {
-              const cfg = sinkEntry.config;
-              let caCert: string | undefined;
-              const transport = (cfg.transport as string | undefined) ?? "tcp";
-              if (transport === "tcp+tls" && cfg["ca-cert"]) {
-                caCert = await resolveSecret(
-                  cfg["ca-cert"] as string,
-                  auditVaultService ?? undefined,
-                );
-              }
-              auditSinks.push(
-                new SyslogSink({
-                  host: cfg.host as string,
-                  port: cfg.port as number,
-                  transport: transport as "tcp" | "tcp+tls" | "udp",
-                  filter: parseSinkFilter(cfg),
-                  caCert,
-                  signal: ac.signal,
-                }),
-              );
-              logger.info("Audit syslog sink enabled: {host}:{port}", {
-                host: cfg.host,
-                port: cfg.port,
-              });
-            }
-          } catch (error: unknown) {
-            const msg = error instanceof Error ? error.message : String(error);
-            if (auditConfig.failOpen) {
-              logger.warn("Failed to create audit sink, skipping: {error}", {
-                error: msg,
-              });
-            } else {
-              throw error;
-            }
-          }
-        }
+        const auditSinks: AuditSink[] = [
+          walSink,
+          webSocketSink,
+          ...externalSinks,
+        ];
 
         let hmacContext: HmacContext | undefined;
         let hmacKeyRegistry: HmacKeyRegistry | undefined;
@@ -5423,101 +5817,22 @@ export const serveCommand = new Command()
           };
         }
 
-        const capturedExternalSinks = auditSinks.filter(
-          (s) => s !== walSink && s !== webSocketSink,
+        const sinkReloader = new AuditSinkHotReloader(
+          connectionCtx.auditEmitter,
+          [walSink, webSocketSink],
+          externalSinks,
         );
-        let currentExternalSinks = capturedExternalSinks;
-        connectionCtx.auditSinkRebuilder = async (validated) => {
+        connectionCtx.auditSinkReloader = async (validated) => {
           const reloadedConfig = validated !== undefined
             ? validated
             : loadServeConfig(
               options.config as string | undefined,
               resolvedRepoDir,
             );
-          const reloadedAudit = parseAuditConfig(reloadedConfig);
-          const newExtSinks: AuditSink[] = [];
-          if (reloadedAudit) {
-            for (const sinkEntry of reloadedAudit.sinks) {
-              if (sinkEntry.type === "webhook") {
-                const cfg = sinkEntry.config;
-                let auth: {
-                  type: "bearer" | "basic" | "header";
-                  value: string;
-                  headerName?: string;
-                } | undefined;
-                const authCfg = cfg.auth as
-                  | Record<string, unknown>
-                  | undefined;
-                if (authCfg) {
-                  const rawValue =
-                    (authCfg.token ?? authCfg.value ?? authCfg.password ??
-                      "") as string;
-                  const resolvedValue = await resolveSecret(
-                    rawValue,
-                    auditVaultService ?? undefined,
-                  );
-                  auth = {
-                    type: authCfg.type as "bearer" | "basic" | "header",
-                    value: resolvedValue,
-                    headerName: authCfg["header-name"] as string | undefined,
-                  };
-                }
-                const batchCfg = cfg.batch as
-                  | Record<string, unknown>
-                  | undefined;
-                const retryCfg = cfg.retry as
-                  | Record<string, unknown>
-                  | undefined;
-                newExtSinks.push(
-                  new WebhookSink({
-                    url: cfg.url as string,
-                    format: (cfg.format as "json" | "cef") ?? "json",
-                    auth,
-                    filter: parseSinkFilter(cfg),
-                    batchSize: batchCfg?.size as number | undefined,
-                    batchIntervalMs: batchCfg?.["interval-ms"] as
-                      | number
-                      | undefined,
-                    maxAttempts: retryCfg?.["max-attempts"] as
-                      | number
-                      | undefined,
-                    backoffMs: retryCfg?.["backoff-ms"] as number | undefined,
-                    maxPending: cfg["max-pending"] as number | undefined,
-                    signal: ac.signal,
-                    namespace: serveNamespace,
-                  }),
-                );
-              } else if (sinkEntry.type === "syslog") {
-                const cfg = sinkEntry.config;
-                const transport = (cfg.transport as string | undefined) ??
-                  "tcp";
-                let caCert: string | undefined;
-                if (transport === "tcp+tls" && cfg["ca-cert"]) {
-                  caCert = await resolveSecret(
-                    cfg["ca-cert"] as string,
-                    auditVaultService ?? undefined,
-                  );
-                }
-                newExtSinks.push(
-                  new SyslogSink({
-                    host: cfg.host as string,
-                    port: cfg.port as number,
-                    transport: transport as "tcp" | "tcp+tls" | "udp",
-                    filter: parseSinkFilter(cfg),
-                    caCert,
-                    signal: ac.signal,
-                  }),
-                );
-              }
-            }
-          }
-          const hotReloader = new AuditSinkHotReloader();
-          const result = await hotReloader.reload(
-            currentExternalSinks,
-            () => Promise.resolve(newExtSinks),
+          const reloadedSinks = parseAuditConfig(reloadedConfig)?.sinks ?? [];
+          return await sinkReloader.reload(() =>
+            buildExternalAuditSinks(reloadedSinks, sinkOptions)
           );
-          currentExternalSinks = result;
-          return [walSink, webSocketSink, ...result];
         };
 
         if (auditConfig.alerts.length > 0) {
@@ -5542,6 +5857,104 @@ export const serveCommand = new Command()
         );
       }
     }
+
+    const serveTeam = () =>
+      serveTeamFacts({
+        mode: serveTeamMode({
+          v3: v3Location !== undefined,
+          hasRemoteControlPlane,
+        }),
+        following: isFollowing,
+        heartbeats: heartbeatStore,
+        staleTtlMs,
+      });
+    // declared before the federation services, whose first beat may read them
+    let isReady = false;
+    // Set when SIGTERM/SIGINT starts the shutdown; /ready reports 503 from
+    // then on so load balancers stop routing here while runs drain.
+    let shuttingDown = false;
+    const shareExtensionDirs = [
+      ...ownExtensionDirs({
+        repoDir: resolvedRepoDir,
+        marker: repoMarker,
+        extensionsDir: resolveExtensionsDir(
+          options.extensionsDir as string | undefined,
+        ),
+      }).byKind.values(),
+    ].flat();
+    const federationHub = buildServeFederationHub({
+      merged,
+      ownExtensionDirs: shareExtensionDirs,
+      serveYamlVersion: configFile?.version ?? 1,
+      repoDir: resolvedRepoDir,
+      repoContext,
+      store: controlPlaneStore,
+      datastoreConfig,
+      datastoreEngine,
+      lockfilePath: extensionLockfilePath,
+      settings: () => connectionCtx.serveOptions ?? merged,
+      auditEmitter: () => connectionCtx.auditEmitter,
+      instanceId,
+      startedAt: new Date().toISOString(),
+      team: serveTeam,
+      ready: () => isReady && !shuttingDown,
+      flush: () => pushChangedToRemote(connectionCtx),
+    });
+    if (federationHub) {
+      const { sweeper, selfRecord } = federationHub;
+      connectionCtx.federationHub = federationHub.hub;
+      startWhenLeading(() => sweeper.start());
+      selfRecord.start(startWhenLeading);
+    }
+    const federationMember = buildServeFederationMember({
+      merged,
+      ownExtensionDirs: shareExtensionDirs,
+      serveYamlVersion: configFile?.version ?? 1,
+      repoDir: resolvedRepoDir,
+      repoContext,
+      store: controlPlaneStore,
+      tokenSecrets: tokenSecretsProvider,
+      datastoreConfig,
+      datastoreEngine,
+      lockfilePath: extensionLockfilePath,
+      settings: () => connectionCtx.serveOptions ?? merged,
+      instanceId,
+      startedAt: new Date().toISOString(),
+      caCerts,
+      teamMode: serveTeamMode({
+        v3: v3Location !== undefined,
+        hasRemoteControlPlane,
+      }),
+      team: serveTeam,
+      liveWorkers: () =>
+        workerGateway.workers().filter((worker) => worker.connected).map((
+          worker,
+        ) => ({
+          swampVersion: worker.swampVersion,
+          labelKeys: Object.keys(worker.labels),
+        })),
+      ready: () => isReady && !shuttingDown,
+    });
+    if (federationMember) {
+      connectionCtx.federationMember = {
+        links: federationMember.links,
+        configuredHubUrl: federationMember.hubUrl,
+        joinTokenFileSet: federationMember.joinTokenFileSet,
+      };
+    }
+    const hostedRepoReporter = buildServeHostedRepoReporter({
+      hostedWorkspace: options.hostedWorkspace === true,
+      json: isJson,
+      writeLine: writeServeJsonLine,
+      serveYamlVersion: configFile?.version ?? 1,
+      repoDir: resolvedRepoDir,
+      repoContext,
+      datastoreConfig,
+      datastoreEngine,
+      lockfilePath: extensionLockfilePath,
+      settings: () => connectionCtx.serveOptions ?? merged,
+    });
+    const reportRepoToHost = () => hostedRepoReporter?.report();
 
     let telemetryFlushService: DaemonTelemetryFlushService | null = null;
     const enableSchedule = merged.schedule;
@@ -5579,6 +5992,14 @@ export const serveCommand = new Command()
       }
     });
     connectionCtx.continuedScheduledRuns = continuedScheduledRuns;
+    const pendingRuns = new PendingRunEntries({
+      runTracker,
+      ...(controlPlaneStore ? { controlPlaneStore } : {}),
+    });
+    // where runs live in the datastore, a missing record shows that a run
+    // never started, so what started it is kept until its record is saved
+    const keepsUntilSaved = repoContext.signalWaits?.supported === true &&
+      repoContext.signalWaits.localRunAbsenceIsAuthoritative === true;
     // assigned once the replay it shares with boot is built
     let replayOwnPendingCron = (
       _service: ScheduledExecutionService,
@@ -5602,7 +6023,7 @@ export const serveCommand = new Command()
           triggerAuthorizer,
           connectionCtx,
         ),
-        executeWorkflow: (input, signal, onEvent) =>
+        executeWorkflow: (input, signal, onEvent, onAccepted) =>
           executeWorkflowWithLocks(
             resolvedRepoDir,
             repoContext,
@@ -5622,8 +6043,11 @@ export const serveCommand = new Command()
               ),
               defaultVault: repoMarker?.defaultVault,
               runWriteFence,
+              ...(onAccepted ? { onAccepted } : {}),
             },
           ),
+        heldPendingIds: pendingRuns.held,
+        keepsUntilSaved,
         pendingRunHook: {
           enqueue: async (queued) => {
             const entry = { ...queued, owner: pendingRunOwner };
@@ -5645,24 +6069,7 @@ export const serveCommand = new Command()
               }
             }
           },
-          delete: async (id) => {
-            runTracker.deletePendingRun(id);
-            if (controlPlaneStore) {
-              try {
-                await controlPlaneStore.delete(
-                  `pending-runs/${id}`,
-                );
-              } catch (err: unknown) {
-                logger.warn(
-                  "Control-plane delete failed for cron pending run {id}: {error}",
-                  {
-                    id,
-                    error: err instanceof Error ? err.message : String(err),
-                  },
-                );
-              }
-            }
-          },
+          delete: (id) => pendingRuns.forget(id),
         },
         activeRunHook: controlPlaneStore && instanceId
           ? {
@@ -5815,6 +6222,264 @@ export const serveCommand = new Command()
       },
     );
     connectionCtx.retiringScheduled = () => scheduler.retiring();
+
+    if (!merged.lifecycleTimers) logger.info("Lifecycle timers are off");
+    const lifecycleTimers = merged.lifecycleTimers
+      ? new LifecycleTimerService({
+        index: new LifecycleTimerIndex(
+          lifecycleTimerIndexDeps(modelRegistry, repoContext),
+        ),
+        leads: () => leaderWorkStarted && leadsScheduledFires(),
+        now: () => new Date(),
+        claim: (key) =>
+          controlPlaneStore
+            ? claimTimerFire(controlPlaneStore, key, instanceId)
+            : Promise.resolve("unsupported"),
+        release: (key) =>
+          controlPlaneStore ? controlPlaneStore.delete(key) : Promise.resolve(),
+        authorize: (due) =>
+          createBehaviorRunAuthorizer({
+            authMode: authConfig.mode,
+            policySnapshotLoader,
+            findBehavior: (idOrName) =>
+              findDefinitionByIdOrName(repoContext.definitionRepo, idOrName),
+            restrictedModelTypes: connectionCtx.authConfig.restrictedModelTypes,
+          })(
+            LIFECYCLE_TIMER_PRINCIPAL,
+            due.entry.behavior.id,
+            due.armed.timer.run,
+          ),
+        onDenied: (due, authorization) =>
+          emitTriggerDenial(
+            connectionCtx,
+            LIFECYCLE_TIMER_PRINCIPAL,
+            {
+              ...authorization,
+              workflowIdOrName: authorization.behaviorIdOrName,
+            },
+            LOCAL_SOURCE_IP,
+            { timer: due.armed.name, dueAt: due.armed.dueAt.toISOString() },
+          ),
+        fire: (due, signal) =>
+          fireAsRegisteredRun(
+            activeRunRegistry,
+            timerFiringSubject(due),
+            principalToString(LIFECYCLE_TIMER_PRINCIPAL),
+            signal,
+            (runSignal, onEvent) =>
+              executeMethodRunWithLock(
+                resolvedRepoDir,
+                repoContext,
+                datastoreConfig,
+                syncService,
+                {
+                  modelType: due.entry.behavior.type,
+                  modelId: due.entry.behavior.id,
+                },
+                {
+                  modelIdOrName: due.entry.behavior.id,
+                  byId: true,
+                  methodName: due.armed.timer.run,
+                  inputs: {},
+                  lastEvaluated: false,
+                  runtimeTags: timerRunTags(due.armed.name, due.armed.dueAt),
+                  initiatedBy: principalToString(LIFECYCLE_TIMER_PRINCIPAL),
+                  instanceId,
+                  anchor: {
+                    state: due.armed.timer.in,
+                    version: due.entry.version ?? 0,
+                  },
+                },
+                runSignal,
+                onEvent,
+                {
+                  syncGate,
+                  vaultAccess: serviceRunVaultScope(
+                    runVaultScopeContext(connectionCtx),
+                    LIFECYCLE_TIMER_PRINCIPAL,
+                  ),
+                  runTracker,
+                  defaultVault: repoMarker?.defaultVault,
+                },
+              ),
+          ),
+        audit: (event) => auditLifecycleTimerEvent(connectionCtx, event),
+        reap: (superseded) =>
+          controlPlaneStore
+            ? reapTimerFires(controlPlaneStore, new Date(), superseded)
+            : Promise.resolve(0),
+      })
+      : undefined;
+    lifecycleTimers?.start();
+
+    if (!merged.lifecycleTriggers) logger.info("Lifecycle triggers are off");
+    const signalFleetGuard = createSignalFleetGuard({
+      check: () =>
+        checkPeerCapability(
+          hasRemoteControlPlane ? controlPlaneStore : undefined,
+          { staleTtlMs, capability: LIFECYCLE_SIGNALS_CAPABILITY },
+        ),
+    });
+    const lifecycleTriggers = merged.lifecycleTriggers
+      ? new LifecycleTriggerService({
+        leads: () => leaderWorkStarted && leadsScheduledFires(),
+        now: () => new Date(),
+        watched: lifecycleTriggerWatches(modelRegistry, repoContext),
+        watchOf: lifecycleTriggerWatch(modelRegistry, repoContext),
+        declarations: () => lifecycleTriggerDeclarations(modelRegistry),
+        resolveTargets: lifecycleTriggerTargetResolver(
+          modelRegistry,
+          repoContext,
+          resolvedRepoDir,
+        ),
+        readRecord: lifecycleTriggerRecordReader(repoContext),
+        ...lifecycleTriggerVersionReader(repoContext),
+        claim: (key) =>
+          controlPlaneStore
+            ? claimTimerFire(controlPlaneStore, key, instanceId)
+            : Promise.resolve("unsupported"),
+        release: (key) =>
+          controlPlaneStore ? controlPlaneStore.delete(key) : Promise.resolve(),
+        isClaimed: async (key, signal) =>
+          controlPlaneStore
+            ? await controlPlaneStore.get(key, { signal }) !== null
+            : false,
+        authorize: (firing) =>
+          authorizeTriggerFiring(
+            firing,
+            (behaviorId, method) =>
+              createBehaviorRunAuthorizer({
+                authMode: authConfig.mode,
+                policySnapshotLoader,
+                findBehavior: (idOrName) =>
+                  findDefinitionByIdOrName(
+                    repoContext.definitionRepo,
+                    idOrName,
+                  ),
+                restrictedModelTypes:
+                  connectionCtx.authConfig.restrictedModelTypes,
+              })(LIFECYCLE_TRIGGER_PRINCIPAL, behaviorId, method),
+          ),
+        onDenied: (firing, authorization) =>
+          emitTriggerDenial(
+            connectionCtx,
+            LIFECYCLE_TRIGGER_PRINCIPAL,
+            {
+              ...authorization,
+              workflowIdOrName: authorization.behaviorIdOrName,
+            },
+            LOCAL_SOURCE_IP,
+            { trigger: triggerLabel(firing.trigger), event: firing.event },
+          ),
+        fire: (firing, signal) =>
+          fireTrigger(firing, signal, {
+            sender: createSignalSender(connectionCtx),
+            fleetGuard: signalFleetGuard,
+            currentDefinition: (behavior) =>
+              repoContext.definitionRepo.findById(
+                ModelType.create(behavior.type),
+                createDefinitionId(behavior.id),
+              ),
+            behaviorType: (type) => modelRegistry.getOrLoad(type),
+            run: (firing, method, signal) =>
+              fireAsRegisteredRun(
+                activeRunRegistry,
+                {
+                  behavior: firing.behavior,
+                  method,
+                  label: triggerLabel(firing.trigger),
+                },
+                principalToString(LIFECYCLE_TRIGGER_PRINCIPAL),
+                signal,
+                (runSignal, onEvent) =>
+                  executeMethodRunWithLock(
+                    resolvedRepoDir,
+                    repoContext,
+                    datastoreConfig,
+                    syncService,
+                    {
+                      modelType: firing.behavior.type,
+                      modelId: firing.behavior.id,
+                    },
+                    {
+                      modelIdOrName: firing.behavior.id,
+                      byId: true,
+                      methodName: method,
+                      inputs: {},
+                      lastEvaluated: false,
+                      runtimeTags: triggerRunTags(
+                        firing.trigger,
+                        firing.event,
+                        {
+                          id: firing.chainId,
+                          depth: firing.depth,
+                        },
+                      ),
+                      initiatedBy: principalToString(
+                        LIFECYCLE_TRIGGER_PRINCIPAL,
+                      ),
+                      instanceId,
+                      ...(firing.anchor ? { anchor: firing.anchor } : {}),
+                    },
+                    runSignal,
+                    onEvent,
+                    {
+                      syncGate,
+                      vaultAccess: serviceRunVaultScope(
+                        runVaultScopeContext(connectionCtx),
+                        LIFECYCLE_TRIGGER_PRINCIPAL,
+                      ),
+                      runTracker,
+                      defaultVault: repoMarker?.defaultVault,
+                    },
+                  ),
+              ),
+          }),
+        audit: (event) => auditLifecycleTriggerEvent(connectionCtx, event),
+        ...(isJson
+          ? {
+            onSignalLost: (event) => writeServeJsonLine(JSON.stringify(event)),
+          }
+          : {}),
+        ...(controlPlaneStore
+          ? {
+            countRepeat: (firing) =>
+              countChainDepth(
+                controlPlaneStore,
+                triggerChainKey(
+                  firing.chainId,
+                  firing.behavior.id,
+                  triggerId(firing.trigger),
+                ),
+                firing.depth,
+              ),
+          }
+          : {}),
+        reap: async () =>
+          controlPlaneStore
+            ? await reapTriggerFires(controlPlaneStore, new Date()) +
+              await reapTriggerChains(controlPlaneStore, new Date())
+            : 0,
+      })
+      : undefined;
+    const stopNoticingTransitions = lifecycleTriggers
+      ? onTransitionRecorded((transition) =>
+        lifecycleTriggers.noteTransition(transition)
+      )
+      : undefined;
+    lifecycleTriggers?.start();
+    if (!merged.eventSourcesEnabled) logger.info("Event sources are off");
+    const eventSources = createServeEventSources({
+      ctx: connectionCtx,
+      settings: merged,
+      repoDir: resolvedRepoDir,
+      datastoreConfig,
+      defaultVault: repoMarker?.defaultVault,
+      leads: () => leaderWorkStarted && leadsScheduledFires(),
+      trustedCollectives: () => trustedCollectives,
+      placements: sourcePlacements,
+      ...(isJson ? { writeJsonLine: writeServeJsonLine } : {}),
+    });
     if (enableSchedule) {
       if (triggerOverrides && triggerOverrides.size > 0) {
         logger.info(
@@ -5847,6 +6512,7 @@ export const serveCommand = new Command()
           extensionDiscoverer: changeDiscoverer,
           workflowReloader: reloadExtensionWorkflows,
           trustedCollectivesUpdater,
+          onReloaded: reportRepoToHost,
         });
     }
 
@@ -6012,7 +6678,10 @@ export const serveCommand = new Command()
               ),
           );
         },
-        updateConnectionCollectives: updateCollectivesForPrincipal,
+        updateConnectionCollectives: (principalId, collectives, groups) => {
+          updateCollectivesForPrincipal(principalId, collectives, groups);
+          memberMembershipIndex?.forget(principalId);
+        },
         closeConnectionsForPrincipal,
         onUsernamesResolved: rememberUsernames,
       });
@@ -6033,9 +6702,14 @@ export const serveCommand = new Command()
         intervalMs: DEFAULT_TOKEN_SESSION_REVALIDATION_MS,
         listTokenSessions,
         readToken: (name) => readServerTokenRecord(repoContext, name),
+        readSecret: async (vaultName, secretKey) =>
+          await (await createServerTokenAuthDeps(resolvedRepoDir, repoContext))
+            .readSecret(vaultName, secretKey),
         delegationStanding: (id) => delegationDirectory.standingOf(id).kind,
         delegationPerson: (id) => delegationDirectory.recordOf(id)?.person,
         admission: tokenAdmission,
+        paused: () => admission.rebuilding(),
+        rollbackGuard,
         terminateSessions: (name, options) =>
           terminateTokenSessions(name, {
             ...options,
@@ -6049,18 +6723,30 @@ export const serveCommand = new Command()
       tokenSessionRevalidationService.start();
     }
 
+    const mintedSessionRefresh = memberMembershipIndex !== undefined
+      ? new MintedSessionRefresh({
+        index: memberMembershipIndex,
+        principals: mintedSessionPrincipals,
+        current: mintedSessionMemberships,
+        apply: (principalId, collectives, groups) =>
+          updateCollectivesForPrincipal(principalId, collectives, groups, true),
+      })
+      : undefined;
+    mintedSessionRefresh?.start();
+
     // links need swamp-club's consent page, so only an oauth-mode serve with
     // its own client credentials offers them
+    const recordLock = createRecordLock(
+      resolvedRepoDir,
+      repoContext,
+      datastoreConfig,
+      syncService,
+      syncGate,
+    );
     const delegationStore = new DelegationStore({
       repoDir: resolvedRepoDir,
       repoContext,
-      lock: createRecordLock(
-        resolvedRepoDir,
-        repoContext,
-        datastoreConfig,
-        syncService,
-        syncGate,
-      ),
+      lock: recordLock,
       confirmReplicated,
       directory: delegationDirectory,
     });
@@ -6182,6 +6868,8 @@ export const serveCommand = new Command()
       deliverRotation: async (name, token) => {
         await workerGateway.deliverCurrentMint(name, token);
       },
+      paused: () => admission.rebuilding(),
+      rollbackGuard,
     });
     workerTokenRevalidationService.start();
     const unsubscribeTokenWriteNudges = subscribeTokenWriteNudges(
@@ -6190,31 +6878,33 @@ export const serveCommand = new Command()
     );
 
     let clubHeartbeatService: ClubHeartbeatService | null = null;
-    if (clubRegistration !== undefined && clubApiKey) {
-      clubHeartbeatService = new ClubHeartbeatService({
+    const startClubHeartbeat = (
+      registration: ClubRegistration,
+    ): ClubHeartbeatService => {
+      const service = new ClubHeartbeatService({
         providerUrl: authConfig.oauthProvider,
-        oauthClientId: clubRegistration.oauthClientId,
+        oauthClientId: registration.oauthClientId,
         instanceId,
         intervalMs: DEFAULT_CLUB_HEARTBEAT_INTERVAL_MS,
-        getAccessToken: () => Promise.resolve(clubApiKey),
+        getAccessToken: () => Promise.resolve(registration.apiKey),
         sendHeartbeat: sendInstanceHeartbeat,
         reportedIntegrations: () => integrationDirectory.reported(),
         reregister: (accessToken, signal) =>
-          registerInstance(
-            authConfig.oauthProvider,
-            accessToken,
-            clubRegistrationNow(clubRegistration.oauthClientId),
-            signal,
-          ),
+          registerWithClub(registration, accessToken, signal),
       });
-      clubHeartbeatService.start();
+      service.start();
+      return service;
+    };
+    // started even when the boot registration failed: its 404 registers again
+    if (clubRegistration !== undefined && clubSkipReason === undefined) {
+      clubHeartbeatService = startClubHeartbeat(clubRegistration);
     }
     beatOnIntegrationChange(integrationDirectory, () => clubHeartbeatService);
-    // a change between registering and subscribing would otherwise wait an hour
+    // a change between registering and subscribing would otherwise wait for the next beat
     if (
       clubHeartbeatService &&
       JSON.stringify(integrationDirectory.reported()) !==
-        JSON.stringify(clubRegistration?.integrations)
+        JSON.stringify(clubRegisteredIntegrations)
     ) {
       clubHeartbeatService.beatNow();
     }
@@ -6292,6 +6982,8 @@ export const serveCommand = new Command()
       runTracker,
       instanceId,
       controlPlaneStore,
+      pendingRuns,
+      keepsUntilSaved,
       initiatedBy: principalToString(WEBHOOK_PRINCIPAL),
       defaultVault: repoMarker?.defaultVault,
       runWriteFence,
@@ -6386,6 +7078,18 @@ export const serveCommand = new Command()
         });
       }
     }
+    for (const skipped of initialWebhookRoutes.skipped) {
+      if (isJson) {
+        writeServeJsonLine(JSON.stringify({
+          kind: "webhook_route_skipped",
+          route: skipped.route,
+          workflow: skipped.workflow,
+          message: skipped.message,
+        }));
+      } else {
+        logger.warn("{message}", { message: skipped.message });
+      }
+    }
     for (const refused of initialWebhookRoutes.refused) {
       if (isJson) {
         writeServeJsonLine(JSON.stringify({
@@ -6421,6 +7125,7 @@ export const serveCommand = new Command()
           instanceId: connectionCtx.instanceId,
         }, record),
     });
+    webhookRouteApplier.announceStartup();
     const webhookUpdater = webhookRouteApplier.update;
     connectionCtx.webhookUpdater = webhookUpdater;
 
@@ -6447,6 +7152,7 @@ export const serveCommand = new Command()
           return await snapshotWebhookRoutesDir(webhookRoutesDir);
         },
         apply: () => webhookRouteApplier.reapplyRouteFiles({ trigger: "poll" }),
+        pending: () => webhookRouteApplier.retryPending(),
       });
     const announceWebhookRoutesPoller = (
       poller: WebhookRoutesPoller,
@@ -6482,11 +7188,13 @@ export const serveCommand = new Command()
       wsUpgradeOpts.idleTimeout = wsIdleTimeoutSeconds;
     }
 
-    let isReady = false;
-    // Set when SIGTERM/SIGINT starts the shutdown; /ready reports 503 from
-    // then on so load balancers stop routing here while runs drain.
-    let shuttingDown = false;
     let enableInternalApi = merged.enableInternalApi;
+    let mcpEnabled = merged.mcp;
+    let mcpOAuthPolicy = McpOAuthClientPolicy.parse(merged.mcpOAuth);
+    let applyMcpOAuthPolicy = (): Promise<void> => Promise.resolve();
+    let warnMcpOAuthClients = (
+      _settings: { readonly mcp: boolean; readonly mcpOAuth?: unknown },
+    ): void => {};
     const serverStartedAt = Date.now();
     setTokenRefusalNodeState(() => ({
       uptimeSeconds: Math.round((Date.now() - serverStartedAt) / 1000),
@@ -6519,6 +7227,42 @@ export const serveCommand = new Command()
       },
     });
 
+    const heapPressureRestart = new HeapPressureRestart({
+      enabled: () =>
+        (connectionCtx.serveOptions ?? merged).restartOnHeapPressure,
+      shuttingDown: () => shuttingDown,
+      takeTurn: () =>
+        takeRestartTurn({
+          store: controlPlaneStore,
+          instanceId,
+          windowMs: restartWindowMs(shutdownDrainTimeoutMs),
+        }),
+      restart: async () => {
+        Deno.exitCode = SAFE_RESTART_EXIT_CODE;
+        await startShutdown();
+      },
+    });
+    const heapPressure = new HeapPressureMonitor({
+      heapUsedBytes,
+      heapSizeLimitBytes,
+      liveHeapBytes,
+      bundles: loadedBundleCounts,
+      bundleReplacements,
+      onLevelChange: (reading) => heapPressureRestart.levelChanged(reading),
+      onRestartNeeded: (reading) => {
+        heapPressureRestart.restartNeeded(reading).catch((error: unknown) => {
+          logger.error("Shutdown error: {error}", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      },
+      onError: (error) => {
+        logger.debug("Heap pressure check failed: {error}", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      },
+    });
+
     const healthCollector = new HealthCollector({
       instanceId,
       deploymentMode: deploymentMode.mode,
@@ -6536,12 +7280,24 @@ export const serveCommand = new Command()
         return scheduler.enabled();
       },
       webhookProvider: webhookService,
-      webhookRouteFilesProvider: () => ({
-        directory: webhookRoutesDir,
-        poll: webhookRoutesPoller?.status() ?? null,
-        ...webhookRouteApplier.status(),
-      }),
+      webhookRouteFilesProvider: () => {
+        const { skipped: _skipped, ...routeFiles } = webhookRouteApplier
+          .status();
+        return {
+          directory: webhookRoutesDir,
+          poll: webhookRoutesPoller?.status() ?? null,
+          ...routeFiles,
+        };
+      },
+      webhookSkippedRoutesProvider: () => webhookRouteApplier.status().skipped,
+      heapProvider: () => heapPressure.reading(),
+      eventSourcesProvider: () => eventSourceHealth(eventSources.status()),
       remoteOnly: merged.remoteOnly,
+      // a follower relays each worker to its leader's pool
+      workerRequirement: () =>
+        isFollowing()
+          ? undefined
+          : { remoteOnly: merged.remoteOnly, minWorkers },
       // read at most once a minute: the watermarks may live on a remote control
       // plane
       retentionProvider: createRetentionHealthProvider({
@@ -6569,6 +7325,11 @@ export const serveCommand = new Command()
       createHealthResourceResolver(repoContext),
       { ttlMs: HEALTH_RESOURCE_CACHE_TTL_MS },
     );
+    const healthReadDeps = {
+      collect: (signal: AbortSignal) => healthCollector.collect(signal),
+      resources: healthResources,
+      signal: listenerAc.signal,
+    };
 
     const adminAuthDeps: AdminAuthDeps = {
       authMode: authConfig.mode,
@@ -6576,9 +7337,6 @@ export const serveCommand = new Command()
       repoDir: resolvedRepoDir,
       repoContext,
       policySnapshotLoader,
-      get trustProxy() {
-        return trustProxy;
-      },
       auditEmitter: connectionCtx.auditEmitter,
       instanceId,
       resolvedUserNames: connectionCtx.resolvedUserNames,
@@ -6587,11 +7345,36 @@ export const serveCommand = new Command()
 
     const dashboardEnabled = merged.dashboard;
     let dashboardDistDir = dashboardEnabled ? getDashboardDistDir() : null;
+    const dashboardThemes = new DashboardThemeStore(resolvedRepoDir);
+    const rootDashboardOff = rootDashboardOffResponder(() =>
+      logger.warn("{warning}", {
+        warning: hostRootDashboardWarning(
+          serveConfigPath ?? resolveServePath(repoDir, SERVE_CONFIG_PATH),
+        ),
+      })
+    );
 
+    const hostedAddress = options.hostedWorkspace === true &&
+        ownerAddress !== undefined
+      ? splitWorkspaceAddress(ownerAddress)
+      : null;
     if (dashboardEnabled && !isJson) {
-      const scheme = tlsEnabled ? "https" : "http";
-      logger.info("Dashboard enabled at {url}", {
-        url: `${scheme}://${host}:${port}/dashboard`,
+      if (hostedAddress !== null) {
+        logger.info("Dashboard served by the host's root at {url}", {
+          url: hostedPageUrl(hostedAddress),
+        });
+      } else {
+        const scheme = tlsEnabled ? "https" : "http";
+        logger.info("Dashboard enabled at {url}", {
+          url: `${scheme}://${host}:${port}/dashboard`,
+        });
+      }
+    }
+    if (mcpEnabled && !isJson) {
+      logger.info("MCP endpoint enabled at {url}", {
+        url: `${
+          ownerAddress ?? `${tlsEnabled ? "https" : "http"}://${host}:${port}`
+        }${MCP_PATH}`,
       });
     }
 
@@ -6651,6 +7434,12 @@ export const serveCommand = new Command()
                   : undefined,
               )
               : scheduler.turnOff(),
+        });
+      }
+      if (applied.includes("mcpOAuth")) {
+        followUps.push({
+          name: "Narrowing MCP apps' integrations to the allowlist",
+          run: () => applyMcpOAuthPolicy(),
         });
       }
       const add = (followUp: ReloadFollowUp | undefined) => {
@@ -6728,6 +7517,7 @@ export const serveCommand = new Command()
       }
       return followUps;
     };
+    let runningAudit = parseAuditConfig(configFile);
     const settingsReloader = createServeSettingsReloader<
       ServeStartupSettings,
       ReloadPrepared
@@ -6744,11 +7534,11 @@ export const serveCommand = new Command()
         ),
       // startup's own checks, so a file startup would refuse changes nothing
       resolve: resolveServeStartupSettings,
-      prepare: async ({ file, merged: next, startup }, toApply, before) => {
+      prepare: async ({ file, merged: next, startup }, toApply) => {
         const prepared: ReloadPrepared = {};
         const nextAudit = parseAuditConfig(file);
         prepared.audit = {
-          changes: diffAuditConfig(parseAuditConfig(before), nextAudit),
+          changes: diffAuditConfig(runningAudit, nextAudit),
           config: nextAudit,
         };
         if (
@@ -6760,7 +7550,12 @@ export const serveCommand = new Command()
             const finding of findIneffectiveRestrictions({
               restrictedModelTypes: next.restrictedModelTypes,
               restrictedCommands: next.restrictedCommands,
-              requestTypes: new Set(serverRequestPayloadFields().keys()),
+              requestTypes: new Set(
+                serverRequestPayloadFields({
+                  federationHub: federationHub !== undefined,
+                  federationMember: federationMember !== undefined,
+                }).keys(),
+              ),
               isKnownModelType: (type) => modelRegistry.has(type),
             })
           ) {
@@ -6866,11 +7661,25 @@ export const serveCommand = new Command()
       appliers: {
         dashboard: ({ merged }) => {
           dashboardDistDir = merged.dashboard ? getDashboardDistDir() : null;
+          rootDashboardOff.rearm();
         },
         enableInternalApi: ({ merged }) => {
           enableInternalApi = merged.enableInternalApi;
         },
+        mcp: ({ merged }) => {
+          // auth mode needs a restart, so the startup mode still holds
+          const refusal = mcpSettingRefusal(merged.mcp, authConfig.mode);
+          if (refusal !== null) logger.warn("{warning}", { warning: refusal });
+          mcpEnabled = refusal === null && merged.mcp;
+          warnMcpOAuthClients(merged);
+        },
+        mcpOAuth: ({ merged }) => {
+          // serve.yaml was validated on load, so this parse does not refuse
+          mcpOAuthPolicy = McpOAuthClientPolicy.parse(merged.mcpOAuth);
+          warnMcpOAuthClients(merged);
+        },
         autoResume: appliedByOverlay,
+        restartOnHeapPressure: appliedByOverlay,
         wsIdleTimeout: ({ startup }) => {
           if (startup.wsIdleTimeoutSeconds === undefined) {
             delete wsUpgradeOpts.idleTimeout;
@@ -6891,12 +7700,17 @@ export const serveCommand = new Command()
           shutdownDrainTimeoutMs = startup.shutdownDrainTimeoutMs;
         },
         maxConcurrentRuns: ({ startup }) => applyRunLimits(startup),
+        minWorkers: ({ startup }) => {
+          minWorkers = startup.minWorkers;
+        },
         maxRunsPerPrincipal: ({ startup }) => applyRunLimits(startup),
         maxRunDuration: ({ startup }) => applyRunLimits(startup),
         queueTimeout: ({ startup }) =>
           dispatchService.setQueueTimeoutMs(startup.queueTimeoutMs),
         triggerOverrides: appliedByReloadStage,
         webhookConfigs: appliedByReloadStage,
+        eventSources: appliedByReloadStage,
+        eventSourcesEnabled: appliedByReloadStage,
         allowedUsers: ({ startup }, prepared) =>
           applyAllowedUsers(startup, prepared),
         allowedCollectives: ({ startup }, prepared) => {
@@ -6958,6 +7772,9 @@ export const serveCommand = new Command()
         tokenGcGracePeriod: ({ startup }) => {
           liveIntervals.tokenGcGraceMs = startup.tokenGcSettings.gracePeriodMs;
         },
+        dashboardIdleTimeout: ({ startup }) => {
+          liveIntervals.dashboardIdleMs = startup.dashboardIdleMs;
+        },
         groupRefreshInterval: ({ startup }) => {
           if (startup.groupRefreshMs > 0) {
             liveIntervals.groupRefreshMs = startup.groupRefreshMs;
@@ -6974,6 +7791,9 @@ export const serveCommand = new Command()
         },
         trustProxy: ({ merged: next }) => {
           trustProxy = next.trustProxy;
+        },
+        trustedProxyHops: ({ merged: next }) => {
+          trustedProxyHops = next.trustedProxyHops;
         },
         trustedHosts: ({ merged: next }) => {
           trustedHosts = trustedHostsFrom(next.trustedHosts);
@@ -6994,6 +7814,10 @@ export const serveCommand = new Command()
           webhookService.setMaxConcurrentRuns(
             startup.maxConcurrentWebhookRuns,
           ),
+        maxConcurrentSignalRuns: ({ startup }) => {
+          connectionCtx.maxConcurrentSignalRuns =
+            startup.maxConcurrentSignalRuns;
+        },
         shutdownListenerGrace: ({ startup }) => {
           shutdownListenerGraceMs = startup.shutdownListenerGraceMs;
         },
@@ -7003,6 +7827,8 @@ export const serveCommand = new Command()
           grantSettingsReload.appliers.signalRequiresExplicitGrant,
         tagRequiresExplicitGrant:
           grantSettingsReload.appliers.tagRequiresExplicitGrant,
+        stepsRequireExplicitGrant:
+          grantSettingsReload.appliers.stepsRequireExplicitGrant,
         grantReload: grantSettingsReload.appliers.grantReload,
         grantsFile: grantSettingsReload.appliers.grantsFile,
         grantsDir: grantSettingsReload.appliers.grantsDir,
@@ -7030,6 +7856,13 @@ export const serveCommand = new Command()
       // only what was applied, so the config and health views never show a
       // value this process has not adopted
       afterCommit: ({ merged: nextMerged }, applied, prepared) => {
+        if (prepared.audit) {
+          runningAudit = runningAuditConfig(
+            runningAudit,
+            prepared.audit.config,
+            prepared.audit.changes,
+          );
+        }
         serveOptionsBeforeReload = connectionCtx.serveOptions ?? merged;
         const live = overlayAppliedSettings(
           serveOptionsBeforeReload,
@@ -7085,6 +7918,13 @@ export const serveCommand = new Command()
         ) {
           followUps.push(followUp);
         }
+        if (federationHub && applied.length > 0) {
+          const { selfRecord } = federationHub;
+          followUps.push({
+            name: "Refreshing the hub's own member record",
+            run: () => selfRecord.refresh(),
+          });
+        }
         if (applied.includes("maxConcurrentWebhookRuns")) {
           followUps.push({
             name: "Starting queued webhook runs",
@@ -7106,47 +7946,34 @@ export const serveCommand = new Command()
                 : store({ ...plan.cache }),
           });
         }
-        const clientId = authConfig.oauthClientId;
-        const apiKey = clubApiKey;
+        const registration = clubRegistration;
+        // a collective key registers under its own collective whatever is admitted
         if (
           applied.includes("allowedCollectives") &&
-          authConfig.mode === "oauth" && clientId && apiKey
+          registration?.dependsOnAllowedCollectives
         ) {
           followUps.push({
             name: "swamp-club re-registration",
             run: async () => {
-              if (authConfig.allowedCollectives.length === 0) {
+              const reason = registration.skipReason();
+              if (reason !== undefined) {
+                logger.info(
+                  "No longer registering this serve instance with swamp-club: {reason}",
+                  { reason },
+                );
                 const stopped = clubHeartbeatService;
                 clubHeartbeatService = null;
                 stopped?.stop();
                 await stopped?.settled();
                 return;
               }
-              await registerInstance(
-                authConfig.oauthProvider,
-                apiKey,
-                clubRegistrationNow(clientId),
+              // started first, so its 404 can retry when swamp-club holds no registration
+              clubHeartbeatService ??= startClubHeartbeat(registration);
+              await registerWithClub(
+                registration,
+                registration.apiKey,
                 AbortSignal.timeout(30_000),
               );
-              if (!clubHeartbeatService) {
-                clubHeartbeatService = new ClubHeartbeatService({
-                  providerUrl: authConfig.oauthProvider,
-                  oauthClientId: clientId,
-                  instanceId,
-                  intervalMs: DEFAULT_CLUB_HEARTBEAT_INTERVAL_MS,
-                  getAccessToken: () => Promise.resolve(apiKey),
-                  sendHeartbeat: sendInstanceHeartbeat,
-                  reportedIntegrations: () => integrationDirectory.reported(),
-                  reregister: (accessToken, signal) =>
-                    registerInstance(
-                      authConfig.oauthProvider,
-                      accessToken,
-                      clubRegistrationNow(clientId),
-                      signal,
-                    ),
-                });
-                clubHeartbeatService.start();
-              }
             },
           });
         }
@@ -7171,17 +7998,14 @@ export const serveCommand = new Command()
       trustedCollectivesUpdater,
       configPath: serveConfigPath,
       settingsReloader,
-      ...(connectionCtx.auditEmitter && connectionCtx.auditSinkRebuilder
-        ? {
-          auditSinkReloader: async (config) => {
-            const sinks = await connectionCtx.auditSinkRebuilder!(config);
-            // a sink this reload removes still records the reload itself
-            await connectionCtx.auditEmitter!.flush();
-            connectionCtx.auditEmitter!.replaceSinks(sinks);
-            return sinks.length;
-          },
-        }
+      ...(connectionCtx.auditSinkReloader
+        ? { auditSinkReloader: connectionCtx.auditSinkReloader }
         : {}),
+      eventSourceReloader: () =>
+        eventSources.reconcile(
+          configuredEventSources(connectionCtx.serveOptions ?? merged),
+        ),
+      onReloaded: reportRepoToHost,
     });
     connectionCtx.serveReloadOptions = buildServeReloadOptions;
     sharedServeReloadOptions = buildServeReloadOptions;
@@ -7189,31 +8013,104 @@ export const serveCommand = new Command()
     const wsScheme = tlsEnabled ? "wss" : "ws";
     const dashboardSessions = new ControlPlaneDashboardSessionStore(
       controlPlaneStore,
+      { idleMs: () => liveIntervals.dashboardIdleMs },
     );
     const dashboardCookie = DashboardSessionCookie.forServe(
       ownerAddress,
       options.hostedWorkspace === true,
     );
+    // both reload appliers pass the same merged settings; warn once per reload
+    let warnedFor: object | undefined;
+    warnMcpOAuthClients = (settings) => {
+      // a workspace under a host's /w/ offers no OAuth, so its list is moot
+      if (hostedAddress !== null || settings === warnedFor) return;
+      warnedFor = settings;
+      for (
+        const warning of mcpOAuthClientWarnings({
+          mcp: settings.mcp,
+          authMode: authConfig.mode,
+          policy: McpOAuthClientPolicy.parse(settings.mcpOAuth),
+        })
+      ) logger.warn("{warning}", { warning });
+    };
+    warnMcpOAuthClients(merged);
+    const mcpOAuthRoute = createMcpOAuthRoute({
+      enabled: () => mcpEnabled && authConfig.mode === "oauth",
+      policy: () => mcpOAuthPolicy,
+      baseUrl: () => ({
+        trustProxy,
+        tlsEnabled,
+        bindHost: host,
+        trustedHosts: trustedHosts ?? [],
+      }),
+      links: delegationRouteDeps,
+      advance: (id) => delegationLinkService.advance(id),
+      integrationStore: new IntegrationStore({
+        repoDir: resolvedRepoDir,
+        repoContext,
+        lock: recordLock,
+        confirmReplicated,
+        directory: integrationDirectory,
+      }),
+      audit: {
+        emitter: connectionCtx.auditEmitter,
+        instanceId: connectionCtx.instanceId,
+      },
+    });
+    applyMcpOAuthPolicy = () => mcpOAuthRoute.applyPolicy();
+    const mcpRoute = createMcpRoute({
+      ctx: connectionCtx,
+      enabled: () => mcpEnabled,
+      oauthBase: (req) => mcpOAuthRoute.base(req),
+      authenticate: (token, sourceIp, audience) =>
+        authenticateServerToken(
+          token,
+          resolvedRepoDir,
+          repoContext,
+          tokenAdmission,
+          {
+            emitter: connectionCtx.auditEmitter,
+            instanceId: connectionCtx.instanceId,
+            sourceIp,
+            ingress: "mcp",
+            ...(audience !== undefined ? { audience } : {}),
+            oauthClientAllowed: (integrationId, oauth) =>
+              mcpOAuthPolicy.admitsSignIn(integrationId, oauth),
+            resolvedUserNames: connectionCtx.resolvedUserNames,
+            onUsernamesResolved: rememberTokenUsernames,
+          },
+        ),
+      origin: () => ({ bindHost: host, tlsEnabled, trustedHosts }),
+      readHealth: (principal) =>
+        readHealthFor(
+          createReadAuthorizer(principal, adminAuthDeps),
+          healthReadDeps,
+        ),
+      ...(hostedAddress !== null
+        ? {
+          workspace: hostedAddress.name,
+          hostAddress: hostedAddress.hostAddress,
+        }
+        : hostedWorkspaces !== undefined && ownerAddress !== undefined
+        ? { hostAddress: ownerAddress }
+        : {}),
+    });
     const authenticateDashboardHealth = async (
       req: Request,
-      remoteAddr: string,
+      clientAddr: string,
     ) => {
       if (adminAuthDeps.authMode === "none") {
-        return await authenticateToken(req, remoteAddr, adminAuthDeps);
+        return await authenticateToken(req, clientAddr, adminAuthDeps);
       }
       const authHeader = req.headers.get("authorization");
       if (authHeader?.startsWith("Bearer ")) {
-        return await authenticateToken(req, remoteAddr, adminAuthDeps);
+        return await authenticateToken(req, clientAddr, adminAuthDeps);
       }
       const sessionId = extractDashboardSessionId(req, dashboardCookie.name);
       if (sessionId === null) {
-        return await authenticateToken(req, remoteAddr, adminAuthDeps);
+        return await authenticateToken(req, clientAddr, adminAuthDeps);
       }
-      const ipBurst = checkDashboardSessionIpBurst(
-        req,
-        remoteAddr,
-        adminAuthDeps,
-      );
+      const ipBurst = checkDashboardSessionIpBurst(clientAddr);
       if (!ipBurst.ok) {
         return {
           ok: false as const,
@@ -7265,6 +8162,7 @@ export const serveCommand = new Command()
             detachRuns: true,
             mode: deploymentMode.mode,
             authMode: authConfig.mode,
+            mcp: mcpEnabled,
           }));
         } else {
           logger.info("WebSocket API server listening on {url}", {
@@ -7272,6 +8170,77 @@ export const serveCommand = new Command()
           });
         }
       },
+    };
+    // the requests a follower passes on to its leader with no check of its own
+    const forwardsToLeaderUnchecked = (req: Request): boolean => {
+      if (leaderLink === undefined || !isFollowing()) return false;
+      if (leaderLink.address() !== undefined && isDataPlaneRequest(req)) {
+        return true;
+      }
+      if (webhookService.matchesEndpoint(req)) return true;
+      return Boolean(federationHub) &&
+        isFederationHubPath(new URL(req.url).pathname);
+    };
+    // /ready's refusal, in its order; undefined when /ready answers 200
+    const unreadyResponse = async (): Promise<Response | undefined> => {
+      // ahead of shutting_down: the step-down it starts is a shutdown
+      const cannotCommit = connectionCtx.commitHealth?.cannotCommit();
+      if (cannotCommit !== undefined) {
+        return Response.json(
+          {
+            status: "cannot_commit",
+            reason: leaderUnreadyReason(cannotCommit),
+            instanceId,
+          },
+          { status: 503 },
+        );
+      }
+      if (shuttingDown) {
+        return Response.json(
+          { status: "shutting_down", instanceId },
+          { status: 503 },
+        );
+      }
+      if (!isReady) {
+        return Response.json(
+          { status: "not_ready", instanceId },
+          { status: 503 },
+        );
+      }
+      const rebuilding = readinessRefusal(admission);
+      if (rebuilding !== undefined) {
+        return Response.json(
+          { status: rebuilding, instanceId },
+          { status: 503 },
+        );
+      }
+      if (serveLeadership?.leadLost() === true) {
+        return Response.json(
+          { status: "lead_lost", instanceId },
+          { status: 503 },
+        );
+      }
+      const broken = serveLeadership?.role === "follower" &&
+          serveFollowerFeed !== undefined && v3Location !== undefined
+        ? followerUnreadyReason({
+          localApplyFailures: serveFollowerFeed.localApplyFailures,
+          walBytes: await v3FollowerWalBytes(resolvedRepoDir, v3Location),
+        })
+        : undefined;
+      if (broken !== undefined) {
+        return Response.json(
+          { status: "follower_broken", reason: broken, instanceId },
+          { status: 503 },
+        );
+      }
+      // a team node's only: no other node takes over a single node's lease
+      const unready = serveFollowerFeed !== undefined
+        ? serveLeadership?.unreadyStatus()
+        : undefined;
+      if (unready !== undefined) {
+        return Response.json({ ...unready, instanceId }, { status: 503 });
+      }
+      return undefined;
     };
     const serveHandler: Deno.ServeHandler<Deno.NetAddr> = unscopedHttpHandler(
       traceHttpRequests(async (req, info) => {
@@ -7281,9 +8250,21 @@ export const serveCommand = new Command()
           req.headers,
           info.remoteAddr.hostname,
           Boolean(trustProxy),
+          trustedProxyHops,
           (header) => teamPeerKey?.verifyCached(header) === true,
         );
         const clientAddress = () => resolvedClientAddress;
+        const fromTeamPeer = teamPeerKey?.verifyCached(
+          req.headers.get(TEAM_PEER_HEADER) ?? "",
+        ) === true;
+
+        if (authConfig.mode !== "none" && !admission.authorizes()) {
+          const notReady = refusedUnauthorizable(req, {
+            forwardsToLeader: forwardsToLeaderUnchecked(req),
+            cause: admission.notReadyCause(),
+          });
+          if (notReady !== undefined) return notReady;
+        }
 
         const upgrade = req.headers.get("upgrade") ?? "";
         // Once the client address is taken, the team's peer token goes no
@@ -7504,10 +8485,7 @@ export const serveCommand = new Command()
                   error: result.error,
                 },
               );
-              return new Response(
-                `Unauthorized: ${result.reason}`,
-                { status: 401 },
-              );
+              return tokenRefusedResponse();
             }
             const principal = parsePrincipal(result.principalId);
             const upgradeOpts = transport === "subprotocol"
@@ -7538,6 +8516,13 @@ export const serveCommand = new Command()
               resolveConnectionCompression(req.url),
             );
             socket.addEventListener("close", () => removeConnection(socket));
+            if (dashboardSession !== null) {
+              keepDashboardSessionAlive(
+                socket,
+                dashboardSession,
+                dashboardSessions,
+              );
+            }
             if (forwardCredential !== undefined) {
               rememberForwardCredential(socket, forwardCredential);
             }
@@ -7581,20 +8566,40 @@ export const serveCommand = new Command()
         // a follower passes the worker data plane on to the leader, which holds
         // the workers' session credentials and authenticates them
         if (
-          leaderLink !== undefined && isFollowing() &&
-          leaderLink.address() !== undefined && isDataPlaneRequest(req)
+          leaderLink !== undefined && isFollowing() && isDataPlaneRequest(req)
         ) {
-          // Not authenticated here: a refusal names no leader.
-          return await leaderLink.forward(req, {
-            clientIp: clientAddress(),
-            nameLeader: false,
-          });
+          const forwarded = await dataPlaneOnFollower(
+            req,
+            leaderLink,
+            clientAddress(),
+          );
+          if (forwarded !== undefined) return forwarded;
         }
         const dataPlaneResponse = await dataPlane.handle(
           req,
           clientAddress(),
         );
         if (dataPlaneResponse) return dataPlaneResponse;
+
+        // members authenticate with their own secret and are not browsers, so
+        // this precedes the no-auth Origin check, as webhooks do
+        if (federationHub) {
+          const federationResponse = await routeFederationRequest(req, {
+            hub: federationHub.hub,
+            clientAddress,
+            audit: federationHub.audit,
+            ...(leaderLink !== undefined
+              ? {
+                leader: {
+                  isFollowing,
+                  forward: (forwarded, forwardOptions) =>
+                    leaderLink.forward(forwarded, forwardOptions),
+                },
+              }
+              : {}),
+          });
+          if (federationResponse) return federationResponse;
+        }
 
         if (req.method === "POST") {
           const webhookResponse = await webhookService.handleRequest(
@@ -7641,6 +8646,10 @@ export const serveCommand = new Command()
                 ? v3DatastoreFor(resolvedRepoDir, v3Location)
                 : undefined,
               ledger: datastoreApiLedger,
+              ...(serveHeadBase !== undefined
+                ? { headBase: serveHeadBase.driver }
+                : {}),
+              headBaseOffered,
               locks: datastoreApiLocks,
               ...(v3Location !== undefined
                 ? { quarantine: datastoreQuarantine }
@@ -7672,6 +8681,17 @@ export const serveCommand = new Command()
             clientAddress(),
             delegationRouteDeps,
           );
+        }
+
+        const oauthResponse = await mcpOAuthRoute.handle(
+          req,
+          clientAddress(),
+          { fromTeamPeer },
+        );
+        if (oauthResponse !== null) return oauthResponse;
+
+        if (apiUrl.pathname === MCP_PATH) {
+          return await mcpRoute.handle(req, clientAddress(), { fromTeamPeer });
         }
 
         if (apiUrl.pathname === SERVE_ACTION_PATH) {
@@ -7752,11 +8772,7 @@ export const serveCommand = new Command()
           const cancelAction: ControlAction = cancelMatch
             ? cancelMatch[1] === "method-run" ? "method cancel" : "cancel"
             : "cancel all";
-          const cancelRemoteAddr = trustProxy
-            ? (req.headers.get("x-forwarded-for")
-              ?.split(",")[0]?.trim() ??
-              info.remoteAddr.hostname)
-            : info.remoteAddr.hostname;
+          const cancelRemoteAddr = clientAddress();
           const signalRoute = matchSignalRoute(url.pathname);
           if (signalRoute !== undefined) {
             return await handleSignalHttpRequest(
@@ -7831,10 +8847,7 @@ export const serveCommand = new Command()
               }
               const authResult = cancelGuarded.result;
               if (!authResult.ok) {
-                return new Response(
-                  `Unauthorized: ${authResult.reason}`,
-                  { status: 401 },
-                );
+                return tokenRefusedResponse();
               }
 
               const cancelPrincipal = parsePrincipal(authResult.principalId);
@@ -7914,6 +8927,7 @@ export const serveCommand = new Command()
                   sourceIp: cancelRemoteAddr,
                   loginIdentity: cancelLoginIdentity,
                   client: cancelClient,
+                  agent: undefined,
                 },
               },
               { cancelRegistry, activeRunRegistry },
@@ -7959,16 +8973,14 @@ export const serveCommand = new Command()
           if (url.pathname === "/api/v1/health") {
             const auth = await authenticateDashboardHealth(
               req,
-              info.remoteAddr.hostname,
+              clientAddress(),
             );
             if (!auth.ok) return auth.response;
-            const reader = createReadAuthorizer(
-              auth.authResult,
-              adminAuthDeps,
-            );
-            const snapshot = await healthCollector.collect(listenerAc.signal);
             return Response.json(
-              await healthSnapshotFor(snapshot, reader, healthResources),
+              await readHealthFor(
+                createReadAuthorizer(auth.authResult, adminAuthDeps),
+                healthReadDeps,
+              ),
             );
           }
 
@@ -7977,7 +8989,7 @@ export const serveCommand = new Command()
           if (url.pathname === "/api/v1/health/stream") {
             const auth = await authenticateDashboardHealth(
               req,
-              info.remoteAddr.hostname,
+              clientAddress(),
             );
             if (!auth.ok) return auth.response;
             const token = auth.token;
@@ -7987,12 +8999,16 @@ export const serveCommand = new Command()
             );
 
             return createHealthStreamResponse({
-              collect: async (signal) =>
-                await healthSnapshotFor(
+              collect: async (signal) => ({
+                ...await healthSnapshotFor(
                   await healthCollector.collect(signal),
                   reader,
                   healthResources,
                 ),
+                ...(dashboardDistDir
+                  ? { themeVersion: await dashboardThemes.version() }
+                  : {}),
+              }),
               intervalParam: url.searchParams.get("interval"),
               lastEventId: req.headers.get("Last-Event-ID"),
               serverSignal: listenerAc.signal,
@@ -8007,6 +9023,17 @@ export const serveCommand = new Command()
                     createdAt: token.createdAt,
                     principalId: auth.authResult.principalId,
                     client: auth.authResult.client,
+                    ...(borrowsMemberships({
+                        ...auth.authResult,
+                        tokenName: token.name,
+                      })
+                      ? {
+                        borrowed: {
+                          collectives: auth.authResult.collectives,
+                          groups: auth.authResult.groups,
+                        },
+                      }
+                      : {}),
                   }, {
                     sourceIp: auth.clientAddr,
                     close: (code, reason) => closer.close(code, reason),
@@ -8017,7 +9044,7 @@ export const serveCommand = new Command()
           if (url.pathname === "/api/v1/cluster/instances") {
             const auth = await authenticateAdmin(
               req,
-              info.remoteAddr.hostname,
+              clientAddress(),
               adminAuthDeps,
             );
             if (!auth.ok) return auth.response;
@@ -8037,7 +9064,7 @@ export const serveCommand = new Command()
           if (url.pathname === "/api/v1/serve/config") {
             const auth = await authenticateAdmin(
               req,
-              info.remoteAddr.hostname,
+              clientAddress(),
               adminAuthDeps,
             );
             if (!auth.ok) return auth.response;
@@ -8053,7 +9080,7 @@ export const serveCommand = new Command()
             }
             const auth = await authenticateAdmin(
               req,
-              info.remoteAddr.hostname,
+              clientAddress(),
               adminAuthDeps,
             );
             if (!auth.ok) return auth.response;
@@ -8119,11 +9146,7 @@ export const serveCommand = new Command()
           | undefined;
         let deviceRemoteAddr: string | undefined;
         if (authConfig.mode === "oauth" && authConfig.oauthClientId) {
-          deviceRemoteAddr = trustProxy
-            ? (req.headers.get("x-forwarded-for")
-              ?.split(",")[0]?.trim() ??
-              info.remoteAddr.hostname)
-            : info.remoteAddr.hostname;
+          deviceRemoteAddr = clientAddress();
           if (isDeviceAuthRequest) {
             const deviceRateCheck = checkIpBurst(deviceRemoteAddr);
             if (!deviceRateCheck.allowed) {
@@ -8154,19 +9177,36 @@ export const serveCommand = new Command()
             connectionCtx.resolvedUserNames,
             connectionCtx.confirmReplicated,
             rememberUsernames,
+            loginMint,
           );
         }
+        const deviceForwarded = forwardDeviceTokenPoll(
+          req,
+          connectionCtx,
+          clientAddress(),
+          (request) =>
+            validateDashboardSessionOrigin(
+              request,
+              tlsEnabled,
+              trustProxy,
+              trustedHosts,
+            ),
+        );
+        if (deviceForwarded !== undefined) return await deviceForwarded;
         if (isDashboardSessionRequest && authConfig.mode !== "none") {
-          const dashboardOrigin = validateDashboardSessionOrigin(
-            req,
-            tlsEnabled,
-            trustProxy,
-            trustedHosts,
-          );
+          const vouchedOrigin = forwardedDashboardOrigin(req, fromTeamPeer);
+          const dashboardOrigin = vouchedOrigin ??
+            validateDashboardSessionOrigin(
+              req,
+              tlsEnabled,
+              trustProxy,
+              trustedHosts,
+            );
           const dashboardSessionResponse = await handleDashboardSession(req, {
             cookie: dashboardCookie,
             secure: dashboardOrigin.secure,
             originAllowed: (request) => {
+              if (vouchedOrigin !== undefined) return true;
               const allowed = validateDashboardSessionOrigin(
                 request,
                 tlsEnabled,
@@ -8225,9 +9265,7 @@ export const serveCommand = new Command()
               if (!result.ok) {
                 return {
                   ok: false,
-                  response: new Response(`Unauthorized: ${result.reason}`, {
-                    status: 401,
-                  }),
+                  response: tokenRefusedResponse(),
                 };
               }
               if (
@@ -8240,6 +9278,7 @@ export const serveCommand = new Command()
                     loginIdentity: result.oauthIdentity,
                     client: result.client,
                     delegation: result.delegation,
+                    agent: undefined,
                   },
                   crypto.randomUUID(),
                   "dashboard-session",
@@ -8295,9 +9334,7 @@ export const serveCommand = new Command()
                   invalidateSession: shouldInvalidateDashboardSession(
                     result.reason,
                   ),
-                  response: new Response(`Unauthorized: ${result.reason}`, {
-                    status: 401,
-                  }),
+                  response: tokenRefusedResponse(),
                 };
               }
               const rate = checkPrincipalRate(result.principalId);
@@ -8343,6 +9380,10 @@ export const serveCommand = new Command()
               );
             }
           }
+          const exchangeRefusal = offered
+            ? refuseExchangeOnFollower(connectionCtx.followerGate)
+            : undefined;
+          if (exchangeRefusal !== undefined) return exchangeRefusal;
           const exchangeResponse = await handleAuthExchange(
             req,
             offered
@@ -8358,6 +9399,8 @@ export const serveCommand = new Command()
                   serveNamespace,
                   syncGate,
                   connectionCtx.confirmReplicated,
+                  undefined,
+                  loginMint,
                 ),
                 sourceIp: clientAddress(),
                 auditEmitter: connectionCtx.auditEmitter,
@@ -8386,50 +9429,52 @@ export const serveCommand = new Command()
           const authInfo = authInfoBody(
             authConfig,
             exchangeOffered(signInExchange, authConfig.mode),
+            {
+              hostRoot: connectionCtx.hostedWorkspaces !== undefined,
+              console: connectionCtx.hostedWorkspaces?.console === true,
+            },
           );
           return new Response(JSON.stringify(authInfo), {
             headers: { "content-type": "application/json" },
           });
         }
 
+        // public like /auth/info: the login page wears the theme
+        if (dashboardDistDir) {
+          const theme = await serveDashboardTheme(req, dashboardThemes);
+          if (theme) return theme;
+        }
+
         // Readiness endpoint — returns 200 only after full startup and
         // before shutdown begins, and never for a follower broken on its own
         if (req.method === "GET" && new URL(req.url).pathname === "/ready") {
-          if (shuttingDown) {
-            return Response.json(
-              { status: "shutting_down", instanceId },
-              { status: 503 },
-            );
-          }
-          if (!isReady) {
-            return Response.json(
-              { status: "not_ready", instanceId },
-              { status: 503 },
-            );
-          }
-          if (serveLeadership?.leadLost() === true) {
-            return Response.json(
-              { status: "lead_lost", instanceId },
-              { status: 503 },
-            );
-          }
-          const broken = serveLeadership?.role === "follower" &&
-              serveFollowerFeed !== undefined && v3Location !== undefined
-            ? followerUnreadyReason({
-              localApplyFailures: serveFollowerFeed.localApplyFailures,
-              walBytes: await v3FollowerWalBytes(resolvedRepoDir, v3Location),
-            })
-            : undefined;
-          if (broken !== undefined) {
-            return Response.json(
-              { status: "follower_broken", reason: broken, instanceId },
-              { status: 503 },
-            );
-          }
-          return Response.json({
+          return await unreadyResponse() ?? Response.json({
             status: "ready",
             mode: deploymentMode.mode,
             instanceId,
+          });
+        }
+
+        // never a load balancer's check: workers enroll through the listener
+        // that /ready keeps in rotation
+        if (
+          req.method === "GET" &&
+          new URL(req.url).pathname === WORKER_PROBE_PATH
+        ) {
+          return await workerReadinessProbe(req, {
+            instanceId,
+            minWorkers: () => minWorkers,
+            workers: () => workerGateway.workers(),
+            unready: unreadyResponse,
+            ...(leaderLink !== undefined && isFollowing()
+              ? {
+                forwardToLeader: (forwarded: Request) =>
+                  leaderLink.forward(forwarded, {
+                    clientIp: clientAddress(),
+                    nameLeader: false,
+                  }),
+              }
+              : {}),
           });
         }
 
@@ -8440,15 +9485,27 @@ export const serveCommand = new Command()
           }
         }
 
-        if (dashboardDistDir && connectionCtx.appDeps) {
-          const platformResponse = await serveAppPlatformRoute(req);
-          if (platformResponse) return platformResponse;
-          const appResponse = await serveAppRoute(req, {
+        if (connectionCtx.appDeps) {
+          const appResponse = await serveAppPaths(req, {
             ...connectionCtx.appDeps,
             catalog: appRouteCatalog,
             trustProxy,
+            // a hosted workspace's pages come from the root, its app files from here
+            offered: dashboardDistDir !== null ||
+              options.hostedWorkspace === true,
           });
           if (appResponse) return appResponse;
+        }
+
+        // a host's root serves its workspaces' pages, whatever their own setting
+        if (hostedAddress !== null) {
+          const redirect = hostedDashboardRedirect(req, hostedAddress);
+          if (redirect) return redirect;
+        } else if (
+          connectionCtx.hostedWorkspaces !== undefined && !dashboardDistDir
+        ) {
+          const off = rootDashboardOff.respond(req);
+          if (off) return off;
         }
 
         if (dashboardDistDir) {
@@ -8460,7 +9517,7 @@ export const serveCommand = new Command()
         }
 
         return new Response("Not found", { status: 404 });
-      }),
+      }, federationHub ? FEDERATION_HUB_ROUTES : undefined),
     );
     const listen = () => Deno.serve(serveOptions, serveHandler);
     // with reuse-port a process that is not ready must not take a share of
@@ -8554,6 +9611,7 @@ export const serveCommand = new Command()
       // load
       runShutdownStep("run index warm-up stop", () => runIndexWarmup.stop());
       runShutdownStep("event loop lag", () => eventLoopLag.stop());
+      runShutdownStep("heap pressure", () => heapPressure.stop());
       runShutdownStep("stopping line", () => {
         if (isJson) {
           writeServeJsonLine(JSON.stringify({ status: "stopping" }));
@@ -8585,8 +9643,21 @@ export const serveCommand = new Command()
           }
         },
       });
+      // first, and before the drain: from here on no event starts a run
+      await stages.run("event sources", () => eventSources.stop());
       // before the drain, so a pass that claims a run cannot race it
       await stages.run("pending replay sweep", () => pendingReplaySweep.stop());
+      await stages.run(
+        "lifecycle timers",
+        () => lifecycleTimers?.stop() ?? Promise.resolve(),
+      );
+      await stages.run(
+        "lifecycle triggers",
+        () => {
+          stopNoticingTransitions?.();
+          return lifecycleTriggers?.stop() ?? Promise.resolve();
+        },
+      );
       let remaining: Awaited<ReturnType<typeof runShutdownDrain>> = [];
       try {
         remaining = await runShutdownDrain({
@@ -8674,14 +9745,9 @@ export const serveCommand = new Command()
         }
       });
       await stages.run("run index warm-up", () => runIndexWarmup.finished());
-      // The locks callers of the datastore API hold, once no request can
-      // take another: released, and acquires still waiting given up.
-      await stages.run(
-        "datastore API locks",
-        () => datastoreApiLocks.dispose(),
-        "floor",
-      );
-      runShutdownStep("own lock gate", () => setOwnLockGate(undefined));
+      await stages.run("definition index sweep", () => definitionIndex.close());
+      // members renew and release their leases until the listener closes
+      runShutdownStep("datastore API grants", () => datastoreApiLocks.stop());
       if (workerGcService) {
         const service = workerGcService;
         await stages.run("worker GC", () => service.dispose());
@@ -8701,6 +9767,27 @@ export const serveCommand = new Command()
         const service = serverTokenGcService;
         await stages.run("server token GC", () => service.dispose());
       }
+      // on v3 a sweep or record write in flight finishes before the lease is
+      // released, so it never overlaps the next leader's writes
+      if (federationHub) {
+        const { sweeper, selfRecord, hub } = federationHub;
+        await stages.run(
+          "federation hub",
+          async () => {
+            await sweeper.stop();
+            await selfRecord.stop();
+            await hub.settled();
+          },
+          v3Location === undefined ? "left" : "awaited",
+        );
+      }
+      if (federationMember) {
+        const { service } = federationMember;
+        await stages.run("federation member", () => service.stop(), "left");
+      }
+      if (hostedRepoReporter) {
+        await stages.run("repo report", () => hostedRepoReporter.stop());
+      }
       // Before the heartbeat stops: a claim taken by a pass in flight must
       // still be a live instance's.
       if (continuationSweepService) {
@@ -8714,6 +9801,8 @@ export const serveCommand = new Command()
       // No promotion during teardown: the lease is released below. stop() ends
       // a promotion in flight between its steps and aborts a follower refresh
       // before its restore is installed.
+      stopCommitHealth?.();
+      await stages.run("head base", stopHeadBase);
       if (serveLeadership) {
         const leadership = serveLeadership;
         await stages.run("leadership", () => leadership.stop(), "awaited");
@@ -8755,6 +9844,11 @@ export const serveCommand = new Command()
           return workerTokenRevalidationService.dispose();
         },
       );
+      // written now: the listener closes the worker sockets after the store closes
+      await stages.run(
+        "worker records",
+        () => workerGateway.recordShutdownDepartures(),
+      );
       runShutdownStep("worker gateway", () => workerGateway.dispose());
       if (collectiveRefreshService) {
         const service = collectiveRefreshService;
@@ -8763,6 +9857,10 @@ export const serveCommand = new Command()
       if (tokenSessionRevalidationService) {
         const service = tokenSessionRevalidationService;
         await stages.run("token session revalidation", () => service.dispose());
+      }
+      if (mintedSessionRefresh) {
+        const service = mintedSessionRefresh;
+        await stages.run("minted session memberships", () => service.dispose());
       }
       await stages.run(
         "delegation links",
@@ -8785,6 +9883,10 @@ export const serveCommand = new Command()
         const poller = accessDataPoller;
         await stages.run("access data poller", () => poller.stop());
       }
+      if (policyReleasePublisher) {
+        const publisher = policyReleasePublisher;
+        await stages.run("policy release publisher", () => publisher.stop());
+      }
       if (integrationDataPoller) {
         const poller = integrationDataPoller;
         await stages.run("integration data poller", () => poller.stop());
@@ -8801,6 +9903,12 @@ export const serveCommand = new Command()
         const poller = configPoller;
         await stages.run("config poller", () => poller.stop());
       }
+      // a catalog rebuild still walking would write to the catalog closed below;
+      // capped so one large model's walk cannot take the closing sync's time
+      await stages.run(
+        "catalog backfill",
+        () => repoContext.dataQueryService.stopBackfills({ waitMs: 2_000 }),
+      );
       if (webhookRoutesPoller) {
         const poller = webhookRoutesPoller;
         await stages.run("webhook routes poller", () => poller.stop());
@@ -8828,6 +9936,13 @@ export const serveCommand = new Command()
           "awaited",
         );
       }
+      // a lead's grant config confirm waits on the replication stopped below;
+      // it caps itself at the lock timeout
+      await stages.run(
+        "grant config publish",
+        () => grantConfigPublish.settled(),
+        "awaited",
+      );
       // no sidecar replacement runs past here; the closing sync and lease
       // release get what the shutdown deadline has left when each starts
       if (v3Replication) {
@@ -8875,9 +9990,18 @@ export const serveCommand = new Command()
         setRemoteStepDispatcher(null);
         setEnrollmentTokenWriteOrdering(null);
         setTokenRefusalNodeState(undefined);
+        setServerTokenRecordRefresh(undefined);
         setRemoteOnlyMode(false);
       });
       await stages.run("listener", () => listenerClosed, "awaited");
+      // no caller hears of a lease changed after this, and the writer lease is
+      // still held
+      await stages.run(
+        "datastore API locks",
+        () => datastoreApiLocks.dispose(),
+        "floor",
+      );
+      runShutdownStep("own lock gate", () => setOwnLockGate(undefined));
       ac.abort();
       if (pidPath) await removePidFileIfOurs(pidPath, Deno.pid);
       runShutdownStep("stopped line", () => {
@@ -8994,7 +10118,7 @@ export const serveCommand = new Command()
     );
     if (settledRows > 0) {
       logger.info(
-        "Boot: settled {count} interrupted workflow run row(s) whose run is no longer running",
+        "Boot: updated {count} run history row(s) to match their workflow run's record",
         { count: settledRows },
       );
     }
@@ -9003,6 +10127,24 @@ export const serveCommand = new Command()
       ? withStoreDeadline(controlPlaneStore)
       : undefined;
     const replayedRuns = new Set<string>();
+    const findRunRecord = runRecordFinder(
+      repoContext.workflowRunRepo,
+      repoContext.workflowRepo,
+    );
+    const judgesPending = {
+      pendingRuns,
+      ...(keepsUntilSaved
+        ? {
+          isRecorded: entryRunRecorded(
+            findRunRecord,
+            repoContext.workflowRunRepo,
+          ),
+        }
+        : {}),
+      ...(confirmReplicated !== undefined
+        ? { confirmSaved: () => confirmReplicated() }
+        : {}),
+    };
     const replayPending = async (
       deferred: Set<string>,
       sweep = false,
@@ -9023,6 +10165,7 @@ export const serveCommand = new Command()
         deferred,
         claimAs: pendingRunOwner,
         replayedRuns,
+        ...judgesPending,
         sweep,
         readRemote,
       });
@@ -9037,6 +10180,7 @@ export const serveCommand = new Command()
         configuredCronWorkflows,
         claimAs: pendingRunOwner,
         ownCronOnly: true,
+        ...judgesPending,
         createdBefore,
         signal,
       });
@@ -9134,7 +10278,7 @@ export const serveCommand = new Command()
         }
       } catch (err: unknown) {
         logger.warn(
-          "Continuing interrupted runs failed: {error}. Recover them with 'swamp workflow recover <workflow>'",
+          "Continuing interrupted runs failed: {error}. Recover them with 'swamp workflow recover <workflow> --server <url>'",
           { error: err instanceof Error ? err.message : String(err) },
         );
       }
@@ -9205,6 +10349,9 @@ export const serveCommand = new Command()
       await continueInterruptedAtLead("boot");
       // after the replay, so a replayed run queues ahead of a catch-up
       scheduler.current()?.startCatchUp();
+      lifecycleTimers?.queueLead();
+      lifecycleTriggers?.queueLead();
+      eventSources.lead();
     }
     scheduler.markBootReplayed();
 
@@ -9335,7 +10482,7 @@ export const serveCommand = new Command()
         step: () => Promise<void>,
       ) => {
         try {
-          await step();
+          await withLeadStepSpan(what, step);
         } catch (error) {
           logger.warn`Taking the lead: ${what} failed: ${error}`;
         }
@@ -9351,8 +10498,32 @@ export const serveCommand = new Command()
         reloadDelegations: () => delegationDirectory.reload(),
         checkConfig: () => configPoller?.pollNow(),
         isFollower: () => connectionCtx.followerGate?.role === "follower",
+        standing: () =>
+          connectionCtx.followerGate?.role === "follower"
+            ? v3ReadModelStanding(resolvedRepoDir, location)
+            : undefined,
+        releases: {
+          leaderFence: () => connectionCtx.followerGate?.leader()?.fence,
+          narrowRelease: () => policySnapshotLoader.narrowRelease(),
+          applyRelease: async () => {
+            const content = await repoContext.unifiedDataRepo.getContent(
+              POLICY_RELEASE_MODEL_TYPE,
+              POLICY_RELEASE_ID,
+              POLICY_RELEASE_DATA_NAME,
+            );
+            if (content === null) {
+              throw new Error("no policy release is stored");
+            }
+            await policySnapshotLoader.applyRelease(
+              PolicyRelease.parse(
+                JSON.parse(new TextDecoder().decode(content)),
+              ),
+            );
+          },
+        },
       });
       connectionCtx.commitFeed = followerPolicy.commitFeed;
+      connectionCtx.peerFeedFollowers = { count: 0 };
       serveCommitEffects = followerPolicy.effects;
       serveCommitEffects.start();
       // A follower follows the leader's commit feed, with the team's peer
@@ -9387,7 +10558,10 @@ export const serveCommand = new Command()
         ...(leaderAddress !== undefined ? { address: leaderAddress } : {}),
         ...(followerFeed !== undefined ? { feed: followerFeed } : {}),
         ...(leaderLink !== undefined
-          ? { abortForwards: () => leaderLink.abortForwards() }
+          ? {
+            abortForwards: () => leaderLink.abortForwards(),
+            leaderNamed: (id: string) => leaderLink.leaderNamed(id),
+          }
           : {}),
         ...(teamPeerKey !== undefined
           ? {
@@ -9406,10 +10580,12 @@ export const serveCommand = new Command()
             onV3LeaseLost((path) => {
               if (path === resolve(location.path)) listener();
             }),
-          take: () =>
+          take: (followSignal) =>
             holdV3Writer(location, resolvedRepoDir, {
               retakeLost: true,
               follow: true,
+              ...(followSignal === undefined ? {} : { followSignal }),
+              abandonFollowAfterMs: FOLLOW_HUNG_AFTER_MS,
               ownerCheck: { as: "serve", address: ownerAddress },
               ttlMs: SERVE_WRITER_LEASE_TTL_MS,
             }),
@@ -9419,7 +10595,13 @@ export const serveCommand = new Command()
           await refreshV3FollowerCopy(resolvedRepoDir, location, signal);
           serveCommitEffects?.poke();
         },
+        copyTrails: () => v3FollowerCopyTrails(resolvedRepoDir, location),
         onLead: async (stopped) => {
+          // a leader never folds a head base, nor waits on a fold's copy in flight
+          if (serveHeadBase !== undefined) {
+            clearInterval(serveHeadBase.timer);
+            serveHeadBase.driver.abandon();
+          }
           if (bootLead) {
             bootLead = false;
             return;
@@ -9439,15 +10621,18 @@ export const serveCommand = new Command()
             },
           );
           if (stopped()) return;
-          v3Maintenance?.start();
-          v3Replication ??= startV3ReplicationUpkeep(
-            resolvedRepoDir,
-            location,
-          );
+          // armed detached so the leader's timers never join the takeover's trace
+          runDetached(() => {
+            v3Maintenance?.start(openV3DatastoreAt(resolvedRepoDir, location));
+            v3Replication ??= startV3ReplicationUpkeep(
+              resolvedRepoDir,
+              location,
+            );
+          });
           // Before any lease request or commit is taken as leader.
-          await adoptKeptLeases(location);
+          await adoptKeptLeases(location, true);
           leaderWorkStarted = true;
-          for (const start of leaderStarts.splice(0)) start();
+          for (const start of leaderStarts.splice(0)) runDetached(start);
           await leaderStep(
             "settling the runs left running",
             async () =>
@@ -9464,14 +10649,26 @@ export const serveCommand = new Command()
             "continuing interrupted runs",
             () => continueInterruptedAtLead("lead"),
           );
-          await leaderStep(
-            "applying the grant config",
-            applyGrantConfigAtLead,
-          );
+          // a takeover releases held changes, as a restart does: a follower's
+          // policy was the old leader's release, not the latest grants
+          await applyGrantConfigThenBuildPolicy({
+            applyGrantConfig: applyGrantConfigAtLead,
+            loader: policySnapshotLoader,
+            step: leaderStep,
+          });
         },
         // as the leader, so its writes and fire claims are not refused, and
         // after the grant config, which authorizes the catch-up run
-        onLed: () => scheduler.atLead(),
+        onLed: async () => {
+          // a new fence: followers wait for this leader's own release
+          policyReleasePublisher?.offer(policySnapshotLoader.release());
+          await scheduler.atLead();
+          lifecycleTimers?.queueLead();
+          lifecycleTriggers?.queueLead();
+          eventSources.lead();
+          // this node's allowlist may be narrower than the last leader's
+          await applyMcpOAuthPolicy();
+        },
         // a node that lost the lead stops as a shutdown does, leaving queued
         // webhook runs pending for the leader and exiting 75 so its supervisor
         // restarts it as a follower; runs outside the leadership tick
@@ -9481,22 +10678,78 @@ export const serveCommand = new Command()
         },
       });
       serveLeadership = leadership;
+      if (followerFeed !== undefined && headBaseOffered) {
+        const foldDir = join(
+          v3CopyDirAt(resolvedRepoDir, location),
+          HEAD_BASE_FOLD_DIR,
+        );
+        await Deno.remove(foldDir, { recursive: true }).catch(() => {});
+        const datastore = v3DatastoreFor(resolvedRepoDir, location);
+        const driver = new HeadBaseDriver({
+          namespace: datastore.namespace,
+          copy: () => datastore.commitStore,
+          bound: () => connectionCtx.commitFeed?.bound(),
+          offering: () =>
+            leadership.role === "follower" &&
+            connectionCtx.followerGate?.isStale() === false,
+          folder: () => new InProcessFolder(foldDir, datastore.namespace),
+          removeGeneration: removeFoldGeneration,
+        });
+        const refresh = new AbortController();
+        serveHeadBase = {
+          driver,
+          timer: setInterval(() => {
+            // a failure is the driver's to say and back off from; only a stop ends here
+            driver.refresh(refresh.signal).catch(() => {});
+          }, HEAD_BASE_TICK_MS),
+        };
+      }
+      // a leader that cannot commit steps down as a lost lead does
+      const commitHealth = wireLeaderCommitHealth({
+        datastorePath: resolve(location.path),
+        leads: () => leadership.role === "leader",
+        onCommitOutcome: onV3CommitOutcome,
+        stopRenewal: () => stopV3WriterRenewal(location.path),
+        // the volume the leader's copy, and its sidecar's files, are written on
+        probe: () => probeStorage(v3CopyDirAt(resolvedRepoDir, location)),
+        stepDown: async () => {
+          Deno.exitCode = 75;
+          await startShutdown();
+        },
+      });
+      connectionCtx.commitHealth = commitHealth.port;
+      stopCommitHealth = () => commitHealth.stop();
       markRefreshed = () => leadership.markRefreshed();
-      connectionCtx.followerGate = followerPolicy.gate(leadership);
+      connectionCtx.followerGate = replayAwareGate(
+        followerPolicy.gate(leadership),
+        admission,
+      );
       enableV3ServeTeamMode(
         location.path,
         () => leadership.leader(),
       );
+      // once per store, off this thread: the lease keeps renewing meanwhile
+      await ensureV3BaseFilesOwnerIndexAt(resolvedRepoDir, location);
       await leadership.start(v3Follows ? "follower" : "writer");
+      if (leadership.role === "follower") {
+        if (!shuttingDown) {
+          v3Maintenance?.startFollowing(() =>
+            openV3DatastoreAt(resolvedRepoDir, location)
+          );
+        }
+        // boot read the latest grants; the leader's release replaces them
+        await followerPolicy.effects.adoptLeaderRelease().catch((error) => {
+          logger.warn`Enforcing the leader's policy release failed: ${error}`;
+        });
+      }
     }
 
     if (controlPlaneStore?.putIfAbsent) {
       const FIRE_RECORD_REAP_INTERVAL_MS = 10 * 60 * 1000;
-      const FIRE_RECORD_TTL_MS = 4 * 60 * 60 * 1000;
       const reapFireRecords = async () => {
         try {
           const keys = await controlPlaneStore!.list("fire-records/");
-          const cutoff = Date.now() - FIRE_RECORD_TTL_MS;
+          const cutoff = Date.now() - FIRE_CLAIM_TTL_MS;
           for (const key of keys) {
             const segments = key.split("/");
             if (segments.length < 3) continue;
@@ -9526,6 +10779,27 @@ export const serveCommand = new Command()
       );
       Deno.unrefTimer(reaperTimer);
     }
+
+    const DELIVERY_CLAIM_REAP_INTERVAL_MS = 10 * 60 * 1000;
+    // claims expire when read, so a pass that is skipped or late refuses nothing
+    let reapingDeliveryClaims = false;
+    const deliveryClaimTimer = runDetached(() =>
+      setInterval(() => {
+        if (
+          reapingDeliveryClaims || !leadsScheduledFires() ||
+          !webhookService.rejectsRepeats()
+        ) return;
+        reapingDeliveryClaims = true;
+        reapWebhookDeliveryClaims(controlPlaneStore)
+          .catch((error: unknown) => {
+            logger.warn`Webhook delivery claim reaper failed: ${error}`;
+          })
+          .finally(() => {
+            reapingDeliveryClaims = false;
+          });
+      }, DELIVERY_CLAIM_REAP_INTERVAL_MS)
+    );
+    Deno.unrefTimer(deliveryClaimTimer);
 
     // a daemon reaches the CLI's teardown flush only at process exit, so this
     // loop flushes meanwhile; no context means telemetry is disabled for this
@@ -9589,9 +10863,6 @@ export const serveCommand = new Command()
 
     {
       const libCtx = libSwampContextForRepo(repoContext);
-      const listDeps = createWorkerListDeps(
-        repoContext.dataQueryService,
-      );
       const runDeps = await createWorkerModelRunDeps(
         repoDir,
         repoContext,
@@ -9605,52 +10876,35 @@ export const serveCommand = new Command()
       );
 
       const buildPruneDeps = (): WorkerPruneDeps => ({
-        listWorkers: async () => {
-          const records = await repoContext.dataQueryService.query(
-            workerGcListPredicate(repoContext.unifiedDataRepo.namespace),
-            { loadAttributes: true },
-          ) as DataRecord[];
-          return records.flatMap((r) => {
-            const parsed = WorkerStateSchema.safeParse(r.attributes);
-            if (!parsed.success) return [];
-            const s = parsed.data;
-            return [{
-              name: s.name,
-              definitionName: `worker-${s.name}`,
-              status: s.status,
-              tokenName: s.tokenName,
-              disconnectedAt: s.disconnectedAt,
-            }];
-          });
-        },
-        listTokens: async () => {
-          const tokens: WorkerPruneDeps extends
-            { listTokens(): Promise<infer R> } ? R : never = [];
-          await consumeStream(
-            workerTokenList(libCtx, listDeps),
-            withDefaults({
-              completed: (
-                e: {
-                  data: {
-                    tokens: Array<
-                      { name: string; bindings: Array<{ machineId: string }> }
-                    >;
-                  };
-                },
-              ) => {
-                for (const t of e.data.tokens) {
-                  tokens.push({ name: t.name, bindings: t.bindings });
-                }
-              },
-            }),
-          );
-          return tokens;
-        },
-        deleteWorker: (definitionName) =>
+        ...createWorkerPruneListing(
+          repoContext.dataQueryService,
+          repoContext.unifiedDataRepo.namespace,
+          libCtx,
+        ),
+        deleteWorker: (definitionId, definitionName) =>
           modelDelete(libCtx, deleteDeps, {
-            modelIdOrName: definitionName,
+            modelIdOrName: definitionId,
+            byId: true,
+            expectedName: definitionName,
             force: true,
           }),
+        findDefinitionId: async (definitionName) =>
+          (await repoContext.definitionRepo.findByName(
+            WORKER_MODEL_TYPE,
+            definitionName,
+          ))?.id ?? null,
+        deleteOrphanRecord: (definitionId) =>
+          runInRootUnitOfWork(
+            repoContext,
+            { flush: undefined },
+            () =>
+              repoContext.unifiedDataRepo.delete(
+                WORKER_MODEL_TYPE,
+                definitionId,
+                WORKER_STATE_DATA_NAME,
+              ),
+          ),
+        isLive: (name) => workerGateway.worker(name) !== null,
         pruneBindings: (tokenName, machineIds) =>
           modelMethodRun(libCtx, runDeps, {
             modelIdOrName: tokenName,
@@ -9677,6 +10931,22 @@ export const serveCommand = new Command()
       const gcSyncNamespace = isCustomDatastoreConfig(datastoreConfig)
         ? datastoreConfig.namespace
         : undefined;
+      // a backfill only adds rows, so a row whose file a push removed for a
+      // peer's delete stays until dropped here
+      const dropVanishedCatalogRows = (
+        rows: readonly VanishedRecordRow[],
+      ): void => {
+        const namespace = repoContext.unifiedDataRepo.namespace;
+        const key = (type: string, modelId: string, name: string) =>
+          JSON.stringify([type, modelId, name]);
+        const gone = new Set(
+          rows.map((r) => key(r.modelType.normalized, r.modelId, r.name)),
+        );
+        repoContext.catalogStore.clearRows((row) =>
+          row.namespace === namespace &&
+          gone.has(key(row.type_normalized, row.model_id, row.data_name))
+        );
+      };
       workerGcService = new WorkerGcService({
         intervalMs: DEFAULT_WORKER_GC_INTERVAL_MS,
         initialDelayMs: DEFAULT_WORKER_GC_INITIAL_DELAY_MS,
@@ -9700,7 +10970,19 @@ export const serveCommand = new Command()
               listWorkerTokenNames: createWorkerTokenNameQuery(
                 repoContext.dataQueryService,
                 repoContext.unifiedDataRepo.namespace,
+                {
+                  repo: repoContext.unifiedDataRepo,
+                  onVanished: (modelIds) =>
+                    dropVanishedCatalogRows(
+                      modelIds.map((modelId) => ({
+                        modelType: WORKER_MODEL_TYPE,
+                        modelId,
+                        name: WORKER_STATE_DATA_NAME,
+                      })),
+                    ),
+                },
               ),
+              dropVanishedRows: dropVanishedCatalogRows,
               repo: repoContext.unifiedDataRepo,
               markDirty: repoContext.markDirty,
               syncService,
@@ -9735,8 +11017,10 @@ export const serveCommand = new Command()
       workerGcService.start();
     }
 
-    // applies garbageCollection hourly when automatic is on; the policy is read
-    // every tick so toggling it needs no restart
+    // applies garbageCollection hourly when automatic is on, and declared version
+    // limits even when it is off; the policy is read every tick so toggling it
+    // needs no restart
+    const declaredLimitScan: DeclaredLimitScan = {};
     retentionGcService = new RetentionGcService({
       intervalMs: DEFAULT_RETENTION_GC_INTERVAL_MS,
       initialDelayMs: DEFAULT_RETENTION_GC_INITIAL_DELAY_MS,
@@ -9749,10 +11033,13 @@ export const serveCommand = new Command()
             RepoPath.create(resolvedRepoDir),
           ))?.garbageCollection,
         ),
+      hasRunOverrides: async () =>
+        (await loadRunRetentionOverrides(repoContext.workflowRepo)).declaresAny,
       runPass: (policy, control) =>
         runRepoRetention(
           {
             repoDir: resolvedRepoDir,
+            workflowRepo: repoContext.workflowRepo,
             datastoreResolver: repoDatastoreResolver,
             markDirty: repoContext.markDirty,
             signalWaits: repoContext.signalWaits,
@@ -9763,25 +11050,37 @@ export const serveCommand = new Command()
               workflowRunRepo: repoContext.workflowRunRepo,
             },
             watermarks: repoContext.retentionWatermarks,
+            declaredLimitScan,
+            tryLockBehavior: (modelType, modelId) =>
+              tryAcquireModelLock(
+                datastoreConfig,
+                { modelType, modelId },
+                resolvedRepoDir,
+                repoContext.catalogStore,
+              ),
             autoDefinitions: serveAutoDefinitionRetentionSources(
               repoContext,
               datastoreConfig,
             ),
             // The gate is taken per batch, never for the whole pass, so
             // handler mutations and worker writes wait one batch at most.
-            runBatch: (fn) =>
-              withSyncGate(
-                syncGate,
-                () =>
-                  runInRootUnitOfWork(
-                    repoContext,
-                    { flush: () => pushChangedToRemote(connectionCtx) },
-                    fn,
-                  ),
-              ),
+            runBatch: serveRetentionBatch({
+              gated: (fn) => withSyncGate(syncGate, fn),
+              unit: (fn) =>
+                runInRootUnitOfWork(
+                  repoContext,
+                  { flush: () => pushChangedToRemote(connectionCtx) },
+                  fn,
+                ),
+              v3: () =>
+                v3Location === undefined
+                  ? undefined
+                  : v3DatastoreFor(resolvedRepoDir, v3Location),
+            }),
             afterPass: async () => {
               repoContext.catalogStore.checkpoint();
               if (
+                policy.appliesCutoffs &&
                 v3Maintenance && v3Location !== undefined &&
                 !control.isStopping()
               ) {
@@ -9802,6 +11101,7 @@ export const serveCommand = new Command()
           },
           {
             policy,
+            kinds: control.kinds,
             isStopping: control.isStopping,
             budgetMs: control.budgetMs,
             // Busy: every run slot taken, or a manual gc waiting for the
@@ -9912,6 +11212,10 @@ export const serveCommand = new Command()
     ): ContinuationSweepService => {
       // Built once, outside the pass: it remembers when it last swept.
       const sweepHeldSignalsWhenDue = heldSignalSweeper();
+      const sweepSignalStartsWhenDue = signalStartSweeper(undefined, {
+        ownerAlive: sweepOwnerAlive,
+        recheckMs: staleTtlMs ?? DEFAULT_STALE_TTL_MS,
+      });
       return new ContinuationSweepService({
         get intervalMs() {
           return liveIntervals.continuationSweepMs;
@@ -9936,13 +11240,23 @@ export const serveCommand = new Command()
             isStopping,
             signal,
           });
+          // runs continued here keep a trace of their own, not the sweep's
           if (!isStopping() && pendingInterrupted.size > 0) {
-            await continueInterruptedAtLead("sweep", [
-              ...pendingInterrupted.values(),
-            ]);
+            await runDetached(() =>
+              continueInterruptedAtLead("sweep", [
+                ...pendingInterrupted.values(),
+              ])
+            );
           }
-          if (!isStopping()) await continueParkedAfterBoot();
+          if (!isStopping()) await runDetached(continueParkedAfterBoot);
           if (!isStopping()) await sweepHeldSignalsWhenDue(connectionCtx);
+          if (!isStopping()) {
+            await sweepSignalStartsWhenDue(
+              connectionCtx,
+              undefined,
+              isStopping,
+            );
+          }
           return result;
         },
       });
@@ -10005,6 +11319,9 @@ export const serveCommand = new Command()
           ),
       });
     }
+    // before listening, so a serve restarted with a narrower allowlist never
+    // answers an existing sign-in with the wider ceiling
+    if (!shuttingDown && !isFollowing()) await applyMcpOAuthPolicy();
     if (!shuttingDown) {
       try {
         server ??= listen();
@@ -10020,16 +11337,20 @@ export const serveCommand = new Command()
     if (!shuttingDown) {
       isReady = true;
       logger.info("Startup complete — /ready is now serving 200");
+      // joins and checks in in the background; serve never waits on its hub
+      federationMember?.service.start();
+      hostedRepoReporter?.start();
     }
 
     runIndexWarmup.start();
     eventLoopLag.start();
+    heapPressure.start();
 
     await server?.finished;
     // a failed shutdown exits the process, so it never returns here
     await shutdownRun.started;
 
-    repoContext.catalogStore.close();
+    closeServeCatalog(repoContext.catalogStore, v3Location !== undefined);
   })
   .command("reload", reloadCommand)
   .command("check-config", checkConfigCommand)

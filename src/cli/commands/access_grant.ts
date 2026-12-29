@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { AccessGrantListReplySchema } from "../../serve/reply_schemas.ts";
 import type { Action } from "../../domain/access/action.ts";
 import { Command } from "@cliffy/command";
 import { groupCommandAction } from "../group_action.ts";
@@ -448,6 +449,7 @@ const accessGrantListCommand = new Command()
               : undefined,
           },
         },
+        AccessGrantListReplySchema,
       );
       const grants: Grant[] = [];
       for (const raw of response.grants) {
@@ -544,6 +546,7 @@ const accessGrantRevokeCommand = new Command()
       const response = await requestServerResponse<AccessGrantListResponse>(
         { server, ...(token ? { token } : {}) },
         { type: "access.grant.list" },
+        AccessGrantListReplySchema,
       );
       const allGrants: { grant: Grant; instanceName: string }[] = [];
       for (const raw of response.grants) {

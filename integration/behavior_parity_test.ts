@@ -41,6 +41,7 @@ import { createModelCommand } from "../src/cli/commands/model.ts";
 import type { AnyCommand } from "../src/cli/cli_schema.ts";
 import { registerCompletionTypes } from "../src/cli/completion_types.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
+import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { RepoMarkerRepository } from "../src/infrastructure/persistence/repo_marker_repository.ts";
 import { messageFor } from "../src/domain/behavior_wording.ts";
 import { commandSurfaceFromArgs } from "../src/cli/command_surface_args.ts";
@@ -50,7 +51,11 @@ await initializeLogging({});
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const tempDir = await Deno.makeTempDir();
   try {
-    await fn(tempDir);
+    // a search resolves every workspace in the registry, so never the developer's own
+    await withMockedEnv(
+      { SWAMP_CONFIG_DIR: join(tempDir, "config") },
+      () => fn(tempDir),
+    );
   } finally {
     if (Deno.build.os === "windows") {
       await Deno.remove(tempDir, { recursive: true }).catch(() => {});

@@ -21,6 +21,8 @@ import { assertEquals } from "@std/assert";
 import {
   activeRunIds,
   activeRunsKey,
+  approvalsRefetchNeeded,
+  approvalsTriggerOf,
   resumeStateFor,
   shouldRefetchRuns,
 } from "./resume_state.ts";
@@ -105,4 +107,86 @@ Deno.test("shouldRefetchRuns: no refetch when nothing changed", () => {
     false,
   );
   assertEquals(shouldRefetchRuns("", undefined, []), false);
+});
+
+Deno.test("approvalsRefetchNeeded: a run start or stop that touches no gate needs no listing", () => {
+  const rows = [
+    { runId: "gated", status: "suspended" },
+    { runId: "busy", status: "running" },
+  ];
+  const before = approvalsTriggerOf(rows, [{ runId: "busy" }], ["gated"]);
+  const after = approvalsTriggerOf(
+    [...rows, { runId: "new", status: "running" }],
+    [{ runId: "busy" }, { runId: "new" }],
+    ["gated"],
+  );
+  assertEquals(approvalsRefetchNeeded(before, after), false);
+});
+
+Deno.test("approvalsRefetchNeeded: a run suspending or leaving suspension in the rows needs the listing", () => {
+  const before = approvalsTriggerOf(
+    [{ runId: "a", status: "running" }],
+    undefined,
+    [],
+  );
+  const suspended = approvalsTriggerOf(
+    [{ runId: "a", status: "suspended" }],
+    undefined,
+    [],
+  );
+  assertEquals(approvalsRefetchNeeded(before, suspended), true);
+  assertEquals(approvalsRefetchNeeded(suspended, before), true);
+  assertEquals(
+    approvalsRefetchNeeded(suspended, approvalsTriggerOf([], undefined, [])),
+    true,
+  );
+});
+
+Deno.test("approvalsRefetchNeeded: a listed run serve starts driving needs the listing once, and its leaving the listing does not", () => {
+  const listed = approvalsTriggerOf([], undefined, ["old-gate"]);
+  const resumed = approvalsTriggerOf([], [{ runId: "old-gate" }], [
+    "old-gate",
+  ]);
+  assertEquals(approvalsRefetchNeeded(listed, resumed), true);
+  assertEquals(approvalsRefetchNeeded(resumed, resumed), false);
+  const dropped = approvalsTriggerOf([], [{ runId: "old-gate" }], []);
+  assertEquals(approvalsRefetchNeeded(resumed, dropped), false);
+});
+
+Deno.test("approvalsRefetchNeeded: a run outside a capped search that stops needs the listing", () => {
+  const rows = [{ runId: "newest", status: "succeeded" }];
+  const driving = approvalsTriggerOf(rows, [{ runId: "old" }], [], true);
+  const stopped = approvalsTriggerOf(rows, [], [], true);
+  assertEquals(approvalsRefetchNeeded(driving, stopped), true);
+  assertEquals(approvalsRefetchNeeded(stopped, stopped), false);
+});
+
+Deno.test("approvalsRefetchNeeded: a run in the search, or any run when the search is not capped, stops without a listing", () => {
+  const rows = [{ runId: "shown", status: "running" }];
+  assertEquals(
+    approvalsRefetchNeeded(
+      approvalsTriggerOf(rows, [{ runId: "shown" }], [], true),
+      approvalsTriggerOf(rows, [], [], true),
+    ),
+    false,
+  );
+  assertEquals(
+    approvalsRefetchNeeded(
+      approvalsTriggerOf([], [{ runId: "old" }], []),
+      approvalsTriggerOf([], [], []),
+    ),
+    false,
+  );
+});
+
+Deno.test("approvalsRefetchNeeded: a run that leaves a gate and stops at the next one between two run searches needs the listing", () => {
+  const rows = [{ runId: "x", status: "suspended" }];
+  const atFirstGate = approvalsTriggerOf(rows, undefined, ["x"]);
+  const driven = approvalsTriggerOf(rows, [{ runId: "x" }], ["x"]);
+  assertEquals(approvalsRefetchNeeded(atFirstGate, driven), true);
+  const resumed = approvalsTriggerOf(rows, [{ runId: "x" }], []);
+  assertEquals(approvalsRefetchNeeded(driven, resumed), false);
+  const atSecondGate = approvalsTriggerOf(rows, undefined, []);
+  assertEquals(atSecondGate.suspended, resumed.suspended);
+  assertEquals(approvalsRefetchNeeded(resumed, atSecondGate), true);
 });

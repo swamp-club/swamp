@@ -63,6 +63,45 @@ function suspendedOn(
   };
 }
 
+function guardSkipped(
+  skipReason: NonNullable<
+    WorkflowRunView["jobs"][number]["steps"][number]["skipReason"]
+  >,
+): WorkflowRunView {
+  return {
+    id: "run-1",
+    workflowId: "wf-1",
+    workflowName: "release",
+    status: "succeeded",
+    jobs: [{
+      name: "main",
+      status: "succeeded",
+      steps: [{ name: "respond", status: "skipped", skipReason }],
+    }],
+  };
+}
+
+Deno.test("renderWorkflowRunDisplay: a guard skip shows what the guard returned", () => {
+  const output = captureOutput(() =>
+    renderWorkflowRunDisplay(
+      guardSkipped({ kind: "guarded", expression: "x < 0.5", result: true }),
+      "log",
+    )
+  );
+  assertStringIncludes(output, "-> skipped (guard: x < 0.5 → true)");
+});
+
+Deno.test("renderWorkflowRunDisplay: a guard skip recorded without a result shows only the expression", () => {
+  const output = captureOutput(() =>
+    renderWorkflowRunDisplay(
+      guardSkipped({ kind: "guarded", expression: "x < 0.5" }),
+      "log",
+    )
+  );
+  assertStringIncludes(output, "-> skipped (guard: x < 0.5)");
+  assertEquals(output.includes("→"), false);
+});
+
 Deno.test("renderWorkflowRunDisplay: a step waiting on an open wait shows the wait ID and deadline", () => {
   const output = captureOutput(() =>
     renderWorkflowRunDisplay(
@@ -250,6 +289,32 @@ Deno.test("renderWorkflowRunDisplay: a decision names the client it came through
     )
   );
   assertStringIncludes(rejected, "by user:bob via integration:ops-slack at");
+});
+
+Deno.test("renderWorkflowRunDisplay: an approved step shows its reason, escaped", () => {
+  const output = captureOutput(() =>
+    renderWorkflowRunDisplay(
+      decided({
+        status: "approved",
+        approvedBy: "user:bob",
+        approvedAt: "2026-11-05T14:03:00.000Z",
+        reason: "ship it\x1b[31m\nforged",
+      }),
+      "log",
+    )
+  );
+  assertStringIncludes(output, "      Reason: ship it\\x1b[31m\\x0aforged");
+  const none = captureOutput(() =>
+    renderWorkflowRunDisplay(
+      decided({
+        status: "approved",
+        approvedBy: "user:bob",
+        approvedAt: "2026-11-05T14:03:00.000Z",
+      }),
+      "log",
+    )
+  );
+  assertEquals(none.includes("Reason:"), false);
 });
 
 Deno.test("renderWorkflowRunDisplay: a decision with no client reads as before", () => {
@@ -526,4 +591,213 @@ Deno.test("renderWorkflowRunDisplay: json mode carries the inherited placement",
     renderWorkflowRunDisplay(childRun(inherited), "json")
   );
   assertEquals(JSON.parse(output).inheritedPlacement, inherited);
+});
+
+function fanOutView(
+  fanOut?: NonNullable<WorkflowRunView["jobs"][number]["fanOut"]>,
+): WorkflowRunView {
+  return {
+    id: "run-1",
+    workflowId: "wf-1",
+    workflowName: "fleet",
+    status: "failed",
+    jobs: [{
+      name: "patch",
+      status: "failed",
+      steps: [{ name: "apply[a]", status: "failed", error: "boom" }],
+      ...(fanOut !== undefined ? { fanOut } : {}),
+    }],
+  };
+}
+
+const FAN_OUT = {
+  selector: { labels: { role: "web" } },
+  policy: { offline: "wait", minWorkers: 1 },
+  plannedLanes: 3,
+  batches: [["a"], ["b", "c"]],
+  budget: { allowed: 0, used: 1 },
+  members: [
+    {
+      worker: "a",
+      disposition: "dispatch",
+      batch: 0,
+      lane: "failed" as const,
+      failedSteps: [{ step: "apply[a]", error: "boom" }],
+      assertions: [{
+        step: "verify[a]",
+        severity: "high",
+        message: "health was red",
+      }],
+    },
+    {
+      worker: "b",
+      disposition: "waiting",
+      reason: "disconnected",
+      batch: 1,
+      lane: "held" as const,
+    },
+    { worker: "c", disposition: "dispatch", batch: 1, lane: "held" as const },
+    { worker: "d", disposition: "excluded", reason: "draining" },
+  ],
+  halts: [
+    {
+      reason: "budget" as const,
+      batch: 0,
+      maxFailures: 0,
+      failed: ["a"],
+      held: ["b", "c"],
+    },
+    { reason: "gate_rejected" as const, gate: "canary" as const, held: ["b"] },
+  ],
+  gates: [
+    {
+      kind: "plan" as const,
+      step: "patch[approve-plan]",
+      status: "approved" as const,
+      approval: {
+        status: "approved" as const,
+        approvedBy: "user:u-1",
+        approvedByUsername: "ops",
+        approvedAt: "2026-01-01T00:00:30.000Z",
+      },
+    },
+    {
+      kind: "canary" as const,
+      step: "patch[approve-canary]",
+      status: "rejected" as const,
+      approval: {
+        status: "rejected" as const,
+        rejectedBy: "user-2",
+        rejectedAt: "2026-01-01T00:02:00.000Z",
+        reason: "canary red",
+      },
+    },
+  ],
+  resume: {
+    at: "2026-01-01T00:01:00.000Z",
+    rerun: ["b", "c"],
+    kept: ["a"],
+  },
+};
+
+Deno.test("renderWorkflowRunDisplay: a fan-out job shows its selector, policy, batches, members, gates, halts and latest resume", () => {
+  const output = captureOutput(() =>
+    renderWorkflowRunDisplay(fanOutView(FAN_OUT), "log")
+  );
+  for (
+    const line of [
+      "    Fan-out: role=web; offline wait, minWorkers 1",
+      "      Planned lanes: 3; budget: 1 used, 0 failed lane(s) allowed",
+      "      Batch 1: a",
+      "      Batch 2: b, c",
+      "        a: dispatch, batch 1, failed",
+      "          failed apply[a]: boom",
+      "          assertion verify[a] (high): health was red",
+      "        b: waiting (disconnected), batch 2, held",
+      "        d: excluded (draining), no lane",
+      "        plan: approved by user:ops at 2026-01-01 00:00:30 UTC",
+      "        canary: rejected by user-2 at 2026-01-01 00:02:00 UTC",
+      "          Reason: canary red",
+      "        attempt 1: budget spent in batch 1 (0 failed lane(s) allowed); failed a; held b, c",
+      "        canary gate rejected: held b",
+      "      Latest resume at 2026-01-01 00:01:00 UTC: rerun b, c; kept a",
+    ]
+  ) assertStringIncludes(output, line);
+});
+
+Deno.test("renderWorkflowRunDisplay: a fan-out view escapes worker names, labels and errors, and says what the record lacks", () => {
+  const output = captureOutput(() =>
+    renderWorkflowRunDisplay(
+      fanOutView({
+        ...FAN_OUT,
+        selector: { labels: { "ro\u001b[2Jle": "w\neb" } },
+        policy: undefined,
+        members: [{
+          worker: "a\u001b[31m",
+          disposition: "dispatch",
+          batch: 0,
+          lane: "failed",
+          failedSteps: [{ step: "apply[a]", error: "line1\nforged line" }],
+        }],
+        halts: [],
+        gates: [],
+        resume: undefined,
+      }),
+      "log",
+    )
+  );
+  assertEquals(output.includes("\u001b"), false);
+  assertEquals(output.includes("\nforged line"), false);
+  assertStringIncludes(output, "policy not recorded");
+});
+
+Deno.test("renderWorkflowRunDisplay: a run without a fan-out view prints exactly as before, in log and json", () => {
+  const plain = fanOutView();
+  assertEquals(
+    captureOutput(() => renderWorkflowRunDisplay(plain, "log")),
+    [
+      "Workflow: fleet (Run ID: run-1)",
+      "  ✗ patch",
+      "    ✗ apply[a]",
+      "      -> boom",
+      "Result: FAILED",
+    ].join("\n"),
+  );
+  assertEquals(
+    JSON.parse(captureOutput(() => renderWorkflowRunDisplay(plain, "json"))),
+    plain,
+  );
+});
+
+Deno.test("renderWorkflowRunDisplay: a step error and a rejection reason cannot drive the terminal, and the error keeps its line breaks", () => {
+  const output = captureOutput(() =>
+    renderWorkflowRunDisplay({
+      id: "run-1",
+      workflowId: "wf-1",
+      workflowName: "fleet",
+      status: "failed",
+      jobs: [{
+        name: "main",
+        status: "failed",
+        steps: [
+          {
+            name: "apply",
+            status: "failed",
+            error: "worker said \u001b[2Jcleared\nsecond line",
+          },
+          {
+            name: "gate",
+            status: "failed",
+            approval: {
+              status: "rejected",
+              rejectedBy: "user-2",
+              rejectedAt: "2026-01-01T00:02:00.000Z",
+              reason: "no\u001b[31m\nforged",
+            },
+          },
+        ],
+      }],
+    }, "log")
+  );
+  assertEquals(output.includes("\u001b"), false);
+  assertStringIncludes(output, "-> worker said \\x1b[2Jcleared\nsecond line");
+  assertStringIncludes(output, "Reason: no\\x1b[31m\\x0aforged");
+});
+
+Deno.test("renderWorkflowRunDisplay: a waiting step whose wait has a scope shows it beside the key, with control characters escaped", () => {
+  const output = captureOutput(() =>
+    renderWorkflowRunDisplay(
+      suspendedOn({
+        id: WAIT_ID,
+        deadline: DEADLINE,
+        key: "approved",
+        scope: "CHG-1\x1b[2J",
+      }),
+      "log",
+    )
+  );
+  assertStringIncludes(
+    output,
+    `waiting for signal ${WAIT_ID} (key approved, scope CHG-1\\x1b[2J) until ${DEADLINE}`,
+  );
 });

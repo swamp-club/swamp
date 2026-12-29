@@ -70,9 +70,11 @@ const CATEGORIES: Record<string, Category> = {
   "model.method.describe": "resource",
   "model.get": "resource",
   "model.delete": "resource",
+  "model.lifecycle.set": "resource",
   "model.edit": "resource",
   "data.get": "resource",
   "data.versions": "resource",
+  "model.lifecycle.history": "resource",
   "data.delete": "resource",
   "data.rename": "resource",
   "workflow.run": "resource",
@@ -93,6 +95,7 @@ const CATEGORIES: Record<string, Category> = {
   "workflow.schedule.resume": "resource",
   "workflow.approve": "resource",
   "workflow.reject": "resource",
+  "workflow.recover": "resource",
   "workflow.resume": "resource",
   "workflow.cancel": "resource",
   // by ID it names a wait, not a workflow, so serve_id_deny_conformance has no
@@ -105,6 +108,7 @@ const CATEGORIES: Record<string, Category> = {
   "model.search": "collection",
   "model.output.search": "collection",
   "model.usage.summary": "collection",
+  "execution.search": "collection",
   "model.method.history.search": "collection",
   "data.list": "collection",
   "data.search": "collection",
@@ -182,6 +186,8 @@ const CATEGORIES: Record<string, Category> = {
   "cluster.instances": "access",
   "datastore.claim": "access",
   "datastore.release": "access",
+  "datastore.history.compact": "access",
+  "datastore.log": "access",
   "datastore.status": "access",
   "doctor.datastores": "access",
   "doctor.extensions": "access",
@@ -192,6 +198,8 @@ const CATEGORIES: Record<string, Category> = {
   "serve.reload": "access",
   "server.version": "access",
   "worker.list": "access",
+  "file.read": "access",
+  "file.list": "access",
   "worker.prune": "access",
   "worker.queue.list": "access",
   "worker.lease.list": "access",
@@ -200,6 +208,15 @@ const CATEGORIES: Record<string, Category> = {
   "worker.token.revoke": "access",
   "worker.token.rotate": "access",
   "worker.token.reveal": "access",
+  "federation.member.list": "access",
+  "federation.member.get": "access",
+  "federation.member.remove": "access",
+  "federation.token.create": "access",
+  "federation.token.list": "access",
+  "federation.token.revoke": "access",
+  "federation.share.list": "access",
+  "federation.share.get": "access",
+  "federation.link.get": "access",
   "worker.verify": "access",
   "workspace.create": "access",
   "workspace.list": "access",
@@ -208,6 +225,8 @@ const CATEGORIES: Record<string, Category> = {
   "workspace.resume": "access",
   "workspace.delete": "access",
   "workspace.sign-in": "access",
+  "workspace.log": "access",
+  "host.get": "access",
 
   "vault.annotate": "vault",
   "vault.create": "vault",
@@ -227,7 +246,12 @@ const CATEGORIES: Record<string, Category> = {
 };
 
 Deno.test("serve condition-fields conformance: every request type is classified", () => {
-  const types = [...serverRequestPayloadFields()].map(([type]) => type).sort();
+  const types = [
+    ...new Set([
+      ...serverRequestPayloadFields({ federationHub: true }).keys(),
+      ...serverRequestPayloadFields({ federationMember: true }).keys(),
+    ]),
+  ].sort();
   assertEquals(
     types.filter((type) => !CATEGORIES[type]),
     [],
@@ -314,6 +338,8 @@ Deno.test("serve condition-fields conformance: collections leave out tag-denied 
         ["model.search", {}, "dev-db"],
         ["model.output.search", {}, "dev-db"],
         ["model.usage.summary", {}, "dev-db"],
+        ["execution.search", { kinds: ["behavior"] }, "dev-db"],
+        ["execution.search", { kinds: ["workflow"] }, "dev-flow"],
         ["model.method.history.search", {}, "dev-db"],
         ["data.search", {}, "dev-db"],
         ["data.query", { predicate: "true" }, "dev-db"],
@@ -787,7 +813,7 @@ Deno.test("serve condition-fields conformance: vault requests are classified und
     CONDITION_FIELDS.vault.map((f) => `${f.name}:${f.role}`),
     ["name:resource", "key:request", "client:request"],
   );
-  const vaultTypes = [...serverRequestPayloadFields()]
+  const vaultTypes = [...serverRequestPayloadFields({ federationHub: true })]
     .map(([type]) => type)
     .filter((type) => type.startsWith("vault.") && type !== "vault.type.search")
     .filter((type) => type !== "vault.audit-trail")

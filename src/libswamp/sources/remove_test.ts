@@ -18,7 +18,11 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
-import { sourceRemove, type SourceRemoveDeps } from "./remove.ts";
+import {
+  catalogPrefixFor,
+  sourceRemove,
+  type SourceRemoveDeps,
+} from "./remove.ts";
 import { createLibSwampContext } from "../context.ts";
 import type { SwampSourcesConfig } from "../../domain/repo/swamp_sources.ts";
 import type { SourceModifyEvent } from "./source_events.ts";
@@ -245,4 +249,14 @@ Deno.test("sourceRemove: does not call removeSkills when no skills installed", a
   };
   await collectEvents(sourceRemove(ctx, deps, "/some/ext"));
   assertEquals(removeSkillsCalled, false);
+});
+
+Deno.test("catalogPrefixFor: a POSIX path ends in a slash so a sibling sharing its name is not matched", () => {
+  assertEquals(catalogPrefixFor("/repo/ext", false), "/repo/ext/");
+  assertEquals(catalogPrefixFor("/repo/ext/", false), "/repo/ext/");
+});
+
+Deno.test("catalogPrefixFor: a Windows path takes the catalog's lowercase, forward-slash form", () => {
+  assertEquals(catalogPrefixFor("C:\\Repo\\Ext", true), "c:/repo/ext/");
+  assertEquals(catalogPrefixFor("C:\\Repo\\Ext\\", true), "c:/repo/ext/");
 });

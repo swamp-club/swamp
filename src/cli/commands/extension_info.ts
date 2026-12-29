@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { ExtensionInfoReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { createContext, type GlobalOptions } from "../context.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
@@ -73,6 +74,7 @@ export const extensionInfoCommand = withRemoteOptions(
           type: "extension.info",
           payload: { extensionName: name },
         },
+        ExtensionInfoReplySchema,
       );
       const verbose = cliCtx.verbosity === "verbose";
       const renderer = createExtensionInfoRenderer(

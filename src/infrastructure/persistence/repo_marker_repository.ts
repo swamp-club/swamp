@@ -21,6 +21,7 @@ import { getConfig, getLogger } from "@logtape/logtape";
 import { parse as parseYaml } from "@std/yaml";
 import { stringify as stringifyYaml } from "@std/yaml/unstable-stringify";
 import { atomicWriteTextFile } from "./atomic_write.ts";
+import { processRuntimeSlot } from "../runtime/process_runtime.ts";
 import type { SwampVersion } from "../../domain/repo/swamp_version.ts";
 import type { RepoPath } from "../../domain/repo/repo_path.ts";
 import { swampMarkerPath } from "./paths.ts";
@@ -37,13 +38,25 @@ import {
 } from "../../domain/data/resource_size_policy.ts";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import { removedDriverFieldMessage } from "../../domain/removed_driver_fields.ts";
+import {
+  checkRepoMarkerKeys,
+  type ExtensionInstallPolicyMode,
+  formatRepoMarkerKeyFinding,
+} from "../../domain/repo/repo_marker_schema.ts";
 
 export type { AiTool };
 
 const logger = getLogger(["swamp", "persistence", "repo-marker"]);
 
-/** Unknown-key warnings already logged, so a marker read many times warns once. */
-const warnedUnknownKeys = new Set<string>();
+/**
+ * shown: warnings already logged, so a marker read many times warns once;
+ * pending: those raised before logging was configured, keyed as shown
+ */
+const markerWarnings = processRuntimeSlot(() => ({
+  shown: new Set<string>(),
+  pending: new Map<string, { path: string; message: string }>(),
+}));
+const MAX_PENDING_WARNINGS = 50;
 
 export type GarbageCollectionConfig = RetentionConfig;
 
@@ -61,6 +74,8 @@ export interface RepoMarkerData {
   datastoresDir?: string;
   reportsDir?: string;
   webhooksDir?: string;
+  auditSinksDir?: string;
+  eventSourcesDir?: string;
   repoId?: string;
   telemetryEndpoint?: string;
   telemetryDisabled?: boolean;
@@ -72,6 +87,7 @@ export interface RepoMarkerData {
   datastore?: DatastoreConfigData;
   trustedCollectives?: string[];
   trustMemberCollectives?: boolean;
+  extensionInstallPolicy?: ExtensionInstallPolicyMode;
   skillMigrationDismissed?: boolean;
   autoGc?: boolean;
   garbageCollection?: GarbageCollectionConfig;
@@ -133,6 +149,12 @@ function validateGarbageCollection(
   }
 }
 
+function warnAboutKeys(data: unknown, path: string): void {
+  for (const finding of checkRepoMarkerKeys(data)) {
+    warnOnce(path, formatRepoMarkerKeyFinding(finding));
+  }
+}
+
 function validateResourceSize(data: RepoMarkerData, path: string): void {
   const { ignored, unknownKeys } = checkResourceSizeConfig(data.resourceSize);
   for (const message of ignored) warnOnce(path, `${message}; ignoring it`);
@@ -150,14 +172,52 @@ export function resourceSizePolicyFromMarker(
 
 /**
  * the CLI reads the marker before logging is configured and a warning then
- * reaches no sink, so it counts as shown only once logging is configured
+ * reaches no sink, so it waits for replayPendingMarkerWarnings
  */
 function warnOnce(path: string, message: string): void {
+  const { shown, pending } = markerWarnings();
   const key = `${path}\0${message}`;
-  if (warnedUnknownKeys.has(key)) return;
-  if (getConfig() === null) return;
-  warnedUnknownKeys.add(key);
+  if (shown.has(key)) return;
+  if (getConfig() === null) {
+    if (pending.size < MAX_PENDING_WARNINGS) {
+      pending.set(key, { path, message });
+    }
+    return;
+  }
+  pending.delete(key);
+  shown.add(key);
   logger.warn`${path}: ${message}`;
+}
+
+/**
+ * logs the warnings marker reads raised before logging was configured; hidden
+ * leaves them for the command's own read of the marker, which warns as before
+ */
+export function replayPendingMarkerWarnings(
+  options: { hidden?: boolean } = {},
+): void {
+  if (options.hidden || getConfig() === null) return;
+  const { pending } = markerWarnings();
+  const queued = [...pending.values()];
+  pending.clear();
+  for (const { path, message } of queued) warnOnce(path, message);
+}
+
+export class EmptyRepoMarkerError extends UserError {
+  constructor(path: string) {
+    super(
+      `${path} holds no settings, so swamp cannot tell which datastore this ` +
+        "repository uses. Restore the file from version control. If you have " +
+        "no copy, 'swamp repo init --force' writes a new one, but it does not " +
+        "reconnect a shared datastore.",
+    );
+    markErrorPaths(this, [path]);
+  }
+}
+
+function holdsSettings(parsed: unknown): parsed is RepoMarkerData {
+  return typeof parsed === "object" && parsed !== null &&
+    !Array.isArray(parsed) && Object.keys(parsed).length > 0;
 }
 
 export class RepoMarkerRepository {
@@ -178,13 +238,15 @@ export class RepoMarkerRepository {
     }
   }
 
+  /** null only when the file is missing: one without settings is refused */
   async read(repoPath: RepoPath): Promise<RepoMarkerData | null> {
     const path = this.getMarkerPath(repoPath);
     try {
       const content = await Deno.readTextFile(path);
-      const data = parseYaml(content) as RepoMarkerData | null;
-      if (!data) return null;
+      const data = parseYaml(content);
+      if (!holdsSettings(data)) throw new EmptyRepoMarkerError(path);
       rejectRemovedDriverFields(data, path);
+      warnAboutKeys(data, path);
       validateGarbageCollection(data, path);
       validateResourceSize(data, path);
       return normalizeMarker(data);
@@ -192,6 +254,16 @@ export class RepoMarkerRepository {
       if (error instanceof Deno.errors.NotFound) {
         return null;
       }
+      throw error;
+    }
+  }
+
+  /** for init, which may replace a file without settings; others use read() */
+  async readUnlessEmpty(repoPath: RepoPath): Promise<RepoMarkerData | null> {
+    try {
+      return await this.read(repoPath);
+    } catch (error) {
+      if (error instanceof EmptyRepoMarkerError) return null;
       throw error;
     }
   }

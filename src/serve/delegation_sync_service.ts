@@ -49,6 +49,11 @@ export const PEOPLE_INTERVAL_MS = 5 * 60_000;
 /** an access token's life: a client refused longer than this ends its links */
 export const CLIENT_REFUSAL_END_MS = 60 * 60_000;
 export const MAX_SYNC_BACKOFF_MS = 5 * 60_000;
+export const PRUNE_INTERVAL_MS = 5 * 60_000;
+/** an MCP sign-in nobody approved is deleted this long after it ended */
+export const UNCONSENTED_OAUTH_RETENTION_MS = 24 * 60 * 60_000;
+/** any other ended MCP sign-in, so audit and `delegation show` keep it a while */
+export const ENDED_OAUTH_RETENTION_MS = 30 * 24 * 60 * 60_000;
 const SYNC_TICK_MS = 1_000;
 // a runaway feed can't hold the leader's pass forever; the next pass carries on
 const MAX_PAGES_PER_PASS = 50;
@@ -56,7 +61,7 @@ const MAX_PAGES_PER_PASS = 50;
 export interface DelegationSyncServiceDeps {
   readonly store: Pick<
     DelegationStore,
-    "transition" | "readSync" | "syncTransition"
+    "transition" | "readSync" | "syncTransition" | "prune"
   >;
   readonly directory: Pick<DelegationDirectory, "all">;
   readonly client: () => ServeLinkClient | undefined;
@@ -122,6 +127,7 @@ export class DelegationSyncService {
     feed: { next: 0, failures: 0 },
     people: { next: 0, failures: 0 },
   };
+  #pruneNext = 0;
   #timer: ReturnType<typeof setTimeout> | undefined;
   #running: Promise<void> | undefined;
   #stopped = false;
@@ -144,6 +150,14 @@ export class DelegationSyncService {
   /** one pass of whichever reads are due */
   async tick(): Promise<void> {
     if (!this.#deps.isLeader()) return;
+    if (this.#pruneNext <= this.#now()) {
+      this.#pruneNext = this.#now() + PRUNE_INTERVAL_MS;
+      try {
+        await this.#pruneOAuth();
+      } catch (error) {
+        logger.warn`Pruning ended MCP sign-ins failed: ${error}`;
+      }
+    }
     const client = this.#deps.client();
     if (client === undefined) return;
     for (const read of ["feed", "people"] as const) {
@@ -159,6 +173,37 @@ export class DelegationSyncService {
       } catch (error) {
         await this.#failed(read, error);
       }
+    }
+  }
+
+  /** only MCP sign-ins, which unauthenticated requests can start, are deleted */
+  async #pruneOAuth(): Promise<void> {
+    const now = this.#now();
+    const due = (record: DelegationRecord): boolean => {
+      if (record.oauth === undefined) return false;
+      const endedAt = record.phase === "ended"
+        ? record.ended?.at
+        : record.phase === "refused"
+        ? record.refusal?.at
+        : undefined;
+      if (endedAt === undefined) return false;
+      // swamp-club must hear of the end first, or its link would outlive us
+      if (record.club.endState === "pending") return false;
+      const keep = record.consentedAt === undefined
+        ? UNCONSENTED_OAUTH_RETENTION_MS
+        : ENDED_OAUTH_RETENTION_MS;
+      return Date.parse(endedAt) + keep <= now;
+    };
+    let pruned = 0;
+    for (const record of this.#deps.directory.all()) {
+      if (this.#stopped) break;
+      if (!due(record)) continue;
+      if (await this.#deps.store.prune(record.id, due)) pruned++;
+    }
+    if (pruned > 0) {
+      logger.info("Deleted {count} ended MCP sign-in records", {
+        count: pruned,
+      });
     }
   }
 

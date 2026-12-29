@@ -28,6 +28,7 @@ import {
 } from "../infrastructure/tracing/execution_observer.ts";
 import {
   findSpan,
+  isChildOf,
   withCapturedSpans,
   withObservedSpans,
 } from "../infrastructure/tracing/span_test_helpers.ts";
@@ -41,6 +42,8 @@ import { UNREADABLE_CONTENT_CODE } from "../domain/datastore/unreadable_content.
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
 import {
   fleetMemberSuffix,
+  MAX_CONCURRENT_ADMISSIONS,
+  MAX_ENROLLMENT_PRECHECKS,
   splitEnrollmentToken,
   WorkerGateway,
   type WorkerGatewayOptions,
@@ -55,16 +58,21 @@ import {
 import type { EnrollmentToken } from "../domain/models/worker/enrollment_token_model.ts";
 import {
   WORKER_MODEL_TYPE,
+  workerDefinitionName,
   workerModel,
 } from "../domain/models/worker/worker_model.ts";
 import { createInMemoryWorkerContext } from "../domain/models/worker/worker_test_helpers.ts";
 import {
+  DataPlaneCapability,
+  DISPATCH_UNKNOWN,
   type DispatchParams,
+  ENROLL_BUSY,
   type EnrollResult,
   GATE_PASS_UNAVAILABLE,
   PERMANENT_ENROLLMENT_ERROR_CODES,
   REMOTE_PROTOCOL_VERSION,
   RemoteMethod,
+  type RpcStreamEvent,
   WorkerCapability,
   WorkerMethod,
 } from "../domain/remote/protocol.ts";
@@ -97,36 +105,39 @@ function createHarness(
   const graceExpired: WorkerSnapshot[] = [];
   const removed: WorkerSnapshot[] = [];
   const failOn = new Set<string>();
-  const gateway = new WorkerGateway({
-    repoDir: "/tmp/unused",
-    repoContext: {} as RepositoryContext,
-    capabilityService: {
-      registerHandlers: (channel: RpcChannel) => {
-        channel.register(
-          RemoteMethod.getData,
-          () => Promise.resolve({ found: false }),
-        );
+  // descriptors, not a spread, so an override can be a getter a reload flips
+  const gateway = new WorkerGateway(Object.defineProperties(
+    {
+      repoDir: "/tmp/unused",
+      repoContext: {} as RepositoryContext,
+      capabilityService: {
+        registerHandlers: (channel: RpcChannel) => {
+          channel.register(
+            RemoteMethod.getData,
+            () => Promise.resolve({ found: false }),
+          );
+        },
       },
-    },
-    graceWindowMs: 30,
-    onWorkerIdle: (w) => idle.push(w),
-    onWorkerDisconnected: (w) => disconnected.push(w),
-    onGraceExpired: (w) => graceExpired.push(w),
-    onWorkerRemoved: (w) => removed.push(w),
-    runModelMethod: (input) => {
-      if (failOn.has(input.methodName)) {
-        return Promise.reject(
-          new Error(`stubbed failure: ${input.methodName}`),
-        );
-      }
-      transitions.push(input);
-      return Promise.resolve();
-    },
-    readTokenExpiresAt: () => Promise.resolve(null),
-    readTokenRecord: (name) => Promise.resolve(mintRecord(name, BASE_MINT)),
-    findTokenDefinitionId: (name) => Promise.resolve(`def-${name}`),
-    ...overrides,
-  });
+      graceWindowMs: 30,
+      onWorkerIdle: (w) => idle.push(w),
+      onWorkerDisconnected: (w) => disconnected.push(w),
+      onGraceExpired: (w) => graceExpired.push(w),
+      onWorkerRemoved: (w) => removed.push(w),
+      runModelMethod: (input) => {
+        if (failOn.has(input.methodName)) {
+          return Promise.reject(
+            new Error(`stubbed failure: ${input.methodName}`),
+          );
+        }
+        transitions.push(input);
+        return Promise.resolve();
+      },
+      readTokenExpiresAt: () => Promise.resolve(null),
+      readTokenRecord: (name) => Promise.resolve(mintRecord(name, BASE_MINT)),
+      findTokenDefinitionId: (name: string) => Promise.resolve(`def-${name}`),
+    } as WorkerGatewayOptions,
+    Object.getOwnPropertyDescriptors(overrides ?? {}),
+  ));
   return {
     gateway,
     transitions,
@@ -234,9 +245,17 @@ Deno.test("WorkerGateway: enrollment runs in a gateway-tail span (swamp-club#375
     const { workerChannel } = connectWorkerSocket(h.gateway);
     await enroll(workerChannel);
 
-    const span = findSpan(spans, "swamp.serve.transition");
-    assertEquals(span.attributes["swamp.transition.tail"], "gateway");
-    assertEquals(span.attributes["swamp.transition.operation"], "enroll");
+    const byOperation = new Map(
+      spans.filter((s) => s.name === "swamp.serve.transition").map((s) => [
+        s.attributes["swamp.transition.operation"],
+        s,
+      ]),
+    );
+    const turn = byOperation.get("enroll");
+    const write = byOperation.get("worker_enroll");
+    assertEquals(turn?.attributes["swamp.transition.tail"], "gateway");
+    assertEquals(write?.attributes["swamp.transition.tail"], "gateway");
+    assertEquals(isChildOf(write!, turn!), false);
   });
 });
 
@@ -254,8 +273,19 @@ Deno.test("WorkerGateway: protocol mismatch is rejected before any transition", 
   }
 });
 
-Deno.test("WorkerGateway: enrolls protocol versions 5, 6 and 7, keeps each worker's version, and warns about version 5 only (typed-secrets 5.2)", async () => {
-  for (const protocolVersion of [5, 6, 7]) {
+Deno.test("WorkerGateway: refuses protocol 5 with an upgrade instruction before enrollment", async () => {
+  const h = createHarness();
+  const { workerChannel } = connectWorkerSocket(h.gateway);
+  await assertRejects(
+    () => enroll(workerChannel, { ...enrollParams, protocolVersion: 5 }),
+    Error,
+    "Upgrade the worker",
+  );
+  assertEquals(h.transitions, []);
+});
+
+Deno.test("WorkerGateway: enrolls protocols 6 and 7 and keeps each worker's version", async () => {
+  for (const protocolVersion of [6, 7]) {
     const h = createHarness();
     const { workerChannel } = connectWorkerSocket(h.gateway);
     const logs = await capturingGatewayLogs(async () => {
@@ -274,20 +304,14 @@ Deno.test("WorkerGateway: enrolls protocol versions 5, 6 and 7, keeps each worke
     const warnings = logs.filter((l) =>
       l.level === "warning" && l.message.includes("deprecated protocol")
     );
-    if (protocolVersion === 5) {
-      assertEquals(warnings.length, 1);
-      assertStringIncludes(warnings[0].message, "ci-runner-3");
-      assertStringIncludes(warnings[0].message, "typed-secrets 5.3");
-    } else {
-      assertEquals(warnings, []);
-    }
+    assertEquals(warnings, []);
   }
 });
 
 Deno.test("WorkerGateway: a dispatch built for another protocol version than the worker's is refused before anything is sent", async () => {
   const h = createHarness();
   const { workerChannel } = connectWorkerSocket(h.gateway);
-  await enroll(workerChannel, { ...enrollParams, protocolVersion: 5 });
+  await enroll(workerChannel, { ...enrollParams, protocolVersion: 6 });
   let received = 0;
   workerChannel.register(WorkerMethod.dispatch, () => {
     received++;
@@ -548,6 +572,7 @@ function dispatchParams(dispatchId = "d-1"): DispatchParams {
     },
     bundleFingerprint: "fp-1",
     reportBundleFingerprints: [],
+    extensionBundles: [],
     environmentSnapshot: {},
     dataPlaneUrl: "http://127.0.0.1:0",
   };
@@ -682,11 +707,11 @@ Deno.test("WorkerGateway: dispatch releases its slot when recording the busy sta
   });
 
   h.failOn.add("set_status");
-  await assertRejects(
+  const refusal = await assertRejects(
     () => h.gateway.dispatch("ci-runner-3", dispatchParams("d-1")),
-    Error,
-    "stubbed failure: set_status",
+    WorkerNotDispatchableError,
   );
+  assertEquals(refusal.reason, "state_unrecorded");
   assertEquals(received, []);
   assertEquals(h.gateway.worker("ci-runner-3")?.activeDispatchIds, []);
   assertEquals(h.gateway.worker("ci-runner-3")?.status, "idle");
@@ -723,11 +748,12 @@ Deno.test("WorkerGateway: a failed busy status releases only its own slot (swamp
   });
 
   const first = h.gateway.dispatch("ci-runner-3", dispatchParams("d-1"));
-  await assertRejects(
+  const refusal = await assertRejects(
     () => h.gateway.dispatch("ci-runner-3", dispatchParams("d-2")),
-    Error,
-    "datastore offline",
+    WorkerNotDispatchableError,
   );
+  assertEquals(refusal.reason, "state_unrecorded");
+  assertEquals((refusal.cause as Error).message, "datastore offline");
   assertEquals(h.gateway.worker("ci-runner-3")?.activeDispatchIds, ["d-1"]);
   assertEquals(h.gateway.worker("ci-runner-3")?.status, "busy");
 
@@ -1048,6 +1074,62 @@ Deno.test("WorkerGateway: worker-supplied fleet label wins over auto-injection",
   const enrollTransition = h.transitions.find((t) => t.methodName === "enroll");
   const labels = enrollTransition?.inputs.labels as Record<string, string>;
   assertEquals(labels.fleet, "custom-fleet");
+});
+
+Deno.test("WorkerGateway: redeem judges the worker's own labels against the reserved keys in force", async () => {
+  let reserved: readonly string[] = ["fleet"];
+  const h = createHarness({
+    readTokenMaxEnrollments: () => Promise.resolve(3),
+    get reservedLabelKeys() {
+      return reserved;
+    },
+  });
+  const { workerChannel: w1 } = connectWorkerSocket(h.gateway);
+  await enroll(w1, {
+    ...enrollParams,
+    labels: { region: "us-east", fleet: "a" },
+  });
+  const first = h.transitions.find((t) => t.methodName === "redeem");
+  assertEquals(first?.inputs.offeredLabels, { region: "us-east", fleet: "a" });
+  assertEquals(first?.inputs.reservedLabelKeys, ["fleet"]);
+
+  reserved = [];
+  const { workerChannel: w2 } = connectWorkerSocket(h.gateway);
+  await enroll(w2, { ...enrollParams, machineId: "m-2", instanceUuid: "u-2" });
+  const redeems = h.transitions.filter((t) => t.methodName === "redeem");
+  assertEquals(redeems[1].inputs.reservedLabelKeys, []);
+});
+
+Deno.test("WorkerGateway: a worker carries its token's bound labels over its own and the automatic fleet label", async () => {
+  const h = createHarness({
+    readTokenMaxEnrollments: () => Promise.resolve(5),
+    readTokenRecord: (name) =>
+      Promise.resolve({
+        ...mintRecord(name, BASE_MINT),
+        maxEnrollments: 5,
+        labels: { fleet: "b", tier: "prod" },
+      }),
+  });
+  const { workerChannel } = connectWorkerSocket(h.gateway);
+  await enroll(workerChannel, {
+    ...enrollParams,
+    labels: { region: "us-east" },
+  });
+  const enrollTransition = h.transitions.find((t) => t.methodName === "enroll");
+  assertEquals(enrollTransition?.inputs.labels, {
+    region: "us-east",
+    fleet: "b",
+    tier: "prod",
+  });
+  assertEquals(h.gateway.workers()[0].labels, {
+    region: "us-east",
+    fleet: "b",
+    tier: "prod",
+  });
+});
+
+Deno.test("WorkerGateway: a refused label is permanent, so the worker stops", () => {
+  assertEquals(PERMANENT_ENROLLMENT_ERROR_CODES.has("label_conflict"), true);
 });
 
 Deno.test("WorkerGateway: fleet worker naming is stable across reconnects", async () => {
@@ -1924,6 +2006,333 @@ Deno.test("WorkerGateway: verifyOnEnroll — a reconnect records the worker unve
   );
 });
 
+Deno.test("WorkerGateway: verificationPending — an unverified worker is pending while its probe runs, and no longer pending when the failure is announced", async () => {
+  const failed: WorkerSnapshot[] = [];
+  const pendingWhenAnnounced: boolean[] = [];
+  const probe = Promise.withResolvers<void>();
+  const h: Harness = createHarness({
+    verifyOnEnroll: true,
+    verifyWorker: async () => {
+      await probe.promise;
+      return { ok: false, failureReason: "data plane broken" };
+    },
+    onWorkerVerifyFailed: (w) => {
+      failed.push(w);
+      pendingWhenAnnounced.push(h.gateway.verificationPending(w.name));
+    },
+  });
+  const { workerChannel } = connectWorkerSocket(h.gateway);
+  await enroll(workerChannel);
+  assertEquals(h.gateway.worker("ci-runner-3")?.status, "unverified");
+  assertEquals(h.gateway.verificationPending("ci-runner-3"), true);
+  assertEquals(failed.length, 0);
+
+  probe.resolve();
+  await waitFor(() => failed.length === 1, "the failure to be announced");
+  assertEquals(failed[0].name, "ci-runner-3");
+  assertEquals(failed[0].verifyFailureReason, "data plane broken");
+  assertEquals(pendingWhenAnnounced, [false]);
+  assertEquals(h.gateway.verificationPending("no-such-worker"), false);
+});
+
+Deno.test("WorkerGateway: verificationPending — a passed probe leaves the worker not pending and announces no failure", async () => {
+  const failed: WorkerSnapshot[] = [];
+  const h = createHarness({
+    verifyOnEnroll: true,
+    verifyWorker: () => Promise.resolve({ ok: true }),
+    onWorkerVerifyFailed: (w) => failed.push(w),
+  });
+  const { workerChannel } = connectWorkerSocket(h.gateway);
+  await enroll(workerChannel);
+  await waitFor(
+    () => h.gateway.worker("ci-runner-3")?.status === "idle",
+    "the worker to be verified",
+  );
+  assertEquals(h.gateway.verificationPending("ci-runner-3"), false);
+  assertEquals(failed.length, 0);
+});
+
+Deno.test("WorkerGateway: verificationPending — a probe that errors announces the failure, no longer pending", async () => {
+  const failed: WorkerSnapshot[] = [];
+  const pendingWhenAnnounced: boolean[] = [];
+  const h: Harness = createHarness({
+    verifyOnEnroll: true,
+    verifyWorker: () => Promise.reject(new Error("probe exploded")),
+    onWorkerVerifyFailed: (w) => {
+      failed.push(w);
+      pendingWhenAnnounced.push(h.gateway.verificationPending(w.name));
+    },
+  });
+  const { workerChannel } = connectWorkerSocket(h.gateway);
+  await enroll(workerChannel);
+  await waitFor(() => failed.length === 1, "the failure to be announced");
+  assertEquals(failed[0].verifyFailureReason, "probe exploded");
+  assertEquals(pendingWhenAnnounced, [false]);
+});
+
+Deno.test("WorkerGateway: verificationPending — an unverified worker that reconnects after verify-on-enroll was turned off is not pending, as no probe will run", async () => {
+  let verifyOnEnroll = true;
+  const probe = Promise.withResolvers<void>();
+  const h = createHarness({
+    graceWindowMs: 200,
+    get verifyOnEnroll() {
+      return verifyOnEnroll;
+    },
+    verifyWorker: async () => {
+      await probe.promise;
+      return { ok: true };
+    },
+  });
+  const first = connectWorkerSocket(h.gateway);
+  await enroll(first.workerChannel);
+  assertEquals(h.gateway.verificationPending("ci-runner-3"), true);
+  first.dropSocket();
+  await waitFor(
+    () => h.gateway.worker("ci-runner-3")?.connected === false,
+    "the worker to drop mid-probe",
+  );
+  probe.resolve();
+  await waitFor(
+    () => !h.gateway.verificationPending("ci-runner-3"),
+    "the dropped worker's probe to end",
+  );
+
+  verifyOnEnroll = false;
+  const second = connectWorkerSocket(h.gateway);
+  await enroll(second.workerChannel);
+  assertEquals(h.gateway.worker("ci-runner-3")?.status, "unverified");
+  assertEquals(h.gateway.worker("ci-runner-3")?.verifyFailureReason, undefined);
+  assertEquals(h.gateway.verificationPending("ci-runner-3"), false);
+  second.dropSocket();
+  await waitFor(
+    () => h.gateway.workers().length === 0,
+    "the grace window to expire",
+  );
+});
+
+Deno.test("WorkerGateway: verificationPending — a reconnecting worker is pending from the moment it reads unverified, before its probe starts", async () => {
+  let holdExpiry = Promise.resolve();
+  const h = createHarness({
+    graceWindowMs: 200,
+    verifyOnEnroll: true,
+    verifyWorker: () => Promise.resolve({ ok: true }),
+    readTokenExpiresAt: async () => {
+      await holdExpiry;
+      return null;
+    },
+  });
+  const first = connectWorkerSocket(h.gateway);
+  await enroll(first.workerChannel);
+  await waitFor(
+    () => h.gateway.worker("ci-runner-3")?.status === "idle",
+    "the worker to be verified",
+  );
+  first.dropSocket();
+  await waitFor(
+    () => h.gateway.worker("ci-runner-3")?.connected === false,
+    "the worker to drop",
+  );
+
+  const expiry = Promise.withResolvers<void>();
+  holdExpiry = expiry.promise;
+  const second = connectWorkerSocket(h.gateway);
+  const enrolled = enroll(second.workerChannel);
+  await waitFor(
+    () => h.gateway.worker("ci-runner-3")?.status === "unverified",
+    "the reconnect to mark the worker unverified",
+  );
+  assertEquals(h.gateway.verificationPending("ci-runner-3"), true);
+
+  expiry.resolve();
+  await enrolled;
+  await waitFor(
+    () => h.gateway.worker("ci-runner-3")?.status === "idle",
+    "the reconnect's probe to pass",
+  );
+  second.dropSocket();
+  await waitFor(
+    () => h.gateway.workers().length === 0,
+    "the grace window to expire",
+  );
+});
+
+Deno.test("WorkerGateway: verificationPending — a reconnect that fails before its probe starts leaves the worker not pending", async () => {
+  let expiryFails = false;
+  const h = createHarness({
+    graceWindowMs: 200,
+    verifyOnEnroll: true,
+    verifyWorker: () => Promise.resolve({ ok: true }),
+    readTokenExpiresAt: () =>
+      expiryFails
+        ? Promise.reject(new Error("token store unreachable"))
+        : Promise.resolve(null),
+  });
+  const first = connectWorkerSocket(h.gateway);
+  await enroll(first.workerChannel);
+  await waitFor(
+    () => h.gateway.worker("ci-runner-3")?.status === "idle",
+    "the worker to be verified",
+  );
+  first.dropSocket();
+  await waitFor(
+    () => h.gateway.worker("ci-runner-3")?.connected === false,
+    "the worker to drop",
+  );
+
+  expiryFails = true;
+  const second = connectWorkerSocket(h.gateway);
+  await assertRejects(() => enroll(second.workerChannel));
+  assertEquals(h.gateway.worker("ci-runner-3")?.status, "unverified");
+  assertEquals(h.gateway.verificationPending("ci-runner-3"), false);
+  second.dropSocket();
+  await waitFor(
+    () => h.gateway.workers().length === 0,
+    "the grace window to expire",
+  );
+});
+
+Deno.test("WorkerGateway: verificationPending — a reconnect during an older probe whose socket then closes is not pending once that probe ends", async () => {
+  const probe = Promise.withResolvers<void>();
+  const h = createHarness({
+    graceWindowMs: 200,
+    verifyOnEnroll: true,
+    verifyWorker: async () => {
+      await probe.promise;
+      return { ok: true };
+    },
+  });
+  const first = connectWorkerSocket(h.gateway);
+  await enroll(first.workerChannel);
+  first.dropSocket();
+  await waitFor(
+    () => h.gateway.worker("ci-runner-3")?.connected === false,
+    "the worker to drop mid-probe",
+  );
+  const second = connectWorkerSocket(h.gateway);
+  await enroll(second.workerChannel);
+  assertEquals(h.gateway.verificationPending("ci-runner-3"), true);
+  second.dropSocket();
+  await waitFor(
+    () => h.gateway.worker("ci-runner-3")?.connected === false,
+    "the reconnected worker to drop",
+  );
+
+  probe.resolve();
+  await waitFor(
+    () => !h.gateway.verificationPending("ci-runner-3"),
+    "the older probe to end without owing another",
+  );
+  assertEquals(h.gateway.worker("ci-runner-3")?.status, "unverified");
+  await waitFor(
+    () => h.gateway.workers().length === 0,
+    "the grace window to expire",
+  );
+});
+
+Deno.test("WorkerGateway: verificationPending — a reconnect after a failed probe clears the old reason and is pending until its own probe ends", async () => {
+  let answer: { ok: boolean; failureReason?: string } = {
+    ok: false,
+    failureReason: "data plane broken",
+  };
+  let probe = Promise.resolve();
+  const failed: WorkerSnapshot[] = [];
+  const h = createHarness({
+    graceWindowMs: 200,
+    verifyOnEnroll: true,
+    verifyWorker: async () => {
+      await probe;
+      return answer;
+    },
+    onWorkerVerifyFailed: (w) => failed.push(w),
+  });
+  const first = connectWorkerSocket(h.gateway);
+  await enroll(first.workerChannel);
+  await waitFor(() => failed.length === 1, "the first probe to fail");
+  assertEquals(h.gateway.verificationPending("ci-runner-3"), false);
+  first.dropSocket();
+  await waitFor(
+    () => setStatusWrites(h).at(-1) === "disconnected",
+    "the disconnect to be recorded",
+  );
+
+  const held = Promise.withResolvers<void>();
+  probe = held.promise;
+  answer = { ok: true };
+  const second = connectWorkerSocket(h.gateway);
+  await enroll(second.workerChannel);
+  const worker = h.gateway.worker("ci-runner-3");
+  assertEquals(worker?.status, "unverified");
+  assertEquals(worker?.verifyFailureReason, undefined);
+  assertEquals(h.gateway.verificationPending("ci-runner-3"), true);
+  const record = h.transitions.filter((t) => t.methodName === "set_status")
+    .at(-1);
+  assertEquals(record?.inputs.status, "unverified");
+  assertEquals(record?.inputs.verifyFailureReason, undefined);
+
+  held.resolve();
+  await waitFor(
+    () => h.gateway.worker("ci-runner-3")?.status === "idle",
+    "the reconnect's probe to pass",
+  );
+  assertEquals(h.gateway.verificationPending("ci-runner-3"), false);
+  assertEquals(failed.length, 1);
+  second.dropSocket();
+  await waitFor(
+    () => h.gateway.workers().length === 0,
+    "the grace window to expire",
+  );
+});
+
+Deno.test("WorkerGateway: verificationPending — a probe failing after the worker dropped announces nothing", async () => {
+  const failed: WorkerSnapshot[] = [];
+  const probe = Promise.withResolvers<void>();
+  const h = createHarness({
+    graceWindowMs: 200,
+    verifyOnEnroll: true,
+    verifyWorker: async () => {
+      await probe.promise;
+      return { ok: false, failureReason: "data plane broken" };
+    },
+    onWorkerVerifyFailed: (w) => failed.push(w),
+  });
+  const { workerChannel, dropSocket } = connectWorkerSocket(h.gateway);
+  await enroll(workerChannel);
+  dropSocket();
+  await waitFor(
+    () => h.gateway.worker("ci-runner-3")?.connected === false,
+    "the worker to drop",
+  );
+  probe.resolve();
+  // the probe settles before the grace window ends
+  await waitFor(
+    () => h.gateway.workers().length === 0,
+    "the grace window to expire",
+  );
+  assertEquals(failed, []);
+});
+
+Deno.test("WorkerGateway: verificationPending — an enrollment probe refused for capacity stays pending, as it is sent again", async () => {
+  const h = createSlotRaceHarness();
+  const { manual } = await refuseEnrollmentProbeForCapacity(h);
+  assertEquals(h.gateway.worker("ci-runner-3")?.status, "unverified");
+  assertEquals(h.gateway.verificationPending("ci-runner-3"), true);
+  h.release("manual-probe");
+  await manual;
+  await waitFor(
+    () => h.gateway.worker("ci-runner-3")?.status === "idle",
+    "the worker to be probed again and promoted",
+  );
+  assertEquals(h.gateway.verificationPending("ci-runner-3"), false);
+});
+
+Deno.test("WorkerGateway: verificationPending — no worker is pending without a verifier to run its probe", async () => {
+  const h = createHarness({ verifyOnEnroll: true });
+  const { workerChannel } = connectWorkerSocket(h.gateway);
+  await enroll(workerChannel);
+  assertEquals(h.gateway.worker("ci-runner-3")?.status, "unverified");
+  assertEquals(h.gateway.verificationPending("ci-runner-3"), false);
+});
+
 Deno.test("WorkerGateway: without verifyOnEnroll — a reconnect records the worker idle", async () => {
   const h = createHarness({ graceWindowMs: 200 });
   const first = connectWorkerSocket(h.gateway);
@@ -2431,6 +2840,22 @@ Deno.test("WorkerGateway: redeem rejections reach the worker coded, whatever the
     [
       "Enrollment token 'ci': enrollment allowance exhausted",
       "enrollment_allowance_exhausted",
+    ],
+    [
+      "Enrollment token 'ci': label conflicts with the token: it binds 'fleet' to 'b'; drop that label or offer that value",
+      "label_conflict",
+    ],
+    [
+      "Enrollment token 'ci': label is reserved by the orchestrator: only a token can supply 'fleet'; drop that label, or enroll with a token minted with --label",
+      "label_conflict",
+    ],
+    [
+      "Enrollment token 'ci': label conflicts with the token: it binds 'has expired' to 'does not match'; drop that label or offer that value",
+      "label_conflict",
+    ],
+    [
+      "Enrollment token 'ci': label conflicts with the token: it binds 'it's' to 'v'; drop that label or offer that value",
+      "label_conflict",
     ],
   ];
   for (const [message, code] of cases) {
@@ -3881,4 +4306,1757 @@ Deno.test("WorkerGateway: deliverCurrentMint skips a worker a --server rotation 
   assertEquals(background, null);
   assertEquals(calls, 1);
   assertEquals(report.rotated, [{ worker: "ci-runner-3", persisted: true }]);
+});
+
+// The harness stubs never leave the microtask queue, so a zero-delay timer is
+// not a wait: it is a boundary after which everything they queued has run.
+function macrotaskBoundary(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function workerStatuses(h: Harness, worker: string): unknown[] {
+  return h.transitions.filter((t) =>
+    t.methodName === "set_status" &&
+    t.definitionName === workerDefinitionName(worker)
+  ).map((t) => t.inputs.status);
+}
+
+type RecordedInput = Parameters<
+  NonNullable<WorkerGatewayOptions["runModelMethod"]>
+>[0];
+
+function createGatedHarness(
+  overrides?: Partial<WorkerGatewayOptions>,
+): Harness & {
+  hold: (match: (input: RecordedInput) => boolean) => void;
+  release: () => void;
+  /** opens every hold made so far, including replaced ones */
+  releaseAll: () => void;
+  reached: () => number;
+} {
+  const opens: (() => void)[] = [];
+  let gate:
+    | { match: (input: RecordedInput) => boolean; promise: Promise<void> }
+    | null = null;
+  let open = () => {};
+  let reached = 0;
+  const h: Harness = createHarness({
+    ...overrides,
+    runModelMethod: async (input) => {
+      const held = gate;
+      if (held !== null && held.match(input)) {
+        reached++;
+        await held.promise;
+      }
+      h.transitions.push(input);
+    },
+  });
+  return {
+    ...h,
+    hold: (match) => {
+      const promise = new Promise<void>((resolve) => {
+        open = () => {
+          gate = null;
+          resolve();
+        };
+        opens.push(open);
+      });
+      gate = { match, promise };
+    },
+    release: () => open(),
+    releaseAll: () => opens.forEach((release) => release()),
+    reached: () => reached,
+  };
+}
+
+const heldStatus = (worker: string, status: string) =>
+(
+  input: RecordedInput,
+) =>
+  input.methodName === "set_status" &&
+  input.definitionName === workerDefinitionName(worker) &&
+  input.inputs.status === status;
+
+const otherRunner = {
+  ...enrollParams,
+  token: "other-runner.s3cret",
+  instanceUuid: "uuid-2",
+  machineId: "machine-2",
+};
+
+function answerDispatches(channel: RpcChannel): string[] {
+  const received: string[] = [];
+  channel.register(WorkerMethod.dispatch, (params) => {
+    received.push((params as { dispatchId: string }).dispatchId);
+    return Promise.resolve({
+      status: "success",
+      outputs: [],
+      logs: [],
+      durationMs: 1,
+    });
+  });
+  return received;
+}
+
+Deno.test("WorkerGateway: a dispatch to an idle worker is sent while another worker's enrollment holds the tail (swamp-club#3988)", async () => {
+  const h = createGatedHarness();
+  const a = connectWorkerSocket(h.gateway);
+  await enroll(a.workerChannel);
+  const received = answerDispatches(a.workerChannel);
+
+  h.hold((input) => input.methodName === "enroll");
+  const b = connectWorkerSocket(h.gateway);
+  const pendingEnroll = enroll(b.workerChannel, otherRunner);
+  await waitFor(() => h.reached() === 1, "the other worker's enroll held");
+
+  const dispatched = h.gateway.dispatch("ci-runner-3", dispatchParams());
+  await waitFor(
+    () => received.length === 1,
+    "the dispatch sent with the tail held",
+  );
+  assertEquals(workerStatuses(h, "ci-runner-3")[0], "busy");
+
+  h.release();
+  assertEquals((await dispatched).status, "success");
+  await pendingEnroll;
+});
+
+Deno.test("WorkerGateway: a drain during a held busy write lands after it", async () => {
+  const h = createGatedHarness();
+  const a = connectWorkerSocket(h.gateway);
+  await enroll(a.workerChannel);
+  answerDispatches(a.workerChannel);
+
+  h.hold(heldStatus("ci-runner-3", "busy"));
+  const dispatched = h.gateway.dispatch("ci-runner-3", dispatchParams());
+  await waitFor(() => h.reached() === 1, "the busy write held");
+  const drained = a.workerChannel.call(RemoteMethod.drain, {});
+  await waitFor(
+    () => h.gateway.worker("ci-runner-3")?.status === "draining",
+    "the worker draining in memory",
+  );
+  await macrotaskBoundary();
+
+  h.release();
+  await drained;
+  await dispatched;
+  assertEquals(workerStatuses(h, "ci-runner-3"), ["busy", "draining"]);
+});
+
+Deno.test("WorkerGateway: verifyOnEnroll — a drain while a passed probe's write is queued keeps the worker draining", async () => {
+  const enrolled: WorkerSnapshot[] = [];
+  const probe = Promise.withResolvers<{ ok: boolean }>();
+  let record: EnrollmentToken = mintRecord("ci-runner-3", BASE_MINT);
+  const h = createGatedHarness({
+    verifyOnEnroll: true,
+    verifyWorker: () => probe.promise,
+    onWorkerEnrolled: (w) => enrolled.push(w),
+    readTokenRecord: () => Promise.resolve(record),
+    readTokenSecret: () => Promise.resolve("s"),
+  });
+  const a = connectWorkerSocket(h.gateway);
+  a.workerChannel.register(
+    WorkerMethod.rotateToken,
+    () => Promise.resolve({ persisted: true }),
+  );
+  await enroll(a.workerChannel, rotatableParams);
+  assertEquals(h.gateway.worker("ci-runner-3")?.status, "unverified");
+
+  h.hold((input) =>
+    input.methodName === "set_status" &&
+    input.definitionName === workerDefinitionName("ci-runner-3") &&
+    input.inputs.tokenCreatedAt !== undefined
+  );
+  record = mintRecord("ci-runner-3", ROTATED_MINT);
+  const rotated = h.gateway.rotateToken("ci-runner-3");
+  await waitFor(() => h.reached() === 1, "the re-stamp held");
+  probe.resolve({ ok: true });
+  await macrotaskBoundary();
+  const drained = a.workerChannel.call(RemoteMethod.drain, {});
+  await waitFor(
+    () => h.gateway.worker("ci-runner-3")?.status === "draining",
+    "the worker draining in memory",
+  );
+  await macrotaskBoundary();
+
+  h.release();
+  await drained;
+  await rotated;
+  await h.gateway.settled();
+  assertEquals(h.gateway.worker("ci-runner-3")?.status, "draining");
+  assertEquals(enrolled.length, 0);
+  assertEquals(h.idle.length, 0);
+  const statuses = workerStatuses(h, "ci-runner-3");
+  assertEquals(statuses.includes("idle"), false);
+  assertEquals(statuses.at(-1), "draining");
+  const refused = await assertRejects(
+    () => h.gateway.dispatch("ci-runner-3", dispatchParams()),
+    WorkerNotDispatchableError,
+  );
+  assertEquals(refused.reason, "draining");
+});
+
+Deno.test("WorkerGateway: verifyOnEnroll — a disconnect while a passed probe's write is queued is not followed by an idle record", async () => {
+  const enrolled: WorkerSnapshot[] = [];
+  const probe = Promise.withResolvers<{ ok: boolean }>();
+  let record: EnrollmentToken = mintRecord("ci-runner-3", BASE_MINT);
+  const h = createGatedHarness({
+    verifyOnEnroll: true,
+    verifyWorker: () => probe.promise,
+    onWorkerEnrolled: (w) => enrolled.push(w),
+    readTokenRecord: () => Promise.resolve(record),
+    readTokenSecret: () => Promise.resolve("s"),
+  });
+  const a = connectWorkerSocket(h.gateway);
+  a.workerChannel.register(
+    WorkerMethod.rotateToken,
+    () => Promise.resolve({ persisted: true }),
+  );
+  await enroll(a.workerChannel, rotatableParams);
+
+  h.hold((input) =>
+    input.methodName === "set_status" &&
+    input.definitionName === workerDefinitionName("ci-runner-3") &&
+    input.inputs.tokenCreatedAt !== undefined
+  );
+  record = mintRecord("ci-runner-3", ROTATED_MINT);
+  const rotated = h.gateway.rotateToken("ci-runner-3");
+  await waitFor(() => h.reached() === 1, "the re-stamp held");
+  probe.resolve({ ok: true });
+  await macrotaskBoundary();
+  a.dropSocket();
+  await waitFor(
+    () => h.gateway.worker("ci-runner-3")?.connected === false,
+    "the worker disconnected in memory",
+  );
+
+  h.release();
+  await rotated;
+  await h.gateway.settled();
+  assertEquals(h.gateway.worker("ci-runner-3")?.status, "unverified");
+  assertEquals(enrolled.length, 0);
+  assertEquals(h.idle.length, 0);
+  const statuses = workerStatuses(h, "ci-runner-3");
+  assertEquals(statuses.includes("idle"), false);
+  assertEquals(statuses.at(-1), "disconnected");
+});
+
+Deno.test("WorkerGateway: verifyOnEnroll — a drain during a passed probe's idle write keeps the worker draining", async () => {
+  const enrolled: WorkerSnapshot[] = [];
+  const probe = Promise.withResolvers<{ ok: boolean }>();
+  const h = createGatedHarness({
+    verifyOnEnroll: true,
+    verifyWorker: () => probe.promise,
+    onWorkerEnrolled: (w) => enrolled.push(w),
+  });
+  const a = connectWorkerSocket(h.gateway);
+  await enroll(a.workerChannel);
+
+  h.hold(heldStatus("ci-runner-3", "idle"));
+  probe.resolve({ ok: true });
+  await waitFor(() => h.reached() === 1, "the idle write held");
+  const drained = a.workerChannel.call(RemoteMethod.drain, {});
+  await waitFor(
+    () => h.gateway.worker("ci-runner-3")?.status === "draining",
+    "the worker draining in memory",
+  );
+  await macrotaskBoundary();
+
+  h.release();
+  await drained;
+  await h.gateway.settled();
+  assertEquals(h.gateway.worker("ci-runner-3")?.status, "draining");
+  assertEquals(enrolled.length, 0);
+  assertEquals(h.idle.length, 0);
+  assertEquals(workerStatuses(h, "ci-runner-3").at(-1), "draining");
+});
+
+Deno.test("WorkerGateway: verifyOnEnroll — a passed probe whose idle write fails leaves the worker unverified", async () => {
+  const enrolled: WorkerSnapshot[] = [];
+  const h: Harness = createHarness({
+    verifyOnEnroll: true,
+    verifyWorker: () => Promise.resolve({ ok: true }),
+    onWorkerEnrolled: (w) => enrolled.push(w),
+    runModelMethod: (input) => {
+      if (input.methodName === "set_status" && input.inputs.status === "idle") {
+        return Promise.reject(new Error("datastore offline"));
+      }
+      h.transitions.push(input);
+      return Promise.resolve();
+    },
+  });
+  const a = connectWorkerSocket(h.gateway);
+  await enroll(a.workerChannel);
+  await waitFor(
+    () => h.gateway.worker("ci-runner-3")?.verifyFailureReason !== undefined,
+    "the failed idle write seen",
+  );
+  await h.gateway.settled();
+
+  const worker = h.gateway.worker("ci-runner-3");
+  assertEquals(worker?.status, "unverified");
+  assertStringIncludes(worker?.verifyFailureReason ?? "", "datastore offline");
+  assertEquals(enrolled.length, 0);
+  assertEquals(h.idle.length, 0);
+  assertEquals(workerStatuses(h, "ci-runner-3").at(-1), "unverified");
+});
+
+async function assertDrainOutlastsFailedProbe(
+  settle: (
+    probe: PromiseWithResolvers<{ ok: boolean; failureReason?: string }>,
+  ) => void,
+  reason: string,
+): Promise<void> {
+  const probe = Promise.withResolvers<
+    { ok: boolean; failureReason?: string }
+  >();
+  const h = createHarness({
+    verifyOnEnroll: true,
+    verifyWorker: () => probe.promise,
+  });
+  const a = connectWorkerSocket(h.gateway);
+  await enroll(a.workerChannel);
+  await a.workerChannel.call(RemoteMethod.drain, {});
+  assertEquals(workerStatuses(h, "ci-runner-3").at(-1), "draining");
+
+  settle(probe);
+  await waitFor(
+    () => h.gateway.worker("ci-runner-3")?.verifyFailureReason === reason,
+    "the probe failure seen",
+  );
+  await h.gateway.settled();
+  assertEquals(h.gateway.worker("ci-runner-3")?.status, "draining");
+  assertEquals(workerStatuses(h, "ci-runner-3").at(-1), "draining");
+}
+
+Deno.test("WorkerGateway: verifyOnEnroll — a probe that fails after a drain leaves the record draining", async () => {
+  await assertDrainOutlastsFailedProbe(
+    (probe) => probe.resolve({ ok: false, failureReason: "data plane broken" }),
+    "data plane broken",
+  );
+});
+
+Deno.test("WorkerGateway: verifyOnEnroll — a probe that errors after a drain leaves the record draining", async () => {
+  await assertDrainOutlastsFailedProbe(
+    (probe) => probe.reject(new Error("dispatch timeout")),
+    "dispatch timeout",
+  );
+});
+
+Deno.test("WorkerGateway: a revoke during a held busy write records the disconnect after it", async () => {
+  const h = createGatedHarness();
+  const a = connectWorkerSocket(h.gateway);
+  await enroll(a.workerChannel);
+  answerDispatches(a.workerChannel);
+
+  h.hold(heldStatus("ci-runner-3", "busy"));
+  const dispatched = h.gateway.dispatch("ci-runner-3", dispatchParams());
+  await waitFor(() => h.reached() === 1, "the busy write held");
+  const revoked = h.gateway.revokeToken("ci-runner-3", "revoked");
+  await waitFor(
+    () => h.gateway.worker("ci-runner-3") === null,
+    "the worker removed from the pool",
+  );
+  await macrotaskBoundary();
+
+  h.release();
+  assertEquals(await revoked, ["ci-runner-3"]);
+  await assertRejects(() => dispatched, ChannelClosedError);
+  assertEquals(workerStatuses(h, "ci-runner-3"), ["busy", "disconnected"]);
+});
+
+Deno.test("WorkerGateway: a socket close during a held busy write records the disconnect after it", async () => {
+  const h = createGatedHarness();
+  const a = connectWorkerSocket(h.gateway);
+  await enroll(a.workerChannel);
+  answerDispatches(a.workerChannel);
+
+  h.hold(heldStatus("ci-runner-3", "busy"));
+  const dispatched = h.gateway.dispatch("ci-runner-3", dispatchParams());
+  await waitFor(() => h.reached() === 1, "the busy write held");
+  a.dropSocket();
+  await macrotaskBoundary();
+
+  h.release();
+  await assertRejects(() => dispatched, ChannelClosedError);
+  await waitFor(
+    () => workerStatuses(h, "ci-runner-3").length === 2,
+    "the disconnect recorded",
+  );
+  assertEquals(workerStatuses(h, "ci-runner-3"), ["busy", "disconnected"]);
+  await waitFor(() => h.graceExpired.length === 1, "the grace window ended");
+});
+
+Deno.test("WorkerGateway: a worker's disconnect is recorded while another worker's enrollment holds the tail", async () => {
+  const h = createGatedHarness();
+  const a = connectWorkerSocket(h.gateway);
+  await enroll(a.workerChannel);
+
+  h.hold((input) => input.methodName === "enroll");
+  const b = connectWorkerSocket(h.gateway);
+  const pendingEnroll = enroll(b.workerChannel, otherRunner);
+  await waitFor(() => h.reached() === 1, "the other worker's enroll held");
+
+  a.dropSocket();
+  await waitFor(
+    () => workerStatuses(h, "ci-runner-3").includes("disconnected"),
+    "the disconnect recorded with the tail held",
+  );
+
+  h.release();
+  await pendingEnroll;
+  await waitFor(() => h.graceExpired.length === 1, "the grace window ended");
+});
+
+Deno.test("WorkerGateway: a reconnect's status write lands after the worker's held disconnect", async () => {
+  let maxEnrollmentReads = 0;
+  const h = createGatedHarness({
+    graceWindowMs: 60_000,
+    readTokenMaxEnrollments: (_name, record) => {
+      maxEnrollmentReads++;
+      return Promise.resolve(record.maxEnrollments);
+    },
+  });
+  const a = connectWorkerSocket(h.gateway);
+  await enroll(a.workerChannel);
+
+  h.hold(heldStatus("ci-runner-3", "disconnected"));
+  a.dropSocket();
+  await waitFor(() => h.reached() === 1, "the disconnect write held");
+  const again = connectWorkerSocket(h.gateway);
+  const reconnected = enroll(again.workerChannel);
+  await waitFor(
+    () => maxEnrollmentReads === 2,
+    "the reconnect reached its status write",
+  );
+  await macrotaskBoundary();
+
+  h.release();
+  await reconnected;
+  assertEquals(workerStatuses(h, "ci-runner-3"), ["disconnected", "idle"]);
+});
+
+interface PrecheckHarness extends Harness {
+  ensured: { name: string; transitionsBefore: number }[];
+  secretReads: () => number;
+  secretPurposes: string[];
+}
+
+function createPrecheckHarness(options?: {
+  holdEnsureFor?: string;
+  holdSecrets?: Promise<void>;
+  overrides?: Partial<WorkerGatewayOptions>;
+}): PrecheckHarness & {
+  releaseEnsure: () => void;
+  ensureReached: () => number;
+} {
+  const ensured: { name: string; transitionsBefore: number }[] = [];
+  let secretReads = 0;
+  const secretPurposes: string[] = [];
+  let ensureReached = 0;
+  let releaseEnsure = () => {};
+  const ensureGate = new Promise<void>((resolve) => {
+    releaseEnsure = resolve;
+  });
+  const h = createHarness({
+    readTokenSecret: async (_vaultName, _secretKey, purpose) => {
+      secretReads++;
+      secretPurposes.push(purpose);
+      await options?.holdSecrets;
+      return "s3cret";
+    },
+    ensureWorkerDefinition: async (name) => {
+      if (name === options?.holdEnsureFor) {
+        ensureReached++;
+        await ensureGate;
+      }
+      ensured.push({ name, transitionsBefore: h.transitions.length });
+    },
+    ...options?.overrides,
+  });
+  return {
+    ...h,
+    ensured,
+    secretReads: () => secretReads,
+    secretPurposes,
+    releaseEnsure,
+    ensureReached: () => ensureReached,
+  };
+}
+
+Deno.test("WorkerGateway: an enrollment presenting its token's secret creates its worker definition before its turn (swamp-club#3987)", async () => {
+  const h = createPrecheckHarness();
+  const a = connectWorkerSocket(h.gateway);
+  await enroll(a.workerChannel);
+  assertEquals(h.ensured, [{ name: "ci-runner-3", transitionsBefore: 0 }]);
+  assertEquals(h.secretPurposes, ["verify"]);
+
+  a.dropSocket();
+  const again = connectWorkerSocket(h.gateway);
+  await enroll(again.workerChannel);
+  assertEquals(h.ensured.length, 1);
+  assertEquals(h.secretPurposes, ["verify"]);
+  await waitFor(
+    () => workerStatuses(h, "ci-runner-3").includes("idle"),
+    "the reconnect recorded",
+  );
+});
+
+Deno.test("WorkerGateway: a held worker definition does not hold another enrollment's turn (swamp-club#3987)", async () => {
+  const h = createPrecheckHarness({ holdEnsureFor: "other-runner" });
+  const b = connectWorkerSocket(h.gateway);
+  const pendingB = enroll(b.workerChannel, otherRunner);
+  await waitFor(() => h.ensureReached() === 1, "the definition held");
+
+  const c = connectWorkerSocket(h.gateway);
+  const pendingC = enroll(c.workerChannel);
+  await waitFor(
+    () => h.gateway.worker("ci-runner-3") !== null,
+    "another enrollment admitted with the definition held",
+  );
+  assertEquals(h.gateway.worker("other-runner"), null);
+
+  h.releaseEnsure();
+  assertEquals((await pendingC).workerId, "ci-runner-3");
+  assertEquals((await pendingB).workerId, "other-runner");
+});
+
+Deno.test("WorkerGateway: a request the token would refuse creates no worker definition before its turn", async () => {
+  const cases: {
+    label: string;
+    params?: Record<string, unknown>;
+    overrides: Partial<WorkerGatewayOptions>;
+  }[] = [
+    {
+      label: "wrong secret",
+      params: { ...enrollParams, token: "ci-runner-3.guess" },
+      overrides: {},
+    },
+    {
+      label: "revoked",
+      overrides: {
+        readTokenRecord: (name) =>
+          Promise.resolve({ ...mintRecord(name, BASE_MINT), state: "revoked" }),
+      },
+    },
+    {
+      label: "expired",
+      overrides: {
+        readTokenRecord: (name) =>
+          Promise.resolve({
+            ...mintRecord(name, BASE_MINT),
+            expiresAt: "2026-01-01T00:00:01.000Z",
+          }),
+      },
+    },
+    {
+      label: "allowance exhausted",
+      overrides: {
+        readTokenRecord: (name) =>
+          Promise.resolve({
+            ...mintRecord(name, BASE_MINT),
+            bindings: [{ machineId: "machine-9", enrolledAt: BASE_MINT }],
+          }),
+      },
+    },
+    {
+      label: "no token definition on this node",
+      overrides: { findTokenDefinitionId: () => Promise.resolve(null) },
+    },
+    { label: "no secret reader", overrides: { readTokenSecret: undefined } },
+    {
+      label: "a label the token binds to another value",
+      params: { ...enrollParams, labels: { fleet: "a" } },
+      overrides: {
+        readTokenRecord: (name) =>
+          Promise.resolve({
+            ...mintRecord(name, BASE_MINT),
+            labels: { fleet: "b" },
+          }),
+      },
+    },
+    {
+      label: "a reserved label the token does not supply",
+      params: { ...enrollParams, labels: { fleet: "a" } },
+      overrides: { reservedLabelKeys: ["fleet"] },
+    },
+  ];
+  for (const { label, params, overrides } of cases) {
+    const h = createPrecheckHarness({ overrides });
+    const a = connectWorkerSocket(h.gateway);
+    await enroll(a.workerChannel, params).catch(() => {});
+    assertEquals(h.ensured, [], label);
+  }
+});
+
+Deno.test("WorkerGateway: a socket closed during the pre-check creates no worker definition", async () => {
+  let releaseSecrets = () => {};
+  const holdSecrets = new Promise<void>((resolve) => {
+    releaseSecrets = resolve;
+  });
+  const h = createPrecheckHarness({ holdSecrets });
+  const a = connectWorkerSocket(h.gateway);
+  const pending = enroll(a.workerChannel).catch(() => {});
+  await waitFor(() => h.secretReads() === 1, "the secret read held");
+  a.dropSocket();
+  a.workerChannel.close("worker gave up");
+  releaseSecrets();
+  await pending;
+  await macrotaskBoundary();
+  await h.gateway.settled();
+  assertEquals(h.ensured, []);
+  assertEquals(h.gateway.worker("ci-runner-3"), null);
+});
+
+Deno.test("WorkerGateway: enrollment pre-checks are bounded, and one beyond the bound enrolls without one", async () => {
+  let releaseSecrets = () => {};
+  const holdSecrets = new Promise<void>((resolve) => {
+    releaseSecrets = resolve;
+  });
+  const h = createPrecheckHarness({ holdSecrets });
+  const names = ["t1", "t2", "t3", "t4", "t5"];
+  const pending = names.map((name, i) =>
+    enroll(connectWorkerSocket(h.gateway).workerChannel, {
+      ...enrollParams,
+      token: `${name}.s3cret`,
+      instanceUuid: `uuid-${i}`,
+      machineId: `machine-${i}`,
+    })
+  );
+  await waitFor(
+    () => names.some((name) => h.gateway.worker(name) !== null),
+    "an enrollment past the bound admitted",
+  );
+  assertEquals(h.secretReads(), MAX_ENROLLMENT_PRECHECKS);
+  const admitted = names.filter((name) => h.gateway.worker(name) !== null);
+  assertEquals(admitted.length, 1);
+
+  releaseSecrets();
+  await Promise.all(pending);
+  assertEquals(
+    h.ensured.map((e) => e.name).sort(),
+    names.filter((name) => name !== admitted[0]),
+  );
+});
+
+Deno.test("WorkerGateway: a failed pre-check warns and the enrollment's turn still admits the worker", async () => {
+  const h = createPrecheckHarness({
+    overrides: {
+      ensureWorkerDefinition: () =>
+        Promise.reject(new Error("unit refused the save")),
+    },
+  });
+  const a = connectWorkerSocket(h.gateway);
+  const logs = await capturingGatewayLogs(async () => {
+    const result = await enroll(a.workerChannel);
+    assertEquals(result.workerId, "ci-runner-3");
+  });
+  const warnings = logs.filter((l) =>
+    l.level === "warning" && l.message.includes("pre-check")
+  );
+  assertEquals(warnings.length, 1);
+  assertStringIncludes(warnings[0].message, "unit refused the save");
+  assertEquals(
+    h.transitions.map((t) => t.methodName),
+    ["redeem", "enroll"],
+  );
+});
+
+function createAdmissionHeldHarness(): Harness & {
+  holdAdmission: () => void;
+  releaseAdmission: () => void;
+  admissionsHeld: () => number;
+} {
+  let gate: Promise<void> | null = null;
+  let open = () => {};
+  let held = 0;
+  const h = createHarness({
+    graceWindowMs: 60_000,
+    readTokenExpiresAt: async () => {
+      if (gate !== null) {
+        held++;
+        await gate;
+      }
+      return null;
+    },
+  });
+  return {
+    ...h,
+    holdAdmission: () => {
+      gate = new Promise<void>((resolve) => {
+        open = () => {
+          gate = null;
+          resolve();
+        };
+      });
+    },
+    releaseAdmission: () => open(),
+    admissionsHeld: () => held,
+  };
+}
+
+Deno.test("WorkerGateway: a dispatch to a reconnecting worker is sent only once the reconnect has wired its channel", async () => {
+  const h = createAdmissionHeldHarness();
+  const a = connectWorkerSocket(h.gateway);
+  await enroll(a.workerChannel);
+  a.dropSocket();
+
+  h.holdAdmission();
+  const again = connectWorkerSocket(h.gateway);
+  const received = answerDispatches(again.workerChannel);
+  const reconnected = enroll(again.workerChannel);
+  await waitFor(() => h.admissionsHeld() === 1, "the reconnect mid-admission");
+  assertEquals(h.gateway.worker("ci-runner-3")?.connected, true);
+
+  const dispatched = h.gateway.dispatch("ci-runner-3", dispatchParams());
+  await macrotaskBoundary();
+  assertEquals(received, []);
+
+  h.releaseAdmission();
+  await reconnected;
+  assertEquals((await dispatched).status, "success");
+  assertEquals(received, ["d-1"]);
+});
+
+Deno.test("WorkerGateway: a dispatch to a worker still being admitted is sent only once it is wired", async () => {
+  const h = createAdmissionHeldHarness();
+  h.holdAdmission();
+  const a = connectWorkerSocket(h.gateway);
+  const received = answerDispatches(a.workerChannel);
+  const enrolled = enroll(a.workerChannel);
+  await waitFor(() => h.admissionsHeld() === 1, "the worker mid-admission");
+  assertEquals(h.gateway.worker("ci-runner-3")?.status, "idle");
+
+  const dispatched = h.gateway.dispatch("ci-runner-3", dispatchParams());
+  await macrotaskBoundary();
+  assertEquals(received, []);
+
+  h.releaseAdmission();
+  await enrolled;
+  assertEquals((await dispatched).status, "success");
+  assertEquals(received, ["d-1"]);
+});
+
+Deno.test("WorkerGateway: a dispatch refused for an unrecorded busy write wakes no waiters and writes no idle", async () => {
+  const h = createHarness();
+  const { workerChannel } = connectWorkerSocket(h.gateway);
+  await enroll(workerChannel);
+  const idleBefore = h.idle.length;
+  const writesBefore = h.transitions.length;
+
+  h.failOn.add("set_status");
+  await assertRejects(
+    () => h.gateway.dispatch("ci-runner-3", dispatchParams("d-1")),
+    WorkerNotDispatchableError,
+  );
+  assertEquals(h.idle.length, idleBefore);
+  assertEquals(h.transitions.length, writesBefore);
+  assertEquals(h.gateway.worker("ci-runner-3")?.status, "idle");
+  assertEquals(h.gateway.worker("ci-runner-3")?.activeDispatchIds, []);
+});
+
+Deno.test("WorkerGateway: dispose clears an armed grace window and token expiry", async () => {
+  const h = createHarness({
+    graceWindowMs: 60_000,
+    readTokenExpiresAt: () =>
+      Promise.resolve(new Date(Date.now() + 60_000).toISOString()),
+  });
+  const { workerChannel, dropSocket } = connectWorkerSocket(h.gateway);
+  await enroll(workerChannel);
+  dropSocket();
+  await h.gateway.settled();
+  assertEquals(h.gateway.pendingGraceWindows, 1);
+  assertEquals(h.gateway.pendingExpiryTimers, 1);
+
+  h.gateway.dispose();
+  assertEquals(h.gateway.pendingGraceWindows, 0);
+  assertEquals(h.gateway.pendingExpiryTimers, 0);
+});
+
+Deno.test("WorkerGateway: a socket closing after shutdown departures opens no grace window", async () => {
+  const h = createHarness({ graceWindowMs: 60_000 });
+  const { workerChannel, dropSocket } = connectWorkerSocket(h.gateway);
+  await enroll(workerChannel);
+  await h.gateway.recordShutdownDepartures();
+  const written = h.transitions.length;
+
+  dropSocket();
+  await h.gateway.settled();
+  assertEquals(h.gateway.pendingGraceWindows, 0);
+  assertEquals(h.transitions.length, written);
+  assertEquals(h.disconnected.length, 1);
+  h.gateway.dispose();
+});
+
+Deno.test("WorkerGateway: a token expiry due while shutdown waits on the tail records nothing", async () => {
+  let pushes = 0;
+  let deadlineMs = Number.POSITIVE_INFINITY;
+  const h = createHarness({
+    readTokenExpiresAt: () => {
+      deadlineMs = Date.now() + 200;
+      return Promise.resolve(new Date(deadlineMs).toISOString());
+    },
+    pushWorkerRecords: () => {
+      pushes++;
+      return Promise.resolve();
+    },
+  });
+  const { workerChannel } = connectWorkerSocket(h.gateway);
+  await enroll(workerChannel);
+  await h.gateway.settled();
+  const pushesBefore = pushes;
+  assertEquals(h.gateway.pendingExpiryTimers, 1);
+  const gate = Promise.withResolvers<void>();
+  const held = h.gateway.serializeWorkerWrites(() => gate.promise);
+
+  const departures = h.gateway.recordShutdownDepartures();
+  await waitFor(() => Date.now() > deadlineMs + 50, "the expiry deadline");
+  gate.resolve();
+  await held;
+  await departures;
+  await h.gateway.settled();
+
+  assertEquals(h.transitions.filter((t) => t.methodName === "expire"), []);
+  assertEquals(
+    h.transitions.filter((t) => t.inputs.status === "disconnected").length,
+    1,
+  );
+  assertEquals(pushes, pushesBefore + 1);
+  assertEquals(h.removed.length, 0);
+  h.gateway.dispose();
+});
+
+Deno.test("WorkerGateway: an enrollment in flight when shutdown starts arms no token expiry", async () => {
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const h = createHarness({
+    readTokenExpiresAt: async () => {
+      reached.resolve();
+      await release.promise;
+      return new Date(Date.now() + 60_000).toISOString();
+    },
+  });
+  const { workerChannel } = connectWorkerSocket(h.gateway);
+  const enrolling = enroll(workerChannel).catch(() => undefined);
+  await reached.promise;
+
+  const departures = h.gateway.recordShutdownDepartures();
+  release.resolve();
+  await enrolling;
+  await departures;
+  await h.gateway.settled();
+
+  assertEquals(h.gateway.pendingExpiryTimers, 0);
+  h.gateway.dispose();
+});
+
+Deno.test("WorkerGateway: enrollment tells the worker its data plane stamps log content references", async () => {
+  const h = createHarness();
+  const { workerChannel } = connectWorkerSocket(h.gateway);
+  const result = await enroll(workerChannel);
+  assertEquals(result.capabilities, [
+    DataPlaneCapability.contentRef,
+    DataPlaneCapability.runModel,
+    DataPlaneCapability.writeOnce,
+  ]);
+});
+
+const isEnrollRun = (input: RecordedInput) => input.methodName === "enroll";
+
+async function heldAdmission() {
+  const h = createGatedHarness();
+  h.hold(isEnrollRun);
+  const worker = connectWorkerSocket(h.gateway);
+  const enrolling = enroll(worker.workerChannel).catch((error: unknown) =>
+    error
+  );
+  await waitFor(() => h.reached() === 1, "the admission held");
+  return { h, worker, enrolling };
+}
+
+Deno.test("WorkerGateway: a held admission does not hold another worker's enrollment (swamp-club#5747)", async () => {
+  const { h, enrolling } = await heldAdmission();
+  h.hold(() => false);
+  const other = connectWorkerSocket(h.gateway);
+  assertEquals(
+    (await enroll(other.workerChannel, otherRunner)).workerId,
+    "other-runner",
+  );
+  assertEquals(h.gateway.worker("ci-runner-3"), null);
+  h.releaseAll();
+  await enrolling;
+  await h.gateway.settled();
+  assertEquals(h.gateway.workers().length, 2);
+});
+
+Deno.test("WorkerGateway: revokeToken waits for an admission redeemed before it and cuts the worker off", async () => {
+  const { h, worker, enrolling } = await heldAdmission();
+  const revoking = h.gateway.revokeToken("ci-runner-3", "revoked");
+  await macrotaskBoundary();
+  h.releaseAll();
+  assertEquals(await revoking, ["ci-runner-3"]);
+  assertEquals(h.gateway.workers(), []);
+  worker.workerChannel.close("control socket closed");
+  await enrolling;
+  await h.gateway.settled();
+  assertEquals(workerStatuses(h, "ci-runner-3"), ["disconnected"]);
+});
+
+Deno.test("WorkerGateway: revokeToken does not wait for another token's admission", async () => {
+  const { h, enrolling } = await heldAdmission();
+  assertEquals(await h.gateway.revokeToken("other-runner", "revoked"), []);
+  h.releaseAll();
+  await enrolling;
+});
+
+Deno.test("WorkerGateway: serializeWorkerWrites waits for a pending admission, which then is in the pool", async () => {
+  const { h, enrolling } = await heldAdmission();
+  let held: boolean | undefined;
+  const settling = h.gateway.serializeWorkerWrites(() => {
+    held = h.gateway.worker("ci-runner-3") !== null;
+    return Promise.resolve();
+  });
+  await macrotaskBoundary();
+  assertEquals(held, undefined);
+  h.releaseAll();
+  await settling;
+  assertEquals(held, true);
+  await enrolling;
+});
+
+Deno.test("WorkerGateway: rotateToken targets a worker whose admission was pending when it began", async () => {
+  let record: EnrollmentToken = mintRecord("ci-runner-3", BASE_MINT);
+  const h = createGatedHarness({
+    readTokenRecord: () => Promise.resolve(record),
+    readTokenSecret: () => Promise.resolve("next"),
+  });
+  h.hold(isEnrollRun);
+  const worker = connectWorkerSocket(h.gateway);
+  worker.workerChannel.register(
+    WorkerMethod.rotateToken,
+    () => Promise.resolve({ persisted: true }),
+  );
+  const enrolling = enroll(worker.workerChannel, {
+    ...enrollParams,
+    capabilities: [WorkerCapability.tokenRotate],
+  });
+  await waitFor(() => h.reached() === 1, "the admission held");
+  record = {
+    ...record,
+    createdAt: "2026-01-01T00:05:00.000Z",
+    secretKey: "next-key",
+    predecessor: {
+      createdAt: BASE_MINT,
+      expiresAt: record.expiresAt,
+      secretKey: record.secretKey,
+    },
+  };
+  const rotating = h.gateway.rotateToken("ci-runner-3");
+  await macrotaskBoundary();
+  h.releaseAll();
+  await enrolling;
+  assertEquals((await rotating).rotated, [{
+    worker: "ci-runner-3",
+    persisted: true,
+  }]);
+});
+
+const NEXT_MINT = "2026-01-01T00:05:00.000Z";
+
+function rotatedRecord(
+  name: string,
+  machineIds: string[],
+  maxEnrollments: number,
+): EnrollmentToken {
+  const record = mintRecord(name, NEXT_MINT);
+  return {
+    ...record,
+    secretKey: "next-key",
+    maxEnrollments,
+    predecessor: {
+      createdAt: BASE_MINT,
+      expiresAt: record.expiresAt,
+      secretKey: record.secretKey,
+    },
+    bindings: machineIds.map((machineId) => ({
+      machineId,
+      enrolledAt: BASE_MINT,
+      mint: BASE_MINT,
+    })),
+  };
+}
+
+Deno.test("WorkerGateway: deliverCurrentMint reaches a worker whose admission was pending when it began", async () => {
+  const record = rotatedRecord("ci-runner-3", ["machine-1", "machine-2"], 5);
+  const h = createGatedHarness({
+    readTokenRecord: () => Promise.resolve(record),
+    readTokenSecret: () => Promise.resolve("next"),
+  });
+  const join = (n: number) => {
+    const { workerChannel } = connectWorkerSocket(h.gateway);
+    workerChannel.register(
+      WorkerMethod.rotateToken,
+      () => Promise.resolve({ persisted: true }),
+    );
+    return enroll(workerChannel, {
+      ...enrollParams,
+      instanceUuid: `uuid-${n}`,
+      machineId: `machine-${n}`,
+      capabilities: [WorkerCapability.tokenRotate],
+    });
+  };
+  await join(1);
+  h.hold(isEnrollRun);
+  const joining = join(2);
+  await waitFor(() => h.reached() === 1, "the second admission held");
+  const delivering = h.gateway.deliverCurrentMint("ci-runner-3", record);
+  await macrotaskBoundary();
+  h.releaseAll();
+  await joining;
+  assertEquals((await delivering)?.rotated.length, 2);
+});
+
+Deno.test("WorkerGateway: a worker that reconnects while its rotation is acknowledged keeps the successor's mint", async () => {
+  const record = rotatedRecord("ci-runner-3", ["machine-1"], 1);
+  const h = createGatedHarness({
+    readTokenRecord: () => Promise.resolve(record),
+    readTokenSecret: () => Promise.resolve("next"),
+  });
+  const params = {
+    ...enrollParams,
+    capabilities: [WorkerCapability.tokenRotate],
+  };
+  const { workerChannel } = connectWorkerSocket(h.gateway);
+  let reconnecting: Promise<EnrollResult> | undefined;
+  let acknowledging = false;
+  workerChannel.register(WorkerMethod.rotateToken, async () => {
+    h.hold(heldStatus("ci-runner-3", "idle"));
+    reconnecting = enroll(
+      connectWorkerSocket(h.gateway).workerChannel,
+      params,
+    );
+    await waitFor(() => h.reached() === 1, "the reconnect's record held");
+    acknowledging = true;
+    return { persisted: true };
+  });
+  await enroll(workerChannel, params);
+  assertEquals(h.gateway.boundTokens()[0].tokenCreatedAt, BASE_MINT);
+
+  const delivering = h.gateway.deliverCurrentMint("ci-runner-3", record);
+  // the reconnect closes the old socket, which would lose a later answer
+  await waitFor(() => acknowledging, "the worker's acknowledgement");
+  await macrotaskBoundary();
+  h.releaseAll();
+  await delivering;
+  await reconnecting;
+  assertEquals(h.gateway.boundTokens()[0].tokenCreatedAt, NEXT_MINT);
+});
+
+Deno.test("WorkerGateway: an admission still pending at shutdown is refused and joins no pool", async () => {
+  const h = createGatedHarness();
+  h.hold(isEnrollRun);
+  const sockets = Array.from(
+    { length: MAX_CONCURRENT_ADMISSIONS + 1 },
+    () => connectWorkerSocket(h.gateway),
+  );
+  const enrolling = sockets.map((socket, i) =>
+    enroll(socket.workerChannel, {
+      ...enrollParams,
+      token: `runner-${i}.s3cret`,
+      instanceUuid: `uuid-${i}`,
+    }).then(() => "enrolled", (error: unknown) => (error as RpcError).code)
+  );
+  await waitFor(
+    () => h.reached() === MAX_CONCURRENT_ADMISSIONS,
+    "every slot taken",
+  );
+  await macrotaskBoundary();
+  assertEquals(h.reached(), MAX_CONCURRENT_ADMISSIONS);
+  const departing = h.gateway.recordShutdownDepartures();
+  h.releaseAll();
+  await departing;
+  const answers = await Promise.all(enrolling);
+  assertEquals(answers.at(-1), "serve_stopping");
+  assertEquals(h.gateway.worker(`runner-${MAX_CONCURRENT_ADMISSIONS}`), null);
+});
+
+Deno.test("WorkerGateway: two instances of one worker are admitted in redeem order, and the second is refused", async () => {
+  const { h, enrolling } = await heldAdmission();
+  const second = connectWorkerSocket(h.gateway);
+  const refused = enroll(second.workerChannel, {
+    ...enrollParams,
+    instanceUuid: "uuid-2",
+  }).then(() => null, (error: unknown) => error as RpcError);
+  await macrotaskBoundary();
+  h.releaseAll();
+  assertEquals((await enrolling as EnrollResult).workerId, "ci-runner-3");
+  assertEquals((await refused)?.code, "already_connected");
+  assertEquals(h.gateway.worker("ci-runner-3")?.instanceUuid, "uuid-1");
+});
+
+const busyAware = {
+  ...otherRunner,
+  capabilities: [WorkerCapability.enrollBusy],
+};
+
+Deno.test("WorkerGateway: an enrollment not started in time is refused as busy, spends nothing, and its retry enrolls (swamp-club#5747)", async () => {
+  const h = createGatedHarness({ enrollmentWaitMs: 5 });
+  h.hold((input) => input.methodName === "redeem");
+  const first = connectWorkerSocket(h.gateway);
+  const holding = enroll(first.workerChannel);
+  await waitFor(() => h.reached() === 1, "the first redeem held");
+
+  const waiting = connectWorkerSocket(h.gateway);
+  const error = await assertRejects(
+    () => enroll(waiting.workerChannel, busyAware),
+    RpcError,
+  );
+  assertEquals(error.code, ENROLL_BUSY);
+  assertEquals(PERMANENT_ENROLLMENT_ERROR_CODES.has(error.code), false);
+  assertEquals(
+    ((error.details as { retryAfterMs: number }).retryAfterMs) > 0,
+    true,
+  );
+
+  h.releaseAll();
+  await holding;
+  await h.gateway.settled();
+  assertEquals(
+    h.transitions.filter((t) => t.definitionName === "other-runner"),
+    [],
+  );
+  const retry = connectWorkerSocket(h.gateway);
+  assertEquals(
+    (await enroll(retry.workerChannel, busyAware)).workerId,
+    "other-runner",
+  );
+});
+
+Deno.test("WorkerGateway: a worker that does not declare enroll.busy keeps waiting past the limit", async () => {
+  const h = createGatedHarness({ enrollmentWaitMs: 1 });
+  h.hold((input) => input.methodName === "redeem");
+  const first = connectWorkerSocket(h.gateway);
+  const holding = enroll(first.workerChannel);
+  await waitFor(() => h.reached() === 1, "the first redeem held");
+  const aware = connectWorkerSocket(h.gateway);
+  const old = connectWorkerSocket(h.gateway);
+  const oldEnroll = enroll(old.workerChannel, {
+    ...otherRunner,
+    token: "old-runner.s3cret",
+  });
+  // the old worker began waiting first, so its limit has passed once this one is refused
+  await assertRejects(() => enroll(aware.workerChannel, busyAware), RpcError);
+  h.releaseAll();
+  await holding;
+  assertEquals((await oldEnroll).workerId, "old-runner");
+});
+
+Deno.test("WorkerGateway: an enrollment whose admission has started is never refused as busy", async () => {
+  const h = createGatedHarness({ enrollmentWaitMs: 50 });
+  h.hold(isEnrollRun);
+  const busyAwareRunner = {
+    ...enrollParams,
+    capabilities: [WorkerCapability.enrollBusy],
+  };
+  const started = connectWorkerSocket(h.gateway);
+  const enrolling = enroll(started.workerChannel, busyAwareRunner);
+  await waitFor(() => h.reached() === 1, "the admission held");
+  // waits on the same worker's key and began later, so the first's limit has passed too
+  const second = connectWorkerSocket(h.gateway);
+  const error = await assertRejects(
+    () =>
+      enroll(second.workerChannel, {
+        ...busyAwareRunner,
+        instanceUuid: "uuid-2",
+      }),
+    RpcError,
+  );
+  assertEquals(error.code, ENROLL_BUSY);
+  h.releaseAll();
+  assertEquals((await enrolling).workerId, "ci-runner-3");
+});
+
+Deno.test("WorkerGateway: a wait limit that passes during the redeem refuses the enrollment once it queues for admission", async () => {
+  const h = createGatedHarness({ enrollmentWaitMs: 50 });
+  h.hold((input) => input.methodName === "redeem");
+  const redeeming = connectWorkerSocket(h.gateway);
+  const refused = enroll(redeeming.workerChannel, busyAware).then(
+    () => null,
+    (error: unknown) => error as RpcError,
+  );
+  await waitFor(() => h.reached() === 1, "the redeem held");
+  const later = connectWorkerSocket(h.gateway);
+  await assertRejects(
+    () => enroll(later.workerChannel, { ...busyAware, token: "later.s3cret" }),
+    RpcError,
+  );
+  h.releaseAll();
+  assertEquals((await refused)?.code, ENROLL_BUSY);
+  await h.gateway.settled();
+  assertEquals(h.transitions.filter(isEnrollRun), []);
+  assertEquals(h.gateway.workers(), []);
+
+  const retry = connectWorkerSocket(h.gateway);
+  assertEquals(
+    (await enroll(retry.workerChannel, busyAware)).workerId,
+    "other-runner",
+  );
+});
+
+Deno.test("WorkerGateway: a revoke queued behind enrollments that wait together cuts all of them off (swamp-club#5747)", async () => {
+  const h = createGatedHarness({
+    readTokenRecord: (name) =>
+      Promise.resolve({
+        ...mintRecord(name, BASE_MINT),
+        maxEnrollments: name === "fleet" ? "unlimited" : 1,
+      }),
+  });
+  h.hold((input) => input.methodName === "redeem");
+  const fleet = (n: number) => ({
+    ...enrollParams,
+    token: "fleet.s3cret",
+    machineId: `machine-${n}`,
+    instanceUuid: `uuid-${n}`,
+  });
+  const blocker = connectWorkerSocket(h.gateway);
+  const holding = enroll(blocker.workerChannel, otherRunner);
+  await waitFor(() => h.reached() === 1, "another token's redeem held");
+  const joining = [1, 2, 3].map((n) =>
+    enroll(connectWorkerSocket(h.gateway).workerChannel, fleet(n)).catch(
+      (error: unknown) => error,
+    )
+  );
+  await macrotaskBoundary();
+  const revoking = h.gateway.revokeToken("fleet", "revoked");
+  h.releaseAll();
+  await holding;
+  assertEquals((await revoking).length, 3);
+  await Promise.all(joining);
+  assertEquals(h.gateway.workers().map((w) => w.name), ["other-runner"]);
+});
+
+const resumeParams = {
+  ...enrollParams,
+  capabilities: [WorkerCapability.dispatchResume],
+};
+
+const okResult = { status: "success", outputs: [], logs: [], durationMs: 1 };
+
+/** a socket the test can drop with or without a credential watch */
+function connectResumable(gateway: WorkerGateway) {
+  const channel: RpcChannel = new RpcChannel({
+    send: (data) => void Promise.resolve().then(() => attached.feed(data)),
+  });
+  const attached = gateway.attachTransport({
+    send: (data) => void Promise.resolve().then(() => channel.handleRaw(data)),
+  });
+  const settled: string[] = [];
+  const resumes: { dispatchId: string; afterSeq: number }[] = [];
+  channel.register(WorkerMethod.settleDispatch, (params) => {
+    settled.push((params as { dispatchId: string }).dispatchId);
+    return Promise.resolve({});
+  });
+  const watch = { released: 0, abandon: () => {} };
+  return {
+    channel,
+    attached,
+    settled,
+    resumes,
+    watch,
+    onDispatch: (handler: () => Promise<unknown>) => {
+      const got = Promise.withResolvers<void>();
+      channel.register(WorkerMethod.dispatch, () => {
+        got.resolve();
+        return handler();
+      });
+      return got.promise;
+    },
+    onResume: (handler: () => Promise<unknown>) =>
+      channel.register(WorkerMethod.resumeDispatch, (params) => {
+        resumes.push(params as { dispatchId: string; afterSeq: number });
+        return handler();
+      }),
+    drop: () => {
+      attached.closed((abandon) => {
+        watch.abandon = abandon;
+        return () => watch.released++;
+      });
+      channel.close("dropped");
+    },
+    dropRevoked: () => {
+      attached.closed();
+      channel.close("revoked");
+    },
+  };
+}
+
+const never = () => new Promise<unknown>(() => {});
+
+Deno.test("WorkerGateway: a dispatch survives a drop and resumes on the worker's next socket", async () => {
+  const h = createHarness({ graceWindowMs: 60_000 });
+  const first = connectResumable(h.gateway);
+  assertEquals(
+    (await enroll(first.channel, resumeParams)).resumableDispatchIds,
+    [],
+  );
+  const sent = first.onDispatch(never);
+  const result = h.gateway.dispatch("ci-runner-3", dispatchParams());
+  await sent;
+  first.drop();
+  assertEquals(h.gateway.worker("ci-runner-3")?.activeDispatchIds, ["d-1"]);
+
+  const second = connectResumable(h.gateway);
+  second.onResume(() => Promise.resolve(okResult));
+  const enrolled = await enroll(second.channel, resumeParams);
+  assertEquals(enrolled.resumableDispatchIds, ["d-1"]);
+  assertEquals((await result).status, "success");
+  assertEquals(second.resumes, [{ dispatchId: "d-1", afterSeq: 0 }]);
+  await waitFor(() => second.settled.length === 1, "dispatch settled");
+  assertEquals(first.watch.released, 1);
+  assertEquals(h.gateway.worker("ci-runner-3")?.status, "idle");
+  h.gateway.dispose();
+});
+
+Deno.test("WorkerGateway: a dispatch survives repeated drops, and events serve already has are not repeated", async () => {
+  const h = createHarness({ graceWindowMs: 60_000 });
+  const first = connectResumable(h.gateway);
+  await enroll(first.channel, resumeParams);
+  const events: RpcStreamEvent[] = [];
+  const got = Promise.withResolvers<void>();
+  first.channel.register(WorkerMethod.dispatch, (_params, ctx) => {
+    ctx.stream({ kind: "log", line: "one", seq: 1 });
+    ctx.stream({ kind: "log", line: "two", seq: 2 });
+    return never();
+  });
+  const result = h.gateway.dispatch("ci-runner-3", dispatchParams(), {
+    onEvent: (event) => {
+      events.push(event);
+      if (events.length === 2) got.resolve();
+    },
+  });
+  await got.promise;
+  first.drop();
+
+  const second = connectResumable(h.gateway);
+  second.onResume(never);
+  await enroll(second.channel, resumeParams);
+  await waitFor(() => second.resumes.length === 1, "dispatch resumed");
+  assertEquals(second.resumes[0].afterSeq, 2);
+  second.drop();
+
+  const third = connectResumable(h.gateway);
+  third.channel.register(WorkerMethod.resumeDispatch, (_params, ctx) => {
+    ctx.stream({ kind: "log", line: "two", seq: 2 });
+    ctx.stream({ kind: "log", line: "three", seq: 3 });
+    return Promise.resolve(okResult);
+  });
+  await enroll(third.channel, resumeParams);
+  await result;
+  assertEquals(events, [
+    { kind: "log", line: "one" },
+    { kind: "log", line: "two" },
+    { kind: "log", line: "three" },
+  ]);
+  h.gateway.dispose();
+});
+
+Deno.test("WorkerGateway: a reconnect before the old socket is seen to close moves the dispatch at once", async () => {
+  const h = createHarness({ graceWindowMs: 60_000 });
+  const first = connectResumable(h.gateway);
+  await enroll(first.channel, resumeParams);
+  const sent = first.onDispatch(never);
+  const result = h.gateway.dispatch("ci-runner-3", dispatchParams());
+  await sent;
+  const second = connectResumable(h.gateway);
+  second.onResume(() => Promise.resolve(okResult));
+  const enrolled = await enroll(second.channel, resumeParams);
+  assertEquals(enrolled.resumableDispatchIds, ["d-1"]);
+  assertEquals((await result).status, "success");
+  first.drop();
+  assertEquals(h.gateway.worker("ci-runner-3")?.connected, true);
+  h.gateway.dispose();
+});
+
+for (
+  const [name, params, end] of [
+    [
+      "the worker cannot hold one",
+      enrollParams,
+      (c: ReturnType<typeof connectResumable>) => c.drop(),
+    ],
+    [
+      "the session's credential ended",
+      resumeParams,
+      (c: ReturnType<typeof connectResumable>) => c.dropRevoked(),
+    ],
+    [
+      "the credential ends while the dispatch is held",
+      resumeParams,
+      (c: ReturnType<typeof connectResumable>) => {
+        c.drop();
+        c.watch.abandon();
+      },
+    ],
+  ] as const
+) {
+  Deno.test(`WorkerGateway: a drop loses the dispatch and its credential at once when ${name}`, async () => {
+    const h = createHarness({ graceWindowMs: 60_000 });
+    const first = connectResumable(h.gateway);
+    await enroll(first.channel, params);
+    let credential = "";
+    const got = Promise.withResolvers<void>();
+    first.channel.register(WorkerMethod.dispatch, (sent) => {
+      credential = (sent as { dispatchCredential: string }).dispatchCredential;
+      got.resolve();
+      return never();
+    });
+    const result = h.gateway.dispatch("ci-runner-3", dispatchParams());
+    result.catch(() => {});
+    await got.promise;
+    assertEquals(h.gateway.sessions.verify(credential)?.dispatchId, "d-1");
+    end(first);
+    await assertRejects(() => result, ChannelClosedError);
+    assertEquals(h.gateway.sessions.verify(credential), null);
+
+    const second = connectResumable(h.gateway);
+    const enrolled = await enroll(second.channel, resumeParams);
+    assertEquals(enrolled.resumableDispatchIds, []);
+    h.gateway.dispose();
+  });
+}
+
+Deno.test("WorkerGateway: a held dispatch is lost when the grace window ends", async () => {
+  const h = createHarness();
+  const first = connectResumable(h.gateway);
+  await enroll(first.channel, resumeParams);
+  const sent = first.onDispatch(never);
+  const result = h.gateway.dispatch("ci-runner-3", dispatchParams());
+  result.catch(() => {});
+  await sent;
+  first.drop();
+  await assertRejects(() => result, ChannelClosedError);
+  assertEquals(first.watch.released, 1);
+  h.gateway.dispose();
+});
+
+Deno.test("WorkerGateway: a held dispatch is lost when another process takes the worker over, or the worker no longer has it", async () => {
+  for (const restarted of [true, false]) {
+    const h = createHarness({ graceWindowMs: 60_000 });
+    const first = connectResumable(h.gateway);
+    await enroll(first.channel, resumeParams);
+    const sent = first.onDispatch(never);
+    const result = h.gateway.dispatch("ci-runner-3", dispatchParams());
+    result.catch(() => {});
+    await sent;
+    first.drop();
+    const second = connectResumable(h.gateway);
+    second.onResume(() =>
+      Promise.reject(new RpcError({ code: DISPATCH_UNKNOWN, message: "gone" }))
+    );
+    const enrolled = await enroll(second.channel, {
+      ...resumeParams,
+      ...(restarted ? { instanceUuid: "uuid-2" } : {}),
+    });
+    assertEquals(enrolled.resumableDispatchIds, restarted ? [] : ["d-1"]);
+    await assertRejects(() => result, ChannelClosedError);
+    assertEquals(second.resumes.length, restarted ? 0 : 1);
+    h.gateway.dispose();
+  }
+});
+
+Deno.test("WorkerGateway: a dispatch cancelled while held ends at once and is not offered to the worker again", async () => {
+  const h = createHarness({ graceWindowMs: 60_000 });
+  const first = connectResumable(h.gateway);
+  await enroll(first.channel, resumeParams);
+  const sent = first.onDispatch(never);
+  const cancel = new AbortController();
+  const result = h.gateway.dispatch("ci-runner-3", dispatchParams(), {
+    signal: cancel.signal,
+  });
+  result.catch(() => {});
+  await sent;
+  first.drop();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  cancel.abort();
+  const error = await assertRejects(() => result, DOMException);
+  assertEquals(error.name, "AbortError");
+  const second = connectResumable(h.gateway);
+  const enrolled = await enroll(second.channel, resumeParams);
+  assertEquals(enrolled.resumableDispatchIds, []);
+  h.gateway.dispose();
+});
+
+Deno.test("WorkerGateway: a probe is never held across a drop", async () => {
+  const h = createHarness({ graceWindowMs: 60_000 });
+  const first = connectResumable(h.gateway);
+  await enroll(first.channel, resumeParams);
+  const sent = first.onDispatch(never);
+  const result = h.gateway.dispatch("ci-runner-3", {
+    ...dispatchParams(),
+    probeMarker: "probe",
+  });
+  result.catch(() => {});
+  await sent;
+  first.drop();
+  await assertRejects(() => result, ChannelClosedError);
+  h.gateway.dispose();
+});
+
+Deno.test("WorkerGateway: a stopping serve does not wait for a dropped worker's dispatch", async () => {
+  const h = createHarness({ graceWindowMs: 60_000 });
+  const first = connectResumable(h.gateway);
+  await enroll(first.channel, resumeParams);
+  const sent = first.onDispatch(never);
+  const result = h.gateway.dispatch("ci-runner-3", dispatchParams());
+  result.catch(() => {});
+  await sent;
+  first.drop();
+  await h.gateway.recordShutdownDepartures();
+  await assertRejects(() => result, ChannelClosedError);
+  h.gateway.dispose();
+});
+
+Deno.test("WorkerGateway: attachTransport reports a worker only once one is enrolled", async () => {
+  const h = createHarness();
+  const first = connectResumable(h.gateway);
+  assertEquals(first.attached.enrolled, false);
+  await enroll(first.channel, resumeParams);
+  assertEquals(first.attached.enrolled, true);
+  h.gateway.dispose();
+});
+
+Deno.test("WorkerGateway: a second drop while the reconnect is still recording keeps the dispatch", async () => {
+  const recording: { gate?: Promise<void> } = {};
+  let blocked = 0;
+  const h = createHarness({
+    graceWindowMs: 60_000,
+    runModelMethod: async (input) => {
+      if (!recording.gate || input.inputs?.status !== "busy") return;
+      blocked++;
+      await recording.gate;
+    },
+  });
+  const first = connectResumable(h.gateway);
+  await enroll(first.channel, resumeParams);
+  const sent = first.onDispatch(never);
+  const result = h.gateway.dispatch("ci-runner-3", dispatchParams());
+  await sent;
+  first.drop();
+  await waitFor(() => h.gateway.pendingGraceWindows === 1, "drop seen");
+
+  const release = Promise.withResolvers<void>();
+  recording.gate = release.promise;
+  const second = connectResumable(h.gateway);
+  const refused = enroll(second.channel, resumeParams).catch(() => {});
+  await waitFor(() => blocked === 1, "reconnect recording");
+  second.drop();
+  release.resolve();
+  await refused;
+
+  const third = connectResumable(h.gateway);
+  third.onResume(() => Promise.resolve(okResult));
+  const enrolled = await enroll(third.channel, resumeParams);
+  assertEquals(enrolled.resumableDispatchIds, ["d-1"]);
+  assertEquals((await result).status, "success");
+  assertEquals([first.watch.released, second.watch.released], [1, 1]);
+  h.gateway.dispose();
+});
+
+Deno.test("WorkerGateway: a reconnect that fails partway does not leave a held dispatch waiting for good", async () => {
+  for (const stopping of [false, true]) {
+    let failing = false;
+    const h = createHarness({
+      graceWindowMs: stopping ? 600_000 : 200,
+      runModelMethod: (input) =>
+        failing && input.inputs?.status === "busy"
+          ? Promise.reject(new Error("stubbed failure"))
+          : Promise.resolve(),
+    });
+    const first = connectResumable(h.gateway);
+    await enroll(first.channel, resumeParams);
+    const sent = first.onDispatch(never);
+    const result = h.gateway.dispatch("ci-runner-3", dispatchParams());
+    result.catch(() => {});
+    await sent;
+    first.drop();
+    const second = connectResumable(h.gateway);
+    failing = true;
+    await assertRejects(() => enroll(second.channel, resumeParams));
+    second.drop();
+    assertEquals(h.gateway.pendingGraceWindows, 0);
+    if (stopping) await h.gateway.recordShutdownDepartures();
+    await assertRejects(() => result, ChannelClosedError);
+    h.gateway.dispose();
+  }
+});
+
+Deno.test("WorkerGateway: sourceChannel gives the connection of a worker that declared event sources, and refuses any other", async () => {
+  const wired: string[] = [];
+  const h = createHarness({
+    sourceRuns: { registerHandlers: (_channel, name) => wired.push(name) },
+  });
+  const refusal = (name = "ci-runner-3") => {
+    try {
+      h.gateway.sourceChannel(name);
+      return undefined;
+    } catch (error) {
+      return (error as WorkerNotDispatchableError).reason;
+    }
+  };
+  const candidate = () => {
+    const [found] = h.gateway.sourceCandidates();
+    return [found.connected, found.runsEventSources, found.status];
+  };
+  assertEquals(refusal(), "not_in_pool");
+  assertEquals(h.gateway.sourceCandidates(), []);
+  const plain = connectWorkerSocket(h.gateway);
+  await enroll(plain.workerChannel);
+  assertEquals([refusal(), wired], ["no_event_sources", []]);
+  assertEquals(candidate(), [true, false, "idle"]);
+  plain.dropSocket();
+  assertEquals(refusal(), "disconnected");
+  assertEquals(candidate(), [false, false, "idle"]);
+
+  const able = connectWorkerSocket(h.gateway);
+  await enroll(able.workerChannel, {
+    ...enrollParams,
+    capabilities: [WorkerCapability.eventSource],
+  });
+  assertEquals([refusal(), wired], [undefined, ["ci-runner-3"]]);
+  assertEquals(candidate(), [true, true, "idle"]);
+  assertEquals(
+    h.gateway.sourceCandidates()[0].channel,
+    h.gateway.sourceChannel("ci-runner-3"),
+  );
+  await able.workerChannel.call(RemoteMethod.drain, {});
+  assertEquals(refusal(), "draining");
+  assertEquals(candidate(), [true, true, "draining"]);
+  able.dropSocket();
+  await h.gateway.settled();
+});
+
+async function sourceHarness(overrides?: Partial<WorkerGatewayOptions>) {
+  const pushes = { count: 0 };
+  const h = createHarness({
+    sourceRuns: { registerHandlers: () => {} },
+    pushWorkerRecords: () => {
+      pushes.count++;
+      return Promise.resolve();
+    },
+    ...overrides,
+  });
+  const connect = async (instanceUuid = "uuid-1") => {
+    const socket = connectWorkerSocket(h.gateway);
+    await enroll(socket.workerChannel, {
+      ...enrollParams,
+      instanceUuid,
+      capabilities: [WorkerCapability.eventSource],
+    });
+    await h.gateway.settled();
+    return socket;
+  };
+  const start = (source: string, instanceUuid = "uuid-1") =>
+    h.gateway.sourceStarted({ worker: "ci-runner-3", instanceUuid, source });
+  /** the status writes since the last call */
+  const written = async () => {
+    await h.gateway.settled();
+    return h.transitions.splice(0)
+      .filter((t) => t.methodName === "set_status")
+      .map(({ inputs }) => [inputs.status, inputs.eventSources]);
+  };
+  const socket = await connect();
+  await written();
+  pushes.count = 0;
+  return { h, pushes, connect, start, written, socket };
+}
+
+Deno.test("WorkerGateway: records and publishes a worker's event sources as each starts and ends", async () => {
+  const { pushes, start, written } = await sourceHarness();
+  const endOrders = start("orders");
+  assertEquals(await written(), [["idle", ["orders"]]]);
+  assertEquals(pushes.count, 1);
+  const endAlerts = start("alerts");
+  assertEquals(await written(), [["idle", ["alerts", "orders"]]]);
+  endOrders();
+  endOrders();
+  assertEquals(await written(), [["idle", ["alerts"]]]);
+  endAlerts();
+  assertEquals(await written(), [["idle", []]]);
+  assertEquals(pushes.count, 4);
+});
+
+Deno.test("WorkerGateway: a dispatch beside an event source keeps the source in every status it records", async () => {
+  const { h, start, written, socket } = await sourceHarness();
+  start("orders");
+  await written();
+  const answer = Promise.withResolvers<void>();
+  socket.workerChannel.register(WorkerMethod.dispatch, async () => {
+    await answer.promise;
+    return { status: "success", outputs: [], logs: [], durationMs: 1 };
+  });
+  const dispatched = h.gateway.dispatch("ci-runner-3", dispatchParams());
+  assertEquals(await written(), [["busy", ["orders"]]]);
+  const endAlerts = start("alerts");
+  assertEquals(await written(), [["busy", ["alerts", "orders"]]]);
+  endAlerts();
+  answer.resolve();
+  await dispatched;
+  const statuses = await written();
+  assertEquals(statuses.at(-1), ["idle", ["orders"]]);
+});
+
+Deno.test("WorkerGateway: a source that ends as its worker leaves writes nothing over the departure", async () => {
+  const { start, written, connect, socket } = await sourceHarness({
+    graceWindowMs: 60_000,
+  });
+  const end = start("orders");
+  await written();
+  socket.dropSocket();
+  end();
+  assertEquals(await written(), [["disconnected", undefined]]);
+  const back = await connect();
+  assertEquals(await written(), [["idle", []]]);
+
+  const endLate = start("orders");
+  await written();
+  back.dropSocket();
+  const next = await connect("uuid-2");
+  await written();
+  endLate();
+  start("orders", "uuid-1")();
+  assertEquals(await written(), []);
+  next.dropSocket();
+  await written();
+});
+
+Deno.test("WorkerGateway: a draining worker's sources leave its record as each ends", async () => {
+  const { start, written, socket } = await sourceHarness();
+  const end = start("orders");
+  await written();
+  await socket.workerChannel.call(RemoteMethod.drain, {});
+  assertEquals(await written(), [["draining", ["orders"]]]);
+  end();
+  assertEquals(await written(), [["draining", []]]);
+  socket.dropSocket();
+  await written();
+});
+
+Deno.test("WorkerGateway: a failed write of the event sources is logged, and the next status write carries them", async () => {
+  const { h, start, written, socket } = await sourceHarness();
+  h.failOn.add("set_status");
+  const logs = await capturingGatewayLogs(async () => {
+    start("orders");
+    await h.gateway.settled();
+  });
+  assertEquals(
+    logs.filter((l) => l.level === "warning").map((l) =>
+      l.message.includes("Failed to record the event sources")
+    ),
+    [true],
+  );
+  h.failOn.clear();
+  await socket.workerChannel.call(RemoteMethod.drain, {});
+  assertEquals(await written(), [["draining", ["orders"]]]);
+  socket.dropSocket();
+  await written();
 });

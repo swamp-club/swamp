@@ -37,6 +37,9 @@ export type LitestreamTarget = typeof LITESTREAM_TARGETS[number];
  */
 export const LITESTREAM_WINDOWS_MIN_VERSION = "0.5.18";
 
+// a pin that can replicate on Windows does not turn v3 on there: that is a separate product decision
+export const LITESTREAM_WINDOWS_ENABLED = false;
+
 export interface LitestreamTargetDigests {
   readonly archiveSha256: string;
   readonly binarySha256: string;
@@ -142,6 +145,7 @@ export function litestreamAvailability(
   pin: LitestreamPin,
   os: string,
   arch: string,
+  windowsEnabled: boolean = LITESTREAM_WINDOWS_ENABLED,
 ): LitestreamAvailability {
   const target = litestreamTargetFor(os, arch);
   if (target === undefined) {
@@ -162,6 +166,13 @@ export function litestreamAvailability(
         `(litestream#1542). It needs Litestream ` +
         `${LITESTREAM_WINDOWS_MIN_VERSION} or later. Use a v2 datastore on ` +
         `Windows until then.`,
+    };
+  }
+  if (isWindowsTarget(target) && !windowsEnabled) {
+    return {
+      available: false,
+      reason: `v3 replication is not available on Windows yet: this swamp ` +
+        `does not enable v3 on Windows. Use a v2 datastore on Windows.`,
     };
   }
   return { available: true, target };

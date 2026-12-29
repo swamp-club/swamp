@@ -17,7 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertNotEquals } from "@std/assert";
+import {
+  assertEquals,
+  assertNotEquals,
+  assertStringIncludes,
+} from "@std/assert";
 import { join, SEPARATOR } from "@std/path";
 import {
   collectSeenSources,
@@ -25,6 +29,8 @@ import {
   findStaleFiles,
   type FreshnessCatalog,
   type FreshnessKind,
+  keptBundleFingerprint,
+  keptBundleWarning,
   normalizeFreshnessPath,
   scanCatalogFreshness,
   type SourceModuleLookup,
@@ -175,6 +181,42 @@ Deno.test("computeSourceFingerprint: tracks transitive dependency changes", asyn
     await Deno.writeTextFile(dep, "export const greeting = 'goodbye';");
     const after = await computeSourceFingerprint(entry, dir, noRecordedModules);
     assertNotEquals(before, after);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("computeSourceFingerprint: leaves out a module named only by import text in a template", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp_bf_fp_tpl_" });
+  try {
+    const entry = join(dir, "entry.ts");
+    const dep = join(dir, "dep.ts");
+    await Deno.writeTextFile(dep, "export const greeting = 'hello';");
+    await Deno.writeTextFile(
+      entry,
+      [
+        "import { greeting } from './dep.ts';",
+        'export const generated = `import { x } from "./example.ts";`;',
+        "export const g = greeting;",
+      ].join("\n"),
+    );
+    const before = await computeSourceFingerprint(
+      entry,
+      dir,
+      noRecordedModules,
+    );
+
+    await Deno.writeTextFile(join(dir, "example.ts"), "export const x = 1;");
+    assertEquals(
+      await computeSourceFingerprint(entry, dir, noRecordedModules),
+      before,
+    );
+
+    await Deno.writeTextFile(dep, "export const greeting = 'goodbye';");
+    assertNotEquals(
+      await computeSourceFingerprint(entry, dir, noRecordedModules),
+      before,
+    );
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
@@ -1230,4 +1272,23 @@ Deno.test("scanCatalogFreshness: a removed row's recorded modules are forgotten 
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
+});
+
+Deno.test("keptBundleWarning: one line with the bundler's cause and none of its notices", () => {
+  assertEquals(
+    keptBundleWarning(
+      "/r/mine.ts",
+      "deno bundle failed for /r/mine.ts: ⚠️  deno bundle is experimental and subject to changes\n" +
+        "error: SyntaxError: Expression expected\n  |\n2 | const broken = ;\n" +
+        "  |                ~\n    at file:///r/mine.ts:2:16\nerror: bundling failed",
+    ),
+    "the source no longer bundles, so its previous build is still used: " +
+      "error: SyntaxError: Expression expected 2 | const broken = ; at file:///r/mine.ts:2:16",
+  );
+  assertStringIncludes(keptBundleWarning("/r/mine.ts", ""), "no reason");
+});
+
+Deno.test("keptBundleFingerprint: differs from the source's own and is stable", () => {
+  assertNotEquals(keptBundleFingerprint("abc"), "abc");
+  assertEquals(keptBundleFingerprint("abc"), keptBundleFingerprint("abc"));
 });

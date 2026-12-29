@@ -30,6 +30,7 @@ const DIRECT: ForwardingOptions = {
   peer: "203.0.113.7",
   protocol: "https",
   trustProxy: false,
+  trustedProxyHops: 1,
   removedPrefix: "/w/a",
 };
 
@@ -97,6 +98,16 @@ Deno.test("forwardRequestHeaders: hop-by-hop headers, the ones Connection names,
   }
 });
 
+Deno.test("forwardRequestHeaders: a local hub's token is never sent on to a serve", () => {
+  for (const options of [DIRECT, { ...DIRECT, removedPrefix: undefined }]) {
+    const headers = forwardRequestHeaders(
+      request({ "x-swamp-local-token": "stale-hub-token" }),
+      options,
+    );
+    assertEquals(headers.has("x-swamp-local-token"), false);
+  }
+});
+
 Deno.test("forwardRequestHeaders: forwarding headers a direct caller sends are overwritten", () => {
   const headers = forwardRequestHeaders(
     request({
@@ -124,15 +135,25 @@ Deno.test("forwardRequestHeaders: behind a trusted proxy the reported values are
       peer: "10.0.0.2",
       protocol: "http",
       trustProxy: true,
+      trustedProxyHops: 1,
       removedPrefix: "/w/a",
     },
   );
-  assertEquals(
-    headers.get("x-forwarded-for"),
-    "198.51.100.1, 10.0.0.9, 10.0.0.2",
-  );
+  assertEquals(headers.get("x-forwarded-for"), "10.0.0.9");
   assertEquals(headers.get("x-forwarded-host"), "serve.acme.internal");
   assertEquals(headers.get("x-forwarded-proto"), "https");
+});
+
+Deno.test("forwardRequestHeaders: behind a trusted proxy the child gets only the caller the proxies vouch for", () => {
+  const forwarded = (sent: string, trustedProxyHops: number) =>
+    forwardRequestHeaders(
+      request({ "x-forwarded-for": `${sent}, 198.51.100.4, 10.0.0.9` }),
+      { ...DIRECT, trustProxy: true, trustedProxyHops },
+    ).get("x-forwarded-for");
+  assertEquals(forwarded("203.0.113.66", 1), "10.0.0.9");
+  assertEquals(forwarded("203.0.113.67", 1), "10.0.0.9");
+  assertEquals(forwarded("203.0.113.66", 2), "198.51.100.4");
+  assertEquals(forwarded("203.0.113.67", 2), "198.51.100.4");
 });
 
 Deno.test("forwardRequestHeaders: behind a trusted proxy missing or unusable values fall back to the router's own", () => {
@@ -142,6 +163,7 @@ Deno.test("forwardRequestHeaders: behind a trusted proxy missing or unusable val
       peer: "10.0.0.2",
       protocol: "https",
       trustProxy: true,
+      trustedProxyHops: 1,
       removedPrefix: undefined,
     },
   );

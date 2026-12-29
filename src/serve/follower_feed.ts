@@ -37,7 +37,8 @@ import type { FollowerCopyFeed } from "./serve_leadership.ts";
 
 const logger = getSwampLogger(["serve", "follower-feed"]);
 
-export const FOLLOWER_FEED_SILENCE_MS = 15_000;
+/** two missed leader heartbeats plus slack, so one late heartbeat costs no restore */
+export const FOLLOWER_FEED_SILENCE_MS = 12_000;
 
 export const FOLLOWER_FEED_BARRIER_MS = 5_000;
 
@@ -59,6 +60,8 @@ export interface FollowerCatchUpState {
   readonly applied: number;
   readonly lastAskedLeaderHead: number | null;
   readonly lastFrameAgoMs: number | null;
+  /** kept while the same leader is followed again, until a frame applies */
+  readonly lastFailure: string | null;
 }
 
 /** local apply failures in a row after which /ready reports the follower broken */
@@ -102,6 +105,10 @@ function isLocalApplyFailure(error: unknown): boolean {
   return true;
 }
 
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 export interface FeedChange {
   readonly cursor: number;
   readonly commit: unknown;
@@ -128,7 +135,8 @@ export class FollowerFeed implements FollowerCopyFeed {
   #lastFrameAt: number | undefined;
   #applied = 0;
   #lastHead: number | undefined;
-  #failed = false;
+  #failure: string | undefined;
+  #lastFailure: string | undefined;
   #chain: Promise<void> = Promise.resolve();
   #heads = new Map<string, (cursor: number) => void>();
   #appliedWaiters = new Set<() => void>();
@@ -137,6 +145,11 @@ export class FollowerFeed implements FollowerCopyFeed {
   #followedAt: number | undefined;
   #generation = 0;
   #localApplyFailures = 0;
+  /** when a frame last arrived from the leader in #heardFrom, applied or not */
+  #heardAt: number | undefined;
+  #heardFrom:
+    | { readonly instanceId: string; readonly fence: number }
+    | undefined;
 
   constructor(options: FollowerFeedOptions) {
     this.#options = options;
@@ -146,7 +159,8 @@ export class FollowerFeed implements FollowerCopyFeed {
   current(leader: ServeLeader | undefined): boolean {
     const followed = this.#leader;
     if (
-      this.#socket === undefined || this.#failed || followed === undefined ||
+      this.#socket === undefined || this.#failure !== undefined ||
+      followed === undefined ||
       leader === undefined || leader.instanceId !== followed.instanceId ||
       leader.fence !== followed.fence || this.#lastFrameAt === undefined
     ) {
@@ -157,6 +171,61 @@ export class FollowerFeed implements FollowerCopyFeed {
 
   get live(): boolean {
     return this.current(this.#leader);
+  }
+
+  /** when the followed leader's feed is past the silence bound; a frame moves it */
+  silentAt(): number | undefined {
+    if (this.#leader?.address === undefined) return undefined;
+    const since = this.#lastFrameAt ?? this.#followedAt;
+    return since === undefined ? undefined : since + FOLLOWER_FEED_SILENCE_MS;
+  }
+
+  /**
+   * no frame within the bound from the leader and fence it follows, and not
+   * failed: a feed still connecting is not silent until the bound passes
+   */
+  silent(leader: ServeLeader | undefined): boolean {
+    const followed = this.#leader;
+    const silentAt = this.silentAt();
+    return this.#failure === undefined && followed?.address !== undefined &&
+      leader !== undefined && leader.instanceId === followed.instanceId &&
+      leader.fence === followed.fence && silentAt !== undefined &&
+      this.#now() > silentAt;
+  }
+
+  /** why it is not current, for the log of the restore that replaces it */
+  staleReason(leader: ServeLeader | undefined): string | undefined {
+    if (this.current(leader)) return undefined;
+    const followed = this.#leader;
+    if (followed === undefined) return "it follows no leader";
+    if (leader === undefined) return "no leader is named";
+    if (
+      leader.instanceId !== followed.instanceId ||
+      leader.fence !== followed.fence
+    ) {
+      return "the leader changed";
+    }
+    if (this.#failure !== undefined) return `it failed: ${this.#failure}`;
+    if (this.#socket === undefined) return "it has no connection";
+    if (this.#lastFrameAt === undefined) return "no frame arrived yet";
+    return `no frame for ${
+      this.#now() - this.#lastFrameAt
+    } ms, past the ${FOLLOWER_FEED_SILENCE_MS} ms allowed`;
+  }
+
+  /**
+   * for /ready: no frame has arrived from the leader last followed at an
+   * address for the silence bound; following that leader again keeps the clock
+   */
+  silenceReason(): string | undefined {
+    const heardAt = this.#heardAt;
+    if (this.#heardFrom === undefined || heardAt === undefined) {
+      return undefined;
+    }
+    const quiet = this.#now() - heardAt;
+    return quiet > FOLLOWER_FEED_SILENCE_MS
+      ? `no frame from the leader for ${quiet} ms, past the ${FOLLOWER_FEED_SILENCE_MS} ms allowed`
+      : undefined;
   }
 
   /**
@@ -176,20 +245,30 @@ export class FollowerFeed implements FollowerCopyFeed {
       lastFrameAgoMs: this.#lastFrameAt === undefined
         ? null
         : this.#now() - this.#lastFrameAt,
+      lastFailure: this.#lastFailure ?? null,
     };
   }
 
   follow(leader: ServeLeader | undefined): void {
     this.#close();
     this.#leader = leader;
-    this.#failed = false;
+    this.#failure = undefined;
     this.#lastFrameAt = undefined;
     this.#followedAt = this.#now();
+    const heard = this.#heardFrom;
+    if (
+      leader?.address !== undefined &&
+      (heard?.instanceId !== leader.instanceId || heard.fence !== leader.fence)
+    ) {
+      this.#heardFrom = { instanceId: leader.instanceId, fence: leader.fence };
+      this.#heardAt = this.#now();
+      this.#lastFailure = undefined;
+    }
     const generation = ++this.#generation;
     if (leader?.address === undefined) return;
     void this.#open(generation).catch((error) => {
       if (generation !== this.#generation) return;
-      this.#failed = true;
+      this.#noteFailure(errorText(error));
       logger.info`Following the leader's commit feed failed: ${error}`;
     });
   }
@@ -287,17 +366,20 @@ export class FollowerFeed implements FollowerCopyFeed {
   async #open(generation: number): Promise<void> {
     const token = await this.#options.peerToken();
     if (generation !== this.#generation) return;
+    // before the socket: a copy that cannot name its cursor opens none
+    const applied = this.#options.copyCursor();
     const opened = this.#options.link.openSocket("/", {
       authorization: `Bearer ${token}`,
     });
     if (opened === undefined) {
-      this.#failed = true;
+      this.#noteFailure("this node has no leader address to connect to");
       return;
     }
     const socket = opened.socket;
     this.#socket = socket;
-    this.#applied = this.#options.copyCursor();
+    this.#applied = applied;
     let connected = false;
+    let socketError = "";
     socket.onopen = () => {
       connected = true;
       socket.send(JSON.stringify({
@@ -319,14 +401,21 @@ export class FollowerFeed implements FollowerCopyFeed {
       if (typeof event.data !== "string") return;
       this.#onFrame(event.data, generation);
     };
-    socket.onerror = () => {};
-    socket.onclose = () => {
+    socket.onerror = (event) => {
+      if (event instanceof ErrorEvent) socketError = event.message;
+    };
+    socket.onclose = (event) => {
       if (generation !== this.#generation) return;
       // #close() lets go of the socket first, and one never opened is a
       // connect failure, not the leader going
       const closedByLeader = connected && this.#socket === socket;
       this.#socket = undefined;
-      this.#failed = true;
+      this.#noteFailure(
+        socketError ||
+          `the connection closed with code ${event.code}${
+            event.reason ? `: ${event.reason}` : ""
+          }`,
+      );
       this.#wakeAppliedWaiters();
       if (closedByLeader) this.#options.onLeaderGoing?.("closed");
     };
@@ -345,6 +434,7 @@ export class FollowerFeed implements FollowerCopyFeed {
       return;
     }
     if (frame.type === "commits.head" && typeof frame.id === "string") {
+      this.#heardAt = this.#now();
       const cursor = frame.payload?.cursor;
       const resolve = this.#heads.get(frame.id);
       this.#heads.delete(frame.id);
@@ -353,13 +443,15 @@ export class FollowerFeed implements FollowerCopyFeed {
     }
     if (frame.id !== SUBSCRIBE_ID) return;
     if (frame.type === "error") {
-      logger.info`The leader ended its commit feed (${
-        String(frame.error?.code)
-      }): ${String(frame.error?.message)}`;
-      this.#fail();
+      const code = String(frame.error?.code);
+      const message = String(frame.error?.message);
+      logger.info`The leader ended its commit feed (${code}): ${message}`;
+      this.#fail(`the leader ended it (${code}): ${message}`);
       return;
     }
     if (frame.type !== "commits.subscribe") return;
+    // on arrival: a slow apply is not the leader falling silent
+    this.#heardAt = this.#now();
     if (frame.payload?.steppingDown === true) {
       logger.info`The leader is stepping down`;
       this.#options.onLeaderGoing?.("frame");
@@ -367,13 +459,15 @@ export class FollowerFeed implements FollowerCopyFeed {
     const changes = frame.payload?.changes;
     const cursor = frame.payload?.cursor;
     if (!Array.isArray(changes) || typeof cursor !== "number") {
-      this.#fail();
+      this.#fail("the leader sent a frame without changes or a cursor");
       return;
     }
     this.#chain = this.#chain.then(async () => {
       // a step the previous socket queued, from a leader this node does not
       // follow, applies nothing and marks nothing fresh
-      if (this.#failed || generation !== this.#generation) return;
+      if (this.#failure !== undefined || generation !== this.#generation) {
+        return;
+      }
       try {
         if (changes.length > 0) {
           await this.#options.apply(changes as FeedChange[]);
@@ -382,6 +476,7 @@ export class FollowerFeed implements FollowerCopyFeed {
         this.#applied = Math.max(this.#applied, cursor);
         this.#lastFrameAt = this.#now();
         this.#localApplyFailures = 0;
+        if (this.#failure === undefined) this.#lastFailure = undefined;
         this.#options.onFresh();
         this.#wakeAppliedWaiters();
       } catch (error) {
@@ -389,14 +484,21 @@ export class FollowerFeed implements FollowerCopyFeed {
         if (isLocalApplyFailure(error)) this.#localApplyFailures++;
         logger
           .info`Applying the leader's commit feed failed; the copy is restored from the lineage instead: ${error}`;
-        this.#fail();
+        this.#fail(`applying the leader's commits failed: ${errorText(error)}`);
       }
     });
   }
 
-  #fail(): void {
-    this.#failed = true;
+  #fail(cause: string): void {
+    this.#noteFailure(cause);
     this.#close();
+  }
+
+  /** the first cause stands: the close that follows it says less */
+  #noteFailure(cause: string): void {
+    if (this.#failure !== undefined) return;
+    this.#failure = cause;
+    this.#lastFailure = cause;
   }
 
   #close(): void {

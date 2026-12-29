@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { forwardedClientAddress } from "../client_address.ts";
+
 export type ListenerProtocol = "http" | "https";
 
 export interface ForwardingOptions {
@@ -25,6 +27,8 @@ export interface ForwardingOptions {
   readonly protocol: ListenerProtocol;
   /** whether the router itself sits behind a proxy whose forwarding headers it believes */
   readonly trustProxy: boolean;
+  /** how many proxies in front append to X-Forwarded-For, when trustProxy */
+  readonly trustedProxyHops: number;
   /** the path the router removed, `/w/<name>`; undefined for the root workspace */
   readonly removedPrefix: string | undefined;
   /** the one cookie a workspace's serve is sent; undefined forwards every cookie */
@@ -42,10 +46,13 @@ const HOP_BY_HOP = [
   "upgrade",
 ];
 
+// a local hub's token never reaches a serve, whatever a stale browser sends
+const LOCAL_HUB_TOKEN = "x-swamp-local-token";
+
 // Deno.serve already answered a caller's 100-continue, so the child is never
 // asked for a second one; Forwarded is dropped because only the X-Forwarded-*
 // headers below are vouched for
-const REQUEST_ONLY = ["expect", "forwarded"];
+const REQUEST_ONLY = ["expect", "forwarded", LOCAL_HUB_TOKEN];
 
 const WEBSOCKET_HANDSHAKE = [
   "host",
@@ -62,7 +69,6 @@ export function forwardRequestHeaders(
 ): Headers {
   const headers = new Headers(req.headers);
   const prior = {
-    for: options.trustProxy ? req.headers.get("x-forwarded-for") : null,
     host: options.trustProxy
       ? firstEntry(req.headers.get("x-forwarded-host"))
       : null,
@@ -81,9 +87,17 @@ export function forwardRequestHeaders(
   // Request.url instead of a Host header
   const host = req.headers.get("host") ?? new URL(req.url).host;
   headers.set("host", host);
+  // the one address the child keys its limits and audit by, never a chain a
+  // caller could have started
   headers.set(
     "x-forwarded-for",
-    prior.for ? `${prior.for}, ${options.peer}` : options.peer,
+    options.trustProxy
+      ? forwardedClientAddress(
+        req.headers.get("x-forwarded-for"),
+        options.peer,
+        options.trustedProxyHops,
+      )
+      : options.peer,
   );
   headers.set("x-forwarded-host", prior.host ?? host);
   headers.set(

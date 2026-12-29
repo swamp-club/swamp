@@ -18,10 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals } from "@std/assert";
-import { join } from "@std/path";
 import {
   closeV3Datastores,
   confirmV3Replicated,
+  confirmV3ReplicatedWithin,
   holdV3Writer,
   v3CommitMark,
   v3DatastoreFor,
@@ -31,34 +31,13 @@ import { confirmRequest, send } from "../src/serve/handlers/shared.ts";
 import type { ServerMessage } from "../src/serve/protocol.ts";
 import {
   commitIn,
+  publishedCursor,
   type ReplicationEnv,
   SIDECAR_TESTS_IGNORED,
   withReplicationEnv,
 } from "./datastore_v3_litestream_helpers.ts";
 
 const ignore = SIDECAR_TESTS_IGNORED;
-
-function publishedCursor(env: ReplicationEnv): number {
-  let highest = -1;
-  const lineages = join(env.datastorePath, "_control", "lineage");
-  let fences: Deno.DirEntry[];
-  try {
-    fences = [...Deno.readDirSync(lineages)];
-  } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return highest;
-    throw error;
-  }
-  for (const fence of fences) {
-    for (const entry of Deno.readDirSync(join(lineages, fence.name))) {
-      if (!entry.name.startsWith("head-")) continue;
-      const head = JSON.parse(
-        Deno.readTextFileSync(join(lineages, fence.name, entry.name)),
-      ) as { mark: { cursor: number } };
-      highest = Math.max(highest, head.mark.cursor);
-    }
-  }
-  return highest;
-}
 
 interface Reply {
   readonly message: ServerMessage;
@@ -292,6 +271,43 @@ Deno.test({
       assertEquals(replies[1].message.type, "done");
       assert(replies[1].published >= replies[1].committed);
       assertEquals(state.syncs - before, 2);
+      await closeV3Datastores();
+    }, { deps: { control } });
+  },
+});
+
+Deno.test({
+  name:
+    "confirmV3ReplicatedWithin: a command's first publish syncs with its own deadline, not serve's request deadline",
+  ignore,
+  async fn() {
+    const deadlines: number[] = [];
+    const control = {
+      info: unixLitestreamControl.info,
+      sync: (
+        socket: string,
+        db: string,
+        deadline: number,
+        signal?: AbortSignal,
+      ) => {
+        deadlines.push(deadline);
+        return unixLitestreamControl.sync(socket, db, deadline, signal);
+      },
+    };
+    await withReplicationEnv(async (env) => {
+      await holdV3Writer(env.config, env.repoDir, { retakeLost: true });
+      await commitIn(env, 1);
+      await confirmV3ReplicatedWithin(env.datastorePath, 600_000);
+      assert(deadlines.length > 0);
+      assert(
+        deadlines.every((deadline) => deadline > 10_000),
+        `deadlines: ${deadlines}`,
+      );
+      assert(
+        publishedCursor(env) >=
+          v3DatastoreFor(env.repoDir, env.config).commitStore.highWaterMark()
+            .cursor,
+      );
       await closeV3Datastores();
     }, { deps: { control } });
   },

@@ -17,7 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { withSyncGate } from "../sync_gate.ts";
+import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
+import { RepoPath } from "../../domain/repo/repo_path.ts";
+import { RetentionPolicy } from "../../domain/retention/retention_policy.ts";
+import { shortensRunRetention } from "../../domain/retention/run_retention.ts";
 import { listWorkflows } from "../../domain/workflows/workflow_listing.ts";
+import { effectiveTimezone } from "../../domain/workflows/workflow_scheduler.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
 import {
   createWorkflowApprovalsDeps,
@@ -72,6 +78,11 @@ import {
   type WorkflowRejectData,
 } from "../../libswamp/workflows/reject.ts";
 import {
+  workflowRecover,
+  type WorkflowRecoverDeps,
+} from "../../libswamp/workflows/recover.ts";
+import { localOwnerLiveness } from "../../infrastructure/persistence/run_tracker_store.ts";
+import {
   createWorkflowValidateDeps,
   pulledExtensionWorkflowScope,
   workflowValidate,
@@ -104,9 +115,24 @@ import {
 import { workflowSchema } from "../../libswamp/workflows/schema.ts";
 import { workflowsDirFor } from "../../libswamp/workflows/broken_workflow.ts";
 import {
+  filterWorkflowSearchItems,
+  readDefinitionTypeEntries,
   workflowSearch,
   type WorkflowSearchDeps,
+  type WorkflowSearchItem,
 } from "../../libswamp/workflows/search.ts";
+import {
+  parseWorkflowQuery,
+  queryNeedsDefinitionTypes,
+} from "../../domain/workflows/workflow_query.ts";
+import type { DefinitionTypeEntry } from "../../domain/workflows/definition_types.ts";
+import type {
+  DefinitionOwnerIndex,
+  DefinitionOwnerMatch,
+} from "../../domain/definitions/repositories.ts";
+import type { DefinitionId } from "../../domain/definitions/definition.ts";
+import { isUuid } from "../../domain/models/uuid.ts";
+import { createCurrentWorkspaceLookup } from "../../libswamp/workspace/current_workspace.ts";
 import {
   createStepLockHook,
   createWorkflowRunDeps,
@@ -135,6 +161,7 @@ import type {
   WorkflowHistoryGetPayload,
   WorkflowHistoryLogsPayload,
   WorkflowHistorySearchPayload,
+  WorkflowRecoverPayload,
   WorkflowRejectPayload,
   WorkflowResumePayload,
   WorkflowRunPayload,
@@ -176,6 +203,7 @@ import { exactRunReference } from "../../libswamp/workflows/run_lookup.ts";
 import {
   createWorkflowId,
   createWorkflowRunId,
+  type WorkflowId,
 } from "../../domain/workflows/workflow_id.ts";
 import {
   isGuardedRunRecord,
@@ -206,6 +234,7 @@ import { createEphemeralStore } from "../../infrastructure/persistence/ephemeral
 import {
   extractTraceContext,
   runWithParentTrace,
+  setActiveSpanAttributes,
   withSpan,
 } from "../../infrastructure/tracing/mod.ts";
 import { YamlEvaluatedWorkflowRepository } from "../../infrastructure/persistence/yaml_evaluated_workflow_repository.ts";
@@ -214,6 +243,7 @@ import {
   SWAMP_SUBDIRS,
 } from "../../infrastructure/persistence/paths.ts";
 import { runInRootUnitOfWork } from "../../infrastructure/persistence/repo_unit_of_work.ts";
+import { serveRunPublisher } from "../run_publisher.ts";
 import { WorkflowRunCheckpointer } from "../../infrastructure/persistence/workflow_run_checkpointer.ts";
 import {
   type ActiveRun,
@@ -248,6 +278,7 @@ import {
   autoResumeAfterApproval,
   autoResumeParentAfterChild,
   ownerResumesRun,
+  serveMayActOnRun,
   startDetachedResume,
 } from "../resume_launcher.ts";
 import {
@@ -284,6 +315,7 @@ import {
   filterByResources,
   getConnectionClient,
   handlerLibSwampContext,
+  isAppRequestId,
   isAuthorized,
   LibSwampStreamError,
   lockTimeoutErrorForClient,
@@ -300,6 +332,7 @@ import {
   send,
   sendError,
   sendTraced,
+  servedRepoPath,
   socketAuthority,
   subscribeUntilDetach,
   wasRequestErrored,
@@ -338,9 +371,10 @@ import {
   workflowAccessResource,
 } from "./resource_resolution.ts";
 import {
-  continueAfterSignal,
-  deliverSignalForCaller,
+  deliverAnswerAndContinue,
+  type SignalDeliveryResult,
 } from "../signal_delivery.ts";
+import { startSignalsHeldForEndedRun } from "../signal_start.ts";
 import { SIGNAL_WAITS_NOT_CONFIGURED } from "../../domain/workflows/signal_wait_store.ts";
 import { authorizeWorkflowEdit } from "./workflow_step_authorization.ts";
 import { containedLogFileReader } from "./log_file_containment.ts";
@@ -891,6 +925,42 @@ export async function handleWorkflowRun(
   );
 }
 
+/**
+ * a DefinitionTypeLookup reads only the names and UUID ids steps reference, so
+ * it answers from these entries as from every definition
+ */
+async function referencedDefinitionTypeEntries(
+  index: DefinitionOwnerIndex,
+  references: readonly string[],
+  signal: AbortSignal,
+): Promise<DefinitionTypeEntry[]> {
+  const view = await index.begin(signal);
+  const entries = new Map<string, DefinitionTypeEntry>();
+  const add = (owners: readonly DefinitionOwnerMatch[]) => {
+    for (const { definition, type, primary } of owners) {
+      const entry: DefinitionTypeEntry = {
+        id: definition.id,
+        name: definition.name,
+        type: type.normalized,
+        ...(primary ? {} : { auto: true }),
+      };
+      entries.set(
+        JSON.stringify([entry.id, entry.name, entry.type, !primary]),
+        entry,
+      );
+    }
+  };
+  for (const reference of references) {
+    add(await view.findAllByName(reference));
+    if (!isUuid(reference)) continue;
+    // the lookup matches ids in any case; a run matches them as written
+    for (const id of new Set([reference, reference.toLowerCase()])) {
+      add(await view.findAllById(id as DefinitionId));
+    }
+  }
+  return [...entries.values()];
+}
+
 export async function handleWorkflowSearch(
   socket: WebSocket,
   ctx: ConnectionContext,
@@ -912,9 +982,37 @@ export async function handleWorkflowSearch(
 
   try {
     const libCtx = handlerLibSwampContext(ctx);
+    const canonical = canonicalResources(ctx);
     const deps: WorkflowSearchDeps = {
       findAllWorkflows: () => ctx.repoContext.workflowRepo.findAll(),
+      currentWorkspace: createCurrentWorkspaceLookup(ctx.repoDir),
     };
+    if (queryNeedsDefinitionTypes(parseWorkflowQuery(payload?.query ?? ""))) {
+      // narrowed before matching: a uses:<type> match would otherwise tell the
+      // caller the type of a definition it may not read
+      const definitionIndex = ctx.definitionIndex;
+      deps.findDefinitions = async (references) => {
+        const entries = definitionIndex
+          ? await referencedDefinitionTypeEntries(
+            definitionIndex,
+            references,
+            controller.signal,
+          )
+          : await readDefinitionTypeEntries(ctx.repoContext.definitionRepo);
+        const readable = await filterByResources(
+          entries,
+          (entry) => canonical.model(entry.id, entry.name, entry.type),
+          socket,
+          principal,
+          "read",
+          ctx,
+        );
+        setActiveSpanAttributes({
+          "definition_types.considered": entries.length,
+        });
+        return readable;
+      };
+    }
 
     let result: Record<string, unknown> | undefined;
     await consumeStream(
@@ -935,25 +1033,39 @@ export async function handleWorkflowSearch(
       return;
     }
 
-    const data = (result ?? {}) as {
-      results?: Array<{ id: string; name: string }>;
-    };
-    const canonical = canonicalResources(ctx);
-    const { page, total } = paginate(
-      await filterByResources(
-        data.results ?? [],
-        (item) => canonical.workflowOwners(item.id, item.name),
-        socket,
-        principal,
-        "read",
-        ctx,
-      ),
-      payload?.offset,
-      payload?.limit,
+    const data = (result ?? {}) as { results?: WorkflowSearchItem[] };
+    const matched = filterWorkflowSearchItems(
+      data.results ?? [],
+      payload?.query,
+    )
+      .filter((item) =>
+        payload?.hasGuidance !== true || item.guidance !== undefined
+      );
+    const readable = await withSpan(
+      "swamp.serve.authorize",
+      { "workflow_search.considered": matched.length },
+      async (span) => {
+        const kept = await filterByResources(
+          matched,
+          (item) => canonical.workflowOwners(item.id, item.name),
+          socket,
+          principal,
+          "read",
+          ctx,
+        );
+        span.setAttribute("workflow_search.readable", kept.length);
+        return kept;
+      },
     );
+    // filtered before paging, so total counts matches and a page holds only them
+    const { page, total } = paginate(readable, payload?.offset, payload?.limit);
     data.results = page;
+    setActiveSpanAttributes({
+      "workflow_search.total": total,
+      "workflow_search.results": page.length,
+    });
 
-    send(socket, {
+    await sendTraced(socket, {
       type: "workflow.search",
       id: requestId,
       payload: { data, total },
@@ -1014,8 +1126,6 @@ export async function handleWorkflowApprovals(
     const deps = createWorkflowApprovalsDeps(
       ctx.repoContext.workflowRepo,
       runRepo,
-      (workflowId, signal) =>
-        runRepo.findByStatus(workflowId, "suspended", signal),
       (workflowId) => evaluatedRepo.findById(workflowId),
     );
 
@@ -1160,13 +1270,28 @@ export async function handleWorkflowGet(
 
   try {
     const libCtx = handlerLibSwampContext(ctx);
-    const deps = createWorkflowGetDeps(ctx.repoContext.workflowRepo);
+    const repoDeps = createWorkflowGetDeps(
+      ctx.repoContext.workflowRepo,
+      ctx.repoDir,
+    );
+    const deps = {
+      ...repoDeps,
+      getWorkflowPath: (id: WorkflowId) => {
+        const path = repoDeps.getWorkflowPath(id);
+        return path === undefined
+          ? undefined
+          : servedRepoPath(ctx.repoDir, path);
+      },
+    };
 
     let result: Record<string, unknown> | undefined;
     await consumeStream(
       workflowGet(libCtx, deps, workflow.idOrName, {
         byId: workflow.byId,
         expectedName: workflow.expectedName,
+        withDefinition: payload.withDefinition === true &&
+          !isAppRequestId(requestId),
+        withRunRetention: payload.withRunRetention === true,
       }),
       {
         resolving: () => {},
@@ -1213,16 +1338,23 @@ export async function handleWorkflowHistoryGet(
   const access = await resolveRunAccess(
     ctx.repoContext.workflowRepo,
     async () => {
+      const repoDeps = createWorkflowHistoryGetDeps(
+        ctx.repoDir,
+        ctx.datastoreResolver,
+        ctx.repoContext.workflowRepo,
+        dataReadPolicy(socket, ctx, principal, controller.signal),
+        ctx.repoContext.signalWaits,
+        ctx.repoContext.unreadableContent,
+        ctx.repoContext.takesForwardedRunRecords,
+      );
       const deps = {
-        ...createWorkflowHistoryGetDeps(
-          ctx.repoDir,
-          ctx.datastoreResolver,
-          ctx.repoContext.workflowRepo,
-          dataReadPolicy(socket, ctx, principal, controller.signal),
-          ctx.repoContext.signalWaits,
-          ctx.repoContext.unreadableContent,
-          ctx.repoContext.takesForwardedRunRecords,
-        ),
+        ...repoDeps,
+        getRunPath: (workflowId: WorkflowId, runId: string) => {
+          const path = repoDeps.getRunPath(workflowId, runId);
+          return path === undefined
+            ? undefined
+            : servedRepoPath(ctx.repoDir, path);
+        },
         retentionWatermarks: ctx.repoContext.retentionWatermarks,
       };
       return {
@@ -1987,6 +2119,7 @@ export async function handleWorkflowApprove(
           ctx,
           workflow,
           payload.runId,
+          payload.idempotencyKey !== undefined,
         );
         if (!reserved.ok) {
           const busy = payload.strictGate === true
@@ -2038,6 +2171,8 @@ export async function handleWorkflowApprove(
             expectedName: workflow.expectedName,
             ...gateTargetOf(payload),
             reason: payload.reason,
+            idempotencyKey: payload.idempotencyKey,
+            replayOnly: reserved.replayOnly,
             runId: reserved.runId,
             decidedBy: principal
               ? principalToString(principal)
@@ -2114,8 +2249,8 @@ export async function handleWorkflowApprove(
   let autoResumed = false;
   let ownerResumes = false;
   try {
-    ownerResumes = await ownerResumesRun(ctx, result);
-    autoResumed = await autoResumeAfterApproval(
+    ownerResumes = !result.replayed && await ownerResumesRun(ctx, result);
+    autoResumed = !result.replayed && await autoResumeAfterApproval(
       ctx,
       result,
       principal ? principalToString(principal) : null,
@@ -2168,7 +2303,7 @@ export async function handleWorkflowSignal(
   payload: WorkflowSignalPayload,
   principal: Principal | null,
 ): Promise<void> {
-  const result = await deliverSignalForCaller(
+  await deliverAnswerAndContinue(
     ctx,
     accessCallerOf(socket, principal),
     "waitId" in payload
@@ -2182,18 +2317,32 @@ export async function handleWorkflowSignal(
         requestId,
         workflow: payload.workflow,
         key: payload.key,
+        ...(payload.scope !== undefined ? { scope: payload.scope } : {}),
         payload: payload.payload,
         // A client from before the pending reply cannot read one.
         holdEarly: payload.acceptsPending === true,
         // Nor can one from before the accepted reply read that.
         acceptsReceipt: payload.acceptsReceipt === true,
+        // Nor one from before a signal could start a run read that.
+        acceptsStarted: payload.acceptsStarted === true,
         ...idempotencyKeyOf(payload),
       },
+    captureDecisionSubject(socket, principal),
     {
       onWorkflowResolved: (name) =>
         recordAuditedResource(socket, requestId, "workflow", name, ctx),
+      // The reply goes before the run is continued.
+      answer: (result) => answerWorkflowSignal(socket, ctx, requestId, result),
     },
   );
+}
+
+function answerWorkflowSignal(
+  socket: WebSocket,
+  ctx: ConnectionContext,
+  requestId: string,
+  result: SignalDeliveryResult,
+): void {
   switch (result.status) {
     case "delivered":
       if (result.data.workflowName !== undefined) {
@@ -2210,11 +2359,6 @@ export async function handleWorkflowSignal(
         id: requestId,
         payload: { data: result.data },
       });
-      await continueAfterSignal(
-        ctx,
-        result,
-        captureDecisionSubject(socket, principal),
-      );
       return;
     case "pending":
       // Nothing took the signal yet, so there is no run to continue.
@@ -2239,11 +2383,20 @@ export async function handleWorkflowSignal(
         id: requestId,
         payload: { accepted: result.data },
       });
-      await continueAfterSignal(
+      return;
+    case "started":
+      recordAuditedResource(
+        socket,
+        requestId,
+        "workflow",
+        result.data.workflowName,
         ctx,
-        result,
-        captureDecisionSubject(socket, principal),
       );
+      send(socket, {
+        type: "workflow.signal",
+        id: requestId,
+        payload: { started: result.data },
+      });
       return;
     case "not_found":
       sendError(socket, requestId, "not_found", result.message, {
@@ -2434,6 +2587,7 @@ export async function handleWorkflowReject(
           ctx,
           workflow,
           payload.runId,
+          payload.idempotencyKey !== undefined,
         );
         if (!reserved.ok) {
           const busy = payload.strictGate === true
@@ -2496,6 +2650,8 @@ export async function handleWorkflowReject(
             expectedName: workflow.expectedName,
             ...gateTargetOf(payload),
             reason: payload.reason,
+            idempotencyKey: payload.idempotencyKey,
+            replayOnly: reserved.replayOnly,
             runId: reserved.runId,
             decidedBy: principal
               ? principalToString(principal)
@@ -2584,7 +2740,11 @@ export async function handleWorkflowReject(
   // launched once the decision is saved, pushed and released; it may wait on a
   // parent this instance still drives, so the reply does not wait
   const rejectedRun = rejected;
-  if (rejectedRun) {
+  if (rejectedRun && !rejectedRun.replayed) {
+    void startSignalsHeldForEndedRun(ctx, {
+      workflowId: rejectedRun.workflowId,
+      runId: rejectedRun.runId,
+    });
     autoResumeParentAfterChild(
       ctx,
       { workflowId: rejectedRun.workflowId, runId: rejectedRun.runId },
@@ -2707,7 +2867,12 @@ async function windingDownRuns(
 }
 
 type ReservedSuspendedRun =
-  | { ok: true; runId: string; release: (() => void) | undefined }
+  | {
+    ok: true;
+    runId: string;
+    release: (() => void) | undefined;
+    replayOnly?: boolean;
+  }
   | { ok: false; message: string };
 
 /**
@@ -2718,13 +2883,14 @@ async function reserveSuspendedRun(
   ctx: ConnectionContext,
   workflow: { idOrName: string; byId: boolean; expectedName?: string },
   runId: string | undefined,
+  allowSettled = false,
 ): Promise<ReservedSuspendedRun> {
   const { run } = await resolveSuspendedRun(
     ctx.repoContext.workflowRepo,
     ctx.repoContext.workflowRunRepo,
     workflow.idOrName,
     runId,
-    { byId: workflow.byId, expectedName: workflow.expectedName },
+    { byId: workflow.byId, expectedName: workflow.expectedName, allowSettled },
   ).catch((error: unknown) => {
     // the code approve and reject give the same refusal locally
     throw error instanceof UserError
@@ -2734,7 +2900,11 @@ async function reserveSuspendedRun(
   const registry = ctx.activeRunRegistry;
   if (!registry) return { ok: true, runId: run.id, release: undefined };
   const release = registry.reserve(run.id);
-  if (!release) return { ok: false, message: SUSPENDED_RUN_BUSY_MESSAGE };
+  if (!release) {
+    return allowSettled
+      ? { ok: true, runId: run.id, release: undefined, replayOnly: true }
+      : { ok: false, message: SUSPENDED_RUN_BUSY_MESSAGE };
+  }
   return { ok: true, runId: run.id, release };
 }
 
@@ -2921,6 +3091,70 @@ async function abortActiveWorkflowRun(
   return workflowName;
 }
 
+export async function handleWorkflowRecover(
+  socket: WebSocket,
+  ctx: ConnectionContext,
+  requestId: string,
+  payload: WorkflowRecoverPayload,
+  principal: Principal | null,
+): Promise<void> {
+  const failed = "workflow_recover_failed";
+  const target = await resolveWorkflowRequest(ctx, payload.workflowIdOrName);
+  if (
+    !authorizeResolved(
+      socket,
+      requestId,
+      principal,
+      "run",
+      target,
+      payload.workflowIdOrName,
+      "workflow",
+      ctx,
+      failed,
+    )
+  ) return;
+  const workflow = targetArgument(target, payload.workflowIdOrName);
+  const registry = ctx.activeRunRegistry;
+  const deps: WorkflowRecoverDeps = {
+    workflowRepo: ctx.repoContext.workflowRepo,
+    runRepo: ctx.repoContext.workflowRunRepo,
+    outputRepo: ctx.repoContext.outputRepo,
+    runTracker: ctx.runTracker,
+    ownerLiveness: localOwnerLiveness(ctx.instanceId),
+    claims: ctx.repoContext.continuationClaims,
+    reserveRun: registry ? (runId) => registry.reserve(runId) : undefined,
+    mayRecover: (run) => serveMayActOnRun(ctx, run),
+    recordCurrency: ctx.repoContext.runRecordCurrency,
+    inRootUnit: (fn) =>
+      payload.assessOnly ? fn() : runInRootUnitOfWork(
+        ctx.repoContext,
+        { flush: () => pushChangedToRemote(ctx) },
+        fn,
+      ),
+  };
+  try {
+    for await (
+      const event of workflowRecover(deps, {
+        workflowIdOrName: workflow.idOrName,
+        byId: workflow.byId,
+        expectedName: workflow.expectedName,
+        runId: payload.runId,
+        acknowledgeUnknown: payload.acknowledgeUnknown,
+        assessOnly: payload.assessOnly,
+      })
+    ) {
+      if (event.kind !== "completed") continue;
+      send(socket, {
+        type: "workflow.recover",
+        id: requestId,
+        payload: { data: event.data },
+      });
+    }
+  } catch (error) {
+    sendError(socket, requestId, failed, sanitizeErrorForClient(error));
+  }
+}
+
 export async function handleWorkflowResume(
   socket: WebSocket,
   ctx: ConnectionContext,
@@ -2959,7 +3193,14 @@ export async function handleWorkflowResume(
   }
   const registry = ctx.activeRunRegistry;
   if (!registry) {
-    const runCheckpointer = new WorkflowRunCheckpointer(ctx.repoContext);
+    const runCheckpointer = new WorkflowRunCheckpointer(ctx.repoContext, {
+      publisher: await serveRunPublisher(
+        ctx.repoDir,
+        ctx.repoContext,
+        ctx.datastoreConfig,
+        controller.signal,
+      ),
+    });
     // The root's flush is the post-resume push, on every outcome.
     await runInRootUnitOfWork(
       ctx.repoContext,
@@ -3313,6 +3554,13 @@ export async function handleWorkflowCreate(
   );
 }
 
+async function repoRetentionPolicy(repoDir: string): Promise<RetentionPolicy> {
+  const marker = await new RepoMarkerRepository().read(
+    RepoPath.create(repoDir),
+  );
+  return RetentionPolicy.fromConfig(marker?.garbageCollection);
+}
+
 /** a run file serve cannot read counts as guarded, as a forwarded delete's does */
 async function holdsGuardedRun(
   ctx: ConnectionContext,
@@ -3324,6 +3572,35 @@ async function holdsGuardedRun(
     )).some((run) => isGuardedRunRecord(run.toData()));
   } catch {
     return true;
+  }
+}
+
+async function refuseGuardedRuns(
+  ctx: ConnectionContext,
+  workflowId: WorkflowId,
+  runIds: readonly string[],
+): Promise<void> {
+  for (const runId of runIds) {
+    let run;
+    try {
+      run = await ctx.repoContext.workflowRunRepo.findById(
+        workflowId,
+        createWorkflowRunId(runId),
+      );
+    } catch (error) {
+      // unreadable counts as guarded, as at the start; its detail names paths,
+      // so it goes to the log and the client hears the run
+      logger.warn("Run {runId} could not be read during a delete: {error}", {
+        runId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      throw new Error(`run ${runId} could not be read during the delete`);
+    }
+    if (run !== null && isGuardedRunRecord(run.toData())) {
+      throw new Error(
+        `run ${runId} came to be driven by serve or to hold a decision during the delete; run the command again, which asks for admin`,
+      );
+    }
   }
 }
 
@@ -3352,9 +3629,12 @@ export async function handleWorkflowDelete(
   const workflow = targetArgument(target, payload.workflowIdOrName);
   // Deleting a run serve drives, or one holding a decision, would let a member
   // forward a first record under its id that drops the marker or decision.
+  const guards = ctx.repoContext.takesForwardedRunRecords === true &&
+    workflow.byId;
+  const guardedAtStart = guards &&
+    await holdsGuardedRun(ctx, workflow.idOrName);
   if (
-    ctx.repoContext.takesForwardedRunRecords === true && workflow.byId &&
-    await holdsGuardedRun(ctx, workflow.idOrName) &&
+    guardedAtStart &&
     !authorizeResolved(
       socket,
       requestId,
@@ -3368,70 +3648,93 @@ export async function handleWorkflowDelete(
     )
   ) return;
 
-  // the root pushes only once the success reply was sent
-  let replied = false;
-  await runInRootUnitOfWork(
-    ctx.repoContext,
-    {
-      flush: () =>
-        replied
-          ? pushChangedToRemote(ctx, {
-            onError: (error) =>
-              logger.warn(
-                "Failed to push workflow delete to remote datastore: {error}",
-                { error },
-              ),
-          })
-          : Promise.resolve(),
-    },
-    async () => {
-      try {
-        const libCtx = handlerLibSwampContext(ctx);
-        const deps = createWorkflowDeleteDeps(
-          ctx.repoDir,
-          ctx.datastoreResolver,
-          ctx.repoContext.markDirty,
-          ctx.repoContext.workflowRepo,
-          ctx.repoContext.signalWaits,
-          ctx.repoContext.continuationClaims?.store,
-        );
-
-        let result: Record<string, unknown> | undefined;
-        await consumeStream(
-          workflowDelete(libCtx, deps, {
-            workflowIdOrName: workflow.idOrName,
-            byId: workflow.byId,
-            expectedName: workflow.expectedName,
-            principalId: principal ? principalToString(principal) : undefined,
-          }),
-          {
-            deleting: () => {},
-            completed: (e) => {
-              result = e.data as unknown as Record<string, unknown>;
-            },
-            error: (e) => {
-              throw new Error(e.error.message);
-            },
-          },
-        );
-
-        if (controller.signal.aborted) {
-          sendError(socket, requestId, "cancelled", "Operation was cancelled");
-          return;
+  // each batch takes the gate and commits on its own, so other writers wait
+  // one batch, never the whole delete
+  const runBatch = <T>(fn: () => Promise<T>): Promise<T> =>
+    withSyncGate(ctx.syncGate, () =>
+      runInRootUnitOfWork(
+        ctx.repoContext,
+        {
+          flush: () =>
+            pushChangedToRemote(ctx, {
+              onError: (error) =>
+                logger.warn(
+                  "Failed to push workflow delete to remote datastore: {error}",
+                  { error },
+                ),
+            }),
+        },
+        fn,
+      ));
+  try {
+    const libCtx = handlerLibSwampContext(ctx);
+    const deps = {
+      ...createWorkflowDeleteDeps(
+        ctx.repoDir,
+        ctx.datastoreResolver,
+        ctx.repoContext.markDirty,
+        ctx.repoContext.workflowRepo,
+        ctx.repoContext.signalWaits,
+        ctx.repoContext.continuationClaims?.store,
+      ),
+      runBatch,
+      // the gate is released between batches, so a guarded run can arrive
+      // after the check above; each batch looks again while it holds the gate
+      ...(guards && !guardedAtStart
+        ? {
+          assertRunsDeletable: (
+            workflowId: WorkflowId,
+            runIds: readonly string[],
+          ) => refuseGuardedRuns(ctx, workflowId, runIds),
         }
+        : {}),
+    };
 
-        send(socket, {
-          type: "workflow.delete",
-          id: requestId,
-          payload: { data: result ?? {} },
-        });
-        replied = true;
-      } catch (error) {
-        const message = sanitizeErrorForClient(error);
-        sendError(socket, requestId, "workflow_delete_failed", message);
-      }
-    },
-  );
+    let result: Record<string, unknown> | undefined;
+    await consumeStream(
+      workflowDelete(libCtx, deps, {
+        workflowIdOrName: workflow.idOrName,
+        byId: workflow.byId,
+        expectedName: workflow.expectedName,
+        principalId: principal ? principalToString(principal) : undefined,
+        signal: controller.signal,
+      }),
+      {
+        deleting: () => {},
+        runs_deleted: (e) => {
+          logger.info(
+            "Deleted {deleted} of {total} runs of workflow {workflow}",
+            { deleted: e.deleted, total: e.total, workflow: workflow.idOrName },
+          );
+          send(socket, {
+            type: "workflow.delete.part",
+            id: requestId,
+            payload: { deleted: e.deleted, total: e.total },
+          });
+        },
+        completed: (e) => {
+          result = e.data as unknown as Record<string, unknown>;
+        },
+        error: (e) => {
+          throw new Error(e.error.message);
+        },
+      },
+    );
+
+    send(socket, {
+      type: "workflow.delete",
+      id: requestId,
+      payload: { data: result ?? {} },
+    });
+  } catch (error) {
+    const message = sanitizeErrorForClient(error);
+    sendError(
+      socket,
+      requestId,
+      controller.signal.aborted ? "cancelled" : "workflow_delete_failed",
+      message,
+    );
+  }
 }
 
 export async function handleWorkflowEdit(
@@ -3539,6 +3842,25 @@ export async function handleWorkflowEdit(
             // expressions and steps the edit adds are authorized against this
             // writer; those already stored are not
             authorizeContent: async (before, after) => {
+              // A shorter retention lets a forwarded first record replace a
+              // finished run sooner, so it needs admin; create takes only a
+              // name, so every retention a member sets passes through here.
+              if (
+                ctx.repoContext.takesForwardedRunRecords === true &&
+                shortensRunRetention(
+                  await repoRetentionPolicy(ctx.repoDir),
+                  before.garbageCollection,
+                  after.garbageCollection,
+                ) &&
+                !authorizeOrReject(
+                  socket,
+                  requestId,
+                  principal,
+                  "admin",
+                  workflowAccessResource(after),
+                  ctx,
+                ).allowed
+              ) return false;
               const refusal = await authorizeWorkflowEdit(
                 socketAuthority(socket, requestId, principal, ctx),
                 ctx,
@@ -3815,6 +4137,7 @@ export async function handleWorkflowTriggerSet(
   try {
     const entry: TriggerOverrideEntry = {
       schedule: payload.schedule,
+      ...(payload.timezone ? { timezone: payload.timezone } : {}),
       ...(payload.inputs && Object.keys(payload.inputs).length > 0
         ? { inputs: payload.inputs }
         : {}),
@@ -3897,6 +4220,7 @@ export async function handleWorkflowTriggerGet(
     if (workflow) {
       builtIn = {
         schedule: workflow.schedule ?? null,
+        timezone: workflow.timezone ?? null,
         inputs: workflow.triggerInputs ?? {},
         catchUp: workflow.catchUp ?? null,
       };
@@ -3904,6 +4228,10 @@ export async function handleWorkflowTriggerGet(
 
     const effective: EffectiveTrigger = {
       schedule: override?.schedule ?? builtIn?.schedule ?? null,
+      timezone: effectiveTimezone(
+        builtIn?.timezone ?? undefined,
+        override ?? undefined,
+      ) ?? null,
       inputs: {
         ...(builtIn?.inputs ?? {}),
         ...(override?.inputs ?? {}),
@@ -3920,6 +4248,17 @@ export async function handleWorkflowTriggerGet(
           builtIn,
           override,
           effective,
+          ...(workflow?.signalTrigger
+            ? {
+              signal: {
+                key: workflow.signalTrigger.key,
+                ...(workflow.signalTrigger.scope !== undefined
+                  ? { scope: workflow.signalTrigger.scope }
+                  : {}),
+                inputs: workflow.signalTrigger.inputs ?? {},
+              },
+            }
+            : {}),
         },
       },
     });
@@ -4018,6 +4357,7 @@ function scheduleDeps(ctx: ConnectionContext): WorkflowScheduleDeps | null {
           workflowId: entry.workflowId,
           workflowName: entry.workflowName,
           cronExpression: entry.cronExpression,
+          ...(entry.timezone ? { timezone: entry.timezone } : {}),
           nextRun: entry.nextRun,
         }))
       : undefined,

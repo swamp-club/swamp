@@ -148,7 +148,8 @@ main() {
   # a new user needs; sign-in is not prompted for or listed separately.
   info "Next steps:"
   info ""
-  info "  1. Get started (signs you in to swamp-club.com and opens your browser):"
+  info "  1. Build automation with your AI agent, from any folder, for a new or an"
+  info "     existing repo (signs you in to swamp-club.com and opens your browser):"
   info "       swamp start"
   if [ "$(id -u)" -eq 0 ]; then
     info "     Run it as your own user, not root."

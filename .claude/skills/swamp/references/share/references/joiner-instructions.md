@@ -88,7 +88,10 @@ configured vault.
 
 Extensions auto-install on first use. The `@swamp/*` official extensions are
 trusted by default. The repo's `upstream_extensions.json` lockfile pins exact
-versions so everyone uses the same extension builds.
+versions so everyone uses the same extension builds. With a shared S3 or GCS
+datastore, an extension that auto-installs for you is recorded only in your
+checkout until you run the `swamp extension pull <name>@<version> --force`
+command its output names.
 
 No manual extension setup is needed.
 

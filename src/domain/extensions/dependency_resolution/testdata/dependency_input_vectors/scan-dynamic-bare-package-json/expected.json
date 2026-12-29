@@ -74,7 +74,7 @@
     "uncatalogued-model: Behavior export is not a plain export const model = { ... } object literal, so the registry catalog will not list this behavior type. The extension still installs and the behavior still runs."
   ],
   "gateFailures": [
-    "fmt-lint: Extension has formatting or lint issues. Run 'swamp extension fmt <manifest-path>' to fix."
+    "fmt-lint: Extension uses dynamic import(), which extensions do not support. Replace each dynamic import() with a static top-level import."
   ],
   "loader": {
     "extensions/models/m.ts": {

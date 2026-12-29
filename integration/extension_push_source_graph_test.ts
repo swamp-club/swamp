@@ -54,6 +54,8 @@ const stubDeps: ExtensionPushPrepareDeps = {
       datastores: [],
       reports: [],
       webhooks: [],
+      auditSinks: [],
+      eventSources: [],
       skills: [],
     }),
   analyzeExtensionSafety: () => Promise.resolve({ errors: [], warnings: [] }),
@@ -141,9 +143,15 @@ async function prepare(
       allReportFiles: resolved.allReportFiles,
       reportEntryPoints: resolved.reportEntryPoints,
       webhooksDir: resolved.webhooksDir,
+      auditSinksDir: resolved.auditSinksDir,
+      eventSourcesDir: resolved.eventSourcesDir,
       appsDir: resolved.appsDir,
       allWebhookFiles: resolved.allWebhookFiles,
+      allAuditSinkFiles: resolved.allAuditSinkFiles,
+      allEventSourceFiles: resolved.allEventSourceFiles,
       webhookEntryPoints: resolved.webhookEntryPoints,
+      auditSinkEntryPoints: resolved.auditSinkEntryPoints,
+      eventSourceEntryPoints: resolved.eventSourceEntryPoints,
       workflowFiles: resolved.workflowFiles,
       skillDirs: resolved.skillDirs,
       allSkillFiles: resolved.allSkillFiles,
@@ -889,4 +897,221 @@ Deno.test({
       });
     });
   },
+});
+
+async function writeAuditSink(repo: string, body: string): Promise<string> {
+  await write(
+    join(repo, "extensions", "lib", "line.ts"),
+    "export const line = (e: unknown) => JSON.stringify(e);\n",
+  );
+  await write(
+    join(repo, "extensions", "auditSinks", "kafka.ts"),
+    'import { z } from "npm:zod@4.6.7";\nimport { line } from "../lib/line.ts";\n' +
+      'export const auditSink = {\n  type: "@test/kafka",\n' +
+      '  name: "Kafka",\n  description: "Sends audit events to Kafka",\n' +
+      "  configSchema: z.object({ topic: z.string() }),\n" +
+      `  createSink: () => ({ write: (events: unknown[]) => { ${body} } }),\n};\n`,
+  );
+  const manifestPath = join(repo, "manifest.yaml");
+  await write(
+    manifestPath,
+    stringifyYaml({
+      manifestVersion: 1,
+      name: "@test/kafka",
+      version: "2026.12.23.1",
+      minSwampVersion: "20261223.000000.0",
+      auditSinks: ["kafka.ts"],
+    }),
+  );
+  return manifestPath;
+}
+
+const realReaders: ExtensionPushPrepareDeps = {
+  ...stubDeps,
+  extractContentMetadata,
+  analyzeExtensionSafety,
+};
+
+Deno.test("extension push: an audit sink ships its source, shared modules, bundle and metadata", async () => {
+  await withRepo(async (repo) => {
+    const manifestPath = await writeAuditSink(repo, "events.map(line);");
+    const prepared = await prepare(repo, manifestPath, realReaders);
+    assertEquals(prepared.counts.auditSinks, 1);
+    assertEquals(prepared.contentMetadata?.auditSinks, [{
+      fileName: "kafka.ts",
+      type: "@test/kafka",
+      name: "Kafka",
+      description: "Sends audit events to Kafka",
+    }]);
+    const files = await pushDryRun(repo, manifestPath, realReaders);
+    assertEquals(sources(files), ["auditSinks/kafka.ts", "lib/line.ts"]);
+    assertEquals(files.has("audit-sink-bundles/kafka.js"), true);
+  });
+});
+
+Deno.test("extension push: the safety check reads audit sink sources", async () => {
+  await withRepo(async (repo) => {
+    const manifestPath = await writeAuditSink(repo, "eval(line(events));");
+    const prepared = await prepare(repo, manifestPath, realReaders, "collect");
+    const failure = prepared.gateFailures.find((f) => f.gate === "safety");
+    assertStringIncludes(JSON.stringify(failure), "kafka.ts");
+  });
+});
+
+const LISTED_MODEL = [
+  'import { z } from "npm:zod@4.6.7";',
+  'import { RunArgs } from "ARGS";',
+  "export const model = {",
+  '  type: "@test/listed",',
+  '  version: "2026.12.25.1",',
+  "  globalArguments: z.object({}),",
+  '  methods: { run: { description: "Run", arguments: RunArgs, execute: () => ({}) } },',
+  "};",
+  "",
+].join("\n");
+const LISTED_ARGS = 'import { z } from "npm:zod@4.6.7";\n' +
+  "export const RunArgs = z.object({ prompt: z.string() });\n";
+
+/** the listed arguments of run, and the partial-method-listing warnings beside them */
+async function listed(
+  repo: string,
+  manifestPath: string,
+  localGates: "enforce" | "collect" = "enforce",
+) {
+  const prepared = await prepare(
+    repo,
+    manifestPath,
+    { ...stubDeps, extractContentMetadata },
+    localGates,
+  );
+  return {
+    run: prepared.contentMetadata?.models.flatMap((m) =>
+      m.methods.flatMap((method) => method.arguments.map((a) => a.name))
+    ),
+    warnings: prepared.reviewRulesResult.warnings
+      .filter((w) => w.ruleId === "partial-method-listing").length,
+  };
+}
+
+Deno.test("extension push: lists arguments whose schema another file of the archive declares (swamp-club#6407)", async () => {
+  await withRepo(async (repo) => {
+    const models = join(repo, "extensions", "models");
+    await write(
+      join(models, "m.ts"),
+      LISTED_MODEL.replace("ARGS", "./_lib/args.ts"),
+    );
+    await write(join(models, "_lib", "args.ts"), LISTED_ARGS);
+    assertEquals(await listed(repo, await writeManifest(repo, "listed")), {
+      run: ["prompt"],
+      warnings: 0,
+    });
+  });
+});
+
+Deno.test("extension push: lists arguments whose schema a vault of the archive also uses (swamp-club#6407)", async () => {
+  await withRepo(async (repo) => {
+    const extensions = join(repo, "extensions");
+    await write(
+      join(extensions, "models", "m.ts"),
+      LISTED_MODEL.replace("ARGS", "../vaults/_lib/args.ts"),
+    );
+    await write(join(extensions, "vaults", "_lib", "args.ts"), LISTED_ARGS);
+    await write(
+      join(extensions, "vaults", "v.ts"),
+      'import { RunArgs } from "./_lib/args.ts";\n' +
+        'export const vault = { type: "@test/v", createProvider: () => RunArgs };\n',
+    );
+    const manifestPath = join(repo, "manifest.yaml");
+    await write(
+      manifestPath,
+      stringifyYaml({
+        manifestVersion: 1,
+        name: "@test/listed",
+        version: "2026.10.13.1",
+        models: ["m.ts"],
+        vaults: ["v.ts"],
+      }),
+    );
+    assertEquals(await listed(repo, manifestPath), {
+      run: ["prompt"],
+      warnings: 0,
+    });
+  });
+});
+
+Deno.test({
+  name:
+    "extension push: an imported schema behind a symlink is never read into the listing (swamp-club#6407)",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withRepo(async (repo) => {
+      await withOutside(async (outside) => {
+        const models = join(repo, "extensions", "models");
+        await write(
+          join(models, "m.ts"),
+          LISTED_MODEL.replace("ARGS", "./_lib/args.ts"),
+        );
+        await write(join(outside, "args.ts"), LISTED_ARGS);
+        await Deno.symlink(outside, join(models, "_lib"), { type: "dir" });
+        assertEquals(
+          (await listed(repo, await writeManifest(repo, "listed"), "collect"))
+            .run,
+          [],
+        );
+      });
+    });
+  },
+});
+
+async function writeEventSource(repo: string, body: string): Promise<string> {
+  await write(
+    join(repo, "extensions", "lib", "id.ts"),
+    "export const idOf = (offset: number) => `orders:${offset}`;\n",
+  );
+  await write(
+    join(repo, "extensions", "eventSources", "kafka.ts"),
+    'import { z } from "npm:zod@4.6.7";\nimport { idOf } from "../lib/id.ts";\n' +
+      'export const eventSource = {\n  type: "@test/kafka",\n' +
+      '  name: "Kafka",\n  description: "Emits the messages of a topic",\n' +
+      "  configSchema: z.object({ topic: z.string() }),\n" +
+      `  create: () => ({ run: () => { ${body}; return Promise.resolve(); } }),\n};\n`,
+  );
+  const manifestPath = join(repo, "manifest.yaml");
+  await write(
+    manifestPath,
+    stringifyYaml({
+      manifestVersion: 1,
+      name: "@test/kafka",
+      version: "2026.12.28.1",
+      minSwampVersion: "20261228.000000.0",
+      eventSources: ["kafka.ts"],
+    }),
+  );
+  return manifestPath;
+}
+
+Deno.test("extension push: an event source ships its source, shared modules, bundle and metadata", async () => {
+  await withRepo(async (repo) => {
+    const manifestPath = await writeEventSource(repo, "idOf(1)");
+    const prepared = await prepare(repo, manifestPath, realReaders);
+    assertEquals(prepared.counts.eventSources, 1);
+    assertEquals(prepared.contentMetadata?.eventSources, [{
+      fileName: "kafka.ts",
+      type: "@test/kafka",
+      name: "Kafka",
+      description: "Emits the messages of a topic",
+    }]);
+    const files = await pushDryRun(repo, manifestPath, realReaders);
+    assertEquals(sources(files), ["eventSources/kafka.ts", "lib/id.ts"]);
+    assertEquals(files.has("event-source-bundles/kafka.js"), true);
+  });
+});
+
+Deno.test("extension push: the safety check reads event source sources", async () => {
+  await withRepo(async (repo) => {
+    const manifestPath = await writeEventSource(repo, "eval(idOf(1))");
+    const prepared = await prepare(repo, manifestPath, realReaders, "collect");
+    const failure = prepared.gateFailures.find((f) => f.gate === "safety");
+    assertStringIncludes(JSON.stringify(failure), "kafka.ts");
+  });
 });

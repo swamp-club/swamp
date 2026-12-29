@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { Utf8DecoderStream } from "../../domain/utf8_stream_decoder.ts";
 import { getLogger } from "@logtape/logtape";
 import { dirname, fromFileUrl, join } from "@std/path";
 import { TextLineStream } from "@std/streams";
@@ -27,6 +28,7 @@ import type {
 } from "../../domain/extensions/bundle_prober.ts";
 import { sanitizeDataUrlError } from "../../domain/models/bundle.ts";
 import { attachProcessJob } from "../process/windows_job.ts";
+import { helperProcessEnv } from "./helper_process_env.ts";
 import { findChildPids, isProcessAlive } from "../process/process_kill.ts";
 import {
   BUNDLE_PROBE_FRAME_ENV,
@@ -64,9 +66,10 @@ export function sourceProbeHostCommand(
 }
 
 export function probeHostCommandFor(execPath: string): ProbeHostCommand {
-  return /[\\/]deno(\.exe)?$/i.test(execPath)
+  const command: ProbeHostCommand = /[\\/]deno(\.exe)?$/i.test(execPath)
     ? sourceProbeHostCommand(execPath)
     : { command: execPath, args: [BUNDLE_PROBE_HOST_MARKER] };
+  return { ...command, env: helperProcessEnv(command.env ?? {}) };
 }
 
 export function hostProbeHostCommand(): ProbeHostCommand {
@@ -113,9 +116,9 @@ function startProbeHost(
   // Both pipes are read as long as the host lives, so a bundle that prints
   // a lot never blocks the host on a full pipe and gets blamed for the
   // stall.
-  const stdout = child.stdout.pipeThrough(new TextDecoderStream())
+  const stdout = child.stdout.pipeThrough(new Utf8DecoderStream())
     .pipeThrough(new TextLineStream()).getReader();
-  const stderr = child.stderr.pipeThrough(new TextDecoderStream())
+  const stderr = child.stderr.pipeThrough(new Utf8DecoderStream())
     .pipeThrough(new TextLineStream()).getReader();
   const readStdout = async () => {
     for (

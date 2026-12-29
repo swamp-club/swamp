@@ -35,6 +35,9 @@ export const SHUTDOWN_AFTER_DRAIN_BUDGET_MS = 22_000;
  */
 export const SHUTDOWN_STAGE_FLOOR_MS = 500;
 
+export const SHUTDOWN_AFTER_DRAIN_MAX_MS = SHUTDOWN_AFTER_DRAIN_BUDGET_MS +
+  6 * SHUTDOWN_STAGE_FLOOR_MS;
+
 export class ShutdownDeadline {
   private constructor(
     readonly at: number,

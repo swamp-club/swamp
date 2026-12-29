@@ -61,13 +61,10 @@ const PINNED_GAPS: readonly string[] = [
   "s1 without invalidation: B's catalog misses the new name",
   "s2 without invalidation: B's catalog keeps the old version",
   "s3 version delete: B's catalog still lists the version its files lost",
-  "s3 latest-version delete: the remote latest marker still names the deleted version",
-  "s3 latest-version delete: B reads x as missing while its catalog lists the deleted version",
   "s3 delete all: B still has the deleted data",
   "s3 after B's push: B still has the deleted data",
   "s4 rename: B's catalog still serves the old name",
   "s5 collectGarbage: B's catalog still lists the collected versions",
-  "s5 autoGc prune: B's history still lists the pruned version",
   "s6 definition delete: B still has the deleted definition",
   "s7 bare mark with delete: the remote keeps the deleted data",
   "s7 bare mark with delete: A's next pull brings the deleted data back",
@@ -524,16 +521,17 @@ for (const { label, twoPhaseSync } of FLUSH_MODES) {
         "2",
         "3",
       );
-      const staleCatalog: View = {
-        latest: { x: "x@3" },
-        query: ["x@3"],
-        history: versionsOf("x", [1, 2, 3]),
-        repo: { x: null },
+      // the version delete's stale row above lingers in history
+      const staleHistory: View = {
+        latest: { x: "x@2" },
+        query: ["x@2"],
+        history: versionsOf("x", [1, 2]),
+        repo: { x: "x@2" },
         versions: { x: [2] },
       };
       expectOrGap(
         gaps,
-        "s3 latest-version delete: B reads x as missing while its catalog lists the deleted version",
+        "s3 latest-version delete: B's history still lists the version deleted before it",
         await observeOn(p.repo.B, modelId, ["x"]),
         {
           latest: { x: "x@2" },
@@ -542,7 +540,7 @@ for (const { label, twoPhaseSync } of FLUSH_MODES) {
           repo: { x: "x@2" },
           versions: { x: [2] },
         },
-        staleCatalog,
+        staleHistory,
       );
 
       await withModelLock(
@@ -559,12 +557,19 @@ for (const { label, twoPhaseSync } of FLUSH_MODES) {
         repo: { x: null },
         versions: { x: [] },
       };
+      // B's pull leaves x@2's files, so its catalog keeps x@2 and nothing more
       expectOrGap(
         gaps,
         "s3 delete all: B still has the deleted data",
         await observeOn(p.repo.B, modelId, ["x"]),
         gone,
-        staleCatalog,
+        {
+          latest: { x: "x@2" },
+          query: ["x@2"],
+          history: ["x@2"],
+          repo: { x: "x@2" },
+          versions: { x: [2] },
+        },
       );
 
       await saveOn(p.repo.B, modelId, "y", { y: 1 });

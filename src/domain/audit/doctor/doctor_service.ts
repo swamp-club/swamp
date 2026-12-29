@@ -22,6 +22,7 @@ import { isBuiltInTool } from "../../repo/custom_tool.ts";
 import type {
   AuditDoctorReport,
   CheckResult,
+  DiagnoseHookGate,
   OverallStatus,
   PreflightCheck,
   PreflightCheckName,
@@ -55,6 +56,7 @@ export interface AuditDoctorDeps {
   homeDir?: string;
   claudeConfigDir?: string;
   findGitRoot?: (dir: string) => string | null;
+  diagnoseHookGate?: DiagnoseHookGate;
 }
 
 /**
@@ -145,6 +147,7 @@ export async function* auditDoctor(
         homeDir: deps.homeDir,
         claudeConfigDir: deps.claudeConfigDir,
         findGitRoot: deps.findGitRoot,
+        diagnoseHookGate: deps.diagnoseHookGate,
       });
     } catch (error) {
       result = {

@@ -17,12 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertThrows } from "@std/assert";
 import {
   beginOutcome,
   holdFromOutcome,
   openOutputHold,
   writeHeldOutput,
+  writingOutsideHold,
 } from "./committed_output.ts";
 import {
   setConsoleGuardStderrWriter,
@@ -186,4 +187,64 @@ Deno.test("openOutputHold: a root that did not commit sends its held debug lines
   } finally {
     console.error = savedError;
   }
+});
+
+Deno.test("writingOutsideHold: a message is written at once and survives a failed root, while the result is dropped (swamp-club#6359)", async () => {
+  await recordingStdout((written) => {
+    const port = writingOutsideHold({ note: (m: string) => console.log(m) });
+    const hold = openOutputHold("held");
+    console.log("result before");
+    port.note("note");
+    console.log("result after");
+    assertEquals(written, ["log:note"], "only the message is written early");
+    hold.end(false);
+    assertEquals(written, ["log:note"]);
+  });
+});
+
+Deno.test("writingOutsideHold: a committed root writes the message once", async () => {
+  await recordingStdout((written) => {
+    const port = writingOutsideHold({ note: (m: string) => console.log(m) });
+    const hold = openOutputHold("held");
+    port.note("note");
+    console.log("result");
+    hold.end(true);
+    assertEquals(written, ["log:note", "log:result"]);
+  });
+});
+
+Deno.test("writingOutsideHold: holding goes on after a writer that throws", async () => {
+  await recordingStdout((written) => {
+    const port = writingOutsideHold({
+      note: () => {
+        throw new Error("render failed");
+      },
+    });
+    const hold = openOutputHold("held");
+    assertThrows(() => port.note(), Error, "render failed");
+    console.log("result");
+    hold.end(false);
+    assertEquals(written, []);
+  });
+});
+
+Deno.test("writingOutsideHold: a live root streams before and after the message until its outcome", async () => {
+  await recordingStdout((written) => {
+    const port = writingOutsideHold({ note: (m: string) => console.log(m) });
+    const hold = openOutputHold("live-until-outcome");
+    port.note("first");
+    console.log("progress");
+    beginOutcome();
+    port.note("second");
+    console.log("result");
+    hold.end(false);
+    assertEquals(written, ["log:first", "log:progress", "log:second"]);
+  });
+});
+
+Deno.test("writingOutsideHold: with no root open a message is written as usual", async () => {
+  await recordingStdout((written) => {
+    writingOutsideHold({ note: (m: string) => console.log(m) }).note("note");
+    assertEquals(written, ["log:note"]);
+  });
 });

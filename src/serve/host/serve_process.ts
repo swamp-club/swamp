@@ -17,7 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { LogLevel } from "@logtape/logtape";
 import type { ServeId } from "../../domain/serve/managed_serve.ts";
+import type { HostedRepoFacts } from "../../domain/serve/hosted_repo_facts.ts";
+import type { PendingGrant } from "../../domain/serve/pending_grant.ts";
 import type { ListenedServe } from "../listening_line.ts";
 import { OAUTH_CLIENT_SECRET_FILE_FLAG } from "../oauth_client_secret_source.ts";
 import type { HostOAuthClient } from "./host_config.ts";
@@ -39,19 +42,37 @@ export interface ServeChildSpec {
   readonly hostWorkspaces?: HostWorkspacesHandle;
   /** a workspace's alone, when the host has a root: passed as --root-address */
   readonly rootAddress?: string;
+  /** the host's plain http listener, with rootAddress: passed as --root-listener */
+  readonly rootListener?: string;
+  /** called once per spawn; where the child's stderr lines and log records are also written */
+  readonly openOutput?: () => ChildOutputSink;
 }
+
+/** a child's stderr line, or a log record it printed, as the host also logs it */
+export interface ChildOutputLine {
+  readonly source: "stderr" | "record";
+  readonly level: LogLevel;
+  readonly message: string;
+}
+
+export type ChildOutputSink = (line: ChildOutputLine) => void;
 
 /** what makes a serve a host's root, able to answer workspace requests */
 export interface HostWorkspacesHandle {
   /** the state folder */
   readonly dir: string;
   readonly address: string;
+  /** a gated host's root: passed as --host-console */
+  readonly console?: true;
 }
 
 export const HOST_WORKSPACES_DIR_FLAG = "--host-workspaces-dir";
 export const HOST_ADDRESS_FLAG = "--host-address";
+export const HOST_CONSOLE_FLAG = "--host-console";
 export const ROOT_ADDRESS_FLAG = "--root-address";
+export const ROOT_LISTENER_FLAG = "--root-listener";
 export const HOSTED_WORKSPACE_FLAG = "--hosted-workspace";
+export const JSON_LOG_LINES_FLAG = "--json-log-lines";
 
 /** `code` is null when the child died by a signal or could not be spawned. */
 export interface ServeChildExit {
@@ -75,9 +96,16 @@ export interface ServeChild {
   release(): Promise<void>;
 }
 
+export interface ServeChildEvents {
+  /** each report of how its repo is set up, however often the child sends one */
+  readonly onRepoFacts?: (facts: HostedRepoFacts) => void;
+  /** the OAuth approval the child waits on; null once it no longer does */
+  readonly onGrant?: (grant: PendingGrant | null) => void;
+}
+
 export interface ServeProcessPort {
   /** never throws: a child that cannot start exits at once with code null */
-  spawn(spec: ServeChildSpec): ServeChild;
+  spawn(spec: ServeChildSpec, events?: ServeChildEvents): ServeChild;
 }
 
 export function serveChildArgs(spec: ServeChildSpec): string[] {
@@ -95,15 +123,20 @@ export function serveChildArgs(spec: ServeChildSpec): string[] {
       spec.hostWorkspaces.dir,
       HOST_ADDRESS_FLAG,
       spec.hostWorkspaces.address,
+      ...(spec.hostWorkspaces.console ? [HOST_CONSOLE_FLAG] : []),
     ]
     : [];
   const root = spec.rootAddress !== undefined
     ? [ROOT_ADDRESS_FLAG, spec.rootAddress]
     : [];
+  const listener = spec.rootListener !== undefined
+    ? [ROOT_LISTENER_FLAG, spec.rootListener]
+    : [];
   const hosted = spec.id.kind === "workspace" ? [HOSTED_WORKSPACE_FLAG] : [];
   return [
     "serve",
     "--json",
+    JSON_LOG_LINES_FLAG,
     "--host",
     "127.0.0.1",
     "--port",
@@ -118,6 +151,7 @@ export function serveChildArgs(spec: ServeChildSpec): string[] {
     "--repo-dir",
     spec.repoDir,
     ...root,
+    ...listener,
     ...client,
     ...workspaces,
   ];

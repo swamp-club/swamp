@@ -23,6 +23,8 @@ import { walk } from "@std/fs";
 import { join } from "@std/path";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { configEditConflictOf } from "../src/domain/datastore_v3/config_edit_conflict.ts";
+import { readModelStateDir } from "../src/infrastructure/datastore_v3/record_path_guard.ts";
+import { CatalogStore } from "../src/infrastructure/persistence/catalog_store.ts";
 import { closeV3Datastores } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { useEditorSessionDepsForTesting } from "../src/libswamp/editor_session.ts";
@@ -129,6 +131,17 @@ async function create(repoDir: string, kind: Kind, name: string) {
   }
 }
 
+function invalidateCatalog(repoDir: string): void {
+  const catalog = new CatalogStore(
+    join(readModelStateDir(repoDir), "_catalog_v3.db"),
+  );
+  try {
+    catalog.invalidate();
+  } finally {
+    catalog.close();
+  }
+}
+
 function withEdit(
   kind: Kind,
   doc: Record<string, unknown>,
@@ -195,6 +208,45 @@ for (const kind of ["workflow", "model", "vault"] as const) {
       );
     });
   });
+}
+
+for (const current of [false, true]) {
+  Deno.test(
+    `config edit conflict: after a full replay, B's edit of ${
+      current ? "the current version saves" : "a version A replaced is refused"
+    }`,
+    async () => {
+      await withV3RowRepos({ managedConfig: true }, async (repos) => {
+        await create(repos.repoA, "model", "deploy");
+        const first = await loaded(repos.repoB, "model", "deploy");
+        for (const by of ["A1", "A2"]) {
+          await cli(
+            repos.repoA,
+            ["model", "edit", "deploy"],
+            stringifyYaml(withEdit("model", first, by)),
+          );
+        }
+        const base = current
+          ? await loaded(repos.repoB, "model", "deploy")
+          : first;
+        invalidateCatalog(repos.repoB);
+        const edit = stringifyYaml(withEdit("model", base, "B"));
+        if (current) {
+          await cli(repos.repoB, ["model", "edit", "deploy"], edit);
+        } else {
+          assertConflict(
+            await cliRejecting(repos.repoB, ["model", "edit", "deploy"], edit),
+            "model",
+            "deploy",
+          );
+        }
+        assertEquals(
+          editedBy("model", await loaded(repos.repoA, "model", "deploy")),
+          current ? "B" : "A2",
+        );
+      });
+    },
+  );
 }
 
 Deno.test("config edit conflict: a checkout's first command, a stdin edit of the head of a definition it never held, saves", async () => {

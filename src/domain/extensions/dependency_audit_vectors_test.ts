@@ -264,11 +264,9 @@ for (const v of vectors.findings) {
 
 function factorOf(result: DependencyTrustResult) {
   const analysis = computeAnalysisFactors({
-    entrypointUrls: [],
     readme: null,
     hasLicenseFile: false,
-    doc: { version: 1, nodes: {} },
-    rawLintOutput: "",
+    documentation: { entrypoints: [], failure: null },
   });
   return composeLocalScore(
     analysis,

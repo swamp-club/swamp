@@ -558,6 +558,7 @@ export function staleAcceptanceFinding(
     : "this extension";
   return {
     ruleId: "stale-acceptance",
+    acceptedRuleId: directive.ruleId,
     dimension: ACCEPTANCE_DIMENSION,
     severity: "medium",
     file: directive.declaredAt.file,

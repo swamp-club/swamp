@@ -23,8 +23,8 @@
  * model search
  */
 
-import { assertEquals, assertRejects } from "@std/assert";
-import { join } from "@std/path";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import { dirname, join, relative } from "@std/path";
 import { ensureDir } from "@std/fs";
 import { Data } from "../src/domain/data/data.ts";
 import type { OwnerDefinition } from "../src/domain/data/data_metadata.ts";
@@ -52,6 +52,9 @@ import {
 } from "../src/domain/diagnostics/diagnostic_phase.ts";
 import { DefaultDatastorePathResolver } from "../src/infrastructure/persistence/default_datastore_path_resolver.ts";
 import { namespaceFromResolver } from "../src/infrastructure/persistence/repository_factory.ts";
+import { errorPaths, UserError } from "../src/domain/errors.ts";
+import { sanitizeErrorForClient } from "../src/serve/handlers/shared.ts";
+import { fakeUnreadableLookup } from "../src/infrastructure/persistence/unreadable_records_test_helpers.ts";
 import type { DatastoreConfig } from "../src/domain/datastore/datastore_config.ts";
 
 import { Workflow } from "../src/domain/workflows/workflow.ts";
@@ -59,6 +62,8 @@ import { Job } from "../src/domain/workflows/job.ts";
 import { Step } from "../src/domain/workflows/step.ts";
 import { StepTask } from "../src/domain/workflows/step_task.ts";
 import { YamlWorkflowRepository } from "../src/infrastructure/persistence/yaml_workflow_repository.ts";
+import { ExtensionWorkflowRepository } from "../src/infrastructure/persistence/extension_workflow_repository.ts";
+import type { ExtensionWorkflowSources } from "../src/libswamp/data/workflow_report_owners.ts";
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const dir = await Deno.makeTempDir({ prefix: "swamp-data-prune-" });
@@ -71,6 +76,19 @@ async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
       await Deno.remove(dir, { recursive: true });
     }
   }
+}
+
+function workflowSources(repoDir: string): ExtensionWorkflowSources {
+  return {
+    extensionWorkflowRepo: new ExtensionWorkflowRepository(
+      join(repoDir, "extensions", "workflows"),
+    ),
+    lockfilePath: lockfileOf(repoDir),
+  };
+}
+
+function lockfileOf(repoDir: string): string {
+  return join(repoDir, "extensions", "models", "upstream_extensions.json");
 }
 
 function createOwner(ref: string): OwnerDefinition {
@@ -228,7 +246,11 @@ Deno.test("Data Prune: external datastore — auto-definition-backed model is NO
       await ensureDir(resolver.resolvePath(SWAMP_SUBDIRS.data));
       await ensureDir(resolver.resolvePath(SWAMP_SUBDIRS.autoDefinitions));
 
-      const deps = createDataPruneDeps(repoDir, resolver);
+      const deps = createDataPruneDeps(
+        repoDir,
+        workflowSources(repoDir),
+        resolver,
+      );
       const type = ModelType.create("swamp/server-token");
 
       const autoDef = Definition.create({ name: "prodtoken" });
@@ -291,7 +313,11 @@ Deno.test("Data Prune: namespaced datastore — auto-definition-backed model is 
       await ensureDir(resolver.resolvePath(SWAMP_SUBDIRS.data));
       await ensureDir(resolver.resolvePath(SWAMP_SUBDIRS.autoDefinitions));
 
-      const deps = createDataPruneDeps(repoDir, resolver);
+      const deps = createDataPruneDeps(
+        repoDir,
+        workflowSources(repoDir),
+        resolver,
+      );
       const type = ModelType.create("swamp/grant");
 
       const autoDef = Definition.create({ name: "grant-config-abc123" });
@@ -382,7 +408,7 @@ Deno.test("Data Prune: workflow report data is NOT pruned when workflow definiti
       3,
     );
 
-    const deps = createDataPruneDeps(repoDir);
+    const deps = createDataPruneDeps(repoDir, workflowSources(repoDir));
     const orphans = await deps.findOrphanedData();
     assertEquals(
       orphans.length,
@@ -435,7 +461,7 @@ Deno.test("Data Prune: retyped model data is detected as orphaned (swamp-club#17
       yaml.replace("type: test/old-type", "type: test/new-type"),
     );
 
-    const deps = createDataPruneDeps(repoDir);
+    const deps = createDataPruneDeps(repoDir, workflowSources(repoDir));
     const orphans = await deps.findOrphanedData();
     assertEquals(
       orphans.length,
@@ -484,7 +510,7 @@ Deno.test("Data Prune: retyped model with undefined type is treated as live (leg
       yaml.replace(/^type:.*$/m, ""),
     );
 
-    const deps = createDataPruneDeps(repoDir);
+    const deps = createDataPruneDeps(repoDir, workflowSources(repoDir));
     const orphans = await deps.findOrphanedData();
     assertEquals(
       orphans.length,
@@ -513,7 +539,7 @@ Deno.test("Data Prune: serve control-plane types are NOT pruned (swamp-club#1749
     await writeData(dataRepo, serverTokenType, tokenId, "token-main", 2);
     await writeData(dataRepo, grantType, grantId, "grant-main", 1);
 
-    const deps = createDataPruneDeps(repoDir);
+    const deps = createDataPruneDeps(repoDir, workflowSources(repoDir));
     const orphans = await deps.findOrphanedData();
     assertEquals(
       orphans.length,
@@ -579,7 +605,8 @@ Deno.test("Data Prune: a retyped definition left in its old directory keeps data
     await writeData(dataRepo, oldType, id, "before", 1);
     await writeData(dataRepo, newType, id, "after", 2);
 
-    const orphans = await createDataPruneDeps(repoDir).findOrphanedData();
+    const orphans = await createDataPruneDeps(repoDir, workflowSources(repoDir))
+      .findOrphanedData();
 
     assertEquals(
       orphans.map((o) => [o.type.toDirectoryPath(), o.modelId]),
@@ -601,7 +628,7 @@ Deno.test("Data Prune: an invalid declared type aborts the prune and deletes not
     );
     const dataRepo = openDataRepo(repoDir);
     await writeData(dataRepo, type, id, "state", 2);
-    const deps = createDataPruneDeps(repoDir);
+    const deps = createDataPruneDeps(repoDir, workflowSources(repoDir));
 
     await assertRejects(
       () => deps.deleteOrphanedData({ dryRun: false }),
@@ -632,6 +659,7 @@ Deno.test("Data Prune: an invalid declared type aborts the prune through an inje
       }
       const deps = createDataPruneDeps(
         repoDir,
+        workflowSources(repoDir),
         undefined,
         undefined,
         definitionRepo,
@@ -651,39 +679,230 @@ Deno.test("Data Prune: an invalid declared type aborts the prune through an inje
   }
 });
 
-Deno.test("Data Prune: a broken definition stored under its name leaves its data orphaned, a broken id-named one aborts", async () => {
+const CONFLICTED =
+  "<<<<<<< HEAD\nversion: 3\nsecret: hunter2\n=======\nversion: 2\n>>>>>>> other\n";
+
+async function assertPruneRefuses(
+  deps: ReturnType<typeof createDataPruneDeps>,
+  named: string[],
+): Promise<void> {
+  for (
+    const attempt of [
+      () => deps.findOrphanedData(),
+      () => deps.deleteOrphanedData({ dryRun: true }),
+      () => deps.deleteOrphanedData({ dryRun: false }),
+    ]
+  ) {
+    const error = await assertRejects(
+      attempt,
+      UserError,
+      "Nothing was deleted",
+    );
+    assertEquals(error.code, "definitions_unreadable");
+    for (const path of named) assertStringIncludes(error.message, path);
+    for (const path of errorPaths(error)) {
+      assertStringIncludes(error.message, path);
+    }
+    assertEquals(errorPaths(error).length, 1);
+    assertEquals(error.message.includes("hunter2"), false);
+    assertEquals(sanitizeErrorForClient(error), error.message);
+  }
+}
+
+Deno.test("Data Prune: an unreadable definition file refuses the prune until it is restored", async () => {
+  const type = ModelType.create("test/prune");
+  const models = (repoDir: string) => join(repoDir, "models");
+  const auto = (repoDir: string) =>
+    swampPath(repoDir, SWAMP_SUBDIRS.autoDefinitions);
+  for (const rootOf of [models, auto]) {
+    for (const content of ["", "# nothing here\n", CONFLICTED]) {
+      for (const idNamed of [false, true]) {
+        await withTempDir(async (repoDir) => {
+          const id = crypto.randomUUID();
+          const root = rootOf(repoDir);
+          const file = idNamed ? `${id}.yaml` : "sh1.yaml";
+          const write = (text: string) =>
+            writeDefinitionFile(root, type.toDirectoryPath(), file, text);
+          await write(content);
+          const dataRepo = openDataRepo(repoDir);
+          await writeData(dataRepo, type, id, "state", 2);
+
+          await assertPruneRefuses(
+            createDataPruneDeps(repoDir, workflowSources(repoDir)),
+            [
+              relative(repoDir, join(root, "test", "prune", file)),
+            ],
+          );
+          assertEquals(
+            (await dataRepo.listVersions(type, id, "state")).length,
+            2,
+          );
+
+          await write(definitionYaml(id, "sh1"));
+          const orphanId = crypto.randomUUID();
+          await writeData(dataRepo, type, orphanId, "state", 1);
+          const pruned = await createDataPruneDeps(
+            repoDir,
+            workflowSources(repoDir),
+          )
+            .deleteOrphanedData({ dryRun: false });
+          assertEquals(
+            pruned.reclaimedModels.map((m) => m.modelId),
+            [orphanId],
+          );
+        });
+      }
+    }
+  }
+});
+
+Deno.test("Data Prune: an unreadable definition file does not stop a prune with nothing to reclaim", async () => {
   await withTempDir(async (repoDir) => {
-    const autoRoot = swampPath(repoDir, SWAMP_SUBDIRS.autoDefinitions);
     const type = ModelType.create("test/prune");
-    const namedId = crypto.randomUUID();
+    const live = crypto.randomUUID();
+    const models = join(repoDir, "models");
+    const dir = type.toDirectoryPath();
     await writeDefinitionFile(
-      autoRoot,
-      type.toDirectoryPath(),
-      "broken.yaml",
-      `id: ${namedId}\nname: [unterminated\n`,
+      models,
+      dir,
+      "live.yaml",
+      definitionYaml(live, "live"),
     );
-    const dataRepo = openDataRepo(repoDir);
-    await writeData(dataRepo, type, namedId, "state", 1);
+    await writeDefinitionFile(models, dir, "empty.yaml", "");
+    await writeData(openDataRepo(repoDir), type, live, "state", 1);
 
-    const orphans = await createDataPruneDeps(repoDir).findOrphanedData();
-    assertEquals(orphans.map((o) => o.modelId), [namedId]);
-
-    const legacyId = crypto.randomUUID();
-    await writeDefinitionFile(
-      join(repoDir, "models"),
-      type.toDirectoryPath(),
-      `${legacyId}.yaml`,
-      `id: ${legacyId}\nname: [unterminated\n`,
-    );
-    await writeData(dataRepo, type, legacyId, "state", 1);
-
-    await assertRejects(() =>
-      createDataPruneDeps(repoDir).deleteOrphanedData({ dryRun: false })
-    );
     assertEquals(
-      (await dataRepo.listVersions(type, namedId, "state")).length,
+      await createDataPruneDeps(repoDir, workflowSources(repoDir))
+        .findOrphanedData(),
+      [],
+    );
+  });
+});
+
+Deno.test("Data Prune: an injected repository refuses for a definition the datastore could not materialise, with or without serve's id index", async () => {
+  const id = crypto.randomUUID();
+  for (
+    const [indexed, file] of [
+      [true, "lost.yaml"],
+      [false, "lost.yaml"],
+      [true, `${id}.yaml`],
+      [false, `${id}.yaml`],
+    ] as const
+  ) {
+    await withTempDir(async (repoDir) => {
+      const type = ModelType.create("test/prune");
+      const dataRepo = openDataRepo(repoDir);
+      await writeData(dataRepo, type, id, "state", 2);
+      const lost = join(
+        swampPath(repoDir, SWAMP_SUBDIRS.autoDefinitions),
+        "test",
+        "prune",
+        file,
+      );
+      const definitionRepo = new YamlDefinitionRepository(
+        repoDir,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        fakeUnreadableLookup([lost]).lookup,
+      );
+      if (indexed) {
+        definitionRepo.useIdIndex(new DefinitionIdIndex(definitionRepo));
+      }
+
+      await assertPruneRefuses(
+        createDataPruneDeps(
+          repoDir,
+          workflowSources(repoDir),
+          undefined,
+          undefined,
+          definitionRepo,
+        ),
+        [`${file} (missing or damaged in the datastore)`],
+      );
+      assertEquals((await dataRepo.listVersions(type, id, "state")).length, 2);
+    });
+  }
+});
+
+Deno.test("Data Prune: an unreadable workflow file holds back workflow reports only, a definition file behavior data only", async () => {
+  await withTempDir(async (repoDir) => {
+    const type = ModelType.create("test/prune");
+    const workflowType = ModelType.create("workflow");
+    const orphanId = crypto.randomUUID();
+    const workflowId = crypto.randomUUID();
+    const workflowFile = join(repoDir, "workflows", "workflow-w1.yaml");
+    await ensureDir(join(repoDir, "workflows"));
+    const dataRepo = openDataRepo(repoDir);
+
+    await Deno.writeTextFile(workflowFile, "");
+    await writeData(dataRepo, type, orphanId, "state", 1);
+    assertEquals(
+      (await createDataPruneDeps(repoDir, workflowSources(repoDir))
+        .findOrphanedData()).map((o) => o.modelId),
+      [orphanId],
+    );
+
+    await writeData(dataRepo, workflowType, workflowId, "report", 1);
+    for (const content of ["", CONFLICTED]) {
+      await Deno.writeTextFile(workflowFile, content);
+      await assertPruneRefuses(
+        createDataPruneDeps(repoDir, workflowSources(repoDir)),
+        [
+          join("workflows", "workflow-w1.yaml"),
+        ],
+      );
+    }
+    assertEquals(
+      (await dataRepo.listVersions(type, orphanId, "state")).length,
       1,
     );
+
+    await dataRepo.delete(type, orphanId, "state");
+    await Deno.remove(workflowFile);
+    await writeDefinitionFile(
+      join(repoDir, "models"),
+      "test/prune",
+      "e.yaml",
+      "",
+    );
+    assertEquals(
+      (await createDataPruneDeps(repoDir, workflowSources(repoDir))
+        .findOrphanedData()).map((o) => o.modelId),
+      [workflowId],
+    );
+  });
+});
+
+Deno.test("Data Prune: the workflow files are checked once per pass, however many reports are orphaned", async () => {
+  await withTempDir(async (repoDir) => {
+    const dataRepo = openDataRepo(repoDir);
+    for (let i = 0; i < 3; i++) {
+      await writeData(
+        dataRepo,
+        ModelType.create("workflow"),
+        crypto.randomUUID(),
+        "report",
+        1,
+      );
+    }
+    const scan = YamlWorkflowRepository.prototype.findUnreadableWorkflows;
+    let scans = 0;
+    YamlWorkflowRepository.prototype.findUnreadableWorkflows = function () {
+      scans++;
+      return scan.call(this);
+    };
+    try {
+      const orphans = await createDataPruneDeps(
+        repoDir,
+        workflowSources(repoDir),
+      ).findOrphanedData();
+      assertEquals(orphans.length, 3);
+      assertEquals(scans, 1);
+    } finally {
+      YamlWorkflowRepository.prototype.findUnreadableWorkflows = scan;
+    }
   });
 });
 
@@ -692,7 +911,7 @@ Deno.test("Data Prune: each pass looks definitions up from when it starts, readi
     const autoRoot = swampPath(repoDir, SWAMP_SUBDIRS.autoDefinitions);
     const type = ModelType.create("test/prune");
     const dataRepo = openDataRepo(repoDir);
-    const deps = createDataPruneDeps(repoDir);
+    const deps = createDataPruneDeps(repoDir, workflowSources(repoDir));
 
     const ids = Array.from({ length: 5 }, () => crypto.randomUUID());
     for (const [i, id] of ids.entries()) {
@@ -749,6 +968,7 @@ Deno.test("Data Prune: an injected repository keeps data under the type a retype
 
       const orphans = await createDataPruneDeps(
         repoDir,
+        workflowSources(repoDir),
         undefined,
         undefined,
         definitionRepo,
@@ -761,4 +981,259 @@ Deno.test("Data Prune: an injected repository keeps data under the type a retype
       );
     });
   }
+});
+
+const WORKFLOW_TYPE = ModelType.create("workflow");
+
+function workflowText(id: string, name: string): string {
+  return `id: ${id}
+name: ${name}
+version: 1
+jobs:
+  - name: main
+    steps:
+      - name: s
+        task:
+          type: model_method
+          modelIdOrName: sh1
+          methodName: execute
+`;
+}
+
+async function writeFileAt(path: string, text: string): Promise<void> {
+  await ensureDir(dirname(path));
+  await Deno.writeTextFile(path, text);
+}
+
+const PULLED = ".swamp/pulled-extensions/@acme/tools";
+
+async function writeLockfile(repoDir: string, files: string[]): Promise<void> {
+  await writeFileAt(
+    lockfileOf(repoDir),
+    JSON.stringify({
+      "@acme/tools": {
+        version: "2026.01.01.1",
+        pulledAt: "2026-01-01T00:00:00Z",
+        files,
+      },
+    }),
+  );
+}
+
+async function writeSource(repoDir: string, path: string, only?: string) {
+  await Deno.writeTextFile(
+    join(repoDir, ".swamp-sources.yaml"),
+    JSON.stringify({
+      sources: [{ path, ...(only === undefined ? {} : { only: [only] }) }],
+    }),
+  );
+}
+
+Deno.test("Data Prune: keeps the reports of a workflow any extension file declares and reclaims those of one no file does", async () => {
+  await withTempDir(async (root) => {
+    const repoDir = join(root, "repo");
+    const source = join(root, "source");
+    await ensureDir(repoDir);
+    // created first, so the pulled extension arrives after serve listed its own
+    const deps = createDataPruneDeps(repoDir, workflowSources(repoDir));
+    const own = join(repoDir, "extensions", "workflows");
+    const ids = {
+      user: crypto.randomUUID(),
+      shadowed: crypto.randomUUID(),
+      pulled: crypto.randomUUID(),
+      source: crypto.randomUUID(),
+    };
+    await writeFileAt(join(own, "a.yaml"), workflowText(ids.user, "same"));
+    await writeFileAt(join(own, "b.yml"), workflowText(ids.shadowed, "same"));
+    await writeFileAt(join(own, "values.yaml"), "region: eu-west-1\n");
+    await writeFileAt(
+      join(repoDir, PULLED, "workflows", "deploy.yaml"),
+      workflowText(ids.pulled, "deploy"),
+    );
+    await writeLockfile(repoDir, [
+      `${PULLED}/workflows/deploy.yaml`,
+      `${PULLED}/models/gone.ts`,
+    ]);
+    await writeFileAt(
+      join(source, "extensions", "workflows", "s.yaml"),
+      workflowText(ids.source, "from-source"),
+    );
+    await writeSource(repoDir, source);
+
+    const goneId = crypto.randomUUID();
+    const dataRepo = openDataRepo(repoDir);
+    for (const id of [...Object.values(ids), goneId]) {
+      await writeData(dataRepo, WORKFLOW_TYPE, id, "report", 2);
+    }
+
+    const tally = new PhaseTally(true);
+    const found = await withDiagnosticTally(
+      "output_search",
+      tally,
+      () => deps.findOrphanedData(),
+    );
+    assertEquals(found.map((o) => o.modelId), [goneId]);
+    assertEquals(
+      tally.attributes()["swamp.diagnostic.extension_workflow_walks"],
+      1,
+    );
+
+    const pruned = await deps.deleteOrphanedData({ dryRun: false });
+    assertEquals(pruned.reclaimedModels.map((m) => m.modelId), [goneId]);
+    for (const [kind, id] of Object.entries(ids)) {
+      assertEquals(
+        (await dataRepo.listVersions(WORKFLOW_TYPE, id, "report")).length,
+        2,
+        kind,
+      );
+    }
+  });
+});
+
+Deno.test("Data Prune: refuses while an extension's workflow file is unreadable or missing, and only when a report has no owner", async () => {
+  const cases: {
+    name: string;
+    named: string;
+    damage: (repoDir: string) => Promise<void>;
+  }[] = [
+    {
+      name: "empty",
+      named: `${join("extensions", "workflows", "w.yaml")} (empty)`,
+      damage: (dir) =>
+        writeFileAt(join(dir, "extensions", "workflows", "w.yaml"), ""),
+    },
+    {
+      name: "broken",
+      named: join("extensions", "workflows", "w.yaml"),
+      damage: (dir) =>
+        writeFileAt(join(dir, "extensions", "workflows", "w.yaml"), CONFLICTED),
+    },
+    {
+      name: "pulled file missing",
+      named: `${join(PULLED, "workflows", "w.yaml")} (missing on disk)`,
+      damage: async (dir) => {
+        await writeFileAt(join(dir, PULLED, "manifest.yaml"), "name: x\n");
+        await writeLockfile(dir, [`${PULLED}/workflows/w.yaml`]);
+      },
+    },
+    {
+      name: "pulled extension absent",
+      named: `${join(PULLED, "workflows", "w.yaml")} (missing on disk)`,
+      damage: (dir) => writeLockfile(dir, [`${PULLED}/workflows/w.yaml`]),
+    },
+    {
+      name: "source missing",
+      named: "gone-source (missing on disk)",
+      damage: (dir) => writeSource(dir, join(dirname(dir), "gone-source")),
+    },
+    {
+      name: "source is a file",
+      named: "source-file (cannot be parsed or read)",
+      damage: async (dir) => {
+        const path = join(dirname(dir), "source-file");
+        await Deno.writeTextFile(path, "");
+        await writeSource(dir, path);
+      },
+    },
+    {
+      name: "lockfile broken",
+      named: "upstream_extensions.json",
+      damage: (dir) => writeFileAt(lockfileOf(dir), "{"),
+    },
+  ];
+  for (const { name, named, damage } of cases) {
+    await withTempDir(async (root) => {
+      const repoDir = join(root, "repo");
+      await ensureDir(repoDir);
+      await damage(repoDir);
+      const dataRepo = openDataRepo(repoDir);
+      const behaviorId = crypto.randomUUID();
+      const type = ModelType.create("test/prune");
+      await writeData(dataRepo, type, behaviorId, "state", 1);
+      const deps = createDataPruneDeps(repoDir, workflowSources(repoDir));
+      assertEquals(
+        (await deps.findOrphanedData()).map((o) => o.modelId),
+        [behaviorId],
+        name,
+      );
+
+      const id = crypto.randomUUID();
+      await writeData(dataRepo, WORKFLOW_TYPE, id, "report", 2);
+      await assertPruneRefuses(deps, [named]);
+      assertEquals(
+        (await dataRepo.listVersions(WORKFLOW_TYPE, id, "report")).length,
+        2,
+        name,
+      );
+    });
+  }
+});
+
+Deno.test("Data Prune: a CI file in a source loaded whole does not stop the prune, a broken workflow beside it does", async () => {
+  await withTempDir(async (root) => {
+    const repoDir = join(root, "repo");
+    const source = join(root, "flat");
+    await ensureDir(repoDir);
+    const keptId = crypto.randomUUID();
+    const goneId = crypto.randomUUID();
+    await writeFileAt(join(source, "w.yaml"), workflowText(keptId, "w"));
+    await writeFileAt(
+      join(source, ".github", "workflows", "ci.yml"),
+      "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n",
+    );
+    await writeSource(repoDir, source);
+    const dataRepo = openDataRepo(repoDir);
+    for (const id of [keptId, goneId]) {
+      await writeData(dataRepo, WORKFLOW_TYPE, id, "report", 1);
+    }
+    const deps = createDataPruneDeps(repoDir, workflowSources(repoDir));
+
+    assertEquals(
+      (await deps.findOrphanedData()).map((o) => o.modelId),
+      [goneId],
+    );
+
+    await writeFileAt(join(source, "other.yaml"), CONFLICTED);
+    await assertPruneRefuses(deps, [join("flat", "other.yaml")]);
+  });
+});
+
+Deno.test("Data Prune: a missing source that supplies no workflows does not stop the prune", async () => {
+  await withTempDir(async (root) => {
+    const repoDir = join(root, "repo");
+    await ensureDir(repoDir);
+    await writeSource(repoDir, join(root, "gone-source"), "models");
+    const id = crypto.randomUUID();
+    await writeData(openDataRepo(repoDir), WORKFLOW_TYPE, id, "report", 1);
+
+    const deps = createDataPruneDeps(repoDir, workflowSources(repoDir));
+
+    assertEquals((await deps.findOrphanedData()).map((o) => o.modelId), [id]);
+  });
+});
+
+Deno.test("Data Prune: extension files are not read when every report has an owner under workflows", async () => {
+  await withTempDir(async (repoDir) => {
+    const id = crypto.randomUUID();
+    await writeFileAt(
+      join(repoDir, "workflows", "workflow-w1.yaml"),
+      workflowText(id, "w1"),
+    );
+    await writeData(openDataRepo(repoDir), WORKFLOW_TYPE, id, "report", 1);
+
+    const tally = new PhaseTally(true);
+    const orphans = await withDiagnosticTally(
+      "output_search",
+      tally,
+      () =>
+        createDataPruneDeps(repoDir, workflowSources(repoDir))
+          .findOrphanedData(),
+    );
+
+    assertEquals(orphans, []);
+    assertEquals(
+      tally.attributes()["swamp.diagnostic.extension_workflow_walks"] ?? 0,
+      0,
+    );
+  });
 });

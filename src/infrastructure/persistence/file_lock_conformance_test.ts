@@ -19,6 +19,7 @@
 
 import {
   assertLockConformance,
+  assertLockRetainConformance,
   assertLockTimeoutConformance,
 } from "@swamp-club/swamp-testing";
 import { FileLock } from "./file_lock.ts";
@@ -50,6 +51,51 @@ Deno.test("FileLock: satisfies the lock timeout conformance contract", async () 
   await withTempDir(async (dir) => {
     await assertLockTimeoutConformance(({ maxWaitMs }) =>
       new FileLock(dir, { ttlMs: 5000, maxWaitMs, retryIntervalMs: 50 })
+    );
+  });
+});
+
+Deno.test("FileLock with fairQueue: satisfies distributed lock conformance contract", async () => {
+  await withTempDir(async (dir) => {
+    const lock = new FileLock(dir, {
+      ttlMs: 5000,
+      maxWaitMs: 2000,
+      fairQueue: true,
+    });
+    await assertLockConformance(lock);
+  });
+});
+
+Deno.test("FileLock with fairQueue: satisfies the lock timeout conformance contract", async () => {
+  await withTempDir(async (dir) => {
+    await assertLockTimeoutConformance(({ maxWaitMs }) =>
+      new FileLock(dir, {
+        ttlMs: 5000,
+        maxWaitMs,
+        retryIntervalMs: 50,
+        fairQueue: true,
+      })
+    );
+  });
+});
+
+Deno.test("FileLock: satisfies the lock retain conformance contract (swamp-club#5512)", async () => {
+  await withTempDir(async (dir) => {
+    await assertLockRetainConformance(({ ttlMs, maxWaitMs }) =>
+      new FileLock(dir, { ttlMs, maxWaitMs, retryIntervalMs: 50 })
+    );
+  });
+});
+
+Deno.test("FileLock with fairQueue: satisfies the lock retain conformance contract (swamp-club#5512)", async () => {
+  await withTempDir(async (dir) => {
+    await assertLockRetainConformance(({ ttlMs, maxWaitMs }) =>
+      new FileLock(dir, {
+        ttlMs,
+        maxWaitMs,
+        retryIntervalMs: 50,
+        fairQueue: true,
+      })
     );
   });
 });

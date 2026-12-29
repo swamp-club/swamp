@@ -20,6 +20,7 @@
 import { assertEquals } from "@std/assert";
 import {
   SHUTDOWN_AFTER_DRAIN_BUDGET_MS,
+  SHUTDOWN_AFTER_DRAIN_MAX_MS,
   SHUTDOWN_STAGE_FLOOR_MS,
   ShutdownDeadline,
 } from "./shutdown_deadline.ts";
@@ -80,4 +81,8 @@ Deno.test("ShutdownDeadline.left: is capped like remaining but has no floor", ()
   assertEquals(deadline.left(), 0);
   now = 60_000;
   assertEquals(deadline.left(5_000), 0);
+});
+
+Deno.test("SHUTDOWN_AFTER_DRAIN_MAX_MS: is the 25 s the pod grace period guidance names", () => {
+  assertEquals(SHUTDOWN_AFTER_DRAIN_MAX_MS, 25_000);
 });

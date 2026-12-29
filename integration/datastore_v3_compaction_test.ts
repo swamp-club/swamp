@@ -137,6 +137,15 @@ async function observe(
   };
 }
 
+/**
+ * a fold writes the batch's snapshots before it folds, as an append does, so a
+ * stopped fold may leave them newer; everything else is as it was
+ */
+function dumpWithoutSnapshots(path: string): Record<string, unknown[]> {
+  const { partition_snapshots: _, ...rest } = dump(path);
+  return rest;
+}
+
 function dump(path: string): Record<string, unknown[]> {
   const db = new DatabaseSync(path);
   try {
@@ -294,6 +303,78 @@ Deno.test("compaction: the status keeps the newest commits and those written rec
       await env.store.compactionStatus({ commits: 6, since: at(0) }),
       { point: 3, through: undefined, commits: 0 },
     );
+  });
+});
+
+Deno.test("compaction: the status never passes the replicated cursor, and counts only what it may fold (swamp-club#5375)", async () => {
+  await withV3Env(async (env) => {
+    for (let seq = 1; seq <= 6; seq++) {
+      await env.store.append(
+        commitOf({
+          seq,
+          partition: PARTITION,
+          namespace: "",
+          ops: [await savePut("a", seq), versionOp("a", seq)],
+        }),
+      );
+    }
+    const since = "2026-10-12T00:00:00.000Z";
+    assertEquals(
+      await env.store.compactionStatus({
+        commits: 0,
+        since,
+        replicatedThrough: 2,
+      }),
+      {
+        point: 0,
+        through: 2,
+        commits: 2,
+        withheld: { through: 6, commits: 6 },
+      },
+    );
+    assertEquals(
+      await env.store.compactionStatus({
+        commits: 0,
+        since,
+        replicatedThrough: -1,
+      }),
+      {
+        point: 0,
+        through: undefined,
+        commits: 0,
+        withheld: { through: 6, commits: 6 },
+      },
+    );
+    assertEquals(
+      await env.store.compactionStatus({
+        commits: 2,
+        since,
+        replicatedThrough: 6,
+      }),
+      { point: 0, through: 4, commits: 4 },
+    );
+    await env.store.compactHistory(2);
+    assertEquals(
+      await env.store.compactionStatus({
+        commits: 0,
+        since,
+        replicatedThrough: 2,
+      }),
+      {
+        point: 2,
+        through: undefined,
+        commits: 0,
+        withheld: { through: 6, commits: 4 },
+      },
+    );
+    for (const replicatedThrough of [-2, 1.5, Number.NaN]) {
+      await assertRejects(
+        () =>
+          env.store.compactionStatus({ commits: 0, since, replicatedThrough }),
+        Error,
+        "retention.replicatedThrough",
+      );
+    }
   });
 });
 
@@ -536,7 +617,7 @@ Deno.test("compaction: a batch that fails before committing leaves commits.db as
       [await savePut("a", 2), versionOp("a", 2)],
     ]);
     const path = join(env.dir, "commits.db");
-    const before = dump(path);
+    const before = dumpWithoutSnapshots(path);
     await assertRejects(
       () =>
         env.store.compactHistory(2, {
@@ -547,7 +628,7 @@ Deno.test("compaction: a batch that fails before committing leaves commits.db as
       Error,
       "injected failure",
     );
-    assertEquals(dump(path), before);
+    assertEquals(dumpWithoutSnapshots(path), before);
     assertEquals((await env.store.compactHistory(2)).compacted, 2);
   });
 });
@@ -560,13 +641,13 @@ Deno.test("compaction: while a batch's transaction is open, another connection r
       [remove("a", 1)],
     ]);
     const path = join(env.dir, "commits.db");
-    const before = dump(path);
+    const before = dumpWithoutSnapshots(path);
     let during: Record<string, unknown[]> | undefined;
     await assertRejects(
       () =>
         env.store.compactHistory(3, {
           beforeCommit: () => {
-            during = dump(path);
+            during = dumpWithoutSnapshots(path);
             throw new Error("stopped before commit");
           },
         }),

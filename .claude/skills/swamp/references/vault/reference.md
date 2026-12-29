@@ -146,10 +146,17 @@ logs; use only for non-sensitive test data):**
 swamp vault put dev-secrets API_KEY=test-placeholder --json
 ```
 
-Interactive mode (TTY, no `=`, no pipe) prompts with echo suppressed; piped
-stdin reads the value and strips a trailing newline for single-line values (the
-`echo` artifact). Multiline content (PEM keys, certificates) is preserved
-exactly. Not available in `--json` mode.
+Interactive mode (TTY, no `=`, no pipe) shows one asterisk per character, up to
+the end of the row, so a paste that did nothing is visible. An existing key asks
+about overwriting before asking for the value; that answer is hidden, and
+anything but yes or no to it is an error. An empty value is refused, and so is a
+multi-line paste: pipe multiline content. Ctrl+U clears the line and Ctrl+W
+erases a word. Piped stdin reads the value and strips a trailing newline for
+single-line values (the `echo` artifact). Multiline content (PEM keys,
+certificates) is preserved exactly. Interactive mode is not available in
+`--json` mode. An empty value on stdin (an unset variable, or a pipe with no
+bytes) is refused and nothing is stored; pass `KEY=` to store an empty value on
+purpose.
 
 **IMPORTANT — agent security:** Never ask the user to paste or type a secret
 value into conversation. Instead, instruct them to run `vault put` directly in
@@ -396,26 +403,40 @@ rotate it first, then remove the recorded copies.
 
 Pass a vault **reference**, never the secret value:
 
-| Carrying                                                                           | Safe?                                                         |
-| ---------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| `${{ vault.get(v, k) }}` via `behavior run` `--input` / `--input-file` / `--stdin` | Yes — resolved at run, redacted, only the expression recorded |
-| `${{ vault.get(v, env.KEY) }}` (env holds the key name)                            | Yes                                                           |
-| `${{ env.SECRET }}` (env holds the secret)                                         | No — resolved but not redacted in step data                   |
-| `${{ vault.get(...) }}` via `workflow run/resume` input                            | No effect — inert, stays literal text                         |
-| The secret value via any `--input` / `--stdin`                                     | No — recorded in cleartext                                    |
+| Carrying                                                                           | Safe?                                                               |
+| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `${{ vault.get(v, k) }}` via `behavior run` `--input` / `--input-file` / `--stdin` | Yes — resolved at run, masked in logs, only the expression recorded |
+| `${{ vault.get(v, env.KEY) }}` (env holds the key name)                            | Yes                                                                 |
+| `${{ env.SECRET }}` (env holds the secret)                                         | No — resolved but not redacted in step data                         |
+| `${{ vault.get(...) }}` via `workflow run/resume` input                            | No effect — inert, stays literal text                               |
+| The secret value via any `--input` / `--stdin`                                     | No — recorded in cleartext                                          |
 
 In a `command/shell` run string, do not wrap a vault expression in single
 quotes: the secret is injected as an environment variable reference, which
 single quotes keep literal.
+
+### What Stored Data Masks
+
+Logs, errors and run records mask every vault value. Data a method stores masks
+a vault value only when it was:
+
+- passed to an argument the behavior type marks `sensitive`,
+- read from a stored sensitive field, or
+- given to `command/shell` in `run` or `env` (its own result and log only).
+
+Any other vault value, such as a region or a port, is stored as written, and
+`vault_value_stored_warning` names the field. If that value is a secret, mark
+the argument or the resource field `sensitive` in the type, run the method
+again, then delete the earlier versions and rotate the secret.
 
 ### Trust Boundary: Which Inputs Are Evaluated
 
 `swamp behavior run --input` (and `--input-file`, `--stdin`) values are treated
 as operator-written and **evaluated**: a `${{ vault.get(...) }}` or
 `${{ env.X }}` inside them resolves and reaches the method in plaintext (vault
-values are redacted in stored output; env values are not). Pass untrusted text —
-issue bodies, tickets, scraped pages — with `--literal-inputs`, or route it
-through a workflow input or behavior data. All three are inert: left literal,
+values are masked in logs and run records; env values are not). Pass untrusted
+text — issue bodies, tickets, scraped pages — with `--literal-inputs`, or route
+it through a workflow input or behavior data. All three are inert: left literal,
 with a warning, even when the text matches an expression the author wrote.
 
 | Source                                   | Expressions     |

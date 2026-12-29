@@ -109,6 +109,8 @@ export interface CreateTelemetryEntryProps extends ServeEventFields {
   endpoint?: string;
   repoId?: string;
   distinctId?: string;
+  /** normalized */
+  modelType?: string;
 }
 
 /**
@@ -139,6 +141,7 @@ export interface TelemetryEntryData {
   integrationId?: string;
   serveCollectives?: string[];
   cancelledCount?: number;
+  modelType?: string;
 }
 
 export class TelemetryEntry {
@@ -161,6 +164,7 @@ export class TelemetryEntry {
     readonly repoId?: string,
     readonly distinctId?: string,
     readonly serveFields?: ServeEventFields,
+    readonly modelType?: string,
   ) {}
 
   static create(props: CreateTelemetryEntryProps): TelemetryEntry {
@@ -192,6 +196,7 @@ export class TelemetryEntry {
       props.repoId,
       props.distinctId,
       serveEventFieldsFromData(props),
+      props.modelType,
     );
   }
 
@@ -223,6 +228,7 @@ export class TelemetryEntry {
       typeof data.repoId === "string" ? data.repoId : undefined,
       typeof data.distinctId === "string" ? data.distinctId : undefined,
       serveEventFieldsFromData(data),
+      typeof data.modelType === "string" ? data.modelType : undefined,
     );
   }
 
@@ -266,6 +272,9 @@ export class TelemetryEntry {
     }
     if (this.distinctId) {
       data.distinctId = this.distinctId;
+    }
+    if (this.modelType) {
+      data.modelType = this.modelType;
     }
     const serve = this.serveFields;
     if (serve?.client) data.client = serve.client;

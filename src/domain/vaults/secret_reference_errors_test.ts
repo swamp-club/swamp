@@ -25,6 +25,7 @@ import {
   SECRET_NOT_FOUND_CODE,
   SecretNotFoundError,
 } from "./secret_not_found_error.ts";
+import { VaultUnavailableError } from "./vault_unavailable_error.ts";
 import {
   secretReferenceError,
   SecretReferenceUnavailableError,
@@ -60,6 +61,17 @@ Deno.test("secretReferenceError: an access refusal keeps vault_access_denied and
   assertEquals(error instanceof UserError, true);
   assertEquals((error as UserError).code, "vault_access_denied");
   assertEquals(isSecretNotFoundError(error), false);
+});
+
+Deno.test("secretReferenceError: an unavailable vault keeps its code and holds no provider text", () => {
+  const error = secretReferenceError(
+    "Failed to load",
+    VaultUnavailableError.loadFailed("erp", "@acme/kv", new Error("hunter2")),
+    REFERENCE,
+  );
+  assertEquals(error instanceof UserError, true);
+  assertEquals((error as UserError).code, "vault_load_failed");
+  assertEquals(error.message.includes("hunter2"), false);
 });
 
 Deno.test("secretReferenceError: any other error stays a plain one-line Error without the code", () => {

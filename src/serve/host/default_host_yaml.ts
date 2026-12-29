@@ -40,15 +40,21 @@ address: http://127.0.0.1:8080
 # inside the host's state folder nor contain it.
 # root: /path/to/root-repo
 
-# The host is behind a proxy whose forwarding headers it passes on.
+# The host is behind a proxy whose forwarding headers it passes on. Each
+# workspace sees the rightmost X-Forwarded-For entry as the caller.
 # trust-proxy: true
+
+# How many proxies in front append to X-Forwarded-For (default 1). Above 1, the
+# inner proxies must be reachable only through the outer ones.
+# trusted-proxy-hops: 2
 
 # Admits a workspace in auth mode none behind a proxy that authenticates every
 # caller; only on a loopback listener with trust-proxy or a public address.
 # allow-unauthenticated-behind-proxy: true
 
 # One OAuth client every workspace is started with. Keep the secret file
-# outside every repo the host runs.
+# outside every repo the host runs. The client replaces a root's own, so links
+# the root made under its own client are no longer found.
 # oauth-client:
 #   id: my-client-id
 #   secret-file: /path/to/oauth-client-secret

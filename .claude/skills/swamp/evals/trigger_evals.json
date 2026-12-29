@@ -323,5 +323,100 @@
     "query": "swamp said a new message from Swamp Club is waiting, what does it say?",
     "should_trigger": true,
     "note": "inbox — agent reads the announced message"
+  },
+  {
+    "query": "Push this nginx config to every web host that's running a swamp worker and check each one is healthy afterwards",
+    "should_trigger": true,
+    "note": "workflow domain — fanOut across a fleet of workers"
+  },
+  {
+    "query": "Roll an openssl update out to our fleet with one canary host first, stop if more than 10% fail, and let me approve the plan",
+    "should_trigger": true,
+    "note": "workflow domain — fanOut rollout, budget and approval gates"
+  },
+  {
+    "query": "I want to customize the theme of the swamp dashboard our serve is running",
+    "should_trigger": true,
+    "note": "serve domain — dashboard theme"
+  },
+  {
+    "query": "Rebrand the swamp dashboard with our org's logo, colours and font",
+    "should_trigger": true,
+    "note": "serve domain — white-label"
+  },
+  {
+    "query": "Join this swamp serve to our hub at https://hub.example.com, the join token is in join-token.txt",
+    "should_trigger": true,
+    "note": "serve federation — joining a hub"
+  },
+  {
+    "query": "Set up a swamp serve as a federation hub so we can see all our other serves",
+    "should_trigger": true,
+    "note": "serve federation — hub setup"
+  },
+  {
+    "query": "Migrate my .swamp/serve.yaml to version 2",
+    "should_trigger": true,
+    "note": "serve.yaml version 2 migration"
+  },
+  {
+    "query": "Run our three team repos behind one swamp address on this server with swamp serve host",
+    "should_trigger": true,
+    "note": "serve workspaces — running a host"
+  },
+  {
+    "query": "Create a workspace called edge-dns on our swamp serve host and start it",
+    "should_trigger": true,
+    "note": "serve workspaces — creating a workspace"
+  },
+  {
+    "query": "Match each ticket to its assignee's team using the people behavior's data and post one Slack message per team from a swamp workflow",
+    "should_trigger": true,
+    "note": "data join feeding a workflow — joins.md"
+  },
+  {
+    "query": "My forEach.in CEL expression calls data.findBySpec inside a filter and fails with index out of bounds when a record is missing; how should I restructure it?",
+    "should_trigger": true,
+    "note": "CEL join failure — joins.md"
+  },
+  {
+    "query": "Write a SQL query that joins the orders table to the customers table in Postgres",
+    "should_trigger": false,
+    "note": "near miss — a database join, nothing to do with swamp"
+  },
+  {
+    "query": "I want to use swamp start from my laptop while it runs on my Mac Studio",
+    "should_trigger": true,
+    "note": "start — remote page"
+  },
+  {
+    "query": "How do I expose the swamp start page over tailscale with https?",
+    "should_trigger": true,
+    "note": "start — tailscale"
+  },
+  {
+    "query": "Put swamp start behind caddy so I can open it from another machine",
+    "should_trigger": true,
+    "note": "start — reverse proxy"
+  },
+  {
+    "query": "Build me a software factory where an agent implements issues and checkers verify them",
+    "should_trigger": true,
+    "note": "factory guide"
+  },
+  {
+    "query": "Set up a lights-off pipeline with the @swamp/factory kit: webhook intake, AI triage, Discord output",
+    "should_trigger": true,
+    "note": "factory guide"
+  },
+  {
+    "query": "Where is the swamp documentation on worker fleets?",
+    "should_trigger": true,
+    "note": "manual index — documentation request"
+  },
+  {
+    "query": "Find me the page in the swamp manual about shell completions",
+    "should_trigger": true,
+    "note": "manual index — no bundled guide covers it"
   }
 ]

@@ -23,7 +23,7 @@ import {
   assertRejects,
   assertStringIncludes,
 } from "@std/assert";
-import { join, toFileUrl } from "@std/path";
+import { join } from "@std/path";
 import { parseExtensionManifest } from "../src/domain/extensions/extension_manifest.ts";
 import { DenoInfoModuleGraphReader } from "../src/infrastructure/runtime/deno_info_module_graph_reader.ts";
 import {
@@ -87,6 +87,8 @@ function prepareDeps(): ExtensionPushPrepareDeps {
         datastores: [],
         reports: [],
         webhooks: [],
+        auditSinks: [],
+        eventSources: [],
         skills: [],
       }),
     analyzeExtensionSafety,
@@ -105,39 +107,7 @@ function prepareDeps(): ExtensionPushPrepareDeps {
 }
 
 function scoreDeps(): RubricScoreDeps {
-  return {
-    extractTarball: extractTarGz,
-    runDeno: (args) =>
-      Promise.resolve({
-        success: true,
-        stdout: args[0] === "doc" && args.includes("--json")
-          ? JSON.stringify({ version: 1, nodes: {} })
-          : "",
-        stderr: "",
-      }),
-  };
-}
-
-function bareZodDocFailureScoreDeps(): RubricScoreDeps {
-  return {
-    extractTarball: extractTarGz,
-    runDeno: (args) => {
-      if (args[0] === "doc" && args.includes("--json")) {
-        const url = toFileUrl(args[args.length - 1]).href;
-        return Promise.resolve({
-          success: false,
-          stdout: "",
-          stderr: [
-            'Warning Import "zod" not a dependency',
-            "  hint: If you want to use the npm package, try running `deno add npm:zod`",
-            `    at ${url}:1:19`,
-            `error: Failed resolving 'zod' from '${url}'.`,
-          ].join("\n"),
-        });
-      }
-      return Promise.reject(new Error(`unexpected deno ${args.join(" ")}`));
-    },
-  };
+  return { extractTarball: extractTarGz };
 }
 
 interface Fixture {
@@ -204,6 +174,8 @@ async function withExtension(
         datastoreFilePaths: [],
         reportFilePaths: [],
         webhookFilePaths: [],
+        auditSinkFilePaths: [],
+        eventSourceFilePaths: [],
         workflowFilePaths: [],
         additionalFilePaths: additionalPaths,
         binaryFilePaths: [],
@@ -232,7 +204,6 @@ async function runQuality(
   const events = await collect(extensionQuality(ctx, {
     pushPrepareDeps: prepareDeps(),
     cache,
-    ensureDenoPath: () => Promise.resolve(DENO),
     makeScoreDeps,
     privateSourceLookup: {
       loadCredentials: () => Promise.resolve(null),
@@ -322,11 +293,7 @@ Deno.test("quality and push agree: a bare import that ships as written is the sa
     const pushBare = pushed.reviewRulesResult.warnings.filter((w) =>
       w.ruleId === "bare-specifiers"
     );
-    const quality = await runQuality(
-      fixture,
-      undefined,
-      bareZodDocFailureScoreDeps,
-    );
+    const quality = await runQuality(fixture);
     const qualityBare = quality.findings.reviewRulesResult.warnings.filter((
       w,
     ) => w.ruleId === "bare-specifiers");
@@ -337,12 +304,68 @@ Deno.test("quality and push agree: a bare import that ships as written is the sa
     assertStringIncludes(pushBare[0].message, '"zod"');
     assertEquals(quality.registryScorable, false);
     assertEquals(quality.gateFailures, []);
-    assertEquals(
-      quality.score.docAnalysisError,
-      'The registry cannot resolve the bare import "zod"; use an explicit npm: or jsr: specifier (npm:zod@4 for zod).',
+    // the import does not resolve, but documentation is read from the source alone
+    assertEquals(quality.score.docAnalysisError, null);
+  });
+});
+
+const UNSCOPED_QUERY_MODEL = [
+  "export const model = {",
+  "  async run(context: { queryData(p: string): Promise<unknown[]> }) {",
+  "    return await context.queryData(",
+  `      'modelType == "@acme/agree" && name == "main"',`,
+  "    );",
+  "  },",
+  "};",
+  "",
+].join("\n");
+
+Deno.test("quality and push agree: an unscoped queryData predicate is the same warning", async () => {
+  await withExtension({ model: UNSCOPED_QUERY_MODEL }, async (fixture) => {
+    const pushed = await extensionPushPrepare(
+      ctx,
+      prepareDeps(),
+      fixture.prepareInput,
     );
-    const symbols = quality.score.factors.find((f) => f.id === "symbols-docs");
-    assertEquals(symbols?.earnedPoints, 0);
+    const pushUnscoped = pushed.reviewRulesResult.warnings.filter((w) =>
+      w.ruleId === "unscoped-data-query"
+    );
+    const quality = await runQuality(fixture);
+    const qualityUnscoped = quality.findings.reviewRulesResult.warnings
+      .filter((w) => w.ruleId === "unscoped-data-query");
+
+    assertEquals(pushUnscoped.map((w) => [w.file, w.line]), [
+      [join(fixture.root, "models", "model.ts"), 3],
+    ]);
+    assertEquals(qualityUnscoped, pushUnscoped);
+    assertEquals(quality.gateFailures, []);
+  });
+});
+
+Deno.test("quality and push agree: an accepted unscoped queryData predicate warns in neither", async () => {
+  const model = UNSCOPED_QUERY_MODEL.replace(
+    "    return await context.queryData(",
+    "    // swamp-quality-ignore unscoped-data-query: reads every spec on purpose\n" +
+      "    return await context.queryData(",
+  );
+  await withExtension({ model }, async (fixture) => {
+    const pushed = await extensionPushPrepare(
+      ctx,
+      prepareDeps(),
+      fixture.prepareInput,
+    );
+    const quality = await runQuality(fixture);
+    for (
+      const warnings of [
+        pushed.reviewRulesResult.warnings,
+        quality.findings.reviewRulesResult.warnings,
+      ]
+    ) {
+      assertEquals(
+        warnings.filter((w) => w.ruleId === "unscoped-data-query"),
+        [],
+      );
+    }
   });
 });
 

@@ -36,6 +36,7 @@ export {
   ambiguousBehavior,
   cancelled,
   invalidApiKey,
+  isDataServiceFallback,
   isSwampError,
   notAuthenticated,
   notFound,
@@ -187,6 +188,10 @@ export {
   type AssertResultView,
   type DataArtifactRefData,
   extractFirstStepError,
+  type FanOutGateRunView,
+  type FanOutHaltRunView,
+  type FanOutMemberRunView,
+  type FanOutRunView,
   type JobRunView,
   type StepArtifactsData,
   type StepRunView,
@@ -223,6 +228,8 @@ export {
 } from "../domain/workflows/workflow_scheduler.ts";
 
 export {
+  filterWorkflowSearchItems,
+  readDefinitionTypeEntries,
   workflowSearch,
   type WorkflowSearchData,
   type WorkflowSearchDeps,
@@ -257,6 +264,7 @@ export {
 
 export {
   type EnvVarUsage,
+  type LockedRunScope,
   methodExecutionFailed,
   modelMethodRun,
   type ModelMethodRunDeps,
@@ -264,6 +272,7 @@ export {
   type ModelMethodRunInput,
   modelNotFound,
   noEvaluatedDefinition,
+  type ResolvedBehavior,
   type RunLog,
   unknownMethod,
   unknownModelType,
@@ -281,6 +290,19 @@ export {
   type RoutedInputs,
   routeInputsBySchema,
 } from "./models/direct_execution.ts";
+export { orphanedOwnersFinder } from "./models/orphaned_owners.ts";
+export { unreadableDefinitionsLookup } from "./unreadable_definitions.ts";
+export {
+  createModelReconnectDeps,
+  modelReconnect,
+  type ModelReconnectBinding,
+  type ModelReconnectData,
+  type ModelReconnectDeps,
+  type ModelReconnectEvent,
+  type ModelReconnectInput,
+  type ModelReconnectPlan,
+  modelReconnectPlan,
+} from "./models/reconnect.ts";
 export {
   type DataArtifactView,
   type ModelMethodRunView,
@@ -322,14 +344,56 @@ export {
   type StalenessState,
 } from "./models/get.ts";
 export {
+  createModelLifecycleCheckDeps,
+  modelLifecycleCheck,
+  type ModelLifecycleCheckData,
+  type ModelLifecycleCheckDeps,
+  type ModelLifecycleCheckEvent,
+  type ModelLifecycleCheckInput,
+} from "./models/lifecycle_check.ts";
+export {
+  createModelLifecycleSetDeps,
+  modelLifecycleSet,
+  type ModelLifecycleSetData,
+  type ModelLifecycleSetDeps,
+  type ModelLifecycleSetEvent,
+  type ModelLifecycleSetInput,
+} from "./models/lifecycle_set.ts";
+export {
+  createModelLifecycleHistoryDeps,
+  LIFECYCLE_HISTORY_DEFAULT_LIMIT,
+  LIFECYCLE_HISTORY_MAX_LIMIT,
+  type LifecycleHistoryRecord,
+  modelLifecycleHistory,
+  type ModelLifecycleHistoryData,
+  type ModelLifecycleHistoryDeps,
+  type ModelLifecycleHistoryEvent,
+  type ModelLifecycleHistoryInput,
+} from "./models/lifecycle_history.ts";
+export {
+  ADOPT_NOT_PERMITTED,
+  type BehaviorLifecycleState,
+  createLifecycleStatesDeps,
+  type LifecycleStateReason,
+  type LifecycleStatesDefinition,
+  type LifecycleStatesDeps,
+  type LifecycleStatesInput,
+  type LifecycleStatesResult,
+  lookUpLifecycleStates,
+  UNKNOWN_LIFECYCLE_STATE,
+} from "./models/lifecycle_states.ts";
+export {
+  filterModelSearchItems,
   modelSearch,
   type ModelSearchData,
   type ModelSearchDeps,
   type ModelSearchEvent,
   type ModelSearchInput,
   type ModelSearchItem,
+  type ModelSearchStateItem,
 } from "./models/search.ts";
 export {
+  builtInModelTypeDetail,
   createModelTypeDetailLookup,
   type ModelTypeDetail,
 } from "./models/type_detail.ts";
@@ -356,8 +420,10 @@ export {
   cacheWipeRefusal,
   type CatalogCompletenessSummary,
   type CatalogIndexRepairResult,
+  catalogRepairAdvice,
   type CatalogShortfall,
   type CatalogSurplus,
+  checksNotRun,
   type DatastoreFormatMarkerRepairData,
   type DatastoreHealthFinding,
   doctorDatastores,
@@ -371,6 +437,10 @@ export {
   type MixedKindNamesSummary,
   type NamespaceContaminationFinding,
   type PreV3RecordsRepairData,
+  RENAME_DAMAGE_LISTED,
+  type RenameDamageFinding,
+  renameDamageFindingMessage,
+  type RenameDamageSummary,
   repairCatalogDuplicateLatest,
   type RepairCatalogDuplicateLatestDeps,
   type RepairCatalogDuplicateLatestEvent,
@@ -411,6 +481,20 @@ export {
   type VaultMismatchFinding,
 } from "./datastores/doctor_datastores.ts";
 export {
+  compareCatalogToDisk,
+  findCatalogSurplus,
+  findUnmigratedData,
+  scanV2RenameDamage,
+  scanV3RenameDamage,
+} from "./datastores/datastore_scans.ts";
+export {
+  repairV2IndexDamage,
+  type RepairV2IndexDamageDeps,
+  type RepairV2IndexDamageEvent,
+  type V2IndexDamageRepairOps,
+  type V2IndexDamageRepairResult,
+} from "./datastores/repair_v2_index_damage.ts";
+export {
   RETENTION_CHECK_ITEM_LIMIT,
   retentionCheckFailed,
   type RetentionCheckSummary,
@@ -446,6 +530,20 @@ export {
   type ModelUsageSummaryInput,
   type ModelUsageSummaryModel,
 } from "./models/usage_summary.ts";
+export {
+  type BehaviorExecution,
+  EXECUTION_SEARCH_MAX_LIMIT,
+  type ExecutionKind,
+  executionSearch,
+  type ExecutionSearchCompleted,
+  type ExecutionSearchDeps,
+  type ExecutionSearchEvent,
+  type ExecutionSearchInput,
+  type ExecutionSearchItem,
+  type ExecutionTimelineBucket,
+  type ExecutionTotals,
+  type WorkflowExecution,
+} from "./executions/search.ts";
 export {
   type ArtifactsData,
   createModelOutputGetDeps,
@@ -512,6 +610,13 @@ export {
   type WorkflowRejectInput,
 } from "./workflows/reject.ts";
 export {
+  workflowRecover,
+  type WorkflowRecoverData,
+  type WorkflowRecoverDeps,
+  type WorkflowRecoverEvent,
+  type WorkflowRecoverInput,
+} from "./workflows/recover.ts";
+export {
   CANCEL_SUSPENDED_NOT_FOUND,
   CANCEL_SUSPENDED_NOT_SUSPENDED,
   type CancelTargetWorkflow,
@@ -550,7 +655,20 @@ export {
   type WorkflowSignalEvent,
   type WorkflowSignalInput,
   type WorkflowSignalPendingData,
+  type WorkflowSignalStartedData,
 } from "./workflows/signal.ts";
+export {
+  dropStartPayload,
+  releaseSignalStart,
+  releaseUnrecordedStart,
+  restartLostStart,
+  type SignalRunStart,
+  type SignalRunStarter,
+  type SignalRunStartResult,
+  type SignalTriggerStartDeps,
+  startHeldSignals,
+  startHeldSignalsOfItem,
+} from "./workflows/signal_trigger_start.ts";
 export {
   createWorkflowWaitsDeps,
   type PendingSignalInfo,
@@ -616,6 +734,10 @@ export {
   type WorkflowDataListData,
   type WorkflowDataListItem,
 } from "./data/list.ts";
+export {
+  refuseRunOfBehavior,
+  type RunSelectorInput,
+} from "./data/run_selector.ts";
 
 export {
   dataSearch,
@@ -645,6 +767,7 @@ export type { DataRecord } from "../domain/data/data_record.ts";
 
 export {
   createWorkerListDeps,
+  createWorkerTokenListDeps,
   effectiveTokenState,
   workerList,
   type WorkerListData,
@@ -654,9 +777,94 @@ export {
   type WorkerListOptions,
   workerTokenList,
   type WorkerTokenListData,
+  type WorkerTokenListDeps,
   type WorkerTokenListEvent,
   type WorkerTokenListItem,
 } from "./worker/list.ts";
+export {
+  serveFingerprint,
+  type ServeFingerprintData,
+  type ServeFingerprintDeps,
+  type ServeFingerprintEvent,
+} from "./serve/fingerprint.ts";
+export {
+  type FederationAdmin,
+  type FederationAdminDeps,
+  type FederationAdminEvent,
+} from "./serve/federation_admin.ts";
+export {
+  hubLinkGet,
+  type HubLinkGetDeps,
+  type HubLinkGetEvent,
+  type HubLinkReader,
+} from "./serve/hub_link_get.ts";
+export {
+  hubForget,
+  type HubForgetData,
+  type HubForgetDeps,
+  type HubForgetEvent,
+  SERVE_RUNNING_CODE,
+  serveRunningRefusal,
+} from "./serve/hub_forget.ts";
+export {
+  ALREADY_FEDERATED_CODE,
+  hubJoin,
+  type HubJoinData,
+  type HubJoinDeps,
+  type HubJoinEvent,
+  type HubJoinInput,
+} from "./serve/hub_join.ts";
+export {
+  memberTokenCreate,
+  type MemberTokenCreateData,
+  type MemberTokenCreateEvent,
+  type MemberTokenCreateInput,
+} from "./serve/member_token_create.ts";
+export {
+  memberTokenList,
+  type MemberTokenListData,
+  type MemberTokenListEvent,
+} from "./serve/member_token_list.ts";
+export {
+  memberTokenRevoke,
+  type MemberTokenRevokeData,
+  type MemberTokenRevokeEvent,
+  type MemberTokenRevokeInput,
+} from "./serve/member_token_revoke.ts";
+export {
+  memberList,
+  type MemberListData,
+  type MemberListEvent,
+} from "./serve/member_list.ts";
+export {
+  type MemberData,
+  memberGet,
+  type MemberGetData,
+  type MemberGetEvent,
+  type MemberGetInput,
+} from "./serve/member_get.ts";
+export {
+  memberRemove,
+  type MemberRemoveEvent,
+  type MemberRemoveInput,
+} from "./serve/member_remove.ts";
+export {
+  type FederationShareDeps,
+  type FederationShareRead,
+  type FederationShareReader,
+  type FederationStoredShare,
+  shareList,
+  type ShareListData,
+  type ShareListEvent,
+  type ShareListInput,
+  type ShareSummary,
+} from "./serve/share_list.ts";
+export {
+  shareGet,
+  type ShareGetData,
+  type ShareGetEvent,
+  type ShareGetInput,
+} from "./serve/share_get.ts";
 export {
   createWorkerTokenCreateDeps,
   workerTokenCreate,
@@ -690,6 +898,7 @@ export {
   type WorkerTokenRevealEvent,
 } from "./worker/token_reveal.ts";
 export { createWorkerModelRunDeps } from "./worker/run_deps.ts";
+export { ensureWorkerDefinition } from "./worker/ensure_definition.ts";
 export {
   createWorkerQueueListDeps,
   workerQueueList,
@@ -802,7 +1011,9 @@ export {
 } from "../domain/data/namespace.ts";
 
 export {
+  type CollectiveRegistryCheck,
   DEFAULT_TRUSTED,
+  resolveExtensionInstallPolicy,
   resolveTrustedCollectives,
   type TrustModifyData,
   type TrustModifyEvent,
@@ -1285,6 +1496,7 @@ export {
   ConflictError,
   createExtensionPullDeps,
   createInstallContext,
+  createMissingLookup,
   detectConflicts,
   extensionPull,
   type ExtensionPullDeps,
@@ -1293,18 +1505,26 @@ export {
   type ExtensionRef,
   type ExtensionRegistryInfo,
   type ExtensionSafetyWarning,
+  flattenInstallResults,
   type InstallContext,
   installExtension,
   type InstallResult,
   isScopedExtensionName,
   isVersionConstraint,
+  type MissingDependency,
   parseExtensionRef,
   resolveServerUrl,
   type ShadowedTypeInfo,
   SkillPathOutsideRepoError,
   type UnoptedPrereleaseNotice,
   validateExtensionName,
+  versionDependencies,
 } from "./extensions/pull.ts";
+export {
+  clearAfterPull,
+  type ClearAfterPullResult,
+  findLocalEditsBeforePull,
+} from "./extensions/clear_superseded_local_entries.ts";
 export {
   createExtensionRmDeps,
   extensionRm,
@@ -1391,6 +1611,7 @@ export {
   type DoctorExtensionsDeps,
   type DoctorExtensionsEvent,
   type DoctorExtensionsReport,
+  type DoctorKeptBundle,
   type DoctorMemberCollision,
   type DoctorMissingExtension,
   type DoctorMissingExtensionRemedy,
@@ -1403,8 +1624,11 @@ export {
   type DoctorWarning,
   extensionMemberDoctorDeps,
   missingExtensionsDoctorDep,
+  toDoctorKeptBundles,
   toDoctorWarnings,
 } from "./extensions/doctor.ts";
+
+export type { SignalTriggerContext } from "./extensions/doctor_signal_triggers.ts";
 
 export {
   ROW_STATE_TAGS,
@@ -1614,6 +1838,7 @@ export {
   dataPrunePreview,
   type DataPrunePreviewItem,
 } from "./data/prune.ts";
+export { type ExtensionWorkflowSources } from "./data/workflow_report_owners.ts";
 
 export {
   createRunGcDeps,
@@ -1630,9 +1855,15 @@ export {
   type RunGcPreview,
   runGcPreview,
   runGcRetentionFromPolicy,
+  runGcWorkflowNotFoundMessage,
 } from "./data/run_gc.ts";
 
 export { type RepoRetentionDeps, runRepoRetention } from "./retention/run.ts";
+export {
+  effectiveRunRetentionOf,
+  loadRunRetentionOverrides,
+  mayDeclareRunOverrides,
+} from "./retention/run_overrides.ts";
 export {
   AUTO_DEFINITION_RETENTION_LOCK_WAIT_MS,
   type AutoDefinitionRetentionSources,
@@ -1697,6 +1928,7 @@ export {
   type DataDeleteInput,
   type DataDeletePreview,
   dataDeletePreview,
+  type DataOwnerTarget,
 } from "./data/delete.ts";
 
 export {
@@ -1707,6 +1939,7 @@ export {
   type AuthLoginInput,
   CLI_CLIENT_ID,
   createAuthLoginDeps,
+  DeviceAuthRefusedError,
 } from "./auth/login.ts";
 
 export {
@@ -1794,8 +2027,10 @@ export {
 export {
   createRepoInitDeps,
   createRepoUpgradeDeps,
+  createRepoWorkspaceRegistrar,
   type FindPrunableSettings,
   type PrunableToolSettings,
+  type RegisterRepoWorkspace,
   repoInit,
   type RepoInitData,
   type RepoInitDeps,
@@ -1806,6 +2041,7 @@ export {
   type RepoUpgradeDeps,
   type RepoUpgradeEvent,
   type RepoUpgradeInput,
+  type RepoWorkspaceRegistration,
 } from "./repo/init.ts";
 
 export {
@@ -1821,6 +2057,12 @@ export {
   repoPrunePreview,
   type RepoPruneSkip,
 } from "./repo/prune.ts";
+
+export {
+  repoSchema,
+  type RepoSchemaData,
+  type RepoSchemaEvent,
+} from "./repo/schema.ts";
 
 export {
   createVersionDeps,
@@ -1970,7 +2212,9 @@ export type { ResolveBinary } from "../domain/audit/doctor/checks/resolve_binary
 export { todaysAuditFilePath } from "../domain/audit/audit_path.ts";
 
 export {
+  configResourceOf,
   createDatastoreStatusDeps,
+  type DatastoreConfigNotShown,
   type DatastoreHeldLeaseStatus,
   type DatastoreOutboxEntryStatus,
   type DatastoreOutboxWriteStatus,
@@ -1983,6 +2227,16 @@ export {
   outboxEntryStatusesOf,
   quarantineStatusOf,
 } from "./datastores/status.ts";
+export {
+  DATASTORE_LOG_DEFAULT_LIMIT,
+  DATASTORE_LOG_MAX_LIMIT,
+  datastoreLog,
+  type DatastoreLogData,
+  type DatastoreLogDeps,
+  type DatastoreLogEvent,
+  type DatastoreLogInput,
+  datastoreLogInputRefusal,
+} from "./datastores/log.ts";
 export {
   datastoreQuarantineAccept,
   type DatastoreQuarantineAcceptData,
@@ -1999,6 +2253,7 @@ export {
   type DatastoreQuarantineDiscardInput,
 } from "./datastores/quarantine_discard.ts";
 export {
+  createDatastoreHydrateDeps,
   createDatastoreSyncDeps,
   type CreateDatastoreSyncDepsOptions,
   datastoreSync,
@@ -2077,6 +2332,13 @@ export {
   type DatastoreGcEvent,
 } from "./datastores/gc.ts";
 export {
+  datastoreHistoryCompact,
+  type DatastoreHistoryCompactData,
+  type DatastoreHistoryCompactDeps,
+  type DatastoreHistoryCompactEvent,
+  type DatastoreHistoryCompaction,
+} from "./datastores/compact_history.ts";
+export {
   datastoreClaim,
   type DatastoreClaimCommitLog,
   type DatastoreClaimData,
@@ -2098,6 +2360,27 @@ export {
   type MigrateIndexEvent,
   type MigrateIndexResult,
 } from "./datastores/migrate_index.ts";
+export {
+  bucketCutoverNextSteps,
+  datastoreMigrateV3,
+  type MigrateV3Action,
+  type MigrateV3BucketRead,
+  type MigrateV3Build,
+  type MigrateV3Counts,
+  type MigrateV3CutoverData,
+  type MigrateV3Damage,
+  type MigrateV3Data,
+  type MigrateV3Deps,
+  type MigrateV3Event,
+  type MigrateV3Excluded,
+  type MigrateV3Finding,
+  type MigrateV3FingerprintTrust,
+  type MigrateV3Input,
+  type MigrateV3LeftInV3,
+  type MigrateV3RehearseData,
+  type MigrateV3RevertData,
+  type MigrateV3VerifyData,
+} from "./datastores/migrate_v3.ts";
 export {
   datastoreNamespaceSet,
   type NamespaceSetData,
@@ -2143,12 +2426,14 @@ export {
   createStartDeps,
   resolveStartWorkspacePath,
   type SignedInState,
+  startActiveRuns,
   startAddTools,
   startBack,
   startCheckFolder,
   startCheckSwampifyKickoff,
   startCheckWorkspaceLocation,
   startChooseHarness,
+  startCloseTask,
   type StartContents,
   type StartDeps,
   type StartFolderCheck,
@@ -2171,10 +2456,12 @@ export {
   startPickFolder,
   startPrepare,
   type StartPrepareEvent,
+  startReopenTask,
   type StartRepoOps,
   startResume,
   startSaveSwampifyKickoff,
   startSaveTask,
+  startSaveWorkProfile,
   type StartScreen,
   type StartSignals,
   startSignIn,
@@ -2183,10 +2470,21 @@ export {
   startStatus,
   type StartStatusEvent,
   type StartSwampifyKickoffInput,
+  type StartTaskClosure,
+  type StartTaskClosureEvent,
+  type StartTaskClosureInput,
   type StartTaskSummary,
   type StartWorkspaceLocationInput,
   type StartWorkspaceSummary,
 } from "./start/start.ts";
+export {
+  beginBrowserSignIn,
+  type BrowserSignInDeps,
+  type BrowserSignInPoll,
+  createBrowserSignInDeps,
+  type PendingBrowserSignIn,
+  pollBrowserSignIn,
+} from "./start/browser_sign_in.ts";
 export {
   hostedWorkspaceCreate,
   type HostedWorkspaceCreateData,
@@ -2198,6 +2496,12 @@ export {
   DEFAULT_PROVISION_TIMEOUT_MS,
   type HostedWorkspaceCaller,
   type HostedWorkspaceDeps,
+  type HostedWorkspaceLogBatch,
+  type HostedWorkspaceLogLine,
+  type HostedWorkspaceLogOwner,
+  type HostedWorkspaceLogPosition,
+  type HostedWorkspaceLogs,
+  type HostedWorkspaceLogTail,
   type HostedWorkspacePlacement,
   type HostedWorkspaceProvisioner,
   type HostedWorkspaceProvisionSpec,
@@ -2215,6 +2519,18 @@ export {
   type HostedWorkspaceGetData,
   type HostedWorkspaceGetEvent,
 } from "./hosted_workspace/get.ts";
+export {
+  DEFAULT_LOG_LINES,
+  hostedWorkspaceLog,
+  type HostedWorkspaceLogData,
+  type HostedWorkspaceLogEnd,
+  type HostedWorkspaceLogEvent,
+  type HostedWorkspaceLogFollow,
+  type HostedWorkspaceLogRead,
+  LOG_ROSTER_RECHECK_MS,
+  LOG_UNAVAILABLE_CODE,
+  MAX_LOG_LINES,
+} from "./hosted_workspace/log.ts";
 export {
   hostedWorkspaceList,
   type HostedWorkspaceListData,
@@ -2243,6 +2559,35 @@ export {
   type WorkspaceSummary,
 } from "./workspace/deps.ts";
 export {
+  createCurrentWorkspaceLookup,
+  createRegisteredWorkspaceNamesLookup,
+} from "./workspace/current_workspace.ts";
+export {
+  createCrossWorkspaceSearchDeps,
+  type CrossWorkspaceBehaviorResult,
+  crossWorkspaceBehaviorSearch,
+  type CrossWorkspaceScanned,
+  type CrossWorkspaceSearchData,
+  type CrossWorkspaceSearchDeps,
+  type CrossWorkspaceSearchEvent,
+  type CrossWorkspaceSearchInput,
+  type CrossWorkspaceSkipped,
+  type CrossWorkspaceSkipReason,
+  DEFAULT_CROSS_WORKSPACE_SCAN_CONCURRENCY,
+  DEFAULT_CROSS_WORKSPACE_SCAN_TIMEOUT_MS,
+} from "./workspace/cross_workspace_search.ts";
+export {
+  createCrossWorkspaceWorkflowSearchDeps,
+  type CrossWorkspaceWorkflowResult,
+  type CrossWorkspaceWorkflowScanned,
+  crossWorkspaceWorkflowSearch,
+  type CrossWorkspaceWorkflowSearchData,
+  type CrossWorkspaceWorkflowSearchDeps,
+  type CrossWorkspaceWorkflowSearchEvent,
+  type CrossWorkspaceWorkflowSearchInput,
+  type UnresolvedDefinitionTypes,
+} from "./workspace/cross_workspace_workflow_search.ts";
+export {
   workspaceGet,
   type WorkspaceGetData,
   type WorkspaceGetEvent,
@@ -2258,11 +2603,69 @@ export {
   type WorkspaceListEvent,
 } from "./workspace/list.ts";
 export {
+  collectPromotionItems,
+  createPromotionCollectionDeps,
+  type PromotionCollectionDeps,
+  typesOfRegistries,
+} from "./workspace/collect_promotion_items.ts";
+export {
+  type HostedWorkspaceStep,
+  type IncomparableItem,
+  type LocalCopyReport,
+  type LostPauses,
+  type PromotedItem,
+  promotedWorkspaceFolder,
+  promoteFailed,
+  type PromoteOutcome,
+  type PromotePlanData,
+  type PromoteQuestion,
+  type StepReferencePlace,
+  type VaultKeysMissing,
+  workspacePromote,
+  type WorkspacePromoteData,
+  type WorkspacePromoteDeps,
+  type WorkspacePromoteEvent,
+  type WorkspacePromoteInput,
+} from "./workspace/promote.ts";
+export {
+  type PauseKeptReason,
+  type PauseOutcome,
+  type PromotionRecordWriter,
+  type SettledPause,
+} from "./workspace/promotion_pauses.ts";
+export {
+  type PromotionStep,
+  type PromotionStop,
+  type SentItem,
+} from "./workspace/promotion_send.ts";
+export {
+  type IncomparableReason,
+  type PromotionBehaviorRef,
+  type PromotionExtensionPull,
+  type PromotionExtensionRef,
+  type PromotionHost,
+  type PromotionHostedWorkspace,
+  type PromotionItemRead,
+  type PromotionItemRef,
+  type PromotionListing,
+  promotionListing,
+  PromotionRefusedError,
+  type PromotionReload,
+  type PromotionSchedule,
+  type PromotionScheduleRead,
+  type PromotionServer,
+  type PromotionVaultRef,
+  readServerBehavior,
+  readServerSchedule,
+  readServerWorkflow,
+} from "./workspace/promotion_server.ts";
+export {
   workspaceRemove,
   type WorkspaceRemoveData,
   type WorkspaceRemoveEvent,
 } from "./workspace/remove.ts";
 export {
+  importedWorkspaceName,
   MAX_WORKSPACE_PARENT_LENGTH,
   newWorkspaceLocation,
   realPathOrSelf,

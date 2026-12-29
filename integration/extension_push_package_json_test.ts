@@ -44,7 +44,7 @@ import {
 } from "../src/domain/extensions/extension_dependency_trust_checker.ts";
 import { bundleExtension } from "../src/domain/models/bundle.ts";
 import { emptyArchiveIndex } from "../src/libswamp/extensions/extension_tree_index_test_helpers.ts";
-import { SHARED_SWAMP_DENO_CACHE } from "./test_helpers.ts";
+import { SHARED_SWAMP_DENO_CACHE, warmSharedEsbuild } from "./test_helpers.ts";
 
 const ENV = {
   DENO_DIR: SHARED_SWAMP_DENO_CACHE,
@@ -88,6 +88,8 @@ function stubDeps(audited: DependencySpecifier[]): ExtensionPushPrepareDeps {
         datastores: [],
         reports: [],
         webhooks: [],
+        auditSinks: [],
+        eventSources: [],
         skills: [],
       }),
     analyzeExtensionSafety: () => Promise.resolve({ errors: [], warnings: [] }),
@@ -173,6 +175,7 @@ async function withAuthor(
   layout: (project: string) => Promise<void>,
   fn: (author: string) => Promise<void>,
 ): Promise<void> {
+  await warmSharedEsbuild();
   const author = await Deno.realPath(
     await Deno.makeTempDir({ prefix: "swamp-package-json-push-" }),
   );
@@ -300,9 +303,15 @@ for (
           allReportFiles: resolved.allReportFiles,
           reportEntryPoints: resolved.reportEntryPoints,
           webhooksDir: resolved.webhooksDir,
+          auditSinksDir: resolved.auditSinksDir,
+          eventSourcesDir: resolved.eventSourcesDir,
           appsDir: resolved.appsDir,
           allWebhookFiles: resolved.allWebhookFiles,
+          allAuditSinkFiles: resolved.allAuditSinkFiles,
+          allEventSourceFiles: resolved.allEventSourceFiles,
           webhookEntryPoints: resolved.webhookEntryPoints,
+          auditSinkEntryPoints: resolved.auditSinkEntryPoints,
+          eventSourceEntryPoints: resolved.eventSourceEntryPoints,
           workflowFiles: resolved.workflowFiles,
           skillDirs: resolved.skillDirs,
           allSkillFiles: resolved.allSkillFiles,
@@ -421,9 +430,15 @@ Deno.test("extension push (package.json, nested node_modules): audits and record
         allReportFiles: resolved.allReportFiles,
         reportEntryPoints: resolved.reportEntryPoints,
         webhooksDir: resolved.webhooksDir,
+        auditSinksDir: resolved.auditSinksDir,
+        eventSourcesDir: resolved.eventSourcesDir,
         appsDir: resolved.appsDir,
         allWebhookFiles: resolved.allWebhookFiles,
+        allAuditSinkFiles: resolved.allAuditSinkFiles,
+        allEventSourceFiles: resolved.allEventSourceFiles,
         webhookEntryPoints: resolved.webhookEntryPoints,
+        auditSinkEntryPoints: resolved.auditSinkEntryPoints,
+        eventSourceEntryPoints: resolved.eventSourceEntryPoints,
         workflowFiles: resolved.workflowFiles,
         skillDirs: resolved.skillDirs,
         allSkillFiles: resolved.allSkillFiles,

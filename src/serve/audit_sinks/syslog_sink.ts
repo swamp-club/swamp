@@ -83,6 +83,8 @@ function formatRfc5424(
     `outcome="${escapeSD(event.outcome)}"`,
     `principal="${escapeSD(`${event.principalKind}:${event.principalId}`)}"`,
     ...(event.client ? [`client="${escapeSD(event.client)}"`] : []),
+    ...(event.agent ? [`agent="${escapeSD(event.agent)}"`] : []),
+    ...(event.agentRunId ? [`agentRunId="${escapeSD(event.agentRunId)}"`] : []),
     `resource="${escapeSD(`${event.resourceKind}:${event.resourceName}`)}"`,
   ];
 

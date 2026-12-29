@@ -40,6 +40,8 @@ export interface RuleCatalogEntry {
    * a reason. Always false for error-level rules.
    */
   readonly acceptable: boolean;
+  /** shown by push without asking to continue; quality reports it like any warning */
+  readonly advisoryInPush?: boolean;
   readonly remediation?: string;
 }
 
@@ -123,15 +125,15 @@ export const RULE_CATALOG: readonly RuleCatalogEntry[] = [
     remediation:
       "Add a sibling <name>_test.ts covering the success and failure paths.",
   },
-  // not acceptable: the registry cannot score the extension however the author
-  // justifies it, and the fix is mechanical
+  // not acceptable: the published source cannot resolve the import however the
+  // author justifies it, and the fix is mechanical
   {
     id: "bare-specifiers",
     severity: "warning",
     scope: "extension",
     acceptable: false,
     remediation:
-      "Map each bare name in the deno.json imports to an explicit npm:, jsr:, node: or URL specifier (such as npm:zod@4), or, in a package.json project, declare it as an npm registry dependency and install it in node_modules; push writes the specifier in its place in the shipped source. Or write the specifier in the source yourself, so the registry scorer can resolve imports. Swamp's lint never applies no-import-prefix, so deno.json needs no exclude for it.",
+      "Map each bare name in the deno.json imports to an explicit npm:, jsr:, node: or URL specifier (such as npm:zod@4), or, in a package.json project, declare it as an npm registry dependency and install it in node_modules; push writes the specifier in its place in the shipped source. Or write the specifier in the source yourself, so the published source resolves its imports. Swamp's lint never applies no-import-prefix, so deno.json needs no exclude for it.",
   },
   // not acceptable: pull refuses a config, lock or package file in an archive,
   // so push always leaves it out
@@ -141,7 +143,7 @@ export const RULE_CATALOG: readonly RuleCatalogEntry[] = [
     scope: "extension",
     acceptable: false,
     remediation:
-      "Remove the file from additionalFiles, include or the kind directory. The archive's source ships every npm: and jsr: import pinned to the exact version its bundle holds, so consumers need no deno.json, lock or package.json.",
+      "Remove the file from additionalFiles or include. The archive's source ships every npm: and jsr: import pinned to the exact version its bundle holds, so consumers need no deno.json, lock or package.json.",
   },
   // not acceptable: Deno never reads the member's lock
   {
@@ -191,6 +193,18 @@ export const RULE_CATALOG: readonly RuleCatalogEntry[] = [
     remediation:
       "Over any limit the registry discards the whole listing, though the extension still installs and runs. Split it into several extensions, each under the limit (for example one per API domain, @acme/thing/<domain>), or fold related methods into fewer behaviors.",
   },
+  // acceptable: methods shared from another file cannot be read from this
+  // one, and the author may accept that rather than move them; advisory in push
+  // because the methods still run and a file clean before must not stop a push
+  {
+    id: "partial-method-listing",
+    severity: "warning",
+    scope: "file",
+    acceptable: true,
+    advisoryInPush: true,
+    remediation:
+      "Define each named method where push can read it from the extension's source text: inline in methods, as a const object, or as a member of an object literal a function returns (const SNAPSHOTS = snapshotMethods(); snapshotVm: SNAPSHOTS.snapshot). The const or function can be in this file or in another file of the extension that this one imports by name with a relative path. A method wrapped in a call, or imported from a package, as a default or through import *, is listed without its description or arguments, and a spread or methods value that push cannot read adds none of its methods. The same goes for arguments: write each argument's schema inline or as a const, with its description as a string literal. An argument whose schema a function returns is listed by name only.",
+  },
   // acceptable: an author targeting only current releases may acknowledge that
   // older clients and workers cannot load the extension
   {
@@ -210,6 +224,17 @@ export const RULE_CATALOG: readonly RuleCatalogEntry[] = [
     acceptable: true,
     remediation:
       "Show secrets going through a vault: store them with swamp vault put <vault> <key>, which prompts for the value, and pass them as ${{ vault.get(<vault>, <key>) }}. If the line shows the wrong form on purpose, accept it with an HTML comment on the line above, or, inside a code block, with a quality.yaml entry naming the file and line (that entry needs this swamp release or later).",
+  },
+  // acceptable: reading one data name across every spec of a type can be
+  // intended; advisory in push because a heuristic must not stop a push clean before
+  {
+    id: "unscoped-data-query",
+    severity: "warning",
+    scope: "site",
+    acceptable: true,
+    advisoryInPush: true,
+    remediation:
+      'Add specName == "<spec>" to the queryData predicate, so a second spec of the same model type writing the same data name cannot leak into the result. If the query means to read every spec, accept it with a // swamp-quality-ignore unscoped-data-query: <reason> comment on the line above the call.',
   },
   {
     id: "adversarial-review-report",
@@ -268,6 +293,13 @@ export function isAcceptableRule(ruleId: string): boolean {
   const entry = BY_ID.get(ruleId);
   return entry !== undefined && entry.severity === "warning" &&
     entry.acceptable;
+}
+
+/** a stale acceptance gates only when the rule it named does */
+export function gatesPush(
+  { ruleId, acceptedRuleId }: { ruleId: string; acceptedRuleId?: string },
+): boolean {
+  return BY_ID.get(acceptedRuleId ?? ruleId)?.advisoryInPush !== true;
 }
 
 export function remediationFor(ruleId: string): string | undefined {

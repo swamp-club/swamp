@@ -48,6 +48,25 @@ function keyOf(run: RunIndexRun): number {
   return run.startMs ?? 0;
 }
 
+/** a line of the run index: a run's summary set, or a run removed */
+export type RunIndexChange =
+  | { readonly summary: WorkflowRunSummary }
+  | { readonly removed: string };
+
+function runOf(summary: WorkflowRunSummary): RunIndexRun {
+  const startMs = validMs(summary.startedAt);
+  const completedMs = validMs(summary.completedAt);
+  return Object.freeze({
+    summary: deepFreeze(summary),
+    ...(startMs !== undefined
+      ? { startMs, startedAt: new Date(startMs).toISOString() }
+      : {}),
+    ...(completedMs !== undefined
+      ? { completedMs, completedAt: new Date(completedMs).toISOString() }
+      : {}),
+  });
+}
+
 /**
  * everything is frozen because one snapshot is shared by every reader until its
  * index changes
@@ -61,9 +80,22 @@ export class RunIndexSnapshot {
   readonly #byId: ReadonlyMap<string, RunIndexRun>;
   readonly #byStartKey: ReadonlyMap<string, RunIndexRun>;
   readonly #startless: number;
+  /**
+   * where each run stands in the index's key order, which breaks ties in
+   * start time as the index does: a run set again keeps its place, a run
+   * added after a removal goes last
+   */
+  readonly #seq: ReadonlyMap<RunIndexRun, number>;
+  readonly #nextSeq: number;
 
-  private constructor(runs: RunIndexRun[]) {
+  private constructor(
+    runs: RunIndexRun[],
+    seq: ReadonlyMap<RunIndexRun, number>,
+    nextSeq: number,
+  ) {
     this.#runs = Object.freeze(runs);
+    this.#seq = seq;
+    this.#nextSeq = nextSeq;
     const byId = new Map<string, RunIndexRun>();
     const byStartKey = new Map<string, RunIndexRun>();
     const names = new Set<string>();
@@ -93,22 +125,43 @@ export class RunIndexSnapshot {
   }
 
   static of(summaries: readonly WorkflowRunSummary[]): RunIndexSnapshot {
-    const runs = summaries.map((summary): RunIndexRun => {
-      const startMs = validMs(summary.startedAt);
-      const completedMs = validMs(summary.completedAt);
-      return Object.freeze({
-        summary: deepFreeze(summary),
-        ...(startMs !== undefined
-          ? { startMs, startedAt: new Date(startMs).toISOString() }
-          : {}),
-        ...(completedMs !== undefined
-          ? { completedMs, completedAt: new Date(completedMs).toISOString() }
-          : {}),
-      });
-    });
+    const runs = summaries.map(runOf);
+    const seq = new Map(runs.map((run, i) => [run, i]));
     // Array.prototype.sort is stable, so equal keys keep the given order.
     runs.sort((a, b) => keyOf(b) - keyOf(a));
-    return new RunIndexSnapshot(runs);
+    return new RunIndexSnapshot(runs, seq, runs.length);
+  }
+
+  /**
+   * the snapshot an index read whole would give after these lines were
+   * appended, in order; this one is left as it is for readers holding it
+   */
+  applying(changes: readonly RunIndexChange[]): RunIndexSnapshot {
+    if (changes.length === 0) return this;
+    const byId = new Map<string, { run: RunIndexRun; seq: number }>();
+    for (const run of this.#runs) {
+      byId.set(run.summary.id, { run, seq: this.#seq.get(run)! });
+    }
+    let nextSeq = this.#nextSeq;
+    for (const change of changes) {
+      if ("removed" in change) {
+        byId.delete(change.removed);
+        continue;
+      }
+      const id = change.summary.id;
+      byId.set(id, {
+        run: runOf(change.summary),
+        seq: byId.get(id)?.seq ?? nextSeq++,
+      });
+    }
+    const ordered = [...byId.values()].sort((a, b) =>
+      keyOf(b.run) - keyOf(a.run) || a.seq - b.seq
+    );
+    return new RunIndexSnapshot(
+      ordered.map(({ run }) => run),
+      new Map(ordered.map(({ run, seq }) => [run, seq])),
+      nextSeq,
+    );
   }
 
   get size(): number {

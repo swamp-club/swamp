@@ -21,6 +21,7 @@ import type { EventHandlers } from "../../libswamp/stream.ts";
 import type {
   ExtensionPullEvent,
   InstallResult,
+  MissingDependency,
   UnoptedPrereleaseNotice,
 } from "../../libswamp/extensions/pull.ts";
 import type { ExtensionReplacement } from "../../domain/extensions/extension_replacement.ts";
@@ -30,8 +31,17 @@ import {
 } from "./extension_pull_prompts.ts";
 import type { Renderer } from "../renderer.ts";
 import type { OutputMode } from "../output/output.ts";
-import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
+import {
+  escapeLogTemplate,
+  getSwampLogger,
+} from "../../infrastructure/logging/logger.ts";
+import { escapeControlCharacters } from "../../domain/control_characters.ts";
 import { UserError } from "../../domain/errors.ts";
+
+// these lines carry registry versions, channels and pinning parents
+function asLogMessage(line: string): string {
+  return escapeLogTemplate(escapeControlCharacters(line));
+}
 
 export interface ExtensionPullRenderer extends Renderer<ExtensionPullEvent> {
   /**
@@ -159,6 +169,21 @@ function renderInstallResultLog(result: InstallResult): void {
     logger.info`Pulling dependency ${depResult.name}@${depResult.version}`;
     renderInstallResultLog(depResult);
   }
+}
+
+function renderMissingDependenciesLog(
+  pulled: string,
+  missing: readonly MissingDependency[],
+): void {
+  const logger = getSwampLogger(["extension", "pull"]);
+  const names = missing.map((d) => d.name).join(", ");
+  if (missing.length === 1) {
+    logger
+      .warn`1 dependency of ${pulled} is in the lockfile but not fully on disk: ${names}. Run 'swamp extension install' to restore it.`;
+    return;
+  }
+  logger
+    .warn`${missing.length} dependencies of ${pulled} are in the lockfile but not fully on disk: ${names}. Run 'swamp extension install' to restore them.`;
 }
 
 function renderInstallResultJson(result: InstallResult): void {
@@ -289,6 +314,9 @@ class LogExtensionPullRenderer implements ExtensionPullRenderer {
       },
       completed: (e) => {
         renderInstallResultLog(e.data);
+        if (e.missingDependencies) {
+          renderMissingDependenciesLog(e.data.name, e.missingDependencies);
+        }
       },
       error: (e) => {
         throw new UserError(e.error.message);
@@ -321,14 +349,13 @@ class LogExtensionPullRenderer implements ExtensionPullRenderer {
   }
 
   renderReplacement(replacement: ExtensionReplacement): void {
-    // Pure wording with no braces, logged as written.
     for (const line of replacementSummary(replacement)) {
-      this.#logger.warn(line);
+      this.#logger.warn(asLogMessage(line));
     }
   }
 
   renderUnoptedPrerelease(notice: UnoptedPrereleaseNotice): void {
-    this.#logger.warn(unoptedPrereleaseWarning(notice));
+    this.#logger.warn(asLogMessage(unoptedPrereleaseWarning(notice)));
   }
 }
 
@@ -362,6 +389,16 @@ class JsonExtensionPullRenderer implements ExtensionPullRenderer {
       },
       completed: (e) => {
         renderInstallResultJson(e.data);
+        if (e.missingDependencies) {
+          console.log(JSON.stringify(
+            {
+              status: "missing_dependencies",
+              missingDependencies: e.missingDependencies,
+            },
+            null,
+            2,
+          ));
+        }
       },
       error: (e) => {
         throw new UserError(e.error.message);
@@ -408,4 +445,67 @@ export function renderExtensionPullCancelled(mode: OutputMode): void {
     const logger = getSwampLogger(["extension", "pull"]);
     logger.info("Pull cancelled.");
   }
+}
+
+export interface ClearedLocalEntriesView {
+  cleared: string[];
+  versionChanges: Array<
+    { name: string; localVersion: string; sharedVersion: string }
+  >;
+  swept: string[];
+  warnings: string[];
+}
+
+export function renderClearedLocalEntries(
+  view: ClearedLocalEntriesView,
+  mode: OutputMode,
+): void {
+  if (view.cleared.length === 0 && view.warnings.length === 0) return;
+  if (mode === "json") {
+    console.log(JSON.stringify(
+      {
+        status: "local_entries_cleared",
+        cleared: view.cleared,
+        versionChanges: view.versionChanges,
+        removedPaths: view.swept,
+        warnings: view.warnings,
+      },
+      null,
+      2,
+    ));
+    return;
+  }
+  const logger = getSwampLogger(["extension", "pull"]);
+  if (view.cleared.length > 0) {
+    logger
+      .info`Now shared with the team, removed from this checkout's own lockfile: ${
+      view.cleared.join(", ")
+    }`;
+  }
+  for (const change of view.versionChanges) {
+    logger
+      .warn`${change.name} is shared at ${change.sharedVersion}; this checkout had ${change.localVersion}`;
+  }
+  for (const warning of view.warnings) {
+    logger.warn`${warning}`;
+  }
+}
+
+export function renderLocalEditsOverwriteWarning(
+  names: string[],
+  mode: OutputMode,
+): void {
+  if (names.length === 0) return;
+  if (mode === "json") {
+    console.log(JSON.stringify(
+      { status: "local_edits_overwritten", names },
+      null,
+      2,
+    ));
+    return;
+  }
+  getSwampLogger(["extension", "pull"])
+    .warn`Local edits to ${
+    names.join(", ")
+  } will be overwritten: the team's lockfile has no record of these files to keep them.`;
 }

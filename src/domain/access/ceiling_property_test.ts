@@ -96,3 +96,28 @@ Deno.test("Ceiling: a workflow entry never allows a workspace of the same name, 
     }
   }));
 });
+
+Deno.test("Ceiling: intersect allows exactly what both allow, sits within both, and is commutative and idempotent", () => {
+  fc.assert(fc.property(document, document, name, (a, b, wf) => {
+    const left = Ceiling.parse(a);
+    const right = Ceiling.parse(b);
+    const both = left.intersect(right);
+    assert(both.isWithin(left));
+    assert(both.isWithin(right));
+    assertEquals(both.canonical(), right.intersect(left).canonical());
+    const twice = both.intersect(both);
+    assert(twice.isWithin(both) && both.isWithin(twice));
+    for (const action of CEILING_ACTIONS) {
+      for (const kind of ["workflow", "workspace"] as const) {
+        const resource = { kind, name: wf };
+        assertEquals(
+          both.allows(action, resource),
+          left.allows(action, resource) && right.allows(action, resource),
+        );
+      }
+    }
+    if (left.isWithin(right)) {
+      assert(left.isWithin(both));
+    }
+  }));
+});

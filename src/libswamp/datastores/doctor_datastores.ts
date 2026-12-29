@@ -24,6 +24,7 @@ import {
   getDatastoreDirectories,
   isCustomDatastoreConfig,
 } from "../../domain/datastore/datastore_config.ts";
+import type { DatastoreEngine } from "../../domain/datastore/datastore_format.ts";
 import {
   type NamespaceContaminationSummary,
   UNPUSHED_REPAIR_EXTENSIONS,
@@ -47,12 +48,21 @@ import { UserError } from "../../domain/errors.ts";
 
 import { join } from "@std/path";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
+import type { V2SalvagedVersion } from "./repair_v2_index_damage.ts";
 import {
   retentionCheckFailed,
   type RetentionCheckSummary,
 } from "./retention_check.ts";
 import type { UnreadableDataVersion } from "../../domain/data/unreadable_data_version.ts";
 import type { MixedKindDataName } from "../../domain/data/mixed_kind_data_name.ts";
+import {
+  type RenameDamage,
+  renameRepairCommands,
+} from "../../domain/data/rename_damage.ts";
+import {
+  type OrphanedLog,
+  orphanedLogsFindingMessage,
+} from "../../domain/data/orphaned_logs.ts";
 
 export interface DatastoreHealthFinding {
   check: string;
@@ -89,6 +99,7 @@ export interface CatalogCompletenessSummary {
   shortfalls: ReadonlyArray<CatalogShortfall>;
   /** empty where the disk is not authoritative (lazy or remote datastores) */
   surplus: ReadonlyArray<CatalogSurplus>;
+  repairAdvice?: string;
 }
 
 export function surplusRecordCount(
@@ -170,6 +181,54 @@ export function mixedKindNamesFindingMessage(
     `with 'swamp data delete' before writing it again.`;
 }
 
+export const RENAME_DAMAGE_LISTED = 20;
+
+export interface RenameDamageFinding extends RenameDamage {
+  /** run in this order; each deletes a marker, never data */
+  commands: readonly string[];
+}
+
+export interface RenameDamageSummary {
+  damaged: number;
+  findings: ReadonlyArray<RenameDamageFinding>;
+}
+
+export function renameDamageFindingMessage(
+  damage: ReadonlyArray<RenameDamage>,
+): string {
+  if (damage.length === 0) {
+    return "No data name carries the leftovers of a second rename";
+  }
+  const hidden = damage.filter((d) => d.hidden).length;
+  return `${damage.length} data name(s) carry the leftovers of a second ` +
+    `rename (${
+      firstOf(
+        damage.map((d) =>
+          `${d.modelName || d.modelId}/${d.oldName ?? d.currentName}`
+        ),
+        damage.length,
+      )
+    }).` +
+    (hidden > 0 ? ` Queries leave out ${hidden} item(s) because of it.` : "") +
+    ` Repair with: ${
+      damage.slice(0, 1).flatMap(renameRepairCommands).join(" && ")
+    }` +
+    (damage.length > 1 ? ", and the commands listed for the others" : "");
+}
+
+/** `--repair` is refused on format 3, so its finding never advises it */
+export function catalogRepairAdvice(
+  format3: boolean,
+  damage: ReadonlyArray<RenameDamage>,
+): string {
+  if (!format3) {
+    return "Run 'swamp doctor datastores --repair' to preview the repair.";
+  }
+  return damage.some((d) => d.hidden)
+    ? "The commands listed for the data names renamed a second time bring back the item(s) missing because of that."
+    : "A format 3 checkout rebuilds this index from the commit log, and 'swamp doctor datastores --repair' is not available for it.";
+}
+
 function recordKeyOf(
   finding: Pick<UnreadableDataVersion, "modelType" | "modelId" | "dataName">,
 ): string {
@@ -214,6 +273,63 @@ export interface V3ContentSummary {
     size: number;
     advice: string;
   }>;
+}
+
+export interface BehaviorNamesFinding {
+  /** names two or more behaviors hold: a run by name uses the authored one */
+  shared: ReadonlyArray<{
+    name: string;
+    holders: ReadonlyArray<{ id: string; type: string; tier: string }>;
+  }>;
+  /** one behavior under two names, as a rename that was cut off leaves it */
+  twoNames: ReadonlyArray<
+    { id: string; type: string; names: readonly string[] }
+  >;
+  /** this repo's models/ files left out because their name is held */
+  heldFiles: ReadonlyArray<
+    { path: string; name: string | undefined; holderId?: string }
+  >;
+  /** absent from a server that predates it */
+  unknown?: ReadonlyArray<
+    { partition: string; id?: string; key?: string }
+  >;
+}
+
+export function behaviorNamesPassed(finding: BehaviorNamesFinding): boolean {
+  return finding.shared.length === 0 && finding.twoNames.length === 0 &&
+    (finding.unknown ?? []).length === 0 &&
+    finding.heldFiles.length === 0;
+}
+
+export function behaviorNamesFindingMessage(
+  finding: BehaviorNamesFinding,
+): string {
+  if (behaviorNamesPassed(finding)) return "Every behavior has its own name";
+  return [
+    ...finding.shared.map(({ name, holders }) =>
+      `Name ${name} is held by ${holders.length} behaviors: ${
+        holders.map(({ id, type, tier }) => `${id} (${type}, ${tier})`)
+          .join(", ")
+      }. Each runs by its id. Rename one with 'swamp behavior edit <id>', or delete one with 'swamp behavior delete <id>', which also deletes its data.`
+    ),
+    ...finding.twoNames.map(({ id, names }) =>
+      `Behavior ${id} holds ${names.length} names: ${
+        names.join(", ")
+      }. A rename that was cut off leaves this: repeat it with 'swamp behavior edit <old name> --allow-rename'. If a file was copied with its id instead, give the copy an id of its own.`
+    ),
+    ...finding.heldFiles.map(({ path, name, holderId }) =>
+      `${path} is not in the datastore: another behavior${
+        holderId === undefined ? "" : ` (${holderId})`
+      } has the name ${name}. 'swamp datastore config migrate' says how to take it over.`
+    ),
+    ...(finding.unknown ?? []).map(({ partition, id, key }) =>
+      key === undefined
+        ? `${partition} needs repair: one of its commits is damaged and this checkout never applied it, so a name it gave a behavior is not known and another behavior may take it. Restore the datastore from a backup.`
+        : `Behavior ${
+          id ?? partition
+        } needs repair: its stored content (${key}) is missing or damaged and this checkout has no copy, so its name is not known and another behavior may take it. Restore the datastore's content from a backup.`
+    ),
+  ].join(" ");
 }
 
 export interface V3KeptLineageFinding {
@@ -300,10 +416,97 @@ export interface DoctorDatastoresData {
   catalogCompletenessFinding?: CatalogCompletenessSummary;
   unreadableVersionsFinding?: UnreadableVersionsSummary;
   mixedKindNamesFinding?: MixedKindNamesSummary;
+  renameDamageFinding?: RenameDamageSummary;
   retentionFinding?: RetentionCheckSummary;
   v3ContentFinding?: V3ContentSummary;
   v3KeptLineagesFinding?: V3KeptLineageFinding[];
+  behaviorNamesFinding?: BehaviorNamesFinding;
   v3ReplicaRestorableFinding?: V3ReplicaRestorableFinding;
+  /** absent from a server that predates it */
+  checksNotRun?: readonly string[];
+}
+
+/** which datastores each optional check says something about */
+const CHECKS: ReadonlyArray<{
+  readonly check: string;
+  readonly dep: keyof DoctorDatastoresDeps;
+  readonly applies: (kind: {
+    readonly v3: boolean;
+    readonly custom: boolean;
+    readonly namespaced: boolean;
+    readonly retention: boolean;
+  }) => boolean;
+}> = [
+  {
+    check: "namespace_migration",
+    dep: "checkUnmigratedData",
+    applies: (k) => k.namespaced,
+  },
+  {
+    check: "namespace_contamination",
+    dep: "checkNamespaceContamination",
+    applies: (k) => k.namespaced && k.custom && !k.v3,
+  },
+  {
+    check: "unreadable_versions",
+    dep: "checkUnreadableVersions",
+    applies: (k) => !k.custom && !k.v3,
+  },
+  {
+    check: "mixed_kind_names",
+    dep: "checkMixedKindNames",
+    applies: () => true,
+  },
+  {
+    check: "rename_markers",
+    dep: "checkRenameMarkers",
+    applies: (k) => k.v3 || !k.custom,
+  },
+  {
+    check: "orphaned_logs",
+    dep: "checkOrphanedLogs",
+    applies: (k) => !k.custom && !k.v3,
+  },
+  {
+    check: "unpushed_files",
+    dep: "checkUnpushedFiles",
+    applies: (k) => k.custom && !k.v3,
+  },
+  {
+    check: "catalog_completeness",
+    dep: "checkCatalogCompleteness",
+    applies: () => true,
+  },
+  { check: "v3_directories", dep: "checkV3Filter", applies: (k) => k.v3 },
+  { check: "retention", dep: "checkRetention", applies: (k) => k.retention },
+  { check: "v3_content", dep: "checkV3Content", applies: (k) => k.v3 },
+  {
+    check: "v3_kept_lineages",
+    dep: "checkV3KeptLineages",
+    applies: (k) => k.v3,
+  },
+  { check: "behavior_names", dep: "checkBehaviorNames", applies: (k) => k.v3 },
+  {
+    check: "v3_replica_restorable",
+    dep: "checkV3ReplicaRestorable",
+    applies: (k) => k.v3,
+  },
+];
+
+export function checksNotRun(
+  deps: DoctorDatastoresDeps,
+  config: DatastoreConfig,
+  options: DoctorDatastoresOptions,
+): string[] {
+  const kind = {
+    v3: deps.engine === "v3",
+    custom: isCustomDatastoreConfig(config),
+    namespaced: config.namespace !== undefined,
+    retention: options.retention === true,
+  };
+  return CHECKS.filter(({ dep, applies }) =>
+    applies(kind) && deps[dep] === undefined
+  ).map(({ check }) => check);
 }
 
 export interface DoctorDatastoresOptions {
@@ -316,6 +519,8 @@ export type DoctorDatastoresEvent =
   | { kind: "error"; error: SwampError };
 
 export interface DoctorDatastoresDeps {
+  /** what the marker says; a filesystem config may leave its format out */
+  engine: DatastoreEngine;
   getDatastoreConfig: () => Promise<DatastoreConfig>;
   checkHealth: (
     config: DatastoreConfig,
@@ -344,12 +549,19 @@ export interface DoctorDatastoresDeps {
   checkUnreadableVersions?: () => Promise<UnreadableDataVersion[]>;
   /** read-only over the catalog; like checkCatalogCompleteness it never issues a data query */
   checkMixedKindNames?: () => Promise<MixedKindDataName[]>;
+  checkRenameMarkers?: () => Promise<RenameDamage[]>;
+  /** read-only: logs whose stdout reference no longer finds the result */
+  checkOrphanedLogs?: () => Promise<OrphanedLog[]>;
   checkRetention?: () => Promise<RetentionCheckSummary>;
   checkV3Content?: (config: DatastoreConfig) => Promise<V3ContentSummary>;
   checkV3Filter?: (config: DatastoreConfig) => Promise<string | undefined>;
   checkV3KeptLineages?: (
     config: DatastoreConfig,
   ) => Promise<V3KeptLineageFinding[]>;
+  /** read-only: names two behaviors hold, and what they keep out */
+  checkBehaviorNames?: (
+    config: DatastoreConfig,
+  ) => Promise<BehaviorNamesFinding>;
   checkV3ReplicaRestorable?: (
     config: DatastoreConfig,
   ) => Promise<V3ReplicaRestorableFinding | undefined>;
@@ -442,6 +654,7 @@ export async function* doctorDatastores(
 
       const config = await deps.getDatastoreConfig();
       const isCustom = isCustomDatastoreConfig(config);
+      const v3 = deps.engine === "v3";
       const healthFindings: DatastoreHealthFinding[] = [];
       const vaultMismatchFindings: VaultMismatchFinding[] = [];
       let contaminationFinding: NamespaceContaminationFinding | undefined;
@@ -451,6 +664,7 @@ export async function* doctorDatastores(
       let retentionFinding: RetentionCheckSummary | undefined;
       let v3ContentFinding: V3ContentSummary | undefined;
       let v3KeptLineagesFinding: V3KeptLineageFinding[] | undefined;
+      let behaviorNamesFinding: BehaviorNamesFinding | undefined;
       let v3ReplicaRestorableFinding: V3ReplicaRestorableFinding | undefined;
 
       const { healthy, message } = await deps.checkHealth(config);
@@ -468,14 +682,14 @@ export async function* doctorDatastores(
           config.namespace,
           getDatastoreDirectories(config),
         ) ||
-          (config.format === 3 && isReservedNamespaceName(config.namespace)));
+          (v3 && isReservedNamespaceName(config.namespace)));
       if (config.namespace && namespaceCollides) {
         healthFindings.push({
           check: "reserved_namespace",
           passed: false,
           // a v3 checkout refuses to open on a reserved name, and the v2 steps
           // to move off it are refused on v3
-          message: config.format === 3 &&
+          message: v3 &&
               isReservedNamespaceName(config.namespace)
             ? reservedV3NamespaceMessage(config.namespace)
             : layoutCollisionMessage(config.namespace),
@@ -576,6 +790,40 @@ export async function* doctorDatastores(
         });
       }
 
+      let renameDamage: RenameDamage[] = [];
+      if (deps.checkRenameMarkers) {
+        let failure: string | undefined;
+        try {
+          renameDamage = await deps.checkRenameMarkers();
+        } catch (error) {
+          failure = error instanceof Error ? error.message : String(error);
+        }
+        healthFindings.push({
+          check: "rename_markers",
+          passed: failure === undefined && renameDamage.length === 0,
+          message: failure === undefined
+            ? renameDamageFindingMessage(renameDamage)
+            : `Could not check data names for the leftovers of a second rename: ${failure}`,
+        });
+      }
+
+      if (deps.checkOrphanedLogs) {
+        let orphans: OrphanedLog[] | undefined;
+        let failure: string | undefined;
+        try {
+          orphans = await deps.checkOrphanedLogs();
+        } catch (error) {
+          failure = error instanceof Error ? error.message : String(error);
+        }
+        healthFindings.push({
+          check: "orphaned_logs",
+          passed: orphans !== undefined && orphans.length === 0,
+          message: orphans === undefined
+            ? `Could not check logs for output that is no longer stored: ${failure}`
+            : orphanedLogsFindingMessage(orphans),
+        });
+      }
+
       // advisory: a failure is reported in the finding and the scan goes on
       if (isCustom && deps.checkUnpushedFiles) {
         try {
@@ -600,12 +848,28 @@ export async function* doctorDatastores(
       if (deps.checkCatalogCompleteness) {
         const isLazy = isCustom &&
           (config as CustomDatastoreConfig).hydrationStrategy === "lazy";
-        const summary = await deps.checkCatalogCompleteness();
+        let summary: CatalogCompletenessSummary | null = null;
+        try {
+          summary = await deps.checkCatalogCompleteness();
+        } catch (error) {
+          healthFindings.push({
+            check: "catalog_completeness",
+            passed: false,
+            message:
+              `Could not compare the catalog index with the data on disk: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+          });
+        }
         if (
           summary &&
           (summary.shortfalls.length > 0 || summary.surplus.length > 0)
         ) {
-          catalogCompletenessFinding = summary;
+          const repairAdvice = catalogRepairAdvice(
+            v3,
+            renameDamage,
+          );
+          catalogCompletenessFinding = { ...summary, repairAdvice };
           const problems: string[] = [];
           if (summary.shortfalls.length > 0) {
             const missing = summary.diskRecords - summary.catalogRecords;
@@ -629,8 +893,7 @@ export async function* doctorDatastores(
           healthFindings.push({
             check: "catalog_completeness",
             passed: false,
-            message: `${problems.join(" ")} ` +
-              `Run 'swamp doctor datastores --repair' to preview the repair.`,
+            message: `${problems.join(" ")} ${repairAdvice}`,
           });
         } else if (summary) {
           const qualifier = isLazy
@@ -753,6 +1016,27 @@ export async function* doctorDatastores(
         });
       }
 
+      if (deps.checkBehaviorNames && !v3FilterRefused) {
+        try {
+          const finding = await deps.checkBehaviorNames(config);
+          const passed = behaviorNamesPassed(finding);
+          if (!passed) behaviorNamesFinding = finding;
+          healthFindings.push({
+            check: "behavior_names",
+            passed,
+            message: behaviorNamesFindingMessage(finding),
+          });
+        } catch (error) {
+          healthFindings.push({
+            check: "behavior_names",
+            passed: false,
+            message: `Could not read this datastore's behavior names: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          });
+        }
+      }
+
       if (deps.checkV3ReplicaRestorable && !v3FilterRefused) {
         let finding: V3ReplicaRestorableFinding | undefined;
         let failure: string | undefined;
@@ -803,10 +1087,23 @@ export async function* doctorDatastores(
           catalogCompletenessFinding,
           ...(unreadableVersionsFinding ? { unreadableVersionsFinding } : {}),
           ...(mixedKindNamesFinding ? { mixedKindNamesFinding } : {}),
+          ...(renameDamage.length > 0
+            ? {
+              renameDamageFinding: {
+                damaged: renameDamage.length,
+                findings: renameDamage.map((d) => ({
+                  ...d,
+                  commands: renameRepairCommands(d),
+                })),
+              },
+            }
+            : {}),
           ...(retentionFinding ? { retentionFinding } : {}),
           ...(v3ContentFinding ? { v3ContentFinding } : {}),
           ...(v3KeptLineagesFinding ? { v3KeptLineagesFinding } : {}),
+          ...(behaviorNamesFinding ? { behaviorNamesFinding } : {}),
           ...(v3ReplicaRestorableFinding ? { v3ReplicaRestorableFinding } : {}),
+          checksNotRun: checksNotRun(deps, config, options),
         },
       };
     })(),
@@ -1318,6 +1615,10 @@ export interface UnreadableRecordRepair {
    * remains; the record then reads as absent
    */
   removed?: boolean;
+  /** with salvage: of removeVersions, those copied aside first */
+  salvageVersions?: number[];
+  /** without salvage: of removeVersions, those whose raw is deleted with them */
+  unsalvagedVersions?: number[];
 }
 
 export interface UnreadableVersionsRepairResult {
@@ -1325,6 +1626,8 @@ export interface UnreadableVersionsRepairResult {
   versionsRemoved: number;
   recordsRemoved: number;
   versionsKept: number;
+  /** copied aside with a manifest before removal; empty without salvage */
+  salvaged: V2SalvagedVersion[];
 }
 
 export type RepairUnreadableVersionsEvent =
@@ -1351,6 +1654,11 @@ export interface UnreadableVersionsRepairOps {
     record: UnreadableRecordKey,
     versions: readonly number[],
   ) => Promise<{ latest: number | null; removed: boolean }>;
+  /** copies each version aside and holds its number; it must finish before rollBack runs */
+  salvage?: (
+    record: UnreadableRecordKey,
+    versions: readonly number[],
+  ) => Promise<Array<{ version: number; destination: string }>>;
 }
 
 export interface RepairUnreadableVersionsDeps {
@@ -1367,8 +1675,12 @@ export interface RepairUnreadableVersionsDeps {
 
 export function planUnreadableVersionRepairs(
   findings: ReadonlyArray<UnreadableDataVersion>,
+  options: { readonly salvage?: boolean } = {},
 ): UnreadableRecordRepair[] {
   const records = new Map<string, UnreadableRecordRepair>();
+  const survivors = options.salvage === true
+    ? "salvageVersions"
+    : "unsalvagedVersions";
   for (const finding of findings) {
     const key = recordKeyOf(finding);
     let record = records.get(key);
@@ -1385,10 +1697,16 @@ export function planUnreadableVersionRepairs(
       records.set(key, record);
     }
     if (finding.version === null) record.markerUnreadable = true;
-    else record.removeVersions.push(finding.version);
+    else {
+      record.removeVersions.push(finding.version);
+      if (finding.rawSurvives) {
+        (record[survivors] ??= []).push(finding.version);
+      }
+    }
   }
   for (const record of records.values()) {
     record.removeVersions.sort((a, b) => b - a);
+    record[survivors]?.sort((a, b) => b - a);
   }
   return [...records.values()];
 }
@@ -1396,7 +1714,7 @@ export function planUnreadableVersionRepairs(
 export async function* repairUnreadableVersions(
   _ctx: LibSwampContext,
   deps: RepairUnreadableVersionsDeps,
-  options: { confirm: boolean },
+  options: { confirm: boolean; salvage?: boolean },
 ): AsyncGenerator<RepairUnreadableVersionsEvent> {
   yield* withGeneratorSpan(
     "swamp.doctor.datastores.repair.unreadable_versions",
@@ -1404,7 +1722,10 @@ export async function* repairUnreadableVersions(
     (async function* () {
       yield { kind: "scanning" };
 
-      const planned = planUnreadableVersionRepairs(await deps.scan());
+      const salvage = options.salvage === true;
+      const plan = (findings: ReadonlyArray<UnreadableDataVersion>) =>
+        planUnreadableVersionRepairs(findings, { salvage });
+      const planned = plan(await deps.scan());
       if (planned.length === 0) {
         yield { kind: "not_needed" };
         return;
@@ -1432,12 +1753,13 @@ export async function* repairUnreadableVersions(
         ).values(),
       ];
       let versionsRemoved = 0;
+      const salvaged: V2SalvagedVersion[] = [];
       try {
         const result = await deps.underModelLocks(models, async (ops) => {
           // Under the locks no write is in flight: what is unreadable now
           // stays so until the repair is done.
           const now = new Map(
-            planUnreadableVersionRepairs(await ops.scan()).map((record) => [
+            plan(await ops.scan()).map((record) => [
               recordKeyOf(record),
               record,
             ]),
@@ -1454,6 +1776,31 @@ export async function* repairUnreadableVersions(
             const markerUnreadable = record.markerUnreadable &&
               current.markerUnreadable;
             if (removeVersions.length === 0 && !markerUnreadable) continue;
+            // judged by the scan under the locks: the preview may predate a raw
+            const {
+              salvageVersions: salvageable = [],
+              unsalvagedVersions: unsalvaged = [],
+              ...rest
+            } = current;
+            const salvageVersions = salvageable.filter((v) => listed.has(v));
+            const unsalvagedVersions = unsalvaged.filter((v) => listed.has(v));
+            if (salvageVersions.length > 0) {
+              if (ops.salvage === undefined) {
+                throw new Error(
+                  "Internal error: versions are to be salvaged, but no salvage was given",
+                );
+              }
+              const copies = await ops.salvage(record, salvageVersions);
+              for (const { version, destination } of copies) {
+                salvaged.push({
+                  modelType: record.modelType,
+                  modelId: record.modelId,
+                  dataName: record.dataName,
+                  version,
+                  destination,
+                });
+              }
+            }
             const { latest: becomesLatest, removed } = await ops.rollBack(
               record,
               removeVersions,
@@ -1461,11 +1808,13 @@ export async function* repairUnreadableVersions(
             versionsRemoved += removeVersions.length;
             if (removed) recordsRemoved++;
             repaired.push({
-              ...current,
+              ...rest,
               removeVersions,
               markerUnreadable,
               becomesLatest,
               removed,
+              ...(salvageVersions.length > 0 ? { salvageVersions } : {}),
+              ...(unsalvagedVersions.length > 0 ? { unsalvagedVersions } : {}),
             });
           }
           return { repaired, recordsRemoved };
@@ -1477,6 +1826,7 @@ export async function* repairUnreadableVersions(
             versionsRemoved,
             recordsRemoved: result.recordsRemoved,
             versionsKept: plannedVersions - versionsRemoved,
+            salvaged,
           },
         };
       } catch (err) {
@@ -1487,7 +1837,12 @@ export async function* repairUnreadableVersions(
             code: "unreadable_versions_repair_failed",
             message: `Could not roll back the unreadable data versions: ` +
               `${message}. ${versionsRemoved} unreadable version(s) were ` +
-              `removed before the failure. Run 'swamp doctor datastores ` +
+              `removed before the failure. ${
+                salvage
+                  ? "No raw content was removed without a copy; copies already " +
+                    "written stay in .swamp/salvaged-v2-data. "
+                  : ""
+              }Run 'swamp doctor datastores ` +
               `--repair' again to preview what is left.`,
             cause: err instanceof Error ? err : undefined,
           },

@@ -17,6 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { UserError } from "../../domain/errors.ts";
+import {
+  type DefinitionSecrets,
+  definitionSecrets,
+  refuseSaveInRun,
+} from "../../domain/models/definition_approval.ts";
+import type { FiringAnchor } from "../../domain/models/firing_anchor.ts";
+import { isContentRef } from "../../domain/data/log_content_ref.ts";
 import type { DeferredExpression } from "../../domain/expressions/deferred_expression.ts";
 import {
   datastoreOutageOf,
@@ -41,6 +49,7 @@ import {
   wordedText,
   wordedUserError,
 } from "../../domain/behavior_wording.ts";
+import { unheldCreationTagsText } from "../../domain/models/creation_tags.ts";
 import {
   executeReports,
   type ReportExecutionResult,
@@ -66,6 +75,7 @@ import {
 import { remoteOutputsOf } from "../../domain/remote/remote_dispatch.ts";
 import type { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
 import type { UnifiedDataRepository } from "../../domain/data/repositories.ts";
+import type { NestedRunLock } from "../../domain/models/model_invocation_service.ts";
 import type { WrittenVersion } from "../../domain/datastore/datastore_sync_service.ts";
 import type { OutputRepository } from "../../domain/models/repositories.ts";
 import type { VaultService } from "../../domain/vaults/vault_service.ts";
@@ -75,6 +85,7 @@ import {
   secretRefusalCode,
   UnresolvedExpressionError,
 } from "../../domain/expressions/errors.ts";
+import { lifecycleRefusalCode } from "../../domain/models/lifecycle_refusal_code.ts";
 import {
   assertMethodArgumentsEvaluated,
   type FailedExpressions,
@@ -124,7 +135,6 @@ import {
   type CommonMethodContextDeps,
 } from "../../domain/models/method_context.ts";
 import { createExtensionCelEnvironment } from "../../infrastructure/cel/cel_evaluator.ts";
-import { resolvePulledExtensionsRoot } from "../../infrastructure/persistence/paths.ts";
 import type {
   DataArtifactView,
   ModelMethodRunView,
@@ -141,6 +151,7 @@ import {
   InputValidationService,
 } from "../../domain/inputs/mod.ts";
 import {
+  containsExpression,
   extractInputReferences,
   readSetMap,
 } from "../../domain/expressions/expression_parser.ts";
@@ -159,7 +170,10 @@ import {
   withGeneratorSpan,
   withGeneratorTraceContext,
 } from "../../infrastructure/tracing/mod.ts";
-import { resolveOrCreateDefinition } from "./direct_execution.ts";
+import {
+  type DirectExecutionDeps,
+  resolveOrCreateDefinition,
+} from "./direct_execution.ts";
 import { autoGc, type AutoGcLifecycleDeps } from "../data/gc.ts";
 import { DefaultDataLifecycleService } from "../../domain/data/data_lifecycle_service.ts";
 import { ActiveRun } from "../../domain/models/active_run.ts";
@@ -195,6 +209,13 @@ export type ModelMethodRunEvent =
   | {
     kind: "global_args_updated";
     definitionName: string;
+  }
+  | {
+    /** the definition existed, so the requested definition tags were not set */
+    kind: "definition_tags_not_applied";
+    definitionName: string;
+    tagKeys: string[];
+    message: string;
   }
   | {
     kind: "model_resolved";
@@ -287,6 +308,15 @@ function reportDataHandles(
   return results.flatMap((result) => result.dataHandles ?? []);
 }
 
+export interface ResolvedBehavior {
+  readonly modelType: string;
+  readonly modelId: string;
+  readonly name: string;
+}
+
+/** runs fn as the lock's holder, so what it nests never waits on that lock */
+export type LockedRunScope = <T>(fn: () => Promise<T>) => Promise<T>;
+
 export interface ModelMethodRunDeps {
   repoDir: string;
   /**
@@ -312,6 +342,7 @@ export interface ModelMethodRunDeps {
   loadEvaluatedDefinition: (
     type: ModelType,
     name: string,
+    id: string,
   ) => Promise<
     {
       definition: Definition;
@@ -334,6 +365,16 @@ export interface ModelMethodRunDeps {
     persistedProvenance?: ProvenanceMap,
   ) => Promise<void>;
   createExecutionService: () => MethodExecutionService;
+  /** the lock a context.runModel nested run takes on its target */
+  nestedRunLock?: NestedRunLock;
+  /**
+   * locks the behavior a direct run resolved, for a caller that found none to
+   * lock first; the caller keeps the lock until the run's writes commit.
+   * Undefined when the run needs no lock or the caller already holds it
+   */
+  lockResolved?: (
+    behavior: ResolvedBehavior,
+  ) => Promise<LockedRunScope | undefined>;
   /** lowers the run's attribute budget; production runs leave it at the default */
   resourceAttributeCapBytes?: number;
   createVaultService: () => Promise<VaultService>;
@@ -347,12 +388,14 @@ export interface ModelMethodRunDeps {
     methodName: string,
     definitionId: string,
   ) => Promise<RunLog>;
-  createAndSaveDefinition?: (
-    type: ModelType,
-    definition: Definition,
-  ) => Promise<void>;
+  createAndSaveDefinition?: DirectExecutionDeps["saveDefinition"];
   getDefinitionPath?: (type: ModelType, id: string) => string;
   autoDefinitionsDir?: string;
+  /** a create of a name whose data has no definition is refused */
+  findOrphanedOwners?: DirectExecutionDeps["findOrphanedOwners"];
+  orphansReconnectable?: boolean;
+  datastoreUnchecked?: DirectExecutionDeps["datastoreUnchecked"];
+  unreadableDefinitions?: DirectExecutionDeps["unreadableDefinitions"];
   runTracker?: RunTrackerRepository;
   eventBus?: EventBus;
   workflowRepo?:
@@ -388,8 +431,12 @@ export interface ModelMethodRunInput {
    */
   dataInputPaths?: readonly KeyPath[];
   lastEvaluated: boolean;
+  /** serve's run id, so the run's output can be read back by the id it answered */
+  outputId?: string;
   typeArg?: string;
   definitionName?: string;
+  /** set on the definition only when a direct type execution creates it */
+  definitionTags?: Record<string, string>;
   /**
    * With `definitionName`, the id of the definition the caller authorized,
    * or null when it authorized a name no definition had.
@@ -409,6 +456,17 @@ export interface ModelMethodRunInput {
   authorizeResolvedDefinition?: (
     found: { definition: Definition; type: ModelType },
   ) => boolean;
+  /**
+   * called before a direct type execution saves its definition, whether
+   * creating it or changing its global arguments; a refusal fails the run
+   * unauthorized with nothing written
+   */
+  authorizeDefinitionSave?: (
+    type: ModelType,
+    definition: Definition,
+    created: boolean,
+  ) => boolean | Promise<boolean>;
+  definitionSaved?: (type: ModelType, definition: Definition) => Promise<void>;
   runtimeTags?: Record<string, string>;
   skipCheckNames?: string[];
   skipCheckLabels?: string[];
@@ -424,6 +482,8 @@ export interface ModelMethodRunInput {
   tracestate?: string;
   initiatedBy?: string;
   instanceId?: string;
+  /** refuse the run as stale unless the behavior's record still matches */
+  anchor?: FiringAnchor;
 }
 
 export async function* modelMethodRun(
@@ -527,6 +587,19 @@ export async function* modelMethodRun(
             let routedGlobalsProvenance = ProvenanceMap.authored();
             let modelType: ModelType;
             let modelDef: ModelDefinition;
+            let underLock: LockedRunScope = (fn) => fn();
+
+            if (
+              input.definitionTags && !(input.typeArg && input.definitionName)
+            ) {
+              yield prepareFailed({
+                kind: "error",
+                error: validationFailed(
+                  "definitionTags are set only when a run creates its definition, so they need a type and a definition name",
+                ),
+              });
+              return;
+            }
 
             if (input.typeArg && input.definitionName) {
               const typeArg = input.typeArg;
@@ -572,57 +645,97 @@ export async function* modelMethodRun(
                 return;
               }
 
-              const result = await inPrepare(resolveOrCreateDefinition)(
-                {
-                  lookupDefinition: input.expectedDefinitionId === undefined
-                    ? deps.lookupDefinition
-                    : async (name) => {
-                      const found = await deps.lookupDefinition(name);
-                      // Adopt only a definition created since a check that
-                      // found none (a concurrent run), if the caller may run
-                      // it; one renamed or deleted since is refused.
-                      const adoptable = input.expectedDefinitionId === null &&
-                        found !== null &&
-                        input.authorizeResolvedDefinition?.(found) === true;
-                      if (
-                        (found?.definition.id ?? null) !==
-                          input.expectedDefinitionId &&
-                        !adoptable
-                      ) {
-                        throw wordedUserError(
-                          wordedText((w) =>
-                            `${w.Noun} ${name} changed while the request was being ` +
-                            `authorized; run it again`
-                          ),
-                        );
-                      }
+              const lookupDefinition = input.expectedDefinitionId === undefined
+                ? deps.lookupDefinition
+                : async (name: string) => {
+                  const found = await deps.lookupDefinition(name);
+                  // Adopt only a definition created since a check that
+                  // found none (a concurrent run), if the caller may run
+                  // it; one renamed or deleted since is refused.
+                  const adoptable = input.expectedDefinitionId === null &&
+                    found !== null &&
+                    input.authorizeResolvedDefinition?.(found) === true;
+                  if (
+                    (found?.definition.id ?? null) !==
+                      input.expectedDefinitionId &&
+                    !adoptable
+                  ) {
+                    throw wordedUserError(
+                      wordedText((w) =>
+                        `${w.Noun} ${name} changed while the request was being ` +
+                        `authorized; run it again`
+                      ),
+                    );
+                  }
+                  return found;
+                };
+              // a save of a definition no lookup returned is a create
+              const lookedUp = new Set<string>();
+              const authorizeSave = input.authorizeDefinitionSave;
+              const save = deps.createAndSaveDefinition;
+              const definitionName = input.definitionName;
+              let result: Awaited<ReturnType<typeof resolveOrCreateDefinition>>;
+              try {
+                result = await inPrepare(resolveOrCreateDefinition)(
+                  {
+                    lookupDefinition: async (name) => {
+                      const found = await lookupDefinition(name);
+                      if (found) lookedUp.add(found.definition.id);
                       return found;
                     },
-                  getModelDef: deps.getModelDef,
-                  saveDefinition: deps.createAndSaveDefinition,
-                  getDefinitionPath: deps.getDefinitionPath,
-                },
-                typeArg,
-                input.definitionName,
-                input.methodName,
-                input.inputs,
-                resolvedType,
-                resolvedModelDef,
-                undefined,
-                deps.autoDefinitionsDir,
-                // Inputs are typed by the operator running the command, unless
-                // the caller marked them as data.
-                input.literalInputs ? new Set() : "unrestricted",
-                undefined,
-                input.literalInputs
-                  ? {
-                    inputs: ProvenanceMap.data(),
-                    globalArgs: ProvenanceMap.data(),
-                  }
-                  : callerDataMap.isAuthored
-                  ? undefined
-                  : { inputs: callerDataMap, globalArgs: callerDataMap },
-              );
+                    getModelDef: deps.getModelDef,
+                    saveDefinition: authorizeSave === undefined
+                      ? (type, definition, creates) => {
+                        refuseSaveInRun(resolvedModelDef, definition.name);
+                        return save(type, definition, creates);
+                      }
+                      : async (type, definition, creates) => {
+                        const created = !lookedUp.has(definition.id);
+                        if (!await authorizeSave(type, definition, created)) {
+                          throw new DefinitionSaveRefused(
+                            definitionName,
+                            created,
+                            resolvedModelDef.definedBy === "admin",
+                          );
+                        }
+                        await save(type, definition, creates);
+                        await input.definitionSaved?.(type, definition);
+                      },
+                    getDefinitionPath: deps.getDefinitionPath,
+                    isAutoDefinition: (definition, type) =>
+                      deps.definitionRepo.isAutoDefinition(definition, type),
+                    findOrphanedOwners: deps.findOrphanedOwners,
+                    orphansReconnectable: deps.orphansReconnectable,
+                    datastoreUnchecked: deps.datastoreUnchecked,
+                    unreadableDefinitions: deps.unreadableDefinitions,
+                  },
+                  typeArg,
+                  input.definitionName,
+                  input.methodName,
+                  input.inputs,
+                  resolvedType,
+                  resolvedModelDef,
+                  undefined,
+                  deps.autoDefinitionsDir,
+                  // Inputs are typed by the operator running the command, unless
+                  // the caller marked them as data.
+                  input.literalInputs ? new Set() : "unrestricted",
+                  undefined,
+                  input.literalInputs
+                    ? {
+                      inputs: ProvenanceMap.data(),
+                      globalArgs: ProvenanceMap.data(),
+                    }
+                    : callerDataMap.isAuthored
+                    ? undefined
+                    : { inputs: callerDataMap, globalArgs: callerDataMap },
+                  input.definitionTags && { tags: input.definitionTags },
+                );
+              } catch (error) {
+                if (!(error instanceof DefinitionSaveRefused)) throw error;
+                yield prepareFailed({ kind: "error", error: error.refusal });
+                return;
+              }
 
               if (!result.ok) {
                 yield prepareFailed({ kind: "error", error: result.error });
@@ -650,6 +763,19 @@ export async function* modelMethodRun(
                 };
               }
 
+              if (result.unheldTags && result.unheldTags.length > 0) {
+                const worded = unheldCreationTagsText(
+                  result.definition.name,
+                  result.unheldTags,
+                );
+                yield markModelWording({
+                  kind: "definition_tags_not_applied" as const,
+                  definitionName: result.definition.name,
+                  tagKeys: result.unheldTags,
+                  message: worded.text,
+                }, worded.modelText);
+              }
+
               if (result.globalArgsUpdated) {
                 yield {
                   kind: "global_args_updated",
@@ -666,6 +792,26 @@ export async function* modelMethodRun(
                   input.inputs,
                   input.literalInputs ? ProvenanceMap.data() : callerDataMap,
                 );
+              }
+
+              const scope = await deps.lockResolved?.({
+                modelType: modelType.normalized,
+                modelId: definition.id,
+                name: definition.name,
+              });
+              if (scope) {
+                underLock = scope;
+                // retention or a delete may have removed it before the lock
+                const held = await inPrepare(deps.lookupDefinition)(
+                  definition.name,
+                );
+                if (held?.definition.id !== definition.id) {
+                  yield prepareFailed({
+                    kind: "error",
+                    error: definitionChangedUnderLock(definition.name),
+                  });
+                  return;
+                }
               }
 
               // Use routed method arguments as the inputs for downstream processing.
@@ -746,6 +892,34 @@ export async function* modelMethodRun(
               return;
             }
 
+            // before any expression of it is evaluated, and on the content that
+            // will be, never on what is stored by then
+            let secretsOf: DefinitionSecrets;
+            try {
+              secretsOf = await inPrepare(definitionSecrets)(
+                modelDef,
+                definition,
+                input.lastEvaluated
+                  ? {
+                    altered: {
+                      reason: "a cached evaluation of it is not checked",
+                      remedy: "Run it again without --last-evaluated.",
+                    },
+                  }
+                  : {},
+              );
+            } catch (error) {
+              if (!(error instanceof UserError)) throw error;
+              yield prepareFailed({
+                kind: "error",
+                error: {
+                  code: error.code ?? "definition_not_approved",
+                  message: error.message,
+                },
+              });
+              return;
+            }
+
             const inputs = { ...input.inputs };
             if (definition.inputs) {
               const coercedInputs = coerceInputTypes(inputs, definition.inputs);
@@ -770,7 +944,11 @@ export async function* modelMethodRun(
               };
 
               const validationResult = validationService.validate(
-                inputsWithDefaults,
+                validationService.defaultsForCheck(
+                  inputs,
+                  definition.inputs,
+                  containsExpression,
+                ),
                 effectiveSchema,
               );
               if (!validationResult.valid) {
@@ -922,6 +1100,7 @@ export async function* modelMethodRun(
                 const lastEval = await deps.loadEvaluatedDefinition(
                   modelType,
                   definition.name,
+                  definition.id,
                 );
                 if (!lastEval) {
                   exprSpan.end();
@@ -1333,6 +1512,7 @@ export async function* modelMethodRun(
                   runtimeContext,
                   authoredExpressions,
                   {
+                    secretScope: secretsOf,
                     secretBag: stepSecretBag,
                     rawGlobalArguments: evaluatedDefinition.globalArguments,
                     provenance: placementProvenance,
@@ -1394,6 +1574,7 @@ export async function* modelMethodRun(
                 "swamp.model.method.pre_execute",
               );
               const output = ModelOutput.create({
+                ...(input.outputId !== undefined && { id: input.outputId }),
                 definitionId: definition.id,
                 methodName: input.methodName,
                 provenance: {
@@ -1416,11 +1597,16 @@ export async function* modelMethodRun(
                   : preExecSpan.spanContext().traceId,
               });
               methodProgress.enter("executing");
+              const runMethod = <T>(work: () => Promise<T>) =>
+                underLock(() => withRunProgress(methodProgress!, work));
+              const runReports: typeof executeReports = (...args) =>
+                underLock(() => executeReports(...args));
 
               // output YAML is only written in terminal state (write-once)
               let heartbeatInterval: ReturnType<typeof setInterval> | undefined;
               if (deps.runTracker) {
                 const activeRun = ActiveRun.createModelMethodRun({
+                  triggeredBy: "manual",
                   id: output.id,
                   modelType: modelType.normalized,
                   definitionId: definition.id,
@@ -1443,9 +1629,12 @@ export async function* modelMethodRun(
                 const { ModelInvocationService } = await import(
                   "../../domain/models/model_invocation_service.ts"
                 );
+                // nested runs save their own record; the top-level context gets
+                // no outputRepository because this run already saves its record
                 const commonDeps: CommonMethodContextDeps = {
                   dataRepository: deps.dataRepo,
                   definitionRepository: deps.definitionRepo,
+                  outputRepository: deps.outputRepo,
                   vaultService,
                   redactor,
                   dataQueryService: deps.dataQueryService,
@@ -1454,12 +1643,12 @@ export async function* modelMethodRun(
                 (executionService as { modelInvocationService?: unknown })
                   .modelInvocationService = new ModelInvocationService({
                     executionService,
+                    nestedRunLock: deps.nestedRunLock,
                     commonDeps,
+                    runTracker: deps.runTracker,
+                    instanceId: input.instanceId,
                     evaluationService,
                     repoDir: deps.repoDir,
-                    pulledExtensionsRoot: resolvePulledExtensionsRoot(
-                      deps.repoDir,
-                    ),
                   });
               }
 
@@ -1487,7 +1676,7 @@ export async function* modelMethodRun(
                   MethodResult
                 >(
                   (push) =>
-                    withRunProgress(methodProgress!, () =>
+                    runMethod(() =>
                       executionService.executeWorkflow(
                         evaluatedDefinition,
                         modelDef,
@@ -1515,7 +1704,9 @@ export async function* modelMethodRun(
                             },
                             methodName: input.methodName,
                             logger: runLogger,
+                            outputId: output.id,
                             runtimeTags: input.runtimeTags,
+                            initiatedBy: input.initiatedBy,
                             tagOverrides: input.initiatedBy
                               ? { initiatedBy: input.initiatedBy }
                               : undefined,
@@ -1536,7 +1727,7 @@ export async function* modelMethodRun(
                             extensionFilesRoot: modelDef.extensionFilesRoot,
                             onEvent: (event: MethodExecutionEvent) => {
                               if (event.type === "output") {
-                                push({
+                                return push({
                                   kind: "method_output",
                                   modelName: definition.name,
                                   methodName: input.methodName,
@@ -1557,12 +1748,14 @@ export async function* modelMethodRun(
                         {
                           secretLoader: evaluationService.secretLoader(
                             redactor,
-                          ),
+                          ).scopedTo(secretsOf),
                           onArgumentsValidated: saveEvaluation,
                           argumentProvenance: runtimeResult.provenance,
                           unreadReferences: sensitiveValues,
+                          anchor: input.anchor,
                         },
-                      )),
+                      )
+                    ),
                 );
                 methodProgress.enter("finalizing");
               } catch (error) {
@@ -1647,7 +1840,7 @@ export async function* modelMethodRun(
                     },
                   );
 
-                  const failedSummary = await executeReports(
+                  const failedSummary = await runReports(
                     reportRegistry,
                     failedMethodContext,
                     modelType,
@@ -1741,6 +1934,9 @@ export async function* modelMethodRun(
                   error: methodExecutionFailed(error, redactor),
                 };
                 return;
+              } finally {
+                // a reference checked but never delivered keeps no value
+                stepSecretBag.registry.discardProbedValues();
               }
 
               const postExecSpan = getTracer().startSpan(
@@ -1760,12 +1956,21 @@ export async function* modelMethodRun(
               );
               if (execResult.dataHandles && execResult.dataHandles.length > 0) {
                 for (const handle of execResult.dataHandles) {
-                  const dataPath = deps.dataRepo.getPath(
-                    modelType,
-                    definition.id,
-                    handle.name,
-                    handle.version,
-                  );
+                  // a referenced log is shown as its resolved copy, the file
+                  // that holds the whole log
+                  const dataPath = isContentRef(handle.tags)
+                    ? await deps.dataRepo.readablePath(
+                      modelType,
+                      definition.id,
+                      handle.name,
+                      handle.version,
+                    )
+                    : deps.dataRepo.getPath(
+                      modelType,
+                      definition.id,
+                      handle.name,
+                      handle.version,
+                    );
 
                   output.addDataArtifact({
                     dataId: handle.dataId,
@@ -1902,7 +2107,7 @@ export async function* modelMethodRun(
                   },
                 );
 
-                const methodSummary = await executeReports(
+                const methodSummary = await runReports(
                   reportRegistry,
                   methodContext,
                   modelType,
@@ -1956,7 +2161,7 @@ export async function* modelMethodRun(
                   scope: "model",
                 };
 
-                const modelSummary = await executeReports(
+                const modelSummary = await runReports(
                   reportRegistry,
                   modelContext,
                   modelType,
@@ -2107,6 +2312,28 @@ export function definitionChangedUnderLock(idOrName: string): SwampError {
   );
 }
 
+// names the definition as the caller sent it: run does not imply read
+class DefinitionSaveRefused extends Error {
+  readonly refusal: SwampError;
+  constructor(definitionName: string, created: boolean, byAdmin: boolean) {
+    const needs = byAdmin
+      ? "which only an admin may do for its type"
+      : "which needs write on it";
+    const refusal = wordedSwampError(
+      "unauthorized",
+      wordedText((w) =>
+        created
+          ? `Access denied: running a type directly would create ${w.noun} ` +
+            `${definitionName}, ${needs}`
+          : `Access denied: running a type directly would change the global ` +
+            `arguments of ${w.noun} ${definitionName}, ${needs}`
+      ),
+    );
+    super(refusal.message);
+    this.refusal = refusal;
+  }
+}
+
 export function unknownModelType(type: string): SwampError {
   return wordedSwampError(
     "unknown_model_type",
@@ -2215,8 +2442,8 @@ export function methodExecutionFailed(
   const shown = redactedError(cause, redactor);
   // keeps the cause's model wording
   return carryModelWording(shown, {
-    code: secretRefusalCode(cause) ?? datastoreOutageOf(cause)?.code ??
-      "method_execution_failed",
+    code: secretRefusalCode(cause) ?? lifecycleRefusalCode(cause) ??
+      datastoreOutageOf(cause)?.code ?? "method_execution_failed",
     message: executionErrorFrom(cause, redactor).message,
     cause: shown instanceof Error ? shown : undefined,
   });

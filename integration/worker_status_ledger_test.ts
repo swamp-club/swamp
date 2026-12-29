@@ -48,6 +48,7 @@ import {
   type RepositoryContext,
 } from "../src/infrastructure/persistence/repository_factory.ts";
 import { createLibSwampContext } from "../src/libswamp/context.ts";
+import { ensureWorkerDefinition } from "../src/libswamp/worker/ensure_definition.ts";
 import { modelMethodRun } from "../src/libswamp/models/run.ts";
 import { createWorkerModelRunDeps } from "../src/libswamp/worker/run_deps.ts";
 import type { ModelMethodRunner } from "../src/serve/worker_gateway.ts";
@@ -131,6 +132,12 @@ function counting(
 ): WorkerStatusStore & { calls: number } {
   const counted = {
     calls: 0,
+    recordEnrollment: (
+      ...args: Parameters<WorkerStatusStore["recordEnrollment"]>
+    ) => {
+      counted.calls++;
+      return store.recordEnrollment(...args);
+    },
     recordStatus: (workerName: string, args: SetStatusArgs) => {
       counted.calls++;
       return store.recordStatus(workerName, args);
@@ -440,6 +447,62 @@ Deno.test("WorkerStatusLedger: on a v3 datastore each status write commits, and 
       assertEquals(await datastoreRecords(repoB, "team-a"), records);
     } finally {
       await closeV3Datastores();
+    }
+  });
+});
+
+Deno.test("WorkerStatusLedger: writes the record an enroll method run writes, creating the definition, and no output", async () => {
+  await withTempDir(async (dir) => {
+    const ctx = createRepositoryContext({
+      repoDir: dir,
+      enableIndexing: false,
+    });
+    try {
+      const viaMethod = methodRunnerWorkerStatusStore(methodRunner(dir, ctx));
+      const fallback = counting(viaMethod);
+      const ledger = new WorkerStatusLedger(
+        ctx,
+        fallback,
+        (name) => ensureWorkerDefinition(dir, ctx, name),
+      );
+      const enrollment = (workerName: string) => ({
+        instanceUuid: "instance",
+        tokenName: "pool",
+        workerName,
+        labels: { region: "us-east" },
+        platform: "linux",
+        arch: "x86_64",
+        swampVersion: "1.0.0",
+        protocolVersion: 7,
+        capacity: 2,
+        status: "unverified" as const,
+        tokenCreatedAt: "2026-01-01T00:00:00.000Z",
+      });
+      // twice, as a restarted worker re-enrolls over its old record
+      for (let i = 0; i < 2; i++) {
+        await viaMethod.recordEnrollment("by-method", enrollment("by-method"));
+        await ledger.recordEnrollment("by-ledger", enrollment("by-ledger"));
+        const method = await storedState(ctx, "by-method");
+        const written = await storedState(ctx, "by-ledger");
+        assertEquals(
+          await metadata(ctx, "by-ledger", written.data),
+          await metadata(ctx, "by-method", method.data),
+        );
+        const comparable = (
+          { name: _n, enrolledAt: _e, lastSeenAt: _l, ...rest }: WorkerState,
+        ) => rest;
+        assertEquals(comparable(written.state), comparable(method.state));
+      }
+      assertEquals(fallback.calls, 0);
+      assertEquals(
+        await ctx.outputRepo.findByDefinition(
+          WORKER_MODEL_TYPE,
+          await workerDefinitionId(ctx, "by-ledger"),
+        ),
+        [],
+      );
+    } finally {
+      ctx.catalogStore.close();
     }
   });
 });

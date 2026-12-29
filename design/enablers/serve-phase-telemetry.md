@@ -104,12 +104,25 @@ behind other gateway transitions happens before that span starts: it is the
 `swamp.transition.wait` span between the two, and the transition's
 `swamp.transition.queue_wait_ms` and `swamp.transition.queue_depth`. The
 transition span has a status but no `swamp.outcome`; the request span has both.
-Inside the transition, the token definition lookup, the token record read,
-redeem's method run and the worker's record are in the area. A new worker's
-record is the `enroll` method run. A reconnecting worker's is a status write,
-a `swamp.serve.worker_status.write` span with `swamp.worker.status`, not a
-`set_status` method run (swamp-club#4285). Each method run is a
-`swamp.model.method.run` span whose phases are below.
+Inside the transition, the token definition lookup and the redeem, a
+`swamp.serve.enrollment_token.redeem` span, are in the area. The worker's record
+is written by a second transition on the worker's own key, with
+`swamp.transition.operation = worker_enroll`, which the first one queues and does
+not wait for (swamp-club#5747). A new worker's record is a
+`swamp.serve.worker_enrollment.write` span and a reconnecting worker's a
+`swamp.serve.worker_status.write` span with `swamp.worker.status`. Neither these
+nor the redeem is a method run, so an enrollment has no `swamp.model.method.run`
+span and leaves no output record. A new worker's definition is created by the
+pre-check, before either transition, or else under the enrollment write; the
+phases that create it sit under whichever did. `prepare`, `type_resolution`,
+`registry_load` and `token_record_scan` appear only in the pre-check, in a
+refusal that rescans for the token, or where a method run stands in for the
+direct write.
+
+Enrollments that wait for one token together share a turn. Its transition and
+redeem spans are in the trace of the first of them, and
+`swamp.enrollment.redeems` on the redeem span counts them; the others' traces
+hold their pre-check and their own `worker_enroll` transition.
 
 | Phase               | Parent                             | Attributes                                                                                                                                                                                                    |
 | ------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -134,8 +147,13 @@ across every type is a `definition_lookup` with `lookup_method=global_index`
 (lab #4037). It sets `hit` and `source`, and runs under `prepare` for the first
 lookup and `lock_held` for the re-check under the creation lock. A hint from an
 earlier lookup of a definition under `models/` still answers before it, as the
-`name_hint_hits` counter. Every other lookup by name across every type, in serve
-or the CLI, walks every definition and opens no phase.
+`name_hint_hits` counter. Wherever a definition index is attached (serve, and
+the CLI's `workflow run` and `workflow resume`, lab #5611), a step's lookup by
+name, the direct-step access check, a `modelMethod` call in a guard or assert,
+and the check whether a step's definition is an auto-definition (lab #5637) are
+`global_index` lookups too; the auto-definition check's `source` is `auto` when
+no definition under `models/` has the name. Every other lookup by name across
+every type walks every definition and opens no phase.
 
 `bytes_read` counts the UTF-8 length of the text read, which can differ from the
 file's size on disk when it holds invalid byte sequences.
@@ -165,7 +183,7 @@ file's size on disk when it holds invalid byte sequences.
   definitions directory changed, the check stats each directory and reads no
   file. It carries the same attributes as `owner_index` below (`cache`,
   `definitions`, `dirs_checked`, `dirs_relisted`, `dirs_joined`,
-  `files_parsed`, `files_joined`, `files_verified`), and the
+  `files_parsed`, `files_joined`), and the
   `swamp.serve.definition_index.validate` span nests under it.
 
 The lookup under the creation lock is the `definition_lookup` with
@@ -246,26 +264,49 @@ in `owner_index`'s tally (`files_read`, `bytes_read`, `broken_files`,
 parallel reads.
 
 A relist keeps a regular file named after the name it declares without a stat
-(lab #4307). `files_verified` counts the kept files the check's sweep stat'ed:
-at most once every 30 s, a check stats every file kept since the last pass, and
-a kept file whose stat moved is re-read and counted in `files_parsed` too, which
-makes the check `refreshed`. A pass, from a sweep or from a lookup by id that
-found nothing, exports a `swamp.serve.definition_index.verify` span with
+(lab #4307). At most once every 30 s, a check starts a sweep that stats every
+file kept since the last pass and re-reads a kept file whose stat moved. The
+sweep runs apart from the request that started it, which neither waits for it
+nor counts its reads, and only one runs at a time: a sweep that comes due
+meanwhile runs after it. A pass, from a sweep or from a lookup by id that found
+nothing, exports a `swamp.serve.definition_index.verify` span with
 `definition_index.verify_trigger` (`sweep` or `miss`),
-`definition_index.files_verified` and `definition_index.files_reread`; a sweep's
-nests under the validate span, which also gains
-`definition_index.files_verified`. A miss pass runs after the check, so its
-counts are only on its span. Its first miss after a relist stats every file kept
-since the last pass, so frequent writes alongside lookups of ids no longer
-defined (an owner lookup for a deleted definition) show up as `miss` spans with
-a large `files_verified`.
+`definition_index.files_verified` and `definition_index.files_reread`. A
+sweep's span roots a trace of its own and links to the validate span of the
+check that started it. A miss pass runs after the check, so its counts are only
+on its span.
+
+The validate span and its phase carry `check_mode`: `fresh` for an owner lookup,
+which relists every directory that moved, and `deferrable` for a lookup by name
+or id, which may skip relisting a large, recently listed auto-definition
+directory (lab #5551); `dirs_deferred` counts the directories it skipped. A
+lookup by name or id then exports a `swamp.serve.definition_index.lookup` span
+beside the validate span, so the validate span keeps its parent. It carries
+`definition_index.lookup` (`name` or `id`), `definition_index.outcome` (`hit`,
+`probed` when a `<name>.yaml` probe of a skipped directory found it, `forced`
+when a fresh recheck found it, or `miss`), `definition_index.dirs_probed`,
+`definition_index.rechecked` (a fresh recheck ran; its validate span, with
+`check_mode=fresh`, nests under the lookup span), and
+`definition_index.files_noted`, the saves serve added to the index since the
+previous lookup to finish; concurrent lookups split that count between them.
+Owner lookups export no lookup span.
+
+A miss pass's first run after a relist stats every file kept since the last
+pass, so frequent writes alongside lookups of ids no longer defined (an owner
+lookup for a deleted definition) show up as `miss` spans with a large
+`files_verified`. A miss pass never joins a running sweep, which stats fewer
+files at a time and exports its own root span.
 
 Supported branches: serve with its definition index (every `swamp serve`), the
 full scan a `CanonicalResources` without an index falls back to (no
 `owner_index`; the definition repository's shared `definition_scan` and
 `definition_lookup` phases appear under `output_walk` where that branch runs
-them), and the CLI (no read policy). The datastore engine does not change the
-phases.
+them), and the CLI (no read policy). The CLI's `workflow run` and
+`workflow resume` keep a definition index of their own for the command, for
+their steps' lookups by name (swamp-club#5611), so their traces carry the
+`global_index` `definition_scan` and the index's
+`swamp.serve.definition_index.*` spans, whose names keep the serve prefix. The
+datastore engine does not change the phases.
 
 ## Behavior history search
 
@@ -287,7 +328,7 @@ these phases.
 | `definition_names`        | `swamp.model.output.search`, `candidate_scan` | `definitions` named, `owner_lookups`, `owner_lookups_reused`, `files_read`     |
 | `workflow_names`          | `swamp.model.output.search`                   | `workflow_ids`: the workflows named in one lookup; absent when none is named; `extension_workflow_walks`, the request's one scan of the extension workflows' listings |
 | `authorization`           | `swamp.serve.request`                         | `items` considered, `readable` kept, `owner_lookups`, `owner_lookups_reused`   |
-| `response`                | `swamp.serve.request`                         | `results` sent: the limit, then workflow-link redaction, then the reply itself; `extension_workflow_walks`, exported as `0` when redaction read none |
+| `response`                | `swamp.serve.request`                         | `results` sent: the limit, then workflow-link redaction, then the reply itself; `extension_workflow_walks`, exported as `0` when redaction read none; `workflows_decided`, `redact_work_ms`, `serialize_work_ms`, `send_work_ms`, `reply_bytes` (below) |
 
 Workflow-link redaction in `response` resolves each linked workflow through the
 request's own owner lookups and its one scan of the extension workflows, the
@@ -301,6 +342,18 @@ redact their run links the same way, and a run search's lookups there count as
 `owner_lookups_reused` where its authorization made them. A run stream's
 redaction keeps scanning the live extension workflows, since a stream outlasts a
 request.
+
+Redaction first collects the distinct workflows the results link and decides
+them 8 at a time (lab #4147), then keeps or drops each result's links, so its
+wall time follows the slowest lookups rather than their sum. `workflows_decided`
+counts those distinct workflows (none when the server has no authorization), and
+`redact_work_ms` is the whole redaction, its owner lookups included. A
+`model.usage.summary` `response` records both as well. The reply
+then records `serialize_work_ms` (encoding it as JSON), `reply_bytes` (its UTF-8
+size before any gzip) and `send_work_ms`: the synchronous `WebSocket.send`, with
+compression and the frame-size check, not delivery to the client. A
+`model.method.history.search` `response` records the same three reply
+attributes. A reply held for a commit, or dropped after an error, records none.
 
 `definition_names` names the outputs from the request's owner lookups
 (lab #4141): it looks up each definition owning an output that is not already
@@ -501,23 +554,23 @@ exclusive sync gate happens before the prune, as the existing
 `swamp.serve.sync_gate.wait` span (`sync_gate.mode=exclusive`) in a trace of its
 own; it is not a phase of this area.
 
-| Phase                      | Parent               | Attributes                                                                                                                                                                                       |
-| -------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Phase                      | Parent               | Attributes                                                                                                                                                                                        |
+| -------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `prune_pass`               | `swamp.worker.prune` | `workers_deleted`, `workers_failed`, `bindings_pruned`, `tokens_cleaned`; `result` `completed`, `partial` (a delete or binding prune failed), `no_change` (nothing eligible), `skipped` (dry run) |
-| `worker_listing`           | `prune_pass`         | `workers`; outcome `error` when the list cannot be read, and the pass with it                                                                                                                    |
-| `eligibility`              | `prune_pass`         | `considered`, `eligible`, and one of `skipped_not_disconnected`, `skipped_no_disconnect_time`, `skipped_within_grace` per kept worker                                                             |
-| `delete_loop`              | `prune_pass`         | `sequential=true`, `batch_size`, `attempted`, `deleted`, `failed`; `result` `completed` or `partial`                                                                                             |
-| `model_delete`             | `swamp.model.delete` | One per worker. `definition_type`; a refused delete ends `error` with `refusal` (`not_found`, `workflow_referenced`, `live_data`)                                                                |
-| `definition_resolve`       | `model_delete`       | `hit`; `name_hint_hits`, `primary_walks`, `secondary_walks`; `files_read`, `bytes_read`, `read_work_ms`, `parse_work_ms` for the definitions a walk read                                         |
-| `workflow_reference_check` | `model_delete`       | `workflows` (every workflow, loaded), `referencing`, `reference_match_work_ms`                                                                                                                   |
-| `data_discovery`           | `model_delete`       | `artifacts`                                                                                                                                                                                      |
-| `expiry_check`             | `model_delete`       | `checker` (whether expiry is checked at all), `checked`, `expired`, `live`, `check_failed`                                                                                                       |
-| `output_discovery`         | `model_delete`       | `outputs` (this worker's); `files_read`, `bytes_read`, `read_work_ms`, `parse_work_ms` for every output record of the type                                                                       |
-| `output_removal`           | `model_delete`       | `attempted`, `deleted`; `search_files_read`, `search_work_ms`, `remove_work_ms`, `dir_cleanup_work_ms`, `tombstone_work_ms`                                                                      |
-| `data_removal`             | `model_delete`       | `expired_deleted`, `live_deleted`, `versions_removed`; `version_list_work_ms`, `file_remove_work_ms`, `catalog_update_work_ms`, `latest_update_work_ms`, `change_stage_work_ms`                  |
-| `evaluated_removal`        | `model_delete`       | `lookup_work_ms`, `file_remove_work_ms`, `change_stage_work_ms`                                                                                                                                  |
-| `definition_removal`       | `model_delete`       | `lookup_work_ms`, `file_remove_work_ms`, `event_publish_work_ms`, `change_stage_work_ms`                                                                                                         |
-| `binding_cleanup`          | `prune_pass`         | `affected_tokens`, `tokens_checked`, `attempted`, `bindings_pruned`, `tokens_cleaned`, `failed`; `token_list_work_ms`, `worker_relist_work_ms`, `stale_resolve_work_ms`, `binding_prune_work_ms` |
+| `worker_listing`           | `prune_pass`         | `workers`; outcome `error` when the list cannot be read, and the pass with it                                                                                                                     |
+| `eligibility`              | `prune_pass`         | `considered`, `eligible`, and one of `skipped_live`, `skipped_not_disconnected`, `skipped_no_disconnect_time`, `skipped_within_grace` per kept worker                                             |
+| `delete_loop`              | `prune_pass`         | `sequential=true`, `batch_size`, `attempted`, `deleted`, `orphans_deleted` (records under another definition's id), `failed`; `result` `completed` or `partial`                                   |
+| `model_delete`             | `swamp.model.delete` | One per worker. `definition_type`; a refused delete ends `error` with `refusal` (`not_found`, `workflow_referenced`, `live_data`)                                                                 |
+| `definition_resolve`       | `model_delete`       | `hit`; `name_hint_hits`, `primary_walks`, `secondary_walks`; `files_read`, `bytes_read`, `read_work_ms`, `parse_work_ms` for the definitions a walk read                                          |
+| `workflow_reference_check` | `model_delete`       | `workflows` (every workflow, loaded), `referencing`, `reference_match_work_ms`                                                                                                                    |
+| `data_discovery`           | `model_delete`       | `artifacts`                                                                                                                                                                                       |
+| `expiry_check`             | `model_delete`       | `checker` (whether expiry is checked at all), `checked`, `expired`, `live`, `check_failed`                                                                                                        |
+| `output_discovery`         | `model_delete`       | `outputs` (this worker's); `files_read`, `bytes_read`, `read_work_ms`, `parse_work_ms` for every output record of the type                                                                        |
+| `output_removal`           | `model_delete`       | `attempted`, `deleted`; `search_files_read`, `search_work_ms`, `remove_work_ms`, `dir_cleanup_work_ms`, `tombstone_work_ms`                                                                       |
+| `data_removal`             | `model_delete`       | `expired_deleted`, `live_deleted`, `versions_removed`; `version_list_work_ms`, `file_remove_work_ms`, `catalog_update_work_ms`, `latest_update_work_ms`, `change_stage_work_ms`                   |
+| `evaluated_removal`        | `model_delete`       | `lookup_work_ms`, `file_remove_work_ms`, `change_stage_work_ms`                                                                                                                                   |
+| `definition_removal`       | `model_delete`       | `lookup_work_ms`, `file_remove_work_ms`, `event_publish_work_ms`, `change_stage_work_ms`                                                                                                          |
+| `binding_cleanup`          | `prune_pass`         | `affected_tokens`, `tokens_checked`, `attempted`, `bindings_pruned`, `tokens_cleaned`, `failed`; `token_list_work_ms`, `worker_relist_work_ms`, `stale_resolve_work_ms`, `binding_prune_work_ms`  |
 
 `binding_cleanup` runs after `delete_loop`, as its sibling, so its time is never
 part of the deletions'. Its `result` is `no_change` when no worker was deleted

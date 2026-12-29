@@ -17,7 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { ServeLeaseLapsedError } from "../../infrastructure/datastore_v3/serve_lock.ts";
+import { runAsLocalCaller } from "../local_caller_access.ts";
+import { whenRunCommits } from "../../infrastructure/persistence/repo_unit_of_work.ts";
+import { isGuidedFlowEnabled } from "../../domain/start/guided_flow_gate.ts";
+import { showNextStepOnce } from "../next_step_hints.ts";
 import { quoteShellWord } from "../../domain/shell_word.ts";
 import { findWorkflowByIdOrName } from "../../domain/workflows/workflow_lookup.ts";
 import { checkLastEvaluation } from "../last_evaluated_trust.ts";
@@ -39,6 +42,7 @@ import {
   createLockProgressWriter,
   createWorkflowRunClaims,
   datastoreRootOf,
+  isLockLapse,
   libSwampContextForRepo,
   requireInitializedRepoUnlocked,
   signalWaitsOf,
@@ -79,6 +83,7 @@ import {
   swampPath,
 } from "../../infrastructure/persistence/paths.ts";
 import { RunTrackerStore } from "../../infrastructure/persistence/run_tracker_store.ts";
+import { DefinitionIdIndex } from "../../infrastructure/persistence/definition_id_index.ts";
 import { WorkflowRunCheckpointer } from "../../infrastructure/persistence/workflow_run_checkpointer.ts";
 import { localNestedCascade } from "../local_nested_cascade.ts";
 import { createDirectTypeResolver } from "../direct_type_resolver.ts";
@@ -480,6 +485,17 @@ export const workflowRunCommand = new Command()
     let shutdownHandle: { dispose(): void } | undefined;
     let currentRunId: string | undefined;
     const executionTrackers = new Set<RunTrackerStore>();
+    const rowsFollowCommits = {
+      whenRunCommits: (runId: string, change: () => void) =>
+        whenRunCommits(repoContext, runId, change),
+    };
+    // steps look their definitions up here rather than each walk every
+    // definition file; it reads them all once, on the first lookup
+    const definitionIndex = new DefinitionIdIndex(repoContext.definitionRepo);
+    repoContext.definitionRepo.useNameIndex(definitionIndex);
+    repoContext.definitionRepo.observeSaves((path) =>
+      definitionIndex.noteWritten(path)
+    );
     const syncService = unlocked.syncService;
     const namespace = isCustomDatastoreConfig(unlocked.datastoreConfig)
       ? unlocked.datastoreConfig.namespace
@@ -553,7 +569,10 @@ export const workflowRunCommand = new Command()
                   repoContext,
                 );
 
-                const tracker = RunTrackerStore.fromSwampDir(swampPath(dir));
+                const tracker = RunTrackerStore.fromSwampDir(
+                  swampPath(dir),
+                  rowsFollowCommits,
+                );
                 executionTrackers.add(tracker);
                 const service = new WorkflowExecutionService(
                   wfRepo,
@@ -581,6 +600,7 @@ export const workflowRunCommand = new Command()
                 );
                 service.signalWaits = signalWaitsOf(repoContext);
                 service.runCheckpointer = runCheckpointer;
+                service.useDefinitionNameIndex(definitionIndex);
                 if (repoContext.commitLog !== undefined) {
                   service.reportLock = reportLockHook;
                 }
@@ -605,12 +625,32 @@ export const workflowRunCommand = new Command()
                     ? Promise.resolve(evaluationCheck.cache)
                     : evaluatedWorkflowRepo.findByNameWithProvenance(name),
                 runClaims: createWorkflowRunClaims(unlocked.datastoreConfig),
+                runTracker: {
+                  closeWithRecord: (...row) => {
+                    try {
+                      const tracker = RunTrackerStore.fromSwampDir(
+                        swampPath(repoDir),
+                        rowsFollowCommits,
+                      );
+                      try {
+                        tracker.closeWithRecord(...row);
+                      } finally {
+                        tracker.close();
+                      }
+                    } catch (error) {
+                      ctx.logger
+                        .warn`Run history could not be updated for a superseded run; run 'swamp run doctor --fix' to correct it: ${
+                        error instanceof Error ? error.message : String(error)
+                      }`;
+                    }
+                  },
+                },
                 // the suspended nested runs a superseded run waited on are
-                // cancelled with it; the tracker is opened for the cascade
-                // alone, which reads each child's owner there
+                // cancelled with it; each child's owner is read in the tracker
                 cascade: async (superseded) => {
                   const tracker = RunTrackerStore.fromSwampDir(
                     swampPath(repoDir),
+                    rowsFollowCommits,
                   );
                   try {
                     return await localNestedCascade({
@@ -689,6 +729,7 @@ export const workflowRunCommand = new Command()
                     repoDir: options.repoDir as string | undefined,
                   }),
                   inputsReplayed: evaluationCheck?.stands,
+                  localOutput: true,
                 });
               const eventStream = workflowRun(libCtx, deps, {
                 workflowIdOrName,
@@ -730,7 +771,10 @@ export const workflowRunCommand = new Command()
                 },
               });
               try {
-                await consumeStream(eventStream, wrappedHandlers);
+                await runAsLocalCaller(
+                  unlocked,
+                  () => consumeStream(eventStream, wrappedHandlers),
+                );
               } finally {
                 for (const tracker of executionTrackers) tracker.close();
                 executionTrackers.clear();
@@ -821,14 +865,24 @@ export const workflowRunCommand = new Command()
       for (const tracker of executionTrackers) tracker.close();
       executionTrackers.clear();
       await runCheckpointer.close();
+      await definitionIndex.close();
       shutdownHandle?.dispose();
       exitSuppress.dispose();
     }
     // a run the lapse stopped exits as the lapse, once its root committed;
     // one that finished first keeps its own exit
     const lapsed = stepLeaseLost.signal.reason;
-    if (lapsed instanceof ServeLeaseLapsedError && Deno.exitCode === 1) {
+    if (isLockLapse(lapsed) && Deno.exitCode === 1) {
       throw lapsed;
+    }
+    if (
+      !Deno.exitCode && isGuidedFlowEnabled((name) => Deno.env.get(name))
+    ) {
+      await showNextStepOnce("workflow_run", {
+        interactive: Deno.stdout.isTerminal(),
+        logMode: ctx.outputMode === "log",
+        quiet: ctx.verbosity === "quiet",
+      });
     }
   })
   .command("search", workflowRunSearchCommand);
@@ -868,6 +922,7 @@ async function runWorkflowViaServer(
     handler: () => abort.abort(),
     forceExitOnRepeat: true,
     stopsCatchUps: true,
+    leaveHangup: true,
   });
 
   const inputSets: Record<string, unknown>[] = stdinItems
@@ -904,6 +959,7 @@ async function runWorkflowViaServer(
           quiet: ctx.verbosity === "quiet",
           verbose: ctx.verbosity === "verbose",
           commandTarget,
+          overServer: true,
         });
       const detach = options.detach as boolean;
       const handlers = renderer.handlers();

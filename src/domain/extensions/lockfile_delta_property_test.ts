@@ -24,6 +24,7 @@ import {
   diffLockfileEntries,
   isEmptyLockfileDelta,
   mergeLockfileDeltas,
+  withoutSupersededUpserts,
 } from "./lockfile_delta.ts";
 
 interface Entry {
@@ -104,5 +105,33 @@ Deno.test("mergeLockfileDeltas: applying the merge equals applying the older del
         );
       },
     ),
+  );
+});
+
+Deno.test("withoutSupersededUpserts: replaying what is left never replaces an entry pulled later", () => {
+  const pulledArb = fc.record({
+    version: fc.constantFrom("1", "2"),
+    pulledAt: fc.constantFrom(
+      "2026-01-01T00:00:00.000Z",
+      "2026-02-01T00:00:00.000Z",
+      "2026-03-01T00:00:00.000Z",
+    ),
+  });
+  const pulledEntriesArb = fc.dictionary(nameArb, pulledArb);
+  fc.assert(
+    fc.property(pulledEntriesArb, pulledEntriesArb, (entries, upserts) => {
+      const { delta, superseded } = withoutSupersededUpserts(entries, {
+        upserts,
+        removals: [],
+      });
+      const replayed = applyLockfileDelta(entries, delta);
+      for (const [name, entry] of Object.entries(entries)) {
+        assertEquals(replayed[name].pulledAt >= entry.pulledAt, true);
+      }
+      assertEquals(
+        [...Object.keys(delta.upserts), ...superseded].sort(),
+        Object.keys(upserts).sort(),
+      );
+    }),
   );
 });

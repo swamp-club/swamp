@@ -81,7 +81,7 @@ function matchesFilter(
   }
   if (
     filter.actions && filter.actions.length > 0 &&
-    !filter.actions.includes(event.action)
+    !filter.actions.includes(canonicalAuditAction(event.action))
   ) {
     return false;
   }

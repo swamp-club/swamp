@@ -66,6 +66,37 @@ export function hasCoLocatedTokenKey(
   }
 }
 
+/**
+ * a token secret record read under one co-located key and written under
+ * another; null when either record is not a co-located key or the secret does
+ * not decrypt under `from`
+ */
+export async function reencryptTokenSecretRecord(
+  data: Uint8Array,
+  from: Uint8Array,
+  to: Uint8Array,
+): Promise<Uint8Array | null> {
+  try {
+    const fromRecord = classifyTokenKeyRecord(from);
+    const toRecord = classifyTokenKeyRecord(to);
+    if (fromRecord.kind !== "legacy" || toRecord.kind !== "legacy") {
+      return null;
+    }
+    const blob: EncryptedBlob = JSON.parse(new TextDecoder().decode(data));
+    const plaintext = await aesGcmDecrypt(
+      blob,
+      await importAesKey(fromRecord.key),
+    );
+    const moved = await aesGcmEncrypt(
+      plaintext,
+      await importAesKey(toRecord.key),
+    );
+    return new TextEncoder().encode(JSON.stringify(moved));
+  } catch {
+    return null;
+  }
+}
+
 export interface ExternalTokenKey {
   readonly ref: TokenSecretsKeyRef;
   readonly key: Uint8Array;
@@ -88,7 +119,7 @@ export interface ControlPlaneVaultProviderOptions {
 /**
  * does not implement VaultExistenceProvider: the store offers no read-free
  * answer, a listing is rejected by the has contract, and a load refuses this
- * reserved vault, so nothing is expected to ask
+ * reserved vault; serve asks whether a record exists through holdsSecret
  */
 export class ControlPlaneVaultProvider
   implements VaultProvider, VaultDeleteProvider {
@@ -127,6 +158,15 @@ export class ControlPlaneVaultProvider
     }
     const blob: EncryptedBlob = JSON.parse(new TextDecoder().decode(data));
     return await aesGcmDecrypt(blob, key);
+  }
+
+  /**
+   * whether a record was written under the key, without decrypting it: an
+   * entry a key migration left undecryptable still counts; a store failure
+   * rejects, never reads as absent
+   */
+  async holdsSecret(secretKey: string): Promise<boolean> {
+    return (await this.#store.get(`${SECRET_PREFIX}${secretKey}`)) !== null;
   }
 
   async put(

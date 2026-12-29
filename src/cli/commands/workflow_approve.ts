@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { whenRunCommits } from "../../infrastructure/persistence/repo_unit_of_work.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { runCommandInRootUnit } from "../command_root_unit.ts";
@@ -43,18 +44,23 @@ import {
   formatCommandTarget,
   remoteGateRefusalUserError,
   requestServerResponse,
+  requireDecisionReceipts,
   requireGateAttemptCheck,
   resolveServerTokenFromOptions,
   resolveServeUrl,
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkflowApproveResponse } from "../../serve/protocol.ts";
+import { WorkflowApproveReplySchema } from "../../serve/reply_schemas.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import {
   parentResumeCommand,
   renderAwaitingParent,
 } from "./nested_run_hints.ts";
 import { quoteShellWord } from "../../domain/shell_word.ts";
+import { decisionKeyError } from "../../domain/workflows/gate_state.ts";
+import { UserError } from "../../domain/errors.ts";
+import { escapeControlCharacters } from "../../domain/control_characters.ts";
 import { RunTrackerStore } from "../../infrastructure/persistence/run_tracker_store.ts";
 import {
   SWAMP_SUBDIRS,
@@ -79,6 +85,7 @@ export type RemoteResumeDecision =
 export function remoteResumeDecision(
   data: Record<string, unknown>,
 ): RemoteResumeDecision {
+  if (data.replayed === true) return "pending";
   if (serveIsResuming(data)) return "serve_resuming";
   if (data.ownerResumes === true) return "owner_resumes";
   if (data.allGatesDecided !== true) return "pending";
@@ -117,6 +124,16 @@ export function renderApproveResult(
     );
     return;
   }
+  if (data.replayed) {
+    cliCtx.logger
+      .info`Replayed approval of step ${data.stepName} in workflow ${data.workflowName}, decided by ${data.decidedBy} at ${data.decidedAt}`;
+    if (resume && cliCtx.verbosity !== "quiet") {
+      writeOutput(
+        "This replay did not resume the run. Check its status before resuming.",
+      );
+    }
+    return;
+  }
   cliCtx.logger
     .info`Approved step ${data.stepName} in workflow ${data.workflowName}`;
   if (remote?.serveResuming) {
@@ -147,9 +164,9 @@ export function renderApproveResult(
         data.ownerResumes === true
           ? "If you started this run"
           : "After approval"
-      }: swamp workflow resume ${
-        quoteShellWord(data.workflowName)
-      } --run ${data.runId}${target}`,
+      }: swamp workflow resume ${quoteShellWord(data.workflowName)} --run ${
+        quoteShellWord(data.runId)
+      }${target}`,
     );
   }
   const parent = data.awaitingParent;
@@ -159,7 +176,9 @@ export function renderApproveResult(
         ? `Once it finishes, resume the parent run unless serve resumes it automatically: ${
           parentResumeCommand(parent, remote)
         }`
-        : `Once it finishes, resume the parent run: ${parent.resumeCommand}`,
+        : `Once it finishes, resume the parent run: ${
+          escapeControlCharacters(parent.resumeCommand)
+        }`,
     );
   }
 }
@@ -186,13 +205,22 @@ export const workflowApproveCommand = withRemoteOptions(
       "Approve only the attempt you read",
       "swamp workflow approve deploy-with-gate verify-build --run <run-id> --suspended-at 2026-11-06T10:00:00.000Z",
     )
+    .example(
+      "Approve a fan-out gate (quote the name: zsh globs the brackets)",
+      "swamp workflow approve patch-web 'patch[approve-plan]'",
+    )
     .arguments("<workflow_id_or_name:string> <step_name:string>")
     .option(
       "--repo-dir <dir:string>",
       "Repository directory (env: SWAMP_REPO_DIR)",
     )
+    .option(
+      "--idempotency-key <key:string>",
+      "Retry a decision with a 1-128 character key using letters, digits, dots, colons, hyphens or underscores; requires full --run and --suspended-at",
+    )
     .option("--reason <reason:string>", "Reason for approval")
     .option("--run <run_id:string>", "Target a specific run ID")
+    .option("--job <job:string>", "Target the gate in this job")
     .option(
       "--suspended-at <time:string>",
       "Decide only this attempt of the gate, using suspendedAt from 'swamp workflow approvals --json'; refused if the gate has been asked again since",
@@ -213,14 +241,28 @@ export const workflowApproveCommand = withRemoteOptions(
       "approve",
     ]);
 
+    const keyError = decisionKeyError(
+      options.idempotencyKey as string | undefined,
+      options.run as string | undefined,
+      options.suspendedAt as string | undefined,
+    );
+    if (keyError) throw new UserError(keyError);
     const server = resolveServeUrl(options.server as string | undefined);
     if (server) {
       const token = await resolveServerTokenFromOptions(
         server,
         options,
       );
-      if (options.suspendedAt !== undefined) {
-        await requireGateAttemptCheck({ server, token });
+      if (options.idempotencyKey !== undefined) {
+        await requireDecisionReceipts({ server, token });
+      }
+      if (options.suspendedAt !== undefined || options.job !== undefined) {
+        const requested = options.job !== undefined
+          ? options.suspendedAt !== undefined
+            ? "--job and --suspended-at"
+            : "--job"
+          : "--suspended-at";
+        await requireGateAttemptCheck({ server, token }, requested);
       }
       const response = await requestServerResponse<WorkflowApproveResponse>(
         { server, token },
@@ -230,10 +272,13 @@ export const workflowApproveCommand = withRemoteOptions(
             workflowIdOrName,
             stepName,
             reason: options.reason as string | undefined,
+            idempotencyKey: options.idempotencyKey as string | undefined,
+            jobName: options.job as string | undefined,
             runId: options.run as string | undefined,
             suspendedAt: options.suspendedAt as string | undefined,
           },
         },
+        WorkflowApproveReplySchema,
       ).catch((error: unknown) => {
         throw remoteGateRefusalUserError(error, "workflow_approve_failed");
       });
@@ -300,7 +345,10 @@ export const workflowApproveCommand = withRemoteOptions(
     );
     // a nested run nothing waits on is cancelled instead of approved: settled
     // against its own evaluated snapshot and its tracker row closed
-    const runTracker = RunTrackerStore.fromSwampDir(swampPath(repoDir));
+    const runTracker = RunTrackerStore.fromSwampDir(swampPath(repoDir), {
+      whenRunCommits: (runId, change) =>
+        whenRunCommits(repoContext, runId, change),
+    });
     deps.runTracker = runTracker;
     deps.findEvaluatedWorkflow = (runId) =>
       new YamlEvaluatedWorkflowRepository(
@@ -321,6 +369,8 @@ export const workflowApproveCommand = withRemoteOptions(
               workflowIdOrName,
               stepName,
               reason: options.reason as string | undefined,
+              idempotencyKey: options.idempotencyKey as string | undefined,
+              jobName: options.job as string | undefined,
               runId: options.run as string | undefined,
               suspendedAt: options.suspendedAt as string | undefined,
             }),
@@ -348,7 +398,10 @@ export const workflowApproveCommand = withRemoteOptions(
     }
 
     const approved = approval.data;
-    if (options.resume === true && approved?.allGatesDecided) {
+    if (
+      options.resume === true && !approved?.replayed &&
+      approved?.allGatesDecided
+    ) {
       // loaded only to resume: it brings in the whole executor
       const { resumeRunLocally } = await import("./workflow_resume.ts");
       await resumeRunLocally(cliCtx, unlocked, {

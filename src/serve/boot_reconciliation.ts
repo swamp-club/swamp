@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  confirmingOncePerPass,
+  type PendingRunEntries,
+} from "./pending_run_entries.ts";
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
 import { runInRootUnitOfWork } from "../infrastructure/persistence/repo_unit_of_work.ts";
 import { STEP_LEASE_MODEL_TYPE } from "../domain/models/worker/step_lease_model.ts";
@@ -58,12 +62,15 @@ import { isSensitiveHeader } from "./webhook.ts";
 import {
   SERVER_TOKEN_MODEL_TYPE,
   SERVER_TOKEN_SECRET_KEY_PREFIX,
+  serverTokenSecretFingerprint,
 } from "../domain/models/access/server_token_model.ts";
+import { TOKEN_SECRETS_VAULT_NAME } from "../domain/vaults/control_plane_vault_provider.ts";
 import type {
   VaultDeleteProvider,
   VaultProvider,
 } from "../domain/vaults/vault_provider.ts";
 import type { WorkflowRunRepository } from "../domain/workflows/repositories.ts";
+import { suspendedOverCutOff } from "../domain/workflows/run_interruption.ts";
 import type { WorkflowRun } from "../domain/workflows/workflow_run.ts";
 import {
   createWorkflowId,
@@ -343,6 +350,7 @@ async function sweepStaleRecordsInRoot(
           status: "disconnected",
           lastSeenAt: now,
           activeDispatchIds: [],
+          eventSources: undefined,
           disconnectedAt: now,
           verifyFailureReason: undefined,
         });
@@ -410,6 +418,16 @@ export interface ReplayPendingRunsDeps {
   ownCronOnly?: boolean;
   /** with ownCronOnly: a run queued from then on is the live scheduler's own */
   createdBefore?: string;
+  /** the entries this process queues, runs or has forgotten, which are left alone */
+  pendingRuns?: PendingRunEntries;
+  /**
+   * whether an entry's run is recorded, in which case recovery continues it;
+   * absent where a missing record does not show that it never started. Rejects
+   * when that cannot be read
+   */
+  isRecorded?: (entry: PendingRunEntry) => Promise<boolean>;
+  /** resolves once a takeover finds what is recorded here; absent where it does at once */
+  confirmSaved?: () => Promise<void>;
   /** shutdown: stops the control-plane reads and every later write, leaving the runs pending */
   signal?: AbortSignal;
 }
@@ -544,9 +562,53 @@ export async function replayPendingRuns(
     }
   };
 
+  const confirmSaved = confirmingOncePerPass(deps.confirmSaved);
+  const judge = async (
+    entry: PendingRunEntry,
+  ): Promise<"recorded" | "missing" | "unknown"> => {
+    if (deps.isRecorded === undefined) return "missing";
+    try {
+      if (!await deps.isRecorded(entry)) return "missing";
+      // a record only this process has is lost with it
+      await confirmSaved();
+      return "recorded";
+    } catch (error) {
+      logger.warn(
+        "Pending run {id} for {workflow} is kept and judged again later: whether it started could not be told: {error}",
+        {
+          id: entry.id,
+          workflow: entry.workflowIdOrName,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      );
+      return "unknown";
+    }
+  };
+  const isStillPending = async (entry: PendingRunEntry): Promise<boolean> => {
+    const key = remoteSourceKeys.get(entry.id);
+    return key === undefined
+      ? deps.runTracker.findAllPendingRuns().some(({ id }) => id === entry.id)
+      : await deps.controlPlaneStore?.get(key).catch(() => null) != null;
+  };
+
   let replayed = 0;
   for (const entry of pending) {
     if (deps.signal?.aborted) break;
+    using judging = deps.pendingRuns?.judge(entry.id);
+    if (deps.pendingRuns !== undefined && judging === undefined) continue;
+    if (deps.pendingRuns?.isOwed(entry.id)) {
+      if (deps.readRemote !== false) {
+        await deps.pendingRuns.forget(entry.id, remoteSourceKeys.get(entry.id));
+      }
+      continue;
+    }
+    // this process's own, whose run ended before it was saved
+    const again = !deps.ownCronOnly && deps.pendingRuns !== undefined &&
+      deps.isRecorded !== undefined &&
+      (deps.replayedRuns?.has(entry.id) === true ||
+        (deps.claimAs !== undefined &&
+          entry.owner?.instanceId === deps.claimAs.instanceId));
+    if (again && deps.readRemote === false) continue;
     const ownCron = entry.source === "cron" &&
       deps.claimAs !== undefined &&
       entry.owner?.instanceId === deps.claimAs.instanceId;
@@ -560,22 +622,35 @@ export async function replayPendingRuns(
     if (
       entry.source === "cron" && !deps.scheduledExecution && deps.keepCronRuns
     ) continue;
-    if (!deps.ownCronOnly && deps.replayedRuns?.has(entry.id)) continue;
+    if (!deps.ownCronOnly && !again && deps.replayedRuns?.has(entry.id)) {
+      continue;
+    }
     if (deps.sweep && entry.owner === undefined) continue;
     // a run this process already owns is in its queue, or failed to start
     if (
-      !deps.ownCronOnly &&
+      !deps.ownCronOnly && !again &&
       deps.claimAs !== undefined &&
       entry.owner?.instanceId === deps.claimAs.instanceId
     ) continue;
     if (
-      !deps.ownCronOnly && entry.owner && deps.ownerAlive &&
+      !deps.ownCronOnly && !again && entry.owner && deps.ownerAlive &&
       await deps.ownerAlive(entry.owner)
     ) {
       deps.deferred?.add(entry.id);
       continue;
     }
-    if (deps.claimAs && !deps.ownCronOnly) {
+    const found = await judge(entry);
+    if (found === "unknown") continue;
+    if (found === "recorded") {
+      const key = remoteSourceKeys.get(entry.id);
+      if (deps.pendingRuns) await deps.pendingRuns.forget(entry.id, key);
+      logger
+        .debug`Pending run ${entry.id} is recorded already, so it is not started again`;
+      continue;
+    }
+    // another pass may have started and settled it since it was listed
+    if ((again || deps.ownCronOnly) && !await isStillPending(entry)) continue;
+    if (deps.claimAs && !deps.ownCronOnly && !again) {
       let claimed: boolean;
       try {
         claimed = await claimPendingRun(
@@ -630,7 +705,7 @@ export async function replayPendingRuns(
             redactedHeaders[name] = value;
           }
         }
-        deps.webhookService.enqueueForReplay({
+        const queued = deps.webhookService.enqueueForReplay({
           pendingRunId: entry.id,
           workflowIdOrName: entry.workflowIdOrName,
           route: entryRoute,
@@ -644,6 +719,8 @@ export async function replayPendingRuns(
           receiptTrace: entry.receiptTrace,
           createdAt: entry.createdAt,
         });
+        // a draining service leaves it pending; a held one is started already
+        if (!queued) continue;
         replayed++;
         logger
           .info`Replayed pending webhook run for ${entry.workflowIdOrName}`;
@@ -1238,13 +1315,19 @@ export async function reconcileRemoteInterruptedRuns(
           const yamlRuns = await workflowRunRepo.findGlobalByStatus(
             "running",
           );
+          // a suspended run comes only from the gone instance's own list: its
+          // record can name that instance while a live one still drives it
+          const refreshedRuns = refreshed.map(({ run }) => run);
           const seen = new Set(yamlRuns.map(({ run }) => run.id));
           for (const entry of refreshed) {
             if (!seen.has(entry.run.id)) yamlRuns.push(entry);
           }
           for (const { run, workflowId } of yamlRuns) {
             if (!run.instanceId || !deadSet.has(run.instanceId)) continue;
-            if (run.status !== "running") continue;
+            if (
+              run.status !== "running" &&
+              !suspendedOverCutOff(run, refreshedRuns)
+            ) continue;
             // Read before the interrupt: it hands a resumed run back to the
             // owner it had before the resume.
             const deadInstanceId = run.instanceId;
@@ -1437,6 +1520,8 @@ export interface TokenConsistencyDeps {
     vaultName: string,
     secretKey: string,
   ) => Promise<boolean>;
+  /** takes the datastore's record when this cache holds another mint's */
+  refreshRecord?: (name: string, secret: string) => Promise<boolean>;
 }
 
 export interface TokenInconsistency {
@@ -1444,7 +1529,8 @@ export interface TokenInconsistency {
     | "orphaned-secret"
     | "orphaned-data"
     | "undecryptable-secret"
-    | "missing-secret";
+    | "missing-secret"
+    | "mispaired-secret";
   tokenName: string;
   detail: string;
 }
@@ -1466,6 +1552,19 @@ export async function sweepTokenConsistency(
       { error: err instanceof Error ? err.message : String(err) },
     );
     return { inconsistencies: [] };
+  }
+}
+
+async function refreshed(
+  deps: TokenConsistencyDeps,
+  tokenName: string,
+  secret: string,
+): Promise<boolean> {
+  if (deps.refreshRecord === undefined) return false;
+  try {
+    return await deps.refreshRecord(tokenName, secret);
+  } catch {
+    return false;
   }
 }
 
@@ -1531,7 +1630,11 @@ async function sweepTokenConsistencyInner(
       .filter((item) => item.modelName && item.data.name === "token-main")
       .map((item) => [
         item.modelName,
-        item.attrs as { vaultName?: string; secretKey?: string },
+        item.attrs as {
+          vaultName?: string;
+          secretKey?: string;
+          secretFingerprint?: string;
+        },
       ]),
   );
   for (const tokenName of definitionNames) {
@@ -1569,8 +1672,9 @@ async function sweepTokenConsistencyInner(
       });
       continue;
     }
+    let secret: string;
     try {
-      await deps.tokenSecretsProvider.get(key);
+      secret = await deps.tokenSecretsProvider.get(key);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (message.includes("not found")) continue;
@@ -1580,22 +1684,42 @@ async function sweepTokenConsistencyInner(
         detail:
           "Secret exists but cannot be decrypted — encryption key may have been lost or rotated",
       });
+      continue;
+    }
+    const attrs = dataAttrsByName.get(tokenName);
+    // a token rotated into another vault leaves its old copy here, unread
+    const fingerprint = attrs?.vaultName === TOKEN_SECRETS_VAULT_NAME &&
+        attrs.secretKey === key
+      ? attrs.secretFingerprint
+      : undefined;
+    if (
+      fingerprint !== undefined &&
+      fingerprint !== await serverTokenSecretFingerprint(secret) &&
+      !await refreshed(deps, tokenName, secret)
+    ) {
+      inconsistencies.push({
+        mode: "mispaired-secret",
+        tokenName,
+        detail:
+          "Record and secret come from different mints — the token will fail authentication until it is rotated",
+      });
     }
   }
 
   inconsistencies.sort((a, b) => {
     const order: Record<TokenInconsistency["mode"], number> = {
       "undecryptable-secret": 0,
-      "missing-secret": 1,
-      "orphaned-secret": 2,
-      "orphaned-data": 3,
+      "mispaired-secret": 1,
+      "missing-secret": 2,
+      "orphaned-secret": 3,
+      "orphaned-data": 4,
     };
     return order[a.mode] - order[b.mode];
   });
 
   for (const item of inconsistencies) {
     const level = item.mode === "undecryptable-secret" ||
-        item.mode === "missing-secret"
+        item.mode === "missing-secret" || item.mode === "mispaired-secret"
       ? "error"
       : "warn";
     if (level === "error") {

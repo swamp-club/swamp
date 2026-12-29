@@ -590,7 +590,10 @@ async function commitRecordsThenLoseChunks(
     name: evaluatedWorkflowName,
   });
   const autoName = `auto-${crypto.randomUUID().slice(0, 8)}`;
-  const evaluatedName = `evaluated-${crypto.randomUUID().slice(0, 8)}`;
+  const evaluated = Definition.create({
+    name: `evaluated-${crypto.randomUUID().slice(0, 8)}`,
+    globalArguments: { x: "z".repeat(40 * 1024) },
+  });
   const context = repos.a.repoContext;
   await runInRootUnitOfWork(context, { flush: undefined }, async () => {
     await context.workflowRunRepo.save(workflow.id, smallRun);
@@ -618,10 +621,7 @@ async function commitRecordsThenLoseChunks(
     );
     await context.evaluatedDefinitionRepo.save(
       repos.modelType,
-      Definition.create({
-        name: evaluatedName,
-        globalArguments: { x: "z".repeat(40 * 1024) },
-      }),
+      evaluated,
       undefined,
     );
   });
@@ -648,7 +648,7 @@ async function commitRecordsThenLoseChunks(
     bigOutput,
     evaluatedWorkflowName,
     autoName,
-    evaluatedName,
+    evaluated,
     reader,
   };
 }
@@ -761,23 +761,19 @@ Deno.test("v3 loud reads: CLI data versions and data rename of an auto-definitio
 
 Deno.test("v3 loud reads: an evaluated definition a fresh checkout could not materialise fails its lookup with its code", async () => {
   await withV3RowRepos({}, async (repos, datastorePath) => {
-    const { evaluatedName, reader } = await commitRecordsThenLoseChunks(
-      repos,
-      datastorePath,
-    );
+    const { evaluated: { id, name }, reader } =
+      await commitRecordsThenLoseChunks(repos, datastorePath);
+    const repo = reader.repoContext.evaluatedDefinitionRepo;
     assertUnreadable(
-      await assertRejects(() =>
-        reader.repoContext.evaluatedDefinitionRepo.findByNameWithProvenance(
-          repos.modelType,
-          evaluatedName,
-        )
-      ),
+      await assertRejects(() => repo.findForReplay(repos.modelType, name, id)),
+    );
+    const other = crypto.randomUUID();
+    assertEquals(
+      await repo.findForReplay(repos.modelType, "no-such-definition", other),
+      null,
     );
     assertEquals(
-      await reader.repoContext.evaluatedDefinitionRepo.findByName(
-        repos.modelType,
-        "no-such-definition",
-      ),
+      await repo.findByName(repos.modelType, "no-such-definition"),
       null,
     );
   });

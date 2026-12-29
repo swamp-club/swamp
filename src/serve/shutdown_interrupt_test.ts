@@ -1351,3 +1351,49 @@ Deno.test("interruptShutdownRuns: a resumed run whose record started long before
   ]);
   assertEquals(linkedTo(parent, child), true);
 });
+
+Deno.test("interruptShutdownRuns: a suspended run with nothing cut off is neither saved nor taken over, and keeps its tracker row", async () => {
+  const wf = callingWorkflow();
+  const run = runningRun(wf);
+  run.suspend();
+  const { events, repoContext } = harness([run], wf.id);
+  const runTracker = tracker(new Map([[run.id, "suspended"]]));
+
+  const result = await interruptShutdownRuns([active(run)], {
+    repoContext,
+    runWriteFence: recordingFence(events),
+    runTracker,
+  });
+
+  assertEquals(result, { interrupted: [] });
+  assertEquals(events, [`close ${run.id}`, "load"]);
+  assertEquals(run.status, "suspended");
+  assertEquals(runTracker.completed, []);
+});
+
+Deno.test("interruptShutdownRuns: a run suspended on a nested run is interrupted with it only when the nested run was cut off", async () => {
+  for (const cut of [true, false]) {
+    const wf = callingWorkflow();
+    const parent = serveRun(wf, "running");
+    const child = serveRun(wf, "running", parent);
+    callStep(parent).waitForNestedRun({
+      workflowId: child.workflowId,
+      workflowName: child.workflowName,
+      runId: child.id,
+    });
+    parent.suspend();
+    if (cut) callStep(child).failStoppedByAbort("aborted");
+    else callStep(child).succeed();
+    child.suspend();
+    const { events, repoContext } = harness([parent, child], wf.id);
+
+    const result = await interruptShutdownRuns([active(parent)], {
+      repoContext,
+    });
+
+    assertEquals(result.interrupted, cut ? [parent.id, child.id] : []);
+    assertEquals(savesOf(events).length, cut ? 2 : 0);
+    assertEquals(linkedTo(parent, child), true);
+    assertEquals(parent.continuableSince !== undefined, cut);
+  }
+});

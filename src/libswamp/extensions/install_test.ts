@@ -38,6 +38,8 @@ import {
   withManagedLockfileTransaction,
 } from "./managed_lockfile_transaction.ts";
 import { LockfileRepository } from "../../infrastructure/persistence/lockfile_repository.ts";
+import { registerManagedConfig } from "../../infrastructure/persistence/paths.ts";
+import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
 import { readUpstreamExtensions } from "../../infrastructure/persistence/upstream_extensions.ts";
 
 async function collectEvents(
@@ -188,6 +190,7 @@ Deno.test("extensionInstall: reinstalls when filesChecksum mismatches on-disk di
             skillsDirs: [join(tmpDir, ".swamp/pulled-extensions/skills")],
             repoDir: tmpDir,
             force: true,
+            installPolicy: null,
             alreadyPulled: new Set<string>(),
             depth: 0,
           };
@@ -419,6 +422,7 @@ Deno.test("extensionInstall: detects missing files and calls install", async () 
             skillsDirs: [join(tmpDir, ".swamp/pulled-extensions/skills")],
             repoDir: tmpDir,
             force: true,
+            installPolicy: null,
             alreadyPulled: new Set<string>(),
             depth: 0,
           };
@@ -509,6 +513,7 @@ Deno.test("extensionInstall: lockfile-anchored checksum mismatch fails with drif
           skillsDirs: ["unused"],
           repoDir: tmpDir,
           force: true,
+          installPolicy: null,
           alreadyPulled: new Set<string>(),
           depth: 0,
         }),
@@ -546,6 +551,7 @@ async function makeStubInstallContext(
     skillsDirs: [join(tmpDir, ".swamp/pulled-extensions/skills")],
     repoDir: tmpDir,
     force: true,
+    installPolicy: null,
     alreadyPulled: new Set<string>(),
     depth: 0,
   };
@@ -2588,3 +2594,182 @@ Deno.test(
     }
   },
 );
+
+Deno.test("extensionInstall: a parent whose nested entry only this checkout's own lockfile records stays up_to_date", async () => {
+  const tmpDir = await Deno.makeTempDir({ prefix: "swamp_test_" });
+  try {
+    const base = join(tmpDir, "cache", "config");
+    await ensureDir(base);
+    await ensureDir(join(tmpDir, ".swamp", "config"));
+    await Deno.writeTextFile(
+      join(tmpDir, ".swamp.yaml"),
+      `swampVersion: test\ninitializedAt: "2026-01-01T00:00:00.000Z"\n` +
+        `repoId: test\ndatastore:\n  type: "@acme/s3-datastore"\n` +
+        `  managedConfig: true\n`,
+    );
+    registerManagedConfig(tmpDir, true, base);
+    const extRoot = join(
+      tmpDir,
+      ".swamp",
+      "config",
+      "pulled-extensions",
+      "@test",
+      "ext",
+    );
+    await ensureDir(join(extRoot, "models"));
+    await ensureDir(join(extRoot, "child", "models"));
+    await Deno.writeTextFile(join(extRoot, "models", "test.ts"), "// parent");
+    await Deno.writeTextFile(
+      join(extRoot, "child", "models", "c.ts"),
+      "// child",
+    );
+    const digest = await readInstalledExtensionDigest(extRoot, {
+      excludeRelDirs: ["child"],
+    });
+    const lockfilePath = join(base, "upstream_extensions.json");
+    await Deno.writeTextFile(
+      lockfilePath,
+      JSON.stringify({
+        "@test/ext": {
+          version: "1.0.0",
+          pulledAt: "2026-01-01T00:00:00Z",
+          files: [".swamp/config/pulled-extensions/@test/ext/models/test.ts"],
+          filesChecksum: digest,
+        },
+      }),
+    );
+    await Deno.writeTextFile(
+      join(tmpDir, ".swamp", "config", "upstream_extensions.json"),
+      JSON.stringify({
+        "@test/ext/child": {
+          version: "1.0.0",
+          pulledAt: "2026-01-01T00:00:00Z",
+          files: [
+            ".swamp/config/pulled-extensions/@test/ext/child/models/c.ts",
+          ],
+        },
+      }),
+    );
+
+    const events = await withMockedEnv(
+      { SWAMP_DATASTORE: undefined },
+      () =>
+        collectEvents(
+          extensionInstall(createLibSwampContext({}), {
+            lockfilePath,
+            repoDir: tmpDir,
+            createInstallContext: () =>
+              Promise.reject(new Error("should not be called for up-to-date")),
+          }),
+        ),
+    );
+    const completed = events.find((e) => e.kind === "completed");
+    assertEquals(completed?.kind, "completed");
+    if (completed?.kind === "completed") {
+      assertEquals(completed.data.upToDate, 1);
+      assertEquals(completed.data.installed, 0);
+    }
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("extensionInstall: onlyNames installs only the named entries and leaves the rest out of the report", async () => {
+  const tmpDir = await Deno.makeTempDir({ prefix: "swamp_test_" });
+  try {
+    const lockfilePath = join(tmpDir, "upstream_extensions.json");
+    await Deno.writeTextFile(
+      lockfilePath,
+      JSON.stringify({
+        "@test/wanted": {
+          version: "1.0.0",
+          pulledAt: "2026-01-01T00:00:00Z",
+          files: [".swamp/pulled-extensions/@test/wanted/models/a.ts"],
+        },
+        "@test/other": {
+          version: "1.0.0",
+          pulledAt: "2026-01-01T00:00:00Z",
+          files: [".swamp/pulled-extensions/@test/other/models/b.ts"],
+        },
+      }),
+    );
+
+    const installed: string[] = [];
+    const keepFlags: (boolean | undefined)[] = [];
+    const refuseFlags: (boolean | undefined)[] = [];
+    const events = await collectEvents(
+      extensionInstall(createLibSwampContext({}), {
+        lockfilePath,
+        repoDir: tmpDir,
+        onlyNames: new Set(["@test/wanted"]),
+        keepLockfileEntries: true,
+        createInstallContext: () =>
+          makeStubInstallContext(tmpDir, lockfilePath),
+        installExtensionFn: (ref, ctx) => {
+          installed.push(ref.name);
+          keepFlags.push(ctx.keepLockfileEntry);
+          refuseFlags.push(ctx.refuseUnlockedInstalls);
+          return Promise.resolve(undefined);
+        },
+      }),
+    );
+
+    assertEquals(installed, ["@test/wanted"]);
+    assertEquals(keepFlags, [true]);
+    assertEquals(refuseFlags, [true]);
+    const completed = events.find((e) => e.kind === "completed");
+    if (completed?.kind !== "completed") throw new Error("no completed event");
+    assertEquals(completed.data.entries.map((e) => e.name), ["@test/wanted"]);
+    assertEquals(completed.data.installed, 1);
+    assertEquals(completed.data.upToDate, 0);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+
+Deno.test("extensionInstall: keepLockfileEntries leaves a lockfile written on Windows as it is", async () => {
+  await withWindowsLockfile(async (tmpDir, lockfilePath, written) => {
+    await collectEvents(
+      extensionInstall(createLibSwampContext({}), {
+        lockfilePath,
+        repoDir: tmpDir,
+        keepLockfileEntries: true,
+        createInstallContext: () =>
+          Promise.reject(new Error("should not be called for up-to-date")),
+      }),
+    );
+    assertEquals(await Deno.readTextFile(lockfilePath), written);
+  });
+});
+
+Deno.test("needsInstallOrMigration: a path another checkout records elsewhere is up to date only where this checkout's copy is accepted", async () => {
+  const tmpDir = await Deno.makeTempDir({ prefix: "swamp_test_" });
+  try {
+    const files = [
+      ".claude/skills/foo",
+      ".swamp/pulled-extensions/skills/bar",
+      ".swamp/pulled-extensions/@x/y/manifest.yaml",
+    ];
+    const own = [join(".kiro", "skills")];
+    const needs = (accept: boolean) =>
+      needsInstallOrMigration(
+        files,
+        tmpDir,
+        own,
+        accept
+          ? { skillsDirs: own, pulledRoot: ".swamp/config/pulled-extensions" }
+          : undefined,
+      );
+    await ensureDir(join(tmpDir, ".kiro", "skills", "foo"));
+    assertEquals(await needs(true), "install");
+    await ensureDir(join(tmpDir, ".kiro", "skills", "bar"));
+    assertEquals(await needs(true), "install");
+    const root = join(tmpDir, ".swamp", "config", "pulled-extensions");
+    await ensureDir(join(root, "@x", "y"));
+    await Deno.writeTextFile(join(root, "@x", "y", "manifest.yaml"), "");
+    assertEquals(await needs(true), "up_to_date");
+    assertEquals(await needs(false), "install");
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});

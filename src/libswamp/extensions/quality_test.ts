@@ -34,10 +34,7 @@ import {
   type PackageCacheHashInput,
 } from "../../domain/extensions/extension_package_cache.ts";
 import type { RubricScoreDeps } from "../../domain/extensions/extension_rubric_scorer.ts";
-import {
-  type DocOutput,
-  RUBRIC_VERSION,
-} from "@swamp-club/extension-scoring/rubric";
+import { RUBRIC_VERSION } from "@swamp-club/extension-scoring/rubric";
 import type { ExtensionManifest } from "../../domain/extensions/extension_manifest.ts";
 import type { WhoamiResponse } from "../../infrastructure/http/swamp_club_client.ts";
 import type {
@@ -60,6 +57,10 @@ import type { ExtensionTreeIndex } from "./extension_tree_index.ts";
 const ctx = createLibSwampContext();
 
 const CLEAN_MODEL_SOURCE = "export const echo = (s: string): string => s;\n";
+
+// what the fake archive holds: documented, so the scorer earns symbols-docs
+const SCORED_MODEL_SOURCE =
+  "/** Echoes its input. */\nexport const echo = (s: string): string => s;\n";
 
 // Substantive README: > 500 chars with >= 2 fenced code blocks, so the
 // rich-readme factor is earned and the fixture scores a full envelope.
@@ -84,6 +85,8 @@ function makeManifest(
     datastores: [],
     reports: [],
     webhooks: [],
+    auditSinks: [],
+    eventSources: [],
     skills: [],
     apps: [],
     include: [],
@@ -132,6 +135,8 @@ function makeHashInput(
     datastoreFilePaths: [],
     reportFilePaths: [],
     webhookFilePaths: [],
+    auditSinkFilePaths: [],
+    eventSourceFilePaths: [],
     workflowFilePaths: [],
     additionalFilePaths: [],
     binaryFilePaths: [],
@@ -178,6 +183,8 @@ function makePushPrepareDeps(
         datastores: [],
         reports: [],
         webhooks: [],
+        auditSinks: [],
+        eventSources: [],
         skills: [],
       }),
     analyzeExtensionSafety: () => Promise.resolve({ errors: [], warnings: [] }),
@@ -197,11 +204,7 @@ function makePushPrepareDeps(
   };
 }
 
-const MINIMAL_DOC_OUTPUT: DocOutput = { version: 1, nodes: {} };
-
-function fakeScoreDeps(
-  onRunDeno?: (args: string[], cwd: string) => void,
-): RubricScoreDeps {
+function fakeScoreDeps(): RubricScoreDeps {
   return {
     extractTarball: async (
       _source: ReadableStream<Uint8Array>,
@@ -215,21 +218,10 @@ function fakeScoreDeps(
       );
       await Deno.writeTextFile(
         join(extDir, "models", "echo.ts"),
-        CLEAN_MODEL_SOURCE,
+        SCORED_MODEL_SOURCE,
       );
       await Deno.writeTextFile(join(extDir, "README.md"), RICH_README);
       await Deno.writeTextFile(join(extDir, "LICENSE"), "AGPL-3.0-only\n");
-    },
-    runDeno: (args: string[], cwd: string) => {
-      onRunDeno?.(args, cwd);
-      if (args[0] === "doc" && args.includes("--json")) {
-        return Promise.resolve({
-          success: true,
-          stdout: JSON.stringify(MINIMAL_DOC_OUTPUT),
-          stderr: "",
-        });
-      }
-      return Promise.resolve({ success: true, stdout: "", stderr: "" });
     },
   };
 }
@@ -238,17 +230,13 @@ function makeQualityDeps(
   cacheRoot: string,
   options?: {
     pushPrepareOverrides?: Partial<ExtensionPushPrepareDeps>;
-    ensureDenoPath?: () => Promise<string>;
-    onRunDeno?: (args: string[], cwd: string) => void;
     privateSourceLookup?: PrivateSourceLookupDeps;
   },
 ): ExtensionQualityDeps {
   return {
     pushPrepareDeps: makePushPrepareDeps(options?.pushPrepareOverrides),
     cache: new ExtensionPackageCache(cacheRoot, "test-version"),
-    ensureDenoPath: options?.ensureDenoPath ??
-      (() => Promise.resolve("/fake/deno")),
-    makeScoreDeps: () => fakeScoreDeps(options?.onRunDeno),
+    makeScoreDeps: () => fakeScoreDeps(),
     privateSourceLookup: options?.privateSourceLookup ?? {
       loadCredentials: () => Promise.resolve(null),
       whoami: () => Promise.reject(new Error("not called")),
@@ -485,6 +473,134 @@ Deno.test("extensionQuality: a model without a literal version is reported as un
   );
 });
 
+function methodModelSource(wrapBody: string): string {
+  return `function wrap() {\n  return ${wrapBody};\n}\n` +
+    "const WRAPPED = wrap();\n" +
+    'export const model = {\n  type: "@testuser/echo",\n' +
+    '  version: "2026.09.25.1",\n  methods: {\n    wrapped: WRAPPED,\n' +
+    '    run: { description: "Run" },\n  },\n};\n';
+}
+
+Deno.test("extensionQuality: a method push cannot resolve is a partial-method-listing finding on a fresh run and on a cache hit", async () => {
+  await withQualityFixture(
+    methodModelSource('Object.assign({}, { description: "Wrapped" })'),
+    async (repoDir, cacheRoot) => {
+      const manifest = makeManifest();
+      const input = makeQualityInput(repoDir, manifest);
+      const deps = makeQualityDeps(cacheRoot);
+
+      for (const run of ["fresh", "cache hit"]) {
+        const data = completedData(
+          await collect(extensionQuality(ctx, deps, input)),
+        );
+        const findings = data.findings.reviewRulesResult.warnings.filter((
+          w,
+        ) => w.ruleId === "partial-method-listing");
+        assertEquals(findings.length, 1, run);
+        assertStringIncludes(findings[0].message, "lists wrapped by name only");
+        assertEquals(data.cacheHit, run === "cache hit", run);
+      }
+    },
+  );
+});
+
+Deno.test("extensionQuality: a partial-method-listing finding is accepted by a comment in its file", async () => {
+  await withQualityFixture(
+    "// swamp-quality-ignore partial-method-listing: shared with the CLI\n" +
+      methodModelSource('Object.assign({}, { description: "Wrapped" })'),
+    async (repoDir, cacheRoot) => {
+      const data = completedData(
+        await collect(
+          extensionQuality(
+            ctx,
+            makeQualityDeps(cacheRoot),
+            makeQualityInput(repoDir, makeManifest()),
+          ),
+        ),
+      );
+      assertEquals(
+        data.findings.reviewRulesResult.warnings.filter((w) =>
+          w.ruleId === "partial-method-listing"
+        ),
+        [],
+      );
+      assertEquals(
+        data.findings.acceptances.accepted.map((a) => [
+          a.ruleId,
+          a.reason,
+        ]),
+        [["partial-method-listing", "shared with the CLI"]],
+      );
+    },
+  );
+});
+
+Deno.test("extensionQuality: names each argument push cannot read, per method, in one partial-method-listing finding", async () => {
+  const wide = Array.from({ length: 10 }, (_, i) => `n${i}: Name`).join(", ");
+  await withQualityFixture(
+    'import { Name, Args } from "./shared.ts";\n' +
+      "const Base = z.object({ a: z.string() });\n" +
+      'export const model = {\n  type: "@testuser/echo",\n' +
+      '  version: "2026.12.24.1",\n' +
+      "  globalArguments: z.object({ region: Name }),\n  methods: {\n" +
+      '    record: { description: "R", arguments: z.object({ who: Name, note: z.string().describe(NOTE) }) },\n' +
+      '    all: { description: "A", arguments: Args },\n' +
+      '    some: { description: "S", arguments: Base.pick({ a: true }) },\n' +
+      `    wide: { description: "W", arguments: z.object({ ${wide} }) },\n` +
+      "  },\n};\n",
+    async (repoDir, cacheRoot) => {
+      const data = completedData(
+        await collect(
+          extensionQuality(
+            ctx,
+            makeQualityDeps(cacheRoot),
+            makeQualityInput(repoDir, makeManifest()),
+          ),
+        ),
+      );
+      assertEquals(
+        data.findings.reviewRulesResult.warnings.filter((w) =>
+          w.ruleId === "partial-method-listing"
+        ).map((w) => w.message),
+        [
+          "The registry listing for this file is missing argument details, " +
+          "which push reads from the extension's source text: " +
+          "global arguments (no type for region); " +
+          "method record (no type for who; no description for note); " +
+          "method all (nothing from Args); " +
+          "method some (the list may be wrong as well as short, since the " +
+          "effect of pick is not read); " +
+          "method wide (no type for n0, n1, n2, n3, n4, n5, n6, n7, and 2 " +
+          "more). The methods still install and run.",
+        ],
+      );
+    },
+  );
+});
+
+Deno.test("extensionQuality: methods read from a same-file factory are not a partial-method-listing finding", async () => {
+  await withQualityFixture(
+    methodModelSource('{ description: "Wrapped" }'),
+    async (repoDir, cacheRoot) => {
+      const data = completedData(
+        await collect(
+          extensionQuality(
+            ctx,
+            makeQualityDeps(cacheRoot),
+            makeQualityInput(repoDir, makeManifest()),
+          ),
+        ),
+      );
+      assertEquals(
+        data.findings.reviewRulesResult.warnings.filter((w) =>
+          w.ruleId === "partial-method-listing"
+        ),
+        [],
+      );
+    },
+  );
+});
+
 Deno.test("extensionQuality: a listing over the registry's model limit is a registry-listing-limit finding on a fresh run and on a cache hit", async () => {
   await withQualityFixture(
     UNCATALOGUED_MODEL_SOURCE,
@@ -511,6 +627,8 @@ Deno.test("extensionQuality: a listing over the registry's model limit is a regi
               datastores: [],
               reports: [],
               webhooks: [],
+              auditSinks: [],
+              eventSources: [],
               skills: [],
             }),
         },
@@ -535,7 +653,7 @@ Deno.test("extensionQuality: a listing over the registry's model limit is a regi
 const BARE_IMPORT_MODEL_SOURCE =
   'import { z } from "zod";\nexport const schema = z.string();\n';
 
-Deno.test("extensionQuality: bare import specifiers are scored locally but reported as unscorable by the registry", async () => {
+Deno.test("extensionQuality: bare import specifiers are scored, and reported as unresolvable in the published source", async () => {
   await withQualityFixture(
     BARE_IMPORT_MODEL_SOURCE,
     async (repoDir, cacheRoot) => {
@@ -552,7 +670,10 @@ Deno.test("extensionQuality: bare import specifiers are scored locally but repor
       );
       assert(bare !== undefined, "bare-specifiers finding must be reported");
       assertStringIncludes(bare.message, '"zod"');
-      assertStringIncludes(bare.message, "documentation factors 0");
+      assertStringIncludes(
+        bare.message,
+        "nothing reading the published source can resolve",
+      );
     },
   );
 });
@@ -1033,64 +1154,6 @@ Deno.test("extensionQuality: cache hit with no specifiers synthesizes a passing 
   });
 });
 
-Deno.test("extensionQuality: the scorer's controlled config has no import map, as the registry's (swamp-club#3612)", async () => {
-  await withQualityFixture(CLEAN_MODEL_SOURCE, async (repoDir, cacheRoot) => {
-    const denoConfigPath = join(repoDir, "deno.json");
-    await Deno.writeTextFile(
-      denoConfigPath,
-      JSON.stringify({ imports: { "zod": "npm:zod@4" } }),
-    );
-
-    const manifest = makeManifest();
-    const input = makeQualityInput(repoDir, manifest, {
-      prepareInput: { denoConfigPath },
-      hashInput: { denoConfigPath },
-    });
-
-    let capturedConfig: Record<string, unknown> | undefined;
-    const deps = makeQualityDeps(cacheRoot, {
-      onRunDeno: (_args, cwd) => {
-        capturedConfig = JSON.parse(
-          Deno.readTextFileSync(join(cwd, "deno.json")),
-        ) as Record<string, unknown>;
-      },
-    });
-
-    const events = await collect(extensionQuality(ctx, deps, input));
-    completedData(events);
-    assert(capturedConfig !== undefined, "scorer should have invoked deno");
-    assertEquals(capturedConfig!.nodeModulesDir, "auto");
-    assertEquals(capturedConfig!.imports, undefined);
-  });
-});
-
-Deno.test("extensionQuality: unparseable deno config falls back to no import map", async () => {
-  await withQualityFixture(CLEAN_MODEL_SOURCE, async (repoDir, cacheRoot) => {
-    const denoConfigPath = join(repoDir, "deno.json");
-    await Deno.writeTextFile(denoConfigPath, "not valid json {");
-
-    const manifest = makeManifest();
-    const input = makeQualityInput(repoDir, manifest, {
-      prepareInput: { denoConfigPath },
-      hashInput: { denoConfigPath },
-    });
-
-    let capturedConfig: Record<string, unknown> | undefined;
-    const deps = makeQualityDeps(cacheRoot, {
-      onRunDeno: (_args, cwd) => {
-        capturedConfig = JSON.parse(
-          Deno.readTextFileSync(join(cwd, "deno.json")),
-        ) as Record<string, unknown>;
-      },
-    });
-
-    const events = await collect(extensionQuality(ctx, deps, input));
-    completedData(events);
-    assert(capturedConfig !== undefined, "scorer should have invoked deno");
-    assertEquals(capturedConfig!.imports, undefined);
-  });
-});
-
 const ACCEPTING_MODEL_SOURCE = [
   "const S = z.object({",
   "  apiKey: z.string(), // swamp-quality-ignore credentials-sensitive-field: holds the name of a vault key",
@@ -1224,6 +1287,8 @@ Deno.test("extensionQuality: a cache hit runs the gates the old cache-hit path s
               datastores: [],
               reports: [],
               webhooks: [],
+              auditSinks: [],
+              eventSources: [],
               skills: [],
             }),
           extractDependencySpecifiers: () =>
@@ -1874,5 +1939,102 @@ Deno.test("extensionQuality: documentation over the size cap is unchecked, fails
     assertEquals(warnings.length, 1);
     assertStringIncludes(warnings[0].message, "files/CHANGELOG.md");
     assertEquals(secretDocsFactor(data)?.status, "missing");
+  });
+});
+
+const UNSCOPED_QUERY_SOURCE = [
+  "export async function run(context: {",
+  "  queryData(p: string): Promise<unknown[]>;",
+  "}, id: string): Promise<unknown[]> {",
+  "  return await context.queryData(",
+  '    `modelType == "@testuser/t" && name == "${id}"`,',
+  "  );",
+  "}",
+  "",
+].join("\n");
+
+function dataQueryWarnings(data: ReturnType<typeof completedData>) {
+  return data.findings.reviewRulesResult.warnings.filter((w) =>
+    w.ruleId === "unscoped-data-query"
+  );
+}
+
+Deno.test("extensionQuality: source with no unscoped data query does not warn", async () => {
+  await withQualityFixture(CLEAN_MODEL_SOURCE, async (repoDir, cacheRoot) => {
+    const input = makeQualityInput(repoDir, makeManifest());
+    const data = completedData(
+      await collect(extensionQuality(ctx, makeQualityDeps(cacheRoot), input)),
+    );
+    assertEquals(dataQueryWarnings(data), []);
+  });
+});
+
+async function qualityOf(source: string) {
+  let data: ReturnType<typeof completedData> | undefined;
+  let repo = "";
+  await withQualityFixture(source, async (repoDir, cacheRoot) => {
+    const input = makeQualityInput(repoDir, makeManifest());
+    data = completedData(
+      await collect(extensionQuality(ctx, makeQualityDeps(cacheRoot), input)),
+    );
+    repo = repoDir;
+  });
+  return { data: data!, repoDir: repo };
+}
+
+Deno.test("extensionQuality: an unscoped queryData predicate warns at its call without blocking or moving the score", async () => {
+  const { data, repoDir } = await qualityOf(UNSCOPED_QUERY_SOURCE);
+  const warnings = dataQueryWarnings(data);
+  assertEquals(warnings.map((w) => [w.file, w.line, w.dimension]), [
+    [join(repoDir, "models", "echo.ts"), 4, "Data access"],
+  ]);
+  assertStringIncludes(warnings[0].message, "specName");
+  assertEquals(data.gateFailures, []);
+
+  const scoped = await qualityOf(
+    UNSCOPED_QUERY_SOURCE.replace('}"`,', '}" && specName == "run"`,'),
+  );
+  assertEquals(dataQueryWarnings(scoped.data), []);
+  assertEquals(scoped.data.score, data.score);
+});
+
+Deno.test("extensionQuality: an accepting comment above the call silences the warning", async () => {
+  const accepted = UNSCOPED_QUERY_SOURCE.replace(
+    "  return await context.queryData(",
+    "  // swamp-quality-ignore unscoped-data-query: reads every spec on purpose\n" +
+      "  return await context.queryData(",
+  );
+  await withQualityFixture(accepted, async (repoDir, cacheRoot) => {
+    const input = makeQualityInput(repoDir, makeManifest());
+    const data = completedData(
+      await collect(extensionQuality(ctx, makeQualityDeps(cacheRoot), input)),
+    );
+    assertEquals(dataQueryWarnings(data), []);
+    assertEquals(
+      data.findings.acceptances.accepted.map((a) => [a.ruleId, a.line]),
+      [["unscoped-data-query", 5]],
+    );
+  });
+});
+
+Deno.test("extensionQuality: source over the size cap is reported unchecked", async () => {
+  await withQualityFixture(CLEAN_MODEL_SOURCE, async (repoDir, cacheRoot) => {
+    const big = join(repoDir, "big.ts");
+    await Deno.writeTextFile(
+      big,
+      "export const big = 1;\n" + "// x\n".repeat(300_000),
+    );
+    const manifest = makeManifest({ additionalFiles: ["big.ts"] });
+    const input = makeQualityInput(repoDir, manifest, {
+      prepareInput: { additionalFilePaths: [big] },
+      hashInput: { additionalFilePaths: [big] },
+    });
+    const data = completedData(
+      await collect(extensionQuality(ctx, makeQualityDeps(cacheRoot), input)),
+    );
+    const warnings = dataQueryWarnings(data);
+    assertEquals(warnings.length, 1);
+    assertEquals(warnings[0].file, "(extension)");
+    assertStringIncludes(warnings[0].message, "files/big.ts");
   });
 });

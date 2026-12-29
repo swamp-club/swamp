@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import {
   isAbsolute,
   join,
@@ -26,6 +27,7 @@ import {
 } from "@std/path";
 import {
   type ExtensionRef,
+  flattenInstallResults,
   type InstallContext,
   installExtension,
   type InstallExtensionFn,
@@ -64,6 +66,8 @@ import { vaultKindAdapter } from "../../domain/extensions/vault_kind_adapter.ts"
 import { datastoreKindAdapter } from "../../domain/extensions/datastore_kind_adapter.ts";
 import { reportKindAdapter } from "../../domain/extensions/report_kind_adapter.ts";
 import { webhookKindAdapter } from "../../domain/extensions/webhook_kind_adapter.ts";
+import { auditSinkKindAdapter } from "../../domain/extensions/audit_sink_kind_adapter.ts";
+import { eventSourceKindAdapter } from "../../domain/extensions/event_source_kind_adapter.ts";
 import type { DenoRuntime } from "../../domain/runtime/deno_runtime.ts";
 import { createDenoInfoModuleGraphReader } from "../../infrastructure/runtime/deno_info_module_graph_reader.ts";
 import { withSpan } from "../../infrastructure/tracing/mod.ts";
@@ -74,6 +78,8 @@ const KIND_DIRS = [
   "datastores",
   "reports",
   "webhooks",
+  "auditSinks",
+  "eventSources",
 ] as const;
 
 type KindDir = typeof KIND_DIRS[number];
@@ -370,7 +376,9 @@ export class InstallExtensionService {
           | "vault"
           | "datastore"
           | "report"
-          | "webhook";
+          | "webhook"
+          | "auditSink"
+          | "eventSource";
         typeNormalized: string;
         bundlePath: string;
         fingerprint: string;
@@ -388,6 +396,7 @@ export class InstallExtensionService {
           this.repository,
           this.bundleProber,
           createDenoInfoModuleGraphReader,
+          VERSION,
         );
       case "vaults":
         return new ExtensionLoader(
@@ -398,6 +407,7 @@ export class InstallExtensionService {
           this.repository,
           this.bundleProber,
           createDenoInfoModuleGraphReader,
+          VERSION,
         );
       case "datastores":
         return new ExtensionLoader(
@@ -408,6 +418,7 @@ export class InstallExtensionService {
           this.repository,
           this.bundleProber,
           createDenoInfoModuleGraphReader,
+          VERSION,
         );
       case "reports":
         return new ExtensionLoader(
@@ -418,6 +429,7 @@ export class InstallExtensionService {
           this.repository,
           this.bundleProber,
           createDenoInfoModuleGraphReader,
+          VERSION,
         );
       case "webhooks":
         return new ExtensionLoader(
@@ -428,6 +440,29 @@ export class InstallExtensionService {
           this.repository,
           this.bundleProber,
           createDenoInfoModuleGraphReader,
+          VERSION,
+        );
+      case "auditSinks":
+        return new ExtensionLoader(
+          this.denoRuntime,
+          auditSinkKindAdapter,
+          repoDir,
+          undefined,
+          this.repository,
+          this.bundleProber,
+          createDenoInfoModuleGraphReader,
+          VERSION,
+        );
+      case "eventSources":
+        return new ExtensionLoader(
+          this.denoRuntime,
+          eventSourceKindAdapter,
+          repoDir,
+          undefined,
+          this.repository,
+          this.bundleProber,
+          createDenoInfoModuleGraphReader,
+          VERSION,
         );
     }
   }
@@ -474,14 +509,6 @@ function bundleRefusalError(
     ),
     refusal.errors.map((e) => e.file),
   );
-}
-
-function flattenInstallResults(result: InstallResult): InstallResult[] {
-  const out: InstallResult[] = [result];
-  for (const dep of result.dependencyResults) {
-    out.push(...flattenInstallResults(dep));
-  }
-  return out;
 }
 
 async function collectTsFiles(dir: string): Promise<string[]> {

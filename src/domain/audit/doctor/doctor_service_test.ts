@@ -272,3 +272,26 @@ Deno.test("auditDoctor: a failing check outranks a warning", async () => {
   ])));
   assertEquals(overall(events), "fail");
 });
+
+Deno.test("auditDoctor: passes diagnoseHookGate through to each check", async () => {
+  let received: unknown;
+  const diagnoseHookGate = () => Promise.resolve({ kind: "pass" as const });
+  const capture = {
+    name: "recording-smoke-test",
+    description: "fake",
+    appliesTo: () => true,
+    run: (ctx) => {
+      received = ctx.diagnoseHookGate;
+      return Promise.resolve({
+        name: "recording-smoke-test",
+        status: "pass",
+        message: "ok",
+      });
+    },
+  } satisfies PreflightCheck;
+  await collect(auditDoctor({
+    ...makeDeps("claude", [capture]),
+    diagnoseHookGate,
+  }));
+  assertEquals(received, diagnoseHookGate);
+});

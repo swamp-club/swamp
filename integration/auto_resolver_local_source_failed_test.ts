@@ -19,13 +19,17 @@
 
 import { assertEquals } from "@std/assert";
 import { ensureDir } from "@std/fs";
-import { join } from "@std/path";
+import { dirname, join } from "@std/path";
 import {
   createAutoResolveInstallerAdapter,
   createAutoResolveOutputAdapter,
 } from "../src/cli/auto_resolver_adapters.ts";
-import { ExtensionAutoResolver } from "../src/domain/extensions/extension_auto_resolver.ts";
+import {
+  ExtensionAutoResolver,
+  type FailedLocalSource,
+} from "../src/domain/extensions/extension_auto_resolver.ts";
 import { ExtensionCatalogStore } from "../src/infrastructure/persistence/extension_catalog_store.ts";
+import { canonicalizePath } from "../src/infrastructure/persistence/canonicalize_path.ts";
 import { ExtensionRepository } from "../src/infrastructure/persistence/extension_repository.ts";
 import { LockfileRepository } from "../src/infrastructure/persistence/lockfile_repository.ts";
 import type { DenoRuntime } from "../src/domain/runtime/deno_runtime.ts";
@@ -87,9 +91,11 @@ Deno.test("integration: auto-resolver emits localSourceFailed when failed local 
     const output = createAutoResolveOutputAdapter("json");
     const wrappedOutput = {
       ...output,
-      localSourceFailed(type: string) {
-        outputCalls.push(`localSourceFailed:${type}`);
-        output.localSourceFailed(type);
+      localSourceFailed(type: string, failure: FailedLocalSource) {
+        outputCalls.push(
+          `localSourceFailed:${type}:${failure.file}:${failure.error}`,
+        );
+        output.localSourceFailed(type, failure);
       },
       collectiveNotTrusted(collective: string, type: string) {
         outputCalls.push(`collectiveNotTrusted:${collective}:${type}`);
@@ -117,11 +123,29 @@ Deno.test("integration: auto-resolver emits localSourceFailed when failed local 
       output: wrappedOutput,
     });
 
-    const result = await resolver.resolve("@repro/broken-model");
+    const jsonLines: string[] = [];
+    const origLog = console.log;
+    console.log = (msg: string) => jsonLines.push(msg);
+    let result: boolean;
+    try {
+      result = await resolver.resolve("@repro/broken-model");
+    } finally {
+      console.log = origLog;
+    }
+    const relativeFile = join("extensions", "models", "broken_model.ts");
     assertEquals(result, false);
     assertEquals(outputCalls, [
-      "localSourceFailed:@repro/broken-model",
+      `localSourceFailed:@repro/broken-model:${relativeFile}:deno bundle failed: npm dep not found`,
     ]);
+    assertEquals(jsonLines.length, 1);
+    assertEquals(JSON.parse(jsonLines[0]), {
+      event: "auto_resolve",
+      status: "failed",
+      type: "@repro/broken-model",
+      reason: "local_source_failed",
+      file: relativeFile,
+      error: "deno bundle failed: npm dep not found",
+    });
   } finally {
     await Deno.remove(tmpDir, { recursive: true }).catch(() => {});
   }
@@ -179,9 +203,11 @@ Deno.test("integration: auto-resolver emits collectiveNotTrusted when failed loc
     const output = createAutoResolveOutputAdapter("json");
     const wrappedOutput = {
       ...output,
-      localSourceFailed(type: string) {
-        outputCalls.push(`localSourceFailed:${type}`);
-        output.localSourceFailed(type);
+      localSourceFailed(type: string, failure: FailedLocalSource) {
+        outputCalls.push(
+          `localSourceFailed:${type}:${failure.file}:${failure.error}`,
+        );
+        output.localSourceFailed(type, failure);
       },
       collectiveNotTrusted(collective: string, type: string) {
         outputCalls.push(`collectiveNotTrusted:${collective}:${type}`);
@@ -271,9 +297,11 @@ Deno.test("integration: auto-resolver emits localSourceFailed for ValidationFail
     const output = createAutoResolveOutputAdapter("json");
     const wrappedOutput = {
       ...output,
-      localSourceFailed(type: string) {
-        outputCalls.push(`localSourceFailed:${type}`);
-        output.localSourceFailed(type);
+      localSourceFailed(type: string, failure: FailedLocalSource) {
+        outputCalls.push(
+          `localSourceFailed:${type}:${failure.file}:${failure.error}`,
+        );
+        output.localSourceFailed(type, failure);
       },
       collectiveNotTrusted(collective: string, type: string) {
         outputCalls.push(`collectiveNotTrusted:${collective}:${type}`);
@@ -304,9 +332,136 @@ Deno.test("integration: auto-resolver emits localSourceFailed for ValidationFail
     const result = await resolver.resolve("@myns/bad-schema");
     assertEquals(result, false);
     assertEquals(outputCalls, [
-      "localSourceFailed:@myns/bad-schema",
+      `localSourceFailed:@myns/bad-schema:${
+        join("extensions", "models", "bad_schema.ts")
+      }:missing required export`,
     ]);
   } finally {
     await Deno.remove(tmpDir, { recursive: true }).catch(() => {});
   }
 });
+
+const BROKEN = "\n  oops oops\n};\n";
+
+for (
+  const { name, kind, file, source, owner, installs } of [
+    {
+      name: "a behavior with a syntax error",
+      kind: "model" as const,
+      file: "extensions/models/item.ts",
+      source: `export const model = {\n  type: "@swamp/Factory/item",${BROKEN}`,
+      owner: "@local/repo",
+      installs: false,
+    },
+    {
+      name: "a vault with a syntax error",
+      kind: "vault" as const,
+      file: "extensions/vaults/item.ts",
+      source: `export const vault = {\n  type: "@swamp/factory/item",${BROKEN}`,
+      owner: "@local/repo",
+      installs: false,
+    },
+    {
+      name: "a failed source with no owner recorded",
+      kind: "model" as const,
+      file: "extensions/models/item.ts",
+      source: `export const model = { type: "@swamp/factory/item" };`,
+      owner: "",
+      installs: false,
+    },
+    {
+      name: "an add-on to the type",
+      kind: "model" as const,
+      file: "extensions/models/addon.ts",
+      source:
+        `export const extension = {\n  type: "@swamp/factory/item",${BROKEN}`,
+      owner: "@local/repo",
+      installs: true,
+    },
+    {
+      name: "a source that only mentions the type",
+      kind: "model" as const,
+      file: "extensions/models/caller.ts",
+      source:
+        `export const model = {\n  type: "@me/caller", calls: "@swamp/factory/item",${BROKEN}`,
+      owner: "@local/repo",
+      installs: true,
+    },
+    {
+      name: "a pulled source",
+      kind: "model" as const,
+      file: ".swamp/pulled-extensions/@swamp/old/models/item.ts",
+      source: `export const model = { type: "@swamp/factory/item" };`,
+      owner: "",
+      installs: true,
+    },
+  ]
+) {
+  Deno.test(`integration: ${name} that failed to build ${installs ? "does not block" : "blocks"} the registry for a trusted collective (swamp-club#6316)`, async () => {
+    const repoDir = await Deno.makeTempDir({ prefix: "swamp_6316_trusted_" });
+    const catalog = new ExtensionCatalogStore(
+      join(repoDir, "_extension_catalog.db"),
+    );
+    try {
+      const sourcePath = join(repoDir, ...file.split("/"));
+      await ensureDir(dirname(sourcePath));
+      await Deno.writeTextFile(sourcePath, source);
+      catalog.upsertWithIdentity({
+        source_path: canonicalizePath(sourcePath),
+        type_normalized: "",
+        kind,
+        bundle_path: "",
+        version: "",
+        description: "",
+        extends_type: "",
+        source_mtime: "",
+        source_fingerprint: "",
+        state: "BundleBuildFailed",
+        last_error: "deno bundle failed",
+        extension_name: owner,
+        extension_version: "",
+      });
+      const lockfilePath = join(repoDir, "upstream_extensions.json");
+      const lookups: string[] = [];
+      const reported: string[] = [];
+      const resolver = new ExtensionAutoResolver({
+        allowedCollectives: ["swamp"],
+        extensionLookup: {
+          getExtension: (n) => {
+            lookups.push(n);
+            return Promise.resolve(null);
+          },
+          searchExtensions: () => Promise.resolve({ extensions: [] }),
+        },
+        extensionInstaller: createAutoResolveInstallerAdapter({
+          getExtension: () => Promise.resolve(null),
+          downloadArchive: () => Promise.reject(new Error("unreachable")),
+          getChecksum: () => Promise.resolve(null),
+          lockfilePath,
+          repoDir,
+          denoRuntime: stubDenoRuntime,
+          repository: new ExtensionRepository({
+            catalog,
+            lockfileRepository: new LockfileRepository(lockfilePath),
+            repoRoot: repoDir,
+          }),
+        }),
+        output: {
+          ...createAutoResolveOutputAdapter("json"),
+          searching: () => {},
+          notFound: () => {},
+          localSourceFailed: (_type, failure) => {
+            reported.push(failure.error);
+          },
+        },
+      });
+
+      assertEquals(await resolver.resolve("@swamp/factory/item"), false);
+      assertEquals(lookups.length > 0, installs);
+      assertEquals(reported, installs ? [] : ["deno bundle failed"]);
+    } finally {
+      catalog.close();
+      await Deno.remove(repoDir, { recursive: true }).catch(() => {});
+    }
+  });
+}

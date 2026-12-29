@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertStringIncludes } from "@std/assert";
 import {
   recordWithheldTokenFile,
   resetWithheldTokenFiles,
@@ -202,4 +202,28 @@ Deno.test("serverTokenRefusedHint: says the token was likely refused and names b
     }),
     "Authentication failed — the workspace refused the token from your host sign-in; sign in to the host again to replace it: swamp auth server-login --server https://host.example",
   );
+});
+
+Deno.test("serverLoginHint: a host's token withheld from a workspace names the host to sign in to", () => {
+  resetWithheldTokenFiles();
+  try {
+    const key = "https://host.example/w/team";
+    recordWithheldTokenFile(
+      key,
+      { hostAddress: "https://host.example" },
+      "SWAMP_SERVER_TOKEN",
+    );
+    const hint = serverLoginHint(key);
+    assertStringIncludes(hint, "SWAMP_SERVER_TOKEN was not sent to");
+    assertStringIncludes(hint, "it is for the host at https://host.example");
+    assertEquals(
+      hint.endsWith(
+        "swamp auth server-login --server https://host.example",
+      ),
+      true,
+    );
+    assertEquals(hint.includes(".swamp.yaml"), false);
+  } finally {
+    resetWithheldTokenFiles();
+  }
 });

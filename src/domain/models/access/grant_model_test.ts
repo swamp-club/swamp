@@ -68,7 +68,18 @@ Deno.test("create: creates a new grant", async () => {
   assertEquals(grant.resource, { kind: "workflow", pattern: "@acme/*" });
   assertEquals(grant.state, "active");
   assertEquals(grant.source, "method");
-  assertEquals(grant.createdBy, { kind: "user", id: "admin" });
+  assertEquals(grant.createdBy, { kind: "user", id: "local" });
+});
+
+Deno.test("create: the run initiator wins over creator inputs and tags", async () => {
+  const { context, store } = createTestContext();
+  await grantModel.methods.create.execute(VALID_CREATE_ARGS, {
+    ...context,
+    initiatedBy: "user:caller",
+    tagOverrides: { initiatedBy: "user:other" },
+  });
+  const grant = store.get("grant-main") as unknown as Grant;
+  assertEquals(grant.createdBy, { kind: "user", id: "caller" });
 });
 
 Deno.test("create: rejects duplicate grant", async () => {
@@ -133,14 +144,22 @@ Deno.test("create: rejects condition exceeding length limit", async () => {
   );
 });
 
-Deno.test("create: accepts extension source", async () => {
-  const { context, store } = createTestContext();
-  await grantModel.methods.create.execute(
-    { ...VALID_CREATE_ARGS, source: "extension:my-ext" },
-    context,
-  );
-  const grant = store.get("grant-main") as unknown as Grant;
-  assertEquals(grant.source, "extension:my-ext");
+Deno.test("create: refuses a source serve writes itself", async () => {
+  for (
+    const source of ["extension:my-ext", "config", "file:grants-file"]
+  ) {
+    const { context, store } = createTestContext();
+    await assertRejects(
+      () =>
+        grantModel.methods.create.execute(
+          { ...VALID_CREATE_ARGS, source },
+          context,
+        ),
+      Error,
+      `source ${source} is written only by serve`,
+    );
+    assertEquals(store.has("grant-main"), false, source);
+  }
 });
 
 Deno.test("create: accepts idp-group subject", async () => {
@@ -216,16 +235,13 @@ Deno.test("create: schema accepts valid source values", () => {
 
 Deno.test("create: source field is set at creation and persisted", async () => {
   const { context, store } = createTestContext();
-  await grantModel.methods.create.execute(
-    { ...VALID_CREATE_ARGS, source: "file:test.yaml" },
-    context,
-  );
+  await grantModel.methods.create.execute(VALID_CREATE_ARGS, context);
   const grant = store.get("grant-main") as unknown as Grant;
-  assertEquals(grant.source, "file:test.yaml");
+  assertEquals(grant.source, "method");
 
   await grantModel.methods.revoke.execute({}, context);
   const revoked = store.get("grant-main") as unknown as Grant;
-  assertEquals(revoked.source, "file:test.yaml");
+  assertEquals(revoked.source, "method");
 });
 
 Deno.test("create: stores methods field when provided", async () => {
@@ -564,4 +580,42 @@ Deno.test("checkGrantCreateInputs: refuses the run on any action but approve, an
     condition: 'client != "direct:cli"',
   });
   assertStringIncludes(warned.warnings[0].message, "not a security boundary");
+});
+
+function storedGrant(source: string): Grant {
+  return {
+    id: crypto.randomUUID(),
+    subject: { kind: "user", name: "p" },
+    effect: "deny",
+    actions: ["run"],
+    resource: { kind: "workflow", pattern: "*" },
+    state: "active",
+    source,
+    createdBy: { kind: "user", id: "system" },
+    createdAt: "2026-01-01T00:00:00Z",
+  };
+}
+
+Deno.test("revoke: refuses a grant from a grants file, --admins or an extension, naming where to change it", async () => {
+  for (
+    const [source, home] of [
+      ["file:grants-dir/deny-p.yaml", "grants file grants-dir/deny-p.yaml"],
+      ["config", "serve's --admins"],
+      ["extension:acme", "extension acme"],
+    ]
+  ) {
+    const { context, store } = createTestContext();
+    const grant = storedGrant(source);
+    store.set("grant-main", grant as unknown as Record<string, unknown>);
+    await assertRejects(
+      () => grantModel.methods.revoke.execute({}, context),
+      Error,
+      `Grant ${grant.id} cannot be revoked: it comes from ${home}; change it there`,
+    );
+    assertEquals(
+      (store.get("grant-main") as unknown as Grant).state,
+      "active",
+      source,
+    );
+  }
 });

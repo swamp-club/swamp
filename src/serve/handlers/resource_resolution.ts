@@ -35,6 +35,7 @@ import {
 } from "../../domain/access/access_resources.ts";
 import {
   isControlPlaneModelType,
+  isGrantModelType,
   normalizeModelTypeName,
 } from "../../domain/models/control_plane_types.ts";
 import type { AccessResource } from "../../domain/access/access_decision_service.ts";
@@ -50,6 +51,7 @@ import {
   findDefinitionByIdGlobal,
   findDefinitionByIdOrName,
   findDefinitionsByIdGlobal,
+  findTypedDefinitionByIdOrName,
 } from "../../domain/models/model_lookup.ts";
 import type { ModelType } from "../../domain/models/model_type.ts";
 import type { Workflow } from "../../domain/workflows/workflow.ts";
@@ -141,6 +143,20 @@ async function resolveModel(
 }
 
 /**
+ * a grant only gains versions: deleting or renaming its record could drop a
+ * deny serve wrote from a grants file, which no revoke may lift
+ */
+export function grantHistoryRefusal(
+  resolution: ResourceResolution,
+): string | undefined {
+  return resolution.status === "found" &&
+      resolution.modelType !== undefined &&
+      isGrantModelType(resolution.modelType)
+    ? "A grant is never deleted or renamed; revoke it with swamp access grant revoke"
+    : undefined;
+}
+
+/**
  * only the resource and action change, so the request still acts on the id and
  * name judged; a control-plane model keeps its access record, which already
  * needs admin
@@ -182,6 +198,23 @@ export function resolveModelTarget(
 ): Promise<ResourceResolution> {
   return resolveModel(
     () => findDefinitionByIdOrName(definitionRepo, idOrName),
+    idOrName,
+    kind,
+  );
+}
+
+/**
+ * the resource comes from the type the definition declares, so every spelling
+ * of the type is authorized alike
+ */
+export function resolveModelTargetOfType(
+  definitionRepo: DefinitionRepository,
+  type: ModelType,
+  idOrName: string,
+  kind: ModelResourceKind = "model",
+): Promise<ResourceResolution> {
+  return resolveModel(
+    () => findTypedDefinitionByIdOrName(definitionRepo, type, idOrName),
     idOrName,
     kind,
   );

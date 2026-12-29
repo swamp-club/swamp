@@ -27,6 +27,7 @@ import {
   type LockFileState,
   nextBackoffSleep,
 } from "./file_lock.ts";
+import { localProcess } from "../datastore_v3/process_identity.ts";
 
 Deno.test("nextBackoffSleep: sleep and next backoff never exceed the cap or the budget", () => {
   fc.assert(
@@ -99,7 +100,7 @@ const CLAIM_NAME =
  * waiters' file operations exactly; a write after its file was removed lands
  * on the unlinked file, as it would on disk
  */
-function scheduledLockFiles(s: fc.Scheduler) {
+function scheduledLockFiles(s: Pick<fc.Scheduler, "schedule">) {
   const files = new Map<string, { content: string; mtimeMs: number }>();
   const step = () => s.schedule(Promise.resolve());
   const ops: LockFileOps = {
@@ -139,6 +140,11 @@ function scheduledLockFiles(s: fc.Scheduler) {
       await step();
       if (!files.delete(path)) throw new Deno.errors.NotFound(path);
     },
+    msSinceWrite: async (path) => {
+      await step();
+      const file = files.get(path);
+      return file && Date.now() - file.mtimeMs;
+    },
   };
   return { files, ops };
 }
@@ -153,6 +159,7 @@ const STALE_FIXTURES = {
     acquiredAt: new Date().toISOString(),
     ttlMs: 300_000,
     nonce: "stale-dead-pid",
+    process: (await localProcess()).identity,
   }),
   pastTtl: JSON.stringify({
     holder: "paused@elsewhere",
@@ -164,6 +171,63 @@ const STALE_FIXTURES = {
   }),
   unreadable: "",
 } as const;
+
+Deno.test("FileLock.tryAcquire: a fresh lock recorded under any identity but this kernel's is never removed", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-lock-property-" });
+  const here = (await localProcess()).identity;
+  const field = fc.string({ minLength: 1, maxLength: 40 });
+  try {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.oneof(
+          fc.record({
+            host: field,
+            bootId: fc.option(field, { nil: undefined }),
+            startTime: fc.option(field, { nil: undefined }),
+          }).filter(({ host }) => host !== here.host),
+          field.filter((bootId) => bootId !== here.bootId)
+            .map((bootId) => ({ ...here, bootId })),
+          fc.jsonValue().filter((value) =>
+            typeof value !== "object" || value === null || Array.isArray(value)
+          ),
+        ),
+        fc.integer({ min: 1, max: 2 ** 31 - 1 }),
+        // the holder's clock against this one: an hour behind to an hour ahead
+        fc.integer({ min: -3_600_000, max: 3_600_000 }),
+        async (process, pid, skewMs) => {
+          const { files, ops } = scheduledLockFiles({
+            schedule: <T>(task: Promise<T>) => task,
+          });
+          const lockPath = join(dir, ".lock");
+          const content = JSON.stringify({
+            holder: "live@elsewhere",
+            hostname: "elsewhere",
+            pid,
+            acquiredAt: new Date(Date.now() + skewMs).toISOString(),
+            ttlMs: 300_000,
+            nonce: "live",
+            process,
+          });
+          files.set(lockPath, { content, mtimeMs: Date.now() });
+          const waiter = new FileLock(
+            dir,
+            { lockKey: ".lock", ttlMs: 300_000 },
+            ops,
+          );
+          try {
+            assertEquals(await waiter.tryAcquire(), false);
+            assertEquals(files.get(lockPath)?.content, content);
+          } finally {
+            await waiter.release();
+          }
+        },
+      ),
+      { numRuns: 200 },
+    );
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});
 
 Deno.test("FileLock.tryAcquire: however waiters interleave against one stale lock, at most one holds it and no claim is left", async () => {
   const dir = await Deno.makeTempDir({ prefix: "swamp-lock-property-" });

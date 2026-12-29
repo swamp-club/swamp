@@ -522,6 +522,7 @@ Deno.test("TelemetryService.recordChildInvocation writes a success child entry",
   assertEquals(saved.parentInvocationId, "parent-id-1");
   assertEquals(saved.workflowContext?.workflowName, "deploy");
   assertEquals(saved.workflowContext?.modelType, "@swamp/shell");
+  assertEquals(saved.modelType, "@swamp/shell");
   assertEquals(saved.durationMs, 500);
 });
 
@@ -1239,4 +1240,64 @@ Deno.test("TelemetryService.recordOutcome: a refusal keeps only its code", async
   });
   assertEquals(data.cancelledCount, 0);
   assertEquals(data.client, undefined);
+});
+
+Deno.test("TelemetryService: recordSuccess, recordError and recordOutcome carry a model type when given one", async () => {
+  const repo = new MockTelemetryRepository();
+  const service = new TelemetryService(repo, "1.0.0");
+  const invocation = {
+    command: "model",
+    subcommand: "method",
+    args: ["run", "importer", "import"],
+    optionKeys: [],
+    globalOptions: [],
+  };
+  const startedAt = new Date("2026-02-05T10:00:00Z");
+
+  await service.recordSuccess(invocation, startedAt, "@swamp/agent-sessions");
+  await service.recordError(
+    invocation,
+    startedAt,
+    new Error("boom"),
+    [],
+    "@swamp/agent-sessions",
+  );
+  await service.recordOutcome(invocation, startedAt, {
+    status: "error",
+    errorType: "Error",
+  }, "swamp/group");
+  await service.recordSuccess(invocation, startedAt);
+
+  assertEquals(
+    repo.savedEntries.map((entry) => entry.toData().modelType),
+    [
+      "@swamp/agent-sessions",
+      "@swamp/agent-sessions",
+      "swamp/group",
+      undefined,
+    ],
+  );
+});
+
+Deno.test("TelemetryService.recordChildInvocation: no model type in the workflow context leaves none at the top level", async () => {
+  const repo = new MockTelemetryRepository();
+  const service = new TelemetryService(repo, "1.0.0");
+  const at = new Date("2026-02-05T10:00:00Z");
+
+  await service.recordChildInvocation(
+    {
+      command: "model",
+      subcommand: "method",
+      args: ["run", "missing", "validate"],
+      optionKeys: [],
+      globalOptions: [],
+    },
+    at,
+    at,
+    new Error("not found"),
+    "parent-id-1",
+    { workflowName: "deploy", runId: "run-1", jobName: "a", stepName: "b" },
+  );
+
+  assertEquals("modelType" in repo.savedEntries[0].toData(), false);
 });

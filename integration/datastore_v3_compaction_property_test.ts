@@ -131,6 +131,8 @@ const arbCompact = fc.record({
   kind: fc.constant("compact" as const),
   fraction: fc.double({ min: 0, max: 1, noNaN: true }),
   batchSize: fc.integer({ min: 1, max: 4 }),
+  sliced: fc.boolean(),
+  stopAt: fc.constant(undefined),
 });
 
 const arbStep = fc.oneof(
@@ -167,13 +169,18 @@ const arbStep = fc.oneof(
       kind: fc.constant("compact" as const),
       fraction: fc.double({ min: 0, max: 1, noNaN: true }),
       batchSize: fc.integer({ min: 1, max: 4 }),
+      // a slice of 0 folds each commit in its own transaction
+      sliced: fc.boolean(),
+      // the transaction a compaction stops in, as a crash would
+      stopAt: fc.option(fc.integer({ min: 1, max: 3 }), { nil: undefined }),
     }),
   },
 );
 
 const DEFINITION_KEYS = [
-  "models/aws/3f0e7d1c-2b4a-4c6d-8e9f-0a1b2c3d4e5f.yaml",
-  "models/aws/9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d.yaml",
+  // the first in a directory no checkout materialises, the second in one all do
+  "definitions/models/aws/3f0e7d1c-2b4a-4c6d-8e9f-0a1b2c3d4e5f.yaml",
+  "config/models/aws/9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d.yaml",
 ] as const;
 
 function keyOf(model: string, name: string, version: number): RecordKey {
@@ -264,7 +271,7 @@ async function buildDefinitionOp(
   name: string,
   spec: DefinitionOpSpec,
 ): Promise<Op> {
-  const key = RecordKey.create(`definitions/${DEFINITION_KEYS[spec.key]}`);
+  const key = RecordKey.create(DEFINITION_KEYS[spec.key]);
   const definition = { kind: "model" as const, name };
   return spec.text === undefined
     ? tombstoneOp({ intent: { kind: "definition.delete", definition }, key })
@@ -348,13 +355,28 @@ function blobContent(seed: number): Uint8Array {
   );
 }
 
-Deno.test("compaction: catching up through compactions ends where a full replay does", async () => {
+/** a deleted file's row says no more than its absence, so only the present ones are held to a replay */
+function withoutRemovedFiles(observed: unknown): unknown {
+  const { ownership, ...rest } = observed as {
+    ownership: { present: number }[];
+  };
+  return { ...rest, ownership: ownership.filter((row) => row.present === 1) };
+}
+
+async function endsAsReplay(
+  options: {
+    readonly pruneRemovedBefore?: Date;
+  },
+  comparable: (observed: unknown) => unknown,
+  setUp: (env: V3Env) => Promise<unknown> = () => Promise.resolve(),
+): Promise<void> {
   await fc.assert(
     fc.asyncProperty(
       fc.array(arbStep, { minLength: 8, maxLength: 30 }),
       arbCompact,
       async (steps, last) => {
         await withV3Env(async (env) => {
+          await setUp(env);
           const signal = () => AbortSignal.timeout(30_000);
           const blobs = {
             "": [] as BlobRef[],
@@ -423,20 +445,37 @@ Deno.test("compaction: catching up through compactions ends where a full replay 
                   .cursor;
                 const point = (await env.store.readCompactedBase(undefined, 1))
                   .point;
-                await env.store.compactHistory(
-                  point + Math.ceil(step.fraction * (last - point)),
-                  { batchSize: step.batchSize },
-                );
+                let transactions = 0;
+                try {
+                  await env.store.compactHistory(
+                    point + Math.ceil(step.fraction * (last - point)),
+                    {
+                      ...options,
+                      batchSize: step.batchSize,
+                      ...(step.sliced ? { sliceMs: 0 } : {}),
+                      beforeCommit: () => {
+                        if (++transactions === step.stopAt) {
+                          throw new Error("stopped mid-compaction");
+                        }
+                      },
+                    },
+                  );
+                } catch (error) {
+                  if (
+                    step.stopAt === undefined ||
+                    (error as Error).message !== "stopped mid-compaction"
+                  ) throw error;
+                }
               }
             }
             await reference.readModel.catchUp(signal());
             await live.readModel.catchUp(signal());
-            const expected = await observe(reference);
-            assertEquals(await observe(live), expected);
+            const expected = comparable(await observe(reference));
+            assertEquals(comparable(await observe(live)), expected);
             const fresh = openView(env, "fresh");
             try {
               await fresh.readModel.catchUp(signal());
-              assertEquals(await observe(fresh), expected);
+              assertEquals(comparable(await observe(fresh)), expected);
             } finally {
               await fresh.readModel.close();
             }
@@ -448,5 +487,17 @@ Deno.test("compaction: catching up through compactions ends where a full replay 
       },
     ),
     { numRuns: 60 },
+  );
+}
+
+Deno.test("compaction: catching up through compactions ends where a full replay does", async () => {
+  await endsAsReplay({}, (observed) => observed);
+});
+
+Deno.test("compaction: catching up through compactions that forget deleted files ends where a full replay does (swamp-club#6427)", async () => {
+  await endsAsReplay(
+    { pruneRemovedBefore: new Date(8_000_000_000_000) },
+    withoutRemovedFiles,
+    (env) => env.store.ensureBaseFilesRemovedIndex(),
   );
 });

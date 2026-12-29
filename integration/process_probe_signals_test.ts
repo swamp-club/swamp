@@ -146,6 +146,7 @@ Deno.test({
             acquiredAt: new Date().toISOString(),
             ttlMs: 60_000,
             nonce: crypto.randomUUID(),
+            process: await thisKernelIdentity(),
           }),
         );
         await assertRejects(() => lock.acquire());
@@ -208,30 +209,39 @@ Deno.test({
   },
 });
 
+async function withZombie(fn: (pid: number) => Promise<void>): Promise<void> {
+  // The parent never reaps the child that exits at once.
+  const parent = new Deno.Command("sh", {
+    args: ["-c", "sleep 0.05 & exec sleep 60"],
+  }).spawn();
+  try {
+    let zombie: number | undefined;
+    for (let i = 0; i < 200 && zombie === undefined; i++) {
+      await new Promise((done) => setTimeout(done, 10));
+      const { stdout } = new Deno.Command("ps", {
+        args: ["-A", "-o", "pid=,ppid=,stat="],
+        stdout: "piped",
+      }).outputSync();
+      for (const line of new TextDecoder().decode(stdout).split("\n")) {
+        const [child, ppid, stat] = line.trim().split(/\s+/);
+        if (ppid === String(parent.pid) && stat?.startsWith("Z")) {
+          zombie = Number(child);
+        }
+      }
+    }
+    assert(zombie !== undefined, "the child became a zombie");
+    await fn(zombie);
+  } finally {
+    parent.kill("SIGKILL");
+    await parent.status;
+  }
+}
+
 Deno.test({
   name: "v3 writer lease: a zombie holder on this kernel is taken over at once",
   ignore: !posix,
   async fn() {
-    // The parent never reaps the child that exits at once.
-    const parent = new Deno.Command("sh", {
-      args: ["-c", "sleep 0.05 & exec sleep 60"],
-    }).spawn();
-    try {
-      let zombie: number | undefined;
-      for (let i = 0; i < 200 && zombie === undefined; i++) {
-        await new Promise((done) => setTimeout(done, 10));
-        const { stdout } = new Deno.Command("ps", {
-          args: ["-A", "-o", "pid=,ppid=,stat="],
-          stdout: "piped",
-        }).outputSync();
-        for (const line of new TextDecoder().decode(stdout).split("\n")) {
-          const [child, ppid, stat] = line.trim().split(/\s+/);
-          if (ppid === String(parent.pid) && stat?.startsWith("Z")) {
-            zombie = Number(child);
-          }
-        }
-      }
-      assert(zombie !== undefined, "the child became a zombie");
+    await withZombie(async (zombie) => {
       await withTempDir(async (dir) => {
         await plantV3WriterLease(dir, { pid: zombie });
         const release = await acquireV3WriterLock(dir, { maxWaitMs: 0 });
@@ -241,9 +251,32 @@ Deno.test({
           await release();
         }
       });
-    } finally {
-      parent.kill("SIGKILL");
-      await parent.status;
-    }
+    });
+  },
+});
+
+Deno.test({
+  name: "FileLock: a zombie holder on this kernel is taken over at once",
+  ignore: !posix,
+  async fn() {
+    await withZombie(async (zombie) => {
+      await withTempDir(async (dir) => {
+        await Deno.writeTextFile(
+          join(dir, "test.lock"),
+          JSON.stringify({
+            holder: "other",
+            hostname: hostname(),
+            pid: zombie,
+            acquiredAt: new Date().toISOString(),
+            ttlMs: 60_000,
+            nonce: crypto.randomUUID(),
+            process: await thisKernelIdentity(),
+          }),
+        );
+        const lock = new FileLock(dir, { lockKey: "test.lock" });
+        assertEquals(await lock.tryAcquire(), true);
+        await lock.release();
+      });
+    });
   },
 });

@@ -28,17 +28,29 @@ import {
 } from "./datastore_routes.ts";
 import {
   AUTH_EXCHANGE_PATH,
+  MCP_PATH,
   SERVE_ACTION_PATH,
   SERVE_REQUEST_PATH,
   SIGN_IN_CODE_REDEEM_PATH,
 } from "./protocol.ts";
+import {
+  AUTHORIZATION_SERVER_METADATA_PATH,
+  OAUTH_AUTHORIZE_PATH,
+  OAUTH_CONSENT_RETURN_PATH,
+  OAUTH_REGISTER_PATH,
+  OAUTH_REVOKE_PATH,
+  OAUTH_TOKEN_PATH,
+  PROTECTED_RESOURCE_METADATA_PATH,
+} from "./mcp/oauth/oauth_metadata.ts";
+import { WORKER_PROBE_PATH } from "./worker_readiness.ts";
 
 // Routes `swamp serve` answers at a fixed path; serve_http_route_span_rules_test
 // fails when the handler in src/cli/commands/serve.ts answers one missing here.
-const EXACT_ROUTES: ReadonlySet<string> = new Set([
+export const EXACT_ROUTES: ReadonlySet<string> = new Set([
   "/",
   "/health",
   "/ready",
+  WORKER_PROBE_PATH,
   "/auth/info",
   "/auth/device",
   "/auth/device/token",
@@ -54,6 +66,15 @@ const EXACT_ROUTES: ReadonlySet<string> = new Set([
   "/api/v1/cancel",
   SERVE_REQUEST_PATH,
   SERVE_ACTION_PATH,
+  MCP_PATH,
+  PROTECTED_RESOURCE_METADATA_PATH,
+  `${PROTECTED_RESOURCE_METADATA_PATH}${MCP_PATH}`,
+  AUTHORIZATION_SERVER_METADATA_PATH,
+  OAUTH_AUTHORIZE_PATH,
+  OAUTH_CONSENT_RETURN_PATH,
+  OAUTH_TOKEN_PATH,
+  OAUTH_REGISTER_PATH,
+  OAUTH_REVOKE_PATH,
   "/internal/runs",
   "/dashboard",
 ]);
@@ -64,10 +85,15 @@ const DATA_PLANE_ROOT_PATTERN = /^\/(data|bundle)(?:\/|$)/;
 
 /**
  * unknown paths return undefined, including operator webhook routes, which may
- * carry a secret segment, and scanner paths
+ * carry a secret segment, and scanner paths; extraRoutes are fixed paths only
+ * some serves answer
  */
-export function resolveHttpRoute(pathname: string): string | undefined {
+export function resolveHttpRoute(
+  pathname: string,
+  extraRoutes?: ReadonlySet<string>,
+): string | undefined {
   if (EXACT_ROUTES.has(pathname)) return pathname;
+  if (extraRoutes?.has(pathname)) return pathname;
   if (CANCEL_RUN_PATTERN.test(pathname)) return "/api/v1/cancel/{kind}/{id}";
   if (pathname.startsWith("/dashboard/")) return "/dashboard/*";
   const datastore = matchDatastoreRoute(pathname);
@@ -105,8 +131,9 @@ export function withHttpServerSpan(
   req: Request,
   handle: () => Response | Promise<Response>,
   options: ServerSpanOptions = {},
+  extraRoutes?: ReadonlySet<string>,
 ): Promise<Response> {
-  const route = resolveHttpRoute(new URL(req.url).pathname);
+  const route = resolveHttpRoute(new URL(req.url).pathname, extraRoutes);
   const method = KNOWN_METHODS.has(req.method) ? req.method : "_OTHER";
   const name = route ? `${method} ${route}` : method;
   const attributes: Record<string, string> = {
@@ -134,12 +161,13 @@ export function withHttpServerSpan(
  */
 export function traceHttpRequests<A extends Deno.Addr = Deno.Addr>(
   handler: Deno.ServeHandler<A>,
+  extraRoutes?: ReadonlySet<string>,
 ): Deno.ServeHandler<A> {
   return (req, info) => {
     if (isWebSocketUpgrade(req)) return handler(req, info);
     if (matchDatastoreRoute(new URL(req.url).pathname) !== undefined) {
       return handler(req, info);
     }
-    return withHttpServerSpan(req, () => handler(req, info));
+    return withHttpServerSpan(req, () => handler(req, info), {}, extraRoutes);
   };
 }

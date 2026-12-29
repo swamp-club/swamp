@@ -41,7 +41,8 @@ import { createTypeDescribeRenderer } from "../../presentation/renderers/type_de
 import {
   createContext,
   type GlobalOptions,
-  interactiveOutputMode,
+  searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
@@ -52,6 +53,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { ModelTypeSearchResponse } from "../../serve/protocol.ts";
+import { TypeSearchReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -86,7 +88,7 @@ export async function typeSearchAction(
   query?: string,
 ): Promise<void> {
   const ctx = createContext(options as GlobalOptions, ["type", "search"]);
-  const effectiveMode = interactiveOutputMode(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
   const libCtx = createLibSwampContext();
   ctx.logger.debug`Searching types with query: ${query ?? "(none)"}`;
 
@@ -99,6 +101,7 @@ export async function typeSearchAction(
     const response = await requestServerResponse<ModelTypeSearchResponse>(
       { server, token },
       { type: "model.type.search", payload: { query } },
+      TypeSearchReplySchema,
     );
     const renderer = createTypeSearchRenderer(effectiveMode, undefined, {
       interactive: false,
@@ -115,11 +118,11 @@ export async function typeSearchAction(
     getRegisteredTypes: () => modelRegistry.publicTypes(),
   };
 
-  const fetchPreview = effectiveMode === "log"
-    ? createTypeFetchPreview()
-    : undefined;
+  const fetchPreview = picker ? createTypeFetchPreview() : undefined;
 
-  const renderer = createTypeSearchRenderer(effectiveMode, fetchPreview);
+  const renderer = createTypeSearchRenderer(effectiveMode, fetchPreview, {
+    interactive: picker,
+  });
   await consumeStream(
     typeSearch(libCtx, deps, { query }),
     renderer.handlers(),
@@ -173,7 +176,7 @@ export function createTypeSearchCommand(syntax: CommandSyntax) {
       .arguments("[query:string]"),
     syntax,
   )).action(typeSearchAction);
-  return recordDefiningModule(command, import.meta.url);
+  return withStdinJsonFallback(recordDefiningModule(command, import.meta.url));
 }
 
 export const typeSearchCommand = createTypeSearchCommand(

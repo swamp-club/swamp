@@ -64,6 +64,7 @@ const modeNone: ServeAuthConfig = {
   approveRequiresExplicitGrant: false,
   signalRequiresExplicitGrant: false,
   tagRequiresExplicitGrant: false,
+  stepsRequireExplicitGrant: false,
 };
 
 const TEST = { sanitizeOps: false, sanitizeResources: false };
@@ -210,7 +211,10 @@ async function storedRun(serve: Serve, workflow: Workflow, runId: string) {
 
 async function ranSteps(counter: string): Promise<string[]> {
   try {
-    return (await Deno.readTextFile(counter)).split("\n").filter(Boolean);
+    // a Windows shell step's echo writes a BOM and CRLF
+    return (await Deno.readTextFile(counter)).replace(/^\uFEFF/, "").split(
+      /\r?\n/,
+    ).filter(Boolean);
   } catch {
     return [];
   }
@@ -264,6 +268,30 @@ Deno.test({
       assertEquals(ended?.buffer.finished, true);
       assertEquals(serve.registry.get(runId), undefined);
       assertEquals(run?.autoContinuation?.resetSteps, []);
+
+      // a reattached client times the continued run from these, not arrival
+      const replayed: Record<string, unknown>[] = [];
+      const unsubscribe = ended!.buffer.subscribe({
+        onEvent: (_seq, event) => replayed.push(event),
+        onTerminal: () => {},
+        onDetach: () => {},
+      });
+      unsubscribe();
+      const startOf = (kind: string, id?: string) =>
+        replayed.find((e) =>
+          e.kind === kind &&
+          (id === undefined || e.jobId === id || e.stepId === id)
+        )?.startedAt;
+      const job = parked.getJob("main")!;
+      assertEquals(startOf("started"), parked.startedAt!.toISOString());
+      assertEquals(
+        startOf("job_started", "main"),
+        job.startedAt!.toISOString(),
+      );
+      assertEquals(
+        startOf("step_started", "second"),
+        run!.getJob("main")!.getStep("second")!.startedAt!.toISOString(),
+      );
     }),
 });
 

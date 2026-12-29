@@ -29,9 +29,13 @@
    # Check if marker exists
    ls -la .swamp.yaml
 
-   # Reinitialize if missing
-   swamp repo init --force --json
+   # Restore it if it was committed
+   git checkout -- .swamp.yaml
    ```
+
+   Run `swamp repo init` only when no copy exists. The new file does not name
+   the datastore the repository used: reconnect a shared one with
+   `swamp datastore setup` before running anything.
 
 3. **Running from wrong directory**:
 
@@ -54,11 +58,19 @@ cat .swamp.yaml
 # Check for YAML syntax errors
 ```
 
-**Solution**: Fix the YAML or reinitialize:
+**Solution**: Fix the YAML by hand or restore the file from version control.
+`swamp repo init --force` cannot repair it: it reads the file and keeps its
+settings.
 
-```bash
-swamp repo init --force --json
-```
+#### .swamp.yaml Holds No Settings
+
+**Symptom**: `Error: /path/to/dir/.swamp.yaml holds no settings`
+
+The file is empty, or holds only comments, `{}`, a list or a single value.
+
+**Solution**: Restore it from version control. Only when no copy exists, run
+`swamp repo init --force`, which writes a new file, then reconnect a shared
+datastore with `swamp datastore setup` before running anything.
 
 #### .swamp.yaml Missing Fields
 
@@ -178,13 +190,18 @@ cp -r .swamp/ .swamp.backup/
 cp .swamp.yaml .swamp.yaml.backup
 ```
 
-**Step 2: Reinitialize**
+**Step 2: Correct `.swamp.yaml`**
+
+Restore it from version control or fix it by hand. The next step keeps its
+settings, wrong ones included.
+
+**Step 3: Rewrite swamp's files**
 
 ```bash
-swamp repo init --force --json
+swamp repo init --force --tool <tool> --json
 ```
 
-**Step 3: Verify**
+**Step 4: Verify**
 
 ```bash
 swamp behavior search --json

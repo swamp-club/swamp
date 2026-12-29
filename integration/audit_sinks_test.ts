@@ -30,12 +30,15 @@ import {
   createAuditEvent,
 } from "../src/domain/serve_audit/audit_event.ts";
 import type { AuditSink } from "../src/domain/serve_audit/audit_sink.ts";
+import { AuditSinkHotReloader } from "../src/domain/serve_audit/audit_sink_hot_reloader.ts";
+import { waitFor } from "@swamp-club/swamp-testing";
 import {
   generateHmacKeyBytes,
   type HmacContext,
   importHmacKey,
 } from "../src/domain/serve_audit/audit_hmac.ts";
 import { WebhookSink } from "../src/serve/audit_sinks/webhook_sink.ts";
+import { buildExternalAuditSinks } from "../src/serve/audit_sinks/external_sinks.ts";
 import { SyslogSink } from "../src/serve/audit_sinks/syslog_sink.ts";
 
 function makeEvent(
@@ -346,6 +349,46 @@ Deno.test("SyslogSink: sends messages to TCP server", async () => {
   }
 });
 
+async function sentSyslogHeader(
+  config: Record<string, unknown>,
+): Promise<string[]> {
+  using listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+  const [sink] = await buildExternalAuditSinks([{
+    type: "syslog",
+    config: {
+      type: "syslog",
+      host: "127.0.0.1",
+      port: listener.addr.port,
+      filter: { tier: "all" },
+      ...config,
+    },
+  }], {
+    openVault: () => Promise.resolve(undefined),
+    signal: new AbortController().signal,
+    extensions: {
+      resolveType: () => Promise.resolve(false),
+      trustedCollectives: () => [],
+    },
+  });
+  try {
+    await sink.write([makeEvent()]);
+  } finally {
+    await sink.close();
+  }
+  const conn = await listener.accept();
+  const message = await new Response(conn.readable).text();
+  // framed as: LENGTH <PRI>1 TIMESTAMP HOSTNAME APP-NAME ...
+  return message.split(" ").slice(3, 5);
+}
+
+Deno.test("buildExternalAuditSinks: a syslog sink sends its configured hostname, or swamp-serve without one", async () => {
+  assertEquals(
+    await sentSyslogHeader({ hostname: "audit-node-7" }),
+    ["audit-node-7", "swamp-serve"],
+  );
+  assertEquals(await sentSyslogHeader({}), ["swamp-serve", "swamp-serve"]);
+});
+
 Deno.test("SyslogSink: sends messages via UDP", async () => {
   const received: Buffer[] = [];
   const server = dgram.createSocket("udp4");
@@ -418,5 +461,61 @@ Deno.test("SyslogSink: filters events over TCP", async () => {
     try {
       listener.close();
     } catch { /* already closed */ }
+  }
+});
+
+Deno.test("Integration: an event recorded while audit sinks reload reaches the syslog server", async () => {
+  const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+  const port = (listener.addr as Deno.NetAddr).port;
+  let received = "";
+  const readers: Promise<void>[] = [];
+  const accepting = (async () => {
+    for await (const conn of listener) {
+      readers.push((async () => {
+        const decoder = new TextDecoder();
+        for await (const chunk of conn.readable) {
+          received += decoder.decode(chunk, { stream: true });
+        }
+      })());
+    }
+  })();
+  const syslog = () =>
+    new SyslogSink({ host: "127.0.0.1", port, filter: { tier: "all" } });
+
+  const running = syslog();
+  const emitter = new AuditEmitter([running]);
+  const reloader = new AuditSinkHotReloader(
+    {
+      flush: () => {
+        emitter.emit(makeEvent({ resourceName: "during-reload" }));
+        return emitter.flush();
+      },
+      replaceSinks: (sinks) => emitter.replaceSinks(sinks),
+    },
+    [],
+    [running],
+  );
+
+  try {
+    emitter.emit(makeEvent({ resourceName: "before-reload" }));
+    await emitter.flush();
+    await reloader.reload(() => Promise.resolve([syslog()]));
+    emitter.emit(makeEvent({ resourceName: "after-reload" }));
+    await emitter.flush();
+
+    await waitFor(
+      () => received.includes("after-reload"),
+      "the after-reload event",
+    );
+    await waitFor(
+      () => received.includes("during-reload"),
+      "the during-reload event",
+    );
+    assertStringIncludes(received, "before-reload");
+  } finally {
+    await emitter.close();
+    listener.close();
+    await accepting;
+    await Promise.all(readers);
   }
 });

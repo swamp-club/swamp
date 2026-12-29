@@ -172,6 +172,14 @@ async function cliHash(r: Resolved, manifestPath: string): Promise<string> {
       ...r.allWebhookFiles,
       ...r.dataFilesByKind.webhooks,
     ],
+    auditSinkFilePaths: [
+      ...r.allAuditSinkFiles,
+      ...r.dataFilesByKind.auditSinks,
+    ],
+    eventSourceFilePaths: [
+      ...r.allEventSourceFiles,
+      ...r.dataFilesByKind.eventSources,
+    ],
     workflowFilePaths: r.workflowFiles.map((w) => w.sourcePath),
     additionalFilePaths: r.additionalFilePaths,
     binaryFilePaths: r.binaryFilePaths,

@@ -17,7 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { serverPath, withLocalToken } from "./workspace_path.ts";
+import {
+  markHostedWorkspace,
+  PAGE_WORKSPACE,
+  serverPath,
+  sessionChannelFor,
+  withLocalToken,
+} from "./workspace_path.ts";
 import {
   createContext,
   type ReactNode,
@@ -32,10 +38,11 @@ import {
   type Connection,
   createConnection,
   loadAuthInfo,
+  type WorkspaceAbsence,
 } from "./connection.ts";
 import {
   browserTimers as timers,
-  fetchAuthInfo,
+  fetchAuthAnswer,
   openServeSocket,
   probeToken,
 } from "./serve_socket.ts";
@@ -47,12 +54,15 @@ import {
   SERVE_REQUEST_PATH,
 } from "./http_request.ts";
 import {
+  createFollowTable,
   detachFrame,
+  type FollowHandlers,
   RequestError,
   settleDetached,
   settleRequest,
   type WireFrame,
 } from "./stream.ts";
+import { randomId } from "../../../client/random_id.ts";
 
 interface SwampContextValue {
   connected: boolean;
@@ -64,6 +74,12 @@ interface SwampContextValue {
   verificationBaseUri: string | null;
   /** True when served by the local dashboard rather than `swamp serve`. */
   local: boolean;
+  /** this page's serve is a host's root, which answers `workspace.list` */
+  hostRoot: boolean;
+  /** this page's serve is a gated host's root, whose root page is the host console */
+  hostConsole: boolean;
+  /** Why a workspace page has no workspace to sign in to, or null. */
+  workspaceAbsence: WorkspaceAbsence | null;
   login: (token: string) => Promise<void>;
   completeLogin: () => Promise<void>;
   logout: () => void;
@@ -80,10 +96,16 @@ interface SwampContextValue {
     type: string,
     payload?: Record<string, unknown>,
   ) => Promise<void>;
+  /** starts a request serve answers more than once and returns the stop that cancels it */
+  follow: (
+    type: string,
+    payload: Record<string, unknown>,
+    handlers: FollowHandlers,
+  ) => () => void;
 }
 
 const SwampContext = createContext<SwampContextValue | null>(null);
-const SESSION_CHANNEL = "swamp-dashboard-session";
+const SESSION_CHANNEL = sessionChannelFor(PAGE_WORKSPACE);
 const dashboardSession = createDashboardSessionClient(globalThis.fetch);
 
 interface DashboardSessionEvent {
@@ -110,9 +132,16 @@ export function SwampProvider({ children }: { children: ReactNode }) {
     null,
   );
   const [local, setLocal] = useState(false);
+  const [hostRoot, setHostRoot] = useState(false);
+  const [hostConsole, setHostConsole] = useState(false);
+  const [workspaceAbsence, setWorkspaceAbsence] = useState<
+    WorkspaceAbsence | null
+  >(null);
   const socketRef = useRef<WebSocket | null>(null);
+  // the connection is built once, so it reads local mode through a ref
+  const localRef = useRef(false);
   const sessionGenerationRef = useRef(0);
-  const sessionSourceIdRef = useRef(crypto.randomUUID());
+  const sessionSourceIdRef = useRef(randomId());
   const httpReadsRef = useRef(new HttpReads());
   const pendingRef = useRef<
     Map<
@@ -124,11 +153,24 @@ export function SwampProvider({ children }: { children: ReactNode }) {
       }
     >
   >(new Map());
+  const [follows] = useState(() =>
+    createFollowTable((frame) => {
+      const ws = socketRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+      ws.send(JSON.stringify(frame));
+      return true;
+    })
+  );
 
   const applyAuthInfo = useCallback((info: AuthInfo) => {
+    if (info.local !== true) markHostedWorkspace();
+    setWorkspaceAbsence(null);
     setAuthMode(info.mode);
     setVerificationBaseUri(info.verificationBaseUri ?? null);
     setLocal(info.local === true);
+    localRef.current = info.local === true;
+    setHostRoot(info.hostRoot === true);
+    setHostConsole(info.hostRoot === true && info.console === true);
   }, []);
 
   const restoreSession = useCallback(async (signal?: AbortSignal) => {
@@ -146,9 +188,15 @@ export function SwampProvider({ children }: { children: ReactNode }) {
 
   // Serve may be down when the page loads; keep asking rather than guess a
   // mode, which would connect without a token and never show login.
-  useEffect(() => loadAuthInfo({ ...timers, fetchAuthInfo }, applyAuthInfo), [
-    applyAuthInfo,
-  ]);
+  useEffect(
+    () =>
+      loadAuthInfo(
+        { ...timers, fetchAuthAnswer },
+        applyAuthInfo,
+        setWorkspaceAbsence,
+      ),
+    [applyAuthInfo],
+  );
 
   useEffect(() => {
     const controller = new AbortController();
@@ -203,6 +251,7 @@ export function SwampProvider({ children }: { children: ReactNode }) {
         return;
       }
 
+      if (follows.dispatch(msg)) return;
       const pending = pendingRef.current.get(msg.id);
       if (!pending) return;
 
@@ -228,7 +277,10 @@ export function SwampProvider({ children }: { children: ReactNode }) {
       ...timers,
       createSocket: openServeSocket,
       probe: probeToken,
-      fetchAuthInfo,
+      fetchAuthAnswer: async (signal) => {
+        const answer = await fetchAuthAnswer(signal);
+        return answer?.kind === "refused" && !localRef.current ? null : answer;
+      },
       onOpen: (ws) => {
         socketRef.current = ws;
         setConnectionGeneration((generation) => generation + 1);
@@ -239,6 +291,7 @@ export function SwampProvider({ children }: { children: ReactNode }) {
         socketRef.current = null;
         setConnected(false);
         httpReadsRef.current.abortAll();
+        follows.closeAll();
         for (const [id, p] of pendingRef.current) {
           p.reject(new Error("WebSocket closed"));
           pendingRef.current.delete(id);
@@ -246,6 +299,8 @@ export function SwampProvider({ children }: { children: ReactNode }) {
       },
       onReauth: clearToken,
       onAuthModeChanged: applyAuthInfo,
+      onRefused: () =>
+        setWorkspaceAbsence({ kind: "refused", tokenOffered: true }),
     });
   }
 
@@ -326,7 +381,7 @@ export function SwampProvider({ children }: { children: ReactNode }) {
           reject(new Error("Not connected"));
           return;
         }
-        const id = crypto.randomUUID();
+        const id = randomId();
         pendingRef.current.set(id, { resolve, reject, detached });
         const msg: Record<string, unknown> = { type, id };
         if (payload !== undefined) {
@@ -353,7 +408,7 @@ export function SwampProvider({ children }: { children: ReactNode }) {
               withLocalToken(),
               {
                 type,
-                id: crypto.randomUUID(),
+                id: randomId(),
                 ...(payload !== undefined && { payload }),
               },
               signal,
@@ -381,6 +436,15 @@ export function SwampProvider({ children }: { children: ReactNode }) {
     [send],
   );
 
+  const follow = useCallback(
+    (
+      type: string,
+      payload: Record<string, unknown>,
+      handlers: FollowHandlers,
+    ): () => void => follows.open({ type, id: randomId(), payload }, handlers),
+    [follows],
+  );
+
   return (
     <SwampContext.Provider
       value={{
@@ -391,11 +455,15 @@ export function SwampProvider({ children }: { children: ReactNode }) {
         authMode,
         verificationBaseUri,
         local,
+        hostRoot,
+        hostConsole,
+        workspaceAbsence,
         login,
         completeLogin,
         logout,
         request,
         requestDetached,
+        follow,
       }}
     >
       {children}

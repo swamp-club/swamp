@@ -24,6 +24,10 @@ import { ReleaseChannel } from "./release_channel.ts";
 // Mirrors VERSION_CONSTRAINT_PREFIX in src/libswamp/extensions/pull.ts.
 const VERSION_CONSTRAINT_PREFIX = /^[><=^~!]/;
 
+export function isVersionConstraint(version: string): boolean {
+  return VERSION_CONSTRAINT_PREFIX.test(version);
+}
+
 export interface ExtensionVersionArgument {
   name: string;
   version: string | null;
@@ -75,7 +79,7 @@ export function parseExtensionVersionArgument(
 
 function normalizeVersion(raw: string): string {
   const trimmed = raw.trim();
-  if (VERSION_CONSTRAINT_PREFIX.test(trimmed)) return trimmed;
+  if (isVersionConstraint(trimmed)) return trimmed;
   return CalVer.fromUserInput(stripDisplayDecorations(trimmed)).value;
 }
 

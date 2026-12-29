@@ -204,13 +204,8 @@ Deno.test({
   sanitizeResources: false,
   fn: async () => {
     await withServer(writer(), async (server) => {
-      const closed = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-      const port = (closed.addr as Deno.NetAddr).port;
-      closed.close();
-      const gone = {
-        ...leaderAt(server),
-        address: `http://127.0.0.1:${port}`,
-      };
+      // a parallel test can take a freed port; none is given port 2, which fetch allows
+      const gone = { ...leaderAt(server), address: "http://127.0.0.1:2" };
       await withFollower(server, () => gone, async (followerUrl) => {
         const refused = await post(
           followerPath(server, followerUrl),

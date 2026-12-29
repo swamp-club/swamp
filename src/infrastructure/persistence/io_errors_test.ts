@@ -19,6 +19,8 @@
 
 import { assertEquals } from "@std/assert";
 import {
+  hasIoErrorCode,
+  hasProcessWideIoErrorCode,
   isIoError,
   isSqliteTransientError,
   isTransientError,
@@ -158,4 +160,40 @@ Deno.test("isTransientError: returns true for SQLite transient errors", () => {
 
 Deno.test("isTransientError: returns false for parse errors", () => {
   assertEquals(isTransientError(new SyntaxError("Unexpected token")), false);
+});
+
+Deno.test("hasIoErrorCode: reads the code, never a path in the message", () => {
+  assertEquals(
+    hasIoErrorCode(Object.assign(new Error("x"), { code: "EACCES" })),
+    true,
+  );
+  assertEquals(
+    hasIoErrorCode(
+      Object.assign(new Error("loop at /srv/EIO"), { code: "ELOOP" }),
+    ),
+    false,
+  );
+  assertEquals(hasIoErrorCode(new Error("Permission denied: /a/EPERM")), false);
+  assertEquals(hasIoErrorCode(null), false);
+});
+
+Deno.test("hasProcessWideIoErrorCode: true only for descriptor exhaustion, read from the code", () => {
+  for (const code of ["EMFILE", "ENFILE"]) {
+    assertEquals(
+      hasProcessWideIoErrorCode(Object.assign(new Error("x"), { code })),
+      true,
+      code,
+    );
+  }
+  for (const code of ["EACCES", "EPERM", "EIO", "ENOENT"]) {
+    assertEquals(
+      hasProcessWideIoErrorCode(Object.assign(new Error("x"), { code })),
+      false,
+      code,
+    );
+  }
+  assertEquals(hasProcessWideIoErrorCode(new Error("EMFILE: /a/b")), false);
+  assertEquals(hasProcessWideIoErrorCode({ code: 24 }), false);
+  assertEquals(hasProcessWideIoErrorCode("EMFILE"), false);
+  assertEquals(hasProcessWideIoErrorCode(null), false);
 });

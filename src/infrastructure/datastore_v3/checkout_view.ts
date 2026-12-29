@@ -228,6 +228,40 @@ export class ServeCopyHoldsUnlandedCommitsError extends UserError {
   }
 }
 
+export const SERVE_OWN_CHECKOUT_CODE = "datastore_v3_serve_own_checkout";
+
+export class ServeOwnCheckoutError extends UserError {
+  constructor(readonly serveUrl: string, readonly writerPid: number) {
+    super(
+      `This checkout is written directly from its datastore by another ` +
+        `process (PID ${writerPid}), most likely the swamp serve running ` +
+        `from this folder, so a command here cannot read it through serve ` +
+        `at ${serveUrl}: that would rebuild the files the other process ` +
+        `reads from this command's own view of serve's log, removing what ` +
+        `the view does not show. Run the command on serve with --server ` +
+        `${serveUrl}, or from another checkout. Nothing was changed.`,
+      SERVE_OWN_CHECKOUT_CODE,
+    );
+    this.name = "ServeOwnCheckoutError";
+  }
+}
+
+/** the paths a solo view's datastore may be at: as recorded, and where a move put it */
+function soloDatastorePaths(
+  repoDir: string,
+  view: Extract<CheckoutView, { kind: "solo" }>,
+): string[] {
+  const paths = [view.datastore];
+  if (
+    view.location !== undefined && view.location !== "" &&
+    !isAbsolute(view.location)
+  ) {
+    const moved = resolve(repoDir, ...view.location.split("/"));
+    if (moved !== view.datastore) paths.push(moved);
+  }
+  return paths;
+}
+
 /** rejected and quarantined entries never land, so they do not hold the copy */
 export async function assertServeCopySettled(
   root: string,
@@ -350,7 +384,13 @@ export async function alignCheckoutView(
   repoDir: string,
   handle: V3Datastore,
   view: CheckoutView,
-  options: { readonly holdsWriterLock: boolean },
+  options: {
+    readonly holdsWriterLock: boolean;
+    /** the PID of another live process writing the checkout from this datastore */
+    readonly liveWriterOf?: (
+      datastorePath: string,
+    ) => Promise<number | undefined>;
+  },
 ): Promise<void> {
   const quick = await readRecordedView(repoDir);
   if (await isCurrent(quick, view)) {
@@ -387,6 +427,19 @@ export async function alignCheckoutView(
       return;
     }
     const previous = typeof recorded === "object" ? recorded.view : undefined;
+    // that process reads the files the rebuild replaces, and this view may
+    // not show them all
+    if (
+      previous?.kind === "solo" && view.kind === "serve" &&
+      options.liveWriterOf !== undefined
+    ) {
+      for (const path of soloDatastorePaths(repoDir, previous)) {
+        const pid = await options.liveWriterOf(path);
+        if (pid !== undefined) {
+          throw new ServeOwnCheckoutError(view.serverUrl, pid);
+        }
+      }
+    }
     // Another root's unsettled writes would be left behind: refused. The
     // same root's belong to this caller (the binding reset a copy built
     // with another token), and a solo datastore's outbox is landed by any

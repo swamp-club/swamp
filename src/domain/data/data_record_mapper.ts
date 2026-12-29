@@ -17,7 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { getLogger } from "@logtape/logtape";
 import { isAbsolute } from "@std/path";
+import { ContentRefError, isContentRef } from "./log_content_ref.ts";
 import type { CatalogRow } from "../../infrastructure/persistence/catalog_store.ts";
 import type { DataRecord, FileDataRecord } from "./data_record.ts";
 import type { Data } from "./data.ts";
@@ -32,8 +34,10 @@ import type { DataHandle } from "../models/model.ts";
 import { isJsonMediaType, isTextContentType } from "./content_type.ts";
 import {
   resourceLoadGuardOf,
-  ResourceTooLargeToLoadError,
+  type TooLargeToLoad,
 } from "./resource_load_guard.ts";
+import { logicalSizeOf } from "./log_content_ref.ts";
+import { readableOrStoredSync } from "./resolved_content.ts";
 import {
   garbageCollectionFromColumn,
   lifecycleFromColumn,
@@ -190,6 +194,13 @@ export function fromRow(
     ((loadAttributes && isJsonMediaType(row.content_type)) ||
       (loadContent && isTextContentType(row.content_type)));
 
+  let tags: Record<string, string> = {};
+  try {
+    tags = JSON.parse(row.tags) as Record<string, string>;
+  } catch {
+    // Invalid tags JSON, use empty
+  }
+
   let rawBytes: Uint8Array | null = null;
   if (needsBytes) {
     const loadGuard = resourceLoadGuardOf(dataRepo);
@@ -199,14 +210,35 @@ export function fromRow(
       dataName: row.data_name,
       version: row.version,
     };
-    loadGuard.assertLoadable(item, row.size);
-    rawBytes = dataRepo.getContentSync(
-      ModelType.create(row.type_normalized),
-      row.model_id,
-      row.data_name,
-      row.version,
+    loadGuard.assertLoadable(
+      item,
+      logicalSizeOf({ size: row.size, tags }) ?? row.size,
     );
-    if (rawBytes !== null) loadGuard.assertLoadable(item, rawBytes.length);
+    const at = {
+      type: ModelType.create(row.type_normalized),
+      modelId: row.model_id,
+      dataName: row.data_name,
+      version: row.version,
+    };
+    rawBytes = readableOrStoredSync(
+      at,
+      () =>
+        dataRepo.getContentSync(at.type, at.modelId, at.dataName, at.version),
+      () =>
+        dataRepo.getStoredContentSync(
+          at.type,
+          at.modelId,
+          at.dataName,
+          at.version,
+        ),
+    );
+    if (rawBytes !== null) {
+      if (loadAttributes && isJsonMediaType(row.content_type)) {
+        loadGuard.assertParsable(item, rawBytes);
+      } else {
+        loadGuard.assertLoadable(item, rawBytes.length);
+      }
+    }
     if (rawBytes === null) {
       onMissingContent?.();
     } else if (
@@ -229,13 +261,6 @@ export function fromRow(
       version: row.version,
     },
   );
-
-  let tags: Record<string, string> = {};
-  try {
-    tags = JSON.parse(row.tags) as Record<string, string>;
-  } catch {
-    // Invalid tags JSON, use empty
-  }
 
   return {
     id: row.id,
@@ -306,14 +331,20 @@ export async function fromData(
       dataName: resolvedName,
       version: resolvedVersion,
     };
-    loadGuard.assertLoadable(item, data.size ?? 0);
+    loadGuard.assertLoadable(item, logicalSizeOf(data) ?? 0);
     rawBytes = await dataRepo.getContent(
       modelType,
       modelId,
       resolvedName,
       resolvedVersion,
     );
-    if (rawBytes !== null) loadGuard.assertLoadable(item, rawBytes.length);
+    if (rawBytes !== null) {
+      if (isJsonMediaType(data.contentType)) {
+        loadGuard.assertParsable(item, rawBytes);
+      } else {
+        loadGuard.assertLoadable(item, rawBytes.length);
+      }
+    }
   }
 
   const resolvedModelName = options.modelName ?? data.tags["modelName"] ?? "";
@@ -365,6 +396,14 @@ export async function fromData(
 }
 
 /**
+ * a step's own record: the marker is set when its content was left unloaded,
+ * and is not a field CEL addresses, as an adapted read refuses the record
+ */
+export type StepResourceRecord = DataRecord & {
+  tooLargeToLoad?: TooLargeToLoad;
+};
+
+/**
  * attributes parse only for application/json since downstream CEL reads
  * attributes.<field>; raw text content is intentionally not eagerly loaded
  */
@@ -374,9 +413,12 @@ export async function fromResourceHandle(
   modelId: string,
   fallbackModelName: string,
   dataRepo: UnifiedDataRepository,
-): Promise<DataRecord> {
+  readContent = true,
+): Promise<StepResourceRecord> {
   let attributes: Record<string, unknown> = {};
-  if (isJsonMediaType(handle.metadata.contentType)) {
+  let tooLargeToLoad: TooLargeToLoad | undefined;
+  // a step never fails on what it wrote; the expression that reads it does
+  if (isJsonMediaType(handle.metadata.contentType) && readContent) {
     const loadGuard = resourceLoadGuardOf(dataRepo);
     const item = {
       modelType: modelType.normalized,
@@ -384,22 +426,33 @@ export async function fromResourceHandle(
       dataName: handle.name,
       version: handle.version,
     };
-    loadGuard.assertLoadable(item, handle.size);
-    try {
-      const content = await dataRepo.getContent(
-        modelType,
-        modelId,
-        handle.name,
-        handle.version,
-      );
-      if (content) {
-        loadGuard.assertLoadable(item, content.length);
-        const text = new TextDecoder().decode(content);
-        attributes = JSON.parse(text) as Record<string, unknown>;
+    let refusal = loadGuard.refusalFor(item, handle.size);
+    if (!refusal) {
+      let content: Uint8Array | null = null;
+      try {
+        content = await dataRepo.getContent(
+          modelType,
+          modelId,
+          handle.name,
+          handle.version,
+        );
+      } catch {
+        // unreadable content leaves the attributes empty
       }
-    } catch (error) {
-      if (error instanceof ResourceTooLargeToLoadError) throw error;
-      // Not valid JSON, skip attributes
+      if (content) refusal = loadGuard.parseRefusalFor(item, content);
+      if (content && !refusal) {
+        try {
+          attributes = JSON.parse(new TextDecoder().decode(content)) as Record<
+            string,
+            unknown
+          >;
+        } catch {
+          // Not valid JSON, skip attributes
+        }
+      }
+    }
+    if (refusal) {
+      tooLargeToLoad = { bytes: refusal.bytes, reason: refusal.reason };
     }
   }
 
@@ -432,6 +485,7 @@ export async function fromResourceHandle(
     jobName: handle.metadata.ownerDefinition.jobName ?? "",
     stepName: handle.metadata.ownerDefinition.stepName ?? "",
     source: handle.metadata.ownerDefinition.source ?? "",
+    ...(tooLargeToLoad ? { tooLargeToLoad } : {}),
   };
 }
 
@@ -454,11 +508,42 @@ export async function fromFileHandle(
       id: handle.dataId,
       version: handle.version,
       createdAt: new Date().toISOString(),
-      path: contentPath,
+      path: isContentRef(handle.tags)
+        ? await readableLogPath(
+          handle,
+          modelType,
+          modelId,
+          dataRepo,
+          contentPath,
+        )
+        : contentPath,
       size: stat.size,
       contentType: handle.metadata.contentType,
     };
   } catch {
     return null;
+  }
+}
+
+/** a log whose output is gone keeps its stored path and warns */
+async function readableLogPath(
+  handle: DataHandle,
+  modelType: ModelType,
+  modelId: string,
+  dataRepo: UnifiedDataRepository,
+  storedPath: string,
+): Promise<string> {
+  try {
+    return await dataRepo.readablePath(
+      modelType,
+      modelId,
+      handle.name,
+      handle.version,
+    );
+  } catch (error) {
+    if (!(error instanceof ContentRefError)) throw error;
+    getLogger(["swamp", "data"])
+      .warn`The path of ${handle.name}@v${handle.version} names its stored log: ${error.message}`;
+    return storedPath;
   }
 }

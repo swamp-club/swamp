@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertNotEquals, assertRejects } from "@std/assert";
+import {
+  assertEquals,
+  assertNotEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { z } from "zod";
 
 import "../src/domain/models/models.ts";
@@ -37,7 +42,6 @@ import { setRemoteStepDispatcher } from "../src/domain/remote/remote_dispatch.ts
 import {
   type DispatchParams,
   type DispatchResult,
-  LEGACY_PLAINTEXT_PROTOCOL_VERSION,
   WorkerMethod,
 } from "../src/domain/remote/protocol.ts";
 import type { ActiveDispatch } from "../src/serve/dispatch_registry.ts";
@@ -153,14 +157,12 @@ async function tryResolve(
   dispatchId: string | undefined,
   vaultName: string,
   secretKey: string,
-  resource?: { name: string; version: number },
 ): Promise<{ value?: unknown; refused?: string }> {
   try {
     const { value } = await o.capabilityService.resolveSecret(workerName, {
       vaultName,
       secretKey,
       ...(dispatchId ? { dispatchId } : {}),
-      ...(resource ? { resource } : {}),
     });
     return { value };
   } catch (error) {
@@ -253,15 +255,7 @@ for (const argumentSource of ["method", "global"] as const) {
           await o.repoContext.definitionRepo.save(type, definition);
 
           const workerName = `w-${crypto.randomUUID().slice(0, 8)}`;
-          // a version 5 worker gets the resolved arguments this test pins; the
-          // reference-only frame a version 6 worker gets is pinned in
-          // remote_secrets_mixed_fleet_test.ts
-          const worker = await connectInMemoryWorker(
-            o,
-            workerName,
-            undefined,
-            LEGACY_PLAINTEXT_PROTOCOL_VERSION,
-          );
+          const worker = await connectInMemoryWorker(o, workerName);
           const seen: Array<{
             methodArgs: Record<string, unknown>;
             globalArgs: Record<string, unknown>;
@@ -313,14 +307,12 @@ for (const argumentSource of ["method", "global"] as const) {
           assertEquals(status, "succeeded", errors.join("\n"));
           assertEquals(seen.length, 1);
 
-          assertEquals(
-            seen[0].methodArgs,
-            argumentSource === "method" ? { value: secret } : {},
-          );
-          assertEquals(
-            seen[0].globalArgs,
-            argumentSource === "global" ? { value: secret } : {},
-          );
+          const sent = argumentSource === "method"
+            ? seen[0].methodArgs
+            : seen[0].globalArgs;
+          assertEquals(typeof sent.value, "string");
+          assertEquals(String(sent.value).startsWith("__SWAMP_VSEC_"), true);
+          assertEquals(JSON.stringify(sent).includes(secret), false);
           assertEquals(seen[0].allowedSecrets, {
             staticRefs: [{ vaultName: BASELINE_VAULT, secretKey: key }],
             hasDynamicRefs: false,
@@ -617,14 +609,7 @@ Deno.test({
 
         const type = registerReaderType(true);
         const workerName = `w-${crypto.randomUUID().slice(0, 8)}`;
-        // claims reach resolveSecret from a version 5 worker; a version 6
-        // worker claims through the load route, which verifies them alike
-        const worker = await connectInMemoryWorker(
-          o,
-          workerName,
-          undefined,
-          LEGACY_PLAINTEXT_PROTOCOL_VERSION,
-        );
+        const worker = await connectInMemoryWorker(o, workerName);
         interface Observed {
           tags: Record<string, string>;
           content: Record<string, unknown>;
@@ -690,17 +675,26 @@ Deno.test({
             );
             const content = JSON.parse(new TextDecoder().decode(bytes!));
             const claim = { name: write.name, version: record.version };
+            const claimValue = async (vaultName: string, key: string) => {
+              try {
+                const values = await client.loadSecrets([{
+                  vaultName,
+                  key,
+                  resource: claim,
+                }]);
+                return { value: [...values.values()][0] };
+              } catch (error) {
+                return {
+                  refused: error instanceof Error
+                    ? error.message
+                    : String(error),
+                };
+              }
+            };
             observed[write.name] = {
               tags: record.tags,
               content,
-              targetClaim: await tryResolve(
-                o,
-                workerName,
-                params.dispatchId,
-                BASELINE_VAULT,
-                target,
-                claim,
-              ),
+              targetClaim: await claimValue(BASELINE_VAULT, target),
               storedClaims: [],
             };
             for (
@@ -710,14 +704,7 @@ Deno.test({
               )
             ) {
               observed[write.name].storedClaims.push(
-                await tryResolve(
-                  o,
-                  workerName,
-                  params.dispatchId,
-                  stored.vaultName,
-                  stored.key,
-                  claim,
-                ),
+                await claimValue(stored.vaultName, stored.key),
               );
             }
           }
@@ -738,10 +725,10 @@ Deno.test({
         assertNotEquals(all.content["a.b"], crafted);
         assertNotEquals(all.content.note, "n");
         for (const name of ["crafted", "crafted-all"]) {
-          assertEquals(observed[name].targetClaim, {
-            refused:
-              `resolveSecret: secret '${target}' is not a tagged sensitive field of resource '${name}' (its sensitive fields do not reference it)`,
-          });
+          assertStringIncludes(
+            observed[name].targetClaim.refused ?? "",
+            "resource_claim_refused",
+          );
         }
         assertEquals(schema.storedClaims, [{ value: crafted }]);
         assertEquals(all.storedClaims, [{ value: crafted }, { value: "n" }]);

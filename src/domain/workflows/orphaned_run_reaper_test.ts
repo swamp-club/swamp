@@ -1473,6 +1473,108 @@ Deno.test("settleInterruptedWorkflowRows: settles rows whose record finished or 
   ]);
 });
 
+Deno.test("settleInterruptedWorkflowRows: closes a row whose record ended, settled before or not", async () => {
+  const run = (status: RunStatus) => makeRun({ status });
+  const cancelled = WorkflowRun.fromData({
+    ...run("cancelled").toData(),
+    tags: { cancel_reason: "stop" },
+  });
+  const succeeded = run("succeeded");
+  const failed = run("failed");
+  const interruptedRow = (id: string, reason: string | null) =>
+    ActiveRun.fromData({
+      ...trackerRow(id, { status: "interrupted" }).toData(),
+      settled: reason !== null,
+      cancelReason: reason,
+    });
+  const closed: unknown[][] = [];
+  const runTracker = {
+    findAll: () => [
+      interruptedRow(cancelled.id, "server_crash"),
+      interruptedRow(succeeded.id, null),
+      interruptedRow(failed.id, "record_settled"),
+    ],
+    markSettled: (id: string) => {
+      throw new Error(`${id} was marked settled, not closed`);
+    },
+    closeWithRecord: (...args: unknown[]) => void closed.push(args),
+  } as unknown as RunTrackerRepository;
+  const { find } = recordFinder(
+    new Map([[NAMED_WORKFLOW, [cancelled, succeeded, failed]]]),
+  );
+
+  assertEquals(await settleInterruptedWorkflowRows(runTracker, find), 3);
+
+  assertEquals(closed, [
+    [cancelled.id, "cancelled", "stop"],
+    [succeeded.id, "completed", undefined],
+    [failed.id, "failed", undefined],
+  ]);
+});
+
+Deno.test("settleInterruptedWorkflowRows: closes a suspended row whose record succeeded or was cancelled, not one that can be retried", async () => {
+  const cancelled = makeRun({ status: "cancelled" });
+  const succeeded = makeRun({ status: "succeeded" });
+  const waiting = makeRun({ status: "suspended" });
+  const failed = makeRun({ status: "failed" });
+  const missingId = crypto.randomUUID();
+  const closed: string[] = [];
+  const runTracker = {
+    findAll: () =>
+      [cancelled.id, succeeded.id, waiting.id, failed.id, missingId].map((id) =>
+        trackerRow(id, { status: "suspended" })
+      ),
+    markSettled: (id: string) => {
+      throw new Error(`${id} was marked settled`);
+    },
+    closeWithRecord: (id: string) => void closed.push(id),
+  } as unknown as RunTrackerRepository;
+  const { find, reads } = recordFinder(
+    new Map([
+      [NAMED_WORKFLOW, [cancelled, succeeded, waiting, failed]],
+      [OTHER_WORKFLOW, []],
+    ]),
+  );
+
+  assertEquals(await settleInterruptedWorkflowRows(runTracker, find), 2);
+
+  assertEquals(closed, [cancelled.id, succeeded.id]);
+  // Suspended rows are never purged, so a missing record must not cost a read
+  // of every workflow at each serve boot.
+  assertEquals(reads.filter((read) => read.startsWith(OTHER_WORKFLOW)), []);
+});
+
+Deno.test("settleInterruptedWorkflowRows: reopens a cancelled or failed row whose record is still suspended, and no other", async () => {
+  const stillSuspended = [
+    makeRun({ status: "suspended" }),
+    makeRun({ status: "suspended" }),
+  ];
+  const cancelled = makeRun({ status: "cancelled" });
+  const running = makeRun();
+  const reopened: string[] = [];
+  const runTracker = {
+    findAll: () => [
+      trackerRow(stillSuspended[0].id, { status: "cancelled" }),
+      trackerRow(stillSuspended[1].id, { status: "failed" }),
+      trackerRow(cancelled.id, { status: "cancelled" }),
+      trackerRow(running.id, { status: "failed" }),
+      trackerRow(crypto.randomUUID(), { status: "cancelled" }),
+    ],
+    reopenSuspended: (id: string) => void reopened.push(id),
+  } as unknown as RunTrackerRepository;
+  const { find, reads } = recordFinder(
+    new Map([
+      [NAMED_WORKFLOW, [...stillSuspended, cancelled, running]],
+      [OTHER_WORKFLOW, []],
+    ]),
+  );
+
+  assertEquals(await settleInterruptedWorkflowRows(runTracker, find), 2);
+
+  assertEquals(reopened, stillSuspended.map((run) => run.id as string));
+  assertEquals(reads.filter((read) => read.startsWith(OTHER_WORKFLOW)), []);
+});
+
 Deno.test("suspendedRunOwnerStillRuns: true only while a live local owner's tracker row still says running", () => {
   const run = makeRun({ pid: 4242, status: "suspended" });
   const alive = liveness();
@@ -1624,4 +1726,67 @@ Deno.test("goneInstanceIds: a row whose pid a later process holds marks its inst
     goneInstanceIds([rowAged(GONE_TTL_MS, { pid: 1 })], reused).size,
     0,
   );
+});
+
+Deno.test("cancelOrphanedMethodRuns: a run whose behavior lock another process holds is deferred, unsaved; one settled meanwhile is left as it is", async () => {
+  const held = methodRow();
+  const settledMeanwhile = methodRow();
+  const outputs = [runningOutput(held), runningOutput(settledMeanwhile)];
+  const saved: string[] = [];
+  const outputRepo: MethodRunOutputs = {
+    findByIds: (_type, _method, ids) =>
+      Promise.resolve(
+        new Map(outputs.filter((o) => ids.has(o.id)).map((o) => [o.id, o])),
+      ),
+    save: (_type, _method, output) => {
+      saved.push(output.id);
+      return Promise.resolve();
+    },
+  };
+  let calls = 0;
+  let released = 0;
+  const { closed, deferred, failed } = await cancelOrphanedMethodRuns(
+    outputRepo,
+    [held, settledMeanwhile],
+    "stopped",
+    () => {
+      // the first run's behavior is held elsewhere
+      if (calls++ === 0) return Promise.resolve(null);
+      // another checkout settled the second after the canceller first read it
+      outputs[1].markSucceeded();
+      return Promise.resolve({
+        release: () => {
+          released++;
+          return Promise.resolve();
+        },
+      });
+    },
+  );
+  assertEquals(deferred.map((r) => r.id), [held.id]);
+  assertEquals(failed, []);
+  assertEquals(saved, [], "nothing is overwritten");
+  assertEquals(outputs[0].status, "running", "the deferred run stays running");
+  assertEquals(closed.map((r) => r.id), [settledMeanwhile.id]);
+  assertEquals(released, 1);
+});
+
+Deno.test("reapOrphanedWorkflowRuns: a suspended run it is given is interrupted and stamped, its cut-off step unknown", async () => {
+  const data = makeRun({ instanceId: "serve-a" }).toData();
+  data.status = "suspended";
+  data.jobs[0].steps[0].status = "failed";
+  data.jobs[0].steps[0].stoppedByAbort = true;
+  const run = WorkflowRun.fromData(data);
+
+  const result = await reapOrphanedWorkflowRuns(
+    [{ run, workflowId: WORKFLOW_ID }],
+    () => Promise.resolve(),
+    noStepStarts,
+    () => ({ status: "interrupted" }),
+    unexpectedPidCheck,
+  );
+
+  assertEquals(result.reaped, 1);
+  assertEquals(run.status, "interrupted");
+  assertEquals(run.unknownSteps(), ["step1"]);
+  assertEquals(run.continuableSince !== undefined, true);
 });

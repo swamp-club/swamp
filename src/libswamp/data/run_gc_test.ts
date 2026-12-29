@@ -20,6 +20,7 @@
 import { assert, assertEquals } from "@std/assert";
 import {
   runGc,
+  type RunGcData,
   type RunGcDeps,
   runGcInputFromPolicy,
   runGcPreview,
@@ -36,6 +37,8 @@ import { Workflow } from "../../domain/workflows/workflow.ts";
 import { Job } from "../../domain/workflows/job.ts";
 import { Step } from "../../domain/workflows/step.ts";
 import { StepTask } from "../../domain/workflows/step_task.ts";
+import { RunRetentionOverrides } from "../../domain/retention/run_retention.ts";
+import type { WorkflowId } from "../../domain/workflows/workflow_id.ts";
 
 function createMockCtx() {
   return createLibSwampContext({ logger: getLogger(["test"]) });
@@ -165,7 +168,12 @@ Deno.test("runGcInputFromPolicy: uses configured retention unless overridden", (
   );
   assertEquals(
     runGcInputFromPolicy(false, { workflowRuns: "2w", outputs: "1d" }, 3),
-    { dryRun: false, workflowRunRetentionDays: 3, outputRetentionDays: 3 },
+    {
+      dryRun: false,
+      workflowRunRetentionDays: 3,
+      outputRetentionDays: 3,
+      oneOffRetention: true,
+    },
   );
 });
 
@@ -195,7 +203,12 @@ Deno.test("runGcInputFromPolicy: the override wins over kind keys and retention,
       { retention: "1w", workflowRuns: "2w", evaluatedSnapshots: "3d" },
       5,
     ),
-    { dryRun: true, workflowRunRetentionDays: 5, outputRetentionDays: 5 },
+    {
+      dryRun: true,
+      workflowRunRetentionDays: 5,
+      outputRetentionDays: 5,
+      oneOffRetention: true,
+    },
   );
   assertEquals(
     runGcInputFromPolicy(false, {
@@ -582,4 +595,103 @@ Deno.test("runGc: a failed lock release keeps the batch's removals and goes on t
       assertEquals(await pathExists(path), false);
     }
   });
+});
+
+function capturingDeps(
+  overrides?: () => Promise<RunRetentionOverrides>,
+): { deps: RunGcDeps; captured: Parameters<RunGcDeps["gcAll"]>[0][] } {
+  const captured: Parameters<RunGcDeps["gcAll"]>[0][] = [];
+  return {
+    captured,
+    deps: {
+      gcAll: (options) => {
+        captured.push(options);
+        return Promise.resolve({
+          workflowRunsDeleted: 0,
+          workflowRunBytesReclaimed: 0,
+          outputsDeleted: 0,
+          outputBytesReclaimed: 0,
+          snapshotsDeleted: 0,
+          snapshotBytesReclaimed: 0,
+          dryRun: false,
+          more: false,
+        });
+      },
+      ...(overrides === undefined ? {} : { loadRunOverrides: overrides }),
+      collectAutoDefinitions: () =>
+        Promise.resolve([{ name: "idle", type: "command/shell" }]),
+    },
+  };
+}
+
+Deno.test("runGc: each workflow's own retention sets its cutoff, others keep the run retention", async () => {
+  const { deps, captured } = capturingDeps(() =>
+    Promise.resolve(
+      RunRetentionOverrides.from([
+        { workflowId: "target", garbageCollection: "14d" },
+      ]),
+    )
+  );
+  for await (
+    const _ of runGc(createMockCtx(), deps, {
+      dryRun: true,
+      workflowRunRetentionDays: 30,
+    })
+  ) {
+    // consume
+  }
+  const cutoffFor = captured[0].scope?.cutoffFor;
+  assert(cutoffFor);
+  const day = 24 * 60 * 60 * 1000;
+  const target = Date.now() - cutoffFor("target" as WorkflowId)!.getTime();
+  const other = Date.now() - cutoffFor("other" as WorkflowId)!.getTime();
+  assert(Math.abs(target - 14 * day) < 60_000);
+  assert(Math.abs(other - 30 * day) < 60_000);
+  assertEquals(captured[0].scope?.workflowIds, undefined);
+});
+
+Deno.test("runGc: a one-off --older-than applies to every workflow, overrides included", async () => {
+  let loaded = false;
+  const { deps, captured } = capturingDeps(() => {
+    loaded = true;
+    return Promise.resolve(RunRetentionOverrides.none());
+  });
+  for await (
+    const _ of runGc(
+      createMockCtx(),
+      deps,
+      runGcInputFromPolicy(true, { workflowRuns: "30d" }, 7),
+    )
+  ) {
+    // consume
+  }
+  assertEquals(loaded, false);
+  assertEquals(captured[0].scope, undefined);
+  assertEquals(captured[0].workflowRunRetentionDays, 7);
+});
+
+Deno.test("runGc: a workflow scope collects only its runs and reports it, removing no auto-definition", async () => {
+  const { deps, captured } = capturingDeps();
+  let data: RunGcData | undefined;
+  for await (
+    const event of runGc(createMockCtx(), deps, {
+      dryRun: false,
+      autoDefinitionRetentionDays: 1,
+      workflow: { id: "target-id", name: "target" },
+    })
+  ) {
+    if (event.kind === "completed") data = event.data;
+  }
+  assertEquals(captured[0].scope?.workflowIds, new Set(["target-id"]));
+  assertEquals(data?.workflow, "target");
+  assertEquals(data?.autoDefinitionsDeleted, 0);
+});
+
+Deno.test("runGcPreview: names the workflow it is limited to", async () => {
+  const { deps } = capturingDeps();
+  const preview = await runGcPreview(createMockCtx(), deps, {
+    dryRun: true,
+    workflow: { id: "target-id", name: "target" },
+  });
+  assertEquals(preview.workflow, "target");
 });

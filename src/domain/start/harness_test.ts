@@ -23,6 +23,7 @@ import {
   findHarness,
   type HarnessDefinition,
   HARNESSES,
+  IN_PAGE_LAUNCH_LINE,
   launchPrompt,
   ownAgentPrompt,
   pickBinaryPath,
@@ -479,4 +480,38 @@ Deno.test("planHarnessLaunch: harnesses without a sandbox flag ignore writable r
       assertEquals(withRoots.fallbackArgs, without.fallbackArgs, h.id);
     }
   }
+});
+
+Deno.test("launchPrompt: says the page only for a swampify task in the page", () => {
+  assertEquals(
+    launchPrompt(BRIEF, "swampify", true),
+    `Read ${BRIEF} and use the swampify skill. ${IN_PAGE_LAUNCH_LINE}`,
+  );
+  assertEquals(
+    launchPrompt(BRIEF, "swampify"),
+    `Read ${BRIEF} and use the swampify skill.`,
+  );
+  assertEquals(
+    launchPrompt(BRIEF, "task", true),
+    `Read ${BRIEF} and use the swamp-getting-started skill.`,
+  );
+});
+
+Deno.test("planHarnessLaunch: an in-page swampify launch carries the page line", () => {
+  const spec = planHarnessLaunch(
+    HARNESSES.find((h) => h.id === "claude")!,
+    "claude",
+    WS,
+    "linux",
+    "task",
+    BRIEF,
+    "swampify",
+    undefined,
+    [],
+    true,
+  );
+  assertEquals(
+    spec.args.some((a) => a.endsWith(IN_PAGE_LAUNCH_LINE)),
+    true,
+  );
 });

@@ -17,6 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { isGuidedFlowEnabled } from "../../domain/start/guided_flow_gate.ts";
+import { showNextStepOnce } from "../next_step_hints.ts";
+import { VaultPutReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
@@ -41,7 +44,9 @@ import {
   requireInitializedRepoUnlocked,
 } from "../repo_context.ts";
 import { UserError } from "../../domain/errors.ts";
+import { vaultPreviewError } from "./vault_preview_error.ts";
 import {
+  MultilineSecretError,
   readSecretFromTty,
   readStdin,
 } from "../../infrastructure/io/stdin_reader.ts";
@@ -103,19 +108,129 @@ export function resolveKeyValue(
     const value = hasInternalNewlines
       ? stdinContent
       : stdinContent.replace(/\n$/, "");
+    // An unset variable piped with echo arrives as a lone newline; storing "" would fail far from here.
+    if (value.length === 0) {
+      return {
+        error:
+          `The value read from stdin for ${key} is empty, so nothing was stored.\n` +
+          `Check that the command or variable you piped from produced the secret, ` +
+          `or pass ${key}= to store an empty value on purpose.\n\n` +
+          usageLines(argument),
+      };
+    }
     return { key, value };
   }
 
   return {
-    error: `Invalid argument format: ${argument}\n\n` +
-      `Provide the value as a separate argument, inline, or via stdin:\n` +
-      `  swamp vault put <vault> ${argument} <value>\n` +
-      `  swamp vault put <vault> ${argument}=<value>\n` +
-      `  echo "<value>" | swamp vault put <vault> ${argument}`,
+    error: `Invalid argument format: ${argument}\n\n` + usageLines(argument),
   };
 }
 
+function usageLines(argument: string): string {
+  return `Provide the value as a separate argument, inline, or via stdin:\n` +
+    `  swamp vault put <vault> ${argument} <value>\n` +
+    `  swamp vault put <vault> ${argument}=<value>\n` +
+    `  echo "<value>" | swamp vault put <vault> ${argument}`;
+}
+
 import { promptConfirmation } from "../prompt_helpers.ts";
+import { writeHeldOutput } from "../committed_output.ts";
+
+export interface SecretPromptIO {
+  readHidden: (
+    prompt: string,
+    options: { mask: boolean },
+  ) => Promise<string>;
+}
+
+const terminalSecretPrompt: SecretPromptIO = {
+  readHidden: (prompt, options) => {
+    writeHeldOutput();
+    return readSecretFromTty(prompt, options);
+  },
+};
+
+function overwriteQuestion(vaultName: string, key: string): string {
+  return `Secret '${key}' already exists in vault '${vaultName}'. Overwrite?`;
+}
+
+/** Returns null when the user declines to overwrite or cancels. */
+export async function promptForSecretValue(
+  request: { vaultName: string; key: string; confirmOverwrite: boolean },
+  io: SecretPromptIO = terminalSecretPrompt,
+): Promise<string | null> {
+  try {
+    // Asked before the value, or the rest of a multi-line paste would answer it.
+    if (request.confirmOverwrite && !(await confirmOverwrite(request, io))) {
+      return null;
+    }
+    return await readValue(request, io);
+  } catch (err) {
+    if (err instanceof Error && err.message === "Cancelled.") return null;
+    throw err;
+  }
+}
+
+/** Reads the answer without echo, because a secret may be pasted too early. */
+async function confirmOverwrite(
+  { vaultName, key }: { vaultName: string; key: string },
+  io: SecretPromptIO,
+): Promise<boolean> {
+  let answer: string | undefined;
+  try {
+    answer = await io.readHidden(
+      `${overwriteQuestion(vaultName, key)} [y/N] (answer is hidden) `,
+      { mask: false },
+    );
+  } catch (err) {
+    if (!(err instanceof MultilineSecretError)) throw err;
+  }
+  switch (answer?.trim().toLowerCase()) {
+    case "y":
+    case "yes":
+      return true;
+    case "":
+    case "n":
+    case "no":
+      return false;
+    default:
+      throw new UserError(
+        `The answer was neither yes nor no, so ${key} was not changed.\n` +
+          `Run the command again, answer y, then enter the value when asked for it.`,
+      );
+  }
+}
+
+async function readValue(
+  { vaultName, key, confirmOverwrite }: {
+    vaultName: string;
+    key: string;
+    confirmOverwrite: boolean;
+  },
+  io: SecretPromptIO,
+): Promise<string> {
+  let value: string;
+  try {
+    value = await io.readHidden(`Enter value for ${key}: `, {
+      mask: true,
+    });
+  } catch (err) {
+    if (!(err instanceof MultilineSecretError)) throw err;
+    throw new UserError(
+      `The value for ${key} has more than one line, so nothing was stored.\n` +
+        `Pipe a multi-line value from a file instead:\n` +
+        `  cat <file> | swamp vault put ${vaultName} ${key}` +
+        (confirmOverwrite ? " --yes" : ""),
+    );
+  }
+  if (value.length === 0) {
+    throw new UserError(
+      `No value was entered for ${key}, so nothing was stored.\n` +
+        `Run the command again, or pass ${key}= to store an empty value on purpose.`,
+    );
+  }
+  return value;
+}
 
 // Reads stdin only when neither argument form supplied a value, and never prompts.
 export async function resolveRemoteKeyValue(
@@ -158,7 +273,7 @@ The value can be provided in several ways:
   - As a third argument:   swamp vault put <vault> <key> <value>
   - Inline with KEY=VALUE: swamp vault put <vault> KEY=VALUE
   - Piped via stdin:       echo "val" | swamp vault put <vault> <key>
-  - Interactive prompt:    swamp vault put <vault> <key>  (prompts with hidden input)
+  - Interactive prompt:    swamp vault put <vault> <key>  (shows an asterisk per character)
 
 Piping via stdin is recommended for scripts and CI to avoid exposing secrets in the process argument list.
 
@@ -178,7 +293,7 @@ With --server, pipe the value on stdin to keep it out of the process argument li
       "printf '%s' \"$SECRET\" | swamp vault put my-vault API_KEY --server wss://swamp.example.com --force",
     )
     .example(
-      "Interactive prompt (value is hidden)",
+      "Interactive prompt (value shows as asterisks)",
       "swamp vault put my-vault API_KEY",
     )
     .example(
@@ -301,6 +416,7 @@ With --server, pipe the value on stdin to keep it out of the process argument li
           labels: parseLabels(options.label as string[] | undefined),
         },
       },
+      VaultPutReplySchema,
     );
     const renderer = createVaultPutRenderer(cliCtx.outputMode);
     const handlers = renderer.handlers();
@@ -353,16 +469,15 @@ With --server, pipe the value on stdin to keep it out of the process argument li
     try {
       preview = await vaultPutPreview(ctx, deps, vaultName, key);
     } catch (error) {
-      if ("code" in (error as Record<string, unknown>)) {
-        throw new UserError((error as { message: string }).message);
-      }
-      throw error;
+      throw vaultPreviewError(error);
     }
 
     // Phase 2: Resolve the secret value.
     // Priority: explicit value arg > KEY=VALUE format > stdin > interactive prompt.
     let value: string;
     let stdinContent: string | null = null;
+    let mustConfirmOverwrite = preview.secretExists &&
+      cliCtx.outputMode === "log" && !skipsOverwriteConfirmation(options);
 
     if (valueArg !== undefined) {
       value = valueArg;
@@ -372,21 +487,24 @@ With --server, pipe the value on stdin to keep it out of the process argument li
         value = parsed.value;
       } else if (!isStdinTty()) {
         stdinContent = await readStdin();
-        const resolved = resolveKeyValue(keyOrKeyValue, stdinContent);
+        // Stdin is not a TTY here, so null means the pipe gave no bytes.
+        const resolved = resolveKeyValue(keyOrKeyValue, stdinContent ?? "");
         if ("error" in resolved) {
           throw new UserError(resolved.error);
         }
         value = resolved.value;
       } else if (cliCtx.outputMode === "log") {
-        try {
-          value = await readSecretFromTty(`Enter value for ${key}: `);
-        } catch (err) {
-          if (err instanceof Error && err.message === "Cancelled.") {
-            renderVaultPutCancelled(cliCtx.outputMode);
-            return;
-          }
-          throw err;
+        const prompted = await promptForSecretValue({
+          vaultName,
+          key,
+          confirmOverwrite: mustConfirmOverwrite,
+        });
+        if (prompted === null) {
+          renderVaultPutCancelled(cliCtx.outputMode);
+          return;
         }
+        value = prompted;
+        mustConfirmOverwrite = false;
       } else {
         const resolved = resolveKeyValue(keyOrKeyValue, null);
         if ("error" in resolved) {
@@ -396,10 +514,7 @@ With --server, pipe the value on stdin to keep it out of the process argument li
       }
     }
 
-    if (
-      preview.secretExists && cliCtx.outputMode === "log" &&
-      !skipsOverwriteConfirmation(options)
-    ) {
+    if (mustConfirmOverwrite) {
       if (stdinContent !== null) {
         throw new UserError(
           `Secret '${key}' already exists in vault '${vaultName}'.\n` +
@@ -407,7 +522,7 @@ With --server, pipe the value on stdin to keep it out of the process argument li
         );
       }
       const confirmed = await promptConfirmation(
-        `Secret '${key}' already exists in vault '${vaultName}'. Overwrite?`,
+        overwriteQuestion(vaultName, key),
       );
       if (!confirmed) {
         renderVaultPutCancelled(cliCtx.outputMode);
@@ -429,6 +544,15 @@ With --server, pipe the value on stdin to keep it out of the process argument li
       }),
       renderer.handlers(),
     );
+    if (
+      !Deno.exitCode && isGuidedFlowEnabled((name) => Deno.env.get(name))
+    ) {
+      await showNextStepOnce("vault_put", {
+        interactive: Deno.stdout.isTerminal(),
+        logMode: cliCtx.outputMode === "log",
+        quiet: cliCtx.verbosity === "quiet",
+      });
+    }
 
     cliCtx.logger.debug("Vault put command completed");
   } finally {

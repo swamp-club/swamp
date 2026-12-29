@@ -73,13 +73,7 @@ export class AuthVerificationRepository {
     const fromEnv = this.loadFromSigninToken();
     const fromFile = await this.loadFromFile();
     if (fromEnv) {
-      // a signin token carries no public key, so lend it the keys cached from
-      // the last whoami, trusted like the file proof's, so a token signed after
-      // a rotation still verifies; the embedded key is the fallback
-      candidates.push({
-        source: "signin_token",
-        verification: { ...fromEnv, publicKeys: fromFile?.publicKeys ?? [] },
-      });
+      candidates.push({ source: "signin_token", verification: fromEnv });
     }
     if (fromFile) candidates.push({ source: "file", verification: fromFile });
     return candidates;

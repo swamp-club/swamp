@@ -43,6 +43,8 @@ const recordOrExpression = z.union([
   z.string().regex(EXPRESSION_PATTERN),
 ]).optional();
 
+const definitionTagsField = z.record(z.string(), z.string()).optional();
+
 export const AssertSeveritySchema = z.enum(["low", "medium", "high"]);
 export type AssertSeverity = z.infer<typeof AssertSeveritySchema>;
 
@@ -54,6 +56,7 @@ export const ModelMethodTaskRawSchema = z.object({
   methodName: z.string().min(1),
   inputs: recordOrExpression,
   globalArgs: recordOrExpression,
+  definitionTags: definitionTagsField,
 });
 
 /**
@@ -68,6 +71,7 @@ export const BehaviorTaskDocSchema = z.object({
   methodName: z.string().min(1),
   inputs: recordOrExpression,
   globalArgs: recordOrExpression,
+  definitionTags: definitionTagsField,
 });
 
 const StepTaskRawSchema = z.discriminatedUnion("type", [
@@ -99,11 +103,29 @@ const StepTaskRawSchema = z.discriminatedUnion("type", [
       isWaitKey,
       `A wait_for_signal key must be ${WAIT_KEY_FORM}. It takes no expression.`,
     ).optional(),
+    // names the workflow input whose value each run holds the key for
+    scope: z.string().min(1).refine(
+      (name) => !name.includes("${{"),
+      "A wait_for_signal scope is the name of a workflow input. It takes no expression.",
+    ).optional(),
     // bounded because the signal is held with no run behind it
     acceptEarly: z.number().positive().max(SIGNAL_ACCEPT_EARLY_MAX_SECONDS)
       .optional(),
   }),
 ]);
+
+/** read from the schemas, so a field added to a task type is never unknown */
+export const STEP_TASK_KEYS: Readonly<Record<string, readonly string[]>> =
+  Object.freeze(Object.fromEntries([
+    ...StepTaskRawSchema.options.map((option) => [
+      option.shape.type.value,
+      Object.freeze(Object.keys(option.shape)),
+    ]),
+    [
+      BEHAVIOR_STEP_TASK_TYPE,
+      Object.freeze(Object.keys(BehaviorTaskDocSchema.shape)),
+    ],
+  ]));
 
 const MODEL_SPECIFIC_KEYS: readonly string[] = Object.values(
   BEHAVIOR_STEP_TASK_FIELDS,
@@ -165,6 +187,10 @@ function behaviorTaskRefusal(d: Record<string, unknown>): string | undefined {
     return `globalArgs is only valid with direct type execution (behaviorType + behaviorName). ` +
       `For existing definitions, set global arguments in the definition YAML instead.`;
   }
+  if (d.definitionTags !== undefined && !hasDirect) {
+    return `definitionTags is only valid with direct type execution (behaviorType + behaviorName). ` +
+      `For existing definitions, set tags in the definition YAML instead.`;
+  }
   return undefined;
 }
 
@@ -198,6 +224,10 @@ function stepTaskRefusal(input: unknown): string | undefined {
       if (d.acceptEarly !== undefined && d.key === undefined) {
         return `A wait_for_signal step that sets acceptEarly must declare a key: ` +
           `a signal that arrives before the wait opens is held under the key.`;
+      }
+      if (d.scope !== undefined && d.key === undefined) {
+        return `A wait_for_signal step that sets scope must declare a key: ` +
+          `the scope says which run holds the key.`;
       }
       const schema = d.schema;
       // the flat bare-map form of an inputs schema is ambiguous with the
@@ -237,9 +267,31 @@ function stepTaskRefusal(input: unknown): string | undefined {
         return `globalArgs is only valid with direct type execution (modelType + modelName). ` +
           `For existing definitions, set global arguments in the definition YAML instead.`;
       }
+      if (d.definitionTags !== undefined && !hasDirect) {
+        return `definitionTags is only valid with direct type execution (modelType + modelName). ` +
+          `For existing definitions, set tags in the definition YAML instead.`;
+      }
     }
   }
   return undefined;
+}
+
+/** YAML and evaluated expressions give numbers and booleans, which a tag holds as text */
+function definitionTagsAsText(task: unknown): unknown {
+  if (!task || typeof task !== "object" || Array.isArray(task)) return task;
+  const tags = (task as Record<string, unknown>).definitionTags;
+  if (!tags || typeof tags !== "object" || Array.isArray(tags)) return task;
+  return {
+    ...task,
+    definitionTags: Object.fromEntries(
+      Object.entries(tags).map(([key, value]) => [
+        key,
+        typeof value === "number" || typeof value === "boolean"
+          ? String(value)
+          : value,
+      ]),
+    ),
+  };
 }
 
 export const StepTaskSchema = z.preprocess((input, ctx) => {
@@ -248,7 +300,7 @@ export const StepTaskSchema = z.preprocess((input, ctx) => {
     ctx.addIssue({ code: "custom", message: refusal, input });
     return input;
   }
-  return normalizeBehaviorTask(input);
+  return definitionTagsAsText(normalizeBehaviorTask(input));
 }, StepTaskRawSchema);
 
 export type StepTaskData = z.infer<typeof StepTaskRawSchema>;
@@ -259,6 +311,11 @@ export class StepTask {
   static fromData(data: StepTaskData): StepTask {
     const validated = StepTaskSchema.parse(data);
     return new StepTask(validated);
+  }
+
+  /** Workflow.fromSnapshot only: the data already passed StepTaskSchema */
+  static fromValidData(data: StepTaskData): StepTask {
+    return new StepTask(data);
   }
 
   static modelMethod(
@@ -288,6 +345,7 @@ export class StepTask {
     methodName: string,
     inputs?: Record<string, unknown>,
     globalArgs?: Record<string, unknown>,
+    definitionTags?: Record<string, string>,
   ): StepTask {
     return new StepTask({
       type: "model_method",
@@ -296,6 +354,7 @@ export class StepTask {
       methodName,
       inputs,
       globalArgs,
+      ...(definitionTags ? { definitionTags } : {}),
     });
   }
 
@@ -339,6 +398,7 @@ export class StepTask {
     schema: InputsSchema,
     key?: string,
     acceptEarly?: number,
+    scope?: string,
   ): StepTask {
     // parsed so the schema's keys are in the order a loaded task has them and
     // equals() compares the two alike
@@ -347,6 +407,7 @@ export class StepTask {
       timeout,
       schema,
       ...(key !== undefined ? { key } : {}),
+      ...(scope !== undefined ? { scope } : {}),
       ...(acceptEarly !== undefined ? { acceptEarly } : {}),
     });
   }

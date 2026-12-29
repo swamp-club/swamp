@@ -53,7 +53,10 @@ import {
   contextHook,
   unitOptions,
 } from "../src/infrastructure/datastore_v3/commit_log_test_helpers.ts";
-import type { CommitSink } from "../src/infrastructure/datastore_v3/commit_log_unit_of_work.ts";
+import {
+  type CommitSink,
+  createCommitLogUnitOfWork,
+} from "../src/infrastructure/datastore_v3/commit_log_unit_of_work.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import {
   registerManagedConfig,
@@ -63,6 +66,7 @@ import {
   runInUnitOfWork,
   stageTyped,
 } from "../src/infrastructure/persistence/unit_of_work_scope.ts";
+import { directAppenders } from "../src/infrastructure/persistence/unit_of_work_binding.ts";
 import { recordingUnitOfWork } from "../src/infrastructure/persistence/test_helpers/staged_change_helpers.ts";
 import { YamlDefinitionRepository } from "../src/infrastructure/persistence/yaml_definition_repository.ts";
 import { YamlEvaluatedDefinitionRepository } from "../src/infrastructure/persistence/yaml_evaluated_definition_repository.ts";
@@ -160,14 +164,18 @@ class ConfigWriter {
   }
 
   run<T>(fn: () => Promise<T>, sink: CommitSink = this.env.store): Promise<T> {
-    return runInCommitLogRoot(
-      { markDirty: this.hook },
-      unitOptions(sink, this.env.storage, {
-        namespace: this.namespace,
-        signal: AbortSignal.timeout(60_000),
-      }),
-      fn,
-    );
+    const options = unitOptions(sink, this.env.storage, {
+      namespace: this.namespace,
+      signal: AbortSignal.timeout(60_000),
+    });
+    // a save that gives a new name commits it on its own, as an engine lets it
+    directAppenders.register(this.hook, async (changes) => {
+      const unit = createCommitLogUnitOfWork(this.hook, options);
+      await unit.stageOps(changes);
+      await unit.commit();
+      return true;
+    });
+    return runInCommitLogRoot({ markDirty: this.hook }, options, fn);
   }
 }
 

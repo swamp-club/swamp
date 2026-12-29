@@ -24,8 +24,10 @@ import {
   checkPrincipalRate,
   failedAttemptKey,
   limitFailedAttempts,
+  type RateCheck,
 } from "./rate_limiter.ts";
 import { resolveDashboardSessionForOrigin } from "./dashboard_session_handler.ts";
+import { type NotReadyCause, notReadyResponse } from "./serve_admission.ts";
 import type {
   DashboardSession,
   DashboardSessionStore,
@@ -34,6 +36,7 @@ import {
   extractDashboardSessionId,
   type ServerTokenAuthResult,
   shouldInvalidateDashboardSession,
+  tokenRefusedFailure,
 } from "./token_auth.ts";
 
 /** The principal an unauthenticated server (`--auth-mode none`) stamps. */
@@ -49,11 +52,16 @@ export interface HttpCallerAuthDeps {
   readonly now?: () => number;
   /** the per-principal request rate; on unless false */
   readonly limitPrincipalRate?: boolean;
+  /** which bucket a route spends; the general one when absent */
+  readonly principalRate?: RateCheck;
   /**
    * accepts the dashboard's session cookie from the exact origin that created
    * it; absent, only a bearer token is accepted
    */
   readonly dashboardSession?: HttpCallerSessionAuth;
+  /** false while this node cannot check a credential yet; absent, it can */
+  readonly authorizes?: () => boolean;
+  readonly notReadyCause?: () => NotReadyCause;
 }
 
 export interface HttpCallerSessionAuth {
@@ -92,9 +100,19 @@ export async function authenticateHttpCaller(
 ): Promise<HttpCaller | Response> {
   if (deps.authMode === "none") {
     return {
-      access: { principal: null, collectives: [], groups: [], sourceIp },
+      access: {
+        principal: null,
+        collectives: [],
+        groups: [],
+        sourceIp,
+        agent: undefined,
+      },
       principal: ANONYMOUS_PRINCIPAL,
     };
+  }
+  // before any credential is read, so the answer is the same for every token
+  if (deps.authorizes?.() === false) {
+    return notReadyResponse(deps.notReadyCause?.());
   }
   const token = bearerToken(req);
   if (token === null) {
@@ -122,7 +140,7 @@ export async function authenticateHttpCaller(
   if (!auth.ok) {
     const ipBurst = checkIpBurst(sourceIp);
     if (!ipBurst.allowed) return tooManyRequests(ipBurst.retryAfterSeconds);
-    return httpFailure(401, "unauthorized", `Unauthorized: ${auth.reason}`);
+    return tokenRefusedFailure();
   }
   return authenticatedCaller(auth, sourceIp, deps);
 }
@@ -173,7 +191,7 @@ async function authenticateSessionCaller(
     }
     const ipBurst = checkIpBurst(sourceIp);
     if (!ipBurst.allowed) return tooManyRequests(ipBurst.retryAfterSeconds);
-    return httpFailure(401, "unauthorized", `Unauthorized: ${auth.reason}`);
+    return tokenRefusedFailure();
   }
   return authenticatedCaller(auth, sourceIp, deps);
 }
@@ -184,7 +202,10 @@ function authenticatedCaller(
   deps: HttpCallerAuthDeps,
 ): HttpCaller | Response {
   if (deps.limitPrincipalRate !== false) {
-    const rate = checkPrincipalRate(auth.principalId, deps.now?.());
+    const rate = (deps.principalRate ?? checkPrincipalRate)(
+      auth.principalId,
+      deps.now?.(),
+    );
     if (!rate.allowed) return tooManyRequests(rate.retryAfterSeconds);
   }
   return {
@@ -196,6 +217,7 @@ function authenticatedCaller(
       loginIdentity: auth.oauthIdentity,
       client: auth.client,
       delegation: auth.delegation,
+      agent: undefined,
     },
     principal: auth.principalId,
     token: {

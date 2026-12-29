@@ -1,6 +1,6 @@
 ---
 audience: maintainer, operator
-last-verified: 2026-10-22 @ uncommitted
+last-verified: 2026-12-01 @ uncommitted
 ---
 
 # swamp vaults
@@ -917,7 +917,9 @@ config `auto_generate: true` and sets `defaultVault: default`
 sensitive outputs work in a new repo without setup. No key exists until the
 first secret is written. `--no-vault` skips it. A `--force` reinit keeps an
 existing vault named `default`, whatever its type, and the `defaultVault`
-already recorded. `repo upgrade` never adds it to existing repos.
+already recorded. With `managedConfig: true` a `--force` reinit sets up no
+vault, since the vault configs live in the datastore's config tier.
+`repo upgrade` never adds it to existing repos.
 `swamp vault remove` refuses whichever vault `defaultVault` names.
 
 The config is committed, but the key and secrets live under
@@ -1289,7 +1291,9 @@ arguments. For a sensitive argument field, the framework:
 1. Registers every resolved value of the field with `SecretRedactor` before the
    method runs, which scrubs them from the per-run log file.
 2. Applies the redactor when writing result resource attributes, so the values
-   are scrubbed even if the extension behavior writes them there. The vault
+   are scrubbed even if the extension behavior writes them there. A vault value
+   passed to an unmarked argument is not (see
+   [Expression Security](#expression-security)). The vault
    references swamp writes for the resource's own sensitive fields are left as
    written, since their keys can embed such a value through the instance name.
    Redaction works node by node on the resource's JSON structure, so the stored
@@ -1518,11 +1522,40 @@ Implementation: `src/domain/vaults/run_vault_access.ts`,
 
 ### Expression Security
 
-- Secrets resolved via `vault.get()` are redacted from stdout/stderr, log files
-  and saved data artifacts.
 - The `SecretRedactor` replaces secret values with `***`.
+- Every value resolved via `vault.get()` is masked in what a run shows:
+  stdout/stderr, logs, errors, run records and exported traces.
+- The resource data a method writes masks only the values that are marked
+  secret (`SecretRedactor.addSecret`): one passed to an argument whose schema
+  marks it `sensitive`, and one read from a stored sensitive field. A vault holds
+  settings as well as secrets, and a mask in stored data would rewrite field
+  names, numbers and identifiers that later runs act on. So a value at an
+  unmarked position is stored as the method wrote it
+  (`SecretRedactor.addShownSecret`). `markedSecretReferences`
+  (`src/domain/models/marked_secret_references.ts`) decides this from the
+  sentinels, before any value is read. A reference at both a marked and an
+  unmarked position is marked, and so is one that supplies a whole value whose
+  schema has a sensitive field somewhere inside.
+- A marked value is masked in all stored data for the rest of the run, in names
+  and numbers too, so a marked user name such as `admin` can still change other
+  data or fail a write.
+- `command/shell` arguments are not marked, but a command prints what it is
+  given. It masks every vault value in its own `run` and `env` in the result and
+  log it stores, and nowhere else.
 - The redactor is passed through `MethodContext`, so every behavior
   implementation can use it.
+- A value a method reads itself with `context.vaultService.get` is treated as an
+  unmarked argument is: masked in what the run shows, kept in stored data. It is
+  registered with the redactor before the method receives it, and the redactor
+  lasts for the run, so a workflow's later steps show it masked too.
+- A plain field or map key that stores an unmarked vault value raises
+  `vault_value_stored_warning` once per spec and method run, naming the field.
+  Marking the field `sensitive` moves the value into a vault; marking the
+  argument `sensitive` masks it.
+- A worker follows the same rules. Serve decides which references are marked,
+  from its own schemas.
+- The redactor ignores values under three characters, and does not recognise a
+  value the method has transformed, such as its base64 form.
 - Expression evaluation errors do not expose secret values.
 
 ## Vault Migration
@@ -1593,6 +1626,29 @@ editing the factory:
 - Invalid vault names or missing configurations
 - Malformed provider-specific settings
 - Authentication credential issues
+- A vault that is configured but could not be loaded. Operations on it fail with
+  a `VaultUnavailableError`, never as a missing vault. The code is
+  `vault_type_unavailable` when nothing provides its type or the type's
+  extension does not load, and `vault_load_failed` when the type's provider could
+  not be built. The message never holds provider text. The reason is logged as a
+  warning, and local `--json` errors of the vault commands give it as `reason`.
+  Serve answers `vault.*` requests with the same code and message. A vault
+  expression resolved in the process keeps the code but not `reason`; worker RPC
+  and dispatch secret loads keep neither. Such a vault is not offered as
+  available, so it is never picked as a default
+- A vault file that does not parse. The vaults in the other files load as usual.
+  The warning names the file but never quotes it; a failure to read a file or
+  the directory loads no configured vault and is treated the same otherwise.
+  Until it is repaired, an operation on a vault that did not load fails with a
+  `VaultUnavailableError` of code `vault_config_unreadable`, since that file may
+  hold it. The path and parse error are in `reason` only. Nothing picks a vault
+  that was not named, unless the configured `defaultVault` is loaded: sensitive
+  outputs that rely on the fallback are refused before the method runs, a token
+  create that names none is refused whatever the default, and serve leaves OAuth
+  secrets unmigrated. In OAuth mode serve does not start if any of its OAuth
+  keys is absent from `_token-secrets` and the migration is not recorded,
+  because it would otherwise register a new client or resolve admins again.
+  Commands that list or look up vault files still report the file themselves
 
 ### Runtime Errors
 

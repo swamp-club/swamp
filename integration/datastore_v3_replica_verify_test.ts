@@ -37,7 +37,12 @@ import {
   writeCopyState,
 } from "../src/infrastructure/datastore_v3/litestream/replication_files.ts";
 import { verifyReplica } from "../src/infrastructure/datastore_v3/litestream/replica_verifier.ts";
+import {
+  findSpan,
+  withCapturedSpans,
+} from "../src/infrastructure/tracing/span_test_helpers.ts";
 import { readNewestSnapshotTxid } from "../src/infrastructure/datastore_v3/litestream/replica_snapshot.ts";
+import { replicaRootOf } from "../src/infrastructure/datastore_v3/litestream/replica_setting.ts";
 import { lineageRegistryFor } from "../src/infrastructure/datastore_v3/litestream/v3_copy.ts";
 import {
   closeV3Datastores,
@@ -49,6 +54,7 @@ import {
   commitCount,
   commitIn,
   LITESTREAM_BINARY,
+  LONG_IDLE,
   plantBrokenVerdict,
   presenceOf,
   type ReplicationEnv,
@@ -229,6 +235,12 @@ Deno.test({
       const txid = await breakLineage(env, first);
       const copy = (await readCopyState(paths))!;
       await writeCopyState(paths, { ...copy, txid });
+      // level with the copy: a write restores the lineage when its copy is behind
+      const registry = lineageRegistryFor(env.datastorePath);
+      const { head } = (await registry.read(
+        replicaRootOf({ type: "file", path: env.replicaRoot }),
+      )).find((lineage) => lineage.fence === first)!;
+      await registry.publishHead({ ...head!, txid });
       const snapshot = await readNewestSnapshotTxid({
         binary: LITESTREAM_BINARY!,
         config: await sidecarConfig(env, paths, first),
@@ -259,9 +271,7 @@ Deno.test({
         Deno.errors.NotFound,
       );
       assert(
-        typeof await lineageRegistryFor(env.datastorePath).started(
-          next.lineageFence,
-        ) === "object",
+        typeof await registry.started(next.lineageFence) === "object",
       );
       assertEquals(
         await restoredCommitCount(
@@ -382,6 +392,7 @@ Deno.test({
       assertEquals(expired.length, 1);
       await Deno.remove(expired[0]);
       await plantBrokenVerdict(paths, first);
+      assert(await presenceOf(env) !== undefined, "the sidecar is still live");
       await writeCommand(env, 2);
       const next = (await readLineage(paths))!.lineageFence;
       assert(next > first);
@@ -389,7 +400,7 @@ Deno.test({
         await restoredCommitCount(env, replicaPathFor(env.replicaRoot, next)),
         commitCount(paths.commitsDb),
       );
-    });
+    }, { timings: { ...LONG_IDLE, verifyIntervalMs: 1_000 } });
   },
 });
 
@@ -489,29 +500,99 @@ Deno.test({
       await Deno.writeTextFile(stalling, stub("exec sleep 3600"));
       for (const file of [failing, stalling]) await Deno.chmod(file, 0o755);
 
-      for (
-        const [binary, deadlineMs] of [[failing, 30_000], [
-          stalling,
-          500,
-        ]] as const
-      ) {
+      for (const binary of [failing, stalling]) {
         await Deno.remove(recorded).catch(() => {});
-        await assertRejects(() =>
+        const cancel = new AbortController();
+        const verifying = assertRejects(() =>
           verifyReplica({
             paths,
             lineageFence: 2,
             replicaType: "file",
             binary,
             now: () => Date.now(),
-            signal: new AbortController().signal,
-            deadlineMs,
+            signal: cancel.signal,
+            deadlineMs: 30_000,
           })
         );
+        if (binary === stalling) {
+          // cancelled once the restore has made its files, however long its
+          // start took
+          await waitFor(
+            async () => {
+              const made = await Deno.readTextFile(recorded).catch(() => "");
+              return made.trim() !== "" &&
+                await Deno.stat(`${made.trim()}-shm`).then(
+                  () => true,
+                  () => false,
+                );
+            },
+            "the stalling restore to make its files",
+            { timeoutMs: 30_000 },
+          );
+          cancel.abort();
+        }
+        await verifying;
         const target = (await Deno.readTextFile(recorded)).trim();
         assertEquals(dirname(target), paths.sharedDir);
         assertEquals(await verifyLeftovers(paths), []);
         assertEquals(await readReplicaVerification(paths), undefined);
       }
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "v3 replica check: the writer's own replica check reads nothing ahead of its integrity check (swamp-club#5196)",
+  ignore: Deno.build.os === "windows",
+  async fn() {
+    // Under /tmp: the replication paths include a control socket, and
+    // macOS TMPDIR is too long for one.
+    const dir = await Deno.realPath(
+      await Deno.makeTempDir({ dir: "/tmp", prefix: "swamp-verify-prewarm-" }),
+    );
+    try {
+      const commitsDb = join(dir, "ds", "commits.db");
+      await Deno.mkdir(dirname(commitsDb));
+      const paths = await replicationPathsFor(commitsDb, join(dir, "priv"));
+      await ensureSharedDir(paths);
+      await ensurePrivateDir(paths);
+      await writeCopyState(paths, {
+        replicaRoot: "file:/r",
+        lineageFence: 2,
+        txid: "0000000000000005",
+      });
+      const source = join(dir, "source.db");
+      const db = new DatabaseSync(source);
+      try {
+        db.exec("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);");
+      } finally {
+        db.close();
+      }
+      const binary = join(dir, "litestream");
+      await Deno.writeTextFile(
+        binary,
+        `#!/bin/sh\nwhile [ "$1" != "-o" ]; do shift; done\ncp "${source}" "$2"\n`,
+      );
+      await Deno.chmod(binary, 0o755);
+      await withCapturedSpans(async (spans) => {
+        const verdict = await verifyReplica({
+          paths,
+          lineageFence: 2,
+          replicaType: "file",
+          binary,
+          now: () => Date.now(),
+          signal: new AbortController().signal,
+        });
+        assertEquals(verdict?.ok, true);
+        findSpan(spans, "swamp.datastore.v3.restore.integrity_check");
+        assertEquals(
+          spans.filter((span) => span.name.endsWith(".prewarm")).length,
+          0,
+        );
+      });
     } finally {
       await Deno.remove(dir, { recursive: true });
     }

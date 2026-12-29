@@ -503,7 +503,8 @@ function actionSuccess(
 ): ActionReply {
   const held = type === "workflow.signal" &&
     (detail(payload, "pending") !== undefined ||
-      detail(payload, "accepted") !== undefined);
+      detail(payload, "accepted") !== undefined ||
+      detail(payload, "started") !== undefined);
   const found = detail(payload, "data");
   const data = found !== undefined ? found : payload;
   return {

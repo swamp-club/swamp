@@ -4,6 +4,7 @@
 
 - [Common Errors](#common-errors)
   - ["Behavior not found"](#model-not-found)
+  - [`behavior_orphaned`, or a run created a new id](#behavior_orphaned-or-a-run-created-a-new-id)
   - ["Method not found"](#method-not-found)
   - ["Validation failed"](#validation-failed)
   - ["Expression evaluation failed"](#expression-evaluation-failed)
@@ -43,6 +44,36 @@
    swamp behavior get my-model --json
    # Check both id and name fields
    ```
+
+### `behavior_orphaned`, or a run created a new id
+
+**Symptom**:
+`No behavior definition is named item-1, but its data is recorded
+under <id> …`
+(code `behavior_orphaned`), or a run by name printed `Created` for a behavior
+that already had runs in a shared datastore, and its state looks empty.
+
+**Cause**: the name lost its binding to the id its data is under: a pruned
+worktree's local definition, or an older swamp creating a second definition (a
+shadow) and pushing it.
+
+**Fix**: preview, then rebind; the binding is pushed so other checkouts pick it
+up on their next sync:
+
+```bash
+swamp behavior reconnect item-1 --json          # shows current and target ids
+swamp behavior reconnect item-1 --id <id> --yes # --id when several ids hold data
+swamp data prune --dry-run                      # the shadow's data, now orphaned
+```
+
+Not available on a format 3 (v3) datastore, which never creates shadows.
+
+**If the message names a file that could not be read** (empty, or with merge
+conflict markers): the definition is probably in it, and its data is intact.
+Resolve the conflict, or restore an empty file with `git checkout -- <file>`,
+then run the command again. `swamp data prune` refuses
+(`definitions_unreadable`) until then. Remove the file only if the behavior's
+data may be deleted too.
 
 ### "Method not found"
 

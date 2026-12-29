@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { containsExpression } from "../expressions/expression_parser.ts";
 import {
   MODEL_WORDS,
   type WordedText,
@@ -26,6 +27,7 @@ import {
   reservedRunTagRefusal,
   reservedTagRefusal,
 } from "../models/data_writer.ts";
+import { creationTagsRefusal } from "../models/creation_tags.ts";
 import type { Workflow } from "./workflow.ts";
 
 export interface ReservedTagLookups {
@@ -75,6 +77,13 @@ async function collect(
       if (overrides) found.push({ steps: [at], refusal: overrides });
 
       const task = step.task?.data;
+      if (task?.type === "model_method" && task.definitionTags) {
+        const creation = creationTagsRefusal(
+          tagsWithoutExpressions(task.definitionTags),
+          () => "the step's definitionTags",
+        );
+        if (creation) found.push({ steps: [at], refusal: creation });
+      }
       if (task?.type === "model_method" && lookups.findDefinition) {
         const ref = task.modelType ? task.modelName : task.modelIdOrName;
         if (!isLiteral(ref)) continue;
@@ -106,6 +115,18 @@ async function collect(
     }
   }
   return found;
+}
+
+/** an expression's value is checked when the step runs; its key is checked here */
+function tagsWithoutExpressions(
+  tags: Record<string, string>,
+): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(tags).map(([key, value]) => [
+      key,
+      containsExpression(value) ? "expression" : value,
+    ]),
+  );
 }
 
 async function definitionRefusal(

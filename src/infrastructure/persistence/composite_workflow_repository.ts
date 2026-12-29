@@ -17,7 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import type { WorkflowRepository } from "../../domain/workflows/repositories.ts";
+import type {
+  OwnedWorkflowScan,
+  WorkflowRepository,
+} from "../../domain/workflows/repositories.ts";
 import type { WorkflowId } from "../../domain/workflows/workflow_id.ts";
 import type { Workflow } from "../../domain/workflows/workflow.ts";
 import {
@@ -70,6 +73,15 @@ export class CompositeWorkflowRepository implements WorkflowRepository {
     );
 
     return [...primaryWorkflows, ...uniqueExtension];
+  }
+
+  async scanOwned(): Promise<OwnedWorkflowScan> {
+    if (this.primary.scanOwned) return await this.primary.scanOwned();
+    return { workflows: await this.primary.findAll(), unreadable: [] };
+  }
+
+  findOwnedByName(name: string): Promise<Workflow | null> {
+    return this.primary.findByName(name);
   }
 
   async findAllListings(): Promise<WorkflowListing[]> {

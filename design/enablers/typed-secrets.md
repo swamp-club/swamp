@@ -6,10 +6,10 @@ last-verified: 2026-10-23 @ issue-3735
 
 # Typed Secrets for Expressions
 
-**Status:** Phases 0–4 are implemented. Every internal expression entry point
-uses typed secrets; there is no rollout option. Phase 5, remote reference
-transport, remains separate. The phase descriptions below record the staged
-implementation; Phase 4.6 supersedes their references to the internal option.
+**Status:** Phases 0–5 are implemented. Every internal expression entry point
+uses typed secrets. Workers on protocols 6 and 7 receive references and load
+their secrets through the protected route. Serve refuses protocol 5.
+The phase descriptions below record the staged implementation.
 [Expressions](./expressions.md) describes the default behavior.
 
 ## Outcome
@@ -80,7 +80,8 @@ record's `_swamp.sensitiveFields` tag names.
    results carry `Secret` values or sentinels.
 2. Swamp loads plaintext only to deliver it at a boundary that Section 7.1
    allows. Each load runs under the run's vault access scope. The one other read
-   is the existence probe in Section 3.4, which discards the value at once.
+   is the existence probe in Section 3.4, whose value no evaluation sees: it is
+   kept outside every bag entry only for the reference's first load.
 3. Evaluated caches, run records, run indexes, output records, reports, events,
    logs and dispatch records hold references, sentinels or masks. They never
    hold secret plaintext. Swamp decides this from the sentinel, not by searching
@@ -95,11 +96,6 @@ record's `_swamp.sensitiveFields` tag names.
    the comparisons cel-js answers without a handler (Section 4.3).
 7. Reference-looking text that arrives as data stays data. The inert-data rule
    in [expressions](./expressions.md) is unchanged.
-
-Remote dispatch is the one exception to items 2 and 3 until Phase 5 (Section 9).
-From typed-secrets 5.2 the exception narrows to a dispatch to a protocol
-version 5 worker during the deprecation window Section 9 records, and
-typed-secrets 5.3 removes it.
 
 Plaintext exists in vault storage and vault providers, in a step's loaded bag
 during its delivery attempt, and in trusted consumers. The trusted consumers are
@@ -125,9 +121,6 @@ As of the commit in the header:
   text for the values a run recorded (`RunSensitiveValues`,
   `VaultSecretBag.sentinelizeText`). Values shorter than three characters are
   never recorded. A transformed value, such as a substring, is not found.
-- Remote dispatch carries plaintext in the arguments, in `secretValues` and in
-  the bag entries. The baseline in swamp-club#3512 pins this path. The
-  disclosures it found are tracked in swamp-club#3525 to swamp-club#3530.
 
 ### 1.3 First-release boundaries
 
@@ -278,10 +271,8 @@ Swamp loads a secret only when it delivers it:
   loaded bag as `context.vaultSecrets`.
 - The shell behavior uses the loaded bag (Section 7.2).
 - `readResource` keeps resolving tagged fields itself.
-- A protocol version 6 worker loads a remote step's bag itself, through the
-  protected route of Section 9, in the same delivery prelude
-  (`DefaultMethodExecutionService.executeDispatched`). For a version 5 worker
-  the orchestrator still loads it, once a version 5 worker has been chosen.
+- A remote worker loads its step's bag through the protected route in
+  Section 9 during `DefaultMethodExecutionService.executeDispatched`.
 
 Runtime expression helpers issue sentinels without loading them. Routing
 and other refusing destinations check them before delivery:
@@ -294,7 +285,7 @@ and other refusing destinations check them before delivery:
 | `deferred` | Deferred targets, `inputs` and `globalArgs` | Targets refuse; records issue into the step's bag | Records load at method delivery. |
 | `assert-message` | Assert message interpolation | Masked | Masks references without loading, including literal sentinel text. |
 | `runtime` | Runtime expression helpers | The caller's explicit destination | Routing issues sentinels or refuses; the generic trusted-consumer helper can load inline. |
-| `delivery` | Method argument parsing and local/remote delivery | Trusted consumer | Loads per attempt; a version 6 worker loads its own through the protected route (Section 9). |
+| `delivery` | Method argument parsing and local/remote delivery | Trusted consumer | Loads per attempt; a worker loads its own through the protected route (Section 9). |
 
 ### 3.4 Existence check
 
@@ -344,14 +335,15 @@ guard `vault.get('prod', 'MISSING') != null`. An existence check keeps it.
   `authorizedReferences` the synchronous `evaluate` accepts; any other
   recorded reference still fails closed. Authorization is by vault and key,
   so a record another model holds under an authorized reference reads too,
-  and a reference the content never names does not. The read set names
-  models, not records, so a check that fails (a denial, an unavailable vault,
-  no vault scope) is kept for its reference (`deniedReferences`) and fails
-  the synchronous evaluate that reads the record holding it, with the access
-  error and before release issues a sentinel; a denied record the expression
-  never reads costs nothing. A record whose tag does not parse is left for
-  the evaluation to refuse. Each pass evaluator carries its own authorized
-  and denied sets, so one pass never authorizes for another.
+  and a reference the content never names does not. Authorization reads the read
+  set by behavior, not by record, so a check that fails (a denial, an
+  unavailable vault, no vault scope) is kept for its reference
+  (`deniedReferences`) and fails the synchronous evaluate that reads the record
+  holding it, with the access error and before release issues a sentinel; a
+  denied record the expression never reads costs nothing. A record whose tag
+  does not parse is left for the evaluation to refuse. Each pass evaluator
+  carries its own authorized and denied sets, so one pass never authorizes for
+  another.
 - **How, for `vault.get`.** Every check authorizes `read` on the vault and key
   under the run's `RunVaultAccess`, as a load would, so a grant revoked mid-run
   fails the next check. It then asks the provider:
@@ -363,7 +355,19 @@ guard `vault.get('prod', 'MISSING') != null`. An existence check keeps it.
      API can answer it without reading the value.
   2. Any other provider gets one keyed `get`, the read the eager read does
      today. This probe registers the value with the run's `SecretRedactor` and
-     drops it. The value never enters a bag, CEL or a delivery.
+     hands it to the reference's first load (the probe hand-off). The value is
+     held in the run's `SecretBagRegistry` outside every entry, in process
+     memory only, never in CEL, a bag entry or a record. The first load of the
+     reference anywhere in the run tree takes it (one-shot), authorizes the
+     read again under the delivering step's `RunVaultAccess` and records the
+     load's audit entry, with no provider call. When a workflow step or a direct
+     method run ends it discards every value still held in its registry, a
+     parallel step's included, which then reads the vault as before; on other
+     paths (`context.runModel`, validation) a value lives no longer than that
+     run's registry. A workflow step records its start, then runs this check
+     before it takes its behavior's datastore lock, so a probe never extends
+     the lock's hold. A delivered value can therefore predate the lock wait, or
+     a parallel step's delivery that took it first.
 
   Only a positive answer is cached, for the run and per reference, on the run's
   `SecretBagRegistry`: a child workflow shares it, while a resume and
@@ -381,10 +385,11 @@ A **load** reads a value for delivery (Section 3.3). A **probe** reads one only
 for this check. Read counts in exit criteria and tests count loads unless they
 say otherwise. A reference costs at most one probe per run, and none on a
 provider with `has`. A refusal before delivery makes zero loads, though a probe
-may already have run. Today one eager read serves both purposes, so a provider
-without `has` sees one extra read per delivered reference per run. That matters
-when a read has an effect, such as minting a dynamic credential. Such a provider
-should implement `has`, and the release notes say so (Section 10.3).
+may already have run. The probe hand-off lets a provider without `has` serve
+its first delivery with the probe's read, so a lone delivery costs one
+provider read either way; later deliveries in the run (another step, a retry)
+read again, and parallel steps may read again when a sibling's end discards
+the held value. A load served by the hand-off is still counted and audited as a load.
 
 The check runs wherever a `vault.get` call is evaluated
 (`checkSecretReference`, from `resolveVaultExpressions`): the runtime pass that
@@ -777,6 +782,11 @@ splices the results into text, and leaves the rest for a later pass. `vault` and
   bag. That evaluation binds no `vault` and refuses a `Secret` result with
   `secret_destination_refused`, so no sentinel is persisted as orphan run-input
   text.
+- A lifecycle trigger's `target` (`lifecycle_trigger_target_resolver.ts`) is
+  evaluated over its source behavior alone. An expression reading any root but
+  `self`, `vault` included, is refused before it is evaluated. `self` holds no
+  global argument with a sensitive part, and a result holding a `Secret` is
+  refused, so a target names definitions and nothing else.
 
 The run-start pass reads data for steps that a guard may later skip. Those reads
 now return references and load nothing.
@@ -827,12 +837,16 @@ plaintext before swamp-club#3038 vaulted it: a whole-expression result kept its
 type and an interpolation made text. A field inside the value cannot be
 selected, because a `Secret` has no keys.
 
-An object or list at such a place is delivered as its JSON text, not parsed.
-The run's redactor matches text, and it also masks the resources a method
-writes. A parsed object prints in layouts that depend on its nesting depth, on
-inspect's depth limit and on the key order and keys the method's schema leaves,
-so no registered text matches every print of it. Registering its parts instead
-either misses some prints or masks unrelated text, written resources included.
+Expressions deliver an object or list at such a place as JSON text.
+`readResource` restores the parsed value. Before formatting logs, the run
+masks restored containers and their nested containers by identity, even after
+mutation. It also masks exact scalar arguments in method logs and matches
+string leaves of three or more characters within log text. Equal values can
+therefore be masked elsewhere in method logs. Shared sinks apply text matching
+across active runs, and console capture has no run identifier. This additional
+matching never applies to resource writes. A method that transforms a secret
+into new text must still avoid logging that text.
+
 A number or boolean prints as exactly the text the loader registers, so
 delivering it parsed adds no new exposure, except where a sink exports it as a
 value rather than text: the OTLP log sink sends a number or boolean attribute
@@ -1165,8 +1179,7 @@ through rehoming and persist back as they were read, and delivery applies it:
 the schema at the trusted boundary coerces where a scalar is expected and
 refuses when the vault now holds something else. Delivery cannot restore a
 scalar itself, because the sentinel may have flowed from the written position
-into a text field. Number and boolean entries do not ship to a worker as
-scalars until Phase 5 carries references. An entry restored and then persisted
+into a text field. Workers receive references with their encoding. An entry restored and then persisted
 at an embedded position keeps its original encoding.
 
 A persisted copy carries its provenance in its own coordinates: the evaluated
@@ -1199,20 +1212,9 @@ values stay out of evaluated caches, as today.
 
 ## 9. Serve and workers
 
-Until Phase 5, remote dispatch keeps today's protocol. The orchestrator loads
-the step's bag and ships its entries with the resolved arguments. For runs that
-serve executes itself, serve audit follows Section 7.1 from Phase 3.
-
-Phase 5 removes plaintext from dispatch. It ships in three parts (Section 11):
-5.1 adds the protected route below with no caller, 5.2 moves the load to the
-worker for protocol version 6, and 5.3 removes the version 5 frame.
-
-- **Compatibility window.** From 5.2, serve accepts workers on protocol versions
-  5 and 6 at enrollment. A version 6 worker receives references only. A version
-  5 worker keeps today's plaintext frame, the documented and time-boxed
-  exception to the Section 1.1 contract, until 5.3 removes it. A version 6
-  worker under a version 5 serve still fails at enrollment, because a version 5
-  serve requires an exact match.
+Serve accepts worker protocol versions 6 and 7. It rejects version 5 at
+enrollment, and both the supervisor and runner reject unsupported dispatch
+versions and the retired plaintext fields before execution.
 
 - Dispatch carries the arguments with sentinels in place. Its bag entries carry
   a reference, an encoding and a data-origin flag. It carries no `secretValues`,
@@ -1278,16 +1280,14 @@ worker for protocol version 6, and 5.3 removes the version 5 frame.
   queue timeout when none is free. A step whose arguments hold no secret gets
   its whole parse there and calls the caller's hook. A field holding a sentinel
   is left out, and a method argument set missing one is checked leniently, as
-  the global arguments are. A version 5 frame is built once a version 5 worker is chosen, by a
-  memoized delivery that loads, validates and calls the caller's hook once per
-  attempt; its failure fails the step before any lease or registration. The
+  the global arguments are. The
   gateway refuses to send a frame to a worker that re-enrolled at another
   version since it was chosen (`version_changed`), and the step is scheduled
   again. Only the validation errors of fields that hold a secret therefore
   surface once a worker is chosen, on either version, and a remotely placed
   step's definition
   hash is computed with each sentinel written as its reference text.
-- **The evaluation hook.** A version 6 runner reports that its parse passed
+- **The evaluation hook.** The runner reports that its parse passed
   with a runner-level `arguments_validated` event, which a method's own events
   cannot imitate. Serve calls `onArgumentsValidated` on it at most once per
   attempt, however many workers the attempt is dispatched to, and only before
@@ -1304,17 +1304,13 @@ worker for protocol version 6, and 5.3 removes the version 5 frame.
   held to the dispatch's allowlist. `resolveSecret` is protected traffic, not
   a dispatch control frame, and moving these reads to the route would refuse
   every key outside the step's bag, such as one the method itself just wrote.
-- `REMOTE_PROTOCOL_VERSION` goes up by one in 5.2, when a worker starts calling
-  the route; 5.1 leaves it at 5, since nothing calls the route yet. Until 5.3,
-  serve also enrolls version 5 workers (the compatibility window above).
 - The dispatch's own bag stays the allowlist, as the legacy repair of
   swamp-club#3529 made it: the references travel on the dispatch frame rather
   than the in-process request, and a dynamic reference no longer turns the
   allowlist off because every reference reaches serve as a reference.
 - `readResource` keeps its own authorization, the resource claim serve verifies
-  against the record's tagged fields (swamp-club#3529), and on a version 6
-  worker uses the same route for those fields. The route verifies tagged fields
-  only, exactly as `resolveSecret` does, and refuses a claim on a legacy
+  against the record's tagged fields (swamp-club#3529). The protected load
+  route verifies tagged fields only and refuses a claim on a legacy
   untagged record. A record old enough to have no `_swamp.kind` tag predates the
   writer guards the writer-version tag attests, so a reference in one of its
   schema-sensitive fields may be text a method wrote and nobody vaulted.
@@ -1322,9 +1318,7 @@ worker for protocol version 6, and 5.3 removes the version 5 frame.
   its bag nor reachable through `resolveSecret`. **Decided in 5.2:** serve adds
   no schema fallback. The worker still finds such a field from the verified
   bundle's resource schema (swamp-club#3530), and the route admits its
-  reference when the dispatch's bag holds it, as a version 5 read is admitted by
-  a static allowlist, and refuses it otherwise. That narrows only where a
-  version 5 step's dynamic reference turned its allowlist off. A fallback that
+  reference when the dispatch's bag holds it and refuses it otherwise. A fallback that
   admits only references the legacy writer generated cannot be exact, because
   the writer's key derivation changed (swamp-club#3382).
 
@@ -1333,7 +1327,7 @@ scrubbed on both hops, by the runner before the result frame and by serve
 before the lease record and the step error (swamp-club#3525); runner stderr
 follows (swamp-club#3526). Serve also passes a worker's streamed output lines
 and console capture through the dispatch's redactor before the run log, since
-a version 6 run's own redactor never holds the values the worker loaded. Off loopback, serve keeps requiring TLS and an auth
+the run's own redactor never holds the values the worker loaded. Off loopback, serve keeps requiring TLS and an auth
 mode (`assertOffLoopbackSecurity`).
 
 ## 10. Compatibility and rollout
@@ -1389,6 +1383,11 @@ workflow validation and diagnoses indirect vault access with no checks selected.
 
 ### 10.3 Release
 
+**Worker protocol 5 is retired.** On a serve that supports protocols 5, 6
+and 7, upgrade and restart any remaining version 5 workers before upgrading
+serve. Check serve logs for `enrolled at deprecated protocol version 5`.
+Workers on protocols 6 and 7 can continue to connect.
+
 Phase 4.6 (swamp-club#3735) makes typed secrets the default for behavior and
 workflow evaluate, validate, run, resume and replay, including their shared serve
 entry points. It removes the option, the regex vault substitution path,
@@ -1422,8 +1421,9 @@ get-only store that throws a plain error for a missing key cannot be told apart
 from a broken one, so its missing key is reported as unchecked and fails at run
 time. Other failures stop delivery and produce one delivery finding.
 Static findings carry `code` and `location` in JSON. Plain expressions initialize
-no vault scope. Providers without `has` still perform one probe per reference at
-evaluation plus a load at delivery. Remote transport remains the Phase 5 baseline.
+no vault scope. Providers without `has` perform one probe per reference at
+evaluation, which serves the first delivery's load through the probe hand-off
+(Section 3.4). Remote transport remains the Phase 5 baseline.
 
 ## 11. Delivery phases
 
@@ -1441,13 +1441,10 @@ proceed alongside Phases 3 and 4.
   `integration/remote_secrets_baseline_*`). It runs in this repository because
   its sinks sit between serve, the worker supervisor and the runner, where a
   black-box scan cannot separate the hops. It is in-process apart from one
-  supervisor test that spawns a runner fixture, not the CLI. It pins current
-  behavior for Phase 5 and is not a zero-plaintext gate. Each disclosure it pins
-  has its own issue. The runner-stderr disclosure (swamp-club#3526) closed ahead
-  of Phase 5: the runner registers its dispatch redactor as an active process
-  redactor, so its stderr sink and console guard mask the dispatch's secrets,
-  and the supervisor scrubs the shipped values again before re-logging; the
-  baseline's two cases for it now assert the masking.
+  supervisor test that spawns a runner fixture. The tests check the dispatch
+  and bootstrap for plaintext, verify the worker loads references through the
+  protected route, and check that runner stderr is masked before the supervisor
+  logs it.
 
 ### Phase 1: CEL feasibility on the pinned dependency
 
@@ -1544,7 +1541,6 @@ no `vault.get`, so they read nothing (Section 3.4).
   skipped, because its load registers the value.
 - `toPersistedForm` takes entries from sentinels. The value search stays only
   for plaintext that data reads still bring into CEL.
-- Until Phase 5, the orchestrator loads the bag before a remote dispatch.
 
 **Exit:** no bag holds a `vault.get` value before delivery. A counting vault sees
 one load per reference per delivery per attempt, and at most one probe per
@@ -1882,11 +1878,9 @@ Implement Section 9. Update [remote-execution](./remote-execution.md), and the
 remote baseline tests, which change on purpose. Then delete the plaintext
 dispatch fields. Phase 5 ships as 5.1, 5.2 and 5.3 below.
 
-**Exit:** a version 6 dispatch, its control frames, the runner bootstrap, lease
-records, logs and failure files hold no plaintext. Only the protected data-plane
-replies and trusted consumers carry it. A version 5 dispatch is the documented,
-time-boxed exception of Section 9's compatibility window. A version 6 worker
-under a version 5 serve fails at enrollment. Revoked, reassigned, expired and
+**Exit:** dispatches, control frames, runner bootstraps, lease records, logs
+and failure files hold no plaintext vault values. Only protected replies and
+trusted consumers carry them. Revoked, reassigned, expired and
 forged credentials cannot read a value. swamp-uat passes on the supported OS and
 shell targets with matching serve and worker versions.
 
@@ -1907,18 +1901,18 @@ every detail level and serve logs hold no canary.
 
 ### Phase 5.2: version 6 dispatches references
 
-`REMOTE_PROTOCOL_VERSION` goes to 6. Serve enrolls versions 5 and 6. A version
-6 dispatch carries references only, and its worker loads each value through the
-route; a version 5 worker keeps today's frame. The route adds no schema
+Protocol 6 introduced reference-only dispatches. The worker loads each
+value through the route. The route adds no schema
 fallback for a legacy untagged record (Section 9): its reference loads when the
 dispatch's bag holds it. The compiled-binary journeys and prohibited-sink scans
 are swamp-uat#830 and swamp-uat#831.
 
 ### Phase 5.3: sunset version 5
 
-Serve stops enrolling version 5 workers, and the plaintext dispatch fields
-(`secretValues`, the `secretBag` entry values and the resolved method args) are
-deleted.
+Serve refuses protocol 5 at enrollment. Dispatches no longer carry
+`secretValues`, `secretBag` or `unresolvedMethodArgs`. Upgrade and restart
+version 5 workers before upgrading serve. See [remote execution](./remote-execution.md)
+for mixed-version deployments.
 
 ## 12. Verification strategy
 
@@ -1928,7 +1922,7 @@ deleted.
 | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | CEL conformance         | Every exposed operator, function and macro class on single and composed secrets. Both operand orders, nesting, selected and unselected branches, and absorption. Each container comparison the fact 2 pins list, and the over-refusal case in Section 4.3. |
 | Value properties        | Composition, the boundary conversion round trip, Optional, failing clone and stringify, and sentinel uniqueness.                                                                                                                                           |
-| Access and loading      | Principal grants, the workflow `vaults:` list, one read per reference per attempt, refresh, retry and rotation. The existence check through `has` and through a probe, with loads and probes counted separately, a revoked grant, and no value in any bag. |
+| Access and loading      | Principal grants, the workflow `vaults:` list, one read per reference per attempt, refresh, retry and rotation. The existence check through `has` and through a probe, with loads and probes counted separately, a revoked grant, and no value in any bag. The probe hand-off serves one load with no second provider read, before the step's lock. |
 | Accessor integration    | Full records, selected scalars, nested lists and maps, wildcard and cross-namespace reads, set reads, live and reconstructed outputs, child outputs and malformed tags.                                                                                    |
 | Delivery integration    | Exact method, check and shell inputs on both shell strategies, refusals before any load, and both output modes.                                                                                                                                            |
 | Persistence             | Every cache, run, index, output and checkpoint seam round-trips through `writtenReferences`. Existing files read back. Sentinel-shaped input text from another prefix persists as data.                                                                    |
@@ -1994,7 +1988,7 @@ verification workflows in `agent-constraints/verification-conventions.md`.
 | Method boundary and checks | `src/domain/models/method_execution_service.ts` (`deliverStepSecrets`, `unresolvedArgumentsOf`), `method_context.ts`, `model.ts` (`refuseSecretDestinations`, `SecretDestinationArgs`), `model_output.ts` (`executionErrorFrom`) |
 | Nested invocations and triggers               | `src/domain/models/model_invocation_service.ts` (an independent registry per invocation, `SecretBagRegistry.independent`), `src/domain/workflows/trigger_input_resolver.ts` (no bag, no vault: a typed evaluator refuses a `Secret` result) |
 | Workflow execution and forEach                | `src/domain/workflows/execution_service.ts` (every pass through `passEvaluatorFor`; guards and asserts under the predicate destination; in a typed run the records a step wrote are kept as stored and each step context carries its output sources, and `resume` takes a sensitive-value record as `run` does, restoring a stored run's references as references on a typed registry), `model_method_result.ts` (the stored record `model.method` returns in a typed run, by data name; `isJsonMediaType` in `src/domain/data/content_type.ts`), `for_each_expansion_service.ts` (`ForEachEvaluator.prepare`, a refusal fails expansion), `expression_evaluators.ts` (`stepNameSanitizer`: a step name the run-start pass resolves keeps the identifier stand-in), `persisted_workflow.ts` (`forEachNameWithoutSecrets`), `src/domain/secrets/run_sensitive_values.ts` (`withForEachStandIns`), `src/libswamp/workflows/evaluate.ts` (every pass through `passEvaluatorFor`), `integration/typed_workflow_passes_test.ts` and `typed_workflow_harness.ts` |
-| Remote execution                              | `src/domain/remote/protocol.ts` (`DISPATCH_SECRETS_PATH`, the load route's schemas and limits, `SUPPORTED_REMOTE_PROTOCOL_VERSIONS`, `DispatchReferenceEntrySchema`, `plaintextFieldsOf`, `ARGUMENTS_VALIDATED_EVENT`), `src/domain/remote/remote_dispatch.ts` (`RemoteStepRequest`'s reference form, `LegacyStepDelivery`), `src/domain/models/method_execution_service.ts` (`#prepareDelivery`, `#legacyDelivery`, `executeDispatched`), `src/domain/vaults/vault_secret_bag.ts` (`referenceEntriesFor`, `fromReferenceEntries`), `src/domain/vaults/secret_loader.ts` (`SecretValueSource`, `SecretLoader.fromSource`), `src/serve/worker_gateway.ts` (the enrollment window, `version_changed`), `src/serve/dispatch_service.ts` (`#frameFor`), `src/serve/dispatch_registry.ts` (`bagReferences`, `protocolVersion`), `src/serve/capability_service.ts`, `src/serve/data_plane.ts`, `src/serve/dispatch_secret_loads.ts` (`DispatchSecretLoads`, the protected load route), `src/serve/dispatch_secret_authorization.ts` (`ResourceClaimVerifier`, the reserved vaults and keys), `src/worker/data_plane_client.ts` (`loadSecrets`), `src/worker/remote_method_context.ts` (`dispatchSecretLoader`), `src/worker/exec_dispatch.ts` (the version 6 runner, the bundle's resource specs for `readResource`), `src/worker/dispatch_handler.ts`, `integration/remote_secrets_load_route_test.ts`, `integration/remote_secrets_mixed_fleet_test.ts` |
+| Remote execution                              | `src/domain/remote/protocol.ts` (`DISPATCH_SECRETS_PATH`, the load route's schemas and limits, `SUPPORTED_REMOTE_PROTOCOL_VERSIONS`, `DispatchReferenceEntrySchema`, `plaintextFieldsOf`, `ARGUMENTS_VALIDATED_EVENT`), `src/domain/remote/remote_dispatch.ts` (`RemoteStepRequest`), `src/domain/models/method_execution_service.ts` (`#prepareDelivery`, `executeDispatched`), `src/domain/vaults/vault_secret_bag.ts` (`referenceEntriesFor`, `fromReferenceEntries`), `src/domain/vaults/secret_loader.ts` (`SecretValueSource`, `SecretLoader.fromSource`), `src/serve/worker_gateway.ts` (supported versions, `version_changed`), `src/serve/dispatch_service.ts` (`#frameFor`), `src/serve/dispatch_registry.ts` (`bagReferences`), `src/serve/capability_service.ts`, `src/serve/data_plane.ts`, `src/serve/dispatch_secret_loads.ts` (`DispatchSecretLoads`, the protected load route), `src/serve/dispatch_secret_authorization.ts` (`ResourceClaimVerifier`, the reserved vaults and keys), `src/worker/data_plane_client.ts` (`loadSecrets`), `src/worker/remote_method_context.ts` (`dispatchSecretLoader`), `src/worker/exec_dispatch.ts` (the runner, the bundle's resource specs for `readResource`), `src/worker/dispatch_handler.ts`, `integration/remote_secrets_load_route_test.ts`, `integration/remote_secrets_mixed_fleet_test.ts` |
 | Sink inventory and canaries                   | `integration/secret_sink_inventory.json`, `secret_sink_inventory_rules_test.ts`, `canary_values.ts`, `secret_canary_boundaries_test.ts`                                                                                                                                                                                                                               |
 | Remote baseline                               | `integration/remote_secrets_baseline_harness.ts`, `remote_secrets_baseline_*_test.ts`                                                                                                                                                                                                                                                                                 |
 | Runner stderr sanitisation (swamp-club#3526)  | `src/infrastructure/logging/run_file_sink.ts` (`registerRedactor`, `redactActive`), `logger.ts` (`createStderrSink`), `src/domain/models/console_guard.ts`, `src/worker/exec_dispatch.ts` (`runDispatchRunner`), `dispatch_handler.ts` (`scrubRunnerStderr`) |

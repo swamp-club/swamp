@@ -149,6 +149,27 @@ function isV3File(rel: string): boolean {
 
 /** The production imports of v3 code from outside it. */
 const PINNED_V3_IMPORTERS: readonly string[] = [
+  // migrate-v3 builds a v3 datastore from a v2 one; it runs only when invoked
+  "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/migration_post_verify.ts",
+  "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/bucket_switch.ts",
+  "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/migration_locator.ts",
+  "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/migration_runner.ts",
+  "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/v2_freeze.ts",
+  // migrate-v3's scope for its process scan: this repo, its datastores and its
+  // own v3 commits database
+  "src/cli/migrate_v3_process_scope.ts -> src/infrastructure/datastore_v3/migration/migration_locator.ts",
+  "src/cli/migrate_v3_process_scope.ts -> src/infrastructure/datastore_v3/migration/migration_runner.ts",
+  "src/cli/migrate_v3_process_scope.ts -> src/infrastructure/datastore_v3/migration/v2_freeze.ts",
+  "src/cli/migrate_v3_process_scope.ts -> src/infrastructure/datastore_v3/v3_datastore.ts",
+  "src/cli/migrate_v3_process_scope.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
+  "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/v3_bucket_seed.ts",
+  // setup reads a v2 bucket's control plane with the migration's read-only
+  // reader and the freeze's heartbeat rule; it writes nothing v3
+  "src/libswamp/datastores/setup.ts -> src/infrastructure/datastore_v3/migration/bucket_freeze.ts",
+  "src/libswamp/datastores/setup.ts -> src/infrastructure/datastore_v3/migration/v2_bucket_reader.ts",
+  // the v2 index damage repair refuses on the freeze's heartbeat rule; it
+  // writes nothing v3
+  "src/infrastructure/persistence/v2_index_damage_scan.ts -> src/infrastructure/datastore_v3/migration/bucket_freeze.ts",
   // swamp-club#3250, the shared typed staging route: type-only imports of
   // `TypedChange`, which a repository's builder returns and the commit-log
   // adapter's registered stager takes. Nothing runs v3 code through them
@@ -161,8 +182,9 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // content file records (swamp-club#3693). The builders run only inside
   // stageTyped, which returns before them on every v2 context.
   "src/infrastructure/persistence/unified_data_repository.ts -> src/domain/datastore_v3/commit_log_unit_of_work.ts",
-  "src/infrastructure/persistence/unified_data_repository.ts -> src/domain/datastore_v3/file_access.ts",
-  "src/infrastructure/persistence/unified_data_repository.ts -> src/domain/datastore_v3/op.ts",
+  "src/infrastructure/persistence/data_version_source.ts -> src/domain/datastore_v3/commit_log_unit_of_work.ts",
+  "src/infrastructure/persistence/data_version_source.ts -> src/domain/datastore_v3/file_access.ts",
+  "src/infrastructure/persistence/data_version_source.ts -> src/domain/datastore_v3/op.ts",
   "src/infrastructure/persistence/unified_data_repository.ts -> src/domain/datastore_v3/repository_changes.ts",
   "src/infrastructure/persistence/yaml_output_repository.ts -> src/domain/datastore_v3/commit_log_unit_of_work.ts",
   "src/infrastructure/persistence/yaml_output_repository.ts -> src/domain/datastore_v3/repository_changes.ts",
@@ -196,6 +218,21 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/cli/commands/datastore_gc.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
   "src/cli/commands/datastore_lock.ts -> src/infrastructure/datastore_v3/v3_writer_lock.ts",
   "src/cli/commands/datastore_status.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
+  // status names the config serve does not show the member,
+  // and adoption leaves an unreachable serve to the hold's offline rule.
+  "src/cli/commands/datastore_status.ts -> src/infrastructure/datastore_v3/v3_config_adoption.ts",
+  "src/cli/repo_context.ts -> src/infrastructure/datastore_v3/serve_upstream_errors.ts",
+  // a checkout tells serve's 404 for a namespace from one for a partition
+  "src/serve/datastore_api.ts -> src/domain/datastore_v3/serve_upstream.ts",
+  // `datastore log` reads the commit log of the storage .swamp.yaml names.
+  "src/cli/commands/datastore_log.ts -> src/infrastructure/datastore_v3/v3_datastore.ts",
+  "src/cli/commands/datastore_log.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
+  "src/libswamp/datastores/log.ts -> src/domain/datastore_v3/commit_log_entry.ts",
+  "src/libswamp/datastores/log.ts -> src/domain/datastore_v3/commit_store.ts",
+  // the datastore.log reply caps each entry's keys as the entry does
+  "src/serve/reply_schemas.ts -> src/domain/datastore_v3/commit_log_entry.ts",
+  // a filesystem revert lists the commits it leaves in v3
+  "src/libswamp/datastores/migrate_v3.ts -> src/domain/datastore_v3/commit_log_entry.ts",
   // swamp-club#4195: a serve-mode checkout's status lists the explicit
   // leases it holds, from its own record of them.
   "src/cli/commands/datastore_status.ts -> src/infrastructure/datastore_v3/explicit_model_leases.ts",
@@ -236,6 +273,14 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/libswamp/datastores/setup.ts -> src/infrastructure/datastore_v3/record_path_guard.ts",
   // swamp-club#3279: `datastore setup --format 3` creates the datastore.
   "src/libswamp/datastores/setup.ts -> src/infrastructure/datastore_v3/v3_datastore.ts",
+  // setup holds the writer lock of the empty v3 log it moves off
+  "src/libswamp/datastores/setup.ts -> src/infrastructure/datastore_v3/v3_writer_lock.ts",
+  // repo init starts a new repository on a v3 log in .swamp/commits
+  "src/libswamp/repo/init.ts -> src/infrastructure/datastore_v3/record_path_guard.ts",
+  "src/libswamp/repo/init.ts -> src/infrastructure/datastore_v3/v3_datastore.ts",
+  // a clone's missing repo-local v3 log is created on first open
+  "src/infrastructure/persistence/datastore_format_guard.ts -> src/infrastructure/datastore_v3/record_path_guard.ts",
+  "src/infrastructure/persistence/datastore_format_guard.ts -> src/infrastructure/datastore_v3/v3_datastore.ts",
   // swamp-club#3534: and on a bucket, after checking the provider can host
   // v3 here and the target is new and empty.
   "src/libswamp/datastores/setup.ts -> src/infrastructure/datastore_v3/v3_bucket_setup.ts",
@@ -260,6 +305,13 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // checkout-local state read-only and chunk stats, never commits.db.
   "src/cli/commands/doctor_datastores.ts -> src/infrastructure/datastore_v3/v3_content_inspection.ts",
   "src/serve/handlers/admin_handlers.ts -> src/infrastructure/datastore_v3/v3_content_inspection.ts",
+  // and the names two behaviors hold, read-only.
+  "src/cli/commands/doctor_datastores.ts -> src/infrastructure/datastore_v3/definition_name_inspection.ts",
+  "src/serve/handlers/admin_handlers.ts -> src/infrastructure/datastore_v3/definition_name_inspection.ts",
+  "src/serve/handlers/admin_handlers.ts -> src/infrastructure/datastore_v3/v3_datastore.ts",
+  // `doctor datastores` reads what a second rename left behind, CLI and
+  // serve: the checkout's own read model state, read-only
+  "src/libswamp/datastores/datastore_scans.ts -> src/infrastructure/datastore_v3/stray_rename_markers.ts",
   // swamp-club#3473: `doctor datastores --retention` reads how far back a
   // v3 datastore's history reaches (v3RetentionHistory), read-only.
   "src/libswamp/datastores/retention_check.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
@@ -274,6 +326,10 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/cli/v3_teardown.ts -> src/domain/datastore_v3/litestream_replication.ts",
   "src/cli/v3_teardown.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
   "src/cli/v3_teardown.ts -> src/infrastructure/datastore_v3/datastore_outage.ts",
+  // a lazy v3 checkout's owed files: the decision, the teardown drain and
+  // sync --hydrate
+  "src/cli/repo_context.ts -> src/infrastructure/datastore_v3/lazy_hydration.ts",
+  "src/cli/commands/datastore_sync.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
   // swamp-club#3473: the end-of-command retention pass compacts v3 history
   // after a pass, as the writer, before teardown closes the hold.
   "src/cli/retention_teardown.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
@@ -285,7 +341,18 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // swamp-club#3489: serve answers a write whose commits a sync did not
   // confirm, or whose lease was fenced, with the CLI's error codes.
   "src/serve/handlers/shared.ts -> src/domain/datastore_v3/litestream_replication.ts",
+  // serve's own background confirm warns in its own words, not a command's
+  "src/serve/unconfirmed_replication.ts -> src/domain/datastore_v3/litestream_replication.ts",
   "src/serve/handlers/shared.ts -> src/domain/datastore_v3/writer_lease.ts",
+  // a run's step waits until its start is published under the run's own lease
+  "src/serve/run_publisher.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
+  "src/serve/run_publisher.ts -> src/infrastructure/datastore_v3/v3_writer_lock.ts",
+  "src/serve/run_publisher.ts -> src/domain/datastore_v3/writer_lease.ts",
+  // which failures of a run's start come from the storage or the lead, so that
+  // what started the run is kept for a later try
+  "src/serve/start_later.ts -> src/domain/datastore_v3/commit_log_unit_of_work.ts",
+  "src/serve/start_later.ts -> src/domain/datastore_v3/writer_lease.ts",
+  "src/serve/start_later.ts -> src/infrastructure/datastore_v3/datastore_outage.ts",
   // swamp-club#3690: the first v3 open of a checkout refuses one whose
   // .swamp holds records, and `doctor datastores --repair` moves them aside.
   "src/cli/commands/doctor_datastores.ts -> src/infrastructure/datastore_v3/v3_checkout_join.ts",
@@ -322,10 +389,26 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/cli/commands/serve.ts -> src/infrastructure/datastore_v3/v3_writer_lock.ts",
   "src/presentation/output/error_output.ts -> src/domain/datastore_v3/serve_leader.ts",
   "src/serve/datastore_api.ts -> src/domain/datastore_v3/serve_leader.ts",
+  // a follower streams a head base filtered by the paged base's rule
+  "src/serve/datastore_api.ts -> src/infrastructure/datastore_v3/head_base/base_entry_projection.ts",
+  "src/serve/datastore_api.ts -> src/infrastructure/datastore_v3/head_base/head_base_driver.ts",
+  "src/serve/head_base/head_base_route.ts -> src/domain/datastore_v3/head_base/head_base_manifest.ts",
+  "src/serve/head_base/head_base_route.ts -> src/domain/datastore_v3/observed_base.ts",
+  "src/serve/head_base/head_base_route.ts -> src/domain/datastore_v3/partition_key.ts",
+  "src/serve/head_base/head_base_route.ts -> src/infrastructure/datastore_v3/head_base/base_entry_projection.ts",
+  "src/serve/head_base/head_base_route.ts -> src/infrastructure/datastore_v3/head_base/head_base_driver.ts",
+  "src/serve/head_base/head_base_route.ts -> src/infrastructure/datastore_v3/sqlite_commit_store.ts",
+  "src/cli/commands/serve.ts -> src/infrastructure/datastore_v3/head_base/head_base_driver.ts",
+  "src/cli/commands/serve.ts -> src/infrastructure/datastore_v3/head_base/head_base_fold.ts",
+  "src/cli/commands/serve.ts -> src/infrastructure/datastore_v3/head_base/head_base_folder_port.ts",
   "src/serve/follower_requests.ts -> src/domain/datastore_v3/serve_leader.ts",
+  "src/serve/follower_http_routes.ts -> src/domain/datastore_v3/serve_leader.ts",
+  "src/cli/workspace_sign_in.ts -> src/domain/datastore_v3/serve_leader.ts",
+  "src/libswamp/auth/server_login.ts -> src/domain/datastore_v3/serve_leader.ts",
   "src/serve/handlers/shared.ts -> src/domain/datastore_v3/serve_leader.ts",
   "src/serve/boot_reconciliation.ts -> src/domain/datastore_v3/serve_leader.ts",
   "src/serve/serve_leadership.ts -> src/domain/datastore_v3/serve_leader.ts",
+  "src/serve/serve_leadership.ts -> src/domain/datastore_v3/writer_lease.ts",
   "src/serve/webhook.ts -> src/domain/datastore_v3/serve_leader.ts",
   "src/serve/worker_gateway.ts -> src/domain/datastore_v3/serve_leader.ts",
   "src/serve/datastore_api.ts -> src/domain/datastore_v3/blob_ref.ts",
@@ -343,6 +426,8 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/serve/datastore_api.ts -> src/infrastructure/datastore_v3/forwarded_commit.ts",
   // The log id header serve sends and the client checks (swamp-club#4049).
   "src/serve/datastore_api.ts -> src/infrastructure/datastore_v3/serve_datastore_client.ts",
+  // the confirm's deadline is anchored as the forwarder's and member's are
+  "src/serve/datastore_api.ts -> src/infrastructure/datastore_v3/serve_request_deadlines.ts",
   "src/serve/datastore_api.ts -> src/infrastructure/datastore_v3/upload_ledger.ts",
   "src/serve/datastore_api.ts -> src/infrastructure/datastore_v3/v3_datastore.ts",
   "src/serve/datastore_api.ts -> src/infrastructure/datastore_v3/v3_writer_lock.ts",
@@ -376,6 +461,10 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // follower broken.
   "src/serve/follower_feed.ts -> src/infrastructure/datastore_v3/network_failure.ts",
   "src/serve/follower_feed.ts -> src/infrastructure/datastore_v3/datastore_outage.ts",
+  // the leader's storage failures are judged along the same bounded cause chain
+  "src/serve/leader_commit_health.ts -> src/infrastructure/datastore_v3/datastore_outage.ts",
+  // the sidecar's own report of failing to write on this node
+  "src/serve/leader_commit_health.ts -> src/infrastructure/datastore_v3/litestream/litestream_control_client.ts",
   "src/serve/handlers/shared.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
   "src/serve/serve_commit_effects.ts -> src/domain/datastore_v3/commit_effects.ts",
   "src/serve/serve_commit_effects.ts -> src/domain/datastore_v3/commit_store.ts",
@@ -394,6 +483,7 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // that trust on a v3 datastore.
   "src/cli/commands/serve.ts -> src/infrastructure/datastore_v3/trusted_evaluations.ts",
   "src/infrastructure/persistence/repository_factory.ts -> src/infrastructure/datastore_v3/trusted_evaluations.ts",
+  "src/serve/forwarded_content_authorization.ts -> src/domain/datastore_v3/blob_ref.ts",
   "src/serve/forwarded_content_authorization.ts -> src/domain/datastore_v3/chunk_store.ts",
   "src/serve/forwarded_content_authorization.ts -> src/domain/datastore_v3/commit_authorization.ts",
   "src/serve/forwarded_content_authorization.ts -> src/domain/datastore_v3/content_bindings.ts",
@@ -427,6 +517,10 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // audit entry records.
   "src/cli/commands/datastore_claim.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
   "src/cli/commands/datastore_release.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
+  // `datastore compact --history` folds the history now,
+  // under the command's writer lease, and its outcome is the policy's
+  "src/cli/commands/datastore_compact.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
+  "src/libswamp/datastores/compact_history.ts -> src/domain/datastore_v3/compaction_policy.ts",
   "src/cli/commands/serve_startup_settings.ts -> src/domain/datastore_v3/datastore_owner.ts",
   "src/libswamp/datastores/claim.ts -> src/domain/datastore_v3/datastore_owner.ts",
   "src/serve/connection.ts -> src/domain/datastore_v3/datastore_owner.ts",
@@ -453,9 +547,11 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // checkout lists serve's leases in lock status, adopts an explicit lease
   // when it takes a behavior's lock, and holds one across commands with
   // `model lease`.
+  "src/serve/datastore_locks.ts -> src/domain/datastore_v3/command_lease_handover.ts",
   "src/serve/datastore_locks.ts -> src/domain/datastore_v3/commit_store.ts",
   "src/serve/datastore_locks.ts -> src/domain/datastore_v3/partition_key.ts",
   "src/serve/datastore_locks.ts -> src/domain/datastore_v3/persisted_lease.ts",
+  "src/serve/datastore_locks.ts -> src/domain/datastore_v3/takeover_grace.ts",
   "src/serve/datastore_locks.ts -> src/domain/datastore_v3/writer_lease.ts",
   "src/cli/commands/datastore_lock.ts -> src/infrastructure/datastore_v3/serve_upstream_registry.ts",
   "src/cli/commands/datastore_status.ts -> src/infrastructure/datastore_v3/serve_upstream_registry.ts",
@@ -464,6 +560,7 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/cli/repo_context.ts -> src/infrastructure/datastore_v3/explicit_model_leases.ts",
   "src/cli/commands/model_lease.ts -> src/infrastructure/datastore_v3/explicit_model_leases.ts",
   "src/cli/commands/model_lease.ts -> src/infrastructure/datastore_v3/serve_upstream_registry.ts",
+  "src/cli/commands/model_lease.ts -> src/infrastructure/datastore_v3/offline_lease_entries.ts",
   // swamp-club#4195: offline work. A method run or workflow step is judged
   // by the offline rules before it starts, against the explicit leases the
   // checkout recorded and serve's clock; the refusals exit 75.
@@ -496,6 +593,10 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // stable, retryable code serve answers with and the CLI maps to exit 75.
   "src/presentation/output/error_output.ts -> src/domain/datastore_v3/persisted_lease.ts",
   "src/serve/datastore_api.ts -> src/domain/datastore_v3/persisted_lease.ts",
+  // forwarded commits compete only on the partitions they are judged against
+  "src/serve/datastore_api.ts -> src/domain/datastore_v3/forwarded_commit_class.ts",
+  "src/serve/datastore_api.ts -> src/infrastructure/datastore_v3/partition_locks.ts",
+  "src/serve/forwarded_commit_gate.ts -> src/domain/datastore_v3/forwarded_commit_class.ts",
   // swamp-club#4253: another command setting up a serve-mode checkout's copy
   // is a stable, retryable code the CLI maps to exit 75.
   "src/presentation/output/error_output.ts -> src/domain/datastore_v3/copy_setup_raced_error.ts",
@@ -507,9 +608,6 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // copy; a refused step names the lease-lost code; a lapsed lease decides a
   // run's exit; serve unreachable bounds the teardown.
   "src/cli/commands/datastore_lock.ts -> src/infrastructure/datastore_v3/serve_datastore_client.ts",
-  "src/cli/commands/model_method_run.ts -> src/infrastructure/datastore_v3/serve_lock.ts",
-  "src/cli/commands/workflow_resume.ts -> src/infrastructure/datastore_v3/serve_lock.ts",
-  "src/cli/commands/workflow_run.ts -> src/infrastructure/datastore_v3/serve_lock.ts",
   "src/cli/repo_context.ts -> src/domain/datastore_v3/commit_log_unit_of_work.ts",
   // a namespace merge keeps file times, so it owes the checkout a full recovery
   "src/cli/commands/datastore_namespace.ts -> src/infrastructure/datastore_v3/v3_catalog.ts",
@@ -518,6 +616,11 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/cli/remote_run.ts -> src/domain/datastore_v3/commit_log_unit_of_work.ts",
   "src/cli/remote_run.ts -> src/domain/datastore_v3/serve_leader.ts",
   "src/cli/remote_run.ts -> src/domain/datastore_v3/writer_lease.ts",
+  // a file lock's holder is judged gone by the rule the writer lease uses
+  "src/cli/repo_context.ts -> src/domain/datastore_v3/process_liveness.ts",
+  "src/cli/repo_context.ts -> src/infrastructure/datastore_v3/process_identity.ts",
+  "src/infrastructure/persistence/file_lock.ts -> src/domain/datastore_v3/process_liveness.ts",
+  "src/infrastructure/persistence/file_lock.ts -> src/infrastructure/datastore_v3/process_identity.ts",
 ];
 
 Deno.test("datastore v3: no production code outside v3 imports it", async () => {
@@ -567,11 +670,17 @@ const CHECKPOINT = /wal_(?:auto)?checkpoint/i;
 
 /** v3 files that mention a checkpoint pragma, as `file:line`. */
 const PINNED_V3_CHECKPOINTS: readonly string[] = [
+  // Auto-checkpoint off on the Worker's own connection building an index on a
+  // store Litestream may replicate.
+  "src/infrastructure/datastore_v3/base_files_owner_index.ts:40",
+  // A restored temp file, never replicated, checkpointed so it holds the whole
+  // database before an install renames it into place.
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:5200",
   // Off on every open connection before this node's sidecar starts on a copy
   // a serve follower opened with the default.
-  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4163",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:5468",
   // Auto-checkpoint off on a copy Litestream replicates (swamp-club#3935).
-  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4190",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:5503",
 ];
 
 Deno.test("datastore v3: no v3 code forces or tunes a WAL checkpoint", async () => {
@@ -627,6 +736,68 @@ Deno.test("datastore v3: partition keys are built only by partitionOf()", async 
   );
 });
 
+/** What builds a definition's record, or appends a commit to a log. */
+const DEFINITION_RECORD = /new (?:ConfigChanges|AutoDefinitionChanges)\(/;
+const LOG_APPEND =
+  /(?:ommitStore|[sS]ink|target|upstream|batch|partition|v3)\.append(?:Forwarded)?\(/;
+
+/** Files that build definition records; each hands them to a commit unit. */
+const PINNED_DEFINITION_RECORD_BUILDERS: readonly string[] = [
+  // builds a store no one uses yet, from a datastore the rule never judged
+  "src/domain/datastore_v3/migration/migration_mapping.ts",
+  // asks serve whether a delete is allowed; commits nothing
+  "src/infrastructure/datastore_v3/delete_preflight.ts",
+  "src/infrastructure/datastore_v3/v3_config_adoption.ts",
+  "src/infrastructure/persistence/config_staging.ts",
+  // evaluated workflows, which hold no name
+  "src/infrastructure/persistence/yaml_evaluated_workflow_repository.ts",
+];
+
+/** Files that append commits. */
+const PINNED_LOG_APPENDERS: readonly string[] = [
+  // checks each name under its lock
+  "src/infrastructure/datastore_v3/commit_log_unit_of_work.ts",
+  // checks each name again before a prepared commit lands
+  "src/infrastructure/datastore_v3/commit_outbox_recovery.ts",
+  // lands what serve's API checked, and checks again under the lock
+  "src/infrastructure/datastore_v3/forwarded_commit.ts",
+  // the sinks the unit above appends through
+  "src/infrastructure/datastore_v3/outbox_commit_sink.ts",
+  "src/infrastructure/datastore_v3/serve_commit_sink.ts",
+  // a client's copy of commits serve already landed
+  "src/infrastructure/datastore_v3/serve_catch_up.ts",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts",
+  "src/infrastructure/datastore_v3/v3_datastore.ts",
+];
+
+for (
+  const [what, pattern, pinned] of [
+    [
+      "build definition records",
+      DEFINITION_RECORD,
+      PINNED_DEFINITION_RECORD_BUILDERS,
+    ],
+    ["append commits", LOG_APPEND, PINNED_LOG_APPENDERS],
+  ] as const
+) {
+  Deno.test(`datastore v3: the files that ${what} are reviewed for the one-name rule`, async () => {
+    const found: string[] = [];
+    for await (const filePath of productionSourceFiles(SRC_DIR)) {
+      const rel = repoRelative(filePath);
+      if (rel.endsWith("_test_helpers.ts")) continue;
+      if (pattern.test(await Deno.readTextFile(filePath))) found.push(rel);
+    }
+    assertPinnedSet(
+      found.sort(),
+      pinned,
+      `Files that ${what}`,
+      "A definition's name has one holder (swamp-club#6580). A definition is\n" +
+        "saved through the commit unit, or through serve's forwarded check, which\n" +
+        "both ask definitionNames.taken(). Pin a new file only once it does too.",
+    );
+  });
+}
+
 const FS_STORAGE = "src/infrastructure/persistence/fs_datastore_storage.ts";
 
 /** Production imports of the filesystem storage. */
@@ -642,6 +813,14 @@ const PINNED_FS_STORAGE_IMPORTERS: readonly string[] = [
   // swamp-club#3985: a checkout whose upstream is serve caches chunks in a
   // filesystem storage under its own .swamp/, with serve behind it.
   "src/infrastructure/datastore_v3/serve_datastore_storage.ts -> src/infrastructure/persistence/fs_datastore_storage.ts",
+  // migrate-v3 builds a filesystem v3 datastore in a staging directory and
+  // verifies its chunks there before it is installed
+  // and verify reads the switched filesystem datastore's chunks the same way
+  "src/infrastructure/datastore_v3/migration/migration_post_verify.ts -> src/infrastructure/persistence/fs_datastore_storage.ts",
+  "src/infrastructure/datastore_v3/migration/migration_runner.ts -> src/infrastructure/persistence/fs_datastore_storage.ts",
+  "src/infrastructure/datastore_v3/migration/v3_target_builder.ts -> src/infrastructure/persistence/fs_datastore_storage.ts",
+  // the bucket seed reads the chunks the builder staged
+  "src/infrastructure/datastore_v3/migration/v3_bucket_seed.ts -> src/infrastructure/persistence/fs_datastore_storage.ts",
 ];
 
 Deno.test("datastore v3: no production code imports the filesystem storage", async () => {
@@ -670,8 +849,8 @@ const STORAGE_CALL = /\.storage\??\.?\(/;
 const PINNED_STORAGE_CALLS: readonly string[] = [
   // swamp-club#3534: setup checks a bucket holds no chunk, and the binding
   // gives a bucket v3 datastore its chunk storage.
-  "src/infrastructure/datastore_v3/v3_bucket_setup.ts:105",
-  "src/infrastructure/datastore_v3/v3_datastore_binding.ts:285",
+  "src/infrastructure/datastore_v3/v3_bucket_setup.ts:110",
+  "src/infrastructure/datastore_v3/v3_datastore_binding.ts:341",
 ];
 
 Deno.test("datastore v3: no production code calls a provider's storage()", async () => {
@@ -918,6 +1097,8 @@ const PINNED_COMPACTION_IMPORTERS: readonly string[] = [
   // v3, where a removed version can be written again.
   "src/libswamp/data/run_artifact_check.ts -> src/domain/datastore_v3/run_artifact_resolution.ts",
   "src/libswamp/models/output_data.ts -> src/domain/datastore_v3/run_artifact_resolution.ts",
+  // an operator's compaction reports the policy's outcome
+  "src/libswamp/datastores/compact_history.ts -> src/domain/datastore_v3/compaction_policy.ts",
 ];
 
 Deno.test("datastore v3: no production code outside v3 imports history compaction", async () => {
@@ -1087,6 +1268,8 @@ Deno.test("datastore v3: only the replica target resolver calls replicaPaths()",
  * gives a bucket datastore its replica (swamp-club#3534).
  */
 const PINNED_REPLICA_TARGET_RESOLVER_USERS: readonly string[] = [
+  // a bucket datastore's place, for migrate-v3; never its replica
+  "src/infrastructure/datastore_v3/migration/migration_locator.ts",
   "src/infrastructure/datastore_v3/v3_datastore_binding.ts",
 ];
 
@@ -1124,6 +1307,8 @@ const PINNED_COMMITS_DB_NAMERS: readonly string[] = [
   // datastore's root commits.db to tell a v3 datastore whose marker a
   // crash lost from a v2 one; persistence may not import v3_datastore.ts.
   "src/infrastructure/persistence/datastore_format_guard.ts",
+  // a staging datastore migrate-v3 builds: no checkout copy of it exists
+  "src/infrastructure/datastore_v3/migration/v3_target_builder.ts",
 ];
 
 Deno.test("datastore v3: only v3_datastore.ts names commits.db", async () => {
@@ -1151,6 +1336,8 @@ Deno.test("datastore v3: only v3_datastore.ts names commits.db", async () => {
  */
 const PINNED_V3_DATASTORE_FOR_CALLERS: readonly string[] = [
   "src/cli/commands/datastore_gc.ts",
+  // after requireInitializedRepoReadOnly, as datastore status
+  "src/cli/commands/datastore_log.ts",
   "src/cli/commands/datastore_status.ts",
   "src/cli/commands/serve.ts",
   // swamp-club#3473: after requireInitializedRepo made the copy current.
@@ -1163,6 +1350,11 @@ const PINNED_V3_DATASTORE_FOR_CALLERS: readonly string[] = [
   // Called with a repository context open, which made the copy current.
   "src/cli/last_evaluated_trust.ts",
   "src/serve/handlers/admin_handlers.ts",
+  // after doctor opened a repository context, or serve
+  // caught its read model up.
+  "src/infrastructure/datastore_v3/definition_name_inspection.ts",
+  // Under the seed's writer hold, which ensureV3CopyCurrent made current.
+  "src/infrastructure/datastore_v3/migration/v3_bucket_seed.ts",
 ];
 
 Deno.test("datastore v3: v3DatastoreFor's callers are pinned", async () => {
@@ -1218,6 +1410,12 @@ Deno.test("datastore v3: no production code keeps a v3 extension datastore off t
 const PINNED_BUCKET_NAMESPACED_STORE_USERS: readonly string[] = [
   // Signal waits and retention watermarks, through v3BucketNamespacedStoreAt.
   "src/infrastructure/datastore_v3/v3_repo_context.ts",
+  // migrate-v3 copies v2's control plane to, and verifies it at, the path the
+  // binding's solo namespaced store reads
+  "src/infrastructure/datastore_v3/migration/migration_runner.ts",
+  "src/infrastructure/datastore_v3/migration/migration_verify.ts",
+  // a bucket revert reads the seed's staged copy of that same path as its baseline
+  "src/infrastructure/datastore_v3/migration/left_in_v3.ts",
 ];
 
 Deno.test("datastore v3: a bucket datastore's namespaced records live only under ns/", async () => {

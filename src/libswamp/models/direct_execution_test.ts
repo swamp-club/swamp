@@ -31,6 +31,7 @@ import {
 import type { ModelDefinition } from "../../domain/models/model.ts";
 import { VaultSecretBag } from "../../domain/vaults/vault_secret_bag.ts";
 import { Definition } from "../../domain/definitions/definition.ts";
+import { DefinitionNameTakenError } from "../../domain/definitions/definition_name_taken.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { RunSensitiveValues } from "../../domain/secrets/mod.ts";
 import { deferredExpressionReference } from "../../domain/expressions/deferred_expression.ts";
@@ -129,6 +130,33 @@ Deno.test("routeInputsBySchema: rejects unknown keys", () => {
   if ("error" in result) {
     assertStringIncludes(result.error.message, "bogus");
     assertStringIncludes(result.error.message, "Unknown input");
+  }
+});
+
+Deno.test("routeInputsBySchema: a :json key for a valid input gets the command-line hint, other unknown keys do not", () => {
+  const modelDef = createTestModelDef(
+    z.object({ region: z.string() }),
+    { run: z.object({ env: z.record(z.string(), z.string()) }) },
+  );
+
+  const result = routeInputsBySchema(
+    { "env:json": '{"TOKEN":"hunter2"}', "region:json": '"x"', bogus: "v" },
+    "run",
+    modelDef,
+  );
+
+  assertEquals("error" in result, true);
+  if ("error" in result) {
+    const message = result.error.message;
+    assertStringIncludes(
+      message,
+      "Unknown input(s): env:json, region:json, bogus",
+    );
+    assertStringIncludes(message, "env:json: the :json suffix only works");
+    assertStringIncludes(message, "give env its value directly");
+    assertStringIncludes(message, "give region its value directly");
+    assertEquals(message.includes("give bogus"), false);
+    assertEquals(message.includes("hunter2"), false);
   }
 });
 
@@ -786,6 +814,139 @@ Deno.test("resolveOrCreateDefinition: removes stale keys when globalArgs change"
     );
     assertEquals(result.globalArgsUpdated, true);
   }
+});
+
+async function runLeavingOut(options: {
+  stored: Record<string, unknown>;
+  inputs: Record<string, unknown>;
+  globalArgs?: Record<string, unknown>;
+  auto?: boolean;
+  method?: string;
+}) {
+  const modelDef = createTestModelDef(
+    z.object({
+      region: z.string().optional(),
+      force: z.boolean().optional(),
+      host: z.string().optional(),
+    }),
+    { run: z.object({}), connect: z.object({ host: z.string() }) },
+  );
+  const type = ModelType.create("test/model");
+  const definition = Definition.create({
+    name: "existing-model",
+    type: "test/model",
+    typeVersion: "2026.01.01.1",
+    globalArguments: options.stored,
+  });
+  const saved: unknown[] = [];
+  let autoChecks = 0;
+  const result = await resolveOrCreateDefinition(
+    {
+      lookupDefinition: () => Promise.resolve({ definition, type }),
+      getModelDef: () => modelDef,
+      saveDefinition: (_type, def) => {
+        saved.push({ ...def.globalArguments });
+        return Promise.resolve();
+      },
+      getDefinitionPath: (_type, id) => `/tmp/models/test/model/${id}.yaml`,
+      isAutoDefinition: () => {
+        autoChecks++;
+        return Promise.resolve(options.auto ?? true);
+      },
+    },
+    "test/model",
+    "existing-model",
+    options.method ?? "run",
+    options.inputs,
+    type,
+    modelDef,
+    options.globalArgs,
+  );
+  assert(result.ok);
+  return {
+    ranWith: result.definition.globalArguments as Record<string, unknown>,
+    updated: result.globalArgsUpdated,
+    saved,
+    autoChecks,
+  };
+}
+
+const LEFT_OUT_STORED = { region: "us", force: true };
+
+for (
+  const [form, given] of [
+    ["inputs", { inputs: { region: "us" } }],
+    ["globalArgs", { inputs: {}, globalArgs: { region: "us" } }],
+  ] as const
+) {
+  Deno.test(`resolveOrCreateDefinition: a global argument left out of ${form} is dropped from an auto-definition though the given one is unchanged`, async () => {
+    const run = await runLeavingOut({ stored: LEFT_OUT_STORED, ...given });
+    assertEquals(run.ranWith, { region: "us" });
+    assertEquals(run.saved, [{ region: "us" }]);
+    assertEquals(run.updated, true);
+  });
+}
+
+Deno.test("resolveOrCreateDefinition: a definition someone wrote keeps the global arguments a run leaves out while the given ones match", async () => {
+  const run = await runLeavingOut({
+    stored: LEFT_OUT_STORED,
+    inputs: { region: "us" },
+    auto: false,
+  });
+  assertEquals(run.ranWith, LEFT_OUT_STORED);
+  assertEquals(run.saved, []);
+  assertEquals(run.updated, false);
+});
+
+Deno.test("resolveOrCreateDefinition: a run giving no global arguments keeps an auto-definition's stored ones", async () => {
+  for (const globalArgs of [undefined, {}]) {
+    const run = await runLeavingOut({
+      stored: LEFT_OUT_STORED,
+      inputs: {},
+      globalArgs,
+    });
+    assertEquals(run.ranWith, LEFT_OUT_STORED);
+    assertEquals(run.saved, []);
+  }
+});
+
+Deno.test("resolveOrCreateDefinition: a run giving every stored global argument unchanged never asks whether the definition is auto-created", async () => {
+  const run = await runLeavingOut({
+    stored: LEFT_OUT_STORED,
+    inputs: { region: "us", force: true },
+  });
+  assertEquals(run.saved, []);
+  assertEquals(run.autoChecks, 0);
+});
+
+Deno.test("resolveOrCreateDefinition: a global argument the method's own argument hides is not left out by inputs, but is by globalArgs", async () => {
+  const stored = { region: "us", host: "a" };
+  const inputs = await runLeavingOut({
+    stored,
+    method: "connect",
+    inputs: { region: "us", host: "b" },
+  });
+  assertEquals(inputs.ranWith, stored);
+  assertEquals(inputs.saved, []);
+
+  for (const region of ["us", "eu"]) {
+    const replaced = await runLeavingOut({
+      stored: { ...stored, force: true },
+      method: "connect",
+      inputs: { region, host: "b" },
+    });
+    assertEquals(replaced.ranWith, { region, host: "a" });
+    assertEquals(replaced.saved, [{ region, host: "a" }]);
+  }
+
+  const explicit = await runLeavingOut({
+    stored,
+    method: "connect",
+    inputs: { host: "b" },
+    globalArgs: { region: "us" },
+  });
+  assertEquals(explicit.ranWith, { region: "us" });
+  assertEquals(explicit.saved, [{ region: "us" }]);
 });
 
 Deno.test("resolveOrCreateDefinition: rejects type mismatch", async () => {
@@ -1757,6 +1918,98 @@ Deno.test("resolveOrCreateDefinition: with lockDir race loser removes global arg
   });
 });
 
+for (const locked of [true, false]) {
+  Deno.test(`resolveOrCreateDefinition: ${locked ? "with" : "without"} lockDir a run whose create is refused drops the stored global arg it leaves out, and keeps one the method hides`, async () => {
+    await withTempDir(async (lockDir) => {
+      const modelDef = createTestModelDef(
+        z.object({
+          region: z.string(),
+          force: z.boolean().optional(),
+          host: z.string().optional(),
+        }),
+        { connect: z.object({ host: z.string() }) },
+      );
+      const type = ModelType.create("test/model");
+      const winner = Definition.create({
+        name: "shared",
+        type: "test/model",
+        typeVersion: "2026.01.01.1",
+        globalArguments: { region: "us", force: true, host: "a" },
+      });
+      let refused = false;
+      const saved: unknown[] = [];
+      const result = await resolveOrCreateDefinition(
+        {
+          lookupDefinition: () =>
+            Promise.resolve(refused ? { definition: winner, type } : null),
+          getModelDef: () => modelDef,
+          saveDefinition: (_type, definition, creates) => {
+            if (creates) {
+              refused = true;
+              return Promise.reject(new DefinitionNameTakenError("shared"));
+            }
+            saved.push({ ...definition.globalArguments });
+            return Promise.resolve();
+          },
+          getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
+          isAutoDefinition: () => Promise.resolve(true),
+        },
+        "test/model",
+        "shared",
+        "connect",
+        { region: "us", host: "b" },
+        type,
+        modelDef,
+        undefined,
+        locked ? lockDir : undefined,
+      );
+      assert(result.ok);
+      assertEquals(result.definition.id, winner.id);
+      assertEquals(result.definition.globalArguments, {
+        region: "us",
+        host: "a",
+      });
+      assertEquals(saved, [{ region: "us", host: "a" }]);
+    });
+  });
+}
+
+Deno.test("resolveOrCreateDefinition: with lockDir race loser removes a global arg it leaves out though the one it gives matches", async () => {
+  await withTempDir(async (lockDir) => {
+    const modelDef = createTestModelDef(
+      z.object({ message: z.string(), force: z.boolean().optional() }),
+      { record: z.object({ label: z.string() }) },
+    );
+    const resolvedType = ModelType.create("test/model");
+    const winnerDef = Definition.create({
+      name: "shared",
+      type: "test/model",
+      typeVersion: "2026.01.01.1",
+      globalArguments: { message: "a", force: true },
+    });
+    const saved: Definition[] = [];
+
+    const result = await resolveOrCreateDefinition(
+      {
+        ...raceLoserDeps(winnerDef, resolvedType, modelDef, saved),
+        isAutoDefinition: () => Promise.resolve(true),
+      },
+      "test/model",
+      "shared",
+      "record",
+      { label: "b" },
+      resolvedType,
+      modelDef,
+      { message: "a" },
+      lockDir,
+    );
+
+    assert(result.ok);
+    assertEquals(result.definition.globalArguments, { message: "a" });
+    assertEquals(saved.map((d) => d.globalArguments), [{ message: "a" }]);
+  });
+});
+
 Deno.test("resolveOrCreateDefinition: stores a data-read secret as its vault reference and runs with the value (swamp-club#2171)", async () => {
   const modelDef = createTestModelDef(
     z.object({ token: z.string(), region: z.string() }),
@@ -2175,4 +2428,291 @@ Deno.test("resolveOrCreateDefinition: concurrent first runs of an integration re
     create("test/other"),
   ]);
   assertEquals(idOf(three) === idOf(four), false);
+});
+
+Deno.test("resolveOrCreateDefinition: refuses to create a name whose data is recorded under an id no definition holds", async () => {
+  const modelDef = createTestModelDef(undefined, { run: z.object({}) });
+  const resolvedType = ModelType.create("test/model");
+  let saved = false;
+  const asked: string[] = [];
+
+  const result = await resolveOrCreateDefinition(
+    {
+      lookupDefinition: () => Promise.resolve(null),
+      getModelDef: () => modelDef,
+      saveDefinition: () => {
+        saved = true;
+        return Promise.resolve();
+      },
+      getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
+      findOrphanedOwners: (name, type) => {
+        asked.push(`${type.normalized}/${name}`);
+        return Promise.resolve([{
+          modelType: "test/model",
+          modelId: "46407732-d828-4573-a35b-d95c86faa7ef",
+          modelName: "item-1",
+        }]);
+      },
+    },
+    "test/model",
+    "item-1",
+    "run",
+    {},
+    resolvedType,
+    modelDef,
+  );
+
+  assertEquals(result.ok, false);
+  if (!result.ok) {
+    assertEquals(result.error.code, "behavior_orphaned");
+    assertStringIncludes(
+      result.error.message,
+      "46407732-d828-4573-a35b-d95c86faa7ef",
+    );
+    assertStringIncludes(result.error.message, "reconnect item-1");
+  }
+  assertEquals(saved, false);
+  assertEquals(asked, ["test/model/item-1"]);
+});
+
+Deno.test("resolveOrCreateDefinition: creates when no orphaned data is recorded under the name", async () => {
+  const modelDef = createTestModelDef(undefined, { run: z.object({}) });
+  let saved = false;
+
+  const result = await resolveOrCreateDefinition(
+    {
+      lookupDefinition: () => Promise.resolve(null),
+      getModelDef: () => modelDef,
+      saveDefinition: () => {
+        saved = true;
+        return Promise.resolve();
+      },
+      getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
+      findOrphanedOwners: () => Promise.resolve([]),
+    },
+    "test/model",
+    "item-2",
+    "run",
+    {},
+    ModelType.create("test/model"),
+    modelDef,
+  );
+
+  assertEquals(result.ok, true);
+  assertEquals(saved, true);
+});
+
+Deno.test("resolveOrCreateDefinition: an existing definition is adopted without asking about orphaned data", async () => {
+  const modelDef = createTestModelDef(undefined, { run: z.object({}) });
+  const resolvedType = ModelType.create("test/model");
+  const existing = Definition.create({ name: "item-3", type: "test/model" });
+  let asked = false;
+
+  const result = await resolveOrCreateDefinition(
+    {
+      lookupDefinition: () =>
+        Promise.resolve({ definition: existing, type: resolvedType }),
+      getModelDef: () => modelDef,
+      saveDefinition: () => Promise.resolve(),
+      getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
+      findOrphanedOwners: () => {
+        asked = true;
+        return Promise.resolve([]);
+      },
+    },
+    "test/model",
+    "item-3",
+    "run",
+    {},
+    resolvedType,
+    modelDef,
+  );
+
+  assertEquals(result.ok, true);
+  if (result.ok) assertEquals(result.definition.id, existing.id);
+  assertEquals(asked, false);
+});
+
+Deno.test("resolveOrCreateDefinition: on a datastore where reconnect refuses, the orphan refusal names only data prune", async () => {
+  const modelDef = createTestModelDef(undefined, { run: z.object({}) });
+  const result = await resolveOrCreateDefinition(
+    {
+      lookupDefinition: () => Promise.resolve(null),
+      getModelDef: () => modelDef,
+      saveDefinition: () => Promise.resolve(),
+      getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
+      orphansReconnectable: false,
+      findOrphanedOwners: () =>
+        Promise.resolve([{
+          modelType: "test/model",
+          modelId: "46407732-d828-4573-a35b-d95c86faa7ef",
+          modelName: "item-1",
+        }]),
+    },
+    "test/model",
+    "item-1",
+    "run",
+    {},
+    ModelType.create("test/model"),
+    modelDef,
+  );
+  assertEquals(result.ok, false);
+  if (!result.ok) {
+    assertEquals(result.error.code, "behavior_orphaned");
+    assertEquals(result.error.message.includes("reconnect"), false);
+    assertStringIncludes(result.error.message, "'swamp data prune'");
+  }
+});
+
+Deno.test("resolveOrCreateDefinition: a lookup that could not reach the datastore refuses without suggesting a prune", async () => {
+  const modelDef = createTestModelDef(undefined, { run: z.object({}) });
+  const result = await resolveOrCreateDefinition(
+    {
+      lookupDefinition: () => Promise.resolve(null),
+      getModelDef: () => modelDef,
+      saveDefinition: () => Promise.resolve(),
+      getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
+      datastoreUnchecked: () => true,
+      findOrphanedOwners: () =>
+        Promise.resolve([{
+          modelType: "test/model",
+          modelId: "46407732-d828-4573-a35b-d95c86faa7ef",
+          modelName: "item-1",
+        }]),
+    },
+    "test/model",
+    "item-1",
+    "run",
+    {},
+    ModelType.create("test/model"),
+    modelDef,
+  );
+  assertEquals(result.ok, false);
+  if (!result.ok) {
+    assertEquals(result.error.code, "behavior_orphaned");
+    assertEquals(result.error.message.includes("prune"), false);
+    assertStringIncludes(result.error.message, "could not reach the datastore");
+  }
+});
+
+async function resolveWithTags(
+  lookups: Array<Definition | null>,
+  tags: Record<string, string> | undefined,
+  lockDir?: string,
+) {
+  const modelDef = createTestModelDef(z.object({}));
+  const type = ModelType.create("test/tagged");
+  const saved: Definition[] = [];
+  const queue = [...lookups];
+  const result = await resolveOrCreateDefinition(
+    {
+      lookupDefinition: () => {
+        const definition = queue.shift() ?? null;
+        return Promise.resolve(definition && { definition, type });
+      },
+      getModelDef: () => modelDef,
+      saveDefinition: (_type, definition) => {
+        saved.push(definition);
+        return Promise.resolve();
+      },
+      getDefinitionPath: (_type, id) => `${id}.yaml`,
+    },
+    "test/tagged",
+    "item-1",
+    "run",
+    {},
+    type,
+    modelDef,
+    undefined,
+    lockDir,
+    undefined,
+    undefined,
+    undefined,
+    tags && { tags },
+  );
+  return { result, saved };
+}
+
+const taggedItem = (tags: Record<string, string>) =>
+  Definition.create({ name: "item-1", type: "test/tagged", tags });
+
+Deno.test("resolveOrCreateDefinition: a created definition has the requested tags, and none when none were asked for", async () => {
+  const tagged = await resolveWithTags([null], { factory: "a" });
+  assert(tagged.result.ok && tagged.result.created);
+  assertEquals(tagged.saved.map((d) => d.tags), [{ factory: "a" }]);
+  assertEquals(tagged.result.unheldTags, undefined);
+
+  const untagged = await resolveWithTags([null], undefined);
+  assertEquals(untagged.saved.map((d) => d.tags), [{}]);
+});
+
+Deno.test("resolveOrCreateDefinition: an existing definition keeps its tags and reports the ones it lacks", async () => {
+  const { result, saved } = await resolveWithTags(
+    [taggedItem({ factory: "b", env: "prod" })],
+    { factory: "a", env: "prod" },
+  );
+  assert(result.ok && !result.created);
+  assertEquals(saved, []);
+  assertEquals(result.definition.tags, { factory: "b", env: "prod" });
+  assertEquals(result.unheldTags, ["factory"]);
+});
+
+Deno.test("resolveOrCreateDefinition: a creation race loser reports the tags the winner lacks", async () => {
+  const lockDir = await Deno.makeTempDir({ prefix: "swamp-creation-tags-" });
+  try {
+    const { result, saved } = await resolveWithTags(
+      [null, taggedItem({})],
+      { factory: "a" },
+      lockDir,
+    );
+    assert(result.ok && !result.created);
+    assertEquals(saved, []);
+    assertEquals(result.unheldTags, ["factory"]);
+  } finally {
+    await Deno.remove(lockDir, { recursive: true }).catch((error) => {
+      if (Deno.build.os !== "windows") throw error;
+    });
+  }
+});
+
+Deno.test("resolveOrCreateDefinition: a tag it cannot store is refused before anything is saved", async () => {
+  const { result, saved } = await resolveWithTags([null], { specName: "x" });
+  assert(!result.ok);
+  assertStringIncludes(result.error.message, "reserved");
+  assertEquals(saved, []);
+});
+
+Deno.test("resolveOrCreateDefinition: the orphan refusal names the definition files that could not be read, not a prune", async () => {
+  const modelDef = createTestModelDef(undefined, { run: z.object({}) });
+  const result = await resolveOrCreateDefinition(
+    {
+      lookupDefinition: () => Promise.resolve(null),
+      getModelDef: () => modelDef,
+      saveDefinition: () => Promise.resolve(),
+      getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
+      findOrphanedOwners: () =>
+        Promise.resolve([{
+          modelType: "test/model",
+          modelId: "id-1",
+          modelName: "item-1",
+        }]),
+      unreadableDefinitions: () =>
+        Promise.resolve({
+          text: "models/item-1.yaml (empty)",
+          paths: ["models/item-1.yaml"],
+        }),
+    },
+    "test/model",
+    "item-1",
+    "run",
+    {},
+    ModelType.create("test/model"),
+    modelDef,
+  );
+  assertEquals(result.ok, false);
+  if (!result.ok) {
+    assertEquals(result.error.code, "behavior_orphaned");
+    assertStringIncludes(result.error.message, "models/item-1.yaml (empty)");
+    assertEquals(result.error.message.includes("prune"), false);
+  }
 });

@@ -23,6 +23,8 @@ import { wordedError, wordedText } from "../domain/behavior_wording.ts";
 import type { ModelDefinition } from "../domain/models/model.ts";
 import type { DataPlaneClient } from "./data_plane_client.ts";
 import type { WithheldAsset } from "../domain/remote/protocol.ts";
+import type { EventSourceTypeInfo } from "../domain/event_sources/event_source_type_registry.ts";
+import { eventSourceKindAdapter } from "../domain/extensions/event_source_kind_adapter.ts";
 import { primaryExport } from "../domain/extensions/kind_adapter.ts";
 import {
   BEHAVIOR_EXPORT_NAME,
@@ -40,10 +42,18 @@ export interface LoadedBundle {
   withheldAssets?: readonly WithheldAsset[];
 }
 
+/** an add-on bundle's `extension` export, as its author wrote it */
+export interface LoadedExtension {
+  type: string;
+  methods: Record<string, unknown>[];
+  resources?: Record<string, unknown>;
+}
+
 export class WorkerBundleCache {
   readonly #cacheDir: string;
   readonly #client: DataPlaneClient;
   readonly #loaded = new Map<string, Promise<LoadedBundle>>();
+  readonly #loadedExtensions = new Map<string, Promise<LoadedExtension>>();
 
   constructor(cacheDir: string, client: DataPlaneClient) {
     this.#cacheDir = cacheDir;
@@ -59,6 +69,93 @@ export class WorkerBundleCache {
     this.#loaded.set(fingerprint, loading);
     loading.catch(() => this.#loaded.delete(fingerprint));
     return loading;
+  }
+
+  loadExtension(
+    fingerprint: string,
+    signal?: AbortSignal,
+  ): Promise<LoadedExtension> {
+    const cached = this.#loadedExtensions.get(fingerprint);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const loading = this.#loadExtensionUncached(fingerprint, signal);
+    this.#loadedExtensions.set(fingerprint, loading);
+    loading.catch(() => this.#loadedExtensions.delete(fingerprint));
+    return loading;
+  }
+
+  /** the bundle's event source, its files fetched beside it */
+  async loadEventSource(
+    fingerprint: string,
+    type: string,
+    signal?: AbortSignal,
+  ): Promise<Pick<EventSourceTypeInfo, "configSchema" | "create">> {
+    const { bundleDir, bundlePath } = await this.#fetchBundle(
+      fingerprint,
+      signal,
+    );
+    await this.#prefetchAssets(fingerprint, bundleDir, signal);
+    const module = await import(toFileUrl(bundlePath).href) as Record<
+      string,
+      unknown
+    >;
+    const checked = eventSourceKindAdapter.validatePrimaryExport(
+      primaryExport(module, eventSourceKindAdapter),
+    );
+    if (
+      !checked.success ||
+      eventSourceKindAdapter.normalizeType(checked.data) !== type.toLowerCase()
+    ) {
+      throw new Error(`the bundle does not export event source '${type}'`);
+    }
+    return checked.data as unknown as EventSourceTypeInfo;
+  }
+
+  async #loadExtensionUncached(
+    fingerprint: string,
+    signal?: AbortSignal,
+  ): Promise<LoadedExtension> {
+    const { bundlePath } = await this.#fetchBundle(fingerprint, signal);
+    const module = await import(toFileUrl(bundlePath).href) as Record<
+      string,
+      unknown
+    >;
+    const extension = module.extension as Partial<LoadedExtension> | undefined;
+    if (
+      !extension || typeof extension !== "object" ||
+      typeof extension.type !== "string" || !Array.isArray(extension.methods)
+    ) {
+      throw wordedError(
+        wordedText((w) =>
+          `Bundle '${fingerprint}' does not export a ${w.noun} add-on`
+        ),
+      );
+    }
+    return extension as LoadedExtension;
+  }
+
+  async #fetchBundle(
+    fingerprint: string,
+    signal?: AbortSignal,
+  ): Promise<{ bundleDir: string; bundlePath: string }> {
+    const bundleDir = join(this.#cacheDir, fingerprint);
+    const bundlePath = join(bundleDir, "bundle.js");
+    let js: string | null = null;
+    try {
+      js = await Deno.readTextFile(bundlePath);
+      logger.debug("Bundle {fingerprint} served from disk cache", {
+        fingerprint,
+      });
+    } catch {
+      js = null;
+    }
+    if (js === null) {
+      js = await this.#client.fetchBundle(fingerprint, signal);
+      await Deno.mkdir(bundleDir, { recursive: true });
+      await writeAtomically(bundlePath, new TextEncoder().encode(js), false);
+    }
+    return { bundleDir, bundlePath };
   }
 
   async #loadUncached(
@@ -79,22 +176,10 @@ export class WorkerBundleCache {
       return { modelDef };
     }
 
-    const bundleDir = join(this.#cacheDir, fingerprint);
-    const bundlePath = join(bundleDir, "bundle.js");
-    let js: string | null = null;
-    try {
-      js = await Deno.readTextFile(bundlePath);
-      logger.debug("Bundle {fingerprint} served from disk cache", {
-        fingerprint,
-      });
-    } catch {
-      js = null;
-    }
-    if (js === null) {
-      js = await this.#client.fetchBundle(fingerprint, signal);
-      await Deno.mkdir(bundleDir, { recursive: true });
-      await writeAtomically(bundlePath, new TextEncoder().encode(js), false);
-    }
+    const { bundleDir, bundlePath } = await this.#fetchBundle(
+      fingerprint,
+      signal,
+    );
 
     const { filesDir, withheld } = await this.#prefetchAssets(
       fingerprint,

@@ -186,6 +186,7 @@ function createMockWorkflowRunRepo(
     nextId: () => "mock-id" as ReturnType<WorkflowRunRepository["nextId"]>,
     getPath: () => "",
     deleteAllByWorkflowId: () => Promise.resolve(0),
+    deleteByIds: () => Promise.resolve([]),
     deleteOlderThan: () => Promise.resolve({ deleted: 0, bytesReclaimed: 0 }),
   };
 }

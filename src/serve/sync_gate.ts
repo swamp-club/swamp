@@ -97,6 +97,7 @@ export const SYNC_GATED_REQUESTS: ReadonlySet<string> = new Set([
   "data.prune",
   "data.rename",
   "extension.install",
+  "federation.member.remove",
   "extension.pull",
   "extension.rm",
   "extension.update",
@@ -117,6 +118,7 @@ export const SYNC_GATED_REQUESTS: ReadonlySet<string> = new Set([
   "workflow.create",
   "workflow.delete",
   "workflow.edit",
+  "workflow.recover",
   "workflow.reject",
 ]);
 
@@ -135,6 +137,12 @@ export const UNGATED_PUSH_HANDLERS: ReadonlySet<string> = new Set([
 ]);
 
 type GateMode = "exclusive" | "shared";
+
+interface GateOrder {
+  readonly ahead: boolean;
+}
+
+const IN_TURN: GateOrder = { ahead: false };
 
 /**
  * with no gate wired (filesystem datastores, tests) returns fn() directly, same
@@ -176,6 +184,25 @@ export function withRunSyncGate<T>(
   return withSharedSyncGate(gate, fn, kind);
 }
 
+/**
+ * a login mint pushes only its token's own paths, so it runs alongside run
+ * pushes and ahead of queued waiters, never alongside a pull; only the login
+ * mints may use it, pinned by a fitness test
+ */
+export function withLoginMintSyncGate<T>(
+  gate: SyncGate | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (!gate) return fn();
+  const ahead: GateOrder = { ahead: true };
+  return runGated(
+    gate,
+    "shared",
+    () => inRunSyncLane(gate, "push", fn, ahead),
+    ahead,
+  );
+}
+
 const runSyncLanes = new WeakMap<SyncGate, RunSyncLanes>();
 
 export function runSyncLanesOf(gate: SyncGate): RunSyncLanes {
@@ -191,6 +218,7 @@ async function inRunSyncLane<T>(
   gate: SyncGate,
   lane: RunSyncLane,
   fn: () => Promise<T>,
+  order: GateOrder = IN_TURN,
 ): Promise<T> {
   const lanes = runSyncLanesOf(gate);
   const controller = new AbortController();
@@ -198,7 +226,7 @@ async function inRunSyncLane<T>(
   Deno.unrefTimer(timer);
   let held = false;
   try {
-    await lanes.acquire(lane, controller.signal);
+    await lanes.acquire(lane, controller.signal, order.ahead);
     held = true;
   } catch {
     const waitedSec = GATE_WAIT_TIMEOUT_MS / 1000;
@@ -209,7 +237,7 @@ async function inRunSyncLane<T>(
   try {
     return await fn();
   } finally {
-    if (held) lanes.release();
+    if (held) lanes.release(order.ahead);
   }
 }
 
@@ -217,6 +245,7 @@ async function runGated<T>(
   gate: SyncGate,
   mode: GateMode,
   fn: () => Promise<T>,
+  order: GateOrder = IN_TURN,
 ): Promise<T> {
   let held = false;
   // Hand-rolled rather than AbortSignal.timeout: that timer is ref'd and
@@ -233,11 +262,13 @@ async function runGated<T>(
   const waitSpan = getTracer().startSpan("swamp.serve.sync_gate.wait", {
     attributes: {
       "sync_gate.mode": mode,
+      "sync_gate.ahead": order.ahead,
       ...diagnosticSpanAttributes("gate_wait"),
     },
   });
   try {
     if (mode === "exclusive") await gate.acquire(controller.signal);
+    else if (order.ahead) await gate.acquireSharedAhead(controller.signal);
     else await gate.acquireShared(controller.signal);
     held = true;
   } catch {
@@ -259,6 +290,7 @@ async function runGated<T>(
   } finally {
     if (held) {
       if (mode === "exclusive") gate.release();
+      else if (order.ahead) gate.releaseSharedAhead();
       else gate.releaseShared();
     }
   }

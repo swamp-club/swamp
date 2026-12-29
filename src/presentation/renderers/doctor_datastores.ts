@@ -20,10 +20,13 @@
 import { bold, dim, green, red, yellow } from "@std/fmt/colors";
 import { join } from "@std/path";
 import {
+  catalogRepairAdvice,
   type CatalogSurplus,
   type DoctorDatastoresEvent,
   MIXED_KIND_NAMES_LISTED,
   type MixedKindNamesSummary,
+  RENAME_DAMAGE_LISTED,
+  type RenameDamageSummary,
   type RepairCatalogDuplicateLatestEvent,
   type RepairCatalogIndexEvent,
   type RepairDatastoreFormatMarkerEvent,
@@ -41,10 +44,17 @@ import { describeUnreadableVersionReason } from "../../domain/data/unreadable_da
 import {
   escapeControlCharacters,
   escapeControlCharactersInMessage,
+  escapeControlCharactersInText,
 } from "../../domain/control_characters.ts";
 
 import type { UnpushedFilesSummary } from "../../domain/datastore/datastore_sync_service.ts";
 import type { EventHandlers } from "../../libswamp/stream.ts";
+import type { RepairV2IndexDamageEvent } from "../../libswamp/datastores/repair_v2_index_damage.ts";
+import type {
+  V2CachedOnlyVersion,
+  V2DataNameKey,
+  V2IndexDamageRepair,
+} from "../../domain/datastore/v2_index_damage.ts";
 import type { RetentionCheckSummary } from "../../libswamp/datastores/retention_check.ts";
 import { UserError } from "../../domain/errors.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
@@ -97,14 +107,20 @@ export function retentionDetailLines(summary: RetentionCheckSummary): string[] {
     if (kind.watermark) {
       lines.push(
         dim(
-          `    last pass ${kind.watermark.lastPassAt}, cutoff ${kind.watermark.cutoff}, ${
+          `    last pass ${
+            escapeControlCharacters(kind.watermark.lastPassAt)
+          }, cutoff ${escapeControlCharacters(kind.watermark.cutoff)}, ${
             kind.watermark.complete ? "complete" : "incomplete"
           }`,
         ),
       );
     }
     for (const item of kind.items) {
-      lines.push(`    ${red("•")} ${item.id} ${dim(item.at)}`);
+      lines.push(
+        `    ${red("•")} ${escapeControlCharacters(item.id)} ${
+          dim(escapeControlCharacters(item.at))
+        }`,
+      );
     }
     if (kind.overdue > kind.items.length) {
       lines.push(
@@ -146,15 +162,17 @@ export function v3ContentDetailLines(summary: V3ContentSummary): string[] {
     lines.push(`\n${red("Unreadable records:")}`);
     for (const record of summary.unreadable) {
       lines.push(
-        `  ${bold(record.recordKey)}${
-          record.namespace === "" ? "" : dim(` [${record.namespace}]`)
+        `  ${bold(escapeControlCharacters(record.recordKey))}${
+          record.namespace === ""
+            ? ""
+            : dim(` [${escapeControlCharacters(record.namespace)}]`)
         }: ${
           record.chunk === undefined
             ? "a chunk of its content"
-            : `chunk ${record.chunk}`
-        } is ${record.reason}`,
+            : `chunk ${escapeControlCharacters(record.chunk)}`
+        } is ${escapeControlCharacters(record.reason)}`,
       );
-      lines.push(dim(`    ${record.advice}`));
+      lines.push(dim(`    ${escapeControlCharacters(record.advice)}`));
     }
     more(summary.unreadableRecords, summary.unreadable.length);
   }
@@ -162,8 +180,10 @@ export function v3ContentDetailLines(summary: V3ContentSummary): string[] {
     lines.push(`\n${red("Checkout files held aside:")}`);
     for (const copy of summary.atRisk) {
       lines.push(
-        `  ${bold(copy.recordKey || copy.sha256)}${
-          copy.namespace === "" ? "" : dim(` [${copy.namespace}]`)
+        `  ${bold(escapeControlCharacters(copy.recordKey || copy.sha256))}${
+          copy.namespace === ""
+            ? ""
+            : dim(` [${escapeControlCharacters(copy.namespace)}]`)
         }: ${copy.size.toLocaleString()} bytes`,
       );
     }
@@ -174,11 +194,15 @@ export function v3ContentDetailLines(summary: V3ContentSummary): string[] {
     lines.push(`\n${red("Torn chunks:")}`);
     for (const chunk of summary.torn) {
       lines.push(
-        `  ${bold(chunk.sha256)}${
-          chunk.namespace === "" ? "" : dim(` [${chunk.namespace}]`)
-        }: ${chunk.size.toLocaleString()} of ${chunk.expectedSize.toLocaleString()} bytes, named by ${chunk.recordKey}`,
+        `  ${bold(escapeControlCharacters(chunk.sha256))}${
+          chunk.namespace === ""
+            ? ""
+            : dim(` [${escapeControlCharacters(chunk.namespace)}]`)
+        }: ${chunk.size.toLocaleString()} of ${chunk.expectedSize.toLocaleString()} bytes, named by ${
+          escapeControlCharacters(chunk.recordKey)
+        }`,
       );
-      lines.push(dim(`    ${chunk.advice}`));
+      lines.push(dim(`    ${escapeControlCharacters(chunk.advice)}`));
     }
     more(summary.tornChunks, summary.torn.length);
   }
@@ -214,14 +238,49 @@ export function mixedKindNamesDetailLines(
   return lines;
 }
 
+export function renameDamageDetailLines(
+  summary: RenameDamageSummary,
+): string[] {
+  const shown = escapeControlCharacters;
+  const lines: string[] = [`\n${red("Data names renamed a second time:")}`];
+  for (const d of summary.findings.slice(0, RENAME_DAMAGE_LISTED)) {
+    const owner = d.modelName || d.modelId;
+    const copy = shown(d.copyName);
+    lines.push(
+      `  ${bold(shown(`${owner}/${d.oldName ?? d.currentName}`))}: ` +
+        `the data is in '${shown(d.currentName)}'` +
+        (d.hidden ? ", which queries leave out" : ""),
+      `    '${copy}' may hold an old version. Compare the two before you use or delete it.`,
+    );
+    if (d.oldName !== undefined) {
+      lines.push(
+        `    Once repaired, '${shown(d.oldName)}' no longer leads to ` +
+          `'${copy}'; it reads as it did before that rename.`,
+      );
+    }
+    lines.push("    Repair with:");
+    for (const command of d.commands) lines.push(`      ${shown(command)}`);
+  }
+  if (summary.damaged > RENAME_DAMAGE_LISTED) {
+    lines.push(
+      dim(
+        `    … and ${
+          summary.damaged - RENAME_DAMAGE_LISTED
+        } more, listed by --json`,
+      ),
+    );
+  }
+  return lines;
+}
+
 export function unreadableVersionsDetailLines(
   summary: UnreadableVersionsSummary,
 ): string[] {
   const lines: string[] = [`\n${red("Unreadable data versions:")}`];
   for (const finding of summary.findings) {
     const record = `${
-      finding.modelName || finding.modelId
-    }/${finding.dataName}`;
+      escapeControlCharacters(finding.modelName || finding.modelId)
+    }/${escapeControlCharacters(finding.dataName)}`;
     const which = finding.version === null
       ? "latest marker"
       : `version ${finding.version}`;
@@ -352,11 +411,22 @@ class LogDoctorDatastoresRenderer implements DoctorDatastoresRenderer {
 
         for (const finding of data.healthFindings) {
           if (finding.passed) {
-            writeOutput(`${green("✓")} ${finding.message}`);
+            writeOutput(
+              `${green("✓")} ${escapeControlCharactersInText(finding.message)}`,
+            );
           } else {
             this.overallStatus = "fail";
-            writeOutput(`${red("✗")} ${finding.message}`);
+            writeOutput(
+              `${red("✗")} ${escapeControlCharactersInText(finding.message)}`,
+            );
           }
+        }
+        if (data.checksNotRun !== undefined && data.checksNotRun.length > 0) {
+          writeOutput(
+            `${yellow("⚠")} Not checked here: ${
+              escapeControlCharacters(data.checksNotRun.join(", "))
+            }. Run 'swamp doctor datastores' in the server's own checkout to check them.`,
+          );
         }
 
         if (data.contaminationFinding) {
@@ -367,7 +437,7 @@ class LogDoctorDatastoresRenderer implements DoctorDatastoresRenderer {
           for (const ns of cf.foreignNamespaces) {
             writeOutput(
               `  Foreign ${
-                bold(`"${ns.namespace}"`)
+                bold(`"${escapeControlCharacters(ns.namespace)}"`)
               }: ${ns.objectCount.toLocaleString()} objects`,
             );
           }
@@ -416,7 +486,7 @@ class LogDoctorDatastoresRenderer implements DoctorDatastoresRenderer {
             for (const s of cc.shortfalls) {
               writeOutput(
                 `  ${
-                  bold(s.typeNormalized)
+                  bold(escapeControlCharacters(s.typeNormalized))
                 }: ${s.catalogRecords.toLocaleString()} indexed of ${s.diskRecords.toLocaleString()} on disk`,
               );
             }
@@ -430,7 +500,7 @@ class LogDoctorDatastoresRenderer implements DoctorDatastoresRenderer {
           writeOutput(
             dim(
               "\n  Data on disk is intact — only the query index is out of step.\n" +
-                "  Run 'swamp doctor datastores --repair' to preview the repair.",
+                `  ${cc.repairAdvice ?? catalogRepairAdvice(false, [])}`,
             ),
           );
         }
@@ -439,6 +509,12 @@ class LogDoctorDatastoresRenderer implements DoctorDatastoresRenderer {
           writeOutput(
             unreadableVersionsDetailLines(data.unreadableVersionsFinding)
               .join("\n"),
+          );
+        }
+
+        if (data.renameDamageFinding) {
+          writeOutput(
+            renameDamageDetailLines(data.renameDamageFinding).join("\n"),
           );
         }
 
@@ -467,9 +543,9 @@ class LogDoctorDatastoresRenderer implements DoctorDatastoresRenderer {
           );
           for (const finding of data.vaultMismatchFindings) {
             writeOutput(
-              `    ${yellow("•")} ${finding.vaultName} ${
-                dim(`[${finding.vaultType}]`)
-              }`,
+              `    ${yellow("•")} ${
+                escapeControlCharacters(finding.vaultName)
+              } ${dim(`[${escapeControlCharacters(finding.vaultType)}]`)}`,
             );
           }
           writeOutput(
@@ -520,9 +596,12 @@ class JsonDoctorDatastoresRenderer implements DoctorDatastoresRenderer {
               unreadableVersionsFinding: data.unreadableVersionsFinding ??
                 null,
               mixedKindNamesFinding: data.mixedKindNamesFinding ?? null,
+              renameDamageFinding: data.renameDamageFinding ?? null,
+              checksNotRun: data.checksNotRun ?? null,
               retentionFinding: data.retentionFinding ?? null,
               v3ContentFinding: data.v3ContentFinding ?? null,
               v3KeptLineagesFinding: data.v3KeptLineagesFinding ?? null,
+              behaviorNamesFinding: data.behaviorNamesFinding ?? null,
               v3ReplicaRestorableFinding: data.v3ReplicaRestorableFinding ??
                 null,
             },
@@ -551,6 +630,7 @@ export function createDoctorDatastoresRenderer(
 
 export type DatastoreRepairStage =
   | "unmigrated"
+  | "v2IndexDamage"
   | "unreadableVersions"
   | "catalog"
   | "duplicateLatest"
@@ -568,6 +648,7 @@ export class DatastoreRepairJsonReport {
     Record<string, unknown> | null
   > = {
     unmigrated: null,
+    v2IndexDamage: null,
     unreadableVersions: null,
     catalog: null,
     duplicateLatest: null,
@@ -621,7 +702,9 @@ class LogRepairDatastoresRenderer implements RepairDatastoresRenderer {
         writeOutput(`\n${bold("Namespace contamination cleanup:")}`);
         for (const ns of e.contamination.foreignNamespaces) {
           writeOutput(
-            `  Delete ${ns.objectCount.toLocaleString()} objects under ${e.namespace}/${ns.namespace}/`,
+            `  Delete ${ns.objectCount.toLocaleString()} objects under ${e.namespace}/${
+              escapeControlCharacters(ns.namespace)
+            }/`,
           );
         }
         writeOutput(
@@ -642,7 +725,9 @@ class LogRepairDatastoresRenderer implements RepairDatastoresRenderer {
       },
       step: (e) => {
         writeOutput(
-          `  ${dim(`[${e.step}/${e.total}]`)} ${e.description}`,
+          `  ${dim(`[${e.step}/${e.total}]`)} ${
+            escapeControlCharacters(e.description)
+          }`,
         );
       },
       completed: (e) => {
@@ -791,7 +876,7 @@ class LogUnpushedFilesRepairRenderer implements UnpushedFilesRepairRenderer {
         }
       },
       step: (e) => {
-        writeOutput(`  ${e.description}`);
+        writeOutput(`  ${escapeControlCharacters(e.description)}`);
       },
       completed: (e) => {
         this.overallStatus = repairedStatus(e.summary);
@@ -824,7 +909,9 @@ class LogUnpushedFilesRepairRenderer implements UnpushedFilesRepairRenderer {
       },
       not_supported: (e) => {
         this.overallStatus = "not_supported";
-        writeOutput(`${yellow("⚠")} ${e.message}`);
+        writeOutput(
+          `${yellow("⚠")} ${escapeControlCharactersInText(e.message)}`,
+        );
       },
       error: (e) => {
         this.overallStatus = "fail";
@@ -903,7 +990,9 @@ export function renderUnpushedFilesCheckFailure(
   mode: OutputMode,
   message: string,
 ): void {
-  if (mode === "log") writeOutput(`${red("✗")} ${message}`);
+  if (mode === "log") {
+    writeOutput(`${red("✗")} ${escapeControlCharactersInText(message)}`);
+  }
 }
 
 export function createUnpushedFilesRepairRenderer(
@@ -944,7 +1033,7 @@ class LogUnmigratedDataRepairRenderer implements UnmigratedDataRepairRenderer {
         writeOutput(dim("\n  Run with -y to proceed."));
       },
       step: (e) => {
-        writeOutput(`  ${e.description}`);
+        writeOutput(`  ${escapeControlCharacters(e.description)}`);
       },
       completed: (e) => {
         this.overallStatus = "pass";
@@ -1034,10 +1123,22 @@ export interface UnreadableVersionsRepairRenderer {
 
 function unreadableRecordLine(
   record: UnreadableRecordRepair,
-  verb: { remove: string; reset: string },
+  verb: { remove: string; reset: string; salvage: string },
 ): string {
-  const name = bold(`${record.modelName || record.modelId}/${record.dataName}`);
+  const name = bold(
+    `${escapeControlCharacters(record.modelName || record.modelId)}/${
+      escapeControlCharacters(record.dataName)
+    }`,
+  );
   const parts: string[] = [];
+  const salvaged = record.salvageVersions ?? [];
+  if (salvaged.length > 0) {
+    parts.push(
+      `${verb.salvage} version(s) ${
+        salvaged.join(", ")
+      } to .swamp/salvaged-v2-data first`,
+    );
+  }
   if (record.removeVersions.length > 0) {
     parts.push(
       `${verb.remove} version(s) ${record.removeVersions.join(", ")}`,
@@ -1080,6 +1181,7 @@ class LogUnreadableVersionsRepairRenderer
             unreadableRecordLine(record, {
               remove: "remove",
               reset: "rewrite its latest marker",
+              salvage: "salvage",
             }),
           );
         }
@@ -1088,10 +1190,21 @@ class LogUnreadableVersionsRepairRenderer
             "\n  Only versions whose content is already unreadable are removed.",
           ),
         );
+        const rawsLost = e.records.reduce(
+          (n, record) => n + (record.unsalvagedVersions?.length ?? 0),
+          0,
+        );
+        if (rawsLost > 0) {
+          writeOutput(
+            `\n  ${
+              yellow("!")
+            } ${rawsLost} of these version(s) still have their raw content, which is removed with them. Add --salvage to copy it to .swamp/salvaged-v2-data first.`,
+          );
+        }
         writeOutput(dim("\n  Run with -y to proceed."));
       },
       step: (e) => {
-        writeOutput(`  ${e.description}`);
+        writeOutput(`  ${escapeControlCharacters(e.description)}`);
       },
       completed: (e) => {
         this.overallStatus = "pass";
@@ -1104,12 +1217,22 @@ class LogUnreadableVersionsRepairRenderer
             unreadableRecordLine(record, {
               remove: "removed",
               reset: "rewrote its latest marker",
+              salvage: "salvaged",
             }),
           );
         }
         writeOutput(
           `  Removed ${result.versionsRemoved} version(s); ${result.recordsRemoved} record(s) had no readable version left`,
         );
+        for (const salvaged of result.salvaged) {
+          writeOutput(
+            `  Salvaged ${
+              v2DataNameLabel(salvaged)
+            } version ${salvaged.version} to ${
+              escapeControlCharacters(salvaged.destination)
+            }`,
+          );
+        }
         if (result.versionsKept > 0) {
           writeOutput(
             dim(
@@ -1184,6 +1307,273 @@ export function createUnreadableVersionsRepairRenderer(
   }
 }
 
+export type V2IndexDamageRepairStatus = "pass" | "fail" | "preview";
+
+export interface V2IndexDamageRepairRenderer {
+  handlers(): EventHandlers<RepairV2IndexDamageEvent>;
+  readonly overallStatus: V2IndexDamageRepairStatus;
+}
+
+function v2DataNameLabel(key: V2DataNameKey): string {
+  return bold(
+    `${escapeControlCharacters(key.modelType)}/${
+      escapeControlCharacters(key.modelId)
+    }/${escapeControlCharacters(key.dataName)}`,
+  );
+}
+
+export function v2IndexDamageLine(
+  repair: V2IndexDamageRepair,
+  verb: { remove: string; move: string; salvage: string },
+): string {
+  const parts: string[] = [];
+  const salvaged = repair.salvageVersions ?? [];
+  if (salvaged.length > 0) {
+    parts.push(
+      `${verb.salvage} version(s) ${
+        salvaged.map((s) => s.version).join(", ")
+      } to .swamp/salvaged-v2-data first (metadata unknown)`,
+    );
+  }
+  if (repair.removeVersions.length > 0) {
+    parts.push(
+      `${verb.remove} unreadable version(s) ${
+        repair.removeVersions.join(", ")
+      }`,
+    );
+  }
+  if (repair.latestFrom !== repair.becomesLatest) {
+    const from = repair.latestFrom === undefined
+      ? "no marker"
+      : repair.latestFrom === "unreadable"
+      ? "an unreadable marker"
+      : `version ${repair.latestFrom}`;
+    parts.push(`${verb.move} latest from ${from} to ${repair.becomesLatest}`);
+  }
+  return `  ${v2DataNameLabel(repair)}: ${parts.join("; ")}`;
+}
+
+const V2_INDEX_DAMAGE_NOTICE =
+  "migrate-v3 refuses on these: a removed version cannot be read through the v2 index, and a marker moved forward names a complete version it never named before. Objects the index does not list are left in v2.";
+
+class LogV2IndexDamageRepairRenderer implements V2IndexDamageRepairRenderer {
+  overallStatus: V2IndexDamageRepairStatus = "pass";
+
+  readonly #unreadableVersionsFollow: boolean;
+
+  constructor(options: V2IndexDamageRepairRendererOptions) {
+    this.#unreadableVersionsFollow = options.unreadableVersionsFollow === true;
+  }
+
+  handlers(): EventHandlers<RepairV2IndexDamageEvent> {
+    return {
+      scanning: () => {
+        writeOutput(
+          dim("Comparing the v2 index with its versions and latest markers…"),
+        );
+      },
+      preview: (e) => {
+        this.overallStatus = "preview";
+        if (e.repairs.length > 0) {
+          writeOutput(`\n${bold("v2 index damage repair:")}`);
+          for (const repair of e.repairs) {
+            writeOutput(
+              v2IndexDamageLine(repair, {
+                remove: "remove",
+                move: "move",
+                salvage: "salvage",
+              }),
+            );
+          }
+          writeOutput(dim(`\n  ${V2_INDEX_DAMAGE_NOTICE}`));
+          writeOutput(
+            dim(
+              "\n  Stop any swamp serve on this datastore first. Run with -y to proceed.",
+            ),
+          );
+        }
+        this.#unrepairable(e.unrepairable);
+        this.#cachedOnly(e.cachedOnly);
+      },
+      restore_needed: (e) => {
+        this.overallStatus = "preview";
+        writeOutput(
+          `\n${
+            bold("v2 index damage:")
+          } nothing to repair until these are restored`,
+        );
+        this.#unrepairable(e.unrepairable);
+        this.#cachedOnly(e.cachedOnly);
+      },
+      step: (e) => {
+        writeOutput(`  ${escapeControlCharacters(e.description)}`);
+      },
+      completed: (e) => {
+        this.overallStatus = "pass";
+        writeOutput(`\n${green("✓")} ${bold("v2 index damage repaired:")}`);
+        for (const repair of e.result.repairs) {
+          writeOutput(
+            v2IndexDamageLine(repair, {
+              remove: "removed",
+              move: "moved",
+              salvage: "salvaged",
+            }),
+          );
+        }
+        writeOutput(
+          `  Removed ${e.result.versionsRemoved} version(s); moved ${e.result.markersMoved} latest marker(s)`,
+        );
+        for (const salvaged of e.result.salvaged) {
+          writeOutput(
+            `  Salvaged ${
+              v2DataNameLabel(salvaged)
+            } version ${salvaged.version} to ${
+              escapeControlCharacters(salvaged.destination)
+            } (metadata unknown)`,
+          );
+        }
+        this.#unrepairable(e.result.unrepairable);
+        this.#cachedOnly(e.result.cachedOnly);
+      },
+      not_needed: () => {
+        this.overallStatus = "pass";
+        writeOutput(dim("The v2 index and its latest markers agree."));
+      },
+      skipped: (e) => {
+        this.overallStatus = "pass";
+        writeOutput(
+          `${yellow("!")} v2 index damage not checked: ${
+            escapeControlCharacters(e.reason)
+          }`,
+        );
+      },
+      // recorded, not thrown: the later repair stages still run, and the command exits non-zero
+      error: (e) => {
+        this.overallStatus = "fail";
+        writeOutput(
+          `${red("✗")} ${bold("v2 index damage repair:")} ${
+            escapeControlCharacters(e.error.message)
+          }`,
+        );
+      },
+    };
+  }
+
+  #unrepairable(keys: readonly V2DataNameKey[]): void {
+    if (keys.length === 0) return;
+    writeOutput(
+      `\n${yellow("!")} ${
+        bold(
+          this.#unreadableVersionsFollow
+            ? "This stage leaves these as they are: no readable version is left at or below the target, or the latest marker names a version salvage would set aside. The unreadable data versions stage below lists any it rolls back:"
+            : "These were not repaired: no readable version is left at or below the target, or the latest marker names a version salvage would set aside:",
+        )
+      }`,
+    );
+    for (const key of keys) writeOutput(`  ${v2DataNameLabel(key)}`);
+  }
+
+  #cachedOnly(versions: readonly V2CachedOnlyVersion[]): void {
+    if (versions.length === 0) return;
+    writeOutput(
+      `\n${yellow("!")} ${
+        bold(
+          "The bucket lost these versions' objects, but this cache still holds them; they are kept:",
+        )
+      }`,
+    );
+    for (const v of versions) {
+      writeOutput(`  ${v2DataNameLabel(v)}: version ${v.version}`);
+    }
+    writeOutput(
+      dim(
+        "  Restore their objects to the bucket from the cache, then rehearse again.",
+      ),
+    );
+  }
+}
+
+class JsonV2IndexDamageRepairRenderer implements V2IndexDamageRepairRenderer {
+  overallStatus: V2IndexDamageRepairStatus = "pass";
+
+  readonly #report: DatastoreRepairJsonReport;
+
+  constructor(report: DatastoreRepairJsonReport) {
+    this.#report = report;
+  }
+
+  handlers(): EventHandlers<RepairV2IndexDamageEvent> {
+    return {
+      scanning: () => {},
+      preview: (e) => {
+        this.overallStatus = "preview";
+        this.#report.record("v2IndexDamage", {
+          status: "v2_index_damage_preview",
+          repairs: e.repairs,
+          unrepairable: e.unrepairable,
+          cachedOnly: e.cachedOnly,
+        });
+      },
+      restore_needed: (e) => {
+        this.overallStatus = "preview";
+        this.#report.record("v2IndexDamage", {
+          status: "v2_index_damage_restore_needed",
+          repairs: [],
+          unrepairable: e.unrepairable,
+          cachedOnly: e.cachedOnly,
+        });
+      },
+      step: () => {},
+      completed: (e) => {
+        this.overallStatus = "pass";
+        this.#report.record("v2IndexDamage", {
+          status: "v2_index_damage_completed",
+          result: e.result,
+        });
+      },
+      not_needed: () => {
+        this.overallStatus = "pass";
+        this.#report.record("v2IndexDamage", {
+          status: "v2_index_damage_not_needed",
+        });
+      },
+      skipped: (e) => {
+        this.overallStatus = "pass";
+        this.#report.record("v2IndexDamage", {
+          status: "v2_index_damage_skipped",
+          message: e.reason,
+        });
+      },
+      error: (e) => {
+        this.overallStatus = "fail";
+        this.#report.record("v2IndexDamage", {
+          status: "v2_index_damage_failed",
+          code: e.error.code,
+          message: e.error.message,
+        });
+      },
+    };
+  }
+}
+
+export interface V2IndexDamageRepairRendererOptions {
+  /** the unreadable-versions stage runs next, and may remove versions of the names this one leaves */
+  readonly unreadableVersionsFollow?: boolean;
+}
+
+export function createV2IndexDamageRepairRenderer(
+  mode: OutputMode,
+  report: DatastoreRepairJsonReport,
+  options: V2IndexDamageRepairRendererOptions = {},
+): V2IndexDamageRepairRenderer {
+  switch (mode) {
+    case "json":
+      return new JsonV2IndexDamageRepairRenderer(report);
+    case "log":
+      return new LogV2IndexDamageRepairRenderer(options);
+  }
+}
+
 export type CatalogIndexRepairStatus = "pass" | "fail" | "preview";
 
 export interface CatalogIndexRepairRenderer {
@@ -1199,7 +1589,7 @@ const FOREIGN_ROWS_NOTICE =
 function surplusLines(surplus: ReadonlyArray<CatalogSurplus>): string[] {
   return surplus.map((s) =>
     `  ${
-      bold(s.typeNormalized)
+      bold(escapeControlCharacters(s.typeNormalized))
     }: ${s.catalogRecords.toLocaleString()} record(s) of ${s.dataNames.toLocaleString()} data name(s)`
   );
 }
@@ -1219,7 +1609,9 @@ class LogCatalogIndexRepairRenderer implements CatalogIndexRepairRenderer {
           writeOutput(`\n${bold("Catalog index rebuild:")}`);
           for (const s of completeness.shortfalls) {
             writeOutput(
-              `  ${s.typeNormalized}: index ${s.catalogRecords.toLocaleString()} of ${s.diskRecords.toLocaleString()} record(s) on disk`,
+              `  ${
+                escapeControlCharacters(s.typeNormalized)
+              }: index ${s.catalogRecords.toLocaleString()} of ${s.diskRecords.toLocaleString()} record(s) on disk`,
             );
           }
           if (completeness.surplus.length > 0) {
@@ -1247,7 +1639,7 @@ class LogCatalogIndexRepairRenderer implements CatalogIndexRepairRenderer {
         writeOutput(dim("\n  Run with -y to proceed."));
       },
       step: (e) => {
-        writeOutput(`  ${e.description}`);
+        writeOutput(`  ${escapeControlCharacters(e.description)}`);
       },
       completed: (e) => {
         this.overallStatus = "pass";
@@ -1381,7 +1773,7 @@ class LogCatalogDuplicateLatestRepairRenderer
         writeOutput(dim("\n  Run with -y to repair."));
       },
       step: (e) => {
-        writeOutput(`  ${e.description}`);
+        writeOutput(`  ${escapeControlCharacters(e.description)}`);
       },
       completed: (e) => {
         this.overallStatus = "pass";

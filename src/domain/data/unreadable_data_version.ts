@@ -54,6 +54,8 @@ export interface UnreadableDataVersion {
    * publishing is not chosen; null when none can be read
    */
   readableVersion: number | null;
+  /** its raw file holds bytes, whole or cut short, that removing the version would delete */
+  rawSurvives: boolean;
 }
 
 export function describeUnreadableVersionReason(

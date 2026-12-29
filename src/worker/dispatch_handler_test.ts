@@ -25,11 +25,10 @@ import {
 import {
   buildRunnerEnvironment,
   runnerSpawnOptions,
-  scrubRunnerStderr,
 } from "./dispatch_handler.ts";
-import { SecretRedactor } from "../domain/secrets/mod.ts";
 import { RpcChannel, type RpcError } from "../domain/remote/rpc_channel.ts";
 import {
+  DataPlaneCapability,
   DispatchParamsSchema,
   REMOTE_PROTOCOL_VERSION,
   WorkerMethod,
@@ -510,36 +509,6 @@ Deno.test("runnerSpawnOptions: the built environment replaces the worker's inste
   assertEquals(options.args, ["worker", "exec-dispatch"]);
 });
 
-Deno.test("scrubRunnerStderr: masks shipped values on every line and keeps the re-log's line split (swamp-club#3526)", () => {
-  const redactor = new SecretRedactor();
-  redactor.addSecret("shipped-secret");
-
-  assertEquals(
-    scrubRunnerStderr(
-      "\n[INF] method log line shipped-secret\n\nconsole line shipped-secret\n",
-      redactor,
-    ),
-    ["[INF] method log line ***", "", "console line ***"],
-  );
-});
-
-Deno.test("scrubRunnerStderr: returns no lines for blank stderr and passes lines through when nothing is shipped", () => {
-  const empty = new SecretRedactor();
-  assertEquals(scrubRunnerStderr("   \n", empty), []);
-  assertEquals(scrubRunnerStderr("plain line\n", empty), ["plain line"]);
-});
-
-Deno.test("scrubRunnerStderr: masks a secret that spans lines, as a PEM key written raw to stderr does", () => {
-  const redactor = new SecretRedactor();
-  const key = "-----BEGIN KEY-----\nabc123\n-----END KEY-----";
-  redactor.addSecret(key);
-
-  assertEquals(
-    scrubRunnerStderr(`error: leaked ${key}\nnext line\n`, redactor),
-    ["error: leaked ***", "next line"],
-  );
-});
-
 Deno.test("registerDispatchHandler: a references-only dispatch that carries a plaintext field is refused before a runner is spawned (typed-secrets 5.2)", async () => {
   const { worker, orchestrator } = channelPair();
   const events: WorkerDispatchEvent[] = [];
@@ -572,7 +541,7 @@ Deno.test("registerDispatchHandler: a references-only dispatch that carries a pl
   );
   assertStringIncludes(
     error?.message ?? "",
-    `Refusing a protocol version ${REMOTE_PROTOCOL_VERSION} dispatch that carries secretValues`,
+    "forbidden plaintext fields",
   );
   assertEquals(error?.message.includes("s3cret"), false);
   assertEquals(spawned, 0);
@@ -596,4 +565,74 @@ Deno.test("buildRunnerBootstrapParams: reads the data plane URL when the dispatc
     buildRunnerBootstrapParams(dispatch, undefined, options).dataPlaneUrl,
     "https://h/w/x/",
   );
+});
+
+Deno.test("buildRunnerBootstrapParams: carries the data plane capabilities serve offered, none when it offered none", () => {
+  const dispatch = DispatchParamsSchema.parse(dispatchParams());
+  const offered = buildRunnerBootstrapParams(dispatch, undefined, {
+    sessionCredential: () => "session-cred",
+    dataPlaneUrl: () => "https://orch.internal:4443/",
+    dataPlaneCapabilities: () => [DataPlaneCapability.contentRef],
+    cacheDirPath: "/tmp/test-cache",
+  });
+  assertEquals(
+    RunnerBootstrapParamsSchema.parse(offered).dataPlaneCapabilities,
+    [DataPlaneCapability.contentRef],
+  );
+  const none = buildRunnerBootstrapParams(dispatch, undefined, {
+    sessionCredential: () => "session-cred",
+    dataPlaneUrl: () => "https://orch.internal:4443/",
+    cacheDirPath: "/tmp/test-cache",
+  });
+  assertEquals("dataPlaneCapabilities" in none, false);
+});
+
+Deno.test("registerDispatchHandler: a drain keeps the connection until serve has settled each result", async () => {
+  const { worker, orchestrator } = channelPair();
+  const handle = registerDispatchHandler({
+    channel: worker,
+    sessionCredential: () => "test-cred",
+    dataPlaneUrl: () => "http://localhost:0",
+    cacheDirPath: "/unused",
+    capacity: 1,
+    connection: { channel: worker, resumable: true },
+    onDispatch: () => {
+      throw new Error("stop before spawning a runner");
+    },
+  });
+  const params = dispatchParams();
+  await orchestrator.call(WorkerMethod.dispatch, params).catch(() => {});
+  let drained = false;
+  const drain = handle.drain().then(() => drained = true);
+  // each round trip outlasts whatever a premature drain would need
+  for (let i = 0; i < 5; i++) {
+    await orchestrator.call(WorkerMethod.settleDispatch, {
+      dispatchId: "another",
+    });
+  }
+  assertEquals(drained, false);
+  await orchestrator.call(WorkerMethod.settleDispatch, {
+    dispatchId: params.dispatchId,
+  });
+  await drain;
+});
+
+Deno.test("registerDispatchHandler: a probe, which serve never settles, does not hold up a drain", async () => {
+  const { worker, orchestrator } = channelPair();
+  const handle = registerDispatchHandler({
+    channel: worker,
+    sessionCredential: () => "test-cred",
+    dataPlaneUrl: () => "http://localhost:0",
+    cacheDirPath: "/unused",
+    capacity: 1,
+    connection: { channel: worker, resumable: true },
+    onDispatch: () => {
+      throw new Error("stop before spawning a runner");
+    },
+  });
+  await orchestrator.call(WorkerMethod.dispatch, {
+    ...dispatchParams(),
+    probeMarker: "probe",
+  }).catch(() => {});
+  await handle.drain();
 });

@@ -88,7 +88,8 @@ export interface TestHost extends AsyncDisposable {
 
 /** a host, its state folder, data and config dirs under one temp folder */
 export async function testHost(): Promise<TestHost> {
-  const root = await Deno.makeTempDir();
+  // create realpaths its parent; Windows temp dirs come back in 8.3 spelling
+  const root = await Deno.realPath(await Deno.makeTempDir());
   const dir = join(root, "state");
   await Deno.mkdir(dir);
   const store = tempWorkspaceStore(root);

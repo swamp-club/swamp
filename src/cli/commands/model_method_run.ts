@@ -17,12 +17,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { ServeLeaseLapsedError } from "../../infrastructure/datastore_v3/serve_lock.ts";
+import { runAsLocalCaller } from "../local_caller_access.ts";
+import { isGuidedFlowEnabled } from "../../domain/start/guided_flow_gate.ts";
+import { showNextStepOnce } from "../next_step_hints.ts";
+import { ServerVersionReplySchema } from "../../serve/reply_schemas.ts";
 import {
   checkLastEvaluation,
   lastEvaluatedDefinition,
 } from "../last_evaluated_trust.ts";
 import { Command } from "@cliffy/command";
+import { workflowStepLockHook } from "./workflow_run.ts";
 import {
   createContext,
   type GlobalOptions,
@@ -33,10 +37,12 @@ import {
 import {
   acquireModelLocks,
   acquirePublishLocksOrDefer,
+  assertOfflineFirstRunAllowed,
   assertOfflineRunAllowed,
   cancelOnLeaseLost,
   catchUpDeferred,
   datastoreRootOf,
+  isLockLapse,
   libSwampContextForRepo,
   type ModelLockResult,
   pullModelsUnlocked,
@@ -54,8 +60,15 @@ import { UserError } from "../../domain/errors.ts";
 import { messageFor } from "../../domain/behavior_wording.ts";
 import { runCommandInRootUnit } from "../command_root_unit.ts";
 import { holdFromOutcome } from "../committed_output.ts";
+import { noteInvocationModelType } from "../telemetry_integration.ts";
 import { CommitUnreachableError } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
-import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
+import {
+  findDefinitionByIdOrName,
+  findDefinitionByIdOrNameRecovering,
+} from "../../domain/models/model_lookup.ts";
+import { resolveDirectExecutionType } from "../direct_type_resolver.ts";
+import { orphanedOwnersFinder } from "../../libswamp/models/orphaned_owners.ts";
+import { unreadableDefinitionsLookup } from "../../libswamp/unreadable_definitions.ts";
 import { resolveModelType } from "../../domain/extensions/extension_auto_resolver.ts";
 import { getAutoResolver } from "../auto_resolver_context.ts";
 import { DefaultMethodExecutionService } from "../../domain/models/method_execution_service.ts";
@@ -111,17 +124,20 @@ import {
   CA_CERT_DESCRIPTION,
   CA_CERT_FLAG,
   requestServerResponse,
+  requireDefinitionTags,
   resolveServerTokenFromOptions,
   resolveServeUrl,
   runModelMethodOverServer,
   TOKEN_FILE_DESCRIPTION,
 } from "../remote_run.ts";
+import { parseCreationTags } from "../creation_tag_options.ts";
 import { dottedKeyPath } from "../../domain/models/data_field_extractor.ts";
 import {
   SERVE_CAPABILITY_DATA_INPUTS,
   SERVE_CAPABILITY_LITERAL_INPUTS,
 } from "../../serve/protocol.ts";
 import { redactServerUrl } from "../../domain/auth/server_url.ts";
+import { abortOnTimeout } from "../abort_on_timeout.ts";
 import { registerShutdownHandler } from "../../infrastructure/process/shutdown_handlers.ts";
 import { processDataWrites } from "../../domain/data/in_flight_data_writes.ts";
 import {
@@ -133,6 +149,7 @@ import { resolveCliInitiatedBy } from "../auth_context.ts";
 import {
   DataVersionConflictError,
   isUnpublishedDataError,
+  ModelLockLostError,
   type WrittenVersion,
 } from "../../domain/datastore/datastore_sync_service.ts";
 import { watchV3ServeFeeds } from "../../infrastructure/datastore_v3/v3_repo_context.ts";
@@ -243,9 +260,11 @@ export function createModelMethodRunCommand(syntax: RunCommandSyntax) {
 Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes this command reports (match on "code", not the message):
 
     lock_timeout             Another invocation holds the ${syntax.surface} lock (exit 75)
+    lock_held_by_parent_run  A run waiting for this command holds the ${syntax.surface} lock; a retry in it fails too
     datastore_v3_writer_busy Another process is writing the v3 datastore (exit 75)
     model_not_found          No ${syntax.surface} matches the given name
     unknown_model_type       The @type prefix does not match any installed type
+    behavior_orphaned        The @type run would create a definition for a name whose data is recorded under an id no definition holds (see 'swamp ${syntax.surface} reconnect')
     unknown_method           The ${syntax.surface} does not define the requested method
     evaluation_not_checked   In team mode, this checkout could not confirm the last evaluation to replay (--last-evaluated)
     no_evaluated_definition  No evaluated definition exists (use --last-evaluated)
@@ -257,10 +276,23 @@ Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes 
                              come from a vault; --last-evaluated cannot replay it
     missing_deps             Required extension dependencies are not installed
     method_execution_failed  The method returned an error
+    definition_not_approved  Only an admin may define a ${syntax.surface} of this type; a run cannot
+                             save one, or use one that is not as an admin last saved it
+    wrong_state              The lifecycle state does not allow this method
+    lifecycle_changed        The recorded state belongs to a lifecycle that no longer applies
+    lifecycle_invalid        The lifecycle is not valid
+    lifecycle_transition_lost
+                             An earlier run's transition was never recorded; repair it
+                             with the lifecycle set command
+    lifecycle_remote_unsupported
+                             A method that moves the lifecycle state cannot run with
+                             remote placement
+    requires_not_met         The transition's condition is false
+    requires_failed          The transition's condition could not be evaluated
     not_authenticated        Not signed in (run 'swamp auth login')
     cancelled                Operation was cancelled (e.g. Ctrl+C)
 
-The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment variable (milliseconds) to wait longer.`,
+The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment variable (milliseconds) to wait longer. Unless it is set, a command that writes a v3 filesystem datastore while swamp serve runs on it is refused within seconds: use --server to run it through serve.`,
     )
     .arguments(
       `<${target}:${
@@ -302,7 +334,12 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
     )
     .option(
       "--tag <tag:string>",
-      "Add tag to produced data (KEY=VALUE, repeatable)",
+      `Add tag to produced data (KEY=VALUE, repeatable); to tag the ${syntax.surface} itself, use --definition-tag`,
+      { collect: true },
+    )
+    .option(
+      "--definition-tag <tag:string>",
+      `Set a tag on the ${syntax.surface} when this run creates it (KEY=VALUE, repeatable; only with a @type)`,
       { collect: true },
     )
     .option(
@@ -379,6 +416,17 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
           );
         }
 
+        const definitionTags = parseCreationTags(
+          options.definitionTag as string[] | undefined,
+          "--definition-tag",
+        );
+        if (definitionTags && !isDirectExecution) {
+          throw new UserError(
+            `--definition-tag sets tags on a ${syntax.surface} the run creates, so it needs a @type. ` +
+              `To change the tags of an existing one, run swamp ${syntax.surface} edit ${modelOrType}.`,
+          );
+        }
+
         const typeArg = isDirectExecution ? modelOrType : undefined;
         const modelIdOrName = isDirectExecution
           ? definitionNameArg!
@@ -396,7 +444,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
             options,
             modelIdOrName,
             methodName,
-            { typeArg, definitionName },
+            { typeArg, definitionName, definitionTags },
             syntax.surface,
           );
           return;
@@ -410,6 +458,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
           repoDir,
           repoContext,
           datastoreConfig,
+          datastoreResolver,
           syncService,
           vaultsDir,
         } = await requireInitializedRepoUnlocked({
@@ -448,7 +497,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
           const autoGc = marker?.autoGc === true;
 
           ctx.logger
-            .debug`Running method '${methodName}' on model: ${modelIdOrName}`;
+            .debug`Running method ${methodName} on model: ${modelIdOrName}`;
 
           const stdinContent = options.stdin ? await readStdin() : null;
           let stdinItems: Record<string, unknown>[] | null = null;
@@ -483,6 +532,9 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
             reportRegistry.ensureLoaded(),
           ]);
 
+          let createsDefinition = false;
+          let datastoreUnchecked = false;
+          let created: { modelType: string; modelId: string } | undefined;
           const deps: ModelMethodRunDeps = {
             repoDir,
             lookupDefinition: (idOrName) =>
@@ -504,12 +556,13 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
             },
             // What was checked is what runs: a commit landing while this waits
             // for the lock never replaces it.
-            loadEvaluatedDefinition: (type, name) =>
+            loadEvaluatedDefinition: (type, name, id) =>
               evaluationCheck?.stands === true && evaluationCheck.vetted
                 ? Promise.resolve(evaluationCheck.cache)
-                : repoContext.evaluatedDefinitionRepo.findByNameWithProvenance(
+                : repoContext.evaluatedDefinitionRepo.findForReplay(
                   type,
                   name,
+                  id,
                 ),
             saveEvaluatedDefinition: (
               type,
@@ -566,7 +619,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
               };
             },
             createAndSaveDefinition: isDirectExecution
-              ? async (type, definition) => {
+              ? async (type, definition, creates) => {
                 const autoDefRepo = new YamlDefinitionRepository(
                   repoDir,
                   undefined,
@@ -574,7 +627,15 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                   false,
                   repoContext.markDirty,
                 );
-                await autoDefRepo.save(type, definition);
+                await (creates
+                  ? autoDefRepo.saveCreated(type, definition)
+                  : autoDefRepo.save(type, definition));
+                if (createsDefinition) {
+                  created = {
+                    modelType: type.normalized,
+                    modelId: definition.id,
+                  };
+                }
               }
               : undefined,
             getDefinitionPath: isDirectExecution
@@ -588,6 +649,18 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
               : undefined,
             autoDefinitionsDir: isDirectExecution
               ? repoContext.autoDefinitionsDir
+              : undefined,
+            orphansReconnectable: repoContext.commitLog === undefined,
+            datastoreUnchecked: () => datastoreUnchecked,
+            unreadableDefinitions: unreadableDefinitionsLookup(
+              repoContext.definitionRepo,
+              repoDir,
+            ),
+            findOrphanedOwners: isDirectExecution
+              ? orphanedOwnersFinder(
+                repoContext.definitionRepo,
+                repoContext.dataQueryService,
+              )
               : undefined,
             runTracker,
             workflowRepo: repoContext.workflowRepo,
@@ -619,19 +692,90 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
             modelIdOrName,
           );
           // not in a copy whose catch-up waits for the lock: it may be new
-          if (preResult === undefined) {
+          if (!preResult) {
             await catchUpDeferred(datastoreConfig);
             preResult = await findDefinitionByIdOrName(
               repoContext.definitionRepo,
               modelIdOrName,
             );
           }
+          // a v2 cache that lacks the definition fetches it before the run
+          // would create one under a new id
+          if (!preResult && repoContext.recoverAutoDefinition) {
+            const directType = typeArg === undefined
+              ? undefined
+              : (await resolveDirectExecutionType(typeArg))?.modelDef.type;
+            preResult = await findDefinitionByIdOrNameRecovering(
+              repoContext.definitionRepo,
+              modelIdOrName,
+              repoContext.recoverAutoDefinition,
+              directType,
+              () => {
+                datastoreUnchecked = true;
+              },
+            );
+          }
+          // a v2 synced checkout publishes the definition a run creates, so
+          // another checkout finds it under the same id
+          createsDefinition = !preResult &&
+            repoContext.recoverAutoDefinition !== undefined;
           let modelLocks: ModelLockResult | undefined;
           // the definition the lock was taken for, which the run must execute
           let lockedDefinitionId: string | undefined;
           // set when a read or list run takes its model's lock only to publish
           // what it wrote.
           let publishModel: { modelType: string; modelId: string } | undefined;
+          const lockForRun = async (
+            run: Parameters<typeof assertOfflineRunAllowed>[1],
+          ): Promise<ModelLockResult> => {
+            const { modelType, modelId, behaviorName: name } = run;
+            const lockResult = await acquireModelLocks(
+              datastoreConfig,
+              [{ modelType, modelId, name }],
+              repoDir,
+              syncService,
+              repoContext.catalogStore,
+              undefined,
+              { repoContext },
+            );
+            // a lock that found serve unreachable may have put the checkout
+            // offline: judged again, as an offline command is from the start
+            try {
+              await assertOfflineRunAllowed(datastoreConfig, run);
+            } catch (error) {
+              await lockResult.release();
+              throw error;
+            }
+            if (lockResult.synced) repoContext.catalogStore.invalidate();
+            modelLocks = lockResult;
+            lockedDefinitionId = modelId;
+            // a lapsed lease at serve cancels the run, as a signal would; its
+            // cause names the lapse.
+            cancelOnLeaseLost(lockResult.leaseLost, abort);
+            return lockResult;
+          };
+          const lockResolved: ModelMethodRunDeps["lockResolved"] = async (
+            { modelType, modelId, name },
+          ) => {
+            if (modelLocks) return undefined;
+            const lockMode = await methodRunLockMode({
+              modelType,
+              methodName,
+              config: datastoreConfig,
+              syncService,
+              repoContext,
+              teamMode: writesThroughServe(datastoreConfig),
+            });
+            if (lockMode !== "run") return undefined;
+            const locks = await lockForRun({
+              modelType,
+              modelId,
+              behaviorName: name,
+              methodName,
+              methodKind: await methodKindOf(modelType, methodName),
+            });
+            return (fn) => runUnderModelLocks(locks, fn);
+          };
           if (preResult) {
             const model = {
               modelType: preResult.type.normalized,
@@ -658,29 +802,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
             // starts: one that changes things needs the behavior's lease.
             await assertOfflineRunAllowed(datastoreConfig, offlineRun);
             if (lockMode === "run") {
-              const lockResult = await acquireModelLocks(
-                datastoreConfig,
-                [model],
-                repoDir,
-                syncService,
-                repoContext.catalogStore,
-                undefined,
-                { repoContext },
-              );
-              // a lock that found serve unreachable may have put the checkout
-              // offline: judged again, as an offline command is from the start
-              try {
-                await assertOfflineRunAllowed(datastoreConfig, offlineRun);
-              } catch (error) {
-                await lockResult.release();
-                throw error;
-              }
-              if (lockResult.synced) repoContext.catalogStore.invalidate();
-              modelLocks = lockResult;
-              lockedDefinitionId = model.modelId;
-              // a lapsed lease at serve cancels the run, as a signal would; its
-              // cause names the lapse.
-              cancelOnLeaseLost(lockResult.leaseLost, abort);
+              await lockForRun(offlineRun);
             } else if (lockMode === "publish") {
               if (
                 await pullModelsUnlocked(
@@ -693,6 +815,18 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                 repoContext.catalogStore.invalidate();
               }
               publishModel = model;
+            }
+          } else if (
+            typeArg !== undefined && writesThroughServe(datastoreConfig)
+          ) {
+            const directType = (await resolveDirectExecutionType(typeArg))
+              ?.modelDef.type.normalized;
+            if (directType !== undefined) {
+              await assertOfflineFirstRunAllowed(datastoreConfig, {
+                behaviorName: modelIdOrName,
+                methodName,
+                methodKind: await methodKindOf(directType, methodName),
+              });
             }
           }
 
@@ -718,6 +852,14 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
           let methodFailed = false;
           const runDeps: typeof deps = {
             ...deps,
+            lockResolved: preResult ? undefined : lockResolved,
+            // a context.runModel target is locked as a workflow step's is
+            nestedRunLock: workflowStepLockHook(
+              repoDir,
+              repoContext,
+              datastoreConfig,
+              syncService,
+            ),
             onWrittenVersions: (versions, outcome) => {
               for (const version of versions) {
                 written.push(version);
@@ -771,7 +913,6 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
               publishLogger.error("{message}", { message: error.message });
             }
           };
-          const locks = modelLocks;
           const publishTo = publishModel;
           // Set once every input set ran and succeeded: only then does a
           // failed publish fail the command; otherwise it is logged.
@@ -830,41 +971,56 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
               );
             }
           };
+          const warnCreatedUnpublished = (
+            target: { modelType: string; modelId: string },
+            error: unknown,
+          ) =>
+            publishLogger.warn(
+              "The definition this run created ({model}) and its data were not published to the datastore, so they stay on this host until the next run of it publishes them: {error}",
+              {
+                model: `${target.modelType}/${target.modelId}`,
+                error: error instanceof Error ? error.message : String(error),
+              },
+            );
+          const pushUnderLock = async (locks: ModelLockResult) => {
+            try {
+              await pushWritten(locks);
+            } catch (error) {
+              if (created && !(error instanceof ModelLockLostError)) {
+                return warnCreatedUnpublished(created, error);
+              }
+              // a run that failed keeps its own exit, and a lease lapse
+              // that stopped it is thrown once the root has ended
+              if (runSucceeded || isUnpublishedDataError(error)) throw error;
+              publishLogger.error(
+                "This run's data was not published to the datastore: {error}",
+                {
+                  error: error instanceof Error ? error.message : String(error),
+                },
+              );
+            }
+          };
+          const lockedAtStart = modelLocks;
           const finished = await runCommandInRootUnit(
             repoContext,
             {
               // progress streams in log mode; the result waits for the commit.
               output: ctx.outputMode === "log" ? "live-until-outcome" : "held",
-              push: locks
+              push: lockedAtStart
+                ? () => pushUnderLock(lockedAtStart)
+                : publishTo || preResult === null
                 ? async () => {
-                  try {
-                    await pushWritten(locks);
-                  } catch (error) {
-                    // a run that failed keeps its own exit, and a lease lapse
-                    // that stopped it is thrown once the root has ended
-                    if (runSucceeded || isUnpublishedDataError(error)) {
-                      throw error;
-                    }
-                    publishLogger.error(
-                      "This run's data was not published to the datastore: {error}",
-                      {
-                        error: error instanceof Error
-                          ? error.message
-                          : String(error),
-                      },
-                    );
-                  }
-                }
-                : publishTo
-                ? async () => {
-                  if (written.length === 0) return;
+                  if (modelLocks) return await pushUnderLock(modelLocks);
+                  const target = publishTo ?? created;
+                  if (target === undefined) return;
+                  if (written.length === 0 && target !== created) return;
                   try {
                     // never waits on a writer: when another run holds the lock,
                     // the next run that takes it on this host publishes what
                     // this one wrote.
                     const publishLocks = await acquirePublishLocksOrDefer(
                       datastoreConfig,
-                      publishTo,
+                      target,
                       written,
                       repoDir,
                       syncService,
@@ -875,10 +1031,10 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                       publishLogger.info(
                         "Behavior {model} is locked by another run, so this run's data will be published by the next run that locks it on this host",
                         {
-                          model: `${publishTo.modelType}/${publishTo.modelId}`,
+                          model: `${target.modelType}/${target.modelId}`,
                         },
                       );
-                      leaveUnpublished(publishTo, "deferred");
+                      leaveUnpublished(target, "deferred");
                       return;
                     }
                     try {
@@ -895,6 +1051,12 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                       }
                     }
                   } catch (error) {
+                    // a run that changed things must not be told to run again:
+                    // the next run of the behavior takes its lock and pushes
+                    if (publishTo === undefined) {
+                      warnCreatedUnpublished(target, error);
+                      return;
+                    }
                     // Another clone wrote the same version while this run was
                     // unlocked; the work is done, so a read or list run does
                     // not fail over it.
@@ -906,7 +1068,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                           versions: error.versions.map((v) =>
                             `${v.dataName} version ${v.version}`
                           ).join(", "),
-                          model: `${publishTo.modelType}/${publishTo.modelId}`,
+                          model: `${target.modelType}/${target.modelId}`,
                         },
                       );
                       for (const version of error.versions) {
@@ -921,7 +1083,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                       cause = error.publishFailure;
                     }
                     // A refusal of the credentials degrades: data stays on this
-                    // host and nothing is recorded for a later lock. An
+                    // host and no version is recorded for a later lock. An
                     // unreachable datastore still fails.
                     if (isDatastoreAuthorizationError(cause)) {
                       publishLogger.warn(
@@ -932,7 +1094,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                             : String(cause),
                         },
                       );
-                      leaveUnpublished(publishTo, "unauthorized");
+                      leaveUnpublished(target, "unauthorized");
                       return;
                     }
                     const failure = publishFailed(cause);
@@ -940,10 +1102,8 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                   }
                 }
                 : undefined,
-              release: modelLocks?.release,
-              ...(modelLocks?.releasableLease() === undefined
-                ? {}
-                : { releaseWithEnd: modelLocks.releasableLease() }),
+              release: async () => await modelLocks?.release(),
+              releaseWithEnd: () => modelLocks?.releasableLease(),
               onCleanupError: (releaseError) => {
                 publishLogger.warn(
                   "Failed to release locks during cleanup: {error}",
@@ -971,6 +1131,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                     {
                       modelName: modelIdOrName,
                       methodName,
+                      localOutput: true,
                       quiet: ctx.verbosity === "quiet",
                       verbose: ctx.verbosity === "verbose",
                       surface: syntax.surface,
@@ -978,74 +1139,100 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                     },
                   );
 
-                  const handlers = holdFromOutcome(renderer.handlers());
+                  const rendered = renderer.handlers();
+                  const handlers = holdFromOutcome({
+                    ...rendered,
+                    model_resolved: (
+                      e: Extract<
+                        ModelMethodRunEvent,
+                        { kind: "model_resolved" }
+                      >,
+                    ) => {
+                      noteInvocationModelType(e.modelType);
+                      return rendered.model_resolved(e);
+                    },
+                  });
                   let heldFailed = false;
-                  await runUnderModelLocks(modelLocks, () =>
-                    consumeStream(
-                      modelMethodRun(libCtx, runDeps, {
-                        modelIdOrName,
-                        ...(lockedDefinitionId === undefined
-                          ? {}
-                          : { lockedDefinitionId }),
-                        methodName,
-                        inputs: inputSets[i],
-                        literalInputs: options.literalInputs === true,
-                        ...(dataInputs.keys.length > 0
-                          ? {
-                            dataInputPaths: dataInputs.keys.map(dottedKeyPath),
-                          }
-                          : {}),
-                        lastEvaluated,
-                        typeArg,
-                        definitionName,
-                        runtimeTags,
-                        skipCheckNames: options.skipCheck as
-                          | string[]
-                          | undefined,
-                        skipCheckLabels: options.skipCheckLabel as
-                          | string[]
-                          | undefined,
-                        skipAllChecks: options.skipChecks as
-                          | boolean
-                          | undefined,
-                        skipReportNames: options.skipReport as
-                          | string[]
-                          | undefined,
-                        skipReportLabels: options.skipReportLabel as
-                          | string[]
-                          | undefined,
-                        skipAllReports: options.skipReports as
-                          | boolean
-                          | undefined,
-                        reportNames: options.report as string[] | undefined,
-                        reportLabels: options.reportLabel as
-                          | string[]
-                          | undefined,
-                        swampSha: GIT_SHA || undefined,
-                        autoGc,
-                        traceparent: resolveTraceparent(
-                          options.traceparent as string | undefined,
-                        ),
-                        tracestate: resolveTracestate(
-                          options.tracestate as string | undefined,
-                        ),
-                        initiatedBy,
-                      }),
-                      holdResults
-                        ? {
-                          ...handlers,
-                          completed: (e) => {
-                            if (e.run.status === "failed") heldFailed = true;
-                            heldResults.push({
-                              render: (run) =>
-                                handlers.completed({ ...e, run }),
-                              run: e.run,
-                              runIndex: i,
-                            });
-                          },
-                        }
-                        : handlers,
-                    ));
+                  await runAsLocalCaller(
+                    {
+                      repoDir,
+                      repoContext,
+                      datastoreConfig,
+                      datastoreResolver,
+                    },
+                    () =>
+                      runUnderModelLocks(modelLocks, () =>
+                        consumeStream(
+                          modelMethodRun(libCtx, runDeps, {
+                            modelIdOrName,
+                            ...(lockedDefinitionId === undefined
+                              ? {}
+                              : { lockedDefinitionId }),
+                            methodName,
+                            inputs: inputSets[i],
+                            literalInputs: options.literalInputs === true,
+                            ...(dataInputs.keys.length > 0
+                              ? {
+                                dataInputPaths: dataInputs.keys.map(
+                                  dottedKeyPath,
+                                ),
+                              }
+                              : {}),
+                            lastEvaluated,
+                            typeArg,
+                            definitionName,
+                            definitionTags,
+                            runtimeTags,
+                            skipCheckNames: options.skipCheck as
+                              | string[]
+                              | undefined,
+                            skipCheckLabels: options.skipCheckLabel as
+                              | string[]
+                              | undefined,
+                            skipAllChecks: options.skipChecks as
+                              | boolean
+                              | undefined,
+                            skipReportNames: options.skipReport as
+                              | string[]
+                              | undefined,
+                            skipReportLabels: options.skipReportLabel as
+                              | string[]
+                              | undefined,
+                            skipAllReports: options.skipReports as
+                              | boolean
+                              | undefined,
+                            reportNames: options.report as string[] | undefined,
+                            reportLabels: options.reportLabel as
+                              | string[]
+                              | undefined,
+                            swampSha: GIT_SHA || undefined,
+                            autoGc,
+                            traceparent: resolveTraceparent(
+                              options.traceparent as string | undefined,
+                            ),
+                            tracestate: resolveTracestate(
+                              options.tracestate as string | undefined,
+                            ),
+                            initiatedBy,
+                          }),
+                          holdResults
+                            ? {
+                              ...handlers,
+                              completed: (e) => {
+                                if (e.run.status === "failed") {
+                                  heldFailed = true;
+                                }
+                                heldResults.push({
+                                  render: (run) =>
+                                    handlers.completed({ ...e, run }),
+                                  run: e.run,
+                                  runIndex: i,
+                                });
+                              },
+                            }
+                            : handlers,
+                        )),
+                  );
 
                   if (abort.signal.aborted) {
                     Deno.exitCode = 1;
@@ -1105,10 +1292,20 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
           // a run the lapse stopped exits as the lapse, once its root committed;
           // one that finished first keeps its own exit
           const lapsed = modelLocks?.leaseLost?.reason;
-          if (lapsed instanceof ServeLeaseLapsedError && Deno.exitCode === 1) {
+          if (isLockLapse(lapsed) && Deno.exitCode === 1) {
             throw lapsed;
           }
           if (!finished) return;
+          if (
+            !Deno.exitCode &&
+            isGuidedFlowEnabled((name) => Deno.env.get(name))
+          ) {
+            await showNextStepOnce("behavior_run", {
+              interactive: Deno.stdout.isTerminal(),
+              logMode: ctx.outputMode === "log",
+              quiet: ctx.verbosity === "quiet",
+            });
+          }
 
           ctx.logger.debug("Method run command completed");
         } finally {
@@ -1128,7 +1325,11 @@ async function runMethodViaServer(
   options: AnyOptions,
   modelIdOrName: string,
   methodName: string,
-  info: { typeArg?: string; definitionName?: string },
+  info: {
+    typeArg?: string;
+    definitionName?: string;
+    definitionTags?: Record<string, string>;
+  },
   surface: CommandSurface,
 ): Promise<void> {
   const ctx = createContext(options as GlobalOptions, [
@@ -1159,14 +1360,14 @@ async function runMethodViaServer(
     : undefined;
 
   const abort = new AbortController();
-  if (options.timeout) {
-    const timeoutMs = parseTimerDuration(options.timeout as string);
-    setTimeout(() => abort.abort(), timeoutMs);
-  }
+  const disarmTimeout = options.timeout
+    ? abortOnTimeout(abort, parseTimerDuration(options.timeout as string))
+    : undefined;
   const shutdown = registerShutdownHandler({
     handler: () => abort.abort(),
     forceExitOnRepeat: true,
     stopsCatchUps: true,
+    leaveHangup: true,
   });
 
   const inputSets: Record<string, unknown>[] = withDataInputs(
@@ -1193,6 +1394,7 @@ async function runMethodViaServer(
       >(
         { server, token, signal: abort.signal },
         { type: "server.version", payload: { leader: true } },
+        ServerVersionReplySchema,
       );
       if (!version.capabilities?.includes(SERVE_CAPABILITY_LITERAL_INPUTS)) {
         throw new UserError(
@@ -1207,12 +1409,16 @@ async function runMethodViaServer(
       >(
         { server, token, signal: abort.signal },
         { type: "server.version", payload: { leader: true } },
+        ServerVersionReplySchema,
       );
       if (!version.capabilities?.includes(SERVE_CAPABILITY_DATA_INPUTS)) {
         throw new UserError(
           `The server (swamp ${version.version}) does not support --input-data, so it would evaluate expressions in the file. Upgrade swamp serve, or run without --server.`,
         );
       }
+    }
+    if (info.definitionTags) {
+      await requireDefinitionTags({ server, token, signal: abort.signal });
     }
     for (let i = 0; i < inputSets.length; i++) {
       if (inputSets.length > 1) {
@@ -1247,6 +1453,9 @@ async function runMethodViaServer(
             runtimeTags,
             typeArg: info.typeArg,
             definitionName: info.definitionName,
+            ...(info.definitionTags
+              ? { definitionTags: info.definitionTags }
+              : {}),
             skipAllReports: options.skipReports as boolean | undefined,
             skipReportNames: options.skipReport as string[] | undefined,
             skipReportLabels: options.skipReportLabel as
@@ -1275,6 +1484,7 @@ async function runMethodViaServer(
       }
     }
   } finally {
+    disarmTimeout?.();
     shutdown.dispose();
   }
 }

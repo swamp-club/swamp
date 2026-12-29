@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { WorkerVerifyReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { createContext, type GlobalOptions } from "../context.ts";
 import { UserError } from "../../domain/errors.ts";
@@ -81,6 +82,7 @@ export const workerVerifyCommand = withRemoteOptions(
         labels: Object.keys(labels).length > 0 ? labels : undefined,
       },
     },
+    WorkerVerifyReplySchema,
   );
   const data = response.data as unknown as WorkerVerifyData;
   renderWorkerVerify(data, cliCtx.outputMode);

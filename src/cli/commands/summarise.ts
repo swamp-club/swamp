@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { SummariseReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
@@ -93,6 +94,7 @@ export const summariseCommand = withRemoteOptions(
           limit: options.limit,
         },
       },
+      SummariseReplySchema,
     );
     const renderer = createSummariseRenderer(ctx.outputMode, ctx.verbosity);
     renderer.handlers().completed({

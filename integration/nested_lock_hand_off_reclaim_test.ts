@@ -146,6 +146,9 @@ function nestedSwamp(env: Record<string, string>): LockHolderMarker {
     set: (key, value) => {
       values.set(key, value);
     },
+    delete: (key) => {
+      values.delete(key);
+    },
   };
   const marker = new LockHolderMarker(store, 1);
   marker.publish();

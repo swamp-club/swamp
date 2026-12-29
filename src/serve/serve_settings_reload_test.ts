@@ -63,6 +63,12 @@ Deno.test("diffServeSettings: a reloadable setting is reported applied", () => {
   assertEquals(report.needsRestart, []);
 });
 
+Deno.test("diffServeSettings: min-workers is applied without a restart", () => {
+  const report = diff({ "min-workers": 1 }, { "min-workers": 2 });
+  assertEquals(report.applied, ["min-workers"]);
+  assertEquals(report.needsRestart, []);
+});
+
 Deno.test("diffServeSettings: a listener setting needs a new process, with the reason", () => {
   const report = diff({ port: 9090 }, { port: 9191 });
   assertEquals(report.applied, []);
@@ -111,6 +117,7 @@ Deno.test("diffServeSettings: grant reload mode, grant sources and the explicit-
         "approve-requires-explicit-grant": true,
         "signal-requires-explicit-grant": true,
         "tag-requires-explicit-grant": true,
+        "steps-require-explicit-grant": true,
       },
     } as unknown as ServeConfigFile,
   );
@@ -118,6 +125,7 @@ Deno.test("diffServeSettings: grant reload mode, grant sources and the explicit-
   assertEquals([...report.applied].sort(), [
     "auth.approve-requires-explicit-grant",
     "auth.signal-requires-explicit-grant",
+    "auth.steps-require-explicit-grant",
     "auth.tag-requires-explicit-grant",
     "grant-reload",
     "grants-dir",
@@ -174,6 +182,17 @@ Deno.test("diffServeSettings: a startup-only setting is not reported", () => {
     "hydration-timeout": "90s",
   });
   assertEquals(report, { applied: [], needsRestart: [], overridden: [] });
+});
+
+Deno.test("diffServeSettings: reserved-worker-labels needs a restart, so no worker keeps a key reserved after it enrolled", () => {
+  const report = diff({ "reserved-worker-labels": [] }, {
+    "reserved-worker-labels": ["fleet"],
+  });
+  assertEquals(report.applied, []);
+  assertEquals(
+    report.needsRestart.map((entry) => entry.setting),
+    ["reserved-worker-labels"],
+  );
 });
 
 Deno.test("SETTING_CATALOGUE: every restart setting says why", () => {
@@ -323,5 +342,21 @@ Deno.test("timedServiceReloadReasons: scheduling, the scheduled-run limit and th
     "max-concurrent-scheduled-runs",
     "schedule",
   ]);
+  assertEquals(report.needsRestart, []);
+});
+
+Deno.test("diffServeSettings: a federation change needs a restart", () => {
+  const report = diff(
+    { version: 2 },
+    { version: 2, federation: { role: "hub" } },
+  );
+  assertEquals(report.applied, []);
+  assertEquals(report.overridden, []);
+  assertEquals(report.needsRestart.map((r) => r.setting), ["federation"]);
+  assertStringIncludes(report.needsRestart[0].reason, "read once at startup");
+});
+
+Deno.test("diffServeSettings: federation in a version 1 file is not a setting", () => {
+  const report = diff({}, { federation: { role: "hub" } });
   assertEquals(report.needsRestart, []);
 });

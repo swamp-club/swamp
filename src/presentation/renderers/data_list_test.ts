@@ -157,3 +157,18 @@ Deno.test("DataListRenderer - error throws UserError", () => {
     "boom",
   );
 });
+
+Deno.test("DataListRenderer: an error keeps its code in log and json mode", () => {
+  for (const mode of ["log", "json"] as const) {
+    for (const code of ["validation_failed", "not_found"]) {
+      const handlers = createDataListRenderer(mode).handlers();
+      const error = assertThrows(
+        () =>
+          handlers.error({ kind: "error", error: { code, message: "boom" } }),
+        UserError,
+        "boom",
+      );
+      assertEquals(error.code, code);
+    }
+  }
+});

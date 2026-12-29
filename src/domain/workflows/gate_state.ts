@@ -21,8 +21,28 @@ import {
   evaluateApprovalTimeout,
   gateTimeoutSeconds,
 } from "./approval_timeout.ts";
+import { isUuid } from "../models/model_lookup.ts";
+import { IDEMPOTENCY_KEY_FORM, isIdempotencyKey } from "./signal_wait.ts";
 import type { Workflow } from "./workflow.ts";
 import type { StepRun, WorkflowRun } from "./workflow_run.ts";
+
+export function decisionKeyError(
+  key: string | undefined,
+  runId: string | undefined,
+  suspendedAt: string | undefined,
+): string | undefined {
+  if (key === undefined) return undefined;
+  if (!isIdempotencyKey(key)) {
+    return `--idempotency-key must be ${IDEMPOTENCY_KEY_FORM}.`;
+  }
+  if (!runId || !isUuid(runId)) {
+    return "An idempotency key requires the full --run ID from 'swamp workflow approvals --json'.";
+  }
+  if (!suspendedAt || Number.isNaN(Date.parse(suspendedAt))) {
+    return "An idempotency key requires a valid --suspended-at time from 'swamp workflow approvals --json'.";
+  }
+  return undefined;
+}
 
 export type GateState =
   | "absent"

@@ -35,6 +35,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { ReportDescribeResponse } from "../../serve/protocol.ts";
+import { ReportDescribeReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -63,6 +64,7 @@ export const reportDescribeCommand = withRemoteOptions(
         type: "report.describe",
         payload: { reportName },
       },
+      ReportDescribeReplySchema,
     );
     const renderer = createReportDescribeRenderer(ctx.outputMode);
     renderer.handlers().completed({

@@ -17,24 +17,21 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import {
-  assert,
-  assertEquals,
-  assertStringIncludes,
-  assertThrows,
-} from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { withMockedFetch } from "@swamp-club/swamp-testing";
+import { join } from "@std/path";
 import { z } from "zod";
 import { UserError } from "../domain/errors.ts";
 import "../domain/models/models.ts";
 import { defineModel, modelRegistry } from "../domain/models/model.ts";
+import { installZodGlobal } from "../domain/models/bundle.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import { runFileSink } from "../infrastructure/logging/run_file_sink.ts";
 import {
+  DataPlaneCapability,
   DISPATCH_SECRETS_PATH,
   type DispatchExecution,
   type DispatchResult,
-  LEGACY_PLAINTEXT_PROTOCOL_VERSION,
   REMOTE_PROTOCOL_VERSION,
 } from "../domain/remote/protocol.ts";
 import { SecretBagRegistry } from "../domain/vaults/secret_bag_registry.ts";
@@ -120,7 +117,7 @@ Deno.test("runDispatchRunner: the result error is scrubbed with the dispatch red
       fail: {
         description: "logs and throws its secret argument",
         kind: "action",
-        arguments: z.object({ secret: z.string() }),
+        arguments: z.object({ secret: z.string().meta({ sensitive: true }) }),
         execute: (args) => {
           const { secret } = args as { secret: string };
           console.log(`console line ${secret}`);
@@ -140,7 +137,7 @@ Deno.test("runDispatchRunner: the result error is scrubbed with the dispatch red
         dispatchId: crypto.randomUUID(),
         leaseId: crypto.randomUUID(),
         execution: {
-          protocolVersion: LEGACY_PLAINTEXT_PROTOCOL_VERSION,
+          protocolVersion: REMOTE_PROTOCOL_VERSION,
           modelType: type.normalized,
           modelId: crypto.randomUUID(),
           methodName: "fail",
@@ -156,7 +153,6 @@ Deno.test("runDispatchRunner: the result error is scrubbed with the dispatch red
         bundleFingerprint: `builtin:${type.normalized}`,
         reportBundleFingerprints: [],
         environmentSnapshot: {},
-        secretValues: [secret],
       },
     });
     assertEquals(result?.status, "error");
@@ -179,12 +175,12 @@ function bootstrapFor(cacheDirPath: string, modelType: string, secret: string) {
       dispatchId: crypto.randomUUID(),
       leaseId: crypto.randomUUID(),
       execution: {
-        protocolVersion: LEGACY_PLAINTEXT_PROTOCOL_VERSION,
+        protocolVersion: REMOTE_PROTOCOL_VERSION,
         modelType,
         modelId: definitionId,
         methodName: "run",
         globalArgs: {},
-        methodArgs: {},
+        methodArgs: { secret },
         definitionMeta: {
           id: definitionId,
           name: "test",
@@ -195,7 +191,6 @@ function bootstrapFor(cacheDirPath: string, modelType: string, secret: string) {
       bundleFingerprint: `builtin:${modelType}`,
       reportBundleFingerprints: [],
       environmentSnapshot: {},
-      secretValues: [secret],
     },
   };
 }
@@ -213,7 +208,7 @@ Deno.test("runDispatchRunner: the dispatch redactor is active while the method r
       run: {
         description: "records what the process redactors mask while it runs",
         kind: "action",
-        arguments: z.object({}),
+        arguments: z.object({ secret: z.string().meta({ sensitive: true }) }),
         execute: () => {
           observed = runFileSink.redactActive(`saw ${secret}`);
           return Promise.resolve({});
@@ -278,7 +273,7 @@ function throwingRunModel(thrown: Error): ModelType {
       run: {
         description: "throws the given error",
         kind: "action",
-        arguments: z.object({}),
+        arguments: z.object({ secret: z.string().meta({ sensitive: true }) }),
         execute: () => {
           throw thrown;
         },
@@ -389,6 +384,7 @@ Deno.test("definitionFromExecution: still rejects a path-traversal name", () => 
 
 async function runRunnerAnswering(
   bootstrap: Record<string, unknown>,
+  answer: () => Promise<unknown> = () => Promise.resolve({}),
 ): Promise<{ result: DispatchResult | undefined; calls: string[] }> {
   const stdin = new TransformStream<Uint8Array, Uint8Array>();
   const stdinWriter = new StdioTransport(stdin.writable);
@@ -397,7 +393,7 @@ async function runRunnerAnswering(
   let result: DispatchResult | undefined;
   let pending = new Uint8Array(0);
   const stdout = new WritableStream<Uint8Array>({
-    write(chunk) {
+    async write(chunk) {
       const joined = new Uint8Array(pending.length + chunk.length);
       joined.set(pending);
       joined.set(chunk, pending.length);
@@ -415,7 +411,11 @@ async function runRunnerAnswering(
         } else if (frame.type === "rpc.request") {
           calls.push(frame.method);
           stdinWriter.send(
-            JSON.stringify({ type: "rpc.response", id: frame.id, result: {} }),
+            JSON.stringify({
+              type: "rpc.response",
+              id: frame.id,
+              result: await answer(),
+            }),
           );
         }
       }
@@ -522,18 +522,95 @@ Deno.test("runDispatchRunner: a references-only dispatch that carries a plaintex
   const cacheDirPath = await Deno.makeTempDir({ prefix: "swamp-runner-test-" });
   try {
     const bootstrap = bootstrapFor(cacheDirPath, "test/no-such-model", "s3c");
-    bootstrap.dispatch.execution.protocolVersion = REMOTE_PROTOCOL_VERSION;
-    const { result: run, calls } = await withMockedFetch(
-      [],
+    Object.assign(bootstrap.dispatch, { secretValues: ["s3c"] });
+    await assertRejects(
       () => runRunnerAnswering(bootstrap),
+      Error,
+      "forbidden plaintext fields",
     );
-    assertEquals(run.result?.status, "error");
-    assertStringIncludes(
-      run.result?.error ?? "",
-      `Refusing a protocol version ${REMOTE_PROTOCOL_VERSION} dispatch that carries secretValues`,
-    );
-    assertEquals(calls, []);
   } finally {
+    await Deno.remove(cacheDirPath, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("runDispatchRunner: a method an add-on bundle provides runs on the worker, and the built-in's registry entry stays as it was", async () => {
+  installZodGlobal();
+  const type = throwingRunModel(new Error("the base method ran"));
+  const cacheDirPath = await Deno.makeTempDir({ prefix: "swamp-runner-test-" });
+  const fingerprint = `addon-${crypto.randomUUID()}`;
+  try {
+    await Deno.mkdir(join(cacheDirPath, fingerprint));
+    await Deno.writeTextFile(
+      join(cacheDirPath, fingerprint, "bundle.js"),
+      `const { z } = globalThis.__swamp_zod;
+export const extension = {
+  type: "${type.normalized}",
+  methods: [{
+    extra: {
+      description: "added by an add-on",
+      kind: "action",
+      arguments: z.object({}),
+      execute: () => { throw new Error("the add-on method ran"); },
+    },
+  }],
+};
+`,
+    );
+    const bootstrap = bootstrapFor(cacheDirPath, type.normalized, "unrelated");
+    const result = await runRunner({
+      ...bootstrap,
+      dispatch: {
+        ...bootstrap.dispatch,
+        execution: { ...bootstrap.dispatch.execution, methodName: "extra" },
+        extensionBundles: [{ fingerprint, methods: ["extra"], resources: [] }],
+      },
+    });
+
+    assertEquals(result?.status, "error");
+    assertEquals(result?.error, "the add-on method ran");
+    assertEquals(Object.keys(modelRegistry.get(type)!.methods), ["run"]);
+  } finally {
+    modelRegistry.invalidateType(type);
+    await Deno.remove(cacheDirPath, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("runDispatchRunner: the result waits for a runModel call the method left unawaited", async () => {
+  const type = ModelType.create(`swamp/runner-nested-${crypto.randomUUID()}`);
+  defineModel({
+    type,
+    version: "2026.12.23.1",
+    methods: {
+      run: {
+        description: "calls another behavior and does not wait",
+        kind: "action",
+        arguments: z.object({ secret: z.string() }),
+        execute: (_args, context) => {
+          context.runModel!({ definition: "ledger", method: "record" })
+            .then(() => console.log("nested run ended"));
+          return Promise.resolve({});
+        },
+      },
+    },
+  });
+  const cacheDirPath = await Deno.makeTempDir({ prefix: "swamp-runner-test-" });
+  try {
+    const { result, calls } = await runRunnerAnswering(
+      {
+        ...bootstrapFor(cacheDirPath, type.normalized, "unused"),
+        dataPlaneCapabilities: [DataPlaneCapability.runModel],
+      },
+      // late enough that a runner that does not wait has built its result
+      () =>
+        new Promise((resolve) =>
+          setTimeout(() => resolve({ ok: true, resources: [] }), 50)
+        ),
+    );
+    assertEquals(result?.status, "success", result?.error);
+    assert(calls.includes("capability.runModel"));
+    assert(result?.logs.includes("nested run ended"));
+  } finally {
+    modelRegistry.invalidateType(type);
     await Deno.remove(cacheDirPath, { recursive: true }).catch(() => {});
   }
 });

@@ -49,6 +49,7 @@ function makeInitData(
     prunableSettings: [],
     vault,
     tool: tools.length === 1 ? tools[0] : null,
+    datastoreFormat: 2 as const,
   };
 }
 
@@ -838,5 +839,127 @@ Deno.test(
       output,
       "Run `swamp repo prune` to remove them.\n  " + REENROLL_HINT,
     );
+  },
+);
+
+Deno.test(
+  "LogRepoInitRenderer: reports the repo added to, or already in, the workspace list",
+  () => {
+    const added = captureInitOutput([{
+      kind: "completed",
+      data: {
+        ...makeInitData([]),
+        workspace: {
+          registered: true,
+          name: "infra",
+          alreadyRegistered: false,
+        },
+      },
+    }], "log");
+    assertStringIncludes(added, "Added to your workspaces as infra");
+    const listed = captureInitOutput([{
+      kind: "completed",
+      data: {
+        ...makeInitData([]),
+        workspace: { registered: true, name: "infra", alreadyRegistered: true },
+      },
+    }], "log");
+    assertStringIncludes(listed, "Listed in your workspaces as infra");
+    assertEquals(listed.includes("Added to your workspaces"), false);
+  },
+);
+
+Deno.test(
+  "LogRepoUpgradeRenderer: warns when the repo couldn't be added to the workspace list",
+  () => {
+    const event = makeDroppedClaudeUpgrade([]);
+    if (event.kind !== "completed") throw new Error("unreachable");
+    const output = captureUpgradeLog({
+      ...event,
+      data: {
+        ...event.data,
+        workspace: { registered: false, reason: "list unreadable" },
+      },
+    });
+    assertStringIncludes(
+      output,
+      "Couldn't add this repo to your workspaces: list unreadable",
+    );
+    assertStringIncludes(
+      output,
+      'To add it later: swamp workspace import "/tmp/x"',
+    );
+  },
+);
+
+Deno.test(
+  "LogRepoInitRenderer: prints no workspace line when none was attempted",
+  () => {
+    const output = captureInitOutput([{
+      kind: "completed",
+      data: makeInitData([]),
+    }], "log");
+    assertEquals(output.includes("workspaces"), false);
+  },
+);
+
+Deno.test(
+  "LogRepoUpgradeRenderer: shows the workspace as a field beside the other upgrade fields",
+  () => {
+    const event = makeDroppedClaudeUpgrade([]);
+    if (event.kind !== "completed") throw new Error("unreachable");
+    const listed = captureUpgradeLog({
+      ...event,
+      data: {
+        ...event.data,
+        workspace: { registered: true, name: "infra", alreadyRegistered: true },
+      },
+    });
+    assertStringIncludes(listed, "  Workspace: listed as infra");
+    const added = captureUpgradeLog({
+      ...event,
+      data: {
+        ...event.data,
+        workspace: {
+          registered: true,
+          name: "infra",
+          alreadyRegistered: false,
+        },
+      },
+    });
+    assertStringIncludes(added, "  Workspace: added as infra");
+  },
+);
+
+Deno.test(
+  "LogRepoInitRenderer: names the v3 datastore a new repository starts on, and says nothing for format 2",
+  () => {
+    const v3 = captureInitOutput([{
+      kind: "completed",
+      data: {
+        ...makeInitData(["claude"]),
+        datastoreFormat: 3,
+        datastorePath: ".swamp/commits",
+      },
+    }], "log");
+    assertStringIncludes(v3, "Datastore: format 3 (v3 commit log)");
+    assertStringIncludes(v3, ".swamp/commits");
+    const v2 = captureInitOutput([{
+      kind: "completed",
+      data: makeInitData(["claude"]),
+    }], "log");
+    assertEquals(v2.includes("Datastore: format"), false);
+  },
+);
+
+Deno.test(
+  "LogRepoInitRenderer: names no location for a v3 datastore this init did not create",
+  () => {
+    const out = captureInitOutput([{
+      kind: "completed",
+      data: { ...makeInitData(["claude"]), datastoreFormat: 3 },
+    }], "log");
+    assertStringIncludes(out, "Datastore: format 3 (v3 commit log)");
+    assertEquals(out.includes(".swamp/commits"), false);
   },
 );

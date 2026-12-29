@@ -26,7 +26,11 @@
 import { sweepPendingSignals } from "../domain/workflows/signal_wait_cleanup.ts";
 import type { WorkflowId } from "../domain/workflows/workflow_id.ts";
 import type { WorkflowRunSummary } from "../domain/workflows/workflow_run_summary.ts";
-import { runDetached } from "../infrastructure/tracing/mod.ts";
+import {
+  runDetached,
+  setActiveSpanAttributes,
+  withRootSpan,
+} from "../infrastructure/tracing/mod.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import type { ConnectionContext } from "./handlers/shared.ts";
 import { continueSettledRun } from "./resume_launcher.ts";
@@ -63,7 +67,11 @@ export async function sweepContinuations(
   let examined = 0;
   let launched = 0;
   const runRepo = ctx.repoContext.workflowRunRepo;
-  for (const workflow of await ctx.repoContext.workflowRepo.findAll()) {
+  const workflows = await ctx.repoContext.workflowRepo.findAll();
+  setActiveSpanAttributes({
+    "swamp.serve.continuation_sweep.workflows": workflows.length,
+  });
+  for (const workflow of workflows) {
     if (options.isStopping?.()) break;
     let suspended;
     try {
@@ -89,11 +97,14 @@ export async function sweepContinuations(
       if (options.isStopping?.()) break;
       examined++;
       try {
-        const started = await continueSettledRun(
-          ctx,
-          { workflowId: workflow.id, runId: summary.id },
-          { kind: "sweep", principalId: null, takeover: options.takeover },
-          options.now,
+        // a continued run keeps a trace of its own, not the sweep's
+        const started = await runDetached(() =>
+          continueSettledRun(
+            ctx,
+            { workflowId: workflow.id, runId: summary.id },
+            { kind: "sweep", principalId: null, takeover: options.takeover },
+            options.now,
+          )
         );
         if (started) launched++;
       } catch (error) {
@@ -288,11 +299,22 @@ export class ContinuationSweepService {
     const boot = !this.#booted;
     this.#booted = true;
     try {
-      const result = await this.#deps.sweep({
-        boot,
-        isStopping: () => this.#disposed,
-        signal: this.#abort.signal,
-      });
+      const result = await withRootSpan(
+        "swamp.serve.continuation_sweep",
+        { "swamp.serve.continuation_sweep.boot": boot },
+        async (span) => {
+          const swept = await this.#deps.sweep({
+            boot,
+            isStopping: () => this.#disposed,
+            signal: this.#abort.signal,
+          });
+          span.setAttributes({
+            "swamp.serve.continuation_sweep.examined": swept.examined,
+            "swamp.serve.continuation_sweep.launched": swept.launched,
+          });
+          return swept;
+        },
+      );
       if (result.launched > 0) {
         logger.info(
           "Continuation sweep: continued {launched} of {examined} suspended run(s)",

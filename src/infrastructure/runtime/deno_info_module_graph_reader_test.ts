@@ -374,6 +374,383 @@ Deno.test("DenoInfoModuleGraphReader: a package.json project resolves bare impor
   }
 });
 
+/**
+ * a package.json project in a real directory, read through a symlink to it;
+ * fn gets the symlinked project dir, or the test ends early where the platform
+ * refuses the symlink
+ */
+async function withSymlinkedPackageProject(
+  write: (realDir: string) => Promise<void>,
+  fn: (linkedDir: string) => Promise<void>,
+): Promise<void> {
+  const outer = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "graph-reader-symlink-" }),
+  );
+  try {
+    const realDir = join(outer, "real");
+    await Deno.mkdir(realDir);
+    await write(realDir);
+    const linkedDir = join(outer, "link");
+    try {
+      await Deno.symlink(realDir, linkedDir, { type: "dir" });
+    } catch (error) {
+      if (Deno.build.os === "windows") return;
+      throw error;
+    }
+    await fn(linkedDir);
+  } finally {
+    await Deno.remove(outer, { recursive: true }).catch((error) => {
+      if (Deno.build.os !== "windows") throw error;
+    });
+  }
+}
+
+async function writeInstalled(
+  dir: string,
+  name: string,
+  version: string,
+): Promise<string> {
+  await Deno.mkdir(dir, { recursive: true });
+  await Deno.writeTextFile(
+    join(dir, "package.json"),
+    JSON.stringify({ name, version, main: "index.js", type: "module" }),
+  );
+  const source = "export const g = 2;\n";
+  await Deno.writeTextFile(join(dir, "index.js"), source);
+  return source;
+}
+
+Deno.test("DenoInfoModuleGraphReader: a package.json project read through a symlink lists its installed packages, so package-lock.json is checked against them", async () => {
+  await withSymlinkedPackageProject(
+    async (dir) => {
+      await writeInstalled(join(dir, "node_modules", "foo"), "foo", "1.2.0");
+      await Deno.writeTextFile(
+        join(dir, "package.json"),
+        '{"dependencies":{"foo":"^1.0.0"}}\n',
+      );
+      await Deno.writeTextFile(
+        join(dir, "m.ts"),
+        'import { g } from "foo";\nexport { g };\n',
+      );
+    },
+    async (dir) => {
+      const graph = await new DenoInfoModuleGraphReader(
+        Deno.execPath(),
+        undefined,
+        { readOnlyLock: true },
+      ).read(join(dir, "m.ts"), { packageJsonDir: dir });
+      assertEquals(graph.installedPackages, [{
+        path: "node_modules/foo",
+        version: "1.2.0",
+      }]);
+    },
+  );
+});
+
+Deno.test("DenoInfoModuleGraphReader: a package.json project read through a symlink lists a file: dependency as unaudited", async () => {
+  let source = "";
+  await withSymlinkedPackageProject(
+    async (dir) => {
+      await writeInstalled(
+        join(dir, "vendor", "local-dep"),
+        "local-dep",
+        "1.0.0",
+      );
+      source = await writeInstalled(
+        join(dir, "node_modules", "local-dep"),
+        "local-dep",
+        "1.0.0",
+      );
+      await Deno.writeTextFile(
+        join(dir, "package.json"),
+        '{"dependencies":{"local-dep":"file:./vendor/local-dep"}}\n',
+      );
+      await Deno.writeTextFile(
+        join(dir, "m.ts"),
+        'import { g } from "local-dep";\nexport { g };\n',
+      );
+    },
+    async (dir) => {
+      const graph = await new DenoInfoModuleGraphReader(
+        Deno.execPath(),
+        undefined,
+        { readOnlyLock: true },
+      ).read(join(dir, "m.ts"), { packageJsonDir: dir });
+      const digest = new Uint8Array(
+        await crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(source),
+        ),
+      );
+      const hex = Array.from(digest, (b) => b.toString(16).padStart(2, "0"))
+        .join("");
+      assertEquals(graph.unaudited, [{
+        kind: "package-json",
+        origin: "file:./vendor/local-dep",
+        modules: { "node_modules/local-dep/index.js": `sha256:${hex}` },
+      }]);
+    },
+  );
+});
+
+/**
+ * a package.json project in a real directory whose node_modules links
+ * elsewhere; fn gets the project dir, or the test ends early where the
+ * platform refuses the symlink
+ */
+async function withLinkedNodeModules(
+  write: (outer: string, dir: string) => Promise<void>,
+  fn: (dir: string) => Promise<void>,
+): Promise<void> {
+  const outer = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "graph-reader-nm-link-" }),
+  );
+  try {
+    const dir = join(outer, "project");
+    await Deno.mkdir(dir);
+    try {
+      await write(outer, dir);
+    } catch (error) {
+      if (
+        Deno.build.os === "windows" &&
+        error instanceof Deno.errors.PermissionDenied
+      ) {
+        return;
+      }
+      throw error;
+    }
+    await fn(dir);
+  } finally {
+    await Deno.remove(outer, { recursive: true }).catch((error) => {
+      if (Deno.build.os !== "windows") throw error;
+    });
+  }
+}
+
+function readPackageProject(dir: string) {
+  return new DenoInfoModuleGraphReader(
+    Deno.execPath(),
+    undefined,
+    { readOnlyLock: true },
+  ).read(join(dir, "m.ts"), { packageJsonDir: dir });
+}
+
+async function sha256Tagged(text: string): Promise<string> {
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)),
+  );
+  return `sha256:${
+    Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("")
+  }`;
+}
+
+Deno.test("DenoInfoModuleGraphReader: a file: dependency npm installs as a node_modules symlink is listed as unaudited under its node_modules path", async () => {
+  let source = "";
+  await withLinkedNodeModules(
+    async (_outer, dir) => {
+      source = await writeInstalled(
+        join(dir, "vendor", "local-dep"),
+        "local-dep",
+        "1.0.0",
+      );
+      await Deno.mkdir(join(dir, "node_modules"));
+      await Deno.symlink(
+        join("..", "vendor", "local-dep"),
+        join(dir, "node_modules", "local-dep"),
+        { type: "dir" },
+      );
+      await Deno.writeTextFile(
+        join(dir, "package.json"),
+        '{"dependencies":{"local-dep":"file:./vendor/local-dep"}}\n',
+      );
+      await Deno.writeTextFile(
+        join(dir, "m.ts"),
+        'import { g } from "local-dep";\nexport { g };\n',
+      );
+    },
+    async (dir) => {
+      const graph = await readPackageProject(dir);
+      assertEquals(graph.unaudited, [{
+        kind: "package-json",
+        origin: "file:./vendor/local-dep",
+        modules: {
+          "node_modules/local-dep/index.js": await sha256Tagged(source),
+        },
+      }]);
+      assertEquals(graph.installedPackages, [{
+        path: "node_modules/local-dep",
+        version: "1.0.0",
+      }]);
+    },
+  );
+});
+
+async function writeFileDependencyProject(dir: string): Promise<string> {
+  await writeInstalled(join(dir, "vendor", "local-dep"), "local-dep", "1.0.0");
+  const source = await writeInstalled(
+    join(dir, "node_modules", "local-dep"),
+    "local-dep",
+    "1.0.0",
+  );
+  await Deno.writeTextFile(
+    join(dir, "package.json"),
+    '{"dependencies":{"local-dep":"file:./vendor/local-dep"}}\n',
+  );
+  await Deno.writeTextFile(
+    join(dir, "m.ts"),
+    'import { g } from "local-dep";\nexport { g };\n',
+  );
+  return source;
+}
+
+Deno.test("DenoInfoModuleGraphReader: a node_modules link to the project or above it cannot take a file: dependency out of the audit", async () => {
+  let source = "";
+  await withLinkedNodeModules(
+    async (_outer, dir) => {
+      source = await writeFileDependencyProject(dir);
+      await Deno.symlink("..", join(dir, "node_modules", "x"), {
+        type: "dir",
+      });
+      await Deno.symlink(join("..", ".."), join(dir, "node_modules", "y"), {
+        type: "dir",
+      });
+    },
+    async (dir) => {
+      const graph = await readPackageProject(dir);
+      assertEquals(graph.unaudited, [{
+        kind: "package-json",
+        origin: "file:./vendor/local-dep",
+        modules: {
+          "node_modules/local-dep/index.js": await sha256Tagged(source),
+        },
+      }]);
+      assertEquals(graph.installedPackages, [{
+        path: "node_modules/local-dep",
+        version: "1.0.0",
+      }]);
+    },
+  );
+});
+
+Deno.test("DenoInfoModuleGraphReader: a second node_modules link to a file: dependency's target cannot take it out of the audit", async () => {
+  let source = "";
+  await withLinkedNodeModules(
+    async (_outer, dir) => {
+      source = await writeInstalled(
+        join(dir, "vendor", "local-dep"),
+        "local-dep",
+        "1.0.0",
+      );
+      await Deno.mkdir(join(dir, "node_modules"));
+      for (const name of ["aaa", "local-dep", "zzz"]) {
+        await Deno.symlink(
+          join("..", "vendor", "local-dep"),
+          join(dir, "node_modules", name),
+          { type: "dir" },
+        );
+      }
+      await Deno.writeTextFile(
+        join(dir, "package.json"),
+        '{"dependencies":{"local-dep":"file:./vendor/local-dep"}}\n',
+      );
+      await Deno.writeTextFile(
+        join(dir, "m.ts"),
+        'import { g } from "local-dep";\nexport { g };\n',
+      );
+    },
+    async (dir) => {
+      const graph = await readPackageProject(dir);
+      assertEquals(graph.unaudited, [{
+        kind: "package-json",
+        origin: "file:./vendor/local-dep",
+        modules: {
+          "node_modules/local-dep/index.js": await sha256Tagged(source),
+        },
+      }]);
+    },
+  );
+});
+
+Deno.test("DenoInfoModuleGraphReader: a node_modules that cannot be read as a directory refuses rather than audit less", async () => {
+  await withLinkedNodeModules(
+    async (_outer, dir) => {
+      await Deno.writeTextFile(join(dir, "node_modules"), "not a directory\n");
+      await Deno.writeTextFile(join(dir, "package.json"), "{}\n");
+      await Deno.writeTextFile(join(dir, "m.ts"), "export const g = 2;\n");
+    },
+    async (dir) => {
+      const error = await assertRejects(
+        () => readPackageProject(dir),
+        UserError,
+      );
+      assertStringIncludes(error.message, "dependency audit");
+    },
+  );
+});
+
+Deno.test("DenoInfoModuleGraphReader: a node_modules that is a symlink still lists its installed packages", async () => {
+  await withLinkedNodeModules(
+    async (outer, dir) => {
+      await writeInstalled(
+        join(outer, "shared-node-modules", "foo"),
+        "foo",
+        "1.2.0",
+      );
+      await Deno.symlink(
+        join(outer, "shared-node-modules"),
+        join(dir, "node_modules"),
+        { type: "dir" },
+      );
+      await Deno.writeTextFile(
+        join(dir, "package.json"),
+        '{"dependencies":{"foo":"^1.0.0"}}\n',
+      );
+      await Deno.writeTextFile(
+        join(dir, "m.ts"),
+        'import { g } from "foo";\nexport { g };\n',
+      );
+    },
+    async (dir) => {
+      const graph = await readPackageProject(dir);
+      assertEquals(graph.installedPackages, [{
+        path: "node_modules/foo",
+        version: "1.2.0",
+      }]);
+    },
+  );
+});
+
+Deno.test("DenoInfoModuleGraphReader: a package linked in from outside the project (npm link) is listed as installed", async () => {
+  await withLinkedNodeModules(
+    async (outer, dir) => {
+      await writeInstalled(join(outer, "linked", "foo"), "foo", "1.2.0");
+      await Deno.mkdir(join(dir, "node_modules", "@scope"), {
+        recursive: true,
+      });
+      await Deno.symlink(
+        join(outer, "linked", "foo"),
+        join(dir, "node_modules", "@scope", "foo"),
+        { type: "dir" },
+      );
+      await Deno.writeTextFile(
+        join(dir, "package.json"),
+        '{"dependencies":{"@scope/foo":"^1.0.0"}}\n',
+      );
+      await Deno.writeTextFile(
+        join(dir, "m.ts"),
+        'import { g } from "@scope/foo";\nexport { g };\n',
+      );
+    },
+    async (dir) => {
+      const graph = await readPackageProject(dir);
+      assertEquals(graph.installedPackages, [{
+        path: "node_modules/@scope/foo",
+        version: "1.2.0",
+      }]);
+    },
+  );
+});
+
 // Deno itself refuses TypeScript under node_modules once a project config
 // or package.json is in play (ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING),
 // so the no-project case is the one swamp alone could break.
@@ -825,5 +1202,115 @@ Deno.test("DenoInfoModuleGraphReader: the second read never freezes the lock, ev
     assertEquals(calls[1].args.includes("--frozen"), false);
     assertEquals(calls[1].args.includes("--no-lock"), true);
     assertEquals(graph.bareImports?.[0].target, "npm:zod@4");
+  });
+});
+
+Deno.test("DenoInfoModuleGraphReader: a static value import whose range Deno cannot load is listed with its decoded target; type, reference and dynamic imports are not", async () => {
+  // only unloadable specifiers: deno info rejects them before any download
+  await withProject({
+    "deno.json": JSON.stringify({
+      imports: { "@std/path/": "jsr:/@std/path@>=1.0.0 <2/" },
+    }),
+    "extensions/models/m.ts": 'import { join } from "@std/path/join";\n' +
+      'import type { ParsedPath } from "@std/path/types";\n' +
+      'import ms from "npm:ms@^1 || ^2";\n' +
+      '/// <reference types="npm:@types/ms@>=0.7.0" />\n' +
+      "export const m: [unknown, ParsedPath | undefined, unknown] = " +
+      "[join, undefined, ms];\n" +
+      'export const l = () => import("npm:other@<2");\n',
+  }, async (dir) => {
+    const graph = await new DenoInfoModuleGraphReader(Deno.execPath()).read(
+      join(dir, "extensions", "models", "m.ts"),
+      { denoConfigPath: join(dir, "deno.json") },
+    );
+    const importer = join(dir, "extensions", "models", "m.ts");
+    const found = (graph.unloadablePackageImports ?? [])
+      .map((u) => {
+        assertEquals(u.importer, importer);
+        assertStringIncludes(u.reason, u.target);
+        return [u.specifier, u.target];
+      })
+      .sort();
+    assertEquals(found, [
+      ["@std/path/join", "jsr:/@std/path@>=1.0.0 <2/join"],
+      ["npm:ms@^1 || ^2", "npm:ms@^1 || ^2"],
+    ]);
+  });
+});
+
+Deno.test("DenoInfoModuleGraphReader: a graph whose package imports load lists none Deno cannot load", async () => {
+  await withProject({
+    "extensions/models/m.ts": 'import "node:path";\nexport const m = 1;\n',
+  }, async (dir) => {
+    const graph = await new DenoInfoModuleGraphReader(Deno.execPath()).read(
+      join(dir, "extensions", "models", "m.ts"),
+      {},
+    );
+    assertEquals(graph.unloadablePackageImports, undefined);
+  });
+});
+
+Deno.test("DenoInfoModuleGraphReader: a package Deno could not find, a type-only range or a dynamic range is not listed", async () => {
+  await withProject({
+    "extensions/models/m.ts": "export const m = 1;\n",
+  }, async (dir) => {
+    const entry = join(dir, "extensions", "models", "m.ts");
+    const at = (specifier: string, line: number) => ({
+      specifier,
+      span: span(line, 7, 7 + specifier.length + 2),
+    });
+    const dep = (specifier: string, line: number) => ({
+      specifier,
+      code: at(specifier, line),
+    });
+    await withMockedCommand(
+      [{
+        stdout: JSON.stringify({
+          roots: [toFileUrl(entry).href],
+          modules: [
+            {
+              kind: "esm",
+              mediaType: "TypeScript",
+              specifier: toFileUrl(entry).href,
+              dependencies: [
+                dep("jsr:@swamp/types@0.1.0", 0),
+                dep("npm:ms@<2", 1),
+                { specifier: "npm:t@<2", type: at("npm:t@<2", 2) },
+                { ...dep("npm:d@<2", 3), isDynamic: true },
+              ],
+            },
+            {
+              specifier: "npm:t@<2",
+              error: "Invalid package specifier 'npm:t@<2'",
+            },
+            {
+              specifier: "npm:d@<2",
+              error: "Invalid package specifier 'npm:d@<2'",
+            },
+            {
+              specifier: "jsr:@swamp/types@0.1.0",
+              error: "JSR package not found: @swamp/types",
+            },
+            {
+              specifier: "npm:ms@<2",
+              error: "Invalid package specifier 'npm:ms@<2'",
+            },
+          ],
+        }),
+        code: 0,
+      }],
+      async () => {
+        const graph = await new DenoInfoModuleGraphReader("deno").read(
+          entry,
+          {},
+        );
+        assertEquals(graph.unloadablePackageImports, [{
+          importer: entry,
+          specifier: "npm:ms@<2",
+          target: "npm:ms@<2",
+          reason: "Invalid package specifier 'npm:ms@<2'",
+        }]);
+      },
+    );
   });
 });

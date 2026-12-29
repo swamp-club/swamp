@@ -1,6 +1,6 @@
 ---
 audience: maintainer
-last-verified: 2026-10-23 @ 9a065cc6
+last-verified: 2026-12-11 @ 20fa2d5c7
 ---
 
 # swamp start
@@ -43,8 +43,9 @@ and prepares the ground for the **Serve** dashboard.
   launch prompt names the `swampify` skill. An edit from the start page keeps
   the kind.
 - **Signals**: whether a few local folders exist, checked when status is read
-  and never read inside. `kubeconfig`, `awsConfig` and `gcloudAdc` order the
-  example tasks. `claudeTranscripts` (`CLAUDE_CONFIG_DIR/projects`, else
+  and never read inside. Example tasks that need no account lead;
+  `kubeconfig` and `awsConfig` move their matching example first, and
+  `gcloudAdc` has no example yet. `claudeTranscripts` (`CLAUDE_CONFIG_DIR/projects`, else
   `~/.claude/projects`) and `codexSessions` (`CODEX_HOME/sessions`, else
   `~/.codex/sessions`), the roots `@swamp/agent-sessions` reads, offer
   "Start from your past sessions" when it is
@@ -67,6 +68,20 @@ browser:    [sign in, if needed] ─▶ workspace ─▶ task ─▶ agent ─�
 new window: the agent starts in the workspace and reads the brief
 terminal:   swamp start stops when the page is gone (or on Ctrl-C)
 ```
+
+The server stops itself after 10 minutes with no page open (60 seconds after
+a launch whose page closed), and every run mints a new token, so a page from an
+earlier run is dead once the process restarts. That is deliberate: `swamp
+start` is a terminal command, and `--help` points supervised, always-up use at
+`swamp serve host` (or `swamp dashboard` for one repo). The terminal's ready
+and stop lines carry a UTC time, and a stop with no page open says how long it
+waited. The page asks `/start/ping` with its token when its socket is refused
+or gives up: a 401 means a newer run serves the port, and the page says it
+restarted and to open the new link, instead of that it stopped. A stopped page
+asks again when the tab regains focus, since a supervisor may bring the new run
+up after the page gave up.
+On stopping, the server waits a few seconds for open requests, then exits even
+if a connection is still half-open, so a supervisor sees the process end.
 
 Sign-in comes first: until the user is signed in the page shows only the
 sign-in step, and the server refuses every workspace-changing operation (repo
@@ -106,6 +121,23 @@ others open a fresh session there. A resume that fails within
 `RESUME_FALLBACK_SECONDS` (10s) opens a fresh session instead, for example when
 a copied command was never run. Codex starts a fresh session on its own. "Launch again", which re-sends the
 task, appears only right after a launch in the same run.
+
+A task can be closed, at any step, and reopened: `closedAt` on its record,
+beside the step rather than a step of its own, so reopening returns it to
+where it was and an older swamp still reads the record (rewriting it drops the
+mark). The open task's summary has **Close task**; a closed task's summary
+offers only **Reopen**, and the server presents a closed task on home, never
+in its editor. Home lists open tasks first and closed ones under a collapsed
+"Closed (n)", and opening a workspace selects the newest open task, else the
+newest task. A closed task refuses edits, launches and resumes
+(`task_closed`) until reopened. From the terminal,
+`swamp start close <task-id>` and `swamp start reopen <task-id>` find the task
+across registered workspaces (`--workspace` picks one when a copied
+workspace holds the same id), converting an older workspace first as opening
+it would; `swamp start status` prints each task's id. Like every other task
+change, close and reopen load, change and save the record with no version
+check, so a close that lands while a launch of the same task is under way
+can be lost to the launch's save.
 
 Workspaces are registered centrally in `<config dir>/workspaces.json`
 (`WorkspaceRegistry`, `src/domain/workspace/`), beside `auth.json`. The
@@ -247,6 +279,108 @@ Swamp hosts no model: it never interprets the task. The agent, guided by the
 `swamp-getting-started` skill's brief entry point, turns the brief into a
 behavior and a first run.
 
+## Search behaviors
+
+Once at least one workspace exists, the workspace list sits under two tabs:
+**Workspaces** (the list as before) and **Search behaviors**. The tabs are not
+shown on first run, while the New or Import form is open, or while the
+past-sessions panel is open. Back from the search tab returns to the
+Workspaces tab. The search panel stays mounted after its first visit, hidden
+while the tabs are, so the query and results survive switching tabs, opening a
+form or the past-sessions panel, and the list's refresh. Changing the
+workspace pick searches again.
+
+The panel sends `start.behaviors.search` with the CLI query syntax (free text
+plus `type:`, `tag:` and `workspace:` filters) and an optional single
+workspace picked from the list the screen already loaded. It searches on
+submit, where an empty query lists everything up to the cap, and after a short
+pause in typing when the box is not empty. Only the newest request's reply is
+used: a `cancelled` reply, a stale one, and one that arrives after the screen
+closes are dropped.
+
+Results are grouped by workspace in the order the server returns them. Each
+group shows the workspace name, an `untrusted` marker when the registry does
+not trust it, the folder, and **Open**. Each row shows the name, type and
+version, description and tags, and methods when the reply has them, which it
+does only for built-in types. A footer lists skipped workspaces with the CLI
+footer's wording, the number of definition files each workspace could not read,
+and how many results the server's cap left out.
+
+Open goes through `start.workspace.choose`. Because that request creates a
+workspace it cannot find, Open is offered only for a workspace the screen still
+lists; a group for one removed since the search reads "No longer registered".
+Nothing on the panel runs a behavior.
+
+## The guided flow
+
+The guided flow is the default. `SWAMP_CLASSIC_FLOW=1` brings back the classic
+start pages, and only the value `1` does
+(`src/domain/start/guided_flow_gate.ts`); under it `swamp start` and the rest of
+the CLI behave as described above. The guided flow also shows the welcome
+screen for a bare `swamp`, the CLI's one-time next-step hints and empty-picker
+messages; each reads the gate where it is shown, so the one variable reverts
+them all.
+
+- **Pages.** A workspace picker with search across workspaces; a problem
+  screen where you describe a problem, see behaviors you may already have, or
+  find what you keep asking your agent to do (Swampify, below); and a
+  workspace home listing what is built and its tasks. The server sends
+  `start.ui` `classic: false` only when started with the gate on, and the page
+  keeps the previous pages for any other answer.
+- **The agent in the page.** The launch runs in a pseudo-terminal made by the
+  system `script` tool and streams over `/start/pty`; see Security. A page that
+  attaches late is sent the output kept so far, then a `replayed` frame. From
+  that frame on, the page reads the drawn screen for Claude Code's folder trust
+  prompt: its trust banner shows only while the prompt is the question on
+  screen, and **Trust this folder** sends Enter only once the screen shows Yes
+  highlighted.
+- **The size of the terminal in the page.** The pseudo-terminal has one size and
+  every page draws at it: an agent that skips over blank cells leaves garbled
+  text on a screen of any other size. A page asks for the size it fits when it
+  connects, when its box changes and when its terminal gains focus. The latest
+  ask wins, and a `size` frame tells every page just before the agent is
+  signalled. The output kept for late pages is limited, so once some was dropped
+  the next ask after a page attaches makes the agent redraw, by a brief change
+  of size when the size itself is unchanged.
+- **What the server reads.** For a workspace with behaviors, each status runs
+  this binary's own `swamp data query` for method-summary reports (the last
+  run) and Swampify items. A status never waits on it: start serves the
+  rows last read while a fresh read runs, and waits at most half a second on
+  a workspace's first read; the page's next poll shows what the fresh read
+  found. Results stay fresh for five seconds per workspace. Today's
+  pages never run it.
+- **What the agent is doing.** The terminal's bar polls `start.activity` every
+  five seconds, answered outside the request queue. In a trusted workspace it
+  runs this binary's `swamp run history --active --json` (shared while in
+  flight, cached four seconds) and returns the running, live runs with how long
+  each has run on the server's clock. A question on Claude Code's screen comes
+  first, whatever else is running: the page finds it by the key hint drawn last
+  (`esc to cancel`) and the bar says the agent is waiting for you. Otherwise the
+  bar names the newest workflow, else the newest method run, in the page's words
+  for the Swampify steps and as `Running <method> on <type>` otherwise. With
+  nothing running it reads the terminal: output in the last 20 seconds is the
+  agent thinking; silence asks whether it is waiting for an answer. Output
+  within half a second of a key press is its echo and does not count.
+  The same read drives the Swampify panel's checklist until the offer is
+  written: getting ready, reading your past sessions, finding what repeats,
+  reading example sessions, writing up the options. Swampify's data marks a
+  step done, a run in progress marks it under way with its timer, and a step
+  seen running that no longer runs is done, so the next is under way.
+- **Swampify in the page.** The page's kick-off adds the line
+  `Run: in the swamp start page, with the user's consent`, kept only when the
+  page has a terminal of its own; see [swampify](./swampify.md#the-kick-off).
+  After saving the kick-off and before replying, start makes
+  `@swamp/agent-sessions` available with this binary's `behavior type
+  describe`, pulling it only when the type does not load. This runs outside the
+  request queue, since a pull can take a minute or more, and only in a
+  workspace already trusted: like any swamp command in a workspace, it can load
+  the workspace's own extension code. Elsewhere the agent pulls it after the
+  trust question. For the same reason, the per-status workspace query runs only
+  once the workspace is trusted.
+- **What stays the same without the gate.** The previous pages, their rail and
+  briefs are unchanged; `start.profile.save` is refused, and the brief gains
+  `# About my work` and the guided first-run steps only in the guided flow.
+
 ## Where the code lives
 
 | Layer          | Path                                                              |
@@ -254,9 +388,9 @@ behavior and a first run.
 | Domain         | `src/domain/start/` — `StartTask`, `StartSession`, harness table, brief, launcher scripts, `TerminalLauncher` and `ProcessLister` ports, terminal order, `AgentSessionFinder` port |
 | Infrastructure | `start_session_file_repository.ts`, `start_server_record.ts`, `process/terminal/terminal_launcher.ts`, `process/terminal/process_list.ts`, `process/agent_sessions/codex_session_finder.ts`, `process/start_instance_probe.ts` |
 | Application    | `src/libswamp/start/start.ts` (exported from `libswamp/mod.ts`)   |
-| Server         | `src/serve/start/start_server.ts`; shares `src/serve/dashboard_assets.ts` and `src/serve/origin.ts` with `swamp serve` |
+| Server         | `src/serve/start/start_server.ts`, `start_behavior_search.ts` (the search reply); shares `src/serve/dashboard_assets.ts` and `src/serve/origin.ts` with `swamp serve` |
 | CLI            | `src/cli/commands/start.ts`, `src/presentation/renderers/start.ts` |
-| Browser        | `packages/dashboard/src/views/start/`, mounted before `SwampProvider` |
+| Browser        | `packages/dashboard/src/views/start/`, mounted before `SwampProvider`; `BehaviorSearch.tsx` and `behavior_search.ts` for Search behaviors |
 
 ## Security
 
@@ -327,6 +461,24 @@ behavior and a first run.
   `trustConfirmed`.
 - `GET /start/ping` reports liveness only; it carries no workspace or
   account data.
+- `start.behaviors.search` runs the
+  [cross-workspace search](../enablers/cross-workspace-behavior-search.md)
+  over the user's own registry, with the trust of `swamp behavior search
+  --all-workspaces`: no per-workspace access checks. It reads other
+  workspaces only through the bounded, YAML-only scan, and opens no repo
+  context and loads no extensions. It needs sign-in on every request but runs
+  outside the command queue, so a slow scan never holds up a launch. A newer
+  search on a socket cancels that socket's older one, and closing the socket
+  or shutting down cancels it as well, and a cancelled search's scans stop at
+  the next file. Shutdown waits for it before closing the behavior index. The
+  index is opened with a busy timeout of 0, so another process holding its
+  write lock never stalls the page: the search still reads rows, and drops the
+  writes it cannot make. The reply returns definition text unescaped, caps results at
+  500, and carries the total. The page renders every value from a definition
+  as text: never HTML or markdown, and no link or image source is built from
+  one. Results are data, never instructions to a launched agent: no result
+  text reaches a task, brief or launch prompt.
+  `swamp dashboard` never reaches it, since its start socket answers 404.
 - Swamp passes folder trust to a harness only through a documented mechanism
   (Cursor's `--trust`, Codex's `-c projects={"<ws>"={trust_level="trusted"}}`,
   an inline table because Codex splits a `-c` key at every dot, quoted or
@@ -355,6 +507,64 @@ behavior and a first run.
   Windows sandbox guards `.agents` the same way is unchecked; the extra
   folder is harmless either way. Claude Code needs none of this: its sandbox
   is off by default and `swamp repo init` does not turn it on.
+
+### The terminal in the page
+
+`/start/pty` hands the page a shell running as this user, so it is narrower
+than the start socket. It is offered only in the guided flow with no landing
+repo, and only to a page that may hold it; it needs the start token either
+way. On Windows the agent opens in a new window instead.
+
+Each page connection is classified from the TCP peer, never the Host header,
+which the client chooses (`src/domain/start/page_connection.ts`):
+
+- **local**: a loopback peer with no `--trusted-hosts`. It holds the terminal
+  with a loopback Origin, as before. With `--trusted-hosts` a proxy on this
+  machine makes every visitor's peer loopback, so no peer counts as local.
+- **remote over HTTPS**: start serves its own certificate (`--cert-file`,
+  `--key-file`, hidden from help), or a trusted proxy name arrives with an
+  `https://` page Origin. The page signs in first.
+- **remote over plain HTTP**: anything else. No sign-in is asked and no
+  terminal is offered: `/start/pty` answers 404 and launches run outside the
+  page, as before: a window on this machine behind a proxy, a command to copy
+  on a bind off it.
+
+**Signing in from another machine.** Only a page over HTTPS from elsewhere is
+asked to sign in, through the swamp-club device grant with the CLI's client,
+so start registers no OAuth client of its own
+(`src/libswamp/start/browser_sign_in.ts`). The page shows the code; once it
+is approved, start reads the account behind the device session
+(`/api/auth/get-session` with the session as a bearer), signs that session out
+at once, and compares the account id, never the username, with the account
+this machine is signed in as (`whoami` with its own key). A collective key has
+no person to match, so it refuses everyone. A match opens a session held in
+memory, ended by twelve idle hours or by the process ending, and sets a
+`HttpOnly`, `Secure`, `SameSite=Strict` cookie named for the port. Until then
+`/start/ws` and `/start/pty` answer 401 to an HTTPS page. Behind a proxy that
+holds for browsers, which always send their Origin: a client that sends none,
+or an `http://` one, is classed plain HTTP, so the page token alone opens the
+start socket, as before this change, and it never gets the terminal. Each request on a signed-in page's
+socket, and each key typed in its terminal, counts as use. Every new socket
+re-checks that the session's account is still this machine's, which is looked
+up at most every five minutes and kept as last known through an outage; a
+sweep each minute closes the sockets of a session that has idled out or whose
+account no longer matches, with close code 4401. A code still being polled
+survives a network error; only swamp-club's refusal ends it. Signing this machine in
+from the page (`start.signin`) is refused to any page but a local one while
+browser sign-in is on: whoever signs the machine in decides whose account a
+browser must match. The sign-in routes
+(`/start/auth/status`, `begin`, `poll`) need the start token in a header, so
+another site cannot drive one; at most eight codes wait at once.
+
+A signed-in page holds the terminal and accepts this server's own and trusted
+names as Origin; every other page's launches use the window launcher, so an
+agent never starts in a terminal its page cannot reach. The account match is
+the lock: how a connection is classified only decides whether to ask.
+
+The pseudo-terminal's device path is written to a private temporary folder per
+session, never the workspace, where an imported repo could plant a link for
+`tty >` to follow; it is read only from a regular file and only as far as a
+device path's length.
 
 ## Your own agent
 

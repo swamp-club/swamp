@@ -19,7 +19,7 @@
 
 import "../src/domain/models/models.ts";
 import { assertEquals } from "@std/assert";
-import { dirname, join, relative } from "@std/path";
+import { basename, dirname, join, relative } from "@std/path";
 import { copy, ensureDir, exists, walk } from "@std/fs";
 import { parse as parseYaml } from "@std/yaml";
 import { Data } from "../src/domain/data/data.ts";
@@ -235,6 +235,113 @@ Deno.test("lazy hydration: expressions read another host's data a metadata-only 
       "line1\n",
     );
     assertEquals(await evaluate(hosts, "model.vpc.file.log.log.size"), 6);
+  });
+});
+
+async function writeBlobs(hosts: Hosts): Promise<void> {
+  for (
+    const [name, spec] of [
+      ["blob-0", "blob"],
+      ["blob-1", "blob"],
+      ["other", "state"],
+    ]
+  ) {
+    await hosts.writer.save(
+      modelType,
+      hosts.vpc.id,
+      item(name, "resource", spec, "application/json"),
+      encoder.encode(`{"vpcId":"${name}"}`),
+    );
+  }
+  await hosts.pull();
+}
+
+function hydratedNames(hosts: Hosts): string[] {
+  return hosts.hydrated.map((path) => basename(dirname(dirname(path))))
+    .sort();
+}
+
+Deno.test("lazy hydration: an expression downloads only the resource specs and instances it names", async () => {
+  for (
+    const [cel, expected] of [
+      ['model.vpc.resource.blob["blob-0"].attributes.vpcId', ["blob-0"]],
+      ["model.vpc.resource.blob.size()", ["blob-0", "blob-1"]],
+      [
+        'model.vpc.resource.blob["blob-" + "1"].attributes.vpcId',
+        ["blob-0", "blob-1"],
+      ],
+      ["model.vpc.resource.size()", ["blob-0", "blob-1", "other"]],
+      ['model.vpc.resource["bl" + "ob"].size()', ["blob-0", "blob-1", "other"]],
+    ] as const
+  ) {
+    await withHosts(async (hosts) => {
+      await writeBlobs(hosts);
+      await evaluate(hosts, cel);
+      assertEquals(hydratedNames(hosts), [...expected], cel);
+    });
+  }
+});
+
+Deno.test("lazy hydration: a later read in the same context downloads what it adds and sees it in the loaded map", async () => {
+  await withHosts(async (hosts) => {
+    await writeBlobs(hosts);
+    const ctx = await hosts.resolver.buildContext(new RunSensitiveValues());
+    const context = ctx as unknown as Record<string, unknown>;
+    const evaluator = new CelEvaluator();
+    assertEquals(
+      await evaluator.evaluateAsync(
+        'model.vpc.resource.blob["blob-0"].attributes.vpcId',
+        context,
+      ),
+      "blob-0",
+    );
+    assertEquals(hydratedNames(hosts), ["blob-0"]);
+    assertEquals(
+      await evaluator.evaluateAsync(
+        'model.vpc.resource.blob["blob-1"].attributes.vpcId',
+        context,
+      ),
+      "blob-1",
+    );
+    assertEquals(hydratedNames(hosts), ["blob-0", "blob-1"]);
+    assertEquals(
+      await evaluator.evaluateAsync(
+        "model.vpc.resource.state.other.attributes.vpcId",
+        context,
+      ),
+      "other",
+    );
+    assertEquals(hydratedNames(hosts), ["blob-0", "blob-1", "other"]);
+  });
+});
+
+Deno.test("lazy hydration: a whole-map read after a narrow one downloads the rest", async () => {
+  await withHosts(async (hosts) => {
+    await writeBlobs(hosts);
+    const ctx = await hosts.resolver.buildContext(new RunSensitiveValues());
+    const context = ctx as unknown as Record<string, unknown>;
+    const evaluator = new CelEvaluator();
+    await evaluator.evaluateAsync(
+      'model.vpc.resource.blob["blob-0"].attributes.vpcId',
+      context,
+    );
+    assertEquals(
+      await evaluator.evaluateAsync(
+        "[model.vpc.resource.blob['blob-1'].attributes.vpcId, " +
+          "model.vpc.resource.state.other.attributes.vpcId, " +
+          "string(model.vpc.resource.size())]",
+        context,
+      ),
+      ["blob-1", "other", "2"],
+    );
+    assertEquals(
+      await evaluator.evaluateAsync(
+        "model.vpc.resource.map(s, s).size()",
+        context,
+      ),
+      2,
+    );
+    assertEquals(hydratedNames(hosts), ["blob-0", "blob-1", "other"]);
   });
 });
 

@@ -36,6 +36,15 @@ when a `name == "..."` query finds nothing but data with that spec name exists,
 `swamp data query` prints the spec-name query to run instead (`specNameHint` in
 `--json`; with `--single` it is part of the no-match error).
 
+Comparing a field with a value of another type (`name == 5`, `size > "a"`) fails
+the query with `no such overload`. `size` and `version` compare with int
+literals, but integer arithmetic needs a cast: `int(size) % 2 == 0`. `== null`
+always passes the check. To compare across types on purpose, wrap one side in
+`dyn()`: `dyn(name) != 5` is true for every row. `dyn()` does not make
+arithmetic or ordering work. `swamp workflow validate` and
+`swamp behavior validate` report a literal `data.query()` predicate or select
+that would fail this way.
+
 `garbageCollection` is a number for a count policy and a string for a duration.
 Equality across the two types is simply false, but an ordering comparison
 against a duration row errors and that row is skipped, so guard it:
@@ -46,12 +55,13 @@ garbageCollection == "30d"
 type(garbageCollection) != string && garbageCollection < 5
 ```
 
-A `kind: delete` method leaves a deletion marker as the resource's latest
-version, so queries return deleted resources unless they filter on `lifecycle`.
-It is per version and needs no disk read; match it instead of
-`attributes.deletedAt`. A renamed-away name has no row of its own, so
-`"deleted"` always means a deletion marker. `lifecycle != "deleted"` also keeps
-`""` rows pulled from older catalog exports:
+A `kind: delete` method leaves a deletion marker as the latest version of every
+resource of the definition, or of the ones it names as deleted, so queries
+return deleted resources unless they filter on `lifecycle`. It is per version
+and needs no disk read; match it instead of `attributes.deletedAt`. A
+renamed-away name has no row of its own, so `"deleted"` always means a deletion
+marker. `lifecycle != "deleted"` also keeps `""` rows pulled from older catalog
+exports:
 
 ```cel
 modelType == "@swamp/hetzner-cloud/servers" && lifecycle == "active"

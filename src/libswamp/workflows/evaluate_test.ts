@@ -31,7 +31,10 @@ import {
   type WorkflowEvaluateItemData,
 } from "./evaluate.ts";
 import type { PassEvaluator } from "../../domain/expressions/expression_evaluation_service.ts";
-import { prepareExpressionsIn } from "../../infrastructure/cel/cel_evaluator.ts";
+import {
+  CelEvaluator,
+  prepareExpressionsIn,
+} from "../../infrastructure/cel/cel_evaluator.ts";
 
 function passOver(
   evaluate: (expression: string, context: Record<string, unknown>) => unknown,
@@ -990,6 +993,123 @@ Deno.test("evaluate: steps.* references stay raw", async () => {
   );
 });
 
+Deno.test("evaluate: clock reads stay raw so a --last-evaluated replay reads the clock again", async () => {
+  const sinceInput = "${{ (now() - duration('72h')).format('%Y-%m-%d') }}";
+  const mixedInput = "${{ inputs.name + ' at ' + now().format('%T') }}";
+  const stepName = "probe-${{ now().format('%F') }}";
+  const workflow = Workflow.fromData({
+    id: "00000000-0000-4000-8000-000000000041",
+    name: "clock-reads",
+    inputs: {},
+    jobs: [{
+      name: "main",
+      steps: [{
+        name: "probe",
+        guard: "${{ now().getHours() > 25 }}",
+        task: {
+          type: "model_method",
+          modelIdOrName: "reader",
+          methodName: "run",
+          inputs: { since: sinceInput, mixed: mixedInput, label: stepName },
+        },
+      }],
+    }],
+  });
+  const evaluator = new CelEvaluator();
+  const seen: string[] = [];
+  const deps = makeDeps({
+    findWorkflowByName: () => Promise.resolve(workflow),
+    findWorkflowById: () => Promise.resolve(workflow),
+    passEvaluatorFor: passOver((expr, ctx) => {
+      seen.push(expr);
+      return evaluator.evaluate(expr, ctx);
+    }),
+  });
+  const events = await collect<WorkflowEvaluateEvent>(
+    workflowEvaluate(createLibSwampContext(), deps, {
+      workflowIdOrName: workflow.name,
+      inputs: { name: "picked" },
+    }),
+  );
+  const completed = events[events.length - 1] as Extract<
+    WorkflowEvaluateEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.kind, "completed");
+  const step = (completed.data as WorkflowEvaluateItemData).jobs![0].steps[0];
+  assertEquals(
+    (step.task as { inputs: Record<string, unknown> }).inputs,
+    { since: sinceInput, mixed: mixedInput, label: stepName },
+  );
+  assertEquals(step.guard, "${{ now().getHours() > 25 }}");
+  assertEquals(seen.filter((expr) => expr.includes("now(")), []);
+});
+
+Deno.test("evaluate: a forEach whose items read the clock is left for run-time expansion", async () => {
+  const clockIn = "${{ [now().format('%F'), 'fixed'] }}";
+  const workflow = Workflow.fromData({
+    id: "00000000-0000-4000-8000-000000000042",
+    name: "clock-foreach",
+    inputs: {},
+    jobs: [{
+      name: "main",
+      steps: [
+        {
+          name: "per-${{ self.day }}",
+          forEach: { item: "day", in: clockIn },
+          task: {
+            type: "model_method",
+            modelIdOrName: "reader",
+            methodName: "run",
+            inputs: { day: "${{ self.day }}" },
+          },
+        },
+        {
+          name: "plain-${{ self.n }}",
+          forEach: { item: "n", in: "${{ ['a', 'b'] }}" },
+          task: {
+            type: "model_method",
+            modelIdOrName: "reader",
+            methodName: "run",
+            inputs: { n: "${{ self.n }}" },
+          },
+        },
+      ],
+    }],
+  });
+  const evaluator = new CelEvaluator();
+  const deps = makeDeps({
+    findWorkflowByName: () => Promise.resolve(workflow),
+    findWorkflowById: () => Promise.resolve(workflow),
+    passEvaluatorFor: passOver(
+      (expr, ctx) => evaluator.evaluate(expr, ctx),
+      (expr, ctx) => evaluator.evaluateAsync(expr, ctx),
+    ),
+  });
+  const events = await collect<WorkflowEvaluateEvent>(
+    workflowEvaluate(createLibSwampContext(), deps, {
+      workflowIdOrName: workflow.name,
+      inputs: {},
+    }),
+  );
+  const completed = events[events.length - 1] as Extract<
+    WorkflowEvaluateEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.kind, "completed");
+  const steps = (completed.data as WorkflowEvaluateItemData).jobs![0].steps;
+  assertEquals(steps.map((step) => step.name), [
+    "per-${{ self.day }}",
+    "plain-a",
+    "plain-b",
+  ]);
+  assertEquals(steps[0].forEach, { item: "day", in: clockIn });
+  assertEquals(
+    (steps[0].task as { inputs: Record<string, unknown> }).inputs,
+    { day: "${{ self.day }}" },
+  );
+});
+
 Deno.test("evaluate: string boolean inputs are coerced to native booleans", async () => {
   const workflow = Workflow.fromData({
     id: "00000000-0000-4000-8000-000000000021",
@@ -1564,4 +1684,55 @@ Deno.test("workflowEvaluate: persist leaves a rejected workflow unsaved, with an
     }),
   );
   assertEquals(saved.length, 1);
+});
+
+Deno.test("workflowEvaluate never evaluates guidance and saves the evaluated workflow without it", async () => {
+  const guided = Workflow.fromData({
+    id: "00000000-0000-4000-8000-000000000002",
+    name: "guided",
+    inputs: {},
+    guidance: {
+      description: "Use when rolling back.",
+      body: "Show ${{ inputs.service }} to the member; an unclosed ${{ stays.",
+    },
+    jobs: [{
+      name: "default",
+      steps: [{
+        name: "step-1",
+        task: {
+          type: "model_method",
+          modelIdOrName: "test-model",
+          methodName: "lookup",
+        },
+      }],
+    }],
+  });
+  const saved: Workflow[] = [];
+  const deps = makeDeps({
+    findWorkflowByName: () => Promise.resolve(guided),
+    passEvaluatorFor: passOver(() => {
+      throw new Error("guidance was evaluated");
+    }),
+    saveEvaluatedWorkflow: (workflow) => {
+      saved.push(workflow);
+      return Promise.resolve();
+    },
+  });
+  const events = await collect<WorkflowEvaluateEvent>(
+    workflowEvaluate(createLibSwampContext(), deps, {
+      workflowIdOrName: "guided",
+      inputs: {},
+    }),
+  );
+
+  const completed = events[1] as Extract<
+    WorkflowEvaluateEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.kind, "completed");
+  assertEquals(
+    (completed.data as WorkflowEvaluateItemData).hadExpressions,
+    false,
+  );
+  for (const workflow of saved) assertEquals(workflow.guidance, undefined);
 });

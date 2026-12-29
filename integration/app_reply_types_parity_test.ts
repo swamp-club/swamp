@@ -29,6 +29,7 @@ import type { DataGetData } from "../src/libswamp/data/get.ts";
 import type { DataQueryData } from "../src/libswamp/data/query.ts";
 import type { DataSearchData } from "../src/libswamp/data/search.ts";
 import type { DataVersionsData } from "../src/libswamp/data/versions.ts";
+import type { ModelLifecycleHistoryData } from "../src/libswamp/models/lifecycle_history.ts";
 import type { ModelGetData } from "../src/libswamp/models/get.ts";
 import type { ModelSearchData } from "../src/libswamp/models/search.ts";
 import type { ModelOutputSearchData } from "../src/libswamp/models/output_search.ts";
@@ -41,6 +42,10 @@ import type { WorkflowRunSummaryData } from "../src/libswamp/workflows/run_summa
 import type { WorkflowRunView } from "../src/libswamp/workflows/workflow_run_view.ts";
 import type { WorkflowHistoryLogsCompletedData } from "../src/libswamp/workflows/history_logs.ts";
 import type { WorkerListData } from "../src/libswamp/worker/list.ts";
+import type {
+  RepoFileListData,
+  RepoFileReadData,
+} from "../src/domain/apps/repo_file_reader.ts";
 import type {
   AppLaunchData as LibAppLaunchData,
   AppListData as LibAppListData,
@@ -81,6 +86,10 @@ const _replies: {
   dataQuery: Same<client.DataQueryReply["data"], DataQueryData>;
   dataSearch: Same<client.DataSearchReply["data"], DataSearchData>;
   dataVersions: Same<client.DataVersionsReply["data"], DataVersionsData>;
+  modelLifecycleHistory: Same<
+    client.ModelLifecycleHistoryReply["data"],
+    ModelLifecycleHistoryData
+  >;
   modelGet: Same<client.ModelGetReply["data"], ModelGetData>;
   modelSearch: Same<client.ModelSearchReply["data"], ModelSearchData>;
   modelOutputSearch: Same<
@@ -121,6 +130,22 @@ const _replies: {
     WorkflowHistoryLogsCompletedData
   >;
   workerList: Same<client.WorkerListReply["data"], WorkerListData>;
+  fileRead: Same<
+    Writable<client.FileReadReply["data"]>,
+    Writable<RepoFileReadData>
+  >;
+  fileList: Same<
+    Writable<client.FileListReply["data"]>,
+    Writable<RepoFileListData>
+  >;
+  federationMemberList: Same<
+    client.FederationMemberListReply,
+    ServeMessagePayload<"federation.member.list">
+  >;
+  federationMemberGet: Same<
+    client.FederationMemberGetReply,
+    ServeMessagePayload<"federation.member.get">
+  >;
   serverVersion: Same<
     client.ServerVersionReply,
     ServeMessagePayload<"server.version">
@@ -130,6 +155,7 @@ const _replies: {
   dataQuery: true,
   dataSearch: true,
   dataVersions: true,
+  modelLifecycleHistory: true,
   modelGet: true,
   modelSearch: true,
   modelOutputSearch: true,
@@ -143,6 +169,10 @@ const _replies: {
   workflowHistoryGet: true,
   workflowHistoryLogs: true,
   workerList: true,
+  fileRead: true,
+  fileList: true,
+  federationMemberList: true,
+  federationMemberGet: true,
   serverVersion: true,
 };
 
@@ -259,12 +289,17 @@ const APP_REQUEST_TYPES: Record<client.AppRequestType, true> = {
   "data.query": true,
   "data.search": true,
   "data.versions": true,
+  "model.lifecycle.history": true,
   "model.output.search": true,
   "workflow.search": true,
   "workflow.get": true,
   "model.search": true,
   "model.get": true,
   "worker.list": true,
+  "federation.member.list": true,
+  "federation.member.get": true,
+  "file.read": true,
+  "file.list": true,
   "server.version": true,
 };
 

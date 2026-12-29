@@ -19,6 +19,7 @@
 
 import { assertEquals } from "@std/assert";
 import {
+  directRunTracker,
   mergeActiveRuns,
   trackedWorkflowRuns,
 } from "./local_dashboard_server.ts";
@@ -92,4 +93,43 @@ Deno.test("mergeActiveRuns: keeps this server's runs and adds tracked ones it do
     trackedOther,
   ]);
   assertEquals(mergeActiveRuns([], []), []);
+});
+
+Deno.test("directRunTracker: names live direct runs once, and leaves steps, nested, stale and unnamed ones out", async () => {
+  const direct = {
+    id: "run-1",
+    runKind: "model_method",
+    modelType: "command/shell",
+    definitionId: "def-1",
+    methodName: "execute",
+    triggeredBy: "manual" as string | null,
+    startedAt: new Date(NOW - 5_000),
+    heartbeatAt: new Date(NOW - 1_000),
+  };
+  const asked: string[] = [];
+  const track = directRunTracker((_type, id) => {
+    asked.push(id);
+    return id === "def-broken"
+      ? Promise.reject(new Error("unreadable"))
+      : Promise.resolve("deploy");
+  });
+  const rows = [
+    direct,
+    { ...direct, id: "step", triggeredBy: "workflow" },
+    { ...direct, id: "nested", triggeredBy: "model" },
+    { ...direct, id: "older-swamp", triggeredBy: null },
+    { ...direct, id: "stale", heartbeatAt: new Date(NOW - TTL) },
+    { ...direct, id: "broken", definitionId: "def-broken" },
+  ];
+  const expected = [{
+    runId: "run-1",
+    kind: "method-run",
+    resourceName: "deploy",
+    methodName: "execute",
+    durationMs: 5_000,
+    principalId: null,
+  }];
+  assertEquals(await track(rows, NOW, TTL), expected);
+  assertEquals(await track(rows, NOW, TTL), expected);
+  assertEquals(asked, ["def-1", "def-broken"]);
 });

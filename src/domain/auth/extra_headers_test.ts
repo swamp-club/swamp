@@ -84,8 +84,41 @@ Deno.test("parseExtraHeaders: throws on control chars in name", () => {
   assertThrows(
     () => parseExtraHeaders("X-Bad\x00Name: value"),
     UserError,
-    "contains control characters",
+    "Invalid header name on line 1",
   );
+});
+
+Deno.test("parseExtraHeaders: names a refused line by number, never its content", () => {
+  const format = (line: number) =>
+    `Invalid header format on line ${line} of SWAMP_SERVE_EXTRA_HEADERS: ` +
+    'expected "Name: value"';
+  const name = (line: number) =>
+    `Invalid header name on line ${line} of SWAMP_SERVE_EXTRA_HEADERS: ` +
+    "a name may hold only letters, digits and !#$%&'*+-.^_`|~";
+  const cases: [raw: string, message: string][] = [
+    ["X-Token abc123", format(1)],
+    ["X-Token=abc123", format(1)],
+    [": abc123", format(1)],
+    ["X-Token:\nabc123", format(2)],
+    ["X-Other: val\r\n\r\nX-Token abc123", format(3)],
+    ["X-Token abc123:def", name(1)],
+    ["X-Token=abc123:def", name(1)],
+    ["X-Token\tabc123:def", name(1)],
+    ['"X-Token abc123: def"', name(1)],
+    ["X-Other: val\nX-Token abc123: def", name(2)],
+    [
+      "X-Other: val\nHost: abc123",
+      'Header name "Host" on line 2 of SWAMP_SERVE_EXTRA_HEADERS is reserved and cannot be overridden',
+    ],
+    [
+      "X-Token: abc123\x01",
+      "Header value on line 1 of SWAMP_SERVE_EXTRA_HEADERS contains control characters",
+    ],
+  ];
+  for (const [raw, message] of cases) {
+    const error = assertThrows(() => parseExtraHeaders(raw), UserError);
+    assertEquals(error.message, message);
+  }
 });
 
 Deno.test("parseExtraHeaders: throws on control chars in value", () => {

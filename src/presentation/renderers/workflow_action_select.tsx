@@ -19,9 +19,9 @@
 
 // deno-lint-ignore verbatim-module-syntax
 import React, { useState } from "react";
-import { Box, render, Text, useApp, useInput } from "ink";
+import { Box, Text, useApp, useInput } from "ink";
 import type { OutputMode } from "../output/output.ts";
-import { suppressInkTtyErrors } from "../output/ink_lifecycle.ts";
+import { runInkPrompt } from "../output/ink_lifecycle.ts";
 
 export type WorkflowAction = "view" | "run";
 
@@ -64,28 +64,19 @@ export async function renderWorkflowActionSelect(
 function renderInteractiveWorkflowActionSelect(
   data: WorkflowActionSelectData,
 ): Promise<WorkflowAction | undefined> {
-  return new Promise<WorkflowAction | undefined>((resolve) => {
-    const cleanupTty = suppressInkTtyErrors();
-    const { waitUntilExit } = render(
-      <WorkflowActionSelectUI
-        workflowName={data.workflowName}
-        workflowDescription={data.workflowDescription}
-        hasInputs={data.hasInputs}
-        onSelect={(action) => {
-          resolve(action);
-        }}
-        onCancel={() => {
-          resolve(undefined);
-        }}
-      />,
-    );
-    waitUntilExit().then(() => {
-      cleanupTty();
-    }).catch(() => {
-      cleanupTty();
-      resolve(undefined);
-    });
-  });
+  return runInkPrompt<WorkflowAction>((settle) => (
+    <WorkflowActionSelectUI
+      workflowName={data.workflowName}
+      workflowDescription={data.workflowDescription}
+      hasInputs={data.hasInputs}
+      onSelect={(action) => {
+        settle(action);
+      }}
+      onCancel={() => {
+        settle(undefined);
+      }}
+    />
+  ));
 }
 
 interface WorkflowActionSelectUIProps {

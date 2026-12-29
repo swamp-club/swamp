@@ -23,17 +23,24 @@ import {
   assertRejects,
   assertStringIncludes,
 } from "@std/assert";
-import { basename } from "@std/path";
+import { basename, join } from "@std/path";
+import fc from "fast-check";
 import { waitFor } from "@swamp-club/swamp-testing";
 import {
   executeProcess,
   killLiveProcessGroups,
   streamLines,
+  streamOutput,
 } from "./process_executor.ts";
 import { setProcessGroupIsolation } from "./process_group_policy.ts";
 import { isProcessAlive } from "./process_kill.ts";
+import { hasChildExited } from "../runtime/process.ts";
+import { processStateOf } from "../runtime/process_ancestry.ts";
 import type { ProcessJob } from "./windows_job.ts";
 import { SecretRedactor } from "../../domain/secrets/mod.ts";
+import { OutputMask } from "../../domain/secrets/output_mask.ts";
+import { readLongText } from "../../domain/models/long_text_source.ts";
+import { DECODE_TOO_LONG_MESSAGE } from "./spooled_stdout.ts";
 
 Deno.test("streamLines processes complete lines", async () => {
   const encoder = new TextEncoder();
@@ -168,6 +175,22 @@ Deno.test("streamLines: keeps every CR by default", async () => {
 
   assertEquals(result, "one\r\ntwo\r");
   assertEquals(lines, ["one\r", "two\r"]);
+});
+
+Deno.test("streamLines: a BOM starting a later read reaches onLine as it reaches the returned text", async () => {
+  const reads = [[0x00], [0xef, 0xbb, 0xbf], [0x0a, 0x62]];
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const read of reads) controller.enqueue(Uint8Array.from(read));
+      controller.close();
+    },
+  });
+  const lines: string[] = [];
+  const result = await streamLines(stream, (line) => lines.push(line));
+
+  assertEquals(result, "\u0000\ufeff\nb");
+  assertEquals(lines, ["\u0000\ufeff", "b"]);
+  assertEquals(lines.join("\n"), result);
 });
 
 const CAPTURE_PATHS = [
@@ -661,8 +684,47 @@ async function pidWritten(readPid: () => Promise<number>): Promise<boolean> {
   return await readPid().then((pid) => pid > 0, () => false);
 }
 
+/**
+ * returns with the command exited and Deno not yet told: nothing here yields,
+ * so a caller that does not either acts inside that gap
+ */
+function blockUntilUnheardExit(pid: number): void {
+  const cell = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + 30_000;
+  while (processStateOf(pid)?.zombie !== true) {
+    assert(
+      Date.now() < deadline,
+      "the command should exit without being reaped",
+    );
+    Atomics.wait(cell, 0, 0, 1);
+  }
+}
+
+Deno.test("hasChildExited: sees an exit before it is reaped, and the exit code still arrives", async () => {
+  const child = new Deno.Command(Deno.execPath(), {
+    args: ["eval", "Deno.stdin.readSync(new Uint8Array(1)); Deno.exit(7)"],
+    stdin: "piped",
+    stdout: "null",
+    stderr: "null",
+  }).spawn();
+  assertEquals(hasChildExited(child.pid), false);
+  await child.stdin.close();
+
+  // Blocking the thread keeps Deno from reaping the child before it is seen.
+  const cell = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + 30_000;
+  while (!hasChildExited(child.pid) && Date.now() < deadline) {
+    Atomics.wait(cell, 0, 0, 5);
+  }
+  assertEquals(hasChildExited(child.pid), true);
+
+  assertEquals((await child.status).code, 7);
+  assertEquals(hasChildExited(child.pid), true);
+});
+
 function grandchildScript(pidFile: string, prefix = ""): string[] {
-  return ["-c", `${prefix}sleep 30 & echo $! > '${pidFile}'; wait`];
+  // a group kill can end the sleep first: a bare wait would then exit 0
+  return ["-c", `${prefix}sleep 30 & echo $! > '${pidFile}'; wait $!`];
 }
 
 for (
@@ -857,43 +919,169 @@ for (
     fn: () =>
       withIsolatedGroups(() =>
         withPidFile(async (pidFile, readPid) => {
-          const shPidFile = `${pidFile}.sh`;
-          try {
-            const controller = new AbortController();
-            // The backgrounded sleep keeps stdout open, so the executor is
-            // still draining pipes after sh exits.
-            const run = executeProcess({
-              command: "sh",
-              args: [
-                "-c",
-                `sleep 30 & echo $! > '${pidFile}'; echo $$ > '${shPidFile}'; exit 0`,
-              ],
-              logger: silentLogger,
-              signal: controller.signal,
-              timeoutMs,
-              terminateProcessTree: true,
-            });
-            await waitFor(() => pidWritten(readPid), "grandchild pid file");
-            // sh writes its own pid after the grandchild's, so wait for it too.
-            const readShPid = async () =>
-              Number((await Deno.readTextFile(shPidFile)).trim());
-            await waitFor(() => pidWritten(readShPid), "sh pid file");
-            const shPid = await readShPid();
-            await waitFor(() => !isProcessAlive(shPid), "sh to exit");
-            controller.abort();
+          const controller = new AbortController();
+          const { attachJob, events } = recordingJobs();
+          // The backgrounded sleep keeps stdout open, so the executor is
+          // still draining pipes after sh exits.
+          const run = executeProcess({
+            command: "sh",
+            args: ["-c", `sleep 30 & echo $! > '${pidFile}'; exit 0`],
+            logger: silentLogger,
+            signal: controller.signal,
+            timeoutMs,
+            terminateProcessTree: true,
+            attachJob,
+          });
+          // The pid can be gone before the executor hears of the exit.
+          await waitFor(
+            () => events.includes("release"),
+            "the executor to see sh exit",
+          );
+          controller.abort();
 
-            await run.catch(() => {});
-            assert(
-              isProcessAlive(await readPid()),
-              "a command that exited on its own must not have its group signalled",
-            );
-          } finally {
-            await Deno.remove(shPidFile).catch(() => {});
-          }
+          await run.catch(() => {});
+          assert(
+            isProcessAlive(await readPid()),
+            "a command that exited on its own must not have its group signalled",
+          );
         })
       ),
   });
 }
+
+for (
+  const [label, timeoutMs] of [["timeout", 20_000], [
+    "streaming",
+    undefined,
+  ]] as const
+) {
+  Deno.test({
+    name:
+      `executeProcess: an abort before swamp hears of the exit spares what the command backgrounded (${label} mode)`,
+    ignore: Deno.build.os === "windows",
+    fn: () =>
+      withIsolatedGroups(() =>
+        withPidFile(async (pidFile, readPid) => {
+          const controller = new AbortController();
+          const { attachJob, events } = recordingJobs();
+          let commandPid = 0;
+          const run = executeProcess({
+            command: "sh",
+            args: ["-c", `sleep 30 & echo $! > '${pidFile}'; exit 0`],
+            logger: silentLogger,
+            signal: controller.signal,
+            timeoutMs,
+            terminateProcessTree: true,
+            attachJob: (pid) => {
+              commandPid = pid;
+              return attachJob(pid);
+            },
+          });
+          blockUntilUnheardExit(commandPid);
+          controller.abort();
+
+          const err = await assertRejects(() => run);
+          assertEquals((err as DOMException).name, "AbortError");
+          assertEquals(events, ["attach", "release"]);
+          assert(
+            isProcessAlive(await readPid()),
+            "a command that exited on its own must not have its group signalled",
+          );
+        })
+      ),
+  });
+}
+
+Deno.test({
+  name:
+    "killLiveProcessGroups: spares the group of a command whose exit swamp has not heard of",
+  ignore: Deno.build.os === "windows",
+  fn: () =>
+    withIsolatedGroups(() =>
+      withPidFile(async (pidFile, readPid) => {
+        const sparedFile = `${pidFile}.spared`;
+        // Only a process the sweep left alone can answer the SIGTERM below.
+        const background =
+          `trap 'echo yes > "${sparedFile}"; exit 0' TERM; echo $$ > "${pidFile}"; while :; do sleep 0.05; done`;
+        let commandPid = 0;
+        try {
+          const run = executeProcess({
+            command: "sh",
+            args: [
+              "-c",
+              `sh -c "$1" >/dev/null 2>&1 & until [ -s "$2" ]; do sleep 0.01; done; exit 0`,
+              "sh",
+              background,
+              pidFile,
+            ],
+            terminateProcessTree: true,
+            attachJob: (pid) => {
+              commandPid = pid;
+              return undefined;
+            },
+          });
+          blockUntilUnheardExit(commandPid);
+
+          killLiveProcessGroups();
+
+          assertEquals((await run).exitCode, 0);
+          const backgrounded = await readPid();
+          Deno.kill(backgrounded, "SIGTERM");
+          await waitFor(
+            () => !isProcessAlive(backgrounded),
+            "the background process to end",
+          );
+          assertEquals((await Deno.readTextFile(sparedFile)).trim(), "yes");
+        } finally {
+          await Deno.remove(sparedFile).catch(() => {});
+        }
+      })
+    ),
+});
+
+Deno.test({
+  name:
+    "killLiveProcessGroups: SIGKILLs a member ignoring SIGTERM after its terminated command is gone",
+  ignore: Deno.build.os === "windows",
+  fn: () =>
+    withIsolatedGroups(() =>
+      withPidFile(async (pidFile, readPid) => {
+        const controller = new AbortController();
+        let commandPid = 0;
+        const run = executeProcess({
+          command: "sh",
+          args: [
+            "-c",
+            `sh -c "$1" & wait`,
+            "sh",
+            `trap '' TERM; echo $$ > "${pidFile}"; exec sleep 30`,
+          ],
+          signal: controller.signal,
+          terminateProcessTree: true,
+          // Past the waits below, so only the sweep can end the member in time.
+          killGraceMs: 25_000,
+          attachJob: (pid) => {
+            commandPid = pid;
+            return undefined;
+          },
+        });
+        const rejected = assertRejects(() => run);
+        await waitFor(() => pidWritten(readPid), "grandchild pid file");
+        controller.abort();
+        await waitFor(() => !isProcessAlive(commandPid), "the command to end");
+        const grandchild = await readPid();
+        assert(isProcessAlive(grandchild), "the member should ignore SIGTERM");
+
+        killLiveProcessGroups();
+
+        await waitFor(
+          () => !isProcessAlive(grandchild),
+          "the member to be SIGKILLed",
+        );
+        await rejected;
+      })
+    ),
+});
 
 Deno.test({
   name: "killLiveProcessGroups: SIGKILLs the groups of commands still running",
@@ -1140,4 +1328,484 @@ Deno.test({
       await assertRejects(() => run);
       assertEquals(aliveAtTerminate, false);
     }),
+});
+
+/** a stream of n chunks of one short line each, read without an event-loop turn */
+function chunkedLines(n: number): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  let i = 0;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (i === n) controller.close();
+      else controller.enqueue(encoder.encode(`line${i++}\n`));
+    },
+  });
+}
+
+Deno.test("streamLines: a timer set before a long stream fires while it is read (swamp-club#5158)", async () => {
+  const total = 100;
+  let read = 0;
+  let readWhenTimerFired: number | undefined;
+  setTimeout(() => {
+    readWhenTimerFired = read;
+  }, 0);
+  await streamLines(chunkedLines(total), () => {
+    const until = performance.now() + 1;
+    while (performance.now() < until) { /* a line's logging work */ }
+    read++;
+  });
+  assertEquals(read, total);
+  assertEquals(
+    readWhenTimerFired !== undefined && readWhenTimerFired < total,
+    true,
+    `the timer fired after ${readWhenTimerFired} of ${total} lines`,
+  );
+});
+
+Deno.test("streamLines: the next chunk waits for the consumer's backpressure (swamp-club#5158)", async () => {
+  let release!: () => void;
+  const behind = new Promise<void>((resolve) => release = resolve);
+  let pressure: Promise<void> | undefined = behind;
+  const lines: string[] = [];
+  const reading = streamLines(
+    chunkedLines(3),
+    (line) => lines.push(line),
+    undefined,
+    { backpressure: () => pressure },
+  );
+  await waitFor(() => lines.length === 1, "the first chunk");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assertEquals(lines, ["line0"], "the second chunk waits");
+  pressure = undefined;
+  release();
+  await reading;
+  assertEquals(lines, ["line0", "line1", "line2"]);
+});
+
+/** the text of output split into lines, CR dropped from each LF-ended line when normalizing */
+function linesTextOf(
+  chunks: readonly string[],
+  normalizeCrlf: boolean,
+): string {
+  const lines: string[] = [];
+  let open = "";
+  for (const chunk of chunks) {
+    const parts = (open + chunk).split("\n");
+    open = parts.pop()!;
+    for (const line of parts) {
+      lines.push(
+        normalizeCrlf && line.endsWith("\r") ? line.slice(0, -1) : line,
+      );
+    }
+  }
+  if (open) lines.push(open);
+  return lines.join("\n");
+}
+
+Deno.test("streamLines: returns the same text however the output is split into reads (swamp-club#5180)", async () => {
+  const piece = fc.constantFrom("a", "bc", "\n", "\r", "\r\n", "é", "😀", "");
+  await fc.assert(
+    fc.asyncProperty(
+      fc.array(fc.array(piece, { maxLength: 6 }), { maxLength: 8 }),
+      fc.boolean(),
+      async (reads, normalizeCrlf) => {
+        const texts = reads.map((parts) => parts.join(""));
+        const encoder = new TextEncoder();
+        // split each read's bytes in two, so a character can cross a read
+        const byteReads = texts.flatMap((text) => {
+          const bytes = encoder.encode(text);
+          const cut = Math.floor(bytes.length / 2);
+          return [bytes.slice(0, cut), bytes.slice(cut)];
+        });
+        let i = 0;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (i === byteReads.length) controller.close();
+            else controller.enqueue(byteReads[i++]);
+          },
+        });
+        const got = await streamLines(stream, undefined, undefined, {
+          normalizeCrlf,
+        });
+        assertEquals(got, linesTextOf([texts.join("")], normalizeCrlf));
+      },
+    ),
+    { numRuns: 300 },
+  );
+});
+
+// the Windows branch keeps the file on disk until it is removed, so an empty
+// directory shows the spool was removed on that path
+async function withVisibleSpool(
+  fn: (spoolStdout: {
+    dir: string;
+    pastBytes: number;
+    os: typeof Deno.build.os;
+  }, remaining: () => Promise<string[]>) => Promise<void>,
+): Promise<void> {
+  const root = await Deno.makeTempDir({ prefix: "swamp-exec-spool-" });
+  const dir = join(root, "spool");
+  const remaining = async () => {
+    const names: string[] = [];
+    try {
+      for await (const entry of Deno.readDir(dir)) names.push(entry.name);
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+    return names;
+  };
+  try {
+    await fn({ dir, pastBytes: 1024, os: "windows" }, remaining);
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+}
+
+const SPOOLED_OUTPUT =
+  "head -c 70000 /dev/zero | tr '\\0' a; printf 'é\\r\\nend\\n'";
+
+Deno.test({
+  name:
+    "executeProcess: stdout past the threshold comes back as a spool holding today's text, and below it as a string",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withVisibleSpool(async (spoolStdout, remaining) => {
+      const plain = await executeProcess({
+        command: "sh",
+        args: ["-c", SPOOLED_OUTPUT],
+        normalizeCrlf: true,
+      });
+      for (const timeoutMs of [undefined, 30_000]) {
+        const result = await executeProcess({
+          command: "sh",
+          args: ["-c", SPOOLED_OUTPUT],
+          normalizeCrlf: true,
+          timeoutMs,
+          spoolStdout,
+        });
+        assertEquals(result.stdout, "");
+        const spool = result.stdoutSpool!;
+        assertEquals(readLongText(spool), plain.stdout);
+        assertEquals((await remaining()).length, 1);
+        await spool[Symbol.asyncDispose]();
+        assertEquals(await remaining(), []);
+      }
+      const small = await executeProcess({
+        command: "sh",
+        args: ["-c", "echo small"],
+        spoolStdout,
+      });
+      assertEquals(small.stdout, "small");
+      assertEquals(small.stdoutSpool, undefined);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "executeProcess: a timeout, an abort or a throwing line handler removes the spool before it throws",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withVisibleSpool(async (spoolStdout, remaining) => {
+      const run = `${SPOOLED_OUTPUT}; sleep 30`;
+      await assertRejects(
+        () =>
+          executeProcess({
+            command: "sh",
+            args: ["-c", run],
+            timeoutMs: 1500,
+            terminateProcessTree: true,
+            spoolStdout,
+          }),
+        Error,
+        "timed out",
+      );
+      assertEquals(await remaining(), []);
+
+      for (const timeoutMs of [undefined, 30_000]) {
+        const controller = new AbortController();
+        let lines = 0;
+        await assertRejects(
+          () =>
+            executeProcess({
+              command: "sh",
+              args: ["-c", run],
+              timeoutMs,
+              signal: controller.signal,
+              terminateProcessTree: true,
+              logger: {
+                info: () => {
+                  if (++lines === 2) controller.abort();
+                },
+                warn: () => {},
+              } as unknown as Parameters<typeof executeProcess>[0]["logger"],
+              spoolStdout,
+            }),
+          DOMException,
+        );
+        assertEquals(await remaining(), []);
+      }
+
+      for (const timeoutMs of [undefined, 30_000]) {
+        let lines = 0;
+        await assertRejects(
+          () =>
+            executeProcess({
+              command: "sh",
+              args: ["-c", `${SPOOLED_OUTPUT}; sleep 1; echo late >&2`],
+              timeoutMs,
+              terminateProcessTree: true,
+              logger: {
+                info: () => {},
+                warn: () => {
+                  if (++lines === 1) throw new Error("sink failed");
+                },
+              } as unknown as Parameters<typeof executeProcess>[0]["logger"],
+              spoolStdout,
+            }),
+          Error,
+          "sink failed",
+        );
+        assertEquals(await remaining(), []);
+      }
+
+      // the spooled stream's own handler fails, after the spool was made; with
+      // a timeout a reader's failure surfaces once the child exits
+      for (const timeoutMs of [undefined, 30_000]) {
+        let lines = 0;
+        await assertRejects(
+          () =>
+            executeProcess({
+              command: "sh",
+              args: ["-c", `${SPOOLED_OUTPUT}; sleep 1`],
+              timeoutMs,
+              terminateProcessTree: true,
+              logger: {
+                info: () => {
+                  if (++lines === 2) throw new Error("stdout sink failed");
+                },
+                warn: () => {},
+              } as unknown as Parameters<typeof executeProcess>[0]["logger"],
+              spoolStdout,
+            }),
+          Error,
+          "stdout sink failed",
+        );
+        assertEquals(await remaining(), []);
+      }
+    });
+  },
+});
+
+Deno.test("streamOutput: a CR ending one read after the spool began is still dropped before the next read's LF", async () => {
+  const root = await Deno.makeTempDir({ prefix: "swamp-spool-crlf-" });
+  try {
+    const pieces = ["ab\r", "\ncd\r", "\r\n", "e\r\n"].map((p) =>
+      new TextEncoder().encode(p)
+    );
+    const stream = () =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const piece of pieces) controller.enqueue(piece);
+          controller.close();
+        },
+      });
+    const plain = await streamLines(stream(), undefined, undefined, {
+      normalizeCrlf: true,
+    });
+    const spooled = await streamOutput(stream(), undefined, undefined, {
+      normalizeCrlf: true,
+      spool: { dir: join(root, "spool"), pastBytes: 1 },
+    });
+    assert(typeof spooled !== "string");
+    try {
+      assertEquals(plain, "ab\ncd\r\ne");
+      assertEquals(readLongText(spooled), plain);
+    } finally {
+      await spooled[Symbol.asyncDispose]();
+    }
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+/** a spool file that stores `budget` bytes, then fails as a full disk does */
+function fullDiskAfter(budget: number) {
+  return async (path: string, options: Deno.OpenOptions) => {
+    const file = await Deno.open(path, options);
+    const write = file.write.bind(file);
+    let left = budget;
+    file.write = async (bytes: Uint8Array) => {
+      if (left === 0) throw new Error("No space left on device (os error 28)");
+      const n = await write(bytes.subarray(0, Math.min(left, bytes.length)));
+      left -= n;
+      return n;
+    };
+    return file;
+  };
+}
+
+const FALLBACK_PIECES = [
+  "ab\r",
+  "\ncd\r",
+  "\r\n",
+  "é€\r",
+  "\n😀 x\r\n",
+  "tail\n",
+];
+
+function fallbackStream(): ReadableStream<Uint8Array> {
+  return chunkedStream(FALLBACK_PIECES);
+}
+
+Deno.test("streamOutput: a spool that cannot be created leaves the output in memory, the same text as without a spool", async () => {
+  const root = await Deno.makeTempDir({ prefix: "swamp-spool-blocked-" });
+  try {
+    const blocker = join(root, "not-a-dir");
+    await Deno.writeTextFile(blocker, "");
+    const plain = await streamLines(fallbackStream(), undefined, undefined, {
+      normalizeCrlf: true,
+    });
+    const output = await streamOutput(fallbackStream(), undefined, undefined, {
+      normalizeCrlf: true,
+      spool: { dir: join(blocker, "spool"), pastBytes: 1 },
+    });
+    assertEquals(output, plain);
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("streamOutput: after a spool fails the output stays in memory without trying another spool", async () => {
+  const root = await Deno.makeTempDir({ prefix: "swamp-spool-once-" });
+  try {
+    let opens = 0;
+    const output = await streamOutput(fallbackStream(), undefined, undefined, {
+      normalizeCrlf: true,
+      spool: {
+        dir: join(root, "spool"),
+        pastBytes: 1,
+        open: () => {
+          opens++;
+          return Promise.reject(new Error("Permission denied (os error 13)"));
+        },
+      },
+    });
+    assertEquals(typeof output, "string");
+    assertEquals(opens, 1);
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("streamOutput: a spool write failing at any point, a partial write included, brings the output back into memory unchanged and leaves no spool", async () => {
+  const root = await Deno.makeTempDir({ prefix: "swamp-spool-full-" });
+  try {
+    const dir = join(root, "spool");
+    const plain = await streamLines(fallbackStream(), undefined, undefined, {
+      normalizeCrlf: true,
+    });
+    const total = new TextEncoder().encode(FALLBACK_PIECES.join("")).length;
+    for (let budget = 0; budget <= total; budget++) {
+      const output = await streamOutput(
+        fallbackStream(),
+        undefined,
+        undefined,
+        {
+          normalizeCrlf: true,
+          spool: {
+            dir,
+            pastBytes: 1,
+            os: "windows",
+            open: fullDiskAfter(budget),
+          },
+        },
+      );
+      try {
+        const text = typeof output === "string" ? output : readLongText(output);
+        assertEquals(text, plain, `budget ${budget}`);
+      } finally {
+        if (typeof output !== "string") await output[Symbol.asyncDispose]();
+      }
+      const left: string[] = [];
+      for await (const entry of Deno.readDir(dir)) left.push(entry.name);
+      assertEquals(left, [], `budget ${budget}`);
+    }
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test({
+  name:
+    "executeProcess: a spooled stdout too long for one string throws what the whole decode throws and leaves no spool",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withVisibleSpool(async (spoolStdout, remaining) => {
+      await assertRejects(
+        () =>
+          executeProcess({
+            command: "sh",
+            args: ["-c", SPOOLED_OUTPUT],
+            spoolStdout: { ...spoolStdout, maxUnits: 50_000 },
+          }),
+        TypeError,
+        DECODE_TOO_LONG_MESSAGE,
+      );
+      assertEquals(await remaining(), []);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "executeProcess: masks output mask values in live lines and returned text, with and without a timeout",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    for (const timeoutMs of [undefined, 30_000]) {
+      const infoLines: string[] = [];
+      const warnLines: string[] = [];
+      const forwarded: string[] = [];
+      const logger = {
+        info: (line: string) => infoLines.push(line),
+        warn: (line: string) => warnLines.push(line),
+      } as unknown as import("@logtape/logtape").Logger;
+      const result = await executeProcess({
+        command: "sh",
+        args: ["-c", "echo P=1.proofpart.sigpart && echo sigpart >&2"],
+        logger,
+        onOutput: (line) => forwarded.push(line),
+        outputMask: OutputMask.of(["proofpart", "sigpart"]),
+        timeoutMs,
+      });
+      assertEquals(infoLines, ["P=1.***.***"]);
+      assertEquals(warnLines, ["***"]);
+      assertEquals(forwarded, ["P=1.***.***", "***"]);
+      assertEquals(result.stdout, "P=1.***.***");
+      assertEquals(result.stderr, "***");
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "executeProcess: a spooled stdout is flagged only when it holds an output mask value",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withVisibleSpool(async (spoolStdout) => {
+      const outputMask = OutputMask.of(["proofpart"]);
+      for (const [tail, flagged] of [["proofpart", true], ["other", false]]) {
+        const result = await executeProcess({
+          command: "sh",
+          args: ["-c", `head -c 70000 /dev/zero | tr '\\0' a; echo ${tail}`],
+          spoolStdout,
+          outputMask,
+        });
+        const spool = result.stdoutSpool!;
+        assertEquals(result.stdoutSpoolNeedsMask === true, flagged);
+        assertStringIncludes(readLongText(spool), tail as string);
+        await spool[Symbol.asyncDispose]();
+      }
+    });
+  },
 });

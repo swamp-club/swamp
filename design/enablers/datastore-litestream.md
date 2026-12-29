@@ -38,7 +38,10 @@ and the `_control/` records this layout sits beside.
    [Phase 4A](#phase-4a-replication-cost-on-a-bucket-model-swamp-club3357)).
    In team mode the serve leader keeps one running for as long as it holds the
    lease. A sidecar serve starts is owned by it: it exits within a tick of
-   serve's death by any signal, while a stopped (frozen) owner is not dead. The
+   serve's death by any signal, while a stopped (frozen) owner is not dead. A
+   CLI command may be sharing it: then it exits within a tick of the last such
+   command's release instead, since that command holds the writer lease and
+   its closing sync needs the sidecar (swamp-club#6495). The
    kill skips the final sync, because frames not yet uploaded were never
    acknowledged. A graceful stop's closing sync is the durability point, so the
    owned sidecar SIGKILLed after it loses nothing. Serve never reuses a sidecar
@@ -56,11 +59,13 @@ and the `_control/` records this layout sits beside.
    [What changes for Phase 4D and 4E](#what-changes-for-phase-4d-and-4e)); in
    team mode the serve leader's fence. Litestream 0.5 has no generations, and
    a second writer on the same path corrupts the replica.
-6. **Windows: a supported target, gated on an upstream fix.** Litestream 0.5.16
-   and 0.5.17 cannot replicate on Windows (litestream#1542, fixed on main by
-   #1548, not yet released). Deno has no AF_UNIX client on Windows, so swamp
-   reaches the socket there through `litestream sync`. Phase 4 must not pin a
-   build from main. See [Windows and macOS](#windows-and-macos-q7).
+6. **Windows: off until enabled.** Litestream 0.5.16 and 0.5.17 cannot
+   replicate on Windows (litestream#1542); 0.5.18 and later, the pinned release
+   among them, have the fix (#1548). v3 on Windows stays off
+   (`LITESTREAM_WINDOWS_ENABLED`) until swamp's Windows path is built and
+   turned on as a decision of its own: Deno has no AF_UNIX client on Windows,
+   so swamp would reach the socket there through `litestream sync`. See
+   [Windows and macOS](#windows-and-macos-q7).
 
 ## Why a sidecar
 
@@ -127,9 +132,16 @@ Built in swamp-club#3358, dormant until the sidecar uses it. The code is
   `/usr/local/bin/litestream` and sets `SWAMP_LITESTREAM_PATH` to it, so serve
   never downloads at runtime. `integration/toolchain_pins_rules_test.ts` fails
   if the Dockerfile and the pin drift apart.
+- **The pinned release is 0.5.20.** It moved from 0.5.18 for the Go modules
+  compiled into the binary: klauspost/compress 1.20.2 and golang.org/x/net
+  0.62.0 clear two HIGH scanner findings in the image. go-jose/v4 is still
+  4.1.4 upstream; it reaches the binary only through the GCS client's gRPC
+  direct-path code, which Litestream's HTTP/JSON GCS client never runs.
 - **Windows** needs Litestream 0.5.18 or later (litestream#1542). Below it the
   provider reports that v3 replication isn't available on Windows yet, and
-  Windows stays on v2. With 0.5.17 pinned, that is the case today.
+  Windows stays on v2. From 0.5.18 the pin can replicate there, but v3 on
+  Windows stays off (`LITESTREAM_WINDOWS_ENABLED`) until it is enabled as a
+  decision of its own.
 
 ## Measurements
 
@@ -940,6 +952,10 @@ its whole life, so the kernel drops it when the supervisor dies. A command:
    it rewrites a record a dead sidecar left on another boot or pid namespace. A
    presence file another user owns is refused at once.
 
+**An owned sidecar's exit** once its serve is gone, like the idle exit, happens
+only while the supervisor holds `use.lock` exclusively, so it never takes the
+sidecar from a command that shares it.
+
 **The idle exit** comes after five minutes with no use: `use.lock`'s mtime is
 the last use, and the supervisor stops Litestream only while it holds
 `use.lock` exclusively. It waits 10 s for Litestream to stop before killing it,
@@ -969,13 +985,14 @@ finish. The default deadline is 60 s.
 > command renders inside its root unit of work, and a v3 root commits when it
 > ends, so a check before the output would run before the command's own
 > commits landed. Since swamp-club#3759 the output waits for the root's commit
-> (the CLI root helpers hold stdout until it lands), so a command never prints
-> success for a commit that failed; the replication check stays at teardown,
+> (the CLI root helpers hold stdout until it lands, except the auto-resolver's
+> messages), so a command never prints success for a commit that failed; the replication check stays at teardown,
 > and success followed by exit 75 is the one remaining case.
 > The rethrow already finishes the teardown: the CLI's error path runs the
 > auth-gate refresh and records the failure in telemetry before it exits. The
 > supervisor keeps the launching command's environment, which it needs to
-> find the binary; since 4E, Litestream itself runs with only what its replica
+> find the binary, except its temp dir (`helperProcessEnv`); since 4E,
+> Litestream itself runs with only what its replica
 > needs (`litestreamChildEnv`, [the replica target](#phase-4-the-replica-target-swamp-club3507)).
 
 **Lineage.** A listener on the writer lease (`onV3LeaseTaken`) records every
@@ -1030,10 +1047,9 @@ with Litestream gone, serve's last connection close checkpoints and deletes
 - **A probe per reuse:** a command holding the sidecar already asks `/info`
   before it shares the hold again, so a sidecar that died is never handed
   out.
-- **Supervisor memory:** about 370 MB resident (Litestream about 35 MB). It
-  imports `main.ts`, and through it the CLI's whole module graph, which
-  `serve_run_entry_scope_rules_test` requires. Accepted while the sidecar is
-  dormant; slimming the supervisor's entry is a 4E question.
+- **Supervisor memory:** about 190 MB resident while replicating (Litestream
+  about 35 MB). `main.ts` dispatches the supervisor before it loads any of the
+  CLI, so it loads only its own runner.
 - **The first restart after an idle exit,** with the teardown order above,
   uploaded 2.9 KB for an 80 KB `commits.db`, not a snapshot, and every commit
   restored. A sidecar killed and restarted within a lineage uploaded less than
@@ -1083,7 +1099,10 @@ control plane, beside the lease, at `_control/lineage/<fence>/`:
   Every 16th writer fence prunes the heads below its own once its sync passed
   the lease check (swamp-club#3803), 16 deletes at a time, at most 64,
   so a lineage that many commands continue does not make every read list one
-  head per command. It keeps the newest head below its own as well: a swamp
+  head per command. A process prunes once per lineage and writer fence, so a
+  long-lived writer such as serve, which keeps one fence for its life, lists
+  the lineage once rather than after every sync (swamp-club#5113). It keeps the
+  newest head below its own as well: a swamp
   before this one, which never lists a lineage again, may have listed the
   heads just before the pruning writer published. A read that finds a listed
   head above the one it reads gone lists the lineage again, up to three times,
@@ -1199,6 +1218,36 @@ compares (`decideLocalCopy`): the copy is current when it holds the current
 lineage at or past its head, or when it is the copy whose own lineage, not
 yet confirmed, is the newest started. Otherwise it is **missing**, **behind**
 or **foreign**, and is restored. A current copy downloads nothing.
+
+A copy that follows another writer (a serve follower, at boot and on every
+refresh) gets no exemption for its own pending lineage, and is current only
+while its high-water cursor is at or below the head's acknowledged mark. A
+leader feeds its followers only what it published, so anything past the mark
+is this checkout's own, landed but never replicated: the copy is
+**unreplicated** and restored, dropping it, so the follower never follows its
+leader's feed from a cursor the new leader may fill with other commits. A
+restore leaves the copy at the mark and records the head's TXID, so the next
+refresh finds it current. If any restore a following copy needs (missing,
+behind, foreign or unreplicated) fails or is skipped, boot still reads the
+copy as it was, but no feed is followed from it, and the refresh fails until
+a restore runs: a copy state a full disk never wrote can make a copy holding
+its own commits read as merely behind. A command or a writer keeps such
+commits: they replicate when the checkout's writer continues its lineage.
+
+A serve follower's boot, and nothing else, may keep a copy that is behind
+(swamp-club#6449). `decideLocalCopy` answers **trailing** instead of behind when
+the copy is a prefix of the current lineage, and the commit feed brings the
+rest. All of these must hold, or the copy is restored:
+
+- its last restore was of the current lineage;
+- its high-water cursor is above 0 and at or below the head's mark, and at the
+  mark it holds the mark's commit;
+- its stored writer fence is the head's, so no other writer has written since. A
+  claim moves only under a newer lease, and the feed does not carry claims;
+- it has led no lineage since that restore, so it holds no commits of its own.
+
+A page-level increment is not possible here: the feed writes the leader's
+commits into the copy as SQLite sees fit, so its pages are not the lineage's.
 
 **The restore** (`restoreV3Copy`) runs the hash-checked binary into a temp
 file beside the copy, with `-txid` set to the head:
@@ -1342,7 +1391,26 @@ was tried and rejected: `take()` restores the same lineage under the lease,
 so aborting the refresh only throws its progress away (a 590 MB restore on
 GCS takes 43–56 s), and on the dogfood rounds the follower's restore of the
 old lineage finished inside the lease-lapse wait (3.5–14.9 s, starting
-6–7 s after the cut). A restore is abortable only before it is installed:
+6–7 s after the cut). That stands; only a hung restore is cut
+(swamp-club#5040). A refresh still running 60 s past the holder's lapse
+(`REFRESH_PAST_LAPSE_MS`), with the lapse read again before each cut so a
+holder that renews meanwhile never has its follower's restore cut, is
+aborted with a warning naming its elapsed time and the leader's fence, and
+the tick goes on to the lease. Every other wait in a follower's tick is
+bounded by the tick, or by the holder's lapse when that is sooner: the
+lapse read, the leader record, stopping the feed, and the copy work a busy
+`take()` does (`followSignal`; one follow per copy at a time). The lease is
+never tried while any copy work of this node still runs, whether a follow of
+the copy, a cut restore or a feed stop, since a winner would hold the lease
+waiting on it and no other node could take over; this node sits out, and
+another takes over. A follow still running 120 s after it began
+(`FOLLOW_HUNG_AFTER_MS`, twice the restore cap, as it starts before any
+lapse) is aborted with a warning first. A node that wins the lease but
+cannot stop the old leader's feed within 5 s gives the lead up as a lost
+lead does: it shuts down, exits 75 and releases the lease at exit. After a
+trip, a lease move by the replication upkeep (`advanceV3WriterLease`)
+renews nothing. The lease decision itself is never cut. The next tick is armed in a `finally`, so a check that fails
+never stops the chain. A restore is abortable only before it is installed:
 `refreshV3FollowerCopy`, `ensureV3CopyCurrent` and `makeV3CopyCurrent` check
 the signal at the restore-lock wait, around quiesce, during the Litestream
 restore and before the integrity check, truncation and install. Serve's
@@ -1355,7 +1423,8 @@ a later one), on its 30-second
 replication probe as well as at its drains and shutdown, since its commits
 replicate passively. A takeover after serve dies keeps every commit up to its
 last probe. Since Phase 4D3 that window holds only commits nothing
-acknowledged: a write request publishes its own head before it answers. A retake after
+acknowledged: a write request publishes its own head before it answers, and a
+workflow run publishes before each step starts (swamp-club#6492). A retake after
 another writer makes the copy current through the same path, restoring into
 serve's open store in place, then prepares its lineage before it holds a
 sidecar again. From the retake until that restore lands, the copy is not
@@ -1468,9 +1537,9 @@ of 3, restored at the head's exact TXID and at the latest state:
 
 0.5.17's `CalcRestorePlan` builds the same plan for the head's exact TXID and
 for the latest state, so `-txid` is not what made that restore slow. Its per-TXID
-cost is near the uncompacted plan's (about 45 ms per file here), which points
-to a plan of uncompacted L0 files. That is inferred, not reproduced on GCS, and
-no config was changed: the next dogfood failover rounds measure it again.
+cost is near the uncompacted plan's (about 45 ms per file here): the plan was
+of uncompacted L0 files, because 0.5.17 on GCS never compacts them away (see
+[Litestream 0.5.18](#litestream-0518-and-takeover-time-swamp-club5179)).
 
 #### The snapshot interval
 
@@ -1502,9 +1571,77 @@ through the v3 bucket binding, and `datastore setup` keeps it across a re-run.
 A running sidecar keeps the interval it started with. The restore config leaves
 the key out, since only replication takes snapshots.
 
-Compaction levels stay at 0.5.17's defaults (L1 30 s, L2 5 min, L3 1 h). They
-are revisited only if the long-history gate round shows the 1-hour snapshot is
-not enough.
+The replication config also writes Litestream's compaction levels out
+(top-level `levels:`, L1 30 s, L2 5 min, L3 1 h, its defaults), so an
+upstream default change cannot move them; the restore config leaves them out.
+
+**The interval and team failover.** A follower that takes over from a stopped
+leader restores the lineage before it leads, so the restore sits inside the
+takeover time. On the acceptance team (0.5.17 on GCS, a spread-10 load, the
+leader frozen late in the snapshot cycle, timed from the freeze to "This serve
+node leads the datastore"):
+
+| `snapshotInterval` | database | tail since the snapshot | restore | takeover |
+| --- | --- | --- | --- | --- |
+| `10m` (3 reps, 515-517 s after a snapshot) | 12-25 MB | 333-432 files, 9-20 MB | 19.6-26.7 s | 51.5-58.1 s |
+| `1h` (1 rep, 51 min after a snapshot) | 33 MB | 1,480 files, 32 MB | 86.3 s | at least 102 s |
+
+Detection (15-20 s of feed silence) and the start-up after the restore (4-15 s)
+take the rest. The restore tracks the number of LTX files since the snapshot
+(about 47 ms each) more than their bytes.
+
+A 10-minute interval does not hold that bound as the database grows. Every
+restore also checks the restored copy (`PRAGMA integrity_check`) and installs it
+over the open copy row by row (`replaceContentFrom`). On a 585 MB `commits.db`
+from a 44-hour team store (e2-standard-4, pd-ssd, cold page cache) the check
+took about 41 s and the row copy about 15 s; on a 1.15 GB copy, about 110 s and
+30 s. And each snapshot uploads about half the database size: 144 a day at 10
+minutes is about 1.8 GB a day for a 12 MB snapshot, and about 42 GB a day at
+585 MB, against about 7 GB a day at 1 hour. So `10m` is a recommendation for a
+small team datastore that must fail over within a minute, not a default.
+
+#### Litestream 0.5.18 and takeover time (swamp-club#5179)
+
+**The 0.5.17 GCS seek bug.** 0.5.17's GCS client lists a level's LTX files
+from a seek TXID by adding it to the object name prefix
+(`gs/replica_client.go`, `prefix += seek`) instead of starting the listing
+there. The compactor lists each level from its last compacted TXID, so it
+merges about one file per tick and never catches up; L0 files are never
+deleted, since their retention waits for compaction; and every restore
+fetches every L0 file since the snapshot: the 1,480 files at about 47 ms each
+in the `1h` row above. S3 and the file replica list from the offset, which is
+why the local plans above stay at 4 to 8 files.
+
+**0.5.18** fixes the listing (24ead772, litestream#1461) and opens a restore
+plan's files 32 at a time (#1568), so a faster takeover is not the seek fix
+alone. Two other changes reach swamp:
+
+- A restore replans itself up to 3 times when a listed file vanishes, then
+  fails with `restore plan retries exhausted for txid …: … file does not
+  exist`. The restorer matches that wording and keeps its own one retry,
+  which also covers a lineage the writer switched.
+- `POST /sync` cancels its sync when the client disconnects. A sync that
+  outlasts swamp's deadline still keeps the sidecar, whose own replication
+  goes on uploading.
+
+A 0.5.18 follower taking over a 0.5.17-written GCS lineage still restores its
+L0 backlog once, and that lineage's first 0.5.18 compaction opens the whole
+backlog at once: a one-off cost of the upgrade.
+
+**Spans.** A takeover is one `swamp.serve.takeover` root, opened only once the
+lease is won, with `since_lapse_ms` from the old holder's lapse and children
+`feed_stop`, `record` and `lead`, a `swamp.serve.lead.step` per leader step
+beneath `lead`. The restore attributes its phases: `restore.attempt`
+(`restore_outcome`, `restore_bytes`), `restore.integrity_check` (`db_bytes`),
+`restore.install` (`install_method`: `rows` into an open store, `link` for a
+new copy) with `restore.compare` (the dropped-commit and divergence reads)
+beneath it, and `copy.rebuild` or `copy.catch_up` after it.
+
+**Deferred** until those spans on a 0.5.18 bench show they matter: installing
+by rename inside the open store instead of the row copy, and prewarming the
+restored file before the integrity check (`prewarmForRecovery`, in
+`restoreV3Copy` only, since `restoreAndCheck` also serves the leader's replica
+check).
 
 **Tests.** The `integration/datastore_v3_litestream_restore*_test.ts` files,
 sharing `datastore_v3_litestream_restore_helpers.ts`, run real Litestream with
@@ -1529,7 +1666,8 @@ nothing unacknowledged but a failed writer's published head.
   restore commits whose command failed, and they become durable in its
   lineage. This is the head-first trade-off above. Chunk collection waits
   while such a lineage is registered (swamp-club#3491).
-- Windows stays unavailable while the pin is below 0.5.18.
+- Windows stays unavailable until v3 is enabled there
+  (`LITESTREAM_WINDOWS_ENABLED`).
 
 ## Phase 4F: the commit outbox and replication (swamp-club#3490)
 
@@ -1638,6 +1776,15 @@ probe and the closing sync.
 - A failed sync rejects only the requests it covered. A sync that publishes no
   head, from the bare-sync fallback or with no sidecar held (released for a
   replacement, or closed), confirms nothing.
+- A sync that failed only because the head write was refused as rate-limited
+  (`HeadPublishRateLimitedError`) keeps its requests for one more round: a head
+  is cumulative, so the next round's covers them. Each round keeps the bucket
+  write's own retry budget, so the writer lease check keeps its time.
+- A landed commit's confirmation waits at most 10 s, counted from when the
+  commit lands so its upload does not spend it, short of a follower's forward
+  deadline. Past it the request is answered `503` may-land rather than left to
+  time out, and a confirmation whose deadline has already passed starts no
+  sync (swamp-club#5089).
 
 **Pacing the head** (swamp-club#4522). A lineage head is one object per
 writer fence, and GCS refuses (HTTP 429) more than about one mutation a second
@@ -1718,10 +1865,48 @@ user. The 30 s probe stays their backstop:
 
 - bookkeeping GC, boot reconciliation and method-run settle;
 - token GC and secret migration, worker GC, and shutdown interrupt;
-- scheduled and webhook runs (a webhook replies `queued` before its run);
 - nested-run cascades;
 - worker data-plane and capability writes. These reply to a worker, whose
   step reaches a client only through the run's confirmed terminal.
+
+**A workflow run serve executes publishes as it goes** (swamp-club#6492),
+whatever started it. Until then its head moved on the probe alone: a serve that
+died within 30 s of a run's start left the next one no trace of the run, though
+its steps had worked outside, and Litestream had uploaded its commits. The rule
+is that a step starts its work only once its **published start** is there: a
+published head covers its start and everything the run committed before. So:
+
+- a run a takeover does not find never started a step;
+- a step that ended before the next one started is known to have ended, and is
+  not run again;
+- a step cut off, or one that ended within one publish of the crash, may run
+  again. That gap cannot be zero, so what a step does outside has to be safe to
+  repeat.
+
+`WorkflowRunCheckpointer` waits for a `RunPublisher`, which serve implements
+over `confirmV3Replicated` (`src/serve/run_publisher.ts`). Steps that start
+together share one publish, and runs waiting at the same time share syncs, as
+requests do. A step that ends beside a longer one asks for a publish and does
+not wait for it. A webhook's or scheduled run confirms its end too. Where
+nothing replicates there is no publisher, and nothing waits.
+
+A bucket that is slow or away makes the step wait, never fail: each
+confirmation has a request's deadline and is tried again, at most every 5 s,
+with a warning after 10 s. The wait ends when the run is cancelled or serve
+shuts down, or when the lease is lost, and the step has then not started. A
+confirmation also counts only under the fence the run began with: a lease lost
+and taken back at once restores another writer's log, which the start may not be
+in, and confirming that log would say nothing about the start.
+Before, the run went on until the lease was lost and its work was thrown away.
+A step waiting this way may hold its behavior's lock, since the lock is asked
+for while the start is saved.
+
+What started such a run is kept until its first publish, or a crash before it
+would lose the run (swamp-club#6532; see "What started a run is kept until the
+run is saved" in `design/primitives/serve.md`).
+
+A run by hand on the command line confirms at its own end and is not covered,
+nor is a write in the middle of a method (swamp-club#6382).
 
 The sync gate is unwired on filesystem datastores, so the confirmation never
 waits inside it. If a gate is ever wired for v3, the wait must stay outside the
@@ -1796,7 +1981,9 @@ A two-step workflow made 13 commits, each paying a full confirm.
 - A page of new changes fetches its chunks eight at a time into the member's
   cache before it applies them (`ChunkStore.prefetch`), and stops at the first
   failure, so a hung serve costs one timeout. A replay does not prefetch, as
-  it skips content a later change replaces.
+  it skips content a later change replaces. A bucket-backed serve, whose
+  storage has no prefetch, reads a page's chunks ahead 16 at a time in memory
+  instead (swamp-club#5221).
 
 `integration/serve_team_write_round_trips_test.ts` pins the requests a member
 sends: 8 for a small write (was 12), 9 for a chunked one (13), 31 for a two-step
@@ -1880,7 +2067,8 @@ come from anywhere else cannot be replicated. Since 4E, Litestream itself
 runs with only what its replica needs (`litestreamChildEnv`, applied with
 `clearEnv` by the supervisor, which learns the replica's kind from
 `--replica-type`, and by the restorer). The swamp supervisor keeps the
-launching command's environment, which it needs to resolve the binary. A
+launching command's environment, which it needs to resolve the binary, except
+its temp dir, which `helperProcessEnv` moves to a helper directory. A
 file replica keeps `HOME` and `PATH`; a bucket replica keeps:
 
 | Replica | Inherited                                                                                                                                                |
@@ -2239,9 +2427,8 @@ for Phase 4:
 
 - **Litestream 0.5.16 and 0.5.17 can't replicate on Windows.** Directory fsync
   fails with `Access is denied`: the first two LTX files land, then every sync
-  fails, and restore fails the same way (litestream#1542). The fix (#1548) is
-  merged on main but not released. **The pinned version must be 0.5.18 or later
-  on Windows.**
+  fails, and restore fails the same way (litestream#1542). The fix (#1548)
+  shipped in 0.5.18, and the pinned release has it.
 - **Deno 2.9.7 has no AF_UNIX client on Windows**
   (`op_net_connect_unix not supported on non-unix platforms`). Litestream's
   socket itself works there (curl reaches it). swamp uses
@@ -2281,18 +2468,24 @@ the sidecar did not survive its parent being killed, but that probe signals the
 child with `Deno.kill(pid, "SIGTERM")`, so on Windows the result is
 **undetermined**. Phase 4's pidfile guard covers both outcomes.
 
-**Verdict: Windows is supported from Litestream 0.5.18 on** (the first release
-with #1548). That version doesn't exist yet: as of 2026-10-11 the latest release
-is v0.5.17 (2026-08-31). Phase 4 must not pin a build from main. If 0.5.18 is
-still unreleased when Phase 4 ships, the fallback below applies. Use the
-`litestream sync` subprocess client there. A write command costs about 110–150
-ms locally, against 17–30 ms on Linux and macOS arm64. Follow mode on Windows
-also needs the fixed build.
+**Verdict: Litestream can replicate on Windows from 0.5.18** (the first
+release with #1548), and the pinned release has it, but v3 on Windows stays
+off (`LITESTREAM_WINDOWS_ENABLED`) until swamp's own Windows path, the
+`litestream sync` subprocess client among it, is built and enabled as a
+decision of its own. A write command there would cost about 110–150 ms
+locally, against 17–30 ms on Linux and macOS arm64.
 
-**Fallback, if Windows replication can't be shipped:** solo mode on Windows
-stays on the v2 datastore, with a warning when v3 is requested. Team mode
-doesn't depend on Windows clients, because the serve leader runs on Linux or
-macOS.
+**Until then** solo mode on Windows stays on the v2 datastore, with a warning
+when v3 is requested. Team mode doesn't depend on Windows clients, because the
+serve leader runs on Linux or macOS.
+
+**Before Windows is enabled**, the replication directory checks need a Windows
+rule. `ensurePrivateDir` and `ensureSharedDir` decide that a directory belongs
+to this user and is closed to others from its POSIX owner and mode bits. Deno
+reports no owner and mode `40666` for every Windows directory, so both refuse
+every directory there. Windows needs an ownership and ACL check in their place,
+as `checkWindowsAcl` does for a local-encryption vault key file. The tests that
+run a v3 copy's replication are skipped on Windows until then.
 
 ## Risks
 

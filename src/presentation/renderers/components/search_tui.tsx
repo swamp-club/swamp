@@ -18,9 +18,9 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import React, { useCallback, useMemo, useState } from "react";
-import { Box, render, Text, useApp, useInput } from "ink";
+import { Box, Text, useApp, useInput } from "ink";
 import { Fzf, type FzfResultItem } from "fzf";
-import { suppressInkTtyErrors } from "../../output/ink_lifecycle.ts";
+import { runInkPrompt } from "../../output/ink_lifecycle.ts";
 import { useScrollableList } from "../../output/hooks/mod.ts";
 
 export interface SearchTUIProps<T> {
@@ -179,29 +179,20 @@ export function renderInteractiveSearch<T>(
   itemLabel: string,
   emptyHint?: (query: string) => React.ReactElement | undefined,
 ): Promise<T | undefined> {
-  return new Promise<T | undefined>((resolve) => {
-    const cleanupTty = suppressInkTtyErrors();
-    const { waitUntilExit } = render(
-      <SearchTUI
-        items={items}
-        initialQuery={initialQuery}
-        selector={selector}
-        renderItem={renderItem}
-        itemLabel={itemLabel}
-        emptyHint={emptyHint}
-        onSelect={(item) => {
-          resolve(item);
-        }}
-        onCancel={() => {
-          resolve(undefined);
-        }}
-      />,
-    );
-    waitUntilExit().then(() => {
-      cleanupTty();
-    }).catch(() => {
-      cleanupTty();
-      resolve(undefined);
-    });
-  });
+  return runInkPrompt<T>((settle) => (
+    <SearchTUI
+      items={items}
+      initialQuery={initialQuery}
+      selector={selector}
+      renderItem={renderItem}
+      itemLabel={itemLabel}
+      emptyHint={emptyHint}
+      onSelect={(item) => {
+        settle(item);
+      }}
+      onCancel={() => {
+        settle(undefined);
+      }}
+    />
+  ));
 }

@@ -56,6 +56,7 @@ Deno.test("authGateTiming: bare swamp and the auth path are exempt", () => {
       ["start", "--no-browser"],
       ["--json", "start"],
       ["start", "status", "--workspace", "x"],
+      ["daemon-supervisor", "C:\\spec.json"],
     ]
   ) {
     assertEquals(timing(args), "exempt", args.join(" "));
@@ -149,9 +150,15 @@ Deno.test("authGateTiming: every top-level command behind every boolean root opt
   const commands = tree.getCommands(true).map((c) => c.getName())
     // These hold exempt commands; their own tests cover them.
     .filter((name) =>
-      !["auth", "help", "completions", "version", "update", "start"].includes(
-        name,
-      )
+      ![
+        "auth",
+        "help",
+        "completions",
+        "version",
+        "update",
+        "start",
+        "daemon-supervisor",
+      ].includes(name)
     );
   assertEquals(booleanRootOptions.includes("--log"), true);
   for (const option of booleanRootOptions) {

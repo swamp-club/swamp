@@ -489,7 +489,7 @@ Deno.test("grant conditions: an integration is refused on each kind it can reach
           JSON.stringify(slack).includes('"results":[]'),
         `${request.type}: ${JSON.stringify(slack)}`,
       );
-      // a ceiling covers only workflows, so another integration passes only there
+      // the test ceiling covers only workflows, so another integration passes only there
       const others = request.type.startsWith("workflow.")
         ? ["direct:cli", undefined, "integration:other"]
         : ["direct:cli", undefined];

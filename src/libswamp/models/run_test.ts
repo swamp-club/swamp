@@ -33,6 +33,7 @@ import {
   wordedText,
   wordedUserError,
 } from "../../domain/behavior_wording.ts";
+import { UserError } from "../../domain/errors.ts";
 import {
   methodExecutionFailed,
   modelMethodRun,
@@ -74,6 +75,10 @@ import { EventBus } from "../../domain/events/event_bus.ts";
 import type { ModelUpdated } from "../../domain/events/types.ts";
 import type { DataHandle } from "../../domain/models/model.ts";
 import { generateDataId } from "../../domain/data/data_id.ts";
+import {
+  CONTENT_REF_KIND_SHELL_STDOUT,
+  contentRefTags,
+} from "../../domain/data/log_content_ref.ts";
 import { withRemoteOutputs } from "../../domain/remote/remote_dispatch.ts";
 import { reportRegistry } from "../../domain/reports/report_registry.ts";
 import type { ActiveRun } from "../../domain/models/active_run.ts";
@@ -393,6 +398,25 @@ Deno.test("modelMethodRun happy path yields model_resolved, evaluating, executin
     assertEquals(completed.run.methodName, "run");
     assertEquals(completed.run.status, "succeeded");
     assertEquals(completed.run.modelType, "test/model");
+  }
+});
+
+Deno.test("modelMethodRun: a given outputId becomes the run's output id", async () => {
+  const outputId = crypto.randomUUID();
+  const events = await collect(
+    modelMethodRun(
+      createLibSwampContext(),
+      createTestDeps(
+        createTestDefinition("test-model", "run"),
+        createTestModelDef("run"),
+      ),
+      { ...createTestInput("test-model", "run"), outputId },
+    ),
+  );
+  const completed = events.find((e) => e.kind === "completed");
+  assertEquals(completed?.kind, "completed");
+  if (completed?.kind === "completed") {
+    assertEquals(completed.run.outputId, outputId);
   }
 });
 
@@ -1726,6 +1750,35 @@ Deno.test("modelMethodRun: an --input override replacing the failed argument let
   assertEquals(executed, ["run"]);
 });
 
+Deno.test("modelMethodRun: a definition input given under a :json key is refused with the command-line hint", async () => {
+  const definition = Definition.create({
+    name: "json-key-model",
+    inputs: {
+      type: "object",
+      properties: { config: { type: "object" } },
+    },
+    methods: { run: { arguments: { key: "value" } } },
+  });
+  const events = await collect(
+    modelMethodRun(
+      createLibSwampContext(),
+      createTestDeps(definition, createTestModelDef("run")),
+      {
+        ...createTestInput("json-key-model", "run"),
+        inputs: { "config:json": '{"port":8080}' },
+      },
+    ),
+  );
+
+  const last = events[events.length - 1];
+  assertEquals(last.kind, "error");
+  if (last.kind === "error") {
+    assertEquals(last.error.code, "input_validation_failed");
+    assertStringIncludes(last.error.message, "config:json is not an input");
+    assertStringIncludes(last.error.message, "give config its value directly");
+  }
+});
+
 Deno.test("modelMethodRun: schema-declared inputs contribute authored expressions to the runtime pass", async () => {
   const definition = Definition.create({
     name: "schema-input-model",
@@ -2276,6 +2329,157 @@ Deno.test("modelMethodRun: direct execution refuses a definition created again a
   }
   assertEquals(executed, false);
   assertEquals(events.some((event) => event.kind === "executing"), false);
+});
+
+function guardedSaveFixture(existing: Definition | null) {
+  const nsType = ModelType.create("@myorg/save-guarded-model");
+  const modelDef: ModelDefinition = {
+    type: nsType,
+    version: "2026.01.01.1",
+    globalArguments: z.object({ region: z.string() }),
+    methods: {
+      run: {
+        description: "Test method",
+        arguments: z.object({}),
+        execute: () => Promise.resolve({ dataHandles: [] }),
+      },
+    },
+  };
+  const saved: string[] = [];
+  const deps: ModelMethodRunDeps = {
+    ...createTestDeps(null, undefined),
+    lookupDefinition: (name: string) =>
+      Promise.resolve(
+        existing && name === "my-instance"
+          ? { definition: existing, type: nsType }
+          : null,
+      ),
+    getModelDef: (type) => {
+      const key = typeof type === "string"
+        ? ModelType.create(type).normalized
+        : type.normalized;
+      return key === nsType.normalized ? modelDef : undefined;
+    },
+    createAndSaveDefinition: (_type, def) => {
+      saved.push(def.id);
+      return Promise.resolve();
+    },
+    getDefinitionPath: (_type, id) => `/tmp/auto/${id}.yaml`,
+  };
+  return { deps, saved };
+}
+
+async function runGuarded(
+  deps: ModelMethodRunDeps,
+  region: string,
+  allow: boolean,
+) {
+  const asked: boolean[] = [];
+  const events = await collect(
+    modelMethodRun(createLibSwampContext(), deps, {
+      modelIdOrName: "my-instance",
+      methodName: "run",
+      inputs: { region },
+      lastEvaluated: false,
+      typeArg: "@myorg/save-guarded-model",
+      definitionName: "my-instance",
+      authorizeDefinitionSave: (_type, _definition, created) => {
+        asked.push(created);
+        return allow;
+      },
+    }),
+  );
+  return { events, asked };
+}
+
+Deno.test("modelMethodRun: direct execution refuses creating a definition the caller may not save", async () => {
+  const { deps, saved } = guardedSaveFixture(null);
+  const { events, asked } = await runGuarded(deps, "eu", false);
+  assertEquals(asked, [true]);
+  assertEquals(saved, []);
+  const last = events[events.length - 1];
+  assertEquals(last.kind, "error");
+  if (last.kind === "error") {
+    assertEquals(last.error.code, "unauthorized");
+    assertStringIncludes(last.error.message, "would create");
+    assertStringIncludes(last.error.message, "my-instance");
+  }
+  assertEquals(events.some((event) => event.kind === "auto_created"), false);
+  assertEquals(events.some((event) => event.kind === "executing"), false);
+});
+
+Deno.test("modelMethodRun: direct execution refuses changing global arguments the caller may not save", async () => {
+  const existing = Definition.create({
+    name: "my-instance",
+    globalArguments: { region: "us" },
+  });
+  const { deps, saved } = guardedSaveFixture(existing);
+  const { events, asked } = await runGuarded(deps, "eu-secret-value", false);
+  assertEquals(asked, [false]);
+  assertEquals(saved, []);
+  const last = events[events.length - 1];
+  assertEquals(last.kind, "error");
+  if (last.kind === "error") {
+    assertEquals(last.error.code, "unauthorized");
+    assertStringIncludes(last.error.message, "would change the global");
+    assertEquals(last.error.message.includes("eu-secret-value"), false);
+  }
+  assertEquals(events.some((event) => event.kind === "executing"), false);
+});
+
+Deno.test("modelMethodRun: direct execution asks nothing when it saves nothing", async () => {
+  const existing = Definition.create({
+    name: "my-instance",
+    globalArguments: { region: "us" },
+  });
+  const { deps, saved } = guardedSaveFixture(existing);
+  const { events, asked } = await runGuarded(deps, "us", false);
+  assertEquals(asked, []);
+  assertEquals(saved, []);
+  assertEquals(events.some((event) => event.kind === "error"), false);
+  assertEquals(events.some((event) => event.kind === "completed"), true);
+});
+
+Deno.test("modelMethodRun: direct execution saves what the caller may save", async () => {
+  const { deps, saved } = guardedSaveFixture(null);
+  const { events, asked } = await runGuarded(deps, "eu", true);
+  assertEquals(asked, [true]);
+  assertEquals(saved.length, 1);
+  assertEquals(events.some((event) => event.kind === "auto_created"), true);
+  assertEquals(events.some((event) => event.kind === "completed"), true);
+});
+
+Deno.test("modelMethodRun: direct execution asks before changing a definition a concurrent run created", async () => {
+  const lockDir = await Deno.makeTempDir();
+  try {
+    // the first lookup finds nothing; the recheck under the lock finds the
+    // definition a concurrent run created with other global arguments
+    const winner = Definition.create({
+      name: "my-instance",
+      globalArguments: { region: "us" },
+    });
+    const { deps, saved } = guardedSaveFixture(null);
+    let lookups = 0;
+    const nsType = ModelType.create("@myorg/save-guarded-model");
+    const raced: ModelMethodRunDeps = {
+      ...deps,
+      autoDefinitionsDir: lockDir,
+      lookupDefinition: () =>
+        Promise.resolve(
+          ++lookups === 1 ? null : { definition: winner, type: nsType },
+        ),
+    };
+    const { events, asked } = await runGuarded(raced, "eu", false);
+    assertEquals(asked, [false]);
+    assertEquals(saved, []);
+    const last = events[events.length - 1];
+    assertEquals(last.kind, "error");
+    if (last.kind === "error") {
+      assertEquals(last.error.code, "unauthorized");
+    }
+  } finally {
+    await Deno.remove(lockDir, { recursive: true }).catch(() => {});
+  }
 });
 
 function writtenNames(
@@ -3404,3 +3608,200 @@ Deno.test("methodExecutionFailed: a serve outage in the cause reports its datast
     "method_execution_failed",
   );
 });
+
+// deno-lint-ignore no-explicit-any
+function createHandlesExecutionService(handles: DataHandle[]): any {
+  return {
+    executeWorkflow: async (
+      _definition: unknown,
+      _modelDef: unknown,
+      _methodName: string,
+      _context: unknown,
+      options?: { onArgumentsValidated?: () => Promise<void> },
+    ) => {
+      await validatedArguments(options);
+      return { dataHandles: handles };
+    },
+  };
+}
+
+Deno.test("modelMethodRun: a referenced log's artifact path is its resolved copy; other data keep their version directory", async () => {
+  const definition = createTestDefinition("test-model", "run");
+  const modelDef = createTestModelDef("run");
+  const ref = {
+    kind: CONTENT_REF_KIND_SHELL_STDOUT,
+    modelType: TEST_MODEL_TYPE.normalized,
+    modelId: definition.id,
+    dataId: generateDataId(),
+    name: "result",
+    version: 1,
+    sha256: "a".repeat(64),
+    logicalSize: 10,
+    logicalSha256: "b".repeat(64),
+  } as const;
+  const handles = [
+    {
+      dataId: generateDataId(),
+      name: "result",
+      specName: "result",
+      kind: "resource" as const,
+      version: 1,
+      size: 42,
+      tags: {},
+      metadata: { contentType: "text/plain" },
+    },
+    {
+      dataId: generateDataId(),
+      name: "log",
+      specName: "log",
+      kind: "file" as const,
+      version: 1,
+      size: 42,
+      tags: contentRefTags(ref),
+      metadata: { contentType: "text/plain" },
+    },
+  ] as unknown as DataHandle[];
+  const readable: string[] = [];
+  const deps: ModelMethodRunDeps = {
+    ...createTestDeps(definition, modelDef),
+    createExecutionService: () => createHandlesExecutionService(handles),
+    dataRepo: {
+      ...createFakeDataRepo(),
+      readablePath: (
+        _type: ModelType,
+        _modelId: string,
+        dataName: string,
+        version: number,
+      ) => {
+        readable.push(dataName);
+        return Promise.resolve(`/copies/${dataName}-v${version}.log`);
+      },
+    },
+  };
+  const events = await collect<ModelMethodRunEvent>(
+    modelMethodRun(
+      createLibSwampContext(),
+      deps,
+      createTestInput("test-model", "run"),
+    ),
+  );
+  const saved = events.flatMap((e) =>
+    e.kind === "data_artifact_saved" ? [[e.name, e.path]] : []
+  );
+  assertEquals(saved, [
+    ["result", "/data/result/v1"],
+    ["log", "/copies/log-v1.log"],
+  ]);
+  assertEquals(readable, ["log"]);
+});
+
+Deno.test("methodExecutionFailed: a lifecycle refusal keeps its code; a thrown method body stays method_execution_failed", () => {
+  for (
+    const code of [
+      "wrong_state",
+      "lifecycle_changed",
+      "lifecycle_invalid",
+      "lifecycle_transition_lost",
+      "lifecycle_remote_unsupported",
+    ]
+  ) {
+    assertEquals(
+      methodExecutionFailed(new UserError("refused", code)).code,
+      code,
+    );
+  }
+  assertEquals(
+    methodExecutionFailed(new Error("boom")).code,
+    "method_execution_failed",
+  );
+  assertEquals(
+    methodExecutionFailed(new UserError("x", "some_other_code")).code,
+    "method_execution_failed",
+  );
+});
+
+function directRunHarness(relookup?: () => Definition | null) {
+  const steps: string[] = [];
+  let saved: Definition | null = null;
+  let locked = false;
+  let inScope = false;
+  const base = createTestDeps(null, createTestModelDef("run"));
+  const deps: ModelMethodRunDeps = {
+    ...base,
+    createExecutionService: () => ({
+      ...base.createExecutionService(),
+      executeWorkflow: () => {
+        steps.push(inScope ? "method under lock" : "method");
+        return Promise.resolve({ dataHandles: [] });
+      },
+    }),
+    lookupDefinition: () => {
+      const definition = locked && relookup ? relookup() : saved;
+      return Promise.resolve(
+        definition ? { definition, type: TEST_MODEL_TYPE } : null,
+      );
+    },
+    createAndSaveDefinition: (_type, definition) => {
+      steps.push("create");
+      saved = definition;
+      return Promise.resolve();
+    },
+    getDefinitionPath: (_type, id) => `/tmp/auto/${id}.yaml`,
+    createEvaluationService: () => {
+      steps.push("evaluate");
+      return base.createEvaluationService();
+    },
+    lockResolved: ({ modelId, name }) => {
+      steps.push(`lock ${name} ${modelId === saved?.id}`);
+      locked = true;
+      return Promise.resolve(async (fn) => {
+        inScope = true;
+        try {
+          return await fn();
+        } finally {
+          inScope = false;
+        }
+      });
+    },
+  };
+  const run = () =>
+    collect(modelMethodRun(createLibSwampContext(), deps, {
+      ...createTestInput("fresh", "run"),
+      typeArg: TEST_MODEL_TYPE.normalized,
+      definitionName: "fresh",
+    }));
+  return { steps, run };
+}
+
+Deno.test("modelMethodRun: a direct run locks what it created before evaluating it, and runs the method under that lock", async () => {
+  const { steps, run } = directRunHarness();
+  const events = await run();
+  assertEquals(events.at(-1)?.kind, "completed");
+  assertEquals(steps, [
+    "create",
+    "lock fresh true",
+    "evaluate",
+    "method under lock",
+  ]);
+});
+
+for (
+  const [what, relookup] of [
+    ["removed", () => null],
+    [
+      "created again",
+      () =>
+        Definition.create({ name: "fresh", type: TEST_MODEL_TYPE.normalized }),
+    ],
+  ] as const
+) {
+  Deno.test(`modelMethodRun: a direct run whose behavior was ${what} before its lock is refused, never run`, async () => {
+    const { steps, run } = directRunHarness(relookup);
+    const last = (await run()).at(-1);
+    assertEquals(
+      last?.kind === "error" ? last.error.code : last?.kind,
+      "definition_changed_under_lock",
+    );
+    assertEquals(steps, ["create", "lock fresh true"]);
+  });
+}

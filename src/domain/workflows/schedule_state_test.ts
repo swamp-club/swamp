@@ -229,6 +229,39 @@ Deno.test("advanceScheduleState: another cron expression drops the missed fire",
   assertEquals(changed.cronExpression, "0 10 * * *");
 });
 
+Deno.test("advanceScheduleState: another zone for the same expression drops the missed fire", () => {
+  const current = advanceScheduleState(null, ID, "nightly", EARLY, {
+    lastMissed: missed(),
+    cronExpression: "0 9 * * *",
+  });
+  const changed = advanceScheduleState(current, ID, "nightly", LATE, {
+    cronExpression: "0 9 * * *",
+    timezone: "Europe/Berlin",
+  });
+  assertEquals(changed.lastMissed, undefined);
+  assertEquals(changed.timezone, "Europe/Berlin");
+
+  const kept = advanceScheduleState(changed, ID, "nightly", LATE, {
+    lastMissed: missed({ fireTime: LATE.toISOString() }),
+  });
+  assertEquals(kept.timezone, "Europe/Berlin");
+  const back = advanceScheduleState(kept, ID, "nightly", LATE, {
+    cronExpression: "0 9 * * *",
+  });
+  assertEquals(back.lastMissed, undefined);
+  assertEquals(back.timezone, undefined);
+});
+
+Deno.test("ScheduleStateSchema: a state written before zones parses as the host zone", () => {
+  const parsed = ScheduleStateSchema.parse({
+    workflowId: ID,
+    workflowName: "nightly",
+    lastEvaluatedFireTime: EARLY.toISOString(),
+    cronExpression: "0 9 * * *",
+  });
+  assertEquals(parsed.timezone, undefined);
+});
+
 Deno.test("advanceScheduleState: a sum that lands exactly on the cap is an exact count", () => {
   const current = advanceScheduleState(null, ID, "nightly", EARLY, {
     lastMissed: missed({ count: MISSED_FIRE_COUNT_CAP - 1 }),

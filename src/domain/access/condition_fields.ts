@@ -126,6 +126,7 @@ export const CONDITION_FIELDS: Readonly<
     CLIENT_FIELD,
   ],
   workspace: [field("name", "string"), CLIENT_FIELD],
+  "workspace-log": [field("name", "string"), CLIENT_FIELD],
 };
 
 export function conditionFieldZeroValue(type: ConditionFieldType): unknown {

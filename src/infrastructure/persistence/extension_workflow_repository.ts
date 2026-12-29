@@ -22,6 +22,7 @@ import { getLogger } from "@logtape/logtape";
 import { parse as parseYaml } from "@std/yaml";
 import { isIoError } from "./io_errors.ts";
 import { readDirSorted } from "./sorted_dir_entries.ts";
+import { cachedWorkflow, keepWorkflow } from "./workflow_definition_cache.ts";
 import type { WorkflowRepository } from "../../domain/workflows/repositories.ts";
 import {
   createWorkflowId,
@@ -32,6 +33,7 @@ import {
   type WorkflowData,
 } from "../../domain/workflows/workflow.ts";
 import { isWorkflowDocument } from "../../domain/workflows/workflow_document.ts";
+import type { UnreadableConfigFile } from "../../domain/unreadable_config_file.ts";
 import { MANIFEST_FILENAMES } from "../../domain/extensions/manifest_cross_kind_discovery.ts";
 import { errorPaths, markErrorPaths, UserError } from "../../domain/errors.ts";
 import {
@@ -40,6 +42,7 @@ import {
 } from "../../domain/workflows/workflow_listing.ts";
 import {
   fingerprintMatches,
+  isRacyStat,
   type RecordFingerprint,
   statRecord,
 } from "./workflow_run_index.ts";
@@ -48,9 +51,6 @@ import { currentDiagnosticTally } from "../../domain/diagnostics/diagnostic_phas
 const logger = getLogger(["extension-workflow-repo"]);
 
 const WORKFLOW_FILE_PATTERN = /\.ya?ml$/;
-
-// an edit within one tick of a coarse file clock could leave its stat unchanged
-const LISTING_RACY_WINDOW_MS = 2_000;
 
 /**
  * visits each level in name order for the same sequence on every filesystem;
@@ -79,6 +79,99 @@ function isWithin(rootDir: string, dir: string): boolean {
     (rel !== ".." && !rel.startsWith(`..${SEPARATOR}`) && !isAbsolute(rel));
 }
 
+function workflowOfFile(
+  path: string,
+  text: string,
+): Workflow | "empty" | "not-a-workflow" {
+  const cached = cachedWorkflow(path, text);
+  if (cached) return cached;
+  const data = parseYaml(text) as WorkflowData | null;
+  if (!data) return "empty";
+  if (!isWorkflowDocument(data)) return "not-a-workflow";
+  const workflow = Workflow.fromData(data);
+  keepWorkflow(path, text, workflow);
+  return workflow;
+}
+
+export interface ExtensionWorkflowDir {
+  readonly dir: string;
+  /** see UnreadableConfigFile.root */
+  readonly root: string;
+  /** just listed from disk, so finding it gone means it is being replaced */
+  readonly listedNow?: boolean;
+  /** files whose damage is not reported; an id they declare still counts */
+  readonly isIgnored?: (path: string) => boolean;
+}
+
+export interface ExtensionWorkflowOwners {
+  readonly ids: ReadonlySet<string>;
+  readonly unreadable: readonly UnreadableConfigFile[];
+}
+
+export interface ExtensionWorkflowScan extends ExtensionWorkflowOwners {
+  readonly walked: ReadonlySet<string>;
+}
+
+/**
+ * every id a workflow file under dirs declares, one shadowed by name included:
+ * its reports are still its own. Whatever vanishes during the walk is reported,
+ * since the rest of its directory may not have been read.
+ */
+export async function scanExtensionWorkflowOwners(
+  dirs: readonly ExtensionWorkflowDir[],
+): Promise<ExtensionWorkflowScan> {
+  currentDiagnosticTally().add("extension_workflow_walks");
+  const ids = new Set<string>();
+  const walked = new Set<string>();
+  const unreadable: UnreadableConfigFile[] = [];
+  for (const { dir, root, listedNow, isIgnored } of dirs) {
+    if (!listedNow && !await isListed(dir)) continue;
+    try {
+      for await (const path of extensionWorkflowFiles(dir)) {
+        walked.add(path);
+        const found = await ownerIn(path);
+        if (found === undefined) continue;
+        if (typeof found === "object") ids.add(found.id);
+        else if (!isIgnored?.(path)) {
+          unreadable.push({ path, root, reason: found });
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+      unreadable.push({ path: dir, root, reason: "missing" });
+    }
+  }
+  return { ids, unreadable, walked };
+}
+
+/** undefined when the file is not a workflow */
+async function ownerIn(
+  path: string,
+): Promise<{ id: string } | "empty" | "broken" | "missing" | undefined> {
+  try {
+    const workflow = workflowOfFile(path, await Deno.readTextFile(path));
+    if (workflow === "not-a-workflow") return undefined;
+    return workflow === "empty" ? workflow : { id: workflow.id };
+  } catch (error) {
+    if (isIoError(error)) throw extensionReadError(path, error);
+    if (error instanceof Deno.errors.NotFound && !await isListed(path)) {
+      return "missing";
+    }
+    return "broken";
+  }
+}
+
+/** true for a symlink without a target, which a read reports as not found */
+async function isListed(path: string): Promise<boolean> {
+  try {
+    await Deno.lstat(path);
+    return true;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
+}
+
 /**
  * read-only; a YAML file counts as a workflow only with a top-level jobs key,
  * so manifests and data files an extension ships are skipped
@@ -98,6 +191,7 @@ export class ExtensionWorkflowRepository implements WorkflowRepository {
   constructor(
     workflowsDir: string,
     additionalDirs?: string[],
+    private readonly now: () => number = Date.now,
   ) {
     this.baseDir = workflowsDir;
     this.workflowsDirs = [workflowsDir, ...(additionalDirs ?? [])];
@@ -161,11 +255,8 @@ export class ExtensionWorkflowRepository implements WorkflowRepository {
     wanted: (workflow: Workflow) => boolean,
   ): Promise<Workflow | null> {
     try {
-      const data = parseYaml(await this.readWorkflowFile(path)) as
-        | WorkflowData
-        | null;
-      if (!isWorkflowDocument(data)) return null;
-      const workflow = Workflow.fromData(data);
+      const workflow = workflowOfFile(path, await this.readWorkflowFile(path));
+      if (typeof workflow === "string") return null;
       return wanted(workflow) ? workflow : null;
     } catch {
       return null;
@@ -207,6 +298,7 @@ export class ExtensionWorkflowRepository implements WorkflowRepository {
     // Stat before reading: a change after the stat makes the next stat
     // differ, so the entry read here is never kept past it.
     let fingerprint: RecordFingerprint | undefined | null;
+    const statAt = this.now();
     try {
       fingerprint = await statRecord(path);
     } catch (error) {
@@ -226,7 +318,7 @@ export class ExtensionWorkflowRepository implements WorkflowRepository {
     const listing = await this.readListing(path);
     if (
       fingerprint &&
-      fingerprint.mtimeMs <= Date.now() - LISTING_RACY_WINDOW_MS
+      !isRacyStat(fingerprint, statAt)
     ) {
       this.listingsByPath.set(path, { fingerprint, listing });
     }
@@ -235,15 +327,13 @@ export class ExtensionWorkflowRepository implements WorkflowRepository {
 
   private async readListing(path: string): Promise<WorkflowListing | "skip"> {
     try {
-      const data = parseYaml(await this.readWorkflowFile(path)) as
-        | WorkflowData
-        | null;
-      if (!data) return "skip";
-      if (!isWorkflowDocument(data)) {
+      const workflow = workflowOfFile(path, await this.readWorkflowFile(path));
+      if (workflow === "empty") return "skip";
+      if (workflow === "not-a-workflow") {
         logger.debug`Skipping ${path}: not a workflow (no top-level jobs key)`;
         return "skip";
       }
-      return workflowListingOf(Workflow.fromData(data));
+      return workflowListingOf(workflow);
     } catch (error) {
       if (isIoError(error)) throw extensionReadError(path, error);
       this.warnBrokenOnce(path, error);
@@ -284,15 +374,16 @@ export class ExtensionWorkflowRepository implements WorkflowRepository {
       try {
         for await (const path of extensionWorkflowFiles(dir)) {
           try {
-            const content = await this.readWorkflowFile(path);
-            const data = parseYaml(content) as WorkflowData | null;
-            if (!data) continue;
-            if (!isWorkflowDocument(data)) {
+            const workflow = workflowOfFile(
+              path,
+              await this.readWorkflowFile(path),
+            );
+            if (workflow === "empty") continue;
+            if (workflow === "not-a-workflow") {
               logger
                 .debug`Skipping ${path}: not a workflow (no top-level jobs key)`;
               continue;
             }
-            const workflow = Workflow.fromData(data);
             // Deduplicate: first directory wins (user dir before pulled dir)
             if (!seenNames.has(workflow.name)) {
               seenNames.add(workflow.name);

@@ -117,8 +117,26 @@ for (const withExistence of [true, false]) {
         }
         if (!withExistence) assertEquals(redactor.redact(old), "***");
 
-        // Rotate after the check. A probe's value must not become delivery data.
+        // Rotate after the check. A probe's read serves the first load (one
+        // provider read per delivery); every later load reads the vault again.
         await provider.vault.put("token", canary.value);
+        if (!withExistence) {
+          const first = await loader.load(bag, {
+            token: sentinel,
+            again: sentinel,
+          });
+          assertEquals(
+            first.resolveDeep({ token: sentinel, again: sentinel }),
+            {
+              token: old,
+              again: old,
+            },
+          );
+          assertEquals(
+            provider.getOperationsByMethod("get").length - beforeGets,
+            1,
+          );
+        }
         const loaded = await loader.load(bag, {
           token: sentinel,
           again: sentinel,

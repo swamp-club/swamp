@@ -29,6 +29,12 @@ class LogWorkflowDeleteRenderer implements Renderer<WorkflowDeleteEvent> {
     const logger = getSwampLogger(["workflow", "delete"]);
     return {
       deleting: () => {},
+      runs_deleted: (e) => {
+        logger.info("Deleted {deleted} of {total} runs", {
+          deleted: e.deleted,
+          total: e.total,
+        });
+      },
       completed: (e) => {
         logger.info("Deleted workflow: {name}", { name: e.data.name });
         if (e.data.runsDeleted > 0) {
@@ -48,6 +54,7 @@ class JsonWorkflowDeleteRenderer implements Renderer<WorkflowDeleteEvent> {
   handlers(): EventHandlers<WorkflowDeleteEvent> {
     return {
       deleting: () => {},
+      runs_deleted: () => {},
       completed: (e) => {
         const output = {
           deleted: {

@@ -17,7 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertThrows } from "@std/assert";
+import { assertEquals, assertStrictEquals, assertThrows } from "@std/assert";
+import type { DatastoreProvider } from "./datastore_provider.ts";
 import {
   type DatastoreTypeInfo,
   DatastoreTypeRegistry,
@@ -353,4 +354,45 @@ Deno.test("DatastoreTypeRegistry.ensureTypeLoaded: keeps a type the loader promo
   assertEquals(registry.has("@myorg/custom"), true);
   assertEquals(registry.isLazy("@myorg/custom"), false);
   assertEquals(registry.get("@myorg/custom")?.name, "@myorg/custom store");
+});
+
+Deno.test("DatastoreTypeRegistry.setProviderDecorator: get and getAll hand out the decorated provider, the same info each call, until the decorator is cleared (swamp-club#5506)", () => {
+  const registry = new DatastoreTypeRegistry();
+  const raw = { kind: "raw" } as unknown as DatastoreProvider;
+  registry.register({
+    type: "ext-store",
+    name: "Ext",
+    description: "An extension store",
+    isBuiltIn: false,
+    createProvider: () => raw,
+  });
+  registry.register({
+    type: "no-provider",
+    name: "None",
+    description: "A store without a provider",
+    isBuiltIn: true,
+  });
+  const decorated = { kind: "decorated" } as unknown as DatastoreProvider;
+  const seen: DatastoreProvider[] = [];
+  registry.setProviderDecorator((provider) => {
+    seen.push(provider);
+    return decorated;
+  });
+
+  assertStrictEquals(registry.get("ext-store")!.createProvider!({}), decorated);
+  assertStrictEquals(seen[0], raw);
+  assertStrictEquals(registry.get("ext-store"), registry.get("EXT-STORE"));
+  const listed = registry.getAll().find((info) => info.type === "ext-store")!;
+  assertStrictEquals(listed, registry.get("ext-store"));
+  assertStrictEquals(listed.createProvider!({}), decorated);
+  // a type with no provider has nothing to decorate
+  assertEquals(registry.get("no-provider")?.createProvider, undefined);
+
+  registry.setProviderDecorator(null);
+  assertStrictEquals(registry.get("ext-store")!.createProvider!({}), raw);
+  assertStrictEquals(
+    registry.getAll().find((info) => info.type === "ext-store")!
+      .createProvider!({}),
+    raw,
+  );
 });

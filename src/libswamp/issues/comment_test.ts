@@ -174,6 +174,35 @@ Deno.test("issueComment: sets statusError on update failure without losing the c
   assertEquals(completed.data.commentId, "ripple-123");
   assertEquals(completed.data.statusChanged, undefined);
   assertStringIncludes(completed.data.statusError!, "forbidden");
+  assertEquals(completed.data.statusErrorCode, "status_change_failed");
+});
+
+Deno.test("issueComment: carries the code of a refused status change", async () => {
+  const deps = makeDeps({
+    updateStatus: () =>
+      Promise.reject(
+        new UserError(
+          "Issue #42 cannot be closed: shipped",
+          "invalid_transition",
+        ),
+      ),
+  });
+
+  const events = await collect<IssueCommentEvent>(
+    issueComment(createLibSwampContext(), deps, {
+      issueNumber: 42,
+      body: "Try to close.",
+      statusTransition: "closed",
+    }),
+  );
+
+  const completed = events[0] as Extract<
+    IssueCommentEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.data.commentId, "ripple-123");
+  assertEquals(completed.data.statusErrorCode, "invalid_transition");
+  assertStringIncludes(completed.data.statusError!, "cannot be closed");
 });
 
 Deno.test("issueComment: skips status update when no statusTransition", async () => {

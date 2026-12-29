@@ -22,7 +22,7 @@
 // workflow list, the executions table and the run itself.
 
 import { buildPath } from "../routes.ts";
-import { browserHistory } from "../components/dom_types.ts";
+import { pushInApp } from "../hooks/back_target.ts";
 
 /** `?focus=failure` opens the run on its failed job and step log. */
 export const FOCUS_PARAM = "focus";
@@ -62,6 +62,6 @@ export function failureHref(
  * checking `isPlainLeftClick`, so modified clicks still open a new tab.
  */
 export function navigateToHref(href: string): void {
-  browserHistory()?.pushState(null, "", href);
+  pushInApp(href);
   globalThis.dispatchEvent(new Event("popstate"));
 }

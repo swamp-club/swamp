@@ -31,6 +31,8 @@ export const ALWAYS_LOCAL_SUBDIRS = [
   "vault-bundles",
   "report-bundles",
   "webhook-bundles",
+  "audit-sink-bundles",
+  "event-source-bundles",
   "audit-wal",
 ] as const;
 
@@ -51,6 +53,64 @@ export const DEFAULT_DATASTORE_SUBDIRS = [
   "logs",
   "files",
 ] as const;
+
+const FIRST_SHIPPED_SUBDIRS = [
+  "definitions-evaluated",
+  "workflows-evaluated",
+  "data",
+  "outputs",
+  "workflow-runs",
+  "secrets",
+  "bundles",
+  "vault-bundles",
+  "audit",
+  "telemetry",
+  "logs",
+  "files",
+];
+
+/** past and current default lists; a config holding one still means "the defaults" */
+const SHIPPED_DEFAULT_SUBDIR_LISTS: readonly (readonly string[])[] = [
+  FIRST_SHIPPED_SUBDIRS,
+  [
+    ...FIRST_SHIPPED_SUBDIRS,
+    "driver-bundles",
+    "datastore-bundles",
+    "report-bundles",
+  ],
+  [...FIRST_SHIPPED_SUBDIRS, "driver-bundles", "report-bundles"],
+  [
+    ...FIRST_SHIPPED_SUBDIRS,
+    "driver-bundles",
+    "report-bundles",
+    "auto-definitions",
+  ],
+  [
+    ...FIRST_SHIPPED_SUBDIRS,
+    "driver-bundles",
+    "report-bundles",
+    "auto-definitions",
+    "config",
+  ],
+  DEFAULT_DATASTORE_SUBDIRS,
+];
+
+/** absent, or equal as a set to a current or past default list */
+export function isDefaultDatastoreDirectories(
+  directories: readonly string[] | undefined,
+): boolean {
+  if (directories === undefined) return true;
+  const given = new Set(directories);
+  return SHIPPED_DEFAULT_SUBDIR_LISTS.some((list) =>
+    list.length === given.size && list.every((dir) => given.has(dir))
+  );
+}
+
+/** where waiters for a per-behavior lock queue on a v3 filesystem datastore */
+export const LOCK_QUEUES_DIR = "lock-queues";
+
+/** the repository's own copies of v2 versions doctor set aside, never synced */
+export const SALVAGED_V2_DATA_DIR = "salvaged-v2-data";
 
 /**
  * a v3 checkout materialises a namespace at .swamp/<namespace>/, so a namespace
@@ -73,6 +133,9 @@ export const SWAMP_OWNED_DIR_NAMES: readonly string[] = [
     "cache",
     "start",
     "pre-v3-records",
+    SALVAGED_V2_DATA_DIR,
+    // the migration's run records and the v2 records it set aside
+    "migrate-v3",
     // A file: a pending managedConfig lockfile publish.
     "managed-config-lockfile-unpublished",
     "repos",
@@ -83,6 +146,7 @@ export const SWAMP_OWNED_DIR_NAMES: readonly string[] = [
     "workspaces",
     "litestream",
     "worker-daemon-cache",
+    LOCK_QUEUES_DIR,
   ]),
 ];
 
@@ -471,13 +535,18 @@ export function resolveEnvSyncTimeoutMs(): number {
  * fallback to the default
  */
 export function resolveLockTimeoutMs(overrideMs?: number): number {
+  return explicitLockTimeoutMs(overrideMs) ?? DEFAULT_LOCK_TIMEOUT_MS;
+}
+
+/** the lock timeout the caller or the environment set, undefined for the default */
+export function explicitLockTimeoutMs(overrideMs?: number): number | undefined {
   if (overrideMs != null && overrideMs > 0) return overrideMs;
   const envValue = Deno.env.get(LOCK_TIMEOUT_ENV_VAR);
   if (envValue) {
     const parsed = Number.parseInt(envValue, 10);
     if (Number.isFinite(parsed) && parsed > 0) return parsed;
   }
-  return DEFAULT_LOCK_TIMEOUT_MS;
+  return undefined;
 }
 
 const DURABLE_ENV_TRUE = new Set(["1", "true", "yes", "on"]);

@@ -42,9 +42,24 @@ import {
   dataPlaneOperation,
   type WorkerReads,
 } from "./data_plane.ts";
-import { MAX_WORKER_READ_BODY_BYTES } from "../domain/remote/protocol.ts";
+import {
+  CONTENT_REF_STAMPED,
+  MAX_WORKER_READ_BODY_BYTES,
+  WRITE_OPEN_FROM_HEADER,
+  WRITE_SEQ_HEADER,
+} from "../domain/remote/protocol.ts";
+import {
+  CONTENT_REF_KIND_SHELL_STDOUT,
+  CONTENT_REF_TAG,
+  type ContentRef,
+  readRef,
+  serializeContentRef,
+} from "../domain/data/log_content_ref.ts";
 import { type ActiveDispatch, DispatchRegistry } from "./dispatch_registry.ts";
+import { SourceRuns } from "./source_runs.ts";
+import { channelPair } from "../domain/remote/channel_pair_test_helpers.ts";
 import { BundleRegistry, hashAssetBytes } from "./bundle_registry.ts";
+import { grantModel } from "../domain/models/access/grant_model.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import { ResourceSizePolicy } from "../domain/data/resource_size_policy.ts";
 import type { ModelDefinition } from "../domain/models/model.ts";
@@ -52,8 +67,15 @@ import type { RepositoryContext } from "../infrastructure/persistence/repository
 import type { UnifiedDataRepository } from "../domain/data/repositories.ts";
 import type { Data } from "../domain/data/data.ts";
 import { assertKindContinues } from "../domain/data/data_kind.ts";
+import { SHELL_MODEL_TYPE } from "../domain/models/command/shell/shell_model.ts";
 import { generateDataId } from "../domain/data/data_id.ts";
 import { SOLO_NAMESPACE } from "../domain/data/namespace.ts";
+import { InMemoryUnifiedDataRepository } from "../infrastructure/persistence/in_memory_data_repository.ts";
+import { CatalogStore } from "../infrastructure/persistence/catalog_store.ts";
+import {
+  writePlainLog,
+  writeReferencedRun,
+} from "../domain/data/referenced_log_test_helpers.ts";
 import { CompositeUnifiedDataRepository } from "../domain/data/composite_data_repository.ts";
 import { createEphemeralStore } from "../infrastructure/persistence/ephemeral_store.ts";
 import {
@@ -109,6 +131,7 @@ function createInMemoryRepo(tempDir: string): {
           version: entry.version,
           contentType: "application/octet-stream",
           size: entry.content.length,
+          tags: {},
           checksum: "test",
         } as unknown as Data,
       );
@@ -250,11 +273,15 @@ async function withHarness(
     onVault?: (h: { dispatches: DispatchRegistry; plane: DataPlane }) => void;
     workerReads?: Partial<WorkerReads>;
     sizePolicy?: ResourceSizePolicy;
+    repo?: UnifiedDataRepository;
+    sourceRuns?: SourceRuns;
   } = {},
 ): Promise<void> {
   const tempDir = await Deno.makeTempDir({ prefix: "swamp-data-plane-test" });
   try {
-    const { repo, stored } = createInMemoryRepo(tempDir);
+    const fake = createInMemoryRepo(tempDir);
+    const repo = options.repo ?? fake.repo;
+    const stored = fake.stored;
     const sizePolicy = options.sizePolicy;
     if (sizePolicy !== undefined) {
       repo.resolveResourceSizePolicy = () => Promise.resolve(sizePolicy);
@@ -300,6 +327,7 @@ async function withHarness(
       },
       dispatches,
       bundles,
+      sourceRuns: options.sourceRuns,
       workerReads,
       onFirstWrite: (d) => {
         firstWrites.push(d.dispatchId);
@@ -576,6 +604,41 @@ Deno.test("DataPlane: writes without an active dispatch are refused", async () =
   });
 });
 
+Deno.test("DataPlane: a worker cannot choose the creator of a dispatched grant", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register({
+      ...activeDispatch(),
+      modelDef: grantModel,
+      modelType: grantModel.type,
+      methodName: "create",
+      initiatedBy: "user:caller",
+      tagOverrides: { initiatedBy: "user:other" },
+    });
+    const response = await h.plane.handle(request("/data/resource", {
+      method: "POST",
+      body: JSON.stringify({
+        specName: "grant",
+        name: "grant-main",
+        data: {
+          id: crypto.randomUUID(),
+          subject: { kind: "user", name: "probe" },
+          effect: "allow",
+          actions: ["read"],
+          resource: { kind: "model", pattern: "*" },
+          state: "active",
+          source: "method",
+          createdBy: { kind: "user", id: "local" },
+          createdAt: new Date().toISOString(),
+        },
+      }),
+    }));
+    assertEquals(response?.status, 200);
+    const entry = h.stored.get(`${grantModel.type.normalized}/m-1/grant-main`)!;
+    const saved = JSON.parse(new TextDecoder().decode(entry.content));
+    assertEquals(saved.createdBy, { kind: "user", id: "caller" });
+  });
+});
+
 Deno.test("DataPlane: resource writes flow through declared-spec enforcement", async () => {
   await withHarness(async (h) => {
     h.dispatches.register(activeDispatch());
@@ -657,6 +720,54 @@ Deno.test("DataPlane: resource write overrides from a worker land on the saved r
   });
 });
 
+Deno.test("DataPlane: a worker write keeps the behavior's modelName over one from the workflow's tags or --tag", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register({
+      ...activeDispatch(),
+      tagOverrides: { workflow: "wf", modelName: "forged-workflow" },
+      runtimeTags: { modelName: "forged-runtime" },
+    });
+
+    const response = await h.plane.handle(
+      request("/data/resource", {
+        method: "POST",
+        body: JSON.stringify({
+          specName: "result",
+          name: "result",
+          data: { value: "x" },
+        }),
+      }),
+    );
+    assertEquals(response?.status, 200);
+    await response?.body?.cancel();
+
+    const saved = h.stored.get(`${MODEL_TYPE.normalized}/m-1/result`)!.saved!;
+    assertEquals(saved.tags.modelName, "test-def");
+    assertEquals(saved.tags.workflow, "wf");
+  });
+});
+
+Deno.test("DataPlane: a worker can mark the resource it writes as deleted", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const response = await h.plane.handle(
+      request("/data/resource", {
+        method: "POST",
+        body: JSON.stringify({
+          specName: "result",
+          name: "result",
+          data: { value: "x" },
+          overrides: { lifecycle: "deleted" },
+        }),
+      }),
+    );
+    assertEquals(response?.status, 200);
+    await response?.body?.cancel();
+    const saved = h.stored.get(`${MODEL_TYPE.normalized}/m-1/result`)!.saved!;
+    assertEquals(saved.isDeleted, true);
+  });
+});
+
 Deno.test("DataPlane: a resource write without overrides keeps the spec defaults", async () => {
   await withHarness(async (h) => {
     h.dispatches.register(activeDispatch());
@@ -693,6 +804,7 @@ Deno.test("DataPlane: malformed resource overrides are refused before anything i
         "overrides.tags: Too many entries",
       ],
       [{ lifetime: "forever" }, "overrides.lifetime"],
+      [{ lifecycle: "active" }, "overrides.lifecycle"],
       [{ garbageCollection: -1 }, "overrides.garbageCollection"],
       ["7d", "overrides"],
     ] as const
@@ -1301,6 +1413,41 @@ Deno.test("DataPlane: per-dispatch redactor scrubs secrets from written resource
     const entry = h.stored.get(key);
     const content = JSON.parse(new TextDecoder().decode(entry!.content!));
     assertEquals(content.value, "output: ***");
+  });
+});
+
+Deno.test("DataPlane: a stored vault value is kept as written, and warned about on the first write of its spec only", async () => {
+  await withHarness(async (h) => {
+    const { SecretRedactor } = await import(
+      "../domain/secrets/secret_redactor.ts"
+    );
+    const d = activeDispatch();
+    d.redactor = new SecretRedactor();
+    d.redactor.addShownSecret("us-east-1");
+    h.dispatches.register(d);
+    const write = async () => {
+      const resp = await h.plane.handle(
+        request("/data/resource", {
+          method: "POST",
+          body: JSON.stringify({
+            specName: "result",
+            name: "result",
+            data: { value: "in us-east-1" },
+          }),
+        }),
+      );
+      assertEquals(resp?.status, 200);
+      return (await resp!.json()).vaultValueWarnings;
+    };
+
+    const [warning] = await write();
+    assertStringIncludes(warning, "unmasked, in value.");
+    assertEquals(warning.includes("us-east-1"), false);
+    assertEquals(await write(), undefined);
+
+    const entry = h.stored.get(`${MODEL_TYPE.normalized}/m-1/result`);
+    const content = JSON.parse(new TextDecoder().decode(entry!.content!));
+    assertEquals(content.value, "in us-east-1");
   });
 });
 
@@ -2297,4 +2444,595 @@ Deno.test("DataPlane: a page source that throws when opened is a sanitized 400",
       },
     },
   });
+});
+
+const REFERENCED_STDOUT = Array.from(
+  { length: 2000 },
+  (_, i) => `out ${i} "q" é 😀\n`,
+).join("");
+
+function referencedPath(version: number): string {
+  return `/data/${
+    encodeURIComponent(MODEL_TYPE.normalized)
+  }/m-1/log/${version}`;
+}
+
+Deno.test("DataPlane: a referenced log is served resolved, sized by its logical size, under its own ETag", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const run = await writeReferencedRun(
+      repo,
+      MODEL_TYPE,
+      "m-1",
+      REFERENCED_STDOUT,
+      "warn\n",
+    );
+    const log = await repo.findByName(MODEL_TYPE, "m-1", "log");
+    const path = referencedPath(run.logVersion);
+    const response = await h.plane.handle(request(path));
+    assertEquals(response?.status, 200);
+    assertEquals(new Uint8Array(await response!.arrayBuffer()), run.expected);
+    assertEquals(
+      response?.headers.get("content-length"),
+      String(run.ref.logicalSize),
+    );
+    const etag = `"${log!.id}-v${run.logVersion}-r1"`;
+    assertEquals(response?.headers.get("etag"), etag);
+
+    const cached = await h.plane.handle(
+      request(path, { headers: { "if-none-match": etag } }),
+    );
+    assertEquals(cached?.status, 304);
+    // a cache filled with the stored pointer is never answered as current
+    const stale = await h.plane.handle(
+      request(path, {
+        headers: { "if-none-match": `"${log!.id}-v${run.logVersion}"` },
+      }),
+    );
+    assertEquals(stale?.status, 200);
+    assertEquals(new Uint8Array(await stale!.arrayBuffer()), run.expected);
+  }, { repo });
+});
+
+Deno.test("DataPlane: a plain log keeps its stored size and ETag", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const content = new TextEncoder().encode("[stdout]\nhello\n");
+    const version = await writePlainLog(repo, MODEL_TYPE, "m-1", content);
+    const log = await repo.findByName(MODEL_TYPE, "m-1", "log");
+    const response = await h.plane.handle(request(referencedPath(version)));
+    assertEquals(response?.status, 200);
+    assertEquals(new Uint8Array(await response!.arrayBuffer()), content);
+    assertEquals(response?.headers.get("content-length"), "15");
+    assertEquals(response?.headers.get("etag"), `"${log!.id}-v${version}"`);
+  }, { repo });
+});
+
+Deno.test("DataPlane: a referenced log that cannot be resolved is a status before any byte", async () => {
+  const cases: Array<[number, (ref: ContentRef) => Partial<ContentRef>]> = [
+    [409, () => ({ sha256: "0".repeat(64) })],
+    [404, () => ({ dataId: crypto.randomUUID() })],
+    [403, () => ({ modelId: crypto.randomUUID() })],
+  ];
+  for (const [status, edit] of cases) {
+    const repo = new InMemoryUnifiedDataRepository(
+      new CatalogStore(":memory:"),
+    );
+    await withHarness(async (h) => {
+      h.dispatches.register(activeDispatch());
+      const run = await writeReferencedRun(
+        repo,
+        MODEL_TYPE,
+        "m-1",
+        REFERENCED_STDOUT,
+        "",
+        { editRef: (ref) => ({ ...ref, ...edit(ref) }) },
+      );
+      const response = await h.plane.handle(
+        request(referencedPath(run.logVersion)),
+      );
+      assertEquals(response?.status, status);
+      assertEquals(response?.headers.get("etag"), null);
+      await response?.body?.cancel();
+    }, { repo });
+  }
+});
+
+/** a shell behavior's dispatch, the only kind whose log may reference its result */
+function shellDispatch(): ActiveDispatch {
+  return { ...activeDispatch(), modelType: SHELL_MODEL_TYPE };
+}
+
+function contentRefFor(
+  overrides: Partial<ContentRef> = {},
+): ContentRef {
+  return {
+    kind: CONTENT_REF_KIND_SHELL_STDOUT,
+    modelType: SHELL_MODEL_TYPE.normalized,
+    modelId: "m-1",
+    dataId: crypto.randomUUID(),
+    name: "result",
+    version: 1,
+    sha256: "a".repeat(64),
+    logicalSize: 70_000,
+    logicalSha256: "b".repeat(64),
+    ...overrides,
+  };
+}
+
+async function openWriter(
+  h: Harness,
+  extra: Record<string, unknown>,
+): Promise<Response> {
+  return (await h.plane.handle(
+    request("/data/writers", {
+      method: "POST",
+      body: JSON.stringify({ specName: "log", name: "log", ...extra }),
+    }),
+  ))!;
+}
+
+Deno.test("DataPlane: a resource write's reply carries the checksum a log reference records, from the catalog when the save reported none", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const ok = await h.plane.handle(
+      request("/data/resource", {
+        method: "POST",
+        body: JSON.stringify({
+          specName: "result",
+          name: "result",
+          data: { value: "x" },
+        }),
+      }),
+    );
+    assertEquals(ok?.status, 200);
+    assertEquals((await ok!.json()).sha256, "test");
+  });
+});
+
+Deno.test("DataPlane: a file writer opened with the dispatch's own content reference is stamped with it and acknowledges it", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(shellDispatch());
+    const ref = contentRefFor();
+    const open = await openWriter(h, { contentRef: serializeContentRef(ref) });
+    assertEquals(open.status, 200);
+    const { writerId, contentRef } = await open.json();
+    assertEquals(contentRef, CONTENT_REF_STAMPED);
+
+    const content = await h.plane.handle(
+      request(`/data/writers/${writerId}/content`, {
+        method: "POST",
+        body: "pointer",
+      }),
+    );
+    assertEquals(content?.status, 200);
+    const handle = await content!.json();
+    assertEquals(readRef(handle.tags), ref);
+    const saved = h.stored.get(`${SHELL_MODEL_TYPE.normalized}/m-1/log`)!
+      .saved!;
+    assertEquals(readRef(saved.tags), ref);
+  });
+});
+
+Deno.test("DataPlane: a file writer opened without a content reference acknowledges none and stamps none", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(shellDispatch());
+    const open = await openWriter(h, {});
+    const reply = await open.json();
+    assertEquals(Object.hasOwn(reply, "contentRef"), false);
+    const content = await h.plane.handle(
+      request(`/data/writers/${reply.writerId}/content`, {
+        method: "POST",
+        body: "whole log",
+      }),
+    );
+    const handle = await content!.json();
+    assertEquals(Object.hasOwn(handle.tags, CONTENT_REF_TAG), false);
+  });
+});
+
+Deno.test("DataPlane: a content reference naming another behavior's data, or malformed, is refused and opens no writer", async () => {
+  const refused: Record<string, unknown>[] = [
+    { contentRef: serializeContentRef(contentRefFor({ modelId: "m-2" })) },
+    {
+      contentRef: serializeContentRef(
+        contentRefFor({ modelType: "swamp/other" }),
+      ),
+    },
+    { contentRef: "{not json" },
+    { contentRef: JSON.stringify({ ...contentRefFor(), extra: 1 }) },
+    { contentRef: { ...contentRefFor() } },
+  ];
+  for (const body of refused) {
+    await withHarness(async (h) => {
+      h.dispatches.register(shellDispatch());
+      const open = await openWriter(h, body);
+      assertEquals(open.status, 400, JSON.stringify(body));
+      assertStringIncludes(
+        await open.text(),
+        "Refused the log's content reference",
+      );
+      assertEquals(h.plane.openWriterCount, 0);
+    });
+  }
+});
+
+Deno.test("DataPlane: the content reference tag stays reserved in a file writer's tag overrides", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(shellDispatch());
+    const open = await openWriter(h, {
+      overrides: {
+        tags: { [CONTENT_REF_TAG]: serializeContentRef(contentRefFor()) },
+      },
+    });
+    assertEquals(open.status, 400);
+    assertStringIncludes(await open.text(), "is reserved");
+    assertEquals(h.plane.openWriterCount, 0);
+  });
+});
+
+Deno.test("DataPlane: a content reference from a behavior other than command/shell is refused and opens no writer", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const open = await openWriter(h, {
+      contentRef: serializeContentRef(
+        contentRefFor({ modelType: MODEL_TYPE.normalized }),
+      ),
+    });
+    assertEquals(open.status, 400);
+    assertStringIncludes(
+      await open.text(),
+      "only command/shell logs reference their result",
+    );
+    assertEquals(h.plane.openWriterCount, 0);
+  });
+});
+
+Deno.test("DataPlane: the spec-change warning a write raises returns on the response that commits it, for a resource and a file", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-data-plane-test" });
+  try {
+    const { repo } = createInMemoryRepo(dir);
+    const replacedSpec = { specName: "earlier", version: 1 };
+    const save = repo.save.bind(repo);
+    repo.save = (async (...args: Parameters<typeof repo.save>) => ({
+      ...(await save(...args)),
+      replacedSpec,
+    })) as typeof repo.save;
+    const allocate = repo.allocateVersion.bind(repo);
+    repo.allocateVersion = (async (
+      ...args: Parameters<typeof repo.allocateVersion>
+    ) => ({
+      ...(await allocate(...args)),
+      replacedSpec,
+    })) as typeof repo.allocateVersion;
+
+    await withHarness(async (h) => {
+      h.dispatches.register(activeDispatch());
+
+      const resource = await h.plane.handle(
+        request("/data/resource", {
+          method: "POST",
+          body: JSON.stringify({
+            specName: "result",
+            name: "x",
+            data: { value: "x" },
+          }),
+        }),
+      );
+      assertEquals(resource?.status, 200);
+      const [warning] = (await resource!.json()).specChangeWarnings;
+      assertStringIncludes(warning, "version 1 of spec 'earlier'");
+      assertStringIncludes(warning, "this write of spec 'result'");
+
+      const open = await h.plane.handle(
+        request("/data/writers", {
+          method: "POST",
+          body: JSON.stringify({ specName: "log", name: "y" }),
+        }),
+      );
+      const { writerId } = await open!.json();
+      const content = await h.plane.handle(
+        request(`/data/writers/${writerId}/content`, {
+          method: "POST",
+          body: "streamed payload",
+        }),
+      );
+      assertEquals(content?.status, 200);
+      const [fileWarning] = (await content!.json()).specChangeWarnings;
+      assertStringIncludes(fileWarning, "this write of spec 'log'");
+    }, { repo });
+  } finally {
+    if (Deno.build.os === "windows") {
+      // Best-effort: EBUSY can fire when V8 hasn't GC'd native
+      // sqlite handles yet. Temp dir is ephemeral, OS reclaims.
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+});
+
+function numbered(
+  seq: number,
+  path: string,
+  init: RequestInit & { openFrom?: number },
+): Request {
+  return request(path, {
+    ...init,
+    headers: {
+      [WRITE_SEQ_HEADER]: String(seq),
+      [WRITE_OPEN_FROM_HEADER]: String(init.openFrom ?? 1),
+    },
+  });
+}
+
+const resourceBody = (value: string) =>
+  JSON.stringify({ specName: "result", name: "out", data: { value } });
+
+function countSaves(h: Harness): () => number {
+  let saves = 0;
+  const save = h.repo.save.bind(h.repo);
+  h.repo.save = ((...args: Parameters<typeof save>) => {
+    saves++;
+    return save(...args);
+  }) as typeof h.repo.save;
+  const allocate = h.repo.allocateVersion.bind(h.repo);
+  h.repo.allocateVersion = ((...args: Parameters<typeof allocate>) => {
+    saves++;
+    return allocate(...args);
+  }) as typeof h.repo.allocateVersion;
+  return () => saves;
+}
+
+Deno.test("DataPlane: a numbered write sent again is saved once and answered the same (swamp-club#6430)", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const saves = countSaves(h);
+    const send = () =>
+      h.plane.handle(
+        numbered(1, "/data/resource", {
+          method: "POST",
+          body: resourceBody("a"),
+        }),
+      );
+    const [first, second] = await Promise.all([send(), send()]);
+    const third = await send();
+    const handles = await Promise.all(
+      [first, second, third].map((r) => r!.json()),
+    );
+    assertEquals([first, second, third].map((r) => r!.status), [200, 200, 200]);
+    assertEquals(handles[1], handles[0]);
+    assertEquals(handles[2], handles[0]);
+    assertEquals(saves(), 1);
+  });
+});
+
+Deno.test("DataPlane: an original stuck part-way through its body does not hold up its repeat, and is not saved when it lands (swamp-club#6430)", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const saves = countSaves(h);
+    const stuck = new TransformStream<Uint8Array, Uint8Array>();
+    const input = stuck.writable.getWriter();
+    const original = h.plane.handle(
+      numbered(1, "/data/resource", { method: "POST", body: stuck.readable }),
+    );
+    const repeat = await h.plane.handle(
+      numbered(1, "/data/resource", {
+        method: "POST",
+        body: resourceBody("a"),
+      }),
+    );
+    assertEquals(repeat!.status, 200);
+    await input.write(new TextEncoder().encode(resourceBody("a")));
+    await input.close();
+    assertEquals(await (await original)!.json(), await repeat!.json());
+    assertEquals(saves(), 1);
+  });
+});
+
+Deno.test("DataPlane: every unary write route runs a numbered write once (swamp-club#6430)", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const twice = async (seq: number, path: string, init: RequestInit) => {
+      const replies = [];
+      for (let i = 0; i < 2; i++) {
+        const reply = await h.plane.handle(
+          numbered(seq, path, { ...init, openFrom: seq }),
+        );
+        replies.push({ status: reply!.status, body: await reply!.text() });
+      }
+      assertEquals(replies[1], replies[0]);
+      return replies[0];
+    };
+    const opened = await twice(1, "/data/writers", {
+      method: "POST",
+      body: JSON.stringify({ specName: "log", name: "log" }),
+    });
+    assertEquals(h.plane.openWriterCount, 1);
+    const { writerId } = JSON.parse(opened.body);
+    await twice(2, `/data/writers/${writerId}/line`, {
+      method: "POST",
+      body: "only once",
+    });
+    const finalized = await twice(3, `/data/writers/${writerId}/finalize`, {
+      method: "POST",
+    });
+    assertEquals(finalized.status, 200);
+    const { name } = JSON.parse(finalized.body);
+    const stored = h.stored.get(`${MODEL_TYPE.normalized}/m-1/${name}`);
+    assertEquals(new TextDecoder().decode(stored!.content), "only once\n");
+
+    let deletes = 0;
+    const remove = h.repo.delete.bind(h.repo);
+    h.repo.delete = ((...args: Parameters<typeof remove>) => {
+      deletes++;
+      return remove(...args);
+    }) as typeof h.repo.delete;
+    const deleted = await twice(4, "/data/resource", {
+      method: "DELETE",
+      body: JSON.stringify({ name }),
+    });
+    assertEquals([deleted.status, deletes], [204, 1]);
+  });
+});
+
+Deno.test("DataPlane: a malformed write number is refused, not run as an unnumbered write", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const saves = countSaves(h);
+    const headers: Record<string, string>[] = [
+      { [WRITE_SEQ_HEADER]: "0", [WRITE_OPEN_FROM_HEADER]: "1" },
+      { [WRITE_SEQ_HEADER]: "1e3", [WRITE_OPEN_FROM_HEADER]: "1" },
+      { [WRITE_SEQ_HEADER]: "9999999999999999", [WRITE_OPEN_FROM_HEADER]: "1" },
+      { [WRITE_SEQ_HEADER]: "1" },
+      { [WRITE_OPEN_FROM_HEADER]: "1" },
+    ];
+    for (const header of headers) {
+      const reply = await h.plane.handle(
+        request("/data/resource", {
+          method: "POST",
+          headers: header,
+          body: resourceBody("a"),
+        }),
+      );
+      assertEquals(reply!.status, 400);
+      await reply!.body?.cancel();
+    }
+    assertEquals(saves(), 0);
+  });
+});
+
+Deno.test("DataPlane: write numbers belong to one dispatch, and end with it", async () => {
+  await withHarness(async (h) => {
+    const saves = countSaves(h);
+    const send = () =>
+      h.plane.handle(
+        numbered(1, "/data/resource", {
+          method: "POST",
+          body: resourceBody("a"),
+        }),
+      );
+    h.dispatches.register(activeDispatch());
+    assertEquals((await send())!.status, 200);
+    h.dispatches.unregister("w1", "d-1");
+    h.plane.releaseDispatch("d-1");
+    assertEquals((await send())!.status, 400);
+    h.dispatches.register({ ...activeDispatch(), dispatchId: "d-2" });
+    assertEquals((await send())!.status, 200);
+    assertEquals(saves(), 2);
+  });
+});
+
+async function openLog(h: Harness): Promise<string> {
+  const open = await h.plane.handle(
+    request("/data/writers", {
+      method: "POST",
+      body: JSON.stringify({ specName: "log", name: "log" }),
+    }),
+  );
+  return (await open!.json()).writerId;
+}
+
+Deno.test("DataPlane: an upload reports its progress, and its saved file after the reply is gone (swamp-club#6430)", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const writerId = await openLog(h);
+    const state = async () =>
+      await (await h.plane.handle(request(`/data/writers/${writerId}`)))!
+        .json();
+    assertEquals(await state(), { state: "unknown", receivedBytes: 0 });
+    const source = new TransformStream<Uint8Array, Uint8Array>();
+    const input = source.writable.getWriter();
+    const upload = h.plane.handle(
+      request(`/data/writers/${writerId}/content`, {
+        method: "POST",
+        body: source.readable,
+      }),
+    );
+    await input.write(new Uint8Array(5));
+    assertEquals((await state()).receivedBytes, 5);
+    await input.close();
+    const handle = await (await upload)!.json();
+    assertEquals(await state(), { state: "saved", receivedBytes: 5, handle });
+  });
+});
+
+Deno.test("DataPlane: a discarded upload saves nothing, even if its bytes land later (swamp-club#6430)", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const discard = async (writerId: string) =>
+      await (await h.plane.handle(
+        request(`/data/writers/${writerId}`, { method: "DELETE" }),
+      ))!.json();
+
+    const cutOff = await openLog(h);
+    const source = new TransformStream<Uint8Array, Uint8Array>();
+    const upload = h.plane.handle(
+      request(`/data/writers/${cutOff}/content`, {
+        method: "POST",
+        body: source.readable,
+      }),
+    );
+    await source.writable.getWriter().write(new Uint8Array(5));
+    assertEquals((await discard(cutOff)).state, "failed");
+    assertEquals((await upload)!.status, 500);
+
+    const neverArrived = await openLog(h);
+    assertEquals((await discard(neverArrived)).state, "unknown");
+    const late = await h.plane.handle(
+      request(`/data/writers/${neverArrived}/content`, {
+        method: "POST",
+        body: "late",
+      }),
+    );
+    assertEquals(late!.status, 404);
+    assertEquals(h.plane.openWriterCount, 0);
+    assertEquals(h.stored.size, 0);
+  });
+});
+
+Deno.test("DataPlane: a source run's credential opens its own bundle and config, and nothing once the run is closed", async () => {
+  const sourceRuns = new SourceRuns();
+  const run = sourceRuns.open({
+    worker: "w1",
+    channel: channelPair().serve,
+    bundleFingerprint: "own",
+    config: { config: { password: "zq" }, secrets: ["zq"] },
+    emit: () => Promise.resolve(),
+  });
+  await withHarness(async (h) => {
+    h.bundles.register("own", { js: "export {}" });
+    h.bundles.register("other", { js: "export {}" });
+    // a dispatch of the same worker must lend the source nothing
+    h.dispatches.register(activeDispatch());
+    const ask = (method: string, path: string, credential = run.credential) =>
+      h.plane.handle(request(path, { method, credential }));
+
+    const config = await ask("POST", "/data/source-config");
+    assertEquals(config?.headers.get("cache-control"), "no-store");
+    assertEquals(await config?.json(), {
+      config: { password: "zq" },
+      secrets: ["zq"],
+    });
+    assertEquals((await ask("GET", "/bundle/own"))?.status, 200);
+    for (
+      const [method, path] of [
+        ["GET", "/bundle/other"],
+        ["GET", "/data/source-config"],
+        ["POST", "/data/query"],
+        ["POST", "/data/writers"],
+        ["GET", "/data/x/y/z/1"],
+      ]
+    ) {
+      assertEquals((await ask(method, path))?.status, 403, path);
+    }
+    assertEquals(
+      (await ask("POST", "/data/source-config", "good-credential"))?.status,
+      404,
+    );
+    sourceRuns.close(run);
+    assertEquals((await ask("POST", "/data/source-config"))?.status, 401);
+  }, { sourceRuns });
 });

@@ -43,6 +43,8 @@ export interface OutputSummary {
    * outside the record, so retention has only the record to remove.
    */
   readonly errorMessage?: string;
+  /** a lifecycle refusal's code; other failures have none */
+  readonly errorCode?: string;
 }
 
 export interface OutputSummaryData {
@@ -56,6 +58,7 @@ export interface OutputSummaryData {
   workflowId?: string;
   workflowRunId?: string;
   stepName?: string;
+  errorCode?: string;
 }
 
 const STATUSES: ReadonlySet<string> = new Set(ExecutionStatuses);
@@ -65,6 +68,7 @@ export function outputSummaryOf(output: ModelOutput): OutputSummary {
   const { triggeredBy, workflowId, workflowRunId, stepName } =
     output.provenance;
   const errorMessage = output.error?.message;
+  const errorCode = output.error?.code;
   return {
     id: output.id,
     definitionId: output.definitionId,
@@ -81,6 +85,7 @@ export function outputSummaryOf(output: ModelOutput): OutputSummary {
       ...(stepName !== undefined ? { stepName } : {}),
     },
     ...(errorMessage !== undefined ? { errorMessage } : {}),
+    ...(errorCode !== undefined ? { errorCode } : {}),
   };
 }
 
@@ -104,6 +109,9 @@ export function outputSummaryToData(summary: OutputSummary): OutputSummaryData {
     ...(summary.provenance.stepName !== undefined
       ? { stepName: summary.provenance.stepName }
       : {}),
+    ...(summary.errorCode !== undefined
+      ? { errorCode: summary.errorCode }
+      : {}),
   };
 }
 
@@ -126,14 +134,14 @@ export function outputSummaryFromData(
   if (data === null || typeof data !== "object") return undefined;
   const row = data as Record<string, unknown>;
   const { id, definitionId, methodName, status, startedAt, durationMs } = row;
-  const { triggeredBy, workflowId, workflowRunId, stepName } = row;
+  const { triggeredBy, workflowId, workflowRunId, stepName, errorCode } = row;
   if (
     !isNonEmptyString(id) || !isNonEmptyString(definitionId) ||
     !isNonEmptyString(methodName) || typeof status !== "string" ||
     !STATUSES.has(status) || typeof startedAt !== "string" ||
     typeof triggeredBy !== "string" || !TRIGGERS.has(triggeredBy) ||
     !isOptionalString(workflowId) || !isOptionalString(workflowRunId) ||
-    !isOptionalString(stepName)
+    !isOptionalString(stepName) || !isOptionalString(errorCode)
   ) {
     return undefined;
   }
@@ -160,5 +168,6 @@ export function outputSummaryFromData(
       ...(workflowRunId !== undefined ? { workflowRunId } : {}),
       ...(stepName !== undefined ? { stepName } : {}),
     },
+    ...(errorCode !== undefined ? { errorCode } : {}),
   };
 }

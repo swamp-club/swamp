@@ -25,6 +25,9 @@ export const SWAMP_MARKER_FILE = ".swamp.yaml";
 
 export const SWAMP_SOURCES_FILE = ".swamp-sources.yaml";
 
+/** the extension-workflows folder when neither the env nor .swamp.yaml names one */
+export const DEFAULT_WORKFLOWS_DIR = "extensions/workflows";
+
 export const SWAMP_CUSTOM_TOOLS_FILE = ".swamp-custom-tools.yaml";
 
 export const SWAMP_SUBDIRS = {
@@ -47,6 +50,8 @@ export const SWAMP_SUBDIRS = {
   datastoreBundles: "datastore-bundles",
   reportBundles: "report-bundles",
   webhookBundles: "webhook-bundles",
+  auditSinkBundles: "audit-sink-bundles",
+  eventSourceBundles: "event-source-bundles",
   autoDefinitions: "auto-definitions",
   audit: "audit",
   resources: "resources",
@@ -56,6 +61,8 @@ export const SWAMP_SUBDIRS = {
   pulledDatastores: "pulled-extensions/datastores",
   pulledReports: "pulled-extensions/reports",
   pulledWebhooks: "pulled-extensions/webhooks",
+  pulledAuditSinks: "pulled-extensions/auditSinks",
+  pulledEventSources: "pulled-extensions/eventSources",
   pulledSkills: "pulled-extensions/skills",
 } as const;
 
@@ -67,6 +74,8 @@ const BUNDLE_ARTIFACT_PREFIXES: readonly string[] = [
   SWAMP_SUBDIRS.datastoreBundles,
   SWAMP_SUBDIRS.reportBundles,
   SWAMP_SUBDIRS.webhookBundles,
+  SWAMP_SUBDIRS.auditSinkBundles,
+  SWAMP_SUBDIRS.eventSourceBundles,
 ].map((subdir) => `.swamp/${subdir}/`);
 
 export function isBundleArtifactPath(relPath: string): boolean {
@@ -265,6 +274,8 @@ export const EXTENSION_BUNDLE_KINDS = [
   { sourceKind: "datastores", bundleKind: "datastore-bundles" },
   { sourceKind: "reports", bundleKind: "report-bundles" },
   { sourceKind: "webhooks", bundleKind: "webhook-bundles" },
+  { sourceKind: "auditSinks", bundleKind: "audit-sink-bundles" },
+  { sourceKind: "eventSources", bundleKind: "event-source-bundles" },
 ] as const;
 
 export interface ExtensionBundleRoot {

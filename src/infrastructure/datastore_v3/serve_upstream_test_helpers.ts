@@ -40,8 +40,10 @@ import {
 } from "./serve_datastore_client.ts";
 import {
   ServeChunksMissingError,
+  ServeCommitMayLandError,
   ServeCommitRejectedError,
   ServeCommitsCompactedError,
+  ServePartitionUnreadableError,
   ServeReplyTooLargeError,
   ServeStaleSeqError,
   ServeUnreachableError,
@@ -78,7 +80,9 @@ export type PostFault =
   | { readonly kind: "maybe" }
   | { readonly kind: "collect"; readonly hashes: readonly string[] }
   /** serve's 503: in flight, a forwarded commit landed before the refusal */
-  | { readonly kind: "not-leader"; readonly inFlight: boolean };
+  | { readonly kind: "not-leader"; readonly inFlight: boolean }
+  /** landed, or found landed on a re-send, then not confirmed as replicated */
+  | { readonly kind: "may-land" };
 
 type Client = Pick<
   ServeDatastoreClient,
@@ -101,6 +105,8 @@ export class FakeServe implements Client {
   readonly hidden = new Set<string>();
   readonly chunks = new Map<string, Uint8Array>();
   feedPageSize = FAKE_SERVE_MAX_PAGE;
+  /** how many commits a bounded partition page after a seq holds; at least 1 */
+  boundedPageCommits: ((after: number) => number) | undefined;
   readonly requests = {
     changes: 0,
     partitionCommits: 0,
@@ -127,6 +133,9 @@ export class FakeServe implements Client {
   readonly postFaults: PostFault[] = [];
   /** answers every commit that carries chunks with this, as a bucket write failing at serve does */
   failsCarried: Error | undefined;
+  failsPuts: Error | undefined;
+  /** chunk uploads that succeed before failsPuts answers them */
+  failsPutsAfter = 0;
   beforePost: (() => Promise<void>) | undefined;
   leaseLost: ((lease: string | undefined) => boolean) | undefined;
   changesFault: Error | undefined;
@@ -288,6 +297,7 @@ export class FakeServe implements Client {
     signal: AbortSignal,
     limit?: number,
     held?: number,
+    bounded?: boolean,
   ): Promise<PartitionCommitsPage> {
     this.requests.partitionCommits++;
     this.partitionReads.push({
@@ -312,7 +322,11 @@ export class FakeServe implements Client {
     const key = partition.toString();
     if (this.unreadablePartitions.has(key)) {
       return Promise.reject(
-        new ServeUpstreamError(404, "not_found", "No such partition"),
+        new ServePartitionUnreadableError(
+          "not_found",
+          key,
+          "No such partition",
+        ),
       );
     }
     const compacted = this.compactedThrough.get(key) ?? 0;
@@ -325,12 +339,21 @@ export class FakeServe implements Client {
         ),
       );
     }
-    const max = Math.min(limit ?? FAKE_SERVE_MAX_PAGE, FAKE_SERVE_MAX_PAGE);
+    const asked = Math.min(limit ?? FAKE_SERVE_MAX_PAGE, FAKE_SERVE_MAX_PAGE);
+    const max = bounded === true && this.boundedPageCommits !== undefined
+      ? Math.min(asked, this.boundedPageCommits(after))
+      : asked;
     const log = this.#log(partition.toString());
     const commits = log.slice(after, after + max)
       .filter((entry) => this.#visible(entry))
       .map((entry) => entry.json);
-    return Promise.resolve({ head: log.length, commits });
+    return Promise.resolve({
+      head: log.length,
+      commits,
+      ...(max < asked && after + max < log.length
+        ? { through: after + max }
+        : {}),
+    });
   }
 
   /** takes POST commits, as a serve with the commit-batch feature does */
@@ -415,7 +438,10 @@ export class FakeServe implements Client {
     const key = partition.toString();
     const log = this.#log(key);
     const landed = log.find((entry) => entry.txnId === envelope.txnId);
-    if (landed !== undefined) return { seq: landed.seq, duplicate: true };
+    if (landed !== undefined) {
+      if (fault?.kind === "may-land") throw mayLand(landed.seq);
+      return { seq: landed.seq, duplicate: true };
+    }
     if (envelope.expectedSeq !== log.length) {
       throw new ServeStaleSeqError(log.length, "stale seq");
     }
@@ -433,6 +459,7 @@ export class FakeServe implements Client {
       json,
     });
     if (fault?.kind === "maybe") throw this.#unreachable("maybe");
+    if (fault?.kind === "may-land") throw mayLand(commit.seq);
     if (fault?.kind === "not-leader") {
       throw new ServeNotLeaderError(undefined, false, true);
     }
@@ -469,6 +496,12 @@ export class FakeServe implements Client {
   ): Promise<{ sha256: string; size: number }> {
     this.requests.putChunk++;
     signal.throwIfAborted();
+    if (
+      this.failsPuts !== undefined &&
+      this.requests.putChunk > this.failsPutsAfter
+    ) {
+      return Promise.reject(this.failsPuts);
+    }
     this.uploads.push({ sha256, partition: partition?.toString() });
     this.chunks.set(sha256, bytes);
     return Promise.resolve({ sha256, size: bytes.byteLength });
@@ -557,4 +590,12 @@ export async function removeTempDir(dir: string): Promise<void> {
   } else {
     await Deno.remove(dir, { recursive: true });
   }
+}
+
+function mayLand(seq: number): ServeCommitMayLandError {
+  return new ServeCommitMayLandError(
+    seq,
+    "datastore_v3_replication_unconfirmed",
+    "the replicated state could not be published",
+  );
 }

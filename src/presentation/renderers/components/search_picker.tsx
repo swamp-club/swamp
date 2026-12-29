@@ -19,9 +19,11 @@
 
 // deno-lint-ignore verbatim-module-syntax
 import React, { useCallback, useMemo, useRef, useState } from "react";
-import { Box, render, Text, useApp, useInput } from "ink";
+import { Box, Text, useApp, useInput } from "ink";
+import { writeOutput } from "../../../infrastructure/logging/logger.ts";
 import { Fzf, type FzfResultItem } from "fzf";
-import { suppressInkTtyErrors } from "../../output/ink_lifecycle.ts";
+import { runInkPrompt } from "../../output/ink_lifecycle.ts";
+import { fitSimilarDivider, type PickerMatch } from "./picker_match.ts";
 
 const CURSOR = "\u258F";
 import {
@@ -34,7 +36,7 @@ import { computePickerLayout } from "./picker_layout.ts";
 import type { ActionDef } from "./help_bar.tsx";
 import { HelpBar } from "./help_bar.tsx";
 import { ResultsList } from "./results_list.tsx";
-import { PreviewPane } from "./preview_pane.tsx";
+import { previewHeaderRowCount, PreviewPane } from "./preview_pane.tsx";
 import { BorderedSplitLayout, StackedLayout } from "./picker_borders.tsx";
 
 /**
@@ -45,6 +47,8 @@ export interface SearchPickerProps<T, D = T> {
   items: T[];
   initialQuery: string;
   selector: (item: T) => string;
+  /** replaces the fuzzy match over `selector`; similar rows follow a divider */
+  match?: (items: T[], query: string) => PickerMatch<T>;
   renderResultLine: (item: T) => React.ReactElement;
   renderPreview: (
     item: T,
@@ -53,6 +57,12 @@ export interface SearchPickerProps<T, D = T> {
     height: number,
   ) => React.ReactElement;
   renderScrollback: (item: T, detail: D | undefined) => string;
+  /** pinned rows (the element's children); `previewLineCount` excludes them */
+  renderPreviewHeader?: (
+    item: T,
+    detail: D | undefined,
+    width: number,
+  ) => React.ReactElement;
   /**
    * How many rows the preview renders at `width`, the width `renderPreview`
    * is given. Sets how far the preview scrolls; without it the scrollback's
@@ -66,6 +76,7 @@ export interface SearchPickerProps<T, D = T> {
   emptyHint?: (query: string) => React.ReactElement | undefined;
   actions?: ActionDef[];
   initialIndex?: number;
+  legend?: string;
   onSelect: (item: T, scrollback: string, action?: string) => void;
   onCancel: () => void;
 }
@@ -77,9 +88,11 @@ export function SearchPicker<T, D = T>(
     items,
     initialQuery,
     selector,
+    match,
     renderResultLine,
     renderPreview,
     renderScrollback,
+    renderPreviewHeader,
     previewLineCount,
     fetchPreview,
     previewKeyFn,
@@ -88,6 +101,7 @@ export function SearchPicker<T, D = T>(
     emptyHint,
     actions,
     initialIndex,
+    legend,
     onSelect,
     onCancel,
   } = props;
@@ -105,17 +119,38 @@ export function SearchPicker<T, D = T>(
     return new FzfCtor(items, { selector });
   }, [items, selector]);
 
-  const results: FzfResultItem<T>[] = fzf.find(query);
+  const { results, matchCount } = useMemo(() => {
+    if (!match) {
+      const rows = fzf.find(query).map((r) => r.item);
+      return { results: rows, matchCount: rows.length };
+    }
+    const { matches, similar } = match(items, query);
+    return { results: [...matches, ...similar], matchCount: matches.length };
+  }, [fzf, match, items, query]);
+  const similarCount = results.length - matchCount;
+  const similarStart = similarCount > 0 ? matchCount : undefined;
+  const countText = `${matchCount} / ${items.length}`;
+  const similarText = similarCount > 0 ? ` (+${similarCount} similar)` : "";
 
-  const {
+  const { selectedIndex, setSelectedIndex, scrollOffset: listOffset } =
+    useScrollableList(results, layout.resultsHeight, [query], initialIndex);
+  const listWindow = fitSimilarDivider(
+    listOffset,
+    layout.resultsHeight,
+    results.length,
     selectedIndex,
-    setSelectedIndex,
-    visibleItems: visibleResults,
-    scrollMetrics,
-  } = useScrollableList(results, layout.resultsHeight, [query], initialIndex);
+    similarStart,
+  );
+  const visibleResults = results.slice(listWindow.start, listWindow.end);
+  const scrollMetrics = {
+    hasMoreAbove: listWindow.start > 0,
+    hasMoreBelow: listWindow.end < results.length,
+    moreAboveCount: listWindow.start,
+    moreBelowCount: results.length - listWindow.end,
+  };
 
   const highlightedItem = results.length > 0 && selectedIndex < results.length
-    ? results[selectedIndex].item
+    ? results[selectedIndex]
     : undefined;
 
   const { detail } = usePreviewFetch(
@@ -142,10 +177,21 @@ export function SearchPicker<T, D = T>(
       layout.previewWidth,
     ],
   );
-  const previewContentHeight = Math.max(layout.previewHeight, contentLines);
+  const previewHeader = useMemo(
+    () =>
+      highlightedItem && renderPreviewHeader
+        ? renderPreviewHeader(highlightedItem, detail, layout.previewWidth)
+        : undefined,
+    [highlightedItem, detail, renderPreviewHeader, layout.previewWidth],
+  );
+  // derived in this render with the header the pane draws, so a key handled
+  // against this frame scrolls the body it shows
+  const previewBodyHeight = layout.previewHeight -
+    previewHeaderRowCount(previewHeader, layout.previewHeight);
+  const previewContentHeight = Math.max(previewBodyHeight, contentLines);
   const { scrollOffset, scrollUp, scrollDown } = usePreviewScroll(
     previewContentHeight,
-    layout.previewHeight,
+    previewBodyHeight,
     highlightedItem,
   );
 
@@ -159,7 +205,7 @@ export function SearchPicker<T, D = T>(
     (action?: string) => {
       const { results, selectedIndex, detail } = latest.current;
       if (results.length > 0 && selectedIndex < results.length) {
-        const selected = results[selectedIndex].item;
+        const selected = results[selectedIndex];
         const scrollbackText = renderScrollback(selected, detail);
         exit();
         onSelect(selected, scrollbackText, action);
@@ -238,7 +284,8 @@ export function SearchPicker<T, D = T>(
         <Text color="gray">{CURSOR}</Text>
       </Box>
       <Text dimColor>
-        {results.length} / {items.length}
+        {countText}
+        {similarText}
       </Text>
     </Box>
   );
@@ -252,11 +299,13 @@ export function SearchPicker<T, D = T>(
     )
     : (
       <ResultsList
-        visibleItems={visibleResults.map((r) => r.item)}
+        visibleItems={visibleResults}
         selectedIndex={selectedIndex}
         scrollMetrics={scrollMetrics}
         renderLine={renderResultLine}
         width={layout.resultsWidth}
+        dividerAt={listWindow.dividerAt}
+        similarStart={similarStart}
       />
     );
 
@@ -268,12 +317,15 @@ export function SearchPicker<T, D = T>(
         width={layout.previewWidth}
         height={layout.previewHeight}
         scrollOffset={scrollOffset}
+        header={previewHeader}
         renderPreview={renderPreview}
       />
     )
     : null;
 
-  const helpContent = <HelpBar hasPreview={hasPreview} actions={actions} />;
+  const helpContent = (
+    <HelpBar hasPreview={hasPreview} actions={actions} legend={legend} />
+  );
 
   if (layout.tier === "bordered-split") {
     return (
@@ -321,7 +373,8 @@ export function SearchPicker<T, D = T>(
         {/* Results count */}
         <Box marginTop={1}>
           <Text dimColor>
-            {results.length} / {items.length} {itemLabel}
+            {countText} {itemLabel}
+            {similarText}
           </Text>
         </Box>
 
@@ -360,7 +413,8 @@ export function SearchPicker<T, D = T>(
       {/* Results count */}
       <Box marginTop={1}>
         <Text dimColor>
-          {results.length} / {items.length} {itemLabel}
+          {countText} {itemLabel}
+          {similarText}
         </Text>
       </Box>
 
@@ -399,6 +453,11 @@ export async function renderInteractivePicker<T, D = T>(
   renderScrollback: (item: T, detail: D | undefined) => string,
   itemLabel: string,
   options?: {
+    renderPreviewHeader?: (
+      item: T,
+      detail: D | undefined,
+      width: number,
+    ) => React.ReactElement;
     previewLineCount?: (
       item: T,
       detail: D | undefined,
@@ -410,8 +469,16 @@ export async function renderInteractivePicker<T, D = T>(
     emptyHint?: (query: string) => React.ReactElement | undefined;
     actions?: ActionDef[];
     initialIndex?: number;
+    match?: (items: T[], query: string) => PickerMatch<T>;
+    legend?: string;
+    /** printed instead of opening an empty picker when nothing was searched */
+    noneYet?: readonly string[];
   },
 ): Promise<PickerResult<T> | undefined> {
+  if (items.length === 0 && !initialQuery && options?.noneYet) {
+    for (const line of options.noneYet) writeOutput(line);
+    return undefined;
+  }
   let pendingScrollback: string | undefined;
   const isTTY = Deno.stdout.isTerminal();
 
@@ -421,43 +488,37 @@ export async function renderInteractivePicker<T, D = T>(
     Deno.stdout.writeSync(new TextEncoder().encode("\x1b[?1049h"));
   }
 
-  const result = await new Promise<PickerResult<T> | undefined>((resolve) => {
-    const cleanupTty = suppressInkTtyErrors();
-    const { waitUntilExit } = render(
-      <SearchPicker
-        items={items}
-        initialQuery={initialQuery}
-        selector={selector}
-        renderResultLine={renderResultLine}
-        renderPreview={renderPreview}
-        renderScrollback={renderScrollback}
-        previewLineCount={options?.previewLineCount}
-        fetchPreview={options?.fetchPreview}
-        previewKeyFn={options?.previewKeyFn}
-        itemLabel={itemLabel}
-        commandName={options?.commandName}
-        emptyHint={options?.emptyHint}
-        actions={options?.actions}
-        initialIndex={options?.initialIndex}
-        onSelect={(item, scrollback, action) => {
-          // Only print scrollback for default select (Enter), not action keys
-          if (!action) {
-            pendingScrollback = scrollback;
-          }
-          resolve({ item, action });
-        }}
-        onCancel={() => {
-          resolve(undefined);
-        }}
-      />,
-    );
-    waitUntilExit().then(() => {
-      cleanupTty();
-    }).catch(() => {
-      cleanupTty();
-      resolve(undefined);
-    });
-  });
+  const result = await runInkPrompt<PickerResult<T>>((settle) => (
+    <SearchPicker
+      items={items}
+      initialQuery={initialQuery}
+      selector={selector}
+      match={options?.match}
+      renderResultLine={renderResultLine}
+      renderPreview={renderPreview}
+      renderScrollback={renderScrollback}
+      renderPreviewHeader={options?.renderPreviewHeader}
+      previewLineCount={options?.previewLineCount}
+      fetchPreview={options?.fetchPreview}
+      previewKeyFn={options?.previewKeyFn}
+      itemLabel={itemLabel}
+      commandName={options?.commandName}
+      emptyHint={options?.emptyHint}
+      actions={options?.actions}
+      initialIndex={options?.initialIndex}
+      legend={options?.legend}
+      onSelect={(item, scrollback, action) => {
+        // Only print scrollback for default select (Enter), not action keys
+        if (!action) {
+          pendingScrollback = scrollback;
+        }
+        settle({ item, action });
+      }}
+      onCancel={() => {
+        settle(undefined);
+      }}
+    />
+  ));
 
   if (isTTY) {
     Deno.stdout.writeSync(new TextEncoder().encode("\x1b[?1049l"));

@@ -1,21 +1,63 @@
 # Swamp Extension
 
-Create TypeScript extensions that swamp loads at startup. Five extension types
+Create TypeScript extensions that swamp loads at startup. The extension types
 share the same workflow: implement an interface, register in a manifest, publish
 via the [extension-publish guide](../extension-publish/guide.md).
 
 ## Determine Extension Type
 
-| User intent                                     | Type      | Export                   | Location                         |
-| ----------------------------------------------- | --------- | ------------------------ | -------------------------------- |
-| New data source, API integration, automation    | Behavior  | `export const behavior`  | `extensions/behaviors/*.ts`      |
-| Custom secret backend (HashiCorp Vault, 1P, …)  | Vault     | `export const vault`     | `extensions/vaults/*/mod.ts`     |
-| Custom storage backend (GCS, DB, …)             | Datastore | `export const datastore` | `extensions/datastores/*/mod.ts` |
-| Repeatable analysis of behavior/workflow output | Report    | `export const report`    | `extensions/reports/*.ts`        |
-| Custom `swamp serve` webhook auth/response      | Webhook   | `export const webhook`   | `extensions/webhooks/*.ts`       |
+| User intent                                     | Type         | Export                     | Location                         |
+| ----------------------------------------------- | ------------ | -------------------------- | -------------------------------- |
+| New data source, API integration, automation    | Behavior     | `export const behavior`    | `extensions/behaviors/*.ts`      |
+| Custom secret backend (HashiCorp Vault, 1P, …)  | Vault        | `export const vault`       | `extensions/vaults/*/mod.ts`     |
+| Custom storage backend (GCS, DB, …)             | Datastore    | `export const datastore`   | `extensions/datastores/*/mod.ts` |
+| Repeatable analysis of behavior/workflow output | Report       | `export const report`      | `extensions/reports/*.ts`        |
+| Custom `swamp serve` webhook auth/response      | Webhook      | `export const webhook`     | `extensions/webhooks/*.ts`       |
+| Send `swamp serve` audit events to a SIEM/queue | Audit sink   | `export const auditSink`   | `extensions/auditSinks/*.ts`     |
+| Watch an external system and emit its events    | Event source | `export const eventSource` | `extensions/eventSources/*.ts`   |
 
 For webhook extensions, read
-[references/webhook/api.md](references/webhook/api.md).
+[references/webhook/api.md](references/webhook/api.md). For audit sinks, read
+[references/audit-sink/api.md](references/audit-sink/api.md). For event sources,
+read [references/event-source/api.md](references/event-source/api.md); serve
+runs the ones listed under `event-sources` in `serve.yaml`.
+
+## Add a Method to a Behavior Type You Already Have
+
+For a type you did not write (built in, or pulled from the registry), add the
+method with `export const extension` in a new file under
+`extensions/behaviors/`. For a behavior your repo wrote, you can also add the
+method to its own source.
+
+```typescript
+// extensions/behaviors/orders_cancel.ts
+import { z } from "npm:zod@4";
+
+export const extension = {
+  type: "@myorg/orders", // the existing type
+  methods: [{ // an array of method maps
+    cancel: {
+      description: "Cancel an order",
+      arguments: z.object({ orderId: z.string() }),
+      execute: async (args, context) => {
+        const handle = await context.writeResource("order", args.orderId, {
+          orderId: args.orderId,
+          state: "cancelled",
+        });
+        return { dataHandles: [handle] };
+      },
+    },
+  }],
+};
+```
+
+- `writeResource` needs a resource spec the type already declares, or one this
+  extension adds under `resources` (same shape as a behavior's `resources`).
+- A method name the base type already has is ignored: the base always wins.
+- Check it loaded: `swamp behavior type describe <type> --compact --json` lists
+  the new method.
+- More examples (several methods, custom resources):
+  [references/model/examples.md](references/model/examples.md#extending-existing-behavior-types).
 
 ## Behavior and model spellings
 
@@ -58,10 +100,11 @@ so existing extensions need no change.
    ```
 
    Available filters: `--content-type` (models, workflows, vaults, datastores,
-   reports), `--label`, `--collective`, and `--platform` — an OS/architecture id
-   such as `linux-x86_64` or `darwin-aarch64`, not a cloud provider. Add
-   `--platform` only when the host's platform matters: it drops extensions that
-   declare no platforms. Prefer `@swamp/*` official extensions first.
+   reports, webhooks, audit-sinks, event-sources, skills, apps), `--label`,
+   `--collective`, and `--platform` — an OS/architecture id such as
+   `linux-x86_64` or `darwin-aarch64`, not a cloud provider. Add `--platform`
+   only when the host's platform matters: it drops extensions that declare no
+   platforms. Prefer `@swamp/*` official extensions first.
 
 2. **Inspect before pulling.** Once you find a candidate, check its types and
    methods with `extension info` — don't pull until you confirm it has what you
@@ -75,9 +118,9 @@ so existing extensions need no change.
    its methods and arguments, plus workflows, vaults, and other content. If the
    type you need isn't listed, don't pull — move to step 5. Method lists are
    read from source at push time and can be incomplete (versions pushed by older
-   CLIs, methods merged in by spread), so if the type matches but a method seems
-   missing, pull and confirm with `swamp behavior type describe <type> --json`
-   before ruling it out.
+   CLIs, or methods and arguments built by code push cannot read), so if the
+   type matches but a method seems missing, pull and confirm with
+   `swamp behavior type describe <type> --json` before ruling it out.
 
 3. **Pull and use.** If the extension has the right type and method, install it:
    `swamp extension pull <package>`. Stop.
@@ -101,9 +144,23 @@ so existing extensions need no change.
 
 8. Only create a new extension if nothing fits.
 
+A behavior that only combines data your repo already holds (see
+[joins.md](../data/references/joins.md)) calls no external service: skip the
+registry search and write it.
+
+When the methods serve a workflow, write one method per stage (fetch, an LLM
+decision, an apply), not one method that fetches, prompts and posts in a loop:
+that hides each decision and makes stages impossible to retry or judge. Leave
+the order and the fan-out to the workflow; see
+[design.md](../workflow/references/design.md) for a worked example.
+
 Trusted collectives auto-resolve on first use. Only `@swamp/*` is trusted by
 default; trust others explicitly with `swamp extension trust add <collective>`
-(`swamp extension trust list` shows which).
+(`swamp extension trust list` shows which). Explicit pulls install from any
+collective unless `.swamp.yaml` sets `extensionInstallPolicy: trusted`; then a
+pull, install or update whose package or any dependency comes from an untrusted
+collective is refused before download, and the error names the
+`swamp extension trust add <collective>` fix. There is no bypass flag.
 
 Don't use `command/shell` when an extension type covers the operation. If
 `extension info` confirms no type or method exists for the operation,
@@ -122,13 +179,12 @@ Prefer `import { z } from "npm:zod@4";` in source files. A bare import such as
 `from "zod"` works only when the project's Deno config (`deno.json` or
 `deno.jsonc` imports, an `importMap` file, or a scope) resolves it to an `npm:`,
 `jsr:`, `node:` or URL specifier: push then writes the target Deno resolves in
-its place in the shipped source. The swamp-club scorer runs `deno doc --lint` in
-a hermetic sandbox that strips the repo's `deno.json` and writes its own with no
-imports map, so a bare import the config does not resolve fails at score time
-and raises the `bare-specifiers` warning. In a `package.json` project (no Deno
-config), push writes `npm:<name>@<installed version>` for each bare import of a
-registry dependency installed in `node_modules/`; any other bare import raises
-the warning.
+its place in the shipped source. The archive ships no `deno.json`, so a bare
+import the config does not resolve ships as written, nothing reading the
+published source can resolve it, and push raises the `bare-specifiers` warning.
+In a `package.json` project (no Deno config), push writes
+`npm:<name>@<installed version>` for each bare import of a registry dependency
+installed in `node_modules/`; any other bare import raises the warning.
 
 Bundled deno lives at `~/.swamp/deno/deno` (not on `PATH`) — invoke it by full
 path for type-checking, testing, and linting extension code. To discover the

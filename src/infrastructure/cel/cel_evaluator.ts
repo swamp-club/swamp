@@ -41,7 +41,8 @@ import {
   prepareCheckedVaultCalls,
   type VaultEvaluationScope,
 } from "./cel_vault_namespace.ts";
-import { coerceBigInts } from "./cel_coercion.ts";
+import { registerClockFunctions } from "../../domain/expressions/cel_clock.ts";
+import { coerceBigInts, coerceBigIntsShared } from "./cel_coercion.ts";
 import { composeDataName } from "../../domain/data/mod.ts";
 import type { NamespaceReader } from "../../domain/data/namespace.ts";
 import {
@@ -676,6 +677,12 @@ export class CelDataNamespace {
     return [];
   }
 
+  lifecycleState(modelName: string): unknown {
+    const fn = this.delegate["lifecycleState"];
+    if (typeof fn !== "function") return null;
+    return (fn as (m: string) => unknown)(modelName);
+  }
+
   findBySpec(modelName: string, specName: string): unknown {
     const fn = this.delegate["findBySpec"];
     if (typeof fn === "function") {
@@ -779,7 +786,7 @@ function registerArithmeticOverloads(env: Environment): void {
 }
 
 export { registerArithmeticOverloads };
-export { coerceBigInts };
+export { coerceBigInts, coerceBigIntsShared };
 
 export function createExtensionCelEnvironment(): Environment {
   const env = new Environment({
@@ -910,6 +917,7 @@ function buildInternalEnvironment(mode: SecretMode): Environment {
   // swamp expression with another service's template text:
   // `${{ inputs.env }} on ${{ literal('{{host.name}}') }}`.
   env.registerFunction(LITERAL_FUNCTION_SIGNATURE, literal);
+  registerClockFunctions(env);
 
   env.registerFunction(
     "CelFileNamespace.contents(string, string): dyn",
@@ -1060,6 +1068,12 @@ function buildInternalEnvironment(mode: SecretMode): Environment {
         receiver.findBySpec(modelName, specName),
         "data.findBySpec",
       ),
+  );
+
+  env.registerFunction(
+    "CelDataNamespace.lifecycleState(string): dyn",
+    (receiver: CelDataNamespace, modelName: string) =>
+      receiver.lifecycleState(modelName),
   );
 
   // data.query records are adapted like every other accessor's; a projection

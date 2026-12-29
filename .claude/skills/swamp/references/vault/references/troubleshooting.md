@@ -30,6 +30,26 @@
    swamp access token reveal <name>
    ```
 
+### "Vault ... exists, but its type ... is not available"
+
+**Code**: `vault_type_unavailable`
+
+The vault's config is fine; nothing that provides its type is loaded. Do not
+recreate the vault.
+
+1. Pull the extension: `swamp extension pull <extension>`
+2. Already installed: `swamp doctor extensions --json` shows why it did not load
+3. Untrusted collective: `swamp extension trust add <collective>`
+
+### "Vault ... exists, but its type ... could not load it"
+
+**Code**: `vault_load_failed`
+
+The type is loaded but its provider could not be built, usually because it
+refused this vault's config. The `reason` field in `--json` output and the
+logged warning say why; over `--server` only the server's log does. Repair it
+with `swamp vault edit <vault>`.
+
 ### "no vault is configured"
 
 **Symptom**:
@@ -197,7 +217,8 @@ swamp vault create @myorg/my-vault my-vault \
 
 **Solution**: A file under `vaults/<type>/<id>.yaml` was hand-edited into
 invalid YAML or lost required fields. Commands that list every vault fail until
-it is fixed. Open it by id and type, or replace it from stdin:
+it is fixed; vaults in other files keep working. Open it by id and type, or
+replace it from stdin:
 
 ```bash
 swamp vault edit <id> --type <type>
@@ -208,6 +229,14 @@ A stdin repair keeps the id from the file name and moves no secrets. If the
 vault had a different name before it broke, give it that name so its
 `local_encryption` secrets still match. Over `--server`, a repair needs `admin`
 on `access:*` plus `write` on the name.
+
+Until it is repaired, errors with code `vault_config_unreadable` mean either:
+
+- The named vault did not load and may be in that file. Do not recreate it. The
+  warning names the file, and so does `reason` in the `--json` errors of the
+  vault commands.
+- No vault was named and `defaultVault` is not loaded, so none is picked. Name
+  one (`vaultName` on the output), set `defaultVault` or repair the file.
 
 ### Expression Evaluation Errors
 

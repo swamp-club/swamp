@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { LifecycleDeclaration } from "../../domain/extensions/kind_adapter.ts";
 import { DatabaseSync } from "node:sqlite";
 import { dirname } from "@std/path";
 import { ensureDirSync } from "@std/fs";
@@ -92,7 +93,9 @@ export type ExtensionKind =
   | "vault"
   | "datastore"
   | "report"
-  | "webhook";
+  | "webhook"
+  | "auditSink"
+  | "eventSource";
 
 export interface OriginConflict {
   readonly type: string;
@@ -187,6 +190,71 @@ export interface ExtensionTypeRow {
    * name; the repository resolves it from the lockfile at read time
    */
   extension_version?: string;
+}
+
+/**
+ * another process opening the same old catalog may add the column first; its
+ * duplicate is not an error, anything else is. True when this call added it.
+ */
+export function addColumnUnlessPresent(db: DatabaseSync, sql: string): boolean {
+  try {
+    db.exec(sql);
+    return true;
+  } catch (error: unknown) {
+    if (
+      error instanceof Error && /duplicate column name/i.test(error.message)
+    ) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+export interface LifecycleDeclarationRow {
+  sourcePath: string;
+  type: string;
+  indexed: boolean;
+  sourceFingerprint: string;
+  /** undefined when not read at the row's current fingerprint */
+  declaration: LifecycleDeclaration | undefined;
+  /** whether the type's own lifecycle has timers; undefined as declaration is */
+  timers?: LifecycleDeclaration;
+}
+
+function isLifecycleDeclaration(value: string): value is LifecycleDeclaration {
+  return value === "declares" || value === "none" || value === "unknown";
+}
+
+/**
+ * the types a row declares a lifecycle for, and those no row answers for;
+ * a type with any unanswered row is unverified, so callers load it
+ */
+export function lifecycleDeclarationSets(
+  rows: readonly LifecycleDeclarationRow[],
+): { declaring: Set<string>; unverified: Set<string>; known: Set<string> } {
+  const declaring = new Set<string>();
+  const unverified = new Set<string>();
+  const known = new Set<string>();
+  for (const row of rows) {
+    known.add(row.type);
+    if (row.declaration === "declares") declaring.add(row.type);
+    else if (row.declaration !== "none") unverified.add(row.type);
+  }
+  for (const type of declaring) unverified.delete(type);
+  return { declaring, unverified, known };
+}
+
+/** a value no writer of this column produced reads as no listed types */
+function parseTargets(raw: string): string[] {
+  if (raw === "") return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((t): t is string => typeof t === "string")
+      : [];
+  } catch {
+    return [];
+  }
 }
 
 export class ExtensionCatalogStore {
@@ -376,36 +444,80 @@ export class ExtensionCatalogStore {
   }
 
   private addNewColumnsIfMissing(): void {
-    const probe = this.db.prepare(
-      "SELECT COUNT(*) AS cnt FROM pragma_table_info('bundle_types') WHERE name = ?",
+    // one statement per open, however many columns are checked
+    const columns = new Set(
+      (this.db.prepare("SELECT name FROM pragma_table_info('bundle_types')")
+        .all() as Array<{ name: string }>).map((row) => row.name),
     );
-    const hasColumn = (name: string): boolean => {
-      const row = probe.get(name) as { cnt: number } | undefined;
-      return (row?.cnt ?? 0) > 0;
-    };
+    const hasColumn = (name: string): boolean => columns.has(name);
+    const addColumn = (sql: string): boolean =>
+      addColumnUnlessPresent(this.db, sql);
     if (!hasColumn("source_fingerprint")) {
-      this.db.exec(
+      addColumn(
         "ALTER TABLE bundle_types ADD COLUMN source_fingerprint TEXT NOT NULL DEFAULT ''",
       );
     }
     if (!hasColumn("state")) {
-      this.db.exec(
+      addColumn(
         "ALTER TABLE bundle_types ADD COLUMN state TEXT NOT NULL DEFAULT 'Indexed'",
       );
     }
     if (!hasColumn("extension_name")) {
-      this.db.exec(
+      addColumn(
         "ALTER TABLE bundle_types ADD COLUMN extension_name TEXT NOT NULL DEFAULT ''",
       );
     }
     if (!hasColumn("extension_version")) {
-      this.db.exec(
+      addColumn(
         "ALTER TABLE bundle_types ADD COLUMN extension_version TEXT NOT NULL DEFAULT ''",
       );
     }
     if (!hasColumn("last_error")) {
-      this.db.exec(
+      addColumn(
         "ALTER TABLE bundle_types ADD COLUMN last_error TEXT NOT NULL DEFAULT ''",
+      );
+    }
+    // upsert never names these, so an older binary's writes leave them alone;
+    // the flag is trusted only while lifecycle_fingerprint is source_fingerprint
+    if (!hasColumn("attaches_lifecycle")) {
+      addColumn(
+        "ALTER TABLE bundle_types ADD COLUMN attaches_lifecycle INTEGER NOT NULL DEFAULT 0",
+      );
+    }
+    if (!hasColumn("lifecycle_fingerprint")) {
+      addColumn(
+        "ALTER TABLE bundle_types ADD COLUMN lifecycle_fingerprint TEXT NOT NULL DEFAULT ''",
+      );
+    }
+    if (!hasColumn("lifecycle_targets")) {
+      const added = addColumn(
+        "ALTER TABLE bundle_types ADD COLUMN lifecycle_targets TEXT NOT NULL DEFAULT ''",
+      );
+      // flags read before this column have no targets, so each is read again
+      if (added) {
+        this.db.exec("UPDATE bundle_types SET lifecycle_fingerprint = ''");
+      }
+    }
+    // its own fingerprint, so a binary that never writes the declaration
+    // cannot make a stale one look current; empty means never read
+    if (!hasColumn("declares_lifecycle")) {
+      addColumn(
+        "ALTER TABLE bundle_types ADD COLUMN declares_lifecycle TEXT NOT NULL DEFAULT ''",
+      );
+    }
+    if (!hasColumn("lifecycle_declaration_fingerprint")) {
+      addColumn(
+        "ALTER TABLE bundle_types ADD COLUMN lifecycle_declaration_fingerprint TEXT NOT NULL DEFAULT ''",
+      );
+    }
+    if (!hasColumn("declares_timers")) {
+      addColumn(
+        "ALTER TABLE bundle_types ADD COLUMN declares_timers TEXT NOT NULL DEFAULT ''",
+      );
+    }
+    if (!hasColumn("timers_declaration_fingerprint")) {
+      addColumn(
+        "ALTER TABLE bundle_types ADD COLUMN timers_declaration_fingerprint TEXT NOT NULL DEFAULT ''",
       );
     }
     // a catalog written by an earlier binary has source_modules without the
@@ -1193,10 +1305,13 @@ export class ExtensionCatalogStore {
       this.db.exec("ROLLBACK");
       throw error;
     }
-    logger
-      .info`Removed ${undeclared.length} extension catalog ${
-      undeclared.length === 1 ? "entry" : "entries"
-    } for types named only in strings or comments`;
+    if (undeclared.length === 1) {
+      logger
+        .info`Removed 1 extension catalog entry for types named only in strings or comments`;
+    } else {
+      logger
+        .info`Removed ${undeclared.length} extension catalog entries for types named only in strings or comments`;
+    }
     return undeclared.length;
   }
 
@@ -1499,6 +1614,160 @@ export class ExtensionCatalogStore {
     ).get(bundlePath) !== undefined;
   }
 
+  /** each row's lifecycle flag and the source fingerprint it was read at */
+  lifecycleAttachmentFlags(
+    kind: ExtensionKind,
+  ): Map<string, { attaches: boolean; fingerprint: string }> {
+    const rows = this.db.prepare(
+      `SELECT source_path, attaches_lifecycle, lifecycle_fingerprint
+         FROM bundle_types WHERE kind = ?`,
+    ).all(kind) as Array<{
+      source_path: string;
+      attaches_lifecycle: number;
+      lifecycle_fingerprint: string;
+    }>;
+    return new Map(rows.map((row) => [row.source_path, {
+      attaches: row.attaches_lifecycle === 1,
+      fingerprint: row.lifecycle_fingerprint,
+    }]));
+  }
+
+  /** the types each row's lifecycle lists, read at the same fingerprint as its flag */
+  lifecycleAttachmentTargets(kind: ExtensionKind): Map<string, string[]> {
+    const rows = this.db.prepare(
+      "SELECT source_path, lifecycle_targets FROM bundle_types WHERE kind = ?",
+    ).all(kind) as Array<{ source_path: string; lifecycle_targets: string }>;
+    return new Map(
+      rows.map((row) => [row.source_path, parseTargets(row.lifecycle_targets)]),
+    );
+  }
+
+  /** in one read, across kinds; source_path is the key */
+  lifecycleAttachments(): Map<
+    string,
+    { attaches: boolean; fingerprint: string; targets: string[] }
+  > {
+    return this.lifecycleCatalogState().attachments;
+  }
+
+  /** every row's attachment flag, and each typed model row's declaration, in one read */
+  lifecycleCatalogState(): {
+    attachments: Map<
+      string,
+      { attaches: boolean; fingerprint: string; targets: string[] }
+    >;
+    declarations: LifecycleDeclarationRow[];
+  } {
+    const rows = this.db.prepare(
+      `SELECT source_path, attaches_lifecycle, lifecycle_fingerprint,
+              lifecycle_targets, kind, state, type_normalized,
+              source_fingerprint, declares_lifecycle,
+              lifecycle_declaration_fingerprint, declares_timers,
+              timers_declaration_fingerprint
+         FROM bundle_types`,
+    ).all() as Array<{
+      source_path: string;
+      attaches_lifecycle: number;
+      lifecycle_fingerprint: string;
+      lifecycle_targets: string;
+      kind: string;
+      state: string;
+      type_normalized: string;
+      source_fingerprint: string;
+      declares_lifecycle: string;
+      lifecycle_declaration_fingerprint: string;
+      declares_timers: string;
+      timers_declaration_fingerprint: string;
+    }>;
+    return {
+      attachments: new Map(rows.map((row) => [row.source_path, {
+        attaches: row.attaches_lifecycle === 1,
+        fingerprint: row.lifecycle_fingerprint,
+        targets: parseTargets(row.lifecycle_targets),
+      }])),
+      declarations: rows
+        .filter((row) => row.kind === "model" && row.type_normalized !== "")
+        .map((row) => ({
+          sourcePath: row.source_path,
+          type: row.type_normalized,
+          indexed: row.state === "Indexed",
+          sourceFingerprint: row.source_fingerprint,
+          declaration: row.source_fingerprint !== "" &&
+              row.lifecycle_declaration_fingerprint ===
+                row.source_fingerprint &&
+              isLifecycleDeclaration(row.declares_lifecycle)
+            ? row.declares_lifecycle
+            : undefined,
+          timers: row.source_fingerprint !== "" &&
+              row.timers_declaration_fingerprint === row.source_fingerprint &&
+              isLifecycleDeclaration(row.declares_timers)
+            ? row.declares_timers
+            : undefined,
+        })),
+    };
+  }
+
+  /** in one read, in place of a findByKind scan per kind */
+  findByKindsInStates(
+    kinds: readonly ExtensionKind[],
+    states: readonly string[],
+  ): ExtensionTypeRow[] {
+    if (kinds.length === 0 || states.length === 0) return [];
+    const stmt = this.db.prepare(
+      `SELECT * FROM bundle_types
+        WHERE kind IN (${kinds.map(() => "?").join(", ")})
+          AND state IN (${states.map(() => "?").join(", ")})
+        ORDER BY kind, type_normalized`,
+    );
+    return (stmt.all(...kinds, ...states) as Record<string, unknown>[]).map((
+      r,
+    ) => this.mapRow(r));
+  }
+
+  /** one row per call, so an interrupted pass leaves every row it reached consistent */
+  setLifecycleAttachmentFlag(
+    rawSourcePath: string,
+    attaches: boolean,
+    fingerprint: string,
+    targets: readonly string[] = [],
+  ): void {
+    this.db.prepare(
+      `UPDATE bundle_types
+          SET attaches_lifecycle = ?, lifecycle_fingerprint = ?,
+              lifecycle_targets = ?
+        WHERE source_path = ?`,
+    ).run(
+      attaches ? 1 : 0,
+      fingerprint,
+      targets.length === 0 ? "" : JSON.stringify(targets),
+      rawSourcePath,
+    );
+  }
+
+  setTimersDeclaration(
+    rawSourcePath: string,
+    declaration: LifecycleDeclaration,
+    fingerprint: string,
+  ): void {
+    this.db.prepare(
+      `UPDATE bundle_types
+          SET declares_timers = ?, timers_declaration_fingerprint = ?
+        WHERE source_path = ?`,
+    ).run(declaration, fingerprint, rawSourcePath);
+  }
+
+  setLifecycleDeclaration(
+    rawSourcePath: string,
+    declaration: LifecycleDeclaration,
+    fingerprint: string,
+  ): void {
+    this.db.prepare(
+      `UPDATE bundle_types
+          SET declares_lifecycle = ?, lifecycle_declaration_fingerprint = ?
+        WHERE source_path = ?`,
+    ).run(declaration, fingerprint, rawSourcePath);
+  }
+
   /**
    * writes type_normalized only, leaving the fingerprint and every other column
    * untouched, as the loader's typeless-row heal requires
@@ -1598,11 +1867,25 @@ export class ExtensionCatalogStore {
     return cleared;
   }
 
-  getFailedLocalSourcePaths(): string[] {
+  /** a failed row with no owner yet is included, so a caller drops pulled paths */
+  getFailedLocalSources(): {
+    source_path: string;
+    kind: string;
+    last_error: string;
+  }[] {
     const stmt = this.db.prepare(
-      "SELECT source_path FROM bundle_types WHERE state IN ('BundleBuildFailed', 'ValidationFailed') AND extension_name LIKE '@local/%'",
+      "SELECT source_path, kind, last_error FROM bundle_types WHERE state IN ('BundleBuildFailed', 'ValidationFailed') AND (extension_name LIKE '@local/%' OR extension_name = '') ORDER BY source_path",
     );
-    return (stmt.all() as { source_path: string }[]).map((r) => r.source_path);
+    return (stmt.all() as {
+      source_path: string;
+      kind: string;
+      last_error: string | null;
+    }[])
+      .map((r) => ({
+        source_path: r.source_path,
+        kind: r.kind,
+        last_error: r.last_error ?? "",
+      }));
   }
 
   findAll(): ExtensionTypeRow[] {

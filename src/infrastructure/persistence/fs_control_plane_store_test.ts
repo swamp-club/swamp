@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertControlPlaneStoreConformance } from "@swamp-club/swamp-testing";
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertStrictEquals } from "@std/assert";
 import { join } from "@std/path";
 import { FileSystemControlPlaneStore } from "./fs_control_plane_store.ts";
 import { PathTraversalError } from "./safe_path.ts";
@@ -492,5 +492,100 @@ Deno.test("FileSystemControlPlaneStore: put rejects with NotFound once a parent 
 
     assertEquals(calls > 1, true);
     assertEquals(await store.get("pending-runs/new"), null);
+  });
+});
+
+const PARENT_GONE_ERRORS: Record<string, () => Error> = {
+  EINVAL: () =>
+    Object.assign(new TypeError("Invalid argument (os error 22)"), {
+      code: "EINVAL",
+    }),
+  EEXIST: () => new Deno.errors.AlreadyExists("File exists (os error 17)"),
+};
+
+for (const [code, makeError] of Object.entries(PARENT_GONE_ERRORS)) {
+  for (const operation of ["put", "putIfAbsent"] as const) {
+    Deno.test(`FileSystemControlPlaneStore: ${operation} tries again when the vanishing parent gives ${code}`, async () => {
+      await withTempDir(async (dir) => {
+        let calls = 0;
+        const store = new FileSystemControlPlaneStore(
+          dir,
+          async (path, options) => {
+            if (++calls === 1) throw makeError();
+            await Deno.mkdir(path, options);
+          },
+        );
+
+        await store[operation]("claims/new", encoder.encode("new"));
+
+        assertEquals(calls, 2);
+        assertEquals(decoder.decode((await store.get("claims/new"))!), "new");
+        const names: string[] = [];
+        for await (
+          const entry of Deno.readDir(join(dir, "_control", "claims"))
+        ) {
+          names.push(entry.name);
+        }
+        assertEquals(names, ["new"]);
+      });
+    });
+  }
+
+  Deno.test(`FileSystemControlPlaneStore: put gives up on a persistent ${code} with the original error`, async () => {
+    await withTempDir(async (dir) => {
+      const failure = makeError();
+      let calls = 0;
+      const store = new FileSystemControlPlaneStore(dir, () => {
+        calls++;
+        return Promise.reject(failure);
+      });
+
+      const thrown = await assertRejects(() =>
+        store.put("pending-runs/new", encoder.encode("new"))
+      );
+
+      assertStrictEquals(thrown, failure);
+      assertEquals(calls, 5);
+    });
+  });
+}
+
+Deno.test("FileSystemControlPlaneStore: put does not try again for an unrelated error", async () => {
+  await withTempDir(async (dir) => {
+    let calls = 0;
+    const store = new FileSystemControlPlaneStore(dir, () => {
+      calls++;
+      return Promise.reject(new Deno.errors.PermissionDenied("denied"));
+    });
+
+    await assertRejects(
+      () => store.put("pending-runs/new", encoder.encode("new")),
+      Deno.errors.PermissionDenied,
+    );
+
+    assertEquals(calls, 1);
+  });
+});
+
+Deno.test("FileSystemControlPlaneStore: list keeps every other record when a directory it walks is removed meanwhile", async () => {
+  await withTempDir(async (dir) => {
+    const store = new FileSystemControlPlaneStore(dir);
+    const kept = Array.from({ length: 20 }, (_, i) => `items/kept-${i}/1`);
+    for (const key of kept) await store.put(key, encoder.encode("kept"));
+    const gone = Array.from({ length: 200 }, (_, i) => `items/gone-${i}/1`);
+    for (const key of gone) await store.put(key, encoder.encode("gone"));
+
+    const removing = Promise.all(gone.map((key) => store.delete(key)));
+    const listings = await Promise.all(
+      Array.from({ length: 50 }, () => store.list("items/")),
+    );
+    await removing;
+
+    for (const listed of listings) {
+      assertEquals(
+        listed.filter((key) => key.startsWith("items/kept-")),
+        [...kept].sort(),
+      );
+    }
   });
 });

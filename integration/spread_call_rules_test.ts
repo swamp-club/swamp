@@ -225,14 +225,6 @@ const PINNED: ReadonlyArray<
     ],
   },
   {
-    file: "src/domain/models/method_execution_service.ts",
-    reason: "secrets resolved for one method call",
-    calls: [
-      "secretValues.push(...extractSensitiveFieldValues(methodArgSchema, methodArgs))",
-      "secretValues.push(...extractDeliveredSensitiveValues(modelDef.globalArguments, parseInput, globalArg…",
-    ],
-  },
-  {
     file: "src/domain/models/validation_service.ts",
     reason: "validation results or errors for one document",
     calls: [
@@ -274,6 +266,7 @@ const PINNED: ReadonlyArray<
       "results.push(...this.validateAssertExprNotInterpolated(workflow))",
       "results.push(...this.validateNoStepCycles(workflow))",
       "results.push(...this.validateQueueTimeoutPlacement(workflow))",
+      "results.push(...this.validateSignalTrigger(workflow))",
       "results.push(...this.validateStepDependencyRefs(workflow))",
       "results.push(...this.validateUniqueStepNames(workflow))",
       "results.push(...this.validateWritesPlacement(workflow))",
@@ -291,13 +284,13 @@ const PINNED: ReadonlyArray<
     reason: "files, entry points or warnings of one extension package",
     calls: [
       "out.push(...await collectTsFiles(path))",
-      "out.push(...flattenInstallResults(dep))",
     ],
   },
   {
     file: "src/libswamp/extensions/pull.ts",
     reason: "files, entry points or warnings of one extension package",
     calls: [
+      "out.push(...flattenInstallResults(dep))",
       "conflicts.push(...skillConflicts)",
       "entryPoints.push(...subEntries)",
       "extracted.push(...sub)",
@@ -345,13 +338,6 @@ const PINNED: ReadonlyArray<
     ],
   },
   {
-    file: "src/presentation/output/console_writer.ts",
-    reason: "names or attribute keys of one run or record",
-    calls: [
-      "Math.max(...names.map((n) => n.length), 1)",
-    ],
-  },
-  {
     file: "src/presentation/output/serve_check_config_output.ts",
     reason: "admins and allowed users in the serve config",
     calls: [
@@ -367,25 +353,11 @@ const PINNED: ReadonlyArray<
     ],
   },
   {
-    file: "src/presentation/renderers/access_can_i.ts",
-    reason: "one decision per resource asked about",
-    calls: [
-      "Math.max(...result.decisions.map((d) => d.resource.length))",
-    ],
-  },
-  {
     file: "src/presentation/renderers/auth_login.ts",
     reason: "fixed set of login summary rows",
     calls: [
       "Math.max(...allRows.map((r) => r.label.length))",
       "Math.max(...allRows.map((r) => stripAnsi(r.value).length))",
-    ],
-  },
-  {
-    file: "src/presentation/renderers/collective_standing.ts",
-    reason: "collectives of one account",
-    calls: [
-      "Math.max(...entitlements.map((c) => c.slug.length))",
     ],
   },
   {
@@ -459,8 +431,6 @@ const PINNED: ReadonlyArray<
     calls: [
       "lines.push(...formatValidationLines(data.validations))",
       "lines.push(...formatValidationLines(model.validations))",
-      "lines.push(...formatWarningLines(data.warnings, this.surface))",
-      "lines.push(...formatWarningLines(model.warnings, this.surface))",
     ],
   },
   {

@@ -21,6 +21,7 @@ import { assert, assertEquals } from "@std/assert";
 import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
 import {
+  overrideSchedulesOf,
   parsePauseUntil,
   type WorkflowScheduleDeps,
   workflowScheduleList,
@@ -46,7 +47,11 @@ import type {
 
 const NOW = new Date("2026-10-16T12:00:00.000Z");
 
-function workflow(name: string, schedule?: string): Workflow {
+function workflow(
+  name: string,
+  schedule?: string,
+  timezone?: string,
+): Workflow {
   const step = Step.fromData({
     name: "step1",
     task: {
@@ -60,7 +65,9 @@ function workflow(name: string, schedule?: string): Workflow {
   });
   return Workflow.create({
     name,
-    trigger: schedule ? { schedule } : undefined,
+    trigger: schedule
+      ? { schedule, ...(timezone ? { timezone } : {}) }
+      : undefined,
     jobs: [Job.fromData({
       name: "job1",
       steps: [step.toData()],
@@ -104,7 +111,13 @@ function deps(
         Promise.resolve(workflows.find((w) => w.name === name) ?? null),
     },
     overrideSchedules: () =>
-      Promise.resolve(new Map(Object.entries(overrides))),
+      Promise.resolve(
+        new Map(
+          Object.entries(overrides).map(([name, schedule]) => [name, {
+            schedule,
+          }]),
+        ),
+      ),
     pauses,
     now: () => NOW,
     ...extra,
@@ -347,6 +360,57 @@ Deno.test("workflowScheduleList: uses the running scheduler's schedules when giv
   const [entry] = await list(d);
   assertEquals(entry.schedule, "0 * * * *");
   assertEquals(entry.nextRun, nextRun.toISOString());
+});
+
+Deno.test("workflowScheduleList: an offline listing reads each schedule in the zone that goes with it", async () => {
+  const zoned = workflow("zoned", "0 7 * * *", "America/Los_Angeles");
+  const overridden = workflow("overridden", "0 7 * * *", "Asia/Tokyo");
+  const unzoned = workflow("rezoned", "0 7 * * *", "Asia/Tokyo");
+  const { deps: d } = deps([zoned, overridden, unzoned], {}, {
+    overrideSchedules: () =>
+      Promise.resolve(
+        new Map([
+          ["overridden", { schedule: "0 7 * * *", timezone: "Europe/Berlin" }],
+          ["rezoned", { schedule: "0 7 * * *" }],
+        ]),
+      ),
+  });
+
+  const byName = new Map((await list(d)).map((s) => [s.workflowName, s]));
+  assertEquals(byName.get("zoned")?.timezone, "America/Los_Angeles");
+  assertEquals(byName.get("zoned")?.nextRun, "2026-10-16T14:00:00.000Z");
+  assertEquals(byName.get("overridden")?.timezone, "Europe/Berlin");
+  assertEquals(byName.get("overridden")?.nextRun, "2026-10-17T05:00:00.000Z");
+  assertEquals(byName.get("rezoned")?.timezone, undefined);
+});
+
+Deno.test("workflowScheduleList: a running scheduler's zone is listed with its schedule", async () => {
+  const wf = workflow("nightly-gc", "0 3 * * *", "Europe/Berlin");
+  const { deps: d } = deps([wf], {}, {
+    liveSchedules: () => [{
+      workflowId: wf.id,
+      workflowName: wf.name,
+      cronExpression: "0 3 * * *",
+      timezone: "Europe/Berlin",
+      nextRun: new Date("2026-10-17T01:00:00.000Z"),
+    }],
+  });
+  const [entry] = await list(d);
+  assertEquals(entry.timezone, "Europe/Berlin");
+});
+
+Deno.test("overrideSchedulesOf: keeps each override's zone with its schedule and drops inputs-only ones", () => {
+  assertEquals(
+    overrideSchedulesOf([
+      ["a", { schedule: "0 7 * * *", timezone: "Europe/Berlin" }],
+      ["b", { schedule: "0 8 * * *" }],
+      ["c", {}],
+    ]),
+    new Map([
+      ["a", { schedule: "0 7 * * *", timezone: "Europe/Berlin" }],
+      ["b", { schedule: "0 8 * * *" }],
+    ]),
+  );
 });
 
 Deno.test("parsePauseUntil: a time past year 9999 is an error, never a throw", () => {

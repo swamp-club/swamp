@@ -24,20 +24,52 @@ import type { Renderer } from "../renderer.ts";
 import type { OutputMode } from "../output/output.ts";
 import { UserError } from "../../domain/errors.ts";
 import { carryModelWording } from "../../domain/behavior_wording.ts";
+import { escapeControlCharactersInText } from "../../domain/control_characters.ts";
+import {
+  prettyJsonChunks,
+  type Sink,
+  withNewline,
+  writeJsonValue,
+  writeTextChunks,
+} from "../output/json_stream.ts";
+
+export interface ModelOutputDataRenderOptions {
+  /** receives the JSON document, or in log mode only a JSON value; stdout when unset */
+  sink?: Sink;
+  isTerminal?: () => boolean;
+}
+
+function* mapChunks(
+  chunks: Iterable<string>,
+  map: (text: string) => string,
+): Generator<string> {
+  for (const chunk of chunks) yield map(chunk);
+}
 
 class LogModelOutputDataRenderer implements Renderer<ModelOutputDataEvent> {
+  constructor(private readonly options: ModelOutputDataRenderOptions = {}) {}
+
   handlers(): EventHandlers<ModelOutputDataEvent> {
     return {
       resolving: () => {},
-      completed: (e) => {
+      completed: async (e) => {
+        // piped bytes stay exact; only a terminal gets the escaped form
+        const shown =
+          (this.options.isTerminal ?? (() => Deno.stdout.isTerminal()))()
+            ? escapeControlCharactersInText
+            : (text: string) => text;
         if (e.data.contentEncoding === "base64") {
           console.log(
             dim("(binary data — use --json to get it base64-encoded)"),
           );
         } else if (typeof e.data.data === "string") {
-          console.log(e.data.data);
+          console.log(shown(e.data.data));
         } else {
-          console.log(JSON.stringify(e.data.data, null, 2));
+          // in pieces: indented, the value can pass V8's string limit
+          await writeTextChunks(
+            withNewline(mapChunks(prettyJsonChunks(e.data.data), shown)),
+            this.options.sink,
+          );
         }
       },
       error: (e) => {
@@ -48,11 +80,13 @@ class LogModelOutputDataRenderer implements Renderer<ModelOutputDataEvent> {
 }
 
 class JsonModelOutputDataRenderer implements Renderer<ModelOutputDataEvent> {
+  constructor(private readonly options: ModelOutputDataRenderOptions = {}) {}
+
   handlers(): EventHandlers<ModelOutputDataEvent> {
     return {
       resolving: () => {},
-      completed: (e) => {
-        console.log(JSON.stringify(e.data, null, 2));
+      completed: async (e) => {
+        await writeJsonValue(e.data, this.options.sink);
       },
       error: (e) => {
         throw carryModelWording(e.error, new UserError(e.error.message));
@@ -63,11 +97,12 @@ class JsonModelOutputDataRenderer implements Renderer<ModelOutputDataEvent> {
 
 export function createModelOutputDataRenderer(
   mode: OutputMode,
+  options: ModelOutputDataRenderOptions = {},
 ): Renderer<ModelOutputDataEvent> {
   switch (mode) {
     case "json":
-      return new JsonModelOutputDataRenderer();
+      return new JsonModelOutputDataRenderer(options);
     case "log":
-      return new LogModelOutputDataRenderer();
+      return new LogModelOutputDataRenderer(options);
   }
 }

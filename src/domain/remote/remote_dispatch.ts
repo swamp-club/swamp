@@ -29,30 +29,24 @@ import type {
   RemoteLockHolder,
 } from "../datastore/lock_holder_marker.ts";
 import type { DataOutputOverride } from "../models/data_output_override.ts";
-import type { ModelDefinition } from "../models/model.ts";
+import type {
+  ModelDefinition,
+  RunModelOptions,
+  RunModelResult,
+} from "../models/model.ts";
+import type { SecretRedactor } from "../secrets/secret_redactor.ts";
 import type { ModelType } from "../models/model_type.ts";
 import type { StepPlacement } from "./scheduler.ts";
 import type { DispatchOutput, RpcStreamEvent } from "./protocol.ts";
 import type {
-  SecretBagEntry,
   SecretReference,
   ShippedReferenceEntry,
 } from "../vaults/secret_bag_registry.ts";
 
-/**
- * the plaintext frame a version 5 worker receives, for the deprecation window:
- * resolved arguments, bag entries with values, and the values the worker's
- * redactor masks
- */
-export interface LegacyStepDelivery {
-  globalArgs: Record<string, unknown>;
-  methodArgs: Record<string, unknown>;
-  secretValues?: string[];
-  unresolvedMethodArgs?: Record<string, unknown>;
-  secretBag?: SecretBagEntry[];
-  /** replaces the step's sentinels in `value` with the values this frame loaded */
-  resolveSecrets: (value: unknown) => unknown;
-}
+export type RemoteRunModel = (
+  options: RunModelOptions,
+  signal: AbortSignal,
+) => Promise<RunModelResult>;
 
 export interface RemoteStepRequest {
   placement: StepPlacement;
@@ -68,17 +62,15 @@ export interface RemoteStepRequest {
     version: number;
     tags: Record<string, string>;
   };
-  /**
-   * arguments as the definition holds them: sentinels for secrets, global args
-   * not yet validated; a version 6 worker resolves and validates them itself, a
-   * version 5 worker gets legacyDelivery's
-   */
+  /** set only for a lifecycle type; a worker gives it to context.lifecycle */
+  lifecycleState?: string;
   globalArgs: Record<string, unknown>;
   methodArgs: Record<string, unknown>;
   resourceSpecs?: Record<string, unknown>;
   fileSpecs?: Record<string, unknown>;
   traceHeaders?: Record<string, string>;
   runtimeTags?: Record<string, string>;
+  initiatedBy?: string;
   tagOverrides?: Record<string, string>;
   dataOutputOverrides?: DataOutputOverride[];
   workflowName?: string;
@@ -96,16 +88,22 @@ export interface RemoteStepRequest {
    */
   secretReferences?: readonly SecretReference[];
   /**
+   * the ones stored data must not hold, by secretReadKey; computed from this
+   * side's schemas and never taken from the worker, which could turn masking off
+   */
+  markedReferences?: ReadonlySet<string>;
+  /**
    * sensitive literal values the arguments hold as authored, for serve's
    * dispatch redactor; not secrets the typed-secrets contract covers
    */
   redactorSeeds?: string[];
+  /** the run's own redactor, which masks what a nested run logs and stores */
+  runRedactor?: SecretRedactor;
   /**
-   * builds the version 5 frame; called only once a version 5 worker is chosen,
-   * at most once per attempt; absent when the arguments hold no secret and need
-   * no validation on serve
+   * runs another behavior for the dispatched method, as the caller in-process
+   * would; absent for a dispatch no behavior run started
    */
-  legacyDelivery?: () => Promise<LegacyStepDelivery>;
+  runModel?: RemoteRunModel;
   /**
    * places data text in arguments for the chosen worker's shell, per attempt
    * since a re-dispatch may change platform; throws to refuse; required so data
@@ -122,7 +120,7 @@ export interface RemoteStepRequest {
     methodArgs: Record<string, unknown>;
   };
   /**
-   * called when a version 6 worker reports the arguments passed their schema,
+   * called when a worker reports the arguments passed their schema,
    * at most once however many workers report it
    */
   onArgumentsValidated?: () => Promise<void>;

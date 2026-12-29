@@ -21,7 +21,7 @@ import type { AssertSeverity } from "../../domain/workflows/step_task.ts";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import { severityAtOrAbove } from "../../domain/workflows/assert_severity.ts";
 import type { WorkflowRunEvent } from "../../libswamp/workflows/run.ts";
-import type { WorkflowRunRenderer } from "./workflow_run.ts";
+import { parseEventTime, type WorkflowRunRenderer } from "./workflow_run.ts";
 import { UserError } from "../../domain/errors.ts";
 
 interface AssertRecord {
@@ -36,12 +36,13 @@ interface AssertRecord {
 }
 
 const XML_ILLEGAL_CHARS = new RegExp(
-  "[\x00-\x08\x0B\x0C\x0E-\x1F]",
+  "[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]",
   "g",
 );
 
 export function escapeXml(str: string): string {
   return str
+    .replace(/\r\n?/g, "\n")
     .replace(XML_ILLEGAL_CHARS, "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -56,6 +57,7 @@ export class JUnitWorkflowRunRenderer implements WorkflowRunRenderer {
   private outFile: string | undefined;
   private asserts: AssertRecord[] = [];
   private stepStartTimes = new Map<string, number>();
+  private recordedStarts = new Map<string, number>();
   private _failed = false;
   private totalDuration = 0;
   private quiet: boolean;
@@ -94,9 +96,22 @@ export class JUnitWorkflowRunRenderer implements WorkflowRunRenderer {
       job_fanout_waiting: () => {},
       job_fanout_summary: () => {},
       job_fanout_batch_started: () => {},
+      job_fanout_lane_delayed: () => {},
       job_fanout_halted: () => {},
       step_started: (e) => {
-        this.stepStartTimes.set(`${e.jobId}:${e.stepId}`, Date.now());
+        const key = `${e.jobId}:${e.stepId}`;
+        const recorded = parseEventTime(e.startedAt);
+        // a continued run sends the start again; keep the one first seen
+        if (
+          recorded !== undefined && this.recordedStarts.get(key) === recorded
+        ) {
+          return;
+        }
+        if (recorded !== undefined) this.recordedStarts.set(key, recorded);
+        this.stepStartTimes.set(
+          key,
+          parseEventTime((e as { at?: unknown }).at) ?? Date.now(),
+        );
       },
       step_completed: () => {},
       step_skipped: () => {},
@@ -108,13 +123,15 @@ export class JUnitWorkflowRunRenderer implements WorkflowRunRenderer {
       parked: () => {},
       model_resolved: () => {},
       env_var_warning: () => {},
+      definition_tags_not_applied: () => {},
       method_executing: () => {},
       method_output: () => {},
       method_event: () => {},
       assert_result: (e) => {
         const key = `${e.jobId}:${e.stepId}`;
         const startTime = this.stepStartTimes.get(key);
-        const duration = startTime ? (Date.now() - startTime) / 1000 : 0;
+        const end = parseEventTime((e as { at?: unknown }).at) ?? Date.now();
+        const duration = startTime ? (end - startTime) / 1000 : 0;
         this.asserts.push({
           jobId: e.jobId,
           stepId: e.stepId,
@@ -233,7 +250,7 @@ export class JUnitWorkflowRunRenderer implements WorkflowRunRenderer {
             }" type="ExpressionEvaluationError">`,
           );
           lines.push(
-            `severity: ${r.severity}\nexpr: ${escapeXml(r.expr)}`,
+            `severity: ${escapeXml(r.severity)}\nexpr: ${escapeXml(r.expr)}`,
           );
           lines.push(`      </error>`);
           lines.push(`    </testcase>`);
@@ -251,7 +268,7 @@ export class JUnitWorkflowRunRenderer implements WorkflowRunRenderer {
             }" type="AssertionFailure">`,
           );
           lines.push(
-            `severity: ${r.severity}\nexpr: ${escapeXml(r.expr)}`,
+            `severity: ${escapeXml(r.severity)}\nexpr: ${escapeXml(r.expr)}`,
           );
           lines.push(`      </failure>`);
           lines.push(`    </testcase>`);

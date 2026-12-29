@@ -54,6 +54,8 @@ export const IntegrationSchema = z.object({
   revokedAt: z.string().datetime().optional(),
   // absent means false
   requireEmailMatch: z.boolean().optional(),
+  // the MCP allowlist entry serve created this for; absent, an operator did
+  mcpOAuthEntry: z.string().regex(/^[a-z0-9][a-z0-9-]{0,47}$/).optional(),
 });
 
 export type Integration = z.infer<typeof IntegrationSchema>;
@@ -153,6 +155,21 @@ async function register(
   return { dataHandles: [handle] };
 }
 
+/** the one way a ceiling is replaced, by the behavior or by serve */
+export async function withCeiling(
+  integration: Integration,
+  ceiling: Ceiling,
+  at: Date,
+): Promise<Integration> {
+  return {
+    ...integration,
+    ceiling: ceiling.toDocument(),
+    ceilingDigest: await ceiling.digest(),
+    previousCeilingDigest: integration.ceilingDigest,
+    ceilingChangedAt: at.toISOString(),
+  };
+}
+
 const SetCeilingArgsSchema = z.object({ ceiling: z.unknown() });
 
 async function setCeiling(
@@ -172,14 +189,11 @@ async function setCeiling(
       `Integration '${integration.id}' was revoked, and its ceiling can't be changed`,
     );
   }
-  const ceiling = Ceiling.parse(args.ceiling);
-  const updated: Integration = {
-    ...integration,
-    ceiling: ceiling.toDocument(),
-    ceilingDigest: await ceiling.digest(),
-    previousCeilingDigest: integration.ceilingDigest,
-    ceilingChangedAt: new Date().toISOString(),
-  };
+  const updated = await withCeiling(
+    integration,
+    Ceiling.parse(args.ceiling),
+    new Date(),
+  );
   const handle = await context.writeResource!(
     "integration",
     INTEGRATION_DATA_NAME,

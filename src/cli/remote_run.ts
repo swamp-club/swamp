@@ -17,6 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { Utf8DecoderStream } from "../domain/utf8_stream_decoder.ts";
+import {
+  ServerVersionReplySchema,
+  WorkspaceSignInReplySchema,
+} from "../serve/reply_schemas.ts";
+import type { z } from "zod";
 import { processRuntimeSlot } from "../infrastructure/runtime/process_runtime.ts";
 import type { Command } from "@cliffy/command";
 import { getLogger } from "@logtape/logtape";
@@ -30,7 +36,12 @@ import type { OutputMode } from "../presentation/output/output.ts";
 import {
   HTTP_REQUEST_TYPES,
   type ModelMethodRunPayload,
+  SERVE_CAPABILITY_DATA_MODEL_TYPE,
+  SERVE_CAPABILITY_DECISION_RECEIPTS,
+  SERVE_CAPABILITY_DEFINITION_TAGS,
   SERVE_CAPABILITY_GATE_ATTEMPT,
+  SERVE_CAPABILITY_RUN_GC_WORKFLOW,
+  SERVE_CAPABILITY_SIGNAL_SCOPE,
   SERVE_REQUEST_PATH,
   type ServerMessage,
   USE_WEBSOCKET_CODE,
@@ -51,10 +62,13 @@ import {
   workspaceTokenFor,
 } from "./workspace_sign_in.ts";
 import {
+  describeRefusedRedirect,
   envServerTokenBinding,
+  isRedirectStatus,
   normalizeServerUrl as normalizeServerUrlForCredentials,
   redactServerUrl,
 } from "../domain/auth/server_url.ts";
+import { splitWorkspaceAddress } from "../domain/workspace/workspace_address.ts";
 import { FileServerCredentialRepository } from "../infrastructure/persistence/server_credential_repository.ts";
 import { resolveExtraHeaders } from "../domain/auth/extra_headers.ts";
 import {
@@ -63,6 +77,7 @@ import {
 } from "../infrastructure/http/rate_limit.ts";
 import {
   recordWithheldTokenFile,
+  serverLoginHint,
   withheldTokenFileMessage,
   type WithheldTokenFileRemedy,
   type WithheldTokenVariable,
@@ -93,11 +108,18 @@ const remoteRunState = processRuntimeSlot<{
    */
   implicitServeRouting: boolean;
   remoteIndicatorSilent: boolean;
+  reattachBudgetMsForTesting: number | undefined;
 }>(() => ({
   cachedMarkerServerAddress: undefined,
   implicitServeRouting: true,
   remoteIndicatorSilent: false,
+  reattachBudgetMsForTesting: undefined,
 }));
+
+/** undefined restores the default */
+export function setReattachBudgetForTesting(ms: number | undefined): void {
+  remoteRunState().reattachBudgetMsForTesting = ms;
+}
 
 export function setMarkerServerAddress(value: string | undefined): void {
   remoteRunState().cachedMarkerServerAddress = value;
@@ -170,7 +192,9 @@ export function commandTargetOf(
   });
 }
 
-function serverWithoutCredentials(server: string): string | undefined {
+export function serverWithoutCredentials(
+  server: string,
+): string | undefined {
   let url: URL;
   try {
     url = new URL(server);
@@ -253,6 +277,158 @@ export class ServerResponseError extends UserError {
   }
 }
 
+export const MALFORMED_SERVER_REPLY_CODE = "malformed_server_reply";
+
+/** a union's own issue only says "Invalid input"; the branch that got furthest says where */
+function deepestIssue(
+  issue: z.core.$ZodIssue,
+): { message: string; path: PropertyKey[] } {
+  if (issue.code !== "invalid_union") return issue;
+  const [furthest] = issue.errors.flatMap((branch) => branch.slice(0, 1))
+    .map(deepestIssue).sort((a, b) => b.path.length - a.path.length);
+  return furthest === undefined
+    ? issue
+    : { message: furthest.message, path: [...issue.path, ...furthest.path] };
+}
+
+/**
+ * requests that change nothing on serve; a type missing here is warned about as
+ * one that may have taken effect, so a forgotten read errs toward caution
+ */
+export const READ_REQUEST_TYPES: ReadonlySet<string> = new Set([
+  "access.can-i",
+  "access.check",
+  "access.delegation.list",
+  "access.grant.list",
+  "access.group.list",
+  "access.group.list-idp",
+  "access.integration.list",
+  "access.token.list",
+  "access.token.reveal",
+  "app.list",
+  "audit.alerts",
+  "audit.export",
+  "audit.query",
+  "audit.report",
+  "audit.subscribe",
+  "audit.timeline",
+  "audit.unsubscribe",
+  "audit.verify",
+  "cluster.instances",
+  "commits.head",
+  "commits.subscribe",
+  "data.get",
+  "data.list",
+  "data.query",
+  "data.search",
+  "data.subscribe",
+  "data.versions",
+  "datastore.namespace.list",
+  "datastore.log",
+  "datastore.status",
+  "extension.info",
+  "extension.list",
+  "extension.outdated",
+  "extension.search",
+  "federation.link.get",
+  "federation.member.get",
+  "federation.member.list",
+  "federation.share.get",
+  "federation.share.list",
+  "federation.token.list",
+  "file.list",
+  "file.read",
+  "model.get",
+  "model.lifecycle.history",
+  "model.method.describe",
+  "model.method.history.get",
+  "model.method.history.logs",
+  "model.method.history.search",
+  "model.output.data",
+  "model.output.get",
+  "model.output.logs",
+  "model.output.search",
+  "model.search",
+  "model.type.describe",
+  "model.type.search",
+  "execution.search",
+  "model.usage.summary",
+  "model.validate",
+  "report.describe",
+  "report.get",
+  "report.search",
+  "report.type.search",
+  "run.history",
+  "serve.config",
+  "server.version",
+  "summarise",
+  "vault.audit-trail",
+  "vault.describe",
+  "vault.get",
+  "vault.inspect",
+  "vault.list-keys",
+  "vault.read-secret",
+  "vault.search",
+  "vault.type.search",
+  "worker.lease.list",
+  "worker.list",
+  "worker.queue.list",
+  "worker.token.list",
+  "worker.token.reveal",
+  "workflow.approvals",
+  "workflow.get",
+  "workflow.history.get",
+  "workflow.history.logs",
+  "workflow.history.search",
+  "workflow.run.search",
+  "workflow.run.summary",
+  "workflow.schedule.list",
+  "workflow.schema",
+  "workflow.search",
+  "workflow.trigger.get",
+  "workflow.validate",
+  "workflow.waits",
+  "workspace.get",
+  "workspace.list",
+  "workspace.log",
+  "host.get",
+]);
+
+const PATH_SEGMENT_LIMIT = 64;
+
+// a record key in the path is the serve's text, so a long one is cut
+function shownPathSegment(segment: PropertyKey): string {
+  const text = String(segment);
+  return text.length > PATH_SEGMENT_LIMIT
+    ? `${text.slice(0, PATH_SEGMENT_LIMIT - 3)}...`
+    : text;
+}
+
+/** a request that changes something may have landed, so this never says it failed */
+export class MalformedServerReplyError extends UserError {
+  constructor(server: string, requestType: string, issue: z.core.$ZodIssue) {
+    const { message, path } = deepestIssue(issue);
+    const at = path.length > 0
+      ? ` at ${path.map(shownPathSegment).join(".")}`
+      : "";
+    const landed = READ_REQUEST_TYPES.has(requestType)
+      ? ""
+      : "The request may have taken effect. ";
+    // swamp version --server sends server.version itself, so it cannot be its hint
+    const hint = requestType === "server.version"
+      ? "The server and client versions may differ: compare swamp version here with swamp version run on the serve host."
+      : "The server and client versions may differ: compare them with 'swamp version --server <url>'.";
+    super(
+      `The server at ${
+        redactServerUrl(server) ?? "the given URL"
+      } answered ${requestType}, but this client cannot read the reply (${message}${at}). ` +
+        `${landed}${hint}`,
+      MALFORMED_SERVER_REPLY_CODE,
+    );
+    this.name = "UserError";
+  }
+}
+
 /** a connect that never reached serve, or reached a proxy saying serve is gone */
 class ServeUnreachableError extends UserError {
   constructor(message: string, readonly reason: string) {
@@ -296,26 +472,134 @@ export function remoteGateRefusalUserError(
 /** an older serve would drop the field and decide whichever attempt now waits */
 export async function requireGateAttemptCheck(
   target: Parameters<typeof requestServerResponse>[0],
+  requested: "--job" | "--suspended-at" | "--job and --suspended-at" =
+    "--suspended-at",
 ): Promise<void> {
   const version = await requestServerResponse<
     { version: string; capabilities?: string[] }
-  >(target, { type: "server.version", payload: { leader: true } });
+  >(
+    target,
+    { type: "server.version", payload: { leader: true } },
+    ServerVersionReplySchema,
+  );
   if (!version.capabilities?.includes(SERVE_CAPABILITY_GATE_ATTEMPT)) {
     throw new UserError(
-      `The server (swamp ${version.version}) can't check which attempt of this gate a decision answers, so it could decide a later one. Upgrade swamp serve, or drop --suspended-at to decide whichever attempt now waits.`,
+      `The server (swamp ${version.version}) cannot safely use ${requested} for this decision. Upgrade swamp serve.`,
       "gate_attempt_unsupported",
     );
   }
 }
 
-const CANCEL_DRAIN_MS = 10_000;
+export async function requireDecisionReceipts(
+  target: Parameters<typeof requestServerResponse>[0],
+): Promise<void> {
+  const version = await requestServerResponse<
+    { version: string; capabilities?: string[] }
+  >(
+    target,
+    { type: "server.version", payload: { leader: true } },
+    ServerVersionReplySchema,
+  );
+  if (!version.capabilities?.includes(SERVE_CAPABILITY_DECISION_RECEIPTS)) {
+    throw new UserError(
+      "The server does not support approval decision receipts. Upgrade swamp serve.",
+      "decision_receipts_unsupported",
+    );
+  }
+}
+
+/** an older serve would drop the scope and signal whichever run holds the key */
+export async function requireSignalScope(
+  target: Parameters<typeof requestServerResponse>[0],
+): Promise<void> {
+  const version = await requestServerResponse<
+    { version: string; capabilities?: string[] }
+  >(
+    target,
+    { type: "server.version", payload: { leader: true } },
+    ServerVersionReplySchema,
+  );
+  if (!version.capabilities?.includes(SERVE_CAPABILITY_SIGNAL_SCOPE)) {
+    throw new UserError(
+      `The server (swamp ${version.version}) does not know --scope, so it could signal another item's run. Nothing was sent. Upgrade swamp serve, or signal the wait by its ID.`,
+      "signal_scope_unsupported",
+    );
+  }
+}
+
+/** an older serve would drop the scope and collect every workflow's runs */
+export async function requireRunGcWorkflowScope(
+  target: Parameters<typeof requestServerResponse>[0],
+): Promise<void> {
+  const version = await requestServerResponse<
+    { version: string; capabilities?: string[] }
+  >(
+    target,
+    { type: "server.version", payload: { leader: true } },
+    ServerVersionReplySchema,
+  );
+  if (!version.capabilities?.includes(SERVE_CAPABILITY_RUN_GC_WORKFLOW)) {
+    throw new UserError(
+      `The server (swamp ${version.version}) can't limit run gc to one workflow, so it would collect every workflow's runs. Upgrade swamp serve, or drop --workflow.`,
+      "run_gc_workflow_unsupported",
+    );
+  }
+}
+
+/**
+ * an older serve would drop the behavior type and delete or rename the data
+ * of the first behavior of the name, so a typed write asks first
+ */
+export async function requireDataModelType(
+  target: Parameters<typeof requestServerResponse>[0],
+): Promise<void> {
+  const version = await requestServerResponse<
+    { version: string; capabilities?: string[] }
+  >(
+    target,
+    { type: "server.version", payload: { leader: true } },
+    ServerVersionReplySchema,
+  );
+  if (!version.capabilities?.includes(SERVE_CAPABILITY_DATA_MODEL_TYPE)) {
+    throw new UserError(
+      `The server (swamp ${version.version}) can't act on a behavior of a given type, so it would change the data of the first behavior of that name. Upgrade swamp serve before using --behavior-type with --server.`,
+      "data_model_type_unsupported",
+    );
+  }
+}
+
+/** an older serve would drop the tags and create the behavior without them */
+export async function requireDefinitionTags(
+  target: Parameters<typeof requestServerResponse>[0],
+): Promise<void> {
+  const version = await requestServerResponse<
+    { version: string; capabilities?: string[] }
+  >(
+    target,
+    { type: "server.version", payload: { leader: true } },
+    ServerVersionReplySchema,
+  );
+  if (!version.capabilities?.includes(SERVE_CAPABILITY_DEFINITION_TAGS)) {
+    throw new UserError(
+      `The server (swamp ${version.version}) can't set tags on a behavior it creates, so it would create an untagged one. Nothing was sent. Upgrade swamp serve, or create it without tags and add them with swamp behavior edit.`,
+      "definition_tags_unsupported",
+    );
+  }
+}
+
+const STOP_CONFIRM_MS = 10_000;
+/**
+ * when a cancel is sent again, as shares of the time to confirm: serve ignores
+ * one for a run it has not registered yet, and audits each one it accepts
+ */
+const STOP_RESEND_RATIOS = [0.1, 0.3, 0.6];
 
 const CONNECT_TIMEOUT_MS = 15_000;
 
 const ELSEWHERE_RETRY_DELAY_MS = 1_500;
 
 /** how long a request that serve refused without acting keeps being retried */
-const RESTART_RETRY_BUDGET_MS = 30_000;
+export const RESTART_RETRY_BUDGET_MS = 30_000;
 
 /** a run's start rides out a team takeover, as a reattach does */
 const START_RETRY_BUDGET_MS = 120_000;
@@ -329,7 +613,7 @@ const RETRY_BACKOFF_JITTER_RATIO = 0.25;
 const RETRY_AFTER_JITTER_MS = 500;
 
 /** frame codes serve sends only for a request it refused before acting on it */
-const RESTART_REFUSAL_CODES: ReadonlySet<string> = new Set([
+export const RESTART_REFUSAL_CODES: ReadonlySet<string> = new Set([
   "draining",
   "not_ready",
 ]);
@@ -341,7 +625,7 @@ const HTTP_RESTART_REFUSAL_CODES: ReadonlySet<string> = new Set([
 
 export const RESTART_STATUSES: ReadonlySet<number> = new Set([502, 503, 504]);
 
-interface RetryTiming {
+export interface RetryTiming {
   sleep?: Sleep;
   random?: () => number;
   now?: () => number;
@@ -351,7 +635,7 @@ interface RetryTiming {
 }
 
 /** one stretch of retries against a time budget, started by the first wait */
-class RetryWindow {
+export class RetryWindow {
   private start: number | undefined;
   private waits = 0;
 
@@ -454,7 +738,7 @@ function startMayHaveRun(err: ServerResponseError): UserError {
 }
 
 /** why serve refused without acting, when the refusal proves it did not act */
-function restartRefusal(
+export function restartRefusal(
   err: unknown,
   codes: ReadonlySet<string>,
 ): { reason: string; retryAfterSeconds?: number } | undefined {
@@ -468,7 +752,7 @@ function restartRefusal(
   return undefined;
 }
 
-function withRetriedFor(err: UserError, window: RetryWindow): UserError {
+export function withRetriedFor(err: UserError, window: RetryWindow): UserError {
   if (window.retries === 0) return err;
   const suffix = ` (serve was still unavailable after retrying for ${
     formatSeconds(window.elapsedMs())
@@ -487,7 +771,7 @@ function withRetriedFor(err: UserError, window: RetryWindow): UserError {
 }
 
 // once per budget window, so a long restart prints one notice
-function restartNotifier(
+export function restartNotifier(
   timing: RetryTiming,
 ): (server: string, reason: string, budgetMs: number) => void {
   let shown = false;
@@ -513,6 +797,7 @@ export interface ServerRunOptions extends RetryTiming {
   createSocket?: (url: string, headers?: Record<string, string>) => WebSocket;
   reattachBudgetMs?: number;
   connectTimeoutMs?: number;
+  stopConfirmMs?: number;
 }
 
 /** stored credentials are keyed by http(s) URL, but --server often uses ws(s) */
@@ -629,8 +914,9 @@ export async function resolveServerToken(
     credentialRepo,
   );
   // A set token file that reached here was not bound to the address.
+  const host = hostTokenRemedy(key, serverFlag);
   if (!token && envTokenFile) {
-    warnWithheldTokenFile(key, "flag-or-env");
+    warnWithheldTokenFile(key, host ?? "flag-or-env");
   }
   // the workspace wants a token no source has, so asking would only be refused
   if (!token && hasWorkspaceSignInGap(key)) {
@@ -640,11 +926,81 @@ export async function resolveServerToken(
   if (!token && envToken && !envTokenFile) {
     warnWithheldTokenFile(
       key,
-      envTokenBinding?.kind === "paired" ? envTokenBinding : "flag-or-env",
+      host ??
+        (envTokenBinding?.kind === "paired" ? envTokenBinding : "flag-or-env"),
       "SWAMP_SERVER_TOKEN",
     );
   }
   return token;
+}
+
+/**
+ * why no credential here can sign in to a workspace under the host, checked
+ * before the workspace exists, by the sources resolveServerToken reads in order
+ */
+export async function workspaceSignInGap(
+  workspaceAddress: string,
+  hostAddress: string,
+  credentialRepo?: ServerCredentialRepository,
+): Promise<string | undefined> {
+  const key = parseServerFlag(workspaceAddress);
+  const envTokenFile = Deno.env.get("SWAMP_SERVER_TOKEN_FILE");
+  if (
+    envTokenFile && tokenFileBoundTo(key, [
+      hostAddress,
+      Deno.env.get("SWAMP_SERVE_URL"),
+      Deno.env.get("SWAMP_SERVER_URL"),
+    ])
+  ) return undefined;
+  if (
+    Deno.env.get("SWAMP_SERVER_TOKEN") &&
+    envServerTokenBinding(key, Deno.env.get("SWAMP_SERVER_URL"), [
+        hostAddress,
+        Deno.env.get("SWAMP_SERVE_URL"),
+      ])?.kind === "bound"
+  ) return undefined;
+  const repo = credentialRepo ?? new FileServerCredentialRepository();
+  const found = await repo.get(workspaceAddress);
+  if (found?.token && found.expiresAt === undefined) return undefined;
+  const deps = workspaceSignInDeps(repo);
+  // a host that does not answer, or whose workspaces ask no sign-in, is left to the send
+  const info = await deps.fetchJson(
+    `${parseServerFlag(hostAddress)}/auth/info`,
+    {
+      method: "GET",
+      headers: deps.headers,
+      redirect: "manual",
+      signal: AbortSignal.timeout(SIGN_IN_TIMEOUT_MS),
+    },
+  ).catch(() => undefined);
+  const mode = info?.status === 200 && typeof info.body === "object" &&
+      info.body !== null
+    ? (info.body as { mode?: unknown }).mode
+    : undefined;
+  if (mode !== "token" && mode !== "oauth") return undefined;
+  if (deps.envPairNames(hostAddress)) {
+    return serverLoginHint(workspaceAddress, {
+      hostAddress,
+      kind: "env-host-token",
+    });
+  }
+  if ((await deps.credentials.get(hostAddress))?.token) return undefined;
+  return serverLoginHint(workspaceAddress, {
+    hostAddress,
+    kind: "no-host-token",
+  });
+}
+
+/** undefined unless --server named the host this workspace address is under */
+function hostTokenRemedy(
+  key: string,
+  serverFlag: string | undefined,
+): { readonly hostAddress: string } | undefined {
+  const workspace = splitWorkspaceAddress(key);
+  return workspace !== null &&
+      tokenFileBoundTo(workspace.hostAddress, [serverFlag])
+    ? { hostAddress: workspace.hostAddress }
+    : undefined;
 }
 
 export async function signInThroughHost(
@@ -693,6 +1049,7 @@ async function requestWorkspaceSignInCode(
       timeoutMs: SIGN_IN_TIMEOUT_MS,
     },
     { type: "workspace.sign-in", payload: { name } },
+    WorkspaceSignInReplySchema,
   );
 }
 
@@ -851,10 +1208,11 @@ export function runWorkflowOverServer(
   },
 ): AsyncIterable<{ kind: string; [key: string]: unknown }> {
   if (options.detach) {
-    return untilRunStarted(streamServerRun(options, {
-      type: "workflow.run",
-      payload: { ...options.payload, eventKinds: [...FAN_OUT_EVENT_KINDS] },
-    }));
+    return untilRunStarted(options, (linked) =>
+      streamServerRun(linked, {
+        type: "workflow.run",
+        payload: { ...options.payload, eventKinds: [...FAN_OUT_EVENT_KINDS] },
+      }));
   }
   return streamServerRun(options, {
     type: "workflow.run",
@@ -870,11 +1228,27 @@ export function runWorkflowOverServer(
  * stream
  */
 async function* untilRunStarted(
-  stream: AsyncIterable<{ kind: string; [key: string]: unknown }>,
+  options: ServerRunOptions,
+  open: (
+    options: ServerRunOptions,
+  ) => AsyncIterable<{ kind: string; [key: string]: unknown }>,
 ): AsyncIterable<{ kind: string; [key: string]: unknown }> {
-  for await (const event of stream) {
-    yield event;
-    if (event.kind === "started" && !("parentRunId" in event)) return;
+  const linked = new AbortController();
+  const forward = () => linked.abort(options.signal?.reason);
+  if (options.signal?.aborted) forward();
+  else options.signal?.addEventListener("abort", forward, { once: true });
+  const unlink = () => options.signal?.removeEventListener("abort", forward);
+  try {
+    for await (const event of open({ ...options, signal: linked.signal })) {
+      // an abort before this keeps the stream, as the user has no id to stop by
+      const detaches = event.kind === "started" && !("parentRunId" in event) &&
+        !linked.signal.aborted;
+      if (detaches) unlink();
+      yield event;
+      if (detaches) return;
+    }
+  } finally {
+    unlink();
   }
 }
 
@@ -901,7 +1275,7 @@ export function resumeWorkflowOverServer(
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 
-function resolveRequestTimeoutMs(): number {
+export function resolveRequestTimeoutMs(): number {
   const env = Deno.env.get("SWAMP_SERVE_TIMEOUT_MS");
   if (env !== undefined) {
     const parsed = parseInt(env, 10);
@@ -919,9 +1293,10 @@ export async function requestNewerServerResponse<T>(
   feature: string,
   options: RequestResponseOptions,
   request: { type: string; id?: string; payload?: unknown },
+  schema?: z.ZodType,
 ): Promise<T> {
   try {
-    return await requestServerResponse<T>(options, request);
+    return await requestServerResponse<T>(options, request, schema);
   } catch (error) {
     if (error instanceof UserError && error.code === "invalid_request") {
       throw new UserError(
@@ -944,19 +1319,24 @@ export interface RequestResponseOptions extends RetryTiming {
   createSocket?: (url: string, headers?: Record<string, string>) => WebSocket;
   fetch?: typeof fetch;
   timeoutMs?: number;
+  /**
+   * called with each `<type>.part` payload as it arrives; over a WebSocket
+   * each part also restarts the timeout, over HTTP the timeout stays fixed
+   */
+  onPart?: (payload: unknown) => void;
 }
 
 /**
  * older servers ignore the parameter and keep sending text frames, which are
  * still handled
  */
-function withCompressionOptIn(url: string): string {
+export function withCompressionOptIn(url: string): string {
   const parsed = new URL(url);
   parsed.searchParams.set("compress", "gzip");
   return parsed.href;
 }
 
-async function gunzipFrame(data: ArrayBuffer): Promise<string> {
+export async function gunzipFrame(data: ArrayBuffer): Promise<string> {
   const stream = new Blob([data]).stream().pipeThrough(
     new DecompressionStream("gzip"),
   );
@@ -970,7 +1350,59 @@ async function gunzipFrame(data: ArrayBuffer): Promise<string> {
 export async function requestServerResponse<T>(
   options: RequestResponseOptions,
   request: { type: string; id?: string; payload?: unknown },
+  schema?: z.ZodType,
 ): Promise<T> {
+  const { payload } = await requestServerParts<T>(options, request, {
+    reply: schema,
+  });
+  return payload;
+}
+
+export interface ServerReplyInParts<T> {
+  payload: T;
+  /** the payloads of the request's `<type>.part` frames, in order */
+  parts: unknown[];
+}
+
+export interface ServerReplySchemas {
+  reply?: z.ZodType;
+  part?: z.ZodType;
+}
+
+/**
+ * requestServerResponse for a request that asked for its reply in parts; parts
+ * belong to one attempt, so a retried request never keeps a failed attempt's
+ */
+export async function requestServerParts<T>(
+  options: RequestResponseOptions,
+  request: { type: string; id?: string; payload?: unknown },
+  schemas: ServerReplySchemas = {},
+): Promise<ServerReplyInParts<T>> {
+  const received = await receiveServerParts<T>(options, request);
+  const refuse = (issue: z.core.$ZodIssue): never => {
+    throw new MalformedServerReplyError(options.server, request.type, issue);
+  };
+  if (schemas.reply !== undefined) {
+    const parsed = schemas.reply.safeParse(received.payload);
+    if (!parsed.success) refuse(parsed.error.issues[0]);
+  }
+  if (schemas.part !== undefined) {
+    for (const [index, part] of received.parts.entries()) {
+      const parsed = schemas.part.safeParse(part);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        refuse({ ...issue, path: ["part", index, ...issue.path] });
+      }
+    }
+  }
+  // the reply itself, not zod's copy, which drops and reorders keys
+  return received;
+}
+
+async function receiveServerParts<T>(
+  options: RequestResponseOptions,
+  request: { type: string; id?: string; payload?: unknown },
+): Promise<ServerReplyInParts<T>> {
   if (options.remoteIndicator !== false) writeRemoteIndicator(options.server);
   const window = new RetryWindow(
     options.restartRetryBudgetMs ?? RESTART_RETRY_BUDGET_MS,
@@ -982,11 +1414,16 @@ export async function requestServerResponse<T>(
     try {
       if (HTTP_REQUEST_TYPES.has(request.type)) {
         overHttp = true;
-        const outcome = await requestOverHttp<T>(options, request);
-        if (outcome.kind === "payload") return outcome.payload;
+        const parts: unknown[] = [];
+        const outcome = await requestOverHttp<T>(options, request, parts);
+        if (outcome.kind === "payload") {
+          return { payload: outcome.payload, parts };
+        }
       }
       overHttp = false;
-      return await requestOverSocket<T>(options, request);
+      const parts: unknown[] = [];
+      const payload = await requestOverSocket<T>(options, request, parts);
+      return { payload, parts };
     } catch (err) {
       // over HTTP only a refusal that names when to come back is retried
       const refusal = restartRefusal(
@@ -1007,6 +1444,77 @@ export async function requestServerResponse<T>(
   }
 }
 
+type ReplyFrame<T> =
+  | { kind: "other" }
+  | { kind: "part"; payload: unknown }
+  | { kind: "error"; error: ServerResponseError }
+  | { kind: "payload"; payload: T };
+
+/** what a frame means for this request; a part frame is never its reply */
+export function readReplyFrame<T>(
+  text: string,
+  requestId: string,
+  requestType: string,
+): ReplyFrame<T> {
+  let message: unknown;
+  try {
+    message = JSON.parse(text);
+  } catch {
+    return { kind: "other" };
+  }
+  if (
+    typeof message !== "object" || message === null ||
+    !("type" in message) || typeof message.type !== "string" ||
+    !("id" in message) || message.id !== requestId
+  ) {
+    return { kind: "other" };
+  }
+  if (message.type === "error") {
+    if (!("error" in message)) return { kind: "other" };
+    return {
+      kind: "error",
+      error: new ServerResponseError(
+        message.error as { code: string; message: string; details?: unknown },
+      ),
+    };
+  }
+  if (!("payload" in message)) return { kind: "other" };
+  if (message.type === `${requestType}.part`) {
+    return { kind: "part", payload: message.payload };
+  }
+  return { kind: "payload", payload: message.payload as T };
+}
+
+/**
+ * an NDJSON body line by line, so no reply is ever held as one string; a line
+ * is joined only from the pieces it spans
+ */
+async function* ndjsonLines(
+  body: ReadableStream<Uint8Array>,
+): AsyncGenerator<string> {
+  const reader = body.pipeThrough(new Utf8DecoderStream()).getReader();
+  const pieces: string[] = [];
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      let start = 0;
+      let end = value.indexOf("\n");
+      while (end !== -1) {
+        pieces.push(value.slice(start, end));
+        yield pieces.join("");
+        pieces.length = 0;
+        start = end + 1;
+        end = value.indexOf("\n", start);
+      }
+      if (start < value.length) pieces.push(value.slice(start));
+    }
+    if (pieces.length > 0) yield pieces.join("");
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
 type HttpRequestOutcome<T> =
   | { kind: "payload"; payload: T }
   | { kind: "route_missing" };
@@ -1014,6 +1522,7 @@ type HttpRequestOutcome<T> =
 async function requestOverHttp<T>(
   options: RequestResponseOptions,
   request: { type: string; id?: string; payload?: unknown },
+  parts: unknown[],
 ): Promise<HttpRequestOutcome<T>> {
   const baseUrl = toWebSocketUrl(options.server);
   const headers: Record<string, string> = {
@@ -1083,39 +1592,34 @@ async function requestOverHttp<T>(
       }
       throw httpRefusal(baseUrl, response.status, refusal);
     }
-    let body: string;
+    const lines = ndjsonLines(response.body ?? new Blob().stream());
     try {
-      body = await response.text();
-    } catch (err) {
-      const failed = failure(err);
-      if (failed instanceof UserError || failed instanceof DOMException) {
-        throw failed;
+      while (true) {
+        let next: IteratorResult<string>;
+        try {
+          next = await lines.next();
+        } catch (err) {
+          const failed = failure(err);
+          if (failed instanceof UserError || failed instanceof DOMException) {
+            throw failed;
+          }
+          throw new UserError(
+            `Connection to ${baseUrl} closed before a response was received: ${failed.message}`,
+          );
+        }
+        if (next.done) break;
+        if (next.value === "") continue;
+        const frame = readReplyFrame<T>(next.value, requestId, request.type);
+        if (frame.kind === "part") {
+          parts.push(frame.payload);
+          options.onPart?.(frame.payload);
+        } else if (frame.kind === "error") throw frame.error;
+        else if (frame.kind === "payload") {
+          return { kind: "payload", payload: frame.payload };
+        }
       }
-      throw new UserError(
-        `Connection to ${baseUrl} closed before a response was received: ${failed.message}`,
-      );
-    }
-    for (const line of body.split("\n")) {
-      if (line === "") continue;
-      let message: unknown;
-      try {
-        message = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (
-        typeof message !== "object" || message === null ||
-        !("id" in message) || message.id !== requestId ||
-        !("type" in message)
-      ) continue;
-      if (message.type === "error" && "error" in message) {
-        throw new ServerResponseError(
-          message.error as { code: string; message: string; details?: unknown },
-        );
-      }
-      if ("payload" in message) {
-        return { kind: "payload", payload: message.payload as T };
-      }
+    } finally {
+      await lines.return(undefined);
     }
     throw new UserError(
       `Connection to ${baseUrl} closed before a response was received`,
@@ -1179,6 +1683,7 @@ function httpRefusal(
 function requestOverSocket<T>(
   options: RequestResponseOptions,
   request: { type: string; id?: string; payload?: unknown },
+  parts: unknown[],
 ): Promise<T> {
   const baseUrl = toWebSocketUrl(options.server);
   const extraHeaders = options.headers ?? resolveExtraHeaders();
@@ -1196,7 +1701,7 @@ function requestOverSocket<T>(
 
   const raw = new Promise<T>((resolve, reject) => {
     let settled = false;
-    const timer = setTimeout(() => {
+    const onTimeout = () => {
       if (!settled) {
         settled = true;
         try {
@@ -1208,7 +1713,8 @@ function requestOverSocket<T>(
           ),
         );
       }
-    }, timeoutMs);
+    };
+    let timer = setTimeout(onTimeout, timeoutMs);
 
     const cleanup = () => {
       clearTimeout(timer);
@@ -1270,42 +1776,35 @@ function requestOverSocket<T>(
     };
 
     const handleFrame = (text: string) => {
-      try {
-        const message = JSON.parse(text);
-        if (
-          typeof message !== "object" || message === null ||
-          !("type" in message) || typeof message.type !== "string" ||
-          !("id" in message) || message.id !== requestId
-        ) {
-          return;
+      if (settled) return;
+      const frame = readReplyFrame<T>(text, requestId, request.type);
+      if (frame.kind === "other") return;
+      if (frame.kind === "part") {
+        parts.push(frame.payload);
+        if (options.onPart !== undefined) {
+          clearTimeout(timer);
+          timer = setTimeout(onTimeout, timeoutMs);
+          options.onPart(frame.payload);
         }
-        if (message.type === "error") {
-          settled = true;
-          cleanup();
-          try {
-            socket.close();
-          } catch { /* already closed */ }
-          reject(new ServerResponseError(message.error));
-          return;
-        }
-        if ("payload" in message) {
-          settled = true;
-          cleanup();
-          try {
-            socket.close();
-          } catch { /* already closed */ }
-          resolve(message.payload as T);
-        }
-      } catch { /* not a protocol frame */ }
-    };
-
-    socket.onmessage = (event) => {
-      if (typeof event.data === "string") {
-        handleFrame(event.data);
         return;
       }
-      if (!(event.data instanceof ArrayBuffer)) return;
-      gunzipFrame(event.data).then(handleFrame).catch((err: unknown) => {
+      settled = true;
+      cleanup();
+      try {
+        socket.close();
+      } catch { /* already closed */ }
+      if (frame.kind === "error") reject(frame.error);
+      else resolve(frame.payload);
+    };
+
+    // compressed frames decode asynchronously; one at a time keeps parts in order
+    let frames: Promise<void> = Promise.resolve();
+    socket.onmessage = (event) => {
+      const data: unknown = event.data;
+      if (typeof data !== "string" && !(data instanceof ArrayBuffer)) return;
+      frames = frames.then(async () => {
+        handleFrame(typeof data === "string" ? data : await gunzipFrame(data));
+      }).catch((err: unknown) => {
         if (settled) return;
         settled = true;
         cleanup();
@@ -1467,10 +1966,21 @@ export interface SubscribeServerOptions {
   readonly headers?: Record<string, string>;
 }
 
-export async function* subscribeServerEvents(
+/** a subscription serve has acknowledged; close is safe to call more than once */
+export interface ServerSubscription {
+  readonly events: AsyncGenerator<Record<string, unknown>>;
+  close(): void;
+}
+
+/**
+ * resolves once serve acknowledges the subscription, so events from then on
+ * are queued even before the caller iterates; rejects, closing the socket,
+ * on a server error, a close or an abort before that
+ */
+export async function openServerSubscription(
   options: SubscribeServerOptions,
   request: { type: string; payload?: unknown },
-): AsyncGenerator<Record<string, unknown>> {
+): Promise<ServerSubscription> {
   const baseUrl = toWebSocketUrl(options.server);
   const extraHeaders = options.headers ?? resolveExtraHeaders();
   const headers: Record<string, string> = { ...extraHeaders };
@@ -1478,7 +1988,6 @@ export async function* subscribeServerEvents(
     headers["Authorization"] = `Bearer ${options.token}`;
   }
   const requestId = crypto.randomUUID();
-  const socket = createSocket(baseUrl, headers, options.caCerts);
 
   type QueueItem =
     | { kind: "message"; data: Record<string, unknown> }
@@ -1486,25 +1995,50 @@ export async function* subscribeServerEvents(
     | { kind: "close" };
 
   const queue: QueueItem[] = [];
-  let resolve: (() => void) | null = null;
+  let wake: (() => void) | null = null;
   let subscriptionId: string | undefined;
+  let closed = false;
+  let settle: {
+    resolve: () => void;
+    reject: (error: Error) => void;
+  } | null = null;
 
   function enqueue(item: QueueItem) {
+    if (settle) {
+      if (item.kind === "message") {
+        queue.push(item);
+        return;
+      }
+      const { reject } = settle;
+      settle = null;
+      close();
+      reject(
+        item.kind === "error"
+          ? item.error
+          : new UserError("The server closed the subscription before it began"),
+      );
+      return;
+    }
     queue.push(item);
-    if (resolve) {
-      resolve();
-      resolve = null;
+    if (wake) {
+      wake();
+      wake = null;
     }
   }
 
   function waitForItem(): Promise<void> {
     if (queue.length > 0) return Promise.resolve();
     return new Promise<void>((r) => {
-      resolve = r;
+      wake = r;
     });
   }
 
-  const onAbort = () => {
+  const socket = createSocket(baseUrl, headers, options.caCerts);
+
+  function close() {
+    if (closed) return;
+    closed = true;
+    options.signal?.removeEventListener("abort", onAbort);
     if (socket.readyState === WebSocket.OPEN && subscriptionId) {
       socket.send(JSON.stringify({
         type: "audit.unsubscribe",
@@ -1514,10 +2048,20 @@ export async function* subscribeServerEvents(
     try {
       socket.close();
     } catch { /* already closed */ }
-    enqueue({ kind: "close" });
-  };
+    queue.push({ kind: "close" });
+    if (wake) {
+      wake();
+      wake = null;
+    }
+  }
 
-  options.signal?.addEventListener("abort", onAbort, { once: true });
+  function onAbort() {
+    if (settle) {
+      enqueue({ kind: "error", error: new UserError("Subscription aborted") });
+    } else {
+      close();
+    }
+  }
 
   socket.onerror = (event) => {
     const msg = event instanceof ErrorEvent ? event.message : "unknown";
@@ -1556,6 +2100,11 @@ export async function* subscribeServerEvents(
       ) {
         const payload = message.payload as { subscriptionId: string };
         subscriptionId = payload.subscriptionId;
+        if (settle) {
+          const { resolve } = settle;
+          settle = null;
+          resolve();
+        }
         return;
       }
 
@@ -1568,22 +2117,33 @@ export async function* subscribeServerEvents(
     } catch { /* not a protocol frame */ }
   };
 
-  try {
-    while (true) {
-      await waitForItem();
-      while (queue.length > 0) {
-        const item = queue.shift()!;
-        if (item.kind === "close") return;
-        if (item.kind === "error") throw item.error;
-        yield item.data;
-      }
-    }
-  } finally {
-    options.signal?.removeEventListener("abort", onAbort);
+  async function* events(): AsyncGenerator<Record<string, unknown>> {
     try {
-      socket.close();
-    } catch { /* already closed */ }
+      while (true) {
+        await waitForItem();
+        while (queue.length > 0) {
+          const item = queue.shift()!;
+          if (item.kind === "close") return;
+          if (item.kind === "error") throw item.error;
+          yield item.data;
+        }
+      }
+    } finally {
+      close();
+    }
   }
+
+  return await new Promise<ServerSubscription>((resolve, reject) => {
+    settle = {
+      resolve: () => resolve({ events: events(), close }),
+      reject,
+    };
+    if (options.signal?.aborted) {
+      onAbort();
+      return;
+    }
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 // deno-lint-ignore no-explicit-any
@@ -1658,7 +2218,18 @@ export async function probeHandshakeStatus(
 
 interface HandshakeProbe {
   status?: number;
+  location?: string;
+  retryAfter?: string;
   refused: boolean;
+  /** serve's own reason for a 403 it gives a host or origin it does not trust */
+  refusal?: string;
+}
+
+const ORIGIN_REFUSAL =
+  /^Forbidden: ((?:untrusted|malformed) (?:host|origin): .*)$/;
+
+function originRefusalMessage(wsUrl: string, refusal: string): string {
+  return `${wsUrl} refused the connection (${refusal}); start serve with --trusted-hosts naming that host, or connect through an address serve trusts`;
 }
 
 // kept in step with isConnectionRefused in packages/client, which src cannot import
@@ -1681,16 +2252,35 @@ function isConnectionRefused(error: unknown): boolean {
   return false;
 }
 
-/** serve is restarting when nothing listens or a proxy answers 502/503/504 */
-export async function probeServeRestarting(
+/**
+ * Why a connect to serve failed: nothing listens or a proxy answers
+ * 502/503/504, no HTTP answer came at all, a 429, or any other answer.
+ */
+export interface ServeProbe {
+  readonly state: "restarting" | "unreachable" | "limited" | "answered";
+  /** what a 429 asked for */
+  readonly retryAfterMs?: number;
+}
+
+export async function probeServe(
   wsUrl: string,
   headers: Record<string, string> = {},
   caCerts?: string[],
-): Promise<boolean> {
+): Promise<ServeProbe> {
   const probe = await probeHandshake(wsUrl, headers, caCerts);
-  return probe.status === undefined
-    ? probe.refused
-    : RESTART_STATUSES.has(probe.status);
+  if (probe.status === undefined) {
+    return { state: probe.refused ? "restarting" : "unreachable" };
+  }
+  if (probe.status === 429) {
+    const seconds = parseRetryAfter(probe.retryAfter ?? null);
+    return {
+      state: "limited",
+      ...(seconds !== undefined && { retryAfterMs: seconds * 1_000 }),
+    };
+  }
+  return {
+    state: RESTART_STATUSES.has(probe.status) ? "restarting" : "answered",
+  };
 }
 
 async function probeHandshake(
@@ -1724,8 +2314,19 @@ async function probeHandshake(
       redirect: "manual",
       signal: AbortSignal.timeout(HANDSHAKE_PROBE_TIMEOUT_MS),
     });
-    await response.body?.cancel();
-    return { status: response.status, refused: false };
+    const refusal = response.status === 403
+      ? (await response.text()).slice(0, 512).trim().match(ORIGIN_REFUSAL)
+        ?.[1]
+      : (await response.body?.cancel(), undefined);
+    const location = response.headers.get("location");
+    const retryAfter = response.headers.get("retry-after");
+    return {
+      status: response.status,
+      ...(location !== null && { location }),
+      ...(retryAfter !== null && { retryAfter }),
+      ...(refusal !== undefined && { refusal }),
+      refused: false,
+    };
   } catch (error) {
     return { refused: isConnectionRefused(error) };
   } finally {
@@ -1745,9 +2346,17 @@ function describeHandshakeStatus(
   wsUrl: string,
   statusCode: number,
   originalMessage: string,
+  location?: string,
+  refusal?: string,
 ): string {
+  if (isRedirectStatus(statusCode)) {
+    return describeRefusedRedirect(wsUrl, "", statusCode, location ?? null);
+  }
   if (statusCode === 429) {
     return "Rate-limited by server — try again later";
+  }
+  if (statusCode === 403 && refusal !== undefined) {
+    return originRefusalMessage(wsUrl, refusal);
   }
   if (statusCode === 401 || statusCode === 403) {
     return authFailedMessage(wsUrl);
@@ -1775,8 +2384,13 @@ export function describeStatuslessFailure(
   originalMessage: string,
   probedStatus: number | undefined,
   sentToken: boolean,
+  probedLocation?: string,
+  probedRefusal?: string,
 ): string {
   if (probedStatus === undefined) return originalMessage;
+  if (probedStatus === 403 && probedRefusal !== undefined) {
+    return originRefusalMessage(wsUrl, probedRefusal);
+  }
   if (probedStatus === 401 || probedStatus === 403) {
     if (!sentToken) return authFailedMessage(wsUrl);
     if (new URL(wsUrl).protocol === "wss:") {
@@ -1787,7 +2401,12 @@ export function describeStatuslessFailure(
     }
     return originalMessage;
   }
-  return describeHandshakeStatus(wsUrl, probedStatus, originalMessage);
+  return describeHandshakeStatus(
+    wsUrl,
+    probedStatus,
+    originalMessage,
+    probedLocation,
+  );
 }
 
 /**
@@ -1799,7 +2418,7 @@ function isHttp2RetryFailure(message: string): boolean {
     message.includes("stream error received");
 }
 
-async function classifyConnectionError(
+export async function classifyConnectionError(
   wsUrl: string,
   originalMessage: string,
   headers: Record<string, string>,
@@ -1828,8 +2447,19 @@ async function diagnoseConnectFailure(
     // the server answered with a status of its own; the probe below only covers
     // connections that never got one
     const status = parseInt(statusMatch[1], 10);
+    // the WebSocket error carries no Location or body; the tokenless probe
+    // reads them
+    const probe = isRedirectStatus(status) || status === 403
+      ? await probeHandshake(wsUrl, headers, caCerts)
+      : undefined;
     return {
-      message: describeHandshakeStatus(wsUrl, status, originalMessage),
+      message: describeHandshakeStatus(
+        wsUrl,
+        status,
+        originalMessage,
+        probe?.location,
+        probe?.refusal,
+      ),
       ...(RESTART_STATUSES.has(status) && { unreachable: `HTTP ${status}` }),
     };
   }
@@ -1845,6 +2475,8 @@ async function diagnoseConnectFailure(
     originalMessage,
     probed,
     sentToken,
+    probe.location,
+    probe.refusal,
   );
   if (!message.includes(originalMessage)) {
     logger.debug`Connect failure reported as ${message}: ${originalMessage}`;
@@ -1873,6 +2505,9 @@ export function createTlsHttpClient(
     return create(options);
   } catch (e: unknown) {
     const detail = e instanceof Error ? e.message : String(e);
+    if (options.caCerts?.length && storeLoadsWithout(options, create)) {
+      throw caCertRejection(options.caCerts, detail);
+    }
     throw new UserError(
       `Could not read the OS certificate store: ${detail} — swamp defaults ` +
         `DENO_TLS_CA_STORE to "system,mozilla"; re-run with ` +
@@ -1883,13 +2518,50 @@ export function createTlsHttpClient(
   }
 }
 
+/** a client built from the same options minus the CA certificates tells which input failed */
+function storeLoadsWithout(
+  options: Deno.CreateHttpClientOptions,
+  create: typeof Deno.createHttpClient,
+): boolean {
+  const { caCerts: _caCerts, ...rest } = options;
+  try {
+    using _client = create(rest);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function caCertRejection(caCerts: string[], detail: string): UserError {
+  const state = httpClientState();
+  const path = state.resolvedEnvCaCertPath !== undefined &&
+      state.resolvedEnvCaCerts?.some((pem) => caCerts.includes(pem))
+    ? state.resolvedEnvCaCertPath
+    : undefined;
+  const reason = `is not a valid PEM certificate: ${detail} — it must hold ` +
+    `one or more "-----BEGIN CERTIFICATE-----" blocks of base64 DER`;
+  if (path === undefined) {
+    return new UserError(
+      `The CA certificate file given by --ca-cert or SWAMP_CA_CERT ${reason}`,
+    );
+  }
+  return markErrorPaths(
+    new UserError(
+      `The CA certificate file '${path}' given by --ca-cert or SWAMP_CA_CERT ${reason}`,
+    ),
+    [path],
+  );
+}
+
 const httpClientState = processRuntimeSlot<{
   wsHttpClient: Deno.HttpClient | undefined;
   resolvedEnvCaCerts: string[] | undefined;
+  resolvedEnvCaCertPath: string | undefined;
   cachedCaCertClient: Deno.HttpClient | undefined;
 }>(() => ({
   wsHttpClient: undefined,
   resolvedEnvCaCerts: undefined,
+  resolvedEnvCaCertPath: undefined,
   cachedCaCertClient: undefined,
 }));
 
@@ -1936,7 +2608,9 @@ export function getEnvCaCerts(): string[] | undefined {
     return undefined;
   }
   try {
-    state.resolvedEnvCaCerts = [Deno.readTextFileSync(certPath)];
+    const pem = Deno.readTextFileSync(certPath);
+    state.resolvedEnvCaCerts = [pem];
+    state.resolvedEnvCaCertPath = certPath;
   } catch (e: unknown) {
     const detail = e instanceof Error ? e.message : String(e);
     throw markErrorPaths(
@@ -1954,10 +2628,12 @@ export function getEnvCaCerts(): string[] | undefined {
  * CA reads it on every repeat
  */
 export function resetEnvCaCertsForTesting(): void {
-  httpClientState().resolvedEnvCaCerts = undefined;
+  const state = httpClientState();
+  state.resolvedEnvCaCerts = undefined;
+  state.resolvedEnvCaCertPath = undefined;
 }
 
-function createSocket(
+export function createSocket(
   url: string,
   headers?: Record<string, string>,
   caCerts?: string[],
@@ -1986,7 +2662,7 @@ function createSocket(
  */
 const SESSION_REVOKED_CLOSE_CODE = 4003;
 
-function describeServerClose(event: CloseEvent): string {
+export function describeServerClose(event: CloseEvent): string {
   const parts: string[] = [];
   if (event.code !== 1000 && event.code !== 1005) {
     parts.push(`code ${event.code}`);
@@ -2013,8 +2689,19 @@ export function diagnoseTlsMessage(
   if (message.includes("UnknownIssuer")) {
     return (
       `TLS certificate rejected: the server's certificate issuer is ` +
-      `not trusted. If using a self-signed certificate, pass it with ` +
-      `--ca-cert /path/to/cert.pem or set SWAMP_CA_CERT=/path/to/cert.pem`
+      `not trusted. If the server uses a self-signed certificate or a ` +
+      `private CA, pass it with --ca-cert /path/to/ca.pem or set ` +
+      `SWAMP_CA_CERT=/path/to/ca.pem`
+    );
+  }
+
+  if (message.includes("BadSignature")) {
+    return (
+      `TLS certificate rejected: ${message} — the server's certificate ` +
+      `names a trusted CA as its issuer, but that CA did not sign it. If ` +
+      `you passed --ca-cert or SWAMP_CA_CERT, check that the file holds the ` +
+      `CA that signed the server's certificate; otherwise a proxy that ` +
+      `intercepts TLS may be re-signing the connection`
     );
   }
 
@@ -2048,6 +2735,123 @@ type StreamOutcome =
   | { kind: "elsewhere"; instanceId: string }
   | { kind: "interrupted"; instanceId: string; reason: string };
 
+/**
+ * an abort of a run on serve, kept across reconnections. Serve takes a cancel
+ * that names a request as "stop watching"; only one that names the run stops it
+ */
+class RunStop {
+  readonly confirmMs: number;
+  /** learned from the stream, or given by the request that names a run */
+  runId: string | undefined;
+  /** the request reached serve, so a run may exist */
+  sent = false;
+  #deadline: number | undefined;
+  #cancelsSent = 0;
+  #firstCancelAt = 0;
+  readonly #options: ServerRunOptions;
+  readonly #request: OutboundRequest;
+  readonly #log: (message: string) => void;
+  readonly #listeners = new Set<() => void>();
+
+  constructor(options: ServerRunOptions, request: OutboundRequest) {
+    this.#options = options;
+    this.#request = request;
+    this.#log = options.log ?? getReconnectLogger();
+    this.confirmMs = options.stopConfirmMs ?? STOP_CONFIRM_MS;
+    if (request.type === "workflow.resume" && "runId" in request.payload) {
+      this.runId = request.payload.runId;
+    }
+    if (options.signal?.aborted) this.#onAbort();
+    else options.signal?.addEventListener("abort", this.#onAbort);
+  }
+
+  get requested(): boolean {
+    return this.#deadline !== undefined;
+  }
+
+  /** what is left to confirm the stop; everything while none was asked for */
+  remainingMs(): number {
+    return this.#deadline === undefined
+      ? Infinity
+      : this.#deadline - Date.now();
+  }
+
+  /**
+   * the run id to cancel now, or undefined when none is due. Counted over the
+   * whole stop, so a connection that keeps dropping does not add to them
+   */
+  takeDueCancel(): string | undefined {
+    if (!this.requested || !this.sent || this.runId === undefined) return;
+    if (this.#cancelsSent > STOP_RESEND_RATIOS.length) return;
+    const now = Date.now();
+    if (this.#cancelsSent === 0) {
+      this.#firstCancelAt = now;
+    } else {
+      const wait = this.confirmMs * STOP_RESEND_RATIOS[this.#cancelsSent - 1];
+      if (now < this.#firstCancelAt + wait) return;
+    }
+    this.#cancelsSent++;
+    return this.runId;
+  }
+
+  learnRunId(runId: string): void {
+    const isNew = this.runId !== runId;
+    this.runId = runId;
+    if (isNew && this.requested) this.#log(`Stopping run ${runId}...`);
+  }
+
+  onRequested(listener: () => void): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  unconfirmed(detail?: string): UserError {
+    const why = detail ? ` (${detail})` : "";
+    const { server } = this.#options;
+    const target = formatCommandTarget({ server });
+    if (this.runId === undefined) {
+      return new RunStopUnconfirmedError(
+        `Could not confirm that the run stopped${why}. The server sent no run ID, ` +
+          `so it may have started. Check for it with: swamp run history${target}`,
+      );
+    }
+    const next = this.#request.type === "model.method.run"
+      ? `Check it with: swamp run history${target}. An admin of the server can cancel it: ` +
+        `POST ${
+          toHttpUrl(serverWithoutCredentials(server) ?? "")
+        }/api/v1/cancel/method-run/${this.runId}`
+      : `Cancel it with: swamp workflow cancel --run ${this.runId}${target}`;
+    return new RunStopUnconfirmedError(
+      `Could not confirm that run ${this.runId} stopped${why}, so it may still be going. ${next}`,
+    );
+  }
+
+  dispose(): void {
+    this.#options.signal?.removeEventListener("abort", this.#onAbort);
+  }
+
+  #onAbort = (): void => {
+    if (this.requested) return;
+    this.#deadline = Date.now() + this.confirmMs;
+    if (this.sent) {
+      const reason: unknown = this.#options.signal?.reason;
+      const timedOut = reason instanceof DOMException &&
+        reason.name === "TimeoutError";
+      this.#log(
+        `${timedOut ? "Timed out. " : ""}Stopping ${
+          this.runId === undefined ? "the run" : `run ${this.runId}`
+        }... Press Ctrl-C ${
+          timedOut ? "twice" : "again"
+        } to leave without waiting; the run may then go on.`,
+      );
+    }
+    for (const listener of this.#listeners) listener();
+  };
+}
+
+/** an abort that serve did not confirm: the run may still be going */
+class RunStopUnconfirmedError extends UserError {}
+
 /** the state object tracks the runId and last seen seq across reconnections */
 async function* singleConnectionStream(
   options: ServerRunOptions,
@@ -2056,6 +2860,7 @@ async function* singleConnectionStream(
     payload: { runId: string; afterSeq: number };
   },
   state: { runId: string | undefined; lastSeq: number },
+  stop: RunStop,
 ): AsyncGenerator<
   { kind: string; [key: string]: unknown },
   StreamOutcome
@@ -2090,7 +2895,11 @@ async function* singleConnectionStream(
       const message = JSON.parse(event.data) as ServerMessage;
       if (
         typeof message === "object" && message !== null &&
-        "id" in message && message.id === requestId
+        "id" in message &&
+        (message.id === requestId ||
+          // serve answers a cancel it could not carry out under the run's id
+          (stop.requested && message.type === "error" &&
+            message.id === stop.runId))
       ) {
         queue.push(message);
         notify();
@@ -2144,16 +2953,19 @@ async function* singleConnectionStream(
     };
   });
 
-  let cancelSent = false;
-  let cancelDeadline = Infinity;
-  const onAbort = () => {
-    if (!cancelSent && socket.readyState === WebSocket.OPEN) {
-      cancelSent = true;
-      cancelDeadline = Date.now() + CANCEL_DRAIN_MS;
-      socket.send(JSON.stringify({ type: "cancel", id: requestId }));
-      notify();
+  const attaching = request.type === "run.attach";
+  const cancelIfDue = () => {
+    if (socket.readyState !== WebSocket.OPEN) return;
+    const runId = stop.takeDueCancel();
+    if (runId !== undefined) {
+      socket.send(JSON.stringify({ type: "cancel", id: runId }));
     }
   };
+  const stopListening = stop.onRequested(() => {
+    if (requestSent) cancelIfDue();
+    notify();
+  });
+  let requestSent = false;
 
   try {
     try {
@@ -2177,21 +2989,37 @@ async function* singleConnectionStream(
       }
       throw err;
     }
-    options.signal?.addEventListener("abort", onAbort, { once: true });
-    if (options.signal?.aborted) {
+    // nothing was sent, so nothing runs; a run already started is followed
+    // again so that it can be cancelled
+    if (stop.requested && !attaching) {
       throw new DOMException("Run was aborted", "AbortError");
     }
     socket.send(JSON.stringify({ ...request, id: requestId }));
+    requestSent = true;
+    stop.sent = true;
 
     while (true) {
+      cancelIfDue();
+      if (
+        stop.remainingMs() <= 0 &&
+        // an answer that has already arrived still counts
+        !queue.some((message) => message.type !== "event")
+      ) {
+        // a serve from before every run was detached never answers, and stops
+        // the run when this connection closes
+        throw stop.unconfirmed("the server did not confirm in time");
+      }
       const message = queue.shift();
       if (message !== undefined) {
         if (message.type === "done") {
           return { kind: "done" as const };
         }
         if (message.type === "error") {
-          if (cancelSent || message.error.code === "cancelled") {
+          if (message.error.code === "cancelled") {
             throw new DOMException("Run was cancelled", "AbortError");
+          }
+          if (message.id !== requestId) {
+            throw stop.unconfirmed(message.error.message);
           }
           throw new ServerResponseError(message.error);
         }
@@ -2219,6 +3047,8 @@ async function* singleConnectionStream(
             "runId" in event && !("parentRunId" in event)
           ) {
             state.runId = event.runId as string;
+            stop.learnRunId(state.runId);
+            cancelIfDue();
           }
           if (
             typeof message.event === "object" && message.event !== null &&
@@ -2240,6 +3070,9 @@ async function* singleConnectionStream(
       if (socketClosed) {
         // 4003: the server revoked this session's credential. Reconnecting
         // with the same credential cannot succeed, so report why instead.
+        if (stop.requested && closeCode === SESSION_REVOKED_CLOSE_CODE) {
+          throw stop.unconfirmed(`the server ended this session${closeDetail}`);
+        }
         if (state.runId && closeCode === SESSION_REVOKED_CLOSE_CODE) {
           throw new UserError(
             `The server ended this session${closeDetail}. ` +
@@ -2249,25 +3082,24 @@ async function* singleConnectionStream(
         if (state.runId) {
           return { kind: "disconnected" as const, closeDetail };
         }
+        if (stop.requested) {
+          throw stop.unconfirmed(`the connection closed${closeDetail}`);
+        }
         throw new UserError(
           `Connection to the server closed before the run completed${closeDetail}`,
         );
       }
-      if (cancelSent && Date.now() > cancelDeadline) {
-        throw new DOMException(
-          "Run was cancelled (server did not confirm in time)",
-          "AbortError",
-        );
-      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
       await new Promise<void>((resolve) => {
         wake = resolve;
-        if (cancelSent) {
-          setTimeout(resolve, 250);
+        if (stop.requested) {
+          timer = setTimeout(resolve, Math.min(250, stop.confirmMs / 20));
         }
       });
+      clearTimeout(timer);
     }
   } finally {
-    options.signal?.removeEventListener("abort", onAbort);
+    stopListening();
     try {
       socket.close();
     } catch {
@@ -2280,6 +3112,22 @@ async function* streamServerRun(
   options: ServerRunOptions,
   request: OutboundRequest,
 ): AsyncIterable<{ kind: string; [key: string]: unknown }> {
+  if (options.signal?.aborted) {
+    throw new DOMException("Run was aborted", "AbortError");
+  }
+  const stop = new RunStop(options, request);
+  try {
+    yield* followServerRun(options, request, stop);
+  } finally {
+    stop.dispose();
+  }
+}
+
+async function* followServerRun(
+  options: ServerRunOptions,
+  request: OutboundRequest,
+  stop: RunStop,
+): AsyncIterable<{ kind: string; [key: string]: unknown }> {
   writeRemoteIndicator(options.server);
   const state = { runId: undefined as string | undefined, lastSeq: 0 };
   const sleep = options.sleep ?? delay;
@@ -2290,7 +3138,8 @@ async function* streamServerRun(
   startWindow.begin();
   const notifyRestart = restartNotifier(options);
   const reattachWindow = new RetryWindow(
-    options.reattachBudgetMs ?? REATTACH_BUDGET_MS,
+    options.reattachBudgetMs ?? remoteRunState().reattachBudgetMsForTesting ??
+      REATTACH_BUDGET_MS,
     options,
   );
   let currentRequest: OutboundRequest | {
@@ -2312,7 +3161,23 @@ async function* streamServerRun(
     let outcome: StreamOutcome;
     let receivedEvents = false;
     try {
-      const stream = singleConnectionStream(options, currentRequest, state);
+      const stream = singleConnectionStream(
+        stop.requested
+          ? {
+            ...options,
+            connectTimeoutMs: Math.max(
+              1,
+              Math.min(
+                options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS,
+                stop.remainingMs(),
+              ),
+            ),
+          }
+          : options,
+        currentRequest,
+        state,
+        stop,
+      );
       try {
         while (true) {
           const result = await stream.next();
@@ -2357,7 +3222,17 @@ async function* streamServerRun(
           retryAfterSeconds: (refusal ?? leaderGone)?.retryAfterSeconds,
         };
       } else {
-        if (err instanceof UserError && lastCloseDetail && !receivedEvents) {
+        if (
+          stop.requested && state.runId && !receivedEvents &&
+          currentRequest !== request && err instanceof UserError &&
+          !(err instanceof RunStopUnconfirmedError)
+        ) {
+          throw stop.unconfirmed(err.message);
+        }
+        if (
+          err instanceof UserError && lastCloseDetail && !receivedEvents &&
+          !(err instanceof RunStopUnconfirmedError)
+        ) {
           // A reconnect after the server closed the session failed — most
           // often because the token expired. Say why the session ended, not
           // just why the reconnect was refused.
@@ -2402,6 +3277,10 @@ async function* streamServerRun(
       );
     }
 
+    if (stop.remainingMs() <= 0) {
+      throw stop.unconfirmed("could not reconnect in time");
+    }
+
     let wait: number | undefined;
     if (outcome.kind === "elsewhere") {
       wait = reattachWindow.nextWait(undefined, ELSEWHERE_RETRY_DELAY_MS);
@@ -2433,7 +3312,14 @@ async function* streamServerRun(
         }...`,
       );
     }
-    await sleep(wait, options.signal);
+    try {
+      await (stop.requested
+        ? sleep(Math.min(wait, stop.remainingMs()))
+        : sleep(wait, options.signal));
+    } catch (err) {
+      // told to stop while waiting: reconnect now, to cancel the run
+      if (!stop.requested) throw err;
+    }
     currentRequest = {
       type: "run.attach",
       payload: {
@@ -2457,7 +3343,7 @@ function getReconnectLogger(): (msg: string) => void {
   };
 }
 
-function delay(ms: number, signal?: AbortSignal): Promise<void> {
+export function delay(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return Promise.reject(signal.reason);
   return new Promise((resolve, reject) => {
     const onAbort = () => {

@@ -141,8 +141,10 @@ export function newestStartedFence(
 export type LocalCopyDecision =
   | { readonly kind: "none" }
   | { readonly kind: "current" }
+  /** a prefix of the lineage: the leader's feed brings what it lacks */
+  | { readonly kind: "trailing" }
   | {
-    readonly kind: "missing" | "behind" | "foreign";
+    readonly kind: "missing" | "behind" | "foreign" | "unreplicated";
     readonly lineage: CompleteLineage;
   };
 
@@ -155,20 +157,35 @@ export function decideLocalCopy(
   local: {
     readonly copy?: LocalCopyState;
     readonly lineage?: ReplicationLineage;
+    /** the copy's high-water cursor, read only when following */
+    readonly held?: number;
+    /** the commit at `held`, when it is still stored */
+    readonly heldCommit?: CommitIdentity;
+    /** the highest writer fence the copy has seen */
+    readonly writerFence?: number;
   } | undefined,
   lineages: readonly PublishedLineage[],
   replicaRoot: ReplicaRoot,
+  options: {
+    readonly following?: boolean;
+    /** the caller follows the leader's feed next and serves nothing before */
+    readonly mayTrail?: boolean;
+  } = {},
 ): LocalCopyDecision {
   const current = currentLineage(lineages, replicaRoot);
   if (current === undefined) return { kind: "none" };
   const head = current.head;
-  const restore = (kind: "missing" | "behind" | "foreign") => ({
+  const restore = (
+    kind: "missing" | "behind" | "foreign" | "unreplicated",
+  ) => ({
     kind,
     lineage: current,
   });
   if (local === undefined) return restore("missing");
+  const following = options.following === true;
   const own = local.lineage;
   if (
+    !following &&
     own !== undefined && replicaRoot.matches(own.replicaRoot) &&
     own.lineageFence > current.fence &&
     newestStartedFence(lineages, replicaRoot) === own.lineageFence
@@ -182,9 +199,44 @@ export function decideLocalCopy(
   ) {
     return restore("foreign");
   }
-  return compareTxid(copy.txid, head.txid) >= 0
-    ? { kind: "current" }
-    : restore("behind");
+  if (compareTxid(copy.txid, head.txid) < 0) {
+    return following && options.mayTrail === true &&
+        isPrefixOf(head, copy, local)
+      ? { kind: "trailing" }
+      : restore("behind");
+  }
+  if (
+    following && (local.held === undefined || local.held > head.mark.cursor)
+  ) {
+    return restore("unreplicated");
+  }
+  return { kind: "current" };
+}
+
+/**
+ * whether a copy of the head's lineage holds only commits the lineage holds
+ * too. One that wrote a lineage since its restore may hold its own, and a claim
+ * moves only under a newer writer, whose fence the copy then lacks
+ */
+function isPrefixOf(
+  head: LineageHead,
+  copy: LocalCopyState,
+  local: {
+    readonly lineage?: ReplicationLineage;
+    readonly held?: number;
+    readonly heldCommit?: CommitIdentity;
+    readonly writerFence?: number;
+  },
+): boolean {
+  const { lineage: own, held, heldCommit } = local;
+  if (own !== undefined && own.lineageFence >= copy.lineageFence) return false;
+  if (local.writerFence !== head.writerFence) return false;
+  if (held === undefined || held === 0 || held > head.mark.cursor) return false;
+  const marked = head.mark.commit;
+  return held < head.mark.cursor || marked === undefined ||
+    (heldCommit !== undefined && heldCommit.namespace === marked.namespace &&
+      heldCommit.partition === marked.partition &&
+      heldCommit.seq === marked.seq && heldCommit.txnId === marked.txnId);
 }
 
 /**

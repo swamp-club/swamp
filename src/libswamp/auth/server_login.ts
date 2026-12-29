@@ -18,10 +18,16 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { ServerCredential } from "../../domain/auth/server_credential.ts";
-import { normalizeServerUrl } from "../../domain/auth/server_url.ts";
+import {
+  describeRefusedRedirect,
+  isRedirectStatus,
+  normalizeServerUrl,
+} from "../../domain/auth/server_url.ts";
 import { openBrowser } from "../../infrastructure/process/browser.ts";
 import { FileServerCredentialRepository } from "../../infrastructure/persistence/server_credential_repository.ts";
 import { describeCauses, UserError } from "../../domain/errors.ts";
+import { SERVE_NOT_LEADER_CODE } from "../../domain/datastore_v3/serve_leader.ts";
+import { resolveExtraHeaders } from "../../domain/auth/extra_headers.ts";
 
 export interface ServerLoginData {
   readonly token: string;
@@ -116,10 +122,21 @@ async function fetchFromServer(
   serverUrl: string,
   method: string,
   path: string,
+  extraHeaders: Record<string, string>,
   init: RequestInit & { signal: AbortSignal },
 ): Promise<Response> {
+  // set() so a pass-through header of any casing cannot join a protocol header
+  const headers = new Headers(extraHeaders);
+  new Headers(init.headers).forEach((value, name) => headers.set(name, value));
+  let response: Response;
   try {
-    return await fetch(`${serverUrl}${path}`, { ...init, method });
+    response = await fetch(`${serverUrl}${path}`, {
+      ...init,
+      method,
+      headers,
+      // a redirect would carry the pass-through headers and device code elsewhere
+      redirect: "manual",
+    });
   } catch (err) {
     if (init.signal.aborted) throw err;
     throw new UserError(
@@ -128,6 +145,18 @@ async function fetchFromServer(
       }`,
     );
   }
+  if (isRedirectStatus(response.status)) {
+    await response.body?.cancel();
+    throw new UserError(
+      describeRefusedRedirect(
+        `${serverUrl}${path}`,
+        path,
+        response.status,
+        response.headers.get("location"),
+      ),
+    );
+  }
+  return response;
 }
 
 async function readServerJson<T>(
@@ -149,9 +178,13 @@ async function readServerJson<T>(
 }
 
 export function createServerLoginDeps(
-  options?: { httpClient?: Deno.HttpClient },
+  options?: {
+    httpClient?: Deno.HttpClient;
+    extraHeaders?: Record<string, string>;
+  },
 ): ServerLoginDeps {
   const repo = new FileServerCredentialRepository();
+  const extraHeaders = options?.extraHeaders ?? resolveExtraHeaders();
   const clientOpts: Record<string, unknown> = {};
   if (options?.httpClient) clientOpts.client = options.httpClient;
   return {
@@ -160,10 +193,16 @@ export function createServerLoginDeps(
       signal: AbortSignal,
     ): Promise<AuthDiscovery> => {
       const httpUrl = wsToHttp(serverUrl);
-      const resp = await fetchFromServer(httpUrl, "GET", "/auth/info", {
-        signal,
-        ...clientOpts,
-      });
+      const resp = await fetchFromServer(
+        httpUrl,
+        "GET",
+        "/auth/info",
+        extraHeaders,
+        {
+          signal,
+          ...clientOpts,
+        },
+      );
       if (!resp.ok) {
         throw new UserError(
           `Failed to discover auth mode: ${resp.status} ${resp.statusText}`,
@@ -183,10 +222,16 @@ export function createServerLoginDeps(
       signal: AbortSignal,
     ): Promise<DeviceAuthResponse> => {
       const httpUrl = wsToHttp(serverUrl);
-      const resp = await fetchFromServer(httpUrl, "POST", "/auth/device", {
-        signal,
-        ...clientOpts,
-      });
+      const resp = await fetchFromServer(
+        httpUrl,
+        "POST",
+        "/auth/device",
+        extraHeaders,
+        {
+          signal,
+          ...clientOpts,
+        },
+      );
       if (!resp.ok) {
         throw new UserError(
           `Failed to start device authorization: ${resp.status} ${resp.statusText}`,
@@ -211,14 +256,23 @@ export function createServerLoginDeps(
         httpUrl,
         "POST",
         "/auth/device/token",
+        extraHeaders,
         {
-          headers: { "content-type": "application/json" },
+          // a fresh connection lets a load balancer pick another serve node
+          headers: {
+            "content-type": "application/json",
+            "connection": "close",
+          },
           body: JSON.stringify({ deviceCode }),
           signal,
           ...clientOpts,
         },
       );
       if (resp.status === 202) {
+        throw new DeviceAuthPendingError();
+      }
+      // a team node with no leader to reach asks for the poll again
+      if (resp.status === 503 && await isServeNotLeader(resp)) {
         throw new DeviceAuthPendingError();
       }
       if (resp.status === 403 || resp.status === 410) {
@@ -253,6 +307,15 @@ export function createServerLoginDeps(
     saveCredential: (credential: ServerCredential) => repo.save(credential),
     normalizeServerUrl,
   };
+}
+
+async function isServeNotLeader(resp: Response): Promise<boolean> {
+  try {
+    const body = await resp.json() as { code?: unknown };
+    return body.code === SERVE_NOT_LEADER_CODE;
+  } catch {
+    return false;
+  }
 }
 
 function delay(ms: number, signal: AbortSignal): Promise<void> {

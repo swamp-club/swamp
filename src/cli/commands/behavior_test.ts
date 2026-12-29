@@ -128,6 +128,7 @@ Deno.test("behaviorCommand: has the full behavior command set and no method leve
     "get",
     "edit",
     "delete",
+    "reconnect",
     "validate",
     "evaluate",
     "search",
@@ -137,6 +138,7 @@ Deno.test("behaviorCommand: has the full behavior command set and no method leve
     "history",
     "output",
     "type",
+    "lifecycle",
   ]);
   assertEquals(behaviorCommand.getCommand("method", true), undefined);
 });
@@ -283,9 +285,11 @@ Deno.test("behaviorRunCommand: describes the run in behavior words, otherwise as
         "Execute a method on a model.",
         "Execute a method on a behavior.",
       )
-      .replace("holds the model lock", "holds the behavior lock")
+      .replaceAll("holds the model lock", "holds the behavior lock")
       .replace("No model matches", "No behavior matches")
-      .replace("The model does not define", "The behavior does not define"),
+      .replace("The model does not define", "The behavior does not define")
+      .replace("may define a model of", "may define a behavior of")
+      .replace("'swamp model reconnect'", "'swamp behavior reconnect'"),
   );
   assertStringIncludes(behaviorRunCommand.getDescription(), "model_not_found");
 });
@@ -328,6 +332,7 @@ Deno.test("behaviorCommand: the CLI schema lists the full subtree", () => {
       "get",
       "edit",
       "delete",
+      "reconnect",
       "validate",
       "evaluate",
       "search",
@@ -349,6 +354,10 @@ Deno.test("behaviorCommand: the CLI schema lists the full subtree", () => {
       "type",
       "type describe",
       "type search",
+      "lifecycle",
+      "lifecycle set",
+      "lifecycle check",
+      "lifecycle history",
     ],
   );
   const run = schema.root.subcommands.find((cmd) => cmd.name === "run");
@@ -421,4 +430,31 @@ Deno.test("modelMethodRunCommand: direct type execution error still names the le
       "swamp model @swamp/echo method run echo <name>",
     );
   }
+});
+
+Deno.test("behaviorRunCommand: --definition-tag needs a type to create from, and refuses a reserved key before any request", async () => {
+  const run = async (args: string[]) => {
+    try {
+      await (await root()).parse([
+        "behavior",
+        "run",
+        ...args,
+        "--json",
+        "--server",
+        "ws://localhost:9999",
+        "--token",
+        "test.token",
+      ]);
+    } catch (error) {
+      return (error as Error).message;
+    }
+    return "";
+  };
+  const existing = await run(["item-1", "open", "--definition-tag", "a=b"]);
+  assertStringIncludes(existing, "needs a @type");
+  assertStringIncludes(existing, "swamp behavior edit item-1");
+  assertStringIncludes(
+    await run(["@t/x", "open", "item-1", "--definition-tag", "specName=b"]),
+    "Tag 'specName' from --definition-tag is reserved",
+  );
 });

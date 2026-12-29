@@ -32,6 +32,7 @@ import {
   RepoService,
 } from "./repo_service.ts";
 import { RepoPath } from "./repo_path.ts";
+import { RepoMarkerSchema } from "./repo_marker_schema.ts";
 import { SKILL_DIRS } from "./skill_dirs.ts";
 import { SUPERSEDED_SKILLS, supersededSkillDirs } from "./superseded_skills.ts";
 import { UserError } from "../errors.ts";
@@ -39,6 +40,7 @@ import { BRIEF_HEADER } from "../start/brief.ts";
 import { normalizeHookInput } from "../audit/hook_input.ts";
 import {
   type AiTool,
+  type RepoMarkerData,
   RepoMarkerRepository,
 } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { writeCustomTools } from "../../infrastructure/persistence/custom_tools_repository.ts";
@@ -235,6 +237,182 @@ Deno.test("RepoService.init succeeds with force on existing repo", async () => {
     const result = await service.init(repoPath, { force: true });
 
     assertEquals(result.version, "0.1.0");
+  });
+});
+
+const FULL_MARKER: RepoMarkerData = {
+  swampVersion: "0.0.1",
+  initializedAt: "2024-01-15T10:30:00.000Z",
+  upgradedAt: "2024-02-01T00:00:00.000Z",
+  modelsDir: "automation/models",
+  workflowsDir: "automation/workflows",
+  vaultsDir: "automation/vaults",
+  datastoresDir: "automation/datastores",
+  reportsDir: "automation/reports",
+  webhooksDir: "automation/webhooks",
+  auditSinksDir: "automation/audit-sinks",
+  eventSourcesDir: "automation/event-sources",
+  repoId: "04ac3106-3066-4972-b113-d91a2ae22b0d",
+  telemetryEndpoint: "https://telemetry.example.invalid",
+  telemetryDisabled: true,
+  telemetryKeepFlushed: true,
+  tools: ["kiro"],
+  logLevel: "warning",
+  gitignoreManaged: false,
+  datastore: { type: "filesystem", path: "/srv/shared", format: 3 },
+  trustedCollectives: ["swamp", "acme"],
+  trustMemberCollectives: true,
+  extensionInstallPolicy: "trusted",
+  skillMigrationDismissed: true,
+  autoGc: true,
+  garbageCollection: { workflowRuns: "7d" },
+  resourceSize: { maxBytes: 100_000_000 },
+  defaultVault: "prod",
+  serverAddress: "http://127.0.0.1:9090",
+};
+
+async function forceInitOver(
+  marker: RepoMarkerData,
+  options: { serverAddress?: string; vaults?: DefaultVaultStore } = {},
+) {
+  const tempDir = await Deno.makeTempDir({ prefix: "swamp-force-init-" });
+  try {
+    const service = testService("0.1.0", tempDir);
+    const repoPath = RepoPath.create(tempDir);
+    await new RepoMarkerRepository().write(repoPath, marker);
+    const result = await service.init(repoPath, {
+      force: true,
+      tools: [],
+      serverAddress: options.serverAddress,
+      defaultVaultStore: options.vaults,
+    });
+    return { result, marker: (await service.getMarker(repoPath))! };
+  } finally {
+    await Deno.remove(tempDir, { recursive: true }).catch((error) => {
+      if (Deno.build.os !== "windows") throw error;
+    });
+  }
+}
+
+Deno.test("RepoService.init --force keeps every setting in .swamp.yaml except the tools", async () => {
+  // a key added to the marker fails here until FULL_MARKER covers it; tool is
+  // the legacy key a read converts
+  assertEquals(
+    Object.keys(FULL_MARKER).sort(),
+    Object.keys(RepoMarkerSchema.shape).filter((key) => key !== "tool").sort(),
+  );
+
+  const { result, marker } = await forceInitOver(FULL_MARKER, {
+    vaults: memoryVaultStore(),
+  });
+
+  assert(marker.upgradedAt !== FULL_MARKER.upgradedAt);
+  assertEquals(marker, {
+    ...FULL_MARKER,
+    swampVersion: "0.1.0",
+    upgradedAt: marker.upgradedAt,
+    tools: [],
+    gitignoreManaged: true,
+  });
+  assertEquals(result.initializedAt, FULL_MARKER.initializedAt);
+  assertEquals(result.removedTools, ["kiro"]);
+});
+
+Deno.test("RepoService.init --force replaces the serverAddress when one is given", async () => {
+  const { marker } = await forceInitOver(FULL_MARKER, {
+    serverAddress: "http://127.0.0.1:9191",
+  });
+  assertEquals(marker.serverAddress, "http://127.0.0.1:9191");
+  assertEquals(marker.datastore, FULL_MARKER.datastore);
+});
+
+Deno.test("RepoService.init --force gives a repo without a repoId one", async () => {
+  const { repoId: _, ...withoutId } = FULL_MARKER;
+  const { marker } = await forceInitOver(withoutId);
+  assertEquals(typeof marker.repoId, "string");
+});
+
+Deno.test("RepoService.init --force sets up no vault when the datastore holds the vault configs", async () => {
+  const { defaultVault: _, ...base } = FULL_MARKER;
+  const datastore = {
+    type: "@swamp/s3-datastore",
+    config: { bucket: "team" },
+    managedConfig: true,
+  };
+  const vaults = memoryVaultStore();
+
+  const { result, marker } = await forceInitOver(
+    { ...base, datastore },
+    { vaults },
+  );
+
+  assertEquals(result.vault, null);
+  assertEquals(vaults.saved, []);
+  assertEquals(marker.defaultVault, undefined);
+  assertEquals(marker.datastore, datastore);
+});
+
+Deno.test("RepoService.init --force sets up the vault when managedConfig is an expression, which counts as off", async () => {
+  const { defaultVault: _, ...base } = FULL_MARKER;
+  const { result, marker } = await forceInitOver({
+    ...base,
+    datastore: {
+      type: "@swamp/s3-datastore",
+      managedConfig: "${{ env.MANAGED }}" as unknown as boolean,
+    },
+  }, { vaults: memoryVaultStore() });
+
+  assertEquals(result.vault?.created, true);
+  assertEquals(marker.defaultVault, "default");
+});
+
+Deno.test("RepoService.init --force on a .swamp.yaml that is an empty mapping or a list writes a new marker", async () => {
+  for (const content of ["{}\n", "- a\n"]) {
+    await withTempDir(async (tempDir) => {
+      const service = testService("0.1.0", tempDir);
+      const repoPath = RepoPath.create(tempDir);
+      await Deno.writeTextFile(join(tempDir, ".swamp.yaml"), content);
+
+      await service.init(repoPath, { force: true, tools: [] });
+
+      const marker = await service.getMarker(repoPath);
+      assertEquals(marker?.swampVersion, "0.1.0");
+      assertEquals(typeof marker?.repoId, "string");
+    });
+  }
+});
+
+Deno.test("RepoService: init without --force and upgrade refuse an empty .swamp.yaml and leave it as it is", async () => {
+  await withTempDir(async (tempDir) => {
+    const service = testService("0.1.0", tempDir);
+    const repoPath = RepoPath.create(tempDir);
+    const markerPath = join(tempDir, ".swamp.yaml");
+    await Deno.writeTextFile(markerPath, "");
+
+    for (
+      const attempt of [
+        () => service.init(repoPath, { tools: [] }),
+        () => service.upgrade(repoPath),
+      ]
+    ) {
+      await assertRejects(attempt, UserError, "holds no settings");
+      assertEquals(await Deno.readTextFile(markerPath), "");
+    }
+  });
+});
+
+Deno.test("RepoService.init --force on an empty .swamp.yaml writes a new marker", async () => {
+  await withTempDir(async (tempDir) => {
+    const service = testService("0.1.0", tempDir);
+    const repoPath = RepoPath.create(tempDir);
+    await Deno.writeTextFile(join(tempDir, ".swamp.yaml"), "");
+
+    await service.init(repoPath, { force: true, tools: [] });
+
+    const marker = await service.getMarker(repoPath);
+    assertEquals(marker?.swampVersion, "0.1.0");
+    assertEquals(typeof marker?.repoId, "string");
+    assertEquals(marker?.upgradedAt, undefined);
   });
 });
 
@@ -1125,6 +1303,69 @@ Deno.test("RepoService.init generates CLAUDE.md with extension search guidance",
     assertStringIncludes(content, "extension search");
     assertStringIncludes(content, "Search before you build");
     assertStringIncludes(content, "swamp behavior type search");
+  });
+});
+
+Deno.test("RepoService.init: instructions run an existing behavior directly and search only when building", async () => {
+  await withTempDir(async (tempDir) => {
+    const service = testService("0.1.0", tempDir);
+    const repoPath = RepoPath.create(tempDir);
+
+    await service.init(repoPath, { tools: ["claude", "codex"] });
+
+    for (const file of ["CLAUDE.md", "AGENTS.md"]) {
+      const content = await Deno.readTextFile(join(tempDir, file));
+      const rule1 = content.slice(
+        content.indexOf("1. **Search before you build.**"),
+        content.indexOf("2. **Extend, don't be clever.**"),
+      );
+      assertStringIncludes(
+        rule1,
+        "To use a behavior the repo already has, run it",
+        file,
+      );
+      assertStringIncludes(
+        rule1,
+        "When building new automation",
+        file,
+      );
+      assert(
+        rule1.indexOf("run it") < rule1.indexOf("swamp extension search"),
+        file,
+      );
+      assert(!content.includes("Use `swamp help` for CLI discovery"), file);
+      assertStringIncludes(
+        content,
+        "use `swamp help` for a flag you have not seen or when a command is rejected",
+        file,
+      );
+    }
+  });
+});
+
+Deno.test("RepoService.upgrade: refreshes an existing managed section to the current rules", async () => {
+  await withTempDir(async (tempDir) => {
+    const repoPath = RepoPath.create(tempDir);
+    await testService("0.1.0", tempDir).init(repoPath);
+    const claudeMdPath = join(tempDir, "CLAUDE.md");
+    const current = await Deno.readTextFile(claudeMdPath);
+    await Deno.writeTextFile(
+      claudeMdPath,
+      current.replace(
+        "To use a behavior the repo already has, run it",
+        "Use `swamp help` for CLI discovery",
+      ),
+    );
+
+    const result = await testService("0.2.0", tempDir).upgrade(repoPath);
+
+    assertEquals(result.instructionsUpdated, true);
+    const upgraded = await Deno.readTextFile(claudeMdPath);
+    assertStringIncludes(
+      upgraded,
+      "To use a behavior the repo already has, run it",
+    );
+    assert(!upgraded.includes("Use `swamp help` for CLI discovery"));
   });
 });
 

@@ -35,6 +35,7 @@ import {
   type HighestKeyRecord,
   type WaitKeyAddress,
   waitKeyAddressFromKey,
+  waitKeyAddressOf,
   waitKeyPrefix,
   type WaitKeyRecord,
   waitKeyRecordKey,
@@ -46,6 +47,8 @@ import {
   type HighestPendingRecord,
   type PendingAddress,
   pendingAddressFromKey,
+  pendingAddressOf,
+  pendingKeyPrefix,
   type PendingRecord,
   pendingRecordKey,
   type PendingSignalTakenListener,
@@ -53,12 +56,43 @@ import {
   pendingSlotPrefix,
   pendingWorkflowPrefix,
 } from "./pending_signal.ts";
+import { type ScopedWaitKey, scopedWaitKey } from "./wait_scope.ts";
+import {
+  decodeSignalStartRecord,
+  encodeSignalStartRecord,
+  signalOpenAddressFromKey,
+  signalOpenKey,
+  signalOpenWorkflowPrefix,
+  type SignalStartAddress,
+  signalStartAddressFromKey,
+  signalStartAddressOf,
+  type SignalStartItem,
+  signalStartItems,
+  signalStartPrefix,
+  type SignalStartRecord,
+  signalStartRecordKey,
+  signalStartWorkflowPrefix,
+} from "./signal_start_claim.ts";
+import {
+  decodeSignalStartPayload,
+  encodeSignalStartPayload,
+  type SignalStartPayload,
+  type SignalStartPayloadAddress,
+  signalStartPayloadAddressFromKey,
+  signalStartPayloadAddressOf,
+  signalStartPayloadKey,
+  signalStartPayloadWorkflowPrefix,
+} from "./signal_start_payload.ts";
 
 export class InMemorySignalWaitStore implements SignalWaitStore {
   readonly registrations = new Map<string, Uint8Array>();
   readonly outcomes = new Map<string, Uint8Array>();
   readonly keyRecords = new Map<string, Uint8Array>();
   readonly pendingRecords = new Map<string, Uint8Array>();
+  readonly signalStartRecords = new Map<string, Uint8Array>();
+  readonly signalStartPayloads = new Map<string, Uint8Array>();
+  readonly signalStartFloors = new Map<string, Set<number>>();
+  readonly openSignalStarts = new Set<string>();
   pendingTaken?: PendingSignalTakenListener;
 
   register(registration: WaitRegistration): Promise<void> {
@@ -120,21 +154,173 @@ export class InMemorySignalWaitStore implements SignalWaitStore {
     return Promise.resolve();
   }
 
-  highestKeyRecord(
-    workflowId: string,
-    key: string,
-  ): Promise<HighestKeyRecord> {
-    const prefix = waitKeyPrefix(workflowId, key);
+  createSignalStartRecord(
+    record: SignalStartRecord,
+  ): Promise<StoredWaitRecord<SignalStartRecord>> {
+    const at = signalStartAddressOf(record);
+    const storeKey = signalStartRecordKey(at);
+    if (!this.signalStartRecords.has(storeKey)) {
+      this.signalStartRecords.set(storeKey, encodeSignalStartRecord(record));
+    }
+    return Promise.resolve(this.#findSignalStartRecord(at));
+  }
+
+  findSignalStartRecord(
+    at: SignalStartAddress,
+  ): Promise<StoredWaitRecord<SignalStartRecord>> {
+    return Promise.resolve(this.#findSignalStartRecord(at));
+  }
+
+  listSignalStartItems(workflowId?: string): Promise<SignalStartItem[]> {
+    const prefix = workflowId === undefined
+      ? ""
+      : signalStartWorkflowPrefix(workflowId);
+    return Promise.resolve(signalStartItems(
+      [...this.signalStartRecords.keys()].filter((key) =>
+        key.startsWith(prefix)
+      ),
+    ));
+  }
+
+  listSignalStartGenerations(at: ScopedWaitKey): Promise<number[]> {
+    const prefix = signalStartPrefix(at);
+    const generations: number[] = [];
+    for (const storeKey of this.signalStartRecords.keys()) {
+      if (!storeKey.startsWith(prefix)) continue;
+      const found = signalStartAddressFromKey(storeKey);
+      if (found !== undefined && found.scopeHash === at.scopeHash) {
+        generations.push(found.generation);
+      }
+    }
+    return Promise.resolve(generations);
+  }
+
+  removeSignalStartRecord(at: SignalStartAddress): Promise<void> {
+    this.signalStartRecords.delete(signalStartRecordKey(at));
+    return Promise.resolve();
+  }
+
+  countOpenSignalStarts(workflowId: string): Promise<number> {
+    const prefix = signalOpenWorkflowPrefix(workflowId);
+    return Promise.resolve(
+      [...this.openSignalStarts].filter((key) => key.startsWith(prefix)).length,
+    );
+  }
+
+  listOpenSignalStarts(): Promise<SignalStartAddress[]> {
+    return Promise.resolve(
+      [...this.openSignalStarts].map(signalOpenAddressFromKey)
+        .filter((at) => at !== undefined),
+    );
+  }
+
+  markSignalStartOpen(at: SignalStartAddress): Promise<void> {
+    this.openSignalStarts.add(signalOpenKey(at));
+    return Promise.resolve();
+  }
+
+  unmarkSignalStartOpen(at: SignalStartAddress): Promise<void> {
+    this.openSignalStarts.delete(signalOpenKey(at));
+    return Promise.resolve();
+  }
+
+  listSignalStartFloors(workflowId: string): Promise<number[]> {
+    return Promise.resolve([...this.signalStartFloors.get(workflowId) ?? []]);
+  }
+
+  createSignalStartFloor(workflowId: string, floor: number): Promise<void> {
+    const floors = this.signalStartFloors.get(workflowId) ?? new Set();
+    this.signalStartFloors.set(workflowId, floors.add(floor));
+    return Promise.resolve();
+  }
+
+  removeSignalStartFloor(workflowId: string, floor: number): Promise<void> {
+    this.signalStartFloors.get(workflowId)?.delete(floor);
+    return Promise.resolve();
+  }
+
+  removeSignalStartRecordsOfWorkflow(workflowId: string): Promise<void> {
+    const prefix = signalStartWorkflowPrefix(workflowId);
+    for (const storeKey of [...this.signalStartRecords.keys()]) {
+      if (storeKey.startsWith(prefix)) this.signalStartRecords.delete(storeKey);
+    }
+    const payloads = signalStartPayloadWorkflowPrefix(workflowId);
+    for (const storeKey of [...this.signalStartPayloads.keys()]) {
+      if (storeKey.startsWith(payloads)) {
+        this.signalStartPayloads.delete(storeKey);
+      }
+    }
+    const openPrefix = signalOpenWorkflowPrefix(workflowId);
+    for (const storeKey of [...this.openSignalStarts]) {
+      if (storeKey.startsWith(openPrefix)) {
+        this.openSignalStarts.delete(storeKey);
+      }
+    }
+    this.signalStartFloors.delete(workflowId);
+    return Promise.resolve();
+  }
+
+  saveSignalStartPayload(record: SignalStartPayload): Promise<void> {
+    this.signalStartPayloads.set(
+      signalStartPayloadKey(signalStartPayloadAddressOf(record)),
+      encodeSignalStartPayload(record),
+    );
+    return Promise.resolve();
+  }
+
+  findSignalStartPayload(
+    at: SignalStartPayloadAddress,
+  ): Promise<StoredWaitRecord<SignalStartPayload>> {
+    return Promise.resolve(
+      decodeSignalStartPayload(
+        this.signalStartPayloads.get(signalStartPayloadKey(at)) ?? null,
+        at,
+      ),
+    );
+  }
+
+  listSignalStartPayloads(): Promise<SignalStartPayloadAddress[]> {
+    return Promise.resolve(
+      [...this.signalStartPayloads.keys()].flatMap((key) =>
+        signalStartPayloadAddressFromKey(key) ?? []
+      ),
+    );
+  }
+
+  removeSignalStartPayload(at: SignalStartPayloadAddress): Promise<void> {
+    this.signalStartPayloads.delete(signalStartPayloadKey(at));
+    return Promise.resolve();
+  }
+
+  #findSignalStartRecord(
+    at: SignalStartAddress,
+  ): StoredWaitRecord<SignalStartRecord> {
+    return decodeSignalStartRecord(
+      this.signalStartRecords.get(signalStartRecordKey(at)) ?? null,
+      at,
+    );
+  }
+
+  highestKeyRecord(at: ScopedWaitKey): Promise<HighestKeyRecord> {
+    const prefix = waitKeyPrefix(at);
     let generation = 0;
     for (const storeKey of this.keyRecords.keys()) {
       if (!storeKey.startsWith(prefix)) continue;
-      const at = waitKeyAddressFromKey(storeKey);
-      if (at !== undefined && at.generation > generation) {
-        generation = at.generation;
+      const found = waitKeyAddressFromKey(storeKey);
+      if (
+        found !== undefined && found.scopeHash === at.scopeHash &&
+        found.generation > generation
+      ) {
+        generation = found.generation;
       }
     }
     if (generation === 0) return Promise.resolve({ kind: "none" });
-    const stored = this.#findKeyRecord({ workflowId, key, generation });
+    const stored = this.#findKeyRecord({
+      workflowId: at.workflowId,
+      key: at.key,
+      scopeHash: at.scopeHash,
+      generation,
+    });
     return Promise.resolve(
       stored.kind === "found" ? stored : { kind: "unreadable", generation },
     );
@@ -143,11 +329,12 @@ export class InMemorySignalWaitStore implements SignalWaitStore {
   createKeyRecord(
     record: WaitKeyRecord,
   ): Promise<StoredWaitRecord<WaitKeyRecord>> {
-    const storeKey = waitKeyRecordKey(record);
+    const at = waitKeyAddressOf(record);
+    const storeKey = waitKeyRecordKey(at);
     if (!this.keyRecords.has(storeKey)) {
       this.keyRecords.set(storeKey, encodeWaitKeyRecord(record));
     }
-    return Promise.resolve(this.#findKeyRecord(record));
+    return Promise.resolve(this.#findKeyRecord(at));
   }
 
   findKeyRecord(at: WaitKeyAddress): Promise<StoredWaitRecord<WaitKeyRecord>> {
@@ -163,6 +350,17 @@ export class InMemorySignalWaitStore implements SignalWaitStore {
       if (stored.kind === "found") found.push(stored.record);
     }
     return Promise.resolve(found);
+  }
+
+  listKeyScopes(workflowId: string, key: string): Promise<Set<string>> {
+    const prefix = waitKeyPrefix(scopedWaitKey({ workflowId, key }));
+    const scopes = new Set<string>();
+    for (const storeKey of this.keyRecords.keys()) {
+      if (!storeKey.startsWith(prefix)) continue;
+      const hash = waitKeyAddressFromKey(storeKey)?.scopeHash;
+      if (hash !== undefined) scopes.add(hash);
+    }
+    return Promise.resolve(scopes);
   }
 
   removeKeyRecord(at: WaitKeyAddress): Promise<void> {
@@ -184,7 +382,10 @@ export class InMemorySignalWaitStore implements SignalWaitStore {
     for (const storeKey of this.pendingRecords.keys()) {
       if (!storeKey.startsWith(prefix)) continue;
       const found = pendingAddressFromKey(storeKey);
-      if (found !== undefined && found.number > number) number = found.number;
+      if (
+        found !== undefined && found.scopeHash === at.scopeHash &&
+        found.number > number
+      ) number = found.number;
     }
     if (number === 0) return Promise.resolve({ kind: "none" });
     const stored = this.#findPendingRecord({ ...at, number });
@@ -196,11 +397,12 @@ export class InMemorySignalWaitStore implements SignalWaitStore {
   createPendingRecord(
     record: PendingRecord,
   ): Promise<StoredWaitRecord<PendingRecord>> {
-    const storeKey = pendingRecordKey(record);
+    const at = pendingAddressOf(record);
+    const storeKey = pendingRecordKey(at);
     if (!this.pendingRecords.has(storeKey)) {
       this.pendingRecords.set(storeKey, encodePendingRecord(record));
     }
-    return Promise.resolve(this.#findPendingRecord(record));
+    return Promise.resolve(this.#findPendingRecord(at));
   }
 
   findPendingRecord(
@@ -209,13 +411,28 @@ export class InMemorySignalWaitStore implements SignalWaitStore {
     return Promise.resolve(this.#findPendingRecord(at));
   }
 
-  listPendingAddresses(): Promise<PendingAddress[]> {
+  listPendingAddresses(item?: ScopedWaitKey): Promise<PendingAddress[]> {
     const found: PendingAddress[] = [];
+    const prefix = item === undefined ? "" : pendingKeyPrefix(item);
     for (const storeKey of this.pendingRecords.keys()) {
+      if (!storeKey.startsWith(prefix)) continue;
       const at = pendingAddressFromKey(storeKey);
-      if (at !== undefined) found.push(at);
+      if (at !== undefined && (!item || at.scopeHash === item.scopeHash)) {
+        found.push(at);
+      }
     }
     return Promise.resolve(found);
+  }
+
+  listPendingScopes(workflowId: string, key: string): Promise<Set<string>> {
+    const prefix = pendingKeyPrefix(scopedWaitKey({ workflowId, key }));
+    const scopes = new Set<string>();
+    for (const storeKey of this.pendingRecords.keys()) {
+      if (!storeKey.startsWith(prefix)) continue;
+      const hash = pendingAddressFromKey(storeKey)?.scopeHash;
+      if (hash !== undefined) scopes.add(hash);
+    }
+    return Promise.resolve(scopes);
   }
 
   removePendingRecord(at: PendingAddress): Promise<void> {

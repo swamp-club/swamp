@@ -58,6 +58,7 @@ function resolver(known = true): AggregateResourceResolver {
     workflow: () => Promise.resolve(undefined),
     keyOwner: () => Promise.resolve(undefined),
     isRestrictedType: () => false,
+    isAdminDefinedType: () => Promise.resolve(false),
     runRecordGuarded: () => Promise.resolve(false),
   };
 }

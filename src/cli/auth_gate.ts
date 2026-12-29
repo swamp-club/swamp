@@ -18,6 +18,11 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { UserError } from "../domain/errors.ts";
+import { isRedirectStatus } from "../domain/auth/server_url.ts";
+import type {
+  HookGateDiagnosis,
+  HookGateProofState,
+} from "../domain/audit/doctor/check.ts";
 import { AuthGateBlockedError } from "../domain/auth/auth_gate_blocked_error.ts";
 import {
   type AuthMode,
@@ -37,6 +42,7 @@ import {
   verifyProof,
   verifyProofSignature,
 } from "../domain/auth/proof_verifier.ts";
+import { TrustedSigningKeys } from "../domain/auth/trusted_signing_keys.ts";
 import {
   admitsNestedRun,
   formatNestedGatePass,
@@ -117,6 +123,8 @@ export function nestedGatePassValue(
 export interface AuthGateDeps {
   loadCredential(): Promise<AuthGateCredential | null>;
   readonly verificationRepo: AuthVerificationRepository;
+  /** the only keys a proof or pass may be signed by */
+  readonly trustedKeys: TrustedSigningKeys;
   verifyIdentity(
     credential: AuthGateCredential,
     signal: AbortSignal,
@@ -144,6 +152,8 @@ export type AuthGateOutcome =
      * proof, else the one this run inherited; never a signin-token proof.
      */
     readonly handoff?: GateHandoff;
+    /** the scopes signed into the valid proof this key passed on */
+    readonly proofScopes?: readonly string[];
   }
   | { readonly kind: "block"; readonly reason: BlockReason };
 
@@ -156,6 +166,7 @@ interface ProofAssessment {
    */
   readonly handoffProof?: GateHandoff;
   readonly fileProofIsActiveKeys: boolean;
+  readonly scopes?: readonly string[];
 }
 
 /**
@@ -167,6 +178,7 @@ async function assessProofs(
   candidates: readonly ProofCandidate[],
   apiKey: string,
   now: number,
+  trustedKeys: TrustedSigningKeys,
 ): Promise<ProofAssessment> {
   const activeFpr = await computeProofFingerprint(apiKey);
   let expired: LocalProofVerdict | undefined;
@@ -181,7 +193,7 @@ async function assessProofs(
     const result = await verifyProof(
       verification.proof,
       verification.signature,
-      verification.publicKeys,
+      trustedKeys,
       apiKey,
       now,
     );
@@ -191,10 +203,11 @@ async function assessProofs(
         tokenFpr: source === "signin_token" ? payload.fpr : undefined,
         handoffProof: source === "file"
           ? { proof: verification.proof, signature: verification.signature }
-          : await validFileProof(candidates, apiKey, now),
+          : await validFileProof(candidates, apiKey, now, trustedKeys),
         fileProofIsActiveKeys: source === "file"
           ? true
           : fileMatches(candidates, activeFpr),
+        scopes: payload.scopes,
       };
     }
     if (
@@ -223,11 +236,12 @@ async function validFileProof(
   candidates: readonly ProofCandidate[],
   apiKey: string,
   now: number,
+  trustedKeys: TrustedSigningKeys,
 ): Promise<GateHandoff | undefined> {
   const file = candidates.find((c) => c.source === "file");
   if (!file) return undefined;
-  const { proof, signature, publicKeys } = file.verification;
-  const result = await verifyProof(proof, signature, publicKeys, apiKey, now);
+  const { proof, signature } = file.verification;
+  const result = await verifyProof(proof, signature, trustedKeys, apiKey, now);
   return result.valid ? { proof, signature } : undefined;
 }
 
@@ -329,6 +343,7 @@ export async function runAuthGate(
     await repo.loadCandidates(),
     apiKey,
     now,
+    deps.trustedKeys,
   );
   const { verdict } = assessment;
   const lastTokenCheckAt = assessment.tokenFpr
@@ -356,6 +371,7 @@ export async function runAuthGate(
       authMode: before.authMode,
       refresh,
       handoff: assessment.handoffProof,
+      proofScopes: assessment.scopes,
     };
   }
 
@@ -390,6 +406,7 @@ export async function runAuthGate(
     authMode: decision.authMode,
     liveResponse,
     handoff: liveProof(liveResponse) ?? assessment.handoffProof,
+    proofScopes: assessment.scopes,
     warning: decision.authMode === "offline"
       ? offlineWarning(
         result.outcome.kind,
@@ -398,6 +415,47 @@ export async function runAuthGate(
       )
       : undefined,
   };
+}
+
+/**
+ * what `audit record --from-hook` would decide, with the same runAuthGate; pass
+ * deps built for hook mode (liveChecks and canWrite false) so it never writes
+ */
+export async function diagnoseHookGate(
+  deps: AuthGateDeps,
+  configDir: string,
+  configDirOwned: boolean,
+): Promise<HookGateDiagnosis> {
+  const outcome = await runAuthGate(deps);
+  if (outcome.kind === "pass") return { kind: "pass" };
+  return {
+    kind: "blocked",
+    proof: await hookProofState(deps),
+    configDir,
+    configDirOwned,
+  };
+}
+
+async function hookProofState(deps: AuthGateDeps): Promise<HookGateProofState> {
+  const credential = await deps.loadCredential();
+  if (!credential) return { kind: "no_credential" };
+  const { verdict } = await assessProofs(
+    await deps.verificationRepo.loadCandidates(),
+    credential.apiKey,
+    deps.now(),
+    deps.trustedKeys,
+  );
+  switch (verdict.kind) {
+    case "missing":
+      return { kind: "missing" };
+    case "expired":
+      return { kind: "expired" };
+    case "invalid":
+      return { kind: "invalid", reason: verdict.reason };
+    case "valid":
+      // offline, a valid proof always passes; reached only if the policy changes
+      return { kind: "invalid", reason: "the gate blocked a valid proof" };
+  }
 }
 
 function liveProof(response?: WhoamiResponse): GateHandoff | undefined {
@@ -426,11 +484,7 @@ async function assessNestedPass(
   const pass = deps.nested?.loadPass();
   if (!deps.nested || !pass) return { verdict: { kind: "absent" } };
 
-  const signature = await verifyWithTrustedKeys(
-    deps.verificationRepo,
-    pass,
-    now,
-  );
+  const signature = await verifyWithTrustedKeys(deps.trustedKeys, pass, now);
   if (!signature.valid) {
     return { verdict: { kind: "invalid", reason: signature.reason } };
   }
@@ -457,20 +511,14 @@ async function assessNestedPass(
   };
 }
 
-/**
- * Check a handed-over proof's signature against the keys the gate already
- * trusts: those cached with the file proof, then the embedded key. Never a
- * key the pass supplies. Expiry is the caller's rule, so it is ignored here.
- */
+// pinned keys only, never one the pass or a cache supplies; expiry is the
+// caller's rule
 async function verifyWithTrustedKeys(
-  repo: AuthVerificationRepository,
+  trustedKeys: TrustedSigningKeys,
   pass: OrchestratorGatePass,
   now: number,
 ): ReturnType<typeof verifyProofSignature> {
-  const candidates = await repo.loadCandidates();
-  const cachedKeys =
-    candidates.find((c) => c.source === "file")?.verification.publicKeys ?? [];
-  return await verifyProofSignature(pass.proof, pass.signature, cachedKeys, {
+  return await verifyProofSignature(pass.proof, pass.signature, trustedKeys, {
     now,
     ignoreExpiry: true,
   });
@@ -499,7 +547,7 @@ export type OrchestratorAdmission =
  * has no issuer pid, so the worker names itself
  */
 export async function admitOrchestratorPass(
-  repo: AuthVerificationRepository,
+  trustedKeys: TrustedSigningKeys,
   passValue: string | undefined,
   gateTime: number,
   serveRefused = false,
@@ -526,7 +574,7 @@ export async function admitOrchestratorPass(
       detail: "the orchestrator's pass is malformed",
     };
   }
-  const signature = await verifyWithTrustedKeys(repo, pass, gateTime);
+  const signature = await verifyWithTrustedKeys(trustedKeys, pass, gateTime);
   if (!signature.valid) {
     return {
       kind: "block",
@@ -673,6 +721,7 @@ export async function runProofRefresh(
     await deps.verificationRepo.loadCandidates(),
     credential.apiKey,
     now,
+    deps.trustedKeys,
   );
   // Recorded before the call, so a refresh that never answers still waits an
   // hour before the next attempt.
@@ -698,6 +747,11 @@ export async function runProofRefresh(
       ? liveProof(result.response)
       : undefined,
   };
+}
+
+/** the keys every proof check trusts; the one place a build chooses them */
+export function pinnedTrustedKeys(): TrustedSigningKeys {
+  return TrustedSigningKeys.pinned();
 }
 
 /**
@@ -731,6 +785,7 @@ export function createAuthGateDeps(
         : null;
     },
     verificationRepo: new AuthVerificationRepository(),
+    trustedKeys: pinnedTrustedKeys(),
     verifyIdentity: async (credential, signal) => {
       if (!options.liveChecks) {
         return { outcome: { kind: "unreachable", reason: "hook mode" } };
@@ -800,6 +855,17 @@ export function blockMessage(reason: BlockReason): string {
         `  ${LOGIN_HINT}`,
       ].join("\n");
     case "refused": {
+      // a redirect is never followed with the key, so retrying cannot help
+      if (isRedirectStatus(reason.status)) {
+        return [
+          "Could not verify your identity: swamp-club.com answered the check",
+          `with a redirect (HTTP ${reason.status}), which swamp does not follow`,
+          "because it would carry your key.",
+          "",
+          "  Point SWAMP_CLUB_URL (or swamp auth login --club) at the address",
+          "  that serves swamp-club directly.",
+        ].join("\n");
+      }
       const wait = reason.retryAfterSeconds !== undefined
         ? `Retry in ${formatWait(reason.retryAfterSeconds)}.`
         : "Try again shortly.";

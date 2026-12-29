@@ -233,8 +233,8 @@ export interface PartitionBase {
 
 /**
  * A data name's version marks (swamp-club#4006): the greatest version ever
- * recorded and the versions recorded then removed, which are never handed
- * out again.
+ * recorded or removed, and the versions removed, recorded or not, which are
+ * never handed out again.
  */
 export interface DataNameMarks {
   readonly name: string;
@@ -268,6 +268,11 @@ export interface CompactHistoryOptions {
   /** Commits folded per transaction. */
   readonly batchSize?: number;
   /**
+   * a batch stops taking work once it has held the store's queue this long,
+   * so an append waits about this long; `COMPACTION_BATCH_BUDGET_MS` by default
+   */
+  readonly batchBudgetMs?: number;
+  /**
    * Stops between batches, and before each partition snapshot a batch after
    * the first rebuilds.
    */
@@ -293,10 +298,35 @@ export interface CompactHistoryOptions {
    */
   readonly pruneTxnsBefore?: Date;
   /**
-   * forgets base rows removed before this instant; each partition's difference
-   * horizon rises past them, so no difference is ever served across the gap
+   * forgets base rows removed before this instant, and deleted files'
+   * ownership with them; each partition's difference horizon rises past them,
+   * so no difference is ever served across the gap
    */
   readonly pruneRemovedBefore?: Date;
+  /**
+   * called after each batch commits with the run's totals so far, so a run
+   * stopped between batches can still say what it folded
+   */
+  readonly onBatch?: (totals: CompactionProgress) => void;
+}
+
+/** What a compaction has folded so far; each batch it counts has committed. */
+export interface CompactionProgress {
+  readonly point: number;
+  readonly compacted: number;
+  readonly batches: number;
+  readonly released: number;
+  readonly partitions: number;
+  readonly lastBatch?: CompactionBatchStats;
+}
+
+/** the batch that just committed: how long it held the store's queue, and why */
+export interface CompactionBatchStats {
+  readonly durationMs: number;
+  readonly folded: number;
+  readonly rebuilds: number;
+  /** rows read but left for the next batch because the budget ran out */
+  readonly carried: number;
 }
 
 /** What {@link CommitStore.compactHistory} did. */
@@ -484,6 +514,15 @@ export interface CommitStore {
     partition: PartitionKey,
     names: readonly string[],
   ): Promise<PartitionBase>;
+
+  /**
+   * Which put the compacted base shows `key` at, undefined when it holds no
+   * row for it; optional, a store without it never answers
+   */
+  baseFileOwnership?(
+    namespace: string,
+    key: string,
+  ): Promise<FileOwnership | undefined>;
 
   /** One record of a partition's compacted base, undefined when it holds none. */
   readBaseRecord(

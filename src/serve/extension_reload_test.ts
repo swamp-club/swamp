@@ -2449,7 +2449,7 @@ Deno.test("performServeReload: explicitly refreshes local source types before ac
   modelRegistry.setSourceRefresher((options) => {
     refreshed++;
     forced = options?.force;
-    return Promise.resolve();
+    return Promise.resolve(0);
   });
   try {
     await Deno.mkdir(join(tmpDir, ".swamp"), { recursive: true });
@@ -2460,6 +2460,24 @@ Deno.test("performServeReload: explicitly refreshes local source types before ac
     assertEquals(result.success, true);
     assertEquals(refreshed, 1);
     assertEquals(forced, true);
+  } finally {
+    modelRegistry.setSourceRefresher(null);
+    await Deno.remove(tmpDir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("performServeReload: counts the local types the refresh reloaded with the discovered extensions", async () => {
+  const tmpDir = await Deno.makeTempDir();
+  modelRegistry.setSourceRefresher(() => Promise.resolve(2));
+  try {
+    await Deno.mkdir(join(tmpDir, ".swamp"), { recursive: true });
+    const result = await performServeReload(
+      tmpDir,
+      join(tmpDir, "missing.json"),
+      { extensionDiscoverer: () => Promise.resolve(1) },
+    );
+    assertEquals(result.success, true);
+    assertEquals(result.reloadedCount, 3);
   } finally {
     modelRegistry.setSourceRefresher(null);
     await Deno.remove(tmpDir, { recursive: true }).catch(() => {});
@@ -2691,6 +2709,65 @@ Deno.test("performServeReload: without a settings reloader the sink rebuild read
       },
     );
     assertEquals(sinkConfigs, [undefined]);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("performServeReload: calls onReloaded once each reload has ended, failed or not, and not for one refused as busy", async () => {
+  const tmpDir = await Deno.makeTempDir();
+  try {
+    await Deno.mkdir(join(tmpDir, ".swamp"), { recursive: true });
+    const reloading: boolean[] = [];
+    const options = { onReloaded: () => reloading.push(isReloading()) };
+    const missing = join(tmpDir, "missing.json");
+    const running = performServeReload(tmpDir, missing, options);
+    const busy = await performServeReload(tmpDir, missing, options);
+    assertEquals(serveReloadStatus(busy), "busy");
+    await running;
+    assertEquals(reloading, [false]);
+    const failed = await performServeReload(tmpDir, missing, {
+      ...options,
+      settingsReloader: () => Promise.reject(new Error("bad serve.yaml")),
+    });
+    assertEquals(failed.errors.length > 0, true);
+    assertEquals(reloading, [false, false]);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("performServeReload: event sources reload last, their warnings are reported, and a refused config leaves them alone", async () => {
+  const tmpDir = await Deno.makeTempDir();
+  try {
+    const order: string[] = [];
+    const reload = (refuse: boolean) =>
+      performServeReload(tmpDir, join(tmpDir, "nonexistent_lockfile.json"), {
+        settingsReloader: () =>
+          refuse ? Promise.reject(new Error("bad")) : Promise.resolve({
+            config: null,
+            report: { applied: [], needsRestart: [], overridden: [] },
+            followUp: () => {
+              order.push("follow-up");
+              return Promise.resolve([]);
+            },
+          }),
+        auditSinkReloader: () => {
+          order.push("audit sinks");
+          return Promise.resolve(0);
+        },
+        eventSourceReloader: () => {
+          order.push("event sources");
+          return Promise.resolve({ active: 2, warnings: ["one is stopped"] });
+        },
+      });
+    const ok = await reload(false);
+    assertEquals(order, ["follow-up", "audit sinks", "event sources"]);
+    assertEquals(ok.eventSources, 2);
+    assertEquals(ok.warnings, ["one is stopped"]);
+    const refused = await reload(true);
+    assertEquals(refused.eventSources, undefined);
+    assertEquals(order.length, 3);
   } finally {
     await Deno.remove(tmpDir, { recursive: true }).catch(() => {});
   }

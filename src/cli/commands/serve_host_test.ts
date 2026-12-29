@@ -21,12 +21,14 @@ import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { UserError } from "../../domain/errors.ts";
+import type { HostStopReason } from "../../domain/serve/host_record.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import {
   assertPathEquals,
   withMockedEnv,
 } from "../../infrastructure/persistence/path_test_helpers.ts";
 import { DEFAULT_HOST_YAML } from "../../serve/host/default_host_yaml.ts";
+import type { HostShutdownReason } from "../../serve/host/serve_host.ts";
 import {
   listeningUrl,
   locateHostConfig,
@@ -90,8 +92,11 @@ class FakeHost {
   readonly #finished = Promise.withResolvers<void>();
   readonly #drained = Promise.withResolvers<void>();
   readonly finished = this.#finished.promise;
+  readonly #stopRequested = Promise.withResolvers<HostStopReason>();
+  readonly stopRequested = this.#stopRequested.promise;
   shutdowns = 0;
   reloads = 0;
+  readonly reasons: (HostShutdownReason | undefined)[] = [];
 
   constructor(events: string[]) {
     this.events = events;
@@ -101,8 +106,9 @@ class FakeHost {
     this.reloads++;
   }
 
-  shutdown(): Promise<void> {
+  shutdown(reason?: HostShutdownReason): Promise<void> {
     this.shutdowns++;
+    this.reasons.push(reason);
     this.events.push("shutdown started");
     return this.#drained.promise.then(() => {
       this.events.push("shutdown finished");
@@ -115,6 +121,10 @@ class FakeHost {
 
   finish(): void {
     this.#finished.resolve();
+  }
+
+  requestStop(reason: HostStopReason): void {
+    this.#stopRequested.resolve(reason);
   }
 }
 
@@ -211,6 +221,38 @@ Deno.test("serveUntilStopped: a stop request drains the host before the signals 
     "shutdown finished",
     "unregistered",
   ]);
+});
+
+Deno.test("serveUntilStopped: a stop request file drains the host with its reason", async () => {
+  const signals = new FakeSignals();
+  const host = new FakeHost(signals.events);
+  host.drain();
+  const serving = serveUntilStopped(host, signals);
+  host.requestStop("restart");
+  await serving;
+  assertEquals(host.shutdowns, 1);
+  assertEquals(host.reasons, ["restart"]);
+  assertEquals(signals.events.at(-1), "unregistered");
+});
+
+Deno.test("serveUntilStopped: a detached host whose relay is gone drains as lost, which records no stop", async () => {
+  const signals = new FakeSignals();
+  const host = new FakeHost(signals.events);
+  host.drain();
+  const serving = serveUntilStopped(host, signals, Promise.resolve());
+  assertEquals(await serving, "lost");
+  assertEquals(host.reasons, ["lost"]);
+  assertEquals(signals.events.at(-1), "unregistered");
+});
+
+Deno.test("serveUntilStopped: a stop signal drains the host as a stop", async () => {
+  const signals = new FakeSignals();
+  const host = new FakeHost(signals.events);
+  host.drain();
+  const serving = serveUntilStopped(host, signals);
+  assertEquals(signals.send(), true);
+  await serving;
+  assertEquals(host.reasons, ["stop"]);
 });
 
 Deno.test("serveUntilStopped: a host whose listener ends on its own is still shut down", async () => {

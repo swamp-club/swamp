@@ -26,7 +26,9 @@ import {
   emptyLockfileDelta,
   isEmptyLockfileDelta,
   mergeLockfileDeltas,
+  withoutSupersededUpserts,
 } from "../../domain/extensions/lockfile_delta.ts";
+import { LockfilePublishRefusedError } from "../../domain/extensions/lockfile_publish_refused_error.ts";
 import type {
   DatastoreSyncService,
   MarkDirtyHook,
@@ -194,7 +196,21 @@ export class ManagedLockfileTransaction implements LockfileTransaction {
     await this.#sync.hydrate();
     const fetched = await this.#readEntries();
     let current = fetched;
-    if (pending.kind !== "none") {
+    let hadPending = pending.kind !== "none";
+    if (hadPending) {
+      const replay = withoutSupersededUpserts(fetched, prior);
+      for (const name of replay.superseded) {
+        this.#onWarning(
+          `Dropped an earlier unpublished change of ${name} to ` +
+            `${prior.upserts[name].version}: the team's extension lockfile ` +
+            `has since pinned ${fetched[name].version}`,
+        );
+      }
+      prior = replay.delta;
+      if (replay.superseded.length > 0 && isEmptyLockfileDelta(prior)) {
+        await this.#pending.clear();
+        hadPending = false;
+      }
       current = applyLockfileDelta(current, prior);
       await this.#writeEntries(current);
     }
@@ -209,7 +225,6 @@ export class ManagedLockfileTransaction implements LockfileTransaction {
       lease.active = false;
     }
 
-    const hadPending = pending.kind !== "none";
     if (result.ok) {
       await this.#settle(fetched, current, prior, hadPending, false);
       return result.value;
@@ -253,6 +268,15 @@ export class ManagedLockfileTransaction implements LockfileTransaction {
       });
     } catch (error) {
       if (error instanceof LockfilePublishWiringError) throw error;
+      if (error instanceof LockfilePublishRefusedError) {
+        await this.#dropRefused(fetched);
+        const refusal = refusedChange(record, error);
+        if (!tolerate && !isEmptyLockfileDelta(change)) {
+          throw new ManagedLockfileUnpublishedError(refusal);
+        }
+        if (!isEmptyLockfileDelta(record)) this.#onWarning(refusal.message);
+        return;
+      }
       if (!tolerate) {
         throw error instanceof ManagedLockfileUnpublishedError
           ? error
@@ -270,6 +294,16 @@ export class ManagedLockfileTransaction implements LockfileTransaction {
     });
   }
 
+  /** kept, a refused change would fail every later extension command */
+  async #dropRefused(fetched: UpstreamExtensionsMap): Promise<void> {
+    try {
+      await this.#pending.clear();
+      await this.#writeEntries(fetched);
+    } catch (error) {
+      this.#onWarning("Failed to drop the refused lockfile change", error);
+    }
+  }
+
   #readEntries(): Promise<UpstreamExtensionsMap> {
     return readUpstreamExtensions(this.lockfilePath);
   }
@@ -277,6 +311,22 @@ export class ManagedLockfileTransaction implements LockfileTransaction {
   async #writeEntries(entries: UpstreamExtensionsMap): Promise<void> {
     await new LockfileRepository(this.lockfilePath).replaceAll(entries);
   }
+}
+
+function refusedChange(
+  record: LockfileEntryDelta,
+  error: LockfilePublishRefusedError,
+): UserError {
+  const names = [...Object.keys(record.upserts), ...record.removals].sort();
+  return new UserError(
+    `The team's extension lockfile was not changed for ${names.join(", ")}: ` +
+      `${
+        error.message.replace(/\.+$/, "")
+      }. Only an admin can change it, so any change already ` +
+      "made applies to this checkout alone; ask an admin to make it for the " +
+      "team. The next 'swamp extension install' goes back to the team's pins.",
+    "forbidden",
+  );
 }
 
 const ambientTransaction = new AsyncLocalStorage<LockfileTransaction>();

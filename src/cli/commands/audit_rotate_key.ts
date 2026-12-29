@@ -26,6 +26,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { AuditRotateKeyResponse } from "../../serve/protocol.ts";
+import { AuditRotateKeyReplySchema } from "../../serve/reply_schemas.ts";
 import { renderAuditRotateKey } from "../../presentation/output/audit_rotate_key_output.ts";
 import { UserError } from "../../domain/errors.ts";
 
@@ -58,6 +59,7 @@ export const auditRotateKeyCommand = withRemoteOptions(
   const response = await requestServerResponse<AuditRotateKeyResponse>(
     { server, token },
     { type: "audit.rotate-key" },
+    AuditRotateKeyReplySchema,
   );
 
   renderAuditRotateKey(response, ctx.outputMode);

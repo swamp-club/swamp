@@ -21,6 +21,10 @@ import { getLogger } from "@logtape/logtape";
 import type { LibSwampContext } from "../context.ts";
 import { type SwampError, validationFailed } from "../errors.ts";
 import type { DataRecord } from "../../domain/data/data_record.ts";
+import {
+  formatSpecCollisionWarning,
+  type SpecCollision,
+} from "../../domain/data/spec_collision.ts";
 import type { SpecNameFallback } from "../../domain/data/query_predicate.ts";
 import {
   isUnreadableContentError,
@@ -30,6 +34,7 @@ import {
   isRecordContentTooLargeError,
   RECORD_CONTENT_TOO_LARGE_CODE,
 } from "../../domain/data/data_record_mapper.ts";
+import { ResourceTooLargeToLoadError } from "../../domain/data/resource_load_guard.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import {
   createQuerySort,
@@ -39,6 +44,10 @@ import {
   type QueryCursorPosition,
   type QuerySort,
 } from "../../domain/data/query_sort.ts";
+
+// the CLI and serve's data.query both take a limit; other query callers do not
+const PAGE_REMEDY =
+  "read fewer items at once, with a smaller limit (--limit on swamp data query)";
 
 export { parseQuerySort } from "../../domain/data/query_sort.ts";
 export type {
@@ -66,6 +75,8 @@ export interface DataQueryData {
   total: number;
   limited: boolean;
   specNameHint?: SpecNameHint;
+  /** a query by name that returned records of more than one spec */
+  warnings?: string[];
   /**
    * With a sort, the cursor for the page after this one: set only when the
    * page filled its limit. Pass it back as `cursor` with the same sort.
@@ -87,22 +98,25 @@ export interface DataQueryDeps {
       limit?: number;
       select?: string;
       include?: (record: DataRecord) => Promise<boolean>;
+      pageRemedy?: string;
     },
   ): Promise<DataRecord[] | unknown[]>;
-  /**
-   * A sorted query from after a cursor position, returning the last row's
-   * position with the results. Without it, a sorted query is refused.
-   */
+  /** without it, a sorted query is refused and no spec collision is reported */
   queryPage?(
     predicate: string,
     options: {
       limit?: number;
       select?: string;
       include?: (record: DataRecord) => Promise<boolean>;
-      sort: QuerySort;
+      sort?: QuerySort;
       after?: QueryCursorPosition;
+      pageRemedy?: string;
     },
-  ): Promise<{ results: DataRecord[] | unknown[]; last?: QueryCursorPosition }>;
+  ): Promise<{
+    results: DataRecord[] | unknown[];
+    last?: QueryCursorPosition;
+    specCollisions?: SpecCollision[];
+  }>;
   specNameFallback?(predicate: string): SpecNameFallback | null;
 }
 
@@ -145,7 +159,8 @@ export function requireSingleResult(
     message: "No data artifact matched the predicate:\n" +
       `  ${data.predicate}\n` +
       "Check the names and values in it. Only each artifact's latest version " +
-      "is matched unless the predicate names version or isLatest." +
+      "(its newest of a spec the predicate names with specName ==) is " +
+      "matched unless the predicate names version or isLatest." +
       (data.specNameHint
         ? "\nNo data matched that instance name, but data with that spec " +
           `name exists. Match it with:\n  ${data.specNameHint.suggestedPredicate}` +
@@ -257,22 +272,26 @@ export async function* dataQuery(
       try {
         let rawResults: DataRecord[] | unknown[];
         let last: QueryCursorPosition | undefined;
-        if (sort) {
-          ({ results: rawResults, last } = await deps.queryPage!(
-            input.predicate,
-            {
-              limit,
-              select: input.select,
-              include: input.include,
-              sort,
-              after,
-            },
-          ));
+        let specCollisions: SpecCollision[] | undefined;
+        if (deps.queryPage) {
+          ({ results: rawResults, last, specCollisions } = await deps
+            .queryPage(
+              input.predicate,
+              {
+                limit,
+                select: input.select,
+                include: input.include,
+                sort,
+                after,
+                pageRemedy: PAGE_REMEDY,
+              },
+            ));
         } else {
           rawResults = await deps.query(input.predicate, {
             limit,
             select: input.select,
             include: input.include,
+            pageRemedy: PAGE_REMEDY,
           });
         }
         const total = rawResults.length;
@@ -286,7 +305,12 @@ export async function* dataQuery(
         const specNameHint = total === 0 && limit !== 0 && !after
           ? await findSpecNameHint(deps, input)
           : undefined;
-        const hint = specNameHint ? { specNameHint } : {};
+        const hint = {
+          ...(specNameHint && { specNameHint }),
+          ...(specCollisions?.length && {
+            warnings: [formatSpecCollisionWarning(specCollisions)],
+          }),
+        };
 
         if (input.single) {
           const error = requireSingleResult({
@@ -376,6 +400,8 @@ export async function* dataQuery(
               ? UNREADABLE_CONTENT_CODE
               : isRecordContentTooLargeError(error)
               ? RECORD_CONTENT_TOO_LARGE_CODE
+              : error instanceof ResourceTooLargeToLoadError
+              ? error.code ?? "QUERY_FAILED"
               : "QUERY_FAILED",
             message: error instanceof Error ? error.message : String(error),
           },

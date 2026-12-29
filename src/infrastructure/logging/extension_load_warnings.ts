@@ -23,7 +23,9 @@ export type ExtensionKind =
   | "vault"
   | "datastore"
   | "report"
-  | "webhook";
+  | "webhook"
+  | "auditSink"
+  | "eventSource";
 
 /**
  * for consumers that group warnings; a warning raised without one is grouped as
@@ -31,7 +33,9 @@ export type ExtensionKind =
  */
 export type ExtensionLoadWarningCategory =
   | "TypeExtractionFailed"
-  | "MemberCollision";
+  | "MemberCollision"
+  | "LifecycleUnknownField"
+  | "RebundleFailed";
 
 export interface EmitterOptions {
   writer?: (line: string) => void;
@@ -43,6 +47,7 @@ export interface ExtensionLoadWarningEvent {
   readonly file: string;
   readonly error: string;
   readonly category?: ExtensionLoadWarningCategory;
+  readonly pulled?: boolean;
 }
 
 interface EmitterState {
@@ -79,6 +84,10 @@ const HINT_BY_KIND: Record<ExtensionKind, string> = {
     "extensions/reports/ is auto-discovered — running `swamp extension source add` here is a no-op.",
   webhook:
     "extensions/webhooks/ is auto-discovered — running `swamp extension source add` here is a no-op.",
+  auditSink:
+    "extensions/auditSinks/ is auto-discovered — running `swamp extension source add` here is a no-op.",
+  eventSource:
+    "extensions/eventSources/ is auto-discovered — running `swamp extension source add` here is a no-op.",
 };
 
 /**
@@ -120,6 +129,7 @@ export function emitExtensionLoadWarning(
     file: string;
     error: string;
     category?: ExtensionLoadWarningCategory;
+    pulled?: boolean;
   },
   options: EmitterOptions = {},
 ): void {
@@ -132,6 +142,7 @@ export function emitExtensionLoadWarning(
     file: warning.file,
     error: warning.error,
     ...(warning.category ? { category: warning.category } : {}),
+    ...(warning.pulled ? { pulled: true } : {}),
   });
 
   if (isSilenced(options)) return;

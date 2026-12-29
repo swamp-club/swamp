@@ -33,6 +33,8 @@ import {
   QueryViewRefusal,
 } from "../../domain/data/data_query_service.ts";
 import type { DataRecord } from "../../domain/data/data_record.ts";
+import { assertTypeChecks } from "../../domain/data/query_predicate.ts";
+import { UserError } from "../../domain/errors.ts";
 import {
   SECRET_OPERATION_UNSUPPORTED,
   SECRET_REFERENCE_INVALID,
@@ -200,6 +202,52 @@ Deno.test("expressionQueryView.predicate: a Secret reaching latestRun, model or 
       assertEquals(error.expression, expression);
     }
   }
+});
+
+Deno.test("assertTypeChecks: a predicate the view refuses at evaluation type-checks in the view environment, and an unknown function does not", () => {
+  const perQuery = env.clone()
+    .registerFunction("latestRun(string): dyn", (w: string) => `run-${w}`)
+    .registerFunction("model(string): bool", () => true)
+    .registerFunction("behavior(string): bool", () => true);
+  for (
+    const expression of [
+      "attributes.password == 'x'",
+      "attributes.password + '-x'",
+      "attributes.password == null",
+      "has(attributes.password)",
+      "attributes.user == 'u' && attributes.nested.plain == 'p'",
+      "size(attributes) == 3",
+      "attributes.password in ['x']",
+      "latestRun(attributes.password) == null",
+      "model(attributes.password) || behavior('db')",
+      "cel.bind(p, attributes.password, p == null)",
+      "[attributes.password].exists(x, x == 'y')",
+    ]
+  ) {
+    assertTypeChecks(perQuery, expression, "query predicate");
+  }
+  const error = assertThrows(
+    () =>
+      assertTypeChecks(
+        perQuery,
+        "attributes.password.nosuch() == 1",
+        "query predicate",
+      ),
+    UserError,
+  );
+  assertStringIncludes(error.message, "dyn.nosuch()");
+  assertStringIncludes(
+    assertThrows(
+      () =>
+        assertTypeChecks(
+          perQuery,
+          "attributes.password == 'x' && name == 5",
+          "query predicate",
+        ),
+      UserError,
+    ).message,
+    "string == int",
+  );
 });
 
 function assertStringStartsWith(actual: string, prefix: string): void {
@@ -583,4 +631,70 @@ Deno.test("expressionQueryView.projection: a refusal propagates, absorbed or not
       true,
     );
   });
+});
+
+Deno.test("expressionQueryView.predicate: a secret reached through a list macro's bound name refuses as a direct read does, and a secret-free macro answers", () => {
+  const r = record(
+    { list: [REF_A, "b"], password: REF_B, items: [{ k: "a" }] },
+    pathsTag("list.0", "password"),
+  );
+  for (
+    const expression of [
+      "attributes.list.exists(c, c == 'b')",
+      "attributes.list.exists(c, c == attributes.password)",
+      "attributes.list.all(c, c != 'x')",
+      "size(attributes.list.filter(c, c == 'b')) > 0",
+    ]
+  ) {
+    const calling = inScope((scope) => {
+      const error = assertThrows(
+        () => view.predicate(expression, program(expression), rowContext(r)),
+        QueryViewRefusal,
+        undefined,
+        expression,
+      );
+      assertEquals(error.code, SECRET_OPERATION_UNSUPPORTED, expression);
+      return scope;
+    });
+    assert(calling.faults.length > 0, expression);
+    for (const fault of calling.faults) {
+      assertEquals(fault.code, SECRET_OPERATION_UNSUPPORTED, expression);
+    }
+  }
+  for (
+    const expression of [
+      "attributes.items.exists(c, c.k == 'a')",
+      "attributes.list.map(c, c).size() == 2",
+    ]
+  ) {
+    assertEquals(
+      inScope(() =>
+        view.predicate(expression, program(expression), rowContext(r))
+      ),
+      true,
+      expression,
+    );
+  }
+});
+
+Deno.test("expressionQueryView.predicate: a secret bound through cel.bind refuses when compared, as a direct read does, and a bound plain field answers", () => {
+  const r = tagged();
+  const refused = "cel.bind(p, attributes.password, p == 'x')";
+  const calling = inScope((scope) => {
+    const error = assertThrows(
+      () => view.predicate(refused, program(refused), rowContext(r)),
+      QueryViewRefusal,
+    );
+    assertEquals(error.code, SECRET_OPERATION_UNSUPPORTED);
+    return scope;
+  });
+  assert(calling.faults.length > 0);
+  for (const fault of calling.faults) {
+    assertEquals(fault.code, SECRET_OPERATION_UNSUPPORTED);
+  }
+  const answered = "cel.bind(u, attributes.user, u == 'u')";
+  assertEquals(
+    inScope(() => view.predicate(answered, program(answered), rowContext(r))),
+    true,
+  );
 });

@@ -36,15 +36,7 @@ import { UserError } from "../../domain/errors.ts";
 import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { resolveUniqueLocalSkillsDirs } from "../../domain/repo/skill_dirs.ts";
-import { resolveDatastoresDir } from "../resolve_datastores_dir.ts";
-import {
-  resolveBehaviorsDir,
-  resolveModelsDir,
-} from "../resolve_models_dir.ts";
-import { resolveReportsDir } from "../resolve_reports_dir.ts";
-import { resolveVaultsDir } from "../resolve_vaults_dir.ts";
-import { resolveWebhooksDir } from "../resolve_webhooks_dir.ts";
-import { resolveWorkflowsDir } from "../resolve_workflows_dir.ts";
+import { extensionCodeDirs } from "../extension_code_dirs.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -52,7 +44,7 @@ type AnyOptions = any;
 export const extensionSourceAddCommand = new Command()
   .name("add")
   .description(
-    "Add a local extension source (standard or direct-content layout).",
+    "Add a local extension source (standard, direct-content or apps layout).",
   )
   .example(
     "Standard layout (path contains extensions/<kind>/ subdirs)",
@@ -67,6 +59,10 @@ export const extensionSourceAddCommand = new Command()
     "swamp extension source add ~/code/my-vault-prototype",
   )
   .example(
+    "Apps layout (path contains extensions/apps/<folder>/app.yaml)",
+    "swamp extension source add ~/code/my-swamp-app",
+  )
+  .example(
     "Restrict to a single extension kind",
     "swamp extension source add ~/code/my-vaults --only vaults",
   )
@@ -77,7 +73,9 @@ export const extensionSourceAddCommand = new Command()
   )
   .option(
     "--only <types:string>",
-    "Only load these extension types (comma-separated: behaviors or models,vaults,datastores,reports,webhooks,workflows)",
+    `Only load these extension types (comma-separated: behaviors or ${
+      EXTENSION_KINDS.join(", ")
+    })`,
   )
   .action(async function (options: AnyOptions, path: string) {
     const cliCtx = createContext(options as GlobalOptions, [
@@ -93,21 +91,12 @@ export const extensionSourceAddCommand = new Command()
     const marker = await markerRepo.read(RepoPath.create(repoDir));
     const tools = marker?.tools?.length ? marker.tools : ["claude"];
     const skillsDirs = resolveUniqueLocalSkillsDirs(repoDir, tools);
-    const behaviorsDir = resolveBehaviorsDir(marker);
-    const defaultKindDirs = [
-      resolveModelsDir(marker),
-      ...(behaviorsDir === undefined ? [] : [behaviorsDir]),
-      resolveVaultsDir(marker),
-      resolveDatastoresDir(marker),
-      resolveReportsDir(marker),
-      resolveWebhooksDir(marker),
-      resolveWorkflowsDir(marker),
-    ];
+    const { sourceDirs, workflowsDir } = extensionCodeDirs({ repoDir, marker });
     const deps = await createSourceAddDeps(
       repoDir,
       tools,
       skillsDirs,
-      defaultKindDirs,
+      [...sourceDirs, workflowsDir],
     );
 
     let only: ExtensionKind[] | undefined;

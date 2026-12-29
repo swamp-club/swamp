@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { getLogger } from "@logtape/logtape";
 import type {
   SignalWaitStore,
   SignalWaitSupport,
@@ -29,7 +30,12 @@ import {
   type ContinuationClaimStore,
   removeClaimsOfRuns,
 } from "../../domain/workflows/continuation_claim.ts";
-import type { WorkflowRunRepository } from "../../domain/workflows/repositories.ts";
+import type {
+  WorkflowRepository,
+  WorkflowRunRepository,
+} from "../../domain/workflows/repositories.ts";
+import type { RunRetentionOverrides } from "../../domain/retention/run_retention.ts";
+import { loadRunRetentionOverrides } from "../retention/run_overrides.ts";
 import {
   createWorkflowId,
   createWorkflowRunId,
@@ -38,6 +44,7 @@ import {
   DEFAULT_OUTPUT_RETENTION_DAYS,
   DEFAULT_WORKFLOW_RUN_RETENTION_DAYS,
   DefaultRunLifecycleService,
+  type RunCollectionScope,
   type RunGcResult,
 } from "../../domain/data/run_lifecycle_service.ts";
 
@@ -61,6 +68,8 @@ import {
   createAutoDefinitionReaper,
 } from "../retention/auto_definitions.ts";
 
+const logger = getLogger(["swamp", "run", "gc"]);
+
 export interface RunGcData {
   workflowRunsDeleted: number;
   workflowRunBytesReclaimed: number;
@@ -73,6 +82,11 @@ export interface RunGcData {
   autoDefinitionsDeleted: number;
   autoDefinitions: RunGcAutoDefinition[];
   dryRun: boolean;
+  /**
+   * set when the gc was limited to one workflow: only its runs, their logs,
+   * snapshots and wait records were collected
+   */
+  workflow?: string;
 }
 
 export interface RunGcAutoDefinition {
@@ -92,6 +106,10 @@ export interface RunGcInput {
   evaluatedSnapshotRetentionDays?: number;
   /** only from garbageCollection.autoDefinitions: never a one-off override */
   autoDefinitionRetentionDays?: number;
+  /** a one-off --older-than: it applies to every workflow, overrides included */
+  oneOffRetention?: boolean;
+  /** limits collection to this one workflow's runs */
+  workflow?: { id: string; name: string };
 }
 
 export type RunGcGarbageCollectionPolicy = RetentionConfig;
@@ -146,6 +164,7 @@ export function runGcInputFromPolicy(
     dryRun,
     workflowRunRetentionDays: overrideRetentionDays,
     outputRetentionDays: overrideRetentionDays,
+    oneOffRetention: true,
     ...(autoDefinitionRetentionDays === undefined
       ? {}
       : { autoDefinitionRetentionDays }),
@@ -162,6 +181,7 @@ export interface RunGcPreview {
   totalBytesReclaimable: number;
   autoDefinitionsToDelete: number;
   autoDefinitions: RunGcAutoDefinition[];
+  workflow?: string;
 }
 
 export interface RunGcDeps {
@@ -171,7 +191,10 @@ export interface RunGcDeps {
     dryRun: boolean;
     limit?: number;
     snapshotRetentionDays?: number;
+    scope?: RunCollectionScope;
   }) => Promise<RunGcResult>;
+  /** absent, no workflow's own run retention applies */
+  loadRunOverrides?: () => Promise<RunRetentionOverrides>;
   /** absent where the repository's auto-definitions cannot be reached */
   collectAutoDefinitions?: (
     cutoff: Date,
@@ -217,9 +240,21 @@ function waitRecordCollector(
   runRepo: Pick<WorkflowRunRepository, "findById">,
   localRunAbsenceIsAuthoritative = false,
   continuationClaims?: Pick<ContinuationClaimStore, "removeForRun">,
-): (deletedRunIds: readonly string[]) => Promise<void> {
-  return async (deletedRunIds) => {
+): (
+  deletedRunIds: readonly string[],
+  options?: { sweepOrphans?: boolean },
+) => Promise<void> {
+  return async (deletedRunIds, options) => {
     await removeWaitRecordsOfRuns(store, new Set(deletedRunIds));
+    if (options?.sweepOrphans !== false) {
+      await sweepOrphanedWaitRecords();
+    }
+    // a run's continuation claims go with it, last: a claim that cannot be
+    // removed must not keep the wait records
+    await removeClaimsOfRuns(continuationClaims, deletedRunIds);
+  };
+
+  async function sweepOrphanedWaitRecords(): Promise<void> {
     await sweepWaitRecords(
       store,
       (workflowId, runId) =>
@@ -230,10 +265,7 @@ function waitRecordCollector(
       new Date(),
       { localRunAbsenceIsAuthoritative },
     );
-    // a run's continuation claims go with it, last: a claim that cannot be
-    // removed must not keep the wait records
-    await removeClaimsOfRuns(continuationClaims, deletedRunIds);
-  };
+  }
 }
 
 export function createRunGcDeps(
@@ -243,6 +275,7 @@ export function createRunGcDeps(
   signalWaits?: SignalWaitSupport,
   continuationClaims?: Pick<ContinuationClaimStore, "removeForRun">,
   autoDefinitions?: AutoDefinitionRetentionSources,
+  workflowRepo?: WorkflowRepository,
 ): RunGcDeps {
   const service = createRunLifecycleService(
     repoDir,
@@ -253,6 +286,9 @@ export function createRunGcDeps(
   );
   return {
     gcAll: (options) => service.gcAll(options),
+    ...(workflowRepo === undefined ? {} : {
+      loadRunOverrides: () => loadRunRetentionOverrides(workflowRepo),
+    }),
     ...(autoDefinitions === undefined ? {} : {
       collectAutoDefinitions: (cutoff, dryRun, outputsRemoved) =>
         drainAutoDefinitions(autoDefinitions, cutoff, dryRun, outputsRemoved),
@@ -293,7 +329,7 @@ async function collectAutoDefinitionsFor(
 ): Promise<RunGcAutoDefinition[]> {
   if (
     input.autoDefinitionRetentionDays === undefined ||
-    !deps.collectAutoDefinitions
+    !deps.collectAutoDefinitions || input.workflow !== undefined
   ) {
     return [];
   }
@@ -358,15 +394,18 @@ export async function runGcPreview(
   input: RunGcInput,
 ): Promise<RunGcPreview> {
   ctx.logger.debug`Previewing run GC`;
+  const workflowRunRetentionDays = input.workflowRunRetentionDays ??
+    DEFAULT_WORKFLOW_RUN_RETENTION_DAYS;
+  const scope = await runCollectionScope(deps, input, workflowRunRetentionDays);
   const result = await deps.gcAll({
-    workflowRunRetentionDays: input.workflowRunRetentionDays ??
-      DEFAULT_WORKFLOW_RUN_RETENTION_DAYS,
+    workflowRunRetentionDays,
     outputRetentionDays: input.outputRetentionDays ??
       DEFAULT_OUTPUT_RETENTION_DAYS,
     dryRun: true,
     ...(input.evaluatedSnapshotRetentionDays === undefined ? {} : {
       snapshotRetentionDays: input.evaluatedSnapshotRetentionDays,
     }),
+    ...(scope === undefined ? {} : { scope }),
   });
   const autoDefinitions = await collectAutoDefinitionsFor(
     deps,
@@ -385,6 +424,7 @@ export async function runGcPreview(
       result.outputBytesReclaimed + result.snapshotBytesReclaimed,
     autoDefinitionsToDelete: autoDefinitions.length,
     autoDefinitions,
+    ...(input.workflow === undefined ? {} : { workflow: input.workflow.name }),
   };
 }
 
@@ -400,15 +440,22 @@ export async function* runGc(
       (async function* () {
         yield { kind: "collecting" } as const;
 
+        const workflowRunRetentionDays = input.workflowRunRetentionDays ??
+          DEFAULT_WORKFLOW_RUN_RETENTION_DAYS;
+        const scope = await runCollectionScope(
+          deps,
+          input,
+          workflowRunRetentionDays,
+        );
         const result = await deps.gcAll({
-          workflowRunRetentionDays: input.workflowRunRetentionDays ??
-            DEFAULT_WORKFLOW_RUN_RETENTION_DAYS,
+          workflowRunRetentionDays,
           outputRetentionDays: input.outputRetentionDays ??
             DEFAULT_OUTPUT_RETENTION_DAYS,
           dryRun: input.dryRun,
           ...(input.evaluatedSnapshotRetentionDays === undefined ? {} : {
             snapshotRetentionDays: input.evaluatedSnapshotRetentionDays,
           }),
+          ...(scope === undefined ? {} : { scope }),
         });
         // after the outputs: a definition whose last output went is now idle
         const autoDefinitions = await collectAutoDefinitionsFor(
@@ -432,8 +479,46 @@ export async function* runGc(
             autoDefinitionsDeleted: autoDefinitions.length,
             autoDefinitions,
             dryRun: result.dryRun,
+            ...(input.workflow === undefined
+              ? {}
+              : { workflow: input.workflow.name }),
           },
         };
       })(),
     ));
+}
+
+/**
+ * --older-than overrides every workflow; overrides that cannot be loaded fail
+ * the gc, and a definition naming no ID only warns
+ */
+async function runCollectionScope(
+  deps: RunGcDeps,
+  input: RunGcInput,
+  workflowRunRetentionDays: number,
+): Promise<RunCollectionScope | undefined> {
+  const workflowIds = input.workflow === undefined
+    ? undefined
+    : new Set([input.workflow.id]);
+  const overrides = input.oneOffRetention || !deps.loadRunOverrides
+    ? undefined
+    : await deps.loadRunOverrides();
+  if (overrides?.incomplete) {
+    logger
+      .warn`A workflow definition could not be read; its runs are collected at the repository retention`;
+  }
+  if (overrides === undefined || overrides.isEmpty) {
+    return workflowIds === undefined ? undefined : { workflowIds };
+  }
+  const now = Date.now();
+  const fallbackMs = workflowRunRetentionDays * DAY_MS;
+  return {
+    ...(workflowIds === undefined ? {} : { workflowIds }),
+    cutoffFor: (workflowId) => overrides.cutoffFor(workflowId, now, fallbackMs),
+  };
+}
+
+/** a removed definition's runs cannot be named, only collected unscoped */
+export function runGcWorkflowNotFoundMessage(workflow: string): string {
+  return `Workflow not found: ${workflow}. A workflow whose definition was removed cannot be named here; run gc without --workflow collects its runs at the repository retention.`;
 }

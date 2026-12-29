@@ -17,7 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { YamlWorkflowRepository } from "../../infrastructure/persistence/yaml_workflow_repository.ts";
+import { ExtensionWorkflowRepository } from "../../infrastructure/persistence/extension_workflow_repository.ts";
+import { assertEquals, assertStringIncludes } from "@std/assert";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { join, SEPARATOR } from "@std/path";
 import {
@@ -32,6 +34,7 @@ import {
   resolveRunGcInput,
 } from "./data_handlers.ts";
 import type { ConnectionContext } from "./shared.ts";
+import { handleModelDelete } from "./model_handlers.ts";
 import type { Grant } from "../../domain/models/access/grant_model.ts";
 import { GrantBasedAccessDecisionService } from "../../domain/access/grant_based_access_decision_service.ts";
 import { PolicySnapshot } from "../../domain/access/policy_snapshot.ts";
@@ -104,6 +107,7 @@ Deno.test("resolveRunGcInput: request retention overrides repository retention",
     {
       dryRun: true,
       workflowRunRetentionDays: 3,
+      oneOffRetention: true,
       outputRetentionDays: 2,
     },
   );
@@ -118,6 +122,7 @@ Deno.test("resolveRunGcInput: a request retention of 0 is kept, not replaced by 
     {
       dryRun: false,
       workflowRunRetentionDays: 0,
+      oneOffRetention: true,
       outputRetentionDays: 0,
     },
   );
@@ -132,6 +137,7 @@ Deno.test("resolveRunGcInput: output policy survives a workflow-only request ove
     {
       dryRun: false,
       workflowRunRetentionDays: 3,
+      oneOffRetention: true,
       outputRetentionDays: 1,
     },
   );
@@ -172,6 +178,7 @@ Deno.test("resolveRunGcInput: a request run retention drops the snapshot retenti
     {
       dryRun: false,
       workflowRunRetentionDays: 2,
+      oneOffRetention: true,
       outputRetentionDays: 7,
     },
   );
@@ -282,6 +289,9 @@ async function createSyncFixture(
     repoDir: dir,
     repoContext: {
       definitionRepo,
+      extensionWorkflowRepo: new ExtensionWorkflowRepository(
+        join(dir, "extensions", "workflows"),
+      ),
       unifiedDataRepo: dataRepo,
       dataQueryService: new DataQueryService(catalogStore, dataRepo),
       markDirty,
@@ -475,6 +485,68 @@ Deno.test("handleDataPrune: pushes after prune", async () => {
     assertEquals(JSON.parse(socket.sent[0]).type, "data.prune");
     assertEquals(pushCalls.length, 1);
     assertEquals(pushCalls[0].namespace, "shared");
+  });
+});
+
+Deno.test("handleDataPrune: keeps an extension workflow's reports, and names its file when it cannot be read", async () => {
+  await withTempDir(async (dir) => {
+    const { ctx, dataRepo } = await createSyncFixture(dir);
+    const id = crypto.randomUUID();
+    const type = ModelType.create("workflow");
+    await dataRepo.save(
+      type,
+      id,
+      Data.create({
+        name: "report",
+        contentType: "text/plain",
+        lifetime: "infinite",
+        garbageCollection: 100,
+        tags: { type: "report" },
+        ownerDefinition: { ownerType: "workflow-step", ownerRef: "ext:main" },
+      }),
+      new TextEncoder().encode("hello"),
+    );
+    const workflows = join(dir, "extensions", "workflows");
+    await Deno.mkdir(workflows, { recursive: true });
+    const file = join(workflows, "ext.yaml");
+    const prune = async () => {
+      const socket = createMockSocket();
+      await handleDataPrune(
+        socket,
+        ctx,
+        "req-prune",
+        { dryRun: false },
+        new AbortController(),
+        null,
+      );
+      return JSON.parse(socket.sent[0]);
+    };
+
+    await Deno.writeTextFile(
+      file,
+      `id: ${id}
+name: ext
+version: 1
+jobs:
+  - name: main
+    steps:
+      - name: s
+        task:
+          type: model_method
+          modelIdOrName: sync-model
+          methodName: execute
+`,
+    );
+    const kept = await prune();
+    assertEquals(kept.type, "data.prune");
+    assertEquals(kept.payload.data.modelsReclaimed, 0);
+
+    await Deno.writeTextFile(file, "");
+    const refused = JSON.stringify(await prune());
+    assertStringIncludes(refused, "data_prune_failed");
+    assertStringIncludes(refused, "ext.yaml (empty)");
+    assertEquals(refused.includes(dir), false);
+    assertEquals((await dataRepo.listVersions(type, id, "report")).length, 1);
   });
 });
 
@@ -897,5 +969,199 @@ Deno.test("handleRunGc: keeps an idle auto-definition whose model lock a run hol
     } finally {
       await lock.release();
     }
+  });
+});
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function namedWorkflow(name: string): Workflow {
+  return Workflow.create({
+    name,
+    jobs: [
+      Job.create({
+        name: "main",
+        steps: [
+          Step.create({
+            name: "write",
+            task: StepTask.model("writer", "execute"),
+          }),
+        ],
+      }),
+    ],
+  });
+}
+
+async function saveFinishedRunAged(
+  runs: YamlWorkflowRunRepository,
+  workflow: Workflow,
+  ageMs: number,
+): Promise<{ runId: string }> {
+  const base = WorkflowRun.create(workflow);
+  base.start();
+  const at = new Date(Date.now() - ageMs).toISOString();
+  const run = WorkflowRun.fromData({
+    ...base.toData(),
+    status: "succeeded",
+    startedAt: at,
+    completedAt: at,
+  });
+  await runs.save(workflow.id, run);
+  const path = runs.getPath(workflow.id, run.id);
+  const when = new Date(Date.now() - ageMs);
+  await Deno.utime(path, when, when);
+  return { runId: run.id };
+}
+
+async function createScopedGcFixture(dir: string) {
+  const { ctx } = await createSyncFixture(dir, { syncService: false });
+  const workflowRepo = new YamlWorkflowRepository(dir);
+  const target = namedWorkflow("target");
+  const other = namedWorkflow("other");
+  await workflowRepo.save(target);
+  await workflowRepo.save(other);
+  const runs = new YamlWorkflowRunRepository(dir);
+  const targetRun = await saveFinishedRunAged(runs, target, 40 * DAY_MS);
+  const otherRun = await saveFinishedRunAged(runs, other, 40 * DAY_MS);
+  const gcCtx = {
+    ...ctx,
+    repoContext: { ...ctx.repoContext, workflowRepo },
+  } as unknown as ConnectionContext;
+  return { ctx: gcCtx, runs, targetRun, otherRun };
+}
+
+Deno.test("handleRunGc: a workflow scope collects only that workflow's runs and names it in the reply", async () => {
+  await withTempDir(async (dir) => {
+    const { ctx, runs, otherRun } = await createScopedGcFixture(dir);
+    const socket = createMockSocket();
+
+    await handleRunGc(
+      socket,
+      ctx,
+      "req-run-gc-scoped",
+      { dryRun: false, workflow: "target" },
+      new AbortController(),
+      null,
+    );
+
+    const response = JSON.parse(socket.sent[0]);
+    assertEquals(response.type, "run.gc");
+    assertEquals(response.payload.data.workflow, "target");
+    assertEquals(response.payload.data.workflowRunsDeleted, 1);
+    assertEquals(await runs.listRunIds(), new Set([otherRun.runId]));
+  });
+});
+
+Deno.test("handleRunGc: an unknown workflow is refused and nothing is collected", async () => {
+  await withTempDir(async (dir) => {
+    const { ctx, runs, targetRun, otherRun } = await createScopedGcFixture(
+      dir,
+    );
+    const socket = createMockSocket();
+
+    await handleRunGc(
+      socket,
+      ctx,
+      "req-run-gc-unknown",
+      { dryRun: false, workflow: "nope" },
+      new AbortController(),
+      null,
+    );
+
+    const response = JSON.parse(socket.sent[0]);
+    assertEquals(response.type, "error");
+    assertEquals(response.error.code, "run_gc_failed");
+    assertEquals(
+      await runs.listRunIds(),
+      new Set([targetRun.runId, otherRun.runId]),
+    );
+  });
+});
+
+Deno.test("handleDataDelete, handleDataRename and handleModelDelete: refuse a grant record and leave it in place", async () => {
+  await withTempDir(async (dir) => {
+    const { ctx, dataRepo } = await createSyncFixture(dir);
+    const grantType = ModelType.create("swamp/grant");
+    const definition = Definition.create({
+      name: "grant-file-deny",
+      globalArguments: {},
+    });
+    await ctx.repoContext.definitionRepo.save(grantType, definition);
+    await dataRepo.save(
+      grantType,
+      definition.id,
+      Data.create({
+        name: "grant-main",
+        contentType: "application/json",
+        lifetime: "infinite",
+        garbageCollection: 10,
+        tags: { type: "resource" },
+        ownerDefinition: {
+          ownerType: "model-method",
+          ownerRef: "swamp/grant:create",
+        },
+      }),
+      new TextEncoder().encode("{}"),
+    );
+    const refusal =
+      "A grant is never deleted or renamed; revoke it with swamp access grant revoke";
+    const requests: [
+      string,
+      (socket: ReturnType<typeof createMockSocket>) => Promise<void>,
+    ][] = [
+      ["data_delete_failed", (socket) =>
+        handleDataDelete(
+          socket,
+          ctx,
+          "req",
+          { modelIdOrName: "grant-file-deny", dataName: "grant-main" },
+          new AbortController(),
+          null,
+        )],
+      ["data_rename_failed", (socket) =>
+        handleDataRename(
+          socket,
+          ctx,
+          "req",
+          {
+            modelIdOrName: "grant-file-deny",
+            oldName: "grant-main",
+            newName: "other",
+          },
+          new AbortController(),
+          null,
+        )],
+      ["model_delete_failed", (socket) =>
+        handleModelDelete(
+          socket,
+          ctx,
+          "req",
+          { modelIdOrName: "grant-file-deny" },
+          new AbortController(),
+          null,
+        )],
+    ];
+    for (const [code, send] of requests) {
+      const socket = createMockSocket();
+      await send(socket);
+      const response = JSON.parse(socket.sent[0]);
+      assertEquals(response.type, "error", code);
+      assertEquals(response.payload?.code ?? response.error?.code, code);
+      assertEquals(
+        response.payload?.message ?? response.error?.message,
+        refusal,
+      );
+    }
+    assertEquals(
+      (await dataRepo.findByName(grantType, definition.id, "grant-main"))
+        ?.name,
+      "grant-main",
+    );
+    assertEquals(
+      (await ctx.repoContext.definitionRepo.findByName(
+        grantType,
+        "grant-file-deny",
+      ))?.id,
+      definition.id,
+    );
   });
 });

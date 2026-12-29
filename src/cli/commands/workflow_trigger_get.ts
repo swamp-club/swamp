@@ -28,6 +28,7 @@ import {
   resolveRepoDir,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
+import { effectiveTimezone } from "../../domain/workflows/workflow_scheduler.ts";
 import { renderWorkflowTriggerGet } from "../../presentation/renderers/workflow_trigger_get.ts";
 import {
   requestServerResponse,
@@ -38,7 +39,9 @@ import {
 import type {
   EffectiveTrigger,
   WorkflowTriggerGetResponse,
+  WorkflowTriggerGetResult,
 } from "../../serve/protocol.ts";
+import { WorkflowTriggerGetReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -77,6 +80,7 @@ export const workflowTriggerGetCommand = withRemoteOptions(
         type: "workflow.trigger.get",
         payload: { workflowName },
       },
+      WorkflowTriggerGetReplySchema,
     );
     renderWorkflowTriggerGet(
       cliCtx.outputMode,
@@ -94,6 +98,7 @@ export const workflowTriggerGetCommand = withRemoteOptions(
     config?.triggers?.[workflowName] ?? null;
 
   let builtIn: EffectiveTrigger | null = null;
+  let signal: WorkflowTriggerGetResult["signal"];
   try {
     const { repoContext } = await requireInitializedRepoReadOnly({
       repoDir,
@@ -104,9 +109,18 @@ export const workflowTriggerGetCommand = withRemoteOptions(
     if (workflow) {
       builtIn = {
         schedule: workflow.schedule ?? null,
+        timezone: workflow.timezone ?? null,
         inputs: workflow.triggerInputs ?? {},
         catchUp: workflow.catchUp ?? null,
       };
+      const trigger = workflow.signalTrigger;
+      if (trigger) {
+        signal = {
+          key: trigger.key,
+          ...(trigger.scope !== undefined ? { scope: trigger.scope } : {}),
+          inputs: trigger.inputs ?? {},
+        };
+      }
     }
   } catch {
     cliCtx.logger.debug(
@@ -116,6 +130,10 @@ export const workflowTriggerGetCommand = withRemoteOptions(
 
   const effective: EffectiveTrigger = {
     schedule: override?.schedule ?? builtIn?.schedule ?? null,
+    timezone: effectiveTimezone(
+      builtIn?.timezone ?? undefined,
+      override ?? undefined,
+    ) ?? null,
     inputs: {
       ...(builtIn?.inputs ?? {}),
       ...(override?.inputs ?? {}),
@@ -128,6 +146,7 @@ export const workflowTriggerGetCommand = withRemoteOptions(
     builtIn,
     override,
     effective,
+    ...(signal ? { signal } : {}),
   });
 
   cliCtx.logger.debug("Workflow trigger get command completed");

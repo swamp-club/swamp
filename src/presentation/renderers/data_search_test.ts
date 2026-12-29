@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
-import { createDataSearchRenderer } from "./data_search.tsx";
+import { createDataSearchRenderer, truncationNote } from "./data_search.tsx";
 import { captureLog } from "./search_list_test_helpers.ts";
 import type { DataSearchItem } from "../../libswamp/data/search.ts";
 
@@ -63,4 +63,33 @@ Deno.test("createDataSearchRenderer: non-interactive log lists every result the 
   assertStringIncludes(lines[0], "alpha");
   assertStringIncludes(lines[0], "beta");
   assertEquals(lines[2], "data: 2");
+});
+
+Deno.test("truncationNote: says a preview shows only the start and gives the data get command, quoted", () => {
+  const plain = item("notes");
+  assertEquals(
+    truncationNote(plain, { content: "x", contentPath: "p" }),
+    undefined,
+  );
+  const note = truncationNote(plain, {
+    content: "x",
+    contentPath: "p",
+    truncatedFrom: 3 * 1024 * 1024,
+  });
+  assertStringIncludes(note ?? "", "preview shows the start of 3");
+  assertStringIncludes(
+    note ?? "",
+    `read it all with swamp data get ${plain.modelName} notes)`,
+  );
+  const spaced = { ...item("my notes"), modelName: "it's mine" };
+  const unsized = truncationNote(spaced, {
+    content: "x",
+    contentPath: "p",
+    truncatedFrom: 0,
+  });
+  assertStringIncludes(unsized ?? "", "only the start of the body");
+  assertStringIncludes(
+    unsized ?? "",
+    `swamp data get 'it'"'"'s mine' 'my notes')`,
+  );
 });

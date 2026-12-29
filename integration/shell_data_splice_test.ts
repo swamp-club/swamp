@@ -341,6 +341,45 @@ Deno.test(
 );
 
 Deno.test(
+  "shell data splice: expression text a constant builds in a quoted here-document is refused like literal() output",
+  posix,
+  async () => {
+    await withRepo(async (repoDir) => {
+      for (
+        const [name, text] of [
+          ["whole", "${{ literal('${{ github.sha }}') }}"],
+          ["fragment", "${{ literal('${{') }} github.sha }}"],
+          ["constant", "${{ '${{ github.sha }}' }}"],
+        ]
+      ) {
+        await saveShell(repoDir, name, `cat <<'EOF'\n${text}\nEOF`);
+        const errors = await runDirect(repoDir, name, {});
+        assertStringIncludes(errors, "shell_data_placement_refused", name);
+      }
+      assertEquals(await shellResults(repoDir), []);
+    });
+  },
+);
+
+Deno.test(
+  "shell data splice: literal() output holding a whole expression is one quoted value, so nothing after it runs",
+  posix,
+  async () => {
+    await withRepo(async (repoDir) => {
+      await saveShell(
+        repoDir,
+        "lit",
+        "printf '[%s]' ${{ literal('${{ github.sha }}; echo INJECTED') }}",
+      );
+      assertEquals(await runDirect(repoDir, "lit", {}), "");
+      const [result] = await shellResults(repoDir);
+      assertEquals(result.command, `printf '[%s]' "\${__SWAMP_IN_0}"`);
+      assertEquals(result.stdout, "[${{ github.sha }}; echo INJECTED]");
+    });
+  },
+);
+
+Deno.test(
   "shell data splice: a run that is nothing but data is refused with the env workaround",
   posix,
   async () => {

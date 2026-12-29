@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { LinuxBootClock } from "../../domain/serve/process_start.ts";
+
 /**
  * Linux reads /proc and macOS libproc via libc FFI, as Deno refuses /proc
  * without --allow-all; Windows always answers unknown, which callers must treat
@@ -100,6 +102,20 @@ export function executablePathOf(pid: number): string | undefined {
   }
 }
 
+/**
+ * whether the file `pid` was started from has since been replaced or removed,
+ * as an in-place update does; undefined when it cannot be told
+ */
+export function executableReplacedOf(pid: number): boolean | undefined {
+  if (Deno.build.os !== "linux") return undefined;
+  const link = withLibc((lib) => linuxExecutableLink(lib, pid));
+  return link === undefined ? undefined : isReplacedExecutableLink(link);
+}
+
+export function isReplacedExecutableLink(link: string): boolean {
+  return link.endsWith(DELETED_SUFFIX);
+}
+
 export function startTimeOf(pid: number): number | undefined {
   switch (Deno.build.os) {
     case "linux":
@@ -139,6 +155,55 @@ export function commandLineOf(pid: number): string[] | undefined {
       ? undefined
       : parseProcCmdline(text);
   });
+}
+
+/** Linux only: the compiled binary may not read /proc, so through libc */
+export function workingDirectoryOf(pid: number): string | undefined {
+  if (Deno.build.os !== "linux") return undefined;
+  return withLibc((lib) => {
+    const buffer = new Uint8Array(PATH_MAXSIZE);
+    const length = Number(
+      lib.symbols.readlink(
+        cString(`/proc/${pid}/cwd`),
+        buffer,
+        BigInt(PATH_MAXSIZE),
+      ),
+    );
+    if (length <= 0 || length >= PATH_MAXSIZE) return undefined;
+    return stripDeletedSuffix(
+      new TextDecoder().decode(buffer.subarray(0, length)),
+    );
+  });
+}
+
+/**
+ * Linux only, as workingDirectoryOf. Another process's environment can hold
+ * secrets: only the named variables leave this function, the rest is dropped.
+ */
+export function environmentOf(
+  pid: number,
+  names: readonly string[],
+): Readonly<Record<string, string>> | undefined {
+  if (Deno.build.os !== "linux") return undefined;
+  return withLibc((lib) => {
+    const text = readProcFile(lib, `/proc/${pid}/environ`, PROC_FILE_MAXSIZE);
+    if (text === undefined) return undefined;
+    return pickEnvironment(text, names);
+  });
+}
+
+export function pickEnvironment(
+  environ: string,
+  names: readonly string[],
+): Record<string, string> {
+  const picked: Record<string, string> = {};
+  for (const entry of environ.split("\0")) {
+    const at = entry.indexOf("=");
+    if (at > 0 && names.includes(entry.slice(0, at))) {
+      picked[entry.slice(0, at)] = entry.slice(at + 1);
+    }
+  }
+  return picked;
 }
 
 export function parseProcCmdline(text: string): string[] {
@@ -274,13 +339,25 @@ function linuxParentPid(lib: Libc, pid: number): number | undefined {
 function linuxStartTime(lib: Libc, pid: number): number | undefined {
   const stat = readProcFile(lib, `/proc/${pid}/stat`, PROC_STAT_MAXSIZE);
   const ticks = stat === undefined ? undefined : parseProcStatStartTicks(stat);
+  const clock = readLinuxBootClock(lib);
+  if (ticks === undefined || clock === undefined) return undefined;
+  return clock.bootSeconds + Math.floor(ticks / clock.ticksPerSecond);
+}
+
+/** undefined off Linux, or where /proc/stat or the tick rate cannot be read */
+export function linuxBootClock(): LinuxBootClock | undefined {
+  if (Deno.build.os !== "linux") return undefined;
+  return withLibc((lib) => readLinuxBootClock(lib));
+}
+
+function readLinuxBootClock(lib: Libc): LinuxBootClock | undefined {
   const system = readProcFile(lib, "/proc/stat", PROC_FILE_MAXSIZE);
-  const bootTime = system === undefined ? undefined : parseProcBootTime(system);
+  const bootSeconds = system === undefined
+    ? undefined
+    : parseProcBootTime(system);
   const ticksPerSecond = Number(lib.symbols.sysconf(SC_CLK_TCK));
-  if (ticks === undefined || bootTime === undefined || ticksPerSecond <= 0) {
-    return undefined;
-  }
-  return bootTime + Math.floor(ticks / ticksPerSecond);
+  if (bootSeconds === undefined || !(ticksPerSecond > 0)) return undefined;
+  return { bootSeconds, ticksPerSecond };
 }
 
 function linuxProcessState(lib: Libc, pid: number): ProcessState | undefined {
@@ -293,6 +370,11 @@ function linuxProcessState(lib: Libc, pid: number): ProcessState | undefined {
 }
 
 function linuxExecutablePath(lib: Libc, pid: number): string | undefined {
+  const link = linuxExecutableLink(lib, pid);
+  return link === undefined ? undefined : stripDeletedSuffix(link);
+}
+
+function linuxExecutableLink(lib: Libc, pid: number): string | undefined {
   const buffer = new Uint8Array(PATH_MAXSIZE);
   const length = Number(
     lib.symbols.readlink(
@@ -303,9 +385,7 @@ function linuxExecutablePath(lib: Libc, pid: number): string | undefined {
   );
   // A full buffer may be a truncated path; treat it as unreadable.
   if (length <= 0 || length >= PATH_MAXSIZE) return undefined;
-  return stripDeletedSuffix(
-    new TextDecoder().decode(buffer.subarray(0, length)),
-  );
+  return new TextDecoder().decode(buffer.subarray(0, length));
 }
 
 // libproc (macOS): <libproc.h> and <sys/proc_info.h>. The short BSD info

@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertInstanceOf } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertInstanceOf,
+  assertStringIncludes,
+} from "@std/assert";
 import {
   checkOfflineCommit,
   decideOfflineWork,
@@ -128,6 +133,24 @@ Deno.test("decideOfflineWork: serve's clock decides, through the recorded offset
     ).allowed,
     true,
   );
+});
+
+Deno.test("decideOfflineWork: a first run that changes things, or of no kind, is refused without naming a lease it could not take", () => {
+  const firstRun = (methodKind: "read" | "update" | undefined) =>
+    decideOfflineWork({
+      kind: "first-run",
+      behaviorName: "unborn",
+      method: "write",
+      methodKind,
+    }, context(2 * HOUR));
+  for (const kind of ["update", undefined] as const) {
+    const refused = firstRun(kind);
+    assert(!refused.allowed);
+    assertEquals(refused.error.code, OFFLINE_LEASE_REQUIRED_CODE);
+    assertStringIncludes(refused.error.message, "unborn does not exist yet");
+    assertEquals(refused.error.message.includes("lease acquire"), false);
+  }
+  assertEquals(firstRun("read"), { allowed: true });
 });
 
 Deno.test("decideOfflineWork: a definition edit is refused", () => {

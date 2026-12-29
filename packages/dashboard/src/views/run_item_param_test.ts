@@ -94,7 +94,7 @@ Deno.test("withItemParam: sets and clears the param, keeping others", () => {
 
 Deno.test("drawerTitle: names the item", () => {
   assertEquals(items.map(drawerTitle), [
-    "result v12",
+    "result · v12",
     "log",
     "@swamp/summary · eu",
     "@swamp/workflow-summary",

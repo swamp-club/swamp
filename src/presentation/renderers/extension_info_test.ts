@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertThrows } from "@std/assert";
+import { configure, reset } from "@logtape/logtape";
 import { consumeStream } from "../../libswamp/stream.ts";
 import type { ExtensionContentMetadata } from "../../domain/extensions/extension_content.ts";
 import type {
@@ -27,6 +28,7 @@ import type {
 import { UserError } from "../../domain/errors.ts";
 import type { Logger } from "@logtape/logtape";
 import {
+  argumentSignature,
   createExtensionInfoRenderer,
   renderAcceptedWarnings,
 } from "./extension_info.ts";
@@ -126,6 +128,8 @@ const sampleContentMetadata: ExtensionContentMetadata = {
   datastores: [],
   reports: [],
   webhooks: [],
+  auditSinks: [],
+  eventSources: [],
   skills: [],
 };
 
@@ -191,6 +195,19 @@ Deno.test("LogExtensionInfoRenderer: verbose renders method detail without error
     },
   ];
   await consumeStream(toStream(events), renderer.handlers());
+});
+
+Deno.test("argumentSignature: an argument without a type is its name alone", () => {
+  const argument = { name: "who", description: "", required: true };
+  assertEquals(
+    argumentSignature({ ...argument, type: "string" }),
+    "who:string",
+  );
+  assertEquals(argumentSignature({ ...argument, type: "" }), "who");
+  assertEquals(
+    argumentSignature({ ...argument, type: "", required: false }),
+    "who?",
+  );
 });
 
 Deno.test("JsonExtensionInfoRenderer: includes content metadata in JSON output", async () => {
@@ -495,4 +512,58 @@ Deno.test("JsonExtensionInfoRenderer: carries the accepted warnings in contentMe
     JSON.parse(logs.join("\n")).contentMetadata.acceptances,
     acceptances,
   );
+});
+
+async function infoLines(data: ExtensionInfoData): Promise<string[]> {
+  const messages: string[] = [];
+  await configure({
+    reset: true,
+    sinks: {
+      kept: (record) => {
+        messages.push(record.message.map((part) => String(part)).join(""));
+      },
+    },
+    loggers: [
+      { category: ["extension"], sinks: ["kept"], lowestLevel: "info" },
+      { category: ["logtape", "meta"], sinks: [], lowestLevel: "fatal" },
+    ],
+  });
+  try {
+    createExtensionInfoRenderer("log").handlers().completed({
+      kind: "completed",
+      data,
+    });
+  } finally {
+    await reset();
+  }
+  return messages;
+}
+
+Deno.test("LogExtensionInfoRenderer: shows the minimum swamp the latest version requires, and no line without one", async () => {
+  const withMin = await infoLines(
+    makeInfoData({ minSwampVersion: "20261213.121929.0" }),
+  );
+  assertEquals(
+    withMin.filter((line) => line.startsWith("Requires:")),
+    ["Requires:    swamp ≥ 20261213.121929.0"],
+  );
+  for (const minSwampVersion of [null, undefined]) {
+    const lines = await infoLines(makeInfoData({ minSwampVersion }));
+    assertEquals(lines.filter((line) => line.startsWith("Requires:")), []);
+  }
+});
+
+Deno.test("JsonExtensionInfoRenderer: carries minSwampVersion", () => {
+  const logs: string[] = [];
+  const original = console.log;
+  console.log = (msg: string) => logs.push(msg);
+  try {
+    createExtensionInfoRenderer("json").handlers().completed({
+      kind: "completed",
+      data: makeInfoData({ minSwampVersion: "20261213.121929.0" }),
+    });
+  } finally {
+    console.log = original;
+  }
+  assertEquals(JSON.parse(logs[0]).minSwampVersion, "20261213.121929.0");
 });

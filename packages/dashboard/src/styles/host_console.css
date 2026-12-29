@@ -1,0 +1,1072 @@
+/* Host console: the root page of a gated serve host. */
+
+.host-console-layout.has-details {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: 16px;
+  align-items: start;
+  /* .main pads 48px below; this leaves 24px, so a short list does not scroll. */
+  margin-bottom: -24px;
+}
+
+.host-console-page {
+  min-width: 0;
+}
+
+/* `.panel.` outranks the shared `.panel { overflow: hidden }` whatever the sheet order. */
+.panel.host-console-inspector {
+  position: sticky;
+  /* `top` counts from inside .main's 24px padding: a gap of 24px above and below. */
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  height: calc(100dvh - 48px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.host-console-narrow {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .host-console-layout.has-details {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    height: calc(100dvh - 48px);
+  }
+
+  .has-details .host-console-page > :not(.host-console-stale) {
+    display: none;
+  }
+
+  .panel.host-console-inspector {
+    /* Not static: the log's screen-reader text would escape .main and scroll the page. */
+    position: relative;
+    flex: 1 1 0;
+    min-height: 0;
+    height: auto;
+  }
+
+  .host-console-wide {
+    display: none;
+  }
+
+  .host-console-narrow {
+    display: inline;
+  }
+
+  .host-console-inspector-title .host-console-inspector-close {
+    order: -1;
+    flex-basis: 100%;
+    text-align: left;
+  }
+}
+
+/* Keep 768px in sync with styles.css, whose top bar is 57px with 16px below. */
+@media (max-width: 768px) {
+  .host-console-layout.has-details {
+    height: calc(100dvh - 89px);
+    margin-bottom: -16px;
+  }
+}
+
+.host-console-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.host-console-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.host-console-chip {
+  font: inherit;
+  font-size: 13px;
+  padding: 2px 10px;
+  border-radius: calc(12px * var(--radius-scale));
+  border: 1px solid var(--border-strong);
+  background: none;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.host-console-chip:hover {
+  background: var(--surface-hover);
+}
+
+.host-console-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.host-console-chip.is-failed {
+  color: var(--danger);
+}
+
+.host-console-chip.is-warning {
+  color: var(--warning);
+}
+
+.host-console-chip[aria-pressed="true"] {
+  border-color: currentColor;
+  background: var(--accent-subtle);
+  font-weight: 600;
+}
+
+.host-console-chip-count {
+  font-variant-numeric: tabular-nums;
+}
+
+.host-console-filter {
+  width: 200px;
+  max-width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: calc(6px * var(--radius-scale));
+  border: 1px solid var(--border-strong);
+  background: var(--surface-inset);
+  color: var(--text-1);
+  font: inherit;
+  font-size: 13px;
+}
+
+.host-console-filter:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.host-console-no-match {
+  padding: 12px 16px 16px;
+  color: var(--text-3);
+}
+
+.host-console-table .host-console-group th {
+  padding-top: 14px;
+  text-align: left;
+}
+
+/* `.data-table.` outranks the shared `.data-table` rules whatever the sheet order. */
+.data-table.host-console-table th,
+.host-console-feed .act-feed-head {
+  font-family: var(--font-body);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+.host-console-group .panel-count {
+  font-size: 12px;
+}
+
+/* Neutral: an accent tint has the Ready pill's own background colour. */
+.host-console-table tr.is-selected td {
+  background: var(--surface-inset);
+}
+
+.host-console-table tr.is-selected td:first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+/* The rows lay out by the width of the list, not of the window. */
+.host-console-list {
+  container: host-console-list / inline-size;
+  position: relative;
+}
+
+.data-table.host-console-workspaces {
+  table-layout: fixed;
+}
+
+.data-table.host-console-workspaces td {
+  white-space: normal;
+}
+
+.data-table.host-console-workspaces tr[data-workspace] {
+  cursor: pointer;
+}
+
+.host-console-workspaces th.host-console-held-by-cell {
+  width: 220px;
+}
+
+.host-console-workspaces th.host-console-row-action {
+  width: 116px;
+}
+
+.host-console-workspaces td.host-console-row-action {
+  cursor: default;
+  text-align: right;
+}
+
+.data-table.host-console-workspaces td a.host-console-name {
+  color: var(--text-1);
+  overflow-wrap: anywhere;
+}
+
+.data-table.host-console-workspaces td a.btn-sm {
+  display: inline-block;
+  color: var(--text-2);
+  text-decoration: none;
+}
+
+.host-console-workspaces .host-console-state {
+  display: flex;
+  gap: 2px 8px;
+}
+
+.host-console-workspaces .host-console-reason {
+  order: 1;
+  flex: 0 0 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host-console-row-refusal {
+  margin-top: 4px;
+  color: var(--danger);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.host-console-held-by-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  cursor: pointer;
+}
+
+.host-console-held-by-toggle:hover {
+  color: var(--text-1);
+}
+
+.host-console-held-by-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.host-console-held-by-mark {
+  width: 16px;
+  height: 16px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  line-height: 14px;
+  text-align: center;
+}
+
+.host-console-legend {
+  padding: 12px 16px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.host-console-legend ul {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+@container host-console-list (max-width: 760px) {
+  .host-console-workspaces,
+  .host-console-workspaces :is(thead, tbody) {
+    display: block;
+  }
+
+  .host-console-workspaces tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 0;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .host-console-workspaces tr:is(:hover, .is-selected) {
+    background: var(--surface-hover);
+  }
+
+  .host-console-workspaces tr.is-selected {
+    background: var(--surface-inset);
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+
+  .host-console-workspaces tr.is-selected td:first-child {
+    box-shadow: none;
+  }
+
+  .data-table.host-console-workspaces tr :is(th, td) {
+    min-width: 0;
+    padding: 0;
+    border: none;
+    background: none;
+  }
+
+  .host-console-workspaces thead tr {
+    justify-content: flex-end;
+  }
+
+  /* Only Held by has something to press; the rest stay for a screen reader. */
+  .host-console-workspaces thead th:not(.host-console-held-by-cell) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+  }
+
+  .host-console-workspaces th.host-console-held-by-cell {
+    width: auto;
+  }
+
+  .host-console-workspaces .host-console-name-cell {
+    flex: 0 0 calc(100% - 92px);
+  }
+
+  .host-console-workspaces td.host-console-row-action {
+    flex: 0 0 92px;
+  }
+
+  .host-console-workspaces .host-console-state-cell {
+    order: 1;
+    flex: 0 0 62%;
+    align-self: baseline;
+  }
+
+  .host-console-workspaces td.host-console-held-by-cell {
+    order: 1;
+    flex: 0 0 38%;
+    align-self: baseline;
+    padding-left: 12px;
+    color: var(--text-3);
+    font-size: 12px;
+    text-align: right;
+  }
+}
+
+.host-console-state {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.host-console-reason {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.host-console-state .status-pill,
+.host-console-inspector-title .status-pill {
+  font-family: var(--font-body);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+.host-console-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.host-console-since,
+.host-console-stopped {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.host-console-auth {
+  display: inline-block;
+  margin-left: 8px;
+  color: var(--text-3);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.host-console-auth.is-warning {
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.host-console-restarts {
+  font-size: 12px;
+}
+
+.host-console-restarts.is-warning {
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.host-console-restarts.is-failed {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.host-console-inspector-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px 12px;
+}
+
+.host-console-inspector-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.host-console-inspector-title h2 {
+  min-width: 0;
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.host-console-inspector-title h2:focus {
+  outline: none;
+}
+
+.host-console-inspector-title h2:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.host-console-inspector-close {
+  margin-left: auto;
+}
+
+.host-console-inspector-reason {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+.host-console-approval {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 16px 12px;
+  padding: 12px;
+  border: 1px solid var(--warning);
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+.host-console-approval h3,
+.host-console-approval p {
+  margin: 0;
+}
+
+.host-console-approval h3 {
+  color: var(--warning);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.host-console-approval-code {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+
+.host-console-approval-code code {
+  font-size: 1.25rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  overflow-wrap: anywhere;
+}
+
+.host-console-approval-url {
+  overflow-wrap: anywhere;
+}
+
+.host-console-approval-note {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+/* At most two columns, and one where half the width is under 280px. */
+.host-console-facts {
+  display: grid;
+  grid-template-columns:
+    repeat(auto-fill, minmax(min(100%, max(280px, 50% - 12px)), 1fr));
+  gap: 4px 24px;
+  margin: 0;
+  padding: 0 16px 10px;
+  font-size: 0.82rem;
+}
+
+.host-console-facts > div {
+  display: grid;
+  align-items: baseline;
+  grid-template-columns: 9em minmax(0, 1fr);
+  gap: 12px;
+}
+
+.host-console-facts > .is-wide {
+  grid-column: 1 / -1;
+}
+
+.host-console-facts dt,
+.host-console-facts dd {
+  margin: 0;
+}
+
+.host-console-facts dt {
+  color: var(--text-3);
+}
+
+.host-console-facts dd {
+  overflow-wrap: anywhere;
+}
+
+.host-console-more-details {
+  padding-bottom: 10px;
+  font-size: 0.82rem;
+}
+
+.host-console-more-details > summary {
+  width: max-content;
+  margin-left: 16px;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.host-console-more-details > .host-console-facts {
+  padding-top: 8px;
+}
+
+.host-console-repo h3 {
+  margin: 0;
+  padding: 0 16px 4px;
+  font-size: inherit;
+  font-weight: 600;
+}
+
+.host-console-repo-when {
+  color: var(--text-3);
+  font-weight: 400;
+}
+
+.host-console-repo .host-console-facts {
+  padding-bottom: 4px;
+}
+
+.host-console-extensions {
+  padding: 0 16px;
+}
+
+.host-console-extensions summary {
+  width: max-content;
+  cursor: pointer;
+}
+
+.host-console-extensions ul {
+  max-height: 160px;
+  margin: 4px 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+
+.host-console-extensions p {
+  margin: 4px 0 0;
+  color: var(--text-3);
+}
+
+.host-console-warn {
+  color: var(--warning);
+}
+
+.host-console-gone {
+  padding: 0 16px;
+  color: var(--text-3);
+}
+
+.host-console-banner {
+  margin-bottom: 16px;
+  padding: 10px 14px;
+  border: 1px solid var(--warning);
+  border-radius: calc(6px * var(--radius-scale));
+  background: var(--warning-bg);
+}
+
+.host-console-empty .act-snippet,
+.host-console-repo-view .host-console-picker {
+  margin: 0 16px 16px;
+}
+
+.host-console-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0;
+  list-style: none;
+}
+
+.host-console-picker li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.host-console-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.host-console-pending {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+.host-console-link {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.host-console-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Fixed, so a message moves nothing and shows beside or over an open inspector alike. */
+.host-console-messages {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(380px, calc(100vw - 48px));
+  pointer-events: none;
+}
+
+.host-console-messages:focus {
+  outline: none;
+}
+
+.host-console-message {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--success);
+  border-radius: calc(6px * var(--radius-scale));
+  background: var(--surface);
+  box-shadow: 0 8px 24px -8px rgb(0 0 0 / 0.35);
+  font-size: 13px;
+  pointer-events: auto;
+}
+
+.host-console-message.is-problem {
+  border-left-color: var(--danger);
+}
+
+.host-console-message p {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.host-console-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.host-console-action-row a.btn-sm {
+  text-decoration: none;
+}
+
+.host-console-more {
+  position: relative;
+}
+
+.host-console-more-items:not([hidden]) {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: max-content;
+  max-width: min(280px, calc(100vw - 64px));
+  padding: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: calc(6px * var(--radius-scale));
+  background: var(--surface);
+  box-shadow: 0 8px 24px -8px rgb(0 0 0 / 0.35);
+}
+
+.host-console-more-items p {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.btn-sm.host-console-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.btn-sm.host-console-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.host-console-dialog {
+  margin: auto;
+  width: min(480px, calc(100vw - 32px));
+  padding: 18px 20px;
+  border: 1px solid var(--border);
+  border-radius: calc(10px * var(--radius-scale));
+  background: var(--surface);
+  color: var(--text-1);
+  box-shadow: 0 24px 64px -12px rgb(0 0 0 / 0.35);
+}
+
+.host-console-dialog::backdrop {
+  background: color-mix(in srgb, var(--bg) 40%, rgb(0 0 0 / 0.55));
+}
+
+.host-console-dialog h2 {
+  margin: 0 0 12px;
+  font-size: 1rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.host-console-dialog p {
+  margin: 0 0 12px;
+}
+
+.host-console-dialog label {
+  display: block;
+}
+
+.host-console-dialog input:not([type="checkbox"]) {
+  width: 100%;
+  margin-top: 6px;
+  font: inherit;
+}
+
+.host-console-dialog label:has(input[type="checkbox"]) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.host-console-field-problem {
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.host-console-dialog p.host-console-dialog-lead {
+  margin-top: -6px;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.host-console-field-note {
+  color: var(--text-3);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.host-console-field-note .mono {
+  color: var(--text-1);
+}
+
+.host-console-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.host-console-host {
+  margin-bottom: 16px;
+}
+
+.host-console-note {
+  margin: 0 0 12px;
+  padding: 0 16px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+/* 18px is the panel title's own inset. */
+.host-console-host > :is(.host-console-note, .host-console-gone, .host-console-facts, .host-console-commands) {
+  margin: 0;
+  padding: 14px 18px 0;
+}
+
+.host-console-host > :is(.host-console-note, .host-console-gone, .host-console-facts, .host-console-commands):last-child {
+  padding-bottom: 14px;
+}
+
+.host-console-commands {
+  display: grid;
+  grid-template-columns:
+    minmax(0, max-content) minmax(0, max-content) minmax(104px, 1fr);
+  gap: 8px 16px;
+  list-style: none;
+}
+
+.host-console-commands li {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: center;
+}
+
+.host-console-commands code {
+  overflow-wrap: anywhere;
+}
+
+.host-console-commands .btn-sm {
+  justify-self: start;
+}
+
+@media (max-width: 768px) {
+  .host-console-commands {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 12px;
+  }
+
+  .host-console-commands li {
+    row-gap: 2px;
+  }
+
+  .host-console-commands .host-console-reason {
+    grid-area: 2 / 1 / auto / -1;
+  }
+
+  .host-console-commands .btn-sm {
+    grid-area: 1 / 2;
+  }
+}
+
+.host-console-deny {
+  color: var(--danger);
+}
+
+/* Grows into the height left; below its own least height the inspector scrolls. */
+.host-console-log {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  padding: 10px 16px 16px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.host-console-log-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-bottom: 8px;
+}
+
+.host-console-log-header .host-console-filter {
+  height: 28px;
+}
+
+.host-console-log-problems {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+}
+
+.host-console-log-access {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.host-console-log-access[open] {
+  flex-basis: 100%;
+}
+
+.host-console-log-access summary {
+  width: max-content;
+  cursor: pointer;
+}
+
+.host-console-log-access p {
+  margin: 4px 0 0;
+}
+
+.host-console-log-empty {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.host-console-log-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.host-console-log-status {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.host-console-log-lines {
+  /* the offset parent of its lines, which the scroll position is worked out from */
+  position: relative;
+  flex: 1 1 0px;
+  min-height: 160px;
+  overflow: auto;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: calc(6px * var(--radius-scale));
+  background: var(--surface-inset);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.host-console-log-line time,
+.host-console-log-source {
+  color: var(--text-3);
+}
+
+.host-console-log-level {
+  color: var(--text-2);
+}
+
+.host-console-log-line.is-warning .host-console-log-level {
+  color: var(--warning);
+}
+
+.host-console-log-line.is-error .host-console-log-level {
+  color: var(--danger);
+}
+
+.host-console-log-message {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.host-console-log-notes {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.host-console-log-problem p {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.host-console-log-problem {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.host-console-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin-bottom: 16px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: calc(6px * var(--radius-scale));
+  background: var(--surface);
+  font-size: 13px;
+}
+
+.host-console-strip-dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+
+.host-console-strip.tone-ok .host-console-strip-dot {
+  background: var(--success);
+}
+
+.host-console-strip.tone-busy .host-console-strip-dot {
+  background: var(--warning);
+}
+
+.host-console-strip.tone-bad .host-console-strip-dot {
+  background: var(--danger);
+}
+
+.host-console-strip-state {
+  font-weight: 600;
+}
+
+.host-console-strip-address {
+  max-width: 32ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 6px;
+  border-radius: calc(4px * var(--radius-scale));
+  background: var(--surface-inset);
+}
+
+.host-console-strip-detail {
+  color: var(--text-3);
+}
+
+.host-console-strip-auth {
+  margin-left: auto;
+  color: var(--text-3);
+}
+
+.host-console-strip-auth strong {
+  color: var(--text-1);
+}

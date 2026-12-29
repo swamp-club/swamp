@@ -35,6 +35,7 @@ import {
   workflowSearch,
   type WorkflowSearchDeps,
 } from "../../libswamp/workflows/search.ts";
+import { createCurrentWorkspaceLookup } from "../../libswamp/workspace/current_workspace.ts";
 import { createWorkflowSearchRenderer } from "../../presentation/renderers/workflow_search.tsx";
 import { createWorkflowEditRenderer } from "../../presentation/renderers/workflow_edit.ts";
 import {
@@ -60,6 +61,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkflowEditResponse } from "../../serve/protocol.ts";
+import { WorkflowEditReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -117,6 +119,7 @@ export const workflowEditCommand = withRemoteOptions(
             allowRename: options.allowRename === true,
           },
         },
+        WorkflowEditReplySchema,
       );
       const renderer = createWorkflowEditRenderer(cliCtx.outputMode);
       renderer.handlers().completed({
@@ -148,6 +151,7 @@ export const workflowEditCommand = withRemoteOptions(
 
       const searchDeps: WorkflowSearchDeps = {
         findAllWorkflows: () => repoContext.workflowRepo.findAll(),
+        currentWorkspace: createCurrentWorkspaceLookup(repoDir),
       };
 
       const searchRenderer = createWorkflowSearchRenderer(cliCtx.outputMode);

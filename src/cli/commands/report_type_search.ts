@@ -29,7 +29,8 @@ import { createReportTypeSearchRenderer } from "../../presentation/renderers/rep
 import {
   createContext,
   type GlobalOptions,
-  interactiveOutputMode,
+  searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import { getReportTypes } from "../../domain/reports/report_types.ts";
 import { reportRegistry } from "../../domain/reports/report_registry.ts";
@@ -40,6 +41,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { ReportTypeSearchResponse } from "../../serve/protocol.ts";
+import { ReportTypeSearchReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -65,10 +67,11 @@ export async function reportTypeSearchAction(
         type: "report.type.search",
         payload: { query },
       },
+      ReportTypeSearchReplySchema,
     );
     // a remote search prints a plain list and never starts the picker.
     const renderer = createReportTypeSearchRenderer(
-      interactiveOutputMode(ctx),
+      searchOutputMode(ctx).mode,
       { interactive: false },
     );
     await renderer.handlers().completed({
@@ -78,7 +81,7 @@ export async function reportTypeSearchAction(
     return;
   }
 
-  const effectiveMode = interactiveOutputMode(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
   const libCtx = createLibSwampContext();
   ctx.logger.debug`Searching report types with query: ${query ?? "(none)"}`;
 
@@ -92,7 +95,9 @@ export async function reportTypeSearchAction(
     getReportTypes: () => getReportTypes(),
   };
 
-  const renderer = createReportTypeSearchRenderer(effectiveMode);
+  const renderer = createReportTypeSearchRenderer(effectiveMode, {
+    interactive: picker,
+  });
   await consumeStream(
     reportTypeSearch(libCtx, deps, { query }),
     renderer.handlers(),
@@ -118,3 +123,5 @@ export const reportTypeSearchCommand = withRemoteOptions(
     .example("Search by keyword", "swamp report type search cost")
     .arguments("[query:string]"),
 ).action(reportTypeSearchAction);
+
+withStdinJsonFallback(reportTypeSearchCommand);

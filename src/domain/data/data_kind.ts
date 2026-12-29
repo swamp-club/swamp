@@ -73,3 +73,25 @@ export function assertKindContinues(
     prior.tags["modelName"] || modelId,
   );
 }
+
+/** the spec a write moves a data name's latest version away from */
+export interface ReplacedSpec {
+  readonly specName: string;
+  readonly version: number;
+}
+
+/**
+ * the latest version's spec when the next version of the same kind carries
+ * another; a delete or rename marker ends a history, so it changes nothing
+ */
+export function specChangeOf(
+  prior: Data | null | undefined,
+  next: Data,
+): ReplacedSpec | undefined {
+  if (!prior || prior.isDeleted || next.isDeleted) return undefined;
+  const priorSpec = prior.tags["specName"];
+  const nextSpec = next.tags["specName"];
+  if (!priorSpec || !nextSpec || priorSpec === nextSpec) return undefined;
+  if (dataKindOf(prior) !== dataKindOf(next)) return undefined;
+  return { specName: priorSpec, version: prior.version };
+}

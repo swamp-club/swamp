@@ -24,6 +24,7 @@ import {
 } from "../domain/access/delegated_token.ts";
 import { integrationIdOfCredential } from "../domain/access/integration_credential.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
+import { processRuntimeSlot } from "../infrastructure/runtime/process_runtime.ts";
 
 const logger = getSwampLogger(["serve", "rate-limit"]);
 
@@ -32,7 +33,7 @@ interface RateLimitEntry {
   resetAt: number;
 }
 
-type RateLimitResult =
+export type RateLimitResult =
   | { allowed: true }
   | { allowed: false; retryAfterSeconds: number };
 
@@ -110,6 +111,71 @@ export function failedAttemptKey(
     .join("|");
 }
 
+/**
+ * one key per IPv4 address or IPv6 /64, since one host holds a whole /64;
+ * text that is neither is its own key, so it never shares another's budget
+ */
+export function networkOf(address: string): string {
+  const groups = ipv6Groups(address);
+  if (groups === null) return address;
+  // IPv4-mapped (::ffff:0:0/96) and NAT64 (64:ff9b::/96) carry the client's IPv4
+  const mapped = groups.slice(0, 5).every((g) => g === 0) &&
+    groups[5] === 0xffff;
+  const nat64 = groups[0] === 0x64 && groups[1] === 0xff9b &&
+    groups.slice(2, 6).every((g) => g === 0);
+  if (mapped || nat64) {
+    return [
+      groups[6]! >> 8,
+      groups[6]! & 255,
+      groups[7]! >> 8,
+      groups[7]! & 255,
+    ]
+      .join(".");
+  }
+  return `${groups.slice(0, 4).map((g) => g.toString(16)).join(":")}::/64`;
+}
+
+const HEXTET = /^[0-9a-fA-F]{1,4}$/;
+const DOTTED_QUAD = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+
+function ipv6Groups(address: string): number[] | null {
+  let text = address.startsWith("[") && address.endsWith("]")
+    ? address.slice(1, -1)
+    : address;
+  const zone = text.indexOf("%");
+  if (zone >= 0) text = text.slice(0, zone);
+  if (!text.includes(":")) return null;
+  const halves = text.split("::");
+  if (halves.length > 2) return null;
+  const parse = (half: string, last: boolean): number[] | null => {
+    if (half === "") return [];
+    const out: number[] = [];
+    const parts = half.split(":");
+    for (const [i, part] of parts.entries()) {
+      const quad = last && i === parts.length - 1
+        ? DOTTED_QUAD.exec(part)
+        : null;
+      if (quad !== null) {
+        const bytes = quad.slice(1).map(Number);
+        if (bytes.some((b) => b > 255)) return null;
+        out.push((bytes[0]! << 8) | bytes[1]!, (bytes[2]! << 8) | bytes[3]!);
+      } else if (HEXTET.test(part)) {
+        out.push(parseInt(part, 16));
+      } else {
+        return null;
+      }
+    }
+    return out;
+  };
+  const head = parse(halves[0]!, halves.length === 1);
+  const tail = halves.length === 2 ? parse(halves[1]!, true) : [];
+  if (head === null || tail === null) return null;
+  if (halves.length === 1) return head.length === 8 ? head : null;
+  const fill = 8 - head.length - tail.length;
+  if (fill < 1) return null;
+  return [...head, ...new Array<number>(fill).fill(0), ...tail];
+}
+
 function claimedPrincipal(credential: string): string | undefined {
   const delegated = parseDelegatedSecret(credential);
   if (delegated !== null) return `delegation:${delegated.delegationId}`;
@@ -171,7 +237,9 @@ export type FailedAttemptGuard<T> =
  * are never refused by each other; the in-flight cap bounds what concurrent
  * wrong guesses cost before any of them has failed.
  */
-export async function limitFailedAttempts<T extends { readonly ok: boolean }>(
+export async function limitFailedAttempts<
+  T extends { readonly ok: boolean; readonly neutral?: boolean },
+>(
   key: string,
   attempt: () => Promise<T>,
 ): Promise<FailedAttemptGuard<T>> {
@@ -186,6 +254,8 @@ export async function limitFailedAttempts<T extends { readonly ok: boolean }>(
   pendingAttempts.set(key, pending + 1);
   try {
     const result = await attempt();
+    // a neutral result says nothing of the credential, so it neither counts nor clears
+    if (result.neutral === true) return { limited: false, result };
     if (result.ok) clearFailedAttempts(key);
     else {
       recordFailedAttempt(key);
@@ -275,64 +345,114 @@ export const MAX_PENDING_ATTEMPTS = PRINCIPAL_RATE_BURST;
 
 export const MAX_PRINCIPAL_RATE_BUCKETS = 10_000;
 
-const PRINCIPAL_RATE_PER_MS = PRINCIPAL_RATE_PER_MINUTE / 60_000;
+export const DATA_PLANE_RATE_PER_MINUTE = 6_000;
+
+/** sized for a member's fan-out: 32 to 64 parallel steps of a few requests each */
+export const DATA_PLANE_RATE_BURST = 1_024;
+
+export type RateCheck = (principalId: string, now?: number) => RateLimitResult;
 
 interface TokenBucket {
   tokens: number;
   updatedAt: number;
 }
 
-const principalRateBuckets = new Map<string, TokenBucket>();
+/** a token bucket per principal, least recently used dropped past maxBuckets */
+export class PrincipalRateLimiter {
+  readonly #buckets = new Map<string, TokenBucket>();
+  readonly #burst: number;
+  readonly #perMs: number;
+  readonly #maxBuckets: number;
 
-/** Drops buckets that have refilled to the burst: dropping them is lossless. */
-function sweepIdleRateBuckets(now: number): void {
-  for (const [key, bucket] of principalRateBuckets) {
-    const refilled = bucket.tokens +
-      (now - bucket.updatedAt) * PRINCIPAL_RATE_PER_MS;
-    if (refilled >= PRINCIPAL_RATE_BURST) principalRateBuckets.delete(key);
+  constructor(options: {
+    readonly burst: number;
+    readonly perMinute: number;
+    readonly maxBuckets?: number;
+  }) {
+    this.#burst = options.burst;
+    this.#perMs = options.perMinute / 60_000;
+    this.#maxBuckets = options.maxBuckets ?? MAX_PRINCIPAL_RATE_BUCKETS;
+  }
+
+  check(principalId: string, now: number = Date.now()): RateLimitResult {
+    let bucket = this.#buckets.get(principalId);
+    if (bucket === undefined) {
+      if (this.#buckets.size >= this.#maxBuckets) this.#sweepIdle(now);
+      if (this.#buckets.size >= this.#maxBuckets) {
+        const oldest = this.#buckets.keys().next().value!;
+        this.#buckets.delete(oldest);
+      }
+      bucket = { tokens: this.#burst, updatedAt: now };
+    } else {
+      // Re-inserted below, so map order stays least recently used first.
+      this.#buckets.delete(principalId);
+      const elapsed = Math.max(0, now - bucket.updatedAt);
+      bucket.tokens = Math.min(
+        this.#burst,
+        bucket.tokens + elapsed * this.#perMs,
+      );
+      bucket.updatedAt = Math.max(now, bucket.updatedAt);
+    }
+    this.#buckets.set(principalId, bucket);
+    if (bucket.tokens >= 1) {
+      bucket.tokens -= 1;
+      return { allowed: true };
+    }
+    return {
+      allowed: false,
+      retryAfterSeconds: Math.max(
+        1,
+        Math.ceil((1 - bucket.tokens) / this.#perMs / 1000),
+      ),
+    };
+  }
+
+  get size(): number {
+    return this.#buckets.size;
+  }
+
+  clear(): void {
+    this.#buckets.clear();
+  }
+
+  /** Drops buckets that have refilled to the burst: dropping them is lossless. */
+  #sweepIdle(now: number): void {
+    for (const [key, bucket] of this.#buckets) {
+      const refilled = bucket.tokens + (now - bucket.updatedAt) * this.#perMs;
+      if (refilled >= this.#burst) this.#buckets.delete(key);
+    }
   }
 }
+
+const generalRate = new PrincipalRateLimiter({
+  burst: PRINCIPAL_RATE_BURST,
+  perMinute: PRINCIPAL_RATE_PER_MINUTE,
+});
+
+const dataPlaneRate = processRuntimeSlot(() =>
+  new PrincipalRateLimiter({
+    burst: DATA_PLANE_RATE_BURST,
+    perMinute: DATA_PLANE_RATE_PER_MINUTE,
+  })
+);
 
 export function checkPrincipalRate(
   principalId: string,
   now: number = Date.now(),
 ): RateLimitResult {
-  let bucket = principalRateBuckets.get(principalId);
-  if (bucket === undefined) {
-    if (principalRateBuckets.size >= MAX_PRINCIPAL_RATE_BUCKETS) {
-      sweepIdleRateBuckets(now);
-    }
-    if (principalRateBuckets.size >= MAX_PRINCIPAL_RATE_BUCKETS) {
-      const oldest = principalRateBuckets.keys().next().value!;
-      principalRateBuckets.delete(oldest);
-    }
-    bucket = { tokens: PRINCIPAL_RATE_BURST, updatedAt: now };
-  } else {
-    // Re-inserted below, so map order stays least recently used first.
-    principalRateBuckets.delete(principalId);
-    const elapsed = Math.max(0, now - bucket.updatedAt);
-    bucket.tokens = Math.min(
-      PRINCIPAL_RATE_BURST,
-      bucket.tokens + elapsed * PRINCIPAL_RATE_PER_MS,
-    );
-    bucket.updatedAt = Math.max(now, bucket.updatedAt);
-  }
-  principalRateBuckets.set(principalId, bucket);
-  if (bucket.tokens >= 1) {
-    bucket.tokens -= 1;
-    return { allowed: true };
-  }
-  return {
-    allowed: false,
-    retryAfterSeconds: Math.max(
-      1,
-      Math.ceil((1 - bucket.tokens) / PRINCIPAL_RATE_PER_MS / 1000),
-    ),
-  };
+  return generalRate.check(principalId, now);
+}
+
+/** the datastore data plane's own bucket, so a member's fan-out never spends the general one */
+export function checkPrincipalDataPlaneRate(
+  principalId: string,
+  now: number = Date.now(),
+): RateLimitResult {
+  return dataPlaneRate().check(principalId, now);
 }
 
 export function principalRateBucketCount(): number {
-  return principalRateBuckets.size;
+  return generalRate.size;
 }
 
 export function resetRateLimitState(): void {
@@ -341,5 +461,6 @@ export function resetRateLimitState(): void {
   ipBurstBuckets.clear();
   dashboardSessionGuessBuckets.clear();
   pendingDashboardSessionGuesses.clear();
-  principalRateBuckets.clear();
+  generalRate.clear();
+  dataPlaneRate().clear();
 }

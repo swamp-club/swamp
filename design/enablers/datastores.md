@@ -21,8 +21,12 @@ Filesystem is the one built-in backend. Others come from datastore extensions.
 
 ### Filesystem
 
-Stores runtime data at a local path. This is the default: with no datastore
-configured, runtime data lives in `{repoDir}/.swamp/`.
+Stores runtime data at a local path. With no datastore configured, runtime data
+lives in `{repoDir}/.swamp/` in format 2. `swamp repo init` instead configures a
+format 3 datastore at `.swamp/commits` (a relative `path`, so it moves with the
+checkout); `.swamp/` is not committed, so a clone or new worktree creates an
+empty log there on first use, and only a log inside its own `.swamp/` is created
+that way (swamp-club#5652).
 
 ```yaml
 # .swamp.yaml
@@ -61,6 +65,39 @@ version's keys. On v3 the per-model lock syncs the directories it
 creates when the checkout may keep data local: data is not among its
 `directories`, or any `exclude` pattern is set. See
 [data.md](../primitives/data.md#writing-data) for what durable means.
+
+**Per-behavior lock waiting order (filesystem v3).** On a v3 filesystem
+datastore `createModelLock` sets `fairQueue` on its `FileLock`, so runs waiting
+for one behavior take its lock in arrival order, not whichever poll lands first
+after a release. A waiter that finds the lock held, or waiters already queued,
+creates a ticket in `{datastore}/lock-queues/{first 32 hex of sha256(lockKey)}/`
+named `{seq}-{host}-{pid}-{nonce}.ticket` (`lock_queue.ts`): `seq` is one more
+than the highest queued, and the nonce orders two waiters that took the same
+one. Only the first live ticket tries the lock, polling at most every 50 ms
+(`MODEL_LOCK_HEAD_MAX_BACKOFF_MS`); the rest poll the queue at the usual cap and
+log the holder once. The head leaves the queue only once its `.lock` exists, so
+a newcomer sees either a queue or a held lock. An uncontended acquire takes the
+lock at once and creates no ticket. A waiter touches its ticket every third of a
+10 s TTL. A waiter removes a ticket ahead of it at once when the ticket's
+process is gone on this host, and otherwise only once its mtime has stood still
+for the TTL by the waiter's own monotonic clock: no two clocks are compared, and
+a reused pid falls back to the TTL. A waiter whose ticket was removed while it
+was paused queues again at the back. A waiter that crashed on another host costs
+the next arrival up to one ticket TTL (10 s), even when the lock is free.
+Exclusion is still only the exclusive create of `.lock`, so a wrong, stale or
+ignored ticket can make the order unfair but never admit two holders. Across
+hosts on a shared mount the order is best effort, since a mount's attribute
+cache can delay a ticket or its heartbeat. The queue directory name,
+`lock-queues`, is reserved, so no namespace takes it. Tickets sit outside
+`data/` and never end in `.lock`, so `datastore lock status` and the structural
+commands' drain never see them. Every exit from the wait, a timeout or an abort
+included, removes the waiter's ticket, and the `LockTimeoutError` is unchanged.
+The last waiter to leave removes the queue directory; one arriving at that
+moment creates it again and retries. `tryAcquire` never queues. v2, bucket
+datastores, the global and workflow-run locks and the v3 writer lease keep the
+unordered retry. In serve mode the behavior's lock is serve's, and its lock
+routes already queue callers in arrival order ("Waiting order" under "Team mode:
+serve's datastore API").
 
 A failed sync fails the write before anything publishes the version, with a
 `SyncFailedError` naming the file or directory (`Could not sync <path> to
@@ -138,6 +175,9 @@ datastore throughout (every read answered, every write and directory sync
 succeeded), the discard then calls `clearDirty` with the refused version
 directories, the files restored or left removed, the `latest` marker and the
 data-name directory. A name with any failure keeps its marks. A sync service
+without `fetchContent` restores nothing, so its discard calls `clearDirty` for
+every discarded data name: a dropped mark never reaches the datastore, and the
+next pull brings the cache up to date. A sync service
 without `clearDirty`, which today includes the S3 and GCS extensions, keeps
 every mark, and the deletion stays possible until the extension implements
 it. The refusal then warns once, naming the data names whose marks stay, that
@@ -322,10 +362,20 @@ the same way, with the repo's `managedConfig` deciding whether vault expressions
 are allowed, and validates, verifies and migrates against the resolved values.
 It writes the expressions, not their values, to `.swamp.yaml`, so a secret
 never reaches disk. The resolver reaches the libswamp setup generator through
-`DatastoreSetupDeps.resolveConfigExpressions`. Setup through serve refuses a
-config that holds expressions instead of resolving them: the config is client
-text, and resolving it would read the server's environment and vaults for the
-client without checking it may read them.
+`DatastoreSetupDeps.resolveConfigExpressions`.
+
+The namespace follows the same rule, whether it comes from `--namespace`, from
+`--config` or from the existing `.swamp.yaml`, and in `setup filesystem` too.
+Setup resolves it before it compares paths, checks names, scopes a sync or reads
+the outgoing control plane, and writes it back as it was written. A namespace
+that does not resolve to a valid name stops setup with nothing changed. The
+exception is a format 2 `setup filesystem --skip-migration`, which moves nothing
+and so is the way off a datastore whose settings no longer resolve.
+
+Setup through serve refuses a config or namespace that holds expressions instead
+of resolving them: the config is client text, and resolving it would read the
+server's environment and vaults for the client without checking it may read
+them.
 
 ## Configuration
 
@@ -402,16 +452,72 @@ bounds the coordinator's pull and push, each publish attempt of a behavior
 lock's push (`acquireModelLocks`: the extension push, the staging before it and
 the check after it, timed from inside serve's sync gate so a wait there never
 counts), and `pushNamespace`, which takes the datastore's resolved timeout or,
-without one, the environment's. A timed-out lock push releases its locks, so a
-wedged push no longer holds a behavior until the process is killed.
+without one, the environment's.
+
+A lock push that passes its deadline does not release its locks at once. An
+extension may ignore the signal and go on uploading, and a behavior lock
+released under a running upload lets another clone pull before it lands and
+write the same version number, which the late upload then overwrites. So the
+extension calls the deadline cut loose (`settleByDeadline` hands them to the
+push's `DetachedUploads`) keep both the behavior locks and the global push lock
+for up to one more sync timeout, and the push lock's release is awaited before
+the command goes on. A push of the run's versions that finishes inside that
+bound, on a datastore whose publish check can read the data back
+(`fetchContent`), has published the run's data: the run goes on as published,
+with a warning that the push finished late. Otherwise a call that honoured the
+abort could have resolved without uploading, so the run fails as before. An
+upload of a two-phase `preparePush` whose commit never ran is not a publish. A
+call still running at the bound is let go with a warning that it may land after
+another run's, so a wedged push still does not hold a behavior until the process
+is killed. A command whose process is interrupted (SIGINT's fast path) releases
+at once; its uploads die with it.
 
 A command whose work completed exits non-zero whenever its push fails or times
 out, so the user sees the data did not reach the remote: a timeout as
 `SyncTimeoutError`, a typed refusal with its own code, and any other failure as
-`DatastorePushFailedError` (code `datastore_push_failed`), which names
-`swamp datastore sync --push` as the retry. The data stays on this host and the
-next push publishes it. A push that cannot read a model lock it must confirm is
-the exception: the lock may have been taken over, so the run's data is
+`DatastorePushFailedError` (code `datastore_push_failed`), which names `swamp
+datastore sync --push` as the retry. The data stays on this host. A lock push
+records the run's own versions beside the cache (the pending-publish records,
+see "Lock Lifecycle") before its first attempt and removes the record once the
+datastore confirms them, so a push that fails, times out, or dies with its
+process leaves them recorded. After a failure in the process their dirty marks
+are cleared, so a push that takes no behavior lock does not send them over a
+version another clone wrote under the same number since. They are published only
+under the behavior's lock, by its next run on this host or by `swamp datastore
+sync`. A sync, or a push with `--yes`, publishes every record under its
+behavior's lock before it takes the global lock, through the same data-id check
+and with its own `--timeout`. A push without `--yes` is a preview, which changes
+nothing, but it can push at once when there is nothing to preview, so it refuses
+while records exist (`datastore_recorded_versions_pending`). It waits for a
+behavior another run holds and never touches that run's marks, which it may be
+pushing. If any record is left, the sync refuses to run
+(`datastore_recorded_versions_unpublished`), since its push would send those
+versions unchecked. A refusal of the credentials keeps no record, as a later
+lock would be refused the same way.
+
+A run that dies before it records anything is covered by its run marker. When a
+run takes its behavior locks it writes one per behavior beside the cache
+(`<cache>.runs/`, naming the behavior, its process, `processHostIdentity` and
+the lock's nonce). A confirmed push, or a release with no push, removes it; a
+push that is not confirmed marks it abandoned. A lock push's own record names
+the same run. A run is live while its behavior's lock holds its nonce (read with
+a ten-second bound; without a nonce, while its process on this host runs), so a
+reused pid or a container sharing the hostname never keeps a dead run alive, and
+a live run's record is its own to settle. `swamp datastore sync` takes the locks
+of every dead run's behavior and every settleable record's in one lock set, so
+each is pulled, which replaces any version number another clone wrote first,
+before the one push. It refuses while one is left, a push preview counts them
+among what must be published first, and a recovery push confirmed only by
+finishing late keeps the dead runs' markers, since it read back nothing of
+theirs. A lock push on a datastore without `scopedSync` sends every behavior's
+marked files after its own full pull, which replaces a number another clone
+wrote first; the window between that pull and its push stays open until
+`datastore sync` settles the dead run. The other remaining window is a request
+an extension sent before its process died and that lands after the lock is
+released, which core cannot fence.
+
+A push that cannot read a model lock it must confirm is the exception to
+keeping the data: the lock may have been taken over, so the run's data is
 discarded as for a lost lock and the command fails with `model_lock_lost`, so a
 non-zero exit leaves no data. Managed-config writes fail with their own error (see
 "Where mutations write").
@@ -421,6 +527,8 @@ timeout is recoverable. The datastore type is still written to `.swamp.yaml`,
 and the user resumes with `swamp datastore sync --push --timeout <big>`. Hard
 failures (auth, network, config) still block writing the type. Otherwise a slow
 first push would leave a repo with valid credentials and config un-migrated.
+A timeout while pulling the bucket a repository is leaving is not recoverable:
+setup refuses and changes nothing.
 
 The `SyncTimeoutError` message lists every fix: `--timeout`, the env var,
 updating the datastore extension, releasing a stuck lock. It says "the latest
@@ -532,7 +640,9 @@ such a name.
 namespaced one. Each `DEFAULT_DATASTORE_SUBDIRS` directory found at
 `{base}/{subdir}/` is moved to `{base}/{namespace}/{subdir}/` with
 `Deno.rename()`. The catalog is then invalidated so backfill rebuilds it from
-the new paths.
+the new paths. The next command to open the catalog, in this checkout or in any
+other that has the new `.swamp.yaml`, first drops the rows of the namespace the
+repository left (see "Former namespaces" in [data query](data-query.md)).
 
 Migration never treats the catalog as datastore content (swamp-club#3316). On a
 repo-local datastore `{base}/data/` is also where the catalog lives, so that
@@ -560,7 +670,16 @@ are merged. `swamp datastore namespace unset --migrate` does unset plus reverse
 migration. Both `namespace migrate` and `namespace unset --migrate` only preview
 until `--yes`/`--confirm` is passed.
 
-Two things are not namespaced:
+Run logs stay in the checkout in both directions (swamp-club#6595). A record names
+its log by a path in the checkout, and new logs are always written to the
+checkout's own `.swamp/outputs` and `.swamp/workflow-runs`. On a repo-local
+datastore those are also the solo layout's directories, so migration leaves every
+file `isRunLogFile` matches where it is, does not count it, and does not take it
+for data at the reverse check. Versions before this moved the logs along with the
+records, which made them unreadable. A forward run puts such logs back, also when
+nothing else is left to migrate, and reports how many as `runLogsReturned`.
+
+Three things are not namespaced:
 
 - **The `_catalog.db` catalog** is repo-local at `{repoDir}/.swamp/data/`, found
   via the `catalogDbPath` helper, not `resolvePath`. On a shared datastore each
@@ -572,6 +691,7 @@ Two things are not namespaced:
 - **Secrets and vault bundles** are written through `swampPath`/`localPath`
   (`.swamp/secrets`, `.swamp/vault-bundles`), never `resolvePath`. The namespace
   prefix cannot reach them, so vaults are always repo-local.
+- **Run logs**, as described above.
 
 #### Orphaned data reclamation (`swamp data prune`)
 
@@ -594,10 +714,32 @@ exists. The check reads one snapshot per pass of both `models/` and
 `swamp serve` alike (serve does not answer it from its definition index, which
 skips a definition it cannot type). So auto-definition-backed behaviors (ones
 auto-created by a direct run or a workflow, and installed `@swamp/*` behaviors)
-count as live and are never pruned. A definition whose declared type is invalid,
-or an id-named auto-definition the datastore could not materialise, aborts the
-prune and deletes nothing. Groups with
-no live definition are removed by the definition-free `delete(type, modelId,
+count as live and are never pruned. A definition whose declared type is invalid
+aborts the prune and deletes nothing.
+
+A group counts as orphaned only when every file that could define it was read.
+Before the first group without a live definition is reported, the prune refuses
+(`definitions_unreadable`) and deletes nothing if a definition file is empty,
+does not parse, is a symlink without a target, or is an auto-definition the
+datastore could not materialise. The preview and `--dry-run` refuse too. The error names
+the files relative to the repository and never quotes them.
+
+Workflow report data belongs to a workflow id, and counts as live while any
+workflow file swamp loads declares that id: one under `workflows/` or
+`extensions/workflows/`, or one a pulled extension or an extension source
+supplies, even when another file shadows it by name. The extension directories
+are listed from disk on each pass, so an extension installed beside a running
+serve counts before serve reloads. These reports, and only these, are held back
+by an empty or broken workflow file in any of those places, by a workflow file
+the extension lockfile records that is not on disk, by a lockfile that does not
+parse, and by a listed source whose path is gone (`workflow_report_owners.ts`).
+So does anything that vanishes while the pass reads it, as when an install
+replaces an extension. In a source loaded whole, damaged files in dot-folders
+and build output, such as CI workflows, are left out.
+An extension this checkout has not installed may own reports a teammate
+wrote.
+
+Groups with no live definition are removed by the definition-free `delete(type, modelId,
 dataName)`, which deletes all versions on disk and their catalog rows.
 
 Reclamation is irreversible and based on inference: a definition can be briefly
@@ -678,10 +820,14 @@ datastores reads see what a write command last synced to the local cache; run
 ### Format Marker
 
 A datastore can carry a **format marker** naming the layout it is written in.
-Today's layout is format 2. A datastore without a marker is format 2.
-`swamp datastore setup filesystem --format 3` writes a format-3 marker when it
-creates a v3 datastore (swamp-club#3279, "v3 opt-in"), and the v3 migration
-will write one when it converts one (swamp-club#2865). This binary reads
+A datastore without a marker is format 2. New datastores default to format 3
+(swamp-club#5652): `swamp repo init` creates one, and `swamp datastore setup`
+with no `--format` creates one when the target is new and the repository holds
+no records, falling back to format 2 with a `format_2_default` warning when it
+has records or a bucket extension is too old or unpinned for v3; `--server`
+setups stay format 2. Setup writes the format-3 marker when it creates a v3
+datastore (swamp-club#3279), and `swamp datastore migrate-v3` writes one when it
+converts one (swamp-club#2865). This binary reads
 formats 2 and 3 on a filesystem datastore and format 2 on every other
 (swamp-club#3189).
 
@@ -886,7 +1032,17 @@ The suite cannot create that state itself, so the extension's test supplies
 case is skipped without it. Datastore-wide records must
 never move into a namespace: serve's own boot copy takes only the prefixes in
 `ROOT_CONTROL_PLANE_IMPORT_PREFIXES`, which exclude `writer/` and
-`datastore-format`, and the S3 and GCS extensions must skip `_control/writer/`
+`datastore-format`. That copy (`root_control_plane_import.ts`) runs once, and
+marks the namespace with `migration/root-import-complete` even when the root
+was empty, so a root another repository fills later is never imported. It
+moves the token secrets key before its values. A namespace already holding
+another co-located key keeps it, so instances that loaded it stay right, and
+the root's token secrets it does not hold are re-encrypted under it; serve never
+refuses to start over the key. Beside an external-key marker, or for a secret
+that does not decrypt under the root's key, the root's token secrets stay behind
+with a warning. Token commands run the same
+token step before they create a key, but only into a namespace with no token
+secrets that serve has not imported (swamp-club#5653). The S3 and GCS extensions must skip `_control/writer/`
 and `_control/lineage/` in their move before a bucket can be v3. The
 namespaced-push case checks a record under each.
 
@@ -905,6 +1061,75 @@ namespaced-push case. The Phase 4 bucket opt-in
 binds the lease only through `datastoreWriterLeaseStore`, so it cannot be
 enabled against an extension version that does not declare it.
 
+### Auto-definition bindings on a synced v2 datastore
+
+An auto-definition is the only record binding a behavior name to the id its
+data is stored under. On a v2 datastore that syncs a cache, a checkout's cache
+can lack it (a fresh machine, a cache not pulled since a peer's run, a
+binding kept checkout-local and lost with a worktree), and a by-name lookup
+that reads only the cache would treat the name as new.
+
+- **Recovery on a miss** (`src/cli/auto_definition_recovery.ts`): the CLI's
+  repository context carries `recoverAutoDefinition` for a v2 custom datastore
+  with a cache. When a lookup misses, it fetches
+  `auto-definitions/<type>/<name>.yaml` through the extension's `hydrateFile`
+  (when the type is known, the name is filename-safe and the extension
+  implements it), otherwise pulls `auto-definitions` with `subdirs`, then
+  looks again (`findDefinitionByIdOrNameRecovering`). A name file the
+  datastore lacks falls back to the pull, since an older swamp may have stored
+  the binding under its id. A datastore that cannot be reached is a warning,
+  not a failure: the local answer stands, a timed-out fetch skips the pull,
+  and an orphan refusal that follows names no step that deletes data, since
+  the definition may be on the datastore. The fetch reads only the
+  requested type's directory, so a name the datastore holds under another
+  type is still created anew, as it was on a cache miss before. `behavior run`'s
+  pre-lookup, workflow steps that create a definition and `behavior get` (by
+  name and by id) use it. A v3 copy catches up instead, and a filesystem
+  datastore's files are shared, so neither has the hook.
+- **Orphan refusal**: `resolveOrCreateDefinition` refuses to create a
+  definition (`behavior_orphaned`) when the catalog records data for the name
+  and type under an id no definition holds (`findOrphanedOwners`); a renamed
+  behavior keeps its id and is no orphan. `behavior get` reports the same
+  error for a missed name or id. The catalog is local, so this sees only data
+  the checkout has pulled; recovery is the primary path. On v3, where
+  `reconnect` refuses, the message names only `swamp data prune`
+  (`orphansReconnectable`). While a definition file cannot be read, the
+  definition may be in it, so the message names the files and suggests neither
+  (`unreadableDefinitions`).
+- **A first run locks what it created**: a direct run whose definition did not
+  exist creates it, or adopts the one another run just created, under the
+  per-name create lock (an adopting run saves its own global arguments there, as
+  a workflow step does). It then takes that behavior's lock before it evaluates
+  anything or reads data, checks the name still names that definition, and holds
+  the lock until its writes commit (`lockResolved` in `ModelMethodRunDeps`, supplied
+  by the CLI and by serve's streamed and detached handlers). Overlapping first
+  runs therefore serialize like any other runs on one behavior. As for an
+  existing behavior, a CLI read or list run that needs no lock
+  (`methodRunLockMode`) takes none, and a direct run through serve always locks,
+  since it can rewrite global arguments. For a checkout that
+  writes through serve, the definition's own early commit ("A new
+  auto-definition commits first") lets serve decide the lease by the behavior's
+  name; with serve unreachable when the command starts, a first run that changes
+  things is refused before it saves the definition.
+- **A first run publishes**: on a v2 synced checkout the binding and the run's
+  data are pushed under that lock rather than left in the cache; a read or list
+  run takes the publish lock afterwards. A publish that fails is a warning,
+  never advice to run again (the method may have changed things); the next run
+  of the behavior takes its lock and pushes. Two checkouts
+  creating one new name within the window between the fetch and the push can
+  still both create one; the later push wins.
+- **Repair** (`swamp behavior reconnect <name> [--id] [--yes]`, `src/libswamp/models/reconnect.ts`):
+  pulls, then binds the name to an id that holds data recorded under that name
+  and type and that no definition holds, keeping the current binding's body
+  with the id swapped (never the evaluated copy, which holds resolved values).
+  It writes under the behavior locks of the target and of the binding it
+  replaces, refusing if that binding is no longer the one previewed; the push
+  carries the binding,
+  so every checkout's next sync takes the real id. The shadow's own data is
+  left for `swamp data prune`. It refuses a v3 datastore before opening it:
+  a v3 lookup never creates a shadow, and v3's identity rule forbids a create
+  taking an id records are stored under.
+
 ### Serve Runtime Data Refresh
 
 In a multi-instance `swamp serve` deployment on a shared remote datastore, an
@@ -914,8 +1139,10 @@ when they run, but `data.query` reads the local cache without pulling.
 Serve runs three background pollers to fix this:
 
 - **ConfigPoller** refreshes managed configuration. It pulls `config/` and
-  invalidates catalogs when the pull changed anything, then reloads the
-  extension registry when the config-tier lockfile's content hash changes. See
+  invalidates catalogs when the pull changed anything, then, when the
+  config-tier lockfile's content hash changes, fetches the pinned extensions
+  the instance lacks or holds at another version and reloads the extension
+  registry. See
   "Extension auto-reload via config poller" below. It runs whenever
   managedConfig is active, and without a sync service it checks only the hash.
 - **AccessDataPoller** (`subdirs: ["data/swamp/grant", ...]`) refreshes
@@ -973,8 +1200,9 @@ idle, retrying every second for most of its interval without joining the queue.
 If the gate never frees, it skips the cycle and logs a warning with its count of
 consecutive skips. After `POLLER_ESCALATE_AFTER_SKIPS` (three) skips in a row it
 queues for the gate instead, so a steady stream of run pushes can delay a poller
-but never starve it. A poller never pulls ungated, and `stop()` ends any wait
-for the gate at once.
+but never starve it. Only a login mint's push of its own token paths goes ahead
+of a queued poller, one batch at a time. A poller never pulls ungated, and `stop()`
+ends any wait for the gate at once.
 
 The RuntimeDataPoller gives **eventual visibility**, not immediate consistency.
 An idle peer sees committed output within one polling interval of it reaching
@@ -1000,9 +1228,17 @@ capabilities(): SyncCapabilities {
 ```
 
 `SyncCapabilities` (`src/domain/datastore/datastore_sync_service.ts`) has
-`scopedSync`, `lazyHydration`, `namespacedSync`, `twoPhaseSync`, `previewPush`
-(makes `sync --push` preview first unless `--yes`/`--confirm`), `controlPlane`
-and `configRefresh`.
+`scopedSync`, `scopedPullConfined`, `lazyHydration`, `namespacedSync`,
+`twoPhaseSync`, `previewPush` (makes `sync --push` preview first unless
+`--yes`/`--confirm`), `controlPlane`, `configRefresh` and `pathScopedPush`.
+
+**`pathScopedPush`**: when `true`, `pushChanged` honours `relPaths`. It pushes
+exactly those cache-relative paths, marked or not, and never walks the whole
+cache, even under a bulk mark. It clears only their marks, by generation, never
+arms the pull fast path, and uploads them or rejects; a rejected push leaves
+every mark in place. Only the login mints send
+it, and they fall back to a namespace push when it rejects. The `path-scoped-push`
+cases of `assertSyncServiceRoundTripConformance` check it.
 
 **`controlPlane`**: when `true`, the sync service exposes `controlPlaneStore()`
 for small records read and written in the datastore directly. A workflow that
@@ -1049,13 +1285,27 @@ the global lock) and `commitPush` (under it); see "Two-Phase Sync" below.
 succeeds on both scoped and full paths, unless it resolved to `0`. It is
 returned in `{ flush, synced }` and checked at every call site in `src/cli` and
 `src/serve` (21 at last count) to trigger `catalogStore.invalidate()`. It must
-never be skipped or moved.
+never be skipped or moved. The one narrowing is serve's step lock hook: when
+every pull that changed files was scoped on a datastore declaring
+`scopedPullConfined`, it refreshes only those behaviors' catalog rows, and it
+still invalidates when the catalog is unpopulated or the refresh fails.
+
+**`scopedPullConfined`**: when `true` beside `scopedSync`, the extension
+promises that a scoped pull changes only the named behaviors' files under
+`data/`, whatever part of its index it read, and core names those behaviors in
+the lock result (`syncedModels`). A pull resolving to `void` still invalidates.
+No released extension declares it: the S3 and GCS extensions read and pull the
+whole index for a behavior with no data shard. The `scoped-pull-confined` case
+of `assertSyncServiceRoundTripConformance` checks the promise.
 
 This is a v2 mechanism. On a v3 datastore an invalidate makes the read model
 replay every commit (see "Rebuilds"), so a v3 path never invalidates: the read
-model's catch-up writes the catalog rows. Every invalidate on serve's paths is
+model's catch-up writes the catalog rows. Every invalidate on serve's paths,
+the managed-config boot step in `src/cli/managed_config_sync.ts` included, is
 pinned with the reason it cannot run on v3
-(`integration/serve_catalog_invalidate_rules_test.ts`, swamp-club#4387).
+(`integration/serve_catalog_invalidate_rules_test.ts`, swamp-club#4387). That
+boot step restores pulled extensions on v3 too, and a restore invalidates
+nothing, since the catalog does not index extension sources (swamp-club#6306).
 
 A pull that resolves to `0` changed nothing in the local cache, so the catalog
 is still accurate. Skipping the invalidation then avoids a full catalog
@@ -1067,7 +1317,7 @@ extensions return the downloaded count, and neither removes local files during a
 pull.
 
 **Catalog freshness.** An invalidated catalog keeps its rows, because a full
-backfill is additive (swamp-club#1581), so three rules keep reads current:
+backfill is additive (swamp-club#1581), so four rules keep reads current:
 
 - `CatalogStore.invalidate()` advances a `generation` counter in
   `catalog_meta`. A backfill reads the generation before walking the disk and
@@ -1092,6 +1342,9 @@ backfill is additive (swamp-club#1581), so three rules keep reads current:
   schema-version bump) gets a new writer id and leaves its old token behind;
   old tokens never change, so they cost one read each but never invalidate,
   and the directory grows only with catalog recreations.
+- On format 2, opening the catalog drops the rows of a namespace that is neither
+  the repository's own nor pulled, so a namespace change leaves no second copy
+  (swamp-club#6571, "Former namespaces" in [data query](data-query.md)).
 
 ### Namespace-Scoped Sync
 
@@ -1562,8 +1815,9 @@ The contract has eight rules:
 
 `clearDirty(relPaths)` is optional (swamp-club#4091). Core calls it after it
 undoes writes it had marked: a push refused because its model lock was lost
-discards the refused versions and puts back the datastore's copy of each file
-(see "Lock Breakglass" below). The marks those writes left would make the next
+discards the refused versions and, when the service has `fetchContent`, puts
+back the datastore's copy of each file (see "Lock Breakglass" below). Core calls
+`clearDirty` with or without `fetchContent`. The marks those writes left would make the next
 push delete the new lock holder's files under a marked directory and upload a
 stale `latest` marker over the holder's.
 
@@ -2045,7 +2299,7 @@ push:
 
 The pending record, the replay of an earlier unpublished change, the CLI's
 `throw` and serve's `defer` on a failed publish, and the errors and codes are
-the transaction's own and did not change. swamp-club#2865 has the reasoning.
+the transaction's own. swamp-club#2865 has the reasoning.
 
 **Serve handler obligation.** Serve code never calls a bare `markDirty()`.
 Mutations that go through repositories with per-path `markDirty` wired
@@ -2078,7 +2332,8 @@ and cleared the mark, and the writer's own push then had nothing to upload.
 Serve's gate now keeps run pushes (shared mode) out of every handler mutation
 (exclusive mode), so a run finishing at the same moment can no
 longer do this to a gated handler (swamp-club#2405). Concurrent runs still
-share the gate and can still do it to each other. The OAuth mint and
+share the gate and can still do it to each other, and so can a login mint that
+shares it (below), which the re-mark covers. The OAuth mint and
 `access.reload` also re-mark their paths, by path, after the writes and just
 before `pushChanged()`: the mint for the token's definition file and data
 folder, `access.reload` for each grant definition it created and each grant data
@@ -2221,7 +2476,8 @@ file from the cache, then `pushChanged()`. The push picks delete or upload by
 checking the file on disk (rule 2). A poller pull between the steps puts the
 file back, so the push re-uploads it and the delete is silently undone
 (swamp-club#2247). Serve closes this window with the **sync gate**
-(`src/serve/sync_gate.ts`), an in-process FIFO read/write lock.
+(`src/serve/sync_gate.ts`), an in-process FIFO read/write lock with one
+exception: a login mint's shared hold goes ahead of queued waiters.
 
 **Runs sync under the gate too.** Serve shares one sync service instance across
 pollers, handlers and runs, and a pull prunes index entries whose objects were
@@ -2236,12 +2492,17 @@ The gate has two modes:
 - **Exclusive**, held across:
   - a whole mutating handler, at its dispatch site in `connection.ts`
     (`withSyncGate`);
-  - the server-token mint in `device_auth_handler.ts`;
+  - the login mints in `device_auth_handler.ts` (device flow and
+    `/auth/exchange`) when the datastore does not declare `pathScopedPush`, and
+    their fallback push when a push of their own paths fails;
   - the worker GC cycle in `worker_gc_service.ts`: the whole worker prune and
     its push as one unit, then each bookkeeping reap batch (up to 100 ended
     step leases and pending dispatches, `bookkeeping_gc.ts`) with its push as
     its own unit, releasing the gate between batches so waiting runs are not
     held behind a large first reap;
+  - the push of worker records written outside a run (an enrollment, a
+    departure, or a record the gateway restored after a pull), in
+    `worker_gateway.ts`;
   - each poller's pull (`gatedPull`).
 - **Shared**, held by every run push and step-start pull (`withSharedSyncGate`):
   each step's behavior-lock pull and flush push (serve passes
@@ -2261,6 +2522,16 @@ The gate has two modes:
   runs alone: `wrapSync` is called with `push-alone` and serve takes the
   exclusive mode (`withRunSyncGate`), so a run whose earlier attempts other
   pushes undid still publishes under heavy fan-out.
+- **Login mints, shared and ahead** (`withLoginMintSyncGate`, swamp-club#5584):
+  with a datastore declaring `pathScopedPush`, a login mint takes the shared
+  mode in the push lane ahead of queued waiters and pushes only its token's
+  definition file and data folder. It runs alongside run pushes, never
+  alongside a pull, so a sign-in no longer waits for workflow pushes to drain.
+  It still waits for an exclusive holder. Only one batch of login mints passes
+  queued waiters at a time: a login arriving while another holds the gate this
+  way waits in turn. A queued waiter is so delayed by at most one batch, each
+  bounded by the push timeout. A fitness test pins the login
+  mints as its only callers.
 
 The fitness test in `integration/serve_deps_rules_test.ts` fails the build if a
 serve function pushes outside the gate: a raw push outside a
@@ -2365,11 +2636,12 @@ model"), all dormant. The opt-in is a later issue.
 - **Fence**: a lease's monotonic number. A writer whose fence is stale loses.
 - **txnId**: the id a commit's group keeps from when it forms: its commit
   outbox entry's key. A retry carries the same one, so the commit lands once.
-- **High-water mark**: the greatest version a data name ever had. It never
-  decreases, and it is the floor for new versions: a v3 write allocates above
-  it (swamp-club#3532).
-- **Removed versions**: the versions a data name recorded and then removed,
-  kept per name as merged ranges. None is ever recorded again.
+- **High-water mark**: the greatest version a data name ever recorded or
+  removed. It never decreases, and it is the floor for new versions: a v3 write
+  allocates above it (swamp-club#3532).
+- **Removed versions**: the versions a versioned `data.delete` or `data.gc`
+  tombstone removed, recorded or not, kept per name as merged ranges. None is
+  ever recorded again (swamp-club#5940).
 - **File access**: what a put records about its file besides the bytes
   (swamp-club#3693): `executable`, `private` or `private-executable`, absent
   for a plain file. See "What a materialised file keeps".
@@ -2381,6 +2653,9 @@ model"), all dormant. The opt-in is a later issue.
   run's record, so a step it shows started never reads as `pending`.
   `workflow history get` and `workflow cancel` read a running run's journal
   too, and show such a step `running`.
+- **Published start** (swamp-club#6492): a step start that, with everything its
+  run committed before it, the replica holds and a takeover restores. On a
+  replicating datastore a step serve runs works only once its start is one.
 
 **Partitions are aggregates.** A partition key is built only by
 `partitionOf()` (`partition_key.ts`) from the identity of the aggregate it
@@ -2448,22 +2723,27 @@ It is synchronous, and a refused commit leaves the partition unchanged:
   - A `data-version` op's version must not be live for its name, or the
     commit is refused with `version-live`: two writers claiming the same
     live version are refused.
-  - Nor may it be a version the name recorded and then removed, or the
-    commit is refused with `version-reused`, so one version number never
-    names two contents, even on a clone that pulled the old one. A versioned
-    `data.delete` or `data.gc` tombstone of a live version adds it to the
-    name's removed versions, which snapshots keep (as `removed` ranges, absent
-    when none, so older snapshots still restore). The field came with
+  - Nor may it be a version a versioned `data.delete` or `data.gc` tombstone
+    removed, or the commit is refused with `version-reused`, so one version
+    number never names two contents, even on a clone that pulled the old one.
+    Such a tombstone adds its version to the name's removed versions and
+    raises the name's high-water mark to it whether or not the version was
+    ever recorded, so a commit staged before another writer removed the
+    version cannot record it after (swamp-club#5940). Snapshots keep the
+    removed versions (as `removed` ranges, absent when none, so older
+    snapshots still restore); a snapshot written before swamp-club#5940
+    holds no mark for a removal of a version never recorded. The field came with
     `commits.db` schema 6: a swamp at schema 5 would reject it as unknown
     and call the store corrupt, so it refuses the store as newer instead
     (`datastore_v3_schema_newer`). Every checkout of a v3 datastore upgrades
     together.
   - Versions may still arrive out of order: parallel writers of one name,
     and a deferred version promoted after a higher one committed, record a
-    version below the high-water mark that was never recorded.
-  - A rebuild replays stored commits without the `version-reused` check: a
-    store written before it may hold a reused version, and its commits were
-    accepted under the rules of their time. Every other rule still applies.
+    version below the high-water mark that was never recorded or removed.
+  - A rebuild, and a serve follower applying its leader's commits, replay them
+    without the `version-reused` check: a store written before it may hold a
+    reused version, and its commits were accepted under the rules of their time.
+    Every other rule still applies.
   - The one exception is an append: a `data-version` op may re-record a live
     version when a `data.append` put for that name and version comes earlier
     in the same commit. Each such put lets one op through, so a save of a
@@ -2556,8 +2836,11 @@ these.
    crash must never leave a step that may have run recorded as `pending`,
    which `workflow recover` would run again without asking. So a run's move
    into running (its create, a resume, a recovery, a nested child's create)
-   commits that run's own record at once, and then each step start commits a
-   `StepStart` on its own, before the step runs. The run's event loop begins
+   commits that run's own record at once, and then the starts of the steps
+   running together commit together, one `StepStart` per step in a single
+   commit of at most 256, before those steps run: a job's parallel steps are
+   all running when the first of their starts is saved, and one commit each
+   would reach serve one at a time (swamp-club#5089). The run's event loop begins
    that save and asks for the step's next event meanwhile, so a behavior's
    step sends its lock request while its start commits; the method waits on a
    pending-start promise (by run, job, step and `forEach` iteration) until the
@@ -2586,8 +2869,20 @@ these.
    `forEach` iteration a paced save added), or holds from an older start,
    reads as `unknown`. A step that ends while a sibling still runs stays
    paced, so recovery may ask about a parallel step that had already ended;
-   that is the safe direction, and an end marker could not stand in for the
-   record, which holds the step's outputs. Starts are never removed during a
+   that is the safe direction. Where serve runs the workflow on a replicating
+   datastore, the journal also takes each step's end, holding what the record
+   says of that step, its outputs included (swamp-club#6492): a start is
+   published there before its step works, and without the ends before it a
+   finished step would look cut off. Committing the whole record instead stored
+   538 MiB for 500 steps, against 7 MiB. An end names the attempt it belongs to,
+   compared for equality and never by time, so a step a resume reset is not
+   taken as ended. The whole record is committed instead for a step that ran a
+   nested run, whose own last record may still be staged, and for one whose
+   record holds a vault reference, which only the record tells from the same
+   text. An older swamp refuses an entry with an end and counts the step as cut
+   off, as before. A forwarded commit may not carry one. Once the
+   run's last record is committed its ends are removed, also those of a process
+   that died, and compaction frees their space. Starts are never removed during a
    run: a removal staged with a record save could land without that save. A
    recovery's reset withdraws the start of a step it resets only once the
    committed record already shows that step settled, and a run's starts go
@@ -3146,7 +3441,8 @@ inside one.
 **Change cursor.** `commits.cursor` is an `AUTOINCREMENT` key, so a value is
 never reused even after a later prune deletes rows. `changesSince(cursor)`
 returns rows above it in cursor order. Rows appear in cursor order only
-because one writer serializes appends: no reader can see cursor `n + 1`
+because the writer lease serializes appends, one commit section at a time
+(see **One commit section at a time**): no reader can see cursor `n + 1`
 committed before `n`. The read model and the Phase 5 commit feed rely on
 that.
 
@@ -3258,7 +3554,29 @@ appended cannot leave that group; the append skips it, also when its stream
 fails because the file is gone, and commits nothing when no op is left. So a
 repository may rewrite or remove a file it staged
 as a stream, provided it stages the change that does so; until then the file
-must stay readable and unchanged. `stage(StagedChange)`, the
+must stay readable and unchanged. Another unit's removal is not seen by these
+checks. A stream put of a data version's `raw` whose file is gone is dropped
+with the rest of that version (its `metadata.yaml` put, `data-version` op and a
+`latest` put naming it) when the commit log shows another writer's tombstone as
+the key's last change since the unit opened; any other missing file still fails
+the commit (swamp-club#5874). A commit the partition refuses with
+`version-reused` names the refused version's `metadata.yaml` key. The unit then
+checks every version the commit records in one pass, after a serve-mode
+checkout catches the partition up, and leaves out the same way each one whose
+`raw` and `metadata.yaml` were tombstoned since the unit opened and never put
+(below the partition's compaction point the compacted base answers: a version
+live there was recorded) and whose `raw` this checkout no longer holds. The
+rest of the commit is appended again at the new head, so a version another
+writer removed before the unit recorded it is never recorded and the unit's
+other work still lands (swamp-club#5940). Otherwise the refusal stands: a
+recorded version whose number the unit reused off a stale copy, a number
+another checkout or a rollback retired for its own version while this
+checkout's files remain, a refusal with no key or naming a version the commit
+does not hold, and any commit with a `data.rename` intent, whose versions land
+together or not at all. The run's record still names a version left out, as it
+names a version retention removes later; the warning is a log line, which JSON
+output never carries.
+`stage(StagedChange)`, the
 path-only form, is refused with `PathOnlyChangeRefusedError`: there is no
 path-to-op guessing. Changes are checked where they are staged (the
 partition matches the intent, a pending put's key and `expect` build a valid
@@ -3557,8 +3875,8 @@ versions ("Splits" above). A rename is one batch, so it lands in one commit.
 | `collectGarbage` | Per removed version, `data.gc` tombstones with the version, staged after the parallel removals; then the marker as GC left it |
 | `saveDeferred`, deferred `allocateVersion`, `finalizeVersionDeferred` | Nothing: a deferred version reaches v3 when it is promoted |
 | `advanceLatestMarkers` | Per promoted version, as `save`; a version whose metadata is gone stages its `raw` and marker but no `data-version`, as its catalog row is dropped |
-| `rollbackVersions` | Versioned `data.delete` tombstones (harmless for a version never promoted) and the marker as the rollback left it |
-| orphan reclaim | A version a dead process had promoted (its marker names it) stages as a promotion; a removed orphan stages `data.gc` tombstones, and an emptied name's marker as it was left |
+| `rollbackVersions` | For a version that was staged: versioned `data.delete` tombstones and the marker as the rollback left it. A version counts as staged when it has a settled catalog row (finalized or promoted) or the name's marker names it (promoted without metadata). A version still pending, allocated but never finalized (a failed stream write), or whose pending row failed to write was never staged and never moved the marker, so it stages nothing: a tombstone would retire a number another process may since have been given, or remove that process's recorded version, and a marker would overwrite its marker (swamp-club#6027). When the catalog cannot be read, it stages as before. A version promoted without metadata and then passed by a newer promotion has neither a settled row nor the marker, so its rollback stages nothing and leaves its `raw` record |
+| orphan reclaim | A version a dead process had promoted (its marker names it) stages as a promotion; a removed orphan was never promoted, so it stages nothing, nor does a name only such orphans emptied (swamp-club#6027) |
 
 The output repository (`yaml_output_repository.ts`) stages an `output.save`
 put of a record's YAML after `save`, and an `output.delete` tombstone after
@@ -3650,7 +3968,7 @@ lookup found outside its type directory keeps its real key.
 |---|---|
 | Definition or workflow `save`, managed config, name unchanged | `definition.create` put expecting the key absent; or `definition.edit` expecting the replaced file's digest, or absent when the file moved here from another key of the same name (a legacy uuid path), with a `definition.edit` tombstone of that key expecting it present. An unchanged save that does not write stages nothing |
 | Definition or workflow `save` that renames | Batch 1: `definition.rename-to` put in the new name's partition, always expecting the key absent. Batch 2: `definition.rename-from` tombstones, expecting present, of the keys the save removed in the old name's partition, and of the target key itself when both names are stored at the same uuid path |
-| Definition `save` into or out of auto-definitions | `auto-definition.save` put (no precondition) of the written file, `auto-definition.delete` tombstones of removed auto-definition files, and `definition.delete` tombstones (expecting present) of removed managed-config files |
+| Definition `save` into or out of auto-definitions | `auto-definition.save` put (no precondition) of the written file, `auto-definition.delete` tombstones of removed auto-definition files, and `definition.delete` tombstones (expecting present) of removed managed-config files. A put that gives a definition a new name commits at once, before the unit (below) |
 | Definition or workflow `delete` | Per partition, `definition.delete` or `auto-definition.delete` tombstones of the files it removed, without a precondition. A removed file whose name is unknown stages nothing |
 | Evaluated definition `save`, `delete` | `evaluated-definition.save` put and `.delete` tombstones in the behavior's partition, without a precondition |
 | Evaluated definition `clearAll` | Per file, read before the removal, an `evaluated-definition.delete` tombstone in the behavior its raw `type` and `id` name |
@@ -3670,6 +3988,105 @@ one unit would otherwise read the second save's bytes for the first put.
 `cleanupOldPaths` returns the paths it removed, and staging runs outside its
 catch blocks, so a refusal surfaces and a failed removal is never
 tombstoned.
+
+**A new name commits first (swamp-club#6370, swamp-club#6580).** A run by type
+creates its definition and then writes data under the new id, and two paths
+commit that data before the run's unit commits: the lifecycle intent
+(`saveNow`), and the recovery that commits a killed command's finished
+versions. Either one used to leave data under an id no definition held, so the
+name was refused as `behavior_orphaned` from then on. So a save that gives a
+definition a name it does not have yet, a create or a rename in either tier, is
+its own commit at once (`commitClaim`), through the direct append `saveNow`
+uses, and the file is written after it: a refusal changes no file. A first run
+makes as many commits as before, one of them earlier. The early commit outlives
+its unit: a run that is killed before it writes, or whose unit discards its
+work, leaves a definition with no data, which the next run by that name uses.
+
+The commit lands, is queued offline, or the save throws. It is not staged after
+a failure, since a run would then commit data under an id whose definition never
+lands. Only a record its writer cannot go on without, one of serve's own, asks
+for that (`orStage`), and never for a name that is taken.
+
+A rename spans two partitions, so it is two commits: the new name's, then the
+old name's removal. Killed between them, the behavior holds both names until the
+rename is repeated (`renamedFrom`), which `doctor datastores` says.
+
+**The commit decides who owns a name.** The create lock is per checkout, so two
+checkouts of one datastore can both find a name free, and nothing about the
+partitions makes the two saves collide. So inside the commit section, where
+writers are ordered, `DefinitionNames` (`definition_name_claim.ts`) judges every
+name a commit gives a definition that its partition does not already hold at the
+head. The name is taken when another live definition holds it: another id, or
+the same id under another type, authored or auto. One definition in both tiers, a
+promoted auto-definition or the copy a run keeps, is no conflict. A taken name
+refuses the commit as `name-taken` and leaves nothing behind. What each writer
+does then:
+
+| Writer | On a taken name |
+|---|---|
+| `behavior create`, a rename | The error it gives when its first look finds the name. The holder's file is in the checkout by then |
+| A run by type, `context.runModel` | Looks the name up again and uses that definition, with the type, access and global-argument checks any found one gets. If the holder is gone by then, creates again, at most `MAX_CREATE_ATTEMPTS` times |
+| Serve's own records | Look the record up again (`findOrCreateRecord`). An admin or file grant whose name a behavior has is skipped with a warning |
+| Config adoption | Leaves that file out and commits the rest ("Adopting config on v3") |
+| A forwarded commit, each commit of a batch, a quarantine accept | `name-taken`, or `key-owned-elsewhere` when the file key is the same. The refusal does not say which definition holds the name, since the caller may not be able to read it |
+| Outbox recovery, the offline flush | The create is dropped or rejected, and with it all that was recorded under its id, which nothing could ever read by name |
+
+Creates in one process queue on the name (`definitionNameLockKey`), as do
+serve's own saves and forwarded ones.
+
+Before swamp-club#6580 the rule covered auto-definitions among themselves, and an
+authored definition could take an auto-definition's name and shadow it. It no
+longer can. To take such a name over, give the file the auto-definition's id,
+which keeps its data and needs the same type, or delete or rename the holder
+first. Nothing already stored is changed: two definitions an older swamp left
+under one name both stay, can be edited and deleted, and are listed by
+`doctor datastores`. The authored one still answers to the name.
+
+What the log cannot show is judged by this checkout's copy: a commit whose body
+no longer reads, or content missing or damaged in storage. The copy counts for a
+damaged commit it applied before the damage; one it never applied leaves the
+name with whichever of the copy and the rest of the log holds it. No other name
+is blocked.
+
+**Limit.** The name of a definition stored under its id, whose content neither
+storage nor this checkout's copy has, cannot be known, so another definition may
+take it. Refusing instead would let one lost file block every new name for the
+whole team. The same holds for the file a damaged commit wrote, when this
+checkout never applied that commit: its partition is known, the file and its name
+are not. A command warns once for each, and `doctor datastores` lists each as
+needing repair.
+
+An older swamp writing straight to the datastore, or an older serve, does not
+apply the rule.
+
+The check reads the names in the definition commits this checkout has not
+applied and applies only those that bear on the name, once ahead of the commit
+section and again inside it.
+
+The rule has a closed list of exceptions, `TYPES_NAMED_WITHIN_TYPE`
+(`control_plane_types.ts`), which the commit, outbox recovery and serve all read
+through `isTaken`. Swamp creates records of these types through a lookup by type
+and name together, which never sees a definition of another type, so each is
+judged against its own type alone. A hub keeps a member and that member's shares
+under the member's name, a user's behavior may already be called `leases` or
+`pending`, and recovery after a crash must not drop a grant because a behavior
+has its name. Any other type, one added later included, is judged against every
+type. A rules test ties the list to the lookups in the source.
+
+A definition whose name cannot be a file name is stored under its id, so only
+its content says the name. The check reads the newest committed content of all of
+them at once, from the log and the compacted base (`definitionOpsAfter`,
+`baseDefinitionRecords`), since it holds the writer lease meanwhile; it opens a
+file only when the store does not hold its content inline.
+
+When a compaction folded a partition the check needs, applying it loads the
+whole base, which leaves the read model incomplete. The check then catches up in
+full: an incomplete index cannot show that a name is free, and a serve would
+answer 503 until something else caught up.
+
+A create commits through the unit staging would use (`boundTypedStager`): a use
+case may have opened an unbound unit inside the v3 one, and the direct append
+alone looks only at the innermost.
 
 **Preconditions.** Only authored managed-config definitions and workflows
 carry them, so a concurrent edit or create from another checkout is refused
@@ -3713,7 +4130,23 @@ tombstone of the old key expects the base too.
 The unit commits each partition on its own, so a refusal at commit comes
 after the command's other partitions landed: a behavior delete removes its
 outputs and data, and a workflow delete its runs, before the definition's
-tombstone. So every user delete, and every edit whose content came on stdin, first
+tombstone. A workflow delete removes its runs in batches of
+`WORKFLOW_DELETE_RUN_BATCH` (50). Through serve each batch is a root unit of
+its own that takes the sync gate, commits and pushes, so other writers wait
+one batch rather than the whole delete, and a `workflow.delete.part` frame
+reports progress past the v3 reply hold. The evaluated workflow and the
+definition go in a last unit after every run batch has committed, so a
+delete that is cancelled or fails part way keeps a working workflow with its
+remaining runs, and running it again finishes. Because the gate is released
+between batches, each batch rereads the runs it removes and the last unit
+rereads the definition while they hold it: a run serve now drives or that
+holds a decision stops a delete that did not need `admin` at its start, and a
+rename stops it before the definition goes. Every run record is read
+before the first batch, so a record that does not load fails the delete
+with nothing removed. A unit's flush appends one group per pass on a sink
+that cannot batch and checks distinct partitions against a set, so a unit of
+G partitions makes partition comparisons linear in G. So
+every user delete, and every edit whose content came on stdin, first
 checks its target (`assertConfigEditCurrent`, `startConfigEdit`,
 `CommitLogEngine.staleConfigEdits`): a base of
 the definition's partition that is no longer the commit store's version
@@ -3911,8 +4344,8 @@ init` (repo-local, as above), `datastore setup`
 the CLI's fallback repository in `src/cli/mod.ts`, serve
 (`src/cli/commands/serve.ts`), and the `vault create` and `vault edit`
 fallbacks when no repository is injected. Inside a v3 root their typed
-changes stage into it (swamp-club#3279, "v3 opt-in"); `repo init` and
-`datastore setup` run before any v3 datastore exists.
+changes stage into it (swamp-club#3279); `repo init` and `datastore setup` run
+before the v3 datastore they create exists.
 
 **The gate.** `integration/datastore_v3_run_staging_test.ts` runs the run
 repository on v3 in a commit-log root, solo and namespaced, and compares a
@@ -4073,8 +4506,9 @@ the same partition. Across partitions it does not: see "Keys two partitions
 write" below. A commit's
 ops see each other's effects, so only each key's last put or tombstone is
 materialised, removals before writes, so a removal can clear the path a write
-needs (a put of `data/x` beside a tombstone of `data/x/y`). Effects come in a
-fixed order:
+needs (a put of `data/x` beside a tombstone of `data/x/y`); a pooled removal's
+empty directories are cleaned before the page's next put for that reason.
+Effects come in a fixed order:
 
 1. **Files.** A put is written under the namespace's cache root: inline
    bytes, or streamed from `ChunkStore.read`. The content goes to a temp file
@@ -4085,7 +4519,29 @@ fixed order:
    removed only when empty. Every path passes `assertContainedPath` and the
    symlink check `assertSafePath` makes; within one exclusive section a
    directory's real path and whether it is a directory are looked up once
-   (`PathCache`), and forgotten whenever the read model removes anything.
+   (`PathCache`). A removal forgets only what it falsified: the removed file's
+   facts, and every fact at or under a directory the cleanup removed, in one
+   pass over the cache per cleanup. That pass is taken only while the cache
+   holds at most 64 facts per directory forgotten; past that the cache is
+   dropped instead. A full recovery is one section, so its cache holds every
+   file the rebuild wrote, and a pass per one-at-a-time removal there was
+   quadratic (a rebuild of 81k writes and 7k removals ran for over 26 min);
+   a pooled page's cleanup forgets many directories against a page's facts
+   and keeps the pass (swamp-club#5317). On a root that may fold spellings, or
+   once a link is seen, a removal forgets everything, since another spelling's
+   facts would be keyed differently. Moving a file aside or losing a pooled
+   write forgets everything too. `PathCache` also keeps
+   existence facts, so an absent path costs no probe: a directory an
+   `lstat` found missing holds nothing until the section next creates
+   something, and a directory the section created holds only the names it
+   wrote (or queued; a probe that meets a queued write waits for it). They
+   assume, as the rest of the cache does, that no other process writes into
+   the tree within one section. Names are compared exactly only on a root
+   known to fold no spelling; elsewhere only plain ASCII names are compared,
+   without case. No fact comes from a directory listing, and a path no fact answers
+   is probed. A fact never hides a link: a known kind comes only from an
+   `lstat` that noted any link it met, or from the section's own write, so
+   the pool drains whole and the lookahead holds as soon as a link is seen.
    The temp file gets the put's file access before the rename (see below).
 2. **Catalog.** The projection's actions.
 3. **State.** One transaction holds the index changes, the live versions, the
@@ -4103,6 +4559,41 @@ ahead, and the page is applied again. A removed version recomputes its
 group's latest flags in one SQL statement, from the group's maxima, rather
 than reading the group's rows.
 
+**Turns for the event loop during long work (swamp-club#4980).** A boot's
+recovery and catch-up run on serve's main event loop, with the writer lease's
+renewal timer armed, so no synchronous stretch may outlast a slice
+(`RECOVERY_SLICE_MS`, 50 ms; `recoverySliceMs` in tests), sized for a slow disk
+and CPU rather than a laptop. The page loop, each commit within a page and each
+key within a commit, the tail-net plan, the scan's directory walk and key loops,
+the history's partitions, the restore and the reproject's partitions yield with
+a `TimeSlice` between units of work, and a page whose catalog commit spent a
+slice commits its state a turn later; every one of them stays inside the read
+model's exclusive section, so a catch-up a timer starts queues behind it, and a
+reader waits out a reproject or a clear in progress (`#pageInFlight`) as it did
+when the loop never yielded. A page's catalog changes commit in transactions of
+about one slice each (`V3Catalog.commitBatchInSlices`): steps are applied in
+order, one commit's actions never split, and a reconcile of cleared names runs
+in groups of at most `RECONCILE_ROWS_PER_TRANSACTION` (1,000) version rows, each
+group landing whole in one transaction; a single name above the bound stands
+alone and can still exceed it. Dirty names are forgotten only by the step after
+their reconcile, so a crash between transactions leaves them dirty and the next
+recovery converges; a reader of the catalog outside the read model may see a
+page's commits land over several transactions, but each commit whole and each
+name internally consistent. A full rebuild's catalog clear runs the same way
+(`V3Catalog.clearInSlices`), walking the catalog's key in pages: the generation
+advances only in its last transaction, so a crash part way leaves the generation
+as it was and every name it cleared rows of dirty, which the next recovery
+repairs; a reader outside the read model may see a name with some of its
+versions cleared, as it may during the rebuild's replay. Serve also brings its
+own copy's commits.db to this swamp's schema before taking the writer lease
+(`migrateV3CopySchema`), under the copy's restore lock and only when no
+sidecar's presence names the copy, so a schema migration that scans the store
+never runs while the lease must renew; a copy then restored from an older
+lineage is migrated again when the restored file opens, under the lease, and the
+shared filesystem commits.db keeps its migration where it was, at the fence read
+before the lease. The first lineage a node writes after such a migration may
+start with a full snapshot.
+
 **Net replay (swamp-club#3803).** A catch-up from the start of the feed (a
 first clone, a restore, a rebuild after a reset) reads the feed once first, up
 to a bound fixed then, and runs `decideFile` over each key's changes to find
@@ -4115,11 +4606,38 @@ only when its top directory was absent before the catch-up and no other key
 the first pass read is its path prefix or lies under it, so its file can never
 decide another key's file and directory conflict, and no other key's directory
 differs from one of its own only by case or composition, since whichever write
-makes a directory spells it. A recovery, a partition
+makes a directory spells it. Managed config files are the exception to the
+absent directory (below). For every other key a recovery, a partition
 catch-up and the rest of a catch-up that meets a compacted base after it has
 applied commits replay in full, and so does one resumed after a crash: from
 the bound on, every file is where a full replay leaves it. On the dogfood
 repos a clone wrote 13.7k files instead of 40-48k.
+
+**Managed config stays put in a replay (swamp-club#6307).** The config
+poller, the workflow watcher and definition loads read `config/` while a
+replay runs, and a follower whose copy is restored replays in place under a
+running serve. So a catch-up that starts with the index incomplete (after a
+reset, in a full recovery, or resuming either) leaves a `config/` file as it
+stands until the last change the plan holds for it: it skips each write a later
+commit replaces and, for a key that ends written, each removal before that
+write. The last change always runs, through the checkout-copy guard, so a
+definition deleted for good is removed and never reappears on the way. This
+applies only to a key the read model showed, whose file stands under the key's
+own spelling, or whose path holds nothing: a file it did not put there replays
+in full, as does a key the prefix, case or composition rules exclude, judged
+against every config key the state shows and not only those the plan names. A
+key left in place stays a removal candidate, so a newer compacted base met part
+way, which no longer holds it, still removes its file.
+Where no net plan covers them, `#planConfigNet` reads the feed once more from
+the cursor and holds only `config/` keys. A key left in place is not listed as
+unsynced: the state then names an older version than the file, and the reboot
+check would put that version back. A file already at its latest version records
+no edit base, since the replay did not replace what the user saw.
+In such a replay `auto-definitions/` and the data files still step through
+their history, a data name's `latest` marker among them, so a read of latest
+meanwhile can return an older version. A catch-up that does not start over
+leaves the files this process wrote in place ("Files this process wrote stay
+put" below).
 
 A catch-up from a later cursor nets its tail too (`#planTailNet`, for a tail
 of `TAIL_NET_MIN_COMMITS` to `TAIL_NET_MAX_COMMITS` commits, so a write's own
@@ -4127,10 +4645,19 @@ catch-up still reads only its new commit): it leaves off disk a write a later wr
 the key in the tail replaces, under the same path-prefix rule, but never skips
 a removal, and only for a key the read model owns a file for or whose path
 holds nothing, since its files are already on disk. A catch-up's page runs up to
-`POOLED_WRITES` (16) inline writes at once when its batch does not sync; any
-other change to the disk that could meet one (a removal, a write at, above or
-below its path, or under a directory it makes) waits for it first, and a page
-with a failed pooled write rolls back whole, as after a crash.
+`POOLED_WRITES` (16) inline writes and removals at once when its batch does not
+sync; any other change to the disk that could meet one (a removal, a write at,
+above or below its path, or under a directory it makes) waits for it first, and
+a page with a failed pooled write or removal rolls back whole, as after a crash.
+A pooled removal leaves its emptied directories pending: they are cleaned, a
+level at a time with the deepest first (`cleanupEmptyDirsTogether`), before
+the page's next put, at its barrier and on its apply-error path, so the end
+state is that of each removal cleaning up after itself. Removals outside a
+page's apply (recovery, the sweeps, the base load) and any batch that syncs
+remove and clean one at a time, as before. A page that rolls back replays its
+commits over removals that already landed, so where keys meet as file and
+directory a put refused the first time can land on the replay; that holds for
+pooled writes and removals alike.
 
 **Fetching chunks for a page (swamp-club#4457).** Before a page applies, the
 read model fetches together every chunk the page's writes will read: puts of
@@ -4144,6 +4671,42 @@ serve holds them, and a later read fetches again. A chunk the checkout stored
 itself, through `put` or a chunk stage, is never released, so an unsent
 offline commit keeps its chunks.
 
+**Missing chunks are not asked for twice (swamp-club#5219).** The hashes a
+batch read reports missing are kept until the page's `releaseFetched` (or 60 s,
+`MISSING_CHUNK_MEMORY_MS`, if the page fails first), and a read of one in that
+time answers missing without a single `GET chunks/{sha256}`: the write records
+the file unreadable, as a single 404 would, and the next catch-up's unreadable
+retry reads it once it is there. A hash leaves the set as soon as it is fetched
+or stored here. On serve, a chunk storage lacked is answered missing for 15 s
+(`ABSENT_CHUNK_TTL_MS`) without another storage read, on `GET chunks` and
+`POST chunks/batch` alike. The vouch runs first, so a refused chunk never
+reaches the cache, and a chunk this node stores (carried by a commit, uploaded
+or in an accepted change, once its batch commits) is readable at once; one another node stores is readable once the
+entry expires. Commits land only once their chunks are present, so an absent
+answer concerns a chunk that is truly missing, as the bodies of an injected
+seed were (4,490 single 404s and 287 s on a returning member).
+
+**Reading ahead on a storage without a prefetch (swamp-club#5221).** A
+storage that cannot prefetch into a cache of its own (the bucket storages of
+the GCS and S3 extensions) would be read one chunk at a time, a round trip
+per body. `ChunkStore.prefetch` reads ahead for it instead (`ChunkReadAhead`):
+at most `READ_AHEAD_CONCURRENCY` (16) gets at once into memory, and none once
+held and in-flight bytes would pass `READ_AHEAD_BYTES` (64 MiB), so the rest
+are read on demand. A read takes a held chunk and checks its size and SHA-256
+as it checks a chunk it gets; a get the storage answers with nothing is held
+as missing and reads as `ChunkMissingError`. `releaseFetched` after each
+page's barrier drops what is held, and so does the end of each read-model
+run. On a replay the difference from a native prefetch matters: a native
+prefetch takes every put, while the read-ahead takes only puts whose key's
+path holds no file, so a rebuild over an intact checkout reads no chunk.
+
+**Missing chunks, once per run (swamp-club#5221).** A chunk a read found
+missing is remembered for the rest of the read-model run (a catch-up or a
+recovery) and forgotten when it ends. A later put naming it fails with the
+same `ChunkMissingError` without a read, so it is recorded unreadable exactly
+as before, and the prefetch leaves it out. The next run, or the unreadable
+retry, reads it again, so a chunk stored meanwhile is found.
+
 **Netted base load (swamp-club#3916).** A net catch-up that meets a compacted
 base before applying anything plans the base and the tail after it together.
 After staging the base, it seeds a `NetReplayPlanner` with each staged file's
@@ -4151,8 +4714,10 @@ ownership (`seed`), reads the tail once from the point to a bound, and lets
 the load leave off disk each base file a later tail change replaces or
 removes, under the same directory and prefix rules. The same plan is the
 tail replay's net plan, so the replay also skips the removal of a file the
-load never wrote. The state, index and catalog take the whole base as
-before. A skipped file always has a later tail change at or below the bound,
+load never wrote. In a replay the load keeps managed config files in place by
+the rule above, whatever the length of the tail: it neither writes one the tail
+replaces nor removes one the base lacks and the tail writes. The state, index
+and catalog take the whole base as before. A skipped file always has a later tail change at or below the bound,
 which the replay applies after the load: a crash in between resumes the
 replay at the point, where that change still is. A load retried after a
 crash finds its own written directories present, and loads those in full. A
@@ -4272,9 +4837,14 @@ under the grant `scripts/compile.ts` names, so a change to that grant is
 tested too.
 
 The cost moves to the first open after a reboot: it hashes every file
-written since the list was last cleared, holding the read model's lock. The
-list is bounded by the checkout's keys, but a long-running `serve` can
-leave most of its cache on it. A listed file the state shows present with no
+written since the list was last cleared, holding the read model's lock. A
+running serve therefore syncs the listed files and clears them
+(`syncUnsyncedFiles`), at its start and every hour. A team follower does so too
+(`V3MaintenanceTimer.startFollowing`, swamp-club#6449), since it writes as many
+files as its leader and a pod that moves to another node has another boot id. It
+works in batches of 10 rather than 500: a batch holds the lock the leader's
+commits are applied under, and 500 files on a slow disk can hold it as long as a
+read waits for the feed. Files written in the last hour are still hashed. A listed file the state shows present with no
 live record for its owner cannot be checked, so it resets the state; it is
 logged as such. A key the writer had already overwritten is written twice,
 still cheaper than a reset.
@@ -4289,8 +4859,8 @@ exclusive section, so an index read (`liveRecords`, `chunksInUse`) before
 the first catch-up of a new boot is not covered by it. Serve's
 `syncUnsyncedFiles` opens such a section too, so its reboot check runs
 without the `anotherProcessWritesCheckout` gate a catch-up has; the window is
-narrow, since serve holds the writer lock then and the check runs once per
-boot. A commit whose apply
+narrow: a leader holds the writer lock then, a follower's boot catch-up has
+already run the check, and it runs once per boot. A commit whose apply
 fails is not recorded, so the files it wrote before failing are not listed:
 until its retry rewrites them, a reboot can leave one torn. `commits.db` keeps
 `synchronous=FULL` and stays the source of truth. On macOS that is a plain
@@ -4350,8 +4920,13 @@ catalog database (`_catalog*.db` and its side files), and it does not land in
 the state directory (`record_path_guard.ts`). That check is lexical, so
 after `assertSafePath` the read model also refuses a key whose resolved path
 lands in the state directory: a symlink already in the cache could lead
-there. A refused key is logged and not materialised, but it is still
-indexed, so the index stays exact for chunk GC.
+there. On a Windows host it also refuses a key with a segment Windows
+cannot store as a file (a character `< > : " | ? *` or a control character,
+or a bare reserved device name such as `NUL`; `nul.json` is left to Windows), since another member can commit
+one and the write would fail every catch-up (`unstorableKeyReason`); the
+log line names which rule applied, and `data get` explains the absence. A
+refused key is logged and not materialised, but it is still indexed, so the
+index stays exact for chunk GC.
 
 **What is never projected** (swamp-club#3691). Every checkout materialises
 every namespace, and other checkouts (or an older swamp on the same
@@ -4420,7 +4995,11 @@ and exclude patterns, then a fresh checkout, naming the local-only files
 (the subdirectories this checkout keeps local, and anything its exclude
 patterns keep out) that a fresh checkout will not have, since they were
 never committed, so they can be copied out first. Nothing is changed. A state with no row (a projection from
-before the fix) is stamped with the current inputs. `doctor datastores`
+before the fix) is stamped with the current inputs. The check reads the
+stamp first and writes only when there is none (swamp-club#5317): a stamp is
+never rewritten, and another command's read-model catch-up holds the state's
+write lock for a whole page, so a write at every open waited behind it and
+failed past SQLite's busy timeout as `datastore_v3_database_busy`. `doctor datastores`
 reports the refusal as a failing `v3_directories` check
 (`v3CheckoutFilterRefusal`, which reads the state read-only and stamps
 nothing) and skips the checks that would open the checkout.
@@ -4700,7 +5279,9 @@ unified data repository consults it only in the not-found branches of
 and `RepositoryContext` (`unreadableContent`) wherever `hydrateFile` goes:
 `v3RepositoryFactoryConfig`, the execution service, workflow run, resume,
 evaluate and history, serve's deps and workflow handlers, and the behavior output data, logs,
-evaluate and validate factories. `hydrateFile` stays undefined on v3.
+evaluate and validate factories. `hydrateFile` stays undefined on v3, except
+on a serve-mode checkout that owes model files (Team mode: lazy model files),
+where it is an owed-only hook.
 
 A lookup that fails throws a `UserError` naming the path; it no longer warns
 and reads as absent, since it runs only after a read found no file, and a
@@ -4842,6 +5423,42 @@ keep. Once complete, the index stays complete up to the cursor. The
 completeness check and the index read share one SQLite snapshot, so a reset
 another process commits in between cannot hand back a partial index.
 
+**Files this process wrote stay put (swamp-club#6365).** On a commit log this
+process writes itself, its repositories wrote a commit's files before the commit
+was sent, and may have written newer ones since. Serve catches up rarely: after
+a retention batch, a member's commit or before a compaction. Replaying its own
+commits then would step each file, `latest` markers first among them, back
+through every version. So a unit's tracker notes each txnId as it is sent
+(`sending`), and a catch-up, of the feed or of one partition, applies such a
+commit to the state and the catalog and leaves its files alone (`ownFiles`).
+The keys are still listed as unsynced, so the reboot check covers them.
+
+It writes them as before wherever a file may not hold what this process wrote:
+
+- a put whose path holds nothing, so a missing file is put back;
+- a path a catch-up wrote or removed, for another writer's commit or a missing
+  file;
+- every path, after a reset, while the index is incomplete, once a compacted
+  base was loaded, after a recovery began, or past 50,000 such paths;
+- a commit whose unit then dropped work, which may lie over it;
+- a commit no unit of this process made: a member's forwarded one, which carries
+  serve's own writer, one landed for a dead writer or from the outbox;
+- past the newest 10,000 unapplied commits, which bounds the set.
+
+A unit writes its files before its commit is in the feed, so the feed's end
+alone does not end the first two: they last until a catch-up ends with no unit
+open and every commit this process sent applied (`settled`).
+
+Another writer's commit between two of this process's own on one key still puts
+that key back until the next own commit is applied, and the end state is the
+last commit's. Two units of this process that write one key in one order and
+commit in the other leave the file as last written; behavior locks and the
+version a config edit expects rule that out.
+
+A serve's compaction (`V3MaintenanceTimer`) catches the read model up first when
+a fold would pass its cursor, and never folds past it, so a running serve loads
+no base over newer files. A command's compaction does neither.
+
 **Rebuilds.** The state records the catalog's generation, and the read model
 marks the catalog populated (`CatalogStore.markPopulated`) when it takes it
 over. It resets its state and replays every commit when the generation
@@ -4854,7 +5471,12 @@ The read model's own resets never trip the warning below: a recovery records
 the generation it clears, and a restore that moved the commits under the read
 model (`V3Datastore.replayEveryCommit`) marks a replay pending in the state
 before it awaits anything, since the restore does not run again once its copy
-state is written; the next lock section then resets and replays. Any other
+state is written; the next lock section then resets and replays. It reads what
+the state shows first (present files with their content hashes, live data
+versions), and once the replay is complete removes what it no longer shows:
+the files and catalog versions of commits the restore dropped. This runs
+without the writer lease, so a file is removed only while it still holds the
+content the read model wrote; another writer's file at that path is left. Any other
 reset the check makes against a recorded generation was caused from outside
 the read model. It still replays, since an invalidate cannot be told from a
 rebuild that deleted rows, but it logs a warning and marks the catch-up span
@@ -4963,6 +5585,16 @@ is a domain service over the `CommitStore` and `storage/1` ports:
    batch, read which are referenced. Read the rest, delete them, check their
    references again, and put back any a commit landed on (see "Races with a
    concurrent write").
+   A batch runs where an overlapping writer waits (the commit section, or on
+   serve the in-flight batch's promise), so it is bounded in time: its reads
+   stop at half of `SWEEP_BATCH_BUDGET_MS` (1 s), as each delete costs about
+   what its read did, and the candidates it did not take go to the next
+   batch, which checks their references again. A writer that arrives
+   mid-sweep waits for one batch at most, about a second, never for the 256
+   (swamp-club#5374). Where the section is a polled lease, the sweep pauses
+   past the section's longest backoff between batches, so the waiting writer
+   takes it first. Each batch is a `swamp.datastore.v3.chunks.sweep_batch`
+   span with its storage calls, deletions, duration and carried candidates.
 5. Remove the storage's stale temp files, when it has a `TempFileSweeper`.
 
 The report counts what was scanned, kept as referenced, deleted, restored,
@@ -5122,7 +5754,9 @@ production compacted until the opt-in wired it into the writer
    catches up through the store-wide feed, and file ownership marks
    (swamp-club#3256) compare feed positions across partitions. With no commit
    at or below the point left, every later put is newer in the feed than
-   every mark in the base, so ownership after a load matches a replay.
+   every mark in the base, so ownership after a load matches a replay. A
+   deleted file's ownership is forgotten in time (decision 2), and having none
+   decides every later commit the same way.
    Reconciling means:
    - the files the state shows present, and the removal candidates a reset
      kept, that the base does not show, are removed;
@@ -5149,8 +5783,32 @@ production compacted until the opt-in wired it into the writer
    how old a retry can be, and compaction prunes rows past that bound
    (**v3 commit outbox**).
 
+   A fold keeps a deleted file's `base_files` row (`present` 0), and
+   compaction forgets it when the difference horizon of its partition passes
+   the commit that removed it, so with the partition's `base_removed` rows, a
+   day after the fold (swamp-club#6427). No difference is served across the
+   horizon, so no copy misses the change. One row stays longer: a definition's,
+   while another partition still holds a record at its key (a rename whose
+   second commit never landed). A copy may have installed the new name's
+   partition and not the old one's, and a fresh read model of it replays the
+   old name's put, which only the mark refuses.
+
+   A batch spends about 10 ms on this, in its last transaction, so the rows an
+   older swamp left go over many batches. It reads them through
+   `base_files_removed`, a partial index of the rows with `present` 0 by owner
+   and removing seq, and forgets nothing without it. The walk goes from one
+   partition with such rows to the next, never over every partition that has a
+   horizon, and the next batch goes on where it stopped. Serve builds the index
+   with `base_files_by_owner`; a store no serve opens builds it before its first
+   due fold (about 0.7 s for 820 k file rows locally). The head base's fold
+   forgets by the same rule, but each fold walks from the first partition again,
+   so on a store with thousands of such partitions a joining member may still be
+   sent some of these rows, which change nothing for it.
+
    Litestream replicates the deletes as page changes. Freed pages are reused
-   and never vacuumed: `VACUUM` rewrites the whole file into the WAL.
+   and never vacuumed: `VACUUM` rewrites the whole file into the WAL. So a
+   `commits.db` that has grown stops growing when rows expire, and does not
+   shrink.
 3. **GC reference rule.** `chunk_refs` becomes a count of the stored commits,
    and the base records, that name each chunk (each commit or record counted
    once).
@@ -5217,9 +5875,59 @@ production compacted until the opt-in wired it into the writer
      retention allows, by count and by commit `at`. Everything from the
      first commit written at or after `since` is kept, so a writer's slow
      clock never makes a newer commit compactable.
+   - **Never past the replicated cursor** (swamp-club#5375). On a
+     datastore with a Litestream replica, a takeover restores only what the
+     replica confirmed, so a commit folded before then would be lost with the
+     old leader's base. `compactHeld` reads the handle's `replicatedMark` once
+     per run and passes it as `CompactionRetention.replicatedThrough`;
+     `compactionStatus` caps the fold there and counts `minCommits` over the
+     capped range only. Whether a replica exists comes from configuration
+     (`v3ReplicatesAt`): with none, the mark is absent and nothing changes.
+     With one, the mark is the last cursor this process published, or -1
+     before it publishes. A CLI process publishes at its closing sync, after
+     the closing compaction, so a run the mark holds back from being due first
+     syncs and publishes once (`confirmReplicated`, with the handle it was
+     opened for: teardown has emptied the open handles by then), then compacts
+     what the replica confirmed. A due compaction at teardown therefore costs
+     one sync more than the closing sync, up to the sync deadline; an ordinary
+     close pays nothing. A held run says why at info, once per cursor and
+     reason: no replication is held, the confirm failed, or the replica has
+     not confirmed further. The mark is the process's `publishedMarks`, which
+     only grows and is not reset when a restore or a lineage move replaces the
+     copy. The cap relies on a restored copy's lineage holding every cursor
+     this process published, as serve's read bound already does; resetting
+     the mark on a restore would also move that bound, and is left open. A
+     replica that cannot confirm holds compaction at its mark and fails
+     nothing. The serve read path's
+     `#partitionHeadShown` relies on the same rule: anything compacted was
+     replicated.
    - `compactHistory(through)` runs on the single writer (solo, or the serve
      leader): a writing CLI command at teardown, and serve hourly
      (swamp-club#3279).
+   - An operator can also run one now with `swamp datastore compact
+     --history` (swamp-club#5130). It uses the same policy and has no
+     `--force`: dropping the 2,500-commit floor would send lagging members to
+     full base loads. A run that is not due says how many commits are
+     eligible against the 500 needed. The run gets a 60 s budget. Each batch
+     commits on its own, so a run that runs out of budget reports what it
+     folded so far (`onBatch`) as `timed_out`.
+     - **Locally** it runs under the command's writer lease and fence. A
+       sectioned filesystem writer takes its own commit section. It is
+       refused wherever the closing compaction is skipped
+       (`v3CompactionBlocker`): with no writer hold, on a serve-upstream
+       checkout (which is told to add `--server`), and when the Litestream
+       sidecar is gone.
+     - **Through serve** (`--server`, or the implicit serve address) it is
+       the `datastore.history.compact` request. A follower forwards it to
+       the leader. The leader runs it through
+       `V3MaintenanceTimer.compactNow`, which refuses (`not_leader`) unless
+       the timer is started and holds the writer lease. It runs inside
+       `runExclusive`, so never beside a tick or a retention pass. It waits
+       up to 15 s for them, then answers `maintenance_busy`. It takes neither
+       the gc mutex nor the sync gate, because a retention pass holds the
+       mutex while it waits for exclusivity. Stopping the timer aborts a run
+       in flight. Members install the newer base afterwards, as after an
+       hourly tick.
 6. **Run records.** `resolveRunArtifact` (`run_artifact_resolution.ts`)
    resolves a run's `dataArtifacts` ref (dataId, name, version). It returns
    the live version only when it is evidently what the ref's producer wrote,
@@ -5272,24 +5980,43 @@ It also turns `chunk_refs` into a count, backfilled from the stored commits by
 #3249's rule. `_read_model_v3.db` version 3 adds the load's staging tables
 and its touched keys and names.
 
-**Batches and crashes.** `compactHistory` folds `COMPACTION_BATCH` (250)
-commits per transaction:
+**Batches and crashes.** `compactHistory` folds up to `COMPACTION_BATCH` (250)
+commits per batch:
 
-1. read and parse the rows, and rebuild the snapshots the batch needs,
-   outside the transaction;
-2. in one `BEGIN IMMEDIATE`, check the point again, fold, move the txnIds,
-   drop the references, write the snapshots, delete the rows and move the
-   point.
+1. read and parse the rows;
+2. rebuild the snapshots the batch needs, writing each in its own
+   `BEGIN IMMEDIATE` as it is rebuilt, before any of the batch's commits is
+   deleted;
+3. fold in transactions of about 50 ms each. Each one checks the point and
+   the fence again, folds, moves the txnIds, drops the references, deletes
+   the rows and moves the point to its last row, as a smaller batch would.
 
-A point or a partition that changed between the two steps means another
-process is writing the store, and the batch says so rather than report
-damage.
+A point or a partition that changed meanwhile means another process is
+writing the store, and the batch says so rather than report damage.
 
-Each batch takes its own turn on the store's queue: it reads the target and
-the point at the start of its turn, then reads, rebuilds and commits together,
-checking the point and the fence again. An append waits at most one batch, not
-the whole compaction (up to its 60 s budget). The retention pass and the
-closing compaction go through `compactHistory`, so both batch this way.
+Each batch takes its own turn on the store's queue, and appends queued during
+it run before the next batch. A batch ends its turn on a time budget
+(`COMPACTION_BATCH_BUDGET_MS`, 1 s, as the chunk sweep's
+`SWEEP_BATCH_BUDGET_MS`), so an append waits about that long, never a whole
+250-commit batch (swamp-club#5375):
+
+- reading and parsing stop at a quarter of the budget, after at least one row;
+- rebuilds go in order of each partition's first row, and a snapshot's write
+  counts against the budget as its rebuild does: on a filesystem bench of
+  8,000 commits over 2,000 partitions the writes, not the rebuilds, held a
+  batch for 0.7 s. Past half the budget no further rebuild starts, and the
+  batch keeps only the rows before the first partition left without its
+  snapshot. The first rebuild always runs, so every batch folds;
+- the fold ends after the slice that spends the budget. That slice prunes
+  compacted txnIds and removed base rows as a batch's last slice does, so a
+  run its own budget stops still prunes. The next batch finds those
+  partitions' snapshots already current and rebuilds none of them.
+
+One partition's rebuild is the floor: it is not split. `onBatch` progress
+carries the batch's `lastBatch` (duration, rows folded, rebuilds, rows carried
+to the next batch), and the compaction span records the longest batch. The
+retention pass and the closing compaction go through `compactHistory`, so both
+batch this way.
 
 A failure or a crash leaves a batch whole or absent.
 `integration/datastore_v3_compaction_test.ts` stops one with an injected
@@ -5390,10 +6117,20 @@ or below that seq. **There's no local fold and no local partition rebuild.**
     whole each time would cost O(partition size), like the exit-time fold did.
 - **Serve's store** records, per base row (`base_records`, `base_versions`,
   `base_catalog`, `base_forwards`), the `changed_seq` of the fold that last
-  wrote it. It records the rows a fold deletes in `base_removed`, and keeps a
+  changed it. A fold writes only the version and catalog rows a commit
+  changes, so a difference carries those rows and never a name's unchanged
+  versions. It records the rows a fold deletes in `base_removed`, and keeps a
   **difference horizon** per partition.
   - `base_removed` is pruned after the retention age, or under a size cap, and
-    the horizon moves with it.
+    the horizon moves with it. The `base_files` rows of files deleted at or
+    below the horizon go too ("v3 history compaction", decision 2).
+  - A copy that installs by difference is never told of that, so it forgets
+    them itself. It stamps each such row with the seq it had installed when it
+    next installs, and drops the row once a reply's horizon has reached that
+    seq. So it keeps a row at least as long as serve does. An idle partition
+    keeps its rows until its next install, and a definition's partition until
+    it is installed whole: the old name's put its mark refuses may be in a
+    commit the copy has not folded, where the base does not show it.
   - A difference request below the horizon answers "gone", and the copy
     installs the partition whole.
 - **Serve's API**, read-only and behind the per-caller filter:
@@ -5404,7 +6141,15 @@ or below that seq. **There's no local fold and no local partition rebuild.**
   - `GET base/partition?partition=P&since=S`: P's rows with `changed_seq > S`
     and its removals after S. 410 below the horizon, 413 past the row limit;
   - `GET base/partition?partition=P&paged=1[&after=T]`: P's whole base a page
-    at a time, for a partition too large to read at once.
+    at a time, for a partition too large to read at once;
+  - `POST base/partitions` with `{"partitions": [{"partition", "since"?}],
+    "limit"?}` (at most 256, rows capped as one `base/partition`): each
+    partition as `base/partition` reads it, through the same per-partition
+    reader, so its access is judged as it is read and an unreadable one is
+    `not-found`. One the reply has no rows left for is `deferred`. It is a
+    read sent as a POST only because its request is a list, so a follower
+    answers it and it never counts as a write. Advertised as
+    `base-partitions` (swamp-club#5451).
 - **The copy** records, per partition, whether its base came from serve and at
   which seq.
   - A difference applies only to a base that came from serve. Equality holds by
@@ -5419,8 +6164,14 @@ or below that seq. **There's no local fold and no local partition rebuild.**
      and `compacted_partitions`;
   2. adjust `chunk_refs` and `chunk_partitions` per row, and release a chunk
      whose count reaches zero, as a fold does;
-  3. write file ownership with its mark **rebased** below the partition's
-     lowest local cursor above the new seq;
+  3. write file ownership with its mark **rebased** to where the partition's
+     last commit at or below the new seq stands in the copy, which may lack the
+     one at that seq when serve left it out. When the copy holds none of them,
+     it stays where the partition's files stood, never below. Serve folds the
+     feed in order, so a put its base does not show, of any partition, is later
+     than that, and one its base has passed over is earlier. A mark past it
+     would hide another partition's newer put of the key, as after a rename,
+     from a read model built from the copy (swamp-club#6482);
   4. remove the commits it folds, **recording the txnIds of the commits it
      removes** in `compacted_txns`, as a fold does;
   5. move the copy's compaction point to just below its oldest commit not yet
@@ -5439,9 +6190,13 @@ or below that seq. **There's no local fold and no local partition rebuild.**
     partition's history, so even a replay of them over the base would be
     idempotent; the filter saves the work.
 - **The compaction point** moves only past commits that are in the base, so a
-  fresh read model loads the base and replays what follows it. An install never
-  folds a commit the live read model has not applied, so the point never passes
-  the live read model and never forces it to reload the base.
+  fresh read model loads the base and replays what follows it. While another
+  partition's older commit holds the point at 0, the feed refuses nothing, and a
+  member's read model, which allows for commits serve left out, would build
+  without the folded ones. So a read model at cursor 0 looks for a partition
+  folded past what it applied and loads the base for one (swamp-club#6483). An
+  install never folds a commit the live read model has not applied, so the point
+  never passes the live read model and never forces it to reload the base.
 - **Refusals that fall back to the full base load:**
   - a touched chunk's `chunk_partitions` counts sum above its `chunk_refs`
     (they may sum below it: an index row can be missing and fails closed);
@@ -5464,14 +6219,39 @@ or below that seq. **There's no local fold and no local partition rebuild.**
   - A behind copy's read model applies the difference by name, using targeted
     recovery's restore and catalog steps scoped to the reinstalled partitions.
 - **When it runs:**
-  - **A caught-up copy:** in the success teardown, after the datastore sync
-    and before the datastores close. It is capped at 1 s, installs only, and
-    is skipped when another process holds the copy's writer lock, so it is not
-    the unbounded exit fold the exit path once ran. One partition per
-    transaction; the budget stops it only between partitions, and it never
-    starts a partition whose estimated cost exceeds what is left. It runs
-    when the copy holds at least 2,500 foldable commits (above their
-    partition's compacted seq) and serve names `base-difference`.
+  - **A caught-up copy:** in the success teardown, after the datastore sync and
+    before the datastores close. It is capped at 1 s, installs only, and is
+    skipped when another process holds the copy's writer lock, so it is not the
+    unbounded exit fold the exit path once ran. Against a serve that names
+    `base-partitions`, the whole (small) partitions are read many to a request
+    and installed in one transaction per batch: each partition is prepared (its
+    checks and rebuild) before the transaction, then all are applied in it, so
+    the writer section never spans the read. A first batch of 4 measures the
+    cost; each later batch holds what the budget left fits at that cost. A batch
+    whose install fails rolls back whole, and its partitions are installed one
+    at a time from the same reads, so a partition whose install is refused is
+    refused alone and the batch is not read again. A batch read serve refuses
+    hands its partitions to one at a time in the same command, and the copy
+    records the refusal, so the next command reads one at a time from the
+    start: a refusal that spent the budget would otherwise defer the backlog at
+    every command. A serve that refused once is batched again the command
+    after. One partition at a time fit 3–4 into the 1 s budget on r8 (a read of
+    about 200 ms and an install of about 130 ms each), leaving about 970 of a
+    fold's partitions deferred, so every command paid the whole second. Batched, r8's near member drained a
+    218-partition backlog at 4 a command (about 125 ms a partition in the batch
+    read and again in the batch install, against about 1 ms locally at 80 k
+    commits, M), then followed each later fold within a command and was idle in
+    between (follow p50 922 → 4 ms). Spans split that per-partition cost: the
+    copy's `follow.prepare`, `follow.begin` (the wait for its write lock) and
+    `follow.apply` under `follow.install_batch`, and serve's
+    `swamp.serve.datastore.base_partitions` with its store reads (`store_ms`)
+    apart from judging access (`judge_ms`). Otherwise one partition per
+    transaction; the budget stops it only between partitions (or batches), and
+    it never starts one whose estimated cost exceeds what is left. Following
+    stays at the command's end: the CLI has no window after its exit, and a
+    detached follower would hold the copy's writer lock while the next command
+    waits for it. It runs when the copy holds at least 2,500 foldable commits
+    (above their partition's compacted seq) and serve names `base-difference`.
   - An active member has about 100-160 partitions an hour (M), and about 750
     changed rows an hour per hot partition (M: distinct keys over 5 h). That's
     tens of ms (I).
@@ -5484,25 +6264,81 @@ or below that seq. **There's no local fold and no local partition rebuild.**
     into the copy's staging tables, at command tails within their budget and
     resumed by the next command from a stored page marker. Once staged, it is
     swapped in by one set-based transaction, so no reader sees half of it,
-    and only when the swap's estimated cost fits the budget left (160 k rows
-    swapped in about 165 ms locally, M; the estimate pads that about three
-    times for slower disks). A complete staging swaps first, before any other
-    install, so it gets the whole budget. One partition is staged at a time;
+    and only when the swap's estimated cost fits the budget left
+    (`SWAP_MS_PER_ROW`, measured on r8: a 7,044-row swap of a real copy took
+    about 100 ms locally once its file rows were indexed, and r8 runs about
+    five times slower). A complete staging whose swap no budget fits, under the
+    row cap below, swaps anyway as the first work of a command given a whole
+    budget (a command's first followed copy gets the whole of it): such a swap is not budget-bounded once started, and its span is
+    the one follow span allowed past about 1.5 s. A staging under way, complete or not, goes first,
+    before any read, so reads cannot spend the budget it needs: r8's far member
+    showed a staging left until after the reads never got a page. While other
+    partitions wait, an incomplete staging's pages leave half the budget to
+    them, since a fold of the staged partition restarts it and could otherwise
+    take every budget; a complete staging's swap gets the whole budget. One
+    partition is staged at a time;
     serve moving to a new seq mid-staging starts it over, and a swap that is
     refused clears its staging so it never blocks the next partition.
   - **A difference that cannot be installed at a tail** (serve has forgotten
     its removals, or it is too large for a whole 1 s budget, by serve's 413,
     by its size, by the reply's byte limit, or by a read that had most of a
     budget and still did not arrive) is staged and swapped in whole instead,
-    never deferred for good. A passing failure to read a difference (a 5xx, a
-    reset) is refused for that command only and keeps the difference path.
-  - **A staging page that fails with most of a budget still left** halves its
+    never deferred for good. Its staging starts in the same command, and its
+    first page is fetched even when the read that found it spent the budget:
+    left for a later command, the same read would spend that budget again. A
+    passing failure to read a difference (a 5xx, a reset) is refused for that
+    command only and keeps the difference path.
+  - **A read already paid for is installed**, even past what the budget has
+    left, when its install fits one whole budget; the next partition then waits.
+    Dropped, the same read would be repeated by every command: on r8 a far
+    member spent about 1 s a command for an hour that way, reading the same hot
+    differences (about 430 ms each) and installing none. So a command overruns
+    its budget by about one install or one staging page, and **every command
+    with a backlog either moves it on (an install, a staged page, a swap or a
+    refusal) or asks serve nothing.** Each read's cost, used or not, raises the
+    cost the command expects of the next, so no read starts that the budget left
+    cannot pay.
+  - **Per-partition cost is index lookups, not scans** (swamp-club#5460). r8's
+    stores hold about 820 k file rows; every per-partition base read and install
+    looked a partition's files up by owner with no index on it, a walk of every
+    file row (43–50 ms a query locally, about 120 ms a partition on r8).
+    `base_files_by_owner (owner, namespace, record_key)` answers it in
+    microseconds. Without statistics, which a store never has, SQLite keeps the
+    primary key over the new index, so the owner queries say `+namespace`, and a
+    test asserts each plan. The index is outside the migrations, as the run-tail
+    index is, so `user_version` does not change and older binaries open and
+    maintain it. It is never built at open: a large store takes seconds (about
+    3.4 s cold locally). serve builds it once before `leadership.start`, after
+    the boot hold, and a member's follow builds it once per existing copy on the
+    first command with partitions to install, which defers its work
+    (`indexing`): a one-time cost per copy after the upgrade, outside the 1.5 s
+    follow bar. Both build in a Worker on a connection of their own while the
+    store's queue is held, so the event loop keeps renewing leases and the
+    process's own writes wait in the queue rather than on SQLite's busy timeout.
+    The Worker's connection turns auto-checkpoint off, as every connection to a
+    replicated store must, and opens under the commits.db gate, held shared from
+    the main thread for the Worker's life. A failed build leaves a marker beside
+    `commits.db`, so later commands leave the index alone for an hour rather
+    than each paying for a failing build; a store closed under the build leaves
+    none. A file that replaces a store by rename carries the index or leaves it
+    to the next build: a fresh copy's base load stages into a file created with
+    it (about 0.7 s more per 810 k file rows locally, what building it
+    afterwards costs, spread across the load's pages), and a restore takes the
+    replica's, which has it once the leader has built it; a serve whose restore
+    predates that builds it at its next start. Every query is correct without
+    the index, at today's cost. An install also moves the compaction point by
+    searching unfolded commits only above it, since none lies at or below it;
+    the unbounded search walked every history-only commit (about 400 ms cold on
+    a real copy).
+  - **A staging page that fails with at least half of a full 1 s budget** (a
+    small leftover budget's end says nothing about the page) halves its
     page size for the next command (down to 50 entries), remembered per
     partition until it is swapped in; a page cut short by the end of a budget
     keeps its size. **Serve refusing a page** (a 4xx, such as a token from
     before a takeover) clears the staging, which starts over.
-  - **A staged partition whose swap no single budget could fit** (above about
-    330 k rows at the padded estimate) is refused, its staging cleared, and the
+  - **A staged partition above the swap row cap** (`MAX_SWAP_ROWS`, about
+    333 k rows; a cap of rows, not of the estimate, so an accurate estimate
+    does not park smaller partitions) is refused, its staging cleared, and the
     partition marked to wait for the copy's next full base load. That load
     records it as serve-sourced, after which it follows by difference, and the
     mark goes with the rest of the copy's content. The next hot partition is
@@ -5625,9 +6461,21 @@ or below that seq. **There's no local fold and no local partition rebuild.**
      them.
 
   The read model writes every file eagerly today, and readers open files from
-  disk, so lazy files would be a new mechanism. Lazy files, or a join base cut
-  at serve's head, are decided only once a phase breakdown of joining is
-  measured.
+  disk, so lazy files would be a new mechanism.
+
+- **Measured breakdown of joining** (r8 team c, a fresh member's first `data
+  list`): 75 s near and 100 s far, in two serial phases.
+  - **The copy's catch-up: 26 s near, 52 s far.**
+    - Paging serve's base: 80 pages of 5,000 entries.
+    - The feed: 2,507 commits.
+    - The local install: about 13 s.
+  - **The read model: 49 s, near or far.**
+    - `load_base`: 36 s. That is staging, a 12 s net plan that exists only
+      because of the tail, and about 39 k file writes.
+    - The tail's replay: 14 s.
+  - Only paging depends on distance, and the tail overwrites half the base's
+    file writes. **A join base cut at serve's head** is the answer: see
+    **Team mode: joining from a head base**.
 
 #### Compatibility
 
@@ -5690,8 +6538,8 @@ Two neighbours complete the picture:
   that chunks land before commits.
 
 Serve's tamper-evident audit log is not in `audit/` either. `StoreSink`
-writes `events/<date>/<uuid>.jsonl` objects to a control-plane store: a
-dedicated audit datastore's store at `audit/<target>/`, or the main
+writes `events/<date>/<sequence>-<uuid>.jsonl` objects to a control-plane
+store: a dedicated audit datastore's store at `audit/<target>/`, or the main
 datastore's at `_audit/<target>/`. Control-plane keys are already outside the
 commit log, and `audit-wal` is always-local.
 
@@ -5882,36 +6730,148 @@ direct `createCatalogStore` caller reads it, the query service never backfills
 it from disk, and repositories still write through to it, so an operation
 reads what it saved before its root commits.
 
-**One writer per datastore.** The writer lease (`v3_writer_lock.ts`, over
-`writer_lease.ts`; see **v3 writer lease**) is taken once per process and
-reference-counted across that process's roots. It replaced Phase 3's
-`FileLock` at `<datastore>/_control/writer.lock` (swamp-club#3359). A writing
-CLI command (`requireInitializedRepo`, `requireInitializedRepoUnlocked`) joins
-the hold before it takes any other lock and keeps it until teardown; serve
-holds it from start-up to shutdown. Another process that cannot take it within
+**One commit section at a time.** The writer lease (`v3_writer_lock.ts`, over
+`writer_lease.ts`; see **v3 writer lease**) admits one holder at a time, and
+within a process it is reference-counted across that process's roots and
+sections. It replaced Phase 3's `FileLock` at `<datastore>/_control/writer.lock`
+(swamp-club#3359). Another process that cannot take it within
 `SWAMP_LOCK_TIMEOUT_MS` is refused with `V3WriterBusyError`, which names the
-holder and, when that is serve, says to run the command through serve. So a
-CLI write against a repository whose serve is running is refused on v3, unlike
-v2. Read-only commands take it only to recover a checkout whose writer
-ended without tearing down, without waiting, and release it before they read
-(see **Interrupted runs**); a root that stages nothing (a dry-run `data gc`)
-commits nothing and needs no lease. The writer also records
-which checkout it writes (`_control/writer.checkout.json`), with its process
-identity and its fence; a reader in that same checkout does not catch up
-while the writer runs, because the writer's files there are newer than its
-last commit and replaying older commits over them would undo its work. The
+holder and, when that is serve, says to run the command through serve
+(`--server <url>`). So a CLI write against a repository whose serve is running
+is refused on v3, unlike v2. A local filesystem writer's first section does not
+wait that long for serve: after `SERVE_HELD_GRACE_MS` (2 s) it is refused as
+soon as it has seen serve renew the lease, which serve does every 5 s. A renewal
+is the proof that serve stays, on this host or another; a serve that crashed or
+was stopped never renews, so its lease is waited for and taken over as before.
+Later sections keep the whole wait, since refusing one drops work the command
+has done, and so does a command with `SWAMP_LOCK_TIMEOUT_MS` set. An unqueued
+wait logs who it waits for after 1 s, then every 10 s. How long a writer holds
+the lease depends on who it is:
+
+- *A local filesystem writer holds it only to commit.* A writing CLI command
+  (`requireInitializedRepo`, `requireInitializedRepoUnlocked`) on a
+  filesystem v3 datastore does not hold the lease across the command. Its
+  per-behavior and global locks are file locks at the shared datastore path,
+  so they already
+  order every writer of that datastore, in every checkout, as on v2; the
+  lease only has to serialise appends. Each commit-log append runs in a
+  **commit section**: take the lease, check the datastore's owner, read the
+  fence (the unit stamps the fence the section holds, not one it captured
+  when it opened), prepare the commit in the outbox, append, settle and apply
+  it to the read model, release. Staging (chunks stored, files written into
+  the checkout) happens outside the lease, so a slow method or a slow step
+  holds no lease and an unrelated command commits between its sections.
+  Lock order is the behavior and global locks, then the lease; nothing waits
+  on a behavior or global lock inside a section, so the two cannot deadlock.
+  Concurrent sections of one process join one hold, and its renewal runs only
+  while a section is open. A parent and the child process it runs need no
+  lease hand-off: the parent holds no lease while the child runs, and the
+  child joins the parent's behavior locks as before
+  (`SWAMP_LOCK_HOLDER_TOKENS`).
+- *Everyone else keeps the whole-command hold.* Serve holds the lease from
+  start-up to shutdown. A writer of a bucket datastore (S3, GCS), a
+  replicating copy, a team follower, a serve-upstream copy and a claim of the
+  datastore join the hold before they take any other lock and keep it until
+  teardown, as before. A bucket datastore's per-behavior locks live under
+  each machine's local root, so they order only that machine's processes;
+  only the lease spans machines, and it must therefore cover the whole
+  command. Concurrent writers of a bucket datastore go through serve.
+
+The first section of a process recovers what an interrupted writer left (the
+outbox, then the checkout; see **Interrupted runs**) and writes this process's
+writer marker before anything is staged. A live writer of a swamp from before
+the lease (Phase 3's lock) refuses a sectioned writer outright.
+
+**Clean release.** A section releases the lease *clean* only when the outbox
+holds no unsettled entry once its commit is settled or discarded; a section
+that throws, or leaves an entry, releases it unclean, and so does a joined
+hold one of whose sections did. The release record carries the flag
+(`released-<n>` with `clean`), and a release from a swamp before it, a forced
+release, an expiry or a crash counts as unclean. A take after a clean release
+runs no outbox recovery, since the outbox has nothing of its predecessor's to
+land; a take after an unclean, expired or forced one recovers the outbox as
+before (**v3 commit outbox**). This keeps recovery off the per-commit path
+without leaving a dead section's entry unrecovered.
+
+**Teardown section.** A sectioned writer's teardown work that needs the lease
+(compaction, the recovery of work the command dropped) runs in one more
+section. It waits for the lease, up to the lock timeout, only when this
+process dropped work to recover; otherwise it only tries the lease to
+compact, and skips compaction when another writer holds it, since that
+writer's exit compacts as well. Dropped work the busy lease kept it from
+recovering stays for the next command (**Dropped work**).
+
+**Catch-up under a lock.** Between this writer's sections other processes
+commit. A local writer therefore catches up once it holds a lock, before the
+work under that lock reads anything: a behavior lock catches up that
+behavior's partition (a lock named for a behavior rather than its id guards
+no partition and catches nothing up), and the workflow run lock and the
+datastore's global lock catch the checkout up, so a read-modify-write under
+any of them (a run's resume and cancel, a structural command) sees every
+commit made before the lock was granted.
+
+**Commit before release** (swamp-club#6300)**.** That catch-up is only as good
+as what the last holder committed, and a workflow run's checkpoints are paced
+(**Unit of work**, decision 6). So a step's writes are committed before its
+behavior's lock goes, on the CLI (`commitsInSections`) as on serve
+(`commitBeforeRelease`) and under a lease. Without it the next holder could
+read an older latest, two checkouts could allocate one version, and commits
+could land out of version order.
+
+- *The lock outlives a commit that fails.* The step's checkpoint is judged on
+  its own behavior's partition only (`settlementOf`). While the root still
+  holds changes of it, the lock is kept, renewed, and released by the root
+  once they are committed or dropped, at the latest when it ends. The run's
+  later checkpoints retry them, and so does a step of the same run waiting for
+  that lock. Other runs of the behavior wait, up to their lock timeout.
+- *A refusal fails the step*, since its writes are dropped, and frees the lock.
+- *A nested run's commit carries its caller's writes.* A checkpoint commits
+  everything the root has staged, so it includes what the calling method and
+  sibling steps have written so far.
+- *A late save never lowers latest.* A write that takes no behavior lock (a
+  read method's) can still commit after a newer version. Its `data.save` or
+  `data.append` then lands without its latest marker when the partition holds
+  a greater live version. Removals and renames lower the marker on purpose and
+  pass, and a migration carries v2's markers unchanged.
+
+**Checkout protection.** A writer's files in its checkout are newer than its
+last commit, so a catch-up in that checkout must not replay older commits over
+them. A whole-command hold records which checkout it writes
+(`_control/writer.checkout.json`), with its process identity and its fence; a
+reader in that same checkout does not catch up while that writer runs. The
 sidecar is written when a hold takes its fence (the first hold, and serve's
-retake of a lost one), never by a join for the same checkout, and removed
-at close only while it
-still names this process's fence. It protects its writer while the
-sidecar's fence is the lease's highest (a force-released one included,
-since `commits.db` takes the released holder's commits until a new writer
-raises its fence), judged by **Writer liveness** below: a writer judged gone
-writes nothing, whatever its TTL says; one judged alive is protected
+retake of a lost one), never by a join for the same checkout, and removed at
+close only while it still names this process's fence. It protects its writer
+while the sidecar's fence is the lease's highest (a force-released one
+included, since `commits.db` takes the released holder's commits until a new
+writer raises its fence), judged by **Writer liveness** below: a writer judged
+gone writes nothing, whatever its TTL says; one judged alive is protected
 whatever its TTL says; one this process cannot judge is protected until a
-higher fence fences it. `swamp datastore lock
+higher fence fences it. A sectioned writer, which holds the lease only
+briefly, writes no sidecar and does not stop a catch-up in its checkout.
+It is protected by its own marker and touched-scope journal instead (see
+**Interrupted runs**): a catch-up materialises every committed change except
+the files and catalog rows under a scope a live other writer has journaled,
+whose read-model index it still updates. That writer's own commit, or its
+recovery if it dies, settles those files. Its behavior locks guarantee that
+only it writes under its behaviors, so a skipped key is its own.
+
+One checkout shared by concurrent writers in different containers, pid
+namespaces or hosts is not supported without serve. A writer cannot judge
+whether a marker from another namespace or host names a live process, so
+recovery judges it by the lease alone, and with sections the lease is free
+between a live writer's commits: such a recovery may repair a live writer's
+journaled scopes. Writers in separate checkouts of one filesystem datastore
+are unaffected; for writers sharing one checkout across namespaces or hosts,
+run swamp serve and send their commands through it.
+
+`swamp datastore lock
 status|release --force` act on the writer lease on v3, and on Phase 3's lock
-while a swamp from before the lease still holds it. A read-only context stages nothing: any change
+while a swamp from before the lease still holds it. Read-only commands take
+the lease only to recover a checkout whose writer ended without tearing down,
+without waiting, and release it before they read (see **Interrupted runs**);
+a root that stages nothing (a dry-run `data gc`) commits nothing and needs no
+lease. A read-only context stages nothing: any change
 staged through it is refused (`ReadOnlyV3WriteError`), so a read-only command
 that writes fails in tests rather than committing without the lock.
 
@@ -5938,7 +6898,9 @@ or a module graph must load afresh (the command routes test).
 repository context: `v3_repo_context.ts`. It opens one handle per checkout and
 datastore per process (`openV3Datastore`: commit store, chunk store, read
 model, catalog), catches the read model up whenever a context opens, and
-`closeV3Datastores` closes it at CLI teardown and after serve stops.
+`closeV3Datastores` closes it at CLI teardown and after serve stops. The
+handle owns the catalog: serve leaves it open on v3 (`closeServeCatalog`), since
+the teardown still writes to it before closing it.
 
 - `createRepositoryContext` takes a `commitLog` factory on v3. It gives the
   context a hook of its own, marks it `requireUnit` before any repository can
@@ -5976,7 +6938,9 @@ model, catalog), catches the read model up whenever a context opens, and
 - The managed extension lockfile is committed as a typed `lockfile.write` put
   in `config--lockfile--upstream_extensions` at its transaction root's
   checkpoint (`v3_lockfile_sync.ts`), in the CLI and serve, under the global
-  lock as on v2. Managed config whose `directories` or `exclude` leave
+  lock as on v2. When serve refuses it as `forbidden`, the root discards the
+  staged put rather than sending it again at its end, and the transaction drops
+  the change. Managed config whose `directories` or `exclude` leave
   `config` out is refused when a context opens: nothing in it would be
   committed.
 
@@ -6027,6 +6991,14 @@ path under the config base, so a later save of it stages the same key.
   A file with a config-tier copy at its path is skipped before it is parsed
   or the commit log read, whatever bytes an edit has since given that copy,
   so a repo adopted long ago pays one `lstat` per file.
+- **A name serve does not show the member is left out** (`not-shown`,
+  swamp-club#6579). A checkout written through serve asks serve for the
+  partition before it commits a file into it, one request per file without a
+  tier copy. A `404` may hide a definition the team already has, so nothing is
+  sent. Writing commands say nothing of it; `datastore status` lists the file
+  (`configNotShown`) with the grant that would show the name.
+  With serve unreachable the question goes unanswered: the command goes offline
+  by the hold's rule, and adoption is left to a later one.
 - **Files follow the commit.** Adoption stages its puts in a root of its own
   and writes the config-tier files only once that root has committed, so a
   tier copy always means a committed name (a copy placed there by hand
@@ -6034,6 +7006,14 @@ path under the config base, so a later save of it stages the same key.
   and any partition that did commit reaches the checkout at its next
   catch-up, as another checkout's commits do (for serve, at its next
   start).
+- **A held name leaves only its own file out** (swamp-club#6580). A file whose
+  name another behavior already has is skipped as `name-held`, when the plan
+  finds it and when another checkout takes the name before the commit. The rest
+  is adopted, and `config migrate` still exits 0. The report names the holder
+  only when this checkout's own copy shows it, and says how to take the name
+  over. An ordinary command warns when the set of such files changes
+  (`.swamp/held-config-names.json` keeps the last one), not each time. Any other
+  refusal still stops adoption with no tier copy written.
 - **Stale writes are refused.** A checkout whose view of the commit log is
   stale creates a key that exists, and its `absent` precondition refuses the
   commit (`ConfigAdoptionRefusedError`, a `UserError` saying to run the
@@ -6117,8 +7097,22 @@ v2 datastore it reports that chunk GC applies only to v3. A writing CLI
 command compacts by `DEFAULT_COMPACTION_POLICY` at teardown, while it still
 holds the lock. Serve, which holds the lock for its lifetime so the CLI's
 `datastore gc` cannot run beside it, compacts and then sweeps chunks every
-hour (`V3MaintenanceTimer`). `datastore status` reports the format
-and the commit log (commits stored, compacted through). `doctor datastores`
+hour (`V3MaintenanceTimer`). A team follower's timer does neither: it only
+syncs the files its read model wrote. `datastore status` reports the format
+and the commit log (commits stored, compacted through, and the head cursor:
+the larger of the compaction point and the commits table's `sqlite_sequence`,
+which outlives a truncation, so it never decreases within one store file; only
+a restore that installs a replica's file can lower it). `datastore log` lists
+commits as `CommitLogEntry` values (`commit_log_entry.ts`: cursor, time,
+principal, writer host, partition kind, `commitEffectOf` effect, subject, at
+most 20 keys) from the storage `.swamp.yaml` names, never a serve-bound copy
+(its serve-upstream entry does not apply; the repository context makes a bucket copy current first);
+`--since` pages the change feed, the head is read after the page, and
+a cursor below the compaction point is refused naming the point.
+Control plane files are not commits and are not listed. Serve answers the
+same query as `datastore.log` (admin on `access:*`; a follower forwards it to
+the leader, whose log is whole), which `datastore log --server` sends; only the
+flag routes it there. `doctor datastores`
 checks a v3 checkout; its `--repair` is refused on v3 for now, since its
 repairs are v2's and take no writer lock. The one v3 repair is restoring a
 lost format marker, reached only after the format guard refused the
@@ -6189,10 +7183,15 @@ leave every checkout with the same records.
 - *No teardown.* A SIGKILL, a crash, or a second signal (which exits at once
   with 130, `registerShutdownHandler`'s `forceExitOnRepeat`) ends the process
   with units that never commit, so the checkout keeps files and catalog rows
-  no commit names. The first writing context of a process writes
-  `_read_model_v3/writer.json` (host, pid, a per-process token, and a start floored to the second
-  less two seconds), and teardown removes it after every unit has ended, so a
-  marker that outlives its process means the process ended without teardown.
+  no commit names. The first writing context of a process writes its own
+  marker, `_read_model_v3/writers/<token>.json` (host, pid, the per-process
+  writer token, and a start floored to the second less two seconds), and
+  teardown removes it after every unit has ended, so a marker that outlives
+  its process means the process ended without teardown. Since writers in one
+  checkout now run side by side (**One commit section at a time**), there is
+  one marker per writing process; the older single marker,
+  `_read_model_v3/writer.json`, is still read, so a marker an older swamp left
+  is judged and recovered by the same rules.
   A signal that arrives after a command disposed its shutdown handler, and
   the hook-mode and worker exec-dispatch paths, which skip teardown, take this
   path too. The marker is written durably (swamp-club#3617: file and
@@ -6203,17 +7202,52 @@ leave every checkout with the same records.
   mtime the recovery sweeps from the epoch: every unowned file in the
   materialised directories is removed, not only recent ones. It runs only
   under the lease, as for any writer that cannot be judged.
-- *Recovery removes, it does not commit.* The run never completed, so its
-  leftovers are removed rather than committed as recovered outputs, and the
-  checkouts agree without the user doing anything: detection alone would
-  leave them disagreeing. A workflow run is kept all the same
+- *Recovery commits what was finished and removes the rest.* A data write
+  whose `await` returned may have been read by another process of the
+  checkout, so its version is never taken back or its number given to other
+  content. As a unit stages a version it has finished writing, it records the
+  version in `catalog_finished_writes`, beside `catalog_touched`. The row is
+  written with `synchronous=OFF`: a killed process loses none, and a power cut
+  can only leave recovery to remove the version. Commits keep their number and
+  their timing. After the outbox recovery and before anything is removed, a
+  recovery that holds the lease commits the dead writer's recorded versions
+  (`finished_write_recovery.ts`), one commit per data name, so a refusal takes
+  no other name with it. Their definition needs nothing here: a new
+  auto-definition committed before them. It leaves out a version at or below
+  the committed high-water mark (it was committed at a checkpoint, and may
+  have been deleted since, or its number was taken) and one whose files are
+  gone or do not match their metadata. It takes each behavior's own lock
+  first, on a serve member
+  the lease at serve, so it neither takes a number a live run has picked nor
+  is refused under the dead command's lease. A lock that is held defers the
+  whole marker to a later command. A read-only command does this too, when the
+  lease is free: it never waits for it. On a replicated datastore it makes its
+  copy current under the lease, starts replication, commits, and confirms the
+  replica, all within one sync deadline, and gives the lease back before the
+  command reads (`landFinishedOnReplica`). The recorded versions and the dead
+  writer's marker go only once the replica confirmed, so a read that is cut
+  off, or refused by the storage, leaves both for the next command, which
+  confirms again even when nothing is left to commit. If another checkout
+  writes before that, its restore can drop the unconfirmed commit, as for any
+  writer. The first confirm after such a write carries the whole copy. A
+  read-only command commits nothing on a serve member, where it would commit
+  under its reader's own token, on a node of a serve team, where taking the
+  lease would move the lead, or on a claimed datastore: there the files, which
+  this checkout still reads, wait for the next writing command.
+  Everything else an unfinished run left is removed, so the checkouts agree
+  without the user doing anything: a delete or rename no commit names is
+  undone, and so is an append to a version already committed. A rename undone
+  this way takes with it a version that was never committed under either name.
+  A serve that restarts as a follower removes its killed predecessor's
+  finished versions too: it may commit nothing, and the leader may have used
+  their numbers since. A workflow run is kept all the same
   (swamp-club#3587): it checkpoints as it saves its record (decision 6 of
   "v3 domain model"), so its record and its completed steps' data are
   committed within about two seconds of each save, and the replay puts
   them back. The run
   comes back at its last checkpoint, `running`, with the step that was
-  running still `running`; only what it wrote after that checkpoint is
-  removed. `workflow recover`, `run doctor --fix` and serve's boot reaper
+  running still `running`; of what it wrote after that checkpoint, only the
+  data versions it finished are kept. `workflow recover`, `run doctor --fix` and serve's boot reaper
   then settle it from the run tracker as on v2, and commit the
   `interrupted` record, so every checkout sees it. A run whose last save
   no checkpoint committed, because the root failed to commit at the end,
@@ -6225,7 +7259,10 @@ leave every checkout with the same records.
   under another token, as a restarted container's predecessor does), or a
   writer this process cannot judge (another host, pid namespace or boot, or
   a marker from before swamp-club#3564) once the lease is free, expired, or
-  held by this process: a writer writes only while it holds the lease. A
+  held by this process: a whole-command writer writes only while it holds
+  the lease. A sectioned writer stages between its sections, so this rule
+  cannot protect one in another namespace or on another host, which is why
+  such a shared checkout needs serve (**One commit section at a time**). A
   team follower recovers before it follows when the marker names a process
   this host judges gone, its own killed predecessor
   (`recoverOwnPredecessor`): only serve writes a claimed checkout and that
@@ -6341,6 +7378,31 @@ leave every checkout with the same records.
   writer changed. A targeted recovery that finishes forgets the touched
   scopes it read; a full rebuild forgets them all.
 
+  **Before replaying, recovery warms the files it will read at random
+  (swamp-club#4899).** The history read and the re-projection walk the
+  checkout's `commits.db`, the read-model state and the catalog B-tree by
+  B-tree; on a cold page cache every page is a separate disk read, which on a
+  558 MB datastore made both phases roughly twice their warm time. So whenever
+  an interrupted writer is recovered (serve's boot after a crash, a follower's
+  own predecessor, or a command after a crash), `prewarmForRecovery` first
+  reads those files sequentially, in that order, in awaited 1 MiB chunks. It
+  is bounded three ways: a byte budget of a quarter of the host's available
+  memory (none at all when that cannot be read), stopping partway through a
+  file once spent; a 10 s deadline; and the recovery's abort signal. Files are
+  opened read-only, never locked, read only as far as their size when opened,
+  and skipped when missing; any failure is logged at debug and recovery goes
+  on. It never runs on a clean writer hold. Its span
+  (`swamp.datastore.v3.recover.prewarm`) records the bytes read, files,
+  budget, and whether the budget or the deadline stopped it.
+
+  Opening the stores is traced too (`swamp.datastore.v3.open.commit_store`,
+  `.catalog`, `.read_model`, and `swamp.datastore.v3.recover_and_mark` with
+  its steps), because the open itself can be slow: the commit store's
+  schema 13 → 14 migration adds a column to five STRICT base tables, and
+  SQLite verifies a STRICT table's rows when a column is added. On a large
+  cold store that check reads the base tables once, tens of seconds on the
+  main thread, on the first open after upgrading past that migration.
+
   The full rebuild: under the read model's lock, recovery deletes the
   catalog rows of the data commits carry, keeping the rows of data the
   datastore's `directories` or `exclude` keep local, which no replay could
@@ -6358,6 +7420,32 @@ leave every checkout with the same records.
   It records that a rebuild is in progress once it has cleared and reset,
   so a rebuild a signal stopped resumes from its cursor on the next command
   instead of clearing again; the marker stays until a recovery finishes.
+  Every step of a full rebuild keeps its place durably, so a rebuild longer
+  than a command's time limit finishes across successive capped commands
+  rather than starting again each time (swamp-club#5234):
+  - the compacted base's staging keeps its base point and page cursor in
+    the same transaction as each staged batch, and is redone only when the
+    base point has changed;
+  - base removals, writes, files owed lazily and files that cannot be read are
+    marked done for the base point and this boot (an earlier boot's unsynced
+    work is redone), each owed file's debt and each unreadable file's record
+    saved before its mark; a reset of the state drops an unreadable file's
+    mark with its record; a killed command runs no
+    cleanup, so marks are saved every second as well as every 256 files, and
+    the base is fetched and written 1,000 files at a time;
+  - the catalog keeps how many names it has applied, each group committed
+    before its place, and a reset of the state drops that place with the
+    catalog it cleared;
+  - the sweep walks in name order, removes as it goes and keeps the last
+    directory it finished once its removals are durable; whether a file is
+    unowned turns on its own spellings alone, so the order changes nothing.
+
+  The places live in state tables added by one migration (schema 13), so an
+  older swamp refuses a migrated state with its usual "upgrade swamp", as for
+  every state migration. The rebuild records why it began (the targeted
+  recovery's fallback and its message), warns once with that reason, and
+  keeps it across the commands that resume it. While it runs it logs each
+  phase as it starts and how far it has got at most every 10 s.
   It says on stderr, in log mode and silenced by `-q`, that it is
   recovering work an interrupted command left in this checkout, so the
   seconds it takes on a populated checkout never look like a hang
@@ -6389,10 +7477,59 @@ leave every checkout with the same records.
   cannot remove, say) fails each writing command with a `UserError` naming
   the marker, which a user deletes to keep the checkout's files as they are.
   A marker from another host, or one naming a process that is still
-  running, is left in place: a writing command keeps it rather than writing
-  its own, since its start already covers that command's writes. Serve keeps
+  running, is left in place; a writing command writes its own beside it.
+  Serve keeps
   its marker when its shutdown drain leaves runs past the abort grace
   (`keepV3WriterMarkers`).
+- *Recovery is per writer.* Each `catalog_touched` row carries the token of
+  the writer that journaled it, so a unit's scopes are keyed by writer, unit,
+  namespace and scope, and a clean teardown forgets only its own writer's
+  rows. Under `recovery.lock`, recovery judges each marker by **Writer
+  liveness** and repairs only the scopes of writers judged gone; the
+  journaled scopes of a live writer, and of one it cannot judge, are kept
+  and never restored over. While a live writer is in the checkout, recovery
+  never runs the full rebuild or a whole-checkout walk, either of which
+  would touch that writer's uncommitted files: where the targeted recovery
+  would fall back to one (a dead marker with no journal, an older swamp's
+  marker, a fallback reason below), it waits for the live writers to end
+  and runs then. A read-only command that finds this leaves the recovery to
+  a later command.
+- *A writer that ended is not waited on, and its queued writes stay
+  (swamp-club#5316).* A command that ends with writes queued offline keeps
+  its touched scopes until its outbox entries land, and it has no marker any
+  more. When recovery can read every outbox entry, it is handed every
+  instance a marker names and the writes still pending: entries marked
+  offline and not abandoned, last change per key in outbox order. A prepared
+  entry is not pending: it may still drop until outbox recovery settles it,
+  and a read-only command recovers before any outbox recovery runs. A row of
+  an instance no marker names has ended and is never waited on; a row with
+  no instance, or of an instance first seen after the markers were judged,
+  is still taken as live, and a dead writer's own rows never are. Within the
+  dead writer's scopes each key is judged in turn: one the read model
+  applied is put back to that, even if a queued write also wrote it; one
+  only a queued write holds keeps the bytes that write will land, read from
+  the entry (a chunked one from the local chunk store); any other is
+  restored or removed as before. The dead writer's walk also checks the
+  queued keys under its scopes, since a queued file it removed is on no disk
+  and in no state. A name it touched is re-projected and its `latest` marker
+  checked whoever wrote it, so the name reads as the read model applied it;
+  the queued overlay below then shows its queued version again, unless that
+  is hidden. A queued name it never touched stays as the offline
+  command left it. Recovery never writes a byte a commit or a queued entry
+  does not hold. A queued file whose chunks are not in this checkout waits
+  (`PendingContentUnavailableError`): every other name is recovered, the
+  marker stays, and the next command tries again. Until then the queued
+  overlay does not run, so other queued names show their applied view. An outbox entry that
+  cannot be read leaves every writer not judged gone waited on, as before.
+- *An older swamp cannot open a newer checkout.* The read-model state's
+  schema version (`_read_model_v3.db`) is raised with the per-writer
+  journal, and an older swamp refuses a newer version ("upgrade swamp"). An
+  older swamp's recovery assumes one writer per checkout and would repair a
+  live sectioned writer's scopes, so mixed versions never share a checkout.
+  Across checkouts they stay safe: an older swamp's whole-command hold keeps
+  the newer swamp's sections out, and a clean section leaves the outbox
+  empty for the older swamp's recovery at take. The step is one-way; the
+  way back is a read-model rebuild.
 - The commit outbox (swamp-club#3490, **v3 commit outbox**) now makes a
   commit that was being appended when the process died durable, and lands it
   before this recovery runs, which then keeps its files. This recovery still
@@ -6425,7 +7562,9 @@ ever replaced it.
   while the lease and copy state are there, whether this process still
   writes the datastore: it holds the writer lease, the lease is current, the
   commit store's fence is not above its own (a takeover the renewal has not
-  noticed yet), and while replicating its copy is current. After compaction
+  noticed yet), and while replicating its copy is current; a sectioned
+  writer decides this inside its teardown section (**One commit section at a
+  time**). After compaction
   and the closing sync, and before the stores close, such a checkout runs
   the **Interrupted runs** recovery from that open time (floored as the
   marker's start is) once no unit of it is open; roots wait while it runs.
@@ -6451,13 +7590,43 @@ ever replaced it.
   live: workflow runs hold model locks per step, not per run, and definition
   partitions take no model lock, so a per-key replay or restore could
   overwrite another live unit's files. Recovering once nothing is open
-  reuses the tested recovery and has no such race.
-- *Serve does not recover while it runs.* Its read handlers open no unit, so
-  a recovery's catalog rebuild would show them an empty or partial catalog.
-  A refused request's files therefore stay in serve's checkout until serve
-  stops, and each dropped version there can skip one data version number
-  (never reuse one); shutdown takes the teardown path above, or keeps the
-  marker for serve's next start.
+  reuses the tested recovery and has no such race. A behavior's data is the
+  exception, below: its lock keeps other writers out.
+- *Dropped data goes back before the behavior's lock does*
+  (swamp-club#6304). Until it did, the next write of the name read the dropped
+  version as its latest and committed data derived from it. When a unit drops
+  work, the paths it wrote are recorded per behavior in
+  `catalog_dropped_writes`, synced, in the catalog database. Every behavior
+  lock `createModelLock` hands out on v3 puts them back (`restoringDropped`,
+  `restoreDroppedWrites`): before it is released, and again right after it is
+  acquired, for what an earlier release could not. Serve's single
+  attempt (`tryAcquireModelLock`) restores once it holds the lock too. The restore holds the lock
+  and a commit section, so no other holder writes the behavior and no commit
+  lands meanwhile. It sets `latest`, then the catalog rows, then removes the
+  dropped files, so a reader in any process resolves a committed version
+  throughout. It never rebuilds the checkout.
+  - *It fails closed.* A restore that fails at release is logged and its rows
+    stay; one that fails after an acquire releases the lock and fails the run
+    with `datastore_dropped_writes_not_restored` before it writes anything.
+  - *Open work is judged by the files.* A read or list run writes without the
+    lock, and a unit's `catalog_touched` rows stay until it ends, long after it
+    committed. So when another open unit recorded the name, every file under it
+    other than the dropped ones is compared with the commits. A difference is
+    uncommitted work: nothing is put back, and the next holder fails with the
+    same code until that run ends. A caller that only tries the lock
+    reads that as busy.
+  - *A commit that may still land keeps its files.* While the outbox holds an
+    entry for the behavior, the rows stay, and the next holder may build on a
+    version whose commit is not confirmed.
+  - *A run does not build on its own refused write.* A unit that already wrote
+    a name again when its first write is refused drops both, and a later write
+    of the name fails with `datastore_write_after_refusal` until the lock's
+    release has put the name back.
+- *The rest still waits for teardown.* Definitions, run records and outputs
+  whose write never reached a commit are put back by the recovery above when
+  the command, or serve, ends. That recovery now also leaves alone what
+  another live process of the checkout recorded: it used to delete the files of
+  that process's open write.
 - *Allocation keeps reading version directories.* Version allocation still
   takes the greatest version directory into account on v3: the `mkdir` claim
   is what keeps two units of one process apart before either commits. Once
@@ -6483,6 +7652,446 @@ second writer, an older binary, every v2 sync path, failed runs and roots
 that throw, read-your-writes, dry-run GC and run-artifact digests. Every v2 suite passes
 unchanged, apart from tests that used format 3 to stand for "a newer format",
 which now use 4.
+
+### Moving a filesystem v2 datastore to v3 (`datastore migrate-v3`)
+
+`swamp datastore migrate-v3` moves a filesystem v2 datastore, with its full
+history, into a new filesystem v3 datastore behind a short write freeze. It is
+opt-in and run by hand: `rehearse`, then `cutover`, then `verify`; `revert`
+switches back.
+
+- **Rehearse** lists the v2 datastore into a manifest (every file moved,
+  excluded with a reason, or refused), builds a complete v3 commit log and
+  chunk store in a staging directory beside the target, and verifies it. v2
+  keeps serving and no v2 lock is taken. Repeat it to bring the copy up to
+  date.
+- **Cut-over** refuses while any other swamp process runs or any v2 lock is
+  held, then holds v2's global lock. Processes are listed with `ps` on Linux
+  and macOS and with PowerShell's `Win32_Process` on Windows, under a timeout;
+  a listing that fails, hangs or cannot see this process refuses. Inside the freeze it lists v2 again,
+  rebuilds, and verifies; any mismatch refuses before anything changes. It
+  then installs the target without its format marker, moves the checkout's v2
+  record files aside (default layout), copies serve's control plane into the
+  target's `_control` under the solo namespace v3 reads, rewrites
+  `.swamp.yaml`, and runs a guard (a second process scan and a re-list). Any
+  change, signal or error rolls back to v2 before the lock is released. The
+  marker is written last, so no swamp opens the target before the guard
+  passes.
+- **Verify** compares the live v3 datastore with v2 as it was frozen. Commits
+  after the switch, and control plane keys written after it, are notes.
+- **Revert** restores the moved v2 records and the saved datastore block.
+  Writes made on v3 after the switch stay in the v3 target. Before anything
+  moves it writes `left-in-v3.json` into the run: each commit after the
+  switch cursor still stored, the count already compacted (`folded`), and the
+  target's carried control plane keys (`isCarriedControlKey`: v3's own leader,
+  lease and writer records are left out) modified after `cutover.at` (unchecked when the
+  cut-over died before recording it: the switching time predates the copy).
+  The list is streamed, and best effort: a failure is reported as
+  `leftInV3Unlisted` and the revert goes ahead. Cut-over prints the switch
+  cursor. A bucket or extension revert writes the same file from the
+  published lineage it restores to count commits, on the refusal as with
+  `--discard-v3-commits`; its control plane keys are compared byte for byte with
+  the run's staged `_control` (what the seed carried), so additions, rewrites
+  and removals all show, and without that copy they are reported unchecked.
+  The writer is `left_in_v3.ts`, shared by both paths.
+
+What moves: every live data version with its metadata and latest marker,
+outputs, workflow runs with their starts and snapshots, evaluated definitions
+and workflows, auto-definitions, the config tier and the lockfile, each staged
+with the change v3's own repository would make. What stays in the checkout,
+where v3 reads it too: secrets, bundles, run logs, the run tracker, repo-local
+stream directories, pulled extensions and caches. A name at the datastore root
+that no rule covers refuses (`classifyV2RootName` in `v2_manifest.ts`, shared
+by the walk and the verifier). v2's version floors become v3 high-water marks,
+so v3 never reuses a deleted version number; a floor in a model that holds no
+data cannot be carried, the rehearsal lists it, and the cut-over refuses until
+`--accept-dropped-floors`. Commit times are the migration's. Run records live in `.swamp/migrate-v3/<run>/`.
+
+A version whose `metadata.yaml` names another name or version than its path
+is excluded whole as `metadata_name_mismatch`, a refusing exclusion: v3 keys a
+version by the name its metadata gives (`pairsWithPut`), so it would land on
+another path's record. v2 damage the verifier tags `v2_index_damage` is
+repaired by `swamp doctor datastores --repair`; with `--salvage`, a removed
+version whose raw survives is first copied to the repository's own
+`.swamp/salvaged-v2-data/<run>/` with a manifest (metadata `unknown`) and its
+number held with the version floor. That stage never moves `latest` off a
+version it would salvage, so it leaves such a name. On a filesystem datastore
+the unreadable versions stage that runs next salvages and rolls it back (see
+[data-query.md](data-query.md#unreadable-versions)); a bucket has no such stage,
+so the name stays unrepaired there. A model salvaged whole keeps only floors,
+which v3 cannot carry, so its cut-over needs `--accept-dropped-floors`.
+
+The verifier reads v2 only through its own repositories and v3 only through its
+commit log and chunk store; a rehearsal also materialises a fresh read model
+from the built log and compares the trees. A file v2's repository hides behind
+another of the same id (a renamed definition) moves byte for byte and is a
+note.
+
+### What a second rename left behind
+
+Until swamp-club#6508, renaming an already renamed name (`old` to `now`, then
+`old` to `copy`) stored a rename marker under `old` whose metadata names `now`,
+and copied a version of `old` that may not be the newest to `copy`.
+
+- **On format 2** the marker blocks `migrate-v3` as `metadata_name_mismatch`.
+- **On format 3** the log also counts that marker as a live version of `now`,
+  because live versions are filed by the name in their metadata. It is a _stray
+  version_: live, with no record under its own key. While it is `now`'s newest
+  version, every checkout's catalog leaves `now` out.
+
+`swamp doctor datastores` finds both in its `rename_markers` check and prints
+the commands that repair them; it changes nothing itself. Only versions that
+could be such a marker are opened (`misnamed_rename_markers.ts`): on format 2
+those the catalog has no row for, on format 3 those recorded without a live
+version of their name. Those and the stray versions come from the read model's
+state (`stray_rename_markers.ts`), never from missing files, which a lazy
+checkout has too. The check opens the checkout first, which catches that state
+up, so a repair shows at once; a checkout that cannot open fails this check
+alone. A format 2 bucket is not checked, since its files may not be
+local; there `migrate-v3` names the marker.
+
+The repair is `swamp data delete <behavior id> <name> --version <n>`, by id
+because the marker holds the name the behavior had when it was written, which
+another behavior may have now. It runs once for the
+marker, so `old` reads as it did before the second rename, and on format 3 once
+for the stray version. `DataDeleteService` accepts a version that is not on disk
+only when `isStrayVersion` finds it live in the log with neither its metadata
+nor its content recorded, so there is nothing it could lose. The tombstones are
+the ones every delete writes, so checkouts on an older swamp follow the repair.
+The copy is reported and never named in a command.
+
+### Which doctor checks run through serve
+
+`swamp doctor datastores` from a team member's checkout, or with `--server`,
+runs in serve's own checkout. Serve gives `doctorDatastores` every check that
+checkout can answer. The two that compare a checkout's cache with its format 2
+bucket, `namespace_contamination` and `unpushed_files`, stay with the CLI.
+
+The reply names each check that applies to the datastore but was not given, as
+`checksNotRun` (`doctor_datastores.ts`). It is shown in log mode, carried in
+JSON, and never fails the command. A reply without the field comes from an older
+serve, and the CLI warns that checks may be missing.
+
+### Freezing a v2 bucket datastore for its move to v3
+
+A bucket's writers run on many machines, so the filesystem freeze's process
+scan and `FileLock` reach too little. `holdBucketFreeze`
+(`datastore_v3/migration/bucket_freeze.ts`, swamp-club#5506) is the
+cross-machine fence for the bucket migration; nothing calls it from the CLI
+yet.
+
+- **Before any lock**, it refuses:
+  - an extension older than `V3_BUCKET_MIN_EXTENSION_VERSION`, or one without
+    the v3 hooks;
+  - another swamp process on this machine (the filesystem freeze's scan);
+  - any fresh v2 serve heartbeat in the control plane, judged by serve's own
+    rule (`serveHeartbeatFresh`) plus a five-minute margin for a serve whose
+    clock runs behind. A store that can't be read refuses too: a running serve
+    is never assumed away. A per-model lock is judged the same way: held until
+    its TTL and the margin have passed.
+- **Then** it takes the v2 global lock, and the namespace's, through
+  `provider.createLock` with a 15-minute TTL in the lock's body, which waiters
+  honour. It refuses, releasing that lock, if any per-model lock the caller
+  names is held.
+- **Then** it refuses a marker it finds already there: another run's
+  `migrating` marker (revert that run first), a `movedTo`, or a format of 3 or
+  more. So two migrators run one after the other never migrate over each
+  other.
+- **Then** it hands the caller the lock's nonce (`onNonce`), so the run record
+  holds it first. Only then does it write a migration marker to
+  `_control/datastore-format`: `{format: 2, minReaderFormat: 1000, writtenBy,
+  migrating: {startedAt, host, nonce}}`, whose nonce is the global lock's.
+  - `minReaderFormat` sits above every reader's formats, so core's guard and
+    each extension's sync gate refuse the datastore for the whole window.
+  - Both parsers ignore the `migrating` field.
+- **`assertHeld(step)`**, before the seed, the switch and the release, refuses
+  unless:
+  - each lock still names this hold (holder, host, pid and nonce);
+  - the marker still carries this nonce;
+  - no v2 serve heartbeat is fresh.
+
+  A check every TTL/6 does the same. The first failure aborts `freeze.signal`,
+  which the reader takes as its signal.
+- **`release()`** puts back exactly the bytes the marker replaced (or deletes
+  it). `release({ marker: "moved", movedTo })` writes the moved marker in its
+  place, under the lock, so v2 goes from migrating to moved without opening.
+  - Either way, a lock goes only while it still names this hold, so a taken
+    lock is never removed from its new holder.
+  - `await using` releases on success, refusal, error and abort.
+
+**The margin.** The S3 and GCS locks, like core's `FileLock`, renew every
+TTL/3. A main thread blocked for about ten minutes can therefore let the lock
+lapse, and the next check turns that into a refusal. So the steps that run under
+the freeze (S3) keep every synchronous step well under ten minutes. Root
+`_control/` writes never take the v2 lock (`coversRootControl: false`), so the
+late-write check (S5) compares the control plane too.
+
+**What stops each v2 writer while the freeze holds.** No write is lost: each is
+refused, can't write, or lands before the switch, where the late-write check
+refuses the switch and leaves v2 the source of truth.
+
+| writer | stopped by |
+|---|---|
+| A guard-bearing CLI or CI job started after the marker | Core's guard (`minReaderFormat` above its formats) and the extension's sync gate (`minReaderFormat` of 3 or more) refuse it before any write. If its marker read fails open, it falls to the next row. |
+| A guard-bearing CLI or CI job already past its guard | It waits for the global lock, for up to twice the TTL. If the freeze ends while it waits, it resumes after the marker has changed, and its push re-reads the marker before writing (`guardV2Pushes`, every push path of a current core, whatever its extension), so it **refuses on resume**. A data upload made before the lock is an unindexed object the reader ignores. A delete made before the lock is caught by the late-write check, which refuses the switch. |
+| An old binary (no format guard, no push re-read) | It waits for the global lock like the row above, but nothing re-reads the marker when it resumes, so a write after the switch is **caught at finish by the late-write check (S5)**. Running a guard-bearing core on every machine is the migration's precondition. |
+| A v2 serve running when the freeze starts | Its heartbeat is fresh, so the freeze refuses. |
+| A v2 serve started during the freeze | A guard-bearing serve refuses to start. An old one is seen at the next check, which refuses. Its GC, startup push, API and control-plane writes in between are caught by the late-write check. |
+| A hand-written object or control-plane key | The late-write check refuses the switch. |
+| Any guarded write whose marker read fails (a timeout, credentials scoped to a namespace) | The re-read passes, as the format guard's own read does, so the write is **caught at finish by the late-write check (S5)**. |
+
+**Pushes re-read the marker.** The format guard runs once per process and
+caches its answer, so it can't stop a run that passed it before the freeze
+began. Core therefore wraps every provider a datastore type creates
+(`guardV2Pushes`, set at startup through `setProviderDecorator`). Each
+sync-service method that writes the remote first reads
+`_control/datastore-format` afresh, and refuses a `migrating` marker, a
+`movedTo`, or a format this swamp can't read, before the extension writes
+anything:
+- `pushChanged`, `preparePush`, `commitPush`, `exportCatalog`,
+  `repairNamespaceContamination`, `repairUnpushedFiles`,
+  `migrateMonolithToShards`;
+- and the `put`, `putIfAbsent` and `delete` of its `controlPlaneStore()`.
+
+The rest read the remote or touch only the local cache. Where the re-read sits:
+- the coordinator's flush and a per-model publish push under the lock they
+  hold, so the read is after it;
+- a two-phase push reads before `preparePush` (which runs before any lock) and
+  again at `commitPush`, under the global lock, so a run that waited out a
+  migration refuses its index commit;
+- an upload or delete `preparePush` made in the race with a freeze starting is
+  caught by the late-write check.
+
+The provider's own `datastoreControlPlaneStore()` is not wrapped: the freeze
+writes and restores its marker through it, and the freeze requires it.
+
+The cost is one control-plane GET per write call. Against a local S3 emulator
+it took 2.7 ms at the median (3.2 ms at p95), beside 42 ms (87 ms) for a
+one-file push. A `pushChanged` whose extension reports through `localSyncState`
+that nothing is dirty (no dirty flag, no dirty paths, no overflow) skips the
+read, so a clean command's teardown adds no round trip; it would write nothing
+anyway. An extension without `localSyncState` keeps the read. The other
+guarded methods always read: they run only when there is work.
+
+**After a crash.** The marker stays, failing closed: every guard-bearing client
+refuses the datastore. `swamp datastore migrate-v3 revert` clears it. By hand,
+`clearMigrationMarker(store, nonce)`, given the nonce from the run record,
+removes a migrating or moved marker only while it carries that nonce, never
+another run's.
+
+### Switching, finishing and reverting a bucket migration
+
+`migration/bucket_switch.ts` takes a seeded bucket run (the seed published
+the v3 prefix with `seed: <run id>` in its format-3 marker) from v2 to v3,
+and back if it must. Every step records itself in the run before the change
+it names, so a crash at any point either re-runs or reverts from the record.
+
+**The late-write check.** `compareFreezePoint` compares the freeze point the
+authoritative read recorded with `readFreezePointOnly`, a fresh read through
+the same members with the same cache state and no data fetched. Any
+difference refuses, naming each key:
+- the fingerprint;
+- the whole `indexVersions` map;
+- each entry's object version, the only sign of an upload whose index commit
+  never ran;
+- the namespace's and the root's control-plane keys.
+
+A read that fails proves nothing unchanged, so it counts as a late write.
+
+**Cutting over:** `swamp datastore migrate-v3 cutover --to-prefix <prefix>`
+publishes v3 beside v2 in its bucket; `--to-bucket <name>` publishes it to
+another bucket (required when v2 has no prefix, since every prefix would lie
+inside it). The v3 config is v2's own, type and credentials included, with the
+bucket and prefix replaced, written in whichever form `.swamp.yaml` uses. The
+cut-over refuses while `SWAMP_DATASTORE` or any other override is active, or
+when `.swamp.yaml` does not itself name the frozen datastore: the switch edits
+that file. The seed id is the run id with a random part, kept across retries
+in the run's seed progress, so two clones never resume each other's seed; a
+seed resumed against a different build refuses. A prefix an abandoned seed
+marked stays refused to other runs: migrate to a new prefix, or remove it.
+The seed confirms its first replica with the cut-over's own sync deadline
+(`--timeout`, else the datastore's sync timeout), never serve's per-request
+one, through `confirmV3ReplicatedWithin`. A cut-over retried on a run whose
+seed installed a copy that never published refuses before the freeze: a
+rebuild is another log, which that copy refuses.
+
+**The switch,** under the freeze:
+1. `assertHeld`, then the late-write check. A late write refuses with v2
+   still migrating and the seed kept: revert, then migrate again.
+2. Record `bucket_switching`: the location v2 moves to, the repository's
+   datastore config, every lock nonce the freeze holds, and the intent to
+   clear the seed. (The v2 marker the freeze replaced was recorded before the
+   freeze wrote its own.)
+3. `clearV3SeedMarker`: from here an ordinary v3 open accepts the prefix.
+4. `assertHeld`, then `release({ marker: "moved", movedTo, retainMs })`: v2
+   goes straight from migrating to moved, and its global locks are kept for
+   the run's nonce for up to 7 days (`retain`).
+5. Record which locks were kept and the intent to switch the config, point
+   `.swamp.yaml` at v3, and record `bucket_switched`.
+
+Every record names intent before its change, so revert never trusts a flag to
+say a change did not happen: it undoes each one whenever the switch was
+recorded.
+
+`movedTo` is written as `s3://bucket/prefix` or `gs://bucket/prefix`, the
+only forms the format guards show; another datastore type's location shows
+as unreadable until its form is added.
+
+**Keeping v2 locked.** `retain(ttlMs)`, an optional `DistributedLock`
+member, rewrites the holder's own lock under its nonce with the long TTL,
+fenced on the lock's own version (S3 `If-Match`, GCS generation, FileLock's
+rewrite queue), and stops the heartbeat. An old binary that ignores the
+marker still waits on the lock, times out and writes nothing to the index;
+guard-bearing clients refuse at once. A lock that can't be retained (an
+extension without `retain`, or a retain that fails) is released, and the
+switch says loudly that v2 is no longer locked against old binaries: finish
+promptly, as the late-write check is then the only guard.
+
+**When the lock lapses.** Finish leaves the kept locks to lapse at their TTL,
+7 days after the switch: v2 is moved anyway, and old binaries stay locked out
+for that long at no cost. After it lapses, an old binary without the format
+guard can write to v2 unseen: nothing locks it out and it ignores the moved
+marker. So finish promptly, and let no old binary near v2 after that. That is
+the limit of the migration's precondition, that every client runs a binary
+with the push re-read and the seed check (older binaries ignore `seed` too).
+On a FileLock with its same-host pid check, a retained lock holds only
+against other hosts; bucket locks have no such rule.
+
+**Finish** runs the late-write check again. A v2 re-read that fails refuses
+and changes nothing: at finish, unlike at the switch, a late write can revert.
+- Nothing changed: it records `finished`. The moved marker, the kept locks
+  and every v2 object stay; deleting the objects is a separate step. A re-run
+  finds the run finished, and a finished run cannot be reverted.
+- A late write: it goes back only when v3 provably holds nothing of its own.
+  1. Refuse while another swamp process runs on this machine, as revert does:
+     one that opened v3 before the seed returns could still commit. Record
+     the intent, then put the seed back first, so no new v3 open can write
+     while it looks.
+  2. Restore the published lineage afresh (`inspectPublishedV3`), never a
+     local copy that may lag the head, and give the restore's time.
+  3. Take v3's writer lease on that restore and hold it through the revert,
+     so a member's v3 commit is fenced out, never stranded. Refuse, reopening
+     v3 as it was, when nothing was restored (its commits
+     can't be ruled out), when a v3 serve's heartbeat in the restored control
+     plane is fresh (skew allowed), or when any commit lies past the switch
+     cursor. It reports both sides, the late v2 keys and what v3 holds; the
+     operator carries the v2 changes into v3 by hand, or reverts and re-enters
+     the v3 commits.
+  4. Only then revert, reopening v2.
+
+**Revert**, whenever the switch was recorded, puts the seed back with the
+idempotent `restoreV3SeedMarker`, so the abandoned prefix refuses ordinary
+opens again. Once the seed had been cleared, it then restores the published
+lineage, reading it as the run's own seed allows: a live v3 serve refuses,
+reopening v3, and v3's own commits since the switch are reported, staying in
+v3. It takes v3's writer lease for the same reason as finish. When v3 holds
+commits of its own, or they cannot be counted, it refuses unless the operator
+passes `--discard-v3-commits`, naming the count. It frees every recorded lock
+nonce (a retain may have landed before it failed) and restores
+`.swamp.yaml`. It sets the checkout's v3 copy
+aside, and last puts back the v2 marker the freeze replaced, from the run
+record, only while the marker still carries the run's nonce. The v3 prefix is
+left inert.
+
+**What the check cannot see** (G3): an upload to a key the index doesn't
+list. v2 never serves it, and its writer's failed commit left the change in
+that member's cache; the runbook collects these, as it does members' unpushed
+work.
+
+### Runbook: migrating a v2 bucket team to v3
+
+A v2 bucket "team" is every CLI, CI job and v2 serve that shares one bucket.
+v3 team mode goes through serve, so the move is one window in which the team
+stops, one operator cuts over, and everyone comes back through a v3 serve. The
+steps below use only shipped commands.
+
+**Before the window**
+1. Announce the window and who operates it. The operator's checkout must have
+   `.swamp.yaml` naming the bucket directly (no `SWAMP_DATASTORE` or other
+   override), since the switch edits that file.
+2. Every member pushes (`swamp datastore sync`). Each reports anything that
+   did not push, and any pending extension publish. The late-write check
+   cannot see an upload to a key the index does not list, so unpushed work is
+   collected here, not after.
+3. Pause CI and scheduled jobs that write the datastore.
+4. Everyone is on the minimum core release and on `@swamp/s3-datastore` or
+   `@swamp/gcs-datastore` at `2026.12.08.2` or later. Cut-over refuses an
+   older extension.
+5. Every member's binary must be at least the release that recognises the
+   migration and moved markers. Older binaries refuse the datastore with
+   "needs format 1000 … upgrade swamp" rather than "moved to …".
+6. The operator rehearses, as often as wanted, while v2 still serves:
+   `swamp datastore migrate-v3 rehearse --target <dir>` (add `--full-read`
+   when the operator's cache is not freshly pulled). Resolve any refusal it
+   lists before the window: every mismatch is in the run's `mismatches.json`,
+   and v2 damage it flags (a `latest` marker out of step, a listed version
+   whose object is gone) is repaired by `swamp doctor datastores --repair -y`
+   with serve stopped and the cache pushed, which drops the unreadable
+   versions through the data repository and moves `latest` to the newest
+   readable one. A `--full-read` rehearse marks an object the bucket lost but
+   the operator's cache still holds as `restore_from_cache` instead: the repair
+   keeps that version, so the object is restored from the cache. Its damage
+   report also counts versions over their name's declared `garbageCollection`
+   limit: v2 keeps them until its own retention runs, but the first retention
+   pass on v3 (claim's, or the serve's) trims every name to its limit. Back them
+   up, or raise the limit, before the window if they matter.
+
+**During the window**
+1. Stop every v2 serve. The freeze refuses while a fresh v2 serve heartbeat is
+   present.
+2. Rehearse once more, then cut over from the operator's machine:
+   `swamp datastore migrate-v3 cutover --to-prefix <prefix>` (or
+   `--to-bucket <name>`). Writes are frozen until it switches; the command
+   prints the freeze time, and v2 is left marked as moved. A cut-over by a
+   release whose core could not retain the extension's lock warns that v2's
+   lock could not be kept: v2 is then unlocked after the switch, guarded
+   only by the moved marker and finish's late-write check, so finish
+   promptly.
+3. Run `swamp datastore migrate-v3 finish --run <run>` before any v3 serve
+   starts. It re-reads v2 for anything written since the freeze. A late write
+   is reverted cleanly only while v3 holds nothing of its own and no v3 serve
+   runs; otherwise it refuses for a manual reconcile. A finished run can no
+   longer be reverted.
+4. Commit the switched `.swamp.yaml`. In the serve's checkout, with serve
+   still stopped, run
+   `swamp datastore claim --address <the address members will use>`
+   (or, once serve runs, the same with `--server <that address>`). From here
+   direct writes to the datastore are refused, and writes go through serve.
+5. Start the v3 serves from the committed config, with `--trusted-hosts`
+   naming the address members use: serve rejects WebSocket upgrades to a
+   host it does not trust, which the client reports as a refused token. To
+   move the claim to another address later, `swamp datastore release` first;
+   a serve started with a different `--address` refuses.
+
+**After the window**
+1. Each member pulls the committed `.swamp.yaml` and points at the serve
+   (`serverAddress`); the next command joins through serve's head base. Only
+   if that first command refuses because `.swamp/` still holds v2's
+   materialised records, run `swamp doctor datastores --repair -y` to set
+   them aside (through serve this needs `admin` on `access:*`, so an admin
+   runs it or grants it). Those are v2's copies of records the migration
+   already brought into v3.
+2. Check nothing was lost: rebuild a manifest of every record and version
+   (name, version, sha256) from a member and compare it with one taken
+   before the window. Through serve, `swamp data query` returns 1,000 rows
+   by default and at most 10,000 per call, so page a larger store.
+3. Resume CI and scheduled jobs against the serve.
+4. v2's locks are kept for 7 days against older binaries. Finish well before
+   then.
+
+**Revert and crash recovery**
+- **Before the switch** (a crash, or a refusal during cut-over):
+  `swamp datastore migrate-v3 revert --run <run>` from the same repository.
+  It clears the run's migration marker by its nonce and puts back v2's own
+  marker. It refuses a marker another run or a moved datastore owns, and
+  refuses while the freeze is still held by a live process (wait for its lock
+  to expire).
+- **After the switch, before finish:** stop the v3 serves and every other
+  swamp process (members' CLIs, CI); revert refuses while any runs. v3's own
+  commits since the switch are counted and kept unless
+  `--discard-v3-commits` is passed. Revert restores `.swamp.yaml`. Members
+  check out the previous `.swamp.yaml` and resume v2 serves.
+- **After finish** there is no revert: the move is complete.
 
 ### v3 on S3 and GCS (datastore rework Phase 4E)
 
@@ -6772,6 +8381,18 @@ leader election and followers").
   keeps its own code.
 - `--format 3` through `--server` is refused.
 
+**Serve's retention pays for its own replay.** Serve answers a commit only
+once its read model has caught up, so a commit's reply waits for whatever its
+own work committed meanwhile. Each batch of serve's retention pass
+(`serveRetentionBatch`) catches serve's read model up after its root unit,
+inside the sync gate and through the same coalescer a reply uses, so the next
+reply pays for at most what landed since (swamp-club#5374). Before, a pass of
+about 100 versionLimits batches left the read model dozens of commits behind,
+and the first member commit after it replayed them all past the client's
+15 s. The first batch's catch-up also applies every commit serve made since it
+started, leaving their files alone ("Files this process wrote stay put" under
+"v3 read model").
+
 **Retention and sweeps.** The end-of-command retention pass confirms the
 command's own commits first (`confirmV3CommandReplicated`), after the
 command's action returned, so they have all landed. If that fails, the pass
@@ -6785,8 +8406,11 @@ and again after), so a restore never names a chunk it deleted.
 ### v3 writer lease (datastore rework Phase 4)
 
 swamp-club#3359 replaced Phase 3's writer lock with a fenced writer lease.
-One process writes a v3 datastore at a time, as before, and every commit it
-makes names the **fence** its lease holds. A writer that lost the lease (a
+One process holds it at a time, and every commit names the **fence** its
+lease held when it was appended. Serve and whole-command holders keep it for
+their life or command; a local filesystem writer holds it only around each
+commit, so processes take turns at commit granularity (**One commit section
+at a time**). A writer that lost the lease (a
 **zombie**: paused past its expiry, then woken after another writer took
 over) lands nothing.
 
@@ -6833,8 +8457,8 @@ so a fence is not reused even if `_control/writer/` is lost.
   hold) keeps the default 30 s and is taken over after 40 s. A holder judged alive is taken over after its TTL too: the takeover
   fences it, so it can land nothing more, and a stopped or hung writer does
   not keep every writer out until someone runs `lock release --force`. Its
-  checkout stays protected until a higher fence exists (see **One writer
-  per datastore**).
+  checkout stays protected until a higher fence exists (see **One commit
+  section at a time**).
 
 **Writer liveness (swamp-club#3564).** The fence record, the writer marker,
 the checkout sidecar and each outbox entry name their writer by pid and by
@@ -6869,6 +8493,27 @@ process's start time (`/proc/<pid>/stat` field 22 on Linux, `kern.proc`'s
   alone decides, as before identities were recorded; it never makes a
   record unknown, which would let outbox recovery land a live writer's
   entry.
+
+*Known gap (swamp-club#6395).* A killed command's work is not recovered when
+the machine was renamed or restarted before the next command in that checkout.
+Its marker then names another hostname or boot, so it is unknown, and recovery
+leaves an unknown writer alone when it held the lease only to commit, as every
+ordinary command does. A Mac with no `HostName` set takes its name from the
+network, so changing network is enough. No later command looks again.
+
+Nothing is lost: that checkout still reads the versions the command finished.
+Other checkouts of the datastore do not see them until the same data name is
+written again, and then see only the new version. With one checkout there is
+nothing to notice.
+
+It is left as it is because it needs a kill, a rename or restart, and a second
+checkout together, no user has reported it, and judging a live writer gone
+would undo that writer's uncommitted work. A fix would judge a marker by
+`sameKernel` for a rename, as a sidecar's own file is, and for a restart would
+also record an id of the machine that outlives a boot. Cloned Linux machines
+can share such an id. Tests whose child is killed and then judged by the test
+process use `onThisHost()` (`integration/killed_writer_host.ts`), so a
+rename during the run does not fail them.
 
 Probes never signal beyond `isProcessGone`'s SIGURG: `isProcessDead`, whose
 SIGCONT resumed a stopped process (a Ctrl-Z'd writer probed by `lock
@@ -7009,6 +8654,59 @@ see "Datastore-wide writes" in the format marker section). A v3 datastore on
 a bucket binds it there (**v3 on S3 and GCS**, swamp-club#3534); the S3 and
 GCS extensions' side was part G.
 
+**Waiters queue** (swamp-club#5317). Without a queue, whoever read the free
+lease first took it, so a waiter polling every 2 s kept losing to commands
+that had just released and asked again; at three or four commands per
+checkout one waited out the 60 s lock timeout. A command's whole-command hold
+(`takeV3WriterHold`, any acquire with a wait above 0) now waits in line;
+every other acquire (commit sections, serve, follow and claim holds, the
+renewal retake, recovery) neither writes nor reads the queue, so a zero-wait
+acquire behaves as before.
+
+- A waiter that finds the lease held, or the queue not empty, writes a ticket
+  `writer-queue/<arrival ms, 16 digits>-<nonce>` with `putIfAbsent`, after
+  the read its `before` step runs beside. `writer-queue/` is apart from
+  `writer/`, so the lease's own readers never list it, and an older swamp
+  ignores it. The queue is listed beside the first lease read, so an
+  uncontended acquire pays one more request but no more round trips.
+- Key order is arrival order. Only the oldest live ticket (the head) may take
+  a free lease; the fence still decides who holds, so the queue orders who
+  tries and never makes two holders.
+- A ticket carries its writer's holder record and process identity. One
+  whose process is known gone (a process on this host that has ended, judged
+  as the lease judges a holder) is deleted on first sight, so a waiter killed
+  in line (a second Ctrl-C, SIGKILL) never delays a later command.
+- Otherwise a ticket is live while its counter keeps changing as each reader
+  sees it on its own clock, never by comparing clocks: one unchanged for the
+  TTL is deleted, so the next command does not wait on it again; a live
+  waiter that slow queues again at the back. A reader whose poll sleep
+  overran by half a TTL was paused and watched nothing, so it starts its
+  clocks again rather than judge every ticket dead. Time spent reading
+  tickets is not a pause: a waiter behind many dead tickets still skips
+  them. A waiter whose ticket was deleted queues again at the back. A
+  waiter's ticket is deleted when it takes the lease, gives up or fails.
+- Cadence: on a filesystem datastore the head polls every 50 ms, the rest
+  every 500 ms, refreshes every 500 ms, and the TTL is 10 s (above a 5 s
+  synchronous SQLite wait). On a bucket the head polls every 500 ms, the rest
+  every 2 s with a refresh each, and the TTL is 12 s.
+- A waiter fails only when the lease has not gone to a new holder for the
+  lock timeout since it queued or since the last grant it saw (a holder
+  retaking its own lease raises the fence but grants nobody), or at a 10
+  minute ceiling; a lock timeout the user set (`SWAMP_LOCK_TIMEOUT_MS`) also
+  caps the whole wait. Every 10 s it logs its place in line and who holds the
+  lease.
+- Limits: arrival is each waiter's own clock, so on a bucket shared by
+  hosts whose clocks differ the order follows the skew (the fence still
+  allows one holder); and a waiter reads every ticket ahead of it in turn,
+  so a queue far longer than one checkout's commands slows each poll.
+- The queue orders the commands of one checkout. Across checkouts in team
+  mode, commands write through serve, which holds the lease for its life.
+
+Mixed versions: an older swamp neither writes nor reads tickets. It takes a
+free lease when it reads one between the head's polls, and while a queue
+exists it rarely does, so during an upgrade older commands may wait longer
+than before.
+
 ### v3 commit outbox (datastore rework Phase 4)
 
 swamp-club#3490 (Phase 4 F) makes a commit a v3 writer was appending when
@@ -7087,10 +8785,14 @@ either way.
 
 **Recovery** (`recoverCommitOutbox`) runs under a writer hold: when a
 writing command or serve first holds the lease (`recoverAndMark`, before
-the interrupted-writer recovery), and again when serve retakes a lost
-lease. A read-only command never recovers the outbox: it holds no
-Litestream sidecar, and commits nothing. For each entry, in preparation
-order, run entries of a unit last:
+the interrupted-writer recovery), again when serve retakes a lost
+lease, and when a commit section takes the lease from a holder that did not
+release it clean (an unclean release, an expiry or a forced release). A
+section that takes a cleanly released lease skips it: a clean release
+means the outbox held no unsettled entry (**One commit section at a
+time**). A read-only command recovers the outbox only when it holds the
+lease to commit a dead writer's finished data versions. For each entry, in
+preparation order, run entries of a unit last:
 
 - it was abandoned: it is dropped quietly, as its unit already reported
   the failure;
@@ -7118,7 +8820,10 @@ A landed entry whose chunk check finds one missing or damaged keeps its
 warning; when the interrupted-writer recovery runs in the writer's checkout,
 its replay puts such chunks again from the checkout files through the
 checkout-copy guard (swamp-club#3617).
-An entry dropped or refused takes its unit's run entries with it.
+An entry dropped or refused takes its unit's run entries with it. Recovery
+does not leave a removed version out as a live unit does: a prepared entry
+refused as `version-reused` is dropped whole, since the dead process's unit
+and checkout state are gone (swamp-club#6030).
 
 The barrier before landing exists for entries an older swamp prepared: it
 stored chunks with their renames perhaps still in the page cache. A barrier
@@ -7130,8 +8835,9 @@ by a power loss after landing. That is the documented legacy gap (see
 "For extension authors" under "v3 chunk storage"); the size check before the
 barrier catches a chunk already torn.
 
-**Fences.** Every CLI write takes a new fence, so an entry's fence is always
-below its recoverer's. The copy records each fence it takes as a **chain**
+**Fences.** Every lease take (each commit section of a local writer, each
+whole-command hold) takes a new fence, so an entry's fence is always below
+its recoverer's. The copy records each fence it takes as a **chain**
 (`decideFenceChain`): one above the last fence continues it. Every lease
 take on the copy goes through `V3Datastore.raiseWriterFence`, which notes the
 fence in the outbox (`pending_fence`, fsynced), raises `commits.db`'s
@@ -7162,8 +8868,9 @@ abandoned mark makes survive a failed removal. A writer this process cannot
 judge (another
 host or namespace, or an entry from before schema 2) counts as gone: the
 recovery runs under a newer lease, so that writer is fenced already. In shared (non-replicated) mode every
-writer start recovers before it writes, so no writer can come between a
-dead writer and its recovery; the stale-fence drop applies across copies.
+take that follows an unclean release recovers before it writes, and a clean
+release leaves no entry, so no writer can come between a dead writer and its
+recovery; the stale-fence drop applies across copies.
 Turning replication on drops and reports what the shared `commits.db`'s
 outbox holds when a copy is first seeded from it.
 
@@ -7225,12 +8932,12 @@ commit landed is ever dropped. Each was mutation-checked against removing
 |---|---|---|
 | A commit prepared, not yet landed | Lands it once, or drops and reports it | Keeps its files when it landed, removes them otherwise |
 | A commit landed, not yet settled | Settles it, after the chunk check | Keeps its files |
-| Changes staged but never flushed | Nothing: they were never prepared | Removes their files and catalog rows |
-| A run never committed | Nothing | Removes its leftovers; the run stays as its last landed record shows |
+| Changes staged but never flushed | Nothing: they were never prepared | Commits the data versions it finished writing; removes the other files and catalog rows |
+| A run never committed | Nothing | Commits its finished data versions and removes its other leftovers; the run stays as its last landed record shows |
 
-A read-only command's interrupted-writer recovery holds no lease, so it
-cannot recover the outbox, and removes a killed writer's file as
-uncommitted. The next writer's outbox recovery then lands that commit, and
+Unless it commits finished data versions, a read-only command's
+interrupted-writer recovery holds no lease, so it cannot recover the outbox,
+and removes a killed writer's file as uncommitted. The next writer's outbox recovery then lands that commit, and
 the file comes back at the next catch-up: the end state is right, but the
 two recoveries disagree in between (swamp-club#3586).
 
@@ -7265,8 +8972,8 @@ are stamped `@anonymous`.
 | `PUT chunks/{sha256}?partition={p}` | One chunk for a commit to `{p}`, hashed as it streams in, recorded in the upload ledger; needs the partition's least write access (below), `admin` with no partition |
 | `GET chunks/{sha256}` | A chunk's bytes, with one `Range`; 404 to a caller who may not read it; 503 `chunk_access_undecided` when that could not be decided within the request's limits |
 | `POST partitions/{p}/commits` | One commit and the chunks it carries: `{seq, commit?, parentTxnId?}` (the commit as serve stamped it, and the txnId before it, when the caller may read them), or a conflict |
-| `POST commits` | Several partitions' commits in one request (feature `commit-batch`): a header `{items: [{partition}], release?}`, then each commit framed as above. Applied in order through the single route's checks, stopping at the first that does not land; confirmed as replicated once; `{results: [{status, body}], released?}` with each result what the single route would have answered. `release` ends the caller's own command lease once every commit landed and is confirmed, never an explicit lease |
-| `GET partitions/{p}/commits?after=&limit=` | A partition's commits after a seq, and its head: catch-up |
+| `POST commits` | Several partitions' commits in one request (feature `commit-batch`): a header `{items: [{partition}], release?}`, then each commit framed as above. Applied in order through the single route's checks, stopping at the first that does not land; serve's read model is caught up once for the batch, a commit skipping its own catch-ups while the read model is current for what it is judged against (a commit to an integration, delegation or policy behavior still catches up and reloads at once); confirmed as replicated once; `{results: [{status, body}], released?}` with each result what the single route would have answered. `release` ends the caller's own command lease once every commit landed and is confirmed, never an explicit lease |
+| `GET partitions/{p}/commits?after=&limit=&bounded=` | A partition's commits after a seq, and its head: catch-up. With `bounded=1` serve may end the page early (**Bounded commit pages** below) and then answers `through`, the last seq it read |
 | `GET changes?cursor=&limit=&anchor*=` | Commits after a feed cursor in this namespace, filtered to what the caller may read; with `anchorNamespace`, `anchorPartition`, `anchorSeq` and `anchorTxnId`, also `anchor: {verdict}` (`held`, `unchecked`, `behind` with `serveHead`, `other-commit` with `serveTxnId`), checked as the caller would check it |
 | `GET base?after=&limit=` | The compacted base of this namespace, a page at a time, filtered to what the caller may read: `{point, entries, next?}` |
 | `POST locks` | `{lockKey, ttlMs?, waitMs?, catchUp?}`: serve's own lock on a behavior or a workflow run's claim, held for the caller: `201 {leaseId, lockKey, ttlMs, expiresAt, catchUp?}`, or `409 lock_held`. With `catchUp: {cursor, anchor?}`, the grant carries the first changes page after `cursor` (up to 4 MiB, `more` when it stops early) and the anchor verdict, built as `GET changes` builds them for the caller; a compacted feed is answered as `refused`, and a page that cannot be read is left out, never failing the grant |
@@ -7329,8 +9036,11 @@ and every intent must belong to it.
 
 **Per commit, in order:**
 
-1. Authenticate, and rate-limit: a token bucket per principal
-   (`checkPrincipalRate`, 600 a minute with a burst of 200). The per-IP burst
+1. Authenticate, and rate-limit: the data plane's own token bucket per
+   principal (`checkPrincipalDataPlaneRate`, 6,000 a minute with a burst of
+   1,024, so a member's 32-step fan-out of lock, head, commit and release
+   requests is not throttled), apart from the general bucket other routes
+   spend (`checkPrincipalRate`, 600 a minute with a burst of 200). The per-IP burst
    and the failed-token limiter count only failed authentication, so one CI
    host's chunk traffic is not capped at 50 requests a minute; at most 200
    attempts per token name authenticate at once.
@@ -7345,8 +9055,9 @@ and every intent must belong to it.
    `ChunkBatch`, whose barrier makes it durable before the commit.
 5. Unless the txnId already landed, check content
    (`ForwardedContentAuthority`, `src/serve/forwarded_content_authorization.ts`),
-   outside the forwarded lock: "Content checks" below. Then, under the lock,
-   answer a txnId that landed as its duplicate, authorise access again, check
+   outside the forwarded lock: "Content checks" below. Then, in the commit's
+   forwarded section ("Forwarded sections" below), answer a txnId that landed
+   as its duplicate, authorise access again, check
    that no record the content was judged against moved (`409
    content_changed` otherwise: check again and retry), and prove possession:
    see below.
@@ -7356,8 +9067,8 @@ and every intent must belong to it.
    units, and serve's writer, fence and namespace. Under the lock it checks
    the head against `expectedSeq` and refuses a moved head rather than
    rebuilding the commit. It lands at `expectedSeq + 1` under the client's
-   txnId. Serve's own units and forwarded commits queue on one lock, so they
-   never race on a head.
+   txnId. Serve's own units and forwarded commits queue on one set of
+   partition locks, so they never race on a head.
 7. Stamp: `principal` is the authenticated caller, and `writer` is serve's
    `CommitWriter` (host, pid, instance), because serve is the process that
    appends.
@@ -7408,6 +9119,19 @@ refusal fails the whole commit with `403` and the op's index:
   needs `write` on that name (`writeAccessesOf`). Without that, a caller
   with `write` on one definition could tombstone, or for a vault overwrite,
   any other by naming it as the counterpart.
+- **Version raise** (`checkVersionRaise`, in the forwarded section after
+  access is authorised again, and in an accepted quarantined change's). A
+  `data-version` op, a versioned removal, or a put of a version's `raw` or
+  `metadata.yaml` may name a version at most `MAX_VERSION_RAISE` (1,000,000)
+  above the name's high-water mark before the commit: a mark pushed toward
+  2^53, or a version file a checkout allocates above, would leave the name no
+  safe version to allocate. The limit is relative to the mark, so the next
+  allocation (the mark plus one) is never refused, as it would be at an
+  absolute cap. A refused commit is a `403` `commit_refused`
+  (`version-out-of-range`), which a client's unit takes as a failed commit,
+  not a partition refusal; a refused accept is a `409` `quarantine_refused`
+  and the change stays held. Serve's own writes and the migration are not
+  checked (swamp-club#6029).
 - **Spellings that alias.** An aliased spelling of a key nothing owns
   reaches no other key's file on a case- or normalisation-insensitive
   filesystem: the read model skips it (see "Spellings that alias" under the
@@ -7457,6 +9181,64 @@ the forwarded path differs it is stricter: the lockfile needs `admin` on
 records need `run` where approve, reject and signal check their own
 actions.
 
+**Forwarded sections.** Writers compete only on what they are judged
+against. Each forwarded commit is classed by
+`forwardedCommitClass` (`src/domain/datastore_v3/forwarded_commit_class.ts`):
+
+- **Shared**: data, outputs, evaluated definitions and workflows, run
+  records, starts and snapshots, outside access-control partitions. Almost
+  every commit a team writes is shared.
+- **Exclusive**: any other intent (definitions, auto-definitions, vault
+  configs, the lockfile, access-control records: grants, groups,
+  delegations, server and enrollment tokens, integrations, the policy
+  release), an intent not yet classed, or a content check that read a
+  prefix or listing (`holdsRecordsUnder`, `keysIn`).
+
+The section runs behind `ForwardedCommitGate`
+(`src/serve/forwarded_commit_gate.ts`). Shared sections run together and an
+exclusive one alone, first come first served, so a shared stream cannot
+starve an exclusive commit. A shared section then holds the partition locks
+(`PartitionLocks`, `src/infrastructure/datastore_v3/partition_locks.ts`) of
+its own partition, of every partition its content check read, and of each
+run id it is judged against across every workflow. Those are a first
+record's id and a snapshot's, whose key names the run id alone. Serve's own
+units take the same locks to append, a run's first record and snapshot
+included, and an append inside a section runs under the locks it already
+holds. Keys are taken in sorted order, so two holders never wait on each
+other in a cycle.
+
+Why this is the old global order where it matters:
+
+- A held partition moves only by the section's own append, so per-partition
+  order, `expectedSeq`, the landed lookup and idempotent retries are as
+  before.
+- Every fact a shared judgment reads beyond its locked partitions
+  (definitions, grants, tokens, policy) is written only by an exclusive
+  commit, which cannot run while a shared section holds the gate. A test
+  pins that no shared intent can write a record a resolver reads.
+- The fence is checked in the commit store's transaction, so a deposed
+  leader's commit is refused whatever else is in flight.
+- A recheck that reads a partition the section does not hold answers
+  `content_changed`, and the client judges again.
+
+**Catch-up in a section.** A shared section skips the catch-up when serve's
+read model has applied every commit to its locked partitions and every
+commit up to the commit store's `authorityCursor()`: the newest commit
+that changes what others are judged against, from a forwarded section or
+from serve's own unit. Otherwise it catches up first, as a section holding a
+run-id lock always does: the run id is looked up across every workflow's
+runs, which no partition check covers. An exclusive section
+always catches up. So a revoke applies to every commit whose section starts
+after the revoke lands. A serve-own write of access that lands while a
+section is already judging is not seen by that section, as before: serve's
+own units never took the forwarded lock.
+
+**Spans.** The commit's request span carries the section's class, its lock
+count and its lock wait; `swamp.serve.datastore.commit.locked_catch_up` says
+whether the section was fresh. `swamp.datastore.v3.commit_store.fsync` and
+`swamp.datastore.v3.outbox.prepare_fsync` count the commits and prepares each
+fsync covered.
+
 **Content checks** (`ForwardedContentAuthority`, swamp-club#3922). Serve
 reads a checked put's bytes only once the caller is shown to possess every
 chunk it names, so a refusal tells it nothing about content it may not read;
@@ -7475,12 +9257,10 @@ to the same write. The checks the handlers share are one implementation
   an edit keeps the stored id and type. A create may not take an id a
   definition or workflow holds, or one that records (a behavior's data, a
   workflow's runs) are still stored under, nor a name another live definition
-  holds (of any type, for a behavior), except an auto-definition promoted to
-  its own name. A name only an auto-definition holds is free to an authored
-  behavior, which shadows it as it does on a direct repo, for a caller who
-  could write that auto-definition: `write` on it, or `admin` when its type is
-  admin-only or restricted, so shadowing never routes an admin-only type's
-  runs to another principal's behavior.
+  holds (of any type, for a behavior, in either tier), except an
+  auto-definition promoted to its own name: "The commit decides who owns a name"
+  above, refused as `name-taken` and checked again under the name's lock. No
+  grant lets a caller shadow an auto-definition any more (swamp-club#6580).
   The id checks run again under the lock; two creates of one name share the
   name's config partition, so its head orders them.
 - **Behavior and workflow edits**: `write` on the result, `tag` for a retag
@@ -7747,14 +9527,20 @@ the ledger, so a client uploads again.
 **Memory and limits.** `storage/1` puts and gets whole chunks, so serve holds
 at most one chunk (16 MiB) per request (a commit's carried chunks are
 verified and staged one at a time), with at most 8 chunk requests per
-principal in flight. Streaming a chunk to storage without holding it needs a
+principal in flight. A commit past those 8 waits for one of them, its chunk
+bytes unread (up to 64 waiting, `MAX_QUEUED_COMMIT_INGESTS`; `429` past
+that), so a member's parallel fan-out queues instead of being refused; a chunk
+upload or download past them is still `429`. A waiting commit has already read
+its envelope, so what one principal's commits pin is bounded by
+`MAX_COMMITS_IN_FLIGHT` (72 open commit requests, each with an envelope of up
+to 4 MiB), counted before any envelope is read and refused `429` past it. Streaming a chunk to storage without holding it needs a
 streaming `storage/1`, which the S3 and GCS stores would implement too. The
 other limits are constants, with no flags:
 
 - an envelope of at most 4 MiB, read before anything else;
 - `MAX_COMMIT_OPS` ops and 1,024 carried chunks per commit, and a body of
   at most 1 GiB; at most 1,024 named chunks it does not carry, since each is
-  checked under the forwarded-commit lock every caller shares. That cap is
+  checked again in the commit's forwarded section. That cap is
   checked against the envelope's `chunks` before any carried chunk is read;
 - pages of at most 1,000 commits;
 - at most 10,000 feed rows scanned per changes request. The returned cursor
@@ -7805,6 +9591,35 @@ reference and a revoked grant.
 The CLI's side, which drives this API, is "Team mode: the CLI's serve
 upstream" below. Its UAT, including these three cases, belongs to the
 team-mode UAT item (`p5-uat`).
+
+#### Evaluated copies are kept by id
+
+On format 3 a run writes its evaluated definition to
+`definitions-evaluated/{type}/{id}.yaml` (swamp-club#6580). Serve lets one
+partition own a key, so a copy kept under the name let whichever behavior wrote
+it first stop every other behavior that later had the name. Format 2 keeps the
+name.
+
+Older versions kept the copy under the name, and still do. So after a run's data
+has landed, a commit of its own removes the copies left under any name in this
+behavior's partition:
+
+- It is separate because serve refuses a whole commit when one op touches a key
+  another partition owns, and that must not cost the run its data. A failure is a
+  debug line, and the behavior's next run tries again.
+- The file on disk goes first, and only if it declares this id. Stopped between
+  the two, the record still stands, so the next run finishes.
+- A run that has a copy to remove keeps its lease until the removal is done,
+  rather than ending it with its last commit.
+
+`--last-evaluated` takes the copy under the id, or the one under the behavior's
+current name if that file declares the id. With both present it refuses and asks
+for a new evaluation: nothing recorded says which is newer.
+
+**Accepted limit.** A behavior is evaluated under one name by any version,
+renamed, evaluated again by an older swamp, then renamed back: `--last-evaluated`
+replays the first copy. One run on this version clears it
+(`integration/evaluated_copy_direct_test.ts` holds the case as a fixed example).
 
 ### Team mode: the CLI's serve upstream (datastore rework Phase 5)
 
@@ -7902,7 +9717,8 @@ on a refused page (never on a 401 or 403: a refused token vouches for no
 principal), and a match restamps the fingerprint and keeps the copy;
 no principal cached, no header, or no answer resets as before. The reset
 runs under the root's writer lease,
-which every writer of the checkout holds for its whole command; a read-only
+which every writer of a serve-upstream checkout holds for its whole command
+(such a copy never takes commit sections); a read-only
 command takes it too, waiting up to the lock timeout and otherwise failing as
 writer-busy:
 
@@ -8150,9 +9966,19 @@ makes each commit durable until it lands.
 
 1. A commit is built on the higher of the copy's head and serve's recorded
    head.
-2. `chunks/has` names what serve lacks. Up to 1,024 of those ride in the
-   frame from the cache; any more go first as `PUT chunks/{sha256}?partition=`.
-   No checkout upload ever omits the partition, so none needs `admin`.
+2. `chunks/has` names what serve lacks. Those ride in the frame from the
+   cache while they fit `MAX_INLINE_CARRIED_BYTES` (32 MiB, one budget for a
+   whole batch) and 1,024 chunks; the rest go first as
+   `PUT chunks/{sha256}?partition=`, `PUT_AHEAD_CONCURRENCY` (4) at once. A
+   chunk's size is read from its cache file before any byte is, and one put
+   ahead is sent from that file over node:http with its `Content-Length`
+   (fetch sends a streamed body chunked, which the route refuses), so a large
+   save never holds its chunks whole. Behind a proxy for serve, or with swamp's
+   CA setting combined with `DENO_CERT` or `DENO_TLS_CA_STORE`, large saves
+   upload through fetch as before and use the memory they did before. A batch
+   of one that falls back to the single route reuses its `chunks/has` answer
+   and its reads. No checkout upload ever omits the partition, so none needs
+   `admin`.
 3. The envelope carries `expectedSeq`, `txnId` and `ops` only.
 4. On `{seq}`, or a duplicate's, the copy stores serve's stamped commit,
    never the one built locally: from the reply when its parent is the copy's
@@ -8172,7 +9998,8 @@ makes each commit durable until it lands.
    round of distinct partitions in their order (run partitions last), each
    group appending under its own partition lock while one batch per sink is
    filled, so two batches never wait on each other's locks. Each commit's
-   outcome is handled as its single send's would be; one serve did not try
+   outcome is handled as its single send's would be, the landed ones taken
+   into the copy together (in order within a partition); one serve did not try
    stays pending for the flush to decide, so a run commit is still held
    behind a refusal. The flush that closes a hold (a step's lock flush, a
    method run root's last checkpoint) names the command's lease, which serve
@@ -8249,7 +10076,20 @@ below describes them.
 - **Bounds.** `ttlMs` between 5 s and 120 s (30 s by default); one request
   waits at serve at most 10 s (`waitMs`), so a waiting client asks again
   rather than polls; at most 256 leases per principal (`429
-  too_many_leases`). The routes are rate-limited like the others.
+  too_many_leases`). The routes spend the data plane's bucket, like the others
+  here.
+- **Waiting order.** Callers waiting for one lock queue in arrival order:
+  only the longest waiter tries the lock, a newcomer behind a queue is
+  answered `lock_held` when its own wait ends rather than taking a freed lock
+  first, and a lease ending wakes the next waiter at once. The retry
+  interval still bounds each wait, for a lock that frees without a lease at
+  serve ending.
+- **Catch-up.** An acquire catches serve's read model up only when it is
+  behind on the target's partition or on a commit that changes access (a
+  run's claim, looked up across every workflow, always catches up). A
+  renewal catches up only while serve has not applied a change of access: a
+  lease lets nothing land, since every commit under it is authorised in its
+  own section.
 - **What a refusal tells.** `409 lock_held` says `heldBy`: `caller`
   (another command of the same principal), `other` (another principal) or
   `serve` (serve's own work), and, for a lease, `holder`: its principal,
@@ -8266,12 +10106,36 @@ below describes them.
 - **The client.** `ServeLock` asks with `waitMs` up to the time left (at most
   half the request timeout) until the lock timeout, then throws
   `LockTimeoutError`. It renews at a third of the TTL; a renewal serve
-  answers `404` stops the heartbeat and logs that the lease expired. Release
+  answers `404` stops the heartbeat and logs that the lease expired. A lease
+  granted late in its local window (serve held the request) gets one renewal
+  ahead of the first tick (`earlyRenewalDelayMs`), early enough for its reply
+  to land before the local deadline; it is never re-armed by a failed
+  renewal, and any stop of the heartbeat cancels it. Release
   is idempotent, and a release serve cannot be told of is left to the TTL.
   `inspect` reports only this process's own hold, and `forceRelease` is
   always false: serve's locks are never broken from a checkout. Serve
   unreachable while acquiring is `ServeUnreachableError` (exit 75), before
   the command's action runs.
+- **Its connections (swamp-club#5317).** A process keeps one HTTP connection
+  per serve and CA (`sharedServeHttpFor`, a process-runtime slot), which every
+  `ServeDatastoreClient` built without `ownConnection` shares: the datastore
+  handle, short-lived probes and the lock's acquire and release, the
+  requests a command waits on. A client's `close` leaves it open; the
+  datastore teardown closes it last, after the dropped-work replay and the
+  releases. Heartbeat renewals keep a connection of their own, opened by the
+  first renewal, so a renewal never waits behind another request's upload;
+  an explicit lease's adoption renews on it too, bounded by its own response
+  deadline. A connection is retired after a transport failure or a 503 from
+  a node not serving; a 503 naming a landed, unconfirmed commit's seq keeps
+  it for the re-send. Binding a checkout to serve starts an unread
+  `GET /health` on the shared connection while the copy opens, unless the
+  checkout is offline; it is never awaited ahead of a real request, and the
+  teardown aborts and awaits it. A far member then pays one handshake per
+  command instead of one per client. Lock acquisition reports its local work
+  as spans: `lock.adopt`, `lock.release_dead`, `lock.record_lease` and
+  `lock.settle` (with `lock.catch_up` and `lock.hydrate`, the latter
+  counting owed and hydrated files and a budget that ran out), and the
+  acquire's asks, backoff and catch-up rounds as attributes.
 - **A dead command's lease.** Each command lease is recorded under the
   datastore root (`command_leases/`: lease id, key, serve, caller fingerprint
   and the process identity the writer marker uses) until its release. Before
@@ -8328,8 +10192,9 @@ which behaves as above.
   is compared without it. Anything else is `409 commit_lease-lost`, which
   never says whose lease holds the partition. Partitions no fenced lease
   covers keep the rules above. A command's lease is the leader's memory, so
-  a takeover ends it; an explicit lease is kept across one ("Leases kept
-  across a takeover" below). The partition's lease fence is the durable
+  a crashed leader's end with it, while one that stops cleanly hands them to
+  the next; an explicit lease is kept across either ("Leases kept across a
+  takeover" below). The partition's lease fence is the durable
   backstop.
 - **Older readers.** A swamp before #4121 judges a lease op's fence against
   the writer fence and would refuse the commit. Every request names what the
@@ -8384,7 +10249,8 @@ which behaves as above.
 - **Leases kept across a takeover** (swamp-club#4195). The leader keeps
   every explicit lease in the shared control plane
   (`control_plane_lease_store.ts`, `persisted_lease.ts`); a command's lease
-  is never kept. Each leader writes under its own prefix,
+  is recorded only when its leader stops cleanly ("Command leases handed
+  over" below). Each leader writes under its own prefix,
   `leases/<leaderFence>/<sha256 of the lock key>`, named by its writer-lease
   fence. A record holds the lease's id, lock key, principal, fence and
   hold, the hold left when it was written and the writing leader's time:
@@ -8392,8 +10258,8 @@ which behaves as above.
   - Written on acquire (a record that cannot be written refuses the lease,
     `503 lease_not_kept`), rewritten on renew (a failed write keeps the
     lease and is logged), deleted on release, expiry and forced release.
-    Shutdown (`dispose`, a lost lead) never writes or deletes one, so a
-    leader stopping after a takeover leaves its successor's records alone.
+    Shutdown (`dispose`, a lost lead) never writes or deletes one of these
+    records, so a leader stopping after a takeover leaves its successor's records alone.
   - A leader adopts (`DatastoreLockLeases.adopt`) at boot, before serve
     listens, and on every later takeover in `onLead`. It reads the highest
     complete prefix at or below its own fence (prefixes compared as
@@ -8436,6 +10302,92 @@ which behaves as above.
     leave out the leases not adopted yet. A commit is judged again under
     the forwarded-commit lock, where its lease is decided, and so is an
     accepted quarantined change.
+  - **Command leases handed over.** A planned restart or takeover does not
+    cancel a member's running method. A leader that stops writes one record,
+    `leases/<leaderFence>/handover` (`command_lease_handover.ts`), naming
+    every fenced command lease it holds: id, lock key, principal, fence,
+    TTL, time left and the lock request it was granted for.
+    - Stopping has two steps. When the drain ends, no lease is granted or
+      adopted any more, but members go on renewing and releasing. Once the
+      listener has closed, and with the writer lease still held, the record
+      is written and the leases end here. A node whose writer lease is not
+      confirmed writes nothing: a successor may lead already. The record
+      goes under the fence the node adopted at, since a fence moved in place
+      has no `complete` marker. A failed write is logged, and those commands
+      are cancelled as after a crash.
+    - The next leader copies the record with the explicit leases, before its
+      marker, and reads it once per lead, so a retry never brings back a
+      lease that ended meanwhile. A lease keeps its id, principal and fence,
+      and ends when its time left passes, with `WRITER_LEASE_CLOCK_SKEW_MS`
+      allowed. That allowance is never written to a record, so it does not
+      add up over several restarts. An explicit lease on the same key wins.
+    - The first pass tries each local lock once, so one busy lock costs no
+      other lease its few seconds. The record is removed only when every
+      lease in it is settled and a TTL record covers those adopted, so a
+      crash at any point leaves the next leader one of the two. A leader
+      stopping before then hands the unsettled ones on.
+    - A node from before this skips the record, and cancels the runs as it
+      always did.
+    - The member sends a failed renewal again after 500 ms instead of at the
+      next interval, up to its unchanged local deadline, about 9 s after its
+      last granted renewal with a 10 s lease. A restart or takeover longer
+      than that still cancels the run. A method that ends while a single
+      serve is down saves once serve is back (see **A save refused a
+      connection**). It sends a failed release again for
+      up to 5 s, shared by all of a command's locks, and drops its record of
+      the lease only once serve confirms, so the checkout's next command
+      frees one left behind.
+  - **Takeover grace** (swamp-club#5237). A crashed leader hands no command
+    lease over, and a leader deposed while partitioned could still have a
+    holder working under one. Only a serve node peers can reach (one with an advertised or
+    reachable listener address, which a team needs to forward writes) takes
+    part; a node bound to a wildcard or loopback address serves alone and
+    is unchanged. Before it grants or renews a command lease, such a leader
+    makes sure a record at `command-lease-ttls/<writer fence>` in the control
+    plane, under the fence current at that moment, covers that TTL and every
+    command lease it still holds, writing one (with its address) if not; it
+    checks the record, the fence and that its writer lease is confirmed
+    again just before the grant or the extension, and otherwise answers the
+    retryable `503 serve_not_leader` (a renewal keeps its lease, unextended).
+    A lease retaken in place at a new fence, which leaves the process
+    leading without adopting again, or a new lead, therefore records again
+    under the new fence before any further grant, so no live lease is ever
+    covered only by the record of a fence that has passed. A new leader
+    reads the records at or below its fence before it adopts, and until
+    its lead time plus the longest TTL another
+    node's term recorded (or a predecessor's own grace, carried in its
+    record as `graceUntil`, plus `WRITER_LEASE_CLOCK_SKEW_MS`) it answers
+    `POST locks` with `503 serve_not_leader`, a `Retry-After` and
+    `x-swamp-datastore-lock-grace-ms` (the grace left, which a member's
+    lock request waits out at once; no other refusal carries it), and
+    serve's own runs wait at the own-lock gate. Commits, renewals, releases
+    and the lease listing are not held. A term that granted no command
+    lease records 0, and a node's own earlier terms (a restart) count for
+    nothing, so a single node, or the first leader of a datastore, waits
+    for nothing. At a takeover only, a serve that led without a record
+    (`leases/<fence>/complete` with no TTL record: the first takeover after
+    an upgrade) or records that cannot be read cost the longest TTL,
+    120 s; serve's own runs whose lock wait is shorter fail with a lock
+    timeout then, as during a slow adoption. A record carries the longest
+    TTL a command lease that may still be live has: when a longer lease
+    ends, the leader lowers it to that, never below swamp's own command
+    lease TTL (`SWAMP_COMMAND_LEASE_TTL_MS`, 10 s), lowering what it
+    counts as recorded before it writes, so a longer grant meanwhile
+    raises the record first (swamp-club#5332). One long lease, an older
+    member's 30 s or an API caller's 120 s, so costs a successor its grace
+    only while it could be held, and a command lease renewed to a shorter
+    TTL keeps its later expiry, which the record goes on covering. A member
+    asks 30 s with `teamTtlMs` 10 s beside it; only a serve that takes part
+    in the grace grants the 10 s, so a serve running alone keeps 30 s
+    leases, and an older serve ignores the field. With the 10 s leases the
+    grace is 10 s. The trade: a member renews every 3.3 s and lapses its
+    lease about 9 s after its last granted renewal, so a leader stalled,
+    or refusing renewals while its writer lease is unconfirmed, for longer
+    than that ends the member's command retryably. A grant names
+    `waitedMs`, how long serve held the request before the lease started
+    (its own monotonic clock), and the member counts its deadline from its
+    send plus that, never more than has passed locally, so a contended lock
+    granted late in a long-polled request is not lapsed on arrival.
 - **Forced release** (swamp-club#4195). Without `--behavior`, `swamp
   datastore lock release --force` on a serve-mode checkout releases nothing
   (`released: false`, `no lock held`): serve's writer lease is serve's, and a
@@ -8477,11 +10429,29 @@ watch's catch-up is aborted when the watch stops, and the stop waits at most
 writing is left to finish, the stores close once it settles, and the next
 command catches up what it did not. The cursor moves only once
 a page is in the copy, so a crash between the two re-reads a page, whose
-commits are then duplicates. When a commit arrives past the copy's head + 1,
+commits are then duplicates. Until a catch-up has applied the feed's last page
+once, the copy holds only part of the datastore: `first_read_done` in the state
+file says whether it has, and a copy without it is neither read while serve does
+not answer nor taken offline. When a commit arrives past the copy's head + 1,
 the partition is read from serve first (`partitions/{p}/commits?after=`). That
 brings back commits hidden from the caller before a grant changed, and records
 serve's head. A page that is filtered to nothing still moves on by the limit
 it was read at, because serve's own log has no holes.
+
+**Bounded commit pages** (swamp-club#6310). Serve reads, checks and serializes a
+whole page of commits before its reply starts, and a member waits a fixed 10 s
+for that start (**A node that stops answering** below), so a page is bounded by
+the work it takes and not only by its commit count. `GET changes` ends a page,
+with `more: true`, before the commit that takes its JSON past
+`MAX_COMMIT_PAGE_BYTES` (8 MiB) or once it has worked for
+`COMMIT_PAGE_BUDGET_MS` (2 s), which also bounds a page for a caller who may
+read little of it. It always reads at least one commit, so the cursor moves. It
+reads the store a few commits at a time and ends the page if the store's file is
+replaced between two reads. `GET partitions/{p}/commits` is bounded the same way
+only for a caller that sends `bounded=1`: an older member moves on by the limit
+it asked for and would skip what a shorter page left out. The read that decides
+whether a write landed (`serveCommitOf`) never sends it, because moving past
+commits hidden from the caller would take them for absent.
 
 **Catching up past compaction** (swamp-club#4006). A feed read that serve
 answers `410` (a fresh copy of a compacted datastore, or one left behind the
@@ -8604,9 +10574,46 @@ that happens.
   a lost acknowledged write and fails as `serve_acknowledged_commit_lost`,
   dropping nothing. The drop and the feed reset are recorded in a durable
   repair note before anything changes, so an interrupted repair finishes on
-  the next catch-up; the read model is then rebuilt in full. A `behind` copy
-  during the seconds after a takeover is never repaired: the leader's head
-  is not yet past it.
+  the next catch-up. A `behind` copy during the seconds after a takeover is
+  never repaired: the leader's head is not yet past it.
+- **The read model after a repair** (swamp-club#5127). The note also keeps
+  what the dropped commits touched: their record keys, data names and lowest
+  feed position. The read model rolls only that partition back to the copy's
+  kept head, in one lock section, where it used to rebuild in full:
+  - In one state transaction it sets the partition's applied seq, and puts
+    back the touched keys' live records and file ownership and the touched
+    names' versions. Ownership is `decideFile` folded over the base row a
+    replay loads and then the partition's kept ops on the key, in feed
+    order. Owed and unreadable rows the dropped commits left go too.
+  - It then puts the touched keys' files back, re-projects the touched names'
+    catalog rows, and tells the run indexes those records changed. Serve's
+    replacement commits arrive by the next catch-up, and a copy never reuses
+    a dropped commit's position, so they land past the read model's cursor.
+  - The transaction leaves a marker until the files and catalog are done. A
+    lock section that finds the marker resets and replays every commit, so a
+    repair cut short is never read half done. The noted repair then runs
+    again, finds the state reset, and rebuilds in full.
+  - It rebuilds the whole read model, as before, whenever the rollback
+    cannot be shown to equal an in-order replay. Each case is recorded on
+    the `readmodel.repair_partition` span:
+    - a partition other than a model's or a run's, since config partitions
+      share keys across renames;
+    - a touched key outside the partition's aggregate by serve's binding
+      layout, live in another partition, or shown at another partition's
+      put;
+    - on a filesystem that folds case or Unicode spellings, a touched key
+      spelled like another key the state knows;
+    - a key whose path another decided key's file or directory claims;
+    - a file of the partition at or past the lowest dropped position that
+      the note does not name;
+    - a base load part way, an unfinished full rebuild, a state reset in the
+      same section, a copy head other than the kept one, or a read model
+      that has not applied the partition to it;
+    - a compacted base whose row for a key is another partition's, or whose
+      file row and record disagree;
+    - a kept file that cannot be put back.
+  - A note from an older swamp keeps no scope, and its repair rebuilds in
+    full.
 - **Refused.** Another log id, a head below the commit's seq, or another
   `txnId` at that seq that the repair did not resolve, fails the command with
   `serve_upstream_diverged`.
@@ -8724,10 +10731,10 @@ never relies on:
 
 | Serve's reply | The CLI's error | Exit |
 |---|---|---|
-| Unreachable when the command starts, copy has read the feed | offline mode ("Working offline" below): allowed work is queued and the command succeeds | 0 |
+| Unreachable when the command starts, copy has finished its first read | offline mode ("Working offline" below): allowed work is queued and the command succeeds | 0 |
 | Unreachable when the command starts, the work needs a lease the checkout does not hold | `datastore_v3_offline_lease_required`, nothing ran | 75 |
 | Unreachable when the command starts, a definition edit | `datastore_v3_offline_config_edit`, naming the definition by kind and name, nothing changed | 75 |
-| Unreachable when the command starts, a copy that never read serve's feed | `datastore_v3_serve_unreachable` (`ServeNeverReadError`): an empty copy would pass for an empty datastore, so nothing is read or changed | 75 |
+| Unreachable when the command starts, or slow to answer, and a copy that never finished its first read | `datastore_v3_serve_unreachable` (`ServeNeverReadError`): a part of the datastore would pass for all of it, so nothing is read or changed. The message says whether serve did not answer in time or could not be reached; the next command reads on from the last page applied | 75 |
 | Unreachable mid-command, request never sent | `datastore_v3_serve_unreachable`, outbox entry discarded, nothing changed (the offline rules never judged this command's work) | 75, or 1 when an earlier commit of the command landed |
 | Unreachable after the request may have reached serve | outbox entry kept; the next recovery settles or re-sends it | 1 (may land) |
 | `401` | the `swamp auth server-login --server …` hint | 1 |
@@ -8765,9 +10772,26 @@ the next tick, on the lease's own HTTP connection) are unchanged, so one
 stalled renewal never ends a run. Once a commit or a lease left unrenewed
 shows serve unreachable, the rest of the command fails at once instead of
 waiting out a request timeout per call, requests in flight included
-(`latchServeUnreachable`; a read never sets it). The teardown is then
+(`latchServeUnreachable`; a read never sets it). A commit refused a connection
+shows that only once its wait below has ended. The teardown is then
 bounded and releases the writer straight away, leaving kept entries for the
 next command.
+
+**A save refused a connection is sent again for a short time**
+(swamp-club#6230). A single serve that restarts refuses connections for a few
+seconds, and a method that ended meanwhile has done its work. A connection
+never made (`ServeUnreachableError` with `sent: "never"`) changed nothing at
+serve, so the commit goes again each second under the same txnId, until
+`SERVE_UNREACHABLE_RIDE_OUT_MS` (15 s) after the first refusal in a row or
+500 ms before the first lease the command holds lapses, whichever is first; the
+60 s takeover ride-out bounds the whole send. Then it fails as unreachable
+(exit 75), with no outbox entry left. A commit that may have reached serve
+(`sent: "maybe"`) is never sent again in that command. The wait needs serve to
+have answered the command before, so one that starts with serve down fails or
+goes offline at once. The latch aborts requests still connecting, which then
+count as maybe sent, so a send that gives up first waits up to 1 s for the other
+re-sends in flight to be refused too. A proxy that answers for a serve that is
+down (a 502) is an answer, not a refused connection, and is not waited out.
 
 **A lock request that got no reply is cancelled** (swamp-club#4559). Every
 `POST locks` names a fresh `requestId`. A request that may have reached serve
@@ -8780,10 +10804,37 @@ request id, the lease granted for it or that it was cancelled, for
 `LOCK_REQUEST_MEMORY_MS` (2 min), at most `MAX_REMEMBERED_LOCK_REQUESTS`
 (10,000) of them and `MAX_REMEMBERED_LOCK_REQUESTS_PER_PRINCIPAL` (1,000) a
 principal, so one caller's requests push out only its own; they are keyed by
-principal, so no caller can cancel another's. The
-record lives on the node that saw it, so a cancel that reaches a new leader
-before the old one's grant was adopted does not find the adopted lease; that
-lease ends with its TTL as before. An older serve answers the cancel 404.
+principal, so no caller can cancel another's. The record lives on the node
+that saw it; a lease handed over takes its request id along, and until such
+leases are settled the next leader answers a cancel `503 serve_not_leader`. An
+older serve answers the cancel 404.
+
+**A lock request lost in a takeover is asked for again once its cancel is
+confirmed** (swamp-club#5236). The same applies to a `serve_not_leader` reply
+with `inFlight`. The cancel is confirmed only by a 2xx reply naming
+`cancelled: true`, which only a leader whose lease is confirmed sends: it has
+released any lease granted for the id and refuses the id from then on. A
+cancel refused as not the leader, even in flight, is sent again, since
+cancelling is idempotent. A confirmed cancel is followed by a new `POST locks`
+under a new `requestId`, all within the 60 s takeover ride-out from the first
+loss and with the same backoff. An unconfirmed cancel (404, a timeout, a lost
+connection, the unreachable latch) fails as before, with the first error, and
+nothing is sent again. A request naming `holdMs` is never asked for again:
+its lease is kept, so a new leader could adopt it without its id. The
+local lease deadline runs from the send of the request serve granted, not
+from the first ask, since serve's TTL starts no earlier.
+
+A command grant made elsewhere stays unusable. A `POST locks` lease without
+`holdMs` is handed over only by a leader that stops with its lead confirmed, so
+no new leader adopts one granted while the lead was not. A leader checks its lease
+again before answering a grant or a renewal. A command grant made while its
+lead went unconfirmed (a process stopped past its lease, perhaps taken over) is
+released and answered as `serve_not_leader`, so no caller learns it. A grant
+naming `holdMs` is answered 201 as before: its record is kept, and a next
+leader may already have adopted it, so undoing it here would leave the key held
+by a lease no caller knows, for up to its hold; its holder renews it at the next
+leader. A renewal made while the lead went unconfirmed is answered as
+`serve_not_leader` too, and keeps the lease for a leader that regains its lead.
 
 **A node that stops answering fails a request in seconds** (swamp-club#4559).
 Behind a load balancer whose health check only opens a TCP connection, a
@@ -8796,7 +10847,10 @@ allowance, never past the whole timeout. The base depends on what serve does
 before it answers:
 
 - a read, a chunk check, a lock acquire, renewal or release:
-  `SERVE_RESPONSE_BASE_MS` (10 s, never more than `SWAMP_SERVE_TIMEOUT_MS`);
+  `SERVE_RESPONSE_BASE_MS` (10 s, never more than `SWAMP_SERVE_TIMEOUT_MS`). The
+  setting cannot raise it, so a stopped node is always found in seconds; the
+  feed, the base and a bounded partition page limit the work serve does before
+  its reply starts instead;
 - anything else, a commit or batch above all, which waits for serve to confirm
   the write replicated: `SERVE_COMMIT_RESPONSE_BASE_MS`, serve's own request
   confirm deadline (`SERVE_REQUEST_SYNC_DEADLINE_MS`, 10 s) plus 5 s.
@@ -9011,12 +11065,148 @@ twice.
   the restatement: the rebased version then becomes latest and the report
   says so. Keep-last-N collection does not count restatements.
 - **Under its lease** while serve still holds it. One that lapsed, was
-  released or force-released, or was superseded is sent under no lease,
-  rebased: never applied over what landed meanwhile. Refused because
-  another holder's lease covers the behavior now, it stays `offline` for a
-  later flush.
+  released or force-released, or was superseded is sent under the lease the
+  checkout holds now on the partition (its explicit lease or the command's
+  own), then under none, rebased: never applied over what landed meanwhile.
+  Serve refuses an unleased commit while any lease covers the partition,
+  the checkout's own newer lease included, so without that step an entry
+  whose lease ended before the flush waited for ever behind the newer one
+  (swamp-club#5313). A lease serve refused is never named again. Refused
+  under all of them, another holder's lease covers the behavior now: it
+  stays `offline` for the first flush after that lease is released.
+- **The checkout's own queued versions follow the landing.** A queued unit
+  leaves its files as if it had landed, at the numbers it queued. When an entry
+  lands renumbered, by this flush or by another copy of the checkout whose
+  landing recovery settles, every version it moved (`from` ≠ `to`), or every version a landing serve could
+  not show queued, is retired at teardown (`retireQueued`, `retireQueuedVersion`).
+  Retiring removes the catalog row and the uncommitted files at the queued
+  number and keeps any commit there, such as
+  another member's version that took the number. Before this, the queuing
+  checkout listed a version no other member had (swamp-club#5321). Each version
+  the landing moved is also recorded in the checkout's read-model state
+  (`queued_leftovers`, per namespace) until a retire removes it or finds a
+  version live at its number. A retire the outbox holds back, because a queued
+  entry still holds the number, keeps its row and the writer marker, and the
+  teardown sweep of a later writer retires it once the number is free
+  (swamp-club#5449). The next command's interrupted-writer recovery is not
+  enough on its own: its targeted scan keeps an unowned file written before the
+  marker's `since`, which an offline write from an earlier command always is.
+  Only its full path, taken while dirty tracking is under 2 s old, removes it.
+  The table is created at open outside the migrations, so the schema version
+  does not change and an older swamp still opens the state, ignoring the
+  table. A reset keeps it; the outbox's `outbox_landed_offline` rows are pruned
+  8 days after a later landing, so they cannot carry the candidate alone. The
+  sweep waits while the read model is incomplete or a rebuild is unfinished: a
+  reset clears the versions it shows, so a member's version at the number
+  would read as a leftover. A row whose retire fails three times is given up
+  with a warning, and one the sweep cannot place is dropped.
+- **Versions earlier builds left at queued numbers are swept once.** Before
+  the retire, a landing that renumbered left its files at the queued number,
+  a version serve never held, so retention never removes it
+  (swamp-club#5370). The first writing command after the upgrade, online and
+  with a current copy, queues for the same retire every version its own
+  `outbox_landed_offline` carries show moved away (`from` ≠ `to`). Each one is
+  kept if an applied version or a queued entry holds the number. Once the
+  retire completes, the read model's `queued_leftovers_swept:<namespace>` stops
+  it for that namespace; the single key an earlier build kept counts as swept
+  for every namespace. Records pruned 8 days after a later landing, carry-less
+  rows, or a reset outbox leave nothing to find for versions an earlier build
+  left; those stay for a hand cleanup.
+- **Version directories whose every file a commit removed are swept once.** A
+  member checkout can hold a version directory whose every file the read model
+  records as removed by a commit (`present 0` in `materialised_keys`, such as
+  serve's retention `data.gc`), though the files are on disk; `data versions`
+  reads the directories, so that member lists a version the others do not
+  (swamp-club#5370). What left them is not known. The teardown that sweeps
+  #4139's leftovers, online with a current copy, walks the namespace's `data/`
+  files (`tombstonedVersionDirs`) and queues for the same retire each version
+  directory that holds only plain files, each with a row that says removed.
+  It never queues a directory holding a subdirectory, a symlink, a file with
+  no row (local or uncommitted work, which the retire would take too), a
+  present file, or a file a present key of another spelling folds onto (on a
+  case- or normalisation-insensitive filesystem it may be that key's file).
+  The walk keeps its place in `rebuild_progress` and stops at the teardown's
+  budget (2 s), so a large checkout finishes over several commands. Each
+  queued directory stays noted as pending until a retire handles it, and one
+  a queued write kept is noted beside the walk's place; a walk that sees the
+  whole tree with nothing pending or kept sets
+  `tombstoned_versions_swept:<namespace>`, and any other starts the next walk
+  from the top. A directory three walks keep is given up with a warning. A
+  full rebuild clears `rebuild_progress`, which only restarts the walk. A file
+  left the same way after the flag stays until the reboot check (which expects
+  any `present 0` key still listed unsynced absent) or a rebuild removes it.
+  A base load brings no row for a file whose deletion the base has forgotten
+  ("v3 history compaction", decision 2), so the walk then takes that file for
+  local work and keeps it.
+- **A recovery shows the checkout's own queued writes again.** Every read-model
+  recovery, targeted or full, ends by re-projecting the outbox's still-queued
+  entries (marked offline, not abandoned, not landed) in outbox order: each
+  key's queued bytes and the entry's catalog rows (`projectCatalog`, per commit,
+  no seq filter), with no applied or ownership row, so a landing catch-up
+  replaces them with serve's commit (swamp-club#5331). Without it a dropped
+  unit's sweep or a full rebuild hid the member's own write until it landed.
+  It never writes over committed data:
+  - a key is overlaid only when no commit after the entry's base touched it
+    (wrote or removed it) other than this checkout's own landed offline
+    writes (`outbox_landed_offline`); any doubt, such as a compacted or
+    unreadable partition, counts as touched;
+  - a version is hidden, its files and its name's `latest` with it, when an
+    applied commit holds its number or another writer's commit changed its
+    name's `latest` after the base; it renumbers when it lands;
+  - `latest` always names a version whose files are present, and the
+    catalog's latest agrees: an entry that fails partway, or is aborted,
+    takes back its new files and restores each file it overwrote from a hard
+    link taken before the write (`_datastore_v3_overlay_undo`, cleared at
+    each overlay's start).
+  A recovery rewrites nothing already on disk with the queued bytes (inline
+  content compared byte for byte, blob content by sha-256), so an unchanged
+  queue costs one read of each queued file and no write or sync.
+  This checkout's own **online** writes after the base count as another
+  writer's: in a checkout whose queue stayed stuck while its online writes
+  landed (r8's `off-rel`), the member sees the committed `latest` and outputs
+  after a recovery, with its queued versions still listed. Entries skipped
+  for a taken number or chunks the cache lacks are named in one log line.
 - **A removal whose target changed** (its version no longer live, or its
   record's digest moved) is `rejected`, with the rest of its commit.
+- **A partition serve does not show the member** (`404` on its commits: a
+  behavior's definition needs `admin` on it, a vault's config `read` on that
+  vault) affects that partition's entries only (swamp-club#6579). A `404` for
+  the namespace, or a proxy's own, is no such answer and fails the command. A
+  partition not shown is never taken as empty or unchanged:
+  - The checkout reads serve's feed, which shows a member commits the
+    partition's route withholds, then sends the entry on what its copy holds,
+    and only when that copy holds the commit the entry was queued on and every
+    one since. The base may be a head serve only named in a stale refusal, and
+    the feed withholds a whole commit when any of it may not be read, so
+    either can stand for a change the member never saw.
+  - Otherwise it is `rejected` (`unreadable-moved`) and kept, as is one serve
+    refuses because it holds more. So a member who may run a behavior but not
+    read its data keeps offline runs of it until they may: serve does not show
+    them even their own commits. Each writing command tries again, and what was
+    queued after it in the partition waits (`queued-behind`). A behavior's own
+    record only an admin may read, so no grant would let it go: it is refused
+    once (`unreadable-definition`).
+  - The send is recorded first (`sentMaybeAt`), since no later read could
+    show that it landed. A refusal that proves no send of it ran takes the
+    record back.
+  - Refused as `forbidden`, it is `rejected` (`grant-missing`), not
+    `quarantined`: serve keeps no quarantine of a partition its author may not
+    read, so no admin could accept it. Each writing command sends it again, so
+    it lands once the grant is there. Serve knows a behavior not created yet
+    by its id alone, so the reason names the grant on its type; for a restricted type
+    it names the admin access serve asks for.
+  - A `forbidden` answer to an entry sent before proves nothing about the
+    earlier send, as serve judges access before it looks up the txnId, so
+    its reason says it may already be in the datastore. Recovery says the
+    same of a prepared commit it drops without being able to read back.
+- **Nothing recorded under a behavior goes before its create**
+  (swamp-club#6580). Serve refuses a create whose name another checkout took
+  meanwhile. Entries of a
+  behavior whose queued create has not landed wait with it
+  (`create-not-landed`), and are `rejected` with it (`create-refused`), the
+  unit's run records too, even one that wrote no data: serve would otherwise
+  hold data under an id no name leads to. A create `rejected` by an earlier
+  flush holds what was queued under it since.
 - **Refused for a grant** (`403` with reason `forbidden`) is
   `quarantined`; refused for its content (`content-refused`, a forwarded
   run's outputs) is `rejected`.
@@ -9027,27 +11217,57 @@ twice.
   `rejected`. Queued versions also count the outbox's pending entries, so an
   offline write does not take a version an unconfirmed commit holds.
 - **Serve unreachable again** stops the flush; the rest stays `offline`.
+- **A txnId serve says landed already** (`409 txn_id_reused`, a copy that
+  could not see its own landed commit) is judged on serve's commit under it,
+  read from the entry's base to serve's head:
+  | serve's read | the entry |
+  | --- | --- |
+  | the same writes, renumbered | lands; its queued numbers are retired |
+  | different writes | `rejected` (`txn_id_reused`), never sent again |
+  | serve compacted past the base (`410`), the rest read to the head without it, and the `409`'s landed `seq` at or below the compaction point | lands unverified, with one notice; every number it queued is retired, a commit there kept |
+  | not found otherwise (past serve's replicated head, filtered, or a serve whose `409` names no `seq`), failed, timed out, or did not advance | the entry's partition waits (`serve-unconfirmed`); the next command sends it again |
+  An abort is rethrown. Only a confirmed difference rejects: the refusal
+  itself says the txnId landed. Compaction is bounded by retention, not by
+  what serve replicated, so a fold of an unreplicated tail (a clock running
+  ahead or a forced `--before`, then a takeover in the same window) is the one
+  case an unverified landing could still be wrong.
 - **An error of the entry's own** (a chunk missing from the checkout's
   cache, content that does not check, a commit that cannot be rebuilt)
   makes it `rejected`, and the flush goes on. Any other local failure (a
   full disk, a refused permission) stops the flush and the entry stays
   `offline`, tried again by a later command.
 - An entry that may have reached serve and is still unsettled past the
-  8-day txnId retention (`COMPACTED_TXN_RETENTION_MS`) cannot be settled
-  by txnId: it is `rejected` (possible duplicate), never resent blind.
+  8-day txnId retention (`COMPACTED_TXN_RETENTION_MS`) is judged on the
+  partition's log since its base, once caught up: landed, it settles; absent
+  while nothing past its base is compacted, it never landed and is sent as
+  any queued entry. A copy behind serve's compaction loads serve's base, so
+  its own compaction point covers serve's. Only once compaction passed its
+  base, so its txnId may be pruned, is it `rejected` (possible duplicate),
+  never resent blind.
 - Each command reports once what its flush did: versions rebased, which
   version holds each name's latest once the flush ends (`latestAtEnd`),
   entries rejected or quarantined. Each rejected write is named
   (`rejectedWrites`: behavior, data name, version, txnId, reason, whether it
   retries, what to do), with a warning per write on stderr in log mode, and
-  `datastore status` lists the same per entry.
+  `datastore status` lists the same per entry. Each entry left waiting is
+  named too (`waitingWrites`: behavior, txnId and why: another holder's
+  lease, a version serve keeps refusing, queued behind one of its
+  partition's that waits, serve unreachable, an unanswered send, a local
+  failure, serve's commit under a reused txnId left unread). A behavior whose head entry serve refused gets one warning
+  naming the count, the reason and how they land; the unreachable cases are
+  not warned twice, as the command already says it works offline.
+- **Releasing a lease** that offline entries were queued under still
+  releases it, and `model lease release` warns with their count
+  (`queuedOffline` in json): the next writing command in the checkout sends
+  them, under a lease it holds then or under none, and they wait if another
+  holder takes the lock first.
 
 **Quarantine.** A quarantined entry is deposited with serve, with its
 chunks: a revoked principal cannot `PUT chunks`, so serve keeps both in the
 control plane under `quarantine/<txnId>`, with the depositing principal and
 the reason. A deposit takes one of its caller's upload slots
 (`MAX_CONCURRENT_CHUNK_REQUESTS`, shared with commits and chunk uploads;
-`429` past them) before its body is read, and its txnId is lowercased
+`429` past them, where a commit would wait) before its body is read, and its txnId is lowercased
 before anything reads it, the form every landed commit carries, so a
 re-cased copy of a landed change is answered `quarantine_landed`. Its
 chunks are decoded only once the checks below keep it
@@ -9127,9 +11347,9 @@ an admin": kept, never sent again.
   records it now allows only through a reset of the copy (swamp-club#4089,
   "Reset when the caller's read access changes" above): the second command
   after the change, or later within the cooldown.
-- A command's lease lives in the leader's memory: a takeover ends it and
-  cancels its run. Explicit leases are kept ("Leases kept across a
-  takeover").
+- A command's lease lives in the leader's memory: a leader that crashes, or a
+  restart or takeover longer than the lease, ends it and cancels its run.
+  Explicit leases are kept ("Leases kept across a takeover").
 - Recovering an explicit lease from a member who never came back is an
   admin's forced release; nothing ends it sooner than its hold of up to
   24 h.
@@ -9187,6 +11407,202 @@ an admin": kept, never sent again.
   takes over from a leader while a member holds an explicit lease (Workers
   as machines): the lease survives and its renewal succeeds.
 
+### Team mode: lazy model files
+
+A serve-mode checkout's first command loads serve's compacted base. Writing
+every model's data and output files then costs the first command minutes on a
+large datastore, though a command touches a few partitions. So the base load,
+and every page applied after it, writes as before except a model partition's
+data content files (`data/<type>/<id>/<name>/<version>/raw`), which it records
+as **owed**: logically present, not yet on disk, their chunks not fetched.
+`metadata.yaml`, latest markers, outputs, and config, definition and run files
+are always written, since their readers do not hydrate. A content file is owed
+only when nothing is on disk at its path; one already there is written at
+once.
+
+**The contract.** Data content files under `.swamp/` for partitions this
+checkout has not touched may be absent until hydrated. Read them through swamp
+(`data get`, `data query`, expressions, methods, an extension's async
+`getContent`), which hydrates on read, or run `swamp datastore sync --hydrate`
+to write every owed file, for tools that read `.swamp/` directly. A printed
+`contentPath` may name an owed file not yet on disk, and an extension's
+synchronous `getContentSync` and `getContentPath` cannot hydrate, as with a
+lazy v2 datastore. Switching a checkout to `hydrationStrategy: full` stops new
+owing; files already owed still hydrate on read or on `sync --hydrate`.
+
+**When it applies.** `v3LazyModelFiles` (`lazy_hydration.ts`) decides: a
+serve-mode checkout whose `hydrationStrategy` is unset or `lazy`. A
+filesystem-mode v3 checkout, a bucket checkout, and `hydrationStrategy: full`
+never owe files; `full` is the opt-out for a checkout whose `.swamp/` other
+tools read. `v3LocationOf` (`repo_context.ts`) sets `lazyModelFiles` on the
+location it binds, from the extension config's `hydrationStrategy` or, for a
+filesystem config, the marker's, and `v3DatastoreFor` opens the handle with
+it.
+
+**Never stale.** Laziness changes when a file is written, never what a read
+sees:
+
+- a page apply that writes or removes a key clears its owed row in the same
+  state batch, so an owed row never outlives a newer commit to its key;
+- a hydrate writes the file only when the owed row still matches the read
+  model's state (owner and mark), through the guarded write, under the read
+  model's exclusive section and the writer section or lease a catch-up takes;
+  one that cannot take it fails loudly;
+- the owed row is cleared only after the file lands, so a crash mid-hydration
+  leaves the key owed and the next read hydrates it again.
+
+**Reads.** `v3RepositoryFactoryConfig` gives a lazy checkout's contexts an
+owed-only `HydrateFileHook` (`v3OwedFileHook`, marked `owedOnly`) that calls
+the handle's `hydrateOwedPath`. The unified data repository consults it only
+when a content file is absent; it never refreshes a present or short file as
+a v2 lazy hook does, so `isContentAcceptedSync` and the accepted-short rules
+are unchanged. A path the hook reports not owed falls through to the
+unreadable-content lookup, so an unreadable record still fails loudly and
+never reads as absent.
+
+- `data query` and `data get`: the async match reports a row with absent
+  content, `ensureContentLocal` hydrates it, and the match runs again, so an
+  owed row is never dropped as stale. A row that is neither owed nor present
+  stays dropped. The synchronous match (`querySync`, used by
+  `data.listVersions`) cannot hydrate, so on a repository whose content may
+  be owed (`contentMayBeOwed`) it keeps the row, as a lazy v2 datastore's
+  match does.
+- Expressions: the resolver's prepare step (`ensureReadSet`,
+  `ensureContentLocal` before `data.latest`'s synchronous record build, and
+  `materializePath`) goes through the same hook, so a synchronous read of an
+  owed file sees its content.
+- Locks: a behavior lock and a run claim hydrate their partition's owed files
+  before the work under them runs (`hydrateV3BehaviorPartition`,
+  `hydrateV3RunPartitions`), from the serve lock's `onAcquired` after its
+  catch-up and from `catchUpV3AfterBehaviorLock` and `catchUpV3AfterRunLock`,
+  for at most `LOCK_HYDRATE_BUDGET_MS` (2 s, swamp-club#5219). A partition
+  owing more than that writes stays owed past the budget, and the work's reads
+  hydrate the files they touch, so a lock on a large partition no longer waits
+  for every owed file (a returning member's lock took 60 s for about 36k).
+- A command's end hydrates nothing: on a writing member each catch-up owes
+  other members' files, and writing them all at every teardown costs more CPU
+  per write than writing them as they applied. An owed file waits for a read, a
+  lock on its partition, or `swamp datastore sync --hydrate`.
+- `swamp datastore sync --hydrate` drains every owed file and reports the
+  count (`{"mode":"hydrate","filesHydrated":N}` in JSON). On a v2 datastore it
+  is refused with `hydrate_not_supported`. `datastore sync` takes serve mode
+  (`SERVE_UPSTREAM_COMMANDS`) so `--hydrate` reaches the copy that owes the
+  files; without the flag it refuses a format 3 datastore as before, now
+  without binding its storage.
+
+### Team mode: joining from a head base
+
+A fresh member's copy (no feed read, no base) asks serve for a **head base**
+before its first feed read: serve's base folded through a follower's applied head, sent as one
+stream. It installs that base, so it replays no retained tail, and its read
+model loads the base with no net plan and no tail. A member that cannot use one
+pages serve's base as before.
+
+**The trust model is the paged base's.**
+
+- **Filtering.** Serve filters each entry for the caller who asked, with the
+  paged base's own rule (`projectBaseEntry`, shared by both routes). A
+  partition's marks come from the fold the entries came from.
+- **Parsing.** The member parses every entry with the paged base's parser
+  (`observedBaseEntryFromJSON`), stages it in `ObservedBaseStaging`, and
+  installs it with `installObservedBase` and `recordBaseLoaded`. Partition heads
+  come only from the partition entries it was sent.
+- **What a head base carries.** No paths, no read-model rows and no catalog
+  rows: the member derives everything itself, as after a paged load.
+- **The manifest** names the format, the namespace, the log id, the head and the
+  fold generation. It names no partition, so it discloses nothing the caller
+  may not read.
+
+**The stream:** `GET head-base`.
+
+- The body is gzipped NDJSON: a manifest, the entries, and a trailer holding the
+  rows, bytes and SHA-256 of the uncompressed lines before it.
+- It is served as `application/gzip` with no `content-encoding`, so the member
+  decompresses it itself.
+- **The member's caps.** It counts compressed and decompressed bytes against a
+  64× expansion, 4 GiB, a row cap and a 16 MiB line cap, so a bomb is refused
+  before it is staged.
+- **Checks before install.** The trailer, and the manifest's log id against the
+  log id the member recorded.
+- **Staging is never resumed.** Its file is removed on any refusal, cut-off or
+  crash, and the member then pages from the start.
+
+**Where it is offered.**
+
+- `head-base` is in `x-swamp-datastore-features` on every node of a bucket team
+  alike, unless `SWAMP_SERVE_HEAD_BASE=off`. The client's flags are
+  last-writer-wins, so a per-node flag would flap.
+- A node with no current fold answers 409 `head_base_elsewhere`. That covers the
+  leader, a stale follower, and a follower still seeding. The 409 carries
+  `retry`: true from a follower, or from a leader with a follower subscribed to
+  its commit feed; false otherwise. The generic read-refusal retry ignores 409.
+- The member asks once per catch-up:
+  - with `retry`, up to five times. Each 409 retires the connection it came on,
+    pooled or not, so the next ask is placed afresh: with one follower beside
+    the leader, 1 join in 32 reaches only the leader;
+  - without it, or on an older serve's 404, it goes straight to the feed. So a
+    team with one serve pays one request per fresh join, and never more.
+- Filesystem teams have no fed follower copy, so they never offer it.
+
+**The fold** (`HeadBaseDriver`, `HeadBaseFolder`).
+
+- **Where it lives.** Each follower keeps its own fold under its copy's
+  directory (`head-base/`).
+- **Seeding.** The fold is seeded once from the copy's own base, read in pages
+  through the store serve already holds.
+- **Feeding.** It is fed the copy's commits at the leader's cursors
+  (`appendFromLeader`), up to `min(copy head, commitFeed.bound())`. It is never
+  fed past the commits whose policy and resolver effects the follower has
+  applied.
+- **Which history a fold belongs to.** The log id is not enough: a restore keeps
+  it, even one that rolls the copy back and gives it another history. A fold
+  records the copy store it was built from, that store's file generation (which
+  moves whenever a restore replaces the file) and the `txnId` of the commit at
+  its head. A refresh that finds any of them changed, or the head commit gone,
+  drops the fold and seeds afresh. An offer, and every streamed page, refuses a
+  generation built from a file since replaced or whose head commit the copy no
+  longer holds. Any later fold or cache keyed on the copy's history follows the
+  same rule.
+- **Folding.** At most every 5 min, or every 60 s while 200 commits are pending
+  (each fold copies the whole base), it folds through that head with the
+  same compaction the leader runs, passing the fold's own writer fence.
+- **Publishing.** Each fold is published as an immutable generation file, a copy
+  of the closed working store. A stream holds its generation open; a superseded
+  generation is removed when its last stream ends.
+- **Threading.** The fold runs in-process, as the leader's own compaction does:
+  in batches that yield between them. A Worker's module named by URL is not
+  in the bundled release binary, so no production Worker is started.
+- **Replay.** The fold store opens `replayed: true`, so an append applies as a
+  replay does and skips only the version-reuse check. The seed takes each
+  partition's marks as the copy stands now, ahead of its base; a version
+  recorded after the base and removed since is already "removed" in the seed.
+  The leader validated every commit, and after the replay the fold's marks
+  equal the copy's. A rule pins `replayed: true` to the fold.
+- **Back-off.** A refresh that fails drops the fold, so the next one seeds
+  afresh, after 10 s doubling to 10 min. Each distinct failure is said once, at
+  info.
+- **Fences.** The seed starts with no writer fence, and each replayed commit
+  raises it to the commit's own, so commits written before the copy's
+  current fence fold as the copy took them.
+- **Stopping.** On a lease take the driver is abandoned: nothing more is offered
+  or folded, the seed stops between pages and the fold between compaction
+  batches, and the take never waits. A file copy in flight cannot be
+  interrupted, so it ends in the background; shutdown waits for it. A leader
+  never folds or streams.
+- **Logs.** A seed's start and end, each publish, each failure, and a skip with
+  its reason, all at info, so a follower without a fold says why.
+- **Limits.** Four streams per node, one per principal.
+
+**Mixed versions.**
+
+- A new member of an older serve hears no `head-base` feature, so it pages.
+- An older member of a newer serve never asks for one.
+
+**Equality.** The reference is the per-caller base the leader would serve after
+compacting exactly through the head. A commit the caller can read only in part
+is hidden whole by the feed but shown entry by entry by a base, as after the
+leader's own compaction.
+
 ### Team mode: leader election and followers (datastore rework Phase 5)
 
 Before swamp-club#4096 a v3 serve ran single-instance: a second serve node
@@ -9199,17 +11615,22 @@ datastore, and the writer lease elects the leader.
 runs work and keeps the leader's timers. The others follow. Serve asks for
 its hold with `followV3Lease`: `holdV3Writer` (`follow: true`) tries the
 lease once, without the lock timeout, and a busy lease leaves the node
-following, its copy made current for reads (`followV3Datastore`). Nothing is
-recovered, marked or replicated by a follower.
+following, its copy made current for reads (`followV3Datastore`), or left
+trailing for the commit feed to complete (below). Nothing is recovered, marked
+or replicated by a follower.
 
 - `ServeLeadership` (`src/serve/serve_leadership.ts`) tracks the role. On
   every tick (10 s, or just after the holder's lease expires when that is
   sooner) a follower tries the lease once and, when it is busy, restores its
-  copy from the published lineage when it is behind
-  (`refreshV3FollowerCopy`) and reads the leader record. A refresh still
+  copy from the published lineage when it is behind, or holds commits past
+  the head's acknowledged mark that it wrote as leader and never replicated
+  (`refreshV3FollowerCopy`), and reads the leader record. A refresh still
   running when the holder's lease expires runs to its end, and the next tick
   tries the lease (swamp-club#4679, "Phase 4D2" in
-  `datastore-litestream.md`). A follower whose leader says it is stepping
+  `datastore-litestream.md`), unless it runs 60 s past that lapse, when it
+  is taken for hung and aborted. No other wait in a follower's tick outlasts
+  the tick, so a leader that stalls with its feed socket open is replaced
+  once its lease lapses (swamp-club#5040). A follower whose leader says it is stepping
   down (a `steppingDown` frame on the commit feed, for a subscriber that
   named the `leader-stepping-down` feature) or whose feed the leader's end
   closes is awaiting a new leader (`leaderGoing()`): it tries the lease every
@@ -9229,6 +11650,40 @@ recovered, marked or replicated by a follower.
   instance id) carries into following. Team mode needs a supervisor that
   restarts serve: the Docker image's restart policy, systemd, launchd or
   Kubernetes.
+- A leader that cannot commit steps down (`wireLeaderCommitHealth`,
+  `src/serve/leader_commit_health.ts`). Every storage failure on its own
+  commit path counts once: an append or read-model catch-up that fails
+  (`onV3CommitOutcome`), and a forwarded commit or other datastore API write
+  that fails. A storage failure is a full disk, an I/O error or read-only
+  storage, read from SQLite's and the OS's error codes in the error or its
+  causes, and from no message but two fixed ones: SQLite's own text on an
+  `exec()` error, which `node:sqlite` throws without an errcode, and the
+  Litestream sidecar's own report of its writes, since a refusal can fill a
+  message with a client's record key;
+  locks, refusals and the network never count. A landed commit, or
+  a catch-up that applied one, starts the run again. Three failures in a row
+  spanning at least 10 s trip it, so neither one failure nor a burst of
+  commits failing together does. Once a run has begun the leader also writes a
+  small probe file beside its copy every second (`probeStorage`); a probe that
+  fails counts like a commit, so the trip comes about 10 s after the first
+  failure whatever the commit rate, and a probe that succeeds counts for
+  nothing, since a small write can land while replication still cannot. A
+  datastore API write that fails on the leader's own storage, before or after
+  the trip, is refused as `serve_not_leader` rather than an internal error:
+  nothing was acknowledged, and the retry reaches the next leader, or finds a
+  commit that did land by its txnId. On the trip the leader logs the cause,
+  answers `/ready` 503 `cannot_commit`, refuses datastore API writes as
+  `serve_not_leader` (naming no leader, so clients retry and reach the next
+  one), stops renewing its writer lease (`stopV3WriterRenewal`) and stops as a
+  lost lead does, exiting 75 and releasing the lease at exit. Followers, told
+  it is stepping down, try the lease every second, so one leads within about
+  25 to 35 s of the trip whatever the shutdown drain: the unrenewed lease
+  lapses at its TTL plus the skew allowance, and the fence at the append
+  refuses anything the draining node commits after that. The restarted node
+  follows once it boots. Two limits are accepted: a node whose storage is
+  still full can win a released lease back before the standby takes it and
+  trip again, and a team of one restarts on every trip instead of staying up
+  for reads.
 - The lease and its fence alone decide who commits. The leader record
   (`leader/current` in the control plane: instance, fence, node address,
   since) only names the leader to followers, so a stale record can name the
@@ -9236,9 +11691,15 @@ recovered, marked or replicated by a follower.
   listener's (`scheme://host:port`); a wildcard or loopback bind address
   names nothing another host can reach, so the record leaves it out unless
   the node advertises one (`--advertise-address`, swamp-club#4120), which
-  the record names instead. Serve warns at start-up when the advertised
-address is plain http to a host that is not loopback: the peer key and
-forwarded credentials would cross the network unencrypted.
+  the record names instead. Serve refuses to start when the advertised
+address is plain http to a host that is not loopback, since the peer key and
+forwarded credentials would cross the network unencrypted, and a node joining
+a team refuses when the leader record names such an address (an older or
+opted-out leader). `--allow-cleartext-advertise` (serve.yaml
+`allow-cleartext-advertise`) accepts the risk, leaving a start-up warning. The
+listener's own address is never plain http off loopback: an off-loopback bind
+already requires TLS. A leader record that cannot be read at start-up is not
+judged, and a later leader is not re-checked at runtime.
 - A node takes the lead in order: it records itself, does the leader's work
   (below), and only then changes its role, which opens its request gates, so
   what it settles and sweeps on taking the lead is never work it has just
@@ -9294,7 +11755,16 @@ nothing was taken, so a retry is safe), in one place per surface:
   refused token is logged with its reason and the node's uptime, readiness,
   role and catch-up state (the cursor applied, and the leader head named at the
   last check, which can trail it), and a token name locked out after five
-  failures in a row is logged when the lock starts.
+  failures in a row is logged when the lock starts. After that, a team
+  follower answers `/ready` 503 `feed_silent` when its leader's commit feed
+  has sent no frame for 12 s (`FollowerFeed.silenceReason`, counted from each
+  frame's arrival and not reset by following the same leader again after a
+  restore) and the holder's lease, as its last tick read it, is past its lapse
+  plus 1 s, unless it is taking or holding the lease; a team leader whose lease
+  the store has not confirmed within its TTL answers 503 `lead_unconfirmed`
+  (`ServeLeadership.unreadyStatus`). Some node therefore answers `/ready`
+  while a frozen leader is replaced, as "Load balancer health checks on a team"
+  in `design/primitives/serve.md` describes (swamp-club#5231).
 - Webhooks: a verified delivery gets a 503 with `Retry-After`, naming no
   leader. Cron fires are left to the leader (the fire dedup answers
   "claimed by another instance"), as they are by a leader whose lease was
@@ -9355,7 +11825,52 @@ already bounded by its published mark. A commit whose replication confirm
 fails with `writer_fenced` is answered `503` with its seq (may land); the
 member's commit sink checks the current leader for its txnId, sends it again
 under the same txnId when it is absent, and serve answers a re-send of a
-landed txnId from the commit it landed, so the write lands once.
+landed txnId from the commit it landed, so the write lands once. Any `503`
+may-land is re-sent under its txnId up to twice before the commit fails
+(swamp-club#5089); one still unconfirmed is never counted landed from a read
+of serve's partition in that command, and its failure is not retried under a
+new txnId.
+
+Serve stops waiting for a landed commit's replication in time for that 503 to
+reach whoever is waiting (swamp-club#5317). The confirm's deadline is anchored
+to the request's arrival as a follower's forward deadline is to its send:
+`commitConfirmDeadlineAt` gives min(now + `CONFIRM_BOUND_MS`, arrival +
+`FORWARD_COMMIT_RESPONSE_BASE_MS` − 1 s + the upload allowance for the request's
+content length), and never less than now + 500 ms, so at least one sync round
+runs. A commit whose stages before the confirm ran long is then answered a
+may-land 503 the member rides out, rather than the member's reply-start
+deadline running out into `COMMIT_MAY_LAND` exit 1. The shared sync keeps its
+own 10 s; only each waiter's deadline moves. A member with a shorter
+`SWAMP_SERVE_TIMEOUT_MS` can still time out first. The cost: on a serve that
+stays slow, the command now fails with the same `COMMIT_MAY_LAND` after up to
+the 60 s takeover ride-out instead of at 15 s. A ride-out past 5 s
+(`RIDE_OUT_NOTICE_MS`) warns once in log mode why the command waits; json mode
+keeps its one-document contract, as the lock-wait notice does.
+
+Once serve has answered a commit may-land, from the single route or as an item
+of `POST commits`, the member's sink keeps its outcome unknown until serve
+settles it: a later re-send that serve answers with the commit (landed or
+duplicate) lands it, and one serve refuses after looking its txnId up
+(`stale_seq`, a `409` refusing the commit as it stands, a `403`) fails it as
+that refusal. Any other answer, such as `serve_not_leader` from a node that
+lost the lead before taking the re-send, or a re-send that never reaches
+serve, once its wait has ended, ends the command may-land (exit 1, outbox entry kept), never as
+nothing changed and never as landed from the copy, which a catch-up may have
+brought the commit into (swamp-club#5160).
+
+A leader whose datastore replicates pages `GET changes` and
+`GET partitions/{p}/commits` only up to its published mark, the bound its
+WebSocket feed already keeps, so no member's copy takes a commit the next
+leader may never have. Past the mark `GET changes` answers `more: false`, as
+a follower's bounded page does, and the partition route answers the head at
+the mark, never below the seq the caller says it holds (`held`, else
+`after`), which the caller would read as a rewind. A datastore that does not
+replicate pages to its head as before. A member's own landed commit still
+reaches its copy from the commit's reply, which serve sends only once the
+commit is confirmed. Nothing waits on the leader's feed reaching its head:
+the feed's catch-up ends at `more: false`, the lock's catch-up page is one
+page, and a seq gap rebuilds on the `stale_seq` head within
+`SERVE_SEQ_GAP_ATTEMPTS`.
 
 With two nodes on one host, a test arrangement, the follower was not seen to
 take a stopped leader's lease before the leader resumed; across hosts the
@@ -9385,15 +11900,36 @@ commits it pages:
   effects, the bounded feed and this gate for serve.
 
 **The leader's work.** Retention, server token GC, the continuation sweep,
-v3 maintenance and the Litestream sidecar upkeep start only on the leader; a
-follower starts them when it first leads. Grant config (`admins` and the
+v3 compaction and chunk sweeps, and the Litestream sidecar upkeep start only on
+the leader; a follower starts them when it first leads. Grant config (`admins` and the
 grant files) is applied only by the node that leads: at boot, and when it
 takes the lead, where it re-reads its grant sources as they are then
 (`GrantsDirectoryPoller.reconcileNow`), never its boot snapshot, which
-would bring back a grant revoked since. It then waits, bounded by the lock
-timeout, for the grant commits to be replicated and published
-(swamp-club#4207). A follower restores the published head, and one restored
-without the grants would start with none. A node without the lease defers its
+would bring back a grant revoked since. At boot and on a reload it then
+waits, bounded by the lock timeout, for the grant commits to be replicated and
+published (swamp-club#4207). A follower restores the published head, and one
+restored without the grants would start with none. A node taking the lead does
+not wait: it enforces its grant config once committed and replicates it with
+its next sync, while its lead steps go on (`GrantConfigPublish`, awaited only
+at shutdown; swamp-club#5206). A new leader's first sync uploads a full image,
+which on a large store outlasts the bound, and the wait never made
+replication sooner. It is safe because commits replicate in order, so a
+replicated prefix that holds a write holds the grants that authorised it, and
+followers narrow before they widen (`PolicySnapshotLoader.narrowRelease`
+applies a replicated deny at once and holds a widening for the leader's
+release). A node taking the lead loads its policy once: its grant-config
+reconcile writes without loading (`reconcileNow({ lead: true })`), grant
+events' rebuilds are held (`PolicySnapshotLoader.holdRebuilds`), and the
+"building the policy" step loads after the writes commit, so no release
+offers a grant before it is committed. A reconcile that failed or was
+deferred still ends in that load. Spans time each part
+(`swamp.serve.lead.grant_config.*`, `swamp.access.grants_reconcile.*`,
+`swamp.access.policy.build` with its queue wait, reads and compile, and
+`swamp.serve.policy_release.write`). A new
+lineage's first confirm logs its size, the copy's `commits.db`, and the time
+since the lease was taken (`swamp.datastore.v3.lineage.first_image`). Serve's
+own background confirms that do not finish warn that the change is committed
+locally and replicates with the next sync. A node without the lease defers its
 grants poller's reconcile (`"deferred"`), so the change is tried again at
 the next poll and applied once it leads. A follower's collective refresh
 writes nothing and still updates its own connections. A peer reconciliation
@@ -9434,8 +11970,9 @@ that write what serve reads (`access token mint`, `rotate`, `reveal`,
 store (`localServeControlPlane`). Records are created only where absent, so nodes upgrading
 together overwrite nothing. Token secrets now live in the bucket, as v2 HA's
 do: anyone who can read the bucket's control plane can read them unless
-serve.yaml names an external `token-secrets` key. Serve says so at every start on a v3
-datastore while the key is the co-located one (`coLocatedTokenKeyWarning`),
+serve.yaml names an external `token-secrets` key. Serve says so at every start on any
+datastore whose control plane is shared, v2 or v3, while the key is the
+co-located one (`coLocatedTokenKeyWarningFor`),
 and says nothing once a `token-secrets` block keeps it in a vault.
 
 **Judging other instances.** Only the leader runs work, so in team mode a
@@ -9462,7 +11999,7 @@ waits (`datastore_claimed`).
   finish on the worker; its result reaches the old leader, which cannot
   commit it, and the new leader settles the run `interrupted`. Forwarding
   results to the new leader is not done yet.
-- A follower whose commit feed is down restores its whole copy when the
+- A running follower whose commit feed is down restores its whole copy when the
   published head moved (about 4.5 s per GB). Litestream follow mode as a
   warm standby is a later step.
 - A team runs one build on every node. A follower restores the leader's
@@ -9502,7 +12039,8 @@ the shared `--address`, which a forwarded browser session's Origin names,
 and its own advertised address, which a follower forwarding to it puts in
 Host. `serve --ca-cert` (`SWAMP_CA_CERT`, `tls.ca-cert`) adds the CA
 certificates a node trusts when it calls the leader, as clients' `--ca-cert`
-does. Serve reads the file at startup on every repository, so an unreadable
+does: for forwards, forwarded client sockets and the commit feed's socket
+alike. Serve reads the file at startup on every repository, so an unreadable
 one is refused even where no leader link uses it.
 
 **Proxy, don't impersonate.** A follower passes each write to the leader
@@ -9601,7 +12139,9 @@ the payload's `features` (at most 16), as a datastore API request names it in
 5 s, so a subscriber tells a quiet feed from a dead one. A cursor below the
 compaction point ends the stream with `commits_compacted` (load the base,
 as for the 410); a subscriber further behind than its socket can buffer is
-ended with a resumable `commits_lagged`. A subscription on a follower ends
+ended with a resumable `commits_lagged`. A subscription that stops on an
+unexpected error ends with a resumable `commit_feed_failed` carrying the last
+cursor, so its subscriber resubscribes. A subscription on a follower ends
 with `serve_not_leader` once the follower's copy goes stale, as a new one
 would be refused. `commits.head` answers the last
 cursor the feed may send. A replicating leader sends only what it
@@ -9646,8 +12186,34 @@ restore (swamp-club#4148). While the feed is current for the leader the record
 names, a tick restores nothing. A new leader (another instance or fence), a
 disconnect, a gap, a divergent commit (`FeedDivergedError`) or a compacted
 cursor stops it: the next tick restores from the published lineage, which
-holds everything the feed sent, and follows again from there. The 30 s
-staleness bound stays. Before a forwarded write's last reply goes back, the
+holds everything the feed sent, and follows again from there. The feed keeps
+the first cause of its failure (the socket's error, the close code, the
+leader's refusal, a failed apply), and the log line of that restore names it,
+as does the warning that a starting follower's `/ready` stays 503. A forwarded
+client socket that fails logs its cause on the follower too; the client is
+told only `serve_not_leader`. An upgrade the leader refuses over TLS reaches
+the follower as a stream error without the HTTP status, so the leader's log
+says why. A follower never
+subscribes from commits of its own that no head acknowledged: its boot and
+every refresh restore them away, and a copy whose restore of them failed opens
+no feed. The 30 s
+staleness bound stays.
+
+**A restart follows from its own copy** (swamp-club#6449). The feed appends the
+leader's commits to the copy, so the position its last restore recorded is
+older than the head after any write, and a restart used to restore the whole
+database even when it lacked nothing. A booting follower now keeps a copy that
+is a prefix of the current lineage (`trailing`, in `decideLocalCopy`; the
+conditions are in `datastore-litestream.md`) and follows the feed from the
+copy's own cursor. Until the first frame applies the node is stale, and the
+startup gate keeps it out of rotation and its credentials unchecked until it
+holds the leader's head. With no feed, or a leader that names no trusted
+address, `ServeLeadership.start` restores at once. A feed that fails, or a
+leader that compacted past the cursor, leaves it to the next tick, which
+restores as before. Only the boot does this: a running follower that loses its
+feed still restores.
+
+ Before a forwarded write's last reply goes back, the
 follower waits (at most 5 s, and not at all while its feed is down) until its
 copy holds the leader's head, so the caller reads its own write from that node
 next.
@@ -9805,6 +12371,20 @@ set `serverAddress` or `SWAMP_SERVE_URL` and run `swamp auth server-login`.
   checkout's last copy while another process held the lease, and to run the
   command again once it is done.
 - Reads stay allowed: read-only opens take no writer hold.
+- A direct checkout's control-plane writes (join tokens, hub links, app
+  approvals, schedule pauses, token secrets) take no lease, so
+  `v3DirectControlPlaneAt` checks the claim before each write instead. It
+  reads `commits.db` read-only and fails closed: an absent file or one from
+  before owners is unclaimed, and any other read failure refuses the write
+  while reads go on. Being outside the lease, it does not see a claim that
+  lands between the check and the write. On a replicated datastore each check
+  asks the published lineage again (`ensureV3CopyCurrent`'s `recheck`) and
+  restores the copy when it is behind, so a long-lived process such as the
+  dashboard sees a claim made after it started. A refresh that cannot finish
+  (another process restoring the copy, a failed restore) refuses the write
+  rather than reading the copy as last restored. A process holding a current
+  writer lease skips this: claims are written under the lease, so none can
+  land while it holds it.
 - Serve-mode checkouts are unaffected: they never write storage, and serve
   writes as the owner.
 - A checkout's commits still in its outbox when the claim lands stay there:
@@ -10047,10 +12627,16 @@ The behavior map's `model.<name>.resource` and `model.<name>.file` and
 - `analyzeExpression()` reports, as `syncDataReads`, which behaviors the
   expression reads through those readers (by name or definition id, dot or
   bracket, through `cel.bind` aliases) and which of `resource` and `file` it
-  reads. `model.<name>.execution` (run outputs) is not lazily hydrated and is
-  left out.
-- For each, the latest text resources (other content types are never read) or
-  the files of the specs read are ensured, each read once per context.
+  reads. A resource spec or instance selected by literal key
+  (`model.<name>.resource.<spec>.<instance>`) is reported as that spec or
+  instance; a computed key, or any other use of the resource map, reports the
+  whole map. `model.<name>.execution` (run outputs) is not lazily hydrated and
+  is left out.
+- For each, the latest text resources of the specs and instances read (other
+  content types are never read) or the files of the specs read are ensured,
+  each read once per context. A read of the whole map covers its specs and a
+  spec its instances; instances never ensured load from whatever is local,
+  which on a lazy datastore is no content.
 - If the behavior's maps were already loaded empty by an earlier synchronous
   read, the items whose content changed are updated in place. Records a step
   merged in during the run were written locally, so they are never changed.
@@ -10266,9 +12852,18 @@ Lock metadata (`LockInfo`) is stored as JSON:
   "pid": 12345,
   "acquiredAt": "2026-03-10T12:00:00.000Z",
   "ttlMs": 30000,
-  "nonce": "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+  "nonce": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  "process": {
+    "host": "hostname#pid:[4026531836]",
+    "bootId": "boot-id:9faebc63-1b26-4f6b-a1c7-c2a00c115a07",
+    "startTime": "linux-ticks:7405286"
+  }
 }
 ```
+
+`process` is the holder's process identity, the same value the v3 writer lease
+records. It places `pid` on the kernel that assigned it. `FileLock` writes it;
+extension locks and an older swamp's do not, so it is optional.
 
 ### Extension Locks
 
@@ -10284,8 +12879,53 @@ lock atomically with S3 conditional writes (`PutObject` with
 
 Uses advisory lockfiles (`Deno.open({ createNew: true })`) for atomic
 check-and-create. In solo mode the lockfile is `{datastorePath}/.datastore.lock`.
-A background heartbeat rewrites it with a fresh timestamp. Stale locks (where
-`acquiredAt + ttlMs < now`) are removed and the acquire retried.
+A background heartbeat rewrites it with a fresh timestamp. Stale locks are
+removed and the acquire retried. A lock is stale when either:
+
+- its holder is gone: `judgeRecordedProcess` places the recorded `process` on
+  this kernel (same host, pid namespace and boot) and finds the pid absent, a
+  zombie, or started at another time; or
+- its holder has not rewritten it for the TTL.
+
+For a holder alive on this kernel the second rule is `acquiredAt + ttlMs < now`,
+since both sides read one clock. A pid and an `acquiredAt` from another kernel
+say nothing here, so a holder on another host, in another container (even one
+sharing this host name) or from another boot is judged by how long its file has
+gone unwritten (swamp-club#6569). So is a record with no identity, as an older
+swamp writes. `FileLock` compares no two hosts' clocks: when a waiter first sees a
+record it creates a file beside the lock and subtracts the two mtimes, both
+stamped by the filesystem, and from then on counts on its own monotonic clock
+until the record changes. The age at first sight is what lets a caller that
+waits less than the TTL, or tries once, reclaim a lock whose holder crashed
+earlier. Where it cannot be read, the record must stand still for the whole TTL
+under one waiter. A mount that stamps mtimes with each client's clock brings the
+hosts' clocks back into it. The waits on the global lock in `repo_context.ts`,
+and a structural command's drain of behavior locks, are separate from this and
+still compare `acquiredAt` with this host's clock.
+
+A live holder keeps its lock only while its heartbeat runs. The heartbeat
+rewrites the file every third of the TTL, so a holder paused just before one is
+due has two thirds of the TTL left, about 20 seconds by default, before another
+host may take the lock. A pause can be a stopped process, a suspended machine or
+a stalled mount. A holder on the same kernel is held to the same limit. Clock
+skew does not use up that margin on the path above.
+
+A holder that finds its file gone or naming another nonce has lost the lock
+(`FileLockOptions.onLost`). A file that cannot be read, or holds no record,
+proves nothing: that heartbeat is skipped and the next one looks again. The
+heartbeat reports a loss while the run works, which cancels a CLI run through
+`ModelLockResult.leaseLost`, as a lapsed lease at serve does. `flush` and `push`
+read each file once more, since a run can end before its next heartbeat. Either
+way the run fails with `ModelLockLostError` (`model_lock_lost`), worded for data
+that was kept, as a filesystem datastore has nothing to discard. This reports an
+overlap and shortens it; it cannot undo one. Serve's own runs are not cancelled:
+a step fails at its flush, and a method run whose answer was already sent has
+the loss logged. `release` leaves a file that names another holder.
+
+The cost is that a lock whose holder just crashed elsewhere is waited on until
+its TTL passes, 30 seconds by default, where one that crashed on this kernel is
+taken over at once. An older swamp still probes the pid whatever the host, so
+every host sharing a datastore needs the newer one.
 
 A new lockfile exists before its content is written, and a heartbeat that
 rewrites the lockfile in place (an older swamp's, or the Windows fallback when a
@@ -10531,7 +13171,12 @@ refreshes its resource does. `methodRunLockMode`
 - Every push made under a behavior's lock with a repository context also
   publishes the versions earlier runs deferred for it, with the same
   data-id check, and removes their records once the datastore confirms
-  them; a failed push keeps them. A deferred version another clone also
+  them; a failed push keeps them. A lock push records its own versions in
+  the same place before its first attempt and removes that record once they
+  are confirmed, so a push that fails or dies leaves them for the next lock
+  (see "Sync Timeout"). `swamp datastore sync` publishes every record under
+  its behavior's lock before it takes the global lock, and refuses to run
+  while any is left. A deferred version another clone also
   wrote is dropped with a warning, and one the datastore does not confirm
   keeps its record for the next lock: neither fails the current run, whose
   own versions alone decide its outcome. A run's own version whose metadata
@@ -10630,6 +13275,9 @@ A workflow shell step can run a nested `swamp` command (e.g.
 child's drain waited on that lock it would deadlock: the parent waits on the
 child, the child on the parent's lock.
 
+Skipping is the structural drain's alone. A child's own per-behavior acquire
+never skips a lock; see "Per-behavior acquires in a child" below.
+
 Every swamp hands three variables to the swamps it starts, through
 `LockHolderMarker` in `src/domain/datastore/lock_holder_marker.ts`. It never
 clears the first two from its own env:
@@ -10660,7 +13308,12 @@ clears the first two from its own env:
   so its children fall back to the pid match rather than wait on the step's
   own lock), and a CLI or `swamp serve` method run
   (`runUnderModelLocks`, `src/cli/repo_context.ts`). Scopes nest, so
-  `runModel()` and other in-process nesting carry the outer run's locks.
+  `runModel()` and other in-process nesting carry the outer run's locks. A
+  scope also records the behaviors its locks hold (`runHolding`'s third
+  argument, read by `holdsModel`): a `runModel()` nested run takes its
+  target's lock through the run's step lock hook and runs in a scope of its
+  own, unless a scope above it already holds the target, and pushes the
+  target's writes under that lock before the caller resumes.
   `integration/model_lock_scope_rules_test.ts` pins the model-run sites.
 
 A run requested through `--server` crosses no process boundary to inherit
@@ -10790,6 +13443,87 @@ schema bounds it and `withRemoteLockHolder` checks the pid and nonces again,
 dropping anything malformed. If the orchestrator releases the step's lock
 while the runner's child is still running, the nonce matches no lock file and
 nothing is skipped.
+
+##### Per-behavior acquires in a child
+
+A child that asks for the lock of a behavior held by the run that started it
+would wait on a holder that is usually waiting on it (swamp-club#5001). It does
+not run under that lock: its writes would be outside the parent's hold, and in
+team and custom datastores outside the lease that fences and publishes them. It
+fails at once instead. `acquireModelLocks` inspects each requested behavior's
+lock before any wait, so that a structural command draining on the parent's lock
+does not hold the child at the global lock, and throws
+`LockHeldByParentRunError` (`lock_held_by_parent_run`, exit 1) when the lock is
+live and its nonce is one the child was told a run waits under.
+Like `LockWaitCycleError` it is not a `LockTimeoutError`, since a retry inside
+that run meets the same lock.
+
+The refusal asks one question: is the run that holds the lock waiting for this
+process? `SWAMP_LOCK_AWAITED_NONCES` answers it. It lists, as
+`<nonce>+<nonce>` and at most 256 of them, the locks whose run waits for the
+process that carries it. A child is refused exactly when the lock's nonce is on
+its list (`LockHolderMarker.awaitedLockIds`). Neither of the other two sources
+answers the question. `lockRelation()` returning `ancestor` on the pid also
+matches a lock a parallel step, another serve run or a parallel `runModel`
+target holds. `SWAMP_LOCK_HOLDER_TOKENS` says the lock is held for the run above
+the child, but reaches children nobody waits for, since it is inherited like any
+variable.
+
+The variable is set per spawn, by the starts that wait for their child:
+
+- `Deno.Command`'s `output()` and `outputSync()`. `cli_main.ts` replaces
+  `Deno.Command` with a subclass (`awaitedCommand`,
+  `src/infrastructure/process/awaited_command.ts`) that adds the nonces of the
+  scope the call is made in, so parallel runs never name each other's locks. The
+  caller's own env wins and `clearEnv` is left alone. Tests run `runCli` in
+  process, so only the entry point replaces it;
+  `integration/model_lock_scope_rules_test.ts` pins that.
+- A shell step, through its hand-off.
+- A dispatched step, through `withRemoteLockHolder`, on any host.
+
+`spawn()` adds nothing: it says nothing about waiting, and a fire-and-forget
+child that is refused loses its work with nobody seeing the error. Every swamp
+captures the variable and removes it from its own env at startup (`publish`), so
+its `spawn()` children do not inherit it, and a method that copies
+`Deno.env.toObject()` into a child's env copies no stale value over the one the
+child is given. The structural drain does not read it,
+so what a raw child's `swamp data gc` skips is unchanged.
+
+A lock re-keyed since the hop began is not on the list, so a child left over
+from an ended hop waits. A lock past its TTL, or whose process on this host is
+gone, is left to the acquire to reclaim. A read run's publish lock
+(`failIfBusy`) is not checked; it defers as it does for any holder. A swamp that
+inherited no awaited nonces does no extra read.
+
+What it does not cover, and still waits to `SWAMP_LOCK_TIMEOUT_MS`:
+
+- A `spawn()` child the method then awaits. When it starts it cannot be told
+  from one nobody waits for.
+- A child started through `node:child_process`, with `clearEnv`, or under an
+  older swamp.
+- Custom datastores that take the provider's own locks, which lend no nonces,
+  and checkouts that write through serve, which does not say who holds a lock. A
+  v3 bucket datastore locks behaviors under a local root, so it refuses.
+- A run requested through `--server`. A launch detached under the adopted scope
+  can outlive the step that asked, so the adopted nonces are no proof that the
+  step waits for it. They do reach the awaited children of that run's steps,
+  which are refused until the hop ends and the lock is re-keyed.
+
+A timeout whose holder is a process above the child says so. Refused though
+nobody waits: a child whose `output()` promise the method drops, and what an
+awaited child leaves running, until the run's lock is released or re-keyed. A
+dispatched step's list comes from `DispatchParams.lockHolder`: it also names
+tokens the orchestrator only inherited, and leaves out nonces it was only told
+are awaited, so a grandchild on the worker that needs those waits.
+
+More processes now see a nonce: every `output()` child of a method holding a
+lock, `git` or `aws` included. It is the bearer capability described above, and
+a tool that logs its env exposes it for as long as the lock is held. A wrong
+match only fails a command; it never lets one run under another's lock.
+
+Swamp 20261201.223039 instead wrote a `heldForProcess` mark into the lock of a
+`swamp behavior run` and refused every child of that process. A newer child
+ignores the mark, and an older child of a newer parent finds none and waits.
 
 ##### Hand-offs and re-keying
 
@@ -11074,16 +13808,18 @@ the attempt's versions are discarded the same way and the push fails with
 `ModelLockLostError` naming the read's error, without the pull, since the
 datastore is unreachable. A push with no versions to discard keeps the read's
 own error. An attempt abandoned at the deadline stops after its
-read returns, so it never stages or uploads over the discard. A breakglass followed by an outage before the restore,
-or a sync service without `fetchContent`, can still leave a removed file that a
+read returns, so it never stages or uploads over the discard. A breakglass followed by an outage before the restore
+can still leave a removed file that a
 push-only sync turns into a delete of the other run's copy; a sync that pulls
-first does not. Once the restore matched the datastore, the discard also drops
+first does not. Once the restore matched the datastore, or when the sync service
+has no `fetchContent` to restore with, the discard also drops
 the marks the refused writes left with `clearDirty` (swamp-club#4091), so a
 later push neither deletes the other run's versions under the marked data-name
 directory nor uploads a stale `latest` marker; without `clearDirty` those marks
 stay. A command whose own work succeeded fails with the
 refusal (`runCommandInRootUnit`) rather than logging it as a push warning. A filesystem datastore has no
-push and is unchanged, and v3 fences its own writer. The check and the upload
+push: its runs fail the same way but keep their data (see "Lock Implementations"
+above), and v3 fences its own writer. The check and the upload
 are not atomic, and the other run can push after that pull and before the
 command's end-of-run push: inside either window a write can still be lost. Phase 5's model leases, or create-only writes of version keys in the
 datastore extensions, close it.
@@ -11093,7 +13829,11 @@ datastore extensions, close it.
 - `swamp datastore type search`: search the registry for datastore extension
   types (`src/cli/commands/datastore_type_search.ts`).
 - `swamp datastore compact`: checkpoint the WAL and vacuum `_catalog.db`
-  (`datastore_compact.ts`).
+  (`datastore_compact.ts`). Only that: `--server` and `--token` are refused
+  without `--history`, and the command never routes to serve.
+- `swamp datastore compact --history`: fold a v3 datastore's history now,
+  directly or through serve (`compact_history.ts`). See "v3 history
+  compaction", "When it runs".
 - `swamp datastore claim --address <url>` and `swamp datastore release`: make
   serve a v3 datastore's owner, so direct writers refuse, and remove the
   claim (`datastore_claim.ts`, `datastore_release.ts`). See "Team mode:
@@ -11168,7 +13908,8 @@ datastore extensions, close it.
   forward, with no name directory on disk (`iterateDataNames`, then
   `hasDataNameDir` for a name the walk skipped, such as one under a model
   directory with no version metadata, so an unreadable name is never surplus);
-  pending names are skipped and foreign-namespace rows are never compared. No
+  pending names are skipped and foreign-namespace rows are never compared (rows of
+  a former namespace are already gone, dropped when doctor opened the catalog). No
   custom datastore reports surplus: a lazy cache is incomplete on purpose. A shortfall still repairs by
   removing the catalog database, which takes the surplus with it. Surplus alone
   is cleared row by row through `clearRows`, keeping foreign rows and the
@@ -11327,12 +14068,84 @@ When switching **from a remote/sync-based datastore to filesystem**, the CLI
 resolves the old datastore's local cache path (`~/.swamp/repos/{repoId}/`) and
 passes it to `datastoreSetupFilesystem` as `outgoingCachePath`. Content is
 copied from the cache, not from `{repoDir}/.swamp`, which is empty for remote
-datastores. If the cache path is missing or unresolvable (e.g. the old
-extension was uninstalled), setup falls back to `{repoDir}/.swamp` and logs a
-warning.
+datastores.
 
-Run `swamp datastore sync --pull` first so the cache is up to date before
-switching.
+**Leaving a bucket** (swamp-club#6570). The records are in the bucket's local
+cache, and the cache may be incomplete: a peer's records not pulled yet, or
+content lazy hydration left on the remote. So before either setup command copies
+anything, `hydrateOutgoingBucket` pulls the current datastore in full, within the
+setup sync timeout. The record root is the cache, or `{cache}/{namespace}` under
+the namespace the resolved config gives, never the raw `.swamp.yaml` value, which
+may be an expression. Setup refuses with `datastore_records_not_carried`, and
+changes nothing, when:
+
+- the current datastore cannot be opened or pulled in full;
+- the cache still reports itself lazy after the pull (`pullWholeDatastore`);
+- the caller could not resolve the current bucket at all, as serve may not. Setup
+  never reads `.swamp/` in its place.
+
+`--skip-migration` is the way off a bucket that cannot be read.
+
+A namespace that was set but never migrated leaves the records at the cache root.
+The root is then the record root, and setup pulls again without the namespace,
+since a scoped pull would leave those records incomplete. Only this checkout's
+own cache counts as evidence, because a bucket's root can belong to another
+project. Setup moves the namespace's records and gives a
+`records_outside_namespace` warning in two cases:
+
+- The cache holds records both inside and outside the namespace. Those outside may
+  be copies from before a teammate ran `namespace migrate`, so setup does not
+  refuse.
+- The namespace holds no records and the remote root holds some.
+
+It gives the same warning when it moves the cache root's records. The warning's
+`moved` field says whose records went: `namespace`, `root` or `none`.
+
+**Tokens minted before the namespace** (swamp-club#6596). Their secrets stay at the
+bucket's root `_control/token-secrets/` until a token command or serve carries them
+into the namespace, so a move made before that would lose them. Setup reads the
+root through a sync service of its own and adopts a secret under the rules of
+`importRootTokenSecrets`, in memory, only when this repository's token records
+claim it (`root_token_secrets_adoption.ts`). A server token's record holds the
+SHA-256 of its secret, so another project's token of the same name is never taken.
+Enrollment tokens, and server tokens minted before the fingerprint existed, match
+by name alone. Secrets under an external key cannot be checked and are not
+adopted. Every other key at the root stays, since a carried pending run would
+execute, and `control_plane_left_behind` counts them when the namespace has no
+control plane of its own.
+
+**Bucket to bucket.** `isSameDatastoreTarget`
+(`src/domain/datastore/datastore_target.ts`) tells a move from a re-run by type,
+resolved path, resolved config and namespace. A re-run migrates nothing. Any
+config difference counts as a move, a tuning key included: that costs a redundant
+push, while the opposite mistake loses records.
+
+Both datastores normally resolve to one cache directory,
+`~/.swamp/repos/{repoId}/`, and its sync bookkeeping belongs to the old remote.
+Read against a new remote that already holds data, the old last-synced index makes
+every local record look like a peer's deletion, and the extension removes it. So
+the move never pushes from that cache. `stageCache`
+(`src/infrastructure/persistence/staged_cache.ts`) gives setup an empty sibling,
+`{cache}.incoming`. The records are copied there with `migrateDatastore`, and the
+push, control-plane carry and hydration run against it. The move needs disk space
+for a second copy of the cache. Then setup:
+
+1. renames the old cache to `{cache}.outgoing` and the staged one into its place;
+2. writes `.swamp.yaml`, and puts both caches back if that fails;
+3. deletes `{cache}.outgoing`, or keeps it when it holds config files that lost to
+   the new datastore's (`remote_config_tier_kept` names the path).
+
+The caches swap first because a push that timed out leaves the new bucket
+incomplete. A crash between steps 1 and 2 leaves the repository on the old bucket
+with a cache that holds all its records. That cache's bookkeeping belongs to the
+new bucket, so a pull from the old one can remove only records that came from the
+new one, which still has them. The next setup drops a leftover
+`.incoming`, restores an `.outgoing` with no cache beside it, and otherwise
+renames it and reports it in a `previous_cache_kept` warning.
+
+The old bucket keeps its contents. Stop other writers first: a command that writes
+during the move reaches only the old bucket. Checkouts that share a `repoId` share
+the cache, so move them together.
 
 ### Setup under managedConfig
 
@@ -11463,6 +14276,9 @@ no answer is unreachable; no datastore extension is loaded (swamp-club#4281).
 | `src/domain/datastore_v3/identity_factories.ts` | Identity factories for runs, auto-definitions and outputs |
 | `src/domain/datastore_v3/commit_log_unit_of_work.ts` | v3 `CommitLogUnitOfWork`, `TypedChange` and `ContentSource` ports |
 | `src/domain/datastore/unit_of_work.ts` | `UnitOfWork`, `StagedChange` and the `UnitOfWorkBinding` port |
+| `src/domain/datastore/datastore_target.ts` | Whether two resolved datastore configs are the same datastore |
+| `src/infrastructure/persistence/staged_cache.ts` | The second cache a bucket-to-bucket move builds, and its swap |
+| `src/infrastructure/persistence/whole_pull.ts` | A full pull that also completes a lazy cache |
 | `src/infrastructure/persistence/namespace_manifest.ts` | `.namespace.json` read/write for filesystem datastores |
 | `src/infrastructure/persistence/sync_error_diagnostic.ts` | Turns sync failures into user-facing summaries |
 | `src/infrastructure/persistence/lockfile_repository.ts` | Extension lockfile persistence (local or managed-config tier) |
@@ -11515,6 +14331,7 @@ no answer is unreachable; no datastore extension is loaded (swamp-club#4281).
 | `src/cli/repo_context.ts` | Wires datastore into repo lifecycle, `createDatastoreLock()` factory |
 | `src/cli/commands/datastore.ts` | `swamp datastore` command group |
 | `src/cli/commands/datastore_status.ts` | `swamp datastore status` |
+| `src/cli/commands/datastore_log.ts` | `swamp datastore log` (v3 commit log) |
 | `src/cli/commands/datastore_setup.ts` | `swamp datastore setup` (filesystem + extension) |
 | `src/cli/commands/datastore_sync.ts` | `swamp datastore sync` (manual) |
 | `src/cli/commands/datastore_lock.ts` | `swamp datastore lock` (status + release) |
@@ -11533,6 +14350,7 @@ no answer is unreachable; no datastore extension is loaded (swamp-club#4281).
 | `src/presentation/renderers/datastore_lock.ts` | `swamp datastore lock` rendering |
 | `src/presentation/renderers/datastore_setup.ts` | `swamp datastore setup` rendering |
 | `src/presentation/renderers/datastore_compact.ts` | `swamp datastore compact` rendering |
+| `src/presentation/renderers/datastore_compact_history.ts` | `swamp datastore compact --history` rendering |
 | `src/presentation/renderers/datastore_claim.ts` | `swamp datastore claim` rendering |
 | `src/presentation/renderers/datastore_release.ts` | `swamp datastore release` rendering |
 | `src/presentation/renderers/datastore_migrate_index.ts` | `swamp datastore migrate-index` rendering |
@@ -11544,10 +14362,13 @@ no answer is unreachable; no datastore extension is loaded (swamp-club#4281).
 ## Managed Config Deployment Architecture
 
 With `managedConfig: true` in `.swamp.yaml`, behavior definitions, workflow
-definitions, vault configs, the extension lockfile and pulled extension sources
-live in the datastore's `config/` tier instead of the repo's top-level
-directories. This allows stateless pod deployments, with the datastore (e.g.
-S3) as the only source of truth for configuration.
+definitions, vault configs and the extension lockfile live in the datastore's
+`config/` tier instead of the repo's top-level directories. Pulled extension
+sources do not: each checkout keeps its own in `.swamp/config/pulled-extensions`
+(swamp-club#2612), and a managed-config serve restores the ones the lockfile
+pins at boot (see the pod boot sequence below). This allows stateless pod
+deployments, with the datastore (e.g. S3) as the only source of truth for
+configuration.
 
 ### Where mutations write
 
@@ -11635,6 +14456,18 @@ swamp-club#2483):
    missing-source-files check run only once the base is resolved; if startup
    had to skip them, they run once, best-effort, when a loader first finds it
    resolved. A missing lockfile is normal and silent; an unreadable one warns.
+   When resolution fails on an extension-backed datastore, a fallback checks
+   only the datastore extension's entry in the in-repo lockfile, the one
+   readable without a base, once per process: a truncated tree or version
+   drift warns with the reason and `swamp extension pull <name>@<pin>
+   --force`, which the exemption in point 5 lets record in-repo. An extension
+   gone from disk is skipped, as the command auto-installs it, and one pinned
+   only in the datastore's own lockfile cannot be checked until the base
+   resolves. An in-repo pin older than the version on disk is a leftover of
+   an earlier auto-resolve that the team's lockfile has moved past, so that
+   entry is skipped rather than suggest a downgrade. Startup looks nothing up
+   in the registry, so a datastore extension whose name is not a prefix of
+   the datastore type is not recognised.
 5. **Writes refuse a guessed base.** Extension write commands (`pull`,
    `update`, `rm`, `install`, search's install, `doctor extensions --repair`)
    go through `resolveManagedLockfileForWrite`. It resolves the base as other
@@ -11657,19 +14490,57 @@ swamp-club#2483):
    update --check` reads the in-repo fallback and marks its result
    `lockfileSource: "fallback"`.
 
-Until swamp-club#2495, the auto-resolver records installs in the in-repo
-`.swamp/config/upstream_extensions.json` rather than the datastore's lockfile,
-which pulls would overwrite. It still reads pinned versions and checksums from
-the datastore's lockfile once the base resolves (the resolved entry wins), so a
-fresh checkout auto-installs the team's pin (#465). Loaders, the reconcile
-orphan rule, the missing-files check and `extension list` read those entries
-read-only alongside the resolved lockfile (the resolved entry wins). An
-auto-resolved entry whose directory and source files are all gone awaits
-reinstall on next use, so neither the missing-files check nor `extension list`
-reports it (`isAbsentFromDisk`, mirroring the auto-resolver's `missing`
-inspection). `update`,
-`rm` and `install` act on the resolved lockfile only, and workflows from
-auto-resolved extensions stay invisible to the workflow loaders, as before.
+The auto-resolver records installs in the in-repo
+`.swamp/config/upstream_extensions.json`, never the datastore's lockfile, which
+pulls would overwrite, and it never publishes. It reads pinned versions and
+checksums from the datastore's lockfile once the base resolves (the resolved
+entry wins), so a fresh checkout auto-installs the team's pin (#465). After an
+install it reports each entry it recorded in this checkout only, with a reason
+(`recorded_locally` in JSON): an extension from a collective the repo's marker
+trusts can be shared with `swamp extension pull <name>@<version> --force`;
+one trusted only through the user's login stays local; a dependency is shared
+with the extension that depends on it, at the version that pull resolves; and a
+name the team's lockfile already pins needs nothing. `--force` is needed
+because pull reads the auto-resolved files as conflicts when the shared
+lockfile has no entry for them. When files that no lockfile records block an
+install, it reports `unrecorded_on_disk` with that forced pull rather than
+failing silently.
+
+Sharing is that explicit pull (or search's install), which records the entry in
+the datastore's lockfile through the managed lockfile transaction. Before a
+pull over an extension recorded only in the in-repo lockfile, the command warns
+when its files or its dependencies' files carry local edits, since with no
+shared entry the pull keeps none of them. After the transaction returns,
+`clearAfterPull` (`src/libswamp/extensions/clear_superseded_local_entries.ts`)
+removes the names the datastore's lockfile now holds from the in-repo lockfile
+and deletes the paths only those entries recorded (an old
+`.swamp/pulled-extensions/skills` dir), under the pulled-extensions lock. It
+skips any path another entry in either lockfile claims, any path outside the
+entry's own pulled root, bundle dirs or the pulled skills dir, and any path
+reached through a link. It never removes the repository's datastore extension,
+an extension shipping datastore code, or their dependencies, and keeps
+everything when it cannot read their manifests. A leftover in-repo entry is
+harmless: the resolved entry wins on read.
+
+Every install into either lockfile also reads the other one's names
+(`otherLockfileNames`, `src/infrastructure/persistence/installed_entries.ts`)
+when it works out the nested roots inside the extension it replaces, so a
+nested extension survives a reinstall of its parent whichever lockfile records
+it; the restore's local-edits check reads them the same way. An unreadable
+other lockfile, after one retry, stops the install rather than risk dropping a
+nested extension. `doctor extensions --repair` repairs an extension only the
+in-repo lockfile records the way the auto-resolver installs it: at that
+entry's pin, into the in-repo lockfile, without reinstalling dependencies the
+team pins, and without publishing it.
+
+Loaders, the reconcile orphan rule, the missing-files check and
+`extension list` read the in-repo entries read-only alongside the resolved
+lockfile (the resolved entry wins). An auto-resolved entry whose directory and
+source files are all gone awaits reinstall on next use, so neither the
+missing-files check nor `extension list` reports it (`isAbsentFromDisk`,
+mirroring the auto-resolver's `missing` inspection). `update`, `rm` and
+`install` act on the resolved lockfile only, and workflows from auto-resolved
+extensions stay invisible to the workflow loaders, as before.
 
 The resolved lockfile is a cache file, and the datastore stores each file
 last-writer-wins, so publishing it from a stale cache would erase entries
@@ -11743,8 +14614,8 @@ Recommended init container sequence for a stateless pod:
 2. **`swamp datastore setup extension`**: configure the datastore backend.
 3. **`swamp datastore sync --pull`**: hydrate the local cache from the remote,
    including `config/` (definitions and the lockfile). Pulled extension sources
-   are not loaded from the remote (swamp-club#2612); step 5 restores them into
-   the repo's pulled root.
+   are not loaded from the remote (swamp-club#2612). `swamp serve` restores
+   them itself at boot; step 5 covers a checkout that does not run serve.
 4. **`swamp datastore config migrate`**: idempotent. First boot copies local
    config into the datastore tier and pushes; later boots the datastore's
    sentinel, pulled before the check, skips the copy, and a re-run after a
@@ -11753,17 +14624,37 @@ Recommended init container sequence for a stateless pod:
    already-migrated datastore is configured too.
    On a first boot against an empty remote, step 2 warns that the config tier is
    empty (`empty_config_tier`); this step populates it.
-5. **`swamp extension install`**: restore pulled extensions whose source files
-   are missing from the repo's pulled root. It records into the config-tier
-   lockfile and pushes the lockfile; sources are not pushed.
+5. **`swamp extension install`** (checkouts that do not run serve): restore
+   pulled extensions whose source files are missing from the repo's pulled
+   root. It records into the config-tier lockfile and pushes the lockfile, so
+   it needs the writer lease and blocks while a serve holds it. Sources are not
+   pushed.
 
 The order matters: step 3 hydrates the lockfile that step 5 records into, so
 step 5 does not replace the team's entries. Each step auto-installs the
 datastore extension if it is missing. When the datastore extension's
 collective is not trusted (so it cannot auto-install), pull it explicitly
-with `swamp extension pull <datastore extension>` before step 2. Step 5 must
-run on every pod so pulled extension sources are complete: each pod restores
-its own sources.
+with `swamp extension pull <datastore extension>` before step 2.
+
+A pod that runs `swamp serve` needs no step 5. Between the boot config pull and
+loading extensions, serve restores every team lockfile entry whose files are
+all absent from its pulled root, or whose manifest names another version than
+the pin (`restorePinnedExtensions` in `src/cli/managed_config_sync.ts`); its
+config poller runs the same restore on each lockfile change. It uses `extensionInstall`'s restore mode at
+the pinned version, channel and checksum, and opens no managed lockfile
+transaction. So it takes neither the global lock nor the writer lease. It
+never writes the lockfile: it refuses an extension the lockfile does not pin,
+and keeps an entry whose file list differs from the archive's, with a warning.
+That lets every node of a team restore while another node writes. A
+truncated tree of the pinned version and content drift are left to the startup
+warning, so local edits on a persistent disk are never overwritten; a tree at
+another version is replaced only once the pinned archive has downloaded and
+verified.
+A failed restore (registry unreachable, checksum mismatch) is a warning naming
+`swamp extension install --server`, and serve still boots. A registry lookup or
+checksum call left unanswered for 20 seconds ends the restore, so an outage
+delays boot by about that much whatever the number of missing extensions, while
+a slow registry that keeps answering, or a long download, is waited for.
 
 Secrets seeded on a pod reach methods in-process only, never their child
 processes; see
@@ -11778,9 +14669,10 @@ When a pod boots and logs "N pulled extension(s) have missing source files":
    swamp extension install --repo-dir /path/to/repo
    ```
    This restores the source files locally. Sources are not pushed to the
-   remote, so each pod restores its own (pod boot step 5). If serve is already
-   running on the pod, follow with `swamp serve reload` (requires
-   `--hot-reload`) or restart it so the restored types register.
+   remote, so each pod restores its own. A serve restores absent entries at
+   boot, so restarting it is usually enough. If serve is already running on the
+   pod, follow with `swamp serve reload` or restart it so the restored types
+   register.
 
 2. **Via the serve API (with `--hot-reload` enabled):**
    ```bash
@@ -11792,6 +14684,14 @@ When a pod boots and logs "N pulled extension(s) have missing source files":
    reload step fails and the pod must be restarted. This covers only the pod
    behind that URL; other replicas still need their own restore (step 1).
 
+When a pod logs "N pulled extension(s) on disk do not match the lockfile
+version", the extension tree on disk is a different version from the pin, often
+because the lockfile moved on and the pod did not reinstall. The same
+`swamp extension install` restores the pinned version, followed by a serve
+reload or restart as above. If the broken extension is the datastore's own, the
+base cannot resolve and install refuses with `managed_config_unresolved`; the
+startup warning then names `swamp extension pull <name>@<pin> --force` instead.
+
 ### Extension auto-reload via config poller
 
 With `managedConfig`, serve builds the config poller whether or not it has a
@@ -11801,8 +14701,12 @@ invalidates catalogs when the pull reports files changed or an unknown count
 hashes the config-tier lockfile and compares it with the last hash it acted on.
 That baseline is seeded at boot, right after `pullManagedConfigAtBoot`, so the
 registries' first load is not repeated. When the hash differs, the poller
-advances the baseline and calls `performServeReload`. A change that lands while
-the reload runs is picked up on the next poll.
+advances the baseline and calls its reloader
+(`createManagedConfigExtensionReloader`), which runs the boot restore
+(`restorePinnedExtensions`) in its own turn on the extension mutation chain,
+then `performServeReload`. The poller passes its stop signal, so shutdown aborts
+a restore still downloading. A change that lands while the reload runs is
+picked up on the next poll.
 
 So a peer's `extension pull`, `update`, `rm` or version pin now reloads serve,
 and so does a CLI extension write on the same host, or a handler's own write.
@@ -11811,16 +14715,24 @@ workflow YAML edits) invalidate catalogs without reloading the registries.
 
 The reloader reports `ok`, `failed` or `busy`. `busy` means another reload was
 running, and serve's `Reload already in progress` response maps to it. A busy
-reload stays pending and is retried on the next poll. A failed reload is retried
-up to three times per lockfile version, then waits for the next change. The
+reload stays pending and is retried on the next poll. A restore that fails makes
+the result `failed` even when the reload itself succeeded, with the restore's
+messages first, so the missing extension is fetched again on the next attempts;
+a busy reload stays `busy`. A stop that lands during the restore skips the
+reload and reports `busy`, so shutdown never waits on a re-bundle. A failed
+reload is retried up to three times per lockfile version, then waits for the
+next change, so a fetch that fails three times leaves the pod on what it has
+until the next lockfile change or a restart. The
 poller logs a failed reload's errors itself: as warnings on the first and last
 attempt, and at debug level in between.
 
 The reload re-bundles from the pod's own pulled root. Extension sources are not
-pushed (they stay in each repo's pulled root until swamp-club#2612), so a peer's
-new extension still needs `extension install` on each pod before it can
-register. A peer's `rm` unregisters the removed extension's types on every pod
-at the next reload, and retires its catalog rows on pods that still have them
+pushed (they stay in each repo's pulled root until swamp-club#2612), so each pod
+fetches a peer's new or upgraded extension from the registry before that reload
+(swamp-club#5958). This is the only way a follower gets it without a restart: a
+follower refuses `swamp serve reload`. A peer's `rm` unregisters the
+removed extension's types on every pod at the next reload, and retires its
+catalog rows on pods that still have them
 (swamp-club#2742; see [serve §High
 availability](../primitives/serve.md#high-availability)). Until swamp-club#2612,
 `--hot-reload` is therefore needed for extension registration as well as for

@@ -4,7 +4,32 @@ Expose a swamp repo over the network with authentication, authorization, and
 grant-based access control.
 
 For a team writing one v3 datastore through serve (team mode), see
-[team-mode.md](team-mode.md).
+[team-mode.md](team-mode.md). To join serves to a hub that sees them all (serve
+federation), see [federation.md](federation.md). To run several workspaces
+behind one address (`swamp serve host`), see [host.md](host.md).
+
+## serve.yaml Version 2
+
+Write every new `.swamp/serve.yaml` as version 2: `version: 2` as its first
+line. Version 2 means exactly the settings version 1 means; it refuses unknown
+keys instead of ignoring them (so a misspelt key fails at startup rather than
+being silently dropped), and it is the only version that takes a `federation`
+block. A file with no `version` key is version 1, which stays supported.
+
+Before editing an existing version 1 file, move it to version 2:
+
+```bash
+swamp serve check-config            # "Ready for version 2", or the keys it would refuse
+swamp serve check-config --upgrade  # stamps version: 2, keeping every other line
+```
+
+Fix or remove each key `check-config` lists (it suggests the key you probably
+meant), then run `--upgrade`. It writes nothing while any key would be refused,
+and never deletes a key. For a file swamp cannot write in place (an image, a
+ConfigMap, GitOps), `--upgrade --output -` prints the upgraded file and
+`--output <path>` writes a copy. Serve reads the change at its next start or
+`swamp serve reload`. Deleting the `version: 2` line returns the file to version
+1 unchanged.
 
 ## Auth Modes
 
@@ -21,7 +46,7 @@ tokens, integration links and open sessions on the next request or within 30 s.
 Adding them back restores the same credentials. Reload applies a new
 allowed-user once the name resolves (needs `SWAMP_API_KEY` for a name serve has
 not seen) and reports a name that waits; changing `--admins` needs a restart.
-Tokens minted with `swamp access token create` are not subject to admission.
+Tokens minted with `swamp access token mint` are not subject to admission.
 
 At startup, serve skips any `admins` or `allowed-users` username the provider
 does not know and logs an ERROR for it. A name that resolved before keeps its
@@ -56,7 +81,11 @@ means denied.
 | Resources  | `workflow:@acme/*`, `behavior:hello`, `data:*`, `vault:prod-*`, `workspace:data-*`, `access:*`               |
 | Conditions | CEL expressions via `--when 'tags.env == "staging"'`, including `client` and, for `approve`, `run`           |
 
-Admin on `access:*` implies all actions (superuser).
+Admin on `access:*` implies all actions (superuser): a request no grant decides
+is allowed for it (the admin fallback). Denies cannot contain it, since it can
+mint a token for any principal, reveal any token and revoke its own denies, so
+give it only to fully trusted principals; there is no narrower token-management
+right.
 
 On a host's root, `workspace:<name>` gates the hosted workspace requests:
 `write` to create, `read` to get, `admin` to suspend, resume and delete; `list`
@@ -72,6 +101,16 @@ stored as `model:`. Audit filters likewise accept `behavior.*` actions (e.g.
 match the stored `model.*` / `model:` events. A `behaviour:` selector is
 refused.
 
+By default `run` on a workflow covers the whole run: its steps' behaviors and
+nested workflows are not checked, so a deny on them (including one for
+`service:scheduler` or `service:webhook`) does not stop a run that reaches them.
+Start serve with `--steps-require-explicit-grant` (config
+`auth.steps-require-explicit-grant`) to judge each step, nested workflow,
+`model.method` guard call and `runModel` call against the principal that started
+the run, as a direct run is judged; grant `run` on the behaviors your workflows
+call. `access check` and `can-i` judge the request only, not the steps a run
+reaches.
+
 Scheduled runs act as `service:scheduler` and webhook runs as `service:webhook`
 (recorded as the run's `initiatedBy`). Both may `run` any workflow unless a deny
 grant matches, so restrict them with deny grants (e.g. `deny run` on
@@ -85,11 +124,15 @@ start serve with `--approve-requires-explicit-grant` (config
 count. A deny on `run` still denies `approve`. `swamp access can-i` marks
 approvals that come from a `run` grant as `[implied by run]`.
 
-`signal` delivers a signal to a `wait_for_signal` step and nothing else: a
-principal with only `signal` cannot run, approve, resume, read or list. Grant it
-alone to a callback system or to a person who answers waits without running the
-workflow. A `run` grant also permits `signal` unless serve runs with
-`--signal-requires-explicit-grant` (config
+`signal` delivers a signal to a `wait_for_signal` step: a principal with only
+`signal` cannot run, approve, resume, read or list. Grant it alone to a callback
+system or to a person who answers waits without running the workflow. On a
+workflow that declares `trigger.signal`, though, a signal for the trigger key
+with no run waiting starts one: it is decided as the service principal
+`service:signal-trigger`, which may run any workflow unless a grant denies it,
+and attributed to the sender. A deny on `service:signal-trigger` stops those
+starts (`start_denied`). A `run` grant also permits `signal` unless serve runs
+with `--signal-requires-explicit-grant` (config
 `auth.signal-requires-explicit-grant`). A deny on `run` still denies `signal`.
 
 `tag` changes a behavior's or workflow's tags. A `model edit` or `workflow edit`
@@ -100,10 +143,11 @@ tag-conditioned `data:` grant. A `write` grant also permits `tag` unless serve
 runs with `--tag-requires-explicit-grant` (config
 `auth.tag-requires-explicit-grant`); a deny on `write` still denies `tag`. When
 reads depend on a tag condition, turn the setting on and grant `tag` where tags
-may change, or deny `tag` to those members. New resources are untagged, so a
-team that labels its own uses a condition such as
-`!("team" in tags) || tags.team == "team-a"`, which also lets it claim any
-untagged resource.
+may change, or deny `tag` to those members. Creating a behavior with tags
+(`behavior create --tag`, `--definition-tag`, or a step's `definitionTags`)
+counts as retagging an untagged one, so a team that labels its own uses a
+condition such as `!("team" in tags) || tags.team == "team-a"`, which also lets
+it claim any untagged resource.
 
 ## Signals Through Serve
 
@@ -124,6 +168,11 @@ curl -X POST https://<host>/api/v1/signal/<waitId> \
 curl -X POST https://<host>/api/v1/signal \
   -H "Authorization: Bearer <name>.<secret>" \
   -d '{"workflow":"<name>","key":"<key>","payload":{"verdict":"ship"}}'
+
+# A key whose step sets `scope` is waited for once per item: name the item
+curl -X POST https://<host>/api/v1/signal \
+  -H "Authorization: Bearer <name>.<secret>" \
+  -d '{"workflow":"<name>","key":"<key>","scope":"CHG-1042","payload":{"verdict":"ship"}}'
 
 # A sender that retries adds a key: the retry gets the first receipt back
 # with "duplicate": true, and nothing is delivered or held twice
@@ -184,6 +233,8 @@ signals, and the command warns.
 | 404, by key | Unknown workflow, undeclared key, or not allowed (same)        |
 | 409, by key | `no_open_wait`; compare `lastWait.settledAt` with your attempt |
 | 409, by key | `already_pending`: an earlier signal is held for the key       |
+| 409, by key | `too_many_pending`: send again once the item's run waits       |
+| 400, by key | `scope_mismatch`: scope missing, or sent for an unscoped key   |
 | 422         | Payload refused; `errors` lists why and the wait stays open    |
 | 409         | Already settled                                                |
 | 410         | Expired, or closed before a signal arrived                     |
@@ -207,6 +258,60 @@ Upgrade every host on the datastore before creating a grant that names `signal`
 or `tag`: an older build drops such a grant whole, with every other action in
 it, so a deny on `write,tag` stops denying `write` there. Until every host is
 upgraded, keep `signal` and `tag` in grants of their own.
+
+## Optional Webhook Routes
+
+By default serve refuses to start, and a reload changes no route, when any
+`webhooks[]` secret in `.swamp/serve.yaml` cannot be read. Mark a route
+`optional: true` to have serve skip just that route instead:
+
+```yaml
+webhooks:
+  - route: /hooks/new-partner
+    workflow: partner-intake
+    secret: "@vault=webhooks:new-partner"
+    optional: true
+```
+
+- A skipped route is named in the startup log (`webhook_route_skipped` with
+  `--json`), as a reload warning (the reload still exits 0), under
+  `webhookSkippedRoutes` in admin health, and as `skipped=` in the
+  `webhook.routes.applied` audit event.
+- It still holds its path: a route file on the same path stays shadowed.
+- Add the secret, then `swamp serve reload`. A route skipped because the vault
+  could not answer is retried on every `webhook-routes-poll` tick until it
+  loads; without the poll it waits for a reload or restart.
+- On a reload, a live optional route keeps serving through a vault outage while
+  its entry is unchanged, but is dropped once its key is gone.
+- `--webhook` flags and route files have no `optional`; route files are already
+  refused one file at a time.
+
+## Refusing Repeated Webhook Deliveries
+
+A signed GitHub, Jira, Linear or generic delivery carries no timestamp, so
+anyone who captures one can send it again and start the workflow again. Set
+`reject-repeats: true` on a route, in `serve.yaml` or a route file, to refuse a
+delivery whose signed body the route already accepted in the last 24 hours:
+
+```yaml
+webhooks:
+  - route: /hooks/deploy
+    workflow: deploy-prod
+    secret: "@vault=webhooks:deploy"
+    reject-repeats: true
+```
+
+- A repeat gets 200 with `status: "duplicate"` and the first run's
+  `X-Swamp-Run-Id`, and starts no run.
+- A delivery serve refused (401, 413, 503) is not remembered, so the sender's
+  retry runs.
+- Leave it off for a sender that posts the same body for different events, and
+  expect GitHub's Redeliver of an accepted delivery to be refused.
+- `--webhook` flags cannot set it.
+- A delivery that arrives while a team's leader hands over is not protected
+  against a later replay.
+- In a team, upgrade every node before adding the key: an older node refuses it
+  in a version 2 `serve.yaml`.
 
 ## Webhook Route Files
 
@@ -251,6 +356,87 @@ scheme: github
 - Health and the dashboard show such a route with source `file` and its file
   name. Extensions never contribute routes.
 
+## Event Sources
+
+To start or wake runs from a queue or topic, install an extension that provides
+an event source and name it in `.swamp/serve.yaml`:
+
+```yaml
+event-sources:
+  - name: orders # keep it: a new name sends repeated events as new ones
+    type: "@acme/kafka"
+    config: { topic: orders, password: "@vault=ops:kafka" }
+    signal:
+      workflow: fulfil-order
+      key: order-event # its trigger.signal key, or a wait_for_signal key
+      filter: >-
+        ${{ has(event.body.total) && type(event.body.total) == double &&
+        has(event.attributes.orderId) &&
+        event.attributes.orderId.matches('^[A-Za-z0-9-]{1,64}$') }}
+      scope: "${{ event.attributes.orderId }}"
+      payload: { total: "${{ event.body.total }}" }
+```
+
+- Expressions read only `event` (`id`, `body`, `attributes`, `source`). Each
+  value is a literal or one whole expression, never text around one.
+- `filter` decides what one bad event can do: it is skipped if the filter leaves
+  it out, and stops the source if the workflow then refuses it. `has()` alone
+  lets `null` and text through, so check the type and form of each value you
+  send: `type(x) == double` for any JSON number, or `string`, `bool`, `list`,
+  `map`, and `matches()` for the scope, which must not be empty.
+- Outside `--auth-mode none`, allow `service:event-source` to `signal` the
+  workflow:
+  `swamp access grant create --subject service:event-source --allow signal --on workflow:fulfil-order --server wss://...`.
+  After adding it to a grant file, run `swamp access reload --server wss://...`.
+- An event is acknowledged upstream once its run is recorded, so none is lost
+  and one may come twice; a repeat starts nothing.
+- Prefer a workflow with `trigger.signal` and a `scope`. Without a scope one run
+  goes at a time.
+- An event swamp refuses for good (no grant, a payload the workflow does not
+  take, an expression that fails) stops the source. Admin health turns
+  `degraded` and names it. Fix the cause, or have `filter` leave the event out,
+  then run `swamp serve reload`. That reads no grants: for a missing one, put
+  the grant in force first as above. A reload warns of a source whose grant is
+  still missing and leaves it out of "Event sources in force".
+- `swamp serve check-config` checks the type, config, workflow and key first,
+  and warns when no grant file allows the signal.
+  `swamp serve --no-event-sources` runs none; the check still reads them unless
+  the file sets `event-sources-enabled: false`.
+
+### On a remote worker
+
+When serve cannot reach the external system, place the source on a
+`swamp worker connect` worker that can:
+
+```yaml
+event-sources:
+  - name: line-7
+    type: "@acme/mqtt"
+    target: plant-7 # a worker's name, or use labels: / platform: as on a step
+    signal: { workflow: inspect, key: reading }
+```
+
+- The worker gets the source's config, secrets included, and can invent events
+  for it. Use `target`, or a label key listed in `reserved-worker-labels`: a
+  worker sets any other label and its platform itself. `check-config` warns, but
+  cannot tell whether a worker will match.
+- State `unplaced` in admin health means that no connected worker matches, or
+  that one was lost and may still run the source; `waitingFor` says which.
+  Health is `degraded`, and the source starts by itself: connect or upgrade a
+  worker.
+- `swamp worker list` names the sources each worker runs (`eventSources` in
+  `--json`). They keep a worker without dispatches from its `--idle-timeout`,
+  and they move when it drains.
+- When its worker drains or loses its token, the source starts on another that
+  matches. After a cut connection it first waits for the worker, 60 s at most.
+- `@file=` names a file on serve, not on the worker. A source takes no dispatch
+  slot, and `--remote-only` does not move one to a worker.
+- Upgrade every serve before adding these fields, and each worker that should
+  run a source.
+
+To write one, see
+[event-source/api.md](../extension/references/event-source/api.md).
+
 ## CLI Grant Management
 
 ```bash
@@ -272,14 +458,27 @@ swamp access reload [--server wss://...]
 
 `swamp access policy` is an alias for `swamp access grant`.
 
+Grants from grant files (`grants/`, `--grants-dir`, `--grants-file`), `--admins`
+and extensions are refused by `grant revoke` and `grant create`, even for an
+`access:*` admin: edit the file or `--admins` instead. A grant created or a
+reload run with `--server` is in force when the command returns. Without
+`--server`, a checkout that writes a v3 datastore directly is refused while
+serve runs, since serve is then its only writer: pass `--server`, or do it
+before serve starts. On a v2 datastore a grant created without it reaches a
+running serve at its next datastore poll (default 30 s) in either
+`--grant-reload` mode. `access reload` without `--server` reloads only the CLI's
+own copy.
+
 ## Integrations
 
 An integration is an app an admin registers. A person's rights through it are
 their grants intersected with its ceiling, which covers `workflow:` resources
-with `run`, `read`, `approve` and `signal`, and `workspace:` resources with
-`read` only. Actions match literally, and `run` includes cancelling any run of
-that workflow. swamp-club refuses consent to a `workspace:` entry until
-swamp-club#4879 lands.
+with `run`, `read`, `approve` and `signal`, `workspace:` and `data:` resources
+with `read` only, and behaviors (`behavior:` or `model:`) with `read` and `run`.
+Patterns match names as written, never a behavior's type. Actions match
+literally: `run` includes cancelling any run of that workflow, and `run` on a
+behavior reaches every method. No entry reaches a vault. swamp-club refuses
+consent to an entry kind it does not accept yet.
 
 ```bash
 # Prints the credential once; only its hash is kept
@@ -287,7 +486,8 @@ swamp access integration register slack-bot --name 'Slack bot' \
   --ceiling 'run,read,approve=workflow:@acme/deploy' [--server wss://...]
 swamp access integration list [--server wss://...]
 swamp access integration show slack-bot [--server wss://...]
-swamp access integration ceiling slack-bot --ceiling 'read=workflow:@acme/*'
+swamp access integration ceiling slack-bot --ceiling 'read=workflow:@acme/*' \
+  --ceiling 'read=data:team-a-*' --ceiling 'read,run=behavior:team-a-*'
 swamp access integration revoke slack-bot
 ```
 
@@ -524,9 +724,12 @@ an `idp-group:<collective-slug>` grant does not match a collective's members,
 and a `collective:<name>` grant does not match an IdP group of that name.
 
 A collective cannot be an `--admins` entry; name the admins as users or a local
-group. Upgrade every host on the datastore before creating a `collective:`
-grant: an older build cannot read the subject and leaves the grant out, so a
-`collective:` deny is not enforced on that host until it is upgraded.
+group. In token mode an `idp-group:` admin matches only on a hosted workspace
+whose root signs users in with OAuth, so serve and `serve check-config` warn
+about it elsewhere; name token-mode admins as users or a local group. Upgrade
+every host on the datastore before creating a `collective:` grant: an older
+build cannot read the subject and leaves the grant out, so a `collective:` deny
+is not enforced on that host until it is upgraded.
 
 ### Background refresh
 
@@ -567,6 +770,15 @@ This happens on the next refresh cycle. Transient errors (network timeouts,
 server errors) do not trigger revocation — existing groups are preserved until
 the next successful refresh.
 
+### Dashboard sign-in length
+
+A dashboard sign-in lasts while it is used: it ends after going unused for
+`--dashboard-idle-timeout` (env `SWAMP_DASHBOARD_IDLE_TIMEOUT`, config
+`auth.dashboard-idle-timeout`; default `24h`, from `1h` to `30d`) and 30 days
+after sign-in at the latest. The cookie survives a browser restart; logout ends
+the sign-in. A changed timeout applies to sign-ins made after it. Each browser
+signs in separately.
+
 ### SSO setup
 
 SSO is configured in your swamp-club organization settings. The IdP group
@@ -594,6 +806,10 @@ overrides a resolved field to simulate a resource or tag that does not exist
 yet. Settings a server is started with, such as `--restricted-model-types`, are
 only reflected with `--server`.
 
+A request no grant decides, made by a principal holding `admin` on `access:*`,
+is reported as `ALLOW (admin fallback)` naming the admin grant
+(`adminFallback: true` in JSON), as serve enforces it.
+
 ## Token Management
 
 Swamp has two token families — picking the wrong one is a common mistake.
@@ -614,15 +830,17 @@ it and needs a personal login.
 
 To keep the collective API token out of the process env, put it in a file and
 pass `swamp serve --club-api-key-file <path>` (also accepted by
-`serve check-config` and forwarded by `serve daemon enable`) or set
-`SWAMP_API_KEY_FILE=<path>`. Precedence is `--club-api-key-file`, then
-`SWAMP_API_KEY_FILE`, then `SWAMP_API_KEY`; setting both env vars is an error.
-Serve reads the key at startup for OAuth registration, username lookup and the
-club heartbeat, so restart it after rotating the key; other lookups re-read the
-file.
+`serve check-config`, forwarded by `serve daemon enable`, and given to a host by
+`serve host daemon enable`) or set `SWAMP_API_KEY_FILE=<path>`. Precedence is
+`--club-api-key-file`, then `SWAMP_API_KEY_FILE`, then `SWAMP_API_KEY`; setting
+both env vars is an error. Serve reads the key at startup for OAuth
+registration, username lookup and the club heartbeat, so restart it after
+rotating the key; other lookups re-read the file.
 
-Every swamp process, serve and worker included, needs a swamp-club credential to
-start. A daemon enabled with `serve daemon enable` or `worker daemon enable`
+Every swamp process needs a swamp-club credential to start, except a
+`swamp worker connect` that has none: it waits for the pass serve sends when it
+enrolls, signed by a swamp-club key, and starts on that. A daemon enabled with
+`serve daemon enable`, `serve host daemon enable` or `worker daemon enable`
 reads the enabling user's `auth login` credential and cached proof through
 `SWAMP_CONFIG_DIR`. Container or CI deployments without that config dir set
 `SWAMP_API_KEY` and `SWAMP_SIGNIN_TOKEN` (the signin token lets the process
@@ -721,6 +939,7 @@ in a user vault whose storage is outside the datastore, and name it in
 `serve.yaml`:
 
 ```yaml
+version: 2
 token-secrets:
   vault: prod-secrets
   key: swamp-token-secrets-key
@@ -762,6 +981,12 @@ server. `--vault` is for operators and provisioning outside workflows to read
 the secret: its key (`worker-token-<name>`) stays reserved, so a dispatched step
 cannot read it and a workflow cannot deliver a successor token to a worker.
 
+`--label key=value` on `worker token create` binds labels every enrolled worker
+carries. `--reserved-worker-labels` on serve (`reserved-worker-labels:` in
+serve.yaml, `SWAMP_RESERVED_WORKER_LABELS`) names keys only a token can supply.
+Together they stop a leaked token from enrolling into another fleet. See
+[remote execution](../workflow/references/remote-execution.md#containing-a-leaked-token).
+
 ## OAuth Login
 
 ```bash
@@ -783,6 +1008,42 @@ immediately instead of running on the orchestrator.
 Also settable as `remote-only: true` in the serve config YAML. See the
 [remote-execution guide](../workflow/references/remote-execution.md#remote-only-mode)
 for the error message, the fix, and the control-plane exemption.
+
+### Alerting when no worker can take a step
+
+`/ready` stays 200 on a remote-only serve with no workers, because workers
+connect through the same listener a load balancer routes by `/ready`. To monitor
+worker capacity:
+
+- Admin health (`/api/v1/health`) carries a `workers` component, unhealthy and
+  `degraded` when fewer workers than required can take a step (1 under
+  `--remote-only`, or `--min-workers`).
+- Set `--min-workers <n>` (`SWAMP_MIN_WORKERS`, `min-workers:` in YAML;
+  reloadable) to serve the unauthenticated `GET /ready/workers`: 503
+  `too_few_workers` below the minimum, else 200. Point monitors and updater
+  gates at it — never a load balancer, which must keep using `/ready`.
+
+## Heap Pressure
+
+Serve frees an extension version a reload replaced once no run uses it. An
+extension can still keep its own old versions, for example with a `setInterval`
+at the top level that is never cleared. A serve that reloads one often then runs
+out of heap and crashes without a drain.
+
+- Serve logs a warning from 75% of the heap limit. Admin health
+  (`/api/v1/health`) turns `degraded` with an unhealthy `heap` component, and
+  its `memory` block gives `liveHeapBytes`, `heapLimitBytes` and
+  `replacedBundleVersions` to alert on. `/ready` does not change.
+- Look for an extension that starts a timer or listener as it loads, and start
+  it in the method that needs it instead, clearing it there.
+- To free the memory meanwhile, restart serve, or set
+  `--restart-on-heap-pressure` (`SWAMP_RESTART_ON_HEAP_PRESSURE`,
+  `restart-on-heap-pressure: true` in YAML; reloadable). At 85% serve then
+  drains, hands its runs over and exits 75; nodes of a team take turns.
+- Set it only where a supervisor restarts serve (`swamp serve daemon`, systemd,
+  Kubernetes). Anywhere else serve stays stopped.
+- The heap limit has no setting. In a container it is about half the memory
+  limit, so raise that.
 
 ## Auto-Resume
 
@@ -845,15 +1106,17 @@ runs signalled by a local command. Things to know:
   when every cut-off step has a guard and the workflow does not set
   `autoContinue: false` (audit `workflow.auto_continue`). Otherwise it stays
   `interrupted`: the boot log and `workflow.auto_continue_refused` name the
-  reason and step, and `swamp workflow recover` decides it. A continued webhook
-  run does not count against its route's `maxConcurrentRuns`; a continued cron
-  run makes the next fire of its workflow skip as an overlap, also after a
-  `serve reload`. A run waiting on an open nested run, or whose record was still
-  syncing, is judged again on each `--continuation-sweep-interval`. A run
-  someone cancelled is never continued, even if serve crashed before the cancel
-  took effect (`cancel_requested`). `swamp workflow recover` refuses while a
-  serve with a current heartbeat is continuing the same run, and takes over any
-  other holder's claim once it is older than five minutes.
+  reason and step, and `swamp workflow recover --server <url>` decides it (needs
+  `run` on the workflow; without `--server` it cannot reach a v3 datastore while
+  serve runs). A continued webhook run does not count against its route's
+  `maxConcurrentRuns`; a continued cron run makes the next fire of its workflow
+  skip as an overlap, also after a `serve reload`. A run waiting on an open
+  nested run, or whose record was still syncing, is judged again on each
+  `--continuation-sweep-interval`. A run someone cancelled is never continued,
+  even if serve crashed before the cancel took effect (`cancel_requested`).
+  `swamp workflow recover` refuses while a serve with a current heartbeat is
+  continuing the same run, and takes over any other holder's claim once it is
+  older than five minutes.
 - A run that cannot be resumed stays suspended; the audit log has one
   `workflow.auto_resume_skipped` or `workflow.auto_resume_failed` event with the
   reason (`global_cap`, ...). A run whose auto-resume policy is off is left
@@ -879,10 +1142,14 @@ runs signalled by a local command. Things to know:
 
 ## When to Use What
 
-| Scenario                           | Approach                  |
-| ---------------------------------- | ------------------------- |
-| A few grants for a small team      | CLI commands              |
-| Policy for a production deployment | `grants/` directory files |
-| Team on swamp-club                 | `--auth-mode oauth`       |
-| Air-gapped or no swamp-club        | `--auth-mode token`       |
-| Limit which vaults a bot can read  | `allow read vault:<name>` |
+| Scenario                           | Approach                        |
+| ---------------------------------- | ------------------------------- |
+| A few grants for a small team      | CLI commands                    |
+| Policy for a production deployment | `grants/` directory files       |
+| Team on swamp-club                 | `--auth-mode oauth`             |
+| Air-gapped or no swamp-club        | `--auth-mode token`             |
+| Limit which vaults a bot can read  | `allow read vault:<name>`       |
+| An existing serve.yaml to edit     | `check-config --upgrade`        |
+| See several serves from one place  | [federation.md](federation.md)  |
+| Several workspaces at one address  | [host.md](host.md)              |
+| Start runs from a queue or topic   | [Event Sources](#event-sources) |

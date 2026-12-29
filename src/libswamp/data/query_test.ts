@@ -20,6 +20,7 @@
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { collect } from "../testing.ts";
 import { UserError } from "../../domain/errors.ts";
+import { ResourceTooLargeToLoadError } from "../../domain/data/resource_load_guard.ts";
 import { createLibSwampContext } from "../context.ts";
 import {
   dataQuery,
@@ -28,7 +29,11 @@ import {
   requireSingleResult,
 } from "./query.ts";
 import type { DataRecord } from "../../domain/data/data_record.ts";
-import type { SpecNameFallback } from "../../domain/data/query_predicate.ts";
+import {
+  assertTypeChecks,
+  type SpecNameFallback,
+} from "../../domain/data/query_predicate.ts";
+import { createQueryEnvironment } from "../../domain/data/data_query_service.ts";
 import {
   decodeQueryCursor,
   encodeQueryCursor,
@@ -303,6 +308,33 @@ Deno.test("dataQuery: yields QUERY_FAILED error when the repository query throws
   });
 });
 
+Deno.test("dataQuery: a predicate that fails its type check is a QUERY_FAILED error naming the reason", async () => {
+  const deps: DataQueryDeps = {
+    query: (predicate) => {
+      assertTypeChecks(createQueryEnvironment(), predicate, "query predicate");
+      return Promise.resolve([]);
+    },
+  };
+  for (
+    const [predicate, reason] of [
+      ['name != "" && nosuchfn() == 1', "'nosuchfn()'"],
+      ["name == 5", "string == int"],
+      ["1/0", "division by zero"],
+    ]
+  ) {
+    const events = await collect<DataQueryEvent>(
+      dataQuery(createLibSwampContext(), deps, { predicate }),
+    );
+
+    const last = events[events.length - 1];
+    assertEquals(last.kind, "error", predicate);
+    const { error } = last as Extract<DataQueryEvent, { kind: "error" }>;
+    assertEquals(error.code, "QUERY_FAILED", predicate);
+    assertStringIncludes(error.message, "Invalid query predicate");
+    assertStringIncludes(error.message, reason);
+  }
+});
+
 Deno.test("dataQuery: an unreadable record's error keeps its code (swamp-club#3617)", async () => {
   const deps: DataQueryDeps = {
     query: () =>
@@ -321,6 +353,23 @@ Deno.test("dataQuery: an unreadable record's error keeps its code (swamp-club#36
       code: "datastore_v3_record_unreadable",
       message: "record unreadable",
     },
+  });
+});
+
+Deno.test("dataQuery: a record the load guard refuses keeps the guard's code", async () => {
+  const refusal = new ResourceTooLargeToLoadError(
+    { modelType: "m", modelName: "m", dataName: "d", version: 1 },
+    1_000_000_000,
+  );
+  const deps: DataQueryDeps = { query: () => Promise.reject(refusal) };
+
+  const events = await collect<DataQueryEvent>(
+    dataQuery(createLibSwampContext(), deps, { predicate: "true" }),
+  );
+
+  assertEquals(events[1], {
+    kind: "error",
+    error: { code: "resource_too_large_to_load", message: refusal.message },
   });
 });
 
@@ -905,4 +954,130 @@ Deno.test("dataQuery: an empty page after a cursor offers no spec-name hint (swa
   );
   assertEquals(data.specNameHint, undefined);
   assertEquals(probes, 0);
+});
+
+Deno.test("dataQuery: passes the --limit remedy on both the paged and unpaged reads, not on the spec-name probe", async () => {
+  const queried: { remedy: string | undefined; limit: number | undefined }[] =
+    [];
+  const paged: (string | undefined)[] = [];
+  const query: DataQueryDeps["query"] = (_pred, opts) => {
+    queried.push({ remedy: opts?.pageRemedy, limit: opts?.limit });
+    return Promise.resolve([]);
+  };
+  const specNameFallback = () =>
+    ({ predicate: "true", specName: "x" }) as never;
+
+  await collect<DataQueryEvent>(
+    dataQuery(createLibSwampContext(), { query, specNameFallback }, {
+      predicate: "true",
+    }),
+  );
+  await collect<DataQueryEvent>(
+    dataQuery(createLibSwampContext(), {
+      query,
+      queryPage: (_pred, opts) => {
+        paged.push(opts.pageRemedy);
+        return Promise.resolve({ results: [makeRecord({ name: "a" })] });
+      },
+      specNameFallback,
+    }, {
+      predicate: "true",
+      limit: 5,
+      sort: { field: "tags.startedAt", direction: "desc" },
+    }),
+  );
+
+  assertStringIncludes(queried[0].remedy ?? "", "smaller limit (--limit");
+  assertEquals(paged.length, 1);
+  assertStringIncludes(paged[0] ?? "", "smaller limit (--limit");
+  for (const probe of queried.slice(1)) {
+    assertEquals(probe.remedy, undefined);
+  }
+});
+
+Deno.test("dataQuery: an unsorted query reads through queryPage and reports its spec collisions as one warning", async () => {
+  const records = [
+    makeRecord({ name: "run-1", specName: "run", modelName: "workers-a" }),
+    makeRecord({ name: "run-1", specName: "host", modelName: "workers-b" }),
+  ];
+  const deps: DataQueryDeps = {
+    query: () => Promise.reject(new Error("query should not be called")),
+    queryPage: (_pred, opts) => {
+      assertEquals(opts.sort, undefined);
+      return Promise.resolve({
+        results: records,
+        specCollisions: [{
+          name: "run-1",
+          specs: [
+            { specName: "host", modelNames: ["workers-b"] },
+            { specName: "run", modelNames: ["workers-a"] },
+          ],
+        }],
+      });
+    },
+  };
+
+  const data = completedOf(
+    await collect<DataQueryEvent>(
+      dataQuery(createLibSwampContext(), deps, {
+        predicate: 'name == "run-1"',
+      }),
+    ),
+  );
+
+  assertEquals(data.results, records);
+  assertEquals(data.warnings?.length, 1);
+  assertStringIncludes(data.warnings![0], '"run-1" has specs "host"');
+  assertStringIncludes(data.warnings![0], 'specName == "host"');
+});
+
+Deno.test("dataQuery: a projected query carries the warning too, and none without collisions", async () => {
+  const collision = {
+    name: "run-1",
+    specs: [
+      { specName: "host", modelNames: ["b"] },
+      { specName: "run", modelNames: ["a"] },
+    ],
+  };
+  const projected = completedOf(
+    await collect<DataQueryEvent>(
+      dataQuery(createLibSwampContext(), {
+        query: () => Promise.resolve([]),
+        queryPage: () =>
+          Promise.resolve({
+            results: ["x", "y"],
+            specCollisions: [collision],
+          }),
+      }, { predicate: 'name == "run-1"', select: "attributes.status" }),
+    ),
+  );
+  assertEquals(projected.projected?.shape, "scalar");
+  assertEquals(projected.warnings?.length, 1);
+
+  const clean = completedOf(
+    await collect<DataQueryEvent>(
+      dataQuery(createLibSwampContext(), {
+        query: () => Promise.resolve([]),
+        queryPage: () => Promise.resolve({ results: [makeRecord()] }),
+      }, { predicate: 'name == "my-data"' }),
+    ),
+  );
+  assertEquals("warnings" in clean, false);
+});
+
+Deno.test("dataQuery: an empty workflow run query executes once", async () => {
+  const calls: string[] = [];
+  const predicate = 'workflowRunId == "old"';
+  const deps: DataQueryDeps = {
+    query: (expr) => {
+      calls.push(expr);
+      return Promise.resolve([]);
+    },
+  };
+  completedOf(
+    await collect<DataQueryEvent>(
+      dataQuery(createLibSwampContext(), deps, { predicate }),
+    ),
+  );
+  assertEquals(calls, [predicate]);
 });

@@ -30,11 +30,14 @@ import type {
   DataHandle as TestingDataHandle,
   DataRecord as TestingDataRecord,
   DataWriter as TestingDataWriter,
+  FindResourceQuery as TestingFindResourceQuery,
+  FindResourceResult as TestingFindResourceResult,
   MethodContext as TestingMethodContext,
   MethodResult as TestingMethodResult,
 } from "../../../packages/testing/types.ts";
 
 import type { DataRecord as CanonicalDataRecord } from "../data/data_record.ts";
+import type { FindResourceQuery as CanonicalFindResourceQuery } from "../data/resource_lookup.ts";
 
 import type {
   MethodDefinition as TestingMethodDefinition,
@@ -52,6 +55,9 @@ function _checkContextFields(ctx: TestingMethodContext) {
   const _repoDir: _CanonicalMethodContext["repoDir"] = ctx.repoDir;
   const _globalArgs: _CanonicalMethodContext["globalArgs"] = ctx.globalArgs;
   const _methodName: _CanonicalMethodContext["methodName"] = ctx.methodName;
+  const _calledBy: _CanonicalMethodContext["calledBy"] = ctx.calledBy;
+  const _canonicalCalledBy: TestingMethodContext["calledBy"] =
+    null as unknown as _CanonicalMethodContext["calledBy"];
   const _createCelEnvironment: _CanonicalMethodContext["createCelEnvironment"] =
     ctx.createCelEnvironment;
 
@@ -65,8 +71,19 @@ function _checkContextFields(ctx: TestingMethodContext) {
     specName?: string,
   ) => Promise<TestingDataRecord[]> = ctx.readModelData;
 
+  const _findResource: (
+    query: CanonicalFindResourceQuery,
+  ) => Promise<TestingFindResourceResult> = ctx.findResource;
+  const _canonicalFindResource: (
+    query: TestingFindResourceQuery,
+  ) => Promise<TestingFindResourceResult> = null as unknown as NonNullable<
+    _CanonicalMethodContext["findResource"]
+  >;
+
   void [_signal, _repoDir, _globalArgs, _methodName, _createCelEnvironment];
   void [_defName, _defId, _defVersion, _defTags, _readModelData];
+  void [_findResource, _canonicalFindResource];
+  void [_calledBy, _canonicalCalledBy];
 }
 
 function _checkDataRecordFields(record: TestingDataRecord) {

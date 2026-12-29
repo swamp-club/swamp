@@ -20,7 +20,10 @@
 import { Command } from "@cliffy/command";
 import { createContext, type GlobalOptions } from "../context.ts";
 import { groupCommandAction } from "../group_action.ts";
+import type { AnyCommand } from "../cli_schema.ts";
 import { unknownCommandErrorHandler } from "../unknown_command_handler.ts";
+import { workspacePromoteCommand } from "./workspace_promote.ts";
+import { isPromotionEnabled } from "../../domain/promotion/promotion_gate.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createWorkspaceDeps } from "../../libswamp/workspace/deps.ts";
@@ -53,9 +56,9 @@ function setup(options: AnyOptions, path: string[]) {
 const workspaceCreateCommand = new Command()
   .name("create")
   .description(
-    "Create a workspace: a new swamp repo with no agent set up\n" +
+    "Create a workspace: a new swamp repo with no agent set up.\n" +
       "It goes in <name> under --path, else under the folder set with\n" +
-      "`swamp config set workspaces.dir`, else under the swamp data dir",
+      "`swamp config set workspaces.dir`, else under the swamp data dir.",
   )
   .arguments("<name:string>")
   .example("Create a workspace", "swamp workspace create prod")
@@ -146,15 +149,23 @@ const workspaceRemoveCommand = new Command()
     );
   });
 
-export const workspaceCommand = new Command()
-  .name("workspace")
-  .description(
-    "Manage workspaces: swamp repos Swamp keeps track of, wherever they are",
-  )
-  .error(unknownCommandErrorHandler)
-  .action(groupCommandAction)
-  .command("create", workspaceCreateCommand)
-  .command("import", workspaceImportCommand)
-  .command("list", workspaceListCommand)
-  .command("get", workspaceGetCommand)
-  .command("remove", workspaceRemoveCommand);
+// each call re-parents the shared subcommand instances, so only the last tree built is usable
+export function createWorkspaceCommand(
+  env: (name: string) => string | undefined,
+): AnyCommand {
+  const group: AnyCommand = new Command()
+    .name("workspace")
+    .description(
+      "Manage workspaces: swamp repos Swamp keeps track of, wherever they are",
+    )
+    .error(unknownCommandErrorHandler)
+    .action(groupCommandAction)
+    .command("create", workspaceCreateCommand)
+    .command("import", workspaceImportCommand)
+    .command("list", workspaceListCommand)
+    .command("get", workspaceGetCommand)
+    .command("remove", workspaceRemoveCommand);
+  return isPromotionEnabled(env)
+    ? group.command("promote", workspacePromoteCommand)
+    : group;
+}

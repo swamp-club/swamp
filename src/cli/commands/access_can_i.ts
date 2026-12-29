@@ -31,6 +31,7 @@ import {
   TOKEN_FILE_DESCRIPTION,
 } from "../../cli/remote_run.ts";
 import type { AccessCanIResponse } from "../../serve/protocol.ts";
+import { AccessCanIReplySchema } from "../../serve/reply_schemas.ts";
 import {
   type AccessCanIResult,
   createAccessCanIRenderer,
@@ -120,6 +121,7 @@ export const accessCanICommand = new Command()
           ...(options.method ? { method: options.method as string } : {}),
         },
       },
+      AccessCanIReplySchema,
     );
 
     const result: AccessCanIResult = {

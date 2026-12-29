@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  isShellExecute,
+  methodOutputLine,
+} from "../output/method_output_line.ts";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import {
   extractFirstStepError,
@@ -35,7 +39,11 @@ import {
   writeOutput,
 } from "../../infrastructure/logging/logger.ts";
 import { containsExpression } from "../../domain/expressions/expression_parser.ts";
-import { escapeControlCharacters } from "../../domain/control_characters.ts";
+import {
+  escapeControlCharacters,
+  escapeControlCharactersInMessage,
+  escapeControlCharactersInText,
+} from "../../domain/control_characters.ts";
 import { quoteShellWord } from "../../domain/shell_word.ts";
 import { signalByKeyCommand } from "../../domain/workflows/signal_wait.ts";
 import {
@@ -70,8 +78,32 @@ export interface WorkflowRunRenderOpts {
   verbose?: boolean;
   failOnSeverity?: AssertSeverity;
   commandTarget?: string;
+  /** the run is driven by serve, which may resume it once a gate is decided */
+  overServer?: boolean;
   /** with --last-evaluated: whether the stored evaluation's inputs were used */
   inputsReplayed?: boolean;
+  /** the run is in this process, so a shell step's output may keep its colour */
+  localOutput?: boolean;
+  clock?: RenderClock;
+}
+
+export interface RenderClock {
+  now(): number;
+  /** calls tick every ms until the returned function is called */
+  every(ms: number, tick: () => void): () => void;
+}
+
+const SYSTEM_CLOCK: RenderClock = {
+  now: () => Date.now(),
+  every: (ms, tick) => {
+    const timer = setInterval(tick, ms);
+    return () => clearInterval(timer);
+  },
+};
+
+export function parseEventTime(value: unknown): number | undefined {
+  const ms = typeof value === "string" ? Date.parse(value) : NaN;
+  return Number.isFinite(ms) ? ms : undefined;
 }
 
 export interface WorkflowRunRenderer extends Renderer<WorkflowRunEvent> {
@@ -82,11 +114,19 @@ const QUIET_BUFFER_LIMIT = 500;
 const HEARTBEAT_INTERVAL_MS = 10_000;
 
 class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
+  private readonly localOutput: boolean;
+  private readonly shellSteps = new Set<string>();
   private workflowName: string;
   private quiet: boolean;
   private verbose: boolean;
   private failOnSeverity: AssertSeverity;
   private commandTarget: string;
+  private overServer: boolean;
+  // Every gate requested in this stream, shown together once the run suspends:
+  // the suspended event names only one of them.
+  private readonly requestedGates: GateToDecide[] = [];
+  private readonly jobStepCounts = new Map<string, number>();
+  private readonly doneLinesUnderJob = new Map<string, number>();
   private readonly runsWaitingForSignal = new Set<string>();
   private readonly waitsShown = new Set<string>();
   // Whether any gate was shown in this stream. A remote stream carries
@@ -95,11 +135,16 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
   private _failed = false;
   private pipe: PipeWriter | null = null;
   private outputBuffers = new Map<string, string[]>();
-  private heartbeatTimers = new Map<string, ReturnType<typeof setInterval>>();
+  private heartbeatTimers = new Map<string, () => void>();
   private heartbeatCounters = new Map<string, number>();
   private forEachDisplayNames = new Map<string, string>();
   private stepStartTimes = new Map<string, number>();
   private jobStartTimes = new Map<string, number>();
+  private readonly runsStarted = new Set<string>();
+  private readonly recordedStarts = new Map<string, number>();
+  private readonly clock: RenderClock;
+  // arrival minus serve's emit stamp, smallest seen: skew plus the least latency
+  private clockOffsetMs: number | undefined;
   private pendingJobStarts = new Map<string, string>();
   private pendingStartLine: (() => void) | null = null;
   private pendingSupersededRuns: (() => void) | null = null;
@@ -113,11 +158,45 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
   private assertStepIds = new Set<string>();
 
   constructor(opts: WorkflowRunRenderOpts) {
+    this.localOutput = opts.localOutput ?? false;
     this.workflowName = opts.workflowName;
     this.quiet = opts.quiet ?? false;
     this.verbose = opts.verbose ?? false;
     this.failOnSeverity = opts.failOnSeverity ?? "low";
     this.commandTarget = opts.commandTarget ?? "";
+    this.overServer = opts.overServer ?? false;
+    this.clock = opts.clock ?? SYSTEM_CLOCK;
+  }
+
+  /** serve's emit stamp on a remote event; each one refines clockOffsetMs */
+  private stampOf(event: object): number | undefined {
+    const ms = parseEventTime((event as { at?: unknown }).at);
+    if (ms === undefined) return undefined;
+    const seen = this.clock.now() - ms;
+    if (this.clockOffsetMs === undefined || seen < this.clockOffsetMs) {
+      this.clockOffsetMs = seen;
+    }
+    return ms;
+  }
+
+  /** when the event happened: serve's stamp, else now on a local run */
+  private eventTime(event: object): number {
+    return this.stampOf(event) ?? this.clock.now();
+  }
+
+  /** a continued run sends a start again with the record's unchanged start */
+  private seenStart(key: string, event: { startedAt?: string }): boolean {
+    const recorded = parseEventTime(event.startedAt);
+    if (recorded === undefined) return false;
+    if (this.recordedStarts.get(key) === recorded) return true;
+    this.recordedStarts.set(key, recorded);
+    return false;
+  }
+
+  /** time since a serve-clock instant; 0 until a serve stamp has been seen */
+  private serveElapsedMs(since: number): number {
+    if (this.clockOffsetMs === undefined) return 0;
+    return Math.max(0, this.clock.now() - this.clockOffsetMs - since);
   }
 
   private getDisplayName(jobId: string, stepId: string, event?: {
@@ -146,12 +225,13 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
     return `${jobId}:${stepId}`;
   }
 
-  private startHeartbeat(jobId: string, stepId: string): void {
+  private startHeartbeat(jobId: string, stepId: string, since: number): void {
     const key = this.stepKey(jobId, stepId);
-    this.heartbeatCounters.set(key, 0);
+    this.heartbeatTimers.get(key)?.();
+    this.heartbeatCounters.set(key, this.heartbeatSeed(since));
     this.heartbeatTimers.set(
       key,
-      setInterval(() => {
+      this.clock.every(HEARTBEAT_INTERVAL_MS, () => {
         const count = (this.heartbeatCounters.get(key) ?? 0) + 1;
         this.heartbeatCounters.set(key, count);
         const elapsed = count * (HEARTBEAT_INTERVAL_MS / 1000);
@@ -164,28 +244,33 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
             ),
           );
         }
-      }, HEARTBEAT_INTERVAL_MS),
+      }),
     );
   }
 
-  private resetHeartbeat(jobId: string, stepId: string): void {
+  /** whole intervals already silent, so a reattach keeps counting */
+  private heartbeatSeed(since: number): number {
+    return Math.floor(this.serveElapsedMs(since) / HEARTBEAT_INTERVAL_MS);
+  }
+
+  private resetHeartbeat(jobId: string, stepId: string, since: number): void {
     const key = this.stepKey(jobId, stepId);
-    this.heartbeatCounters.set(key, 0);
+    this.heartbeatCounters.set(key, this.heartbeatSeed(since));
   }
 
   private clearHeartbeat(jobId: string, stepId: string): void {
     const key = this.stepKey(jobId, stepId);
-    const timer = this.heartbeatTimers.get(key);
-    if (timer) {
-      clearInterval(timer);
+    const stop = this.heartbeatTimers.get(key);
+    if (stop) {
+      stop();
       this.heartbeatTimers.delete(key);
     }
     this.heartbeatCounters.delete(key);
   }
 
   private clearAllHeartbeats(): void {
-    for (const timer of this.heartbeatTimers.values()) {
-      clearInterval(timer);
+    for (const stop of this.heartbeatTimers.values()) {
+      stop();
     }
     this.heartbeatTimers.clear();
     this.heartbeatCounters.clear();
@@ -228,7 +313,10 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
     if (this.pipe) {
       writeOutput(this.pipe.line(displayName, ""));
       writeOutput(
-        this.pipe.line(displayName, dim(`─── output from ${stepId} ───`)),
+        this.pipe.line(
+          displayName,
+          dim(`─── output from ${escapeControlCharacters(stepId)} ───`),
+        ),
       );
       for (const line of buffer) {
         writeOutput(this.pipe.line(displayName, line));
@@ -249,6 +337,7 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
     return {
       validating_inputs: () => {},
       superseded_runs: (e) => {
+        const eventTs = formatTimestamp(new Date(this.eventTime(e)));
         const emitSuperseded = () => {
           if (!this.pipe) return;
           for (const runId of e.cancelledRunIds) {
@@ -257,8 +346,10 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
                 "system",
                 "Superseded",
                 STATUS_COLORS.warn,
-                `cancelled suspended run ${runId} (matching inputs)`,
-                formatTimestamp(),
+                `cancelled suspended run ${
+                  escapeControlCharacters(runId)
+                } (matching inputs)`,
+                eventTs,
               ),
             );
           }
@@ -268,12 +359,16 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
                 "system",
                 "Kept",
                 STATUS_COLORS.warn,
-                `suspended run ${skipped.runId} (matching inputs) still waits for a signal${
+                `suspended run ${
+                  escapeControlCharacters(skipped.runId)
+                } (matching inputs) still waits for a signal${
                   skipped.waitIds.length > 0
-                    ? `: ${skipped.waitIds.join(", ")}`
+                    ? `: ${
+                      skipped.waitIds.map(escapeControlCharacters).join(", ")
+                    }`
                     : ""
                 }`,
-                formatTimestamp(),
+                eventTs,
               ),
             );
           }
@@ -283,8 +378,12 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
                 "system",
                 "Superseded",
                 STATUS_COLORS.warn,
-                `cancelled nested run ${cancelled.runId} of workflow ${cancelled.workflowName} with its parent`,
-                formatTimestamp(),
+                `cancelled nested run ${
+                  escapeControlCharacters(cancelled.runId)
+                } of workflow ${
+                  escapeControlCharacters(cancelled.workflowName)
+                } with its parent`,
+                eventTs,
               ),
             );
           }
@@ -294,8 +393,12 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
                 "system",
                 "Stopping",
                 STATUS_COLORS.warn,
-                `nested run ${stopping.runId} of workflow ${stopping.workflowName} is running and was asked to stop`,
-                formatTimestamp(),
+                `nested run ${
+                  escapeControlCharacters(stopping.runId)
+                } of workflow ${
+                  escapeControlCharacters(stopping.workflowName)
+                } is running and was asked to stop`,
+                eventTs,
               ),
             );
           }
@@ -305,8 +408,14 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
                 "system",
                 "Detached",
                 STATUS_COLORS.warn,
-                `nested run ${detached.runId} of workflow ${detached.workflowName} left unfinished — cancel it with ${detached.cancelCommand}`,
-                formatTimestamp(),
+                `nested run ${
+                  escapeControlCharacters(detached.runId)
+                } of workflow ${
+                  escapeControlCharacters(detached.workflowName)
+                } left unfinished — cancel it with ${
+                  escapeControlCharacters(detached.cancelCommand)
+                }`,
+                eventTs,
               ),
             );
           }
@@ -323,13 +432,23 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
           this.workflowName = e.workflowName;
         }
         const jobNames = [...e.jobs.map((j) => j.id), "system"];
+        // the first run's count wins: a nested run may reuse a job name
+        for (const job of e.jobs) {
+          if (!this.jobStepCounts.has(job.id)) {
+            this.jobStepCounts.set(job.id, job.stepCount);
+          }
+        }
         this.pipe = new PipeWriter(jobNames);
         setSystemPipeWidth(this.pipe.maxWidth);
         if (this.pendingSupersededRuns) {
           this.pendingSupersededRuns();
           this.pendingSupersededRuns = null;
         }
-        const ts = formatTimestamp();
+        // a run continued after a serve restart sends started again
+        if (this.runsStarted.has(e.runId)) return;
+        this.runsStarted.add(e.runId);
+        // when this stream began the run; a resumed run's record start is older
+        const ts = formatTimestamp(new Date(this.eventTime(e)));
         const wfName = e.workflowName;
         this.pendingStartLine = () => {
           if (!this.pipe) return;
@@ -338,7 +457,7 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
               "system",
               "Starting",
               STATUS_COLORS.info,
-              `workflow ${wfName}`,
+              `workflow ${escapeControlCharacters(wfName)}`,
               ts,
             ),
           );
@@ -347,21 +466,27 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
       },
       job_started: (e) => {
         if (!this.pipe) return;
-        this.jobStartTimes.set(e.jobId, Date.now());
-        this.pendingJobStarts.set(e.jobId, formatTimestamp());
+        if (this.seenStart(`job:${e.jobId}`, e)) return;
+        // timed from when this stream saw it start: a resume counts from the resume
+        const start = this.eventTime(e);
+        this.jobStartTimes.set(e.jobId, start);
+        this.pendingJobStarts.set(e.jobId, formatTimestamp(new Date(start)));
       },
       job_completed: (e) => {
         if (!this.pipe) return;
         this.flushPendingJobStart(e.jobId);
-        const ts = formatTimestamp();
+        const end = this.eventTime(e);
+        const ts = formatTimestamp(new Date(end));
         const name = this.getJobDisplayName(e.jobId);
         const startTime = this.jobStartTimes.get(e.jobId);
-        const duration = startTime
-          ? formatDuration(Date.now() - startTime)
-          : "";
+        const duration = startTime ? formatDuration(end - startTime) : "";
         if (e.status === "failed") {
           writeOutput(this.pipe.failedJobLine(name, ts));
-        } else {
+        } else if (
+          // the only step's done line already said it, with its duration
+          this.jobStepCounts.get(e.jobId) !== 1 ||
+          this.doneLinesUnderJob.get(e.jobId) !== 1
+        ) {
           writeOutput(this.pipe.completedLine(name, duration, ts));
         }
       },
@@ -386,9 +511,9 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
           this.pipe.line(
             this.getJobDisplayName(e.jobId),
             dim(
-              `${e.worker} waiting for its worker to connect (${
-                queueTimeoutText(e.queueTimeoutSeconds)
-              })`,
+              `${escapeControlCharacters(e.worker)} waiting for its worker to ${
+                e.reason === "unverified" ? "pass verification" : "connect"
+              } (${queueTimeoutText(e.queueTimeoutSeconds)})`,
             ),
           ),
         );
@@ -407,8 +532,20 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
           this.pipe.line(
             this.getJobDisplayName(e.jobId),
             `batch ${e.batch + 1}/${e.batches} ${dim("-")} ${
-              e.lanes.join(", ")
+              e.lanes.map(escapeControlCharacters).join(", ")
             }`,
+          ),
+        );
+      },
+      job_fanout_lane_delayed: (e) => {
+        if (!this.pipe) return;
+        this.flushPendingJobStart(e.jobId);
+        writeOutput(
+          this.pipe.line(
+            this.getJobDisplayName(e.jobId),
+            `${escapeControlCharacters(e.worker)} ${dim("-")} starts in ${
+              formatJitterDelay(e.delayMs)
+            } ${dim("(jitter)")}`,
           ),
         );
       },
@@ -421,14 +558,18 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
       },
       step_started: (e) => {
         if (!this.pipe) return;
-        this.stepStartTimes.set(this.stepKey(e.jobId, e.stepId), Date.now());
+        const key = this.stepKey(e.jobId, e.stepId);
+        if (!this.seenStart(`step:${key}`, e)) {
+          this.stepStartTimes.set(key, this.eventTime(e));
+        }
+        const start = this.stepStartTimes.get(key) ?? this.eventTime(e);
         const displayName = this.getDisplayName(e.jobId, e.stepId, e);
         if (displayName !== e.jobId) {
           this.pipe.updateWidth([displayName]);
           setSystemPipeWidth(this.pipe.maxWidth);
         }
         this.flushPendingJobStart(e.jobId);
-        this.startHeartbeat(e.jobId, e.stepId);
+        this.startHeartbeat(e.jobId, e.stepId, start);
       },
       step_completed: (e) => {
         if (!this.pipe) return;
@@ -439,12 +580,22 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
           this.discardBuffer(e.jobId, e.stepId);
         }
         const displayName = this.getDisplayName(e.jobId, e.stepId, e);
-        const ts = formatTimestamp();
+        const end = this.eventTime(e);
+        const ts = formatTimestamp(new Date(end));
         const startTime = this.stepStartTimes.get(key);
-        const duration = startTime
-          ? formatDuration(Date.now() - startTime)
-          : "";
-        writeOutput(this.pipe.doneLine(displayName, e.stepId, duration, ts));
+        const duration = startTime ? formatDuration(end - startTime) : "";
+        if (displayName === this.getJobDisplayName(e.jobId)) {
+          this.doneLinesUnderJob.set(
+            e.jobId,
+            (this.doneLinesUnderJob.get(e.jobId) ?? 0) + 1,
+          );
+        }
+        writeOutput(this.pipe.doneLine(
+          displayName,
+          escapeControlCharacters(e.stepId),
+          duration,
+          ts,
+        ));
       },
       step_skipped: (e) => {
         if (!this.pipe) return;
@@ -469,7 +620,11 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
         writeOutput(
           this.pipe.line(
             displayName,
-            dim(`queued, waiting for worker matching ${e.requirement}`),
+            dim(
+              `queued, waiting for worker matching ${
+                escapeControlCharacters(e.requirement)
+              }`,
+            ),
           ),
         );
       },
@@ -483,7 +638,9 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
             displayName,
             yellow(`warning`) +
               dim(
-                `: target worker '${e.target}' is disconnected; ` +
+                `: target worker '${
+                  escapeControlCharacters(e.target)
+                }' is disconnected; ` +
                   `use workers.connected() to filter dispatchable workers`,
               ),
           ),
@@ -498,13 +655,17 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
           this.replayBuffer(e.jobId, e.stepId);
         }
         const displayName = this.getDisplayName(e.jobId, e.stepId, e);
-        const ts = formatTimestamp();
+        const end = this.eventTime(e);
+        const ts = formatTimestamp(new Date(end));
         const startTime = this.stepStartTimes.get(key);
-        const duration = startTime
-          ? formatDuration(Date.now() - startTime)
-          : "";
+        const duration = startTime ? formatDuration(end - startTime) : "";
         writeOutput(
-          this.pipe.failedStepLine(displayName, e.stepId, duration, ts),
+          this.pipe.failedStepLine(
+            displayName,
+            escapeControlCharacters(e.stepId),
+            duration,
+            ts,
+          ),
         );
         // A server builds the holder, but a remote client checks its shape
         // before printing it.
@@ -516,11 +677,23 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
       },
       approval_requested: (e) => {
         this.gateShown = true;
-        if (!this.pipe) return;
-        const name = this.getJobDisplayName(e.jobId);
         // a nested workflow's gate is decided on the nested run, under its own
         // workflow
         const gateWorkflow = e.workflowName ?? this.workflowName;
+        if (
+          !this.requestedGates.some((g) =>
+            g.runId === e.runId && g.stepId === e.stepId &&
+            g.workflowName === gateWorkflow
+          )
+        ) {
+          this.requestedGates.push({
+            runId: e.runId,
+            workflowName: gateWorkflow,
+            stepId: e.stepId,
+          });
+        }
+        if (!this.pipe) return;
+        const name = this.getJobDisplayName(e.jobId);
         writeOutput(
           this.pipe.waitingLine(
             name,
@@ -539,27 +712,6 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
         ) {
           writeOutput(this.pipe.line(name, escapeControlCharacters(line)));
         }
-        writeBlankLine();
-        writeOutput(
-          this.pipe.line(
-            name,
-            `${yellow("To approve:")}  swamp workflow approve ${
-              quoteShellWord(gateWorkflow)
-            } ${
-              quoteShellWord(e.stepId)
-            } --run ${e.runId}${this.commandTarget}`,
-          ),
-        );
-        writeOutput(
-          this.pipe.line(
-            name,
-            `${yellow("To reject:")}   swamp workflow reject ${
-              quoteShellWord(gateWorkflow)
-            } ${
-              quoteShellWord(e.stepId)
-            } --run ${e.runId}${this.commandTarget}`,
-          ),
-        );
       },
       // only a serve-driven run parks, and serve never sends it
       parked: () => {},
@@ -573,22 +725,34 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
           this.pipe.waitingLine(
             name,
             waitWorkflow === this.workflowName
-              ? `signal required on step ${e.stepId} until ${e.deadline}`
-              : `signal required on step ${e.stepId} in nested workflow ${waitWorkflow} until ${e.deadline}`,
+              ? `signal required on step ${
+                escapeControlCharacters(e.stepId)
+              } until ${escapeControlCharacters(e.deadline)}`
+              : `signal required on step ${
+                escapeControlCharacters(e.stepId)
+              } in nested workflow ${
+                escapeControlCharacters(waitWorkflow)
+              } until ${escapeControlCharacters(e.deadline)}`,
           ),
         );
         writeBlankLine();
         writeOutput(
           this.pipe.line(
             name,
-            `${
-              yellow("To signal:")
-            }  swamp workflow signal ${e.waitId} --payload '<json>'${this.commandTarget}`,
+            `${yellow("To signal:")}  swamp workflow signal ${
+              quoteShellWord(e.waitId)
+            } --payload '<json>'${this.commandTarget}`,
           ),
         );
-        this.writeSignalByKey(name, waitWorkflow, e.key);
+        this.writeSignalByKey(name, waitWorkflow, e.key, e.scope);
       },
       model_resolved: (e) => {
+        const key = this.stepKey(e.jobId, e.stepId);
+        if (this.localOutput && isShellExecute(e)) {
+          this.shellSteps.add(key);
+        } else {
+          this.shellSteps.delete(key);
+        }
         if (!this.pipe) return;
         const displayName = this.forEachDisplayNames.get(
           this.stepKey(e.jobId, e.stepId),
@@ -599,7 +763,7 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
             e.stepId,
             e.modelName,
             e.methodName,
-            formatTimestamp(),
+            formatTimestamp(new Date(this.eventTime(e))),
           ),
         );
       },
@@ -620,11 +784,29 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
           writeOutput(
             this.pipe.line(
               displayName,
-              `  ${detail.path} uses ${detail.envVar}`,
+              `  ${escapeControlCharacters(detail.path)} uses ${
+                escapeControlCharacters(detail.envVar)
+              }`,
             ),
           );
         }
-        writeOutput(this.pipe.line(displayName, e.message));
+        writeOutput(
+          this.pipe.line(displayName, escapeControlCharactersInText(e.message)),
+        );
+      },
+      definition_tags_not_applied: (e) => {
+        if (!this.pipe) return;
+        const displayName = this.forEachDisplayNames.get(
+          this.stepKey(e.jobId, e.stepId),
+        ) ?? e.jobId;
+        writeOutput(
+          this.pipe.statusLine(
+            displayName,
+            "warning",
+            STATUS_COLORS.warn,
+            escapeControlCharacters(e.message),
+          ),
+        );
       },
       method_executing: () => {},
       method_output: (e) => {
@@ -632,11 +814,15 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
         const displayName = this.forEachDisplayNames.get(
           this.stepKey(e.jobId, e.stepId),
         ) ?? e.jobId;
-        this.resetHeartbeat(e.jobId, e.stepId);
+        this.resetHeartbeat(e.jobId, e.stepId, this.eventTime(e));
+        const line = methodOutputLine(
+          e.line,
+          this.shellSteps.has(this.stepKey(e.jobId, e.stepId)),
+        );
         if (this.quiet) {
-          this.bufferOutput(e.jobId, e.stepId, e.line);
+          this.bufferOutput(e.jobId, e.stepId, line);
         } else {
-          writeOutput(this.pipe.line(displayName, e.line));
+          writeOutput(this.pipe.line(displayName, line));
         }
       },
       method_event: (e) => {
@@ -650,7 +836,9 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
               this.pipe.line(
                 displayName,
                 dim(
-                  `stored '${e.event.fieldPath}' in vault '${e.event.vaultName}'`,
+                  `stored '${
+                    escapeControlCharacters(e.event.fieldPath)
+                  }' in vault '${escapeControlCharacters(e.event.vaultName)}'`,
                 ),
               ),
             );
@@ -661,19 +849,26 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
                 displayName,
                 "warning",
                 STATUS_COLORS.warn,
-                `Resource '${e.event.specName}' data does not match schema: ${e.event.error}`,
+                `Resource '${
+                  escapeControlCharacters(e.event.specName)
+                }' data does not match schema: ${
+                  escapeControlCharactersInText(e.event.error)
+                }`,
               ),
             );
             break;
           case "vault_single_quote_warning":
           case "sensitive_value_in_command_line":
           case "data_name_portability_warning":
+          case "data_spec_change_warning":
+          case "vault_value_stored_warning":
+          case "stamped_tag_ignored":
             writeOutput(
               this.pipe.statusLine(
                 displayName,
                 "warning",
                 STATUS_COLORS.warn,
-                e.event.message,
+                escapeControlCharactersInText(e.event.message),
               ),
             );
             break;
@@ -692,16 +887,15 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
           error: e.error,
         });
         const displayName = this.forEachDisplayNames.get(key) ?? e.jobId;
+        const end = this.eventTime(e);
         const startTime = this.stepStartTimes.get(key);
-        const duration = startTime
-          ? formatDuration(Date.now() - startTime)
-          : "";
-        const ts = formatTimestamp();
+        const duration = startTime ? formatDuration(end - startTime) : "";
+        const ts = formatTimestamp(new Date(end));
         if (e.passed) {
           writeOutput(
             this.pipe.doneLine(
               displayName,
-              `${green("✓")} ${e.stepId}`,
+              `${green("✓")} ${escapeControlCharacters(e.stepId)}`,
               duration,
               ts,
             ),
@@ -710,13 +904,16 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
           writeOutput(
             this.pipe.failedStepLine(
               displayName,
-              `${red("✗")} ${e.stepId}`,
+              `${red("✗")} ${escapeControlCharacters(e.stepId)}`,
               duration,
               ts,
             ),
           );
           writeOutput(
-            this.pipe.line(displayName, `  ${e.message}`),
+            this.pipe.line(
+              displayName,
+              `  ${escapeControlCharactersInText(e.message)}`,
+            ),
           );
         }
       },
@@ -738,7 +935,7 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
             "system",
             "Report",
             STATUS_COLORS.info,
-            e.reportName,
+            escapeControlCharacters(e.reportName),
           ),
         );
         writeOutput(frame);
@@ -750,11 +947,14 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
             "system",
             "Warning",
             STATUS_COLORS.warn,
-            `Report ${e.reportName} failed: ${e.error}`,
+            `Report ${escapeControlCharacters(e.reportName)} failed: ${
+              escapeControlCharactersInText(e.error)
+            }`,
           ),
         );
       },
       completed: (e) => {
+        const eventTs = formatTimestamp(new Date(this.eventTime(e)));
         this.clearAllHeartbeats();
         endSystemPipeOutput();
         if (!this.pipe) return;
@@ -794,8 +994,8 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
               "system",
               "Cancelled",
               STATUS_COLORS.warn,
-              `workflow ${this.workflowName}`,
-              formatTimestamp(),
+              `workflow ${escapeControlCharacters(this.workflowName)}`,
+              eventTs,
             ),
           );
         } else if (e.run.status === "failed") {
@@ -810,12 +1010,19 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
               "system",
               "Failed",
               STATUS_COLORS.error,
-              `workflow ${this.workflowName}${duration}`,
-              formatTimestamp(),
+              `workflow ${
+                escapeControlCharacters(this.workflowName)
+              }${duration}`,
+              eventTs,
             ),
           );
           writeBlankLine();
-          writeOutput(this.pipe.line("system", STATUS_COLORS.error(stepError)));
+          writeOutput(
+            this.pipe.line(
+              "system",
+              STATUS_COLORS.error(escapeControlCharactersInMessage(stepError)),
+            ),
+          );
           // This renderer prints the run's error itself instead of throwing
           // it to renderError, so it carries the cert-store hint too.
           const certStoreHint = platformCertStoreHint(stepError);
@@ -840,8 +1047,10 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
               "system",
               "Failed",
               STATUS_COLORS.error,
-              `workflow ${this.workflowName} — assertion failures at severity ≥ ${this.failOnSeverity}${duration}`,
-              formatTimestamp(),
+              `workflow ${
+                escapeControlCharacters(this.workflowName)
+              } — assertion failures at severity ≥ ${this.failOnSeverity}${duration}`,
+              eventTs,
             ),
           );
         } else {
@@ -854,31 +1063,35 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
               "system",
               "Completed",
               STATUS_COLORS.success,
-              `workflow ${this.workflowName} succeeded${duration}`,
-              formatTimestamp(),
+              `workflow ${
+                escapeControlCharacters(this.workflowName)
+              } succeeded${duration}`,
+              eventTs,
             ),
           );
           this.renderDataArtifacts(e.run);
         }
       },
       cancelled: (e) => {
+        const eventTs = formatTimestamp(new Date(this.eventTime(e)));
         this._failed = true;
         this.clearAllHeartbeats();
         endSystemPipeOutput();
         if (!this.pipe) return;
-        const reason = e.reason ? `: ${e.reason}` : "";
+        const reason = e.reason ? `: ${escapeControlCharacters(e.reason)}` : "";
         writeBlankLine();
         writeOutput(
           this.pipe.statusLine(
             "system",
             "Cancelled",
             STATUS_COLORS.warn,
-            `workflow ${this.workflowName}${reason}`,
-            formatTimestamp(),
+            `workflow ${escapeControlCharacters(this.workflowName)}${reason}`,
+            eventTs,
           ),
         );
       },
       suspended: (e) => {
+        const eventTs = formatTimestamp(new Date(this.eventTime(e)));
         this.clearAllHeartbeats();
         endSystemPipeOutput();
         if (!this.pipe) return;
@@ -891,38 +1104,62 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
               "system",
               "Suspended",
               STATUS_COLORS.warn,
-              `workflow ${this.workflowName} — step ${e.stepId} waits on nested workflow ${e.nested.workflowName} run ${e.nested.runId}`,
-              formatTimestamp(),
+              `workflow ${escapeControlCharacters(this.workflowName)} — step ${
+                escapeControlCharacters(e.stepId)
+              } waits on nested workflow ${
+                escapeControlCharacters(e.nested.workflowName)
+              } run ${escapeControlCharacters(e.nested.runId)}`,
+              eventTs,
             ),
           );
           writeBlankLine();
+          if (this.requestedGates.length > 0) {
+            this.writeGateCommands(this.requestedGates);
+            writeBlankLine();
+          }
           const deeperWait = this.writeNestedSignalWaits(
             e.nestedSignalWaits,
             e.nested.runId,
           );
-          writeOutput(
-            this.pipe.line(
-              "system",
-              `${yellow("Nested run:")}  ${
-                this.runsWaitingForSignal.has(e.nested.runId)
-                  ? "signal its wait as shown above, then"
-                  : deeperWait && !this.gateShown
-                  ? "once the run it waits on finishes,"
-                  : this.gateShown
-                  ? "approve its gate as shown above, then"
-                  // Nothing was shown: a server that predates
-                  // nestedSignalWaits, or a nested run that neither waits
-                  // for a signal nor has a gate requested in this stream.
-                  : "approve its gate or signal its wait, then"
-              }  swamp workflow resume ${e.nested.workflowName} --run ${e.nested.runId}${this.commandTarget}`,
-            ),
-          );
+          const nestedRunId = e.nested.runId;
+          // approve --resume resumes the run holding the gate; a gate deeper
+          // down leaves the direct nested run to resume
+          const gateResumesNested =
+            !this.runsWaitingForSignal.has(nestedRunId) &&
+            this.requestedGates.some((g) => g.runId === nestedRunId);
+          if (!gateResumesNested) {
+            writeOutput(
+              this.pipe.line(
+                "system",
+                `${yellow("Nested run:")}  ${
+                  this.runsWaitingForSignal.has(nestedRunId)
+                    ? "signal its wait as shown above, then"
+                    : deeperWait && !this.gateShown
+                    ? "once the run it waits on finishes,"
+                    : this.gateShown
+                    ? "approve its gate as shown above, then"
+                    // Nothing was shown: a server that predates
+                    // nestedSignalWaits, or a nested run that neither waits
+                    // for a signal nor has a gate requested in this stream.
+                    : "approve its gate or signal its wait, then"
+                }  swamp workflow resume ${
+                  quoteShellWord(e.nested.workflowName)
+                } --run ${quoteShellWord(nestedRunId)}${this.commandTarget}`,
+              ),
+            );
+          }
           writeOutput(
             this.pipe.line(
               "system",
               `${
-                dim("Once it finishes:")
-              }  swamp workflow resume ${this.workflowName} --run ${e.run.id}${this.commandTarget}`,
+                dim(
+                  this.overServer
+                    ? "Once it finishes, unless serve resumes it automatically:"
+                    : "Once it finishes:",
+                )
+              }  swamp workflow resume ${
+                quoteShellWord(this.workflowName)
+              } --run ${quoteShellWord(e.run.id)}${this.commandTarget}`,
             ),
           );
           return;
@@ -939,7 +1176,7 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
               `workflow ${escapeControlCharacters(this.workflowName)} — step ${
                 escapeControlCharacters(e.stepId)
               } waits on a nested run`,
-              formatTimestamp(),
+              eventTs,
             ),
           );
           writeBlankLine();
@@ -949,7 +1186,7 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
               "system",
               `${dim("Once it finishes:")}  swamp workflow resume ${
                 quoteShellWord(this.workflowName)
-              } --run ${e.run.id}${this.commandTarget}`,
+              } --run ${quoteShellWord(e.run.id)}${this.commandTarget}`,
             ),
           );
           return;
@@ -960,61 +1197,67 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
               "system",
               "Suspended",
               STATUS_COLORS.warn,
-              `workflow ${this.workflowName} — step ${e.stepId} waits for signal ${e.wait.id}`,
-              formatTimestamp(),
+              `workflow ${escapeControlCharacters(this.workflowName)} — step ${
+                escapeControlCharacters(e.stepId)
+              } waits for signal ${escapeControlCharacters(e.wait.id)}`,
+              eventTs,
             ),
           );
           writeBlankLine();
           writeOutput(
             this.pipe.line(
               "system",
-              `${
-                yellow("To signal:")
-              }  swamp workflow signal ${e.wait.id} --payload '<json>'${this.commandTarget}`,
+              `${yellow("To signal:")}  swamp workflow signal ${
+                quoteShellWord(e.wait.id)
+              } --payload '<json>'${this.commandTarget}`,
             ),
           );
-          this.writeSignalByKey("system", e.run.workflowName, e.wait.key);
+          this.writeSignalByKey(
+            "system",
+            e.run.workflowName,
+            e.wait.key,
+            e.wait.scope,
+          );
           writeOutput(
             this.pipe.line(
               "system",
               `${dim("After the signal:")}  swamp workflow resume ${
                 quoteShellWord(this.workflowName)
-              } --run ${e.run.id}${this.commandTarget}`,
+              } --run ${quoteShellWord(e.run.id)}${this.commandTarget}`,
             ),
           );
           this.writeNestedSignalWaits(e.nestedSignalWaits);
           return;
         }
+        // a stream that carried no request for the gate still shows the one
+        // the suspension names
+        const gates = this.requestedGates.length > 0 ? this.requestedGates : [{
+          runId: e.run.id,
+          workflowName: this.workflowName,
+          stepId: e.stepId,
+        }];
+        const ownGates = gates.filter((g) => g.runId === e.run.id);
         writeOutput(
           this.pipe.statusLine(
             "system",
             "Suspended",
             STATUS_COLORS.warn,
-            `workflow ${
-              escapeControlCharacters(this.workflowName)
-            } — awaiting approval on step ${escapeControlCharacters(e.stepId)}`,
-            formatTimestamp(),
+            `workflow ${escapeControlCharacters(this.workflowName)} — ${
+              ownGates.length > 1
+                ? `awaiting approval on steps ${
+                  ownGates.map((g) => escapeControlCharacters(g.stepId)).join(
+                    ", ",
+                  )
+                }`
+                : `awaiting approval on step ${
+                  escapeControlCharacters(e.stepId)
+                }`
+            }`,
+            eventTs,
           ),
         );
         writeBlankLine();
-        writeOutput(
-          this.pipe.line(
-            "system",
-            `${yellow("To approve:")}  swamp workflow approve ${
-              quoteShellWord(this.workflowName)
-            } ${
-              quoteShellWord(e.stepId)
-            } --run ${e.run.id}${this.commandTarget}`,
-          ),
-        );
-        writeOutput(
-          this.pipe.line(
-            "system",
-            `${dim("After approval:")}  swamp workflow resume ${
-              quoteShellWord(this.workflowName)
-            } --run ${e.run.id}${this.commandTarget}`,
-          ),
-        );
+        this.writeGateCommands(gates);
         this.writeNestedSignalWaits(e.nestedSignalWaits);
       },
       error: (e) => {
@@ -1029,21 +1272,60 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
     return this._failed;
   }
 
+  /**
+   * approve takes --resume: it resumes the run once no gate is left, and under
+   * serve never after serve resumed it, so no separate resume line is needed
+   */
+  private writeGateCommands(gates: readonly GateToDecide[]): void {
+    if (!this.pipe) return;
+    gates.forEach((gate, i) => {
+      if (!this.pipe) return;
+      if (i > 0) writeBlankLine();
+      const workflow = quoteShellWord(gate.workflowName);
+      const step = quoteShellWord(gate.stepId);
+      writeOutput(
+        this.pipe.line(
+          "system",
+          `${
+            yellow("To approve:")
+          }  swamp workflow approve ${workflow} ${step} --run ${
+            quoteShellWord(gate.runId)
+          } --resume${this.commandTarget}`,
+        ),
+      );
+      writeOutput(
+        this.pipe.line(
+          "system",
+          `${
+            yellow("To reject:")
+          }   swamp workflow reject ${workflow} ${step} --run ${
+            quoteShellWord(gate.runId)
+          }${this.commandTarget}`,
+        ),
+      );
+    });
+  }
+
   private writeSignalByKey(
     name: string,
     workflowName: string,
     key: string | undefined,
+    scope: string | undefined,
   ): void {
-    // The key and the name can come from a server: anything but a string
+    // The key, the scope and the name can come from a server: anything but a string
     // prints no by-key line rather than failing the stream's rendering.
     if (
-      !this.pipe || typeof key !== "string" || typeof workflowName !== "string"
+      !this.pipe || typeof key !== "string" ||
+      typeof workflowName !== "string" ||
+      (scope !== undefined && typeof scope !== "string")
     ) return;
     writeOutput(
       this.pipe.line(
         name,
         `${yellow("Or by key:")}  ${
-          signalByKeyCommand(workflowName, key)
+          escapeControlCharacters(
+            signalByKeyCommand(workflowName, key, scope),
+          )
         }${this.commandTarget}`,
       ),
     );
@@ -1086,7 +1368,12 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
             } --payload '<json>'${this.commandTarget}`,
           ),
         );
-        this.writeSignalByKey("system", wait.workflowName, wait.key);
+        this.writeSignalByKey(
+          "system",
+          wait.workflowName,
+          wait.key,
+          wait.scope,
+        );
       }
       if (further) {
         writeOutput(
@@ -1126,29 +1413,29 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
         );
       }
       lines.push(
-        `${
-          yellow("To start a new run:")
-        }  swamp workflow run ${this.workflowName}${this.commandTarget}`,
+        `${yellow("To start a new run:")}  swamp workflow run ${
+          quoteShellWord(this.workflowName)
+        }${this.commandTarget}`,
       );
       // A new run does not reuse the stored inputs the way a retry does, and
       // only the JSON history shows them.
       if (run.inputs && Object.keys(run.inputs).length > 0) {
         lines.push(
-          `${
-            dim("Run inputs:")
-          }          swamp workflow history get ${run.id} --json${this.commandTarget}`,
+          `${dim("Run inputs:")}          swamp workflow history get ${
+            quoteShellWord(run.id)
+          } --json${this.commandTarget}`,
         );
       }
       return lines;
     }
     return [
       failedSteps.length > 0
-        ? `${
-          yellow("To retry failed steps:")
-        }  swamp workflow resume ${this.workflowName} --run ${run.id}${this.commandTarget}`
-        : `${
-          yellow("To inspect the run:")
-        }  swamp workflow history logs ${run.id}${this.commandTarget}`,
+        ? `${yellow("To retry failed steps:")}  swamp workflow resume ${
+          quoteShellWord(this.workflowName)
+        } --run ${quoteShellWord(run.id)}${this.commandTarget}`
+        : `${yellow("To inspect the run:")}  swamp workflow history logs ${
+          quoteShellWord(run.id)
+        }${this.commandTarget}`,
     ];
   }
 
@@ -1210,6 +1497,12 @@ function waitsOnNestedRun(
   return step !== undefined && step.status !== "waiting";
 }
 
+interface GateToDecide {
+  runId: string;
+  workflowName: string;
+  stepId: string;
+}
+
 interface RequestedWait {
   runId: string;
   workflowName?: string;
@@ -1218,11 +1511,15 @@ interface RequestedWait {
   waitId: string;
   deadline: string;
   key?: string;
+  scope?: string;
 }
 
 function isWaitKeyHolder(value: unknown): value is WaitKeyHolder {
   if (typeof value !== "object" || value === null) return false;
   const holder = value as Record<string, unknown>;
+  if (holder.scope !== undefined && typeof holder.scope !== "string") {
+    return false;
+  }
   return [
     "workflowId",
     "workflowName",
@@ -1236,11 +1533,15 @@ function isWaitKeyHolder(value: unknown): value is WaitKeyHolder {
 /** every part can come from a server, so each is escaped */
 function describeWaitKeyHolder(holder: WaitKeyHolder): string {
   return dim(
-    `key ${escapeControlCharacters(holder.key)} is held by step ${
-      escapeControlCharacters(holder.stepName)
-    } of workflow ${escapeControlCharacters(holder.workflowName)} run ${
-      escapeControlCharacters(holder.runId)
-    } (wait ${escapeControlCharacters(holder.waitId)})`,
+    `key ${escapeControlCharacters(holder.key)}${
+      holder.scope !== undefined
+        ? ` for scope ${escapeControlCharacters(holder.scope)}`
+        : ""
+    } is held by step ${escapeControlCharacters(holder.stepName)} of workflow ${
+      escapeControlCharacters(holder.workflowName)
+    } run ${escapeControlCharacters(holder.runId)} (wait ${
+      escapeControlCharacters(holder.waitId)
+    })`,
   );
 }
 
@@ -1327,6 +1628,9 @@ class JsonWorkflowRunRenderer implements WorkflowRunRenderer {
       job_fanout_batch_started: (e) => {
         unguardedConsole.error(fanOutRecord(e));
       },
+      job_fanout_lane_delayed: (e) => {
+        unguardedConsole.error(fanOutRecord(e));
+      },
       job_fanout_halted: (e) => {
         unguardedConsole.error(fanOutRecord(e));
       },
@@ -1387,10 +1691,21 @@ class JsonWorkflowRunRenderer implements WorkflowRunRenderer {
           waitId: e.waitId,
           deadline: e.deadline,
           ...(e.key !== undefined ? { key: e.key } : {}),
+          ...(e.scope !== undefined ? { scope: e.scope } : {}),
         });
       },
       model_resolved: () => {},
       env_var_warning: () => {},
+      definition_tags_not_applied: (e) => {
+        unguardedConsole.error(JSON.stringify({
+          warning: "definition_tags_not_applied",
+          jobId: e.jobId,
+          stepId: e.stepId,
+          definitionName: e.definitionName,
+          tagKeys: e.tagKeys,
+          message: e.message,
+        }));
+      },
       method_executing: () => {},
       method_output: () => {},
       method_event: (e) => {
@@ -1409,6 +1724,24 @@ class JsonWorkflowRunRenderer implements WorkflowRunRenderer {
         } else if (e.event.type === "data_name_portability_warning") {
           unguardedConsole.error(JSON.stringify({
             warning: "data_name_portability",
+            modelName: e.modelName,
+            message: e.event.message,
+          }));
+        } else if (e.event.type === "data_spec_change_warning") {
+          unguardedConsole.error(JSON.stringify({
+            warning: "data_spec_change",
+            modelName: e.modelName,
+            message: e.event.message,
+          }));
+        } else if (e.event.type === "vault_value_stored_warning") {
+          unguardedConsole.error(JSON.stringify({
+            warning: "vault_value_stored",
+            modelName: e.modelName,
+            message: e.event.message,
+          }));
+        } else if (e.event.type === "stamped_tag_ignored") {
+          unguardedConsole.error(JSON.stringify({
+            warning: "stamped_tag_ignored",
             modelName: e.modelName,
             message: e.event.message,
           }));
@@ -1470,6 +1803,7 @@ class JsonWorkflowRunRenderer implements WorkflowRunRenderer {
             waitId: e.wait.id,
             deadline: e.wait.deadline,
             ...(e.wait.key !== undefined ? { key: e.wait.key } : {}),
+            ...(e.wait.scope !== undefined ? { scope: e.wait.scope } : {}),
           }
           : requestedWait
           ? {
@@ -1482,6 +1816,9 @@ class JsonWorkflowRunRenderer implements WorkflowRunRenderer {
             ...(requestedWait.key !== undefined
               ? { key: requestedWait.key }
               : {}),
+            ...(requestedWait.scope !== undefined
+              ? { scope: requestedWait.scope }
+              : {}),
           }
           : undefined;
         const signalWaits = e.run.jobs.flatMap((job) =>
@@ -1493,6 +1830,9 @@ class JsonWorkflowRunRenderer implements WorkflowRunRenderer {
                 waitId: step.wait.id,
                 deadline: step.wait.deadline,
                 ...(step.wait.key !== undefined ? { key: step.wait.key } : {}),
+                ...(step.wait.scope !== undefined
+                  ? { scope: step.wait.scope }
+                  : {}),
               }]
               : []
           )
@@ -1611,15 +1951,19 @@ type FanOutMemberView = FanOutPlanned["members"][number];
 
 function memberText(member: FanOutMemberView): string {
   return member.reason !== undefined
-    ? `${member.worker}: ${member.reason}`
-    : member.worker;
+    ? `${escapeControlCharacters(member.worker)}: ${
+      escapeControlCharacters(member.reason)
+    }`
+    : escapeControlCharacters(member.worker);
 }
 
 function fanOutPlanLines(e: FanOutPlanned): string[] {
   const selector = [
-    ...Object.entries(e.selector.labels ?? {}).map(([k, v]) => `${k}=${v}`),
+    ...Object.entries(e.selector.labels ?? {}).map(([k, v]) =>
+      `${escapeControlCharacters(k)}=${escapeControlCharacters(String(v))}`
+    ),
     ...(e.selector.platform !== undefined
-      ? [`platform=${e.selector.platform}`]
+      ? [`platform=${escapeControlCharacters(e.selector.platform)}`]
       : []),
   ].join(", ");
   const lines = [
@@ -1627,15 +1971,21 @@ function fanOutPlanLines(e: FanOutPlanned): string[] {
       dim("-")
     } ${e.plannedLanes} lane${e.plannedLanes === 1 ? "" : "s"}`,
     ...e.members.map((member) =>
-      `  ${member.worker} ${dim(member.disposition)}${
-        member.reason !== undefined ? dim(` (${member.reason})`) : ""
+      `  ${escapeControlCharacters(member.worker)} ${
+        dim(escapeControlCharacters(member.disposition))
+      }${
+        member.reason !== undefined
+          ? dim(` (${escapeControlCharacters(member.reason)})`)
+          : ""
       }`
     ),
   ];
   if (e.batches !== undefined) {
     lines.push(
       `rollout ${dim("-")} batches: ${
-        e.batches.map((batch) => `[${batch.join(", ")}]`).join(" ")
+        e.batches.map((batch) =>
+          `[${batch.map(escapeControlCharacters).join(", ")}]`
+        ).join(" ")
       } ${dim("-")} ${
         e.maxFailures === null || e.maxFailures === undefined
           ? "no failure budget"
@@ -1648,15 +1998,23 @@ function fanOutPlanLines(e: FanOutPlanned): string[] {
     );
   }
   if (e.approve !== undefined) {
-    lines.push(`approval gates ${dim("-")} ${e.approve.join(", ")}`);
+    lines.push(
+      `approval gates ${dim("-")} ${
+        e.approve.map(escapeControlCharacters).join(", ")
+      }`,
+    );
   }
   if (e.resumed !== undefined) {
     lines.push(
       `resume ${dim("-")} re-run: ${
-        e.resumed.rerun.join(", ") || dim("none")
-      } ${dim("-")} kept: ${e.resumed.kept.join(", ") || dim("none")}${
+        e.resumed.rerun.map(escapeControlCharacters).join(", ") || dim("none")
+      } ${dim("-")} kept: ${
+        e.resumed.kept.map(escapeControlCharacters).join(", ") || dim("none")
+      }${
         e.resumed.held !== undefined && e.resumed.held.length > 0
-          ? ` ${dim("-")} held before: ${e.resumed.held.join(", ")}`
+          ? ` ${dim("-")} held before: ${
+            e.resumed.held.map(escapeControlCharacters).join(", ")
+          }`
           : ""
       }`,
     );
@@ -1674,12 +2032,17 @@ function fanOutRecord(
         | "job_fanout_waiting"
         | "job_fanout_summary"
         | "job_fanout_batch_started"
+        | "job_fanout_lane_delayed"
         | "job_fanout_halted";
     }
   >,
 ): string {
   const { kind, ...fields } = e;
   return JSON.stringify({ event: kind, ...fields });
+}
+
+function formatJitterDelay(ms: number): string {
+  return `${(ms / 1000).toFixed(1)}s`;
 }
 
 function queueTimeoutText(seconds: number | null): string {
@@ -1708,7 +2071,13 @@ function fanOutSummaryText(
       ? [red(listed("failed at plan", e.failedAtPlan))]
       : []),
     ...(e.held !== undefined && e.held.length > 0
-      ? [yellow(`${e.held.length} held (${e.held.join(", ")})`)]
+      ? [
+        yellow(
+          `${e.held.length} held (${
+            e.held.map(escapeControlCharacters).join(", ")
+          })`,
+        ),
+      ]
       : []),
     ...(e.budget !== undefined
       ? [`budget: ${e.budget.used} failed, ${e.budget.allowed} allowed`]
@@ -1721,7 +2090,7 @@ function fanOutHaltText(
 ): string {
   return red(
     `rollout halted ${dim("-")} ${e.failed.length} failed (${
-      e.failed.join(", ")
+      e.failed.map(escapeControlCharacters).join(", ")
     }), past a budget of ${e.maxFailures}`,
-  ) + ` ${dim("-")} held: ${e.held.join(", ")}`;
+  ) + ` ${dim("-")} held: ${e.held.map(escapeControlCharacters).join(", ")}`;
 }

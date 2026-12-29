@@ -21,8 +21,11 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import {
   findMissingPulledExtensions,
+  findMissingPulledWorkflowFiles,
+  findStalePulledExtensions,
   isAbsentFromDisk,
   MISSING_FILES_SAMPLE_SIZE,
+  otherLockfileNames,
   pathsToRemoveForReinstall,
   readInstalledEntries,
   readInstalledEntriesWithRetry,
@@ -30,8 +33,8 @@ import {
   transitionalLocalLockfilePath,
 } from "./installed_entries.ts";
 import type { RepoMarkerData } from "./repo_marker_repository.ts";
-import { assertPathEquals } from "./path_test_helpers.ts";
-import { resolvePulledExtensionsRoot } from "./paths.ts";
+import { assertPathEquals, withMockedEnv } from "./path_test_helpers.ts";
+import { registerManagedConfig, resolvePulledExtensionsRoot } from "./paths.ts";
 
 const unset = () => undefined;
 
@@ -578,6 +581,293 @@ Deno.test("readInstalledEntriesWithRetry: retries a torn read once, then gives u
     await assertRejects(
       () => readInstalledEntriesWithRetry(lockfile, undefined, async () => {}),
       SyntaxError,
+    );
+  } finally {
+    await removeTempDir(repo);
+  }
+});
+
+async function withManagedCheckout(
+  datastoreType: string,
+  fn: (
+    paths: { repoDir: string; team: string; local: string },
+  ) => Promise<void>,
+): Promise<void> {
+  const repoDir = await Deno.makeTempDir({ prefix: "swamp_other_lock_" });
+  try {
+    const base = join(repoDir, "cache", "config");
+    await Deno.mkdir(base, { recursive: true });
+    await Deno.mkdir(join(repoDir, ".swamp", "config"), { recursive: true });
+    await Deno.writeTextFile(
+      join(repoDir, ".swamp.yaml"),
+      `swampVersion: test\ninitializedAt: "2026-01-01T00:00:00.000Z"\n` +
+        `repoId: test\ndatastore:\n  type: "${datastoreType}"\n` +
+        `  managedConfig: true\n`,
+    );
+    registerManagedConfig(repoDir, true, base);
+    await withMockedEnv({ SWAMP_DATASTORE: undefined }, () =>
+      fn({
+        repoDir,
+        team: join(base, "upstream_extensions.json"),
+        local: join(repoDir, ".swamp", "config", "upstream_extensions.json"),
+      }));
+  } finally {
+    await Deno.remove(repoDir, { recursive: true }).catch(() => {});
+  }
+}
+
+const entryJson = JSON.stringify({ version: "1", pulledAt: "x", files: [] });
+
+Deno.test("otherLockfileNames: an install into either lockfile sees the other's names", async () => {
+  await withManagedCheckout(
+    "@acme/s3-datastore",
+    async ({ repoDir, team, local }) => {
+      await Deno.writeTextFile(team, `{"@acme/team": ${entryJson}}`);
+      await Deno.writeTextFile(local, `{"@acme/local": ${entryJson}}`);
+      assertEquals(await otherLockfileNames(repoDir, team), {
+        names: ["@acme/local"],
+        unreadable: false,
+      });
+      assertEquals(await otherLockfileNames(repoDir, local), {
+        names: ["@acme/team"],
+        unreadable: false,
+      });
+      assertEquals(
+        await otherLockfileNames(repoDir, join(repoDir, "elsewhere.json")),
+        { names: [], unreadable: false },
+      );
+    },
+  );
+});
+
+Deno.test("otherLockfileNames: a filesystem datastore has no other lockfile", async () => {
+  await withManagedCheckout("filesystem", async ({ repoDir, team, local }) => {
+    await Deno.writeTextFile(local, `{"@acme/local": ${entryJson}}`);
+    assertEquals(await otherLockfileNames(repoDir, team), {
+      names: [],
+      unreadable: false,
+    });
+  });
+});
+
+Deno.test("otherLockfileNames: no marker means no other lockfile", async () => {
+  const repoDir = await Deno.makeTempDir({ prefix: "swamp_other_lock_" });
+  try {
+    assertEquals(
+      await otherLockfileNames(
+        repoDir,
+        join(repoDir, "upstream_extensions.json"),
+      ),
+      { names: [], unreadable: false },
+    );
+  } finally {
+    await Deno.remove(repoDir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("otherLockfileNames: a torn other lockfile is retried once, then reported unreadable", async () => {
+  await withManagedCheckout(
+    "@acme/s3-datastore",
+    async ({ repoDir, team, local }) => {
+      await Deno.writeTextFile(local, `{"@acme/local": ${entryJson}}`);
+      await Deno.writeTextFile(team, "{ torn");
+      let waits = 0;
+      assertEquals(
+        await otherLockfileNames(repoDir, local, {
+          waitBeforeRetry: async () => {
+            waits++;
+            await Deno.writeTextFile(team, `{"@acme/team": ${entryJson}}`);
+          },
+        }),
+        { names: ["@acme/team"], unreadable: false },
+      );
+      assertEquals(waits, 1);
+
+      await Deno.writeTextFile(team, "{ torn");
+      assertEquals(
+        await otherLockfileNames(repoDir, local, {
+          waitBeforeRetry: () => Promise.resolve(),
+        }),
+        { names: [], unreadable: true },
+      );
+    },
+  );
+});
+
+async function writeManifest(
+  repo: string,
+  name: string,
+  version: string | null,
+): Promise<void> {
+  const path = join(repo, pulled(name, "manifest.yaml"));
+  await Deno.mkdir(join(path, ".."), { recursive: true });
+  const versionLine = version === null ? "" : `version: ${version}\n`;
+  await Deno.writeTextFile(path, `name: '${name}'\n${versionLine}`);
+}
+
+Deno.test("findStalePulledExtensions: reports an on-disk version older or newer than the pin, in lockfile order", async () => {
+  const repo = await Deno.makeTempDir({ prefix: "swamp_test_" });
+  try {
+    await writeManifest(repo, "@a/older", "2026.05.26.1");
+    await writeManifest(repo, "@a/matching", "2026.10.23.1");
+    await writeManifest(repo, "@a/newer", "2026.12.01.1");
+    const entries = {
+      "@a/older": entry("2026.10.23.1"),
+      "@a/matching": entry("2026.10.23.1"),
+      "@a/newer": entry("2026.10.23.1"),
+    };
+
+    const found = findStalePulledExtensions(repo, {
+      entries,
+      localOnly: new Set(["@a/newer"]),
+    });
+
+    assertEquals(found, [
+      {
+        name: "@a/older",
+        onDiskVersion: "2026.05.26.1",
+        pinnedVersion: "2026.10.23.1",
+        autoResolved: false,
+      },
+      {
+        name: "@a/newer",
+        onDiskVersion: "2026.12.01.1",
+        pinnedVersion: "2026.10.23.1",
+        autoResolved: true,
+      },
+    ]);
+  } finally {
+    await removeTempDir(repo);
+  }
+});
+
+Deno.test("findStalePulledExtensions: skips constraint and empty pins, missing manifests and manifests without a version", async () => {
+  const repo = await Deno.makeTempDir({ prefix: "swamp_test_" });
+  try {
+    await writeManifest(repo, "@a/constraint", "2026.05.26.1");
+    await writeManifest(repo, "@a/empty", "2026.05.26.1");
+    await writeManifest(repo, "@a/unversioned", null);
+    const entries = {
+      "@a/constraint": entry("^2026.10.23.1"),
+      "@a/empty": entry(""),
+      "@a/no-manifest": entry("2026.10.23.1"),
+      "@a/unversioned": entry("2026.10.23.1"),
+    };
+
+    assertEquals(
+      findStalePulledExtensions(repo, { entries, localOnly: new Set() }),
+      [],
+    );
+  } finally {
+    await removeTempDir(repo);
+  }
+});
+
+Deno.test("findStalePulledExtensions: a name outside the pulled root is never read", async () => {
+  const repo = await Deno.makeTempDir({ prefix: "swamp_test_" });
+  try {
+    const outside = join(repo, "outside");
+    await Deno.mkdir(outside, { recursive: true });
+    await Deno.writeTextFile(
+      join(outside, "manifest.yaml"),
+      "name: '@a/escape'\nversion: 2026.01.01.1\n",
+    );
+    const escaping = "../../outside";
+    assertEquals(
+      findStalePulledExtensions(repo, {
+        entries: { [escaping]: entry("2026.10.23.1") },
+        localOnly: new Set(),
+      }),
+      [],
+    );
+  } finally {
+    await removeTempDir(repo);
+  }
+});
+
+Deno.test("findMissingPulledExtensions: a shared entry's skill under another tool's dir counts where this checkout keeps it", async () => {
+  const repo = await Deno.makeTempDir({ prefix: "swamp_test_" });
+  try {
+    const marker = (managed: boolean) =>
+      `swampVersion: "1"\ninitializedAt: "2026-01-01T00:00:00.000Z"\n` +
+      `tools:\n  - kiro\ndatastore:\n  type: filesystem\n  path: store\n` +
+      `  format: 3\n  managedConfig: ${managed}\n`;
+    await writeRepoFile(repo, pulled("@a/skilled", "manifest.yaml"));
+    const installed = {
+      entries: {
+        "@a/skilled": {
+          ...entry("1"),
+          files: [
+            ".claude/skills/foo",
+            pulled("@a/skilled", "manifest.yaml"),
+          ],
+        },
+      },
+      localOnly: new Set<string>(),
+    };
+    const missing = async () =>
+      (await findMissingPulledExtensions(repo, installed, undefined))
+        .flatMap((m) => m.missingFiles);
+
+    await Deno.writeTextFile(join(repo, ".swamp.yaml"), marker(true));
+    assertEquals(await missing(), [".claude/skills/foo"]);
+    await writeRepoFile(repo, ".kiro/skills/foo/SKILL.md");
+    assertEquals(await missing(), []);
+    await Deno.writeTextFile(join(repo, ".swamp.yaml"), marker(false));
+    assertEquals(await missing(), [".claude/skills/foo"]);
+  } finally {
+    await Deno.remove(repo, { recursive: true });
+  }
+});
+
+Deno.test("findMissingPulledWorkflowFiles: every missing workflow file in any layout, and nothing else", async () => {
+  const repo = await Deno.makeTempDir({ prefix: "swamp_test_" });
+  try {
+    await writeRepoFile(repo, pulled("@a/one", "workflows/here.yaml"));
+    const gone = [
+      ...["a", "b", "c", "d"].map((n) =>
+        pulled("@a/one", `workflows/${n}.yaml`)
+      ),
+      pulled("@a/one", "workflows/nested/e.yml"),
+      "extensions/workflows/gen1.yaml",
+      ".swamp/pulled-extensions/workflows/gen2.yaml",
+    ];
+    const installed = {
+      entries: {
+        "@a/one": {
+          ...entry("1"),
+          files: [
+            ...gone,
+            pulled("@a/one", "workflows/here.yaml"),
+            pulled("@a/one", "models/m.ts"),
+            pulled("@a/one", "workflows/README.md"),
+            pulled("@a/one", "workflows/manifest.yaml"),
+            pulled("@a/one", "files/workflows/data.yaml"),
+            "../outside/extensions/workflows/x.yaml",
+          ],
+        },
+        "../escape": {
+          ...entry("1"),
+          files: ["extensions/workflows/escape.yaml"],
+        },
+        "@a/no-files": entry("1"),
+      },
+      localOnly: new Set<string>(),
+    };
+
+    const here = pulled("@a/one", "workflows/here.yaml");
+    assertEquals(
+      await findMissingPulledWorkflowFiles(
+        repo,
+        installed,
+        new Set([join(repo, here)]),
+      ),
+      gone,
+    );
+    assertEquals(
+      await findMissingPulledWorkflowFiles(repo, installed, new Set()),
+      [...gone, here],
+      "a file written after the walk was not read",
     );
   } finally {
     await removeTempDir(repo);

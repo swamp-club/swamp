@@ -53,6 +53,13 @@ export interface DistributedLock {
   withLock<T>(fn: () => Promise<T>): Promise<T>;
   inspect(): Promise<LockInfo | null>;
   forceRelease(expectedNonce: string): Promise<boolean>;
+  /**
+   * Hands the hold to its nonce: rewritten under it with `ttlMs` (at most
+   * 7 days), never over another holder's lock, with the heartbeat stopped.
+   * It then outlives the process until `forceRelease(nonce)` or the TTL, and
+   * `release()` leaves it.
+   */
+  retain?(ttlMs: number): Promise<void>;
 }
 
 /** Result of a datastore health check. */
@@ -77,11 +84,22 @@ export interface SyncContext {
 /** Capabilities a sync service advertises to swamp core. */
 export interface SyncCapabilities {
   scopedSync?: boolean;
+  /**
+   * A scoped pull (`context.models`) changes only those behaviors' files under
+   * `data/`, whatever its own index holds; core then refreshes only their
+   * catalog rows. Checked by the `scoped-pull-confined` round-trip case.
+   */
+  scopedPullConfined?: boolean;
   lazyHydration?: boolean;
   /** Supports namespace-scoped sync via `DatastoreSyncOptions.namespace`. */
   namespacedSync?: boolean;
   /** Supports two-phase push: `preparePush` then `commitPush`. */
   twoPhaseSync?: boolean;
+  /**
+   * `pushChanged` honors `DatastoreSyncOptions.relPaths`. Checked by the
+   * `path-scoped-push` cases of `assertSyncServiceRoundTripConformance`.
+   */
+  pathScopedPush?: boolean;
   /** Supports a dry-run `previewPush`. */
   previewPush?: boolean;
   /** Supports a control-plane store for small remote records. */
@@ -102,6 +120,28 @@ export interface DatastoreSyncOptions {
    * `DatastoreSyncService.markDirty` JSDoc for the full contract.
    */
   relPath?: string;
+  /**
+   * For `pushChanged` only, never `preparePush` or `commitPush`, and sent
+   * only to a service declaring `pathScopedPush`: push exactly these
+   * cache-relative paths (the form `markDirty` receives), files or folders,
+   * whether or not they are marked dirty.
+   *
+   * - Never walk the whole cache or assemble the whole index, even under a
+   *   standing bulk or overflow mark.
+   * - Clear only the per-path marks under these paths whose generation is
+   *   unchanged since the push began; bulk and overflow marks stay set.
+   * - Never record the cache as fully reconciled with the remote (for
+   *   example by arming a pull fast path), since other marks may stand.
+   * - Upload the paths or reject: never resolve `0` having skipped them.
+   * - A rejected push leaves every mark in place, so a later push sends them.
+   */
+  relPaths?: readonly string[];
+  /**
+   * For `fetchContent`: the migration run's own format marker passes only
+   * with this nonce, as its `migrating.nonce` or, once moved, its top-level
+   * `nonce`. Every other marker, nonce and caller still refuses as before.
+   */
+  migrationNonce?: string;
   /** Domain-level sync context, passed when the extension advertises scopedSync. */
   context?: SyncContext;
   /**
@@ -169,13 +209,19 @@ export interface UnpushedFilesSummary {
 export interface DatastoreSyncService {
   pullChanged(options?: DatastoreSyncOptions): Promise<number | void>;
   pushChanged(options?: DatastoreSyncOptions): Promise<number | void>;
+  /**
+   * A mark made while a `pushChanged` runs must survive it and be pushed by
+   * the next push, even for a path that push already holds: swamp serve marks
+   * and pushes concurrently.
+   */
   markDirty(options?: DatastoreSyncOptions): Promise<void>;
   /**
    * Drop the per-path marks whose keys equal `relPaths`, as `markDirty`
    * received them. Only marks made before the call are dropped; a parent's
    * or child's mark, a bulk mark and an overflowed path set are kept, and
    * nothing remote is touched. Swamp calls it after undoing a refused push's
-   * writes (swamp-club#4091).
+   * writes (swamp-club#4091), whether or not the service implements
+   * `fetchContent`.
    */
   clearDirty?(relPaths: readonly string[]): Promise<void>;
   /** Advertise what this sync service supports. */
@@ -217,6 +263,177 @@ export interface DatastoreSyncService {
    * true.
    */
   controlPlaneStore?(): ControlPlaneStore;
+  /**
+   * Read the remote index and, joined to it, the object listing. Must issue
+   * no write of any kind, local or remote, and must throw rather than repair
+   * an unreadable index, including a listed shard that is missing (error
+   * code `index_shard_missing`). The index it reports is consistent only
+   * while the caller holds the datastore lock: without it, a writer's
+   * half-applied commit can show, so the fingerprint and entries are
+   * advisory. The lock does not freeze the objects themselves.
+   */
+  readRemoteIndex?(options?: RemoteIndexOptions): Promise<RemoteIndexSnapshot>;
+  /**
+   * Report the cache's own sync records as they stand. Must parse them
+   * directly and write nothing, not even a rewrite with the same bytes.
+   */
+  localSyncState?(options?: RemoteIndexOptions): Promise<LocalSyncState>;
+  /**
+   * Whether a namespace-relative path is the sync's own bookkeeping rather
+   * than data.
+   */
+  isInternalPath?(relPath: string): boolean;
+  /**
+   * Read a namespace's control plane (solo: the root plane). Must never bind
+   * the service and must issue no write. `own` holds the namespace's keys with
+   * their bytes, each version taken from the read that returned them.
+   * `rootCandidates` holds, read but never judged, the root
+   * `_control/` keys the provider's own root-to-namespace move would carry to
+   * this namespace (datastore-wide keys excluded, and only while the move's
+   * guard holds); whether they already moved lives only in a cache's sidecar
+   * (`LocalSyncState.controlPlaneKeysMigrated`), so they are never merged in.
+   */
+  readControlPlane?(
+    options?: ControlPlaneSnapshotOptions,
+  ): Promise<ControlPlaneSnapshot>;
+}
+
+/** Options for `readControlPlane`. */
+export interface ControlPlaneSnapshotOptions extends RemoteIndexOptions {
+  /** Keys under these prefixes are neither read nor listed. */
+  readonly skipPrefixes?: readonly string[];
+}
+
+/** A namespace's control plane and the root keys a move would carry to it. */
+export interface ControlPlaneSnapshot {
+  readonly own: AsyncIterable<ControlPlaneEntry>;
+  /** Empty for a solo read, or when the move's own guard does not hold. */
+  readonly rootCandidates: readonly ControlPlaneCandidate[];
+}
+
+/** One control-plane key and its bytes. */
+export interface ControlPlaneEntry {
+  /** Relative to the control plane, without `_control/`. */
+  readonly key: string;
+  readonly objectKey: string;
+  /** From the read that returned `bytes`. */
+  readonly version: string;
+  readonly bytes: Uint8Array;
+}
+
+/** A root control-plane key a move would carry to a namespace. */
+export interface ControlPlaneCandidate {
+  /** Relative to the control plane, without `_control/`. */
+  readonly key: string;
+  readonly objectKey: string;
+  /** From the read that returned `bytes`. */
+  readonly version: string;
+  /** The root object's own bytes, never the namespace's copy. */
+  readonly bytes: Uint8Array;
+}
+
+/** Options for {@link DatastoreSyncService.readRemoteIndex}. */
+export interface RemoteIndexOptions {
+  /**
+   * The migration run's own format marker passes the strict format read
+   * only with this nonce, as its `migrating.nonce` or, once moved, its
+   * top-level `nonce`; every other marker, nonce and caller still refuses.
+   */
+  readonly migrationNonce?: string;
+  readonly namespace?: string;
+  readonly signal?: AbortSignal;
+}
+
+/** The remote index and the object listing joined to it, as one read saw them. */
+export interface RemoteIndexSnapshot {
+  /** The index's commit sequence or ETag, compared with the cache's own. */
+  readonly fingerprint: string;
+  readonly entries: AsyncIterable<RemoteIndexEntry>;
+  /**
+   * Each index object the read used (the meta and listed shards, or the
+   * monolith and any v1 meta), keyed by object key, with the version read.
+   * Its key set changes with the index layout, so compare the whole map.
+   */
+  readonly indexVersions?: Readonly<Record<string, string>>;
+  /**
+   * Objects under the datastore's prefix the index does not name, without the
+   * sync's own files; absent when the provider cannot list them.
+   */
+  readonly unindexed?: AsyncIterable<RemoteUnindexedObject>;
+}
+
+/** An object the listing holds but the index does not name. */
+export interface RemoteUnindexedObject {
+  /** Namespace-relative, as a cache would hold it. */
+  readonly relPath: string;
+  readonly objectKey: string;
+  readonly size: number;
+}
+
+/** One index entry and the object the listing holds for it. */
+export interface RemoteIndexEntry {
+  /** Namespace-relative, as the cache holds it. */
+  readonly relPath: string;
+  /** The bucket key; a root key for a namespace whose data has not moved. */
+  readonly objectKey: string;
+  readonly size: number;
+  readonly sha256?: string;
+  /** Absent when the listing holds no object for the entry. */
+  readonly object?: RemoteObjectState;
+}
+
+/** An object as the listing reports it. */
+export interface RemoteObjectState {
+  readonly size: number;
+  /** The listing's raw ETag or generation, compared only as a raw string. */
+  readonly version: string;
+  /**
+   * A digest candidate, offered only as exactly 32 lowercase hex. Equality
+   * with the MD5 of local bytes proves them; anything else means fetch. This
+   * holds for S3-compatible stores (MinIO, R2 and others) whose ETags are not
+   * MD5s: such a value can only match by collision.
+   */
+  readonly md5?: string;
+}
+
+/** The cache's own sync records. */
+export interface LocalSyncState {
+  /** Unpushed work of any kind, a whole-cache invalidation included. */
+  readonly dirty: boolean;
+  readonly dirtyPaths: readonly string[];
+  readonly dirtyPathsOverflowed: boolean;
+  /** Some content was never downloaded. */
+  readonly lazy: boolean;
+  readonly peerDeleted: readonly string[];
+  readonly dataKeyMigrated?: boolean;
+  /**
+   * The root-to-namespace control-plane move will not run again from this
+   * cache for the asked namespace; it does not say anything was moved. Absent
+   * when the provider does not record it, read as unknown.
+   */
+  readonly controlPlaneKeysMigrated?: boolean;
+  /** The remote fingerprint at the last sync, when the cache recorded one. */
+  readonly fingerprint?: string;
+  /** A snapshot taken when `localSyncState` was called. */
+  fileRecord(relPath: string): LocalFileRecord | undefined;
+}
+
+/**
+ * What the sync recorded when it last downloaded a cached file. A cached file
+ * is trusted against the listing only by identity, in this order: its
+ * `readVersion` equals the listed version; else the listed `md5` candidate
+ * equals the MD5 of its bytes; else it is fetched. `mtime` and `size` are
+ * never trust: they only qualify the record, which counts only while they
+ * equal the file's current stat, so a record a local edit left behind is
+ * never trusted.
+ */
+export interface LocalFileRecord {
+  readonly mtime: string;
+  readonly size: number;
+  /** The version the download returned; absent for files older extensions wrote. */
+  readonly readVersion?: string;
+  /** False when the record was seeded from size and mtime, never hashed: it vouches for nothing. */
+  readonly sha256Verified: boolean;
 }
 
 /**
@@ -290,6 +507,19 @@ export interface DatastoreControlPlaneStore {
  * writing binds no namespace and never touches `<namespace>/_control/`.
  * `assertWritableDatastoreControlPlaneStoreConformance` checks an
  * implementation.
+ *
+ * What a v3 datastore relies on:
+ * - `put`, `putIfAbsent` and `delete` are durable before they resolve, and a
+ *   later `get` from any handle sees them. On a replicated store, acknowledge
+ *   only after a majority (MongoDB: `w: "majority"` with
+ *   `readConcern: "majority"`, or primary reads), or the writer lease's
+ *   fencing can fork after a failover. No suite can detect this.
+ * - A value can be up to 64 KiB, and a key up to 512 bytes of printable ASCII,
+ *   a relative path with no leading `/`.
+ * - `list(prefix)` matches the prefix's literal characters; a regex-based
+ *   store escapes it (keys contain `.`).
+ *
+ * Failed writes swamp retries: see {@link DatastoreWriteErrorShape}.
  */
 export interface WritableDatastoreControlPlaneStore
   extends DatastoreControlPlaneStore {
@@ -305,6 +535,23 @@ export interface WritableDatastoreControlPlaneStore
   delete(key: string): Promise<void>;
   /** The keys under `_control/<prefix>`, relative to `_control/`. */
   list(prefix: string): Promise<string[]>;
+}
+
+/**
+ * The shape of a write failure swamp retries, on this store and on
+ * {@link DatastoreStorage}. Swamp reads it from the thrown error or from any
+ * error in its `cause` chain, up to five deep, beside the AWS and Google SDK
+ * shapes. Any other failure is not retried.
+ */
+export interface DatastoreWriteErrorShape {
+  /**
+   * `429`: rate limited. `503`: unavailable; a `putIfAbsent` that failed this
+   * way may have landed, so swamp reads the key back before counting it as
+   * lost. A backend without HTTP statuses maps its transient failures to
+   * these two.
+   */
+  readonly status?: number;
+  readonly cause?: unknown;
 }
 
 /**
@@ -354,8 +601,10 @@ export interface DatastoreProvider {
   readonly datastoreWideLease?: boolean;
   /**
    * Return the `storage/1` chunk storage for a v3 datastore, scoped to the
-   * datastore root. Optional; swamp does not call it yet. Check an
-   * implementation with `assertStorageConformance`.
+   * datastore root. Optional for a datastore that never hosts v3; a v3
+   * datastore requires it, with `list` and `delete`. Check an implementation
+   * with `assertStorageConformance`, and the whole provider with
+   * `assertV3HostingConformance`.
    */
   storage?(): DatastoreStorage;
   /**
@@ -374,8 +623,11 @@ export interface DatastoreProvider {
    * Swamp shows the thrown message to the user, so keep config values and
    * secrets out of it.
    *
-   * Optional; swamp does not call it yet. Check an implementation with
-   * `assertReplicaTargetConformance`.
+   * Optional, and paired with `replicaPaths()`: declare both only when
+   * Litestream can write your store directly (S3, GCS). Declare neither and
+   * swamp ships the v3 replica through `storage()` and the control-plane store
+   * itself. Declaring one without the other is refused. Check an
+   * implementation with `assertReplicaTargetConformance`.
    */
   replicaTarget?(): V3ReplicaTarget;
 
@@ -387,12 +639,66 @@ export interface DatastoreProvider {
    * touches anything outside `<prefix>/_litestream/<fence>/`, and refuses a
    * fence that is not the 12-digit padded form.
    *
-   * Optional; swamp does not call it yet. Without it, a bucket replica keeps
-   * every old lineage's path and records, and chunk collection stays
-   * deferred while they are registered. Check an implementation with
-   * `assertReplicaPathConformance`.
+   * Optional, and paired with `replicaTarget()`: see there. Check an
+   * implementation with `assertReplicaPathConformance`.
    */
   replicaPaths?(): ReplicaPathStore;
+
+  /**
+   * Claims `namespace` for `repoId`; rejects when the slug is already
+   * claimed. Optional; a datastore that does not support namespaces omits it.
+   */
+  registerNamespace?(
+    datastorePath: string,
+    namespace: string,
+    repoId: string,
+  ): Promise<void>;
+
+  /**
+   * The namespaces registered on the datastore; an empty array means none
+   * (solo mode). Optional, but `datastore setup --format 3` refuses a
+   * provider without it, so a v3 datastore requires it.
+   */
+  listNamespaces?(datastorePath: string): Promise<string[]>;
+
+  /**
+   * Whether the datastore this config names already holds v2 data. Optional.
+   * `datastore setup --format 3` refuses a datastore that does, as it would
+   * otherwise hide that data. Without it, setup reads the bucket layout's v2
+   * index keys (`.datastore-index.json`, `_index/_meta.json`) through the
+   * sync service's `fetchContent`; implement it when your v2 data is stored
+   * any other way. Scope it to exactly what the config names, as the v3 stores
+   * are.
+   */
+  holdsV2Data?(datastorePath: string): Promise<boolean>;
+
+  /**
+   * Where this datastore keeps its data, for `swamp datastore migrate-v3`: a
+   * stable `id` and a `display` form, neither holding a credential. `id` is
+   * `/`-separated segments from the widest place to the narrowest (for example
+   * `mongodb:<host>/<database>/<tenant>/<namespace>`), so a datastore nested
+   * inside another has an `id` the other's is a prefix of. Implement it, with
+   * `migrationTargetConfig`, to let a v2 datastore on your extension migrate
+   * to v3. Extensions that declare `replicaTarget()` (S3, GCS) need neither:
+   * swamp derives both from the bucket and prefix.
+   */
+  migrationLocator?(): MigrationLocator;
+
+  /**
+   * This provider's own config moved to another place in the same backend,
+   * where `migrate-v3` publishes the v3 datastore. `to` holds the user's
+   * `--to key=value` pairs; return the whole config with only those keys
+   * changed, and throw an `Error` naming the keys you accept for any other.
+   */
+  migrationTargetConfig?(
+    to: Readonly<Record<string, string>>,
+  ): Record<string, unknown>;
+}
+
+/** Where a datastore keeps its data; see `DatastoreProvider.migrationLocator`. */
+export interface MigrationLocator {
+  readonly id: string;
+  readonly display: string;
 }
 
 /**
@@ -444,8 +750,13 @@ export type V3ReplicaTarget =
 /** What a {@link DatastoreStorage} supports. */
 export interface StorageCapabilities {
   /**
-   * The largest chunk the backend stores, in bytes. Swamp cuts chunks of
-   * `min(16 MiB, maxChunkBytes)`.
+   * The largest chunk `put` stores in one atomic write, in bytes. A put of
+   * exactly this many bytes must succeed whole; a larger one must reject,
+   * never be skipped. Swamp cuts chunks of `min(16 MiB, maxChunkBytes)`, and
+   * splits a bridged replica's files by it. A bridged v3 host (no
+   * `replicaTarget()`) must declare at least 4 MiB: a replica file's record
+   * names every chunk within a 64 KiB control-plane value, so item-limited
+   * stores (around 400 KB) are not supported yet.
    */
   readonly maxChunkBytes: number;
   /**
@@ -471,7 +782,13 @@ export interface StoredChunk {
  * unnamespaced datastore (solo, or a team datastore with no namespace).
  * `sha256` is 64 lowercase hex characters. Swamp verifies every chunk it
  * reads, so the storage need not hash anything. Every method must reject
- * when `signal` aborts.
+ * when `signal` aborts. Failed writes swamp retries: see
+ * {@link DatastoreWriteErrorShape}.
+ *
+ * `put` is durable before it resolves, as the control-plane store's writes
+ * are. The storage accepts any namespace swamp passes, including the reserved
+ * `_replica` that holds a bridged v3 replica's bytes, and never filters or
+ * special-cases one.
  */
 export interface DatastoreStorage {
   readonly contract: "storage/1";

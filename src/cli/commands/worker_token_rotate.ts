@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { redactServerUrl } from "../../domain/auth/server_url.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
@@ -45,6 +46,7 @@ import {
 import { renderWorkerTokenRotate } from "../../presentation/output/worker_output.ts";
 import { initializeControlPlaneVaultForCli } from "../control_plane_vault.ts";
 import {
+  MalformedServerReplyError,
   requestServerResponse,
   resolveServerTokenFromOptions,
   resolveServeUrl,
@@ -52,6 +54,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkerTokenRotateResponse } from "../../serve/protocol.ts";
+import { WorkerTokenRotateReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -74,7 +77,10 @@ token's remaining time, up to a tenth of the lifetime (at least 40
 seconds), so rotating on a schedule as long as that lifetime never lets
 it lapse. Rotating again retires the old token at once, including for workers a
 running orchestrator has not yet sent the new token. The new token is printed
-once; if that output is lost, read it back with "swamp worker token reveal".`,
+once; if that output is lost, read it back with "swamp worker token reveal",
+which needs admin on access:*. With --server, rotating needs admin on
+access:swamp/worker-token-rotate/<name> or on access:*, so a scheduled job
+can hold a grant for its own tokens only.`,
     )
     .example(
       "Rotate a token and deliver it to its connected workers",
@@ -121,6 +127,7 @@ once; if that output is lost, read it back with "swamp worker token reveal".`,
           type: "worker.token.rotate",
           payload: durationMs !== undefined ? { name, durationMs } : { name },
         },
+        WorkerTokenRotateReplySchema,
       );
     } catch (error) {
       // a refusal serve sent is final; a lost reply may follow a landed
@@ -136,7 +143,10 @@ once; if that output is lost, read it back with "swamp worker token reveal".`,
       }
       const message = error instanceof Error ? error.message : String(error);
       throw new UserError(
-        `${message}\nThe rotation may already have landed. Read the current token with: swamp worker token reveal ${name} --server ${server}`,
+        `${message}\nThe rotation may already have landed. Read the current token with: swamp worker token reveal ${name} --server ${
+          redactServerUrl(server) ?? "<url>"
+        } (needs admin on access:*). Without that, rotate again for a fresh token; that retires the original token at once, including for machines never given the lost one.`,
+        error instanceof MalformedServerReplyError ? error.code : undefined,
       );
     }
     renderWorkerTokenRotate(
@@ -168,7 +178,7 @@ once; if that output is lost, read it back with "swamp worker token reveal".`,
     repoDir,
     syncService,
     {
-      namespace,
+      datastoreConfig,
       catalogInvalidate: () => repoContext.catalogStore.invalidate(),
     },
   );

@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import {
+  assert,
   assertEquals,
   assertRejects,
   assertStringIncludes,
@@ -28,6 +29,7 @@ import { join } from "@std/path";
 import { createExtensionCelEnvironment } from "../../../../infrastructure/cel/cel_evaluator.ts";
 import { createDefinitionId } from "../../../definitions/definition.ts";
 import {
+  outputLogStream,
   placeShellDataSplices,
   refuseShellSecretDestinations,
   SHELL_DATA_PLACEMENT_REFUSED,
@@ -39,6 +41,11 @@ import {
   shellModel,
 } from "./shell_model.ts";
 import { UserError } from "../../../errors.ts";
+import {
+  isLongTextSource,
+  markStreamsLongText,
+} from "../../long_text_source.ts";
+import { StreamingJson } from "../../streaming_json.ts";
 import { secretOccurrencesOf } from "../../../vaults/secret_occurrences.ts";
 import { SecretDestinationRefusedError } from "../../secret_destinations.ts";
 import { extractFieldsWithMetadata } from "../../zod_field_metadata.ts";
@@ -178,13 +185,13 @@ function createMockWriters(): {
       writeLine(_line: string): Promise<void> {
         return Promise.resolve();
       },
-      writeStream(
-        _stream: ReadableStream<Uint8Array>,
+      async writeStream(
+        stream: ReadableStream<Uint8Array>,
       ): Promise<DataHandle> {
-        const content = new Uint8Array();
+        const content = await new Response(stream).bytes();
         const handle = buildHandle(content);
         results.push({ handle, content });
-        return Promise.resolve(handle);
+        return handle;
       },
       getFilePath(): Promise<string> {
         return Promise.resolve("/tmp/mock");
@@ -233,6 +240,8 @@ function createMockDataRepo(): UnifiedDataRepository {
     save: () => Promise.resolve({ version: 1 }),
     append: () => Promise.resolve(),
     stream: async function* () {},
+    streamStored: async function* () {},
+    getStoredContent: () => Promise.resolve(null),
     getContent: () => Promise.resolve(null),
     ensureContentLocal: () => Promise.resolve("current" as const),
     isContentAcceptedSync: () => true,
@@ -241,6 +250,7 @@ function createMockDataRepo(): UnifiedDataRepository {
     nextId: () => generateDataId(),
     getPath: () => "",
     getContentPath: () => "",
+    readablePath: () => Promise.resolve(""),
     collectGarbage: () =>
       Promise.resolve({ versionsRemoved: 0, bytesReclaimed: 0 }),
     allocateVersion: () =>
@@ -255,7 +265,9 @@ function createMockDataRepo(): UnifiedDataRepository {
     findByNameSync: () => null,
     listVersionsSync: () => [],
     getContentSync: () => null,
+    getStoredContentSync: () => null,
     findAllForModelSync: () => [],
+    findSpecLatestForModelSync: () => [],
     findAllGlobalSync: () => [],
     findByTaggedName: () => Promise.resolve([]),
     rename: () => {
@@ -342,6 +354,13 @@ Deno.test("shellModel has correct version", () => {
 
 Deno.test("shellModel.type equals SHELL_MODEL_TYPE", () => {
   assertEquals(shellModel.type.equals(SHELL_MODEL_TYPE), true);
+});
+
+Deno.test("shellModel: the result keeps five more versions than the log", () => {
+  const log = shellModel.files?.["log"]?.garbageCollection;
+  const result = shellModel.resources?.["result"]?.garbageCollection;
+  assertEquals(typeof log, "number");
+  assertEquals(result, (log as number) + 5);
 });
 
 Deno.test("ShellInputAttributesSchema: run is declared foreign template text", () => {
@@ -700,7 +719,7 @@ posixOnlyTest(
       },
       async () => {
         const args: ShellInputAttributes = {
-          run:
+          run: '[ "$SWAMP_NESTED_GATE_PASS" = 4242.e30.c2ln ] && ' +
             "echo PASS=$SWAMP_NESTED_GATE_PASS LOCK=$SWAMP_LOCK_HOLDER_PID " +
             "ANCESTORS=$SWAMP_LOCK_ANCESTOR_PIDS " +
             "KEY=$SWAMP_API_KEY$SWAMP_API_KEY_FILE$SWAMP_SIGNIN_TOKEN",
@@ -712,7 +731,7 @@ posixOnlyTest(
         const logContent = getOutputLogContent(getResults());
         assertEquals(
           logContent.trimEnd().endsWith(
-            "PASS=4242.e30.c2ln LOCK=4242 ANCESTORS=4141,4242 KEY=",
+            "PASS=4242.***.*** LOCK=4242 ANCESTORS=4141,4242 KEY=",
           ),
           true,
         );
@@ -1097,6 +1116,22 @@ posixOnlyTest(
     const result = await shellModel.methods.execute.execute(args, context);
 
     assertEquals(result.dataHandles !== undefined, true);
+  },
+);
+
+posixOnlyTest(
+  "shellModel.methods.execute stores output holding a value another method read from a vault as printed",
+  async () => {
+    const redactor = new SecretRedactor();
+    redactor.addShownSecret("us-east-1");
+
+    const args: ShellInputAttributes = { run: "echo arn:us-east-1:q" };
+    const { context, getResults } = createTestContext({ redactor });
+    await shellModel.methods.execute.execute(args, context);
+
+    const attrs = getResultAttributes(getResults(), "result");
+    assertStringIncludes(attrs?.stdout as string, "arn:us-east-1:q");
+    assertEquals(attrs?.command, "echo arn:us-east-1:q");
   },
 );
 
@@ -2074,3 +2109,446 @@ Deno.test("shellModel: placed data reaches this host's shell as literal text and
   assertEquals(attrs?.exitCode, 0);
   assertEquals((attrs?.stdout as string).trim(), `hello ${data}`);
 });
+
+/** the log as one joined string, the shape the streamed log must match byte for byte */
+function joinedOutputLog(stdout: string, stderr: string): Uint8Array {
+  const parts: string[] = [];
+  if (stdout) parts.push(`[stdout]\n${stdout}`);
+  if (stderr) parts.push(`[stderr]\n${stderr}`);
+  return new TextEncoder().encode(parts.join("\n"));
+}
+
+async function streamedOutputLog(
+  stdout: string,
+  stderr: string,
+  sliceUnits?: number,
+): Promise<{ bytes: Uint8Array; chunks: number }> {
+  let chunks = 0;
+  const counted = outputLogStream(stdout, stderr, sliceUnits).pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        chunks++;
+        controller.enqueue(chunk);
+      },
+    }),
+  );
+  return { bytes: await new Response(counted).bytes(), chunks };
+}
+
+Deno.test("outputLogStream: stores the bytes the joined log did, with an empty stream's section left out", async () => {
+  const cases: [string, string][] = [
+    ["out line\nmore\n", "err line\n"],
+    ["", "err only\n"],
+    ["out only\n", ""],
+    ["", ""],
+    ["no newline", "also none"],
+  ];
+  for (const [stdout, stderr] of cases) {
+    assertEquals(
+      (await streamedOutputLog(stdout, stderr)).bytes,
+      joinedOutputLog(stdout, stderr),
+      JSON.stringify({ stdout, stderr }),
+    );
+  }
+});
+
+Deno.test("outputLogStream: multi-byte text and surrogate pairs cut across slice boundaries keep their bytes", async () => {
+  const stdout = "a\u00e9\u4e2d\ud83d\ude00b\ud83d\udca9\ud83d\ude00\u00e9"
+    .repeat(7);
+  const stderr = "\ud83d\ude00\u4e2d\nx\ud83d\udca9".repeat(5);
+  for (const sliceUnits of [1, 2, 3, 4, 5, 7, 11]) {
+    const { bytes, chunks } = await streamedOutputLog(
+      stdout,
+      stderr,
+      sliceUnits,
+    );
+    assertEquals(bytes, joinedOutputLog(stdout, stderr), `${sliceUnits}`);
+    assert(chunks > 2, `${sliceUnits} units went in ${chunks} slices`);
+  }
+});
+
+Deno.test("outputLogStream: a lone surrogate encodes as the joined log encoded it", async () => {
+  const stdout = "x\ud83dy\ude00z\ud83d";
+  const stderr = "\ude00\ud83d";
+  for (const sliceUnits of [2, 3]) {
+    assertEquals(
+      (await streamedOutputLog(stdout, stderr, sliceUnits)).bytes,
+      joinedOutputLog(stdout, stderr),
+    );
+  }
+});
+
+// past the 16 MiB spool threshold, cut inside a multi-byte character
+const SPOOLED_RUN = "yes 'héllo wörld €😀 \\ \"q\"' | head -c 17000001";
+
+interface SpooledShellRun {
+  results: MockWriterResult[];
+  /** what reached writeResource as stdout */
+  stdout: unknown;
+  error?: unknown;
+  /** a spool was asked for: its directory is made before the command starts */
+  spoolRequested: boolean;
+}
+
+/** the writer streams as the in-process writer does, marked unless `wrapped` */
+async function runSpooledShell(
+  run: string,
+  options: {
+    streams: boolean;
+    wrapped?: boolean;
+    redactor?: SecretRedactor;
+    vaultSecrets?: VaultSecretBag;
+    unresolvedMethodArgs?: Record<string, unknown>;
+    logger?: MethodContext["logger"];
+    /** a file where the spool directory goes, so no spool can be created */
+    spoolBlocked?: boolean;
+  },
+): Promise<SpooledShellRun> {
+  const repoDir = await Deno.makeTempDir({ prefix: "swamp-shell-spool-" });
+  try {
+    const spool = join(repoDir, ".swamp", "cache", "stdout-spool");
+    if (options.spoolBlocked) {
+      await Deno.mkdir(join(repoDir, ".swamp", "cache"), { recursive: true });
+      await Deno.writeTextFile(spool, "");
+    }
+    const { context, getResults } = createTestContext({
+      repoDir,
+      ...(options.redactor ? { redactor: options.redactor } : {}),
+      ...(options.vaultSecrets ? { vaultSecrets: options.vaultSecrets } : {}),
+      ...(options.unresolvedMethodArgs
+        ? { unresolvedMethodArgs: options.unresolvedMethodArgs }
+        : {}),
+      ...(options.logger ? { logger: options.logger } : {}),
+    });
+    const outcome: SpooledShellRun = {
+      results: [],
+      stdout: undefined,
+      spoolRequested: false,
+    };
+    const inner = context.writeResource!;
+    const streaming = async (
+      specName: string,
+      name: string,
+      data: Record<string, unknown>,
+    ) => {
+      outcome.stdout = data.stdout;
+      if (!isLongTextSource(data.stdout)) {
+        return await inner(specName, name, data);
+      }
+      const handle = await inner(specName, name, {});
+      const content = await new Response(
+        ReadableStream.from(StreamingJson.resolve(data).chunks()),
+      ).bytes();
+      getResults()[getResults().length - 1].content = content;
+      return handle;
+    };
+    const marked = options.streams ? markStreamsLongText(streaming) : streaming;
+    context.writeResource = options.wrapped
+      ? (specName, name, data) => marked(specName, name, data)
+      : marked;
+    try {
+      await shellModel.methods.execute.execute({ run }, context);
+    } catch (error) {
+      outcome.error = error;
+    }
+    outcome.results = getResults();
+    if (options.spoolBlocked) return outcome;
+    try {
+      for await (const entry of Deno.readDir(spool)) {
+        throw new Error(`spool left behind: ${entry.name}`);
+      }
+      outcome.spoolRequested = true;
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+    return outcome;
+  } finally {
+    await Deno.remove(repoDir, { recursive: true });
+  }
+}
+
+function resultContent(run: SpooledShellRun): Uint8Array {
+  return run.results.find((r) => r.handle.specName === "result")!.content;
+}
+
+function logContent(run: SpooledShellRun): Uint8Array {
+  return run.results.find((r) => r.handle.specName === "log")!.content;
+}
+
+function assertSpoolRemoved(source: unknown): void {
+  assert(isLongTextSource(source));
+  assertThrows(() => [...source.textSlices(16)], Error, "already removed");
+}
+
+posixOnlyTest(
+  "shellModel: a stdout past 16 MiB is spooled, and its stored result and log are byte-identical to today's, the spool removed after both writes",
+  async () => {
+    const today = await runSpooledShell(SPOOLED_RUN, { streams: false });
+    const spooled = await runSpooledShell(SPOOLED_RUN, { streams: true });
+    assertEquals(typeof today.stdout, "string");
+    assertEquals(today.spoolRequested, false);
+    assertSpoolRemoved(spooled.stdout);
+
+    const stored = resultContent(spooled);
+    const parsed = JSON.parse(new TextDecoder().decode(stored));
+    assertEquals(stored, new TextEncoder().encode(JSON.stringify(parsed)));
+    const expected = JSON.parse(new TextDecoder().decode(resultContent(today)));
+    assertEquals(
+      { ...parsed, executedAt: "", durationMs: 0 },
+      { ...expected, executedAt: "", durationMs: 0 },
+    );
+    assertEquals(logContent(spooled), logContent(today));
+  },
+);
+
+posixOnlyTest(
+  "shellModel: with no spool possible under .swamp/cache the command still succeeds, its stdout kept in memory and its result and log byte-identical",
+  async () => {
+    const today = await runSpooledShell(SPOOLED_RUN, { streams: false });
+    const blocked = await runSpooledShell(SPOOLED_RUN, {
+      streams: true,
+      spoolBlocked: true,
+    });
+    assertEquals(blocked.error, undefined);
+    assertEquals(typeof blocked.stdout, "string");
+    const stored = JSON.parse(new TextDecoder().decode(resultContent(blocked)));
+    const expected = JSON.parse(new TextDecoder().decode(resultContent(today)));
+    assertEquals(
+      { ...stored, executedAt: "", durationMs: 0 },
+      { ...expected, executedAt: "", durationMs: 0 },
+    );
+    assertEquals(logContent(blocked), logContent(today));
+  },
+);
+
+posixOnlyTest(
+  "shellModel: a failed command's spooled output is still written, then removed",
+  async () => {
+    const failed = await runSpooledShell(`${SPOOLED_RUN}; exit 3`, {
+      streams: true,
+    });
+    assertStringIncludes(String(failed.error), "exited with code 3");
+    assertSpoolRemoved(failed.stdout);
+    assert(logContent(failed).length > 17_000_000);
+  },
+);
+
+posixOnlyTest(
+  "shellModel: no spool when secrets are registered or the writer is wrapped, as only redaction-free in-process writes stream it",
+  async () => {
+    const redactor = new SecretRedactor();
+    redactor.addSecret("not-in-the-output");
+    const withSecrets = await runSpooledShell(SPOOLED_RUN, {
+      streams: true,
+      redactor,
+    });
+    assertEquals(typeof withSecrets.stdout, "string");
+    assertEquals(withSecrets.spoolRequested, false);
+    const wrapped = await runSpooledShell(SPOOLED_RUN, {
+      streams: true,
+      wrapped: true,
+    });
+    assertEquals(typeof wrapped.stdout, "string");
+    assertEquals(wrapped.spoolRequested, false);
+  },
+);
+
+posixOnlyTest(
+  "shellModel: a secret registered while the command runs falls back to today's string, redacted in the result and the log",
+  async () => {
+    const redactor = new SecretRedactor();
+    const logger = {
+      info: () => {
+        if (!redactor.hasSecrets) redactor.addSecret("wörld");
+      },
+      warn: () => {},
+      debug: () => {},
+      error: () => {},
+    } as unknown as MethodContext["logger"];
+    const run = await runSpooledShell(SPOOLED_RUN, {
+      streams: true,
+      redactor,
+      logger,
+    });
+    assertEquals(typeof run.stdout, "string");
+    assert(!(run.stdout as string).includes("wörld"));
+    assert(!new TextDecoder().decode(logContent(run)).includes("wörld"));
+  },
+);
+
+const PASS_PROOF = "eyJzdWIiOiJ1c2VyLTEyMyIsImV4cCI6OTk5OTk5OTk5OX0";
+const PASS_SIGNATURE =
+  "c2lnbmF0dXJlLW9mLXRoZS1uZXN0ZWQtZ2F0ZS1wYXNzLWZvci10ZXN0cw";
+const NESTED_PASS = `4242.${PASS_PROOF}.${PASS_SIGNATURE}`;
+
+function assertNoPass(text: string): void {
+  assertEquals(text.includes(PASS_PROOF), false);
+  assertEquals(text.includes(PASS_SIGNATURE), false);
+}
+
+posixOnlyTest(
+  "shellModel: the nested gate pass is masked in the live log, stored stdout and stderr, and the log",
+  async () => {
+    await withMockedEnv({ SWAMP_NESTED_GATE_PASS: NESTED_PASS }, async () => {
+      const lines: string[] = [];
+      const logger = {
+        info: (line: string) => lines.push(line),
+        warn: (line: string) => lines.push(line),
+      } as unknown as MethodContext["logger"];
+      const { context, getResults } = createTestContext({ logger });
+      await shellModel.methods.execute.execute({
+        run: "env | sort; echo $SWAMP_NESTED_GATE_PASS >&2",
+      }, context);
+
+      const attrs = getResultAttributes(getResults(), "result");
+      assertStringIncludes(
+        String(attrs?.stdout),
+        "SWAMP_NESTED_GATE_PASS=4242.***.***",
+      );
+      assertEquals(attrs?.stderr, "4242.***.***");
+      assertNoPass(JSON.stringify(attrs));
+      assertNoPass(getOutputLogContent(getResults()));
+      assertStringIncludes(lines.join("\n"), "4242.***.***");
+      assertNoPass(lines.join("\n"));
+    });
+  },
+);
+
+posixOnlyTest(
+  "shellModel: a spooled stdout without the pass stays spooled while a pass is set",
+  async () => {
+    await withMockedEnv({ SWAMP_NESTED_GATE_PASS: NESTED_PASS }, async () => {
+      const spooled = await runSpooledShell(SPOOLED_RUN, { streams: true });
+      assertEquals(spooled.spoolRequested, true);
+      assertSpoolRemoved(spooled.stdout);
+    });
+  },
+);
+
+posixOnlyTest(
+  "shellModel: a spooled stdout that prints the pass is masked in its stored result and log",
+  async () => {
+    await withMockedEnv({ SWAMP_NESTED_GATE_PASS: NESTED_PASS }, async () => {
+      const spooled = await runSpooledShell(
+        `${SPOOLED_RUN}; echo; echo $SWAMP_NESTED_GATE_PASS`,
+        { streams: true },
+      );
+      assertEquals(spooled.error, undefined);
+      assertEquals(typeof spooled.stdout, "string");
+      assert((spooled.stdout as string).endsWith("4242.***.***"));
+      assertNoPass(new TextDecoder().decode(resultContent(spooled)));
+      assertNoPass(new TextDecoder().decode(logContent(spooled)));
+    });
+  },
+);
+
+/** a run whose one vault value is loaded and known for output only */
+function shownRun(value: string) {
+  const redactor = new SecretRedactor();
+  redactor.addShownSecret(value);
+  const bag = new VaultSecretBag(new SecretBagRegistry());
+  const sentinel = bag.addSecret(REF, "methods.execute.arguments.run");
+  return {
+    redactor,
+    sentinel,
+    vaultSecrets: bag.withLoaded(new Map([[sentinel, value]])),
+  };
+}
+
+posixOnlyTest(
+  "shellModel.methods.execute: a vault value given to run or env is masked in the stored output, error output, log and command, marked or not",
+  async () => {
+    const { redactor, sentinel, vaultSecrets } = shownRun("us-east-1");
+    for (
+      const unresolvedMethodArgs of [
+        { run: `echo "in ${sentinel}"; echo "at ${sentinel}" >&2` },
+        {
+          run: 'echo "in $REGION"; echo "at $REGION" >&2',
+          env: { REGION: sentinel },
+        },
+      ]
+    ) {
+      const { context, getResults } = createTestContext({
+        redactor,
+        vaultSecrets,
+        unresolvedMethodArgs,
+      });
+      await shellModel.methods.execute.execute({
+        run: unresolvedMethodArgs.run.replaceAll(sentinel, "us-east-1"),
+        ...("env" in unresolvedMethodArgs
+          ? { env: { REGION: "us-east-1" } }
+          : {}),
+      }, context);
+      const attrs = getResultAttributes(getResults(), "result");
+      assertEquals([attrs?.stdout, attrs?.stderr], ["in ***", "at ***"]);
+      assertEquals(String(attrs?.command).includes("us-east-1"), false);
+      assertEquals(
+        getOutputLogContent(getResults()).includes("us-east-1"),
+        false,
+      );
+    }
+  },
+);
+
+posixOnlyTest(
+  "shellModel.methods.execute: a vault value the run knows but did not give this command stays as printed",
+  async () => {
+    const { redactor, vaultSecrets } = shownRun("us-east-1");
+    const { context, getResults } = createTestContext({
+      redactor,
+      vaultSecrets,
+      unresolvedMethodArgs: { run: "echo us-east-1" },
+    });
+    await shellModel.methods.execute.execute(
+      { run: "echo us-east-1" },
+      context,
+    );
+    assertEquals(
+      getResultAttributes(getResults(), "result")?.stdout,
+      "us-east-1",
+    );
+  },
+);
+
+posixOnlyTest(
+  "shellModel.methods.execute: a command another behavior runs masks the vault values in the arguments it was passed",
+  async () => {
+    const redactor = new SecretRedactor();
+    redactor.addShownSecret("us-east-1");
+    redactor.addShownSecret("eu-west-1");
+    const { context, getResults } = createTestContext({
+      redactor,
+      calledBy: {
+        kind: "behavior",
+        modelType: "test/caller",
+        modelName: "caller",
+        method: "run",
+      },
+    });
+    await shellModel.methods.execute.execute({
+      run: 'echo "$R"; printf eu-; echo west-1',
+      env: { R: "region us-east-1" },
+    }, context);
+    assertEquals(
+      getResultAttributes(getResults(), "result")?.stdout,
+      "region ***\neu-west-1",
+    );
+  },
+);
+
+posixOnlyTest(
+  "shellModel: no spool when the command was given a vault value, and its long output is masked",
+  async () => {
+    const { redactor, sentinel, vaultSecrets } = shownRun("wörld");
+    const run = await runSpooledShell(SPOOLED_RUN, {
+      streams: true,
+      redactor,
+      vaultSecrets,
+      unresolvedMethodArgs: { run: SPOOLED_RUN, env: { NAME: sentinel } },
+    });
+    assertEquals(run.spoolRequested, false);
+    assertEquals(typeof run.stdout, "string");
+    assert(!(run.stdout as string).includes("wörld"));
+    assert(!new TextDecoder().decode(logContent(run)).includes("wörld"));
+  },
+);

@@ -414,6 +414,33 @@ Deno.test("RuntimeDataPoller: each poll cycle is the root of its own trace", asy
   });
 });
 
+Deno.test("RuntimeDataPoller: a poll cycle that invalidates the catalog says so on its span", async () => {
+  const changed = createMockSyncService({ pullResult: 2 });
+  const unchanged = createMockSyncService({ pullResult: 0 });
+  await withCapturedSpans(async (spans) => {
+    for (const sync of [changed, unchanged]) {
+      const { catalogInvalidate } = createCallbackTrackers();
+      const poller = new RuntimeDataPoller({
+        syncService: sync,
+        catalogInvalidate,
+        pollIntervalMs: 30,
+      });
+      const before = spans.length;
+      poller.start();
+      await waitFor(
+        () => spans.slice(before).some((s) => s.name === "swamp.serve.poll"),
+        "one poll cycle",
+      );
+      await poller.stop();
+    }
+    const marked = spans.filter((s) => s.name === "swamp.serve.poll").map((
+      s,
+    ) => s.attributes["swamp.serve.poll.catalog_invalidated"] === true);
+    assert(marked.includes(true), "the changed pull marks its cycle");
+    assert(marked.includes(false), "an unchanged pull does not");
+  });
+});
+
 Deno.test("RuntimeDataPoller.setPollIntervalMs: a running poller re-arms at the reloaded interval", async () => {
   const sync = createMockSyncService();
   const { catalogInvalidate } = createCallbackTrackers();
@@ -444,4 +471,110 @@ Deno.test("RuntimeDataPoller.setPollIntervalMs: a stopped poller stays stopped",
   await poller.stop();
   poller.setPollIntervalMs(5);
   assertEquals(sync.pullCalls.length, 0);
+});
+
+Deno.test("RuntimeDataPoller: runs onPulled after a pull that changed files, outside the sync gate", async () => {
+  const sync = createMockSyncService({ pullResult: 2 });
+  const gate = createSyncGate();
+  const { catalogInvalidate } = createCallbackTrackers();
+  let hookRuns = 0;
+  let gateFreeDuringHook = false;
+  const poller = new RuntimeDataPoller({
+    syncService: sync,
+    syncGate: gate,
+    catalogInvalidate,
+    onPulled: async (changedFiles) => {
+      assertEquals(changedFiles, 2);
+      hookRuns++;
+      // an exclusive turn would wait forever if the hook still held the gate
+      await withSyncGate(gate, () => {
+        gateFreeDuringHook = true;
+        return Promise.resolve();
+      });
+    },
+    pollIntervalMs: 30,
+  });
+
+  poller.start();
+  await waitFor(() => hookRuns >= 1 && gateFreeDuringHook, "onPulled ran");
+  await poller.stop();
+  assert(gateFreeDuringHook);
+});
+
+Deno.test("RuntimeDataPoller: runs onPulled after a pull that changed nothing, and not after a failed one", async () => {
+  const sync = createMockSyncService({ pullResult: 0 });
+  const { state, catalogInvalidate } = createCallbackTrackers();
+  let hookRuns = 0;
+  const poller = new RuntimeDataPoller({
+    syncService: sync,
+    catalogInvalidate,
+    onPulled: () => {
+      hookRuns++;
+      return Promise.resolve();
+    },
+    pollIntervalMs: 30,
+  });
+
+  poller.start();
+  await waitFor(() => hookRuns >= 1, "onPulled after a quiet pull");
+  sync.pullError = new Error("bucket down");
+  const before = sync.pullCalls.length;
+  const runsBefore = hookRuns;
+  await waitFor(() => sync.pullCalls.length >= before + 2, "two failed pulls");
+  await poller.stop();
+  assertEquals(state.catalogInvalidateCalls, 0);
+  assert(hookRuns <= runsBefore + 1, "a failed pull runs no hook");
+});
+
+Deno.test("RuntimeDataPoller: stop waits for a running onPulled", async () => {
+  const sync = createMockSyncService({ pullResult: 1 });
+  const { catalogInvalidate } = createCallbackTrackers();
+  const release = Promise.withResolvers<void>();
+  let started = false;
+  let finished = false;
+  const poller = new RuntimeDataPoller({
+    syncService: sync,
+    catalogInvalidate,
+    onPulled: async () => {
+      started = true;
+      await release.promise;
+      finished = true;
+    },
+    pollIntervalMs: 30,
+  });
+
+  poller.start();
+  await waitFor(() => started, "onPulled started");
+  const stopping = poller.stop();
+  release.resolve();
+  await stopping;
+  assert(finished);
+});
+
+Deno.test("RuntimeDataPoller: pulls skipped for a busy gate, and one a stop ends, run no onPulled", async () => {
+  const sync = createMockSyncService({ pullResult: 0 });
+  const gate = createSyncGate();
+  const { catalogInvalidate } = createCallbackTrackers();
+  let hookRuns = 0;
+  const poller = new RuntimeDataPoller({
+    syncService: sync,
+    syncGate: gate,
+    catalogInvalidate,
+    onPulled: () => {
+      hookRuns++;
+      return Promise.resolve();
+    },
+    pollIntervalMs: 30,
+  });
+  const release = Promise.withResolvers<void>();
+  const holding = withSyncGate(gate, () => release.promise);
+
+  poller.start();
+  // a queued waiter appears only after the skipped cycles escalate
+  await waitFor(() => gate.waiters >= 1, "the poller queued after skips");
+  await poller.stop();
+  release.resolve();
+  await holding;
+  assertEquals(sync.pullCalls.length, 0);
+  assertEquals(hookRuns, 0);
 });

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DatastoreNamespaceListReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
@@ -74,6 +75,7 @@ export const datastoreNamespacesCommand = withRemoteOptions(
         type: "datastore.namespace.list",
         payload: {},
       },
+      DatastoreNamespaceListReplySchema,
     );
     const renderer = createNamespaceListRenderer(
       cliCtx.outputMode,

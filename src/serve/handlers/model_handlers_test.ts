@@ -23,7 +23,11 @@ import {
   assertGreater,
   assertStringIncludes,
 } from "@std/assert";
-import { disableOutputSummaries } from "../../infrastructure/persistence/path_test_helpers.ts";
+import {
+  disableOutputSummaries,
+  withMockedEnv,
+} from "../../infrastructure/persistence/path_test_helpers.ts";
+import { WorkspaceRegistryFileRepository } from "../../infrastructure/persistence/workspace_registry_file_repository.ts";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { stringify as stringifyYaml } from "@std/yaml";
 import { dirname, join } from "@std/path";
@@ -33,12 +37,14 @@ import {
   handleModelDelete,
   handleModelEdit,
   handleModelGet,
+  handleModelLifecycleHistory,
   handleModelMethodDescribe,
   handleModelMethodHistoryGet,
   handleModelMethodHistoryLogs,
   handleModelMethodHistorySearch,
   handleModelOutputGet,
   handleModelOutputSearch,
+  handleModelSearch,
   handleModelUsageSummary,
   redactWorkflowLinks,
 } from "./model_handlers.ts";
@@ -60,6 +66,7 @@ import { StepTask } from "../../domain/workflows/step_task.ts";
 import { ModelOutput } from "../../domain/models/model_output.ts";
 import type { ConnectionContext } from "./shared.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
+import { LifecycleDefinitionSchema } from "../../domain/models/lifecycle.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import {
   createDefinitionId,
@@ -168,6 +175,7 @@ function createEditCtx(
       approveRequiresExplicitGrant: false,
       signalRequiresExplicitGrant: false,
       tagRequiresExplicitGrant: false,
+      stepsRequireExplicitGrant: false,
     },
   } as ConnectionContext;
 }
@@ -1597,6 +1605,70 @@ Deno.test("redactWorkflowLinks: over many items, each keeps or drops its own lin
   );
 });
 
+function linkedItems(count: number, workflows: number) {
+  return Array.from({ length: count }, (_, i) => ({
+    id: `o${i}`,
+    definitionId: "d1",
+    type: "command/shell",
+    methodName: "execute",
+    status: "succeeded",
+    startedAt: "2026-01-01T00:00:00.000Z",
+    triggeredBy: "workflow" as const,
+    workflowId: `w${i % workflows}`,
+    workflowName: `workflow-${i % workflows}`,
+    workflowRunId: `r${i}`,
+    stepName: "s1",
+  }));
+}
+
+Deno.test("redactWorkflowLinks: decides distinct workflows concurrently, at most 8 at a time, each once", async () => {
+  const items = linkedItems(5_000, 20);
+  const asked: string[] = [];
+  let inFlight = 0;
+  let peak = 0;
+  const waiting: Array<() => void> = [];
+  const redaction = redactWorkflowLinks(items, false, (workflow) => {
+    asked.push(workflow.workflowId);
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    return new Promise<boolean>((resolve) => {
+      waiting.push(() => {
+        inFlight--;
+        resolve(workflow.workflowId !== "w1");
+      });
+    });
+  });
+  await waitFor(() => waiting.length === 8, "8 lookups in flight");
+  while (waiting.length > 0 || asked.length < 20) {
+    await waitFor(() => waiting.length > 0, "a lookup in flight");
+    waiting.shift()!();
+  }
+  await redaction;
+
+  assertEquals(peak, 8);
+  assertEquals(new Set(asked).size, 20);
+  assertEquals(asked.length, 20);
+  assertEquals(
+    items.every((item, i) =>
+      i % 20 === 1
+        ? item.workflowRunId === undefined
+        : item.workflowRunId === `r${i}`
+    ),
+    true,
+  );
+});
+
+Deno.test("redactWorkflowLinks: asks nothing when the server has no authorization", async () => {
+  const items = linkedItems(100, 5);
+  let asked = 0;
+  await redactWorkflowLinks(items, true, () => {
+    asked++;
+    return Promise.resolve(false);
+  });
+  assertEquals(asked, 0);
+  assertEquals(items.every((item, i) => item.workflowRunId === `r${i}`), true);
+});
+
 Deno.test("handleModelEdit: a rename without allowRename is refused and writes nothing", async () => {
   await withTempDir(async (dir) => {
     const repo = new YamlDefinitionRepository(dir, undefined, undefined, false);
@@ -2333,7 +2405,14 @@ Deno.test("handleModelUsageSummary: counts only what the principal may read, and
 Deno.test("handleModelUsageSummary: a warm read answers from the output summaries, with a window or without one", async () => {
   await withTempDir(async (dir) => {
     const definitionRepo = new YamlDefinitionRepository(dir);
-    const outputRepo = new YamlOutputRepository(dir);
+    const outputRepo = new YamlOutputRepository(
+      dir,
+      undefined,
+      undefined,
+      undefined,
+      // past the racy window, so the saved records get rows
+      () => Date.now() + 60_000,
+    );
     const model = await saveEditModel(definitionRepo, "readable");
     await saveUsageOutput(outputRepo, model, "execute", "2026-01-01T00:00:00Z");
     await saveUsageOutput(
@@ -4174,12 +4253,272 @@ Deno.test("handleModelOutputSearch: names and redacts links to many extension wo
       const linked = results.filter((row) => row.workflowId !== undefined);
       assertEquals(linked.map((row) => row.workflowName), ["readable-wf"]);
       assertEquals(extension.walks, 1);
+      const response = findSpan(spans, "swamp.diagnostic.response").attributes;
+      assertEquals(response["swamp.diagnostic.extension_workflow_walks"], 0);
       assertEquals(
-        findSpan(spans, "swamp.diagnostic.response").attributes[
-          "swamp.diagnostic.extension_workflow_walks"
-        ],
-        0,
+        response["swamp.diagnostic.workflows_decided"],
+        LINKED_EXTENSION_WORKFLOWS.length,
       );
+      assertEquals(
+        response["swamp.diagnostic.reply_bytes"],
+        new TextEncoder().encode(socket.sent[0] as string).byteLength,
+      );
+      for (const work of ["redact", "serialize", "send"]) {
+        assertEquals(
+          typeof response[`swamp.diagnostic.${work}_work_ms`],
+          "number",
+        );
+      }
     });
   });
+});
+
+Deno.test("handleModelSearch: filters by its query after the resource filter, and carries description, tags and the workspace name", async () => {
+  await withTempDir(async (dir) => {
+    const repoDir = await Deno.realPath(dir);
+    const configDir = join(repoDir, "config");
+    await new WorkspaceRegistryFileRepository(configDir).update((r) =>
+      r.register({
+        name: "infra",
+        path: repoDir,
+        createdAt: "2026-12-01T00:00:00.000Z",
+      })
+    );
+    const definitionRepo = new YamlDefinitionRepository(repoDir);
+    const web = Definition.create({
+      name: "readable-web",
+      description: "Serves the storefront",
+      globalArguments: {},
+      tags: { env: "prod" },
+    });
+    await definitionRepo.save(EDIT_TEST_TYPE, web);
+    await saveEditModel(definitionRepo, "readable-db", { env: "prod" });
+    await saveEditModel(definitionRepo, "hidden-web", { env: "prod" });
+    const ctx = usageSummaryCtx(
+      repoDir,
+      definitionRepo,
+      new YamlOutputRepository(repoDir),
+      new YamlWorkflowRepository(repoDir),
+      [grant({
+        actions: ["read"],
+        resource: { kind: "model", pattern: "readable-*" },
+      })],
+    );
+
+    const search = async (query: string) => {
+      const socket = createMockSocket();
+      await withMockedEnv(
+        { SWAMP_CONFIG_DIR: configDir },
+        () =>
+          handleModelSearch(
+            socket,
+            ctx,
+            "req-1",
+            new AbortController(),
+            EDITOR,
+            { query },
+          ),
+      );
+      const [response] = frames(socket);
+      assertEquals(response.type, "model.search");
+      return response.payload.data.results as Array<Record<string, unknown>>;
+    };
+
+    await withEditTestTypeRegistered(async () => {
+      assertEquals(await search("web storefront"), [{
+        id: web.id,
+        name: "readable-web",
+        type: EDIT_TEST_TYPE.normalized,
+        description: "Serves the storefront",
+        tags: { env: "prod" },
+        workspace: "infra",
+      }]);
+      assertEquals(
+        (await search("tag:env=prod workspace:infra")).map((r) => r.name)
+          .sort(),
+        ["readable-db", "readable-web"],
+      );
+      assertEquals(await search("workspace:other"), []);
+    });
+  });
+});
+
+Deno.test("handleModelSearch: warnings name no workspace from the host's registry beyond this repo's own", async () => {
+  await withTempDir(async (dir) => {
+    const repoDir = await Deno.realPath(dir);
+    const configDir = join(repoDir, "config");
+    await new WorkspaceRegistryFileRepository(configDir).update((r) => {
+      r.register({
+        name: "infra",
+        path: repoDir,
+        createdAt: "2026-12-01T00:00:00.000Z",
+      });
+      r.register({
+        name: "secret-project",
+        path: join(repoDir, "elsewhere"),
+        createdAt: "2026-12-01T00:00:00.000Z",
+      });
+    });
+    const definitionRepo = new YamlDefinitionRepository(repoDir);
+    const ctx = usageSummaryCtx(
+      repoDir,
+      definitionRepo,
+      new YamlOutputRepository(repoDir),
+      new YamlWorkflowRepository(repoDir),
+      [grant({ actions: ["read"], resource: { kind: "model", pattern: "*" } })],
+    );
+    const socket = createMockSocket();
+    await withMockedEnv(
+      { SWAMP_CONFIG_DIR: configDir },
+      () =>
+        handleModelSearch(
+          socket,
+          ctx,
+          "req-1",
+          new AbortController(),
+          EDITOR,
+          { query: "workspace:secret-projct" },
+        ),
+    );
+    const [response] = frames(socket);
+    assertEquals(response.payload.data.warnings, [{
+      code: "workspace_not_searched",
+      workspace: "secret-projct",
+      scope: "current_repo",
+      currentWorkspace: "infra",
+    }]);
+    assertEquals(JSON.stringify(response).includes("secret-project"), false);
+  });
+});
+
+Deno.test("handleModelGet: withLifecycleGraph returns the applying lifecycle's graph, and without it none", async () => {
+  const type = ModelType.create(
+    `@test/graph-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  modelRegistry.register({
+    type,
+    version: "2026.12.17.1",
+    methods: {},
+    lifecycle: LifecycleDefinitionSchema.parse({
+      states: ["open", "closed"],
+      final: ["closed"],
+      transitions: { close: { from: ["open"], to: "closed" } },
+    }),
+  });
+  try {
+    await withTempDir(async (dir) => {
+      const definitionRepo = new YamlDefinitionRepository(dir);
+      await definitionRepo.save(
+        type,
+        Definition.create({ name: "graphed", globalArguments: {} }),
+      );
+      const base = createEditCtx(dir, definitionRepo);
+      const ctx: ConnectionContext = {
+        ...base,
+        repoContext: {
+          ...base.repoContext,
+          unifiedDataRepo: {
+            getContent: () => Promise.resolve(null),
+            getLatestVersionSync: () => null,
+          },
+        } as unknown as ConnectionContext["repoContext"],
+      };
+      const get = async (withLifecycleGraph?: boolean) => {
+        const socket = createMockSocket();
+        await handleModelGet(
+          socket,
+          ctx,
+          "req",
+          {
+            modelIdOrName: "graphed",
+            ...(withLifecycleGraph === undefined ? {} : { withLifecycleGraph }),
+          },
+          new AbortController(),
+          EDITOR,
+        );
+        return frames(socket)[0] as {
+          payload?: { data?: { lifecycle?: Record<string, unknown> } };
+        };
+      };
+      const plain = (await get()).payload?.data?.lifecycle;
+      assertEquals(plain?.state, "open");
+      assertEquals("graph" in (plain ?? {}), false);
+      assertEquals(
+        "graph" in ((await get(false)).payload?.data?.lifecycle ?? {}),
+        false,
+      );
+      const graph = (await get(true)).payload?.data?.lifecycle?.graph as
+        | { states: string[]; transitions: unknown[] }
+        | undefined;
+      assertEquals(graph?.states, ["open", "closed"]);
+      assertEquals(graph?.transitions, [
+        { method: "close", from: ["open"], to: "closed" },
+      ]);
+    });
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("handleModelLifecycleHistory: authorized as the behavior's data, so read on the model alone is refused", async () => {
+  const type = ModelType.create(
+    `@test/history-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  modelRegistry.register({
+    type,
+    version: "2026.12.17.1",
+    methods: {},
+    lifecycle: LifecycleDefinitionSchema.parse({
+      states: ["open", "closed"],
+      final: ["closed"],
+      transitions: { close: { from: ["open"], to: "closed" } },
+    }),
+  });
+  try {
+    await withTempDir(async (dir) => {
+      const definitionRepo = new YamlDefinitionRepository(dir);
+      await definitionRepo.save(
+        type,
+        Definition.create({ name: "tracked", globalArguments: {} }),
+      );
+      const withRepo = (c: ConnectionContext): ConnectionContext => ({
+        ...c,
+        repoContext: {
+          ...c.repoContext,
+          unifiedDataRepo: {
+            listVersions: () => Promise.resolve([]),
+            getContent: () => Promise.resolve(null),
+          },
+        } as unknown as ConnectionContext["repoContext"],
+      });
+      const history = async (c: ConnectionContext) => {
+        const socket = createMockSocket();
+        await handleModelLifecycleHistory(
+          socket,
+          withRepo(c),
+          "req",
+          { modelIdOrName: "tracked", limit: 10 },
+          new AbortController(),
+          EDITOR,
+        );
+        return frames(socket)[0];
+      };
+      const modelOnly = createPolicyEditCtx(dir, definitionRepo, [
+        grant({ actions: ["read"], resource: { kind: "model", pattern: "*" } }),
+      ]);
+      const dataReader = createPolicyEditCtx(dir, definitionRepo, [
+        grant({ actions: ["read"], resource: { kind: "data", pattern: "*" } }),
+      ]);
+      assertEquals((await history(modelOnly)).error?.code, "unauthorized");
+      const answered = await history(dataReader);
+      assertEquals(answered.type, "model.lifecycle.history");
+      assertEquals(
+        (answered as { payload?: { data?: { records?: unknown[] } } }).payload
+          ?.data?.records,
+        [],
+      );
+    });
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
 });

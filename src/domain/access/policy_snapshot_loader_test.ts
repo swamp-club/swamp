@@ -50,17 +50,20 @@ import type { ModelType } from "../models/model_type.ts";
 import {
   conditionReferencesField,
   createConditionEvaluator,
+  POLICY_BUILD_SPAN,
   PolicySnapshotLoader,
   retainedUnreadableGrant,
   withoutAllowsToGroups,
 } from "./policy_snapshot_loader.ts";
 import { UnreadableAccessRecordsError } from "./unreadable_access_records.ts";
+import type { PolicyRelease } from "./policy_release.ts";
 import { MissingConditionFieldError } from "./condition_fields.ts";
 import { UserError } from "../errors.ts";
 import type { PrincipalContext } from "./principal_context.ts";
 import { withDiagnosticArea } from "../diagnostics/diagnostic_phase.ts";
 import {
   diagnosticPhases,
+  withCapturedSpans,
   withObservedSpans,
 } from "../../infrastructure/tracing/span_test_helpers.ts";
 import { waitFor } from "@swamp-club/swamp-testing";
@@ -644,6 +647,7 @@ Deno.test("PolicySnapshotLoader.decisionService: defaults to run implying approv
     groups: [],
     client: undefined,
     delegation: undefined,
+    agent: undefined,
   };
   const resource = { kind: "workflow" as const, name: "deploy", fields: {} };
   assertEquals(loader.decisionService.runImpliesApprove, true);
@@ -676,6 +680,7 @@ Deno.test("PolicySnapshotLoader.decisionService: keeps runImpliesApprove false a
     groups: [],
     client: undefined,
     delegation: undefined,
+    agent: undefined,
   };
   const resource = { kind: "workflow" as const, name: "deploy", fields: {} };
 
@@ -777,6 +782,7 @@ Deno.test("PolicySnapshotLoader.setDecisionOptions: the next decision uses the n
     groups: [],
     client: undefined,
     delegation: undefined,
+    agent: undefined,
   };
   const resource = { kind: "workflow" as const, name: "deploy", fields: {} };
   try {
@@ -2227,4 +2233,263 @@ Deno.test("PolicySnapshotLoader.load: a record the listing could not read is lis
     assertEquals(build.attributes["swamp.diagnostic.records_read"], 1);
     assertEquals(build.attributes["swamp.diagnostic.unreadable"], 1);
   });
+});
+
+Deno.test("PolicySnapshotLoader.onBuilt: told the enforced policy after every build, revoked grants left out", async () => {
+  const active = makeGrant({ state: "active" });
+  const dataRepo = createMockDataRepo(
+    [
+      { attrs: active, modelId: "g1", dataName: "grant-main" },
+      {
+        attrs: makeGrant({ state: "revoked" }),
+        modelId: "g2",
+        dataName: "grant-main",
+      },
+    ],
+    [{
+      attrs: makeGroup("devs", ["adam"]),
+      modelId: "grp1",
+      dataName: "group-main",
+    }],
+  );
+  const loader = new PolicySnapshotLoader(dataRepo, new EventBus(), "manual", {
+    runImpliesApprove: false,
+  });
+  const told: PolicyRelease[] = [];
+  loader.onBuilt((release) => told.push(release));
+  await loader.load();
+  await loader.load();
+  assertEquals(told.length, 2);
+  assertEquals(told[0].grants.map((grant) => grant.id), [active.id]);
+  assertEquals(told[0].groups.map((group) => group.name), ["devs"]);
+  assertEquals(told[0].knownGrants.size, 2);
+  assertEquals(told[0].decisions, {
+    runImpliesApprove: false,
+    runImpliesSignal: true,
+    writeImpliesTag: true,
+  });
+  assertEquals(told[0].digest(), told[1].digest());
+  loader.setDecisionOptions({ writeImpliesTag: false });
+  assertEquals(told.length, 3);
+  assertEquals(told[2].decisions.writeImpliesTag, false);
+  await loader.dispose();
+});
+
+Deno.test("PolicySnapshotLoader.applyRelease: enforces the leader's policy, not the latest data, and seeds what a later build keeps", async () => {
+  const held = makeGrant({ subject: { kind: "user", name: "eve" } });
+  const released = makeGrant();
+  const dataRepo = createMockDataRepo(
+    [
+      { attrs: released, modelId: "g1", dataName: "grant-main" },
+      { attrs: held, modelId: "g2", dataName: "grant-main" },
+    ],
+    [],
+  );
+  const leader = new PolicySnapshotLoader(
+    createMockDataRepo(
+      [{ attrs: released, modelId: "g1", dataName: "grant-main" }],
+      [],
+    ),
+    new EventBus(),
+    "manual",
+  );
+  await leader.load();
+  const follower = new PolicySnapshotLoader(dataRepo, new EventBus(), "manual");
+  await follower.applyRelease(leader.release());
+  assertEquals(follower.snapshot.grantsForSubjects(["user:eve"]).length, 0);
+  assertEquals(follower.snapshot.grantsForSubjects(["user:adam"]).length, 1);
+  assertEquals(follower.release().digest(), leader.release().digest());
+  // its own build afterwards is a whole one: the release seeded it as built
+  await follower.load();
+  assertEquals(follower.snapshot.grantsForSubjects(["user:eve"]).length, 1);
+  await leader.dispose();
+  await follower.dispose();
+});
+
+Deno.test("PolicySnapshotLoader: a promoted follower's first build enforces the latest grants and its own decision settings, not the old leader's release", async () => {
+  const held = makeGrant({ subject: { kind: "user", name: "eve" } });
+  const released = makeGrant();
+  const oldLeader = new PolicySnapshotLoader(
+    createMockDataRepo(
+      [{ attrs: released, modelId: "g1", dataName: "grant-main" }],
+      [],
+    ),
+    new EventBus(),
+    "manual",
+    { writeImpliesTag: false },
+  );
+  await oldLeader.load();
+  const promoted = new PolicySnapshotLoader(
+    createMockDataRepo(
+      [
+        { attrs: released, modelId: "g1", dataName: "grant-main" },
+        { attrs: held, modelId: "g2", dataName: "grant-main" },
+      ],
+      [],
+    ),
+    new EventBus(),
+    "manual",
+    { writeImpliesTag: true },
+  );
+  const told: PolicyRelease[] = [];
+  promoted.onBuilt((release) => told.push(release));
+  await promoted.applyRelease(oldLeader.release());
+  assertEquals(promoted.release().decisions.writeImpliesTag, false);
+  assertEquals(promoted.snapshot.grantsForSubjects(["user:eve"]).length, 0);
+  await promoted.load();
+  assertEquals(promoted.snapshot.grantsForSubjects(["user:eve"]).length, 1);
+  assertEquals(told.at(-1)?.decisions.writeImpliesTag, true);
+  assertEquals(told.at(-1)?.grants.length, 2);
+  await oldLeader.dispose();
+  await promoted.dispose();
+});
+
+Deno.test("PolicySnapshotLoader.narrowRelease: with no new release, a revoke applies at once and a new allow waits", async () => {
+  const kept = makeGrant();
+  const revoked = makeGrant({ subject: { kind: "user", name: "eve" } });
+  const added = makeGrant({ subject: { kind: "user", name: "mallory" } });
+  const leader = new PolicySnapshotLoader(
+    createMockDataRepo([
+      { attrs: kept, modelId: "g1", dataName: "grant-main" },
+      { attrs: revoked, modelId: "g2", dataName: "grant-main" },
+    ], []),
+    new EventBus(),
+    "manual",
+  );
+  await leader.load();
+  const follower = new PolicySnapshotLoader(
+    createMockDataRepo([
+      { attrs: kept, modelId: "g1", dataName: "grant-main" },
+      {
+        attrs: { ...revoked, state: "revoked" },
+        modelId: "g2",
+        dataName: "grant-main",
+      },
+      { attrs: added, modelId: "g3", dataName: "grant-main" },
+    ], []),
+    new EventBus(),
+    "manual",
+  );
+  const told: PolicyRelease[] = [];
+  follower.onBuilt((release) => told.push(release));
+  await follower.applyRelease(leader.release());
+  assertEquals(follower.snapshot.grantsForSubjects(["user:eve"]).length, 1);
+  await follower.narrowRelease();
+  assertEquals(follower.snapshot.grantsForSubjects(["user:eve"]).length, 0);
+  assertEquals(follower.snapshot.grantsForSubjects(["user:mallory"]).length, 0);
+  assertEquals(follower.snapshot.grantsForSubjects(["user:adam"]).length, 1);
+  assertEquals(told, []);
+  await leader.dispose();
+  await follower.dispose();
+});
+
+Deno.test("PolicySnapshotLoader: every build, narrow and applied release records its kind, queue wait, reads and compile", async () => {
+  await withCapturedSpans(async (spans) => {
+    const loader = new PolicySnapshotLoader(
+      accessDataRepo(),
+      new EventBus(),
+      "manual",
+    );
+    try {
+      await loader.load();
+      await loader.applyRelease(loader.release());
+      await loader.narrowRelease();
+    } finally {
+      await loader.dispose();
+    }
+    const builds = spans.filter((s) => s.name === POLICY_BUILD_SPAN);
+    assertEquals(
+      builds.map((s) => s.attributes["swamp.access.policy.kind"]),
+      ["load", "apply", "narrow"],
+    );
+    for (const build of builds) {
+      for (
+        const key of [
+          "swamp.access.policy.queue_wait_ms",
+          "swamp.access.policy.read_ms",
+          "swamp.access.policy.compile_ms",
+        ]
+      ) {
+        assertEquals(typeof build.attributes[key], "number", key);
+      }
+      assertEquals(build.attributes["swamp.access.policy.grant_count"], 2);
+      assertEquals(build.attributes["swamp.access.policy.group_count"], 1);
+    }
+  });
+});
+
+Deno.test("PolicySnapshotLoader.holdRebuilds: an access event during the hold builds nothing until load, which builds once and covers it", async () => {
+  const { dataRepo, grantReads } = countingGrantRepo();
+  const eventBus = new EventBus();
+  const loader = new PolicySnapshotLoader(dataRepo, eventBus, "auto");
+  const offers: number[] = [];
+  loader.onBuilt(() => offers.push(grantReads()));
+  try {
+    await loader.load();
+    const hold = loader.holdRebuilds();
+    await eventBus.publish(createModelUpdated("swamp/grant", "g1", "g"));
+    // past the rebuild's 500 ms debounce, as the event-driven tests wait
+    await delay(700);
+    assertEquals(grantReads(), 1, "no build while the hold lasts");
+    assertEquals(offers, [1]);
+    await hold.load();
+    assertEquals(grantReads(), 2);
+    await delay(700);
+    assertEquals(grantReads(), 2, "the held event was covered by the load");
+    hold.cancel();
+    await delay(700);
+    assertEquals(grantReads(), 2);
+    assertEquals(offers, [1, 2]);
+  } finally {
+    await loader.dispose();
+  }
+});
+
+Deno.test("PolicySnapshotLoader.holdRebuilds: a failed load leaves the held rebuild to run", async () => {
+  let reads = 0;
+  let failNext = false;
+  const dataRepo = {
+    findAllForType(type: ModelType) {
+      if (type.normalized !== GRANT_MODEL_TYPE.normalized) {
+        return Promise.resolve([]);
+      }
+      reads++;
+      if (failNext) {
+        failNext = false;
+        return Promise.reject(new Error("the store is busy"));
+      }
+      return Promise.resolve([]);
+    },
+    getContent() {
+      return Promise.resolve(null);
+    },
+  } as unknown as UnifiedDataRepository;
+  const eventBus = new EventBus();
+  const loader = new PolicySnapshotLoader(dataRepo, eventBus, "auto");
+  try {
+    await loader.load();
+    const hold = loader.holdRebuilds();
+    await eventBus.publish(createModelUpdated("swamp/grant", "g1", "g"));
+    failNext = true;
+    await assertRejects(() => hold.load());
+    assertEquals(reads, 2);
+    await waitFor(() => reads >= 3, "the held rebuild");
+  } finally {
+    await loader.dispose();
+  }
+});
+
+Deno.test("PolicySnapshotLoader.holdRebuilds: a hold cancelled with an event held rebuilds as the event would have", async () => {
+  const { dataRepo, grantReads } = countingGrantRepo();
+  const eventBus = new EventBus();
+  const loader = new PolicySnapshotLoader(dataRepo, eventBus, "auto");
+  try {
+    await loader.load();
+    const hold = loader.holdRebuilds();
+    await eventBus.publish(createModelUpdated("swamp/grant", "g1", "g"));
+    hold.cancel();
+    await waitFor(() => grantReads() >= 2, "the held rebuild");
+  } finally {
+    await loader.dispose();
+  }
 });

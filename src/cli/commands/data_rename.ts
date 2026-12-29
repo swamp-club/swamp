@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DataRenameReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import {
@@ -35,13 +36,17 @@ import {
   libSwampContextForRepo,
   requireInitializedRepoUnlocked,
 } from "../repo_context.ts";
-import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
 import {
   requestServerResponse,
+  requireDataModelType,
   resolveServerTokenFromOptions,
   resolveServeUrl,
   withRemoteOptions,
 } from "../remote_run.ts";
+import {
+  findOwnerToLock,
+  refuseIgnoredBehaviorType,
+} from "../behavior_type_option.ts";
 import type { DataRenameResponse } from "../../serve/protocol.ts";
 import { UserError } from "../../domain/errors.ts";
 import { runCommandInRootUnit } from "../command_root_unit.ts";
@@ -49,7 +54,15 @@ import { runCommandInRootUnit } from "../command_root_unit.ts";
 export const dataRenameCommand = withRemoteOptions(
   new Command()
     .name("rename")
-    .description("Rename a data instance with backwards-compatible forwarding")
+    .description(
+      `Rename a data instance with backwards-compatible forwarding
+
+Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes this command reports (match on "code", not the message):
+
+    lifecycle_reserved  The data is a behavior's lifecycle record, which swamp keeps
+    validation_failed   Behaviors of several types share the name (pass --behavior-type), --behavior-type is not a type, or the old and new names are the same
+    not_found           No behavior of that name (and type) exists`,
+    )
     .example(
       "Rename with forwarding",
       "swamp data rename my-server old-name new-name",
@@ -68,6 +81,10 @@ export const dataRenameCommand = withRemoteOptions(
     .option(
       "--behavior, --model <behavior:string>",
       "Behavior name or ID (alternative to positional argument; --model is the kept legacy spelling)",
+    )
+    .option(
+      "--behavior-type <type:string>",
+      "Act on the behavior of this type, when behaviors of several types share the name",
     )
     .option(
       "--name <name:string>",
@@ -107,6 +124,9 @@ export const dataRenameCommand = withRemoteOptions(
         server,
         options,
       );
+      if (options.behaviorType !== undefined) {
+        await requireDataModelType({ server, token });
+      }
       const response = await requestServerResponse<DataRenameResponse>(
         { server, token },
         {
@@ -115,8 +135,15 @@ export const dataRenameCommand = withRemoteOptions(
             modelIdOrName: modelIdOrName!,
             oldName: oldName!,
             newName: newName!,
+            modelType: options.behaviorType as string | undefined,
           },
         },
+        DataRenameReplySchema,
+      );
+      refuseIgnoredBehaviorType(
+        options.behaviorType as string | undefined,
+        response.data as { modelType?: string; modelName?: string },
+        { wrote: true },
       );
       const renderer = createDataRenameRenderer(cliCtx.outputMode);
       await consumeStream(
@@ -142,13 +169,11 @@ export const dataRenameCommand = withRemoteOptions(
       outputMode: cliCtx.outputMode,
     });
 
-    const preResult = await findDefinitionByIdOrName(
+    const preResult = await findOwnerToLock(
       repoContext.definitionRepo,
       modelIdOrName,
+      options.behaviorType as string | undefined,
     );
-    if (!preResult) {
-      throw new UserError(`Behavior not found: ${modelIdOrName}`);
-    }
 
     const lockResult = await acquireModelLocks(
       datastoreConfig,
@@ -189,10 +214,16 @@ export const dataRenameCommand = withRemoteOptions(
           datastoreResolver,
           repoContext.unifiedDataRepo,
           repoContext.definitionRepo,
+          { sameNameCatalog: repoContext.catalogStore },
         );
         const renderer = createDataRenameRenderer(cliCtx.outputMode);
         await consumeStream(
-          dataRename(ctx, deps, { modelIdOrName, oldName, newName }),
+          dataRename(ctx, deps, {
+            modelIdOrName,
+            oldName,
+            newName,
+            modelType: options.behaviorType as string | undefined,
+          }),
           renderer.handlers(),
         );
 

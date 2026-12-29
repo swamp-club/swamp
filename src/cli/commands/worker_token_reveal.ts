@@ -25,7 +25,6 @@ import {
 } from "../context.ts";
 import { requireInitializedRepoUnlocked } from "../repo_context.ts";
 import { UserError } from "../../domain/errors.ts";
-import { isCustomDatastoreConfig } from "../../domain/datastore/datastore_config.ts";
 import { consumeStream, withDefaults } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import {
@@ -46,6 +45,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkerTokenRevealResponse } from "../../serve/protocol.ts";
+import { WorkerTokenRevealReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -101,6 +101,7 @@ rotation printed when its output was lost, rather than rotating again.`,
       "revealing a worker token",
       { server, token },
       { type: "worker.token.reveal", payload: { name } },
+      WorkerTokenRevealReplySchema,
     );
     renderWorkerTokenReveal(
       response.data as unknown as WorkerTokenRevealData,
@@ -115,17 +116,14 @@ rotation printed when its output was lost, rather than rotating again.`,
       outputMode: cliCtx.outputMode,
     });
 
-  const namespace = isCustomDatastoreConfig(datastoreConfig)
-    ? datastoreConfig.namespace
-    : undefined;
-
   await initializeControlPlaneVaultForCli(repoDir, syncService, {
-    namespace,
+    datastoreConfig,
     catalogInvalidate: () => repoContext.catalogStore.invalidate(),
   });
 
   const deps = createWorkerTokenRevealDeps(
     repoContext.dataQueryService,
+    repoContext.unifiedDataRepo.namespace,
     await VaultService.fromRepository(repoDir, { vaultsDir }),
   );
 

@@ -71,6 +71,7 @@ dependencies:
 | `platforms`       | No       | OS/architecture hints (e.g. `darwin-aarch64`, `linux-x86_64`)                                                                                                        |
 | `labels`          | No       | Categorization labels (e.g. `aws`, `kubernetes`, `security`)                                                                                                         |
 | `dependencies`    | No       | Other extensions this one depends on                                                                                                                                 |
+| `minSwampVersion` | No       | Oldest swamp release that may install it (`YYYYMMDD.HHMMSS.PATCH`); an older swamp refuses it. Only what you set: push never adds or changes it.                     |
 
 *At least one of `behaviors` (or `models`), `workflows`, `vaults`, `datastores`,
 `reports`, `skills`, or `apps` must be present with entries.
@@ -91,8 +92,8 @@ refused without one. Each of these earns one quality point:
   canonical case, joined with `AND`/`OR`, `WITH` an SPDX exception, and
   parentheses (`has-license`, "License declared").
 - A non-empty `LICENSE`, `LICENSE.md` or `LICENSE.txt` listed in
-  `additionalFiles:` as a bare file name (`license-file`, "LICENSE file
-  included").
+  `additionalFiles:`, at the top level or nested such as `jenkins/LICENSE`
+  (`license-file`, "LICENSE file included").
 
 Only SPDX identifiers count. A malformed expression, an id not on the SPDX
 License List, a deprecated id (`GPL-2.0`, a trailing `+`), or any `LicenseRef-`
@@ -356,14 +357,14 @@ files. Two distinct constraints make this the right form:
   `node:` or URL specifier, pinned to the exact version the bundle holds. In a
   `package.json` project, it writes `npm:<name>@<installed version>` for each
   bare import of a registry dependency installed in `node_modules/` (the version
-  the bundle inlines). Any other bare import ships as written and fails at score
-  time: `deno doc --json` cannot find the bare name and the command throws
-  before factor scoring begins.
-- **Zod externalization.** Zod is the sole import that is NOT inlined into the
-  published bundle. The extension must share swamp's zod instance so schema
-  `instanceof` checks work across the module boundary — that is why zod in
-  particular is called out as the canonical inline form, not merely a
-  consequence of hermeticity.
+  the bundle inlines). Any other bare import ships as written, unresolvable by
+  anything reading the published source, and raises the `bare-specifiers`
+  warning.
+- **Zod externalization.** Zod 4 is the sole import that is NOT inlined into the
+  published bundle (a zod 3 import is bundled). The extension must share swamp's
+  zod instance so schema `instanceof` checks work across the module boundary —
+  that is why zod in particular is called out as the canonical inline form, not
+  merely a consequence of hermeticity.
 
 Other Deno-compatible imports (`npm:`, `jsr:`, `https://`) are inlined into the
 bundle by the swamp packager. A `deno.json` that maps zod to any 4.x version or
@@ -373,15 +374,15 @@ it bundled. `swamp extension quality` and `swamp extension push` report the same
 `bare-specifiers` warning for each bare import that ships as written; fix it by
 adding an imports entry for the name to the Deno config, declaring and
 installing it as a `package.json` dependency, or writing the specifier inline.
-Quality still prints the rubric but fails, because the registry cannot resolve
-the import and would score the documentation factors 0; push warns. A push also
-fails when an import-map target it would write holds a quote, backslash,
-backtick, line break or `${`. The finding cannot be accepted. Swamp's lint never
-applies Deno's `no-import-prefix` rule, so a `deno.json` needs no exclude for
-the `npm:`/`jsr:` form.
+Quality still prints the rubric but fails, because nothing reading the published
+source can resolve the import; push warns. A push also fails when an import-map
+target it would write holds a quote, backslash, backtick, line break or `${`.
+The finding cannot be accepted. Swamp's lint never applies Deno's
+`no-import-prefix` rule, so a `deno.json` needs no exclude for the `npm:`/`jsr:`
+form.
 
-- All imports must be static top-level imports — dynamic `import()` calls are
-  rejected during push
+- All imports must be static top-level imports. Push refuses any dynamic
+  `import()`, in a `.ts` or a `.js` module, whatever it imports
 - Commit a lock or pin exact versions. Push ships every `npm:` and `jsr:` import
   pinned exact either way (see "Dependency inputs and what ships"), but without
   a lock a range resolves to the registry's newest match at push time, so the
@@ -425,6 +426,19 @@ examples and helper script details.
   object instead). A behavior that misses this still installs and runs, but
   `extension search --content-type models` and `extension info` do not list it;
   push and `extension quality` report it as `uncatalogued-model`.
+- The listing reads each method from source text: inline in `methods`, a `const`
+  object, or a member of an object literal a function returns
+  (`snapshotVm: SNAPSHOTS.snapshot` after
+  `const SNAPSHOTS = snapshotMethods("qemu")`). The `const` or function can be
+  in another file of the extension, imported by name with a relative path. A
+  method wrapped in a call, or imported from a package, as a default or through
+  `import *`, is listed by name only, without description or arguments, and a
+  spread or `methods` value that push cannot read adds none of its methods; push
+  and `extension quality` report either as `partial-method-listing`.
+- Arguments are read the same way: inline, from a `const` schema, or spread in
+  with `...Base.shape`. An argument whose schema a function returns is listed by
+  name without a type, and an `arguments` object a function returns lists none;
+  both are reported as `partial-method-listing`.
 
 ## Examples
 
@@ -608,24 +622,33 @@ too. A real drift finding has no `cause`. None of these block the push.
 ### Dependency inputs and what ships
 
 Push accepts what Deno resolves and ships one form: every `npm:` and `jsr:`
-import in the archive's source (static, side-effect, dynamic and type imports,
-re-exports and import-map targets) names the exact version its bundle holds,
-`npm:ms@2.1.3` or `jsr:@std/assert@1.0.19/equals`. The version comes from the
-same `deno info` graph the bundle is built from. zod, which the host provides,
-ships as written. An import the graph cannot resolve fails the push, so a range
-never ships.
+import in the archive's source (static, side-effect and type imports, re-exports
+and import-map targets; a dynamic `import()` is refused, see "Import Rules")
+names the exact version its bundle holds, `npm:ms@2.1.3` or
+`jsr:@std/assert@1.0.19/equals`. The version comes from the same `deno info`
+graph the bundle is built from. swamp provides zod 4 to every extension, so an
+`npm:zod` import is neither pinned nor audited and ships as written; a zod 3
+import is bundled instead (see "Import Rules"). An import the graph cannot
+resolve fails the push, so a range never ships.
 
-| Input                                                        | What ships                                                                       |
-| ------------------------------------------------------------ | -------------------------------------------------------------------------------- |
-| exact `npm:` / `jsr:`                                        | as written                                                                       |
-| range, npm dist-tag or unpinned, with a lock                 | the locked version (push bundles `--frozen`)                                     |
-| the same, with no lock                                       | the registry's newest match today, with a `loose-specifier` warning              |
-| `deno.json` / `deno.jsonc` `imports`, `importMap`, scopes    | the exact target Deno resolves for that module                                   |
-| workspace member                                             | resolved under the member's config, against the workspace root's lock            |
-| `package.json` + `node_modules/`                             | the installed version                                                            |
-| `deno.json` + `package.json`                                 | the installed copy: one graph read, so bundle, shipped specifier and audit agree |
-| JSR dist-tag (`jsr:@std/assert@latest`)                      | refused before bundling: JSR has no dist-tags; drop the tag or pin a version     |
-| URL import, git, `package.json` `file:`/`link:`/`workspace:` | as today; the bundle inlines it and the record lists it under `unaudited`        |
+| Input                                                     | What ships                                                                       |
+| --------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| exact `npm:` / `jsr:`                                     | as written                                                                       |
+| range, npm dist-tag or unpinned, with a lock              | the locked version (push bundles `--frozen`)                                     |
+| the same, with no lock                                    | the registry's newest match today, with a `loose-specifier` warning              |
+| `deno.json` / `deno.jsonc` `imports`, `importMap`, scopes | the exact target Deno resolves for that module                                   |
+| workspace member                                          | resolved under the member's config, against the workspace root's lock            |
+| `package.json` + `node_modules/`                          | the installed version                                                            |
+| `deno.json` + `package.json`                              | the installed copy: one graph read, so bundle, shipped specifier and audit agree |
+| JSR dist-tag (`jsr:@std/assert@latest`)                   | refused before bundling: JSR has no dist-tags; drop the tag or pin a version     |
+| range Deno cannot load (`npm:ms@>=1.0.0`, `^1 \|\| ^2`)   | refused, naming the range; use an exact, caret, tilde or x-range version         |
+| URL import (`https://...`)                                | inlined; the record lists it under `unaudited` in every project                  |
+| `package.json` git, `file:`, `link:`, `workspace:`        | inlined; listed under `unaudited` only with no `deno.json`                       |
+
+Git code is found only through a `package.json` git spec; Deno has no git
+import. With a `deno.json` beside the `package.json`, push is in Deno-config
+mode and a non-registry `package.json` dependency reached through it is inlined
+with no `unaudited` entry, so it scores as if it were audited.
 
 - **Locks.** A non-exact spec costs the `loose-specifier` point only when no
   valid lock fixed its version; the warning reads
@@ -788,12 +811,16 @@ swamp extension push manifest.yaml --repo-dir /path/to/repo --json
    replacement is added to the review warnings, prompting the user to confirm
    before push. It cannot be accepted. An `uncatalogued-model` warning is added
    the same way for each behavior entry point the registry catalog would leave
-   out (see "How Content Maps to Manifest"). A `registry-listing-limit` warning
-   is added for each list over a registry listing limit (more than 50 behaviors,
-   50 methods per behavior, 30 arguments per method, and so on): the registry
-   discards the whole listing on any breach, so the published page can list
-   nothing. A `behavior-spelling` warning is added once when the extension uses
-   the behavior spelling (see "Warnings (prompted)").
+   out (see "How Content Maps to Manifest"), and a `partial-method-listing`
+   warning for each one whose listing names a method without its definition,
+   leaves out a spread, or is missing an argument's type or description; that
+   one is listed as non-blocking and never asks to confirm, because the methods
+   still install and run. A `registry-listing-limit` warning is added for each
+   list over a registry listing limit (more than 50 behaviors, 50 methods per
+   behavior, 30 arguments per method, and so on): the registry discards the
+   whole listing on any breach, so the published page can list nothing. A
+   `behavior-spelling` warning is added once when the extension uses the
+   behavior spelling (see "Warnings (prompted)").
 9. **Bundle TypeScript** — compiles each entry point (behaviors, vaults,
    datastores) to standalone JS. Include files are not bundled. If a `deno.json`
    is present, the import map governs dependency resolution.
@@ -845,6 +872,8 @@ swamp extension fmt manifest.yaml --repo-dir /path/to/repo --json
 `swamp extension push` automatically runs the equivalent of `--check` before
 uploading. If formatting or lint issues are detected, the push is blocked with a
 message directing you to run `swamp extension fmt <manifest-path>` to fix them.
+A dynamic `import()` blocks it too, but `fmt` cannot fix that: the message says
+to replace each one with a static top-level import.
 
 ## Safety Rules
 
@@ -887,6 +916,7 @@ One finding per offending line, so each can be accepted on its own.
 | `base64-run`            | A line with a run of 100+ base64 characters                         |
 | `ipv4-address-literals` | An IPv4 literal in `.md` or `.txt` outside the documentation ranges |
 | `secret-unsafe-docs`    | Docs that put a secret in plaintext or use vault syntax swamp lacks |
+| `unscoped-data-query`   | A literal `queryData` predicate on `modelType` and `name`, no spec  |
 
 `secret-unsafe-docs` reads the packaged Markdown, the manifest `description` and
 describe strings. It flags `vault://`, `<vault:`, `{{ vault ... }}` and
@@ -897,27 +927,39 @@ Each unaccepted finding costs the `secret-safe-docs` rubric point. Fix the docs
 to use `swamp vault put <vault> <key>` (it prompts) and
 `${{ vault.get(<vault>, <key>) }}`.
 
+`unscoped-data-query` flags a `queryData` call whose string or template literal
+predicate picks records by `modelType` and `name` without `specName`; it returns
+another spec's records once a second spec of the type writes the same data name.
+It warns without moving the score, and push shows it without asking to continue.
+Add `specName == "<spec>"` to the predicate, or accept the call if it means to
+read every spec.
+
 The review rules (`credentials-sensitive-field`, `schema-strictness`,
 `testing-completeness`), the extension-scoped `bare-specifiers` and
 `behavior-spelling` and `registry-listing-limit` findings and the file-scoped
-`uncatalogued-model` finding are warnings too. `bare-specifiers` cannot be
-accepted: the registry cannot score the extension however it is justified, and
-the fix is to write each import's `npm:`/`jsr:` target. `uncatalogued-model`
-cannot be accepted either: it names a behavior entry point the registry catalog
-would not list (a type-annotated or non-object export, or no string-literal
-`type` or `version` in it), and the fix is to write those literals in a plain
-`export const behavior = { ... }` object. `registry-listing-limit` cannot be
-accepted in source or `quality.yaml`, only waived per push with `--yes` or
-`--force`: the extension still installs and runs, but its registry page can list
-no behaviors, methods or arguments. The fix is to split the extension, for
-example one extension per API domain. `behavior-spelling` can be accepted
-(`--yes`, or a `quality.yaml` entry with no `file`): swamp clients and workers
-older than the release that added the behavior spelling cannot load the
-extension. Keep the model spelling when older clients or workers must install
-it. `testing-completeness` reports once per extension when more than one entry
-point has no sibling `_test.ts`, naming the files. The
-`adversarial-review-report` family is evidence, not a lint, and has no
-acceptance form.
+`uncatalogued-model` and `partial-method-listing` findings are warnings too.
+`bare-specifiers` cannot be accepted: the registry cannot score the extension
+however it is justified, and the fix is to write each import's `npm:`/`jsr:`
+target. `uncatalogued-model` cannot be accepted either: it names a behavior
+entry point the registry catalog would not list (a type-annotated or non-object
+export, or no string-literal `type` or `version` in it), and the fix is to write
+those literals in a plain `export const behavior = { ... }` object.
+`registry-listing-limit` cannot be accepted in source or `quality.yaml`, only
+waived per push with `--yes` or `--force`: the extension still installs and
+runs, but its registry page can list no behaviors, methods or arguments. The fix
+is to split the extension, for example one extension per API domain.
+`partial-method-listing` can be accepted with a comment anywhere in the file,
+like `testing-completeness`, when the author keeps methods shared from another
+file and a listing by name is enough. It never gates a push: push shows it under
+non-blocking warnings, needs no `--yes` for it, and leaves it out of the
+accepted-warnings record, while `extension quality` reports it as usual.
+`behavior-spelling` can be accepted (`--yes`, or a `quality.yaml` entry with no
+`file`): swamp clients and workers older than the release that added the
+behavior spelling cannot load the extension. Keep the model spelling when older
+clients or workers must install it. `testing-completeness` reports once per
+extension when more than one entry point has no sibling `_test.ts`, naming the
+files. The `adversarial-review-report` family is evidence, not a lint, and has
+no acceptance form.
 
 Error-level rule ids (`dynamic-code`, `hidden-file`, `file-type`, `symlink`,
 `file-size`, `total-size`, `file-count`, `unreadable-file`, `fmt`, `lint`,
@@ -954,8 +996,8 @@ In Markdown the comment is an HTML comment on the line above:
 Gateway: 10.0.0.1
 ```
 
-**File-scoped** `testing-completeness` takes the same comment anywhere in the
-file (the top is conventional):
+**File-scoped** `testing-completeness` and `partial-method-listing` take the
+same comment anywhere in the file (the top is conventional):
 
 ```typescript
 // swamp-quality-ignore testing-completeness: thin wrapper covered by the integration suite
@@ -1114,6 +1156,25 @@ swamp extension version --manifest manifest.yaml --json
 - Use `currentPublished` as the `fromVersion` in upgrade chain entries
 - If `currentPublished` is `null`, the extension has never been published
 
+## What Consumers Run
+
+`swamp extension pull`, `swamp extension update`, auto-resolve on first use and
+serve's `extension.pull` and `extension.update` keep the bundle the publisher
+pushed; they do not rebuild it from source. Before anything is written, pull
+checks each bundle's SHA-256 against the archive's `dependency-audit.json`:
+
+- **v2 record.** A bundle the record does not list, a listed bundle missing from
+  the archive, or a hash mismatch aborts the install
+  (`Extension bundles do not match the archive's dependency audit record`).
+- **Unreadable record** (neither v1 nor v2, or too large): the install aborts.
+- **No record, or a v1 record:** the bundle is kept without a hash check.
+
+Swamp rebuilds a bundle, with `--no-config` and the same bundle scan, only when
+the record's `bundleFormat` is one this swamp does not run (the archive bundle
+is removed first), the archive has no bundle for a source, or a kept bundle
+fails to load (rebuilt once). Workers build their own bundle from the pinned
+source.
+
 ## Common Errors and Fixes
 
 | Error                             | Fix                                                                                                                                |
@@ -1161,16 +1222,16 @@ supported platform list, etc.) and prints per-factor results with remediation
 hints. A bundle failure prints each compilation error as push does
 (`compilationErrors` in `--json`). It runs the same gates push runs; when one
 fails (safety, fmt/lint, collectives, upgrade chain, dependency trust, review
-errors, size) it still prints the rubric, then each failure with its details,
-and exits non-zero (`gateFailures` in `--json`; `excludedFromArchive` lists
-files a check rejected and left out of the scored archive).
-`registryScorable: false` means the registry cannot resolve the extension's bare
-imports and would score its documentation factors 0. `docAnalysisError` (null
-when it ran) says why `deno doc` could not analyse the source; quality scores
-the documentation factors 0 as the registry does, and fails. When every gate
-passes, the packaged tarball is written to `.swamp/cache/packages/<hash>/` and
-reused by dry-run and push while the source tree and swamp version are
-unchanged.
+errors, size) it prints each failure with its details first, then the rubric
+with `push blocked by N check(s)` on its headline, and exits non-zero
+(`gateFailures` in `--json`; `excludedFromArchive` lists files a check rejected
+and left out of the scored archive). `registryScorable: false` means the
+extension ships bare imports nothing reading the published source can resolve.
+`docAnalysisError` (null when every entrypoint parsed) names an entrypoint that
+could not be read or parsed; quality scores the documentation factors 0 as the
+registry does, and fails. When every gate passes, the packaged tarball is
+written to `.swamp/cache/packages/<hash>/` and reused by dry-run and push while
+the source tree and swamp version are unchanged.
 
 This step is optional — skipping does not block the push. See the
 [quality rubric](../../extension/references/quality/rubric.md) for the full

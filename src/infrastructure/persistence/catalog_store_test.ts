@@ -21,6 +21,7 @@ import {
   assert,
   assertEquals,
   assertLess,
+  assertRejects,
   assertStringIncludes,
   assertThrows,
 } from "@std/assert";
@@ -30,9 +31,17 @@ import {
   CATALOG_COLUMNS,
   CATALOG_SCHEMA_VERSION,
   type CatalogRow,
+  CatalogSnapshotClosedError,
   CatalogStore,
+  DROP_BATCH_ROWS,
   ITERATE_PAGE_SIZE,
+  MAX_IDLE_SNAPSHOTS,
+  MAX_OPEN_SNAPSHOTS,
+  OWNERS_BY_MODEL_NAME_SQL,
+  PENDING_ROWS_SQL,
   type RenameForwardRow,
+  SPEC_LATEST_ROWS,
+  SPEC_STEP_LATEST_ROWS,
 } from "./catalog_store.ts";
 import { computeLatestFlags } from "../../domain/data/data_query_service.ts";
 import { SharedDatastoreWriteTracker } from "./shared_datastore_write_tracker.ts";
@@ -481,6 +490,121 @@ Deno.test("CatalogStore: isPopulated and markPopulated lifecycle", () => {
   store.markPopulated();
   assertEquals(store.isPopulated(), true);
   store.close();
+});
+
+Deno.test("CatalogStore.wasPopulated: set by a population, kept by an invalidation", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    assertEquals(store.wasPopulated(), false);
+
+    const generation = store.generation();
+    store.invalidate();
+    store.markPopulated(generation);
+    assertEquals(
+      store.wasPopulated(),
+      false,
+      "a population an invalidation overtook does not count",
+    );
+
+    store.markPopulated(store.generation());
+    assertEquals(store.wasPopulated(), true);
+    store.invalidate();
+    assertEquals(store.isPopulated(), false);
+    assertEquals(store.wasPopulated(), true);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.wasPopulated: an invalidation by a binary that predates it breaks it for good", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    store.markPopulated(store.generation());
+    store.clearRows(() => false);
+    store.invalidate();
+    assertEquals(store.wasPopulated(), true, "this store's changes carry it");
+
+    // what an older binary's invalidation writes: a new generation, no carry
+    const older = new DatabaseSync(tempDb.path);
+    try {
+      older.prepare(
+        "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES ('generation', ?)",
+      ).run(String(store.generation() + 1));
+      older.prepare("DELETE FROM catalog_meta WHERE key = 'populated'").run();
+    } finally {
+      older.close();
+    }
+    assertEquals(store.wasPopulated(), false);
+    store.invalidate();
+    assertEquals(
+      store.wasPopulated(),
+      false,
+      "a later invalidation cannot mend it",
+    );
+
+    store.markPopulated(store.generation());
+    store.invalidate();
+    assertEquals(store.wasPopulated(), true, "the next population restores it");
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.enforceUniqueLatestInChunks: an aborted signal stops the pass between chunks", async () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (const name of ["a", "b", "c"]) {
+      store.upsert(makeRow({ data_name: name, id: `${name}-1`, version: 1 }));
+      store.upsert(makeRow({ data_name: name, id: `${name}-2`, version: 2 }));
+    }
+    const controller = new AbortController();
+    controller.abort();
+    await assertRejects(
+      () =>
+        store.enforceUniqueLatestInChunks(
+          computeLatestFlags,
+          1,
+          controller.signal,
+        ),
+      DOMException,
+    );
+    const latest = [...store.iterate()].filter((r) => r.is_latest === 1)
+      .map((r) => `${r.data_name}@${r.version}`).sort();
+    assertEquals(
+      latest,
+      ["a@2", "b@1", "b@2", "c@1", "c@2"],
+      "only the first chunk committed",
+    );
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.invalidate: rowsMoved also forgets the catalog was complete", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    store.markPopulated(store.generation());
+    store.invalidate({ rowsMoved: true });
+    assertEquals(store.isPopulated(), false);
+    assertEquals(store.wasPopulated(), false);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.wasPopulated: an unconditional markPopulated sets it", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    store.markPopulated();
+    assertEquals(store.wasPopulated(), true);
+  } finally {
+    store.close();
+  }
 });
 
 Deno.test("CatalogStore: reopen preserves data", () => {
@@ -1408,6 +1532,24 @@ Deno.test("CatalogStore: rebuilds a populated catalog whose table is missing und
   store.close();
 });
 
+Deno.test("CatalogStore.wasPopulated: a rebuild of a dropped table clears it", () => {
+  using tempDb = makeTempDb();
+  const dbPath = tempDb.path;
+  const first = new CatalogStore(dbPath);
+  first.markPopulated();
+  first.close();
+  const db = new DatabaseSync(dbPath);
+  db.exec("DROP TABLE catalog;");
+  db.close();
+
+  const store = new CatalogStore(dbPath);
+  try {
+    assertEquals(store.wasPopulated(), false);
+  } finally {
+    store.close();
+  }
+});
+
 Deno.test("CatalogStore: reopening a current catalog keeps its rows, populated flag and generation", () => {
   using tempDb = makeTempDb();
   const dbPath = tempDb.path;
@@ -1679,6 +1821,136 @@ Deno.test("bulkUpsertForeign: refuses the empty namespace", () => {
   assertThrows(() => store.bulkUpsertForeign("", [makeRow()]));
   assertEquals(store.count(), 0);
   assertEquals(store.foreignSyncedAt(""), null);
+  store.close();
+});
+
+function namespacesOf(store: CatalogStore): string[] {
+  return [...new Set([...store.iterate()].map((row) => row.namespace))].sort();
+}
+
+for (
+  const { from, to } of [
+    { from: "", to: "team" },
+    { from: "team", to: "" },
+    { from: "team", to: "infra" },
+  ]
+) {
+  Deno.test(`dropFormerNamespaces: a repository moved from "${from}" to "${to}" keeps only its own rows and rebuilds`, () => {
+    using tempDb = makeTempDb();
+    const store = new CatalogStore(tempDb.path);
+    const rename = {
+      type_normalized: "test-model",
+      model_id: "model-001",
+      data_name: "old-name",
+      renamed_to: "my-data",
+    };
+    store.bulkUpsert([
+      makeRow({ namespace: from }),
+      makeRow({ namespace: to }),
+    ]);
+    store.recordRename({ ...rename, namespace: from });
+    store.recordRename({ ...rename, namespace: to });
+    store.markPopulated();
+    const generation = store.generation();
+
+    assertEquals(store.dropFormerNamespaces(to), [from]);
+
+    assertEquals(namespacesOf(store), [to]);
+    const renamedTo = (namespace: string) =>
+      store.findRenameTarget(namespace, "test-model", "model-001", "old-name");
+    assertEquals(renamedTo(from), null);
+    assertEquals(renamedTo(to), "my-data");
+    assertEquals(store.isPopulated(), false);
+    assertEquals(store.wasPopulated(), false);
+    assertEquals(store.generation(), generation + 1);
+    store.close();
+  });
+}
+
+Deno.test("dropFormerNamespaces: keeps pulled rows and leaves a clean catalog populated", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  store.bulkUpsert([makeRow({ namespace: "team" })]);
+  store.bulkUpsertForeign("security", [makeRow({ namespace: "security" })]);
+  store.markPopulated();
+  const generation = store.generation();
+
+  assertEquals(store.dropFormerNamespaces("team"), []);
+
+  assertEquals(namespacesOf(store), ["security", "team"]);
+  assertEquals(store.isPopulated(), true);
+  assertEquals(store.generation(), generation);
+  store.close();
+});
+
+Deno.test("dropFormerNamespaces: keeps a pending write, which alone makes no namespace former", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  store.upsert(makeRow({ version: 1 }));
+  store.upsert(
+    makeRow({ version: 2, is_latest: 0, is_pending: 1, pending_pid: 1 }),
+  );
+
+  assertEquals(store.dropFormerNamespaces("team"), [""]);
+  assertEquals([...store.iterate()].map((row) => row.version), [2]);
+
+  store.markPopulated();
+  assertEquals(store.dropFormerNamespaces("team"), []);
+  assertEquals(store.isPopulated(), true);
+  store.close();
+});
+
+Deno.test("dropFormerNamespaces: a namespace pulled before the repository took it is former once it leaves", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  store.bulkUpsertForeign("team", [makeRow({ namespace: "team" })]);
+
+  assertEquals(store.dropFormerNamespaces("team"), []);
+  assertEquals(store.foreignSyncedAt("team"), null);
+  assertEquals(store.dropFormerNamespaces(""), ["team"]);
+  assertEquals(store.count(), 0);
+  store.close();
+});
+
+Deno.test("dropFormerNamespaces: drops more rows than one batch holds", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  store.bulkUpsert(
+    Array.from(
+      { length: DROP_BATCH_ROWS + 1 },
+      (_, i) => makeRow({ version: i + 1, is_latest: 0 }),
+    ),
+  );
+  store.upsert(makeRow({ namespace: "team" }));
+
+  assertEquals(store.dropFormerNamespaces("team"), [""]);
+  assertEquals(store.count(), 1);
+  store.close();
+});
+
+Deno.test("dropFormerNamespaces: a drop cut short leaves the catalog unpopulated, and the next one finishes it", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  store.bulkUpsert([
+    makeRow({ version: 1, is_latest: 0 }),
+    makeRow({ version: 2 }),
+    makeRow({ namespace: "team" }),
+  ]);
+  store.markPopulated();
+  const other = new DatabaseSync(tempDb.path);
+  other.exec(
+    `CREATE TRIGGER cut_short BEFORE DELETE ON catalog
+     BEGIN SELECT RAISE(ABORT, 'cut short'); END`,
+  );
+
+  assertThrows(() => store.dropFormerNamespaces("team"), Error, "cut short");
+  assertEquals(store.isPopulated(), false);
+  assertEquals(store.count(), 3);
+
+  other.exec("DROP TRIGGER cut_short");
+  other.close();
+  assertEquals(store.dropFormerNamespaces("team"), [""]);
+  assertEquals(namespacesOf(store), ["team"]);
   store.close();
 });
 
@@ -3069,6 +3341,33 @@ Deno.test("CatalogStore: clearing an earlier version's flags seeks the flagged r
   }
 });
 
+Deno.test("CatalogStore: the spec-latest filters seek a row's newer versions by primary key, so a read by spec never scans the catalog once per row", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (let version = 1; version <= 200; version++) {
+      store.upsertNewVersion(
+        makeRow({ version, spec_name: version % 2 ? "metrics" : "server" }),
+      );
+    }
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    for (const filter of [SPEC_LATEST_ROWS, SPEC_STEP_LATEST_ROWS]) {
+      const plan = (db.prepare(
+        `EXPLAIN QUERY PLAN SELECT * FROM catalog WHERE spec_name = ? AND ${filter}`,
+      ).all("metrics") as { detail: string }[]).map((row) => row.detail);
+      const newer = plan.filter((detail) => detail.includes("newer"));
+      assertEquals(newer.length, 1, plan.join(" | "));
+      assertStringIncludes(newer[0], "SEARCH newer USING");
+      assertStringIncludes(
+        newer[0],
+        "namespace=? AND type_normalized=? AND model_id=? AND data_name=? AND version>?",
+      );
+    }
+  } finally {
+    store.close();
+  }
+});
+
 Deno.test("CatalogStore.releaseUnit: forgets the unit's scopes and its names' dirty marks, unless a pin or another unit's scope holds the name (swamp-club#4677)", () => {
   using tempDb = makeTempDb();
   const store = new CatalogStore(tempDb.path);
@@ -3144,4 +3443,1239 @@ Deno.test("CatalogStore.releaseDirty: keeps the touched scopes of units whose co
   } finally {
     store.close();
   }
+});
+
+function seedVersions(
+  store: CatalogStore,
+  dataName: string,
+  count: number,
+  gc: string,
+  overrides: Partial<CatalogRow> = {},
+): void {
+  for (let version = 1; version <= count; version++) {
+    store.upsert(makeRow({
+      data_name: dataName,
+      version,
+      garbage_collection: gc,
+      is_latest: version === count ? 1 : 0,
+      ...overrides,
+    }));
+  }
+}
+
+Deno.test("CatalogStore.namesOverDeclaredLimit: lists names above an integer limit or with a duration, never an unknown one", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  seedVersions(store, "over", 5, "3");
+  seedVersions(store, "at", 3, "3");
+  seedVersions(store, "duration", 2, "1d");
+  seedVersions(store, "single", 1, "1d");
+  seedVersions(store, "unknown", 9, "");
+  seedVersions(store, "other-ns", 9, "1", { namespace: "team" });
+  assertEquals(
+    store.namesOverDeclaredLimit("", 10).map((r) => [
+      r.data_name,
+      r.garbage_collection,
+      r.versions,
+    ]),
+    [["duration", "1d", 2], ["over", "3", 5]],
+  );
+  store.close();
+});
+
+Deno.test("CatalogStore.namesOverDeclaredLimit: judges a name by its newest version's declaration and skips pending rows", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  seedVersions(store, "raised", 5, "2");
+  store.upsert(makeRow({
+    data_name: "raised",
+    version: 6,
+    garbage_collection: "10",
+  }));
+  seedVersions(store, "pending", 2, "1");
+  store.upsert(makeRow({
+    data_name: "pending",
+    version: 3,
+    garbage_collection: "1",
+    is_pending: 1,
+  }));
+  assertEquals(
+    store.namesOverDeclaredLimit("", 10).map((r) => [r.data_name, r.versions]),
+    [["pending", 2]],
+  );
+  store.close();
+});
+
+Deno.test("CatalogStore.namesOverDeclaredLimit: pages in key order after a name", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  for (const name of ["a", "b", "c", "d"]) seedVersions(store, name, 3, "1");
+  const first = store.namesOverDeclaredLimit("", 2);
+  assertEquals(first.map((r) => r.data_name), ["a", "b"]);
+  const last = first[first.length - 1];
+  assertEquals(
+    store.namesOverDeclaredLimit("", 2, {
+      typeNormalized: last.type_normalized,
+      modelId: last.model_id,
+      dataName: last.data_name,
+    }).map((r) => r.data_name),
+    ["c", "d"],
+  );
+  store.close();
+});
+
+Deno.test("CatalogStore.versionTimes: lists one name's published versions with time and size", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  seedVersions(store, "log", 2, "1d");
+  store.upsert(makeRow({ data_name: "log", version: 3, is_pending: 1 }));
+  assertEquals(
+    store.versionTimes("", "test-model", "model-001", "log").map((v) =>
+      v.version
+    ),
+    [1, 2],
+  );
+  store.close();
+});
+
+Deno.test("CatalogStore.versionRowCounts: counts each name's version rows, and none for a name it lacks", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    store.upsert(makeRow({ version: 1, is_latest: 0 }));
+    store.upsert(makeRow({ version: 2 }));
+    store.upsert(makeRow({ data_name: "other", id: "data-uuid-002" }));
+    const name = (data_name: string) => ({
+      namespace: "",
+      type_normalized: "test-model",
+      model_id: "model-001",
+      data_name,
+    });
+    assertEquals(
+      store.versionRowCounts([name("my-data"), name("other"), name("absent")]),
+      [2, 1, 0],
+    );
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.touchedScopes: reads an older swamp's table, without the writer column, and leaves it as it is", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    db.exec(
+      "CREATE TABLE catalog_touched (id INTEGER PRIMARY KEY, unit_id TEXT NOT NULL, namespace TEXT NOT NULL, scope TEXT NOT NULL, type_normalized TEXT NOT NULL DEFAULT '', model_id TEXT NOT NULL DEFAULT '', data_name TEXT NOT NULL DEFAULT '', UNIQUE (unit_id, namespace, scope))",
+    );
+    db.prepare(
+      "INSERT INTO catalog_touched (unit_id, namespace, scope) VALUES ('u', '', 'data/t/m/n')",
+    ).run();
+    assertEquals(
+      store.touchedScopes().map((row) => [row.unit_id, row.instance]),
+      [["u", ""]],
+    );
+    const columns = (db.prepare("PRAGMA table_info(catalog_touched)").all() as {
+      name: string;
+    }[]).map((c) => c.name);
+    assertEquals(columns.includes("instance"), false, "a read adds no column");
+  } finally {
+    store.close();
+  }
+});
+
+function rowsWritten(store: CatalogStore, run: () => void): number {
+  const db = (store as unknown as { db: DatabaseSync }).db;
+  const total = () =>
+    (db.prepare("SELECT total_changes() AS n").get() as { n: number }).n;
+  const before = total();
+  run();
+  return total() - before;
+}
+
+function storedRows(store: CatalogStore): CatalogRow[] {
+  return [...store.iterate()].sort((a, b) =>
+    a.data_name.localeCompare(b.data_name) || a.version - b.version
+  );
+}
+
+Deno.test("CatalogStore.applyInTransaction: insertNameRows writes each row of a name holding none once, flagged as upsertNewVersion flags them (swamp-club#5122)", () => {
+  using oneByOne = makeTempDb();
+  using together = makeTempDb();
+  const expected = new CatalogStore(oneByOne.path);
+  const store = new CatalogStore(together.path);
+  try {
+    const rows = [
+      makeRow({ version: 1 }),
+      makeRow({ version: 2, step_name: "a" }),
+      makeRow({ version: 3, step_name: "b" }),
+      makeRow({ version: 4, step_name: "a" }),
+    ];
+    expected.applyInTransaction((writer) => {
+      for (const row of rows) writer.upsertNewVersion(row);
+    });
+    const written = rowsWritten(
+      store,
+      () =>
+        store.applyInTransaction((writer) =>
+          writer.insertNameRows(rows, computeLatestFlags)
+        ),
+    );
+    assertEquals(storedRows(store), storedRows(expected));
+    assertEquals(written, rows.length);
+  } finally {
+    expected.close();
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.applyInTransaction: insertNameRows writes the rows of a name holding some as upsertNewVersion does (swamp-club#5122)", () => {
+  using oneByOne = makeTempDb();
+  using together = makeTempDb();
+  const expected = new CatalogStore(oneByOne.path);
+  const store = new CatalogStore(together.path);
+  try {
+    const held = makeRow({ version: 5 });
+    const rows = [makeRow({ version: 3 }), makeRow({ version: 7 })];
+    expected.upsertNewVersion(held);
+    store.upsertNewVersion(held);
+    expected.applyInTransaction((writer) => {
+      for (const row of rows) writer.upsertNewVersion(row);
+    });
+    store.applyInTransaction((writer) =>
+      writer.insertNameRows(rows, computeLatestFlags)
+    );
+    assertEquals(storedRows(store), storedRows(expected));
+  } finally {
+    expected.close();
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.applyInTransaction: insertNameRows ends the name's forward, keeps a version's last row, and refuses rows of two names (swamp-club#5122)", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    store.recordRename({
+      namespace: "",
+      type_normalized: "test-model",
+      model_id: "model-001",
+      data_name: "my-data",
+      renamed_to: "elsewhere",
+    });
+    store.applyInTransaction((writer) =>
+      writer.insertNameRows([
+        makeRow({ version: 1, size: 1 }),
+        makeRow({ version: 1, size: 2 }),
+      ], computeLatestFlags)
+    );
+    assertEquals(
+      store.findRenameTarget("", "test-model", "model-001", "my-data"),
+      null,
+    );
+    assertEquals(
+      storedRows(store).map((r) => [r.version, r.size, r.is_latest]),
+      [[1, 2, 1]],
+    );
+    assertThrows(() =>
+      store.applyInTransaction((writer) =>
+        writer.insertNameRows([
+          makeRow({ data_name: "one" }),
+          makeRow({ data_name: "two" }),
+        ], computeLatestFlags)
+      )
+    );
+    assertEquals(storedRows(store).length, 1);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore: keeps its temporary storage in memory (swamp-club#5122)", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    assertEquals(
+      (db.prepare("PRAGMA temp_store").get() as { temp_store: number })
+        .temp_store,
+      2,
+    );
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.replaceModelRows: one behavior's rows and forwards become the given ones, flagged, leaving other behaviors, pending rows and the generation alone", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    store.upsertNewVersion(makeRow({ data_name: "kept", version: 1 }));
+    store.upsertNewVersion(makeRow({ data_name: "removed", version: 1 }));
+    store.upsert(
+      makeRow({ data_name: "kept", version: 3, is_latest: 0, is_pending: 1 }),
+    );
+    store.upsertNewVersion(
+      makeRow({ model_id: "model-002", data_name: "other", version: 1 }),
+    );
+    store.recordRename(makeForward({ data_name: "gone", renamed_to: "x" }));
+    store.recordRename(
+      makeForward({ model_id: "model-002", data_name: "o", renamed_to: "p" }),
+    );
+    store.markPopulated();
+    const generation = store.generation();
+
+    const replaced = store.replaceModelRows(
+      { namespace: "", typeNormalized: "test-model", modelId: "model-001" },
+      [
+        makeRow({ data_name: "kept", version: 1, is_latest: 1 }),
+        makeRow({ data_name: "kept", version: 2, is_latest: 1 }),
+        makeRow({ data_name: "kept", version: 3, is_latest: 1 }),
+        makeRow({ data_name: "added", version: 1 }),
+      ],
+      [makeForward({ data_name: "old", renamed_to: "kept" })],
+    );
+
+    assertEquals(replaced, true);
+    assertEquals(
+      storedRows(store).map((r) =>
+        `${r.model_id}/${r.data_name}@${r.version}:${r.is_latest}:${r.is_pending}`
+      ),
+      [
+        "model-001/added@1:1:0",
+        "model-001/kept@1:0:0",
+        "model-001/kept@2:1:0",
+        "model-001/kept@3:0:1",
+        "model-002/other@1:1:0",
+      ],
+    );
+    assertEquals(
+      store.findRenameTarget("", "test-model", "model-001", "old"),
+      "kept",
+    );
+    assertEquals(
+      store.findRenameTarget("", "test-model", "model-001", "gone"),
+      null,
+    );
+    assertEquals(
+      store.findRenameTarget("", "test-model", "model-002", "o"),
+      "p",
+    );
+    assertEquals(store.generation(), generation);
+    assertEquals(store.isPopulated(), true);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.replaceModelRows: writes nothing and answers false on a catalog that is not populated", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    store.upsertNewVersion(makeRow({ data_name: "kept", version: 1 }));
+
+    const replaced = store.replaceModelRows(
+      { namespace: "", typeNormalized: "test-model", modelId: "model-001" },
+      [makeRow({ data_name: "added", version: 1 })],
+      [],
+    );
+
+    assertEquals(replaced, false);
+    assertEquals(storedRows(store).map((r) => r.data_name), ["kept"]);
+  } finally {
+    store.close();
+  }
+});
+
+function publishedRef(store: CatalogStore, version: number) {
+  const ref = store.listPublishedRows("").find((r) =>
+    r.data_name === "my-data" && r.version === version
+  );
+  if (ref === undefined) throw new Error(`no published row v${version}`);
+  return ref;
+}
+
+Deno.test("CatalogStore.removeVanishedRows: removes the selected rows still gone, recomputes the name's latest, and leaves pending rows, rename forwards, the generation and the populated flag alone", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (const version of [1, 2, 3]) {
+      store.upsertNewVersion(makeRow({ version, id: `id-${version}` }));
+    }
+    store.upsert(makeRow({ version: 4, is_latest: 0, is_pending: 1 }));
+    store.recordRename(makeForward({ data_name: "old", renamed_to: "x" }));
+    store.markPopulated();
+    const generation = store.generation();
+
+    const removed = store.removeVanishedRows(
+      [publishedRef(store, 2), publishedRef(store, 3)],
+      () => true,
+    );
+
+    assertEquals(removed, 2);
+    assertEquals(
+      storedRows(store).map((r) =>
+        `${r.version}:${r.is_latest}:${r.is_pending}`
+      ),
+      ["1:1:0", "4:0:1"],
+    );
+    assertEquals(
+      store.findRenameTarget("", "test-model", "model-001", "old"),
+      "x",
+    );
+    assertEquals(store.generation(), generation);
+    assertEquals(store.isPopulated(), true);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.removeVanishedRows: keeps a row written again under the same version since it was selected, and one its check no longer finds gone", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (const version of [1, 2]) {
+      store.upsertNewVersion(makeRow({ version, id: `id-${version}` }));
+    }
+    const selected = [publishedRef(store, 1), publishedRef(store, 2)];
+    // a save reused version 2 after selection: a new row under the same key
+    store.upsertNewVersion(makeRow({ version: 2, id: "id-2-again" }));
+
+    const removed = store.removeVanishedRows(
+      selected,
+      (row) => row.version !== 1,
+    );
+
+    assertEquals(removed, 0);
+    assertEquals(
+      storedRows(store).map((r) => `${r.version}:${r.id}`),
+      ["1:id-1", "2:id-2-again"],
+    );
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.removeVanishedAndUpsert: removes and writes in one transaction, flagging each touched name", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (const version of [1, 2, 3]) {
+      store.upsertNewVersion(makeRow({ version, id: `old-${version}` }));
+    }
+    store.markPopulated();
+
+    store.removeVanishedAndUpsert(
+      [publishedRef(store, 2), publishedRef(store, 3)],
+      () => true,
+      [makeRow({ version: 1, id: "new-1", is_latest: 0 })],
+    );
+
+    assertEquals(
+      storedRows(store).map((r) => `${r.version}:${r.id}:${r.is_latest}`),
+      ["1:new-1:1"],
+    );
+    assertEquals(store.isPopulated(), true);
+  } finally {
+    store.close();
+  }
+});
+
+function snapshotKeys(rows: Iterable<CatalogRow>): string[] {
+  return [...rows].map((row) =>
+    `${row.data_name}@${row.version}:${row.is_latest}`
+  ).sort();
+}
+
+Deno.test("CatalogStore.openReadSnapshot: writes committed after it opens are unseen by its pages", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (let i = 0; i < ITERATE_PAGE_SIZE + 5; i++) {
+      store.upsert(makeRow({ data_name: `item-${i}`, id: `id-${i}` }));
+    }
+    store.upsert(makeRow({ data_name: "flip", id: "flip-1" }));
+    const before = snapshotKeys(store.iterate());
+
+    const snapshot = store.openReadSnapshot();
+    assert(snapshot);
+    try {
+      const rows = snapshot.iterate();
+      const first = rows.next();
+      assert(!first.done);
+      store.upsertNewVersion(
+        makeRow({ data_name: "flip", id: "flip-2", version: 2 }),
+      );
+      // replaced, so its rowid moves past the rows still to be read
+      store.upsert(makeRow({ data_name: "item-0", id: "id-0", size: 9 }));
+      store.removeVersion(
+        "",
+        "test-model",
+        "model-001",
+        `item-${ITERATE_PAGE_SIZE}`,
+        1,
+        computeLatestFlags,
+      );
+      assertEquals(snapshotKeys([first.value, ...rows]), before);
+      assertEquals(
+        snapshotKeys(snapshot.iterateFiltered("is_latest = ?", [1])),
+        before.filter((key) => key.endsWith(":1")),
+      );
+    } finally {
+      snapshot[Symbol.dispose]();
+    }
+    assert(snapshotKeys(store.iterate()).includes("flip@2:1"));
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.openReadSnapshot: a disposed snapshot's connection is pooled and reused", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    store.upsert(makeRow());
+    const first = store.openReadSnapshot();
+    assert(first);
+    assertEquals(store.snapshotConnections, { open: 1, idle: 0 });
+    first[Symbol.dispose]();
+    first[Symbol.dispose]();
+    assertEquals(store.snapshotConnections, { open: 0, idle: 1 });
+
+    const second = store.openReadSnapshot();
+    assert(second);
+    assertEquals(store.snapshotConnections, { open: 1, idle: 0 });
+    store.upsert(makeRow({ data_name: "later", id: "later" }));
+    assertEquals([...second.iterate()].length, 1);
+    second[Symbol.dispose]();
+    using third = store.openReadSnapshot();
+    // the pooled connection reads afresh, not the second snapshot's state
+    assertEquals([...third!.iterate()].length, 2);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.openReadSnapshot: past the open cap it returns undefined, and the idle pool is bounded", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    store.upsert(makeRow());
+    const snapshots = Array.from(
+      { length: MAX_OPEN_SNAPSHOTS },
+      () => store.openReadSnapshot(),
+    );
+    assert(snapshots.every((snapshot) => snapshot !== undefined));
+    assertEquals(store.openReadSnapshot(), undefined);
+    for (const snapshot of snapshots) snapshot![Symbol.dispose]();
+    assertEquals(store.snapshotConnections, {
+      open: 0,
+      idle: MAX_IDLE_SNAPSHOTS,
+    });
+    using again = store.openReadSnapshot();
+    assert(again);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.close: an open snapshot's next read throws CatalogSnapshotClosedError, and its dispose does not throw", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (let i = 0; i < 3; i++) {
+      store.upsert(makeRow({ data_name: `item-${i}`, id: `id-${i}` }));
+    }
+    const idle = store.openReadSnapshot();
+    idle![Symbol.dispose]();
+    const snapshot = store.openReadSnapshot();
+    assert(snapshot);
+    const rows = snapshot.iterate();
+    assert(!rows.next().done);
+    store.close();
+    assertEquals(store.snapshotConnections, { open: 0, idle: 0 });
+    assertThrows(() => rows.next(), CatalogSnapshotClosedError);
+    assertThrows(() => [...snapshot.iterate()], CatalogSnapshotClosedError);
+    snapshot[Symbol.dispose]();
+    assertEquals(store.openReadSnapshot(), undefined);
+  } finally {
+    store.close();
+  }
+});
+
+// holds a read transaction from another thread, so a checkpoint that waited on
+// it would wait out the reader's own release instead of returning partial
+const PARKED_READER = `
+import { DatabaseSync } from "node:sqlite";
+self.onmessage = (event) => {
+  const { path, wake } = event.data;
+  const db = new DatabaseSync(path, { readOnly: true });
+  db.exec("BEGIN");
+  db.prepare("SELECT count(*) FROM catalog").get();
+  self.postMessage("reading");
+  Atomics.wait(new Int32Array(wake), 0, 0, 3000);
+  db.exec("ROLLBACK");
+  db.close();
+  self.postMessage("released");
+};
+`;
+
+Deno.test("CatalogStore.checkpoint: a reader on an older snapshot leaves it partial instead of waiting for the reader", async () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  const url = URL.createObjectURL(
+    new Blob([PARKED_READER], { type: "application/javascript" }),
+  );
+  const worker = new Worker(url, { type: "module" });
+  const wake = new SharedArrayBuffer(4);
+  try {
+    store.upsert(makeRow({ data_name: "before", id: "before" }));
+    store.checkpoint();
+    const messages: string[] = [];
+    let arrived = Promise.withResolvers<void>();
+    worker.onmessage = (event) => {
+      messages.push(event.data);
+      arrived.resolve();
+    };
+    worker.postMessage({ path: tempDb.path, wake });
+    await arrived.promise;
+    assertEquals(messages, ["reading"]);
+
+    arrived = Promise.withResolvers<void>();
+    for (let i = 0; i < 20; i++) {
+      store.upsert(makeRow({ data_name: `after-${i}`, id: `after-${i}` }));
+    }
+    const partial = store.checkpoint();
+    Atomics.store(new Int32Array(wake), 0, 1);
+    Atomics.notify(new Int32Array(wake), 0);
+    assert(partial.walPagesTotal > 0);
+    assertLess(partial.walPagesCheckpointed, partial.walPagesTotal);
+
+    await arrived.promise;
+    assertEquals(messages, ["reading", "released"]);
+    assertEquals(store.checkpoint(), {
+      walPagesTotal: 0,
+      walPagesCheckpointed: 0,
+    });
+    assertEquals(store.count(), 21);
+  } finally {
+    Atomics.store(new Int32Array(wake), 0, 1);
+    Atomics.notify(new Int32Array(wake), 0);
+    worker.terminate();
+    URL.revokeObjectURL(url);
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.vacuum: closes open snapshots before the swap, which still succeeds", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (let i = 0; i < 10; i++) {
+      store.upsert(makeRow({ data_name: `item-${i}`, id: `id-${i}` }));
+    }
+    const pooled = store.openReadSnapshot();
+    pooled![Symbol.dispose]();
+    const snapshot = store.openReadSnapshot();
+    assert(snapshot);
+    const rows = snapshot.iterate();
+    assert(!rows.next().done);
+
+    assertEquals(store.vacuum(), true);
+    assertEquals(store.snapshotConnections, { open: 0, idle: 0 });
+    assertThrows(() => rows.next(), CatalogSnapshotClosedError);
+    snapshot[Symbol.dispose]();
+    assertEquals(store.count(), 10);
+    using after = store.openReadSnapshot();
+    assertEquals([...after!.iterate()].length, 10);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.openReadSnapshot: an in-memory store has no snapshot", () => {
+  const store = new CatalogStore(":memory:");
+  try {
+    store.upsert(makeRow());
+    assertEquals(store.openReadSnapshot(), undefined);
+  } finally {
+    store.close();
+  }
+});
+
+const SMALL_DRAIN = 64 * 1024;
+
+function walSize(path: string): number {
+  try {
+    return Deno.statSync(`${path}-wal`).size;
+  } catch {
+    return 0;
+  }
+}
+
+let grownRows = 0;
+// grows the WAL by more than past bytes from where it stands
+function growWal(store: CatalogStore, path: string, past: number): void {
+  const start = walSize(path);
+  while (walSize(path) <= start + past) {
+    const n = grownRows++;
+    store.upsert(
+      makeRow({
+        data_name: `grown-${n}`,
+        id: `grown-${n}`,
+        tags: "x".repeat(2000),
+      }),
+    );
+  }
+}
+
+/** a promise's settlement after the microtasks queued behind it have run */
+async function settledYet(promise: Promise<unknown>): Promise<boolean> {
+  let settled = false;
+  promise.then(() => settled = true, () => settled = true);
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  return settled;
+}
+
+Deno.test("CatalogStore.acquireReadSnapshot: past the drain threshold a new reader waits for the open snapshot, whose release truncates the WAL", async () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path, { walDrainBytes: SMALL_DRAIN });
+  try {
+    store.upsert(makeRow());
+    const first = await store.acquireReadSnapshot();
+    assert(first);
+    growWal(store, tempDb.path, SMALL_DRAIN);
+    const waiting = store.acquireReadSnapshot();
+    assertEquals(await settledYet(waiting), false);
+
+    first[Symbol.dispose]();
+    const second = await waiting;
+    assert(second);
+    assertEquals(walSize(tempDb.path), 0);
+    assertEquals([...second.iterate()].length, store.count());
+    second[Symbol.dispose]();
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.acquireReadSnapshot: after a drain, growth below the threshold does not drain again", async () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path, { walDrainBytes: SMALL_DRAIN });
+  try {
+    const first = await store.acquireReadSnapshot();
+    growWal(store, tempDb.path, SMALL_DRAIN);
+    const waiting = store.acquireReadSnapshot();
+    first![Symbol.dispose]();
+    using _held = await waiting;
+    store.upsert(makeRow({ data_name: "small", id: "small" }));
+    const next = store.acquireReadSnapshot();
+    assertEquals(await settledYet(next), true);
+    (await next)![Symbol.dispose]();
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.acquireReadSnapshot: with no snapshot open a large WAL does not make a reader wait", async () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path, { walDrainBytes: SMALL_DRAIN });
+  // another connection's reader keeps the WAL from restarting while it grows
+  const other = new DatabaseSync(tempDb.path, { readOnly: true });
+  try {
+    other.exec("BEGIN");
+    other.prepare("SELECT count(*) FROM catalog").get();
+    growWal(store, tempDb.path, SMALL_DRAIN * 2);
+    other.exec("ROLLBACK");
+    const reader = store.acquireReadSnapshot();
+    assertEquals(await settledYet(reader), true);
+    (await reader)![Symbol.dispose]();
+  } finally {
+    other.close();
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.acquireReadSnapshot: a drain another connection keeps partial moves the baseline instead of draining again", async () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path, { walDrainBytes: SMALL_DRAIN });
+  const other = new DatabaseSync(tempDb.path, { readOnly: true });
+  try {
+    store.upsert(makeRow());
+    other.exec("BEGIN");
+    other.prepare("SELECT count(*) FROM catalog").get();
+    const first = await store.acquireReadSnapshot();
+    growWal(store, tempDb.path, SMALL_DRAIN);
+    const waiting = store.acquireReadSnapshot();
+    assertEquals(await settledYet(waiting), false);
+    first![Symbol.dispose]();
+    using _held = await waiting;
+    assert(walSize(tempDb.path) > SMALL_DRAIN, "the other reader kept it");
+
+    const next = store.acquireReadSnapshot();
+    assertEquals(await settledYet(next), true);
+    (await next)![Symbol.dispose]();
+  } finally {
+    other.exec("ROLLBACK");
+    other.close();
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.acquireReadSnapshot: close() releases readers waiting on a drain with no snapshot", async () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path, { walDrainBytes: SMALL_DRAIN });
+  try {
+    await store.acquireReadSnapshot();
+    growWal(store, tempDb.path, SMALL_DRAIN);
+    const waiting = store.acquireReadSnapshot();
+    assertEquals(await settledYet(waiting), false);
+    store.close();
+    assertEquals(await waiting, undefined);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.acquireReadSnapshot: vacuum() during a drain releases its readers onto the swapped file", async () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path, { walDrainBytes: SMALL_DRAIN });
+  try {
+    store.upsert(makeRow());
+    await store.acquireReadSnapshot();
+    growWal(store, tempDb.path, SMALL_DRAIN);
+    const waiting = store.acquireReadSnapshot();
+    assertEquals(await settledYet(waiting), false);
+    assertEquals(store.vacuum(), true);
+    using after = await waiting;
+    assert(after);
+    assertEquals([...after.iterate()].length, store.count());
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.acquireReadSnapshot: a truncation outside a drain lowers the baseline, so the next growth drains at the threshold again", async () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path, { walDrainBytes: SMALL_DRAIN });
+  const other = new DatabaseSync(tempDb.path, { readOnly: true });
+  try {
+    store.upsert(makeRow());
+    other.exec("BEGIN");
+    other.prepare("SELECT count(*) FROM catalog").get();
+    const first = await store.acquireReadSnapshot();
+    growWal(store, tempDb.path, SMALL_DRAIN);
+    const partial = store.acquireReadSnapshot();
+    first![Symbol.dispose]();
+    (await partial)![Symbol.dispose]();
+    assert(walSize(tempDb.path) > SMALL_DRAIN, "the other reader kept it");
+
+    other.exec("ROLLBACK");
+    store.checkpoint();
+    assertEquals(walSize(tempDb.path), 0);
+
+    const held = await store.acquireReadSnapshot();
+    growWal(store, tempDb.path, SMALL_DRAIN);
+    const waiting = store.acquireReadSnapshot();
+    assertEquals(await settledYet(waiting), false);
+    held![Symbol.dispose]();
+    (await waiting)![Symbol.dispose]();
+  } finally {
+    other.close();
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.acquireReadSnapshot: a WAL an earlier run left does not make the first overlap drain", async () => {
+  using tempDb = makeTempDb();
+  const earlier = new CatalogStore(tempDb.path);
+  // another connection keeps the WAL file when the earlier store closes
+  const other = new DatabaseSync(tempDb.path, { readOnly: true });
+  try {
+    earlier.upsert(makeRow());
+    other.exec("BEGIN");
+    other.prepare("SELECT count(*) FROM catalog").get();
+    growWal(earlier, tempDb.path, SMALL_DRAIN * 2);
+    other.exec("ROLLBACK");
+  } finally {
+    earlier.close();
+  }
+  const store = new CatalogStore(tempDb.path, { walDrainBytes: SMALL_DRAIN });
+  try {
+    assert(walSize(tempDb.path) > SMALL_DRAIN * 2, "the WAL file is left");
+    using _held = await store.acquireReadSnapshot();
+    store.upsert(makeRow({ data_name: "after", id: "after" }));
+    const next = store.acquireReadSnapshot();
+    assertEquals(await settledYet(next), true);
+    (await next)![Symbol.dispose]();
+  } finally {
+    other.close();
+    store.close();
+  }
+});
+
+function rowNames(rows: Iterable<CatalogRow>): string[] {
+  return [...rows].map((row) => row.data_name);
+}
+
+Deno.test("CatalogStore iterators: every row once, in rowid order, across pages and the gaps removals leave", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    const count = ITERATE_PAGE_SIZE * 2 + 37;
+    for (let i = 0; i < count; i++) {
+      store.upsert(
+        makeRow({
+          data_name: `item-${i}`,
+          id: `id-${i}`,
+          model_id: i % 3 === 0 ? "model-third" : "model-001",
+        }),
+      );
+    }
+    for (let i = 0; i < count; i += 7) {
+      store.remove(
+        "",
+        "test-model",
+        i % 3 === 0 ? "model-third" : "model-001",
+        `item-${i}`,
+      );
+    }
+    const expected = Array.from({ length: count }, (_, i) => i)
+      .filter((i) => i % 7 !== 0)
+      .map((i) => `item-${i}`);
+    const thirds = expected.filter((name) => Number(name.slice(5)) % 3 === 0);
+
+    assertEquals(rowNames(store.iterate()), expected);
+    assertEquals(rowNames(store.iterateNamespace("")), expected);
+    assertEquals(
+      rowNames(store.iterateFiltered("model_id = ?", ["model-third"])),
+      thirds,
+    );
+    assertEquals(
+      Object.keys([...store.iterate()][0]).includes("__catalog_rowid"),
+      false,
+    );
+
+    using snapshot = store.openReadSnapshot();
+    assert(snapshot);
+    assertEquals(rowNames(snapshot.iterate()), expected);
+    assertEquals(
+      rowNames(snapshot.iterateFiltered("model_id = ?", ["model-third"])),
+      thirds,
+    );
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.pendingRows: one behavior's pending rows, read through the partial pending index", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (let i = 0; i < 20; i++) {
+      store.upsert(makeRow({ data_name: `settled-${i}`, id: `s-${i}` }));
+    }
+    store.upsert(
+      makeRow({ data_name: "b", id: "p-b", is_pending: 1, pending_pid: 7 }),
+    );
+    store.upsert(
+      makeRow({ data_name: "a", id: "p-a", is_pending: 1, pending_pid: 7 }),
+    );
+    store.upsert(
+      makeRow({
+        data_name: "other",
+        id: "p-other",
+        model_id: "model-002",
+        is_pending: 1,
+      }),
+    );
+
+    assertEquals(
+      store.pendingRows("", "test-model", "model-001").map((row) =>
+        row.data_name
+      ),
+      ["a", "b"],
+    );
+    // names the partial index on purpose: without it this read scans the whole
+    // namespace once per behavior; a rename of the index updates this name
+    const db = new DatabaseSync(tempDb.path, { readOnly: true });
+    try {
+      const plan = db.prepare(`EXPLAIN QUERY PLAN ${PENDING_ROWS_SQL}`).all(
+        "",
+        "test-model",
+        "model-001",
+      ) as { detail: string }[];
+      assert(
+        plan.some((step) => step.detail.includes("idx_catalog_pending")),
+        JSON.stringify(plan),
+      );
+    } finally {
+      db.close();
+    }
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test(
+  "CatalogStore: ownersByModelName finds a data name's owners under a behavior name, any version",
+  () => {
+    using tempDb = makeTempDb();
+    const store = new CatalogStore(tempDb.path);
+    store.upsert(
+      makeRow({
+        model_name: "build",
+        model_id: "id-a",
+        data_name: "result",
+        version: 1,
+        is_latest: 0,
+      }),
+    );
+    store.upsert(
+      makeRow({
+        model_name: "renamed",
+        model_id: "id-a",
+        data_name: "result",
+        version: 2,
+      }),
+    );
+    store.upsert(
+      makeRow({ model_name: "build", model_id: "id-b", data_name: "result" }),
+    );
+    store.upsert(
+      makeRow({ model_name: "build", model_id: "id-c", data_name: "log" }),
+    );
+    store.upsert(
+      makeRow({
+        model_name: "build",
+        model_id: "id-d",
+        data_name: "result",
+        namespace: "peer",
+      }),
+    );
+    store.upsert(
+      makeRow({ model_name: "other", model_id: "id-e", data_name: "result" }),
+    );
+
+    assertEquals(store.ownersByModelName("build", "result", ""), [
+      { type_normalized: "test-model", model_id: "id-a" },
+      { type_normalized: "test-model", model_id: "id-b" },
+    ]);
+    assertEquals(store.ownersByModelName("build", "missing", ""), []);
+    assertEquals(
+      store.ownersByModelName("build", "result", "peer").map((o) => o.model_id),
+      ["id-d"],
+    );
+
+    store.close();
+  },
+);
+
+Deno.test(
+  "CatalogStore: ownersByModelName searches by behavior and data name, never scanning a namespace",
+  () => {
+    using tempDb = makeTempDb();
+    const store = new CatalogStore(tempDb.path);
+    try {
+      const db = (store as unknown as { db: DatabaseSync }).db;
+      const plan = (db.prepare(`EXPLAIN QUERY PLAN ${OWNERS_BY_MODEL_NAME_SQL}`)
+        .all("build", "result", "") as { detail: string }[])
+        .map((row) => row.detail).join(" | ");
+      assertStringIncludes(
+        plan,
+        "idx_catalog_latest_lookup (model_name=? AND data_name=?)",
+      );
+    } finally {
+      store.close();
+    }
+  },
+);
+
+function keysetPagePlan(store: CatalogStore, where: string): string {
+  const db = (store as unknown as { db: DatabaseSync }).db;
+  const prepare = db.prepare.bind(db);
+  let pageSql = "";
+  db.prepare = (sql: string) => {
+    pageSql = sql;
+    return prepare(sql);
+  };
+  try {
+    const params = Array((where.match(/\?/g) ?? []).length).fill("x");
+    [...store.iterateFiltered(where, params)];
+  } finally {
+    db.prepare = prepare;
+  }
+  const params = Array((pageSql.match(/\?/g) ?? []).length).fill("x");
+  return (prepare(`EXPLAIN QUERY PLAN ${pageSql}`).all(...params) as {
+    detail: string;
+  }[]).map((row) => row.detail).join(" | ");
+}
+
+Deno.test("CatalogStore: a read by model identity pages through idx_catalog_model_id in rowid order, never walking the catalog", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (
+      const where of [
+        "is_latest = ? AND type_normalized = ? AND model_id = ?",
+        "is_step_latest = ? AND type_normalized = ? AND model_id = ?",
+        "type_normalized = ? AND model_id = ?",
+        "type_normalized = ? AND model_id = ? AND data_name = ? AND version = ?",
+        "is_latest = ? AND model_id = ?",
+        `${SPEC_LATEST_ROWS} AND +spec_name = ? AND type_normalized = ? AND model_id = ?`,
+        `${SPEC_STEP_LATEST_ROWS} AND +spec_name = ? AND type_normalized = ? AND model_id = ?`,
+        "+namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ? AND version > ? AND is_pending = 0",
+      ]
+    ) {
+      const plan = keysetPagePlan(store, where);
+      assertStringIncludes(
+        plan,
+        "SEARCH catalog USING INDEX idx_catalog_model_id (model_id=? AND rowid>?)",
+        where,
+      );
+      assertEquals(plan.includes("TEMP B-TREE"), false, plan);
+    }
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore: a read by behavior name and +spec_name searches the behavior name index, not the spec name index", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    const plan = keysetPagePlan(
+      store,
+      `${SPEC_LATEST_ROWS} AND model_name = ? AND +spec_name = ?`,
+    );
+    assertStringIncludes(
+      plan,
+      "SEARCH catalog USING INDEX idx_catalog_model_name (model_name=? AND rowid>?)",
+    );
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore: a read by model type alone keeps the rowid scan, so no page re-sorts the type's rows", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (
+      const where of [
+        "is_latest = ? AND type_normalized = ?",
+        "is_step_latest = ? AND type_normalized = ?",
+        "type_normalized = ? AND data_name = ?",
+      ]
+    ) {
+      const plan = keysetPagePlan(store, where);
+      assertStringIncludes(
+        plan,
+        "SEARCH catalog USING INTEGER PRIMARY KEY (rowid>?)",
+        where,
+      );
+    }
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore: a catalog written before idx_catalog_model_id gains it on open, keeping its rows", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  store.upsert(makeRow());
+  store.close();
+  const db = new DatabaseSync(tempDb.path);
+  db.exec("DROP INDEX idx_catalog_model_id");
+  db.close();
+
+  const reopened = new CatalogStore(tempDb.path);
+  try {
+    assertEquals(reopened.count(), 1);
+    const raw = (reopened as unknown as { db: DatabaseSync }).db;
+    const index = raw.prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_catalog_model_id'",
+    ).get() as { sql: string } | undefined;
+    assertStringIncludes(index?.sql ?? "", "ON catalog(model_id)");
+  } finally {
+    reopened.close();
+  }
+});
+
+function hasModelIdIndex(path: string): boolean {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    return db.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_catalog_model_id'",
+    ).get() !== undefined;
+  } finally {
+    db.close();
+  }
+}
+
+function catalogWithoutModelIdIndex(path: string): void {
+  const store = new CatalogStore(path);
+  store.upsert(makeRow());
+  store.close();
+  const db = new DatabaseSync(path);
+  db.exec("DROP INDEX idx_catalog_model_id");
+  db.close();
+}
+
+Deno.test({
+  name:
+    "CatalogStore: a read-only catalog without idx_catalog_model_id still opens and reads",
+  // Windows has no file modes; root writes any file whatever its mode.
+  ignore: Deno.build.os === "windows" || Deno.uid() === 0,
+  fn: () => {
+    using tempDb = makeTempDb();
+    catalogWithoutModelIdIndex(tempDb.path);
+    Deno.chmodSync(tempDb.path, 0o444);
+    try {
+      const store = new CatalogStore(tempDb.path);
+      try {
+        assertEquals(store.count(), 1);
+      } finally {
+        store.close();
+      }
+      assertEquals(hasModelIdIndex(tempDb.path), false);
+    } finally {
+      Deno.chmodSync(tempDb.path, 0o644);
+    }
+  },
+});
+
+Deno.test("CatalogStore: a catalog whose write lock is held opens without idx_catalog_model_id, and the next open builds it", () => {
+  using tempDb = makeTempDb();
+  catalogWithoutModelIdIndex(tempDb.path);
+  const writer = new DatabaseSync(tempDb.path);
+  writer.exec("BEGIN IMMEDIATE");
+  try {
+    const store = new CatalogStore(tempDb.path);
+    try {
+      assertEquals(store.count(), 1);
+    } finally {
+      store.close();
+    }
+  } finally {
+    writer.exec("ROLLBACK");
+    writer.close();
+  }
+  assertEquals(hasModelIdIndex(tempDb.path), false);
+
+  new CatalogStore(tempDb.path).close();
+  assertEquals(hasModelIdIndex(tempDb.path), true);
+});
+
+Deno.test("CatalogStore.hasSettledVersion: true only for a settled row of that version (swamp-club#6027)", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  store.upsert(makeRow({ version: 1 }));
+  store.upsert(
+    makeRow({ version: 2, id: "data-uuid-002", is_latest: 0, is_pending: 1 }),
+  );
+  const settled = (version: number) =>
+    store.hasSettledVersion("", "test-model", "model-001", "my-data", version);
+  assertEquals([settled(1), settled(2), settled(3)], [true, false, false]);
+  store.close();
 });

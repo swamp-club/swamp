@@ -31,6 +31,7 @@ import type { Workflow } from "../../domain/workflows/workflow.ts";
 import {
   analyzeWorkflowExpressions,
   changedStepTargets,
+  hasComputedDefinitionTags,
   isComputedStepTarget,
   readsSelfOrInputs,
   stepRetargetSourcesChanged,
@@ -46,6 +47,7 @@ import {
 } from "./resource_resolution.ts";
 import {
   type ConnectionContext,
+  creationTagResources,
   isAdminOnlyModelType,
   type RequestAuthority,
 } from "./shared.ts";
@@ -85,8 +87,46 @@ export async function authorizeStepTargets(
         describe(target)
       }`;
     }
+    if (!definitionTagsAllowed(authority, ctx, target)) {
+      return `Access denied: a workflow step added here sets definition tags on ${
+        describe(target)
+      }, which needs tag on it with and without them`;
+    }
   }
   return undefined;
+}
+
+/**
+ * computed tags are known only when the step runs, so they need tag on every
+ * behavior; a restricted type was judged as admin, which covers its tags
+ */
+function definitionTagsAllowed(
+  authority: RequestAuthority,
+  ctx: ConnectionContext,
+  target: StepTarget,
+): boolean {
+  if (
+    target.kind !== "direct" || target.definitionTags === undefined ||
+    isComputedStepTarget(target)
+  ) return true;
+  const modelType = normalizedType(target.modelType);
+  if (
+    isAdminOnlyModelType(
+      target.modelType,
+      modelType,
+      ctx.authConfig.restrictedModelTypes,
+    )
+  ) return true;
+  if (hasComputedDefinitionTags(target)) {
+    return authority.allowsAll("tag", "model");
+  }
+  return creationTagResources({
+    kind: "model",
+    name: target.modelName,
+    fields: { name: target.modelName, modelType },
+  }, target.definitionTags).every((resource) =>
+    authority.allows("tag", resource)
+  );
 }
 
 /**
@@ -215,7 +255,11 @@ async function stepAllowed(
     ? {
       kind: "model" as const,
       name,
-      fields: { name, modelType: normalizedType(target.modelType), tags: {} },
+      fields: {
+        name,
+        modelType: normalizedType(target.modelType),
+        tags: {},
+      },
     }
     : unresolvedAccessResource("model", name);
   const resource: AccessResource = {
@@ -232,6 +276,15 @@ async function stepAllowed(
     });
   }
   if (!allowed("run", resource)) return false;
+  // untagged above as well, so chosen tags never satisfy a grant on their own
+  if (
+    !definition && target.kind === "direct" && target.definitionTags &&
+    !hasComputedDefinitionTags(target) &&
+    !allowed("run", {
+      ...resource,
+      fields: { ...resource.fields, tags: { ...target.definitionTags } },
+    })
+  ) return false;
   if (typeArg) {
     const type = normalizedType(typeArg);
     return allowed("run", {
@@ -303,7 +356,8 @@ export async function authorizeWorkflowEdit(
   const checked = workflowStepTargets(after).filter((target) =>
     !stored.has(stepTargetKey(target)) ||
     (retargetable && isComputedStepTarget(target) &&
-      readsSelfOrInputs(target))
+      readsSelfOrInputs(target)) ||
+    (retargetable && hasComputedDefinitionTags(target))
   );
   const stepRefusal = await authorizeStepTargets(
     authority,

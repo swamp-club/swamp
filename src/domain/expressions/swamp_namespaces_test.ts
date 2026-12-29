@@ -29,6 +29,7 @@ import {
   parsesAsCel,
   readsSwampBinding,
   refusedOccurrenceLine,
+  selfDataReads,
   storedTextRefusal,
   type SwampScope,
   unlistedForeignRoots,
@@ -614,4 +615,33 @@ Deno.test("refusedOccurrenceLine: never cuts a surrogate pair in half", () => {
   const line = refusedOccurrenceLine("env.V", raw, "reason");
   assertEquals(line.includes("\ud83d"), false);
   assertStringIncludes(line, "a".repeat(108) + "…");
+});
+
+Deno.test("selfDataReads: names each instance read by member or literal index", () => {
+  const reads = (cel: string) => {
+    const r = selfDataReads(cel);
+    return r && { names: [...r.names].sort(), opaque: r.opaque };
+  };
+  assertEquals(reads("self.data.review.attributes.blocking == 0"), {
+    names: ["review"],
+    opaque: false,
+  });
+  assertEquals(
+    reads('self.data["state-main"].attributes.ok && has(self.data.extra)'),
+    { names: ["extra", "state-main"], opaque: false },
+  );
+  assertEquals(reads("self.name == 'x' && lifecycle.state == 'a'"), {
+    names: [],
+    opaque: false,
+  });
+});
+
+Deno.test("selfDataReads: a computed index or a whole self.data read is opaque, and a bound self is not the behavior", () => {
+  assertEquals(selfDataReads("self.data[args.name].attributes")?.opaque, true);
+  assertEquals(selfDataReads("size(self.data) > 0")?.opaque, true);
+  assertEquals(
+    selfDataReads("[1].exists(self, self.data == 1)")?.opaque,
+    false,
+  );
+  assertEquals(selfDataReads("self.data. =="), undefined);
 });

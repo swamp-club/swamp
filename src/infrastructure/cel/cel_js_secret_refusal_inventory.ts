@@ -112,6 +112,9 @@ export const ALLOWED_OPERATOR_SIGNATURES: readonly string[] = [
 
 export const INTERNAL_FUNCTION_SIGNATURES: readonly string[] = [
   "literal(string): string",
+  "now(): google.protobuf.Timestamp",
+  "google.protobuf.Timestamp.format(string): string",
+  "google.protobuf.Timestamp.format(string, string): string",
   "CelFileNamespace.contents(string, string): dyn",
   "CelDataNamespace.latest(string, string): dyn",
   "CelDataNamespace.version(string, string, int): dyn",
@@ -123,6 +126,9 @@ export const INTERNAL_FUNCTION_SIGNATURES: readonly string[] = [
   "CelDataNamespace.listVersions(string, string, list<dyn>): dyn",
   "CelDataNamespace.findByTag(string, string): dyn",
   "CelDataNamespace.findBySpec(string, string): dyn",
+  // takes a behavior name and returns a lifecycle state string, never a
+  // secret-bearing value; a Secret name argument is refused like any other
+  "CelDataNamespace.lifecycleState(string): dyn",
   "CelDataNamespace.query(string): dyn",
   "CelDataNamespace.query(string, string): dyn",
   "CelWorkersNamespace.connected(): dyn",

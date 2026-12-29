@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { RunTargetPolicy } from "./worker_run_targets.ts";
 import { z } from "zod";
 import { isZodSchemaLike } from "../zod_compat.ts";
 import { boundedRecord } from "../untrusted_parse.ts";
@@ -34,7 +35,17 @@ import type { SecretRedactor } from "../secrets/mod.ts";
 import { assertModelSecretsMetadataValid } from "./secret_destinations.ts";
 import { assertNoDataGlobalArguments } from "./data_field_extractor.ts";
 import type { MethodExecutionEvent } from "./method_events.ts";
+import type { WokenChain } from "./lifecycle.ts";
 import { CalVer } from "./calver.ts";
+import {
+  LIFECYCLE_ERROR_CODES,
+  type LifecycleDefinition,
+  LifecycleDefinitionSchema,
+  type LifecycleSelect,
+  unknownLifecycleFields,
+  validateLifecycle,
+} from "./lifecycle.ts";
+import { UserError } from "../errors.ts";
 import type { DefinitionRepository } from "../definitions/repositories.ts";
 import type { DataQueryService } from "../data/data_query_service.ts";
 import {
@@ -48,8 +59,13 @@ import {
   type OwnerDefinition,
 } from "../data/mod.ts";
 import type { UnifiedDataRepository } from "../data/repositories.ts";
+import type { AsCaller, AsCallerOptions } from "./caller_access.ts";
 import type { OutputRepository } from "./repositories.ts";
 import type { DataRecord } from "../data/data_record.ts";
+import type {
+  FindResourceQuery,
+  FindResourceResult,
+} from "../data/resource_lookup.ts";
 
 export interface ResourceOutputSpec {
   description?: string;
@@ -108,6 +124,8 @@ export const FileOutputSpecSchema = z.object({
 });
 
 export interface ResourceWriteOverrides {
+  /** the resource is gone: the record written is its deletion marker */
+  lifecycle?: "deleted";
   lifetime?: Lifetime;
   garbageCollection?: GarbageCollectionPolicy;
   tags?: Record<string, string>;
@@ -126,6 +144,7 @@ export interface FileWriterOverrides {
  * with an older serve
  */
 export const ResourceWriteOverridesSchema = z.object({
+  lifecycle: z.literal("deleted").optional(),
   lifetime: LifetimeSchema.optional(),
   garbageCollection: GarbageCollectionSchema.optional(),
   tags: boundedRecord(z.string(), z.string()).optional(),
@@ -184,6 +203,24 @@ export interface MethodContext {
   methodName: string;
 
   /**
+   * the behavior's lifecycle state when its type has a lifecycle: the latest
+   * record's state, or the initial state before the first; absent otherwise
+   */
+  readonly lifecycle?: { readonly state: string };
+
+  /**
+   * the serve instance this method runs on; set only for a node-local run,
+   * which serve starts on each of its own nodes and which commits nothing
+   */
+  readonly serve?: { readonly instanceId: string };
+
+  /**
+   * the immediate caller when another behavior's runModel started this run;
+   * absent otherwise. Set by swamp, never from arguments or tags
+   */
+  readonly calledBy?: CalledBy;
+
+  /**
    * W3C trace headers for this execution; pass them to spawned subprocesses or
    * outbound requests. Always this execution's own context, even with
    * concurrent methods. Empty when tracing is off.
@@ -226,6 +263,9 @@ export interface MethodContext {
     select?: string,
   ) => Promise<DataRecord[] | unknown[]>;
 
+  /** the latest record of one spec under one name, in every instance of a type */
+  findResource?: (query: FindResourceQuery) => Promise<FindResourceResult>;
+
   createFileWriter?: (
     specName: string,
     name: string,
@@ -248,6 +288,9 @@ export interface MethodContext {
     affinityKey?: string;
   };
 
+  /** placement fields an empty value cleared; never leaves this host */
+  clearedPlacement?: readonly string[];
+
   /**
    * the step declared external writes the data-plane write path does not track;
    * forces fail-instead-of-redispatch on worker disconnect
@@ -259,10 +302,19 @@ export interface MethodContext {
 
   onEvent?: (event: MethodExecutionEvent) => void;
 
+  // The run initiator is independent of user-supplied tags and method inputs.
+  initiatedBy?: string;
+
   tagOverrides?: Record<string, string>;
 
   /** applied after specName and tagOverrides, before data output overrides */
   runtimeTags?: Record<string, string>;
+
+  /**
+   * set inside a workflow run a signal has woken; trusted for the lifecycle
+   * chain because only signal delivery writes it, unlike tags
+   */
+  wokenChain?: WokenChain;
 
   dataOutputOverrides?: Array<{
     specName: string;
@@ -302,11 +354,17 @@ export interface MethodContext {
   createCelEnvironment: () => Environment;
 
   /**
-   * calls another model's method inline; the caller's extension must declare
-   * the target in manifest dependencies (built-ins, user models and
-   * same-extension calls are exempt). Not available remotely.
+   * calls any installed model's method inline; from a remote worker the nested
+   * run happens on the orchestrator, which refuses control-plane and shell
+   * targets
    */
   runModel?: (options: RunModelOptions) => Promise<RunModelResult>;
+
+  /**
+   * acts as whoever started this run, within a ceiling. Absent on a remote
+   * worker and in a method that was itself run this way
+   */
+  asCaller?: (options: AsCallerOptions) => Promise<AsCaller>;
 
   /**
    * approves a suspended manual_approval gate; the workflow stays suspended
@@ -330,11 +388,26 @@ export interface MethodContext {
 
   _currentOutputId?: string;
 
+  /** registers a nested run's tracker row before its record is first saved */
+  _registerNestedRun?: (outputId: string) => void;
+
   _invocationProvenance?: {
     triggeredBy: "model";
     parentOutputId?: string;
     callerExtension?: string;
+    initiatedBy?: string;
+    workflowId?: string;
+    workflowRunId?: string;
+    stepName?: string;
   };
+}
+
+export interface CalledBy {
+  readonly kind: "behavior";
+  /** in normalized form, such as "@acme/ledger" */
+  readonly modelType: string;
+  readonly modelName: string;
+  readonly method: string;
 }
 
 export type RunModelOptions =
@@ -352,6 +425,8 @@ export interface RunModelByType {
   name: string;
   method: string;
   arguments?: Record<string, unknown>;
+  /** set on the definition only when this call creates it */
+  definitionTags?: Record<string, string>;
 }
 
 export type RunModelResult =
@@ -413,6 +488,8 @@ export interface InvocationTracking {
   depth: number;
   ancestors: ReadonlySet<string>;
   breadthCounter: { count: number };
+  /** set by a worker's call, and holds for every run below it */
+  targets?: RunTargetPolicy;
 }
 
 export interface DataHandle {
@@ -442,6 +519,7 @@ export interface ResolvedDataWriterOptions {
   streaming?: boolean;
   tags: Record<string, string>;
   ownerDefinition?: OwnerDefinition;
+  lifecycle?: "deleted";
 }
 
 export interface DataWriter {
@@ -634,11 +712,19 @@ export interface ModelDefinition<
 
   reports?: string[];
 
+  lifecycle?: LifecycleDefinition;
+
   /**
    * ordered chronologically by toVersion; the last entry's toVersion must equal
    * version
    */
   upgrades?: VersionUpgrade[];
+
+  /**
+   * "admin": under serve, only an admin may write a definition of this type,
+   * and it runs only as an admin last saved it. Running stays a `run` grant
+   */
+  definedBy?: "admin";
 
   /**
    * lazily builds the bundle for out-of-process execution when a step
@@ -662,8 +748,7 @@ export interface ModelDefinition<
 
   /**
    * scoped name of the providing extension, set by the loader at registration;
-   * undefined for built-in and user-authored models. Used for runtime
-   * dependency authorization.
+   * undefined for built-in and user-authored models
    */
   extensionName?: string;
 
@@ -679,6 +764,38 @@ export interface ExtensionMemberSet {
   checks?: Record<string, CheckDefinition>;
   resources?: Record<string, ResourceOutputSpec>;
 }
+
+/** a lifecycle an extension attaches to a type it does not own */
+export interface LifecycleAttachment {
+  sourcePath: string;
+  /** the pulled extension's name, else the repo-relative source path */
+  owner: string;
+  /** absent when the extension loaded and declares no lifecycle */
+  lifecycle?: LifecycleDefinition;
+  /** why the attached lifecycle cannot be used: it is invalid */
+  refusal?: string;
+  /** absent when it applies to every definition of the type */
+  select?: LifecycleSelect;
+}
+
+/** an extension the catalog says attaches a lifecycle, before it loads */
+export interface ExpectedLifecycleAttacher {
+  type: string;
+  sourcePath: string;
+  /** the row's own spelling, so a listed type's load can find the row */
+  catalogSourcePath?: string;
+  owner: string;
+}
+
+export interface LifecycleAttachments {
+  expected: ReadonlyMap<string, ExpectedLifecycleAttacher>;
+  applied: ReadonlyMap<string, LifecycleAttachment>;
+}
+
+const NO_ATTACHMENTS: LifecycleAttachments = {
+  expected: new Map(),
+  applied: new Map(),
+};
 
 export interface LazyModelEntry {
   type: ModelType;
@@ -705,6 +822,40 @@ export interface SourceRefreshOptions {
   force?: boolean;
 }
 
+// parsed here as the loader parses an export, so an in-process definition gets
+// the same refusals and defaults; a definition without a lifecycle is returned as is
+function assertLifecycleDeclarable(model: ModelDefinition): ModelDefinition {
+  if (model.lifecycle === undefined) return model;
+  const key = model.type.normalized;
+  const parsed = LifecycleDefinitionSchema.safeParse(model.lifecycle);
+  if (!parsed.success) {
+    const problems = parsed.error.issues.map((issue) =>
+      `  - ${issue.path.join(".") || "lifecycle"}: ${issue.message}`
+    );
+    throw new UserError(
+      `Behavior type "${key}" declares an invalid lifecycle:\n` +
+        problems.join("\n"),
+      LIFECYCLE_ERROR_CODES.lifecycleInvalid,
+    );
+  }
+  // unparsed only when built in code; the loader parsed an extension's
+  for (const issue of unknownLifecycleFields(model.lifecycle)) {
+    registryLogger.warn`Behavior type ${key}: ${issue.message}`;
+  }
+  const lifecycle = parsed.data;
+  const issues = validateLifecycle(lifecycle, {
+    ownTypes: [key],
+  });
+  if (issues.length > 0) {
+    throw new UserError(
+      `Behavior type "${key}" declares an invalid lifecycle:\n` +
+        issues.map((issue) => `  - ${issue.message}`).join("\n"),
+      LIFECYCLE_ERROR_CODES.lifecycleInvalid,
+    );
+  }
+  return { ...model, lifecycle };
+}
+
 export class ModelRegistry {
   private models = new Map<string, ModelDefinition>();
   private lazyTypes = new Map<string, LazyModelEntry>();
@@ -726,34 +877,52 @@ export class ModelRegistry {
   private extensionAttacher: ((type: string) => Promise<void>) | null = null;
   private extensionsAttached = new Set<string>();
   private extensionAttachWarned = new Set<string>();
+  /** type -> source path; replaced whole from the catalog */
+  private expectedLifecycleAttachers = new Map<
+    string,
+    Map<string, ExpectedLifecycleAttacher>
+  >();
+  /** the catalog's static read of each lazy type's own export; null until read */
+  private catalogLifecycleDeclarations: {
+    declaring: ReadonlySet<string>;
+    unverified: ReadonlySet<string>;
+    known: ReadonlySet<string>;
+  } | null = null;
+  /** type -> source path; recorded as each extension attaches */
+  private lifecycleAttachments = new Map<
+    string,
+    Map<string, LifecycleAttachment>
+  >();
   private sourceRefresher:
-    | ((options?: SourceRefreshOptions) => Promise<void>)
+    | ((options?: SourceRefreshOptions) => Promise<number>)
     | null = null;
-  private sourceRefreshRunning: Promise<void> | null = null;
-  private sourceRefreshQueued: Promise<void> | null = null;
+  private sourceRefreshRunning: Promise<number> | null = null;
+  private sourceRefreshQueued: Promise<number> | null = null;
   private sourceRefreshForceQueued = false;
 
   setSourceRefresher(
-    refresher: ((options?: SourceRefreshOptions) => Promise<void>) | null,
+    refresher: ((options?: SourceRefreshOptions) => Promise<number>) | null,
   ): void {
     this.sourceRefresher = refresher;
   }
 
   /**
-   * swaps changed types for long-lived processes. Passes never overlap: calls
-   * during one pass share the next one, which is forced if any caller forced.
+   * swaps changed types for long-lived processes and resolves to how many it
+   * reloaded. Passes never overlap: calls during one pass share the next one,
+   * and its count, which is forced if any caller forced.
    */
   refreshSources(
-    schedule: (pass: () => Promise<void>) => Promise<void> = (pass) => pass(),
+    schedule: (pass: () => Promise<number>) => Promise<number> = (pass) =>
+      pass(),
     options?: SourceRefreshOptions,
-  ): Promise<void> {
+  ): Promise<number> {
     const refresher = this.sourceRefresher;
-    if (!refresher) return Promise.resolve();
+    if (!refresher) return Promise.resolve(0);
     if (this.sourceRefreshQueued) {
       if (options?.force) this.sourceRefreshForceQueued = true;
       return this.sourceRefreshQueued;
     }
-    const run = (force: boolean): Promise<void> => {
+    const run = (force: boolean): Promise<number> => {
       const pass = schedule(() => refresher(force ? { force } : undefined))
         .finally(() => {
           if (this.sourceRefreshRunning === pass) {
@@ -867,6 +1036,174 @@ export class ModelRegistry {
     this.typeLoadPromises.delete(key);
     this.extensionsAttached.delete(key);
     this.extensionAttachWarned.delete(key);
+    this.lifecycleAttachments.delete(key);
+  }
+
+  setExpectedLifecycleAttachers(
+    attachers: readonly ExpectedLifecycleAttacher[],
+  ): void {
+    const next = new Map<string, Map<string, ExpectedLifecycleAttacher>>();
+    for (const attacher of attachers) {
+      const key = ModelType.create(attacher.type).normalized;
+      const bySource = next.get(key) ?? new Map();
+      bySource.set(attacher.sourcePath, attacher);
+      next.set(key, bySource);
+    }
+    this.expectedLifecycleAttachers = next;
+  }
+
+  setCatalogLifecycleDeclarations(declarations: {
+    declaring: ReadonlySet<string>;
+    unverified: ReadonlySet<string>;
+    known: ReadonlySet<string>;
+  }): void {
+    this.catalogLifecycleDeclarations = declarations;
+  }
+
+  /** the catalog's static read of each lazy type's lifecycle timers; null until read */
+  private catalogTimerDeclarations: {
+    declaring: ReadonlySet<string>;
+    unverified: ReadonlySet<string>;
+    known: ReadonlySet<string>;
+  } | null = null;
+  setCatalogTimerDeclarations(declarations: {
+    declaring: ReadonlySet<string>;
+    unverified: ReadonlySet<string>;
+    known: ReadonlySet<string>;
+  }): void {
+    this.catalogTimerDeclarations = declarations;
+  }
+
+  /** an unanswered lazy type or an unapplied attacher is unverified: load it to know */
+  timerBearingTypes(): { bearing: Set<string>; unverified: Set<string> } {
+    const bearing = new Set<string>();
+    const unverified = new Set<string>();
+    for (const [key, model] of this.models) {
+      if ((model.lifecycle?.timers?.length ?? 0) > 0) bearing.add(key);
+    }
+    for (const [key, attachments] of this.lifecycleAttachments) {
+      for (const attachment of attachments.values()) {
+        if ((attachment.lifecycle?.timers?.length ?? 0) > 0) bearing.add(key);
+      }
+    }
+    for (const [key, expected] of this.expectedLifecycleAttachers) {
+      const applied = this.lifecycleAttachments.get(key);
+      for (const sourcePath of expected.keys()) {
+        if (!bearing.has(key) && !applied?.has(sourcePath)) unverified.add(key);
+      }
+    }
+    const catalog = this.catalogTimerDeclarations;
+    for (const key of this.lazyTypes.keys()) {
+      if (this.models.has(key) || bearing.has(key)) continue;
+      if (catalog?.declaring.has(key)) bearing.add(key);
+      else if (!catalog?.known.has(key) || catalog.unverified.has(key)) {
+        unverified.add(key);
+      }
+    }
+    return { bearing, unverified };
+  }
+
+  /**
+   * the types that may carry a lifecycle, importing nothing; a lazy type the
+   * catalog cannot answer for is unverified, and a caller loads it to know
+   */
+  lifecycleBearingTypes(): { bearing: Set<string>; unverified: Set<string> } {
+    const bearing = new Set<string>([
+      ...this.expectedLifecycleAttachers.keys(),
+      ...this.lifecycleAttachments.keys(),
+    ]);
+    const unverified = new Set<string>();
+    for (const [key, model] of this.models) {
+      if (model.lifecycle !== undefined) bearing.add(key);
+    }
+    const catalog = this.catalogLifecycleDeclarations;
+    for (const key of this.lazyTypes.keys()) {
+      if (this.models.has(key) || bearing.has(key)) continue;
+      if (catalog?.declaring.has(key)) bearing.add(key);
+      else if (!catalog?.known.has(key) || catalog.unverified.has(key)) {
+        unverified.add(key);
+      }
+    }
+    return { bearing, unverified };
+  }
+
+  recordLifecycleAttachment(
+    type: string | ModelType,
+    attachment: LifecycleAttachment,
+  ): void {
+    const key = (typeof type === "string" ? ModelType.create(type) : type)
+      .normalized;
+    const bySource = this.lifecycleAttachments.get(key) ?? new Map();
+    bySource.set(attachment.sourcePath, attachment);
+    this.lifecycleAttachments.set(key, bySource);
+  }
+
+  /** drops what the matching sources attached; every source when none match */
+  removeLifecycleAttachments(
+    type: string | ModelType,
+    matches: (sourcePath: string) => boolean = () => true,
+  ): void {
+    const key = (typeof type === "string" ? ModelType.create(type) : type)
+      .normalized;
+    const bySource = this.lifecycleAttachments.get(key);
+    if (!bySource) return;
+    for (const sourcePath of [...bySource.keys()]) {
+      if (matches(sourcePath)) bySource.delete(sourcePath);
+    }
+    if (bySource.size === 0) this.lifecycleAttachments.delete(key);
+  }
+
+  /** a source listing several types attached to each, so it is removed from all */
+  removeLifecycleAttachmentsBySource(
+    matches: (sourcePath: string) => boolean,
+  ): void {
+    for (const type of [...this.lifecycleAttachments.keys()]) {
+      this.removeLifecycleAttachments(type, matches);
+    }
+  }
+
+  clearLifecycleAttachments(): void {
+    this.lifecycleAttachments.clear();
+  }
+
+  allExpectedLifecycleAttachers(): ExpectedLifecycleAttacher[] {
+    return [...this.expectedLifecycleAttachers.values()].flatMap((bySource) => [
+      ...bySource.values(),
+    ]);
+  }
+
+  /** every attached lifecycle that cannot be used, for doctor */
+  lifecycleAttachmentRefusals(): {
+    type: string;
+    sourcePath: string;
+    refusal: string;
+  }[] {
+    const out: { type: string; sourcePath: string; refusal: string }[] = [];
+    for (const [type, bySource] of this.lifecycleAttachments) {
+      for (const attachment of bySource.values()) {
+        if (attachment.refusal === undefined) continue;
+        out.push({
+          type,
+          sourcePath: attachment.sourcePath,
+          refusal: attachment.refusal,
+        });
+      }
+    }
+    return out.sort((a, b) =>
+      a.type === b.type
+        ? (a.sourcePath < b.sourcePath ? -1 : 1)
+        : (a.type < b.type ? -1 : 1)
+    );
+  }
+
+  /** two Map gets, so a type nothing attaches to costs no read */
+  lifecycleAttachmentsOf(type: string | ModelType): LifecycleAttachments {
+    const key = (typeof type === "string" ? ModelType.create(type) : type)
+      .normalized;
+    const expected = this.expectedLifecycleAttachers.get(key);
+    const applied = this.lifecycleAttachments.get(key);
+    if (!expected && !applied) return NO_ATTACHMENTS;
+    return { expected: expected ?? new Map(), applied: applied ?? new Map() };
   }
 
   async ensureTypeLoaded(type: string | ModelType): Promise<void> {
@@ -956,6 +1293,8 @@ export class ModelRegistry {
 
   promoteFromLazy(model: ModelDefinition): void {
     const key = model.type.normalized;
+    // refused before the lazy entry goes, so every later load repeats the reason
+    assertLifecycleDeclarable(model);
     this.lazyTypes.delete(key);
     if (!this.models.has(key)) {
       this.register(model);
@@ -967,6 +1306,8 @@ export class ModelRegistry {
     if (this.models.has(key)) {
       throw new Error(`Behavior type already registered: ${key}`);
     }
+
+    model = assertLifecycleDeclarable(model);
 
     if (!CalVer.isValid(model.version)) {
       throw new Error(

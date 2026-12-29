@@ -79,6 +79,40 @@ Deno.test("bareImportsFromDenoInfo: each bare import a local module writes, with
   ]);
 });
 
+Deno.test("bareImportsFromDenoInfo: a percent-encoded npm:/ or jsr:/ subpath target reads as the range written", () => {
+  const found = bareImportsFromDenoInfo({
+    modules: [{
+      specifier: url("models", "a.ts"),
+      dependencies: [
+        {
+          specifier: "std-path/posix",
+          code: { specifier: "jsr:/@std/path@%5E1/posix" },
+        },
+        {
+          specifier: "ms/index.js",
+          code: { specifier: "npm:/ms@%5E2/index.js" },
+        },
+        { specifier: "broken", code: { specifier: "npm:/x@%E0%A4%A/y" } },
+        {
+          specifier: "remote",
+          code: { specifier: "https://esm.sh/x@%5E1" },
+        },
+      ],
+    }],
+  });
+  const importer = path("models", "a.ts");
+  assertEquals(found, [
+    {
+      importer,
+      specifier: "std-path/posix",
+      target: "jsr:/@std/path@^1/posix",
+    },
+    { importer, specifier: "ms/index.js", target: "npm:/ms@^2/index.js" },
+    { importer, specifier: "broken", target: "npm:/x@%E0%A4%A/y" },
+    { importer, specifier: "remote", target: "https://esm.sh/x@%5E1" },
+  ]);
+});
+
 Deno.test("bareImportsFromDenoInfo: remote and node_modules modules are not the extension's source", () => {
   const found = bareImportsFromDenoInfo({
     modules: [

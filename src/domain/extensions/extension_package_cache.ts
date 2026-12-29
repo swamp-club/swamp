@@ -71,6 +71,8 @@ export interface PackageCacheHashInput {
   datastoreFilePaths: string[];
   reportFilePaths: string[];
   webhookFilePaths: string[];
+  auditSinkFilePaths: string[];
+  eventSourceFilePaths: string[];
   workflowFilePaths: string[];
   additionalFilePaths: string[];
   binaryFilePaths: string[];
@@ -197,6 +199,25 @@ export async function computePackageCacheHash(
     parts,
     unread,
   );
+  // audit sinks and event sources only when present, so existing hashes hold
+  if (input.auditSinkFilePaths.length > 0) {
+    await appendFileGroup(
+      "auditSinks",
+      input.auditSinkFilePaths,
+      rootDir,
+      parts,
+      unread,
+    );
+  }
+  if (input.eventSourceFilePaths.length > 0) {
+    await appendFileGroup(
+      "eventSources",
+      input.eventSourceFilePaths,
+      rootDir,
+      parts,
+      unread,
+    );
+  }
   await appendFileGroup(
     "workflows",
     input.workflowFilePaths,
@@ -326,12 +347,21 @@ function serializeManifestForHash(manifest: ExtensionManifest): string {
   if (manifest.visibility !== undefined) {
     lines.push(`visibility=${manifest.visibility}`);
   }
+  if (manifest.minSwampVersion !== undefined) {
+    lines.push(`minSwampVersion=${manifest.minSwampVersion}`);
+  }
   lines.push(`models=${JSON.stringify(manifest.models)}`);
   lines.push(`workflows=${JSON.stringify(manifest.workflows)}`);
   lines.push(`vaults=${JSON.stringify(manifest.vaults)}`);
   lines.push(`datastores=${JSON.stringify(manifest.datastores)}`);
   lines.push(`reports=${JSON.stringify(manifest.reports)}`);
   lines.push(`webhooks=${JSON.stringify(manifest.webhooks)}`);
+  if (manifest.auditSinks.length > 0) {
+    lines.push(`auditSinks=${JSON.stringify(manifest.auditSinks)}`);
+  }
+  if (manifest.eventSources.length > 0) {
+    lines.push(`eventSources=${JSON.stringify(manifest.eventSources)}`);
+  }
   lines.push(`skills=${JSON.stringify(manifest.skills)}`);
   lines.push(`include=${JSON.stringify(manifest.include)}`);
   lines.push(`additionalFiles=${JSON.stringify(manifest.additionalFiles)}`);

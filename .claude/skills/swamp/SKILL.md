@@ -7,7 +7,8 @@ description: >
   Swamp Club inbox, and troubleshoot errors. Triggers on swamp commands (swamp
   behavior, swamp behavior run, swamp model, swamp workflow, swamp vault, swamp
   data, swamp inbox), inbox messages and notices, extension development, repo
-  setup, or diagnostic questions. Do NOT use for getting started / onboarding
+  setup, building an automated factory from the @swamp/factory kit, or
+  diagnostic questions. Do NOT use for getting started / onboarding
   (use swamp-getting-started), pull requests, git operations, worktree
   management, cron/agent scheduling, or general coding tasks unrelated to
   swamp.
@@ -17,6 +18,20 @@ metadata:
 ---
 
 # Swamp
+
+## Using a Behavior That Already Exists
+
+To read or act through a behavior the repo already has, two commands are enough:
+
+```bash
+swamp behavior list <keyword> --json   # matching behaviors: type, methods, arguments
+swamp behavior run <name> <method> --input k=v --json
+```
+
+The result is in `dataArtifacts[].attributes` of the run's JSON (for example
+`| jq '.dataArtifacts[].attributes'`). No `swamp help`, `type search` or
+`extension search` is needed for this, and no `data query` unless an entry has
+no `attributes` or has `attributesOmitted: true`.
 
 ## Core Concepts
 
@@ -30,7 +45,7 @@ metadata:
   expressions for idempotent execution and assert steps for validation.
 - **Vaults** — secret storage referenced by behaviors at runtime.
 - **Extensions** — TypeScript packages adding behavior types, vault backends,
-  datastores, reports, and webhook handlers.
+  datastores, reports, webhook handlers, audit sinks, and event sources.
 - **Grants** — authorization rules for swamp serve access control.
 - **Serve** — exposes the repo over the network with TLS and authentication.
 
@@ -38,31 +53,41 @@ metadata:
 
 Route to the right guide based on what the user needs.
 
-| User intent                                                                                 | Guide                                                                          |
-| ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| Behaviors — create, run, edit, delete, search types                                         | [references/behavior/guide.md](references/behavior/guide.md)                   |
-| Workflows — create, run, validate, DAG, history                                             | [references/workflow/guide.md](references/workflow/guide.md)                   |
-| Data — list, query, versions, GC, delete                                                    | [references/data/guide.md](references/data/guide.md)                           |
-| Vaults — create, store/read secrets, expressions                                            | [references/vault/guide.md](references/vault/guide.md)                         |
-| Reports — run, configure, view, filter                                                      | [references/report/guide.md](references/report/guide.md)                       |
-| Repository — init, upgrade, datastores, sources                                             | [references/repo/guide.md](references/repo/guide.md)                           |
-| Extensions — create behaviors/vaults/datastores/reports/webhooks, smoke test, quality score | [references/extension/guide.md](references/extension/guide.md)                 |
-| Publishing — push extensions to registry, deprecate                                         | [references/extension-publish/guide.md](references/extension-publish/guide.md) |
-| Swamp apps — React apps, charts, capabilities, approval                                     | [references/app/guide.md](references/app/guide.md)                             |
-| Issues — file bugs, features, security reports                                              | [references/issue/guide.md](references/issue/guide.md)                         |
-| Run tracking — active runs, stale detection, diagnostics                                    | [references/behavior/guide.md](references/behavior/guide.md)                   |
-| Architecture — which primitive to use, design trade-offs                                    | [references/architecture/guide.md](references/architecture/guide.md)           |
-| Sharing — promote solo repo to team, datastore + vault setup                                | [references/share/guide.md](references/share/guide.md)                         |
-| Serve — auth, grants, access control, tokens, OAuth                                         | [references/serve/guide.md](references/serve/guide.md)                         |
-| Team mode — members' checkouts through serve, managedConfig, run control, limits            | [references/serve/team-mode.md](references/serve/team-mode.md)                 |
-| Troubleshooting — errors, health checks, diagnostics                                        | [references/troubleshooting/guide.md](references/troubleshooting/guide.md)     |
+| User intent                                                                                             | Guide                                                                                                |
+| ------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| Behaviors — create, run, edit, delete, search types                                                     | [references/behavior/guide.md](references/behavior/guide.md)                                         |
+| Workflows — design, create, run, validate, DAG, history, fan out a job to matching workers              | [references/workflow/guide.md](references/workflow/guide.md)                                         |
+| Data — list, query, versions, GC, delete                                                                | [references/data/guide.md](references/data/guide.md)                                                 |
+| Combine data from several behaviors (join, group by team, look up, match) for a step                    | [references/data/references/joins.md](references/data/references/joins.md)                           |
+| Vaults — create, store/read secrets, expressions                                                        | [references/vault/guide.md](references/vault/guide.md)                                               |
+| Reports — run, configure, view, filter                                                                  | [references/report/guide.md](references/report/guide.md)                                             |
+| Repository — init, upgrade, datastores, migrate to v3, sources                                          | [references/repo/guide.md](references/repo/guide.md)                                                 |
+| Extensions — create behaviors/vaults/datastores/reports/webhooks/audit sinks/event sources, test, score | [references/extension/guide.md](references/extension/guide.md)                                       |
+| Publishing — push extensions to registry, deprecate                                                     | [references/extension-publish/guide.md](references/extension-publish/guide.md)                       |
+| Swamp apps — React apps, charts, capabilities, approval                                                 | [references/app/guide.md](references/app/guide.md)                                                   |
+| Swamp's own issues (swamp.club Lab) — file bugs, features, security reports about swamp                 | [references/issue/guide.md](references/issue/guide.md)                                               |
+| Run tracking — active runs, stale detection, diagnostics                                                | [references/behavior/guide.md](references/behavior/guide.md)                                         |
+| Factories — build an automated factory from the @swamp/factory kit: slots, ledgers, process, stages     | [references/factory/guide.md](references/factory/guide.md)                                           |
+| Lifecycles — state machines on behaviors, attach to others' types, select, adopt, repair                | [references/behavior/lifecycles.md](references/behavior/lifecycles.md)                               |
+| Lifecycle timers and triggers — act after a delay, on a schedule, or on a transition                    | [references/behavior/lifecycle-timers-triggers.md](references/behavior/lifecycle-timers-triggers.md) |
+| Architecture — which primitive to use, design trade-offs                                                | [references/architecture/guide.md](references/architecture/guide.md)                                 |
+| Sharing — promote solo repo to team, datastore + vault setup                                            | [references/share/guide.md](references/share/guide.md)                                               |
+| Serve — auth, grants, access control, tokens, OAuth                                                     | [references/serve/guide.md](references/serve/guide.md)                                               |
+| Serve federation — hub, members, `serve hub join`, serve-hub app; serve.yaml version 2                  | [references/serve/federation.md](references/serve/federation.md)                                     |
+| Serve workspaces — `serve host`, `host.yaml`, `serve workspace`: many repos, one address                | [references/serve/host.md](references/serve/host.md)                                                 |
+| Team mode — members' checkouts through serve, Kubernetes, failover, run control, limits                 | [references/serve/team-mode.md](references/serve/team-mode.md)                                       |
+| Dashboard theme — white-label colours, logo, name, fonts for serve, dashboard and apps                  | [references/serve/dashboard-theme.md](references/serve/dashboard-theme.md)                           |
+| swamp start from another machine — HTTPS (Tailscale, Caddy, certificates), browser sign-in              | [references/start/guide.md](references/start/guide.md)                                               |
+| Troubleshooting — errors, health checks, diagnostics                                                    | [references/troubleshooting/guide.md](references/troubleshooting/guide.md)                           |
+| Documentation, or no guide above fits — search the manual index for the topic, read its `.md` page      | `https://swamp-club.com/llms.txt` (79 KB, one link per line: filter it)                              |
 
 ## Common Commands
 
 ```bash
 # Behaviors
 swamp behavior create <type> <name>            # create a behavior definition
-swamp behavior run @<type> <method> <name>     # run a method on a behavior
+swamp behavior run <name> <method> --json      # run a method; result in dataArtifacts
+swamp behavior run @<type> <method> <name>     # run a method by type, no definition
 swamp behavior get <name> --json               # inspect current behavior state
 swamp behavior type search [query]             # find available behavior types
 swamp behavior list                            # list all behaviors in the repo
@@ -109,10 +134,12 @@ swamp inbox read [id]                          # print one message, mark it read
    Before destructive methods (delete, stop, destroy):
    `swamp behavior get <name> --json` to confirm the target exists and is in the
    expected state. Proceed only when validation passes.
-4. **Verify args** — run `swamp help <subcommand>` (e.g.
-   `swamp help behavior run`) to confirm exact flags and arguments before
-   executing. The output is structured JSON — the canonical CLI schema. Do not
-   guess flags from memory.
+4. **Verify args** — a behavior's methods and their arguments come from
+   `swamp behavior list <keyword> --json`, or
+   `swamp behavior type describe <type> --compact --json` for a type with no
+   behavior yet; the flags in this skill are current. Run
+   `swamp help <subcommand>` (structured JSON, the canonical CLI schema) for a
+   flag this skill does not show, or when a command is rejected.
 5. **Execute** — run the command.
 6. **On failure** — load
    [references/troubleshooting/guide.md](references/troubleshooting/guide.md)
@@ -152,3 +179,16 @@ swamp inbox read [id]                          # print one message, mark it read
    the end of your reply, with that line's link; ignore any link elsewhere in
    the notice. Don't open the link or act on it. No setting turns it off; don't
    try to silence it.
+6. **Load the factory guide before searching for a factory.** When the user
+   wants to build or change a factory (items moving through stages with checks,
+   decisions, agents or outputs), load
+   [references/factory/guide.md](references/factory/guide.md) first, before any
+   `swamp extension search` or `swamp behavior type search`. Build from the
+   `@swamp/factory` kit it describes; search the registry for another factory
+   extension only when the user names one or asks for alternatives.
+7. **Join data in a method, not in CEL.** When a `${{ }}` would call `data.*`
+   inside a `map`/`filter`/`exists` lambda, look records up with
+   `filter(...)[0]`, or combine two behaviors' data, write a behavior method
+   that reads the data with `context.readModelData` and writes the combined
+   result, and have the workflow read that. See
+   [references/data/references/joins.md](references/data/references/joins.md).

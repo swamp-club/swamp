@@ -7,6 +7,7 @@
   - [Module exports both model and behavior](#module-exports-both-model-and-behavior)
   - [Type defined in both extensions/models/ and extensions/behaviors/](#type-defined-in-both-extensionsmodels-and-extensionsbehaviors)
   - [Behavior missing from the registry catalog (uncatalogued-model)](#behavior-missing-from-the-registry-catalog-uncatalogued-model)
+  - [Method missing from the registry listing (partial-method-listing)](#method-missing-from-the-registry-listing-partial-method-listing)
   - [Content uses collectives that don't match](#content-uses-collectives-that-dont-match)
   - [Unknown resource spec / Unknown file spec](#unknown-resource-spec-or-unknown-file-spec)
   - [Model type already registered](#model-type-already-registered)
@@ -17,6 +18,7 @@
   - [No such key in CEL expressions](#no-such-key-specname-in-cel-expressions)
   - [Property not found in expression path validation](#property-not-found-in-expression-path-validation)
   - [Extension has formatting or lint issues](#extension-has-formatting-or-lint-issues)
+  - [Extension uses dynamic import()](#extension-uses-dynamic-import)
   - [Syntax errors on load](#syntax-errors-on-load)
 - [Configuration](#configuration)
 - [Verification Commands](#verification-commands)
@@ -83,6 +85,48 @@ export const behavior = {
 ```
 
 Republish after the fix; the new version is catalogued.
+
+### Method missing from the registry listing (`partial-method-listing`)
+
+The listing reads each method's definition from source text: the behavior file,
+and files of the same extension it imports by name with a relative path. A
+method wrapped in a call, or imported from a package, as a default or through
+`import *`, is listed by name with no description or arguments; a spread or
+`methods` value that push cannot read adds none of its methods. Define the
+method where the file shows it:
+
+```typescript
+// Read — a member of an object literal a function in this file returns
+function snapshotMethods(type: string) {
+  return { snapshot: { description: "...", arguments: z.object({}), execute } };
+}
+const VM_SNAPSHOTS = snapshotMethods("qemu");
+
+export const behavior = {
+  // ...
+  methods: { snapshotVm: VM_SNAPSHOTS.snapshot },
+};
+
+// Read too — a named import from a file of this extension
+import { snapshot } from "./_lib/snapshots.ts";
+
+// Listed by name only — the definition is not in the source as an object
+const snapshot = withRetries(snapshotMethod);
+```
+
+The warning also names arguments it could not read, per method:
+
+| Message                         | Cause and fix                                                                                                                                          |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `no type for x`                 | `x`'s schema is made inside a function (`port()`; one passed in, `wrap(z.string())`, is read) or comes from a package; write it inline or as a `const` |
+| `no description for x`          | `.describe()` or `.meta()` takes a variable; use a string literal                                                                                      |
+| `nothing from X`                | An object or spread push cannot reach; declare it as a `const` and import it by name                                                                   |
+| `may be wrong as well as short` | `pick`, `omit`, `partial` or `merge` is not evaluated; write the resulting object, or accept it                                                        |
+| `left out, since the registry…` | More than 30 arguments; fold related ones into an object                                                                                               |
+
+The warning is non-blocking: push lists it but never asks to confirm. If the
+code must stay as it is, accept the finding with
+`// swamp-quality-ignore partial-method-listing: <reason>` anywhere in the file.
 
 ### "Content uses collectives that don't match"
 
@@ -288,6 +332,23 @@ types, or patterns that `deno lint --fix` cannot auto-correct.
 
 You can also run `swamp extension fmt <manifest-path> --check` to preview issues
 without modifying files.
+
+### "Extension uses dynamic import()"
+
+Push blocks any `.ts` module that calls `import()`, because a dynamic import
+breaks CJS/ESM interop once bundled. `swamp extension fmt` cannot fix it.
+Replace each call with a static top-level import:
+
+```typescript
+// Wrong — blocked by push
+const { S3Client } = await import("npm:@aws-sdk/client-s3@3.700.0");
+
+// Correct
+import { S3Client } from "npm:@aws-sdk/client-s3@3.700.0";
+```
+
+When formatting or lint issues come with it, the message names both fixes: run
+`fmt` for those, and still replace the dynamic import by hand.
 
 ### Syntax errors on load
 

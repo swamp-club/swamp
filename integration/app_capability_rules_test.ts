@@ -22,6 +22,7 @@ import { join } from "@std/path";
 import type * as client from "../packages/client/protocol.ts";
 import type * as serve from "../src/serve/protocol.ts";
 import {
+  APP_DEVICE_CAPABILITIES,
   CAPABILITY_REQUESTS,
   exposedRequestTypes,
 } from "../packages/app-sdk/capabilities.ts";
@@ -38,6 +39,11 @@ const EXPOSED_TO_APPS = [
   "data.search",
   "data.subscribe",
   "data.versions",
+  "model.lifecycle.history",
+  "federation.member.get",
+  "federation.member.list",
+  "file.list",
+  "file.read",
   "model.get",
   "model.method.run",
   "model.output.search",
@@ -74,6 +80,19 @@ Deno.test("app capabilities: the exposed set is exactly this list", () => {
   assertEquals([...exposedRequestTypes()].sort(), [...EXPOSED_TO_APPS].sort());
 });
 
+Deno.test("app capabilities: federation:read reaches the member reads and never a token or a removal", () => {
+  assertEquals([...CAPABILITY_REQUESTS["federation:read"]].sort(), [
+    "federation.member.get",
+    "federation.member.list",
+  ]);
+  for (const type of Object.values(CAPABILITY_REQUESTS).flat()) {
+    assert(
+      !/^federation\.(token\.|member\.remove$|link\.)/.test(type),
+      type,
+    );
+  }
+});
+
 Deno.test("app capabilities: no capability reaches a secret or the access layer", () => {
   for (const type of Object.values(CAPABILITY_REQUESTS).flat()) {
     assert(
@@ -101,6 +120,8 @@ Deno.test("app capabilities: the frame is never given same-origin", () => {
     assert(token !== "allow-same-origin", token);
     assert(!token.startsWith("allow-top-navigation"), token);
     assert(token !== "allow-modals", token);
+    // the dashboard starts downloads, after a click and only with downloads:write
+    assert(!token.startsWith("allow-downloads"), token);
   }
   assertEquals([...tokens].sort(), [
     "allow-forms",
@@ -130,6 +151,27 @@ Deno.test("app capabilities: the dashboard frame takes its sandbox from APP_SAND
     assert(direct || aliased, `sandbox={${name}} is not APP_SANDBOX`);
   }
   assert(!/allow-scripts/.test(text), "AppFrame spells out sandbox tokens");
+});
+
+Deno.test("app capabilities: the device capabilities are exactly these; the dashboard acts for each", () => {
+  assertEquals([...APP_DEVICE_CAPABILITIES], [
+    "microphone",
+    "clipboard:write",
+    "downloads:write",
+  ]);
+});
+
+Deno.test("app capabilities: a device capability reaches no serve request", () => {
+  for (const capability of APP_DEVICE_CAPABILITIES) {
+    assertEquals(Object.hasOwn(CAPABILITY_REQUESTS, capability), false);
+  }
+});
+
+Deno.test("app capabilities: the frame is delegated no browser feature; the dashboard records and copies for it", async () => {
+  const text = await Deno.readTextFile(
+    join(ROOT, "packages/dashboard/src/apps/AppFrame.tsx"),
+  );
+  assert(!/\ballow=/.test(text), "AppFrame sets an allow attribute");
 });
 
 Deno.test("app capabilities: an app's frames never travel on the dashboard's socket", async () => {

@@ -77,6 +77,53 @@ Deno.test("readAppBundle: refuses another collective's name", async () => {
   });
 });
 
+Deno.test("readAppBundle: refuses an app.yaml that claims an older platform than a capability needs", async () => {
+  await withApp(
+    async (dir) => {
+      await assertRejects(
+        () => readAppBundle(dir, "@acme/ext"),
+        UserError,
+        'App @acme/cost cannot be published. It asks for federation:read, added in app platform 1.6, but app.yaml declares platform 1. Set platform: "1.6" in app.yaml.',
+      );
+    },
+    `name: "@acme/cost"\ntitle: Cost\nbridge: 1\ncapabilities: [federation:read]\n`,
+  );
+});
+
+Deno.test("readAppBundle: ships an app whose platform covers its capabilities", async () => {
+  await withApp(
+    async (dir) => {
+      const bundle = await readAppBundle(dir, "@acme/ext");
+      assertEquals(bundle.descriptor.capabilities, ["federation:read"]);
+    },
+    `name: "@acme/cost"\ntitle: Cost\nbridge: 1\nplatform: "1.6"\ncapabilities: [federation:read]\n`,
+  );
+});
+
+Deno.test("readAppBundle: refuses a type-wide methods entry on a platform before 1.10", async () => {
+  const descriptor = (platform: string) =>
+    `name: "@acme/cost"\ntitle: Cost\nbridge: 1\nplatform: "${platform}"\nmethods:\n  - type: "@acme/agent"\n    methods: [run]\n`;
+  await withApp(
+    async (dir) => {
+      await assertRejects(
+        () => readAppBundle(dir, "@acme/ext"),
+        UserError,
+        'It grants methods on any behavior of type @acme/agent, added in app platform 1.10, but app.yaml declares platform 1.9. Set platform: "1.10" in app.yaml.',
+      );
+    },
+    descriptor("1.9"),
+  );
+  await withApp(
+    async (dir) => {
+      const bundle = await readAppBundle(dir, "@acme/ext");
+      assertEquals(bundle.descriptor.methods, [
+        { type: "@acme/agent", methods: ["run"] },
+      ]);
+    },
+    descriptor("1.10"),
+  );
+});
+
 Deno.test("readAppBundle: refuses an unbuilt app", async () => {
   await withApp(async (dir) => {
     await Deno.remove(join(dir, "dist", "index.html"));

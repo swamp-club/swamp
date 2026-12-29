@@ -47,6 +47,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { ModelMethodDescribeResponse } from "../../serve/protocol.ts";
+import { ModelMethodDescribeReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -110,6 +111,7 @@ export function createModelMethodDescribeCommand(syntax: CommandSyntax) {
             type: "model.method.describe",
             payload: { modelIdOrName, methodName },
           },
+          ModelMethodDescribeReplySchema,
         );
         const renderer = createModelMethodDescribeRenderer(
           cliCtx.outputMode,

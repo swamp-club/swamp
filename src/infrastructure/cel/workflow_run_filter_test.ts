@@ -236,6 +236,7 @@ Deno.test("evaluateWorkflowRunFilter: every WorkflowRunFilterContext field resol
     triggerSource: "manual",
     failedStep: "lint",
     failureReason: "exit 1",
+    approvalRejected: true,
   };
   // typed against WorkflowRunFilterContext so a new field fails type checking
   // until listed here, and a field named like a cel-js constant fails instead
@@ -252,6 +253,7 @@ Deno.test("evaluateWorkflowRunFilter: every WorkflowRunFilterContext field resol
     triggerSource: 'triggerSource == "manual"',
     failedStep: 'failedStep == "lint"',
     failureReason: 'failureReason == "exit 1"',
+    approvalRejected: "approvalRejected",
   };
   for (const [field, predicate] of Object.entries(predicates)) {
     assertEquals(
@@ -266,4 +268,16 @@ Deno.test("validateWorkflowRunFilter: reports a filter that reads inputs through
   for (const filter of ["has(inputs.x)", '"a" in inputs', "size(inputs) > 0"]) {
     assertEquals(validateWorkflowRunFilter(filter).referencesInputs, true);
   }
+});
+
+Deno.test("evaluateWorkflowRunFilter: approvalRejected tells a rejected run from one that failed on an error", () => {
+  const errored = { ...RUN, status: "failed", failedStep: "lint" };
+  const rejected = { ...errored, approvalRejected: true };
+  const filter = 'status == "failed" && !approvalRejected';
+
+  assertEquals(validateWorkflowRunFilter(filter).valid, true);
+  assertEquals(evaluateWorkflowRunFilter(filter, errored), true);
+  assertEquals(evaluateWorkflowRunFilter(filter, rejected), false);
+  assertEquals(evaluateWorkflowRunFilter("approvalRejected", rejected), true);
+  assertEquals(evaluateWorkflowRunFilter("approvalRejected", RUN), false);
 });

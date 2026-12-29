@@ -865,3 +865,23 @@ Deno.test("isSettledStatus: only a finished run is settled", () => {
   assertEquals(isSettledStatus("failed"), true);
   assertEquals(isSettledStatus("cancelled"), true);
 });
+
+Deno.test("executionErrorFrom: records a lifecycle refusal's code, and no code for any other failure", () => {
+  assertEquals(
+    executionErrorFrom(new UserError("refused", "wrong_state")).code,
+    "wrong_state",
+  );
+  assertEquals(
+    executionErrorFrom(
+      new Error("outer", {
+        cause: new UserError("lost", "lifecycle_transition_lost"),
+      }),
+    ).code,
+    "lifecycle_transition_lost",
+  );
+  assertEquals("code" in executionErrorFrom(new Error("boom")), false);
+  assertEquals(
+    "code" in executionErrorFrom(new UserError("x", "method_execution_failed")),
+    false,
+  );
+});

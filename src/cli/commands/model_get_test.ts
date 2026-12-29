@@ -43,3 +43,16 @@ Deno.test("modelGetCommand is registered as subcommand of the model group", asyn
   const getCmd = commands.find((c) => c.getName() === "get");
   assertEquals(getCmd !== undefined, true);
 });
+
+Deno.test("modelGetCommand: offers --with-lifecycle-graph on both surfaces", async () => {
+  const { createModelGetCommand, BEHAVIOR_GET_SYNTAX, MODEL_GET_SYNTAX } =
+    await import("./model_get.ts");
+  for (const syntax of [BEHAVIOR_GET_SYNTAX, MODEL_GET_SYNTAX]) {
+    const command = createModelGetCommand(syntax);
+    assertEquals(
+      command.getOption("with-lifecycle-graph")?.flags,
+      ["--with-lifecycle-graph"],
+      syntax.invocation,
+    );
+  }
+});

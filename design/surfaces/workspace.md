@@ -20,6 +20,16 @@ There are two kinds:
   `swamp workspace import` or the import form on the `swamp start` page.
   Nothing is moved or copied.
 
+`swamp repo init` and `swamp repo upgrade` also register the repo where it is,
+as `workspace import` does, after the init or upgrade succeeds. A folder
+already listed, under any name or spelling, is reported as listed and gets no
+second entry. Registering never fails the command: a list that can't be read
+or written is reported in the result's `workspace` field and left unchanged.
+Only the CLI wires this (`createRepoWorkspaceRegistrar`); `repoInit` and
+`repoUpgrade` called without it register nothing, so tests and SDK callers
+never write the user's list. An upgrade adds back a repo that
+`workspace remove` took off the list.
+
 A serve host takes the workspaces it serves from the registry
 ([The host](./serve-workspaces.md#the-host) in serve workspaces says how).
 Its root creates each workspace a `workspace.create` request makes where
@@ -31,6 +41,11 @@ a repo the user registers is listed on that user's host.
 
 `swamp start` uses workspaces for its tasks and launches; see
 [start.md](./start.md).
+
+Searching behaviors across every registered workspace is planned in
+[cross-workspace behavior search](../enablers/cross-workspace-behavior-search.md).
+It reads the registry and each workspace's YAML, and never runs code from a
+workspace.
 
 ## Commands
 
@@ -61,6 +76,14 @@ unique and so are folders. Trust lives only in the registry, never in the
 workspace, because an imported repo can carry any files it likes. The file is
 schema-versioned, written atomically with mode 0600 under
 `workspaces.json.lock`, and never rewritten when it can't be read.
+
+A behavior or workflow search in one repo names the workspace it runs in
+(`findCurrentWorkspace`). It compares the repo's real path with the stored
+paths first and looks no other folder up on disk when one is equal. Only when
+none is does it resolve the listed folders, 32 at a time, to find an entry
+stored as a link; the first such entry in the list wins. No search removes an
+entry. One whose folder is missing is kept, because its drive may not be
+mounted and the entry holds the user's trust.
 
 Before the registry existed, `swamp start` only created folders under the data
 dir. The first read of a registry that doesn't exist yet adopts every repo

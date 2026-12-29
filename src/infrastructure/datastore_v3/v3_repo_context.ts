@@ -23,16 +23,19 @@
  * the process's hold on the writer lock
  */
 
+import { ensureV3BaseFilesOwnerIndex } from "./base_files_owner_index.ts";
 import { clearServeUnreachableLatches } from "./serve_datastore_client.ts";
 import { bindRenewalUnanswered } from "./explicit_model_leases.ts";
 import { dirname, join, resolve } from "@std/path";
 import {
   type DatastoreConfig,
+  explicitLockTimeoutMs,
   type FilesystemDatastoreConfig,
   isCustomDatastoreConfig,
   resolveLockTimeoutMs,
 } from "../../domain/datastore/datastore_config.ts";
 import {
+  assertV3BucketHost,
   bindV3BucketDatastore,
   boundV3BucketLocation,
   v3BucketBindingAt,
@@ -47,7 +50,9 @@ import { resolveCustomProvider } from "../persistence/datastore_global_lock.ts";
 import {
   type CatchUpOptions,
   datastoreKeyFilter,
+  type LandFinishedWritesOptions,
   openV3Datastore,
+  type V3CommitOutcome,
   v3CommitsDbPath,
   type V3Datastore,
   v3OutboxPath,
@@ -55,27 +60,42 @@ import {
 import {
   compactionBound,
   DEFAULT_COMPACTION_POLICY,
+  type HistoryCompactionOutcome,
 } from "../../domain/datastore_v3/compaction_policy.ts";
+import type { CompactionProgress } from "../../domain/datastore_v3/commit_store.ts";
 import type { ChunkCollectionReport } from "../../domain/datastore_v3/chunk_collector.ts";
 import {
   acquireV3WriterLock,
   advanceV3WriterLease,
   assertV3WriterCurrent,
+  COMMIT_SECTION_LEASE_POLL,
   holdsCurrentV3WriterLease,
   holdsV3WriterLock,
   onV3HoldRetaken,
   onV3LeaseTaken,
   refuseLiveV3LegacyWriter,
+  setV3WriterBusyServeAddress,
   tryAcquireV3WriterLock,
   V3WriterBusyError,
   v3WriterFence,
   type V3WriterLeaseHolder,
   v3WriterLeaseHolder,
+  type V3WriterLockRelease,
 } from "./v3_writer_lock.ts";
 import {
   peekDatastoreOwner,
   peekHighWaterCursor,
+  readDatastoreOwnerStrict,
 } from "./sqlite_commit_store.ts";
+import { prewarmForBacklog } from "./recovery_prewarm.ts";
+import { minOf } from "../../domain/array_extrema.ts";
+import { readModelStateDir, v3CatalogPath } from "./record_path_guard.ts";
+import {
+  type DroppedCommitsRepair,
+  type DroppedPartition,
+  READ_MODEL_STATE_FILE,
+  type ReadModelSettlingCause,
+} from "./sqlite_read_model.ts";
 import { countPendingOutboxEntries } from "./sqlite_commit_outbox.ts";
 import {
   judgeRecordedProcess,
@@ -86,6 +106,7 @@ import {
 import { hostnameOf, localProcess } from "./process_identity.ts";
 import {
   acquireV3Replication,
+  MAX_SYNC_DEADLINE_MS,
   type ReplicationHandle,
   setV3ClosingDeadline,
   v3ClosingDeadline,
@@ -94,8 +115,10 @@ import {
 } from "./litestream/v3_replication.ts";
 import {
   assertV3ChunksCollectable,
+  clearV3LineageSnapshots,
   collectV3Lineages,
   makeV3CopyCurrent,
+  migrateV3CopySchema,
   prepareV3WriterLineage,
   pruneV3Heads,
   publishV3Head,
@@ -105,15 +128,21 @@ import {
   V3LineageOutrankedError,
   v3ReplicaCheckOf,
 } from "./litestream/v3_copy.ts";
+import { V3RestoreError } from "./litestream/litestream_restorer.ts";
 import { BrokenLineageMoveGuard } from "../../domain/datastore_v3/broken_lineage_move.ts";
 import { isLineageBroken } from "../../domain/datastore_v3/replica_verification.ts";
 import { atomicWriteTextFile } from "../persistence/atomic_write.ts";
 import { catalogNamesOfCommit } from "../../domain/datastore_v3/name_history_replay.ts";
+import { OpenWorkElsewhereError } from "../../domain/datastore/datastore_sync_service.ts";
 import { PartitionKey } from "../../domain/datastore_v3/partition_key.ts";
+import { isUuid } from "../../domain/models/model_lookup.ts";
 import type { DirtyNamePin } from "./v3_catalog.ts";
 import {
+  announceRecovery,
+  checkoutPeers,
   holdsOwnWriterMarker,
-  readWriterMarkerFile,
+  markerPathOfRecoveryError,
+  otherLiveWriters,
   recoverInterruptedWriter,
   recoverOwnPredecessor,
   removeOwnWriterMarker,
@@ -153,13 +182,23 @@ import { removeStaleOutputSummaries } from "../persistence/output_summary_index.
 import { removeStaleRunIndexes } from "../persistence/workflow_run_index.ts";
 import { storageNamespaceOf } from "../../domain/datastore_v3/chunk_store.ts";
 import {
+  HeadPublishRateLimitedError,
   V3ChunkCollectionDeferredError,
   V3ReplicationError,
   V3ReplicationUnavailableError,
 } from "../../domain/datastore_v3/litestream_replication.ts";
 import { ReplicationGroupCommit } from "../../domain/datastore_v3/replication_group_commit.ts";
 import { HeadPublishPacer } from "../../domain/datastore_v3/head_publish_pacer.ts";
-import { closeServeLockClients } from "./serve_lock.ts";
+import {
+  type DistributedLock,
+  LockTimeoutError,
+} from "../../domain/datastore/distributed_lock.ts";
+import { FileLock } from "../persistence/file_lock.ts";
+import { closeServeLockClients, createServeLock } from "./serve_lock.ts";
+import {
+  heldServeLeaseOf,
+  leaseLockKeyOfPartition,
+} from "./serve_lease_registry.ts";
 import type {
   CatchUpRequest,
   DeliveredCatchUp,
@@ -167,24 +206,39 @@ import type {
 import { abortableSleep } from "../http/rate_limit.ts";
 import {
   type BucketWriteRefusal,
+  bucketWriteRefusal,
   withBucketWriteScope,
 } from "./bucket_write_retry.ts";
 import type { RepositoryFactoryConfig } from "../persistence/repository_factory.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import { commandStopSignal } from "../process/shutdown_handlers.ts";
-import { withSpan } from "../tracing/tracer.ts";
+import {
+  activeSpanAttributeSetter,
+  getTracer,
+  withSpan,
+} from "../tracing/tracer.ts";
 import { unreadableContentLookup } from "./unreadable_content_lookup.ts";
+import {
+  drainAllOwed,
+  hydrateOwedPartitions,
+  type LazyHydration,
+  lazyHydrationOf,
+  type OwedDrainReport,
+  v3OwedFileHook,
+} from "./lazy_hydration.ts";
 import { assertV3CheckoutJoinable } from "./v3_checkout_join.ts";
 import { v3ForeignContentFetcher } from "./v3_foreign_content.ts";
 import { isChunkQuarantine } from "../../domain/datastore/datastore_storage.ts";
 import { serveUpstreamAt } from "./serve_upstream_registry.ts";
 import { ServeUnreachableError } from "./serve_upstream_errors.ts";
 import { LockCatchUpBehindError } from "./serve_catch_up.ts";
+import { closeSharedServeHttp } from "./serve_shared_http.ts";
 import {
   FOLLOW_COMPACTION_BUDGET_MS,
   followEachWithin,
 } from "./serve_compaction_follow.ts";
 import {
+  anyServeOffline,
   reportQueuedOffline,
   resetServeOffline,
   serveOfflineAt,
@@ -192,9 +246,14 @@ import {
 import { type ServeFeedWatch, watchServeFeed } from "./serve_feed_client.ts";
 import { processRuntimeSlot } from "../runtime/process_runtime.ts";
 
+import { bridgesV3Replica } from "../../domain/datastore/v3_hosting.ts";
+import { ensureReplicaIdentity } from "./litestream/replica_bridge.ts";
+import { retryingControlPlane } from "./bucket_write_retry.ts";
+import { datastoreWriterLeaseStore } from "./datastore_writer_lease_store.ts";
+
 const logger = getSwampLogger(["datastore", "v3"]);
 
-export { v3ReplicatesAt };
+export { setV3WriterBusyServeAddress, v3ReplicatesAt };
 
 export type V3DatastoreConfig = V3DatastoreLocation | FilesystemDatastoreConfig;
 
@@ -204,8 +263,20 @@ export async function v3DatastoreConfigOf(
   config: DatastoreConfig,
 ): Promise<V3DatastoreConfig> {
   if (!isCustomDatastoreConfig(config)) return config;
-  return boundV3BucketLocation(config) ??
-    bindV3BucketDatastore(repoDir, config, await resolveCustomProvider(config));
+  const bound = boundV3BucketLocation(config);
+  if (bound !== undefined) return bound;
+  const provider = await resolveCustomProvider(config);
+  // refused before anything is read or written in the user's datastore
+  assertV3BucketHost(provider, config.type);
+  // the identity is read before the synchronous bind, which keys the copy by it
+  const bridgeIdentity = bridgesV3Replica(provider)
+    ? await ensureReplicaIdentity(
+      retryingControlPlane(datastoreWriterLeaseStore(provider, config.type)),
+    )
+    : undefined;
+  return bindV3BucketDatastore(repoDir, config, provider, {
+    ...(bridgeIdentity !== undefined ? { bridgeIdentity } : {}),
+  });
 }
 
 export function v3BucketNamespacedStoreAt(
@@ -223,9 +294,106 @@ export function v3ServeControlPlaneAt(
   return v3NamespacedStore(v3ControlPlaneAt(location.path), location.namespace);
 }
 
+/** a hint for messages only: read without the lease, and none when unreadable */
+export function peekV3DatastoreOwner(
+  repoDir: string,
+  config: V3DatastoreConfig,
+): DatastoreOwner | undefined {
+  return peekDatastoreOwner(v3CommitsDbPath(config.path, repoDir));
+}
+
+/**
+ * the claim a direct checkout's control-plane write would meet. Control-plane
+ * writes take no lease, so this read is the only check: it fails closed, and a
+ * claim that lands between it and the write is not seen
+ */
+export async function v3DirectWriteRefusal(
+  repoDir: string,
+  config: V3DatastoreConfig,
+  wayOut?: (ownerAddress: string) => string,
+): Promise<DatastoreClaimedError | undefined> {
+  const path = v3CommitsDbPath(config.path, repoDir);
+  try {
+    // claims are written under the lease, so none lands while this process holds a current one
+    await ensureV3CopyCurrent(repoDir, config, "read", {
+      recheck: !holdsCurrentV3WriterLease(config.path),
+    });
+  } catch (error) {
+    // a refusal already says nothing changed and carries its own code
+    if (error instanceof UserError) throw error;
+    throw markErrorPaths(
+      new UserError(
+        `Could not bring this checkout's copy of the v3 datastore at ${config.path} up to date to read whether it is claimed: ${
+          errorMessage(error).replace(/\.+$/, "")
+        }. Nothing was changed; run the command again.`,
+      ),
+      [config.path],
+    );
+  }
+  let owner: DatastoreOwner | undefined;
+  try {
+    owner = readDatastoreOwnerStrict(path);
+  } catch (error) {
+    throw markErrorPaths(
+      new UserError(
+        `Could not read whether this v3 datastore is claimed from ${path}: ${
+          errorMessage(error).replace(/\.+$/, "")
+        }. Nothing was changed; run the command again, and if it fails the same way, check that file.`,
+      ),
+      [path],
+    );
+  }
+  const refusal = claimRefusal(owner, ownerCheckOf(config, undefined));
+  if (refusal === undefined || wayOut === undefined) return refusal;
+  return new DatastoreClaimedError(
+    refusal.owner,
+    refusal.detail,
+    wayOut(refusal.owner.address),
+  );
+}
+
+/** a non-owner's writes meet the claim; reads never do */
+export function v3DirectControlPlaneAt(
+  repoDir: string,
+  config: V3DatastoreConfig,
+  wayOut?: (ownerAddress: string) => string,
+): WritableDatastoreControlPlaneStore {
+  const store = v3ServeControlPlaneAt(config);
+  // every write checks, so a long-lived process such as the dashboard sees a later claim
+  const allowed = async () => {
+    const refusal = await v3DirectWriteRefusal(repoDir, config, wayOut);
+    if (refusal !== undefined) throw refusal;
+  };
+  return {
+    get: (key, options) => store.get(key, options),
+    list: (prefix) => store.list(prefix),
+    put: async (key, data) => {
+      await allowed();
+      await store.put(key, data);
+    },
+    putIfAbsent: async (key, data) => {
+      await allowed();
+      return await store.putIfAbsent(key, data);
+    },
+    delete: async (key) => {
+      await allowed();
+      await store.delete(key);
+    },
+  };
+}
+
 /** this process runtime's handles, holds and serve registrations */
 interface RepoContextState {
   readonly opened: Map<string, V3Datastore>;
+  /** the opened handles that owe their checkout model data files, by key */
+  readonly lazyCheckouts: Map<string, LazyCheckoutEntry>;
+  /**
+   * checkouts this process writes locally on a filesystem datastore: the lease
+   * is taken only around each commit
+   */
+  readonly sectionedWriters: Map<string, SectionedWriter>;
+  /** tests of the whole-command hold a bucket writer still takes */
+  wholeCommandHoldForTesting: boolean;
   /** synced once each at teardown, then released; empty unless replication is on */
   readonly replications: Map<string, ReplicationHandle[]>;
   /**
@@ -250,6 +418,18 @@ interface RepoContextState {
   readonly currentCopies: Set<string>;
   /** restored copies, so their writers restart a lineage */
   readonly restoredCopies: Set<string>;
+  /**
+   * copies a reader's restore moved the read model of without the lease, so
+   * only replayed: the next write-mode refresh repairs the partitions the
+   * dropped commits wrote under the lease, or rebuilds whole when undefined
+   */
+  readonly repairOwed: Map<string, readonly DroppedPartition[] | undefined>;
+  /**
+   * following copies read as they were though they needed a restore: no
+   * leader's feed is followed from them
+   */
+  readonly unrestoredFollowerCopies: Set<string>;
+  readonly trailingFollowerCopies: Set<string>;
   /**
    * kept across teardowns, so a later lease in the process still finds its copy's
    * lineage
@@ -311,6 +491,8 @@ interface RepoContextState {
   >;
   /** the collections still running; each logs its own failure */
   readonly lineageCollections: Set<Promise<void>>;
+  /** when this process last took each datastore's writer lease, for its first image */
+  readonly leaseTakenAt: Map<string, number>;
   readonly groupCommits: Map<string, ReplicationGroupCommit>;
   /**
    * not reset when serve's lineage restarts: a restarted lineage's first head is
@@ -322,11 +504,23 @@ interface RepoContextState {
   readonly deferredCollections: Set<string>;
   /** stopped all at once by closeV3Datastores */
   readonly feedWatches: ServeFeedWatch[];
-  teardownTiming: { probeGraceMs: number; releaseBoundMs: number };
+  readonly commitOutcomeListeners: Set<V3CommitOutcomeListener>;
+  /** a follower's copy work in flight, by handle key */
+  readonly follows: Map<string, V3FollowInFlight>;
+  followWorkForTesting: ((signal: AbortSignal) => Promise<void>) | undefined;
+  copyRefreshForTesting: typeof makeV3CopyCurrent | undefined;
+  teardownTiming: {
+    probeGraceMs: number;
+    releaseBoundMs: number;
+    closingCompactionBudgetMs?: number;
+  };
 }
 
 const repoState = processRuntimeSlot<RepoContextState>(() => ({
   opened: new Map(),
+  lazyCheckouts: new Map(),
+  sectionedWriters: new Map(),
+  wholeCommandHoldForTesting: false,
   replications: new Map(),
   owedReplications: new Set(),
   commandConfirmed: false,
@@ -334,6 +528,9 @@ const repoState = processRuntimeSlot<RepoContextState>(() => ({
   lineageListening: false,
   currentCopies: new Set(),
   restoredCopies: new Set(),
+  repairOwed: new Map(),
+  unrestoredFollowerCopies: new Set(),
+  trailingFollowerCopies: new Set(),
   copiesByDatastore: new Map(),
   releases: [],
   markedCheckouts: new Map(),
@@ -349,16 +546,99 @@ const repoState = processRuntimeSlot<RepoContextState>(() => ({
   publishing: new Map(),
   headPacers: new Map(),
   lineageCollections: new Set(),
+  leaseTakenAt: new Map(),
   groupCommits: new Map(),
   publishedMarks: new Map(),
   publishListeners: new Map(),
   deferredCollections: new Set(),
   feedWatches: [],
+  commitOutcomeListeners: new Set(),
+  follows: new Map(),
+  followWorkForTesting: undefined,
+  copyRefreshForTesting: undefined,
   teardownTiming: {
     probeGraceMs: STORAGE_PROBE_GRACE_MS,
     releaseBoundMs: UNREACHABLE_RELEASE_BOUND_MS,
   },
 }));
+
+interface LazyCheckoutEntry {
+  /** resolved, as the locks and teardown name the datastore */
+  readonly path: string;
+  readonly namespace: string;
+  readonly lazy: LazyHydration;
+  readonly runPartitionsOf: (runId: string) => readonly string[];
+}
+
+/** a follow aborted at close honours it before its install; past this it is left */
+const FOLLOW_CLOSE_WAIT_MS = 5_000;
+
+interface V3FollowInFlight {
+  readonly done: Promise<void>;
+  readonly abort: AbortController;
+  readonly startedAt: number;
+}
+
+/** serve's own store, once per store and off this thread; see base_files_owner_index.ts */
+export function ensureV3BaseFilesOwnerIndexAt(
+  repoDir: string,
+  config: V3DatastoreConfig,
+): Promise<boolean> {
+  return ensureV3BaseFilesOwnerIndex(
+    v3DatastoreFor(repoDir, config).commitStore,
+    v3CommitsDbPath(config.path, repoDir),
+  );
+}
+
+/** the directory this checkout's copy of the datastore, and its sidecar's files, live in */
+export function v3CopyDirAt(
+  repoDir: string,
+  config: V3DatastoreConfig,
+): string {
+  return dirname(v3CommitsDbPath(config.path, repoDir));
+}
+
+export function setV3FollowWorkForTesting(
+  work: ((signal: AbortSignal) => Promise<void>) | undefined,
+): void {
+  repoState().followWorkForTesting = work;
+}
+
+/** stands in for the restore a refresh runs; disposing puts the real one back */
+export function setV3CopyRefreshForTesting(
+  refresh: typeof makeV3CopyCurrent,
+): Disposable {
+  repoState().copyRefreshForTesting = refresh;
+  return {
+    [Symbol.dispose]: () => {
+      repoState().copyRefreshForTesting = undefined;
+    },
+  };
+}
+
+export type V3CommitOutcomeListener = (
+  datastorePath: string,
+  outcome: V3CommitOutcome,
+) => void;
+
+function tellCommitOutcome(datastore: string, outcome: V3CommitOutcome): void {
+  for (const listener of repoState().commitOutcomeListeners) {
+    try {
+      listener(datastore, outcome);
+    } catch {
+      // A listener's failure is its own.
+    }
+  }
+}
+
+/** serve's leader judges from these whether it can still commit */
+export function onV3CommitOutcome(
+  listener: V3CommitOutcomeListener,
+): () => void {
+  const listeners = repoState().commitOutcomeListeners;
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
 
 export type V3CommandCommits =
   | { readonly committed: true }
@@ -459,13 +739,78 @@ export async function refreshV3FollowerCopy(
     repoState().currentCopies.delete(key);
     // A retake by a lost hold's renewal meanwhile makes the copy the
     // writer's: the refresh then leaves it to the retake's own restore.
-    await ensureV3CopyCurrent(repoDir, config, "read", {
+    const refresh = await ensureV3CopyCurrent(repoDir, config, "read", {
       stillCurrent: () => !holdsCurrentV3WriterLease(config.path),
+      following: true,
       ...(signal !== undefined ? { signal } : {}),
     });
+    // the tick then follows no feed until a restore runs
+    if (refresh.followRestoreSkipped !== undefined) {
+      throw new V3RestoreError(
+        `this node's copy must be restored from the lineage before it follows the leader, and the restore did not run: ${refresh.followRestoreSkipped}`,
+      );
+    }
   }
   signal?.throwIfAborted();
   await repoState().opened.get(key)?.catchUp();
+}
+
+/** the copy's datastore when this process has it open */
+export function openV3DatastoreAt(
+  repoDir: string,
+  config: V3DatastoreConfig,
+): V3Datastore | undefined {
+  return repoState().opened.get(handleKey(repoDir, config));
+}
+
+export interface V3ReadModelStanding {
+  readonly settling: boolean;
+  readonly cause: ReadModelSettlingCause | "copy-not-current" | undefined;
+  /** a reopened handle restarts its count, so the pair is compared */
+  readonly handle: object | undefined;
+  readonly resets: number;
+}
+
+// never opens a handle: a checkout with none open is settling only while its
+// copy is not current
+export function v3ReadModelStanding(
+  repoDir: string,
+  config: V3DatastoreConfig,
+): V3ReadModelStanding {
+  const key = handleKey(repoDir, config);
+  const handle = repoState().opened.get(key);
+  if (handle === undefined) {
+    const current = repoState().currentCopies.has(key);
+    return {
+      settling: !current,
+      cause: current ? undefined : "copy-not-current",
+      handle: undefined,
+      resets: 0,
+    };
+  }
+  const cause = handle.readModel.settlingCause();
+  return {
+    settling: cause !== undefined,
+    cause,
+    handle,
+    resets: handle.readModel.resetCount(),
+  };
+}
+
+/** a following boot or refresh skipped a restore it needed; a restore clears it */
+export function v3FollowerCopyUnrestored(
+  repoDir: string,
+  config: V3DatastoreConfig,
+): boolean {
+  return repoState().unrestoredFollowerCopies.has(handleKey(repoDir, config));
+}
+
+/** a following boot restored nothing and left the gap to the leader's feed */
+export function v3FollowerCopyTrails(
+  repoDir: string,
+  config: V3DatastoreConfig,
+): boolean {
+  return repoState().trailingFollowerCopies.has(handleKey(repoDir, config));
 }
 
 /**
@@ -490,7 +835,7 @@ export function v3DatastoreFor(
     // retake) continues the copy's lineage when it may; a writer prepares its
     // own once its copy is current
     repoState().lineageListening = true;
-    onV3LeaseTaken(async (path, fence) => {
+    onV3LeaseTaken(async (path, fence, predecessorClean) => {
       // Safe before the copy is current: a lineage continues only while
       // no other writer started one since.
       for (
@@ -498,10 +843,13 @@ export function v3DatastoreFor(
       ) {
         await recordV3LeaseFence(copy, fence);
       }
-      // serve's retake of a lost hold recovers what a writer between its two
-      // holds left; a first hold recovers in recoverAndMark and a read-only
-      // hold never recovers
-      if (v3ReplicatesAt(path) || !holdsV3WriterLock(path)) return;
+      // serve's retake of a lost hold, and a commit section taking over from a
+      // holder that left entries, recovers what that holder left; a first hold
+      // recovers in recoverAndMark, and a read-only hold recovers its own
+      if (
+        v3ReplicatesAt(path) || !holdsV3WriterLock(path) ||
+        predecessorClean === true
+      ) return;
       for (const [key, handle] of repoState().opened) {
         if (
           resolve(handle.datastorePath) === resolve(path) &&
@@ -536,11 +884,40 @@ export function v3DatastoreFor(
       ...(repoState().serveFollowerCopies.has(key)
         ? { serveFollower: true }
         : {}),
+      ...(lazyModelFilesOf(config) ? { lazyModelFiles: true } : {}),
       writerFence: () => v3WriterFence(config.path),
+      liveWriters: () => otherLiveWriters(repoDir),
+      peers: () => checkoutPeers(repoDir),
+      commitSection: () => {
+        const writer = repoState().sectionedWriters.get(key);
+        return writer === undefined
+          ? undefined
+          : <T>(land: () => Promise<T>) => runCommitSection(writer, land);
+      },
+      onCommitOutcome: (outcome) => {
+        // while replicating, a commit counts once replicated, not once applied
+        if (outcome.kind === "applied" && v3ReplicatesAt(config.path)) return;
+        tellCommitOutcome(resolve(config.path), outcome);
+      },
       replicatedMark: () =>
         v3ReplicatesAt(config.path)
           ? repoState().publishedMarks.get(resolve(config.path)) ?? -1
           : undefined,
+      confirmReplicated: async (signal) => {
+        const datastore = resolve(config.path);
+        const use = repoState().replications.get(datastore)?.[0];
+        // this handle, not opened's: teardown has emptied it by the closing compaction
+        const self = handle;
+        if (use === undefined || self === undefined) return false;
+        await syncAndPublish(
+          datastore,
+          use,
+          [self],
+          v3SyncDeadlineMs(),
+          signal,
+        );
+        return true;
+      },
       assertWriterCurrent: () => {
         refuseV3FollowerWrite(config.path);
         assertV3WriterCurrent(config.path);
@@ -586,8 +963,134 @@ export function v3DatastoreFor(
       },
     });
     repoState().opened.set(key, handle);
+    const opened = handle;
+    // registered while it still owes files, lazy or not: a checkout switched to
+    // full keeps hydrating what it owed before
+    const candidate = lazyHydrationOf(opened);
+    const lazy = candidate !== undefined &&
+        (lazyModelFilesOf(config) || candidate.owedCount() > 0)
+      ? candidate
+      : undefined;
+    if (lazy !== undefined) {
+      repoState().lazyCheckouts.set(key, {
+        path: resolve(config.path),
+        namespace: opened.namespace,
+        lazy,
+        runPartitionsOf: (runId) =>
+          opened.commitStore.runPartitionsOf(opened.namespace, runId)
+            .map(String),
+      });
+    }
   }
   return handle;
+}
+
+function lazyModelFilesOf(config: V3DatastoreConfig): boolean {
+  return "lazyModelFiles" in config && config.lazyModelFiles === true;
+}
+
+/** a test's stand-in for a lazy checkout's handle; disposing removes it */
+export function registerV3LazyCheckoutForTesting(
+  key: string,
+  entry: LazyCheckoutEntry,
+): Disposable {
+  repoState().lazyCheckouts.set(key, entry);
+  return {
+    [Symbol.dispose]: () => {
+      repoState().lazyCheckouts.delete(key);
+    },
+  };
+}
+
+function lazyCheckoutsAt(datastorePath: string): LazyCheckoutEntry[] {
+  const path = resolve(datastorePath);
+  return [...repoState().lazyCheckouts.values()].filter((entry) =>
+    entry.path === path
+  );
+}
+
+/**
+ * how long a lock writes its partition's owed files before the work starts;
+ * the rest are written as the work reads them
+ */
+export const LOCK_HYDRATE_BUDGET_MS = 2_000;
+
+/** the behavior's owed files are written, within the budget, before work under its lock reads them */
+export async function hydrateV3BehaviorPartition(
+  datastorePath: string,
+  modelType: string,
+  modelId: string,
+  budgetMs: number = LOCK_HYDRATE_BUDGET_MS,
+): Promise<void> {
+  if (!isUuid(modelId)) return;
+  const entries = lazyCheckoutsAt(datastorePath);
+  if (entries.length === 0) return;
+  const partition = PartitionKey.forModel(modelType, modelId).toString();
+  for (const entry of entries) {
+    await hydrateBestEffort(entry.lazy, entry.namespace, [partition], budgetMs);
+  }
+}
+
+export async function hydrateV3RunPartitions(
+  datastorePath: string,
+  runId: string,
+  budgetMs: number = LOCK_HYDRATE_BUDGET_MS,
+): Promise<void> {
+  for (const entry of lazyCheckoutsAt(datastorePath)) {
+    await hydrateBestEffort(
+      entry.lazy,
+      entry.namespace,
+      entry.runPartitionsOf(runId),
+      budgetMs,
+    );
+  }
+}
+
+/**
+ * ahead of the work only: an offline or failing hydrate never fails the lock,
+ * since an owed file the work reads hydrates on that read and fails loudly there
+ */
+async function hydrateBestEffort(
+  lazy: LazyHydration,
+  namespace: string,
+  partitions: readonly string[],
+  budgetMs: number,
+): Promise<void> {
+  const note = activeSpanAttributeSetter();
+  let owed: number | undefined;
+  try {
+    owed = lazy.owedCount();
+    const hydrated = await hydrateOwedPartitions(
+      lazy,
+      namespace,
+      partitions,
+      AbortSignal.timeout(budgetMs),
+    );
+    note({
+      "swamp.datastore.v3.hydrate.owed": owed,
+      "swamp.datastore.v3.hydrate.hydrated": hydrated,
+    });
+  } catch (error) {
+    note({
+      ...(owed === undefined
+        ? {}
+        : { "swamp.datastore.v3.hydrate.owed": owed }),
+      "swamp.datastore.v3.hydrate.failed": true,
+      "swamp.datastore.v3.hydrate.timed_out": error instanceof DOMException &&
+        error.name === "TimeoutError",
+    });
+    logger
+      .debug`Hydrating the locked partition's owed files ahead of the work failed; reads hydrate on demand: ${error}`;
+  }
+}
+
+export async function drainAllV3Owed(
+  signal: AbortSignal,
+): Promise<OwedDrainReport> {
+  return await drainAllOwed(
+    [...repoState().lazyCheckouts.values()].map((entry) => entry.lazy),
+    signal,
+  );
 }
 
 /**
@@ -630,6 +1133,20 @@ async function assertSweepReplicated(
   }
 }
 
+async function evictClosedHandle(
+  key: string,
+  handle: V3Datastore,
+): Promise<void> {
+  if (repoState().opened.get(key) === handle) repoState().opened.delete(key);
+  repoState().currentCopies.delete(key);
+  try {
+    await handle.close();
+  } catch (error) {
+    logger
+      .debug`Closing a v3 datastore handle whose store a failed install closed failed: ${error}`;
+  }
+}
+
 function copyOf(repoDir: string, config: { readonly path: string }): V3Copy {
   return {
     datastorePath: config.path,
@@ -654,7 +1171,10 @@ export async function ensureV3CopyCurrent(
     repoState().currentCopies.add(key);
     return {};
   }
-  if (mode === "read" && repoState().currentCopies.has(key)) return {};
+  if (
+    mode === "read" && options.recheck !== true &&
+    repoState().currentCopies.has(key)
+  ) return {};
   // named, since a first clone spends most of its time here
   return await withSpan(
     "swamp.datastore.v3.copy.ensure",
@@ -664,7 +1184,13 @@ export async function ensureV3CopyCurrent(
 }
 
 interface EnsureV3CopyOptions {
+  /** reads the lineage though the copy is in currentCopies, leaving it there; fails if it cannot be made current */
+  readonly recheck?: boolean;
   readonly stillCurrent?: () => boolean;
+  /** see decideLocalCopy: only a serve follower's boot and refresh */
+  readonly following?: boolean;
+  /** see decideLocalCopy: only a serve follower's boot */
+  readonly mayTrail?: boolean;
   /** honoured until the restore is installed; the rebuild after it completes */
   readonly signal?: AbortSignal;
 }
@@ -679,12 +1205,41 @@ async function ensureV3CopyCurrentNow(
   await Deno.mkdir(resolve(repoDir), { recursive: true });
   const copy = copyOf(repoDir, config);
   const handle = repoState().opened.get(key);
-  const refresh = await makeV3CopyCurrent(copy, {
-    mode,
-    ...(handle !== undefined ? { openStore: handle.commitStore } : {}),
-    lockWaitMs: resolveLockTimeoutMs(),
-    ...(options.signal !== undefined ? { signal: options.signal } : {}),
-  });
+  const writerFence = mode === "write" ? v3WriterFence(config.path) : undefined;
+  let refresh: V3CopyRefresh;
+  try {
+    refresh = await (repoState().copyRefreshForTesting ?? makeV3CopyCurrent)(
+      copy,
+      {
+        mode,
+        ...(handle !== undefined ? { openStore: handle.commitStore } : {}),
+        ...(writerFence !== undefined ? { writerFence } : {}),
+        lockWaitMs: resolveLockTimeoutMs(),
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+        ...(options.following === true ? { following: true } : {}),
+        ...(options.mayTrail === true ? { mayTrail: true } : {}),
+        ...(options.recheck === true ? { mustBeCurrent: true } : {}),
+      },
+    );
+  } catch (error) {
+    // an install that failed midway closed the store: the next use opens anew
+    if (handle !== undefined && handle.commitStore.closed) {
+      await evictClosedHandle(key, handle);
+    }
+    throw error;
+  }
+  if (options.following === true) {
+    if (refresh.followRestoreSkipped !== undefined) {
+      repoState().unrestoredFollowerCopies.add(key);
+    } else {
+      repoState().unrestoredFollowerCopies.delete(key);
+    }
+    if (refresh.trailing === true) {
+      repoState().trailingFollowerCopies.add(key);
+    } else {
+      repoState().trailingFollowerCopies.delete(key);
+    }
+  }
   const datastore = resolve(config.path);
   const copies = repoState().copiesByDatastore.get(datastore) ?? [];
   if (!copies.some((known) => known.key === key)) {
@@ -696,48 +1251,151 @@ async function ensureV3CopyCurrentNow(
   // later refresh may find the copy current and restore nothing.
   const stale = options.stillCurrent?.() === false;
   if (!stale) repoState().currentCopies.add(key);
-  if (refresh.restored !== undefined) {
-    if (refresh.restored.readModelMoved) {
-      // rebuild from the restored commits and remove files no commit owns,
-      // under the writer lease; a reader that cannot take it replays instead,
-      // leaving the dropped commits' files until a rebuild
-      const rebuilt = handle ?? v3DatastoreFor(repoDir, config);
-      // Before as well as after the replay: this branch does not run again
-      // once the copy state names the restore, so a process killed during
-      // the replay must already have cleared them.
-      await removeStaleOutputSummaries(repoDir);
-      try {
-        const release = mode === "write"
-          ? undefined
-          : await tryAcquireV3WriterLock(config.path, { fenceStore: rebuilt });
-        if (mode === "write" || release !== undefined) {
-          try {
-            await rebuilt.recoverInterruptedWriter(0, undefined, {
-              entry: "rebuilt",
-            });
-          } catch (error) {
-            if (release !== undefined) {
-              await releaseAfterFailure(release, error);
-            }
-            throw error;
-          }
-          await release?.();
-        } else {
-          // files only dropped commits wrote may stay: they go only when the
-          // restored store has compacted history, and then possibly by a reader
-          // without the writer lease
-          await rebuilt.replayEveryCommit();
-        }
-      } finally {
-        // Either way a replay may have put back the records of dropped
-        // commits' parents, beneath rows of what they dropped.
+  // a write is under the lease, so it finishes what a reader's replay left
+  const repairOwed = mode === "write" && !stale &&
+    repoState().repairOwed.has(key);
+  if (refresh.restored !== undefined || repairOwed) {
+    if (refresh.restored?.readModelMoved === true || repairOwed) {
+      await withSpan("swamp.datastore.v3.copy.rebuild", {}, async (span) => {
+        // rebuild from the restored commits and remove files no commit owns,
+        // under the writer lease; a reader that cannot take it replays instead,
+        // removing only what the read model itself showed for dropped commits
+        const rebuilt = handle ?? v3DatastoreFor(repoDir, config);
+        // Before as well as after the replay: this branch does not run again
+        // once the copy state names the restore, so a process killed during
+        // the replay must already have cleared them.
         await removeStaleOutputSummaries(repoDir);
-      }
+        try {
+          const release = mode === "write"
+            ? undefined
+            : await tryAcquireV3WriterLock(config.path, {
+              fenceStore: rebuilt,
+            });
+          if (mode === "write" || release !== undefined) {
+            // a reader that took the lease finishes what an earlier one owed
+            const repair = droppedCommitsRepairOf(
+              refresh.restored,
+              repoState().repairOwed.has(key),
+              repoState().repairOwed.get(key),
+            );
+            let scope: "partitions" | "full" = "full";
+            try {
+              if (
+                repair !== undefined &&
+                rebuilt.repairDroppedCommits !== undefined
+              ) {
+                try {
+                  scope = await rebuilt.repairDroppedCommits(repair);
+                } catch (error) {
+                  // its state replays at the next catch-up; only a rebuild
+                  // removes the dropped commits' files
+                  repoState().repairOwed.set(key, undefined);
+                  throw error;
+                }
+              } else {
+                await rebuilt.recoverInterruptedWriter(0, undefined, {
+                  entry: "rebuilt",
+                });
+              }
+            } catch (error) {
+              if (release !== undefined) {
+                await releaseAfterFailure(release, error);
+              }
+              throw error;
+            }
+            span.setAttributes({
+              "swamp.datastore.v3.copy.rebuild.scope": scope,
+              "swamp.datastore.v3.copy.rebuild.partitions": scope === "full"
+                ? 0
+                : repair?.partitions.length ?? 0,
+            });
+            await release?.();
+            repoState().repairOwed.delete(key);
+          } else {
+            // the replay removes only files still holding what the read model
+            // showed; the repair owed finishes the rest under the lease
+            const owed = repoState().repairOwed;
+            const tail = refresh.restored?.droppedTail;
+            if (tail === undefined) {
+              // a join or foreign restore owes the take nothing: a full rebuild
+              // there would hold the lead for minutes on a large datastore
+              owed.delete(key);
+            } else {
+              const prior = owed.has(key) ? owed.get(key) : [];
+              owed.set(
+                key,
+                prior === undefined ? undefined : mergeDroppedPartitions(
+                  prior,
+                  // replayed below, the read model holds none of them
+                  tail.partitions.map(({ minCursor: _, ...rest }) => rest),
+                ),
+              );
+            }
+            await rebuilt.replayEveryCommit();
+          }
+        } finally {
+          // Either way a replay may have put back the records of dropped
+          // commits' parents, beneath rows of what they dropped.
+          await removeStaleOutputSummaries(repoDir);
+        }
+      });
     } else if (handle !== undefined) {
-      await handle.catchUp();
+      await withSpan(
+        "swamp.datastore.v3.copy.catch_up",
+        {},
+        () => handle.catchUp(),
+      );
     }
   }
   return stale ? { ...refresh, stale: true } : refresh;
+}
+
+/**
+ * undefined when the read model must be rebuilt whole: the restore moved it by
+ * more than a dropped tail, or a reader's repair owed names no partitions
+ */
+function droppedCommitsRepairOf(
+  restored: V3CopyRefresh["restored"],
+  owed: boolean,
+  owedPartitions: readonly DroppedPartition[] | undefined,
+): DroppedCommitsRepair | undefined {
+  if (owed && owedPartitions === undefined) return undefined;
+  const prior = owed ? owedPartitions ?? [] : [];
+  if (restored?.readModelMoved !== true) return { partitions: prior };
+  const tail = restored.droppedTail;
+  if (tail === undefined) return undefined;
+  return {
+    partitions: mergeDroppedPartitions(prior, tail.partitions),
+    applied: { restoredMax: tail.restoredMax, copyMax: tail.copyMax },
+  };
+}
+
+function mergeDroppedPartitions(
+  first: readonly DroppedPartition[],
+  second: readonly DroppedPartition[],
+): DroppedPartition[] {
+  const merged = new Map<string, DroppedPartition>();
+  for (const dropped of [...first, ...second]) {
+    const id = JSON.stringify([dropped.namespace, dropped.partition]);
+    const known = merged.get(id);
+    if (known === undefined) {
+      merged.set(id, dropped);
+      continue;
+    }
+    const minCursor = minOf(
+      [known.minCursor, dropped.minCursor].filter((
+        cursor,
+      ): cursor is number => cursor !== undefined),
+    );
+    merged.set(id, {
+      namespace: dropped.namespace,
+      partition: dropped.partition,
+      keys: [...new Set([...known.keys, ...dropped.keys])].sort(),
+      names: [...new Set([...known.names, ...dropped.names])].sort(),
+      ...(minCursor !== undefined ? { minCursor } : {}),
+    });
+  }
+  return [...merged.values()];
 }
 
 /**
@@ -755,6 +1413,10 @@ export async function holdV3Writer(
      * this process reading its own current copy and holding nothing
      */
     readonly follow?: boolean;
+    /** past its abort, the copy work a busy lease leaves is not waited for */
+    readonly followSignal?: AbortSignal;
+    /** copy work still running this long is taken for hung and aborted */
+    readonly abandonFollowAfterMs?: number;
     /**
      * the command's lock catches the copy up, or catchUpDeferredAt does; only
      * for a copy that has read serve's feed, so it can go offline at the lock
@@ -766,7 +1428,9 @@ export async function holdV3Writer(
 ): Promise<"writer" | "follower"> {
   let role: "writer" | "follower";
   try {
-    role = await takeV3WriterHold(config, repoDir, options);
+    role = takesCommitSections(config, options)
+      ? await enterCommitSections(config, repoDir, options.ownerCheck)
+      : await takeV3WriterHold(config, repoDir, options);
   } catch (error) {
     if (!(error instanceof UserError) && isNetworkFailure(error)) {
       throw new V3StorageUnreachableError(config.path, error);
@@ -779,7 +1443,7 @@ export async function holdV3Writer(
   if (role === "writer" && serveUpstreamAt(config.path) !== undefined) {
     const handle = v3DatastoreFor(repoDir, config);
     if (
-      options.catchUpAtLock === true && handle.serveHasReadFeed?.() === true
+      options.catchUpAtLock === true && handle.serveFirstReadDone?.() === true
     ) {
       deferTo(handle);
     } else {
@@ -788,6 +1452,283 @@ export async function holdV3Writer(
     caughtUpFromServe.add(handle);
   }
   return role;
+}
+
+/** covers a serve that is just stopping */
+const SERVE_HELD_GRACE_MS = 2_000;
+
+interface SectionedWriter {
+  readonly config: V3DatastoreConfig;
+  readonly repoDir: string;
+  readonly ownerCheck?: V3OwnerCheck;
+}
+
+// bucket locks are per machine, so only a filesystem writer holds the lease
+// just to commit
+function takesCommitSections(
+  config: V3DatastoreConfig,
+  options: {
+    readonly retakeLost?: boolean;
+    readonly ownerCheck?: V3OwnerCheck;
+    readonly follow?: boolean;
+  },
+): boolean {
+  return !repoState().wholeCommandHoldForTesting &&
+    options.retakeLost !== true && options.follow !== true &&
+    serveUpstreamAt(config.path) === undefined &&
+    !v3ReplicatesAt(config.path) &&
+    v3BucketBindingAt(config.path) === undefined &&
+    ownerCheckOf(config, options.ownerCheck).as === "writer";
+}
+
+async function enterCommitSections(
+  config: V3DatastoreConfig,
+  repoDir: string,
+  ownerCheck: V3OwnerCheck | undefined,
+): Promise<"writer"> {
+  const key = handleKey(repoDir, config);
+  if (repoState().sectionedWriters.has(key)) return "writer";
+  await refuseUnsafeV3Checkout(repoDir, config);
+  await assertV3CheckoutJoinable(repoDir, config.namespace);
+  await refuseLiveV3LegacyWriter(config.path);
+  const writer: SectionedWriter = {
+    config,
+    repoDir,
+    ...(ownerCheck === undefined ? {} : { ownerCheck }),
+  };
+  // a claim this writer may not write under, as the file showed before the
+  // lease: refused at once rather than after waiting on a lease serve holds;
+  // only the check under the lease decides
+  const claimHint = claimRefusal(
+    peekDatastoreOwner(v3CommitsDbPath(config.path, repoDir)),
+    ownerCheckOf(config, ownerCheck),
+  );
+  // the first section recovers what an interrupted writer left and marks the
+  // checkout before this process stages anything into it
+  await runCommitSection(writer, async () => {
+    if (repoState().markedCheckouts.has(key)) {
+      await repoState().markedCheckouts.get(key);
+      return;
+    }
+    const marking = recoverAndMark(config, repoDir, { sections: true });
+    repoState().markedCheckouts.set(key, marking);
+    try {
+      await marking;
+    } catch (error) {
+      repoState().markedCheckouts.delete(key);
+      throw error;
+    }
+    repoState().releases.push(async () => {
+      if (keepsMarker(repoDir)) return;
+      try {
+        await removeOwnWriterMarker(repoDir);
+      } catch (error) {
+        logger
+          .warn`Removing the v3 writer marker of ${repoDir} failed; the next command will run an unnecessary recovery: ${error}`;
+      }
+    });
+  }, { first: true, ...(claimHint === undefined ? {} : { claimHint }) });
+  repoState().sectionedWriters.set(key, writer);
+  return "writer";
+}
+
+/**
+ * the lease around one commit: released clean only when the outbox holds no
+ * unsettled entry, so a section that left one makes the next taker recover it
+ */
+async function runCommitSection<T>(
+  writer: SectionedWriter,
+  land: () => Promise<T>,
+  options: { readonly first?: boolean; readonly claimHint?: Error } = {},
+): Promise<T> {
+  const { config, repoDir } = writer;
+  const { claimHint } = options;
+  let release;
+  try {
+    release = await takeCommitSection(writer, {
+      wait: claimHint === undefined,
+      first: options.first === true,
+    });
+  } catch (error) {
+    if (claimHint !== undefined && error instanceof V3WriterBusyError) {
+      throw claimHint;
+    }
+    throw error;
+  }
+  let result: T;
+  try {
+    refuseUnlessOwner(config, repoDir, writer.ownerCheck);
+    result = await land();
+  } catch (error) {
+    await release({ clean: await outboxClean(writer) }).catch(() => {});
+    throw error;
+  }
+  await release({ clean: await outboxClean(writer) });
+  return result;
+}
+
+function takeCommitSection(
+  writer: SectionedWriter,
+  options: { readonly wait: boolean; readonly first: boolean },
+): Promise<V3WriterLockRelease> {
+  const { config, repoDir } = writer;
+  return acquireV3WriterLock(config.path, {
+    poll: COMMIT_SECTION_LEASE_POLL,
+    maxWaitMs: options.wait ? resolveLockTimeoutMs() : 0,
+    // a later section refused early would drop work the command has done
+    ...(options.first && explicitLockTimeoutMs() === undefined
+      ? { serveGraceMs: SERVE_HELD_GRACE_MS }
+      : {}),
+    fenceStore: {
+      writerFence: () =>
+        v3DatastoreFor(repoDir, config).commitStore.writerFence(),
+      raiseWriterFence: (fence: number) =>
+        v3DatastoreFor(repoDir, config).raiseWriterFence(fence),
+    },
+  });
+}
+
+/**
+ * a sectioned writer tears down inside one more section: it waits for the
+ * lease to recover work it dropped, and only tries it to compact, which another
+ * writer's exit does as well; the release goes with the command's other ones
+ */
+async function takeTeardownSections(): Promise<
+  { readonly handle: V3Datastore; readonly release: V3WriterLockRelease }[]
+> {
+  const sections: {
+    readonly handle: V3Datastore;
+    readonly release: V3WriterLockRelease;
+  }[] = [];
+  for (const [key, writer] of repoState().sectionedWriters) {
+    const handle = repoState().opened.get(key);
+    if (handle === undefined) continue;
+    const dropped = handle.droppedWork() !== undefined;
+    let release;
+    try {
+      release = await acquireV3WriterLock(writer.config.path, {
+        poll: COMMIT_SECTION_LEASE_POLL,
+        maxWaitMs: dropped ? resolveLockTimeoutMs() : 0,
+        fenceStore: {
+          writerFence: () => handle.commitStore.writerFence(),
+          raiseWriterFence: (fence: number) => handle.raiseWriterFence(fence),
+        },
+      });
+    } catch (error) {
+      // the close goes on without this section: its releases must still run
+      if (dropped) {
+        logger
+          .info`Work this command dropped stays in ${writer.repoDir} until the next command recovers it: ${error}`;
+      } else if (!(error instanceof V3WriterBusyError)) {
+        logger.debug`No teardown section for ${writer.repoDir}: ${error}`;
+      }
+      continue;
+    }
+    sections.push({ handle, release });
+  }
+  return sections;
+}
+
+/**
+ * another process may have committed to the behavior between this writer's
+ * sections; its lock orders this writer after them, so the behavior's own
+ * partition catches up before work under the lock reads it
+ */
+export async function catchUpV3AfterBehaviorLock(
+  datastorePath: string,
+  modelType: string,
+  modelId: string,
+): Promise<void> {
+  // a lock named for a behavior, not its id, guards no partition
+  if (!isUuid(modelId)) return;
+  const partition = PartitionKey.forModel(modelType, modelId);
+  await catchUpSectionedPartitions(datastorePath, () => [partition]);
+  await hydrateV3BehaviorPartition(datastorePath, modelType, modelId);
+}
+
+/**
+ * run by a holder of the behavior's lock, once taken and before it goes, so
+ * nobody builds on what a refused, failed or discarded run left. A process
+ * that may no longer write the checkout leaves it to the next holder
+ */
+export async function restoreV3DroppedWrites(
+  datastorePath: string,
+  modelType: string,
+  modelId: string,
+): Promise<void> {
+  if (!isUuid(modelId)) return;
+  const partition = PartitionKey.forModel(modelType, modelId);
+  for (const [key, handle] of repoState().opened) {
+    if (resolve(handle.datastorePath) !== resolve(datastorePath)) continue;
+    if (
+      !repoState().sectionedWriters.has(key) && !writesCurrentCopy(key, handle)
+    ) {
+      continue;
+    }
+    const outcome = await handle.restoreDroppedWrites?.(partition);
+    if (outcome === "in-use") {
+      throw new OpenWorkElsewhereError();
+    }
+    if (outcome === "may-land") {
+      logger
+        .warn`${modelType}/${modelId} still shows a write whose commit is not confirmed; a run may build on it before it lands`;
+    }
+    if (outcome !== "restored") continue;
+    await removeStaleOutputSummaries(key.split("\0")[0]);
+  }
+}
+
+/**
+ * as for a behavior's lock, but for the run's record: only its partition, since
+ * the process holding the claim may have other work in flight
+ */
+export async function catchUpV3AfterRunLock(
+  datastorePath: string,
+  runId: string,
+): Promise<void> {
+  await catchUpSectionedPartitions(
+    datastorePath,
+    (handle) => handle.commitStore.runPartitionsOf(handle.namespace, runId),
+  );
+  await hydrateV3RunPartitions(datastorePath, runId);
+}
+
+async function catchUpSectionedPartitions(
+  datastorePath: string,
+  partitionsOf: (handle: V3Datastore) => readonly PartitionKey[],
+): Promise<void> {
+  for (const [key, writer] of repoState().sectionedWriters) {
+    if (resolve(writer.config.path) !== resolve(datastorePath)) continue;
+    const handle = repoState().opened.get(key);
+    if (handle === undefined) continue;
+    for (const partition of partitionsOf(handle)) {
+      await handle.readModel.catchUpPartition(
+        handle.namespace,
+        partition,
+        new AbortController().signal,
+      );
+    }
+  }
+}
+
+async function outboxClean(writer: SectionedWriter): Promise<boolean> {
+  try {
+    return !await v3DatastoreFor(writer.repoDir, writer.config).outbox
+      .hasUnsettledEntries();
+  } catch {
+    return false;
+  }
+}
+
+/** a filesystem writer in this runtime takes the whole-command hold, as a bucket writer does */
+export function wholeCommandHoldForTesting(): Disposable {
+  const state = repoState();
+  state.wholeCommandHoldForTesting = true;
+  return {
+    [Symbol.dispose]: () => {
+      state.wholeCommandHoldForTesting = false;
+    },
+  };
 }
 
 function deferTo(handle: V3Datastore): void {
@@ -1010,18 +1951,22 @@ async function takeV3WriterHold(
     readonly retakeLost?: boolean;
     readonly ownerCheck?: V3OwnerCheck;
     readonly follow?: boolean;
+    readonly followSignal?: AbortSignal;
+    readonly abandonFollowAfterMs?: number;
     readonly ttlMs?: number;
   },
 ): Promise<"writer" | "follower"> {
   // before the lease and the recovery of an interrupted writer, which would
   // meet the same checkout
-  await refuseUnsafeV3Checkout(repoDir, config);
-  // a checkout that holds records never joins: refused before the lease, which
-  // records this checkout in the datastore
-  await assertV3CheckoutJoinable(repoDir, config.namespace);
-  // Before the handle opens: opening migrates commits.db, which a swamp from
-  // before the lease, still writing, could not open again.
-  await refuseLiveV3LegacyWriter(config.path);
+  await withSpan("swamp.datastore.v3.hold.checkout_checks", {}, async () => {
+    await refuseUnsafeV3Checkout(repoDir, config);
+    // a checkout that holds records never joins: refused before the lease,
+    // which records this checkout in the datastore
+    await assertV3CheckoutJoinable(repoDir, config.namespace);
+    // Before the handle opens: opening migrates commits.db, which a swamp from
+    // before the lease, still writing, could not open again.
+    await refuseLiveV3LegacyWriter(config.path);
+  });
   const key = handleKey(repoDir, config);
   // a claim this writer may not write under, as the file showed before the
   // lease, so it need not wait on a lease serve holds; only the check under the
@@ -1036,34 +1981,67 @@ async function takeV3WriterHold(
   // follows
   const follows = options.follow === true && claimHint === undefined &&
     serveUpstreamAt(config.path) === undefined;
+  // never the lease while this copy's restore may still install: a winner
+  // would wait on it holding the lease, and no other node could take over
+  if (
+    follows &&
+    !await settleFollowInFlight(config, repoDir, options)
+  ) {
+    return "follower";
+  }
+  // never while the lease must renew: a migration scans the whole store
+  if (options.ownerCheck?.as === "serve") {
+    await migrateV3CopySchema(copyOf(repoDir, config));
+  }
   let release: () => Promise<void>;
   try {
-    release = await acquireV3WriterLock(config.path, {
-      maxWaitMs: claimHint === undefined && !follows
-        ? resolveLockTimeoutMs()
-        : 0,
-      // records the lease's fence in commits.db, so a writer that loses the
-      // lease can commit nothing; while replicating the copy opens only once
-      // current and the first fence is raised then; a retake raises it here
-      fenceStore: {
-        writerFence: () =>
-          !v3ReplicatesAt(config.path) || repoState().currentCopies.has(key)
-            ? v3DatastoreFor(repoDir, config).commitStore.writerFence()
-            : undefined,
-        raiseWriterFence: async (fence: number) => {
-          if (
-            !v3ReplicatesAt(config.path) || repoState().currentCopies.has(key)
-          ) {
-            await v3DatastoreFor(repoDir, config).raiseWriterFence(fence);
-          }
-        },
-      },
-      ...(options.retakeLost === true ? { retakeLost: true } : {}),
-      ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
-    });
+    release = await withSpan(
+      "swamp.datastore.v3.hold.lease",
+      {},
+      () =>
+        acquireV3WriterLock(config.path, {
+          maxWaitMs: claimHint === undefined && !follows
+            ? resolveLockTimeoutMs()
+            : 0,
+          // in line behind the checkout's other waiting commands; a timeout the
+          // user set still bounds the whole wait
+          queue: {
+            ...(explicitLockTimeoutMs() !== undefined
+              ? { capMs: explicitLockTimeoutMs() }
+              : {}),
+          },
+          // records the lease's fence in commits.db, so a writer that loses the
+          // lease can commit nothing; while replicating the copy opens only once
+          // current and the first fence is raised then; a retake raises it here
+          fenceStore: {
+            writerFence: () =>
+              !v3ReplicatesAt(config.path) || repoState().currentCopies.has(key)
+                ? v3DatastoreFor(repoDir, config).commitStore.writerFence()
+                : undefined,
+            raiseWriterFence: async (fence: number) => {
+              if (
+                !v3ReplicatesAt(config.path) ||
+                repoState().currentCopies.has(key)
+              ) {
+                await v3DatastoreFor(repoDir, config).raiseWriterFence(fence);
+              }
+            },
+          },
+          ...(options.retakeLost === true ? { retakeLost: true } : {}),
+          ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
+          ...(ownerCheckOf(config, options.ownerCheck).as === "serve"
+            ? { role: "serve" as const }
+            : {}),
+        }),
+    );
   } catch (error) {
     if (follows && error instanceof V3WriterBusyError) {
-      await followV3Datastore(config, repoDir, options.ownerCheck);
+      await followBounded(
+        config,
+        repoDir,
+        options.ownerCheck,
+        options.followSignal,
+      );
       return "follower";
     }
     if (claimHint !== undefined && error instanceof V3WriterBusyError) {
@@ -1088,6 +2066,7 @@ async function takeV3WriterHold(
     }
     throw error;
   }
+  repoState().leaseTakenAt.set(resolve(config.path), Date.now());
   if (v3ReplicatesAt(config.path)) {
     try {
       // the lease first, then the restore: every commit the previous writer
@@ -1145,18 +2124,26 @@ async function takeV3WriterHold(
     // marked, when replication is on
     const fence = v3WriterFence(config.path);
     if (fence !== undefined && v3ReplicatesAt(config.path)) {
-      await prepareV3WriterLineage(copyOf(repoDir, config), fence, {
-        restored: repoState().restoredCopies.has(key),
-      });
+      await withSpan(
+        "swamp.datastore.v3.hold.lineage",
+        {},
+        () =>
+          prepareV3WriterLineage(copyOf(repoDir, config), fence, {
+            restored: repoState().restoredCopies.has(key),
+          }),
+      );
       repoState().restoredCopies.delete(key);
     }
-    const replication = fence === undefined
-      ? undefined
-      : await acquireV3Replication(
-        v3DatastoreFor(repoDir, config).commitsDbPath,
-        config.path,
-        fence,
-      );
+    const replication = fence === undefined ? undefined : await withSpan(
+      "swamp.datastore.v3.hold.replication",
+      {},
+      () =>
+        acquireV3Replication(
+          v3DatastoreFor(repoDir, config).commitsDbPath,
+          config.path,
+          fence,
+        ),
+    );
     if (replication !== undefined) {
       const datastore = resolve(config.path);
       repoState().replications.set(datastore, [
@@ -1200,6 +2187,91 @@ async function takeV3WriterHold(
 }
 
 /**
+ * true once no follow of this copy is running; one past the hang bound is
+ * aborted first, and one still running after the take's own wait is left be
+ */
+async function settleFollowInFlight(
+  config: V3DatastoreConfig,
+  repoDir: string,
+  options: {
+    readonly followSignal?: AbortSignal;
+    readonly abandonFollowAfterMs?: number;
+  },
+): Promise<boolean> {
+  const running = repoState().follows.get(handleKey(repoDir, config));
+  if (running === undefined) return true;
+  const age = Date.now() - running.startedAt;
+  if (
+    options.abandonFollowAfterMs !== undefined &&
+    age >= options.abandonFollowAfterMs
+  ) {
+    logger
+      .warn`Making this follower's copy current has run ${age} ms; it is aborted so the writer lease can be tried`;
+    running.abort.abort(new Error("the copy work ran past its bound"));
+  }
+  return await untilSettled(running.done, options.followSignal);
+}
+
+/** true when work settled before the signal aborted */
+async function untilSettled(
+  work: Promise<unknown>,
+  signal: AbortSignal | undefined,
+): Promise<boolean> {
+  if (signal === undefined) {
+    await work.catch(() => {});
+    return true;
+  }
+  if (signal.aborted) return false;
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<false>((resolve) => {
+    onAbort = () => resolve(false);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([work.then(() => true, () => true), aborted]);
+  } finally {
+    if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/**
+ * one follow per copy at a time; one still running when the take's wait ends
+ * goes on, and the lease is tried again on a later take
+ */
+async function followBounded(
+  config: V3DatastoreConfig,
+  repoDir: string,
+  ownerCheck: V3OwnerCheck | undefined,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  const key = handleKey(repoDir, config);
+  let follow = repoState().follows.get(key);
+  if (follow === undefined) {
+    const abort = new AbortController();
+    const forTesting = repoState().followWorkForTesting;
+    const done = (forTesting !== undefined
+      ? forTesting(abort.signal)
+      : followV3Datastore(config, repoDir, ownerCheck, abort.signal))
+      .finally(() => {
+        if (repoState().follows.get(key)?.done === done) {
+          repoState().follows.delete(key);
+        }
+      });
+    // its failure reaches whoever waits on it, or is logged once nobody does
+    done.catch((error) => {
+      logger.warn`Making this follower's copy current failed: ${error}`;
+    });
+    follow = { done, abort, startedAt: Date.now() };
+    repoState().follows.set(key, follow);
+  }
+  if (signal === undefined) return await follow.done;
+  if (!await untilSettled(follow.done, signal)) {
+    logger
+      .warn`Making this follower's copy current did not finish before the writer lease is due to be tried; it goes on, and the lease is tried meanwhile`;
+  }
+}
+
+/**
  * nothing is marked or replicated: the writer does that; the claim is checked
  * as the lease's hold would, so a serve with another --address is refused here
  * too; its own gone predecessor is recovered now, off the takeover's path
@@ -1208,9 +2280,17 @@ async function followV3Datastore(
   config: V3DatastoreConfig,
   repoDir: string,
   ownerCheck: V3OwnerCheck | undefined,
+  signal?: AbortSignal,
 ): Promise<void> {
   repoState().serveFollowerCopies.add(handleKey(repoDir, config));
-  await ensureV3CopyCurrent(repoDir, config, "read");
+  // a restore that fails here leaves the copy read as it was, so serve still
+  // boots; its feed is not followed until a tick's refresh restores it
+  await ensureV3CopyCurrent(repoDir, config, "read", {
+    following: true,
+    // later follows are a tick's, whose refresh restores
+    mayTrail: !repoState().serveTeams.has(resolve(config.path)),
+    ...(signal === undefined ? {} : { signal }),
+  });
   const handle = v3DatastoreFor(repoDir, config);
   const refusal = claimRefusal(
     handle.commitStore.owner(),
@@ -1391,20 +2471,50 @@ async function recordWriterCheckout(
  * a recovery that fails names the marker, so a user can clear it when the
  * failure persists
  */
-async function recoverAndMark(
+function recoverAndMark(
   config: V3DatastoreConfig,
   repoDir: string,
+  options: { readonly sections?: boolean } = {},
+): Promise<void> {
+  return withSpan(
+    "swamp.datastore.v3.recover_and_mark",
+    {},
+    () => recoverAndMarkTraced(config, repoDir, options),
+  );
+}
+
+async function recoverAndMarkTraced(
+  config: V3DatastoreConfig,
+  repoDir: string,
+  options: { readonly sections?: boolean },
 ): Promise<void> {
   // what a writer that died left in the outbox lands first, so the
   // interrupted-writer recovery keeps the files its commits own; failures name
   // the outbox, not the marker
-  const handle = v3DatastoreFor(repoDir, config);
+  const handle = await withSpan(
+    "swamp.datastore.v3.recover_and_mark.open",
+    {},
+    () => Promise.resolve(v3DatastoreFor(repoDir, config)),
+  );
   const fence = v3WriterFence(config.path);
-  if (fence !== undefined) await recoverV3Outbox(handle, fence);
+  if (fence !== undefined) {
+    await withSpan(
+      "swamp.datastore.v3.recover_and_mark.outbox",
+      {},
+      () => recoverV3Outbox(handle, fence),
+    );
+  }
   try {
-    await recoverInterruptedWriter(handle, repoDir, {
-      holdsWriterLock: true,
-    });
+    await withSpan(
+      "swamp.datastore.v3.recover_and_mark.interrupted_writer",
+      {},
+      () =>
+        recoverInterruptedWriter(handle, repoDir, {
+          holdsWriterLock: true,
+          landFinished: (instance) =>
+            landFinishedWrites(config, handle, repoDir, instance),
+        }),
+    );
   } catch (error) {
     // cut off from the storage, the recovery is retried by the next command;
     // the hold gives the failure its code
@@ -1416,7 +2526,8 @@ async function recoverAndMark(
     }
     // a stopped command: the marker stays, so the next command resumes
     if (commandStopSignal().aborted) throw error;
-    const markerPath = writerMarkerPath(repoDir);
+    const markerPath = markerPathOfRecoveryError(error) ??
+      writerMarkerPath(repoDir);
     const recoveryError = markErrorPaths(
       new UserError(
         `Recovering ${repoDir} after a swamp process ended without finishing ` +
@@ -1431,11 +2542,271 @@ async function recoverAndMark(
     recoveryError.cause = error;
     throw recoveryError;
   }
-  // a marker left stays: another host's or live process's, whose writer may yet
-  // leave uncommitted files, or this process's own from before a kept close. An
-  // unreadable one was recovered above
-  if ((await readWriterMarkerFile(repoDir)).kind === "absent") {
-    await writeWriterMarker(repoDir);
+  // other processes' markers stay: their writers may yet leave uncommitted
+  // files; an unreadable one was recovered above
+  if (!await holdsOwnWriterMarker(repoDir)) {
+    await writeWriterMarker(repoDir, {
+      commits: handle.commitWriterInstance,
+      ...(options.sections === true ? { sections: true } : {}),
+    });
+  }
+}
+
+/** a live holder ends soon or keeps the behavior for long; neither is waited out */
+const FINISHED_WRITE_LOCK_WAIT_MS = 1_000;
+/** once one is held the marker is deferred anyway, so the rest barely wait */
+const FINISHED_WRITE_LOCK_WAIT_AFTER_HELD_MS = 50;
+
+async function lockForLanding(
+  config: V3DatastoreConfig,
+  partition: PartitionKey,
+  maxWaitMs: number,
+): Promise<(() => Promise<void>) | undefined> {
+  const key = leaseLockKeyOfPartition(partition);
+  if (key === undefined) return undefined;
+  const options = { maxWaitMs };
+  let lock: DistributedLock | undefined;
+  if (serveUpstreamAt(config.path) !== undefined) {
+    if (serveOfflineAt(config.path) !== undefined) return undefined;
+    // an explicit lease this checkout holds already covers the commit
+    if (heldServeLeaseOf(config.path, partition) !== undefined) {
+      return () => Promise.resolve();
+    }
+    lock = createServeLock(config.path, {
+      ...options,
+      lockKey: key,
+      root: config.path,
+    });
+  } else {
+    lock = new FileLock(config.path, {
+      ...options,
+      lockKey: config.namespace ? `${config.namespace}/${key}` : key,
+      fairQueue: true,
+      contentionLogLevel: "debug",
+    });
+  }
+  if (lock === undefined) return undefined;
+  try {
+    await lock.acquire();
+  } catch (error) {
+    if (
+      error instanceof LockTimeoutError ||
+      error instanceof ServeUnreachableError
+    ) {
+      return undefined;
+    }
+    throw error;
+  }
+  const held = lock;
+  return () => held.release();
+}
+
+/** false when a behavior's lock was held, so its versions wait for a later command */
+async function landFinishedWrites(
+  config: V3DatastoreConfig,
+  handle: V3Datastore,
+  repoDir: string,
+  instance: string,
+  options: LandFinishedWritesOptions = {},
+): Promise<boolean> {
+  let waitMs = FINISHED_WRITE_LOCK_WAIT_MS;
+  const outcome = await handle.landFinishedWrites?.(
+    instance,
+    async (partition) => {
+      const release = await lockForLanding(config, partition, waitMs);
+      if (release === undefined) {
+        waitMs = FINISHED_WRITE_LOCK_WAIT_AFTER_HELD_MS;
+      }
+      return release;
+    },
+    options,
+  );
+  if (outcome === undefined) return true;
+  if (outcome.landed > 0) {
+    logger
+      .info`Committed ${outcome.landed} data version(s) an interrupted command had finished writing in ${repoDir}`;
+  }
+  return !outcome.deferred;
+}
+
+/**
+ * a read-only command commits what a killed one finished, except through serve,
+ * where it would commit under its reader's token, and on a serve team's node,
+ * where a lease it took would move the lead
+ */
+async function landFinishedWhileReading(
+  config: V3DatastoreConfig,
+  repoDir: string,
+  handle: V3Datastore,
+  instance: string,
+): Promise<boolean> {
+  const replicated = landsOnReplicaWhileReading(config, repoDir);
+  if (
+    !(replicated || takesCommitSections(config, {})) ||
+    claimRefusal(
+        handle.commitStore.owner(),
+        ownerCheckOf(config, undefined),
+      ) !== undefined
+  ) {
+    return false;
+  }
+  if (replicated) {
+    return await landFinishedOnReplica(config, repoDir, handle, instance);
+  }
+  let release: V3WriterLockRelease;
+  try {
+    release = await acquireV3WriterLock(config.path, {
+      maxWaitMs: 0,
+      fenceStore: handle,
+    });
+  } catch (error) {
+    if (error instanceof V3WriterBusyError) return false;
+    throw error;
+  }
+  try {
+    const fence = v3WriterFence(config.path);
+    if (fence !== undefined) await recoverV3Outbox(handle, fence);
+    return await landFinishedWrites(config, handle, repoDir, instance);
+  } finally {
+    await release({ clean: false });
+  }
+}
+
+function landsOnReplicaWhileReading(
+  config: V3DatastoreConfig,
+  repoDir: string,
+): boolean {
+  return v3ReplicatesAt(config.path) &&
+    serveUpstreamAt(config.path) === undefined &&
+    !repoState().serveTeams.has(resolve(config.path)) &&
+    !repoState().serveFollowerCopies.has(handleKey(repoDir, config)) &&
+    // never joins, and so never ends, a hold this process already has
+    !holdsV3WriterLock(config.path) &&
+    ownerCheckOf(config, undefined).as === "writer";
+}
+
+/**
+ * tried before the lease is taken, so a behavior a live run holds costs no
+ * lease; long enough to clear the lock the killed run itself left
+ */
+async function finishedBehaviorsFree(
+  config: V3DatastoreConfig,
+  handle: V3Datastore,
+  instance: string,
+): Promise<boolean> {
+  for (const partition of handle.finishedWritePartitions?.(instance) ?? []) {
+    const release = await lockForLanding(
+      config,
+      partition,
+      FINISHED_WRITE_LOCK_WAIT_MS,
+    );
+    if (release === undefined) return false;
+    await release();
+  }
+  return true;
+}
+
+/**
+ * the dead writer's records and marker go only after this returns true, once
+ * the replica confirmed: until then the next command tries again
+ */
+async function landFinishedOnReplica(
+  config: V3DatastoreConfig,
+  repoDir: string,
+  handle: V3Datastore,
+  instance: string,
+): Promise<boolean> {
+  if (!await finishedBehaviorsFree(config, handle, instance)) return false;
+  const datastore = resolve(config.path);
+  const deadlineMs = v3SyncDeadlineMs();
+  const deadlineAt = Date.now() + deadlineMs;
+  const left = () => deadlineAt - Date.now();
+  const deadline = new AbortController();
+  const timer = setTimeout(
+    () =>
+      deadline.abort(
+        new V3ReplicationError(
+          `it did not finish within ${Math.round(deadlineMs / 1000)}s`,
+        ),
+      ),
+    deadlineMs,
+  );
+  const watch = watchStorageDuringSync(datastore, [handle], false);
+  const signal = AbortSignal.any([
+    deadline.signal,
+    commandStopSignal(),
+    ...(watch.signal === undefined ? [] : [watch.signal]),
+  ]);
+  let release: V3WriterLockRelease | undefined;
+  let replication: ReplicationHandle | undefined;
+  try {
+    release = await acquireV3WriterLock(config.path, {
+      maxWaitMs: 0,
+      fenceStore: handle,
+    });
+    announceRecovery(handle);
+    await ensureV3CopyCurrent(repoDir, config, "write", { signal });
+    const fence = v3WriterFence(config.path);
+    if (fence === undefined) return false;
+    await handle.raiseWriterFence(fence);
+    // again, on the copy the lease made current
+    if (
+      claimRefusal(
+        handle.commitStore.owner(),
+        ownerCheckOf(config, undefined),
+      ) !== undefined
+    ) {
+      return false;
+    }
+    await recordWriterCheckout(config.path, repoDir);
+    await recoverV3Outbox(handle, fence);
+    const key = handleKey(repoDir, config);
+    await prepareV3WriterLineage(copyOf(repoDir, config), fence, {
+      restored: repoState().restoredCopies.has(key),
+    });
+    repoState().restoredCopies.delete(key);
+    replication = await acquireV3Replication(
+      handle.commitsDbPath,
+      config.path,
+      fence,
+    );
+    signal.throwIfAborted();
+    // a landing the replica has no time to confirm is left to a later command
+    if (replication === undefined || left() < deadlineMs / 4) return false;
+    const landed = await landFinishedWrites(config, handle, repoDir, instance, {
+      keepRecords: true,
+      signal,
+    });
+    // also when nothing landed now: an earlier try may be unconfirmed
+    await syncAndPublish(datastore, replication, [handle], left(), signal);
+    await boundedLineageCollections(Math.max(0, left()));
+    return landed;
+  } catch (error) {
+    if (error instanceof V3WriterBusyError) return false;
+    logger
+      .warn`Data an interrupted command had finished writing in ${repoDir} could not be committed yet; the next command tries again: ${
+      errorMessage(error)
+    }`;
+    return false;
+  } finally {
+    clearTimeout(timer);
+    const unreachable = watch.stop() || signal.aborted;
+    await replication?.release().catch((error) => {
+      logger.debug`Releasing the replication of ${datastore} failed: ${error}`;
+    });
+    const releaseLease = release;
+    if (releaseLease !== undefined) {
+      await boundedRelease(
+        () => releaseLease({ clean: false }),
+        unreachable
+          ? repoState().teardownTiming.releaseBoundMs
+          : SHUTDOWN_RELEASE_BOUND_MS,
+      );
+      // a writer of this process that joined the lease keeps the record
+      if (!holdsV3WriterLock(config.path)) {
+        await removeOwnWriterCheckout(config.path);
+      }
+    }
   }
 }
 
@@ -1598,6 +2969,30 @@ async function anotherProcessWritesCheckout(
   return writes ? recorded : undefined;
 }
 
+/**
+ * no lease is read: a process that never opened a bucket datastore cannot read
+ * its lease, and an unknown or gone writer never refuses anything
+ */
+export async function liveWriterOfCheckout(
+  repoDir: string,
+  datastorePath: string,
+): Promise<number | undefined> {
+  const recorded = await readWriterCheckout(datastorePath);
+  if (
+    recorded === undefined || recorded.process === undefined ||
+    recorded.repoDir !== await canonicalPath(repoDir)
+  ) {
+    return undefined;
+  }
+  const local = await localProcess();
+  if (isOwnWriterCheckout(datastorePath, recorded, local)) return undefined;
+  const verdict = judgeRecordedProcess(
+    { pid: recorded.pid, process: recorded.process },
+    local,
+  );
+  return verdict === "alive" ? recorded.pid : undefined;
+}
+
 function isOwnWriterCheckout(
   datastorePath: string,
   recorded: WriterCheckoutRecord,
@@ -1684,7 +3079,11 @@ export async function v3RepositoryFactoryConfig(
 ): Promise<
   Pick<
     RepositoryFactoryConfig,
-    "commitLog" | "catalogStore" | "unreadableContent" | "fetchForeignContent"
+    | "commitLog"
+    | "catalogStore"
+    | "unreadableContent"
+    | "fetchForeignContent"
+    | "hydrateFile"
   >
 > {
   if (
@@ -1705,7 +3104,10 @@ export async function v3RepositoryFactoryConfig(
   // a checkout that holds records never joins: refused before its copy is
   // restored or its read model opens
   await assertV3CheckoutJoinable(repoDir, config.namespace);
-  const writer = holdsV3WriterLock(config.path);
+  // a sectioned writer holds the lease only while it commits, but writes this
+  // checkout for the whole command
+  const writer = holdsV3WriterLock(config.path) ||
+    repoState().sectionedWriters.has(handleKey(repoDir, config));
   // a reader's copy is made current first, unless another process writes this
   // checkout: that writer keeps it current
   if (
@@ -1728,21 +3130,31 @@ export async function v3RepositoryFactoryConfig(
       throw error;
     }
   }
-  const handle = v3DatastoreFor(repoDir, config);
+  let handle = v3DatastoreFor(repoDir, config);
   // before the recovery and catch-up: a projection another view built (a serve
   // copy of another token, address or namespace, or the solo log) is rebuilt
   // from this one first
-  await alignCheckoutView(
-    repoDir,
-    handle,
-    checkoutViewOf(
-      config.path,
-      config.namespace ?? "",
-      handle.serveCopyId,
-      handle.servePrincipal,
-      { repoDir, repoId: options.repoId },
-    ),
-    { holdsWriterLock: writer },
+  await withSpan(
+    "swamp.datastore.v3.open.align_view",
+    {},
+    () =>
+      alignCheckoutView(
+        repoDir,
+        handle,
+        checkoutViewOf(
+          config.path,
+          config.namespace ?? "",
+          handle.serveCopyId,
+          handle.servePrincipal,
+          { repoDir, repoId: options.repoId },
+        ),
+        // a sectioned writer between commits holds no lease: it takes one to
+        // rebuild
+        {
+          holdsWriterLock: holdsV3WriterLock(config.path),
+          liveWriterOf: (path) => liveWriterOfCheckout(repoDir, path),
+        },
+      ),
   );
   // in a checkout another process writes its files are already newest, so
   // catching up would replay older commits over them; a writer catches up once,
@@ -1754,10 +3166,17 @@ export async function v3RepositoryFactoryConfig(
     try {
       await recoverInterruptedWriter(handle, repoDir, {
         holdsWriterLock: false,
+        landFinished: (instance) =>
+          landFinishedWhileReading(config, repoDir, handle, instance),
       });
     } catch (error) {
       logger
         .warn`Recovering ${repoDir} after an interrupted v3 writer failed; the next command retries: ${error}`;
+    }
+    // a restore the recovery ran that failed midway closed the store
+    if (handle.commitStore.closed) {
+      await ensureV3CopyCurrent(repoDir, config, "read");
+      handle = v3DatastoreFor(repoDir, config);
     }
   }
   const otherWriter = writer && caughtUpWriters.has(handle)
@@ -1766,6 +3185,7 @@ export async function v3RepositoryFactoryConfig(
   if (writer && caughtUpWriters.has(handle)) {
     // Caught up when this process's first context opened.
   } else if (otherWriter === undefined) {
+    if (writer) await prewarmBeforeFirstCatchUp(repoDir, handle);
     if (
       writer && caughtUpFromServe.has(handle) &&
       handle.catchUpReadModel !== undefined
@@ -1786,7 +3206,11 @@ export async function v3RepositoryFactoryConfig(
     );
   }
   const unreadableContent = unreadableContentLookup(repoDir, handle.readModel);
+  const lazy = repoState().lazyCheckouts.get(handleKey(repoDir, config))?.lazy;
+  const hydrateOwed = lazy !== undefined ? v3OwedFileHook(lazy) : undefined;
   return {
+    // a model data file the read model owes is written when first read
+    ...(hydrateOwed !== undefined ? { hydrateFile: hydrateOwed } : {}),
     commitLog: (markDirty, runRepo) =>
       handle.engineFor(markDirty, runRepo, {
         readOnly: options.readOnly === true,
@@ -1801,11 +3225,32 @@ export async function v3RepositoryFactoryConfig(
       repoDir,
       config,
       unreadableContent,
+      hydrateOwed,
     ),
   };
 }
 
 export const V3_RESERVED_NAMESPACE_CODE = "datastore_v3_reserved_namespace";
+
+/**
+ * a writer far behind its store (a standby taking over, a copy restored or
+ * seeded behind) reads the files its catch-up walks first, as a recovery does
+ */
+export async function prewarmBeforeFirstCatchUp(
+  repoDir: string,
+  handle: V3Datastore,
+): Promise<void> {
+  await prewarmForBacklog({
+    head: handle.commitStore.highWaterMark().cursor,
+    applied: handle.readModel.cursor(),
+    complete: handle.readModel.isComplete(),
+    paths: [
+      handle.commitsDbPath,
+      join(readModelStateDir(repoDir), READ_MODEL_STATE_FILE),
+      v3CatalogPath(repoDir),
+    ],
+  });
+}
 
 /**
  * a reserved namespace's cache root is a directory swamp keeps its own files
@@ -1873,9 +3318,17 @@ export const UNREACHABLE_RELEASE_BOUND_MS = 1_000;
  * lease to expire by its TTL
  */
 export const SHUTDOWN_RELEASE_BOUND_MS = 5_000;
+// a larger checkout's walk resumes over later commands
+const TOMBSTONED_WALK_BUDGET_MS = 2_000;
 
 export function setV3TeardownTimingForTesting(
-  timing: { probeGraceMs: number; releaseBoundMs: number } | undefined,
+  timing:
+    | {
+      probeGraceMs: number;
+      releaseBoundMs: number;
+      closingCompactionBudgetMs?: number;
+    }
+    | undefined,
 ): void {
   repoState().teardownTiming = timing ?? {
     probeGraceMs: STORAGE_PROBE_GRACE_MS,
@@ -2101,11 +3554,56 @@ export async function followServeCompactionAtCommandEnd(
  * and the sync and lease releases are bounded
  */
 export async function closeV3Datastores(
-  options: { readonly storageUnreachable?: boolean } = {},
+  options: {
+    readonly storageUnreachable?: boolean;
+    /** a published log must stay exactly as written until it is verified */
+    readonly skipCompaction?: boolean;
+  } = {},
 ): Promise<void> {
+  // one span per close: each phase is an attribute, not a child span
   await withSpan(
-    "swamp.datastore.v3.close.feed_stop",
+    "swamp.datastore.v3.close",
     {},
+    (span) =>
+      closeAll(options, async (phase, fn) => {
+        const started = performance.now();
+        try {
+          return await fn();
+        } finally {
+          span.setAttribute(
+            `swamp.datastore.v3.close.${phase}_ms`,
+            performance.now() - started,
+          );
+        }
+      }, (counts) => span.setAttributes(counts)),
+  );
+}
+
+type ClosePhase = <T>(phase: string, fn: () => Promise<T>) => Promise<T>;
+
+async function closeAll(
+  options: {
+    readonly storageUnreachable?: boolean;
+    readonly skipCompaction?: boolean;
+  },
+  timed: ClosePhase,
+  count: (counts: Record<string, number>) => void,
+): Promise<void> {
+  // copy work a take left running must not reopen a handle after the close
+  const follows = [...repoState().follows.values()];
+  repoState().follows.clear();
+  for (const follow of follows) {
+    follow.abort.abort(new Error("the datastore is closing"));
+  }
+  await Promise.race([
+    Promise.all(follows.map((follow) => follow.done.catch(() => {}))),
+    new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, FOLLOW_CLOSE_WAIT_MS);
+      Deno.unrefTimer(timer);
+    }),
+  ]);
+  await timed(
+    "feed_stop",
     () =>
       Promise.all(
         repoState().feedWatches.splice(0).map((watch) => watch.stop()),
@@ -2116,9 +3614,11 @@ export async function closeV3Datastores(
   // Serve's shutdown deadline, kept for the release once the sync's turn
   // has cleared it.
   const shutdownDeadline = v3ClosingDeadline();
+  const teardownSections = unreachable ? [] : await takeTeardownSections();
   const pending = repoState().releases.splice(0);
   const marked = new Set(repoState().markedCheckouts.keys());
   repoState().markedCheckouts.clear();
+  repoState().sectionedWriters.clear();
   repoState().commandStartMarks.clear();
   repoState().serveHolds.clear();
   repoState().serveTeams.clear();
@@ -2126,10 +3626,13 @@ export async function closeV3Datastores(
   // offline mode lasts the command; json mode says what it queued now, after
   // its result
   reportQueuedOffline();
+  // judged before the reset: a command that worked offline sweeps nothing
+  const workedOffline = anyServeOffline();
   resetServeOffline();
   const entries = [...repoState().opened.entries()];
   const handles = entries.map(([, handle]) => handle);
   repoState().opened.clear();
+  repoState().lazyCheckouts.clear();
   // whether each checkout that dropped work may recover it now, judged while
   // the lease and copy state are here
   const dropped = entries.flatMap(([key, handle]) =>
@@ -2137,24 +3640,54 @@ export async function closeV3Datastores(
       ? []
       : [{ key, handle, current: writesCurrentCopy(key, handle) }]
   );
+  // only a writer's teardown, whose copy is current, sweeps leftovers
+  for (const [key, handle] of entries) {
+    if (workedOffline || !writesCurrentCopy(key, handle)) continue;
+    try {
+      await handle.queueLeftoverRetirements?.();
+    } catch (error) {
+      logger
+        .debug`Could not list versions an earlier swamp left at queued numbers in ${
+        key.split("\0")[0]
+      }: ${error}`;
+    }
+    try {
+      await handle.queueTombstonedRetirements?.(
+        Date.now() +
+          (shutdownDeadline?.remaining(TOMBSTONED_WALK_BUDGET_MS) ??
+            TOMBSTONED_WALK_BUDGET_MS),
+      );
+    } catch (error) {
+      logger
+        .debug`Could not walk ${
+        key.split("\0")[0]
+      } for versions whose files a commit already removed: ${error}`;
+    }
+  }
+  const retiring = entries.flatMap(([key, handle]) =>
+    handle.hasQueuedRetirements?.() === true
+      ? [{ key, handle, current: writesCurrentCopy(key, handle) }]
+      : []
+  );
   // a writer folds history the policy does not retain before it lets go of the
   // lock: compaction is the single writer's
-  await withSpan("swamp.datastore.v3.close.compact", {}, async () => {
-    for (const handle of unreachable ? [] : handles) {
-      if (!holdsV3WriterLock(handle.datastorePath)) continue;
-      // a copy of serve's log is serve's to compact; folding it at exit stalls
-      // every member at once
-      if (serveUpstreamAt(handle.datastorePath) !== undefined) continue;
-      // a sidecar already gone (signalled with this process) replicates nothing
-      // more, so no commit is made that no replica could hold
-      const use = repoState().replications.get(resolve(handle.datastorePath))
-        ?.[0];
-      if (use !== undefined && !await use.probe()) {
+  await timed("compact", async () => {
+    for (
+      const handle of unreachable || options.skipCompaction === true
+        ? []
+        : handles
+    ) {
+      const blocker = await v3CompactionBlocker(handle);
+      if (blocker === "sidecar_gone") {
         logger
           .debug`Not compacting the v3 datastore at ${handle.datastorePath} at close: its Litestream sidecar is gone`;
-        continue;
       }
-      await compactQuietly(handle, CLOSING_COMPACTION_BUDGET_MS);
+      if (blocker !== undefined) continue;
+      await compactQuietly(
+        handle,
+        repoState().teardownTiming.closingCompactionBudgetMs ??
+          CLOSING_COMPACTION_BUDGET_MS,
+      );
     }
   });
   // one sync per datastore confirms every commit this process made,
@@ -2167,12 +3700,18 @@ export async function closeV3Datastores(
   );
   repoState().replications.clear();
   repoState().owedReplications.clear();
+  count({
+    "swamp.datastore.v3.close.datastores": handles.length,
+    "swamp.datastore.v3.close.syncs": heldEntries.length + owed.length,
+    "swamp.datastore.v3.close.dropped_work": dropped.length,
+    "swamp.datastore.v3.close.retiring": retiring.length,
+    "swamp.datastore.v3.close.dirty_checkouts": marked.size,
+  });
   const deadlineMs = unreachable
     ? UNREACHABLE_SYNC_DEADLINE_MS
     : v3SyncDeadlineMs();
-  const synced = await withSpan(
-    "swamp.datastore.v3.close.sync",
-    {},
+  const synced = await timed(
+    "sync",
     () =>
       Promise.allSettled([
         ...heldEntries.map(async ([datastore, uses]) => {
@@ -2234,13 +3773,31 @@ export async function closeV3Datastores(
   }
   // After the closing sync, which serve's drain deadline is for, and before
   // the stores close.
-  await withSpan("swamp.datastore.v3.close.dropped_work", {}, async () => {
+  await timed("retire_queued", async () => {
+    for (const { key, handle, current } of retiring) {
+      // one left undone keeps the marker, whose recovery sweeps the name;
+      // serve's drain may leave runs writing there, so none is swept then
+      if (
+        unreachable || !current || repoState().keepMarkers ||
+        await handle.retireQueuedVersions?.() !== true
+      ) {
+        repoState().keptMarkers.add(key.split("\0")[0]);
+      }
+    }
+    // a landing during the closing sync queued after the list was taken
+    for (const [key, handle] of entries) {
+      if (handle.hasQueuedRetirements?.() === true) {
+        repoState().keptMarkers.add(key.split("\0")[0]);
+      }
+    }
+  });
+  await timed("dropped_work", async () => {
     for (const { key, handle, current } of dropped) {
       await recoverDroppedWork(key, handle, current, unreachable);
     }
   });
   // before the stores close; a checkout whose marker stays keeps its names
-  await withSpan("swamp.datastore.v3.close.dirty_names", {}, async () => {
+  await timed("dirty_names", async () => {
     for (const [key, handle] of entries) {
       const checkout = key.split("\0")[0];
       if (!marked.has(key) || keepsMarker(checkout)) continue;
@@ -2266,20 +3823,30 @@ export async function closeV3Datastores(
   });
   repoState().currentCopies.clear();
   repoState().restoredCopies.clear();
+  clearV3LineageSnapshots();
+  // judged while the outbox is still open; each section goes with the
+  // command's other releases
+  for (const section of teardownSections) {
+    const clean = await section.handle.outbox.hasUnsettledEntries().then(
+      (unsettled) => !unsettled,
+      () => false,
+    );
+    pending.push(() => section.release({ clean }));
+  }
   // Close before releasing, so no other writer starts while this process
   // still has the commit log open.
-  const closed = await withSpan(
-    "swamp.datastore.v3.close.stores",
-    {},
+  const closed = await timed(
+    "stores",
     () => Promise.allSettled(handles.map((handle) => handle.close())),
   );
   // The sidecars go after the stores, the lease after the sidecars.
   const unheld = await Promise.allSettled(
     held.flat().map((use) => use.release()),
   );
-  const released = await withSpan(
-    "swamp.datastore.v3.close.releases",
-    {},
+  // counted here: the teardown sections add their releases just above
+  count({ "swamp.datastore.v3.close.releases": pending.length });
+  const released = await timed(
+    "releases",
     () =>
       Promise.allSettled(
         pending.map((release) =>
@@ -2296,6 +3863,8 @@ export async function closeV3Datastores(
   );
   repoState().keepMarkers = false;
   repoState().keptMarkers.clear();
+  // last: the dropped-work replay and the releases above still send on it
+  await closeSharedServeHttp();
   clearServeUnreachableLatches();
   // A replication failure comes first: it is what the command reports.
   const failed = [...closing, ...closed, ...unheld, ...released].find((
@@ -2499,6 +4068,17 @@ async function syncAndPublishNow(
           txid,
           mark,
         });
+      } catch (error) {
+        // told apart here, where the object written is known to be the head
+        if (bucketWriteRefusal(error) === "rate_limited") {
+          throw new HeadPublishRateLimitedError(
+            `the replicated state could not be published: ${
+              errorMessage(error)
+            }`,
+            { cause: error },
+          );
+        }
+        throw error;
       } finally {
         // its retries wrote the head too
         pacer?.attempted(Date.now());
@@ -2513,18 +4093,26 @@ async function syncAndPublishNow(
       }
     },
   };
-  await withBucketWriteScope(scope, async () => {
-    if (via === "replica") {
-      await use.confirmFromReplica(
-        peekHighWaterCursor,
-        mark.cursor,
-        left,
-        confirmOptions,
-      );
-    } else {
-      await use.sync(left, confirmOptions);
-    }
-  });
+  try {
+    await withBucketWriteScope(scope, async () => {
+      if (via === "replica") {
+        await use.confirmFromReplica(
+          peekHighWaterCursor,
+          mark.cursor,
+          left,
+          confirmOptions,
+        );
+      } else {
+        await use.sync(left, confirmOptions);
+      }
+    });
+  } catch (error) {
+    tellCommitOutcome(datastore, { kind: "failed", error });
+    throw error;
+  }
+  if (mark.cursor > (repoState().publishedMarks.get(datastore) ?? -1)) {
+    tellCommitOutcome(datastore, { kind: "applied" });
+  }
   repoState().publishedMarks.set(
     datastore,
     Math.max(repoState().publishedMarks.get(datastore) ?? 0, mark.cursor),
@@ -2546,6 +4134,7 @@ async function syncAndPublishNow(
   // the lease check passed: the heads below this writer's are never read again
   await pruneV3Heads(copy, use.lineageFence, writerFence);
   if (first) {
+    await reportFirstImage(datastore, copy.commitsDb, use.lineageFence);
     // a bucket datastore's old lineage paths go through its provider's replica
     // paths
     const replicaPaths = v3BucketBindingAt(datastore)?.replicaPaths;
@@ -2564,6 +4153,37 @@ async function syncAndPublishNow(
   }
   return mark.cursor;
 }
+
+/**
+ * a new lineage's first confirm carries the whole copy, the size of commits.db
+ * on disk; its span runs from the lease's take
+ */
+async function reportFirstImage(
+  datastore: string,
+  commitsDb: string,
+  lineageFence: number,
+): Promise<void> {
+  const bytes = await Deno.stat(commitsDb).then((info) => info.size, () => 0);
+  const now = Date.now();
+  const takenAt = repoState().leaseTakenAt.get(datastore);
+  const sinceTakeMs = takenAt === undefined ? undefined : now - takenAt;
+  getTracer().startSpan(V3_FIRST_IMAGE_SPAN, {
+    startTime: takenAt ?? now,
+    attributes: {
+      "swamp.datastore.v3.lineage_fence": lineageFence,
+      "swamp.datastore.v3.first_image_bytes": bytes,
+      ...(sinceTakeMs !== undefined
+        ? { "swamp.datastore.v3.since_take_ms": sinceTakeMs }
+        : {}),
+    },
+  }).end(now);
+  logger
+    .info`The first image of replication lineage ${lineageFence} of the v3 datastore at ${datastore} is confirmed: ${bytes} bytes, ${
+    sinceTakeMs ?? "unknown"
+  } ms after the writer lease was taken`;
+}
+
+export const V3_FIRST_IMAGE_SPAN = "swamp.datastore.v3.lineage.first_image";
 
 export function trackV3LineageCollectionForTesting(
   collection: Promise<void>,
@@ -2616,15 +4236,11 @@ export async function confirmV3CommandReplicated(): Promise<void> {
   repoState().commandConfirmed = true;
 }
 
-/**
- * concurrent requests share syncs; one whose commits a published head already
- * covers does not sync; unconfirmed commits stay in commits.db and ship with
- * the next sync
- */
-export async function confirmV3Replicated(
+/** undefined when nothing needs confirming: no replica, or a head covers it */
+function unconfirmedMarkOf(
   datastorePath: string,
-): Promise<void> {
-  if (!v3ReplicatesAt(datastorePath)) return;
+): { readonly datastore: string; readonly mark: number } | undefined {
+  if (!v3ReplicatesAt(datastorePath)) return undefined;
   const datastore = resolve(datastorePath);
   const handle = [...repoState().opened.values()].find((h) =>
     resolve(h.datastorePath) === datastore
@@ -2636,7 +4252,54 @@ export async function confirmV3Replicated(
   }
   // Read after the request's commits landed: a later mark only covers more.
   const mark = handle.commitStore.highWaterMark().cursor;
-  if (mark <= (repoState().publishedMarks.get(datastore) ?? -1)) return;
+  if (mark <= (repoState().publishedMarks.get(datastore) ?? -1)) {
+    return undefined;
+  }
+  return { datastore, mark };
+}
+
+/**
+ * for a one-off command such as a migration's first publish, whose image can
+ * take far longer than serve's request deadline to upload
+ */
+export async function confirmV3ReplicatedWithin(
+  datastorePath: string,
+  syncDeadlineMs: number,
+): Promise<void> {
+  const unconfirmed = unconfirmedMarkOf(datastorePath);
+  if (unconfirmed === undefined) return;
+  const { datastore, mark } = unconfirmed;
+  const use = repoState().replications.get(datastore)?.[0];
+  if (use === undefined) {
+    throw new V3ReplicationError(
+      `no Litestream sidecar is held for the v3 datastore at ${datastore}`,
+    );
+  }
+  const published = await syncAndPublish(
+    datastore,
+    use,
+    [...repoState().opened.values()],
+    Math.min(syncDeadlineMs, MAX_SYNC_DEADLINE_MS),
+  );
+  if (published === undefined || published < mark) {
+    throw new V3ReplicationError(
+      `no published head covered commit ${mark}`,
+    );
+  }
+}
+
+/**
+ * concurrent requests share syncs; one whose commits a published head already
+ * covers does not sync; unconfirmed commits stay in commits.db and ship with
+ * the next sync
+ */
+export async function confirmV3Replicated(
+  datastorePath: string,
+  deadlineAt?: number,
+): Promise<void> {
+  const unconfirmed = unconfirmedMarkOf(datastorePath);
+  if (unconfirmed === undefined) return;
+  const { datastore, mark } = unconfirmed;
   let group = repoState().groupCommits.get(datastore);
   if (group === undefined) {
     group = new ReplicationGroupCommit((covering) =>
@@ -2644,7 +4307,7 @@ export async function confirmV3Replicated(
     );
     repoState().groupCommits.set(datastore, group);
   }
-  await group.confirm(mark);
+  await group.confirm(mark, deadlineAt);
 }
 
 /**
@@ -2958,6 +4621,7 @@ export function startV3ReplicationUpkeep(
     if (resolve(path) !== key) return;
     retakes++;
     announced = Math.max(announced, fence);
+    repoState().leaseTakenAt.set(key, Date.now());
     repoState().currentCopies.delete(copyKey);
     replace();
   });
@@ -3057,6 +4721,167 @@ export function startV3ReplicationUpkeep(
   };
 }
 
+export type V3CompactionBlocker =
+  | "serve_upstream"
+  | "no_writer_hold"
+  | "sidecar_gone";
+
+/** why this process may not fold the handle's history now; undefined when it may */
+export async function v3CompactionBlocker(
+  handle: V3Datastore,
+): Promise<V3CompactionBlocker | undefined> {
+  // a copy of serve's log is serve's to compact; folding it at exit stalls
+  // every member at once
+  if (serveUpstreamAt(handle.datastorePath) !== undefined) {
+    return "serve_upstream";
+  }
+  // a sectioned writer holds the lease only inside a section, which a
+  // compaction takes for itself
+  const sectioned = [...repoState().opened].some(([key, opened]) =>
+    opened === handle && repoState().sectionedWriters.has(key)
+  );
+  if (!sectioned && !holdsV3WriterLock(handle.datastorePath)) {
+    return "no_writer_hold";
+  }
+  // a sidecar already gone (signalled with this process) replicates nothing
+  // more, so no commit is made that no replica could hold
+  const use = repoState().replications.get(resolve(handle.datastorePath))?.[0];
+  if (use !== undefined && !await use.probe()) return "sidecar_gone";
+  return undefined;
+}
+
+// same budget as serve's hourly compaction
+export const HISTORY_COMPACT_BUDGET_MS = 60_000;
+
+/**
+ * a request waiting out a tick or retention pass longer than this is answered
+ * busy, well inside a client's request timeout
+ */
+export const SERVE_HISTORY_COMPACT_WAIT_MS = 15_000;
+
+/**
+ * a spent budget is an outcome, with the batches it folded kept; an abort from
+ * `stop` and any failure are thrown
+ */
+export async function compactHistoryReporting(
+  handle: V3Datastore,
+  budgetMs: number,
+  stop?: AbortSignal,
+): Promise<HistoryCompactionOutcome> {
+  const budget = AbortSignal.timeout(budgetMs);
+  let progress: CompactionProgress | undefined;
+  try {
+    const run = await handle.compactHistoryNow(
+      withStop(budget, stop),
+      (totals) => {
+        progress = totals;
+      },
+    );
+    if (!run.due) {
+      return {
+        outcome: "not_due",
+        eligibleCommits: run.eligibleCommits,
+        minCommits: run.minCommits,
+        retainCommits: run.retainCommits,
+      };
+    }
+    return {
+      outcome: "compacted",
+      compacted: run.report.compacted,
+      batches: run.report.batches,
+      released: run.report.released,
+      partitions: run.report.partitions ?? 0,
+      compactedThrough: run.report.point,
+    };
+  } catch (error) {
+    if (stop?.aborted && isBudgetAbort(error, stop.reason)) throw error;
+    if (!budget.aborted || !isBudgetAbort(error, budget.reason)) throw error;
+    return {
+      outcome: "timed_out",
+      budgetMs,
+      compacted: progress?.compacted ?? 0,
+      batches: progress?.batches ?? 0,
+      released: progress?.released ?? 0,
+      partitions: progress?.partitions ?? 0,
+      compactedThrough: progress?.point ??
+        await handle.commitStore.compactionPoint(),
+    };
+  }
+}
+
+function compactionBlockerMessage(
+  blocker: V3CompactionBlocker,
+  datastorePath: string,
+): string {
+  switch (blocker) {
+    case "serve_upstream":
+      return `This checkout writes the v3 datastore at ${datastorePath} ` +
+        "through swamp serve, which compacts its history: run " +
+        "`swamp datastore compact --history --server <url>`. Nothing was " +
+        "changed.";
+    case "no_writer_hold":
+      return "This command does not hold the writer lease of the v3 " +
+        `datastore at ${datastorePath}, so it cannot compact its history. ` +
+        "Nothing was changed.";
+    case "sidecar_gone":
+      return `The Litestream sidecar of the v3 datastore at ${datastorePath} ` +
+        "is gone, so a compaction would commit what no replica holds. Run " +
+        "the command again once the sidecar is back. Nothing was changed.";
+  }
+}
+
+/**
+ * the CLI's compaction, under the writer lease and fence its command holds;
+ * refused wherever the closing compaction is skipped
+ */
+export async function compactV3HistoryNow(
+  repoDir: string,
+  config: V3DatastoreConfig,
+  budgetMs: number = HISTORY_COMPACT_BUDGET_MS,
+  signal?: AbortSignal,
+): Promise<HistoryCompactionOutcome> {
+  const handle = v3DatastoreFor(repoDir, config);
+  const blocker = await v3CompactionBlocker(handle);
+  if (blocker !== undefined) {
+    throw new UserError(
+      compactionBlockerMessage(blocker, config.path),
+      `history_compact_${blocker}`,
+    );
+  }
+  return await compactHistoryReporting(handle, budgetMs, signal);
+}
+
+export class V3MaintenanceBusyError extends UserError {
+  constructor(waitMs: number) {
+    super(
+      `Serve's datastore maintenance was still running after ${waitMs} ms, ` +
+        "so nothing was compacted. Try again shortly.",
+      "maintenance_busy",
+    );
+    this.name = "V3MaintenanceBusyError";
+  }
+}
+
+export class V3MaintenanceNotLeadingError extends UserError {
+  constructor() {
+    super(
+      "This serve does not lead its v3 datastore now, so it cannot compact " +
+        "its history. Nothing was compacted. Try again.",
+      "not_leader",
+    );
+    this.name = "V3MaintenanceNotLeadingError";
+  }
+}
+
+/** serve's on-demand history compaction, as a connection sees it */
+export interface V3HistoryCompactionPort {
+  compactNow(
+    budgetMs: number,
+    signal: AbortSignal,
+    waitMs?: number,
+  ): Promise<HistoryCompactionOutcome>;
+}
+
 /**
  * each batch commits on its own, so a backlog an upgrade leaves is folded a
  * budget at a time over the next writers rather than at the end of one command
@@ -3112,6 +4937,9 @@ function isBudgetAbort(error: unknown, reason: unknown): boolean {
 }
 
 export const SERVE_MAINTENANCE_INTERVAL_MS = 60 * 60 * 1000;
+
+/** small, since a batch holds the lock a follower applies the leader's commits under */
+export const FOLLOWER_SYNC_BATCH = 10;
 
 const SERVE_CHUNK_GC_TIMEOUT_MS = 10 * 60 * 1000;
 
@@ -3256,14 +5084,18 @@ export async function v3RetentionHistory(
 }
 
 /** the next tick retries, and the reboot check still covers the files */
-export async function syncUnsyncedQuietly(handle: V3Datastore): Promise<void> {
+export async function syncUnsyncedQuietly(
+  handle: V3Datastore,
+  options: { readonly signal?: AbortSignal; readonly batch?: number } = {},
+): Promise<void> {
   try {
-    const synced = await handle.readModel.syncUnsyncedFiles();
+    const synced = await handle.readModel.syncUnsyncedFiles(options);
     if (synced > 0) {
       logger
         .debug`Synced ${synced} files the read model of the v3 datastore at ${handle.datastorePath} wrote unsynced`;
     }
   } catch (error) {
+    if (options.signal?.aborted && error === options.signal.reason) return;
     logger
       .warn`Syncing the read model's unsynced files of the v3 datastore at ${handle.datastorePath} failed; the next tick retries: ${error}`;
   }
@@ -3274,42 +5106,74 @@ export async function syncUnsyncedQuietly(handle: V3Datastore): Promise<void> {
  * runs never overlap, and stop aborts the one in flight and waits for it
  */
 export class V3MaintenanceTimer {
+  #handle: V3Datastore;
   #timer: ReturnType<typeof setInterval> | undefined;
+  /** apart from #timer, which says this node does the leader's work */
+  #followTimer: ReturnType<typeof setInterval> | undefined;
   #running: Promise<void> | undefined;
   #stopping = new AbortController();
 
   constructor(
-    private readonly handle: V3Datastore,
+    handle: V3Datastore,
     private readonly intervalMs: number = SERVE_MAINTENANCE_INTERVAL_MS,
-  ) {}
+  ) {
+    this.#handle = handle;
+  }
 
-  start(): void {
+  /** a node that followed passes its handle: a failed restore replaces it */
+  start(handle: V3Datastore = this.#handle): void {
     if (this.#timer !== undefined) return;
+    this.#handle = handle;
+    clearInterval(this.#followTimer);
+    this.#followTimer = undefined;
+    this.#handle.foldBehindReadModel?.();
     this.#timer = setInterval(() => this.tick(), this.intervalMs);
     Deno.unrefTimer(this.#timer);
     // Files an earlier serve left unsynced are made durable at once, not an
     // interval later.
-    this.#running ??= syncUnsyncedQuietly(this.handle).finally(() => {
+    this.#running ??= syncUnsyncedQuietly(this.#handle).finally(() => {
       this.#running = undefined;
     });
+  }
+
+  /**
+   * only syncs what the read model wrote, now and every interval: the leader
+   * compacts and sweeps. current is asked each time, and names none while a
+   * failed restore left the copy closed
+   */
+  startFollowing(current: () => V3Datastore | undefined): void {
+    if (this.#timer !== undefined || this.#followTimer !== undefined) return;
+    const sync = () => {
+      const handle = current();
+      if (this.#running !== undefined || handle === undefined) return;
+      this.#running = syncUnsyncedQuietly(handle, {
+        signal: this.#stopping.signal,
+        batch: FOLLOWER_SYNC_BATCH,
+      }).finally(() => {
+        this.#running = undefined;
+      });
+    };
+    this.#followTimer = setInterval(sync, this.intervalMs);
+    Deno.unrefTimer(this.#followTimer);
+    sync();
   }
 
   tick(): void {
     if (this.#running !== undefined) return;
     const stop = this.#stopping.signal;
     this.#running = (async () => {
-      await compactQuietly(this.handle, SERVE_COMPACTION_TIMEOUT_MS, stop);
+      await compactQuietly(this.#handle, SERVE_COMPACTION_TIMEOUT_MS, stop);
       if (stop.aborted) return;
       await collectChunksQuietly(
-        this.handle,
+        this.#handle,
         SERVE_CHUNK_GC_TIMEOUT_MS,
         // only storage that quarantines a damaged chunk is verified: the
         // filesystem's own _blobs/
-        isChunkQuarantine(this.handle.storage) ? SERVE_CHUNK_VERIFY_BYTES : 0,
+        isChunkQuarantine(this.#handle.storage) ? SERVE_CHUNK_VERIFY_BYTES : 0,
         stop,
       );
       if (stop.aborted) return;
-      await syncUnsyncedQuietly(this.handle);
+      await syncUnsyncedQuietly(this.#handle);
     })().finally(() => {
       this.#running = undefined;
     });
@@ -3337,9 +5201,42 @@ export class V3MaintenanceTimer {
     return await work;
   }
 
+  /**
+   * refused unless started and holding the lease: a stopped timer's signal no
+   * longer aborts. Never takes the gc mutex, which retention holds while it
+   * waits for exclusivity here
+   */
+  async compactNow(
+    budgetMs: number,
+    signal: AbortSignal,
+    waitMs: number = SERVE_HISTORY_COMPACT_WAIT_MS,
+  ): Promise<HistoryCompactionOutcome> {
+    if (
+      this.#timer === undefined ||
+      !holdsV3WriterLock(this.#handle.datastorePath)
+    ) {
+      throw new V3MaintenanceNotLeadingError();
+    }
+    const stop = this.#stopping.signal;
+    const stopOrCancel = AbortSignal.any([signal, stop]);
+    let ran = false;
+    const outcome = await this.runExclusive(
+      () => {
+        ran = true;
+        return compactHistoryReporting(this.#handle, budgetMs, stopOrCancel);
+      },
+      AbortSignal.any([stopOrCancel, AbortSignal.timeout(waitMs)]),
+    );
+    if (ran) return outcome!;
+    stopOrCancel.throwIfAborted();
+    throw new V3MaintenanceBusyError(waitMs);
+  }
+
   async stop(): Promise<void> {
     if (this.#timer !== undefined) clearInterval(this.#timer);
     this.#timer = undefined;
+    clearInterval(this.#followTimer);
+    this.#followTimer = undefined;
     const stopping = this.#stopping;
     stopping.abort();
     try {

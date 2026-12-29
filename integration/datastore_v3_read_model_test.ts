@@ -351,7 +351,11 @@ Deno.test("read model: a page's catalog actions land in one catalog transaction 
     store.ensureDirtyTracking(0);
     store.ensureTouchedTracking(0);
     const transactions = countTransactions(store);
-    const readModel = env.openReadModel({ catalog: new V3Catalog(store) });
+    const readModel = env.openReadModel({
+      catalog: new V3Catalog(store),
+      // one slice, so a slow host cannot split the page's catalog commit
+      recoverySliceMs: 60_000,
+    });
     try {
       await readModel.catchUp(signal());
     } finally {
@@ -953,7 +957,13 @@ Deno.test("read model: a compacted base's files a reboot lost are repaired on th
 });
 
 class FailingWriteBatch extends DurableWriteBatch {
-  constructor(readonly control: { writes: number; fail: number | undefined }) {
+  constructor(
+    readonly control: {
+      writes: number;
+      fail: number | undefined;
+      paths?: string[];
+    },
+  ) {
     super({ sync: false });
   }
   override async write(
@@ -967,7 +977,77 @@ class FailingWriteBatch extends DurableWriteBatch {
       throw new Error("injected crash partway through the base load");
     }
     await super.write(path, content, signal, options);
+    this.control.paths?.push(path);
   }
+}
+
+for (
+  const [label, retry] of [
+    ["the next catch-up", "catch_up"],
+    ["an interrupted-writer recovery", "recover"],
+  ] as const
+) {
+  Deno.test(`read model: a base load cut off partway is finished by ${label} in the same boot without rewriting what it wrote (swamp-club#5083)`, async () => {
+    const clean = await cleanCompactedResult();
+    await withV3Env(async (env) => {
+      await appendScenario(env);
+      await env.store.compactHistory(Number.MAX_SAFE_INTEGER);
+      const first = {
+        writes: 0,
+        fail: 4 as number | undefined,
+        paths: [] as string[],
+      };
+      const cut = env.openReadModel({
+        bootIdentity: () => Promise.resolve("boot-id:1"),
+        writeBatch: () => new FailingWriteBatch(first),
+      });
+      try {
+        await assertRejects(
+          () => cut.catchUp(signal()),
+          Error,
+          "injected crash partway through the base load",
+        );
+      } finally {
+        await cut.close();
+      }
+      assertEquals(committedCursor(env), 0);
+      assert(first.paths.length > 0, "the cut-off load wrote files");
+
+      const second = {
+        writes: 0,
+        fail: undefined as number | undefined,
+        paths: [] as string[],
+      };
+      const next = env.openReadModel({
+        bootIdentity: () => Promise.resolve("boot-id:1"),
+        writeBatch: () => new FailingWriteBatch(second),
+      });
+      try {
+        if (retry === "recover") {
+          await next.recover("", {
+            since: 0,
+            admits: () => true,
+            signal: signal(),
+            entry: "interrupted_writer",
+          });
+        }
+        assertEquals((await next.catchUp(signal())).cursor, 5);
+      } finally {
+        await next.close();
+      }
+      assertEquals(
+        second.paths.filter((path) => first.paths.includes(path)),
+        [],
+        "a file the cut-off load wrote is written again",
+      );
+      assert(second.paths.length > 0, "the retry wrote the rest");
+      assertEquals(await observe(env), clean);
+      assert(
+        unsyncedCount(env) > 0,
+        "the resumed load listed no unsynced files",
+      );
+    });
+  });
 }
 
 Deno.test("read model: a base load cut off partway, whose written files a reboot then lost, ends as a clean load on the next open (swamp-club#3803)", async () => {
@@ -1024,6 +1104,46 @@ Deno.test("read model: syncUnsyncedFiles makes the listed files durable and clea
       await model.close();
     }
     assertEquals(await observe(env), clean);
+  });
+});
+
+Deno.test("read model: syncUnsyncedFiles in small batches clears the whole list, lets a catch-up in between two of them, and keeps the rest listed when aborted (swamp-club#6449)", async () => {
+  await withV3Env(async (env) => {
+    const last = await appendScenario(env);
+    const model = env.openReadModel({
+      bootIdentity: () => Promise.resolve("boot-id:1"),
+    });
+    try {
+      await model.catchUp(signal());
+      const listed = unsyncedCount(env);
+      assert(listed > 2, "too few unsynced files to batch");
+
+      const aborted = new AbortController();
+      aborted.abort();
+      assertEquals(
+        await model.syncUnsyncedFiles({ signal: aborted.signal, batch: 1 }),
+        0,
+      );
+      assertEquals(unsyncedCount(env), listed);
+
+      await env.store.append(
+        commitOf({
+          seq: last + 1,
+          partition: PARTITION,
+          namespace: "",
+          ops: [await savePut("c", 1), versionOp("c", 1)],
+        }),
+      );
+      const order: string[] = [];
+      await Promise.all([
+        model.syncUnsyncedFiles({ batch: 1 }).then(() => order.push("sync")),
+        model.catchUp(signal()).then(() => order.push("catch-up")),
+      ]);
+      assertEquals(order, ["catch-up", "sync"]);
+      assertEquals(unsyncedCount(env), 0);
+    } finally {
+      await model.close();
+    }
   });
 });
 
@@ -1550,18 +1670,26 @@ Deno.test("read model: an abort during a chunk read leaves no partial file and r
       return get(namespace, sha256, s);
     };
     const aborting = env.openReadModel({ chunkStore: new ChunkStore(storage) });
+    let stoppedAt = -1;
     try {
       await assertRejects(
         () => aborting.catchUp(controller.signal),
         Error,
         "stopped",
       );
+      stoppedAt = aborting.cursor();
     } finally {
       await aborting.close();
     }
+    // a storage without a prefetch of its own reads a page's chunks ahead, so
+    // the abort can land before the page's first commit applies
+    assert(stoppedAt >= 0 && stoppedAt <= 1, `stopped at ${stoppedAt}`);
     const resumed = env.openReadModel();
     try {
-      assertEquals(await resumed.catchUp(signal()), { applied: 4, cursor: 5 });
+      assertEquals(await resumed.catchUp(signal()), {
+        applied: 5 - stoppedAt,
+        cursor: 5,
+      });
     } finally {
       await resumed.close();
     }
@@ -2492,6 +2620,57 @@ Deno.test("read model: a catalog invalidated outside it is still replayed in ful
       assertEquals(outsideResetWarnings(logs).length, 1);
     } finally {
       await readModel.close();
+    }
+    assertEquals(await observe(env), clean);
+  });
+});
+
+Deno.test("read model: a replay after an outside invalidate, stopped part way, resumes from its cursor without a second reset (swamp-club#6306)", async () => {
+  const clean = await cleanResult();
+  await withV3Env(async (env) => {
+    const commits = await appendScenario(env);
+    const first = env.openReadModel();
+    try {
+      assertEquals((await first.catchUp(signal())).applied, commits);
+    } finally {
+      await first.close();
+    }
+    const outside = new CatalogStore(catalogV3Path(env));
+    outside.invalidate();
+    outside.close();
+
+    const control = { pages: 0, at: 3 };
+    const cut = env.openReadModel({
+      pageSize: 1,
+      writeBatch: () => new CrashAtPageBatch(control),
+    });
+    let stoppedAt = -1;
+    try {
+      const logs = await captureLogs(async () => {
+        await assertRejects(
+          () => cut.catchUp(signal()),
+          Error,
+          "injected crash",
+        );
+      });
+      assertEquals(outsideResetWarnings(logs).length, 1);
+      stoppedAt = cut.cursor();
+    } finally {
+      await cut.close();
+    }
+    assert(stoppedAt > 0 && stoppedAt < commits, `stopped at ${stoppedAt}`);
+
+    const resumed = env.openReadModel();
+    try {
+      const logs = await captureLogs(async () => {
+        assertEquals(await resumed.catchUp(signal()), {
+          applied: commits - stoppedAt,
+          cursor: commits,
+        });
+      });
+      assertEquals(outsideResetWarnings(logs), []);
+    } finally {
+      await resumed.close();
     }
     assertEquals(await observe(env), clean);
   });

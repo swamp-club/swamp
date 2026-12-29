@@ -32,8 +32,10 @@ import {
   createWorkflowRunId,
 } from "../src/domain/workflows/workflow_id.ts";
 import {
+  compactRunIndex,
   getIndexPath,
   readRunIndex,
+  RUNS_INDEX_REPAIR_FILENAME,
   withIndexQueue,
 } from "../src/infrastructure/persistence/workflow_run_index.ts";
 import { withCapturedSpans } from "../src/infrastructure/tracing/span_test_helpers.ts";
@@ -94,16 +96,16 @@ function workflowNamed(name: string): Workflow {
 /**
  * its run index cache judges file times by a clock a minute ahead: settle sets
  * mtimes back, but Deno.utime moves ctimes to now, and a recent ctime is not
- * trusted
+ * trusted; an aheadMs of 0 judges them as production does
  */
-function processOn(dir: string) {
+function processOn(dir: string, clock = { aheadMs: 60_000 }) {
   const workflowRepo = new YamlWorkflowRepository(dir);
   const runRepo = new YamlWorkflowRunRepository(
     dir,
     undefined,
     undefined,
     undefined,
-    () => Date.now() + 60_000,
+    () => Date.now() + clock.aheadMs,
   );
   const deps: WorkflowRunSearchDeps = {
     findAllWorkflows: () => workflowRepo.findAllListings(),
@@ -195,6 +197,128 @@ Deno.test("run index cache: the reader follows runs another process saves, updat
     assertEquals(after.total, 2);
     assertEquals(after.data.results[0].runId, second.id);
     assertEquals((await reader.summary()).totals.runs, 3);
+  });
+});
+
+async function wholeIndexReads(fn: () => Promise<unknown>): Promise<number> {
+  const { readFile } = Deno;
+  let reads = 0;
+  Deno.readFile = (...args: Parameters<typeof readFile>) => {
+    if (basename(String(args[0])) === ".runs-index.json") reads++;
+    return readFile(...args);
+  };
+  try {
+    await fn();
+  } finally {
+    Deno.readFile = readFile;
+  }
+  return reads;
+}
+
+function shapeOf(snapshot: RunIndexSnapshot) {
+  return snapshot.runs.map((run) => ({
+    id: run.summary.id,
+    status: run.summary.status,
+    startMs: run.startMs,
+  }));
+}
+
+Deno.test("run index cache: after another process appends, the reader applies only the new lines, and a compaction or a torn line reads whole, always as a fresh reader sees it", async () => {
+  await withRepoDir(async (dir) => {
+    const writer = processOn(dir);
+    const reader = processOn(dir);
+    const deploy = workflowNamed("deploy");
+    await writer.workflowRepo.save(deploy);
+    const first = await startRun(writer.runRepo, deploy);
+    await startRun(writer.runRepo, deploy);
+    await settle(dir, deploy);
+    const snapshot = () => reader.runRepo.runIndexSnapshot(deploy.id);
+    const fresh = async () =>
+      shapeOf(await processOn(dir).runRepo.runIndexSnapshot(deploy.id));
+    await snapshot();
+
+    await startRun(writer.runRepo, deploy);
+    first.interruptOrphaned("test", []);
+    await writer.runRepo.save(deploy.id, first);
+    let followed: RunIndexSnapshot | undefined;
+    assertEquals(
+      await wholeIndexReads(async () => {
+        followed = await snapshot();
+      }),
+      0,
+    );
+    assertEquals(followed!.size, 3);
+    assertEquals(shapeOf(followed!), await fresh());
+
+    assertStrictEquals(await snapshot(), followed);
+
+    await compactRunIndex(join(dir, ".swamp", "workflow-runs", deploy.id));
+    await startRun(writer.runRepo, deploy);
+    assertEquals(await wholeIndexReads(snapshot), 1);
+    assertEquals(shapeOf(await snapshot()), await fresh());
+
+    await startRun(writer.runRepo, deploy);
+    await Deno.writeTextFile(
+      getIndexPath(join(dir, ".swamp", "workflow-runs", deploy.id)),
+      "{not a line}\n",
+      { append: true },
+    );
+    const afterTorn = await snapshot();
+    assertEquals(afterTorn.size, 5);
+    assertEquals(shapeOf(afterTorn), await fresh());
+  });
+});
+
+Deno.test("run index cache: suspended lookups read no index when nothing changed, see another process suspend and resume, and find a hand-copied suspended record at once", async () => {
+  await withRepoDir(async (dir) => {
+    const writer = processOn(dir);
+    const readerClock = { aheadMs: 60_000 };
+    const reader = processOn(dir, readerClock);
+    const deploy = workflowNamed("deploy");
+    await writer.workflowRepo.save(deploy);
+    const gated = WorkflowRun.create(deploy);
+    gated.start();
+    gated.suspend();
+    await writer.runRepo.save(deploy.id, gated);
+    await startRun(writer.runRepo, deploy);
+    await settle(dir, deploy);
+    const suspended = async () =>
+      (await reader.runRepo.findGlobalByStatus("suspended"))
+        .map(({ run }) => run.id).sort();
+
+    assertEquals(await suspended(), [gated.id]);
+    assertEquals(await wholeIndexReads(suspended), 0);
+
+    const second = WorkflowRun.create(deploy);
+    second.start();
+    second.suspend();
+    await writer.runRepo.save(deploy.id, second);
+    let found: string[] = [];
+    assertEquals(
+      await wholeIndexReads(async () => {
+        found = await suspended();
+      }),
+      0,
+    );
+    assertEquals(found, [gated.id, second.id].sort());
+
+    // a copy in the tick of the last save leaves the stamp unchanged, which
+    // only the racy window of a real clock catches
+    readerClock.aheadMs = 0;
+    gated.resumeFromSuspended({ pid: 1 });
+    await writer.runRepo.save(deploy.id, gated);
+    assertEquals(await suspended(), [second.id]);
+
+    const runsDir = join(dir, ".swamp", "workflow-runs", deploy.id);
+    const copied = crypto.randomUUID();
+    const text = await Deno.readTextFile(
+      join(runsDir, `workflow-run-${second.id}.yaml`),
+    );
+    await Deno.writeTextFile(
+      join(runsDir, `workflow-run-${copied}.yaml`),
+      text.replaceAll(second.id, copied),
+    );
+    assertEquals(await suspended(), [second.id, copied].sort());
   });
 });
 
@@ -348,6 +472,11 @@ Deno.test("run index cache: the serve warm-up leaves each snapshot cached for th
       countRunRecords: (id, signal) =>
         serve.runRepo.countRunRecords(createWorkflowId(id), signal),
       maxRuns: RUN_INDEX_CACHE_MAX_RUNS,
+      directRuns: {
+        refresh: () => Promise.resolve(),
+        stop: () => {},
+        settled: () => Promise.resolve(),
+      },
       warm: async (id) => {
         warmed.set(
           id,
@@ -375,15 +504,19 @@ Deno.test("run index cache: the serve warm-up leaves each snapshot cached for th
 for (
   const scenario of ["queued", "rebuilding", "writer", "recent-stamp"] as const
 ) {
-  Deno.test(`run index repair: concurrent search, summary and two approvals, ${scenario} (swamp-club#3857)`, async () => {
+  Deno.test(`run index repair: concurrent search, summary, two approvals and two running-run scans, ${scenario} (swamp-club#3857)`, async () => {
     await withRepoDir(async (dir) => {
       const workflowRepo = new YamlWorkflowRepository(dir);
+      const startedAt = Date.now();
       const runRepo = new YamlWorkflowRunRepository(
         dir,
         undefined,
         undefined,
         undefined,
-        scenario === "recent-stamp" ? undefined : () => Date.now() + 60_000,
+        // stopped, so the records' stamps stay recent however slow the host is
+        scenario === "recent-stamp"
+          ? () => startedAt
+          : () => Date.now() + 60_000,
       );
       const workflow = workflowNamed(`cohort-${crypto.randomUUID()}`);
       await workflowRepo.save(workflow);
@@ -391,6 +524,7 @@ for (
       for (let i = 0; i < 4; i++) runs.push(await startRun(runRepo, workflow));
       const runsDir = join(dir, ".swamp", "workflow-runs", workflow.id);
       const indexPath = getIndexPath(runsDir);
+      const parkedPath = join(runsDir, RUNS_INDEX_REPAIR_FILENAME);
       const changedPath = runRepo.getPath(workflow.id, runs[0].id);
       await Deno.remove(indexPath);
       const deps = {
@@ -403,22 +537,7 @@ for (
             createWorkflowRunId(runId),
           ),
       };
-      const approvalDeps = createWorkflowApprovalsDeps(
-        workflowRepo,
-        runRepo,
-        async (id) => {
-          const suspended = await runRepo.findSummariesByStatus(
-            id,
-            "suspended",
-          );
-          const found = await Promise.all(
-            suspended.map((s) =>
-              runRepo.findById(id, createWorkflowRunId(s.id))
-            ),
-          );
-          return found.filter((r): r is WorkflowRun => r !== null);
-        },
-      );
+      const approvalDeps = createWorkflowApprovalsDeps(workflowRepo, runRepo);
       const ctx = createLibSwampContext();
       const release = Promise.withResolvers<void>();
       const entered = Promise.withResolvers<void>();
@@ -448,7 +567,8 @@ for (
         try {
           return await originalReadFile(...args);
         } finally {
-          if (String(args[0]) === indexPath) indexReads++;
+          // a reader's last file access before it joins a repair
+          if (String(args[0]) === parkedPath) indexReads++;
         }
       };
       Deno.stat = async (...args: Parameters<typeof originalStat>) => {
@@ -488,24 +608,31 @@ for (
           reading.push(search);
           if (scenario !== "queued") await entered.promise;
           const summary = collect(workflowRunSummary(ctx, deps, {}));
+          // approvals share the snapshot's load; running-run scans validate
+          // the index themselves, so each queues its own repair
           const approvals = [
             collect(workflowApprovals(ctx, approvalDeps)),
             collect(workflowApprovals(ctx, approvalDeps)),
           ];
-          reading.push(summary, ...approvals);
+          const scans = [
+            runRepo.findGlobalByStatus("running"),
+            runRepo.findGlobalByStatus("running"),
+          ];
+          reading.push(summary, ...approvals, ...scans);
           // One initial index read per uncached consumer, plus the repair's
-          // read once its queue is acquired. A settled snapshot shares search
-          // and summary; the real clock may conservatively load both.
+          // read once its queue is acquired. A settled snapshot shares search,
+          // summary and approvals; a recent one is loaded by each.
           const expectedReads = scenario === "queued"
             ? 3
             : scenario === "recent-stamp"
-            ? 5
+            ? 7
             : 4;
           await waitFor(
             () => Promise.resolve(indexReads >= expectedReads),
             "all readers to observe the invalid index",
           );
           release.resolve();
+          await Promise.all(scans);
           const [searchEvents, summaryEvents, ...approvalEvents] = await Promise
             .all([search, summary, ...approvals]);
           const searched = searchEvents.find((e) => e.kind === "completed");
@@ -533,12 +660,16 @@ for (
           const stats = repairs.map((s) =>
             statsBySpan.get(s.spanContext().spanId) ?? 0
           ).sort((a, b) => a - b);
+          // On the real clock the rebuild's entries are still racy, so the
+          // later repair reads each of its four records once.
           assertEquals(
             stats,
             scenario === "queued"
               ? [0]
               : scenario === "writer"
               ? [0, 7]
+              : scenario === "recent-stamp"
+              ? [0, 16]
               : [0, 4],
           );
           assertEquals(
@@ -547,7 +678,7 @@ for (
                 sum + Number(s.attributes["workflow_runs.records_read"]),
               0,
             ),
-            scenario === "writer" ? 1 : 0,
+            scenario === "writer" ? 1 : scenario === "recent-stamp" ? 4 : 0,
           );
           if (scenario === "writer") {
             assert(writerApplied);

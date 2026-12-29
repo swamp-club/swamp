@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { inspectBehaviorNames } from "../../infrastructure/datastore_v3/definition_name_inspection.ts";
 import { summarizeServeReload } from "../serve_reload_summary.ts";
 import { runGeneratorWithoutVaultAccess } from "../../domain/vaults/run_vault_access.ts";
 import { isAbsolute, join, relative, resolve } from "@std/path";
@@ -26,6 +27,7 @@ import {
   DEFAULT_STALE_TTL_MS,
   InstanceHeartbeatService,
 } from "../instance_heartbeat.ts";
+import { shownEventSource } from "../event_sources/event_source_config.ts";
 import type { MergedServeOptions } from "../serve_config.ts";
 import {
   type ActiveRun,
@@ -48,6 +50,7 @@ import {
   createDatastoreSetupDeps,
   type DatastoreSetupDeps,
   datastoreSetupExtension,
+  type DatastoreSetupExtensionInput,
 } from "../../libswamp/datastores/setup.ts";
 import {
   createDatastoreStatusDeps,
@@ -96,6 +99,7 @@ import {
 } from "../../libswamp/vaults/migrate.ts";
 import {
   createWorkerListDeps,
+  createWorkerTokenListDeps,
   workerList,
   workerTokenList,
 } from "../../libswamp/worker/list.ts";
@@ -138,13 +142,27 @@ import {
   type DoctorDatastoresDeps,
 } from "../../libswamp/datastores/doctor_datastores.ts";
 import {
+  compareCatalogToDisk,
+  findUnmigratedData,
+  scanV2RenameDamage,
+  scanV3RenameDamage,
+} from "../../libswamp/datastores/datastore_scans.ts";
+import { catchUpServeReadModel } from "../datastore_api.ts";
+import { scanOrphanedLogs } from "../../domain/data/orphaned_logs.ts";
+import { scanMixedKindNames } from "../../infrastructure/persistence/mixed_kind_data_names.ts";
+import { namespaceFromResolver } from "../../infrastructure/persistence/repository_factory.ts";
+import { scanUnreadableVersions } from "../../infrastructure/persistence/unreadable_data_versions.ts";
+import { v3CheckoutFilterRefusal } from "../../infrastructure/datastore_v3/v3_datastore.ts";
+import {
   doctorExtensions,
   type DoctorExtensionsDeps,
   type DoctorRegistryDeps,
   extensionMemberDoctorDeps,
   missingExtensionsDoctorDep,
+  toDoctorKeptBundles,
   toDoctorWarnings,
 } from "../../libswamp/extensions/doctor.ts";
+import type { SignalTriggerContext } from "../../libswamp/extensions/doctor_signal_triggers.ts";
 import {
   doctorWorkflowDirs,
   doctorWorkflows,
@@ -169,11 +187,11 @@ import {
 } from "../../libswamp/worker/prune.ts";
 import {
   WORKER_MODEL_TYPE,
-  WorkerStateSchema,
+  WORKER_STATE_DATA_NAME,
 } from "../../domain/models/worker/worker_model.ts";
 import { fleetMemberSuffix } from "../worker_gateway.ts";
-import type { DataRecord } from "../../domain/data/data_record.ts";
 import { DEFAULT_WORKER_GC_GRACE_PERIOD_MS } from "../worker_gc_service.ts";
+import { createWorkerPruneListing } from "../worker_prune_listing.ts";
 import {
   type DatastoreConfig,
   externalFilesystemDatastoreRoot,
@@ -253,25 +271,37 @@ import { modelRegistry } from "../../domain/models/model.ts";
 import { vaultTypeRegistry } from "../../domain/vaults/vault_type_registry.ts";
 import { reportRegistry } from "../../domain/reports/report_registry.ts";
 import { webhookTypeRegistry } from "../../domain/webhooks/webhook_type_registry.ts";
+import { auditSinkTypeRegistry } from "../../domain/serve_audit/audit_sink_type_registry.ts";
+import { eventSourceTypeRegistry } from "../../domain/event_sources/event_source_type_registry.ts";
 import type { Principal } from "../../domain/access/principal.ts";
 import {
   accessCallerOf,
   authorizeOrReject,
   authorizeVaultOrReject,
   type ConnectionContext,
+  describeErrorForClient,
   handlerLibSwampContext,
+  isAllowed,
+  LibSwampStreamError,
   pushChangedToRemote,
   sanitizeErrorForClient,
   send,
   sendError,
 } from "./shared.ts";
-import { kindResource } from "../../domain/access/access_decision_service.ts";
+import {
+  type AccessResource,
+  kindResource,
+} from "../../domain/access/access_decision_service.ts";
+import {
+  WORKER_INVENTORY_RESOURCE,
+  workerTokenRotateResource,
+} from "../../domain/access/access_resources.ts";
 import {
   performServeReload,
   resolveLockfilePath,
   type ServeReloadOptions,
 } from "../extension_reload.ts";
-import { isReservedVaultName } from "./vault_handlers.ts";
+import { isReservedVaultName, sendVaultUnavailable } from "./vault_handlers.ts";
 import { TOKEN_SECRETS_VAULT_NAME } from "../../domain/vaults/control_plane_vault_provider.ts";
 import { createV3LockfileSync } from "../../infrastructure/datastore_v3/v3_lockfile_sync.ts";
 import { resolverEngine } from "../../domain/datastore/datastore_path_resolver.ts";
@@ -281,10 +311,15 @@ import {
   inspectV3ReplicaRestorable,
 } from "../../infrastructure/datastore_v3/v3_content_inspection.ts";
 import {
+  HISTORY_COMPACT_BUDGET_MS,
   v3ClaimCommitLog,
   v3DatastoreConfigOf,
   v3DatastoreFor,
 } from "../../infrastructure/datastore_v3/v3_repo_context.ts";
+import {
+  datastoreHistoryCompact,
+  type DatastoreHistoryCompactData,
+} from "../../libswamp/datastores/compact_history.ts";
 import {
   datastoreClaim,
   type DatastoreClaimData,
@@ -294,7 +329,14 @@ import {
   type DatastoreReleaseData,
 } from "../../libswamp/datastores/release.ts";
 import { normalizeOwnerAddress } from "../../domain/datastore_v3/datastore_owner.ts";
-import type { DatastoreClaimPayload } from "../protocol.ts";
+import type {
+  DatastoreClaimPayload,
+  DatastoreLogPayload,
+} from "../protocol.ts";
+import {
+  datastoreLog,
+  type DatastoreLogData,
+} from "../../libswamp/datastores/log.ts";
 import { UserError } from "../../domain/errors.ts";
 import { containsExpressions } from "../../domain/expressions/contains_expressions.ts";
 import { createDefaultExtensionArchiveCache } from "../../infrastructure/persistence/extension_archive_cache.ts";
@@ -420,16 +462,22 @@ export async function handleWorkerList(
   payload?: WorkerListPayload,
 ): Promise<void> {
   if (
-    !authorizeOrReject(socket, requestId, principal, "admin", {
-      kind: "access",
-      name: "*",
-      fields: {},
-    }, ctx).allowed
+    !authorizeOrReject(
+      socket,
+      requestId,
+      principal,
+      "read",
+      WORKER_INVENTORY_RESOURCE,
+      ctx,
+    ).allowed
   ) return;
 
   try {
     const libCtx = handlerLibSwampContext(ctx);
-    const deps = createWorkerListDeps(ctx.repoContext.dataQueryService);
+    const deps = createWorkerListDeps(
+      ctx.repoContext.dataQueryService,
+      ctx.repoContext.definitionRepo,
+    );
 
     let result: Record<string, unknown> | undefined;
     await consumeStream(
@@ -733,6 +781,77 @@ export async function handleDatastoreStatus(
   }
 }
 
+export async function handleDatastoreLog(
+  socket: WebSocket,
+  ctx: ConnectionContext,
+  requestId: string,
+  payload: DatastoreLogPayload | undefined,
+  principal: Principal | null,
+): Promise<void> {
+  // a commit names subjects a member's data-read grants may not cover
+  if (
+    !authorizeOrReject(socket, requestId, principal, "admin", {
+      kind: "access",
+      name: "*",
+      fields: {},
+    }, ctx).allowed
+  ) return;
+  if (resolverEngine(ctx.datastoreResolver) !== "v3") {
+    sendError(
+      socket,
+      requestId,
+      "datastore_log_v2",
+      "This serve's datastore is v2, which keeps no commit log; swamp datastore migrate-v3 moves it to v3.",
+    );
+    return;
+  }
+  try {
+    const location = await v3DatastoreConfigOf(
+      ctx.repoDir,
+      ctx.datastoreResolver.config(),
+    );
+    const store = v3DatastoreFor(ctx.repoDir, location).commitStore;
+    let result: DatastoreLogData | undefined;
+    let refused: { code: string; message: string } | undefined;
+    await consumeStream(
+      datastoreLog(handlerLibSwampContext(ctx), {
+        source: location.path,
+        history: () => store.history(),
+        changesSince: (cursor, limit) => store.changesSince(cursor, limit),
+        newestChanges: (limit) => store.newestChanges(limit),
+        storedCursorRange: () => store.storedCursorRange(),
+      }, {
+        ...(payload?.since !== undefined ? { since: payload.since } : {}),
+        ...(payload?.limit !== undefined ? { limit: payload.limit } : {}),
+      }),
+      {
+        completed: (e) => {
+          result = e.data;
+        },
+        error: (e) => {
+          refused = { code: e.error.code, message: e.error.message };
+        },
+      },
+    );
+    if (refused !== undefined) {
+      sendError(socket, requestId, refused.code, refused.message);
+      return;
+    }
+    send(socket, {
+      type: "datastore.log",
+      id: requestId,
+      payload: { data: result! },
+    });
+  } catch (error) {
+    sendError(
+      socket,
+      requestId,
+      "datastore_log_failed",
+      sanitizeErrorForClient(error),
+    );
+  }
+}
+
 async function serveClaimCommitLog(ctx: ConnectionContext) {
   if (resolverEngine(ctx.datastoreResolver) !== "v3") return undefined;
   const config = await v3DatastoreConfigOf(
@@ -866,6 +985,80 @@ export async function handleDatastoreRelease(
       socket,
       requestId,
       claimErrorCode(error, "datastore_release_failed"),
+      sanitizeErrorForClient(error),
+    );
+  }
+}
+
+/**
+ * one history compaction on the leader, through its maintenance timer's
+ * exclusivity only: never the gc mutex or sync gate, which retention holds
+ * while it waits for that exclusivity
+ */
+export async function handleDatastoreHistoryCompact(
+  socket: WebSocket,
+  ctx: ConnectionContext,
+  requestId: string,
+  controller: AbortController,
+  principal: Principal | null,
+): Promise<void> {
+  if (
+    !authorizeOrReject(socket, requestId, principal, "admin", {
+      kind: "access",
+      name: "*",
+      fields: {},
+    }, ctx).allowed
+  ) return;
+
+  const compaction = ctx.v3HistoryCompaction;
+  try {
+    let result: DatastoreHistoryCompactData | undefined;
+    await consumeStream(
+      datastoreHistoryCompact(
+        handlerLibSwampContext(ctx, { signal: controller.signal }),
+        compaction === undefined ? {} : {
+          compact: (signal) =>
+            compaction.compactNow(HISTORY_COMPACT_BUDGET_MS, signal),
+        },
+      ),
+      {
+        compacting: () => {},
+        completed: (e) => {
+          result = e.data;
+        },
+        error: (e) => {
+          throw new Error(e.error.message);
+        },
+      },
+    );
+    if (controller.signal.aborted) {
+      sendError(socket, requestId, "cancelled", "Operation was cancelled");
+      return;
+    }
+    send(socket, {
+      type: "datastore.history.compact",
+      id: requestId,
+      payload: { data: result! },
+    });
+  } catch (error) {
+    if (
+      error instanceof UserError &&
+      (error.code === "maintenance_busy" || error.code === "not_leader")
+    ) {
+      sendError(socket, requestId, error.code, error.message);
+      return;
+    }
+    if (
+      controller.signal.aborted ||
+      (error instanceof DOMException && error.name === "AbortError")
+    ) {
+      sendError(socket, requestId, "cancelled", "Operation was cancelled");
+      return;
+    }
+    sendError(
+      socket,
+      requestId,
+      "datastore_history_compact_failed",
       sanitizeErrorForClient(error),
     );
   }
@@ -1095,8 +1288,13 @@ export async function handleExtensionInfo(
 async function reloadAfterExtensionChange(
   ctx: ConnectionContext,
 ): Promise<ExtensionChangeServeReload | undefined> {
-  if (!ctx.extensionChangeReloader) return undefined;
   const logger = getSwampLogger(["serve", "reload"]);
+  if (!ctx.extensionChangeReloader) {
+    // without hot-reload types keep their loaded code, but workflows and the
+    // schedule pick up the change: they are plain files, never stale code
+    await rescanWorkflowsAfterExtensionChange(ctx, logger);
+    return undefined;
+  }
   try {
     const result = await ctx.extensionChangeReloader();
     if (result.success) {
@@ -1121,6 +1319,20 @@ async function reloadAfterExtensionChange(
       reloadedCount: 0,
       errors: [sanitizeErrorForClient(error)],
     };
+  }
+}
+
+async function rescanWorkflowsAfterExtensionChange(
+  ctx: ConnectionContext,
+  logger: ReturnType<typeof getSwampLogger>,
+): Promise<void> {
+  if (!ctx.workflowReloader) return;
+  try {
+    const count = await ctx.workflowReloader();
+    logger
+      .info`Rescanned ${count} extension workflow dir(s) after an extension change`;
+  } catch (error) {
+    logger.warn`Workflow rescan after an extension change failed: ${error}`;
   }
 }
 
@@ -1263,6 +1475,8 @@ export async function handleExtensionPull(
       repoDir,
       alreadyPulled: new Set<string>(),
       depth: 0,
+      installPolicy: deps.installPolicy,
+      getVersionDependencies: deps.getVersionDependencies,
       denoRuntime,
       repository,
     };
@@ -1456,6 +1670,16 @@ export async function handleExtensionOutdated(
   }
 }
 
+/**
+ * one resource, so a grant can name who applies updates to installed
+ * extensions without admin on the model kind
+ */
+export const EXTENSION_UPDATE_RESOURCE: AccessResource = {
+  kind: "access",
+  name: "swamp/extension-update",
+  fields: {},
+};
+
 export async function handleExtensionUpdate(
   socket: WebSocket,
   ctx: ConnectionContext,
@@ -1464,7 +1688,16 @@ export async function handleExtensionUpdate(
   controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
+  const modelAdmin = isAllowed(
+    socket,
+    principal,
+    "admin",
+    kindResource("model"),
+    ctx,
+  );
   if (
+    !modelAdmin &&
+    !isAllowed(socket, principal, "admin", EXTENSION_UPDATE_RESOURCE, ctx) &&
     !authorizeOrReject(
       socket,
       requestId,
@@ -1523,7 +1756,10 @@ export async function handleExtensionUpdate(
         return await new UpgradeExtensionService({
           denoRuntime,
           repository,
-        }).execute(name, version, installCtx);
+        }).execute(name, version, {
+          ...installCtx,
+          refuseUnlockedInstalls: !modelAdmin,
+        });
       },
     });
 
@@ -1594,9 +1830,9 @@ function refuseClientConfigExpressions(
     return Promise.reject(
       new UserError(
         "Datastore setup through serve does not resolve expressions in the " +
-          "config. Run the setup locally on the host that holds the " +
-          "repository (for example, swamp datastore setup extension without " +
-          "--server). Nothing was changed.",
+          "config or the namespace. Run the setup locally on the host that " +
+          "holds the repository (for example, swamp datastore setup " +
+          "extension without --server). Nothing was changed.",
       ),
     );
   }
@@ -1619,7 +1855,7 @@ export function serveDatastoreSetupDeps(
       refuseClientConfigExpressions,
     ),
     invalidateCatalog: () => {
-      catalogStore.invalidate();
+      catalogStore.invalidate({ rowsMoved: true });
       return Promise.resolve();
     },
   };
@@ -1653,38 +1889,21 @@ export async function handleDatastoreSetupExtension(
       repoDir,
       ctx.repoContext.catalogStore,
     );
-    // a filesystem datastore outside the repo is what setup moves from; an
-    // unresolvable one leaves setup on .swamp/
-    const outgoingDatastorePath = await resolveDatastoreConfig(
-      marker,
-      undefined,
-      repoDir,
-    ).then(
-      (config) => externalFilesystemDatastoreRoot(config, swampPath(repoDir)),
-      () => undefined,
-    );
-
-    const MAX_TIMEOUT_SECONDS = 21600;
-    const syncTimeoutMsOverride = payload.timeout != null
-      ? Math.min(payload.timeout, MAX_TIMEOUT_SECONDS) * 1000
-      : undefined;
+    const current = await resolveDatastoreConfig(marker, undefined, repoDir)
+      .catch(() => undefined);
 
     let result: Record<string, unknown> | undefined;
     await consumeStream(
-      datastoreSetupExtension(libCtx, deps, {
-        type: payload.type,
-        config: payload.config,
-        repoDir,
-        repoId: marker?.repoId,
-        skipMigration: payload.skipMigration ?? false,
-        hydrationStrategy: payload.hydrationStrategy as
-          | "full"
-          | "lazy"
-          | undefined,
-        namespace: payload.namespace,
-        syncTimeoutMsOverride,
-        outgoingDatastorePath,
-      }),
+      datastoreSetupExtension(
+        libCtx,
+        deps,
+        serveSetupExtensionInput(payload, {
+          repoDir,
+          repoId: marker?.repoId,
+          current,
+          instanceId: ctx.instanceId,
+        }),
+      ),
       {
         validating: () => {},
         migrating: () => {},
@@ -1694,7 +1913,7 @@ export async function handleDatastoreSetupExtension(
           result = e.data as unknown as Record<string, unknown>;
         },
         error: (e) => {
-          throw new Error(e.error.message);
+          throw new LibSwampStreamError(e.error);
         },
       },
     );
@@ -1715,7 +1934,11 @@ export async function handleDatastoreSetupExtension(
       : typeof error === "object" && error !== null && "message" in error
       ? (error as { message: string }).message
       : error;
-    const message = sanitizeErrorForClient(raw);
+    // setup's own refusals are written for the user: name the cause, not a
+    // server path
+    const message = error instanceof LibSwampStreamError
+      ? describeErrorForClient(error.message)
+      : sanitizeErrorForClient(raw);
     sendError(
       socket,
       requestId,
@@ -1723,6 +1946,61 @@ export async function handleDatastoreSetupExtension(
       message,
     );
   }
+}
+
+/**
+ * what serve's setup moves from: an outside filesystem datastore, or an
+ * extension datastore's cache, whose control plane the move carries; this
+ * serve's own heartbeat is no other serve's
+ */
+export function serveSetupExtensionInput(
+  payload: DatastoreSetupExtensionPayload,
+  serve: {
+    readonly repoDir: string;
+    readonly repoId?: string;
+    readonly current?: DatastoreConfig;
+    readonly instanceId?: string;
+  },
+): DatastoreSetupExtensionInput {
+  const MAX_TIMEOUT_SECONDS = 21600;
+  const current = serve.current;
+  return {
+    type: payload.type,
+    config: payload.config,
+    repoDir: serve.repoDir,
+    repoId: serve.repoId,
+    skipMigration: payload.skipMigration ?? false,
+    hydrationStrategy: payload.hydrationStrategy as
+      | "full"
+      | "lazy"
+      | undefined,
+    namespace: payload.namespace,
+    ...(payload.timeout != null
+      ? {
+        syncTimeoutMsOverride: Math.min(payload.timeout, MAX_TIMEOUT_SECONDS) *
+          1000,
+      }
+      : {}),
+    // an unresolvable current datastore leaves setup on .swamp/
+    ...(current !== undefined
+      ? {
+        outgoingDatastorePath: externalFilesystemDatastoreRoot(
+          current,
+          swampPath(serve.repoDir),
+        ),
+      }
+      : {}),
+    ...(current !== undefined && isCustomDatastoreConfig(current)
+      ? { outgoingCachePath: current.cachePath }
+      : {}),
+    // already resolved: setup's own resolver refuses expressions through serve
+    ...(current?.namespace !== undefined
+      ? { outgoingNamespace: current.namespace }
+      : {}),
+    ...(serve.instanceId !== undefined
+      ? { ownHeartbeatId: serve.instanceId }
+      : {}),
+  };
 }
 
 export async function handleVaultMigrate(
@@ -1822,6 +2100,7 @@ export async function handleVaultMigrate(
         });
         replied = true;
       } catch (error) {
+        if (sendVaultUnavailable(socket, requestId, error)) return;
         const raw = error instanceof Error
           ? error
           : typeof error === "object" && error !== null && "message" in error
@@ -1905,7 +2184,13 @@ export async function handleDoctorDatastores(
     const libCtx = handlerLibSwampContext(ctx);
     await datastoreTypeRegistry.ensureLoaded();
     const repoDir = ctx.repoDir;
+    const { catalogStore, unifiedDataRepo: dataRepo } = ctx.repoContext;
+    const namespace = namespaceFromResolver(ctx.datastoreResolver);
+    const engine = resolverEngine(ctx.datastoreResolver);
+    const v2Filesystem = engine === "v2" &&
+      !isCustomDatastoreConfig(ctx.datastoreConfig);
     const deps: DoctorDatastoresDeps = {
+      engine,
       getDatastoreConfig: async () => {
         const markerRepo = new RepoMarkerRepository();
         const marker = await markerRepo.read(RepoPath.create(repoDir));
@@ -1952,6 +2237,7 @@ export async function handleDoctorDatastores(
             datastoreResolver: ctx.datastoreResolver,
             dataRepo: ctx.repoContext.unifiedDataRepo,
             watermarks: ctx.repoContext.retentionWatermarks,
+            workflowRepo: ctx.repoContext.workflowRepo,
           }),
           RetentionPolicy.fromConfig(
             (await new RepoMarkerRepository().read(RepoPath.create(repoDir)))
@@ -1959,13 +2245,61 @@ export async function handleDoctorDatastores(
           ),
           new Date(),
         ),
-      // checkout-local state and chunk stats only
-      ...(resolverEngine(ctx.datastoreResolver) === "v3"
+      // from serve's own checkout. What compares a cache with its bucket is
+      // left to that checkout's CLI, and the reply names it as not run
+      checkUnmigratedData: findUnmigratedData,
+      checkMixedKindNames: () =>
+        Promise.resolve().then(() =>
+          scanMixedKindNames(catalogStore, namespace)
+        ),
+      checkCatalogCompleteness: () =>
+        compareCatalogToDisk(catalogStore, dataRepo, namespace, {
+          surplus: v2Filesystem,
+        }),
+      ...(v2Filesystem
         ? {
+          checkUnreadableVersions: () =>
+            scanUnreadableVersions(dataRepo, catalogStore, namespace),
+          checkOrphanedLogs: () => scanOrphanedLogs(dataRepo),
+          checkRenameMarkers: () =>
+            scanV2RenameDamage(dataRepo, catalogStore, namespace),
+        }
+        : {}),
+      // checkout-local state and chunk stats only
+      ...(engine === "v3"
+        ? {
+          checkRenameMarkers: async () => {
+            const location = await v3DatastoreConfigOf(
+              repoDir,
+              ctx.datastoreResolver.config(),
+            );
+            await catchUpServeReadModel(v3DatastoreFor(repoDir, location));
+            return await scanV3RenameDamage(repoDir, namespace, dataRepo);
+          },
+          checkV3Filter: (config: DatastoreConfig) =>
+            Promise.resolve(
+              v3CheckoutFilterRefusal(
+                repoDir,
+                config.directories,
+                config.exclude,
+              ),
+            ),
           checkV3Content: (config: DatastoreConfig) =>
             inspectV3Content({ repoDir, datastoreConfig: config }),
           checkV3KeptLineages: (config: DatastoreConfig) =>
             inspectV3KeptLineages({ repoDir, datastoreConfig: config }),
+          checkBehaviorNames: async (config: DatastoreConfig) => {
+            await catchUpServeReadModel(
+              v3DatastoreFor(
+                repoDir,
+                await v3DatastoreConfigOf(repoDir, config),
+              ),
+            );
+            return await inspectBehaviorNames({
+              repoDir,
+              datastoreConfig: config,
+            });
+          },
           checkV3ReplicaRestorable: (config: DatastoreConfig) =>
             inspectV3ReplicaRestorable({ repoDir, datastoreConfig: config }),
         }
@@ -2106,6 +2440,19 @@ export async function handleDoctorWorkflows(
   }
 }
 
+function signalTriggerPolicy(
+  ctx: Pick<ConnectionContext, "authConfig" | "policySnapshotLoader">,
+): SignalTriggerContext["policy"] {
+  if (ctx.authConfig.mode === "none") return { kind: "open" };
+  return ctx.policySnapshotLoader
+    ? {
+      kind: "grants",
+      service: ctx.policySnapshotLoader.decisionService,
+      assumed: false,
+    }
+    : { kind: "unavailable", reason: "serve has no grants loaded" };
+}
+
 export async function handleDoctorExtensions(
   socket: WebSocket,
   ctx: ConnectionContext,
@@ -2196,6 +2543,16 @@ export async function handleDoctorExtensions(
         ensureLoaded: () => webhookTypeRegistry.ensureLoaded(),
         resetLoadedFlag: () => webhookTypeRegistry.resetLoadedFlag(),
       },
+      {
+        registry: "auditSink",
+        ensureLoaded: () => auditSinkTypeRegistry.ensureLoaded(),
+        resetLoadedFlag: () => auditSinkTypeRegistry.resetLoadedFlag(),
+      },
+      {
+        registry: "eventSource",
+        ensureLoaded: () => eventSourceTypeRegistry.ensureLoaded(),
+        resetLoadedFlag: () => eventSourceTypeRegistry.resetLoadedFlag(),
+      },
     ];
 
     const tools = marker?.tools?.length ? marker.tools : ["claude"];
@@ -2226,8 +2583,14 @@ export async function handleDoctorExtensions(
       },
       getRecentTransitions: () => reconcileTransitions,
       getWarnings: () => toDoctorWarnings(getExtensionLoadWarnings()),
+      getKeptBundles: () => toDoctorKeptBundles(getExtensionLoadWarnings()),
       resetWarnings: resetExtensionLoadWarnings,
       ...extensionMemberDoctorDeps(sharedCatalog!),
+      openSignalTriggerContext: () =>
+        Promise.resolve({
+          workflowRepo: ctx.repoContext.workflowRepo,
+          policy: signalTriggerPolicy(ctx),
+        }),
       ...missingExtensionsDoctorDep(
         repoDir,
         lockfilePath,
@@ -2623,14 +2986,8 @@ export async function handleServeReload(
         webhookContext,
         trustedCollectivesUpdater: ctx.trustedCollectivesUpdater,
         configPath: ctx.serveConfigPath,
-        ...(ctx.auditEmitter && ctx.auditSinkRebuilder
-          ? {
-            auditSinkReloader: async () => {
-              const sinks = await ctx.auditSinkRebuilder!();
-              ctx.auditEmitter!.replaceSinks(sinks);
-              return sinks.length;
-            },
-          }
+        ...(ctx.auditSinkReloader
+          ? { auditSinkReloader: ctx.auditSinkReloader }
           : {}),
       };
     const result = await performServeReload(
@@ -2701,6 +3058,7 @@ export async function handleWorkerTokenCreate(
             // resolveVaultName count _token-secrets with user vaults and fail
             vaultName: payload.vaultName ?? TOKEN_SECRETS_VAULT_NAME,
             maxEnrollments: payload.maxEnrollments,
+            labels: payload.labels,
           }),
           withDefaults({
             completed: (e) => {
@@ -2747,8 +3105,9 @@ export async function handleWorkerTokenList(
 
   try {
     const libCtx = handlerLibSwampContext(ctx);
-    const deps = createWorkerListDeps(
+    const deps = createWorkerTokenListDeps(
       ctx.repoContext.dataQueryService,
+      ctx.repoContext.unifiedDataRepo.namespace,
     );
 
     let result: Record<string, unknown> | undefined;
@@ -2868,12 +3227,16 @@ export async function handleWorkerTokenRotate(
   _controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
+  // an access:* grant matches this resource too, so access:* admins keep it
   if (
-    !authorizeOrReject(socket, requestId, principal, "admin", {
-      kind: "access",
-      name: "*",
-      fields: {},
-    }, ctx).allowed
+    !authorizeOrReject(
+      socket,
+      requestId,
+      principal,
+      "admin",
+      workerTokenRotateResource(payload.name),
+      ctx,
+    ).allowed
   ) return;
 
   await runInRootUnitOfWork(
@@ -2976,6 +3339,7 @@ export async function handleWorkerTokenReveal(
     const libCtx = handlerLibSwampContext(ctx);
     const deps = createWorkerTokenRevealDeps(
       ctx.repoContext.dataQueryService,
+      ctx.repoContext.unifiedDataRepo.namespace,
       await VaultService.fromRepository(ctx.repoDir, {
         vaultsDir: ctx.vaultsDir,
       }),
@@ -3064,8 +3428,6 @@ export async function handleWorkerPrune(
           DEFAULT_WORKER_GC_GRACE_PERIOD_MS;
         const dryRun = payload?.dryRun ?? false;
 
-        const listDeps = createWorkerListDeps(ctx.repoContext.dataQueryService);
-
         const runDeps = await createWorkerModelRunDeps(
           ctx.repoDir,
           ctx.repoContext,
@@ -3081,55 +3443,31 @@ export async function handleWorkerPrune(
         );
 
         const pruneDeps: WorkerPruneDeps = {
-          listWorkers: async () => {
-            const records = await ctx.repoContext.dataQueryService.query(
-              `modelType == "${WORKER_MODEL_TYPE.normalized}" && name == "state-main"`,
-              { loadAttributes: true },
-            ) as DataRecord[];
-            return records.flatMap((r) => {
-              const parsed = WorkerStateSchema.safeParse(r.attributes);
-              if (!parsed.success) return [];
-              const s = parsed.data;
-              return [{
-                name: s.name,
-                definitionName: `worker-${s.name}`,
-                status: s.status,
-                tokenName: s.tokenName,
-                disconnectedAt: s.disconnectedAt,
-              }];
-            });
-          },
+          ...createWorkerPruneListing(
+            ctx.repoContext.dataQueryService,
+            ctx.repoContext.unifiedDataRepo.namespace,
+            libCtx,
+          ),
 
-          listTokens: async () => {
-            const tokens: WorkerPruneDeps extends
-              { listTokens(): Promise<infer R> } ? R
-              : never = [];
-            await consumeStream(
-              workerTokenList(libCtx, listDeps),
-              withDefaults({
-                completed: (
-                  e: {
-                    data: {
-                      tokens: Array<
-                        { name: string; bindings: Array<{ machineId: string }> }
-                      >;
-                    };
-                  },
-                ) => {
-                  for (const t of e.data.tokens) {
-                    tokens.push({ name: t.name, bindings: t.bindings });
-                  }
-                },
-              }),
-            );
-            return tokens;
-          },
-
-          deleteWorker: (definitionName) =>
+          deleteWorker: (definitionId, definitionName) =>
             modelDelete(libCtx, deleteDeps, {
-              modelIdOrName: definitionName,
+              modelIdOrName: definitionId,
+              byId: true,
+              expectedName: definitionName,
               force: true,
             }),
+          findDefinitionId: async (definitionName) =>
+            (await ctx.repoContext.definitionRepo.findByName(
+              WORKER_MODEL_TYPE,
+              definitionName,
+            ))?.id ?? null,
+          deleteOrphanRecord: (definitionId) =>
+            ctx.repoContext.unifiedDataRepo.delete(
+              WORKER_MODEL_TYPE,
+              definitionId,
+              WORKER_STATE_DATA_NAME,
+            ),
+          isLive: (name) => (ctx.workerGateway?.worker(name) ?? null) !== null,
 
           // control-plane bookkeeping is never held to a run's vault scope
           pruneBindings: (tokenName, machineIds) =>
@@ -3411,10 +3749,16 @@ export function redactServeOptions(
       workflow: wh.workflow,
       scheme: wh.scheme ?? "github",
     })),
+    eventSources: {
+      enabled: opts.eventSourcesEnabled,
+      sources: (opts.eventSources ?? []).map(shownEventSource),
+    },
     webhookRoutesDir: opts.webhookRoutesDir ?? null,
     webhookRoutesPoll: opts.webhookRoutesPoll ?? null,
     maxConcurrentRuns: opts.maxConcurrentRuns ?? null,
+    minWorkers: opts.minWorkers ?? null,
     maxConcurrentWebhookRuns: opts.maxConcurrentWebhookRuns ?? null,
+    maxConcurrentSignalRuns: opts.maxConcurrentSignalRuns ?? null,
     maxRunsPerPrincipal: opts.maxRunsPerPrincipal ?? null,
     maxRunDuration: opts.maxRunDuration ?? null,
     enableInternalApi: opts.enableInternalApi,
@@ -3423,7 +3767,9 @@ export function redactServeOptions(
     remoteOnly: opts.remoteOnly,
     reusePort: opts.reusePort,
     autoResume: opts.autoResume,
+    restartOnHeapPressure: opts.restartOnHeapPressure,
     trustProxy: opts.trustProxy,
+    trustedProxyHops: opts.trustedProxyHops,
     verifyOnEnroll: opts.verifyOnEnroll,
   };
 }

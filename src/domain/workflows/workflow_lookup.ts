@@ -60,6 +60,22 @@ export async function findWorkflowById(
   return await workflowRepo.findById(createWorkflowId(id));
 }
 
+/**
+ * the other workflows with this one's id, as a copied file has; a repository
+ * that can find them without building every workflow is asked for just those
+ */
+export async function workflowsSharingId(
+  workflowRepo: Pick<WorkflowRepository, "findAll" | "findAllById">,
+  workflow: { readonly id: string; readonly name: string },
+): Promise<Workflow[]> {
+  const candidates = workflowRepo.findAllById
+    ? await workflowRepo.findAllById(createWorkflowId(workflow.id))
+    : await workflowRepo.findAll();
+  return candidates.filter((other) =>
+    other.id === workflow.id && other.name !== workflow.name
+  );
+}
+
 /** null for a non-UUID id, so an unvalidated id never names a runs directory */
 export async function latestRunForWorkflow(
   workflowRunRepo: Pick<WorkflowRunRepository, "findLatestByWorkflowId">,

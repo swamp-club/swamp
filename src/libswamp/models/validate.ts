@@ -75,6 +75,7 @@ import { InputValidationService } from "../../domain/inputs/input_validation_ser
 import { RunSensitiveValues } from "../../domain/secrets/run_sensitive_values.ts";
 import { SecretReferenceUncheckedError } from "../../domain/vaults/secret_reference_errors.ts";
 import { VaultSecretBag } from "../../domain/vaults/vault_secret_bag.ts";
+import { checkDataQueries } from "../../infrastructure/cel/data_query_check.ts";
 import { diagnoseSecretMisuse } from "../../infrastructure/cel/secret_diagnostics.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 export interface ValidationItemData {
@@ -293,6 +294,12 @@ export function createModelValidateDeps(
         {
           refuseLiteralSensitiveGlobals: true,
           method: options?.method,
+          checkInputSchema: true,
+          // an auto-definition is direct execution's ephemeral instance, which
+          // a run fills only with the global arguments it was given
+          requireGlobalArguments: async () =>
+            !(await definitionRepo.isAutoDefinition(definition, type)),
+          checkDataQueries,
           diagnoseSecretMisuse: (expression, location, embedded) =>
             diagnoseSecretMisuse(expression, location, embedded).map((
               finding,

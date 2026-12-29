@@ -72,6 +72,7 @@ Deno.test("DEFAULT_HOST_YAML: names every key it leaves unset in a comment", () 
       "key-file:",
       "root:",
       "trust-proxy:",
+      "trusted-proxy-hops:",
       "allow-unauthenticated-behind-proxy:",
       "oauth-client:",
       "id:",
@@ -80,6 +81,10 @@ Deno.test("DEFAULT_HOST_YAML: names every key it leaves unset in a comment", () 
   ) {
     assertStringIncludes(commented, key);
   }
+});
+
+Deno.test("DEFAULT_HOST_YAML: names no version, so releases without the key still read it", () => {
+  assertEquals(/^\s*#?\s*version\s*:/m.test(DEFAULT_HOST_YAML), false);
 });
 
 Deno.test("createDefaultHostYaml: creates a missing folder and writes the defaults, leaving no temp file", async () => {

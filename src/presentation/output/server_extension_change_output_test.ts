@@ -62,7 +62,7 @@ async function render(
   };
 }
 
-Deno.test("renderServerExtensionChange: log mode without a reload warns to restart serve, or reload it with --hot-reload", async () => {
+Deno.test("renderServerExtensionChange: log mode without a reload warns to restart serve or reload it, on any serve", async () => {
   const { stdout, records } = await render(
     { reloadCommand: RELOAD_COMMAND },
     "log",
@@ -70,9 +70,15 @@ Deno.test("renderServerExtensionChange: log mode without a reload warns to resta
   assertEquals(stdout, []);
   assertEquals(records.length, 1);
   assertEquals(records[0].level, "warning");
-  assertStringIncludes(records[0].text, "Restart it");
-  assertStringIncludes(records[0].text, RELOAD_COMMAND);
-  assertStringIncludes(records[0].text, "--hot-reload");
+  assertStringIncludes(
+    records[0].text,
+    `Restart it, or run ${RELOAD_COMMAND};`,
+  );
+  assertStringIncludes(
+    records[0].text,
+    "a serve started with --hot-reload reloads itself",
+  );
+  assertEquals(records[0].text.includes("if it was started with"), false);
 });
 
 Deno.test("renderServerExtensionChange: log mode after a reload says serve runs the change, without the warning", async () => {

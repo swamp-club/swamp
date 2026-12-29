@@ -77,7 +77,11 @@ export function collectWorkflowAuthoredExpressions(
   into: Set<string> = new Set(),
 ): Set<string> {
   for (
-    const expr of extractExpressions(workflow.toData(), "", isAssertExprPath)
+    const expr of extractExpressions(
+      workflow.withoutGuidance().toData(),
+      "",
+      isAssertExprPath,
+    )
   ) {
     into.add(expr.raw);
   }
@@ -281,7 +285,7 @@ const NESTED_TASK_ARGUMENT = /^(?:inputs|globalArgs)[.[]/;
  * whole-field record expression. Swamp must resolve these to run the step.
  */
 const TASK_TARGET_OR_RECORD =
-  /^(?:modelIdOrName|modelName|modelType|methodName|workflowIdOrName|inputs|globalArgs)$/;
+  /^(?:(?:modelIdOrName|modelName|modelType|methodName|workflowIdOrName|inputs|globalArgs)$|definitionTags[.[])/;
 
 export interface ForeignTaskText {
   /**
@@ -304,7 +308,7 @@ export function findForeignTaskText(workflow: Workflow): ForeignTaskText {
     unlisted: [],
     unresolvable: [],
   };
-  for (const expr of extractExpressions(workflow.toData())) {
+  for (const expr of extractExpressions(workflow.withoutGuidance().toData())) {
     const foreign = foreignTaskText(workflow, expr);
     if (!foreign) continue;
     if (NESTED_TASK_ARGUMENT.test(foreign.path)) {
@@ -361,6 +365,7 @@ export class WorkflowExpressionEvaluator {
      */
     sourceProvenance: ProvenanceMap = ProvenanceMap.authored(),
   ): Promise<WorkflowEvaluationResult> {
+    workflow = workflow.withoutGuidance();
     const workflowData = workflow.toData();
     const expressions = partitionAuthoredAt(
       extractExpressions(workflowData, "", isAssertExprPath),
@@ -438,10 +443,8 @@ export class WorkflowExpressionEvaluator {
       if (forEachInExpressions.has(expr.raw)) {
         continue;
       }
-      // trigger.inputs are resolved at fire time (TriggerInputResolver for
-      // webhook runs; static literals for scheduled runs), not during
-      // workflow-body evaluation — leave them raw so a `webhook.*` reference
-      // doesn't evaluate against a context that lacks the payload.
+      // trigger.inputs resolve at fire time, never here: a `webhook.*`
+      // reference would have no payload
       if (isTriggerInputsPath(expr.path)) {
         deferredPaths.add(expr.path);
         continue;

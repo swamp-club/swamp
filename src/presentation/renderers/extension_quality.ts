@@ -127,13 +127,11 @@ function qualityFailureMessage(data: ExtensionQualityData): string | undefined {
   }
   if (!data.registryScorable) {
     reasons.push(
-      "the registry cannot resolve its bare imports, which ship as written, so it would score the documentation factors 0",
+      "its bare imports ship as written, so nothing reading the published source can resolve them",
     );
-  } else if (data.score.docAnalysisError !== null) {
-    // Bare imports that ship as written already explain a failed deno doc.
-    reasons.push(
-      "deno doc could not analyse the source the registry would score",
-    );
+  }
+  if (data.score.docAnalysisError !== null) {
+    reasons.push("an entrypoint could not be read or parsed");
   }
   if (reasons.length === 0) return undefined;
   return `Extension quality failed: ${reasons.join("; ")}.`;
@@ -243,6 +241,10 @@ class LogExtensionQualityRenderer implements ExtensionQualityRenderer {
         const passStatus = score.allPassed
           ? "all factors earned"
           : "some factors missing";
+        const { gateFailures, excludedFromArchive, registryScorable } = e.data;
+        const blocked = gateFailures.length > 0
+          ? `, push blocked by ${gateFailures.length} check(s)`
+          : "";
         if (e.data.license !== null) {
           logger.info`License: ${e.data.license}`;
         } else {
@@ -251,8 +253,19 @@ class LogExtensionQualityRenderer implements ExtensionQualityRenderer {
         if (e.data.licenseWarning) {
           logger.warn`${e.data.licenseWarning.message}`;
         }
+        // Blockers print before the rubric so a full grade never reads as
+        // ready to push.
+        if (gateFailures.length > 0) {
+          logger.error`Checks that would block a push:`;
+          for (const failure of gateFailures) {
+            logger.error`  ${failure.gate}: ${failure.message}`;
+            for (const line of gateFailureDetailLines(failure)) {
+              logger.error`      ${line}`;
+            }
+          }
+        }
         logger.info(
-          `Rubric v${score.rubricVersion} — ${score.earnedPoints}/${score.maxEarnablePoints} points (${score.percentage}%, grade ${score.grade}${provisional}, ${passStatus})`,
+          `Rubric v${score.rubricVersion} — ${score.earnedPoints}/${score.maxEarnablePoints} points (${score.percentage}%, grade ${score.grade}${provisional}, ${passStatus}${blocked})`,
         );
         const { dependencyTrustResult } = e.data;
         for (const factor of score.factors) {
@@ -307,7 +320,7 @@ class LogExtensionQualityRenderer implements ExtensionQualityRenderer {
         }
         if (score.docAnalysisError !== null) {
           logger.error(
-            "deno doc could not analyse this extension's source, so the documentation factors score 0:",
+            "An entrypoint could not be read or parsed, so the documentation factors score 0:",
           );
           logger.error`  ${score.docAnalysisError}`;
         }
@@ -334,16 +347,6 @@ class LogExtensionQualityRenderer implements ExtensionQualityRenderer {
           },
         );
         logger.info`Packaged archive: ${archiveSize} bytes`;
-        const { gateFailures, excludedFromArchive, registryScorable } = e.data;
-        if (gateFailures.length > 0) {
-          logger.error`Checks that would block a push:`;
-          for (const failure of gateFailures) {
-            logger.error`  ${failure.gate}: ${failure.message}`;
-            for (const line of gateFailureDetailLines(failure)) {
-              logger.error`      ${line}`;
-            }
-          }
-        }
         if (excludedFromArchive.length > 0) {
           logger
             .warn`The rubric above scores the archive without the ${excludedFromArchive.length} file(s) a check rejected:`;
@@ -353,7 +356,7 @@ class LogExtensionQualityRenderer implements ExtensionQualityRenderer {
         }
         if (!registryScorable) {
           logger
-            .error`The registry cannot resolve this extension's bare imports: they ship as written, so it would score the documentation factors 0. Push rewrites only the bare imports the project's Deno config resolves.`;
+            .error`This extension's bare imports ship as written, so nothing reading the published source can resolve them. Push rewrites only the bare imports the project's Deno config resolves.`;
         }
         const failure = qualityFailureMessage(e.data);
         if (failure) {

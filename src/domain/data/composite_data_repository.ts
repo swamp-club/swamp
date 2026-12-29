@@ -18,15 +18,24 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { Data } from "./data.ts";
-import { assertKindContinues } from "./data_kind.ts";
+import {
+  assertKindContinues,
+  type ReplacedSpec,
+  specChangeOf,
+} from "./data_kind.ts";
+import { dataNamesOf } from "./content_ref_pins.ts";
 import type { DataId } from "./data_id.ts";
 import type { ModelType, ModelTypeInput } from "../models/model_type.ts";
 import { coerceModelType } from "../models/model_type.ts";
 import type { Namespace } from "./namespace.ts";
 import type {
   AgedDataVersionPage,
+  BehaviorRef,
   ContentAvailability,
+  DeclaredGarbageBatchOptions,
+  DeclaredGarbageBatchResult,
   DeferredWriteReceipt,
+  FinalizeVersionOptions,
   FindAllForTypeOptions,
   FindAllGlobalOptions,
   FindVersionsCreatedBeforeOptions,
@@ -63,6 +72,17 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
       Promise.resolve(ResourceSizePolicy.DEFAULT);
   }
 
+  saveNow(
+    type: ModelType,
+    modelId: string,
+    data: Data,
+    content: Uint8Array,
+  ): Promise<{ version: number; checksum?: string }> {
+    const repo = this.routeWrite(data);
+    return repo.saveNow?.(type, modelId, data, content) ??
+      repo.save(type, modelId, data, content);
+  }
+
   private routeWrite(data: Data): UnifiedDataRepository {
     return data.lifetime === "ephemeral" ? this.ephemeral : this.persistent;
   }
@@ -86,6 +106,27 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
       data,
       modelId,
     );
+  }
+
+  /**
+   * compares the write's spec with the latest a read by name sees, the
+   * ephemeral store's when it holds the name, so a write warns once whichever
+   * store it lands in
+   */
+  private async specChangeAcrossStores(
+    type: ModelType,
+    modelId: string,
+    data: Data,
+  ): Promise<ReplacedSpec | undefined> {
+    for (const repo of [this.ephemeral, this.persistent]) {
+      const version = repo.getLatestVersionSync(type, modelId, data.name);
+      if (version === null) continue;
+      return specChangeOf(
+        await repo.findByName(type, modelId, data.name, version),
+        data,
+      );
+    }
+    return undefined;
   }
 
   private recordDeferredIssuer(
@@ -130,9 +171,16 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     modelId: string,
     data: Data,
     content: Uint8Array,
-  ): Promise<{ version: number }> {
+  ): Promise<{ version: number; replacedSpec?: ReplacedSpec }> {
     await this.assertKindAcrossStores(type, modelId, data);
-    return await this.routeWrite(data).save(type, modelId, data, content);
+    const replacedSpec = await this.specChangeAcrossStores(
+      type,
+      modelId,
+      data,
+    );
+    const { replacedSpec: _inner, ...saved } = await this.routeWrite(data)
+      .save(type, modelId, data, content);
+    return { ...saved, ...(replacedSpec ? { replacedSpec } : {}) };
   }
 
   append(
@@ -157,12 +205,23 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
       contentPath: string;
       priorVersions: number[];
       durable?: boolean;
-      syncContent?: (file: Deno.FsFile) => Promise<void>;
+      syncContent?: (file: Deno.FsFile, temp?: string) => Promise<void>;
+      replacedSpec?: ReplacedSpec;
     }
   > {
     await this.assertKindAcrossStores(type, modelId, data);
+    const replacedSpec = await this.specChangeAcrossStores(
+      type,
+      modelId,
+      data,
+    );
     const repo = this.routeWrite(data);
-    const allocated = await repo.allocateVersion(type, modelId, data, options);
+    const { replacedSpec: _inner, ...allocated } = await repo.allocateVersion(
+      type,
+      modelId,
+      data,
+      options,
+    );
     if (options?.deferred) {
       this.recordDeferredIssuer(
         repo,
@@ -172,7 +231,7 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
         allocated.version,
       );
     }
-    return allocated;
+    return { ...allocated, ...(replacedSpec ? { replacedSpec } : {}) };
   }
 
   finalizeVersion(
@@ -181,8 +240,8 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     data: Data,
     version: number,
     priorVersions?: number[],
-    options?: { contentSynced?: boolean },
-  ): Promise<{ size: number; checksum: string }> {
+    options?: FinalizeVersionOptions,
+  ): Promise<{ size: number; checksum: string; sha256?: string }> {
     return this.routeWrite(data).finalizeVersion(
       type,
       modelId,
@@ -224,6 +283,14 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     return this.persistent.collectGarbage(type, modelId, options);
   }
 
+  async listDataNames(type: ModelType, modelId: string): Promise<string[]> {
+    const names = new Set([
+      ...await dataNamesOf(this.persistent, type, modelId),
+      ...await dataNamesOf(this.ephemeral, type, modelId),
+    ]);
+    return [...names];
+  }
+
   // Ephemeral data lives only as long as the process, so data retention
   // reads and ages out persistent data alone.
   findVersionsCreatedBefore(
@@ -236,6 +303,65 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     return this.persistent.findVersionsCreatedBefore(cutoff, options);
   }
 
+  declaredGarbageCandidates(
+    options: { limit: number; cursor?: string },
+  ): Promise<BehaviorRef[]> {
+    return this.persistent.declaredGarbageCandidates?.(options) ??
+      Promise.resolve([]);
+  }
+
+  collectDeclaredGarbageBatch(
+    options: DeclaredGarbageBatchOptions,
+  ): Promise<DeclaredGarbageBatchResult> {
+    if (!this.persistent.collectDeclaredGarbageBatch) {
+      return Promise.resolve({
+        versionsRemoved: 0,
+        bytesReclaimed: 0,
+        touched: [],
+        failed: 0,
+      });
+    }
+    return this.persistent.collectDeclaredGarbageBatch(options);
+  }
+
+  raiseVersionFloor(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<void> {
+    if (this.ephemeral.getLatestVersionSync(type, modelId, dataName) !== null) {
+      return Promise.resolve();
+    }
+    if (!this.persistent.raiseVersionFloor) return Promise.resolve();
+    return this.persistent.raiseVersionFloor(
+      type,
+      modelId,
+      dataName,
+      version,
+    );
+  }
+
+  async olderSpecLatestVersions(
+    type: ModelType,
+    modelId: string,
+  ): Promise<Array<{ dataName: string; version: number }>> {
+    // a name the ephemeral store holds takes none of the persistent store's versions
+    const ephemeralNames = new Set(
+      this.ephemeral.findAllForModelSync(type, modelId).map((data) =>
+        data.name
+      ),
+    );
+    const ephemeral =
+      await this.ephemeral.olderSpecLatestVersions?.(type, modelId) ?? [];
+    const persistent =
+      await this.persistent.olderSpecLatestVersions?.(type, modelId) ?? [];
+    return [
+      ...ephemeral,
+      ...persistent.filter((row) => !ephemeralNames.has(row.dataName)),
+    ];
+  }
+
   hasPendingVersions(
     type: ModelType,
     modelId: string,
@@ -243,6 +369,23 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
   ): Promise<boolean> {
     if (!this.persistent.hasPendingVersions) return Promise.resolve(false);
     return this.persistent.hasPendingVersions(type, modelId, dataName);
+  }
+
+  async isStrayVersion(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<boolean> {
+    if (this.ephemeral.getLatestVersionSync(type, modelId, dataName) !== null) {
+      return false;
+    }
+    return await this.persistent.isStrayVersion?.(
+      type,
+      modelId,
+      dataName,
+      version,
+    ) ?? false;
   }
 
   rename(
@@ -313,11 +456,12 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
   async findAllForModel(
     type: ModelTypeInput,
     modelId: string,
+    options?: FindAllGlobalOptions,
   ): Promise<Data[]> {
     const coerced = coerceModelType(type);
     const [ephResults, persResults] = await Promise.all([
-      this.ephemeral.findAllForModel(coerced, modelId),
-      this.persistent.findAllForModel(coerced, modelId),
+      this.ephemeral.findAllForModel(coerced, modelId, options),
+      this.persistent.findAllForModel(coerced, modelId, options),
     ]);
 
     const seen = new Set<string>();
@@ -417,6 +561,22 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     return this.persistent.getContent(type, modelId, dataName, version);
   }
 
+  async getStoredContent(
+    type: ModelTypeInput,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): Promise<Uint8Array | null> {
+    const ephContent = await this.ephemeral.getStoredContent(
+      type,
+      modelId,
+      dataName,
+      version,
+    );
+    if (ephContent) return ephContent;
+    return this.persistent.getStoredContent(type, modelId, dataName, version);
+  }
+
   ensureContentLocal(
     type: ModelTypeInput,
     modelId: string,
@@ -481,6 +641,19 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     yield* this.persistent.stream(type, modelId, dataName, version);
   }
 
+  async *streamStored(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): AsyncIterable<Uint8Array> {
+    if (this.ephemeral.getLatestVersionSync(type, modelId, dataName) !== null) {
+      yield* this.ephemeral.streamStored(type, modelId, dataName, version);
+      return;
+    }
+    yield* this.persistent.streamStored(type, modelId, dataName, version);
+  }
+
   getPath(
     type: ModelType,
     modelId: string,
@@ -503,6 +676,18 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
       return this.ephemeral.getContentPath(type, modelId, dataName, version);
     }
     return this.persistent.getContentPath(type, modelId, dataName, version);
+  }
+
+  readablePath(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<string> {
+    if (this.ephemeral.getLatestVersionSync(type, modelId, dataName) !== null) {
+      return this.ephemeral.readablePath(type, modelId, dataName, version);
+    }
+    return this.persistent.readablePath(type, modelId, dataName, version);
   }
 
   nextId(): DataId {
@@ -569,6 +754,27 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     return this.persistent.getContentSync(type, modelId, dataName, version);
   }
 
+  getStoredContentSync(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): Uint8Array | null {
+    const ephContent = this.ephemeral.getStoredContentSync(
+      type,
+      modelId,
+      dataName,
+      version,
+    );
+    if (ephContent) return ephContent;
+    return this.persistent.getStoredContentSync(
+      type,
+      modelId,
+      dataName,
+      version,
+    );
+  }
+
   findAllForModelSync(type: ModelType, modelId: string): Data[] {
     const ephResults = this.ephemeral.findAllForModelSync(type, modelId);
     const persResults = this.persistent.findAllForModelSync(type, modelId);
@@ -581,6 +787,19 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     }
     for (const data of persResults) {
       if (!seen.has(data.name)) merged.push(data);
+    }
+    return merged;
+  }
+
+  findSpecLatestForModelSync(type: ModelType, modelId: string): Data[] {
+    // content is read by name and version, ephemeral store first, so a name
+    // the ephemeral store holds takes none of the persistent store's versions
+    const merged = this.ephemeral.findSpecLatestForModelSync(type, modelId);
+    const ephemeralNames = new Set(merged.map((data) => data.name));
+    for (
+      const data of this.persistent.findSpecLatestForModelSync(type, modelId)
+    ) {
+      if (!ephemeralNames.has(data.name)) merged.push(data);
     }
     return merged;
   }
@@ -616,8 +835,18 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     content: Uint8Array,
   ): Promise<DeferredWriteReceipt> {
     await this.assertKindAcrossStores(type, modelId, data);
+    const replacedSpec = await this.specChangeAcrossStores(
+      type,
+      modelId,
+      data,
+    );
     const repo = this.routeWrite(data);
-    const receipt = await repo.saveDeferred(type, modelId, data, content);
+    const { replacedSpec: _inner, ...receipt } = await repo.saveDeferred(
+      type,
+      modelId,
+      data,
+      content,
+    );
     this.recordDeferredIssuer(
       repo,
       receipt.type,
@@ -625,7 +854,7 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
       receipt.dataName,
       receipt.version,
     );
-    return receipt;
+    return { ...receipt, ...(replacedSpec ? { replacedSpec } : {}) };
   }
 
   async finalizeVersionDeferred(
@@ -634,7 +863,7 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     data: Data,
     version: number,
     priorVersions?: number[],
-    options?: { contentSynced?: boolean },
+    options?: FinalizeVersionOptions,
   ): Promise<
     { receipt: DeferredWriteReceipt; size: number; checksum: string }
   > {

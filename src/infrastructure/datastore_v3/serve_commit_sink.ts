@@ -32,9 +32,13 @@ import type { Commit } from "../../domain/datastore_v3/commit.ts";
 import type { CommitOutbox } from "../../domain/datastore_v3/commit_outbox.ts";
 import type { CommitStoreAppendResult } from "../../domain/datastore_v3/commit_store.ts";
 import type { DatastoreStorage } from "../../domain/datastore/datastore_storage.ts";
+import type { StreamedBody } from "./serve_chunk_upload.ts";
 import type { PartitionKey } from "../../domain/datastore_v3/partition_key.ts";
 import { CommitRejectedError } from "../../domain/datastore_v3/partition.ts";
-import { ServeNotLeaderError } from "../../domain/datastore_v3/serve_leader.ts";
+import {
+  ServeFollowerBehindError,
+  ServeNotLeaderError,
+} from "../../domain/datastore_v3/serve_leader.ts";
 import {
   CommitNotTriedError,
   CommitQueuedOfflineError,
@@ -61,13 +65,22 @@ import {
   type CommitChunk,
   type CommitReply,
   MAX_BATCH_COMMITS,
+  serveAnsweredCommand,
   type ServeDatastoreClient,
+  serveUnreachableLatched,
 } from "./serve_datastore_client.ts";
+import {
+  SERVE_TAKEOVER_RIDE_OUT_MS,
+  SERVE_UNREACHABLE_RIDE_OUT_MS,
+} from "./serve_request_deadlines.ts";
+import { processRuntimeSlot } from "../runtime/process_runtime.ts";
 
 import {
   ChunkNotCachedError,
   ServeChunksMissingError,
   ServeCommitMayLandError,
+  ServeCommitRefusedError,
+  ServePartitionUnreadableError,
   ServeStaleSeqError,
   ServeUnreachableError,
   ServeUpstreamDivergedError,
@@ -78,9 +91,6 @@ import { withSpan } from "../tracing/tracer.ts";
 
 const logger = getSwampLogger(["datastore", "v3", "serve"]);
 
-/** chunks one batch carries at most; past it each commit goes alone */
-export const MAX_BATCH_CARRIED_BYTES = 64 * 1024 * 1024;
-
 /**
  * chunks a batch that ends the lease may carry: its hold stops renewing for the
  * request, so a larger one keeps renewing and the lease is released after
@@ -88,6 +98,15 @@ export const MAX_BATCH_CARRIED_BYTES = 64 * 1024 * 1024;
 export const MAX_RELEASE_CARRIED_BYTES = 1024 * 1024;
 
 export const MAX_CARRIED_CHUNKS = 1024;
+
+/**
+ * chunk bytes one request carries, a commit alone or a whole batch, two chunks;
+ * the rest go ahead from their files, so a large output is never held whole
+ */
+export const MAX_INLINE_CARRIED_BYTES = 32 * 1024 * 1024;
+
+/** chunks put ahead at once, so a slow bucket still takes them in parallel */
+export const PUT_AHEAD_CONCURRENCY = 4;
 
 /**
  * how many times one process uploads a commit's chunks that serve answers
@@ -101,6 +120,71 @@ export const CARRIED_SEND_ATTEMPTS = 3;
  */
 export const SERVE_SEQ_GAP_ATTEMPTS = 8;
 
+/** a may-land is re-sent this many times, each under the client's response deadline */
+export const MAY_LAND_RESENDS = 2;
+
+const FIRST_RIDE_OUT_WAIT_MS = 1_000;
+const MAX_RIDE_OUT_WAIT_MS = 8_000;
+/** a ride-out this long tells the user why the command is waiting */
+export const RIDE_OUT_NOTICE_MS = 5_000;
+
+const REFUSED_CONNECTION_WAIT_MS = 1_000;
+/** a wait stops this long before a lease lapses, which would cancel the command */
+const LEASE_LAPSE_MARGIN_MS = 500;
+/** how long a send that gives up waits for the others' tries before latching */
+const LATCH_HOLD_MS = 1_000;
+const LATCH_HOLD_LAPSE_MARGIN_MS = 100;
+
+const rideOutState = processRuntimeSlot<{
+  budgetMsForTesting: number | undefined;
+}>(() => ({ budgetMsForTesting: undefined }));
+
+/** undefined restores the default; 0 fails a takeover-shaped send at once */
+export function setServeTakeoverRideOutForTesting(
+  ms: number | undefined,
+): void {
+  rideOutState().budgetMsForTesting = ms;
+}
+
+/**
+ * serve refused a send the way a takeover refuses it, so the same envelope may
+ * go again: serve answers a txnId it already landed with that commit's seq
+ */
+export function ridesTakeover(error: unknown): boolean {
+  if (error instanceof ServeUnreachableError) return false;
+  return error instanceof ServeNotLeaderError ||
+    error instanceof ServeFollowerBehindError ||
+    error instanceof ServeCommitMayLandError;
+}
+
+/** no connection was made, so serve changed nothing and the send may go again */
+function neverConnected(error: unknown): error is ServeUnreachableError {
+  return error instanceof ServeUnreachableError && error.sent === "never";
+}
+
+function abortableWait(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** a cached chunk's open file, its size known before any byte is read */
+export interface CachedChunkFile extends StreamedBody {
+  close(): void;
+}
+
 export interface ServeCommitSinkOptions {
   readonly client:
     & Pick<
@@ -110,7 +194,10 @@ export interface ServeCommitSinkOptions {
     & Partial<
       Pick<
         ServeDatastoreClient,
-        "takesStepStarts" | "postCommits" | "takesCommitBatches"
+        | "takesStepStarts"
+        | "postCommits"
+        | "takesCommitBatches"
+        | "putChunkFile"
       >
     >;
   readonly commitStore: Pick<
@@ -120,7 +207,16 @@ export interface ServeCommitSinkOptions {
   readonly catchUp:
     & Pick<ServeCatchUp, "catchUpPartition" | "headOf" | "recordServeHead">
     & Partial<Pick<ServeCatchUp, "applyStamped" | "recordLanded">>;
-  readonly chunkCache: Pick<DatastoreStorage, "get">;
+  readonly chunkCache:
+    & Pick<DatastoreStorage, "get">
+    & {
+      /** null when the chunk is not in the cache's own files */
+      openChunk?(
+        namespace: string,
+        sha256: string,
+        signal: AbortSignal,
+      ): Promise<CachedChunkFile | null>;
+    };
   readonly outbox: CommitOutbox;
   readonly sweepBatch?: () => Promise<void>;
   readonly signal: () => AbortSignal;
@@ -131,6 +227,8 @@ export interface ServeCommitSinkOptions {
    * high-water marks
    */
   readonly leaseOf?: (partition: PartitionKey) => HeldServeLease | undefined;
+  /** the least time left on any lease the command holds */
+  readonly leaseLeftMs?: () => number | undefined;
   readonly dropUnconfirmedLease?: (
     partition: PartitionKey,
     leaseId: string,
@@ -151,6 +249,12 @@ export interface ServeCommitSinkOptions {
       readonly noteQueued: (txnId: string) => void;
     }
     | undefined;
+  /** how a send rides out a serve takeover; the clock and wait are a test's */
+  readonly takeoverRideOut?: {
+    readonly budgetMs?: number;
+    readonly now?: () => number;
+    readonly delay?: (ms: number, signal: AbortSignal) => Promise<void>;
+  };
 }
 
 /**
@@ -164,6 +268,8 @@ export type ServeUpstreamCommitStore =
     "append" | "head" | "headIdentity" | "dataHighWater" | "landedSeq"
   >
   & {
+    /** no send of it by this process ran at serve, by serve's own refusal */
+    provenNeverRan(txnId: string): boolean;
     /**
      * sends `commit` naming lease `leaseId` or none: a recovery resends an
      * entry under the lease it was built under, not one this process holds now
@@ -209,8 +315,18 @@ export function createServeCommitSink(
   // Sent once already and maybe run: a later refusal before sending, or a
   // follower's copy without it, never shows that it did not land.
   const mayHaveRunTxns = new Set<string>();
+  // serve landed these and could not confirm them, even when re-sent: only
+  // serve's answer to the same txnId may count them landed, never a read-back
+  const mayLandTxns = new Set<string>();
+  // serve answered these may-land and has not settled them since
+  const mayLandAnswered = new Set<string>();
   const noteNeverSent = (txnId: string): void => {
     if (!mayHaveRunTxns.has(txnId)) neverSent.add(txnId);
+  };
+  // an earlier refusal says nothing of a later send that may have run
+  const noteRan = (txnId: string): void => {
+    mayHaveRunTxns.add(txnId);
+    neverSent.delete(txnId);
   };
   // set by a forwarded send that may have run: no later send of the command
   // goes, as after serve was unreachable
@@ -235,6 +351,10 @@ export function createServeCommitSink(
     return chunks;
   };
 
+  // a batch of one that falls back to the single route hands it the chunks it
+  // already checked, put and read; taken once, and cleared when the batch ends
+  const preparedCarried = new Map<string, CommitChunk[]>();
+
   const carriedFailures = new Map<
     string,
     { count: number; error: unknown }
@@ -247,18 +367,113 @@ export function createServeCommitSink(
   };
   const noteCarriedFailure = (
     commit: Commit,
-    chunks: readonly CommitChunk[],
+    carriedCount: number,
     error: unknown,
   ): void => {
     // only serve failing to store, never a refusal or one that clears on its own
     if (
-      chunks.length === 0 || !(error instanceof ServeUpstreamError) ||
+      carriedCount === 0 || !(error instanceof ServeUpstreamError) ||
       error.status < 500 || error instanceof ServeCommitMayLandError
     ) {
       return;
     }
     const count = (carriedFailures.get(commit.txnId)?.count ?? 0) + 1;
     carriedFailures.set(commit.txnId, { count, error });
+  };
+
+  /**
+   * each missing chunk is sized before it is read: carried in the request while
+   * it fits the byte budget, otherwise put ahead from its cached file, read
+   * only as it is sent; one not in the cache's files is read whole as before
+   */
+  const inlineOrPut = async (
+    commit: Commit,
+    missing: readonly string[],
+    budgetBytes: number,
+    signal: AbortSignal,
+  ): Promise<{ inline: CommitChunk[]; bytes: number }> => {
+    const inline: CommitChunk[] = [];
+    let bytes = 0;
+    const inFlight = new Set<Promise<void>>();
+    let failed: { error: unknown } | undefined;
+    const fits = (size: number) =>
+      inline.length < MAX_CARRIED_CHUNKS && bytes + size <= budgetBytes;
+    const putAhead = async (send: () => Promise<unknown>) => {
+      while (inFlight.size >= PUT_AHEAD_CONCURRENCY) {
+        await Promise.race(inFlight);
+      }
+      const put: Promise<void> = send().then(
+        () => {},
+        (error: unknown) => {
+          failed ??= { error };
+        },
+      ).finally(() => {
+        inFlight.delete(put);
+      });
+      inFlight.add(put);
+    };
+    try {
+      for (const sha256 of missing) {
+        if (failed !== undefined) break;
+        const file = await chunkCache.openChunk?.(
+          storageNamespaceOf(commit.namespace),
+          sha256,
+          signal,
+        ) ?? null;
+        if (file === null) {
+          const [chunk] = await chunksOf(commit, [sha256]);
+          if (fits(chunk.bytes.byteLength)) {
+            inline.push(chunk);
+            bytes += chunk.bytes.byteLength;
+            continue;
+          }
+          await putAhead(() =>
+            client.putChunk(
+              chunk.sha256,
+              chunk.bytes,
+              signal,
+              commit.partition,
+            )
+          );
+          continue;
+        }
+        let owned = true;
+        try {
+          if (fits(file.size)) {
+            const chunk = { sha256, bytes: await file.read() };
+            inline.push(chunk);
+            bytes += chunk.bytes.byteLength;
+            continue;
+          }
+          const putFile = client.putChunkFile?.bind(client);
+          owned = false;
+          await putAhead(async () => {
+            try {
+              return putFile !== undefined
+                ? await putFile(sha256, file, signal, commit.partition)
+                : await client.putChunk(
+                  sha256,
+                  await file.read(),
+                  signal,
+                  commit.partition,
+                );
+            } finally {
+              file.close();
+            }
+          });
+        } finally {
+          if (owned) file.close();
+        }
+      }
+    } finally {
+      // a failed cache read must not leave uploads running past this call
+      await Promise.allSettled(inFlight);
+    }
+    if (failed !== undefined) {
+      noteCarriedFailure(commit, 1, failed.error);
+      throw failed.error;
+    }
+    return { inline, bytes };
   };
 
   const carried = async (
@@ -270,16 +485,12 @@ export function createServeCommitSink(
       ? new Set<string>()
       : await client.hasChunks(hashes, signal);
     const missing = hashes.filter((hash) => !held.has(hash));
-    const framed = missing.slice(0, MAX_CARRIED_CHUNKS);
-    for (const chunk of await chunksOf(commit, missing.slice(framed.length))) {
-      await client.putChunk(
-        chunk.sha256,
-        chunk.bytes,
-        signal,
-        commit.partition,
-      );
-    }
-    return await chunksOf(commit, framed);
+    return (await inlineOrPut(
+      commit,
+      missing,
+      MAX_INLINE_CARRIED_BYTES,
+      signal,
+    )).inline;
   };
 
   const leaseOf = options.leaseOf ?? (() => undefined);
@@ -287,12 +498,39 @@ export function createServeCommitSink(
   /** the send may have run at serve, or at the leader a follower forwarded to */
   const mayHaveRun = (error: unknown): boolean =>
     (error instanceof ServeUnreachableError && error.sent === "maybe") ||
-    (error instanceof ServeNotLeaderError && error.inFlight);
+    (error instanceof ServeNotLeaderError && error.inFlight) ||
+    // only once its re-sends are spent: the ones before it are not thrown
+    error instanceof ServeCommitMayLandError;
 
   const noteMayHaveRun = (commit: Commit, error: unknown): void => {
-    mayHaveRunTxns.add(commit.txnId);
+    noteRan(commit.txnId);
     noteCommandMayHaveLanded(commit.partition, intentKindsOfOps(commit.ops));
     if (error instanceof ServeNotLeaderError) stopSends(error);
+  };
+
+  const noteMayLandAnswered = (commit: Commit): void => {
+    mayLandAnswered.add(commit.txnId);
+    noteRan(commit.txnId);
+  };
+
+  /**
+   * a later failure of a send serve answered may-land leaves its outcome
+   * unknown, unless serve refused it after looking its txnId up, which a
+   * commit it holds is answered before; access is judged before that lookup
+   */
+  const settleMayLand = (commit: Commit, error: unknown): void => {
+    if (!mayLandAnswered.delete(commit.txnId)) return;
+    if (error instanceof ServeCommitMayLandError) return;
+    if (
+      error instanceof CommitRejectedError ||
+      (error instanceof ServeCommitRefusedError &&
+        error.reason !== "forbidden")
+    ) {
+      mayHaveRunTxns.delete(commit.txnId);
+      return;
+    }
+    mayLandTxns.add(commit.txnId);
+    noteCommandMayHaveLanded(commit.partition, intentKindsOfOps(commit.ops));
   };
 
   const stopSends = (error: unknown): void => {
@@ -310,6 +548,139 @@ export function createServeCommitSink(
     }
   };
 
+  const rideOutNow = options.takeoverRideOut?.now ?? (() => performance.now());
+  const rideOutBudgetMs = (): number =>
+    options.takeoverRideOut?.budgetMs ?? rideOutState().budgetMsForTesting ??
+      SERVE_TAKEOVER_RIDE_OUT_MS;
+  const leaseLeftMs = (): number => options.leaseLeftMs?.() ?? Infinity;
+  const refusedLeftMs = (refusedForMs: number): number =>
+    Math.min(
+      SERVE_UNREACHABLE_RIDE_OUT_MS - refusedForMs,
+      leaseLeftMs() - LEASE_LAPSE_MARGIN_MS,
+    );
+  // sends that gave up and are about to latch serve unreachable
+  let latching = 0;
+  /**
+   * a failure that a send may still ride out: a takeover's, or a refused
+   * connection once serve has answered the command
+   */
+  const mayRideOut = (error: unknown, signal: AbortSignal): boolean =>
+    rideOutBudgetMs() > 0 && !signal.aborted &&
+    sendsStopped === undefined && !serveUnreachableLatched(client.baseUrl) &&
+    (ridesTakeover(error) ||
+      (neverConnected(error) && latching === 0 &&
+        serveAnsweredCommand(client.baseUrl) && refusedLeftMs(0) > 0));
+  const rideOutDelay = options.takeoverRideOut?.delay ?? abortableWait;
+
+  // tries in flight that follow a refused connection
+  const retriesInFlight = new Set<Promise<void>>();
+  const trackRetry = async <T>(send: () => Promise<T>): Promise<T> => {
+    const settled = Promise.withResolvers<void>();
+    retriesInFlight.add(settled.promise);
+    try {
+      return await send();
+    } finally {
+      retriesInFlight.delete(settled.promise);
+      settled.resolve();
+    }
+  };
+
+  /**
+   * the latch aborts requests still connecting, which then count as maybe sent,
+   * so a send that gives up lets the other tries in flight be refused first
+   */
+  const latchUnreachable = async (
+    error: ServeUnreachableError,
+  ): Promise<void> => {
+    if (
+      neverConnected(error) && retriesInFlight.size > 0 &&
+      !serveUnreachableLatched(client.baseUrl)
+    ) {
+      const holdMs = Math.max(
+        0,
+        Math.min(LATCH_HOLD_MS, leaseLeftMs() - LATCH_HOLD_LAPSE_MARGIN_MS),
+      );
+      const held = new AbortController();
+      latching++;
+      try {
+        await Promise.race([
+          Promise.all(retriesInFlight),
+          rideOutDelay(holdMs, held.signal).catch(() => {}),
+        ]);
+      } finally {
+        latching--;
+        held.abort();
+      }
+    }
+    latchServeUnreachable(client.baseUrl, error);
+  };
+
+  /**
+   * one send's ride-out: each failure it may ride out waits, then the same
+   * envelope goes again, until the budget runs out, the command is cancelled,
+   * or another send of the command found serve unreachable
+   */
+  const rideOut = (signal: AbortSignal) => {
+    let startedAt: number | undefined;
+    // the first refused connection since serve last answered this send
+    let refusedSince: number | undefined;
+    let wait = FIRST_RIDE_OUT_WAIT_MS;
+    let mayHaveRunBefore: { readonly error: unknown } | undefined;
+    let told = false;
+    return {
+      /** a send of this ride-out may have run, though the last did not */
+      mayHaveRunBefore: (last: unknown): unknown =>
+        mayHaveRunBefore !== undefined && !mayHaveRun(last)
+          ? mayHaveRunBefore.error
+          : undefined,
+      answered(): void {
+        refusedSince = undefined;
+      },
+      send: <T>(send: () => Promise<T>): Promise<T> =>
+        refusedSince === undefined ? send() : trackRetry(send),
+      async again(error: unknown): Promise<boolean> {
+        if (!mayRideOut(error, signal)) return false;
+        const now = rideOutNow();
+        startedAt ??= now;
+        const waited = now - startedAt;
+        let left = rideOutBudgetMs() - waited;
+        const refused = neverConnected(error);
+        if (refused) {
+          refusedSince ??= now;
+          left = Math.min(left, refusedLeftMs(now - refusedSince));
+        } else {
+          refusedSince = undefined;
+        }
+        if (left <= 0) return false;
+        if (!told && waited >= RIDE_OUT_NOTICE_MS) {
+          told = true;
+          logger
+            .warn`Serve has not taken this command's change for ${
+            Math.round(waited / 1000)
+          }s (${
+            refused
+              ? error.reasonWithoutOutcome
+              : error instanceof Error
+              ? error.message
+              : String(error)
+          }); sending it again for up to ${Math.round(left / 1000)}s more`;
+        }
+        if (mayHaveRun(error)) mayHaveRunBefore ??= { error };
+        try {
+          await rideOutDelay(
+            Math.min(refused ? REFUSED_CONNECTION_WAIT_MS : wait, left),
+            signal,
+          );
+        } catch {
+          return false;
+        }
+        if (refused) return latching === 0;
+        wait = Math.min(wait * 2, MAX_RIDE_OUT_WAIT_MS);
+        return true;
+      },
+    };
+  };
+
   const forward = (
     commit: Commit,
     leaseId: string | undefined,
@@ -322,9 +693,10 @@ export function createServeCommitSink(
           return await forwardIn(commit, leaseId);
         } catch (error) {
           if (error instanceof ServeUnreachableError) {
-            latchServeUnreachable(client.baseUrl, error);
+            await latchUnreachable(error);
           }
           if (mayHaveRun(error)) noteMayHaveRun(commit, error);
+          settleMayLand(commit, error);
           throw error;
         }
       },
@@ -360,7 +732,10 @@ export function createServeCommitSink(
       } catch (caught) {
         // serve refused the commit, so it never landed: a recovery must not
         // ask the serve that refused it
-        if (caught instanceof ServeUpstreamDivergedError) {
+        if (
+          caught instanceof ServeUpstreamDivergedError ||
+          caught instanceof ServePartitionUnreadableError
+        ) {
           noteNeverSent(commit.txnId);
         }
         return caught;
@@ -371,7 +746,13 @@ export function createServeCommitSink(
           `past the ${commit.seq - 1} this commit was built on`,
       );
     }
-    if (error instanceof ServeUnreachableError && error.sent === "never") {
+    // a refusal is serve's whole answer: reading the partition back would add
+    // nothing, and a caller who may write it may not be able to read it
+    if (
+      error instanceof CommitRejectedError ||
+      error instanceof ServeCommitRefusedError ||
+      (error instanceof ServeUnreachableError && error.sent === "never")
+    ) {
       noteNeverSent(commit.txnId);
     }
     // refused before serve took it; one a follower forwarded before losing the
@@ -391,12 +772,20 @@ export function createServeCommitSink(
   ): Promise<CommitStoreAppendResult> => {
     neverSent.delete(commit.txnId);
     mayHaveRunTxns.delete(commit.txnId);
+    mayLandAnswered.delete(commit.txnId);
+    mayLandTxns.delete(commit.txnId);
     carriedFailures.delete(commit.txnId);
     catchUp.recordLanded?.(commit.namespace, commit.partition, commit.txnId);
     if (leaseId !== undefined && options.onLeasedCommit !== undefined) {
+      // a versioned removal raises the high-water mark as a recorded version does
       const landed = commit.ops.flatMap((op) =>
         op.kind === "data-version"
           ? [{ name: op.metadata.name, version: op.metadata.version }]
+          : op.kind === "tombstone" &&
+              (op.intent.kind === "data.delete" ||
+                op.intent.kind === "data.gc") &&
+              op.intent.version !== undefined
+          ? [{ name: op.intent.name, version: op.intent.version }]
           : []
       );
       await options.onLeasedCommit(commit.partition, leaseId, landed);
@@ -439,6 +828,9 @@ export function createServeCommitSink(
     commit: Commit,
     leaseId: string | undefined,
   ): Promise<CommitStoreAppendResult> => {
+    // taken first, so no path below leaves it for a later send
+    const prepared = preparedCarried.get(commit.txnId);
+    preparedCarried.delete(commit.txnId);
     const exhausted = exhaustedFailure(commit);
     if (exhausted !== undefined) throw exhausted.error;
     try {
@@ -449,15 +841,20 @@ export function createServeCommitSink(
     const signal = options.signal();
     const envelope = envelopeOf(commit, leaseId);
     const refs = [...new Set(commit.chunkRefs())];
-    let chunks = await withSpan(
-      "swamp.datastore.v3.serve.carry_chunks",
-      {},
-      () => carried(commit, refs),
-    );
-    let reply: CommitReply;
-    try {
+    const ride = rideOut(signal);
+    let chunks: CommitChunk[] = [];
+    // a re-send asks serve again which chunks it lacks: it may hold them now
+    const carry = async (first: boolean): Promise<void> => {
+      chunks = [];
+      chunks = first && prepared !== undefined ? prepared : await withSpan(
+        "swamp.datastore.v3.serve.carry_chunks",
+        {},
+        () => carried(commit, refs),
+      );
+    };
+    const post = async (): Promise<CommitReply> => {
       try {
-        reply = await client.postCommit(
+        return await client.postCommit(
           commit.partition,
           envelope,
           chunks,
@@ -468,17 +865,60 @@ export function createServeCommitSink(
         // send the named ones once more.
         if (!(error instanceof ServeChunksMissingError)) throw error;
         const named = new Set(error.missing);
-        chunks = await chunksOf(commit, refs.filter((hash) => named.has(hash)));
-        reply = await client.postCommit(
+        // inlineOrPut counts a failed upload itself; the caller's count must not see the first send's chunks
+        chunks = [];
+        chunks = (await inlineOrPut(
+          commit,
+          refs.filter((hash) => named.has(hash)),
+          MAX_INLINE_CARRIED_BYTES,
+          signal,
+        )).inline;
+        return await client.postCommit(
           commit.partition,
           envelope,
           chunks,
           signal,
         );
       }
-    } catch (error) {
-      noteCarriedFailure(commit, chunks, error);
-      throw await refusedWith(commit, error, signal);
+    };
+    const postMayLand = async (): Promise<CommitReply> => {
+      // serve answers a landed txnId with its seq once confirmed, never
+      // appending it twice, so a may-land is asked again before it fails
+      for (let resends = MAY_LAND_RESENDS;; resends--) {
+        try {
+          return await post();
+        } catch (error) {
+          if (!(error instanceof ServeCommitMayLandError)) throw error;
+          noteMayLandAnswered(commit);
+          if (resends > 0) continue;
+          mayLandTxns.add(commit.txnId);
+          throw error;
+        }
+      }
+    };
+    const failedWith = async (error: unknown): Promise<unknown> => {
+      // noted first: a commit that may have run is never counted never sent
+      const ranBefore = ride.mayHaveRunBefore(error);
+      if (ranBefore !== undefined) noteMayHaveRun(commit, ranBefore);
+      return await refusedWith(commit, error, signal);
+    };
+    let reply: CommitReply;
+    for (let first = true;; first = false) {
+      try {
+        await ride.send(() => carry(first));
+        if (refs.length > 0) ride.answered();
+      } catch (error) {
+        if (await ride.again(error)) continue;
+        throw await failedWith(error);
+      }
+      try {
+        reply = await ride.send(postMayLand);
+        break;
+      } catch (error) {
+        if (await ride.again(error)) continue;
+        noteCarriedFailure(commit, chunks.length, error);
+        throw await failedWith(error);
+      }
     }
     return await landedWith(commit, leaseId, reply, signal);
   };
@@ -521,20 +961,18 @@ export function createServeCommitSink(
       ? new Set<string>()
       : await client.hasChunks(all, signal);
     const framed: CommitChunk[][] = [];
+    // one budget for the whole batch, so it never loads more than it sends
+    let left = MAX_INLINE_CARRIED_BYTES;
     for (const [index, commit] of commits.entries()) {
       const missing = refsOf[index].filter((hash) => !held.has(hash));
-      const inFrame = missing.slice(0, MAX_CARRIED_CHUNKS);
-      for (
-        const chunk of await chunksOf(commit, missing.slice(inFrame.length))
-      ) {
-        await client.putChunk(
-          chunk.sha256,
-          chunk.bytes,
-          signal,
-          commit.partition,
-        );
-      }
-      framed.push(await chunksOf(commit, inFrame));
+      const { inline, bytes } = await inlineOrPut(
+        commit,
+        missing,
+        left,
+        signal,
+      );
+      left -= bytes;
+      framed.push(inline);
     }
     return framed;
   };
@@ -576,6 +1014,17 @@ export function createServeCommitSink(
     waiting: readonly Waiting[],
     release: string | undefined,
   ): Promise<void> => {
+    try {
+      await sendBatchIn(waiting, release);
+    } finally {
+      for (const entry of waiting) preparedCarried.delete(entry.commit.txnId);
+    }
+  };
+
+  const sendBatchIn = async (
+    waiting: readonly Waiting[],
+    release: string | undefined,
+  ): Promise<void> => {
     if (waiting.length === 0) return;
     // one commit and nothing to end goes on the single route, as does one
     // that has used up its uploads: alone, it fails without sending
@@ -605,7 +1054,6 @@ export function createServeCommitSink(
             (total, chunk) => total + chunk.bytes.byteLength,
             0,
           );
-          if (carriedBytes > MAX_BATCH_CARRIED_BYTES) return undefined;
           // the hold renews through every upload: it is quieted only for a
           // small request, just before it goes, since serve may end the lease
           if (
@@ -615,7 +1063,10 @@ export function createServeCommitSink(
           ) {
             quieted = release;
           }
-          if (waiting.length === 1 && quieted === undefined) return undefined;
+          if (waiting.length === 1 && quieted === undefined) {
+            preparedCarried.set(waiting[0].commit.txnId, chunks[0]);
+            return undefined;
+          }
           const commits: BatchedCommit[] = waiting.map((entry, index) => ({
             partition: entry.commit.partition,
             envelope: envelopeOf(entry.commit, entry.lease?.leaseId),
@@ -639,11 +1090,23 @@ export function createServeCommitSink(
         await sendAlone(waiting);
         return;
       }
+      // each goes alone under its own txnId, riding the takeover out
+      if (mayRideOut(error, signal)) {
+        if (mayHaveEnded) {
+          for (const entry of waiting) noteRan(entry.commit.txnId);
+        }
+        await sendAlone(waiting);
+        return;
+      }
       if (error instanceof ServeUnreachableError) {
-        latchServeUnreachable(client.baseUrl, error);
+        await latchUnreachable(error);
       }
       for (const [index, entry] of waiting.entries()) {
-        noteCarriedFailure(entry.commit, sentChunks[index] ?? [], error);
+        noteCarriedFailure(
+          entry.commit,
+          sentChunks[index]?.length ?? 0,
+          error,
+        );
         if (mayHaveEnded) noteMayHaveRun(entry.commit, error);
         entry.reject(await refusedWith(entry.commit, error, signal));
       }
@@ -657,27 +1120,74 @@ export function createServeCommitSink(
       await sendAlone(waiting);
       return;
     }
-    // In order, as each would have been sent alone: a commit's landing is in
-    // the copy before the next is looked at.
+    // distinct partitions land together, so the copy's store shares
+    // transactions; one partition's commits land in order
+    const outcomes = batch.outcomes;
+    // a commit refused the way a takeover refuses goes alone, with every one
+    // after it the batch did not try, in order
+    const takeoverAt = outcomes.findIndex((outcome) =>
+      outcome.kind === "refused" && mayRideOut(outcome.error, signal)
+    );
+    const landedByPartition = new Map<string, number[]>();
     for (const [index, entry] of waiting.entries()) {
-      const outcome = batch.outcomes[index];
+      if (outcomes[index].kind !== "landed") continue;
+      const key = entry.commit.partition.toString();
+      landedByPartition.set(key, [
+        ...(landedByPartition.get(key) ?? []),
+        index,
+      ]);
+    }
+    await Promise.all(
+      [...landedByPartition.values()].map(async (indexes) => {
+        for (const index of indexes) {
+          const entry = waiting[index];
+          const outcome = outcomes[index];
+          if (outcome.kind !== "landed") continue;
+          try {
+            entry.resolve(
+              await landedWith(
+                entry.commit,
+                entry.lease?.leaseId,
+                outcome.reply,
+                signal,
+              ),
+            );
+          } catch (error) {
+            entry.reject(error);
+          }
+        }
+      }),
+    );
+    if (takeoverAt !== -1) {
+      const refused = outcomes[takeoverAt];
+      if (refused.kind === "refused" && mayHaveRun(refused.error)) {
+        noteRan(waiting[takeoverAt].commit.txnId);
+      }
+      await sendAlone(
+        waiting.slice(takeoverAt).filter((_, offset) =>
+          outcomes[takeoverAt + offset].kind !== "landed"
+        ),
+      );
+    }
+    for (const [index, entry] of waiting.entries()) {
+      if (takeoverAt !== -1 && index >= takeoverAt) continue;
+      const outcome = outcomes[index];
       try {
         if (outcome.kind === "landed") {
-          entry.resolve(
-            await landedWith(
-              entry.commit,
-              entry.lease?.leaseId,
-              outcome.reply,
-              signal,
-            ),
-          );
+          continue;
         } else if (outcome.kind === "not-tried") {
           noteNeverSent(entry.commit.txnId);
           entry.reject(
             new CommitNotTriedError(entry.commit.partition.toString()),
           );
-        } else if (outcome.error instanceof ServeChunksMissingError) {
+        } else if (
+          outcome.error instanceof ServeChunksMissingError ||
+          outcome.error instanceof ServeCommitMayLandError
+        ) {
           // as the single route resends them: alone, once
+          if (outcome.error instanceof ServeCommitMayLandError) {
+            noteMayLandAnswered(entry.commit);
+          }
           entry.resolve(
             await underLease(
               entry.commit,
@@ -687,7 +1197,11 @@ export function createServeCommitSink(
           );
         } else {
           const error = outcome.error;
-          noteCarriedFailure(entry.commit, sentChunks[index] ?? [], error);
+          noteCarriedFailure(
+            entry.commit,
+            sentChunks[index]?.length ?? 0,
+            error,
+          );
           entry.resolve(
             await underLease(entry.commit, entry.lease, async () => {
               throw await refusedWith(entry.commit, error, signal);
@@ -832,6 +1346,7 @@ export function createServeCommitSink(
       );
     },
     appendUnderLease: forward,
+    provenNeverRan: (txnId) => neverSent.has(txnId),
     async appendBatchUnderLease(sends) {
       if (
         sends.length < 1 || sends.length > MAX_BATCH_COMMITS ||
@@ -885,6 +1400,9 @@ export function createServeCommitSink(
       // and is not seen landed may still be at serve
       ...(sink.outbox.landedSeq === undefined ? {} : {
         landedSeq: async (namespace, partition, txnId) => {
+          if (mayLandTxns.has(txnId)) {
+            throw new CommitOutcomeUnknownError(partition.toString());
+          }
           const seq = await sink.outbox!.landedSeq!(
             namespace,
             partition,

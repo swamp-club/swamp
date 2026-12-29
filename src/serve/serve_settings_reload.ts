@@ -85,6 +85,11 @@ export const SETTING_CATALOGUE = {
     "advertise-address",
     `${NEW_PROCESS}: peers learned it at startup`,
   ),
+  allowCleartextAdvertise: restart(
+    "allow-cleartext-advertise",
+    "allow-cleartext-advertise",
+    `${NEW_PROCESS}: it is checked at startup`,
+  ),
   authMode: restart(
     "auth.mode",
     "auth-mode",
@@ -110,10 +115,25 @@ export const SETTING_CATALOGUE = {
     "keep-oauth-client-in-vault",
     `${NEW_PROCESS}: the OAuth client is set up with it`,
   ),
+  lifecycleTimers: restart(
+    "lifecycle-timers",
+    "lifecycle-timers",
+    `${NEW_PROCESS}: the timer service is built at startup or not at all`,
+  ),
+  lifecycleTriggers: restart(
+    "lifecycle-triggers",
+    "lifecycle-triggers",
+    `${NEW_PROCESS}: the trigger service is built at startup or not at all`,
+  ),
   hotReload: restart(
     "hot-reload",
     "hot-reload",
     `${NEW_PROCESS}: the signal handler is installed at startup`,
+  ),
+  federation: restart(
+    "federation",
+    undefined,
+    `${NEW_PROCESS}: the federation role, hub and name are read once at startup`,
   ),
   // removals apply; an addition reports itself as needing a restart
   admins: applied("auth.admins", "admins"),
@@ -135,6 +155,10 @@ export const SETTING_CATALOGUE = {
     "auth.group-refresh-interval",
     "group-refresh-interval",
   ),
+  dashboardIdleTimeout: applied(
+    "auth.dashboard-idle-timeout",
+    "dashboard-idle-timeout",
+  ),
   approveRequiresExplicitGrant: applied(
     "auth.approve-requires-explicit-grant",
     "approve-requires-explicit-grant",
@@ -147,6 +171,10 @@ export const SETTING_CATALOGUE = {
     "auth.tag-requires-explicit-grant",
     "tag-requires-explicit-grant",
   ),
+  stepsRequireExplicitGrant: applied(
+    "auth.steps-require-explicit-grant",
+    "steps-require-explicit-grant",
+  ),
   schedule: applied("schedule", "schedule"),
   grantsFile: applied("grants-file", "grants-file"),
   grantsDir: applied("grants-dir", "grants-dir"),
@@ -154,9 +182,16 @@ export const SETTING_CATALOGUE = {
   webhookRoutesDir: applied("webhook-routes-dir", "webhook-routes-dir"),
   webhookRoutesPoll: applied("webhook-routes-poll", "webhook-routes-poll"),
   trustProxy: applied("trust-proxy", "trust-proxy"),
+  trustedProxyHops: applied("trusted-proxy-hops", "trusted-proxy-hops"),
   trustedHosts: applied("trusted-hosts", "trusted-hosts"),
   verifyOnEnroll: applied("verify-on-enroll", "verify-on-enroll"),
   dispatchEnvAllow: applied("dispatch-env-allow", "dispatch-env-allow"),
+  // applied, a worker enrolled before a key was reserved would keep it
+  reservedWorkerLabels: restart(
+    "reserved-worker-labels",
+    "reserved-worker-labels",
+    "restart serve to change it; every worker then re-enrolls under the new keys",
+  ),
   heartbeatInterval: restart(
     "heartbeat-interval",
     "heartbeat-interval",
@@ -185,6 +220,10 @@ export const SETTING_CATALOGUE = {
     "max-concurrent-webhook-runs",
     "max-concurrent-webhook-runs",
   ),
+  maxConcurrentSignalRuns: applied(
+    "max-concurrent-signal-runs",
+    "max-concurrent-signal-runs",
+  ),
   remoteOnly: restart(
     "remote-only",
     "remote-only",
@@ -196,7 +235,13 @@ export const SETTING_CATALOGUE = {
   ),
   dashboard: applied("dashboard", "dashboard"),
   enableInternalApi: applied("enable-internal-api", "enable-internal-api"),
+  mcp: applied("mcp", "mcp"),
+  mcpOAuth: applied("mcp-oauth"),
   autoResume: applied("auto-resume", "auto-resume"),
+  restartOnHeapPressure: applied(
+    "restart-on-heap-pressure",
+    "restart-on-heap-pressure",
+  ),
   wsIdleTimeout: applied("ws-idle-timeout", "ws-idle-timeout"),
   maxSignalWaitTimeout: applied(
     "max-signal-wait-timeout",
@@ -207,6 +252,7 @@ export const SETTING_CATALOGUE = {
     "shutdown-drain-timeout",
   ),
   maxConcurrentRuns: applied("max-concurrent-runs", "max-concurrent-runs"),
+  minWorkers: applied("min-workers", "min-workers"),
   maxRunsPerPrincipal: applied(
     "max-runs-per-principal",
     "max-runs-per-principal",
@@ -215,6 +261,8 @@ export const SETTING_CATALOGUE = {
   queueTimeout: applied("queue-timeout", "queue-timeout"),
   triggerOverrides: applied("triggers"),
   webhookConfigs: applied("webhooks", "webhook"),
+  eventSources: applied("event-sources"),
+  eventSourcesEnabled: applied("event-sources-enabled", "event-sources"),
   webhook: {
     setting: "--webhook",
     flag: "webhook",
@@ -246,10 +294,15 @@ function applied(setting: string, flag?: string): AppliedEntry {
 
 function restart(
   setting: string,
-  flag: string,
+  flag: string | undefined,
   reason: string,
 ): SettingCatalogueEntry {
-  return { setting, flag, reloadClass: "restart", reason };
+  return {
+    setting,
+    ...(flag !== undefined ? { flag } : {}),
+    reloadClass: "restart",
+    reason,
+  };
 }
 
 export interface SettingsReloadReport {
@@ -260,14 +313,22 @@ export interface SettingsReloadReport {
   readonly overridden: readonly { setting: string; by: string }[];
 }
 
-export interface SettingsDiffInput {
-  readonly before: ServeConfigFile | null;
-  readonly after: ServeConfigFile | null;
+interface SettingsDiffContext {
   /** flags given explicitly at startup; they win over the file */
   readonly explicitFlags: ReadonlySet<string>;
   readonly envLookup: (name: string) => string | undefined;
   /** applied settings whose consumer is not running here, with the reason */
   readonly notRunning?: Partial<Record<keyof MergedServeOptions, string>>;
+}
+
+export interface SettingsDiffInput extends SettingsDiffContext {
+  readonly before: ServeConfigFile | null;
+  readonly after: ServeConfigFile | null;
+}
+
+export interface SettingValuesDiffInput extends SettingsDiffContext {
+  readonly before: MergedServeOptions;
+  readonly after: MergedServeOptions;
 }
 
 export interface SettingChanges {
@@ -287,11 +348,25 @@ export interface SettingChanges {
 export function classifyServeSettingChanges(
   input: SettingsDiffInput,
 ): SettingChanges {
-  const fileOnly = (config: ServeConfigFile | null) =>
-    mergeServeOptions(config, {}, new Set(), () => undefined);
-  const before = fileOnly(input.before);
-  const after = fileOnly(input.after);
+  return classifySettingValueChanges({
+    ...input,
+    before: fileSettingValues(input.before),
+    after: fileSettingValues(input.after),
+  });
+}
 
+/** the settings a serve.yaml sets on its own, before flags and environment */
+export function fileSettingValues(
+  config: ServeConfigFile | null,
+): MergedServeOptions {
+  // env overrides are judged apart, so none reaches the merge
+  return mergeServeOptions(config, {}, new Set(), () => undefined);
+}
+
+export function classifySettingValueChanges(
+  input: SettingValuesDiffInput,
+): SettingChanges {
+  const { before, after } = input;
   const appliedKeys: AppliedSettingKey[] = [];
   const needsRestart: { key: keyof MergedServeOptions; reason: string }[] = [];
   const overridden: { key: keyof MergedServeOptions; by: string }[] = [];
@@ -413,7 +488,7 @@ export function diffServeSettings(
 function overriddenBy(
   key: keyof MergedServeOptions,
   entry: SettingCatalogueEntry,
-  input: SettingsDiffInput,
+  input: SettingsDiffContext,
 ): string | undefined {
   if (entry.flag !== undefined && input.explicitFlags.has(entry.flag)) {
     return `--${entry.flag}`;

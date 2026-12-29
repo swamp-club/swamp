@@ -57,6 +57,8 @@ function payloadServer(
   };
 }
 
+const ADAM = { kind: "user", name: "adam" };
+
 async function runAccessCheckAgainst(
   decisions: Record<string, unknown>[],
 ): Promise<number> {
@@ -168,7 +170,7 @@ Deno.test({
   fn: async () => {
     assertEquals(
       await runAccessCheckAgainst([
-        { effect: "deny", grantId: "grant-1" },
+        { effect: "deny", grantId: "grant-1", subject: ADAM },
       ]),
       1,
     );
@@ -182,7 +184,7 @@ Deno.test({
   fn: async () => {
     assertEquals(
       await runAccessCheckAgainst([
-        { effect: "allow", grantId: "grant-1" },
+        { effect: "allow", grantId: "grant-1", subject: ADAM },
       ]),
       0,
     );

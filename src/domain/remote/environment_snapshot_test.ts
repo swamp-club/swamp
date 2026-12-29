@@ -21,6 +21,8 @@ import { assertEquals } from "@std/assert";
 import {
   captureEnvironmentSnapshot,
   createSafeMethodEnv,
+  EVENT_SOURCE_SWAMP_ENV_VARS,
+  eventSourceEnvironment,
   isDeniedEnvVar,
   isSwampEnvVar,
   NESTED_SWAMP_ENV_VARS,
@@ -327,4 +329,28 @@ Deno.test("parseDispatchEnvAllow: unset, empty and listed values", () => {
   assertEquals(parseDispatchEnvAllow(undefined), undefined);
   assertEquals(parseDispatchEnvAllow(""), []);
   assertEquals(parseDispatchEnvAllow(" A , ,B "), ["A", "B"]);
+});
+
+Deno.test("eventSourceEnvironment: keeps the worker's environment and drops swamp's credentials and trace context", () => {
+  assertEquals(
+    eventSourceEnvironment({
+      PATH: "/bin",
+      AWS_REGION: "eu-west-1",
+      TRACEPARENT: "00-1",
+      SWAMP_HOME: "/home/swamp",
+      SWAMP_WORKER_TOKEN: "zq",
+      SWAMP_WORKER_TOKEN_FILE: "zq",
+      SWAMP_SERVER_TOKEN: "zq",
+      SWAMP_API_KEY: "zq",
+      SWAMP_SERVE_EXTRA_HEADERS: "zq",
+      swamp_api_key: "zq",
+    }),
+    { PATH: "/bin", AWS_REGION: "eu-west-1", SWAMP_HOME: "/home/swamp" },
+  );
+  assertEquals(EVENT_SOURCE_SWAMP_ENV_VARS, [
+    "SWAMP_HOME",
+    "SWAMP_LOG_LEVEL",
+    "SWAMP_NO_TELEMETRY",
+    "SWAMP_WORKER_QUERY_TIMEOUT_MS",
+  ]);
 });

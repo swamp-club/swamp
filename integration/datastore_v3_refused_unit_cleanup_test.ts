@@ -29,6 +29,7 @@ import {
   closeV3Datastores,
   keepV3WriterMarkers,
   v3RepositoryFactoryConfig,
+  wholeCommandHoldForTesting,
 } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
 import {
   readWriterMarker,
@@ -45,6 +46,15 @@ import {
   datastoreRecords,
   withV3RowRepos,
 } from "./usecase_v3_fixtures.ts";
+
+import {
+  dataFilesOf,
+  droppedWorkTest,
+  latestCount,
+  Process,
+  refuseData,
+  seeded,
+} from "./v3_dropped_work_fixtures.ts";
 
 await initializeLogging({});
 
@@ -139,6 +149,8 @@ async function assertNotReplayed(
 }
 
 Deno.test("v3 dropped work: a writer refused after another process took its lease keeps its marker, and the next command removes the refused version", async () => {
+  // the whole-command hold a bucket writer takes
+  using _wholeCommand = wholeCommandHoldForTesting();
   await withV3RowRepos({}, async (repos, datastorePath) => {
     const model = await committedModel(repos, "glass");
     assertEquals(await localVersions(repos, "glass"), [1]);
@@ -297,3 +309,51 @@ Deno.test("v3 dropped work: a teardown after serve's drain left runs writing kee
     assertEquals(await localVersions(repos, "glass"), [1, 2]);
   });
 });
+
+for (
+  const [size, pad] of [["small", undefined], ["large", "x".repeat(400_000)]]
+) {
+  droppedWorkTest(
+    `a command that dropped a write leaves the files of another process's open ${size} write alone when it closes`,
+    async (repos, _datastorePath, fault) => {
+      const type = repos.modelType.normalized;
+      using a = new Process("a");
+      using c = new Process("c");
+      using b = new Process("b");
+      await a.open(repos.repoA, type);
+      const modelId = await seeded(a);
+      const write = {
+        kind: "write",
+        model: "other",
+        data: "d",
+        lock: true,
+      } as const;
+      a.send({ ...write, id: "first" });
+      const other = (await a.written("first")).modelId;
+      await c.open(repos.repoA, type);
+      c.send({ ...write, id: "slow", pause: true, pad });
+      await c.paused("slow");
+      const open = await dataFilesOf(repos.repoA, other);
+      assert(open.includes("2/raw"), "the open write is on disk");
+
+      refuseData(fault, modelId);
+      a.send({
+        kind: "steps",
+        id: "a",
+        model: "m",
+        data: "d",
+        actions: ["save"],
+      });
+      assert(await a.ended("a") !== undefined, "the run was refused");
+      fault.refuses = () => false;
+      await a.close();
+      assertEquals(await dataFilesOf(repos.repoA, other), open);
+
+      c.send({ kind: "resume", id: "slow" });
+      assertEquals((await c.written("slow")).count, 2);
+      await b.open(repos.repoB, type);
+      assertEquals(await latestCount(b, other, "b"), 2);
+      for (const process of [b, c]) await process.close();
+    },
+  );
+}

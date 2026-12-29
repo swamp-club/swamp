@@ -33,6 +33,7 @@ import {
   type DataGetEvent,
   type DataItem,
   resolveWorkflowData,
+  unstorableDataNameNote,
   type WorkflowDataItemInfo,
 } from "./get.ts";
 import { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
@@ -40,6 +41,10 @@ import {
   ResourceLoadGuard,
   ResourceTooLargeToLoadError,
 } from "../../domain/data/resource_load_guard.ts";
+import {
+  CONTENT_REF_KIND_SHELL_STDOUT,
+  contentRefTags,
+} from "../../domain/data/log_content_ref.ts";
 
 function makeModelType(): ModelType {
   return ModelType.create("model/type");
@@ -1113,4 +1118,420 @@ Deno.test("dataGet refuses workflow-scoped content on its byte length when no si
     ResourceTooLargeToLoadError,
     "my-model/output",
   );
+});
+
+const REFERENCED_LOG_TAGS = contentRefTags({
+  kind: CONTENT_REF_KIND_SHELL_STDOUT,
+  modelType: "model/type",
+  modelId: "00000000-0000-4000-8000-000000000001",
+  dataId: "result-1",
+  name: "result",
+  version: 1,
+  sha256: "a".repeat(64),
+  logicalSize: 400,
+  logicalSha256: "b".repeat(64),
+});
+
+for (const scope of ["model", "workflow"] as const) {
+  Deno.test(`dataGet: a ${scope}-scoped referenced log is refused on its logical size before it is read`, async () => {
+    let reads = 0;
+    const log: DataItem = {
+      ...makeDataItem(),
+      name: "log",
+      contentType: "text/plain",
+      tags: { modelName: "my-model", ...REFERENCED_LOG_TAGS },
+      size: 40,
+    };
+    const deps = makeDeps({
+      // a heap of 1000 bytes refuses an item past a third of it: the stored
+      // 40 bytes pass, the logical 400 do not
+      loadGuard: new ResourceLoadGuard({
+        heapLimitBytes: () => 1000,
+        heapUsedBytes: () => 0,
+      }, 50),
+      findDataByName: () => Promise.resolve(log),
+      findDataInWorkflowRun: () =>
+        Promise.resolve({
+          item: {
+            data: log,
+            modelType: makeModelType(),
+            modelId: makeDefinition().id,
+            modelName: "my-model",
+            jobName: "main",
+            stepName: "build",
+            contentPath: "/abs/path/to/data",
+          },
+          otherProducers: [],
+        }),
+      getContent: () => {
+        reads++;
+        return Promise.resolve(new TextEncoder().encode("x"));
+      },
+    });
+    await assertRejects(
+      () => completedData(deps, scope),
+      ResourceTooLargeToLoadError,
+    );
+    assertEquals(reads, 0);
+  });
+}
+
+Deno.test("dataGet: the Path of a referenced log is its resolved copy, shown absolute; other data keep the stored path", async () => {
+  const copy = "/home/user/.swamp/resolved-logs/abc.log";
+  const asked: Array<[string, number]> = [];
+  const deps = makeDeps({
+    getContentPath: () => "/repo/.swamp/data/model/type/id/output/1/raw",
+    toRelativePath: (_repoDir, absolutePath) =>
+      absolutePath.replace("/repo/", ""),
+    readablePath: (_type, _modelId, name, version) => {
+      asked.push([name, version]);
+      return Promise.resolve(copy);
+    },
+  });
+  const modelScoped = await collect<DataGetEvent>(
+    dataGet(createLibSwampContext(), deps, {
+      modelIdOrName: "my-model",
+      dataName: "output",
+      includeContent: false,
+      repoDir: "/repo",
+    }),
+  );
+  const completed = modelScoped.at(-1) as Extract<
+    DataGetEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.data.contentPath, copy);
+  assertEquals(asked, [["output", 1]]);
+
+  const workflowScoped = await collect<DataGetEvent>(
+    dataGet(createLibSwampContext(), deps, {
+      workflowName: "wf",
+      dataName: "output",
+      includeContent: false,
+      repoDir: "/repo",
+    }),
+  );
+  const fromRun = workflowScoped.at(-1) as Extract<
+    DataGetEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(fromRun.data.contentPath, copy);
+
+  const stored = await collect<DataGetEvent>(
+    dataGet(
+      createLibSwampContext(),
+      makeDeps({
+        getContentPath: () => "/repo/.swamp/data/model/type/id/output/1/raw",
+        toRelativePath: (_repoDir, absolutePath) =>
+          absolutePath.replace("/repo/", ""),
+        readablePath: () =>
+          Promise.resolve("/repo/.swamp/data/model/type/id/output/1/raw"),
+      }),
+      {
+        modelIdOrName: "my-model",
+        dataName: "output",
+        includeContent: false,
+        repoDir: "/repo",
+      },
+    ),
+  );
+  assertEquals(
+    (stored.at(-1) as Extract<DataGetEvent, { kind: "completed" }>).data
+      .contentPath,
+    ".swamp/data/model/type/id/output/1/raw",
+  );
+});
+
+for (const scope of ["model", "workflow"] as const) {
+  Deno.test(`dataGet: a ${scope}-scoped referenced log carries its logical size beside the stored size; other data carry none`, async () => {
+    const depsFor = (item: DataItem) =>
+      makeDeps({
+        findDataByName: () => Promise.resolve(item),
+        findDataInWorkflowRun: () =>
+          Promise.resolve({
+            item: {
+              data: item,
+              modelType: makeModelType(),
+              modelId: makeDefinition().id,
+              modelName: "my-model",
+              jobName: "main",
+              stepName: "build",
+              contentPath: "/abs/path/to/data",
+            },
+            otherProducers: [],
+          }),
+      });
+    const log: DataItem = {
+      ...makeDataItem(),
+      name: "log",
+      contentType: "text/plain",
+      tags: { modelName: "my-model", ...REFERENCED_LOG_TAGS },
+      size: 40,
+    };
+
+    const referenced = await completedData(depsFor(log), scope, false);
+    assertEquals(referenced.size, 40);
+    assertEquals(referenced.logicalSize, 400);
+
+    const plain = await completedData(
+      depsFor({ ...log, tags: { modelName: "my-model" } }),
+      scope,
+      false,
+    );
+    assertEquals(plain.size, 40);
+    assertEquals("logicalSize" in plain, false);
+  });
+}
+
+Deno.test("unstorableDataNameNote: explains a name a Windows checkout skipped, and says nothing elsewhere (swamp-club#5450)", () => {
+  for (const name of ["host:8080", "NUL"]) {
+    assertStringIncludes(
+      unstorableDataNameNote(name, "windows") ?? "",
+      "cannot store that name as a file",
+    );
+    assertEquals(unstorableDataNameNote(name, "linux"), undefined);
+  }
+  assertEquals(unstorableDataNameNote("report", "windows"), undefined);
+});
+
+Deno.test("dataGet: on a Windows host, a lookup Windows refuses for such a name is explained as not kept here (swamp-club#5450)", async () => {
+  for (
+    const findDataByName of [
+      () => Promise.reject(new Error("os error 123")),
+      () => Promise.resolve(null),
+    ]
+  ) {
+    const deps = makeDeps({ os: "windows", findDataByName });
+    const events = await collect<DataGetEvent>(
+      dataGet(createLibSwampContext(), deps, {
+        modelIdOrName: "my-model",
+        dataName: "host:8080",
+        includeContent: false,
+        repoDir: ".",
+      }),
+    );
+    const last = events[events.length - 1];
+    assertEquals(last.kind, "error");
+    const error = (last as Extract<DataGetEvent, { kind: "error" }>).error;
+    assertEquals(error.code, "not_found");
+    assertStringIncludes(error.message, "cannot store that name as a file");
+  }
+});
+
+Deno.test("dataGet: on a Windows host, data this host holds under a device-like name is read as usual (swamp-club#5450)", async () => {
+  const deps = makeDeps({ os: "windows" });
+  const events = await collect<DataGetEvent>(
+    dataGet(createLibSwampContext(), deps, {
+      modelIdOrName: "my-model",
+      dataName: "aux.json",
+      includeContent: false,
+      repoDir: ".",
+    }),
+  );
+  assertEquals(events[events.length - 1].kind, "completed");
+});
+
+Deno.test("dataGet: off Windows a failing lookup is not hidden (swamp-club#5450)", async () => {
+  const deps = makeDeps({
+    os: "linux",
+    findDataByName: () => Promise.reject(new Error("disk on fire")),
+  });
+  await assertRejects(() =>
+    collect<DataGetEvent>(
+      dataGet(createLibSwampContext(), deps, {
+        modelIdOrName: "my-model",
+        dataName: "host:8080",
+        includeContent: false,
+        repoDir: ".",
+      }),
+    )
+  );
+});
+
+Deno.test("dataGet: off Windows the same name is looked up as usual (swamp-club#5450)", async () => {
+  let lookups = 0;
+  const deps = makeDeps({
+    os: "linux",
+    findDataByName: () => {
+      lookups++;
+      return Promise.resolve(null);
+    },
+  });
+  const events = await collect<DataGetEvent>(
+    dataGet(createLibSwampContext(), deps, {
+      modelIdOrName: "my-model",
+      dataName: "host:8080",
+      includeContent: false,
+      repoDir: ".",
+    }),
+  );
+  const last = events[events.length - 1];
+  assertEquals(last.kind, "error");
+  const error = (last as Extract<DataGetEvent, { kind: "error" }>).error;
+  assertEquals(error.message.includes("cannot store"), false);
+  assertEquals(lookups, 1);
+});
+
+const SHARE_TYPE = ModelType.create("test/share");
+const SHARE_DEFINITION = Definition.create({
+  id: "00000000-0000-4000-8000-0000000000c2",
+  name: "my-model",
+  version: 1,
+});
+const SHARE_OWNER = {
+  modelType: "test/share",
+  modelId: SHARE_DEFINITION.id,
+  modelName: "my-model",
+};
+
+async function lastEvent(
+  deps: DataGetDeps,
+  input: Partial<Parameters<typeof dataGet>[2]>,
+): Promise<DataGetEvent> {
+  const events = await collect<DataGetEvent>(
+    dataGet(createLibSwampContext(), deps, {
+      includeContent: true,
+      repoDir: ".",
+      ...input,
+    }),
+  );
+  return events[events.length - 1];
+}
+
+Deno.test("dataGet: a behavior type reads the owner of that type when another type shares the name", async () => {
+  const reads: Array<{ type: string; id: string }> = [];
+  const deps = makeDeps({
+    lookupDefinitionOfType: (type, idOrName) =>
+      Promise.resolve(
+        type.equals(SHARE_TYPE) && idOrName === "my-model"
+          ? { definition: SHARE_DEFINITION, type }
+          : null,
+      ),
+    findDataByName: (type, id) => {
+      reads.push({ type: type.normalized, id });
+      return Promise.resolve(makeDataItem());
+    },
+  });
+
+  const data = await readCompleted(deps, {
+    modelIdOrName: "my-model",
+    dataName: "output",
+    modelType: "test.share",
+  });
+
+  assertEquals(reads, [{ type: "test/share", id: SHARE_DEFINITION.id }]);
+  assertEquals(data.modelType, "test/share");
+  assertEquals(data.modelId, SHARE_DEFINITION.id);
+  assertEquals(data.warnings?.length, 1);
+});
+
+Deno.test("dataGet: an untyped name shared by a behavior of another type is refused", async () => {
+  const deps = makeDeps({
+    findSameNamedOwners: () => Promise.resolve([SHARE_OWNER]),
+  });
+
+  const last = await lastEvent(deps, {
+    modelIdOrName: "my-model",
+    dataName: "output",
+  });
+
+  assertEquals(
+    last.kind === "error" ? last.error.code : null,
+    "validation_failed",
+  );
+  assertStringIncludes(
+    last.kind === "error" ? last.error.message : "",
+    "model/type, test/share",
+  );
+  assertStringIncludes(
+    last.kind === "error" ? last.error.message : "",
+    "--behavior-type",
+  );
+});
+
+Deno.test("dataGet: a same-named behavior the caller cannot read never refuses the read", async () => {
+  const deps = makeDeps({
+    findSameNamedOwners: () => Promise.resolve([SHARE_OWNER]),
+  });
+
+  const data = await readCompleted(deps, {
+    modelIdOrName: "my-model",
+    dataName: "output",
+    canReadOwner: () => Promise.resolve(false),
+  });
+
+  assertEquals(data.modelType, "model/type");
+  assertEquals(data.warnings?.length, 1);
+});
+
+Deno.test("dataGet: an invalid behavior type is refused before any lookup", async () => {
+  let looked = false;
+  const deps = makeDeps({
+    lookupDefinition: () => {
+      looked = true;
+      return Promise.resolve(null);
+    },
+  });
+
+  const last = await lastEvent(deps, {
+    modelIdOrName: "my-model",
+    dataName: "output",
+    modelType: "//",
+  });
+
+  assertEquals(
+    last.kind === "error" ? last.error.code : null,
+    "validation_failed",
+  );
+  assertEquals(looked, false);
+});
+
+Deno.test("dataGet: a behavior type with --workflow is refused", async () => {
+  const last = await lastEvent(makeDeps(), {
+    workflowName: "wf",
+    dataName: "output",
+    modelType: "test/share",
+  });
+
+  assertEquals(
+    last.kind === "error" ? last.error.code : null,
+    "validation_failed",
+  );
+});
+
+Deno.test("dataGet: a run id with a behavior is refused before anything is looked up", async () => {
+  const lookedUp: string[] = [];
+  const deps = makeDeps({
+    lookupDefinition: () => {
+      lookedUp.push("definition");
+      return Promise.resolve(null);
+    },
+    findDataByName: () => {
+      lookedUp.push("data");
+      return Promise.resolve(makeDataItem());
+    },
+  });
+  const events = await collect<DataGetEvent>(
+    dataGet(createLibSwampContext(), deps, {
+      modelIdOrName: "my-model",
+      dataName: "output",
+      runId: "run-1",
+      includeContent: true,
+      repoDir: ".",
+    }),
+  );
+  const last = events.at(-1) as Extract<DataGetEvent, { kind: "error" }>;
+  assertEquals(last.kind, "error");
+  assertEquals(last.error.code, "validation_failed");
+  assertStringIncludes(last.error.message, 'workflowRunId == "run-1"');
+  assertEquals(lookedUp, []);
+});
+
+Deno.test("dataGet: an empty run id with a behavior reads as no run id", async () => {
+  const data = await readCompleted(makeDeps(), {
+    modelIdOrName: "my-model",
+    dataName: "output",
+    runId: "",
+  });
+  assertEquals(data.name, "output");
 });

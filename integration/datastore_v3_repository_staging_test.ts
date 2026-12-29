@@ -47,10 +47,18 @@ import {
   unitOptions,
 } from "../src/infrastructure/datastore_v3/commit_log_test_helpers.ts";
 import type { CommitSink } from "../src/infrastructure/datastore_v3/commit_log_unit_of_work.ts";
-import type { Commit } from "../src/domain/datastore_v3/commit.ts";
+import { Commit } from "../src/domain/datastore_v3/commit.ts";
+import { createIntent } from "../src/domain/datastore_v3/intent.ts";
+import { tombstoneOp } from "../src/domain/datastore_v3/op.ts";
+import type { PartitionKey } from "../src/domain/datastore_v3/partition_key.ts";
+import { RecordKey } from "../src/domain/datastore_v3/record_key.ts";
+import { ModelChanges } from "../src/domain/datastore_v3/repository_changes.ts";
+import { PartitionsRefusedError } from "../src/domain/datastore_v3/commit_log_unit_of_work.ts";
+import { versionsGoneFromCheckout } from "../src/infrastructure/datastore_v3/v3_datastore.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { CatalogStore } from "../src/infrastructure/persistence/catalog_store.ts";
 import { SqliteCommitStore } from "../src/infrastructure/datastore_v3/sqlite_commit_store.ts";
+import { removedUnrecordedSince } from "../src/infrastructure/datastore_v3/record_last_change.ts";
 import { swampPath } from "../src/infrastructure/persistence/paths.ts";
 import { FileSystemUnifiedDataRepository } from "../src/infrastructure/persistence/unified_data_repository.ts";
 import { YamlOutputRepository } from "../src/infrastructure/persistence/yaml_output_repository.ts";
@@ -810,6 +818,87 @@ Deno.test("v3 staging: retention emptying a name leaves its next write above the
   });
 });
 
+Deno.test("v3 staging: lifetime expiry of one spec keeps another spec's version and the next write goes above the deleted one", async () => {
+  await withAuditedV3Env(async (env) => {
+    const writer = new V3Writer(env, "");
+    const repo = writer.data;
+    const save = (specName: string, lifetime: "infinite" | "workflow") =>
+      repo.save(
+        MODEL_TYPE,
+        MODEL_ID,
+        Data.create({
+          name: "mixed",
+          contentType: "application/json",
+          lifetime,
+          garbageCollection: 10,
+          tags: { type: "resource", modelName: "vpc", specName },
+          // a workflow lifetime whose run record is gone has expired
+          ownerDefinition: {
+            ownerType: "manual",
+            ownerRef: "test",
+            workflowId: crypto.randomUUID(),
+            workflowRunId: crypto.randomUUID(),
+          },
+        }),
+        text(specName),
+      );
+    await writer.run(() => save("metrics", "infinite"));
+    await writer.run(() => save("server", "workflow"));
+    const result = await writer.run(() =>
+      new DefaultDataLifecycleService(
+        repo,
+        { findById: () => Promise.resolve(null) } as never,
+      ).deleteExpiredData()
+    );
+    assertEquals(result.expiredEntries.map((e) => e.specNames), [["server"]]);
+    assertEquals(await repo.listVersions(MODEL_TYPE, MODEL_ID, "mixed"), [1]);
+    await writer.run(() => save("server", "workflow"));
+    assertEquals(await repo.listVersions(MODEL_TYPE, MODEL_ID, "mixed"), [
+      1,
+      3,
+    ]);
+    await assertMatches(writer);
+  });
+});
+
+Deno.test("v3 staging: lifetime expiry of an older spec under a live latest keeps the latest", async () => {
+  await withAuditedV3Env(async (env) => {
+    const writer = new V3Writer(env, "");
+    const repo = writer.data;
+    const save = (specName: string, lifetime: "infinite" | "workflow") =>
+      repo.save(
+        MODEL_TYPE,
+        MODEL_ID,
+        Data.create({
+          name: "mixed",
+          contentType: "application/json",
+          lifetime,
+          garbageCollection: 10,
+          tags: { type: "resource", modelName: "vpc", specName },
+          // a workflow lifetime whose run record is gone has expired
+          ownerDefinition: {
+            ownerType: "manual",
+            ownerRef: "test",
+            workflowId: crypto.randomUUID(),
+            workflowRunId: crypto.randomUUID(),
+          },
+        }),
+        text(specName),
+      );
+    await writer.run(() => save("server", "workflow"));
+    await writer.run(() => save("metrics", "infinite"));
+    const result = await writer.run(() =>
+      new DefaultDataLifecycleService(
+        repo,
+        { findById: () => Promise.resolve(null) } as never,
+      ).deleteExpiredData()
+    );
+    assertEquals(result.expiredEntries.map((e) => e.specNames), [["server"]]);
+    assertEquals(await repo.listVersions(MODEL_TYPE, MODEL_ID, "mixed"), [2]);
+    await assertMatches(writer);
+  });
+});
+
 for (const emptied of [false, true]) {
   Deno.test(
     `v3 staging: a second checkout whose files are behind writes above the first's versions${
@@ -850,3 +939,523 @@ for (const emptied of [false, true]) {
     },
   );
 }
+
+/** a repository without write-time pruning, as on a serve with autoGc off */
+function unpruned(writer: V3Writer): FileSystemUnifiedDataRepository {
+  return new FileSystemUnifiedDataRepository(
+    writer.dir,
+    join(writer.root, "data"),
+    writer.catalog,
+    writer.hook,
+    undefined,
+    writer.namespace,
+    false,
+  );
+}
+
+Deno.test("v3 staging: a declared-limit batch leaves the versions an open unit wrote, so the unit commits them (swamp-club#5874)", async () => {
+  await withAuditedV3Env(async (env) => {
+    const writer = new V3Writer(env, "");
+    const repo = unpruned(writer);
+    const save = (n: number) =>
+      repo.save(
+        MODEL_TYPE,
+        MODEL_ID,
+        data("log", { garbageCollection: 3 }),
+        large(`log${n}`),
+      );
+    for (let n = 1; n <= 5; n++) await writer.run(() => save(n));
+
+    let wrote!: () => void;
+    const written = new Promise<void>((resolve) => wrote = resolve);
+    let collected!: () => void;
+    const afterBatch = new Promise<void>((resolve) => collected = resolve);
+    const run = writer.run(async () => {
+      for (let n = 6; n <= 10; n++) await save(n);
+      wrote();
+      await afterBatch;
+    });
+    await written;
+    const batch = await writer.run(() =>
+      repo.collectDeclaredGarbageBatch({ limit: 100, now: Date.now() })
+    );
+    collected();
+    await run;
+
+    assertEquals(batch.versionsRemoved, 5);
+    assertEquals(batch.busy, 1);
+    assertEquals(
+      await repo.listVersions(MODEL_TYPE, MODEL_ID, "log"),
+      [6, 7, 8, 9, 10],
+    );
+    const later = await writer.run(() =>
+      repo.collectDeclaredGarbageBatch({ limit: 100, now: Date.now() })
+    );
+    assertEquals(later.versionsRemoved, 2);
+    assertEquals(
+      await repo.listVersions(MODEL_TYPE, MODEL_ID, "log"),
+      [8, 9, 10],
+    );
+    await assertMatches(writer);
+  });
+});
+
+Deno.test("v3 staging: a declared-limit batch in the unit that wrote the versions still collects them", async () => {
+  await withAuditedV3Env(async (env) => {
+    const writer = new V3Writer(env, "");
+    const repo = unpruned(writer);
+    const batch = await writer.run(async () => {
+      for (let n = 1; n <= 5; n++) {
+        await repo.save(
+          MODEL_TYPE,
+          MODEL_ID,
+          data("log", { garbageCollection: 3 }),
+          large(`log${n}`),
+        );
+      }
+      return await repo.collectDeclaredGarbageBatch({
+        limit: 100,
+        now: Date.now(),
+      });
+    });
+    assertEquals(batch.versionsRemoved, 2);
+    assertEquals(batch.busy ?? 0, 0);
+    assertEquals(
+      await repo.listVersions(MODEL_TYPE, MODEL_ID, "log"),
+      [3, 4, 5],
+    );
+    await assertMatches(writer);
+  });
+});
+
+Deno.test("v3 staging: declared-limit batches commit their removals, and the read model a follower replays matches", async () => {
+  await withAuditedV3Env(async (env) => {
+    const writer = new V3Writer(env, "");
+    // without write-time pruning, so the backlog builds as on a serve with
+    // autoGc off
+    const repo = new FileSystemUnifiedDataRepository(
+      writer.dir,
+      join(writer.root, "data"),
+      writer.catalog,
+      writer.hook,
+      undefined,
+      writer.namespace,
+      false,
+    );
+    for (let n = 1; n <= 11; n++) {
+      await writer.run(() =>
+        repo.save(
+          MODEL_TYPE,
+          MODEL_ID,
+          data("log", { garbageCollection: 3 }),
+          text(`log${n}`),
+        )
+      );
+    }
+    const before = (await commitsAfter(writer, 0)).length;
+
+    let cursor: string | undefined;
+    let batches = 0;
+    let removed = 0;
+    do {
+      const batch = await writer.run(() =>
+        repo.collectDeclaredGarbageBatch({ limit: 3, cursor, now: Date.now() })
+      );
+      assert(batch.versionsRemoved <= 3);
+      removed += batch.versionsRemoved;
+      cursor = batch.cursor;
+      batches++;
+    } while (cursor !== undefined);
+
+    assertEquals(removed, 8);
+    assert(batches > 1, `${batches} batches`);
+    assertEquals(await repo.listVersions(MODEL_TYPE, MODEL_ID, "log"), [
+      9,
+      10,
+      11,
+    ]);
+    assertVersionsTombstoned(
+      await commitsAfter(writer, before),
+      "data.gc",
+      "log",
+      [1, 2, 3, 4, 5, 6, 7, 8],
+    );
+    await assertMatches(writer);
+  });
+});
+
+/** the lookup as the datastore wires it: removed unrecorded, and gone here */
+function unrecordedHere(env: V3Env, writer: V3Writer) {
+  return async (
+    partition: PartitionKey,
+    versionDirs: readonly string[],
+    sinceMs: number,
+  ) =>
+    await versionsGoneFromCheckout(
+      writer.root,
+      await removedUnrecordedSince(
+        env.store,
+        writer.namespaceName,
+        partition,
+        versionDirs,
+        sinceMs,
+      ),
+    );
+}
+
+for (
+  const [failedCheckpoint, compacted] of [
+    [false, false],
+    [true, false],
+    [false, true],
+  ] as const
+) {
+  Deno.test(
+    `v3 staging: a version another store handle deletes before the run commits it is not recorded, and its number is not given out again${
+      failedCheckpoint ? ", after a failed checkpoint" : ""
+    }${compacted ? ", on a compacted history" : ""} (swamp-club#5940)`,
+    async () => {
+      await withAuditedV3Env(async (env) => {
+        const writer = new V3Writer(env, "");
+        // another process: its own commit store handle, catalog handle and hook
+        const other = new V3Writer(env, "");
+        const otherStore = SqliteCommitStore.open(join(env.dir, "commits.db"));
+        try {
+          const save = (content: string) =>
+            writer.data.save(MODEL_TYPE, MODEL_ID, data("log"), text(content));
+          await writer.run(() => save("one"));
+          if (compacted) {
+            await env.store.compactHistory(Number.MAX_SAFE_INTEGER);
+          }
+          let failures = failedCheckpoint ? 1 : 0;
+          const sink = sinkWith(env, () => {
+            if (failures-- > 0) throw new Error("append failed");
+            return Promise.resolve();
+          });
+          await runInCommitLogRoot(
+            { markDirty: writer.hook },
+            unitOptions(sink, env.storage, {
+              namespace: writer.namespace,
+              signal: AbortSignal.timeout(60_000),
+              removedUnrecordedSince: unrecordedHere(env, writer),
+            }),
+            async (root) => {
+              await save("two");
+              if (failedCheckpoint) {
+                await assertRejects(
+                  () => root.checkpoint(),
+                  Error,
+                  "append failed",
+                );
+              }
+              await other.run(
+                () => other.data.delete(MODEL_TYPE, MODEL_ID, "log", 2),
+                otherStore,
+              );
+            },
+          );
+          const recorded = async () =>
+            (await env.store.partitionState("", PARTITION)).versions("log");
+          assertEquals(await recorded(), [1]);
+          assertEquals(
+            await writer.data.listVersions(MODEL_TYPE, MODEL_ID, "log"),
+            [1],
+          );
+          await assertMatches(writer);
+          await writer.run(() => save("three"));
+          assertEquals(await recorded(), [1, 3]);
+        } finally {
+          await otherStore.close();
+        }
+      });
+    },
+  );
+}
+
+Deno.test("v3 staging: a run whose version number another writer retired for its own version keeps its files and is refused, not left out (swamp-club#5940)", async () => {
+  await withAuditedV3Env(async (env) => {
+    const writer = new V3Writer(env, "");
+    const save = (content: string) =>
+      writer.data.save(MODEL_TYPE, MODEL_ID, data("log"), text(content));
+    await writer.run(() => save("one"));
+    await assertRejects(
+      () =>
+        runInCommitLogRoot(
+          { markDirty: writer.hook },
+          unitOptions(env.store, env.storage, {
+            namespace: writer.namespace,
+            signal: AbortSignal.timeout(60_000),
+            removedUnrecordedSince: unrecordedHere(env, writer),
+          }),
+          async () => {
+            await save("two");
+            // another checkout rolls back its own version 2: this one's files stay
+            const intent = createIntent({
+              kind: "data.delete",
+              model: { type: MODEL_TYPE.normalized, id: MODEL_ID },
+              name: "log",
+              version: 2,
+            });
+            const dir = new ModelChanges(MODEL_TYPE, MODEL_ID).dataKey(
+              "log",
+              2,
+              "raw",
+            ).toString().slice(0, -"/raw".length);
+            const head = await env.store.head("", PARTITION);
+            await env.store.append(
+              Commit.create({
+                seq: head.seq + 1,
+                partition: PARTITION,
+                namespace: "",
+                txnId: crypto.randomUUID(),
+                writer: { host: "elsewhere", pid: 1, instance: "other" },
+                at: new Date().toISOString(),
+                ops: ["raw", "metadata.yaml"].map((file) =>
+                  tombstoneOp({
+                    intent,
+                    key: RecordKey.create(`${dir}/${file}`),
+                  })
+                ),
+              }),
+            );
+          },
+        ),
+      PartitionsRefusedError,
+    );
+    assertEquals(
+      (await env.store.partitionState("", PARTITION)).versions("log"),
+      [1],
+    );
+  });
+});
+
+Deno.test("v3 staging: a rollback of a version never promoted does not retire its number, so a writer given that number afterwards commits it (swamp-club#6027)", async () => {
+  await withAuditedV3Env(async (env) => {
+    const a = new V3Writer(env, "");
+    // another process: its own commit store handle, catalog handle and hook
+    const b = new V3Writer(env, "");
+    const bStore = SqliteCommitStore.open(join(env.dir, "commits.db"));
+    try {
+      const save = (writer: V3Writer, content: string) =>
+        writer.data.save(MODEL_TYPE, MODEL_ID, data("log"), text(content));
+      await a.run(() => save(a, "one"));
+      let rolledBack!: () => void;
+      const rolled = new Promise<void>((resolve) => rolledBack = resolve);
+      let bSaved!: () => void;
+      const saved = new Promise<void>((resolve) => bSaved = resolve);
+      const first = a.run(async () => {
+        const receipt = await a.data.saveDeferred(
+          MODEL_TYPE,
+          MODEL_ID,
+          data("log"),
+          text("a-two"),
+        );
+        assertEquals(receipt.version, 2);
+        await a.data.rollbackVersions([receipt]);
+        rolledBack();
+        await saved;
+      });
+      await runInCommitLogRoot(
+        { markDirty: b.hook },
+        unitOptions(bStore, env.storage, {
+          namespace: b.namespace,
+          signal: AbortSignal.timeout(60_000),
+          removedUnrecordedSince: unrecordedHere(env, b),
+        }),
+        async () => {
+          await rolled;
+          await save(b, "b-two");
+          bSaved();
+          await first;
+        },
+      );
+    } finally {
+      await bStore.close();
+    }
+    assertEquals(
+      (await env.store.partitionState("", PARTITION)).versions("log"),
+      [1, 2],
+    );
+  });
+});
+
+Deno.test("v3 staging: a rollback after a promotion still removes the version it promoted (swamp-club#6027)", async () => {
+  await withAuditedV3Env(async (env) => {
+    const writer = new V3Writer(env, "");
+    const repo = writer.data;
+    await writer.run(() =>
+      repo.save(MODEL_TYPE, MODEL_ID, data("log"), text("one"))
+    );
+    const receipt = await writer.run(async () => {
+      const deferred = await repo.saveDeferred(
+        MODEL_TYPE,
+        MODEL_ID,
+        data("log"),
+        text("two"),
+      );
+      await repo.advanceLatestMarkers([deferred]);
+      return deferred;
+    });
+    await writer.run(() => repo.rollbackVersions([receipt]));
+    const state = await env.store.partitionState("", PARTITION);
+    assertEquals(state.versions("log"), [1]);
+    assertEquals(state.removed("log", receipt.version), true);
+    await assertMatches(writer);
+  });
+});
+
+Deno.test("v3 staging: an orphan reclaim of a version never promoted leaves its number unretired (swamp-club#6027)", async () => {
+  await withAuditedV3Env(async (env) => {
+    const writer = new V3Writer(env, "");
+    const repo = writer.data;
+    const late = await writer.run(() =>
+      repo.saveDeferred(MODEL_TYPE, MODEL_ID, data("t"), text("t1"))
+    );
+    orphan(writer, "t", late.version);
+    const result = await writer.run(() =>
+      repo.collectGarbage(MODEL_TYPE, MODEL_ID)
+    );
+    assert(result.versionsRemoved >= 1);
+    const state = await env.store.partitionState("", PARTITION);
+    assertEquals(state.removed("t", late.version), false);
+    assertEquals(state.highWater("t"), 0);
+    await assertMatches(writer);
+  });
+});
+
+Deno.test("v3 staging: a rollback of a version allocated but never finalized does not retire its number, so a writer given that number afterwards commits it (swamp-club#6027)", async () => {
+  await withAuditedV3Env(async (env) => {
+    const a = new V3Writer(env, "");
+    // another process: its own commit store handle, catalog handle and hook
+    const b = new V3Writer(env, "");
+    const bStore = SqliteCommitStore.open(join(env.dir, "commits.db"));
+    try {
+      await a.run(() =>
+        a.data.save(MODEL_TYPE, MODEL_ID, data("log"), text("one"))
+      );
+      let rolledBack!: () => void;
+      const rolled = new Promise<void>((resolve) => rolledBack = resolve);
+      let bSaved!: () => void;
+      const saved = new Promise<void>((resolve) => bSaved = resolve);
+      const first = a.run(async () => {
+        const allocated = await a.data.allocateVersion(
+          MODEL_TYPE,
+          MODEL_ID,
+          data("log"),
+        );
+        assertEquals(allocated.version, 2);
+        await a.data.rollbackVersions([{
+          type: MODEL_TYPE,
+          modelId: MODEL_ID,
+          dataName: "log",
+          version: allocated.version,
+        }]);
+        rolledBack();
+        await saved;
+      });
+      await runInCommitLogRoot(
+        { markDirty: b.hook },
+        unitOptions(bStore, env.storage, {
+          namespace: b.namespace,
+          signal: AbortSignal.timeout(60_000),
+          removedUnrecordedSince: unrecordedHere(env, b),
+        }),
+        async () => {
+          await rolled;
+          await b.data.save(MODEL_TYPE, MODEL_ID, data("log"), text("b-two"));
+          bSaved();
+          await first;
+        },
+      );
+    } finally {
+      await bStore.close();
+    }
+    assertEquals(
+      (await env.store.partitionState("", PARTITION)).versions("log"),
+      [1, 2],
+    );
+  });
+});
+
+Deno.test("v3 staging: a rollback of a finalized version still removes it (swamp-club#6027)", async () => {
+  await withAuditedV3Env(async (env) => {
+    const writer = new V3Writer(env, "");
+    const repo = writer.data;
+    const version = await writer.run(async () => {
+      const allocated = await repo.allocateVersion(
+        MODEL_TYPE,
+        MODEL_ID,
+        data("log"),
+      );
+      await Deno.writeFile(allocated.contentPath, text("one"));
+      await repo.finalizeVersion(
+        MODEL_TYPE,
+        MODEL_ID,
+        data("log"),
+        allocated.version,
+      );
+      return allocated.version;
+    });
+    await writer.run(() =>
+      repo.rollbackVersions([{
+        type: MODEL_TYPE,
+        modelId: MODEL_ID,
+        dataName: "log",
+        version,
+      }])
+    );
+    const state = await env.store.partitionState("", PARTITION);
+    assertEquals(state.versions("log"), []);
+    assertEquals(state.removed("log", version), true);
+  });
+});
+
+Deno.test("v3 staging: a rollback of a version never staged that commits after another writer's same-numbered version leaves that version and its marker alone (swamp-club#6027)", async () => {
+  await withAuditedV3Env(async (env) => {
+    const a = new V3Writer(env, "");
+    // another process: its own commit store handle, catalog handle and hook
+    const b = new V3Writer(env, "");
+    const bStore = SqliteCommitStore.open(join(env.dir, "commits.db"));
+    try {
+      await a.run(() =>
+        a.data.save(MODEL_TYPE, MODEL_ID, data("log"), text("one"))
+      );
+      let rolledBack!: () => void;
+      const rolled = new Promise<void>((resolve) => rolledBack = resolve);
+      let bCommitted!: () => void;
+      const committed = new Promise<void>((resolve) => bCommitted = resolve);
+      const first = a.run(async () => {
+        const allocated = await a.data.allocateVersion(
+          MODEL_TYPE,
+          MODEL_ID,
+          data("log"),
+        );
+        await a.data.rollbackVersions([{
+          type: MODEL_TYPE,
+          modelId: MODEL_ID,
+          dataName: "log",
+          version: allocated.version,
+        }]);
+        rolledBack();
+        await committed;
+      });
+      await rolled;
+      await runInCommitLogRoot(
+        { markDirty: b.hook },
+        unitOptions(bStore, env.storage, {
+          namespace: b.namespace,
+          signal: AbortSignal.timeout(60_000),
+        }),
+        () => b.data.save(MODEL_TYPE, MODEL_ID, data("log"), text("b-two")),
+      );
+      bCommitted();
+      await first;
+    } finally {
+      await bStore.close();
+    }
+    const state = await env.store.partitionState("", PARTITION);
+    assertEquals(state.versions("log"), [1, 2]);
+    assertEquals(state.latest("log"), 2);
+    await assertMatches(a);
+  });
+});

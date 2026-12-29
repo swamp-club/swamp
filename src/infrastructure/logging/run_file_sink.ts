@@ -38,6 +38,11 @@ function categoryMatchesPrefix(
 
 export const RUN_ID_PROPERTY = "swampRunId";
 
+function isMethodRecord(record: LogRecord): boolean {
+  return categoryMatchesPrefix(record.category, ["model", "method"]) ||
+    categoryMatchesPrefix(record.category, ["worker", "method-context"]);
+}
+
 interface FileWriter {
   fd: Deno.FsFile;
   encoder: TextEncoder;
@@ -134,10 +139,39 @@ export class RunFileSink {
     this.redactors.delete(handle);
   }
 
+  maskActiveValue(value: unknown, record?: LogRecord): unknown {
+    const method = !record || isMethodRecord(record);
+    for (const writer of this.writers.values()) {
+      if (!writer.redactor?.hasSensitiveJson) continue;
+      const scoped = !record ||
+        (categoryMatchesPrefix(record.category, writer.prefix) &&
+          (!writer.runId ||
+            record.properties[RUN_ID_PROPERTY] === writer.runId));
+      value = writer.redactor.maskLogValue(value, method && scoped);
+    }
+    for (const redactor of this.redactors.values()) {
+      if (redactor.hasSensitiveJson) {
+        value = redactor.maskLogValue(value, method);
+      }
+    }
+    return value;
+  }
+
+  get hasActiveSensitiveJson(): boolean {
+    return [...this.writers.values()].some((writer) =>
+      writer.redactor?.hasSensitiveJson
+    ) ||
+      [...this.redactors.values()].some((redactor) =>
+        redactor.hasSensitiveJson
+      );
+  }
+
   get hasActiveSecrets(): boolean {
     return [...this.writers.values()].some((writer) =>
-      writer.redactor?.hasSecrets
-    ) || [...this.redactors.values()].some((redactor) => redactor.hasSecrets);
+      writer.redactor?.hasSecrets || writer.redactor?.hasSensitiveJson
+    ) || [...this.redactors.values()].some((redactor) =>
+      redactor.hasSecrets || redactor.hasSensitiveJson
+    );
   }
 
   /**
@@ -153,21 +187,17 @@ export class RunFileSink {
     );
   }
 
-  /**
-   * applies the union of all active redactors for sinks beyond the run files
-   * (OTLP, stderr, console guard); over-redaction across concurrent runs is
-   * negligible since secrets are long and unique
-   */
+  // Shared sinks can receive lines without a run ID, so every redactor applies.
   redactActive(text: string): string {
     let result = text;
     for (const writer of this.writers.values()) {
-      if (writer.redactor?.hasSecrets) {
-        result = writer.redactor.redact(result);
+      if (writer.redactor?.hasSecrets || writer.redactor?.hasSensitiveJson) {
+        result = writer.redactor.redactLog(result);
       }
     }
     for (const redactor of this.redactors.values()) {
-      if (redactor.hasSecrets) {
-        result = redactor.redact(result);
+      if (redactor.hasSecrets || redactor.hasSensitiveJson) {
+        result = redactor.redactLog(result);
       }
     }
     return result;
@@ -175,8 +205,7 @@ export class RunFileSink {
 
   get sink(): Sink {
     return (record: LogRecord) => {
-      const formatted = formatRecord(record);
-      const line = formatted.endsWith("\n") ? formatted : formatted + "\n";
+      let formatted: string | undefined;
 
       for (const writer of this.writers.values()) {
         if (!categoryMatchesPrefix(record.category, writer.prefix)) continue;
@@ -187,9 +216,17 @@ export class RunFileSink {
           continue;
         }
         try {
-          const redactedLine = writer.redactor?.hasSecrets
-            ? writer.redactor.redact(line)
-            : line;
+          const redactor = writer.redactor;
+          const text = redactor?.hasSensitiveJson
+            ? formatRecord({
+              ...record,
+              message: record.message.map((value) =>
+                redactor.maskLogValue(value, isMethodRecord(record))
+              ),
+            })
+            : (formatted ??= formatRecord(record));
+          const line = text.endsWith("\n") ? text : text + "\n";
+          const redactedLine = redactor?.redactLog(line) ?? line;
           writer.fd.writeSync(writer.encoder.encode(redactedLine));
         } catch {
           // Logging infrastructure must not throw — a broken log file

@@ -1,4 +1,4 @@
-description: "Exact npm: versions written @=x.y.z and @vx.y.z."
+description: "An npm: version written @=x.y.z, which Deno rejects, beside a @vx.y.z spelling."
 files:
   "extensions/models/m.ts": |
     import a from "npm:vecpkg@=1.0.0";

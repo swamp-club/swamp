@@ -50,6 +50,8 @@ export interface SignalWaitRow {
   command: string;
   /** The key a signal sent by key reaches the wait with; only a keyed wait has one. */
   key?: string;
+  /** The one item the wait is for, when its step keeps one wait per item. */
+  scope?: string;
   /**
    * The CLI command that signals the wait by its key. Serve sends it only
    * for an open wait that has a key.
@@ -66,6 +68,7 @@ export interface PendingSignalRow {
   workflowId: string;
   workflowName: string;
   key: string;
+  scope?: string;
   receiptId: string;
   receivedAt: string;
   heldUntil: string;
@@ -93,6 +96,7 @@ function baseOf(
   const stepName = text(item.stepName);
   if (!waitId || !workflowName || !runId || !stepName) return undefined;
   const key = text(item.key);
+  const scope = text(item.scope);
   const signalByKeyCommand = text(item.signalByKeyCommand);
   return {
     waitId,
@@ -102,6 +106,7 @@ function baseOf(
     deadline: text(item.deadline) ?? "",
     command: text(item.nextCommand) ?? "",
     ...(key ? { key } : {}),
+    ...(scope ? { scope } : {}),
     ...(signalByKeyCommand ? { signalByKeyCommand } : {}),
   };
 }
@@ -184,6 +189,7 @@ export function pendingSignalRows(
   for (const item of records((data as { pending?: unknown }).pending)) {
     const workflowName = text(item.workflowName);
     const key = text(item.key);
+    const scope = text(item.scope);
     const receiptId = text(item.receiptId);
     const heldUntil = text(item.heldUntil);
     if (!workflowName || !key || !receiptId || !heldUntil) continue;
@@ -195,6 +201,7 @@ export function pendingSignalRows(
         workflowId: text(item.workflowId) ?? "",
         workflowName,
         key,
+        ...(scope ? { scope } : {}),
         receiptId,
         receivedAt: text(item.receivedAt) ?? "",
         heldUntil,

@@ -18,6 +18,13 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { join } from "@std/path";
+import { ownSkillPaths } from "../../domain/repo/skill_dirs.ts";
+import {
+  type CheckoutInstallDirs,
+  ownCopyPaths,
+} from "../../domain/extensions/own_copy_paths.ts";
+import { sharedLockfileInstallDirs } from "../../infrastructure/persistence/own_copies.ts";
+import { assertContainedPath } from "../../infrastructure/persistence/safe_path.ts";
 import { LockfileRepository } from "../../infrastructure/persistence/lockfile_repository.ts";
 import { ExtensionRepository } from "../../infrastructure/persistence/extension_repository.ts";
 import { ExtensionCatalogStore } from "../../infrastructure/persistence/extension_catalog_store.ts";
@@ -97,6 +104,7 @@ export async function findDependents(
   targetName: string,
 ): Promise<string[]> {
   const dependents: string[] = [];
+  const own = await sharedLockfileInstallDirs(repoDir);
 
   for (const [extName, entry] of Object.entries(upstreamData)) {
     if (extName === targetName) continue;
@@ -112,8 +120,7 @@ export async function findDependents(
     if (!manifestFile) continue;
 
     try {
-      const manifestPath = join(repoDir, manifestFile);
-      const content = await Deno.readTextFile(manifestPath);
+      const content = await readRecorded(repoDir, manifestFile, own);
       const manifest = parseExtensionManifest(content);
       if (
         manifest.dependencies.some((dep) =>
@@ -128,6 +135,23 @@ export async function findDependents(
   }
 
   return dependents;
+}
+
+async function readRecorded(
+  repoDir: string,
+  file: string,
+  own: CheckoutInstallDirs | undefined,
+): Promise<string> {
+  try {
+    return await Deno.readTextFile(join(repoDir, file));
+  } catch (error) {
+    const [copy] = own === undefined ? [] : ownCopyPaths(file, own);
+    if (!(error instanceof Deno.errors.NotFound) || copy === undefined) {
+      throw error;
+    }
+    assertContainedPath(copy, repoDir);
+    return await Deno.readTextFile(join(repoDir, copy));
+  }
 }
 
 export async function extensionRmPreview(
@@ -210,6 +234,22 @@ export async function* extensionRm(
       const result = await service.execute(input.extensionName);
       ctx.logger
         .debug`Removed ${input.extensionName} (${result.version}); ${result.filesDeleted} file(s) deleted, ${result.filesSkipped} skipped, ${result.failedFiles.length} failed, ${result.retainedFiles.length} retained, ${result.dirsRemoved} dir(s) pruned`;
+      try {
+        const left = await ownSkillCopiesLeft(
+          deps.repoDir,
+          entry.files,
+          deps.lockfileRepository.getAllEntries(),
+        );
+        if (left.length > 0) {
+          ctx.logger
+            .warn`Left ${
+            left.join(", ")
+          } in place: the lockfile entry of ${input.extensionName} did not list them. Delete them if nothing else uses them.`;
+        }
+      } catch (error) {
+        // the extension is already removed, so this must not fail the command
+        ctx.logger.debug`Cannot look for leftover skill copies: ${error}`;
+      }
       yield {
         kind: "completed",
         data: {
@@ -224,6 +264,35 @@ export async function* extensionRm(
       };
     })(),
   );
+}
+
+/** not deleted: the entry recorded another checkout's, so these may be the user's own */
+async function ownSkillCopiesLeft(
+  repoDir: string,
+  removedFiles: readonly string[],
+  remaining: UpstreamExtensionsMap,
+): Promise<string[]> {
+  const ownDirs = (await sharedLockfileInstallDirs(repoDir))?.skillsDirs ?? [];
+  const copies = new Set(
+    removedFiles.flatMap((f) => ownSkillPaths(f, ownDirs)),
+  );
+  for (const entry of Object.values(remaining)) {
+    for (const file of entry.files ?? []) {
+      copies.delete(file);
+      for (const copy of ownSkillPaths(file, ownDirs)) copies.delete(copy);
+    }
+  }
+  const left: string[] = [];
+  for (const copy of copies) {
+    assertContainedPath(copy, repoDir);
+    try {
+      await Deno.lstat(join(repoDir, copy));
+      left.push(copy);
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+  }
+  return left.sort();
 }
 
 /**

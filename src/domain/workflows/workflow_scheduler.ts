@@ -39,6 +39,8 @@ export type ScheduleFireCallback = (
 export interface ScheduleEntry {
   readonly workflowId: WorkflowId;
   readonly cronExpression: string;
+  /** the zone the entry was registered in; the host zone when absent */
+  readonly timezone?: string;
   readonly nextRun: Date | null;
 }
 
@@ -49,7 +51,7 @@ export interface SchedulerClock {
 }
 
 export interface WorkflowSchedulerOptions {
-  /** the zone patterns are matched in; the host zone when absent */
+  /** the zone an entry registered without one is matched in; else the host's */
   readonly timezone?: string;
   readonly clock?: SchedulerClock;
 }
@@ -82,15 +84,20 @@ export class WorkflowScheduler {
     this.clock = options.clock ?? systemClock;
   }
 
-  register(workflowId: WorkflowId, cronExpression: string): void {
+  register(
+    workflowId: WorkflowId,
+    cronExpression: string,
+    timezone?: string,
+  ): void {
     this.unregister(workflowId);
+    const zone = timezone ?? this.timezone;
 
     // croner only matches patterns: its own timer re-arms from nextRun, which
     // lands before now inside a DST fall-back hour and fires in a loop
     const entry: Entry = {
       cron: new Cron(
         cronExpression,
-        this.timezone ? { timezone: this.timezone } : undefined,
+        zone ? { timezone: zone } : undefined,
       ),
     };
     this.entries.set(workflowId, entry);
@@ -124,9 +131,11 @@ export class WorkflowScheduler {
     const now = new Date(this.clock.now());
     const result: ScheduleEntry[] = [];
     for (const [workflowId, entry] of this.entries) {
+      const timezone = entry.cron.options.timezone;
       result.push({
         workflowId,
         cronExpression: entry.cron.getPattern()!,
+        ...(timezone ? { timezone } : {}),
         nextRun: nextSlotAfter(entry.cron, now),
       });
     }
@@ -227,9 +236,26 @@ export function effectiveSchedule(
   return overrideSchedule ?? builtInSchedule;
 }
 
-export function nextFireTime(cronExpression: string, from: Date): Date | null {
+/** a zone belongs to the schedule it was written for, never to another's */
+export function effectiveTimezone(
+  builtInTimezone: string | undefined,
+  override:
+    | { readonly schedule?: string; readonly timezone?: string }
+    | undefined,
+): string | undefined {
+  return override?.schedule !== undefined ? override.timezone : builtInTimezone;
+}
+
+export function nextFireTime(
+  cronExpression: string,
+  from: Date,
+  timezone?: string,
+): Date | null {
   try {
-    return nextSlotAfter(new Cron(cronExpression), from);
+    return nextSlotAfter(
+      new Cron(cronExpression, timezone ? { timezone } : undefined),
+      from,
+    );
   } catch {
     return null;
   }

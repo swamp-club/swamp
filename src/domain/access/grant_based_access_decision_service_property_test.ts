@@ -68,6 +68,7 @@ const PRINCIPAL: AccessPrincipal = {
   groups: ["idp-ops"],
   client: undefined,
   delegation: undefined,
+  agent: undefined,
 };
 
 const RESOURCE: AccessResource = {
@@ -212,6 +213,7 @@ const arbPrincipal: fc.Arbitrary<AccessPrincipal> = fc.record({
   groups: [],
   client: undefined,
   delegation: undefined,
+  agent: undefined,
 }));
 
 const arbResourceKind = fc.constantFrom<ResourceKind>("workflow", "model");
@@ -266,6 +268,7 @@ Deno.test("GrantBasedAccessDecisionService: a matching deny always beats the ser
             groups: [],
             client: undefined,
             delegation: undefined,
+            agent: undefined,
           },
           "run",
           RESOURCE,
@@ -309,6 +312,7 @@ Deno.test("GrantBasedAccessDecisionService: a service deny that cannot be evalua
           groups: [],
           client: undefined,
           delegation: undefined,
+          agent: undefined,
         };
         const decision = service.decide(principal, "run", RESOURCE);
         assert(decision?.grantId !== SERVICE_TRIGGER_DEFAULT_GRANT_ID);
@@ -337,6 +341,7 @@ Deno.test("property: a tags deny refuses the resources carrying the tag and, fai
           groups: [],
           client: undefined,
           delegation: undefined,
+          agent: undefined,
         };
         const snapshot = new PolicySnapshot(
           [
@@ -425,6 +430,7 @@ Deno.test("property: a deny whose condition errors never yields an allow", () =>
           groups: [],
           client: undefined,
           delegation: undefined,
+          agent: undefined,
         };
         const resource = {
           kind: "model" as const,
@@ -567,6 +573,7 @@ Deno.test("GrantBasedAccessDecisionService: a grant not naming client or run dec
     groups: [],
     client: undefined,
     delegation: undefined,
+    agent: undefined,
   };
   const base: AccessResource = {
     kind: "workflow",
@@ -661,6 +668,7 @@ const PERSON = {
   principal: { kind: "user" as const, id: "alice" },
   collectives: [],
   groups: [],
+  agent: undefined,
 };
 
 const delegationLookup = (
@@ -698,7 +706,11 @@ Deno.test("effective access: across random policies rights are grants, then the 
       );
       const resource: AccessResource = { kind, name, fields: { name } };
       const direct = service.decide(
-        { ...PERSON, client: undefined, delegation: undefined },
+        {
+          ...PERSON,
+          client: undefined,
+          delegation: undefined,
+        },
         action,
         resource,
       );
@@ -749,6 +761,7 @@ Deno.test("effective access: an integration client with no delegation, an ended 
         ...PERSON,
         client: "integration:app",
         delegation: shape.delegation,
+        agent: undefined,
       };
       const resource: AccessResource = {
         kind: "workflow",

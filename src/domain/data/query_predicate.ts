@@ -17,8 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { Environment } from "cel-js";
 import { UserError } from "../errors.ts";
 import { celString } from "./data_query_command.ts";
+import { checkFieldTypes, QUERY_FIELD_TYPES } from "./query_field_types.ts";
 import {
   BEHAVIOR_QUERY_FUNCTION,
   BEHAVIOR_QUERY_NAME_FIELD,
@@ -26,36 +28,9 @@ import {
   MODEL_QUERY_NAME_FIELD,
 } from "../terminology/behavior_aliases.ts";
 
-export const QUERY_FIELDS = new Set([
-  "id",
-  "name",
-  "version",
-  "isLatest",
-  "createdAt",
-  "attributes",
-  "tags",
-  "modelName",
-  "behaviorName",
-  "modelId",
-  "modelType",
-  "specName",
-  "dataType",
-  "contentType",
-  "lifetime",
-  "garbageCollection",
-  "lifecycle",
-  "ownerType",
-  "streaming",
-  "size",
-  "content",
-  "ownerRef",
-  "workflowRunId",
-  "workflowName",
-  "jobName",
-  "stepName",
-  "source",
-  "ns",
-]);
+export const QUERY_FIELDS: ReadonlySet<string> = new Set(
+  Object.keys(QUERY_FIELD_TYPES),
+);
 
 /**
  * a caller that mentions either field opts into explicit version handling, so
@@ -86,66 +61,108 @@ export const CEL_BUILTINS = new Set([
   "endsWith",
 ]);
 
+// a local copy: the expressions context already depends on data, so importing
+// its set would make the two contexts depend on each other
+const BINDING_MACROS: ReadonlySet<string> = new Set([
+  "all",
+  "exists",
+  "exists_one",
+  "filter",
+  "map",
+]);
+
 export interface ASTNode {
   op: string;
   args: unknown;
 }
 
+export function isLatestOnlyRunQuery(ast: ASTNode): boolean {
+  const fields = collectRootIdentifiers(ast);
+  return fields.includes("workflowRunId") &&
+    !fields.some((field) => HISTORY_OPT_IN_FIELDS.has(field));
+}
+
 export function collectRootIdentifiers(node: ASTNode): string[] {
+  return rootIdentifiers(node, new Set());
+}
+
+// a name bound by a comprehension macro is a variable inside its body, not a
+// record field; cel-js shadows a field of the same name there
+function rootIdentifiers(node: ASTNode, bound: ReadonlySet<string>): string[] {
+  const collect = (n: ASTNode) => rootIdentifiers(n, bound);
   if (!node || typeof node !== "object" || !("op" in node)) return [];
 
   const { op, args } = node;
 
   if (op === "id") {
-    return [args as string];
+    return bound.has(args as string) ? [] : [args as string];
   }
 
   // Member access: only recurse into the receiver (args[0]), not the
   // field name (args[1] is a string, not an ASTNode)
   if (op === "." || op === ".?") {
     const arr = args as [ASTNode, string];
-    return collectRootIdentifiers(arr[0]);
+    return collect(arr[0]);
   }
 
   if (op === "[]" || op === "[?]") {
     const arr = args as [ASTNode, ASTNode];
     return [
-      ...collectRootIdentifiers(arr[0]),
-      ...collectRootIdentifiers(arr[1]),
+      ...collect(arr[0]),
+      ...collect(arr[1]),
     ];
   }
 
   if (op === "call") {
     const arr = args as [string, ASTNode[]];
-    return arr[1].flatMap(collectRootIdentifiers);
+    return arr[1].flatMap(collect);
   }
 
   if (op === "rcall") {
-    const arr = args as [string, ASTNode, ASTNode[]];
-    return [
-      ...collectRootIdentifiers(arr[1]),
-      ...arr[2].flatMap(collectRootIdentifiers),
-    ];
+    const [method, receiver, callArgs] = args as [string, ASTNode, ASTNode[]];
+    const binder = callArgs[0];
+    // the init is evaluated outside the binding; cel is only the namespace here
+    if (
+      method === "bind" && receiver?.op === "id" && receiver.args === "cel" &&
+      !bound.has("cel") && callArgs.length === 3 && binder?.op === "id" &&
+      typeof binder.args === "string"
+    ) {
+      return [
+        ...collect(callArgs[1]),
+        ...rootIdentifiers(callArgs[2], new Set(bound).add(binder.args)),
+      ];
+    }
+    if (
+      BINDING_MACROS.has(method) && binder?.op === "id" &&
+      typeof binder.args === "string"
+    ) {
+      const inner = new Set(bound).add(binder.args);
+      return [
+        ...collect(receiver),
+        ...callArgs.slice(1).flatMap((a) => rootIdentifiers(a, inner)),
+      ];
+    }
+    return [...collect(receiver), ...callArgs.flatMap(collect)];
   }
 
   if (op === "?:") {
     const arr = args as [ASTNode, ASTNode, ASTNode];
-    return arr.flatMap(collectRootIdentifiers);
+    return arr.flatMap(collect);
   }
 
   if (op === "!_" || op === "-_") {
-    return collectRootIdentifiers(args as ASTNode);
+    return collect(args as ASTNode);
   }
 
   if (op === "list") {
-    return (args as ASTNode[]).flatMap(collectRootIdentifiers);
+    return (args as ASTNode[]).flatMap(collect);
   }
 
   if (op === "map") {
     const entries = args as Array<[ASTNode, ASTNode]>;
     return entries.flatMap(([key, value]) => [
-      ...collectRootIdentifiers(key),
-      ...collectRootIdentifiers(value),
+      ...collect(key),
+      ...collect(value),
     ]);
   }
 
@@ -156,7 +173,7 @@ export function collectRootIdentifiers(node: ASTNode): string[] {
   if (Array.isArray(args)) {
     return (args as unknown[]).flatMap((a) => {
       if (a && typeof a === "object" && "op" in (a as ASTNode)) {
-        return collectRootIdentifiers(a as ASTNode);
+        return collect(a as ASTNode);
       }
       return [];
     });
@@ -415,6 +432,27 @@ export function extractStringEquality(
   return extractAnyStringEquality(ast, new Set([field]));
 }
 
+/**
+ * a CEL int literal only, within the safe range, so the number bound into SQL
+ * equals the literal; a double literal stays in CEL
+ */
+export function extractIntegerEquality(
+  ast: ASTNode,
+  field: string,
+): number | null {
+  for (const conjunct of topLevelConjuncts(ast)) {
+    const eq = equalityOperands(conjunct);
+    if (
+      eq?.field === field && typeof eq.value === "bigint" &&
+      eq.value >= BigInt(Number.MIN_SAFE_INTEGER) &&
+      eq.value <= BigInt(Number.MAX_SAFE_INTEGER)
+    ) {
+      return Number(eq.value);
+    }
+  }
+  return null;
+}
+
 function isTypeTagReference(node: ASTNode): boolean {
   if (node.op === "id") return node.args === "dataType";
   if (node.op !== "." && node.op !== "[]") return false;
@@ -544,6 +582,159 @@ export function buildSpecNameFallback(ast: ASTNode): SpecNameFallback | null {
   };
 }
 
+function isSpecNameTagReference(node: ASTNode): boolean {
+  if (node.op !== "." && node.op !== "[]") return false;
+  const [object, key] = node.args as [ASTNode, unknown];
+  if (object?.op !== "id" || object.args !== "tags") return false;
+  if (node.op === ".") return key === "specName";
+  const keyNode = key as ASTNode;
+  return keyNode?.op === "value" && keyNode.args === "specName";
+}
+
+function referencesSpecNameTag(node: ASTNode): boolean {
+  if (!node || typeof node !== "object" || !("op" in node)) return false;
+  if (isSpecNameTagReference(node)) return true;
+  return childNodes(node).some(referencesSpecNameTag);
+}
+
+function isNameListMembership(node: ASTNode): boolean {
+  if (node.op !== "in") return false;
+  const [field, list] = node.args as [ASTNode, ASTNode];
+  return field?.op === "id" && field.args === "name" && list?.op === "list" &&
+    (list.args as ASTNode[]).every((item) =>
+      item?.op === "value" && typeof item.args === "string"
+    );
+}
+
+// any spec reference opts out; a history read is excluded, since one item's
+// versions may differ in spec without any ambiguity
+export function predicateConstrainsName(ast: ASTNode): boolean {
+  const roots = collectRootIdentifiers(ast);
+  if (
+    roots.includes("specName") ||
+    roots.some((id) => HISTORY_OPT_IN_FIELDS.has(id))
+  ) {
+    return false;
+  }
+  if (roots.includes("tags") && referencesSpecNameTag(ast)) return false;
+  return topLevelConjuncts(ast).some((conjunct) => {
+    const eq = equalityOperands(conjunct);
+    if (eq?.field === "name") return typeof eq.value === "string";
+    return isNameListMembership(conjunct);
+  });
+}
+
+const QUERY_FUNCTIONS_HINT =
+  `Functions: ${LATEST_RUN_FUNCTION}("<workflow>"), ` +
+  `${MODEL_FUNCTION}("<model name or definition id>"), ` +
+  `${BEHAVIOR_FUNCTION}("<behavior name or definition id>")`;
+
+function isIntegerZero(node: ASTNode): boolean {
+  if (node.op === "-_") return isIntegerZero(node.args as ASTNode);
+  if (node.op !== "value") return false;
+  const value = node.args;
+  // cel-js holds a uint literal as an object around its bigint
+  return value === 0n ||
+    (typeof value === "object" && value !== null && "value" in value &&
+      value.value === 0n);
+}
+
+function literalZeroDivision(node: ASTNode): string | null {
+  if (node.op === "/" || node.op === "%") {
+    const [, divisor] = node.args as [ASTNode, ASTNode];
+    if (isIntegerZero(divisor)) {
+      return node.op === "/" ? "division by zero" : "modulo by zero";
+    }
+  }
+  for (const child of childNodes(node)) {
+    const reason = literalZeroDivision(child);
+    if (reason !== null) return reason;
+  }
+  return null;
+}
+
+interface SourceRange {
+  start: number;
+  end: number;
+}
+
+function ternaryBranches(node: ASTNode): SourceRange[] {
+  const nested = childNodes(node).flatMap(ternaryBranches);
+  if (node.op !== "?:") return nested;
+  const [, ...branches] = node.args as (ASTNode & SourceRange)[];
+  return [...nested, ...branches];
+}
+
+// a ternary over two field types evaluates, so only its branches lose their type
+function withDynTernaryBranches(expression: string, ast: ASTNode): string {
+  const inserts = ternaryBranches(ast).flatMap(({ start, end }) => [
+    { at: start, text: "dyn(" },
+    { at: end, text: ")" },
+  ]);
+  return inserts.sort((a, b) => b.at - a.at).reduce(
+    (source, { at, text }) => source.slice(0, at) + text + source.slice(at),
+    expression,
+  );
+}
+
+function typeCheckFailure(
+  env: Environment,
+  expression: string,
+  part: "query predicate" | "--select",
+): string | null {
+  const result = env.check(expression);
+  if (!result.valid) return result.error?.message ?? "type check failed";
+  const ast = env.parse(expression).ast as ASTNode;
+  let typed = checkFieldTypes(env, expression);
+  if (typed.error?.code === "incompatible_ternary_branches") {
+    typed = checkFieldTypes(env, withDynTernaryBranches(expression, ast));
+  }
+  if (!typed.valid) return typed.error?.message ?? "type check failed";
+  const division = literalZeroDivision(ast);
+  if (division !== null) return division;
+  const { type } = typed;
+  if (part === "query predicate" && type !== "bool" && type !== "dyn") {
+    return `a predicate must evaluate to bool, not ${type}`;
+  }
+  return null;
+}
+
+const INTEGER_ARITHMETIC_ON_DOUBLE =
+  /\bdouble [-+*/%] int\b|\bint [-+*/%] double\b/;
+
+// dyn() does not help the other operators: they fail on the values as well
+const REFUSED_EQUALITY = /^no such overload: .+ (?:[!=]=|in (?:list|map)<)/;
+
+function typeCheckHint(reason: string): string {
+  if (reason.includes("'now(")) {
+    return "\nA query cannot read the clock; compare timestamp(createdAt) " +
+      'against a timestamp("...") literal.';
+  }
+  if (INTEGER_ARITHMETIC_ON_DOUBLE.test(reason)) {
+    return "\nsize and version are doubles in a query; use int(size) or " +
+      "int(version) for integer arithmetic.";
+  }
+  if (REFUSED_EQUALITY.test(reason)) {
+    return "\nValues of these types are never equal; to compare them anyway, " +
+      "wrap one side in dyn(), e.g. dyn(name) != 5.";
+  }
+  return "";
+}
+
+// unchecked, a type error fails only where reached: a predicate skips the row, a select yields null
+export function assertTypeChecks(
+  env: Environment,
+  expression: string,
+  part: "query predicate" | "--select",
+): void {
+  const reason = typeCheckFailure(env, expression, part);
+  if (reason === null) return;
+  throw new UserError(
+    `Invalid ${part}: ${reason}${typeCheckHint(reason)}\n` +
+      QUERY_FUNCTIONS_HINT,
+  );
+}
+
 export function validateFieldReferences(identifiers: string[]): void {
   const unknown = identifiers.filter(
     (id) => !QUERY_FIELDS.has(id) && !CEL_BUILTINS.has(id),
@@ -555,9 +746,7 @@ export function validateFieldReferences(identifiers: string[]): void {
       `Unknown field${unique.length > 1 ? "s" : ""} ${
         unique.map((f) => `"${f}"`).join(", ")
       } in query predicate.\nAvailable: ${available}\n` +
-        `Functions: ${LATEST_RUN_FUNCTION}("<workflow>"), ` +
-        `${MODEL_FUNCTION}("<model name or definition id>"), ` +
-        `${BEHAVIOR_FUNCTION}("<behavior name or definition id>")`,
+        QUERY_FUNCTIONS_HINT,
     );
   }
 }

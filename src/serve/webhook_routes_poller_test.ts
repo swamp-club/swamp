@@ -203,7 +203,7 @@ Deno.test("WebhookRoutesPoller: an outage refusal is applied again on every poll
   assertEquals(applies, MAX_FAILED_ROUTE_APPLIES + 2);
   assertEquals(
     poller.status().lastError,
-    "Some webhook route files failed on an outage; retrying on the next poll",
+    "Some webhook routes failed on an outage; retrying on the next poll",
   );
 
   outage = false;
@@ -300,4 +300,32 @@ Deno.test("WebhookRoutesPoller.setIntervalMs: status reports it and a running po
   }
   poller.setIntervalMs(30_000);
   assertEquals(poller.status().intervalMs, 30_000);
+});
+
+Deno.test("WebhookRoutesPoller: pending work applies an unchanged snapshot until it clears", async () => {
+  let pending = false;
+  let applies = 0;
+  const poller = new WebhookRoutesPoller({
+    intervalMs: 60_000,
+    snapshot: () => Promise.resolve("v1"),
+    apply: () => {
+      applies++;
+      return Promise.resolve({ changed: 0, errors: [] });
+    },
+    pending: () => pending,
+  });
+  await poller.pollNow();
+  await poller.pollNow();
+  assertEquals(applies, 1);
+  await poller.pollNow();
+  assertEquals(applies, 1);
+
+  pending = true;
+  await poller.pollNow();
+  await poller.pollNow();
+  assertEquals(applies, 3);
+
+  pending = false;
+  await poller.pollNow();
+  assertEquals(applies, 3);
 });

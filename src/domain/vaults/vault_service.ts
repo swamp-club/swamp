@@ -43,8 +43,16 @@ import { vaultTypeRegistry } from "./vault_type_registry.ts";
 import { resolveVaultType } from "../extensions/extension_auto_resolver.ts";
 import { getAutoResolver } from "../extensions/auto_resolver_context.ts";
 import { withRuntimeBaseDir } from "./local_encryption_key_source.ts";
-import { YamlVaultConfigRepository } from "../../infrastructure/persistence/yaml_vault_config_repository.ts";
+import {
+  VaultConfigParseError,
+  YamlVaultConfigRepository,
+} from "../../infrastructure/persistence/yaml_vault_config_repository.ts";
+import type { VaultConfig } from "./vault_config.ts";
 import { createVaultProvider } from "./vault_provider_factory.ts";
+import {
+  UnsupportedVaultTypeError,
+  VaultUnavailableError,
+} from "./vault_unavailable_error.ts";
 import {
   createVaultAuditEntry,
   type VaultAuditAction,
@@ -109,6 +117,8 @@ export class VaultService {
 
   private readonly providers = new Map<string, VaultProvider>();
   private readonly vaultTypes = new Map<string, string>();
+  private readonly unavailable = new Map<string, () => VaultUnavailableError>();
+  private configFailure?: { cause: unknown };
   private readonly auditFlags = new Map<string, boolean>();
   private readonly refreshOptions?: VaultRefreshOptions;
   private auditRepository?: VaultAuditRepository;
@@ -139,9 +149,7 @@ export class VaultService {
       options?.refreshOptions,
       options?.defaultVaultName,
     );
-    let vaultConfigs: Awaited<
-      ReturnType<YamlVaultConfigRepository["findAll"]>
-    >;
+    let vaultConfigs: VaultConfig[] = [];
     try {
       // Without an explicit vaultsDir the repository resolves the effective
       // vaults dir itself, which honours managedConfig.
@@ -150,19 +158,20 @@ export class VaultService {
         undefined,
         options?.vaultsDir,
       );
-      vaultConfigs = await vaultRepo.findAll();
+      const { configs, unreadable } = await vaultRepo.findAllReadable();
+      vaultConfigs = configs;
+      for (const error of unreadable) vaultService.recordConfigFailure(error);
     } catch (error) {
-      getLogger("vaults").debug`Failed to load vault configs: ${error}`;
-      vaultService.ensureDefaultVaults();
-      return vaultService;
+      vaultService.recordConfigFailure(error);
     }
     for (const vaultConfig of vaultConfigs) {
+      let vaultType = vaultConfig.type;
+      let typeLoaded = false;
       try {
-        let vaultType = vaultConfig.type;
         const renamedTo = RENAMED_VAULT_TYPES[vaultType.toLowerCase()];
         if (renamedTo) {
           getLogger("vaults")
-            .warn`Vault '${vaultConfig.name}' uses deprecated type '${vaultType}'. Automatically remapping to '${renamedTo}'. Update your vault config to use type: ${renamedTo}`;
+            .warn`Vault ${vaultConfig.name} uses deprecated type ${vaultType}. Automatically remapping to ${renamedTo}. Update your vault config to use type: ${renamedTo}`;
           vaultType = renamedTo;
         }
 
@@ -173,6 +182,7 @@ export class VaultService {
           await resolveVaultType(vaultType, getAutoResolver());
         }
 
+        typeLoaded = true;
         vaultService.registerVault({
           name: vaultConfig.name,
           type: vaultType,
@@ -180,14 +190,19 @@ export class VaultService {
           auditReads: vaultConfig.auditReads,
         });
       } catch (error) {
-        if (
-          error instanceof Error &&
-          error.message.includes("Unsupported vault type")
-        ) {
+        const unavailable =
+          !typeLoaded || error instanceof UnsupportedVaultTypeError
+            ? VaultUnavailableError.typeUnavailable
+            : VaultUnavailableError.loadFailed;
+        vaultService.unavailable.set(
+          vaultConfig.name,
+          () => unavailable(vaultConfig.name, vaultType, error),
+        );
+        if (error instanceof UnsupportedVaultTypeError) {
           getLogger("vaults").warn`${error.message}`;
         } else {
           getLogger("vaults")
-            .warn`Failed to load vault '${vaultConfig.name}': ${error}`;
+            .warn`Failed to load vault ${vaultConfig.name}: ${error}`;
         }
       }
     }
@@ -307,9 +322,58 @@ export class VaultService {
     return this.vaultTypes.get(vaultName) ?? "unknown";
   }
 
+  /** runs no vault access check: the caller must have authorized the vault */
+  requireLoaded(vaultName: string): void {
+    const refusal = this.unloadedVaultRefusal(vaultName);
+    if (refusal) throw refusal;
+  }
+
+  /** an unknown name is refused only while a file is unread, a reserved one never */
+  unloadedVaultRefusal(vaultName: string): VaultUnavailableError | undefined {
+    if (this.providers.has(vaultName)) return undefined;
+    const unavailable = this.unavailable.get(vaultName);
+    if (unavailable) return unavailable();
+    if (this.configFailure === undefined || isReservedVaultName(vaultName)) {
+      return undefined;
+    }
+    return VaultUnavailableError.configUnreadable(
+      vaultName,
+      this.configFailure.cause,
+    );
+  }
+
+  /** a parse error's text is not logged: it can quote the file's lines */
+  recordConfigFailure(cause: unknown): void {
+    this.configFailure ??= { cause };
+    if (cause instanceof VaultConfigParseError) {
+      getLogger("vaults")
+        .warn`Skipped vault file ${cause.path}, which could not be read or does not parse. Repair it with: swamp vault edit ${cause.vaultId} --type ${cause.vaultType}`;
+    } else {
+      getLogger("vaults").warn`Failed to load vault configs: ${cause}`;
+    }
+  }
+
+  /** a name no file declares is left to the later not-found when all were read */
+  requireLoadedIfConfigsUnread(vaultName: string): void {
+    if (this.configFailure !== undefined) this.requireLoaded(vaultName);
+  }
+
+  /** while a file is unread, the first loaded vault may not be the intended one */
+  implicitVaultRefusal(): VaultUnavailableError | undefined {
+    if (this.configFailure === undefined) return undefined;
+    if (this.getDefaultVaultName() !== undefined) return undefined;
+    return VaultUnavailableError.noImplicitChoice(this.configFailure.cause);
+  }
+
+  implicitUserVaultName(): string | undefined {
+    if (this.implicitVaultRefusal()) return undefined;
+    return this.getDefaultVaultName() ?? this.getUserVaultNames()[0];
+  }
+
   private requireProvider(vaultName: string): VaultProvider {
     const provider = this.providers.get(vaultName);
     if (!provider) {
+      this.requireLoaded(vaultName);
       if (isReservedVaultName(vaultName)) {
         throw new Error(
           `Vault '${vaultName}' is not available. ${
@@ -373,6 +437,7 @@ export class VaultService {
   private requireDeleteProvider(vaultName: string) {
     const provider = this.providers.get(vaultName);
     if (!provider) {
+      this.requireLoaded(vaultName);
       const availableVaults = Array.from(this.providers.keys());
       if (availableVaults.length === 0) {
         throw new Error(
@@ -414,6 +479,20 @@ export class VaultService {
     await authorizeVaultAction(vaultName, "read", "get", secretKey);
   }
 
+  /**
+   * a delivery of a value the existence probe already read: authorized and
+   * audited as a get, with no provider call and no refresh hook
+   */
+  async recordDelivery(
+    vaultName: string,
+    secretKey: string,
+    callerContext: string,
+  ): Promise<void> {
+    await authorizeVaultAction(vaultName, "read", "get", secretKey);
+    this.requireProvider(vaultName);
+    await this.recordAuditEntry("get", vaultName, secretKey, callerContext);
+  }
+
   supportsExistenceCheck(vaultName: string): boolean {
     const provider = this.providers.get(vaultName);
     if (!provider) return false;
@@ -423,6 +502,7 @@ export class VaultService {
   private requireExistenceProvider(vaultName: string) {
     const provider = this.providers.get(vaultName);
     if (!provider) {
+      this.requireLoaded(vaultName);
       const availableVaults = Array.from(this.providers.keys());
       if (availableVaults.length === 0) {
         throw new Error(
@@ -508,6 +588,7 @@ export class VaultService {
   private requireAnnotationProvider(vaultName: string) {
     const provider = this.providers.get(vaultName);
     if (!provider) {
+      this.requireLoaded(vaultName);
       const availableVaults = Array.from(this.providers.keys());
       if (availableVaults.length === 0) {
         throw new Error(
@@ -561,6 +642,7 @@ export class VaultService {
   private requireRefreshHookProvider(vaultName: string) {
     const provider = this.providers.get(vaultName);
     if (!provider) {
+      this.requireLoaded(vaultName);
       const availableVaults = Array.from(this.providers.keys());
       if (availableVaults.length === 0) {
         throw new Error(

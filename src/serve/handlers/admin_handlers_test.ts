@@ -39,7 +39,11 @@ import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import { DefaultDatastorePathResolver } from "../../infrastructure/persistence/default_datastore_path_resolver.ts";
 import { registerManagedConfig } from "../../infrastructure/persistence/paths.ts";
 import { createRepositoryContext } from "../../infrastructure/persistence/repository_factory.ts";
-import { assertPathArrayEquals } from "../../infrastructure/persistence/path_test_helpers.ts";
+import {
+  assertPathArrayEquals,
+  withMockedEnv,
+} from "../../infrastructure/persistence/path_test_helpers.ts";
+import { withMockedFetch } from "@swamp-club/swamp-testing";
 import {
   signalChange,
   type UnscopedChange,
@@ -73,8 +77,12 @@ import {
   handleServeReload,
   handleVaultMigrate,
   handleWorkerLeaseList,
+  handleWorkerList,
+  handleWorkerQueueList,
+  handleWorkerTokenList,
   redactServeOptions,
   serveDatastoreSetupDeps,
+  serveSetupExtensionInput,
 } from "./admin_handlers.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
 import { UserError } from "../../domain/errors.ts";
@@ -353,6 +361,23 @@ Deno.test("redactServeOptions: verifies webhook secrets are not exposed", () => 
   assertEquals(Object.hasOwn(webhooks[0], "secret"), false);
 });
 
+Deno.test("redactServeOptions: shows a source's name, type, workflow and key and nothing else of it", () => {
+  const redacted = redactServeOptions({
+    eventSourcesEnabled: true,
+    eventSources: [{
+      name: "orders",
+      type: "@acme/kafka",
+      config: { password: "zq" },
+      signal: { workflow: "w", key: "k", filter: "zq", payload: { a: "zq" } },
+    }],
+  } as unknown as MergedServeOptions);
+  assertEquals(redacted.eventSources, {
+    enabled: true,
+    sources: [{ name: "orders", type: "@acme/kafka", workflow: "w", key: "k" }],
+  });
+  assertEquals(JSON.stringify(redacted).includes("zq"), false);
+});
+
 Deno.test("redactServeOptions: reports the scheduled-run limit under scheduling", () => {
   const base = {
     port: 9090,
@@ -406,6 +431,32 @@ Deno.test("redactServeOptions: reports the webhook run limit", () => {
       { ...base, maxConcurrentWebhookRuns: 5 } as unknown as MergedServeOptions,
     ).maxConcurrentWebhookRuns,
     5,
+  );
+});
+
+Deno.test("redactServeOptions: reports min-workers, null when unset", () => {
+  const base = {
+    port: 9090,
+    host: "0.0.0.0",
+    authMode: "token",
+    schedule: false,
+    dashboard: false,
+    trustProxy: false,
+    verifyOnEnroll: false,
+    detachRuns: false,
+    hotReload: false,
+    enableInternalApi: false,
+    remoteOnly: true,
+  };
+  assertEquals(
+    redactServeOptions(base as unknown as MergedServeOptions).minWorkers,
+    null,
+  );
+  assertEquals(
+    redactServeOptions(
+      { ...base, minWorkers: 2 } as unknown as MergedServeOptions,
+    ).minWorkers,
+    2,
   );
 });
 
@@ -606,6 +657,7 @@ async function createSyncRepo(dir: string, managedConfig: boolean) {
       approveRequiresExplicitGrant: false,
       signalRequiresExplicitGrant: false,
       tagRequiresExplicitGrant: false,
+      stepsRequireExplicitGrant: false,
     },
   } as ConnectionContext;
   const cleanup = () => repoContext.catalogStore.close();
@@ -751,12 +803,9 @@ Deno.test("handleServeReload: refreshes audit sinks after a local source refresh
     try {
       await writeLocalLockfile(repoDir, {});
       ctx.hotReload = true;
-      ctx.auditEmitter = {
-        replaceSinks: () => {},
-      } as unknown as ConnectionContext["auditEmitter"];
-      ctx.auditSinkRebuilder = () => {
+      ctx.auditSinkReloader = () => {
         rebuilt++;
-        return Promise.resolve([]);
+        return Promise.resolve(0);
       };
       modelRegistry.setSourceRefresher(() =>
         Promise.reject(new Error("local source unavailable"))
@@ -959,6 +1008,60 @@ Deno.test("handleExtensionPull: a version that is not CalVer is refused before a
       assertEquals(frame.error.code, "extension_pull_failed");
       assertStringIncludes(frame.error.message, "YYYY.MM.DD.MICRO");
       assertEquals(reloads, 0);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+Deno.test("handleExtensionPull: a trusted install policy refuses an untrusted extension before downloading", async () => {
+  await withTempDir(async (dir) => {
+    const { repoDir, ctx, cleanup } = await createSyncRepo(dir, false);
+    try {
+      await writeLocalLockfile(repoDir, {});
+      const markerPath = join(repoDir, ".swamp.yaml");
+      await Deno.writeTextFile(
+        markerPath,
+        (await Deno.readTextFile(markerPath)) +
+          "extensionInstallPolicy: trusted\n",
+      );
+      const downloads: string[] = [];
+      const socket = createMockSocket();
+      await withMockedEnv(
+        {
+          HOME: dir,
+          SWAMP_HOME: dir,
+          SWAMP_CONFIG_DIR: join(dir, "config"),
+          SWAMP_CLUB_URL: "https://registry.test",
+          SWAMP_API_KEY: undefined,
+        },
+        () =>
+          withMockedFetch((request) => {
+            if (new URL(request.url).pathname.endsWith("/download")) {
+              downloads.push(request.url);
+            }
+            return Promise.resolve(Response.json({
+              name: "@acme/ext",
+              description: "",
+              latestVersion: "2026.01.01.1",
+            }));
+          }, () =>
+            handleExtensionPull(
+              socket,
+              ctx,
+              "req-pull",
+              { extensionName: "@acme/ext@2026.01.01.1" },
+              new AbortController(),
+              null,
+            )),
+      );
+
+      const frame = JSON.parse(socket.sent[0]);
+      assertStringIncludes(
+        frame.error.message,
+        "swamp extension trust add acme",
+      );
+      assertEquals(downloads, []);
     } finally {
       cleanup();
     }
@@ -1389,7 +1492,7 @@ Deno.test("handleRunDoctor: the fix's run saves stage into a root unit over the 
   assertEquals(settled, ["run-1"]);
 });
 
-Deno.test("handleRunDoctor: fix settles an interrupted row whose renamed workflow's run finished (swamp-club#2917)", async () => {
+Deno.test("handleRunDoctor: fix closes an interrupted row whose renamed workflow's run finished (swamp-club#2917)", async () => {
   await withTempDir(async (dir) => {
     const tracker = new RunTrackerStore(join(dir, "run_tracker.db"));
     try {
@@ -1455,7 +1558,7 @@ Deno.test("handleRunDoctor: fix settles an interrupted row whose renamed workflo
         { fix: true },
         null,
       );
-      assertEquals(tracker.findById(run.id)?.cancelReason, "record_settled");
+      assertEquals(tracker.findById(run.id)?.status, "completed");
     } finally {
       tracker.close();
     }
@@ -1574,7 +1677,9 @@ async function withDoctorTracker(
 
 Deno.test("handleRunDoctor: without recorded heartbeats, a run a live process on this host owns is not orphaned (swamp-club#3059)", async () => {
   await withDoctorTracker(async (tracker) => {
-    const run = runningRecord(Deno.pid, "peer");
+    // another live process: a row under this pid is a predecessor where
+    // start times are unknown (Windows)
+    const run = runningRecord(Deno.ppid, "peer");
     registerLocalRow(tracker, run);
 
     const report = await doctorScan(tracker, [run], [], false);
@@ -1691,12 +1796,13 @@ Deno.test("serveDatastoreSetupDeps: refuses expressions in a client's config ins
     const config of [
       { auth: { clientSecret: "${{ env.AZURE_CLIENT_SECRET }}" } },
       { endpoints: ["https://${{ vault.get(infra, host) }}/api"] },
+      { namespace: "${{ env.TEAM }}" },
     ]
   ) {
     await assertRejects(
       () => deps.resolveConfigExpressions("/unused", config),
       UserError,
-      "does not resolve expressions in the config",
+      "does not resolve expressions in the config or the namespace",
     );
   }
 });
@@ -1961,4 +2067,300 @@ Deno.test("handleServeReload: uses the serve's shared reload options, tagged wit
       cleanup();
     }
   });
+});
+
+const readWorkers = leaseGrant({
+  actions: ["read"],
+  resource: { kind: "access", pattern: "worker" },
+});
+
+async function firstFrame(
+  run: (socket: WebSocket & { sent: string[] }) => Promise<void>,
+): Promise<{ type: string; error?: { code: string; message: string } }> {
+  const socket = createMockSocket();
+  await run(socket);
+  return JSON.parse(socket.sent[0]);
+}
+
+Deno.test("handleWorkerList: read on access:worker lists workers without admin", async () => {
+  const frame = await firstFrame((socket) =>
+    handleWorkerList(
+      socket,
+      leaseListCtx([readWorkers], []),
+      "req-workers",
+      new AbortController(),
+      LEASE_VIEWER,
+    )
+  );
+  assertEquals(frame.type, "worker.list");
+});
+
+Deno.test("handleWorkerList: an access:* admin still lists workers", async () => {
+  const frame = await firstFrame((socket) =>
+    handleWorkerList(
+      socket,
+      leaseListCtx([
+        leaseGrant({
+          actions: ["admin"],
+          resource: { kind: "access", pattern: "*" },
+        }),
+      ], []),
+      "req-workers",
+      new AbortController(),
+      LEASE_VIEWER,
+    )
+  );
+  assertEquals(frame.type, "worker.list");
+});
+
+Deno.test("handleWorkerList: a caller with no grant is refused, naming read on access:worker", async () => {
+  const frame = await firstFrame((socket) =>
+    handleWorkerList(
+      socket,
+      leaseListCtx([leaseGrant({})], []),
+      "req-workers",
+      new AbortController(),
+      LEASE_VIEWER,
+    )
+  );
+  assertEquals(frame.error?.code, "unauthorized");
+  assertStringIncludes(frame.error?.message ?? "", "access:worker");
+});
+
+Deno.test("handleWorkerQueueList, handleWorkerLeaseList and handleWorkerTokenList: read on access:worker is not enough", async () => {
+  const ctx = leaseListCtx([readWorkers], []);
+  const frames = await Promise.all([
+    firstFrame((socket) =>
+      handleWorkerQueueList(
+        socket,
+        ctx,
+        "req-queue",
+        new AbortController(),
+        LEASE_VIEWER,
+      )
+    ),
+    firstFrame((socket) =>
+      handleWorkerLeaseList(
+        socket,
+        ctx,
+        "req-leases",
+        new AbortController(),
+        LEASE_VIEWER,
+        { dispatchIds: ["d-1"] },
+      )
+    ),
+    firstFrame((socket) =>
+      handleWorkerTokenList(
+        socket,
+        ctx,
+        "req-tokens",
+        new AbortController(),
+        LEASE_VIEWER,
+      )
+    ),
+  ]);
+  assertEquals(frames.map((frame) => frame.error?.code), [
+    "unauthorized",
+    "unauthorized",
+    "unauthorized",
+  ]);
+});
+
+const UPDATER: Principal = { kind: "user", id: "viewer" };
+const narrowUpdate = leaseGrant({
+  actions: ["admin"],
+  resource: { kind: "access", pattern: "swamp/extension-update" },
+});
+
+function withGrants(
+  ctx: ConnectionContext,
+  grants: Grant[],
+): ConnectionContext {
+  return {
+    ...ctx,
+    authConfig: { ...ctx.authConfig!, mode: "token" },
+    policySnapshotLoader: {
+      decisionService: new GrantBasedAccessDecisionService(
+        new PolicySnapshot(grants, [], createConditionEvaluator()),
+      ),
+    } as unknown as PolicySnapshotLoader,
+  };
+}
+
+Deno.test("handleExtensionUpdate: admin on access:swamp/extension-update updates without admin on the model kind", async () => {
+  await withTempDir(async (dir) => {
+    const { repoDir, ctx, cleanup } = await createSyncRepo(dir, false);
+    try {
+      await writeLocalLockfile(repoDir, {});
+      const frame = await firstFrame((socket) =>
+        handleExtensionUpdate(
+          socket,
+          withGrants(ctx, [narrowUpdate]),
+          "req-update",
+          { checkOnly: true },
+          new AbortController(),
+          UPDATER,
+        )
+      );
+      assertEquals(frame.type, "extension.update");
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+Deno.test("handleExtensionUpdate: a caller with neither grant is refused", async () => {
+  const frame = await firstFrame((socket) =>
+    handleExtensionUpdate(
+      socket,
+      leaseListCtx([leaseGrant({})], []),
+      "req-update",
+      { checkOnly: true },
+      new AbortController(),
+      UPDATER,
+    )
+  );
+  assertEquals(frame.error?.code, "unauthorized");
+  assertStringIncludes(frame.error?.message ?? "", "admin");
+});
+
+Deno.test("handleExtensionPull and handleExtensionInstall: admin on access:swamp/extension-update adds no extension", async () => {
+  const ctx = leaseListCtx([narrowUpdate], []);
+  const pull = await firstFrame((socket) =>
+    handleExtensionPull(
+      socket,
+      ctx,
+      "req-pull",
+      { extensionName: "@test/ext" },
+      new AbortController(),
+      UPDATER,
+    )
+  );
+  assertEquals(pull.error?.code, "unauthorized");
+  const install = await firstFrame((socket) =>
+    handleExtensionInstall(
+      socket,
+      ctx,
+      "req-install",
+      new AbortController(),
+      UPDATER,
+    )
+  );
+  assertEquals(install.error?.code, "unauthorized");
+});
+
+Deno.test("handleExtensionInstall: without --hot-reload the extension workflows are rescanned and no serveReload is reported", async () => {
+  await withTempDir(async (dir) => {
+    const { repoDir, ctx, cleanup } = await createSyncRepo(dir, false);
+    try {
+      await writeLocalLockfile(repoDir, {});
+      let rescans = 0;
+      ctx.workflowReloader = () => {
+        rescans++;
+        return Promise.resolve(1);
+      };
+      const socket = createMockSocket();
+
+      await handleExtensionInstall(
+        socket,
+        ctx,
+        "req-install",
+        new AbortController(),
+        null,
+      );
+
+      const response = JSON.parse(socket.sent[0]);
+      assertEquals(response.type, "extension.install");
+      assertEquals(rescans, 1);
+      assertEquals("serveReload" in response.payload, false);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+Deno.test("handleExtensionRm: without --hot-reload a failed workflow rescan still answers with the removal", async () => {
+  await withTempDir(async (dir) => {
+    const { repoDir, ctx, cleanup } = await createSyncRepo(dir, false);
+    try {
+      await writeLocalLockfile(repoDir, TEST_EXT_ENTRY);
+      ctx.workflowReloader = () => Promise.reject(new Error("rescan failed"));
+      const socket = createMockSocket();
+
+      await handleExtensionRm(
+        socket,
+        ctx,
+        "req-rm",
+        { extensionName: "@test/ext" },
+        new AbortController(),
+        null,
+      );
+
+      const response = JSON.parse(socket.sent[0]);
+      assertEquals(response.type, "extension.rm");
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+Deno.test("handleExtensionInstall: a --hot-reload serve leaves the workflow rescan to its reloader", async () => {
+  await withTempDir(async (dir) => {
+    const { repoDir, ctx, cleanup } = await createSyncRepo(dir, false);
+    try {
+      await writeLocalLockfile(repoDir, {});
+      let rescans = 0;
+      ctx.workflowReloader = () => {
+        rescans++;
+        return Promise.resolve(1);
+      };
+      ctx.extensionChangeReloader = () =>
+        Promise.resolve({ success: true, reloadedCount: 0, errors: [] });
+      const socket = createMockSocket();
+
+      await handleExtensionInstall(
+        socket,
+        ctx,
+        "req-install",
+        new AbortController(),
+        null,
+      );
+
+      assertEquals(rescans, 0);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+Deno.test("serveSetupExtensionInput: an extension datastore's cache is what setup moves from, so its control plane is carried, with this serve's own heartbeat set aside (swamp-club#5707)", () => {
+  const payload = { type: "@swamp/s3-datastore", config: { bucket: "b" } };
+  const fromBucket = serveSetupExtensionInput(payload, {
+    repoDir: "/repo",
+    repoId: "r",
+    current: {
+      type: "@swamp/s3-datastore",
+      config: { bucket: "old" },
+      datastorePath: "/remote",
+      cachePath: "/cache/r",
+      namespace: "infra",
+    } as CustomDatastoreConfig,
+    instanceId: "self",
+  });
+  assertEquals(fromBucket.outgoingCachePath, "/cache/r");
+  assertEquals(fromBucket.outgoingNamespace, "infra");
+  assertEquals(fromBucket.ownHeartbeatId, "self");
+  const fromFilesystem = serveSetupExtensionInput(payload, {
+    repoDir: "/repo",
+    current: { type: "filesystem", path: "/repo/.swamp" },
+  });
+  assertEquals(fromFilesystem.outgoingCachePath, undefined);
+  const fromNamespacedFilesystem = serveSetupExtensionInput(payload, {
+    repoDir: "/repo",
+    current: { type: "filesystem", path: "/shared", namespace: "infra" },
+  });
+  assertEquals(fromNamespacedFilesystem.outgoingNamespace, "infra");
+  const unresolved = serveSetupExtensionInput(payload, { repoDir: "/repo" });
+  assertEquals(unresolved.outgoingCachePath, undefined);
+  assertEquals(unresolved.outgoingDatastorePath, undefined);
 });

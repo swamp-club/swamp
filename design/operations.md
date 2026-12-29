@@ -29,11 +29,12 @@ something a primitive depends on, move it to `enablers/` and give it an
   entry records the repo id and distinct id of the command that spooled it,
   and the sender sends those, so a sender draining other commands' entries
   never reports them as its own; entries from before that stamp fall back to
-  the sender's. It reads the auth token again before each send, so a login or
-  logout during the linger applies. The sender's own repo id reaches it
-  through its environment, never argv, since it may be an evaluated value. On
-  Windows a command still sends the
-  spool itself at its end, awaited as before: detached processes there are
+  the sender's. A `repoId` written as an expression is never resolved for
+  telemetry, since it can name a secret: its entries carry no repo id. It
+  reads the auth token again before each send, so a login or logout during the
+  linger applies. The sender's own repo id reaches it through its environment,
+  never argv, where other users could read it. On Windows a command still sends
+  the spool itself at its end, awaited as before: detached processes there are
   untested, and switching Windows over needs the live check run on a Windows
   host (`sendTelemetryAtCommandEnd` in `src/cli/telemetry_end_of_command.ts`).
   `swamp serve` runs its own flush loop
@@ -98,7 +99,8 @@ something a primitive depends on, move it to `enablers/` and give it an
   suppress serve's recording. Authentication runs in its own root span,
   `swamp.serve.datastore.authenticate`, which the request span links to and
   whose time it records as `swamp.serve.auth_ms`. A refused or unauthenticated
-  request keeps a root span, as every other HTTP route's does.
+  request keeps a root span, as every other HTTP route's does. An error a span
+  records through `tracer.ts` is masked by the redactors of the runs in progress.
   Application execution metrics opt in separately with
   `OTEL_METRICS_EXPORTER=otlp`; see the
   [remote telemetry contract](enablers/remote-execution-telemetry.md) for native
@@ -109,8 +111,9 @@ something a primitive depends on, move it to `enablers/` and give it an
 - **Self-update**: version check, integrity check, and OS-scheduled autoupdate
   (launchd / systemd / cron), set up interactively or with
   `--setup-auto --cadence`. With `update.restart-daemons` enabled, a
-  background update that installs a new version restarts the running worker
-  and serve daemons in the scheduler's own scope, each draining on SIGTERM.
+  background update that installs a new version restarts the running worker,
+  serve and serve host daemons in the scheduler's own scope, each draining on
+  SIGTERM; launchd kills one still draining after 60 s.
   `src/domain/update/`, `src/infrastructure/update/`.
 - **Issues**: `swamp issue` files redacted bug reports to the swamp-club Lab and
   to GitHub via `gh`. `src/domain/issues/`, `src/libswamp/issues/`,

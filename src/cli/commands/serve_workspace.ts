@@ -29,9 +29,8 @@ export async function createServeWorkspaceCommand(
 ): Promise<AnyCommand> {
   const group: AnyCommand = new Command()
     .name("workspace")
-    .hidden()
     .description(
-      "Create, list, inspect, suspend, resume and remove the workspaces a swamp serve host runs, through requests to its root",
+      "Create, list, inspect, suspend, resume and remove the workspaces a swamp serve host runs, through requests to its root (serve workspaces are a preview feature)",
     )
     .error(unknownCommandErrorHandler)
     .action(groupCommandAction);

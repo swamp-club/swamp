@@ -36,6 +36,11 @@ export interface AccessPrincipal {
    * site that drops it fails closed
    */
   readonly delegation: string | undefined;
+  /**
+   * the agent acting for this principal, whose ceiling narrows every decision;
+   * required so no site can drop it and hand an agent its caller's full rights
+   */
+  readonly agent: string | undefined;
 }
 
 export interface AccessResource {
@@ -70,6 +75,26 @@ export interface AccessDecision {
   readonly impliedBy?: "run" | "write";
   /** the grant's condition needs these fields, so this does not decide yet */
   readonly dependsOn?: readonly string[];
+  /** no grant decided the request; the principal's admin on access:* allows it */
+  readonly adminFallback?: true;
+}
+
+const ADMIN_FALLBACK_RESOURCE: AccessResource = {
+  kind: "access",
+  name: "*",
+  fields: {},
+};
+
+/**
+ * the allow behind a request no grant decides: admin on access:*, decided
+ * through decide() so integration and delegation ceilings still refuse it
+ */
+export function adminFallbackDecision(
+  service: Pick<AccessDecisionService, "decide">,
+  principal: AccessPrincipal,
+): AccessDecision | null {
+  const decision = service.decide(principal, "admin", ADMIN_FALLBACK_RESOURCE);
+  return decision?.effect === "allow" ? decision : null;
 }
 
 export interface AccessDecisionService {

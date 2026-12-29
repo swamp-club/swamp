@@ -35,6 +35,8 @@ import {
   observeExecutionWork,
 } from "../domain/remote/observability.ts";
 import { isAbsolute, join, normalize, resolve } from "@std/path";
+import { grantCreator } from "../domain/models/access/grant_model.ts";
+import { isGrantModelType } from "../domain/models/control_plane_types.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import { ExecutionOutputNames } from "../domain/models/execution_output_names.ts";
 import {
@@ -47,8 +49,22 @@ import type { WrittenVersion } from "../domain/datastore/datastore_sync_service.
 import {
   createFileWriterFactory,
   createResourceWriter,
+  referencedChecksum,
   repoResourceSizePolicy,
+  STAMP_CONTENT_REF,
+  stampsContentRef,
 } from "../domain/models/data_writer.ts";
+import type { MethodExecutionEvent } from "../domain/models/method_events.ts";
+import {
+  ContentRefError,
+  isContentRef,
+  logicalSizeOf,
+  parseContentRef,
+  type ResolvedLog,
+  serializeContentRef,
+} from "../domain/data/log_content_ref.ts";
+import { CONTENT_REF_STAMPED } from "../domain/remote/protocol.ts";
+import { SHELL_MODEL_TYPE } from "../domain/models/command/shell/shell_model.ts";
 import {
   describeByteCount,
   ResourceSizePolicy,
@@ -68,6 +84,7 @@ import {
   withSpan,
 } from "../infrastructure/tracing/mod.ts";
 import type { UnifiedDataRepository } from "../domain/data/repositories.ts";
+import { resolveIfReferenced } from "../domain/data/resolved_content.ts";
 import {
   DispatchSecretLoads,
   type DispatchSecretLoadsAudit,
@@ -79,11 +96,20 @@ import {
   QueryDataParamsSchema,
   type ReadOutputParams,
   ReadOutputParamsSchema,
+  SOURCE_CONFIG_PATH,
   WORKER_OUTPUTS_PATH,
   WORKER_QUERY_PATH,
+  WRITE_OPEN_FROM_HEADER,
+  WRITE_SEQ_HEADER,
 } from "../domain/remote/protocol.ts";
+import {
+  DispatchWrites,
+  WriteOutcomeUnknownError,
+  type WriteReply,
+} from "./dispatch_writes.ts";
 import { readBodyWithLimit } from "./webhook.ts";
 import { sanitizeRpcError } from "./capability_service.ts";
+import type { SourceRun, SourceRuns } from "./source_runs.ts";
 
 const logger = getSwampLogger(["serve", "data-plane"]);
 
@@ -97,6 +123,8 @@ export interface DataPlaneOptions {
   };
   dispatches: DispatchRegistry;
   bundles: BundleRegistry;
+  /** absent, no source credential opens anything */
+  sourceRuns?: Pick<SourceRuns, "forCredential">;
   onFirstWrite?: (dispatch: ActiveDispatch) => Promise<void>;
   createVaultService?: () => Promise<VaultService>;
   /**
@@ -123,6 +151,31 @@ interface WriterSession {
   writer: DataWriter;
   workerName: string;
   dispatchId: string;
+  warnings: WriteWarnings;
+}
+
+/** the worker raises these itself: a served writer has no run to report to */
+class WriteWarnings {
+  readonly #specChanges: string[] = [];
+  readonly #vaultValues: string[] = [];
+  readonly onEvent = (event: MethodExecutionEvent): void => {
+    if (event.type === "data_spec_change_warning") {
+      this.#specChanges.push(event.message);
+    } else if (event.type === "vault_value_stored_warning") {
+      this.#vaultValues.push(event.message);
+    }
+  };
+  reply(body: Record<string, unknown>): Record<string, unknown> {
+    return {
+      ...body,
+      ...(this.#specChanges.length > 0
+        ? { specChangeWarnings: [...this.#specChanges] }
+        : {}),
+      ...(this.#vaultValues.length > 0
+        ? { vaultValueWarnings: [...this.#vaultValues] }
+        : {}),
+    };
+  }
 }
 
 function json(body: unknown, status = 200): Response {
@@ -136,8 +189,60 @@ function json(body: unknown, status = 200): Response {
 // runs a little past the resource's own serialized length
 const RESOURCE_BODY_ENVELOPE_BYTES = 64 * 1024;
 
+function contentRefStatus(error: ContentRefError): number {
+  switch (error.reason) {
+    case "missing":
+      return 404;
+    case "cross-model":
+    case "sensitive":
+      return 403;
+    default:
+      return 409;
+  }
+}
+
+function bearerOf(req: Request): string | null {
+  const header = req.headers.get("authorization");
+  return header !== null && header.startsWith("Bearer ")
+    ? header.slice("Bearer ".length)
+    : null;
+}
+
 function errorResponse(status: number, message: string): Response {
   return json({ error: message }, status);
+}
+
+async function replyOf(response: Response): Promise<WriteReply> {
+  return {
+    status: response.status,
+    body: response.body === null ? null : await response.text(),
+  };
+}
+
+function responseOf(reply: WriteReply): Response {
+  return new Response(reply.body, {
+    status: reply.status,
+    headers: reply.body === null ? {} : { "content-type": "application/json" },
+  });
+}
+
+/** undefined for a worker that numbers none of its writes */
+function writeNumberOf(
+  req: Request,
+): { seq: number; openFrom: number } | undefined {
+  const seq = req.headers.get(WRITE_SEQ_HEADER);
+  const openFrom = req.headers.get(WRITE_OPEN_FROM_HEADER);
+  if (seq === null && openFrom === null) return undefined;
+  const read = (value: string | null) => {
+    const number = value !== null && /^[1-9][0-9]{0,15}$/.test(value)
+      ? Number(value)
+      : NaN;
+    if (!Number.isSafeInteger(number)) {
+      throw new DataPlaneError(400, "Invalid write number");
+    }
+    return number;
+  };
+  return { seq: read(seq), openFrom: read(openFrom) };
 }
 
 /**
@@ -235,6 +340,7 @@ function handleToJson(handle: DataHandle): Record<string, unknown> {
     kind: handle.kind,
     version: handle.version,
     size: handle.size,
+    ...(handle.sha256 !== undefined ? { sha256: handle.sha256 } : {}),
     tags: handle.tags,
   };
 }
@@ -259,6 +365,7 @@ export class DataPlane {
   readonly #writtenByDispatch = new Map<string, WrittenVersion[]>();
   /** shared by a dispatch's writers */
   readonly #outputNamesByDispatch = new Map<string, ExecutionOutputNames>();
+  readonly #writesByDispatch = new Map<string, DispatchWrites>();
   readonly #inFlight = new Map<
     string,
     { count: number; idle: PromiseWithResolvers<void> }
@@ -304,6 +411,41 @@ export class DataPlane {
     this.#dispatchesWithWrites.delete(dispatchId);
     this.#writtenByDispatch.delete(dispatchId);
     this.#outputNamesByDispatch.delete(dispatchId);
+    this.#writesByDispatch.delete(dispatchId);
+  }
+
+  #writesOf(dispatch: ActiveDispatch): DispatchWrites {
+    const held = this.#writesByDispatch.get(dispatch.dispatchId);
+    if (held !== undefined) return held;
+    // a request that read its body while its dispatch ended must not run
+    this.#activeDispatch(dispatch.workerName, dispatch.dispatchId);
+    const writes = new DispatchWrites();
+    this.#writesByDispatch.set(dispatch.dispatchId, writes);
+    return writes;
+  }
+
+  /** call with the request's body already read; see DispatchWrites.run */
+  async #once(
+    req: Request,
+    dispatch: ActiveDispatch,
+    write: () => Promise<Response>,
+  ): Promise<Response> {
+    const number = writeNumberOf(req);
+    if (number === undefined) return await write();
+    try {
+      return responseOf(
+        await this.#writesOf(dispatch).run(
+          number.seq,
+          number.openFrom,
+          async () => await replyOf(await write()),
+        ),
+      );
+    } catch (error) {
+      if (error instanceof WriteOutcomeUnknownError) {
+        throw new DataPlaneError(409, error.message);
+      }
+      throw error;
+    }
   }
 
   #outputNames(dispatch: ActiveDispatch): ExecutionOutputNames {
@@ -399,6 +541,26 @@ export class DataPlane {
     const segments = url.pathname.split("/").filter((s) => s.length > 0);
     const [root] = segments;
 
+    // First, and with every other route refused, so a source's credential
+    // never reaches a dispatch's data
+    const sourceRun = this.#sourceRun(req);
+    if (sourceRun !== undefined) {
+      return await withSpan(
+        "swamp.serve.data_plane",
+        {
+          "swamp.data_plane.operation": dataPlaneOperation(
+            req.method,
+            segments,
+          ),
+        },
+        async (span) => {
+          const response = await this.#handleSource(req, segments, sourceRun);
+          span.setAttribute("http.response.status_code", response.status);
+          return response;
+        },
+      );
+    }
+
     // The protected secret route authenticates the dispatch credential
     // itself, with no sole-dispatch fallback, and needs no unit of work.
     if (isDispatchSecretsRoute(segments)) {
@@ -462,16 +624,45 @@ export class DataPlane {
     }
   }
 
+  #sourceRun(req: Request): SourceRun | undefined {
+    const credential = bearerOf(req);
+    return credential === null
+      ? undefined
+      : this.#options.sourceRuns?.forCredential(credential);
+  }
+
+  async #handleSource(
+    req: Request,
+    segments: string[],
+    run: SourceRun,
+  ): Promise<Response> {
+    if (segments[0] === "bundle" && segments[1] === run.bundleFingerprint) {
+      return await this.#handleBundle(req, segments);
+    }
+    if (
+      req.method === "POST" && `/${segments.join("/")}` === SOURCE_CONFIG_PATH
+    ) {
+      return new Response(JSON.stringify(run.config), {
+        headers: {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+        },
+      });
+    }
+    return errorResponse(
+      403,
+      "An event source's credential opens only its own bundle and config",
+    );
+  }
+
   #authenticate(
     req: Request,
   ): { workerName: string; dispatchId?: string } | null {
-    const header = req.headers.get("authorization");
-    if (header === null || !header.startsWith("Bearer ")) {
+    const credential = bearerOf(req);
+    if (credential === null) {
       return null;
     }
-    const result = this.#options.sessions.verify(
-      header.slice("Bearer ".length),
-    );
+    const result = this.#options.sessions.verify(credential);
     if (result === null) return null;
     return { workerName: result.workerId, dispatchId: result.dispatchId };
   }
@@ -635,8 +826,20 @@ export class DataPlane {
           segments[2],
           segments[3],
           workerName,
+          dispatchId,
         );
       }
+    }
+    if (
+      segments[1] === "writers" && segments.length === 3 &&
+      (req.method === "GET" || req.method === "DELETE")
+    ) {
+      return await this.#upload(
+        req.method,
+        segments[2],
+        workerName,
+        dispatchId,
+      );
     }
     return errorResponse(404, "Unknown data-plane route");
   }
@@ -801,24 +1004,56 @@ export class DataPlane {
     );
     if (data === null) return notFound();
 
-    // A (dataId, version) pair is immutable forever — a strong ETag lets the
-    // worker (and any intermediary) cache it unconditionally.
-    const etag = `"${data.id}-v${data.version}"`;
+    // resolved and checked before any header, so a gone result is a status,
+    // never a truncated body
+    let resolved: ResolvedLog | undefined;
+    if (isContentRef(data.tags)) {
+      const stored = await repo.getStoredContent(
+        type,
+        modelId,
+        dataName,
+        version,
+      );
+      if (stored === null) return notFound();
+      try {
+        resolved = await resolveIfReferenced(
+          { type, modelId, dataName, version },
+          data.tags,
+          stored,
+          repo,
+        );
+      } catch (error) {
+        if (error instanceof ContentRefError) {
+          return errorResponse(contentRefStatus(error), error.message);
+        }
+        throw error;
+      }
+    }
+
+    // the -r1 suffix keeps a cache filled with the stored pointer from
+    // answering for a resolved body
+    const etag = resolved
+      ? `"${data.id}-v${data.version}-r1"`
+      : `"${data.id}-v${data.version}"`;
     if (req.headers.get("if-none-match") === etag) {
       return new Response(null, { status: 304, headers: { etag } });
     }
 
+    const headers = new Headers({
+      "content-type": data.contentType,
+      etag,
+      "cache-control": "immutable, max-age=31536000",
+    });
+    if (resolved) {
+      headers.set("content-length", String(logicalSizeOf(data)));
+      return new Response(resolved.stream(), { headers });
+    }
     const stream = repo.stream(
       type,
       modelId,
       dataName,
       version,
     );
-    const headers = new Headers({
-      "content-type": data.contentType,
-      etag,
-      "cache-control": "immutable, max-age=31536000",
-    });
     if (data.size !== undefined) {
       headers.set("content-length", String(data.size));
     }
@@ -862,10 +1097,33 @@ export class DataPlane {
       data?: Record<string, unknown>;
       overrides?: unknown;
     };
+    return await this.#once(
+      req,
+      dispatch,
+      () => this.#saveResource(dispatch, body, workerName, dispatchId),
+    );
+  }
+
+  async #saveResource(
+    dispatch: ActiveDispatch,
+    body: {
+      specName?: string;
+      name?: string;
+      data?: Record<string, unknown>;
+      overrides?: unknown;
+    },
+    workerName: string,
+    dispatchId?: string,
+  ): Promise<Response> {
     const { specName, name, data } = body;
     if (!specName || !name || data === undefined) {
       return errorResponse(400, "Expected { specName, name, data }");
     }
+    // Only serve knows the authenticated initiator, including for older workers.
+    const resource = dispatch.methodName === "create" &&
+        isGrantModelType(dispatch.modelType.normalized)
+      ? { ...data, createdBy: grantCreator(dispatch.initiatedBy) }
+      : data;
     // Validated before the lease is marked: a refused body writes nothing.
     const overrides = parseOverrides(
       ResourceWriteOverridesSchema,
@@ -876,6 +1134,7 @@ export class DataPlane {
     }
 
     const repo = this.#repoForWorker(workerName, dispatchId);
+    const warnings = new WriteWarnings();
     const { writeResource } = createResourceWriter(
       repo,
       dispatch.modelType,
@@ -888,13 +1147,14 @@ export class DataPlane {
       dispatch.definitionName,
       await this.#vault(),
       dispatch.methodName,
-      undefined,
+      warnings.onEvent,
       dispatch.redactor,
       false,
       Deno.build.os,
       this.#outputNames(dispatch),
       undefined,
       repoResourceSizePolicy(repo),
+      dispatch.readValueWarned ??= new Set(),
     );
     // Mark the lease BEFORE persisting: a lease may over-report writes
     // (safe, conservative) but must never under-report them.
@@ -909,7 +1169,7 @@ export class DataPlane {
           const saved = await writeResource(
             specName,
             name,
-            data,
+            resource,
             overrides.value,
           );
           span.setAttributes({
@@ -931,7 +1191,18 @@ export class DataPlane {
     } finally {
       done();
     }
-    return json(handleToJson(handle));
+    // a worker's log can reference only a result whose checksum it was told
+    const sha256 = await referencedChecksum(
+      repo,
+      dispatch.modelType,
+      dispatch.modelId,
+      handle,
+    );
+    return json(
+      warnings.reply(
+        handleToJson(sha256 === undefined ? handle : { ...handle, sha256 }),
+      ),
+    );
   }
 
   async #deleteResource(
@@ -941,25 +1212,28 @@ export class DataPlane {
   ): Promise<Response> {
     const dispatch = this.#activeDispatch(workerName, dispatchId);
     const body = await req.json() as { name?: string };
-    if (!body.name) {
+    const { name } = body;
+    if (!name) {
       return errorResponse(400, "Expected { name }");
     }
 
-    await this.#recordWrite(dispatch);
-    try {
-      const repo = this.#repoForWorker(workerName, dispatchId);
-      await repo.delete(
-        dispatch.modelType,
-        dispatch.modelId,
-        body.name,
-      );
-    } catch (error) {
-      throw new DataPlaneError(
-        400,
-        error instanceof Error ? error.message : String(error),
-      );
-    }
-    return new Response(null, { status: 204 });
+    return await this.#once(req, dispatch, async () => {
+      await this.#recordWrite(dispatch);
+      try {
+        const repo = this.#repoForWorker(workerName, dispatchId);
+        await repo.delete(
+          dispatch.modelType,
+          dispatch.modelId,
+          name,
+        );
+      } catch (error) {
+        throw new DataPlaneError(
+          400,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      return new Response(null, { status: 204 });
+    });
   }
 
   async #openWriter(
@@ -972,7 +1246,29 @@ export class DataPlane {
       specName?: string;
       name?: string;
       overrides?: unknown;
+      contentRef?: unknown;
     };
+    return await this.#once(
+      req,
+      dispatch,
+      () =>
+        Promise.resolve(
+          this.#createWriter(dispatch, body, workerName, dispatchId),
+        ),
+    );
+  }
+
+  #createWriter(
+    dispatch: ActiveDispatch,
+    body: {
+      specName?: string;
+      name?: string;
+      overrides?: unknown;
+      contentRef?: unknown;
+    },
+    workerName: string,
+    dispatchId?: string,
+  ): Response {
     if (!body.specName || !body.name) {
       return errorResponse(400, "Expected { specName, name }");
     }
@@ -980,8 +1276,38 @@ export class DataPlane {
     if (!overrides.ok) {
       return errorResponse(400, overrides.error);
     }
+    let contentRef: string | undefined;
+    if (body.contentRef !== undefined) {
+      const refused = (why: string) =>
+        errorResponse(400, `Refused the log's content reference: ${why}`);
+      if (typeof body.contentRef !== "string") {
+        return refused("it is not a string");
+      }
+      let ref;
+      try {
+        ref = parseContentRef(body.contentRef);
+      } catch (error) {
+        if (error instanceof ContentRefError) return refused(error.message);
+        throw error;
+      }
+      // only a shell log may hold one, so retention reads no other type's tags
+      if (!dispatch.modelType.equals(SHELL_MODEL_TYPE)) {
+        return refused(
+          `only ${SHELL_MODEL_TYPE.normalized} logs reference their result`,
+        );
+      }
+      // a worker stamps only its own behavior's logs, with its own data
+      if (
+        ref.modelType !== dispatch.modelType.normalized ||
+        ref.modelId !== dispatch.modelId
+      ) {
+        return refused("it names another behavior's data");
+      }
+      contentRef = serializeContentRef(ref);
+    }
 
     const repo = this.#repoForWorker(workerName, dispatchId);
+    const warnings = new WriteWarnings();
     const { createFileWriter } = createFileWriterFactory(
       repo,
       dispatch.modelType,
@@ -989,7 +1315,7 @@ export class DataPlane {
       dispatch.modelDef.files ?? {},
       dispatch.tagOverrides,
       dispatch.dataOutputOverrides,
-      undefined,
+      { onEvent: warnings.onEvent },
       dispatch.definitionTags,
       dispatch.runtimeTags,
       dispatch.definitionName,
@@ -1008,13 +1334,23 @@ export class DataPlane {
         error instanceof Error ? error.message : String(error),
       );
     }
+    let stamped = false;
+    if (contentRef !== undefined && stampsContentRef(writer)) {
+      writer[STAMP_CONTENT_REF](contentRef);
+      stamped = true;
+    }
     const writerId = crypto.randomUUID();
     this.#writers.set(writerId, {
       writer,
       workerName,
       dispatchId: dispatch.dispatchId,
+      warnings,
     });
-    return json({ writerId, dataId: writer.dataId });
+    return json({
+      writerId,
+      dataId: writer.dataId,
+      ...(stamped ? { contentRef: CONTENT_REF_STAMPED } : {}),
+    });
   }
 
   async #writerAction(
@@ -1022,19 +1358,22 @@ export class DataPlane {
     writerId: string,
     action: string,
     workerName: string,
+    dispatchId?: string,
   ): Promise<Response> {
-    const session = this.#writers.get(writerId);
-    if (!session || session.workerName !== workerName) {
-      return errorResponse(404, `Unknown writer '${writerId}'`);
+    if (action === "content") {
+      return await this.#receiveContent(req, writerId, workerName);
     }
-    const dispatch = this.#activeDispatch(workerName, session.dispatchId);
-    if (dispatch.dispatchId !== session.dispatchId) {
-      return errorResponse(409, "Writer belongs to a finished dispatch");
+    if (action !== "line" && action !== "finalize") {
+      return errorResponse(404, `Unknown writer action '${action}'`);
     }
-
-    switch (action) {
-      case "line": {
-        const text = await req.text();
+    // a repeated finalize finds its writer gone, but its number is still known
+    const dispatch = writeNumberOf(req) === undefined
+      ? this.#writerSession(writerId, workerName).dispatch
+      : this.#activeDispatch(workerName, dispatchId);
+    const text = await req.text();
+    return await this.#once(req, dispatch, async () => {
+      const session = this.#writerSession(writerId, workerName);
+      if (action === "line") {
         const lines = text.split("\n");
         if (lines.length > 0 && lines[lines.length - 1] === "") {
           lines.pop();
@@ -1042,48 +1381,115 @@ export class DataPlane {
         if (lines.length === 0) {
           return json({ ok: true });
         }
-        await this.#recordWrite(dispatch);
+        await this.#recordWrite(session.dispatch);
         for (const line of lines) {
           await session.writer.writeLine(line);
         }
         return json({ ok: true });
       }
-      case "content": {
-        const body = req.body ?? ReadableStream.from<Uint8Array>([]);
-        await this.#recordWrite(dispatch);
-        const done = this.#beginWrite(dispatch);
-        try {
-          const handle = await withSpan(
-            "swamp.serve.data_plane.persist",
-            {},
-            () => session.writer.writeStream(body),
-          );
-          this.#recordVersion(dispatch, handle);
-          this.#writers.delete(writerId);
-          return json(handleToJson(handle));
-        } finally {
-          done();
-        }
-      }
-      case "finalize": {
-        await this.#recordWrite(dispatch);
-        const done = this.#beginWrite(dispatch);
-        try {
-          const handle = await withSpan(
-            "swamp.serve.data_plane.persist",
-            {},
-            () => session.writer.finalize(),
-          );
-          this.#recordVersion(dispatch, handle);
-          this.#writers.delete(writerId);
-          return json(handleToJson(handle));
-        } finally {
-          done();
-        }
-      }
-      default:
-        return errorResponse(404, `Unknown writer action '${action}'`);
+      return await this.#finishFile(
+        session,
+        writerId,
+        () => session.writer.finalize(),
+      );
+    });
+  }
+
+  #writerSession(
+    writerId: string,
+    workerName: string,
+  ): WriterSession & { dispatch: ActiveDispatch } {
+    const session = this.#writers.get(writerId);
+    if (!session || session.workerName !== workerName) {
+      throw new DataPlaneError(404, `Unknown writer '${writerId}'`);
     }
+    return {
+      ...session,
+      dispatch: this.#activeDispatch(workerName, session.dispatchId),
+    };
+  }
+
+  async #finishFile(
+    session: WriterSession & { dispatch: ActiveDispatch },
+    writerId: string,
+    finish: () => Promise<DataHandle>,
+  ): Promise<Response> {
+    const { dispatch } = session;
+    await this.#recordWrite(dispatch);
+    const done = this.#beginWrite(dispatch);
+    try {
+      const handle = await withSpan(
+        "swamp.serve.data_plane.persist",
+        {},
+        finish,
+      );
+      this.#recordVersion(dispatch, handle);
+      this.#writers.delete(writerId);
+      return json(session.warnings.reply(handleToJson(handle)));
+    } finally {
+      done();
+    }
+  }
+
+  async #receiveContent(
+    req: Request,
+    writerId: string,
+    workerName: string,
+  ): Promise<Response> {
+    const session = this.#writerSession(writerId, workerName);
+    const upload = this.#writesOf(session.dispatch).beginUpload(writerId);
+    if (upload === undefined) {
+      return errorResponse(
+        409,
+        `Writer '${writerId}' already took its content`,
+      );
+    }
+    const body = upload.body(req.body ?? ReadableStream.from<Uint8Array>([]));
+    try {
+      const reply = await replyOf(
+        await this.#finishFile(
+          session,
+          writerId,
+          () => session.writer.writeStream(body),
+        ),
+      );
+      upload.settle({ reply });
+      return responseOf(reply);
+    } catch (error) {
+      // serve's log has the reason; the worker is told only that it failed
+      upload.settle({ error: "Serve could not save the file" });
+      throw error;
+    }
+  }
+
+  /** how far a file's upload got, or on DELETE its end if it is unfinished */
+  async #upload(
+    method: "GET" | "DELETE",
+    writerId: string,
+    workerName: string,
+    dispatchId?: string,
+  ): Promise<Response> {
+    const dispatch = this.#activeDispatch(workerName, dispatchId);
+    const writes = this.#writesOf(dispatch);
+    const upload = writes.upload(writerId);
+    if (upload !== undefined) {
+      if (method === "GET") return json(upload.state());
+      const ended = await upload.discard();
+      this.#writers.delete(writerId);
+      return json(ended);
+    }
+    const session = this.#writerSession(writerId, workerName);
+    if (session.dispatchId !== dispatch.dispatchId) {
+      return errorResponse(404, `Unknown writer '${writerId}'`);
+    }
+    if (method === "DELETE") {
+      // takes the writer's one upload, so a late original saves nothing
+      writes.beginUpload(writerId)?.settle({
+        error: "The upload never arrived",
+      });
+      this.#writers.delete(writerId);
+    }
+    return json({ state: "unknown", receivedBytes: 0 });
   }
 
   async #handleBundle(req: Request, segments: string[]): Promise<Response> {
@@ -1242,11 +1648,16 @@ export function dataPlaneOperation(
   if (method === "POST" && segments.length === 2) {
     if (kind === "query") return "query_data";
     if (kind === "outputs") return "read_output_list";
+    if (kind === "source-config") return "read_source_config";
   }
   if (method === "GET" && segments.length === 5) return "read";
   if (kind === "resource") {
     if (method === "POST") return "write_resource";
     if (method === "DELETE") return "delete_resource";
+  }
+  if (kind === "writers" && segments.length === 3) {
+    if (method === "GET") return "upload_state";
+    if (method === "DELETE") return "discard_upload";
   }
   if (method === "POST" && kind === "writers") {
     if (segments.length === 2) return "open_writer";

@@ -52,6 +52,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { AccessTokenRevokeResponse } from "../../serve/protocol.ts";
+import { AccessTokenRevokeReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -82,6 +83,7 @@ export const accessTokenRevokeCommand = withRemoteOptions(
     const response = await requestServerResponse<AccessTokenRevokeResponse>(
       { server, token },
       { type: "access.token.revoke", payload: { name } },
+      AccessTokenRevokeReplySchema,
     );
     renderServerTokenRevoke(
       response.data as unknown as ServerTokenRevokeData,

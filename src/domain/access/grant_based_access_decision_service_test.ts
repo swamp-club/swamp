@@ -74,6 +74,7 @@ function makePrincipal(
     groups,
     client: undefined,
     delegation: undefined,
+    agent: undefined,
   };
 }
 
@@ -1467,6 +1468,7 @@ function makeServicePrincipal(id: string): AccessPrincipal {
     groups: [],
     client: undefined,
     delegation: undefined,
+    agent: undefined,
   };
 }
 
@@ -1555,6 +1557,7 @@ Deno.test("decide: user and worker principals get no service default", () => {
         groups: [],
         client: undefined,
         delegation: undefined,
+        agent: undefined,
       },
       "run",
       makeResource(),
@@ -2565,6 +2568,7 @@ Deno.test("decide: a service principal gets no signal from the trigger default",
     groups: [],
     client: undefined,
     delegation: undefined,
+    agent: undefined,
   };
   assertEquals(
     service.decide(principal, "run", makeResource())?.effect,
@@ -2877,6 +2881,7 @@ const ALICE: AccessPrincipal = {
   groups: [],
   client: undefined,
   delegation: undefined,
+  agent: undefined,
 };
 const WORKFLOW: AccessResource = {
   kind: "workflow",
@@ -3063,4 +3068,232 @@ Deno.test("explain: an unconditional allow comes before an allow depending on th
     { ...WORKFLOW, pending: ["run"] },
   );
   assertEquals(decisions.map((d) => d.dependsOn), [undefined, ["run"]]);
+});
+
+function rememberedService(
+  grants: Grant[],
+  remembered: { collectives: string[]; groups: string[] } | undefined,
+): GrantBasedAccessDecisionService {
+  return new GrantBasedAccessDecisionService(
+    new PolicySnapshot(grants, [], celEvaluator),
+    { rememberedMemberships: () => remembered },
+  );
+}
+
+Deno.test("decide: a remembered collective applies its deny", () => {
+  const allow = makeGrant({ actions: ["read"] });
+  const deny = makeGrant({
+    subject: { kind: "collective", name: "acme" },
+    effect: "deny",
+    actions: ["read"],
+  });
+  const service = rememberedService([allow, deny], {
+    collectives: ["acme"],
+    groups: [],
+  });
+  const result = service.decide(makePrincipal("adam"), "read", makeResource());
+  assertEquals(result?.effect, "deny");
+  assertEquals(result?.grantId, deny.id);
+});
+
+Deno.test("decide: a remembered IdP group applies its deny", () => {
+  const allow = makeGrant({ actions: ["read"] });
+  const deny = makeGrant({
+    subject: { kind: "idp-group", name: "approvers" },
+    effect: "deny",
+    actions: ["read"],
+  });
+  const service = rememberedService([allow, deny], {
+    collectives: [],
+    groups: ["approvers"],
+  });
+  assertEquals(
+    service.decide(makePrincipal("adam"), "read", makeResource())?.grantId,
+    deny.id,
+  );
+});
+
+Deno.test("decide: a remembered collective never allows", () => {
+  const allow = makeGrant({
+    subject: { kind: "collective", name: "acme" },
+    actions: ["read", "admin"],
+  });
+  const service = rememberedService([allow], {
+    collectives: ["acme"],
+    groups: ["g"],
+  });
+  assertEquals(
+    service.decide(makePrincipal("adam"), "read", makeResource()),
+    null,
+  );
+  assertEquals(
+    service.decide(makePrincipal("adam"), "admin", {
+      kind: "access",
+      name: "*",
+      fields: {},
+    }),
+    null,
+  );
+  assertEquals(
+    service.explain(makePrincipal("adam"), "read", makeResource()),
+    [],
+  );
+  assertEquals(
+    service.hasAnyGrantForKind(makePrincipal("adam"), "read", "workflow"),
+    false,
+  );
+});
+
+Deno.test("decide: a collective the principal holds live still allows beside remembered ones", () => {
+  const allow = makeGrant({
+    subject: { kind: "collective", name: "acme" },
+    actions: ["read"],
+  });
+  const service = rememberedService([allow], {
+    collectives: ["acme"],
+    groups: [],
+  });
+  assertEquals(
+    service.decide(makePrincipal("adam", ["acme"]), "read", makeResource())
+      ?.grantId,
+    allow.id,
+  );
+});
+
+Deno.test("explain: lists a deny reached through a remembered collective", () => {
+  const deny = makeGrant({
+    subject: { kind: "collective", name: "acme" },
+    effect: "deny",
+    actions: ["read"],
+  });
+  const service = rememberedService([deny], {
+    collectives: ["acme"],
+    groups: [],
+  });
+  assertEquals(
+    service.explain(makePrincipal("adam"), "read", makeResource()).map((d) =>
+      d.grantId
+    ),
+    [deny.id],
+  );
+});
+
+Deno.test("decideAll: a remembered collective's kind-wide deny refuses", () => {
+  const allow = makeGrant({ actions: ["read"] });
+  const deny = makeGrant({
+    subject: { kind: "collective", name: "acme" },
+    effect: "deny",
+    actions: ["read"],
+  });
+  const service = rememberedService([allow, deny], {
+    collectives: ["acme"],
+    groups: [],
+  });
+  assertEquals(
+    service.decideAll(makePrincipal("adam"), "read", "workflow")?.grantId,
+    deny.id,
+  );
+});
+
+Deno.test("readAccessFingerprint: changes when remembered memberships change", () => {
+  const deny = makeGrant({
+    subject: { kind: "collective", name: "acme" },
+    effect: "deny",
+    actions: ["read"],
+  });
+  const held: {
+    remembered?: { collectives: string[]; groups: string[] };
+  } = {};
+  const service = new GrantBasedAccessDecisionService(
+    new PolicySnapshot([deny], [], celEvaluator),
+    { rememberedMemberships: () => held.remembered },
+  );
+  const before = service.readAccessFingerprint(makePrincipal("adam"), []);
+  held.remembered = { collectives: ["acme"], groups: [] };
+  const after = service.readAccessFingerprint(makePrincipal("adam"), []);
+  assertEquals(before === after, false);
+});
+
+const ADMIN_ON_ACCESS = makeGrant({
+  actions: ["admin"],
+  resource: { kind: "access", pattern: "*" },
+});
+
+Deno.test("explain: reports the admin fallback when no grant decides and the principal holds admin on access:*", () => {
+  const service = new GrantBasedAccessDecisionService(
+    new PolicySnapshot([ADMIN_ON_ACCESS], [], celEvaluator),
+  );
+  const decisions = service.explain(
+    makePrincipal("adam"),
+    "run",
+    makeResource(),
+  );
+  assertEquals(decisions.length, 1);
+  assertEquals(decisions[0].effect, "allow");
+  assertEquals(decisions[0].grantId, ADMIN_ON_ACCESS.id);
+  assertEquals(decisions[0].adminFallback, true);
+  assertEquals(
+    service.decide(makePrincipal("adam"), "run", makeResource()),
+    null,
+  );
+});
+
+Deno.test("explain: a deny beats the admin fallback", () => {
+  const deny = makeGrant({ effect: "deny", actions: ["run"] });
+  const service = new GrantBasedAccessDecisionService(
+    new PolicySnapshot([ADMIN_ON_ACCESS, deny], [], celEvaluator),
+  );
+  const decisions = service.explain(
+    makePrincipal("adam"),
+    "run",
+    makeResource(),
+  );
+  assertEquals(decisions.map((d) => [d.grantId, d.effect]), [[
+    deny.id,
+    "deny",
+  ]]);
+  assertEquals(decisions[0].adminFallback, undefined);
+});
+
+Deno.test("explain: a matching allow is reported as itself, not as the admin fallback", () => {
+  const allow = makeGrant({ actions: ["run"] });
+  const service = new GrantBasedAccessDecisionService(
+    new PolicySnapshot([ADMIN_ON_ACCESS, allow], [], celEvaluator),
+  );
+  const decisions = service.explain(
+    makePrincipal("adam"),
+    "run",
+    makeResource(),
+  );
+  assertEquals(decisions.map((d) => d.grantId), [allow.id]);
+  assertEquals(decisions[0].adminFallback, undefined);
+});
+
+Deno.test("explain: no admin fallback without admin on access:*", () => {
+  const narrow = makeGrant({
+    actions: ["admin"],
+    resource: { kind: "access", pattern: "swamp/app-approval" },
+  });
+  const service = new GrantBasedAccessDecisionService(
+    new PolicySnapshot([narrow], [], celEvaluator),
+  );
+  assertEquals(
+    service.explain(makePrincipal("adam"), "run", makeResource()),
+    [],
+  );
+});
+
+Deno.test("explain: a deny on admin access:* removes the fallback", () => {
+  const denyAdmin = makeGrant({
+    effect: "deny",
+    actions: ["admin"],
+    resource: { kind: "access", pattern: "*" },
+  });
+  const service = new GrantBasedAccessDecisionService(
+    new PolicySnapshot([ADMIN_ON_ACCESS, denyAdmin], [], celEvaluator),
+  );
+  assertEquals(
+    service.explain(makePrincipal("adam"), "run", makeResource()),
+    [],
+  );
 });

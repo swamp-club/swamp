@@ -1,7 +1,7 @@
 ---
 audience: maintainer, operator
 enables: [serve]
-last-verified: 2026-10-20 @ 0a0690b03
+last-verified: 2026-12-29 @ 9f57805d3
 ---
 
 # Remote Execution
@@ -65,11 +65,13 @@ Three properties drove the design:
 | **Error budget**         | `maxFailures`: the failed lanes a rollout tolerates, as a count or a percentage of planned lanes rounded down. Once it is spent, no lane starts and the lanes that never started are held.                                                                                                                                                   |
 | **Capability**           | A side-effecting function a method reaches through its context, proxied to the orchestrator. A fixed, closed set.                                                                                                                                                                                                                            |
 | **Step lease**           | The orchestrator's record that a step is in flight on a worker. A built-in behavior.                                                                                                                                                                                                                                                         |
+| **Held dispatch** | A dispatch whose worker lost its control socket. Its runner keeps going and serve keeps waiting, until the worker reconnects or the grace window ends. |
+| **Settled dispatch** | One serve has the outcome of, or has stopped waiting for. Told of it, the worker forgets the result, or stops the runner. |
 | **Environment snapshot** | The orchestrator's full process environment, shipped with each dispatch and kept in worker memory only while the step runs.                                                                                                                                                                                                                  |
 | **Spool file**           | The worker-local file behind `getFilePath()` on a remote executor. Uploaded to the orchestrator as one streamed `POST` on `finalize()`.                                                                                                                                                                                                      |
 | **Fleet probe**          | Built-in behavior (`swamp/fleet-probe`). Its one `verify` method tests every seam between worker and orchestrator: dispatch metadata (`probeMarker`), capability RPC (`queryData`), and the HTTP data plane (`writeResource`/`readResource`). Used by `swamp worker verify` and `--verify-on-enroll`.                                        |
 | **Probe marker**         | A dispatch-level string (`probeMarker` on `DispatchParams`) merged into the method's args. Confirms dispatch metadata arrives intact. Sent in `DispatchParams`, not the environment snapshot, which denylists `SWAMP_*` variables.                                                                                                           |
-| **Verify-on-enroll**     | Opt-in orchestrator flag (`--verify-on-enroll`). Sends the fleet probe to each enrolling worker before it can be scheduled. A worker is `unverified` from enrollment until its probe passes; one that fails stays `unverified` and is not scheduled.                                                                                         |
+| **Verify-on-enroll**     | Opt-in orchestrator flag (`--verify-on-enroll`). Sends the fleet probe to each enrolling worker before it can be scheduled. A worker is `unverified` from enrollment until its probe passes; one that fails stays `unverified` and is not scheduled. One that drains first stays `draining`.                                                 |
 | **Unverified**           | Worker status until the enrollment probe passes. Shown in `swamp worker list` and the dashboard's Workers view; excluded from label/platform scheduling. A probe dispatch never changes it: `swamp worker verify` reports its result without promoting the worker, which is probed again when it reconnects. If its enrollment probe was refused because every slot was taken, it is probed again when the last of those dispatches ends. |
 
 For an unverified worker, the failure reason is only in the `--json` record
@@ -154,8 +156,8 @@ frame set carried by `RpcChannel` (`src/domain/remote/rpc_channel.ts`), with a
 
 | Direction             | Methods the receiver handles                                                                                                                                            |
 | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| orchestrator → worker | `WorkerMethod.dispatch` (`worker.dispatch`), with cancellation as the `rpc.cancel` frame; `worker.token.rotate` to a worker that declared the `token.rotate` capability |
-| worker → orchestrator | `RemoteMethod`: `worker.enroll`, `worker.session.refresh`, `worker.drain`, and the nine `capability.*` verbs; run events ride `rpc.stream`                              |
+| orchestrator → worker | `WorkerMethod.dispatch` (`worker.dispatch`), with cancellation as the `rpc.cancel` frame; `worker.token.rotate` to a worker that declared the `token.rotate` capability; `worker.dispatch.resume` and `worker.dispatch.settled` to one that declared `dispatch.resume`; `worker.source.run` and `worker.source.settled` to one that declared `event.source` |
+| worker → orchestrator | `RemoteMethod`: `worker.enroll`, `worker.session.refresh`, `worker.ping`, `worker.drain`, the ten `capability.*` verbs, and `worker.source.emit` from a worker that declared `event.source`; run events ride `rpc.stream` |
 
 Both sides share the framing, error envelope and `serializeEvent()`. Bulk bytes
 do not use this socket; they go over the HTTP/2 data plane (see
@@ -192,7 +194,7 @@ families and the verb each handler asks `authorizeOrReject` for:
 | `access.*`                                                                   | `read` for `grant.list` / `group.list`; `access.can-i` needs an authenticated principal but no verb; the rest `admin`        |
 | `audit.*`, `summarise`, `report.*`                                           | `read`                                                                                                                       |
 | `extension.*`, `doctor.*`, `worker.*`, `datastore.*`, `cluster.*`, `serve.*` | `admin`, except `read` for `extension.list` / `search` / `info` / `outdated` and `datastore.namespace.list`                  |
-| `run.*` (`history`, `doctor`, `gc`, `attach`)                                | `admin` for history/doctor; `write` for `run.gc`; `run` on the attached resource for `run.attach`                            |
+| `run.*` (`history`, `doctor`, `gc`, `attach`)                                | `admin` for history/doctor; `write` for `run.gc`; `run` on the attached resource for `run.attach`, more for another's run    |
 | `cancel`                                                                     | `run` on the active run's resource, refused silently like an unknown id (`src/serve/connection.ts`)                          |
 
 Any type named in `--restricted-commands` needs `admin`, whatever its handler's
@@ -260,7 +262,13 @@ worker control socket is separate. It aborts the session's in-flight requests an
 subscriptions before sending the close frame, and `onmessage` serves nothing
 once the socket is no longer open. The close event only fires when the peer
 answers the close frame, so without this a peer that ignores it would keep the
-session's work running. The 8-hour session cap still applies.
+session's work running. The 8-hour session cap still applies, except to a
+socket a worker has enrolled on with a server token of its own, which the
+30-second revalidation above checks for as long as the socket is open. A worker
+relayed through a follower is still closed there at 8 hours; that close, like a
+drop, leaves its dispatches held (see [Held dispatches](#held-dispatches)). Every
+other server-initiated close loses them, as does a drop of a worker on a
+delegated token, which serve has no way to watch once the socket is gone.
 
 On the client, a run whose socket closes with 4003 stops and reports the
 server's reason (`src/cli/remote_run.ts`) instead of reconnecting: the
@@ -423,9 +431,14 @@ export SWAMP_SERVE_EXTRA_HEADERS=$'Tunnel-Token: abc123\nX-Proxy-Auth: def456'
 ```
 
 The headers go on the WebSocket upgrade request (via Deno 2.x's non-standard
-`WebSocket({ headers })` extension) and, for workers, on every HTTP data-plane
-request. They are pure pass-through: `swamp serve` does not read or require
-them. Values may contain secrets and are never logged.
+`WebSocket({ headers })` extension), on the HTTP requests the CLI sends to serve
+(`workflow cancel --server` and `auth server-login` among them) and, for
+workers, on every HTTP data-plane request. Those HTTP requests never follow a
+redirect, so the headers and the token cannot reach another host; the error
+names the redirect target and, when the redirect only moved the scheme, host or
+port, the address to pass to `--server` instead. They are pure pass-through:
+`swamp serve` does not read or require them. Values may contain secrets and are
+never logged.
 
 `swamp worker daemon enable` copies the variable from the shell that runs it
 into the service definition. sudo's default `env_reset` drops it, so a system
@@ -434,7 +447,9 @@ service enabled with sudo needs `sudo -E` or
 
 Reserved names (`Authorization`, `Host`, `Upgrade`, `Connection`) are rejected
 so they cannot clash with swamp's protocol headers. Values with control
-characters are rejected to prevent header injection.
+characters are rejected to prevent header injection. A name must be a valid
+HTTP header name. A refused line is reported by its line number, never its
+content, because a misplaced separator can put the secret in the name.
 
 ## No execution drivers
 
@@ -492,14 +507,20 @@ negotiate. Shipping the swamp binary is meant to keep orchestrator and worker in
 version lockstep, so the capability interfaces match. Enrollment enforces only
 `protocolVersion` (already on `ExecutionRequest`), which rejects an
 incompatible worker at enrollment rather than mid-run; `swampVersion` is
-recorded but not compared (`src/serve/worker_gateway.ts`). From
-typed-secrets 5.2 enrollment accepts protocol versions 5 and 6
-(`SUPPORTED_REMOTE_PROTOCOL_VERSIONS`) for a deprecation window that 5.3 ends,
-and refuses any other with `protocol_mismatch`. Version 7 moves `queryData` and
+recorded but not compared (`src/serve/worker_gateway.ts`). Serve accepts
+protocol versions 6 and 7 and refuses all others with `protocol_mismatch`.
+**Upgrade and restart version 5 workers before upgrading serve** to a release
+that removes version 5. If the existing serve cannot enroll the new workers,
+first move serve to an intermediate release supporting both worker versions.
+Version 7 moves `queryData` and
 the `readOutput` list reads to the data plane (`POST /data/query`,
-`POST /data/outputs`); serve accepts 5, 6 and 7 and keeps both verbs on the
-control socket for 5 and 6. A version 7 worker cannot enroll with a version 6
-serve, so serve is upgraded before its workers. A verb serve calls on the
+`POST /data/outputs`). Version 6 keeps both verbs on the control socket.
+A data-plane read waits 60 s for serve by default;
+`SWAMP_WORKER_QUERY_TIMEOUT_MS` on the worker host changes it (a positive
+integer of milliseconds a timer can hold; anything else keeps the default), and
+the timeout error names the variable. Writes keep their own longer bound.
+For a fleet already on version 6, upgrade serve before moving workers to
+version 7. A version 6 serve cannot enroll version 7 workers. A verb serve calls on the
 worker is added without a version bump: the worker declares it in the optional
 `capabilities` list of `worker.enroll` (`WorkerCapability`), the gateway keeps
 the list on the pool entry and calls the verb only on a worker that declared
@@ -507,18 +528,41 @@ it, an older serve drops the list, and an older worker sends none. So a newer
 worker still enrolls with an older serve, and rolling serve back keeps its
 workers. The gateway keeps each worker's enrolled version on its pool entry and
 snapshot, and serve builds every dispatch for the version of the worker it goes
-to (see secret delivery below). A version 5 enrollment logs a warning naming
-the worker and the 5.3 sunset. The version is what the worker declares: during
-the window a holder of a valid token can enroll at version 5 and so receive
-plaintext dispatches, the documented exception typed-secrets 5.3 removes. The
+to (see secret delivery below). The
 `sessionCredential` is the short-lived bearer token for the worker's data-plane
 HTTP/2 requests. The pool addresses a worker by its token name (the positional
 `<name>` given to `swamp worker token create`) and its `instanceUuid`, and a
 step may target either (see
 [Scheduling](#scheduling-fan-out-and-provisioning)).
 
-Enrollments are recorded one at a time on the gateway's transition tail, so a
-worker's control socket can close while its enrollment waits or is being
+An enrollment has two parts (swamp-club#5747). Its **turn** on the gateway's
+shared transition chain redeems the token: `EnrollmentTokenLedger`
+(`src/serve/enrollment_token_ledger.ts`) reads the token record, checks it and
+writes the binding, applying `redeemedToken`, the function the `redeem` method
+also uses. A turn redeems every enrollment then waiting for its token, in the order
+they came, in one write: each is accepted or refused on its own, and a burst does
+not wait for a commit per worker. Before the turn ends it queues each worker's
+**admission** on that worker's own key: the worker's record is written and the worker joins the pool. So a burst
+waits in line only for token redeems, and one worker's admissions keep redeem
+order. At most `MAX_CONCURRENT_ADMISSIONS` admissions write at once.
+
+A shared turn that reads the pool first waits for the admissions redeemed before
+it (`#admissionsLanded`): `revokeToken`, `rotateToken`, its re-stamp and
+`deliverCurrentMint` for their token's, `serializeWorkerWrites` for all. A
+revoke therefore still cuts off an enrollment in progress. An admission never
+queues a shared turn, or the turn waiting for it would never end.
+
+A worker that declares `enroll.busy` in `capabilities` is refused with the
+retryable `enroll_busy` when it is still waiting for its turn, or for its
+admission, after `DEFAULT_ENROLLMENT_WAIT_MS`, half its enroll timeout. One
+refused after its redeem keeps its binding, so its retry spends no enrollment. The refusal carries
+`retryAfterMs`; the worker waits that long plus as much again at random, and
+does not count it towards the failures that make it exit, only towards its
+five-minute retry budget. A part that has started is never refused, so exactly
+one answer wins. A worker that does not declare it waits as before, since it
+would count each refusal as a failure.
+
+A worker's control socket can close while its enrollment waits or is being
 recorded: its enroll call times out and it gives up on that socket. One that
 closed before its turn is skipped without being recorded, and so is one whose
 socket closed or whose call was cancelled while its token was being redeemed:
@@ -529,7 +573,24 @@ being recorded is not admitted as connected: it is treated as a disconnect,
 with the usual reconnection grace window. The worker's next connection then
 enrolls normally, and the scheduler never offers a worker on a dead socket.
 
-Serve's control-plane runs (token redeem, worker enroll and status) look up
+A worker's own record (busy and idle around a dispatch, draining,
+disconnected, a verification outcome, a reconnect, a re-stamped mint) is
+written on that worker's key of the gateway's transition tail, not on the
+shared chain that orders token records and pool admission. Each write is queued
+at the in-memory change it records, so a worker's records land in the order its
+state changed, and a dispatch waits only for its own worker's earlier writes,
+never behind another worker's enrollment (swamp-club#3988). A verification
+outcome is the exception: it applies when its write runs, so a drain or
+disconnect that landed while it was queued keeps its record, and a passed probe
+promotes the worker only once its idle record is written. A write that is part
+of a shared-chain turn (a revoke's disconnects, a rotation's re-stamp) queues on
+the worker's key from inside that turn. An admission holds its worker's key
+from its `already_connected` check until the channel's handlers are registered,
+so a dispatch to a worker being admitted or reconnecting sends nothing until
+the worker is wired. A dispatch still records busy before it sends the work,
+and is refused unsent if that write fails.
+
+Serve's control-plane writes (token redeem, worker enroll and status) look up
 their definitions by type, in `models/<type>` and then the auto-definitions
 directory, so enrollment does not slow down as a repository gains definitions
 of other types (swamp-club#3405). A worker name already stored is read
@@ -541,8 +602,29 @@ worker definition once. After that, a lookup lists the directory again only
 when it changed, and reads only the files new since, plus any stored under an
 id rather than a name. It is not constant time: during a burst of new workers
 the directory changes with each one, so each new name costs one or two
-directory listings on the gateway's transition tail, but no longer a read and
-parse of every worker definition.
+directory listings, but no longer a read and parse of every worker definition.
+
+A new worker that presents a valid secret does not pay those listings on the
+gateway's transition tail (swamp-club#3987). Before its enrollment turn the
+gateway checks the request off the tail: the token's definition is on this
+node, the token is neither revoked nor expired, the machine is bound or has an
+enrollment left, the worker is not already in the pool, and the secret matches
+the current or live predecessor mint (`enrollmentTokenClosed`, `admitsMachine`
+and `presentedTokenMint` in
+`src/domain/models/worker/enrollment_token_model.ts`, which redeem calls too).
+After the secret matches it also skips a worker `workerLabelRefusal` would
+refuse: redeem refuses it without spending a slot, so a definition made for it
+would be one more for every retry with a fresh machine id.
+Then `ensureWorkerDefinition` creates the worker's definition under the
+auto-definition lock, and the turn reads it at its name-derived path. The check
+is advisory: anything it refuses or cannot read leaves the definition to the
+turn as before, with a failure (not a refusal) logged as a warning, and redeem
+still decides the enrollment. It runs before the
+caller is authenticated, so at most `MAX_ENROLLMENT_PRECHECKS` run at once and
+an enrollment beyond that takes the turn's own lookup. Its secret reads are
+audited as `serve:worker-token-verify`. A token revoked between the check and
+redeem leaves a definition with no state record, the same residue an enroll
+that fails after creating its definition leaves.
 
 A worker needs no swamp-club credential. `gatePass` is the serve's auth gate
 pass, and a worker without a key of its own passes the gate on it. Such a
@@ -572,6 +654,44 @@ provisioning_. Each token is:
   `{token, machineId}` as often as needed until the lifetime ends. This
   survives a broken control socket and a process restart or reboot: the
   worker returns as the same pool member without a new token.
+
+**Labels a worker carries.** A worker offers its own labels at enrollment, and
+the scheduler matches placement labels by exact value. Left at that, any valid
+token lets its holder enroll with `fleet=k3s-prod` and receive that fleet's
+work. Two opt-in controls contain a leaked token:
+
+- **Bound labels.** `swamp worker token create --label key=value` (the mint
+  method's `labels`) stores labels on the token record. Every worker enrolled
+  with the token carries them, and they are fixed for a mint: `rotate` keeps
+  them, and only a re-mint after a revoke or expiry can change them.
+- **Reserved keys.** Serve's `reserved-worker-labels` names label keys a worker
+  may carry only when its token supplies them. A token supplies its bound
+  labels, and a fleet token that binds no `fleet` also supplies the automatic
+  `fleet=<tokenName>`. The setting needs a restart, so a worker that enrolled
+  before a key was reserved never keeps it: the restart makes every worker
+  enroll again.
+
+`workerLabelRefusal` (`src/domain/models/worker/enrollment_token_model.ts`)
+refuses an offered key that the token binds to another value, and a reserved key
+whose value differs from what the token supplies (or that the token does not
+supply at all). Any other offered key is the worker's own, so with nothing bound
+and nothing reserved a fleet worker's own `fleet` label still displaces the
+automatic one, with a warning, as before. `redeem` runs the check after the
+secret matches, so bound labels and reserved keys reach only a holder of the
+secret. It runs before any binding is written, so a refused worker spends no
+enrollment, and it also applies to a bound machine that reconnects. The gateway
+passes the worker's labels and the reserved keys in force to `redeem`, and gives
+the pool entry `effectiveWorkerLabels`: the automatic fleet label, then the
+worker's labels, then the bound labels. A refusal reaches the worker as the
+permanent `label_conflict`. A worker built before that code existed treats it as
+retryable and stops only when its pre-enrollment retry budget runs out, so
+upgrade workers before binding labels or reserving keys. Each refusal message
+puts its phrase before any quoted key or value, so a quote inside a label cannot
+hide the phrase from `codedRedeemFailure`. A `worker token create --server`
+against a serve too old to record labels fails after printing the token with the
+error code `labels_not_bound`, and tells the operator to revoke it. A label key
+of `__proto__` is refused wherever labels are parsed, because a record schema
+would drop it without an error and the token would bind nothing.
 
 The token is a built-in **enrollment-token** behavior whose instances are swamp
 data. Its states are `unused → enrolled → expired`, plus `revoked` from any
@@ -743,6 +863,13 @@ held a secret this rotation retired: the command says it will be disconnected,
 and counts unconnected machines in the same position apart from those that can
 still enroll on the predecessor.
 
+`worker.token.rotate` is decided as `admin` on
+`access:swamp/worker-token-rotate/<name>`, which an `access:*` grant also
+matches, so a scheduled rotation can run as a principal granted only its own
+tokens. Running the `rotate` method as a behavior still needs `admin` on
+`access:*`. See "Access resources" in
+`design/enablers/access-control.md`.
+
 A rotation made outside this gateway (a workflow step or schedule running the
 `rotate` method in serve, the CLI without `--server`, an HA peer) is delivered
 by `WorkerTokenRevalidationService` before it applies any verdict. A record this
@@ -768,11 +895,13 @@ The outcome goes to serve's log; only `--server` returns it to the caller. If
 the rotation's reply is lost, rotating again would retire the original secret,
 so `swamp worker token reveal` reads the current credential back, locally or
 through `--server`; the rotate command names it when its reply does not arrive,
-and serve's own failure to read the new secret names it too. Serve sends the
-reply even when the request was cancelled, since the rotation has already
-landed. Rolling serve back to a release without rotation strands every worker
-still on the old token: that serve knows no predecessor, refuses the old secret
-as a mismatch, and the worker stops for good.
+and serve's own failure to read the new secret names it too. Reveal, like token
+list and prune, reads only the repository's own namespace, so a token record
+pulled from another namespace never chooses which vault entry it prints. Serve
+sends the reply even when the request was cancelled, since the rotation has
+already landed. Rolling serve back to a release without rotation strands every
+worker still on the old token: that serve knows no predecessor, refuses the old
+secret as a mismatch, and the worker stops for good.
 
 The printed credential is **`<name>.<secret>`**. The name half finds the token
 aggregate at enrollment without scanning the pool. The secret half is compared
@@ -803,10 +932,11 @@ in a private in-memory registry. **Built-in behaviors** store them as **swamp
 data**, through the same datastore and catalog as any method's output:
 
 - a **worker** behavior: one artifact per enrolled worker, with name,
-  `instanceUuid`, labels, platform/arch, resource limits, connection status and
-  current load. Definitions are named `worker-<name>` because tokens and
-  workers share one definition-name namespace; the pool-addressable `name`
-  inside the data has no prefix.
+  `instanceUuid`, labels, platform/arch, resource limits, connection status,
+  current load and the names of the [event sources](#event-sources-on-a-worker)
+  it runs. Definitions are named `worker-<name>` because tokens and workers
+  share one definition-name namespace; the pool-addressable `name` inside the
+  data has no prefix.
 - an **enrollment-token** behavior: the token lifecycle above.
 - a **step-lease** behavior: which step is in flight on which worker.
 - a **pending-dispatch** behavior (`swamp/pending-dispatch`): queued steps
@@ -834,7 +964,9 @@ worker state is ordinary data:
   read-only projection of these same records — worker state through
   `worker.list`, and the step leases on each worker's slots through
   `worker.lease.list`, which looks leases up by name (`lease-<dispatchId>`,
-  since a lease id is its dispatch id). Disconnected workers stay on the map
+  since a lease id is its dispatch id). `worker.list` needs `read` on
+  `access:worker`; `worker.lease.list` needs `admin` on `access:*`.
+  Disconnected workers stay on the map
   for a viewer-chosen TTL, bounded by the worker GC's default 24 h grace
   period below.
 
@@ -867,6 +999,53 @@ stays the interface for `swamp behavior run`. Its outputs expire after a day
 behind. The `swamp/pending-dispatch` methods declare the same lifetime for
 the outputs left from before `PendingDispatchLedger`.
 
+The serve holding a worker's connection owns that worker's record. Each status
+write carries the enrollment of the live connection (`statusWriteBase` in
+`worker_model.ts`): a record that is missing, or that names another instance, is
+rebuilt from the connection rather than refused, unless that instance is live
+and another serve owns it, and a missing definition is created again first. A
+departure (`draining`, `disconnected`) is written only over the departing
+instance's own record that this serve owns (the record's `owner`), so a serve a
+worker has left never stamps the enrollment on another serve as gone, even when
+the same worker process moved there. Two serves over one remote datastore number
+versions from their own caches, so a serve the worker left can publish versions
+that collide with the new enrollment's and a pull then brings back the old
+record. After every runtime-data pull that changed files, and after a quiet one
+at most every five minutes (`QUIET_REASSERT_INTERVAL_MS`, since a step-start
+pull may already have brought the change), the gateway rewrites the record of
+each connected worker whose record says it is gone (missing, `disconnected`,
+another instance `draining`, or its own instance owned by a dead serve it left),
+or whose own record names other event sources than it runs,
+numbered above what the pull brought, and
+publishes it through the sync gate (`reassertConnected`). A record naming
+another instance that is still idle, busy or unverified, owned by another serve,
+is left alone by both rules, with a warning on reassert, so two serves holding
+one worker name never take turns overwriting it. Enrollments and departures are
+also published through the sync gate as soon as they are written, on a chain of
+their own so the reply never waits on the datastore. A publish queued while
+another waits is dropped, since the one waiting carries every write made before
+it starts. Shutdown writes and publishes the departure of every worker still
+connected before it disposes the gateway, while the store is open. From then on
+the gateway refuses enrollments (`serve_stopping`, which workers retry), writes
+no other status and reasserts nothing, arms no token expiry or grace window and
+records no expiry, and the socket closes that follow when the listener stops
+write nothing more; disposing the gateway clears the timers already armed. A
+departure written after the store closes is lost, and an unpublished one is lost
+to the next model-lock pull, which replaces the cache's latest markers with the
+remote's. If the busy write before
+a dispatch still fails, the gateway refuses the dispatch unsent with
+`state_unrecorded`. The step then goes at once to another worker that can take
+it, preferring others for the rest of its scheduling; when that worker is the
+only candidate, the step waits for it until its queue timeout instead of failing
+at once. A step with no queue timeout (`queueTimeout: 0`) instead fails once no
+matching worker's state could be recorded for at least `MAX_UNRECORDED_REFUSALS`
+(five) refusals spanning `UNRECORDED_GIVE_UP_MS` (one minute), counted from when
+every candidate had refused this way; a dispatch that reaches a worker, which
+was recorded first, starts the count again, so a brief write failure is ridden
+out. Its error names the placement and the last worker and points to the serve
+log, which records the write error, so serve-local detail never reaches the
+client.
+
 **Worker, token and bookkeeping reaping:** `WorkerGcService` runs on the serve
 side 5 minutes after serve starts and then hourly (default grace period 24 h),
 so a serve restarted more often than hourly still reaps (swamp-club#4287). A
@@ -878,7 +1057,22 @@ independent parts, so a failure in one never skips the other:
 
 - **Workers and tokens.** It prunes worker records disconnected for longer than
   the grace period, then removes their stale bindings from enrollment tokens
-  with the `prune_bindings` method. `swamp worker prune` is the CLI
+  with the `prune_bindings` method. A worker this serve holds in its pool
+  (connected, or within its reconnection grace window) is never pruned, whatever
+  its record says. A worker is deleted by the definition id its record names. A
+  record whose id is not the named definition's is removed on its own: when a
+  peer's definition holds the name, that definition and its token bindings are
+  left alone; when no definition holds it, the record's token is checked for
+  stale bindings as a deleted worker's is. A record under a peer's definition
+  is never written again, because a serve writes a worker's record under the
+  definition that holds its name. So it is pruned once unseen (by its
+  `lastSeenAt` or `disconnectedAt`, whichever is later) for the grace period,
+  whatever its status and even while the name is live, once the named
+  definition holds a record of the name. A worker's state is written only when
+  it enrolls or changes status, so an idle live worker keeps an old
+  `lastSeenAt`, and its only record is never pruned. `swamp worker list` leaves
+  such a record out. Two serves that enroll one worker name before either
+  pulls the other's definition leave one behind. `swamp worker prune` is the CLI
   equivalent. Both export the prune's stages as `worker_delete` phases (see
   [serve phase telemetry](./serve-phase-telemetry.md#worker-deletion)).
 - **Step leases and pending dispatches.** It deletes every ended record — a
@@ -889,13 +1083,27 @@ independent parts, so a failure in one never skips the other:
   touched. There is no CLI equivalent; only serve writes these records.
 - **Enrollment tokens.** In the same reap, it deletes enrollment token records
   that were revoked or have expired longer than the grace period ago and that
-  no worker record (connected or not) names. Fire records and dashboard
+  no worker record (connected or not) names. A worker record it cannot read
+  stops that reap, so an unknown reference never lets a token go. A catalog
+  row whose record is gone from disk (a push that removed a peer's delete
+  leaves the row) names nothing, is not counted as unreadable in any part of
+  the reap, and is dropped from the catalog. Fire records and dashboard
   sessions are not bookkeeping: they keep their own fixed lifetimes.
 
-Both parts only list records in the repository's own namespace, and both commit
-their deletes to a remote datastore as sync-gate units — the worker prune as one
-unit, the bookkeeping reap in batches of 100 — so a poller pull cannot restore a
-deleted record before its push (see the sync gate in
+Both parts only list records in the repository's own namespace. So do
+`swamp worker prune` and the admin `worker.prune`: every prune path takes its
+worker and enrollment token listings from one helper
+(`src/serve/worker_prune_listing.ts`), so a record pulled from another
+namespace is never previewed, counted, used to choose a token's stale bindings
+or deleted. Its token listing is `createWorkerTokenListDeps` in
+`src/libswamp/worker/list.ts`, which `swamp worker token list` and the admin
+`worker.token.list` use too, so token list reads only the repository's own
+namespace as prune does: a token is usable only in the repository whose vault
+holds its secret, and each row names that vault entry. `swamp worker list` still
+shows every namespace's workers. Both parts commit their deletes to a remote
+datastore as sync-gate units — the worker prune as one unit, the bookkeeping
+reap in batches of 100 — so a poller pull cannot restore a deleted record before
+its push (see the sync gate in
 [datastores.md](datastores.md#markdirty-contract)).
 
 ### Boot reconciliation
@@ -930,7 +1138,11 @@ work with no push. At boot it runs before any transition can, so it keeps the
 sole-writer invariant. The later pass runs while serve takes workers, so it
 settles worker records inside the gateway's write ordering: it re-reads each
 record there and leaves one the gateway holds or that no longer names the gone
-owner, since that worker has re-enrolled with this process. A lease or queued
+owner, since that worker has re-enrolled with this process. A worker's own
+writes run on its key of the tail rather than that ordering, which needs no
+more: a worker has such writes only once it enrolled with this process, which
+stamped this process as its owner, and the sweep settles only records naming a
+gone owner. A lease or queued
 dispatch is written only by its owner, so it needs no such ordering. An owner
 whose settling write failed stays on the list and is retried on the next pass. A failed write logs a warning and startup continues; one corrupted
 record cannot stop the orchestrator from serving.
@@ -993,7 +1205,7 @@ The inventory below walks the `MethodContext`
 (`src/domain/models/model.ts`), the `DataWriter` interface and the injected
 service ports (`UnifiedDataRepository`, `VaultService`, `DefinitionRepository`,
 `OutputRepository`, `DataQueryService`). Each context member is a proxy verb, a
-data-plane route, worker-local, or shipped state. There are nine control-plane
+data-plane route, worker-local, or shipped state. There are ten control-plane
 verbs (`RemoteMethod.capability.*` in `src/domain/remote/protocol.ts`, served by
 `src/serve/capability_service.ts`) plus the data-plane routes
 (`src/serve/data_plane.ts`):
@@ -1001,20 +1213,30 @@ verbs (`RemoteMethod.capability.*` in `src/domain/remote/protocol.ts`, served by
 | Operation        | Backed by                                                                             | Transport | Notes                                                                                                             |
 | ---------------- | ------------------------------------------------------------------------------------- | --------- | ----------------------------------------------------------------------------------------------------------------- |
 | `getData`        | repo reads (`findByName`/`findById`/`getContent`/`stream`), `context.readResource`    | ws + h2   | ws resolves `latest`→version; `GET /data/{type}/{modelId}/{dataName}/{version}` streams bytes (dispatch-scoped)   |
-| `queryData`      | `dataQueryService` / `context.queryData` / `context.readModelData`, attribute loading | h2 (v7)   | `POST /data/query`, streamed; ws for v5/v6. Control-plane records excluded (below). `select` projection rejected  |
-| `listVersions`   | `repo.listVersions`                                                                   | ws        | Version history for one item. No dispatch-scope assertion; control-plane types list nothing                       |
+| `queryData`      | `dataQueryService` / `context.queryData` / `context.readModelData` / `context.findResource`, attribute loading | h2 (v7)   | `POST /data/query`, streamed; ws for v6. Control-plane records excluded (below). `select` projection rejected  |
+| `listVersions`   | `repo.listVersions`                                                                   | ws        | Version history for one item. Needs an active dispatch but no type scope; control-plane types list nothing        |
 | `deleteData`     | `repo.delete`, `repo.removeLatestMarker`                                              | ws        | Used by lifecycle/GC-aware methods                                                                                |
-| `resolveSecret`  | `vaultService.get` / `getAnnotation`                                                  | ws        | Authorized per step: denylist + allowlist, or a verified resource claim (below)                                   |
+| `resolveSecret`  | `vaultService.get` / `getAnnotation`                                                  | ws        | Direct reads use the denylist and allowlist. Resource claims use the protected load route.                                   |
 | `putSecret`      | `vaultService.put` / `putAnnotation` / `deleteAnnotation`                             | ws        | Denylist only (below)                                                                                             |
-| `readDefinition` | `definitionRepository.findByName`                                                     | ws        | Lazy-load; no cache. A control-plane type reads as not found                                                      |
+| `readDefinition` | `definitionRepository.findByName` / `findById` | ws | Lazy-load; no cache. By name, then by id for a UUID (below). A control-plane type reads as not found |
 | `readOutput`     | `outputRepository` execution-history reads                                            | ws + h2   | Single reads on ws; `findAll`/`findByDefinition` via `POST /data/outputs` on v7. A control-plane type reads empty |
-| `resolveModel`   | `findDefinitionByIdOrName` over the definition repository                             | ws        | Workflow step behavior resolution. Skips control-plane definitions, so one cannot shadow a behavior               |
+| `resolveModel`   | `findDefinitionByIdOrName` over the definition repository; `definitionRepository.findByNameGlobal` | ws        | Workflow step behavior resolution. Skips control-plane definitions, so one cannot shadow a behavior               |
+| `runModel`       | `ModelInvocationService.invoke` in the dispatching step's context | ws | Runs the target on the orchestrator. No deadline. Needs the `run.model` capability (see [Nested runs from a worker](#nested-runs-from-a-worker)) |
 | resource write   | `POST /data/resource` → `writeResource`                                               | h2        | Durable immediately. Carries the method's `overrides` (tags, lifetime, garbageCollection), validated at serve     |
 | resource delete  | `DELETE /data/resource`                                                               | h2        |                                                                                                                   |
 | file write       | `POST /data/writers` (open) → `/content` (stream + finalize) or `/line` + `/finalize` | h2        | `writeLine` lands per request (live logs). The open carries the writer's `overrides`, validated at serve          |
 | extension assets | `GET /bundle/{fingerprint}`, `GET /bundle/{fingerprint}/file/{relPath}`               | h2        | Cacheable by fingerprint                                                                                          |
 | secret load      | `POST /data/secrets` → `vaultService.get` (`DispatchSecretLoads`)                     | h2        | Dispatch credential only; the dispatch's bag or a verified claim, while the lease holds; `no-store` (below)       |
 | `log` / `event`  | run-event stream                                                                      | ws        | `rpc.stream` frames; flows to client and the run log (below)                                                      |
+
+`readDefinition` and `resolveModel` answer for an id or a name, and the worker
+keeps a hit only when the field it looked up matches, so its
+`definitionRepository` finds what a local one would. Serve passes only a whole
+UUID to `findById`, which builds a file path from the id. Definitions cross as
+`Definition.toData()` and the worker rebuilds them with `Definition.fromData`.
+An older serve sends the private fields instead; the worker passes those
+through unchanged, since rebuilding would read them as empty. `findAll`, `save`
+and `delete` are not proxied and throw.
 
 A resource write or file writer open the writer refuses (an undeclared spec, a
 reserved name or a reserved `_swamp.*` tag) is a 400 carrying the writer's
@@ -1036,8 +1258,8 @@ failed step, its output record and the failure's method-summary report list
 them. What is published after the failure is still only the data plane's
 `writtenVersions`, which leave out ephemeral data. A dispatch whose worker was
 lost has no result and so names no outputs. The worker scrubs both with its own
-`SecretRedactor` before they leave: it is seeded with the dispatched
-`secretValues`, and its vault proxy adds every value `resolveSecret` returns,
+`SecretRedactor` before they leave. It learns the values the load route and
+the vault proxy return before the method receives them,
 so a secret the method learns while it runs is masked where it is first
 written. The event is worker-supplied, so the orchestrator checks its shape and
 splits a multi-line `line` into one record per line.
@@ -1055,18 +1277,17 @@ records. When the server cannot tell which dispatch a read belongs to, every
 control-plane type is hidden (swamp-club#3129).
 
 `resolveSecret` checks the infrastructure denylist and a per-step allowlist:
-the vault references the step's secret bag holds, which the orchestrator
-passes on the dispatch request because the dispatched args carry the resolved
-values. It captures references from both method and global arguments before
-global resolution and validation. Serve also includes any `vault.get()`
+the vault references the step's secret bag holds for method and global
+arguments. Serve also includes any `vault.get()`
 expression still written in the dispatched args
 (a direct dispatch such as the fleet probe). The allowlist is disabled when the
 dispatched args hold a dynamic vault reference; a workflow step's references
 are evaluated before dispatch, so its allowlist is always exact
-(swamp-club#3529). A read for a tagged sensitive field of the dispatch's own
-resource carries a resource claim (the record's name and version) as another
-way to authorize the value read:
-serve looks the record up under the dispatch's behavior type and model id,
+(swamp-club#3529).
+
+To read a tagged sensitive field, a worker sends a resource claim (name and
+version) to the protected load route. Serve looks up the record under the
+dispatch's behavior type and model id,
 checks its canonical name, version, and owner, and admits the read only if a
 tagged location of the record holds that exact
 reference as its whole value: the value at a listed path, or each top-level
@@ -1091,13 +1312,17 @@ does it stamp `_swamp.sensitiveFieldsVersion: "1"`. Redaction works on the
 payload's JSON structure, so the bytes stay valid JSON (swamp-club#3754). Serve requires this
 version before a claim can grant access. Older records can carry forged tags
 or unvaulted dotted keys, so their tags alone cannot authorize a read. Such
-records remain readable when the argument allowlist independently permits the
+records remain readable when the dispatch's bag independently admits the
 reference. Serve remembers each verified record's references for the dispatch,
 so a read of several tagged fields parses the record once.
 
 Before the reply leaves, the value joins the dispatch's `SecretRedactor` on
-its `ActiveDispatch` registration, so the data plane scrubs it from resource
-writes as it does the pre-dispatch `secretValues` (swamp-club#3527).
+its `ActiveDispatch` registration. The data plane scrubs it from resource writes,
+alongside sensitive literals in the arguments (swamp-club#3527), when it is
+marked: a resource claim's value always is, and a value of the dispatch's own bag
+is when `ActiveDispatch.markedReferences` names it. Serve computes that set from
+its own schemas, never from the worker's request. A value a method reads with
+`context.vaultService.get` is masked in output only, unless the set names it.
 
 `putSecret` checks only the denylist, because write targets are not declared
 in vault expressions. The denylist (`src/serve/dispatch_secret_authorization.ts`)
@@ -1154,16 +1379,64 @@ The remaining context members do not proxy:
   needs it runs on the orchestrator.
 - **`createCelEnvironment`** is the local extension environment (above), with
   no data-access leaves.
-- **Not available on a worker.** `context.runModel()`,
-  `context.approveWorkflowGate()` and `context.rejectWorkflowGate()` return
-  `{ ok: false }` with an error naming the call
-  (`src/worker/remote_method_context.ts`). Nested runs and gate control stay on
-  the orchestrator.
+- **Not available on a worker.** `context.approveWorkflowGate()` and
+  `context.rejectWorkflowGate()` return `{ ok: false }` with an error naming the
+  call (`src/worker/remote_method_context.ts`). Gate control stays on the
+  orchestrator.
 - **Provider code never ships.** Vault and datastore providers run on the
   orchestrator behind `resolveSecret`/`putSecret` and the data verbs; a worker
   speaks verbs, never providers. Report providers do not ship either: checks
   are skipped for remote steps and reports run at the orchestrator (see
   [Checks and reports](#pre-flight-checks-are-skipped-for-remote-steps-reports-run-at-the-orchestrator)).
+
+### Nested runs from a worker
+
+`context.runModel()` on a worker asks the orchestrator to make the nested run.
+The target's method runs in the serve process, not on the worker, so no other
+worker is needed and none is scheduled. The rules of a local call apply
+([Cross-Behavior Invocation](../primitives/behaviors.md#cross-behavior-invocation-contextrunmodel)):
+the target's lock, `calledBy`, output lineage, vault scope, step grants, and the
+depth, cycle and call-count limits.
+
+- **The step's own context.** A worker's request arrives on its control socket,
+  outside the run that dispatched the step. `MethodExecutionService` therefore
+  binds the call to the step's asynchronous context when it dispatches, and the
+  dispatch carries the bound function (`ActiveDispatch.runModel`). A call on the
+  step's own behavior uses the lock the step holds. The worker supplies only
+  what a local caller passes to `runModel`; it cannot name a caller, a principal
+  or a parent run.
+- **Refused targets.** A worker can be compromised without serve being so, and a
+  nested run executes with serve's permissions. `WORKER_RUN_TARGETS`
+  (`src/domain/models/worker_run_targets.ts`) refuses control-plane types, the
+  federation records (`swamp/serve-member`, `swamp/serve-share`) and
+  `command/shell`, before any lookup or creation. A definition of one of
+  swamp's own types, named by its name, reads as not found. A test walks the
+  built-in types, so a new one is refused or excepted on purpose. The policy
+  travels in the invocation tracking, so it also holds for every `runModel` call
+  below the worker's: a target cannot reach for the worker what the worker
+  cannot.
+- **Installed types only.** These calls never auto-install a missing extension,
+  as a local call may. Every other installed type may be called, so an extension
+  method that runs a command it is given stays reachable; step grants
+  (`--steps-require-explicit-grant`) narrow that.
+- **Remote-only mode.** A nested run has no placement, so a `--remote-only`
+  serve refuses it, with a message that says to use a placed step.
+- **Write-bearing.** The dispatch is marked write-bearing before the nested run
+  starts, so a worker lost after that fails the step and never repeats the run.
+- **Lifetime.** `DispatchNestedRuns` (`src/serve/dispatch_nested_runs.ts`) holds
+  a dispatch's nested runs. The runner waits for every call before it reports a
+  result, and serve waits for every run before it settles the lease or takes the
+  step's locks back. A lost worker or a cancelled step cancels them first.
+- **What crosses the wire.** Options travel as JSON. The answer holds data
+  handles without their `attributes`, which are the values as the method wrote
+  them, before redaction, or an error message, masked and with the repository
+  path removed. No stack is sent. Every value serve delivers to the worker joins
+  the run's redactor as well as the dispatch's, so one passed on as an argument
+  is masked in the nested run's log and run records, and in the data it stores
+  when the value is marked secret.
+- **Versions.** Serve offers `run.model` at enrollment. A worker enrolled with
+  an older serve returns `{ ok: false }` naming the upgrade, and an older worker
+  never asks.
 
 ## The execution environment
 
@@ -1252,9 +1525,11 @@ credential.
   from a live ancestor started before the proof expired. It does expose the
   proof's identity metadata (`sub`, `org`, `fpr`) to the child.
 - `SWAMP_LOCK_HOLDER_PID`, `SWAMP_LOCK_ANCESTOR_PIDS` and
-  `SWAMP_LOCK_HOLDER_TOKENS` let the nested swamp skip the per-behavior locks
-  that its parent and every swamp above it hold for the run that started it
-  ([datastores](datastores.md), "Parent-Process Lock Awareness").
+  `SWAMP_LOCK_HOLDER_TOKENS` tell the nested swamp which per-behavior locks its
+  parent and every swamp above it hold for the run that started it: a structural
+  command skips them. A shell step also sets `SWAMP_LOCK_AWAITED_NONCES` for its
+  command, so a per-behavior acquire under it is refused rather than left
+  waiting ([datastores](datastores.md), "Parent-Process Lock Awareness").
 
 `SWAMP_API_KEY`, `SWAMP_API_KEY_FILE`, `SWAMP_SIGNIN_TOKEN` and every other
 `SWAMP_*` variable stay stripped. `integration/nested_swamp_env_rules_test.ts`
@@ -1308,10 +1583,10 @@ matches and waits. Cancelling a step can therefore wait up to
 
 The supervisor (the worker process) talks to the runner over length-prefixed
 stdio frames (`StdioTransport`), using the same `RpcChannel` as the
-orchestrator–worker control socket. A capability bridge forwards the 9
+orchestrator–worker control socket. A capability bridge forwards the 10
 metadata-RPC capability verbs (`getData`, `queryData`, `listVersions`,
 `deleteData`, `resolveSecret`, `putSecret`, `readDefinition`, `readOutput`,
-`resolveModel`) from the runner to the orchestrator. Data-plane HTTP requests
+`resolveModel`, `runModel`) from the runner to the orchestrator. Data-plane HTTP requests
 go straight from the runner to the orchestrator with a per-dispatch credential.
 
 The runner's first stdin frame is `RunnerBootstrapParams`. It carries a
@@ -1365,7 +1640,9 @@ find the right dispatch for behavior-type scope isolation.
 **Idle semantics**: a worker is "idle" when `activeDispatchIds.length === 0`.
 The idle timeout starts only when all slots are empty. `maxDispatches` counts
 total completed dispatches, not concurrent ones. Drain waits for all active
-runners to finish (`activeRunners === 0`).
+runners to finish and, from a serve that can resume a dispatch, for each result
+to be settled. A held dispatch keeps the idle timeout from starting, and counts
+towards `maxDispatches` only once settled.
 
 **Drain**: a worker that starts draining (a signal, `maxDispatches` or the idle
 timeout) sends `worker.drain` at once, before its active runners finish. The
@@ -1375,7 +1652,87 @@ worker sends `worker.drain` a second time and waits for the answer before it
 closes the connection: frames arrive in order, so the answer proves the last
 dispatch response reached the orchestrator, and a worker process that exits
 straight after closing cannot lose it. The orchestrator ignores the repeat. The
-gateway removes a draining worker on disconnect with no grace window.
+gateway removes a draining worker on disconnect with no grace window. A drain
+has no limit of its own: a worker daemon's service manager ends it, systemd
+after 300 s, launchd after 60 s and the Windows daemon supervisor, as a
+sign-in task or a service, after 300 s (see **Daemon units** in
+[serve](../primitives/serve.md)).
+
+### Event sources on a worker
+
+A worker that declares the `event.source` capability can run an
+[event source](event-sources.md#on-a-worker) for serve. `swamp worker connect`
+declares it; `REMOTE_PROTOCOL_VERSION` is unchanged.
+
+`worker.source.run` starts one: a run id, the source's name and type, the bundle
+fingerprint, and a credential. It is answered when the source ends, `returned`
+or `failed` with a redacted message, so it has no deadline and serve stops the
+source by cancelling the call. `worker.source.emit` carries one event, or an
+event's `id` and why the worker could not send it, and is answered once serve
+took it. `worker.source.settled` names a source and is answered once no process
+of it runs in that worker process, which is how serve learns that a run it lost
+has ended.
+
+A source is not a dispatch. It takes no slot, has no record of its own in the
+datastore, cannot be resumed, and does not count towards `maxDispatches`. While
+one runs, the idle timeout does not start.
+
+**The worker's record names its sources** in `eventSources`, so
+`swamp worker list` shows them with or without a serve: always in `--json`, and
+as a column when a listed worker runs one. The gateway holds the live list. It
+writes the record when a run is given to the worker and when that run is over,
+in order with the worker's other status writes, and publishes it at once. A
+source never waits for that write or fails with it: a failure is logged, and
+every later status write carries the whole list, as does a reassert. A
+disconnect clears the list, and so does the boot sweep for a serve that was
+killed. For up to 60 s after a cut connection the worker may still be stopping a
+source that its record no longer names; health then says what the source waits
+for. A record without the field, as an older swamp writes, reads as none, and an
+older swamp ignores the field. A serve that predates it sends no list, and the
+CLI's `--json` then has none. Whoever may read the worker inventory
+(`access:worker`) or the record's data sees the names, and nothing of a source's
+config.
+
+**The child process.** `RunningSources` (`src/worker/running_sources.ts`) starts
+one `swamp worker exec-dispatch --event-source` per run, over the same stdio
+frames a dispatch runner uses. Its environment is the worker's own through
+`eventSourceEnvironment`, which drops every `SWAMP_*` variable but four that
+hold no credential. A crash, or output on the stdout that swamp uses, fails that
+source alone.
+
+**The credential** is made by `SourceRuns` (`src/serve/source_runs.ts`) for one
+run and ends with it. It opens two routes: the run's own bundle, and
+`POST /data/source-config`, which answers the config's values and which of them
+are secrets. Any other route answers 403, and no other credential opens that
+one. The values are never in a control frame or a file on the worker; the child
+adds the secrets to its redactor before it parses them. Serve redacts what the
+worker reports once more.
+
+**Ending a source:**
+
+| What ends it                          | What happens                                                                                          |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| Serve stops it                        | The run's record closes at once, then the call is cancelled; `signal` aborts, a pending `emit` rejects |
+| The process ignores `signal`          | It is killed `RUNNER_CANCEL_GRACE_MS` (10 s) later                                                    |
+| The control socket drops              | Both ends treat the run as over, and the process is stopped as above. Not held as a dispatch is       |
+| The token is revoked, deleted, expired | As a drop, and serve accepts no later frame from that connection                                      |
+| The worker drains                     | Its sources are stopped first; the drain waits for their processes                                    |
+| The worker is killed                  | The child sees stdin close, aborts `signal`, and exits after the same grace. One that blocks its event loop never sees it and stays |
+
+A new run of a source waits until the process of its earlier run is gone, so two
+never read one upstream from the same worker.
+
+**Known limits:**
+
+- Serve waits 60 s for a worker that was cut off with a source. A worker that
+  takes longer to stop it, or a serve that took over and knows of no such run,
+  leaves two reading the upstream for a time. No event is lost: an emit of the
+  earlier run is refused, and the upstream delivers it again.
+- SIGKILL ends the source's process, not processes the source started itself.
+- A `create` that fails on the worker is started again with backoff, where the
+  same fault in serve can stop the source: `run` can only throw.
+- Serve does not audit that a source's config values left it, as it does a
+  worker's secret loads.
 
 ## Shipping extension code
 
@@ -1419,6 +1776,27 @@ sentinel, and the worker resolves the behavior from its own binary's registry.
 Orchestrator and worker are expected to run the same version (enrollment checks
 only `protocolVersion`), so a sentinel for a type the worker does not know is a
 loud error that the binaries disagree.
+
+Behavior add-ons (`export const extension`) ship beside the type, for extension
+and built-in types alike (swamp-club#4985). Serve attaches an add-on's methods,
+checks and resource specs to the type in its own registry only, and decides
+there which source wins each member. Only a dispatch of a method an add-on
+provides carries add-ons: its `extensionBundles` lists one self-contained bundle
+for the file that wins the method, plus one for each file that wins a resource
+spec, since the method may write any spec of the type, each with the method and
+resource-spec names that file currently wins (`shippableExtensionMembers` in
+`src/domain/extensions/model_kind_adapter.ts`). A dispatch of a method the type
+defines itself carries none, builds none, and runs as it did before add-ons
+shipped. Checks are left out, since a placed step skips pre-flight checks. The
+worker fetches each bundle like a type's, and merges exactly the listed names
+into a copy of the type's definition for that dispatch
+(`src/worker/extension_merge.ts`). It never re-resolves a collision and never
+changes its own registry, so a placed step runs the same members an unplaced
+one does. An add-on bundle is built once from the source serve attached, and
+refuses with `StaleExtensionSourceError` once that source changed on disk.
+Attaching an add-on records only its source snapshot; Deno is resolved and the
+bundle built when a dispatch first needs it. A worker from before this field
+drops it and fails an add-on method with `Method '<name>' not found`.
 
 Co-located extension assets (files resolved through
 `context.extensionFile(relPath)`) are not inlined into the single-file JS
@@ -1581,10 +1959,10 @@ Request deadlines (`src/worker/data_plane_client.ts`): unary reads give up after
 writer open, line append, finalize) after 15 minutes
 (`DATA_PLANE_WRITE_TIMEOUT_MS`). Bulk content uploads and bundle fetches are
 unbounded. Writes wait longer because serve saves a write it has accepted even
-after the worker stops waiting, and the write routes are not idempotent (each
-creates a version or appends a line), so a write is never retried: giving up on
-a briefly stalled serve would fail a step whose data was saved
-(swamp-club#3519). A request that passes its deadline fails with a message
+after the worker stops waiting: giving up on a briefly stalled serve would fail a
+step whose data was saved (swamp-club#3519). The write routes are not idempotent
+(each creates a version or appends a line), so a write is sent again only under a
+write number; see "Requests on a dead connection". A request that passes its deadline fails with a message
 naming the route, and for a write that serve may still have saved it. Dispatch
 cancel aborts any request at once. A proxy in front of serve with its own,
 shorter upstream timeout can still end a write the same way; the client deadline
@@ -1635,14 +2013,21 @@ semantics and needs almost no new code:
   (`#readArtifact` in `src/serve/data_plane.ts`); a worker with no resolvable
   dispatch is refused there too. `queryData` caps predicate length and
   post-filters results, rejecting outright any query that touches access-control
-  or infrastructure behavior data. `listVersions` is the one verb with no scope
-  assertion, and `readOutput` applies only the control-plane exclusion.
+  or infrastructure behavior data. `listVersions`, `readDefinition`,
+  `readOutput` and `resolveModel` assert no type scope, only the control-plane
+  exclusion. Every capability read, like every data-plane route, is refused for
+  a worker with no active dispatch, or with several and no `dispatchId`, and
+  that refusal is audited (see [serve-audit](serve-audit.md#worker-secret-loads)).
   `POST /data/query` and `POST /data/outputs` apply the same checks as those
   methods, run the control-plane post-filter on
   every page before it is sent, re-check before each later page that the
   dispatch is still registered, and take the dispatch from the credential, not
   from the request body; their body is capped at `MAX_WORKER_READ_BODY_BYTES`
   before it is parsed.
+
+An event source's credential belongs to a run, not to a worker session, and is
+checked before every other route; see
+[Event sources on a worker](#event-sources-on-a-worker).
 
 ## Scheduling, fan-out, and provisioning
 
@@ -1743,18 +2128,34 @@ A step declares its requirements in workflow YAML with four placement fields
 for all steps, job-level overrides workflow, step-level overrides job, and an
 omitted field inherits from the parent. An explicit `labels: {}` clears the
 inherited labels; the step then runs locally only if no `target` or `platform`
-remains in effect (`src/serve/dispatch_service.ts`).
+remains in effect (`src/serve/dispatch_service.ts`). A `target`, `platform` or
+label value that is, or resolves to, the empty string clears that field too
+(`clearEmptyPlacement` in `src/domain/workflows/placement.ts`), checked both
+before and after the step's expressions resolve, so an empty input default
+means local rather than a selector no worker can match. On a remote-only serve
+such a step is refused at once, and the refusal names the field that was
+empty. `workflow validate` warns when a placement field is exactly a string
+input a caller could set to the empty string: one without `default: ''`, an
+`enum`, a `const`, `minLength: 1` or a `pattern` that refuses it. A non-empty
+default does not count, since it only fills an omitted input. This turns what
+used to be a step queued until `queueTimeout` into a step that runs on the
+orchestrator, so on a serve that allows local execution anyone who may run such
+a workflow can steer an unconstrained worker input onto the orchestrator;
+remote-only mode is the serve-wide guard. The run logs each cleared field, at
+warning level when the step is left with no placement.
 
 Inheritance crosses into nested workflows: a child workflow's steps start from
 the placement and affinity key of the step that called it, unless that step
 says `placement: own` or the child places itself. The rules are in "Placement
 of a nested run" in `design/primitives/workflows.md`.
 
-**`forEach` is the fan-out construct.** It already expands one step template
-into N parallel instances (`ForEachExpansionService`), so `forEach` over a list
-plus a label selector is "fan out across the fleet". The existing step-level
-`concurrency` field now caps in-flight dispatches rather than in-process method
-runs.
+**`forEach` spreads a list across workers.** It expands one step template
+into N parallel instances (`ForEachExpansionService`), and each instance
+dispatches to any matching worker. It does not run once per worker: an offline
+worker is missed and a resume re-runs passed instances. Running a job once on
+every matching worker is `fanOut` ("Fan-out jobs and lanes" below). The
+step-level `concurrency` field caps in-flight dispatches rather than in-process
+method runs.
 
 v1 dispatch fits the existing execution loop. Jobs and steps already run
 concurrently within each topological level (`mergeWithConcurrency` from
@@ -1770,9 +2171,12 @@ work.
 ### Fan-out jobs and lanes
 
 A job with `fanOut` runs once per matching worker, as a lane pinned to that
-worker (swamp-club#3824; the job field and its rules are in "Fan-out Jobs" in
-`design/primitives/workflows.md`). Planning is pure domain code apart from one
-port, and the lane engine in `execution_service.ts` uses it at job start.
+worker (swamp-club#3824). "Fan-out Jobs" in `design/primitives/workflows.md`
+holds the job field and its validation, lanes in the run record, rollouts,
+gates, resume, the glossary of fan-out terms used here, and the operational
+notes on the environment, workspaces and hosts that restart. This section is
+the scheduling side. Planning is pure domain code apart from one port, and the
+lane engine in `execution_service.ts` uses it at job start.
 
 - **`WorkerPoolReader`** (`src/domain/remote/worker_pool.ts`) returns the pool
   a plan is made from. Serve's implementation
@@ -1788,10 +2192,13 @@ port, and the lane engine in `execution_service.ts` uses it at job start.
   still cannot see control-plane records.
 - **`planFanOut(selector, policy, pool)`** (`src/domain/remote/scheduler.ts`)
   matches labels and platform exactly as `eligibleWorkers` does and gives every
-  match one disposition, in name order: `excluded` for unverified or draining
-  workers (whatever their connection), `waiting`, `skipped` or `failed` for
-  disconnected ones by `offline`, and `dispatch` for the rest. Only `dispatch`
-  and `waiting` members get a lane. With fewer lanes than `minWorkers`
+  match one disposition, in name order: `waiting`, `skipped` or `failed` by
+  `offline` for a connected unverified worker whose probe is pending (reason
+  `unverified`, read through `PoolWorker.verificationPending`, which the serve
+  pool reader takes from the gateway) and for a disconnected one, pending or
+  not (reason `disconnected`); `excluded` for a draining worker or an
+  unverified one whose probe failed (whatever their connection); and
+  `dispatch` for the rest. Only `dispatch` and `waiting` members get a lane. With fewer lanes than `minWorkers`
   (default 1, never 0), the plan is refused and holds no members.
 - **`planBatches`** and **`nextBatch`** (`src/domain/remote/rollout.ts`).
   Batches take `dispatch` lanes in name order, then `waiting` lanes, so the
@@ -1803,6 +2210,11 @@ port, and the lane engine in `execution_service.ts` uses it at job start.
   lane starts, even inside a batch. Lanes already running finish, and the lanes
   that never started are held. Plan-time `failed`, `skipped` and `excluded`
   members are not lanes and never count toward the budget.
+- **`fanOut.jitter`** spreads each batch's first dispatches over a random
+  window, so a fan-out's lanes do not dispatch, and fetch their step bundles
+  from serve, in the same second. The lane engine applies it per lane, from the
+  batch's start; "Lane start jitter" in `design/primitives/workflows.md` holds
+  the rules.
 
 The value objects (`FanOutPolicy`, `RolloutPolicy`, `FanOutPlan`,
 `FanOutMember`) live in `src/domain/remote/fan_out.ts`, not with the workflow
@@ -1830,11 +2242,19 @@ moves, with nothing to release when the job ends.
 
 **Eligibility at dispatch.** Before every attempt of a lane step,
 `laneDispatchVerdict` (`src/domain/remote/scheduler.ts`) reads the worker's
-live snapshot:
+live snapshot, and the gateway's `verificationPending` for it:
 
-- unverified or draining: the step fails with `WorkerIneligibleError` (`worker_ineligible`) and nothing
-  is sent. This holds for every lane step, not only the first, as a draining
-  pinned worker already fails an affinity group today.
+- draining, or unverified with a failed probe: the step fails with
+  `WorkerIneligibleError` (`worker_ineligible`) and nothing is sent. This holds
+  for every lane step, not only the first, as a draining pinned worker already
+  fails an affinity group today.
+- unverified with a probe running or owed (an enrollment or reconnect under
+  verify-on-enroll whose probe has not finished, or a probe refused for
+  capacity): the step queues, as the scheduler never offers an unverified
+  worker. It is sent once the probe passes, and fails `worker_ineligible` as
+  soon as it fails, since the gateway's `onWorkerVerifyFailed` wakes the
+  waiting lanes. Pending is tracked, never inferred from a missing failure
+  reason, so an unverified worker no probe is coming for stays ineligible.
 - disconnected or absent: the step queues on its target until the worker
   reconnects, or fails at `queueTimeout` with the usual "Timed out waiting for
   a worker matching target" error.
@@ -1849,13 +2269,10 @@ serve's (`WorkerPoolReader.queueTimeoutMs`). Under `offline: skip` or `fail`,
 `resumedLaneVerdict` fails such a lane before anything is sent. A lane whose
 worker left the pool binds `self.worker` from the scope the plan recorded.
 
-**Run-record integrity.** Lane steps are ordinary steps of the job, so the
-v3 run-record judge (`judgeRunRecord` in
-`src/domain/datastore_v3/content_bindings.ts`) checks their outputs and data
-like any step. It also freezes the plan: a run's first record holds none, a
-plan may be added only while every step of its job is pending, its lanes carry
-no steps of their own, and once present it never changes and its job is never
-dropped.
+**Run-record integrity.** Lane steps are ordinary steps of the job, and the
+v3 run-record judge freezes the plan, its snapshot, halts and gates; see
+"Run-record fields and what the judge freezes" in
+`design/primitives/workflows.md`.
 
 ### Host launching is a swamp workflow
 
@@ -1882,6 +2299,15 @@ provisioning can fan out across them.
 
 ## Failure, reconnection, and retry
 
+**A serve with no worker.** A remote-only serve whose workers are all gone
+still answers `/ready` 200, by design: workers enroll through the listener a
+load balancer routes by `/ready`, so a `/ready` that failed for want of
+workers would keep them out for good. The admin health snapshot carries an
+unhealthy `workers` component instead, and with `--min-workers` set,
+`GET /ready/workers` answers 503 `too_few_workers` for monitors and updaters.
+Point a load balancer at `/ready`, never at `/ready/workers`. See "Worker
+readiness" in `design/primitives/serve.md`.
+
 Immediate writes make naive retry unsafe. Writes are **not idempotent**:
 `dataId` is a fresh UUID and each save bumps a version counter, so re-running a
 step that already wrote creates duplicate versions and orphaned artifacts. This
@@ -1897,15 +2323,11 @@ double execution. A worker whose token loses its authority gets no grace
 window, since it can never re-enroll (see "Cutting off a token's workers"
 below).
 
-- **Worker reconnects within the window** (same `{token, machineId}`): it stays
-  the same pool member, with a fresh session credential. As built, the
-  in-flight dispatch does not survive the drop. The RPC pending state dies
-  with the socket on both ends, and the worker aborts its in-flight execution
-  when the channel closes, so a reconnected worker can never double-execute. A
-  step that had **not written** is re-dispatched to the reconnected worker or
-  any other match, which looks the same as resuming. If a **write** had landed,
-  the step fails the run under the write-then-fail rule below.
-- **Worker does not reconnect within the window:** the lease ends the same way.
+- **Worker reconnects within the window** (same process, by `instanceUuid`): it
+  stays the same pool member, with a fresh session credential, and its **held
+  dispatches** resume; see below. The step is never started again.
+- **The dispatch is lost:** the worker does not reconnect within the window,
+  comes back as a new process, or cannot hold a dispatch.
   A **no-write** step re-dispatches to another matching worker. A
   **write-bearing** step fails the run and surfaces the partial state, as a
   local mid-method crash does today. swamp does not auto-retry crashed methods
@@ -1917,6 +2339,108 @@ below).
   `worker_busy` or `worker_draining`. Nothing ran, so the step goes back to the
   scheduler whatever it declares about writes, and is still bound by its
   `queueTimeout`. A fleet probe names one worker and fails instead.
+
+### Held dispatches
+
+A worker that declares `dispatch.resume` keeps its dispatches in
+`RunningDispatches` (`src/worker/running_dispatches.ts`), which lives as long as
+the process, not the socket. On a drop the runner keeps going. It still reaches
+the data plane, since its dispatch credential does not depend on the socket. On
+serve, `WorkerGateway.dispatch` keeps waiting, so the slot, lease, lent locks and
+credential all stay as they were.
+
+1. The worker reconnects. It pings such a serve every 15 s and gives an answer
+   30 s, so it also leaves a connection that died without closing in time to
+   come back within the window. The enroll reply's `resumableDispatchIds` names the
+   dispatches serve still waits for, and the worker stops every other one. A
+   serve that cannot resume sends no list, so the worker holds nothing for it.
+2. Serve calls `worker.dispatch.resume` with the last event sequence it has. The
+   worker replays the later events and answers with the result, which it may
+   have had since before the reconnect. It buffers 1 MiB of events and says in
+   the step's output if some were lost.
+3. Serve sends `worker.dispatch.settled` once it is done with a dispatch, however
+   it ended. Until then the worker keeps the result, as a reply sent on a dying
+   socket may never have arrived.
+
+Neither side can run a step twice this way: the worker starts a dispatch id once,
+and serve re-dispatches only after it stops waiting for the first attempt.
+Neither waits past the window. The two clocks start when each side sees the
+drop, so on a total network loss a cut-off runner can outlive serve's wait by up
+to a window; `writes: true` covers steps whose side effects make that matter.
+
+**A credential that ends, ends the hold.** Only a drop and the 8-hour close leave
+a dispatch held. While it is, serve keeps the session listed
+(`registerHeldSession`), so a revoke, rotation, expiry or deprovisioning loses
+the dispatch and its credential at once, as it would with the socket open. The
+run reports it once the worker returns or its window ends, as for any lost
+worker.
+
+**What a drop still breaks:**
+
+- `deleteData`, `putSecret` and `runModel` calls in flight. Whether they took
+  effect is unknown, so they are not sent again and the method gets an error;
+  serve cancels the nested run. Reads are sent again.
+
+  A call made while disconnected waits for the reconnect. The worker therefore
+  limits each attempt (`RESUMABLE_CALL_TIMEOUT_MS`, longer than its pings take to
+  find a dead connection), and the runner's own limit covers an attempt, the hold
+  and another attempt.
+- A data-plane request whose connection was reset fails at once. One whose
+  connection died without closing is recovered; see below.
+- The rest of an affinity group: a step pinned to a worker that is disconnected
+  when it starts still fails.
+- An enrollment probe, which the reconnect starts afresh.
+
+### Requests on a dead connection
+
+When a leader is lost to its follower, the follower ends the sockets it opened
+to it as soon as it leads, or reads another serve named as the leader
+(`LeaderLink.leaderNamed`). It does not wait for them to close: a frozen leader
+never closes one. A client waiting on a run there gets the refusal it gets when a
+leader dies, and a relayed worker reconnects. A client connected straight to a
+frozen leader is not told.
+
+A connection that dies without closing leaves the runner's data-plane requests
+waiting on it, with nothing to say so. The worker's pings find it out for the
+control socket, so on every resume the supervisor sends the runner
+`runner.reconnected`, and `DataPlaneClient` stops relying on its old connections:
+
+- It takes a new HTTP client, as a pooled connection may be dead and HTTP/2 puts
+  every request on one. A follower does the same for its leader when a relayed
+  worker leaves (`LeaderLink.renewClients`).
+- It sends every request still without a reply again. The first reply wins. The
+  original is kept, since after an ordinary drop its connection may be healthy.
+  The request's own deadline still covers all attempts.
+
+**A write takes effect once.** The runner numbers its unary writes within the
+dispatch (`WRITE_SEQ_HEADER`), and serve's `DispatchWrites`
+(`src/serve/dispatch_writes.ts`) runs each number once. A repeat waits for the
+first one's reply or is given it, so a stalled serve is still waited out. Serve
+takes a number only once the whole body is in, so an original stuck half-way
+cannot block its repeat. `WRITE_OPEN_FROM_HEADER` names the lowest number still
+unanswered, which lets serve drop older replies and refuse a late original. Past
+its limits serve forgets the oldest replies, and a repeat of one is refused, never
+run. The register lives in memory and ends with the dispatch.
+
+**Silence is doubted too,** since the data connection can die while the control
+socket stays healthy. A numbered write with no reply for 30 s is sent again on a
+new HTTP client, and every 60 s after that. A slow write is therefore received
+twice in ordinary use, and only its number keeps it from being saved twice. Reads
+are not repeated on silence; they fail at their own 60 s deadline.
+
+**A file's content cannot be sent twice,** so after a resume, or 30 s without a
+reply, the runner asks serve about the upload every 10 s (`GET /data/writers/<id>`). It takes the saved file if
+there is one, and waits while bytes move, serve is saving, or the method has
+nothing to send yet. When neither end has moved for 40 s of answered checks, it
+discards the upload (`DELETE`), which rolls it back, and the step fails saying the
+file was not saved.
+
+A serve without the `data.writeOnce` capability gets no write twice, so there a
+write on a dead connection still waits out its deadline. A reply cut off after its
+headers is not asked for again.
+
+An upload serve has not seen at all gets 5 minutes instead of 40 s when no
+reconnect explains it, as it may be queued behind a busy follower.
 
 ### Write-bearing classification
 
@@ -1932,17 +2456,22 @@ Two mechanisms decide whether a dispatch is write-bearing:
 - **Declared at the step level (`writes: true`):** a step, job or workflow may
   set `writes: true` in the workflow YAML. The dispatch is then marked
   write-bearing **before the method body runs**, so a worker disconnect fails
-  the run immediately instead of re-dispatching, even with no data-plane write.
+  the run instead of re-dispatching once the dispatch is lost, even with no
+  data-plane write.
   Steps that change external systems (API calls, `kubectl apply`, SSH commands)
   without calling `writeResource` need this, because the orchestrator cannot
   observe those side effects. Inheritance is child-wins: step overrides job, job
   overrides workflow.
 
+A nested run a worker asks for marks the dispatch before the run starts, in the
+same way as a data-plane write.
+
 With both `writes: true` and runtime writes, `recordFirstWrite` is a no-op on
 the already-marked dispatch.
 
-Transparent re-dispatch (or mid-step resume) of a write-bearing step is a later
-feature that must first solve write idempotency. v1 does not promise it.
+Transparent re-dispatch of a write-bearing step is a later feature that must
+first solve write idempotency. v1 does not promise it. Resuming a held dispatch
+does not need it, since the step runs once.
 
 ### Pre-enrollment failure handling
 
@@ -1953,8 +2482,8 @@ connection error with two guards:
 - **Permanent failure detection.** `isPermanentEnrollmentFailure`
   (`src/worker/connect.ts`) decides a coded rejection by its code. The gateway
   codes redeem failures (`token_revoked`, `token_expired`, `token_mismatch`,
-  `token_not_found`, `enrollment_allowance_exhausted`), and these plus
-  `protocol_mismatch` and `invalid_token` make up
+  `token_not_found`, `enrollment_allowance_exhausted`, `label_conflict`), and
+  these plus `protocol_mismatch` and `invalid_token` make up
   `PERMANENT_ENROLLMENT_ERROR_CODES` (`src/domain/remote/protocol.ts`). Any
   other coded rejection, such as `token_unreadable` or `token_not_synced`, is
   retried. The gateway looks up the token's definition before `redeem` and runs
@@ -1969,22 +2498,49 @@ connection error with two guards:
   like `expired-runners` cannot make a retryable failure permanent. On a
   permanent failure the worker stops at once with a clear error.
 
-- **Retry budget.** A failure that looks like serve restarting (a refused
-  connection, or a 502, 503 or 504 at the upgrade, `probeServeRestarting`) is
+- **Retry budget.** After a failed connect, `probeServe` tells four cases
+  apart: serve is `restarting` (a refused connection, or a 502, 503 or 504 at
+  the upgrade), it is `unreachable` (no HTTP answer: a reset, a DNS failure, no
+  route, a TLS failure, a timeout), something is `limited` (a 429), or something
+  `answered` (any other status, such as a 401 or 403). A restarting serve is
   retried with exponential backoff (1 s doubling to 30 s) until 5 minutes
   (`PRE_ENROLL_RETRY_BUDGET_MS`) have passed since the first failure of the
   current streak; the last sleep is shortened so one final attempt lands at the
-  budget. Any other failure (a 401 or 403, a DNS failure, a timeout) gives up
-  after 3 consecutive attempts (`MAX_PRE_ENROLL_FAILURES`). The streak resets whenever a `connectOnce` attempt returns normally
-  (after an enrolled session ends), so blips during an established session do
-  not accumulate. This lets an enrolled worker ride out a `swamp serve` restart
-  that refuses connections for several seconds or minutes.
+  budget. An unreachable or limited one gets the same budget once this process
+  has enrolled, since the address has then proved right. Before that, and
+  whenever something answered, the worker gives up after 3 consecutive attempts
+  (`MAX_PRE_ENROLL_FAILURES`). Behind a serve host the same rule holds, since
+  its router passes on the workspace's status at the upgrade. The streak resets
+  whenever a `connectOnce` attempt returns normally (after an enrolled session
+  ends), so blips during an established session do not accumulate. This lets an
+  enrolled worker ride out a `swamp serve` restart or a network cut of several
+  seconds or minutes.
 
-Socket drops after enrollment, while the worker is running dispatches, still
-use exponential backoff and reconnect normally. A brief network interruption
-during a session should not end the worker. A restart longer than the 60 s
-reconnection grace window still loses the worker's in-flight leases, as
-described under "Failure, reconnection, and retry" above.
+- **A 429** is waited out for as long as its `Retry-After` asks, plus as much
+  again at random, or for at most 10 s and with nothing added while a dispatch
+  is held. It neither adds to the 3 refusals nor clears them: serve itself
+  answers 429 to a server token it keeps refusing, and a worker with such a
+  token must still stop. `Retry-After` comes from the probe, which sends no
+  token, so serve's own 429 is retried with the normal backoff. Over `wss://`
+  the socket error can hide the status and the probe gets a 401 there, so
+  serve's own 429 counts as a refusal; a proxy's 429 is seen either way.
+
+- **Retrying inside the hold.** While the worker holds a dispatch
+  (`RunningDispatches.holding`), it waits at most 10 s between attempts
+  (`HELD_RECONNECT_MAX_DELAY_MS`) instead of 30 s, and leaves an attempt that
+  has not opened after 10 s (`HELD_CONNECT_TIMEOUT_MS`), since a network that
+  drops packets would otherwise hold one attempt for longer than serve waits.
+  The next attempt follows 1 s after one it left. A cut of up to about 50 s
+  therefore ends inside the 60 s grace window. The window starts when each side
+  sees the drop: a worker whose connection dies without closing sees it 30 to 45
+  s in, through its pings. With nothing held there is no such limit, because a
+  proxy that first starts serve may take longer. The delay a busy serve asks for
+  (`enroll_busy`) is kept.
+
+A brief network interruption during a session therefore ends neither the worker
+nor its steps. A serve restart loses the worker's in-flight dispatches whatever
+its length, since the new process waits for none of them, and so does a drop
+longer than the 60 s window.
 
 ## Security and trust
 
@@ -2004,6 +2560,10 @@ contracts; it does not authenticate a record against an actor who can directly
 rewrite trusted server storage. Authenticated storage provenance is outside
 this issue's scope.
 
+A worker can also ask serve to run another behavior's method. Those runs hold
+the step's vault scope and step grants, and cannot target swamp's own types or
+`command/shell` (see [Nested runs from a worker](#nested-runs-from-a-worker)).
+
 Proxying everything and shipping code is a net security gain over provisioning
 credentials and extensions onto workers:
 
@@ -2022,14 +2582,14 @@ credentials and extensions onto workers:
   step that needs them, as in the out-of-process resolution pattern of the
   removed execution-drivers design.
 
-  **Secret delivery on the worker (protocol version 6).** Serve loads nothing
+  **Secret delivery on the worker (protocols 6 and 7).** Serve loads nothing
   before it dispatches. The dispatch carries the step's global and method
   arguments with their sentinels in place (`execution.globalArgs`,
   `execution.methodArgs`) and one reference-only entry per sentinel they carry
   (`referenceBag`: sentinel, vault reference, encoding, data-origin flag,
   JSON-value mark and location, from `VaultSecretBag.referenceEntriesFor`). It
   carries no `secretValues`, no entry values and no resolved arguments, and
-  the runner and the supervisor both refuse a version 6 frame that does
+  the runner and the supervisor both refuse a frame that does
   (`plaintextFieldsOf`). The same computation gives serve the dispatch's bag
   (`ActiveDispatch.bagReferences`), so what serve admits is what the worker
   loads. The runner rebuilds the bag (`VaultSecretBag.fromReferenceEntries`)
@@ -2049,65 +2609,34 @@ credentials and extensions onto workers:
   `method_event`; serve calls the caller's `onArgumentsValidated` on it, at
   most once per attempt and only before the result (swamp-club#3681). A
   re-dispatch after a lost worker builds the frame again for the new worker,
-  so a version 6 attempt always loads its own values. Because the frame is
+  so each attempt loads its own values. Because the frame is
   chosen per worker, serve picks the worker first and builds the frame after:
   `gateway.dispatch` refuses with `version_changed` and sends nothing when the
   worker re-enrolled at another version in between, and the step is
   scheduled again.
 
-  `readResource` on a version 6 worker reads a tagged sensitive field through
-  the load route with its resource claim; a method's own vault read by name
-  (`context.vaultService.get`) still takes `resolveSecret`, held to the
-  dispatch's allowlist as on version 5, and serve refuses a resource claim on
-  `resolveSecret` from a version 6 dispatch. Annotations and `putSecret` take
-  the capability verbs on both versions.
-
-  **Secret delivery on the worker (protocol version 5).** For a version 5
-  worker, serve builds today's frame once it has chosen that worker: it loads
-  the step's `vault.get()` values once per attempt
-  (design/enablers/typed-secrets.md Section 3.3), validates the arguments and
-  calls `onArgumentsValidated`, and a re-dispatch of the same attempt to
-  another version 5 worker reuses them. A frame that cannot be built (a vault
-  error, a refused parse) fails the step before any lease or registration,
-  not as a lost worker. Beside the resolved args, the dispatch carries the step's
-  `VaultSecretBag` entries (`secretBag`: sentinel, value, data-origin flag) that
-  the attempt holds values for, and its method args with the sentinels intact
-  (`unresolvedMethodArgs`). A worker that receives both rebuilds the bag
-  (`VaultSecretBag.fromEntries`) as `context.vaultSecrets` and builds the step
-  from the unresolved args, so the method execution service resolves them on the
-  worker exactly as a local run does: extension behaviors get plaintext args,
-  and a `command/shell` step gets `vault.get()` and sensitive data values as
-  `__SWAMP_VAULT_N` environment variables, never in its `sh -c` argv. Both
-  fields are optional, so adding them left the protocol version unchanged: a
-  worker that predates them drops them and runs the resolved args, with the
-  values in its command line as before, and a newer worker under an older
-  orchestrator does the same. The sentinel format the schema validates is part
-  of the protocol, though: when the prefix grew to 128 bits (swamp-club#3558)
-  the version went to 5, so a worker on either side of that change is refused
-  at enrollment rather than failing on its first secret-bearing dispatch.
+  `readResource` reads tagged sensitive fields through the load route with a
+  resource claim. A method's direct vault reads and annotation reads use
+  `resolveSecret`, subject to the dispatch allowlist. Serve refuses resource
+  claims on that verb. Writes still use `putSecret`.
 
 - **Data in a shell step's `run`** (swamp-club#3868) is placed by serve for the
   shell of the worker each attempt is dispatched to, by the platform it
   enrolled with: `DispatchService` calls the request's `placeArguments` while
   it builds the frame, so a re-dispatch after a lost worker is placed again for
   its replacement. The frame carries `run` with `__SWAMP_IN_N` references and
-  the text in `env`, so no protocol field was added and version 5 and 6 workers
-  run it as they run any arguments. A version 5 frame is placed once, on the
-  sentinel form, and the placement is carried onto its resolved arguments and
-  its `unresolvedMethodArgs` with the values substituted afterwards, since the
-  placer cannot tell data from a secret's value in resolved text. A worker
-  whose platform swamp does not know is refused.
+  the text in `env`. Placement happens while secret sentinels are intact.
+  A worker whose platform swamp does not know is refused.
 
   **The protected load route (typed-secrets 5.1).** `POST /data/secrets`
   (`src/serve/dispatch_secret_loads.ts`) answers a list of vault references with
-  their values, so a version 6 runner loads its step's bag itself and the
+  their values, so each runner loads its step's bag itself and the
   dispatch carries references only
   (design/enablers/typed-secrets.md Section 9). It accepts the per-dispatch
   credential alone, with none of the sole-dispatch fallback the other data
   routes take. It answers only for references in the dispatch's bag
   (`ActiveDispatch.bagReferences`, the references the step's arguments carry),
-  or for one a verified resource claim admits, the same claim `resolveSecret`
-  checks (`ResourceClaimVerifier` in
+  or for one a verified resource claim admits (`ResourceClaimVerifier` in
   `src/serve/dispatch_secret_authorization.ts`), at most 16 distinct resources
   per request. A claim is verified against tagged fields only: typed-secrets 5.2
   adds no schema fallback for a legacy untagged record on serve, so such a
@@ -2119,52 +2648,45 @@ credentials and extensions onto workers:
   joins the dispatch's redactor, and after the reads serve checks again that the
   credential and the registration still hold, so a read in flight when the
   dispatch ends gets 410 and no value. Every reply is `no-store`, and serve
-  audit records one metadata-only event per request. Typed-secrets 5.1 added it
-  with no caller; 5.2 made version 6 runners its callers and raised
-  `REMOTE_PROTOCOL_VERSION` to 6. A version 5 worker keeps its plaintext frame
-  until 5.3 removes it, and a version 6 worker under a version 5 serve is still
-  refused at enrollment.
+  audit records one metadata-only event per request.
 
-  **Secret redaction.** Vault-derived values must be scrubbed from all persisted
-  output (log resources, result resources and workflow-run records) before they
-  reach durable storage or the WS event stream. Two layers enforce this:
+  **Secret redaction.** Vault-derived values must be scrubbed from logs, errors
+  and workflow-run records before they reach durable storage or the WS event
+  stream, and the ones marked secret from resource data too (**Expression
+  Security** in [vaults](../primitives/vaults.md)). Two layers enforce this:
 
   1. **Worker-side (source redaction):** the runner keeps one
      `SecretRedactor` per dispatch, registered as an active process redactor
      from the first frame for the runner process's lifetime (including
-     buffered tracing shutdown), and shares it with the method context. For a
-     version 6 dispatch it starts empty and grows with every value the load
-     route returns, before the method receives it; for a version 5 dispatch it
-     is seeded from the values the orchestrator ships (`secretValues`). On
-     both, the vault proxy adds every value `resolveSecret` returns and the
+     buffered tracing shutdown), and shares it with the method context.
+     It starts empty and grows with each value returned by the load route
+     or `resolveSecret` before the method receives it. The
      method's parse adds the sensitive values it delivers, so
-     `writeResource` data, the streamed output events,
+     the streamed output events,
      the result frame (the console capture, swamp-club#3080, and the error
      message, swamp-club#3525) and the runner's own stderr (its LogTape sink
      and both console writers) are all masked before they leave the
-     runner. For a version 5 dispatch the worker supervisor scrubs the
-     shipped values from runner stderr once more before re-logging it at debug
-     (swamp-club#3526). A version 6 dispatch ships none, so that second pass
-     has nothing to add: runner output that bypasses the runner's own
-     redaction (a Deno panic or a V8 fatal error after a load) is re-logged
-     unscrubbed.
+     runner. The supervisor has no secret values to mask a second time.
+     Output bypassing runner redaction, such as a fatal runtime error, can
+     reach the supervisor's debug log unscrubbed.
   2. **Serve (defense in depth):** the orchestrator stores a per-dispatch
      `SecretRedactor` on the `ActiveDispatch` registration, seeded with the
-     values a version 5 frame ships, or for a version 6 frame with the
      sensitive literals its arguments hold as authored, and grown with every
      value `resolveSecret` or the load route delivers to that dispatch; a step
      dispatched without secrets gets its redactor on the first delivery
      (swamp-club#3527). When the data plane persists a worker's
      `writeResource` call, it passes this redactor to `createResourceWriter`,
-     catching any value the worker side missed. A failed dispatch's
-     `result.error` goes through the same redactor before the step-lease fail
-     record and the step's error (swamp-club#3525), so a worker that predates
-     the runner-side scrub cannot put a value in a durable lease record.
+     which masks the marked values. The writer's `vault_value_stored_warning`
+     returns in the reply (`vaultValueWarnings`) for the worker to raise. A
+     failed dispatch's `result.error` goes through the same redactor before the
+     step-lease fail record and the step's error (swamp-club#3525), so a worker
+     that predates the runner-side scrub cannot put a value in a durable lease
+     record.
      The output lines of streamed `method_event` events and the result's
      console capture go through it too before they reach the run log and the
      WS stream, with each event's type, stream and level left as sent. It is
      read as each line arrives, so it holds every value delivered so far: a
-     version 6 run loads nothing on serve, so the run's own redactor never
+     remote step loads nothing on serve, so the run's own redactor never
      sees the step's values and this is the second scrub of that output.
      **Known limit:** the file-writer path (`POST /data/writers` and its
      `line`/`content` requests) does not get the redactor (`#openWriter` in
@@ -2174,6 +2696,10 @@ credentials and extensions onto workers:
   Both layers use the same `SecretRedactor` class and
   `extractSensitiveFieldValues` utility that local execution has always used;
   the invariant is the same, extended across the dispatch boundary.
+  A method's own `context.vaultService.get` is registered on both sides of it, by
+  the worker's vault proxy and, for a local method, by the view of the vault
+  service that `buildMethodContext` (`src/domain/models/method_context.ts`)
+  gives it. Stored resource data keeps such a value on both.
 
 - The **enrollment token** binds up to `maxEnrollments` machines by their
   durable `machineId`. The `{token, machineId}` pair is a bearer reconnection
@@ -2219,12 +2745,12 @@ credentials and extensions onto workers:
 | Enrollment handshake                 | **New**: token redemption, machine binding, label exchange, session-credential issue                                                         |
 | Built-in worker-management behaviors | **New**: `worker`, `enrollment-token`, `step-lease`; `swamp worker token` + mint behavior                                                    |
 | Remote `MethodContext` adapters      | **New**: proxy implementations of the repository/vault/data-writer ports                                                                     |
-| Capability protocol verbs            | **New**: nine `capability.*` verbs over ws (metadata) plus the h2 data-plane routes (bytes)                                                  |
+| Capability protocol verbs            | **New**: ten `capability.*` verbs over ws (metadata) plus the h2 data-plane routes (bytes)                                                  |
 | Environment shipping                 | **New**: per-dispatch orchestrator env snapshot, worker-memory only                                                                          |
 | Spool + append write modes           | **New**: worker-local spool for `getFilePath`; `POST /data/writers/{id}/line` for `writeLine`                                                |
 | HTTP/2 data plane + auth             | **New**: worker-initiated bulk transfer; bearer-token auth, existing spec-write enforcement                                                  |
 | Label scheduler + direct target      | **New**: data-backed pool, label/platform matching, target by name/uuid; step-level `target:`/`labels:`/`platform:` YAML fields              |
-| Lease + reconnection + failure       | **New**: grace window, full re-dispatch of no-write steps after a drop, write-then-fail                                                      |
+| Lease + reconnection + failure       | **New**: grace window, held dispatches, full re-dispatch of lost no-write steps, write-then-fail                                                      |
 | `swamp worker connect` command       | **New**: the CLI command a worker runs to connect                                                                                            |
 
 Report bundles do not ship: `reportBundleFingerprints` is always `[]`
@@ -2242,7 +2768,7 @@ In scope:
   covers single-host.
 - One dispatch runner process per dispatch, for crash isolation and a clean
   environment; extension code fetched on a cache miss and loaded in the runner.
-- Remote `MethodContext`: nine capability verbs plus data-plane routes,
+- Remote `MethodContext`: ten capability verbs plus data-plane routes,
   spool-on-finalize `getFilePath`, line appends that land per request. Checks
   skipped for remote steps; reports at the orchestrator.
 - The orchestrator's full env snapshot per dispatch, in worker memory only,
@@ -2256,7 +2782,8 @@ In scope:
 - Label + platform scheduling and direct targeting by name/uuid over the
   data-backed pool; step-level `target:`/`labels:`/`platform:` fields; `forEach`
   fan-out within the existing level-parallel loop.
-- Reconnection grace window; a drop after a write fails the run.
+- Reconnection grace window, through which a running step is held; a step lost
+  after a write fails the run.
 - The mint behavior and connect contract, so host launching is a swamp workflow
   (mint behavior → vault → launch behavior → worker connects), bootstrapped on
   the loopback executor.
@@ -2287,9 +2814,10 @@ Non-goals for v1:
 - **Level-bounded dispatch.** Fan-out breadth at any moment is bounded by the
   steps ready in the current topological level and their concurrency caps, not
   by fleet size. A cross-level ready-step queue is future work.
-- **Whole-environment dispatch.** Every dispatched step gets the full
-  orchestrator environment snapshot; per-token or per-label scoping is a later
-  refinement.
+- **Serve-wide dispatch environment.** Every dispatched step gets the
+  orchestrator's environment snapshot, minus the denylist. A serve-wide
+  allowlist (`dispatch-env-allow`) narrows it; per-label or per-token scoping
+  does not exist. A fan-out job sends the snapshot to every matching host.
 - **Bookkeeping method outputs are not reaped by serve.** `WorkerGcService`
   reaps ended lease and dispatch records (see "Worker, token and bookkeeping
   reaping"), but each lease or dispatch transition also writes a method output
@@ -2297,16 +2825,19 @@ Non-goals for v1:
   removes those.
 - **Control-socket replies are capped below 64 MiB.** A reply still on the
   socket that exceeds `MAX_RPC_FRAME_BYTES` (a single `readOutput`, a
-  `worker.dispatch` result, or `queryData` from a version 5 or 6 worker) fails
+  `worker.dispatch` result, or `queryData` from a version 6 worker) fails
   that call with `frame_too_large`. The data-plane read routes load their whole
   result in serve's memory before streaming it; they do not page, and the
   worker's unary read deadline (`DATA_PLANE_TIMEOUT_MS`, 60 s) covers the whole
   streamed reply.
-- **No in-flight resume.** A dispatch that loses its control socket is
-  re-dispatched from scratch if no write had landed
-  (`src/serve/dispatch_service.ts`); partial progress on the worker is lost.
+- **A dispatch is held only so long.** A drop past the grace window, or a
+  restart of the worker or serve, loses it: it is re-dispatched from scratch if
+  no write had landed (`src/serve/dispatch_service.ts`), and partial progress on
+  the worker is lost. See [Held dispatches](#held-dispatches).
 - **No certificate pinning.** Worker TLS trust is CA-based (`--ca-cert`).
 - **Report bundles do not ship.** Reports run at the orchestrator only.
+- **A nested run's method runs on serve's host.** `runModel` from a worker is not
+  placed. Work that must run on a worker is a workflow step.
 - **`continueCondition` is dropped for remote steps** (see
   [The capability protocol](#the-capability-protocol)).
 - **HTTP/2 is whatever Deno negotiates.** The listener passes no
@@ -2329,8 +2860,11 @@ every run instead; see
    serve's extensions itself once the change is on disk (swamp-club#3594): the
    response carries a `serveReload` outcome, and the CLI reports it. In
    `--json` mode it prints its own `{ "serveReload": … }` document, with
-   `null` and the reload command when serve did not reload. A change made any
-   other way, such as a pull on the host without `--server`, needs a reload:
+   `null` and the reload command when serve did not reload. A serve without
+   `--hot-reload` still rescans extension workflow dirs and the schedule after
+   such a change, so a pulled extension's workflows are found at once, while its
+   behavior types keep the loaded code until a reload. A change made any other
+   way, such as a pull on the host without `--server`, needs a reload:
    - **Local**: `swamp serve reload` reads `.swamp/serve.pid`, checks the
      process start time recorded beside it, and sends SIGHUP
    - **Remote**: `swamp serve reload --server wss://host:port` sends a
@@ -2354,6 +2888,10 @@ helper changed (swamp-club#4214). It is forced past the unchanged-files check
 the per-run refresh makes, so it runs even when serve's last pass saw the same
 files (swamp-club#4309). A failed local refresh is reported only after
 the rest of the reload has refreshed pulled extensions and serve configuration.
+`reloadedCount` counts the repo-local behavior types this refresh replaced with
+changed code, as well as the pulled and newly discovered extension types
+(swamp-club#4306). A type that only kept its previous bundle, because the edit
+failed to bundle, is not counted.
 
 The reload after an extension change made through serve is narrower. The
 admin extension handlers call `ConnectionContext.extensionChangeReloader`, which
@@ -2435,17 +2973,45 @@ Serve execution paths resolve types through
 `src/cli/commands/serve.ts`) before `get()`. Concurrent callers share one load
 promise via `typeLoadPromises` and wait rather than fail.
 
+### Replaced bundle versions
+
+A bundle carries its own copy of what it imports, so one edit to a shared file
+loads a new version of every extension that imports it. `import()` keeps each
+version for the life of the process, which filled serve's heap
+(swamp-club#6385). Serve therefore calls `releaseReplacedBundles()` as it
+starts, and `loadBundleModule` (`src/domain/extensions/bundle_module.ts`) then
+evaluates a bundle as a `node:vm` `SourceTextModule`. That is the same realm,
+with the same permissions, Zod instance and module semantics, but the module is
+an ordinary object that is garbage collected once nothing refers to it.
+
+- URLs stay content-addressed: one URL is one module, an unchanged bundle is
+  never evaluated again, and only the latest version of a bundle is held.
+- A run in flight holds the version it started with and finishes on it. So does
+  an instance built from a version, such as an open datastore or vault
+  provider, until it is replaced.
+- Freed means at V8's next major collection, so heap in use climbs between
+  collections and falls back.
+- Dynamic imports use `vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER`. A function
+  there keeps every module that has it in memory;
+  `integration/bundle_module_rules_test.ts` refuses one.
+- The CLI and remote workers load each version once and keep `import()`. The
+  tests in `bundle_module_test.ts` hold both loaders to one contract. Two
+  differences remain: serve evaluates a bundle again after a load that failed,
+  where `import()` repeats the failure, and it copies a builtin's exports when
+  the bundle loads.
+- `integration/extension_version_release_test.ts` fails if a Deno upgrade, or a
+  registry, starts keeping old versions of any extension kind.
+
 ### Known Limitations
 
 - **SIGHUP carries no payload**: a single extension cannot be targeted; all
   pulled extensions are reloaded, at a cost proportional to their number.
 - **Windows**: SIGHUP is not available. `--hot-reload` fails with a clear
   message on Windows.
-- **V8 module cache**: import URLs are content-addressed
-  (`?fp=<source_fingerprint>&h=<sha256 of bundle>`). V8 never evicts an ES
-  module, so each bundle version loaded stays in memory for the life
-  of the process. Heap grows once per changed bundle, not per reload;
-  reloading unchanged extensions costs no heap (swamp-club#2340).
+- **An extension can keep its own old version**: a replaced version is freed
+  once nothing uses it (see
+  [Replaced bundle versions](#replaced-bundle-versions)), so one that leaves a
+  timer running, or puts something on `globalThis`, stays in memory.
 
 ## Refresh of Edited Local Models
 

@@ -17,11 +17,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-/**
- * not called in production yet: the sidecar still takes its replica from
- * v3ReplicaSetting() alone
- */
-
 import type { DatastoreProvider } from "../../../domain/datastore/datastore_provider.ts";
 import type { ReplicaPathStore } from "../../../domain/datastore/replica_path_store.ts";
 import {

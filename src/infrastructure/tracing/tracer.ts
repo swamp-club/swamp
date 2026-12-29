@@ -30,6 +30,7 @@ import {
   trace,
   type Tracer,
 } from "@opentelemetry/api";
+import { runFileSink } from "../logging/run_file_sink.ts";
 
 const TRACER_NAME = "swamp";
 
@@ -103,16 +104,23 @@ async function returnInSpan(
   }
 }
 
-function recordSpanError(span: Span, error: unknown): void {
+/** masked here, as the span is exported after the run's redactor is gone */
+export function setSpanError(span: Span, error: unknown): void {
   span.setStatus({
     code: SpanStatusCode.ERROR,
-    message: error instanceof Error ? error.message : String(error),
+    message: runFileSink.redactActive(
+      error instanceof Error ? error.message : String(error),
+    ),
   });
+}
+
+function recordSpanError(span: Span, error: unknown): void {
+  setSpanError(span, error);
   if (error instanceof Error) {
     span.addEvent("exception", {
       "exception.type": error.name,
-      "exception.message": error.message,
-      "exception.stacktrace": error.stack ?? "",
+      "exception.message": runFileSink.redactActive(error.message),
+      "exception.stacktrace": runFileSink.redactActive(error.stack ?? ""),
     });
   }
 }
@@ -168,7 +176,8 @@ export function activeSpanAttributeSetter(): (attributes: Attributes) => void {
 }
 
 export function markActiveSpanError(message: string): void {
-  trace.getActiveSpan()?.setStatus({ code: SpanStatusCode.ERROR, message });
+  const span = trace.getActiveSpan();
+  if (span) setSpanError(span, message);
 }
 
 export function withSpan<T>(
@@ -177,6 +186,36 @@ export function withSpan<T>(
   fn: (span: Span) => Promise<T>,
 ): Promise<T> {
   return runInSpan(name, { attributes }, fn);
+}
+
+/** startTime is wall-clock epoch milliseconds (Date.now()), for a span opened only after a cheap check found work */
+export function withSpanSince<T>(
+  name: string,
+  attributes: Attributes,
+  startTime: number,
+  fn: (span: Span) => Promise<T>,
+): Promise<T> {
+  return runInSpan(name, { attributes, startTime }, fn);
+}
+
+/** for synchronous work, such as opening a SQLite file, that no promise wraps */
+export function withSyncSpan<T>(
+  name: string,
+  attributes: Attributes,
+  fn: (span: Span) => T,
+): T {
+  return getTracer().startActiveSpan(name, { attributes }, (span) => {
+    try {
+      const result = fn(span);
+      span.setStatus({ code: SpanStatusCode.OK });
+      return result;
+    } catch (error) {
+      recordSpanError(span, error);
+      throw error;
+    } finally {
+      span.end();
+    }
+  });
 }
 
 /**
@@ -224,17 +263,7 @@ function runInSpan<T>(
         return result;
       },
       (error) => {
-        span.setStatus({
-          code: SpanStatusCode.ERROR,
-          message: error instanceof Error ? error.message : String(error),
-        });
-        if (error instanceof Error) {
-          span.addEvent("exception", {
-            "exception.type": error.name,
-            "exception.message": error.message,
-            "exception.stacktrace": error.stack ?? "",
-          });
-        }
+        recordSpanError(span, error);
         span.end();
         throw error;
       },
@@ -277,17 +306,7 @@ export function withServerSpan<T>(
           return result;
         },
         (error) => {
-          span.setStatus({
-            code: SpanStatusCode.ERROR,
-            message: error instanceof Error ? error.message : String(error),
-          });
-          if (error instanceof Error) {
-            span.addEvent("exception", {
-              "exception.type": error.name,
-              "exception.message": error.message,
-              "exception.stacktrace": error.stack ?? "",
-            });
-          }
+          recordSpanError(span, error);
           span.end();
           throw error;
         },

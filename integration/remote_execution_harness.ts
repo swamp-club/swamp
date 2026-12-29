@@ -37,6 +37,7 @@ import { DispatchService } from "../src/serve/dispatch_service.ts";
 import { DispatchRegistry } from "../src/serve/dispatch_registry.ts";
 import { BundleRegistry } from "../src/serve/bundle_registry.ts";
 import { DataPlane } from "../src/serve/data_plane.ts";
+import { SourceRuns } from "../src/serve/source_runs.ts";
 import {
   ENROLLMENT_TOKEN_MODEL_TYPE,
   tokenSecretKey,
@@ -71,8 +72,16 @@ export interface Orchestrator {
   repoContext: ReturnType<typeof createRepositoryContext>;
   gateway: WorkerGateway;
   dispatchService: DispatchService;
+  bundles: BundleRegistry;
+  sourceRuns: SourceRuns;
   serverUrl: string;
   shutdown: () => Promise<void>;
+  /** closes every worker socket, as a network drop would */
+  dropConnections: () => void;
+  /** drops every frame on the open sockets, which stay open, as a dead route does */
+  deadenConnections: () => void;
+  /** as a revoke does: ends every hold on a dropped worker's dispatches */
+  endHolds: () => void;
   mintToken: (
     name: string,
     opts?: { maxEnrollments?: number | "unlimited" },
@@ -87,7 +96,19 @@ export interface Orchestrator {
 
 export async function startOrchestrator(
   repoDir: string,
-  opts?: { skipInit?: boolean; trustProxy?: boolean },
+  opts?: {
+    skipInit?: boolean;
+    trustProxy?: boolean;
+    dispatchScope?: boolean;
+    graceWindowMs?: number;
+    /** a worker finds an orchestrator that takes over on the same one */
+    port?: number;
+    onWorkerRemoved?: (worker: { name: string; instanceUuid: string }) => void;
+    /** given every control frame, in both directions */
+    onFrame?: (data: string) => void;
+    /** takes each worker socket in place of the bare gateway, as serve does */
+    acceptSocket?: (socket: WebSocket, gateway: WorkerGateway) => void;
+  },
 ): Promise<Orchestrator> {
   if (!opts?.skipInit) {
     const libCtx = createLibSwampContext({});
@@ -149,9 +170,18 @@ export async function startOrchestrator(
     }
   };
 
-  const capabilityService = new CapabilityService({ repoDir, repoContext });
   const dispatches = new DispatchRegistry();
+  const capabilityService = new CapabilityService({
+    repoDir,
+    repoContext,
+    // serve passes it always; most tests here read outside their dispatch
+    ...(opts?.dispatchScope ? { dispatches } : {}),
+  });
+  const sockets = new Set<WebSocket>();
+  const holds = new Set<() => void>();
+  const dead = new WeakSet<WebSocket>();
   const bundles = new BundleRegistry();
+  const sourceRuns = new SourceRuns();
   const dispatchService = new DispatchService({
     repoDir,
     repoContext,
@@ -164,7 +194,9 @@ export async function startOrchestrator(
     repoDir,
     repoContext,
     capabilityService,
-    graceWindowMs: 1_000,
+    sourceRuns,
+    graceWindowMs: opts?.graceWindowMs ?? 1_000,
+    ...(opts?.onWorkerRemoved ? { onWorkerRemoved: opts.onWorkerRemoved } : {}),
     onWorkerIdle: (worker) => dispatchService.notifyWorkerIdle(worker),
     onGraceExpired: (worker) => dispatchService.notifyGraceExpired(worker),
     onWorkerEnrolled: (worker) => dispatchService.notifyWorkerEnrolled(worker),
@@ -177,6 +209,7 @@ export async function startOrchestrator(
     sessions: gateway.sessions,
     dispatches,
     bundles,
+    sourceRuns,
     workerReads: capabilityService,
     onFirstWrite: (dispatch) => dispatchService.recordFirstWrite(dispatch),
   });
@@ -185,7 +218,7 @@ export async function startOrchestrator(
   await sweepStaleRecords({ repoContext });
 
   const server = Deno.serve(
-    { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+    { port: opts?.port ?? 0, hostname: "127.0.0.1", onListen: () => {} },
     async (req) => {
       const upgrade = req.headers.get("upgrade") ?? "";
       if (upgrade.toLowerCase() === "websocket") {
@@ -194,23 +227,37 @@ export async function startOrchestrator(
           opts?.trustProxy ?? false,
         );
         const { socket, response } = Deno.upgradeWebSocket(req);
+        sockets.add(socket);
+        if (opts?.acceptSocket) {
+          socket.addEventListener("close", () => sockets.delete(socket));
+          opts.acceptSocket(socket, gateway);
+          return response;
+        }
         const attachment = gateway.attachTransport(
           {
             send: (data) => {
-              if (socket.readyState === WebSocket.OPEN) {
+              if (socket.readyState === WebSocket.OPEN && !dead.has(socket)) {
+                opts?.onFrame?.(data);
                 socket.send(data);
               }
             },
           },
-          undefined,
+          () => socket.close(),
           forwardedPrefix,
         );
         socket.onmessage = (event) => {
-          if (typeof event.data === "string") {
+          if (typeof event.data === "string" && !dead.has(socket)) {
+            opts?.onFrame?.(event.data);
             attachment.feed(event.data);
           }
         };
-        socket.onclose = () => attachment.closed();
+        socket.onclose = () => {
+          sockets.delete(socket);
+          attachment.closed((abandon) => {
+            holds.add(abandon);
+            return () => holds.delete(abandon);
+          });
+        };
         return response;
       }
       const dataPlaneResponse = await dataPlane.handle(req);
@@ -248,7 +295,18 @@ export async function startOrchestrator(
     repoContext,
     gateway,
     dispatchService,
+    bundles,
+    sourceRuns,
     serverUrl: `ws://127.0.0.1:${port}`,
+    dropConnections: () => {
+      for (const socket of sockets) socket.close();
+    },
+    deadenConnections: () => {
+      for (const socket of sockets) dead.add(socket);
+    },
+    endHolds: () => {
+      for (const abandon of [...holds]) abandon();
+    },
     shutdown: async () => {
       await server.shutdown();
       // wait for the disconnect and queue records still being written, so they

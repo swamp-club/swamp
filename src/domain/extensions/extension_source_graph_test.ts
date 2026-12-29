@@ -273,3 +273,53 @@ Deno.test("withoutSymlinkedModules: drops the JSR dist-tag imports of a module o
     { importer: "/r/ok.ts", specifier: "jsr:@s/y@next", tag: "next" },
   ]);
 });
+
+Deno.test("mergeSourceGraphs: unions npm and jsr imports Deno cannot load, once per importer and specifier", () => {
+  const range = {
+    importer: "/r/a.ts",
+    specifier: "@std/path/join",
+    target: "jsr:/@std/path@>=1.0.0 <2/join",
+    reason: "Invalid package specifier",
+  };
+  const other = {
+    importer: "/r/b.ts",
+    specifier: "npm:ms@>=1.0.0",
+    target: "npm:ms@>=1.0.0",
+    reason: "Invalid package specifier",
+  };
+  const merged = mergeSourceGraphs([
+    { ...graphOf(["/r/a.ts"], []), unloadablePackageImports: [range] },
+    {
+      ...graphOf(["/r/a.ts", "/r/b.ts"], []),
+      unloadablePackageImports: [range, other],
+    },
+  ]);
+  assertEquals(merged.unloadablePackageImports, [range, other]);
+  const plain = mergeSourceGraphs([graphOf(["/r/a.ts"], [])]);
+  assertEquals(plain.unloadablePackageImports, undefined);
+});
+
+Deno.test("withoutSymlinkedModules: drops the unloadable package imports of a module only a symlink reaches", () => {
+  const kept = {
+    importer: "/r/ok.ts",
+    specifier: "npm:ms@<2",
+    target: "npm:ms@<2",
+    reason: "Invalid package specifier",
+  };
+  const graph: SourceModuleGraph = {
+    ...graphOf(["/r/root.ts", "/r/link.ts", "/r/ok.ts"], [
+      edge("/r/root.ts", "/r/link.ts", 0),
+      edge("/r/root.ts", "/r/ok.ts", 1),
+    ]),
+    unloadablePackageImports: [
+      { ...kept, importer: "/r/link.ts" },
+      kept,
+    ],
+  };
+  const free = withoutSymlinkedModules(
+    graph,
+    "/r/root.ts",
+    new Set(["/r/link.ts"]),
+  );
+  assertEquals(free.graph.unloadablePackageImports, [kept]);
+});

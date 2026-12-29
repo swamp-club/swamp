@@ -170,6 +170,37 @@ Deno.bench({
   },
 });
 
+// a workflow step in serve creating its definition: registered last, since its
+// writes leave the directory too recent for the groups before it
+const hot = countingIndex("step in a hot directory");
+reads.set("step in a hot directory", { files: 0, iterations: 0 });
+await hot.findByName("warm-up");
+reads.set("step in a hot directory", { files: 0, iterations: 0 });
+let hotRound = 0;
+
+Deno.bench({
+  name:
+    `index: a step in a ${STORED}-file directory: a name miss, a noted save, a lookup by id`,
+  group: "hot",
+  n: 20,
+  warmup: 1,
+  async fn(b) {
+    const name = `hot-${hotRound++}`;
+    const id = crypto.randomUUID();
+    const path = join(runnerDir, `${name}.yaml`);
+    iteration("step in a hot directory");
+    b.start();
+    await hot.findByName(name);
+    await Deno.writeTextFile(
+      path,
+      `type: ${TYPE}\nid: ${id}\nname: ${name}\nversion: 1\ntags: {}\nglobalArguments: {}\nmethods: {}\n`,
+    );
+    await hot.noteWritten(path);
+    await hot.findAllById(id);
+    b.end();
+  },
+});
+
 globalThis.addEventListener("unload", () => {
   for (const [label, { files, iterations }] of reads) {
     if (iterations === 0) continue;

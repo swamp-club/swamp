@@ -29,6 +29,8 @@ const [os, arch] = platform.split("-");
 const decoder = new TextDecoder();
 // install.sh is the Unix installer; install.ps1 covers Windows.
 const ignore = Deno.build.os === "windows";
+// a stall fails its test with the output so far, not the run at its cap
+const INSTALL_TIMEOUT_MS = 60_000;
 
 function archiveKey(version: string): string {
   return `swamp/${version}/binary/${os}/${arch}/swamp-${version}-binary-${platform}.tar.gz`;
@@ -82,6 +84,14 @@ if [[ -n "$out" ]]; then cp "$file" "$out"; else cat "$file"; fi
 ! $effective || printf '%s' "$url"
 `;
 
+// install.sh tries these after curl, and the host's own would reach the network
+const fallbackDownloaders = ["wget", "ftp"];
+const stubFallback = (name: string) =>
+  `#!/bin/sh
+printf '${name} %s\\n' "$*" >> "$FIXTURE_ROOT/calls"
+exit 1
+`;
+
 interface Fixture {
   store: string;
   dest: string;
@@ -102,6 +112,11 @@ async function withInstaller(fn: (f: Fixture) => Promise<void>) {
   try {
     for (const dir of [bin, store, dest, build]) await Deno.mkdir(dir);
     await Deno.writeTextFile(join(bin, "curl"), stubCurl, { mode: 0o755 });
+    for (const name of fallbackDownloaders) {
+      await Deno.writeTextFile(join(bin, name), stubFallback(name), {
+        mode: 0o755,
+      });
+    }
     await Deno.writeTextFile(join(root, "calls"), "");
     await Deno.writeTextFile(
       join(build, "swamp"),
@@ -112,6 +127,7 @@ async function withInstaller(fn: (f: Fixture) => Promise<void>) {
     await Deno.mkdir(join(store, dirname(key)), { recursive: true });
     const tar = await new Deno.Command("tar", {
       args: ["-czf", join(store, key), "-C", build, "swamp"],
+      signal: AbortSignal.timeout(INSTALL_TIMEOUT_MS),
     }).output();
     assert(tar.success, decoder.decode(tar.stderr));
     const bytes = await Deno.readFile(join(store, key));
@@ -127,8 +143,13 @@ async function withInstaller(fn: (f: Fixture) => Promise<void>) {
         await Deno.writeTextFile(join(store, "swamp", bare, "version"), body);
       },
       async run(version, env = {}) {
-        const result = await new Deno.Command("sh", {
+        const log = join(root, "install.log");
+        // the output goes to a file, not a pipe: a stalled grandchild would
+        // hold a pipe open past the timeout
+        const child = new Deno.Command("sh", {
           args: [
+            "-c",
+            'exec sh "$0" "$@" >"$INSTALL_LOG" 2>&1',
             join(repo, "scripts", "install.sh"),
             `--version=${version}`,
             `--platform=${platform}`,
@@ -140,16 +161,34 @@ async function withInstaller(fn: (f: Fixture) => Promise<void>) {
             FIXTURE_ROOT: root,
             FULL: full,
             TERM: "dumb",
+            INSTALL_LOG: log,
             ...env,
           },
           clearEnv: true,
-          stdout: "piped",
-          stderr: "piped",
-        }).output();
-        return {
-          success: result.success,
-          output: decoder.decode(result.stdout) + decoder.decode(result.stderr),
-        };
+          stdin: "null",
+          stdout: "null",
+          stderr: "null",
+        }).spawn();
+        let timedOut = false;
+        // SIGKILL: install.sh traps SIGTERM and runs the trap only once its
+        // foreground child exits
+        const timer = setTimeout(() => {
+          timedOut = true;
+          child.kill("SIGKILL");
+        }, INSTALL_TIMEOUT_MS);
+        let status: Deno.CommandStatus;
+        try {
+          status = await child.status;
+        } finally {
+          clearTimeout(timer);
+        }
+        const output = await Deno.readTextFile(log);
+        if (timedOut) {
+          throw new Error(
+            `install.sh --version=${version} did not finish within ${INSTALL_TIMEOUT_MS} ms. Its output so far:\n${output}`,
+          );
+        }
+        return { success: status.success, output };
       },
       async calls() {
         return (await Deno.readTextFile(join(root, "calls"))).trim().split("\n")
@@ -181,6 +220,7 @@ Deno.test({
       assertStringIncludes(result.output, `release '${full}' complete`);
       const installed = await new Deno.Command(join(f.dest, "swamp"), {
         args: ["--version"],
+        signal: AbortSignal.timeout(INSTALL_TIMEOUT_MS),
       }).output();
       assertEquals(decoder.decode(installed.stdout).trim(), `swamp ${full}`);
       const calls = await f.calls();
@@ -292,10 +332,11 @@ for (const version of ["20261021.120000", "2026102.120000.0", "20261021.120000.0
     fn: () =>
       withInstaller(async (f) => {
         await f.run(version);
-        assertEquals(
-          (await f.calls()).filter((call) => call.endsWith("/version")),
-          [],
-        );
+        const calls = await f.calls();
+        assertEquals(calls.filter((call) => call.endsWith("/version")), []);
+        for (const name of fallbackDownloaders) {
+          assert(calls.some((call) => call.startsWith(`${name} `)), name);
+        }
       }),
   });
 }

@@ -22,7 +22,8 @@
  * the view may lag and a chunk absent from the datastore is not reported
  */
 
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { openGatedDatabase } from "./commits_db_gate.ts";
 import { exists } from "@std/fs";
 import { join } from "@std/path";
 import {
@@ -189,7 +190,8 @@ export async function inspectV3Content(
       ? undefined
       : new FileSystemStorage(options.datastoreConfig.path));
 
-  const db = new DatabaseSync(dbPath, { readOnly: true });
+  const connection = openGatedDatabase(dbPath, { readOnly: true });
+  const db = connection.db;
   try {
     // A reader can meet a writer's lock while the WAL index is rebuilt.
     db.exec("PRAGMA busy_timeout=5000");
@@ -265,7 +267,7 @@ export async function inspectV3Content(
       torn: torn.listed,
     };
   } finally {
-    db.close();
+    connection.close();
   }
 }
 

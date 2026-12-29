@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { JSON_MODE_WARNING_PROPERTY } from "../../infrastructure/logging/json_mode_warning.ts";
 import {
   assertEquals,
   assertNotEquals,
@@ -200,6 +201,8 @@ function createMockDataRepo(): UnifiedDataRepository {
     save: () => Promise.resolve({ version: 1 }),
     append: () => Promise.resolve(),
     stream: async function* () {},
+    streamStored: async function* () {},
+    getStoredContent: () => Promise.resolve(null),
     getContent: () => Promise.resolve(null),
     ensureContentLocal: () => Promise.resolve("current" as const),
     isContentAcceptedSync: () => true,
@@ -208,6 +211,7 @@ function createMockDataRepo(): UnifiedDataRepository {
     nextId: () => generateDataId(),
     getPath: () => "",
     getContentPath: () => "",
+    readablePath: () => Promise.resolve(""),
     collectGarbage: () =>
       Promise.resolve({ versionsRemoved: 0, bytesReclaimed: 0 }),
     allocateVersion: () =>
@@ -222,7 +226,9 @@ function createMockDataRepo(): UnifiedDataRepository {
     findByNameSync: () => null,
     listVersionsSync: () => [],
     getContentSync: () => null,
+    getStoredContentSync: () => null,
     findAllForModelSync: () => [],
+    findSpecLatestForModelSync: () => [],
     findAllGlobalSync: () => [],
     findByTaggedName: () => Promise.resolve([]),
     rename: () => {
@@ -2931,6 +2937,11 @@ function warningTexts(records: LogRecord[]): string[] {
     .map((r) => r.message.map(String).join(""));
 }
 
+function jsonModeLine(records: LogRecord[]): string {
+  const warning = records.find((r) => r.level === "warning");
+  return String(warning?.properties[JSON_MODE_WARNING_PROPERTY]);
+}
+
 Deno.test("UserModelLoader buildIndex: pulled extension reusing its bundle after a source change logs no warning (swamp-club#2354)", async () => {
   const run = await reconcileAfterSourceChange({
     pulled: true,
@@ -2962,6 +2973,7 @@ Deno.test("UserModelLoader buildIndex: unexpected rebundle failure warns once, w
   assertEquals(warnings.length, 1, "exactly one warning per failed rebundle");
   assertStringIncludes(warnings[0], "Rebundle failed for");
   assertStringIncludes(warnings[0], "simulated bundle failure");
+  assertStringIncludes(jsonModeLine(run.records), "simulated bundle failure");
 });
 
 Deno.test("UserModelLoader buildIndex: expected rebundle failure warns once that the bundle could not be regenerated (swamp-club#2354)", async () => {
@@ -2978,6 +2990,7 @@ Deno.test("UserModelLoader buildIndex: expected rebundle failure warns once that
   assertEquals(warnings.length, 1, "exactly one warning per failed rebundle");
   assertStringIncludes(warnings[0], "could not be regenerated");
   assertStringIncludes(warnings[0], "will retry on next command");
+  assertStringIncludes(jsonModeLine(run.records), "simulated bundle failure");
 });
 
 Deno.test("UserModelLoader buildIndex: unchanged content does not rebundle even with new mtime", async () => {

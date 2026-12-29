@@ -22,6 +22,7 @@ import {
   authenticateDelegatedToken,
   delegationLookupFor,
   isDelegatedSecret,
+  type OAuthClientAllowed,
 } from "./delegated_token_auth.ts";
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
@@ -34,6 +35,7 @@ import {
   validateServerToken,
   verifyServerTokenSecret,
 } from "../domain/models/access/server_token_model.ts";
+import { processRuntimeSlot } from "../infrastructure/runtime/process_runtime.ts";
 import { VaultService } from "../domain/vaults/vault_service.ts";
 import type { AuditEmitter } from "../domain/serve_audit/audit_emitter.ts";
 import type {
@@ -44,6 +46,11 @@ import { buildAuditEvent } from "../domain/serve_audit/audit_event_builder.ts";
 import { resolveActorIdentity } from "../domain/serve_audit/actor_identity.ts";
 import { parsePrincipal, type Principal } from "../domain/access/principal.ts";
 import type { TokenAdmissionChecker } from "./token_admission.ts";
+import {
+  type MemberMembershipIndex,
+  memberMembershipIndexFor,
+  tokenMemberships,
+} from "./member_membership_index.ts";
 import { parseClient } from "../domain/access/client.ts";
 import { assertAuthenticatablePrincipal } from "../domain/access/service_principal.ts";
 import {
@@ -53,6 +60,21 @@ import {
 } from "./known_usernames.ts";
 
 const logger = getSwampLogger(["serve", "token-auth"]);
+
+// one body whatever the reason, so a refusal never tells a caller whether a
+// token name exists; the reason goes to serve's log
+export const TOKEN_REFUSED_MESSAGE = "Unauthorized: invalid token";
+
+export function tokenRefusedResponse(): Response {
+  return new Response(TOKEN_REFUSED_MESSAGE, { status: 401 });
+}
+
+export function tokenRefusedFailure(): Response {
+  return Response.json(
+    { code: "unauthorized", message: TOKEN_REFUSED_MESSAGE },
+    { status: 401 },
+  );
+}
 
 const TOKEN_DATA_NAME = "token-main";
 
@@ -65,6 +87,8 @@ export interface ServerTokenAuthDeps {
   readonly now?: () => number;
   /** the directory delegated tokens are checked against, when not registered */
   readonly delegations?: DelegationLookup;
+  /** where a minted token borrows its member's memberships, when not registered */
+  readonly memberships?: MemberMembershipIndex;
 }
 
 export interface TokenAuthAuditContext {
@@ -73,6 +97,10 @@ export interface TokenAuthAuditContext {
   readonly sourceIp?: string;
   readonly requestId?: string;
   readonly ingress?: string;
+  /** the resource an MCP sign-in's token is bound to; only /mcp passes one */
+  readonly audience?: string;
+  /** whether an MCP sign-in's app is still on this node's allowlist */
+  readonly oauthClientAllowed?: OAuthClientAllowed;
   readonly resolvedUserNames?: Readonly<Record<string, string>>;
   readonly onUsernamesResolved?: UsernamesResolved;
 }
@@ -182,6 +210,25 @@ export interface TokenRefusalNodeState {
 }
 
 let nodeState: (() => TokenRefusalNodeState) | undefined;
+
+/**
+ * replaces this cache's copy of a token record with the datastore's when that
+ * one pairs with the secret; true when it did
+ */
+export type ServerTokenRecordRefresh = (
+  name: string,
+  secret: string,
+) => Promise<boolean>;
+
+const tokenRecordRefresh = processRuntimeSlot(() => ({
+  refresh: undefined as ServerTokenRecordRefresh | undefined,
+}));
+
+export function setServerTokenRecordRefresh(
+  refresh: ServerTokenRecordRefresh | undefined,
+): void {
+  tokenRecordRefresh().refresh = refresh;
+}
 
 export function setTokenRefusalNodeState(
   state: (() => TokenRefusalNodeState) | undefined,
@@ -371,6 +418,10 @@ export async function authenticateServerToken(
   authDeps?: ServerTokenAuthDeps,
 ): Promise<ServerTokenAuthResult> {
   if (presented.length > MAX_TOKEN_LENGTH) {
+    logger.warn(
+      "Token authentication refused (invalid-format): {length} characters, over the {max} limit",
+      { length: presented.length, max: MAX_TOKEN_LENGTH },
+    );
     return {
       ok: false,
       error: "Token exceeds maximum length",
@@ -383,6 +434,8 @@ export async function authenticateServerToken(
       presented,
       authDeps?.delegations ?? delegationLookupFor(repoContext),
       authDeps?.now?.() ?? Date.now(),
+      auditContext?.audience,
+      auditContext?.oauthClientAllowed,
     );
     if (!delegated.ok) return delegated;
     if (admission !== null) {
@@ -406,6 +459,10 @@ export async function authenticateServerToken(
 
   const split = splitServerToken(presented);
   if (split === null) {
+    logger.warn(
+      "Token authentication refused (invalid-format): {length} characters, not <name>.<secret>",
+      { length: presented.length },
+    );
     return {
       ok: false,
       error: "Invalid token format: expected <name>.<secret>",
@@ -420,14 +477,14 @@ export async function authenticateServerToken(
         {},
         () => createServerTokenAuthDeps(repoDir, repoContext),
       );
-    const token = await withSpan(
+    let token = await withSpan(
       "swamp.serve.token_auth.read_token",
       {},
       () => deps.readToken(split.name),
     );
     const nowMs = deps.now?.() ?? Date.now();
     validateServerToken(token, split.name, presented, nowMs);
-    const matchKey = vaultMatchKey(repoDir, token);
+    let matchKey = vaultMatchKey(repoDir, token);
     if (matchKey !== undefined && vaultMatchedRecently(matchKey, nowMs)) {
       // the vault's secret matched this fingerprint: the presented one must too,
       // and a miss is refused as the vault comparison refuses it
@@ -447,7 +504,20 @@ export async function authenticateServerToken(
       // the presented secret is the vault's; it must also be the one this
       // record was minted with, or the credential would authenticate as another
       // mint's principal
-      await verifyServerTokenSecret(token, secret);
+      try {
+        await verifyServerTokenSecret(token, secret);
+      } catch (error) {
+        const refresh = tokenRecordRefresh().refresh;
+        if (!(error instanceof ServerTokenSecretMismatchError) || !refresh) {
+          throw error;
+        }
+        // a peer writing the same version can leave this cache another mint's record
+        if (!await refresh(split.name, secret).catch(() => false)) throw error;
+        token = await deps.readToken(split.name);
+        validateServerToken(token, split.name, presented, nowMs, secret);
+        await verifyServerTokenSecret(token, secret);
+        matchKey = vaultMatchKey(repoDir, token);
+      }
       if (matchKey !== undefined) rememberVaultMatch(matchKey, nowMs);
     }
 
@@ -489,6 +559,10 @@ export async function authenticateServerToken(
     );
     if (refused) return refused;
 
+    const memberships = await tokenMemberships(
+      token,
+      deps.memberships ?? memberMembershipIndexFor(repoContext),
+    );
     rememberTokenUsername(auditContext, token);
     emitTokenUseAuditEvent(auditContext, split.name, principal, token);
     logger.info("Authenticated token {name} as {principal}", {
@@ -498,8 +572,8 @@ export async function authenticateServerToken(
     return {
       ok: true,
       principalId: token.principalId,
-      collectives: token.collectives,
-      groups: token.groups,
+      collectives: memberships.collectives,
+      groups: memberships.groups,
       tokenName: split.name,
       tokenCreatedAt: token.createdAt,
       tokenExpiresAt: token.expiresAt,
@@ -575,13 +649,17 @@ export async function authenticateDashboardSession(
       token,
     );
     if (refused) return refused;
+    const memberships = await tokenMemberships(
+      token,
+      memberMembershipIndexFor(repoContext),
+    );
     rememberTokenUsername(auditContext, token);
     emitTokenUseAuditEvent(auditContext, binding.tokenName, principal, token);
     return {
       ok: true,
       principalId: token.principalId,
-      collectives: token.collectives,
-      groups: token.groups,
+      collectives: memberships.collectives,
+      groups: memberships.groups,
       tokenName: binding.tokenName,
       tokenCreatedAt: token.createdAt,
       tokenExpiresAt: token.expiresAt,
@@ -676,6 +754,14 @@ async function admissionRefusal(
   if (admission === null) return undefined;
   const result = await admission.serverToken(token);
   if (result.admitted) return undefined;
+  if (result.unavailable) {
+    // nobody was denied on the lists, so this is a transient refusal, not an audited denial
+    logger.warn(
+      "Token authentication refused for {name} (vault-error): {reason}",
+      { name: tokenName, reason: result.reason },
+    );
+    return { ok: false, error: "Authentication failed", reason: "vault-error" };
+  }
   return refuseNotAdmitted(
     auditContext,
     tokenName,

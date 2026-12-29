@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DefinitionNameTakenError } from "../../domain/definitions/definition_name_taken.ts";
 import { ensureDir } from "@std/fs";
 import {
   basename,
@@ -28,12 +29,15 @@ import {
 } from "@std/path";
 import { getLogger } from "@logtape/logtape";
 import {
+  commitClaim,
+  commitCreated,
   removeSignalled,
   stageTyped,
   typedStagingActive,
   withChangeSignalled,
 } from "./unit_of_work_scope.ts";
 import {
+  autoDefinitionCreate,
   definitionDeleteBatches,
   definitionSaveBatches,
   type PriorFile,
@@ -60,16 +64,19 @@ import {
   type YAMLMap,
 } from "yaml";
 import { assertSafePath } from "./safe_path.ts";
+import { parseDefinitionText } from "./definition_file_parse.ts";
 import {
   resolveEffectiveDefinitionsDir,
   SWAMP_SUBDIRS,
   swampPath,
 } from "./paths.ts";
 import { readDirSorted } from "./sorted_dir_entries.ts";
+import { createAutoDefinitionLock } from "./auto_definition_lock.ts";
 import { AutoDefinitionNameIndex } from "./auto_definition_name_index.ts";
 import type {
   DefinitionIdLookup,
   DefinitionNameIndex,
+  NamedDefinitionMatch,
 } from "./definition_id_index.ts";
 import {
   currentDiagnosticTally,
@@ -80,12 +87,20 @@ import {
   unreadableRecordsUnder,
   warnUnreadableLeftOut,
 } from "./unreadable_records.ts";
-import type { DefinitionRepository } from "../../domain/definitions/repositories.ts";
+import type {
+  DefinitionRepository,
+  SaveDefinitionOptions,
+} from "../../domain/definitions/repositories.ts";
+import type { UnreadableConfigFile } from "../../domain/unreadable_config_file.ts";
 import type {
   MarkDirtyHook,
   UnreadableContentLookup,
 } from "../../domain/datastore/datastore_sync_service.ts";
-import { ModelType } from "../../domain/models/model_type.ts";
+import {
+  coerceModelType,
+  ModelType,
+  type ModelTypeInput,
+} from "../../domain/models/model_type.ts";
 import {
   createDefinitionId,
   Definition,
@@ -94,6 +109,7 @@ import {
   isFilenameSafeDefinitionName,
 } from "../../domain/definitions/definition.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
+import { normalizeModelTypeName } from "../../domain/models/control_plane_types.ts";
 import { isUuid } from "../../domain/models/model_lookup.ts";
 import {
   findLiteralSensitiveGlobalArgs,
@@ -114,10 +130,13 @@ export interface DefinitionByIdSnapshot {
   /** what findById returns on a fresh repository, its errors included */
   find(type: ModelType, id: DefinitionId): Promise<Definition | null>;
   declaresType(id: DefinitionId, type: ModelType): boolean;
+  /** each may hold a definition that find and declaresType answer as absent */
+  readonly unreadable: readonly UnreadableConfigFile[];
 }
 
 interface SnapshotFile {
   readonly dir: string;
+  readonly root: string;
   readonly isSymlink: boolean;
   readonly read:
     | { definition: Definition | null }
@@ -147,6 +166,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
   >();
   private nameIndex: DefinitionNameIndex | undefined;
   private idIndex: DefinitionIdLookup | undefined;
+  private saveObserver: ((path: string) => Promise<void>) | undefined;
 
   constructor(
     private readonly repoDir: string,
@@ -164,9 +184,10 @@ export class YamlDefinitionRepository implements DefinitionRepository {
   }
 
   async findById(
-    type: ModelType,
+    typeInput: ModelTypeInput,
     id: DefinitionId,
   ): Promise<Definition | null> {
+    const type = coerceModelType(typeInput);
     // the file must declare this id: a definition named with this UUID lives at
     // the same path
     const legacyPath = this.getLegacyPath(type, id);
@@ -233,9 +254,17 @@ export class YamlDefinitionRepository implements DefinitionRepository {
       return await this.locateByIdInDir(secondaryBaseDir, type, id);
     }
     const typeDir = join(secondaryBaseDir, type.toDirectoryPath());
-    const match = (await this.idIndex.findAllById(id)).find((found) =>
-      !found.primary && dirname(found.path) === typeDir
-    );
+    const inTypeDir = (all: NamedDefinitionMatch[]) =>
+      all.find((found) => !found.primary && dirname(found.path) === typeDir);
+    const all = await this.idIndex.findAllById(id);
+    // a copy elsewhere answers the index without the new file in this type's
+    // directory, which a lookup may not have relisted; an empty answer is fresh
+    const match = inTypeDir(all) ??
+      (all.length > 0
+        ? inTypeDir(
+          await this.idIndex.findAllById(id, undefined, { fresh: true }),
+        )
+        : undefined);
     return match ? { definition: match.definition, path: match.path } : null;
   }
 
@@ -285,14 +314,17 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     return null;
   }
 
-  async findAll(type: ModelType): Promise<Definition[]> {
+  async findAll(typeInput: ModelTypeInput): Promise<Definition[]> {
+    const type = coerceModelType(typeInput);
     const scan = startDiagnosticPhase("definition_scan", {
       "swamp.diagnostic.scan_root": "primary",
       "swamp.diagnostic.scan_strategy": "full_listing",
       "swamp.diagnostic.definition_type": type.normalized,
     });
     try {
-      const definitions = await scan.run(() => this.scanTypeDir(type));
+      const definitions = await scan.run(() =>
+        this.scanTypeDir(this.getTypeDir(type), true)
+      );
       scan.tally.add("definitions", definitions.length);
       scan.end();
       return definitions;
@@ -302,14 +334,68 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     }
   }
 
-  private async scanTypeDir(type: ModelType): Promise<Definition[]> {
-    const dir = this.getTypeDir(type);
+  /**
+   * the type's primary definitions, then its auto-definitions that no primary
+   * one shadows by id or name, one per id as findById answers it
+   */
+  async findAllIncludingAuto(type: ModelType): Promise<Definition[]> {
+    const primary = await this.findAll(type);
+    if (!this.secondaryBaseDir) return primary;
+    const autoDir = this.getTypeDir(type, this.secondaryBaseDir);
+    const scan = startDiagnosticPhase("definition_scan", {
+      "swamp.diagnostic.scan_root": "auto",
+      "swamp.diagnostic.scan_strategy": "full_listing",
+      "swamp.diagnostic.definition_type": type.normalized,
+    });
+    let auto: Definition[];
+    try {
+      // no recorded paths: an auto-definition must never become where findById
+      // looks ahead of a primary one with the same id
+      auto = await scan.run(() => this.scanTypeDir(autoDir, false));
+      scan.tally.add("definitions", auto.length);
+      scan.end();
+    } catch (error) {
+      scan.fail(error);
+      throw error;
+    }
+    await warnUnreadableLeftOut(this.unreadableContent, autoDir);
+    const primaryIds = new Set<string>(primary.map((d) => d.id));
+    const primaryNames = new Set(primary.map((d) => d.name));
+    const unshadowed = auto.filter((d) =>
+      !primaryIds.has(d.id) && !primaryNames.has(d.name)
+    );
+    const filesPerId = new Map<string, number>();
+    for (const d of unshadowed) {
+      filesPerId.set(d.id, (filesPerId.get(d.id) ?? 0) + 1);
+    }
+    const listed: Definition[] = [];
+    const settled = new Set<string>();
+    for (const d of unshadowed) {
+      if ((filesPerId.get(d.id) ?? 0) === 1) {
+        listed.push(d);
+        continue;
+      }
+      if (settled.has(d.id)) continue;
+      settled.add(d.id);
+      // a copied file keeps its id, so the one a firing by id reads is listed
+      const answered = await this.findById(type, d.id as DefinitionId);
+      if (answered && !primaryNames.has(answered.name)) listed.push(answered);
+    }
+    return [...primary, ...listed];
+  }
+
+  private async scanTypeDir(
+    dir: string,
+    primary: boolean,
+  ): Promise<Definition[]> {
     const definitions: Definition[] = [];
 
     try {
       for (const entry of await readDirSorted(dir)) {
+        // an auto-definition is never read through a symlink, as by id
         if (
-          (entry.isFile || entry.isSymlink) && entry.name.endsWith(".yaml")
+          (entry.isFile || (primary && entry.isSymlink)) &&
+          entry.name.endsWith(".yaml")
         ) {
           const path = join(dir, entry.name);
           currentDiagnosticTally().add("files_examined");
@@ -318,12 +404,17 @@ export class YamlDefinitionRepository implements DefinitionRepository {
               await assertSafePath(path, this.repoDir);
             }
             const data = await readDefinitionData(path);
-            if (!data) continue;
+            if (!data) {
+              warnEmptyDefinitionFile(path);
+              continue;
+            }
             const definition = Definition.fromData(data);
-            this.idToActualPath.set(
-              definition.id as DefinitionId,
-              path,
-            );
+            if (primary) {
+              this.idToActualPath.set(
+                definition.id as DefinitionId,
+                path,
+              );
+            }
             definitions.push(definition);
           } catch (error) {
             if (isIoError(error)) {
@@ -352,7 +443,11 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     return definitions;
   }
 
-  async findByName(type: ModelType, name: string): Promise<Definition | null> {
+  async findByName(
+    typeInput: ModelTypeInput,
+    name: string,
+  ): Promise<Definition | null> {
+    const type = coerceModelType(typeInput);
     const lookup = startDiagnosticPhase("definition_lookup", {
       "swamp.diagnostic.definition_type": type.normalized,
     });
@@ -591,15 +686,19 @@ export class YamlDefinitionRepository implements DefinitionRepository {
   }
 
   /**
-   * serve attaches an index once; a CLI command attaches none, since building
-   * one reads every definition where a walk stops at the first match.
-   * findByNameGlobal never consults it.
+   * serve, workflow run and workflow resume attach an index once; other CLI
+   * commands attach none, since building one reads every definition where a
+   * walk stops at the first match. findByNameGlobal never consults it.
    */
   useNameIndex(index: DefinitionNameIndex): void {
     if (this.nameIndex) {
       throw new Error("This definition repository already has a name index");
     }
     this.nameIndex = index;
+  }
+
+  attachedNameIndex(): DefinitionNameIndex | undefined {
+    return this.nameIndex;
   }
 
   /**
@@ -703,6 +802,22 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     index: DefinitionNameIndex,
     name: string,
   ): Promise<{ definition: Definition; type: ModelType } | null> {
+    const found = await this.lookUpInIndex(index, name, async () => {
+      if (
+        this.secondaryBaseDir && this.unreadableContent &&
+        isFilenameSafeDefinitionName(name)
+      ) {
+        await this.throwIfUnreadableByName(this.secondaryBaseDir, name);
+      }
+    });
+    return found && { definition: found.definition, type: found.type };
+  }
+
+  private async lookUpInIndex(
+    index: DefinitionNameIndex,
+    name: string,
+    onMiss?: () => Promise<void>,
+  ): Promise<NamedDefinitionMatch | null> {
     const lookup = startDiagnosticPhase("definition_lookup", {
       "swamp.diagnostic.lookup_method": "global_index",
     });
@@ -725,12 +840,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
           }
           return match;
         }
-        if (
-          this.secondaryBaseDir && this.unreadableContent &&
-          isFilenameSafeDefinitionName(name)
-        ) {
-          await this.throwIfUnreadableByName(this.secondaryBaseDir, name);
-        }
+        await onMiss?.();
         return null;
       });
       lookup.attributes({
@@ -742,7 +852,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
           : "auto",
       });
       lookup.end();
-      return found && { definition: found.definition, type: found.type };
+      return found;
     } catch (error) {
       lookup.fail(error);
       throw error;
@@ -754,12 +864,27 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     type: ModelType,
   ): Promise<boolean> {
     if (!this.secondaryBaseDir) return false;
-    const byName = await this.findByNamePrimary(definition.name);
+    const byName = await this.findByNamePrimaryFromIndex(definition.name);
     if (byName?.definition.id === definition.id) return false;
     if (byName === null) return true;
     // A definition of this name in models/ with another ID: confirm by ID
     // rather than trust the name.
     return !(await this.findAll(type)).some((d) => d.id === definition.id);
+  }
+
+  // the index answers primary definitions first, so an auto-definition as its
+  // first match means no primary definition has the name; a models/ file
+  // rewritten in place to declare it is seen once its directory changes
+  private async findByNamePrimaryFromIndex(
+    name: string,
+  ): Promise<{ definition: Definition; type: ModelType } | null> {
+    if (!this.nameIndex) return await this.findByNamePrimary(name);
+    const hinted = await this.readPrimaryHint(name);
+    if (hinted) return hinted;
+    const match = await this.lookUpInIndex(this.nameIndex, name);
+    return match?.primary
+      ? { definition: match.definition, type: match.type }
+      : null;
   }
 
   private async findByNamePrimary(
@@ -893,6 +1018,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
               await assertSafePath(fullPath, this.repoDir);
             }
             const data = await readDefinitionData(fullPath, mustContain);
+            if (data === null) warnEmptyDefinitionFile(fullPath);
             if (!data) continue;
             if (visit(Definition.fromData(data), fullPath, pathSegments)) {
               return true;
@@ -988,17 +1114,18 @@ export class YamlDefinitionRepository implements DefinitionRepository {
   }
 
   async findAllIncludingAutoGlobal(): Promise<
-    { definition: Definition; type: ModelType }[]
+    { definition: Definition; type: ModelType; auto?: true }[]
   > {
-    const found: { definition: Definition; type: ModelType }[] = [];
-    for (const dir of [this.baseDir, this.secondaryBaseDir]) {
-      if (!dir) continue;
-      // without recording paths: the last definition read for an id must not
-      // become where findById looks next, or an auto-definition would shadow a
-      // primary one
-      await this.collectAllDefinitions(dir, [], found, false);
-    }
+    const found: { definition: Definition; type: ModelType; auto?: true }[] =
+      [];
+    // without recording paths: the last definition read for an id must not
+    // become where findById looks next, or an auto-definition would shadow a
+    // primary one
+    await this.collectAllDefinitions(this.baseDir, [], found, false);
     if (this.secondaryBaseDir) {
+      const auto: { definition: Definition; type: ModelType }[] = [];
+      await this.collectAllDefinitions(this.secondaryBaseDir, [], auto, false);
+      for (const entry of auto) found.push({ ...entry, auto: true });
       await warnUnreadableLeftOut(
         this.unreadableContent,
         this.secondaryBaseDir,
@@ -1013,14 +1140,8 @@ export class YamlDefinitionRepository implements DefinitionRepository {
    * findById would read it
    */
   async snapshotById(): Promise<DefinitionByIdSnapshot> {
-    const roots = [this.baseDir, this.secondaryBaseDir].filter((dir) =>
-      dir !== undefined
-    );
-    const byPath = new Map<string, SnapshotFile>();
-    const byId = new Map<string, SnapshotFile[]>();
-    for (const root of roots) {
-      await this.collectSnapshotFiles(root, byPath, byId);
-    }
+    const { byPath, byId } = await this.readSnapshotFiles(true);
+    const unreadable = await this.unreadableAmong(byPath);
     const definitionAt = (path: string, id: DefinitionId) => {
       const file = byPath.get(path);
       if (!file) return null;
@@ -1063,13 +1184,65 @@ export class YamlDefinitionRepository implements DefinitionRepository {
           "definition" in file.read && file.read.definition !== null &&
           declaresType(file.read.definition, type)
         ),
+      unreadable,
     };
   }
 
+  async findUnreadableDefinitions(): Promise<UnreadableConfigFile[]> {
+    // the caller names these files itself, so none is warned about
+    const { byPath } = await this.readSnapshotFiles(false);
+    return await this.unreadableAmong(byPath);
+  }
+
+  private async readSnapshotFiles(warn: boolean): Promise<{
+    byPath: Map<string, SnapshotFile>;
+    byId: Map<string, SnapshotFile[]>;
+  }> {
+    const byPath = new Map<string, SnapshotFile>();
+    const byId = new Map<string, SnapshotFile[]>();
+    for (const root of this.definitionRoots()) {
+      await this.collectSnapshotFiles(root, root, byPath, byId, warn);
+    }
+    return { byPath, byId };
+  }
+
+  private async unreadableAmong(
+    files: ReadonlyMap<string, SnapshotFile>,
+  ): Promise<UnreadableConfigFile[]> {
+    const unreadable: UnreadableConfigFile[] = [];
+    for (const [path, { root, isSymlink, read }] of files) {
+      if ("definition" in read) {
+        if (read.definition === null) {
+          unreadable.push({ path, root, reason: "empty" });
+        }
+        continue;
+      }
+      // a plain file gone since the listing was deleted; a symlink still there
+      // has lost its target
+      if (read.error instanceof Deno.errors.NotFound && !isSymlink) continue;
+      unreadable.push({ path, root, reason: "broken" });
+    }
+    if (this.secondaryBaseDir) {
+      const root = this.secondaryBaseDir;
+      for (
+        const { path } of await unreadableRecordsUnder(
+          this.unreadableContent,
+          root,
+        )
+      ) {
+        if (!path.endsWith(".yaml")) continue;
+        unreadable.push({ path, root, reason: "not_materialised" });
+      }
+    }
+    return unreadable;
+  }
+
   private async collectSnapshotFiles(
+    root: string,
     dir: string,
     byPath: Map<string, SnapshotFile>,
     byId: Map<string, SnapshotFile[]>,
+    warn: boolean,
   ): Promise<void> {
     let entries: Deno.DirEntry[];
     try {
@@ -1081,7 +1254,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     for (const entry of entries) {
       const path = join(dir, entry.name);
       if (entry.isDirectory) {
-        await this.collectSnapshotFiles(path, byPath, byId);
+        await this.collectSnapshotFiles(root, path, byPath, byId, warn);
         continue;
       }
       if (!(entry.isFile || entry.isSymlink) || !entry.name.endsWith(".yaml")) {
@@ -1091,6 +1264,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
       try {
         if (entry.isSymlink) await assertSafePath(path, this.repoDir);
         const data = await readDefinitionData(path);
+        if (!data && warn) warnEmptyDefinitionFile(path);
         read = { definition: data ? Definition.fromData(data) : null };
       } catch (error) {
         if (isIoError(error)) {
@@ -1104,13 +1278,14 @@ export class YamlDefinitionRepository implements DefinitionRepository {
           );
         }
         read = { error };
-        if (!(error instanceof Deno.errors.NotFound)) {
+        if (warn && !(error instanceof Deno.errors.NotFound)) {
           const msg = error instanceof Error ? error.message : String(error);
           logger.warn`Skipping broken definition file ${path}: ${msg}`;
         }
       }
       const file: SnapshotFile = {
         dir,
+        root,
         isSymlink: entry.isSymlink,
         read,
       };
@@ -1203,9 +1378,18 @@ export class YamlDefinitionRepository implements DefinitionRepository {
       if (isSymlink) {
         await assertSafePath(fullPath, this.repoDir);
       }
-      const data = await readDefinitionData(fullPath);
-      if (!data) return null;
-      const definition = Definition.fromData(data);
+      const tally = currentDiagnosticTally();
+      const text = await readDefinitionText(fullPath);
+      const parsed = tally.measureSync(
+        "parse",
+        () => parseDefinitionText(text, pathSegments),
+      );
+      if (parsed.kind === "empty") {
+        warnEmptyDefinitionFile(fullPath);
+        return null;
+      }
+      if (parsed.kind === "broken") throw parsed.error;
+      const { definition, type } = parsed;
 
       if (recordPaths) {
         this.idToActualPath.set(
@@ -1213,8 +1397,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
           fullPath,
         );
       }
-      const typeStr = definition.type ?? pathSegments.join("/");
-      return { definition, type: ModelType.create(typeStr) };
+      return { definition, type };
     } catch (error) {
       if (isIoError(error)) {
         throw markErrorPaths(
@@ -1233,19 +1416,63 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     }
   }
 
-  async save(type: ModelType, definition: Definition): Promise<void> {
-    const writeBaseDir = await this.resolveSaveBaseDir(type, definition);
+  // in the auto-definitions directory whichever one fn saves to, since a direct
+  // run creating the same name locks there
+  withCreateLock<T>(name: string, fn: () => Promise<T>): Promise<T> {
+    return createAutoDefinitionLock(
+      this.secondaryBaseDir ?? this.baseDir,
+      name,
+    ).withLock(fn);
+  }
+
+  async save(
+    type: ModelType,
+    definition: Definition,
+    options: SaveDefinitionOptions = {},
+  ): Promise<void> {
+    await this.saveIn(
+      type,
+      definition,
+      await this.resolveSaveBaseDir(type, definition),
+      false,
+      options,
+    );
+  }
+
+  // models/ is a clone's own git tree; only auto-definitions are shared
+  // through the datastore
+  async saveCreated(type: ModelType, definition: Definition): Promise<void> {
+    await this.saveIn(
+      type,
+      definition,
+      this.secondaryBaseDir ?? this.baseDir,
+      true,
+    );
+  }
+
+  private async saveIn(
+    type: ModelType,
+    definition: Definition,
+    writeBaseDir: string,
+    creates = false,
+    { orStage = false, renamedFrom }: SaveDefinitionOptions = {},
+  ): Promise<void> {
     const dir = this.getTypeDir(type, writeBaseDir);
     await assertSafePath(dir, writeBaseDir);
     await ensureDir(dir);
 
     const targetPath = this.resolveWritePath(type, definition, writeBaseDir);
-    return await withChangeSignalled(
+    await withChangeSignalled(
       this.markDirtyHook,
       { kind: "write", path: targetPath },
       { typed: true },
       async () => {
-        const previousPath = this.idToActualPath.get(definition.id);
+        const previousPath = await this.renamedPath(
+          type,
+          definition.id,
+          renamedFrom,
+          writeBaseDir,
+        ) ?? this.idToActualPath.get(definition.id);
 
         const legacyPath = this.getLegacyPath(
           type,
@@ -1297,6 +1524,42 @@ export class YamlDefinitionRepository implements DefinitionRepository {
           unknown
         >;
 
+        const target = this.stagingTierOf(targetPath);
+        if (
+          creates && target?.tier === "auto" &&
+          typedStagingActive(this.markDirtyHook)
+        ) {
+          const prior = priors.get(targetPath);
+          if (
+            prior?.name === definition.name && prior.id !== undefined &&
+            prior.id !== definition.id
+          ) {
+            throw new DefinitionNameTakenError(definition.name);
+          }
+          const content = stringifyYaml(cleanData);
+          // the file follows the commit, so a refused create leaves none
+          await commitCreated(this.markDirtyHook, definition.name, [
+            autoDefinitionCreate(
+              definition.id,
+              target.key,
+              new TextEncoder().encode(content),
+            ),
+          ]);
+          // the commit applied other checkouts' deletes, which take an emptied
+          // directory with them
+          await ensureDir(dir);
+          await atomicWriteTextFile(targetPath, content);
+          this.idToActualPath.set(definition.id, targetPath);
+          await this.eventBus?.publish(
+            createDefinitionCreated(
+              type.normalized,
+              definition.id,
+              definition.name,
+            ),
+          );
+          return;
+        }
+
         // if the data is unchanged skip the write, or carry the text over
         // verbatim on a move; otherwise merge onto the existing AST so comments
         // on unchanged nodes survive
@@ -1313,7 +1576,16 @@ export class YamlDefinitionRepository implements DefinitionRepository {
           const unchanged =
             canonicalJson(cleanData) === canonicalJson(normalizedExisting);
 
-          if (unchanged && source.path === targetPath) {
+          if (
+            unchanged && source.path === targetPath &&
+            (renamedFrom === undefined ||
+              (await this.oldPaths(
+                  definition.id,
+                  targetPath,
+                  previousPath,
+                  legacyPath,
+                )).length === 0)
+          ) {
             this.idToActualPath.set(definition.id, targetPath);
             logger
               .debug`Definition ${definition.name} unchanged, skipping write`;
@@ -1323,21 +1595,13 @@ export class YamlDefinitionRepository implements DefinitionRepository {
           const content = unchanged
             ? source.raw
             : renderMerged(source.raw, cleanData, normalizedExisting);
-          await atomicWriteTextFile(targetPath, content);
-
-          const removed = await this.cleanupOldPaths(
-            definition.id,
-            targetPath,
-            previousPath,
-            legacyPath,
-          );
-          this.idToActualPath.set(definition.id, targetPath);
-          await this.stageSave(
+          await this.writeAndStage(
+            type,
             definition,
-            targetPath,
+            { targetPath, previousPath, legacyPath },
             content,
-            removed,
             priors,
+            orStage,
           );
           if (this.eventBus) {
             await this.eventBus.publish(
@@ -1352,17 +1616,14 @@ export class YamlDefinitionRepository implements DefinitionRepository {
         }
 
         const content = stringifyYaml(cleanData);
-        await atomicWriteTextFile(targetPath, content);
-
-        const removed = await this.cleanupOldPaths(
-          definition.id,
-          targetPath,
-          previousPath,
-          legacyPath,
+        await this.writeAndStage(
+          type,
+          definition,
+          { targetPath, previousPath, legacyPath },
+          content,
+          priors,
+          orStage,
         );
-
-        this.idToActualPath.set(definition.id, targetPath);
-        await this.stageSave(definition, targetPath, content, removed, priors);
 
         if (this.eventBus) {
           const event = isNew
@@ -1380,30 +1641,130 @@ export class YamlDefinitionRepository implements DefinitionRepository {
         }
       },
     );
+    await this.noteSaved(targetPath);
   }
 
-  private async stageSave(
+  /**
+   * serve attaches one, so the definitions a request saves reach its index
+   * without a relist of their directory
+   */
+  observeSaves(observer: (path: string) => Promise<void>): void {
+    if (this.saveObserver) {
+      throw new Error("This definition repository already has a save observer");
+    }
+    this.saveObserver = observer;
+  }
+
+  // public so another repository's saves under the same roots can be forwarded
+  async noteSaved(path: string): Promise<void> {
+    await this.saveObserver?.(path);
+  }
+
+  /**
+   * a name the definition does not have yet is committed first, so a refusal
+   * changes no file, and data a run commits before its unit is never left under
+   * an id no committed definition holds
+   */
+  private async writeAndStage(
+    type: ModelType,
     definition: Definition,
-    targetPath: string,
+    paths: {
+      readonly targetPath: string;
+      readonly previousPath: string | undefined;
+      readonly legacyPath: string;
+    },
     content: string,
-    removed: readonly string[],
     priors: ReadonlyMap<string, PriorFile>,
+    orStage: boolean,
   ): Promise<void> {
-    const batches = typedStagingActive(this.markDirtyHook)
-      ? definitionSaveBatches({
+    const { id, name } = definition;
+    const { targetPath, previousPath, legacyPath } = paths;
+    const batchesOf = (removed: readonly string[]) =>
+      definitionSaveBatches({
         kind: "model",
-        id: definition.id,
-        name: definition.name,
+        id,
+        name,
         targetPath,
         content: new TextEncoder().encode(content),
         removed,
         priors,
         tierOf: (path) => this.stagingTierOf(path),
-      })
-      : [[]];
-    for (const batch of batches) {
+      });
+    const typed = typedStagingActive(this.markDirtyHook);
+    let committed = 0;
+    if (
+      typed && this.stagingTierOf(targetPath) !== undefined &&
+      ![...priors.values()].some((prior) =>
+        prior.id === id && prior.name === name &&
+        (prior.type === undefined ||
+          normalizeModelTypeName(prior.type) === type.normalized)
+      )
+    ) {
+      const prior = priors.get(targetPath);
+      if (prior?.name === name && prior.id !== undefined && prior.id !== id) {
+        throw new DefinitionNameTakenError(name);
+      }
+      const old = await this.oldPaths(id, targetPath, previousPath, legacyPath);
+      if (
+        await commitClaim(
+          this.markDirtyHook,
+          name,
+          batchesOf(old)[0],
+          orStage,
+        )
+      ) committed = 1;
+      // the commit applied other checkouts' deletes, which take an emptied
+      // directory with them
+      await ensureDir(dirname(targetPath));
+    }
+    await atomicWriteTextFile(targetPath, content);
+    const removed = await this.cleanupOldPaths(
+      id,
+      targetPath,
+      previousPath,
+      legacyPath,
+    );
+    this.idToActualPath.set(id, targetPath);
+    if (!typed) {
+      await stageTyped(this.markDirtyHook, () => []);
+      return;
+    }
+    for (const batch of batchesOf(removed).slice(committed)) {
       await stageTyped(this.markDirtyHook, () => batch);
     }
+  }
+
+  /** the file a rename moves from, when it is this definition's */
+  private async renamedPath(
+    type: ModelType,
+    id: DefinitionId,
+    from: string | undefined,
+    base: string,
+  ): Promise<string | undefined> {
+    if (from === undefined || !isFilenameSafeDefinitionName(from)) {
+      return undefined;
+    }
+    const path = this.getNamePath(type, from, base);
+    return (await readDefinitionData(path).catch(() => null))?.id === id
+      ? path
+      : undefined;
+  }
+
+  /** the files a save under the target path leaves to remove */
+  private async oldPaths(
+    id: DefinitionId,
+    targetPath: string,
+    previousPath: string | undefined,
+    legacyPath: string,
+  ): Promise<readonly string[]> {
+    const old: string[] = [];
+    for (const path of new Set([previousPath, legacyPath])) {
+      if (
+        path !== undefined && path !== targetPath && await this.exists(path) &&
+        !(await this.declaresOther(path, id))
+      ) old.push(path);
+    }
+    return old;
   }
 
   private stagingTierOf(path: string) {
@@ -1815,20 +2176,32 @@ function declaresType(definition: Definition, type: ModelType): boolean {
   }
 }
 
-async function readDefinitionData(
-  path: string,
-  mustContain?: string,
-): Promise<DefinitionData | null> {
+async function readDefinitionText(path: string): Promise<string> {
   const tally = currentDiagnosticTally();
   const content = await tally.measure("read", () => Deno.readTextFile(path));
   tally.add("files_read");
   if (tally.recording) tally.add("bytes_read", utf8ByteLength(content));
+  return content;
+}
+
+function warnEmptyDefinitionFile(path: string): void {
+  currentDiagnosticTally().add("broken_files");
+  logger.warn`Skipping empty definition file ${path}`;
+}
+
+// null for an empty file, undefined for one that lacks mustContain
+async function readDefinitionData(
+  path: string,
+  mustContain?: string,
+): Promise<DefinitionData | null | undefined> {
+  const tally = currentDiagnosticTally();
+  const content = await readDefinitionText(path);
   // can turn a YAML-escaped needle into a miss, never into a wrong match
-  if (mustContain !== undefined && !content.includes(mustContain)) return null;
-  return tally.measureSync(
-    "parse",
-    () => parseYaml(content),
-  ) as DefinitionData | null;
+  if (mustContain !== undefined && !content.includes(mustContain)) {
+    return undefined;
+  }
+  const data = tally.measureSync("parse", () => parseYaml(content));
+  return (data || null) as DefinitionData | null;
 }
 
 type LookupMethod =

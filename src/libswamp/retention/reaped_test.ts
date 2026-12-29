@@ -32,6 +32,10 @@ import { notFound, validationFailed } from "../errors.ts";
 import { modelWording } from "../../domain/behavior_wording.ts";
 import { wordedSwampError } from "../errors.ts";
 import { wordedText } from "../../domain/behavior_wording.ts";
+import type {
+  RetentionWatermark,
+  RetentionWatermarkRepository,
+} from "../../domain/retention/retention_watermark.ts";
 
 Deno.test("findReapedBefore: returns the watermark's cutoff and retention", async () => {
   assertEquals(
@@ -147,4 +151,52 @@ Deno.test("findReapedBefore: null when the watermark read outlasts its deadline"
   };
   assertEquals(await findReapedBefore(stalled, "workflowRuns", 10), null);
   release();
+});
+
+function overriddenWatermarks(): RetentionWatermarkRepository {
+  const watermark: RetentionWatermark = {
+    kind: "workflowRuns",
+    cutoff: "2026-10-01T00:00:00.000Z",
+    retention: "30d",
+    lastPassAt: "2026-10-31T00:00:00.000Z",
+    complete: true,
+    deleted: 0,
+    bytesReclaimed: 0,
+    workflowCutoffs: { "wf-short": "2026-10-17T00:00:00.000Z" },
+  };
+  return {
+    get: () => Promise.resolve(watermark),
+    getAll: () => Promise.resolve([watermark]),
+    put: () => Promise.resolve(),
+    claimHourlyPass: () => Promise.resolve(true),
+  };
+}
+
+Deno.test("findReapedBefore: a workflow with its own retention reports its own cutoff and retention", async () => {
+  const watermarks = overriddenWatermarks();
+  assertEquals(
+    await findReapedBefore(watermarks, "workflowRuns", 1_000, "WF-SHORT"),
+    { cutoff: "2026-10-17T00:00:00.000Z", retention: "14d" },
+  );
+  assertEquals(
+    await findReapedBefore(watermarks, "workflowRuns", 1_000, "wf-other"),
+    { cutoff: "2026-10-01T00:00:00.000Z", retention: "30d" },
+  );
+  assertEquals(
+    await findReapedBefore(watermarks, "workflowRuns"),
+    { cutoff: "2026-10-01T00:00:00.000Z", retention: "30d" },
+  );
+});
+
+Deno.test("withReapedHint: names a workflow's own cutoff when given its ID", async () => {
+  const error = await withReapedHint(
+    notFound("Run", "for workflow: short"),
+    "workflowRuns",
+    overriddenWatermarks(),
+    "wf-short",
+  );
+  assertEquals(
+    (error.details as Record<string, unknown>).reapedBefore,
+    "2026-10-17T00:00:00.000Z",
+  );
 });

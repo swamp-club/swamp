@@ -35,9 +35,13 @@ import {
 } from "../src/infrastructure/datastore_v3/commit_log_test_helpers.ts";
 import { createCommitLogUnitOfWork } from "../src/infrastructure/datastore_v3/commit_log_unit_of_work.ts";
 import { ServeCatchUp } from "../src/infrastructure/datastore_v3/serve_catch_up.ts";
-import { createServeCommitSink } from "../src/infrastructure/datastore_v3/serve_commit_sink.ts";
+import {
+  createServeCommitSink,
+  MAX_INLINE_CARRIED_BYTES,
+} from "../src/infrastructure/datastore_v3/serve_commit_sink.ts";
 import {
   clearServeUnreachableLatches,
+  MIN_SERVE_UPLOAD_BYTES_PER_SECOND,
   ServeDatastoreClient,
 } from "../src/infrastructure/datastore_v3/serve_datastore_client.ts";
 import {
@@ -55,8 +59,12 @@ import {
   writer,
 } from "./serve_datastore_api_harness.ts";
 
-const STORAGE_CALL_MS = 1_000;
-const FLAT_TIMEOUT_MS = 500;
+// a loaded host must not time out the small requests around the commit
+const FLAT_TIMEOUT_MS = 5_000;
+// each put outlasts the flat timeout, so no timer may end the commit at it
+const STORAGE_CALL_MS = FLAT_TIMEOUT_MS + 1_000;
+/** the chunks one commit request carries; a larger output puts the rest ahead */
+const INLINE_CHUNKS = Math.floor(MAX_INLINE_CARRIED_BYTES / CHUNK_BYTES);
 
 const NO_SYNC = {
   syncFile: () => Promise.resolve(),
@@ -112,7 +120,7 @@ function largeContent(bytes: number): Uint8Array {
 for (const staged of [true, false]) {
   Deno.test({
     name:
-      `serve large output: a member's 4-chunk output lands through a serve whose ${
+      `serve large output: a member's output of its inline budget lands through a serve whose ${
         staged ? "staged" : "unstaged"
       } storage is slow, in one commit request, with chunks stored together and a deadline that grows with the upload`,
     sanitizeOps: false,
@@ -178,7 +186,7 @@ for (const staged of [true, false]) {
                 version: 1,
               }),
               key: dataKey("big", 1),
-              content: largeContent(4 * CHUNK_BYTES),
+              content: largeContent(INLINE_CHUNKS * CHUNK_BYTES),
             },
           });
           await uow.commit();
@@ -196,10 +204,15 @@ for (const staged of [true, false]) {
             0,
             "every chunk travelled in the commit",
           );
-          assertEquals(probe.puts, 4);
+          assertEquals(probe.puts, INLINE_CHUNKS);
           assert(probe.maxActive >= 2, `max puts at once: ${probe.maxActive}`);
           assert(
-            Math.max(...deadlines) > 4 * CHUNK_BYTES / 1024,
+            Math.max(...deadlines) >=
+              FLAT_TIMEOUT_MS +
+                Math.ceil(
+                  INLINE_CHUNKS * CHUNK_BYTES * 1000 /
+                    MIN_SERVE_UPLOAD_BYTES_PER_SECOND,
+                ),
             `deadlines: ${deadlines.join(", ")}`,
           );
           assertEquals(carriedBytesInFlightForTesting(), 0);

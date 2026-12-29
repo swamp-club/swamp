@@ -49,6 +49,8 @@ function recordingOutput(): AutoResolveOutputPort & { events: string[] } {
     installedWithoutType: record("installedWithoutType"),
     alreadyInstalledTruncated: record("alreadyInstalledTruncated"),
     legacyInstallation: record("legacyInstallation"),
+    recordedLocally: record("recordedLocally"),
+    unrecorded: record("unrecorded"),
     collectiveNotTrusted: record("collectiveNotTrusted"),
     localSourceFailed: record("localSourceFailed"),
     noStableVersion: record("noStableVersion"),
@@ -63,13 +65,19 @@ function recordingInstaller(): ExtensionInstallerPort & { installs: string[] } {
     inspectInstallation: () => Promise.resolve({ state: "missing" }),
     install: (name) => {
       installs.push(name);
-      return Promise.resolve({ version: VERSION });
+      return Promise.resolve({
+        kind: "installed" as const,
+        version: VERSION,
+        localRecords: [],
+      });
     },
     hotLoadModels: () => Promise.resolve(1),
     hotLoadVaults: () => Promise.resolve(),
     hotLoadDatastores: () => Promise.resolve(),
     hotLoadWebhooks: () => Promise.resolve(),
-    failedLocalSourceMatchesType: () => false,
+    hotLoadAuditSinks: () => Promise.resolve(),
+    hotLoadEventSources: () => Promise.resolve(),
+    findFailedLocalSource: () => null,
     withInstallLock: (fn) => fn(),
     providesType: () => Promise.resolve(installs.length > 0),
   };
@@ -77,6 +85,7 @@ function recordingInstaller(): ExtensionInstallerPort & { installs: string[] } {
 
 function registry(
   hits: Record<string, string[]>,
+  kind: string,
 ): (url: string | URL) => Promise<Response> {
   return (url) => {
     const { pathname } = new URL(url);
@@ -98,10 +107,11 @@ function registry(
     const latestVersionDetail = {
       version: VERSION,
       publishedAt: "2026-09-29T00:00:00Z",
-      models: types.map((type) => ({ fileName: "m.ts", type })),
+      models: [],
       vaults: [],
       datastores: [],
       drivers: [],
+      [kind]: types.map((type) => ({ fileName: "m.ts", type })),
     };
     return Promise.resolve(Response.json({
       name,
@@ -115,10 +125,11 @@ function registry(
 async function resolveAgainst(
   type: string,
   hits: Record<string, string[]>,
+  kind = "models",
 ): Promise<{ resolved: boolean; events: string[]; installs: string[] }> {
   const client = new ExtensionApiClient("http://registry.test", {}, {
     sleep: () => Promise.resolve(),
-    fetch: registry(hits),
+    fetch: registry(hits, kind),
   });
   const output = recordingOutput();
   const installer = recordingInstaller();
@@ -162,3 +173,21 @@ Deno.test("integration: auto-resolver installs the search hit that provides the 
     installs: ["@swamp/azure"],
   });
 });
+
+for (
+  const kind of [
+    "vaults",
+    "datastores",
+    "webhooks",
+    "auditSinks",
+    "eventSources",
+  ]
+) {
+  Deno.test(`integration: auto-resolver installs a search hit that lists the type among its ${kind}`, async () => {
+    const result = await resolveAgainst("@swamp/azure-firewall", {
+      "@swamp/opnsense-firewall": ["@swamp/opnsense-firewall"],
+      "@swamp/azure": ["@swamp/azure-firewall"],
+    }, kind);
+    assertEquals(result.installs, ["@swamp/azure"]);
+  });
+}

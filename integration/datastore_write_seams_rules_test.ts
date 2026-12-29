@@ -342,7 +342,7 @@ function hookReferencesOutsideSignalChange(
           );
           const after = source.slice(start + match[0].length);
           if (
-            /\b(?:signalChange|withChangeSignalled|removeSignalled|stageTyped|typedStagingActive|versionFloorSource|unitAdmitsKey|storedVersionOf|forwardsToServe)\(\s*$/
+            /\b(?:signalChange|withChangeSignalled|removeSignalled|stageTyped|commitCreated|commitClaim|commitNowOrStage|typedStagingActive|requiresUnitOfWork|versionFloorSource|unitAdmitsKey|storedVersionOf|committedOrFileOnly|liveVersionsOf|forwardsToServe)\(\s*$/
               .test(
                 before,
               ) &&
@@ -383,6 +383,24 @@ const PINNED_MARK_CALL_SITES: readonly string[] = [
 ];
 
 const PINNED_REPO_CONSTRUCTIONS: readonly string[] = [
+  // the migration verifier reads a v2 datastore through its own repositories
+  // and writes nothing; the test fixture writes a v2 store with no unit
+  "src/infrastructure/datastore_v3/migration/migration_verify.ts: verifyMigration: FileSystemUnifiedDataRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlDefinitionRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlEvaluatedDefinitionRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlEvaluatedWorkflowRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlOutputRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlVaultConfigRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlWorkflowRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlWorkflowRunRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlDefinitionRepository (x2)",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlEvaluatedDefinitionRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlEvaluatedWorkflowRepository (x2)",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlOutputRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlVaultConfigRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlWorkflowRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlWorkflowRunRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: v2StoreFixture: FileSystemUnifiedDataRepository",
   "src/cli/commands/access_helpers.ts: buildModelMethodRunDeps: YamlDefinitionRepository",
   "src/cli/commands/audit.ts: recordHookEntry: JsonlAuditRepository",
   "src/cli/commands/datastore_setup.ts: nudgeVaultMigration: YamlVaultConfigRepository",
@@ -390,6 +408,12 @@ const PINNED_REPO_CONSTRUCTIONS: readonly string[] = [
   "src/cli/commands/model_method_run.ts: createModelMethodRunCommand: YamlDefinitionRepository",
   "src/cli/commands/serve.ts: serveCommand: YamlDefinitionRepository",
   "src/cli/commands/serve.ts: serveCommand: YamlVaultConfigRepository",
+  // looks workflows up by name and writes nothing
+  "src/cli/commands/serve_check_config.ts: checkConfiguredEventSources: YamlWorkflowRepository",
+  // the fingerprint lists vault types exactly as serve's startup probe does
+  "src/cli/commands/serve_fingerprint.ts: serveFingerprintCommand: YamlVaultConfigRepository",
+  // a running serve's fingerprint, read as serve fingerprint reads it
+  "src/cli/commands/serve_federation_fingerprint.ts: collectServeFingerprint: YamlVaultConfigRepository",
   "src/cli/commands/workflow_approvals.ts: workflowApprovalsCommand: YamlEvaluatedWorkflowRepository",
   "src/cli/commands/workflow_cancel.ts: workflowCancelCommand: YamlEvaluatedWorkflowRepository",
   "src/cli/commands/workflow_approve.ts: workflowApproveCommand: YamlEvaluatedWorkflowRepository",
@@ -503,6 +527,7 @@ const PINNED_REPO_CONSTRUCTIONS: readonly string[] = [
   "src/libswamp/workflows/evaluate.ts: createWorkflowEvaluateDeps: YamlDefinitionRepository",
   "src/libswamp/workflows/evaluate.ts: createWorkflowEvaluateDeps: YamlEvaluatedWorkflowRepository",
   "src/libswamp/workflows/history_get.ts: createWorkflowHistoryGetDeps: FileSystemUnifiedDataRepository",
+  "src/libswamp/workflows/history_get.ts: createWorkflowHistoryGetDeps: YamlEvaluatedWorkflowRepository",
   "src/libswamp/workflows/history_get.ts: createWorkflowHistoryGetDeps: YamlWorkflowRepository",
   "src/libswamp/workflows/history_get.ts: createWorkflowHistoryGetDeps: YamlWorkflowRunRepository",
   "src/libswamp/workflows/history_logs.ts: createWorkflowHistoryLogsDeps: YamlWorkflowRepository",
@@ -511,7 +536,9 @@ const PINNED_REPO_CONSTRUCTIONS: readonly string[] = [
   "src/serve/deps.ts: createWorkflowRunDeps: YamlDefinitionRepository",
   "src/serve/deps.ts: createWorkflowRunDeps: YamlEvaluatedWorkflowRepository",
   "src/serve/delegation_store.ts: DelegationStore: YamlDefinitionRepository",
+  "src/serve/integration_store.ts: IntegrationStore: YamlDefinitionRepository",
   "src/serve/device_auth_handler.ts: mintServerTokenImpl: YamlDefinitionRepository",
+  "src/serve/policy_release_publisher.ts: createPolicyReleaseWriter: YamlDefinitionRepository",
   "src/serve/handlers/access_handlers.ts: handleAccessReload: YamlDefinitionRepository",
   "src/serve/handlers/workflow_handlers.ts: handleWorkflowApprovals: YamlEvaluatedWorkflowRepository",
   "src/serve/handlers/workflow_handlers.ts: handleWorkflowApprove: YamlEvaluatedWorkflowRepository",
@@ -521,7 +548,25 @@ const PINNED_REPO_CONSTRUCTIONS: readonly string[] = [
 ];
 
 const PINNED_UNHOOKED_WRITERS: readonly string[] = [
+  // the migration readers pinned in PINNED_REPO_CONSTRUCTIONS
+  "src/infrastructure/datastore_v3/migration/migration_verify.ts: verifyMigration: FileSystemUnifiedDataRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlDefinitionRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlEvaluatedDefinitionRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlEvaluatedWorkflowRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlOutputRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlVaultConfigRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlWorkflowRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlWorkflowRunRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlDefinitionRepository (x2)",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlEvaluatedDefinitionRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlEvaluatedWorkflowRepository (x2)",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlOutputRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlVaultConfigRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlWorkflowRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlWorkflowRunRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: v2StoreFixture: FileSystemUnifiedDataRepository",
   // read only: these repositories never write
+  "src/cli/commands/serve_check_config.ts: checkConfiguredEventSources: YamlWorkflowRepository",
   "src/libswamp/start/start.ts: listContents: YamlDefinitionRepository",
   "src/libswamp/start/start.ts: listContents: YamlWorkflowRepository",
   "src/cli/commands/workflow_approvals.ts: workflowApprovalsCommand: YamlEvaluatedWorkflowRepository",
@@ -571,6 +616,7 @@ const PINNED_UNHOOKED_WRITERS: readonly string[] = [
   "src/libswamp/workflows/evaluate.ts: createWorkflowEvaluateDeps: FileSystemUnifiedDataRepository",
   "src/libswamp/workflows/evaluate.ts: createWorkflowEvaluateDeps: YamlDefinitionRepository",
   "src/libswamp/workflows/history_get.ts: createWorkflowHistoryGetDeps: FileSystemUnifiedDataRepository",
+  "src/libswamp/workflows/history_get.ts: createWorkflowHistoryGetDeps: YamlEvaluatedWorkflowRepository",
   "src/libswamp/workflows/history_get.ts: createWorkflowHistoryGetDeps: YamlWorkflowRepository",
   "src/libswamp/workflows/history_get.ts: createWorkflowHistoryGetDeps: YamlWorkflowRunRepository",
   "src/libswamp/workflows/history_logs.ts: createWorkflowHistoryLogsDeps: YamlWorkflowRepository",
@@ -600,6 +646,8 @@ const PINNED_UNHOOKED_WRITERS: readonly string[] = [
   "src/cli/commands/datastore_setup.ts: nudgeVaultMigration: YamlVaultConfigRepository",
   "src/cli/commands/doctor_datastores.ts: createDoctorDatastoresDeps: YamlVaultConfigRepository",
   "src/cli/commands/serve.ts: serveCommand: YamlVaultConfigRepository",
+  "src/cli/commands/serve_federation_fingerprint.ts: collectServeFingerprint: YamlVaultConfigRepository",
+  "src/cli/commands/serve_fingerprint.ts: serveFingerprintCommand: YamlVaultConfigRepository",
   "src/cli/datastore_expression_resolver.ts: createEarlyVaults: YamlVaultConfigRepository",
   "src/cli/mod.ts: initTelemetryService: YamlVaultConfigRepository",
   "src/domain/vaults/vault_service.ts: VaultService: YamlVaultConfigRepository",
@@ -632,7 +680,7 @@ const PINNED_STAGED_CHANGES: readonly string[] = [
   "src/infrastructure/persistence/unified_data_repository.ts: FileSystemUnifiedDataRepository remove (x12)",
   // reassertLatestVersion writes the version directory and latest marker;
   // deleting a name's newest version writes its version floor (v2 only)
-  "src/infrastructure/persistence/unified_data_repository.ts: FileSystemUnifiedDataRepository write (x14)",
+  "src/infrastructure/persistence/unified_data_repository.ts: FileSystemUnifiedDataRepository write (x18)",
   "src/infrastructure/persistence/yaml_output_repository.ts: YamlOutputRepository remove (x3)",
   "src/infrastructure/persistence/yaml_output_repository.ts: YamlOutputRepository write",
   // "write|remove" is a delete whose resolved path is kept when it holds
@@ -646,7 +694,7 @@ const PINNED_STAGED_CHANGES: readonly string[] = [
   "src/infrastructure/persistence/yaml_evaluated_workflow_repository.ts: YamlEvaluatedWorkflowRepository write (x2)",
   "src/infrastructure/persistence/yaml_workflow_repository.ts: YamlWorkflowRepository write",
   "src/infrastructure/persistence/yaml_workflow_repository.ts: YamlWorkflowRepository write|remove",
-  "src/infrastructure/persistence/yaml_workflow_run_repository.ts: YamlWorkflowRunRepository remove (x4)",
+  "src/infrastructure/persistence/yaml_workflow_run_repository.ts: YamlWorkflowRunRepository remove (x3)",
   "src/infrastructure/persistence/yaml_workflow_run_repository.ts: YamlWorkflowRunRepository write",
   "src/infrastructure/persistence/yaml_vault_config_repository.ts: YamlVaultConfigRepository remove",
   "src/infrastructure/persistence/yaml_vault_config_repository.ts: YamlVaultConfigRepository write",
@@ -687,6 +735,7 @@ const PINNED_TRANSACTIONAL_USE_CASES: readonly string[] = [
   "src/libswamp/models/delete.ts: modelDelete",
   "src/libswamp/models/edit.ts: modelEdit",
   "src/libswamp/models/evaluate.ts: modelEvaluate",
+  "src/libswamp/models/lifecycle_set.ts: modelLifecycleSet",
   "src/libswamp/models/run.ts: modelMethodRun",
   "src/libswamp/vaults/create.ts: vaultCreate",
   "src/libswamp/vaults/edit.ts: vaultEdit",
@@ -744,11 +793,16 @@ const PINNED_CLI_ROOT_UNIT_COMMANDS: readonly string[] = [
   // doctor datastores --repair rolls back unreadable data versions under the
   // affected models' locks
   "src/cli/commands/doctor_datastores.ts: createUnreadableVersionsRepairDeps",
+  // doctor datastores --repair repairs v2 index damage under the affected
+  // models' locks
+  "src/cli/commands/doctor_datastores.ts: createV2IndexDamageRepairDeps",
   "src/cli/commands/model_create.ts: createModelCreateCommand",
   "src/cli/commands/model_delete.ts: createModelDeleteCommand",
   "src/cli/commands/model_edit.ts: createModelEditCommand",
   "src/cli/commands/model_evaluate.ts: createModelEvaluateCommand (x2)",
+  "src/cli/commands/model_lifecycle.ts: lifecycleSetAction",
   "src/cli/commands/model_method_run.ts: createModelMethodRunCommand",
+  "src/cli/commands/model_reconnect.ts: createModelReconnectCommand",
   "src/cli/commands/model_validate.ts: createModelValidateCommand",
   "src/cli/commands/run_gc.ts: runGcCommand",
   "src/cli/commands/vault_create.ts: vaultCreateCommand",
@@ -769,8 +823,8 @@ const PINNED_CLI_ROOT_UNIT_COMMANDS: readonly string[] = [
   // into it rather than through signalChange's hook fallback
   "src/cli/commands/model_cancel.ts: createModelCancelCommand (x2)",
   "src/cli/commands/run.ts: runDoctorCommand",
-  "src/cli/commands/workflow_cancel.ts: workflowCancelCommand (x2)",
-  "src/cli/commands/workflow_recover.ts: workflowRecoverCommand",
+  "src/cli/commands/workflow_cancel.ts: runCancelUnit",
+  "src/cli/commands/workflow_recover.ts: recoverLocally",
   // their result waits for the root's commit
   "src/cli/commands/workflow_approve.ts: workflowApproveCommand",
   "src/cli/commands/workflow_reject.ts: workflowRejectCommand",
@@ -781,6 +835,9 @@ const PINNED_CLI_ROOT_UNIT_COMMANDS: readonly string[] = [
   // datastore gc runs
   "src/cli/commands/datastore_claim.ts: datastoreClaimCommand",
   "src/cli/commands/datastore_release.ts: datastoreReleaseCommand",
+  // datastore compact --history folds the v3 history under the coordinator
+  // root, as datastore gc sweeps
+  "src/cli/commands/datastore_compact.ts: runHistoryCompaction",
 ];
 
 // callers of ModelLockResult.flush (push, then release) whose push is not a
@@ -800,6 +857,8 @@ const PINNED_DIRECT_PUSHES: readonly string[] = [
   // the bound
   "src/infrastructure/persistence/push_paths.ts: pushModelLockScope (x3)",
   "src/infrastructure/persistence/push_paths.ts: pushNamespaceCounted",
+  // a login mint's root flush pushes only its token's paths (pathScopedPush)
+  "src/infrastructure/persistence/push_paths.ts: pushOwnPaths",
   // the coordinator's push, made by runInCoordinatorRoot's flush and the mod.ts
   // teardown safety net
   "src/infrastructure/persistence/datastore_sync_coordinator.ts: flushDatastoreSyncNamed",
@@ -841,6 +900,8 @@ const PINNED_CHECKPOINT_CALLS: readonly string[] = [
   "src/cli/commands/serve.ts: serveCommand",
   "src/cli/retention_teardown.ts: runRetentionAtCommandEnd",
   "src/libswamp/datastores/compact.ts: datastoreCompact",
+  // the last read snapshot out of a WAL drain checkpoints the catalog's WAL
+  "src/infrastructure/persistence/catalog_store.ts: CatalogStore",
   // a v3 root's checkpoint commits the partitions touched so far, then runs the
   // checkpoint option it was given; the managed lockfile's v3 publish commits
   // at its root's checkpoint
@@ -1209,11 +1270,16 @@ Deno.test("datastore write seams: repositories reference their hook only as sign
     PINNED_HOOK_MISUSES,
     "Datastore-tier repository hook references outside signalChange",
     "A repository reaches its mark hook only as the first argument of\n" +
-      "signalChange(this.<hook>, change), stageTyped(this.<hook>, build) or\n" +
-      "typedStagingActive(this.<hook>), or looks up its unit's version floor\n" +
+      "signalChange(this.<hook>, change), stageTyped(this.<hook>, build),\n" +
+      "commitNowOrStage(this.<hook>, changes),\n" +
+      "commitClaim(this.<hook>, name, changes, orStage) or\n" +
+      "typedStagingActive(this.<hook>), asks requiresUnitOfWork(this.<hook>),\n" +
+      "or looks up its unit's version floor\n" +
       "with versionFloorSource(this.<hook>), its filter with\n" +
       "unitAdmitsKey(this.<hook>, key), or reads a key's committed version\n" +
-      "or whether it forwards with storedVersionOf(this.<hook>, …) or\n" +
+      "or a name's live ones, or whether it forwards, with\n" +
+      "storedVersionOf(this.<hook>, …), committedOrFileOnly(this.<hook>, …),\n" +
+      "liveVersionsOf(this.<hook>, …) or\n" +
       "forwardsToServe(this.<hook>), so the unit of work sees every\n" +
       "change.\n" +
       "Do not call the hook, pass it on, or store it.",
@@ -1234,10 +1300,13 @@ Deno.test("datastore write seams: the hook reference scan catches calls and pass
     '      { kind: "remove", path },',
     "    );",
     "    await stageTyped(this.markDirty, () => changes);",
+    "    await commitNowOrStage(this.markDirty, changes);",
     "    if (typedStagingActive(this.markDirty)) read();",
+    "    if (requiresUnitOfWork(this.markDirty)) return;",
     "    const floors = versionFloorSource(this.markDirty);",
     "    const kept = unitAdmitsKey(this.markDirty, key);",
     "    const stored = await storedVersionOf(this.markDirty, p, key);",
+    "    const held = await committedOrFileOnly(this.markDirty, p, key);",
     "    if (forwardsToServe(this.markDirty)) return;",
     "    await stageTyped(",
     "      this.markDirty,",
@@ -1446,17 +1515,23 @@ const PINNED_ENGINE_READERS: readonly string[] = [
   // tracker
   "src/infrastructure/persistence/repository_factory.ts: catalogDbPath",
   "src/infrastructure/persistence/repository_factory.ts: sharedDatastoreWriteTracker",
-  // commands that act on the v3 datastore itself: chunk GC, status, and serve's
-  // compaction timer and status handler
+  // a v3 catalog holds other namespaces with no pull entry, so none is dropped
+  "src/infrastructure/persistence/repository_factory.ts: createCatalogStore",
+  // commands that act on the v3 datastore itself: chunk GC, status, the commit
+  // log, and serve's compaction timer and status handler
   "src/cli/commands/datastore_gc.ts: datastoreGcCommand",
+  "src/cli/commands/datastore_log.ts: datastoreLogCommand",
   "src/cli/commands/datastore_status.ts: datastoreStatusCommand",
   "src/cli/commands/serve.ts: serveCommand",
   "src/serve/handlers/admin_handlers.ts: handleDatastoreStatus",
+  "src/serve/handlers/admin_handlers.ts: handleDatastoreLog",
   // a claim and a release apply only to a v3 datastore's commit log, CLI and
   // serve
   "src/cli/commands/datastore_claim.ts: datastoreClaimCommand",
   "src/cli/commands/datastore_release.ts: datastoreReleaseCommand",
   "src/serve/handlers/admin_handlers.ts: serveClaimCommitLog",
+  // history compaction applies only to a v3 datastore's commit log
+  "src/cli/commands/datastore_compact.ts: runHistoryCompaction",
   // a traced dashboard read records the engine as a span attribute; nothing is
   // chosen by it
   "src/serve/connection.ts: handleMessage",
@@ -1500,6 +1575,11 @@ Deno.test("datastore write seams: reads of the datastore engine are pinned (swam
 const CATALOG_STORE_CONSTRUCTION = /\bnew CatalogStore\s*\(/g;
 
 const PINNED_CATALOG_STORE_CONSTRUCTIONS: readonly string[] = [
+  // v2 catalogs: a scratch one the migration verifier reads v2 through, the
+  // checkout catalog of a scratch read model, and the test fixture's
+  "src/infrastructure/datastore_v3/migration/materialised_compare.ts: compareMaterialised",
+  "src/infrastructure/datastore_v3/migration/migration_verify.ts: verifyMigration",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: v2StoreFixture",
   // The one route for a repository: catalogDbPath chooses by engine.
   "src/infrastructure/persistence/repository_factory.ts: createCatalogStore",
   // An in-memory catalog for ephemeral stores, never a repository's.

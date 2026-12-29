@@ -81,7 +81,11 @@ import {
   ancestorNodeModulesRefusal,
   nodeModulesAboveBoundary,
 } from "../domain/extensions/dependency_resolution/ancestor_config.ts";
-import type { DistTaggedJsrImport } from "../domain/extensions/extension_source_graph.ts";
+import type {
+  DistTaggedJsrImport,
+  UnloadablePackageImport,
+} from "../domain/extensions/extension_source_graph.ts";
+import { UNLOADABLE_RANGE_ADVICE } from "../domain/extensions/dependency_resolution/specifier.ts";
 import type {
   ResolvedBareImport,
   StaleInstalledImport,
@@ -95,6 +99,8 @@ import { resolveWorkflowsDir } from "./resolve_workflows_dir.ts";
 import { resolveDatastoresDir } from "./resolve_datastores_dir.ts";
 import { resolveReportsDir } from "./resolve_reports_dir.ts";
 import { resolveWebhooksDir } from "./resolve_webhooks_dir.ts";
+import { resolveAuditSinksDir } from "./resolve_audit_sinks_dir.ts";
+import { resolveEventSourcesDir } from "./resolve_event_sources_dir.ts";
 import { SKILL_DIRS } from "../domain/repo/skill_dirs.ts";
 import { APP_SOURCE_DIR } from "../domain/apps/app_descriptor.ts";
 import {
@@ -153,8 +159,14 @@ export interface ResolvedExtensionFiles {
   reportEntryPoints: string[];
   allReportFiles: string[];
   webhooksDir: string;
+  auditSinksDir: string;
+  eventSourcesDir: string;
   webhookEntryPoints: string[];
+  auditSinkEntryPoints: string[];
+  eventSourceEntryPoints: string[];
   allWebhookFiles: string[];
+  allAuditSinkFiles: string[];
+  allEventSourceFiles: string[];
   /** base for the folders listed under `apps:` */
   appsDir: string;
   workflowFiles: Array<{ sourcePath: string; archiveName: string }>;
@@ -307,6 +319,8 @@ type TypedField =
   | "datastores"
   | "reports"
   | "webhooks"
+  | "auditSinks"
+  | "eventSources"
   | "apps"
   | "include";
 
@@ -317,6 +331,8 @@ const TYPED_KIND: Record<TypedField, string> = {
   datastores: "Datastore file",
   reports: "Report file",
   webhooks: "Webhook file",
+  auditSinks: "Audit sink file",
+  eventSources: "Event source file",
   apps: "App folder",
   include: "Include file",
 };
@@ -445,6 +461,8 @@ async function selectExtensionsRoot(
     "datastores",
     "reports",
     "webhooks",
+    "auditSinks",
+    "eventSources",
     "apps",
     "include",
   ];
@@ -649,6 +667,8 @@ export async function resolveExtensionFiles(
     ...manifest.datastores.map((p) => ({ field: "datastores", path: p })),
     ...manifest.reports.map((p) => ({ field: "reports", path: p })),
     ...manifest.webhooks.map((p) => ({ field: "webhooks", path: p })),
+    ...manifest.auditSinks.map((p) => ({ field: "auditSinks", path: p })),
+    ...manifest.eventSources.map((p) => ({ field: "eventSources", path: p })),
     ...manifest.skills.map((p) => ({ field: "skills", path: p })),
     ...manifest.include.map((p) => ({ field: "include", path: p })),
     ...manifest.additionalFiles.map((p) => ({
@@ -688,6 +708,8 @@ export async function resolveExtensionFiles(
     datastores: resolveDatastoresDir(marker),
     reports: resolveReportsDir(marker),
     webhooks: resolveWebhooksDir(marker),
+    auditSinks: resolveAuditSinksDir(marker),
+    eventSources: resolveEventSourcesDir(marker),
     apps: APP_SOURCE_DIR,
     include: modelsField === "behaviors"
       ? behaviorsRel
@@ -713,6 +735,8 @@ export async function resolveExtensionFiles(
   const datastoresDir = typedBase("datastores");
   const reportsDir = typedBase("reports");
   const webhooksDir = typedBase("webhooks");
+  const auditSinksDir = typedBase("auditSinks");
+  const eventSourcesDir = typedBase("eventSources");
   const appsDir = typedBase("apps");
   const lookup: TypedLookup = {
     extensionsRoot,
@@ -738,6 +762,8 @@ export async function resolveExtensionFiles(
       { field: "datastores", prefix: "datastores/" },
       { field: "reports", prefix: "reports/" },
       { field: "webhooks", prefix: "webhooks/" },
+      { field: "auditSinks", prefix: "auditSinks/" },
+      { field: "eventSources", prefix: "eventSources/" },
       { field: "include", prefix: "models/" },
     ];
     for (const { field, prefix } of typedFieldPrefixes) {
@@ -970,6 +996,26 @@ export async function resolveExtensionFiles(
       webhookRef,
     );
     webhookEntryPoints.push(webhookPath);
+  }
+  const auditSinkEntryPoints: string[] = [];
+  for (const auditSinkRef of manifest.auditSinks) {
+    const auditSinkPath = await findTypedEntry(
+      lookup,
+      "auditSinks",
+      auditSinksDir,
+      auditSinkRef,
+    );
+    auditSinkEntryPoints.push(auditSinkPath);
+  }
+  const eventSourceEntryPoints: string[] = [];
+  for (const eventSourceRef of manifest.eventSources) {
+    const eventSourcePath = await findTypedEntry(
+      lookup,
+      "eventSources",
+      eventSourcesDir,
+      eventSourceRef,
+    );
+    eventSourceEntryPoints.push(eventSourcePath);
   }
 
   const skillDirs: Array<{ name: string; absolutePath: string }> = [];
@@ -1207,6 +1253,8 @@ export async function resolveExtensionFiles(
       ...datastoreEntryPoints,
       ...reportEntryPoints,
       ...webhookEntryPoints,
+      ...auditSinkEntryPoints,
+      ...eventSourceEntryPoints,
     ])
   ) {
     if (await probe.check(ep) !== undefined) symlinkedRoots.add(ep);
@@ -1224,6 +1272,8 @@ export async function resolveExtensionFiles(
       ...datastoreEntryPoints,
       ...reportEntryPoints,
       ...webhookEntryPoints,
+      ...auditSinkEntryPoints,
+      ...eventSourceEntryPoints,
     ],
     skip: symlinkedRoots,
   });
@@ -1262,6 +1312,12 @@ export async function resolveExtensionFiles(
       { kind: "datastores", dir: datastoresDir, roots: datastoreEntryPoints },
       { kind: "reports", dir: reportsDir, roots: reportEntryPoints },
       { kind: "webhooks", dir: webhooksDir, roots: webhookEntryPoints },
+      { kind: "auditSinks", dir: auditSinksDir, roots: auditSinkEntryPoints },
+      {
+        kind: "eventSources",
+        dir: eventSourcesDir,
+        roots: eventSourceEntryPoints,
+      },
     ],
   });
   if (!ctx.lenientSources) {
@@ -1271,6 +1327,7 @@ export async function resolveExtensionFiles(
       bareImports: sources.bareImports,
       nodeModulesPackageDirs: sources.nodeModulesPackageDirs,
       jsrDistTags: sources.jsrDistTags,
+      unloadablePackageImports: sources.unloadablePackageImports,
     });
   }
   const ignoredMemberLock = await ignoredMemberLockPath(project);
@@ -1280,12 +1337,16 @@ export async function resolveExtensionFiles(
   const allDatastoreFiles = sources.codeFilesByKind.datastores;
   const allReportFiles = sources.codeFilesByKind.reports;
   const allWebhookFiles = sources.codeFilesByKind.webhooks;
+  const allAuditSinkFiles = sources.codeFilesByKind.auditSinks;
+  const allEventSourceFiles = sources.codeFilesByKind.eventSources;
   const listed = new Set([
     ...modelEntryPoints,
     ...vaultEntryPoints,
     ...datastoreEntryPoints,
     ...reportEntryPoints,
     ...webhookEntryPoints,
+    ...auditSinkEntryPoints,
+    ...eventSourceEntryPoints,
     ...Object.values(sources.codeFilesByKind).flat(),
     ...Object.values(sources.dataFilesByKind).flat(),
     ...workflowFiles.map((wf) => wf.sourcePath),
@@ -1313,8 +1374,14 @@ export async function resolveExtensionFiles(
     reportEntryPoints,
     allReportFiles,
     webhooksDir,
+    auditSinksDir,
+    eventSourcesDir,
     webhookEntryPoints,
+    auditSinkEntryPoints,
+    eventSourceEntryPoints,
     allWebhookFiles,
+    allAuditSinkFiles,
+    allEventSourceFiles,
     appsDir,
     workflowFiles,
     skillDirs,
@@ -1349,7 +1416,7 @@ export async function resolveExtensionFiles(
 /**
  * refuses what Deno would take from above swamp's boundary: an ancestor config,
  * an ancestor workspace root, a node_modules above the repository; also a JSR
- * dist-tag, with the fix instead of the bundler's error
+ * dist-tag or a range Deno cannot load, with the fix, not the bundler's error
  */
 async function refuseInputsFromAbove(options: {
   project: ExtensionProject;
@@ -1357,6 +1424,7 @@ async function refuseInputsFromAbove(options: {
   bareImports: readonly ResolvedBareImport[];
   nodeModulesPackageDirs: readonly string[];
   jsrDistTags: readonly DistTaggedJsrImport[];
+  unloadablePackageImports: readonly UnloadablePackageImport[];
 }): Promise<void> {
   const unresolved = options.bareImports
     .filter((b) => b.target === undefined && b.installedFile === undefined)
@@ -1400,6 +1468,21 @@ async function refuseInputsFromAbove(options: {
           `version, and push ships it pinned exact), or pin a version.`,
       ),
       options.jsrDistTags.map((j) => j.importer),
+    );
+  }
+  if (options.unloadablePackageImports.length > 0) {
+    const lines = options.unloadablePackageImports.map((u) =>
+      `  ${u.specifier}${
+        u.specifier === u.target ? "" : ` (${u.target})`
+      }, imported from ${u.importer}: ${u.reason}`
+    );
+    throw markErrorPaths(
+      new UserError(
+        `Deno cannot load these imports, so push cannot bundle them:\n` +
+          `${lines.join("\n")}\n` +
+          UNLOADABLE_RANGE_ADVICE,
+      ),
+      [...new Set(options.unloadablePackageImports.map((u) => u.importer))],
     );
   }
 }
@@ -1447,6 +1530,7 @@ interface ResolvedSourceModules {
   graphDependencies: GraphDependencies;
   nodeModulesPackageDirs: string[];
   jsrDistTags: DistTaggedJsrImport[];
+  unloadablePackageImports: UnloadablePackageImport[];
 }
 
 async function realPathOr(path: string): Promise<string> {
@@ -1665,6 +1749,8 @@ async function resolveSourceModules(options: {
   const jsrDistTags = (graph.jsrDistTags ?? []).filter((j) =>
     !outside.has(j.importer)
   );
+  const unloadablePackageImports = (graph.unloadablePackageImports ?? [])
+    .filter((u) => !outside.has(u.importer));
   if (options.lenient) {
     return {
       missing: graph.missing.filter((m) => !outside.has(m.path)),
@@ -1677,6 +1763,7 @@ async function resolveSourceModules(options: {
       graphDependencies,
       nodeModulesPackageDirs,
       jsrDistTags,
+      unloadablePackageImports,
     };
   }
   const staleInstalls = (graph.staleInstalls ?? []).filter((s) =>
@@ -1691,6 +1778,7 @@ async function resolveSourceModules(options: {
     const lock = await readPackageLockValidity(
       options.project.packageJsonDir,
       graph.installedPackages ?? [],
+      (graph.bareImports ?? []).some((b) => b.installedFile !== undefined),
     );
     graphDependencies.packageLock = lock.valid
       ? { valid: true }
@@ -1715,6 +1803,7 @@ async function resolveSourceModules(options: {
     graphDependencies,
     nodeModulesPackageDirs,
     jsrDistTags,
+    unloadablePackageImports,
   };
 }
 

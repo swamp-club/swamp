@@ -17,6 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  type EventSourceConfigEntry,
+  validateEventSources,
+} from "./event_sources/event_source_config.ts";
+import { AUDIT_SINK_TYPE_PATTERN } from "../domain/serve_audit/audit_sink_type_registry.ts";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { dirname, join, resolve } from "@std/path";
 import { Cron } from "croner";
@@ -24,8 +29,13 @@ import {
   type ScheduleCatchUp,
   ScheduleCatchUpSchema,
 } from "../domain/workflows/schedule_catch_up.ts";
+import {
+  isValidScheduleTimeZone,
+  SCHEDULE_TIME_ZONE_MESSAGE,
+} from "../domain/workflows/schedule_time_zone.ts";
 import { atomicWriteTextFile } from "../infrastructure/persistence/atomic_write.ts";
 import { markErrorPaths, UserError } from "../domain/errors.ts";
+import { McpOAuthClientPolicy } from "../domain/access/mcp_oauth_client_policy.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import {
   resolveSecret,
@@ -41,7 +51,15 @@ import type { VerifierConfig } from "./webhook_verifiers.ts";
 import { SERVE_ENV_MAP } from "./serve_env_map.ts";
 import { TOKEN_SECRETS_VAULT_NAME } from "../domain/vaults/control_plane_vault_provider.ts";
 import type { TokenSecretsKeyRef } from "../domain/vaults/token_secrets_key.ts";
-import { validateSinkFilter } from "../domain/serve_audit/mod.ts";
+import { FILTER_KEYS, validateSinkFilter } from "../domain/serve_audit/mod.ts";
+import { MemberName } from "../domain/serve/member_name.ts";
+import {
+  MAX_SHARES_PER_CHECK_IN,
+  ShareName,
+} from "../domain/serve/share_name.ts";
+import { isLoopbackHost } from "../domain/serve/loopback.ts";
+import { findClosestMatch } from "../domain/string_distance.ts";
+import { DEFAULT_TRUSTED_PROXY_HOPS } from "./client_address.ts";
 
 /** the path is marked so telemetry removes it exactly */
 function configError(path: string, message: string): UserError {
@@ -98,15 +116,36 @@ export interface WebhookConfigEntry {
   readonly header?: string;
   readonly prefix?: string;
   readonly config?: Record<string, unknown>;
+  /** a route whose secret or scheme fails is skipped instead of failing serve */
+  readonly optional?: boolean;
+  /** refuse a delivery whose signed body this route already accepted */
+  readonly "reject-repeats"?: boolean;
 }
 
 export interface TriggerOverrideEntry {
   readonly schedule?: string;
+  readonly timezone?: string;
   readonly inputs?: Record<string, unknown>;
   readonly catchUp?: ScheduleCatchUp;
 }
 
+export interface FederationConfig {
+  readonly role?: "hub";
+  /** set only with role hub */
+  readonly name?: string;
+  /** normalised without a trailing slash */
+  readonly hub?: string;
+  /** resolved against the repository */
+  readonly "join-token-file"?: string;
+  /** a member's share names */
+  readonly share?: readonly string[];
+}
+
+export type ServeConfigVersion = 1 | 2;
+
 export interface ServeConfigFile {
+  version?: ServeConfigVersion;
+  federation?: FederationConfig;
   port?: number;
   host?: string;
   auth?: {
@@ -121,9 +160,11 @@ export interface ServeConfigFile {
     "restricted-model-types"?: string[];
     "restricted-commands"?: string[];
     "group-refresh-interval"?: string;
+    "dashboard-idle-timeout"?: string;
     "approve-requires-explicit-grant"?: boolean;
     "signal-requires-explicit-grant"?: boolean;
     "tag-requires-explicit-grant"?: boolean;
+    "steps-require-explicit-grant"?: boolean;
     "keep-oauth-client-in-vault"?: boolean;
   };
   tls?: {
@@ -134,14 +175,21 @@ export interface ServeConfigFile {
   webhooks?: WebhookConfigEntry[];
   triggers?: Record<string, TriggerOverrideEntry>;
   schedule?: boolean;
+  "lifecycle-timers"?: boolean;
+  "lifecycle-triggers"?: boolean;
+  "event-sources"?: EventSourceConfigEntry[];
+  "event-sources-enabled"?: boolean;
   "hot-reload"?: boolean;
   "detach-runs"?: boolean;
   "trust-proxy"?: boolean;
+  "trusted-proxy-hops"?: number;
   "trusted-hosts"?: string[];
   "dispatch-env-allow"?: string[];
+  "reserved-worker-labels"?: string[];
   "grants-file"?: string;
   address?: string;
   "advertise-address"?: string;
+  "allow-cleartext-advertise"?: boolean;
   "grants-dir"?: string;
   "webhook-routes-dir"?: string;
   "webhook-routes-poll"?: string;
@@ -153,8 +201,10 @@ export interface ServeConfigFile {
   "stale-ttl"?: string;
   "reconciliation-interval"?: string;
   "max-concurrent-runs"?: number;
+  "min-workers"?: number;
   "max-concurrent-scheduled-runs"?: number;
   "max-concurrent-webhook-runs"?: number;
+  "max-concurrent-signal-runs"?: number;
   "max-runs-per-principal"?: number;
   "max-run-duration"?: string;
   "hydration-timeout"?: string;
@@ -166,10 +216,13 @@ export interface ServeConfigFile {
   "token-gc-interval"?: string;
   "token-gc-grace-period"?: string;
   "enable-internal-api"?: boolean;
+  mcp?: boolean;
+  "mcp-oauth"?: unknown;
   "remote-only"?: boolean;
   "reuse-port"?: boolean;
   dashboard?: boolean;
   "auto-resume"?: boolean;
+  "restart-on-heap-pressure"?: boolean;
   audit?: {
     stores?: AuditStoreConfigEntry[];
     "batch-size"?: number;
@@ -233,8 +286,16 @@ export interface AuditConfig {
   readonly alerts: readonly AlertRuleConfigEntry[];
 }
 
+export type ExtensionAuditSinkType = `@${string}/${string}`;
+
+function isExtensionAuditSinkType(
+  value: string,
+): value is ExtensionAuditSinkType {
+  return AUDIT_SINK_TYPE_PATTERN.test(value);
+}
+
 export interface AuditSinkConfigEntry {
-  readonly type: "webhook" | "syslog";
+  readonly type: "webhook" | "syslog" | ExtensionAuditSinkType;
   readonly config: Record<string, unknown>;
 }
 
@@ -265,11 +326,17 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
   "webhooks",
   "triggers",
   "schedule",
+  "lifecycle-timers",
+  "lifecycle-triggers",
+  "event-sources",
+  "event-sources-enabled",
   "hot-reload",
   "detach-runs",
   "trust-proxy",
+  "trusted-proxy-hops",
   "trusted-hosts",
   "dispatch-env-allow",
+  "reserved-worker-labels",
   "grants-file",
   "grants-dir",
   "webhook-routes-dir",
@@ -277,6 +344,7 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
   "grant-reload",
   "address",
   "advertise-address",
+  "allow-cleartext-advertise",
   "ws-idle-timeout",
   "queue-timeout",
   "verify-on-enroll",
@@ -284,8 +352,10 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
   "stale-ttl",
   "reconciliation-interval",
   "max-concurrent-runs",
+  "min-workers",
   "max-concurrent-scheduled-runs",
   "max-concurrent-webhook-runs",
+  "max-concurrent-signal-runs",
   "max-runs-per-principal",
   "max-run-duration",
   "hydration-timeout",
@@ -297,12 +367,26 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
   "token-gc-interval",
   "token-gc-grace-period",
   "enable-internal-api",
+  "mcp",
+  "mcp-oauth",
   "remote-only",
   "reuse-port",
   "dashboard",
   "auto-resume",
+  "restart-on-heap-pressure",
   "audit",
   "token-secrets",
+]);
+
+// version 1 reads its own version key; federation stays unknown there
+const KNOWN_V1_TOP_LEVEL_KEYS: ReadonlySet<string> = new Set([
+  ...KNOWN_TOP_LEVEL_KEYS,
+  "version",
+]);
+
+const KNOWN_V2_TOP_LEVEL_KEYS: ReadonlySet<string> = new Set([
+  ...KNOWN_V1_TOP_LEVEL_KEYS,
+  "federation",
 ]);
 
 const KNOWN_TOKEN_SECRETS_KEYS = new Set(["vault", "key"]);
@@ -319,9 +403,11 @@ const KNOWN_AUTH_KEYS = new Set([
   "restricted-model-types",
   "restricted-commands",
   "group-refresh-interval",
+  "dashboard-idle-timeout",
   "approve-requires-explicit-grant",
   "signal-requires-explicit-grant",
   "tag-requires-explicit-grant",
+  "steps-require-explicit-grant",
   "keep-oauth-client-in-vault",
 ]);
 
@@ -343,10 +429,10 @@ export function resolveServePath(
   return resolve(repoDir, configuredPath);
 }
 
-export function loadServeConfig(
+function readServeConfigMapping(
   configPath: string | undefined,
   repoDir: string,
-): ServeConfigFile | null {
+): { path: string; raw: Record<string, unknown> } | null {
   const path = configPath === undefined
     ? join(repoDir, DEFAULT_CONFIG_PATH)
     : resolveServePath(repoDir, configPath);
@@ -368,6 +454,14 @@ export function loadServeConfig(
     );
   }
 
+  const raw = parseServeConfigMapping(content, path);
+  return raw === null ? null : { path, raw };
+}
+
+function parseServeConfigMapping(
+  content: string,
+  path: string,
+): Record<string, unknown> | null {
   let parsed: unknown;
   try {
     parsed = parseYaml(content);
@@ -391,23 +485,58 @@ export function loadServeConfig(
     );
   }
 
-  const raw = parsed as Record<string, unknown>;
+  return parsed as Record<string, unknown>;
+}
 
-  warnUnknownKeys(raw, KNOWN_TOP_LEVEL_KEYS, path, "");
+export function loadServeConfig(
+  configPath: string | undefined,
+  repoDir: string,
+): ServeConfigFile | null {
+  const read = readServeConfigMapping(configPath, repoDir);
+  if (read === null) return null;
+  const { path, raw } = read;
+  const version = readConfigVersion(raw.version, path);
+  validateServeConfigMapping(
+    raw,
+    path,
+    repoDir,
+    version,
+    version === 2 ? "reject" : "warn",
+  );
+  logger.info`Loaded serve config from ${path}`;
+  return raw as unknown as ServeConfigFile;
+}
+
+function validateServeConfigMapping(
+  raw: Record<string, unknown>,
+  path: string,
+  repoDir: string,
+  version: ServeConfigVersion,
+  policy: UnknownKeyPolicy,
+): void {
+  checkUnknownKeys(
+    raw,
+    version === 2 ? KNOWN_V2_TOP_LEVEL_KEYS : KNOWN_V1_TOP_LEVEL_KEYS,
+    path,
+    "",
+    policy,
+  );
   if (raw.auth && typeof raw.auth === "object" && !Array.isArray(raw.auth)) {
-    warnUnknownKeys(
+    checkUnknownKeys(
       raw.auth as Record<string, unknown>,
       KNOWN_AUTH_KEYS,
       path,
       "auth.",
+      policy,
     );
   }
   if (raw.tls && typeof raw.tls === "object" && !Array.isArray(raw.tls)) {
-    warnUnknownKeys(
+    checkUnknownKeys(
       raw.tls as Record<string, unknown>,
       KNOWN_TLS_KEYS,
       path,
       "tls.",
+      policy,
     );
   }
 
@@ -416,40 +545,343 @@ export function loadServeConfig(
     tokenSecrets && typeof tokenSecrets === "object" &&
     !Array.isArray(tokenSecrets)
   ) {
-    warnUnknownKeys(
+    checkUnknownKeys(
       tokenSecrets as Record<string, unknown>,
       KNOWN_TOKEN_SECRETS_KEYS,
       path,
       "token-secrets.",
+      policy,
     );
   }
 
-  validateConfigValues(raw, path);
+  validateConfigValues(raw, path, policy);
 
-  logger.info`Loaded serve config from ${path}`;
-
-  return raw as unknown as ServeConfigFile;
-}
-
-function warnUnknownKeys(
-  obj: Record<string, unknown>,
-  known: ReadonlySet<string>,
-  path: string,
-  prefix: string,
-): void {
-  for (const key of Object.keys(obj)) {
-    if (!known.has(key)) {
-      logger.warn(
-        "Unknown key {key} in serve config file {path} — ignoring",
-        { key: `${prefix}${key}`, path },
+  if (version === 2 && raw.federation !== undefined) {
+    if (policy instanceof UnknownKeyCollector) {
+      // version 1 only warned about this block, so its errors are refusals here
+      try {
+        raw.federation = validateFederationConfig(
+          raw.federation,
+          path,
+          repoDir,
+          policy,
+        );
+      } catch {
+        policy.refusals.push({ key: "federation" });
+      }
+    } else {
+      raw.federation = validateFederationConfig(
+        raw.federation,
+        path,
+        repoDir,
+        policy === "warn" ? "reject" : policy,
       );
     }
   }
 }
 
+export interface Version2Refusal {
+  /** the full key path, e.g. auth.mod */
+  readonly key: string;
+  /** the known key it most resembles, when one is close */
+  readonly suggestion?: string;
+}
+
+export interface Version2Readiness {
+  readonly path: string;
+  readonly version: ServeConfigVersion;
+  readonly ready: boolean;
+  readonly refusals: readonly Version2Refusal[];
+}
+
+/** an error version 1 also raises still throws; null means there is no file */
+export function serveConfigVersion2Readiness(
+  configPath: string | undefined,
+  repoDir: string,
+): Version2Readiness | null {
+  const read = readServeConfigMapping(configPath, repoDir);
+  if (read === null) return null;
+  return version2ReadinessOf(read.raw, read.path, repoDir);
+}
+
+/** the same report for text in hand, so a caller judges exactly what it edits */
+export function serveConfigTextVersion2Readiness(
+  text: string,
+  path: string,
+  repoDir: string,
+): Version2Readiness | null {
+  const raw = parseServeConfigMapping(text, path);
+  return raw === null ? null : version2ReadinessOf(raw, path, repoDir);
+}
+
+function version2ReadinessOf(
+  raw: Record<string, unknown>,
+  path: string,
+  repoDir: string,
+): Version2Readiness {
+  const version = readConfigVersion(raw.version, path);
+  if (version === 2) {
+    validateServeConfigMapping(raw, path, repoDir, 2, "reject");
+    return { path, version, ready: true, refusals: [] };
+  }
+  const collector = new UnknownKeyCollector();
+  validateServeConfigMapping({ ...raw }, path, repoDir, 2, collector);
+  return {
+    path,
+    version,
+    ready: collector.refusals.length === 0,
+    refusals: collector.refusals,
+  };
+}
+
+export class UnknownKeyCollector {
+  readonly refusals: Version2Refusal[] = [];
+
+  add(key: string, known: ReadonlySet<string>): void {
+    const leaf = key.slice(key.lastIndexOf(".") + 1);
+    const suggestion = findClosestMatch(leaf, [...known]);
+    const prefix = key.slice(0, key.length - leaf.length);
+    this.refusals.push(
+      suggestion === undefined
+        ? { key }
+        : { key, suggestion: prefix + suggestion },
+    );
+  }
+}
+
+export type UnknownKeyPolicy = "warn" | "reject" | UnknownKeyCollector;
+
+function checkUnknownKeys(
+  obj: Record<string, unknown>,
+  known: ReadonlySet<string>,
+  path: string,
+  prefix: string,
+  policy: UnknownKeyPolicy,
+): void {
+  for (const key of Object.keys(obj)) {
+    if (known.has(key)) continue;
+    if (policy instanceof UnknownKeyCollector) {
+      policy.add(`${prefix}${key}`, known);
+      continue;
+    }
+    if (policy === "reject") {
+      throw configError(
+        path,
+        `Unknown key ${prefix}${key} in serve config file ${path} (version 2 refuses unknown keys)`,
+      );
+    }
+    logger.warn(
+      "Unknown key {key} in serve config file {path} — ignoring",
+      { key: `${prefix}${key}`, path },
+    );
+  }
+}
+
+const NEWEST_CONFIG_VERSION = 2;
+
+function readConfigVersion(value: unknown, path: string): ServeConfigVersion {
+  if (value === undefined) return 1;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+    throw configError(
+      path,
+      `Invalid version in ${path}: expected 1 or 2, got ${
+        JSON.stringify(value)
+      }`,
+    );
+  }
+  if (value > NEWEST_CONFIG_VERSION) {
+    throw configError(
+      path,
+      `serve.yaml version ${value} needs a newer swamp`,
+    );
+  }
+  return value as ServeConfigVersion;
+}
+
+const KNOWN_FEDERATION_KEYS = new Set([
+  "role",
+  "name",
+  "hub",
+  "join-token-file",
+  "share",
+]);
+
+export const DEFAULT_HUB_NAME = "hub";
+
+export function hubName(federation: FederationConfig): string {
+  return federation.name ?? DEFAULT_HUB_NAME;
+}
+
+function validateFederationConfig(
+  value: unknown,
+  path: string,
+  repoDir: string,
+  policy: "reject" | UnknownKeyCollector,
+): FederationConfig {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw configError(
+      path,
+      `Invalid federation in ${path}: expected mapping, got ${
+        yamlTypeName(value)
+      }`,
+    );
+  }
+  const obj = value as Record<string, unknown>;
+  checkUnknownKeys(obj, KNOWN_FEDERATION_KEYS, path, "federation.", policy);
+  const hasRole = obj.role !== undefined;
+  const hasHub = obj.hub !== undefined;
+  if (hasRole === hasHub) {
+    throw configError(
+      path,
+      `Invalid federation in ${path}: set exactly one of role: hub or hub: <url>`,
+    );
+  }
+  if (hasRole) {
+    if (obj.role !== "hub") {
+      throw configError(
+        path,
+        `Invalid federation.role in ${path}: the only role is hub`,
+      );
+    }
+    if (obj["join-token-file"] !== undefined) {
+      throw configError(
+        path,
+        `Invalid federation.join-token-file in ${path}: a hub joins no hub`,
+      );
+    }
+    if (obj.share !== undefined) {
+      throw configError(
+        path,
+        `Invalid federation.share in ${path}: only a member shares with its hub`,
+      );
+    }
+    if (obj.name === undefined) return { role: "hub" };
+    const problem = MemberName.problem(obj.name);
+    if (problem !== undefined) {
+      throw configError(
+        path,
+        `Invalid federation.name in ${path}: ${problem}`,
+      );
+    }
+    return { role: "hub", name: obj.name as string };
+  }
+  if (obj.name !== undefined) {
+    throw configError(
+      path,
+      `Invalid federation.name in ${path}: only a hub names itself in serve.yaml`,
+    );
+  }
+  const hub = validateHubUrl(obj.hub, path);
+  const share = obj.share === undefined
+    ? undefined
+    : validateShareList(obj.share, path);
+  const shareField = share === undefined ? {} : { share };
+  const tokenFile = obj["join-token-file"];
+  if (tokenFile === undefined) return { hub, ...shareField };
+  if (typeof tokenFile !== "string" || tokenFile === "") {
+    throw configError(
+      path,
+      `Invalid federation.join-token-file in ${path}: expected a path`,
+    );
+  }
+  return {
+    hub,
+    "join-token-file": resolveServePath(repoDir, tokenFile),
+    ...shareField,
+  };
+}
+
+// an entry is named by its index, never echoed: it is text the operator wrote
+function validateShareList(value: unknown, path: string): string[] {
+  if (!Array.isArray(value)) {
+    throw configError(
+      path,
+      `Invalid federation.share in ${path}: expected a list of share names, got ${
+        yamlTypeName(value)
+      }`,
+    );
+  }
+  if (value.length > MAX_SHARES_PER_CHECK_IN) {
+    throw configError(
+      path,
+      `Invalid federation.share in ${path}: at most ${MAX_SHARES_PER_CHECK_IN} shares`,
+    );
+  }
+  const names = new Set<string>();
+  value.forEach((entry, index) => {
+    const problem = ShareName.problem(entry);
+    if (problem !== undefined) {
+      throw configError(
+        path,
+        `Invalid federation.share[${index}] in ${path}: ${problem}`,
+      );
+    }
+    if (names.has(entry as string)) {
+      throw configError(
+        path,
+        `Invalid federation.share[${index}] in ${path}: listed twice`,
+      );
+    }
+    names.add(entry as string);
+  });
+  return [...names];
+}
+
+// the value is never echoed: it may carry credentials
+export function validateHubUrl(
+  value: unknown,
+  path: string,
+  subject = `federation.hub in ${path}`,
+): string {
+  if (typeof value !== "string") {
+    throw configError(
+      path,
+      `Invalid ${subject}: expected a URL string, got ${yamlTypeName(value)}`,
+    );
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw configError(
+      path,
+      `Invalid ${subject}: not a URL`,
+    );
+  }
+  if (url.username !== "" || url.password !== "") {
+    throw configError(
+      path,
+      `Invalid ${subject}: credentials are not allowed in the URL`,
+    );
+  }
+  if (url.search !== "" || value.includes("?")) {
+    throw configError(
+      path,
+      `Invalid ${subject}: a query string is not allowed`,
+    );
+  }
+  if (url.hash !== "" || value.includes("#")) {
+    throw configError(
+      path,
+      `Invalid ${subject}: a fragment is not allowed`,
+    );
+  }
+  const loopback = isLoopbackHost(url.hostname);
+  if (
+    url.protocol !== "https:" && !(url.protocol === "http:" && loopback)
+  ) {
+    throw configError(
+      path,
+      `Invalid ${subject}: expected https://, or http:// to a loopback host`,
+    );
+  }
+  return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+}
+
 function validateConfigValues(
   raw: Record<string, unknown>,
   path: string,
+  policy: UnknownKeyPolicy,
 ): void {
   if (raw.port !== undefined) {
     if (typeof raw.port !== "number" || !Number.isInteger(raw.port)) {
@@ -474,6 +906,27 @@ function validateConfigValues(
       `Invalid host in ${path}: expected string, got ${typeof raw.host}`,
     );
   }
+
+  for (
+    const key of [
+      "lifecycle-timers",
+      "lifecycle-triggers",
+      "event-sources-enabled",
+    ] as const
+  ) {
+    if (raw[key] !== undefined && typeof raw[key] !== "boolean") {
+      throw configError(
+        path,
+        `Invalid ${key} in ${path}: expected boolean, got ${typeof raw[key]}`,
+      );
+    }
+  }
+
+  validateEventSources(raw["event-sources"], {
+    refused: (message) => configError(path, `${message} (in ${path})`),
+    checkKeys: (value, known, prefix) =>
+      checkUnknownKeys(value, known, path, prefix, policy),
+  });
 
   if (raw.schedule !== undefined && typeof raw.schedule !== "boolean") {
     throw configError(
@@ -517,6 +970,32 @@ function validateConfigValues(
   }
 
   if (
+    raw["allow-cleartext-advertise"] !== undefined &&
+    typeof raw["allow-cleartext-advertise"] !== "boolean"
+  ) {
+    throw configError(
+      path,
+      `Invalid allow-cleartext-advertise in ${path}: expected boolean, got ${typeof raw[
+        "allow-cleartext-advertise"
+      ]}`,
+    );
+  }
+
+  const trustedProxyHops = raw["trusted-proxy-hops"];
+  if (
+    trustedProxyHops !== undefined &&
+    (typeof trustedProxyHops !== "number" ||
+      !Number.isInteger(trustedProxyHops) || trustedProxyHops < 1)
+  ) {
+    throw configError(
+      path,
+      `Invalid trusted-proxy-hops in ${path}: expected an integer of at least 1, got ${
+        JSON.stringify(trustedProxyHops)
+      }`,
+    );
+  }
+
+  if (
     raw["verify-on-enroll"] !== undefined &&
     typeof raw["verify-on-enroll"] !== "boolean"
   ) {
@@ -552,6 +1031,26 @@ function validateConfigValues(
     );
   }
 
+  if (raw.mcp !== undefined && typeof raw.mcp !== "boolean") {
+    throw configError(
+      path,
+      `Invalid mcp in ${path}: expected boolean, got ${typeof raw.mcp}`,
+    );
+  }
+
+  if (raw["mcp-oauth"] !== undefined) {
+    try {
+      McpOAuthClientPolicy.parse(raw["mcp-oauth"]);
+    } catch (error) {
+      throw configError(
+        path,
+        `Invalid ${
+          error instanceof Error ? error.message : String(error)
+        } in ${path}`,
+      );
+    }
+  }
+
   if (
     raw["auto-resume"] !== undefined &&
     typeof raw["auto-resume"] !== "boolean"
@@ -560,6 +1059,18 @@ function validateConfigValues(
       path,
       `Invalid auto-resume in ${path}: expected boolean, got ${typeof raw[
         "auto-resume"
+      ]}`,
+    );
+  }
+
+  if (
+    raw["restart-on-heap-pressure"] !== undefined &&
+    typeof raw["restart-on-heap-pressure"] !== "boolean"
+  ) {
+    throw configError(
+      path,
+      `Invalid restart-on-heap-pressure in ${path}: expected boolean, got ${typeof raw[
+        "restart-on-heap-pressure"
       ]}`,
     );
   }
@@ -630,6 +1141,7 @@ function validateConfigValues(
       ["auth.oauth-client-name", authObj["oauth-client-name"]],
       ["auth.groups-field", authObj["groups-field"]],
       ["auth.group-refresh-interval", authObj["group-refresh-interval"]],
+      ["auth.dashboard-idle-timeout", authObj["dashboard-idle-timeout"]],
     ];
     for (const [name, value] of authStringFields) {
       if (value !== undefined && typeof value !== "string") {
@@ -644,6 +1156,7 @@ function validateConfigValues(
         "approve-requires-explicit-grant",
         "signal-requires-explicit-grant",
         "tag-requires-explicit-grant",
+        "steps-require-explicit-grant",
         "keep-oauth-client-in-vault",
       ]
     ) {
@@ -686,11 +1199,15 @@ function validateConfigValues(
     }
     const triggersObj = raw.triggers as Record<string, unknown>;
     for (const [name, entry] of Object.entries(triggersObj)) {
-      validateTriggerOverrideEntry(entry, path, name);
+      validateTriggerOverrideEntry(entry, path, name, policy);
     }
   }
 
-  validateWebhookEntries(raw.webhooks, path);
+  validateWebhookEntries(
+    raw.webhooks,
+    path,
+    policy === "warn" ? "ignore" : policy,
+  );
 
   validateStringList("trusted-hosts", raw["trusted-hosts"], path);
 
@@ -709,8 +1226,24 @@ function validateConfigValues(
     }
   }
 
+  if (raw["reserved-worker-labels"] !== undefined) {
+    const keys = raw["reserved-worker-labels"];
+    if (
+      !Array.isArray(keys) ||
+      !keys.every((key) =>
+        typeof key === "string" && key.trim() !== "" && !key.includes(",") &&
+        !key.includes("=")
+      )
+    ) {
+      throw configError(
+        path,
+        `Invalid reserved-worker-labels in ${path}: expected array of label keys`,
+      );
+    }
+  }
+
   if (raw.audit !== undefined) {
-    validateAuditConfig(raw.audit, path);
+    validateAuditConfig(raw.audit, path, policy);
   }
 
   if (raw["token-secrets"] !== undefined) {
@@ -762,9 +1295,25 @@ export function parseTokenSecretsKeyConfig(
   return { vault: block.vault!, key: block.key! };
 }
 
+const KNOWN_WEBHOOK_ENTRY_KEYS = new Set([
+  "route",
+  "workflow",
+  "secret",
+  "scheme",
+  "header",
+  "prefix",
+  "config",
+  "optional",
+  "reject-repeats",
+]);
+
+/** version 1 does not check webhook entry keys, so the default ignores them */
+export type WebhookEntryKeyPolicy = "ignore" | "reject" | UnknownKeyCollector;
+
 export function validateWebhookEntries(
   value: unknown,
   path: string,
+  unknownKeys: WebhookEntryKeyPolicy = "ignore",
 ): readonly WebhookConfigEntry[] {
   if (value === undefined) return [];
   if (!Array.isArray(value)) {
@@ -774,7 +1323,20 @@ export function validateWebhookEntries(
     );
   }
   for (let i = 0; i < value.length; i++) {
-    validateWebhookEntry(value[i], path, `webhook at index ${i} in ${path}`);
+    validateWebhookEntry(
+      value[i],
+      path,
+      `webhook at index ${i} in ${path}`,
+    );
+    if (unknownKeys !== "ignore") {
+      checkUnknownKeys(
+        value[i] as Record<string, unknown>,
+        KNOWN_WEBHOOK_ENTRY_KEYS,
+        path,
+        `webhooks[${i}].`,
+        unknownKeys,
+      );
+    }
   }
   return value as WebhookConfigEntry[];
 }
@@ -856,24 +1418,58 @@ export function validateWebhookEntry(
       `Invalid ${label}: config is only supported for webhook extension schemes`,
     );
   }
+  if (obj.optional !== undefined && typeof obj.optional !== "boolean") {
+    throw configError(
+      path,
+      `Invalid ${label}: optional must be true or false`,
+    );
+  }
+  if (
+    obj["reject-repeats"] !== undefined &&
+    typeof obj["reject-repeats"] !== "boolean"
+  ) {
+    throw configError(
+      path,
+      `Invalid ${label}: reject-repeats must be true or false`,
+    );
+  }
 }
 
-const KNOWN_TRIGGER_OVERRIDE_KEYS = new Set(["schedule", "inputs", "catchUp"]);
+const KNOWN_TRIGGER_OVERRIDE_KEYS = new Set([
+  "schedule",
+  "timezone",
+  "inputs",
+  "catchUp",
+]);
 
 export function validateTriggerOverrideEntry(
   entry: unknown,
   path: string,
   workflowName: string,
+  unknownKeys: UnknownKeyPolicy = "warn",
 ): void {
   if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
     throw configError(
       path,
-      `Invalid trigger override for '${workflowName}' in ${path}: expected object with optional 'schedule', 'inputs' and 'catchUp'`,
+      `Invalid trigger override for '${workflowName}' in ${path}: expected object with optional 'schedule', 'timezone', 'inputs' and 'catchUp'`,
     );
   }
   const obj = entry as Record<string, unknown>;
   for (const key of Object.keys(obj)) {
     if (!KNOWN_TRIGGER_OVERRIDE_KEYS.has(key)) {
+      if (unknownKeys instanceof UnknownKeyCollector) {
+        unknownKeys.add(
+          `triggers.${workflowName}.${key}`,
+          KNOWN_TRIGGER_OVERRIDE_KEYS,
+        );
+        continue;
+      }
+      if (unknownKeys === "reject") {
+        throw configError(
+          path,
+          `Unknown key triggers.${workflowName}.${key} in serve config file ${path} (version 2 refuses unknown keys)`,
+        );
+      }
       logger.warn(
         "Unknown key {key} in trigger override for {workflow} in {path} — ignoring",
         { key, workflow: workflowName, path },
@@ -895,6 +1491,24 @@ export function validateTriggerOverrideEntry(
       throw configError(
         path,
         `Invalid trigger override for '${workflowName}' in ${path}: invalid cron expression '${obj.schedule}'`,
+      );
+    }
+  }
+  if (obj.timezone !== undefined) {
+    if (
+      typeof obj.timezone !== "string" ||
+      !isValidScheduleTimeZone(obj.timezone)
+    ) {
+      throw configError(
+        path,
+        `Invalid trigger override for '${workflowName}' in ${path}: timezone ${SCHEDULE_TIME_ZONE_MESSAGE}`,
+      );
+    }
+    // a zone belongs to the schedule it was written for
+    if (obj.schedule === undefined) {
+      throw configError(
+        path,
+        `Invalid trigger override for '${workflowName}' in ${path}: timezone requires 'schedule' in the same override`,
       );
     }
   }
@@ -964,6 +1578,7 @@ export async function parseWebhookConfig(
     workflowIdOrName: entry.workflow,
     secret,
     verifier,
+    ...(entry["reject-repeats"] === true ? { rejectRepeats: true } : {}),
   };
 }
 
@@ -1000,6 +1615,11 @@ export interface MergedServeOptions {
   port: number;
   host: string;
   schedule: boolean;
+  lifecycleTimers: boolean;
+  lifecycleTriggers: boolean;
+  eventSourcesEnabled: boolean;
+  /** config may hold a secret, so only shownEventSource leaves the process */
+  eventSources?: readonly EventSourceConfigEntry[];
   certFile?: string;
   keyFile?: string;
   caCert?: string;
@@ -1012,6 +1632,7 @@ export interface MergedServeOptions {
   grantReload: string;
   address?: string;
   advertiseAddress?: string;
+  allowCleartextAdvertise: boolean;
   webhook?: string[];
   webhookConfigs?: WebhookConfigEntry[];
   authMode: string;
@@ -1025,16 +1646,20 @@ export interface MergedServeOptions {
   restrictedModelTypes?: string;
   restrictedCommands?: string;
   groupRefreshInterval?: string;
+  dashboardIdleTimeout?: string;
   approveRequiresExplicitGrant: boolean;
   signalRequiresExplicitGrant: boolean;
   tagRequiresExplicitGrant: boolean;
+  stepsRequireExplicitGrant: boolean;
   keepOauthClientInVault: boolean;
   trustProxy: boolean;
+  trustedProxyHops: number;
   wsIdleTimeout?: string;
   queueTimeout?: string;
   verifyOnEnroll: boolean;
   trustedHosts?: string;
   dispatchEnvAllow?: string;
+  reservedWorkerLabels?: string;
   detachRuns: boolean;
   heartbeatInterval?: string;
   staleTtl?: string;
@@ -1042,8 +1667,10 @@ export interface MergedServeOptions {
   hotReload: boolean;
   triggerOverrides?: Record<string, TriggerOverrideEntry>;
   maxConcurrentRuns?: number;
+  minWorkers?: number;
   maxConcurrentScheduledRuns?: number;
   maxConcurrentWebhookRuns?: number;
+  maxConcurrentSignalRuns?: number;
   maxRunsPerPrincipal?: number;
   maxRunDuration?: string;
   hydrationTimeout?: string;
@@ -1055,10 +1682,16 @@ export interface MergedServeOptions {
   tokenGcInterval?: string;
   tokenGcGracePeriod?: string;
   enableInternalApi: boolean;
+  mcp: boolean;
+  /** serve.yaml only, already validated; McpOAuthClientPolicy.parse reads it */
+  mcpOAuth?: unknown;
   remoteOnly: boolean;
   reusePort: boolean;
   dashboard: boolean;
   autoResume: boolean;
+  restartOnHeapPressure: boolean;
+  /** set only by a version 2 file */
+  federation?: FederationConfig;
 }
 
 // resolved once on the merged options so the certificate serve reads and the
@@ -1201,6 +1834,27 @@ export function mergeServeOptions(
     true,
   );
 
+  const lifecycleTimers = resolveBoolean(
+    "lifecycle-timers",
+    cliOptions.lifecycleTimers as boolean,
+    config?.["lifecycle-timers"],
+    true,
+  );
+
+  const lifecycleTriggers = resolveBoolean(
+    "lifecycle-triggers",
+    cliOptions.lifecycleTriggers as boolean,
+    config?.["lifecycle-triggers"],
+    true,
+  );
+
+  const eventSourcesEnabled = resolveBoolean(
+    "event-sources",
+    cliOptions.eventSources as boolean,
+    config?.["event-sources-enabled"],
+    true,
+  );
+
   const certFile = resolveString(
     "cert-file",
     cliOptions.certFile as string | undefined,
@@ -1241,6 +1895,13 @@ export function mergeServeOptions(
     cliOptions.advertiseAddress as string | undefined,
     config?.["advertise-address"],
     undefined,
+  );
+
+  const allowCleartextAdvertise = resolveBoolean(
+    "allow-cleartext-advertise",
+    cliOptions.allowCleartextAdvertise as boolean,
+    config?.["allow-cleartext-advertise"],
+    false,
   );
 
   const grantsDir = resolveString(
@@ -1350,11 +2011,25 @@ export function mergeServeOptions(
     undefined,
   );
 
+  const dashboardIdleTimeout = resolveString(
+    "dashboard-idle-timeout",
+    cliOptions.dashboardIdleTimeout as string | undefined,
+    config?.auth?.["dashboard-idle-timeout"],
+    undefined,
+  );
+
   const trustProxy = resolveBoolean(
     "trust-proxy",
     cliOptions.trustProxy as boolean,
     config?.["trust-proxy"],
     false,
+  );
+
+  const trustedProxyHops = resolveNumber(
+    "trusted-proxy-hops",
+    cliOptions.trustedProxyHops as number,
+    config?.["trusted-proxy-hops"],
+    DEFAULT_TRUSTED_PROXY_HOPS,
   );
 
   const wsIdleTimeout = resolveString(
@@ -1389,6 +2064,13 @@ export function mergeServeOptions(
     "dispatch-env-allow",
     cliOptions.dispatchEnvAllow as string | undefined,
     config?.["dispatch-env-allow"]?.join(","),
+    undefined,
+  );
+
+  const reservedWorkerLabels = resolveString(
+    "reserved-worker-labels",
+    cliOptions.reservedWorkerLabels as string | undefined,
+    config?.["reserved-worker-labels"]?.join(","),
     undefined,
   );
 
@@ -1433,6 +2115,12 @@ export function mergeServeOptions(
     config?.["max-concurrent-runs"],
   );
 
+  const minWorkers = resolveOptionalNumber(
+    "min-workers",
+    cliOptions.minWorkers as number | undefined,
+    config?.["min-workers"],
+  );
+
   const maxConcurrentScheduledRuns = resolveOptionalNumber(
     "max-concurrent-scheduled-runs",
     cliOptions.maxConcurrentScheduledRuns as number | undefined,
@@ -1443,6 +2131,12 @@ export function mergeServeOptions(
     "max-concurrent-webhook-runs",
     cliOptions.maxConcurrentWebhookRuns as number | undefined,
     config?.["max-concurrent-webhook-runs"],
+  );
+
+  const maxConcurrentSignalRuns = resolveOptionalNumber(
+    "max-concurrent-signal-runs",
+    cliOptions.maxConcurrentSignalRuns as number | undefined,
+    config?.["max-concurrent-signal-runs"],
   );
 
   const maxRunsPerPrincipal = resolveOptionalNumber(
@@ -1521,6 +2215,13 @@ export function mergeServeOptions(
     false,
   );
 
+  const mcp = resolveBoolean(
+    "mcp",
+    cliOptions.mcp as boolean,
+    config?.mcp,
+    false,
+  );
+
   const remoteOnly = resolveBoolean(
     "remote-only",
     cliOptions.remoteOnly as boolean,
@@ -1539,6 +2240,13 @@ export function mergeServeOptions(
     "auto-resume",
     cliOptions.autoResume as boolean,
     config?.["auto-resume"],
+    false,
+  );
+
+  const restartOnHeapPressure = resolveBoolean(
+    "restart-on-heap-pressure",
+    cliOptions.restartOnHeapPressure as boolean,
+    config?.["restart-on-heap-pressure"],
     false,
   );
 
@@ -1570,6 +2278,13 @@ export function mergeServeOptions(
     false,
   );
 
+  const stepsRequireExplicitGrant = resolveBoolean(
+    "steps-require-explicit-grant",
+    cliOptions.stepsRequireExplicitGrant as boolean,
+    config?.auth?.["steps-require-explicit-grant"],
+    false,
+  );
+
   const dashboard = resolveBoolean(
     "dashboard",
     cliOptions.dashboard as boolean,
@@ -1594,10 +2309,18 @@ export function mergeServeOptions(
       ? config.triggers
       : undefined;
 
+  const federation = config?.version === 2 ? config.federation : undefined;
+
   return {
     port,
     host,
     schedule,
+    lifecycleTimers,
+    lifecycleTriggers,
+    eventSourcesEnabled,
+    ...(config?.["event-sources"]?.length
+      ? { eventSources: config["event-sources"] }
+      : {}),
     certFile,
     keyFile,
     grantsFile,
@@ -1607,6 +2330,7 @@ export function mergeServeOptions(
     grantReload,
     ...(address !== undefined ? { address } : {}),
     ...(advertiseAddress !== undefined ? { advertiseAddress } : {}),
+    allowCleartextAdvertise,
     ...(caCert ? { caCert } : {}),
     webhook,
     webhookConfigs,
@@ -1621,16 +2345,20 @@ export function mergeServeOptions(
     restrictedModelTypes,
     restrictedCommands,
     groupRefreshInterval,
+    dashboardIdleTimeout,
     approveRequiresExplicitGrant,
     signalRequiresExplicitGrant,
     tagRequiresExplicitGrant,
+    stepsRequireExplicitGrant,
     keepOauthClientInVault,
     trustProxy,
+    trustedProxyHops,
     wsIdleTimeout,
     queueTimeout,
     verifyOnEnroll,
     trustedHosts,
     dispatchEnvAllow,
+    reservedWorkerLabels,
     detachRuns,
     heartbeatInterval,
     staleTtl,
@@ -1638,8 +2366,10 @@ export function mergeServeOptions(
     hotReload,
     triggerOverrides,
     maxConcurrentRuns,
+    minWorkers,
     maxConcurrentScheduledRuns,
     maxConcurrentWebhookRuns,
+    maxConcurrentSignalRuns,
     maxRunsPerPrincipal,
     maxRunDuration,
     hydrationTimeout,
@@ -1651,10 +2381,16 @@ export function mergeServeOptions(
     tokenGcInterval,
     tokenGcGracePeriod,
     enableInternalApi,
+    mcp,
+    ...(config?.["mcp-oauth"] !== undefined
+      ? { mcpOAuth: config["mcp-oauth"] }
+      : {}),
     remoteOnly,
     reusePort,
     dashboard,
     autoResume,
+    restartOnHeapPressure,
+    ...(federation !== undefined ? { federation } : {}),
   };
 }
 
@@ -1723,6 +2459,17 @@ export async function writeServeConfigFile(
       if (!(error instanceof Deno.errors.NotFound)) throw error;
     }
   }
+  await writeServeConfigText(
+    target,
+    stringifyYaml(config as unknown as Record<string, unknown>),
+  );
+}
+
+/** an existing file keeps its permission bits, so a 0600 file holding webhook secrets stays private */
+export async function writeServeConfigText(
+  target: string,
+  content: string,
+): Promise<void> {
   let mode: number | undefined;
   try {
     mode = (await Deno.stat(target)).mode ?? undefined;
@@ -1730,9 +2477,6 @@ export async function writeServeConfigFile(
     if (!(error instanceof Deno.errors.NotFound)) throw error;
   }
   await Deno.mkdir(dirname(target), { recursive: true });
-  const content = stringifyYaml(
-    config as unknown as Record<string, unknown>,
-  );
   await atomicWriteTextFile(
     target,
     content,
@@ -1752,12 +2496,82 @@ const KNOWN_AUDIT_KEYS = new Set([
   "hmac",
 ]);
 
-function validateAuditConfig(audit: unknown, path: string): void {
+const KNOWN_AUDIT_STORE_KEYS = new Set([
+  "target",
+  "type",
+  "config",
+  "retention",
+]);
+const KNOWN_AUDIT_RETENTION_KEYS = new Set(["days"]);
+const KNOWN_AUDIT_POLICY_KEYS = new Set(["default-level", "rules"]);
+const KNOWN_AUDIT_POLICY_RULE_KEYS = new Set([
+  "category",
+  "action",
+  "tier",
+  "level",
+  "hmac",
+]);
+const KNOWN_AUDIT_WAL_KEYS = new Set(["directory", "max-size"]);
+const KNOWN_AUDIT_ALERT_KEYS = new Set([
+  "name",
+  "description",
+  "match",
+  "threshold",
+  "action",
+]);
+const KNOWN_AUDIT_ALERT_MATCH_KEYS = new Set([
+  "category",
+  "action",
+  "outcome",
+  "principal",
+]);
+const KNOWN_AUDIT_ALERT_THRESHOLD_KEYS = new Set(["count", "window-seconds"]);
+const KNOWN_AUDIT_ALERT_ACTION_KEYS = new Set(["type", "url"]);
+const KNOWN_AUDIT_SINK_AUTH_KEYS = new Set([
+  "type",
+  "token",
+  "value",
+  "password",
+  "header-name",
+]);
+const KNOWN_AUDIT_SINK_BATCH_KEYS = new Set(["size", "interval-ms"]);
+const KNOWN_AUDIT_SINK_RETRY_KEYS = new Set(["max-attempts", "backoff-ms"]);
+const KNOWN_AUDIT_SINK_FILTER_KEYS: ReadonlySet<string> = new Set(FILTER_KEYS);
+
+// never acts under "warn", so it adds no version 1 warnings; non-mappings are skipped
+function rejectUnknownKeys(
+  value: unknown,
+  known: ReadonlySet<string>,
+  path: string,
+  prefix: string,
+  policy: UnknownKeyPolicy,
+): void {
+  if (policy === "warn") return;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return;
+  }
+  checkUnknownKeys(
+    value as Record<string, unknown>,
+    known,
+    path,
+    prefix,
+    policy,
+  );
+}
+
+// RFC 5424 HOSTNAME; anything else would shift or split the message header
+const SYSLOG_HOSTNAME = /^[\x21-\x7e]{1,255}$/;
+
+function validateAuditConfig(
+  audit: unknown,
+  path: string,
+  policy: UnknownKeyPolicy,
+): void {
   if (typeof audit !== "object" || audit === null || Array.isArray(audit)) {
     throw configError(path, `Invalid audit in ${path}: expected mapping`);
   }
   const obj = audit as Record<string, unknown>;
-  warnUnknownKeys(obj, KNOWN_AUDIT_KEYS, path, "audit.");
+  checkUnknownKeys(obj, KNOWN_AUDIT_KEYS, path, "audit.", policy);
 
   if (obj.stores !== undefined) {
     if (!Array.isArray(obj.stores)) {
@@ -1778,6 +2592,13 @@ function validateAuditConfig(audit: unknown, path: string): void {
         );
       }
       const storeObj = entry as Record<string, unknown>;
+      rejectUnknownKeys(
+        storeObj,
+        KNOWN_AUDIT_STORE_KEYS,
+        path,
+        `audit.stores[${i}].`,
+        policy,
+      );
       if (typeof storeObj.target !== "string" || !storeObj.target) {
         throw configError(
           path,
@@ -1820,6 +2641,13 @@ function validateAuditConfig(audit: unknown, path: string): void {
           );
         }
         const retention = storeObj.retention as Record<string, unknown>;
+        rejectUnknownKeys(
+          retention,
+          KNOWN_AUDIT_RETENTION_KEYS,
+          path,
+          `audit.stores[${i}].retention.`,
+          policy,
+        );
         if (
           typeof retention.days !== "number" ||
           !Number.isInteger(retention.days) ||
@@ -1853,7 +2681,14 @@ function validateAuditConfig(audit: unknown, path: string): void {
         `Invalid audit.policy in ${path}: expected mapping`,
       );
     }
-    const policy = obj.policy as Record<string, unknown>;
+    const policyBlock = obj.policy as Record<string, unknown>;
+    rejectUnknownKeys(
+      policyBlock,
+      KNOWN_AUDIT_POLICY_KEYS,
+      path,
+      "audit.policy.",
+      policy,
+    );
     const validLevels = new Set([
       "none",
       "metadata",
@@ -1861,31 +2696,38 @@ function validateAuditConfig(audit: unknown, path: string): void {
       "requestResponse",
     ]);
     if (
-      policy["default-level"] !== undefined &&
-      (typeof policy["default-level"] !== "string" ||
-        !validLevels.has(policy["default-level"]))
+      policyBlock["default-level"] !== undefined &&
+      (typeof policyBlock["default-level"] !== "string" ||
+        !validLevels.has(policyBlock["default-level"]))
     ) {
       throw configError(
         path,
         `Invalid audit.policy.default-level in ${path}: expected one of none, metadata, request, requestResponse`,
       );
     }
-    if (policy.rules !== undefined) {
-      if (!Array.isArray(policy.rules)) {
+    if (policyBlock.rules !== undefined) {
+      if (!Array.isArray(policyBlock.rules)) {
         throw configError(
           path,
           `Invalid audit.policy.rules in ${path}: expected array`,
         );
       }
       const validTiers = new Set(["management", "data"]);
-      for (let i = 0; i < policy.rules.length; i++) {
-        const rule = policy.rules[i] as Record<string, unknown>;
+      for (let i = 0; i < policyBlock.rules.length; i++) {
+        const rule = policyBlock.rules[i] as Record<string, unknown>;
         if (typeof rule !== "object" || rule === null || Array.isArray(rule)) {
           throw configError(
             path,
             `Invalid audit.policy.rules[${i}] in ${path}: expected object`,
           );
         }
+        rejectUnknownKeys(
+          rule,
+          KNOWN_AUDIT_POLICY_RULE_KEYS,
+          path,
+          `audit.policy.rules[${i}].`,
+          policy,
+        );
         if (
           typeof rule.level !== "string" || !validLevels.has(rule.level)
         ) {
@@ -1935,6 +2777,7 @@ function validateAuditConfig(audit: unknown, path: string): void {
       throw configError(path, `Invalid audit.wal in ${path}: expected mapping`);
     }
     const wal = obj.wal as Record<string, unknown>;
+    rejectUnknownKeys(wal, KNOWN_AUDIT_WAL_KEYS, path, "audit.wal.", policy);
     if (wal.directory !== undefined && typeof wal.directory !== "string") {
       throw configError(
         path,
@@ -2012,7 +2855,7 @@ function validateAuditConfig(audit: unknown, path: string): void {
     }
     const hmac = obj.hmac as Record<string, unknown>;
     const knownHmacKeys = new Set(["vault", "key", "enabled"]);
-    warnUnknownKeys(hmac, knownHmacKeys, path, "audit.hmac.");
+    checkUnknownKeys(hmac, knownHmacKeys, path, "audit.hmac.", policy);
     if (hmac.vault !== undefined && typeof hmac.vault !== "string") {
       throw configError(
         path,
@@ -2048,6 +2891,7 @@ function validateAuditConfig(audit: unknown, path: string): void {
       "filter",
       "max-pending",
     ]);
+    const knownExtensionSinkKeys = new Set(["type", "config", "filter"]);
     const knownSyslogKeys = new Set([
       "type",
       "host",
@@ -2066,16 +2910,50 @@ function validateAuditConfig(audit: unknown, path: string): void {
         );
       }
       const s = sink as Record<string, unknown>;
-      if (typeof s.type !== "string" || !validSinkTypes.has(s.type)) {
+      if (
+        typeof s.type !== "string" ||
+        !(validSinkTypes.has(s.type) || isExtensionAuditSinkType(s.type))
+      ) {
         throw configError(
           path,
-          `Invalid audit.sinks[${i}].type in ${path}: expected one of webhook, syslog`,
+          `Invalid audit.sinks[${i}].type in ${path}: expected webhook, syslog, or an audit sink extension type (@collective/name)`,
         );
       }
+      if (isExtensionAuditSinkType(s.type)) {
+        checkUnknownKeys(
+          s,
+          knownExtensionSinkKeys,
+          path,
+          `audit.sinks[${i}].`,
+          policy,
+        );
+        if (
+          s.config !== undefined &&
+          (typeof s.config !== "object" || s.config === null ||
+            Array.isArray(s.config))
+        ) {
+          throw configError(
+            path,
+            `Invalid audit.sinks[${i}].config in ${path}: expected a mapping`,
+          );
+        }
+      }
       if (s.type === "webhook") {
-        warnUnknownKeys(s, knownWebhookKeys, path, `audit.sinks[${i}].`);
+        checkUnknownKeys(
+          s,
+          knownWebhookKeys,
+          path,
+          `audit.sinks[${i}].`,
+          policy,
+        );
       } else if (s.type === "syslog") {
-        warnUnknownKeys(s, knownSyslogKeys, path, `audit.sinks[${i}].`);
+        checkUnknownKeys(
+          s,
+          knownSyslogKeys,
+          path,
+          `audit.sinks[${i}].`,
+          policy,
+        );
       }
       if (s.type === "webhook") {
         if (typeof s.url !== "string") {
@@ -2093,6 +2971,30 @@ function validateAuditConfig(audit: unknown, path: string): void {
           );
         }
       }
+      if (s.type === "webhook") {
+        for (
+          const [key, known] of [
+            ["auth", KNOWN_AUDIT_SINK_AUTH_KEYS],
+            ["batch", KNOWN_AUDIT_SINK_BATCH_KEYS],
+            ["retry", KNOWN_AUDIT_SINK_RETRY_KEYS],
+          ] as const
+        ) {
+          rejectUnknownKeys(
+            s[key],
+            known,
+            path,
+            `audit.sinks[${i}].${key}.`,
+            policy,
+          );
+        }
+      }
+      rejectUnknownKeys(
+        s.filter,
+        KNOWN_AUDIT_SINK_FILTER_KEYS,
+        path,
+        `audit.sinks[${i}].filter.`,
+        policy,
+      );
       for (const problem of validateSinkFilter(s)) {
         logger.warn(
           "Audit sink entry {entry} in serve config file {path}: {problem}. The sink still filters as written",
@@ -2111,6 +3013,24 @@ function validateAuditConfig(audit: unknown, path: string): void {
             path,
             `Invalid audit.sinks[${i}].port in ${path}: syslog sink requires an integer port`,
           );
+        }
+        if (s.hostname !== undefined) {
+          if (typeof s.hostname !== "string") {
+            throw configError(
+              path,
+              stringTypeMessage(
+                `audit.sinks[${i}].hostname`,
+                path,
+                s.hostname,
+              ),
+            );
+          }
+          if (!SYSLOG_HOSTNAME.test(s.hostname)) {
+            throw configError(
+              path,
+              `Invalid audit.sinks[${i}].hostname in ${path}: expected 1 to 255 printable ASCII characters without spaces`,
+            );
+          }
         }
       }
     }
@@ -2132,6 +3052,13 @@ function validateAuditConfig(audit: unknown, path: string): void {
         );
       }
       const a = alert as Record<string, unknown>;
+      rejectUnknownKeys(
+        a,
+        KNOWN_AUDIT_ALERT_KEYS,
+        path,
+        `audit.alerts[${i}].`,
+        policy,
+      );
       if (typeof a.name !== "string" || a.name.length === 0) {
         throw configError(
           path,
@@ -2144,6 +3071,13 @@ function validateAuditConfig(audit: unknown, path: string): void {
           `Invalid audit.alerts[${i}].match in ${path}: required object`,
         );
       }
+      rejectUnknownKeys(
+        a.match,
+        KNOWN_AUDIT_ALERT_MATCH_KEYS,
+        path,
+        `audit.alerts[${i}].match.`,
+        policy,
+      );
       if (typeof a.threshold !== "object" || a.threshold === null) {
         throw configError(
           path,
@@ -2151,6 +3085,13 @@ function validateAuditConfig(audit: unknown, path: string): void {
         );
       }
       const threshold = a.threshold as Record<string, unknown>;
+      rejectUnknownKeys(
+        threshold,
+        KNOWN_AUDIT_ALERT_THRESHOLD_KEYS,
+        path,
+        `audit.alerts[${i}].threshold.`,
+        policy,
+      );
       if (
         typeof threshold.count !== "number" ||
         !Number.isInteger(threshold.count) || threshold.count <= 0
@@ -2176,6 +3117,13 @@ function validateAuditConfig(audit: unknown, path: string): void {
         );
       }
       const action = a.action as Record<string, unknown>;
+      rejectUnknownKeys(
+        action,
+        KNOWN_AUDIT_ALERT_ACTION_KEYS,
+        path,
+        `audit.alerts[${i}].action.`,
+        policy,
+      );
       if (action.type !== "webhook" && action.type !== "log") {
         throw configError(
           path,
@@ -2225,7 +3173,10 @@ export function parseAuditConfig(
   if (audit.sinks) {
     for (const raw of audit.sinks) {
       const type = raw.type as string;
-      if (type === "webhook" || type === "syslog") {
+      if (
+        type === "webhook" || type === "syslog" ||
+        isExtensionAuditSinkType(type)
+      ) {
         sinks.push({ type, config: raw });
       }
     }

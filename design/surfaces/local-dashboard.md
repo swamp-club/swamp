@@ -59,6 +59,7 @@ syncing. Actions run as CLI commands instead (see [Actions](#actions)).
 | `/api/local/workspaces` | hub | `{ workspaces: [{name, path}], switchable }` for the picker |
 | `/w/<workspace>/` (WebSocket) | child, through the hub | Only the reads the dashboard makes; four actions are taken by the hub, anything else refused |
 | `/w/<workspace>/apps/<launch-id>/…` | child, through the hub | An app's files. The launch id replaces the hub token, and only a running child answers. See [apps](./apps.md) |
+| `/w/<workspace>/dashboard-theme[/…]` | child, through the hub | The repo's [dashboard themes](./dashboard-themes.md): index, one theme, assets |
 | `/w/<workspace>/auth/info` | child | `{ mode: "none", local: true }` |
 | `/w/<workspace>/api/v1/health[/stream]` | child | A local snapshot: scheduling off, no workers or webhooks |
 | `/w/<workspace>/auth/dashboard/session` | child | 401: there is no login |
@@ -89,7 +90,20 @@ serve's (`client/workspace_path.ts`, `serverPath`). In local mode:
   tabs work, the origin's `localStorage`, which is per hub since each binds its
   own port) and strips it; `client/workspace_path.ts` offers it on every
   request. A workspace page with no token says to open it from `swamp start`
-  or `swamp dashboard`.
+  or `swamp dashboard`. One whose token the hub refuses, at load or when a
+  reconnect finds a newer run on the port, says the page restarted and to
+  open the new link, and stops reconnecting; a hub that is down or stopping is
+  still retried.
+- Every dashboard's expanded sidebar shows the workspace switcher, named from
+  the page's `/w/<workspace>` segment and never its folder. Where it cannot
+  switch, it is disabled and offers only that workspace: a fixed repo's
+  (`swamp dashboard`) says to run `swamp start`, and a plain serve's, which
+  has no segment, says to run `swamp serve host`. A plain serve's is named
+  from `server.version`'s `workspaceName` when its repo is a registered
+  workspace, else `default`.
+  Until `/auth/info` answers it offers the page's own, with no note
+  (`SingleWorkspaceSwitcher` in `components/WorkspaceSwitcher.tsx`). Only
+  the start page shows none.
 
 ## Actions
 
@@ -160,31 +174,48 @@ the command, or the error frame carries start's refusal.
 A child's health snapshot adds the run tracker's running workflow runs (any
 process in the repo, heartbeat within `STALE_TTL_MS`) to its own active runs
 (`mergeActiveRuns`, `trackedWorkflowRuns`), so runs started from the CLI show as
-live and the views' refresh-on-change covers them. Model-method rows carry no
-model name and are left out.
+live and the views' refresh-on-change covers them. Direct behavior runs join them
+through `directRunTracker`, named from their definition once while they run. The
+tracker row's `triggeredBy` tells them from workflow steps and nested runs, which
+are left out, as is a row an older swamp registered without it.
 
-Refresh-on-change drives the dashboard's reads; the only clocks are a live
-run's poll and the second-by-second clocks beside it. Run summaries, the model
-usage summary behind the Models page and the model output search behind a
-model's page are re-read when a run starts or stops being driven and when the
-tab comes back into view,
-at most once per 30 seconds (`RUN_ACTIVITY_REFETCH_MS`) and never while the tab
-is hidden. Such a re-read, and the age-out re-read below, does not supersede a
-read still in flight: it waits for that read, whose answer is shown, then reads
-once more, however many changes came meanwhile (`refresh` in `useRequest`). A
-read slower than the throttle is still shown while runs keep starting, and the
-re-read after it is sent as soon as it settles, outside the throttle, so a slow
-serve has one such read in flight at a time (swamp-club#3960). A payload or
-time-range change still supersedes it. A live run's page polls only the run and
-its logs; its run-search row is re-read when the run's status or the active runs
-change. A poll tick, and the re-read on coming back into view, waits for a read
-of the run or its logs still in flight instead of sending another (`reload` in
-`useRequest`), so a slow serve sees at most one of each per page rather than one
-per tick (swamp-club#3742). There is no client-side request timeout: a read
+The Executions page and the Overview show workflow and direct runs together
+(`execution.search`), each with a toggle per type kept in `?kind=`. A live direct
+run is shown above the first page, and one that just ended stays there until
+serve's next answer lists it. While serve is still reading behavior runs, a view
+says so and asks again each second.
+
+Refresh-on-change drives the dashboard's reads; the only clocks are a live run's
+poll and the second-by-second clocks beside it. Run summaries, the model usage
+summary behind the Models page and the model output search behind a model's page
+are re-read when a run starts or stops being driven and when the tab comes back
+into view, at most once per 30 seconds (`RUN_ACTIVITY_REFETCH_MS`) and never
+while the tab is hidden. Such a re-read, and the age-out re-read below, does not
+supersede a read still in flight: it waits for that read, whose answer is shown,
+then reads once more, however many changes came meanwhile (`refresh` in
+`useRequest`). A read slower than the throttle is still shown while runs keep
+starting, and the re-read after it is sent as soon as it settles, outside the
+throttle, so a slow serve has one such read in flight at a time
+(swamp-club#3960). A payload or time-range change still supersedes it. A live
+run's page polls only the run and its logs; its run-search row is re-read when
+the run's status or the active runs change. Overview and Approvals re-read their
+run search when a run starts or stops being driven, or a driven run still reads
+suspended, at most once per 5 seconds (`ACTIVE_RUNS_REFETCH_MS`): the first
+change at once, later ones in one re-read at the end of the window. They re-read
+the approvals listing, and Approvals also `workflow.waits`, only when the
+suspended runs in that run search change, a run the listing shows starts being
+driven, a run stops being driven while the run search shows it suspended (it may
+have reached a later gate between two re-reads), or, when Overview's search is
+at its 500-run limit, a run outside it stops being driven
+(`approvalsRefetchNeeded`); entering the page and deciding a gate read it
+themselves. A poll tick, and the re-read on coming back into view, waits for a
+read of the run or its logs still in flight instead of sending another (`reload`
+in `useRequest`), so a slow serve sees at most one of each per page rather than
+one per tick (swamp-club#3742). There is no client-side request timeout: a read
 serve never answers holds the page's live reads until it answers or the socket
-closes, which rejects it. A preset time range is sent as a duration
-(`since: "7d"`) to the run queries, `model.output.search` and
-`model.usage.summary`, so the request does not change as the clock moves.
+closes, which rejects it. A preset time range is sent as a duration (`since:
+"7d"`) to the run queries, `model.output.search` and `model.usage.summary`, so
+the request does not change as the clock moves.
 
 The Models page reads its counts from `model.usage.summary`, so they are exact
 at any volume, and a card's run history is that row's newest outputs. A serve
@@ -272,7 +303,7 @@ re-read once.
 | Hub | `src/serve/local/workspace_hub.ts`, mounted by `src/serve/start/start_server.ts` (`hub` option) |
 | Child server | `src/serve/local/local_dashboard_server.ts` |
 | Actions | `src/serve/local/local_actions.ts` |
-| SPA | `packages/dashboard/src/client/workspace_path.ts`, `client/workspace_list.ts`, `components/WorkspaceSwitcher.tsx`, `views/ServeOnlyStates.tsx` |
+| SPA | `packages/dashboard/src/client/workspace_path.ts`, `client/workspace_list.ts`, `components/WorkspaceSwitcher.tsx`, `views/ServeOnlyStates.tsx`; under a serve host `components/HostWorkspaceSwitcher.tsx` instead, and on a gated host's root `views/host_console/` ([Host console](./host-console.md)) |
 | Fixed repo | `src/serve/local/fixed_repo.ts` (`resolveFixedRepo`) |
 | Trusted hosts | `src/serve/local/trusted_hosts.ts` (`TrustedHosts`), on serve's parser in `src/serve/origin.ts` |
 | Tests | `integration/workspace_hub_test.ts`, `integration/local_dashboard_server_test.ts`, `integration/start_server_test.ts` (dashboard tab lifetime), unit tests beside each file |

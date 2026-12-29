@@ -44,6 +44,7 @@ import { hostname } from "node:os";
 import { ActiveRun } from "../../domain/models/active_run.ts";
 import { RunTrackerStore } from "../../infrastructure/persistence/run_tracker_store.ts";
 import { swampPath } from "../../infrastructure/persistence/paths.ts";
+import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
 import { createLegacyUnitOfWork } from "../../infrastructure/persistence/legacy_unit_of_work.ts";
 import { useUnitOfWorkFactoryForTesting } from "../../infrastructure/persistence/repo_unit_of_work.ts";
 
@@ -237,6 +238,48 @@ Deno.test("workflowRecoverCommand: recovers a guarded run without acknowledgemen
     );
     assertEquals(reloaded?.status, "suspended");
     assertEquals(reloaded?.jobs[0].steps[0].status, "pending");
+  });
+});
+
+Deno.test("workflowRecoverCommand: a run that also waits for approval says the wait comes first", async () => {
+  await withTempDir(async (dir) => {
+    const repoContext = await initRepo(dir);
+    const workflow = Workflow.create({
+      name: "guarded",
+      jobs: [
+        ...deployWorkflow("guarded", "${{ false }}").jobs,
+        Job.create({
+          name: "gate",
+          steps: [
+            Step.create({ name: "ok", task: StepTask.manualApproval("ok?") }),
+          ],
+        }),
+      ],
+    });
+    await repoContext.workflowRepo.save(workflow);
+    const data = interruptedRun(workflow, "2026-09-20T10:00:00.000Z").toData();
+    data.jobs.push({
+      jobName: "gate",
+      status: "running",
+      startedAt: data.startedAt,
+      steps: [{ stepName: "ok", status: "waiting_approval" }],
+    });
+    const run = WorkflowRun.fromData(data);
+    await repoContext.workflowRunRepo.save(workflow.id, run);
+
+    const logs = await recover(["guarded", "--repo-dir", dir]);
+
+    assertEquals(logs, [
+      `Recovered run ${run.id} — unknown steps reset to pending.`,
+      "The run waits for its approval or signal again. Once that is settled, a serve with auto-resume on continues it; otherwise resume with: " +
+      `swamp workflow resume guarded --run ${run.id}`,
+    ]);
+    const stored = await repoContext.workflowRunRepo.findById(
+      workflow.id,
+      createWorkflowRunId(run.id),
+    );
+    assertEquals(stored?.status, "suspended");
+    assertEquals(stored?.awaitsResumeAfterRecovery, false);
   });
 });
 
@@ -953,3 +996,23 @@ for (
     },
   );
 }
+
+Deno.test("workflowRecoverCommand: a serve named only by the environment leaves the recovery local", async () => {
+  await withTempDir(async (dir) => {
+    const repoContext = await initRepo(dir);
+    const workflow = deployWorkflow("guarded", "${{ false }}");
+    await repoContext.workflowRepo.save(workflow);
+    const run = interruptedRun(workflow, "2026-09-20T10:00:00.000Z");
+    await repoContext.workflowRunRepo.save(workflow.id, run);
+    const result = await withMockedEnv(
+      { SWAMP_SERVE_URL: "ws://127.0.0.1:1" },
+      async () =>
+        lastJson(await recover(["guarded", "--json", "--repo-dir", dir])),
+    );
+    assertEquals(result.recovered, true);
+    assertEquals(
+      result.resumeCommand,
+      `swamp workflow resume guarded --run ${run.id}`,
+    );
+  });
+});

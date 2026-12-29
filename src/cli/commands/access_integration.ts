@@ -57,6 +57,7 @@ import {
   renderIntegrationRevoked,
 } from "../../presentation/output/access_integration_output.ts";
 import type { AccessIntegrationListResponse } from "../../serve/protocol.ts";
+import { IntegrationListReplySchema } from "../../serve/reply_schemas.ts";
 import {
   type CommandRootUnitOptions,
   runCommandInRootUnit,
@@ -405,6 +406,7 @@ async function listIntegrations(
       "integrations",
       { server, token },
       { type: "access.integration.list", payload: {} },
+      IntegrationListReplySchema,
     );
     return response.data as unknown as IntegrationListData;
   }
@@ -439,7 +441,7 @@ async function listFromRepo(
 const repoDirOption = "Repository directory (env: SWAMP_REPO_DIR)";
 
 const CEILING_DESCRIPTION =
-  "What it may do, as <actions>=<selector>: run, read, approve and signal on a workflow selector, or read on a workspace selector. Repeat for several";
+  "What it may do, as <actions>=<selector>: run, read, approve and signal on a workflow selector; read on a workspace or data selector; read and run on a behavior selector. Repeat for several";
 
 const accessIntegrationRegisterCommand = withRemoteOptions(
   new Command()

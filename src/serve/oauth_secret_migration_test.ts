@@ -17,7 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  isVaultUnavailableError,
+  VaultUnavailableError,
+} from "../domain/vaults/vault_unavailable_error.ts";
 import { initializeLogging } from "../infrastructure/logging/logger.ts";
 import {
   createOAuthSecretReader,
@@ -44,6 +48,7 @@ interface FakeVaults {
   failGetKeys: Set<string>;
   failPutKeys: Set<string>;
   deleteSupported: boolean;
+  refusal: VaultUnavailableError | undefined;
   vaultService: OAuthSecretMigrationVaults;
 }
 
@@ -63,6 +68,7 @@ function createFakeVaults(
     failGetKeys: new Set(),
     failPutKeys: new Set(),
     deleteSupported: true,
+    refusal: undefined,
     vaultService: {
       get(vaultName: string, key: string): Promise<string> {
         if (vaultName === userVault) fake.userVaultCalls.push(`get:${key}`);
@@ -106,6 +112,7 @@ function createFakeVaults(
       getVaultNames(): string[] {
         return [...secrets.keys()];
       },
+      implicitVaultRefusal: () => fake.refusal,
     },
   };
   return fake;
@@ -477,4 +484,54 @@ Deno.test("createOAuthSecretReader: looks the migration marker up once across ke
   await read(OAUTH_RESOLVED_ADMINS_KEY);
 
   assertEquals(markerReads, 1);
+});
+
+Deno.test("migrateOAuthSecrets: while no vault may be chosen nothing is read or marked, and the next boot migrates", async () => {
+  const fake = createFakeVaults();
+  userSecrets(fake).set(OAUTH_CLIENT_ID_KEY, "client-id");
+  fake.refusal = VaultUnavailableError.noImplicitChoice(new Error("bad file"));
+
+  await migrateOAuthSecrets(fake.vaultService, TOKEN_SECRETS_VAULT_NAME);
+  assertEquals(fake.userVaultCalls, []);
+  assertEquals(tokenSecrets(fake).size, 0);
+
+  fake.refusal = undefined;
+  await migrateOAuthSecrets(fake.vaultService, TOKEN_SECRETS_VAULT_NAME);
+  assertEquals(tokenSecrets(fake).get(OAUTH_CLIENT_ID_KEY), "client-id");
+  assert(tokenSecrets(fake).has(OAUTH_SECRETS_MIGRATED_KEY));
+});
+
+for (const userVault of [USER_VAULT, null]) {
+  Deno.test(`createOAuthSecretReader: while no vault may be chosen an absent key is refused, not null (user vault ${userVault})`, async () => {
+    const fake = createFakeVaults({ userVault });
+    fake.refusal = VaultUnavailableError.noImplicitChoice(
+      new Error("bad file"),
+    );
+    tokenSecrets(fake).set(OAUTH_CLIENT_ID_KEY, "client-id");
+    const read = createOAuthSecretReader(
+      fake.vaultService,
+      TOKEN_SECRETS_VAULT_NAME,
+    );
+    assertEquals(await read(OAUTH_CLIENT_ID_KEY), "client-id");
+    const error = await assertRejects(() => read(OAUTH_CLIENT_SECRET_KEY));
+    assert(isVaultUnavailableError(error));
+    assertEquals(fake.userVaultCalls, []);
+  });
+}
+
+Deno.test("createOAuthSecretReader: a recorded migration or a supplied client needs no vault choice", async () => {
+  const fake = createFakeVaults();
+  fake.refusal = VaultUnavailableError.noImplicitChoice(new Error("bad file"));
+  const supplied = createOAuthSecretReader(
+    fake.vaultService,
+    TOKEN_SECRETS_VAULT_NAME,
+    { clientSupplied: true },
+  );
+  assertEquals(await supplied(OAUTH_CLIENT_ID_KEY), null);
+  tokenSecrets(fake).set(OAUTH_SECRETS_MIGRATED_KEY, "2026-12-01T00:00:00Z");
+  const migrated = createOAuthSecretReader(
+    fake.vaultService,
+    TOKEN_SECRETS_VAULT_NAME,
+  );
+  assertEquals(await migrated(OAUTH_CLIENT_ID_KEY), null);
 });

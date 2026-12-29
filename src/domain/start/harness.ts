@@ -31,6 +31,7 @@ import type { StartTaskKind } from "./start_task.ts";
 export function launchPrompt(
   briefFile: string,
   kind: StartTaskKind = "task",
+  inPage = false,
 ): string {
   if (!isBriefFile(briefFile)) {
     throw markErrorPaths(
@@ -39,8 +40,14 @@ export function launchPrompt(
     );
   }
   const skill = kind === "swampify" ? "swampify" : "swamp-getting-started";
-  return `Read ${briefFile} and use the ${skill} skill.`;
+  // The skill takes the page's consent only when this prompt, which a repo
+  // cannot plant, says so as well as the brief.
+  const where = kind === "swampify" && inPage ? ` ${IN_PAGE_LAUNCH_LINE}` : "";
+  return `Read ${briefFile} and use the ${skill} skill.${where}`;
 }
+
+export const IN_PAGE_LAUNCH_LINE =
+  "You run in the swamp start page, with the user's consent.";
 
 function hasLineBreakingChar(text: string): boolean {
   for (const ch of text) {
@@ -320,6 +327,7 @@ export function planHarnessLaunch(
   taskKind: StartTaskKind = "task",
   sessionId?: string,
   writableRoots: readonly string[] = [],
+  inPage = false,
 ): HarnessLaunchSpec {
   const trustMode = effectiveTrustMode(harness, os);
   // Checked here as well as on read, so no caller can pass a flag through.
@@ -328,7 +336,7 @@ export function planHarnessLaunch(
     ? harness.args(
       workspacePath,
       os,
-      launchPrompt(briefFile ?? "", taskKind),
+      launchPrompt(briefFile ?? "", taskKind, inPage),
       writableRoots,
       id,
     )

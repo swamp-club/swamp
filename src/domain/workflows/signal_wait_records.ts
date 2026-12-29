@@ -27,12 +27,14 @@ import { z } from "zod";
 import { RequiredInputsSchemaSchema } from "../definitions/definition.ts";
 import {
   isWaitKey,
+  type SignalChain,
   type SignalReceipt,
   SignalReceiptSchema,
   SignalWait,
   type WaitEarly,
   WaitEarlySchema,
 } from "./signal_wait.ts";
+import { isWaitScope } from "./wait_scope.ts";
 
 export const WAIT_REGISTRATION_PREFIX = "waits/";
 
@@ -101,6 +103,7 @@ export const WaitRegistrationSchema = z.object({
   schema: RequiredInputsSchemaSchema,
   registeredAt: z.string().datetime(),
   key: z.string().refine(isWaitKey).optional(),
+  scope: z.string().refine(isWaitScope).optional(),
   early: WaitEarlySchema.optional(),
 });
 
@@ -133,8 +136,8 @@ export type WaitOutcome = z.infer<typeof WaitOutcomeSchema>;
 export type AcceptedWaitOutcome = Extract<WaitOutcome, { kind: "accepted" }>;
 
 /**
- * key, early and schema are carried for acceptEarly waits so the settler can
- * give the key's pending signal first, and no outcome stores them
+ * key, scope, early and schema are carried for acceptEarly waits so the settler
+ * can give the key's pending signal first, and no outcome stores them
  */
 export interface WaitRef {
   waitId: string;
@@ -143,6 +146,7 @@ export interface WaitRef {
   runId: string;
   deadline: string;
   key?: string;
+  scope?: string;
   early?: WaitEarly;
   schema?: WaitRegistration["schema"];
 }
@@ -232,6 +236,7 @@ export function registrationOf(
     schema: structuredClone(wait.schema),
     registeredAt: now.toISOString(),
     ...(wait.key !== undefined ? { key: wait.key } : {}),
+    ...(wait.scope !== undefined ? { scope: wait.scope } : {}),
     ...(wait.early !== undefined ? { early: { ...wait.early } } : {}),
   };
 }
@@ -288,6 +293,7 @@ export function decideSignal(
   submittedBy: string,
   now: Date,
   idempotencyKey?: string,
+  chain?: SignalChain,
 ): SignalDecision {
   if (isWaitExpired(registration, now)) {
     return {
@@ -308,6 +314,7 @@ export function decideSignal(
     receivedAt: now.toISOString(),
     submittedBy,
     ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+    ...(chain !== undefined ? { chain: { ...chain } } : {}),
   };
   return {
     accepted: true,

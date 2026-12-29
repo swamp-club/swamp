@@ -18,10 +18,11 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
-import { join } from "@std/path";
+import { join, resolve } from "@std/path";
 import {
   clearGitWorktreeCache,
   resolveSourceBaseDirs,
+  workingTreeCounterpart,
 } from "./git_worktree.ts";
 import { assertPathEquals } from "./path_test_helpers.ts";
 
@@ -108,6 +109,72 @@ Deno.test("resolveSourceBaseDirs: a repo below a worktree root maps into the mai
     assertPathEquals(dirs.baseDir, join(realRoot, "example"));
     assertPathEquals(dirs.legacyBaseDir!, realRoot);
   });
+});
+
+Deno.test("resolveSourceBaseDirs: the main checkout has no working tree to prefer", async () => {
+  await withRepo(async (root) => {
+    assertEquals((await resolveSourceBaseDirs(root)).workingTree, undefined);
+    assertEquals(
+      (await resolveSourceBaseDirs(join(root, "example"))).workingTree,
+      undefined,
+    );
+  });
+});
+
+Deno.test("resolveSourceBaseDirs: a linked worktree names itself and the main checkout", async () => {
+  await withRepo(async (root, worktree) => {
+    const dirs = await resolveSourceBaseDirs(join(worktree, "example"));
+    assertPathEquals(dirs.workingTree!.treeRoot, await Deno.realPath(worktree));
+    assertPathEquals(dirs.workingTree!.root, await Deno.realPath(root));
+  });
+});
+
+Deno.test("resolveSourceBaseDirs: a submodule names its own checkout as the working tree", async () => {
+  const tmp = await Deno.makeTempDir({ prefix: "swamp_git_sm_" });
+  clearGitWorktreeCache();
+  try {
+    const sub = join(tmp, "sub");
+    const superRepo = join(tmp, "super");
+    await Deno.mkdir(sub);
+    await Deno.mkdir(superRepo);
+    await initRepo(sub);
+    await git(superRepo, "init");
+    await git(
+      superRepo,
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      sub,
+      "sub",
+    );
+    const checkout = join(superRepo, "sub");
+    const dirs = await resolveSourceBaseDirs(join(checkout, "example"));
+    assertPathEquals(
+      dirs.workingTree!.treeRoot,
+      await Deno.realPath(checkout),
+    );
+  } finally {
+    clearGitWorktreeCache();
+    await Deno.remove(tmp, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("workingTreeCounterpart: maps a path under the root into the checkout, nothing outside it", () => {
+  const tree = { treeRoot: resolve("/wt"), root: resolve("/main") };
+  assertPathEquals(
+    workingTreeCounterpart(resolve("/main/repo/ext"), tree)!,
+    resolve("/wt/repo/ext"),
+  );
+  assertPathEquals(
+    workingTreeCounterpart(resolve("/main"), tree)!,
+    resolve("/wt"),
+  );
+  assertEquals(workingTreeCounterpart(resolve("/sibling"), tree), undefined);
+  assertEquals(
+    workingTreeCounterpart(resolve("/main-other/x"), tree),
+    undefined,
+  );
 });
 
 Deno.test("resolveSourceBaseDirs: falls back to dir for non-git directory", async () => {

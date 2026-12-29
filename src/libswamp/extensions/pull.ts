@@ -27,12 +27,15 @@ import {
 } from "@std/path";
 import { join as posixJoin } from "@std/path/posix";
 import { errorPaths, markErrorPaths, UserError } from "../../domain/errors.ts";
+import { checkSwampSupports } from "../../domain/extensions/minimum_swamp_version.ts";
+import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import { escapeControlCharacters } from "../../domain/control_characters.ts";
 import type {
   InstallChange,
   InstallRollbackOutcome,
 } from "../../domain/extensions/duplicate_type_user_error.ts";
 import {
+  extensionDependencyName,
   type ExtensionManifest,
   parseExtensionManifest,
 } from "../../domain/extensions/extension_manifest.ts";
@@ -50,6 +53,7 @@ import { pruneOrphanFiles } from "../../infrastructure/persistence/directory_cle
 import { LockfileRepository } from "../../infrastructure/persistence/lockfile_repository.ts";
 import { pulledExtensionsLock } from "../../infrastructure/persistence/pulled_extensions_lock.ts";
 import {
+  canonicalLockfileEntry,
   canonicalLockfilePath,
   lockfileRelative,
   readPublishedChannel,
@@ -83,7 +87,26 @@ import {
   MAX_EXTENSION_ARCHIVE_DECOMPRESSED_BYTES,
 } from "../../domain/extensions/extension_archive_limits.ts";
 import { readInstalledExtensionDigest } from "../../infrastructure/persistence/installed_extension_digest_reader.ts";
-import { readManifestIdentityAt } from "../../infrastructure/persistence/local_manifest_reader.ts";
+import {
+  hasOwnCopies,
+  installDirsOf,
+} from "../../infrastructure/persistence/own_copies.ts";
+import type { CheckoutInstallDirs } from "../../domain/extensions/own_copy_paths.ts";
+import {
+  ownSkillPaths,
+  recordedSkillsDirs,
+} from "../../domain/repo/skill_dirs.ts";
+import { classifyExtensionFile } from "./layout.ts";
+import {
+  findMissingPulledExtensions,
+  type MissingPulledExtension,
+  otherLockfileNames,
+  readInstalledEntries,
+} from "../../infrastructure/persistence/installed_entries.ts";
+import {
+  readManifestAppsAt,
+  readManifestIdentityAt,
+} from "../../infrastructure/persistence/local_manifest_reader.ts";
 import {
   type ExtensionIdentity,
   ExtensionReplacement,
@@ -129,6 +152,15 @@ import {
   type ExtensionArchiveCache,
 } from "../../domain/extensions/extension_archive_cache.ts";
 import { DEFAULT_SWAMP_CLUB_URL } from "../../domain/auth/auth_credentials.ts";
+import {
+  canonicalCollective,
+  evaluateInstallNode,
+  evaluateInstallTree,
+  type ExtensionInstallPolicy,
+  ExtensionInstallRefusedError,
+  type InstallRefusal,
+} from "../../domain/extensions/extension_install_policy.ts";
+import { resolveExtensionInstallPolicy } from "./trust.ts";
 
 const SCOPED_NAME_PATTERN = /^@[a-z0-9_-]+\/[a-z0-9_-]+(\/[a-z0-9_-]+)*$/;
 const MAX_DEPENDENCY_DEPTH = 10;
@@ -190,6 +222,14 @@ export interface InstallResult {
   channelChanged?: boolean;
 }
 
+export function flattenInstallResults(result: InstallResult): InstallResult[] {
+  const out: InstallResult[] = [result];
+  for (const dep of result.dependencyResults) {
+    out.push(...flattenInstallResults(dep));
+  }
+  return out;
+}
+
 export interface UnoptedPrereleaseNotice {
   name: string;
   version: string;
@@ -249,6 +289,67 @@ export interface InstallContext {
   onReplacing?: (replacement: ExtensionReplacement) => void;
   onUnoptedPrerelease?: (notice: UnoptedPrereleaseNotice) => void;
   parentName?: string;
+  /**
+   * refuse, before anything is written, an extension or dependency the
+   * lockfile does not list: the caller may update what is installed but not
+   * add to it
+   */
+  refuseUnlockedInstalls?: boolean;
+  /**
+   * a restore never writes a lockfile it does not publish: the entry pinning
+   * this version is kept as it is, and an extension without one is refused
+   */
+  keepLockfileEntry?: boolean;
+  /**
+   * an entry already pinning this archive is not rewritten, though it may
+   * record another checkout's skill dirs; any other entry is written
+   */
+  keepMatchingLockfileEntry?: boolean;
+  /** the binary checked against an extension's minSwampVersion; defaults to VERSION */
+  runningSwampVersion?: string;
+  /** required so every site that starts an install decides; null when off */
+  installPolicy: ExtensionInstallPolicy | null;
+  /** a version's declared dependencies; null when the registry did not say */
+  getVersionDependencies?: (
+    name: string,
+    version: string,
+  ) => Promise<string[] | null>;
+}
+
+export class RestoreUnpinnedRefusedError extends UserError {
+  readonly extension: string;
+  constructor(extension: string, version: string) {
+    super(
+      `Refused to restore ${extension}@${version}: the lockfile does not pin this archive, and a restore never writes the lockfile. Run 'swamp extension install --server <url>' to install it.`,
+    );
+    this.extension = extension;
+  }
+}
+
+export class UnlockedExtensionRefusedError extends UserError {
+  readonly extension: string;
+  constructor(extension: string) {
+    super(
+      `${extension} is no longer installed, and this update may not install it. Pull ${extension} to install it again.`,
+    );
+    this.extension = extension;
+  }
+}
+
+export class UnlockedDependencyRefusedError extends UserError {
+  readonly extension: string;
+  readonly dependencies: string[];
+  constructor(extension: string, version: string, dependencies: string[]) {
+    super(
+      `${extension}@${version} depends on ${dependencies.join(", ")}, which ${
+        dependencies.length === 1 ? "is" : "are"
+      } not installed, and this update may not add ${
+        dependencies.length === 1 ? "an extension" : "extensions"
+      }. Pull ${extension} to install it with its dependencies.`,
+    );
+    this.extension = extension;
+    this.dependencies = dependencies;
+  }
 }
 
 export class ConflictError extends UserError {
@@ -374,6 +475,15 @@ async function listCopyDestinations(srcDir: string): Promise<string[]> {
   return out;
 }
 
+/** listed in the lockfile, so not installed again, though files are missing */
+export interface MissingDependency {
+  name: string;
+  version: string | undefined;
+  state: MissingPulledExtension["state"];
+  /** as extension doctor names it: swamp extension install */
+  remedy: "install";
+}
+
 export type ExtensionPullEvent =
   | { kind: "installing" }
   | {
@@ -388,7 +498,11 @@ export type ExtensionPullEvent =
     version: string;
     paths: string[];
   }
-  | { kind: "completed"; data: InstallResult }
+  | {
+    kind: "completed";
+    data: InstallResult;
+    missingDependencies?: MissingDependency[];
+  }
   | { kind: "error"; error: SwampError };
 
 export interface ExtensionPullInput {
@@ -418,6 +532,8 @@ export interface ExtensionPullDeps {
   repoDir: string;
   alreadyPulled: Set<string>;
   depth: number;
+  installPolicy: InstallContext["installPolicy"];
+  getVersionDependencies?: InstallContext["getVersionDependencies"];
   /**
    * test seam: tests inject a stub; production leaves it unset and gets the
    * real installExtension.
@@ -427,6 +543,8 @@ export interface ExtensionPullDeps {
   onReplacing?: InstallContext["onReplacing"];
   onUnoptedPrerelease?: InstallContext["onUnoptedPrerelease"];
   archiveCache?: ExtensionArchiveCache;
+  /** the lockfile's extensions with files missing here; unset reports none */
+  findMissing?: () => Promise<MissingPulledExtension[]>;
   /**
    * when both are set, pull routes through InstallExtensionService (catalog
    * save, rollback on DuplicateTypeError); otherwise the catalog is populated
@@ -604,6 +722,10 @@ export async function detectConflicts(
   filesDir?: string,
   webhooksDir?: string,
   webhookBundlesDir?: string,
+  auditSinksDir?: string,
+  auditSinkBundlesDir?: string,
+  eventSourcesDir?: string,
+  eventSourceBundlesDir?: string,
 ): Promise<string[]> {
   const conflicts: string[] = [];
 
@@ -721,6 +843,48 @@ export async function detectConflicts(
     }
   }
 
+  if (auditSinksDir) {
+    const auditSinksSrc = join(extractDir, "auditSinks");
+    for (const file of await listFiles(auditSinksSrc)) {
+      const relPath = relative(auditSinksSrc, file);
+      const destPath = join(auditSinksDir, relPath);
+      if (await fileExists(destPath)) {
+        conflicts.push(lockfileRelative(repoDir, destPath));
+      }
+    }
+  }
+  if (eventSourcesDir) {
+    const eventSourcesSrc = join(extractDir, "eventSources");
+    for (const file of await listFiles(eventSourcesSrc)) {
+      const relPath = relative(eventSourcesSrc, file);
+      const destPath = join(eventSourcesDir, relPath);
+      if (await fileExists(destPath)) {
+        conflicts.push(lockfileRelative(repoDir, destPath));
+      }
+    }
+  }
+
+  if (auditSinkBundlesDir) {
+    const auditSinkBundlesSrc = join(extractDir, "audit-sink-bundles");
+    for (const file of await listFiles(auditSinkBundlesSrc)) {
+      const relPath = relative(auditSinkBundlesSrc, file);
+      const destPath = join(auditSinkBundlesDir, relPath);
+      if (await fileExists(destPath)) {
+        conflicts.push(lockfileRelative(repoDir, destPath));
+      }
+    }
+  }
+  if (eventSourceBundlesDir) {
+    const eventSourceBundlesSrc = join(extractDir, "event-source-bundles");
+    for (const file of await listFiles(eventSourceBundlesSrc)) {
+      const relPath = relative(eventSourceBundlesSrc, file);
+      const destPath = join(eventSourceBundlesDir, relPath);
+      if (await fileExists(destPath)) {
+        conflicts.push(lockfileRelative(repoDir, destPath));
+      }
+    }
+  }
+
   if (filesDir) {
     const filesSrc = join(extractDir, "files");
     for (const file of await listFiles(filesSrc)) {
@@ -799,6 +963,7 @@ export async function detectSkillConflicts(
 }
 
 async function validateSourceCompleteness(
+  extensionRoot: string,
   ...dirs: string[]
 ): Promise<string[]> {
   const entryPoints: string[] = [];
@@ -819,15 +984,15 @@ async function validateSourceCompleteness(
 
   if (entryPoints.length === 0) return [];
 
-  const boundaryDir = dirs[0];
-  const result = await resolveLocalImports(entryPoints, boundaryDir);
+  // the root, not each kind's dir, so imports of _shared/ modules are checked
+  const result = await resolveLocalImports(entryPoints, extensionRoot);
 
   const missing: string[] = [];
   for (const resolved of result.resolvedFiles) {
     try {
       await Deno.stat(resolved);
     } catch {
-      missing.push(lockfileRelative(boundaryDir, resolved));
+      missing.push(lockfileRelative(extensionRoot, resolved));
     }
   }
   return missing;
@@ -918,6 +1083,149 @@ async function installDependencyPending(
   return await installLocked(ref, ctx, (pending) => Promise.resolve(pending));
 }
 
+type DependencyChoice =
+  | { kind: "installed" }
+  | {
+    kind: "pinned";
+    version: string;
+    channel: string | undefined;
+    checksum: string | undefined;
+  }
+  | { kind: "resolved"; version: string | null; channel: string | undefined };
+
+/** the one rule for which version of a dependency an install fetches */
+async function chooseDependencyInstall(
+  depRef: ExtensionRef,
+  ctx: InstallContext,
+): Promise<DependencyChoice> {
+  // A managed lockfile can list a dependency another checkout installed, so
+  // install it at its pinned version; other lockfiles only list local installs.
+  const lockedEntry = ctx.lockfileRepository.getEntry(depRef.name);
+  const isInstalled = lockedEntry !== null &&
+    (!isManagedLockfile(ctx.lockfileRepository.lockfilePath) ||
+      await lockedFilesPresent(
+        lockedEntry.files ?? [],
+        ctx.repoDir,
+        ctx.keepMatchingLockfileEntry
+          ? installDirsOf(ctx.repoDir, ctx.skillsDirs)
+          : undefined,
+      ));
+  if (isInstalled) return { kind: "installed" };
+  if (lockedEntry !== null) {
+    return {
+      kind: "pinned",
+      version: lockedEntry.version,
+      channel: lockedEntry.channel,
+      checksum: lockedEntry.checksum,
+    };
+  }
+  // strip version constraints so the registry's latest resolves; with no
+  // stable version, resolve from beta/rc so beta-only extensions can satisfy
+  // a dependency.
+  const hasConstraint = depRef.version != null &&
+    isVersionConstraint(depRef.version);
+  let version: string | null = hasConstraint ? null : depRef.version;
+  let channel: string | undefined = undefined;
+  if (version === null) {
+    const depInfo = await ctx.getExtension(depRef.name);
+    if (depInfo) {
+      if (depInfo.latestVersion) {
+        version = depInfo.latestVersion;
+      } else if (depInfo.latestBeta) {
+        version = depInfo.latestBeta;
+        channel = "beta";
+      } else if (depInfo.latestRc) {
+        version = depInfo.latestRc;
+        channel = "rc";
+      }
+    }
+  }
+  return { kind: "resolved", version, channel };
+}
+
+/**
+ * walks the tree from registry data and refuses before any archive is fetched;
+ * a version that does not resolve is left for prepareInstall to report.
+ */
+async function refuseUntrustedTree(
+  ref: ExtensionRef,
+  ctx: InstallContext,
+  policy: ExtensionInstallPolicy,
+): Promise<void> {
+  const refused: InstallRefusal[] = [];
+  const visited = new Set<string>(ctx.alreadyPulled);
+  const visit = async (
+    name: string,
+    version: string | null,
+    requiredBy: string | null,
+    depth: number,
+  ): Promise<void> => {
+    if (visited.has(name)) return;
+    visited.add(name);
+    const refusal = evaluateInstallNode(policy, { name, version, requiredBy });
+    if (refusal) {
+      refused.push(refusal);
+      return;
+    }
+    if (version === null || depth > MAX_DEPENDENCY_DEPTH) return;
+    const deps = ctx.getVersionDependencies
+      ? await ctx.getVersionDependencies(name, version)
+      : null;
+    if (deps === null) {
+      refused.push({
+        name,
+        version,
+        collective: canonicalCollective(name),
+        requiredBy,
+        reason: "dependencies-unknown",
+      });
+      return;
+    }
+    for (const dep of deps) {
+      let depRef: ExtensionRef;
+      try {
+        depRef = parseExtensionRef(dep);
+      } catch {
+        refused.push({
+          name: dep,
+          version: null,
+          collective: null,
+          requiredBy: name,
+          reason: "invalid-name",
+        });
+        continue;
+      }
+      const choice = await chooseDependencyInstall(depRef, ctx);
+      if (choice.kind === "installed") {
+        // already on disk, so only who published it is checked
+        if (visited.has(depRef.name)) continue;
+        visited.add(depRef.name);
+        const installed = evaluateInstallNode(policy, {
+          name: depRef.name,
+          version: null,
+          requiredBy: name,
+        });
+        if (installed) refused.push(installed);
+        continue;
+      }
+      await visit(depRef.name, choice.version, name, depth + 1);
+    }
+  };
+
+  const rootRefusal = evaluateInstallNode(policy, {
+    name: ref.name,
+    version: ref.version,
+    requiredBy: null,
+  });
+  if (rootRefusal) throw new ExtensionInstallRefusedError([rootRefusal]);
+  let rootVersion = ref.version;
+  if (rootVersion === null) {
+    rootVersion = (await ctx.getExtension(ref.name))?.latestVersion ?? null;
+  }
+  await visit(ref.name, rootVersion, null, 0);
+  if (refused.length > 0) throw new ExtensionInstallRefusedError(refused);
+}
+
 async function installLocked<T>(
   ref: ExtensionRef,
   ctx: InstallContext,
@@ -925,6 +1233,10 @@ async function installLocked<T>(
 ): Promise<T | undefined> {
   if (ctx.alreadyPulled.has(ref.name)) {
     return undefined;
+  }
+
+  if (ctx.depth === 0 && ctx.installPolicy) {
+    await refuseUntrustedTree(ref, ctx, ctx.installPolicy);
   }
 
   if (ctx.depth > MAX_DEPENDENCY_DEPTH) {
@@ -1224,6 +1536,7 @@ export async function prepareInstall(
         knownChannels,
         logger,
         tempRoot: opts.tempRoot,
+        runningSwampVersion: ctx.runningSwampVersion ?? VERSION,
       }),
   );
   // stored only once the archive has passed extraction and the safety checks
@@ -1344,6 +1657,7 @@ async function extractArchive(args: {
   knownChannels: Map<string, string>;
   logger: Logger | undefined;
   tempRoot: string | undefined;
+  runningSwampVersion: string;
 }): Promise<PreparedInstall> {
   const {
     ref,
@@ -1462,6 +1776,12 @@ async function extractArchive(args: {
       );
     }
     const manifest = parseExtensionManifest(manifestContent);
+    checkSwampSupports({
+      extensionName: ref.name,
+      extensionVersion: version,
+      minSwampVersion: manifest.minSwampVersion,
+      runningSwampVersion: args.runningSwampVersion,
+    });
 
     const safetyWarnings: ExtensionSafetyWarning[] = [];
     const modelTsFiles = (await listFiles(join(extractDir, "models"))).filter(
@@ -1479,6 +1799,12 @@ async function extractArchive(args: {
     const webhookTsFiles = (
       await listFiles(join(extractDir, "webhooks"))
     ).filter((f) => f.endsWith(".ts"));
+    const auditSinkTsFiles = (
+      await listFiles(join(extractDir, "auditSinks"))
+    ).filter((f) => f.endsWith(".ts"));
+    const eventSourceTsFiles = (
+      await listFiles(join(extractDir, "eventSources"))
+    ).filter((f) => f.endsWith(".ts"));
     // archive-root shared sources are scanned whole, data modules included, as
     // push scans them.
     const rootSourceFiles = rootSources.map((source) =>
@@ -1490,6 +1816,8 @@ async function extractArchive(args: {
       ...datastoreTsFiles,
       ...reportTsFiles,
       ...webhookTsFiles,
+      ...auditSinkTsFiles,
+      ...eventSourceTsFiles,
       ...rootSourceFiles,
     ];
     if (tsFiles.length > 0) {
@@ -1873,10 +2201,15 @@ const EXTENSION_ROOT_ENTRIES = new Set([
   "datastores",
   "reports",
   "webhooks",
-  "apps",
+  "auditSinks",
+  "eventSources",
   "files",
   "manifest.yaml",
 ]);
+
+// a nested entry may sit at apps/ when the parent ships no apps: nothing of
+// the parent's lives there and no loader scans it for code
+const APPS_ROOT_ENTRY = "apps";
 
 /**
  * a journal written first lets a crash at any point be put right. The swap
@@ -1915,7 +2248,48 @@ export async function applyInstall(
   assertNoBlockingJournal(recovery, repoDir, ref.name, "install");
 
   const oldEntry = ctx.lockfileRepository.getEntry(ref.name);
+  const keepsMatching = ctx.keepMatchingLockfileEntry === true &&
+    pinsArchive(oldEntry, version, localChecksum) &&
+    !recordsLegacyLayout(oldEntry?.files ?? []);
+  const keepsEntry = ctx.keepLockfileEntry === true || keepsMatching;
   const oldFiles = oldEntry?.files ?? [];
+
+  if (ctx.installPolicy) {
+    const refused = evaluateInstallTree(ctx.installPolicy, [
+      { name: ref.name, version, requiredBy: ctx.parentName ?? null },
+      ...manifest.dependencies.map((dep) => ({
+        name: extensionDependencyName(dep),
+        version: null,
+        requiredBy: ref.name,
+      })),
+    ]);
+    if (refused.length > 0) {
+      throw new ExtensionInstallRefusedError(refused, ctx.depth > 0);
+    }
+  }
+  // checked before the swap: once the entry lands, a failure rolls forward
+  if (ctx.refuseUnlockedInstalls) {
+    // the update chose its targets before this lock; a removal since then wins
+    if (ctx.depth === 0 && oldEntry === null) {
+      throw new UnlockedExtensionRefusedError(ref.name);
+    }
+    const unlocked = manifest.dependencies
+      .map((dep) => parseExtensionRef(dep).name)
+      .filter((name) =>
+        !ctx.alreadyPulled.has(name) &&
+        ctx.lockfileRepository.getEntry(name) === null
+      );
+    if (unlocked.length > 0) {
+      throw new UnlockedDependencyRefusedError(ref.name, version, unlocked);
+    }
+  }
+  if (
+    ctx.keepLockfileEntry &&
+    (oldEntry === null || oldEntry.version !== version ||
+      (oldEntry.checksum !== undefined && oldEntry.checksum !== localChecksum))
+  ) {
+    throw new RestoreUnpinnedRefusedError(ref.name, version);
+  }
 
   // each extension owns a subtree under .swamp/pulled-extensions/<name>/, which
   // prevents cross-extension filename collisions; skills fan out to
@@ -1928,6 +2302,8 @@ export async function applyInstall(
   const absoluteDatastoresDir = join(absoluteExtRoot, "datastores");
   const absoluteReportsDir = join(absoluteExtRoot, "reports");
   const absoluteWebhooksDir = join(absoluteExtRoot, "webhooks");
+  const absoluteAuditSinksDir = join(absoluteExtRoot, "auditSinks");
+  const absoluteEventSourcesDir = join(absoluteExtRoot, "eventSources");
   const absoluteFilesDir = join(absoluteExtRoot, "files");
   const absoluteAppsDir = join(absoluteExtRoot, "apps");
   const bundleRootOf = (sourceKind: string): string => {
@@ -1942,6 +2318,8 @@ export async function applyInstall(
   const datastoreBundlesDir = bundleRootOf("datastores");
   const reportBundlesDir = bundleRootOf("reports");
   const webhookBundlesDir = bundleRootOf("webhooks");
+  const auditSinkBundlesDir = bundleRootOf("auditSinks");
+  const eventSourceBundlesDir = bundleRootOf("eventSources");
 
   const conflicts = await detectConflicts(
     extractDir,
@@ -1958,6 +2336,10 @@ export async function applyInstall(
     absoluteFilesDir,
     absoluteWebhooksDir,
     webhookBundlesDir,
+    absoluteAuditSinksDir,
+    auditSinkBundlesDir,
+    absoluteEventSourcesDir,
+    eventSourceBundlesDir,
   );
   for (
     const conflict of await detectRootSourceConflicts(
@@ -2038,6 +2420,34 @@ export async function applyInstall(
     ref.name,
     Object.keys(ctx.lockfileRepository.getAllEntries()),
   );
+  const other = await otherLockfileNames(
+    repoDir,
+    ctx.lockfileRepository.lockfilePath,
+  );
+  if (other.unreadable) {
+    throw new UserError(
+      `Cannot install ${ref.name}: this checkout's other extension lockfile ` +
+        `could not be read, so extensions nested under it might be lost. ` +
+        `Retry once the datastore sync has finished.`,
+    );
+  }
+  // the other lockfile's entries count only where they are on disk, and only
+  // with a path the install journal accepts
+  for (const relDir of nestedEntryRelDirs(ref.name, other.names)) {
+    if (
+      nestedRelDirs.includes(relDir) ||
+      relDir.split("/").some((s) => !/^[a-z0-9_-]+$/.test(s))
+    ) continue;
+    try {
+      assertContainedPath(relDir, absoluteExtRoot);
+    } catch {
+      continue;
+    }
+    if (await isPlainDir(join(absoluteExtRoot, relDir))) {
+      nestedRelDirs.push(relDir);
+    }
+  }
+  nestedRelDirs.sort();
   const nestedToCopy: string[] = [];
   // The other direction: installed under an extension whose root it
   // lives in, this one must not land on that extension's kind dir, or
@@ -2045,7 +2455,10 @@ export async function applyInstall(
   // them.
   for (const ancestor of await installedAncestors(ref.name, ctx)) {
     const first = ref.name.slice(ancestor.length + 1).split("/")[0];
-    if (EXTENSION_ROOT_ENTRIES.has(first)) {
+    if (
+      EXTENSION_ROOT_ENTRIES.has(first) ||
+      (first === APPS_ROOT_ENTRY && await ancestorKeepsApps(ancestor, ctx))
+    ) {
       throw new UserError(
         `Cannot install ${ref.name}: its files would go to ` +
           `${ancestor}/${first}/, where the installed extension ` +
@@ -2053,7 +2466,10 @@ export async function applyInstall(
           `\`swamp extension rm ${ancestor}\` first.`,
       );
     }
-    if (await ancestorKeepsSourcesAt(ancestor, first, ctx)) {
+    if (
+      first !== APPS_ROOT_ENTRY &&
+      await ancestorKeepsSourcesAt(ancestor, first, ctx)
+    ) {
       throw new UserError(
         `Cannot install ${ref.name}: its files would go to ` +
           `${ancestor}/${first}/, where the installed extension ` +
@@ -2063,9 +2479,14 @@ export async function applyInstall(
     }
   }
   const rootSourceDirs = new Set(archiveRootSourceDirs(prepared.rootSources));
+  const shipsApps = manifest.apps.length > 0 ||
+    (await listFiles(join(extractDir, APPS_ROOT_ENTRY))).length > 0;
   for (const relDir of nestedRelDirs) {
     const first = relDir.split("/")[0];
-    if (EXTENSION_ROOT_ENTRIES.has(first)) {
+    if (
+      EXTENSION_ROOT_ENTRIES.has(first) ||
+      (first === APPS_ROOT_ENTRY && shipsApps)
+    ) {
       throw new UserError(
         `Cannot install ${ref.name}: the installed extension ` +
           `${ref.name}/${relDir} lives at ${first}/ inside its root, where ` +
@@ -2161,6 +2582,10 @@ export async function applyInstall(
     await stage("report-bundles", reportBundlesDir);
     await stage("webhooks", absoluteWebhooksDir);
     await stage("webhook-bundles", webhookBundlesDir);
+    await stage("auditSinks", absoluteAuditSinksDir);
+    await stage("audit-sink-bundles", auditSinkBundlesDir);
+    await stage("eventSources", absoluteEventSourcesDir);
+    await stage("event-source-bundles", eventSourceBundlesDir);
     await stage("files", absoluteFilesDir);
     await stage("apps", absoluteAppsDir);
     // shared sources push placed at the archive root go to the same path under
@@ -2177,6 +2602,25 @@ export async function applyInstall(
       await Deno.copyFile(join(extractDir, ...segments), stagedPath);
       extractedFiles.push(
         lockfileRelative(repoDir, join(absoluteExtRoot, ...segments)),
+      );
+    }
+
+    // kept read-only so the extension's packages can be read offline; pull
+    // checked it against the bundles before staging
+    const recordSrc = join(extractDir, DEPENDENCY_AUDIT_RECORD_FILENAME);
+    if (await pathExistsNoFollow(recordSrc)) {
+      const recordDest = join(stagedExtRoot, DEPENDENCY_AUDIT_RECORD_FILENAME);
+      await Deno.copyFile(recordSrc, recordDest);
+      try {
+        await Deno.chmod(recordDest, 0o444);
+      } catch {
+        // advisory, as for manifest.yaml
+      }
+      extractedFiles.push(
+        lockfileRelative(
+          repoDir,
+          join(absoluteExtRoot, DEPENDENCY_AUDIT_RECORD_FILENAME),
+        ),
       );
     }
 
@@ -2304,11 +2748,14 @@ export async function applyInstall(
     }
 
     const missingSourceFiles = await validateSourceCompleteness(
+      absoluteExtRoot,
       absoluteModelsDir,
       absoluteVaultsDir,
       absoluteDatastoresDir,
       absoluteReportsDir,
       absoluteWebhooksDir,
+      absoluteAuditSinksDir,
+      absoluteEventSourcesDir,
     );
 
     extractedFiles.push(
@@ -2333,7 +2780,10 @@ export async function applyInstall(
     // is kept.
     const otherEntries = ctx.lockfileRepository.getAllEntries();
     const orphanDiff = computeOrphanDiff(oldFiles, extractedFiles).filter(
-      (f) => findClaimants(f, ref.name, otherEntries).length === 0,
+      (f) =>
+        findClaimants(f, ref.name, otherEntries).length === 0 &&
+        // another tool's skill dir the kept entry still lists is no orphan
+        !(keepsMatching && ownSkillPaths(f, ownSkillsDirs(ctx)).length > 0),
     );
     const swappedRoots = tx.journal.roots.map((r) => ({
       live: canonicalClaimPath(relative(repoDir, r.live)),
@@ -2364,25 +2814,32 @@ export async function applyInstall(
         pruned.push(f);
       }
     }
-    await ctx.lockfileRepository.writeEntry(
-      ref.name,
-      version,
-      extractedFiles,
-      {
-        include: includeFiles,
-        checksum: localChecksum,
-        filesChecksum: filesChecksum ?? undefined,
-        serverUrl: resolveServerUrl(),
-        channel: ctx.channel,
-        // A restore cannot always look the channel up; the same version
-        // keeps the channel it was recorded with.
-        publishedChannel: prepared.publishedChannel ??
-          (oldEntry?.version === version
-            ? readPublishedChannel(oldEntry) ?? undefined
-            : undefined),
-        pulledAt: oldEntry?.version === version ? oldEntry.pulledAt : undefined,
-      },
-    );
+    const keptStaleFiles = ctx.keepLockfileEntry === true &&
+      !sameFileSet(oldEntry?.files ?? [], extractedFiles);
+    if (!keepsEntry) {
+      await ctx.lockfileRepository.writeEntry(
+        ref.name,
+        version,
+        extractedFiles,
+        {
+          include: includeFiles,
+          checksum: localChecksum,
+          filesChecksum: filesChecksum ?? undefined,
+          serverUrl: resolveServerUrl(),
+          channel: ctx.channel,
+          // A restore cannot always look the channel up; the same version
+          // keeps the channel it was recorded with.
+          publishedChannel: prepared.publishedChannel ??
+            (oldEntry?.version === version
+              ? readPublishedChannel(oldEntry) ?? undefined
+              : undefined),
+          pulledAt: oldEntry?.version === version
+            ? oldEntry.pulledAt
+            : undefined,
+        },
+      );
+    }
+    // a kept entry pins this archive, checked before the swap, so it has landed
     lockfileWritten = true;
     const writtenEntry = ctx.lockfileRepository.getEntry(ref.name);
 
@@ -2405,6 +2862,17 @@ export async function applyInstall(
           .warn`Removed ${extraFiles.unkept.length} path(s) under ${extRootRel} that could not be carried into ${ref.name}@${version}, being a symlink or under a file it ships: ${
           extraFiles.unkept.join(", ")
         }`;
+      }
+      if (logger && keptStaleFiles) {
+        logger
+          .warn`Restored ${ref.name}@${version}, but its lockfile entry lists other files than the archive ships; the entry was left as it is. Run 'swamp extension install --server <url>' to rewrite it.`;
+      }
+      if (
+        logger && keepsMatching && oldEntry?.filesChecksum !== undefined &&
+        oldEntry.filesChecksum !== filesChecksum
+      ) {
+        logger
+          .warn`Installed ${ref.name}@${version}, but the files under ${extRootRel} differ from those its shared lockfile entry records, so the next 'swamp extension install' installs it again. Remove any files you added there, or have an admin run 'swamp extension pull' for the team.`;
       }
       if (logger && extraFiles.carried.length > 0) {
         logger
@@ -2435,25 +2903,18 @@ export async function applyInstall(
           continue;
         }
 
-        // the repository reflects earlier writes in this loop. A managed
-        // lockfile can list a dependency another checkout installed, so install
-        // it at its pinned version; other lockfiles only list local installs.
-        const lockedEntry = ctx.lockfileRepository.getEntry(depRef.name);
-        const isInstalled = lockedEntry !== null &&
-          (!isManagedLockfile(ctx.lockfileRepository.lockfilePath) ||
-            await lockedFilesPresent(lockedEntry.files ?? [], ctx.repoDir));
-
-        if (!isInstalled && lockedEntry !== null) {
+        const choice = await chooseDependencyInstall(depRef, ctx);
+        if (choice.kind === "pinned") {
           // Owned by this install like any other dependency: rolling it
           // back restores the pinned entry it replaced.
           const depPending = await installDependencyPending(
-            { name: depRef.name, version: lockedEntry.version },
+            { name: depRef.name, version: choice.version },
             {
               ...ctx,
               skillsDirs: ctx.dependencySkillsDirs ?? ctx.skillsDirs,
               depth: ctx.depth + 1,
-              channel: lockedEntry.channel,
-              expectedChecksum: lockedEntry.checksum,
+              channel: choice.channel,
+              expectedChecksum: choice.checksum,
               parentName: ref.name,
             },
           );
@@ -2461,45 +2922,21 @@ export async function applyInstall(
             dependencies.push(depPending);
             dependencyResults.push(depPending.result);
           }
-        } else if (!isInstalled) {
-          // strip version constraints and pass null so the registry's latest
-          // resolves; with no stable version, resolve from beta/rc so beta-only
-          // extensions can satisfy a dependency.
-          const hasConstraint = depRef.version != null &&
-            isVersionConstraint(depRef.version);
-          let depVersion: string | null = hasConstraint ? null : depRef.version;
-          let depChannel: string | undefined = undefined;
-
-          if (depVersion === null) {
-            const depInfo = await ctx.getExtension(depRef.name);
-            if (depInfo) {
-              if (depInfo.latestVersion) {
-                depVersion = depInfo.latestVersion;
-              } else if (depInfo.latestBeta) {
-                depVersion = depInfo.latestBeta;
-                depChannel = "beta";
-              } else if (depInfo.latestRc) {
-                depVersion = depInfo.latestRc;
-                depChannel = "rc";
-              }
-            }
-          }
-
-          const resolvedRef: ExtensionRef = {
-            name: depRef.name,
-            version: depVersion,
-          };
+        } else if (choice.kind === "resolved") {
           // expectedChecksum anchors the parent's archive only; a dependency
           // has no lockfile entry, so it is checked against the registry
           // checksum.
-          const depPending = await installDependencyPending(resolvedRef, {
-            ...ctx,
-            skillsDirs: ctx.dependencySkillsDirs ?? ctx.skillsDirs,
-            depth: ctx.depth + 1,
-            channel: depChannel,
-            expectedChecksum: undefined,
-            parentName: ref.name,
-          });
+          const depPending = await installDependencyPending(
+            { name: depRef.name, version: choice.version },
+            {
+              ...ctx,
+              skillsDirs: ctx.dependencySkillsDirs ?? ctx.skillsDirs,
+              depth: ctx.depth + 1,
+              channel: choice.channel,
+              expectedChecksum: undefined,
+              parentName: ref.name,
+            },
+          );
           if (depPending) {
             dependencies.push(depPending);
             dependencyResults.push(depPending.result);
@@ -2577,10 +3014,46 @@ export async function applyInstall(
   }
 }
 
+function ownSkillsDirs(ctx: InstallContext): string[] {
+  return ctx.skillsDirs.map((dir) =>
+    relative(ctx.repoDir, resolve(ctx.repoDir, dir))
+  );
+}
+
+/** an entry with no checksum pins by version alone */
+function pinsArchive(
+  entry: UpstreamExtensionEntry | null,
+  version: string,
+  checksum: string,
+): boolean {
+  return entry !== null && entry.version === version &&
+    (entry.checksum === undefined || entry.checksum === checksum);
+}
+
+function recordsLegacyLayout(files: readonly string[]): boolean {
+  return files.some((file) =>
+    recordedSkillsDirs([file]).length === 0 &&
+    classifyExtensionFile(file) !== "current"
+  );
+}
+
+/** compared in the form writeEntry records, which drops bundle cache paths */
+function sameFileSet(
+  recorded: readonly string[],
+  extracted: readonly string[],
+): boolean {
+  const canonical = (files: readonly string[]) =>
+    new Set(canonicalLockfileEntry({ files: [...files] }).files);
+  const a = canonical(recorded);
+  const b = canonical(extracted);
+  return a.size === b.size && [...a].every((f) => b.has(f));
+}
+
 /** a path outside the repo is never read; such an entry is treated as present. */
 async function lockedFilesPresent(
   files: readonly string[],
   repoDir: string,
+  own: CheckoutInstallDirs | undefined,
 ): Promise<boolean> {
   for (const file of files) {
     try {
@@ -2589,7 +3062,12 @@ async function lockedFilesPresent(
       if (error instanceof PathTraversalError) return true;
       throw error;
     }
-    if (!await pathExistsNoFollow(join(repoDir, file))) return false;
+    if (
+      !await pathExistsNoFollow(join(repoDir, file)) &&
+      !await hasOwnCopies(repoDir, file, own)
+    ) {
+      return false;
+    }
   }
   return true;
 }
@@ -2762,6 +3240,39 @@ async function ancestorKeepsSourcesAt(
     !await pathExistsNoFollow(join(dir, "manifest.yaml"));
 }
 
+/**
+ * an entry recorded without files cannot rule apps out, so the manifest is read
+ * first and the tree is the last word
+ */
+async function ancestorKeepsApps(
+  ancestor: string,
+  ctx: InstallContext,
+): Promise<boolean> {
+  const root = join(resolvePulledExtensionsRoot(ctx.repoDir), ancestor);
+  if (readManifestAppsAt(join(root, "manifest.yaml")).length > 0) return true;
+  const dir = join(root, APPS_ROOT_ENTRY);
+  const files = ctx.lockfileRepository.getEntry(ancestor)?.files ?? [];
+  if (files.length > 0) {
+    return claimsPath(files, relative(ctx.repoDir, dir));
+  }
+  if (
+    !await isPlainDir(dir) ||
+    await pathExistsNoFollow(join(dir, "manifest.yaml"))
+  ) {
+    return false;
+  }
+  const nestedRoots = nestedEntryRelDirs(
+    ancestor,
+    Object.keys(ctx.lockfileRepository.getAllEntries()),
+  );
+  return (await listFiles(dir)).some((file) => {
+    const rel = relative(root, file).replaceAll("\\", "/");
+    return !nestedRoots.some((nested) =>
+      rel === nested || rel.startsWith(`${nested}/`)
+    );
+  });
+}
+
 async function isPlainDir(path: string): Promise<boolean> {
   try {
     const stat = await Deno.lstat(path);
@@ -2827,6 +3338,8 @@ export async function* extensionPull(
         force: input.force,
         alreadyPulled: deps.alreadyPulled,
         depth: deps.depth,
+        installPolicy: deps.installPolicy,
+        getVersionDependencies: deps.getVersionDependencies,
         channel: input.channel,
         getVersionChannels: deps.getVersionChannels,
         onReplacing: deps.onReplacing,
@@ -2858,10 +3371,48 @@ export async function* extensionPull(
             paths: result.pruned,
           };
         }
-        yield { kind: "completed" as const, data: result };
+        const missingDependencies = await findMissingDependencies(
+          result,
+          deps,
+          ctx.logger,
+        );
+        yield {
+          kind: "completed" as const,
+          data: result,
+          ...(missingDependencies.length > 0 && { missingDependencies }),
+        };
       }
     })(),
   );
+}
+
+/** an extension the auto-resolver installs is left out: its remedy differs */
+async function findMissingDependencies(
+  result: InstallResult,
+  deps: ExtensionPullDeps,
+  logger: Logger,
+): Promise<MissingDependency[]> {
+  const needed = new Set(
+    flattenInstallResults(result).flatMap((r) =>
+      r.dependencies.map(extensionDependencyName)
+    ),
+  );
+  if (needed.size === 0 || deps.findMissing === undefined) return [];
+  try {
+    return (await deps.findMissing())
+      .filter((m) =>
+        needed.has(m.name) && !m.autoResolved && !m.installsOnNextUse
+      )
+      .map(({ name, state }) => ({
+        name,
+        version: deps.lockfileRepository.getEntry(name)?.version,
+        state,
+        remedy: "install",
+      }));
+  } catch (error) {
+    logger.debug`Cannot check for missing dependencies: ${error}`;
+    return [];
+  }
 }
 
 async function scanForExtensionGrafts(
@@ -2902,6 +3453,20 @@ async function scanForExtensionGrafts(
   return results;
 }
 
+/** reads the lockfiles when called, so it sees what a pull has just written */
+export function createMissingLookup(
+  repoDir: string,
+  lockfilePath: string,
+  localLockfilePath: string | undefined,
+): () => Promise<MissingPulledExtension[]> {
+  return async () =>
+    await findMissingPulledExtensions(
+      repoDir,
+      await readInstalledEntries(lockfilePath, localLockfilePath),
+      localLockfilePath,
+    );
+}
+
 /**
  * captures a fresh lockfile snapshot, so use the returned deps for one install
  * only. denoRuntime and repository together activate InstallExtensionService
@@ -2917,6 +3482,8 @@ export async function createExtensionPullDeps(
     repository?: ExtensionRepository;
     identity?: ClientIdentity;
     archiveCache?: ExtensionArchiveCache;
+    /** the in-repo lockfile beside a shared one */
+    localLockfilePath?: string;
   },
 ): Promise<ExtensionPullDeps> {
   const client = new ExtensionApiClient(serverUrl, args?.identity);
@@ -2941,9 +3508,16 @@ export async function createExtensionPullDeps(
     repoDir,
     alreadyPulled: new Set(),
     depth: 0,
+    installPolicy: await resolveExtensionInstallPolicy(repoDir),
+    getVersionDependencies: versionDependencies(client, apiKey),
     denoRuntime: args?.denoRuntime,
     repository: args?.repository,
     archiveCache: args?.archiveCache,
+    findMissing: createMissingLookup(
+      repoDir,
+      lockfilePath,
+      args?.localLockfilePath,
+    ),
   };
 }
 
@@ -2977,7 +3551,18 @@ export async function createInstallContext(
     force: opts.force,
     alreadyPulled: new Set(),
     depth: 0,
+    installPolicy: await resolveExtensionInstallPolicy(opts.repoDir),
+    getVersionDependencies: versionDependencies(client, apiKey),
     channel: opts.channel,
     archiveCache: opts.archiveCache,
   };
+}
+
+/** null when an answer arrived without a list; a failed request throws, so it is reported as itself */
+export function versionDependencies(
+  client: Pick<ExtensionApiClient, "getVersion">,
+  apiKey: string | undefined,
+): (name: string, version: string) => Promise<string[] | null> {
+  return async (name, version) =>
+    (await client.getVersion(name, version, apiKey))?.dependencies ?? null;
 }

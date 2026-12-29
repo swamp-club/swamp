@@ -83,6 +83,11 @@ export class TriggerCondition {
     return new TriggerCondition(validated);
   }
 
+  /** Workflow.fromSnapshot only: the data already passed TriggerConditionSchema */
+  static fromValidData(data: TriggerConditionData): TriggerCondition {
+    return new TriggerCondition(data);
+  }
+
   static always(): TriggerCondition {
     return new TriggerCondition({ type: "always" });
   }

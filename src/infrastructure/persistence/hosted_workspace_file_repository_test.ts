@@ -179,6 +179,40 @@ Deno.test("HostedWorkspaceFileRepository: a repoId is written and read back, a w
   });
 });
 
+Deno.test("HostedWorkspaceFileRepository: start attached is written and read back, a workspace without one writes no key, and any other start is unreadable", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new HostedWorkspaceFileRepository(dir);
+    const folder = join(dir, "elsewhere", "edge-dns");
+    const attached = HostedWorkspace.fromRecord({
+      name: "edge-dns",
+      creator: null,
+      wanted: "active",
+      changedAt: new Date().toISOString(),
+      folder,
+      start: "attached",
+    });
+    await repo.save(attached);
+    const read = await repo.findByName("edge-dns");
+    assert(read.kind === "found");
+    assert(read.workspace.equals(attached));
+    assertEquals(read.workspace.start, "attached");
+
+    await repo.save(attached.resume(new Date()));
+    const written = parseYaml(
+      await Deno.readTextFile(join(dir, "edge-dns.wanted.yaml")),
+    ) as Record<string, unknown>;
+    assert(!("start" in written));
+
+    for (const start of ["detached", "1", '""']) {
+      await Deno.writeTextFile(
+        join(dir, "edge-dns.wanted.yaml"),
+        `wanted: active\nfolder: ${folder}\nstart: ${start}\n`,
+      );
+      assertStringIncludes(await unreadableReason(repo, "edge-dns"), "start");
+    }
+  });
+});
+
 Deno.test("HostedWorkspaceFileRepository: a missing file is absent and removing it again is fine", async () => {
   await withTempDir(async (dir) => {
     const repo = new HostedWorkspaceFileRepository(dir);
@@ -246,4 +280,29 @@ Deno.test("hostedWorkspaceFileOf: names the workspace of a wanted or status file
   assertEquals(hostedWorkspaceFileOf("Edge.wanted.yaml"), null);
   assertEquals(hostedWorkspaceFileOf(".wanted.yaml"), null);
   assertEquals(hostedWorkspaceFileOf("edge-dns.wanted.yml"), null);
+  assertEquals(hostedWorkspaceFileOf("edge-dns.retry.yaml"), null);
+});
+
+Deno.test("HostedWorkspaceFileRepository: an owner's attach and detach read back as records it still holds", async () => {
+  await withTempDir(async (dir) => {
+    const repository = new HostedWorkspaceFileRepository(dir);
+    const folder = join(dir, "edge-dns");
+    const attached = HostedWorkspace.active("edge-dns").attach(
+      folder,
+      new Date("2026-12-01T10:00:00.000Z"),
+    );
+    await repository.save(attached);
+    const read = await repository.findByName("edge-dns");
+    assert(read.kind === "found");
+    assert(read.workspace.equals(attached));
+    assert(read.workspace.heldBy(attached.changedAt!));
+    const detached = read.workspace.detach(
+      new Date("2026-12-01T11:00:00.000Z"),
+    );
+    await repository.save(detached);
+    const after = await repository.findByName("edge-dns");
+    assert(after.kind === "found");
+    assertEquals(after.workspace.wanted, "suspended");
+    assert(after.workspace.heldBy(detached.changedAt!));
+  });
 });

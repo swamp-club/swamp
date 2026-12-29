@@ -25,7 +25,10 @@ import {
 } from "../expressions/errors.ts";
 import { SecretBagRegistry } from "../vaults/secret_bag_registry.ts";
 import { VaultSecretBag } from "../vaults/vault_secret_bag.ts";
-import { TriggerInputResolver } from "./trigger_input_resolver.ts";
+import {
+  resolvesOnScheduledFire,
+  TriggerInputResolver,
+} from "./trigger_input_resolver.ts";
 import type { ExpressionContext } from "../expressions/model_resolver.ts";
 import { CelEvaluator } from "../../infrastructure/cel/cel_evaluator.ts";
 
@@ -254,4 +257,93 @@ Deno.test("TriggerInputResolver: with a typed evaluator, a vault.get is refused 
     SecretRefusedError,
   );
   assertEquals(refused.code, SECRET_DESTINATION_REFUSED);
+});
+
+Deno.test("resolvesOnScheduledFire: only a clock read that reads nothing but env", () => {
+  for (
+    const cel of [
+      "now()",
+      "(now() - duration('72h')).format('%F')",
+      "env.PREFIX + now().format('%Y')",
+      "now().format('%F', env.ZONE)",
+    ]
+  ) {
+    assertEquals(resolvesOnScheduledFire(cel), true, cel);
+  }
+  for (
+    const cel of [
+      "env.HOME",
+      "'static'",
+      "webhook.body.title",
+      "webhook.body.title + now().format('%F')",
+      "vault.get('v', 'k')",
+      "inputs.x + now().format('%F')",
+      "data.latest('m', 'd').attributes.since",
+      "'now()'",
+      "now(",
+    ]
+  ) {
+    assertEquals(resolvesOnScheduledFire(cel), false, cel);
+  }
+});
+
+Deno.test("TriggerInputResolver: with the scheduled-fire rule, clock reads resolve and every other expression stays as written", async () => {
+  const resolver = new TriggerInputResolver(new CelEvaluator());
+  const inputs = {
+    since: "${{ (now() - duration('72h')).format('%Y-%m-%d') }}",
+    stamp: "${{ now() }}",
+    label: "nightly-${{ now().format('%Y') }} for ${{ webhook.body.who }}",
+    home: "${{ env.HOME }}",
+    secret: "${{ vault.get('v', 'k') }}",
+    title: "${{ webhook.body.title }}",
+    plain: "static",
+    nested: { day: "${{ now().format('%F') }}", list: ["${{ env.X }}"] },
+  };
+  const before = Date.now();
+  const resolved = await resolver.resolve(
+    inputs,
+    { model: {}, env: { HOME: "/home/x" } },
+    { evaluates: resolvesOnScheduledFire },
+  );
+  const after = Date.now();
+  const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+  const threeDays = 72 * 3_600_000;
+  assertEquals(
+    [day(before - threeDays), day(after - threeDays)].includes(
+      resolved.since as string,
+    ),
+    true,
+  );
+  const stamp = Date.parse(resolved.stamp as string);
+  assertEquals(stamp >= before && stamp <= after, true);
+  const year = (ms: number) => String(new Date(ms).getUTCFullYear());
+  assertEquals(
+    [before, after].map((ms) =>
+      `nightly-${year(ms)} for \${{ webhook.body.who }}`
+    ).includes(resolved.label as string),
+    true,
+  );
+  assertEquals(resolved.home, inputs.home);
+  assertEquals(resolved.secret, inputs.secret);
+  assertEquals(resolved.title, inputs.title);
+  assertEquals(resolved.plain, "static");
+  const nested = resolved.nested as { day: string; list: string[] };
+  assertEquals([day(before), day(after)].includes(nested.day), true);
+  assertEquals(nested.list, ["${{ env.X }}"]);
+});
+
+Deno.test("TriggerInputResolver: without a rule every expression resolves, as on a webhook fire", async () => {
+  const resolver = new TriggerInputResolver(new CelEvaluator());
+  const before = Date.now();
+  const resolved = await resolver.resolve(
+    { home: "${{ env.HOME }}", day: "${{ now().format('%F') }}" },
+    { model: {}, env: { HOME: "/home/x" } },
+  );
+  const after = Date.now();
+  assertEquals(resolved.home, "/home/x");
+  const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+  assertEquals(
+    [day(before), day(after)].includes(resolved.day as string),
+    true,
+  );
 });

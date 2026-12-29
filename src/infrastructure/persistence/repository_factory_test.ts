@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DatabaseSync } from "node:sqlite";
 import {
   assert,
   assertEquals,
@@ -27,6 +28,7 @@ import {
 import { join } from "@std/path";
 import {
   catalogDbPath,
+  createCatalogStore,
   createRepositoryContext,
   createUnifiedDataRepository,
   namespaceFromResolver,
@@ -168,6 +170,104 @@ Deno.test("catalogDbPath: repo-local for a custom (S3) datastore", () => {
   assertPathEquals(
     catalogDbPath("/repo", resolver),
     "/repo/.swamp/data/_catalog.db",
+  );
+});
+
+function seedNamespaces(dbPath: string, namespaces: string[]): void {
+  const store = new CatalogStore(dbPath);
+  for (const namespace of namespaces) store.upsert(makeRow({ namespace }));
+  store.close();
+}
+
+function storedNamespaces(store: CatalogStore): string[] {
+  try {
+    return [...store.iterate()].map((row) => row.namespace).sort();
+  } finally {
+    store.close();
+  }
+}
+
+Deno.test("createCatalogStore: drops the rows of an earlier namespace on format 2", () => {
+  using temp = tempRepoDir();
+  const resolver = new DefaultDatastorePathResolver(temp.path, {
+    type: "filesystem",
+    path: join(temp.path, "store"),
+    namespace: "team",
+  });
+  seedNamespaces(catalogDbPath(temp.path, resolver), ["", "team"]);
+  assertEquals(
+    storedNamespaces(createCatalogStore(temp.path, resolver)),
+    ["team"],
+  );
+});
+
+Deno.test("createCatalogStore: keeps every namespace of a v3 catalog", () => {
+  using temp = tempRepoDir();
+  const resolver = new DefaultDatastorePathResolver(temp.path, {
+    type: "filesystem",
+    path: join(temp.path, "store"),
+    namespace: "team",
+  }, { engine: "v3" });
+  seedNamespaces(catalogDbPath(temp.path, resolver), ["", "infra", "team"]);
+  assertEquals(
+    storedNamespaces(createCatalogStore(temp.path, resolver)),
+    ["", "infra", "team"],
+  );
+});
+
+Deno.test("createCatalogStore: keeps every row when no resolver names the repository's namespace", () => {
+  using temp = tempRepoDir();
+  seedNamespaces(catalogDbPath(temp.path), ["", "team"]);
+  assertEquals(storedNamespaces(createCatalogStore(temp.path)), ["", "team"]);
+});
+
+Deno.test({
+  name:
+    "createCatalogStore: a read-only catalog still opens with an earlier namespace's rows",
+  // Windows has no file modes; root writes any file whatever its mode.
+  ignore: Deno.build.os === "windows" || Deno.uid() === 0,
+  fn: () => {
+    using temp = tempRepoDir();
+    const resolver = new DefaultDatastorePathResolver(temp.path, {
+      type: "filesystem",
+      path: join(temp.path, "store"),
+      namespace: "team",
+    });
+    const dbPath = catalogDbPath(temp.path, resolver);
+    seedNamespaces(dbPath, ["", "team"]);
+    Deno.chmodSync(dbPath, 0o444);
+    assertEquals(
+      storedNamespaces(createCatalogStore(temp.path, resolver)),
+      ["", "team"],
+    );
+  },
+});
+
+Deno.test("createCatalogStore: a catalog another process keeps locked still opens, and a later open drops the rows", () => {
+  using temp = tempRepoDir();
+  const resolver = new DefaultDatastorePathResolver(temp.path, {
+    type: "filesystem",
+    path: join(temp.path, "store"),
+    namespace: "team",
+  });
+  const dbPath = catalogDbPath(temp.path, resolver);
+  seedNamespaces(dbPath, ["", "team"]);
+  const refuse = (sql: string) => {
+    const db = new DatabaseSync(dbPath);
+    db.exec(sql);
+    db.close();
+  };
+  // stands in for a held write lock without waiting out BUSY_TIMEOUT_MS
+  refuse(`CREATE TRIGGER locked BEFORE DELETE ON catalog
+          BEGIN SELECT RAISE(ABORT, 'database is locked'); END`);
+  assertEquals(
+    storedNamespaces(createCatalogStore(temp.path, resolver)),
+    ["", "team"],
+  );
+  refuse("DROP TRIGGER locked");
+  assertEquals(
+    storedNamespaces(createCatalogStore(temp.path, resolver)),
+    ["team"],
   );
 });
 
@@ -564,5 +664,55 @@ Deno.test("createRepositoryContext: a repository given its own catalog store syn
     assertStrictEquals(ctx.unifiedDataRepo.writeSync, fullWriteSync);
   } finally {
     catalogStore.close();
+  }
+});
+
+Deno.test("writeCatalogExport: writes landing between pages neither drop a row nor leave the older copy of a replaced one", async () => {
+  const { store, cachePath, cleanup } = setupCatalogExportFixture();
+  let importDir: string | undefined;
+  let imported: CatalogStore | undefined;
+  try {
+    importDir = Deno.makeTempDirSync({ prefix: "swamp-export-import-" });
+    imported = new CatalogStore(join(importDir, "_catalog.db"));
+    const count = ITERATE_PAGE_SIZE + 10;
+    for (let i = 0; i < count; i++) {
+      store.upsert(makeRow({ data_name: `item-${i}`, id: `id-${i}` }));
+    }
+    // the export yields between pages, so in-process writes can land there
+    const iterateNamespace = store.iterateNamespace.bind(store);
+    store.iterateNamespace = function* (namespace) {
+      let read = 0;
+      for (const row of iterateNamespace(namespace)) {
+        yield row;
+        if (++read !== ITERATE_PAGE_SIZE) continue;
+        store.remove("test-ns", "test-model", "model-001", "item-3");
+        store.upsert(makeRow({ data_name: "item-1", id: "id-1", size: 9 }));
+      }
+    };
+
+    await writeCatalogExport(store, cachePath, "test-ns");
+    const exported = JSON.parse(
+      await Deno.readTextFile(
+        join(cachePath, "test-ns", ".catalog-export.json"),
+      ),
+    ) as CatalogRow[];
+
+    const names = new Set(exported.map((row) => row.data_name));
+    for (let i = 0; i < count; i++) {
+      assert(names.has(`item-${i}`), `item-${i} was exported`);
+    }
+    imported.bulkUpsertForeign("test-ns", exported);
+    const item1 = [...imported.iterateNamespace("test-ns")].filter((row) =>
+      row.data_name === "item-1"
+    );
+    assertEquals(item1.map((row) => row.size), [9]);
+  } finally {
+    imported?.close();
+    cleanup();
+    if (importDir !== undefined) {
+      try {
+        Deno.removeSync(importDir, { recursive: true });
+      } catch { /* Windows EBUSY */ }
+    }
   }
 });

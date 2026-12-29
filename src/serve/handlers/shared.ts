@@ -17,11 +17,18 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { actingAgentOf } from "../../domain/agents/running_agents.ts";
+import type { RunningAgents } from "../../domain/agents/running_agents.ts";
 import { isConsentRefusal } from "../../domain/access/grant_based_access_decision_service.ts";
 import type { DelegationStore } from "../delegation_store.ts";
 import type { ContinuedScheduledRuns } from "../continued_scheduled_runs.ts";
 import type { DelegationAuditRecord } from "../delegation_routes.ts";
 import { delegationOfSessionName } from "../delegated_token_auth.ts";
+import {
+  borrowsMemberships,
+  memberMembershipIndexFor,
+  tokenMemberships,
+} from "../member_membership_index.ts";
 import { integrationClient } from "../../domain/access/client.ts";
 import { FAN_OUT_EVENT_KINDS } from "../../domain/workflows/execution_events.ts";
 import {
@@ -40,6 +47,10 @@ import {
   withSpan,
 } from "../../infrastructure/tracing/mod.ts";
 import { gzipSync } from "node:zlib";
+import {
+  currentDiagnosticTally,
+  utf8ByteLength,
+} from "../../domain/diagnostics/diagnostic_phase.ts";
 import {
   FRAME_TOO_LARGE,
   MAX_RPC_FRAME_BYTES,
@@ -70,6 +81,10 @@ import {
   withRunUnknownSteps,
 } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
 import { UserError } from "../../domain/errors.ts";
+import {
+  namesServerPath,
+  replaceServerPaths,
+} from "../../domain/server_path.ts";
 import { secretRefusalCode } from "../../domain/expressions/errors.ts";
 import {
   createLibSwampContext,
@@ -109,9 +124,12 @@ import {
 } from "../../domain/models/control_plane_types.ts";
 import type {
   AccessDecision,
+  AccessDecisionService,
   AccessPrincipal,
   AccessResource,
 } from "../../domain/access/access_decision_service.ts";
+import { adminFallbackDecision } from "../../domain/access/access_decision_service.ts";
+import { isServicePrincipal } from "../../domain/access/service_principal.ts";
 import type { ResourceKind } from "../../domain/access/resource_selector.ts";
 import type { ScheduledExecutionService } from "../../libswamp/workflows/scheduled_execution.ts";
 import type { SwampError } from "../../libswamp/errors.ts";
@@ -138,9 +156,15 @@ import {
 } from "../../infrastructure/persistence/push_paths.ts";
 import type { FollowerGate } from "../follower_requests.ts";
 import type { LeaderLink } from "../leader_link.ts";
-import type { V3CommitFeedSource } from "../../infrastructure/datastore_v3/v3_repo_context.ts";
+import type {
+  V3CommitFeedSource,
+  V3HistoryCompactionPort,
+} from "../../infrastructure/datastore_v3/v3_repo_context.ts";
 import type { LeaderSteppingDown } from "../leader_stepping_down.ts";
+import type { CommitHealthPort } from "../leader_commit_health.ts";
 import type { QuarantineStore } from "../../domain/datastore_v3/quarantine.ts";
+import { isAbsolute, relative, SEPARATOR } from "@std/path";
+import type { ServeConfigFile } from "../serve_config.ts";
 
 const pushLogger = getSwampLogger(["serve", "sync"]);
 const streamLogger = getSwampLogger(["serve", "stream"]);
@@ -199,13 +223,6 @@ export async function pushChangedToRemote(
 
 export const MAX_CLIENT_ERROR_LENGTH = 512;
 
-export const ABSOLUTE_PATH_PATTERN =
-  /(?:^|[\s"'`(])\/(?:opt|home|var|tmp|etc|usr|root|Users|private|proc|sys|mnt|srv|run)\//;
-
-export const WINDOWS_PATH_PATTERN = /[A-Z]:\\/i;
-
-export const SWAMP_INTERNAL_PATH_PATTERN = /\/.swamp\//;
-
 const withheldErrorLogger = getSwampLogger(["serve", "error"]);
 
 /**
@@ -214,11 +231,7 @@ const withheldErrorLogger = getSwampLogger(["serve", "error"]);
  */
 export function sanitizeErrorForClient(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
-  if (
-    ABSOLUTE_PATH_PATTERN.test(raw) ||
-    WINDOWS_PATH_PATTERN.test(raw) ||
-    SWAMP_INTERNAL_PATH_PATTERN.test(raw)
-  ) {
+  if (namesServerPath(raw)) {
     withheldErrorLogger.warn(
       "Error withheld from client ({type}): {message}",
       {
@@ -235,6 +248,16 @@ export function sanitizeErrorForClient(error: unknown): string {
   return raw;
 }
 
+/**
+ * a refusal whose cause the client needs: each server path in it is replaced,
+ * not the whole message
+ */
+export function describeErrorForClient(message: string): string {
+  return sanitizeErrorForClient(
+    replaceServerPaths(message, "<server path>"),
+  );
+}
+
 // Exception class names (e.g. "LockTimeoutError") are safe to surface — they
 // carry no user data or paths, unlike the message which may contain either.
 export function exceptionTypeForClient(error: unknown): string | undefined {
@@ -246,12 +269,6 @@ export function exceptionTypeForClient(error: unknown): string | undefined {
   return undefined;
 }
 
-function isPathLike(value: string): boolean {
-  return ABSOLUTE_PATH_PATTERN.test(value) ||
-    WINDOWS_PATH_PATTERN.test(value) ||
-    SWAMP_INTERNAL_PATH_PATTERN.test(value);
-}
-
 export interface LockTimeoutClientError {
   code: "lock_timeout";
   message: string;
@@ -261,7 +278,7 @@ export interface LockTimeoutClientError {
 export function lockTimeoutErrorForClient(
   error: LockTimeoutError,
 ): LockTimeoutClientError {
-  const safeLockKey = isPathLike(error.lockKey)
+  const safeLockKey = namesServerPath(error.lockKey)
     ? "behavior lock"
     : error.lockKey;
   const message = error.holder
@@ -369,19 +386,31 @@ export interface ConnectionContext {
   /** null outside OAuth mode; absent only in contexts built without serve */
   tokenAdmission?: import("../token_admission.ts").TokenAdmissionChecker | null;
   integrationDirectory?: IntegrationDirectory;
+  /** the lookup the decision service was given, or an ended run would still decide */
+  runningAgents?: RunningAgents;
+  /** absent: no method of a run may act as its caller */
+  runCallerAccess?: import("../run_vault_access_policy.ts").RunCallerAccess;
   delegationDirectory?: DelegationDirectory;
   /** the leader's locked writer of delegation records, for an operator's end */
   delegationStore?: DelegationStore;
   delegationAudit?: (event: DelegationAuditRecord) => void;
   repoDir: string;
+  /** the repo's registered workspace name, read once at start; server.version returns it */
+  workspaceName?: string;
   repoContext: RepositoryContext;
   followerGate?: FollowerGate;
   leaderLink?: LeaderLink;
   feedBarrier?: () => Promise<void>;
   followerCatchUp?: () => Promise<FollowerCatchUp>;
   commitFeed?: V3CommitFeedSource;
+  /** followers subscribed to this leader's commit feed, counted live */
+  peerFeedFollowers?: { count: number };
   steppingDown?: LeaderSteppingDown;
+  /** the leader's: once it cannot commit, the datastore API takes no writes */
+  commitHealth?: CommitHealthPort;
   quarantine?: QuarantineStore;
+  /** the v3 leader's maintenance timer; absent on v2 */
+  v3HistoryCompaction?: V3HistoryCompactionPort;
   explicitLeases?: () => readonly {
     readonly lockKey: string;
     readonly principal: string;
@@ -407,9 +436,9 @@ export interface ConnectionContext {
   runWriteFence?: RunWriteFence;
   /**
    * set only on a v3 datastore while replication is on, so without it nothing
-   * waits
+   * waits; a caller passing deadlineAt is rejected at it rather than waiting on
    */
-  confirmReplicated?: () => Promise<void>;
+  confirmReplicated?: (deadlineAt?: number) => Promise<void>;
   /**
    * read when a write request starts, so one that committed nothing, such as
    * `run doctor` without `--fix`, never waits on other writers' commits
@@ -421,10 +450,20 @@ export interface ConnectionContext {
    */
   holdRepliesUntilCommitted?: boolean;
   workerGateway?: WorkerGateway;
+  /** set only when this serve is a hub; federation.* requests exist only then */
+  federationHub?: import("../federation/federation_hub.ts").FederationHub;
+  /** set only when this serve is a member; federation.link.get exists only then */
+  federationMember?:
+    import("../federation/hub_link_store.ts").FederationMemberLink;
   policySnapshotLoader?: PolicySnapshotLoader;
   authConfig: ServeAuthConfig;
   cancelRegistry?: RunCancelRegistry;
   activeRunRegistry?: import("../active_run_registry.ts").ActiveRunRegistry;
+  /** runs signals may start at once; a default applies when unset */
+  maxConcurrentSignalRuns?: number;
+  /** this process, recorded with each item a signal claims for a run here */
+  signalStartOwner?:
+    import("../../domain/models/worker/orchestrator_owner.ts").OrchestratorOwner;
   handover?: import("../serve_handover.ts").ServeHandover;
   /** scheduled runs serve continued, which hold off their workflows' fires */
   continuedScheduledRuns?: ContinuedScheduledRuns;
@@ -477,11 +516,9 @@ export interface ConnectionContext {
   auditWebSocketSink?: import("../audit_sinks/websocket_sink.ts").WebSocketSink;
   auditNamespace?: string;
   /** from the reload's validated file, or read here when undefined */
-  auditSinkRebuilder?: (
-    config?: import("../serve_config.ts").ServeConfigFile | null,
-  ) => Promise<
-    import("../../domain/serve_audit/audit_sink.ts").AuditSink[]
-  >;
+  auditSinkReloader?: (
+    config?: ServeConfigFile | null,
+  ) => Promise<number>;
   auditVaultService?:
     import("../../domain/vaults/vault_service.ts").VaultService;
   auditHmacConfig?: { vaultName: string; keyName: string };
@@ -552,6 +589,7 @@ const connectionSourceIp = new WeakMap<WebSocket, string>();
 const connectionLoginIdentity = new WeakMap<WebSocket, ActorIdentity>();
 const connectionClient = new WeakMap<WebSocket, string>();
 const connectionDelegation = new WeakMap<WebSocket, string>();
+const connectionAgent = new WeakMap<WebSocket, string>();
 const connectionTokenExpiresAt = new WeakMap<WebSocket, string>();
 const connectionCompression = new WeakMap<WebSocket, ConnectionCompression>();
 const principalSockets = new Map<string, Set<WebSocket>>();
@@ -603,12 +641,18 @@ export function removeConnection(socket: WebSocket): void {
   }
 }
 
+/**
+ * `minted` selects sessions of tokens minted for the member instead of the
+ * member's own, since each set is refreshed from a different source
+ */
 export function updateCollectivesForPrincipal(
   principalId: string,
   collectives: readonly string[],
   groups: readonly string[],
+  minted = false,
 ): void {
   for (const socket of principalSockets.get(principalId) ?? []) {
+    if (socketBorrowsMemberships(socket) !== minted) continue;
     connectionCollectives.set(socket, collectives);
     connectionGroups.set(socket, groups);
   }
@@ -617,6 +661,9 @@ export function updateCollectivesForPrincipal(
   for (const streams of [...tokenStreams.values()]) {
     for (const stream of [...streams]) {
       if (stream.binding.principalId !== principalId) continue;
+      // a membership change closes no worker's socket, so it ends no hold either
+      if (stream.held) continue;
+      if ((stream.binding.borrowed !== undefined) !== minted) continue;
       unregisterStream(stream);
       closeStream(
         stream,
@@ -625,6 +672,56 @@ export function updateCollectivesForPrincipal(
       );
     }
   }
+}
+
+function socketBorrowsMemberships(socket: WebSocket): boolean {
+  const binding = connectionTokens.get(socket);
+  return binding !== undefined &&
+    borrowsMemberships({
+      tokenName: binding.name,
+      principalId: binding.principalId,
+      oauthIdentity: connectionLoginIdentity.get(socket),
+      delegation: connectionDelegation.get(socket),
+    });
+}
+
+export function mintedSessionPrincipals(): Set<string> {
+  const principals = new Set<string>();
+  for (const [principalId, sockets] of principalSockets) {
+    for (const socket of sockets) {
+      if (socketBorrowsMemberships(socket)) principals.add(principalId);
+    }
+  }
+  for (const streams of tokenStreams.values()) {
+    for (const stream of streams) {
+      if (stream.binding.borrowed !== undefined) {
+        principals.add(stream.binding.principalId);
+      }
+    }
+  }
+  return principals;
+}
+
+export function mintedSessionMemberships(
+  principalId: string,
+): { collectives: readonly string[]; groups: readonly string[] }[] {
+  const held = [];
+  for (const socket of principalSockets.get(principalId) ?? []) {
+    if (!socketBorrowsMemberships(socket)) continue;
+    held.push({
+      collectives: connectionCollectives.get(socket) ?? [],
+      groups: connectionGroups.get(socket) ?? [],
+    });
+  }
+  for (const streams of tokenStreams.values()) {
+    for (const stream of streams) {
+      if (
+        stream.binding.principalId === principalId &&
+        stream.binding.borrowed !== undefined
+      ) held.push(stream.binding.borrowed);
+    }
+  }
+  return held;
 }
 
 export function closeConnectionsForPrincipal(principalId: string): void {
@@ -641,18 +738,22 @@ export function closeConnectionsForPrincipal(principalId: string): void {
   }
 }
 
-const connectionTeardowns = new WeakMap<WebSocket, () => void>();
+/** `resumable`: the session may come back for the work a worker holds */
+export type ConnectionTeardown = (resumable?: boolean) => void;
+
+const connectionTeardowns = new WeakMap<WebSocket, ConnectionTeardown>();
 
 export function setConnectionTeardown(
   socket: WebSocket,
-  teardown: () => void,
+  teardown: ConnectionTeardown,
 ): void {
   connectionTeardowns.set(socket, teardown);
 }
 
 /**
  * stop the session's work now: the close event waits for the peer's close
- * handshake, which a peer ignoring the close frame could withhold indefinitely
+ * handshake, which a peer ignoring the close frame could withhold indefinitely.
+ * The work ends for good: only a socket that closes by itself may resume it.
  */
 export function closeSession(
   socket: WebSocket,
@@ -678,6 +779,11 @@ export interface TokenSessionBinding {
 /** required so no stream can forget it and survive a revoke */
 export interface StreamSessionBinding extends TokenSessionBinding {
   readonly client: string | undefined;
+  /** a stream keeps what it opened with, so a change can only end it */
+  readonly borrowed?: {
+    readonly collectives: readonly string[];
+    readonly groups: readonly string[];
+  };
 }
 
 export type TokenSessionTerminationCause =
@@ -755,6 +861,8 @@ export interface StreamSessionHandle {
 interface StreamSession {
   readonly binding: StreamSessionBinding;
   readonly handle: StreamSessionHandle;
+  /** a dropped worker's, not a stream a client opened, so no stream limit counts it */
+  readonly held?: true;
 }
 
 /** the token count spans every mint of the name, so rotating does not reset it */
@@ -763,7 +871,8 @@ export function registerStreamSession(
   handle: StreamSessionHandle,
 ): (() => void) | null {
   let streams = tokenStreams.get(binding.name);
-  if (streams && streams.size >= MAX_STREAM_SESSIONS_PER_TOKEN) return null;
+  const opened = [...(streams ?? [])].filter((stream) => !stream.held).length;
+  if (opened >= MAX_STREAM_SESSIONS_PER_TOKEN) return null;
   if (
     principalStreamCount(binding.principalId) >=
       MAX_STREAM_SESSIONS_PER_PRINCIPAL
@@ -779,11 +888,26 @@ export function registerStreamSession(
   return () => unregisterStream(session);
 }
 
+/**
+ * keeps a dropped worker's session listed while serve holds its dispatches, so
+ * whatever would have closed the socket ends the hold instead
+ */
+export function registerHeldSession(
+  binding: StreamSessionBinding,
+  handle: StreamSessionHandle,
+): () => void {
+  const session: StreamSession = { binding, handle, held: true };
+  const streams = tokenStreams.get(binding.name) ?? new Set();
+  streams.add(session);
+  tokenStreams.set(binding.name, streams);
+  return () => unregisterStream(session);
+}
+
 function principalStreamCount(principalId: string): number {
   let count = 0;
   for (const streams of tokenStreams.values()) {
     for (const stream of streams) {
-      if (stream.binding.principalId === principalId) count++;
+      if (!stream.held && stream.binding.principalId === principalId) count++;
     }
   }
   return count;
@@ -816,6 +940,12 @@ export function setConnectionToken(
     tokenSockets.set(binding.name, sockets);
   }
   sockets.add(socket);
+}
+
+export function getConnectionToken(
+  socket: WebSocket,
+): TokenSessionBinding | undefined {
+  return connectionTokens.get(socket);
 }
 
 export function listTokenSessions(): {
@@ -1081,6 +1211,15 @@ export function getConnectionDelegation(
   return connectionDelegation.get(socket);
 }
 
+/** only the agent runtime sets this: no request, token or header may name an agent */
+export function setConnectionAgent(socket: WebSocket, agent: string): void {
+  connectionAgent.set(socket, agent);
+}
+
+export function getConnectionAgent(socket: WebSocket): string | undefined {
+  return connectionAgent.get(socket);
+}
+
 export function setConnectionTokenExpiresAt(
   socket: WebSocket,
   expiresAt: string | undefined,
@@ -1191,9 +1330,14 @@ export interface AccessCaller {
   readonly client?: string;
   /** set with an integration client; one without it is refused */
   readonly delegation?: string;
+  /** required so a caller built from an agent's connection keeps its ceiling */
+  readonly agent: string | undefined;
 }
 
-type DenialOrigin = Pick<AccessCaller, "sourceIp" | "loginIdentity" | "client">;
+type DenialOrigin = Pick<
+  AccessCaller,
+  "sourceIp" | "loginIdentity" | "client" | "agent"
+>;
 
 export function accessCallerOf(
   socket: WebSocket,
@@ -1207,6 +1351,7 @@ export function accessCallerOf(
     loginIdentity: connectionLoginIdentity.get(socket),
     client: connectionClient.get(socket),
     delegation: connectionDelegation.get(socket),
+    agent: connectionAgent.get(socket),
   };
 }
 
@@ -1250,6 +1395,7 @@ function decideForCaller(
     groups,
     client: caller.client,
     delegation: caller.delegation,
+    agent: caller.agent,
   };
   const decision = every
     ? service.decideAll(accessPrincipal, action, resource.kind)
@@ -1260,14 +1406,8 @@ function decideForCaller(
   }
 
   if (!decision) {
-    const adminDecision = service.decide(
-      accessPrincipal,
-      "admin",
-      { kind: "access", name: "*", fields: {} },
-    );
-    if (adminDecision && adminDecision.effect === "allow") {
-      return { kind: "allowed", decision: adminDecision };
-    }
+    const adminDecision = adminFallbackDecision(service, accessPrincipal);
+    if (adminDecision) return { kind: "allowed", decision: adminDecision };
   }
 
   const consentRequired = !every &&
@@ -1288,6 +1428,7 @@ function decideForCaller(
 export interface DecisionSubject {
   readonly principal: Principal | null;
   readonly token?: TokenSessionBinding;
+  readonly agent?: string;
 }
 
 export function captureDecisionSubject(
@@ -1295,7 +1436,12 @@ export function captureDecisionSubject(
   principal: Principal | null,
 ): DecisionSubject {
   const token = connectionTokens.get(socket);
-  return { principal, ...(token ? { token: { ...token } } : {}) };
+  const agent = connectionAgent.get(socket);
+  return {
+    principal,
+    ...(token ? { token: { ...token } } : {}),
+    ...(agent === undefined ? {} : { agent }),
+  };
 }
 
 /**
@@ -1312,7 +1458,24 @@ export async function decideSubjectAccess(
   const loader = ctx.policySnapshotLoader;
   const principal = subject.principal;
   const token = subject.token;
-  if (!loader || !principal || !token) return false;
+  if (!loader || !principal) return false;
+  // a service principal holds no credential, so only serve itself can name one
+  if (!token && isServicePrincipal(principal)) {
+    return subjectAllowed(
+      loader.decisionService,
+      {
+        principal,
+        collectives: [],
+        groups: [],
+        client: undefined,
+        delegation: undefined,
+        agent: subject.agent,
+      },
+      action,
+      resource,
+    );
+  }
+  if (!token) return false;
   const delegationId = delegationOfSessionName(token.name);
   if (delegationId !== undefined) {
     return decideDelegatedSubject(ctx, delegationId, subject, action, resource);
@@ -1338,15 +1501,33 @@ export async function decideSubjectAccess(
   ) {
     return false;
   }
+  const memberships = await tokenMemberships(
+    record,
+    memberMembershipIndexFor(ctx.repoContext),
+  );
   const subjectPrincipal: AccessPrincipal = {
     principal,
-    collectives: record.collectives,
-    groups: record.groups,
+    collectives: memberships.collectives,
+    groups: memberships.groups,
     client: record.client,
     // a server-token record never carries a delegation
     delegation: undefined,
+    agent: subject.agent,
   };
-  const service = loader.decisionService;
+  return subjectAllowed(
+    loader.decisionService,
+    subjectPrincipal,
+    action,
+    resource,
+  );
+}
+
+function subjectAllowed(
+  service: AccessDecisionService,
+  subjectPrincipal: AccessPrincipal,
+  action: Action,
+  resource: AccessResource,
+): boolean {
   const decision = service.decide(subjectPrincipal, action, resource);
   if (decision) return decision.effect === "allow";
   const adminDecision = service.decide(
@@ -1383,11 +1564,34 @@ function decideDelegatedSubject(
       groups: person.groups,
       client: integrationClient(record.integrationId),
       delegation: delegationId,
+      agent: subject.agent,
     },
     action,
     resource,
   );
   return decision?.effect === "allow";
+}
+
+/**
+ * a host file path as a serve caller sees it: relative to the repo, or
+ * undefined outside it, since even a ../ path shows the host's layout
+ */
+export function servedRepoPath(
+  repoDir: string,
+  path: string,
+): string | undefined {
+  const inRepo = relative(repoDir, path);
+  if (inRepo === "" || isAbsolute(inRepo)) return undefined;
+  if (inRepo === ".." || inRepo.startsWith(`..${SEPARATOR}`)) return undefined;
+  return inRepo;
+}
+
+/**
+ * every apps broker sends this id prefix, and an app cannot choose its id; an
+ * older page's broker passes on whatever payload an app sends
+ */
+export function isAppRequestId(requestId: string): boolean {
+  return requestId.startsWith("app:");
 }
 
 /** answers without replying, for a request that only shapes what it returns */
@@ -1445,6 +1649,24 @@ export interface Retag {
   readonly loaded: Record<string, string>;
   readonly stored: Record<string, string> | null;
   readonly afterTags: Record<string, string>;
+}
+
+/** creating with tags is judged as an edit that adds them to an untagged resource */
+export function creationTagResources(
+  created: AccessResource,
+  tags: Readonly<Record<string, string>>,
+): AccessResource[] {
+  const withTags = (own: Readonly<Record<string, string>>) => ({
+    ...created,
+    fields: { ...created.fields, tags: { ...own } },
+  });
+  return retagResources({
+    prior: withTags,
+    after: withTags(tags),
+    loaded: {},
+    stored: {},
+    afterTags: { ...tags },
+  });
 }
 
 export function retagResources(retag: Retag): AccessResource[] {
@@ -1665,6 +1887,16 @@ export function isCallerAuthorized(
   );
 }
 
+/** audits nothing: for a question whose answer refuses the caller nothing */
+export function callerWouldBeAuthorized(
+  caller: AccessCaller,
+  action: Action,
+  resource: AccessResource,
+  ctx: ConnectionContext,
+): boolean {
+  return decideForCaller(caller, action, resource, ctx).kind === "allowed";
+}
+
 export function isCallerAuthorizedForAll(
   caller: AccessCaller,
   requestId: string,
@@ -1684,14 +1916,30 @@ export function isCallerAuthorizedForAll(
   );
 }
 
-/** decided rather than just refused, so the audit event names the ceiling */
+/**
+ * someone else's ceiling limits this caller: an app's, a delegation's or an
+ * agent's. Such a caller must never be given anything that outlives the ceiling
+ */
+export function isCeilinged(
+  caller: Pick<AccessCaller, "client" | "delegation" | "agent">,
+): boolean {
+  return isIntegrationClient(caller.client) ||
+    caller.delegation !== undefined || caller.agent !== undefined;
+}
+
+/**
+ * a surface no app or agent may use. Decided rather than just refused, so the
+ * audit event names the ceiling
+ */
 export function refuseIntegrationCaller(
   caller: AccessCaller,
   requestId: string,
   surface: string,
   ctx: ConnectionContext,
 ): boolean {
-  if (!isIntegrationClient(caller.client)) return false;
+  if (!isIntegrationClient(caller.client) && caller.agent === undefined) {
+    return false;
+  }
   isCallerAuthorized(
     caller,
     requestId,
@@ -1877,6 +2125,7 @@ function emitDenialFrom(
       origin.loginIdentity,
     ),
     client: origin.client,
+    ...(origin.agent === undefined ? {} : actingAgentOf(origin.agent)),
     sourceIp: origin.sourceIp,
     requestId,
     detail,
@@ -1993,6 +2242,7 @@ export function callerResourceDecider(
     groups: [...caller.groups],
     client: caller.client,
     delegation: caller.delegation,
+    agent: caller.agent,
   };
   const adminDecision = service.decide(
     accessPrincipal,
@@ -2095,6 +2345,7 @@ export function authorizeAnyOrReject(
     groups,
     client: connectionClient.get(socket),
     delegation: connectionDelegation.get(socket),
+    agent: connectionAgent.get(socket),
   };
 
   if (
@@ -2182,6 +2433,7 @@ function accessPrincipalOf(
     groups: [...caller.groups],
     client: caller.client,
     delegation: caller.delegation,
+    agent: caller.agent,
   };
 }
 
@@ -2250,6 +2502,8 @@ function decideVaultRequest(
     )
   ) {
     if (sameResource(resource, request.existing)) continue;
+    // no ceiling can name a vault, so an integration meets a deny here that
+    // keeps a data ceiling, which the existing check honours, from admitting it
     const decision = service.decide(accessPrincipal, request.action, resource);
     if (decision && decision.effect === "deny") {
       denied ??= {
@@ -2431,13 +2685,25 @@ export function sendTraced(
   socket: WebSocket,
   message: ServerMessage,
 ): Promise<void> {
-  return withSpan("swamp.serve.response.send", {}, () => {
-    send(socket, message);
+  return withSpan("swamp.serve.response.send", {}, (span) => {
+    const json = deliver(socket, message);
+    // the serialized size, recorded even for a frame the socket then refuses
+    if (json !== undefined && span.isRecording()) {
+      span.setAttribute("swamp.serve.response.bytes", utf8ByteLength(json));
+    }
     return Promise.resolve();
   });
 }
 
 export function send(socket: WebSocket, message: ServerMessage): void {
+  deliver(socket, message);
+}
+
+/** the frame's JSON; undefined when held or already answered by an error */
+function deliver(
+  socket: WebSocket,
+  message: ServerMessage,
+): string | undefined {
   const held = heldReplies.get(socket)?.get(message.id);
   if (message.type === "event") {
     // a run's outcome, and what follows it, waits for the commit with the
@@ -2448,18 +2714,18 @@ export function send(socket: WebSocket, message: ServerMessage): void {
     ) {
       held.outcome = true;
       held.replies.push(message);
-      return;
+      return undefined;
     }
   } else {
-    if (held !== undefined) {
+    if (held !== undefined && !STREAMED_PARTS.has(message.type)) {
       held.replies.push(message);
-      return;
+      return undefined;
     }
     // a request already answered by an error: its handler's own reply would
     // contradict it
-    if (answeredByError.get(socket)?.has(message.id)) return;
+    if (answeredByError.get(socket)?.has(message.id)) return undefined;
   }
-  sendNow(socket, message);
+  return sendNow(socket, message);
 }
 
 const OUTCOME_EVENT_KINDS: ReadonlySet<string> = new Set([
@@ -2468,12 +2734,18 @@ const OUTCOME_EVENT_KINDS: ReadonlySet<string> = new Set([
   "suspended",
 ]);
 
-function sendNow(socket: WebSocket, message: ServerMessage): void {
-  sendSerialized(socket, JSON.stringify(message), {
-    type: message.type,
-    id: message.id,
-    ...(message.type === "event" && { eventKind: message.event.kind }),
-  });
+// outside a diagnostic phase the tally is silent
+function sendNow(socket: WebSocket, message: ServerMessage): string {
+  const tally = currentDiagnosticTally();
+  const json = tally.measureSync("serialize", () => JSON.stringify(message));
+  if (tally.recording) tally.add("reply_bytes", utf8ByteLength(json));
+  tally.measureSync("send", () =>
+    sendSerialized(socket, json, {
+      type: message.type,
+      id: message.id,
+      ...(message.type === "event" && { eventKind: message.event.kind }),
+    }));
+  return json;
 }
 
 /** what a refused oversize frame is reported as; never its payload */
@@ -2566,6 +2838,9 @@ interface HeldReplies {
 }
 
 const heldReplies = new WeakMap<WebSocket, Map<string, HeldReplies>>();
+
+/** progress parts stream past the hold; only the final reply waits for it */
+const STREAMED_PARTS: ReadonlySet<string> = new Set(["workflow.delete.part"]);
 
 const answeredByError = new WeakMap<WebSocket, Set<string>>();
 

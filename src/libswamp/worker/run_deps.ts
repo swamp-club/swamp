@@ -86,8 +86,8 @@ export async function createWorkerModelRunDeps(
         },
       );
     },
-    loadEvaluatedDefinition: (type, name) =>
-      repoContext.evaluatedDefinitionRepo.findByNameWithProvenance(type, name),
+    loadEvaluatedDefinition: (type, name, id) =>
+      repoContext.evaluatedDefinitionRepo.findForReplay(type, name, id),
     saveEvaluatedDefinition: (
       type,
       definition,
@@ -143,7 +143,7 @@ export async function createWorkerModelRunDeps(
         runId,
       };
     },
-    createAndSaveDefinition: async (type, definition) => {
+    createAndSaveDefinition: async (type, definition, creates) => {
       const autoDefRepo = new YamlDefinitionRepository(
         repoDir,
         undefined,
@@ -151,7 +151,9 @@ export async function createWorkerModelRunDeps(
         false,
         repoContext.markDirty,
       );
-      await autoDefRepo.save(type, definition);
+      await (creates
+        ? autoDefRepo.saveCreated(type, definition)
+        : autoDefRepo.save(type, definition));
     },
     getDefinitionPath: (type, id) => {
       return join(

@@ -24,6 +24,7 @@ import {
   MAX_PARTITION_KEY_LENGTH,
   PartitionKey,
   partitionOf,
+  SHARED_KEY_PARTITION_RANGE,
 } from "./partition_key.ts";
 
 const ID = "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b";
@@ -222,4 +223,23 @@ Deno.test("partitionOf: lowercases ids, so letter case never splits an aggregate
 Deno.test("PartitionKey.parse: rejects an uppercase id", () => {
   assertThrows(() => PartitionKey.parse(`definition--${ID.toUpperCase()}`));
   assertThrows(() => PartitionKey.parse(`run--${ID}--${RUN.toUpperCase()}`));
+});
+
+Deno.test("SHARED_KEY_PARTITION_RANGE: holds every config, lockfile and definition partition, and no model's or run's", () => {
+  const { from, to } = SHARED_KEY_PARTITION_RANGE;
+  const shared = (identity: AggregateIdentity) => {
+    const key = partitionOf(identity).toString();
+    return key >= from && key < to;
+  };
+  for (const definitionKind of ["model", "workflow", "vault"] as const) {
+    for (const name of ["a", "~z", "é"]) {
+      assert(shared({ kind: "config", definitionKind, name }));
+    }
+  }
+  assert(shared({ kind: "lockfile" }));
+  assert(shared({ kind: "definition", id: ID }));
+  assert(!shared({ kind: "run", workflowId: ID, runId: RUN }));
+  for (const type of ["a/b", "config/x", "zz/y"]) {
+    assert(!shared({ kind: "model", type: ModelType.create(type), id: ID }));
+  }
 });

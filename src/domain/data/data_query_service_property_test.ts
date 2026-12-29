@@ -138,6 +138,145 @@ Deno.test("property: upsertNewVersion in any promotion order matches computeLate
   }
 });
 
+function pinnedSpecVersions(
+  store: CatalogStore,
+  dir: string,
+  specName: string,
+  latestPerStep: boolean,
+): number[] {
+  const service = new DataQueryService(
+    store,
+    new FileSystemUnifiedDataRepository(dir, undefined, store),
+  );
+  return (service.querySync(`specName == ${JSON.stringify(specName)}`, {
+    select: "version",
+    latestPerStep,
+  }) as number[]).sort((a, b) => a - b);
+}
+
+function flaggedVersions(
+  rows: CatalogRow[],
+  flag: "is_latest" | "is_step_latest",
+  specName: string,
+): number[] {
+  return rows
+    .filter((r) => r[flag] === 1 && r.spec_name === specName)
+    .map((r) => r.version)
+    .sort((a, b) => a - b);
+}
+
+Deno.test("property: on a name whose versions share one spec, a pinned spec reads the rows the latest flags mark", () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-spec-latest-property-" });
+  try {
+    fc.assert(
+      fc.property(arbWritesInOrder, ([steps, order]) => {
+        const store = new CatalogStore(
+          join(dir, `${crypto.randomUUID()}.db`),
+        );
+        try {
+          store.markPopulated();
+          for (const version of order) {
+            store.upsertNewVersion(makeRow(version, steps[version - 1]));
+          }
+          const rows = [...store.iterate()];
+          assertEquals(
+            pinnedSpecVersions(store, dir, "result", false),
+            flaggedVersions(rows, "is_latest", "result"),
+          );
+          assertEquals(
+            pinnedSpecVersions(store, dir, "result", true),
+            flaggedVersions(rows, "is_step_latest", "result"),
+          );
+        } finally {
+          store.close();
+        }
+      }),
+    );
+  } finally {
+    try {
+      Deno.removeSync(dir, { recursive: true });
+    } catch {
+      // Windows can report EBUSY before SQLite handles are released.
+    }
+  }
+});
+
+const SPECS = ["a", "b", "c"] as const;
+
+const arbSpecWrites = fc.array(
+  fc.record({
+    step: fc.constantFrom("", "s1", "s2"),
+    spec: fc.constantFrom(...SPECS),
+    deleted: fc.oneof(
+      { weight: 4, arbitrary: fc.constant(false) },
+      { weight: 1, arbitrary: fc.constant(true) },
+    ),
+  }),
+  { minLength: 1, maxLength: 10 },
+);
+
+Deno.test("property: a pinned spec reads the rows the latest flags would mark if each spec were its own name, less a marker a later spec replaced, and never fewer than they mark now", () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-spec-latest-property-" });
+  try {
+    fc.assert(
+      fc.property(arbSpecWrites, (writes) => {
+        const store = new CatalogStore(
+          join(dir, `${crypto.randomUUID()}.db`),
+        );
+        try {
+          store.markPopulated();
+          const written = writes.map((write, i) => ({
+            ...makeRow(i + 1, write.step),
+            spec_name: write.spec,
+            lifecycle: write.deleted ? "deleted" : "active",
+          }));
+          for (const row of written) store.upsertNewVersion({ ...row });
+          const stored = [...store.iterate()];
+
+          for (const spec of SPECS) {
+            // a deletion marker ends the history of every spec of its name
+            const alone = written
+              .filter((r) => r.spec_name === spec || r.lifecycle === "deleted")
+              .map((r) => ({ ...r }));
+            computeLatestFlags(alone);
+            // a marker a later write of another spec replaced ends, not matches
+            const replacedMarker = (
+              flag: "is_latest" | "is_step_latest",
+              version: number,
+            ) => {
+              const row = stored.find((r) => r.version === version)!;
+              return row.lifecycle === "deleted" && row[flag] !== 1;
+            };
+            const expected = (flag: "is_latest" | "is_step_latest") =>
+              flaggedVersions(alone, flag, spec).filter((v) =>
+                !replacedMarker(flag, v)
+              );
+
+            const latest = pinnedSpecVersions(store, dir, spec, false);
+            const perStep = pinnedSpecVersions(store, dir, spec, true);
+            assertEquals(latest, expected("is_latest"));
+            assertEquals(perStep, expected("is_step_latest"));
+            for (const v of flaggedVersions(stored, "is_latest", spec)) {
+              assert(latest.includes(v), `latest lost v${v} of ${spec}`);
+            }
+            for (const v of flaggedVersions(stored, "is_step_latest", spec)) {
+              assert(perStep.includes(v), `per step lost v${v} of ${spec}`);
+            }
+          }
+        } finally {
+          store.close();
+        }
+      }),
+    );
+  } finally {
+    try {
+      Deno.removeSync(dir, { recursive: true });
+    } catch {
+      // Windows can report EBUSY before SQLite handles are released.
+    }
+  }
+});
+
 const arbPromotionsAndRemovals = arbStepNames.chain((steps) =>
   fc.tuple(
     fc.constant(steps),
@@ -534,6 +673,162 @@ Deno.test("property: keyset pages of a sorted query concatenate to the whole sor
             paged.length,
             items.filter((item) => !item.hidden).length,
           );
+        } finally {
+          catalog.close();
+        }
+      },
+    ),
+    { numRuns: 60 },
+  );
+});
+
+Deno.test("property: run, job, step, history name and version pushdown returns the rows CEL evaluation does (swamp-club#5547)", () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-query-run-prop-" });
+  using _cleanup = {
+    [Symbol.dispose]() {
+      try {
+        Deno.removeSync(dir, { recursive: true });
+      } catch (error) {
+        // Windows refuses while V8 still holds the SQLite handle.
+        if (Deno.build.os !== "windows") throw error;
+      }
+    },
+  };
+  const arbRunValue = fc.constantFrom("", "r1", "r2");
+  const arbConjunct = fc.oneof(
+    arbRunValue.map((v) => `workflowRunId == ${JSON.stringify(v)}`),
+    fc.constantFrom("", "j1", "j2").map((v) =>
+      `jobName == ${JSON.stringify(v)}`
+    ),
+    fc.constantFrom("", "s1", "s2").map((v) =>
+      `stepName == ${JSON.stringify(v)}`
+    ),
+    fc.constantFrom("log", "out", "none").map((v) =>
+      `name == ${JSON.stringify(v)}`
+    ),
+    fc.integer({ min: 0, max: 4 }).map((v) => `version == ${v}`),
+    fc.constant("isLatest == false"),
+  );
+  fc.assert(
+    fc.property(
+      fc.array(
+        fc.record({
+          run: arbRunValue,
+          job: fc.constantFrom("", "j1", "j2"),
+          step: fc.constantFrom("", "s1", "s2"),
+          name: fc.constantFrom("log", "out"),
+          version: fc.integer({ min: 1, max: 4 }),
+          latest: fc.boolean(),
+        }),
+        { maxLength: 20 },
+      ),
+      fc.array(arbConjunct, { minLength: 1, maxLength: 4 }),
+      (rows, conjuncts) => {
+        const catalog = new CatalogStore(
+          join(dir, `${crypto.randomUUID()}.db`),
+        );
+        try {
+          catalog.markPopulated();
+          rows.forEach((row, i) => {
+            catalog.upsert({
+              ...makeRow(row.version, row.step),
+              is_latest: row.latest ? 1 : 0,
+              is_step_latest: row.latest ? 1 : 0,
+              model_id: `m${i}`,
+              data_name: row.name,
+              id: crypto.randomUUID(),
+              workflow_run_id: row.run,
+              job_name: row.job,
+            });
+          });
+          const service = new DataQueryService(
+            catalog,
+            new FileSystemUnifiedDataRepository(dir, undefined, catalog),
+          );
+          const keys = (predicate: string) =>
+            (service.querySync(predicate, { select: "modelId" }) as string[])
+              .sort();
+          const pushed = conjuncts.join(" && ");
+          // `|| false` keeps each conjunct out of the pushdown
+          const unpushed = conjuncts.map((c) => `(${c} || false)`).join(" && ");
+          assertEquals(keys(pushed), keys(unpushed), pushed);
+        } finally {
+          catalog.close();
+        }
+      },
+    ),
+  );
+});
+
+Deno.test("property: an async query that yields after every row returns what querySync does", async () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-query-yield-prop-" });
+  using _cleanup = {
+    [Symbol.dispose]() {
+      try {
+        Deno.removeSync(dir, { recursive: true });
+      } catch (error) {
+        // Windows refuses while V8 still holds the SQLite handle.
+        if (Deno.build.os !== "windows") throw error;
+      }
+    },
+  };
+  const arbConjunct = fc.oneof(
+    fc.constantFrom("", "r1", "r2").map((v) =>
+      `workflowRunId == ${JSON.stringify(v)}`
+    ),
+    fc.constantFrom("log", "out").map((v) => `name == ${JSON.stringify(v)}`),
+    fc.integer({ min: 0, max: 4 }).map((v) => `version >= ${v}`),
+    fc.constantFrom("j1", "j2").map((v) =>
+      `(jobName == ${JSON.stringify(v)} || stepName == "s1")`
+    ),
+    fc.constant("isLatest == false"),
+  );
+  await fc.assert(
+    fc.asyncProperty(
+      fc.array(
+        fc.record({
+          run: fc.constantFrom("", "r1", "r2"),
+          job: fc.constantFrom("", "j1", "j2"),
+          step: fc.constantFrom("", "s1", "s2"),
+          name: fc.constantFrom("log", "out"),
+          version: fc.integer({ min: 1, max: 4 }),
+          latest: fc.boolean(),
+        }),
+        { maxLength: 20 },
+      ),
+      fc.array(arbConjunct, { minLength: 1, maxLength: 3 }),
+      fc.option(fc.integer({ min: 1, max: 5 }), { nil: undefined }),
+      async (rows, conjuncts, limit) => {
+        const catalog = new CatalogStore(
+          join(dir, `${crypto.randomUUID()}.db`),
+        );
+        try {
+          catalog.markPopulated();
+          rows.forEach((row, i) => {
+            catalog.upsert({
+              ...makeRow(row.version, row.step),
+              is_latest: row.latest ? 1 : 0,
+              is_step_latest: row.latest ? 1 : 0,
+              model_id: `m${i}`,
+              data_name: row.name,
+              id: crypto.randomUUID(),
+              workflow_run_id: row.run,
+              job_name: row.job,
+            });
+          });
+          const service = new DataQueryService(
+            catalog,
+            new FileSystemUnifiedDataRepository(dir, undefined, catalog),
+            { matchSliceMs: 0 },
+          );
+          const predicate = conjuncts.join(" && ");
+          const options = { select: "modelId", limit };
+          assertEquals(
+            await service.query(predicate, options),
+            service.querySync(predicate, options),
+            predicate,
+          );
+          assertEquals(catalog.snapshotConnections.open, 0);
         } finally {
           catalog.close();
         }

@@ -25,6 +25,12 @@ import {
   type WhoamiOrganization,
 } from "./swamp_club_client.ts";
 import { UserError } from "../../domain/errors.ts";
+import { REDIRECT_REFUSED_CODE } from "./refused_redirect.ts";
+import {
+  configure,
+  type LogRecord,
+  reset as resetLogging,
+} from "@logtape/logtape";
 
 function startMockServer(
   handler: (req: Request) => Response | Promise<Response>,
@@ -157,6 +163,69 @@ Deno.test("SwampClubClient - signIn throws UserError on 401", async () => {
       UserError,
       "Invalid username/email or password",
     );
+  } finally {
+    await mock.shutdown();
+  }
+});
+
+for (
+  const [label, body] of [
+    ["bare", { twoFactorRedirect: true }],
+    ["with methods", { twoFactorRedirect: true, twoFactorMethods: ["totp"] }],
+  ] as const
+) {
+  Deno.test(`SwampClubClient - signIn refuses a two-factor challenge (${label}) with guidance`, async () => {
+    const mock = startMockServer((_req) => Response.json(body));
+    try {
+      const client = new SwampClubClient(`http://localhost:${mock.port}`);
+      const err = await assertRejects(
+        () => client.signIn("alice", "pw"),
+        UserError,
+        "two-factor authentication on",
+      );
+      assertStringIncludes(err.message, "browser");
+      assertStringIncludes(err.message, "SWAMP_API_KEY");
+    } finally {
+      await mock.shutdown();
+    }
+  });
+}
+
+for (
+  const [label, body] of [
+    ["no token", { user: { username: "alice" }, secret: "s3cr3t-body" }],
+    ["an empty token", { token: "", user: {}, secret: "s3cr3t-body" }],
+    ["no user", { token: "t", secret: "s3cr3t-body" }],
+    ["not JSON", "s3cr3t-body"],
+  ] as const
+) {
+  Deno.test(`SwampClubClient - signIn refuses a 200 with ${label} without echoing the body`, async () => {
+    const mock = startMockServer((_req) =>
+      typeof body === "string" ? new Response(body) : Response.json(body)
+    );
+    try {
+      const client = new SwampClubClient(`http://localhost:${mock.port}`);
+      const err = await assertRejects(
+        () => client.signIn("alice", "pw"),
+        UserError,
+        "Sign-in failed (HTTP 200)",
+      );
+      assertEquals(err.message.includes("s3cr3t-body"), false);
+    } finally {
+      await mock.shutdown();
+    }
+  });
+}
+
+Deno.test("SwampClubClient - signIn accepts a session whose user has no username", async () => {
+  const mock = startMockServer((_req) =>
+    Response.json({ token: "session-token-abc", user: { id: "u1" } })
+  );
+  try {
+    const client = new SwampClubClient(`http://localhost:${mock.port}`);
+    const result = await client.signIn("alice@example.com", "pw");
+    assertEquals(result.token, "session-token-abc");
+    assertEquals(result.user.username, undefined);
   } finally {
     await mock.shutdown();
   }
@@ -348,37 +417,78 @@ Deno.test("SwampClubClient - updateIssueStatus sends PATCH with status", async (
   }
 });
 
-Deno.test("SwampClubClient - updateIssueStatus throws on 404", async () => {
-  const mock = startMockServer((_req) =>
-    new Response("Not found", { status: 404 })
-  );
-  try {
-    const client = new SwampClubClient(`http://localhost:${mock.port}`);
-    await assertRejects(
-      () => client.updateIssueStatus("key", 999, "closed"),
-      UserError,
-      "Issue #999 not found",
-    );
-  } finally {
-    await mock.shutdown();
-  }
-});
+const STATUS_REFUSALS: {
+  httpStatus: number;
+  body: string;
+  status: "closed" | "open";
+  code: string;
+  message: string;
+}[] = [
+  {
+    httpStatus: 401,
+    body: '{"error":"Unauthorized"}',
+    status: "closed",
+    code: "invalid_api_key",
+    message: "no longer valid",
+  },
+  {
+    httpStatus: 403,
+    body: '{"error":"Forbidden"}',
+    status: "closed",
+    code: "forbidden",
+    message: "only its author or a Lab admin",
+  },
+  {
+    httpStatus: 404,
+    body: '{"error":"Issue not found"}',
+    status: "closed",
+    code: "not_found",
+    message: "Issue #42 not found",
+  },
+  {
+    httpStatus: 422,
+    body: '{"error":"Cannot close issue in terminal status \\"shipped\\"."}',
+    status: "closed",
+    code: "invalid_transition",
+    message:
+      'Issue #42 cannot be closed: Cannot close issue in terminal status "shipped".',
+  },
+  {
+    httpStatus: 422,
+    body:
+      '{"error":"Cannot reopen issue in status \\"open\\". Expected \\"closed\\"."}',
+    status: "open",
+    code: "invalid_transition",
+    message: "Issue #42 cannot be reopened:",
+  },
+  {
+    httpStatus: 500,
+    body: "upstream exploded",
+    status: "open",
+    code: "status_change_failed",
+    message: "(HTTP 500): upstream exploded",
+  },
+];
 
-Deno.test("SwampClubClient - updateIssueStatus throws on failure", async () => {
-  const mock = startMockServer((_req) =>
-    new Response("Forbidden", { status: 403 })
-  );
-  try {
-    const client = new SwampClubClient(`http://localhost:${mock.port}`);
-    await assertRejects(
-      () => client.updateIssueStatus("key", 42, "open"),
-      UserError,
-      "Failed to update issue #42 status",
+for (const refusal of STATUS_REFUSALS) {
+  Deno.test(`SwampClubClient - updateIssueStatus to ${refusal.status} answers HTTP ${refusal.httpStatus} with code ${refusal.code}`, async () => {
+    const mock = startMockServer((_req) =>
+      new Response(refusal.body, { status: refusal.httpStatus })
     );
-  } finally {
-    await mock.shutdown();
-  }
-});
+    try {
+      const client = new SwampClubClient(`http://localhost:${mock.port}`);
+      const error = await assertRejects(
+        () => client.updateIssueStatus("key", 42, refusal.status),
+        UserError,
+      );
+      assertEquals(error.code, refusal.code);
+      assertStringIncludes(error.message, refusal.message);
+      assertEquals(error.message.includes('{"error"'), false);
+    } finally {
+      await mock.shutdown();
+    }
+  });
+}
 
 Deno.test("SwampClubClient - updateIssue sends PATCH with title and body", async () => {
   let capturedMethod = "";
@@ -2031,6 +2141,363 @@ Deno.test("SwampClubClient - verifyIdentity still asks once, so the auth gate st
     });
     await client.verifyIdentity("key", AbortSignal.timeout(5000));
     assertEquals(requests, 1);
+  } finally {
+    await mock.shutdown();
+  }
+});
+
+const inboxFixture = JSON.parse(
+  await Deno.readTextFile(
+    new URL("./inbox_responses.fixture.json", import.meta.url),
+  ),
+);
+
+interface IdempotentRead {
+  name: string;
+  path: string;
+  body: unknown;
+  call: (client: SwampClubClient, signal?: AbortSignal) => Promise<unknown>;
+}
+
+// retrying reads other than whoami, which has its own tests; one moved back to single-attempt fetch fails these
+const IDEMPOTENT_READS: IdempotentRead[] = [
+  {
+    name: "fetchIssue",
+    path: "/api/v1/lab/issues/7",
+    body: { issue: { number: 7 }, comments: [] },
+    call: (client) => client.fetchIssue("key", 7),
+  },
+  {
+    name: "searchIssues",
+    path: "/api/v1/lab/issues",
+    body: { issues: [], total: 0 },
+    call: (client) => client.searchIssues("key", { q: "x" }),
+  },
+  {
+    name: "fetchGenesisPass",
+    path: "/api/u/someone/genesis",
+    body: {},
+    call: (client, signal) => client.fetchGenesisPass("someone", signal),
+  },
+  {
+    name: "fetchGhostGenesisPass",
+    path: "/api/quest/genesis/ghost",
+    body: {},
+    call: (client, signal) => client.fetchGhostGenesisPass(signal),
+  },
+  {
+    name: "listCollectiveTokens",
+    path: "/api/v1/collectives/acme/api-tokens",
+    body: { tokens: [] },
+    call: (client, signal) =>
+      client.listCollectiveTokens("key", "acme", signal),
+  },
+  {
+    name: "listInboxMessages",
+    path: "/api/inbox/messages",
+    body: inboxFixture.messagesPage,
+    call: (client, signal) => client.listInboxMessages("key", {}, signal),
+  },
+  {
+    name: "getInboxMessage",
+    path: `/api/inbox/messages/${inboxFixture.message.id}`,
+    body: inboxFixture.message,
+    call: (client, signal) =>
+      client.getInboxMessage("key", inboxFixture.message.id, signal),
+  },
+];
+
+// the last step repeats once the script runs out
+function readScript(read: IdempotentRead, script: (number | "timeout")[]) {
+  const calls: URL[] = [];
+  const fetch = (url: string | URL, _init?: RequestInit) => {
+    calls.push(new URL(String(url)));
+    const next = script[Math.min(calls.length - 1, script.length - 1)];
+    if (next === "timeout") {
+      return Promise.reject(
+        new DOMException("The operation timed out.", "TimeoutError"),
+      );
+    }
+    return Promise.resolve(
+      next === 200
+        ? Response.json(read.body)
+        : Response.json({ error: "busy" }, { status: next }),
+    );
+  };
+  return { calls, fetch };
+}
+
+for (const read of IDEMPOTENT_READS) {
+  Deno.test(`SwampClubClient - ${read.name} retries a 503 and returns the answer`, async () => {
+    const { calls, fetch } = readScript(read, [503, 200]);
+    const client = new SwampClubClient("http://club.test", {}, {
+      sleep: noSleep,
+      fetch,
+    });
+    await read.call(client);
+    assertEquals(calls.length, 2);
+    assertEquals(calls[1].pathname, read.path);
+  });
+
+  Deno.test(`SwampClubClient - ${read.name} retries an attempt that timed out`, async () => {
+    const { calls, fetch } = readScript(read, ["timeout", 200]);
+    const client = new SwampClubClient("http://club.test", {}, {
+      sleep: noSleep,
+      fetch,
+    });
+    await read.call(client);
+    assertEquals(calls.length, 2);
+  });
+
+  for (const status of [401, 403, 404]) {
+    Deno.test(`SwampClubClient - ${read.name} does not retry an HTTP ${status}`, async () => {
+      const { calls, fetch } = readScript(read, [status, 200]);
+      const client = new SwampClubClient("http://club.test", {}, {
+        sleep: noSleep,
+        fetch,
+      });
+      await assertRejects(() => read.call(client), UserError);
+      assertEquals(calls.length, 1);
+    });
+  }
+
+  Deno.test(`SwampClubClient - ${read.name} stops retrying when the caller aborts`, async () => {
+    const controller = new AbortController();
+    const { calls, fetch } = readScript(read, [503]);
+    const client = new SwampClubClient("http://club.test", {}, {
+      sleep: () => {
+        controller.abort(new DOMException("stop", "AbortError"));
+        return Promise.reject(controller.signal.reason);
+      },
+      fetch,
+    });
+    // fetchIssue and searchIssues take no signal; an aborted wait still ends them
+    await assertRejects(() => read.call(client, controller.signal));
+    assertEquals(calls.length, 1);
+  });
+}
+
+Deno.test("SwampClubClient - fetchIssue that stays unavailable keeps its message and names the attempts", async () => {
+  const read = IDEMPOTENT_READS[0];
+  const { calls, fetch } = readScript(read, [504]);
+  const client = new SwampClubClient("http://club.test", {}, {
+    sleep: noSleep,
+    fetch,
+  });
+  const error = await assertRejects(
+    () => read.call(client),
+    UserError,
+    "Failed to fetch issue #7 (HTTP 504) after 6 attempts over ",
+  );
+  assertEquals(calls.length, 6);
+  assertStringIncludes(error.message, ': {"error":"busy"}');
+});
+
+Deno.test("SwampClubClient - getInboxMessage that stays unavailable keeps its message and names the attempts", async () => {
+  const read = IDEMPOTENT_READS[6];
+  const { fetch } = readScript(read, [503]);
+  const client = new SwampClubClient("http://club.test", {}, {
+    sleep: noSleep,
+    fetch,
+  });
+  const error = await assertRejects(
+    () => read.call(client),
+    UserError,
+    `Failed to fetch message ${inboxFixture.message.id} (HTTP 503) after 6 attempts over `,
+  );
+  assertStringIncludes(error.message, ": busy");
+});
+
+Deno.test("SwampClubClient - searchIssues' retry warning leaves out the query string", async () => {
+  const records: LogRecord[] = [];
+  await configure({
+    sinks: { capture: (record: LogRecord) => records.push(record) },
+    loggers: [
+      {
+        category: ["swamp", "http", "retry"],
+        lowestLevel: "warning",
+        sinks: ["capture"],
+      },
+      { category: ["logtape", "meta"], lowestLevel: "error", sinks: [] },
+    ],
+    reset: true,
+  });
+  try {
+    const { fetch } = readScript(IDEMPOTENT_READS[1], [503, 200]);
+    const client = new SwampClubClient("http://club.test", {}, {
+      sleep: noSleep,
+      fetch,
+    });
+    await client.searchIssues("key", { q: "secret-term" });
+  } finally {
+    await resetLogging();
+  }
+  assertEquals(records.length, 1);
+  const line = records[0].message.join("");
+  assertStringIncludes(line, "GET http://club.test/api/v1/lab/issues ");
+  assertEquals(line.includes("secret-term"), false);
+});
+
+Deno.test("SwampClubClient - a write is not retried on a 503", async () => {
+  let calls = 0;
+  const client = new SwampClubClient("http://club.test", {}, {
+    sleep: noSleep,
+    fetch: () => {
+      calls++;
+      return Promise.resolve(
+        Response.json({ error: "busy" }, { status: 503 }),
+      );
+    },
+  });
+  await assertRejects(
+    () => client.markInboxRead("key", [inboxFixture.message.id]),
+    UserError,
+  );
+  assertEquals(calls, 1);
+});
+
+/** swamp-club answering every request with a redirect to a second server */
+function redirectingClub(status = 302) {
+  const elsewhere: Array<{ apiKey: string | null; body: string }> = [];
+  const target = startMockServer(async (req) => {
+    elsewhere.push({
+      apiKey: req.headers.get("x-api-key"),
+      body: await req.text(),
+    });
+    return Response.json({ authenticated: true });
+  });
+  const club = startMockServer(async (req) => {
+    await req.body?.cancel();
+    const url = new URL(req.url);
+    return new Response(null, {
+      status,
+      headers: { location: `http://localhost:${target.port}${url.pathname}` },
+    });
+  });
+  return {
+    client: new SwampClubClient(`http://localhost:${club.port}`, {}, {
+      sleep: () => Promise.resolve(),
+    }),
+    elsewhere,
+    async [Symbol.asyncDispose]() {
+      await club.shutdown();
+      await target.shutdown();
+    },
+  };
+}
+
+Deno.test("SwampClubClient: signIn refuses a redirect and the password never reaches its target", async () => {
+  await using club = redirectingClub(307);
+  const err = await assertRejects(
+    () => club.client.signIn("testuser", "password-canary"),
+    UserError,
+  );
+  assertEquals(err.code, REDIRECT_REFUSED_CODE);
+  assertStringIncludes(
+    err.message,
+    "answered POST /api/auth/sign-in/username with a redirect (HTTP 307)",
+  );
+  assertEquals(club.elsewhere, []);
+});
+
+Deno.test("SwampClubClient: a retried read refuses a redirect, with or without a key", async () => {
+  for (const apiKey of ["swamp_key-canary", undefined]) {
+    await using club = redirectingClub();
+    const err = await assertRejects(
+      () => club.client.fetchIssue(apiKey, 42),
+      UserError,
+    );
+    assertEquals(err.code, REDIRECT_REFUSED_CODE, String(apiKey));
+    assertEquals(club.elsewhere, [], String(apiKey));
+  }
+});
+
+Deno.test("SwampClubClient.verifyIdentity: a redirect is refused, never rejected, and not followed", async () => {
+  await using club = redirectingClub();
+  const result = await club.client.verifyIdentity(
+    "swamp_key-canary",
+    AbortSignal.timeout(5_000),
+  );
+  assertEquals(result.outcome, { kind: "refused", status: 302 });
+  assertEquals(club.elsewhere, []);
+});
+
+Deno.test("SwampClubClient.inboxSummary: a redirect fails the summary and is not followed", async () => {
+  await using club = redirectingClub();
+  const result = await club.client.inboxSummary(
+    "swamp_key-canary",
+    null,
+    AbortSignal.timeout(5_000),
+  );
+  assertEquals(result.kind, "failed");
+  assertEquals(club.elsewhere, []);
+});
+
+Deno.test("SwampClubClient - sessionAccount reads the account behind a bearer session", async () => {
+  const seen: Array<{ path: string; auth: string | null }> = [];
+  const mock = startMockServer((req) => {
+    seen.push({
+      path: new URL(req.url).pathname,
+      auth: req.headers.get("authorization"),
+    });
+    return Response.json({
+      session: { id: "sess" },
+      user: { id: "user-1", username: "ada", email: "ada@example.com" },
+    });
+  });
+  try {
+    const client = new SwampClubClient(`http://localhost:${mock.port}`);
+    assertEquals(await client.sessionAccount("tok"), {
+      id: "user-1",
+      username: "ada",
+    });
+    assertEquals(seen, [{ path: "/api/auth/get-session", auth: "Bearer tok" }]);
+  } finally {
+    await mock.shutdown();
+  }
+});
+
+Deno.test("SwampClubClient - sessionAccount is null for a session that is not live", async () => {
+  for (
+    const answer of [
+      () => new Response("", { status: 401 }),
+      () => Response.json(null),
+      () => Response.json({ user: { username: "no id" } }),
+    ]
+  ) {
+    const mock = startMockServer(answer);
+    try {
+      const client = new SwampClubClient(`http://localhost:${mock.port}`);
+      assertEquals(await client.sessionAccount("tok"), null);
+    } finally {
+      await mock.shutdown();
+    }
+  }
+});
+
+Deno.test("SwampClubClient - endSession signs the bearer session out, and an ended one is fine", async () => {
+  const seen: Array<{ method: string; path: string; auth: string | null }> = [];
+  let status = 200;
+  const mock = startMockServer((req) => {
+    seen.push({
+      method: req.method,
+      path: new URL(req.url).pathname,
+      auth: req.headers.get("authorization"),
+    });
+    return new Response("{}", { status });
+  });
+  try {
+    const client = new SwampClubClient(`http://localhost:${mock.port}`);
+    await client.endSession("tok");
+    status = 401;
+    await client.endSession("tok");
+    status = 500;
+    await assertRejects(() => client.endSession("tok"), UserError);
+    assertEquals(seen[0], {
+      method: "POST",
+      path: "/api/auth/sign-out",
+      auth: "Bearer tok",
+    });
   } finally {
     await mock.shutdown();
   }

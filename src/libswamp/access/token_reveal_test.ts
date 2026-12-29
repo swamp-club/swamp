@@ -44,7 +44,7 @@ function tokenRecord(
       principalId: "user:adam",
       principalEmail: "adam@example.com",
       createdAt: "2026-06-18T00:00:00.000Z",
-      expiresAt: "2026-12-18T00:00:00.000Z",
+      expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
       vaultName: "_token-secrets",
       secretKey: `server-token-${name}`,
       ...overrides,

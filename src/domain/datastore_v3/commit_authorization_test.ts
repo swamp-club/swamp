@@ -32,10 +32,12 @@ import {
   baseRecordReadAccessOf,
   type CallerAuthority,
   checkCommitBindings,
+  checkVersionRaise,
   type CommitAuthorization,
   type ContentAuthority,
   definitionRecordReadAccessOf,
   type KeyOwnership,
+  MAX_VERSION_RAISE,
   partitionWriteAccessOf,
   readAccessOf,
   writeAccessOf,
@@ -55,6 +57,8 @@ import { partitionOf } from "./partition_key.ts";
 import { RecordKey } from "./record_key.ts";
 import {
   base64,
+  dataKey,
+  deleteVersion,
   metadata,
   MODEL_ID,
   MODEL_TYPE,
@@ -63,6 +67,8 @@ import {
   SAMPLE_RUN_ID,
   SAMPLE_WORKFLOW_ID,
   sampleIntent,
+  savePut,
+  versionOp,
 } from "./v3_test_helpers.ts";
 
 const DATA = `data/${MODEL_TYPE.normalized}/${MODEL_ID}`;
@@ -105,6 +111,9 @@ class FakeResolver implements AggregateResourceResolver {
   }
   keyOwner(key: string) {
     return Promise.resolve(this.owners.get(key));
+  }
+  isAdminDefinedType() {
+    return Promise.resolve(false);
   }
   isRestrictedType(type: ModelType) {
     return this.restricted.has(type.normalized);
@@ -1033,6 +1042,7 @@ function grantAuthority(grants: Partial<Grant>[]): CallerAuthority {
           groups: [],
           client: undefined,
           delegation: undefined,
+          agent: undefined,
         },
         action,
         resource,
@@ -1144,4 +1154,180 @@ Deno.test("readAccessOf: a methods-scoped read grant does not read a behavior's 
   assertEquals(scoped.allows(read.action, read.resource), false);
   const unscoped = grantAuthority([{ actions: ["read"] }]);
   assertEquals(unscoped.allows(read.action, read.resource), true);
+});
+
+Deno.test("checkCommitBindings: a commit to the policy release is refused whatever it carries, since only serve writes it", async () => {
+  const release = partitionOf({
+    kind: "model",
+    type: ModelType.create("swamp/policy-release"),
+    id: MODEL_ID,
+  });
+  assertRefused(
+    checkCommitBindings(release, await save()),
+    "serve-only-record",
+    0,
+  );
+  assertRefused(
+    checkCommitBindings(
+      partitionOf({
+        kind: "model",
+        type: ModelType.create("@swamp/policy-release"),
+        id: MODEL_ID,
+      }),
+      [],
+    ),
+    "serve-only-record",
+  );
+});
+
+Deno.test("checkCommitBindings: a grant only gains versions, so removals, renames and grant intents are refused", async () => {
+  const type = ModelType.create("swamp/grant");
+  const grants = partitionOf({ kind: "model", type, id: MODEL_ID });
+  const model = { type: type.normalized, id: MODEL_ID };
+  const base = `data/${type.normalized}/${MODEL_ID}/grant-main`;
+  const saveIntent = createIntent({
+    kind: "data.save",
+    model,
+    name: "grant-main",
+    version: 2,
+  });
+  const appended = [
+    await putOp({
+      intent: saveIntent,
+      key: RecordKey.create(`${base}/2/raw`),
+      inline: base64("{}"),
+    }),
+    await putOp({
+      intent: saveIntent,
+      key: RecordKey.create(`${base}/latest`),
+      inline: base64("2"),
+    }),
+  ];
+  assertEquals(
+    (checkCommitBindings(grants, appended) as { reason?: string }).reason ===
+      "grant-history-append-only",
+    false,
+  );
+
+  const removals: Op[][] = [
+    [tombstoneOp({
+      intent: createIntent({
+        kind: "data.delete",
+        model,
+        name: "grant-main",
+        version: 2,
+      }),
+      key: RecordKey.create(`${base}/2/raw`),
+    })],
+    [
+      await putOp({
+        intent: createIntent({ kind: "data.gc", model, name: "grant-main" }),
+        key: RecordKey.create(`${base}/latest`),
+        inline: base64("1"),
+      }),
+    ],
+    [
+      await putOp({
+        intent: createIntent({
+          kind: "data.rename",
+          model,
+          name: "grant-main",
+          to: "other",
+        }),
+        key: RecordKey.create(
+          `data/${type.normalized}/${MODEL_ID}/other/1/raw`,
+        ),
+        inline: base64("{}"),
+      }),
+    ],
+    [
+      await putOp({
+        intent: createIntent({ kind: "grant.revoke", model }),
+        key: RecordKey.create(`${base}/3/raw`),
+        inline: base64("{}"),
+      }),
+    ],
+  ];
+  for (const ops of removals) {
+    assertRefused(
+      checkCommitBindings(grants, ops),
+      "grant-history-append-only",
+      0,
+    );
+  }
+});
+
+Deno.test("checkCommitBindings: a grant method run's output and evaluated definition still land beside its new version", async () => {
+  const type = ModelType.create("swamp/grant");
+  const grants = partitionOf({ kind: "model", type, id: MODEL_ID });
+  const model = { type: type.normalized, id: MODEL_ID };
+  const ops: Op[] = [];
+  for (
+    const intent of [
+      createIntent({ kind: "output.save", model, outputId: "o" }),
+      createIntent({ kind: "evaluated-definition.save", model }),
+      createIntent({ kind: "output.delete", model, outputId: "o" }),
+    ]
+  ) {
+    const op = await opFor(intent);
+    assert(op, intent.kind);
+    ops.push(op);
+  }
+  const result = checkCommitBindings(grants, ops);
+  assert(result.ok, result.ok ? "" : result.reason);
+});
+
+Deno.test("checkVersionRaise: refuses a data-version or versioned removal more than MAX_VERSION_RAISE above the mark so far (swamp-club#6029)", async () => {
+  const marks: Record<string, number> = { vpc: 5 };
+  const highWaterOf = (name: string) => Promise.resolve(marks[name] ?? 0);
+  assertEquals(
+    await checkVersionRaise([versionOp("vpc", 6)], highWaterOf),
+    { ok: true },
+  );
+  assertEquals(
+    await checkVersionRaise(
+      [versionOp("vpc", 5 + MAX_VERSION_RAISE)],
+      highWaterOf,
+    ),
+    { ok: true },
+  );
+  const tooHigh = await checkVersionRaise(
+    [versionOp("subnet", 1), versionOp("vpc", 6 + MAX_VERSION_RAISE)],
+    highWaterOf,
+  );
+  assert(!tooHigh.ok);
+  assertEquals([tooHigh.reason, tooHigh.opIndex], ["version-out-of-range", 1]);
+  const removal = await checkVersionRaise(
+    [deleteVersion("vpc", Number.MAX_SAFE_INTEGER)],
+    highWaterOf,
+  );
+  assert(!removal.ok);
+  assertEquals(removal.reason, "version-out-of-range");
+  // every op is judged against the mark before the commit
+  const stepped = await checkVersionRaise([
+    versionOp("vpc", 5 + MAX_VERSION_RAISE),
+    versionOp("vpc", 5 + 2 * MAX_VERSION_RAISE),
+  ], highWaterOf);
+  assert(!stepped.ok);
+  assertEquals(stepped.opIndex, 1);
+  const put = await checkVersionRaise(
+    [await savePut("vpc", 6 + MAX_VERSION_RAISE)],
+    highWaterOf,
+  );
+  assert(!put.ok);
+  assertEquals([put.reason, put.opIndex], ["version-out-of-range", 0]);
+  const unsafe = await checkVersionRaise([
+    await putOp({
+      intent: modelIntent({ kind: "data.rename", name: "vpc", to: "subnet" }),
+      key: RecordKey.create(
+        dataKey("subnet", 1).toString().replace(
+          /\/1\/raw$/,
+          "/99999999999999999999/raw",
+        ),
+      ),
+      inline: base64("x"),
+    }),
+  ], highWaterOf);
+  assert(!unsafe.ok);
+  assertEquals(unsafe.reason, "version-out-of-range");
 });

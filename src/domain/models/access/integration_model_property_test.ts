@@ -20,6 +20,7 @@
 import { assert, assertEquals } from "@std/assert";
 import fc from "fast-check";
 import type { MethodContext } from "../model.ts";
+import { Ceiling } from "../../access/ceiling.ts";
 import {
   type Integration,
   integrationDefinitionName,
@@ -34,7 +35,13 @@ const arbCeiling = fc.array(
       fc.constantFrom("run", "read", "approve", "signal", "write"),
       { minLength: 1 },
     ),
-    resource: fc.constantFrom("workflow:*", "workflow:a", "model:*"),
+    resource: fc.constantFrom(
+      "workflow:*",
+      "workflow:a",
+      "model:*",
+      "data:*",
+      "vault:*",
+    ),
   }),
   { maxLength: 3 },
 ).map((ceiling) => ({ version: 1, ceiling }));
@@ -82,9 +89,11 @@ Deno.test("integration: its id and hash never change, revoked stays revoked, and
             ceiling: { actions: string[]; resource: string }[];
           }).ceiling;
           for (const entry of entries) {
-            assertEquals(entry.resource.startsWith("workflow:"), true);
+            assert(!entry.resource.startsWith("vault:"));
             assert(!entry.actions.includes("write"));
           }
+          // a stored ceiling always parses again, so every entry keeps its kind's actions
+          Ceiling.parse(current.ceiling);
           if (wasRevoked) assertEquals(current.state, "revoked");
           wasRevoked = current.state === "revoked";
         }

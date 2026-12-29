@@ -17,12 +17,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { UserError } from "../../domain/errors.ts";
+import { ExtensionListReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
   type GlobalOptions,
+  resolveExtensionsDir,
   resolveRepoDir,
 } from "../context.ts";
+import { ownExtensionDirs } from "../extension_code_dirs.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import { transitionalLocalLockfilePath } from "../../infrastructure/persistence/installed_entries.ts";
 import { join, relative, resolve } from "@std/path";
@@ -43,6 +47,7 @@ import {
   RepoMarkerRepository,
 } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
+import { resolveTrustedCollectives } from "../../libswamp/extensions/trust.ts";
 import { resolvePrimaryTool } from "../../domain/repo/primary_tool.ts";
 import { resolveSkillsDir } from "../../domain/repo/skill_dirs.ts";
 import {
@@ -84,6 +89,20 @@ export function shouldEnrich(args: {
   return args.isTerminal();
 }
 
+/** the inventory reads this checkout's disk, so it cannot answer for a serve */
+export function refusePackagesThroughServe(
+  packages: boolean,
+  server: string | undefined,
+): void {
+  if (packages && server) {
+    throw new UserError(
+      `--packages reads the extensions installed in this checkout, but this ` +
+        `command is routed to the serve at ${server}. Run it in the serve's ` +
+        `own repository instead.`,
+    );
+  }
+}
+
 export const extensionListCommand = withRemoteOptions(
   new Command()
     .name("list")
@@ -93,6 +112,10 @@ export const extensionListCommand = withRemoteOptions(
     .example(
       "List with freshness check (force on)",
       "swamp extension list --check-updates",
+    )
+    .example(
+      "List the packages inside each extension",
+      "swamp extension list --packages --json",
     )
     .option(
       "--repo-dir <dir:string>",
@@ -108,6 +131,13 @@ export const extensionListCommand = withRemoteOptions(
     .option(
       "--no-check-updates",
       "Skip the registry check for newer versions, showing only installed data.",
+    )
+    .option(
+      "--packages",
+      "Show the npm and JSR packages inside each installed extension and in " +
+        "the repository's own extension code, read from this checkout's disk. " +
+        "Add --no-check-updates for a fully offline run.",
+      { conflicts: ["server"] },
     ),
 ).action(async function (options: AnyOptions) {
   const cliCtx = createContext(options as GlobalOptions, [
@@ -117,6 +147,7 @@ export const extensionListCommand = withRemoteOptions(
   cliCtx.logger.debug`Starting extension list`;
 
   const server = resolveServeUrl(options.server as string | undefined);
+  refusePackagesThroughServe(Boolean(options.packages), server);
   if (server) {
     const token = await resolveServerTokenFromOptions(
       server,
@@ -128,6 +159,7 @@ export const extensionListCommand = withRemoteOptions(
         type: "extension.list",
         payload: {},
       },
+      ExtensionListReplySchema,
     );
     const verbose = cliCtx.verbosity === "verbose";
     const renderer = createExtensionListRenderer(cliCtx.outputMode, verbose);
@@ -168,6 +200,22 @@ export const extensionListCommand = withRemoteOptions(
     repoDir,
     lockfilePath,
     transitionalLocalLockfilePath(repoDir, marker, lockfilePath),
+    {
+      repoTrustedCollectives: resolveTrustedCollectives(marker, undefined),
+      ...(options.packages
+        ? {
+          packages: {
+            ownDirs: ownExtensionDirs({
+              repoDir,
+              marker,
+              extensionsDir: resolveExtensionsDir(
+                options.extensionsDir as string | undefined,
+              ),
+            }).byKind,
+          },
+        }
+        : {}),
+    },
   );
 
   // Warn (don't block) if any extensions are still in a legacy layout.
@@ -242,7 +290,10 @@ export const extensionListCommand = withRemoteOptions(
   await renderer.handlers().resolving({ kind: "resolving" });
   await renderer.handlers().completed({
     kind: "completed",
-    data: { extensions: enrichedEntries },
+    data: {
+      extensions: enrichedEntries,
+      ...(completed.data.local ? { local: completed.data.local } : {}),
+    },
   });
 
   cliCtx.logger.debug("Extension list command completed");

@@ -25,6 +25,7 @@ import {
   DeviceGrantPollError,
   getUserInfo,
   InstanceNotRegisteredError,
+  lookupKeyCollective,
   pollForToken,
   registerInstance,
   resolveUsername,
@@ -824,6 +825,66 @@ Deno.test("registerInstance: throws with status text on non-JSON error body", as
     await mock.shutdown();
   }
 });
+
+Deno.test("lookupKeyCollective: asks whoami with the key and returns its collective", async () => {
+  let receivedPath = "";
+  let receivedKey = "";
+  const mock = startMockServer((req) => {
+    receivedPath = new URL(req.url).pathname;
+    receivedKey = req.headers.get("x-api-key") ?? "";
+    return Response.json({
+      authenticated: true,
+      collectiveToken: true,
+      collectiveSlug: "acme",
+    });
+  });
+  try {
+    const slug = await lookupKeyCollective(
+      `http://localhost:${mock.port}`,
+      "swamp_org_key",
+      AbortSignal.timeout(5000),
+    );
+    assertEquals(slug, "acme");
+    assertEquals(receivedPath, "/api/whoami");
+    assertEquals(receivedKey, "swamp_org_key");
+  } finally {
+    await mock.shutdown();
+  }
+});
+
+for (
+  const [label, respond] of [
+    ["a 401", () => Response.json({ authenticated: false }, { status: 401 })],
+    ["a 5xx", () => new Response("down", { status: 503 })],
+    [
+      "a personal key's answer",
+      () => Response.json({ authenticated: true, username: "someone" }),
+    ],
+    [
+      "a collective answer with no slug",
+      () => Response.json({ authenticated: true, collectiveToken: true }),
+    ],
+    ["a body that is not JSON", () => new Response("<html>")],
+  ] as const
+) {
+  Deno.test(`lookupKeyCollective: throws on ${label}`, async () => {
+    const mock = startMockServer(respond);
+    try {
+      const err = await assertRejects(
+        () =>
+          lookupKeyCollective(
+            `http://localhost:${mock.port}`,
+            "swamp_org_key",
+            AbortSignal.timeout(5000),
+          ),
+        Error,
+      );
+      assertStringIncludes(err.message, "API key's collective");
+    } finally {
+      await mock.shutdown();
+    }
+  });
+}
 
 Deno.test("sendInstanceHeartbeat: sends the encoded oauthClientId, auth header and instanceId body", async () => {
   let receivedPath = "";

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { whenRunCommits } from "../../infrastructure/persistence/repo_unit_of_work.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { runCommandInRootUnit } from "../command_root_unit.ts";
@@ -27,6 +28,8 @@ import {
   type WorkflowRejectEvent,
 } from "../../libswamp/workflows/reject.ts";
 import { userErrorFromSwampError } from "../../libswamp/errors.ts";
+import { decisionKeyError } from "../../domain/workflows/gate_state.ts";
+import { UserError } from "../../domain/errors.ts";
 import {
   type CommandContext,
   createContext,
@@ -48,12 +51,14 @@ import {
   DECIDED_ON_SERVE_OPTION_TEXTS,
   remoteGateRefusalUserError,
   requestServerResponse,
+  requireDecisionReceipts,
   requireGateAttemptCheck,
   resolveServerTokenFromOptions,
   resolveServeUrl,
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkflowRejectResponse } from "../../serve/protocol.ts";
+import { WorkflowRejectReplySchema } from "../../serve/reply_schemas.ts";
 import { RunTrackerStore } from "../../infrastructure/persistence/run_tracker_store.ts";
 import {
   SWAMP_SUBDIRS,
@@ -79,6 +84,10 @@ export const workflowRejectCommand = withRemoteOptions(
       "swamp workflow reject deploy-with-gate verify-build --reason 'Not ready'",
     )
     .example(
+      "Reject a fan-out gate (quote the name: zsh globs the brackets)",
+      "swamp workflow reject patch-web 'patch[approve-canary]' --reason 'Canary failed'",
+    )
+    .example(
       "Reject only the attempt you read",
       "swamp workflow reject deploy-with-gate verify-build --run <run-id> --suspended-at 2026-11-06T10:00:00.000Z",
     )
@@ -87,8 +96,13 @@ export const workflowRejectCommand = withRemoteOptions(
       "--repo-dir <dir:string>",
       "Repository directory (env: SWAMP_REPO_DIR)",
     )
+    .option(
+      "--idempotency-key <key:string>",
+      "Retry a decision with a 1-128 character key using letters, digits, dots, colons, hyphens or underscores; requires full --run and --suspended-at",
+    )
     .option("--reason <reason:string>", "Reason for rejection")
     .option("--run <run_id:string>", "Target a specific run ID")
+    .option("--job <job:string>", "Target the gate in this job")
     .option(
       "--suspended-at <time:string>",
       "Decide only this attempt of the gate, using suspendedAt from 'swamp workflow approvals --json'; refused if the gate has been asked again since",
@@ -105,14 +119,28 @@ export const workflowRejectCommand = withRemoteOptions(
       "reject",
     ]);
 
+    const keyError = decisionKeyError(
+      options.idempotencyKey as string | undefined,
+      options.run as string | undefined,
+      options.suspendedAt as string | undefined,
+    );
+    if (keyError) throw new UserError(keyError);
     const server = resolveServeUrl(options.server as string | undefined);
     if (server) {
       const token = await resolveServerTokenFromOptions(
         server,
         options,
       );
-      if (options.suspendedAt !== undefined) {
-        await requireGateAttemptCheck({ server, token });
+      if (options.idempotencyKey !== undefined) {
+        await requireDecisionReceipts({ server, token });
+      }
+      if (options.suspendedAt !== undefined || options.job !== undefined) {
+        const requested = options.job !== undefined
+          ? options.suspendedAt !== undefined
+            ? "--job and --suspended-at"
+            : "--job"
+          : "--suspended-at";
+        await requireGateAttemptCheck({ server, token }, requested);
       }
       const response = await requestServerResponse<WorkflowRejectResponse>(
         { server, token },
@@ -122,10 +150,13 @@ export const workflowRejectCommand = withRemoteOptions(
             workflowIdOrName,
             stepName,
             reason: options.reason as string | undefined,
+            idempotencyKey: options.idempotencyKey as string | undefined,
+            jobName: options.job as string | undefined,
             runId: options.run as string | undefined,
             suspendedAt: options.suspendedAt as string | undefined,
           },
         },
+        WorkflowRejectReplySchema,
       ).catch((error: unknown) => {
         throw remoteGateRefusalUserError(error, "workflow_reject_failed");
       });
@@ -139,17 +170,9 @@ export const workflowRejectCommand = withRemoteOptions(
         {
           resolving: () => {},
           completed: (e) => {
-            if (cliCtx.outputMode === "json") {
-              console.log(JSON.stringify(e.data));
-            } else {
-              cliCtx.logger
-                .info`Rejected step ${e.data.stepName} in workflow ${e.data.workflowName}`;
-              cliCtx.logger.info("Workflow run marked as failed.");
-              logFanOutHeld(cliCtx, e.data);
-              logNestedRunFollowUps(cliCtx, e.data, {
-                server: options.server as string | undefined,
-              });
-            }
+            renderRejectResult(cliCtx, e.data, {
+              server: options.server as string | undefined,
+            });
           },
           error: (e) => {
             throw userErrorFromSwampError(e.error);
@@ -165,7 +188,10 @@ export const workflowRejectCommand = withRemoteOptions(
         outputMode: cliCtx.outputMode,
       });
 
-    const runTracker = RunTrackerStore.fromSwampDir(swampPath(repoDir));
+    const runTracker = RunTrackerStore.fromSwampDir(swampPath(repoDir), {
+      whenRunCommits: (runId, change) =>
+        whenRunCommits(repoContext, runId, change),
+    });
     // The evaluated snapshots live where ExecutionService wrote them: the
     // datastore-resolved path, not the repo-dir default.
     const evaluatedWorkflowRepo = new YamlEvaluatedWorkflowRepository(
@@ -204,21 +230,15 @@ export const workflowRejectCommand = withRemoteOptions(
               workflowIdOrName,
               stepName,
               reason: options.reason as string | undefined,
+              idempotencyKey: options.idempotencyKey as string | undefined,
+              jobName: options.job as string | undefined,
               runId: options.run as string | undefined,
               suspendedAt: options.suspendedAt as string | undefined,
             }),
             {
               resolving: () => {},
               completed: (e) => {
-                if (cliCtx.outputMode === "json") {
-                  console.log(JSON.stringify(e.data));
-                } else {
-                  cliCtx.logger
-                    .info`Rejected step ${e.data.stepName} in workflow ${e.data.workflowName}`;
-                  cliCtx.logger.info("Workflow run marked as failed.");
-                  logFanOutHeld(cliCtx, e.data);
-                  logNestedRunFollowUps(cliCtx, e.data);
-                }
+                renderRejectResult(cliCtx, e.data);
               },
               error: (e) => {
                 throw userErrorFromSwampError(e.error);
@@ -250,4 +270,25 @@ function logFanOutHeld(cliCtx: CommandContext, data: WorkflowRejectData): void {
     .info`Fan-out job ${held.jobName}: ${held.held.length} lane(s) held, never started (reason ${held.reason}): ${
     held.held.join(", ")
   }`;
+}
+
+export function renderRejectResult(
+  cliCtx: CommandContext,
+  data: WorkflowRejectData,
+  remote?: ThroughServe,
+): void {
+  if (cliCtx.outputMode === "json") {
+    console.log(JSON.stringify(data));
+    return;
+  }
+  if (data.replayed) {
+    cliCtx.logger
+      .info`Replayed rejection of step ${data.stepName} in workflow ${data.workflowName}, decided by ${data.decidedBy} at ${data.decidedAt}`;
+    return;
+  }
+  cliCtx.logger
+    .info`Rejected step ${data.stepName} in workflow ${data.workflowName}`;
+  cliCtx.logger.info("Workflow run marked as failed.");
+  logFanOutHeld(cliCtx, data);
+  logNestedRunFollowUps(cliCtx, data, remote);
 }

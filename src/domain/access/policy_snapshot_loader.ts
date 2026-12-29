@@ -25,6 +25,7 @@ import {
   startDiagnosticPhase,
 } from "../diagnostics/diagnostic_phase.ts";
 import { Environment } from "cel-js";
+import { getTracer } from "../../infrastructure/tracing/mod.ts";
 import { registerArithmeticOverloads } from "../../infrastructure/cel/cel_evaluator.ts";
 import {
   type ConditionTypeLiteralReader,
@@ -57,6 +58,7 @@ import type { Data } from "../data/data.ts";
 import type { PrincipalContext } from "./principal_context.ts";
 import type { ConditionEvaluator } from "./policy_snapshot.ts";
 import { PolicySnapshot } from "./policy_snapshot.ts";
+import { narrowedPolicy, PolicyRelease } from "./policy_release.ts";
 import type { ResourceKind } from "./resource_selector.ts";
 import {
   CONDITION_FIELDS,
@@ -112,6 +114,7 @@ export function createConditionEvaluator(): ConditionEvaluator {
     "access",
     "vault",
     "workspace",
+    "workspace-log",
   ];
   for (const kind of kinds) {
     environments.set(kind, buildCelEnvironment(kind));
@@ -281,6 +284,40 @@ function snapshotSignature(
   ]);
 }
 
+export const POLICY_BUILD_SPAN = "swamp.access.policy.build";
+
+/** how a policy build changed what is enforced: a full load, a narrow or an applied release */
+export type PolicyBuildKind = "load" | "narrow" | "apply";
+
+interface BuildTimings {
+  readMs: number;
+  compileMs: number;
+}
+
+function buildSpanAttributes(
+  timings: BuildTimings,
+  grantCount: number,
+  groupCount: number,
+): Record<string, number> {
+  return {
+    "swamp.access.policy.read_ms": Math.round(timings.readMs),
+    "swamp.access.policy.compile_ms": Math.round(timings.compileMs),
+    "swamp.access.policy.grant_count": grantCount,
+    "swamp.access.policy.group_count": groupCount,
+  };
+}
+
+/**
+ * holds event-driven rebuilds while a caller writes grants, so the one build
+ * it runs afterwards is the first to offer a release of them
+ */
+export interface PolicyRebuildHold {
+  /** ends the hold and builds once; a failed build leaves the held rebuild to run */
+  load(): Promise<PolicySnapshot>;
+  /** ends the hold if still held; a rebuild held meanwhile runs as usual */
+  cancel(): void;
+}
+
 export class PolicySnapshotLoader {
   readonly #dataRepo: UnifiedDataRepository;
   readonly #unsubscribers: (() => void)[] = [];
@@ -294,8 +331,12 @@ export class PolicySnapshotLoader {
   #builds: Promise<void> = Promise.resolve();
   #buildsAhead = 0;
   #rebuildTimer: ReturnType<typeof setTimeout> | null = null;
+  #rebuildHolds = 0;
+  #rebuildHeld = false;
   #cachedDecisionService: GrantBasedAccessDecisionService | null = null;
   #decisionOptions: GrantBasedAccessDecisionServiceOptions;
+  /** this process's own settings; a release overrides them only until its next build */
+  #ownDecisionOptions: GrantBasedAccessDecisionServiceOptions;
   readonly #eventBus: EventBus;
   #disposed = false;
   /**
@@ -312,6 +353,10 @@ export class PolicySnapshotLoader {
   #reportedUnreadable = new Map<string, string>();
   #built = false;
   #loadedSignature = "";
+  #enforcedGrants: readonly Grant[] = [];
+  #enforcedGroups: readonly Group[] = [];
+  #onBuilt: ((release: PolicyRelease) => void) | undefined;
+  #appliedRelease: PolicyRelease | undefined;
   /**
    * each active grant already checked for spellings, with the effect, selector
    * and condition it was checked as, so a reload neither repeats findings nor
@@ -333,6 +378,7 @@ export class PolicySnapshotLoader {
     this.#readTypeLiterals = readTypeLiterals;
     this.#readConditionFindings = readConditionFindings;
     this.#decisionOptions = decisionOptions;
+    this.#ownDecisionOptions = decisionOptions;
     this.#conditionEvaluator = createConditionEvaluator();
 
     this.#eventBus = eventBus;
@@ -362,13 +408,201 @@ export class PolicySnapshotLoader {
       "runImpliesApprove" | "runImpliesSignal" | "writeImpliesTag"
     >,
   ): void {
+    this.#ownDecisionOptions = { ...this.#ownDecisionOptions, ...options };
     this.#decisionOptions = { ...this.#decisionOptions, ...options };
     this.#cachedDecisionService = null;
+    if (this.#built) this.#offerRelease();
+  }
+
+  /**
+   * told the enforced policy after every build (inside the build queue) and
+   * decision-setting change; it must not wait on anything a build waits for
+   */
+  onBuilt(listener: (release: PolicyRelease) => void): void {
+    this.#onBuilt = listener;
+  }
+
+  /** what this process enforces now, for a follower to enforce in its place */
+  release(): PolicyRelease {
+    return PolicyRelease.of({
+      grants: this.#enforcedGrants,
+      groups: this.#enforcedGroups,
+      knownGrants: this.#lastKnownGrants,
+      knownGroups: this.#lastKnownGroups,
+      decisions: {
+        runImpliesApprove: this.#decisionOptions.runImpliesApprove ?? true,
+        runImpliesSignal: this.#decisionOptions.runImpliesSignal ?? true,
+        writeImpliesTag: this.#decisionOptions.writeImpliesTag ?? true,
+      },
+    });
+  }
+
+  /**
+   * enforces a leader's release in place of a build; its last-known records
+   * seed this process, so a later build keeps their retained denies
+   */
+  applyRelease(release: PolicyRelease): Promise<void> {
+    const apply = () => {
+      this.#decisionOptions = {
+        ...this.#decisionOptions,
+        ...release.decisions,
+      };
+      this.#snapshot = new PolicySnapshot(
+        release.grants,
+        release.groups,
+        this.#conditionEvaluator,
+      );
+      this.#enforcedGrants = release.grants;
+      this.#enforcedGroups = release.groups;
+      this.#lastKnownGrants = new Map(release.knownGrants);
+      this.#lastKnownGroups = new Map(release.knownGroups);
+      this.#unreadable = [];
+      this.#loadedSignature = snapshotSignature(release.grants, release.groups);
+      this.#built = true;
+      this.#cachedDecisionService = null;
+      this.#appliedRelease = release;
+    };
+    const result = this.#queued("apply", () => {
+      apply();
+      return Promise.resolve({
+        timings: { readMs: 0, compileMs: 0 },
+        grantCount: release.grants.length,
+        groupCount: release.groups.length,
+      });
+    }).then(() => {});
+    this.#builds = result.catch(() => {});
+    return result;
+  }
+
+  /**
+   * a follower's grant commit before the leader releases it: a revoke or new
+   * deny applies now, a widening waits, so a stuck publisher never keeps a
+   * revoked grant live here
+   */
+  narrowRelease(): Promise<void> {
+    const release = this.#appliedRelease;
+    if (release === undefined) return this.load().then(() => {});
+    const narrow = () =>
+      observeDiagnosticPhase("snapshot_build", {}, async (phase) => {
+        const built = await this.#buildSnapshotWithCounts(phase);
+        const compileStarted = performance.now();
+        const policy = narrowedPolicy(release, {
+          grants: this.#enforcedGrants,
+          groups: this.#enforcedGroups,
+        });
+        this.#decisionOptions = {
+          ...this.#ownDecisionOptions,
+          ...release.decisions,
+        };
+        this.#snapshot = new PolicySnapshot(
+          policy.grants,
+          policy.groups,
+          this.#conditionEvaluator,
+        );
+        this.#enforcedGrants = policy.grants;
+        this.#enforcedGroups = policy.groups;
+        this.#cachedDecisionService = null;
+        return {
+          timings: {
+            readMs: built.timings.readMs,
+            compileMs: built.timings.compileMs + performance.now() -
+              compileStarted,
+          },
+          grantCount: policy.grants.length,
+          groupCount: policy.groups.length,
+        };
+      });
+    const result = this.#queued("narrow", narrow).then(() => {});
+    this.#builds = result.catch(() => {});
+    return result;
+  }
+
+  /**
+   * a build queued behind the ones before it, timed by a span its own work
+   * does not nest under, so the access poll's phases stay children of its cycle
+   */
+  #queued<
+    T extends {
+      timings: BuildTimings;
+      grantCount: number;
+      groupCount: number;
+    },
+  >(kind: PolicyBuildKind, run: () => Promise<T>): Promise<T> {
+    const queuedAt = performance.now();
+    return this.#builds.then(async () => {
+      const span = getTracer().startSpan(POLICY_BUILD_SPAN, {
+        attributes: {
+          "swamp.access.policy.kind": kind,
+          "swamp.access.policy.queue_wait_ms": Math.round(
+            performance.now() - queuedAt,
+          ),
+        },
+      });
+      try {
+        const result = await run();
+        span.setAttributes(
+          buildSpanAttributes(
+            result.timings,
+            result.grantCount,
+            result.groupCount,
+          ),
+        );
+        return result;
+      } catch (error) {
+        // no status message: a build's error can name the records it read
+        span.setAttributes({ "swamp.access.policy.failed": true });
+        throw error;
+      } finally {
+        span.end();
+      }
+    });
+  }
+
+  holdRebuilds(): PolicyRebuildHold {
+    this.#rebuildHolds++;
+    let held = true;
+    const end = (): boolean => {
+      if (!held) return false;
+      held = false;
+      this.#rebuildHolds--;
+      if (this.#rebuildHolds > 0 || !this.#rebuildHeld) return false;
+      this.#rebuildHeld = false;
+      return true;
+    };
+    return {
+      load: async () => {
+        const pending = end();
+        try {
+          return await this.load();
+        } catch (error) {
+          if (pending && !this.#disposed) this.#scheduleRebuild();
+          throw error;
+        }
+      },
+      cancel: () => {
+        if (end() && !this.#disposed) this.#scheduleRebuild();
+      },
+    };
+  }
+
+  #offerRelease(): void {
+    const listener = this.#onBuilt;
+    if (listener === undefined) return;
+    try {
+      listener(this.release());
+    } catch (error) {
+      logger.warn`Publishing the policy to followers failed: ${error}`;
+    }
   }
 
   #subscribe(): void {
     const onEvent = (event: { modelType: string }) => {
-      if (this.#isAccessModel(event.modelType)) this.#scheduleRebuild();
+      if (!this.#isAccessModel(event.modelType)) return;
+      if (this.#rebuildHolds > 0) {
+        this.#rebuildHeld = true;
+        return;
+      }
+      this.#scheduleRebuild();
     };
     this.#unsubscribers.push(
       this.#eventBus.subscribe<ModelCreated>("ModelCreated", onEvent),
@@ -446,13 +680,16 @@ export class PolicySnapshotLoader {
         {},
         async (phase) => {
           const result = await this.#buildSnapshotWithCounts(phase);
+          this.#decisionOptions = this.#ownDecisionOptions;
+          this.#appliedRelease = undefined;
           this.#snapshot = result.snapshot;
           this.#cachedDecisionService = null;
+          this.#offerRelease();
           return result;
         },
       );
     };
-    const result = this.#builds.then(build);
+    const result = this.#queued("load", build);
     const settled = () => {
       this.#buildsAhead--;
     };
@@ -485,8 +722,10 @@ export class PolicySnapshotLoader {
     snapshot: PolicySnapshot;
     grantCount: number;
     groupCount: number;
+    timings: BuildTimings;
   }> {
     const { tally } = phase;
+    const readStarted = performance.now();
     const skippedGrants: UnreadableModelRecord[] = [];
     const skippedGroups: UnreadableModelRecord[] = [];
     // One measurement: the two listings run concurrently.
@@ -610,6 +849,8 @@ export class PolicySnapshotLoader {
         ),
       );
     }
+    const readMs = performance.now() - readStarted;
+    const compileStarted = performance.now();
     grants = withoutAllowsToGroups(grants, suspendedGroups);
     tally.add("unreadable", unreadable.length);
     if (!this.#built && unreadable.length > 0) {
@@ -655,6 +896,8 @@ export class PolicySnapshotLoader {
     this.#reportUnreadable(unreadable, lastKnownGrants, lastKnownGroups);
     this.#lastKnownGrants = lastKnownGrants;
     this.#lastKnownGroups = lastKnownGroups;
+    this.#enforcedGrants = grants;
+    this.#enforcedGroups = groups;
     this.#unreadable = unreadable;
     this.#loadedSignature = loaded;
     this.#built = true;
@@ -662,6 +905,7 @@ export class PolicySnapshotLoader {
       snapshot,
       grantCount: grants.length,
       groupCount: groups.length,
+      timings: { readMs, compileMs: performance.now() - compileStarted },
     };
   }
 
@@ -751,12 +995,13 @@ export class PolicySnapshotLoader {
           .warn`Grant ${grant.id} (${grant.effect}, source ${grant.source}): ${finding.message}`;
       }
       for (const message of this.#conditionMessages(grant)) {
-        logger
-          .warn`Grant ${grant.id} (${grant.effect}, source ${grant.source}): ${message}. ${
-          grant.source.startsWith("file:")
-            ? "Fix it in its grant file"
-            : "Revoke it and write it again"
-        }`;
+        if (grant.source.startsWith("file:")) {
+          logger
+            .warn`Grant ${grant.id} (${grant.effect}, source ${grant.source}): ${message}. Fix it in its grant file`;
+        } else {
+          logger
+            .warn`Grant ${grant.id} (${grant.effect}, source ${grant.source}): ${message}. Revoke it and write it again`;
+        }
       }
     }
   }

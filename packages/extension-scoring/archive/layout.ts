@@ -18,12 +18,14 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 /**
- * What the scorer reads from an extension archive and how it runs
- * `deno doc` over it. Pure: the caller lists directories, reads files and
- * runs the subprocess; these decide which names count and in which order.
+ * What the scorer reads from an extension archive. Pure: the caller lists
+ * directories and reads files; these decide which names count and in which
+ * order.
  *
  * @module
  */
+
+import { basename, dirname } from "@std/path/posix";
 
 /** README names the scorer accepts, in lookup order. */
 export const README_FILENAMES: readonly string[] = [
@@ -70,59 +72,49 @@ export function presentInOrder(
   return accepted.filter((name) => names.has(name));
 }
 
-/** Config files removed from the manifest root before `deno doc` runs. */
-export const STRIPPED_CONFIG_FILES: readonly string[] = [
-  "deno.json",
-  "deno.jsonc",
-  "deno.lock",
-  "package.json",
-  "package-lock.json",
-  ".npmrc",
-];
-
-/** Directories removed from the manifest root before `deno doc` runs. */
-export const STRIPPED_CONFIG_DIRS: readonly string[] = ["node_modules"];
-
-/** The deno.json written at the manifest root so `deno doc` resolves npm and jsr imports alike everywhere. */
-export const CONTROLLED_DENO_JSON: string = JSON.stringify(
-  { nodeModulesDir: "auto" },
-  null,
-  2,
-) + "\n";
-
-/** Hosts `deno doc` may fetch imports from. */
-export const DENO_DOC_IMPORT_HOSTS: readonly string[] = [
-  "deno.land:443",
-  "jsr.io:443",
-  "esm.sh:443",
-  "raw.esm.sh:443",
-  "cdn.jsdelivr.net:443",
-  "raw.githubusercontent.com:443",
-  "gist.githubusercontent.com:443",
-  "registry.npmjs.org:443",
-];
-
-/** Arguments for `deno doc --json` over the entrypoints. */
-export function denoDocJsonArgs(entrypoints: readonly string[]): string[] {
-  return [
-    "doc",
-    `--allow-import=${DENO_DOC_IMPORT_HOSTS.join(",")}`,
-    "--json",
-    ...entrypoints,
-  ];
+/** One directory to list, relative to the manifest root, and the names that count in it, in lookup order. */
+export interface DocFileLookup {
+  dir: string;
+  names: readonly string[];
 }
 
-/** Arguments for `deno doc --lint` over the entrypoints. */
-export function denoDocLintArgs(entrypoints: readonly string[]): string[] {
-  return [
-    "doc",
-    `--allow-import=${DENO_DOC_IMPORT_HOSTS.join(",")}`,
-    "--lint",
-    ...entrypoints,
-  ];
+/**
+ * Where the README or LICENSE is looked up, in order: every accepted name in
+ * each of {@link DOC_FILE_DIRS}, then each `additionalFiles:` entry whose file
+ * name is accepted, in the folder under `files/` push archives it to. Match
+ * each `names` against the listing of `dir` with {@link presentInOrder}.
+ */
+export function docFileLookup(
+  manifest: Readonly<Record<string, unknown>>,
+  accepted: readonly string[],
+): DocFileLookup[] {
+  const lookup: DocFileLookup[] = DOC_FILE_DIRS.map((dir) => ({
+    dir,
+    names: accepted,
+  }));
+  const entries = manifest.additionalFiles;
+  if (!Array.isArray(entries)) return lookup;
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    if (typeof entry !== "string") continue;
+    // push on Windows archives a backslash in an entry as a folder separator
+    const path = normalizePosix(entry.replaceAll("\\", "/"));
+    if (path === null) continue;
+    const parent = dirname(path);
+    // a bare entry lands in files/ itself, which the lookup already lists
+    if (parent === ".") continue;
+    const name = basename(path);
+    if (!accepted.includes(name)) continue;
+    const dir = `files/${parent}`;
+    const key = `${dir}/${name}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    lookup.push({ dir, names: [name] });
+  }
+  return lookup;
 }
 
-/** Manifest fields whose entries `deno doc` analyses. */
+/** Manifest fields whose entries the documentation measure reads. */
 export const ENTRYPOINT_FIELDS = [
   "models",
   "drivers",
@@ -130,6 +122,8 @@ export const ENTRYPOINT_FIELDS = [
   "datastores",
   "reports",
   "webhooks",
+  "auditSinks",
+  "eventSources",
 ] as const;
 
 /** A manifest entrypoint that resolves outside the manifest root. */

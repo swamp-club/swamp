@@ -81,8 +81,8 @@ export async function createServerTokenRunDeps(
         },
       );
     },
-    loadEvaluatedDefinition: (type, name) =>
-      repoContext.evaluatedDefinitionRepo.findByNameWithProvenance(type, name),
+    loadEvaluatedDefinition: (type, name, id) =>
+      repoContext.evaluatedDefinitionRepo.findForReplay(type, name, id),
     saveEvaluatedDefinition: (
       type,
       definition,
@@ -138,7 +138,7 @@ export async function createServerTokenRunDeps(
         runId,
       };
     },
-    createAndSaveDefinition: async (type, definition) => {
+    createAndSaveDefinition: async (type, definition, creates) => {
       const autoDefRepo = new YamlDefinitionRepository(
         repoDir,
         repoContext.eventBus,
@@ -146,7 +146,9 @@ export async function createServerTokenRunDeps(
         false,
         repoContext.markDirty,
       );
-      await autoDefRepo.save(type, definition);
+      await (creates
+        ? autoDefRepo.saveCreated(type, definition)
+        : autoDefRepo.save(type, definition));
     },
     getDefinitionPath: (type, id) => {
       return join(

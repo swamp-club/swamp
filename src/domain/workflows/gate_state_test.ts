@@ -17,7 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { decisionKeyError } from "./gate_state.ts";
+import { assertEquals, assertStringIncludes } from "@std/assert";
 import {
   classifyGate,
   gateAttemptMatches,
@@ -218,4 +219,20 @@ Deno.test("gateStateSettled: passes through only states the holder cannot change
       );
     }
   }
+});
+
+Deno.test("decisionKeyError: explains invalid keyed decision inputs", () => {
+  const id = "8603d973-24ca-4f36-9c04-7b7c39a4a41a";
+  const at = "2026-01-01T00:00:00.000Z";
+  assertEquals(decisionKeyError(undefined, undefined, undefined), undefined);
+  assertStringIncludes(
+    decisionKeyError("bad key", id, at)!,
+    "--idempotency-key must be",
+  );
+  assertStringIncludes(decisionKeyError("key", "short", at)!, "full --run ID");
+  assertStringIncludes(
+    decisionKeyError("key", id, "bad")!,
+    "valid --suspended-at",
+  );
+  assertEquals(decisionKeyError("key", id, at), undefined);
 });

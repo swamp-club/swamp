@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 import { hostname } from "node:os";
+import type { Logger } from "@logtape/logtape";
 
 /**
  * hostname plus, on Linux, the pid namespace, so containers sharing a hostname
@@ -129,6 +130,64 @@ function linuxPidNamespace(): string | undefined {
     if (length <= 0 || length >= NAMESPACE_LINK_MAXSIZE) return undefined;
     return new TextDecoder().decode(buffer.subarray(0, length));
   });
+}
+
+const WAITID_SYMBOLS = {
+  waitid: { parameters: ["i32", "u32", "buffer", "i32"], result: "i32" },
+} as const;
+
+const P_PID = 1;
+const WNOHANG = 1;
+const WEXITED = 4;
+const WNOWAIT = Deno.build.os === "darwin" ? 0x20 : 0x01000000;
+const SIGINFO_WORDS = 32;
+
+export type Waitid = (
+  idType: number,
+  id: number,
+  info: BufferSource,
+  options: number,
+) => number;
+
+/**
+ * whether a child of this process has exited, known before Deno resolves its
+ * status; the child is not reaped, so that status still arrives
+ */
+export function hasChildExited(pid: number): boolean {
+  if (Deno.build.os === "windows") return isProcessGone(pid);
+  return childExitedWith(pid, loadWaitid(), isProcessGone);
+}
+
+/** a failed waitid (already reaped, or not permitted) is judged by the fallback */
+export function childExitedWith(
+  pid: number,
+  waitid: Waitid | null,
+  fallback: (pid: number) => boolean,
+): boolean {
+  if (waitid === null) return fallback(pid);
+  const info = new Int32Array(SIGINFO_WORDS);
+  if (waitid(P_PID, pid, info, WNOHANG | WEXITED | WNOWAIT) !== 0) {
+    return fallback(pid);
+  }
+  // si_signo comes first on both platforms, and stays 0 while the child runs
+  return info[0] !== 0;
+}
+
+// null is cached so a refused load is not retried per call.
+let cachedWaitid: Waitid | null | undefined;
+
+function loadWaitid(): Waitid | null {
+  if (cachedWaitid === undefined) {
+    try {
+      cachedWaitid = Deno.dlopen(
+        Deno.build.os === "darwin" ? "libSystem.B.dylib" : "libc.so.6",
+        WAITID_SYMBOLS,
+      ).symbols.waitid;
+    } catch {
+      cachedWaitid = null;
+    }
+  }
+  return cachedWaitid;
 }
 
 const MIN_RECOMMENDED_NOFILE = 8192;
@@ -257,6 +316,33 @@ export function checkOpenFileLimit(): {
       `Raise it to at least ${MIN_RECOMMENDED_NOFILE} with ` +
       `'ulimit -n ${MIN_RECOMMENDED_NOFILE}' or LimitNOFILE=${MIN_RECOMMENDED_NOFILE} in the systemd unit`,
   };
+}
+
+export interface OpenFileLimitDeps {
+  readonly raise: () => RaiseLimitResult;
+  readonly check: () => { readonly message: string } | null;
+}
+
+/** raises the soft limit for a long-running server, or warns when it stays too low */
+export function raiseOpenFileLimitAtStart(
+  logger: Pick<Logger, "info" | "warn">,
+  deps: OpenFileLimitDeps = {
+    raise: tryRaiseOpenFileLimit,
+    check: checkOpenFileLimit,
+  },
+): void {
+  const raiseResult = deps.raise();
+  if (raiseResult.raised) {
+    logger
+      .info`raised open-file limit from ${raiseResult.from} to ${raiseResult.to}`;
+    return;
+  }
+  const fileLimitWarning = deps.check();
+  if (fileLimitWarning) {
+    logger
+      .warn`could not raise open-file limit automatically (${raiseResult.reason})`;
+    logger.warn(fileLimitWarning.message);
+  }
 }
 
 export interface Kernel32Liveness {

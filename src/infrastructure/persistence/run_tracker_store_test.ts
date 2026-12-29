@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { RunTrackedElsewhereError } from "../../domain/models/run_tracker_repository.ts";
 import { assertEquals, assertThrows } from "@std/assert";
 import { join } from "@std/path";
 import { hostname } from "node:os";
@@ -138,6 +139,71 @@ function readCancelReason(dbPath: string, runId: string): string | null {
   }
 }
 
+for (const from of ["suspended", "interrupted"] as const) {
+  for (const to of ["cancelled", "failed", "completed"] as const) {
+    Deno.test(`RunTrackerStore: closeWithRecord gives a ${from} row its record's ${to} status`, () => {
+      using tempDb = makeTempDb();
+      const store = new RunTrackerStore(tempDb.path);
+      try {
+        store.register(makeRun({ id: "run-1" }));
+        store.markAutoContinued("run-1", "server_crash");
+        store.complete("run-1", from, "owner_process_dead");
+
+        store.closeWithRecord("run-1", to, "parent moved on");
+
+        const row = store.findById("run-1");
+        assertEquals(row?.status, to);
+        assertEquals(row?.cancelReason, "parent moved on");
+        assertEquals(row?.interruptReason, null);
+        assertEquals(row?.autoContinuedFrom, "server_crash");
+      } finally {
+        store.close();
+      }
+    });
+  }
+}
+
+Deno.test("RunTrackerStore: closeWithRecord leaves a running or finished row alone", () => {
+  using tempDb = makeTempDb();
+  const store = new RunTrackerStore(tempDb.path);
+  try {
+    store.register(makeRun({ id: "running" }));
+    store.closeWithRecord("running", "cancelled", "stop");
+    assertEquals(store.findById("running")?.status, "running");
+    for (const status of ["completed", "failed", "cancelled"] as const) {
+      store.register(makeRun({ id: status }));
+      store.complete(status, status, "first");
+      store.closeWithRecord(
+        status,
+        status === "failed" ? "cancelled" : "failed",
+        "second",
+      );
+      assertEquals(store.findById(status)?.status, status);
+      assertEquals(store.findById(status)?.cancelReason, "first");
+    }
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("RunTrackerStore: complete leaves an interrupted row alone, so a run a serve shutdown aborts stays resumable", () => {
+  using tempDb = makeTempDb();
+  const store = new RunTrackerStore(tempDb.path);
+  try {
+    store.register(makeRun({ id: "run-1" }));
+    store.complete("run-1", "interrupted", "server_shutdown");
+
+    store.complete("run-1", "cancelled", "server shutdown");
+
+    const row = store.findById("run-1");
+    assertEquals(row?.status, "interrupted");
+    assertEquals(row?.interruptReason, "server_shutdown");
+    assertEquals(store.reactivate("run-1", 1, "host"), true);
+  } finally {
+    store.close();
+  }
+});
+
 Deno.test("RunTrackerStore: interruptCancelled moves a cancelled row to interrupted, which a resume can reactivate", () => {
   using tempDb = makeTempDb();
   const dbPath = tempDb.path;
@@ -145,7 +211,6 @@ Deno.test("RunTrackerStore: interruptCancelled moves a cancelled row to interrup
   try {
     store.register(makeRun({ id: "run-1" }));
     store.complete("run-1", "cancelled", "server shutdown");
-    assertEquals(store.reactivate("run-1", 1, "host"), false);
 
     store.interruptCancelled("run-1", "server_shutdown");
 
@@ -894,21 +959,27 @@ Deno.test("RunTrackerStore: reapDeadProcessRuns with instanceId reaps a dead row
   }
 });
 
-Deno.test("RunTrackerStore: reapDeadProcessRuns with instanceId keeps a live row of another instance in this pid namespace", () => {
-  using tempDb = makeTempDb();
-  const store = new RunTrackerStore(tempDb.path);
-  try {
-    const live = ActiveRun.fromData({
-      ...deadWorkflowRow("peer-1", "instance-A").toData(),
-      pid: Deno.pid,
-    });
-    store.register(live);
+Deno.test({
+  name:
+    "RunTrackerStore: reapDeadProcessRuns with instanceId keeps a live row of another instance in this pid namespace",
+  // no pid namespaces or start times: a row under this pid is its predecessor
+  ignore: Deno.build.os === "windows",
+  fn: () => {
+    using tempDb = makeTempDb();
+    const store = new RunTrackerStore(tempDb.path);
+    try {
+      const live = ActiveRun.fromData({
+        ...deadWorkflowRow("peer-1", "instance-A").toData(),
+        pid: Deno.pid,
+      });
+      store.register(live);
 
-    assertEquals(store.reapDeadProcessRuns("instance-B"), []);
-    assertEquals(store.findById("peer-1")?.status, "running");
-  } finally {
-    store.close();
-  }
+      assertEquals(store.reapDeadProcessRuns("instance-B"), []);
+      assertEquals(store.findById("peer-1")?.status, "running");
+    } finally {
+      store.close();
+    }
+  },
 });
 
 Deno.test("RunTrackerStore: reapStaleRuns still reaps a stale row of another instance in this pid namespace on age alone", () => {
@@ -1246,7 +1317,96 @@ for (const status of ["suspended", "failed", "interrupted"] as const) {
   });
 }
 
-for (const status of ["running", "completed", "cancelled"] as const) {
+Deno.test("RunTrackerStore: reactivate hands over a cancelled row, which only a failed commit leaves on a resumable run", () => {
+  using tempDb = makeTempDb();
+  const store = new RunTrackerStore(tempDb.path);
+  try {
+    store.register(makeWorkflowRow("run-1", 1234));
+    store.complete("run-1", "cancelled", "superseded");
+
+    assertEquals(store.reactivate("run-1", 4242, "resuming-host"), true);
+
+    assertEquals(store.findById("run-1")?.status, "running");
+    assertEquals(store.findById("run-1")?.pid, 4242);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("RunTrackerStore: closeWithRecord waits for the record's commit, and then leaves a retry that took the row alone", () => {
+  using tempDb = makeTempDb();
+  const held: (() => void)[] = [];
+  const store = new RunTrackerStore(tempDb.path, {
+    whenRunCommits: (runId, change) => {
+      assertEquals(runId.startsWith("run-"), true);
+      held.push(change);
+    },
+  });
+  try {
+    for (const id of ["run-1", "run-2"]) {
+      store.register(makeRun({ id }));
+      store.complete(id, "suspended");
+      store.closeWithRecord(id, "failed");
+      assertEquals(store.findById(id)?.status, "suspended");
+    }
+    assertEquals(store.reactivate("run-2", 4242, "host"), true);
+    for (const change of held) change();
+    assertEquals(store.findById("run-1")?.status, "failed");
+    assertEquals(store.findById("run-2")?.status, "running");
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("RunTrackerStore: a change held past close still lands", () => {
+  using tempDb = makeTempDb();
+  let held = () => {};
+  const store = new RunTrackerStore(tempDb.path, {
+    whenRunCommits: (_runId, change) => {
+      held = change;
+    },
+  });
+  store.register(makeRun({ id: "run-1" }));
+  store.complete("run-1", "suspended");
+  store.closeWithRecord("run-1", "cancelled", "stop");
+  store.close();
+  held();
+  const reopened = new RunTrackerStore(tempDb.path);
+  try {
+    assertEquals(reopened.findById("run-1")?.status, "cancelled");
+  } finally {
+    reopened.close();
+  }
+});
+
+Deno.test("RunTrackerStore: reopenSuspended puts only a cancelled or failed row back", () => {
+  using tempDb = makeTempDb();
+  const store = new RunTrackerStore(tempDb.path);
+  try {
+    for (
+      const [status, after] of [
+        ["cancelled", "suspended"],
+        ["failed", "suspended"],
+        ["completed", "completed"],
+        ["interrupted", "interrupted"],
+      ] as const
+    ) {
+      store.register(makeRun({ id: status }));
+      store.complete(status, status, "why");
+      store.reopenSuspended(status);
+      const row = store.findById(status);
+      assertEquals(row?.status, after);
+      assertEquals(row?.cancelReason, after === "suspended" ? null : "why");
+    }
+    store.register(makeRun({ id: "running" }));
+    store.reopenSuspended("running");
+    assertEquals(store.findById("running")?.status, "running");
+  } finally {
+    store.close();
+  }
+});
+
+for (const status of ["running", "completed"] as const) {
   Deno.test(`RunTrackerStore: reactivate leaves a ${status} row unchanged`, () => {
     using tempDb = makeTempDb();
     const store = new RunTrackerStore(tempDb.path);
@@ -1998,6 +2158,143 @@ Deno.test("RunTrackerStore: a stale row whose pid a later process holds is reape
       [reused.id],
     );
     assertEquals(store.findById(alive.id)?.status, "running");
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("RunTrackerStore: v11 migration adds what triggered a method run to a v10 database", () => {
+  using tempDb = makeTempDb();
+  const db = new DatabaseSync(tempDb.path);
+  db.exec(
+    `CREATE TABLE run_tracker_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    INSERT INTO run_tracker_meta VALUES ('schema_version', '10');
+    CREATE TABLE active_runs (id TEXT PRIMARY KEY, run_kind TEXT NOT NULL,
+      model_type TEXT, method_name TEXT, workflow_name TEXT,
+      pid INTEGER NOT NULL, hostname TEXT NOT NULL, started_at TEXT NOT NULL,
+      heartbeat_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'running',
+      completed_at TEXT, cancel_reason TEXT, initiated_by TEXT,
+      instance_id TEXT, definition_id TEXT, host_identity TEXT,
+      auto_continued TEXT, owner_start_time TEXT);
+    INSERT INTO active_runs (id, run_kind, pid, hostname, started_at,
+      heartbeat_at, status)
+      VALUES ('legacy', 'model_method', 1, 'h', '2026-01-01T00:00:00.000Z',
+        '2026-01-01T00:00:00.000Z', 'running');`,
+  );
+  db.close();
+  const store = new RunTrackerStore(tempDb.path);
+  try {
+    assertEquals(store.findById("legacy")?.triggeredBy, null);
+    const run = ActiveRun.createModelMethodRun({
+      id: crypto.randomUUID(),
+      modelType: "command/shell",
+      definitionId: crypto.randomUUID(),
+      methodName: "execute",
+      pid: Deno.pid,
+      hostname: hostname(),
+      triggeredBy: "manual",
+    });
+    store.register(run);
+    assertEquals(store.findById(run.id)?.triggeredBy, "manual");
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("RunTrackerStore.register: a run started again under its id replaces the row of a launch known to be over, never one that may be live, in this process or another", () => {
+  using tempDb = makeTempDb();
+  const store = new RunTrackerStore(tempDb.path);
+  try {
+    const row = (pid: number, initiatedBy: string) =>
+      ActiveRun.createWorkflowRun({
+        id: "same-run",
+        workflowName: "flow",
+        pid,
+        hostname: hostname(),
+        initiatedBy,
+      });
+    store.register(row(Deno.pid, "first"));
+    assertThrows(
+      () => store.register(row(Deno.pid, "beside it")),
+      RunTrackedElsewhereError,
+    );
+    assertEquals(store.findById("same-run")?.initiatedBy, "first");
+    store.complete("same-run", "failed");
+    store.register(row(Deno.pid, "second"));
+    // its end was not committed, so its row runs again with no launch behind it
+    store.complete("same-run", "completed");
+    assertEquals(
+      store.reopenCompleted("same-run", Deno.pid, hostname()),
+      true,
+    );
+    store.register(row(Deno.pid, "third"));
+    assertEquals(store.findById("same-run")?.initiatedBy, "third");
+    assertThrows(
+      () => store.register(row(Deno.pid, "beside it")),
+      RunTrackedElsewhereError,
+    );
+    store.complete("same-run", "failed");
+    // too high for a process id, so its process counts as gone
+    store.register(row(2 ** 30, "gone"));
+    store.register(row(Deno.ppid, "live"));
+    assertEquals(store.findById("same-run")?.initiatedBy, "live");
+    assertThrows(
+      () => store.register(row(Deno.pid, "beside it")),
+      RunTrackedElsewhereError,
+    );
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("RunTrackerStore.register: no other process can register a run between judging its earlier row and replacing it", () => {
+  using tempDb = makeTempDb();
+  const row = (pid: number, initiatedBy: string) =>
+    ActiveRun.createWorkflowRun({
+      id: "same-run",
+      workflowName: "flow",
+      pid,
+      hostname: hostname(),
+      initiatedBy,
+    });
+  const outcomes: string[] = [];
+  let contending = false;
+  const contend = () => {
+    if (!contending) return;
+    const other = new DatabaseSync(tempDb.path);
+    try {
+      other.exec("PRAGMA busy_timeout=0");
+      other.exec("BEGIN IMMEDIATE");
+      other.exec("ROLLBACK");
+      outcomes.push("got in");
+    } catch (error) {
+      outcomes.push((error as Error).message);
+    } finally {
+      other.close();
+    }
+  };
+  const store = new RunTrackerStore(tempDb.path, {
+    process: {
+      pid: Deno.pid,
+      probe: () => {
+        contend();
+        return { present: false, zombie: false };
+      },
+    },
+  });
+  try {
+    store.register(row(Deno.ppid, "gone"));
+    contending = true;
+    store.register(row(Deno.pid, "second"));
+    assertEquals(outcomes, ["database is locked"]);
+    assertEquals(store.findById("same-run")?.initiatedBy, "second");
+    // refused with the typed error, and the store still works after it
+    assertThrows(
+      () => store.register(row(Deno.ppid, "third")),
+      RunTrackedElsewhereError,
+    );
+    store.complete("same-run", "completed");
+    assertEquals(store.findById("same-run")?.status, "completed");
   } finally {
     store.close();
   }

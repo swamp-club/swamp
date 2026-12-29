@@ -18,7 +18,12 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import "../src/domain/models/models.ts";
-import { assert, assertEquals, assertNotEquals } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertNotEquals,
+  assertRejects,
+} from "@std/assert";
 import { join } from "@std/path";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { VERSION } from "../src/infrastructure/runtime/build_info.ts";
@@ -51,6 +56,7 @@ import type { RepositoryContext } from "../src/infrastructure/persistence/reposi
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { createLibSwampContext } from "../src/libswamp/context.ts";
 import { modelMethodRun } from "../src/libswamp/models/run.ts";
+import { createWorkerModelRunDeps } from "../src/libswamp/worker/run_deps.ts";
 import { collect } from "../src/libswamp/testing.ts";
 import type { WorkflowRunEvent } from "../src/libswamp/workflows/run.ts";
 import {
@@ -70,6 +76,7 @@ import {
 } from "../src/domain/remote/protocol.ts";
 import type { ConnectionContext } from "../src/serve/handlers/shared.ts";
 import { createSyncGate } from "../src/serve/sync_gate.ts";
+import { EnrollmentTokenLedger } from "../src/serve/enrollment_token_ledger.ts";
 import { WorkerGateway } from "../src/serve/worker_gateway.ts";
 import {
   initializeV3Datastore,
@@ -553,4 +560,156 @@ Deno.test("enrollment token write ordering: on a v3 datastore an enrollment afte
     assertEnrollmentKept(mint, await readToken(f));
     assertEnrollmentKept(mint, await f.durableToken());
   }, { v3: true });
+});
+
+async function redeemByMethod(f: Fixture, machineId: string): Promise<void> {
+  const deps = await createWorkerModelRunDeps(f.dir, f.repoContext, {
+    definitionType: ENROLLMENT_TOKEN_MODEL_TYPE,
+  });
+  const events = await collect(
+    modelMethodRun(serveLibContext(f.repoContext), deps, {
+      modelIdOrName: TOKEN,
+      methodName: "redeem",
+      inputs: {
+        presentedToken: f.plaintext.slice(TOKEN.length + 1),
+        machineId,
+      },
+      lastEvaluated: false,
+      typeArg: ENROLLMENT_TOKEN_MODEL_TYPE.normalized,
+      definitionName: TOKEN,
+      skipAllReports: true,
+    }),
+  );
+  assertEquals(events.filter((event) => event.kind === "error"), []);
+}
+
+for (const v3 of [false, true]) {
+  Deno.test(`EnrollmentTokenLedger: redeems durably as the method does${v3 ? " on a v3 datastore" : ""}, and records no output`, async () => {
+    await withFixture(async (f) => {
+      const definition = await f.repoContext.definitionRepo.findByName(
+        ENROLLMENT_TOKEN_MODEL_TYPE,
+        TOKEN,
+      );
+      assert(definition !== null);
+      const purposes: string[] = [];
+      const ledger = new EnrollmentTokenLedger(
+        f.repoContext,
+        async (vaultName, secretKey) => {
+          purposes.push(secretKey);
+          return await (await VaultService.fromRepository(f.dir)).get(
+            vaultName,
+            secretKey,
+          );
+        },
+      );
+      const stored = () =>
+        f.repoContext.unifiedDataRepo.findByName(
+          ENROLLMENT_TOKEN_MODEL_TYPE,
+          definition.id,
+          "token-main",
+        );
+      const outputs = async () =>
+        (await f.repoContext.outputRepo.findByDefinition(
+          ENROLLMENT_TOKEN_MODEL_TYPE,
+          definition.id,
+        )).length;
+      const args = (machineId: string) => ({
+        presentedToken: f.plaintext.slice(TOKEN.length + 1),
+        machineId,
+        offeredLabels: {},
+        reservedLabelKeys: [],
+      });
+
+      await redeemByMethod(f, "by-method");
+      const viaMethod = await stored();
+      const outputsBefore = await outputs();
+      const [redeemed] = await ledger.redeem(
+        TOKEN,
+        definition.id,
+        [args("by-ledger")],
+      );
+      assert("token" in redeemed);
+      const returned = redeemed.token;
+      const viaLedger = await stored();
+      assert(viaMethod !== null && viaLedger !== null);
+
+      const durable = await f.durableToken();
+      assertEquals(durable, returned);
+      assertEquals(
+        durable.bindings.map((b) => b.machineId),
+        ["by-method", "by-ledger"],
+      );
+      assertEquals(viaLedger.tags, viaMethod.tags);
+      assertEquals(viaLedger.lifetime, viaMethod.lifetime);
+      assertEquals(viaLedger.garbageCollection, viaMethod.garbageCollection);
+      assertEquals(viaLedger.version, viaMethod.version + 1);
+      assertEquals(await outputs(), outputsBefore);
+      assertEquals(purposes.length, 1);
+
+      assertEquals(
+        await ledger.redeem(TOKEN, definition.id, [args("by-ledger")]),
+        [{ token: returned }],
+      );
+      assertEquals((await stored())?.version, viaLedger.version);
+      purposes.length = 0;
+      const batch = await ledger.redeem(TOKEN, definition.id, [
+        args("batch-1"),
+        { ...args("intruder"), presentedToken: "wrong" },
+        args("batch-2"),
+        args("batch-1"),
+      ]);
+      assertEquals(
+        batch.map((result) => "token" in result),
+        [true, false, true, true],
+      );
+      assertEquals(
+        (await f.durableToken()).bindings.map((b) => b.machineId),
+        ["by-method", "by-ledger", "batch-1", "batch-2"],
+      );
+      assertEquals((await stored())?.version, viaLedger.version + 1);
+      assertEquals(purposes.length, 1);
+
+      await assertRejects(
+        () => ledger.redeem(TOKEN, crypto.randomUUID(), [args("other")]),
+        Error,
+        "changed while it was redeemed",
+      );
+    }, { v3 });
+  });
+}
+
+Deno.test("WorkerGateway: a burst redeemed directly beside a rotate loses no binding", async () => {
+  await withFixture(async (f) => {
+    const enrollOne = (machineId: string) => {
+      const channel: RpcChannel = new RpcChannel({
+        send: (data) => void Promise.resolve().then(() => attached.feed(data)),
+      });
+      const attached = f.gateway.attachTransport({
+        send: (data) =>
+          void Promise.resolve().then(() => channel.handleRaw(data)),
+      }, () => attached.closed());
+      return channel.call<EnrollResult>(RemoteMethod.enroll, {
+        token: f.plaintext,
+        instanceUuid: crypto.randomUUID(),
+        machineId,
+        protocolVersion: REMOTE_PROTOCOL_VERSION,
+        swampVersion: "1.0.0",
+        platform: "linux",
+        arch: "x86_64",
+        labels: {},
+      });
+    };
+    const machines = Array.from({ length: 8 }, (_, i) => `machine-${i}`);
+    const [, ...enrolled] = await Promise.all([
+      f.gateway.rotateToken(TOKEN),
+      ...machines.map(enrollOne),
+    ]);
+    assertEquals(enrolled.length, machines.length);
+    const durable = await f.durableToken();
+    assertEquals(
+      durable.bindings.map((b) => b.machineId).sort(),
+      machines,
+    );
+    assert(durable.predecessor !== undefined, "the rotation survived");
+  });
 });

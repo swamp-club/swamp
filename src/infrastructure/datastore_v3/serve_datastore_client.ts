@@ -24,9 +24,10 @@
  */
 
 import { processRuntimeSlot } from "../runtime/process_runtime.ts";
-import type {
-  ServeInitiatorMode,
-  ServeUpstreamTarget,
+import {
+  NO_SUCH_NAMESPACE,
+  type ServeInitiatorMode,
+  type ServeUpstreamTarget,
 } from "../../domain/datastore_v3/serve_upstream.ts";
 import { normalizeServerUrl } from "../../domain/auth/server_url.ts";
 import { CHUNK_BYTES } from "../../domain/datastore_v3/chunk_store.ts";
@@ -50,14 +51,27 @@ import { MAX_RECORD_KEY_LENGTH } from "../../domain/datastore_v3/record_key.ts";
 import {
   type ChunkDeclaration,
   ChunkHashMismatchError,
+  decodeChunkBatch,
+  type DecodedChunkBatch,
   encodeCommitBody,
+  MAX_BATCH_CHUNK_BYTES,
 } from "./chunk_ingest.ts";
 import { type Span, withSpan } from "../tracing/tracer.ts";
 import { injectTraceContext } from "../tracing/propagation.ts";
 import { isNetworkFailure } from "./network_failure.ts";
 import {
+  proxiedByEnvironment,
+  type StreamedBody,
+  streamedRequest,
+  StreamedTlsRefusedError,
+  trustDiffersFromFetch,
+} from "./serve_chunk_upload.ts";
+import {
+  MIN_SERVE_UPLOAD_BYTES_PER_SECOND,
+  SERVE_PROMPT_RESPONSE_BASE_MS,
   SERVE_READ_REFUSAL_BUDGET_MS,
   SERVE_REQUEST_SYNC_DEADLINE_MS,
+  SERVE_TAKEOVER_RIDE_OUT_MS,
 } from "./serve_request_deadlines.ts";
 import {
   advertiseAddressInCleartext,
@@ -67,9 +81,14 @@ import {
 } from "../../domain/datastore_v3/serve_leader.ts";
 import { recordServeClock } from "./serve_offline.ts";
 import {
+  type SharedServeHttp,
+  sharedServeHttpFor,
+} from "./serve_shared_http.ts";
+import {
   serveErrorFromReply,
   ServeLeaseLapsedLatch,
   ServeLeaseLapsedRequestError,
+  ServePartitionUnreadableError,
   ServeReplyTooLargeError,
   ServeUnreachableError,
   ServeUpstreamError,
@@ -93,10 +112,11 @@ export const SERVE_RESPONSE_BASE_MS = 10_000;
 export const SERVE_COMMIT_RESPONSE_BASE_MS = SERVE_REQUEST_SYNC_DEADLINE_MS +
   5_000;
 
-/** the slowest upload a request's deadline allows for, past its flat timeout */
-export const MIN_SERVE_UPLOAD_BYTES_PER_SECOND = 256 * 1024;
+export { MIN_SERVE_UPLOAD_BYTES_PER_SECOND } from "./serve_request_deadlines.ts";
 
-function bodyBytesOf(body: RequestSpec["body"]): number {
+function bodyBytesOf(spec: RequestSpec): number {
+  if (spec.streamedBody !== undefined) return spec.streamedBody.size;
+  const body = spec.body;
   if (body === undefined) return 0;
   return typeof body === "string" ? body.length : body.byteLength;
 }
@@ -125,26 +145,33 @@ export function serveResponseDeadlineMs(
 const serveClientState = processRuntimeSlot<{
   /** when serve began refusing reads, per serve, so a rebuild waits it out once */
   readonly refusalStreaks: Map<string, number>;
+  readonly releaseRetryUntil: Map<string, number>;
   /**
    * once a write found serve unreachable, the rest of the command fails at once
    * instead of waiting out a request timeout per call; requests in flight end too
    */
   readonly unreachableLatches: Map<string, AbortController>;
+  /** the serves that answered this command, whatever they said */
+  readonly answered: Set<string>;
   /** what serve last said of run initiators, per serve and token, process-wide */
   readonly heardInitiators: Map<string, ServeInitiatorMode>;
   /** the features serve last named, per serve and token, process-wide */
   readonly heardFeatures: Map<string, readonly string[]>;
 }>(() => ({
   refusalStreaks: new Map(),
+  releaseRetryUntil: new Map(),
   unreachableLatches: new Map(),
+  answered: new Set(),
   heardInitiators: new Map(),
   heardFeatures: new Map(),
 }));
 
 const refusalBudgetState = processRuntimeSlot<{
   readRefusalBudgetForTesting: number | undefined;
+  lockRefusalBudgetForTesting: number | undefined;
 }>(() => ({
   readRefusalBudgetForTesting: undefined,
+  lockRefusalBudgetForTesting: undefined,
 }));
 
 /** undefined restores the default */
@@ -152,6 +179,13 @@ export function setServeReadRefusalBudgetForTesting(
   ms: number | undefined,
 ): void {
   refusalBudgetState().readRefusalBudgetForTesting = ms;
+}
+
+/** undefined restores the default */
+export function setServeLockRefusalBudgetForTesting(
+  ms: number | undefined,
+): void {
+  refusalBudgetState().lockRefusalBudgetForTesting = ms;
 }
 
 const FIRST_REFUSAL_RETRY_MS = 250;
@@ -207,10 +241,49 @@ export function latchServeUnreachable(baseUrl: string, cause: unknown): void {
   if (!latch.signal.aborted) latch.abort(cause);
 }
 
+/** whether a send of this command already found serve unreachable */
+export function serveUnreachableLatched(baseUrl: string): boolean {
+  return serveClientState().unreachableLatches.get(baseUrl)?.signal.aborted ===
+    true;
+}
+
+export function noteServeAnswered(
+  baseUrl: string,
+  state = serveClientState(),
+): void {
+  state.answered.add(baseUrl);
+}
+
+/** false for a command that has only ever found this serve down */
+export function serveAnsweredCommand(baseUrl: string): boolean {
+  return serveClientState().answered.has(baseUrl);
+}
+
+/**
+ * when a command stops retrying releases at this serve: one limit for all its
+ * locks, set by the first that fails and lifted by the next that serve answers
+ */
+export function serveReleaseRetryUntil(
+  baseUrl: string,
+  now: number,
+  budgetMs: number,
+): number {
+  const until = serveClientState().releaseRetryUntil;
+  const set = until.get(baseUrl) ?? now + budgetMs;
+  until.set(baseUrl, set);
+  return set;
+}
+
+export function noteServeReleaseAnswered(baseUrl: string): void {
+  serveClientState().releaseRetryUntil.delete(baseUrl);
+}
+
 /** the command's end: the next command asks serve afresh */
 export function clearServeUnreachableLatches(): void {
   const state = serveClientState();
   state.unreachableLatches.clear();
+  state.answered.clear();
+  state.releaseRetryUntil.clear();
   state.refusalStreaks.clear();
 }
 
@@ -263,6 +336,15 @@ export const SERVE_DATASTORE_LOG_HEADER = "x-swamp-datastore-log";
 
 export const SERVE_DATASTORE_ACCESS_HEADER = "x-swamp-datastore-access";
 
+/**
+ * sent only on a lock request a new leader's takeover grace refused: how long
+ * the grace has left, which the caller waits out at once
+ */
+export const SERVE_DATASTORE_LOCK_GRACE_HEADER =
+  "x-swamp-datastore-lock-grace-ms";
+
+const MAX_LOCK_GRACE_WAIT_MS = 120_000;
+
 export interface ServeBaseIndex {
   readonly point: number;
   readonly partitions: readonly BaseIndexEntry[];
@@ -313,6 +395,28 @@ export const MAX_BATCH_COMMITS = 16;
 
 export const BASE_DIFFERENCE_FEATURE = "base-difference";
 
+export const BASE_PARTITIONS_FEATURE = "base-partitions";
+
+export type ServePartitionBaseOutcome =
+  | {
+    readonly partition: string;
+    readonly outcome: "read";
+    readonly base: ServePartitionBase;
+  }
+  | {
+    readonly partition: string;
+    readonly outcome: "gone" | "too-large" | "not-found" | "deferred";
+  };
+
+export const MAX_BASE_PARTITIONS = 256;
+
+/** serve's followers may stream a base folded through their applied head */
+export const HEAD_BASE_FEATURE = "head-base";
+
+/** the reply size a head base's deadline allows for */
+const HEAD_BASE_REPLY_BYTES = 512 * 1024 ** 2;
+export const CHUNK_BATCH_FEATURE = "chunk-batch";
+
 /** serve refuses a new run record that does not name the principal it stamps */
 export const RUN_INITIATOR_FEATURE = "run-initiator";
 
@@ -357,6 +461,18 @@ export interface ServeDatastoreClientOptions {
    * they go through the same client as every other request.
    */
   readonly bulkHttpClient?: () => Deno.HttpClient;
+  /**
+   * the process's connection to this serve, in place of a client of its own;
+   * looked up per request, so a client outliving a teardown finds a fresh one
+   */
+  readonly sharedHttp?: () => SharedServeHttp;
+  /** the CA certificates the HTTP clients trust, for a chunk upload sent over node:https */
+  readonly caCerts?: readonly string[];
+  /**
+   * a chunk held in a file is sent from it; off when `fetch` is given, so a
+   * test's fetch sees every request
+   */
+  readonly streamChunkUploads?: boolean;
   readonly timeoutMs?: number;
   readonly extraHeaders?: Readonly<Record<string, string>>;
   readonly fetch?: typeof fetch;
@@ -366,6 +482,10 @@ export interface ServeDatastoreClientOptions {
   readonly responseBaseMs?: number;
   readonly commitResponseBaseMs?: number;
   readonly readRefusalBudgetMs?: number;
+  /** how long a lock request rides refusals out: a serve takeover */
+  readonly lockRefusalBudgetMs?: number;
+  /** the first-byte deadline of a request serve answers at once */
+  readonly promptResponseBaseMs?: number;
   readonly now?: () => number;
   readonly delay?: (ms: number, signal: AbortSignal) => Promise<void>;
 }
@@ -420,6 +540,8 @@ export interface CommitBatchReply {
 export interface PartitionCommitsPage {
   readonly head: number;
   readonly commits: readonly unknown[];
+  /** the last seq serve read, sent only for a page it ended early */
+  readonly through?: number;
 }
 
 export interface ChangeEntry {
@@ -515,6 +637,10 @@ export type LockAcquireReply =
     readonly lease: LockLease;
     /** absent from an older serve, or when serve could not read it */
     readonly catchUp?: DeliveredCatchUp;
+    /** how long ago, by this client's clock, the granted request was sent */
+    readonly sentElapsedMs?: number;
+    /** how long serve held the request before its grant, by serve's clock */
+    readonly waitedMs?: number;
   }
   | {
     readonly acquired: false;
@@ -533,10 +659,18 @@ interface RequestSpec {
   readonly serverWaitMs?: number;
   /** a read refused as not the leader or behind is thrown at once */
   readonly noRefusalRetry?: boolean;
+  /** when a refused request stops riding refusals out, by the client's clock */
+  readonly refusalUntil?: number;
   /** this request's own response base, in place of the client's */
   readonly responseBaseMs?: number;
   /** the body carries chunk bytes: from BULK_MIN_BODY_BYTES, the bulk client */
   readonly bulk?: boolean;
+  /** the most the reply may carry, which the deadline allows for like a body */
+  readonly replyBytes?: number;
+  /** sent over node:http with its Content-Length, never through fetch */
+  readonly streamedBody?: StreamedBody;
+  /** a 409 retires the connection it came on, so the next request is placed afresh */
+  readonly freshAfterConflict?: boolean;
 }
 
 function isTimeout(error: unknown): boolean {
@@ -548,13 +682,15 @@ function isTimeout(error: unknown): boolean {
  * or a lock call; anything else may wait for that confirmation
  */
 export function answersWithoutConfirm(method: string, path: string): boolean {
-  return method === "GET" || path === "chunks/has" || path === "locks" ||
-    path.startsWith("locks/");
+  return method === "GET" || path === "chunks/has" ||
+    path === "chunks/batch" || path === "base/partitions" ||
+    path === "locks" || path.startsWith("locks/");
 }
 
 /** safe to send again on a fresh connection: serve changes nothing for it */
 function isReadSpec(spec: RequestSpec): boolean {
-  return spec.method === "GET" || spec.path === "chunks/has";
+  return spec.method === "GET" || spec.path === "chunks/has" ||
+    spec.path === "chunks/batch" || spec.path === "base/partitions";
 }
 
 /**
@@ -562,7 +698,26 @@ function isReadSpec(spec: RequestSpec): boolean {
  * retried like a read, but never followed: a failed follow is sent again
  */
 function ridesRefusals(spec: RequestSpec): boolean {
-  return isReadSpec(spec) || (spec.method === "POST" && spec.path === "locks");
+  return isReadSpec(spec) || isLockAcquire(spec);
+}
+
+type CancelOutcome = "confirmed" | "refused" | "unconfirmed";
+
+function lostInFlight(error: unknown): boolean {
+  return (error instanceof ServeUnreachableError && error.sent === "maybe") ||
+    (error instanceof ServeNotLeaderError && error.inFlight);
+}
+
+function isLockAcquire(spec: RequestSpec): boolean {
+  return spec.method === "POST" && spec.path === "locks";
+}
+
+/**
+ * answered at once and safe to send again: a lease's release, which serve
+ * answers without waiting on storage, and repeats as already released
+ */
+function answersPromptly(spec: RequestSpec): boolean {
+  return spec.method === "DELETE" && spec.path.startsWith("locks/");
 }
 
 export class ServeDatastoreClient {
@@ -574,7 +729,10 @@ export class ServeDatastoreClient {
   readonly #makeHttpClient: (() => Deno.HttpClient) | undefined;
   #httpClient: Deno.HttpClient | undefined;
   readonly #makeBulkHttpClient: (() => Deno.HttpClient) | undefined;
+  readonly #sharedHttpOf: (() => SharedServeHttp) | undefined;
   #bulkHttpClient: Deno.HttpClient | undefined;
+  readonly #caCerts: readonly string[] | undefined;
+  readonly #streamChunkUploads: boolean;
   // a client whose connection timed out, failed or reached a node that refused
   // as not serving takes no new request; requests in flight on it finish there,
   // and it closes once they have
@@ -590,6 +748,8 @@ export class ServeDatastoreClient {
   readonly #maxAttempts: number;
   readonly #maxRetryDelayMs: number;
   readonly #readRefusalBudgetMs: number;
+  readonly #lockRefusalBudgetMs: number;
+  readonly #promptResponseBaseMs: number;
   readonly #now: () => number;
   readonly #delay: (ms: number, signal: AbortSignal) => Promise<void>;
   #logCheck: ((logId: string | undefined) => void) | undefined;
@@ -597,6 +757,9 @@ export class ServeDatastoreClient {
   #takesStepStarts = false;
   #takesCommitBatches = false;
   #takesBaseDifference = false;
+  #takesHeadBase = false;
+  #takesChunkBatch = false;
+  #takesBasePartitions = false;
   #heardReply = false;
   #initiatorMode: ServeInitiatorMode | undefined;
 
@@ -609,6 +772,10 @@ export class ServeDatastoreClient {
     this.#token = options.token === "" ? undefined : options.token;
     this.#makeHttpClient = options.httpClient;
     this.#makeBulkHttpClient = options.bulkHttpClient;
+    this.#sharedHttpOf = options.sharedHttp;
+    this.#caCerts = options.caCerts;
+    this.#streamChunkUploads = options.streamChunkUploads ??
+      options.fetch === undefined;
     this.#timeoutMs = options.timeoutMs ?? serveRequestTimeoutMs();
     this.#extraHeaders = options.extraHeaders ?? {};
     this.#fetch = options.fetch ??
@@ -627,6 +794,11 @@ export class ServeDatastoreClient {
     this.#readRefusalBudgetMs = options.readRefusalBudgetMs ??
       refusalBudgetState().readRefusalBudgetForTesting ??
       SERVE_READ_REFUSAL_BUDGET_MS;
+    this.#lockRefusalBudgetMs = options.lockRefusalBudgetMs ??
+      refusalBudgetState().lockRefusalBudgetForTesting ??
+      SERVE_TAKEOVER_RIDE_OUT_MS;
+    this.#promptResponseBaseMs = options.promptResponseBaseMs ??
+      SERVE_PROMPT_RESPONSE_BASE_MS;
     this.#now = options.now ?? (() => performance.now());
     this.#delay = options.delay ?? abortableDelay;
   }
@@ -690,6 +862,47 @@ export class ServeDatastoreClient {
     return { sha256: body.sha256, size: body.size };
   }
 
+  /**
+   * putChunk from a body read afresh on each attempt, so the chunk is never
+   * held whole; read whole and sent as putChunk sends it where fetch would
+   * reach serve another way (a proxy, a trust store node:https can not match)
+   */
+  async putChunkFile(
+    sha256: string,
+    body: StreamedBody,
+    signal: AbortSignal,
+    partition?: PartitionKey,
+  ): Promise<ChunkDeclaration> {
+    if (
+      !this.#streamChunkUploads || proxiedByEnvironment(this.baseUrl) ||
+      trustDiffersFromFetch(this.#caCerts)
+    ) {
+      return await this.putChunk(sha256, await body.read(), signal, partition);
+    }
+    let reply: Record<string, unknown>;
+    try {
+      reply = await this.#json({
+        method: "PUT",
+        path: `chunks/${encodeURIComponent(sha256)}`,
+        query: partition === undefined
+          ? undefined
+          : { partition: partition.toString() },
+        headers: { "content-type": "application/octet-stream" },
+        streamedBody: body,
+        bulk: true,
+      }, signal);
+    } catch (error) {
+      // a CA only fetch's store holds (the OS store, say): once more through
+      // fetch, under the same caCerts, before any byte was sent
+      if (!certificateRefusedBeforeSending(error)) throw error;
+      return await this.putChunk(sha256, await body.read(), signal, partition);
+    }
+    if (typeof reply.sha256 !== "string" || typeof reply.size !== "number") {
+      throw invalidReply("chunks/{sha256}", "sha256 and size");
+    }
+    return { sha256: reply.sha256, size: reply.size };
+  }
+
   async getChunk(
     sha256: string,
     signal: AbortSignal,
@@ -728,6 +941,43 @@ export class ServeDatastoreClient {
           }
         }
         return bytes;
+      },
+    );
+  }
+
+  /**
+   * many chunks in one request; refused and absent ones come back as missing,
+   * and each returned chunk is checked against its hash
+   */
+  async getChunks(
+    hashes: readonly string[],
+    signal: AbortSignal,
+  ): Promise<DecodedChunkBatch> {
+    return await this.#exchange(
+      {
+        method: "POST",
+        path: "chunks/batch",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ hashes: [...new Set(hashes)] }),
+        replyBytes: MAX_BATCH_CHUNK_BYTES,
+      },
+      signal,
+      async (response) => {
+        if (response.status === 404 || response.status === 405) {
+          // a serve without the route: the caller reads one chunk at a time
+          await response.body?.cancel();
+          this.#takesChunkBatch = false;
+          throw new ChunkBatchUnsupportedError(this.baseUrl);
+        }
+        if (response.status !== 200) {
+          throw await this.#refusal(response, "chunks/batch");
+        }
+        const body = await readBounded(
+          response,
+          "chunks/batch",
+          MAX_BATCH_CHUNK_BYTES + CHUNK_BYTES + 1024 * 1024,
+        );
+        return await decodeChunkBatch(body);
       },
     );
   }
@@ -838,9 +1088,9 @@ export class ServeDatastoreClient {
   }
 
   /**
-   * with `held`, the seq the copy holds, a follower behind it refuses as behind
-   * instead of answering with a head that reads as a rewind; a serve that does
-   * not read it answers as before
+   * with `held`, the seq the copy holds, a follower behind it refuses instead of
+   * answering with a head that reads as a rewind; `bounded` lets serve end the
+   * page early, only for a caller that moves on by `through`
    */
   async partitionCommits(
     partition: PartitionKey,
@@ -848,24 +1098,49 @@ export class ServeDatastoreClient {
     signal: AbortSignal,
     limit?: number,
     held?: number,
+    bounded = false,
   ): Promise<PartitionCommitsPage> {
-    const body = await this.#json(
-      {
-        method: "GET",
-        path: `${partitionPath(partition)}/commits`,
-        query: {
-          after: String(after),
-          ...(limit === undefined ? {} : { limit: String(limit) }),
-          ...(held === undefined || held <= 0 ? {} : { held: String(held) }),
+    let body: Record<string, unknown>;
+    try {
+      body = await this.#json(
+        {
+          method: "GET",
+          path: `${partitionPath(partition)}/commits`,
+          query: {
+            after: String(after),
+            ...(limit === undefined ? {} : { limit: String(limit) }),
+            ...(held === undefined || held <= 0 ? {} : { held: String(held) }),
+            ...(bounded ? { bounded: "1" } : {}),
+          },
         },
-      },
-      signal,
-      pageMaxBytes(limit),
-    );
+        signal,
+        pageMaxBytes(limit),
+      );
+    } catch (error) {
+      // a wrong namespace, or a proxy's own 404, hides no partition
+      if (
+        error instanceof ServeUpstreamError && error.status === 404 &&
+        error.code === "not_found" && error.message !== NO_SUCH_NAMESPACE
+      ) {
+        throw new ServePartitionUnreadableError(
+          error.code,
+          partition.toString(),
+          error.message,
+        );
+      }
+      throw error;
+    }
     if (!isSeq(body.head) || !Array.isArray(body.commits)) {
       throw invalidReply("partitions/{p}/commits", "head and commits");
     }
-    return { head: body.head, commits: body.commits };
+    const through = body.through;
+    if (through === undefined) {
+      return { head: body.head, commits: body.commits };
+    }
+    if (!isSeq(through) || through <= after || through > body.head) {
+      throw invalidReply("partitions/{p}/commits", "a through past after");
+    }
+    return { head: body.head, commits: body.commits, through };
   }
 
   /** with `anchor`, serve checks it too; an older serve ignores it */
@@ -960,43 +1235,68 @@ export class ServeDatastoreClient {
       }
       throw error;
     }
+    return partitionBaseOf(body, namespace, "base/partition");
+  }
+
+  /**
+   * many partitions' bases in one request, each read and refused as
+   * basePartition's; `deferred` is one the reply had no rows left for
+   */
+  async basePartitions(
+    partitions: readonly {
+      readonly partition: string;
+      readonly since?: number;
+    }[],
+    namespace: string,
+    signal: AbortSignal,
+    limit?: number,
+  ): Promise<ServePartitionBaseOutcome[]> {
+    const body = await this.#json(
+      {
+        method: "POST",
+        path: "base/partitions",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          partitions,
+          ...(limit === undefined ? {} : { limit }),
+        }),
+      },
+      signal,
+      SERVE_PAGE_MAX_BYTES,
+    );
     if (
-      !isSeq(body.seq) || !isSeq(body.horizon) ||
-      !Array.isArray(body.entries) || !Array.isArray(body.removed)
+      !Array.isArray(body.partitions) ||
+      body.partitions.length !== partitions.length
     ) {
-      throw invalidReply("base/partition", "seq, horizon, entries and removed");
+      throw invalidReply("base/partitions", "one result per partition");
     }
-    const removed: BaseRemoval[] = [];
-    for (const item of body.removed as unknown[]) {
-      const r = item as Record<string, unknown>;
+    return (body.partitions as unknown[]).map((item, i) => {
+      const result = item as Record<string, unknown>;
       if (
-        typeof r !== "object" || r === null || typeof r.key !== "string" ||
-        !["record", "version", "catalog", "forward"].includes(
-          r.section as string,
-        )
+        typeof result !== "object" || result === null ||
+        result.partition !== partitions[i].partition
       ) {
-        throw invalidReply("base/partition", "removals");
+        throw invalidReply("base/partitions", "results in the order asked");
       }
-      removed.push({
-        section: r.section as BaseRemoval["section"],
-        key: r.key,
-      });
-    }
-    let entries: ObservedBaseEntry[];
-    try {
-      entries = body.entries.map((entry) =>
-        observedBaseEntryFromJSON(entry, namespace)
-      );
-    } catch (error) {
-      throw new ServeUpstreamError(
-        200,
-        "invalid_response",
-        `Serve's reply to base/partition holds an entry this copy refuses: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-    }
-    return { seq: body.seq, horizon: body.horizon, entries, removed };
+      switch (result.outcome) {
+        case "read":
+          return {
+            partition: partitions[i].partition,
+            outcome: "read" as const,
+            base: partitionBaseOf(result, namespace, "base/partitions"),
+          };
+        case "gone":
+        case "too-large":
+        case "not-found":
+        case "deferred":
+          return {
+            partition: partitions[i].partition,
+            outcome: result.outcome,
+          };
+        default:
+          throw invalidReply("base/partitions", "an outcome");
+      }
+    });
   }
 
   /** one page of a partition's whole base; serve's seq for it on every page */
@@ -1116,52 +1416,125 @@ export class ServeDatastoreClient {
       readonly holdMs?: number;
       readonly budgetMs?: number;
       readonly catchUp?: CatchUpRequest;
+      /** a shorter TTL a serve a team can take over may grant instead */
+      readonly teamTtlMs?: number;
     } = {},
   ): Promise<LockAcquireReply> {
-    // an older serve ignores a field it does not know; a command's lock
-    // client has often read no reply yet, so it cannot wait to be told
-    const budget = {
-      ...(options.budgetMs !== undefined
-        ? { budgetMs: Math.max(0, Math.floor(options.budgetMs)) }
-        : {}),
-      ...(options.catchUp !== undefined ? { catchUp: options.catchUp } : {}),
-      requestId: crypto.randomUUID(),
-    };
-    try {
-      return await this.#acquireLockAs(lockKey, ttlMs, waitMs, signal, {
-        ...options,
-        budget,
-      });
-    } catch (error) {
-      if (
-        (error instanceof ServeUnreachableError && error.sent === "maybe") ||
-        (error instanceof ServeNotLeaderError && error.inFlight)
-      ) {
-        await this.#cancelLockRequest(budget.requestId);
+    const started = this.#now();
+    let first: unknown;
+    let rideOutUntil: number | undefined;
+    let wait = FIRST_REFUSAL_RETRY_MS;
+    while (true) {
+      // an older serve ignores a field it does not know; a command's lock
+      // client has often read no reply yet, so it cannot wait to be told
+      const budget = {
+        ...(options.budgetMs !== undefined
+          ? {
+            budgetMs: Math.max(
+              0,
+              Math.floor(
+                options.budgetMs -
+                  (first === undefined ? 0 : this.#now() - started),
+              ),
+            ),
+          }
+          : {}),
+        ...(options.catchUp !== undefined ? { catchUp: options.catchUp } : {}),
+        ...(options.teamTtlMs !== undefined && options.holdMs === undefined
+          ? { teamTtlMs: options.teamTtlMs }
+          : {}),
+        requestId: crypto.randomUUID(),
+      };
+      try {
+        return await this.#acquireLockAs(lockKey, ttlMs, waitMs, signal, {
+          ...options,
+          budget,
+          ...(rideOutUntil === undefined ? {} : { refusalUntil: rideOutUntil }),
+        });
+      } catch (error) {
+        first ??= error;
+        if (!lostInFlight(error)) throw first;
+        rideOutUntil ??= this.#now() + this.#lockRefusalBudgetMs;
+        // a request carrying holdMs may be kept and adopted without its id, so
+        // only a command lease is asked for again
+        const reacquires = options.holdMs === undefined;
+        const cancelled = await this.#cancelLockRequest(
+          budget.requestId,
+          reacquires ? { until: rideOutUntil, signal } : undefined,
+        );
+        if (!reacquires || cancelled !== "confirmed") throw first;
+        const left = rideOutUntil - this.#now();
+        if (left <= 0) throw first;
+        try {
+          await this.#delay(Math.min(wait, left), signal);
+        } catch {
+          throw first;
+        }
+        wait = Math.min(wait * 2, MAX_REFUSAL_RETRY_MS);
       }
-      throw error;
     }
   }
 
   /**
-   * best effort: a request serve may still be holding, or may have granted,
-   * is cancelled so its lease never blocks the lock; serve forgets nothing it
-   * never saw, and an older serve answers 404
+   * confirmed only by serve's own reply: the leader released any lease it
+   * granted for the request and refuses the id from then on; an older serve
+   * answers 404, and a cancel a node refused rides out within `until`
    */
-  async #cancelLockRequest(requestId: string): Promise<void> {
-    try {
-      await this.#exchange(
-        {
-          method: "DELETE",
-          path: `locks/requests/${encodeURIComponent(requestId)}`,
-        },
-        AbortSignal.timeout(LOCK_REQUEST_CANCEL_DEADLINE_MS),
-        async (response) => {
-          await response.body?.cancel();
-        },
-      );
-    } catch {
-      // the lease, if any, ends with its TTL
+  async #cancelLockRequest(
+    requestId: string,
+    rideOut?: { readonly until: number; readonly signal: AbortSignal },
+  ): Promise<"confirmed" | "unconfirmed"> {
+    let wait = FIRST_REFUSAL_RETRY_MS;
+    while (true) {
+      let outcome: CancelOutcome;
+      try {
+        outcome = await this.#exchange<CancelOutcome>(
+          {
+            method: "DELETE",
+            path: `locks/requests/${encodeURIComponent(requestId)}`,
+          },
+          this.#timeoutSignal(LOCK_REQUEST_CANCEL_DEADLINE_MS),
+          async (response) => {
+            if (response.ok) {
+              const body = await readBoundedJson(
+                response,
+                "locks/requests/{requestId}",
+                SERVE_ERROR_BODY_MAX_BYTES,
+              ).catch(() => undefined) as
+                | Record<string, unknown>
+                | null
+                | undefined;
+              return body?.cancelled === true ? "confirmed" : "unconfirmed";
+            }
+            if (response.status !== 503) {
+              await response.body?.cancel();
+              return "unconfirmed";
+            }
+            // the cancel is idempotent at serve, so even one a follower may
+            // have relayed is sent again
+            const refusal = await this.#refusal(
+              response,
+              "locks/requests/{requestId}",
+            );
+            return refusal instanceof ServeNotLeaderError
+              ? "refused"
+              : "unconfirmed";
+          },
+        );
+      } catch {
+        // the lease, if any, ends with its TTL
+        return "unconfirmed";
+      }
+      if (outcome !== "refused") return outcome;
+      if (rideOut === undefined) return "unconfirmed";
+      const left = rideOut.until - this.#now();
+      if (left <= 0) return "unconfirmed";
+      try {
+        await this.#delay(Math.min(wait, left), rideOut.signal);
+      } catch {
+        return "unconfirmed";
+      }
+      wait = Math.min(wait * 2, MAX_REFUSAL_RETRY_MS);
     }
   }
 
@@ -1174,6 +1547,7 @@ export class ServeDatastoreClient {
       readonly holdMs?: number;
       readonly catchUp?: CatchUpRequest;
       readonly budget: Readonly<Record<string, unknown>>;
+      readonly refusalUntil?: number;
     },
   ): Promise<LockAcquireReply> {
     const budget = options.budget;
@@ -1183,6 +1557,9 @@ export class ServeDatastoreClient {
         path: "locks",
         headers: { "content-type": "application/json" },
         serverWaitMs: waitMs,
+        ...(options.refusalUntil === undefined
+          ? {}
+          : { refusalUntil: options.refusalUntil }),
         // an older serve ignores `fenced` and grants an unfenced lease; an
         // explicit lease is held for `holdMs` between renewals
         body: JSON.stringify(
@@ -1198,7 +1575,7 @@ export class ServeDatastoreClient {
         ),
       },
       signal,
-      async (response) => {
+      async (response, sentAt) => {
         if (response.status === 409) {
           const body = await readBoundedJson(
             response,
@@ -1232,6 +1609,8 @@ export class ServeDatastoreClient {
         return {
           acquired: true,
           lease: leaseOf(body),
+          sentElapsedMs: this.#now() - sentAt,
+          ...waitedOf(body),
           ...(catchUp === undefined ? {} : { catchUp }),
         };
       },
@@ -1597,11 +1976,83 @@ export class ServeDatastoreClient {
     }
   }
 
+  /** true until a reply says otherwise: an older serve's 404 costs one request */
+  takesHeadBase(): boolean {
+    if (this.#heardReply) return this.#takesHeadBase;
+    const heard = this.#shared.heardFeatures.get(this.#heardKey());
+    return heard === undefined || heard.includes(HEAD_BASE_FEATURE);
+  }
+
+  /**
+   * `consume` reads the gzipped body. A node holding none answers whether
+   * another may: then the next request opens a fresh connection, which the
+   * address may route to a node that does
+   */
+  async headBase<T>(
+    signal: AbortSignal,
+    consume: (body: ReadableStream<Uint8Array>) => Promise<T>,
+  ): Promise<
+    | { readonly kind: "read"; readonly value: T }
+    | { readonly kind: "elsewhere"; readonly retry: boolean }
+  > {
+    return await this.#exchange(
+      {
+        method: "GET",
+        path: "head-base",
+        noRefusalRetry: true,
+        freshAfterConflict: true,
+        bulk: true,
+        replyBytes: HEAD_BASE_REPLY_BYTES,
+      },
+      signal,
+      async (response) => {
+        // a serve too old to name the route
+        if (response.status === 404) {
+          await response.body?.cancel();
+          return { kind: "elsewhere" as const, retry: false };
+        }
+        if (response.status === 409) {
+          let retry = false;
+          try {
+            retry = (await response.json() as { retry?: unknown }).retry ===
+              true;
+          } catch {
+            // an unreadable refusal is not worth asking again for
+          }
+          return { kind: "elsewhere" as const, retry };
+        }
+        if (!response.ok) throw await this.#refusal(response, "head-base");
+        if (
+          response.headers.get("content-type") !== "application/gzip" ||
+          response.body === null
+        ) {
+          await response.body?.cancel();
+          throw invalidReply("head-base", "a gzipped body");
+        }
+        return { kind: "read" as const, value: await consume(response.body) };
+      },
+    );
+  }
+
   /** read before each batch: a takeover to an older serve withdraws it */
   takesBaseDifference(): boolean {
     return this.#heardReply
       ? this.#takesBaseDifference
       : this.#heardFeature(BASE_DIFFERENCE_FEATURE);
+  }
+
+  /** read before each batch: a takeover to an older serve withdraws it */
+  takesBasePartitions(): boolean {
+    return this.#heardReply
+      ? this.#takesBasePartitions
+      : this.#heardFeature(BASE_PARTITIONS_FEATURE);
+  }
+
+  /** read before each batch read: a takeover to an older serve withdraws it */
+  takesChunkBatch(): boolean {
+    return this.#heardReply
+      ? this.#takesChunkBatch
+      : this.#heardFeature(CHUNK_BATCH_FEATURE);
   }
 
   /** false until a reply from serve itself has said it takes batches */
@@ -1613,7 +2064,7 @@ export class ServeDatastoreClient {
   #exchange<T>(
     spec: RequestSpec,
     signal: AbortSignal,
-    read: (response: Response) => Promise<T>,
+    read: (response: Response, sentAt: number) => Promise<T>,
   ): Promise<T> {
     return withSpan(
       "swamp.datastore.v3.serve.request",
@@ -1629,7 +2080,7 @@ export class ServeDatastoreClient {
     span: Span,
     spec: RequestSpec,
     signal: AbortSignal,
-    read: (response: Response) => Promise<T>,
+    read: (response: Response, sentAt: number) => Promise<T>,
   ): Promise<T> {
     const headers = this.#headers(spec);
     let resentOnFreshConnection = false;
@@ -1655,7 +2106,8 @@ export class ServeDatastoreClient {
       }
       const clientInit = this.#clientInit(spec);
       const used = clientInit.client;
-      if (used !== undefined) {
+      const holder = clientInit.holder;
+      if (used !== undefined && holder === undefined) {
         this.#inFlight.set(used, (this.#inFlight.get(used) ?? 0) + 1);
       }
       try {
@@ -1664,19 +2116,23 @@ export class ServeDatastoreClient {
           this.#timeoutSignal(
             serveRequestDeadlineMs(
               this.#timeoutMs,
-              bodyBytesOf(spec.body),
+              bodyBytesOf(spec) + (spec.replyBytes ?? 0),
             ),
           ),
           latch,
           // a leader's address may not answer members: never past the budget
           ...(following
-            ? [this.#timeoutSignal(Math.max(1, this.#refusalBudgetLeft()))]
+            ? [this.#timeoutSignal(
+              Math.max(1, this.#refusalBudgetLeft(this.#readRefusalBudgetMs)),
+            )]
             : []),
         ]);
-        const bodyBytes = bodyBytesOf(spec.body);
+        const bodyBytes = bodyBytesOf(spec);
         const responseMs = serveResponseDeadlineMs(
           spec.responseBaseMs ??
-            (answersWithoutConfirm(spec.method, spec.path)
+            (answersPromptly(spec)
+              ? Math.min(this.#promptResponseBaseMs, this.#responseBaseMs)
+              : answersWithoutConfirm(spec.method, spec.path)
               ? this.#responseBaseMs
               : this.#commitResponseBaseMs),
           this.#timeoutMs,
@@ -1696,14 +2152,25 @@ export class ServeDatastoreClient {
           : undefined;
         let response: Response;
         const sentAt = Date.now();
+        const sentMonotonic = this.#now();
         try {
-          response = await this.#fetch(url, {
-            method: spec.method,
-            headers,
-            ...(spec.body === undefined ? {} : { body: spec.body }),
-            signal: AbortSignal.any([timed, unanswered.signal]),
-            ...clientInit,
-          });
+          response = spec.streamedBody !== undefined
+            ? await streamedRequest(url, {
+              method: spec.method,
+              headers,
+              body: spec.streamedBody,
+              signal: AbortSignal.any([timed, unanswered.signal]),
+              ...(this.#caCerts !== undefined
+                ? { caCerts: this.#caCerts }
+                : {}),
+            })
+            : await this.#fetch(url, {
+              method: spec.method,
+              headers,
+              ...(spec.body === undefined ? {} : { body: spec.body }),
+              signal: AbortSignal.any([timed, unanswered.signal]),
+              ...(used === undefined ? {} : { client: used }),
+            });
         } catch (error) {
           if (latch.aborted && !signal.aborted) {
             throw this.#latched("maybe", latch.reason, spec);
@@ -1719,7 +2186,7 @@ export class ServeDatastoreClient {
           ) {
             // its connection may reach a node that no longer answers: the next
             // request opens a fresh one, which the address may route elsewhere
-            this.#retireConnection();
+            this.#retireConnection(used, holder);
           }
           if (unanswered.signal.aborted && !signal.aborted) {
             if (isReadSpec(spec) && !resentOnFreshConnection) {
@@ -1736,6 +2203,7 @@ export class ServeDatastoreClient {
         } finally {
           clearTimeout(responseTimer);
         }
+        noteServeAnswered(this.baseUrl, this.#shared);
         // serve's clock, which judges a lease's expiry and corrects an offline
         // write's time while serve is unreachable; read before the 429 retry on
         // purpose: a throttled reply's Date is valid
@@ -1750,7 +2218,14 @@ export class ServeDatastoreClient {
         span.setAttribute("http.response.status_code", response.status);
         // a node that is not serving (an old leader, a follower behind, one
         // shutting down): a fresh connection may reach another behind the address
-        if (response.status === 503) this.#retireConnection();
+        if (
+          response.status === 503 && !await landedButUnconfirmed(response)
+        ) {
+          this.#retireConnection(used, holder);
+        }
+        if (response.status === 409 && spec.freshAfterConflict === true) {
+          this.#retireConnection(used, holder);
+        }
         if (response.status === 429 && resends + 1 < this.#maxAttempts) {
           const wait = retryAfterMs(response.headers.get("retry-after"));
           if (wait !== undefined) {
@@ -1796,6 +2271,11 @@ export class ServeDatastoreClient {
           this.#takesBaseDifference = features.includes(
             BASE_DIFFERENCE_FEATURE,
           );
+          this.#takesHeadBase = features.includes(HEAD_BASE_FEATURE);
+          this.#takesChunkBatch = features.includes(CHUNK_BATCH_FEATURE);
+          this.#takesBasePartitions = features.includes(
+            BASE_PARTITIONS_FEATURE,
+          );
           this.#shared.heardFeatures.set(this.#heardKey(), features);
           this.#heardReply = true;
           this.#initiatorMode = initiatorModeOf(
@@ -1835,13 +2315,24 @@ export class ServeDatastoreClient {
             this.#shared.refusalStreaks.set(this.baseUrl, this.#now());
           }
           refusedAt ??= this.#now();
+          // a lock request is refused before the leader takes it, so it rides a
+          // whole takeover out; a read stops sooner, as work may go offline
+          const budget = isLockAcquire(spec)
+            ? this.#lockRefusalBudgetMs
+            : this.#readRefusalBudgetMs;
           const left = Math.min(
-            this.#refusalBudgetLeft(),
-            this.#readRefusalBudgetMs - (this.#now() - refusedAt),
+            this.#refusalBudgetLeft(budget),
+            budget - (this.#now() - refusedAt),
+            (spec.refusalUntil ?? Infinity) - this.#now(),
           );
           if (spec.noRefusalRetry === true || left <= 0) throw refusal;
           const hinted = retryAfterMs(response.headers.get("retry-after"));
-          const wait = Math.max(
+          const grace = isLockAcquire(spec)
+            ? lockGraceMs(
+              response.headers.get(SERVE_DATASTORE_LOCK_GRACE_HEADER),
+            )
+            : undefined;
+          const wait = grace !== undefined ? Math.min(grace, left) : Math.max(
             Math.min(refusalWaitMs, hinted ?? Infinity, left),
             Math.min(FIRST_REFUSAL_RETRY_MS, left),
           );
@@ -1862,7 +2353,7 @@ export class ServeDatastoreClient {
           continue;
         }
         try {
-          return await read(response);
+          return await read(response, sentMonotonic);
         } catch (error) {
           // The request reached serve: a failure reading its reply may have
           // come after serve acted on it.
@@ -1872,7 +2363,10 @@ export class ServeDatastoreClient {
           throw this.#unreachable(error, signal, "maybe");
         }
       } finally {
-        if (used !== undefined) this.#settle(used);
+        if (used !== undefined) {
+          if (holder !== undefined) holder.settle(used);
+          else this.#settle(used);
+        }
       }
     }
   }
@@ -1885,7 +2379,7 @@ export class ServeDatastoreClient {
     return reason instanceof ServeLeaseLapsedLatch
       ? new ServeLeaseLapsedRequestError(this.baseUrl, sent, reason, {
         route: `${spec.method} ${routeTemplate(spec.path)}`,
-        bodyBytes: bodyBytesOf(spec.body),
+        bodyBytes: bodyBytesOf(spec),
       })
       : new ServeUnreachableError(this.baseUrl, sent, reason);
   }
@@ -1922,10 +2416,10 @@ export class ServeDatastoreClient {
     return new ServeUnreachableError(this.baseUrl, sent, error);
   }
 
-  #refusalBudgetLeft(): number {
+  #refusalBudgetLeft(budget: number): number {
     const started = this.#shared.refusalStreaks.get(this.baseUrl);
-    if (started === undefined) return this.#readRefusalBudgetMs;
-    return this.#readRefusalBudgetMs - (this.#now() - started);
+    if (started === undefined) return budget;
+    return budget - (this.#now() - started);
   }
 
   #url(spec: RequestSpec, origin: string = this.baseUrl): string {
@@ -1958,13 +2452,21 @@ export class ServeDatastoreClient {
     return headers;
   }
 
-  #clientInit(spec: RequestSpec): { client?: Deno.HttpClient } {
+  #clientInit(
+    spec: RequestSpec,
+  ): { client?: Deno.HttpClient; holder?: SharedServeHttp } {
+    // its own node:http connection, never a fetch client's
+    if (spec.streamedBody !== undefined) return {};
     if (
       spec.bulk === true && this.#makeBulkHttpClient !== undefined &&
-      bodyBytesOf(spec.body) >= BULK_MIN_BODY_BYTES
+      bodyBytesOf(spec) >= BULK_MIN_BODY_BYTES
     ) {
       this.#bulkHttpClient ??= this.#makeBulkHttpClient();
       return { client: this.#bulkHttpClient };
+    }
+    if (this.#sharedHttpOf !== undefined) {
+      const holder = this.#sharedHttpOf();
+      return { client: holder.take(), holder };
     }
     const make = this.#makeHttpClient ??
       (this.#ownConnectionAfterRetire
@@ -1985,7 +2487,8 @@ export class ServeDatastoreClient {
     if (this.#retiredClients.delete(client)) client.close();
   }
 
-  #retireConnection(): void {
+  #retireConnection(used?: Deno.HttpClient, holder?: SharedServeHttp): void {
+    if (holder !== undefined && used !== undefined) holder.retire(used);
     const clients = [this.#httpClient, this.#bulkHttpClient];
     this.#httpClient = undefined;
     this.#bulkHttpClient = undefined;
@@ -2001,11 +2504,27 @@ export class ServeDatastoreClient {
   }
 }
 
+/**
+ * a 503 naming the seq of a commit that landed and is not yet confirmed comes
+ * from a serving node, so its connection is kept for the re-send
+ */
+async function landedButUnconfirmed(response: Response): Promise<boolean> {
+  try {
+    const body: unknown = await response.clone().json();
+    return typeof body === "object" && body !== null &&
+      typeof (body as { seq?: unknown }).seq === "number";
+  } catch {
+    return false;
+  }
+}
+
 // Span attributes leave the machine through an OTLP exporter, so a route
 // names its kind of resource, never a partition, chunk, lease or txn id.
 export function routeTemplate(path: string): string {
   const [head, id, ...rest] = path.split("/");
-  if (id === undefined || path === "chunks/has") return path;
+  if (id === undefined || path === "chunks/has" || path === "chunks/batch") {
+    return path;
+  }
   return [head, `{${ROUTE_PARAMS[head] ?? "id"}}`, ...rest].join("/");
 }
 
@@ -2274,6 +2793,20 @@ function retryAfterSeconds(header: string | null): number | undefined {
   return Number(header.trim());
 }
 
+function waitedOf(body: unknown): { waitedMs?: number } {
+  const waitedMs = (body as { waitedMs?: unknown } | null)?.waitedMs;
+  return typeof waitedMs === "number" && Number.isSafeInteger(waitedMs) &&
+      waitedMs >= 0
+    ? { waitedMs }
+    : {};
+}
+
+function lockGraceMs(header: string | null): number | undefined {
+  if (header === null || !/^\s*\d{1,9}\s*$/.test(header)) return undefined;
+  const ms = Number(header.trim());
+  return ms > 0 ? Math.min(ms, MAX_LOCK_GRACE_WAIT_MS) : undefined;
+}
+
 function retryAfterMs(header: string | null): number | undefined {
   const seconds = retryAfterSeconds(header);
   if (seconds !== undefined) return seconds * 1000;
@@ -2348,9 +2881,22 @@ function neverConnected(error: Error): boolean {
     error.message.includes("tcp connect error");
 }
 
+function certificateRefusedBeforeSending(error: unknown): boolean {
+  if (!(error instanceof ServeUnreachableError) || error.sent !== "never") {
+    return false;
+  }
+  let current: unknown = error.cause;
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH; depth++) {
+    if (current instanceof StreamedTlsRefusedError) return true;
+    if (!(current instanceof Error)) return false;
+    current = current.cause;
+  }
+  return false;
+}
+
 /**
- * ownConnection keeps the client off the shared fetch pool, so its requests
- * never queue behind another client's upload
+ * ownConnection keeps the client off the process's shared connection, so its
+ * requests never queue behind another client's upload
  */
 export function serveDatastoreClientFor(
   target: ServeUpstreamTarget,
@@ -2363,14 +2909,15 @@ export function serveDatastoreClientFor(
   return new ServeDatastoreClient({
     baseUrl: target.serverUrl,
     namespace,
+    ...(caCerts !== undefined ? { caCerts } : {}),
     ...(target.token !== undefined ? { token: target.token } : {}),
     extraHeaders: target.extraHeaders,
-    ...(caCerts !== undefined || options.ownConnection === true
+    ...(options.ownConnection === true
       ? {
         httpClient: () =>
           Deno.createHttpClient(caCerts !== undefined ? { caCerts } : {}),
       }
-      : {}),
+      : { sharedHttp: () => sharedServeHttpFor(target.serverUrl, caCerts) }),
     bulkHttpClient: () => Deno.createHttpClient(bulkHttpClientOptions(caCerts)),
   });
 }
@@ -2398,4 +2945,57 @@ export function bulkHttpClientOptions(
     poolIdleTimeout: BULK_POOL_IDLE_TIMEOUT_MS,
     ...(caCerts !== undefined ? { caCerts } : {}),
   };
+}
+
+/** serve has no batch chunk read; read one chunk at a time */
+export class ChunkBatchUnsupportedError extends Error {
+  constructor(serveUrl: string) {
+    super(`Serve at ${serveUrl} does not answer batch chunk reads`);
+    this.name = "ChunkBatchUnsupportedError";
+  }
+}
+
+/** a partition's base as serve sent it, refused whole on any entry this copy refuses */
+function partitionBaseOf(
+  body: Record<string, unknown>,
+  namespace: string,
+  route: string,
+): ServePartitionBase {
+  if (
+    !isSeq(body.seq) || !isSeq(body.horizon) ||
+    !Array.isArray(body.entries) || !Array.isArray(body.removed)
+  ) {
+    throw invalidReply(route, "seq, horizon, entries and removed");
+  }
+  const removed: BaseRemoval[] = [];
+  for (const item of body.removed as unknown[]) {
+    const r = item as Record<string, unknown>;
+    if (
+      typeof r !== "object" || r === null || typeof r.key !== "string" ||
+      !["record", "version", "catalog", "forward"].includes(
+        r.section as string,
+      )
+    ) {
+      throw invalidReply(route, "removals");
+    }
+    removed.push({
+      section: r.section as BaseRemoval["section"],
+      key: r.key,
+    });
+  }
+  let entries: ObservedBaseEntry[];
+  try {
+    entries = body.entries.map((entry) =>
+      observedBaseEntryFromJSON(entry, namespace)
+    );
+  } catch (error) {
+    throw new ServeUpstreamError(
+      200,
+      "invalid_response",
+      `Serve's reply to ${route} holds an entry this copy refuses: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+  return { seq: body.seq, horizon: body.horizon, entries, removed };
 }

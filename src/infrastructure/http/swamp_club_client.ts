@@ -24,6 +24,8 @@ import {
   mergeIdentityHeaders,
 } from "./client_identity.ts";
 import type { Fetcher } from "./recording_fetcher.ts";
+import { refusedRedirectError } from "./refused_redirect.ts";
+import { isRedirectStatus } from "../../domain/auth/server_url.ts";
 import {
   DEFAULT_ISSUE_FILING_SOURCE,
   type IssueFilingSource,
@@ -192,13 +194,25 @@ export type RevokePresentingApiKeyResult =
 
 const MAX_ERROR_BODY_CHARS = 200;
 
+const TWO_FACTOR_SIGN_IN_REFUSED =
+  "This account has two-factor authentication on, so a password sign-in " +
+  "from the CLI can't complete. Run 'swamp auth login' at a terminal " +
+  "without --username, --password or --no-browser to approve it in your " +
+  "browser, or for scripts create a personal API key on your swamp-club " +
+  "profile and set SWAMP_API_KEY.";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export interface SignInResponse {
   token: string;
   user: {
     id: string;
     email: string;
     name: string;
-    username: string;
+    // whoami supplies it after login when a server leaves it out
+    username?: string;
   };
 }
 
@@ -372,10 +386,26 @@ export class SwampClubClient {
       );
     }
 
-    const data = await res.json();
+    let data: unknown;
+    try {
+      data = await res.json();
+    } catch {
+      data = undefined;
+    }
+    if (isRecord(data) && data.twoFactorRedirect === true) {
+      throw new UserError(TWO_FACTOR_SIGN_IN_REFUSED);
+    }
+    if (
+      !isRecord(data) || typeof data.token !== "string" || !data.token ||
+      !isRecord(data.user)
+    ) {
+      throw new UserError(
+        `Sign-in failed (HTTP ${res.status}): the server returned no session token.`,
+      );
+    }
     return {
       token: data.token,
-      user: data.user,
+      user: data.user as SignInResponse["user"],
     };
   }
 
@@ -401,6 +431,54 @@ export class SwampClubClient {
 
     const data = await res.json();
     return { id: data.id, key: data.key };
+  }
+
+  /** the account behind a session token, or null when the session is not live */
+  async sessionAccount(
+    sessionToken: string,
+    signal?: AbortSignal,
+  ): Promise<{ id: string; username: string } | null> {
+    const res = await this.fetch("/api/auth/get-session", {
+      method: "GET",
+      headers: { "Authorization": `Bearer ${sessionToken}` },
+    }, signal);
+    if (!res.ok) {
+      await res.body?.cancel();
+      if (res.status === 401) return null;
+      throw new UserError(`Session lookup failed (HTTP ${res.status})`);
+    }
+    const data: unknown = await res.json();
+    const user = typeof data === "object" && data !== null && "user" in data
+      ? data.user
+      : null;
+    if (
+      typeof user === "object" && user !== null && "id" in user &&
+      typeof user.id === "string" && user.id !== ""
+    ) {
+      const username = "username" in user && typeof user.username === "string"
+        ? user.username
+        : "";
+      return { id: user.id, username };
+    }
+    return null;
+  }
+
+  /** ends a session token; one already ended is not an error */
+  async endSession(sessionToken: string, signal?: AbortSignal): Promise<void> {
+    const res = await this.fetch("/api/auth/sign-out", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${sessionToken}`,
+      },
+      body: "{}",
+    }, signal);
+    await res.body?.cancel();
+    if (!res.ok && res.status !== 401) {
+      throw new UserError(
+        `Signing the session out failed (HTTP ${res.status})`,
+      );
+    }
   }
 
   // retries transient failures like registry reads: push and quality decide on its answer;
@@ -455,6 +533,8 @@ export class SwampClubClient {
       res = await fetch(`${this.serverUrl}/api/whoami`, {
         method: "GET",
         headers,
+        // a redirect is classified refused, never followed with the key
+        redirect: "manual",
         signal,
       });
     } catch (error) {
@@ -668,12 +748,33 @@ export class SwampClubClient {
 
     if (!res.ok) {
       const text = await res.text();
-      if (res.status === 404) {
-        throw new UserError(`Issue #${issueNumber} not found.`);
+      const reason = serverErrorOf(text) ?? text;
+      switch (res.status) {
+        case 401:
+          throw new UserError(
+            "Stored API key is no longer valid. Run 'swamp auth login' to re-authenticate.",
+            "invalid_api_key",
+          );
+        case 403:
+          throw new UserError(
+            `Not allowed to change issue #${issueNumber}'s status: only its author or a Lab admin can close or reopen it.`,
+            "forbidden",
+          );
+        case 404:
+          throw new UserError(`Issue #${issueNumber} not found.`, "not_found");
+        case 422:
+          throw new UserError(
+            `Issue #${issueNumber} cannot be ${
+              status === "closed" ? "closed" : "reopened"
+            }: ${reason}`,
+            "invalid_transition",
+          );
+        default:
+          throw new UserError(
+            `Failed to update issue #${issueNumber} status (HTTP ${res.status}): ${reason}`,
+            "status_change_failed",
+          );
       }
-      throw new UserError(
-        `Failed to update issue #${issueNumber} status (HTTP ${res.status}): ${text}`,
-      );
     }
 
     const data = await res.json();
@@ -743,10 +844,10 @@ export class SwampClubClient {
     if (apiKey) {
       headers["x-api-key"] = apiKey;
     }
-    const res = await this.fetch(`/api/v1/lab/issues/${issueNumber}`, {
-      method: "GET",
-      headers,
-    });
+    const { response: res, outcome } = await this.fetchRetrying(
+      `/api/v1/lab/issues/${issueNumber}`,
+      { method: "GET", headers },
+    );
 
     if (!res.ok) {
       const text = await res.text();
@@ -754,7 +855,9 @@ export class SwampClubClient {
         throw new UserError(`Issue #${issueNumber} not found.`);
       }
       throw new UserError(
-        `Failed to fetch issue #${issueNumber} (HTTP ${res.status}): ${text}`,
+        `Failed to fetch issue #${issueNumber} (HTTP ${res.status})${
+          retriedSuffix(outcome)
+        }: ${text}`,
       );
     }
 
@@ -849,12 +952,17 @@ export class SwampClubClient {
     if (apiKey) {
       headers["x-api-key"] = apiKey;
     }
-    const res = await this.fetch(path, { method: "GET", headers });
+    const { response: res, outcome } = await this.fetchRetrying(path, {
+      method: "GET",
+      headers,
+    });
 
     if (!res.ok) {
       const text = await res.text();
       throw new UserError(
-        `Failed to search issues (HTTP ${res.status}): ${text}`,
+        `Failed to search issues (HTTP ${res.status})${
+          retriedSuffix(outcome)
+        }: ${text}`,
       );
     }
 
@@ -890,7 +998,7 @@ export class SwampClubClient {
     username: string,
     signal?: AbortSignal,
   ): Promise<GenesisPass> {
-    const res = await this.fetch(
+    const { response: res, outcome } = await this.fetchRetrying(
       `/api/u/${encodeURIComponent(username)}/genesis`,
       { method: "GET", headers: {} },
       signal,
@@ -902,7 +1010,9 @@ export class SwampClubClient {
         throw new UserError(`No quest pass found for ${username}.`);
       }
       throw new UserError(
-        `Failed to fetch quest pass (HTTP ${res.status}): ${text}`,
+        `Failed to fetch quest pass (HTTP ${res.status})${
+          retriedSuffix(outcome)
+        }: ${text}`,
       );
     }
 
@@ -916,7 +1026,7 @@ export class SwampClubClient {
   async fetchGhostGenesisPass(
     signal?: AbortSignal,
   ): Promise<GenesisPass> {
-    const res = await this.fetch(
+    const { response: res, outcome } = await this.fetchRetrying(
       "/api/quest/genesis/ghost",
       { method: "GET", headers: {} },
       signal,
@@ -925,7 +1035,9 @@ export class SwampClubClient {
     if (!res.ok) {
       const text = await res.text();
       throw new UserError(
-        `Failed to fetch ghost quest pass (HTTP ${res.status}): ${text}`,
+        `Failed to fetch ghost quest pass (HTTP ${res.status})${
+          retriedSuffix(outcome)
+        }: ${text}`,
       );
     }
 
@@ -993,7 +1105,7 @@ export class SwampClubClient {
     collectiveSlug: string,
     signal?: AbortSignal,
   ): Promise<ListCollectiveTokensResponse> {
-    const res = await this.fetch(
+    const { response: res, outcome } = await this.fetchRetrying(
       `/api/v1/collectives/${encodeURIComponent(collectiveSlug)}/api-tokens`,
       {
         method: "GET",
@@ -1022,7 +1134,9 @@ export class SwampClubClient {
         );
       }
       throw new UserError(
-        `Failed to list collective tokens (HTTP ${res.status}): ${text}`,
+        `Failed to list collective tokens (HTTP ${res.status})${
+          retriedSuffix(outcome)
+        }: ${text}`,
       );
     }
 
@@ -1272,6 +1386,7 @@ export class SwampClubClient {
       res = await doFetch(`${this.serverUrl}/api/inbox/summary`, {
         method: "GET",
         headers,
+        redirect: "manual",
         signal,
       });
     } catch (error) {
@@ -1421,7 +1536,7 @@ export class SwampClubClient {
     }
     if (options.before !== undefined) params.set("before", options.before);
     const query = params.size > 0 ? `?${params}` : "";
-    const res = await this.fetch(
+    const { response: res, outcome } = await this.fetchRetrying(
       `/api/inbox/messages${query}`,
       { method: "GET", headers: { "x-api-key": apiKey } },
       signal,
@@ -1432,6 +1547,7 @@ export class SwampClubClient {
         "list your inbox",
         NO_INBOX_MESSAGE,
         signal,
+        outcome,
       );
     }
     const page = parseInboxMessagePage(await this.readInboxJson(res, signal));
@@ -1446,7 +1562,7 @@ export class SwampClubClient {
     id: string,
     signal?: AbortSignal,
   ): Promise<InboxMessage> {
-    const res = await this.fetch(
+    const { response: res, outcome } = await this.fetchRetrying(
       `/api/inbox/messages/${encodeURIComponent(id)}`,
       { method: "GET", headers: { "x-api-key": apiKey } },
       signal,
@@ -1457,6 +1573,7 @@ export class SwampClubClient {
         `fetch message ${id}`,
         `Message ${id} not found.`,
         signal,
+        outcome,
       );
     }
     const message = parseInboxMessage(await this.readInboxJson(res, signal));
@@ -1531,6 +1648,7 @@ export class SwampClubClient {
     action: string,
     notFoundMessage: string,
     signal?: AbortSignal,
+    outcome?: RetryOutcome,
   ): Promise<UserError> {
     // 401 and 404 need no body, so a stalled one cannot blur them.
     if (res.status === 401) {
@@ -1548,10 +1666,11 @@ export class SwampClubClient {
       return new UserError(INBOX_REQUIRES_USER_MESSAGE);
     }
     const detail = code !== undefined ? sanitizeFieldText(code, 200) : "";
+    const after = retriedSuffix(outcome);
     return new UserError(
       detail
-        ? `Failed to ${action} (HTTP ${res.status}): ${detail}`
-        : `Failed to ${action} (HTTP ${res.status}).`,
+        ? `Failed to ${action} (HTTP ${res.status})${after}: ${detail}`
+        : `Failed to ${action} (HTTP ${res.status})${after}.`,
     );
   }
 
@@ -1580,6 +1699,23 @@ export class SwampClubClient {
     }
   }
 
+  // refused with or without a key, since signIn carries the password in its body
+  private async refuseRedirect(
+    res: Response,
+    method: string | undefined,
+    path: string,
+  ): Promise<void> {
+    if (!isRedirectStatus(res.status)) return;
+    await res.body?.cancel();
+    throw refusedRedirectError(
+      this.serverUrl,
+      method ?? "GET",
+      path,
+      res.status,
+      res.headers.get("location"),
+    );
+  }
+
   // an idempotent read through fetchWithTransientRetry, failing with the messages fetch() uses
   private async fetchRetrying(
     path: string,
@@ -1591,7 +1727,8 @@ export class SwampClubClient {
     const doFetch = this.options.fetch ?? globalThis.fetch;
     try {
       const { response, outcome } = await fetchWithTransientRetry(
-        (signal) => doFetch(url, { ...init, headers, signal }),
+        (signal) =>
+          doFetch(url, { ...init, headers, signal, redirect: "manual" }),
         {
           method: init.method,
           target: describeRequestTarget(url),
@@ -1600,6 +1737,7 @@ export class SwampClubClient {
           sleep: this.options.sleep,
         },
       );
+      await this.refuseRedirect(response, init.method, path);
       if (response.status === 429) {
         throw rateLimitError({
           ...(await readRateLimit(response)),
@@ -1661,13 +1799,20 @@ export class SwampClubClient {
     const doFetch = this.options.fetch ?? globalThis.fetch;
     try {
       const res = await fetchWithRateLimitRetry(
-        () => doFetch(url, { ...init, headers, signal: attemptSignal() }),
+        () =>
+          doFetch(url, {
+            ...init,
+            headers,
+            signal: attemptSignal(),
+            redirect: "manual",
+          }),
         {
           method: init.method,
           signal: callerSignal,
           sleep: this.options.sleep,
         },
       );
+      await this.refuseRedirect(res, init.method, path);
       if (res.status === 429) {
         throw rateLimitError({
           ...(await readRateLimit(res)),

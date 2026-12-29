@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { WorkspaceCreateReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { createContext, type GlobalOptions } from "../context.ts";
 import { commandTargetOf, withRemoteOptions } from "../remote_run.ts";
@@ -44,6 +45,7 @@ export async function runServeWorkspaceCreate(
     options,
     namedWorkspaceRequest("workspace.create", name),
     deps,
+    WorkspaceCreateReplySchema,
   );
   renderWorkspaceCreate(response.data, mode, commandTargetOf(options));
 }

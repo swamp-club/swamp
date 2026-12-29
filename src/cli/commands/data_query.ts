@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  DataQueryPartReplySchema,
+  DataQueryReplySchema,
+} from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
@@ -42,16 +46,20 @@ import { UserError } from "../../domain/errors.ts";
 import { createLatestRunResolver } from "../../domain/workflows/workflow_lookup.ts";
 import { createModelReferenceResolver } from "../../domain/models/model_lookup.ts";
 import {
-  requestServerResponse,
+  MalformedServerReplyError,
+  type RequestResponseOptions,
+  requestServerParts,
   resolveServerTokenFromOptions,
   resolveServeUrl,
   withRemoteOptions,
 } from "../remote_run.ts";
 import type {
+  DataQueryInPartsPayload,
   DataQueryPayload,
   DataQueryResponse,
 } from "../../serve/protocol.ts";
 import type { OutputMode } from "../../presentation/output/output.ts";
+import { assembleQueryReply } from "../../serve/data_query_parts.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -80,6 +88,34 @@ export function remoteQueryPayload(
   };
 }
 
+/** in parts, so no reply is one string; a serve that predates them replies whole */
+export async function requestRemoteQuery(
+  target: RequestResponseOptions,
+  payload: DataQueryPayload,
+): Promise<DataQueryData> {
+  const inParts: DataQueryInPartsPayload = { ...payload, inParts: true };
+  const { payload: reply, parts } = await requestServerParts<
+    DataQueryResponse
+  >(
+    target,
+    { type: "data.query", payload: inParts },
+    { reply: DataQueryReplySchema, part: DataQueryPartReplySchema },
+  );
+  const data = reply.data as unknown as DataQueryData;
+  if (reply.partItems === undefined) return data;
+  const assembled = assembleQueryReply(data, parts, reply.partItems);
+  // a part cannot say whether it holds records or projections, so they are checked once placed
+  const parsed = DataQueryReplySchema.safeParse({ data: assembled });
+  if (!parsed.success) {
+    throw new MalformedServerReplyError(
+      target.server,
+      "data.query",
+      parsed.error.issues[0],
+    );
+  }
+  return assembled;
+}
+
 /**
  * the match count comes from the records the response carries, not its total,
  * so a malformed response fails clearly instead of crashing the renderer.
@@ -90,6 +126,7 @@ export async function renderRemoteQueryResponse(
   outputMode: OutputMode,
   single: boolean,
   sink?: Sink,
+  page: { limit?: number; cursor?: string; stderr?: Sink } = {},
 ): Promise<void> {
   if (single) {
     const matches = data.projected
@@ -104,7 +141,12 @@ export async function renderRemoteQueryResponse(
     });
     if (error) throw userErrorFromSwampError(error);
   }
-  await createDataQueryRenderer(outputMode, false, { single, sink }).handlers()
+  await createDataQueryRenderer(outputMode, false, {
+    single,
+    sink,
+    predicate,
+    ...page,
+  }).handlers()
     .completed({ kind: "completed", data });
 }
 
@@ -201,24 +243,23 @@ export const dataQueryCommand = withRemoteOptions(
       server,
       options,
     );
-    const response = await requestServerResponse<DataQueryResponse>(
+    const data = await requestRemoteQuery(
       { server, token },
-      {
-        type: "data.query",
-        payload: remoteQueryPayload(predicate, {
-          limit: options.limit as number | undefined,
-          select: options.select as string | undefined,
-          single,
-          sort,
-          cursor,
-        }),
-      },
+      remoteQueryPayload(predicate, {
+        limit: options.limit as number | undefined,
+        select: options.select as string | undefined,
+        single,
+        sort,
+        cursor,
+      }),
     );
     await renderRemoteQueryResponse(
       predicate,
-      response.data as unknown as DataQueryData,
+      data,
       ctx.outputMode,
       single,
+      undefined,
+      { limit: options.limit, cursor },
     );
     return;
   }
@@ -285,6 +326,9 @@ export const dataQueryCommand = withRemoteOptions(
 
   const renderer = createDataQueryRenderer(ctx.outputMode, showNamespace, {
     single,
+    predicate,
+    limit: options.limit,
+    cursor,
   });
   await consumeStream(
     dataQuery(libCtx, deps, {

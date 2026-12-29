@@ -18,7 +18,12 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
-import { computeTlsTrustEnv } from "./tls_trust.ts";
+import {
+  computeTlsTrustEnv,
+  recordTlsTrustSetBySwamp,
+  tlsTrustSetBySwamp,
+} from "./tls_trust.ts";
+import { ProcessRuntime } from "./process_runtime.ts";
 
 Deno.test("computeTlsTrustEnv: defaults DENO_TLS_CA_STORE to system,mozilla when unset", () => {
   const mutations = computeTlsTrustEnv({});
@@ -83,4 +88,19 @@ Deno.test("computeTlsTrustEnv: no mutations when user has set everything", () =>
     SSL_CERT_FILE: "/etc/ca-bundle.pem",
   });
   assertEquals(mutations, {});
+});
+
+Deno.test("recordTlsTrustSetBySwamp: keeps the store swamp chose as swamp's, a DENO_CERT mapped from the user's SSL_CERT_FILE as the user's, per runtime", () => {
+  const runtime = new ProcessRuntime("tls-trust-test");
+  runtime.run(() => {
+    recordTlsTrustSetBySwamp(
+      computeTlsTrustEnv({ SSL_CERT_FILE: "/etc/ssl/mine.pem" }),
+    );
+    assertEquals(tlsTrustSetBySwamp(), {
+      DENO_TLS_CA_STORE: "system,mozilla",
+    });
+  });
+  new ProcessRuntime("another").run(() => {
+    assertEquals(tlsTrustSetBySwamp(), {});
+  });
 });

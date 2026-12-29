@@ -17,6 +17,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { ModelMethodRunInput } from "../../libswamp/models/run.ts";
+import {
+  adminDefinedTypes,
+  approveAdminDefinition,
+  definitionWriteRestrictions,
+  endApproval,
+  endApprovalOfChanged,
+} from "../admin_defined_types.ts";
+import { isPolicyModelType } from "../../domain/models/control_plane_types.ts";
 import {
   INTEGRATION_DATA_NAME,
   INTEGRATION_MODEL_TYPE,
@@ -40,6 +49,14 @@ import {
   modelDelete,
   modelDeletePreview,
 } from "../../libswamp/models/delete.ts";
+import {
+  createModelLifecycleSetDeps,
+  modelLifecycleSet,
+} from "../../libswamp/models/lifecycle_set.ts";
+import {
+  createModelLifecycleHistoryDeps,
+  modelLifecycleHistory,
+} from "../../libswamp/models/lifecycle_history.ts";
 import {
   createModelEditDeps,
   modelEdit,
@@ -79,8 +96,12 @@ import {
   typeDescribe,
 } from "../../libswamp/types/describe.ts";
 import { isSwampError } from "../../libswamp/errors.ts";
-import { modelMethodRun } from "../../libswamp/models/run.ts";
 import {
+  modelMethodRun,
+  type ResolvedBehavior,
+} from "../../libswamp/models/run.ts";
+import {
+  currentDiagnosticTally,
   observeDiagnosticPhase,
   withDiagnosticArea,
 } from "../../domain/diagnostics/diagnostic_phase.ts";
@@ -101,9 +122,16 @@ import {
   nestedRunReadDecider,
 } from "./nested_run_redaction.ts";
 import {
+  filterModelSearchItems,
   modelSearch,
   type ModelSearchDeps,
+  type ModelSearchItem,
 } from "../../libswamp/models/search.ts";
+import {
+  createLifecycleStatesDeps,
+  lookUpLifecycleStates,
+} from "../../libswamp/models/lifecycle_states.ts";
+import { createCurrentWorkspaceLookup } from "../../libswamp/workspace/current_workspace.ts";
 import {
   resolveOutputIdReference,
   resolveOutputReference,
@@ -112,7 +140,12 @@ import {
   typeSearch,
   type TypeSearchDeps,
 } from "../../libswamp/types/search.ts";
-import { createModelMethodRunDeps } from "../deps.ts";
+import {
+  createModelMethodRunDeps,
+  createRecordLock,
+  createStepLockHook,
+  refreshCatalogAfterLockPull,
+} from "../deps.ts";
 import { withRunSyncGate, withSharedSyncGate } from "../sync_gate.ts";
 import { createCommandTelemetry } from "../telemetry.ts";
 import { serializeEvent } from "../serializer.ts";
@@ -122,12 +155,14 @@ import type {
   ModelEditPayload,
   ModelEvaluatePayload,
   ModelGetPayload,
+  ModelLifecycleHistoryPayload,
+  ModelLifecycleSetPayload,
   ModelMethodDescribePayload,
   ModelMethodHistoryGetPayload,
   ModelMethodHistoryLogsPayload,
   ModelMethodHistorySearchPayload,
   ModelMethodRunPayload,
-  ModelOutputDataPayload,
+  ModelOutputDataInPartsPayload,
   ModelOutputGetPayload,
   ModelOutputLogsPayload,
   ModelOutputSearchPayload,
@@ -137,12 +172,17 @@ import type {
   ModelUsageSummaryPayload,
   ModelValidatePayload,
 } from "../protocol.ts";
+import { contentPieces } from "../data_get_parts.ts";
 import {
   type DefinitionLookupResult,
   findDefinitionByIdGlobal,
   findDefinitionByIdOrName,
   findDefinitionsByIdGlobal,
 } from "../../domain/models/model_lookup.ts";
+import {
+  behaviorRunResource,
+  methodRunCheck,
+} from "./method_run_authorization.ts";
 import type { AccessResource } from "../../domain/access/access_decision_service.ts";
 import type { Action } from "../../domain/access/action.ts";
 import {
@@ -185,18 +225,23 @@ import { RegistryCapacityError } from "../active_run_registry.ts";
 import { RunEventBuffer } from "../run_event_buffer.ts";
 import { deleteActiveRun, writeActiveRun } from "../active_run_tracker.ts";
 import {
+  accessCallerOf,
   authorizeAnyOrReject,
   authorizeOrReject,
   authorizeRetag,
   clientErrorDetails,
   confirmRunReplicated,
   type ConnectionContext,
+  creationTagResources,
   exceptionTypeForClient,
   filterByResources,
   getConnectionClient,
   handlerLibSwampContext,
   isAdminOnlyModelType,
+  isAllowed,
+  isAppRequestId,
   isAuthorized,
+  isCeilinged,
   LibSwampStreamError,
   lockTimeoutErrorForClient,
   pushChangedToRemote,
@@ -223,6 +268,7 @@ import {
   authorizeResolved,
   type CanonicalResources,
   canonicalResources,
+  grantHistoryRefusal,
   modelAccessResource,
   recordedRunModel,
   resolveModelTarget,
@@ -236,7 +282,10 @@ import {
   runInRootUnitOfWork,
   servesV3Datastore,
 } from "../../infrastructure/persistence/repo_unit_of_work.ts";
-import { TimeSlice } from "../../infrastructure/persistence/scan_permits.ts";
+import {
+  mapBounded,
+  TimeSlice,
+} from "../../infrastructure/persistence/scan_permits.ts";
 import { containedLogFileReader } from "./log_file_containment.ts";
 import {
   DataVersionConflictError,
@@ -248,9 +297,12 @@ import {
   definitionRetargetSourcesChanged,
   expressionsAddedByEdit,
 } from "../../domain/expressions/expression_references.ts";
+import { containsVaultExpression } from "../../domain/expressions/expression_evaluation_service.ts";
+import { extractExpressions } from "../../domain/expressions/expression_parser.ts";
 import {
   authorizeExpressionReferences,
   authorizeRunInputExpressions,
+  shown,
 } from "./expression_reference_authorization.ts";
 
 const logger = getSwampLogger(["serve", "connection"]);
@@ -454,7 +506,7 @@ async function firstIntegrationRegisterLock(
 }
 
 /**
- * an app's run names the type its grant pinned; a definition of any other type
+ * an app's run names the types its grant pinned; a definition of any other type
  * under that name is refused, so a listed name cannot reach `command/shell`
  */
 function expectedTypeRefusal(
@@ -462,17 +514,21 @@ function expectedTypeRefusal(
   target: MethodRunTarget,
 ): string | null {
   if (payload.expectedType === undefined) return null;
-  const expected = normalizedTypeOrRaw(payload.expectedType);
+  const expected =
+    (typeof payload.expectedType === "string"
+      ? [payload.expectedType]
+      : payload.expectedType).map(normalizedTypeOrRaw);
   const acting = target.run ? target.run.definition : target.definition;
   const actual = acting
     ? acting.type.normalized
     : payload.typeArg !== undefined
     ? normalizedTypeOrRaw(payload.typeArg)
     : null;
-  if (actual === expected) return null;
+  if (actual !== null && expected.includes(actual)) return null;
+  const allowed = expected.join(" or ");
   return actual === null
-    ? `${payload.modelIdOrName} is not a ${expected} this run may act on.`
-    : `${payload.modelIdOrName} is a ${actual}, not the ${expected} this run may act on.`;
+    ? `${payload.modelIdOrName} is not a ${allowed} this run may act on.`
+    : `${payload.modelIdOrName} is a ${actual}, not the ${allowed} this run may act on.`;
 }
 
 /**
@@ -490,7 +546,7 @@ async function resolveMethodRunTarget(
   );
   const methodName = payload.methodName;
   if (payload.typeArg && payload.definitionName) {
-    // a definition not created yet has no tags; its type is the one named. An
+    // a definition not created yet has the tags it would get; an
     // existing one's fields are its own, even for a control-plane type whose
     // access resource names the type instead
     const fields: Record<string, unknown> = definition
@@ -502,7 +558,7 @@ async function resolveMethodRunTarget(
       : {
         name: payload.modelIdOrName,
         modelType: normalizedTypeOrRaw(payload.typeArg),
-        tags: {},
+        tags: { ...payload.definitionTags },
       };
     // the definition the run acts on is the one definitionName names,
     // authorized by canonical name and fields if it exists, else by the name to
@@ -520,7 +576,7 @@ async function resolveMethodRunTarget(
         fields: {
           name: created,
           modelType: normalizedTypeOrRaw(payload.typeArg),
-          tags: {},
+          tags: { ...payload.definitionTags },
         },
       };
     return {
@@ -559,15 +615,38 @@ async function resolveMethodRunTarget(
   );
   return {
     definition,
-    resource: {
-      ...resolution.resource,
-      fields: { ...resolution.resource.fields, methodName },
-    },
+    resource: behaviorRunResource(
+      definition,
+      payload.modelIdOrName,
+      methodName,
+    ),
     modelIdOrName: idOrName,
     byId,
     expectedName,
     resourceId: definition?.definition.id,
   };
+}
+
+/** the lock of the behavior a direct run created, or found another run had */
+async function acquireResolvedLock(
+  ctx: ConnectionContext,
+  behavior: ResolvedBehavior,
+): Promise<ModelLockResult> {
+  const locks = await createRecordLock(
+    ctx.repoDir,
+    ctx.repoContext,
+    ctx.datastoreConfig,
+    ctx.syncService,
+    ctx.syncGate,
+  )(behavior.modelType, behavior.modelId);
+  if (locks.synced) {
+    await refreshCatalogAfterLockPull(
+      locks,
+      ctx.repoContext.dataQueryService,
+      ctx.repoContext.catalogStore,
+    );
+  }
+  return locks;
 }
 
 /**
@@ -622,25 +701,34 @@ function authorizeMethodRun(
     // judged on the requested model's fields and, for a direct type execution,
     // on those of the definition it acts on, so a condition on the record's
     // name applies
-    return authorizeOrReject(socket, requestId, principal, "admin", {
-      kind: "access",
-      name: "*",
-      fields: target.resource.fields,
-    }, ctx).allowed &&
-      (!target.run ||
-        authorizeOrReject(socket, requestId, principal, "admin", {
-          kind: "access",
-          name: "*",
-          fields: target.run.resource.fields,
-        }, ctx).allowed);
+    const check = methodRunCheck(target.resource, true);
+    const runCheck = target.run && methodRunCheck(target.run.resource, true);
+    return authorizeOrReject(
+      socket,
+      requestId,
+      principal,
+      check.action,
+      check.resource,
+      ctx,
+    ).allowed &&
+      (!runCheck ||
+        authorizeOrReject(
+          socket,
+          requestId,
+          principal,
+          runCheck.action,
+          runCheck.resource,
+          ctx,
+        ).allowed);
   }
+  const check = methodRunCheck(target.resource, false);
   if (
     !authorizeOrReject(
       socket,
       requestId,
       principal,
-      "run",
-      target.resource,
+      check.action,
+      check.resource,
       ctx,
     )
       .allowed
@@ -716,6 +804,77 @@ function resolvedRunAllowed(
     }, ctx);
 }
 
+function isAccessAdmin(
+  socket: WebSocket,
+  requestId: string,
+  principal: Principal | null,
+  ctx: ConnectionContext,
+  of?: AccessResource,
+): boolean {
+  return isAuthorized(
+    socket,
+    requestId,
+    principal,
+    "admin",
+    { kind: "access", name: "*", fields: of?.fields ?? {} },
+    ctx,
+  );
+}
+
+function directRunSaves(
+  socket: WebSocket,
+  requestId: string,
+  principal: Principal | null,
+  ctx: ConnectionContext,
+): Required<
+  Pick<ModelMethodRunInput, "authorizeDefinitionSave" | "definitionSaved">
+> {
+  const adminDefined = adminDefinedTypes();
+  return {
+    // decided as model.create and model.edit are, whatever run allowed
+    authorizeDefinitionSave: async (type, definition, created) => {
+      const resource = modelAccessResource({ definition, type });
+      if (
+        await adminDefined(type.normalized) ||
+        isAdminOnlyModelType(
+          undefined,
+          type.normalized,
+          ctx.authConfig.restrictedModelTypes,
+        )
+      ) {
+        return isAccessAdmin(socket, requestId, principal, ctx, resource);
+      }
+      return isAuthorized(
+        socket,
+        requestId,
+        principal,
+        "write",
+        resource,
+        ctx,
+      ) &&
+        (!created ||
+          creationTagResources(resource, definition.tags).every((tagged) =>
+            isAuthorized(socket, requestId, principal, "tag", tagged, ctx)
+          ));
+    },
+    definitionSaved: (type, definition) =>
+      approveAdminDefinition(
+        ctx,
+        type.normalized,
+        definition,
+        adminDefined,
+        () =>
+          isAccessAdmin(
+            socket,
+            requestId,
+            principal,
+            ctx,
+            modelAccessResource({ definition, type }),
+          ),
+      ),
+  };
+}
+
 /**
  * the places in the inputs that are data: the caller's dataInputKeys and values
  * for arguments the type marks data. The run is handed exactly these, so what
@@ -787,9 +946,26 @@ async function authorizeRunInputs(
   dataPaths: readonly KeyPath[],
 ): Promise<boolean> {
   if (payload.literalInputs === true) return true;
-  const expressions = analyzeContentExpressions(
-    omitKeyPaths(payload.inputs ?? {}, dataPaths),
-  );
+  const evaluated = omitKeyPaths(payload.inputs ?? {}, dataPaths);
+  // a vault.get in inputs resolves for any other caller; a ceiling never names
+  // a vault, so a ceilinged caller must not reach one this way
+  if (isCeilinged(accessCallerOf(socket, principal))) {
+    const secret = extractExpressions(evaluated).find((e) =>
+      containsVaultExpression(e.celExpression)
+    );
+    if (secret !== undefined) {
+      sendError(
+        socket,
+        requestId,
+        "unauthorized",
+        `Access denied: run inputs through an integration cannot read a vault (${
+          shown(secret.raw)
+        }); a secret has to be referenced in the behavior definition, by someone who may edit it`,
+      );
+      return false;
+    }
+  }
+  const expressions = analyzeContentExpressions(evaluated);
   if (expressions.length === 0) return true;
   const runOn = target.run?.resource ?? target.resource;
   const refusal = await authorizeRunInputExpressions(
@@ -803,6 +979,32 @@ async function authorizeRunInputs(
   return false;
 }
 
+/**
+ * a grant or group run is enforced before it is answered, in either reload
+ * mode; a follower narrows the leader's release instead of replacing it, so a
+ * widening waits for the leader's next release
+ */
+async function rebuildPolicyAfterRun(ctx: ConnectionContext): Promise<void> {
+  const loader = ctx.policySnapshotLoader;
+  if (loader === undefined) return;
+  if (ctx.followerGate?.role === "follower") await loader.narrowRelease();
+  else await loader.load();
+}
+
+// a ceiling names behaviors, never types, so it cannot vouch for running a type
+// directly even when the run would save nothing
+function ceilingedRunRefusal(
+  socket: WebSocket,
+  principal: Principal | null,
+  payload: ModelMethodRunPayload,
+): string | undefined {
+  if (!isCeilinged(accessCallerOf(socket, principal))) return undefined;
+  if (payload.typeArg !== undefined || payload.definitionName !== undefined) {
+    return "Access denied: a run through an integration can only run an existing behavior; running a type directly creates or changes a definition";
+  }
+  return undefined;
+}
+
 export async function handleModelMethodRun(
   socket: WebSocket,
   ctx: ConnectionContext,
@@ -812,6 +1014,11 @@ export async function handleModelMethodRun(
   principal: Principal | null,
 ): Promise<void> {
   if (refusedAdmission(socket, ctx, requestId)) return;
+  const ceilinged = ceilingedRunRefusal(socket, principal, payload);
+  if (ceilinged !== undefined) {
+    sendError(socket, requestId, "unauthorized", ceilinged);
+    return;
+  }
   const registry = ctx.activeRunRegistry;
   if (!registry) {
     // assigned in the root below, which control flow analysis cannot see
@@ -888,6 +1095,10 @@ export async function handleModelMethodRun(
         sendError(socket, requestId, "method_type_mismatch", typeRefusal);
         return;
       }
+      const policyRun = isPolicyModelType(
+        executedDefinition(target)?.type.normalized ?? payload.typeArg ??
+          payload.modelIdOrName,
+      );
       const dataInputPaths = await runDataInputPaths(payload, target);
       if (
         !await authorizeRunInputs(
@@ -1018,6 +1229,19 @@ export async function handleModelMethodRun(
             });
             const runDeps: typeof deps = {
               ...deps,
+              nestedRunLock: createStepLockHook(
+                ctx.repoDir,
+                ctx.repoContext,
+                ctx.datastoreConfig,
+                ctx.syncService,
+                ctx.syncGate,
+              ),
+              lockResolved: preResult ? undefined : async (behavior) => {
+                if (modelLocks) return undefined;
+                const locks = await acquireResolvedLock(ctx, behavior);
+                modelLocks = locks;
+                return (fn) => runUnderModelLocks(locks, fn);
+              },
               onWrittenVersions: (versions) => {
                 for (const version of versions) written.push(version);
               },
@@ -1044,6 +1268,7 @@ export async function handleModelMethodRun(
                       runtimeTags: payload.runtimeTags,
                       typeArg: payload.typeArg,
                       definitionName: payload.definitionName,
+                      definitionTags: payload.definitionTags,
                       // a definition removed and created again while the
                       // lock was taken is refused, never run under it
                       ...(modelLocks && preResult
@@ -1061,6 +1286,7 @@ export async function handleModelMethodRun(
                           found,
                           ctx,
                         ),
+                      ...directRunSaves(socket, requestId, principal, ctx),
                       skipAllReports: payload.skipAllReports ||
                         isDirectExecution,
                       skipReportNames: payload.skipReportNames,
@@ -1089,6 +1315,7 @@ export async function handleModelMethodRun(
                 });
               }
               await integrationRun?.settle();
+              if (policyRun) await rebuildPolicyAfterRun(ctx);
               send(socket, { type: "done", id: requestId });
             };
 
@@ -1154,6 +1381,10 @@ export async function handleModelMethodRun(
     sendError(socket, requestId, "method_type_mismatch", typeRefusal);
     return;
   }
+  const policyRun = isPolicyModelType(
+    (target.run?.definition ?? target.definition)?.type.normalized ??
+      payload.typeArg ?? payload.modelIdOrName,
+  );
   let dataInputPaths: KeyPath[];
   try {
     dataInputPaths = await runDataInputPaths(payload, target);
@@ -1395,6 +1626,19 @@ export async function handleModelMethodRun(
             });
             const runDeps: typeof deps = {
               ...deps,
+              nestedRunLock: createStepLockHook(
+                ctx.repoDir,
+                ctx.repoContext,
+                ctx.datastoreConfig,
+                ctx.syncService,
+                ctx.syncGate,
+              ),
+              lockResolved: preResult ? undefined : async (behavior) => {
+                if (modelLocks) return undefined;
+                const locks = await acquireResolvedLock(ctx, behavior);
+                modelLocks = locks;
+                return (fn) => runUnderModelLocks(locks, fn);
+              },
               onWrittenVersions: (versions) => {
                 for (const version of versions) written.push(version);
               },
@@ -1414,9 +1658,11 @@ export async function handleModelMethodRun(
                       literalInputs: payload.literalInputs === true,
                       dataInputPaths,
                       lastEvaluated: payload.lastEvaluated ?? false,
+                      outputId: runId,
                       runtimeTags: payload.runtimeTags,
                       typeArg: payload.typeArg,
                       definitionName: payload.definitionName,
+                      definitionTags: payload.definitionTags,
                       // a definition removed and created again while the
                       // lock was taken is refused, never run under it
                       ...(modelLocks && preResult
@@ -1434,6 +1680,7 @@ export async function handleModelMethodRun(
                           found,
                           ctx,
                         ),
+                      ...directRunSaves(socket, requestId, principal, ctx),
                       skipAllReports: payload.skipAllReports ||
                         isDirectExecution,
                       skipReportNames: payload.skipReportNames,
@@ -1479,6 +1726,7 @@ export async function handleModelMethodRun(
               ctx.holdRepliesUntilCommitted !== true
             ) {
               await integrationRun.settle();
+              if (policyRun) await rebuildPolicyAfterRun(ctx);
               buffer.finish({ kind: "done" });
               await detachedTelemetry?.finish(null);
             }
@@ -1504,6 +1752,7 @@ export async function handleModelMethodRun(
           "method_execution_failed",
         );
         if (unconfirmed === undefined) {
+          if (policyRun) await rebuildPolicyAfterRun(ctx);
           buffer.finish({ kind: "done" });
           await detachedTelemetry?.finish(null);
         } else {
@@ -1576,11 +1825,84 @@ export async function handleModelSearch(
     )
   ) return;
 
+  const state = payload?.state;
+
   try {
     const libCtx = handlerLibSwampContext(ctx);
+    const canonical = canonicalResources(ctx);
+    const resourcesOf = (id: string, name: string, type: string) =>
+      canonical.model(id, name, type);
     const deps: ModelSearchDeps = {
-      findAllGlobal: () => ctx.repoContext.definitionRepo.findAllGlobal(),
+      // with a state filter, the lookup, adopt and the undeclared-state
+      // warning must see only what this principal may read
+      findAllGlobal: state === undefined
+        ? () => ctx.repoContext.definitionRepo.findAllGlobal()
+        : async () =>
+          await filterByResources(
+            await ctx.repoContext.definitionRepo.findAllGlobal(),
+            (r) =>
+              resourcesOf(
+                r.definition.id,
+                r.definition.name,
+                r.type.normalized,
+              ),
+            socket,
+            principal,
+            "read",
+            ctx,
+          ),
       isInternalType: (type: string) => modelRegistry.isInternal(type),
+      currentWorkspace: createCurrentWorkspaceLookup(ctx.repoDir),
+      ...(state === undefined ? {} : {
+        lifecycleStates: async (definitions, input) => {
+          // adopt runs extension code: decided as a method run is, with
+          // restricted and control-plane types needing admin rather than run
+          const adminOnly = (type: string) =>
+            isAdminOnlyModelType(
+              undefined,
+              type,
+              ctx.authConfig.restrictedModelTypes,
+            );
+          const runnable = input.adopt === true
+            ? new Set(
+              [
+                ...await filterByResources(
+                  definitions.filter((d) => !adminOnly(d.type)),
+                  (d) => resourcesOf(d.id, d.name, d.type),
+                  socket,
+                  principal,
+                  "run",
+                  ctx,
+                ),
+                ...await filterByResources(
+                  definitions.filter((d) => adminOnly(d.type)),
+                  async (d) =>
+                    (await resourcesOf(d.id, d.name, d.type)).map((r) => ({
+                      kind: "access" as const,
+                      name: "*",
+                      fields: r.fields,
+                    })),
+                  socket,
+                  principal,
+                  "admin",
+                  ctx,
+                ),
+              ].map((d) => d.id),
+            )
+            : undefined;
+          return await lookUpLifecycleStates(
+            createLifecycleStatesDeps(
+              ctx.repoContext.dataQueryService,
+              ctx.repoContext.unifiedDataRepo,
+            ),
+            definitions,
+            {
+              ...input,
+              ...(runnable ? { mayAdopt: (id) => runnable.has(id) } : {}),
+            },
+          );
+        },
+      }),
     };
 
     let result: Record<string, unknown> | undefined;
@@ -1588,6 +1910,8 @@ export async function handleModelSearch(
       modelSearch(libCtx, deps, {
         query: payload?.query,
         includeInternal: payload?.includeInternal,
+        ...(state === undefined ? {} : { state }),
+        ...(payload?.adopt === undefined ? {} : { adopt: payload.adopt }),
       }),
       {
         resolving: () => {},
@@ -1605,18 +1929,18 @@ export async function handleModelSearch(
       return;
     }
 
-    const data = (result ?? {}) as {
-      results?: Array<{ id: string; name: string; type: string }>;
-    };
+    const data = (result ?? {}) as { results?: ModelSearchItem[] };
     if (data.results) {
-      const canonical = canonicalResources(ctx);
-      data.results = await filterByResources(
-        data.results,
-        (item) => canonical.model(item.id, item.name, item.type),
-        socket,
-        principal,
-        "read",
-        ctx,
+      data.results = filterModelSearchItems(
+        await filterByResources(
+          data.results,
+          (item) => canonical.model(item.id, item.name, item.type),
+          socket,
+          principal,
+          "read",
+          ctx,
+        ),
+        payload?.query,
       );
     }
 
@@ -1743,13 +2067,29 @@ export async function handleModelGet(
 
   try {
     const libCtx = handlerLibSwampContext(ctx);
-    const deps = await createModelGetDeps(ctx.repoContext.definitionRepo);
+    const deps = await createModelGetDeps(ctx.repoContext.definitionRepo, {
+      dataRepo: ctx.repoContext.unifiedDataRepo,
+    });
 
     let result: Record<string, unknown> | undefined;
     await consumeStream(
       modelGet(libCtx, deps, model.idOrName, {
         byId: model.byId,
         expectedName: model.expectedName,
+        withLifecycleGraph: payload.withLifecycleGraph === true,
+        // decided on what was loaded, as a retag can follow the read check
+        mayReturnDefinition: (definition, type) =>
+          payload.withDefinition === true && mayReadDefinition(
+            socket,
+            requestId,
+            principal,
+            {
+              name: definition.name,
+              modelType: type.normalized,
+              tags: definition.tags,
+            },
+            ctx,
+          ),
       }),
       {
         resolving: () => {},
@@ -1791,11 +2131,16 @@ export async function handleModelCreate(
   controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
+  const adminDefined = adminDefinedTypes();
   if (
     isAdminOnlyModelType(
       payload.typeArg,
       undefined,
-      ctx.authConfig.restrictedModelTypes,
+      await definitionWriteRestrictions(
+        ctx.authConfig.restrictedModelTypes,
+        payload.typeArg,
+        adminDefined,
+      ),
     )
   ) {
     if (
@@ -1806,17 +2151,23 @@ export async function handleModelCreate(
       }, ctx).allowed
     ) return;
   } else {
-    if (
-      !authorizeOrReject(socket, requestId, principal, "write", {
-        kind: "model",
+    const tags = payload.tags ?? {};
+    const resource: AccessResource = {
+      kind: "model",
+      name: payload.name ?? payload.typeArg,
+      fields: {
         name: payload.name ?? payload.typeArg,
-        // a model being created has no tags yet; its type is the one named
-        fields: {
-          name: payload.name ?? payload.typeArg,
-          modelType: normalizedTypeOrRaw(payload.typeArg),
-          tags: {},
-        },
-      }, ctx).allowed
+        modelType: normalizedTypeOrRaw(payload.typeArg),
+        tags: { ...tags },
+      },
+    };
+    if (
+      !authorizeOrReject(socket, requestId, principal, "write", resource, ctx)
+        .allowed ||
+      !creationTagResources(resource, tags).every((tagged) =>
+        authorizeOrReject(socket, requestId, principal, "tag", tagged, ctx)
+          .allowed
+      )
     ) return;
   }
   // every expression in a new model is added by this writer
@@ -1858,10 +2209,24 @@ export async function handleModelCreate(
 
         let result: Record<string, unknown> | undefined;
         await consumeStream(
-          modelCreate(libCtx, deps, {
+          modelCreate(libCtx, {
+            ...deps,
+            createAndSave: async (type, ...rest) => {
+              const created = await deps.createAndSave(type, ...rest);
+              await approveAdminDefinition(
+                ctx,
+                type.normalized,
+                created,
+                adminDefined,
+                () => isAccessAdmin(socket, requestId, principal, ctx),
+              );
+              return created;
+            },
+          }, {
             typeArg: payload.typeArg,
             name: payload.name ?? "",
             globalArguments: payload.globalArguments,
+            tags: payload.tags,
             principalId: principal ? principalToString(principal) : undefined,
           }),
           {
@@ -1912,6 +2277,7 @@ export async function handleModelDelete(
   controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
+  const adminDefined = adminDefinedTypes();
   const resolved = await resolveModelTarget(
     ctx.repoContext.definitionRepo,
     payload.modelIdOrName,
@@ -1920,7 +2286,11 @@ export async function handleModelDelete(
   const { action, resolution: target } = restrictedModelAuthorization(
     resolved,
     "write",
-    ctx.authConfig.restrictedModelTypes,
+    await definitionWriteRestrictions(
+      ctx.authConfig.restrictedModelTypes,
+      resolved.status === "found" ? resolved.modelType : undefined,
+      adminDefined,
+    ),
   );
   if (
     !authorizeResolved(
@@ -1935,6 +2305,11 @@ export async function handleModelDelete(
       "model_delete_failed",
     )
   ) return;
+  const grantRefusal = grantHistoryRefusal(target);
+  if (grantRefusal) {
+    sendError(socket, requestId, "model_delete_failed", grantRefusal);
+    return;
+  }
   const model = targetArgument(target, payload.modelIdOrName);
 
   // the root pushes only once the success reply was sent
@@ -1986,6 +2361,13 @@ export async function handleModelDelete(
           );
           return;
         }
+
+        // before the delete, so a failure between them leaves no approval behind
+        await endApproval(
+          ctx,
+          { type: preview.type, id: preview.id },
+          adminDefined,
+        );
 
         let result: Record<string, unknown> | undefined;
         await consumeStream(
@@ -2044,6 +2426,215 @@ export async function handleModelDelete(
       }
     },
   );
+}
+
+/** authorized as data.versions is: the records are the behavior's data */
+export async function handleModelLifecycleHistory(
+  socket: WebSocket,
+  ctx: ConnectionContext,
+  requestId: string,
+  payload: ModelLifecycleHistoryPayload,
+  controller: AbortController,
+  principal: Principal | null,
+): Promise<void> {
+  const target = await resolveModelTarget(
+    ctx.repoContext.definitionRepo,
+    payload.modelIdOrName,
+    "data",
+  );
+  if (
+    !authorizeResolved(
+      socket,
+      requestId,
+      principal,
+      "read",
+      target,
+      payload.modelIdOrName,
+      "data",
+      ctx,
+      "model_lifecycle_history_failed",
+    )
+  ) return;
+  if (target.status !== "found" || target.modelType === undefined) {
+    sendError(socket, requestId, "not_found", "Behavior not found");
+    return;
+  }
+  try {
+    let result: Record<string, unknown> | undefined;
+    let refusal: { code: string; message: string } | undefined;
+    await consumeStream(
+      modelLifecycleHistory(
+        handlerLibSwampContext(ctx),
+        createModelLifecycleHistoryDeps(
+          ctx.repoContext.definitionRepo,
+          ctx.repoContext.unifiedDataRepo,
+        ),
+        {
+          modelType: ModelType.create(target.modelType),
+          modelId: target.id,
+          ...(payload.limit !== undefined ? { limit: payload.limit } : {}),
+          ...(payload.before !== undefined ? { before: payload.before } : {}),
+        },
+      ),
+      {
+        reading: () => {},
+        completed: (e) => {
+          result = e.data as unknown as Record<string, unknown>;
+        },
+        error: (e) => {
+          refusal = e.error;
+        },
+      },
+    );
+    if (controller.signal.aborted) {
+      sendError(socket, requestId, "cancelled", "Operation was cancelled");
+      return;
+    }
+    if (refusal) {
+      sendError(socket, requestId, refusal.code, refusal.message);
+      return;
+    }
+    send(socket, {
+      type: "model.lifecycle.history",
+      id: requestId,
+      payload: { data: result ?? {} },
+    });
+  } catch (error) {
+    sendError(
+      socket,
+      requestId,
+      "model_lifecycle_history_failed",
+      sanitizeErrorForClient(error),
+      clientErrorDetails(error),
+    );
+  }
+}
+
+export async function handleModelLifecycleSet(
+  socket: WebSocket,
+  ctx: ConnectionContext,
+  requestId: string,
+  payload: ModelLifecycleSetPayload,
+  principal: Principal | null,
+): Promise<void> {
+  const resolved = await resolveModelTarget(
+    ctx.repoContext.definitionRepo,
+    payload.modelIdOrName,
+  );
+  // it skips the gate, so it is a write on the behavior, never implied by run
+  const { action, resolution: target } = restrictedModelAuthorization(
+    resolved,
+    "write",
+    ctx.authConfig.restrictedModelTypes,
+  );
+  if (
+    !authorizeResolved(
+      socket,
+      requestId,
+      principal,
+      action,
+      target,
+      payload.modelIdOrName,
+      "model",
+      ctx,
+      "model_lifecycle_set_failed",
+    )
+  ) return;
+  const grantRefusal = grantHistoryRefusal(target);
+  if (grantRefusal) {
+    sendError(socket, requestId, "model_lifecycle_set_failed", grantRefusal);
+    return;
+  }
+  if (target.status !== "found" || target.modelType === undefined) {
+    sendError(
+      socket,
+      requestId,
+      "not_found",
+      `Behavior not found: ${payload.modelIdOrName}`,
+    );
+    return;
+  }
+
+  // libswamp writes under exactly the type authorized and locked here
+  const lockedType = ModelType.create(target.modelType);
+  // the same model lock a run takes, so a repair and a run never interleave
+  let modelLocks: ModelLockResult | undefined;
+  let lockPushFailure: { error: unknown } | undefined;
+  try {
+    modelLocks = await acquireModelLocks(
+      ctx.datastoreConfig,
+      [{ modelType: target.modelType, modelId: target.id }],
+      ctx.repoDir,
+      ctx.syncService,
+      ctx.repoContext.catalogStore,
+      undefined,
+      {
+        wrapSync: (fn, kind) => withRunSyncGate(ctx.syncGate, fn, kind),
+        repoContext: ctx.repoContext,
+      },
+    );
+    if (modelLocks.synced) ctx.repoContext.catalogStore.invalidate();
+    const locks = modelLocks;
+    await runInRootUnitOfWork(
+      ctx.repoContext,
+      {
+        flush: async () => {
+          try {
+            await locks.push();
+          } catch (error) {
+            lockPushFailure = { error };
+          }
+        },
+      },
+      () =>
+        runUnderModelLocks(locks, async () => {
+          let result: Record<string, unknown> | undefined;
+          let refusal: { code: string; message: string } | undefined;
+          await consumeStream(
+            modelLifecycleSet(
+              handlerLibSwampContext(ctx),
+              createModelLifecycleSetDeps(
+                ctx.repoContext.definitionRepo,
+                ctx.repoContext.unifiedDataRepo,
+              ),
+              {
+                modelType: lockedType,
+                modelId: target.id,
+                state: payload.state,
+              },
+            ),
+            {
+              setting: () => {},
+              completed: (e) => {
+                result = e.data as unknown as Record<string, unknown>;
+              },
+              error: (e) => {
+                refusal = e.error;
+              },
+            },
+          );
+          if (refusal) {
+            sendError(socket, requestId, refusal.code, refusal.message);
+            return;
+          }
+          send(socket, {
+            type: "model.lifecycle.set",
+            id: requestId,
+            payload: { data: result ?? {} },
+          });
+        }),
+    );
+  } catch (error) {
+    sendError(
+      socket,
+      requestId,
+      "model_lifecycle_set_failed",
+      sanitizeErrorForClient(error),
+      clientErrorDetails(error),
+    );
+  } finally {
+    if (modelLocks) await releaseModelLocks(modelLocks, lockPushFailure);
+  }
 }
 
 export async function handleModelOutputGet(
@@ -2135,7 +2726,7 @@ export async function handleModelOutputData(
   socket: WebSocket,
   ctx: ConnectionContext,
   requestId: string,
-  payload: ModelOutputDataPayload,
+  payload: ModelOutputDataInPartsPayload,
   controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
@@ -2207,15 +2798,46 @@ export async function handleModelOutputData(
       return;
     }
 
-    send(socket, {
-      type: "model.output.data",
-      id: requestId,
-      payload: { data: result },
-    });
+    if (payload.inParts !== true) {
+      send(socket, {
+        type: "model.output.data",
+        id: requestId,
+        payload: { data: result },
+      });
+      return;
+    }
+    sendOutputDataInParts(socket, requestId, result);
   } catch (error) {
     const message = sanitizeErrorForClient(error);
     sendError(socket, requestId, "model_output_data_failed", message);
   }
+}
+
+function sendOutputDataInParts(
+  socket: WebSocket,
+  requestId: string,
+  result: Record<string, unknown>,
+): void {
+  const text = JSON.stringify(result.data) ?? "null";
+  let dataParts = 0;
+  for (const piece of contentPieces(text)) {
+    send(socket, {
+      type: "model.output.data.part",
+      id: requestId,
+      payload: { content: piece },
+    });
+    dataParts++;
+  }
+  // emptied, not removed, so the key keeps its place in the printed reply
+  send(socket, {
+    type: "model.output.data",
+    id: requestId,
+    payload: {
+      data: { ...result, data: null },
+      dataParts,
+      dataLength: text.length,
+    },
+  });
 }
 
 export async function handleModelOutputLogs(
@@ -2452,11 +3074,13 @@ export async function handleModelOutputSearch(
           if (payload?.limit !== undefined) {
             data.results = data.results.slice(0, payload.limit);
           }
-          await redactWorkflowLinks(
-            data.results,
-            ctx.authConfig.mode === "none",
-            nestedRunReadDecider(ctx, socket, principal, canonical),
-          );
+          const results = data.results;
+          await phase.tally.measure("redact", () =>
+            redactWorkflowLinks(
+              results,
+              ctx.authConfig.mode === "none",
+              nestedRunReadDecider(ctx, socket, principal, canonical),
+            ));
           phase.tally.add("results", data.results.length);
         }
         send(socket, {
@@ -2562,11 +3186,12 @@ export async function handleModelUsageSummary(
       const summary = data;
       await observeDiagnosticPhase("response", {}, async (phase) => {
         phase.tally.add("extension_workflow_walks", 0);
-        await redactWorkflowLinks(
-          summary.models.flatMap((model) => model.recent),
-          ctx.authConfig.mode === "none",
-          nestedRunReadDecider(ctx, socket, principal, canonical),
-        );
+        await phase.tally.measure("redact", () =>
+          redactWorkflowLinks(
+            summary.models.flatMap((model) => model.recent),
+            ctx.authConfig.mode === "none",
+            nestedRunReadDecider(ctx, socket, principal, canonical),
+          ));
         phase.tally.add("results", summary.models.length);
         send(socket, {
           type: "model.usage.summary",
@@ -3119,6 +3744,7 @@ export async function handleModelEdit(
   controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
+  const adminDefined = adminDefinedTypes();
   if (rejectEditWithoutContent(socket, requestId, payload.content)) return;
 
   // authorize the model by its canonical name and full fields, not the raw
@@ -3142,7 +3768,14 @@ export async function handleModelEdit(
     }
     : null;
   const authorization = current
-    ? modelEditAuthorization(current, ctx.authConfig.restrictedModelTypes)
+    ? modelEditAuthorization(
+      current,
+      await definitionWriteRestrictions(
+        ctx.authConfig.restrictedModelTypes,
+        current.modelType,
+        adminDefined,
+      ),
+    )
     : {
       action: "write" as const,
       resource: unresolvedAccessResource("model", payload.modelIdOrName),
@@ -3192,8 +3825,52 @@ export async function handleModelEdit(
         );
 
         let result: Record<string, unknown> | undefined;
+        let approvalKept = false;
         await consumeStream(
-          modelEdit(libCtx, deps, {
+          modelEdit(libCtx, {
+            ...deps,
+            updateFromStdin: async (stored, type, content, beforeSave) => {
+              const saved = await deps.updateFromStdin(
+                stored,
+                type,
+                content,
+                async (updated) => {
+                  if (beforeSave && !await beforeSave(updated)) return false;
+                  try {
+                    await endApprovalOfChanged(
+                      ctx,
+                      type.normalized,
+                      updated,
+                      adminDefined,
+                    );
+                    return true;
+                  } catch (error) {
+                    logger
+                      .error`An edit was not saved, since serve could not end what an admin approved before it: ${error}`;
+                    approvalKept = true;
+                    return false;
+                  }
+                },
+              );
+              if (saved && await adminDefined(type.normalized)) {
+                await approveAdminDefinition(
+                  ctx,
+                  type.normalized,
+                  saved,
+                  adminDefined,
+                  () =>
+                    isAccessAdmin(
+                      socket,
+                      requestId,
+                      principal,
+                      ctx,
+                      modelAccessResource({ definition: saved, type }),
+                    ),
+                );
+              }
+              return saved;
+            },
+          }, {
             modelIdOrName: resolved.definition.id,
             byId: true,
             expectedName: resolved.definition.name,
@@ -3206,7 +3883,11 @@ export async function handleModelEdit(
             authorizeUpdate: async (before, after) => {
               const { action, resource } = modelEditAuthorization(
                 after,
-                ctx.authConfig.restrictedModelTypes,
+                await definitionWriteRestrictions(
+                  ctx.authConfig.restrictedModelTypes,
+                  after.modelType,
+                  adminDefined,
+                ),
               );
               if (
                 !authorizeOrReject(
@@ -3264,7 +3945,11 @@ export async function handleModelEdit(
               result = e.data as unknown as Record<string, unknown>;
             },
             error: (e) => {
-              throw new Error(e.error.message);
+              throw new Error(
+                approvalKept
+                  ? "The edit was not saved: the server's record of what an admin approved could not be updated. Try again later."
+                  : e.error.message,
+              );
             },
           },
         );
@@ -3316,6 +4001,26 @@ function modelEditAuthorization(
     };
   }
   return { action: "write", resource };
+}
+
+/** who may promote over a behavior, and so may see its vault references */
+function mayReadDefinition(
+  socket: WebSocket,
+  requestId: string,
+  principal: Principal | null,
+  target: ModelEditTarget,
+  ctx: ConnectionContext,
+): boolean {
+  if (isAppRequestId(requestId)) return false;
+  if (isControlPlaneModelType(target.modelType)) return false;
+  const edit = modelEditAuthorization(
+    target,
+    ctx.authConfig.restrictedModelTypes,
+  );
+  const resource = modelEditResource(target);
+  return isAllowed(socket, principal, "read", resource, ctx) &&
+    isAllowed(socket, principal, "write", resource, ctx) &&
+    isAllowed(socket, principal, edit.action, edit.resource, ctx);
 }
 
 function modelEditResource(target: ModelEditTarget): AccessResource {
@@ -3440,6 +4145,8 @@ export async function handleModelTypeSearch(
   }
 }
 
+const WORKFLOW_LINK_DECISION_CONCURRENCY = 8;
+
 /**
  * a linkage whose workflow does not resolve cannot be authorized, so it is
  * dropped too unless the server has no authorization
@@ -3453,19 +4160,40 @@ export async function redactWorkflowLinks(
   canRead: (workflow: NamedWorkflow) => Promise<boolean>,
 ): Promise<void> {
   const slice = new TimeSlice();
+  const workflowKey = (workflowId: string, workflowName: string) =>
+    JSON.stringify([workflowId, workflowName]);
+  const decided = new Map<string, boolean>();
+  if (!unrestricted) {
+    const pending = new Map<string, NamedWorkflow>();
+    for (const item of items) {
+      if (slice.over) await slice.next();
+      if (item.workflowId === undefined || !item.workflowName) continue;
+      const key = workflowKey(item.workflowId, item.workflowName);
+      if (!pending.has(key)) {
+        pending.set(key, {
+          workflowId: item.workflowId,
+          workflowName: item.workflowName,
+        });
+      }
+    }
+    currentDiagnosticTally().add("workflows_decided", pending.size);
+    const entries = [...pending];
+    const answers = await mapBounded(
+      entries,
+      WORKFLOW_LINK_DECISION_CONCURRENCY,
+      ([, workflow]) => canRead(workflow),
+    );
+    entries.forEach(([key], i) => decided.set(key, answers[i]));
+  }
   for (const item of items) {
     if (slice.over) await slice.next();
     if (
       item.workflowId === undefined && item.workflowRunId === undefined &&
       item.stepName === undefined
     ) continue;
-    let readable = unrestricted;
-    if (!readable && item.workflowId !== undefined && item.workflowName) {
-      readable = await canRead({
-        workflowId: item.workflowId,
-        workflowName: item.workflowName,
-      });
-    }
+    const readable = unrestricted ||
+      (item.workflowId !== undefined && !!item.workflowName &&
+        decided.get(workflowKey(item.workflowId, item.workflowName)) === true);
     if (!readable) {
       delete item.workflowId;
       delete item.workflowName;
@@ -3491,7 +4219,7 @@ const MODEL_NAME_LOOKUP_CONCURRENCY = 8;
  * definition once; a cancel or failed lookup starts no further lookup, and
  * those started finish before this returns
  */
-async function resolveModelNames(
+export async function resolveModelNames(
   canonical: CanonicalResources,
   keys: ReadonlyArray<{ type: { normalized: string }; definitionId: string }>,
   signal: AbortSignal,
@@ -3532,7 +4260,7 @@ async function resolveModelNames(
  * methods-scoped or tag-conditioned grant applies; decided once per distinct
  * key on the request's owner lookups
  */
-function outputReadability(
+export function outputReadability(
   canonical: CanonicalResources,
   socket: WebSocket,
   principal: Principal | null,

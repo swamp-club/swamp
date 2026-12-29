@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { findOrCreateRecord } from "../domain/definitions/find_or_create_record.ts";
 import type { DelegationDirectory } from "../domain/access/delegation_directory.ts";
 import {
   DELEGATION_DATA_NAME,
@@ -185,6 +186,63 @@ export class DelegationStore {
     });
   }
 
+  /**
+   * deletes the record when it still matches under the lock; a node whose
+   * copy is behind already reads it as ended, and nothing writes it back
+   */
+  prune(
+    id: string,
+    applies: (current: DelegationRecord) => boolean,
+  ): Promise<boolean> {
+    const previous = this.#inProcess.get(id) ?? Promise.resolve();
+    const next = previous.catch(() => {}).then(async () => {
+      const deps = this.#deps;
+      const locks = await deps.lock(DELEGATION_MODEL_TYPE.normalized, id);
+      let current: DelegationRecord | null;
+      try {
+        if (locks.synced) deps.repoContext.catalogStore.invalidate();
+        current = await this.readOrNull(id);
+      } catch (error) {
+        await locks.release();
+        throw error;
+      }
+      if (current === null || !applies(current)) {
+        await locks.release();
+        return false;
+      }
+      try {
+        await this.#inRoot(locks, async () => {
+          await deps.repoContext.unifiedDataRepo.delete(
+            DELEGATION_MODEL_TYPE,
+            id,
+            DELEGATION_DATA_NAME,
+          );
+          const definition = await deps.repoContext.definitionRepo.findByName(
+            DELEGATION_MODEL_TYPE,
+            delegationDefinitionName(id),
+          );
+          if (definition) {
+            await deps.repoContext.definitionRepo.delete(
+              DELEGATION_MODEL_TYPE,
+              definition.id,
+              definition.name,
+            );
+          }
+        });
+        await deps.confirmReplicated?.();
+      } finally {
+        await deps.directory.reload();
+      }
+      return true;
+    });
+    this.#inProcess.set(id, next);
+    const cleanup = () => {
+      if (this.#inProcess.get(id) === next) this.#inProcess.delete(id);
+    };
+    next.then(cleanup, cleanup);
+    return next;
+  }
+
   transition<T>(
     id: string,
     change: (current: DelegationRecord | null) => Promise<TransitionResult<T>>,
@@ -322,26 +380,26 @@ export class DelegationStore {
     attrs: object,
   ): Promise<void> {
     const { repoContext, repoDir } = this.#deps;
-    const existing = await repoContext.definitionRepo.findByName(
-      DELEGATION_MODEL_TYPE,
-      name,
+    const autoDefRepo = new YamlDefinitionRepository(
+      repoDir,
+      repoContext.eventBus,
+      repoContext.autoDefinitionsDir,
+      false,
+      repoContext.markDirty,
     );
-    if (!existing) {
-      const created = Definition.create({
-        id,
-        type: DELEGATION_MODEL_TYPE.normalized,
-        name,
-        typeVersion: delegationModel.version,
-      });
-      const autoDefRepo = new YamlDefinitionRepository(
-        repoDir,
-        repoContext.eventBus,
-        repoContext.autoDefinitionsDir,
-        false,
-        repoContext.markDirty,
-      );
-      await autoDefRepo.save(DELEGATION_MODEL_TYPE, created);
-    }
+    await findOrCreateRecord({
+      find: () =>
+        repoContext.definitionRepo.findByName(DELEGATION_MODEL_TYPE, name),
+      create: () =>
+        Definition.create({
+          id,
+          type: DELEGATION_MODEL_TYPE.normalized,
+          name,
+          typeVersion: delegationModel.version,
+        }),
+      save: (created) =>
+        autoDefRepo.save(DELEGATION_MODEL_TYPE, created, { orStage: true }),
+    });
     const { writeResource } = createResourceWriter(
       repoContext.unifiedDataRepo,
       DELEGATION_MODEL_TYPE,

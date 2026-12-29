@@ -83,10 +83,11 @@ async function withPulledExtension(
 ): Promise<void> {
   const repo = await Deno.makeTempDir({ prefix: "swamp-v3-ext-version-" });
   const id = crypto.randomUUID().slice(0, 8);
-  const name = `@test/v3-bucket-${id}`;
+  // the minimum versions are @swamp/* releases, so only those are judged
+  const name = `@swamp/v3-bucket-${id}`;
   const extDir = join(
     swampPath(repo, "pulled-extensions"),
-    "@test",
+    "@swamp",
     `v3-bucket-${id}`,
   );
   const setVersion = (version: string) =>

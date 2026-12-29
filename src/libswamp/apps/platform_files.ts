@@ -36,18 +36,25 @@ const PACKAGES_DIR = resourcePath("packages");
 /** The SDK's source: its types, the mock host for tests, and the Vite plugin. */
 export const SDK_FILES: Readonly<Record<string, readonly string[]>> = {
   "app-sdk": [
+    "audio.ts",
     "bridge.ts",
     "bridge_transport.ts",
     "capabilities.ts",
+    "clipboard.ts",
     "connect.ts",
     "data_changes.ts",
+    "download.ts",
     "headers.ts",
+    "links.ts",
     "method_run_state.ts",
     "mock_host.ts",
     "mod.ts",
     "react.tsx",
+    "repo_files.ts",
+    "repo_files_client.ts",
     "run_state.ts",
     "theme.css",
+    "unsaved.ts",
     "vite.ts",
   ],
   client: [
@@ -56,6 +63,7 @@ export const SDK_FILES: Readonly<Record<string, readonly string[]>> = {
     "http_transport.ts",
     "protocol.ts",
     "queue.ts",
+    "random_id.ts",
     "stream.ts",
   ],
 };

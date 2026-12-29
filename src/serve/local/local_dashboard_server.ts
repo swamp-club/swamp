@@ -22,6 +22,7 @@
  * reuses handleConnection unchanged
  */
 
+import { isDirectRun } from "../../domain/models/model_output.ts";
 import { cachedAppCatalog, isAppPath, serveAppRoute } from "../app_assets.ts";
 import { timingSafeEqual } from "../../domain/crypto/timing_safe_equal.ts";
 import { HUB_TOKEN_HEADER } from "./hub_token.ts";
@@ -40,6 +41,10 @@ import type {
 import { createHealthStreamResponse } from "../health_stream.ts";
 import { handleHttpRequest } from "../http_request_route.ts";
 import { SERVE_REQUEST_PATH } from "../protocol.ts";
+import {
+  DashboardThemeStore,
+  serveDashboardTheme,
+} from "../dashboard_theme.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import {
   misdirectedResponse,
@@ -58,12 +63,13 @@ export interface LocalDashboardServerOptions {
    * runs other swamp processes execute in this repo join the active runs, so
    * the dashboard refreshes when a CLI run starts or ends
    */
-  trackedRuns?: () => HealthSnapshotRun[];
+  trackedRuns?: () => Promise<HealthSnapshotRun[]>;
   /**
    * true while this server runs something it started; the hub asks before
    * stopping an idle child since those runs would die with it
    */
   busy?: () => boolean;
+  repoDir?: string;
 }
 
 export function mergeActiveRuns(
@@ -100,6 +106,58 @@ export function trackedWorkflowRuns(
     }));
 }
 
+export interface TrackedMethodRun {
+  id: string;
+  runKind: string;
+  modelType: string | null;
+  definitionId: string | null;
+  methodName: string | null;
+  triggeredBy: string | null;
+  startedAt: Date;
+  heartbeatAt: Date;
+}
+
+/**
+ * The live direct runs, named through `nameOf`, asked once per behavior while
+ * it runs. A run it cannot name is left out until it is recorded.
+ */
+export function directRunTracker(
+  nameOf: (type: string, definitionId: string) => Promise<string | undefined>,
+): (
+  running: readonly TrackedMethodRun[],
+  now: number,
+  staleTtlMs: number,
+) => Promise<HealthSnapshotRun[]> {
+  let names = new Map<string, Promise<string | undefined>>();
+  return async (running, now, staleTtlMs) => {
+    const live = new Map<string, Promise<string | undefined>>();
+    const found = await Promise.all(running.map(async (r) => {
+      const { modelType, definitionId, methodName } = r;
+      if (
+        r.runKind !== "model_method" || !isDirectRun(r.triggeredBy) ||
+        modelType === null || definitionId === null || methodName === null ||
+        now - r.heartbeatAt.getTime() >= staleTtlMs
+      ) return null;
+      const key = JSON.stringify([modelType, definitionId]);
+      const name = live.get(key) ?? names.get(key) ??
+        nameOf(modelType, definitionId).catch(() => undefined);
+      live.set(key, name);
+      const resourceName = await name;
+      if (resourceName === undefined) return null;
+      return {
+        runId: r.id,
+        kind: "method-run",
+        resourceName,
+        methodName,
+        durationMs: now - r.startedAt.getTime(),
+        principalId: null,
+      };
+    }));
+    names = live;
+    return found.filter((run) => run !== null);
+  };
+}
+
 function hubTokenOffered(req: Request): string | null {
   const header = req.headers.get(HUB_TOKEN_HEADER);
   if (header) return header;
@@ -120,12 +178,18 @@ export function startLocalDashboardServer(
   options: LocalDashboardServerOptions,
 ): LocalDashboardServer {
   const { ctx, healthCollector, hubToken } = options;
+  const themes = options.repoDir === undefined
+    ? undefined
+    : new DashboardThemeStore(options.repoDir);
   const collect = async (signal: AbortSignal): Promise<HealthSnapshot> => {
     const snapshot = await healthCollector.collect(signal);
-    const tracked = options.trackedRuns?.() ?? [];
-    return tracked.length === 0 ? snapshot : {
+    const tracked = await options.trackedRuns?.() ?? [];
+    return {
       ...snapshot,
-      activeRuns: mergeActiveRuns(snapshot.activeRuns, tracked),
+      ...(tracked.length === 0
+        ? {}
+        : { activeRuns: mergeActiveRuns(snapshot.activeRuns, tracked) }),
+      ...(themes ? { themeVersion: await themes.version() } : {}),
     };
   };
   const appRouteCatalog = ctx.appDeps && cachedAppCatalog(ctx.appDeps.catalog);
@@ -190,6 +254,10 @@ export function startLocalDashboardServer(
       }
       if (req.method === "GET" && url.pathname === "/auth/info") {
         return Response.json({ mode: "none", local: true });
+      }
+      if (themes !== undefined) {
+        const theme = await serveDashboardTheme(req, themes);
+        if (theme) return theme;
       }
       if (url.pathname === "/auth/dashboard/session") {
         return new Response(null, { status: 401 });

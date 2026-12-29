@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  DatastoreServeSectionReplySchema,
+  DatastoreStatusReplySchema,
+} from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import {
@@ -38,6 +42,7 @@ import {
   v3LocationOf,
 } from "../repo_context.ts";
 import {
+  MalformedServerReplyError,
   requestServerResponse,
   resolveServerTokenFromOptions,
   resolveServeUrl,
@@ -49,6 +54,15 @@ import { resolverEngine } from "../../domain/datastore/datastore_path_resolver.t
 import { v3DatastoreFor } from "../../infrastructure/datastore_v3/v3_repo_context.ts";
 import { readExplicitLeases } from "../../infrastructure/datastore_v3/explicit_model_leases.ts";
 import type { DatastoreServeSection } from "../../libswamp/datastores/status.ts";
+import {
+  planV3ConfigAdoption,
+  type SkippedConfigFile,
+} from "../../infrastructure/datastore_v3/v3_config_adoption.ts";
+import {
+  configResourceOf,
+  type DatastoreConfigNotShown,
+} from "../../libswamp/datastores/status.ts";
+import type { V3DatastoreConfig } from "../../infrastructure/datastore_v3/v3_repo_context.ts";
 import { serveUpstreamAt } from "../../infrastructure/datastore_v3/serve_upstream_registry.ts";
 import {
   ServeUnreachableError,
@@ -66,16 +80,11 @@ const SERVE_SECTION_TIMEOUT_MS = 5_000;
  * serve not answering, or refusing the caller, leaves the section out with the
  * reason; the checkout's own status never fails because of it.
  */
-async function serveSectionOf(
-  serverUrl: string,
-  options: AnyOptions,
+export async function serveSectionOf(
+  request: () => Promise<DatastoreStatusResponse>,
 ): Promise<DatastoreServeSection> {
   try {
-    const token = await resolveServerTokenFromOptions(serverUrl, options);
-    const response = await requestServerResponse<DatastoreStatusResponse>(
-      { server: serverUrl, token, timeoutMs: SERVE_SECTION_TIMEOUT_MS },
-      { type: "datastore.status", payload: {} },
-    );
+    const response = await request();
     const data = response.data as unknown as DatastoreStatusData;
     return {
       kind: "shown",
@@ -91,6 +100,12 @@ async function serveSectionOf(
     }
     if (error instanceof ServerResponseError) {
       return { kind: "absent", reason: `serve refused (${error.code})` };
+    }
+    if (error instanceof MalformedServerReplyError) {
+      return {
+        kind: "absent",
+        reason: "serve sent a reply this client cannot read",
+      };
     }
     return { kind: "absent", reason: "serve is unreachable" };
   }
@@ -145,6 +160,38 @@ export async function serveUpstreamHealth(
   }
 }
 
+const CONFIG_KINDS = {
+  model: "behavior",
+  workflow: "workflow",
+  vault: "vault",
+} as const;
+
+/** never fails the status: with serve away, none can be told */
+async function configNotShownOf(
+  repoDir: string,
+  config: V3DatastoreConfig,
+  configBase: string,
+): Promise<DatastoreConfigNotShown[]> {
+  let skipped: readonly SkippedConfigFile[];
+  try {
+    ({ skipped } = await planV3ConfigAdoption(repoDir, config, configBase));
+  } catch {
+    return [];
+  }
+  const files: DatastoreConfigNotShown[] = [];
+  for (const { kind, name, path, reason } of skipped) {
+    if (
+      reason !== "not-shown" || name === undefined || kind === "lockfile"
+    ) {
+      continue;
+    }
+    const shown = CONFIG_KINDS[kind];
+    const resource = configResourceOf({ kind: shown, name });
+    files.push({ path, kind: shown, name, resource });
+  }
+  return files;
+}
+
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
 
@@ -175,6 +222,7 @@ export const datastoreStatusCommand = withRemoteOptions(
         type: "datastore.status",
         payload: {},
       },
+      DatastoreStatusReplySchema,
     );
     const renderer = createDatastoreStatusRenderer(cliCtx.outputMode);
     await consumeStream(
@@ -189,10 +237,11 @@ export const datastoreStatusCommand = withRemoteOptions(
     return;
   }
 
-  const { repoDir, datastoreResolver } = await requireInitializedRepoReadOnly({
-    repoDir: resolveRepoDir(options.repoDir),
-    outputMode: cliCtx.outputMode,
-  });
+  const { repoDir, datastoreResolver, managedConfig } =
+    await requireInitializedRepoReadOnly({
+      repoDir: resolveRepoDir(options.repoDir),
+      outputMode: cliCtx.outputMode,
+    });
 
   const ctx = createLibSwampContext({ logger: cliCtx.logger });
   // a checkout written through serve reads its own copy; otherwise the
@@ -249,7 +298,26 @@ export const datastoreStatusCommand = withRemoteOptions(
             fence: lease.fence,
             expiresAt: lease.expiresAt,
           })),
-        serveSection: () => serveSectionOf(serveUpstream.serverUrl, options),
+        ...(managedConfig === true
+          ? {
+            listConfigNotShown: () =>
+              configNotShownOf(
+                repoDir,
+                v3Location,
+                datastoreResolver.resolvePath("config"),
+              ),
+          }
+          : {}),
+        serveSection: () =>
+          serveSectionOf(async () => {
+            const server = serveUpstream.serverUrl;
+            const token = await resolveServerTokenFromOptions(server, options);
+            return await requestServerResponse<DatastoreStatusResponse>(
+              { server, token, timeoutMs: SERVE_SECTION_TIMEOUT_MS },
+              { type: "datastore.status", payload: {} },
+              DatastoreServeSectionReplySchema,
+            );
+          }),
       }
       : {}),
   });

@@ -25,6 +25,7 @@ import {
   DefaultModelValidationService,
   FOREIGN_TEMPLATE_WARNING_NAME,
   type ModelValidationOptions,
+  STAMPED_TAG_WARNING_NAME,
   UNCHECKED_SECRET_REFERENCES_WARNING_NAME,
   ValidationResult,
 } from "./validation_service.ts";
@@ -1575,6 +1576,8 @@ function createMockDataRepo(): UnifiedDataRepository {
     save: () => Promise.resolve({ version: 1 }),
     append: () => Promise.resolve(),
     stream: async function* () {},
+    streamStored: async function* () {},
+    getStoredContent: () => Promise.resolve(null),
     getContent: () => Promise.resolve(null),
     ensureContentLocal: () => Promise.resolve("current" as const),
     isContentAcceptedSync: () => true,
@@ -1583,6 +1586,7 @@ function createMockDataRepo(): UnifiedDataRepository {
     nextId: () => generateDataId(),
     getPath: () => "",
     getContentPath: () => "",
+    readablePath: () => Promise.resolve(""),
     collectGarbage: () =>
       Promise.resolve({ versionsRemoved: 0, bytesReclaimed: 0 }),
     allocateVersion: () =>
@@ -1597,7 +1601,9 @@ function createMockDataRepo(): UnifiedDataRepository {
     findByNameSync: () => null,
     listVersionsSync: () => [],
     getContentSync: () => null,
+    getStoredContentSync: () => null,
     findAllForModelSync: () => [],
+    findSpecLatestForModelSync: () => [],
     findAllGlobalSync: () => [],
     findByTaggedName: () => Promise.resolve([]),
     rename: () => {
@@ -2505,6 +2511,7 @@ Deno.test("validateModel accepts every data namespace accessor in a global argum
     findByTag: "data.findByTag('env', 'prod')",
     findBySpec: "data.findBySpec('my-model', 'output')",
     query: `data.query('specName == "output"')`,
+    lifecycleState: "data.lifecycleState('my-model')",
   };
 
   for (const accessor of DATA_NAMESPACE_ACCESSORS) {
@@ -2613,7 +2620,34 @@ Deno.test("validateModel accepts a valid CalVer typeVersion", async () => {
 });
 
 Deno.test("validateModel rejects a constant expression calling a function swamp does not have", async () => {
-  for (const message of ["${{ now() }}", "${{ literal(123) }}"]) {
+  for (const message of ["${{ today() }}", "${{ literal(123) }}"]) {
+    const { expressionPaths } = await validateWith(testExprModel, {
+      name: "test-definition",
+      globalArguments: { message },
+    });
+    assertEquals(expressionPaths?.passed, false, message);
+  }
+});
+
+Deno.test("validateModel accepts clock expressions, which read no binding", async () => {
+  for (
+    const message of [
+      "${{ now() }}",
+      "${{ now().format('%F') }}",
+      "${{ (now() - duration('72h')).format('%Y-%m-%d', 'Europe/Paris') }}",
+      "since ${{ now().format('%F') }} at ${{ now().format('%T') }}",
+    ]
+  ) {
+    const { expressionPaths } = await validateWith(testExprModel, {
+      name: "test-definition",
+      globalArguments: { message },
+    });
+    assertEquals(expressionPaths?.passed, true, message);
+  }
+});
+
+Deno.test("validateModel rejects a clock expression with a wrong argument type", async () => {
+  for (const message of ["${{ now(1) }}", "${{ now().format(1) }}"]) {
     const { expressionPaths } = await validateWith(testExprModel, {
       name: "test-definition",
       globalArguments: { message },
@@ -3529,6 +3563,68 @@ Deno.test("validateModel: Tags fails on specName in the definition's tags or a s
   assertStringIncludes(
     fromSpec.results.find((r) => r.name === "Tags")?.error ?? "",
     `Tag 'specName' from the default tags of file spec 'log' in behavior type '${testExprModel.type.normalized}'`,
+  );
+});
+
+Deno.test("validateModel: a modelName in the definition's tags or a spec's default tags warns it is not written to the data, and Tags still passes", async () => {
+  const service = new DefaultModelValidationService();
+  const modelDef: ModelDefinition = {
+    ...testExprModel,
+    files: {
+      log: {
+        contentType: "text/plain",
+        lifetime: "infinite",
+        garbageCollection: 5,
+        tags: { modelName: "forged-spec-name" },
+      },
+    },
+  };
+  const definition = Definition.create({
+    name: "test-definition",
+    globalArguments: { message: "hello" },
+    tags: { modelName: "forged-definition-name" },
+  });
+
+  const { results, warnings } = await service.validateModel(
+    definition,
+    modelDef,
+  );
+
+  assertEquals(results.find((r) => r.name === "Tags")?.passed, true);
+  const stamped = warnings.filter((w) => w.name === STAMPED_TAG_WARNING_NAME);
+  assertEquals(stamped.length, 2, JSON.stringify(stamped));
+  assertStringIncludes(
+    stamped[0].message,
+    "Tag 'modelName' from the behavior definition's tags is not written to the data",
+  );
+  assertStringIncludes(stamped[0].modelMessage, "the model definition's tags");
+  assertStringIncludes(
+    stamped[1].message,
+    "from the default tags of file spec 'log'",
+  );
+  assertStringIncludes(
+    stamped[1].message,
+    "The behavior type's author must remove it.",
+  );
+  assertEquals(
+    stamped.some((w) => w.message.includes("forged-")),
+    false,
+  );
+});
+
+Deno.test("validateModel: no modelName tag gives no stamped-tag warning", async () => {
+  const service = new DefaultModelValidationService();
+  const { warnings } = await service.validateModel(
+    Definition.create({
+      name: "test-definition",
+      globalArguments: { message: "hello" },
+      tags: { env: "dev", ModelName: "case-variant" },
+    }),
+    testExprModel,
+  );
+  assertEquals(
+    warnings.filter((w) => w.name === STAMPED_TAG_WARNING_NAME),
+    [],
   );
 });
 
@@ -4635,4 +4731,214 @@ Deno.test("validateModel: a union method schema's discriminator filled by an exp
     { pick: { arguments: { n: 1 } } },
   );
   assertEquals(result?.passed, true, result?.error);
+});
+
+const requiredGlobalsModel: ModelDefinition = defineModel({
+  type: ModelType.create("test/required-globals"),
+  version: "2026.12.05.1",
+  globalArguments: z.object({
+    host: z.string(),
+    user: z.string(),
+    port: z.number().default(8006),
+  }),
+  methods: {
+    listVms: {
+      description: "List every VM",
+      arguments: z.object({}),
+      execute: () => Promise.resolve({ dataHandles: [] }),
+    },
+  },
+});
+
+function globalArgumentsResult(results: ValidationResult[]) {
+  return results.find((r) => r.name === "Global arguments");
+}
+
+Deno.test("validateModel: requireGlobalArguments fails Global arguments for an absent required field", async () => {
+  const definition = Definition.create({
+    name: "pve",
+    globalArguments: { user: "root@pam" },
+  });
+  const { results } = await new DefaultModelValidationService().validateModel(
+    definition,
+    requiredGlobalsModel,
+    undefined,
+    undefined,
+    { requireGlobalArguments: () => Promise.resolve(true) },
+  );
+  const result = globalArgumentsResult(results);
+  assertEquals(result?.passed, false);
+  assertStringIncludes(
+    result?.error ?? "",
+    'Invalid input: expected string, received undefined at "host"',
+  );
+  assertEquals((result?.error ?? "").includes("port"), false);
+});
+
+Deno.test("validateModel: without requireGlobalArguments an absent required field passes, as the workflow step pre-flight needs", async () => {
+  const definition = Definition.create({ name: "pve", globalArguments: {} });
+  const { results } = await new DefaultModelValidationService().validateModel(
+    definition,
+    requiredGlobalsModel,
+  );
+  assertEquals(globalArgumentsResult(results)?.passed, true);
+});
+
+Deno.test("validateModel: requireGlobalArguments is not asked when nothing required is missing, and a false answer passes", async () => {
+  const service = new DefaultModelValidationService();
+  let asked = 0;
+  const complete = Definition.create({
+    name: "pve",
+    globalArguments: { host: "pve.local", user: "root@pam" },
+  });
+  const { results } = await service.validateModel(
+    complete,
+    requiredGlobalsModel,
+    undefined,
+    undefined,
+    {
+      requireGlobalArguments: () => {
+        asked++;
+        return Promise.resolve(true);
+      },
+    },
+  );
+  assertEquals(globalArgumentsResult(results)?.passed, true);
+  assertEquals(asked, 0);
+
+  const partial = Definition.create({ name: "pve", globalArguments: {} });
+  const declined = await service.validateModel(
+    partial,
+    requiredGlobalsModel,
+    undefined,
+    undefined,
+    {
+      requireGlobalArguments: () => {
+        asked++;
+        return Promise.resolve(false);
+      },
+    },
+  );
+  assertEquals(globalArgumentsResult(declined.results)?.passed, true);
+  assertEquals(asked, 1);
+});
+
+Deno.test("validateModel: requireGlobalArguments reports an absent required field when another field holds an expression", async () => {
+  const definition = Definition.create({
+    name: "pve",
+    globalArguments: { user: "${{ inputs.user }}" },
+  });
+  const { results } = await new DefaultModelValidationService().validateModel(
+    definition,
+    requiredGlobalsModel,
+    undefined,
+    undefined,
+    { requireGlobalArguments: () => Promise.resolve(true) },
+  );
+  const result = globalArgumentsResult(results);
+  assertEquals(result?.passed, false);
+  assertStringIncludes(result?.error ?? "", '"host"');
+  assertEquals((result?.error ?? "").includes('"user"'), false);
+});
+
+Deno.test("validateModel: requireGlobalArguments reports absent and invalid fields together under one item", async () => {
+  const definition = Definition.create({
+    name: "pve",
+    globalArguments: { user: 5 },
+  });
+  const { results } = await new DefaultModelValidationService().validateModel(
+    definition,
+    requiredGlobalsModel,
+    undefined,
+    undefined,
+    { requireGlobalArguments: () => Promise.resolve(true) },
+  );
+  assertEquals(
+    results.filter((r) => r.name === "Global arguments").length,
+    1,
+  );
+  const error = globalArgumentsResult(results)?.error ?? "";
+  assertStringIncludes(error, '"host"');
+  assertStringIncludes(error, "expected string, received number");
+});
+
+Deno.test("validateModel adds Input schema only for a definition with inputs", async () => {
+  const service = new DefaultModelValidationService();
+  const plain = await service.validateModel(
+    Definition.create({
+      name: "test-definition",
+      globalArguments: { message: "hello" },
+    }),
+    testExprModel,
+  );
+  assertEquals(
+    plain.results.some((r) => r.name === "Input schema"),
+    false,
+  );
+
+  const withInputs = await service.validateModel(
+    Definition.create({
+      name: "test-definition",
+      inputs: {
+        properties: { env: { type: "string", pattern: "^[a-z]+$" } },
+      },
+      globalArguments: { message: "hello" },
+    }),
+    testExprModel,
+    undefined,
+    undefined,
+    { checkInputSchema: true },
+  );
+  const result = withInputs.results.find((r) => r.name === "Input schema");
+  assertEquals(result?.passed, true);
+});
+
+Deno.test("validateModel leaves the inputs schema unchecked unless asked, as a run does", async () => {
+  const service = new DefaultModelValidationService();
+  const { results, warnings } = await service.validateModel(
+    Definition.create({
+      name: "test-definition",
+      inputs: {
+        properties: {
+          region: { type: "string", enum: ["us", "eu"], default: "asia" },
+        },
+      },
+      globalArguments: { message: "hello" },
+    }),
+    testExprModel,
+  );
+  assertEquals(results.some((r) => r.name === "Input schema"), false);
+  assertEquals(warnings.some((w) => w.name === "Input schema"), false);
+});
+
+Deno.test("validateModel fails Input schema on a pattern that does not compile and warns on an unenforced keyword", async () => {
+  const service = new DefaultModelValidationService();
+  const { results, warnings } = await service.validateModel(
+    Definition.create({
+      name: "test-definition",
+      inputs: {
+        properties: {
+          env: { type: "string", pattern: "([a-z]" },
+          host: { type: "string", format: "hostname" },
+        },
+      },
+      globalArguments: { message: "hello" },
+    }),
+    testExprModel,
+    undefined,
+    undefined,
+    { checkInputSchema: true },
+  );
+  const result = results.find((r) => r.name === "Input schema");
+  assertEquals(result?.passed, false);
+  assertEquals(
+    result?.error,
+    "inputs.env.pattern: pattern is not a valid regular expression, with or without the u flag",
+  );
+  assertEquals(
+    warnings.filter((w) => w.name === "Input schema").map((w) => w.message),
+    [
+      "inputs.host.format: format is not enforced: a value that breaks it is accepted",
+    ],
+  );
 });

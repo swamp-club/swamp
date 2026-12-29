@@ -21,6 +21,7 @@ import type { Logger } from "@logtape/logtape";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type {
   ExtensionContentMetadata,
+  ExtractedArgument,
   ExtractedExtension,
   ExtractedModel,
 } from "../../domain/extensions/extension_content.ts";
@@ -115,6 +116,21 @@ function renderContentMetadata(
     }
   }
 
+  if (meta.auditSinks && meta.auditSinks.length > 0) {
+    logger.info``;
+    logger.info`Audit sinks (${meta.auditSinks.length}):`;
+    for (const s of meta.auditSinks) {
+      logger.info`  ${s.type} — ${s.description || s.name}`;
+    }
+  }
+  if (meta.eventSources && meta.eventSources.length > 0) {
+    logger.info``;
+    logger.info`Event sources (${meta.eventSources.length}):`;
+    for (const s of meta.eventSources) {
+      logger.info`  ${s.type} — ${s.description || s.name}`;
+    }
+  }
+
   if (meta.skills.length > 0) {
     logger.info``;
     logger.info`Skills (${meta.skills.length}):`;
@@ -165,13 +181,18 @@ export function renderAcceptedWarnings(logger: Logger, raw: unknown): void {
   }
 }
 
+export function argumentSignature(argument: ExtractedArgument): string {
+  const { name, type, required } = argument;
+  return `${name}${required ? "" : "?"}${type === "" ? "" : `:${type}`}`;
+}
+
 function renderModelDetail(
   logger: ReturnType<typeof getSwampLogger>,
   model: ExtractedModel,
 ): void {
   for (const method of model.methods) {
     const args = method.arguments
-      .map((a) => `${a.name}${a.required ? "" : "?"}:${a.type}`)
+      .map(argumentSignature)
       .join(", ");
     logger.info`    ${method.name}(${args})`;
     if (method.description) {
@@ -186,7 +207,7 @@ function renderExtensionDetail(
 ): void {
   for (const method of ext.methods) {
     const args = method.arguments
-      .map((a) => `${a.name}${a.required ? "" : "?"}:${a.type}`)
+      .map(argumentSignature)
       .join(", ");
     logger.info`    ${method.name}(${args})`;
     if (method.description) {
@@ -227,6 +248,9 @@ class LogExtensionInfoRenderer implements Renderer<ExtensionInfoEvent> {
         }
         if (d.license) {
           logger.info`License:     ${d.license}`;
+        }
+        if (d.minSwampVersion) {
+          logger.info`Requires:    swamp ≥ ${d.minSwampVersion}`;
         }
         if (d.repository) {
           const verified = d.repositoryVerified ? " (verified)" : "";

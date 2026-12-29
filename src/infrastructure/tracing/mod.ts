@@ -37,6 +37,7 @@ export {
   runDetached,
   type ServerSpanOptions,
   setActiveSpanAttributes,
+  setSpanError,
   type Span,
   SpanStatusCode,
   withActiveSpan,
@@ -45,6 +46,8 @@ export {
   withRootSpan,
   withServerSpan,
   withSpan,
+  withSpanSince,
+  withSyncSpan,
 } from "./tracer.ts";
 export { extractTraceContext, injectTraceContext } from "./propagation.ts";
 export { shutdownObservability } from "./otel_shutdown.ts";

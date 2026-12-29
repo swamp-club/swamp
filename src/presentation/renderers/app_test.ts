@@ -99,6 +99,7 @@ Deno.test("appApprovePrompt: shows the grant, pinned types and the warning befor
     platform: "1",
     capabilities: ["runs:read"],
     run: [],
+    files: [],
     methods: [{
       behavior: "plan",
       type: "@acme/plan",
@@ -111,6 +112,109 @@ Deno.test("appApprovePrompt: shows the grant, pinned types and the warning befor
   assert(text.includes("runs:read"));
   assert(text.includes("methods of plan (@acme/plan): [setMeta, tick]"));
   assert(text.includes("send anything it reads to external sites"));
+});
+
+Deno.test("appApprovePrompt: a type-wide entry reads as any behavior of its type", () => {
+  const { details } = appApprovePrompt({
+    name: "@acme/chat",
+    title: "Chat",
+    state: "pending",
+    origin: "local",
+    built: true,
+    dev: false,
+    platform: "1.10",
+    capabilities: [],
+    run: [],
+    files: [],
+    methods: [{ type: "@swamp/agent", methods: ["run", "resetHistory"] }],
+    capabilityKey: "k",
+  });
+  assert(
+    stripAnsiCode(details.join("\n")).includes(
+      "methods run, resetHistory on any behavior of type @swamp/agent",
+    ),
+  );
+});
+
+Deno.test("appApprovePrompt: warns that a microphone app can record whenever it is open", () => {
+  const app = {
+    name: "@acme/voice",
+    title: "Voice",
+    state: "pending" as const,
+    origin: "local" as const,
+    built: true,
+    dev: false,
+    platform: "1.7",
+    capabilities: ["microphone"],
+    run: [],
+    files: [],
+    methods: [],
+    capabilityKey: "k",
+  };
+  const text = stripAnsiCode(appApprovePrompt(app).details.join("\n"));
+  assert(text.includes("microphone"));
+  assert(text.includes("record audio whenever it is open"));
+  const plain = stripAnsiCode(
+    appApprovePrompt({ ...app, capabilities: ["runs:read"] }).details.join(
+      "\n",
+    ),
+  );
+  assert(!plain.includes("record audio"));
+});
+
+Deno.test("appApprovePrompt: warns that a clipboard:write app chooses what it copies", () => {
+  const app = {
+    name: "@acme/studio",
+    title: "Studio",
+    state: "pending" as const,
+    origin: "local" as const,
+    built: true,
+    dev: false,
+    platform: "1.9",
+    capabilities: ["clipboard:write"],
+    run: [],
+    files: [],
+    methods: [],
+    capabilityKey: "k",
+  };
+  const text = stripAnsiCode(appApprovePrompt(app).details.join("\n"));
+  assert(text.includes("Asks for: clipboard:write"));
+  assert(
+    text.includes(
+      "It can put text it chooses on the clipboard when someone clicks or types in it; what it copies may differ from what it shows.",
+    ),
+  );
+  const plain = stripAnsiCode(
+    appApprovePrompt({ ...app, capabilities: ["runs:read"] }).details.join(
+      "\n",
+    ),
+  );
+  assert(!plain.includes("clipboard"));
+});
+
+Deno.test("appApprovePrompt: warns that a downloads:write app chooses what it saves", () => {
+  const app = {
+    name: "@acme/studio",
+    title: "Studio",
+    state: "pending" as const,
+    origin: "local" as const,
+    built: true,
+    dev: false,
+    platform: "1.15",
+    capabilities: ["downloads:write"],
+    run: [],
+    files: [],
+    methods: [],
+    capabilityKey: "k",
+  };
+  const note =
+    "It can offer files to save to your computer when someone clicks or types in it; it chooses their names and contents.";
+  const details = (capabilities: string[]) =>
+    stripAnsiCode(
+      appApprovePrompt({ ...app, capabilities }).details.join("\n"),
+    );
+  assert(details(["downloads:write"]).includes(note));
+  assert(!details(["runs:read"]).includes("offer files"));
 });
 
 Deno.test("renderAppApproveCancelled: json mode says nothing was approved", () => {
@@ -133,6 +237,7 @@ Deno.test("renderAppList: an app this swamp cannot serve says why", () => {
           "It needs app platform 2, which this swamp does not have. Upgrade swamp.",
         capabilities: [],
         run: [],
+        files: [],
         methods: [],
         capabilityKey: "k",
       }],
@@ -141,6 +246,35 @@ Deno.test("renderAppList: an app this swamp cannot serve says why", () => {
   );
   assertStringIncludes(out, "Cannot open here.");
   assertStringIncludes(out, "Upgrade swamp.");
+});
+
+Deno.test("renderAppList: an app.yaml that claims too old a platform is noted, apart from the cannot-open line", () => {
+  const out = stripAnsiCode(captured(() =>
+    renderAppList("log", {
+      apps: [{
+        name: "@acme/cost",
+        title: "Cost",
+        state: "enabled",
+        origin: "local",
+        built: true,
+        dev: false,
+        platform: "1",
+        declaredPlatformProblem:
+          'It asks for federation:read, added in app platform 1.6, but app.yaml declares platform 1. Set platform: "1.6" in app.yaml.',
+        capabilities: ["federation:read"],
+        run: [],
+        files: [],
+        methods: [],
+        capabilityKey: "k",
+      }],
+      problems: [],
+    })
+  ));
+  assertStringIncludes(
+    out,
+    "  Platform declared too old. It asks for federation:read, added in app platform 1.6",
+  );
+  assertEquals(out.includes("Cannot open here."), false);
 });
 
 Deno.test("renderAppInit: the next step serves Bun users and mise users", () => {
@@ -165,6 +299,7 @@ Deno.test("renderAppApprove: json mode says the app was approved", () => {
       name: "@acme/cost",
       capabilities: [],
       run: [],
+      files: [],
       methods: [],
       capabilityKey: "k",
       approvedBy: "adam",
@@ -174,4 +309,25 @@ Deno.test("renderAppApprove: json mode says the app was approved", () => {
   const parsed = JSON.parse(out);
   assertEquals(parsed.approved, true);
   assertEquals(parsed.name, "@acme/cost");
+});
+
+Deno.test("appApprovePrompt: lists each files: pattern and warns what files:read reads", () => {
+  const { details } = appApprovePrompt({
+    name: "@acme/studio",
+    title: "Studio",
+    state: "pending",
+    origin: "local",
+    built: true,
+    dev: false,
+    platform: "1.8",
+    capabilities: ["files:read"],
+    run: [],
+    files: ["factories/**/*.yaml", "theme/**"],
+    methods: [],
+    capabilityKey: "k",
+  });
+  const text = stripAnsiCode(details.join("\n"));
+  assert(text.includes("files: factories/**/*.yaml"));
+  assert(text.includes("files: theme/**"));
+  assert(text.includes("check no secret file matches"));
 });

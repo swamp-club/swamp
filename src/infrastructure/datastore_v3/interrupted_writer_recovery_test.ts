@@ -17,14 +17,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { PendingWrites } from "../../domain/datastore_v3/pending_writes.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { dirname, join } from "@std/path";
 import type {
   LocalProcess,
   ProcessIdentity,
 } from "../../domain/datastore_v3/process_liveness.ts";
-import { localProcess } from "./process_identity.ts";
+import { localProcess, setLocalProcessForTesting } from "./process_identity.ts";
 import {
+  listWriterMarkerFiles,
   readWriterMarker,
   readWriterMarkerFile,
   recoverInterruptedWriter,
@@ -44,6 +46,7 @@ import { putOp } from "../../domain/datastore_v3/op.ts";
 import { partitionOf } from "../../domain/datastore_v3/partition_key.ts";
 import { RecordKey } from "../../domain/datastore_v3/record_key.ts";
 import { swampPath } from "../persistence/paths.ts";
+import { withCapturedSpans } from "../tracing/span_test_helpers.ts";
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const dir = await Deno.makeTempDir({ prefix: "swamp-writer-marker-" });
@@ -478,6 +481,53 @@ Deno.test("recoverInterruptedWriter: puts back the step starts a dead writer que
   });
 });
 
+Deno.test("recoverInterruptedWriter: hands the recovery what the outbox has yet to land and every marked writer, or neither when an entry cannot be read (swamp-club#5316)", async () => {
+  for (const unreadable of [[], ["entry-9"], "throws"] as const) {
+    await withTempDir(async (dir) => {
+      const workflowId = crypto.randomUUID();
+      const runId = crypto.randomUUID();
+      const entries = [
+        await queuedStart(workflowId, runId, `${"d".repeat(64)}.yaml`),
+      ];
+      const seen: Record<string, unknown>[] = [];
+      let reads = 0;
+      const handle = {
+        datastorePath: dir,
+        recoverInterruptedWriter: (
+          _since: number,
+          _signal: AbortSignal | undefined,
+          options: Record<string, unknown>,
+        ) => {
+          seen.push(options);
+          return Promise.resolve([]);
+        },
+        outbox: {
+          // only the read before recovery fails, as a locked database does
+          entries: () =>
+            unreadable === "throws" && reads++ === 0
+              ? Promise.reject(new Error("database is locked"))
+              : Promise.resolve({
+                entries,
+                unreadable: unreadable === "throws" ? [] : unreadable,
+              }),
+        },
+      } as unknown as V3Datastore;
+      await writeRaw(dir, "");
+      await recoverInterruptedWriter(handle, dir, { holdsWriterLock: true });
+      assertEquals(seen.length, 1);
+      if (unreadable !== "throws" && unreadable.length === 0) {
+        assert(seen[0].pending instanceof PendingWrites);
+        assert(Array.isArray(seen[0].markedInstances));
+      } else {
+        // an entry it cannot read may hold anything: every writer not judged
+        // gone is waited on
+        assertEquals(seen[0].pending, undefined);
+        assertEquals(seen[0].markedInstances, undefined);
+      }
+    });
+  }
+});
+
 Deno.test("recoverOwnPredecessor: a follower recovers a predecessor this host judges gone, and leaves a live, unjudgeable or unreadable one to the lease", async () => {
   const kernel = { host: "host#pid:[1]", bootId: "boot-id:a" };
   const local = (present: boolean): LocalProcess => ({
@@ -568,4 +618,192 @@ Deno.test("recoverOwnPredecessor: recoveries of one checkout run one at a time, 
     assertEquals(calls, [5_000]);
     assertEquals(results.filter((r) => r !== undefined).length, 1);
   });
+});
+
+const PREWARM_SPAN = "swamp.datastore.v3.recover.prewarm";
+
+/** a handle that notes whether the prewarm had finished when recovery began */
+function prewarmWatchingHandle(
+  dir: string,
+  spans: readonly { name: string }[],
+  seen: boolean[],
+): V3Datastore {
+  return {
+    datastorePath: dir,
+    commitsDbPath: join(dir, "commits.db"),
+    recoverInterruptedWriter: () => {
+      seen.push(spans.some((span) => span.name === PREWARM_SPAN));
+      return Promise.resolve([]);
+    },
+  } as unknown as V3Datastore;
+}
+
+Deno.test("recoverInterruptedWriter: prewarms the recovery's files before a recovery runs, and never when it returns early", async () => {
+  await withTempDir(async (dir) => {
+    await withCapturedSpans(async (spans) => {
+      const prewarms = () =>
+        spans.filter((span) => span.name === PREWARM_SPAN).length;
+      const seen: boolean[] = [];
+      const handle = prewarmWatchingHandle(dir, spans, seen);
+
+      assertEquals(
+        await recoverInterruptedWriter(handle, dir, { holdsWriterLock: true }),
+        undefined,
+      );
+      assertEquals(prewarms(), 0, "no marker");
+
+      await writeWriterMarker(dir);
+      assertEquals(
+        await recoverInterruptedWriter(handle, dir, { holdsWriterLock: true }),
+        undefined,
+      );
+      assertEquals(prewarms(), 0, "this process's own marker");
+
+      await writeRaw(
+        dir,
+        JSON.stringify({ hostname: "elsewhere", pid: 4242, since: 0 }),
+      );
+      await recoverInterruptedWriter(handle, dir, { holdsWriterLock: true });
+      assertEquals(prewarms(), 1, "a marker it recovers");
+      assertEquals(seen, [true]);
+    });
+  });
+});
+
+Deno.test("recoverOwnPredecessor: prewarms before recovering a gone predecessor, and never for one it leaves to the lease", async () => {
+  const kernel = { host: "host#pid:[1]", bootId: "boot-id:a" };
+  const local = (present: boolean): LocalProcess => ({
+    pid: Deno.pid,
+    identity: { ...kernel, startTime: "t-self" },
+    probe: () => ({ present, zombie: false, startTime: "t1" }),
+    bootIdRequired: true,
+  });
+  const marker = JSON.stringify({
+    hostname: "host",
+    pid: 4242,
+    since: 5_000,
+    process: { ...kernel, startTime: "t1" },
+  });
+  await withTempDir(async (dir) => {
+    await withCapturedSpans(async (spans) => {
+      const prewarms = () =>
+        spans.filter((span) => span.name === PREWARM_SPAN).length;
+      const seen: boolean[] = [];
+      const handle = prewarmWatchingHandle(dir, spans, seen);
+      for (const text of [marker, "not json"]) {
+        await writeRaw(dir, text);
+        await recoverOwnPredecessor(handle, dir, { local: local(true) });
+      }
+      assertEquals(prewarms(), 0, "live or unreadable");
+      await writeRaw(dir, marker);
+      await recoverOwnPredecessor(handle, dir, { local: local(false) });
+      assertEquals(prewarms(), 1, "gone");
+      assertEquals(seen, [true]);
+    });
+  });
+});
+
+Deno.test("recoverInterruptedWriter: a dead writer's marker waits while an older swamp still writes the checkout", async () => {
+  const kernel = { host: "host#pid:[1]", bootId: "boot-id:a" };
+  const LEGACY_PID = 4242;
+  for (const legacyAlive of [true, false]) {
+    await withTempDir(async (dir) => {
+      const legacy = writerMarkerPath(dir);
+      await Deno.mkdir(dirname(legacy), { recursive: true });
+      await Deno.writeTextFile(
+        legacy,
+        JSON.stringify({
+          hostname: "host",
+          pid: LEGACY_PID,
+          since: 0,
+          process: kernel,
+        }),
+      );
+      const instance = crypto.randomUUID();
+      const dead = join(dirname(legacy), "writers", `${instance}.json`);
+      await Deno.mkdir(dirname(dead), { recursive: true });
+      await Deno.writeTextFile(
+        dead,
+        JSON.stringify({
+          hostname: "host",
+          pid: 5151,
+          instance,
+          since: 0,
+          process: kernel,
+          journal: 1,
+        }),
+      );
+      setLocalProcessForTesting({
+        pid: Deno.pid,
+        identity: { ...kernel, startTime: "t-self" },
+        probe: (pid) => ({
+          present: legacyAlive && pid === LEGACY_PID,
+          zombie: false,
+          startTime: "t1",
+        }),
+        bootIdRequired: true,
+      });
+      try {
+        const calls: number[] = [];
+        await recoverInterruptedWriter(recordingHandle(dir, calls), dir, {
+          holdsWriterLock: true,
+        });
+        assertEquals(
+          calls.length,
+          legacyAlive ? 0 : 2,
+          legacyAlive
+            ? "nothing is recovered beside a live older writer"
+            : "both gone writers are recovered",
+        );
+        assertEquals(
+          (await listWriterMarkerFiles(dir)).length,
+          legacyAlive ? 2 : 0,
+        );
+      } finally {
+        setLocalProcessForTesting(undefined);
+      }
+    });
+  }
+});
+
+Deno.test("recoverInterruptedWriter: a writer this host cannot judge is recovered on the lease only when it held the lease for its whole command", async () => {
+  for (const sections of [true, false]) {
+    await withTempDir(async (dir) => {
+      const instance = crypto.randomUUID();
+      const path = join(
+        dirname(writerMarkerPath(dir)),
+        "writers",
+        `${instance}.json`,
+      );
+      await Deno.mkdir(dirname(path), { recursive: true });
+      await Deno.writeTextFile(
+        path,
+        JSON.stringify({
+          hostname: "renamed-or-elsewhere",
+          pid: 5151,
+          instance,
+          // another host, or this one under a hostname it had at start
+          process: { host: "other-host#pid:[9]", bootId: "boot-id:z" },
+          since: 0,
+          journal: 1,
+          ...(sections ? { sections: true } : {}),
+        }),
+      );
+      const calls: number[] = [];
+      await recoverInterruptedWriter(recordingHandle(dir, calls), dir, {
+        holdsWriterLock: true,
+      });
+      assertEquals(
+        calls.length,
+        sections ? 0 : 1,
+        sections
+          ? "a sectioned writer frees the lease between commits, so a free lease says nothing"
+          : "a whole-command holder no longer holding the lease has ended",
+      );
+      assertEquals(
+        (await listWriterMarkerFiles(dir)).length,
+        sections ? 1 : 0,
+      );
+    });
+  }
 });

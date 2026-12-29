@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { isAbsolute, relative, resolve } from "@std/path";
+import { isAbsolute, isGlob, relative, resolve } from "@std/path";
 import { walk } from "@std/fs";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { getConfig, getLogger } from "@logtape/logtape";
@@ -25,7 +25,11 @@ import { expandEnvVars } from "./env_path.ts";
 import { expandSourceGlob } from "./source_glob_expander.ts";
 import { swampSourcesPath } from "./paths.ts";
 import { atomicWriteTextFile } from "./atomic_write.ts";
-import { resolveSourceBaseDirs } from "./git_worktree.ts";
+import {
+  resolveSourceBaseDirs,
+  type WorkingTree,
+  workingTreeCounterpart,
+} from "./git_worktree.ts";
 import {
   detectKindFromSource,
   EXTENSION_KINDS,
@@ -85,19 +89,45 @@ export async function removeSwampSources(repoDir: string): Promise<void> {
 /**
  * a relative path matching nothing under sourceBaseDir but found under
  * legacyBaseDir resolves there with a warning, so sources recorded relative to
- * the git root keep loading
+ * the git root keep loading; with workingTree, see overlayWorkingTree
  */
 export async function expandSourcePaths(
   sources: SwampSourcesConfig,
   repoDir: string,
   sourceBaseDir?: string,
   legacyBaseDir?: string,
+  workingTree?: WorkingTree,
 ): Promise<SwampSource[]> {
   const expanded: SwampSource[] = [];
   const baseDir = sourceBaseDir ?? repoDir;
 
   for (const source of sources.sources) {
     const expandedPath = expandEnvVars(source.path);
+    if (workingTree !== undefined && !isAbsolute(expandedPath)) {
+      const found = await expandSourcePaths(
+        { sources: [source] },
+        repoDir,
+        baseDir,
+        legacyBaseDir,
+      );
+      const own = workingTreeCounterpart(
+        resolve(baseDir, expandedPath),
+        workingTree,
+      );
+      // a checkout path with glob characters in it cannot be expanded safely
+      const ownBase = workingTreeCounterpart(baseDir, workingTree);
+      const glob = isGlobPattern(expandedPath);
+      const paths = await overlayWorkingTree(
+        found.map((s) => s.path),
+        own,
+        glob && ownBase !== undefined && !isGlob(ownBase),
+        workingTree,
+      );
+      for (const path of paths) {
+        expanded.push({ path, only: source.only });
+      }
+      continue;
+    }
     const absolutePath = isAbsolute(expandedPath)
       ? expandedPath
       : resolve(baseDir, expandedPath);
@@ -126,6 +156,50 @@ export async function expandSourcePaths(
   }
 
   return expanded;
+}
+
+/**
+ * each path's checkout copy loads just before it, so a branch's edits win type
+ * conflicts and all the main resolution loads still loads; a missing main path
+ * is dropped once a copy exists, and checkout-only glob matches come last
+ */
+async function overlayWorkingTree(
+  paths: string[],
+  own: string | undefined,
+  expandOwnGlob: boolean,
+  tree: WorkingTree,
+): Promise<string[]> {
+  const result: string[] = [];
+  const add = (path: string) => {
+    if (!result.includes(path)) result.push(path);
+  };
+  const counterparts = new Set<string>();
+  if (own !== undefined && !expandOwnGlob && !isGlobPattern(own)) {
+    // the repository-relative copy leads, even when the main side fell back
+    // to the git root
+    counterparts.add(own);
+    if (await isDirectory(own)) add(own);
+  }
+  for (const path of paths) {
+    const copy = workingTreeCounterpart(path, tree);
+    if (copy !== undefined) {
+      counterparts.add(copy);
+      if (await isDirectory(copy)) add(copy);
+    }
+    if (result.length === 0 || !await isMissing(path)) add(path);
+  }
+  if (!expandOwnGlob || own === undefined) return result;
+  let ownMatches: string[];
+  try {
+    ownMatches = await expandSourceGlob(own);
+  } catch {
+    // an unreadable folder only the checkout has adds nothing
+    return result;
+  }
+  for (const match of ownMatches) {
+    if (!counterparts.has(match)) add(match);
+  }
+  return result;
 }
 
 async function isDirectory(path: string): Promise<boolean> {
@@ -195,6 +269,12 @@ async function readSourceMarker(
         : undefined,
       webhooksDir: typeof obj.webhooksDir === "string"
         ? obj.webhooksDir
+        : undefined,
+      auditSinksDir: typeof obj.auditSinksDir === "string"
+        ? obj.auditSinksDir
+        : undefined,
+      eventSourcesDir: typeof obj.eventSourcesDir === "string"
+        ? obj.eventSourcesDir
         : undefined,
     };
   } catch {
@@ -273,7 +353,7 @@ const PRE_SCAN_YAML_MAX_BYTES = 64 * 1024;
  * /actions-runner/_work/ or ~/build/ is still scanned; splits on both
  * separators for Windows
  */
-function isPreScanExcluded(sourceDir: string, path: string): boolean {
+export function isPreScanExcluded(sourceDir: string, path: string): boolean {
   return relative(sourceDir, path).split(/[\\/]/).some((segment) =>
     segment.startsWith("_") || PRE_SCAN_SKIP_DIRS.has(segment)
   );
@@ -429,6 +509,8 @@ export function flattenSourceKindDirs(
         source.datastoresDir,
         source.reportsDir,
         source.webhooksDir,
+        source.auditSinksDir,
+        source.eventSourcesDir,
         source.workflowsDir,
       ]
     ) {
@@ -436,6 +518,32 @@ export function flattenSourceKindDirs(
     }
   }
   return dirs;
+}
+
+/** kind leaves out sources whose only filter excludes it */
+export async function resolveRepoSources(
+  repoDir: string,
+  options?: { quiet?: boolean; kind?: ExtensionKind },
+): Promise<SourceResolutionResult> {
+  const config = await readSwampSources(repoDir);
+  if (!config) return { resolved: [], warnings: [] };
+  const { baseDir, legacyBaseDir, workingTree } = await resolveSourceBaseDirs(
+    repoDir,
+  );
+  const expanded = await expandSourcePaths(
+    config,
+    repoDir,
+    baseDir,
+    legacyBaseDir,
+    workingTree,
+  );
+  const kind = options?.kind;
+  return await resolveSourceExtensionDirs(
+    kind === undefined
+      ? expanded
+      : expanded.filter((s) => s.only === undefined || s.only.includes(kind)),
+    { quiet: options?.quiet },
+  );
 }
 
 /**
@@ -447,12 +555,15 @@ export async function resolveMountedSourceDirs(
 ): Promise<string[]> {
   const config = await readSwampSources(repoDir);
   if (!config) return [];
-  const { baseDir, legacyBaseDir } = await resolveSourceBaseDirs(repoDir);
+  const { baseDir, legacyBaseDir, workingTree } = await resolveSourceBaseDirs(
+    repoDir,
+  );
   const expanded = await expandSourcePaths(
     config,
     repoDir,
     baseDir,
     legacyBaseDir,
+    workingTree,
   );
   const { resolved } = await resolveSourceExtensionDirs(expanded, {
     quiet: true,
@@ -466,17 +577,53 @@ export async function resolveMountedSourceRoots(
 ): Promise<string[]> {
   const config = await readSwampSources(repoDir);
   if (!config) return [];
-  const { baseDir, legacyBaseDir } = await resolveSourceBaseDirs(repoDir);
+  const { baseDir, legacyBaseDir, workingTree } = await resolveSourceBaseDirs(
+    repoDir,
+  );
   const expanded = await expandSourcePaths(
     config,
     repoDir,
     baseDir,
     legacyBaseDir,
+    workingTree,
   );
   const { resolved } = await resolveSourceExtensionDirs(expanded, {
     quiet: true,
   });
   return resolved.map((source) => source.sourcePath);
+}
+
+export interface MountedSource {
+  readonly root: string;
+  readonly kinds: readonly ExtensionKind[];
+  /** the kind dirs it resolved to, in load order */
+  readonly dirs: readonly string[];
+}
+
+/** each mounted source in .swamp-sources.yaml order, with the kinds its only: allows */
+export async function resolveMountedSources(
+  repoDir: string,
+): Promise<MountedSource[]> {
+  const config = await readSwampSources(repoDir);
+  if (!config) return [];
+  const { baseDir, legacyBaseDir, workingTree } = await resolveSourceBaseDirs(
+    repoDir,
+  );
+  const expanded = await expandSourcePaths(
+    config,
+    repoDir,
+    baseDir,
+    legacyBaseDir,
+    workingTree,
+  );
+  const { resolved } = await resolveSourceExtensionDirs(expanded, {
+    quiet: true,
+  });
+  return resolved.map((source, i) => ({
+    root: source.sourcePath,
+    kinds: expanded[i].only ?? EXTENSION_KINDS,
+    dirs: flattenSourceKindDirs([source]),
+  }));
 }
 
 /**
@@ -488,6 +635,7 @@ export async function resolveExtensionKindsForSource(
   source: SwampSource,
   repoDir: string,
   legacyBaseDir?: string,
+  workingTree?: WorkingTree,
 ): Promise<ExtensionKind[]> {
   const only = source.only ?? EXTENSION_KINDS;
   const onlySet = new Set<ExtensionKind>(only);
@@ -498,6 +646,7 @@ export async function resolveExtensionKindsForSource(
     repoDir,
     repoDir,
     legacyBaseDir,
+    workingTree,
   );
 
   for (const ex of expanded) {
@@ -566,6 +715,10 @@ function resolveKindDir(
       return marker?.reportsDir ?? "extensions/reports";
     case "webhooks":
       return marker?.webhooksDir ?? "extensions/webhooks";
+    case "auditSinks":
+      return marker?.auditSinksDir ?? "extensions/auditSinks";
+    case "eventSources":
+      return marker?.eventSourcesDir ?? "extensions/eventSources";
     case "workflows":
       return marker?.workflowsDir ?? "extensions/workflows";
   }
@@ -592,6 +745,12 @@ function setKindDir(
     case "webhooks":
       resolved.webhooksDir = dir;
       break;
+    case "auditSinks":
+      resolved.auditSinksDir = dir;
+      break;
+    case "eventSources":
+      resolved.eventSourcesDir = dir;
+      break;
     case "workflows":
       resolved.workflowsDir = dir;
       break;
@@ -613,6 +772,10 @@ function getKindDir(
       return resolved.reportsDir;
     case "webhooks":
       return resolved.webhooksDir;
+    case "auditSinks":
+      return resolved.auditSinksDir;
+    case "eventSources":
+      return resolved.eventSourcesDir;
     case "workflows":
       return resolved.workflowsDir;
   }

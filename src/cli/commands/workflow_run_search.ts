@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { WorkflowRunSearchReplySchema } from "../../serve/reply_schemas.ts";
 import { listWorkflows } from "../../domain/workflows/workflow_listing.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
@@ -36,8 +37,9 @@ import type { YamlWorkflowRunRepository } from "../../infrastructure/persistence
 import {
   createContext,
   type GlobalOptions,
-  interactiveOutputMode,
   resolveRepoDir,
+  searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
@@ -82,7 +84,7 @@ export async function workflowRunSearchAction(
     options as GlobalOptions,
     ["workflow", "run", "search"],
   );
-  const effectiveMode = interactiveOutputMode(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
 
   const server = resolveServeUrl(options.server as string | undefined);
   if (server) {
@@ -110,6 +112,7 @@ export async function workflowRunSearchAction(
           limit: options.limit as number | undefined,
         },
       },
+      WorkflowRunSearchReplySchema,
     );
     // a remote search prints a plain list and never starts the picker
     const renderer = createWorkflowRunSearchRenderer(
@@ -161,13 +164,12 @@ export async function workflowRunSearchAction(
     retentionWatermarks: repoContext.retentionWatermarks,
   };
 
-  const fetchPreview = effectiveMode === "log"
-    ? createRunFetchPreview(runRepo)
-    : undefined;
+  const fetchPreview = picker ? createRunFetchPreview(runRepo) : undefined;
 
   const renderer = createWorkflowRunSearchRenderer(
     effectiveMode,
     fetchPreview,
+    { interactive: picker },
   );
   await consumeStream(
     workflowRunSearch(libCtx, deps, {
@@ -242,3 +244,5 @@ export const workflowRunSearchCommand = withRemoteOptions(
     )
     .option("--limit <n:number>", "Max results", { default: 50 }),
 ).action(workflowRunSearchAction);
+
+withStdinJsonFallback(workflowRunSearchCommand);

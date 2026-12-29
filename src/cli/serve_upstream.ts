@@ -55,6 +55,8 @@ export function resetServeUpstreamCommandPath(): void {
 export interface ServeUpstreamDecision {
   readonly applies: boolean;
   readonly reason: string;
+  /** the command names its repo, so a serve the environment names is not its upstream */
+  readonly markerOnly?: boolean;
 }
 
 /**
@@ -157,9 +159,15 @@ export const SERVE_UPSTREAM_COMMANDS: Readonly<
         applies: false,
         reason: "creates or rebinds the datastore itself",
       },
-      sync: {
+      log: {
         applies: false,
-        reason: "pulls and pushes against the storage explicitly",
+        reason:
+          "reads the commit log of the storage .swamp.yaml names, never a copy of serve's",
+      },
+      sync: {
+        applies: true,
+        reason:
+          "a format 3 datastore never syncs; --hydrate writes the files this checkout's copy of serve owes",
       },
       lock: {
         applies: true,
@@ -190,6 +198,10 @@ export const SERVE_UPSTREAM_COMMANDS: Readonly<
       "migrate-index": {
         applies: false,
         reason: "migrates the storage's index format",
+      },
+      "migrate-v3": {
+        applies: false,
+        reason: "moves the storage to a new format and rewrites .swamp.yaml",
       },
       catalog: {
         applies: false,
@@ -237,6 +249,11 @@ export const SERVE_UPSTREAM_COMMANDS: Readonly<
     reason:
       "installs into this checkout, as without serve; only --server installs on serve (swamp-club#4281)",
   },
+  "daemon-supervisor": {
+    applies: false,
+    reason:
+      "starts the serve or worker its spec names, which binds its own storage",
+  },
   "first-rule": { applies: true, reason: NO_REPO },
   help: { applies: true, reason: NO_REPO },
   inbox: { applies: true, reason: NO_REPO },
@@ -283,7 +300,18 @@ export const SERVE_UPSTREAM_COMMANDS: Readonly<
       signal: { applies: false, reason: DECIDED_ON_SERVE },
     },
   },
-  workspace: { applies: true, reason: NO_REPO },
+  workspace: {
+    applies: true,
+    reason: NO_REPO,
+    subcommands: {
+      create: { applies: true, reason: NO_REPO },
+      import: { applies: true, reason: NO_REPO },
+      list: { applies: true, reason: NO_REPO },
+      get: { applies: true, reason: NO_REPO },
+      remove: { applies: true, reason: NO_REPO },
+      promote: { applies: true, reason: APPLIES, markerOnly: true },
+    },
+  },
 };
 
 /**
@@ -309,12 +337,46 @@ export function serveUpstreamAppliesTo(
   return family.applies;
 }
 
+function serveUpstreamIsMarkerOnly(commandPath: readonly string[]): boolean {
+  const [command, subcommand] = commandPath;
+  if (
+    command === undefined || subcommand === undefined ||
+    !Object.hasOwn(SERVE_UPSTREAM_COMMANDS, command)
+  ) return false;
+  const { subcommands } = SERVE_UPSTREAM_COMMANDS[command];
+  return subcommands !== undefined && Object.hasOwn(subcommands, subcommand) &&
+    subcommands[subcommand].markerOnly === true;
+}
+
 export interface ResolveServeUpstreamOptions {
   engine: DatastoreEngine;
   commandPath: readonly string[];
   markerServerAddress?: string;
   credentialRepository?: ServerCredentialRepository;
   getCaCerts?: () => readonly string[] | undefined;
+}
+
+/**
+ * whether serve is the upstream, decided without reading any credential, so a
+ * path that must not sign in still agrees with resolveServeUpstream
+ */
+export function serveUpstreamAddress(
+  opts: Pick<
+    ResolveServeUpstreamOptions,
+    "engine" | "commandPath" | "markerServerAddress"
+  >,
+): ServeUpstreamTarget | undefined {
+  if (opts.engine !== "v3") return undefined;
+  if (!serveUpstreamAppliesTo(opts.commandPath)) return undefined;
+
+  const address = serveUpstreamIsMarkerOnly(opts.commandPath)
+    ? opts.markerServerAddress
+    : implicitServeUrl(opts.markerServerAddress);
+  if (address === undefined || address === "") return undefined;
+
+  // Validates and normalizes the address before any credential lookup, so
+  // an invalid one fails without its value echoed.
+  return ServeUpstreamTarget.create({ serverUrl: address });
 }
 
 /**
@@ -325,15 +387,8 @@ export interface ResolveServeUpstreamOptions {
 export async function resolveServeUpstream(
   opts: ResolveServeUpstreamOptions,
 ): Promise<ServeUpstreamTarget | undefined> {
-  if (opts.engine !== "v3") return undefined;
-  if (!serveUpstreamAppliesTo(opts.commandPath)) return undefined;
-
-  const address = implicitServeUrl(opts.markerServerAddress);
-  if (address === undefined || address === "") return undefined;
-
-  // Validates and normalizes the address before any credential lookup, so
-  // an invalid one fails without its value echoed.
-  const addressOnly = ServeUpstreamTarget.create({ serverUrl: address });
+  const addressOnly = serveUpstreamAddress(opts);
+  if (addressOnly === undefined) return undefined;
   const key = addressOnly.serverUrl;
 
   let token = await boundTokenFileToken(key);

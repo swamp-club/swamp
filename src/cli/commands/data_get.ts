@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  DataGetPartReplySchema,
+  DataGetReplySchema,
+} from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import {
@@ -24,6 +28,8 @@ import {
   dataGet,
   type DataGetData,
 } from "../../libswamp/data/get.ts";
+import { userErrorFromSwampError } from "../../libswamp/errors.ts";
+import { refuseRunOfBehavior } from "../../libswamp/data/run_selector.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import {
   createDataGetRenderer,
@@ -37,15 +43,47 @@ import {
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
   formatCommandTarget,
-  requestServerResponse,
+  type RequestResponseOptions,
+  requestServerParts,
   resolveServerTokenFromOptions,
   resolveServeUrl,
   withRemoteOptions,
 } from "../remote_run.ts";
-import type { DataGetResponse } from "../../serve/protocol.ts";
+import type {
+  DataGetInPartsPayload,
+  DataGetPayload,
+  DataGetResponse,
+} from "../../serve/protocol.ts";
+import { assembleDataGetContent } from "../../serve/data_get_parts.ts";
+import { refuseIgnoredBehaviorType } from "../behavior_type_option.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
+
+/** content in parts, so no reply is one string; a serve that predates them replies whole */
+export async function requestRemoteDataGet(
+  target: RequestResponseOptions,
+  payload: DataGetPayload,
+): Promise<DataGetData> {
+  // a serve that predates the refusal answers with the newest version
+  const runRefused = refuseRunOfBehavior(payload);
+  if (runRefused) throw userErrorFromSwampError(runRefused);
+  const inParts: DataGetInPartsPayload = { ...payload, inParts: true };
+  const { payload: reply, parts } = await requestServerParts<DataGetResponse>(
+    target,
+    { type: "data.get", payload: inParts },
+    { reply: DataGetReplySchema, part: DataGetPartReplySchema },
+  );
+  const data = reply.data as unknown as DataGetData;
+  refuseIgnoredBehaviorType(payload.modelType, data);
+  if (reply.contentParts === undefined) return data;
+  data.content = assembleDataGetContent(
+    parts,
+    reply.contentParts,
+    reply.contentLength,
+  );
+  return data;
+}
 
 export const dataGetCommand = withRemoteOptions(
   new Command()
@@ -61,6 +99,10 @@ export const dataGetCommand = withRemoteOptions(
     .example(
       "Get using flags",
       "swamp data get --behavior my-server --name system-info",
+    )
+    .example(
+      "Choose among behaviors of several types that share a name",
+      "swamp data get edge-1 <data_name> --behavior-type swamp/serve-share",
     )
     .example(
       "Get a specific version",
@@ -88,6 +130,10 @@ export const dataGetCommand = withRemoteOptions(
       "Behavior name or ID (alternative to positional argument; --model is the kept legacy spelling)",
     )
     .option(
+      "--behavior-type <type:string>",
+      "Read the behavior of this type, when behaviors of several types share the name",
+    )
+    .option(
       "--name <name:string>",
       "Data name (alternative to positional argument)",
     )
@@ -101,7 +147,7 @@ export const dataGetCommand = withRemoteOptions(
     )
     .option(
       "--run <run_id:string>",
-      "Specific workflow run ID (defaults to latest)",
+      "With --workflow, the ID of the run to read (defaults to the latest)",
     )
     .option(
       "--no-content",
@@ -126,22 +172,17 @@ export const dataGetCommand = withRemoteOptions(
         server,
         options,
       );
-      const response = await requestServerResponse<DataGetResponse>(
-        { server, token },
-        {
-          type: "data.get",
-          payload: {
-            modelIdOrName,
-            dataName,
-            workflowName: options.workflow as string | undefined,
-            runId: options.run as string | undefined,
-            version: options.version as number | undefined,
-            includeContent: options.content !== false,
-          },
-        },
-      );
-      renderDataGet(
-        response.data as unknown as DataGetData,
+      const data = await requestRemoteDataGet({ server, token }, {
+        modelIdOrName,
+        modelType: options.behaviorType as string | undefined,
+        dataName,
+        workflowName: options.workflow as string | undefined,
+        runId: options.run as string | undefined,
+        version: options.version as number | undefined,
+        includeContent: options.content !== false,
+      });
+      await renderDataGet(
+        data,
         cliCtx.outputMode,
         {
           commandTarget: formatCommandTarget({
@@ -179,6 +220,7 @@ export const dataGetCommand = withRemoteOptions(
     await consumeStream(
       dataGet(ctx, deps, {
         modelIdOrName,
+        modelType: options.behaviorType as string | undefined,
         dataName,
         workflowName: options.workflow as string | undefined,
         runId: options.run as string | undefined,

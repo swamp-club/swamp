@@ -20,6 +20,7 @@
 import { runDetached } from "../../infrastructure/tracing/mod.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import type { AuditEvent } from "../../domain/serve_audit/audit_event.ts";
+import { auditEventKey } from "../../domain/serve_audit/audit_event_key.ts";
 import {
   type AuditSink,
   UnconfirmedEventsError,
@@ -269,7 +270,8 @@ export class StoreSink implements AuditSink {
       const jsonl = partitionEvents.map((e) => JSON.stringify(e)).join("\n") +
         "\n";
       const data = this.#encoder.encode(jsonl);
-      const key = `events/${dateKey}/${crypto.randomUUID()}.jsonl`;
+      const sequences = sequencesOf(partitionEvents);
+      const key = auditEventKey(dateKey, sequences);
 
       let partitionStored = false;
       for (const { store } of this.#stores) {
@@ -288,7 +290,7 @@ export class StoreSink implements AuditSink {
           );
         }
       }
-      if (!partitionStored) unheld.set(key, sequencesOf(partitionEvents));
+      if (!partitionStored) unheld.set(key, sequences);
     }
     if (anyStored) {
       // A date object no store took is retried here; until it lands, flush

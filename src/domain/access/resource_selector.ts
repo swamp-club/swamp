@@ -31,6 +31,7 @@ export const ResourceKindSchema = z.enum([
   "access",
   "vault",
   "workspace",
+  "workspace-log",
 ]);
 
 export type ResourceKind = z.infer<typeof ResourceKindSchema>;
@@ -64,7 +65,7 @@ export function parseResourceSelector(value: string): ResourceSelector {
   const parsed = ResourceKindSchema.safeParse(kind);
   if (!parsed.success) {
     const worded = wordedText((w) =>
-      `Invalid resource kind "${kind}": expected "workflow", "${w.noun}", "data", "access", "vault", or "workspace"`
+      `Invalid resource kind "${kind}": expected "workflow", "${w.noun}", "data", "access", "vault", "workspace", or "workspace-log"`
     );
     throw wordedError(worded);
   }
@@ -76,7 +77,8 @@ export function parseResourceSelector(value: string): ResourceSelector {
   }
   // a prefix too, so no pattern names what no workspace could be called
   if (
-    parsed.data === "workspace" && pattern !== "*" &&
+    (parsed.data === "workspace" || parsed.data === "workspace-log") &&
+    pattern !== "*" &&
     !isWorkspaceName(pattern.replace(/\*$/, ""))
   ) {
     throw new Error(

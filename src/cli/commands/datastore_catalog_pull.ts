@@ -268,7 +268,7 @@ export const datastoreCatalogPullCommand = new Command()
       );
       if (entry.rejected > 0) {
         cliCtx.logger.warn(
-          "Dropped {count} row(s) from the catalog export of namespace {namespace}: they name another namespace",
+          "Dropped {count} row(s) from the catalog export of namespace {namespace}: they name another namespace, or a behavior type, id or data name that is not a plain path segment",
           { count: entry.rejected, namespace: entry.namespace },
         );
       }

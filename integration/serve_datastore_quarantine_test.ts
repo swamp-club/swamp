@@ -30,7 +30,12 @@ import {
 import { grant } from "./serve_request_harness.ts";
 import { stringify as stringifyYaml } from "@std/yaml";
 import { Commit } from "../src/domain/datastore_v3/commit.ts";
-import { opFromJSON } from "../src/domain/datastore_v3/op.ts";
+import { opFromJSON, putOp } from "../src/domain/datastore_v3/op.ts";
+import { createIntent } from "../src/domain/datastore_v3/intent.ts";
+import { RecordKey } from "../src/domain/datastore_v3/record_key.ts";
+import { Definition } from "../src/domain/definitions/definition.ts";
+import { definitionNameLockKey } from "../src/infrastructure/datastore_v3/partition_locks.ts";
+import { forwardedCommitGateOf } from "../src/serve/forwarded_commit_gate.ts";
 import { partitionOf } from "../src/domain/datastore_v3/partition_key.ts";
 import {
   chunksToWire,
@@ -1349,5 +1354,248 @@ Deno.test({
         "held",
       );
     });
+  },
+});
+
+Deno.test({
+  name:
+    "datastore quarantine: an accepted change naming a version more than a million above the mark is refused, and the change stays held (swamp-club#6029)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer([...writer(), ...bobReads()], async (server) => {
+      const change = await bobsChange(server, 1_000_001);
+      assertEquals(
+        (await deposit(server, "bob-token", depositBody(change))).status,
+        201,
+      );
+      const accepted = await call(
+        server,
+        "POST",
+        `quarantine/${change.commit.txnId}/accept`,
+        "alice-token",
+      );
+      assertEquals(accepted.status, 409, JSON.stringify(accepted.json));
+      assertEquals(accepted.json.code, "quarantine_refused");
+      assertEquals(
+        (await server.quarantine.find(change.commit.txnId))?.state,
+        "held",
+      );
+      assertEquals(
+        await server.v3.commitStore.dataHighWater(
+          server.v3.namespace,
+          change.commit.partition,
+          "vpc",
+        ),
+        0,
+      );
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "datastore quarantine: accepting a create waits for the name, so it never lands beside serve's own create of it",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    // an admin may read the partition; the group denies the run a create needs
+    // at the deposit, and has let bob go by the accept
+    const bobAdmin = grant({
+      subject: { kind: "user", name: "bob" },
+      actions: ["admin"],
+      resource: { kind: "access", pattern: "*" },
+    });
+    const suspended = grant({
+      subject: { kind: "idp-group", name: "suspended" },
+      effect: "deny",
+      actions: ["run"],
+      resource: { kind: "model", pattern: "*" },
+    });
+    const tokenGroups = { "bob-token": ["suspended"] };
+    const grants = [...writer(), bobAdmin, suspended];
+    await withServer(
+      grants,
+      async (server) => {
+        const id = crypto.randomUUID();
+        const partition = partitionOf({ kind: "definition", id });
+        const type = server.modelType;
+        const yaml = stringifyYaml(JSON.parse(JSON.stringify({
+          ...Definition.create({ name: "kept", globalArguments: {} }).toData(),
+          id,
+          type: type.normalized,
+        })));
+        const commit = Commit.create({
+          seq: 1,
+          partition,
+          namespace: server.v3.namespace,
+          txnId: crypto.randomUUID(),
+          writer: {
+            host: "bobs-laptop",
+            pid: 1,
+            instance: crypto.randomUUID(),
+          },
+          executedAt: new Date().toISOString(),
+          at: new Date().toISOString(),
+          ops: [
+            await putOp({
+              intent: createIntent({
+                kind: "auto-definition.save",
+                autoDefinition: { id },
+              }),
+              key: RecordKey.create(
+                `auto-definitions/${type.toDirectoryPath()}/kept.yaml`,
+              ),
+              inline: btoa(yaml),
+            }),
+          ],
+        });
+        const kept = await deposit(server, "bob-token", {
+          commit: commit.toJSON(),
+          base: { seq: 0 },
+          chunks: [],
+        });
+        assertEquals(kept.status, 201, JSON.stringify(kept.json));
+        tokenGroups["bob-token"] = [];
+        const headSeq = async () =>
+          (await server.v3.commitStore.head(server.v3.namespace, partition))
+            .seq;
+        let accepting: ReturnType<typeof call> | undefined;
+        // held as serve's own create holds it from its check to its commit
+        await server.v3.holdPartitions(
+          [definitionNameLockKey(server.v3.namespace, "kept")],
+          async () => {
+            accepting = call(
+              server,
+              "POST",
+              `quarantine/${commit.txnId}/accept`,
+              "alice-token",
+            );
+            await waitFor(
+              () => forwardedCommitGateOf(server.v3).state.exclusive,
+              "the accept's section",
+            );
+            await new Promise((resolve) => setTimeout(resolve, 300));
+            assertEquals(await headSeq(), 0, "landed while the name was held");
+          },
+        );
+        const accepted = await accepting!;
+        assertEquals(accepted.status, 200, JSON.stringify(accepted.json));
+        assertEquals(await headSeq(), 1);
+      },
+      undefined,
+      { tokenGroups },
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "datastore quarantine: a kept create whose name another behavior took since is refused on accept and stays held (swamp-club#6580)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    // an admin may read the partition; the group denies the run a create needs
+    // at the deposit, and has let bob go by the accept
+    const bobAdmin = grant({
+      subject: { kind: "user", name: "bob" },
+      actions: ["admin"],
+      resource: { kind: "access", pattern: "*" },
+    });
+    const suspended = grant({
+      subject: { kind: "idp-group", name: "suspended" },
+      effect: "deny",
+      actions: ["run"],
+      resource: { kind: "model", pattern: "*" },
+    });
+    const tokenGroups = { "bob-token": ["suspended"] };
+    const grants = [...writer(), bobAdmin, suspended];
+    await withServer(
+      grants,
+      async (server) => {
+        const id = crypto.randomUUID();
+        const partition = partitionOf({ kind: "definition", id });
+        const type = server.modelType;
+        const yaml = stringifyYaml(JSON.parse(JSON.stringify({
+          ...Definition.create({ name: "kept", globalArguments: {} }).toData(),
+          id,
+          type: type.normalized,
+        })));
+        const commit = Commit.create({
+          seq: 1,
+          partition,
+          namespace: server.v3.namespace,
+          txnId: crypto.randomUUID(),
+          writer: {
+            host: "bobs-laptop",
+            pid: 1,
+            instance: crypto.randomUUID(),
+          },
+          executedAt: new Date().toISOString(),
+          at: new Date().toISOString(),
+          ops: [
+            await putOp({
+              intent: createIntent({
+                kind: "auto-definition.save",
+                autoDefinition: { id },
+              }),
+              key: RecordKey.create(
+                `auto-definitions/${type.toDirectoryPath()}/kept.yaml`,
+              ),
+              inline: btoa(yaml),
+            }),
+          ],
+        });
+        const kept = await deposit(server, "bob-token", {
+          commit: commit.toJSON(),
+          base: { seq: 0 },
+          chunks: [],
+        });
+        assertEquals(kept.status, 201, JSON.stringify(kept.json));
+        tokenGroups["bob-token"] = [];
+        const taker = Definition.create({ name: "kept", globalArguments: {} });
+        const taken = await post(
+          `${server.url}/partitions/${
+            encodeURIComponent(
+              partitionOf({ kind: "definition", id: taker.id }).toString(),
+            )
+          }/commits`,
+          "alice-token",
+          commitBody({
+            expectedSeq: 0,
+            txnId: crypto.randomUUID(),
+            ops: [{
+              kind: "put",
+              intent: {
+                kind: "auto-definition.save",
+                autoDefinition: { id: taker.id },
+              },
+              key: `auto-definitions/${type.toDirectoryPath()}/kept.yaml`
+                .replace("kept.yaml", `${taker.id}.yaml`),
+              inline: btoa(stringifyYaml(JSON.parse(JSON.stringify({
+                ...taker.toData(),
+                type: type.normalized,
+              })))),
+            }],
+            chunks: [],
+          }),
+        );
+        assertEquals(taken.status, 200, JSON.stringify(taken.json));
+        const accepted = await call(
+          server,
+          "POST",
+          `quarantine/${commit.txnId}/accept`,
+          "alice-token",
+        );
+        assertEquals(accepted.status, 409, JSON.stringify(accepted.json));
+        assertEquals(accepted.json.code, "quarantine_refused");
+        assertEquals(
+          (await server.quarantine.find(commit.txnId))?.state,
+          "held",
+        );
+      },
+      undefined,
+      { tokenGroups },
+    );
   },
 });

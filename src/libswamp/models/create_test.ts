@@ -32,6 +32,8 @@ import {
   type ModelCreateEvent,
 } from "./create.ts";
 import type { ModelDefinition } from "../../domain/models/model.ts";
+import { errorPaths } from "../../domain/errors.ts";
+import { modelWording } from "../../domain/behavior_wording.ts";
 
 function makeDeps(overrides: Partial<ModelCreateDeps> = {}): ModelCreateDeps {
   return {
@@ -79,6 +81,38 @@ Deno.test("modelCreate: yields completed on successful creation", async () => {
   assertEquals(completed.data.name, "my-model");
   assertEquals(completed.data.type, "aws/s3-bucket");
   assertEquals(completed.data.path, "/repo/models/my-model/definition.yaml");
+});
+
+Deno.test("modelCreate: a type whose local source failed to load is reported with that source and its error (swamp-club#6316)", async () => {
+  const deps = makeDeps({
+    resolveModelType: () => Promise.resolve(undefined),
+    failedLocalSource: () => ({
+      file: "extensions/models/item.ts",
+      error: "SyntaxError: Unexpected token",
+      sourcePath: "/repo/extensions/models/item.ts",
+    }),
+  });
+
+  const events = await collect<ModelCreateEvent>(
+    modelCreate(createLibSwampContext(), deps, {
+      typeArg: "@acme/item",
+      name: "my-model",
+    }),
+  );
+
+  const last = events.at(-1);
+  assertEquals(last?.kind, "error");
+  if (last?.kind !== "error") return;
+  assertEquals(
+    last.error.message,
+    "Behavior type @acme/item is defined by the local source " +
+      "extensions/models/item.ts, which could not be loaded: " +
+      "SyntaxError: Unexpected token",
+  );
+  assertEquals(modelWording(last.error)?.startsWith("Model type"), true);
+  assertEquals(errorPaths(last.error.cause), [
+    "/repo/extensions/models/item.ts",
+  ]);
 });
 
 Deno.test("modelCreate: yields error for unknown model type", async () => {
@@ -849,4 +883,134 @@ Deno.test("modelCreate: under the untrusted policy global arguments stop at the 
   } finally {
     restore();
   }
+});
+
+function requiredGlobalsDeps(
+  saved: { globalArguments?: Record<string, unknown> },
+): ModelCreateDeps {
+  return makeDeps({
+    getModelDef: () => ({
+      type: { normalized: "@acme/proxmox" },
+      version: "2026.12.05.1",
+      globalArguments: z.object({
+        host: z.string(),
+        user: z.string(),
+        port: z.number().default(8006),
+      }),
+      methods: {},
+      resources: {},
+    } as unknown as ModelDefinition),
+    createAndSave: (_type, _name, _version, globalArguments) => {
+      saved.globalArguments = globalArguments;
+      return Promise.resolve({
+        id: "def-1",
+        name: "pve",
+      } as unknown as Awaited<
+        ReturnType<ModelCreateDeps["createAndSave"]>
+      >);
+    },
+  });
+}
+
+Deno.test("modelCreate: with no global arguments on a type that requires some, creates and names the missing ones without pinning defaults", async () => {
+  const saved: { globalArguments?: Record<string, unknown> } = {};
+  const events = await collect<ModelCreateEvent>(
+    modelCreate(createLibSwampContext(), requiredGlobalsDeps(saved), {
+      typeArg: "@acme/proxmox",
+      name: "pve",
+    }),
+  );
+  const completed = events[events.length - 1] as Extract<
+    ModelCreateEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.kind, "completed");
+  assertEquals(completed.data.missingGlobalArguments, ["host", "user"]);
+  assertEquals(saved.globalArguments, undefined);
+});
+
+Deno.test("modelCreate: a partial literal global argument set is still refused", async () => {
+  const events = await collect<ModelCreateEvent>(
+    modelCreate(createLibSwampContext(), requiredGlobalsDeps({}), {
+      typeArg: "@acme/proxmox",
+      name: "pve",
+      globalArguments: { user: "root" },
+    }),
+  );
+  const last = events[events.length - 1] as Extract<
+    ModelCreateEvent,
+    { kind: "error" }
+  >;
+  assertEquals(last.kind, "error");
+  assertStringIncludes(
+    last.error.message,
+    "host: Invalid input: expected string, received undefined",
+  );
+});
+
+Deno.test("modelCreate: an expression-bearing global argument set names the absent required ones", async () => {
+  const saved: { globalArguments?: Record<string, unknown> } = {};
+  const events = await collect<ModelCreateEvent>(
+    modelCreate(createLibSwampContext(), requiredGlobalsDeps(saved), {
+      typeArg: "@acme/proxmox",
+      name: "pve",
+      globalArguments: { user: "${{ inputs.user }}" },
+    }),
+  );
+  const completed = events[events.length - 1] as Extract<
+    ModelCreateEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.kind, "completed");
+  assertEquals(completed.data.missingGlobalArguments, ["host"]);
+  assertEquals(saved.globalArguments, { user: "${{ inputs.user }}" });
+});
+
+Deno.test("modelCreate: a complete global argument set reports nothing missing", async () => {
+  const events = await collect<ModelCreateEvent>(
+    modelCreate(createLibSwampContext(), requiredGlobalsDeps({}), {
+      typeArg: "@acme/proxmox",
+      name: "pve",
+      globalArguments: { host: "pve.local", user: "root" },
+    }),
+  );
+  const completed = events[events.length - 1] as Extract<
+    ModelCreateEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.kind, "completed");
+  assertEquals("missingGlobalArguments" in completed.data, false);
+});
+
+Deno.test("modelCreate: saves and reports the requested tags, and refuses one it cannot store", async () => {
+  const saved: unknown[] = [];
+  const deps = makeDeps({
+    createAndSave: (_type, name, _version, _globals, tags) => {
+      saved.push(tags);
+      return Promise.resolve(
+        { id: "def-1", name, tags } as unknown as Awaited<
+          ReturnType<ModelCreateDeps["createAndSave"]>
+        >,
+      );
+    },
+  });
+  const create = async (tags: Record<string, string>) =>
+    (await collect<ModelCreateEvent>(
+      modelCreate(createLibSwampContext(), deps, {
+        typeArg: "aws/s3-bucket",
+        name: "my-model",
+        tags,
+      }),
+    )).at(-1);
+
+  const completed = await create({ env: "prod" });
+  assertEquals(completed?.kind, "completed");
+  if (completed?.kind === "completed") {
+    assertEquals(completed.data.tags, { env: "prod" });
+  }
+  assertEquals(saved, [{ env: "prod" }]);
+
+  const refused = await create({ "_swamp.kind": "x" });
+  assertEquals(refused?.kind, "error");
+  assertEquals(saved.length, 1);
 });

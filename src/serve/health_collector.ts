@@ -26,12 +26,22 @@ import type {
   ComponentHealth,
   ComponentHealthChecker,
 } from "./component_health_checker.ts";
+import {
+  heapInUseBytes,
+  type HeapPressureReading,
+} from "./heap_pressure_monitor.ts";
 import type { WorkerSnapshot } from "./worker_gateway.ts";
+import {
+  assessWorkerReadiness,
+  type WorkerRequirement,
+  workersComponent,
+} from "./worker_readiness.ts";
 
 export interface HealthSnapshotRun {
   readonly runId: string;
   readonly kind: string;
   readonly resourceName: string;
+  readonly methodName?: string;
   readonly durationMs: number;
   readonly principalId: string | null;
 }
@@ -40,6 +50,8 @@ export interface HealthSnapshotSchedule {
   readonly workflowId: string;
   readonly workflowName: string;
   readonly cronExpression: string;
+  /** the schedule's own zone, else the host zone it is read in */
+  readonly timezone: string;
   readonly nextRun: string | null;
   readonly running: boolean;
   readonly queued: number;
@@ -128,7 +140,38 @@ export interface HealthSnapshotWebhookRouteFiles {
   readonly directoryError?: string;
 }
 
+/** names routes, vaults and keys: admins only */
+export interface HealthSnapshotSkippedWebhookRoute {
+  readonly route: string;
+  readonly workflow: string;
+  readonly message: string;
+  readonly outage?: boolean;
+}
+
+/** names sources and quotes event ids and extension errors: admins only */
+export interface HealthSnapshotEventSource {
+  readonly name: string;
+  readonly type: string;
+  readonly workflow: string;
+  readonly state: string;
+  /** null while it runs in serve, or nowhere */
+  readonly worker: string | null;
+  /** what an unplaced source needs before it can start */
+  readonly waitingFor: string | null;
+  readonly lastEventAt: string | null;
+  readonly restarts: number;
+  /** the event being sent again, and why it is not delivered yet */
+  readonly waiting: {
+    readonly code: string;
+    readonly since: string;
+    readonly event: string;
+  } | null;
+  readonly lastError: string | null;
+}
+
 export interface HealthSnapshot {
+  /** changes when the repo's dashboard themes change, so pages refetch them */
+  readonly themeVersion?: string;
   readonly instanceId: string;
   readonly deploymentMode: string;
   readonly remoteOnly: boolean;
@@ -147,6 +190,70 @@ export interface HealthSnapshot {
   /** Present when serve was given a retention provider. */
   readonly retention?: HealthSnapshotRetention;
   readonly webhookRouteFiles?: HealthSnapshotWebhookRouteFiles;
+  /** optional serve.yaml webhook routes that did not load */
+  readonly webhookSkippedRoutes?: readonly HealthSnapshotSkippedWebhookRoute[];
+  readonly memory?: HealthSnapshotMemory;
+  /** present when serve.yaml has event sources */
+  readonly eventSources?: readonly HealthSnapshotEventSource[];
+}
+
+/** the heap limit is what replaced extension versions can fill: admins only */
+export interface HealthSnapshotMemory
+  extends Omit<HeapPressureReading, "level"> {
+  readonly pressure: HeapPressureReading["level"];
+  readonly rssBytes: number;
+}
+
+const MB = 1_000_000;
+
+function heapComponent(reading: HeapPressureReading): ComponentHealth {
+  return {
+    name: "heap",
+    healthy: reading.level === "normal",
+    message: `${Math.round(heapInUseBytes(reading) / MB)} MB of ${
+      Math.round(reading.heapLimitBytes / MB)
+    } MB in use, replaced extension bundle versions still loaded: ${reading.replacedBundleVersions}`,
+    latencyMs: 0,
+  };
+}
+
+function eventSourcesComponent(
+  sources: readonly HealthSnapshotEventSource[],
+): ComponentHealth {
+  const named = (state: string) =>
+    sources.filter((source) => source.state === state).map(({ name }) => name);
+  const stopped = named("stopped");
+  const unplaced = named("unplaced");
+  const problems = [
+    ...(stopped.length > 0
+      ? [
+        `${stopped.length} of ${sources.length} stopped: ${stopped.join(", ")}`,
+      ]
+      : []),
+    ...(unplaced.length > 0
+      ? [
+        `${unplaced.length} of ${sources.length} without a worker: ${
+          unplaced.join(", ")
+        }`,
+      ]
+      : []),
+  ];
+  return {
+    name: "event-sources",
+    healthy: problems.length === 0,
+    message: problems.length === 0
+      ? `none of ${sources.length} stopped, ${
+        named("retrying").length
+      } retrying`
+      : problems.join("; "),
+    latencyMs: 0,
+  };
+}
+
+function memoryOf(
+  { level, ...reading }: HeapPressureReading,
+): HealthSnapshotMemory {
+  return { ...reading, pressure: level, rssBytes: Deno.memoryUsage().rss };
 }
 
 export interface ScheduleProvider {
@@ -154,6 +261,7 @@ export interface ScheduleProvider {
     readonly workflowId: string;
     readonly workflowName: string;
     readonly cronExpression: string;
+    readonly timezone?: string;
     readonly nextRun: Date | null;
   }>;
   isRunning(workflowId: string): boolean;
@@ -203,10 +311,17 @@ export interface HealthCollectorDeps {
   readonly scheduleEnabled: boolean;
   readonly webhookProvider: WebhookProvider | null;
   readonly remoteOnly: boolean;
+  /** read each collect; undefined where this node holds no worker pool */
+  readonly workerRequirement?: () => WorkerRequirement | undefined;
   readonly retentionProvider?: RetentionHealthProvider | null;
   readonly webhookRouteFilesProvider?:
     | (() => HealthSnapshotWebhookRouteFiles)
     | null;
+  readonly webhookSkippedRoutesProvider?:
+    | (() => readonly HealthSnapshotSkippedWebhookRoute[])
+    | null;
+  readonly heapProvider?: () => HeapPressureReading;
+  readonly eventSourcesProvider?: () => readonly HealthSnapshotEventSource[];
   /**
    * How long, in milliseconds, one collected snapshot is served to every
    * caller before the next call collects again. Defaults to 0: every call
@@ -294,6 +409,7 @@ export class HealthCollector {
         runId: run.runId,
         kind: run.kind,
         resourceName: run.resourceName,
+        ...(run.methodName !== undefined && { methodName: run.methodName }),
         durationMs: now - run.startedAt.getTime(),
         principalId: run.principalId,
       }))
@@ -303,11 +419,13 @@ export class HealthCollector {
 
     const workers = this.#deps.workerProvider?.workers() ?? [];
 
+    const hostZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const schedules: HealthSnapshotSchedule[] = this.#deps.scheduleProvider
       ? this.#deps.scheduleProvider.listSchedules().map((s) => ({
         workflowId: String(s.workflowId),
         workflowName: s.workflowName,
         cronExpression: s.cronExpression,
+        timezone: s.timezone ?? hostZone,
         nextRun: s.nextRun?.toISOString() ?? null,
         running: this.#deps.scheduleProvider!.isRunning(String(s.workflowId)),
         ...this.#deps.scheduleProvider!.queueStatus(String(s.workflowId)),
@@ -326,7 +444,21 @@ export class HealthCollector {
       }))
       : [];
 
-    const components = await this.#deps.componentChecker.checkAll(signal);
+    const checked = await this.#deps.componentChecker.checkAll(signal);
+    const requirement = this.#deps.workerRequirement?.();
+    const readiness = requirement === undefined
+      ? undefined
+      : assessWorkerReadiness(workers, requirement);
+    const heap = this.#deps.heapProvider?.();
+    const eventSources = this.#deps.eventSourcesProvider?.() ?? [];
+    const components = [
+      ...checked,
+      ...(readiness === undefined ? [] : [workersComponent(readiness)]),
+      ...(heap === undefined ? [] : [heapComponent(heap)]),
+      ...(eventSources.length === 0
+        ? []
+        : [eventSourcesComponent(eventSources)]),
+    ];
 
     // Retention is context, never a health verdict: a failed read leaves it
     // out rather than failing the snapshot.
@@ -362,7 +494,7 @@ export class HealthCollector {
       scheduling: {
         enabled: this.#deps.scheduleEnabled,
         schedules,
-        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        timeZone: hostZone,
       },
       webhooks,
       components,
@@ -370,6 +502,11 @@ export class HealthCollector {
       ...(this.#deps.webhookRouteFilesProvider
         ? { webhookRouteFiles: this.#deps.webhookRouteFilesProvider() }
         : {}),
+      ...(this.#deps.webhookSkippedRoutesProvider
+        ? { webhookSkippedRoutes: this.#deps.webhookSkippedRoutesProvider() }
+        : {}),
+      ...(heap === undefined ? {} : { memory: memoryOf(heap) }),
+      ...(eventSources.length === 0 ? {} : { eventSources }),
     };
   }
 }

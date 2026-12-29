@@ -28,13 +28,20 @@ import { isDeniedCode } from "../lib/triggers.ts";
 /** `workflow.trigger.get`: the schedule from the file, the override, and what applies. */
 export interface TriggerInfo {
   workflowName: string;
-  builtIn: { schedule: string | null; inputs: Record<string, unknown> } | null;
+  builtIn: {
+    schedule: string | null;
+    timezone?: string | null;
+    inputs: Record<string, unknown>;
+  } | null;
   override: {
     schedule?: string;
+    timezone?: string;
     inputs?: Record<string, unknown>;
   } | null;
   effective: {
     schedule: string | null;
+    /** null: the serve host's zone. Unset on servers that predate zones. */
+    timezone?: string | null;
     inputs: Record<string, unknown>;
   };
 }
@@ -48,7 +55,7 @@ export function ScheduleEditDialog(
   { workflowName, mutations, onClose, onSaved, timeZone }: {
     workflowName: string;
     mutations: ScheduleMutations;
-    /** Serve's scheduler time zone, for the preview. */
+    /** Serve's host time zone, for a schedule that names none. */
     timeZone?: string;
     onClose: () => void;
     onSaved?: () => void;
@@ -60,6 +67,8 @@ export function ScheduleEditDialog(
     workflowName,
   });
   const trigger = extractObject<TriggerInfo>(data);
+  // an edit keeps the zone the schedule is read in now
+  const scheduleZone = trigger?.effective.timezone ?? undefined;
   const saving = mutations.pending.get(workflowName) === "save";
   const [saveError, setSaveError] = useState<string | null>(null);
 
@@ -75,7 +84,12 @@ export function ScheduleEditDialog(
 
   const save = async (schedule: string, inputs: Record<string, unknown>) => {
     setSaveError(null);
-    const failure = await mutations.save(workflowName, schedule, inputs);
+    const failure = await mutations.save(
+      workflowName,
+      schedule,
+      inputs,
+      scheduleZone,
+    );
     if (failure === null) {
       onSaved?.();
       onClose();
@@ -148,7 +162,7 @@ export function ScheduleEditDialog(
               error={saveError}
               onSave={(schedule, inputs) => void save(schedule, inputs)}
               onCancel={close}
-              timeZone={timeZone}
+              timeZone={scheduleZone ?? timeZone}
             />
           )}
       </div>

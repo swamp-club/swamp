@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { VaultUnavailableError } from "../domain/vaults/vault_unavailable_error.ts";
 import {
   DashboardSessionCookie,
   PLAIN_DASHBOARD_SESSION_COOKIE as DASHBOARD_SESSION_COOKIE,
@@ -31,6 +32,7 @@ import {
   readServerTokenRecord,
   type ServerTokenAuthDeps,
   ServerTokenNotFoundError,
+  setServerTokenRecordRefresh,
   setTokenRefusalNodeState,
   shouldInvalidateDashboardSession,
   splitServerToken,
@@ -45,6 +47,8 @@ import {
 import type { AuditEvent } from "../domain/serve_audit/audit_event.ts";
 import { createTokenAdmissionChecker } from "./token_admission.ts";
 import type { AdmissionLists } from "../domain/access/admission.ts";
+import { MemberMembershipIndex } from "./member_membership_index.ts";
+import type { DelegationRecord } from "../domain/models/access/delegation_model.ts";
 
 Deno.test("splitServerToken: splits valid name.secret", () => {
   const result = splitServerToken("adam-token.abc123def456");
@@ -268,6 +272,23 @@ Deno.test("classifyRedeemError: classifies invalid format", () => {
     classifyRedeemError("Invalid token format: expected <name>.<secret>"),
     "invalid-format",
   );
+});
+
+Deno.test("classifyRedeemError: an unavailable vault is a vault error whatever its provider said", () => {
+  const error = VaultUnavailableError.loadFailed(
+    "v",
+    "@acme/kv",
+    new Error("credential has expired and does not exist"),
+  );
+  assertEquals(classifyRedeemError(error.message), "vault-error");
+});
+
+Deno.test("classifyRedeemError: an unreadable vault file is a vault error whatever it is called", () => {
+  const error = VaultUnavailableError.configUnreadable(
+    "v",
+    new Error("/repo/vaults/does not exist.yaml has expired"),
+  );
+  assertEquals(classifyRedeemError(error.message), "vault-error");
 });
 
 Deno.test("classifyRedeemError: classifies vault error", () => {
@@ -1115,12 +1136,14 @@ Deno.test("authenticateDashboardSession: returns the client its token records, a
   );
 });
 
-function admissionOf(lists: () => AdmissionLists) {
-  return createTokenAdmissionChecker({
-    lists,
-    hasStoredLogin: () => Promise.resolve(false),
-  });
+function admissionOf(
+  lists: () => AdmissionLists,
+  hasStoredLogin: () => Promise<boolean> = () => Promise.resolve(false),
+) {
+  return createTokenAdmissionChecker({ lists, hasStoredLogin });
 }
+
+const lookupDown = () => Promise.reject(new Error("store unreachable"));
 
 const ADMITS_ALICE = { allowedCollectives: [], allowedUsers: ["sub-alice"] };
 const ADMITS_NOBODY_LISTED = {
@@ -1189,4 +1212,242 @@ Deno.test("authenticateDashboardSession: a removed person's session is refused w
   if (result.ok) return;
   assertEquals(result.reason, "not-admitted");
   assertEquals(shouldInvalidateDashboardSession(result.reason), false);
+});
+
+Deno.test("authenticateServerToken: a token serve cannot classify is refused as vault-error, unaudited, until the lookup answers", async () => {
+  let lookup: () => Promise<boolean> = lookupDown;
+  const events: AuditEvent[] = [];
+  const admission = admissionOf(() => ADMITS_ALICE, () => lookup());
+  const authenticate = () =>
+    authenticateServerToken(
+      "test-token.secret-value",
+      "/tmp/nonexistent",
+      unusedRepoContext,
+      admission,
+      { emitter: { emit: (event) => events.push(event) } },
+      makeAuthDeps({
+        readToken: () =>
+          Promise.resolve(activeToken({ principalId: "user:sub-alice" })),
+      }),
+    );
+
+  assertEquals(await authenticate(), {
+    ok: false,
+    error: "Authentication failed",
+    reason: "vault-error",
+  });
+  assertEquals(
+    events.some((e) => e.action === "auth.token.not_admitted"),
+    false,
+  );
+
+  lookup = () => Promise.resolve(false);
+  assertEquals((await authenticate()).ok, true);
+});
+
+Deno.test("authenticateDashboardSession: a session serve cannot classify is refused without being invalidated", async () => {
+  const minted = activeToken({ principalId: "user:sub-alice" });
+  const result = await authenticateDashboardSession(
+    { tokenName: minted.name, tokenCreatedAt: minted.createdAt },
+    fakeTokenRepoContext(
+      { id: "token-id" },
+      new TextEncoder().encode(JSON.stringify(minted)),
+    ),
+    admissionOf(() => ADMITS_ALICE, lookupDown),
+  );
+  assertEquals(result.ok, false);
+  if (result.ok) return;
+  assertEquals(result.reason, "vault-error");
+  assertEquals(shouldInvalidateDashboardSession(result.reason), false);
+});
+
+Deno.test("authenticateServerToken: a cache holding another mint's record takes the datastore's paired one and authenticates", async () => {
+  let current = activeToken({
+    principalId: "user:minter-a",
+    secretFingerprint: await serverTokenSecretFingerprint("secret-of-mint-a"),
+  });
+  const refreshed: string[] = [];
+  setServerTokenRecordRefresh(async (name, secret) => {
+    refreshed.push(name);
+    current = activeToken({
+      principalId: "user:minter-b",
+      secretFingerprint: await serverTokenSecretFingerprint(secret),
+    });
+    return true;
+  });
+  try {
+    const result = await authenticateWithDeps(
+      "test-token.secret-of-mint-b",
+      makeAuthDeps({
+        readToken: () => Promise.resolve(current),
+        readSecret: () => Promise.resolve("secret-of-mint-b"),
+      }),
+    );
+    assertEquals(result.ok, true);
+    assertEquals(refreshed, ["test-token"]);
+  } finally {
+    setServerTokenRecordRefresh(undefined);
+  }
+});
+
+Deno.test("authenticateServerToken: a refresh that finds nothing better, or fails, still refuses the mismatch", async () => {
+  for (
+    const refresh of [
+      () => Promise.resolve(false),
+      () => Promise.reject(new Error("bucket unreachable")),
+    ]
+  ) {
+    setServerTokenRecordRefresh(refresh);
+    try {
+      const result = await authenticateWithDeps(
+        "test-token.secret-of-mint-b",
+        makeAuthDeps({
+          readToken: async () =>
+            activeToken({
+              secretFingerprint: await serverTokenSecretFingerprint(
+                "secret-of-mint-a",
+              ),
+            }),
+          readSecret: () => Promise.resolve("secret-of-mint-b"),
+        }),
+      );
+      assertEquals(result.ok, false);
+      assertEquals(
+        (result as { reason?: string }).reason,
+        "mispaired-secret",
+      );
+    } finally {
+      setServerTokenRecordRefresh(undefined);
+    }
+  }
+});
+
+Deno.test("authenticateServerToken: an unknown name is refused without any vault call", async () => {
+  let vaultCalls = 0;
+  const unknown = await authenticateWithDeps(
+    "probed-name.some-secret",
+    makeAuthDeps({
+      readToken: (name) => Promise.reject(new ServerTokenNotFoundError(name)),
+      readSecret: () => {
+        vaultCalls++;
+        return Promise.resolve("secret-value");
+      },
+    }),
+  );
+  assertEquals(unknown.ok, false);
+  if (!unknown.ok) assertEquals(unknown.reason, "no-definition");
+  assertEquals(vaultCalls, 0);
+});
+
+const loginIdentity = { email: "member@example.com", username: "member" };
+
+function borrowingIndex(
+  tokens: ServerToken[],
+  links: DelegationRecord[] = [],
+): MemberMembershipIndex {
+  return new MemberMembershipIndex({
+    readTokens: (principalId) =>
+      Promise.resolve(tokens.filter((t) => t.principalId === principalId)),
+    links: () => links,
+    isStanding: () => true,
+  });
+}
+
+function mintedToken(overrides: Partial<ServerToken> = {}): ServerToken {
+  return activeToken({
+    client: "direct:token",
+    collectives: [],
+    groups: [],
+    ...overrides,
+  });
+}
+
+Deno.test("authenticateServerToken: a token minted for a member borrows the collectives and groups of the member's live login", async () => {
+  const login = activeToken({
+    name: "login",
+    client: "direct:cli",
+    oauthIdentity: loginIdentity,
+    collectives: ["acme"],
+    groups: ["approvers"],
+  });
+  const result = await authenticateWithDeps(
+    "test-token.secret-value",
+    makeAuthDeps({
+      readToken: () => Promise.resolve(mintedToken()),
+      memberships: borrowingIndex([login]),
+    }),
+  );
+  assertEquals(result.ok && result.collectives, ["acme"]);
+  assertEquals(result.ok && result.groups, ["approvers"]);
+});
+
+Deno.test("authenticateServerToken: a minted token carries nothing when its member has no live sign-in, even what the record holds", async () => {
+  const ended = activeToken({
+    name: "login",
+    client: "direct:cli",
+    oauthIdentity: loginIdentity,
+    state: "revoked",
+    revokedAt: "2026-02-01T00:00:00.000Z",
+    collectives: ["acme"],
+  });
+  const result = await authenticateWithDeps(
+    "test-token.secret-value",
+    makeAuthDeps({
+      readToken: () => Promise.resolve(mintedToken({ collectives: ["stale"] })),
+      memberships: borrowingIndex([ended]),
+    }),
+  );
+  assertEquals(result.ok && result.collectives, []);
+  assertEquals(result.ok && result.groups, []);
+});
+
+Deno.test("authenticateServerToken: a minted token carries nothing when serve cannot read its member's sign-ins", async () => {
+  const result = await authenticateWithDeps(
+    "test-token.secret-value",
+    makeAuthDeps({
+      readToken: () => Promise.resolve(mintedToken()),
+      memberships: new MemberMembershipIndex({
+        readTokens: () => Promise.reject(new Error("datastore unavailable")),
+        links: () => [],
+        isStanding: () => true,
+      }),
+    }),
+  );
+  assertEquals(result.ok, true);
+  assertEquals(result.ok && result.collectives, []);
+});
+
+Deno.test("authenticateServerToken: a login token keeps its own memberships beside an index", async () => {
+  const result = await authenticateWithDeps(
+    "test-token.secret-value",
+    makeAuthDeps({
+      readToken: () =>
+        Promise.resolve(
+          activeToken({ client: "direct:cli", oauthIdentity: loginIdentity }),
+        ),
+      memberships: borrowingIndex([]),
+    }),
+  );
+  assertEquals(result.ok && result.collectives, ["engineering"]);
+  assertEquals(result.ok && result.groups, ["developers"]);
+});
+
+Deno.test("authenticateServerToken: a minted token keeps its record's memberships where no index is registered, as in token mode", async () => {
+  const result = await authenticateWithDeps(
+    "test-token.secret-value",
+    makeAuthDeps({ readToken: () => Promise.resolve(mintedToken()) }),
+  );
+  assertEquals(result.ok && result.collectives, []);
+});
+
+Deno.test("authenticateServerToken: a login token from before oauthIdentity keeps its own memberships", async () => {
+  const result = await authenticateWithDeps(
+    "oauth-1a2b3c4d.secret-value",
+    makeAuthDeps({
+      readToken: () => Promise.resolve(activeToken({ name: "oauth-1a2b3c4d" })),
+      memberships: borrowingIndex([]),
+    }),
+  );
+  assertEquals(result.ok && result.collectives, ["engineering"]);
+  assertEquals(result.ok && result.groups, ["developers"]);
 });

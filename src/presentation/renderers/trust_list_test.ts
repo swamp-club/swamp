@@ -40,6 +40,7 @@ const completedEvents: TrustListEvent[] = [
       membership: ["myorg"],
       resolved: ["swamp", "si", "myorg"],
       trustMemberCollectives: true,
+      installPolicy: "trusted",
     },
   },
 ];
@@ -77,6 +78,7 @@ Deno.test("JsonTrustListRenderer - completed serializes correct JSON", async () 
     assertEquals(parsed.membership, ["myorg"]);
     assertEquals(parsed.resolved, ["swamp", "si", "myorg"]);
     assertEquals(parsed.trustMemberCollectives, true);
+    assertEquals(parsed.installPolicy, "trusted");
   } finally {
     console.log = originalLog;
   }

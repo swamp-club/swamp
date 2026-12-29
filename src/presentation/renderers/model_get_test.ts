@@ -395,3 +395,265 @@ Deno.test("formatSchemaAttributes: tags a data-marked property and only that one
   assertEquals(lines[0].includes("data"), true);
   assertEquals(lines[1].includes("data"), false);
 });
+
+async function renderedModelGet(
+  mode: "log" | "json",
+  data: typeof testData & Record<string, unknown>,
+): Promise<string> {
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (msg: string) => logs.push(msg);
+  try {
+    await consumeStream(
+      toStream([{ kind: "completed", data } as ModelGetEvent]),
+      createModelGetRenderer(mode).handlers(),
+    );
+  } finally {
+    console.log = originalLog;
+  }
+  return stripAnsiCode(logs.join("\n"));
+}
+
+const lifecycleData = {
+  ...testData,
+  lifecycle: {
+    state: "in_review",
+    since: "2026-12-12T01:00:00.000Z",
+    isFinal: false,
+    allowedMethods: [
+      { method: "approve", to: ["approved"] },
+      { method: "touch", to: [] },
+    ],
+    pendingTransition: {
+      method: "approve",
+      from: "in_review",
+      to: "approved",
+      startedAt: "2026-12-12T02:00:00.000Z",
+      note: "A run may be in progress, or the transition was lost.",
+    },
+  },
+};
+
+Deno.test("LogModelGetRenderer: shows the lifecycle state, allowed methods and a pending transition", async () => {
+  const out = await renderedModelGet("log", lifecycleData);
+  for (
+    const text of [
+      "Lifecycle:",
+      "State: in_review",
+      "Since: 2026-12-12T01:00:00.000Z",
+      "approve → approved",
+      "touch (keeps the state)",
+      "Pending transition: approve in_review → approved",
+      "A run may be in progress",
+    ]
+  ) {
+    assertStringIncludes(out, text);
+  }
+});
+
+Deno.test("LogModelGetRenderer: escapes control characters in lifecycle names", async () => {
+  const out = await renderedModelGet("log", {
+    ...lifecycleData,
+    lifecycle: { ...lifecycleData.lifecycle, state: "bad\u001b[2Jstate" },
+  });
+  assertEquals(out.includes("\u001b[2J"), false);
+});
+
+Deno.test("JsonModelGetRenderer: carries the lifecycle block as given", async () => {
+  const parsed = JSON.parse(await renderedModelGet("json", lifecycleData));
+  assertEquals(parsed.lifecycle, lifecycleData.lifecycle);
+});
+
+Deno.test("ModelGetRenderer: a behavior without a lifecycle renders exactly as before in both modes", async () => {
+  assertEquals(
+    await renderedModelGet("json", testData),
+    JSON.stringify(testData, null, 2),
+  );
+  const log = await renderedModelGet("log", testData);
+  assertEquals(log.includes("Lifecycle"), false);
+  assertEquals(log.split("\n")[0].includes("my-model"), true);
+});
+
+Deno.test("LogModelGetRenderer: an unreadable lifecycle record shows an unknown state and the repair", async () => {
+  const out = await renderedModelGet("log", {
+    ...testData,
+    lifecycle: {
+      state: null,
+      since: null,
+      isFinal: false,
+      allowedMethods: [],
+      error: "The lifecycle record cannot be read. Set it with: swamp x",
+    },
+  });
+  assertStringIncludes(out, "State: unknown");
+  assertStringIncludes(out, "cannot be read");
+});
+
+Deno.test("LogModelGetRenderer: a state adopt gave is marked adopted; a recorded one is not", async () => {
+  const adopted = await renderedModelGet("log", {
+    ...lifecycleData,
+    lifecycle: {
+      ...lifecycleData.lifecycle,
+      since: null,
+      adopted: true,
+    },
+  });
+  assertStringIncludes(adopted, "State: in_review (adopted)");
+  const recorded = await renderedModelGet("log", lifecycleData);
+  assertEquals(recorded.includes("(adopted)"), false);
+});
+
+Deno.test("LogModelGetRenderer: names the lifecycle's owner and select", async () => {
+  const out = await renderedModelGet("log", {
+    ...lifecycleData,
+    lifecycle: {
+      ...lifecycleData.lifecycle,
+      owner: "extensions/models/prod.ts",
+      select: { name: "prod-*", tags: { env: "prod" } },
+    },
+  });
+  assertStringIncludes(out, "Owner: extensions/models/prod.ts");
+  assertStringIncludes(out, "Select: name prod-*, tag env=prod");
+});
+
+Deno.test("LogModelGetRenderer: an attached lifecycle's owner is marked, an own one is not, and an empty select reads any definition", async () => {
+  const attached = await renderedModelGet("log", {
+    ...lifecycleData,
+    lifecycle: {
+      ...lifecycleData.lifecycle,
+      owner: "extensions/behaviors/gate.ts",
+      select: {},
+    },
+  });
+  assertStringIncludes(
+    attached,
+    "Owner: extensions/behaviors/gate.ts (attached)",
+  );
+  assertStringIncludes(attached, "Select: any definition");
+
+  const own = await renderedModelGet("log", {
+    ...lifecycleData,
+    lifecycle: { ...lifecycleData.lifecycle, owner: testData.type },
+  });
+  assertStringIncludes(own, `Owner: ${testData.type}`);
+  assertEquals(own.includes("(attached)"), false);
+});
+
+Deno.test("LogModelGetRenderer: shows the next timer and each timer's state, and JSON carries them", async () => {
+  const timers = [
+    {
+      in: "in_review",
+      after: "72h",
+      run: "reject",
+      armed: true,
+      dueAt: "2026-12-17T00:00:00.000Z",
+    },
+    { in: "draft", after: "1h", run: "submit", armed: false },
+  ];
+  const data = {
+    ...lifecycleData,
+    lifecycle: { ...lifecycleData.lifecycle, timers },
+  };
+  const out = await renderedModelGet("log", data);
+  for (
+    const text of [
+      "Timers: (only swamp serve fires them)",
+      "Next: reject at 2026-12-17T00:00:00.000Z",
+      "reject after 72h in in_review due 2026-12-17T00:00:00.000Z",
+      "submit after 1h in draft not armed",
+    ]
+  ) {
+    assertStringIncludes(out, text);
+  }
+  assertEquals(
+    JSON.parse(await renderedModelGet("json", data)).lifecycle.timers,
+    timers,
+  );
+  assertEquals(
+    (await renderedModelGet("log", lifecycleData)).includes("Timers:"),
+    false,
+  );
+});
+
+Deno.test("LogModelGetRenderer: shows each limit's use and then, and JSON carries them", async () => {
+  const limits = [{
+    method: "retry",
+    times: 3,
+    used: 2,
+    then: "needs_attention",
+    resetOn: ["deployed"],
+  }];
+  const data = {
+    ...lifecycleData,
+    lifecycle: { ...lifecycleData.lifecycle, limits },
+  };
+  const out = await renderedModelGet("log", data);
+  assertStringIncludes(out, "Limits:");
+  assertStringIncludes(
+    out,
+    "retry 2 of 3, then \u2192 needs_attention, reset on deployed",
+  );
+  assertEquals(
+    JSON.parse(await renderedModelGet("json", data)).lifecycle.limits,
+    limits,
+  );
+  assertEquals(
+    (await renderedModelGet("log", lifecycleData)).includes("Limits:"),
+    false,
+  );
+});
+
+const graphData = {
+  ...lifecycleData,
+  lifecycle: {
+    ...lifecycleData.lifecycle,
+    graph: {
+      owner: "@test/change",
+      states: ["draft", "in_review", "approved"],
+      initial: "draft",
+      final: ["approved"],
+      transitions: [
+        { method: "submit", from: ["draft"], to: "in_review" },
+        { method: "approve", from: ["in_review"], to: "approved" },
+      ],
+      methodsWithoutTransition: [],
+      transitionsWithoutMethod: [],
+    },
+  },
+};
+
+Deno.test("LogModelGetRenderer: prints the lifecycle graph only when the block carries one", async () => {
+  const withGraph = await renderedModelGet("log", graphData);
+  assertStringIncludes(withGraph, "Lifecycle graph:");
+  assertStringIncludes(withGraph, "submit");
+  assertStringIncludes(withGraph, "approved");
+  const without = await renderedModelGet("log", lifecycleData);
+  assertEquals(without.includes("Lifecycle graph:"), false);
+});
+
+Deno.test("JsonModelGetRenderer: carries the lifecycle graph as given", async () => {
+  const parsed = JSON.parse(await renderedModelGet("json", graphData));
+  assertEquals(parsed.lifecycle.graph, graphData.lifecycle.graph);
+});
+
+Deno.test("LogModelGetRenderer: a method with a condition is marked, and JSON carries requires", async () => {
+  const data = {
+    ...lifecycleData,
+    lifecycle: {
+      ...lifecycleData.lifecycle,
+      allowedMethods: [{
+        method: "approve",
+        to: ["approved"],
+        requires: true as const,
+      }],
+    },
+  };
+  assertStringIncludes(
+    await renderedModelGet("log", data),
+    "approve \u2192 approved (if its condition holds)",
+  );
+  assertEquals(
+    JSON.parse(await renderedModelGet("json", data)).lifecycle.allowedMethods,
+    [{ method: "approve", to: ["approved"], requires: true }],
+  );
+});

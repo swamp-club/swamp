@@ -25,6 +25,7 @@ import {
 } from "../context.ts";
 import {
   createServiceScheduler,
+  otherKindAfterDisable,
   resolveServiceMode,
 } from "../../infrastructure/daemon/service_scheduler_factory.ts";
 import {
@@ -34,20 +35,25 @@ import {
   toServiceMode,
 } from "../../presentation/output/serve_daemon_output.ts";
 import { CLUB_API_KEY_FILE_FLAG } from "../../infrastructure/persistence/api_key_source.ts";
+import { broadlyWritableRepoWarning } from "../../infrastructure/daemon/windows_binary_trust.ts";
+import { readOwnerAndDaclSddl } from "../../infrastructure/daemon/windows_security.ts";
 import { groupCommandAction } from "../group_action.ts";
 import { OAUTH_CLIENT_SECRET_FILE_FLAG } from "../../serve/oauth_client_secret_source.ts";
 import { requireAuthenticated, requireScope } from "../auth_context.ts";
 import {
   ADDRESS_DESCRIPTION,
   ADVERTISE_ADDRESS_DESCRIPTION,
+  ALLOW_CLEARTEXT_ADVERTISE_DESCRIPTION,
   CLUB_API_KEY_FILE_DESCRIPTION,
   DISPATCH_ENV_ALLOW_HELP,
-  OAUTH_CLIENT_SECRET_FILE_DESCRIPTION,
+  RESERVED_WORKER_LABELS_HELP,
   SERVE_CA_CERT_DESCRIPTION,
 } from "./serve_options.ts";
 import {
   buildServeDaemonEnv,
   collectServeExtraArgs,
+  daemonOAuthEnvWarnings,
+  daemonStopTimeoutWarnings,
   validateServeDaemonArgs,
 } from "./serve_startup_settings.ts";
 
@@ -56,10 +62,16 @@ type AnyOptions = any;
 
 const daemonEnableCommand = new Command()
   .name("enable")
-  .description("Enable swamp serve as a system daemon (launchd/systemd)")
+  .description(
+    "Enable swamp serve as a system daemon (launchd, systemd, or a Windows service or sign-in task). A system-wide " +
+      "daemon runs the repository's behaviors, extensions and workflows as root, or as LocalSystem on Windows. The service " +
+      "receives the flags given here and serve.yaml; the env: forms in the " +
+      "option help are read by swamp serve itself and are not carried from " +
+      "this shell.",
+  )
   .option(
     "--user",
-    "Install as a per-user service (systemd --user / launchd agent)",
+    "Install as a per-user service (systemd --user / launchd agent / Windows sign-in task)",
   )
   .option(
     "--repo-dir <dir:string>",
@@ -80,6 +92,7 @@ const daemonEnableCommand = new Command()
     ADDRESS_DESCRIPTION,
   )
   .option("--advertise-address <url:string>", ADVERTISE_ADDRESS_DESCRIPTION)
+  .option("--allow-cleartext-advertise", ALLOW_CLEARTEXT_ADVERTISE_DESCRIPTION)
   .option("--ca-cert <path:string>", SERVE_CA_CERT_DESCRIPTION)
   .option("--no-schedule", "Disable scheduled workflow execution")
   .option(
@@ -147,14 +160,18 @@ const daemonEnableCommand = new Command()
   )
   .option(
     "--oauth-client-id <id:string>",
-    "OAuth client ID (env: SWAMP_OAUTH_CLIENT_ID). When set, serve never " +
+    "OAuth client ID, taken from this flag or serve.yaml (SWAMP_OAUTH_CLIENT_ID " +
+      "in this shell is not passed to the service). When set, serve never " +
       "registers and needs the client's secret from --oauth-client-secret-file " +
       "or its stored copy; when omitted, a client is registered on first start " +
       "(headless with a collective key holding oauth:manage).",
   )
   .option(
     `${OAUTH_CLIENT_SECRET_FILE_FLAG} <path:string>`,
-    OAUTH_CLIENT_SECRET_FILE_DESCRIPTION,
+    "Path to a file containing the secret of the OAuth client named by " +
+      "--oauth-client-id; the service reads it on every start and never " +
+      "stores it. SWAMP_OAUTH_CLIENT_SECRET_FILE and SWAMP_OAUTH_CLIENT_SECRET " +
+      "in this shell are not passed to the service.",
   )
   .option(
     `${CLUB_API_KEY_FILE_FLAG} <path:string>`,
@@ -199,6 +216,14 @@ const daemonEnableCommand = new Command()
       "(env: SWAMP_TAG_REQUIRES_EXPLICIT_GRANT)",
   )
   .option(
+    "--steps-require-explicit-grant",
+    "Judge each step a workflow run reaches (its behavior, a nested workflow, " +
+      "a model.method or runModel call) against the principal that started the " +
+      "run, as a direct run is judged; a run grant on the workflow alone no " +
+      "longer covers them. Off by default. Requires --auth-mode token or oauth " +
+      "(env: SWAMP_STEPS_REQUIRE_EXPLICIT_GRANT)",
+  )
+  .option(
     "--keep-oauth-client-in-vault",
     "Leave oauth-client-id and oauth-client-secret in the user vault when " +
       "moving OAuth secrets into the datastore, so a vault seeded with them " +
@@ -213,8 +238,18 @@ const daemonEnableCommand = new Command()
       "Requires --auth-mode oauth (env: SWAMP_GROUP_REFRESH_INTERVAL).",
   )
   .option(
+    "--dashboard-idle-timeout <duration:string>",
+    "How long a dashboard sign-in may go unused before it ends. " +
+      "Accepts seconds (86400) or explicit units (24h, 7d), from 1h to 30d; a sign-in still ends 30 days after it began. " +
+      "Default: 24h. A change applies to sign-ins made after it (env: SWAMP_DASHBOARD_IDLE_TIMEOUT).",
+  )
+  .option(
     "--trust-proxy",
-    "Trust X-Forwarded-For for client IP in token auth rate limiting, and X-Forwarded-Prefix for the path prefix workers send their data plane under",
+    "Trust the reverse proxy in front: the client IP for rate limiting and audit is the rightmost X-Forwarded-For entry after the trusted proxies, and X-Forwarded-Prefix sets the path prefix workers send their data plane under",
+  )
+  .option(
+    "--trusted-proxy-hops <count:integer>",
+    "With --trust-proxy, how many proxies in front each append to X-Forwarded-For (default 1). Above 1, the inner proxies must be reachable only through the outer ones, or a client can pick its address",
   )
   .option(
     "--verify-on-enroll",
@@ -227,6 +262,10 @@ const daemonEnableCommand = new Command()
   .option(
     "--dispatch-env-allow <names:string>",
     DISPATCH_ENV_ALLOW_HELP,
+  )
+  .option(
+    "--reserved-worker-labels <keys:string>",
+    RESERVED_WORKER_LABELS_HELP,
   )
   .option(
     "--detach-runs",
@@ -288,7 +327,7 @@ const daemonEnableCommand = new Command()
   )
   .option(
     "--ws-idle-timeout <duration:string>",
-    "WebSocket idle timeout (env: SWAMP_WS_IDLE_TIMEOUT). Default: 30s",
+    "WebSocket idle timeout, for clients and workers (env: SWAMP_WS_IDLE_TIMEOUT). Default: 30s",
   )
   .option(
     "--queue-timeout <duration:string>",
@@ -300,6 +339,12 @@ const daemonEnableCommand = new Command()
       "(env: SWAMP_MAX_CONCURRENT_RUNS)",
   )
   .option(
+    "--min-workers <count:integer>",
+    "Workers this serve needs to run steps; a remote-only serve needs 1 when unset. Below it, admin health shows " +
+      "an unhealthy workers component and reads degraded. Setting it also serves GET /ready/workers, 503 too_few_workers " +
+      "below the minimum; /ready never counts workers, so keep load balancers on /ready (env: SWAMP_MIN_WORKERS)",
+  )
+  .option(
     "--max-concurrent-scheduled-runs <count:integer>",
     "Maximum scheduled workflow runs in flight at once; a workflow never " +
       "overlaps itself. Default: 1 (env: SWAMP_MAX_CONCURRENT_SCHEDULED_RUNS)",
@@ -309,6 +354,12 @@ const daemonEnableCommand = new Command()
     "Maximum webhook workflow runs in flight at once, across all routes; " +
       "deliveries to the same route may overlap. Default: 1 " +
       "(env: SWAMP_MAX_CONCURRENT_WEBHOOK_RUNS)",
+  )
+  .option(
+    "--max-concurrent-signal-runs <count:integer>",
+    "Maximum workflow runs started by signals executing at once; further " +
+      "signals that would start a run are refused until one finishes. " +
+      "Default: 20 (env: SWAMP_MAX_CONCURRENT_SIGNAL_RUNS)",
   )
   .option(
     "--max-runs-per-principal <count:integer>",
@@ -331,9 +382,16 @@ const daemonEnableCommand = new Command()
       "(env: SWAMP_ENABLE_INTERNAL_API)",
   )
   .option(
+    "--mcp",
+    "Answer MCP clients at /mcp with workflow tools that read, start and steer runs, " +
+      "as the member signed in with a serve token or, under --auth-mode oauth, " +
+      "an OAuth sign-in. Refused with --auth-mode none (env: SWAMP_MCP)",
+  )
+  .option(
     "--dashboard",
-    "Enable the web dashboard at /dashboard " +
-      "(env: SWAMP_DASHBOARD)",
+    "Enable the web dashboard at /dashboard (env: SWAMP_DASHBOARD). " +
+      "On a standalone serve it shows only this repo, without workspace switching. " +
+      "Use swamp start for local workspace switching.",
   )
   .option(
     "--auto-resume",
@@ -341,6 +399,12 @@ const daemonEnableCommand = new Command()
       "Applies to workflows that declare no inputs; a workflow with inputs " +
       "must set autoResume: true itself, and autoResume: false opts out " +
       "(env: SWAMP_AUTO_RESUME)",
+  )
+  .option(
+    "--restart-on-heap-pressure",
+    "Drain and exit 75 once replaced extension versions nearly fill the heap, for a supervisor to start serve again; " +
+      "without a supervisor serve stays stopped. Nodes sharing a datastore restart one at a time. " +
+      "Off by default: serve only warns (env: SWAMP_RESTART_ON_HEAP_PRESSURE)",
   )
   .example("Enable daemon", "swamp serve daemon enable")
   .example(
@@ -358,7 +422,19 @@ const daemonEnableCommand = new Command()
   .action(async function (options: AnyOptions) {
     const repoDir = resolveRepoDir(options.repoDir as string | undefined);
     const env = buildServeDaemonEnv();
-    const { authConfig } = validateServeDaemonArgs(options, repoDir, env);
+    const { authConfig, shutdownDrainTimeoutMs } = validateServeDaemonArgs(
+      options,
+      repoDir,
+      env,
+    );
+    const warnings = [
+      ...daemonOAuthEnvWarnings(
+        (name) => Deno.env.get(name),
+        options,
+        authConfig,
+      ),
+      ...daemonStopTimeoutWarnings(shutdownDrainTimeoutMs, Deno.build.os),
+    ];
     if (authConfig.mode === "oauth" || authConfig.mode === "token") {
       requireAuthenticated("swamp serve is a team feature", "serve:*");
       requireScope("serve:*");
@@ -372,6 +448,13 @@ const daemonEnableCommand = new Command()
     const mode = await resolveServiceMode({
       user: options.user as boolean | undefined,
     });
+    if (Deno.build.os === "windows" && mode === "daemon") {
+      const repoWarning = broadlyWritableRepoWarning(
+        repoDir,
+        readOwnerAndDaclSddl,
+      );
+      if (repoWarning !== undefined) warnings.push(repoWarning);
+    }
     const scheduler = await createServiceScheduler({ mode });
     const extraArgs = collectServeExtraArgs(options);
 
@@ -386,7 +469,7 @@ const daemonEnableCommand = new Command()
       env,
     });
 
-    renderDaemonEnabled(ctx.outputMode, toServiceMode(mode));
+    renderDaemonEnabled(ctx.outputMode, toServiceMode(mode), warnings);
   });
 
 const daemonDisableCommand = new Command()
@@ -394,7 +477,7 @@ const daemonDisableCommand = new Command()
   .description("Disable and remove the swamp serve daemon")
   .option(
     "--user",
-    "Target the per-user service (systemd --user / launchd agent)",
+    "Target the per-user service (systemd --user / launchd agent / Windows sign-in task)",
   )
   .example("Disable daemon", "swamp serve daemon disable")
   .action(async function (options: AnyOptions) {
@@ -410,7 +493,12 @@ const daemonDisableCommand = new Command()
 
     await scheduler.disable();
 
-    renderDaemonDisabled(ctx.outputMode, toServiceMode(mode));
+    renderDaemonDisabled(
+      ctx.outputMode,
+      toServiceMode(mode),
+      undefined,
+      await otherKindAfterDisable(scheduler, "swamp serve daemon"),
+    );
   });
 
 const daemonStatusCommand = new Command()
@@ -418,7 +506,7 @@ const daemonStatusCommand = new Command()
   .description("Show the status of the swamp serve daemon")
   .option(
     "--user",
-    "Target the per-user service (systemd --user / launchd agent)",
+    "Target the per-user service (systemd --user / launchd agent / Windows sign-in task)",
   )
   .example("Check daemon status", "swamp serve daemon status")
   .action(async function (options: AnyOptions) {

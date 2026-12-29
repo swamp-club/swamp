@@ -23,6 +23,14 @@ import type { Renderer } from "../renderer.ts";
 import type { OutputMode } from "../output/output.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { UserError } from "../../domain/errors.ts";
+import {
+  isDataServiceFallback,
+  type SwampError,
+} from "../../libswamp/errors.ts";
+
+function cliCode(error: SwampError): string | undefined {
+  return isDataServiceFallback(error) ? undefined : error.code;
+}
 
 class LogDataRenameRenderer implements Renderer<DataRenameEvent> {
   handlers(): EventHandlers<DataRenameEvent> {
@@ -40,7 +48,7 @@ class LogDataRenameRenderer implements Renderer<DataRenameEvent> {
         logger.warn`${data.warning}`;
       },
       error: (e) => {
-        throw new UserError(e.error.message);
+        throw new UserError(e.error.message, cliCode(e.error));
       },
     };
   }
@@ -54,7 +62,7 @@ class JsonDataRenameRenderer implements Renderer<DataRenameEvent> {
         console.log(JSON.stringify(e.data, null, 2));
       },
       error: (e) => {
-        throw new UserError(e.error.message);
+        throw new UserError(e.error.message, cliCode(e.error));
       },
     };
   }

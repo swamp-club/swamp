@@ -17,18 +17,35 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { isAbsolute, join, relative, resolve, SEPARATOR } from "@std/path";
+import {
+  basename,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  SEPARATOR,
+} from "@std/path";
 import { getLogger } from "@logtape/logtape";
 import {
   readUpstreamExtensions,
   type UpstreamExtensionEntry,
 } from "./upstream_extensions.ts";
 import {
+  getManagedConfigBase,
   isBundleArtifactPath,
+  isManagedConfigBaseResolved,
   managedConfigLockfilePath,
   pulledSkillDir,
   resolvePulledExtensionsRoot,
+  SWAMP_DATA_DIR,
 } from "./paths.ts";
+import { LOCKFILE_NAME } from "./extension_lockfile_paths.ts";
+import { readManifestIdentityAt } from "./local_manifest_reader.ts";
+import { MANIFEST_FILENAMES } from "../../domain/extensions/manifest_cross_kind_discovery.ts";
+import { isVersionConstraint } from "../../domain/extensions/extension_version_argument.ts";
+import type { CheckoutInstallDirs } from "../../domain/extensions/own_copy_paths.ts";
+import { hasOwnCopies, sharedLockfileInstallDirs } from "./own_copies.ts";
+import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { assertContainedPath } from "./safe_path.ts";
 import {
   findClaimants,
@@ -38,7 +55,10 @@ import {
   type DatastoreEnvReader,
   isExtensionBackedDatastore,
 } from "./managed_config_lockfile.ts";
-import type { RepoMarkerData } from "./repo_marker_repository.ts";
+import {
+  type RepoMarkerData,
+  RepoMarkerRepository,
+} from "./repo_marker_repository.ts";
 
 const logger = getLogger(["swamp", "extensions", "installed-entries"]);
 
@@ -196,7 +216,7 @@ export interface MissingPulledExtension {
   missingFiles: string[];
   missingFileCount: number;
   autoResolved: boolean;
-  /** the auto-resolver reinstalls it the next time one of its types is needed */
+  /** reinstalled when one of its behavior types is next resolved; a workflow lookup never resolves one */
   installsOnNextUse: boolean;
 }
 
@@ -213,6 +233,70 @@ async function isMissing(path: string): Promise<boolean> {
   }
 }
 
+/** reads the checkout's own install dirs at most once, on the first missing file */
+function missingFilesLookup(
+  repoDir: string,
+): (files: readonly string[]) => Promise<string[]> {
+  let own: Promise<CheckoutInstallDirs | undefined> | undefined;
+  return async (files) => {
+    const missing: string[] = [];
+    for (const file of files) {
+      if (isBundleArtifactPath(file) || !isContained(file, repoDir)) continue;
+      if (await isMissing(join(repoDir, file))) {
+        own ??= sharedLockfileInstallDirs(repoDir);
+        if (await hasOwnCopies(repoDir, file, await own)) continue;
+        missing.push(toForwardSlashes(file));
+      }
+    }
+    return missing;
+  };
+}
+
+// includes legacy layouts that older lockfile entries still record
+function isPulledWorkflowFile(name: string, file: string): boolean {
+  if (!/\.ya?ml$/.test(file) || MANIFEST_FILENAMES.has(basename(file))) {
+    return false;
+  }
+  const path = toForwardSlashes(file);
+  return [
+    "extensions/",
+    ...["pulled-extensions/", "config/pulled-extensions/"].flatMap((root) => [
+      `${SWAMP_DATA_DIR}/${root}`,
+      `${SWAMP_DATA_DIR}/${root}${name}/`,
+    ]),
+  ].some((dir) => path.startsWith(`${dir}workflows/`));
+}
+
+/**
+ * repo-relative with forward slashes; containment as in
+ * findMissingPulledExtensions. A file in the directory swamp loads counts as
+ * present only if walked holds it: an install may have written it since.
+ */
+export async function findMissingPulledWorkflowFiles(
+  repoDir: string,
+  installed: InstalledEntries,
+  walked: ReadonlySet<string>,
+): Promise<string[]> {
+  const pulledRoot = resolvePulledExtensionsRoot(repoDir);
+  const missingOf = missingFilesLookup(repoDir);
+  const missing: string[] = [];
+  for (const [name, entry] of Object.entries(installed.entries)) {
+    if (!isContained(name, pulledRoot)) continue;
+    const loadedDir = join(pulledRoot, name, "workflows") + SEPARATOR;
+    for (const file of trackedFiles(entry)) {
+      if (!isPulledWorkflowFile(name, file) || !isContained(file, repoDir)) {
+        continue;
+      }
+      const path = join(repoDir, file);
+      if (walked.has(path)) continue;
+      if (path.startsWith(loadedDir) || (await missingOf([file])).length > 0) {
+        missing.push(toForwardSlashes(file));
+      }
+    }
+  }
+  return missing;
+}
+
 /**
  * entries with a missing tracked source file, in lockfile order. Lockfiles are
  * repo-controlled: a name outside the pulled root is skipped and a path outside
@@ -225,15 +309,10 @@ export async function findMissingPulledExtensions(
 ): Promise<MissingPulledExtension[]> {
   const pulledRoot = resolvePulledExtensionsRoot(repoDir);
   const found: MissingPulledExtension[] = [];
+  const missingOf = missingFilesLookup(repoDir);
   for (const [name, entry] of Object.entries(installed.entries)) {
     if (!isContained(name, pulledRoot)) continue;
-    const missing: string[] = [];
-    for (const file of trackedFiles(entry)) {
-      if (isBundleArtifactPath(file) || !isContained(file, repoDir)) continue;
-      if (await isMissing(join(repoDir, file))) {
-        missing.push(toForwardSlashes(file));
-      }
-    }
+    const missing = await missingOf(trackedFiles(entry));
     if (missing.length === 0) continue;
     const autoResolved = installed.localOnly.has(name);
     const absent = await isAbsentFromDisk(repoDir, name, entry);
@@ -250,6 +329,43 @@ export async function findMissingPulledExtensions(
       // pulled; one this checkout never installed awaits the auto-resolver
       installsOnNextUse: absent &&
         (autoResolved || localLockfilePath !== undefined),
+    });
+  }
+  return found;
+}
+
+export interface StalePulledExtension {
+  name: string;
+  onDiskVersion: string;
+  pinnedVersion: string;
+  autoResolved: boolean;
+}
+
+/**
+ * entries whose on-disk manifest version differs from the exact version the
+ * lockfile pins, in lockfile order; the rule extension list applies to
+ * onDiskVersion
+ */
+export function findStalePulledExtensions(
+  repoDir: string,
+  installed: InstalledEntries,
+): StalePulledExtension[] {
+  const pulledRoot = resolvePulledExtensionsRoot(repoDir);
+  const found: StalePulledExtension[] = [];
+  for (const [name, entry] of Object.entries(installed.entries)) {
+    const pinned: unknown = entry?.version;
+    if (typeof pinned !== "string" || pinned === "") continue;
+    if (isVersionConstraint(pinned)) continue;
+    if (!isContained(name, pulledRoot)) continue;
+    const onDisk = readManifestIdentityAt(
+      join(pulledRoot, name, "manifest.yaml"),
+    )?.version;
+    if (onDisk === undefined || onDisk === pinned) continue;
+    found.push({
+      name,
+      onDiskVersion: onDisk,
+      pinnedVersion: pinned,
+      autoResolved: installed.localOnly.has(name),
     });
   }
   return found;
@@ -301,4 +417,69 @@ export function pathsToRemoveForReinstall(
     if (!paths.includes(path)) paths.push(path);
   }
   return paths;
+}
+
+export interface OtherLockfileNames {
+  names: string[];
+  /** the other lockfile exists but could not be read */
+  unreadable: boolean;
+}
+
+const NO_OTHER_NAMES: OtherLockfileNames = { names: [], unreadable: false };
+
+/** an install into either of the checkout's two lockfiles must not drop the other's nested roots */
+export async function otherLockfileNames(
+  repoDir: string,
+  lockfilePath: string,
+  options: {
+    readDatastoreEnv?: DatastoreEnvReader;
+    waitBeforeRetry?: () => Promise<void>;
+  } = {},
+): Promise<OtherLockfileNames> {
+  let marker: RepoMarkerData | null;
+  try {
+    marker = await new RepoMarkerRepository().read(RepoPath.create(repoDir));
+  } catch {
+    return NO_OTHER_NAMES;
+  }
+  if (
+    !isExtensionBackedDatastore(marker, options.readDatastoreEnv) ||
+    !isManagedConfigBaseResolved(repoDir)
+  ) {
+    return NO_OTHER_NAMES;
+  }
+  const base = getManagedConfigBase(repoDir);
+  if (base === undefined) return NO_OTHER_NAMES;
+  const team = join(base, LOCKFILE_NAME);
+  const local = transitionalLocalLockfilePath(
+    repoDir,
+    marker,
+    team,
+    options.readDatastoreEnv,
+  );
+  if (local === undefined) return NO_OTHER_NAMES;
+  const target = resolve(lockfilePath);
+  const other = target === resolve(team)
+    ? local
+    : target === resolve(local)
+    ? team
+    : undefined;
+  if (other === undefined) return NO_OTHER_NAMES;
+  const read = () => readUpstreamExtensions(other);
+  try {
+    return { names: Object.keys(await read()), unreadable: false };
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      // the team lockfile is a datastore cache file a sync pull rewrites
+      // non-atomically; one short retry rides that out
+      await (options.waitBeforeRetry ?? waitBeforeRetryDefault)();
+      try {
+        return { names: Object.keys(await read()), unreadable: false };
+      } catch {
+        // reported as unreadable below
+      }
+    }
+    logger.warn`Could not read ${other} to keep the extensions it records`;
+    return { names: [], unreadable: true };
+  }
 }

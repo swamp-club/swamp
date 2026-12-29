@@ -80,6 +80,7 @@ Deno.test("loadServeConfig: parses valid full config with all fields", () => {
         "allowed-users": ["alice"],
         "restricted-model-types": ["command/shell"],
         "group-refresh-interval": "2h",
+        "dashboard-idle-timeout": "7d",
       },
       tls: {
         "cert-file": "/etc/swamp/server.crt",
@@ -114,6 +115,7 @@ Deno.test("loadServeConfig: parses valid full config with all fields", () => {
     assertEquals(config!.host, "0.0.0.0");
     assertEquals(config!.auth?.mode, "token");
     assertEquals(config!.auth?.admins, ["user:admin-1"]);
+    assertEquals(config!.auth?.["dashboard-idle-timeout"], "7d");
     assertEquals(config!.tls?.["cert-file"], "/etc/swamp/server.crt");
     assertEquals(config!.webhooks?.length, 1);
     assertEquals(config!.webhooks?.[0].route, "/hooks/ci");
@@ -669,6 +671,24 @@ Deno.test("validateWebhookEntries: names the index and file of a refused entry",
   );
 });
 
+Deno.test("validateWebhookEntries: optional must be true or false", () => {
+  for (const optional of ["yes", 1, null]) {
+    assertThrows(
+      () =>
+        validateWebhookEntries([
+          { route: "/hooks/a", workflow: "deploy", secret: "s", optional },
+        ], "/repo/serve.yaml"),
+      Error,
+      "Invalid webhook at index 0 in /repo/serve.yaml: optional must be true or false",
+    );
+  }
+  const entries = [
+    { route: "/hooks/a", workflow: "deploy", secret: "s", optional: true },
+    { route: "/hooks/b", workflow: "deploy", secret: "s", optional: false },
+  ];
+  assertEquals(validateWebhookEntries(entries, "/repo/serve.yaml"), entries);
+});
+
 Deno.test("loadServeConfig: empty file returns null", () => {
   withTempDir((dir) => {
     const swampDir = join(dir, ".swamp");
@@ -1220,6 +1240,41 @@ Deno.test("mergeServeOptions: max-concurrent-runs defaults to undefined", () => 
   assertEquals(merged.maxConcurrentRuns, undefined);
 });
 
+Deno.test("mergeServeOptions: min-workers from flag, env var and config file, unset by default", () => {
+  assertEquals(
+    mergeServeOptions(
+      { "min-workers": 3 },
+      { minWorkers: 2 },
+      new Set(["min-workers"]),
+      () => "4",
+    ).minWorkers,
+    2,
+  );
+  assertEquals(
+    mergeServeOptions(
+      { "min-workers": 3 },
+      {},
+      new Set<string>(),
+      (name) => name === "SWAMP_MIN_WORKERS" ? "4" : undefined,
+    ).minWorkers,
+    4,
+  );
+  assertEquals(
+    mergeServeOptions(
+      { "min-workers": 3 },
+      {},
+      new Set<string>(),
+      () => undefined,
+    ).minWorkers,
+    3,
+  );
+  assertEquals(
+    mergeServeOptions(null, {}, new Set<string>(), () => undefined)
+      .minWorkers,
+    undefined,
+  );
+});
+
 Deno.test("mergeServeOptions: max-concurrent-scheduled-runs from CLI flag", () => {
   const merged = mergeServeOptions(
     null,
@@ -1300,6 +1355,45 @@ Deno.test("mergeServeOptions: max-concurrent-webhook-runs is independent of the 
     (name) => name === "SWAMP_MAX_CONCURRENT_RUNS" ? "25" : undefined,
   );
   assertEquals(merged.maxConcurrentWebhookRuns, undefined);
+});
+
+Deno.test("mergeServeOptions: max-concurrent-signal-runs from CLI flag, env var or config file", () => {
+  assertEquals(
+    mergeServeOptions(
+      null,
+      { maxConcurrentSignalRuns: 4 },
+      new Set(["max-concurrent-signal-runs"]),
+      () => undefined,
+    ).maxConcurrentSignalRuns,
+    4,
+  );
+  assertEquals(
+    mergeServeOptions(
+      null,
+      {},
+      new Set<string>(),
+      (name) => name === "SWAMP_MAX_CONCURRENT_SIGNAL_RUNS" ? "3" : undefined,
+    ).maxConcurrentSignalRuns,
+    3,
+  );
+  assertEquals(
+    mergeServeOptions(
+      { "max-concurrent-signal-runs": 2 },
+      {},
+      new Set<string>(),
+      () => undefined,
+    ).maxConcurrentSignalRuns,
+    2,
+  );
+  assertEquals(
+    mergeServeOptions(
+      { "max-concurrent-webhook-runs": 5 },
+      {},
+      new Set<string>(),
+      () => undefined,
+    ).maxConcurrentSignalRuns,
+    undefined,
+  );
 });
 
 Deno.test("mergeServeOptions: max-runs-per-principal from CLI flag", () => {
@@ -1802,6 +1896,38 @@ Deno.test("validateTriggerOverrideEntry: catchUp needs a schedule beside it, inp
   );
 });
 
+Deno.test("validateTriggerOverrideEntry: timezone needs a schedule beside it and an IANA name", () => {
+  const path = "/repo/.swamp/serve.yaml";
+  assertThrows(
+    () =>
+      validateTriggerOverrideEntry(
+        { inputs: { count: 5 }, timezone: "Europe/Berlin" },
+        path,
+        "my-workflow",
+      ),
+    Error,
+    "timezone requires 'schedule' in the same override",
+  );
+  for (const timezone of ["+02:00", "Nowhere/Land", 7]) {
+    assertThrows(
+      () =>
+        validateTriggerOverrideEntry(
+          { schedule: "0 7 * * *", timezone },
+          path,
+          "my-workflow",
+        ),
+      Error,
+      "timezone must be an IANA time zone name",
+    );
+  }
+  validateTriggerOverrideEntry(
+    { schedule: "0 7 * * *", timezone: "Europe/Berlin" },
+    path,
+    "my-workflow",
+    "reject",
+  );
+});
+
 Deno.test("validateTriggerOverrideEntry: an invalid catchUp names catchUp in the error", () => {
   const cases: [unknown, string][] = [
     [
@@ -2261,6 +2387,82 @@ Deno.test("mergeServeOptions: auto-resume from config when no CLI or env", () =>
     () => undefined,
   );
   assertEquals(merged.autoResume, true);
+});
+
+Deno.test("mergeServeOptions: restart-on-heap-pressure is off unless a flag, env var or serve.yaml sets it", () => {
+  const none = () => undefined;
+  const env = (value: string) => (name: string) =>
+    name === "SWAMP_RESTART_ON_HEAP_PRESSURE" ? value : undefined;
+  const file = { "restart-on-heap-pressure": true };
+  const merge = (...args: Parameters<typeof mergeServeOptions>) =>
+    mergeServeOptions(...args).restartOnHeapPressure;
+  assertEquals(merge(null, {}, new Set(), none), false);
+  assertEquals(merge(file, {}, new Set(), none), true);
+  assertEquals(merge(null, {}, new Set(), env("true")), true);
+  assertEquals(merge(file, {}, new Set(), env("false")), false);
+  assertEquals(
+    merge(
+      null,
+      { restartOnHeapPressure: true },
+      new Set(["restart-on-heap-pressure"]),
+      env("false"),
+    ),
+    true,
+  );
+});
+
+Deno.test("loadServeConfig: non-boolean restart-on-heap-pressure produces error", () => {
+  withTempDir((dir) => {
+    writeConfig(dir, { "restart-on-heap-pressure": "yes" });
+    assertThrows(
+      () => loadServeConfig(undefined, dir),
+      Error,
+      "Invalid restart-on-heap-pressure",
+    );
+  });
+});
+
+Deno.test("mergeServeOptions: mcp defaults to off", () => {
+  const merged = mergeServeOptions(
+    null,
+    {},
+    new Set<string>(),
+    () => undefined,
+  );
+  assertEquals(merged.mcp, false);
+});
+
+Deno.test("mergeServeOptions: mcp turns on from the CLI flag, SWAMP_MCP or serve.yaml", () => {
+  assertEquals(
+    mergeServeOptions(null, { mcp: true }, new Set(["mcp"]), () => undefined)
+      .mcp,
+    true,
+  );
+  assertEquals(
+    mergeServeOptions(
+      null,
+      {},
+      new Set<string>(),
+      (name: string) => name === "SWAMP_MCP" ? "true" : undefined,
+    ).mcp,
+    true,
+  );
+  assertEquals(
+    mergeServeOptions({ mcp: true }, {}, new Set<string>(), () => undefined)
+      .mcp,
+    true,
+  );
+});
+
+Deno.test("loadServeConfig: non-boolean mcp produces error", () => {
+  withTempDir((dir) => {
+    writeConfig(dir, { mcp: "yes" });
+    assertThrows(
+      () => loadServeConfig(undefined, dir),
+      Error,
+      "Invalid mcp",
+    );
+  });
 });
 
 Deno.test("loadServeConfig: non-boolean auto-resume produces error", () => {
@@ -3520,6 +3722,59 @@ Deno.test("loadServeConfig: dispatch-env-allow must be a list of names", () => {
   }
 });
 
+Deno.test("mergeServeOptions: reserved-worker-labels comes from the flag, then the env var, then serve.yaml", () => {
+  const config = { "reserved-worker-labels": ["fleet", "region"] };
+  assertEquals(
+    mergeServeOptions(config, {}, new Set<string>(), () => undefined)
+      .reservedWorkerLabels,
+    "fleet,region",
+  );
+  const fromEnv = (name: string) =>
+    name === "SWAMP_RESERVED_WORKER_LABELS" ? "tier" : undefined;
+  assertEquals(
+    mergeServeOptions(config, {}, new Set<string>(), fromEnv)
+      .reservedWorkerLabels,
+    "tier",
+  );
+  assertEquals(
+    mergeServeOptions(
+      config,
+      { reservedWorkerLabels: "gpu" },
+      new Set(["reserved-worker-labels"]),
+      fromEnv,
+    ).reservedWorkerLabels,
+    "gpu",
+  );
+  assertEquals(
+    mergeServeOptions(null, {}, new Set<string>(), () => undefined)
+      .reservedWorkerLabels,
+    undefined,
+  );
+});
+
+Deno.test("loadServeConfig: reserved-worker-labels must be a list of label keys", () => {
+  for (
+    const bad of [
+      "reserved-worker-labels: fleet",
+      'reserved-worker-labels: [""]',
+      "reserved-worker-labels: [1]",
+      'reserved-worker-labels: ["a,b"]',
+      'reserved-worker-labels: ["fleet=a"]',
+    ]
+  ) {
+    withTempDir((dir) => {
+      const swampDir = join(dir, ".swamp");
+      Deno.mkdirSync(swampDir, { recursive: true });
+      Deno.writeTextFileSync(join(swampDir, "serve.yaml"), bad);
+      assertThrows(
+        () => loadServeConfig(undefined, dir),
+        Error,
+        "Invalid reserved-worker-labels",
+      );
+    });
+  }
+});
+
 Deno.test("mergeServeOptions: address comes from the CLI flag, then SWAMP_SERVE_ADDRESS, then serve.yaml", () => {
   const config: ServeConfigFile = {
     address: "https://from-config.example.com",
@@ -3724,5 +3979,416 @@ Deno.test("loadServeConfig: webhook-routes-dir must be a string", async () => {
     assertThrows(() => loadServeConfig(path, dir), Error, "webhook-routes-dir");
   } finally {
     await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("mergeServeOptions: steps-require-explicit-grant defaults to false", () => {
+  const merged = mergeServeOptions(
+    null,
+    {},
+    new Set<string>(),
+    () => undefined,
+  );
+  assertEquals(merged.stepsRequireExplicitGrant, false);
+});
+
+Deno.test("mergeServeOptions: steps-require-explicit-grant CLI flag wins over config and env", () => {
+  const merged = mergeServeOptions(
+    { auth: { "steps-require-explicit-grant": false } },
+    { stepsRequireExplicitGrant: true },
+    new Set(["steps-require-explicit-grant"]),
+    (name: string) =>
+      name === "SWAMP_STEPS_REQUIRE_EXPLICIT_GRANT" ? "false" : undefined,
+  );
+  assertEquals(merged.stepsRequireExplicitGrant, true);
+});
+
+Deno.test("mergeServeOptions: steps-require-explicit-grant env var wins over config when CLI not explicit", () => {
+  const merged = mergeServeOptions(
+    { auth: { "steps-require-explicit-grant": false } },
+    {},
+    new Set<string>(),
+    (name: string) =>
+      name === "SWAMP_STEPS_REQUIRE_EXPLICIT_GRANT" ? "true" : undefined,
+  );
+  assertEquals(merged.stepsRequireExplicitGrant, true);
+});
+
+Deno.test("loadServeConfig: reads auth.steps-require-explicit-grant", () => {
+  withTempDir((dir) => {
+    writeConfig(dir, { auth: { "steps-require-explicit-grant": true } });
+    const config = loadServeConfig(undefined, dir);
+    assertEquals(config?.auth?.["steps-require-explicit-grant"], true);
+  });
+});
+
+Deno.test("loadServeConfig: non-boolean auth.steps-require-explicit-grant produces error", () => {
+  withTempDir((dir) => {
+    writeConfig(dir, { auth: { "steps-require-explicit-grant": "true" } });
+    assertThrows(
+      () => loadServeConfig(undefined, dir),
+      Error,
+      "Invalid auth.steps-require-explicit-grant",
+    );
+  });
+});
+
+Deno.test("loadServeConfig: mcp-oauth is validated and passed through raw", () => {
+  withTempDir((dir) => {
+    const block = { clients: [{ builtin: "claude" }] };
+    writeConfig(dir, { "mcp-oauth": block });
+    const merged = mergeServeOptions(
+      loadServeConfig(undefined, dir),
+      {},
+      new Set<string>(),
+      () => undefined,
+    );
+    assertEquals(merged.mcpOAuth, block);
+  });
+});
+
+Deno.test("loadServeConfig: an invalid mcp-oauth names the key", () => {
+  withTempDir((dir) => {
+    writeConfig(dir, { "mcp-oauth": { clients: [{ builtin: "nope" }] } });
+    assertThrows(
+      () => loadServeConfig(undefined, dir),
+      Error,
+      "Invalid mcp-oauth.clients[0]: builtin must be one of",
+    );
+  });
+});
+
+Deno.test("loadServeConfig: trusted-proxy-hops must be an integer of at least 1", () => {
+  for (const value of [0, -1, 1.5, "2", true]) {
+    withTempDir((dir) => {
+      writeConfig(dir, { "trust-proxy": true, "trusted-proxy-hops": value });
+      assertThrows(
+        () => loadServeConfig(undefined, dir),
+        Error,
+        "Invalid trusted-proxy-hops",
+      );
+    });
+  }
+  withTempDir((dir) => {
+    writeConfig(dir, { "trust-proxy": true, "trusted-proxy-hops": 2 });
+    assertEquals(loadServeConfig(undefined, dir)?.["trusted-proxy-hops"], 2);
+  });
+});
+
+Deno.test("mergeServeOptions: trusted-proxy-hops defaults to 1, takes the file's value, and an explicit flag wins", () => {
+  const cliOptions = { port: 9090, host: "127.0.0.1", trustedProxyHops: 3 };
+  const envLookup = () => undefined;
+  assertEquals(
+    mergeServeOptions(null, { port: 9090 }, new Set(), envLookup)
+      .trustedProxyHops,
+    1,
+  );
+  const config: ServeConfigFile = { "trusted-proxy-hops": 2 };
+  assertEquals(
+    mergeServeOptions(config, cliOptions, new Set(), envLookup)
+      .trustedProxyHops,
+    2,
+  );
+  assertEquals(
+    mergeServeOptions(
+      config,
+      cliOptions,
+      new Set(["trusted-proxy-hops"]),
+      envLookup,
+    ).trustedProxyHops,
+    3,
+  );
+});
+
+Deno.test("loadServeConfig: allow-cleartext-advertise must be a boolean", () => {
+  withTempDir((dir) => {
+    writeConfig(dir, { "allow-cleartext-advertise": "yes" });
+    assertThrows(
+      () => loadServeConfig(undefined, dir),
+      Error,
+      "Invalid allow-cleartext-advertise",
+    );
+  });
+  withTempDir((dir) => {
+    writeConfig(dir, { "allow-cleartext-advertise": true });
+    assertEquals(
+      loadServeConfig(undefined, dir)?.["allow-cleartext-advertise"],
+      true,
+    );
+  });
+});
+
+Deno.test("mergeServeOptions: allow-cleartext-advertise defaults to false, takes the file's value, and an explicit flag wins", () => {
+  const envLookup = () => undefined;
+  assertEquals(
+    mergeServeOptions(null, { port: 9090 }, new Set(), envLookup)
+      .allowCleartextAdvertise,
+    false,
+  );
+  const config: ServeConfigFile = { "allow-cleartext-advertise": true };
+  assertEquals(
+    mergeServeOptions(config, { port: 9090 }, new Set(), envLookup)
+      .allowCleartextAdvertise,
+    true,
+  );
+  assertEquals(
+    mergeServeOptions(
+      config,
+      { port: 9090, allowCleartextAdvertise: false },
+      new Set(["allow-cleartext-advertise"]),
+      envLookup,
+    ).allowCleartextAdvertise,
+    false,
+  );
+});
+
+for (
+  const [key, field] of [
+    ["lifecycle-timers", "lifecycleTimers"],
+    ["lifecycle-triggers", "lifecycleTriggers"],
+  ] as const
+) {
+  Deno.test(`mergeServeOptions: ${key} is on by default`, () => {
+    const merged = mergeServeOptions(
+      null,
+      {},
+      new Set<string>(),
+      () => undefined,
+    );
+    assertEquals(merged[field], true);
+  });
+
+  Deno.test(`mergeServeOptions: --no-${key} and ${key}: false in serve.yaml both turn it off`, () => {
+    const fromFlag = mergeServeOptions(
+      null,
+      { [field]: false },
+      parseExplicitFlags([`--no-${key}`]),
+      () => undefined,
+    );
+    const fromFile = mergeServeOptions(
+      { [key]: false },
+      { [field]: true },
+      new Set<string>(),
+      () => undefined,
+    );
+    assertEquals([fromFlag[field], fromFile[field]], [false, false]);
+  });
+
+  Deno.test(`mergeServeOptions: an explicit --${key} flag wins over ${key}: false in serve.yaml`, () => {
+    const merged = mergeServeOptions(
+      { [key]: false },
+      { [field]: true },
+      parseExplicitFlags([`--${key}`]),
+      () => undefined,
+    );
+    assertEquals(merged[field], true);
+  });
+
+  Deno.test(`loadServeConfig: a non-boolean ${key} is refused`, () => {
+    withTempDir((dir) => {
+      writeConfig(dir, { [key]: "no" });
+      assertThrows(
+        () => loadServeConfig(undefined, dir),
+        Error,
+        `Invalid ${key}`,
+      );
+    });
+  });
+}
+
+Deno.test("validateWebhookEntries: reject-repeats must be true or false", () => {
+  for (const value of ["yes", 1, null]) {
+    assertThrows(
+      () =>
+        validateWebhookEntries([
+          {
+            route: "/hooks/a",
+            workflow: "deploy",
+            secret: "s",
+            "reject-repeats": value,
+          },
+        ], "/repo/serve.yaml"),
+      Error,
+      "Invalid webhook at index 0 in /repo/serve.yaml: reject-repeats must be true or false",
+    );
+  }
+});
+
+Deno.test("parseWebhookConfig: reject-repeats true marks the endpoint, and false or absent leaves it unmarked", async () => {
+  const base = { route: "/hooks/ci", workflow: "deploy", secret: "s" };
+  assertEquals(
+    (await parseWebhookConfig({ ...base, "reject-repeats": true }))
+      .rejectRepeats,
+    true,
+  );
+  assertEquals(
+    "rejectRepeats" in
+      await parseWebhookConfig({ ...base, "reject-repeats": false }),
+    false,
+  );
+  assertEquals("rejectRepeats" in await parseWebhookConfig(base), false);
+});
+
+function loadAuditSink(sink: Record<string, unknown>, version = 1) {
+  let sinks: unknown;
+  withTempDir((dir) => {
+    writeConfig(dir, {
+      ...(version === 2 ? { version } : {}),
+      audit: {
+        stores: [{ target: "repo" }],
+        sinks: [sink],
+      },
+    });
+    sinks = parseAuditConfig(loadServeConfig(undefined, dir))?.sinks;
+  });
+  return sinks;
+}
+
+Deno.test("loadServeConfig: an audit sink can name an extension type and carry its config", () => {
+  const sink = {
+    type: "@acme/kafka",
+    config: { topic: "audit" },
+    filter: { tier: "all" },
+  };
+  assertEquals(loadAuditSink(sink, 2), [{ type: "@acme/kafka", config: sink }]);
+});
+
+Deno.test("loadServeConfig: refuses an audit sink type that is neither built in nor an extension type", () => {
+  for (const type of ["kafka", "@acme", "@acme/Kafka", "@acme/a/b", 5]) {
+    assertThrows(
+      () => loadAuditSink({ type }),
+      Error,
+      "expected webhook, syslog, or an audit sink extension type",
+    );
+  }
+});
+
+Deno.test("loadServeConfig: a syslog audit sink takes a hostname of 1 to 255 printable ASCII characters", () => {
+  for (const version of [1, 2]) {
+    for (const hostname of ["a", "node-7.example.com", "x".repeat(255)]) {
+      const sink = { type: "syslog", host: "h", port: 514, hostname };
+      assertEquals(loadAuditSink(sink, version), [
+        { type: "syslog", config: sink },
+      ]);
+    }
+  }
+});
+
+Deno.test("loadServeConfig: refuses a syslog audit sink hostname the message header cannot carry", () => {
+  const cases: [unknown, string][] = [
+    [7, 'expected string, got number; quote the value, e.g. "7"'],
+    [null, "expected string"],
+    [["a"], "expected string"],
+    ...["", "a b", "a\n", "a\nb", "a\tb", "nöde", "x".repeat(256)].map((
+      hostname,
+    ): [unknown, string] => [
+      hostname,
+      "expected 1 to 255 printable ASCII characters without spaces",
+    ]),
+  ];
+  for (const version of [1, 2]) {
+    for (const [hostname, message] of cases) {
+      const error = assertThrows(
+        () =>
+          loadAuditSink(
+            { type: "syslog", host: "h", port: 514, hostname },
+            version,
+          ),
+        Error,
+        message,
+        JSON.stringify(hostname),
+      );
+      assertStringIncludes(
+        error.message,
+        "Invalid audit.sinks[0].hostname in",
+      );
+    }
+  }
+});
+
+Deno.test("loadServeConfig: refuses an extension audit sink config that is not a mapping", () => {
+  for (const config of ["x", ["x"], null]) {
+    assertThrows(
+      () => loadAuditSink({ type: "@acme/kafka", config }),
+      Error,
+      "expected a mapping",
+    );
+  }
+});
+
+Deno.test("loadServeConfig: version 2 refuses a setting beside config on an extension audit sink", () => {
+  assertThrows(
+    () => loadAuditSink({ type: "@acme/kafka", topic: "audit" }, 2),
+    Error,
+    "audit.sinks[0].topic",
+  );
+});
+
+Deno.test("mergeServeOptions: event sources come from the file, and --no-event-sources or event-sources-enabled: false turns them off", () => {
+  const sources = [{
+    name: "orders",
+    type: "@acme/kafka",
+    signal: { workflow: "w", key: "k" },
+  }];
+  const merge = (
+    config: Parameters<typeof mergeServeOptions>[0],
+    cli: Record<string, unknown>,
+    flags: string[],
+  ) =>
+    mergeServeOptions(config, cli, parseExplicitFlags(flags), () => undefined);
+  const plain = merge({ "event-sources": sources }, { eventSources: true }, []);
+  assertEquals(plain.eventSources, sources);
+  assertEquals(plain.eventSourcesEnabled, true);
+  assertEquals("eventSources" in merge(null, {}, []), false);
+  assertEquals(
+    merge(
+      { "event-sources": sources, "event-sources-enabled": true },
+      { eventSources: false },
+      ["--no-event-sources"],
+    ).eventSourcesEnabled,
+    false,
+  );
+  assertEquals(
+    merge({ "event-sources-enabled": false }, { eventSources: true }, [])
+      .eventSourcesEnabled,
+    false,
+  );
+});
+
+Deno.test("loadServeConfig: a bad event source is refused, and its unknown key follows the file's version", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const file = join(dir, "serve.yaml");
+    const load = (text: string) => {
+      Deno.writeTextFileSync(file, text);
+      return loadServeConfig(file, dir);
+    };
+    const source = (extra: string) =>
+      `event-sources:\n  - name: orders\n    type: "@acme/kafka"\n${extra}`;
+    const signal =
+      '    signal:\n      workflow: w\n      key: k\n      filter: ${{ event.attributes.kind == "created" }}\n';
+    assertEquals(
+      load(source(signal))?.["event-sources"]?.[0].signal.filter,
+      '${{ event.attributes.kind == "created" }}',
+    );
+    assertThrows(
+      () => load(source("")),
+      Error,
+      "Invalid event-sources[0].signal",
+    );
+    assertThrows(
+      () => load("event-sources-enabled: 1\n"),
+      Error,
+      "Invalid event-sources-enabled",
+    );
+    const unknown = source(`    topic: x\n${signal}`);
+    assertEquals(load(unknown)?.["event-sources"]?.length, 1);
+    assertThrows(
+      () => load(`version: 2\n${unknown}`),
+      Error,
+      "event-sources[0].topic",
+    );
+  } finally {
+    await Deno.remove(dir, { recursive: true });
   }
 });

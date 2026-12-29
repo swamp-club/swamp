@@ -57,12 +57,13 @@ found), see [references/version-check.md](references/version-check.md).
 | "This used to work" / suspected regression         | Before you start → version-drift check                            |
 | Extension not loaded / `swamp-warning:` on stderr  | Tier 1 → `swamp doctor extensions`                                |
 | Run stuck in "running" / orphaned after crash      | Tier 1 → `swamp run doctor --fix`, then `swamp workflow recover`  |
-| Serve left a run `interrupted` after a restart     | `swamp workflow history get` names why; `swamp workflow recover`  |
+| Serve left a run `interrupted` after a restart     | `swamp workflow history get`; `workflow recover --server <url>`   |
 | `run_record_unreadable` from any command           | Tier 1 → `swamp run doctor --fix`, if the run had not finished    |
 | "Is anything running right now?"                   | Tier 1 → `swamp run history --active`                             |
 | Every command fails with `auth_gate_blocked`       | Account required → see below                                      |
 | `datastore_format_unsupported` / `_marker_invalid` | Datastore format → see below                                      |
 | Windows blocks `deno.exe`, esbuild or Litestream   | Blocked program → see below                                       |
+| Windows serve/worker daemon not running            | Windows daemons → see below                                       |
 | `datastore_v3_run_partly_committed` (exit 1)       | Tier 2 → run the `workflow recover` it names, in that checkout    |
 | `datastore_v3_commit_partly_committed` (exit 1)    | Tier 2 → part landed; check the datastore before re-running       |
 | `datastore_v3_*_unreachable` (exit 75 or 1)        | Tier 2 → 75: retry when reachable; 1: an earlier change landed    |
@@ -146,5 +147,38 @@ home directory into a folder it allows:
 
 The README section "Windows: running swamp from an allowed folder" has the full
 PowerShell walkthrough.
+
+### Windows daemons
+
+`swamp serve daemon`, `serve host daemon` and `worker daemon` on Windows are
+either per-user or system-wide, by who owns the swamp binary:
+
+- **Per-user** (a binary in the user's profile, or `--user`): a scheduled task
+  `swamp-<daemon>-<user SID>` that the user's Run key entry `swamp-<daemon>`
+  starts at sign-in. Nothing runs before someone signs in.
+- **System-wide** (swamp installed for all users by install.ps1 from an elevated
+  shell): a Windows service `swamp-<daemon>` running as LocalSystem, started at
+  boot with no one signed in, a couple of minutes after the automatic services
+  (delayed start). Enable, disable and restart need an elevated shell; status
+  does not. Its files are in `%ProgramData%\swamp\daemons\<daemon>\`.
+- `enable` refuses while the other kind of the same daemon is installed, and
+  `status` names it; disable that one first.
+- A system-wide enable refused because the binary is not trusted: reinstall
+  swamp for all users so only administrators can change it; a binary in a user
+  folder cannot run as LocalSystem.
+- A service Windows is still deleting (an open Services console holds it): close
+  the console and run `enable` again.
+
+- `swamp <...> daemon status` prints the log path,
+  `%LOCALAPPDATA%\swamp\daemons\<daemon>\<daemon>.log` (per-user) or
+  `%ProgramData%\swamp\daemons\<daemon>\<daemon>.log` (service). Lines tagged
+  `[supervisor]` record each start, exit, restart and stop; the rest is the
+  daemon's own output.
+- Enabled but stopped after a sign-in: check that the user has not turned the
+  `swamp-<daemon>` entry off in Settings → Apps → Startup, then sign out and in,
+  or re-run `enable`.
+- Sign-out and shutdown end a per-user daemon without a drain, and a later
+  sign-in starts it again; a service drains at shutdown. A daemon whose
+  supervisor was killed stays stopped until the next sign-in or `enable`.
 
 For detailed walkthroughs of each tier, see [reference.md](reference.md).

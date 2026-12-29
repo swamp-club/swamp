@@ -21,8 +21,9 @@ import { Command } from "@cliffy/command";
 import {
   createContext,
   type GlobalOptions,
-  interactiveOutputMode,
   resolveRepoDir,
+  searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
@@ -50,6 +51,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { ReportSearchResponse } from "../../serve/protocol.ts";
+import { ReportSearchReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -101,6 +103,7 @@ function buildGetDeps(repoContext: RepositoryContext): ReportGetDeps {
       repoContext.unifiedDataRepo.findByName(type, modelId, dataName, version),
     getContent: (type, modelId, dataName, version) =>
       repoContext.unifiedDataRepo.getContent(type, modelId, dataName, version),
+    loadGuard: repoContext.unifiedDataRepo.loadGuard,
     lookupDefinition: (idOrName) =>
       findDefinitionByIdOrName(repoContext.definitionRepo, idOrName),
     lookupDefinitionById: (type, id) =>
@@ -183,10 +186,11 @@ export async function reportSearchAction(
           labels: options.label as string[] | undefined,
         },
       },
+      ReportSearchReplySchema,
     );
     // a remote search prints a plain list and never starts the picker.
     const renderer = createReportSearchRenderer(
-      interactiveOutputMode(ctx),
+      searchOutputMode(ctx).mode,
       query ?? "",
       undefined,
       { interactive: false },
@@ -198,7 +202,7 @@ export async function reportSearchAction(
     return;
   }
 
-  const effectiveMode = interactiveOutputMode(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
 
   const { repoContext } = await requireInitializedRepoReadOnly({
     repoDir: resolveRepoDir(options.repoDir),
@@ -207,7 +211,7 @@ export async function reportSearchAction(
 
   const libCtx = createLibSwampContext({ logger: ctx.logger });
 
-  const fetchPreview = effectiveMode === "log"
+  const fetchPreview = picker
     ? createReportFetchPreview(repoContext)
     : undefined;
 
@@ -215,6 +219,7 @@ export async function reportSearchAction(
     effectiveMode,
     query ?? "",
     fetchPreview,
+    { interactive: picker },
   );
   await consumeStream(
     reportSearch(libCtx, await buildSearchDeps(repoContext), {
@@ -270,3 +275,5 @@ export const reportSearchCommand = withRemoteOptions(
       { collect: true },
     ),
 ).action(reportSearchAction);
+
+withStdinJsonFallback(reportSearchCommand);

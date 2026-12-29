@@ -18,7 +18,12 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
-import { centerScrollTop, revealScrollTop, scrollBehavior } from "./jump.ts";
+import {
+  centerScrollTop,
+  placeRow,
+  revealScrollTop,
+  scrollBehavior,
+} from "./jump.ts";
 
 Deno.test("scrollBehavior: no smooth scrolling when the user asks for less motion", () => {
   assertEquals(scrollBehavior(true), "auto");
@@ -69,4 +74,22 @@ Deno.test("centerScrollTop: a row near the top cannot scroll above zero", () => 
     }),
     0,
   );
+});
+
+const box = { top: 100, height: 300, scrollTop: 500 };
+
+Deno.test("placeRow: a row that was on screen stays where it was when the rows above it grow or shrink", () => {
+  assertEquals(placeRow(box, { top: 1000, height: 40 }, 200), 1300);
+  assertEquals(placeRow(box, { top: -100, height: 40 }, 200), 200);
+  assertEquals(placeRow(box, { top: 200, height: 40 }, 200), null);
+});
+
+Deno.test("placeRow: a row that grew past the bottom edge is brought wholly into view", () => {
+  assertEquals(placeRow(box, { top: 360, height: 80 }, 360), 540);
+});
+
+Deno.test("placeRow: a row that was not on screen is centred, and one already in view is left", () => {
+  // offset 1400 in the content, with 130px of room above it
+  assertEquals(placeRow(box, { top: 1000, height: 40 }, null), 1270);
+  assertEquals(placeRow(box, { top: 200, height: 40 }, null), null);
 });

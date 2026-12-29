@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { AccessCheckReplySchema } from "../reply_schemas.ts";
 import {
   assert,
   assertEquals,
@@ -39,8 +40,11 @@ import {
   handleAccessDelegationList,
   handleAccessGrantList,
   handleAccessReload,
+  handleAccessTokenList,
+  handleAccessTokenReveal,
   handleAccessTokenRevoke,
   handleAccessTokenRotate,
+  verdictOf,
   withServerTokenWriteLock,
 } from "./access_handlers.ts";
 import {
@@ -159,6 +163,7 @@ function createCtx(
       approveRequiresExplicitGrant: false,
       signalRequiresExplicitGrant: false,
       tagRequiresExplicitGrant: false,
+      stepsRequireExplicitGrant: false,
     },
   };
 }
@@ -317,6 +322,7 @@ function createReloadCtx(
       approveRequiresExplicitGrant: false,
       signalRequiresExplicitGrant: false,
       tagRequiresExplicitGrant: false,
+      stepsRequireExplicitGrant: false,
     },
   };
 }
@@ -1876,4 +1882,163 @@ Deno.test("handleAccessDelegationEnd: an unknown id, and a node with no delegati
     ADMIN,
   );
   assertEquals(JSON.parse(missing.sent[0]).error.code, "delegation_not_found");
+});
+
+function tokenListCtx(grants: Grant[]): ConnectionContext {
+  const ctx = createPolicyCtx(grants, true);
+  return {
+    ...ctx,
+    repoContext: {
+      dataQueryService: { query: () => Promise.resolve([]) },
+    } as unknown as ConnectionContext["repoContext"],
+  };
+}
+
+async function tokenListReply(
+  grants: Grant[],
+  principal: Principal,
+): Promise<{ type?: string; error?: { code: string; message: string } }> {
+  const socket = createMockSocket();
+  await handleAccessTokenList(
+    socket,
+    tokenListCtx(grants),
+    "req-1",
+    new AbortController(),
+    principal,
+  );
+  return JSON.parse(socket.sent[0]);
+}
+
+const MONITOR: Principal = { kind: "user", id: "monitor" };
+const readTokens = makeGrant({
+  subject: { kind: "user", name: "monitor" },
+  actions: ["read"],
+  resource: { kind: "access", pattern: "token" },
+});
+const adminAll = makeGrant({
+  subject: { kind: "user", name: "admin" },
+  actions: ["admin"],
+  resource: { kind: "access", pattern: "*" },
+});
+
+Deno.test("handleAccessTokenList: read on access:token lists token metadata without admin", async () => {
+  const reply = await tokenListReply([readTokens], MONITOR);
+  assertEquals(reply.type, "access.token.list");
+});
+
+Deno.test("handleAccessTokenList: an access:* admin still lists tokens", async () => {
+  const reply = await tokenListReply([adminAll], ADMIN);
+  assertEquals(reply.type, "access.token.list");
+});
+
+Deno.test("handleAccessTokenList: a caller with no grant is refused, naming read on access:token", async () => {
+  const reply = await tokenListReply([adminAll], MONITOR);
+  assertEquals(reply.error?.code, "unauthorized");
+  assertStringIncludes(reply.error?.message ?? "", "access:token");
+});
+
+Deno.test("handleAccessTokenList: an explicit deny on access:token beats an access:* admin", async () => {
+  const deny = makeGrant({
+    subject: { kind: "user", name: "admin" },
+    effect: "deny",
+    actions: ["read"],
+    resource: { kind: "access", pattern: "token" },
+  });
+  const reply = await tokenListReply([adminAll, deny], ADMIN);
+  assertEquals(reply.error?.code, "unauthorized");
+});
+
+Deno.test("handleAccessTokenReveal: read on access:token does not reveal a token", async () => {
+  const socket = createMockSocket();
+  await handleAccessTokenReveal(
+    socket,
+    tokenListCtx([readTokens]),
+    "req-1",
+    { name: "ci" },
+    new AbortController(),
+    MONITOR,
+  );
+  assertEquals(JSON.parse(socket.sent[0]).error.code, "unauthorized");
+});
+
+const ADMIN_ON_ACCESS = makeGrant({
+  actions: ["admin"],
+  resource: { kind: "access", pattern: "*" },
+});
+
+Deno.test("handleAccessCanI: a request no grant decides reports the admin fallback for an access:* admin", async () => {
+  const socket = createMockSocket();
+  const ctx = createPolicyCtx([ADMIN_ON_ACCESS], true);
+
+  await handleAccessCanI(
+    socket,
+    ctx,
+    "req-1",
+    { action: "run", resource: "workflow:@acme/deploy" },
+    RESUMER,
+  );
+
+  const payload = JSON.parse(socket.sent[0]).payload;
+  assertEquals(payload.decisions.length, 1);
+  assertEquals(payload.decisions[0].effect, "allow");
+  assertEquals(payload.decisions[0].grantId, ADMIN_ON_ACCESS.id);
+  assertEquals(payload.decisions[0].adminFallback, true);
+});
+
+Deno.test("handleAccessCanI: a listing carries adminFallback only for an access:* admin", async () => {
+  const admin = createMockSocket();
+  await handleAccessCanI(
+    admin,
+    createPolicyCtx([ADMIN_ON_ACCESS], true),
+    "req-1",
+    {},
+    RESUMER,
+  );
+  assertEquals(JSON.parse(admin.sent[0]).payload.adminFallback, true);
+
+  const plain = createMockSocket();
+  await handleAccessCanI(
+    plain,
+    createPolicyCtx([makeGrant()], true),
+    "req-2",
+    {},
+    RESUMER,
+  );
+  assertEquals("adminFallback" in JSON.parse(plain.sent[0]).payload, false);
+});
+
+Deno.test("handleAccessCheck: reports the admin fallback for a subject holding admin on access:*", async () => {
+  const socket = createMockSocket();
+  const ctx = createPolicyCtx([ADMIN_ON_ACCESS], true);
+
+  await handleAccessCheck(socket, ctx, "req-1", {
+    subject: "user:resumer",
+    action: "run",
+    resource: "workflow:@acme/deploy",
+  }, RESUMER);
+
+  const decisions = JSON.parse(socket.sent[0]).payload.decisions;
+  assertEquals(decisions.length, 1);
+  assertEquals(decisions[0].adminFallback, true);
+  assertEquals(
+    AccessCheckReplySchema.parse(JSON.parse(socket.sent[0]).payload)
+      .decisions[0].adminFallback,
+    true,
+  );
+});
+
+Deno.test("verdictOf: the first decision decides, and only an open deny makes a yes uncertain", () => {
+  const of = (effect: "allow" | "deny", open = false) => ({
+    effect,
+    grantId: "g",
+    subject: { kind: "user" as const, name: "alice" },
+    ...(open ? { dependsOn: ["inputs"] } : {}),
+  });
+  assertEquals(verdictOf([]), "no");
+  assertEquals(verdictOf([of("deny"), of("allow")]), "no");
+  assertEquals(verdictOf([of("deny", true)]), "no");
+  assertEquals(verdictOf([of("allow")]), "yes");
+  assertEquals(verdictOf([of("allow"), of("allow", true)]), "yes");
+  assertEquals(verdictOf([of("allow", true)]), "depends");
+  assertEquals(verdictOf([of("allow"), of("deny", true)]), "depends");
 });

@@ -27,6 +27,8 @@ import type { ExtensionContentMetadata } from "./extension_content.ts";
 import { vaultTypeRegistry } from "../vaults/vault_type_registry.ts";
 import { datastoreTypeRegistry } from "../datastore/datastore_type_registry.ts";
 import { webhookTypeRegistry } from "../webhooks/webhook_type_registry.ts";
+import { eventSourceTypeRegistry } from "../event_sources/event_source_type_registry.ts";
+import { auditSinkTypeRegistry } from "../serve_audit/audit_sink_type_registry.ts";
 import {
   type LockInfo,
   LockTimeoutError,
@@ -70,9 +72,26 @@ export interface ExtensionLookupPort {
   ): Promise<{ contentMetadata: ExtensionContentMetadata | null } | null>;
 }
 
-export interface ExtensionInstallResultInfo {
+/** why an auto-installed entry is recorded in this checkout's own lockfile only */
+export type LocalRecordReason =
+  | "repo_trusted"
+  | "login_trusted"
+  | "dependency"
+  | "already_pinned";
+
+export interface LocalRecordInfo {
+  name: string;
   version: string;
+  reason: LocalRecordReason;
+  /** false while there is no separate team lockfile to share into */
+  shareable: boolean;
 }
+
+export type ExtensionInstallOutcome =
+  | { kind: "installed"; version: string; localRecords: LocalRecordInfo[] }
+  /** real files are in the way; only an explicit forced pull replaces them */
+  | { kind: "conflict"; version: string; paths: string[]; shares: boolean }
+  | { kind: "none" };
 
 /**
  * missing may carry lockedVersion so progress shows the pinned version;
@@ -90,6 +109,14 @@ export type InstallationInspection =
   | { state: "truncated"; path: string; missing: string[] }
   | { state: "legacy"; paths: string[] };
 
+/** a local source that failed to index; error is empty when none was recorded */
+export interface FailedLocalSource {
+  file: string;
+  error: string;
+  /** absolute, so a reader outside this host can have it masked */
+  sourcePath?: string;
+}
+
 export interface ExtensionInstallerPort {
   inspectInstallation(
     extensionName: string,
@@ -98,16 +125,24 @@ export interface ExtensionInstallerPort {
   install(
     extensionName: string,
     extInfo: ExtensionLookupInfo,
-  ): Promise<ExtensionInstallResultInfo | null>;
+  ): Promise<ExtensionInstallOutcome>;
   hotLoadModels(): Promise<number>;
   hotLoadVaults(): Promise<void>;
   hotLoadDatastores(): Promise<void>;
   hotLoadWebhooks(): Promise<void>;
+  hotLoadAuditSinks(): Promise<void>;
+  hotLoadEventSources(): Promise<void>;
   /**
    * distinguishes a local indexing failure from an untrusted registry
    * collective
    */
-  failedLocalSourceMatchesType(typeNormalized: string): boolean;
+  findFailedLocalSource(
+    typeNormalized: string,
+    options?: {
+      /** only a source that itself defines the type, not one that mentions or extends it */
+      definesType?: boolean;
+    },
+  ): FailedLocalSource | null;
   /** serializes auto-installs across processes sharing the repository */
   withInstallLock<T>(fn: () => Promise<T>): Promise<T>;
   providesType(normalizedType: string): Promise<boolean>;
@@ -158,6 +193,14 @@ export interface AutoResolveOutputPort {
    * extension pull to accept the migration
    */
   legacyInstallation(extension: string, paths: string[]): void;
+  recordedLocally(record: LocalRecordInfo): void;
+  /** shares: the forced pull that replaces the files also publishes the extension */
+  unrecorded(
+    extension: string,
+    version: string,
+    paths: string[],
+    shares: boolean,
+  ): void;
   /**
    * membership collectives are not trusted by default; this surfaces the swamp
    * extension trust add opt-in instead of an opaque unknown type error
@@ -167,7 +210,7 @@ export interface AutoResolveOutputPort {
    * surfaces the real local failure with swamp doctor extensions guidance
    * instead of the misleading collectiveNotTrusted hint
    */
-  localSourceFailed(type: string): void;
+  localSourceFailed(type: string, failure: FailedLocalSource): void;
   noStableVersion(extension: string): void;
   /**
    * another process held the install lock longer than this one would wait;
@@ -190,6 +233,14 @@ export interface ExtensionAutoResolverConfig {
   output: AutoResolveOutputPort;
 }
 
+/** keeps a failure to load an installed type apart from a failed registry call */
+class TypeLoadError extends Error {
+  constructor(cause: unknown) {
+    super("An installed type failed to load", { cause });
+    this.name = "TypeLoadError";
+  }
+}
+
 export class ExtensionAutoResolver {
   private readonly config: ExtensionAutoResolverConfig;
   /**
@@ -204,6 +255,8 @@ export class ExtensionAutoResolver {
    */
   private installScheduler: <T>(fn: () => Promise<T>) => Promise<T> = (fn) =>
     fn();
+  /** awaited so the caller finds the workflows; outside the scheduler, which a rescan would wait on */
+  private afterInstall: () => Promise<unknown> = () => Promise.resolve();
   /**
    * several types from one untrusted collective show the trust hint once, not
    * once per type
@@ -218,6 +271,10 @@ export class ExtensionAutoResolver {
     scheduler: <T>(fn: () => Promise<T>) => Promise<T>,
   ): void {
     this.installScheduler = scheduler;
+  }
+
+  setAfterInstall(hook: () => Promise<unknown>): void {
+    this.afterInstall = hook;
   }
 
   updateAllowedCollectives(collectives: string[]): void {
@@ -256,6 +313,14 @@ export class ExtensionAutoResolver {
     }
   }
 
+  /** the local source that defines the type but failed to build or validate */
+  failedLocalSource(normalizedType: string): FailedLocalSource | null {
+    return this.config.extensionInstaller.findFailedLocalSource(
+      normalizedType,
+      { definesType: true },
+    );
+  }
+
   async resolve(normalizedType: string): Promise<boolean> {
     const key = normalizedType.startsWith("@")
       ? normalizedType.slice(1)
@@ -280,18 +345,17 @@ export class ExtensionAutoResolver {
 
     if (!this.config.allowedCollectives.includes(collective)) {
       logger
-        .debug`Collective '${collective}' not in trusted list, skipping auto-resolution`;
+        .debug`Collective ${collective} not in trusted list, skipping auto-resolution`;
       if (
         ModelType.isUserNamespace(normalizedType) &&
         !this.warnedUntrusted.has(collective)
       ) {
         this.warnedUntrusted.add(collective);
-        if (
-          this.config.extensionInstaller.failedLocalSourceMatchesType(
-            normalizedType,
-          )
-        ) {
-          this.config.output.localSourceFailed(normalizedType);
+        const failure = this.config.extensionInstaller.findFailedLocalSource(
+          normalizedType,
+        );
+        if (failure) {
+          this.config.output.localSourceFailed(normalizedType, failure);
         } else {
           this.config.output.collectiveNotTrusted(collective, normalizedType);
         }
@@ -321,9 +385,15 @@ export class ExtensionAutoResolver {
   ): Promise<boolean> {
     const { output } = this.config;
 
-    output.searching(normalizedType);
-
     try {
+      // a local source outranks a published extension even while it is broken
+      const failure = this.failedLocalSource(normalizedType);
+      if (failure) {
+        output.localSourceFailed(normalizedType, failure);
+        return false;
+      }
+
+      output.searching(normalizedType);
       const match = await withSpan(
         "swamp.extension.registry_lookup",
         { "swamp.extension.type": normalizedType },
@@ -342,6 +412,7 @@ export class ExtensionAutoResolver {
       output.notFound(normalizedType);
       return false;
     } catch (error) {
+      if (error instanceof TypeLoadError) throw error.cause;
       const message = error instanceof Error ? error.message : String(error);
       if (this.isNetworkError(error)) {
         output.networkError(normalizedType, message);
@@ -373,8 +444,9 @@ export class ExtensionAutoResolver {
     // Set once the install lock is held, so a lock timeout from work inside
     // the locked section is not mistaken for another process installing.
     let lockHeld = false;
+    let resolved: boolean;
     try {
-      return await extensionInstaller.withInstallLock(() => {
+      resolved = await extensionInstaller.withInstallLock(() => {
         lockHeld = true;
         return this.installScheduler(() =>
           this.installAndLoadLocked(
@@ -409,6 +481,16 @@ export class ExtensionAutoResolver {
       }
       throw error;
     }
+    if (resolved) {
+      try {
+        await this.afterInstall();
+      } catch (error) {
+        // the type resolved; a failed follow-up must not fail the caller
+        const message = error instanceof Error ? error.message : String(error);
+        logger.warn`After installing ${extensionName}: ${message}`;
+      }
+    }
+    return resolved;
   }
 
   private async installAndLoadLocked(
@@ -429,7 +511,7 @@ export class ExtensionAutoResolver {
       // another process may have installed the extension after this one loaded
       // its registries: load it before blaming the install
       const adopted = await this.hotLoadAll();
-      if (await extensionInstaller.providesType(normalizedType)) {
+      if (await this.installedTypeLoads(normalizedType)) {
         output.installed(
           extensionName,
           inspection.installedVersion ?? version,
@@ -470,7 +552,7 @@ export class ExtensionAutoResolver {
 
     output.installing(extensionName, versionToInstall, extInfo.description);
 
-    let installResult: ExtensionInstallResultInfo | null;
+    let installResult: ExtensionInstallOutcome;
     try {
       installResult = await extensionInstaller.install(extensionName, extInfo);
     } catch (error) {
@@ -479,14 +561,26 @@ export class ExtensionAutoResolver {
       return false;
     }
 
-    if (!installResult) return false;
+    if (installResult.kind === "conflict") {
+      output.unrecorded(
+        extensionName,
+        installResult.version,
+        installResult.paths,
+        installResult.shares,
+      );
+      return false;
+    }
+    if (installResult.kind === "none") return false;
+    for (const record of installResult.localRecords) {
+      output.recordedLocally(record);
+    }
 
     const newModelsCount = await this.hotLoadAll();
 
     // a direct candidate is matched by name alone and a lookup without version
     // detail keeps an unchecked hit, so the install may lack the type: say so
     // rather than claim success
-    if (!await extensionInstaller.providesType(normalizedType)) {
+    if (!await this.installedTypeLoads(normalizedType)) {
       output.installedWithoutType(
         extensionName,
         normalizedType,
@@ -525,8 +619,18 @@ export class ExtensionAutoResolver {
       await extensionInstaller.hotLoadVaults();
       await extensionInstaller.hotLoadDatastores();
       await extensionInstaller.hotLoadWebhooks();
+      await extensionInstaller.hotLoadAuditSinks();
+      await extensionInstaller.hotLoadEventSources();
       return newModelsCount;
     });
+  }
+
+  private async installedTypeLoads(normalizedType: string): Promise<boolean> {
+    try {
+      return await this.config.extensionInstaller.providesType(normalizedType);
+    } catch (error) {
+      throw new TypeLoadError(error);
+    }
   }
 
   private isNetworkError(error: unknown): boolean {
@@ -612,6 +716,8 @@ export function contentMetadataProvidesType(
     ...metadata.vaults,
     ...metadata.datastores,
     ...metadata.webhooks,
+    ...metadata.auditSinks,
+    ...(metadata.eventSources ?? []),
   ].some((entry) =>
     typeof entry?.type === "string" &&
     normalizedTypeOrNull(entry.type) === wanted
@@ -743,6 +849,30 @@ export async function resolveWebhookType(
 ): Promise<boolean> {
   await webhookTypeRegistry.ensureTypeLoaded(type);
   if (webhookTypeRegistry.has(type)) return true;
+  if (!resolver) return false;
+  if (!type.startsWith("@")) return false;
+
+  return await resolver.resolve(type);
+}
+
+export async function resolveAuditSinkType(
+  type: string,
+  resolver: ExtensionAutoResolver | null,
+): Promise<boolean> {
+  await auditSinkTypeRegistry.ensureTypeLoaded(type);
+  if (auditSinkTypeRegistry.has(type)) return true;
+  if (!resolver) return false;
+  if (!type.startsWith("@")) return false;
+
+  return await resolver.resolve(type);
+}
+
+export async function resolveEventSourceType(
+  type: string,
+  resolver: ExtensionAutoResolver | null,
+): Promise<boolean> {
+  await eventSourceTypeRegistry.ensureTypeLoaded(type);
+  if (eventSourceTypeRegistry.has(type)) return true;
   if (!resolver) return false;
   if (!type.startsWith("@")) return false;
 

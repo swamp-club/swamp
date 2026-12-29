@@ -37,6 +37,7 @@ export type OAuthSecretMigrationVaults = Pick<
   | "supportsDelete"
   | "getDefaultVaultName"
   | "getVaultNames"
+  | "implicitVaultRefusal"
 >;
 
 const OAUTH_SECRET_KEYS = [
@@ -85,6 +86,12 @@ export async function migrateOAuthSecrets(
       OAUTH_SECRETS_MIGRATED_KEY,
     )
   ) {
+    return;
+  }
+  const refusal = vaultService.implicitVaultRefusal();
+  if (refusal) {
+    logger
+      .warn`Not migrating OAuth secrets, retrying on the next start: ${refusal.message}`;
     return;
   }
   const userVaultForMigration = vaultService.getDefaultVaultName() ??
@@ -159,7 +166,7 @@ export async function migrateOAuthSecrets(
 export function createOAuthSecretReader(
   vaultService: Pick<
     VaultService,
-    "get" | "getDefaultVaultName" | "getVaultNames"
+    "get" | "getDefaultVaultName" | "getVaultNames" | "implicitVaultRefusal"
   >,
   tokenSecretsVaultName: string,
   options: { clientSupplied?: boolean } = {},
@@ -178,15 +185,19 @@ export function createOAuthSecretReader(
     // A supplied client skips the migration, so no marker would ever close this
     // fallback, and write access to the vault would choose admins on each start.
     if (options.clientSupplied) return null;
+    const refusal = vaultService.implicitVaultRefusal();
     const userVaultName = vaultService.getDefaultVaultName() ??
       vaultService.getVaultNames().find((n) => n !== tokenSecretsVaultName);
-    if (!userVaultName) return null;
+    if (!userVaultName && !refusal) return null;
     migrated ??= hasSecret(
       vaultService,
       tokenSecretsVaultName,
       OAUTH_SECRETS_MIGRATED_KEY,
     );
     if (await migrated) return null;
+    // null reads as no client, and serve would register and store a new one
+    if (refusal) throw refusal;
+    if (!userVaultName) return null;
     try {
       return await vaultService.get(userVaultName, key, "serve:oauth-resolve");
     } catch {

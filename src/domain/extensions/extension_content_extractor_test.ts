@@ -17,13 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { stringify as stringifyYaml } from "@std/yaml";
 import {
   extractContentMetadata,
   extractDatastoreFromSource,
   extractVaultFromSource,
+  readMethodListing,
 } from "./extension_content_extractor.ts";
 
 Deno.test("extractContentMetadata returns empty for no inputs", async () => {
@@ -36,6 +37,7 @@ Deno.test("extractContentMetadata returns empty for no inputs", async () => {
     datastores: [],
     reports: [],
     webhooks: [],
+    auditSinks: [],
     skills: [],
   });
 });
@@ -1145,6 +1147,198 @@ Deno.test("extractContentMetadata extracts webhook with a type annotation", asyn
   }
 });
 
+Deno.test("extractContentMetadata extracts audit sink type, name, and description", async () => {
+  const tmpDir = await Deno.makeTempDir();
+  try {
+    const auditSinksDir = join(tmpDir, "auditSinks");
+    await Deno.mkdir(auditSinksDir, { recursive: true });
+
+    const auditSinkFile = join(auditSinksDir, "kafka.ts");
+    await Deno.writeTextFile(
+      auditSinkFile,
+      [
+        "export const auditSink = {",
+        '  type: "@myorg/kafka",',
+        '  name: "Kafka",',
+        '  description: "Kafka topic.",',
+        "  createSink(config: Record<string, unknown>) {",
+        "    return { write: () => {} };",
+        "  },",
+        "};",
+      ].join("\n"),
+    );
+    const notAuditSink = join(auditSinksDir, "other.ts");
+    await Deno.writeTextFile(
+      notAuditSink,
+      'export const auditSink = { type: "@myorg/other" };',
+    );
+
+    const result = await extractContentMetadata(
+      [],
+      tmpDir,
+      [],
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [auditSinkFile, notAuditSink],
+      auditSinksDir,
+    );
+    assertEquals(result.auditSinks, [{
+      fileName: "kafka.ts",
+      type: "@myorg/kafka",
+      name: "Kafka",
+      description: "Kafka topic.",
+    }]);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+
+Deno.test("extractContentMetadata extracts event source type, name, and description", async () => {
+  const tmpDir = await Deno.makeTempDir();
+  try {
+    const eventSourcesDir = join(tmpDir, "eventSources");
+    await Deno.mkdir(eventSourcesDir, { recursive: true });
+
+    const eventSourceFile = join(eventSourcesDir, "kafka.ts");
+    await Deno.writeTextFile(
+      eventSourceFile,
+      [
+        "export const eventSource = {",
+        '  type: "@myorg/kafka",',
+        '  name: "Kafka",',
+        '  description: "Kafka topic.",',
+        "  create(config: Record<string, unknown>) {",
+        "    return { run: () => Promise.resolve() };",
+        "  },",
+        "};",
+      ].join("\n"),
+    );
+    const notEventSource = join(eventSourcesDir, "other.ts");
+    await Deno.writeTextFile(
+      notEventSource,
+      'const create = () => {};\nexport const eventSource = { type: "@myorg/other" };',
+    );
+
+    const result = await extractContentMetadata(
+      [],
+      tmpDir,
+      [],
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [eventSourceFile, notEventSource],
+      eventSourcesDir,
+    );
+    assertEquals(result.eventSources, [{
+      fileName: "kafka.ts",
+      type: "@myorg/kafka",
+      name: "Kafka",
+      description: "Kafka topic.",
+    }]);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+
+Deno.test("extractContentMetadata extracts an event source whose create is a trailing shorthand", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const file = join(dir, "queue.ts");
+    await Deno.writeTextFile(
+      file,
+      "const create = () => ({ run: () => Promise.resolve() });\n" +
+        'export const eventSource = { type: "@myorg/queue", name: "Queue", description: "", create };\n',
+    );
+    const result = await extractContentMetadata(
+      [],
+      dir,
+      [],
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [file],
+      dir,
+    );
+    assertEquals(result.eventSources?.map((s) => s.type), ["@myorg/queue"]);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("extractContentMetadata lists no event sources when there are none", async () => {
+  const tmpDir = await Deno.makeTempDir();
+  try {
+    const result = await extractContentMetadata([], tmpDir, []);
+    assertEquals("eventSources" in result, false);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+
+Deno.test("extractContentMetadata extracts audit sink with a type annotation", async () => {
+  const tmpDir = await Deno.makeTempDir();
+  try {
+    const auditSinksDir = join(tmpDir, "auditSinks");
+    await Deno.mkdir(auditSinksDir, { recursive: true });
+
+    const auditSinkFile = join(auditSinksDir, "typed.ts");
+    await Deno.writeTextFile(
+      auditSinkFile,
+      [
+        'import type { AuditSinkExport } from "@swamp-club/swamp-testing";',
+        "export const auditSink: AuditSinkExport = {",
+        '  type: "@otherorg/typed",',
+        "  createSink: () => ({ write: () => {} }),",
+        "};",
+      ].join("\n"),
+    );
+
+    const result = await extractContentMetadata(
+      [],
+      tmpDir,
+      [],
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [auditSinkFile],
+      auditSinksDir,
+    );
+    assertEquals(result.auditSinks, [{
+      fileName: "typed.ts",
+      type: "@otherorg/typed",
+      name: "",
+      description: "",
+    }]);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+
 Deno.test("extractContentMetadata extracts datastore type, name, and description", async () => {
   const tmpDir = await Deno.makeTempDir();
   try {
@@ -1830,7 +2024,7 @@ Deno.test("extractContentMetadata: keeps the first literal of a concatenated des
   assertEquals(methods[1].description, "Push an image");
 });
 
-Deno.test("extractContentMetadata: skips spreads, computed keys, shorthand, factory calls and comments", async () => {
+Deno.test("extractContentMetadata: skips computed keys and comments, and lists shorthand and factory-call keys by name", async () => {
   const result = await extractFromSource([
     'import { z } from "npm:zod@4";',
     'const KEY = "computed";',
@@ -1860,7 +2054,7 @@ Deno.test("extractContentMetadata: skips spreads, computed keys, shorthand, fact
     "};",
   ]);
 
-  assertEquals(methodNames(result), ["run"]);
+  assertEquals(methodNames(result), ["helper", "made", "run"]);
 });
 
 Deno.test("extractContentMetadata: regex literals and apostrophes in method bodies do not drop later methods", async () => {
@@ -2151,7 +2345,7 @@ Deno.test("extractContentMetadata: a brace in an expression-bodied entry value d
 
   assertEquals(
     result.models[0].methods.map((m) => [m.name, m.description]),
-    [["clean", "Clean"], ["after", "After"]],
+    [["helper", ""], ["clean", "Clean"], ["after", "After"]],
   );
 });
 
@@ -2696,4 +2890,884 @@ Deno.test("extractContentMetadata reads vault configSchema descriptions set thro
   } finally {
     await Deno.remove(tmpDir, { recursive: true });
   }
+});
+
+function modelSource(prelude: string[], methods: string[]): string[] {
+  return [
+    'import { z } from "npm:zod@4";',
+    ...prelude,
+    "export const model = {",
+    '  type: "@test/references",',
+    '  version: "2026.12.02.1",',
+    "  methods: {",
+    ...methods.map((line) => `    ${line}`),
+    "  },",
+    "};",
+  ];
+}
+
+function listed(result: Awaited<ReturnType<typeof extractFromSource>>) {
+  return result.models[0].methods.map((m) => [
+    m.name,
+    m.description,
+    m.arguments.map((a) => a.name),
+  ]);
+}
+
+Deno.test("extractContentMetadata: a method held in a same-file const is read from it", async () => {
+  const result = await extractFromSource(modelSource([
+    "const SHARED = {",
+    '  description: "Shared",',
+    "  arguments: z.object({ id: z.string() }),",
+    "  execute: () => Promise.resolve({}),",
+    "};",
+  ], ["shared: SHARED,"]));
+
+  assertEquals(listed(result), [["shared", "Shared", ["id"]]]);
+});
+
+Deno.test("extractContentMetadata: a member of a same-file const object is read from that member", async () => {
+  const result = await extractFromSource(modelSource([
+    "const GROUP = {",
+    '  first: { description: "First", arguments: z.object({}) },',
+    '  second: { description: "Second", arguments: z.object({ n: z.number() }) },',
+    "};",
+  ], ["alpha: GROUP.first,", "beta: GROUP.second,"]));
+
+  assertEquals(listed(result), [
+    ["alpha", "First", []],
+    ["beta", "Second", ["n"]],
+  ]);
+});
+
+Deno.test("extractContentMetadata: members of a const set by a same-file factory are read from its returned object", async () => {
+  const result = await extractFromSource(modelSource([
+    "function snapshotMethods(type: string) {",
+    "  const start = async (vmid: number) => {",
+    "    return { type, vmid };",
+    "  };",
+    "  return {",
+    "    snapshot: {",
+    '      description: "Snapshot a guest",',
+    "      arguments: z.object({ name: z.string() }),",
+    "      execute: async () => { await start(1); return {}; },",
+    "    },",
+    "    rollback: {",
+    '      description: "Roll a guest back",',
+    "      arguments: z.object({}),",
+    "    },",
+    "  };",
+    "}",
+    'const VM_SNAPSHOTS = snapshotMethods("qemu");',
+  ], [
+    'status: { description: "Status", arguments: z.object({}) },',
+    "snapshotVm: VM_SNAPSHOTS.snapshot,",
+    "rollbackVm: VM_SNAPSHOTS.rollback,",
+  ]));
+
+  assertEquals(listed(result), [
+    ["status", "Status", []],
+    ["snapshotVm", "Snapshot a guest", ["name"]],
+    ["rollbackVm", "Roll a guest back", []],
+  ]);
+});
+
+Deno.test("extractContentMetadata: an arrow factory's parenthesised object is read, called directly or through a const", async () => {
+  const result = await extractFromSource(modelSource([
+    "const make = (kind: string): Methods => ({",
+    '  go: { description: "Go", arguments: z.object({}) },',
+    "});",
+    'const MADE = make("x");',
+  ], ['direct: make("y").go,', "viaConst: MADE.go,"]));
+
+  assertEquals(listed(result), [
+    ["direct", "Go", []],
+    ["viaConst", "Go", []],
+  ]);
+});
+
+Deno.test("extractContentMetadata: a shorthand method property is read from the same-file const it names", async () => {
+  const result = await extractFromSource(modelSource([
+    'const snap = { description: "Snap", arguments: z.object({}) };',
+  ], ["snap,"]));
+
+  assertEquals(listed(result), [["snap", "Snap", []]]);
+});
+
+Deno.test("extractContentMetadata: spreads of a same-file const and of a factory call contribute their methods", async () => {
+  const result = await extractFromSource(modelSource([
+    "const extra = {",
+    '  fromConst: { description: "From const", arguments: z.object({}) },',
+    "};",
+    "function more() {",
+    "  return {",
+    '    fromCall: { description: "From call", arguments: z.object({}) },',
+    "  };",
+    "}",
+  ], ["...extra,", "...more(),"]));
+
+  assertEquals(listed(result), [
+    ["fromConst", "From const", []],
+    ["fromCall", "From call", []],
+  ]);
+});
+
+Deno.test("extractContentMetadata: an identifier containing a dollar sign resolves", async () => {
+  const result = await extractFromSource(modelSource([
+    'const $shared = { description: "Dollar", arguments: z.object({}) };',
+  ], ["dollar: $shared,"]));
+
+  assertEquals(listed(result), [["dollar", "Dollar", []]]);
+});
+
+Deno.test("extractContentMetadata: an imported method is listed by its key without description or arguments", async () => {
+  const lines = modelSource([
+    'import { sharedMethod } from "./_lib/shared.ts";',
+  ], [
+    "imported: sharedMethod,",
+    'local: { description: "Local", arguments: z.object({}) },',
+  ]);
+  const result = await extractFromSource(lines);
+
+  assertEquals(listed(result), [
+    ["imported", "", []],
+    ["local", "Local", []],
+  ]);
+  const listing = readMethodListing(lines.join("\n"));
+  assertEquals(listing?.unreadKeys, ["imported"]);
+  assertEquals(listing?.unreadSources, []);
+});
+
+Deno.test("extractContentMetadata: a spread push cannot resolve adds nothing and is reported", async () => {
+  const lines = modelSource([
+    'import { shared } from "./_lib/shared.ts";',
+  ], [
+    "...shared,",
+    'run: { description: "Run", arguments: z.object({}) },',
+  ]);
+  const result = await extractFromSource(lines);
+
+  assertEquals(methodNames(result), ["run"]);
+  const listing = readMethodListing(lines.join("\n"));
+  assertEquals(listing?.unreadKeys, []);
+  assertEquals(listing?.unreadSources, ["...shared"]);
+});
+
+Deno.test("extractContentMetadata: a reference cycle ends unresolved", async () => {
+  const lines = modelSource(["const A = B;", "const B = A;"], ["looped: A,"]);
+  const result = await extractFromSource(lines);
+
+  assertEquals(listed(result), [["looped", "", []]]);
+  assertEquals(readMethodListing(lines.join("\n"))?.unreadKeys, ["looped"]);
+});
+
+Deno.test("extractContentMetadata: a factory with more than one return at its own depth is not read", async () => {
+  const lines = modelSource([
+    "function pick(flag: boolean) {",
+    '  if (flag) return { go: { description: "A" } };',
+    '  return { go: { description: "B" } };',
+    "}",
+  ], ["chosen: pick(true).go,"]);
+
+  assertEquals(listed(await extractFromSource(lines)), [["chosen", "", []]]);
+});
+
+Deno.test("extractContentMetadata: a key repeated after a spread is listed once, at the spread's position, with the later definition", async () => {
+  const result = await extractFromSource(modelSource([
+    "const base = {",
+    '  start: { description: "Start", arguments: z.object({}) },',
+    '  status: { description: "Base status", arguments: z.object({}) },',
+    "};",
+  ], [
+    "...base,",
+    'status: { description: "Override", arguments: z.object({}) },',
+    'run: { description: "Run", arguments: z.object({}) },',
+  ]));
+
+  assertEquals(listed(result), [
+    ["start", "Start", []],
+    ["status", "Override", []],
+    ["run", "Run", []],
+  ]);
+});
+
+Deno.test("extractContentMetadata: references inside a model extension's methods array are read the same way", async () => {
+  const lines = [
+    'import { z } from "npm:zod@4";',
+    'import { remote } from "./_lib/remote.ts";',
+    'const SHARED = { description: "Shared", arguments: z.object({}) };',
+    "export const extension = {",
+    '  type: "@test/base",',
+    "  methods: [{",
+    "    shared: SHARED,",
+    "    remote,",
+    "  }],",
+    "};",
+  ];
+  const result = await extractFromSource(lines);
+
+  assertEquals(
+    result.extensions[0].methods.map((m) => [m.name, m.description]),
+    [["shared", "Shared"], ["remote", ""]],
+  );
+  assertEquals(readMethodListing(lines.join("\n"))?.unreadKeys, ["remote"]);
+});
+
+Deno.test("readMethodListing: a file the catalog would not list as a model or extension has no listing", () => {
+  assertEquals(
+    readMethodListing("export const helper = { methods: { a: b } };"),
+    null,
+  );
+});
+
+Deno.test("extractContentMetadata: a stray methods object before a methods const reference does not replace it", async () => {
+  const result = await extractFromSource([
+    'import { z } from "npm:zod@4";',
+    "const METHODS = {",
+    "  stats: {",
+    '    description: "Stats",',
+    "    arguments: z.object({}),",
+    "    execute: () => Promise.resolve({ methods: { total: count, ...rest } }),",
+    "  },",
+    "};",
+    "export const model = {",
+    '  type: "@test/stray",',
+    '  version: "2026.12.02.1",',
+    "  methods: METHODS,",
+    "};",
+  ]);
+
+  assertEquals(listed(result), [["stats", "Stats", []]]);
+});
+
+Deno.test("extractContentMetadata: a trailing comment after a reference does not stop it resolving", async () => {
+  const lines = modelSource([
+    'const SHARED = { description: "Shared", arguments: z.object({}) };',
+  ], ["first: SHARED /* shared */,", "last: SHARED // the last entry"]);
+
+  assertEquals(listed(await extractFromSource(lines)), [
+    ["first", "Shared", []],
+    ["last", "Shared", []],
+  ]);
+  assertEquals(readMethodListing(lines.join("\n"))?.unreadKeys, []);
+});
+
+Deno.test("extractContentMetadata: a const that spreads itself is expanded once", async () => {
+  const lines = modelSource([
+    "const a = {",
+    "  ...a, ...a, ...a, ...a, ...a, ...a, ...a, ...a, ...a, ...a,",
+    '  run: { description: "Run", arguments: z.object({}) },',
+    "};",
+  ], ["...a,"]);
+
+  assertEquals(listed(await extractFromSource(lines)), [["run", "Run", []]]);
+});
+
+Deno.test("readMethodListing: an imported methods value lists nothing and is reported, even after a stray methods object", () => {
+  for (
+    const stray of [
+      [],
+      ["function stats(n: number) { return { methods: { total: n } }; }"],
+    ]
+  ) {
+    for (
+      const [prelude, field] of [
+        ['import { METHODS } from "./_lib/methods.ts";', "  methods: METHODS,"],
+        ['import { methods } from "./_lib/methods.ts";', "  methods,"],
+      ]
+    ) {
+      const listing = readMethodListing([
+        prelude,
+        ...stray,
+        "export const model = {",
+        '  type: "@test/imported",',
+        '  version: "2026.12.02.1",',
+        field,
+        "};",
+      ].join("\n"));
+      assertEquals(listing, {
+        methods: [],
+        unreadKeys: [],
+        unreadSources: [field.includes("METHODS") ? "METHODS" : "methods"],
+        argumentGaps: [],
+        overLimit: [],
+      }, `${field} with ${stray.length} stray`);
+    }
+  }
+});
+
+Deno.test("extractContentMetadata: a methods value set by a same-file factory is read", async () => {
+  const result = await extractFromSource([
+    'import { z } from "npm:zod@4";',
+    "function makeMethods() {",
+    '  return { go: { description: "Go", arguments: z.object({}) } };',
+    "}",
+    "const METHODS = makeMethods();",
+    "export const model = {",
+    '  type: "@test/factory",',
+    '  version: "2026.12.02.1",',
+    "  methods: METHODS,",
+    "};",
+  ]);
+
+  assertEquals(listed(result), [["go", "Go", []]]);
+});
+
+Deno.test("readMethodListing: methods spread in from a definition are read when same-file and reported when imported", () => {
+  const model = (prelude: string) =>
+    [
+      prelude,
+      "export const model = {",
+      "  ...definition,",
+      '  type: "@test/spread",',
+      '  version: "2026.12.02.1",',
+      "};",
+    ].join("\n");
+
+  assertEquals(
+    readMethodListing(model(
+      'const definition = { methods: { go: { description: "Go" } } };',
+    ))?.methods.map((m) => [m.name, m.description]),
+    [["go", "Go"]],
+  );
+  assertEquals(
+    readMethodListing(model('import { definition } from "./_lib/def.ts";')),
+    {
+      methods: [],
+      unreadKeys: [],
+      unreadSources: ["...definition"],
+      argumentGaps: [],
+      overLimit: [],
+    },
+  );
+});
+
+Deno.test("readMethodListing: the model's own methods win over a later spread that cannot be read", () => {
+  assertEquals(
+    readMethodListing([
+      'import { overrides } from "./_lib/o.ts";',
+      "export const model = {",
+      '  type: "@test/own",',
+      '  version: "2026.12.02.1",',
+      '  methods: { go: { description: "Go" } },',
+      "  ...overrides,",
+      "};",
+    ].join("\n")),
+    {
+      methods: [{ name: "go", description: "Go", arguments: [] }],
+      unreadKeys: [],
+      unreadSources: [],
+      argumentGaps: [],
+      overLimit: [],
+    },
+  );
+});
+
+Deno.test("readMethodListing: a same-file wrapper whose result does not read as a method is reported", () => {
+  const listing = readMethodListing(
+    modelSource([
+      "function withRetry(m: object) {",
+      "  return { ...m, retries: 3 };",
+      "}",
+    ], ['run: withRetry({ description: "Run" }),']).join("\n"),
+  );
+
+  assertEquals(listing?.unreadKeys, ["run"]);
+});
+
+Deno.test("extractContentMetadata: a const spread many times at every level is expanded once", async () => {
+  const levels = Array.from(
+    { length: 7 },
+    (_, i) => `const a${i + 1} = { ${Array(10).fill(`...a${i}`).join(", ")} };`,
+  );
+  const lines = modelSource([
+    'const a0 = { run: { description: "Run", arguments: z.object({}) } };',
+    ...levels,
+  ], ["...a7,"]);
+
+  assertEquals(listed(await extractFromSource(lines)), [["run", "Run", []]]);
+});
+
+Deno.test("readMethodListing: layered spreads in the export body are searched once and their unread sources reported", () => {
+  const levels = Array.from(
+    { length: 7 },
+    (_, i) => `const a${i + 1} = { ${Array(10).fill(`...a${i}`).join(", ")} };`,
+  );
+  const listing = readMethodListing([
+    'import { a0 } from "./_lib/common.ts";',
+    ...levels,
+    "export const model = {",
+    '  type: "@test/layers",',
+    '  version: "2026.12.02.1",',
+    "  ...a7,",
+    "};",
+  ].join("\n"));
+
+  assertEquals(listing, {
+    methods: [],
+    unreadKeys: [],
+    unreadSources: ["...a0"],
+    argumentGaps: [],
+    overLimit: [],
+  });
+});
+
+Deno.test("extractContentMetadata: a member brought in through a nested spread wins over an earlier key", async () => {
+  const result = await extractFromSource(modelSource([
+    'const C = { go: { description: "From C", arguments: z.object({}) } };',
+    "const B = { ...C };",
+    'const A = { go: { description: "From A" }, ...B };',
+  ], ["go: A.go,"]));
+
+  assertEquals(listed(result), [["go", "From C", []]]);
+});
+
+Deno.test("readMethodListing: a long spread is named in one shortened line", () => {
+  const listing = readMethodListing(
+    modelSource([
+      'import { pick, alpha, beta } from "./_lib/pick.ts";',
+    ], [
+      "...pick(",
+      "  alphaWithAVeryLongNameIndeed,",
+      "  betaWithAnEvenLongerNameThanThat,",
+      "),",
+    ]).join("\n"),
+  );
+
+  assertEquals(listing?.unreadSources, [
+    "...pick( alphaWithAVeryLongNameIndeed, betaWithAnEvenLonger…",
+  ]);
+});
+
+Deno.test("extractContentMetadata: many block comments after a reference are read in linear time", async () => {
+  const lines = modelSource([
+    'const SHARED = { description: "Shared", arguments: z.object({}) };',
+  ], [`run: SHARED ${"/**/ ".repeat(40)}as Method,`]);
+
+  assertEquals(listed(await extractFromSource(lines)), [["run", "Shared", []]]);
+});
+
+Deno.test("extractContentMetadata: a slash banner after a reference is read in linear time", async () => {
+  const lines = modelSource([
+    'const SHARED = { description: "Shared", arguments: z.object({}) };',
+  ], [
+    `run: SHARED // ${"/".repeat(80)}`,
+    `  ${"// \n  ".repeat(30)}as Method,`,
+    "kept: SHARED // a note",
+  ]);
+
+  assertEquals(listed(await extractFromSource(lines)), [
+    ["run", "Shared", []],
+    ["kept", "Shared", []],
+  ]);
+});
+
+Deno.test("readMethodListing: shorthand execute and arguments make a referenced object a method", () => {
+  const listing = readMethodListing(
+    modelSource([
+      "const execute = () => Promise.resolve({});",
+      "const RUN = { arguments, execute };",
+    ], ["run: RUN,"]).join("\n"),
+  );
+
+  assertEquals(listing?.unreadKeys, []);
+});
+
+Deno.test("readMethodListing: methods read from a stray block still report the export's unread spread", () => {
+  const listing = readMethodListing([
+    'import { base } from "./_lib/base.ts";',
+    'function stats() { return { methods: { total: { description: "T" } } }; }',
+    "export const model = {",
+    "  ...base,",
+    '  type: "@test/stray-spread",',
+    '  version: "2026.12.02.1",',
+    "};",
+  ].join("\n"));
+
+  assertEquals(listing?.methods.map((m) => m.name), ["total"]);
+  assertEquals(listing?.unreadSources, ["...base"]);
+});
+
+const SCHEMA_CONSTS = [
+  'import { Name, Shared, Args } from "./shared.ts";',
+  'const Loud = z.boolean().describe("Shout");',
+  "const Quiet = Loud;",
+  "const Base = z.object({ a: z.string(), b: z.number() });",
+  "const FIELDS = { a: z.string(), b: z.number() };",
+];
+
+function listingOf(schema: string, consts: string[] = SCHEMA_CONSTS) {
+  const listing = readMethodListing([
+    ...consts,
+    "export const model = {",
+    '  type: "@test/args",',
+    '  version: "2026.12.24.1",',
+    `  methods: { run: { description: "Run", arguments: ${schema} } },`,
+    "};",
+  ].join("\n"));
+  const [gap] = listing!.argumentGaps;
+  return {
+    // name:type, with ? for an optional argument and ! for a sensitive one
+    args: listing!.methods[0].arguments.map((a) =>
+      `${a.name}${a.required ? "" : "?"}:${a.type}${a.sensitive ? "!" : ""}`
+    ),
+    descriptions: listing!.methods[0].arguments.map((a) => a.description),
+    gap: Object.fromEntries(
+      Object.entries(gap ?? {}).filter(([k, v]) =>
+        k !== "method" && v.length > 0
+      ),
+    ),
+  };
+}
+
+Deno.test("readMethodListing: lists every top-level key of an arguments schema", () => {
+  const cases: [string, string[]][] = [
+    ["z.object({ name: z.string() })", ["name:string"]],
+    ["z.object({ when: z.iso.datetime().optional() })", ["when?:iso.datetime"]],
+    ["z.object({ name: Name, loud: z.boolean() })", ["name:", "loud:boolean"]],
+    ["z.object({ who: Name.optional() })", ["who?:"]],
+    ["z.object({ v: Loud.optional() })", ["v?:boolean"]],
+    ["z.object({ v: Quiet })", ["v:boolean"]],
+    ["z.object({ Loud, n: z.number() })", ["Loud:boolean", "n:number"]],
+    ["z.object({ v: Base.shape.a })", ["v:"]],
+    ["z.object({ v: Loud.unwrap() })", ["v:"]],
+    [
+      "z.object({ ...Base.shape, c: z.date() })",
+      ["a:string", "b:number", "c:date"],
+    ],
+    ["z.object({ ...FIELDS })", ["a:string", "b:number"]],
+    ["z.object(FIELDS)", ["a:string", "b:number"]],
+    ["z.strictObject({ a: z.string() })", ["a:string"]],
+    ["z.looseObject({ a: z.string() })", ["a:string"]],
+    ["Base", ["a:string", "b:number"]],
+    ["Base.extend({ c: z.date() })", ["a:string", "b:number", "c:date"]],
+    [
+      "z.object({ a: z.string() }).extend({ b: z.date() }).strict()",
+      ["a:string", "b:date"],
+    ],
+    ["z.object({ a: z.string(), a: z.number() })", ["a:number"]],
+    ["z.object({ 0: z.string(), 1: Loud })", ["0:string", "1:boolean"]],
+    ["z.object({ wrap: wrapper({ inner: z.string() }) })", ["wrap:"]],
+    ["z.object({ /* old: z.string(), */ a: z.string() })", ["a:string"]],
+    [
+      'z.object({ a: z.string().describe("x) y").optional(), b: z.date() })',
+      ["a?:string", "b:date"],
+    ],
+  ];
+  for (const [schema, expected] of cases) {
+    assertEquals(listingOf(schema).args, expected, schema);
+  }
+});
+
+Deno.test("readMethodListing: an argument keeps the description its schema or its own chain sets", () => {
+  assertEquals(
+    listingOf(
+      'z.object({ a: Loud, b: Loud.describe("Mine"), c: Name.describe("Who") })',
+    ).descriptions,
+    ["Shout", "Mine", "Who"],
+  );
+  assertEquals(
+    listingOf(
+      'z.object({ a: Loud.optional().meta({ description: "Meta" }), b: Loud.describe(TEXT) })',
+    ),
+    {
+      args: ["a?:boolean", "b:boolean"],
+      descriptions: ["Meta", ""],
+      gap: { undescribed: ["b"] },
+    },
+  );
+});
+
+Deno.test("readMethodListing: reports what it could not read of a method's arguments, and nothing else", () => {
+  const cases: [string, Record<string, string[]>][] = [
+    ["z.object({ a: z.string(), b: Loud, ...Base.shape })", {}],
+    ["z.object({ a: Name, b: z.string() })", { untyped: ["a"] }],
+    [
+      'z.object({ a: z.string().describe(TEXT), b: z.string().describe("") })',
+      { undescribed: ["a"] },
+    ],
+    [
+      "z.object({ a: z.string().meta(META), b: z.string().meta({ id: 1 }) })",
+      { undescribed: ["a"] },
+    ],
+    ["Args", { unread: ["Args"] }],
+    ["z.object({ ...Shared.shape })", { unread: ["...Shared.shape"] }],
+    ["Base.extend(Args)", { unread: [".extend(Args)"] }],
+    ["z.object({ [KEY]: z.string() })", { unread: ["[KEY]"] }],
+    ["Base.pick({ a: true })", { approximate: ["pick"] }],
+    ["Base.partial().omit({ a: true })", { approximate: ["partial", "omit"] }],
+  ];
+  for (const [schema, expected] of cases) {
+    assertEquals(listingOf(schema).gap, expected, schema);
+  }
+});
+
+const WRAPPED_CONSTS = [
+  ...SCHEMA_CONSTS,
+  "const w = (schema) => schema;",
+  "const Num = z.number();",
+  'const Note = text("z.string()");',
+  'const Settings = z.object({ a: z.string() }).describe("All").optional();',
+  "const Held = w(Num).optional();",
+  "const Bare = w(z.string());",
+  "const Self = w(Self);",
+  "const M1 = w(M2);",
+  "const M2 = w(M1).optional();",
+];
+
+Deno.test("readMethodListing: a schema passed through a function is listed by its own type and the calls after it", () => {
+  const cases: [string, string][] = [
+    ["w(z.record(z.string(), z.unknown())).optional()", "v?:record"],
+    ["w(z.string()).nullish()", "v?:string"],
+    ['w(z.string()).default("x")', "v?:string"],
+    ['w(z.string()).catch("x")', "v?:string"],
+    ['w(z.string()).prefault("x")', "v?:string"],
+    ["w(z.string())", "v:string"],
+    ["w(z.string().optional())", "v?:string"],
+    ["w(w(z.string())).optional()", "v?:string"],
+    ["w(\n  z.string(),\n).optional()", "v?:string"],
+    ["w(z.string() /* z.date(), */).optional()", "v?:string"],
+    ["w(z.string(), Note).default({})", "v?:string"],
+    ['w(z.string(), "use z.string()")', "v:string"],
+    ["w(Num)", "v:number"],
+    ["Held", "v?:number"],
+    ["Bare.optional()", "v?:string"],
+    ["w(z.object({ a: z.string().optional() }))", "v:object"],
+    ["w(z.string()).refine((v) => S.optional().parse(v))", "v:string"],
+    ["w(z.string()).optional().nonoptional()", "v:"],
+    ["w(z.string().optional()).nonoptional()", "v:"],
+    ["w(z.string()).nonoptional().optional()", "v?:"],
+    ["w(z.object({ a: z.string() })).shape.a.optional()", "v?:"],
+  ];
+  for (const [schema, expected] of cases) {
+    assertEquals(
+      listingOf(`z.object({ v: ${schema} })`, WRAPPED_CONSTS).args,
+      [expected],
+      schema,
+    );
+  }
+});
+
+Deno.test("readMethodListing: a function that does not show which schema it returns gives no type", () => {
+  const cases: [string, string][] = [
+    ["w()", "v:"],
+    ["w().optional()", "v?:"],
+    ['w("text")', "v:"],
+    ["w(Name)", "v:"],
+    ["w(flag ? z.string() : z.number())", "v:"],
+    ['fieldOf(Settings, "region")', "v:"],
+    ["either(z.string().optional(), z.number())", "v:"],
+    ["either(z.string(), Num)", "v:"],
+    ["either(z.string(), [z.number()])", "v:"],
+    ["either(z.string(), { other: z.number() })", "v:"],
+    ["either(z.string(), w(Num))", "v:"],
+    ["Self", "v:"],
+    ["M1", "v:"],
+  ];
+  for (const [schema, expected] of cases) {
+    assertEquals(
+      listingOf(`z.object({ v: ${schema} })`, WRAPPED_CONSTS),
+      { args: [expected], descriptions: [""], gap: { untyped: ["v"] } },
+      schema,
+    );
+  }
+});
+
+Deno.test("readMethodListing: a description set after the function replaces the passed schema's", () => {
+  const cases: [string, string, Record<string, string[]>][] = [
+    ['w(z.string().describe("In"))', "In", {}],
+    ['w(z.string().describe("In")).describe("Out")', "Out", {}],
+    ['w(z.string()).optional().meta({ description: "Out" })', "Out", {}],
+    ['w(z.string().describe("In")).meta({ id: 1 })', "In", {}],
+    ['w(z.string().describe("In")).describe("")', "", {}],
+    [
+      'w(z.string().describe("In")).describe(HELP)',
+      "",
+      { undescribed: ["v"] },
+    ],
+    ['w(z.string().describe("In")).meta(META)', "", { undescribed: ["v"] }],
+    ['w().describe("Out")', "Out", { untyped: ["v"] }],
+  ];
+  for (const [schema, description, gap] of cases) {
+    const listing = listingOf(`z.object({ v: ${schema} })`, WRAPPED_CONSTS);
+    assertEquals(listing.descriptions, [description], schema);
+    assertEquals(listing.gap, gap, schema);
+  }
+});
+
+Deno.test("readMethodListing: an object schema passed through a function is reported, not listed", () => {
+  const cases: [string, string[]][] = [
+    ["w(Base)", ["w(Base)"]],
+    ["z.object({ ...w(Base).shape })", ["...w(Base).shape"]],
+  ];
+  for (const [schema, unread] of cases) {
+    assertEquals(
+      listingOf(schema, WRAPPED_CONSTS),
+      { args: [], descriptions: [], gap: { unread } },
+      schema,
+    );
+  }
+});
+
+Deno.test("readMethodListing: a chain of functions past the depth cap never changes how a shorter one reads", () => {
+  const consts = [
+    "const W0 = z.string();",
+    ...Array.from({ length: 12 }, (_, i) => `const W${i + 1} = w(W${i});`),
+  ];
+  for (const fields of ["x: W12, y: W5", "y: W5, x: W12"]) {
+    const { args } = listingOf(`z.object({ ${fields} })`, consts);
+    assert(args.includes("y:string"), fields);
+  }
+  const longer = [
+    ...consts,
+    "const U0 = W5;",
+    ...Array.from({ length: 7 }, (_, i) => `const U${i + 1} = w(U${i});`),
+  ];
+  assert(
+    listingOf("z.object({ x: W12, u: U7, y: U2 })", longer).args
+      .includes("y:string"),
+  );
+  assertEquals(
+    listingOf("z.object({ y: either(z.string(), W12) })", consts).args,
+    ["y:"],
+  );
+});
+
+Deno.test("readMethodListing: functions given the same schemas many times over are read once each", () => {
+  const consts = [
+    "const F0 = z.string();",
+    ...Array.from(
+      { length: 12 },
+      (_, i) => `const F${i + 1} = f(z.string()${`, F${i}`.repeat(20)});`,
+    ),
+  ];
+  const content = [
+    ...consts,
+    'export const model = { type: "@test/fan", version: "2026.12.25.1",',
+    `  methods: { run: { arguments: z.object({ ${
+      Array.from({ length: 13 }, (_, i) => `a${i}: F${i}`).join(", ")
+    } }) } } };`,
+  ].join("\n");
+  let lookups = 0;
+  const listing = readMethodListing(content, {
+    path: "m.ts",
+    content,
+    locate: () => {
+      lookups++;
+      return null;
+    },
+  });
+  assertEquals(listing!.methods[0].arguments.length, 13);
+  assert(lookups < 5_000, `${lookups} lookups`);
+});
+
+Deno.test("readMethodListing: a newly read secret-named argument has no type, no sensitive mark and no warning", () => {
+  const secret = [
+    ...SCHEMA_CONSTS,
+    "const Token = z.string().meta({ sensitive: true });",
+  ];
+  assertEquals(
+    listingOf("z.object({ apiToken: Token, pin: Token })", secret),
+    { args: ["apiToken:", "pin:string"], descriptions: ["", ""], gap: {} },
+  );
+  assertEquals(
+    listingOf(
+      "z.strictObject({ apiToken: z.string().meta({ sensitive: true }) })",
+    ).args,
+    ["apiToken:"],
+  );
+});
+
+Deno.test("readMethodListing: an inline argument keeps its type and sensitive mark", () => {
+  assertEquals(
+    listingOf(
+      "z.object({ apiToken: z.string(), pin: z.string().meta({ sensitive: true }) })",
+    ).args,
+    ["apiToken:string", "pin:string!"],
+  );
+});
+
+Deno.test("readMethodListing: a field nested in a wrapper call stays listed only when the secret check reads it", () => {
+  assertEquals(
+    listingOf(
+      "z.object({ wrap: wrapper({ apiToken: z.string(), pin: z.string().meta({ sensitive: true }), size: z.number() }) })",
+    ).args,
+    ["wrap:", "apiToken:string", "pin:string!"],
+  );
+});
+
+Deno.test("readMethodListing: newly read arguments never take a method past the registry's limit", () => {
+  const inline = Array.from({ length: 29 }, (_, i) => `f${i}: z.string()`);
+  const read = listingOf(
+    `z.object({ x: Loud, y: Loud, ${inline.join(", ")} })`,
+  );
+  assertEquals(read.args.length, 30);
+  assertEquals(read.gap, { overLimit: ["y"] });
+
+  const over = Array.from({ length: 31 }, (_, i) => `f${i}: z.string()`);
+  assertEquals(listingOf(`z.object({ ${over.join(", ")} })`).args.length, 31);
+});
+
+Deno.test("readMethodListing: schemas that refer to themselves or repeat a spread end", () => {
+  const consts = [
+    "const A = z.object({ ...B.shape, a: z.string() });",
+    "const B = z.object({ ...A.shape, b: z.string() });",
+    "const X = Y;",
+    "const Y = X;",
+    "const S0 = z.object({ s: z.string() });",
+    ...Array.from(
+      { length: 7 },
+      (_, i) =>
+        `const S${i + 1} = z.object({ ${
+          `...S${i}.shape, `.repeat(20)
+        }k${i}: X });`,
+    ),
+  ];
+  assertEquals(listingOf("A", consts).args, ["a:string", "b:string"]);
+  assertEquals(listingOf("X", consts).gap, { unread: ["X"] });
+  assertEquals(listingOf("S7", consts).args.length, 8);
+});
+
+Deno.test("readMethodListing: reports unread global arguments without a method name", () => {
+  const listing = readMethodListing([
+    'import { Name } from "./shared.ts";',
+    "export const model = {",
+    '  type: "@test/globals",',
+    '  version: "2026.12.24.1",',
+    "  globalArguments: z.object({ region: z.string(), name: Name }),",
+    "  methods: {},",
+    "};",
+  ].join("\n"));
+  assertEquals(listing!.argumentGaps, [{
+    untyped: ["name"],
+    undescribed: [],
+    unread: [],
+    approximate: [],
+    overLimit: [],
+  }]);
+});
+
+Deno.test("extractVaultFromSource and extractDatastoreFromSource: list a config field read from a same-file const", () => {
+  const source = (kind: string) =>
+    [
+      'const Region = z.string().describe("Region");',
+      `export const ${kind} = {`,
+      `  type: "@test/${kind}",`,
+      "  configSchema: z.object({ region: Region.optional(), apiToken: Region }),",
+      "  createProvider: () => {},",
+      "};",
+    ].join("\n");
+  const expected = [
+    { name: "region", type: "string", description: "Region", required: false },
+    { name: "apiToken", type: "", description: "Region", required: true },
+  ];
+  assertEquals(
+    extractVaultFromSource(source("vault"), "/v/a.ts", "/v")!.configFields,
+    expected,
+  );
+  assertEquals(
+    extractDatastoreFromSource(source("datastore"), "/d/a.ts", "/d")!
+      .configFields,
+    expected,
+  );
 });

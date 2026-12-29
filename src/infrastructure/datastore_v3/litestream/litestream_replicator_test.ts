@@ -44,12 +44,14 @@ import {
 } from "./litestream_processes.ts";
 import {
   DEFAULT_REPLICATOR_TIMINGS,
+  hostSupervisorCommand,
   LitestreamReplicator,
   type ReplicaReader,
   type ReplicatorDeps,
   resetForeignLitestreamState,
 } from "./litestream_replicator.ts";
 import {
+  bridgeVerificationPath,
   ensureSharedDir,
   isMarkedForReplacement,
   readLitestreamStateOwner,
@@ -61,6 +63,9 @@ import {
   writePresence,
 } from "./replication_files.ts";
 import { parseSupervisorArgs } from "./replication_supervisor.ts";
+import { withMockedEnv } from "../../persistence/path_test_helpers.ts";
+import { helperTempDir } from "../../runtime/helper_process_env.ts";
+import { ReplicaBridgeError } from "./replica_bridge.ts";
 import {
   localProcess,
   setLocalProcessForTesting,
@@ -841,14 +846,24 @@ Deno.test({
   },
 });
 
-function neverLockingLaunch(world: FakeWorld, alive: boolean) {
+function neverLockingLaunch(
+  world: FakeWorld,
+  alive: boolean,
+  options: {
+    supervisor?: ReplicatorDeps["supervisor"];
+    onLaunch?: (launch: SupervisorLaunch) => void;
+  } = {},
+) {
   const launched: number[] = [];
-  const deps = world.deps();
+  const deps = world.deps(
+    options.supervisor !== undefined ? { supervisor: options.supervisor } : {},
+  );
   const replicator = new LitestreamReplicator({
     ...deps,
     processes: {
       ...world.processes,
-      launch: () => {
+      launch: (launch) => {
+        options.onLaunch?.(launch);
         const pid = world.nextPid++;
         launched.push(pid);
         return pid;
@@ -859,6 +874,52 @@ function neverLockingLaunch(world: FakeWorld, alive: boolean) {
   });
   return { replicator, launched, startWaitMs: deps.timings.startWaitMs };
 }
+
+Deno.test({
+  name:
+    "LitestreamReplicator: the supervisor env is built at each launch, not once",
+  ignore: !UNIX,
+  async fn() {
+    await withWorld(async (world, db) => {
+      let built = 0;
+      const envs: (Record<string, string> | undefined)[] = [];
+      const { replicator, launched } = neverLockingLaunch(world, false, {
+        supervisor: {
+          command: "swamp",
+          prefixArgs: [],
+          env: () => ({ SWAMP_BUILD: String(++built) }),
+        },
+        onLaunch: (launch) => envs.push(launch.env),
+      });
+      for (let i = 0; i < 2; i++) {
+        await assertRejects(
+          () => replicator.acquire(world.request(db, 1)),
+          V3ReplicationUnavailableError,
+        );
+      }
+      assertEquals(launched.length, 2);
+      assertEquals(envs, [{ SWAMP_BUILD: "1" }, { SWAMP_BUILD: "2" }]);
+    });
+  },
+});
+
+Deno.test("hostSupervisorCommand: the env keeps the parent's and points the temp dir at the helper dir", async () => {
+  await withTempDir((dir) => {
+    const parent = {
+      TMPDIR: dir,
+      TMP: dir,
+      TEMP: dir,
+      SWAMP_SUPERVISOR_SENTINEL: "kept",
+    };
+    const env = withMockedEnv(parent, () => hostSupervisorCommand().env!());
+    const helperDir = helperTempDir(parent, Deno.build.os, Deno.uid());
+    assertEquals(env.SWAMP_SUPERVISOR_SENTINEL, "kept");
+    assertEquals(env.TMPDIR, helperDir);
+    assertEquals(env.TMP, helperDir);
+    assertEquals(env.TEMP, helperDir);
+    return Promise.resolve();
+  });
+});
 
 Deno.test({
   name:
@@ -1759,6 +1820,178 @@ Deno.test({
         owner: SERVE_OWNER,
       })).release();
       assertEquals(world.sidecars.length, 2, "both reuse the owned sidecar");
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "SharedHandle.release: stops a bridged replica's check in flight at once; it records nothing and stays due",
+  ignore: !UNIX,
+  async fn() {
+    await withWorld(async (world, db) => {
+      let begun!: () => void;
+      const fullVerifyStarted = new Promise<void>((r) => begun = r);
+      let aborted = false;
+      const bridge = {
+        ship: () => Promise.resolve(),
+        missingChunks: () => Promise.resolve(undefined),
+        hydrateInto: (_fence: number, _root: string, signal: AbortSignal) => {
+          begun();
+          return new Promise<void>((_, reject) =>
+            signal.addEventListener("abort", () => {
+              aborted = true;
+              reject(signal.reason);
+            })
+          );
+        },
+      };
+      world.syncAnswer = () =>
+        Promise.resolve({ status: "synced", txid: 7, replicated_txid: 7 });
+      const replicator = new LitestreamReplicator(world.deps());
+      const handle = await replicator.acquire({
+        ...world.request(db, 1),
+        bridge,
+      });
+      const paths = await replicationPathsFor(db, world.deps().privateRoot!);
+      await writeCopyState(paths, {
+        replicaRoot: "file:/replica",
+        lineageFence: handle.lineageFence,
+        txid: "0000000000000007",
+      });
+      await handle.sync(5_000);
+      await fullVerifyStarted;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const released = await Promise.race([
+        handle.release().then(() => true),
+        new Promise<boolean>((r) => timer = setTimeout(() => r(false), 5_000)),
+      ]);
+      clearTimeout(timer);
+      assert(released, "release returns while a full verify is in flight");
+      assert(aborted, "the full verify was stopped");
+      const state = JSON.parse(
+        await Deno.readTextFile(join(paths.privateDir, "bridge-checks.json")),
+      ) as { complete?: number; full?: number };
+      assert(state.complete !== undefined, "the finished check is recorded");
+      assertEquals(state.full, undefined, "the stopped check stays due");
+      assertEquals(
+        await Deno.stat(bridgeVerificationPath(paths)).then(
+          () => true,
+          () => false,
+        ),
+        false,
+        "a stopped check writes no verdict",
+      );
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "SharedHandle: a full verify of a bridged replica breaks the lineage only for missing or damaged bytes, never for an error it may get past",
+  ignore: !UNIX,
+  async fn() {
+    for (
+      const [error, broken] of [
+        [new Error("storage answered 503 after its retries"), false],
+        [
+          new ReplicaBridgeError(
+            "the replica file x is missing or damaged in storage",
+          ),
+          true,
+        ],
+      ] as const
+    ) {
+      await withWorld(async (world, db) => {
+        let fullVerifies = 0;
+        const bridge = {
+          ship: () => Promise.resolve(),
+          missingChunks: () => Promise.resolve(undefined),
+          hydrateInto: () => {
+            fullVerifies++;
+            return Promise.reject(error);
+          },
+        };
+        world.syncAnswer = () =>
+          Promise.resolve({ status: "synced", txid: 7, replicated_txid: 7 });
+        const replicator = new LitestreamReplicator(world.deps());
+        const handle = await replicator.acquire({
+          ...world.request(db, 1),
+          bridge,
+        });
+        const paths = await replicationPathsFor(db, world.deps().privateRoot!);
+        await writeCopyState(paths, {
+          replicaRoot: "file:/replica",
+          lineageFence: handle.lineageFence,
+          txid: "0000000000000007",
+        });
+        await handle.sync(5_000);
+        const verdictWritten = () =>
+          Deno.stat(bridgeVerificationPath(paths)).then(
+            () => true,
+            () => false,
+          );
+        if (broken) {
+          await waitFor(verdictWritten, "the verdict to be written", {
+            timeoutMs: 5_000,
+          });
+        } else {
+          // a check that only failed to run records nothing, so it is due
+          // again and the next sync starts it once more
+          await waitFor(
+            async () => {
+              await handle.sync(5_000);
+              return fullVerifies >= 2;
+            },
+            "the full verify to run again",
+            { timeoutMs: 5_000 },
+          );
+        }
+        await handle.release();
+        assertEquals(await verdictWritten(), broken, error.message);
+      });
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "SharedHandle: a bridged replica whose record cannot be read is a broken lineage, not a check that failed to run",
+  ignore: !UNIX,
+  async fn() {
+    await withWorld(async (world, db) => {
+      const bridge = {
+        ship: () => Promise.resolve(),
+        missingChunks: () =>
+          Promise.reject(
+            new ReplicaBridgeError("The replica record x is not readable"),
+          ),
+        hydrateInto: () => Promise.resolve(),
+      };
+      world.syncAnswer = () =>
+        Promise.resolve({ status: "synced", txid: 7, replicated_txid: 7 });
+      const replicator = new LitestreamReplicator(world.deps());
+      const handle = await replicator.acquire({
+        ...world.request(db, 1),
+        bridge,
+      });
+      const paths = await replicationPathsFor(db, world.deps().privateRoot!);
+      await writeCopyState(paths, {
+        replicaRoot: "file:/replica",
+        lineageFence: handle.lineageFence,
+        txid: "0000000000000007",
+      });
+      await handle.sync(5_000);
+      await waitFor(
+        () =>
+          Deno.stat(bridgeVerificationPath(paths)).then(
+            () => true,
+            () => false,
+          ),
+        "the broken-lineage verdict to be written",
+        { timeoutMs: 5_000 },
+      );
+      await handle.release();
     });
   },
 });

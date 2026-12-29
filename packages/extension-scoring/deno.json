@@ -7,7 +7,7 @@
     "./rubric": "./rubric/mod.ts",
     "./licensing": "./licensing/mod.ts",
     "./archive": "./archive/layout.ts",
-    "./doc-failure": "./doc_failure.ts",
+    "./documentation": "./documentation/mod.ts",
     "./secret-docs": "./secret_docs/mod.ts",
     "./dependency-audit": "./dependency_audit/mod.ts",
     "./source": "./source/imports.ts",
@@ -15,7 +15,8 @@
     "./vectors/archive-layout.json": "./vectors/archive_layout.json",
     "./vectors/secret-docs.json": "./vectors/secret_docs.json",
     "./vectors/spdx.json": "./vectors/spdx.json",
-    "./vectors/dependency-audit.json": "./vectors/dependency_audit.json"
+    "./vectors/dependency-audit.json": "./vectors/dependency_audit.json",
+    "./vectors/documentation.json": "./vectors/documentation.json"
   },
   "imports": {
     "@babel/parser": "npm:@babel/parser@^7.29.7",

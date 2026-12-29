@@ -125,6 +125,13 @@ function scheduleLines(entry: ScheduleListEntry): string[] {
         entry.source === "override" ? ` ${dim("(serve.yaml override)")}` : ""
       }`,
     );
+    lines.push(
+      `  ${cyan("Time zone:")} ${
+        entry.timezone !== undefined
+          ? safe(entry.timezone)
+          : dim("the serve host's zone")
+      }`,
+    );
   }
   if (entry.paused) {
     if (entry.reason !== undefined) {

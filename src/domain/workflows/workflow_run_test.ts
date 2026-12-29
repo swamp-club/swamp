@@ -25,6 +25,7 @@ import {
   JobRun,
   SERVER_RESTART_REASON,
   StepRun,
+  type StepRunData,
   StepSkipReasonSchema,
   STRANDED_STEP_ERROR,
   WorkflowRun,
@@ -154,6 +155,36 @@ Deno.test("StepRun round-trips skipReason through toData/fromData", () => {
   });
 });
 
+Deno.test("StepRun round-trips a guard result through toData/fromData", () => {
+  const stepRun = StepRun.pending("step1");
+  stepRun.skip({ kind: "guarded", expression: "a < 0.5", result: true });
+
+  const restored = StepRun.fromData(stepRun.toData());
+
+  assertEquals(restored.skipReason, {
+    kind: "guarded",
+    expression: "a < 0.5",
+    result: true,
+  });
+});
+
+Deno.test("StepRun.fromData strips an unknown skipReason key rather than refusing the record", () => {
+  // a newer binary may record a field this one does not know; the run must
+  // still load
+  const data = StepRun.pending("step1").toData();
+  const restored = StepRun.fromData({
+    ...data,
+    status: "skipped",
+    skipReason: {
+      kind: "guarded",
+      expression: "x",
+      future: 1,
+    } as unknown as StepRunData["skipReason"],
+  });
+
+  assertEquals(restored.skipReason, { kind: "guarded", expression: "x" });
+});
+
 Deno.test("StepRun.toData omits skipReason when none was recorded", () => {
   const stepRun = StepRun.pending("step1");
   stepRun.start();
@@ -280,6 +311,64 @@ Deno.test("JobRun.getStep finds step by name", () => {
   const jobRun = JobRun.pending("job1", ["step1", "step2"]);
   assertEquals(jobRun.getStep("step1")?.stepName, "step1");
   assertEquals(jobRun.getStep("nonexistent"), undefined);
+});
+
+Deno.test("JobRun.getStep: a record holding a name twice finds the first, and addExpandedStep adds no third", () => {
+  const second = StepRun.pending("deploy");
+  second.skip({ kind: "dependency" });
+  const data = new JobRun("main", "pending", undefined, undefined, [
+    StepRun.pending("deploy"),
+    StepRun.pending("verify"),
+    second,
+  ]).toData();
+  const jobRun = JobRun.fromData(data);
+
+  assertEquals(jobRun.getStep("deploy")!.status, "pending");
+  assert(jobRun.getStep("deploy") === jobRun.steps[0]);
+  assertEquals(jobRun.getStatus("deploy"), "pending");
+
+  jobRun.addExpandedStep("deploy");
+
+  assertEquals(jobRun.steps.map((s) => s.stepName), [
+    "deploy",
+    "verify",
+    "deploy",
+  ]);
+});
+
+Deno.test("JobRun.getStep: finds iterations and not the template once replaceExpandedSteps runs after a lookup", () => {
+  const jobRun = JobRun.pending("main", ["before", "deploy", "after"]);
+  assert(jobRun.getStep("deploy") !== undefined);
+
+  jobRun.replaceExpandedSteps("deploy", ["deploy-a", "deploy-b"]);
+
+  assertEquals(jobRun.getStep("deploy"), undefined);
+  assert(jobRun.getStep("deploy-a") === jobRun.steps[1]);
+  assert(jobRun.getStep("deploy-b") === jobRun.steps[2]);
+  assert(jobRun.getStep("after") === jobRun.steps[3]);
+});
+
+Deno.test("JobRun.getStep: finds lane records and not authored records once expandLanes runs after a lookup", () => {
+  const jobRun = JobRun.pending("patch", ["apply", "verify"]);
+  jobRun.recordFanOutPlan(plannedFanOut(), [["host-a"], ["host-b"]]);
+  assert(jobRun.getStep("apply") !== undefined);
+
+  jobRun.expandLanes(["apply[host-a]", "apply[host-b]"]);
+
+  assertEquals(jobRun.getStep("apply"), undefined);
+  assertEquals(jobRun.getStep("verify"), undefined);
+  assert(jobRun.getStep("apply[host-a]") === jobRun.steps[0]);
+  assert(jobRun.getStep("apply[host-b]") === jobRun.steps[1]);
+});
+
+Deno.test("JobRun.getStep: finds the template skipEmptyExpansion inserts after a lookup", () => {
+  const jobRun = JobRun.pending("main", ["fetch"]);
+  assertEquals(jobRun.getStep("fan"), undefined);
+
+  assertEquals(jobRun.skipEmptyExpansion("fan"), true);
+
+  assert(jobRun.getStep("fan") === jobRun.steps[1]);
+  assertEquals(jobRun.getStatus("fan"), "skipped");
 });
 
 Deno.test("JobRun.start marks job as running", () => {
@@ -935,6 +1024,19 @@ Deno.test("WorkflowRun.endAsCancelled: stores reason in tags", () => {
   run.start();
   run.endAsCancelled("user requested");
   assertEquals(run.tags.cancel_reason, "user requested");
+});
+
+Deno.test("WorkflowRun.endAsCancelled: a cancel with no reason drops the reason an earlier shutdown left", () => {
+  const run = WorkflowRun.create(createTestWorkflow());
+  run.start();
+  run.endAsCancelled("server shutdown");
+  run.interrupt("server_shutdown");
+  run.resetUnknownStepsForRecovery();
+  assertEquals(run.tags.cancel_reason, "server shutdown");
+
+  run.endAsCancelled();
+  assertEquals(run.status, "cancelled");
+  assertEquals(run.tags.cancel_reason, undefined);
 });
 
 Deno.test("WorkflowRun.endAsCancelled: no-ops on succeeded run", () => {
@@ -4927,3 +5029,398 @@ Deno.test("WorkflowRun.resetUnknownStepsForRecovery: an interruption that cut a 
 
   assertEquals(run.autoContinuation?.count, 1);
 });
+
+function twoWaitRun(): WorkflowRun {
+  return WorkflowRun.create(Workflow.create({
+    name: "woken",
+    jobs: [
+      Job.create({
+        name: "main",
+        steps: ["first", "second"].map((name) =>
+          Step.create({
+            name,
+            task: StepTask.waitForSignal(60, VERDICT_SCHEMA),
+          })
+        ),
+      }),
+    ],
+  }));
+}
+
+function wake(
+  run: WorkflowRun,
+  stepName: string,
+  chain?: { id: string; depth: number },
+  receivedAt: Date = WAIT_NOW,
+): void {
+  const step = run.getJob("main")!.getStep(stepName)!;
+  step.start();
+  const wait = SignalWait.open(VERDICT_SCHEMA, 60, WAIT_NOW);
+  step.waitForSignal(wait);
+  const outcome = acceptedOutcome(wait, { verdict: "ship" }, receivedAt);
+  assertEquals(
+    step.applyWaitOutcome({
+      ...outcome,
+      receipt: { ...outcome.receipt, ...(chain ? { chain } : {}) },
+    }),
+    true,
+  );
+}
+
+function completedAt(
+  run: WorkflowRun,
+  times: Record<string, string>,
+): WorkflowRun {
+  const data = run.toData();
+  for (const job of data.jobs) {
+    for (const step of job.steps) {
+      const at = times[step.stepName];
+      if (at !== undefined) step.completedAt = at;
+    }
+  }
+  return WorkflowRun.fromData(data);
+}
+
+const CHAIN = { id: "behavior-1:v3", depth: 2 };
+
+Deno.test("WorkflowRun.wokenChain: undefined until a signal settles a wait", () => {
+  const run = twoWaitRun();
+  assertEquals(run.wokenChain(), undefined);
+  const step = run.getJob("main")!.getStep("first")!;
+  step.start();
+  const wait = SignalWait.open(VERDICT_SCHEMA, 60, WAIT_NOW);
+  step.waitForSignal(wait);
+  assertEquals(run.wokenChain(), undefined);
+});
+
+Deno.test("WorkflowRun.wokenChain: a lifecycle signal's chain, and none after a person's", () => {
+  const lifecycle = twoWaitRun();
+  wake(lifecycle, "first", CHAIN);
+  assertEquals(lifecycle.wokenChain(), { chain: CHAIN });
+
+  const person = twoWaitRun();
+  wake(person, "first");
+  assertEquals(person.wokenChain(), {});
+});
+
+Deno.test("WorkflowRun.wokenChain: the wait settled last decides, by when it settled, not when its signal arrived", () => {
+  const run = twoWaitRun();
+  // the lifecycle signal was held before the person's arrived, and taken after
+  wake(run, "first", undefined, new Date("2026-01-01T00:00:20.000Z"));
+  wake(run, "second", CHAIN, new Date("2026-01-01T00:00:05.000Z"));
+  const later = completedAt(run, {
+    first: "2026-01-01T00:00:21.000Z",
+    second: "2026-01-01T00:00:30.000Z",
+  });
+  assertEquals(later.wokenChain(), { chain: CHAIN });
+
+  const earlier = completedAt(run, {
+    first: "2026-01-01T00:00:40.000Z",
+    second: "2026-01-01T00:00:30.000Z",
+  });
+  assertEquals(earlier.wokenChain(), {});
+});
+
+Deno.test("WorkflowRun.wokenChain: a timed-out wait after a wake leaves its chain", () => {
+  const run = twoWaitRun();
+  wake(run, "first", CHAIN);
+  const step = run.getJob("main")!.getStep("second")!;
+  step.start();
+  const wait = SignalWait.open(VERDICT_SCHEMA, 60, WAIT_NOW);
+  step.waitForSignal(wait);
+  assertEquals(
+    step.applyWaitOutcome(unsignalledOutcome(wait, "timed_out")),
+    true,
+  );
+  assertEquals(run.wokenChain(), { chain: CHAIN });
+});
+
+Deno.test("WorkflowRun.wokenChain: survives the run's stored form", () => {
+  const run = twoWaitRun();
+  wake(run, "first", CHAIN);
+  assertEquals(WorkflowRun.fromData(run.toData()).wokenChain(), {
+    chain: CHAIN,
+  });
+});
+
+Deno.test("WorkflowRun.wokenChain: a nested run carries its inherited chain, through its stored form, until a wake of its own", () => {
+  const run = twoWaitRun();
+  run.recordInheritedChain({ chain: CHAIN });
+  assertEquals(run.wokenChain(), { chain: CHAIN });
+  const stored = WorkflowRun.fromData(run.toData());
+  assertEquals(stored.wokenChain(), { chain: CHAIN });
+
+  wake(stored, "first");
+  assertEquals(stored.wokenChain(), {});
+
+  const cleared = twoWaitRun();
+  cleared.recordInheritedChain({});
+  assertEquals(WorkflowRun.fromData(cleared.toData()).wokenChain(), {});
+});
+
+Deno.test("WorkflowRun.wokenChain: a stored chain out of these limits reads as none rather than making the run unreadable", () => {
+  for (
+    const bad of [{ id: "c".repeat(300), depth: 1 }, { id: "c", depth: 0 }]
+  ) {
+    const run = twoWaitRun();
+    wake(run, "first", CHAIN);
+    const data = run.toData() as unknown as Record<string, unknown>;
+    data.inheritedChain = { chain: bad };
+    const job = (data.jobs as { steps: Record<string, unknown>[] }[])[0];
+    const wait = job.steps[0].wait as {
+      receipt: Record<string, unknown>;
+    };
+    wait.receipt.chain = bad;
+    const stored = WorkflowRun.fromData(
+      data as unknown as ReturnType<WorkflowRun["toData"]>,
+    );
+    assertEquals(stored.wokenChain(), {});
+  }
+  const unwoken = twoWaitRun().toData() as unknown as Record<string, unknown>;
+  unwoken.inheritedChain = "not-an-object";
+  assertEquals(
+    WorkflowRun.fromData(
+      unwoken as unknown as ReturnType<WorkflowRun["toData"]>,
+    ).wokenChain(),
+    undefined,
+  );
+});
+
+function settleNested(
+  run: WorkflowRun,
+  stepName: string,
+  chain?: { id: string; depth: number },
+): void {
+  const step = run.getJob("main")!.getStep(stepName)!;
+  step.start();
+  step.recordNestedWake(chain ? { chain } : {});
+  step.succeed();
+}
+
+Deno.test("WorkflowRun.latestWake: a nested child's wake recorded on a settled step counts, through the stored form", () => {
+  const lifecycle = twoWaitRun();
+  settleNested(lifecycle, "first", CHAIN);
+  assertEquals(lifecycle.latestWake(), { chain: CHAIN });
+  assertEquals(WorkflowRun.fromData(lifecycle.toData()).wokenChain(), {
+    chain: CHAIN,
+  });
+
+  const person = twoWaitRun();
+  person.recordInheritedChain({ chain: CHAIN });
+  settleNested(person, "first");
+  assertEquals(WorkflowRun.fromData(person.toData()).wokenChain(), {});
+
+  const unsettled = twoWaitRun();
+  unsettled.getJob("main")!.getStep("first")!.recordNestedWake({
+    chain: CHAIN,
+  });
+  assertEquals(unsettled.latestWake(), undefined);
+});
+
+Deno.test("WorkflowRun.latestWake: a nested wake and the run's own wait, whichever step settled last decides, the later step on a tie", () => {
+  const run = twoWaitRun();
+  settleNested(run, "first", CHAIN);
+  wake(run, "second");
+  const at = (first: string, second: string) =>
+    completedAt(run, {
+      first: `2026-01-01T00:00:${first}.000Z`,
+      second: `2026-01-01T00:00:${second}.000Z`,
+    }).wokenChain();
+  assertEquals(at("20", "10"), { chain: CHAIN });
+  assertEquals(at("20", "30"), {});
+  assertEquals(at("20", "20"), {});
+
+  const nestedLast = twoWaitRun();
+  wake(nestedLast, "first");
+  settleNested(nestedLast, "second", CHAIN);
+  assertEquals(
+    completedAt(nestedLast, {
+      first: "2026-01-01T00:00:20.000Z",
+      second: "2026-01-01T00:00:20.000Z",
+    }).wokenChain(),
+    { chain: CHAIN },
+  );
+});
+
+Deno.test("WorkflowRun.latestWake: never the chain the run inherited from its parent", () => {
+  const run = twoWaitRun();
+  run.recordInheritedChain({ chain: CHAIN });
+  assertEquals(run.latestWake(), undefined);
+  assertEquals(run.wokenChain(), { chain: CHAIN });
+});
+
+Deno.test("StepRun.resetToPending: a retried nested step forgets its child's wake", () => {
+  const run = twoWaitRun();
+  settleNested(run, "first", CHAIN);
+  const step = run.getJob("main")!.getStep("first")!;
+  step.resetToPending();
+  assertEquals(step.nestedWake, undefined);
+  assertEquals(run.latestWake(), undefined);
+});
+
+Deno.test("StepRun.fromData: a malformed nested wake reads as none, and its chain out of these limits as cleared", () => {
+  const run = twoWaitRun();
+  run.recordInheritedChain({ chain: CHAIN });
+  settleNested(run, "first", CHAIN);
+  const data = run.toData() as unknown as Record<string, unknown>;
+  const step = (data.jobs as { steps: Record<string, unknown>[] }[])[0]
+    .steps[0];
+
+  step.nestedWake = { chain: { id: "c", depth: 0 } };
+  const outOfLimits = WorkflowRun.fromData(
+    data as unknown as ReturnType<WorkflowRun["toData"]>,
+  );
+  assertEquals(outOfLimits.wokenChain(), {});
+
+  step.nestedWake = "not-an-object";
+  const malformed = WorkflowRun.fromData(
+    data as unknown as ReturnType<WorkflowRun["toData"]>,
+  );
+  assertEquals(malformed.latestWake(), undefined);
+  assertEquals(malformed.wokenChain(), { chain: CHAIN });
+});
+
+Deno.test("WorkflowRun: approval receipts survive serialization and gate reset", () => {
+  const run = WorkflowRun.create(createTestWorkflow());
+  const receipt = {
+    key: "decision-1",
+    principal: "user:alice",
+    jobName: "job1",
+    stepName: "step1",
+    suspendedAt: "2026-01-01T00:00:00.000Z",
+    decision: {
+      approved: true,
+      decidedBy: "user:alice",
+      decidedAt: "2026-01-01T00:01:00.000Z",
+    },
+  };
+  run.addApprovalReceipt(receipt);
+  run.getJob("job1")?.getStep("step1")?.resetToPending();
+  const restored = WorkflowRun.fromData(run.toData());
+  assertEquals(restored.approvalReceipts, [receipt]);
+  assertEquals(
+    restored.findApprovalReceipt(
+      "decision-1",
+      "user:alice",
+      "step1",
+      "2026-01-01T00:00:00.000Z",
+      "job1",
+    ),
+    receipt,
+  );
+  assertEquals(
+    restored.findApprovalReceipt(
+      "decision-1",
+      "user:bob",
+      "step1",
+      "2026-01-01T00:00:00.000Z",
+    ),
+    undefined,
+  );
+  assertEquals(
+    restored.findApprovalReceipt(
+      "decision-1",
+      "user:alice",
+      "step1",
+      "2026-01-02T00:00:00.000Z",
+    ),
+    undefined,
+  );
+  const read = restored.approvalReceipts;
+  read[0].decision.decidedBy = "changed";
+  assertEquals(restored.approvalReceipts, [receipt]);
+});
+
+Deno.test("WorkflowRun.findApprovalReceipt: an unnamed job cannot choose between matching receipts", () => {
+  const run = WorkflowRun.create(createTestWorkflow());
+  const base = {
+    key: "key-1",
+    principal: "user:alice",
+    stepName: "gate",
+    suspendedAt: "2026-01-01T00:00:00.000Z",
+    decision: { approved: true, decidedAt: "2026-01-01T00:01:00.000Z" },
+  };
+  run.addApprovalReceipt({ ...base, jobName: "one" });
+  run.addApprovalReceipt({ ...base, jobName: "two" });
+  assertEquals(
+    run.findApprovalReceipt(
+      base.key,
+      base.principal,
+      base.stepName,
+      base.suspendedAt,
+    ),
+    "ambiguous",
+  );
+  assertEquals(
+    run.findApprovalReceipt(
+      base.key,
+      base.principal,
+      base.stepName,
+      base.suspendedAt,
+      "two",
+    ),
+    { ...base, jobName: "two" },
+  );
+});
+
+Deno.test("WorkflowRun: the item a signal started the run for round-trips, and a run without one records none", () => {
+  const run = WorkflowRun.create(createTestWorkflow());
+  assertEquals(run.toData().signalItem, undefined);
+  run.recordSignalItem({ key: "pr-opened", scopeHash: "0a1b2c" });
+  const back = WorkflowRun.fromData(run.toData());
+  assertEquals(back.signalItem, { key: "pr-opened", scopeHash: "0a1b2c" });
+});
+
+function waitingBesideCutOff(): WorkflowRun {
+  const step = (name: string) =>
+    Step.create({ name, task: StepTask.manualApproval("ok?") });
+  const run = WorkflowRun.create(Workflow.create({
+    name: "waiting-wf",
+    jobs: [
+      Job.create({ name: "main", steps: [step("slow")] }),
+      Job.create({ name: "gate", steps: [step("approve")] }),
+    ],
+  }));
+  run.start(1, "serve-a");
+  for (const job of run.jobs) {
+    job.start();
+    job.steps[0].start();
+  }
+  run.jobs[1].steps[0].waitForApproval("ok?");
+  run.suspend();
+  run.jobs[0].steps[0].failStoppedByAbort("aborted");
+  run.jobs[0].fail();
+  return run;
+}
+
+Deno.test("WorkflowRun.holdsCutOffStep: a step the abort stopped or left running counts, one that failed by itself does not", () => {
+  const run = waitingBesideCutOff();
+  assertEquals(run.holdsCutOffStep, true);
+  const slow = run.jobs[0].steps[0];
+  slow.fail("its own error");
+  const own = run.toData();
+  own.jobs[0].steps[0].stoppedByAbort = undefined;
+  assertEquals(WorkflowRun.fromData(own).holdsCutOffStep, false);
+  own.jobs[0].steps[0].status = "running";
+  assertEquals(WorkflowRun.fromData(own).holdsCutOffStep, true);
+});
+
+for (const by of ["serve", "an operator"] as const) {
+  Deno.test(`WorkflowRun.resetUnknownStepsForRecovery: a run ${by} recovers beside its own wait is suspended as before it was cut off`, () => {
+    const run = waitingBesideCutOff();
+    run.interrupt("server_shutdown");
+    assertEquals(run.unknownSteps(), ["slow"]);
+    assertEquals(run.holdsOwnWait, true);
+
+    run.resetUnknownStepsForRecovery(
+      by === "serve" ? { holder: "serve:a", at: new Date() } : undefined,
+    );
+
+    const stored = WorkflowRun.fromData(run.toData());
+    assertEquals(stored.status, "suspended");
+    assertEquals(stored.jobs[0].steps[0].status, "pending");
+    assertEquals(stored.jobs[1].steps[0].status, "waiting_approval");
+    assertEquals(stored.awaitsResumeAfterRecovery, false);
+    assertEquals(stored.awaitsAutomaticContinuation, false);
+  });
+}

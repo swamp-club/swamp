@@ -53,6 +53,7 @@ import {
 } from "../src/serve/host_root_workspaces.ts";
 import { hostWorkspaceStore } from "../src/serve/host/workspace_registration.ts";
 import { resetRateLimitState } from "../src/serve/rate_limiter.ts";
+import { createRootTransport } from "../src/serve/root_transport.ts";
 import { createSignInCodeRedeemClient } from "../src/serve/sign_in_code_redeem_client.ts";
 import { handleSignInCodeRedeem } from "../src/serve/sign_in_code_redeem_handler.ts";
 import { createTokenAdmissionChecker } from "../src/serve/token_admission.ts";
@@ -240,25 +241,28 @@ async function withHost(fn: (host: Host) => Promise<void>): Promise<void> {
             const target = exchangeTarget(
               HOST_ADDRESS,
               `${HOST_ADDRESS}/w/${name}`,
+              undefined,
             )!;
             const redeemer = createSignInCodeRedeemClient({
-              ...target,
-              // the host's router at the root's public address
-              fetch: async (input, init) => {
-                const response = await handleSignInCodeRedeem(
-                  new Request(input, init),
-                  { codes, sourceIp: "127.0.0.1" },
-                );
-                const reply = response ?? new Response(null, { status: 404 });
-                const text = await reply.text();
-                received.redeemReplies.push(
-                  JSON.stringify([...reply.headers]) + text,
-                );
-                return new Response(text, {
-                  status: reply.status,
-                  headers: reply.headers,
-                });
-              },
+              workspace: target.workspace,
+              transport: createRootTransport(target, {
+                // the host's router at the root's public address
+                fetch: async (input, init) => {
+                  const response = await handleSignInCodeRedeem(
+                    new Request(input, init),
+                    { codes, sourceIp: "127.0.0.1" },
+                  );
+                  const reply = response ?? new Response(null, { status: 404 });
+                  const text = await reply.text();
+                  received.redeemReplies.push(
+                    JSON.stringify([...reply.headers]) + text,
+                  );
+                  return new Response(text, {
+                    status: reply.status,
+                    headers: reply.headers,
+                  });
+                },
+              }),
             });
             return {
               received,
@@ -482,7 +486,11 @@ Deno.test("serve workspace sign-in: a principal the workspace's lists do not adm
 });
 
 Deno.test("serve workspace sign-in: a serve given no root address answers the exchange as not offered, and /auth/info does not offer it", async () => {
-  const none = exchangeTarget(undefined, `${HOST_ADDRESS}/w/edge-dns`);
+  const none = exchangeTarget(
+    undefined,
+    `${HOST_ADDRESS}/w/edge-dns`,
+    undefined,
+  );
   const response = await handleAuthExchange(
     new Request(WORKSPACE_EXCHANGE_URL, {
       method: "POST",
@@ -500,7 +508,11 @@ Deno.test("serve workspace sign-in: a serve given no root address answers the ex
     mode: "oauth",
     verificationBaseUri: "https://club.example",
   });
-  const given = exchangeTarget(HOST_ADDRESS, `${HOST_ADDRESS}/w/edge-dns`);
+  const given = exchangeTarget(
+    HOST_ADDRESS,
+    `${HOST_ADDRESS}/w/edge-dns`,
+    undefined,
+  );
   assertEquals(
     authInfoBody(config, exchangeOffered(given, "oauth")).exchange,
     true,

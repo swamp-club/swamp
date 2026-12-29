@@ -19,6 +19,7 @@
 
 import { assertEquals } from "@std/assert";
 import {
+  callsFreeFunction,
   expressionReferences,
   freeRoots,
   inputNamesRead,
@@ -168,7 +169,12 @@ Deno.test("typeChecksAsConstant: rejects calls the evaluator does not have", () 
     assertEquals(typeChecksAsConstant(cel), true, cel);
   }
   for (
-    const cel of ["now()", "lookup('env', 'HOME')", "literal(123)", "'a'.foo()"]
+    const cel of [
+      "today()",
+      "lookup('env', 'HOME')",
+      "literal(123)",
+      "'a'.foo()",
+    ]
   ) {
     assertEquals(typeChecksAsConstant(cel), false, cel);
   }
@@ -200,4 +206,65 @@ Deno.test("literalCallTexts: undefined for text nested too deeply to walk", () =
   const deep = "-".repeat(20000) + "literal('x')";
   const texts = literalCallTexts(deep);
   assertEquals(texts === undefined || texts.length === 1, true);
+});
+
+Deno.test("typeChecksAsConstant: accepts the clock and its format overloads", () => {
+  for (
+    const cel of [
+      "now()",
+      "now().format('%F')",
+      "now().format('%F', 'Asia/Tokyo')",
+      "(now() - duration('72h')).format('%Y-%m-%d')",
+    ]
+  ) {
+    assertEquals(typeChecksAsConstant(cel), true, cel);
+  }
+  for (const cel of ["now(1)", "now().format(1)", "now().format()"]) {
+    assertEquals(typeChecksAsConstant(cel), false, cel);
+  }
+});
+
+Deno.test("callsFreeFunction: finds a free call anywhere in the tree", () => {
+  for (
+    const cel of [
+      "now()",
+      "now().format('%F')",
+      "(now() - duration('72h')).format('%F')",
+      "inputs.prefix + now().format('%F')",
+      "inputs.on ? now() : timestamp('2026-01-01T00:00:00Z')",
+      "[1, 2].map(x, now())",
+      "{'since': now()}",
+      "{'k': [now()]}",
+      "string(now())",
+      "!(now() > timestamp(inputs.t))",
+      "inputs.?a.orValue(now())",
+      "cel.bind(t, now(), t.format('%F'))",
+    ]
+  ) {
+    assertEquals(callsFreeFunction(cel, "now"), true, cel);
+  }
+});
+
+Deno.test("callsFreeFunction: a receiver call, an identifier or string text is not a free call", () => {
+  for (
+    const cel of [
+      "inputs.now()",
+      "data.now()",
+      "inputs.now",
+      "now",
+      "'now()'",
+      "\"now() - duration('1h')\"",
+      "r'now()'",
+      "literal('${{ now() }}')",
+      "timestamp('2026-01-01T00:00:00Z').format('%F')",
+      "knownow()",
+    ]
+  ) {
+    assertEquals(callsFreeFunction(cel, "now"), false, cel);
+  }
+});
+
+Deno.test("callsFreeFunction: text that does not parse is undefined", () => {
+  assertEquals(callsFreeFunction("now(", "now"), undefined);
+  assertEquals(callsFreeFunction("now() +", "now"), undefined);
 });

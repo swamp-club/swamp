@@ -26,9 +26,10 @@ import {
   assertThrows,
 } from "@std/assert";
 import { ensureDir } from "@std/fs";
-import { dirname, join } from "@std/path";
+import { basename, dirname, join } from "@std/path";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { z } from "zod";
+import { createAutoDefinitionLock } from "./auto_definition_lock.ts";
 import { YamlDefinitionRepository } from "./yaml_definition_repository.ts";
 import {
   DefinitionIdIndex,
@@ -107,6 +108,33 @@ Deno.test("YamlDefinitionRepository.save and findById roundtrip", async () => {
     assertNotEquals(loaded, null);
     assertEquals(loaded!.id, definition.id);
     assertEquals(loaded!.name, definition.name);
+  });
+});
+
+Deno.test("YamlDefinitionRepository: findById, findByName and findAll take the type as a string in any spelling", async () => {
+  await withTempDir(async (dir) => {
+    const writer = new YamlDefinitionRepository(dir);
+    const definition = createTestDefinition("test-def");
+    await writer.save(testType, definition);
+
+    for (const type of ["test/example", "Test::Example"]) {
+      const repo = new YamlDefinitionRepository(dir);
+      assertEquals(
+        (await repo.findById(type, definition.id))?.name,
+        "test-def",
+      );
+      assertEquals(
+        (await repo.findByName(type, "test-def"))?.id,
+        definition.id,
+      );
+      assertEquals((await repo.findAll(type)).map((d) => d.id), [
+        definition.id,
+      ]);
+    }
+    const repo = new YamlDefinitionRepository(dir);
+    assertEquals(await repo.findById("test/other", definition.id), null);
+    assertEquals(await repo.findByName("test/other", "test-def"), null);
+    assertEquals(await repo.findAll("test/other"), []);
   });
 });
 
@@ -593,6 +621,222 @@ Deno.test("YamlDefinitionRepository.findByNameGlobal finds definition in seconda
   });
 });
 
+Deno.test("YamlDefinitionRepository.saveCreated writes a new definition to the auto-definitions directory, and a later save keeps it there", async () => {
+  await withTempDir(async (dir) => {
+    const primaryDir = join(dir, "models");
+    const secondaryDir = join(dir, ".swamp", "auto-definitions");
+    const repo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      primaryDir,
+      secondaryDir,
+    );
+    const def = createTestDefinition("created-by-a-run");
+    await repo.saveCreated(testType, def);
+
+    const autoPath = join(
+      secondaryDir,
+      testType.toDirectoryPath(),
+      "created-by-a-run.yaml",
+    );
+    const modelsDir = join(primaryDir, testType.toDirectoryPath());
+    await Deno.stat(autoPath);
+    await assertRejects(() => Deno.stat(modelsDir), Deno.errors.NotFound);
+    const found = await repo.findByNameGlobal("created-by-a-run");
+    assertEquals(found?.definition.id, def.id);
+
+    def.setGlobalArgument("key", "changed");
+    await repo.save(testType, def);
+    const reread = parseYaml(await Deno.readTextFile(autoPath)) as {
+      globalArguments: Record<string, unknown>;
+    };
+    assertEquals(reread.globalArguments.key, "changed");
+    await assertRejects(() => Deno.stat(modelsDir), Deno.errors.NotFound);
+  });
+});
+
+Deno.test("YamlDefinitionRepository.saveCreated stores a name that is not filename-safe under its id in the auto-definitions directory", async () => {
+  await withTempDir(async (dir) => {
+    const secondaryDir = join(dir, ".swamp", "auto-definitions");
+    const repo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      join(dir, "models"),
+      secondaryDir,
+    );
+    const def = createTestDefinition("@acme/item-1");
+    await repo.saveCreated(testType, def);
+
+    await Deno.stat(
+      join(secondaryDir, testType.toDirectoryPath(), `${def.id}.yaml`),
+    );
+    await assertRejects(
+      () => Deno.stat(join(dir, "models")),
+      Deno.errors.NotFound,
+    );
+    const found = await repo.findByNameGlobal("@acme/item-1");
+    assertEquals(found?.definition.id, def.id);
+  });
+});
+
+Deno.test("YamlDefinitionRepository.saveCreated with no auto-definitions directory writes to its own directory", async () => {
+  await withTempDir(async (dir) => {
+    const baseDir = join(dir, ".swamp", "auto-definitions");
+    const repo = new YamlDefinitionRepository(dir, undefined, baseDir, false);
+    const def = createTestDefinition("only-dir");
+    await repo.saveCreated(testType, def);
+
+    await Deno.stat(join(baseDir, testType.toDirectoryPath(), "only-dir.yaml"));
+    assertEquals(
+      (await repo.findByNameGlobal("only-dir"))?.definition.id,
+      def.id,
+    );
+  });
+});
+
+Deno.test("YamlDefinitionRepository.findAllIncludingAutoGlobal lists primary definitions first and marks auto-definitions", async () => {
+  await withTempDir(async (dir) => {
+    const primaryDir = join(dir, "models");
+    const secondaryDir = join(dir, ".swamp", "auto-definitions");
+    const repo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      primaryDir,
+      secondaryDir,
+    );
+    const secondaryRepo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      secondaryDir,
+      false,
+    );
+    await secondaryRepo.save(testType, createTestDefinition("made-by-a-run"));
+    await repo.save(testType, createTestDefinition("written-by-hand"));
+
+    const all = await repo.findAllIncludingAutoGlobal();
+    assertEquals(
+      all.map((entry) => [entry.definition.name, entry.auto ?? false]),
+      [["written-by-hand", false], ["made-by-a-run", true]],
+    );
+  });
+});
+
+function autoListingRepos(dir: string) {
+  const secondaryDir = join(dir, ".swamp", "auto-definitions");
+  return {
+    secondaryDir,
+    repo: new YamlDefinitionRepository(
+      dir,
+      undefined,
+      join(dir, "models"),
+      secondaryDir,
+    ),
+    autoRepo: new YamlDefinitionRepository(
+      dir,
+      undefined,
+      secondaryDir,
+      false,
+    ),
+  };
+}
+
+Deno.test("YamlDefinitionRepository.findAllIncludingAuto lists the type's primary definitions, then the auto-definitions none of them shadows by id or name", async () => {
+  await withTempDir(async (dir) => {
+    const { repo, autoRepo } = autoListingRepos(dir);
+    const primary = createTestDefinition("written-by-hand");
+    await repo.save(testType, primary);
+    const auto = createTestDefinition("made-by-a-run");
+    await autoRepo.save(testType, auto);
+    await autoRepo.save(testType, createTestDefinition("written-by-hand"));
+    const sameId = Definition.fromData({
+      ...primary.toData(),
+      name: "copied-with-its-id",
+    });
+    await autoRepo.save(testType, sameId);
+    await autoRepo.save(
+      ModelType.create("test/other"),
+      createTestDefinition("another-type"),
+    );
+
+    const listed = await repo.findAllIncludingAuto(testType);
+    assertEquals(listed.map((d) => [d.name, d.id]), [
+      ["written-by-hand", primary.id],
+      ["made-by-a-run", auto.id],
+    ]);
+    assertEquals(
+      (await repo.findById(testType, primary.id as DefinitionId))?.name,
+      "written-by-hand",
+    );
+  });
+});
+
+Deno.test("YamlDefinitionRepository.findAllIncludingAuto lists an id several auto-definitions declare once, as findById answers it", async () => {
+  await withTempDir(async (dir) => {
+    const { repo, autoRepo, secondaryDir } = autoListingRepos(dir);
+    // sorts ahead of the id-named copy, which findById reads first
+    const original = createTestDefinition("000-original");
+    await autoRepo.save(testType, original);
+    await Deno.writeTextFile(
+      join(secondaryDir, testType.toDirectoryPath(), `${original.id}.yaml`),
+      toCleanYaml({ ...original.toData(), name: "copy" }),
+    );
+
+    const listed = await repo.findAllIncludingAuto(testType);
+    const answered = await repo.findById(
+      testType,
+      original.id as DefinitionId,
+    );
+    assertEquals(answered?.name, "copy");
+    assertEquals(listed.map((d) => d.name), ["copy"]);
+  });
+});
+
+Deno.test({
+  name:
+    "YamlDefinitionRepository.findAllIncludingAuto reads no auto-definition through a symlink",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withTempDir(async (dir) => {
+      const { repo, secondaryDir } = autoListingRepos(dir);
+      const outside = join(dir, "outside.yaml");
+      await Deno.writeTextFile(
+        outside,
+        toCleanYaml(createTestDefinition("linked").toData()),
+      );
+      const typeDir = join(secondaryDir, testType.toDirectoryPath());
+      await ensureDir(typeDir);
+      await Deno.symlink(outside, join(typeDir, "linked.yaml"), {
+        type: "file",
+      });
+
+      assertEquals(await repo.findAllIncludingAuto(testType), []);
+    });
+  },
+});
+
+Deno.test("YamlDefinitionRepository.findAllIncludingAuto scans the auto-definitions as a definition_scan of its own with its counts", async () => {
+  await withTempDir(async (dir) => {
+    const { repo, autoRepo } = autoListingRepos(dir);
+    await repo.save(testType, createTestDefinition("written-by-hand"));
+    await autoRepo.save(testType, createTestDefinition("made-by-a-run"));
+    await autoRepo.save(testType, createTestDefinition("made-by-another"));
+    await withObservedSpans(async (spans) => {
+      await withDiagnosticArea(
+        "enrollment",
+        () => repo.findAllIncludingAuto(testType),
+      );
+      assertEquals(
+        diagnosticPhases(spans, "definition_scan").map((s) => [
+          s.attributes["swamp.diagnostic.scan_root"],
+          s.attributes["swamp.diagnostic.scan_strategy"],
+          s.attributes["swamp.diagnostic.definitions"],
+        ]),
+        [["primary", "full_listing", 1], ["auto", "full_listing", 2]],
+      );
+    });
+  });
+});
+
 Deno.test("YamlDefinitionRepository.findByNameGlobal prefers primary over secondary", async () => {
   await withTempDir(async (dir) => {
     const primaryDir = join(dir, "models");
@@ -955,6 +1199,17 @@ Deno.test("YamlDefinitionRepository.findByName fast path works for name-based fi
   });
 });
 
+// rotation authorizes by name, so a case variant must never resolve
+Deno.test("YamlDefinitionRepository.findByName does not match a case variant of the name", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlDefinitionRepository(dir);
+    await repo.save(testType, createTestDefinition("prod-01"));
+
+    assertEquals(await repo.findByName(testType, "PROD-01"), null);
+    assertNotEquals(await repo.findByName(testType, "prod-01"), null);
+  });
+});
+
 Deno.test("YamlDefinitionRepository.findByName falls through when file name diverges from content name", async () => {
   await withTempDir(async (dir) => {
     const repo = new YamlDefinitionRepository(dir);
@@ -1118,6 +1373,32 @@ Deno.test("YamlDefinitionRepository.save: skips write when data is unchanged", a
 
     const loaded = await repo.findById(testType, definition.id);
     assertEquals(loaded!.name, "unchanged-def");
+  });
+});
+
+Deno.test("YamlDefinitionRepository.save: a rename repeated after it was cut off removes the old name's file, and an unchanged save alone never does (swamp-club#6580)", async () => {
+  await withTempDir(async (dir) => {
+    const old = createTestDefinition("cut-old");
+    const renamed = Definition.fromData({ ...old.toData(), name: "cut-new" });
+    await new YamlDefinitionRepository(dir).save(testType, old);
+    const typeDir = join(dir, "models", testType.toDirectoryPath());
+    const oldPath = join(typeDir, "cut-old.yaml");
+    const before = await Deno.readTextFile(oldPath);
+    await new YamlDefinitionRepository(dir).save(testType, renamed);
+    await Deno.writeTextFile(oldPath, before);
+
+    const names = async () =>
+      (await Array.fromAsync(Deno.readDir(typeDir))).map(({ name }) => name)
+        .sort();
+    const repo = new YamlDefinitionRepository(dir);
+    await repo.findByNameGlobal("cut-old");
+    await repo.save(testType, renamed);
+    assertEquals(await names(), ["cut-new.yaml", "cut-old.yaml"]);
+
+    await new YamlDefinitionRepository(dir).save(testType, renamed, {
+      renamedFrom: "cut-old",
+    });
+    assertEquals(await names(), ["cut-new.yaml"]);
   });
 });
 
@@ -3844,9 +4125,9 @@ function idIndexedRepository(
   const index = new DefinitionIdIndex(repo);
   const calls = { lookups: 0 };
   repo.useIdIndex({
-    findAllById: (id) => {
+    findAllById: (id, signal, options) => {
       calls.lookups++;
-      return index.findAllById(id);
+      return index.findAllById(id, signal, options);
     },
   });
   return { repo, calls, autoDir, primaryDir: join(dir, "models") };
@@ -3892,7 +4173,13 @@ Deno.test("YamlDefinitionRepository.findById: with an id index attached, an auto
       join(autoDir, testType.toDirectoryPath(), "run-3.yaml"),
     );
 
-    // without an index the lookup reads the directory until it finds the id
+    // without an index the lookup reads the directory until it finds the id,
+    // so look for the file listed last, whatever order the filesystem lists in
+    let last = "";
+    for await (
+      const entry of Deno.readDir(join(autoDir, testType.toDirectoryPath()))
+    ) last = basename(entry.name, ".yaml");
+    const lastId = ids[Number(last.replace("run-", ""))];
     const scanning = new YamlDefinitionRepository(
       dir,
       undefined,
@@ -3900,7 +4187,7 @@ Deno.test("YamlDefinitionRepository.findById: with an id index attached, an auto
       autoDir,
     );
     const scanned = await filesRead(async () => {
-      assertEquals((await scanning.findById(testType, ids[3]))?.name, "run-3");
+      assertEquals((await scanning.findById(testType, lastId))?.name, last);
     });
     assert(scanned > 1, `scan read ${scanned} files`);
   });
@@ -4757,4 +5044,273 @@ Deno.test("YamlDefinitionRepository.primeNameHints: skips a file with an invalid
     });
     assertEquals(counts.primaryWalks, undefined);
   });
+});
+
+Deno.test("YamlDefinitionRepository.observeSaves: the observer gets the path each save wrote, noteSaved forwards another repository's saves, and a second observer is refused", async () => {
+  await withTempDir(async (dir) => {
+    const autoDir = join(dir, ".swamp", "auto-definitions");
+    const main = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      undefined,
+      autoDir,
+    );
+    const noted: string[] = [];
+    main.observeSaves((path) => {
+      noted.push(path);
+      return Promise.resolve();
+    });
+    assertThrows(() => main.observeSaves(() => Promise.resolve()));
+
+    const autoRepo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      autoDir,
+      false,
+    );
+    autoRepo.observeSaves((path) => main.noteSaved(path));
+    const definition = Definition.create({ name: "saved-one" });
+    await autoRepo.save(testType, definition);
+    assertEquals(noted.length, 1);
+    assertPathEquals(
+      noted[0],
+      join(autoDir, testType.toDirectoryPath(), "saved-one.yaml"),
+    );
+  });
+});
+
+Deno.test("YamlDefinitionRepository.isAutoDefinition: with a name index attached, answers as the walk does", async () => {
+  await withTempDir(async (dir) => {
+    const primaryDir = join(dir, "models");
+    const secondaryDir = join(dir, ".swamp", "auto-definitions");
+    const primaryRepo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      primaryDir,
+      false,
+    );
+    const secondaryRepo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      secondaryDir,
+      false,
+    );
+    const otherType = ModelType.create("test/other");
+    const authored = createTestDefinition("authored");
+    const auto = createTestDefinition("auto");
+    const primaryBoth = createTestDefinition("both");
+    const autoBoth = createTestDefinition("both");
+    const firstTwin = createTestDefinition("twin");
+    const secondTwin = createTestDefinition("twin");
+    await primaryRepo.save(testType, authored);
+    await secondaryRepo.save(testType, auto);
+    await primaryRepo.save(testType, primaryBoth);
+    await secondaryRepo.save(testType, autoBoth);
+    await primaryRepo.save(testType, firstTwin);
+    await primaryRepo.save(otherType, secondTwin);
+    const { repo, calls } = indexedRepository(dir);
+
+    assertEquals(await repo.isAutoDefinition(authored, testType), false);
+    assertEquals(await repo.isAutoDefinition(auto, testType), true);
+    assertEquals(await repo.isAutoDefinition(primaryBoth, testType), false);
+    assertEquals(await repo.isAutoDefinition(autoBoth, testType), true);
+    assertEquals(await repo.isAutoDefinition(firstTwin, testType), false);
+    assertEquals(await repo.isAutoDefinition(secondTwin, otherType), false);
+    assert(calls.lookups > 0);
+  });
+});
+
+Deno.test("YamlDefinitionRepository.isAutoDefinition: with a name index attached, an auto-definition is told apart without walking models/", async () => {
+  await withTempDir(async (dir) => {
+    await writeNumberedDefinitions(dir, 12);
+    const auto = createTestDefinition("zz-auto");
+    await new YamlDefinitionRepository(
+      dir,
+      undefined,
+      join(dir, ".swamp", "auto-definitions"),
+      false,
+    ).save(testType, auto);
+    const walked = new YamlDefinitionRepository(dir);
+    const { repo } = indexedRepository(dir);
+    await repo.findByNameGlobalFromIndex("def-00");
+
+    const viaWalk = await lookupTally(async () => {
+      assertEquals(await walked.isAutoDefinition(auto, testType), true);
+    });
+    const viaIndex = await lookupTally(async () => {
+      assertEquals(await repo.isAutoDefinition(auto, testType), true);
+    });
+
+    assert((viaWalk.filesRead ?? 0) >= 12);
+    assert((viaIndex.filesRead ?? 0) <= 1);
+  });
+});
+
+Deno.test("YamlDefinitionRepository.isAutoDefinition: inside a diagnostic area, a check through the name index is a definition_lookup phase, and a primary hint answers the next one without a phase", async () => {
+  await withTempDir(async (dir) => {
+    const primary = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      join(dir, "models"),
+      false,
+    );
+    const auto = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      join(dir, ".swamp", "auto-definitions"),
+      false,
+    );
+    const authored = createTestDefinition("authored");
+    const generated = createTestDefinition("generated");
+    await primary.save(testType, authored);
+    await auto.save(testType, generated);
+    const unsaved = createTestDefinition("unsaved");
+    const { repo } = indexedRepository(dir);
+
+    await withObservedSpans(async (spans) => {
+      await withDiagnosticArea("enrollment", async () => {
+        assertEquals(await repo.isAutoDefinition(authored, testType), false);
+        assertEquals(await repo.isAutoDefinition(generated, testType), true);
+        assertEquals(await repo.isAutoDefinition(unsaved, testType), true);
+        assertEquals(await repo.isAutoDefinition(authored, testType), false);
+      });
+      const lookups = diagnosticPhases(spans, "definition_lookup");
+      assertEquals(
+        lookups.map((p) => [
+          p.attributes["swamp.diagnostic.lookup_method"],
+          p.attributes["swamp.diagnostic.hit"],
+          p.attributes["swamp.diagnostic.source"],
+        ]),
+        [
+          ["global_index", true, "primary"],
+          ["global_index", true, "auto"],
+          ["global_index", false, "none"],
+        ],
+      );
+      const scans = diagnosticPhases(spans, "definition_scan");
+      assertEquals(scans.length, 3);
+      for (const [i, scan] of scans.entries()) {
+        assert(isChildOf(scan, lookups[i]));
+      }
+    });
+  });
+});
+
+Deno.test("YamlDefinitionRepository.withCreateLock: holds the lock a direct run creates the name under, and no other name's", async () => {
+  await withTempDir(async (dir) => {
+    const autoDir = join(dir, ".swamp", "auto-definitions");
+    const repo = new YamlDefinitionRepository(dir);
+    const take = async (name: string) => {
+      const lock = createAutoDefinitionLock(autoDir, name);
+      const taken = await lock.tryAcquire();
+      if (taken) await lock.release();
+      return taken;
+    };
+    const during = await repo.withCreateLock(
+      "@acme/one",
+      async () => [await take("@acme/one"), await take("@acme/two")],
+    );
+    assertEquals(during, [false, true]);
+    assertEquals(await take("@acme/one"), true);
+  });
+});
+
+Deno.test("YamlDefinitionRepository: an empty definition file is warned about by every listing, not by a search for an id it lacks", async () => {
+  await withTempDir(async (dir) => {
+    const { primaryDir, repo } = snapshotFixture(dir);
+    const typeDir = join(primaryDir, testType.toDirectoryPath());
+    await writeAt(join(typeDir, "zero.yaml"), "");
+    await writeAt(join(typeDir, "comments.yaml"), "# only this\n");
+    const listings: [string, () => Promise<unknown>][] = [
+      ["findAll", () => repo().findAll(testType)],
+      ["findAllGlobal", () => repo().findAllGlobal()],
+      ["findByNameGlobal", () => repo().findByNameGlobal("absent")],
+      ["snapshotById", () => repo().snapshotById()],
+    ];
+    for (const [name, list] of listings) {
+      const warnings = await captureUnreadableWarnings(async () => {
+        await list();
+      }, ["definition-repo"]);
+      assertEquals(warnings.length, 2, name);
+      for (const file of ["comments.yaml", "zero.yaml"]) {
+        assert(
+          warnings.some((w) => w.includes("empty") && w.includes(file)),
+          `${name} ${file}`,
+        );
+      }
+    }
+  });
+});
+
+Deno.test("YamlDefinitionRepository: an empty auto-definition is not warned about by a search for an id it lacks", async () => {
+  await withTempDir(async (dir) => {
+    const { secondaryDir, repo } = snapshotFixture(dir);
+    await writeAt(
+      join(secondaryDir, testType.toDirectoryPath(), "zero.yaml"),
+      "",
+    );
+    const warnings = await captureUnreadableWarnings(async () => {
+      await repo().findById(testType, crypto.randomUUID() as DefinitionId);
+    }, ["definition-repo"]);
+    assertEquals(warnings, []);
+  });
+});
+
+Deno.test("YamlDefinitionRepository.findUnreadableDefinitions: lists what snapshotById could not read, without warning again", async () => {
+  await withTempDir(async (dir) => {
+    const fixture = snapshotFixture(dir);
+    const { primaryDir, secondaryDir } = fixture;
+    const t = testType.toDirectoryPath();
+    const lost = join(secondaryDir, t, "lost.yaml");
+    await writeAt(
+      join(primaryDir, t, "good.yaml"),
+      plainDefinitionYaml(crypto.randomUUID(), "good"),
+    );
+    await writeAt(join(primaryDir, t, "zero.yaml"), "");
+    await writeAt(join(secondaryDir, t, "broken.yaml"), "name: [open\n");
+    const repo = new YamlDefinitionRepository(
+      fixture.repoDir,
+      undefined,
+      primaryDir,
+      secondaryDir,
+      undefined,
+      fakeUnreadableLookup([lost]).lookup,
+    );
+    const expected = [
+      {
+        path: join(primaryDir, t, "zero.yaml"),
+        root: primaryDir,
+        reason: "empty" as const,
+      },
+      {
+        path: join(secondaryDir, t, "broken.yaml"),
+        root: secondaryDir,
+        reason: "broken" as const,
+      },
+      { path: lost, root: secondaryDir, reason: "not_materialised" as const },
+    ];
+    assertEquals((await repo.snapshotById()).unreadable, expected);
+    const warnings = await captureUnreadableWarnings(async () => {
+      assertEquals(await repo.findUnreadableDefinitions(), expected);
+    }, ["definition-repo"]);
+    assertEquals(warnings, []);
+  });
+});
+
+Deno.test({
+  name:
+    "YamlDefinitionRepository.findUnreadableDefinitions: a symlink without a target is listed",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withTempDir(async (dir) => {
+      const { primaryDir, repo } = snapshotFixture(dir);
+      const typeDir = join(primaryDir, testType.toDirectoryPath());
+      await ensureDir(typeDir);
+      const link = join(typeDir, "linked.yaml");
+      await Deno.symlink(join(typeDir, "gone.yml"), link, { type: "file" });
+      assertEquals(await repo().findUnreadableDefinitions(), [
+        { path: link, root: primaryDir, reason: "broken" },
+      ]);
+    });
+  },
 });

@@ -20,7 +20,15 @@
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import fc from "fast-check";
-import { extractContentMetadata } from "./extension_content_extractor.ts";
+import {
+  extractContentMetadata,
+  readMethodListing,
+} from "./extension_content_extractor.ts";
+import {
+  argumentSchemas,
+  detectSecretDocs,
+  namesSecretValue,
+} from "@swamp-club/extension-scoring/secret-docs";
 
 const identifierArb = fc.stringMatching(/^[a-z][a-zA-Z0-9_]{0,10}$/);
 const kebabArb = fc.stringMatching(/^[a-z][a-z0-9]{0,6}(-[a-z0-9]{1,6}){1,3}$/);
@@ -38,12 +46,70 @@ const nestedArb = fc.array(
   { maxLength: 3 },
 );
 
+// shorthand needs a bare identifier key; the others accept any key
+const methodFormArb = fc.constantFrom("inline", "const", "member", "shorthand");
+
 const methodsArb = fc.uniqueArray(
-  fc.record({ key: methodKeyArb, nested: nestedArb }),
+  fc.record({ key: methodKeyArb, nested: nestedArb, form: methodFormArb }),
   { minLength: 1, maxLength: 8, selector: (m) => m.key.name },
+).map((methods) =>
+  methods.map((m) => ({
+    ...m,
+    form: m.form === "shorthand" && m.key.source !== m.key.name
+      ? "const"
+      : m.form,
+  }))
 );
 
-Deno.test("extractContentMetadata: extracted method names are exactly the top-level keys of methods", async () => {
+function methodBody(m: { key: { name: string }; nested: string[] }) {
+  return [
+    ...m.nested,
+    `      description: "method ${m.key.name}",`,
+    "      arguments: z.object({}),",
+    "      execute: () => Promise.resolve({ dataHandles: [] }),",
+  ];
+}
+
+/** uppercase prefixes keep declarations clear of generated lowercase keys */
+function methodSource(
+  m: {
+    key: { name: string; source: string };
+    nested: string[];
+    form: string;
+  },
+  index: number,
+): { prelude: string[]; entry: string[] } {
+  switch (m.form) {
+    case "const":
+      return {
+        prelude: [`const DEF_${index} = {`, ...methodBody(m), "};"],
+        entry: [`    ${m.key.source}: DEF_${index},`],
+      };
+    case "member":
+      return {
+        prelude: [
+          `const GROUP_${index} = {`,
+          "  method: {",
+          ...methodBody(m),
+          "  },",
+          "};",
+        ],
+        entry: [`    ${m.key.source}: GROUP_${index}.method,`],
+      };
+    case "shorthand":
+      return {
+        prelude: [`const ${m.key.name} = {`, ...methodBody(m), "};"],
+        entry: [`    ${m.key.name},`],
+      };
+    default:
+      return {
+        prelude: [],
+        entry: [`    ${m.key.source}: {`, ...methodBody(m), "    },"],
+      };
+  }
+}
+
+Deno.test("extractContentMetadata: extracted method names are exactly the top-level keys of methods, inline or by same-file reference", async () => {
   const tmpDir = await Deno.makeTempDir();
   try {
     const modelsDir = join(tmpDir, "models");
@@ -52,20 +118,15 @@ Deno.test("extractContentMetadata: extracted method names are exactly the top-le
 
     await fc.assert(
       fc.asyncProperty(methodsArb, async (methods) => {
+        const parts = methods.map(methodSource);
         const source = [
           'import { z } from "npm:zod@4";',
+          ...parts.flatMap((p) => p.prelude),
           "export const model = {",
           '  type: "@test/property",',
           '  version: "2026.10.01.1",',
           "  methods: {",
-          ...methods.flatMap((m) => [
-            `    ${m.key.source}: {`,
-            ...m.nested,
-            `      description: "method ${m.key.name}",`,
-            "      arguments: z.object({}),",
-            "      execute: () => Promise.resolve({ dataHandles: [] }),",
-            "    },",
-          ]),
+          ...parts.flatMap((p) => p.entry),
           "  },",
           "};",
         ].join("\n");
@@ -303,4 +364,90 @@ Deno.test("extractContentMetadata: a literal description set through describe or
   } finally {
     await Deno.remove(tmpDir, { recursive: true });
   }
+});
+
+const scoredFieldArb = fc.record({
+  name: fc.constantFrom(
+    "apiToken",
+    "password",
+    "secretKey",
+    "pin",
+    "region",
+    "size",
+  ),
+  form: fc.constantFrom(
+    "inline",
+    "const",
+    "imported",
+    "nested",
+    "spread",
+    "wrapped",
+  ),
+  sensitive: fc.boolean(),
+});
+
+Deno.test("readMethodListing: listing more arguments never changes which documented values count as secrets", () => {
+  fc.assert(
+    fc.property(
+      fc.uniqueArray(scoredFieldArb, { selector: (f) => f.name }),
+      fc.constantFrom("object", "strictObject", "looseObject"),
+      (fields, factory) => {
+        const mark = (sensitive: boolean) =>
+          sensitive ? ".meta({ sensitive: true })" : "";
+        const source = [
+          'import { Imported } from "./shared.ts";',
+          "const Plain = z.string();",
+          `const Marked = z.string()${mark(true)};`,
+          ...fields.map((f, i) =>
+            `const Group${i} = z.object({ ${f.name}: z.string()${
+              mark(f.sensitive)
+            } });`
+          ),
+          "export const model = {",
+          '  type: "@test/scored",',
+          '  version: "2026.12.24.1",',
+          `  methods: { run: { arguments: z.${factory}({`,
+          ...fields.map((f, i) => {
+            switch (f.form) {
+              case "inline":
+                return `    ${f.name}: z.string()${mark(f.sensitive)},`;
+              case "const":
+                return `    ${f.name}: ${f.sensitive ? "Marked" : "Plain"},`;
+              case "imported":
+                return `    ${f.name}: Imported,`;
+              case "wrapped":
+                return `    ${f.name}: wrap(z.string()${mark(f.sensitive)}),`;
+              case "nested":
+                return `    w${i}: wrap({ ${f.name}: z.string()${
+                  mark(f.sensitive)
+                } }),`;
+              default:
+                return `    ...Group${i}.shape,`;
+            }
+          }),
+          "  }) } },",
+          "};",
+        ].join("\n");
+        const schemas = argumentSchemas({
+          models: [{
+            globalArguments: [],
+            methods: readMethodListing(source)!.methods,
+          }],
+          vaults: [],
+          datastores: [],
+        });
+        for (const { name, form, sensitive } of fields) {
+          // only fields written inline in a z.object are scored by their schema
+          const scored = factory === "object" &&
+            (form === "inline" || form === "nested");
+          const secret = scored ? sensitive : namesSecretValue(name);
+          assertEquals(
+            detectSecretDocs(`--input ${name}=value`, "plain", schemas).length,
+            secret ? 1 : 0,
+            `${name} as ${form} in ${factory}`,
+          );
+        }
+      },
+    ),
+  );
 });

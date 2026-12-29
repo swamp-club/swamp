@@ -17,14 +17,24 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { setV3ClosingDeadline } from "./litestream/v3_replication.ts";
+import {
+  setV3ClosingDeadline,
+  setV3ReplicationForTesting,
+} from "./litestream/v3_replication.ts";
+import type { V3CopyRefresh } from "./litestream/v3_copy.ts";
+import { V3_REPLICA_ENV } from "./litestream/replica_setting.ts";
 import {
   assert,
   assertEquals,
   assertRejects,
   assertStringIncludes,
 } from "@std/assert";
-import { join } from "@std/path";
+import { join, resolve } from "@std/path";
+import {
+  alignCheckoutView,
+  CHECKOUT_VIEW_FILE,
+  ServeOwnCheckoutError,
+} from "./checkout_view.ts";
 import { createInMemoryRemote, waitFor } from "@swamp-club/swamp-testing";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
 import {
@@ -36,31 +46,51 @@ import { swampPath } from "../persistence/paths.ts";
 import {
   initializeV3Datastore,
   openV3Datastore,
+  v3CommitsDbPath,
   type V3Datastore,
 } from "./v3_datastore.ts";
+import { SqliteCommitStore } from "./sqlite_commit_store.ts";
+import { DatastoreClaimedError } from "../../domain/datastore_v3/datastore_owner.ts";
 import {
   AutoDefinitionChanges,
   recordKeyOf,
 } from "../../domain/datastore_v3/repository_changes.ts";
 import type { CommitLogUnitOfWork } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
 import {
+  catchUpV3AfterBehaviorLock,
+  catchUpV3AfterRunLock,
   closeV3Datastores,
   CLOSING_COMPACTION_BUDGET_MS,
   collectChunksQuietly,
   compactQuietly,
   compactRetentionQuietly,
+  drainAllV3Owed,
+  ensureV3CopyCurrent,
+  FOLLOWER_SYNC_BATCH,
   holdV3Writer,
+  hydrateV3BehaviorPartition,
+  hydrateV3RunPartitions,
+  liveWriterOfCheckout,
+  LOCK_HYDRATE_BUDGET_MS,
+  refreshV3FollowerCopy,
+  registerV3LazyCheckoutForTesting,
   SERVE_CHUNK_VERIFY_BYTES,
   SERVE_COMPACTION_TIMEOUT_MS,
+  setV3CopyRefreshForTesting,
   trackV3LineageCollectionForTesting,
   V3_RESERVED_NAMESPACE_CODE,
   v3CommandCommits,
   v3DatastoreFor,
+  v3DirectControlPlaneAt,
+  V3MaintenanceNotLeadingError,
   V3MaintenanceTimer,
   v3RepositoryFactoryConfig,
   v3RetentionHistory,
+  wholeCommandHoldForTesting,
 } from "./v3_repo_context.ts";
 import type { V3OwnerCheck } from "./v3_repo_context.ts";
+import { fakeLazyHydration } from "./lazy_hydration_test_helpers.ts";
+import { PartitionKey } from "../../domain/datastore_v3/partition_key.ts";
 import { V3_CACHE_ROOT_ESCAPE_CODE } from "./cache_root_containment.ts";
 import {
   acquireV3WriterLock,
@@ -71,6 +101,7 @@ import {
   V3WriterBusyError,
   v3WriterFence,
   v3WriterLeaseExpiresAt,
+  v3WriterLeaseHolder,
   v3WriterLockHandle,
 } from "./v3_writer_lock.ts";
 import type { ProcessIdentity } from "../../domain/datastore_v3/process_liveness.ts";
@@ -94,7 +125,12 @@ import {
   setLocalProcessForTesting,
 } from "./process_identity.ts";
 import { DEFAULT_LOCK_TTL_MS, FileLock } from "../persistence/file_lock.ts";
-import { withCapturedSpans } from "../tracing/span_test_helpers.ts";
+import {
+  findSpan,
+  isChildOf,
+  withCapturedSpans,
+} from "../tracing/span_test_helpers.ts";
+import { SpanStatusCode } from "../tracing/tracer.ts";
 import { withMockedEnv } from "../persistence/path_test_helpers.ts";
 import { LOCK_TIMEOUT_ENV_VAR } from "../../domain/datastore/datastore_config.ts";
 import {
@@ -102,6 +138,12 @@ import {
   ReadModelBusyError,
 } from "../../domain/datastore_v3/read_model.ts";
 import { readModelStateDir } from "./record_path_guard.ts";
+import { ReadModelState } from "./read_model_state.ts";
+import {
+  type DroppedCommitsRepair,
+  type DroppedTail,
+  READ_MODEL_STATE_FILE,
+} from "./sqlite_read_model.ts";
 import { READ_MODEL_LOCK_FILE } from "./sqlite_read_model.ts";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -582,6 +624,8 @@ Deno.test("v3RetentionHistory: an empty history and the 1-day bound retention co
 });
 
 Deno.test("holdV3Writer: records the writer's checkout, and closeV3Datastores removes it and releases the lock", async () => {
+  // the whole-command hold a bucket writer takes
+  using _wholeCommand = wholeCommandHoldForTesting();
   await withTempDir(async (dir) => {
     const datastorePath = join(dir, "datastore");
     await initializeV3Datastore(datastorePath, "test");
@@ -599,6 +643,8 @@ Deno.test("holdV3Writer: records the writer's checkout, and closeV3Datastores re
 });
 
 Deno.test("holdV3Writer: a TTL asked for is the lease's, and a writer asking for none keeps the default", async () => {
+  // the whole-command hold a bucket writer takes
+  using _wholeCommand = wholeCommandHoldForTesting();
   for (const ttlMs of [SERVE_WRITER_LEASE_TTL_MS, undefined]) {
     await withTempDir(async (dir) => {
       const datastorePath = join(dir, "datastore");
@@ -628,7 +674,48 @@ Deno.test("holdV3Writer: a TTL asked for is the lease's, and a writer asking for
   }
 });
 
-Deno.test("closeV3Datastores: each teardown step between stopping the feeds and closing the stores has its own span (swamp-club#4679)", async () => {
+Deno.test("holdV3Writer: serve's hold records serve on the lease, and a writer's does not", async () => {
+  // the whole-command hold a bucket writer takes
+  using _wholeCommand = wholeCommandHoldForTesting();
+  for (
+    const [ownerCheck, role] of [
+      [{ as: "serve", address: undefined }, "serve"],
+      [undefined, undefined],
+    ] as const
+  ) {
+    await withTempDir(async (dir) => {
+      const datastorePath = join(dir, "datastore");
+      await initializeV3Datastore(datastorePath, "test");
+      const config = { type: "filesystem" as const, path: datastorePath };
+      await holdV3Writer(
+        config,
+        join(dir, "repo"),
+        ownerCheck === undefined ? {} : { ownerCheck, retakeLost: true },
+      );
+      try {
+        assertEquals(
+          (await v3WriterLeaseHolder(datastorePath))?.record?.role,
+          role,
+        );
+      } finally {
+        await closeV3Datastores();
+      }
+    });
+  }
+});
+
+const CLOSE_PHASES = [
+  "feed_stop",
+  "compact",
+  "sync",
+  "retire_queued",
+  "dropped_work",
+  "dirty_names",
+  "stores",
+  "releases",
+];
+
+Deno.test("closeV3Datastores: one span carries each teardown phase's duration as an attribute, with no child span per phase", async () => {
   await withTempDir(async (dir) => {
     const datastorePath = join(dir, "datastore");
     await initializeV3Datastore(datastorePath, "test");
@@ -638,24 +725,66 @@ Deno.test("closeV3Datastores: each teardown step between stopping the feeds and 
     v3DatastoreFor(repoDir, config);
     await withCapturedSpans(async (spans) => {
       await closeV3Datastores();
-      const steps = [
-        "feed_stop",
-        "compact",
-        "sync",
-        "dropped_work",
-        "dirty_names",
-        "stores",
-        "releases",
-      ].map((step) => `swamp.datastore.v3.close.${step}`);
       assertEquals(
-        spans.map((span) => span.name).filter((name) => steps.includes(name)),
-        steps,
+        spans.filter((span) =>
+          span.name.startsWith("swamp.datastore.v3.close.")
+        ).map((span) => span.name),
+        [],
       );
+      const { attributes } = findSpan(spans, "swamp.datastore.v3.close");
+      for (const phase of CLOSE_PHASES) {
+        const ms = attributes[`swamp.datastore.v3.close.${phase}_ms`];
+        assert(typeof ms === "number" && ms >= 0, `${phase}_ms is ${ms}`);
+      }
+      assertEquals(attributes["swamp.datastore.v3.close.datastores"], 1);
+      // the writer's own release and its teardown section's
+      assertEquals(attributes["swamp.datastore.v3.close.releases"], 2);
+      for (
+        const name of ["syncs", "dropped_work", "retiring", "dirty_checkouts"]
+      ) {
+        assertEquals(
+          typeof attributes[`swamp.datastore.v3.close.${name}`],
+          "number",
+        );
+      }
+    });
+  });
+});
+
+Deno.test("closeV3Datastores: a close that fails marks its span an error and still records the phases it ran", async () => {
+  await withTempDir(async (dir) => {
+    const datastorePath = join(dir, "datastore");
+    await initializeV3Datastore(datastorePath, "test");
+    const config = { type: "filesystem" as const, path: datastorePath };
+    const repoDir = join(dir, "repo");
+    await holdV3Writer(config, repoDir);
+    const handle = v3DatastoreFor(repoDir, config);
+    const close = handle.close.bind(handle);
+    handle.close = async () => {
+      await close();
+      throw new Error("the store would not close");
+    };
+    await withCapturedSpans(async (spans) => {
+      await assertRejects(
+        () => closeV3Datastores(),
+        Error,
+        "the store would not close",
+      );
+      const span = findSpan(spans, "swamp.datastore.v3.close");
+      assertEquals(span.status.code, SpanStatusCode.ERROR);
+      for (const phase of CLOSE_PHASES) {
+        assertEquals(
+          typeof span.attributes[`swamp.datastore.v3.close.${phase}_ms`],
+          "number",
+        );
+      }
     });
   });
 });
 
 Deno.test("holdV3Writer: a hostname change while the writer runs still removes its own checkout record (swamp-club#3801)", async () => {
+  // the whole-command hold a bucket writer takes
+  using _wholeCommand = wholeCommandHoldForTesting();
   await withTempDir(async (dir) => {
     const datastorePath = join(dir, "datastore");
     await initializeV3Datastore(datastorePath, "test");
@@ -1069,6 +1198,8 @@ Deno.test("holdV3Writer: a live Phase 3 writer refuses the lease before commits.
 });
 
 Deno.test("v3RepositoryFactoryConfig: a writing process catches up once, not again for a later context", async () => {
+  // the whole-command hold a bucket writer takes
+  using _wholeCommand = wholeCommandHoldForTesting();
   await withTempDir(async (dir) => {
     const datastorePath = join(dir, "datastore");
     await initializeV3Datastore(datastorePath, "test");
@@ -1317,6 +1448,26 @@ Deno.test("holdV3Writer: serve's retake of a lost hold records its checkout unde
   });
 });
 
+Deno.test("holdV3Writer: a first hold's recovery records a span per step, so the window before the read model's recovery is never unattributed", async () => {
+  await withUncaughtCheckout(async ({ datastorePath, repoDir }) => {
+    await withCapturedSpans(async (spans) => {
+      await holdV3Writer(config(datastorePath), repoDir);
+      const parent = findSpan(spans, "swamp.datastore.v3.recover_and_mark");
+      for (
+        const step of ["open", "outbox", "interrupted_writer"]
+      ) {
+        assert(
+          isChildOf(
+            findSpan(spans, `swamp.datastore.v3.recover_and_mark.${step}`),
+            parent,
+          ),
+          step,
+        );
+      }
+    });
+  });
+});
+
 Deno.test("tryAcquireV3WriterLock: a read-only recovery's hold records no writer checkout", async () => {
   await withUncaughtCheckout(async ({ datastorePath }) => {
     const release = await tryAcquireV3WriterLock(datastorePath);
@@ -1330,6 +1481,8 @@ Deno.test("tryAcquireV3WriterLock: a read-only recovery's hold records no writer
 });
 
 Deno.test("holdV3Writer: a fenced command's retention pass does not join its lost hold, and its close leaves the new writer's checkout record (swamp-club#3564)", async () => {
+  // the whole-command hold a bucket writer takes
+  using _wholeCommand = wholeCommandHoldForTesting();
   await withUncaughtCheckout(async ({ dir, datastorePath, repoDir }) => {
     const sidecar = join(datastorePath, "_control", "writer.checkout.json");
     await holdV3Writer(config(datastorePath), repoDir);
@@ -1955,5 +2108,713 @@ Deno.test("closeV3Datastores: a lineage collection still running never holds the
   } finally {
     finish();
     await hanging;
+  }
+});
+
+function lazyCheckout(
+  owed = 0,
+  runPartitions: readonly string[] = [],
+): {
+  path: string;
+  lazy: ReturnType<typeof fakeLazyHydration>;
+  registration: Disposable;
+} {
+  const path = join(Deno.cwd(), `lazy-${crypto.randomUUID()}`);
+  const lazy = fakeLazyHydration({ owed });
+  return {
+    path,
+    lazy,
+    registration: registerV3LazyCheckoutForTesting(crypto.randomUUID(), {
+      path,
+      namespace: "team",
+      lazy,
+      runPartitionsOf: () => runPartitions,
+    }),
+  };
+}
+
+Deno.test("catchUpV3AfterBehaviorLock: hydrates the locked behavior's partition in the lazy checkouts of that datastore only", async () => {
+  const locked = lazyCheckout();
+  const other = lazyCheckout();
+  using _locked = locked.registration;
+  using _other = other.registration;
+  const modelId = crypto.randomUUID();
+
+  await catchUpV3AfterBehaviorLock(locked.path, "test/model", modelId);
+
+  assertEquals(locked.lazy.calls.partitions, [{
+    namespace: "team",
+    partition: PartitionKey.forModel("test/model", modelId).toString(),
+  }]);
+  assertEquals(other.lazy.calls.partitions, []);
+});
+
+Deno.test("hydrateV3BehaviorPartition and hydrateV3RunPartitions: an offline or failing hydrate never fails the lock (swamp-club#5108)", async () => {
+  const locked = lazyCheckout(1, ["run-partition"]);
+  using _locked = locked.registration;
+  locked.lazy.hydrateOwedPartition = () =>
+    Promise.reject(new Error("serve unreachable"));
+  await hydrateV3BehaviorPartition(
+    locked.path,
+    "test/model",
+    crypto.randomUUID(),
+  );
+  await hydrateV3RunPartitions(locked.path, "run-1");
+});
+
+Deno.test("hydrateV3BehaviorPartition and hydrateV3RunPartitions: a lock stops writing owed files once its budget ends, leaving the rest to their reads (swamp-club#5219)", async () => {
+  const locked = lazyCheckout(0, ["run-partition"]);
+  using _locked = locked.registration;
+  const signals: AbortSignal[] = [];
+  let release = () => {};
+  const released = new Promise<void>((resolve) => release = resolve);
+  // a partition far larger than any budget: done only when told to stop
+  locked.lazy.hydrateOwedPartition = (_namespace, _partition, signal) => {
+    signals.push(signal);
+    return new Promise<number>((resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), {
+        once: true,
+      });
+      released.then(() => resolve(0));
+    });
+  };
+  const locks = [
+    hydrateV3BehaviorPartition(
+      locked.path,
+      "test/model",
+      crypto.randomUUID(),
+      20,
+    ),
+    hydrateV3RunPartitions(locked.path, "run-1", 20),
+  ];
+  try {
+    await waitFor(
+      () => signals.length === 2 && signals.every((s) => s.aborted),
+      "both locks' budgets to end",
+      { timeoutMs: 10_000 },
+    );
+  } finally {
+    release();
+  }
+  await Promise.all(locks);
+  for (const signal of signals) {
+    assertEquals((signal.reason as DOMException).name, "TimeoutError");
+  }
+  assertEquals(
+    LOCK_HYDRATE_BUDGET_MS <= 5_000,
+    true,
+    "a short budget by default",
+  );
+});
+
+Deno.test("hydrateV3BehaviorPartition: a lock named for a behavior, not its id, hydrates nothing", async () => {
+  const locked = lazyCheckout();
+  using _locked = locked.registration;
+  await hydrateV3BehaviorPartition(locked.path, "test/model", "by-name");
+  assertEquals(locked.lazy.calls.partitions, []);
+});
+
+Deno.test("catchUpV3AfterRunLock: hydrates each of the run's partitions", async () => {
+  const locked = lazyCheckout(0, ["run/one", "run/two"]);
+  using _locked = locked.registration;
+  await catchUpV3AfterRunLock(locked.path, crypto.randomUUID());
+  assertEquals(locked.lazy.calls.partitions.map((p) => p.partition), [
+    "run/one",
+    "run/two",
+  ]);
+});
+
+Deno.test("drainAllV3Owed: drains every file the lazy checkouts owe", async () => {
+  const first = lazyCheckout(3);
+  const second = lazyCheckout(2);
+  using _first = first.registration;
+  using _second = second.registration;
+  assertEquals(await drainAllV3Owed(new AbortController().signal), {
+    hydrated: 5,
+    left: 0,
+  });
+  assertEquals(first.lazy.owedCount() + second.lazy.owedCount(), 0);
+});
+
+Deno.test("v3DatastoreFor: a checkout opened without lazy model files still drains the files it owed before (swamp-club#5108)", async () => {
+  await withTempDir(async (dir) => {
+    const datastorePath = join(dir, "datastore");
+    const repoDir = join(dir, "repo");
+    await initializeV3Datastore(datastorePath, "test");
+    const config = { type: "filesystem" as const, path: datastorePath };
+    v3DatastoreFor(repoDir, config);
+    await closeV3Datastores();
+    const statePath = join(readModelStateDir(repoDir), READ_MODEL_STATE_FILE);
+    const state = ReadModelState.open(statePath);
+    try {
+      state.oweFiles([{
+        namespace: "",
+        recordKey:
+          "data/test/model/00000000-0000-4000-8000-000000000001/x/1/raw",
+        owner: "model:test/model:00000000-0000-4000-8000-000000000001",
+        mark: 1,
+        content: { inline: btoa("x") },
+      }]);
+    } finally {
+      state.close();
+    }
+    v3DatastoreFor(repoDir, config);
+    try {
+      await drainAllV3Owed(AbortSignal.timeout(30_000));
+    } finally {
+      await closeV3Datastores();
+    }
+    const after = ReadModelState.open(statePath);
+    try {
+      assertEquals(after.owedCount(), 0);
+    } finally {
+      after.close();
+    }
+  });
+});
+
+Deno.test("ensureV3CopyCurrent: a follower's join restore that moved the read model without the lease owes the take nothing, so the take rebuilds nothing (swamp-club#5196)", async () => {
+  await withTempDir(async (dir) => {
+    const datastorePath = join(dir, "datastore");
+    await initializeV3Datastore(datastorePath, "test");
+    const config = { type: "filesystem" as const, path: datastorePath };
+    const repoDir = join(dir, "repo");
+    let next: V3CopyRefresh = {};
+    using _refresh = setV3CopyRefreshForTesting(() => Promise.resolve(next));
+    setV3ReplicationForTesting({ privateRoot: join(dir, "priv") });
+    try {
+      await withMockedEnv({
+        [V3_REPLICA_ENV]: JSON.stringify({
+          type: "file",
+          path: join(dir, "replica"),
+        }),
+      }, async () => {
+        try {
+          await ensureV3CopyCurrent(repoDir, config, "read");
+          const handle = v3DatastoreFor(repoDir, config);
+          const repairs: string[] = [];
+          handle.replayEveryCommit = () => {
+            repairs.push("replay");
+            return Promise.resolve();
+          };
+          handle.recoverInterruptedWriter = () => {
+            repairs.push("rebuild");
+            return Promise.resolve([]);
+          };
+          handle.catchUp = () => Promise.resolve();
+
+          // another serve leads, so this follower's restore cannot take the lease
+          const leader = await plantV3WriterLease(datastorePath, {
+            pid: Deno.ppid,
+          });
+          next = {
+            restored: { exactTxid: true, truncated: 0, readModelMoved: true },
+          };
+          await refreshV3FollowerCopy(repoDir, config);
+          assertEquals(repairs, ["replay"]);
+          assertEquals(holdsV3WriterLock(datastorePath), false);
+
+          // the take: the lease, then a refresh that restores nothing
+          await leader.release();
+          const release = await tryAcquireV3WriterLock(datastorePath);
+          assert(release !== undefined, "the lease is free once released");
+          try {
+            next = {};
+            await withCapturedSpans(async (spans) => {
+              await ensureV3CopyCurrent(repoDir, config, "write");
+              assertEquals(
+                spans.filter((span) =>
+                  span.name === "swamp.datastore.v3.copy.rebuild"
+                ).length,
+                0,
+              );
+            });
+            assertEquals(repairs, ["replay"]);
+          } finally {
+            await release();
+          }
+        } finally {
+          await closeV3Datastores().catch(() => {});
+        }
+      });
+    } finally {
+      setV3ReplicationForTesting(undefined);
+    }
+  });
+});
+
+function droppedTail(
+  partition: string,
+  keys: readonly string[],
+  minCursor: number,
+): DroppedTail {
+  return {
+    restoredMax: minCursor - 1,
+    copyMax: minCursor + 1,
+    partitions: [{ namespace: "", partition, keys, names: [], minCursor }],
+  };
+}
+
+Deno.test("ensureV3CopyCurrent: a restore that dropped only a tail repairs the partitions it wrote; one that moved the read model otherwise, or a repair owed without partitions, rebuilds whole (swamp-club#5196)", async () => {
+  await withTempDir(async (dir) => {
+    const datastorePath = join(dir, "datastore");
+    await initializeV3Datastore(datastorePath, "test");
+    const config = { type: "filesystem" as const, path: datastorePath };
+    const repoDir = join(dir, "repo");
+    let next: V3CopyRefresh = {};
+    using _refresh = setV3CopyRefreshForTesting(() => Promise.resolve(next));
+    setV3ReplicationForTesting({ privateRoot: join(dir, "priv") });
+    const moved = (tail?: DroppedTail): V3CopyRefresh => ({
+      restored: {
+        exactTxid: true,
+        truncated: 0,
+        readModelMoved: true,
+        ...(tail !== undefined ? { droppedTail: tail } : {}),
+      },
+    });
+    try {
+      await withMockedEnv({
+        [V3_REPLICA_ENV]: JSON.stringify({
+          type: "file",
+          path: join(dir, "replica"),
+        }),
+      }, async () => {
+        try {
+          await ensureV3CopyCurrent(repoDir, config, "read");
+          const handle = v3DatastoreFor(repoDir, config);
+          const repairs: (string | DroppedCommitsRepair)[] = [];
+          handle.replayEveryCommit = () => {
+            repairs.push("replay");
+            return Promise.resolve();
+          };
+          handle.recoverInterruptedWriter = () => {
+            repairs.push("rebuild");
+            return Promise.resolve([]);
+          };
+          handle.repairDroppedCommits = (repair) => {
+            repairs.push(repair);
+            return Promise.resolve("partitions" as const);
+          };
+          handle.catchUp = () => Promise.resolve();
+          const scopes: unknown[] = [];
+          const writeRefresh = async (refresh: V3CopyRefresh) => {
+            next = refresh;
+            await withCapturedSpans(async (spans) => {
+              await ensureV3CopyCurrent(repoDir, config, "write");
+              for (const span of spans) {
+                if (span.name !== "swamp.datastore.v3.copy.rebuild") continue;
+                scopes.push([
+                  span.attributes["swamp.datastore.v3.copy.rebuild.scope"],
+                  span.attributes["swamp.datastore.v3.copy.rebuild.partitions"],
+                ]);
+              }
+            });
+          };
+
+          const tail = droppedTail("model/a", ["k1"], 5);
+          const release = await tryAcquireV3WriterLock(datastorePath);
+          assert(release !== undefined);
+          try {
+            await writeRefresh(moved(tail));
+            await writeRefresh(moved());
+          } finally {
+            await release();
+          }
+          assertEquals(repairs, [
+            {
+              partitions: tail.partitions,
+              applied: { restoredMax: 4, copyMax: 6 },
+            },
+            "rebuild",
+          ]);
+          assertEquals(scopes, [["partitions", 1], ["full", 0]]);
+
+          // a reader's owed partitions, merged across its restores
+          repairs.length = 0;
+          scopes.length = 0;
+          const leader = await plantV3WriterLease(datastorePath, {
+            pid: Deno.ppid,
+          });
+          next = moved(droppedTail("model/a", ["k1"], 5));
+          await refreshV3FollowerCopy(repoDir, config);
+          next = moved(droppedTail("model/a", ["k2"], 3));
+          await refreshV3FollowerCopy(repoDir, config);
+          assertEquals(repairs, ["replay", "replay"]);
+          await leader.release();
+          const taken = await tryAcquireV3WriterLock(datastorePath);
+          assert(taken !== undefined);
+          try {
+            await writeRefresh({});
+          } finally {
+            await taken();
+          }
+          assertEquals(repairs, ["replay", "replay", {
+            partitions: [{
+              namespace: "",
+              partition: "model/a",
+              keys: ["k1", "k2"],
+              names: [],
+            }],
+          }]);
+          assertEquals(scopes, [["partitions", 1]]);
+
+          // a later restore that moved more than a tail clears what was owed
+          repairs.length = 0;
+          scopes.length = 0;
+          const again = await plantV3WriterLease(datastorePath, {
+            pid: Deno.ppid,
+          });
+          next = moved(droppedTail("model/a", ["k1"], 5));
+          await refreshV3FollowerCopy(repoDir, config);
+          next = moved();
+          await refreshV3FollowerCopy(repoDir, config);
+          await again.release();
+          const last = await tryAcquireV3WriterLock(datastorePath);
+          assert(last !== undefined);
+          try {
+            await writeRefresh({});
+            await writeRefresh({});
+          } finally {
+            await last();
+          }
+          assertEquals(repairs, ["replay", "replay"]);
+          assertEquals(scopes, []);
+        } finally {
+          await closeV3Datastores().catch(() => {});
+        }
+      });
+    } finally {
+      setV3ReplicationForTesting(undefined);
+    }
+  });
+});
+
+// after claim(), the faked restore lands an owner in the copy, as restoring a claimed lineage would
+async function withReplicatingCopy(
+  fn: (ctx: {
+    readonly repoDir: string;
+    readonly config: { type: "filesystem"; path: string };
+    readonly refreshes: () => number;
+    readonly claim: () => void;
+    readonly refuseRefresh: (error: Error) => void;
+  }) => Promise<void>,
+): Promise<void> {
+  await withTempDir(async (dir) => {
+    const datastorePath = join(dir, "datastore");
+    await initializeV3Datastore(datastorePath, "test");
+    const config = { type: "filesystem" as const, path: datastorePath };
+    const repoDir = join(dir, "repo");
+    let refreshes = 0;
+    let claimed = false;
+    let refusal: Error | undefined;
+    using _refresh = setV3CopyRefreshForTesting(async (_copy, options) => {
+      refreshes++;
+      // the claim check's refresh never reads a copy it could not bring current
+      if (options.mode === "read" && options.mustBeCurrent !== true) {
+        return {};
+      }
+      if (refusal !== undefined) throw refusal;
+      if (claimed) {
+        const copy = v3CommitsDbPath(datastorePath, repoDir);
+        await SqliteCommitStore.open(copy).close();
+        const db = new DatabaseSync(copy);
+        try {
+          db.exec(
+            "INSERT OR REPLACE INTO datastore_owner (id, address, claimed_at, claimed_at_cursor) VALUES (1, 'https://swamp.example.com', '2026-11-30T00:00:00.000Z', 0)",
+          );
+        } finally {
+          db.close();
+        }
+      }
+      return {};
+    });
+    setV3ReplicationForTesting({ privateRoot: join(dir, "priv") });
+    try {
+      await withMockedEnv({
+        [V3_REPLICA_ENV]: JSON.stringify({
+          type: "file",
+          path: join(dir, "replica"),
+        }),
+      }, async () => {
+        try {
+          await fn({
+            repoDir,
+            config,
+            refreshes: () => refreshes,
+            claim: () => {
+              claimed = true;
+            },
+            refuseRefresh: (error) => {
+              refusal = error;
+            },
+          });
+        } finally {
+          await closeV3Datastores().catch(() => {});
+        }
+      });
+    } finally {
+      setV3ReplicationForTesting(undefined);
+    }
+  });
+}
+
+Deno.test("v3DirectControlPlaneAt: on a replicating datastore a store kept across a claim asks the lineage again and refuses every later write", async () => {
+  await withReplicatingCopy(async ({ repoDir, config, claim }) => {
+    const store = v3DirectControlPlaneAt(repoDir, config);
+    const bytes = new TextEncoder().encode("x");
+    await store.put("kept", bytes);
+
+    claim();
+    await assertRejects(() => store.put("late", bytes), DatastoreClaimedError);
+    await assertRejects(
+      () => store.putIfAbsent("late", bytes),
+      DatastoreClaimedError,
+    );
+    await assertRejects(() => store.delete("kept"), DatastoreClaimedError);
+    assertEquals(await store.get("late"), null);
+    assert(await store.get("kept") !== null, "the refused delete removed it");
+  });
+});
+
+Deno.test("v3DirectControlPlaneAt: a copy made current before a claim landed is asked again before its first write", async () => {
+  await withReplicatingCopy(async ({ repoDir, config, claim }) => {
+    // as a command's open makes its copy current before it writes
+    await ensureV3CopyCurrent(repoDir, config, "read");
+    claim();
+    await assertRejects(
+      () =>
+        v3DirectControlPlaneAt(repoDir, config).put(
+          "first",
+          new TextEncoder().encode("x"),
+        ),
+      DatastoreClaimedError,
+    );
+  });
+});
+
+Deno.test("v3DirectControlPlaneAt: a process holding the writer lock does not ask the lineage again for a control-plane write", async () => {
+  await withReplicatingCopy(async ({ repoDir, config, refreshes }) => {
+    await ensureV3CopyCurrent(repoDir, config, "read");
+    const before = refreshes();
+    const release = await acquireV3WriterLock(config.path);
+    try {
+      await v3DirectControlPlaneAt(repoDir, config).put(
+        "held",
+        new TextEncoder().encode("x"),
+      );
+      assertEquals(refreshes(), before);
+    } finally {
+      await release();
+    }
+  });
+});
+
+Deno.test("v3DirectControlPlaneAt: a process whose writer lease was lost asks the lineage again, so a claim made by the new holder is seen", async () => {
+  await withReplicatingCopy(async ({ repoDir, config, claim }) => {
+    await ensureV3CopyCurrent(repoDir, config, "read");
+    const release = await acquireV3WriterLock(config.path);
+    try {
+      const handle = v3WriterLockHandle(config.path);
+      assert(await handle.forceRelease((await handle.inspect())!.nonce!));
+      await assertRejects(
+        () => checkV3WriterLease(config.path),
+        WriterFencedError,
+      );
+      assert(holdsV3WriterLock(config.path), "the lost hold is still held");
+      claim();
+      await assertRejects(
+        () =>
+          v3DirectControlPlaneAt(repoDir, config).put(
+            "after-loss",
+            new TextEncoder().encode("x"),
+          ),
+        DatastoreClaimedError,
+      );
+    } finally {
+      await release().catch(() => {});
+    }
+  });
+});
+
+Deno.test("v3DirectControlPlaneAt: a refresh that refuses reaches the caller as it is, its code and message not wrapped again", async () => {
+  await withReplicatingCopy(async ({ repoDir, config, refuseRefresh }) => {
+    const refused = new UserError(
+      "the copy must be restored. Nothing was changed; run the command again.",
+      "v3_restore_failed",
+    );
+    refuseRefresh(refused);
+    const error = await assertRejects(() =>
+      v3DirectControlPlaneAt(repoDir, config).put(
+        "x",
+        new TextEncoder().encode("x"),
+      )
+    );
+    assertEquals(error, refused);
+  });
+});
+
+Deno.test("liveWriterOfCheckout: names another live process recorded as writing this checkout, with no lease to read; nothing for another checkout, an unjudgeable process or no record (swamp-club#6155)", async () => {
+  await withUncaughtCheckout(async ({ dir, datastorePath, repoDir }) => {
+    await Deno.mkdir(join(datastorePath, "_control"), { recursive: true });
+    assertEquals(await liveWriterOfCheckout(repoDir, datastorePath), undefined);
+    const kernel = await thisKernelIdentity();
+    await plantSidecar(datastorePath, repoDir, {
+      pid: Deno.ppid,
+      process: kernel,
+      fence: 1,
+    });
+    assertEquals(await v3WriterLeaseHolder(datastorePath), null);
+    assertEquals(await liveWriterOfCheckout(repoDir, datastorePath), Deno.ppid);
+    const other = join(dir, "other");
+    await Deno.mkdir(other);
+    assertEquals(await liveWriterOfCheckout(other, datastorePath), undefined);
+    await plantSidecar(datastorePath, repoDir, {
+      pid: 4242,
+      process: { ...kernel, host: `${kernel.host}#pid:[4026532999]` },
+      fence: 1,
+    });
+    assertEquals(await liveWriterOfCheckout(repoDir, datastorePath), undefined);
+  });
+});
+
+Deno.test("v3RepositoryFactoryConfig: a solo checkout another live process writes refuses a serve view and keeps its view and files (swamp-club#6155)", async () => {
+  await withUncaughtCheckout(async ({ dir, datastorePath, repoDir }) => {
+    await commitFromElsewhere(dir, datastorePath);
+    await v3RepositoryFactoryConfig(repoDir, config(datastorePath));
+    await closeV3Datastores();
+    assertEquals(await caughtUp(repoDir), true);
+    const viewFile = join(readModelStateDir(repoDir), CHECKOUT_VIEW_FILE);
+    const recorded = await Deno.readTextFile(viewFile);
+    assertEquals(JSON.parse(recorded).view.datastore, resolve(datastorePath));
+    await Deno.mkdir(join(datastorePath, "_control"), { recursive: true });
+    await plantSidecar(datastorePath, repoDir, {
+      pid: Deno.ppid,
+      process: await thisKernelIdentity(),
+      fence: 1,
+    });
+    const handle = openV3Datastore({ repoDir, datastorePath });
+    try {
+      await assertRejects(
+        () =>
+          alignCheckoutView(
+            repoDir,
+            handle,
+            {
+              kind: "serve",
+              root: join(repoDir, ".swamp", "_datastore_v3_copies", "serve-1"),
+              copy: "c".repeat(32),
+              caller: "a".repeat(64),
+              serverUrl: "http://127.0.0.1:1",
+            },
+            {
+              holdsWriterLock: true,
+              liveWriterOf: (path) => liveWriterOfCheckout(repoDir, path),
+            },
+          ),
+        ServeOwnCheckoutError,
+      );
+    } finally {
+      await handle.close();
+    }
+    assertEquals(await Deno.readTextFile(viewFile), recorded);
+    assertEquals(await caughtUp(repoDir), true);
+  });
+});
+
+function followerHandle() {
+  const syncs: { signal?: AbortSignal; batch?: number }[] = [];
+  let calls = 0;
+  let release: () => void = () => {};
+  const handle = {
+    datastorePath: "/fake",
+    storage: {},
+    readModel: {
+      syncUnsyncedFiles: (
+        options: { signal?: AbortSignal; batch?: number },
+      ) => {
+        syncs.push(options);
+        return new Promise<number>((resolve, reject) => {
+          release = () => resolve(0);
+          options.signal?.addEventListener(
+            "abort",
+            () => reject(options.signal!.reason),
+          );
+        });
+      },
+    },
+    compactIfDue: () => {
+      calls++;
+      return Promise.resolve(undefined);
+    },
+    collectChunks: () => {
+      calls++;
+      return Promise.resolve({ deleted: 0, damaged: [] });
+    },
+  } as unknown as V3Datastore;
+  return { handle, syncs, leaderCalls: () => calls, finish: () => release() };
+}
+
+Deno.test("V3MaintenanceTimer.startFollowing: syncs at once and every interval in small batches, and never compacts or sweeps (swamp-club#6449)", async () => {
+  const fake = followerHandle();
+  const timer = new V3MaintenanceTimer(fake.handle, 1);
+  timer.startFollowing(() => fake.handle);
+  timer.startFollowing(() => fake.handle);
+  assertEquals(fake.syncs.length, 1);
+  assertEquals(fake.syncs[0].batch, FOLLOWER_SYNC_BATCH);
+  fake.finish();
+  await waitFor(() => fake.syncs.length === 2, "the interval's sync");
+  await timer.stop();
+  assertEquals(fake.leaderCalls(), 0);
+});
+
+Deno.test("V3MaintenanceTimer.startFollowing: each sync asks for the open handle, and one with none open waits for the next (swamp-club#6449)", async () => {
+  const first = followerHandle();
+  const second = followerHandle();
+  const open: { handle?: V3Datastore } = {};
+  const timer = new V3MaintenanceTimer(first.handle, 1);
+  timer.startFollowing(() => open.handle);
+  assertEquals(first.syncs.length, 0);
+  open.handle = second.handle;
+  await waitFor(() => second.syncs.length === 1, "a sync of the new handle");
+  assertEquals(first.syncs.length, 0);
+  await timer.stop();
+});
+
+Deno.test("V3MaintenanceTimer.stop: aborts a follower's sync in flight (swamp-club#6449)", async () => {
+  const fake = followerHandle();
+  const timer = new V3MaintenanceTimer(fake.handle, 60_000);
+  timer.startFollowing(() => fake.handle);
+  await timer.stop();
+  assert(fake.syncs[0].signal?.aborted);
+});
+
+Deno.test("V3MaintenanceTimer.start: a promotion ends the follower's timer, maintains the handle it is given, and startFollowing then does nothing (swamp-club#6449)", async () => {
+  const followed = followerHandle();
+  const leads = fakeHandle();
+  const timer = new V3MaintenanceTimer(followed.handle, 1);
+  timer.startFollowing(() => followed.handle);
+  followed.finish();
+  await timer.runExclusive(() => Promise.resolve());
+  const before = followed.syncs.length;
+  timer.start(leads.handle);
+  timer.startFollowing(() => followed.handle);
+  await waitFor(() => leads.calls() === 1, "the leader's compaction");
+  leads.finish();
+  await timer.stop();
+  assertEquals(followed.syncs.length, before);
+  assertEquals(followed.leaderCalls(), 0);
+});
+
+Deno.test("V3MaintenanceTimer.compactNow: refused on a node that only follows (swamp-club#6449)", async () => {
+  const fake = followerHandle();
+  const timer = new V3MaintenanceTimer(fake.handle, 60_000);
+  timer.startFollowing(() => fake.handle);
+  try {
+    await assertRejects(
+      () => timer.compactNow(1_000, new AbortController().signal),
+      V3MaintenanceNotLeadingError,
+    );
+  } finally {
+    await timer.stop();
   }
 });

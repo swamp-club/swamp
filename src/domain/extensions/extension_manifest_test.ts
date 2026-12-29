@@ -321,8 +321,21 @@ version: "2026.02.26.1"
   const error = assertThrows(() => parseExtensionManifest(yaml));
   assertStringIncludes(
     (error as Error).message,
-    "at least one behavior, workflow, vault, datastore, report, webhook, skill, or app",
+    "at least one behavior, workflow, vault, datastore, report, webhook, audit sink, event source, skill, or app",
   );
+});
+
+Deno.test("parseExtensionManifest accepts a manifest with only event sources, and rejects unsafe paths in it", () => {
+  const manifest = (path: string) =>
+    parseExtensionManifest(`
+manifestVersion: 1
+name: "@myuser/myext"
+version: "2026.02.26.1"
+eventSources:
+  - ${path}
+`);
+  assertEquals(manifest("kafka.ts").eventSources, ["kafka.ts"]);
+  assertThrows(() => manifest("../kafka.ts"));
 });
 
 Deno.test("parseExtensionManifest accepts webhook-only manifest", () => {
@@ -790,4 +803,114 @@ Deno.test("extensionDependencyName: returns a bare name unchanged", () => {
     extensionDependencyName("@swamp/typesafe-ai"),
     "@swamp/typesafe-ai",
   );
+});
+
+Deno.test("parseExtensionManifest: minSwampVersion is optional (missing, null, empty or blank) and accepts a release version", () => {
+  const base = {
+    manifestVersion: 1,
+    name: "@myuser/min-ext",
+    version: "2026.12.11.1",
+    models: ["model.ts"],
+  };
+  const without = parseExtensionManifest(JSON.stringify(base));
+  assertEquals("minSwampVersion" in without, false);
+  for (const minSwampVersion of [null, "", "  "]) {
+    assertEquals(
+      parseExtensionManifest(JSON.stringify({ ...base, minSwampVersion })),
+      without,
+      JSON.stringify(minSwampVersion),
+    );
+  }
+  assertEquals(
+    parseExtensionManifest(
+      'manifestVersion: 1\nname: "@myuser/min-ext"\nversion: "2026.12.11.1"\nminSwampVersion: 20261211.120000.0\nmodels:\n  - model.ts\n',
+    ).minSwampVersion,
+    "20261211.120000.0",
+  );
+  for (
+    const minSwampVersion of [
+      "20261211.120000.0-sha.abc12345",
+      "2026.12.11.1",
+      "latest",
+      20261211,
+      true,
+      [],
+    ]
+  ) {
+    assertThrows(
+      () =>
+        parseExtensionManifest(JSON.stringify({ ...base, minSwampVersion })),
+      Error,
+      "minSwampVersion",
+    );
+  }
+});
+
+Deno.test("parseExtensionManifest: shares are optional and parsed with their collect method and cap", () => {
+  const base = {
+    manifestVersion: 1,
+    name: "@swamp/instance-sbom",
+    version: "2026.12.18.1",
+    models: ["sbom.ts"],
+  };
+  assertEquals(parseExtensionManifest(JSON.stringify(base)).shares, undefined);
+  const collect = {
+    type: "@swamp/instance-sbom",
+    method: "collect",
+    resource: "sbom",
+  };
+  const parsed = parseExtensionManifest(JSON.stringify({
+    ...base,
+    shares: [
+      { name: "sbom", collect },
+      {
+        name: "lite",
+        collect: { ...collect, resource: "lite" },
+        maxBytes: 1024,
+      },
+    ],
+  }));
+  assertEquals(parsed.shares, [
+    { name: "sbom", collect },
+    { name: "lite", collect: { ...collect, resource: "lite" }, maxBytes: 1024 },
+  ]);
+});
+
+Deno.test("parseExtensionManifest: refuses a share with a bad name, collect field, cap or a duplicate", () => {
+  const base = {
+    manifestVersion: 1,
+    name: "@swamp/instance-sbom",
+    version: "2026.12.18.1",
+    models: ["sbom.ts"],
+  };
+  const collect = {
+    type: "@swamp/instance-sbom",
+    method: "collect",
+    resource: "sbom",
+  };
+  const refused = [
+    [{ name: "SBOM", collect }],
+    [{ name: "sbom", collect: { ...collect, type: " " } }],
+    [{ name: "sbom", collect: { ...collect, method: "../x" } }],
+    [{ name: "sbom", collect: { ...collect, method: "" } }],
+    [{ name: "sbom", collect: { ...collect, resource: "a/b" } }],
+    [{ name: "sbom", collect: { type: collect.type, method: "collect" } }],
+    [{ name: "sbom", collect, maxBytes: 0 }],
+    [{ name: "sbom", collect, maxBytes: 32 * 1024 * 1024 + 1 }],
+    [{ name: "sbom", collect }, { name: "sbom", collect }],
+    [{ name: "sbom" }],
+    [{
+      name: "sbom",
+      data: { type: "@swamp/instance-sbom", dataName: "sbom" },
+    }],
+    [{ name: "sbom", collect: { ...collect, type: "@acme/other" } }],
+    [{ name: "sbom", collect: { ...collect, type: "swamp/server-token" } }],
+  ];
+  for (const shares of refused) {
+    assertThrows(
+      () => parseExtensionManifest(JSON.stringify({ ...base, shares })),
+      Error,
+      "shares",
+    );
+  }
 });

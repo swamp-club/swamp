@@ -26,16 +26,25 @@ import {
 } from "@std/assert";
 import { join, SEPARATOR } from "@std/path";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
+import { waitFor } from "@swamp-club/swamp-testing";
 import { Commit } from "../../domain/datastore_v3/commit.ts";
 import {
   dataKey,
+  deleteVersion,
   MemoryStorage,
   modelPartition,
   savePut,
+  versionOp,
 } from "../../domain/datastore_v3/v3_test_helpers.ts";
+import { PartitionKey } from "../../domain/datastore_v3/partition_key.ts";
+import { DatabaseSync } from "node:sqlite";
+import { findSpan, withCapturedSpans } from "../tracing/span_test_helpers.ts";
 import { ChunkStore } from "../../domain/datastore_v3/chunk_store.ts";
-import { readModelStateDir } from "./record_path_guard.ts";
-import { SqliteReadModel } from "./sqlite_read_model.ts";
+import {
+  READ_MODEL_STATE_DIR,
+  readModelStateDir,
+} from "./record_path_guard.ts";
+import { CATALOG_V3_FILE, SqliteReadModel } from "./sqlite_read_model.ts";
 import { v3CacheRoot } from "./v3_datastore.ts";
 import { runPartition, runPut } from "./commit_log_test_helpers.ts";
 import type { ObservedBaseEntry } from "../../domain/datastore_v3/observed_base.ts";
@@ -43,6 +52,7 @@ import {
   BASE_LOAD_ATTEMPTS,
   LockCatchUpBehindError,
   OBSERVED_BASE_STAGING_PREFIX,
+  RESUMABLE_STAGING_FILE,
   SERVE_PARTITION_PAGE,
   serveAccessCheck,
   ServeCatchUp,
@@ -54,11 +64,13 @@ import {
   ServeAcknowledgedCommitLostError,
   ServeCommitsCompactedError,
   ServeReplyTooLargeError,
+  ServeUnreachableError,
   ServeUpstreamDivergedError,
   ServeUpstreamError,
   ServeUpstreamUpgradeRequiredError,
 } from "./serve_upstream_errors.ts";
 import {
+  type ServeCopyRepair,
   ServeCopyReplacedError,
   ServeUpstreamState,
 } from "./serve_upstream_state.ts";
@@ -69,7 +81,10 @@ import {
   SERVE_URL,
   serveStamped,
 } from "./serve_upstream_test_helpers.ts";
-import { SqliteCommitStore } from "./sqlite_commit_store.ts";
+import {
+  ObservedBaseStaging,
+  SqliteCommitStore,
+} from "./sqlite_commit_store.ts";
 import { ObservedDropRefusedError } from "../../domain/datastore_v3/commit_store.ts";
 
 const MODEL = modelPartition();
@@ -310,6 +325,20 @@ Deno.test("ServeCatchUp.catchUp: a commit serve filters leaves a hole and later 
       held: 1,
     }]);
     assertEquals(state.serveHead("", MODEL.toString()), 3);
+  });
+});
+
+Deno.test("ServeCatchUp.catchUp: a gap in a partition the member may not read is left as a hole, and the feed goes on (swamp-club#6579)", async () => {
+  await withCheckout(async ({ store, state, serve, catchUp }) => {
+    serve.land(await other(1));
+    serve.land(await other(2), { hidden: true });
+    serve.land(await other(3));
+    serve.unreadablePartitions.add(MODEL.toString());
+
+    await catchUp.catchUp(signal());
+
+    assertEquals(await copySeqs(store), [1, 3]);
+    assertEquals(state.feedCursor(), 3);
   });
 });
 
@@ -963,6 +992,105 @@ Deno.test("ServeCatchUp.catchUp: the base load starts again when serve's point m
   });
 });
 
+Deno.test("ServeCatchUp.catchUp: a base load cut off part-way resumes from its last staged page on the next catch-up (swamp-club#5083)", async () => {
+  await withCheckout(async ({ dir, store, state, serve, catchUp }) => {
+    for (let seq = 1; seq <= 3; seq++) serve.land(await other(seq));
+    await compactServe(serve, 3);
+    serve.basePageSize = 1;
+    let cut = true;
+    serve.beforeBasePage = (page) => {
+      if (cut && page === 2) throw timedOut();
+    };
+    await assertRejects(() => catchUp.catchUp(signal()), ServeUnreachableError);
+    assertEquals(
+      stagingFiles(dir).length > 0,
+      true,
+      "the staging file is kept",
+    );
+    const firstRun = serve.baseReads.length;
+
+    cut = false;
+    await catchUp.catchUp(signal());
+    const resumedFrom = serve.baseReads[firstRun].after;
+    assertEquals(
+      resumedFrom,
+      "2",
+      "the second load pages on from the last staged page",
+    );
+    assertEquals((await store.head("", MODEL)).seq, 3);
+    assertEquals(state.feedCursor(), 3);
+    assertEquals(await store.dataHighWater("", MODEL, "m1"), 3);
+    const base = await store.readCompactedBase(undefined, 100);
+    assertEquals(base.entries.filter((e) => e.kind === "record").length, 3);
+    assertEquals(state.serveHead("", MODEL.toString()), 3);
+    assertEquals(stagingFiles(dir), []);
+  });
+});
+
+function timedOut(): ServeUnreachableError {
+  return new ServeUnreachableError(
+    "http://serve.invalid",
+    "never",
+    new Error("request timed out"),
+  );
+}
+
+Deno.test("ServeCatchUp.catchUp: a resumed load that serve refuses is dropped, so the next catch-up starts over instead of failing the same way (swamp-club#5083)", async () => {
+  await withCheckout(async ({ dir, store, state, serve, catchUp }) => {
+    for (let seq = 1; seq <= 3; seq++) serve.land(await other(seq));
+    await compactServe(serve, 3);
+    serve.basePageSize = 1;
+    let mode: "cut" | "refuse" | "serve" = "cut";
+    serve.beforeBasePage = (page) => {
+      if (mode === "cut" && page === 2) throw timedOut();
+      if (mode === "refuse") {
+        throw new ServeUpstreamError(
+          400,
+          "invalid_request",
+          "after must be the next token of a base page",
+        );
+      }
+    };
+    await assertRejects(() => catchUp.catchUp(signal()), ServeUnreachableError);
+    assertEquals(stagingFiles(dir).length > 0, true, "a timeout keeps it");
+
+    mode = "refuse";
+    const refused = await assertRejects(
+      () => catchUp.catchUp(signal()),
+      ServeUpstreamError,
+    );
+    assertEquals(refused.status, 400);
+    assertEquals(stagingFiles(dir), [], "a refusal drops it");
+
+    mode = "serve";
+    await catchUp.catchUp(signal());
+    assertEquals((await store.head("", MODEL)).seq, 3);
+    assertEquals(state.feedCursor(), 3);
+    assertEquals(stagingFiles(dir), []);
+  });
+});
+
+Deno.test("ServeCatchUp.catchUp: a cut-off load whose point serve has since moved past starts over (swamp-club#5083)", async () => {
+  await withCheckout(async ({ dir, store, state, serve, catchUp }) => {
+    for (let seq = 1; seq <= 4; seq++) serve.land(await other(seq));
+    await compactServe(serve, 3);
+    serve.basePageSize = 1;
+    let cut = true;
+    serve.beforeBasePage = (page) => {
+      if (cut && page === 2) throw timedOut();
+    };
+    await assertRejects(() => catchUp.catchUp(signal()), ServeUnreachableError);
+    cut = false;
+    await compactServe(serve, 4);
+    await catchUp.catchUp(signal());
+    assertEquals((await store.head("", MODEL)).seq, 4);
+    assertEquals(state.feedCursor(), 4);
+    const base = await store.readCompactedBase(undefined, 100);
+    assertEquals(base.entries.filter((e) => e.kind === "record").length, 4);
+    assertEquals(stagingFiles(dir), []);
+  });
+});
+
 Deno.test("ServeCatchUp.catchUp: a base whose point never holds still fails, and leaves the copy as it was", async () => {
   await withCheckout(async ({ dir, store, state, serve, catchUp }) => {
     for (let seq = 1; seq <= 3; seq++) serve.land(await other(seq));
@@ -1000,7 +1128,7 @@ Deno.test("ServeCatchUp.catchUp: a serve with no base route keeps the commits_co
   });
 });
 
-Deno.test("ServeCatchUp.catchUp: a load cut off between pages leaves the copy untouched, and the next catch-up loads it", async () => {
+Deno.test("ServeCatchUp.catchUp: a load cut off between pages leaves the copy untouched, keeps only its resumable staging, and the next catch-up loads it", async () => {
   await withCheckout(async ({ dir, store, state, serve, catchUp }) => {
     for (let seq = 1; seq <= 3; seq++) serve.land(await other(seq));
     await compactServe(serve, 3);
@@ -1014,12 +1142,195 @@ Deno.test("ServeCatchUp.catchUp: a load cut off between pages leaves the copy un
     assertEquals(await store.compactionPoint(), 0);
     assertEquals((await store.head("", MODEL)).seq, 0);
     assertEquals(state.feedCursor(), 0);
-    assertEquals(stagingFiles(dir), []);
+    assertEquals(
+      stagingFiles(dir).every((name) =>
+        name.startsWith(RESUMABLE_STAGING_FILE)
+      ),
+      true,
+    );
 
     serve.beforeBasePage = undefined;
     await catchUp.catchUp(signal());
     assertEquals((await store.head("", MODEL)).seq, 3);
     assertEquals(state.feedCursor(), 3);
+  });
+});
+
+/** records each staged page; restored by the returned function */
+function watchStaging(onAdd: (page: number) => void): () => void {
+  const add = ObservedBaseStaging.prototype.add;
+  let page = 0;
+  ObservedBaseStaging.prototype.add = function (entries, progress) {
+    add.call(this, entries, progress);
+    onAdd(page++);
+  };
+  return () => {
+    ObservedBaseStaging.prototype.add = add;
+  };
+}
+
+/** a run whose outcome is read later, never left to reject unwatched */
+function watchRun(promise: Promise<unknown>) {
+  const outcome: { settled: boolean; error?: unknown } = { settled: false };
+  const done = promise.then(
+    () => {
+      outcome.settled = true;
+    },
+    (error) => {
+      outcome.settled = true;
+      outcome.error = error;
+    },
+  );
+  return { outcome, done };
+}
+
+/** replies to `page` only when its read is cancelled and `release` resolves */
+function hangBasePage(serve: FakeServe, page: number, release: Promise<void>) {
+  const state = { running: 0, cancelled: false };
+  const compactedBase = serve.compactedBase.bind(serve);
+  serve.compactedBase = async (after, namespace, signal, limit) => {
+    const n = serve.baseReads.length;
+    state.running++;
+    try {
+      const reply = await compactedBase(after, namespace, signal, limit);
+      if (n !== page) return reply;
+      await new Promise<void>((_, reject) => {
+        signal.addEventListener("abort", () => {
+          state.cancelled = true;
+          reject(signal.reason);
+        }, { once: true });
+      }).catch(async (error) => {
+        await release;
+        throw error;
+      });
+      return reply;
+    } finally {
+      state.running--;
+    }
+  };
+  return state;
+}
+
+Deno.test("ServeCatchUp.catchUp: the base load asks for the next page before it stages the one it has", async () => {
+  await withCheckout(async ({ store, state, serve, catchUp }) => {
+    for (let seq = 1; seq <= 3; seq++) serve.land(await other(seq));
+    await compactServe(serve, 3);
+    serve.basePageSize = 1;
+    const events: string[] = [];
+    const staged = Promise.withResolvers<void>();
+    const compactedBase = serve.compactedBase.bind(serve);
+    serve.compactedBase = async (after, namespace, signal, limit) => {
+      const n = serve.baseReads.length;
+      events.push(`request ${n}`);
+      const reply = await compactedBase(after, namespace, signal, limit);
+      // the second page is still in flight while the first is staged
+      if (n === 1) await staged.promise;
+      events.push(`reply ${n}`);
+      return reply;
+    };
+    const restore = watchStaging((page) => {
+      events.push(`stage ${page}`);
+      staged.resolve();
+    });
+    try {
+      await catchUp.catchUp(signal());
+    } finally {
+      restore();
+    }
+    assertEquals(events.slice(0, 5), [
+      "request 0",
+      "reply 0",
+      "request 1",
+      "stage 0",
+      "reply 1",
+    ]);
+    for (let page = 0; page < 3; page++) {
+      assert(
+        events.indexOf(`request ${page + 1}`) < events.indexOf(`stage ${page}`),
+        `page ${page + 1} is asked for before page ${page} is staged`,
+      );
+    }
+    assertEquals(events.at(-1), "stage 3");
+    assertEquals((await store.head("", MODEL)).seq, 3);
+    assertEquals(state.feedCursor(), 3);
+  });
+});
+
+Deno.test("ServeCatchUp.catchUp: an abort while the next base page is in flight cancels it, waits for it, and leaves the staged pages to resume", async () => {
+  await withCheckout(async ({ dir, store, state, serve, catchUp }) => {
+    for (let seq = 1; seq <= 3; seq++) serve.land(await other(seq));
+    await compactServe(serve, 3);
+    serve.basePageSize = 1;
+    const release = Promise.withResolvers<void>();
+    const read = hangBasePage(serve, 1, release.promise);
+    const abort = new AbortController();
+    const restore = watchStaging(() => abort.abort(new Error("cut off")));
+    const run = watchRun(catchUp.catchUp(abort.signal));
+    try {
+      await waitFor(() => read.cancelled, "the read ahead is cancelled");
+      assertEquals(
+        run.outcome.settled,
+        false,
+        "the load waits for the read ahead",
+      );
+      release.resolve();
+      await run.done;
+      assert(run.outcome.error !== undefined, "the load fails");
+    } finally {
+      release.resolve();
+      restore();
+      await run.done;
+    }
+    assertEquals(read.running, 0);
+    assertEquals(await store.compactionPoint(), 0);
+    assertEquals(
+      stagingFiles(dir).every((name) =>
+        name.startsWith(RESUMABLE_STAGING_FILE)
+      ),
+      true,
+    );
+
+    serve.compactedBase = FakeServe.prototype.compactedBase.bind(serve);
+    const firstRun = serve.baseReads.length;
+    await catchUp.catchUp(signal());
+    assertEquals(serve.baseReads[firstRun].after, "1");
+    assertEquals((await store.head("", MODEL)).seq, 3);
+    assertEquals(state.feedCursor(), 3);
+  });
+});
+
+Deno.test("ServeCatchUp.catchUp: a page that fails to stage cancels the read ahead and waits for it before the load fails", async () => {
+  await withCheckout(async ({ dir, store, serve, catchUp }) => {
+    for (let seq = 1; seq <= 3; seq++) serve.land(await other(seq));
+    await compactServe(serve, 3);
+    serve.basePageSize = 1;
+    const release = Promise.withResolvers<void>();
+    const read = hangBasePage(serve, 1, release.promise);
+    const add = ObservedBaseStaging.prototype.add;
+    ObservedBaseStaging.prototype.add = () => {
+      throw new Error("disk full");
+    };
+    const run = watchRun(catchUp.catchUp(signal()));
+    try {
+      await waitFor(() => read.cancelled, "the read ahead is cancelled");
+      assertEquals(
+        run.outcome.settled,
+        false,
+        "the load waits for the read ahead",
+      );
+      release.resolve();
+      await run.done;
+      assertInstanceOf(run.outcome.error, Error);
+      assertStringIncludes(run.outcome.error.message, "disk full");
+    } finally {
+      release.resolve();
+      ObservedBaseStaging.prototype.add = add;
+      await run.done;
+    }
+    assertEquals(read.running, 0);
+    assertEquals(serve.baseReads.length, 2);
+    assertEquals(await store.compactionPoint(), 0);
+    assertEquals(stagingFiles(dir), []);
   });
 });
 
@@ -1470,6 +1781,7 @@ interface Repairing {
   readonly catchUp: ServeCatchUp;
   readonly resends: number[];
   readonly replays: number[];
+  readonly partitionRepairs: ServeCopyRepair[];
 }
 
 /** a catch-up through `serve` that repairs a diverged copy */
@@ -1479,10 +1791,12 @@ function repairing(
   options: {
     readonly resend?: () => Promise<void>;
     readonly rebuild?: (since: number) => Promise<void>;
+    readonly repairPartition?: (repair: ServeCopyRepair) => Promise<void>;
   } = {},
 ): Repairing {
   const resends: number[] = [];
   const replays: number[] = [];
+  const partitionRepairs: ServeCopyRepair[] = [];
   const catchUp = new ServeCatchUp({
     client: serve,
     commitStore: checkout.store,
@@ -1500,10 +1814,15 @@ function repairing(
         replays.push(since);
         await options.rebuild?.(since);
       },
+      repairPartition: async (repair) => {
+        replays.push(repair.since);
+        partitionRepairs.push(repair);
+        await options.repairPartition?.(repair);
+      },
       principal: () => "carol@example.com",
     },
   });
-  return { catchUp, resends, replays };
+  return { catchUp, resends, replays, partitionRepairs };
 }
 
 /**
@@ -1549,18 +1868,18 @@ Deno.test("ServeCatchUp.catchUp: a copy holding another writer's commit serve's 
     assertEquals(state.feedAnchor()?.txnId, "another-3");
     const leader = await newLeader(4);
     leader.land(await other(1, OTHER));
-    const { catchUp, resends, replays } = repairing(leader, {
-      dir,
-      store,
-      state,
-    });
+    const { catchUp, resends, replays, partitionRepairs } = repairing(
+      leader,
+      { dir, store, state },
+    );
 
     await catchUp.catchUp(signal());
 
     assertEquals(await copyTxnIds(store), serveTxnIds(leader));
     assertEquals(await copySeqs(store, OTHER), [1]);
     assertEquals(resends.length, 1, "the outbox was sent first");
-    assertEquals(replays.length, 1, "the read model replays in full");
+    assertEquals(replays.length, 1, "the read model is repaired once");
+    assertEquals(partitionRepairs.length, 1, "for the partition alone");
     assertEquals(state.pendingRepair(), undefined);
     assertEquals(state.feedCursor(), leader.feed.length);
     assertEquals(state.feedAnchor()?.txnId, "other-1");
@@ -1770,7 +2089,11 @@ Deno.test("ServeCatchUp.catchUp: a repair cut short after the drop leaves the cu
       if (cut) throw new Error("power cut");
       return dropped;
     };
-    const { catchUp, replays } = repairing(leader, { dir, store, state });
+    const { catchUp, replays, partitionRepairs } = repairing(leader, {
+      dir,
+      store,
+      state,
+    });
 
     await assertRejects(() => catchUp.catchUp(signal()), Error, "power cut");
 
@@ -1784,11 +2107,16 @@ Deno.test("ServeCatchUp.catchUp: a repair cut short after the drop leaves the cu
 
     assertEquals(await copyTxnIds(store), serveTxnIds(leader));
     assertEquals(state.pendingRepair(), undefined);
-    assertEquals(replays.length, 1, "the read model is rebuilt once dropped");
+    assertEquals(replays.length, 1, "the read model is repaired once dropped");
+    assertEquals(
+      partitionRepairs.map((repair) => repair.scope?.keys),
+      [[dataKey("b3", 1).toString()]],
+      "the resumed note still says what the dropped commits touched",
+    );
   });
 });
 
-Deno.test("ServeCatchUp.catchUp: a repaired copy's read model matches a fresh copy's of the leader (swamp-club#4581)", async () => {
+Deno.test("ServeCatchUp.catchUp: a repaired copy's read model, rolled back for the diverged partition alone, matches a fresh copy's of the leader (swamp-club#4581, swamp-club#5127)", async () => {
   await withCheckout(async ({ dir, store, state }) => {
     const repoDir = join(dir, "repo");
     const readModelOf = (commitStore: SqliteCommitStore, root: string) =>
@@ -1798,6 +2126,7 @@ Deno.test("ServeCatchUp.catchUp: a repaired copy's read model matches a fresh co
         cacheRoot: (ns) => v3CacheRoot(root, ns),
         stateDir: readModelStateDir(root),
         follower: true,
+        lazyModelFiles: true,
       });
     const readModel = readModelOf(store, repoDir);
     const freshDir = join(dir, "fresh");
@@ -1810,30 +2139,95 @@ Deno.test("ServeCatchUp.catchUp: a repaired copy's read model matches a fresh co
     );
     const freshRepo = join(freshDir, "repo");
     const freshModel = readModelOf(freshStore, freshRepo);
+    const saved = async (seq: number, name: string, version: number) =>
+      serveStamped(seq, [
+        await savePut(name, version),
+        versionOp(name, version),
+      ], MODEL);
+    // both leaders hold the same history up to the divergence
+    const shared = [
+      await saved(1, "m1", 1),
+      await saved(2, "m2", 1),
+      serveStamped(1, [await runPut("run 1")], OTHER),
+    ];
     try {
-      await followOldLeader({ dir, store, state }, [await another(3)]);
-      await readModel.catchUp(signal());
-      assertEquals(
-        await Deno.readTextFile(
-          join(
-            v3CacheRoot(repoDir, ""),
-            ...dataKey("b3", 1).toString().split("/"),
-          ),
-        ),
-        "b3@1",
+      const old = new FakeServe();
+      for (const commit of shared) old.land(commit);
+      // the old leader's tail the new one never held: a tombstone, a version
+      // bump of an existing name, and a new name whose content is owed
+      old.land(
+        serveStamped(3, [deleteVersion("m1", 1)], MODEL, "another-3"),
       );
-      const leader = await newLeader(4);
-      const { catchUp } = repairing(leader, { dir, store, state }, {
-        rebuild: async (since) => {
-          await readModel.recover("", {
-            since,
-            admits: () => true,
-            signal: signal(),
-          });
+      old.land(
+        serveStamped(
+          4,
+          [
+            await savePut("m2", 2),
+            versionOp("m2", 2),
+          ],
+          MODEL,
+          "another-4",
+        ),
+      );
+      old.land(
+        serveStamped(
+          5,
+          [
+            await savePut("b5", 1),
+            versionOp("b5", 1),
+          ],
+          MODEL,
+          "another-5",
+        ),
+      );
+      await through(old, { dir, store, state }).catchUp(signal());
+      await readModel.catchUp(signal());
+      assert(readModel.owedCount() > 0, "content files are owed");
+      const leader = new FakeServe();
+      leader.checksAnchors = true;
+      for (const commit of shared) leader.land(commit);
+      for (let seq = 3; seq <= 6; seq++) {
+        leader.land(await saved(seq, `m${seq}`, 1));
+      }
+      const { catchUp, partitionRepairs } = repairing(leader, {
+        dir,
+        store,
+        state,
+      }, {
+        repairPartition: async (repair) => {
+          await readModel.repairPartition(
+            repair.namespace,
+            PartitionKey.parse(repair.partition),
+            repair.fromSeq - 1,
+            repair.scope!,
+            { since: repair.since, admits: () => true, signal: signal() },
+          );
         },
       });
 
-      await catchUp.catchUp(signal());
+      await withCapturedSpans(async (spans) => {
+        await catchUp.catchUp(signal());
+        assertEquals(
+          findSpan(spans, "swamp.datastore.v3.readmodel.repair_partition")
+            .attributes["swamp.datastore.v3.readmodel.repair_partition.path"],
+          "targeted",
+        );
+        assertEquals(
+          spans.filter((span) =>
+            span.name === "swamp.datastore.v3.readmodel.recover.replay"
+          ),
+          [],
+        );
+      });
+      assertEquals(partitionRepairs.map((repair) => repair.scope), [{
+        keys: [
+          dataKey("b5", 1).toString(),
+          dataKey("m1", 1).toString(),
+          dataKey("m2", 2).toString(),
+        ],
+        names: ["b5", "m1", "m2"],
+        minCursor: 4,
+      }]);
       await readModel.catchUp(signal());
       await through(leader, {
         dir: freshDir,
@@ -1842,34 +2236,78 @@ Deno.test("ServeCatchUp.catchUp: a repaired copy's read model matches a fresh co
       }).catchUp(signal());
       await freshModel.catchUp(signal());
 
-      const live = async (model: SqliteReadModel) =>
-        (await model.liveRecords("", MODEL)).map((record) =>
-          record.key.toString()
-        ).sort();
-      assertEquals(await live(readModel), await live(freshModel));
-      for (const key of await live(freshModel)) {
-        assertEquals(
-          await Deno.readTextFile(
-            join(v3CacheRoot(repoDir, ""), ...key.split("/")),
-          ),
-          await Deno.readTextFile(
-            join(v3CacheRoot(freshRepo, ""), ...key.split("/")),
-          ),
+      const projection = async (model: SqliteReadModel, root: string) => {
+        await model.drainOwed(60_000, signal());
+        const records: Record<string, string[]> = {};
+        for (const partition of [MODEL, OTHER]) {
+          records[partition.toString()] = (await model.liveRecords(
+            "",
+            partition,
+          )).map((record) => `${record.key}=${record.sha256}`).sort();
+        }
+        const catalog = new DatabaseSync(
+          join(readModelStateDir(root), CATALOG_V3_FILE),
+          { readOnly: true },
         );
-      }
-      await assertRejects(() =>
-        Deno.stat(
-          join(
-            v3CacheRoot(repoDir, ""),
-            ...dataKey("b3", 1).toString().split("/"),
-          ),
-        ), Deno.errors.NotFound);
+        try {
+          return {
+            records,
+            owed: model.owedCount(),
+            catalog: catalog.prepare(
+              "SELECT data_name, version FROM catalog ORDER BY data_name, version",
+            ).all(),
+            files: await filesUnder(v3CacheRoot(root, "")),
+          };
+        } finally {
+          catalog.close();
+        }
+      };
+      const repaired = await projection(readModel, repoDir);
+      assertEquals(repaired, await projection(freshModel, freshRepo));
+      assertEquals(
+        Object.keys(repaired.files).filter((key) => key.includes("/b5/")),
+        [],
+        "the dropped name's owed content is never hydrated",
+      );
+      assert(
+        Object.keys(repaired.files).some((key) => key.includes("/m1/1/raw")),
+        "the dropped tombstone's file is back",
+      );
     } finally {
       await readModel.close();
       await freshModel.close();
       freshState.close();
       await freshStore.close();
     }
+  });
+});
+
+Deno.test("ServeCatchUp.catchUp: a resumed repair noted by an older swamp, with no scope, rebuilds the read model whole (swamp-club#5127)", async () => {
+  await withCheckout(async ({ dir, store, state }) => {
+    await followOldLeader({ dir, store, state }, [await another(3)]);
+    const leader = await newLeader(4);
+    const drop = store.dropObservedFrom.bind(store);
+    let cut = true;
+    store.dropObservedFrom = async (namespace, partition, fromSeq) => {
+      const dropped = await drop(namespace, partition, fromSeq);
+      if (cut) throw new Error("power cut");
+      return dropped;
+    };
+    const { catchUp, replays, partitionRepairs } = repairing(leader, {
+      dir,
+      store,
+      state,
+    });
+    await assertRejects(() => catchUp.catchUp(signal()), Error, "power cut");
+    const { scope: _scope, ...unscoped } = state.pendingRepair()!;
+    state.beginRepair(unscoped);
+    cut = false;
+
+    await catchUp.catchUp(signal());
+
+    assertEquals(partitionRepairs, []);
+    assertEquals(replays.length, 1, "rebuilt whole");
+    assertEquals(state.pendingRepair(), undefined);
   });
 });
 
@@ -1890,6 +2328,7 @@ Deno.test("ServeCatchUp.catchUp: a diverged commit by this checkout's principal 
         ready: () => true,
         resendOutbox: () => Promise.resolve(),
         rebuildReadModel: () => Promise.resolve(),
+        repairPartition: () => Promise.resolve(),
         principal: () => "bob@example.com",
       },
     });
@@ -1922,6 +2361,7 @@ Deno.test("ServeCatchUp.catchUp: a repair is left to the next catch-up while thi
         ready: () => ready,
         resendOutbox: () => Promise.resolve(),
         rebuildReadModel: () => Promise.resolve(),
+        repairPartition: () => Promise.resolve(),
       },
     });
 
@@ -1984,5 +2424,76 @@ Deno.test("ServeCatchUp.catchUp: with maxCommits, a log compacted past the copy 
     );
     assertEquals(error.pending, undefined);
     assertEquals(state.feedCursor(), 0);
+  });
+});
+
+async function filesUnder(root: string): Promise<Record<string, string>> {
+  const files: Record<string, string> = {};
+  const visit = async (dir: string, prefix: string): Promise<void> => {
+    let entries: Deno.DirEntry[];
+    try {
+      entries = await Array.fromAsync(Deno.readDir(dir));
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return;
+      throw error;
+    }
+    for (const entry of entries) {
+      const rel = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
+      if (rel === READ_MODEL_STATE_DIR) continue;
+      if (entry.isDirectory) await visit(join(dir, entry.name), rel);
+      else if (entry.isFile) {
+        files[rel] = await Deno.readTextFile(join(dir, entry.name));
+      }
+    }
+  };
+  await visit(root, "");
+  return Object.fromEntries(
+    Object.entries(files).sort(([a], [b]) => (a < b ? -1 : 1)),
+  );
+}
+
+Deno.test("ServeCatchUp.catchUpPartition: a page serve ended early is read on from where it ended, though every commit in it was hidden", async () => {
+  await withCheckout(async ({ store, serve, catchUp }) => {
+    serve.landUnreadable(MODEL, 5);
+    for (let seq = 6; seq <= 9; seq++) serve.land(await other(seq));
+    serve.boundedPageCommits = () => 2;
+
+    assertEquals(await catchUp.catchUpPartition("", MODEL, signal()), 9);
+
+    assertEquals(await copySeqs(store), [6, 7, 8, 9]);
+    assertEquals(
+      serve.partitionReads.map((read) => read.after),
+      [0, 2, 4, 6, 8],
+    );
+  });
+});
+
+Deno.test("ServeCatchUp.catchUp: the first read is done only once the feed's last page is applied, and a read cut off goes on from the page it reached", async () => {
+  await withCheckout(async ({ store, state, serve, catchUp }) => {
+    for (let seq = 1; seq <= 5; seq++) serve.land(await other(seq));
+    serve.feedPageSize = 2;
+    const read = serve.changes.bind(serve);
+    serve.changes = (cursor, ...rest) => {
+      if (cursor >= 2) {
+        return Promise.reject(
+          new ServeUnreachableError(SERVE_URL, "maybe", new Error("cut off")),
+        );
+      }
+      return read(cursor, ...rest);
+    };
+    await assertRejects(
+      () => catchUp.catchUp(signal()),
+      ServeUnreachableError,
+    );
+    assertEquals(state.feedCursor(), 2);
+    assertEquals(state.firstReadDone(), false);
+
+    serve.changes = read;
+    serve.changesReads.length = 0;
+    await catchUp.catchUp(signal());
+
+    assertEquals(serve.changesReads.map((page) => page.cursor), [2, 4]);
+    assertEquals(state.firstReadDone(), true);
+    assertEquals(await copySeqs(store), [1, 2, 3, 4, 5]);
   });
 });

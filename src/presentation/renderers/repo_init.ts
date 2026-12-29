@@ -26,6 +26,7 @@ import type {
   PrunableToolSettings,
   RepoInitEvent,
   RepoUpgradeEvent,
+  RepoWorkspaceRegistration,
 } from "../../libswamp/repo/init.ts";
 import type { Renderer } from "../renderer.ts";
 import type { OutputMode } from "../output/output.ts";
@@ -189,6 +190,29 @@ function leftoverSettingsLines(
     });
 }
 
+function workspaceLines(
+  workspace: RepoWorkspaceRegistration,
+  path: string,
+  form: "sentence" | "field",
+): string[] {
+  if (!workspace.registered) {
+    return [
+      `${
+        yellow("⚠")
+      } Couldn't add this repo to your workspaces: ${workspace.reason}`,
+      `  To add it later: swamp workspace import "${path}"`,
+    ];
+  }
+  const verb = workspace.alreadyRegistered ? "listed" : "added";
+  return [
+    form === "field"
+      ? `Workspace: ${verb} as ${bold(workspace.name)}`
+      : `${
+        workspace.alreadyRegistered ? "Listed in" : "Added to"
+      } your workspaces as ${bold(workspace.name)}`,
+  ];
+}
+
 class LogRepoInitRenderer implements Renderer<RepoInitEvent> {
   handlers(): EventHandlers<RepoInitEvent> {
     return {
@@ -233,6 +257,15 @@ class LogRepoInitRenderer implements Renderer<RepoInitEvent> {
             dim(`(tools: ${formatToolsList(data.tools)})`)
           }`,
         );
+        if (data.datastoreNotice) {
+          writeOutput(yellow(data.datastoreNotice));
+        }
+        if (data.datastoreFormat === 3) {
+          writeOutput(
+            "Datastore: format 3 (v3 commit log)" +
+              (data.datastorePath ? ` ${dim(`in ${data.datastorePath}`)}` : ""),
+          );
+        }
         if (data.vault) {
           writeOutput(
             data.vault.created
@@ -243,6 +276,13 @@ class LogRepoInitRenderer implements Renderer<RepoInitEvent> {
                 dim(`(${data.vault.type})`)
               }`,
           );
+        }
+        if (data.workspace) {
+          for (
+            const line of workspaceLines(data.workspace, data.path, "sentence")
+          ) {
+            writeOutput(line);
+          }
         }
 
         for (const removed of data.removedTools) {
@@ -434,6 +474,13 @@ class LogRepoUpgradeRenderer implements Renderer<RepoUpgradeEvent> {
             (data.settingsUpdated ? "updated" : "unchanged"),
         );
         writeOutput("  .gitignore: " + data.gitignoreAction);
+        if (data.workspace) {
+          for (
+            const line of workspaceLines(data.workspace, data.path, "field")
+          ) {
+            writeOutput(`  ${line}`);
+          }
+        }
 
         if (data.changedFiles.length > 0) {
           writeOutput("  Changed files:");

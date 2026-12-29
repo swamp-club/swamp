@@ -18,6 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { getLogger } from "@logtape/logtape";
+import { DEFAULT_TRUSTED_PROXY_HOPS } from "../client_address.ts";
+import { CHILD_HOSTNAME, childHttpClient } from "./child_client.ts";
 import { createHttpForwarder } from "./forward_http.ts";
 import { hostReply } from "./host_reply.ts";
 import {
@@ -51,6 +53,7 @@ export interface WorkspaceRouterOptions {
   readonly directory: WorkspaceDirectory;
   readonly protocol: ListenerProtocol;
   readonly trustProxy: boolean;
+  readonly trustedProxyHops?: number;
   /** the dashboard session cookie a workspace's serve reads, from its address */
   readonly sessionCookieName: (workspace: string) => string;
   /** aborting it ends every forwarded stream and relayed socket */
@@ -83,12 +86,25 @@ export function createWorkspaceRouter(
     pathAndQuery: string,
     forwarding: ForwardingOptions,
   ): Promise<Response> => {
+    let opened: Deno.HttpClient;
+    try {
+      opened = childHttpClient(port);
+    } catch (error) {
+      logger.info`A WebSocket client for port ${port} was refused: ${error}`;
+      return hostReply(502, { error: "The workspace could not be reached." });
+    }
+    // an open socket outlives the client it was opened with
+    using client = opened;
     let upstream: WebSocket;
     try {
-      upstream = new WebSocket(`ws://127.0.0.1:${port}${pathAndQuery}`, {
-        protocols: offeredSubprotocols(req),
-        headers: forwardWebSocketHeaders(req, forwarding),
-      });
+      upstream = new WebSocket(
+        `ws://${CHILD_HOSTNAME}:${port}${pathAndQuery}`,
+        {
+          protocols: offeredSubprotocols(req),
+          headers: forwardWebSocketHeaders(req, forwarding),
+          client,
+        },
+      );
     } catch (error) {
       logger.info`Refused to forward a WebSocket: ${error}`;
       return hostReply(400, { error: "The request could not be forwarded." });
@@ -107,8 +123,7 @@ export function createWorkspaceRouter(
     };
     upstream.onmessage = (e) => queueForCaller(e.data);
 
-    // the WebSocket API hides a refused handshake's status, so a child's 401
-    // or 421 reaches the caller as this 502
+    let failure = "";
     const outcome = await new Promise<"open" | "refused" | "timeout">(
       (resolve) => {
         const settle = (result: "open" | "refused" | "timeout") => {
@@ -125,9 +140,10 @@ export function createWorkspaceRouter(
         upstream.addEventListener("open", () => settle("open"), {
           once: true,
         });
-        upstream.addEventListener("error", () => settle("refused"), {
-          once: true,
-        });
+        upstream.addEventListener("error", (e) => {
+          failure = e instanceof ErrorEvent ? e.message : "";
+          settle("refused");
+        }, { once: true });
         upstream.addEventListener("close", () => settle("refused"), {
           once: true,
         });
@@ -135,11 +151,22 @@ export function createWorkspaceRouter(
     );
     if (outcome !== "open") {
       closeQuietly(upstream, 1000, "");
-      logger
-        .info`A WebSocket to the child on port ${port} did not open: ${outcome}`;
-      return outcome === "timeout"
-        ? hostReply(504, { error: "The workspace did not answer in time." })
-        : hostReply(502, { error: "The workspace could not be reached." });
+      if (failure === "") {
+        logger
+          .info`A WebSocket to the child on port ${port} did not open: ${outcome}`;
+      } else {
+        logger
+          .info`A WebSocket to the child on port ${port} did not open: ${outcome}, ${failure}`;
+      }
+      if (outcome === "timeout") {
+        return hostReply(504, {
+          error: "The workspace did not answer in time.",
+        });
+      }
+      const status = refusalStatus(failure);
+      return status === undefined
+        ? hostReply(502, { error: "The workspace could not be reached." })
+        : hostReply(status, { error: "The workspace refused the WebSocket." });
     }
 
     let upgraded: { socket: WebSocket; response: Response };
@@ -224,6 +251,8 @@ export function createWorkspaceRouter(
         peer: info.remoteAddr.hostname,
         protocol: options.protocol,
         trustProxy: options.trustProxy,
+        trustedProxyHops: options.trustedProxyHops ??
+          DEFAULT_TRUSTED_PROXY_HOPS,
         removedPrefix: match.kind === "workspace"
           ? `/w/${match.name}`
           : undefined,
@@ -242,6 +271,15 @@ export function createWorkspaceRouter(
       );
     },
   };
+}
+
+// Deno's WebSocket client names a refused handshake's status only in its
+// error text, never its body or headers; a redirect without them falls to 502
+function refusalStatus(failure: string): number | undefined {
+  const match = failure.match(/Invalid status code: (\d{3})\b/);
+  if (match === null) return undefined;
+  const status = Number(match[1]);
+  return status >= 400 && status <= 599 ? status : undefined;
 }
 
 function noWorkspace(): Response {

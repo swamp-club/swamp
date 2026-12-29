@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { AcceptedRunOutcome } from "../../domain/workflows/accepted_run.ts";
 import {
   abortCancelled,
   type CancelIntentRecorder,
@@ -35,9 +36,16 @@ import {
 } from "../../domain/workflows/schedule_pause.ts";
 import {
   effectiveSchedule,
+  effectiveTimezone,
+  nextFireTime,
   type ScheduleEntry,
   WorkflowScheduler,
 } from "../../domain/workflows/workflow_scheduler.ts";
+import {
+  jitterOffsetMs,
+  type JitterTimer,
+  systemJitterTimer,
+} from "../../domain/start_jitter.ts";
 import {
   CATCH_UP_TAG,
   evaluateMissedFires,
@@ -128,6 +136,7 @@ export type ScheduledExecutionEvent =
     workflowId: WorkflowId;
     workflowName: string;
     cronExpression: string;
+    timezone?: string;
   }
   | {
     kind: "schedule_unregistered";
@@ -215,6 +224,8 @@ export type WorkflowExecutor = (
   input: WorkflowRunInput,
   signal: AbortSignal,
   onEvent: (event: WorkflowRunEvent) => void,
+  /** given only for a run whose entry is kept until this is called */
+  onAccepted?: (outcome: AcceptedRunOutcome) => void,
 ) => Promise<void>;
 
 export interface PendingRunHook {
@@ -265,6 +276,8 @@ export type ScheduledRunAuthorizer = (
 
 export interface TriggerOverride {
   readonly schedule?: string;
+  /** read only with schedule: the zone that schedule is in */
+  readonly timezone?: string;
   readonly inputs?: Record<string, unknown>;
   readonly catchUp?: ScheduleCatchUp;
 }
@@ -274,6 +287,13 @@ export interface ScheduledExecutionDeps {
   repoDir: string;
   executeWorkflow: WorkflowExecutor;
   pendingRunHook?: PendingRunHook;
+  /** shared by every scheduler of this process, so a rebuilt one starts no run twice */
+  heldPendingIds?: Set<string>;
+  /**
+   * true where a missing run record shows that the run never started: an entry
+   * is then kept until its run is saved, and deleted before the run elsewhere
+   */
+  keepsUntilSaved?: boolean;
   activeRunHook?: ActiveRunHook;
   cronFireDedup?: CronFireDedupCallback;
   triggerOverrides?: ReadonlyMap<string, TriggerOverride>;
@@ -302,6 +322,10 @@ export interface ScheduledExecutionDeps {
   ) => Promise<Date | null>;
   /** the whole catch-up pass shares this budget for reading run history */
   runHistoryTimeoutMs?: number;
+  /** draws trigger.jitter offsets; Math.random unless a test injects one */
+  jitterRandom?: () => number;
+  /** wakes the queue when a jitter-held run is due; the system's unless a test injects one */
+  jitterTimer?: JitterTimer;
   /** once spent, the catch-up pass checks no further schedule */
   catchUpTimeoutMs?: number;
   cronFireDedupTimeoutMs?: number;
@@ -340,9 +364,24 @@ interface QueuedRun {
   workflowId: WorkflowId;
   workflowName: string;
   fireTime?: Date;
+  /** trigger.jitter holds the run until this long after fireTime */
+  jitterMs?: number;
   enqueuedAt: number;
   replayed: boolean;
   catchUp?: boolean;
+}
+
+// a jittered fire queues from when it was let go, not from its slot
+function queuedSince(entry: QueuedRun): number {
+  return (entry.fireTime?.getTime() ?? entry.enqueuedAt) +
+    (entry.jitterMs ?? 0);
+}
+
+// only jitter holds an entry back: a fire snapped onto a slot just ahead never waits
+function heldUntil(entry: QueuedRun): number | undefined {
+  return entry.jitterMs !== undefined && entry.fireTime !== undefined
+    ? entry.fireTime.getTime() + entry.jitterMs
+    : undefined;
 }
 
 type FireOutcome =
@@ -426,7 +465,7 @@ export class ScheduledExecutionService {
   private readonly inFlight = new Set<Promise<void>>();
   private readonly claimed = new Set<string>();
   /** pending runs queued or in flight here; a second replay of one is ignored */
-  private readonly heldPendingIds = new Set<string>();
+  private readonly heldPendingIds: Set<string>;
   private readonly lastQueueDelayMs = new Map<string, number>();
   private draining = false;
   private stopped = false;
@@ -440,7 +479,13 @@ export class ScheduledExecutionService {
    */
   private readonly lastPauseRead = new Map<WorkflowId, SchedulePause | null>();
   private readonly cronExpressions = new Map<WorkflowId, string>();
+  /** the zone each registered expression is read in; absent is the host's */
+  private readonly timezones = new Map<WorkflowId, string>();
   private readonly builtInCatchUp = new Map<WorkflowId, ScheduleCatchUp>();
+  /** trigger.jitter in ms, by workflow; absent for a schedule without one */
+  private readonly jitters = new Map<WorkflowId, number>();
+  /** cancels the wake armed for the earliest jitter-held run */
+  private admissionWake: (() => void) | undefined;
   private readonly scheduleStates = new Map<WorkflowId, ScheduleState>();
   private readonly stateWrites = new Set<Promise<void>>();
   private readonly stateWriteQueues = new Map<WorkflowId, StateWriteQueue>();
@@ -478,16 +523,19 @@ export class ScheduledExecutionService {
     this.triggerOverrides = deps.triggerOverrides ?? new Map();
     this.maxConcurrentRuns = Math.max(1, deps.maxConcurrentRuns ?? 1);
     this.now = deps.now ?? Date.now;
+    this.heldPendingIds = deps.heldPendingIds ?? new Set();
     this.scheduler = new WorkflowScheduler();
     this.watcher = new WorkflowWatcher(
       workflowsDirFor(deps.repoDir),
       deps.workflowRepo,
-      (workflowId, schedule, workflowName, catchUp) =>
+      (workflowId, schedule, workflowName, catchUp, timezone, jitter) =>
         this.handleScheduleChange(
           workflowId,
           schedule,
           workflowName,
           catchUp,
+          timezone,
+          jitter,
         ),
     );
   }
@@ -530,11 +578,14 @@ export class ScheduledExecutionService {
   async drain(timeoutMs: number): Promise<void> {
     this.draining = true;
     this.abortBackgroundReads();
+    this.admissionWake?.();
+    this.admissionWake = undefined;
     await this.watcher.stop();
     this.scheduler.stop();
     // Dropped entries' pending-run writes are observed here, since
     // processQueue will never await them.
     const dropped = this.runQueue.splice(0);
+    for (const entry of dropped) this.releasePending(entry);
     const writes = await Promise.allSettled(
       dropped.map((entry) => entry.enqueuePromise),
     );
@@ -581,10 +632,12 @@ export class ScheduledExecutionService {
   ): Promise<readonly AbortedScheduledRun[]> {
     this.stopped = true;
     this.abortBackgroundReads();
+    this.admissionWake?.();
+    this.admissionWake = undefined;
     await this.watcher.stop();
     this.scheduler.stop();
 
-    this.runQueue.length = 0;
+    for (const entry of this.runQueue.splice(0)) this.releasePending(entry);
 
     const waitMs = abortGraceMs === undefined ? undefined : stopGraceFor(
       this.running.values(),
@@ -746,7 +799,7 @@ export class ScheduledExecutionService {
       entry.workflowId === workflowId || entry.workflowName === name
     );
     const oldest = waiting.reduce<number | undefined>((min, entry) => {
-      const at = entry.fireTime?.getTime() ?? entry.enqueuedAt;
+      const at = queuedSince(entry);
       return min === undefined || at < min ? at : min;
     }, undefined);
     return {
@@ -858,6 +911,16 @@ export class ScheduledExecutionService {
     );
   }
 
+  private resolveTimezone(
+    workflowName: string,
+    builtInTimezone: string | undefined,
+  ): string | undefined {
+    return effectiveTimezone(
+      builtInTimezone,
+      this.triggerOverrides.get(workflowName),
+    );
+  }
+
   private resolveCatchUp(
     workflowId: WorkflowId,
     workflowName: string,
@@ -871,17 +934,27 @@ export class ScheduledExecutionService {
     schedule: string | null,
     workflowName: string,
     catchUp?: ScheduleCatchUp,
+    timezone?: string,
+    jitter?: number,
   ): void {
     const effective = this.resolveSchedule(workflowName, schedule);
     if (catchUp) this.builtInCatchUp.set(workflowId, catchUp);
     else this.builtInCatchUp.delete(workflowId);
     if (effective) {
+      const zone = this.resolveTimezone(workflowName, timezone);
       const previous = this.cronExpressions.get(workflowId);
-      this.scheduler.register(workflowId, effective);
+      const previousZone = this.timezones.get(workflowId);
+      this.scheduler.register(workflowId, effective, zone);
+      if (jitter !== undefined) this.jitters.set(workflowId, jitter * 1000);
+      else this.jitters.delete(workflowId);
       this.workflowNames.set(workflowId, workflowName);
       this.cronExpressions.set(workflowId, effective);
-      // time spent unscheduled, or on another expression, was never missed
-      if (this.started && previous !== effective) {
+      if (zone) this.timezones.set(workflowId, zone);
+      else this.timezones.delete(workflowId);
+      // time spent unscheduled, or on another expression or zone, was never missed
+      if (
+        this.started && (previous !== effective || previousZone !== zone)
+      ) {
         this.trackStateWrite(
           this.writeScheduleState(
             workflowId,
@@ -895,18 +968,21 @@ export class ScheduledExecutionService {
         workflowId,
         workflowName,
         cronExpression: effective,
+        ...(zone ? { timezone: zone } : {}),
       });
       const isOverride =
         this.triggerOverrides.get(workflowName)?.schedule !== undefined;
       logger.info(
         isOverride
-          ? "Registered schedule for workflow {name}: {schedule} (serve.yaml override)"
-          : "Registered schedule for workflow {name}: {schedule}",
-        { name: workflowName, schedule: effective },
+          ? "Registered schedule for workflow {name}: {schedule} in {zone} (serve.yaml override)"
+          : "Registered schedule for workflow {name}: {schedule} in {zone}",
+        { name: workflowName, schedule: effective, zone: zone ?? "host zone" },
       );
     } else {
       this.scheduler.unregister(workflowId);
+      this.jitters.delete(workflowId);
       this.cronExpressions.delete(workflowId);
+      this.timezones.delete(workflowId);
       const name = this.workflowNames.get(workflowId) ?? workflowName;
       this.workflowNames.delete(workflowId);
       this.lastQueueDelayMs.delete(name);
@@ -952,6 +1028,8 @@ export class ScheduledExecutionService {
         null,
         workflow.name,
         workflow.catchUp,
+        workflow.timezone,
+        workflow.jitter,
       );
     }
   }
@@ -974,6 +1052,8 @@ export class ScheduledExecutionService {
           workflow?.schedule ?? null,
           workflowName,
           workflow?.catchUp,
+          workflow?.timezone,
+          workflow?.jitter,
         );
         changed++;
       }
@@ -984,6 +1064,7 @@ export class ScheduledExecutionService {
 
       if (
         oldOverride?.schedule === newOverride.schedule &&
+        oldOverride?.timezone === newOverride.timezone &&
         JSON.stringify(oldOverride?.inputs) ===
           JSON.stringify(newOverride.inputs) &&
         JSON.stringify(oldOverride?.catchUp) ===
@@ -1000,6 +1081,8 @@ export class ScheduledExecutionService {
           workflow?.schedule ?? null,
           workflowName,
           workflow?.catchUp,
+          workflow?.timezone,
+          workflow?.jitter,
         );
         changed++;
       } else if (newOverride.schedule) {
@@ -1010,6 +1093,8 @@ export class ScheduledExecutionService {
             null,
             workflow.name,
             workflow.catchUp,
+            workflow.timezone,
+            workflow.jitter,
           );
           changed++;
         } else {
@@ -1182,7 +1267,11 @@ export class ScheduledExecutionService {
     if (pass.signal.aborted) return;
     // with nothing seen before, or measured on another expression, no slot of
     // this one can be called missed
-    if (!stored || stored.cronExpression !== cronExpression) {
+    const zone = this.timezones.get(workflowId);
+    if (
+      !stored || stored.cronExpression !== cronExpression ||
+      stored.timezone !== zone
+    ) {
       await this.writeScheduleState(workflowId, workflowName, now);
       return;
     }
@@ -1190,7 +1279,13 @@ export class ScheduledExecutionService {
 
     const catchUp = this.resolveCatchUp(workflowId, workflowName);
     const watermark = new Date(stored.lastEvaluatedFireTime);
-    let missed = evaluateMissedFires(cronExpression, watermark, now, catchUp);
+    let missed = evaluateMissedFires(
+      cronExpression,
+      watermark,
+      now,
+      catchUp,
+      zone,
+    );
     if (missed.missedCount === 0) return;
     let settled: Date | undefined;
     // history only stops a slot running twice; a miss nothing catches up is
@@ -1211,6 +1306,7 @@ export class ScheduledExecutionService {
           recorded,
           now,
           catchUp,
+          zone,
         );
         settled = recorded;
       }
@@ -1271,11 +1367,19 @@ export class ScheduledExecutionService {
     now: Date,
   ): Promise<void> {
     const own = this.firstOwnFire.get(workflowId)!;
-    if (!own.prior || own.prior.cronExpression !== cronExpression) return;
+    const zone = this.timezones.get(workflowId);
+    if (
+      !own.prior || own.prior.cronExpression !== cronExpression ||
+      own.prior.timezone !== zone
+    ) {
+      return;
+    }
     const missed = evaluateMissedFires(
       cronExpression,
       new Date(own.prior.lastEvaluatedFireTime),
       new Date(Math.min(own.slot.getTime() - 1, now.getTime())),
+      undefined,
+      zone,
     );
     await this.recordMissed(workflowId, workflowName, missed, now);
   }
@@ -1562,6 +1666,8 @@ export class ScheduledExecutionService {
       { name: workflowName },
     );
 
+    // a catch-up fire is already late, so only an on-time fire is held
+    const jitterMs = catchUp ? 0 : this.drawJitter(workflowId, fireTime);
     // Queue the run. Up to maxConcurrentRuns entries run at once (default
     // 1, one at a time as before); a workflow never overlaps itself. Two
     // workflows that touch the same model still exclude each other through
@@ -1584,6 +1690,7 @@ export class ScheduledExecutionService {
       workflowId,
       workflowName,
       fireTime,
+      ...(jitterMs > 0 ? { jitterMs } : {}),
       enqueuedAt: this.now(),
       replayed: false,
       ...(catchUp ? { catchUp: true } : {}),
@@ -1598,14 +1705,15 @@ export class ScheduledExecutionService {
     fireTime: Date,
     catchUpFire?: CatchUpFire,
   ): Promise<FireOutcome> {
-    const fire = this.handleFire(workflowId, fireTime, catchUpFire).then(
-      async (outcome) => {
-        if (!catchUpFire && this.catchUpPassed) {
-          await this.reportUncheckedGap(workflowId);
-        }
-        return outcome;
-      },
-    );
+    const fire = this.handleFire(workflowId, fireTime, catchUpFire)
+      .then(
+        async (outcome) => {
+          if (!catchUpFire && this.catchUpPassed) {
+            await this.reportUncheckedGap(workflowId);
+          }
+          return outcome;
+        },
+      );
     const settled: Promise<void> = fire.then(() => {}, () => {}).finally(() =>
       this.inFlightFires.delete(settled)
     );
@@ -1709,6 +1817,7 @@ export class ScheduledExecutionService {
       }
     }
     const cronExpression = this.cronExpressions.get(workflowId);
+    const timezone = this.timezones.get(workflowId);
     const next = batch.reduce<ScheduleState | null>(
       (state, request) => {
         if (
@@ -1726,6 +1835,7 @@ export class ScheduledExecutionService {
           {
             lastMissed: request.options.lastMissed,
             cronExpression,
+            timezone,
             fired: request.options.fired,
           },
         );
@@ -1859,19 +1969,24 @@ export class ScheduledExecutionService {
    */
   private processQueue(): void {
     while (this.inFlight.size < this.maxConcurrentRuns) {
+      const now = this.now();
       const index = this.runQueue.findIndex((entry) => {
+        if ((heldUntil(entry) ?? now) > now) return false;
         const identity = this.identityOf(entry);
         return !identity.some((key) => this.claimed.has(key)) &&
           !this.deps.busyElsewhere?.(identity) &&
           !this.deps.continuing?.(identity);
       });
-      if (index === -1) return;
+      if (index === -1) {
+        this.armAdmission(now);
+        return;
+      }
       const [entry] = this.runQueue.splice(index, 1);
       const identity = this.identityOf(entry);
       for (const key of identity) this.claimed.add(key);
       const settled: Promise<void> = this.runEntry(entry).finally(() => {
         for (const key of identity) this.claimed.delete(key);
-        if (entry.pendingRunId) this.heldPendingIds.delete(entry.pendingRunId);
+        this.releasePending(entry);
         this.inFlight.delete(settled);
         try {
           this.processQueue();
@@ -1884,6 +1999,43 @@ export class ScheduledExecutionService {
       });
       this.inFlight.add(settled);
     }
+  }
+
+  /** wakes the queue when the earliest jitter-held run is due */
+  private armAdmission(now: number): void {
+    this.admissionWake?.();
+    this.admissionWake = undefined;
+    if (this.stopped || this.draining) return;
+    const due = this.runQueue.reduce<number | undefined>((min, entry) => {
+      const at = heldUntil(entry);
+      return at !== undefined && at > now && (min === undefined || at < min)
+        ? at
+        : min;
+    }, undefined);
+    if (due === undefined) return;
+    this.admissionWake = (this.deps.jitterTimer ?? systemJitterTimer).setTimer(
+      () => {
+        this.admissionWake = undefined;
+        if (!this.stopped && !this.draining) this.processQueue();
+      },
+      due - now,
+    );
+  }
+
+  /**
+   * a uniform offset under the workflow's trigger.jitter, kept below the gap to
+   * its next slot so a held run never starts after the next fire
+   */
+  private drawJitter(workflowId: WorkflowId, fireTime: Date): number {
+    const maxMs = this.jitters.get(workflowId);
+    const cron = this.cronExpressions.get(workflowId);
+    if (maxMs === undefined || cron === undefined) return 0;
+    const next = nextFireTime(cron, fireTime, this.timezones.get(workflowId));
+    const gap = next ? next.getTime() - fireTime.getTime() : Infinity;
+    return jitterOffsetMs(
+      Math.min(maxMs, gap),
+      this.deps.jitterRandom ?? Math.random,
+    );
   }
 
   /**
@@ -1900,17 +2052,29 @@ export class ScheduledExecutionService {
     return [...keys];
   }
 
+  private releasePending(entry: QueuedRun): void {
+    if (entry.pendingRunId) this.heldPendingIds.delete(entry.pendingRunId);
+  }
+
+  private keepsEntry(entry: QueuedRun): boolean {
+    return this.deps.keepsUntilSaved === true &&
+      entry.pendingRunId !== undefined;
+  }
+
+  private async forgetPending(entry: QueuedRun): Promise<void> {
+    if (entry.pendingRunId === undefined) return;
+    await this.deps.pendingRunHook?.delete(entry.pendingRunId);
+  }
+
   /** Never rejects: a failure is logged and the queue keeps going. */
   private async runEntry(entry: QueuedRun): Promise<void> {
     try {
-      const { pendingRunId, enqueuePromise } = entry;
+      const { enqueuePromise } = entry;
       if (enqueuePromise) await enqueuePromise;
       // A drain that began while this entry was dequeued leaves it pending
       // for the next boot to replay rather than starting it now.
       if (this.draining) return;
-      if (pendingRunId && this.deps.pendingRunHook) {
-        await this.deps.pendingRunHook.delete(pendingRunId);
-      }
+      if (!this.keepsEntry(entry)) await this.forgetPending(entry);
       // A queued fire may predate a pause made while it waited, in this
       // process or before a restart. Its pending entry is consumed either way.
       if (this.deps.schedulePauses) {
@@ -1926,6 +2090,7 @@ export class ScheduledExecutionService {
             fireTime: entry.fireTime?.toISOString(),
             replayed: entry.replayed ? true : undefined,
           });
+          if (this.keepsEntry(entry)) await this.forgetPending(entry);
           return;
         }
       }
@@ -1966,6 +2131,7 @@ export class ScheduledExecutionService {
           reason: authorization.reason ?? "denied",
         },
       );
+      if (this.keepsEntry(entry)) await this.forgetPending(entry);
       return;
     }
 
@@ -1978,6 +2144,8 @@ export class ScheduledExecutionService {
     // stop() may have swept `running` while this run was still dequeuing.
     if (this.stopped) this.abortForStop(workflowId, tracked);
     let runId = "";
+    const keeps = this.keepsEntry(entry);
+    let forgotten: Promise<void> | undefined;
 
     try {
       let completedRun: WorkflowRunView | undefined;
@@ -1996,6 +2164,9 @@ export class ScheduledExecutionService {
               workflowIdOrName: authorization.workflowIdOrName,
               inputs: override?.inputs,
               initiatedBy: this.deps.initiatedBy,
+              ...(keeps
+                ? { runId: entry.pendingRunId, runIdRequired: true }
+                : {}),
               ...(fireTime
                 ? {
                   runtimeTags: {
@@ -2013,8 +2184,7 @@ export class ScheduledExecutionService {
                 runId = event.runId;
                 const queueDelayMs = Math.max(
                   0,
-                  this.now() -
-                    (entry.fireTime?.getTime() ?? entry.enqueuedAt),
+                  this.now() - queuedSince(entry),
                 );
                 // Keyed by the resolved name, which queueStatus looks up,
                 // even when a replayed entry carries the workflow's id.
@@ -2058,6 +2228,14 @@ export class ScheduledExecutionService {
                 streamError = event.error.message;
               }
             },
+            keeps
+              ? () => {
+                forgotten = this.forgetPending(entry).catch((error) => {
+                  logger
+                    .warn`The pending entry of scheduled run ${entry.pendingRunId} could not be deleted: ${error}`;
+                });
+              }
+              : undefined,
           );
         },
       );
@@ -2137,6 +2315,7 @@ export class ScheduledExecutionService {
         { name: workflowName, error: message },
       );
     } finally {
+      await forgotten;
       this.running.delete(workflowId);
       if (runId) {
         this.deps.activeRunHook?.delete(runId);

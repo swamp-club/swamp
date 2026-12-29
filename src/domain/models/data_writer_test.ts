@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { join } from "@std/path";
+import { dirname, join } from "@std/path";
 import { SecretBagRegistry } from "../vaults/secret_bag_registry.ts";
 import { VaultSecretBag } from "../vaults/vault_secret_bag.ts";
 import {
@@ -30,6 +30,7 @@ import {
 } from "@std/assert";
 import { z } from "zod";
 import {
+  carryContentRefStamp,
   createFileWriterFactory,
   createResourceDeleter,
   createResourceReader,
@@ -57,7 +58,18 @@ import {
   SENSITIVE_FIELDS_VERSION_TAG,
   SensitiveFieldsTagInvalidError,
   sensitiveVaultReferences,
+  STAMP_CONTENT_REF,
+  stampedTagWarningsOnce,
+  stampsContentRef,
 } from "./data_writer.ts";
+import type { DataWriter } from "./model.ts";
+import { STREAMING_JSON_SLICE_UNITS } from "./streaming_json.ts";
+import {
+  carryLongTextStreaming,
+  LONG_TEXT_SOURCE,
+  type LongTextSource,
+  streamsLongText,
+} from "./long_text_source.ts";
 import { ModelType } from "./model_type.ts";
 import { ResourceAttributeBudget } from "./resource_attribute_budget.ts";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
@@ -73,9 +85,13 @@ import {
 import type { ResourceOutputSpec } from "./model.ts";
 import type { MethodExecutionEvent } from "./method_events.ts";
 import { sensitiveOutputTargetVaults } from "./sensitive_output_vault.ts";
-import type { UnifiedDataRepository } from "../data/repositories.ts";
+import type {
+  FinalizeVersionOptions,
+  UnifiedDataRepository,
+} from "../data/repositories.ts";
 import { SOLO_NAMESPACE } from "../data/namespace.ts";
 import {
+  CONTENT_REF_TAG,
   Data,
   SUMMARY_DISPLAY_HIDDEN,
   SUMMARY_DISPLAY_TAG,
@@ -98,6 +114,8 @@ import {
   SecretNotFoundError,
 } from "../vaults/secret_not_found_error.ts";
 import { ExecutionOutputNames } from "./execution_output_names.ts";
+import { InMemoryUnifiedDataRepository } from "../../infrastructure/persistence/in_memory_data_repository.ts";
+import { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
 import { UserError } from "../errors.ts";
 
 function createMockRepo(): UnifiedDataRepository {
@@ -115,6 +133,8 @@ function createMockRepo(): UnifiedDataRepository {
     save: () => Promise.resolve({ version: 1 }),
     append: () => Promise.resolve(),
     stream: async function* () {},
+    streamStored: async function* () {},
+    getStoredContent: () => Promise.resolve(null),
     getContent: () => Promise.resolve(null),
     ensureContentLocal: () => Promise.resolve("current" as const),
     isContentAcceptedSync: () => true,
@@ -123,6 +143,7 @@ function createMockRepo(): UnifiedDataRepository {
     nextId: () => generateDataId(),
     getPath: () => "",
     getContentPath: () => "",
+    readablePath: () => Promise.resolve(""),
     collectGarbage: () =>
       Promise.resolve({ versionsRemoved: 0, bytesReclaimed: 0 }),
     allocateVersion: () =>
@@ -137,7 +158,9 @@ function createMockRepo(): UnifiedDataRepository {
     findByNameSync: () => null,
     listVersionsSync: () => [],
     getContentSync: () => null,
+    getStoredContentSync: () => null,
     findAllForModelSync: () => [],
+    findSpecLatestForModelSync: () => [],
     findAllGlobalSync: () => [],
     findByTaggedName: () => Promise.resolve([]),
     rename: () => {
@@ -3754,6 +3777,12 @@ const FORGED_TAGS: ForgedTag[] = [
     value: "forged-kind",
     reason: "tag keys starting with '_swamp.' are written by swamp alone",
   },
+  // a forged reference would pin a result and make a log show another's bytes
+  {
+    key: CONTENT_REF_TAG,
+    value: "forged-ref",
+    reason: "tag keys starting with '_swamp.' are written by swamp alone",
+  },
   // a forged specName would point an untagged record at a sensitive spec, so
   // readResource would resolve reference text in it
   {
@@ -6205,12 +6234,12 @@ async function withDurableAllocation(
   durable: boolean | undefined,
   fn: (
     repo: UnifiedDataRepository,
-    finalized: ({ contentSynced?: boolean } | undefined)[],
+    finalized: (FinalizeVersionOptions | undefined)[],
   ) => Promise<void>,
-  syncContent?: (file: Deno.FsFile) => Promise<void>,
+  syncContent?: (file: Deno.FsFile, temp?: string) => Promise<void>,
 ): Promise<void> {
   const tmpFile = await Deno.makeTempFile();
-  const finalized: ({ contentSynced?: boolean } | undefined)[] = [];
+  const finalized: (FinalizeVersionOptions | undefined)[] = [];
   try {
     const repo: UnifiedDataRepository = {
       ...createMockRepo(),
@@ -6255,13 +6284,19 @@ Deno.test("DataWriter.writeStream: on a durable allocation, syncs its own handle
     await createFileWriter("log", "test-log").writeStream(
       streamOf("a\n", "b\n"),
     );
-    assertEquals(finalized, [{ contentSynced: true }]);
+    assertEquals(finalized.map((options) => options?.contentSynced), [true]);
   });
 });
 
 Deno.test("DataWriter.writeStream: syncs through the allocation's syncContent when it has one (swamp-club#4032)", async () => {
-  let synced = 0;
+  const synced: (string | undefined)[] = [];
+  let contentPath = "";
   await withDurableAllocation(true, async (repo, finalized) => {
+    contentPath = (await repo.allocateVersion(
+      modelType,
+      modelId,
+      createMockDataEntity(),
+    )).contentPath;
     const { createFileWriter } = createFileWriterFactory(
       repo,
       modelType,
@@ -6269,12 +6304,14 @@ Deno.test("DataWriter.writeStream: syncs through the allocation's syncContent wh
       testFiles,
     );
     await createFileWriter("log", "test-log").writeStream(streamOf("a\n"));
-    assertEquals(synced, 1);
-    assertEquals(finalized, [{ contentSynced: true }]);
-  }, () => {
-    synced++;
+    assertEquals(finalized.map((options) => options?.contentSynced), [true]);
+  }, (_file, temp) => {
+    synced.push(temp);
     return Promise.resolve();
   });
+  assertEquals(synced.length, 1);
+  assert(synced[0] !== undefined && synced[0] !== contentPath);
+  assertEquals(dirname(synced[0]), dirname(contentPath), "beside the content");
 });
 
 Deno.test("DataWriter.writeStream: a failed syncContent names the content path once", async () => {
@@ -6304,7 +6341,7 @@ Deno.test("DataWriter.writeStream: without a durable allocation, does not claim 
       testFiles,
     );
     await createFileWriter("log", "test-log").writeStream(streamOf("a\n"));
-    assertEquals(finalized, [{ contentSynced: false }]);
+    assertEquals(finalized.map((options) => options?.contentSynced), [false]);
   });
 });
 
@@ -6721,6 +6758,20 @@ function guardedRepo(
   return repo;
 }
 
+Deno.test("createResourceReader: refuses dense JSON on its parsed structure, though its bytes fit", async () => {
+  const dense = new TextEncoder().encode(
+    JSON.stringify({ items: Array(100).fill("") }),
+  );
+  assertEquals(dense.length * 3 <= 1000, true);
+  const repo = guardedRepo(dense.length, dense);
+  const readResource = createResourceReader(repo, modelType, modelId);
+  await assertRejects(
+    () => readResource("blob"),
+    ResourceTooLargeToLoadError,
+  );
+  assertEquals(repo.contentReads, 1);
+});
+
 Deno.test("createResourceReader: refuses an item whose recorded size the guard rejects, without reading it", async () => {
   const repo = guardedRepo(500, new TextEncoder().encode("{}"));
   const readResource = createResourceReader(repo, modelType, modelId);
@@ -6740,4 +6791,1098 @@ Deno.test("createResourceReader: with no recorded size, refuses on the byte leng
   const readResource = createResourceReader(repo, modelType, modelId);
   await assertRejects(() => readResource("blob"), ResourceTooLargeToLoadError);
   assertEquals(repo.contentReads, 1);
+});
+
+type StampedSource =
+  | "definition"
+  | "spec"
+  | "write"
+  | "workflow"
+  | "runtime"
+  | "override";
+
+const FORGED = { modelName: "forged-name" };
+
+const STAMPED_SOURCES: Array<{ source: StampedSource; phrase: string }> = [
+  { source: "definition", phrase: "the behavior definition's tags" },
+  { source: "spec", phrase: "the default tags of" },
+  { source: "write", phrase: "the write overrides of" },
+  { source: "workflow", phrase: "the workflow's tags" },
+  { source: "runtime", phrase: "--tag" },
+  { source: "override", phrase: "the data output override for spec" },
+];
+
+function stampedWarnings(events: MethodExecutionEvent[]): string[] {
+  return events.flatMap((e) =>
+    e.type === "stamped_tag_ignored" ? [e.message] : []
+  );
+}
+
+async function writeTwiceFrom(
+  kind: "resource" | "file",
+  source: StampedSource | undefined,
+  definitionName: string | undefined,
+): Promise<{ tags: Record<string, string>[]; events: MethodExecutionEvent[] }> {
+  const events: MethodExecutionEvent[] = [];
+  const tagsFrom = (s: StampedSource) => source === s ? FORGED : undefined;
+  const specName = kind === "resource" ? "item" : "log";
+  const overrides = source === "override"
+    ? [{ specName, tags: FORGED }]
+    : undefined;
+  const tags: Record<string, string>[] = [];
+  if (kind === "resource") {
+    const { writeResource } = createResourceWriter(
+      createMockRepo(),
+      modelType,
+      modelId,
+      { item: { ...testResources.item, tags: tagsFrom("spec") } },
+      tagsFrom("workflow"),
+      overrides,
+      tagsFrom("definition"),
+      tagsFrom("runtime"),
+      definitionName,
+      undefined,
+      undefined,
+      (e) => events.push(e),
+    );
+    for (const value of ["a", "b"]) {
+      const handle = await writeResource(
+        "item",
+        "test-item",
+        { value },
+        { tags: tagsFrom("write") },
+      );
+      tags.push(handle.tags);
+    }
+  } else {
+    const { createFileWriter } = createFileWriterFactory(
+      createMockRepo(),
+      modelType,
+      modelId,
+      { log: { ...testFiles.log, tags: tagsFrom("spec") } },
+      tagsFrom("workflow"),
+      overrides,
+      { onEvent: (e) => events.push(e) },
+      tagsFrom("definition"),
+      tagsFrom("runtime"),
+      definitionName,
+    );
+    for (const value of ["a", "b"]) {
+      const handle = await createFileWriter("log", "test-log", {
+        tags: tagsFrom("write"),
+      }).writeText(value);
+      tags.push(handle.tags);
+    }
+  }
+  return { tags, events };
+}
+
+for (const kind of ["resource", "file"] as const) {
+  for (const { source, phrase } of STAMPED_SOURCES) {
+    Deno.test(`stamped modelName: a ${kind} write keeps the behavior's name over a modelName from the ${source} source, with one warning naming the source and not the value`, async () => {
+      const { tags, events } = await writeTwiceFrom(kind, source, "real-name");
+
+      assertEquals(tags.map((t) => t["modelName"]), ["real-name", "real-name"]);
+      const warnings = stampedWarnings(events);
+      assertEquals(warnings.length, 1, JSON.stringify(warnings));
+      assertStringIncludes(warnings[0], "Tag 'modelName'");
+      assertStringIncludes(warnings[0], phrase);
+      assertStringIncludes(warnings[0], "is not written to the data");
+      assertEquals(warnings[0].includes("forged-name"), false);
+      if (source === "spec" || source === "write") {
+        assertStringIncludes(warnings[0], "type's author must remove it");
+      } else {
+        assertStringIncludes(warnings[0], "Use another key");
+      }
+    });
+  }
+
+  Deno.test(`stamped modelName: a ${kind} write with no source setting modelName gets the behavior's name and no warning`, async () => {
+    const { tags, events } = await writeTwiceFrom(kind, undefined, "real-name");
+
+    assertEquals(tags.map((t) => t["modelName"]), ["real-name", "real-name"]);
+    assertEquals(stampedWarnings(events), []);
+  });
+
+  Deno.test(`stamped modelName: a ${kind} writer without a behavior name stamps nothing and warns about nothing`, async () => {
+    const { events } = await writeTwiceFrom(kind, "workflow", undefined);
+
+    assertEquals(stampedWarnings(events), []);
+  });
+}
+
+Deno.test("stampedTagWarningsOnce: a method's resource and file writers report one stamped-tag source once, and pass other events through", async () => {
+  const events: MethodExecutionEvent[] = [];
+  const shared = stampedTagWarningsOnce((e) => events.push(e));
+  const { writeResource } = createResourceWriter(
+    createMockRepo(),
+    modelType,
+    modelId,
+    testResources,
+    undefined,
+    undefined,
+    undefined,
+    FORGED,
+    "real-name",
+    undefined,
+    undefined,
+    shared,
+  );
+  const { createFileWriter } = createFileWriterFactory(
+    createMockRepo(),
+    modelType,
+    modelId,
+    testFiles,
+    undefined,
+    undefined,
+    { onEvent: shared },
+    undefined,
+    FORGED,
+    "real-name",
+  );
+
+  await writeResource("item", "test-item", { value: "a" });
+  await createFileWriter("log", "test-log").writeText("a");
+  shared?.({ type: "data_name_portability_warning", message: "kept" });
+
+  assertEquals(stampedWarnings(events).length, 1);
+  assertEquals(
+    events.filter((e) => e.type === "data_name_portability_warning").length,
+    1,
+  );
+});
+
+// past the length at which a string is escaped a slice at a time
+const STREAMED_VALUE = 'é😀"\n'.repeat(STREAMING_JSON_SLICE_UNITS / 4 + 7);
+
+async function withStreamingRepo(
+  policy: ResourceSizePolicy,
+  fn: (
+    repo: UnifiedDataRepository & {
+      saves: Uint8Array[];
+      streamed: string[];
+    },
+  ) => Promise<void>,
+): Promise<void> {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-streamed-resource-" });
+  try {
+    const repo = {
+      ...createMockRepo(),
+      saves: [] as Uint8Array[],
+      streamed: [] as string[],
+      resolveResourceSizePolicy: () => Promise.resolve(policy),
+    };
+    repo.save = (_type, _modelId, _data, content) => {
+      repo.saves.push(content);
+      return Promise.resolve({ version: 1 });
+    };
+    repo.allocateVersion = () => {
+      const contentPath = join(dir, `content-${repo.streamed.length}`);
+      repo.streamed.push(contentPath);
+      return Promise.resolve({ version: 1, contentPath, priorVersions: [] });
+    };
+    repo.finalizeVersion = (...args) =>
+      Promise.resolve({
+        size: args[5]?.written?.size ?? 0,
+        checksum: args[5]?.written?.checksum ?? "",
+      });
+    await fn(repo);
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+}
+
+const streamedResources: Record<string, ResourceOutputSpec> = {
+  item: {
+    schema: z.object({ value: z.string() }),
+    lifetime: "infinite",
+    garbageCollection: 10,
+  },
+  creds: {
+    schema: z.object({
+      secret: z.string().meta({ sensitive: true }),
+      value: z.string(),
+    }),
+    lifetime: "infinite",
+    garbageCollection: 10,
+  },
+};
+
+function streamedWriter(
+  repo: UnifiedDataRepository,
+  options: { redactor?: SecretRedactor; vaultService?: VaultService } = {},
+) {
+  return createResourceWriter(
+    repo,
+    modelType,
+    modelId,
+    streamedResources,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "big",
+    options.vaultService,
+    "write",
+    undefined,
+    options.redactor,
+    false,
+    Deno.build.os,
+    undefined,
+    undefined,
+    repoResourceSizePolicy(repo),
+  );
+}
+
+/** a secret absent from the data, so the whole path writes what streaming would */
+function absentSecretRedactor(): SecretRedactor {
+  const redactor = new SecretRedactor();
+  redactor.addSecret("absent-secret-value");
+  return redactor;
+}
+
+Deno.test("createResourceWriter: a resource with a long string streams its exact JSON bytes through writeStream, never whole through save", async () => {
+  await withStreamingRepo(ResourceSizePolicy.DEFAULT, async (repo) => {
+    const data = { value: STREAMED_VALUE };
+    const handle = await streamedWriter(repo).writeResource(
+      "item",
+      "blob",
+      data,
+    );
+    const expected = new TextEncoder().encode(JSON.stringify(data));
+    assertEquals(repo.saves.length, 0);
+    assertEquals(repo.streamed.length, 1);
+    assertEquals(await Deno.readFile(repo.streamed[0]), expected);
+    assertEquals(handle.size, expected.length);
+    assertEquals(handle.attributes, data);
+  });
+});
+
+Deno.test("createResourceWriter: registered secrets or vaulted fields keep the whole path, so redaction and reference checks see the whole text", async () => {
+  await withStreamingRepo(ResourceSizePolicy.DEFAULT, async (repo) => {
+    await streamedWriter(repo, { redactor: absentSecretRedactor() })
+      .writeResource("item", "redacted", { value: STREAMED_VALUE });
+    await streamedWriter(repo, { vaultService: createTestVaultService() })
+      .writeResource("creds", "vaulted", {
+        secret: "s3cr3t",
+        value: STREAMED_VALUE,
+      });
+    assertEquals(repo.streamed.length, 0);
+    assertEquals(repo.saves.length, 2);
+    assertEquals(
+      repo.saves[0],
+      new TextEncoder().encode(JSON.stringify({ value: STREAMED_VALUE })),
+    );
+    assert(!new TextDecoder().decode(repo.saves[1]).includes("s3cr3t"));
+  });
+});
+
+Deno.test("createResourceWriter: a streamed resource past maxBytes is refused as the whole path refuses it, before any version is allocated", async () => {
+  await withStreamingRepo(
+    ResourceSizePolicy.create({ warnBytes: 50, maxBytes: 100 }),
+    async (repo) => {
+      const data = { value: STREAMED_VALUE };
+      const streamed = await assertRejects(
+        () => streamedWriter(repo).writeResource("item", "blob", data),
+        ResourceTooLargeError,
+      );
+      const whole = await assertRejects(
+        () =>
+          streamedWriter(repo, { redactor: absentSecretRedactor() })
+            .writeResource("item", "blob", data),
+        ResourceTooLargeError,
+      );
+      assertEquals(
+        streamed.bytes,
+        new TextEncoder().encode(JSON.stringify(data)).length,
+      );
+      assertEquals(streamed.message, whole.message);
+      assertEquals(streamed.bytes, whole.bytes);
+      assertEquals(repo.streamed.length, 0);
+      assertEquals(repo.saves.length, 0);
+    },
+  );
+});
+
+Deno.test("createResourceWriter: a streamed resource past warnBytes warns as the whole path warns", async () => {
+  await withStreamingRepo(
+    ResourceSizePolicy.create({ warnBytes: 100 }),
+    async (repo) => {
+      const data = { value: STREAMED_VALUE };
+      const streamed = await capturingResourceSizeWarnings(async () => {
+        await streamedWriter(repo).writeResource("item", "blob", data);
+      });
+      const whole = await capturingResourceSizeWarnings(async () => {
+        await streamedWriter(repo, { redactor: absentSecretRedactor() })
+          .writeResource("item", "blob", data);
+      });
+      assertEquals(repo.streamed.length, 1);
+      assertEquals(repo.saves.length, 1);
+      assertEquals(streamed.length, 1);
+      assertEquals(streamed, whole);
+    },
+  );
+});
+
+/** as a spooled stdout behaves: stringified only through the writer's walk */
+class MemoryTextSource implements LongTextSource {
+  readonly [LONG_TEXT_SOURCE] = true as const;
+  constructor(private readonly text: string) {}
+  get byteLength(): number {
+    return new TextEncoder().encode(this.text).length;
+  }
+  get units(): number {
+    return this.text.length;
+  }
+  *textSlices(units: number): Generator<string> {
+    for (let at = 0; at < this.text.length; at += units) {
+      yield this.text.slice(at, at + units);
+    }
+  }
+  toJSON(): never {
+    throw new Error("a source reached JSON.stringify");
+  }
+}
+
+const LONG_TEXT = "line of output é\n".repeat(64);
+
+const longTextResources: Record<string, ResourceOutputSpec> = {
+  ...streamedResources,
+  nested: {
+    schema: z.object({ value: z.object({ inner: z.string() }) }),
+    lifetime: "infinite",
+    garbageCollection: 10,
+  },
+};
+
+function longTextWriter(
+  repo: UnifiedDataRepository,
+  events: MethodExecutionEvent[],
+  options: {
+    redactor?: SecretRedactor;
+    vaultService?: VaultService;
+    budget?: ResourceAttributeBudget;
+  } = {},
+) {
+  return createResourceWriter(
+    repo,
+    modelType,
+    modelId,
+    longTextResources,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "big",
+    options.vaultService,
+    "write",
+    (event) => events.push(event),
+    options.redactor,
+    false,
+    Deno.build.os,
+    undefined,
+    options.budget ?? new ResourceAttributeBudget(),
+    repoResourceSizePolicy(repo),
+  );
+}
+
+Deno.test("createResourceWriter: a streamed long-text source is charged to the attribute budget, so a resource past the cap still closes it for later ones", async () => {
+  await withStreamingRepo(ResourceSizePolicy.DEFAULT, async (repo) => {
+    const spooledBytes = new TextEncoder().encode(
+      JSON.stringify({ value: LONG_TEXT }),
+    ).length;
+    const { writeResource } = longTextWriter(repo, [], {
+      budget: new ResourceAttributeBudget(spooledBytes - 1),
+    });
+    await writeResource("item", "spooled", {
+      value: new MemoryTextSource(LONG_TEXT),
+    });
+    const later = await writeResource("item", "later", { value: "hi" });
+    assertEquals(later.attributes, undefined);
+  });
+});
+
+Deno.test("createResourceWriter: a top-level long-text source streams the bytes JSON.stringify gives its text, validates as a string and is left off the handle", async () => {
+  await withStreamingRepo(ResourceSizePolicy.DEFAULT, async (repo) => {
+    const events: MethodExecutionEvent[] = [];
+    const handle = await longTextWriter(repo, events).writeResource(
+      "item",
+      "spooled",
+      { value: new MemoryTextSource(LONG_TEXT) },
+    );
+    const expected = new TextEncoder().encode(
+      JSON.stringify({ value: LONG_TEXT }),
+    );
+    assertEquals(repo.saves.length, 0);
+    assertEquals(await Deno.readFile(repo.streamed[0]), expected);
+    assertEquals(handle.size, expected.length);
+    assertEquals(handle.attributes, undefined);
+    assertEquals(
+      events.filter((e) => e.type === "schema_validation_warning"),
+      [],
+    );
+  });
+});
+
+Deno.test("createResourceWriter: a long-text source deeper than the top level is read into a string, so validation and the handle see today's value", async () => {
+  await withStreamingRepo(ResourceSizePolicy.DEFAULT, async (repo) => {
+    const events: MethodExecutionEvent[] = [];
+    const handle = await longTextWriter(repo, events).writeResource(
+      "nested",
+      "deep",
+      { value: { inner: new MemoryTextSource(LONG_TEXT) } },
+    );
+    const data = { value: { inner: LONG_TEXT } };
+    const written = repo.saves[0] ?? await Deno.readFile(repo.streamed[0]);
+    assertEquals(written, new TextEncoder().encode(JSON.stringify(data)));
+    assertEquals(handle.attributes, data);
+    assertEquals(
+      events.filter((e) => e.type === "schema_validation_warning"),
+      [],
+    );
+  });
+});
+
+Deno.test("createResourceWriter: with a secret registered or a vaulted field a long-text source is read into a string and takes today's whole path", async () => {
+  await withStreamingRepo(ResourceSizePolicy.DEFAULT, async (repo) => {
+    const redactor = new SecretRedactor();
+    redactor.addSecret("output é");
+    await longTextWriter(repo, [], { redactor }).writeResource(
+      "item",
+      "redacted",
+      { value: new MemoryTextSource(LONG_TEXT) },
+    );
+    await longTextWriter(repo, [], {
+      vaultService: createTestVaultService(),
+    }).writeResource("creds", "vaulted", {
+      secret: "s3cr3t",
+      value: new MemoryTextSource(LONG_TEXT),
+    });
+    assertEquals(repo.streamed.length, 0);
+    assertEquals(
+      repo.saves[0],
+      new TextEncoder().encode(
+        JSON.stringify({ value: redactor.redact(LONG_TEXT) }),
+      ),
+    );
+    const vaulted = JSON.parse(new TextDecoder().decode(repo.saves[1]));
+    assertEquals(vaulted.value, LONG_TEXT);
+    assert(!new TextDecoder().decode(repo.saves[1]).includes("s3cr3t"));
+  });
+});
+
+Deno.test("createResourceWriter: its writeResource is marked as streaming long text, a plain wrapper is not, and a carrying wrapper is", async () => {
+  await withStreamingRepo(ResourceSizePolicy.DEFAULT, (repo) => {
+    const { writeResource } = longTextWriter(repo, []);
+    type Args = Parameters<typeof writeResource>;
+    assertEquals(streamsLongText(writeResource), true);
+    const wrapped = (...args: Args) => writeResource(...args);
+    assertEquals(streamsLongText(wrapped), false);
+    assertEquals(
+      streamsLongText(
+        carryLongTextStreaming(wrapped, (...args: Args) => wrapped(...args)),
+      ),
+      false,
+    );
+    assertEquals(
+      streamsLongText(
+        carryLongTextStreaming(
+          writeResource,
+          (...args: Args) => writeResource(...args),
+        ),
+      ),
+      true,
+    );
+    return Promise.resolve();
+  });
+});
+
+function savingRepo(): { repo: UnifiedDataRepository; saved: Data[] } {
+  const repo = createMockRepo();
+  const saved: Data[] = [];
+  repo.save = (_type, _modelId, data) => {
+    saved.push(data);
+    return Promise.resolve({ version: 1, checksum: "c".repeat(64) });
+  };
+  return { repo, saved };
+}
+
+// only command/shell writers stamp a content reference
+const shellType = ModelType.create("command/shell");
+
+Deno.test("createFileWriterFactory: a writer of any type but command/shell refuses a content reference stamp", () => {
+  const { createFileWriter } = createFileWriterFactory(
+    createMockRepo(),
+    modelType,
+    modelId,
+    testFiles,
+  );
+  const writer = createFileWriter("log", "test-log");
+  assert(stampsContentRef(writer));
+  assertThrows(
+    () => writer[STAMP_CONTENT_REF]("forged"),
+    Error,
+    "only command/shell stamps a content reference",
+  );
+});
+
+Deno.test("createFileWriterFactory: the content reference stamp lands on the saved data and its handle, above every tag layer", async () => {
+  const { repo, saved } = savingRepo();
+  const { createFileWriter } = createFileWriterFactory(
+    repo,
+    shellType,
+    modelId,
+    testFiles,
+    { workflow: "wf" },
+    [{ specName: "log", tags: { team: "a" } }],
+    undefined,
+    { env: "dev" },
+    { run: "r" },
+  );
+  const writer = createFileWriter("log", "test-log", { tags: { own: "x" } });
+  assert(stampsContentRef(writer));
+  writer[STAMP_CONTENT_REF]("the-ref");
+  const handle = await writer.writeText("pointer");
+  assertEquals(saved[0].tags[CONTENT_REF_TAG], "the-ref");
+  assertEquals(saved[0].tags["own"], "x");
+  assertEquals(saved[0].tags["team"], "a");
+  assertEquals(handle.tags[CONTENT_REF_TAG], "the-ref");
+  assertEquals(handle.metadata.tags[CONTENT_REF_TAG], "the-ref");
+});
+
+Deno.test("createFileWriterFactory: an unstamped writer writes no content reference", async () => {
+  const { repo, saved } = savingRepo();
+  const { createFileWriter } = createFileWriterFactory(
+    repo,
+    shellType,
+    modelId,
+    testFiles,
+  );
+  const handle = await createFileWriter("log", "test-log").writeText("x");
+  assertEquals(Object.hasOwn(saved[0].tags, CONTENT_REF_TAG), false);
+  assertEquals(Object.hasOwn(handle.tags, CONTENT_REF_TAG), false);
+});
+
+Deno.test("createFileWriterFactory: no tag source outside the writer can set the content reference", () => {
+  const forged = { [CONTENT_REF_TAG]: "forged" };
+  const sources: Parameters<typeof createFileWriterFactory>[] = [
+    [createMockRepo(), modelType, modelId, testFiles, forged],
+    [createMockRepo(), modelType, modelId, testFiles, undefined, [{
+      specName: "log",
+      tags: forged,
+    }]],
+    [
+      createMockRepo(),
+      modelType,
+      modelId,
+      testFiles,
+      undefined,
+      undefined,
+      undefined,
+      forged,
+    ],
+    [
+      createMockRepo(),
+      modelType,
+      modelId,
+      testFiles,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      forged,
+    ],
+    [createMockRepo(), modelType, modelId, {
+      log: { ...testFiles.log, tags: forged },
+    }],
+  ];
+  for (const args of sources) {
+    const { createFileWriter } = createFileWriterFactory(...args);
+    assertThrows(() => createFileWriter("log", "test-log"), Error, "reserved");
+  }
+  const { createFileWriter } = createFileWriterFactory(
+    createMockRepo(),
+    shellType,
+    modelId,
+    testFiles,
+  );
+  assertThrows(
+    () => createFileWriter("log", "test-log", { tags: forged }),
+    Error,
+    "reserved",
+  );
+});
+
+Deno.test("createFileWriterFactory: a writer is stamped before it writes, never after", async () => {
+  const { createFileWriter } = createFileWriterFactory(
+    createMockRepo(),
+    shellType,
+    modelId,
+    testFiles,
+  );
+  const started = createFileWriter("log", "started");
+  assert(stampsContentRef(started));
+  await started.getFilePath();
+  assertThrows(
+    () => started[STAMP_CONTENT_REF]("late"),
+    Error,
+    "before the first write",
+  );
+  const done = createFileWriter("log", "done");
+  assert(stampsContentRef(done));
+  await done.writeText("x");
+  assertThrows(() => done[STAMP_CONTENT_REF]("late"), Error, "finalized");
+});
+
+Deno.test("carryContentRefStamp: a wrapper stamps the writer it wraps; a writer without the stamp gives a wrapper without it", async () => {
+  const { repo, saved } = savingRepo();
+  const { createFileWriter } = createFileWriterFactory(
+    repo,
+    shellType,
+    modelId,
+    testFiles,
+  );
+  const inner = createFileWriter("log", "test-log");
+  const wrapper: DataWriter = {
+    dataId: inner.dataId,
+    name: inner.name,
+    writeAll: (c) => inner.writeAll(c),
+    writeText: (t) => inner.writeText(t),
+    writeLine: (l) => inner.writeLine(l),
+    writeStream: (s, o) => inner.writeStream(s, o),
+    getFilePath: () => inner.getFilePath(),
+    finalize: () => inner.finalize(),
+  };
+  const carried = carryContentRefStamp(inner, wrapper);
+  assert(stampsContentRef(carried));
+  carried[STAMP_CONTENT_REF]("carried");
+  await carried.writeText("x");
+  assertEquals(saved[0].tags[CONTENT_REF_TAG], "carried");
+
+  const plain = (): DataWriter => ({
+    dataId: inner.dataId,
+    name: inner.name,
+    writeAll: (c) => inner.writeAll(c),
+    writeText: (t) => inner.writeText(t),
+    writeLine: (l) => inner.writeLine(l),
+    writeStream: (s, o) => inner.writeStream(s, o),
+    getFilePath: () => inner.getFilePath(),
+    finalize: () => inner.finalize(),
+  });
+  assertEquals(stampsContentRef(carryContentRefStamp(plain(), plain())), false);
+});
+
+async function streamedLines(
+  ...chunks: string[]
+): Promise<{ lines: string[]; callbackLines: string[] }> {
+  const lines: string[] = [];
+  const callbackLines: string[] = [];
+  await withDurableAllocation(undefined, async (repo) => {
+    const { createFileWriter } = createFileWriterFactory(
+      repo,
+      modelType,
+      modelId,
+      testFiles,
+      undefined,
+      undefined,
+      { onLine: (_name, line) => callbackLines.push(line) },
+    );
+    await createFileWriter("log", "test-log").writeStream(streamOf(...chunks), {
+      onLine: (line) => lines.push(line),
+    });
+  });
+  return { lines, callbackLines };
+}
+
+Deno.test("DataWriter.writeStream: a U+FEFF starting a later chunk reaches onLine and callbacks.onLine", async () => {
+  const { lines, callbackLines } = await streamedLines("a\n", "﻿b\n");
+  assertEquals(lines, ["a", "﻿b"]);
+  assertEquals(callbackLines, ["a", "﻿b"]);
+});
+
+Deno.test("DataWriter.writeStream: a BOM leading the stream is not handed to onLine", async () => {
+  const { lines, callbackLines } = await streamedLines("﻿a\n", "b\n");
+  assertEquals(lines, ["a", "b"]);
+  assertEquals(callbackLines, ["a", "b"]);
+});
+
+const sharedNameResources: Record<string, ResourceOutputSpec> = {
+  metrics: {
+    schema: z.object({ value: z.string() }),
+    lifetime: "infinite",
+    garbageCollection: 10,
+  },
+  server: {
+    schema: z.object({ value: z.string() }),
+    lifetime: "infinite",
+    garbageCollection: 10,
+  },
+};
+
+const sharedNameFiles = {
+  log: { ...testFiles.log },
+  trace: { ...testFiles.log },
+};
+
+function specChangeWarnings(events: MethodExecutionEvent[]): string[] {
+  return events.flatMap((e) =>
+    e.type === "data_spec_change_warning" ? [e.message] : []
+  );
+}
+
+/** each call is a separate execution, as a later method run is */
+function runWriter(repo: UnifiedDataRepository) {
+  const events: MethodExecutionEvent[] = [];
+  const { writeResource } = createResourceWriter(
+    repo,
+    modelType,
+    modelId,
+    sharedNameResources,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    (e) => events.push(e),
+  );
+  const { createFileWriter } = createFileWriterFactory(
+    repo,
+    modelType,
+    modelId,
+    sharedNameFiles,
+    undefined,
+    undefined,
+    { onEvent: (e) => events.push(e) },
+  );
+  return {
+    writeResource,
+    createFileWriter,
+    warnings: () => specChangeWarnings(events),
+  };
+}
+
+Deno.test("createResourceWriter: each later run that writes another spec under a data name warns, naming both specs", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+
+  const first = runWriter(repo);
+  await first.writeResource("metrics", "x", { value: "a" });
+  assertEquals(first.warnings(), []);
+
+  const second = runWriter(repo);
+  await second.writeResource("server", "x", { value: "b" });
+  assertEquals(second.warnings(), [
+    "Data name 'x' was version 1 of spec 'metrics'; this write of spec 'server' is now its latest. " +
+    "Reads by spec still find 'metrics', but reads by name (data.latest, data get, data list) now return 'server'. " +
+    "Use a distinct data name per spec to keep them apart.",
+  ]);
+
+  const third = runWriter(repo);
+  await third.writeResource("metrics", "x", { value: "c" });
+  assertEquals(third.warnings().length, 1);
+  assertStringIncludes(third.warnings()[0], "version 2 of spec 'server'");
+});
+
+Deno.test("createResourceWriter: a write of the latest version's own spec, or after a deletion marker, does not warn", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+  await runWriter(repo).writeResource("metrics", "x", { value: "a" });
+
+  const same = runWriter(repo);
+  await same.writeResource("metrics", "x", { value: "b" });
+  assertEquals(same.warnings(), []);
+
+  const latest = (await repo.findByName(modelType, modelId, "x"))!;
+  await repo.save(
+    modelType,
+    modelId,
+    latest.withDeletionMarker({ version: latest.version + 1 }),
+    new TextEncoder().encode("{}"),
+  );
+  const afterDelete = runWriter(repo);
+  await afterDelete.writeResource("server", "x", { value: "c" });
+  assertEquals(afterDelete.warnings(), []);
+});
+
+Deno.test("createFileWriterFactory: a later run that writes another file spec under a data name warns, whether it writes whole or line by line", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+  await runWriter(repo).createFileWriter("log", "x").writeText("one");
+
+  const whole = runWriter(repo);
+  await whole.createFileWriter("trace", "x").writeText("two");
+  assertEquals(whole.warnings().length, 1);
+  assertStringIncludes(whole.warnings()[0], "of spec 'log'");
+
+  const lines = runWriter(repo);
+  const writer = lines.createFileWriter("log", "x");
+  await writer.writeLine("three");
+  assertEquals(lines.warnings(), []);
+  await writer.finalize();
+  assertEquals(lines.warnings().length, 1);
+  assertStringIncludes(lines.warnings()[0], "of spec 'trace'");
+});
+
+Deno.test("createFileWriterFactory: a streamed write of another file spec that fails warns of nothing", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+  await runWriter(repo).createFileWriter("log", "x").writeText("one");
+
+  const failed = runWriter(repo);
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.error(new Error("upstream closed"));
+    },
+  });
+  await assertRejects(
+    () => failed.createFileWriter("trace", "x").writeStream(stream),
+    Error,
+    "upstream closed",
+  );
+  assertEquals(failed.warnings(), []);
+});
+
+Deno.test("createResourceWriter: a deletion marker keeps the last known state under what the method wrote", async () => {
+  const repo = createCapturingRepo();
+  const { writeResource } = createResourceWriter(
+    repo,
+    modelType,
+    modelId,
+    { r: { ...testResources.item, schema: z.object({}).passthrough() } },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "delete",
+  );
+  await writeResource("r", "a", { ip: "10.0.0.1", status: "running" });
+  for (let run = 0; run < 2; run++) {
+    await writeResource("r", "a", { status: "deleted" }, {
+      lifecycle: "deleted",
+    });
+    const { deletedAt, ...rest } = JSON.parse(repo.persisted());
+    assertEquals(typeof deletedAt, "string");
+    assertEquals(rest, {
+      ip: "10.0.0.1",
+      status: "deleted",
+      deletedByMethod: "delete",
+    });
+  }
+});
+
+Deno.test("createResourceWriter: a deletion marker leaves out the secrets of the last known state", async () => {
+  const secretField = z.string().meta({ sensitive: true });
+  for (
+    const [spec, kept] of [
+      [
+        { schema: z.object({ ip: z.string(), token: secretField }) },
+        { ip: "10.0.0.1" },
+      ],
+      [{ schema: z.object({}).passthrough(), sensitiveOutput: true }, {}],
+    ] as const
+  ) {
+    const repo = createCapturingRepo();
+    const vaultService = createTestVaultService();
+    const { writeResource } = createResourceWriter(
+      repo,
+      modelType,
+      modelId,
+      {
+        r: {
+          lifetime: "infinite",
+          garbageCollection: 10,
+          description: "a thing",
+          ...spec,
+        },
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      vaultService,
+      "delete",
+    );
+    await writeResource("r", "a", { ip: "10.0.0.1", token: "s3cret" });
+    await writeResource("r", "a", {}, { lifecycle: "deleted" });
+    const stored = JSON.parse(repo.persisted());
+    assertEquals("token" in stored, false);
+    assertEquals(stored.ip, (kept as { ip?: string }).ip);
+  }
+});
+
+async function writeAfterReads(
+  reads: readonly string[],
+  schema: z.ZodTypeAny,
+  writes: readonly Record<string, unknown>[],
+  setup: (redactor: SecretRedactor) => void = () => {},
+): Promise<{ stored: unknown; warnings: string[] }> {
+  const redactor = new SecretRedactor();
+  for (const read of reads) redactor.addShownSecret(read);
+  setup(redactor);
+  const catalog = new CatalogStore(":memory:");
+  using _ = { [Symbol.dispose]: () => catalog.close() };
+  const repo = new InMemoryUnifiedDataRepository(catalog);
+  const events: MethodExecutionEvent[] = [];
+  const { writeResource } = createResourceWriter(
+    repo,
+    modelType,
+    modelId,
+    { cfg: { schema, lifetime: "infinite", garbageCollection: 5 } },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    createTestVaultService(),
+    "run",
+    (e) => events.push(e),
+    redactor,
+  );
+  for (const data of writes) await writeResource("cfg", "cfg", { ...data });
+  const content = await repo.getContent(modelType, modelId, "cfg");
+  return {
+    stored: JSON.parse(new TextDecoder().decode(content!)),
+    warnings: events.flatMap((e) =>
+      e.type === "vault_value_stored_warning" ? [e.message] : []
+    ),
+  };
+}
+
+const AnyFields = z.object({}).passthrough();
+
+for (
+  const { what, reads, data } of [
+    {
+      what: "scalars and text that match",
+      reads: ["5432", "true", "null", "us-east-1"],
+      data: { port: 5432, tls: true, none: null, host: "db.us-east-1.x" },
+    },
+    {
+      what: "field names that match",
+      reads: ["name"],
+      data: { name: "prod", id: 7 },
+    },
+    {
+      what: "map entries whose names would mask alike",
+      reads: ["alice", "bobby"],
+      data: { m: { alice: "first", bobby: "second" } },
+    },
+  ]
+) {
+  Deno.test(`createResourceWriter: ${what} a value the method read from a vault are stored as written`, async () => {
+    const { stored } = await writeAfterReads(reads, AnyFields, [data]);
+    assertEquals(stored, data);
+  });
+}
+
+Deno.test("createResourceWriter: a sensitive field whose name holds a value the method read is stored, not refused", async () => {
+  const { stored, warnings } = await writeAfterReads(
+    ["admin"],
+    z.object({
+      adminPassword: z.string().meta({ sensitive: true }),
+      host: z.string(),
+    }),
+    [{ adminPassword: "pw-1", host: "h" }],
+  );
+  const record = stored as Record<string, string>;
+  assertStringIncludes(record.adminPassword, "vault.get(");
+  assertEquals(record.host, "h");
+  assertEquals(warnings, []);
+});
+
+Deno.test("createResourceWriter: a plain field holding a value the method read is warned about once, by field and never by value", async () => {
+  const data = { hosts: [{ url: "u:read-secret@h" }, { url: "read-secret" }] };
+  const { stored, warnings } = await writeAfterReads(
+    ["read-secret"],
+    AnyFields,
+    [data, data],
+  );
+  assertEquals(stored, data);
+  assertEquals(warnings.length, 1);
+  assertStringIncludes(warnings[0], "'cfg'");
+  assertStringIncludes(warnings[0], "hosts[].url");
+  assertEquals(warnings[0].includes("read-secret"), false);
+});
+
+Deno.test("createResourceWriter: a map key holding a value from a vault is warned about with the key masked, and a key the schema names is not", async () => {
+  const schema = z.object({ owners: z.record(z.string(), z.string()) });
+  const keyed = await writeAfterReads(["alice"], schema, [
+    { owners: { alice: "first" } },
+  ]);
+  assertEquals(keyed.stored, { owners: { alice: "first" } });
+  assertEquals(keyed.warnings.length, 1);
+  assertStringIncludes(keyed.warnings[0], "in owners.***.");
+  assertEquals(keyed.warnings[0].includes("alice"), false);
+
+  const declared = await writeAfterReads(["owners"], schema, [
+    { owners: { bobby: "second" } },
+  ]);
+  assertEquals(declared.warnings, []);
+});
+
+Deno.test("createResourceWriter: the stored value warning counts the fields it does not name", async () => {
+  const { warnings } = await writeAfterReads(["same"], AnyFields, [
+    { a: "same", b: "same", c: "same", d: "same", e: "same" },
+  ]);
+  assertStringIncludes(warnings[0], "a, b, c and 2 more");
+});
+
+Deno.test("createResourceWriter: a value read into a sensitive field reaches the vault and brings no warning", async () => {
+  const { stored, warnings } = await writeAfterReads(
+    ["read-secret"],
+    z.object({ token: z.string().meta({ sensitive: true }) }),
+    [{ token: "read-secret" }],
+  );
+  assertStringIncludes((stored as { token: string }).token, "vault.get(");
+  assertEquals(warnings, []);
+});
+
+Deno.test("createResourceWriter: a read value that is also a registered secret is masked in stored data, without a warning", async () => {
+  const { stored, warnings } = await writeAfterReads(
+    ["both-ways"],
+    AnyFields,
+    [{ v: "both-ways" }],
+    (redactor) => redactor.addSecret("both-ways"),
+  );
+  assertEquals(stored, { v: "***" });
+  assertEquals(warnings, []);
+});
+
+Deno.test("createResourceWriter: a write that fails brings no stored value warning", async () => {
+  const redactor = new SecretRedactor();
+  redactor.addShownSecret("read-secret");
+  const catalog = new CatalogStore(":memory:");
+  using _ = { [Symbol.dispose]: () => catalog.close() };
+  const refuse = () => Promise.reject(new Error("disk full"));
+  const repo = Object.assign(new InMemoryUnifiedDataRepository(catalog), {
+    save: refuse,
+    allocateVersion: refuse,
+  });
+  const events: MethodExecutionEvent[] = [];
+  const { writeResource } = createResourceWriter(
+    repo,
+    modelType,
+    modelId,
+    { cfg: { schema: AnyFields, lifetime: "infinite", garbageCollection: 5 } },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    (e) => events.push(e),
+    redactor,
+  );
+  await assertRejects(
+    () => writeResource("cfg", "cfg", { v: "read-secret" }),
+    Error,
+    "disk full",
+  );
+  assertEquals(events, []);
 });

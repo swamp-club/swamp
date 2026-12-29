@@ -47,8 +47,9 @@ import { createModelOutputGetRenderer } from "../../presentation/renderers/model
 import {
   createContext,
   type GlobalOptions,
-  interactiveOutputMode,
   resolveRepoDir,
+  searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
@@ -58,6 +59,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { ModelMethodHistorySearchResponse } from "../../serve/protocol.ts";
+import { ModelOutputSearchReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -89,10 +91,11 @@ export async function modelMethodHistorySearchAction(
         type: "model.method.history.search",
         payload: { query },
       },
+      ModelOutputSearchReplySchema,
     );
     // a remote search prints a plain list and never starts the picker.
     const renderer = createModelOutputSearchRenderer(
-      interactiveOutputMode(ctx),
+      searchOutputMode(ctx).mode,
       undefined,
       labels,
       { interactive: false },
@@ -109,7 +112,7 @@ export async function modelMethodHistorySearchAction(
     return;
   }
 
-  const effectiveMode = interactiveOutputMode(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
   const libCtx = createLibSwampContext();
   ctx.logger.debug`Searching method history with query: ${query ?? "(none)"}`;
 
@@ -129,6 +132,7 @@ export async function modelMethodHistorySearchAction(
     effectiveMode,
     undefined,
     labels,
+    { interactive: picker },
   );
   await consumeStream(
     modelOutputSearch(libCtx, deps, { query }),
@@ -185,7 +189,7 @@ export function createModelMethodHistorySearchCommand(syntax: CommandSyntax) {
   )).action((options: AnyOptions, query?: string) =>
     modelMethodHistorySearchAction(options, query, syntax.surface)
   );
-  return recordDefiningModule(command, import.meta.url);
+  return withStdinJsonFallback(recordDefiningModule(command, import.meta.url));
 }
 
 export const modelMethodHistorySearchCommand =

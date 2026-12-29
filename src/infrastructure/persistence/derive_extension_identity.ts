@@ -89,6 +89,8 @@ const KIND_SEGMENTS = new Set([
   "datastores",
   "reports",
   "webhooks",
+  "auditSinks",
+  "eventSources",
   "workflows",
   "skills",
 ]);

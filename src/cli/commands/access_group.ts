@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { AccessGroupListIdpReplySchema } from "../../serve/reply_schemas.ts";
+import { AccessGroupListReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { groupCommandAction } from "../group_action.ts";
 import {
@@ -531,6 +533,7 @@ const accessGroupListCommand = new Command()
       const response = await requestServerResponse<AccessGroupListResponse>(
         { server, ...(token ? { token } : {}) },
         { type: "access.group.list" },
+        AccessGroupListReplySchema,
       );
       const groups: Group[] = [];
       for (const raw of response.groups) {
@@ -605,6 +608,7 @@ const accessGroupMembersCommand = new Command()
       const response = await requestServerResponse<AccessGroupListResponse>(
         { server, ...(token ? { token } : {}) },
         { type: "access.group.list", payload: { name } },
+        AccessGroupListReplySchema,
       );
       const groups: Group[] = [];
       for (const raw of response.groups) {
@@ -686,6 +690,7 @@ const accessGroupListIdpCommand = new Command()
     const response = await requestServerResponse<AccessGroupListIdpResponse>(
       { server, ...(token ? { token } : {}) },
       { type: "access.group.list-idp" },
+      AccessGroupListIdpReplySchema,
     );
     const renderer = createAccessGroupIdpRenderer(ctx.outputMode);
     renderer.renderList(response.groups);

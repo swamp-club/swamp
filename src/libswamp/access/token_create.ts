@@ -24,6 +24,7 @@ import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import { modelMethodRun, type ModelMethodRunEvent } from "../models/run.ts";
 import type { RepositoryContext } from "../../infrastructure/persistence/repository_factory.ts";
 import { VaultService } from "../../domain/vaults/vault_service.ts";
+import type { VaultUnavailableError } from "../../domain/vaults/vault_unavailable_error.ts";
 import { SERVER_TOKEN_MODEL_TYPE } from "../../domain/models/access/server_token_model.ts";
 import { createServerTokenRunDeps } from "./run_deps.ts";
 import { isServicePrincipal } from "../../domain/access/service_principal.ts";
@@ -51,6 +52,10 @@ export interface ServerTokenCreateInput {
 
 export interface ServerTokenCreateDeps {
   listVaultNames: () => Promise<string[]>;
+  /** undefined when the vault named, or the choice of one, is not in doubt */
+  vaultRefusal?: (
+    requested: string | undefined,
+  ) => VaultUnavailableError | undefined;
   runMint: (
     input: {
       name: string;
@@ -76,6 +81,10 @@ export async function createServerTokenCreateDeps(
   });
   return {
     listVaultNames: () => Promise.resolve(vaultService.getVaultNames()),
+    vaultRefusal: (requested) =>
+      requested === undefined
+        ? vaultService.implicitVaultRefusal()
+        : vaultService.unloadedVaultRefusal(requested),
     runMint: (input) =>
       modelMethodRun(ctx, runDeps, {
         modelIdOrName: input.name,
@@ -96,7 +105,12 @@ export async function createServerTokenCreateDeps(
 async function resolveVaultName(
   deps: ServerTokenCreateDeps,
   requested: string | undefined,
-): Promise<{ ok: true; vaultName: string } | { ok: false; message: string }> {
+): Promise<
+  | { ok: true; vaultName: string }
+  | { ok: false; message: string; refusal?: VaultUnavailableError }
+> {
+  const refusal = deps.vaultRefusal?.(requested);
+  if (refusal) return { ok: false, message: refusal.message, refusal };
   const available = await deps.listVaultNames();
   if (requested !== undefined) {
     if (!available.includes(requested)) {
@@ -165,7 +179,13 @@ export async function* serverTokenCreate(
         if (!resolved.ok) {
           yield {
             kind: "error" as const,
-            error: validationFailed(resolved.message),
+            error: resolved.refusal
+              ? {
+                code: resolved.refusal.code,
+                message: resolved.message,
+                cause: resolved.refusal,
+              }
+              : validationFailed(resolved.message),
           };
           return;
         }

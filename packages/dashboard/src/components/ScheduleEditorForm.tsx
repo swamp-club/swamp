@@ -46,8 +46,8 @@ interface ScheduleEditorFormProps {
   /** Clock for the preview; defaults to now. */
   now?: number;
   /**
-   * The time zone serve's scheduler reads cron expressions in; the preview
-   * is computed and labelled in it. Omitted (an older serve): the viewer's.
+   * The time zone serve reads this cron expression in; the preview is
+   * computed and labelled in it. Omitted (an older serve): the viewer's.
    */
   timeZone?: string;
   /** The viewer's time zone; defaults to the browser's. */
@@ -181,7 +181,7 @@ export function ScheduleEditorForm(
             <div className="sched-fires-head">
               Next {fires.length} runs
               {timeZone
-                ? <span>in serve's time zone ({timeZone})</span>
+                ? <span>in the schedule's time zone ({timeZone})</span>
                 : viewerZone && <span>in your time zone ({viewerZone})</span>}
             </div>
             <ol>

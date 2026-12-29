@@ -17,6 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { isGuidedFlowEnabled } from "../../domain/start/guided_flow_gate.ts";
+import {
+  EmbeddedTerminalLauncher,
+  EmbeddedTerminals,
+} from "../../infrastructure/process/terminal/embedded_terminal.ts";
+import type { TerminalLauncher } from "../../domain/start/terminal_launcher.ts";
 import { Command } from "@cliffy/command";
 import { ensureDir } from "@std/fs";
 import { join } from "@std/path";
@@ -25,12 +31,16 @@ import { createLibSwampContext } from "../../libswamp/context.ts";
 import {
   createStartDeps,
   type SignedInState,
+  startCloseTask,
   startHandOffTask,
   startInspect,
   startLaunchTask,
   startListWorkspaces,
   startPrepare,
+  startReopenTask,
 } from "../../libswamp/start/start.ts";
+import { createCrossWorkspaceSearchDeps } from "../../libswamp/workspace/cross_workspace_search.ts";
+import { modelRegistry } from "../../domain/models/model.ts";
 import {
   createStartRenderer,
   type PageReach,
@@ -41,6 +51,8 @@ import { loadIdentity } from "../load_identity.ts";
 import { blockMessage, createAuthGateDeps, runAuthGate } from "../auth_gate.ts";
 import { errorPaths, markErrorPaths, UserError } from "../../domain/errors.ts";
 import { DEFAULT_SWAMP_CLUB_URL } from "../../domain/auth/auth_credentials.ts";
+import { createBrowserSignInDeps } from "../../libswamp/start/browser_sign_in.ts";
+import { createSystemTerminalLauncher } from "../../infrastructure/process/terminal/terminal_launcher.ts";
 import { parseWorkspaceName } from "../../domain/workspace/workspace_name.ts";
 import { AuthRepository } from "../../infrastructure/persistence/auth_repository.ts";
 import { apiKeySourceName } from "../../infrastructure/persistence/api_key_source.ts";
@@ -65,6 +77,15 @@ import {
 } from "../../serve/local/workspace_hub.ts";
 import { resolveFixedRepo } from "../../serve/local/fixed_repo.ts";
 import { TrustedHosts } from "../../serve/local/trusted_hosts.ts";
+import {
+  type ActiveRunsQuery,
+  createActiveRunsQuery,
+} from "../../infrastructure/process/active_runs_query.ts";
+import {
+  createWorkspaceActivityQuery,
+  type WorkspaceActivityQuery,
+} from "../../infrastructure/process/swampify_progress_query.ts";
+import { createExtensionPreparer } from "../../infrastructure/process/extension_preparer.ts";
 import {
   ListenHost,
   type MachineAddress,
@@ -109,9 +130,26 @@ async function checkSignedIn(live: boolean): Promise<SignedInState> {
   return { kind: "signed_in", source, ...(username ? { username } : {}) };
 }
 
-async function buildDeps(prune: boolean, remoteBrowser = false) {
+async function buildDeps(
+  prune: boolean,
+  remoteBrowser = false,
+  terminalLauncher?: TerminalLauncher,
+  activity: WorkspaceActivityQuery = createWorkspaceActivityQuery(),
+  running: ActiveRunsQuery = createActiveRunsQuery(),
+) {
   return createStartDeps({
     remoteBrowser,
+    ...(terminalLauncher ? { terminalLauncher } : {}),
+    // only the new flow reads run summaries and swampify items or pulls
+    // the extension, so today's start pages spawn nothing new
+    ...(isGuidedFlowEnabled((name) => Deno.env.get(name))
+      ? {
+        guidedFlow: true,
+        workspaceRows: activity.rows,
+        activeRuns: running.runs,
+        prepareExtension: createExtensionPreparer(),
+      }
+      : {}),
     version: VERSION,
     checkSignedIn,
     serverUrl: Deno.env.get("SWAMP_CLUB_URL") ?? DEFAULT_SWAMP_CLUB_URL,
@@ -191,6 +229,7 @@ export function servingFromOptions(options: AnyOptions): DashboardServing {
 
 /** the warning follows the bind itself; the URL already shown is not repeated */
 export function pageReach(input: {
+  scheme?: "http" | "https";
   listenHost: ListenHost;
   networkNames: readonly string[];
   port: number;
@@ -201,8 +240,9 @@ export function pageReach(input: {
   const { listenHost, port, url, urlFor } = input;
   return {
     exposed: listenHost.exposed,
+    ...(input.scheme === "https" ? { tls: true } : {}),
     networkUrls: input.networkNames
-      .map((host) => urlFor(`http://${host}:${port}`))
+      .map((host) => urlFor(`${input.scheme ?? "http"}://${host}:${port}`))
       .filter((networkUrl) => networkUrl !== url),
     sshHint: !listenHost.exposed && input.sshSession,
   };
@@ -223,6 +263,38 @@ function machineNetworkHosts(listenHost: ListenHost): string[] {
     // The machine name still reaches it.
   }
   return networkHosts(listenHost, machineName, addresses);
+}
+
+async function readStartTls(
+  options: { certFile?: string; keyFile?: string },
+  newFlow: boolean,
+): Promise<{ cert: string; key: string } | undefined> {
+  if (options.certFile === undefined || options.keyFile === undefined) {
+    return undefined;
+  }
+  if (!newFlow) {
+    throw new UserError(
+      "--cert-file and --key-file are part of the guided flow: unset SWAMP_CLASSIC_FLOW.",
+    );
+  }
+  const read = async (path: string, flag: string) => {
+    try {
+      return await Deno.readTextFile(path);
+    } catch (error) {
+      throw markErrorPaths(
+        new UserError(
+          `Can't read ${flag} ${path}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        ),
+        [path],
+      );
+    }
+  };
+  return {
+    cert: await read(options.certFile, "--cert-file"),
+    key: await read(options.keyFile, "--key-file"),
+  };
 }
 
 async function tryOpenBrowser(url: string, enabled: boolean): Promise<boolean> {
@@ -279,6 +351,59 @@ async function inspectAction(options: AnyOptions, path: string[]) {
   });
   createStartRenderer(cliCtx.outputMode).inspection(data, options.workspace);
 }
+
+async function closureAction(
+  options: AnyOptions,
+  taskId: string,
+  action: "close" | "reopen",
+) {
+  const cliCtx = createContext(options as GlobalOptions, ["start", action]);
+  const ctx = createLibSwampContext({ logger: cliCtx.logger });
+  const deps = await buildDeps(false);
+  const input = {
+    taskId,
+    ...(options.workspace !== undefined
+      ? { workspaceName: options.workspace as string }
+      : {}),
+  };
+  await consumeStream(
+    action === "close"
+      ? startCloseTask(ctx, deps, input)
+      : startReopenTask(ctx, deps, input),
+    createStartRenderer(cliCtx.outputMode).closureHandlers(action),
+  );
+}
+
+const CLOSURE_WORKSPACE_OPTION_DESCRIPTION =
+  "Look for the task only in this workspace, e.g. when a copied workspace " +
+  "holds the same task id";
+
+export const startCloseCommand = new Command()
+  .description(
+    "Mark a task finished. It keeps its brief and history, is listed after " +
+      "open tasks, and can't be edited or launched until reopened",
+  )
+  .arguments("<task-id:string>")
+  .example(
+    "Close a task (`swamp start status` lists ids)",
+    "swamp start close 3f2c9a1e-0b6d-4c4e-9f1a-2d8e7b5c6a10",
+  )
+  .option("--workspace <name:string>", CLOSURE_WORKSPACE_OPTION_DESCRIPTION)
+  .action(async function (options: AnyOptions, taskId: string) {
+    await closureAction(options, taskId, "close");
+  });
+
+export const startReopenCommand = new Command()
+  .description("Reopen a closed task, returning it to where it was")
+  .arguments("<task-id:string>")
+  .example(
+    "Reopen a task",
+    "swamp start reopen 3f2c9a1e-0b6d-4c4e-9f1a-2d8e7b5c6a10",
+  )
+  .option("--workspace <name:string>", CLOSURE_WORKSPACE_OPTION_DESCRIPTION)
+  .action(async function (options: AnyOptions, taskId: string) {
+    await closureAction(options, taskId, "reopen");
+  });
 
 const WORKSPACE_OPTION_DESCRIPTION =
   "Open this registered workspace, wherever its folder is, instead of " +
@@ -346,7 +471,35 @@ export async function runStart(
   const { listenHost, trustedHosts: proxyHosts } = served;
   const networkNames = machineNetworkHosts(listenHost);
   const trustedHosts = proxyHosts.including(networkNames);
-  const deps = await buildDeps(true, listenHost.exposed);
+  const newFlow = isGuidedFlowEnabled((name) => Deno.env.get(name));
+  const tls = await readStartTls(options, newFlow);
+  // A terminal in the page is a shell with the user's credentials: the
+  // server hands it only to a page on this machine, or to a browser that
+  // signed in as this machine's account over HTTPS.
+  let embeddedTerminals: EmbeddedTerminals | undefined;
+  if (
+    newFlow && options.embeddedTerminal !== false &&
+    Deno.build.os !== "windows" && landingRepoDir === undefined
+  ) {
+    embeddedTerminals = new EmbeddedTerminals();
+  }
+  const servedElsewhere = listenHost.exposed ||
+    proxyHosts.entries.length > 0;
+  // the page re-reads status on its poll, so a status never waits out a
+  // slow datastore: it shows the last runs read while a fresh read runs
+  const activity = createWorkspaceActivityQuery(Deno.execPath(), {
+    firstWaitMs: 500,
+  });
+  const running = createActiveRunsQuery();
+  const deps = await buildDeps(
+    true,
+    listenHost.exposed,
+    embeddedTerminals
+      ? new EmbeddedTerminalLauncher(embeddedTerminals)
+      : undefined,
+    activity,
+    running,
+  );
   const openBrowserEnabled = options.browser !== false;
 
   if (!await dashboardBundleExists(getDashboardDistDir())) {
@@ -386,9 +539,42 @@ export async function runStart(
     // repo it serves.
     startPage: fixed === null,
     idleStop: fixed === null,
+    ...(fixed === null
+      ? {
+        behaviorSearch: () =>
+          createCrossWorkspaceSearchDeps({
+            configDir: deps.configDir,
+            dataDir: deps.dataDir,
+            isInternalType: (type) => modelRegistry.isInternal(type),
+            // SQLite waits out a lock on the event loop, which would stall the
+            // whole page; the index is a cache, so a blocked write is dropped
+            indexBusyTimeoutMs: 0,
+          }),
+      }
+      : {}),
     port: served.port,
     listenHost,
     trustedHosts,
+    proxyHosts,
+    ...(embeddedTerminals
+      ? {
+        embeddedTerminals,
+        // behind a proxy start is on loopback, so a window opens on this
+        // machine; only a bind off it means the browser is elsewhere
+        windowLauncher: createSystemTerminalLauncher({
+          remoteBrowser: listenHost.exposed,
+        }),
+      }
+      : {}),
+    ...(newFlow ? { newFlow } : {}),
+    ...(tls ? { tls } : {}),
+    ...(newFlow && servedElsewhere
+      ? {
+        browserSignIn: createBrowserSignInDeps(
+          Deno.env.get("SWAMP_CLUB_URL") ?? DEFAULT_SWAMP_CLUB_URL,
+        ),
+      }
+      : {}),
     hub: createWorkspaceHub({
       token,
       resolveWorkspace: async (name) => {
@@ -493,7 +679,7 @@ export async function runStart(
         fixed === null
           ? pageUrl(origin, token)
           : dashboardUrl(origin, token, fixed.name);
-      const localOrigin = `http://${
+      const localOrigin = `${tls ? "https" : "http"}://${
         urlHost(listenHost.probeAddress)
       }:${server.port}`;
       const url = urlFor(localOrigin);
@@ -501,8 +687,17 @@ export async function runStart(
         url,
         await tryOpenBrowser(url, openBrowserEnabled),
         fixed !== null,
-        proxyHosts.entries.map((host) => urlFor(`https://${host}`)),
+        // behind a proxy the name is the proxy's; with start's own certificate
+        // it names this server, on its port
+        proxyHosts.entries.map((host) =>
+          urlFor(
+            tls && !/:\d+$/.test(host)
+              ? `https://${host}:${server.port}`
+              : `https://${host}`,
+          )
+        ),
         pageReach({
+          scheme: tls ? "https" : "http",
           listenHost,
           networkNames,
           port: server.port,
@@ -513,8 +708,10 @@ export async function runStart(
       );
       const end = await Promise.race([server.ended, interruptedPromise]);
       try {
-        if (end === "interrupted" || end.kind === "paused") {
+        if (end === "interrupted") {
           renderer.paused(fixed !== null);
+        } else if (end.kind === "paused") {
+          renderer.paused(fixed !== null, end.idleMs);
         } else {
           renderer.launchedEnd(end.displayName);
         }
@@ -539,17 +736,25 @@ export async function runStart(
     if (signalExitCode !== undefined) Deno.exitCode = signalExitCode;
   } finally {
     await server.shutdown();
+    await activity.close();
+    await running.close();
   }
 }
 
 export const startCommand = new Command()
   .name("start")
   .description(
-    "Get from a task to an agent working on it. Opens a local page where you\n" +
-      "pick or create a workspace, describe the task, sign in if needed and\n" +
-      "pick an agent; Swamp then opens the agent in a new terminal window.\n" +
+    "Get from a task to an agent working on it.\n" +
+      "Opens a local page where you pick or create a workspace, describe the\n" +
+      "task, sign in if needed and pick an agent; Swamp then opens the agent in\n" +
+      "a new terminal window.\n" +
+      "You can also open the workspace dashboard and switch between registered\n" +
+      "workspaces there.\n" +
       "With --json it only reports your workspaces and agents; it starts\n" +
-      "nothing and changes nothing.",
+      "nothing and changes nothing.\n" +
+      "It stops after 10 minutes with no page open, and every run prints a new\n" +
+      "link, so it is not meant to run under a service manager: to keep\n" +
+      "workspaces up, use `swamp serve host`; for one repo, `swamp dashboard`.",
   )
   .example("Start", "swamp start")
   .example("Go straight to a workspace", "swamp start --workspace misty-heron")
@@ -573,11 +778,28 @@ export const startCommand = new Command()
   .option("--host <address:string>", HOST_OPTION_DESCRIPTION)
   .option("--port <port:number>", PORT_OPTION_DESCRIPTION)
   .option("--trusted-hosts <hosts:string>", TRUSTED_HOSTS_OPTION_DESCRIPTION)
+  .option(
+    "--cert-file <path:string>",
+    "PEM certificate, so the page is served over HTTPS",
+    { hidden: true, depends: ["key-file"] },
+  )
+  .option(
+    "--key-file <path:string>",
+    "PEM private key for --cert-file",
+    { hidden: true, depends: ["cert-file"] },
+  )
   .option("--workspace <name:string>", WORKSPACE_OPTION_DESCRIPTION)
   .option("--path <dir:string>", PATH_OPTION_DESCRIPTION, {
     depends: ["workspace"],
   })
+  .option(
+    "--no-embedded-terminal",
+    "With the new flow, open the agent in a new terminal window instead of in the page",
+    { hidden: true },
+  )
   .action(async function (options: AnyOptions) {
     await runStart(options, ["start"]);
   })
-  .command("status", startStatusCommand);
+  .command("status", startStatusCommand)
+  .command("close", startCloseCommand)
+  .command("reopen", startReopenCommand);

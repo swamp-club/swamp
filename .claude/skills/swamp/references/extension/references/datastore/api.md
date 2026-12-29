@@ -164,11 +164,10 @@ Prove it with `assertReplicaTargetConformance` (see testing.md).
 
 ### `replicaPaths()?`
 
-Optional; a v3 datastore needs it. Implement it beside `replicaTarget()` so
+Optional for a datastore that never hosts v3; a v3 datastore requires it, and
+swamp refuses to host v3 without it. Implement it beside `replicaTarget()` so
 swamp can remove the Litestream path of a lineage a takeover replaced:
-`storage()` is chunk-keyed and cannot reach those objects. Without it, old
-lineage paths and records stay on the bucket, and chunk collection waits on
-them.
+`storage()` is chunk-keyed and cannot reach those objects.
 
 ```typescript
 interface ReplicaPathStore {

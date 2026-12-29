@@ -30,6 +30,7 @@ import { inviteCommand } from "../src/cli/commands/invite.ts";
 import { firstRuleCommand } from "../src/cli/commands/invite_link.ts";
 import { createVaultCommand } from "../src/cli/commands/vault.ts";
 import { workerCommand } from "../src/cli/commands/worker.ts";
+import { repoCommand } from "../src/cli/commands/repo_init.ts";
 
 // Importing the command modules pulls in the CLI command tree, which needs
 // logging initialised and the model barrel loaded before it will construct.
@@ -52,6 +53,7 @@ const ROOTS: Record<string, Resolvable> = {
   vault: await createVaultCommand() as unknown as Resolvable,
   "first-rule": firstRuleCommand as unknown as Resolvable,
   worker: workerCommand as unknown as Resolvable,
+  repo: repoCommand as unknown as Resolvable,
 };
 
 Deno.test("every value-on-stdout registry entry names a registered command", () => {

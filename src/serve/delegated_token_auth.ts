@@ -85,6 +85,12 @@ export function isDelegatedSecret(presented: string): boolean {
   return delegatedSecretKindOf(presented) !== null;
 }
 
+/** the redirect or document a sign-in used counts, not only its app */
+export type OAuthClientAllowed = (
+  integrationId: string,
+  oauth: { readonly clientId: string; readonly redirectUri: string },
+) => boolean;
+
 /**
  * only an access token authenticates a request; a refresh or redeem secret is
  * refused before any lookup, and every refusal reads the same to the caller
@@ -93,6 +99,8 @@ export async function authenticateDelegatedToken(
   presented: string,
   lookup: DelegationLookup | undefined,
   nowMs: number = Date.now(),
+  audience?: string,
+  oauthClientAllowed?: OAuthClientAllowed,
 ): Promise<DelegatedAuthResult> {
   const parsed = parseDelegatedSecret(presented);
   if (parsed === null || parsed.kind !== "access") {
@@ -115,7 +123,24 @@ export async function authenticateDelegatedToken(
     });
     return { ok: false, error: "Authentication failed", reason: "revoked" };
   }
+  // an MCP sign-in's token is good only at the resource it was issued for
+  if (record.oauth !== undefined && record.oauth.resource !== audience) {
+    logger.info("Delegated token for {id} refused (audience)", { id });
+    return { ok: false, error: "Authentication failed", reason: "revoked" };
+  }
+  // refused, not ended: putting the app back on the allowlist restores it
+  if (
+    record.oauth !== undefined && oauthClientAllowed !== undefined &&
+    !oauthClientAllowed(record.integrationId, record.oauth)
+  ) {
+    logger.info(
+      "Delegated token for {id} refused (client_not_allowed): its app, or the redirect it signed in with, is not on the allowlist",
+      { id },
+    );
+    return { ok: false, error: "Authentication failed", reason: "revoked" };
+  }
   if (!await accessTokenMatches(record, presented, nowMs)) {
+    logger.info("Delegated token for {id} refused (secret-mismatch)", { id });
     return {
       ok: false,
       error: "Authentication failed",

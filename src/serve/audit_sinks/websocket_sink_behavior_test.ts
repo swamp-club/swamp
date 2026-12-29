@@ -81,3 +81,26 @@ Deno.test("WebSocketSink: behavior-spelled actions and resource kind match the m
     assertEquals(filter, original);
   }
 });
+
+Deno.test("WebSocketSink: an actions filter in either spelling delivers events stored behavior-spelled, as written", async () => {
+  const events = [
+    event("behavior.lifecycle.trigger.fire", "model"),
+    event("model.method.run", "model"),
+  ];
+  const cases: [Record<string, unknown>, string[]][] = [
+    [{ actions: ["behavior.lifecycle.trigger.fire"] }, [
+      "behavior.lifecycle.trigger.fire",
+    ]],
+    [{ actions: ["model.lifecycle.trigger.fire"] }, [
+      "behavior.lifecycle.trigger.fire",
+    ]],
+    [{ actions: ["model.method.run"] }, ["model.method.run"]],
+  ];
+  for (const [filter, expected] of cases) {
+    const sink = new WebSocketSink();
+    const s = socket();
+    sink.subscribe({ id: "sub", socket: s.socket, filter });
+    await sink.write(events);
+    assertEquals(receivedActions(s.sent), expected, JSON.stringify(filter));
+  }
+});

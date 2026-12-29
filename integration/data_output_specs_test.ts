@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  SHELL_LOG_VERSION_LIMIT,
+  SHELL_RESULT_VERSION_LIMIT,
+} from "../src/domain/models/command/shell/shell_model.ts";
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
 import { getLogger } from "@logtape/logtape";
@@ -160,7 +164,14 @@ Deno.test("Data output specs - shell model execution produces valid resource han
 
     assertEquals(resultHandle!.metadata.contentType, "application/json");
     assertEquals(resultHandle!.metadata.lifetime, "infinite");
-    assertEquals(resultHandle!.metadata.garbageCollection, 10);
+    assertEquals(
+      resultHandle!.metadata.garbageCollection,
+      SHELL_RESULT_VERSION_LIMIT,
+    );
+    assertEquals(
+      logHandle!.metadata.garbageCollection,
+      SHELL_LOG_VERSION_LIMIT,
+    );
   });
 });
 

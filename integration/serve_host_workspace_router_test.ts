@@ -36,6 +36,8 @@ interface StandIn {
   /** resolves the SSE route's second event */
   releaseSse(): void;
   readonly cancelled: { value: boolean };
+  /** how many handshakes reached /ws-auth */
+  readonly handshakes: { value: number };
   shutdown(): Promise<void>;
 }
 
@@ -43,6 +45,7 @@ interface StandIn {
 function startStandIn(who: string): StandIn {
   let releaseSse = () => {};
   const cancelled = { value: false };
+  const handshakes = { value: 0 };
   const hold = { waiting: false, aborted: false };
   const server = Deno.serve(
     { hostname: "127.0.0.1", port: 0, onListen() {} },
@@ -92,8 +95,50 @@ function startStandIn(who: string): StandIn {
           };
           return response;
         }
-        case "/ws-refuse":
-          return new Response("no", { status: 401 });
+        // refuses as a serve does, by the credential and headers it is sent
+        case "/ws-auth": {
+          handshakes.value++;
+          const detail = { headers: { "x-child-detail": "internal" } };
+          switch (seen.authorization) {
+            case "Bearer good":
+              break;
+            case "Bearer busy":
+              return new Response("child: rate limited", {
+                status: 429,
+                headers: { "retry-after": "30", "x-child-detail": "internal" },
+              });
+            case "Bearer draining":
+              return new Response("child: shutting down", {
+                status: 503,
+                ...detail,
+              });
+            default:
+              return new Response("child: token refused", {
+                status: 401,
+                ...detail,
+              });
+          }
+          if (seen.origin === "https://evil.example") {
+            return new Response("child: origin refused", {
+              status: 403,
+              ...detail,
+            });
+          }
+          if (seen.forwardedHost === "elsewhere.example") {
+            return new Response("child: misdirected", {
+              status: 421,
+              ...detail,
+            });
+          }
+          const { socket, response } = Deno.upgradeWebSocket(req);
+          socket.onmessage = (e) => socket.send(e.data);
+          return response;
+        }
+        case "/ws-redirect":
+          return new Response("child: moved", {
+            status: 301,
+            headers: { location: "/elsewhere" },
+          });
         case "/upload": {
           const size = (await req.arrayBuffer()).byteLength;
           return Response.json({ ...seen, size });
@@ -179,6 +224,7 @@ function startStandIn(who: string): StandIn {
     hold,
     releaseSse: () => releaseSse(),
     cancelled,
+    handshakes,
     shutdown: () => server.shutdown(),
   };
 }
@@ -347,19 +393,19 @@ Deno.test("workspace router: a child sees the caller's public host and protocol 
   });
 });
 
-Deno.test("workspace router: behind a trusted proxy the proxy's forwarding headers are carried", async () => {
+Deno.test("workspace router: behind a trusted proxy the child gets the caller the proxy appended and the proxy's other forwarding headers", async () => {
   await withFixture(async ({ router }) => {
     const reply = await nodeRequest(router.port, "/w/edge-dns/whoami", {
       headers: {
         host: "10.0.0.5",
-        "x-forwarded-for": "198.51.100.1",
+        "x-forwarded-for": "203.0.113.66, 198.51.100.1",
         "x-forwarded-host": "serve.acme.internal",
         "x-forwarded-proto": "https",
         "x-forwarded-prefix": "/swamp",
       },
     });
     const seen = JSON.parse(reply.body);
-    assertEquals(seen.forwardedFor, "198.51.100.1, 127.0.0.1");
+    assertEquals(seen.forwardedFor, "198.51.100.1");
     assertEquals(seen.forwardedHost, "serve.acme.internal");
     assertEquals(seen.forwardedProto, "https");
     assertEquals(seen.forwardedPrefix, "/swamp/w/edge-dns");
@@ -531,17 +577,96 @@ Deno.test("workspace router: a WebSocket is relayed with its subprotocol, Origin
   });
 });
 
-Deno.test("workspace router: a child that refuses a WebSocket upgrade is answered 502", async () => {
-  await withFixture(async ({ router }) => {
-    const reply = await nodeRequest(router.port, "/w/edge-dns/ws-refuse", {
+const UPGRADE = {
+  connection: "Upgrade",
+  upgrade: "websocket",
+  "sec-websocket-version": "13",
+  "sec-websocket-key": btoa("0123456789abcdef"),
+};
+
+Deno.test("workspace router: a child's refusal of a WebSocket reaches the caller with its status, asked once and with none of the child's reply", async () => {
+  const cases: Array<
+    { name: string; headers: Record<string, string>; status: number }
+  > = [
+    { name: "no token", headers: {}, status: 401 },
+    {
+      name: "a wrong token",
+      headers: { authorization: "Bearer wrong" },
+      status: 401,
+    },
+    {
+      name: "a foreign origin",
       headers: {
-        connection: "Upgrade",
-        upgrade: "websocket",
-        "sec-websocket-version": "13",
-        "sec-websocket-key": btoa("0123456789abcdef"),
+        authorization: "Bearer good",
+        origin: "https://evil.example",
       },
+      status: 403,
+    },
+    {
+      name: "a misdirected host",
+      headers: { authorization: "Bearer good", host: "elsewhere.example" },
+      status: 421,
+    },
+    {
+      name: "a rate limit",
+      headers: { authorization: "Bearer busy" },
+      status: 429,
+    },
+    {
+      name: "a child shutting down",
+      headers: { authorization: "Bearer draining" },
+      status: 503,
+    },
+  ];
+  await withFixture(async ({ router, child }) => {
+    for (const { name, headers, status } of cases) {
+      const before = child.handshakes.value;
+      const reply = await nodeRequest(router.port, "/w/edge-dns/ws-auth", {
+        headers: { ...UPGRADE, ...headers },
+      });
+      assertEquals(reply.status, status, name);
+      assertEquals(
+        JSON.parse(reply.body),
+        { error: "The workspace refused the WebSocket." },
+        name,
+      );
+      assertEquals(reply.headers["x-child-detail"], undefined, name);
+      assertEquals(reply.headers["retry-after"], undefined, name);
+      assertEquals(child.handshakes.value - before, 1, name);
+    }
+  });
+});
+
+Deno.test("workspace router: a WebSocket the child accepts for its credential is relayed after one handshake", async () => {
+  await withFixture(async ({ router, child }) => {
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${router.port}/w/edge-dns/ws-auth`,
+      { headers: { authorization: "Bearer good" } },
+    );
+    const messages: string[] = [];
+    ws.onmessage = (e) => messages.push(e.data);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve();
+        ws.onerror = () => reject(new Error("the relayed socket did not open"));
+      });
+      ws.send("echo me");
+      await waitFor(() => messages.length >= 1, "the echoed frame");
+      assertEquals(messages[0], "echo me");
+      assertEquals(child.handshakes.value, 1);
+    } finally {
+      ws.close();
+    }
+  });
+});
+
+Deno.test("workspace router: a child redirecting a WebSocket upgrade is answered 502, since its Location cannot be passed on", async () => {
+  await withFixture(async ({ router }) => {
+    const reply = await nodeRequest(router.port, "/w/edge-dns/ws-redirect", {
+      headers: UPGRADE,
     });
     assertEquals(reply.status, 502);
+    assertEquals(reply.headers.location, undefined);
   });
 });
 
@@ -606,23 +731,51 @@ Deno.test("workspace router: a path outside /w/ answers 404 when there is no roo
   }, { root: false });
 });
 
-Deno.test("workspace router: a running workspace with nothing on its port answers 502 naming no internals", async () => {
+Deno.test("workspace router: a running workspace whose port drops the connection answers 502 naming no internals", async () => {
+  // held for the whole test: a freed port could be bound by a parallel test
   const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-  const deadPort = (listener.addr as Deno.NetAddr).port;
-  listener.close();
+  const accepting = (async () => {
+    for await (const conn of listener) conn.close();
+  })();
   const router = startRouter({
-    workspace: () => ({ kind: "running", port: deadPort }),
+    workspace: () => ({ kind: "running", port: listener.addr.port }),
     root: () => undefined,
   });
   try {
     const reply = await fetch(`http://127.0.0.1:${router.port}/w/gone/api`);
     assertEquals(reply.status, 502);
-    const body = await reply.text();
-    assert(!body.includes(String(deadPort)), body);
-    assert(!body.toLowerCase().includes("econnrefused"), body);
+    assertEquals(await reply.json(), {
+      error: "The workspace could not be reached.",
+    });
   } finally {
     await router.shutdown();
+    listener.close();
+    await accepting;
   }
+});
+
+Deno.test("workspace router: a WebSocket whose client cannot be made answers 502 and asks the child nothing", async () => {
+  await withFixture(async ({ child, router }) => {
+    const create = Deno.createHttpClient;
+    Deno.createHttpClient = (() => {
+      throw new Error("unreadable certificate store");
+    }) as typeof Deno.createHttpClient;
+    try {
+      const reply = await nodeRequest(router.port, "/w/edge-dns/ws-auth", {
+        headers: {
+          connection: "Upgrade",
+          upgrade: "websocket",
+          "sec-websocket-version": "13",
+          "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+        },
+      });
+      assertEquals(reply.status, 502);
+      assert(!reply.body.includes("certificate"), reply.body);
+      assertEquals(child.handshakes.value, 0);
+    } finally {
+      Deno.createHttpClient = create;
+    }
+  });
 });
 
 Deno.test("workspace router: a caller dropping a stream releases the child's stream", async () => {

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { VaultGetReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { markConfigLoaded } from "../../infrastructure/persistence/repo_unit_of_work.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
@@ -96,6 +97,7 @@ export const vaultGetCommand = withRemoteOptions(
             vaultType: options.type as string | undefined,
           },
         },
+        VaultGetReplySchema,
       );
       const renderer = createVaultGetRenderer(cliCtx.outputMode);
       renderer.handlers().completed({

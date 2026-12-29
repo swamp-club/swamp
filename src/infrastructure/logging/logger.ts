@@ -35,8 +35,14 @@ import {
 import { RUN_ID_PROPERTY, runFileSink } from "./run_file_sink.ts";
 import { initLogs, type InitLogsConfig } from "../tracing/mod.ts";
 import { createOtelLogRecordSink } from "./otel_log_sink.ts";
+import { JSON_MODE_WARNING_PROPERTY } from "./json_mode_warning.ts";
+import { ONE_SHOT_WARNING_PROPERTY } from "./one_shot_warning.ts";
+import { writeUnguardedLine } from "./unguarded_line.ts";
 
 export { RUN_ID_PROPERTY, runFileSink } from "./run_file_sink.ts";
+
+/** records another serve logged, relayed by the host that runs it */
+export const RELAYED_LOG_CATEGORY = ["serve", "host", "child", "record"];
 
 export interface LoggingOptions {
   prettyOutput?: boolean;
@@ -57,6 +63,11 @@ export interface LoggingOptions {
    * for a long-running command whose stdout is an event stream
    */
   jsonLogLines?: boolean;
+  /**
+   * false drops the warnings logged before initialization, as JSON mode's
+   * fatal-only root does; buffered errors and one-shot warnings still replay
+   */
+  replayStartupWarnings?: boolean;
   _reset?: boolean;
   /** Test-only: bypass Deno.env for OTel logs config to avoid env var races under --parallel. */
   _logsConfig?: InitLogsConfig;
@@ -75,12 +86,14 @@ function redactRecord(record: LogRecord): LogRecord {
   const redactString = (value: unknown) =>
     typeof value === "string" ? runFileSink.redactActive(value) : value;
   const render = (value: unknown) =>
-    runFileSink.redactActive(Deno.inspect(redactString(value), {
-      colors: false,
-      strAbbreviateSize: Infinity,
-      breakLength: Infinity,
-      iterableLimit: Infinity,
-    }));
+    runFileSink.redactActive(
+      Deno.inspect(runFileSink.maskActiveValue(redactString(value), record), {
+        colors: false,
+        strAbbreviateSize: Infinity,
+        breakLength: Infinity,
+        iterableLimit: Infinity,
+      }),
+    );
   const message = record.message.map((value, index) =>
     index % 2 === 0 ? String(value) : render(value)
   ).join("");
@@ -92,7 +105,7 @@ function redactRecord(record: LogRecord): LogRecord {
         key,
         value !== null && typeof value === "object"
           ? render(value)
-          : redactString(value),
+          : runFileSink.maskActiveValue(redactString(value), record),
       ]),
     ),
   };
@@ -258,29 +271,52 @@ export async function initializeLogging(
     otelSinks.push("otel");
   }
 
+  const localSinks: string[] = [];
   if (options.jsonMode && options.jsonLogLines) {
+    localSinks.push("jsonLines");
     sinks["jsonLines"] = createRedactingSink((record) =>
-      writeOutput(jsonLogLine(record))
+      writeUnguardedLine(jsonLogLine(record))
     );
     loggers.push({
       category: [],
       lowestLevel: logLevel,
-      sinks: ["jsonLines", ...otelSinks],
+      sinks: [...localSinks, ...otelSinks],
     });
   } else if (options.jsonMode) {
     // in JSON mode renderError is the single fatal emitter, so the root has no
-    // console sinks; with the otel sink on, lower the threshold and attach only
-    // it so logs export while stdout stays clean
+    // console sinks, only a stderr one for warnings marked for this mode; with
+    // the otel sink on, lower the threshold so logs export
+    const showsWarnings = !options.quiet && logLevel !== "error" &&
+      logLevel !== "fatal";
+    if (showsWarnings) {
+      localSinks.push("jsonWarnings");
+      const writeWarning = createStderrSink((record) => {
+        const line = String(record.properties[JSON_MODE_WARNING_PROPERTY])
+          // deno-lint-ignore no-control-regex
+          .replace(/[\x00-\x1f\x7f-\x9f]+/g, " ");
+        return `swamp-warning: ${line}\n`;
+      });
+      sinks["jsonWarnings"] = (record) => {
+        if (typeof record.properties[JSON_MODE_WARNING_PROPERTY] === "string") {
+          writeWarning(record);
+        }
+      };
+    }
     loggers.push({
       category: [],
-      lowestLevel: otelSinks.length > 0 ? logLevel : "fatal",
-      sinks: [...otelSinks],
+      lowestLevel: otelSinks.length > 0
+        ? logLevel
+        : showsWarnings
+        ? "warning"
+        : "fatal",
+      sinks: [...localSinks, ...otelSinks],
     });
   } else {
+    localSinks.push(options.prettyOutput ? "pretty" : "console");
     loggers.push({
       category: [],
       lowestLevel: logLevel,
-      sinks: [options.prettyOutput ? "pretty" : "console", ...otelSinks],
+      sinks: [...localSinks, ...otelSinks],
     });
   }
 
@@ -295,6 +331,15 @@ export async function initializeLogging(
     sinks,
     loggers: [
       ...loggers,
+      // the serve that logged a relayed record exports it itself
+      ...(otelSinks.length > 0
+        ? [{
+          category: RELAYED_LOG_CATEGORY,
+          lowestLevel: logLevel,
+          sinks: localSinks,
+          parentSinks: "override" as const,
+        }]
+        : []),
       {
         category: ["model", "method", "run"],
         lowestLevel: runLogLevel,
@@ -319,7 +364,12 @@ export async function initializeLogging(
 
   isInitialized = true;
 
+  const replayWarnings = options.replayStartupWarnings ?? true;
   for (const record of buffered ?? []) {
+    if (
+      !replayWarnings && record.level === "warning" &&
+      record.properties[ONE_SHOT_WARNING_PROPERTY] !== true
+    ) continue;
     getLogger(record.category).emit(record);
   }
 }

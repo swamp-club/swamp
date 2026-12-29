@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { bold, cyan, dim } from "@std/fmt/colors";
+import { bold, cyan, dim, yellow } from "@std/fmt/colors";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type { ModelCreateEvent } from "../../libswamp/models/create.ts";
 import type { Renderer } from "../renderer.ts";
@@ -25,7 +25,12 @@ import type { OutputMode } from "../output/output.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import { UserError } from "../../domain/errors.ts";
 import { carryModelWording } from "../../domain/behavior_wording.ts";
-import { formatMethodLines, formatSchemaAttributes } from "./model_get.ts";
+import {
+  formatMethodLines,
+  formatRecord,
+  formatSchemaAttributes,
+} from "./model_get.ts";
+import { escapeControlCharacters } from "../../domain/control_characters.ts";
 
 class LogModelCreateRenderer implements Renderer<ModelCreateEvent> {
   handlers(): EventHandlers<ModelCreateEvent> {
@@ -44,6 +49,12 @@ class LogModelCreateRenderer implements Renderer<ModelCreateEvent> {
           lines.push(`${bold(cyan("Version:"))} ${data.version}`);
         }
 
+        if (data.tags) {
+          lines.push("");
+          lines.push(bold(cyan("Tags:")));
+          for (const line of formatRecord(data.tags, "  ")) lines.push(line);
+        }
+
         if (data.globalArguments) {
           const schemaAttrs = formatSchemaAttributes(
             data.globalArguments,
@@ -54,6 +65,22 @@ class LogModelCreateRenderer implements Renderer<ModelCreateEvent> {
             lines.push(bold(cyan("Global Arguments:")));
             lines.push(...schemaAttrs);
           }
+        }
+
+        if (data.missingGlobalArguments?.length) {
+          lines.push("");
+          lines.push(
+            `${yellow("Warning:")} required global arguments not set: ${
+              data.missingGlobalArguments.map(escapeControlCharacters).join(
+                ", ",
+              )
+            }`,
+          );
+          lines.push(
+            dim(
+              "  Validation fails, and methods may receive them undefined, until they are set in the definition.",
+            ),
+          );
         }
 
         if (data.methods && data.methods.length > 0) {

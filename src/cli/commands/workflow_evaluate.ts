@@ -54,6 +54,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkflowEvaluateResponse } from "../../serve/protocol.ts";
+import { WorkflowEvaluateReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -106,6 +107,7 @@ export const workflowEvaluateCommand = withRemoteOptions(
           type: "workflow.evaluate",
           payload: { workflowIdOrName, inputs },
         },
+        WorkflowEvaluateReplySchema,
       );
       const renderer = createWorkflowEvaluateRenderer(cliCtx.outputMode);
       renderer.handlers().completed({

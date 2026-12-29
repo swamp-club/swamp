@@ -602,6 +602,18 @@ export class VaultSecretBag {
     });
   }
 
+  /** unescaped, for masking: each value in hand that data delivers */
+  valuesIn(data: unknown): string[] {
+    const sentinels: string[] = [];
+    this.collectRunSentinels(data, sentinels);
+    return sentinels.filter((sentinel) => this.inHand(sentinel)).map(
+      (sentinel) => {
+        const entry = this.registry.entryOf(sentinel)!;
+        return holdsValue(entry) ? entry.value : this.loadedValueOf(entry);
+      },
+    );
+  }
+
   private collectRunSentinels(args: unknown, sentinels: string[]): void {
     const seen = new Set(sentinels);
     const walk = (value: unknown): void => {

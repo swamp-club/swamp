@@ -113,7 +113,37 @@ function _checkDatastoreSyncServiceFields(sync: TestingDatastoreSyncService) {
     TestingDatastoreSyncService["repairUnpushedFiles"] = (
       {} as CanonicalDatastoreSyncService
     ).repairUnpushedFiles;
+  const _readRemoteIndex: CanonicalDatastoreSyncService["readRemoteIndex"] =
+    sync.readRemoteIndex;
+  const _testingReadRemoteIndex:
+    TestingDatastoreSyncService["readRemoteIndex"] = (
+      {} as CanonicalDatastoreSyncService
+    ).readRemoteIndex;
+  const _localSyncState: CanonicalDatastoreSyncService["localSyncState"] =
+    sync.localSyncState;
+  const _testingLocalSyncState: TestingDatastoreSyncService["localSyncState"] =
+    (
+      {} as CanonicalDatastoreSyncService
+    ).localSyncState;
+  const _isInternalPath: CanonicalDatastoreSyncService["isInternalPath"] =
+    sync.isInternalPath;
+  const _testingIsInternalPath: TestingDatastoreSyncService["isInternalPath"] =
+    ({} as CanonicalDatastoreSyncService).isInternalPath;
+  const _readControlPlane: CanonicalDatastoreSyncService["readControlPlane"] =
+    sync.readControlPlane;
+  const _testingReadControlPlane:
+    TestingDatastoreSyncService["readControlPlane"] = (
+      {} as CanonicalDatastoreSyncService
+    ).readControlPlane;
   void [
+    _readControlPlane,
+    _testingReadControlPlane,
+    _readRemoteIndex,
+    _testingReadRemoteIndex,
+    _localSyncState,
+    _testingLocalSyncState,
+    _isInternalPath,
+    _testingIsInternalPath,
     _fetchContent,
     _testingFetchContent,
     _repairUnpushed,

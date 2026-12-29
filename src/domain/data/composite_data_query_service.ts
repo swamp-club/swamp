@@ -25,6 +25,10 @@ import {
   type LatestRecordOptions,
 } from "./data_query_service.ts";
 import { UserError } from "../errors.ts";
+import {
+  mergeSpecCollisions,
+  specCollisionsForPredicate,
+} from "./spec_collision.ts";
 import type { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
 import type { UnifiedDataRepository } from "./repositories.ts";
 
@@ -128,7 +132,40 @@ export class CompositeDataQueryService extends DataQueryService {
     predicate: string,
     options?: DataQueryOptions,
   ): Promise<DataQueryPage> {
-    return { results: await this.query(predicate, options) };
+    if (options?.sort || options?.after) {
+      throw new UserError(
+        "Sorted and cursor-paged queries are not supported during a " +
+          "workflow run",
+      );
+    }
+    const [persistent, ephemeral] = await Promise.all([
+      super.queryPage(predicate, options),
+      this.ephemeralQueryService.queryPage(predicate, options),
+    ]);
+    // a projection cannot be deduplicated, so a collision split across the
+    // two stores is found only for whole records
+    if (options?.select) {
+      const specCollisions = mergeSpecCollisions(
+        ephemeral.specCollisions,
+        persistent.specCollisions,
+      );
+      return {
+        results: [
+          ...(ephemeral.results as unknown[]),
+          ...(persistent.results as unknown[]),
+        ],
+        ...(specCollisions.length > 0 && { specCollisions }),
+      };
+    }
+    const results = deduplicateRecords(
+      ephemeral.results as DataRecord[],
+      persistent.results as DataRecord[],
+    );
+    const specCollisions = specCollisionsForPredicate(predicate, results);
+    return {
+      results,
+      ...(specCollisions.length > 0 && { specCollisions }),
+    };
   }
 
   override querySync(

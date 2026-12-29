@@ -94,6 +94,41 @@ Deno.test("createModelTestContext: accepts custom options", () => {
   assertEquals(context.definition.version, 3);
 });
 
+Deno.test("createModelTestContext: findResource finds nothing by default", async () => {
+  const { context } = createModelTestContext();
+  const result = await context.findResource({
+    modelType: "@test/workers",
+    spec: "run",
+    name: "run-1",
+  });
+  assertEquals(result, { records: [], invalid: [] });
+});
+
+Deno.test("createModelTestContext: findResource uses the stub it is given", async () => {
+  const record = {
+    modelName: "worker-a",
+    modelId: "id-a",
+    modelType: "@test/workers",
+    namespace: "",
+    name: "run-1",
+    version: 2,
+    attributes: { status: "done" },
+  };
+  const { context } = createModelTestContext({
+    findResource: (query) =>
+      Promise.resolve({
+        records: query.spec === "run" ? [record] : [],
+        invalid: [],
+      }),
+  });
+  const result = await context.findResource({
+    modelType: "@test/workers",
+    spec: "run",
+    name: "run-1",
+  });
+  assertEquals(result.records, [record]);
+});
+
 Deno.test("createModelTestContext: writeResource captures data and returns handle", async () => {
   const { context, getWrittenResources } = createModelTestContext();
 
@@ -112,6 +147,17 @@ Deno.test("createModelTestContext: writeResource captures data and returns handl
   assertEquals(resources[0].name, "main");
   assertEquals(resources[0].data, { status: "running" });
   assertEquals(resources[0].handle, handle);
+});
+
+Deno.test("createModelTestContext: writeResource captures the write options", async () => {
+  const { context, getWrittenResources } = createModelTestContext();
+  await context.writeResource("state", "a", { id: "1" });
+  await context.writeResource("state", "b", { id: "2" }, {
+    lifecycle: "deleted",
+  });
+  assertEquals(getWrittenResources().map((r) => r.overrides), [undefined, {
+    lifecycle: "deleted",
+  }]);
 });
 
 Deno.test("createModelTestContext: multiple writeResource calls accumulate", async () => {
@@ -535,4 +581,35 @@ Deno.test("createModelTestContext: writeAll and writeStream leave text unset", a
   assertEquals(files[0].text, undefined);
   assertEquals(files[1].text, undefined);
   assertEquals(new TextDecoder().decode(files[1].content), "streamed");
+});
+
+Deno.test("createModelTestContext: leaves serve unset by default", () => {
+  const { context } = createModelTestContext();
+  assertEquals(context.serve, undefined);
+});
+
+Deno.test("createModelTestContext: exposes a serve instance for share collection tests", () => {
+  const { context } = createModelTestContext({
+    serve: { instanceId: "6f0c1f4e-8a4b-4c55-9a3c-2f4b7f5e0a11" },
+  });
+  assertEquals(
+    context.serve?.instanceId,
+    "6f0c1f4e-8a4b-4c55-9a3c-2f4b7f5e0a11",
+  );
+});
+
+Deno.test("createModelTestContext: leaves calledBy unset by default", () => {
+  const { context } = createModelTestContext();
+  assertEquals("calledBy" in context, false);
+});
+
+Deno.test("createModelTestContext: exposes a caller for methods that refuse others", () => {
+  const calledBy = {
+    kind: "behavior" as const,
+    modelType: "@acme/ledger",
+    modelName: "findings",
+    method: "record",
+  };
+  const { context } = createModelTestContext({ calledBy });
+  assertEquals(context.calledBy, calledBy);
 });

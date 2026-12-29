@@ -57,6 +57,9 @@ const DEFINITIONS = 60;
 const STEPS = 20;
 // each lookup re-reads its hinted file, and a run looks a step up several times
 const READS_PER_LOOKUP = 8;
+// a run reads each step target's definition once more to learn which step
+// outputs its expressions read
+const RETENTION_READS_PER_STEP = 1;
 
 interface Harness {
   dir: string;
@@ -190,6 +193,41 @@ Deno.test("Integration: workflow validate resolves steps naming behaviors in asc
     try {
       const workflow = workflowOf(ascendingSteps(names));
       await repo.workflowRepo.save(workflow);
+      const deps = createWorkflowValidateDeps(
+        repo.workflowRepo,
+        new YamlDefinitionRepository(dir),
+      );
+      const { result: events, filesRead, primaryWalks } = await tallied(() =>
+        collect<WorkflowValidateEvent>(
+          workflowValidate(createLibSwampContext(), deps, {}),
+        )
+      );
+
+      const completed = events.find((e) => e.kind === "completed");
+      assert(completed && isWorkflowValidateAllData(completed.data));
+      assertEquals(completed.data.passed, true);
+      assert(primaryWalks <= 1, `${primaryWalks} definition walks`);
+      assert(
+        filesRead <= DEFINITIONS + STEPS * READS_PER_LOOKUP,
+        `read ${filesRead} definition files for ${STEPS} steps`,
+      );
+    } finally {
+      repo.catalogStore.close();
+    }
+  });
+});
+
+Deno.test("Integration: workflow validate resolves type steps naming existing behaviors with one definition walk", async () => {
+  await withHarness(() => ({}), async ({ dir, names, type }) => {
+    const repo = createRepositoryContext({ repoDir: dir });
+    try {
+      const steps = names.slice(-STEPS).map((name) =>
+        Step.create({
+          name: `step-${name}`,
+          task: StepTask.directExecution(type.normalized, name, "run"),
+        })
+      );
+      await repo.workflowRepo.save(workflowOf(steps));
       const deps = createWorkflowValidateDeps(
         repo.workflowRepo,
         new YamlDefinitionRepository(dir),
@@ -409,7 +447,8 @@ for (
         `${primaryWalks} definition walks for ${workflows.length} workflows`,
       );
       assert(
-        filesRead <= workflows.length * DEFINITIONS + steps * READS_PER_LOOKUP,
+        filesRead <= workflows.length * DEFINITIONS +
+            steps * (READS_PER_LOOKUP + RETENTION_READS_PER_STEP),
         `read ${filesRead} definition files for ${steps} nested steps`,
       );
     });

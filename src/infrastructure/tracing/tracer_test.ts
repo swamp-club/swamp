@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { type Span, SpanKind, trace } from "@opentelemetry/api";
 import {
   activeSpanAttributeSetter,
@@ -32,7 +32,11 @@ import {
   withRootSpan,
   withServerSpan,
   withSpan,
+  withSpanSince,
+  withSyncSpan,
 } from "./tracer.ts";
+import { SecretRedactor } from "../../domain/secrets/secret_redactor.ts";
+import { runFileSink } from "../logging/run_file_sink.ts";
 import {
   findSpan,
   isChildOf,
@@ -68,11 +72,73 @@ Deno.test("withSpan: propagates errors from the wrapped function", async () => {
   );
 });
 
+Deno.test("withSpanSince: starts the span at the given time and is the active parent", async () => {
+  await withCapturedSpans(async (spans) => {
+    const startTime = Date.UTC(2026, 0, 2, 3, 4, 5);
+    const result = await withSpanSince(
+      "test.since",
+      { "test.key": "value" },
+      startTime,
+      () => withSpan("test.since.child", {}, () => Promise.resolve(7)),
+    );
+    assertEquals(result, 7);
+    const since = findSpan(spans, "test.since");
+    assertEquals(since.startTime, [startTime / 1000, 0]);
+    assertEquals(since.attributes["test.key"], "value");
+    assertEquals(since.status.code, SpanStatusCode.OK);
+    assert(isChildOf(findSpan(spans, "test.since.child"), since));
+  });
+});
+
 Deno.test("withSpan: handles non-Error throws", async () => {
   await assertRejects(
     () =>
       withSpan("test.string.throw", {}, () => Promise.reject("string error")),
   );
+});
+
+Deno.test("withSyncSpan: returns the result and ends an OK span", async () => {
+  await withCapturedSpans((spans) => {
+    const result = withSyncSpan("test.sync", { "test.key": "v" }, () => 7);
+    assertEquals(result, 7);
+    const span = findSpan(spans, "test.sync");
+    assertEquals(span.status.code, SpanStatusCode.OK);
+    assertEquals(span.attributes["test.key"], "v");
+    return Promise.resolve();
+  });
+});
+
+Deno.test("withSyncSpan: rethrows and ends an ERROR span with the exception", async () => {
+  await withCapturedSpans((spans) => {
+    assertThrows(
+      () =>
+        withSyncSpan("test.sync.error", {}, () => {
+          throw new Error("sync boom");
+        }),
+      Error,
+      "sync boom",
+    );
+    const span = findSpan(spans, "test.sync.error");
+    assertEquals(span.status.code, SpanStatusCode.ERROR);
+    assertEquals(span.status.message, "sync boom");
+    assertEquals(span.events.map((e) => e.name), ["exception"]);
+    return Promise.resolve();
+  });
+});
+
+Deno.test("withSyncSpan: work inside runs with the span active", async () => {
+  await withCapturedSpans((spans) => {
+    withSyncSpan("test.sync.parent", {}, () => {
+      withSyncSpan("test.sync.child", {}, () => undefined);
+    });
+    assert(
+      isChildOf(
+        findSpan(spans, "test.sync.child"),
+        findSpan(spans, "test.sync.parent"),
+      ),
+    );
+    return Promise.resolve();
+  });
 });
 
 async function collectEvents<T extends { kind: string }>(
@@ -814,4 +880,41 @@ Deno.test("markActiveSpanError: marks the active span ERROR with the message", a
 
 Deno.test("markActiveSpanError: does nothing without an active span", () => {
   runDetached(() => markActiveSpanError("ignored"));
+});
+
+Deno.test("tracer: a recorded error is masked by the redactors of the runs in progress", async () => {
+  const secret = `canary-${crypto.randomUUID()}`;
+  const redactor = new SecretRedactor();
+  redactor.addShownSecret(secret);
+  const fail = () => Promise.reject(new Error(`refused for ${secret}`));
+  const handle = runFileSink.registerRedactor(redactor);
+  try {
+    await withCapturedSpans(async (spans) => {
+      await assertRejects(() => withSpan("t.span", {}, fail), Error, secret);
+      await assertRejects(() => withServerSpan("t.server", {}, fail));
+      assertThrows(() =>
+        withSyncSpan("t.sync", {}, () => {
+          throw new Error(`refused for ${secret}`);
+        })
+      );
+      await withSpan("t.marked", {}, () => {
+        markActiveSpanError(`refused for ${secret}`);
+        return Promise.resolve();
+      });
+
+      for (const name of ["t.span", "t.server", "t.sync"]) {
+        const span = findSpan(spans, name);
+        assertEquals(span.status.message, "refused for ***");
+        const attributes = span.events[0].attributes!;
+        assertEquals(attributes["exception.message"], "refused for ***");
+        assert(!String(attributes["exception.stacktrace"]).includes(secret));
+        assert(String(attributes["exception.stacktrace"]).includes("***"));
+      }
+      assert(
+        !JSON.stringify(findSpan(spans, "t.marked").status).includes(secret),
+      );
+    });
+  } finally {
+    runFileSink.unregisterRedactor(handle);
+  }
 });

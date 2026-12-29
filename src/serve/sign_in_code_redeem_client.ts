@@ -23,6 +23,7 @@ import {
 } from "../domain/access/principal.ts";
 import { assertAuthenticatablePrincipal } from "../domain/access/service_principal.ts";
 import type { SignInGrant } from "../domain/access/sign_in_code.ts";
+import type { RootTransport } from "./root_transport.ts";
 import { SIGN_IN_CODE_REDEEM_PATH, SIGN_IN_CODE_REFUSED } from "./protocol.ts";
 import { readBodyWithLimit } from "./webhook.ts";
 
@@ -46,9 +47,9 @@ export interface SignInCodeRedeemClient {
 }
 
 export interface SignInCodeRedeemClientOptions {
-  readonly rootAddress: string;
+  /** required, so no caller gets a proxy-aware fetch by leaving it out */
+  readonly transport: RootTransport;
   readonly workspace: string;
-  readonly fetch?: typeof fetch;
   readonly timeoutMs?: number;
 }
 
@@ -106,8 +107,7 @@ export function parseRedeemReply(body: unknown): SignInGrant | null {
 export function createSignInCodeRedeemClient(
   options: SignInCodeRedeemClientOptions,
 ): SignInCodeRedeemClient {
-  const doFetch = options.fetch ?? fetch;
-  const url = `${options.rootAddress}${SIGN_IN_CODE_REDEEM_PATH}`;
+  const { transport } = options;
   return {
     async redeem(code, signal) {
       const timeout = AbortSignal.timeout(
@@ -115,8 +115,7 @@ export function createSignInCodeRedeemClient(
       );
       let response: Response;
       try {
-        response = await doFetch(url, {
-          method: "POST",
+        response = await transport.post(SIGN_IN_CODE_REDEEM_PATH, {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ code, workspace: options.workspace }),
           redirect: "manual",
@@ -128,7 +127,7 @@ export function createSignInCodeRedeemClient(
         return {
           ok: false,
           reason: "unavailable",
-          detail: `the root at ${options.rootAddress} could not be reached: ${
+          detail: `the root at ${transport.name} could not be reached: ${
             error instanceof Error ? error.message : String(error)
           }`,
         };
@@ -150,7 +149,7 @@ export function createSignInCodeRedeemClient(
           ok: false,
           reason: "unavailable",
           detail:
-            `the root at ${options.rootAddress} answered 404 without a sign-in refusal: it may not be a host's root`,
+            `the root at ${transport.name} answered 404 without a sign-in refusal: it may not be a host's root`,
         };
       }
       if (response.status !== 200) {
@@ -159,7 +158,7 @@ export function createSignInCodeRedeemClient(
           ok: false,
           reason: "unavailable",
           detail:
-            `the root at ${options.rootAddress} answered HTTP ${response.status}`,
+            `the root at ${transport.name} answered HTTP ${response.status}`,
         };
       }
       const bytes = await readBodyWithLimit(response, MAX_REPLY_BYTES);
@@ -175,8 +174,7 @@ export function createSignInCodeRedeemClient(
         return {
           ok: false,
           reason: "unavailable",
-          detail:
-            `the root at ${options.rootAddress} sent a reply no root sends`,
+          detail: `the root at ${transport.name} sent a reply no root sends`,
         };
       }
       return { ok: true, grant };

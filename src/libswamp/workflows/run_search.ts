@@ -53,6 +53,8 @@ export interface WorkflowRunSearchItem {
   triggerSource?: string;
   failedStep?: string;
   failureReason?: string;
+  /** Failed because a manual approval was rejected; status stays failed. */
+  approvalRejected?: boolean;
   stepProgress?: { completed: number; total: number };
   /**
    * Suspended with every approval gate decided and every nested run it waits
@@ -386,13 +388,19 @@ async function selectRuns(
   filter: WorkflowRunFilter,
   span: Span,
 ): Promise<WorkflowRunSelection> {
-  const loaded = await collectBounded(
-    workflows,
-    RUN_FANOUT_CONCURRENCY,
-    async (workflow) => [{
-      workflowId: workflow.id,
-      snapshot: await deps.runIndexOf(workflow.id),
-    }],
+  // one span for the whole fan-out; only a cache miss gets its own index.load
+  const loaded = await withSpan(
+    "swamp.workflow.run_index.read",
+    { "workflow_runs.workflows": workflows.length },
+    () =>
+      collectBounded(
+        workflows,
+        RUN_FANOUT_CONCURRENCY,
+        async (workflow) => [{
+          workflowId: workflow.id,
+          snapshot: await deps.runIndexOf(workflow.id),
+        }],
+      ),
   );
   const snapshots = new Map(loaded.map((l) => [l.workflowId, l.snapshot]));
 
@@ -649,6 +657,7 @@ export async function* workflowRunSearch(
           triggerSource: run.triggerSource,
           failedStep: run.failedStep,
           failureReason: run.failureReason,
+          approvalRejected: run.approvalRejected ? true : undefined,
           stepProgress: run.stepProgress ? { ...run.stepProgress } : undefined,
           awaitingResume: run.awaitingResume || nested?.resumable
             ? true

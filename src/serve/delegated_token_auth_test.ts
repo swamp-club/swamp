@@ -198,3 +198,87 @@ Deno.test("authenticateServerToken: a delegated token is refused once its person
   allowedUsers = ["sub-1"];
   assert((await authenticate()).ok);
 });
+
+Deno.test("authenticateDelegatedToken: an MCP sign-in's token passes only with the resource it was issued for", async () => {
+  const { record, tokens } = await issueDelegationTokens(consentedRecord(), T0);
+  const resource = "https://serve.example/mcp";
+  const oauth: DelegationRecord = {
+    ...record,
+    oauth: {
+      clientId: "claude.abc",
+      confidential: false,
+      redirectUri: "https://claude.ai/api/mcp/auth_callback",
+      codeChallenge: "a".repeat(43),
+      resource,
+      browserHash: `sha256:${"b".repeat(64)}`,
+    },
+  };
+  const at = (audience?: string) =>
+    authenticateDelegatedToken(
+      tokens.access.value,
+      lookupOf(oauth),
+      T0,
+      audience,
+    );
+  assert((await at(resource)).ok);
+  for (
+    const audience of [undefined, "https://other.example/mcp", `${resource}/`]
+  ) {
+    const result = await at(audience);
+    assertEquals(result.ok, false, String(audience));
+  }
+  const plain = await authenticateDelegatedToken(
+    tokens.access.value,
+    lookupOf(record),
+    T0,
+    resource,
+  );
+  assert(plain.ok, "a link's token still passes at /mcp");
+});
+
+Deno.test("authenticateDelegatedToken: an MCP sign-in whose app left the allowlist is refused like any ended sign-in, and a link's token is not", async () => {
+  const { record, tokens } = await issueDelegationTokens(consentedRecord(), T0);
+  const resource = "https://serve.example/mcp";
+  const oauth: DelegationRecord = {
+    ...record,
+    oauth: {
+      clientId: "claude.abc",
+      confidential: false,
+      redirectUri: "https://claude.ai/api/mcp/auth_callback",
+      codeChallenge: "a".repeat(43),
+      resource,
+      browserHash: `sha256:${"b".repeat(64)}`,
+    },
+  };
+  const removed = () => false;
+  const refused = await authenticateDelegatedToken(
+    tokens.access.value,
+    lookupOf(oauth),
+    T0,
+    resource,
+    removed,
+  );
+  const ended = await authenticateDelegatedToken(
+    tokens.access.value,
+    lookupOf(endDelegation(oauth, "operator", T0)),
+    T0,
+    resource,
+  );
+  assertEquals(refused, ended);
+  const listed = await authenticateDelegatedToken(
+    tokens.access.value,
+    lookupOf(oauth),
+    T0,
+    resource,
+    (id) => id === oauth.integrationId,
+  );
+  assert(listed.ok);
+  const link = await authenticateDelegatedToken(
+    tokens.access.value,
+    lookupOf(record),
+    T0,
+    resource,
+    removed,
+  );
+  assert(link.ok, "the allowlist never reaches a link's token");
+});

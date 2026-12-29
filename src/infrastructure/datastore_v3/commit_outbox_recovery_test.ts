@@ -17,16 +17,30 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
+import { rejectedWritesOf } from "../../domain/datastore_v3/rejected_write.ts";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import { SOLO_NAMESPACE } from "../../domain/data/namespace.ts";
-import { ChunkStore } from "../../domain/datastore_v3/chunk_store.ts";
+import type { BlobRef } from "../../domain/datastore_v3/blob_ref.ts";
+import {
+  ChunkIntegrityError,
+  ChunkStore,
+} from "../../domain/datastore_v3/chunk_store.ts";
 import type { Commit, CommitWriter } from "../../domain/datastore_v3/commit.ts";
 import {
   type HeadIdentity,
   outboxKeyOf,
 } from "../../domain/datastore_v3/commit_outbox.ts";
+import { createIntent } from "../../domain/datastore_v3/intent.ts";
+import { putOp } from "../../domain/datastore_v3/op.ts";
+import { partitionOf } from "../../domain/datastore_v3/partition_key.ts";
+import { RecordKey } from "../../domain/datastore_v3/record_key.ts";
 import { WriterFencedError } from "../../domain/datastore_v3/writer_lease.ts";
 import {
   blobPut,
@@ -48,6 +62,11 @@ import {
   type RecoverCommitOutboxOptions,
   requeueRetryableRejections,
 } from "./commit_outbox_recovery.ts";
+import {
+  type ContentReader,
+  type DefinitionNames,
+  definitionNamesOf,
+} from "./definition_name_claim.ts";
 import { SqliteCommitOutbox } from "./sqlite_commit_outbox.ts";
 import { setLocalProcessForTesting } from "./process_identity.ts";
 import {
@@ -74,6 +93,7 @@ interface Fixture {
   recover(
     fence: number,
     writerAlive?: RecoverCommitOutboxOptions["writerAlive"] | "default",
+    definitionNames?: DefinitionNames,
   ): ReturnType<typeof recoverCommitOutbox>;
 }
 
@@ -99,11 +119,16 @@ async function withFixture(fn: (fixture: Fixture) => Promise<void>) {
           await store.headIdentity(commit.namespace, commit.partition),
       });
     },
-    async recover(fence, writerAlive = () => false) {
+    async recover(fence, writerAlive = () => false, definitionNames) {
       await store.raiseWriterFence(fence);
       await outbox.recordFence(fence);
       return await recoverCommitOutbox(
-        { outbox, commitStore: store, chunkStore },
+        {
+          outbox,
+          commitStore: store,
+          chunkStore,
+          ...(definitionNames === undefined ? {} : { definitionNames }),
+        },
         {
           fence,
           writer: RECOVERER,
@@ -162,6 +187,135 @@ Deno.test("recoverCommitOutbox: lands an entry whose head is unchanged once, und
     assertEquals((await commitsOf(store)).length, 1);
   });
 });
+
+function namesOf(
+  store: SqliteCommitStore,
+  readContent: ContentReader = () => Promise.reject(new Error("no chunks")),
+) {
+  return definitionNamesOf({
+    datastorePath: "/ds",
+    namespace: "",
+    commitStore: store,
+    readModel: {
+      catchUp: () => Promise.resolve({ applied: 0, cursor: 1 }),
+      catchUpPartition: () => Promise.resolve({ applied: 0, cursor: 1 }),
+      isComplete: () => true,
+      appliedSeq: () => Promise.resolve(0),
+      liveKeysUnder: () => Promise.resolve([]),
+      recordBytes: () => Promise.resolve(undefined),
+    },
+    readContent,
+    isCopy: false,
+  });
+}
+
+async function autoCreate(
+  type: string,
+  content: { readonly inline: string } | { readonly blob: BlobRef },
+  { id = crypto.randomUUID() as string, file = "ops" } = {},
+) {
+  return modelCommit(1, [
+    await putOp({
+      intent: createIntent({
+        kind: "auto-definition.save",
+        autoDefinition: { id },
+      }),
+      key: RecordKey.create(`auto-definitions/${type}/${file}.yaml`),
+      ...content,
+    }),
+  ], {
+    partition: partitionOf({ kind: "definition", id }),
+    txnId: id,
+    writer: DEAD,
+    fence: 1,
+    at: NOW.toISOString(),
+  });
+}
+
+for (
+  const [type, lands] of [
+    ["swamp/grant", true],
+    ["swamp/integration", true],
+    ["swamp/server-token", true],
+    ["acme/other", false],
+  ] as const
+) {
+  Deno.test(`recoverCommitOutbox: ${lands ? "lands" : "drops"} a dead writer's create of a ${type} whose name a behavior of another type has`, async () => {
+    await withFixture(async ({ store, prepare, recover }) => {
+      const content = { inline: btoa("name: ops\n") };
+      await store.append(await autoCreate("acme/deploy", content));
+      const dead = await autoCreate(type, content);
+      await prepare(dead);
+      const report = await recover(2, undefined, namesOf(store));
+      assertEquals(report.landed, lands ? 1 : 0);
+      assertEquals(
+        report.drops.map(({ reason, detail }) => ({ reason, detail })),
+        lands ? [] : [{
+          reason: "refused",
+          detail: "another definition already has the name ops",
+        }],
+      );
+      assertEquals(
+        (await commitsOf(store, dead.partition)).length,
+        lands ? 1 : 0,
+      );
+    });
+  });
+}
+
+for (
+  const [what, taken, damaged] of [
+    ["drops it when another definition took its name", true, false],
+    ["lands it when its name is free", false, false],
+    ["keeps it when its content is damaged", false, true],
+  ] as const
+) {
+  Deno.test(`recoverCommitOutbox: reads the name of a create stored under its id in chunks, and ${what}`, async () => {
+    await withFixture(
+      async ({ store, outbox, chunkStore, prepare, recover }) => {
+        const signal = new AbortController().signal;
+        const blob = await chunkStore.write(
+          SOLO_NAMESPACE,
+          new TextEncoder().encode("name: ops\n"),
+          signal,
+        );
+        if (taken) {
+          await store.append(
+            await autoCreate("acme/deploy", { inline: btoa("name: ops\n") }),
+          );
+        }
+        const id = crypto.randomUUID();
+        const dead = await autoCreate("acme/deploy", { blob }, {
+          id,
+          file: id,
+        });
+        await prepare(dead);
+        const report = await recover(
+          2,
+          undefined,
+          namesOf(
+            store,
+            () =>
+              damaged
+                ? Promise.reject(new ChunkIntegrityError("damaged"))
+                : new Response(chunkStore.read(SOLO_NAMESPACE, blob, signal))
+                  .bytes(),
+          ),
+        );
+        assertEquals(
+          [report.landed, report.drops.map((drop) => drop.reason)],
+          [!taken && !damaged ? 1 : 0, taken ? ["refused"] : []],
+        );
+        assertEquals(
+          (await commitsOf(store, dead.partition)).length,
+          !taken && !damaged ? 1 : 0,
+        );
+        assertEquals(await outbox.hasEntries(), damaged);
+        assertEquals(report.skipped, damaged ? 1 : 0);
+      },
+    );
+  });
+}
 
 Deno.test("recoverCommitOutbox: settles an entry whose commit landed before its writer died", async () => {
   await withFixture(async ({ store, outbox, prepare, recover }) => {
@@ -862,7 +1016,13 @@ Deno.test("recoverCommitOutbox: an offline entry a cut-off flush landed is recor
       }),
     }));
     const recorded: { txnId: string; carry?: OfflineRebaseCarry }[] = [];
+    const retired: string[] = [];
     const port = {
+      retireQueued: (commit, versions) => {
+        for (const { name, from, to } of versions) {
+          retired.push(`${commit.txnId} ${name} ${from}->${to}`);
+        }
+      },
       partitionCommits: async (namespace, partition) =>
         await commitsOf(store, partition).then((commits) =>
           commits.filter((commit) => commit.namespace === namespace)
@@ -871,7 +1031,10 @@ Deno.test("recoverCommitOutbox: an offline entry a cut-off flush landed is recor
         recorded.push({ txnId: key.txnId, carry });
         return Promise.resolve();
       },
-    } as Pick<OfflineFlushPort, "partitionCommits" | "recordOwnLanded">;
+    } as Pick<
+      OfflineFlushPort,
+      "partitionCommits" | "recordOwnLanded" | "retireQueued"
+    >;
     await store.raiseWriterFence(2);
     await outbox.recordFence(2);
     await recoverCommitOutbox(
@@ -898,6 +1061,60 @@ Deno.test("recoverCommitOutbox: an offline entry a cut-off flush landed is recor
       version: 5,
       createdAt: "2026-10-15T09:00:00.000Z",
     }]);
+    assertEquals(retired, ["t-offline out 3->5"]);
+  });
+});
+
+Deno.test("recoverCommitOutbox: data queued under a create refused by an earlier recovery is kept, never sent (swamp-club#6580)", async () => {
+  await withFixture(async ({ store, outbox, chunkStore, prepare }) => {
+    const { identity } = modelPartition();
+    if (identity.kind !== "model") throw new Error("not a model partition");
+    const create = await autoCreate("test", { inline: btoa("name: ops\n") }, {
+      id: identity.id,
+    });
+    await prepare(create, { unitId: "earlier" });
+    await outbox.markState(
+      [outboxKeyOf(create)],
+      "rejected",
+      "name is taken",
+      "name-taken",
+    );
+    const data = prepared(1, [await savePut("a", 1)], "t-data");
+    await prepare(data);
+    await outbox.markState([outboxKeyOf(data)], "offline");
+    const sent: string[] = [];
+    const port: Partial<OfflineFlushPort> = {
+      head: () => Promise.resolve(0),
+      partitionCommits: () => Promise.resolve([]),
+      send: (commit) => {
+        sent.push(commit.txnId);
+        return Promise.reject(new Error("sent"));
+      },
+      mark: (keys, state, reason, code) =>
+        outbox.markState(keys, state, reason, code),
+    };
+    await store.raiseWriterFence(2);
+    await outbox.recordFence(2);
+    await recoverCommitOutbox(
+      {
+        outbox,
+        commitStore: store,
+        chunkStore,
+        offline: port as OfflineFlushPort,
+      },
+      {
+        fence: 2,
+        writer: RECOVERER,
+        writerAlive: () => false,
+        clock: () => NOW,
+      },
+    );
+    assertEquals(sent, []);
+    const { entries } = await outbox.entries();
+    assertEquals(
+      entries.map((entry) => [entry.commit.txnId, entry.state]).sort(),
+      [[create.txnId, "rejected"], ["t-data", "rejected"]].sort(),
+    );
   });
 });
 
@@ -966,3 +1183,153 @@ Deno.test("requeueRetryableRejections: a version refused as live, by code or an 
     assertEquals(states((await outbox.entries()).entries), expected);
   });
 });
+
+for (const stored of ["inline", "in chunks"] as const) {
+  Deno.test(`recoverCommitOutbox: what was recorded under an authored behavior whose name was taken is dropped with it, its content ${stored} (swamp-club#6580)`, async () => {
+    await withFixture(
+      async ({ store, outbox, chunkStore, prepare, recover }) => {
+        const { identity } = modelPartition();
+        if (identity.kind !== "model") throw new Error("not a model partition");
+        await store.append(
+          await autoCreate("test", {
+            inline: btoa("name: ops\n"),
+          }),
+        );
+        const text = `id: ${identity.id}\nname: ops\n`;
+        let content: { inline: string } | { blob: BlobRef } = {
+          inline: btoa(text),
+        };
+        if (stored === "in chunks") {
+          const signal = new AbortController().signal;
+          const batch = chunkStore.beginBatch(SOLO_NAMESPACE);
+          content = {
+            blob: await chunkStore.write(
+              SOLO_NAMESPACE,
+              new TextEncoder().encode(text),
+              signal,
+              batch,
+            ),
+          };
+          await batch.commit(signal);
+          await batch.discard();
+        }
+        const create = modelCommit(1, [
+          await putOp({
+            intent: createIntent({
+              kind: "definition.create",
+              definition: { kind: "model", name: "ops" },
+            }),
+            key: RecordKey.create("config/models/test/ops.yaml"),
+            ...content,
+          }),
+        ], {
+          partition: partitionOf({
+            kind: "config",
+            definitionKind: "model",
+            name: "ops",
+          }),
+          txnId: "authored",
+          writer: DEAD,
+          fence: 1,
+          at: NOW.toISOString(),
+        });
+        await prepare(create);
+        await prepare(prepared(1, [await savePut("a", 1)], "t-data"), {
+          unitId: "later",
+        });
+        const read: ContentReader = async (blob, signal) =>
+          new Uint8Array(
+            await new Response(chunkStore.read(SOLO_NAMESPACE, blob, signal))
+              .arrayBuffer(),
+          );
+        const report = await recover(2, () => false, namesOf(store, read));
+        assertEquals(
+          report.drops.map((drop) => [drop.entry.commit.txnId, drop.reason]),
+          [["authored", "refused"], ["t-data", "unit-dropped"]],
+        );
+        assertEquals(report.landed, 0);
+        assertEquals(await commitsOf(store), []);
+        assertEquals(await outbox.hasEntries(), false);
+      },
+    );
+  });
+}
+
+for (const lost of ["missing", "damaged"] as const) {
+  Deno.test(`recoverCommitOutbox: what was recorded with an authored behavior whose stored content is ${lost} is kept and never sent, since which behavior it created cannot be read (swamp-club#6580)`, async () => {
+    await withFixture(async (
+      { store, outbox, storage, chunkStore, prepare, recover },
+    ) => {
+      const signal = new AbortController().signal;
+      const batch = chunkStore.beginBatch(SOLO_NAMESPACE);
+      const blob = await chunkStore.write(
+        SOLO_NAMESPACE,
+        new TextEncoder().encode("id: x\nname: ops\n"),
+        signal,
+        batch,
+      );
+      await batch.commit(signal);
+      await batch.discard();
+      const whole = new Map(storage.chunks);
+      for (const key of whole.keys()) {
+        if (lost === "missing") storage.chunks.delete(key);
+        else storage.chunks.set(key, new TextEncoder().encode("damaged"));
+      }
+      await prepare(modelCommit(1, [
+        await putOp({
+          intent: createIntent({
+            kind: "definition.create",
+            definition: { kind: "model", name: "ops" },
+          }),
+          key: RecordKey.create("config/models/test/ops.yaml"),
+          blob,
+        }),
+      ], {
+        partition: partitionOf({
+          kind: "config",
+          definitionKind: "model",
+          name: "ops",
+        }),
+        txnId: "authored",
+        writer: DEAD,
+        fence: 1,
+        at: NOW.toISOString(),
+      }));
+      await prepare(prepared(1, [await savePut("a", 1)], "t-data"));
+      const read: ContentReader = async (blob, signal) =>
+        new Uint8Array(
+          await new Response(chunkStore.read(SOLO_NAMESPACE, blob, signal))
+            .arrayBuffer(),
+        );
+      for (const fence of [2, 3]) {
+        const report = await recover(fence, () => false, namesOf(store, read));
+        assertEquals(report.landed, 0);
+        assert(
+          !report.drops.some((drop) => drop.entry.commit.txnId === "t-data"),
+        );
+        assertEquals(await commitsOf(store), []);
+      }
+      const kept = (await outbox.entries()).entries.find((entry) =>
+        entry.commit.txnId === "t-data"
+      );
+      assert(kept !== undefined);
+      if (lost === "missing") {
+        assertEquals([kept.state, kept.stateCode], [
+          "rejected",
+          "create-refused",
+        ]);
+        assertStringIncludes(
+          rejectedWritesOf(kept.commit, {
+            reason: "",
+            code: kept.stateCode,
+          })[0].next,
+          "no command sends it: check that behavior, then run the work again",
+        );
+      }
+      for (const [key, bytes] of whole) storage.chunks.set(key, bytes);
+      const restored = await recover(4, () => false, namesOf(store, read));
+      assertEquals(restored.landed, lost === "damaged" ? 2 : 0);
+      assertEquals(await outbox.hasEntries(), lost === "missing");
+    });
+  });
+}

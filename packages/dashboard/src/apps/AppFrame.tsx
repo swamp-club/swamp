@@ -35,6 +35,11 @@ import {
   probeToken,
 } from "../client/serve_socket.ts";
 import { AppBroker } from "./broker.ts";
+import { browserAudioMedia } from "./audio_media.ts";
+import { frameClipboard } from "./host_clipboard.ts";
+import { frameDownload } from "./host_download.ts";
+import { copyText } from "../components/clipboard.ts";
+import { downloadFile } from "../components/download.ts";
 import {
   AppConnection,
   type AppConnectionDeps,
@@ -43,12 +48,14 @@ import {
 import { FrameGuard, isDevLaunch, needsLaunch } from "./frame_guard.ts";
 import { readAppTheme, watchAppTheme } from "./theme.ts";
 import type { AppLaunchReply } from "./app_types.ts";
+import { appPageUrl } from "./apps_routes.ts";
 
 interface AppFrameProps {
   name: string;
   path: string;
   health: HealthSnapshot | null;
-  onNavigate(path: string): void;
+  onNavigate(path: string, replace: boolean): void;
+  onUnsavedChange(unsaved: boolean): void;
 }
 
 /** Browsers intersect the iframe's sandbox with the CSP's, so both use APP_SANDBOX. */
@@ -73,7 +80,9 @@ export function frameSrc(url: string): string {
   return isDevLaunch(url) ? url : serverPath(url);
 }
 
-export function AppFrame({ name, path, health, onNavigate }: AppFrameProps) {
+export function AppFrame(
+  { name, path, health, onNavigate, onUnsavedChange }: AppFrameProps,
+) {
   const { connected, local, request, token, authMode, sessionReady } =
     useSwamp();
   const [launch, setLaunch] = useState<AppLaunchReply | null>(null);
@@ -86,8 +95,8 @@ export function AppFrame({ name, path, health, onNavigate }: AppFrameProps) {
   const [left, setLeft] = useState(false);
   const healthListeners = useRef(new Set<(snapshot: unknown) => void>());
   const auth = { token, authMode, sessionReady };
-  const live = useRef({ health, path, onNavigate, auth });
-  live.current = { health, path, onNavigate, auth };
+  const live = useRef({ health, path, onNavigate, onUnsavedChange, auth });
+  live.current = { health, path, onNavigate, onUnsavedChange, auth };
 
   useEffect(() => {
     if (!needsLaunch(connected, launch)) return;
@@ -138,11 +147,28 @@ export function AppFrame({ name, path, health, onNavigate }: AppFrameProps) {
             capabilities: launch.capabilities,
             run: launch.run,
             methods: launch.methods,
+            files: launch.files,
             local,
           },
           theme: readAppTheme(),
           connected: connection.connected,
           path: now.path,
+          pageUrl: appPageUrl(launch.name, location.origin),
+          audio: { media: browserAudioMedia, timers: browserTimers },
+          navigationTimers: browserTimers,
+          clipboard: frameClipboard({
+            frame: () => frameRef.current,
+            activeElement: () => document.activeElement,
+            userActivation: () => navigator.userActivation,
+            copy: copyText,
+          }),
+          downloads: frameDownload({
+            frame: () => frameRef.current,
+            activeElement: () => document.activeElement,
+            userActivation: () => navigator.userActivation,
+            now: () => performance.now(),
+            download: downloadFile,
+          }),
           host: {
             sendFrame: (out, onFrame) => connection.sendFrame(out, onFrame),
             isHttpRead: (type) => HTTP_REQUEST_TYPES.has(type),
@@ -152,7 +178,8 @@ export function AppFrame({ name, path, health, onNavigate }: AppFrameProps) {
               if (live.current.health !== null) onSnapshot(live.current.health);
               return () => healthListeners.current.delete(onSnapshot);
             },
-            navigate: (next) => live.current.onNavigate(next),
+            navigate: (next, replace) => live.current.onNavigate(next, replace),
+            setUnsaved: (unsaved) => live.current.onUnsavedChange(unsaved),
             close: () => {
               connection.close();
               if (connectionRef.current === connection) {

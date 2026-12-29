@@ -78,6 +78,7 @@ Deno.test("hostedWorkspaceFolders: with no wanted file, every entry is the opera
           owner: "operator",
           isRepo: false,
           fromWantedFile: false,
+          registeredAt: "2026-10-14T10:00:00.000Z",
         },
         {
           name: "outside",
@@ -85,6 +86,7 @@ Deno.test("hostedWorkspaceFolders: with no wanted file, every entry is the opera
           owner: "operator",
           isRepo: true,
           fromWantedFile: false,
+          registeredAt: "2026-10-14T10:00:00.000Z",
         },
       ],
       registered: new Set(["gone", "outside", "root"]),

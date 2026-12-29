@@ -17,12 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { writingOutsideHold } from "./committed_output.ts";
+import { VERSION } from "../infrastructure/runtime/build_info.ts";
 import { getLogger } from "@logtape/logtape";
 import {
   isBundleArtifactPath,
   isPulledSkillPath,
   resolvePulledExtensionsRoot,
-  SWAMP_SUBDIRS,
   swampPath,
 } from "../infrastructure/persistence/paths.ts";
 import { assertContainedPath } from "../infrastructure/persistence/safe_path.ts";
@@ -31,8 +32,13 @@ import {
   realCanonicalPath,
 } from "../infrastructure/persistence/canonicalize_path.ts";
 import { recordedSkillsDirs } from "../domain/repo/skill_dirs.ts";
+import type { CheckoutInstallDirs } from "../domain/extensions/own_copy_paths.ts";
+import {
+  hasOwnCopies,
+  sharedLockfileInstallDirs,
+} from "../infrastructure/persistence/own_copies.ts";
 import type { DenoRuntime } from "../domain/runtime/deno_runtime.ts";
-import { join, resolve } from "@std/path";
+import { isAbsolute, join, relative, resolve, SEPARATOR } from "@std/path";
 import { readInstalledEntries } from "../infrastructure/persistence/installed_entries.ts";
 import {
   readUpstreamExtensions,
@@ -41,16 +47,22 @@ import {
 import type {
   AutoResolveOutputPort,
   ExtensionInstallerPort,
+  ExtensionInstallOutcome,
   ExtensionLookupInfo,
+  FailedLocalSource,
   InstallationInspection,
   InstallLockHolder,
+  LocalRecordInfo,
 } from "../domain/extensions/extension_auto_resolver.ts";
 import type { ExtensionArchiveCache } from "../domain/extensions/extension_archive_cache.ts";
 import {
   ConflictError,
   type ExtensionRegistryInfo,
+  flattenInstallResults,
   installExtension,
+  type InstallResult,
 } from "../libswamp/extensions/pull.ts";
+import { resolveExtensionInstallPolicy } from "../libswamp/extensions/trust.ts";
 import {
   enumeratePulledDatastoreExtensionsOnDisk,
   enumeratePulledExtensionDirs,
@@ -58,16 +70,21 @@ import {
 import { InstallExtensionService } from "../libswamp/extensions/install_extension_service.ts";
 import { LockfileRepository } from "../infrastructure/persistence/lockfile_repository.ts";
 import { ExtensionLoader } from "../domain/extensions/extension_loader.ts";
+import type { KindAdapter } from "../domain/extensions/kind_adapter.ts";
 import { modelKindAdapter } from "../domain/extensions/model_kind_adapter.ts";
 import { vaultKindAdapter } from "../domain/extensions/vault_kind_adapter.ts";
 import { datastoreKindAdapter } from "../domain/extensions/datastore_kind_adapter.ts";
 import { webhookKindAdapter } from "../domain/extensions/webhook_kind_adapter.ts";
+import { auditSinkKindAdapter } from "../domain/extensions/audit_sink_kind_adapter.ts";
+import { eventSourceKindAdapter } from "../domain/extensions/event_source_kind_adapter.ts";
 import type { DatastorePathResolver } from "../domain/datastore/datastore_path_resolver.ts";
 import type { ExtensionRepository } from "../infrastructure/persistence/extension_repository.ts";
 import { modelRegistry } from "../domain/models/model.ts";
 import { vaultTypeRegistry } from "../domain/vaults/vault_type_registry.ts";
 import { datastoreTypeRegistry } from "../domain/datastore/datastore_type_registry.ts";
 import { webhookTypeRegistry } from "../domain/webhooks/webhook_type_registry.ts";
+import { auditSinkTypeRegistry } from "../domain/serve_audit/audit_sink_type_registry.ts";
+import { eventSourceTypeRegistry } from "../domain/event_sources/event_source_type_registry.ts";
 import { FileLock } from "../infrastructure/persistence/file_lock.ts";
 import type { OutputMode } from "../presentation/output/output.ts";
 import {
@@ -82,9 +99,15 @@ import {
   renderAutoResolveNetworkError,
   renderAutoResolveNoStableVersion,
   renderAutoResolveNotFound,
+  renderAutoResolveRecordedLocally,
   renderAutoResolveSearching,
   renderAutoResolveTruncated,
+  renderAutoResolveUnrecorded,
 } from "../presentation/renderers/extension_auto_resolve.ts";
+import {
+  buildLocalInstallContext,
+  localSkillsDirs,
+} from "./local_install_context.ts";
 import { createDenoInfoModuleGraphReader } from "../infrastructure/runtime/deno_info_module_graph_reader.ts";
 
 const logger = getLogger(["swamp", "extensions", "auto-resolver"]);
@@ -142,6 +165,23 @@ interface InstallerAdapterConfig {
    */
   repository?: ExtensionRepository;
   archiveCache?: ExtensionArchiveCache;
+  /** a version's declared dependencies, for the install policy's tree check */
+  getVersionDependencies?: (
+    name: string,
+    version: string,
+  ) => Promise<string[] | null>;
+  /** absent where the lockfile the auto-resolver writes is the team's own */
+  localRecordPolicy?: LocalRecordPolicy;
+}
+
+/** the CLI's trust policy for entries recorded only in this checkout */
+export interface LocalRecordPolicy {
+  classify(
+    records: ReadonlyArray<{ name: string; version: string }>,
+    target: string,
+  ): Promise<LocalRecordInfo[]>;
+  /** whether a forced pull here would publish to the shared lockfile */
+  pullShares(): boolean;
 }
 
 /**
@@ -230,6 +270,7 @@ export function createAutoResolveInstallerAdapter(
       const skillDirs = recordedSkillsDirs(files);
       const existingFiles: string[] = [];
       const missing: string[] = [];
+      let own: Promise<CheckoutInstallDirs | undefined> | undefined;
       for (const relPath of files) {
         // Lockfiles are repository-controlled input. Validate before statting
         // so inspection cannot probe paths outside the repository.
@@ -239,6 +280,8 @@ export function createAutoResolveInstallerAdapter(
           await Deno.stat(join(repoDir, relPath));
           if (!isUnderAny(relPath, skillDirs)) existingFiles.push(relPath);
         } catch {
+          own ??= sharedLockfileInstallDirs(repoDir);
+          if (await hasOwnCopies(repoDir, relPath, await own)) continue;
           missing.push(relPath);
         }
       }
@@ -279,33 +322,22 @@ export function createAutoResolveInstallerAdapter(
       const pinnedFiles = (pinnedEntry?.files ?? []).map((f) =>
         f.replaceAll("\\", "/")
       );
-      // a pinned entry's skills go back where it records them, so the reinstall
-      // keeps and prunes none of their paths; otherwise they go to the pulled
-      // skills dir.
-      const recordedDirs = recordedSkillsDirs(pinnedFiles);
-      const pulledSkillsDirs = [swampPath(repoDir, SWAMP_SUBDIRS.pulledSkills)];
-      const skillsDirs = recordedDirs.length > 0
-        ? recordedDirs.map((dir) => join(repoDir, dir))
-        : pulledSkillsDirs;
+      const { recordedDirs } = localSkillsDirs(repoDir, pinnedEntry);
       const isRecordedSkill = (path: string) =>
         isUnderAny(path, recordedDirs) &&
         pinnedFiles.some((f) => f === path || f.startsWith(`${path}/`));
       async function runInstall(force: boolean) {
-        const lockfileRepo = await LockfileRepository.create(lockfilePath);
-        // installExtension treats a dependency as installed only when
-        // lockfileRepo records it. A dependency the team's lockfile records
-        // is installed too: seeding it here keeps it from being reinstalled
-        // over its files, or at an unpinned version on a fresh checkout.
+        // team-recorded dependencies count as installed, so none is reinstalled over its files or unpinned
         const resolvedPath = separateResolvedLockfilePath();
-        const teamInstalled = resolvedPath === undefined
-          ? []
-          : Object.keys(await readUpstreamExtensions(resolvedPath))
-            .filter((name) => name !== extensionName);
-        const ref = {
+        const { ref, ctx: installCtx } = buildLocalInstallContext({
           name: extensionName,
-          version: pinnedEntry?.version ?? null,
-        };
-        const installCtx = {
+          repoDir,
+          pinnedEntry,
+          teamInstalled: resolvedPath === undefined
+            ? []
+            : Object.keys(await readUpstreamExtensions(resolvedPath)),
+          lockfileRepository: await LockfileRepository.create(lockfilePath),
+          force,
           // the resolver already looked the extension up; dependencies still ask
           getExtension: (name: string) =>
             name === extensionName
@@ -316,34 +348,36 @@ export function createAutoResolveInstallerAdapter(
           getChecksum: (name: string, version: string, channel?: string) =>
             getChecksum(name, version, channel, deadline),
           logger,
-          lockfileRepository: lockfileRepo,
-          skillsDirs,
-          // Dependencies merge into existing skill dirs without a conflict,
-          // so they stay out of the user's tool dirs.
-          dependencySkillsDirs: pulledSkillsDirs,
-          repoDir,
-          force,
-          alreadyPulled: new Set<string>(teamInstalled),
-          depth: 0,
-          ...(pinnedEntry?.checksum
-            ? { expectedChecksum: pinnedEntry.checksum }
-            : {}),
-          ...(pinnedEntry?.channel ? { channel: pinnedEntry.channel } : {}),
           ...(archiveCache ? { archiveCache } : {}),
-        };
+          installPolicy: await resolveExtensionInstallPolicy(repoDir),
+          ...(config.getVersionDependencies
+            ? { getVersionDependencies: config.getVersionDependencies }
+            : {}),
+        });
         return repository !== undefined
           ? await new InstallExtensionService({ denoRuntime, repository })
             .execute(ref, installCtx)
           : await installExtension(ref, installCtx);
       }
 
+      const installed = async (
+        result: InstallResult | undefined,
+      ): Promise<ExtensionInstallOutcome> => {
+        if (!result) return { kind: "none" };
+        const records = flattenInstallResults(result).map((r) => ({
+          name: r.name,
+          version: r.version,
+        }));
+        const localRecords = config.localRecordPolicy === undefined
+          ? []
+          : await config.localRecordPolicy.classify(records, extensionName);
+        return { kind: "installed", version: result.version, localRecords };
+      };
       // Force false so installExtension raises ConflictError rather than
       // overwrite files; the catch below guards races between inspect and
       // install.
       try {
-        const result = await runInstall(false);
-        if (!result) return null;
-        return { version: result.version };
+        return await installed(await runInstall(false));
       } catch (error) {
         if (error instanceof ConflictError) {
           // stale bundle output is regenerable, and a shared or pinned-entry
@@ -367,13 +401,16 @@ export function createAutoResolveInstallerAdapter(
                 skillConflicts.join(", ")
               }`;
             }
-            const retryResult = await runInstall(true);
-            if (!retryResult) return null;
-            return { version: retryResult.version };
+            return await installed(await runInstall(true));
           }
-          logger
-            .warn`Auto-install of ${extensionName} failed: files already exist on disk and the type was not registered. To resolve: swamp extension pull ${extensionName} --force`;
-          return null;
+          return {
+            kind: "conflict",
+            version: error.replacement?.incoming.version ??
+              pinnedEntry?.version ??
+              extInfo.latestVersion ?? "",
+            paths: conflicts,
+            shares: config.localRecordPolicy?.pullShares() ?? false,
+          };
         }
         throw error;
       }
@@ -397,6 +434,7 @@ export function createAutoResolveInstallerAdapter(
         repository,
         undefined,
         createDenoInfoModuleGraphReader,
+        VERSION,
       );
       const [primary, ...rest] = pulledDirs;
       const result = await loader.load(primary, {
@@ -438,6 +476,7 @@ export function createAutoResolveInstallerAdapter(
         repository,
         undefined,
         createDenoInfoModuleGraphReader,
+        VERSION,
       );
       const [primary, ...rest] = pulledDirs;
       await loader.load(primary, {
@@ -461,6 +500,7 @@ export function createAutoResolveInstallerAdapter(
         repository,
         undefined,
         createDenoInfoModuleGraphReader,
+        VERSION,
       );
       const [primary, ...rest] = pulledDirs;
       await loader.load(primary, {
@@ -484,6 +524,54 @@ export function createAutoResolveInstallerAdapter(
         repository,
         undefined,
         createDenoInfoModuleGraphReader,
+        VERSION,
+      );
+      const [primary, ...rest] = pulledDirs;
+      await loader.load(primary, {
+        skipAlreadyRegistered: true,
+        additionalDirs: rest,
+      });
+    },
+
+    async hotLoadAuditSinks() {
+      const pulledDirs = await enumeratePulledExtensionDirs(
+        lockfilePath,
+        repoDir,
+        "auditSinks",
+      );
+      if (pulledDirs.length === 0) return;
+      const loader = new ExtensionLoader(
+        denoRuntime,
+        auditSinkKindAdapter,
+        repoDir,
+        datastoreResolver,
+        repository,
+        undefined,
+        createDenoInfoModuleGraphReader,
+        VERSION,
+      );
+      const [primary, ...rest] = pulledDirs;
+      await loader.load(primary, {
+        skipAlreadyRegistered: true,
+        additionalDirs: rest,
+      });
+    },
+    async hotLoadEventSources() {
+      const pulledDirs = await enumeratePulledExtensionDirs(
+        lockfilePath,
+        repoDir,
+        "eventSources",
+      );
+      if (pulledDirs.length === 0) return;
+      const loader = new ExtensionLoader(
+        denoRuntime,
+        eventSourceKindAdapter,
+        repoDir,
+        datastoreResolver,
+        repository,
+        undefined,
+        createDenoInfoModuleGraphReader,
+        VERSION,
       );
       const [primary, ...rest] = pulledDirs;
       await loader.load(primary, {
@@ -514,7 +602,11 @@ export function createAutoResolveInstallerAdapter(
       await datastoreTypeRegistry.ensureTypeLoaded(normalizedType);
       if (datastoreTypeRegistry.has(normalizedType)) return true;
       await webhookTypeRegistry.ensureTypeLoaded(normalizedType);
-      return webhookTypeRegistry.has(normalizedType);
+      if (webhookTypeRegistry.has(normalizedType)) return true;
+      await auditSinkTypeRegistry.ensureTypeLoaded(normalizedType);
+      if (auditSinkTypeRegistry.has(normalizedType)) return true;
+      await eventSourceTypeRegistry.ensureTypeLoaded(normalizedType);
+      return eventSourceTypeRegistry.has(normalizedType);
     },
 
     // Read from the catalog, since hot-loaded types are registered without the
@@ -542,20 +634,57 @@ export function createAutoResolveInstallerAdapter(
       return types.size;
     },
 
-    failedLocalSourceMatchesType(typeNormalized: string): boolean {
-      if (!repository) return false;
-      const paths = repository.getCatalogStore().getFailedLocalSourcePaths();
-      for (const sourcePath of paths) {
+    findFailedLocalSource(
+      typeNormalized: string,
+      options?: { definesType?: boolean },
+    ): FailedLocalSource | null {
+      if (!repository) return null;
+      const pulledRoot = resolvePulledExtensionsRoot(repoDir);
+      const pulledPrefixes = [
+        canonicalizePath(pulledRoot),
+        realCanonicalPath(pulledRoot),
+      ].map((root) => `${root}/`);
+      const failed = repository.getCatalogStore().getFailedLocalSources();
+      for (const row of failed) {
+        if (pulledPrefixes.some((p) => row.source_path.startsWith(p))) continue;
         try {
-          const source = Deno.readTextFileSync(sourcePath);
-          if (source.includes(typeNormalized)) return true;
+          const source = Deno.readTextFileSync(row.source_path);
+          const matches = options?.definesType
+            ? definesType(source, row.kind, typeNormalized)
+            : source.includes(typeNormalized);
+          if (!matches) continue;
         } catch {
           // Source unreadable — skip this file
+          continue;
         }
+        return {
+          file: repoRelativeOrAbsolute(repoDir, row.source_path),
+          error: row.last_error,
+          sourcePath: row.source_path,
+        };
       }
-      return false;
+      return null;
     },
   };
+}
+
+const TYPE_READERS: Readonly<
+  Record<string, Pick<KindAdapter, "extractTypeFromSource">>
+> = {
+  model: modelKindAdapter,
+  extension: modelKindAdapter,
+  vault: vaultKindAdapter,
+  datastore: datastoreKindAdapter,
+  webhook: webhookKindAdapter,
+  auditSink: auditSinkKindAdapter,
+  eventSource: eventSourceKindAdapter,
+};
+
+/** an add-on names the type it extends, so it does not define it */
+function definesType(source: string, kind: string, type: string): boolean {
+  const read = TYPE_READERS[kind]?.extractTypeFromSource(source);
+  return read !== null && read !== undefined && read.extendsType === "" &&
+    read.typeNormalized === type.toLowerCase();
 }
 
 /**
@@ -577,6 +706,20 @@ const FAILED_SOURCE_STATES: ReadonlySet<string> = new Set([
   "EntryPointUnreadable",
 ]);
 
+// rows hold the symlink-resolved path, so also try the repo's real path
+function repoRelativeOrAbsolute(repoDir: string, sourcePath: string): string {
+  for (const root of [repoDir, realCanonicalPath(repoDir)]) {
+    const fromRoot = relative(root, sourcePath);
+    if (
+      fromRoot !== "" && fromRoot.split(SEPARATOR)[0] !== ".." &&
+      !isAbsolute(fromRoot)
+    ) {
+      return fromRoot;
+    }
+  }
+  return sourcePath;
+}
+
 /**
  * matches by path, not extension_name, since failed pulled sources can sit
  * under a placeholder identity; the trailing / keeps @x/foo from matching
@@ -597,7 +740,7 @@ function hasFailedSourceUnder(
 export function createAutoResolveOutputAdapter(
   mode: OutputMode,
 ): AutoResolveOutputPort {
-  return {
+  return writingOutsideHold({
     searching(type: string) {
       renderAutoResolveSearching(type, mode);
     },
@@ -644,11 +787,22 @@ export function createAutoResolveOutputAdapter(
     legacyInstallation(extension: string, paths: string[]) {
       renderAutoResolveLegacyInstallation(extension, paths, mode);
     },
+    recordedLocally(record: LocalRecordInfo) {
+      renderAutoResolveRecordedLocally(record, mode);
+    },
+    unrecorded(
+      extension: string,
+      version: string,
+      paths: string[],
+      shares: boolean,
+    ) {
+      renderAutoResolveUnrecorded(extension, version, paths, shares, mode);
+    },
     collectiveNotTrusted(collective: string, type: string) {
       renderAutoResolveCollectiveNotTrusted(collective, type, mode);
     },
-    localSourceFailed(type: string) {
-      renderAutoResolveLocalSourceFailed(type, mode);
+    localSourceFailed(type: string, failure: FailedLocalSource) {
+      renderAutoResolveLocalSourceFailed(type, failure, mode);
     },
     noStableVersion(extension: string) {
       renderAutoResolveNoStableVersion(extension, mode);
@@ -661,5 +815,5 @@ export function createAutoResolveOutputAdapter(
     ) {
       renderAutoResolveInstallBusy(type, extension, holder, waitedMs, mode);
     },
-  };
+  });
 }

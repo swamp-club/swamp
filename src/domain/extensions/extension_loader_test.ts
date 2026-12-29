@@ -38,6 +38,8 @@ import type { ExtensionTypeRow } from "../../infrastructure/persistence/extensio
 import { canonicalizePath } from "../../infrastructure/persistence/canonicalize_path.ts";
 import { bundleNamespace } from "../../infrastructure/persistence/paths.ts";
 import { bundleImportUrl, ExtensionLoader } from "./extension_loader.ts";
+import { bundleReplacements } from "./loaded_bundles.ts";
+import { ProcessRuntime } from "../../infrastructure/runtime/process_runtime.ts";
 import { webhookKindAdapter } from "./webhook_kind_adapter.ts";
 import type { KindAdapter } from "./kind_adapter.ts";
 import {
@@ -47,6 +49,7 @@ import {
   ProbeFailedError,
 } from "./bundle_prober.ts";
 import { ValidationError } from "./validation_error.ts";
+import { UserError } from "../errors.ts";
 import { ExtensionRepository } from "../../infrastructure/persistence/extension_repository.ts";
 import { LockfileRepository } from "../../infrastructure/persistence/lockfile_repository.ts";
 import type { DenoRuntime } from "../runtime/deno_runtime.ts";
@@ -110,6 +113,31 @@ Deno.test("importBundleByPath: unchanged bundle reuses the cached module", async
     const second = await loader.importBundleByPath(paths);
 
     assertStrictEquals(second, first);
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("importBundleByPath: counts each version it loads, and an unchanged one once", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp_import_count_" });
+  try {
+    const bundlePath = join(dir, "count.js");
+    const loader = new ExtensionLoader(
+      stubDenoRuntime,
+      makeStubAdapter(new Set()),
+      dir,
+    );
+    const paths = { bundlePath, sourcePath: join(dir, "count.ts") };
+    await new ProcessRuntime("bundle-count").run(async () => {
+      await Deno.writeTextFile(bundlePath, 'export const v = "V1";\n');
+      await loader.importBundleByPath(paths);
+      await loader.importBundleByPath(paths);
+      assertEquals(bundleReplacements(), 0);
+
+      await Deno.writeTextFile(bundlePath, 'export const v = "V2";\n');
+      await loader.importBundleByPath(paths);
+      assertEquals(bundleReplacements(), 1);
+    });
   } finally {
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }
@@ -1990,3 +2018,195 @@ for (const pulled of [true, false]) {
     }
   });
 }
+
+const REBUILT_BUNDLE =
+  'var model = { type: "@test/item" };\nvar extension = { type: "@test/base" };\nexport { extension, model };\n';
+
+function bundlerWriting(js: string) {
+  return async (_command: string, args: string[]) => {
+    await Deno.writeTextFile(args[args.indexOf("-o") + 1], js);
+    return { stdout: "", stderr: "", code: 0 };
+  };
+}
+
+async function withDamagedBundle(
+  bundle: string,
+  fn: (
+    loader: ExtensionLoader,
+    paths: { bundlePath: string; sourcePath: string },
+  ) => Promise<void>,
+): Promise<void> {
+  const dir = await Deno.makeTempDir({ prefix: "swamp_6316_" });
+  try {
+    const paths = {
+      bundlePath: join(dir, "item.js"),
+      sourcePath: join(dir, "item.ts"),
+    };
+    await Deno.writeTextFile(paths.bundlePath, bundle);
+    await Deno.writeTextFile(paths.sourcePath, "export const model = {};\n");
+    const loader = new ExtensionLoader(
+      stubDenoRuntime,
+      makeStubAdapter(new Set()),
+      dir,
+    );
+    await fn(loader, paths);
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+}
+
+for (
+  const [state, bundle] of [
+    ["empty", ""],
+    ["cut mid-statement", REBUILT_BUNDLE.slice(0, 20)],
+    ["cut before its exports", REBUILT_BUNDLE.split("export")[0]],
+  ]
+) {
+  Deno.test(`importBundleByPath: rebuilds a bundle that is ${state} (swamp-club#6316)`, async () => {
+    await withDamagedBundle(bundle, async (loader, paths) => {
+      const { result, calls } = await withMockedCommand(
+        bundlerWriting(REBUILT_BUNDLE),
+        () => loader.importBundleByPath(paths),
+      );
+      assertEquals(Object.keys(result).sort(), ["extension", "model"]);
+      assertEquals(calls.length, 1);
+      assertEquals(await Deno.readTextFile(paths.bundlePath), REBUILT_BUNDLE);
+    });
+  });
+}
+
+Deno.test("importBundleByPath: a damaged bundle that cannot be rebuilt names the source and the cause (swamp-club#6316)", async () => {
+  await withDamagedBundle("", async (loader, paths) => {
+    const { result: error } = await withMockedCommand(
+      () => ({ stdout: "", stderr: "simulated bundle failure", code: 1 }),
+      () => assertRejects(() => loader.importBundleByPath(paths), UserError),
+    );
+    assertStringIncludes(error.message, paths.sourcePath);
+    assertStringIncludes(error.message, "simulated bundle failure");
+  });
+});
+
+Deno.test("importBundleByPath: an error thrown by the source's own code is not treated as damage (swamp-club#6316)", async () => {
+  await withDamagedBundle(
+    'throw new TypeError("from the source");\n',
+    async (loader, paths) => {
+      const { calls } = await withMockedCommand(
+        bundlerWriting(REBUILT_BUNDLE),
+        () =>
+          assertRejects(
+            () => loader.importBundleByPath(paths),
+            TypeError,
+            "from the source",
+          ),
+      );
+      assertEquals(calls.length, 0);
+    },
+  );
+});
+
+Deno.test("buildIndex: a pulled source whose bundle is blank is bundled again, not indexed as having no export (swamp-club#6316)", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp_6316_index_" });
+  try {
+    const modelsDir = join(
+      dir,
+      ".swamp",
+      "pulled-extensions",
+      "@test",
+      "ext",
+      "models",
+    );
+    await Deno.mkdir(modelsDir, { recursive: true });
+    await Deno.writeTextFile(
+      join(modelsDir, "item.ts"),
+      'export const model = { type: "@test/item" };\n',
+    );
+    const bundlePath = join(
+      dir,
+      ".swamp",
+      "bundles",
+      bundleNamespace(modelsDir, dir),
+      "item.js",
+    );
+    await Deno.mkdir(join(bundlePath, ".."), { recursive: true });
+    await Deno.writeTextFile(bundlePath, "");
+    const loader = new ExtensionLoader(
+      stubDenoRuntime,
+      makeStubAdapter(new Set()),
+      dir,
+    );
+    const { result } = await withMockedCommand(
+      bundlerWriting(REBUILT_BUNDLE),
+      () =>
+        loader.bundleAndIndexOne({
+          absolutePath: join(modelsDir, "item.ts"),
+          relativePath: "item.ts",
+          baseDir: modelsDir,
+          trustPulledCache: true,
+        }),
+    );
+    assertEquals(result?.fromCache, false);
+    assertEquals(await Deno.readTextFile(bundlePath), REBUILT_BUNDLE);
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("loadSingleType: a base type and its add-on both load when their bundles are damaged (swamp-club#6316)", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp_6316_addon_" });
+  const catalog = new ExtensionCatalogStore(join(dir, "catalog.db"));
+  try {
+    const row = async (name: string, kind: string) => {
+      const source_path = join(dir, `${name}.ts`);
+      const bundle_path = join(dir, `${name}.js`);
+      await Deno.writeTextFile(source_path, "export const model = {};\n");
+      await Deno.writeTextFile(bundle_path, "");
+      return {
+        type_normalized: "@test/base",
+        kind,
+        bundle_path,
+        source_path,
+        version: "1.0.0",
+        description: "",
+        extends_type: kind === "extension" ? "@test/base" : "",
+        source_mtime: "",
+        source_fingerprint: "",
+      } as ExtensionTypeRow;
+    };
+    const base = await row("base", "model");
+    const addOn = await row("addon", "extension");
+    catalog.upsert(base);
+    const loaded = new Set<string>();
+    const attached: string[] = [];
+    const loader = new ExtensionLoader(
+      stubDenoRuntime,
+      {
+        ...makeStubAdapter(loaded),
+        findExtensionsForType: () => [addOn],
+        importAndExtendBundle: async (entry, importFn) => {
+          const module = await importFn({
+            bundlePath: entry.bundle_path,
+            sourcePath: entry.source_path,
+          });
+          attached.push(...Object.keys(module).sort());
+        },
+      },
+      dir,
+      undefined,
+      new ExtensionRepository({
+        catalog,
+        lockfileRepository: new LockfileRepository(join(dir, "lockfile.json")),
+        repoRoot: dir,
+      }),
+    );
+    await withMockedCommand(
+      bundlerWriting(REBUILT_BUNDLE),
+      () => loader.loadSingleType("@test/base"),
+    );
+    assertEquals([...loaded], ["@test/base"]);
+    assertEquals(attached, ["extension", "model"]);
+    assertEquals(catalog.findByType("@test/base", "model") !== undefined, true);
+  } finally {
+    catalog.close();
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});

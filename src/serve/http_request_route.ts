@@ -57,7 +57,6 @@ export interface HttpRequestRouteDeps {
   readonly now?: () => number;
   /** the dashboard's origin-bound session cookie; absent, bearer only */
   readonly dashboardSession?: HttpCallerSessionAuth;
-  /** handleMessage unless a test stands in for the request path */
   readonly dispatch?: typeof handleMessage;
 }
 
@@ -111,6 +110,8 @@ export async function handleHttpRequest(
     authenticate: deps.authenticate,
     now: deps.now,
     dashboardSession: deps.dashboardSession,
+    authorizes: () => deps.ctx.admission?.authorizes() !== false,
+    notReadyCause: () => deps.ctx.admission?.notReadyCause() ?? "starting",
     // a read the socket answered had no per-principal rate; the slot cap below
     // bounds the replies a caller holds in memory instead
     limitPrincipalRate: false,
@@ -132,7 +133,10 @@ export async function handleHttpRequest(
   } catch {
     return httpFailure(400, "invalid_request", "Invalid JSON");
   }
-  const validated = validateServerRequest(raw);
+  const validated = validateServerRequest(raw, {
+    federationHub: deps.ctx.federationHub !== undefined,
+    federationMember: deps.ctx.federationMember !== undefined,
+  });
   if (typeof validated === "string") {
     return httpFailure(400, "invalid_request", validated);
   }
@@ -197,15 +201,14 @@ export function createCallerReplySocket(
   const socket = reply as unknown as WebSocket;
   markUncappedSocket(socket);
   setConnectionSourceIp(socket, sourceIp);
-  if (caller.token !== undefined) {
-    setConnectionCollectives(
-      socket,
-      caller.access.collectives,
-      caller.access.groups,
-      caller.token.principalId,
-    );
-    setConnectionToken(socket, caller.token);
-  }
+  // a caller resumed from a run's record has groups and may have no token
+  setConnectionCollectives(
+    socket,
+    caller.access.collectives,
+    caller.access.groups,
+    caller.token?.principalId,
+  );
+  if (caller.token !== undefined) setConnectionToken(socket, caller.token);
   setConnectionLoginIdentity(socket, caller.access.loginIdentity);
   setConnectionClient(socket, caller.access.client);
   setConnectionDelegation(socket, caller.access.delegation);

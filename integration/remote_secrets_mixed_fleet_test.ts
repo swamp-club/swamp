@@ -38,9 +38,9 @@ import { SHELL_MODEL_TYPE } from "../src/domain/models/command/shell/shell_model
 import { setRemoteStepDispatcher } from "../src/domain/remote/remote_dispatch.ts";
 import {
   ARGUMENTS_VALIDATED_EVENT,
+  CONTROL_SOCKET_READS_PROTOCOL_VERSION,
   DispatchParamsSchema,
   type DispatchResult,
-  LEGACY_PLAINTEXT_PROTOCOL_VERSION,
   REMOTE_PROTOCOL_VERSION,
   type RpcStreamEvent,
   WorkerMethod,
@@ -257,7 +257,7 @@ async function filesHolding(dir: string, needle: string): Promise<string[]> {
 
 Deno.test({
   name:
-    "remote secrets mixed fleet: a version 5 and a version 6 worker under one serve both deliver the exact values; only the version 6 frame is free of plaintext, and it loads each reference once through the route",
+    "remote secrets mixed fleet: versions 6 and 7 send only references and load them once on each worker",
   ...SANITIZE,
   fn: async () => {
     await withTempDir(async (dir) => {
@@ -277,53 +277,51 @@ Deno.test({
         await o.putSecret(keys.token, token);
         await o.putSecret(keys.endpoint, endpoint);
 
-        const v5Frames: Record<string, unknown>[] = [];
         const v6Frames: Record<string, unknown>[] = [];
-        const v5 = await connectInMemoryWorker(
-          o,
-          "fleet-v5",
-          { tier: "v5" },
-          LEGACY_PLAINTEXT_PROTOCOL_VERSION,
-        );
+        const v7Frames: Record<string, unknown>[] = [];
         const v6 = await connectInMemoryWorker(
           o,
           "fleet-v6",
           { tier: "v6" },
+          CONTROL_SOCKET_READS_PROTOCOL_VERSION,
+        );
+        const v7 = await connectInMemoryWorker(
+          o,
+          "fleet-v7",
+          { tier: "v7" },
           REMOTE_PROTOCOL_VERSION,
         );
         assertEquals(
-          [v5.enrollResult.protocolVersion, v6.enrollResult.protocolVersion],
-          [LEGACY_PLAINTEXT_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION],
+          [v6.enrollResult.protocolVersion, v7.enrollResult.protocolVersion],
+          [CONTROL_SOCKET_READS_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION],
         );
-        runDispatches(o, v5, join(dir, "cache-v5"), v5Frames);
         runDispatches(o, v6, join(dir, "cache-v6"), v6Frames);
+        runDispatches(o, v7, join(dir, "cache-v7"), v7Frames);
 
-        const legacy = await runStep(o, type, "v5", keys);
+        const first = await runStep(o, type, "v6", keys);
+        assertEquals(first.serveReads, []);
+        assertEquals(first.validated, 1);
         assertEquals(
-          legacy.serveReads.toSorted(),
+          routeReads.toSorted(),
           [keys.endpoint, keys.token].toSorted(),
         );
-        assertEquals(routeReads, []);
-        assertEquals(legacy.validated, 1);
-        const v5Frame = JSON.stringify(v5Frames[0]);
-        assert(
-          v5Frame.includes(token),
-          "the version 5 frame carries plaintext",
-        );
-
-        const current = await runStep(o, type, "v6", keys);
+        routeReads.length = 0;
+        for (const value of [token, endpoint]) {
+          assertEquals(JSON.stringify(v6Frames[0]).includes(value), false);
+        }
+        const current = await runStep(o, type, "v7", keys);
         assertEquals(current.serveReads, []);
         assertEquals(
           routeReads.toSorted(),
           [keys.endpoint, keys.token].toSorted(),
         );
         assertEquals(current.validated, 1);
-        const v6Frame = JSON.stringify(v6Frames[0]);
+        const v7Frame = JSON.stringify(v7Frames[0]);
         for (const value of [token, endpoint]) {
-          assertEquals(v6Frame.includes(value), false);
+          assertEquals(v7Frame.includes(value), false);
         }
         assertEquals(
-          (v6Frames[0].execution as { protocolVersion: number })
+          (v7Frames[0].execution as { protocolVersion: number })
             .protocolVersion,
           REMOTE_PROTOCOL_VERSION,
         );
@@ -366,7 +364,7 @@ Deno.test({
         // the first worker loads the references, then its socket drops before
         // it answers: a no-write attempt, so serve re-dispatches; it drops only
         // once the second worker is in the pool
-        const lost = await connectInMemoryWorker(o, "lost", { tier: "v6" });
+        const lost = await connectInMemoryWorker(o, "lost", { tier: "v7" });
         const lostCredential: { value?: string } = {};
         const firstFrames: Record<string, unknown>[] = [];
         const nextEnrolled = Promise.withResolvers<void>();
@@ -385,14 +383,14 @@ Deno.test({
           lost.dropSocket();
           throw new Error("worker lost");
         });
-        const step = runStep(o, type, "v6", keys);
+        const step = runStep(o, type, "v7", keys);
         await waitFor(
           () => firstFrames.length === 1 && routeReads.length === 1,
           "the first worker to load its dispatch's references",
         );
 
         const frames: Record<string, unknown>[] = [];
-        const next = await connectInMemoryWorker(o, "next", { tier: "v6" });
+        const next = await connectInMemoryWorker(o, "next", { tier: "v7" });
         next.channel.register(WorkerMethod.dispatch, async (raw, ctx) => {
           const frame = structuredClone(raw as Record<string, unknown>);
           frames.push(frame);
@@ -545,7 +543,7 @@ async function sha256Hex(text: string): Promise<string> {
 
 Deno.test({
   name:
-    "remote secrets mixed fleet: a shell step whose run splices a vault secret, alone or beside a data input, runs on a version 5 and a version 6 worker alike, and the version 5 frame carries the placement (swamp-club#4887)",
+    "remote secrets mixed fleet: shell steps with secrets and data inputs preserve placement on v6 and v7",
   ignore: Deno.build.os === "windows",
   ...SANITIZE,
   fn: async () => {
@@ -557,22 +555,22 @@ Deno.test({
         await o.putSecret(secretKey, secret);
         const expectedHash = `${await sha256Hex(secret)}  -`;
 
-        const v5Frames: Record<string, unknown>[] = [];
         const v6Frames: Record<string, unknown>[] = [];
-        const v5 = await connectInMemoryWorker(
-          o,
-          "fleet-shell-v5",
-          { tier: "v5" },
-          LEGACY_PLAINTEXT_PROTOCOL_VERSION,
-        );
+        const v7Frames: Record<string, unknown>[] = [];
         const v6 = await connectInMemoryWorker(
           o,
           "fleet-shell-v6",
           { tier: "v6" },
+          CONTROL_SOCKET_READS_PROTOCOL_VERSION,
+        );
+        const v7 = await connectInMemoryWorker(
+          o,
+          "fleet-shell-v7",
+          { tier: "v7" },
           REMOTE_PROTOCOL_VERSION,
         );
-        runDispatches(o, v5, join(dir, "cache-v5"), v5Frames);
         runDispatches(o, v6, join(dir, "cache-v6"), v6Frames);
+        runDispatches(o, v7, join(dir, "cache-v7"), v7Frames);
 
         const cases: ShellCase[] = [
           { name: "vault splice", where: "method" },
@@ -580,7 +578,7 @@ Deno.test({
           { name: "global run", where: "global", data: "c;d" },
         ];
         for (const shellCase of cases) {
-          for (const tier of ["v5", "v6"]) {
+          for (const tier of ["v6", "v7"]) {
             const stdout = await runShellStep(o, tier, secretKey, shellCase);
             const expected = shellCase.data === undefined
               ? expectedHash
@@ -591,7 +589,7 @@ Deno.test({
               `${shellCase.name} on ${tier}`,
             );
           }
-          const frame = v5Frames.at(-1)!;
+          const frame = v6Frames.at(-1)!;
           const execution = frame.execution as {
             globalArgs: Record<string, unknown>;
             methodArgs: Record<string, unknown>;
@@ -599,7 +597,6 @@ Deno.test({
           const runs = [
             execution.globalArgs.run,
             execution.methodArgs.run,
-            (frame.unresolvedMethodArgs as Record<string, unknown>)?.run,
           ].filter((run): run is string => typeof run === "string");
           assert(runs.length > 0, shellCase.name);
           for (const run of runs) {
@@ -609,8 +606,8 @@ Deno.test({
             }
           }
         }
-        assertEquals(v5Frames.length, cases.length);
         assertEquals(v6Frames.length, cases.length);
+        assertEquals(v7Frames.length, cases.length);
       } finally {
         await o.shutdown();
       }

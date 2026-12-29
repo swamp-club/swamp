@@ -82,6 +82,34 @@ which was the listing's own sort and name matching, and added about 20% to its t
 That sort, and what a search does with the rows it gets, now yield as well (lab
 #4146, in [serve phase telemetry](./serve-phase-telemetry.md)).
 
+## The direct run index
+
+The dashboard asks for direct runs (started on the behavior itself) on every
+visit, across all time. `DirectRunIndex` keeps those in memory, one per output
+repository, built on first use and warmed after serve or a local dashboard child
+starts. Workflow steps are most of the records and are never listed, so it keeps
+only a hash of their file names.
+
+A read compares each method directory's mtime with the one last listed. A changed
+directory is listed again, and only names not seen before are read, through the
+summaries above. A record's name never changes and a finished one is never
+edited, so what was read stays right; a recovery that rewinds records moves the
+summaries' generation, which empties the index. A run this process saves is added
+at once.
+
+- **It never holds a page up.** A read waits at most 250 ms for a refresh, then
+  answers from what is there and says so.
+- **The first read goes newest first**, across every type, and shows each batch
+  as it lands. A window is whole once everything started since then is read, so
+  the default 7 days do not wait for older history.
+- **A large directory rests between listings.** Listing one takes at most a
+  twentieth of the time, so a run another process records in a directory that is
+  slow to list shows late rather than keeping serve listing.
+- **A warm start stats each direct run once**, to check its summary row, in
+  slices of the event loop. A workflow step's row is taken unchecked, since what
+  started a run never changes and nothing else of it is kept.
+- **It is not capped.** Memory grows with the direct runs retained.
+
 ## How it heals
 
 A write is one append and never fails the caller. Every way the index can fall
@@ -127,10 +155,14 @@ Three things do write back:
 
 ## Known limits
 
-- **A write the stat cannot see.** Two writes to a record in one millisecond at
-  one size, or a platform with only mtime and size restoring both, look like one
-  version. A run's record is replaced whole, so the inode tells them apart wherever
-  there is one.
+- **A write the stat cannot see.** Deno reports ctime in whole seconds, so a
+  same-size rewrite in place with its mtime set back, in the second of a stat,
+  leaves that stat unchanged. No row is kept for a stat whose mtime or ctime is
+  less than two seconds old (or in the future) when it is taken, with the clock
+  read before the stat; a later read backfills it (swamp-club#5016). A save is
+  always inside that window, so its row is usually left to the first read after
+  it. A platform with only mtime and size, restoring both, still looks like one
+  version.
 - **Order of two finishes.** A save stats its record just after writing it, and
   keeps no row if the size is not what it wrote. Another save of that output
   landing in between, at the same size, leaves this save's values under the other's
@@ -153,6 +185,7 @@ Three things do write back:
 - `src/infrastructure/persistence/output_summary_index.ts`: shards
 - `readSummaries` in `src/infrastructure/persistence/yaml_output_repository.ts`:
   the join of listing and rows
+- `src/infrastructure/persistence/direct_run_index.ts`: direct runs in memory
 - `integration/output_summary_index_property_test.ts`: index-backed searches
   return what reading every record returns
 - `candidate_scan` in [serve phase telemetry](./serve-phase-telemetry.md): the

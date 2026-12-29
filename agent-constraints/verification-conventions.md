@@ -40,6 +40,14 @@ and it loses Deno's final error details, though the per-test lines stay in the
 run log. If a test runs far past its neighbours before the cap, capture a stack
 with `gdb -batch -p <pid> -ex 'thread apply all bt 25'` before killing it.
 
+## Step Scripts
+
+`command/shell` runs every step script with `sh -c`, and `sh` is dash on Debian
+and Ubuntu. Write the scripts in `verification/` as plain POSIX `sh`: no
+`set -o pipefail`, arrays or `[[ ]]`. To check a command's exit status, write its
+output to a file and print the file afterwards instead of piping the command.
+On macOS `sh` is bash, so try a changed script under `/bin/dash` as well.
+
 ## Agent Reviews (Host Workflow)
 
 Reviews run as a swamp workflow on the host (not in a container) so the reviewer
@@ -99,10 +107,14 @@ Reviews are guarded by file path — they skip when no relevant files changed:
 | Review | Guard (run when any match) | Default model |
 | --- | --- | --- |
 | code-review | always | claude-opus-5-5 |
-| adversarial-review | `src/cli/`, `src/domain/`, `src/infrastructure/`, `src/libswamp/`, `src/serve/`, `src/worker/` | claude-opus-5-5 |
+| adversarial-review | `src/cli/`, `src/domain/`, `src/infrastructure/`, `src/libswamp/`, `src/serve/`, `src/worker/`, `packages/client/`, `packages/extension-scoring/` | claude-opus-5-5 |
 | ux-review | `src/cli/commands/`, `src/presentation/`, `src/domain/errors.ts`, `src/libswamp/` | claude-opus-5-5 |
 | ci-security-review | `.github/workflows/` | claude-opus-5-5 |
 | comment-review | `.ts` and `.tsx` under `src/`, `integration/`, `scripts/`; `AGENTS.md` | claude-sonnet-5-5 |
+
+CI's `claude-adversarial-review` job gates on the same paths: the `core` paths
+filter and the re-review regex in `.github/workflows/ci.yml`.
+`integration/ci_review_gate_rules_test.ts` fails when the three lists disagree.
 
 The guards filter the changed-file list produced by the `detect-changes` job.
 Those `@swamp/git` steps **must** pass `repoPath` pointing at the verification

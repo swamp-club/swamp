@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { normalize } from "@std/path";
+import { resolve } from "@std/path";
 import type { LibSwampContext } from "../context.ts";
 import { alreadyExists, validationFailed } from "../errors.ts";
 import type { SourceModifyEvent } from "./source_events.ts";
@@ -34,6 +34,8 @@ import {
   resolveExtensionKindsForSource,
   writeSwampSources,
 } from "../../infrastructure/persistence/swamp_sources_repository.ts";
+import { realCanonicalPath } from "../../infrastructure/persistence/canonicalize_path.ts";
+import { expandEnvVars } from "../../infrastructure/persistence/env_path.ts";
 import { resolveSourceBaseDirs } from "../../infrastructure/persistence/git_worktree.ts";
 import {
   copySourceSkills,
@@ -41,11 +43,13 @@ import {
   type ResolvedSkill,
   resolveSourceSkills,
 } from "./source_skills.ts";
+import { resolveSourceHasApps } from "./source_apps.ts";
 
 export interface SourceAddDeps {
   readSources: () => Promise<SwampSourcesConfig | null>;
   writeSources: (config: SwampSourcesConfig) => Promise<void>;
   resolveKinds: (source: SwampSource) => Promise<ExtensionKind[]>;
+  hasApps: (source: SwampSource) => Promise<boolean>;
   expandSource: (source: SwampSource) => Promise<SwampSource[]>;
   resolveSkills: (sourcePath: string) => Promise<ResolvedSkill[]>;
   copySkills: (skills: ResolvedSkill[]) => Promise<string[]>;
@@ -56,6 +60,8 @@ export interface SourceAddDeps {
    * nondeterministic BundleBuildFailed errors
    */
   defaultKindDirs: readonly string[];
+  /** the directory a source path names, spelled as defaultKindDirs are */
+  resolveDir: (path: string) => string;
 }
 
 export async function createSourceAddDeps(
@@ -68,14 +74,29 @@ export async function createSourceAddDeps(
   const dirs = skillsDirs?.length ? skillsDirs : [];
   // new entries resolve from the repository only, never the git-root fallback,
   // so the legacy form is not recorded again
-  const { baseDir: sourceBaseDir } = await resolveSourceBaseDirs(repoDir);
+  const { baseDir: sourceBaseDir, workingTree } = await resolveSourceBaseDirs(
+    repoDir,
+  );
   return {
     readSources: () => readSwampSources(repoDir),
     writeSources: (config) => writeSwampSources(repoDir, config),
     resolveKinds: (source) =>
-      resolveExtensionKindsForSource(source, sourceBaseDir),
+      resolveExtensionKindsForSource(
+        source,
+        sourceBaseDir,
+        undefined,
+        workingTree,
+      ),
+    hasApps: (source) =>
+      resolveSourceHasApps(source, sourceBaseDir, undefined, workingTree),
     expandSource: (source) =>
-      expandSourcePaths({ sources: [source] }, repoDir, sourceBaseDir),
+      expandSourcePaths(
+        { sources: [source] },
+        repoDir,
+        sourceBaseDir,
+        undefined,
+        workingTree,
+      ),
     resolveSkills: (sourcePath) =>
       resolveSourceSkills(sourcePath, resolvedTools),
     copySkills: async (skills) => {
@@ -91,7 +112,11 @@ export async function createSourceAddDeps(
         await removeSourceSkills(skillNames, dir);
       }
     },
-    defaultKindDirs: defaultKindDirs ?? [],
+    defaultKindDirs: (defaultKindDirs ?? []).map((dir) =>
+      realCanonicalPath(resolve(repoDir, dir))
+    ),
+    resolveDir: (path) =>
+      realCanonicalPath(resolve(repoDir, expandEnvVars(path))),
   };
 }
 
@@ -126,9 +151,9 @@ export async function* sourceAdd(
   // These are already scanned as the primary dir in buildIndex(); adding
   // them as a source mount causes every file to be discovered twice.
   if (!isGlobPattern(path) && deps.defaultKindDirs.length > 0) {
-    const normalizedPath = normalize(path);
+    const resolvedPath = deps.resolveDir(path);
     for (const kindDir of deps.defaultKindDirs) {
-      if (normalize(kindDir) === normalizedPath) {
+      if (kindDir === resolvedPath) {
         yield {
           kind: "error",
           error: validationFailed(
@@ -149,18 +174,19 @@ export async function* sourceAdd(
   const isGlob = isGlobPattern(path);
   let cachedExpansions: SwampSource[] | undefined;
   const resolvedKinds = await deps.resolveKinds(tentative);
-  if (resolvedKinds.length === 0) {
+  if (resolvedKinds.length === 0 && !(await deps.hasApps(tentative))) {
     if (isGlob) {
       cachedExpansions = await deps.expandSource(tentative);
       if (cachedExpansions.length > 0) {
         yield {
           kind: "error",
           error: validationFailed(
-            `No extensions found under glob '${path}'. ` +
-              `All ${cachedExpansions.length} matched path(s) lack either ` +
-              `'extensions/<kind>/' subdirectories or files declaring ` +
-              `extension exports (model, vault, datastore, ` +
-              `report, or workflow). Check the target paths or remove ` +
+            `No extensions or apps found under glob '${path}'. ` +
+              `All ${cachedExpansions.length} matched path(s) lack ` +
+              `'extensions/<kind>/' subdirectories, files declaring ` +
+              `extension exports (model, vault, datastore, report, ` +
+              `webhook, auditSink, eventSource, or workflow), or an app at ` +
+              `'extensions/apps/<folder>/app.yaml'. Check the target paths or remove ` +
               `the source.`,
           ),
         };
@@ -171,11 +197,12 @@ export async function* sourceAdd(
       yield {
         kind: "error",
         error: validationFailed(
-          `No extensions found at '${path}'. ` +
-            `Expected either 'extensions/<kind>/' subdirectories (where ` +
-            `<kind> is one of ${probed.join(", ")}) OR files declaring ` +
-            `extension exports (model, vault, datastore, report) ` +
-            `or workflow YAML directly in the path.`,
+          `No extensions or apps found at '${path}'. ` +
+            `Expected one of: 'extensions/<kind>/' subdirectories (where ` +
+            `<kind> is one of ${probed.join(", ")}), files declaring ` +
+            `extension exports (model, vault, datastore, report, webhook, ` +
+            `auditSink, eventSource) or workflow YAML directly in the path, or an app at ` +
+            `'extensions/apps/<folder>/app.yaml'.`,
         ),
       };
       return;

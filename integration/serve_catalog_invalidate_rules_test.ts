@@ -29,6 +29,8 @@ import {
 } from "./arch_fitness_helpers.ts";
 
 const PINNED = [
+  // Inside the sync-service branch; the extension restore after it runs on v3.
+  "src/cli/managed_config_sync.ts :: pullManagedConfigAtBoot",
   // v2 sync callbacks and the token GC pull: each needs a sync service, which a v3 serve lacks.
   "src/cli/commands/serve.ts :: serveCommand (x5)",
   // Only when a type-scoped refresh fails, inside a poller that is never built
@@ -39,8 +41,10 @@ const PINNED = [
   // Invalidates only when it holds a sync service.
   "src/serve/config_poller.ts :: ConfigPoller",
   // Only when the lock pulled: acquireModelLocks syncs a v2 custom datastore only.
-  "src/serve/delegation_store.ts :: DelegationStore (x2)",
-  "src/serve/deps.ts :: createStepLockHook",
+  "src/serve/delegation_store.ts :: DelegationStore (x3)",
+  "src/serve/integration_store.ts :: IntegrationStore (x2)",
+  "src/serve/policy_release_publisher.ts :: createPolicyReleaseWriter",
+  "src/serve/deps.ts :: refreshCatalogAfterLockPull (x2)",
   // Inside the sync-service branch of the mint.
   "src/serve/device_auth_handler.ts :: mintServerTokenImpl",
   // Inside the sync-service branch, after a pull that changed files.
@@ -52,12 +56,16 @@ const PINNED = [
   // Only when the run's lock pulled, which a v3 datastore never does; a first
   // integration register locks its id the same way.
   "src/serve/handlers/model_handlers.ts :: handleModelMethodRun (x3)",
+  // Only when the behavior's lock pulled, as for a run.
+  "src/serve/handlers/model_handlers.ts :: handleModelLifecycleSet",
   // pullModelsUnlocked returns false on anything but a v2 custom datastore.
   "src/serve/handlers/model_handlers.ts :: pullBeforeUnlockedRun",
   // Built only with a sync service.
   "src/serve/runtime_data_poller.ts :: RuntimeDataPoller",
   // Inside the sync-service branch of the migration lock.
   "src/serve/token_secret_migration.ts :: createTokenMigrationLockDeps",
+  // Built only for an extension datastore with fetchContent and no commit log.
+  "src/serve/token_record_refresh.ts :: serverTokenRecordRefreshOver",
 ];
 
 const INVALIDATES =
@@ -66,6 +74,7 @@ const INVALIDATES =
 async function* serveSources(): AsyncGenerator<string> {
   yield* productionSourceFiles(join(SRC_DIR, "serve"));
   yield join(SRC_DIR, "cli", "commands", "serve.ts");
+  yield join(SRC_DIR, "cli", "managed_config_sync.ts");
 }
 
 Deno.test("serve: every catalog invalidate on serve's paths is pinned with why it is safe on v3 (swamp-club#4387)", async () => {

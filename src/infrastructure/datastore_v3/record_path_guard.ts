@@ -32,7 +32,10 @@ import {
   REPO_LOCAL_STREAM_SUBDIRS,
 } from "../../domain/datastore/datastore_config.ts";
 import { isReservedNamespaceName } from "../../domain/data/namespace.ts";
-import { lexicalRefusal } from "../../domain/datastore_v3/materialisation.ts";
+import {
+  lexicalRefusal,
+  unstorableKeyReason,
+} from "../../domain/datastore_v3/materialisation.ts";
 import type { RecordKey } from "../../domain/datastore_v3/record_key.ts";
 import { swampPath } from "../persistence/paths.ts";
 
@@ -106,6 +109,7 @@ export function refusedKeyReason(
   key: RecordKey,
   root: string,
   stateDir: string,
+  os: typeof Deno.build.os = Deno.build.os,
 ): string | undefined {
   const lexical = lexicalRefusal(key.toString(), MATERIALISED_SUBDIRS);
   if (lexical !== undefined) return lexical;
@@ -117,7 +121,7 @@ export function refusedKeyReason(
   if (path === state || path.startsWith(state + SEPARATOR)) {
     return "it lands in the read model's state directory";
   }
-  return undefined;
+  return unstorableKeyReason(key.toString(), os);
 }
 
 /**

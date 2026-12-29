@@ -34,6 +34,7 @@ import {
   type SpecifierAudit,
   UNREADABLE_MODULE_REASON,
   withUnauditedCode,
+  withWrittenUrlImports,
 } from "./evaluate.ts";
 import { canonicalRecordedVersions } from "./canonical.ts";
 import { monthsSince, parseNpmPackument } from "./npm.ts";
@@ -512,4 +513,69 @@ Deno.test("planNpmPackage: a v2 record's canonical-form rule applies to source i
   );
   assertEquals(plan.canonicalIssues, ["not in the canonical form", null]);
   assertEquals(plan.shipped[1]?.version, "1.0.0");
+});
+
+Deno.test("withWrittenUrlImports: adds a URL import the record leaves out, sorted and once each", () => {
+  const recorded = [
+    {
+      kind: "git" as const,
+      origin: "git+https://github.com/o/r.git",
+      modules: {},
+    },
+  ];
+  assertEquals(
+    withWrittenUrlImports(recorded, [
+      "https://example.com/z.ts",
+      "npm:ms@2.1.3",
+      "https://example.com/a.ts",
+      "https://example.com/z.ts",
+    ]),
+    [
+      ...recorded,
+      { kind: "url", origin: "https://example.com/a.ts", modules: {} },
+      { kind: "url", origin: "https://example.com/z.ts", modules: {} },
+    ],
+  );
+});
+
+Deno.test("withWrittenUrlImports: a URL the record names is not added, whatever its spelling", () => {
+  const recorded = [{
+    kind: "url" as const,
+    origin: "https://example.com/lib/x.ts",
+    modules: { "https://example.com/lib/x.ts": "sha256:00" },
+  }];
+  assertEquals(
+    withWrittenUrlImports(recorded, [
+      "https://example.com/lib/x.ts",
+      "HTTPS://EXAMPLE.COM/lib/x.ts",
+      "https://example.com/lib/../lib/x.ts",
+      "https://example.com/lib/x.ts#types",
+    ]),
+    recorded,
+  );
+});
+
+Deno.test("withWrittenUrlImports: counts http and https, ignores every other specifier", () => {
+  assertEquals(
+    withWrittenUrlImports([], [
+      "http://example.com/x.js",
+      "jsr:@std/path@1.0.0",
+      "./local.ts",
+      "../up.ts",
+      "node:fs",
+      "data:text/javascript,export default 1",
+      "file:///tmp/x.ts",
+      "https://",
+      "ms",
+    ]).map((u) => u.origin),
+    ["http://example.com/x.js"],
+  );
+});
+
+Deno.test("withWrittenUrlImports: a record entry whose origin is not a URL is kept as written", () => {
+  const recorded = [
+    { kind: "package-json" as const, origin: "file:../shared", modules: {} },
+    { kind: "url" as const, origin: "not a url", modules: {} },
+  ];
+  assertEquals(withWrittenUrlImports(recorded, []), recorded);
 });

@@ -33,6 +33,24 @@ function isReportJson(name: string, tags: Record<string, string>): boolean {
     name === `${reportDataName(tags.reportName, tags.varySuffix)}-json`;
 }
 
+/** Control, format, invisible and line-separator characters, which would let a decoded name disguise itself. */
+const HIDES_ITSELF =
+  /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}\u180e]/u;
+
+/**
+ * A data name as a reader sees it: percent-escapes decoded, so a name saved as
+ * `example%2Fshop` reads `example/shop`. Routes and copied ids keep the raw name.
+ */
+export function displayDataName(name: string): string {
+  if (!name.includes("%")) return name;
+  try {
+    const decoded = decodeURIComponent(name);
+    return HIDES_ITSELF.test(decoded) ? name : decoded;
+  } catch {
+    return name;
+  }
+}
+
 function reportLabel(tags: Record<string, string>): string {
   return tags.varySuffix
     ? `${tags.reportName} · ${tags.varySuffix}`
@@ -50,7 +68,9 @@ export function stepArtifactLink(ref: ArtifactRef): ItemLink | null {
   const tags = ref.tags ?? {};
   if (isReportJson(ref.name, tags)) return null;
   const isReport = tags.type === "report" && !!tags.reportName;
-  const label = isReport ? reportLabel(tags) : `${ref.name} v${ref.version}`;
+  const label = isReport
+    ? reportLabel(tags)
+    : `${displayDataName(ref.name)} · v${ref.version}`;
   const owner = tags.modelName;
   if (!owner || tags.reportScope === "workflow") return { label, to: null };
   return {
@@ -125,6 +145,12 @@ export function behaviorFilterOptions(
   ];
 }
 
+// each link takes its own row's type: rows searched by name can belong to
+// behaviors of several types
+function ownType(row: SearchItem): { modelType?: string } {
+  return row.modelType === undefined ? {} : { modelType: row.modelType };
+}
+
 /**
  * The data page for a search row, or null when the row has no model page:
  * workflow-owned data, or a row whose owner name was never recorded.
@@ -133,7 +159,12 @@ export function dataRowLink(row: SearchItem): RouteState | null {
   if (!row.modelName || isWorkflowOwned(row)) return null;
   return {
     view: "models",
-    detail: { kind: "data", modelName: row.modelName, dataName: row.name },
+    detail: {
+      kind: "data",
+      modelName: row.modelName,
+      ...ownType(row),
+      dataName: row.name,
+    },
   };
 }
 
@@ -158,6 +189,7 @@ export function partitionModelData(
           detail: {
             kind: "report",
             modelName,
+            ...ownType(row),
             reportName: tags.reportName,
             ...(tags.varySuffix && { variant: tags.varySuffix }),
           },
@@ -166,10 +198,15 @@ export function partitionModelData(
       continue;
     }
     data.push({
-      label: row.name,
+      label: displayDataName(row.name),
       to: {
         view: "models",
-        detail: { kind: "data", modelName, dataName: row.name },
+        detail: {
+          kind: "data",
+          modelName,
+          ...ownType(row),
+          dataName: row.name,
+        },
       },
     });
   }

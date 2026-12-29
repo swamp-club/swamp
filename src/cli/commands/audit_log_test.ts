@@ -83,6 +83,12 @@ Deno.test("auditLogCommand: has --limit option", async () => {
   assertEquals(opt !== undefined, true);
 });
 
+Deno.test("auditLogCommand: --follow says it starts from the newest events", async () => {
+  const { auditLogCommand } = await import("./audit_log.ts");
+  const opt = auditLogCommand.getOptions().find((o) => o.name === "follow");
+  assertEquals(opt?.description.includes("newest --limit events"), true);
+});
+
 Deno.test("auditLogCommand: is registered as subcommand of audit", async () => {
   const { auditCommand } = await import("./audit.ts");
   const commands = auditCommand.getCommands();

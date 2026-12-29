@@ -197,7 +197,7 @@ async function host(
     rescan: async () => {
       const scan = await scanWorkspaces(dir);
       const reads = await readWantedFiles(repository, scan);
-      reconciler.reconcile(scan, reads, await roster.read(reads));
+      reconciler.reconcile(scan, reads, await roster.read(reads), new Map());
     },
     wanted: (name) => supervisor.lookup(workspaceServe(name))?.wanted,
     drain: () => reconciler.drain(),

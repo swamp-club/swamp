@@ -62,6 +62,8 @@ export interface ExtensionInfoData {
   score: ExtensionScoreSummary | null;
   contentMetadata: ExtensionContentMetadata | null;
   dependencies: string[];
+  /** the latest stable version's declared minimum swamp, or null */
+  minSwampVersion?: string | null;
 }
 
 export type ExtensionInfoEvent =
@@ -155,6 +157,7 @@ export async function* extensionInfo(
             score: info.score,
             contentMetadata: versionDetail?.contentMetadata ?? null,
             dependencies: info.dependencies ?? [],
+            minSwampVersion: versionDetail?.minSwampVersion ?? null,
           },
         };
       } catch (error) {

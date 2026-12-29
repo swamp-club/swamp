@@ -41,6 +41,7 @@ import {
 
 import { localProcess } from "../process_identity.ts";
 import {
+  v3BucketBindingAt,
   v3ReplicaFor,
   v3SnapshotIntervalFor,
 } from "../v3_datastore_binding.ts";
@@ -179,6 +180,12 @@ export async function acquireV3Replication(
   const replica = v3ReplicaFor(datastorePath);
   if (replica === undefined) return undefined;
   const sidecarOwner = replication().sidecarOwner;
+  // only the bridge's own replica ships; the internal test setting never does
+  const own = v3BucketBindingAt(datastorePath)?.bridge;
+  const bridge = own !== undefined && replica.type === "file" &&
+      replica.path === own.localRoot
+    ? own
+    : undefined;
   // before any sidecar starts on the file, whichever path starts it
   stopAutoCheckpointAt(commitsDb);
   return await theReplicator().acquire({
@@ -189,5 +196,6 @@ export async function acquireV3Replication(
     // A writer that lost its lease reports nothing as replicated.
     assertLeaseCurrent: () => checkV3WriterLease(datastorePath),
     ...(sidecarOwner !== undefined ? { owner: sidecarOwner } : {}),
+    ...(bridge !== undefined ? { bridge } : {}),
   });
 }

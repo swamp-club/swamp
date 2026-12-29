@@ -1,0 +1,192 @@
+# Serve Workspaces: Running a Host
+
+`swamp serve host` runs one serve per workspace behind one address: the root at
+`<address>` and each workspace at `<address>/w/<name>`, with its own repo,
+datastore, vaults, grants and tokens. Serve workspaces are a preview feature:
+`host.yaml`, the state folder and the commands may change in any release, with
+no compatibility promised.
+
+## Contents
+
+- [Start a host](#start-a-host)
+- [Secure the root](#secure-the-root)
+- [Manage workspaces](#manage-workspaces)
+- [OAuth](#oauth)
+- [Run it as a service](#run-it-as-a-service)
+- [Rules](#rules)
+
+## Start a host
+
+```bash
+swamp serve host          # add --json for one JSON event per line
+```
+
+The host takes no flags of its own. It reads `host.yaml` from the swamp config
+dir: `SWAMP_CONFIG_DIR`, else `$SWAMP_HOME/config`, else
+`$XDG_CONFIG_HOME/swamp`, else `~/.config/swamp`. The host logs the file it
+read. The first run creates it, listening on `127.0.0.1:8080` with `address` set
+to match and every other key but `version` as a comment. An existing file is
+never replaced, and unknown keys are refused. Restart the host after editing it.
+
+`version` is optional: a file without it reads as `version: 1`, and a later
+version is refused with a message to upgrade swamp. Older swamps refuse the key
+itself, which is why the first run leaves it out.
+
+```yaml
+listen:
+  host: 0.0.0.0 # off loopback needs TLS
+  port: 443
+  cert-file: tls/cert.pem # relative to the config dir
+  key-file: tls/key.pem
+address: https://host.example # the public address clients use
+root: /srv/swamp/root # optional; see below
+trust-proxy: false # true behind a proxy that sets forwarding headers
+```
+
+With no `root:`, the host makes an ordinary workspace named `host-root` on its
+first start and uses it as the root. State lives in `<data dir>/host/`; one host
+runs per state folder.
+
+`root:` is being removed. With `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`,
+`swamp serve host` and `swamp serve host daemon enable` refuse a file that sets
+it, and `host-root` is the only root. Follow the refusal's numbered steps in
+order: import the repo, delete `root:`, start the host, set `auth.mode` in
+`host-root`'s `.swamp/serve.yaml` to what the old root's set and restart, then
+`swamp serve workspace resume <name> --server <address>` and point clients at
+`<address>/w/<name>`.
+
+- `host-root` starts in auth mode `none` and now controls the host, so skipping
+  the auth step leaves anyone on the machine able to manage it; behind a proxy
+  the host refuses `host-root` instead, and resume answers 503.
+- Resume is a request to the running host, so it comes after the host starts.
+- A client still set to the bare address reaches `host-root`, not the repo.
+
+A gated `daemon enable` writes the variable into the service's environment,
+which keeps it until `enable` runs again without it.
+
+With the same variable set, `swamp serve` in a repo serves it through the
+running host instead of on its own port: it registers the repo as a workspace
+(as `swamp workspace import` would), prints `<address>/w/<name>` once ready and
+follows the workspace's log until Ctrl-C, which stops the workspace.
+
+- With no host running, `swamp serve` starts one in the background and keeps it
+  running after Ctrl-C, until you run `swamp serve host stop`. Its output goes
+  to `<data dir>/host/logs/host.log`; a start that fails prints the end of that
+  log. In a container where swamp is PID 1 it refuses instead: make
+  `swamp serve host` the entrypoint.
+- After an update, `swamp serve` restarts an older background host that serves
+  no other workspace, and with `update.restart-daemons` on a background update
+  restarts it too, except under the systemd autoupdate unit, which would kill
+  the new host. An older host still serving workspaces is attached to with a
+  warning, or refused if the update replaced its binary: run
+  `swamp serve host stop`, then `swamp serve` again.
+- If the background host dies, `swamp serve` starts it again once and keeps
+  serving; a second death within 10 minutes exits with the end of
+  `logs/host.log`. It waits through a restart, exits on `swamp serve host stop`,
+  waits 30 s for a daemon-run host that crashed or was restarted, and exits for
+  one run in a terminal.
+- Serve flags, serve environment variables and the listener keys of
+  `.swamp/serve.yaml` (`port`, `host`, `address`, `tls`, `trust-proxy`, ...) are
+  refused, each naming where the setting goes instead: usually `host.yaml`.
+- A non-empty `SWAMP_DATASTORE` is refused too: a workspace always uses the
+  datastore in its `.swamp.yaml`, so set that with `swamp datastore setup`
+  instead.
+- A second `swamp serve` in the same repo prints the address and state and
+  exits; if the first terminal is gone, or the workspace is `failed`, it takes
+  over.
+
+## Secure the root
+
+The host authenticates no one. The root and each workspace use their own
+`.swamp/serve.yaml`, and serve's default auth mode is `none`. While the root is
+in mode `none`, anyone on the machine can create, resume and delete workspaces
+through it and run code as the host's user, and each workspace created through
+it copies that mode. Set the root's auth before creating workspaces:
+
+```yaml
+# .swamp/serve.yaml in the root's folder
+version: 2
+auth:
+  mode: token # or oauth; see guide.md
+  admins:
+    - user:alice
+```
+
+Restart the host to apply it. Off loopback the host always refuses a root or
+workspace in mode `none`. Behind a proxy it refuses one too, unless `host.yaml`
+sets `allow-unauthenticated-behind-proxy: true` for a proxy that authenticates
+every caller.
+
+## Manage workspaces
+
+Each command is a request to the root. Pass `--server <address>` (the host's own
+address, never a workspace's) or set `SWAMP_SERVE_URL`; sign in with
+`swamp auth server-login --server <address>`.
+
+```bash
+swamp serve workspace create edge-dns --server https://host.example  # starts stopped
+swamp serve workspace resume edge-dns --server https://host.example  # starts its serve
+swamp serve workspace list --server https://host.example
+swamp serve workspace get edge-dns --server https://host.example     # state, restarts and a short reason
+swamp serve workspace suspend edge-dns --server https://host.example # stops it, keeps everything
+swamp serve workspace rm edge-dns --server https://host.example      # deletes its folder and data
+```
+
+- `rm` asks first; `--yes` skips the prompt and `--json` never asks. Confirm
+  with the user before running it.
+- Every workspace in the host user's registry is listed, including repos added
+  with `swamp workspace import` or `swamp workspace create`. They stay stopped
+  until a root admin resumes them, and `rm` refuses them: use
+  `swamp workspace remove`, which keeps the folder.
+- Reach a workspace by using its address as the server, for example
+  `--server https://host.example/w/edge-dns`. A sign-in to the host is exchanged
+  for a workspace token automatically.
+- To delegate without root admin, grant the `workspace` kind on the root: see
+  [guide.md](guide.md#grant-model).
+
+## OAuth
+
+`oauth-client` (`id` and `secret-file`, kept outside every repo the host runs)
+in `host.yaml` names one OAuth client for the root and every workspace. It
+replaces a root's own client, so links the root made under its own client are no
+longer found.
+
+A workspace's first start in `oauth` mode looks up its admins and allowed users.
+It does so unattended only with `SWAMP_API_KEY` or `SWAMP_API_KEY_FILE` in the
+host's environment; otherwise it needs one device grant.
+
+## Run it as a service
+
+`swamp serve host daemon enable|disable|status` runs `swamp serve host` as its
+own service beside a `swamp serve daemon`, from `host.yaml` in the config dir.
+Prefer `--user`: it keeps the shell's `PATH`, where a system-wide host runs as
+root, serves root's workspaces and finds tools outside the default `PATH` only
+through a systemd drop-in. Enable refuses a `host.yaml` the host could not start
+from, and a system-wide host when a user other than root can change its dirs or
+any registered workspace. On macOS a drain past 60 s is cut short. Under cron or
+`sudo -u`, a `--user` service needs `XDG_RUNTIME_DIR=/run/user/<uid>`.
+
+## Rules
+
+- A host is one trust domain. Every workspace sees the host's whole environment,
+  cloud credentials included, and its code runs as the host's user. Host only
+  teams that trust each other and the operator.
+- `.swamp/serve.env` in a workspace's repo adds to or overrides the host's
+  environment for that workspace: `NAME=value` lines, quotes stripped, nothing
+  expanded, readable only by its owner (`chmod 600`; on Windows the refusal
+  names the `icacls` fix). A bad file keeps the workspace stopped, with the
+  reason in its status. Serve settings and the names the host pins stay out of
+  it. A change applies at the next start (suspend and resume). The root ignores
+  it. It separates configuration, not trust.
+- Serve settings in the host's environment (`SWAMP_GRANTS_FILE` and the like)
+  are not passed on. Each workspace's serve settings come from its own repo.
+- A workspace is never renamed: its tokens and checkouts are keyed by its
+  address.
+- A repo another `swamp serve` already runs stays in `backoff`. Stop the other
+  serve, or suspend the workspace.
+- `get` describes a state without its cause. The cause is in the host's log and
+  in `<name>.status.yaml` in the state folder.
+- SIGHUP to a host that is not on a terminal reloads every ready serve. It does
+  not reread `host.yaml`.
+- swamp-club does not accept workspace entries in a consented ceiling yet, so no
+  link or delegation can carry one.

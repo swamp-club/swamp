@@ -70,7 +70,21 @@ export interface StartLinkRequest {
   readonly requireEmailMatch: boolean;
   readonly ceiling: CeilingDocument;
   readonly ceilingDigest: string;
+  /** where swamp-club sends the approver's browser, with a one-time return token */
+  readonly returnTo?: string;
 }
+
+/** swamp-club's link feature that sends the approver back with a return token */
+export const RETURN_TO_FEATURE = "return-to";
+
+export type ReturnTokenCheck =
+  | { readonly valid: true; readonly sub: string }
+  | {
+    readonly valid: false;
+    readonly reason: string;
+    /** on used: whose approval this client already redeemed */
+    readonly sub?: string;
+  };
 
 export interface StartedLink {
   readonly requestId: string;
@@ -183,7 +197,9 @@ export class ServeLinkClient {
     this.#config = config;
   }
 
-  async capabilities(signal?: AbortSignal): Promise<{ version: number }> {
+  async capabilities(
+    signal?: AbortSignal,
+  ): Promise<{ version: number; features?: readonly string[] }> {
     const { status, body } = await this.#call(
       "GET",
       "capabilities",
@@ -197,7 +213,58 @@ export class ServeLinkClient {
       );
     }
     this.#throwFor(status, body);
-    return body as { version: number };
+    const answer = body as { version: number; features?: unknown };
+    return {
+      version: answer.version,
+      ...(Array.isArray(answer.features)
+        ? {
+          features: answer.features.filter((f): f is string =>
+            typeof f === "string"
+          ),
+        }
+        : {}),
+    };
+  }
+
+  /** once: swamp-club answers valid for a token only the first time it is redeemed */
+  async redeemReturnToken(
+    requestId: string,
+    token: string,
+    signal?: AbortSignal,
+  ): Promise<ReturnTokenCheck> {
+    const { status, body } = await this.#call(
+      "POST",
+      `${encodeURIComponent(requestId)}/return-token`,
+      { token },
+      signal,
+    );
+    if (status === 404) {
+      throw new ServeLinkError(
+        "not_found",
+        "swamp-club has no such link request",
+      );
+    }
+    this.#throwFor(status, body);
+    const answer = body as {
+      valid?: unknown;
+      outcome?: unknown;
+      sub?: unknown;
+      reason?: unknown;
+    };
+    if (
+      answer.valid === true && answer.outcome === "approved" &&
+      typeof answer.sub === "string" && answer.sub.length > 0
+    ) return { valid: true, sub: answer.sub };
+    return {
+      valid: false,
+      reason: typeof answer.reason === "string"
+        ? answer.reason.slice(0, 40)
+        : "invalid",
+      ...(answer.reason === "used" && typeof answer.sub === "string" &&
+          answer.sub.length > 0
+        ? { sub: answer.sub }
+        : {}),
+    };
   }
 
   async start(

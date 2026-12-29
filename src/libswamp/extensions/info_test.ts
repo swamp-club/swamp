@@ -93,6 +93,8 @@ function makeVersionDetail(
       datastores: [],
       reports: [],
       webhooks: [],
+      auditSinks: [],
+      eventSources: [],
       skills: [],
     },
     ...overrides,
@@ -311,5 +313,34 @@ Deno.test("extensionInfo: the latest version's declared license wins over the ex
       completed?.kind === "completed" ? completed.data.license : "none",
       expected,
     );
+  }
+});
+
+Deno.test("extensionInfo: carries the latest version's minSwampVersion, and null without one", async () => {
+  for (
+    const [detail, expected] of [
+      [
+        { ...makeVersionDetail(), minSwampVersion: "20261213.121929.0" },
+        "20261213.121929.0",
+      ],
+      [makeVersionDetail(), null],
+      [null, null],
+    ] as const
+  ) {
+    const events = await collect<ExtensionInfoEvent>(
+      extensionInfo(
+        createLibSwampContext(),
+        makeDeps({
+          getExtension: () => Promise.resolve(makeFullExtensionInfo()),
+          getLatestVersionDetail: () => Promise.resolve(detail),
+        }),
+        { extensionName: "@stack72/aws-ec2" },
+      ),
+    );
+    const completed = events[1] as Extract<
+      ExtensionInfoEvent,
+      { kind: "completed" }
+    >;
+    assertEquals(completed.data.minSwampVersion, expected);
   }
 });

@@ -23,11 +23,17 @@ import type { EventHandlers } from "../../libswamp/stream.ts";
 import type {
   StartInspection,
   StartPrepareEvent,
+  StartTaskClosureEvent,
   StartTaskSummary,
 } from "../../libswamp/start/start.ts";
 import type { OutputMode } from "../output/output.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
+import { formatTimestamp } from "../output/console_writer.ts";
 import { UserError } from "../../domain/errors.ts";
+import {
+  escapeControlCharacters,
+  escapeControlCharactersInText,
+} from "../../domain/control_characters.ts";
 
 export interface PageReach {
   /** served beyond loopback, so the page warns on every run */
@@ -36,6 +42,8 @@ export interface PageReach {
   readonly networkUrls: readonly string[];
   /** served on loopback only while this terminal is an SSH session */
   readonly sshHint: boolean;
+  /** served over HTTPS, where a browser elsewhere signs in first */
+  readonly tls?: boolean;
 }
 
 export interface StartRenderer {
@@ -50,15 +58,21 @@ export interface StartRenderer {
     reach?: PageReach,
   ): void;
   launchedEnd(displayName: string): void;
-  paused(dashboard?: boolean): void;
+  /** idleMs: it stopped because no page was open for that long */
+  paused(dashboard?: boolean, idleMs?: number): void;
   /**
    * `workspaceName` is the `--workspace` filter; when given, an empty result
    * says no workspace by that name
    */
   inspection(data: StartInspection, workspaceName?: string): void;
+  closureHandlers(
+    action: "close" | "reopen",
+  ): EventHandlers<StartTaskClosureEvent>;
 }
 
 class LogStartRenderer implements StartRenderer {
+  constructor(private readonly now: () => Date) {}
+
   prepareHandlers(): EventHandlers<StartPrepareEvent> {
     return {
       signed_in_checked: (e) => {
@@ -66,7 +80,9 @@ class LogStartRenderer implements StartRenderer {
         if (state.kind === "signed_in") {
           writeOutput(
             `${green("✓")} Signed in to Swamp Club${
-              state.username ? ` as ${bold(state.username)}` : ""
+              state.username
+                ? ` as ${bold(escapeControlCharacters(state.username))}`
+                : ""
             }`,
           );
         } else if (state.kind === "not_signed_in") {
@@ -75,7 +91,9 @@ class LogStartRenderer implements StartRenderer {
           );
         } else {
           writeOutput(`${yellow("!")} Swamp couldn't verify your account`);
-          writeOutput(dim(indentLines(state.reason)));
+          writeOutput(
+            dim(indentLines(escapeControlCharactersInText(state.reason))),
+          );
         }
       },
       workspace_ready: (e) => {
@@ -108,11 +126,18 @@ class LogStartRenderer implements StartRenderer {
       }
     }
     if (proxyUrls.length > 0) {
-      writeOutput("Through your proxy (it must serve HTTPS), open:");
+      // with start's own certificate a trusted name is this server's, not a proxy's
+      writeOutput(
+        reach.tls === true
+          ? "By name, open:"
+          : "Through your proxy (it must serve HTTPS), open:",
+      );
       for (const proxyUrl of proxyUrls) writeOutput(`  ${cyan(proxyUrl)}`);
     }
     if (reach.exposed) {
-      writeOutput(`${yellow("!")} ${exposedWarning(dashboard)}`);
+      writeOutput(
+        `${yellow("!")} ${exposedWarning(dashboard, reach.tls === true)}`,
+      );
     }
     if (reach.sshHint) writeOutput(dim(sshHint(dashboard)));
     writeOutput(dim(stopHint(dashboard)));
@@ -127,12 +152,10 @@ class LogStartRenderer implements StartRenderer {
     );
   }
 
-  paused(dashboard = false): void {
+  paused(dashboard = false, idleMs?: number): void {
     writeOutput("");
     writeOutput(
-      dashboard
-        ? "Stopped. Run `swamp dashboard` to open it again."
-        : "Stopped. Run `swamp start` to get back to your workspaces.",
+      `${dim(formatTimestamp(this.now()))} ${stoppedLine(dashboard, idleMs)}`,
     );
   }
 
@@ -144,17 +167,42 @@ class LogStartRenderer implements StartRenderer {
     );
   }
 
+  closureHandlers(
+    action: "close" | "reopen",
+  ): EventHandlers<StartTaskClosureEvent> {
+    return {
+      completed: (e) => {
+        writeOutput(
+          `${green("✓")} ${action === "close" ? "Closed" : "Reopened"} ${
+            bold(
+              JSON.stringify(
+                escapeControlCharacters(e.data.title || e.data.taskId),
+              ),
+            )
+          } in ${bold(e.data.workspace)}.`,
+        );
+      },
+      error: (e) => {
+        throw new UserError(e.error.message, e.error.code);
+      },
+    };
+  }
+
   inspection(data: StartInspection, workspaceName?: string): void {
     if (data.signedIn === "signed_in") {
       writeOutput(
         `${green("✓")} Signed in to Swamp Club${
-          data.username ? ` as ${bold(data.username)}` : ""
+          data.username
+            ? ` as ${bold(escapeControlCharacters(data.username))}`
+            : ""
         }`,
       );
     } else if (data.signedIn === "blocked") {
       writeOutput(`${yellow("!")} Swamp couldn't verify your account`);
       if (data.blockedReason) {
-        writeOutput(dim(indentLines(data.blockedReason)));
+        writeOutput(
+          dim(indentLines(escapeControlCharactersInText(data.blockedReason))),
+        );
       }
     } else if (data.signedIn === "unknown") {
       writeOutput(
@@ -188,6 +236,7 @@ class LogStartRenderer implements StartRenderer {
         writeOutput(`    ${dim(w.path)}`);
         for (const task of w.tasks) {
           writeOutput(`    • ${task.title}`);
+          writeOutput(`      ${dim(task.id)}`);
           writeOutput(`      ${dim(taskDetail(task))}`);
         }
       }
@@ -207,12 +256,19 @@ class LogStartRenderer implements StartRenderer {
   }
 
   private urlLine(url: string, opened: boolean, dashboard: boolean): void {
-    writeOutput(pageReadyLine(opened, dashboard, bold));
+    writeOutput(
+      `${dim(formatTimestamp(this.now()))} ${
+        pageReadyLine(opened, dashboard, bold)
+      }`,
+    );
     writeOutput(`  ${cyan(url)}`);
   }
 }
 
-export function exposedWarning(dashboard: boolean): string {
+export function exposedWarning(dashboard: boolean, tls = false): string {
+  if (tls && !dashboard) {
+    return "Anyone who can reach this address and has the link can open this page, which launches agents on this machine. From another machine it asks them to sign in as this machine's swamp-club account first.";
+  }
   return `Anyone who can reach this address and has the link can use this page, which ${
     dashboard ? "runs this repo's workflows" : "launches agents"
   } on this machine. The link is sent unencrypted (HTTP).`;
@@ -246,7 +302,10 @@ export function taskDetail(task: StartTaskSummary): string {
     : task.step === "task"
     ? "not started"
     : `at the ${task.step} step`;
-  return `created ${formatCreated(task.createdAt)} · ${state}`;
+  const closed = task.closedAt === null
+    ? ""
+    : ` · closed ${formatCreated(task.closedAt)}`;
+  return `created ${formatCreated(task.createdAt)} · ${state}${closed}`;
 }
 
 function indentLines(text: string): string {
@@ -271,15 +330,48 @@ class JsonStartRenderer implements StartRenderer {
   inspection(data: StartInspection): void {
     writeOutput(JSON.stringify(data, null, 2));
   }
+  closureHandlers(): EventHandlers<StartTaskClosureEvent> {
+    return {
+      completed: (e) => {
+        writeOutput(JSON.stringify(e.data, null, 2));
+      },
+      error: (e) => {
+        throw new UserError(e.error.message, e.error.code);
+      },
+    };
+  }
 }
 
-export function createStartRenderer(mode: OutputMode): StartRenderer {
+export function createStartRenderer(
+  mode: OutputMode,
+  now: () => Date = () => new Date(),
+): StartRenderer {
   switch (mode) {
     case "json":
       return new JsonStartRenderer();
     case "log":
-      return new LogStartRenderer();
+      return new LogStartRenderer(now);
   }
+}
+
+/** A wait in words, rounded to whole minutes from a minute up. */
+export function idleWait(ms: number): string {
+  if (ms < 1000) return "under a second";
+  if (ms < 60_000) {
+    const seconds = Math.floor(ms / 1000);
+    return `${seconds} second${seconds === 1 ? "" : "s"}`;
+  }
+  const minutes = Math.round(ms / 60_000);
+  return `${minutes} minute${minutes === 1 ? "" : "s"}`;
+}
+
+export function stoppedLine(dashboard: boolean, idleMs?: number): string {
+  const cause = idleMs === undefined
+    ? ""
+    : ` after ${idleWait(idleMs)} with no page open`;
+  return dashboard
+    ? `Stopped${cause}. Run \`swamp dashboard\` to open it again.`
+    : `Stopped${cause}. Run \`swamp start\` to get back to your workspaces.`;
 }
 
 export function pageReadyLine(

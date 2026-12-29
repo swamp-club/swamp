@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { createHash } from "node:crypto";
+import { dirname, join } from "@std/path";
 import { z } from "zod";
 import { getLogger } from "@logtape/logtape";
 import {
@@ -28,6 +30,8 @@ import {
 } from "../data/mod.ts";
 import type { DataId, OwnerDefinition } from "../data/mod.ts";
 import {
+  CONTENT_REF_TAG,
+  findWriterStampedTagKeys,
   RECORD_KIND_TAG,
   SUMMARY_DISPLAY_HIDDEN,
   SUMMARY_DISPLAY_TAG,
@@ -36,6 +40,7 @@ import type {
   DeferredWriteReceipt,
   UnifiedDataRepository,
 } from "../data/repositories.ts";
+import type { ReplacedSpec } from "../data/data_kind.ts";
 import type { ModelType } from "./model_type.ts";
 import type { ResourceAttributeBudget } from "./resource_attribute_budget.ts";
 import type { MethodExecutionEvent } from "./method_events.ts";
@@ -50,6 +55,8 @@ import type {
   ResourceOutputSpec,
   ResourceWriteOverrides,
 } from "./model.ts";
+import { modelRegistry } from "./model.ts";
+import { lifecycleReservesName } from "./lifecycle.ts";
 import type { GarbageCollectionPolicy, Lifetime } from "../data/mod.ts";
 import type { VaultService } from "../vaults/vault_service.ts";
 import type { SecretReference } from "../vaults/secret_bag_registry.ts";
@@ -82,6 +89,7 @@ import {
   schemaHoldsSensitiveFields,
   setNestedValue,
 } from "./sensitive_field_extractor.ts";
+import { schemaDeclaredKeys } from "./zod_type_coercion.ts";
 import {
   describeByteCount,
   describeWrittenResource,
@@ -89,12 +97,103 @@ import {
   ResourceTooLargeError,
 } from "../data/resource_size_policy.ts";
 import { resourceLoadGuardOf } from "../data/resource_load_guard.ts";
+import { logicalSizeOf } from "../data/log_content_ref.ts";
+import { StreamingJson } from "./streaming_json.ts";
+import { readLastKnownState } from "./last_known_state.ts";
+import { Utf8StreamDecoder } from "../utf8_stream_decoder.ts";
+import {
+  isLongTextSource,
+  markStreamsLongText,
+  readLongText,
+  replaceLongTextSources,
+} from "./long_text_source.ts";
 import { escapeLogTemplate } from "../../infrastructure/logging/logger.ts";
 
 const logger = getLogger(["swamp", "data-writer"]);
+
+/**
+ * swamp's own stamp of a log's content reference, reached only through the
+ * writer object, so no tag override can set or clear it
+ */
+export const STAMP_CONTENT_REF: unique symbol = Symbol(
+  "swamp.stampContentRef",
+);
+
+export interface ContentRefStamping {
+  /** the serialized reference; before the writer's first write */
+  [STAMP_CONTENT_REF](serializedRef: string): void;
+}
+
+/**
+ * the writer's store took the content without its reference, so the caller
+ * writes the whole content through another writer instead
+ */
+export class ContentRefNotStampedError extends Error {
+  constructor(name: string) {
+    super(
+      `DataWriter "${name}" was opened without its content reference: the orchestrator does not stamp one`,
+    );
+    this.name = "ContentRefNotStampedError";
+  }
+}
+
+export function stampsContentRef(
+  writer: DataWriter,
+): writer is DataWriter & ContentRefStamping {
+  return typeof (writer as Partial<ContentRefStamping>)[STAMP_CONTENT_REF] ===
+    "function";
+}
+
+/**
+ * the checksum a content reference to handle's data records: the save's own,
+ * else the catalog's, which a save outside a typed unit does not report
+ */
+export async function referencedChecksum(
+  repo: Pick<UnifiedDataRepository, "findByName">,
+  modelType: ModelType,
+  modelId: string,
+  handle: DataHandle,
+): Promise<string | undefined> {
+  if (handle.sha256 !== undefined) return handle.sha256;
+  const data = await repo.findByName(
+    modelType,
+    modelId,
+    handle.name,
+    handle.version,
+  );
+  return data?.id === handle.dataId ? data.checksum : undefined;
+}
+
+/** wrapper carries from's stamp, so wrapping a writer never drops it */
+export function carryContentRefStamp(
+  from: DataWriter,
+  wrapper: DataWriter,
+): DataWriter {
+  if (!stampsContentRef(from)) return wrapper;
+  return Object.assign(wrapper, {
+    [STAMP_CONTENT_REF]: (serializedRef: string) =>
+      from[STAMP_CONTENT_REF](serializedRef),
+  });
+}
 const resourceSizeLogger = getLogger(["swamp", "data", "resource-size"]);
 
-export class DefaultDataWriter implements DataWriter {
+export function specChangeWarning(
+  name: string,
+  replaced: ReplacedSpec,
+  specName: string,
+): string {
+  return `Data name '${name}' was version ${replaced.version} of spec '${replaced.specName}'; ` +
+    `this write of spec '${specName}' is now its latest. ` +
+    `Reads by spec still find '${replaced.specName}', ` +
+    `but reads by name (data.latest, data get, data list) now return '${specName}'. ` +
+    `Use a distinct data name per spec to keep them apart.`;
+}
+
+type AllocatedVersion = Awaited<
+  ReturnType<UnifiedDataRepository["allocateVersion"]>
+>;
+
+export class DefaultDataWriter implements DataWriter, ContentRefStamping {
   readonly dataId: DataId;
   readonly name: string;
 
@@ -104,15 +203,7 @@ export class DefaultDataWriter implements DataWriter {
   private readonly options: ResolvedDataWriterOptions;
   private readonly callbacks: DataWriterCallbacks;
 
-  private allocated:
-    | {
-      version: number;
-      contentPath: string;
-      priorVersions: number[];
-      durable?: boolean;
-      syncContent?: (file: Deno.FsFile) => Promise<void>;
-    }
-    | null = null;
+  private allocated: AllocatedVersion | null = null;
   /**
    * whether writeStream synced the content on its own handle, so finalize need
    * not have the repository sync it
@@ -124,6 +215,7 @@ export class DefaultDataWriter implements DataWriter {
   private pathHandedOut = false;
   private readonly deferred: boolean;
   private deferredReceipt: DeferredWriteReceipt | null = null;
+  private stampedTags: Record<string, string> = {};
 
   constructor(
     repo: UnifiedDataRepository,
@@ -145,6 +237,34 @@ export class DefaultDataWriter implements DataWriter {
 
   getDeferredReceipt(): DeferredWriteReceipt | null {
     return this.deferredReceipt;
+  }
+
+  private warnSpecReplaced(replaced: ReplacedSpec | undefined): void {
+    if (!replaced) return;
+    this.callbacks.onEvent?.({
+      type: "data_spec_change_warning",
+      message: specChangeWarning(this.name, replaced, this.options.specName),
+    });
+  }
+
+  [STAMP_CONTENT_REF](serializedRef: string): void {
+    this.ensureNotFinalized();
+    // retention reads pins only for command/shell, so no other type may hold one
+    if (this.modelType.normalized !== "command/shell") {
+      throw new Error(
+        `DataWriter "${this.name}" belongs to behavior type '${this.modelType.normalized}'; only command/shell stamps a content reference`,
+      );
+    }
+    if (this.allocated) {
+      throw new Error(
+        `DataWriter "${this.name}" has started writing; its content reference is stamped before the first write`,
+      );
+    }
+    this.stampedTags = { [CONTENT_REF_TAG]: serializedRef };
+  }
+
+  private get tags(): Record<string, string> {
+    return { ...this.options.tags, ...this.stampedTags };
   }
 
   getPendingDeferredReceipt(): DeferredWriteReceipt | null {
@@ -189,6 +309,7 @@ export class DefaultDataWriter implements DataWriter {
       );
       this.deferredReceipt = receipt;
       this.finalized = true;
+      this.warnSpecReplaced(receipt.replacedSpec);
       return this.buildHandle(receipt.version, content.length);
     }
 
@@ -198,6 +319,7 @@ export class DefaultDataWriter implements DataWriter {
       data,
       content,
     );
+    this.warnSpecReplaced(saveResult.replacedSpec);
 
     this.finalized = true;
     return this.buildHandle(
@@ -250,72 +372,128 @@ export class DefaultDataWriter implements DataWriter {
 
     const data = this.createDataEntity();
     this.data = data;
-    this.allocated = await this.repo.allocateVersion(
+    const allocated = await this.repo.allocateVersion(
       this.modelType,
       this.modelId,
       data,
       { deferred: this.deferred },
     );
-
-    const file = await Deno.open(this.allocated.contentPath, {
-      write: true,
-      create: true,
-      truncate: true,
-    });
+    this.allocated = allocated;
 
     try {
-      const reader = stream.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
+      const written = await this.streamContent(
+        allocated,
+        stream,
+        options?.onLine,
+      );
+      return await this.finalizeAllocated(written);
+    } catch (error) {
+      await this.rollBackAllocated(allocated.version);
+      throw error;
+    }
+  }
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
+  /**
+   * written to a temp file renamed over contentPath once whole, as readers take
+   * a short content file for one still to hydrate; hashed and counted as it goes
+   */
+  private async streamContent(
+    allocated: AllocatedVersion,
+    stream: ReadableStream<Uint8Array>,
+    onLine: ((line: string) => void) | undefined,
+  ): Promise<{ size: number; checksum: string }> {
+    const { contentPath } = allocated;
+    const tempPath = join(dirname(contentPath), `.${crypto.randomUUID()}.tmp`);
+    const hash = createHash("sha256");
+    let size = 0;
+    try {
+      const file = await Deno.open(tempPath, { write: true, createNew: true });
+      try {
+        const reader = stream.getReader();
+        const decoder = new Utf8StreamDecoder();
+        let buffer = "";
 
-        await file.write(value);
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
 
-        if (options?.onLine || this.callbacks.onLine) {
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split("\n");
-
-          for (let i = 0; i < lines.length - 1; i++) {
-            const line = lines[i];
-            options?.onLine?.(line);
-            this.callbacks.onLine?.(this.name, line);
+          hash.update(value);
+          size += value.byteLength;
+          let flushed = 0;
+          while (flushed < value.byteLength) {
+            flushed += await file.write(value.subarray(flushed));
           }
 
-          buffer = lines[lines.length - 1];
-        }
-      }
+          if (onLine || this.callbacks.onLine) {
+            buffer += decoder.decode(value);
+            const lines = buffer.split("\n");
 
-      if (buffer && (options?.onLine || this.callbacks.onLine)) {
-        options?.onLine?.(buffer);
-        this.callbacks.onLine?.(this.name, buffer);
-      }
+            for (let i = 0; i < lines.length - 1; i++) {
+              const line = lines[i];
+              onLine?.(line);
+              this.callbacks.onLine?.(this.name, line);
+            }
 
-      // sync on the writing handle through the repository policy, as Linux
-      // reports a write-back error only to handles open at the time; outside
-      // finally so a sync error never hides a stream error
-      if (this.allocated.durable) {
-        try {
-          await (this.allocated.syncContent ?? ((f) => f.sync()))(file);
-        } catch (error) {
-          const reason = error instanceof Error ? error.message : String(error);
-          throw markErrorPaths(
-            new Error(
-              `Could not sync ${this.allocated.contentPath} to disk: ${reason}.`,
-              { cause: error },
-            ),
-            [this.allocated.contentPath],
-          );
+            buffer = lines[lines.length - 1];
+          }
         }
-        this.contentSynced = true;
+
+        if (buffer && (onLine || this.callbacks.onLine)) {
+          onLine?.(buffer);
+          this.callbacks.onLine?.(this.name, buffer);
+        }
+
+        // sync on the writing handle through the repository policy, as Linux
+        // reports a write-back error only to handles open at the time; outside
+        // finally so a sync error never hides a stream error
+        if (allocated.durable) {
+          try {
+            await (allocated.syncContent ?? ((f) => f.sync()))(file, tempPath);
+          } catch (error) {
+            const reason = error instanceof Error
+              ? error.message
+              : String(error);
+            throw markErrorPaths(
+              new Error(
+                `Could not sync ${contentPath} to disk: ${reason}.`,
+                { cause: error },
+              ),
+              [contentPath],
+            );
+          }
+          this.contentSynced = true;
+        }
+      } finally {
+        file.close();
       }
-    } finally {
-      file.close();
+      await Deno.rename(tempPath, contentPath);
+    } catch (error) {
+      await Deno.remove(tempPath).catch(() => {});
+      throw error;
     }
+    return { size, checksum: hash.digest("hex") };
+  }
 
-    return this.finalize();
+  /**
+   * a failed streamed save leaves no version; a rollback error is logged so
+   * the save's own error reaches the caller
+   */
+  private async rollBackAllocated(version: number): Promise<void> {
+    try {
+      await this.repo.rollbackVersions([{
+        type: this.modelType,
+        modelId: this.modelId,
+        dataName: this.name,
+        version,
+      }]);
+    } catch (rollbackError) {
+      logger
+        .warn`Rolling back ${this.name} v${version} after its write failed failed: ${rollbackError}`;
+      return;
+    }
+    this.allocated = null;
+    this.data = null;
+    this.contentSynced = false;
   }
 
   async getFilePath(): Promise<string> {
@@ -336,7 +514,13 @@ export class DefaultDataWriter implements DataWriter {
     return this.allocated.contentPath;
   }
 
-  async finalize(): Promise<DataHandle> {
+  finalize(): Promise<DataHandle> {
+    return this.finalizeAllocated(undefined);
+  }
+
+  private async finalizeAllocated(
+    written: { size: number; checksum: string } | undefined,
+  ): Promise<DataHandle> {
     this.ensureNotFinalized();
 
     if (!this.allocated || !this.data) {
@@ -352,24 +536,31 @@ export class DefaultDataWriter implements DataWriter {
         this.data,
         this.allocated.version,
         this.allocated.priorVersions,
-        { contentSynced: this.contentSynced },
+        { contentSynced: this.contentSynced, ...(written ? { written } : {}) },
       );
       this.deferredReceipt = receipt;
       this.finalized = true;
+      this.warnSpecReplaced(this.allocated.replacedSpec);
       return this.buildHandle(this.allocated.version, size);
     }
 
-    const { size, checksum: _checksum } = await this.repo.finalizeVersion(
+    const { size, sha256 } = await this.repo.finalizeVersion(
       this.modelType,
       this.modelId,
       this.data,
       this.allocated.version,
       this.allocated.priorVersions,
-      { contentSynced: this.contentSynced },
+      { contentSynced: this.contentSynced, ...(written ? { written } : {}) },
     );
 
     this.finalized = true;
-    return this.buildHandle(this.allocated.version, size);
+    this.warnSpecReplaced(this.allocated.replacedSpec);
+    // as writeAll reports it: only what was hashed as it was written
+    return this.buildHandle(
+      this.allocated.version,
+      size,
+      written ? sha256 : undefined,
+    );
   }
 
   private get ownerDefinition(): OwnerDefinition {
@@ -388,8 +579,9 @@ export class DefaultDataWriter implements DataWriter {
       lifetime: this.options.lifetime,
       garbageCollection: this.options.garbageCollection,
       streaming: this.options.streaming ?? false,
-      tags: this.options.tags,
+      tags: this.tags,
       ownerDefinition: this.ownerDefinition,
+      lifecycle: this.options.lifecycle,
     });
   }
 
@@ -406,14 +598,17 @@ export class DefaultDataWriter implements DataWriter {
       version,
       size,
       ...(sha256 !== undefined ? { sha256 } : {}),
-      tags: { ...this.options.tags },
+      tags: this.tags,
       metadata: {
         contentType: this.options.contentType,
         lifetime: this.options.lifetime,
         garbageCollection: this.options.garbageCollection,
         streaming: this.options.streaming ?? false,
-        tags: { ...this.options.tags },
+        tags: this.tags,
         ownerDefinition: { ...this.ownerDefinition },
+        ...(this.options.lifecycle
+          ? { lifecycle: this.options.lifecycle }
+          : {}),
       },
     };
   }
@@ -871,7 +1066,8 @@ async function prepareSensitiveResourceData(
   // control-plane vault serve registers) never hold user data, so only user
   // vaults count.
   const userVaultNames = vaultService.getUserVaultNames();
-  if (userVaultNames.length === 0) {
+  const implicitRefusal = vaultService.implicitVaultRefusal();
+  if (userVaultNames.length === 0 && !implicitRefusal) {
     const fieldList = fieldsWithValues.map((f) => `'${f.path}'`).join(", ");
     throw new Error(
       `Cannot persist data: fields ${fieldList} are marked as sensitive ` +
@@ -886,6 +1082,9 @@ async function prepareSensitiveResourceData(
     `${modelType.normalized}/${modelId}/${methodName}/${specName}/${instanceName}`;
   const targets = [];
   for (const field of fieldsWithValues) {
+    if (implicitRefusal && (field.vaultName ?? spec.vaultName) === undefined) {
+      throw implicitRefusal;
+    }
     const targetVault = resolveSensitiveOutputVault(
       { fieldVaultName: field.vaultName, specVaultName: spec.vaultName },
       vaultService,
@@ -990,6 +1189,73 @@ async function prepareSensitiveResourceData(
   };
 }
 
+function writtenReferences(
+  data: Record<string, unknown>,
+  vaultedPaths: VaultedFields["paths"],
+  sensitiveOutput: boolean,
+): Set<string> {
+  // A sensitive object with a sensitive field inside holds that field's
+  // reference rather than its own, so only string values are references.
+  const references = new Set<string>();
+  const candidates = sensitiveOutput && vaultedPaths.length > 0
+    ? Object.values(data)
+    : vaultedPaths.map((path) =>
+      typeof path === "string"
+        ? getNestedValue(data, path)
+        : getValueAtKeys(data, path)
+    );
+  for (const reference of candidates) {
+    if (typeof reference === "string") references.add(reference);
+  }
+  return references;
+}
+
+const NAMED_PLAIN_FIELDS = 3;
+
+/** each field once, whatever the element, and named masked: a name can hold a secret */
+function plainFieldsHoldingReadValues(
+  data: Record<string, unknown>,
+  references: ReadonlySet<string>,
+  declaredKeys: ReadonlySet<string>,
+  redactor: SecretRedactor,
+): string[] {
+  const fields = new Set<string>();
+  const seen = new Set<object>();
+  const pending: { node: unknown; path: string }[] = [{ node: data, path: "" }];
+  while (pending.length > 0) {
+    const { node, path } = pending.pop()!;
+    if (typeof node === "string" || typeof node === "number") {
+      if (
+        !fields.has(path) && !references.has(String(node)) &&
+        redactor.leavesShownSecretIn(node)
+      ) fields.add(path);
+    } else if (Array.isArray(node)) {
+      if (seen.has(node)) continue;
+      seen.add(node);
+      for (const child of node) {
+        pending.push({ node: child, path: `${path}[]` });
+      }
+    } else if (isPlainObject(node)) {
+      if (seen.has(node)) continue;
+      seen.add(node);
+      for (const [key, child] of Object.entries(node)) {
+        const childPath = path === "" ? key : `${path}.${key}`;
+        if (!declaredKeys.has(key) && redactor.leavesShownSecretIn(key)) {
+          fields.add(childPath);
+        }
+        pending.push({ node: child, path: childPath });
+      }
+    }
+  }
+  return [...fields].map((field) => redactor.redact(field)).sort();
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object") return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
 /**
  * redacts registered secrets except inside vault references: a generated key
  * embeds the instance name, which may hold a secret, and redacting it would
@@ -1014,7 +1280,7 @@ function redactOutsideVaultReferences(
       } else if (value !== null && typeof value === "object") {
         const names = new Set<string>();
         for (const [key, child] of Object.entries(value)) {
-          const name = redactor.redact(JSON.stringify(key));
+          const name = redactor.redactStored(JSON.stringify(key));
           if (names.has(name)) {
             throw new Error(
               "Cannot persist sensitive data: redaction would merge object property names. Use distinct names that contain no secrets.",
@@ -1027,24 +1293,11 @@ function redactOutsideVaultReferences(
     };
     checkKeys(shape);
   }
-  // A sensitive object with a sensitive field inside holds that field's
-  // reference rather than its own, so only string values are references.
-  const references = new Set<string>();
-  const candidates = sensitiveOutput && vaultedPaths.length > 0
-    ? Object.values(data)
-    : vaultedPaths.map((path) =>
-      typeof path === "string"
-        ? getNestedValue(data, path)
-        : getValueAtKeys(data, path)
-    );
-  for (const reference of candidates) {
-    if (typeof reference === "string") references.add(reference);
-  }
-
+  const references = writtenReferences(data, vaultedPaths, sensitiveOutput);
   const redactText = (text: string): string => {
     if (references.has(text)) return text;
     const literal = JSON.stringify(text);
-    const redacted = redactor.redact(literal);
+    const redacted = redactor.redactStored(literal);
     if (redacted === literal) return text;
     try {
       const value: unknown = JSON.parse(redacted);
@@ -1056,7 +1309,7 @@ function redactOutsideVaultReferences(
   };
   const redactNode = (node: unknown): unknown => {
     if (typeof node === "string") return redactText(node);
-    if (redactor.isSecret(JSON.stringify(node))) return "***";
+    if (redactor.isStoredSecret(JSON.stringify(node))) return "***";
     if (Array.isArray(node)) return node.map(redactNode);
     if (node !== null && typeof node === "object") {
       return Object.fromEntries(
@@ -1128,6 +1381,23 @@ export function repoResourceSizePolicy(
       Promise.resolve(ResourceSizePolicy.DEFAULT);
 }
 
+/** swamp writes these itself for a behavior whose type has a lifecycle */
+function lifecycleReservedRefusal(
+  modelType: ModelType,
+  name: string,
+): Error | undefined {
+  const own = modelRegistry.get(modelType)?.lifecycle;
+  if (!lifecycleReservesName({ type: modelType, lifecycle: own }, name)) {
+    return undefined;
+  }
+  return wordedError(
+    wordedText((w) =>
+      `Data name '${name}' is reserved for the lifecycle of ${w.noun} '${modelType.normalized}': ` +
+      `swamp records transitions there itself. Use a different name.`
+    ),
+  );
+}
+
 export function createResourceWriter(
   repo: UnifiedDataRepository,
   modelType: ModelType,
@@ -1156,6 +1426,8 @@ export function createResourceWriter(
   // a behavior's own writes pass the repo's policy; internal writers keep the
   // default, so a repo's maxBytes never refuses swamp's own records
   sizePolicy: ResourceSizePolicySource = ResourceSizePolicy.DEFAULT,
+  // a caller that builds a writer per write passes its own, to warn once
+  readValueWarned: Set<string> = new Set(),
 ): {
   writeResource: (
     specName: string,
@@ -1183,13 +1455,21 @@ export function createResourceWriter(
     runtimeTags,
     dataOutputOverrides,
   );
+  const warnStampedTags = stampedTagWarner(
+    modelType,
+    definitionTags,
+    tagOverrides,
+    runtimeTags,
+    dataOutputOverrides,
+    definitionName ? onEvent : undefined,
+  );
   const writerLogger = getLogger([
     "swamp",
     "data-writer",
     ...(definitionName ? [definitionName] : []),
   ]);
 
-  const writeResource = (
+  const writeResource = markStreamsLongText((
     specName: string,
     name: string,
     data: Record<string, unknown>,
@@ -1200,15 +1480,52 @@ export function createResourceWriter(
       () => claimed.settle,
       writeClaimedResource(specName, name, data, overrides, claimed),
     );
+  });
+
+  // leaves out every field that holds a secret: its stored form is a vault
+  // reference, which this write would vault again as if it were the value
+  const lastPlainState = async (
+    instanceName: string,
+    specName: string,
+    hasSensitiveFields: boolean,
+  ): Promise<Record<string, unknown>> => {
+    const last = await repo.findByName(modelType, modelId, instanceName);
+    if (
+      !last || last.name !== instanceName || last.tags["specName"] !== specName
+    ) return {};
+    const places = parseSensitiveFieldsTag(last.tags);
+    if (
+      places === SENSITIVE_FIELDS_ALL || (places === null && hasSensitiveFields)
+    ) return {};
+    const secret = new Set(
+      (places ?? []).map((place) => String(placeKeysOf(place)[0])),
+    );
+    const state = await readLastKnownState(
+      repo,
+      modelType,
+      modelId,
+      last,
+      definitionName,
+    );
+    return Object.fromEntries(
+      Object.entries(state ?? {}).filter(([key]) => !secret.has(key)),
+    );
   };
 
   const writeClaimedResource = async (
     specName: string,
     name: string,
-    data: Record<string, unknown>,
+    written: Record<string, unknown>,
     overrides: ResourceWriteOverrides | undefined,
     claimed: { settle?: SettleClaim },
   ): Promise<DataHandle> => {
+    // only a top-level source streams, as only there an empty string stands
+    // in for it exactly in validation; a deeper one is read into a string
+    let data = replaceLongTextSources(
+      written,
+      (source, atTopLevel) => atTopLevel ? source : readLongText(source),
+    ) as Record<string, unknown>;
+    const streamsLongText = Object.values(data).some(isLongTextSource);
     const spec = resources[specName];
     if (!spec) {
       const declared = Object.keys(resources).join(", ");
@@ -1221,7 +1538,11 @@ export function createResourceWriter(
     }
 
     // Validate data against schema (warn on failure, don't throw)
-    const validationResult = spec.schema.safeParse(data);
+    const validationResult = spec.schema.safeParse(
+      streamsLongText
+        ? replaceLongTextSources(data, () => "") as Record<string, unknown>
+        : data,
+    );
     if (!validationResult.success) {
       const formattedError = validationResult.error instanceof z.ZodError
         ? validationResult.error.issues.map((i: z.ZodIssue) =>
@@ -1257,14 +1578,18 @@ export function createResourceWriter(
         ),
       );
     }
+    const lifecycleRefusal = lifecycleReservedRefusal(modelType, name);
+    if (lifecycleRefusal) throw lifecycleRefusal;
 
     let instanceName = name;
     let varySuffix: string | undefined;
 
     assertWriteTagsUnreserved("resource", specName, spec.tags, overrides?.tags);
+    warnStampedTags("resource", specName, spec.tags, overrides?.tags);
 
     // tag precedence, lowest to highest: type, definition, spec defaults,
-    // method overrides, specName, workflow, runtime, data output overrides
+    // method overrides, specName, workflow, runtime, data output overrides,
+    // then the writer's own stamps
     const resolvedTags: Record<string, string> = {
       type: "resource",
       ...(definitionTags ?? {}),
@@ -1273,11 +1598,6 @@ export function createResourceWriter(
     };
 
     resolvedTags["specName"] = specName;
-
-    // the modelName tag lets orphan data be recovered
-    if (definitionName) {
-      resolvedTags["modelName"] = definitionName;
-    }
 
     if (tagOverrides) {
       Object.assign(resolvedTags, tagOverrides);
@@ -1318,6 +1638,10 @@ export function createResourceWriter(
 
     // Stamped after every override, so only the writer sets it.
     resolvedTags[RECORD_KIND_TAG] = "resource";
+    // serve authorizes data whose definition is gone under this name
+    if (definitionName) {
+      resolvedTags["modelName"] = definitionName;
+    }
     if (spec.display === false) {
       resolvedTags[SUMMARY_DISPLAY_TAG] = SUMMARY_DISPLAY_HIDDEN;
     }
@@ -1334,6 +1658,17 @@ export function createResourceWriter(
 
     const hasSensitiveFields = effectiveSpec.sensitiveOutput ||
       schemaHoldsSensitiveFields(effectiveSpec.schema);
+    let streamsSource = streamsLongText;
+    // redaction and vaulting work on the whole text, so they get it whole
+    const readSources = () => {
+      if (!streamsSource) return;
+      streamsSource = false;
+      data = replaceLongTextSources(data, readLongText) as Record<
+        string,
+        unknown
+      >;
+    };
+    if (redactor?.hasStoredSecrets || hasSensitiveFields) readSources();
     if (hasSensitiveFields && !vaultService) {
       const detail = effectiveSpec.sensitiveOutput
         ? `resource '${specName}' is marked sensitiveOutput`
@@ -1344,6 +1679,14 @@ export function createResourceWriter(
         `Cannot persist data: ${detail} but no vault is configured. ` +
           `Create a vault using: swamp vault create <type> <name>`,
       );
+    }
+    if (overrides?.lifecycle === "deleted") {
+      data = {
+        ...await lastPlainState(instanceName, specName, hasSensitiveFields),
+        deletedAt: new Date().toISOString(),
+        ...data,
+        ...(methodName ? { deletedByMethod: methodName } : {}),
+      };
     }
     let vaultedPaths: VaultedFields["paths"] = [];
     let sensitiveWrite: PreparedSensitiveResourceData | undefined;
@@ -1391,33 +1734,46 @@ export function createResourceWriter(
       sensitiveVaultReferences(value, sensitiveFields)
         .map((ref) => JSON.stringify([ref.vaultName, ref.key])).sort();
     const generatedReferences = referenceIds(data);
-    const serialized = redactor?.hasSecrets
-      ? redactOutsideVaultReferences(
-        data,
-        vaultedPaths,
-        redactor,
-        effectiveSpec.sensitiveOutput === true,
-      )
-      : JSON.stringify(data);
-    if (vaultedPaths.length > 0) {
-      // redaction keeps the payload valid JSON
-      const persisted: unknown = JSON.parse(serialized);
-      if (
-        persisted === null || typeof persisted !== "object" ||
-        Array.isArray(persisted) ||
-        JSON.stringify(referenceIds(persisted as Record<string, unknown>)) !==
-          JSON.stringify(generatedReferences)
-      ) {
-        throw new Error(
-          "Cannot persist sensitive data: serialization or redaction changed the generated vault references.",
-        );
+    // the whole path redacts and checks references on the whole text; anything
+    // else streams, so a large resource is never held as JSON text and bytes
+    let encoded: Uint8Array | undefined;
+    let json: StreamingJson | undefined;
+    if (redactor?.hasStoredSecrets || vaultedPaths.length > 0) {
+      readSources();
+      const serialized = redactor?.hasStoredSecrets
+        ? redactOutsideVaultReferences(
+          data,
+          vaultedPaths,
+          redactor,
+          effectiveSpec.sensitiveOutput === true,
+        )
+        : JSON.stringify(data);
+      if (vaultedPaths.length > 0) {
+        // redaction keeps the payload valid JSON
+        const persisted: unknown = JSON.parse(serialized);
+        if (
+          persisted === null || typeof persisted !== "object" ||
+          Array.isArray(persisted) ||
+          JSON.stringify(
+              referenceIds(persisted as Record<string, unknown>),
+            ) !==
+            JSON.stringify(generatedReferences)
+        ) {
+          throw new Error(
+            "Cannot persist sensitive data: serialization or redaction changed the generated vault references.",
+          );
+        }
+        resolvedTags[SENSITIVE_FIELDS_VERSION_TAG] = SENSITIVE_FIELDS_VERSION;
       }
-      resolvedTags[SENSITIVE_FIELDS_VERSION_TAG] = SENSITIVE_FIELDS_VERSION;
+      encoded = new TextEncoder().encode(serialized);
+    } else {
+      json = StreamingJson.resolve(data);
+      if (!json.streams) encoded = json.bytes();
     }
+    const byteLength = encoded?.length ?? json!.byteLength();
 
-    const encoded = new TextEncoder().encode(serialized);
     const policy = await effectiveSizePolicy();
-    const verdict = policy.classify(encoded.length);
+    const verdict = policy.classify(byteLength);
     if (verdict !== "ok") {
       const written = {
         modelType: modelType.normalized,
@@ -1429,7 +1785,7 @@ export function createResourceWriter(
       if (verdict === "refuse") {
         throw new ResourceTooLargeError(
           written,
-          encoded.length,
+          byteLength,
           policy.maxBytes!,
         );
       }
@@ -1438,7 +1794,7 @@ export function createResourceWriter(
         sizeWarned.add(warnKey);
         resourceSizeLogger.warn(escapeLogTemplate(
           `${describeWrittenResource(written)} is ${
-            describeByteCount(encoded.length)
+            describeByteCount(byteLength)
           }, past the ${
             describeByteCount(policy.warnBytes)
           } warning threshold; runs that load many resources this large together can run out of memory. ` +
@@ -1454,6 +1810,7 @@ export function createResourceWriter(
       name: instanceName,
       specName,
       kind: "resource",
+      lifecycle: overrides?.lifecycle,
       contentType: "application/json",
       lifetime,
       garbageCollection,
@@ -1481,12 +1838,47 @@ export function createResourceWriter(
       modelType,
       modelId,
       resolvedOptions,
-      {},
+      onEvent ? { onEvent } : {},
       deferred,
     );
 
-    const handle = await writer.writeAll(encoded);
-    if (!attributeBudget || attributeBudget.admit(handle.size)) {
+    const handle = encoded
+      ? await writer.writeAll(encoded)
+      : await writer.writeStream(ReadableStream.from(json!.chunks()));
+    if (redactor?.hasShownSecrets && !readValueWarned.has(specName)) {
+      const fields = plainFieldsHoldingReadValues(
+        data,
+        writtenReferences(
+          data,
+          vaultedPaths,
+          effectiveSpec.sensitiveOutput === true,
+        ),
+        schemaDeclaredKeys(effectiveSpec.schema),
+        redactor,
+      );
+      if (fields.length > 0) {
+        readValueWarned.add(specName);
+        const more = fields.length - NAMED_PLAIN_FIELDS;
+        const message = `Resource '${specName}' stores a value that came ` +
+          `from a vault, unmasked, in ${
+            fields.slice(0, NAMED_PLAIN_FIELDS).join(", ")
+          }${more > 0 ? ` and ${more} more` : ""}. If it is a secret, mark ` +
+          `its field sensitive in the resource schema, or the argument that ` +
+          `takes it sensitive in the arguments schema.`;
+        // a nested run has no event stream of its own
+        if (onEvent) onEvent({ type: "vault_value_stored_warning", message });
+        else writerLogger.warn(escapeLogTemplate(message));
+      }
+    }
+    if (streamsSource) {
+      // a source is read from disk that its owner removes, and is never
+      // stringified; it is charged to the budget like any resource its size
+      attributeBudget?.admit(handle.size);
+      writerLogger.debug(
+        "Resource attributes holding a spooled output are left off their handle: {specName} {name}",
+        { specName, name: instanceName },
+      );
+    } else if (!attributeBudget || attributeBudget.admit(handle.size)) {
       handle.attributes = { ...data };
     } else if (!attributesOmittedLogged) {
       attributesOmittedLogged = true;
@@ -1553,6 +1945,28 @@ export function reservedTagRefusal(
   );
 }
 
+/**
+ * the source keeps its own tag, a workflow's or definition's tags still
+ * apply to it for grants and search, so this never says the tag is ignored
+ */
+export function stampedTagNotice(
+  tags: Record<string, string> | undefined,
+  source: (w: BehaviorWords) => string,
+  remedy: (w: BehaviorWords) => string = () =>
+    "Use another key for your own value.",
+): WordedText | undefined {
+  if (!tags) return undefined;
+  const [key] = findWriterStampedTagKeys(tags);
+  if (key === undefined) return undefined;
+  return wordedText((w) =>
+    `Tag '${key}' from ${
+      source(w)
+    } is not written to the data: swamp records the ${w.noun} that wrote the data under that key. ${
+      remedy(w)
+    }`
+  );
+}
+
 export function assertNoReservedTags(
   tags: Record<string, string> | undefined,
   source: (w: BehaviorWords) => string,
@@ -1582,21 +1996,25 @@ export interface RunTagSources {
   }>;
 }
 
-export function reservedRunTagRefusal(
+type TagNotice = (
+  tags: Record<string, string> | undefined,
+  source: (w: BehaviorWords) => string,
+  remedy?: (w: BehaviorWords) => string,
+) => WordedText | undefined;
+
+/** one notice per source that has one, in tag precedence order */
+function runTagNotices(
   sources: RunTagSources,
-): WordedText | undefined {
+  notice: TagNotice,
+): WordedText[] {
   const inType = (w: BehaviorWords) =>
     sources.modelType
       ? ` in ${w.noun} type '${sources.modelType.normalized}'`
       : "";
-  const refusals = [
-    () =>
-      reservedTagRefusal(
-        sources.definitionTags,
-        (w) => `the ${w.noun} definition's tags`,
-      ),
-    ...(sources.specs ?? []).map((spec) => () =>
-      reservedTagRefusal(
+  return [
+    notice(sources.definitionTags, (w) => `the ${w.noun} definition's tags`),
+    ...(sources.specs ?? []).map((spec) =>
+      notice(
         spec.tags,
         (w) =>
           `the default tags of ${spec.kind} spec '${spec.specName}'${
@@ -1605,20 +2023,25 @@ export function reservedRunTagRefusal(
         typeAuthorRemedy,
       )
     ),
-    () => reservedTagRefusal(sources.tagOverrides, () => "the workflow's tags"),
-    () => reservedTagRefusal(sources.runtimeTags, () => "--tag"),
-    ...(sources.dataOutputOverrides ?? []).map((override) => () =>
-      reservedTagRefusal(
+    notice(sources.tagOverrides, () => "the workflow's tags"),
+    notice(sources.runtimeTags, () => "--tag"),
+    ...(sources.dataOutputOverrides ?? []).map((override) =>
+      notice(
         override.tags,
         () => `the data output override for spec '${override.specName}'`,
       )
     ),
-  ];
-  for (const refusal of refusals) {
-    const found = refusal();
-    if (found) return found;
-  }
-  return undefined;
+  ].filter((found): found is WordedText => found !== undefined);
+}
+
+export function reservedRunTagRefusal(
+  sources: RunTagSources,
+): WordedText | undefined {
+  return runTagNotices(sources, reservedTagRefusal)[0];
+}
+
+export function stampedRunTagNotices(sources: RunTagSources): WordedText[] {
+  return runTagNotices(sources, stampedTagNotice);
 }
 
 export function outputSpecTags(
@@ -1679,6 +2102,72 @@ function writeTagsGuard(
         `the write overrides of ${kind} spec '${specName}' in ${w.noun} type '${modelType.normalized}'`,
       typeAuthorRemedy,
     );
+  };
+}
+
+/**
+ * a method's resource and file writers warn independently, so they share this
+ * to report each stamped-tag source once per method run
+ */
+export function stampedTagWarningsOnce(
+  onEvent: ((event: MethodExecutionEvent) => void) | undefined,
+): ((event: MethodExecutionEvent) => void) | undefined {
+  if (!onEvent) return undefined;
+  const reported = new Set<string>();
+  return (event) => {
+    if (event.type === "stamped_tag_ignored") {
+      if (reported.has(event.message)) return;
+      reported.add(event.message);
+    }
+    onEvent(event);
+  };
+}
+
+/**
+ * warns once per source, as the run reports each problem source once; each
+ * step builds its own writers, so a workflow-level source warns per step
+ */
+function stampedTagWarner(
+  modelType: ModelType,
+  definitionTags: Record<string, string> | undefined,
+  tagOverrides: Record<string, string> | undefined,
+  runtimeTags: Record<string, string> | undefined,
+  dataOutputOverrides:
+    | Array<{ specName: string; tags?: Record<string, string> }>
+    | undefined,
+  onEvent: ((event: MethodExecutionEvent) => void) | undefined,
+): (
+  kind: "resource" | "file",
+  specName: string,
+  specTags: Record<string, string> | undefined,
+  overrideTags: Record<string, string> | undefined,
+) => void {
+  const warned = new Set<string>();
+  return (kind, specName, specTags, overrideTags) => {
+    if (!onEvent) return;
+    const notices = [
+      ...stampedRunTagNotices({
+        modelType,
+        definitionTags,
+        specs: [{ kind, specName, tags: specTags }],
+        tagOverrides,
+        runtimeTags,
+        dataOutputOverrides: dataOutputOverrides?.filter((o) =>
+          o.specName === specName
+        ),
+      }),
+      stampedTagNotice(
+        overrideTags,
+        (w) =>
+          `the write overrides of ${kind} spec '${specName}' in ${w.noun} type '${modelType.normalized}'`,
+        typeAuthorRemedy,
+      ),
+    ];
+    for (const notice of notices) {
+      if (!notice || warned.has(notice.text)) continue;
+      warned.add(notice.text);
+      onEvent({ type: "stamped_tag_ignored", message: notice.text });
+    }
   };
 }
 
@@ -2083,7 +2572,7 @@ function placeId(keys: readonly (string | number)[]): string {
   return JSON.stringify(keys.map(String));
 }
 
-function placeKeysOf(place: SensitiveFieldPath): (string | number)[] {
+export function placeKeysOf(place: SensitiveFieldPath): (string | number)[] {
   return typeof place === "string" ? place.split(".") : placeKeys(place);
 }
 
@@ -2162,6 +2651,9 @@ async function resolveAtKeys(
   } catch {
     setValueAtKeys(data, keys, resolved);
     return undefined;
+  }
+  if (parsed !== null && typeof parsed === "object") {
+    redactor?.registerSensitiveJson?.(parsed);
   }
   setValueAtKeys(data, keys, parsed);
   return parseStoredVaultReference(value as string);
@@ -2303,7 +2795,10 @@ export function createResourceReader(
       dataName: dataRecord?.name ?? instanceName,
       version: resolvedVersion ?? version,
     };
-    loadGuard.assertLoadable(loadedItem, dataRecord?.size ?? 0);
+    loadGuard.assertLoadable(
+      loadedItem,
+      (dataRecord && logicalSizeOf(dataRecord)) ?? 0,
+    );
 
     // Follow a rename consistently: read and authorize the returned record
     // by its current name and pinned version.
@@ -2314,7 +2809,7 @@ export function createResourceReader(
       resolvedVersion ?? version,
     );
     if (!content || content.length === 0) return null;
-    loadGuard.assertLoadable(loadedItem, content.length);
+    loadGuard.assertParsable(loadedItem, content);
     let parsed: unknown;
     try {
       parsed = JSON.parse(new TextDecoder().decode(content));
@@ -2444,6 +2939,14 @@ export function createFileWriterFactory(
     runtimeTags,
     dataOutputOverrides,
   );
+  const warnStampedTags = stampedTagWarner(
+    modelType,
+    definitionTags,
+    tagOverrides,
+    runtimeTags,
+    dataOutputOverrides,
+    definitionName ? callbacks?.onEvent : undefined,
+  );
 
   const createFileWriter = (
     specName: string,
@@ -2478,13 +2981,17 @@ export function createFileWriterFactory(
         ),
       );
     }
+    const lifecycleRefusal = lifecycleReservedRefusal(modelType, name);
+    if (lifecycleRefusal) throw lifecycleRefusal;
 
     let instanceName = name;
 
     assertWriteTagsUnreserved("file", specName, spec.tags, overrides?.tags);
+    warnStampedTags("file", specName, spec.tags, overrides?.tags);
 
     // tag precedence, lowest to highest: type, definition, spec defaults,
-    // method overrides, specName, workflow, runtime, data output overrides
+    // method overrides, specName, workflow, runtime, data output overrides,
+    // then the writer's own stamps
     const resolvedTags: Record<string, string> = {
       type: "file",
       ...(definitionTags ?? {}),
@@ -2493,11 +3000,6 @@ export function createFileWriterFactory(
     };
 
     resolvedTags["specName"] = specName;
-
-    // the modelName tag lets orphan data be recovered
-    if (definitionName) {
-      resolvedTags["modelName"] = definitionName;
-    }
 
     if (tagOverrides) {
       Object.assign(resolvedTags, tagOverrides);
@@ -2530,6 +3032,10 @@ export function createFileWriterFactory(
     }
 
     resolvedTags[RECORD_KIND_TAG] = "file";
+    // serve authorizes data whose definition is gone under this name
+    if (definitionName) {
+      resolvedTags["modelName"] = definitionName;
+    }
     if (spec.display === false) {
       resolvedTags[SUMMARY_DISPLAY_TAG] = SUMMARY_DISPLAY_HIDDEN;
     }
@@ -2583,13 +3089,9 @@ export function createFileWriterFactory(
     writers.push(writer);
 
     const originalWriteAll = writer.writeAll.bind(writer);
+    const originalWriteStream = writer.writeStream.bind(writer);
     const originalFinalize = writer.finalize.bind(writer);
-
-    // Only wrap the terminal methods (writeAll, finalize) — writeText delegates
-    // to writeAll and writeStream delegates to finalize, so wrapping those too
-    // would record each handle twice.
-    writer.writeAll = async (content: Uint8Array) => {
-      const handle = await originalWriteAll(content);
+    const recorded = (handle: DataHandle): DataHandle => {
       handles.push(handle);
       const receipt = writer.getDeferredReceipt();
       if (receipt) {
@@ -2598,15 +3100,13 @@ export function createFileWriterFactory(
       return handle;
     };
 
-    writer.finalize = async () => {
-      const handle = await originalFinalize();
-      handles.push(handle);
-      const receipt = writer.getDeferredReceipt();
-      if (receipt) {
-        deferredReceipts.push(receipt);
-      }
-      return handle;
-    };
+    // Only the terminal methods are wrapped: writeText delegates to writeAll,
+    // so wrapping it too would record its handle twice.
+    writer.writeAll = async (content: Uint8Array) =>
+      recorded(await originalWriteAll(content));
+    writer.writeStream = async (stream, options) =>
+      recorded(await originalWriteStream(stream, options));
+    writer.finalize = async () => recorded(await originalFinalize());
 
     return writer;
   };

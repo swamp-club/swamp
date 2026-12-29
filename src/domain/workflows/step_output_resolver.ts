@@ -21,7 +21,14 @@ import type { UnifiedDataRepository } from "../data/repositories.ts";
 import { currentDiagnosticTally } from "../diagnostics/diagnostic_phase.ts";
 
 import { isUnreadableContentError } from "../datastore/unreadable_content.ts";
-import { resourceLoadGuardOf } from "../data/resource_load_guard.ts";
+import {
+  parseTooLargeToLoad,
+  resourceLoadGuardOf,
+  ResourceTooLargeToLoadError,
+  type TooLargeToLoad,
+} from "../data/resource_load_guard.ts";
+import { logicalSizeOf } from "../data/log_content_ref.ts";
+import { readSensitiveFieldPlaces } from "../models/data_writer.ts";
 import type {
   StepOutputGroup,
   StepOutputRecord,
@@ -91,12 +98,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function jsonResourceRecords(
-  output: unknown,
-): { ref: StepResourceRef; record: Record<string, unknown> }[] {
+interface JsonResourceRecord {
+  ref: StepResourceRef;
+  record: Record<string, unknown>;
+  tooLargeToLoad?: TooLargeToLoad;
+}
+
+function jsonResourceRecords(output: unknown): JsonResourceRecord[] {
   if (!isRecord(output) || output.type !== "model_method") return [];
   if (!isRecord(output.resources)) return [];
-  const found: { ref: StepResourceRef; record: Record<string, unknown> }[] = [];
+  const found: JsonResourceRecord[] = [];
   for (const instances of Object.values(output.resources)) {
     if (!isRecord(instances)) continue;
     for (const record of Object.values(instances)) {
@@ -131,6 +142,7 @@ function jsonResourceRecords(
           ...(typeof record.size === "number" ? { size: record.size } : {}),
         },
         record,
+        tooLargeToLoad: parseTooLargeToLoad(record.tooLargeToLoad),
       });
     }
   }
@@ -145,8 +157,10 @@ function outputRecordOf(
   ref: StepResourceRef,
   attributes: Record<string, unknown>,
   readerNamespace: string,
+  tooLargeToLoad?: TooLargeToLoad,
 ): StepOutputRecord {
   return {
+    ...(tooLargeToLoad ? { tooLargeToLoad } : {}),
     id: ref.dataId,
     name: ref.name,
     version: ref.version,
@@ -157,27 +171,108 @@ function outputRecordOf(
   };
 }
 
-function ownSources(
-  records: readonly StepOutputRecord[],
-): StepOutputSources | undefined {
-  return records.length > 0 ? [{ path: [], records }] : undefined;
+/**
+ * the accessor adapter validates every source record on a merged read and can
+ * refuse a tagged one, or one whose tag does not parse, even when later records
+ * cover all its keys; only an untagged record is inert
+ */
+function isInertRecord(tags: Record<string, string>): boolean {
+  try {
+    const tag = readSensitiveFieldPlaces(tags);
+    return tag.kind === "none" ||
+      (tag.kind === "paths" && tag.paths.length === 0);
+  } catch {
+    return false;
+  }
+}
+
+// an inert record whose every key a later one defines is dropped from the
+// sources: the merged view takes nothing from it
+export class StepOutputAccumulator {
+  readonly #merged: Record<string, unknown> = {};
+  #records: (StepOutputRecord | undefined)[] = [];
+  #ownedKeys: number[] = [];
+  #inert: boolean[] = [];
+  readonly #ownerOf = new Map<string, number>();
+  #dropped = 0;
+
+  add(record: StepOutputRecord): void {
+    Object.assign(this.#merged, record.attributes);
+    const index = this.#records.length;
+    this.#records.push(record);
+    // a marked record owns no keys yet must reach the read that refuses it
+    this.#inert.push(
+      record.tooLargeToLoad === undefined && isInertRecord(record.tags),
+    );
+    this.#ownedKeys.push(0);
+    for (const key of Object.keys(record.attributes)) {
+      const previous = this.#ownerOf.get(key);
+      this.#ownerOf.set(key, index);
+      this.#ownedKeys[index]++;
+      if (previous === undefined) continue;
+      this.#ownedKeys[previous]--;
+      this.#dropIfSuperseded(previous);
+    }
+    this.#dropIfSuperseded(index);
+    // compacted once half are holes, so the slots stay bounded by the kept;
+    // only between adds, as compacting renumbers the records
+    if (this.#dropped * 2 > this.#records.length) this.#compact();
+  }
+
+  #dropIfSuperseded(index: number): void {
+    if (
+      this.#ownedKeys[index] > 0 || !this.#inert[index] ||
+      this.#records[index] === undefined
+    ) return;
+    this.#records[index] = undefined;
+    this.#dropped++;
+  }
+
+  #compact(): void {
+    const remap = new Map<number, number>();
+    const records: StepOutputRecord[] = [];
+    const owned: number[] = [];
+    const inert: boolean[] = [];
+    this.#records.forEach((record, index) => {
+      if (record === undefined) return;
+      remap.set(index, records.length);
+      records.push(record);
+      owned.push(this.#ownedKeys[index]);
+      inert.push(this.#inert[index]);
+    });
+    for (const [key, owner] of this.#ownerOf) {
+      this.#ownerOf.set(key, remap.get(owner)!);
+    }
+    this.#records = records;
+    this.#ownedKeys = owned;
+    this.#inert = inert;
+    this.#dropped = 0;
+  }
+
+  get outputs(): Record<string, unknown> | undefined {
+    return Object.keys(this.#merged).length > 0 ? this.#merged : undefined;
+  }
+
+  get sources(): StepOutputSources | undefined {
+    const records = this.#records.filter((record) => record !== undefined);
+    return records.length > 0 ? [{ path: [], records }] : undefined;
+  }
 }
 
 export function liveStepOutputs(
   output: unknown,
   readerNamespace = "",
 ): Pick<ResolvedStepOutputs, "outputs" | "sources"> {
-  const attributeSets: Record<string, unknown>[] = [];
-  const records: StepOutputRecord[] = [];
-  for (const { ref, record } of jsonResourceRecords(output)) {
+  const accumulator = new StepOutputAccumulator();
+  for (const { ref, record, tooLargeToLoad } of jsonResourceRecords(output)) {
+    if (tooLargeToLoad) {
+      accumulator.add(outputRecordOf(ref, {}, readerNamespace, tooLargeToLoad));
+      continue;
+    }
     if (!isRecord(record.attributes)) continue;
-    attributeSets.push(record.attributes);
-    records.push(outputRecordOf(ref, record.attributes, readerNamespace));
+    accumulator.add(outputRecordOf(ref, record.attributes, readerNamespace));
   }
-  return {
-    outputs: mergeStepOutputs(attributeSets),
-    sources: ownSources(records),
-  };
+  return { outputs: accumulator.outputs, sources: accumulator.sources };
 }
 
 /**
@@ -254,10 +349,11 @@ export class StepOutputResolver {
       for (const step of job.steps) {
         if (step.status !== "succeeded") continue;
         const resolved = await this.resolveResources(step.output);
-        if (!resolved.outputs) continue;
+        // a step whose only records are marked has sources and no outputs
+        if (!resolved.outputs && !resolved.sources) continue;
         // An own key: a step may be named __proto__.
         Object.defineProperty(outputs, step.stepName, {
-          value: resolved.outputs,
+          value: resolved.outputs ?? {},
           writable: true,
           enumerable: true,
           configurable: true,
@@ -282,8 +378,7 @@ export class StepOutputResolver {
     output: unknown,
   ): Promise<ResolvedStepOutputs> {
     const attributesByDataId: Record<string, Record<string, unknown>> = {};
-    const attributeSets: Record<string, unknown>[] = [];
-    const records: StepOutputRecord[] = [];
+    const accumulator = new StepOutputAccumulator();
     for (const ref of stepResourceRefs(output)) {
       this.signal?.throwIfAborted();
       if (this.canRead && !(await this.canRead(ref))) continue;
@@ -296,17 +391,25 @@ export class StepOutputResolver {
         // its code; other unreadable data contributes nothing, like missing
         // data
         if (isUnreadableContentError(error)) throw error;
+        if (error instanceof ResourceTooLargeToLoadError) {
+          const tooLargeToLoad = { bytes: error.bytes, reason: error.reason };
+          accumulator.add(
+            outputRecordOf(ref, {}, this.namespace, tooLargeToLoad),
+          );
+        }
         continue;
       }
       if (!attributes) continue;
-      attributeSets.push(attributes);
-      records.push(outputRecordOf(ref, attributes, this.namespace));
+      currentDiagnosticTally().measureSync(
+        "assemble",
+        () => accumulator.add(outputRecordOf(ref, attributes, this.namespace)),
+      );
       if (ref.dataId) attributesByDataId[ref.dataId] = attributes;
     }
     return currentDiagnosticTally().measureSync("assemble", () => ({
-      outputs: mergeStepOutputs(attributeSets),
+      outputs: accumulator.outputs,
       attributesByDataId,
-      sources: ownSources(records),
+      sources: accumulator.sources,
     }));
   }
 }
@@ -327,7 +430,8 @@ export function createDataRepositoryAttributeReader(
       dataName: ref.name,
       version: ref.version,
     };
-    loadGuard.assertLoadable(item, ref.size ?? 0);
+    const sizeRefusal = loadGuard.refusalFor(item, logicalSizeOf(ref) ?? 0);
+    if (sizeRefusal) throw sizeRefusal;
     let content: Uint8Array | null;
     try {
       content = await tally.measure("content_read", () =>
@@ -347,7 +451,8 @@ export function createDataRepositoryAttributeReader(
     }
     tally.add("reads_succeeded");
     tally.add("content_bytes", content.length);
-    loadGuard.assertLoadable(item, content.length);
+    const lengthRefusal = loadGuard.parseRefusalFor(item, content);
+    if (lengthRefusal) throw lengthRefusal;
     let parsed: unknown;
     try {
       parsed = tally.measureSync(

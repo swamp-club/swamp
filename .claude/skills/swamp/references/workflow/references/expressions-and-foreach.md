@@ -196,6 +196,11 @@ through `task.inputs`. See
 [nested-workflows.md § When to Use Nested Workflows](nested-workflows.md#when-to-use-nested-workflows)
 for the full pattern.
 
+To iterate data combined from several behaviors (tickets per owning team,
+instances per VPC owner), compute the list in a behavior method and iterate its
+output; don't join inside `forEach.in` or a step input. See
+[joins.md](../../data/references/joins.md).
+
 ### forEach with Guards
 
 Guard expressions can reference `self.*`, so each forEach iteration evaluates
@@ -332,7 +337,10 @@ through with `literal()`:
 `${{ inputs.env }} alert on ${{ literal('{{host.name}}') }}`. `literal()` also
 carries vendor text that looks like a swamp expression, such as GitHub Actions
 `${{ literal('${{ inputs.version }}') }}`, through a step's `inputs` unchanged
-and without warnings.
+and without warnings. A `${{` built from `literal()` or any CEL string, such as
+`${{ literal('${{') }} inputs.version }}`, also reaches the method as text: it
+is never joined into an expression, even where the workflow writes the same
+expression elsewhere.
 
 ### Environment Variables
 
@@ -360,6 +368,32 @@ execution time** — not in workflow-level fields like `description`.
 
 The flat `workflowRunId` variable is also available (equivalent to `run.id`) for
 backward compatibility with `data.query()` predicates.
+
+`run.startedAt` is one instant for the whole run, while `now()` is read by each
+step as it runs (and again on `--last-evaluated` replays). Use
+`timestamp(run.startedAt)` when steps must agree on a date, `now()` for a
+rolling window in a scheduled run:
+
+```yaml
+inputs:
+  since: ${{ (now() - duration('72h')).format('%Y-%m-%d') }}
+  runDay: ${{ timestamp(run.startedAt).format('%F') }}
+```
+
+A schedule's `trigger.inputs` can read the clock too, resolved at each fire and
+recorded as the run's input; other `trigger.inputs` expressions on a scheduled
+run stay as written (only webhook fires resolve them):
+
+```yaml
+trigger:
+  schedule: "0 6 * * *"
+  inputs:
+    since: "${{ (now() - duration('24h')).format('%F') }}"
+```
+
+`format` takes strftime directives (`%Y %m %d %H %M %S %L %j %a %b %z %F %T %%`)
+and an optional zone, defaulting to UTC; see
+[expressions.md](../../behavior/references/expressions.md#current-time).
 
 Use `run.id` to prevent data collisions when the same workflow runs
 concurrently:
@@ -414,6 +448,37 @@ start. The rest of the workflow reads extracted values as normal inputs
 credentials, and headers ending in `-token` or `-secret`) are redacted before
 the payload is exposed to workflow expressions. Redacted headers are omitted
 entirely, so a workflow referencing one will fail on the missing field.
+
+## Signal Payload Context
+
+For a run a signal starts through `trigger.signal` (only under `swamp serve`),
+the `signal` namespace exposes the signal. It is available **only inside
+`trigger.signal.inputs`**, which maps it onto named inputs before the inputs are
+validated.
+
+| Variable         | Type   | Description                                     |
+| ---------------- | ------ | ----------------------------------------------- |
+| `signal.payload` | object | The signal's JSON payload                       |
+| `signal.key`     | string | The trigger key                                 |
+| `signal.scope`   | string | The scope sent with the signal, when it has one |
+
+```yaml
+trigger:
+  signal:
+    key: change-approved
+    scope: change
+    inputs:
+      approvedBy: "${{ signal.payload.approvedBy }}"
+```
+
+The scope input (`change` here) takes the signal's scope itself; do not map it.
+A payload that lacks a mapped field is refused `invalid_payload` and no run
+starts, so guard optional fields with `has()` as for webhooks. A signal held for
+a busy run must map too: it starts the next run if that run never takes it, at
+once when serve ends that run. When a local command ends it, the held signal
+waits for serve's sweep (up to 10 minutes) or the item's next signal, and with
+`--continuation-sweep-interval 0` for the next signal only. Payload values are
+data, never evaluated as expressions.
 
 ## Data Artifact Tracking
 

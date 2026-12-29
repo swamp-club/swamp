@@ -20,13 +20,25 @@
 import type { Data } from "./data.ts";
 import type { UnifiedDataRepository } from "./repositories.ts";
 import type { DefinitionRepository } from "../definitions/repositories.ts";
-import { isIntegrationModelType } from "../models/control_plane_types.ts";
+import {
+  isIntegrationModelType,
+  isPolicyReleaseModelType,
+  POLICY_RELEASE_SERVE_ONLY,
+} from "../models/control_plane_types.ts";
 import type { ModelType } from "../models/model_type.ts";
+import {
+  isLifecycleReservedName,
+  lifecycleNameRefusal,
+  typeReservesLifecycleName,
+} from "../models/lifecycle.ts";
 import {
   findDefinitionByIdGlobal,
   findDefinitionByIdOrName,
+  findTypedDefinitionById,
+  findTypedDefinitionByIdOrName,
 } from "../models/model_lookup.ts";
 import { wordedError, wordedText } from "../behavior_wording.ts";
+import { ContentRefPins, PinnedResultError } from "./content_ref_pins.ts";
 
 export interface DeleteResult {
   modelType: string;
@@ -80,20 +92,41 @@ function matchesFilter(
   }
 }
 
-export interface ModelRefOptions {
+export interface DeleteOptions {
+  /** deletes a result a surviving log still shows; that log then reads as gone */
+  force?: boolean;
+}
+
+export interface ModelRefOptions extends DeleteOptions {
   byId?: boolean;
   /**
    * ids are not guaranteed unique, so with byId only a model with this name and
    * the id matches
    */
   expectedName?: string;
+  /** confines the lookup to this type, judged on the type the file declares */
+  modelType?: ModelType;
 }
 
-function lookupModel(
+export function lookupModel(
   definitionRepo: DefinitionRepository,
   modelRef: string,
   options: ModelRefOptions,
 ) {
+  if (options.modelType) {
+    return options.byId
+      ? findTypedDefinitionById(
+        definitionRepo,
+        options.modelType,
+        modelRef,
+        options.expectedName,
+      )
+      : findTypedDefinitionByIdOrName(
+        definitionRepo,
+        options.modelType,
+        modelRef,
+      );
+  }
   return options.byId
     ? findDefinitionByIdGlobal(definitionRepo, modelRef, options.expectedName)
     : findDefinitionByIdOrName(definitionRepo, modelRef);
@@ -106,6 +139,9 @@ function refuseIntegrationRecord(modelType: ModelType): void {
     throw new Error(
       "An integration's record can't be deleted, because its id must stay reserved: tokens issued to it would come back to life. To stop it being used, revoke it with swamp access integration revoke",
     );
+  }
+  if (isPolicyReleaseModelType(modelType.normalized)) {
+    throw new Error(POLICY_RELEASE_SERVE_ONLY);
   }
 }
 
@@ -137,26 +173,24 @@ export class DataDeleteService {
     }
     const { definition, type: modelType } = lookup;
     refuseIntegrationRecord(modelType);
-
-    const versions = await this.dataRepo.listVersions(
-      modelType,
-      definition.id,
-      dataName,
-    );
-    if (versions.length === 0) {
-      throw wordedError(
-        wordedText((w) =>
-          `No data named "${dataName}" exists for ${w.noun} ${definition.name}`
-        ),
-      );
+    if (await typeReservesLifecycleName(modelType, dataName)) {
+      throw lifecycleNameRefusal(dataName, modelType);
     }
 
-    if (version !== undefined && !versions.includes(version)) {
-      const sorted = [...versions].sort((a, b) => a - b);
-      throw new Error(
-        `Version ${version} does not exist for "${dataName}" (available versions: ${
-          sorted.join(", ")
-        })`,
+    const versions = await this.deletableVersions(
+      modelType,
+      definition,
+      dataName,
+      version,
+    );
+
+    if (!options.force) {
+      await this.refusePinned(
+        new ContentRefPins(this.dataRepo),
+        modelType,
+        definition.id,
+        dataName,
+        version !== undefined ? [version] : versions,
       );
     }
 
@@ -175,7 +209,7 @@ export class DataDeleteService {
   async previewDelete(
     modelRef: string,
     dataName: string,
-    options: ModelRefOptions = {},
+    options: ModelRefOptions & { version?: number } = {},
   ): Promise<DeletePreview> {
     const lookup = await lookupModel(
       this.definitionRepo,
@@ -189,19 +223,16 @@ export class DataDeleteService {
     }
     const { definition, type: modelType } = lookup;
     refuseIntegrationRecord(modelType);
-
-    const versions = await this.dataRepo.listVersions(
-      modelType,
-      definition.id,
-      dataName,
-    );
-    if (versions.length === 0) {
-      throw wordedError(
-        wordedText((w) =>
-          `No data named "${dataName}" exists for ${w.noun} ${definition.name}`
-        ),
-      );
+    if (await typeReservesLifecycleName(modelType, dataName)) {
+      throw lifecycleNameRefusal(dataName, modelType);
     }
+
+    const versions = await this.deletableVersions(
+      modelType,
+      definition,
+      dataName,
+      options.version,
+    );
 
     return {
       modelType: modelType.normalized,
@@ -212,14 +243,65 @@ export class DataDeleteService {
     };
   }
 
+  /** the name's versions on disk; refuses a version neither there nor stray */
+  private async deletableVersions(
+    modelType: ModelType,
+    definition: { id: string; name: string },
+    dataName: string,
+    version: number | undefined,
+  ): Promise<number[]> {
+    const versions = await this.dataRepo.listVersions(
+      modelType,
+      definition.id,
+      dataName,
+    );
+    if (version !== undefined && !versions.includes(version)) {
+      const stray = await this.dataRepo.isStrayVersion?.(
+        modelType,
+        definition.id,
+        dataName,
+        version,
+      );
+      if (stray === true) return versions;
+    }
+    if (versions.length === 0) {
+      throw wordedError(
+        wordedText((w) =>
+          `No data named "${dataName}" exists for ${w.noun} ${definition.name}`
+        ),
+      );
+    }
+    if (version !== undefined && !versions.includes(version)) {
+      const sorted = [...versions].sort((a, b) => a - b);
+      throw new Error(
+        `Version ${version} does not exist for "${dataName}" (available versions: ${
+          sorted.join(", ")
+        })`,
+      );
+    }
+    return versions;
+  }
+
+  private async refusePinned(
+    pins: ContentRefPins,
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    versions: readonly number[],
+  ): Promise<void> {
+    const pinned = await pins.pinnedVersions(type, modelId, dataName, versions);
+    const oldest = [...pinned].sort(([a], [b]) => a - b)[0];
+    if (oldest !== undefined) {
+      throw new PinnedResultError(dataName, oldest[0], oldest[1]);
+    }
+  }
+
   async batchDelete(
     modelRef: string,
     filter: BatchDeleteFilter,
+    options: ModelRefOptions = {},
   ): Promise<BatchDeleteResult> {
-    const lookup = await findDefinitionByIdOrName(
-      this.definitionRepo,
-      modelRef,
-    );
+    const lookup = await lookupModel(this.definitionRepo, modelRef, options);
     if (!lookup) {
       throw wordedError(
         wordedText((w) => `${w.Noun} not found: ${modelRef}`),
@@ -232,7 +314,14 @@ export class DataDeleteService {
       modelType,
       definition.id,
     );
-    const matching = allData.filter((d) => matchesFilter(d, filter));
+    // a lifecycle's own records are left out of a batch
+    const keepsLifecycle =
+      allData.some((d) => isLifecycleReservedName(d.name)) &&
+      await typeReservesLifecycleName(modelType, "_lifecycle");
+    const matching = allData.filter((d) =>
+      matchesFilter(d, filter) &&
+      !(keepsLifecycle && isLifecycleReservedName(d.name))
+    );
 
     if (matching.length === 0) {
       const desc = filter.kind === "prefix"
@@ -249,14 +338,36 @@ export class DataDeleteService {
     const failed: Array<{ dataName: string; error: string }> = [];
     let totalVersionsDeleted = 0;
 
-    for (const data of matching) {
+    const pins = new ContentRefPins(this.dataRepo);
+    // logs first, so a result whose log goes in the same batch goes too
+    const ordered = options.force ? matching : await pins.logsFirst(
+      modelType,
+      definition.id,
+      matching,
+      (d) => d.name,
+    );
+    for (const data of ordered) {
       try {
         const versions = await this.dataRepo.listVersions(
           modelType,
           definition.id,
           data.name,
         );
+        if (!options.force) {
+          await this.refusePinned(
+            pins,
+            modelType,
+            definition.id,
+            data.name,
+            versions,
+          );
+        }
         await this.dataRepo.delete(modelType, definition.id, data.name);
+        if (!options.force) {
+          for (const version of versions) {
+            await pins.release(modelType, definition.id, data.name, version);
+          }
+        }
         deleted.push({
           dataName: data.name,
           versionsDeleted: versions.length,
@@ -284,11 +395,9 @@ export class DataDeleteService {
   async batchPreviewDelete(
     modelRef: string,
     filter: BatchDeleteFilter,
+    options: ModelRefOptions = {},
   ): Promise<BatchDeletePreview> {
-    const lookup = await findDefinitionByIdOrName(
-      this.definitionRepo,
-      modelRef,
-    );
+    const lookup = await lookupModel(this.definitionRepo, modelRef, options);
     if (!lookup) {
       throw wordedError(
         wordedText((w) => `${w.Noun} not found: ${modelRef}`),
@@ -301,7 +410,13 @@ export class DataDeleteService {
       modelType,
       definition.id,
     );
-    const matching = allData.filter((d) => matchesFilter(d, filter));
+    const keepsLifecycle =
+      allData.some((d) => isLifecycleReservedName(d.name)) &&
+      await typeReservesLifecycleName(modelType, "_lifecycle");
+    const matching = allData.filter((d) =>
+      matchesFilter(d, filter) &&
+      !(keepsLifecycle && isLifecycleReservedName(d.name))
+    );
 
     if (matching.length === 0) {
       const desc = filter.kind === "prefix"

@@ -49,9 +49,9 @@ export interface ConfigPollerOptions {
   /**
    * Runs when the lockfile changes, and again while its result is pending.
    * A failed result's errors are logged by the poller, so the reloader
-   * should not log them itself.
+   * should not log them itself. The signal aborts when the poller stops.
    */
-  extensionReloader: () => Promise<ExtensionReloadResult>;
+  extensionReloader: (signal: AbortSignal) => Promise<ExtensionReloadResult>;
   lockfileHash: () => Promise<string | null>;
   baselineLockfileHash?: string | null;
   pollIntervalMs?: number;
@@ -62,7 +62,9 @@ export class ConfigPoller {
   readonly #syncService?: DatastoreSyncService;
   readonly #syncGate?: SyncGate;
   readonly #catalogInvalidate: () => void;
-  readonly #extensionReloader: () => Promise<ExtensionReloadResult>;
+  readonly #extensionReloader: (
+    signal: AbortSignal,
+  ) => Promise<ExtensionReloadResult>;
   readonly #lockfileHash: () => Promise<string | null>;
   #pollIntervalMs: number;
   readonly #namespace?: string;
@@ -237,7 +239,9 @@ export class ConfigPoller {
     let status: ExtensionReloadStatus;
     let errors: readonly string[];
     try {
-      ({ status, errors } = await this.#extensionReloader());
+      ({ status, errors } = await this.#extensionReloader(
+        this.#stopController.signal,
+      ));
     } catch (error) {
       status = "failed";
       errors = [error instanceof Error ? error.message : String(error)];

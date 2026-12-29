@@ -22,6 +22,7 @@ import {
   auditEnabled,
   auditStatus,
   classifyAuditError,
+  mergeAuditHistory,
 } from "./audit_state.ts";
 
 Deno.test("classifyAuditError: maps serve's codes", () => {
@@ -74,4 +75,44 @@ Deno.test("auditEnabled: only a disabled log reads as off", () => {
   assertEquals(auditEnabled("disabled"), false);
   assertEquals(auditEnabled("connecting"), true);
   assertEquals(auditEnabled("denied"), true);
+});
+
+const at = (id: string, second: number) => ({
+  id,
+  timestamp: new Date(Date.UTC(2026, 11, 17, 12, 0, second)).toISOString(),
+});
+
+Deno.test("mergeAuditHistory: keeps live events the history reply does not hold yet", () => {
+  const history = [at("a", 1), at("b", 2)];
+  const live = [at("b", 2), at("c", 3), at("d", 4)];
+
+  assertEquals(
+    mergeAuditHistory(history, live, 100).map((e) => e.id),
+    ["a", "b", "c", "d"],
+  );
+});
+
+Deno.test("mergeAuditHistory: orders by timestamp when a live event is older than the history", () => {
+  assertEquals(
+    mergeAuditHistory([at("b", 2), at("c", 3)], [at("a", 1)], 100).map((e) =>
+      e.id
+    ),
+    ["a", "b", "c"],
+  );
+});
+
+Deno.test("mergeAuditHistory: keeps the newest maxEvents", () => {
+  const history = [at("a", 1), at("b", 2), at("c", 3)];
+
+  assertEquals(
+    mergeAuditHistory(history, [at("d", 4)], 2).map((e) => e.id),
+    ["c", "d"],
+  );
+});
+
+Deno.test("mergeAuditHistory: with nothing shown it is the history", () => {
+  assertEquals(
+    mergeAuditHistory([at("a", 1), at("b", 2)], [], 100).map((e) => e.id),
+    ["a", "b"],
+  );
 });

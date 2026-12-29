@@ -26,7 +26,10 @@ import {
   type ExtensionPushPrepareDeps,
   type ExtensionPushPrepareInput,
 } from "./push.ts";
-import type { ExtensionManifest } from "../../domain/extensions/extension_manifest.ts";
+import {
+  type ExtensionManifest,
+  parseExtensionManifest,
+} from "../../domain/extensions/extension_manifest.ts";
 import { resolveExtensionFile } from "../../domain/extensions/extension_file_resolver.ts";
 import { emptyArchiveIndex } from "./extension_tree_index_test_helpers.ts";
 
@@ -46,6 +49,8 @@ function makeManifest(
     datastores: [],
     reports: [],
     webhooks: [],
+    auditSinks: [],
+    eventSources: [],
     skills: [],
     apps: [],
     include: [],
@@ -80,6 +85,8 @@ function makePrepareDeps(
         datastores: [],
         reports: [],
         webhooks: [],
+        auditSinks: [],
+        eventSources: [],
         skills: [],
       }),
     analyzeExtensionSafety: () => Promise.resolve({ errors: [], warnings: [] }),
@@ -172,9 +179,15 @@ Deno.test(
         allReportFiles: [],
         reportEntryPoints: [],
         webhooksDir: join(src, "webhooks"),
+        auditSinksDir: join(src, "auditSinks"),
+        eventSourcesDir: join(src, "eventSources"),
         appsDir: src,
         allWebhookFiles: [],
+        allAuditSinkFiles: [],
+        allEventSourceFiles: [],
         webhookEntryPoints: [],
+        auditSinkEntryPoints: [],
+        eventSourceEntryPoints: [],
         workflowFiles: [],
         skillDirs: [],
         allSkillFiles: [],
@@ -281,9 +294,15 @@ Deno.test(
         allReportFiles: [],
         reportEntryPoints: [],
         webhooksDir: extDir,
+        auditSinksDir: extDir,
+        eventSourcesDir: extDir,
         appsDir: extDir,
         allWebhookFiles: [],
+        allAuditSinkFiles: [],
+        allEventSourceFiles: [],
         webhookEntryPoints: [],
+        auditSinkEntryPoints: [],
+        eventSourceEntryPoints: [],
         workflowFiles: [],
         skillDirs: [],
         allSkillFiles: [],
@@ -319,9 +338,9 @@ Deno.test(
       assertEquals(onWire.additionalFiles, ["README.md"]);
 
       const entrypoints = collectEntrypoints(extRoot, extRoot, manifest);
-      assertEquals(entrypoints, [join(extRoot, "models", "echo.ts")]);
+      assertEquals(entrypoints, ["models/echo.ts"]);
       for (const ep of entrypoints) {
-        await Deno.stat(ep);
+        await Deno.stat(join(extRoot, ...ep.split("/")));
       }
     } finally {
       await Deno.remove(src, { recursive: true });
@@ -378,9 +397,15 @@ Deno.test(
         allReportFiles: [],
         reportEntryPoints: [],
         webhooksDir: extDir,
+        auditSinksDir: extDir,
+        eventSourcesDir: extDir,
         appsDir: extDir,
         allWebhookFiles: [],
+        allAuditSinkFiles: [],
+        allEventSourceFiles: [],
         webhookEntryPoints: [],
+        auditSinkEntryPoints: [],
+        eventSourceEntryPoints: [],
         workflowFiles: [],
         skillDirs: [{ name: "my-skill", absolutePath: skillDir }],
         allSkillFiles: [
@@ -466,9 +491,15 @@ Deno.test(
         allReportFiles: [],
         reportEntryPoints: [],
         webhooksDir: join(src, "webhooks"),
+        auditSinksDir: join(src, "auditSinks"),
+        eventSourcesDir: join(src, "eventSources"),
         appsDir: src,
         allWebhookFiles: [],
+        allAuditSinkFiles: [],
+        allEventSourceFiles: [],
         webhookEntryPoints: [],
+        auditSinkEntryPoints: [],
+        eventSourceEntryPoints: [],
         workflowFiles: [],
         skillDirs: [],
         allSkillFiles: [],
@@ -523,7 +554,22 @@ Deno.test(
         recursive: true,
       });
       const wfPath = join(extDir, "extensions", "workflows", "deploy.yaml");
-      await Deno.writeTextFile(wfPath, "name: deploy\njobs: {}");
+      await Deno.writeTextFile(
+        wfPath,
+        [
+          `id: ${crypto.randomUUID()}`,
+          "name: deploy",
+          "jobs:",
+          "  - name: main",
+          "    steps:",
+          "      - name: echo",
+          "        task:",
+          "          type: model_method",
+          "          modelIdOrName: echo",
+          "          methodName: run",
+          "",
+        ].join("\n"),
+      );
 
       const wfRealPath = await Deno.realPath(wfPath);
 
@@ -552,9 +598,15 @@ Deno.test(
         allReportFiles: [],
         reportEntryPoints: [],
         webhooksDir: extDir,
+        auditSinksDir: extDir,
+        eventSourcesDir: extDir,
         appsDir: extDir,
         allWebhookFiles: [],
+        allAuditSinkFiles: [],
+        allEventSourceFiles: [],
         webhookEntryPoints: [],
+        auditSinkEntryPoints: [],
+        eventSourceEntryPoints: [],
         workflowFiles: [{ sourcePath: wfRealPath, archiveName: "deploy.yaml" }],
         skillDirs: [],
         allSkillFiles: [],
@@ -638,9 +690,15 @@ Deno.test(
         allReportFiles: [],
         reportEntryPoints: [],
         webhooksDir: extDir,
+        auditSinksDir: extDir,
+        eventSourcesDir: extDir,
         appsDir: extDir,
         allWebhookFiles: [],
+        allAuditSinkFiles: [],
+        allEventSourceFiles: [],
         webhookEntryPoints: [],
+        auditSinkEntryPoints: [],
+        eventSourceEntryPoints: [],
         workflowFiles: [],
         skillDirs: [],
         allSkillFiles: [],
@@ -670,10 +728,8 @@ Deno.test(
       // the scorer prefixes every entry with its kind directory, as the
       // registry does, so it analyses the file where the archive put it
       const entrypoints = collectEntrypoints(extRoot, extRoot, manifest);
-      assertEquals(entrypoints, [
-        join(extRoot, "models", "models", "project.ts"),
-      ]);
-      await Deno.stat(entrypoints[0]);
+      assertEquals(entrypoints, ["models/models/project.ts"]);
+      await Deno.stat(join(extRoot, ...entrypoints[0].split("/")));
     } finally {
       await Deno.remove(src, { recursive: true }).catch(() => {});
       await Deno.remove(dst, { recursive: true }).catch(() => {});
@@ -733,9 +789,15 @@ Deno.test(
         allReportFiles: [],
         reportEntryPoints: [],
         webhooksDir: join(src, "webhooks"),
+        auditSinksDir: join(src, "auditSinks"),
+        eventSourcesDir: join(src, "eventSources"),
         appsDir: src,
         allWebhookFiles: [],
+        allAuditSinkFiles: [],
+        allEventSourceFiles: [],
         webhookEntryPoints: [],
+        auditSinkEntryPoints: [],
+        eventSourceEntryPoints: [],
         workflowFiles: [],
         skillDirs: [],
         allSkillFiles: [],
@@ -840,9 +902,15 @@ Deno.test(
         allReportFiles: [],
         reportEntryPoints: [],
         webhooksDir: join(src, "webhooks"),
+        auditSinksDir: join(src, "auditSinks"),
+        eventSourcesDir: join(src, "eventSources"),
         appsDir: src,
         allWebhookFiles: [],
+        allAuditSinkFiles: [],
+        allEventSourceFiles: [],
         webhookEntryPoints: [],
+        auditSinkEntryPoints: [],
+        eventSourceEntryPoints: [],
         workflowFiles: [],
         skillDirs: [],
         allSkillFiles: [],
@@ -865,6 +933,81 @@ Deno.test(
       );
     } finally {
       await Deno.remove(src, { recursive: true });
+    }
+  },
+);
+
+Deno.test(
+  "round-trip: a manifest's shares reach the pushed manifest.yaml unchanged",
+  async () => {
+    const src = await Deno.makeTempDir({ prefix: "rt-src-" });
+    const dst = await Deno.makeTempDir({ prefix: "rt-dst-" });
+    try {
+      const modelsDir = join(src, "extensions", "models");
+      await Deno.mkdir(modelsDir, { recursive: true });
+      await Deno.writeTextFile(
+        join(modelsDir, "echo.ts"),
+        'export const model = { type: "@t/e", version: "1.0.0" };',
+      );
+      const shares = [{
+        name: "sbom",
+        collect: {
+          type: "@testuser/roundtrip",
+          method: "collect",
+          resource: "sbom",
+        },
+        maxBytes: 4096,
+      }];
+      const base: Omit<ExtensionPushPrepareInput, "sourcePlan"> = {
+        manifest: makeManifest({ shares }),
+        bareImports: [],
+        graphDependencies: { packageVersions: {}, unaudited: [] },
+        repoDir: src,
+        manifestDir: src,
+        modelsDir,
+        allModelFiles: [join(modelsDir, "echo.ts")],
+        modelEntryPoints: [join(modelsDir, "echo.ts")],
+        vaultsDir: join(src, "vaults"),
+        allVaultFiles: [],
+        vaultEntryPoints: [],
+        datastoresDir: join(src, "datastores"),
+        allDatastoreFiles: [],
+        datastoreEntryPoints: [],
+        reportsDir: join(src, "reports"),
+        allReportFiles: [],
+        reportEntryPoints: [],
+        webhooksDir: join(src, "webhooks"),
+        auditSinksDir: join(src, "auditSinks"),
+        eventSourcesDir: join(src, "eventSources"),
+        appsDir: src,
+        allWebhookFiles: [],
+        allAuditSinkFiles: [],
+        allEventSourceFiles: [],
+        webhookEntryPoints: [],
+        auditSinkEntryPoints: [],
+        eventSourceEntryPoints: [],
+        workflowFiles: [],
+        skillDirs: [],
+        allSkillFiles: [],
+        includeFilePaths: [],
+        additionalFilePaths: [],
+        binaryFilePaths: [],
+        dryRun: true,
+        registryChecks: "skip",
+      };
+      const prepared = await extensionPushPrepare(
+        createLibSwampContext(),
+        makePrepareDeps(),
+        { ...base, sourcePlan: kindDirectorySourcePlan(base) },
+      );
+      await untarArchiveTo(prepared.archiveBytes, dst);
+      const pushed = parseExtensionManifest(
+        await Deno.readTextFile(join(dst, "extension", "manifest.yaml")),
+      );
+      assertEquals(pushed.shares, shares);
+    } finally {
+      await Deno.remove(src, { recursive: true });
+      await Deno.remove(dst, { recursive: true });
     }
   },
 );

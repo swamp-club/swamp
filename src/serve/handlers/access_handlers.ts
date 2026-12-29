@@ -48,6 +48,7 @@ import type {
   AccessTokenRevealPayload,
   AccessTokenRevokePayload,
   AccessTokenRotatePayload,
+  AccessVerdict,
   RunVaultAccessReport,
 } from "../protocol.ts";
 import {
@@ -92,7 +93,10 @@ import {
   ACTION_LIST,
   ActionSchema,
 } from "../../domain/access/action.ts";
-import { explainedForAction } from "../../domain/access/access_resources.ts";
+import {
+  explainedForAction,
+  TOKEN_LIST_RESOURCE,
+} from "../../domain/access/access_resources.ts";
 import type { GrantBasedAccessDecisionService } from "../../domain/access/grant_based_access_decision_service.ts";
 import { decideRunVaultAccess } from "../run_vault_access_policy.ts";
 import {
@@ -104,9 +108,11 @@ import {
   type ResourceKind,
 } from "../../domain/access/resource_selector.ts";
 import type {
+  AccessDecision,
   AccessPrincipal,
   AccessResource,
 } from "../../domain/access/access_decision_service.ts";
+import { adminFallbackDecision } from "../../domain/access/access_decision_service.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
 import { TOKEN_SECRETS_VAULT_NAME } from "../../domain/vaults/control_plane_vault_provider.ts";
 import { LockTimeoutError } from "../../domain/datastore/distributed_lock.ts";
@@ -117,6 +123,7 @@ import {
 import {
   authorizeOrReject,
   type ConnectionContext,
+  getConnectionAgent,
   getConnectionClient,
   getConnectionCollectives,
   getConnectionDelegation,
@@ -552,6 +559,7 @@ export async function handleAccessCheck(
       // another subject is explained as direct: a request cannot name a client
       client: isSelfCheck ? getConnectionClient(socket) : undefined,
       delegation: isSelfCheck ? getConnectionDelegation(socket) : undefined,
+      agent: isSelfCheck ? getConnectionAgent(socket) : undefined,
     };
     const decisions = service.explain(
       targetAccessPrincipal,
@@ -592,6 +600,20 @@ export async function handleAccessCheck(
   }
 }
 
+/** as the CLI reads them: the first decides, unless a condition is still open */
+export function verdictOf(decisions: readonly AccessDecision[]): AccessVerdict {
+  const first = decisions[0];
+  if (first === undefined || first.effect === "deny") return "no";
+  const open = first.dependsOn !== undefined ||
+    decisions.some((d) => d.effect === "deny" && d.dependsOn !== undefined);
+  return open ? "depends" : "yes";
+}
+
+function strictest(verdicts: readonly AccessVerdict[]): AccessVerdict {
+  if (verdicts.includes("no")) return "no";
+  return verdicts.includes("depends") ? "depends" : "yes";
+}
+
 export async function handleAccessCanI(
   socket: WebSocket,
   ctx: ConnectionContext,
@@ -629,7 +651,18 @@ export async function handleAccessCanI(
       groups,
       client: getConnectionClient(socket),
       delegation: getConnectionDelegation(socket),
+      agent: undefined,
     };
+    const agent = getConnectionAgent(socket);
+    if (agent !== undefined && !(payload.action && payload.resource)) {
+      sendError(
+        socket,
+        requestId,
+        "invalid_request",
+        "An agent asks about one action on one resource; it is never given a list of grants",
+      );
+      return;
+    }
     const principalStr = principalToString(principal);
 
     if (payload.action && payload.resource) {
@@ -656,11 +689,39 @@ export async function handleAccessCanI(
         resource.pattern,
         fields,
       );
+      const asked = explainedForAction(explained, actionResult.data);
       const decisions = service.explain(
         accessPrincipal,
         actionResult.data,
-        explainedForAction(explained, actionResult.data),
+        asked,
       );
+      if (agent !== undefined) {
+        const second = service.alsoHeldTo(agent);
+        const people = [
+          decisions,
+          ...(second
+            ? [service.explain(second, actionResult.data, asked)]
+            : []),
+        ];
+        const callerMay = strictest(people.map(verdictOf));
+        const own = service.explain(
+          { ...accessPrincipal, agent },
+          actionResult.data,
+          asked,
+        );
+        send(socket, {
+          type: "access.can-i",
+          id: requestId,
+          payload: {
+            action: actionResult.data,
+            resource: payload.resource,
+            ...(payload.method ? { method: payload.method } : {}),
+            callerMay,
+            agentMay: strictest([callerMay, verdictOf(own)]),
+          },
+        });
+        return;
+      }
       const runVaultAccess = runVaultAccessReport(
         service,
         accessPrincipal,
@@ -684,6 +745,7 @@ export async function handleAccessCanI(
             ...(d.condition ? { condition: d.condition } : {}),
             ...(d.impliedBy ? { impliedBy: d.impliedBy } : {}),
             ...(d.dependsOn ? { dependsOn: d.dependsOn } : {}),
+            ...(d.adminFallback ? { adminFallback: d.adminFallback } : {}),
           })),
           approveRequiresExplicitGrant: !service.runImpliesApprove,
           signalRequiresExplicitGrant: !service.runImpliesSignal,
@@ -730,6 +792,9 @@ export async function handleAccessCanI(
               ...(impliedBy ? { impliedBy } : {}),
             }))
           ),
+          ...(adminFallbackDecision(service, accessPrincipal)
+            ? { adminFallback: true }
+            : {}),
         },
       });
     }
@@ -1208,11 +1273,14 @@ export async function handleAccessTokenList(
   principal: Principal | null,
 ): Promise<void> {
   if (
-    !authorizeOrReject(socket, requestId, principal, "admin", {
-      kind: "access",
-      name: "*",
-      fields: {},
-    }, ctx).allowed
+    !authorizeOrReject(
+      socket,
+      requestId,
+      principal,
+      "read",
+      TOKEN_LIST_RESOURCE,
+      ctx,
+    ).allowed
   ) return;
 
   try {

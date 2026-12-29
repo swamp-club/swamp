@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertGreater, assertRejects } from "@std/assert";
+import {
+  assertEquals,
+  assertGreater,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import {
   classifyHealthStatus,
   HealthCollector,
@@ -26,6 +31,9 @@ import {
 } from "./health_collector.ts";
 import { RunMetricsTracker } from "./run_metrics_tracker.ts";
 import { ComponentHealthChecker } from "./component_health_checker.ts";
+import type { WorkerSnapshot } from "./worker_gateway.ts";
+import { ActiveRunRegistry } from "./active_run_registry.ts";
+import { RunEventBuffer } from "./run_event_buffer.ts";
 
 function makeDeps(
   overrides: Partial<HealthCollectorDeps> = {},
@@ -65,6 +73,36 @@ Deno.test("HealthCollector: collects minimal snapshot with no subsystems", async
   assertEquals(snapshot.components, []);
   assertEquals(snapshot.metrics.completions, 0);
   assertEquals(snapshot.metrics.latency, null);
+});
+
+Deno.test("HealthCollector: a method run's entry names its method, a workflow run's does not", async () => {
+  const registry = new ActiveRunRegistry();
+  const run = {
+    buffer: new RunEventBuffer(10),
+    controller: new AbortController(),
+    startedAt: new Date(),
+    completion: Promise.resolve(),
+    principalId: null,
+  };
+  registry.register({
+    ...run,
+    runId: "m1",
+    kind: "method-run",
+    resourceName: "deploy",
+    methodName: "rollout",
+  });
+  registry.register({
+    ...run,
+    runId: "w1",
+    kind: "workflow-run",
+    resourceName: "nightly",
+  });
+  const snapshot = await new HealthCollector(
+    makeDeps({ activeRunRegistry: registry }),
+  ).collect();
+  const byId = new Map(snapshot.activeRuns.map((r) => [r.runId, r]));
+  assertEquals(byId.get("m1")?.methodName, "rollout");
+  assertEquals("methodName" in byId.get("w1")!, false);
 });
 
 Deno.test("HealthCollector: includes metrics from tracker", async () => {
@@ -141,6 +179,40 @@ Deno.test("HealthCollector: includes schedule entries", async () => {
   assertEquals(snapshot.scheduling.schedules[0].running, false);
 });
 
+Deno.test("HealthCollector: names each schedule's zone, the host's when it sets none", async () => {
+  const deps = makeDeps({
+    scheduleEnabled: true,
+    scheduleProvider: {
+      listSchedules: () => [{
+        workflowId: "zoned",
+        workflowName: "zoned",
+        cronExpression: "0 7 * * *",
+        timezone: "Europe/Berlin",
+        nextRun: null,
+      }, {
+        workflowId: "host",
+        workflowName: "host",
+        cronExpression: "0 7 * * *",
+        nextRun: null,
+      }],
+      isRunning: () => false,
+      queueStatus: () => ({
+        queued: 0,
+        oldestQueuedAt: null,
+        lastQueueDelayMs: null,
+      }),
+      scheduleStatus: () => ({ catchUp: null, lastMissed: null }),
+    },
+  });
+
+  const snapshot = await new HealthCollector(deps).collect();
+
+  assertEquals(
+    snapshot.scheduling.schedules.map((s) => s.timezone),
+    ["Europe/Berlin", snapshot.scheduling.timeZone],
+  );
+});
+
 Deno.test("HealthCollector: reports each schedule's queue state", async () => {
   const deps = makeDeps({
     scheduleEnabled: true,
@@ -183,10 +255,12 @@ Deno.test("HealthCollector: reports each schedule's queue state", async () => {
 
   const snapshot = await new HealthCollector(deps).collect();
 
+  const hostZone = snapshot.scheduling.timeZone!;
   assertEquals(snapshot.scheduling.schedules, [{
     workflowId: "wf-1",
     workflowName: "busy",
     cronExpression: "* * * * *",
+    timezone: hostZone,
     nextRun: null,
     running: true,
     queued: 3,
@@ -204,6 +278,7 @@ Deno.test("HealthCollector: reports each schedule's queue state", async () => {
     workflowId: "wf-2",
     workflowName: "idle",
     cronExpression: "0 * * * *",
+    timezone: hostZone,
     nextRun: null,
     running: false,
     queued: 0,
@@ -607,4 +682,183 @@ Deno.test("HealthCollector: reports route file status from its provider", async 
 Deno.test("HealthCollector: leaves route file status out without a provider", async () => {
   const snapshot = await new HealthCollector(makeDeps()).collect();
   assertEquals("webhookRouteFiles" in snapshot, false);
+});
+
+Deno.test("HealthCollector: reports skipped optional webhook routes from their provider", async () => {
+  const skipped = [{
+    route: "/hooks/new",
+    workflow: "deploy",
+    message:
+      "Skipped optional webhook route /hooks/new (workflow deploy): gone",
+    outage: true,
+  }];
+  const snapshot = await new HealthCollector(makeDeps({
+    webhookSkippedRoutesProvider: () => skipped,
+  })).collect();
+  assertEquals(snapshot.webhookSkippedRoutes, skipped);
+  const without = await new HealthCollector(makeDeps()).collect();
+  assertEquals("webhookSkippedRoutes" in without, false);
+});
+
+function workerSnapshot(
+  name: string,
+  status: WorkerSnapshot["status"],
+  connected = true,
+): WorkerSnapshot {
+  return {
+    name,
+    instanceUuid: crypto.randomUUID(),
+    labels: {},
+    platform: "linux",
+    arch: "x86_64",
+    swampVersion: "test",
+    protocolVersion: 2,
+    status,
+    connected,
+    capacity: 1,
+    activeDispatchIds: [],
+  };
+}
+
+Deno.test("HealthCollector: no workers component when the serve needs no worker", async () => {
+  const collector = new HealthCollector(makeDeps({
+    workerRequirement: () => ({ remoteOnly: false, minWorkers: undefined }),
+  }));
+  assertEquals((await collector.collect()).components, []);
+});
+
+Deno.test("HealthCollector: no workers component where the node holds no worker pool", async () => {
+  const collector = new HealthCollector(makeDeps({
+    remoteOnly: true,
+    workerRequirement: () => undefined,
+  }));
+  assertEquals((await collector.collect()).components, []);
+});
+
+Deno.test("HealthCollector: a remote-only serve with no placeable worker reports an unhealthy workers component and turns degraded", async () => {
+  const transitions: { previous: HealthStatus; current: HealthStatus }[] = [];
+  let workers: WorkerSnapshot[] = [workerSnapshot("w1", "idle")];
+  const collector = new HealthCollector(makeDeps({
+    remoteOnly: true,
+    workerProvider: { workers: () => workers },
+    workerRequirement: () => ({ remoteOnly: true, minWorkers: undefined }),
+    onHealthTransition: (previous, current) => {
+      transitions.push({ previous, current });
+    },
+  }));
+
+  const healthy = await collector.collect();
+  assertEquals(healthy.components, [{
+    name: "workers",
+    healthy: true,
+    message: "1 can take a step, 1 required",
+    latencyMs: 0,
+  }]);
+
+  workers = [
+    workerSnapshot("w1", "unverified"),
+    workerSnapshot("w2", "idle", false),
+  ];
+  const degraded = await collector.collect();
+  assertEquals(degraded.components[0].healthy, false);
+  assertEquals(transitions, [{ previous: "healthy", current: "degraded" }]);
+});
+
+Deno.test("HealthCollector: reads min-workers on every collect, so a reload is seen", async () => {
+  let minWorkers: number | undefined = 1;
+  const collector = new HealthCollector(makeDeps({
+    workerProvider: {
+      workers: () => [workerSnapshot("w1", "busy")],
+    },
+    workerRequirement: () => ({ remoteOnly: false, minWorkers }),
+  }));
+  assertEquals((await collector.collect()).components[0].healthy, true);
+  minWorkers = 2;
+  assertEquals(
+    (await collector.collect()).components[0].message,
+    "1 can take a step, 2 required",
+  );
+  minWorkers = undefined;
+  assertEquals((await collector.collect()).components, []);
+});
+
+Deno.test("HealthCollector: heap pressure is a component and an admin memory block", async () => {
+  const heap = {
+    level: "normal" as "normal" | "warning",
+    liveHeapBytes: 760_000_000,
+    liveHeapReadAt: "2026-01-01T00:00:00.000Z",
+    heapUsedBytes: 800_000_000,
+    heapLimitBytes: 1_000_000_000,
+    loadedBundleVersions: 5,
+    replacedBundleVersions: 4,
+  };
+  const collector = new HealthCollector(makeDeps({ heapProvider: () => heap }));
+  assertEquals((await collector.collect()).components[0].healthy, true);
+
+  heap.level = "warning";
+  const { components, memory } = await collector.collect();
+  assertEquals(components, [{
+    name: "heap",
+    healthy: false,
+    message:
+      "760 MB of 1000 MB in use, replaced extension bundle versions still loaded: 4",
+    latencyMs: 0,
+  }]);
+  heap.heapUsedBytes = 400_000_000;
+  assertStringIncludes(
+    (await collector.collect()).components[0].message,
+    "400 MB of 1000 MB",
+  );
+  heap.heapUsedBytes = 800_000_000;
+
+  const { level: _, ...reading } = heap;
+  assertGreater(memory!.rssBytes, 0);
+  assertEquals(memory, {
+    ...reading,
+    pressure: "warning",
+    rssBytes: memory!.rssBytes,
+  });
+
+  const without = await new HealthCollector(makeDeps()).collect();
+  assertEquals("memory" in without, false);
+});
+
+Deno.test("HealthCollector: a stopped event source or one without a worker degrades health, any other state does not", async () => {
+  const source = (state: string) => ({
+    name: `source-${state}`,
+    type: "@acme/kafka",
+    workflow: "deploy",
+    state,
+    worker: null,
+    waitingFor: null,
+    lastEventAt: null,
+    restarts: 0,
+    waiting: null,
+    lastError: null,
+  });
+  const collect = (states: string[]) =>
+    new HealthCollector(makeDeps({
+      eventSourcesProvider: () => states.map(source),
+    })).collect();
+  const component = async (states: string[]) =>
+    (await collect(states)).components.find((c) => c.name === "event-sources");
+  const fine = ["standby", "starting", "running", "retrying", "stopping"];
+  assertEquals((await component(fine))?.healthy, true);
+  const degraded = await collect([...fine, "stopped"]);
+  assertEquals(degraded.ready, true);
+  assertEquals(classifyHealthStatus(true, degraded.components), "degraded");
+  assertEquals(
+    degraded.components.find((c) => c.name === "event-sources")?.message,
+    "1 of 6 stopped: source-stopped",
+  );
+  assertEquals(degraded.eventSources?.length, 6);
+  const unplaced = await collect(["running", "stopped", "unplaced"]);
+  assertEquals(classifyHealthStatus(true, unplaced.components), "degraded");
+  assertEquals(
+    unplaced.components.find((c) => c.name === "event-sources")?.message,
+    "1 of 3 stopped: source-stopped; 1 of 3 without a worker: source-unplaced",
+  );
+  assertEquals((await component(["unplaced"]))?.healthy, false);
+  assertEquals(await component([]), undefined);
+  assertEquals("eventSources" in await collect([]), false);
 });

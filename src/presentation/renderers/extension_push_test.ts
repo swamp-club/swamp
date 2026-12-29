@@ -57,6 +57,8 @@ function resolved(
     datastores: [],
     reports: [],
     webhooks: [],
+    auditSinks: [],
+    eventSources: [],
     skills: [],
     apps: [],
     additionalFiles: [],
@@ -198,6 +200,8 @@ Deno.test("extensionPushRenderer: JSON success reports applied visibility", asyn
         datastoreCount: 0,
         reportCount: 0,
         webhookCount: 0,
+        auditSinkCount: 0,
+        eventSourceCount: 0,
         skillCount: 0,
         appCount: 0,
       },
@@ -244,6 +248,8 @@ const completedEvent = {
     datastoreCount: 0,
     reportCount: 0,
     webhookCount: 0,
+    auditSinkCount: 0,
+    eventSourceCount: 0,
     skillCount: 0,
     appCount: 0,
   },
@@ -1023,6 +1029,19 @@ Deno.test("extensionPushRenderer: log marks sensitive arguments, required or opt
   );
 });
 
+Deno.test("extensionPushRenderer: log prints an argument without a type as its name alone", async () => {
+  const renderer = createExtensionPushRenderer("log", PATHS);
+  const data = populated();
+  data.models[0].globalArguments = [
+    { name: "verifier", type: "", required: true, description: "" },
+    { name: "receipt", type: "", required: false, description: "" },
+  ];
+  const lines = (await capture(() => renderer.renderResolved(data)))
+    .map((line) => line.trimEnd());
+  assertEquals(lines.some((l) => l.endsWith(' "verifier"')), true);
+  assertEquals(lines.some((l) => l.endsWith(' "receipt" (optional)')), true);
+});
+
 Deno.test("extensionPushRenderer: log prints quality output one plain line per line", async () => {
   const renderer = createExtensionPushRenderer("log", PATHS);
   const logs = await capture(() =>
@@ -1037,6 +1056,36 @@ Deno.test("extensionPushRenderer: log prints quality output one plain line per l
   assertStringIncludes(output, "    error[require-await]: no await");
   assertStringIncludes(output, "      --> a.ts:1:1");
   assertStringIncludes(output, "    Found 1 problem");
+});
+
+Deno.test("extensionPushRenderer: log names static imports, not fmt, when only dynamic imports failed", async () => {
+  const renderer = createExtensionPushRenderer("log", PATHS);
+  const logs = await capture(() =>
+    renderer.renderQualityErrors([{
+      check: "dynamic-import",
+      output: "a.ts:1: Dynamic import() is not supported in extensions.",
+    }])
+  );
+  const output = logs.join("\n");
+  assertStringIncludes(
+    output,
+    "Replace each dynamic import() with a static top-level import.",
+  );
+  assertEquals(output.includes("swamp extension fmt"), false);
+});
+
+Deno.test("extensionPushRenderer: JSON carries a dynamic-import failure only under errors.quality", async () => {
+  const issues = [{
+    check: "dynamic-import" as const,
+    output: "a.ts:1: Dynamic import() is not supported in extensions.",
+  }];
+  const renderer = createExtensionPushRenderer("json", PATHS);
+  const logs = await capture(() => renderer.renderQualityErrors(issues));
+  assertEquals(logs.length, 1);
+  assertEquals(JSON.parse(logs[0]), {
+    status: "blocked",
+    errors: { quality: issues },
+  });
 });
 
 Deno.test("extensionPushRenderer: log prints file paths relative to cwd, absolute when only the root is shared", async () => {
@@ -1425,4 +1474,47 @@ Deno.test("extensionPushRenderer: JSON push carries the visibility warning as th
   assertEquals(doc.warnings.visibility, [{ message: visibilityWarning }]);
   assertEquals("visibilityWarning" in doc, false);
   assertEquals(doc.visibility, "private");
+});
+
+Deno.test("extensionPushRenderer: log lists an advisory review warning apart, as non-blocking", async () => {
+  const renderer = createExtensionPushRenderer("log", PATHS);
+  const logs = await capture(() => {
+    renderer.renderReviewRuleWarnings([{
+      ruleId: "partial-method-listing",
+      dimension: "Registry catalog",
+      severity: "medium",
+      file: "extensions/models/a.ts",
+      message: "lists run by name only",
+    }]);
+  });
+  const output = logs.join("\n");
+
+  assertStringIncludes(output, "Extension review warnings (non-blocking):");
+  assertStringIncludes(output, "lists run by name only");
+  assertEquals(output.includes("Extension review warnings:"), false);
+});
+
+Deno.test("extensionPushRenderer: log lists a stale acceptance of an advisory rule as non-blocking", async () => {
+  const stale = {
+    ruleId: "stale-acceptance",
+    dimension: "Acceptances",
+    severity: "medium" as const,
+    file: "extensions/models/a.ts",
+    message: "matches nothing",
+  };
+  const headings = async (acceptedRuleId: string) => {
+    const renderer = createExtensionPushRenderer("log", PATHS);
+    const logs = await capture(() => {
+      renderer.renderReviewRuleWarnings([{ ...stale, acceptedRuleId }]);
+    });
+    return logs.join("\n");
+  };
+  assertStringIncludes(
+    await headings("partial-method-listing"),
+    "Extension review warnings (non-blocking):",
+  );
+  assertStringIncludes(
+    await headings("deno-command"),
+    "Extension review warnings:",
+  );
 });

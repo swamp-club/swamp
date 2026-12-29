@@ -290,15 +290,55 @@ Deno.test("Partition.append: a version removed in the same commit is not recorde
   assertEquals(partition.removed("vpc", 1), false);
 });
 
-Deno.test("Partition.append: a version removed before it was recorded may still arrive", () => {
+Deno.test("Partition.append: a version removed before it was recorded is never recorded after (swamp-club#5940)", () => {
   const partition = Partition.empty(modelPartition());
   partition.append(modelCommit(1, [versionOp("vpc", 2)]));
-  // A tombstone of a version the name never held live removes nothing, so
-  // a deferred version 1 promoted later still records.
   partition.append(modelCommit(2, [deleteVersion("vpc", 1)]));
-  assertEquals(partition.removed("vpc", 1), false);
-  partition.append(modelCommit(3, [versionOp("vpc", 1)]));
+  assertEquals(partition.removed("vpc", 1), true);
+  assertEquals(partition.versions("vpc"), [2]);
+  const refused = assertThrows(
+    () => partition.append(modelCommit(3, [versionOp("vpc", 1)])),
+    CommitRejectedError,
+  );
+  assertEquals(refused.reason, "version-reused");
+  assertEquals(refused.key?.toString(), versionOp("vpc", 1).key.toString());
+  assertEquals(partition.seq, 2);
+});
+
+Deno.test("Partition.append: a version never removed may still arrive below the high-water mark", () => {
+  const partition = Partition.empty(modelPartition());
+  partition.append(modelCommit(1, [versionOp("vpc", 2)]));
+  partition.append(modelCommit(2, [versionOp("vpc", 1)]));
   assertEquals(partition.versions("vpc"), [1, 2]);
+});
+
+Deno.test("Partition.append: a removal of a version above the high-water mark raises it (swamp-club#5940)", () => {
+  const partition = Partition.empty(modelPartition());
+  partition.append(modelCommit(1, [versionOp("vpc", 1)]));
+  partition.append(modelCommit(2, [deleteVersion("vpc", 4)]));
+  assertEquals(partition.highWater("vpc"), 4);
+  assertEquals(partition.versions("vpc"), [1]);
+  assertEquals(
+    Partition.restore(modelPartition(), partition.snapshot(), () => false)
+      .removed("vpc", 4),
+    true,
+  );
+});
+
+Deno.test("Partition.append: replay and an observed copy record a version removed before it was recorded", () => {
+  for (
+    const append of [
+      (p: Partition, c: ReturnType<typeof modelCommit>) =>
+        p.append(c, { replay: true }),
+      (p: Partition, c: ReturnType<typeof modelCommit>) => p.appendObserved(c),
+    ]
+  ) {
+    const partition = Partition.empty(modelPartition());
+    append(partition, modelCommit(1, [deleteVersion("vpc", 1)]));
+    append(partition, modelCommit(2, [versionOp("vpc", 1)]));
+    assertEquals(partition.versions("vpc"), [1]);
+    assertEquals(partition.removed("vpc", 1), false);
+  }
 });
 
 Deno.test("Partition.append: replay accepts a reuse a store holds from before version-reused", () => {
@@ -686,12 +726,20 @@ Deno.test("Partition.append: a misrouted commit is refused even when its txnId l
   );
 });
 
-Deno.test("Partition.append: deleting a version of a name never written lists no name", () => {
+Deno.test("Partition.append: deleting a version of a name never written keeps its mark, with no live versions (swamp-club#5940)", () => {
   const partition = Partition.empty(modelPartition());
   partition.append(modelCommit(1, [deleteVersion("ghost", 3)]));
-  assertEquals(partition.dataNames(), []);
-  partition.append(modelCommit(2, [versionOp("ghost", 1)]));
   assertEquals(partition.dataNames(), ["ghost"]);
+  assertEquals(partition.versions("ghost"), []);
+  assertEquals(partition.dataNameMarks(), [
+    { name: "ghost", highWater: 3, removed: [[3, 3]] },
+  ]);
+  assertRejected(
+    () => partition.append(modelCommit(2, [versionOp("ghost", 3)])),
+    "version-reused",
+  );
+  partition.append(modelCommit(2, [versionOp("ghost", 1)]));
+  assertEquals(partition.versions("ghost"), [1]);
 });
 
 Deno.test("Partition.append: a data rename is two data-version ops in one commit", async () => {

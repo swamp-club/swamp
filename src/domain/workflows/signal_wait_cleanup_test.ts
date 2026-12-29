@@ -29,6 +29,7 @@ import {
   WAIT_UNREADABLE_STEP_ERROR,
 } from "./signal_wait.ts";
 import { cancelledOutcome, registrationOf } from "./signal_wait_records.ts";
+import { SHUTDOWN_ABORT_MESSAGE } from "./run_interruption.ts";
 import {
   acceptedOutcomeFor,
   InMemorySignalWaitStore,
@@ -61,9 +62,12 @@ import {
 import { holdEarlySignal } from "./early_signal.ts";
 import {
   claimWaitKey,
+  waitKeyAddressOf,
   type WaitKeyClaim,
   waitKeyRecordKey,
 } from "./wait_key_claim.ts";
+import { scopedWaitKey } from "./wait_scope.ts";
+import { claimSignalStart, currentSignalStart } from "./signal_start_claim.ts";
 
 const OPENED = new Date("2026-01-01T00:00:00.000Z");
 const IN_TIME = new Date("2026-01-01T00:00:30.000Z");
@@ -328,6 +332,47 @@ Deno.test("closeWaitsOfEndedRun: closes the waits of a run about to be saved as 
   await hook(run);
   assertEquals(await store.listRegistrations(), []);
   assertEquals((await store.listOutcomes()).map((o) => o.kind), ["cancelled"]);
+});
+
+Deno.test("closeWaitsOfEndedRun: a signal-started run frees its item when a user cancels it, and keeps it when shutdown does", async () => {
+  for (
+    const { reason, kind } of [
+      { reason: "cancelled by user:alice", kind: "free" },
+      { reason: undefined, kind: "free" },
+      { reason: SHUTDOWN_ABORT_MESSAGE, kind: "held" },
+    ]
+  ) {
+    const store = new InMemorySignalWaitStore();
+    const workflow = Workflow.create({
+      name: "on-pr",
+      jobs: [Job.create({
+        name: "main",
+        steps: [Step.create({ name: "a", task: StepTask.model("m", "run") })],
+      })],
+    });
+    const run = WorkflowRun.create(
+      workflow,
+      undefined,
+      undefined,
+      "signal",
+    );
+    const item = { workflowId: workflow.id, key: "pr-opened" };
+    const claim = await claimSignalStart(store, {
+      ...item,
+      workflowName: workflow.name,
+      runId: run.id,
+      receiptId: crypto.randomUUID(),
+      receivedAt: IN_TIME.toISOString(),
+      submittedBy: "user:alice",
+    }, IN_TIME);
+    assertEquals(claim.kind, "acquired");
+    run.start();
+    run.endAsCancelled(reason);
+
+    await closeWaitsOfEndedRun(store, () => IN_TIME)(run);
+
+    assertEquals((await currentSignalStart(store, item)).kind, kind, reason);
+  }
 });
 
 Deno.test("removeWaitRecordsOfRuns: removes every record of the named runs and none of another's", async () => {
@@ -755,7 +800,9 @@ Deno.test("removeWaitRecordsOfRuns: the claim of a run that stays is kept, and s
 
   await removeWaitRecordsOfRuns(store, new Set([gone.id]), IN_TIME);
 
-  const highest = await store.highestKeyRecord(kept.workflowId, "verdict");
+  const highest = await store.highestKeyRecord(
+    scopedWaitKey({ workflowId: kept.workflowId, key: "verdict" }),
+  );
   assertEquals(highest, { kind: "found", record: holder });
 });
 
@@ -1069,6 +1116,7 @@ Deno.test("sweepPendingSignals: the signals a newer one superseded are removed, 
   assertEquals(await store.listPendingAddresses(), [{
     workflowId: workflow.id,
     key: EARLY_KEY,
+    scopeHash: undefined,
     slot: 1,
     number: 2,
   }]);
@@ -1105,7 +1153,13 @@ Deno.test("sweepPendingSignals: a signal whose slot is claimed after the sweep l
   assertEquals(await sweepPendingSignals(racing, LONG_AFTER), 0);
   assertEquals(
     await store.listPendingAddresses(),
-    [{ workflowId: workflow.id, key: EARLY_KEY, slot: 1, number: 1 }],
+    [{
+      workflowId: workflow.id,
+      key: EARLY_KEY,
+      scopeHash: undefined,
+      slot: 1,
+      number: 1,
+    }],
   );
 });
 
@@ -1125,8 +1179,8 @@ Deno.test("sweepPendingSignals: a slot the key has passed, with no claim left to
     );
     claims.push(held.claim);
   }
-  await store.removeKeyRecord(claims[0]);
-  await store.removeKeyRecord(claims[1]);
+  await store.removeKeyRecord(waitKeyAddressOf(claims[0]));
+  await store.removeKeyRecord(waitKeyAddressOf(claims[1]));
   await store.createPendingRecord(pendingFor(workflow, { slot: 1 }));
   await store.createPendingRecord(pendingFor(workflow, { slot: 3 }));
   assertEquals(await sweepPendingSignals(store, IN_TIME), 1);
@@ -1207,7 +1261,13 @@ Deno.test("sweepPendingSignals: slots that hold only a lapse are swept without l
   ]);
   assertEquals(
     await store.listPendingAddresses(),
-    [{ workflowId: retired.id, key: EARLY_KEY, slot: 1, number: 2 }],
+    [{
+      workflowId: retired.id,
+      key: EARLY_KEY,
+      scopeHash: undefined,
+      slot: 1,
+      number: 2,
+    }],
   );
 });
 
@@ -1266,12 +1326,14 @@ Deno.test("sweepPendingSignals: a slot whose claim cannot be read is left as it 
     // Without the damage neither generation 1 nor 2 would keep slot 1 once
     // generation 1 is gone.
     await store.removeKeyRecord({
+      scopeHash: undefined,
       workflowId: workflow.id,
       key: EARLY_KEY,
       generation: 1,
     });
     store.keyRecords.set(
       waitKeyRecordKey({
+        scopeHash: undefined,
         workflowId: workflow.id,
         key: EARLY_KEY,
         generation: damaged,
@@ -1300,4 +1362,62 @@ Deno.test("sweepWaitRecords: pending signals are swept where run records say not
     keyRecords: 0,
     pendingSignals: 1,
   });
+});
+
+Deno.test("sweepPendingSignals: a signal held for a run is never lapsed for its age, while its run may still take it", async () => {
+  const store = new InMemorySignalWaitStore();
+  const workflow = earlyWorkflow();
+  await store.createPendingRecord(
+    pendingFor(workflow, { forRun: crypto.randomUUID() }),
+  );
+  assertEquals(await sweepPendingSignals(store, LONG_AFTER), 0);
+  const left = await store.listPendingAddresses();
+  assertEquals(left.map((at) => at.number), [1]);
+  const head = await store.findPendingRecord(left[0]);
+  assertEquals(head.kind === "found" && head.record.kind, "pending");
+});
+
+Deno.test("sweepPendingSignals: in a slot no claim reads, a signal held for a run is kept and any other is removed", async () => {
+  for (const forRun of [crypto.randomUUID(), undefined]) {
+    const store = new InMemorySignalWaitStore();
+    const workflow = earlyWorkflow();
+    await store.createPendingRecord(
+      pendingFor(workflow, forRun !== undefined ? { forRun } : {}),
+    );
+    await store.createKeyRecord({
+      kind: "release",
+      workflowId: workflow.id,
+      key: EARLY_KEY,
+      generation: 2,
+      recordedAt: IN_TIME.toISOString(),
+    });
+    await sweepPendingSignals(store, LONG_AFTER);
+    assertEquals(
+      (await store.listPendingAddresses()).length,
+      forRun !== undefined ? 1 : 0,
+    );
+  }
+});
+
+Deno.test("removeWaitRecordsOfRuns: deleting a run a signal started releases its item", async () => {
+  const store = new InMemorySignalWaitStore();
+  const runId = crypto.randomUUID();
+  const item = {
+    workflowId: crypto.randomUUID(),
+    key: "pr-opened",
+    scope: "PR-1",
+  };
+  const claim = await claimSignalStart(store, {
+    ...item,
+    workflowName: "on-pr",
+    runId,
+    receiptId: crypto.randomUUID(),
+    receivedAt: IN_TIME.toISOString(),
+    submittedBy: "user:alice",
+  }, IN_TIME);
+  assert(claim.kind === "acquired");
+  await removeWaitRecordsOfRuns(store, new Set([crypto.randomUUID()]), IN_TIME);
+  assertEquals((await currentSignalStart(store, item)).kind, "held");
+  await removeWaitRecordsOfRuns(store, new Set([runId]), IN_TIME);
+  assertEquals((await currentSignalStart(store, item)).kind, "free");
 });

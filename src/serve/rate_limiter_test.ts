@@ -28,16 +28,21 @@ import { initializeLogging } from "../infrastructure/logging/logger.ts";
 import {
   checkFailedAttempts,
   checkIpBurst,
+  checkPrincipalDataPlaneRate,
   checkPrincipalRate,
+  DATA_PLANE_RATE_BURST,
+  DATA_PLANE_RATE_PER_MINUTE,
   failedAttemptKey,
   limitDashboardSessionGuesses,
   limitFailedAttempts,
   MAX_PENDING_ATTEMPTS,
   MAX_PRINCIPAL_RATE_BUCKETS,
+  networkOf,
   pendingAttemptCount,
   PRINCIPAL_RATE_BURST,
   PRINCIPAL_RATE_PER_MINUTE,
   principalRateBucketCount,
+  PrincipalRateLimiter,
   recordFailedAttempt,
   resetRateLimitState,
 } from "./rate_limiter.ts";
@@ -260,6 +265,25 @@ Deno.test("limitFailedAttempts: a success clears earlier failures", async () => 
     await limitFailedAttempts(key, () => Promise.resolve(failed));
   }
   assertEquals(checkFailedAttempts(key).allowed, true);
+});
+
+Deno.test("limitFailedAttempts: a neutral result neither counts nor clears", async () => {
+  resetRateLimitState();
+  const key = `token:${crypto.randomUUID()}`;
+  const neutral = { ok: false, neutral: true };
+  for (let i = 0; i < 4; i++) {
+    await limitFailedAttempts(key, () => Promise.resolve(failed));
+  }
+  for (let i = 0; i < 10; i++) {
+    const guarded = await limitFailedAttempts(
+      key,
+      () => Promise.resolve(neutral),
+    );
+    assertEquals(guarded.limited, false);
+  }
+  assertEquals(checkFailedAttempts(key).allowed, true);
+  await limitFailedAttempts(key, () => Promise.resolve(failed));
+  assertEquals(checkFailedAttempts(key).allowed, false);
 });
 
 Deno.test("limitFailedAttempts: attempts in flight past the cap are refused untried until one settles", async () => {
@@ -621,4 +645,102 @@ Deno.test("limitFailedAttempts: the failure that locks a key out is logged once,
   assertEquals(lockouts.length, 1);
   assertEquals(lockouts[0].properties.count, 5);
   assert((lockouts[0].properties.seconds as number) > 0);
+});
+
+Deno.test("checkPrincipalDataPlaneRate: allows its own burst, far above the general one, then refuses", () => {
+  resetRateLimitState();
+  const now = 7_000_000;
+  for (let i = 0; i < DATA_PLANE_RATE_BURST; i++) {
+    assertEquals(
+      checkPrincipalDataPlaneRate("p-plane", now).allowed,
+      true,
+      `${i}`,
+    );
+  }
+  const refused = checkPrincipalDataPlaneRate("p-plane", now);
+  assertEquals(refused.allowed, false);
+  const perToken = 60_000 / DATA_PLANE_RATE_PER_MINUTE;
+  assertEquals(
+    checkPrincipalDataPlaneRate("p-plane", now + perToken).allowed,
+    true,
+  );
+});
+
+Deno.test("checkPrincipalDataPlaneRate: spending either bucket leaves the other whole", () => {
+  resetRateLimitState();
+  const now = 9_000_000;
+  while (checkPrincipalDataPlaneRate("p-both", now).allowed) {
+    // spend the data plane
+  }
+  assertEquals(checkPrincipalRate("p-both", now).allowed, true);
+  resetRateLimitState();
+  while (checkPrincipalRate("p-both", now).allowed) {
+    // spend the general bucket
+  }
+  assertEquals(checkPrincipalDataPlaneRate("p-both", now).allowed, true);
+});
+
+Deno.test("checkPrincipalDataPlaneRate: is cleared by resetRateLimitState", () => {
+  resetRateLimitState();
+  const now = 11_000_000;
+  while (checkPrincipalDataPlaneRate("p-reset", now).allowed) {
+    // spend it
+  }
+  resetRateLimitState();
+  assertEquals(checkPrincipalDataPlaneRate("p-reset", now).allowed, true);
+});
+
+Deno.test("MAX_PENDING_ATTEMPTS: stays the general burst, not the data plane's", () => {
+  assertEquals(MAX_PENDING_ATTEMPTS, PRINCIPAL_RATE_BURST);
+  assertEquals(MAX_PENDING_ATTEMPTS, 200);
+});
+
+Deno.test("PrincipalRateLimiter: holds at most maxBuckets principals, dropping the least recently used", () => {
+  const limiter = new PrincipalRateLimiter({
+    burst: 2,
+    perMinute: 60,
+    maxBuckets: 3,
+  });
+  const now = 1_000;
+  for (const id of ["a", "b", "c", "d"]) limiter.check(id, now);
+  assertEquals(limiter.size, 3);
+  limiter.check("a", now);
+  limiter.check("a", now);
+  // "a" came back fresh: it had been dropped as least recently used
+  assertEquals(limiter.check("a", now).allowed, false);
+});
+
+Deno.test("networkOf: keys IPv6 by its /64 and IPv4, mapped or plain, by the address", () => {
+  assertEquals(networkOf("192.0.2.7"), "192.0.2.7");
+  assertEquals(networkOf("::ffff:192.0.2.7"), "192.0.2.7");
+  assertEquals(networkOf("::ffff:c000:207"), "192.0.2.7");
+  assertEquals(networkOf("2001:db8:1:2::5"), "2001:db8:1:2::/64");
+  assertEquals(
+    networkOf("2001:0DB8:0001:0002:aaaa:bbbb:cccc:dddd"),
+    "2001:db8:1:2::/64",
+  );
+  assertEquals(networkOf("[2001:db8:1:2::9]"), "2001:db8:1:2::/64");
+  assertEquals(networkOf("fe80::1%eth0"), "fe80:0:0:0::/64");
+  assertEquals(networkOf("::1"), "0:0:0:0::/64");
+  assertEquals(networkOf("64:ff9b::192.0.2.7"), "192.0.2.7");
+  assertEquals(networkOf("64:ff9b:1::192.0.2.7"), "64:ff9b:1:0::/64");
+  assertNotEquals(networkOf("2001:db8:1:2::1"), networkOf("2001:db8:1:3::1"));
+});
+
+Deno.test("networkOf: leaves text that is no address as its own key", () => {
+  for (
+    const text of [
+      "",
+      "unknown",
+      "1:2:3",
+      "1::2::3",
+      "1:2:3:4:5:6:7:8:9",
+      "1:2:3:4:5:6:7::8",
+      "::ffff:1.2.3.256",
+      "1.2.3.4::1",
+      "2001:db8::zzzz",
+    ]
+  ) {
+    assertEquals(networkOf(text), text);
+  }
 });

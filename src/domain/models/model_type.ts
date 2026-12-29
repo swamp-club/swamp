@@ -50,7 +50,7 @@ export class ModelType {
     return new ModelType(trimmed, normalized);
   }
 
-  private static normalize(raw: string): string {
+  static normalize(raw: string): string {
     return raw
       .toLowerCase()
       .replace(/::/g, "/")

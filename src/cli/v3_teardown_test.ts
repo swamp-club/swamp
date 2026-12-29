@@ -38,6 +38,7 @@ import {
   V3ReplicationUnavailableError,
 } from "../domain/datastore_v3/litestream_replication.ts";
 import {
+  closeServeCatalog,
   closeV3DatastoresAfterFailure,
   closeV3DatastoresAfterSuccess,
   followServeCompactionAtCommandEnd,
@@ -288,4 +289,13 @@ Deno.test("followServeCompactionAtCommandEnd: never fails the command, whatever 
     return Promise.resolve();
   });
   assert(ran);
+});
+
+Deno.test("closeServeCatalog: closes the catalog unless the v3 teardown will", () => {
+  let closes = 0;
+  const catalog = { close: () => void closes++ };
+  closeServeCatalog(catalog, true);
+  assertEquals(closes, 0);
+  closeServeCatalog(catalog, false);
+  assertEquals(closes, 1);
 });

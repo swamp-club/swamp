@@ -17,6 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { isGuidedFlowEnabled } from "../domain/start/guided_flow_gate.ts";
+import { renderWelcome, shouldShowWelcome } from "./welcome.ts";
+import { isBehaviorGroupWord, MODEL_GROUP_WORD } from "./behavior_twin.ts";
 import { runRetentionAtCommandEnd } from "./retention_teardown.ts";
 import { Command } from "@cliffy/command";
 import { isAbsolute, join, resolve } from "@std/path";
@@ -29,17 +32,23 @@ import {
 } from "../infrastructure/persistence/paths.ts";
 import {
   findMissingPulledExtensions,
+  findStalePulledExtensions,
   type InstalledEntries,
   type MissingPulledExtension,
   pathsToRemoveForReinstall,
   readInstalledEntries,
+  type StalePulledExtension,
   transitionalInstalledNames,
   transitionalLocalLockfilePath,
 } from "../infrastructure/persistence/installed_entries.ts";
 import {
   type DatastoreEnvReader,
+  effectiveDatastoreType,
   isExtensionBackedDatastore,
 } from "../infrastructure/persistence/managed_config_lockfile.ts";
+import { datastoreExtensionCandidates } from "../domain/datastore/datastore_extension_candidates.ts";
+import { CalVer } from "../domain/models/calver.ts";
+import { isExtensionName } from "../domain/extensions/install_journal.ts";
 import { migrateHomeRepoTelemetry } from "../infrastructure/persistence/telemetry_spool_migration.ts";
 import { errorPaths, markErrorPaths, UserError } from "../domain/errors.ts";
 import {
@@ -54,12 +63,14 @@ import {
 import {
   getLogger,
   getLogLevels,
+  type Logger,
   type LogLevel,
   parseLogLevel,
 } from "@logtape/logtape";
 import {
   bufferStartupWarnings,
   initializeLogging,
+  writeOutput,
 } from "../infrastructure/logging/logger.ts";
 import { VERSION } from "../infrastructure/runtime/build_info.ts";
 import { createHelpCommand } from "./commands/help.ts";
@@ -83,7 +94,6 @@ import {
   type GlobalOptions,
   hasExplicitRepoDir,
   isStdinTty,
-  rebaseOntoRepoDir,
 } from "./context.ts";
 import { registerCompletionTypes } from "./completion_types.ts";
 import { isTransientError } from "../infrastructure/persistence/io_errors.ts";
@@ -112,12 +122,17 @@ import { vaultKindAdapter } from "../domain/extensions/vault_kind_adapter.ts";
 import { datastoreKindAdapter } from "../domain/extensions/datastore_kind_adapter.ts";
 import { reportKindAdapter } from "../domain/extensions/report_kind_adapter.ts";
 import { webhookKindAdapter } from "../domain/extensions/webhook_kind_adapter.ts";
+import { auditSinkKindAdapter } from "../domain/extensions/audit_sink_kind_adapter.ts";
+import { eventSourceKindAdapter } from "../domain/extensions/event_source_kind_adapter.ts";
 import { modelRegistry } from "../domain/models/model.ts";
 import { vaultTypeRegistry } from "../domain/vaults/vault_type_registry.ts";
 import { setConsoleGuardJsonMode } from "../domain/models/console_guard.ts";
+import { guardV2Pushes } from "../infrastructure/persistence/v2_push_format_guard.ts";
 import { datastoreTypeRegistry } from "../domain/datastore/datastore_type_registry.ts";
 import { reportRegistry } from "../domain/reports/report_registry.ts";
 import { webhookTypeRegistry } from "../domain/webhooks/webhook_type_registry.ts";
+import { auditSinkTypeRegistry } from "../domain/serve_audit/audit_sink_type_registry.ts";
+import { eventSourceTypeRegistry } from "../domain/event_sources/event_source_type_registry.ts";
 import {
   closeV3DatastoresAfterFailure,
   closeV3DatastoresAfterSuccess,
@@ -135,6 +150,7 @@ import { renderAuthGateWarning } from "../presentation/renderers/auth_gate_warni
 import { ReconcileFromDiskService } from "../libswamp/extensions/reconcile_from_disk_service.ts";
 import { ProcessBundleProber } from "../infrastructure/runtime/process_bundle_prober.ts";
 import {
+  replayPendingMarkerWarnings,
   type RepoMarkerData,
   RepoMarkerRepository,
 } from "../infrastructure/persistence/repo_marker_repository.ts";
@@ -142,6 +158,7 @@ import { RepoPath } from "../domain/repo/repo_path.ts";
 import { detectSupersededSkills } from "../domain/repo/repo_service.ts";
 import { resolveSupersededSkillDirs } from "../domain/repo/superseded_skills.ts";
 import { ExtensionAutoResolver } from "../domain/extensions/extension_auto_resolver.ts";
+import { createLocalRecordPolicy } from "./auto_resolve_local_records.ts";
 import { ExtensionApiClient } from "../infrastructure/http/extension_api_client.ts";
 import type { ClientIdentity } from "../infrastructure/http/client_identity.ts";
 import { loadIdentity } from "./load_identity.ts";
@@ -171,6 +188,7 @@ import {
   buildInvocationContext,
   clearActiveTelemetryContext,
   clearActiveTelemetryService,
+  clearInvocationModelType,
   extractCommandInfo,
   isExternalDatastoreConfigured,
   isExternalVaultConfigured,
@@ -179,6 +197,7 @@ import {
   setActiveTelemetryContext,
   setActiveTelemetryService,
   type TelemetryContext,
+  telemetryRepoId,
 } from "./telemetry_integration.ts";
 import type { CommandInvocationData } from "../domain/telemetry/command_invocation.ts";
 import { UserIdentityRepository } from "../infrastructure/persistence/user_identity_repository.ts";
@@ -196,7 +215,6 @@ import {
 import type { DatastorePathResolver } from "../domain/datastore/datastore_path_resolver.ts";
 import { DefaultDatastorePathResolver } from "../infrastructure/persistence/default_datastore_path_resolver.ts";
 import { resolveDatastoreConfig } from "./resolve_datastore.ts";
-import { resolveDatastoreExpressions } from "./datastore_expression_resolver.ts";
 import { isDevBuild } from "../domain/update/update_service.ts";
 import { withNoticeFields } from "../domain/update/update_preferences.ts";
 import {
@@ -219,6 +237,7 @@ import {
   createAuthGateDeps,
   runAuthGate,
 } from "./auth_gate.ts";
+import { resolveCollectiveTokenScopes } from "./collective_token_scopes.ts";
 import {
   beginAuthGateSession,
   endAuthGateSession,
@@ -259,10 +278,14 @@ import {
 import { detectInstalledLinuxMode } from "../infrastructure/update/scheduler_factory.ts";
 import { cronLogPath } from "../infrastructure/update/cron_scheduler.ts";
 import {
+  fallbackHidesStartupWarnings,
   getOutputModeFromArgs,
+  invokedCommandOf,
   isQuietFromArgs,
+  noticeOutputMode,
   postCommandNoticesAllowed,
 } from "./context.ts";
+import type { OutputMode } from "../presentation/output/output.ts";
 import {
   isJsonLogLineCommand,
   isValueOnlyStdoutCommand,
@@ -273,6 +296,10 @@ import {
   toRecordedInvocation,
 } from "./telemetry_invocation.ts";
 import { findEmptyOptionValue } from "./empty_option_value.ts";
+import {
+  recordCommandFailure,
+  recordCommandSuccess,
+} from "./telemetry_record.ts";
 import type { AnyCommand } from "./cli_schema.ts";
 import {
   flushDatastoreSync,
@@ -311,6 +338,7 @@ import { modelsDirEnvConflict } from "../infrastructure/persistence/resolve_mode
 import {
   enableV3RecoveryProgress,
   ensureManagedConfigBase,
+  managedConfigResolutionFailure,
   markerSaysV3,
   resolveManagedConfigPaths,
   serveUpstreamConfigOptions,
@@ -319,6 +347,12 @@ import {
   setLockProgressQuiet,
   setServeOfflineOutputMode,
 } from "./repo_context.ts";
+import { ownExtensionDirs } from "./extension_code_dirs.ts";
+import {
+  PROMOTE_COMMAND_PATH,
+  resolveStartupRepo,
+  setStartupRepo,
+} from "./startup_repo.ts";
 import { resolveWorkflowsDir } from "./resolve_workflows_dir.ts";
 export { resolveWorkflowsDir };
 import { resolveVaultsDir } from "./resolve_vaults_dir.ts";
@@ -328,7 +362,11 @@ export { resolveDatastoresDir };
 import { resolveReportsDir } from "./resolve_reports_dir.ts";
 export { resolveReportsDir };
 import { resolveWebhooksDir } from "./resolve_webhooks_dir.ts";
+import { resolveAuditSinksDir } from "./resolve_audit_sinks_dir.ts";
+import { resolveEventSourcesDir } from "./resolve_event_sources_dir.ts";
 export { resolveWebhooksDir };
+export { resolveAuditSinksDir };
+export { resolveEventSourcesDir };
 
 const logger = getLogger(["swamp", "cli"]);
 
@@ -510,9 +548,14 @@ export async function configureStartupExtensions(
     deferCatalog = false,
     readDatastoreEnv,
   } = options;
-  const effectiveExtDir = extensionsDir === undefined
-    ? repoDir
-    : rebaseOntoRepoDir(extensionsDir, repoDir);
+  // a v2 push re-reads the format marker, so a run that passed the guard and
+  // then waited out a migration's lock never writes into a moved datastore
+  datastoreTypeRegistry.setProviderDecorator(guardV2Pushes);
+  const { baseDir: effectiveExtDir, byKind: ownDirs } = ownExtensionDirs({
+    repoDir,
+    marker,
+    extensionsDir,
+  });
 
   // extensions load through an embedded runtime under the home dir; without
   // HOME or USERPROFILE (e.g. systemd) each loader would fail with misleading
@@ -542,42 +585,31 @@ export async function configureStartupExtensions(
   );
   const sourceReportsDirs = collectDirsForKind(resolvedSources, "reports");
   const sourceWebhooksDirs = collectDirsForKind(resolvedSources, "webhooks");
+  const sourceAuditSinksDirs = collectDirsForKind(
+    resolvedSources,
+    "auditSinks",
+  );
+  const sourceEventSourcesDirs = collectDirsForKind(
+    resolvedSources,
+    "eventSources",
+  );
   const mountedSourceDirs = flattenSourceKindDirs(resolvedSources);
 
-  const resolveAbsoluteKindDir = (
-    resolveDir: (m: RepoMarkerData | null) => string,
-  ): string => {
-    const dir = resolveDir(marker);
-    return isAbsolute(dir)
-      ? rebaseOntoRepoDir(dir, repoDir)
-      : resolve(effectiveExtDir, dir);
+  const sourceDirsByKind: Partial<Record<ExtensionKind, string[]>> = {
+    models: sourceModelsDirs,
+    vaults: sourceVaultsDirs,
+    datastores: sourceDatastoresDirs,
+    reports: sourceReportsDirs,
+    webhooks: sourceWebhooksDirs,
+    auditSinks: sourceAuditSinksDirs,
+    eventSources: sourceEventSourcesDirs,
   };
-
-  const behaviorsDir = resolveBehaviorsDir(marker);
-  const kindDirs = new Map<ExtensionKind, string[]>([
-    ["models", [
-      resolveAbsoluteKindDir(resolveModelsDir),
-      // the behavior-spelled sibling of the default models directory; discovery
-      // skips it when it does not exist
-      ...(behaviorsDir === undefined
-        ? []
-        : [resolve(effectiveExtDir, behaviorsDir)]),
-      ...sourceModelsDirs,
-    ]],
-    ["vaults", [resolveAbsoluteKindDir(resolveVaultsDir), ...sourceVaultsDirs]],
-    [
-      "datastores",
-      [resolveAbsoluteKindDir(resolveDatastoresDir), ...sourceDatastoresDirs],
-    ],
-    [
-      "reports",
-      [resolveAbsoluteKindDir(resolveReportsDir), ...sourceReportsDirs],
-    ],
-    [
-      "webhooks",
-      [resolveAbsoluteKindDir(resolveWebhooksDir), ...sourceWebhooksDirs],
-    ],
-  ]);
+  const kindDirs = new Map<ExtensionKind, string[]>(
+    [...ownDirs].map(([kind, dirs]) => [
+      kind,
+      [...dirs, ...(sourceDirsByKind[kind] ?? [])],
+    ]),
+  );
   const manifestCrossKindDirs = await discoverManifestCrossKindDirs(kindDirs);
 
   const mergeManifestDirs = (
@@ -780,7 +812,7 @@ export async function configureStartupExtensions(
     const checkLocalFiles = !Deno.env.get("SWAMP_SERVE_URL");
     const checkMissing = (report: (warning: DeferredWarning) => void) => {
       const lockfilePath = lockfilePathNow();
-      return checkForMissingPulledExtensions(
+      return checkPulledExtensionsOnDisk(
         repoDir,
         lockfilePath,
         localLockfileFor(lockfilePath),
@@ -809,6 +841,24 @@ export async function configureStartupExtensions(
       if (checkLocalFiles && repaired) {
         await checkMissing((w) => deferredWarnings.push(w));
       }
+    }
+    let datastoreChecked = false;
+    const checkDatastoreFallback = async (
+      report: (warning: DeferredWarning) => void,
+    ): Promise<void> => {
+      if (datastoreChecked || !extensionBacked || !checkLocalFiles) return;
+      if (isManagedConfigBaseResolved(repoDir)) return;
+      datastoreChecked = true;
+      await checkDatastoreExtensionOnDisk(
+        repoDir,
+        effectiveDatastoreType(marker, readDatastoreEnv),
+        managedConfigResolutionFailure(repoDir),
+        report,
+      );
+    };
+    // resolution failed, so the checks above were skipped
+    if (resolutionFailed) {
+      await checkDatastoreFallback((w) => deferredWarnings.push(w));
     }
     let deferredReconcile: Promise<void> | undefined;
     const runDeferredReconcileOnce = (): Promise<void> => {
@@ -844,6 +894,11 @@ export async function configureStartupExtensions(
       ) => Promise<void>,
     ): Promise<void> => {
       await ensureResolvedForLoaders();
+      if (resolutionFailed) {
+        await checkDatastoreFallback((w) => {
+          if (!options.suppressWarning?.(w)) logger.warn`${w.error}`;
+        });
+      }
       await runDeferredReconcileOnce();
       const lockfilePath = lockfilePathNow();
       let repository: ExtensionRepository;
@@ -949,6 +1004,42 @@ export async function configureStartupExtensions(
           ),
       )
     );
+    auditSinkTypeRegistry.setLoader(() =>
+      withLoaderContext(
+        auditSinkTypeRegistry,
+        (lockfilePath, repository, localLockfilePath) =>
+          loadUserAuditSinks(
+            repoDir,
+            marker,
+            denoRuntime,
+            mergeManifestDirs(sourceAuditSinksDirs, "auditSinks"),
+            lazyResolver,
+            repository,
+            quiet,
+            effectiveExtDir,
+            lockfilePath,
+            localLockfilePath,
+          ),
+      )
+    );
+    eventSourceTypeRegistry.setLoader(() =>
+      withLoaderContext(
+        eventSourceTypeRegistry,
+        (lockfilePath, repository, localLockfilePath) =>
+          loadUserEventSources(
+            repoDir,
+            marker,
+            denoRuntime,
+            mergeManifestDirs(sourceEventSourcesDirs, "eventSources"),
+            lazyResolver,
+            repository,
+            quiet,
+            effectiveExtDir,
+            lockfilePath,
+            localLockfilePath,
+          ),
+      )
+    );
 
     if (checkLocalFiles) {
       await checkForSupersededSkills(repoDir, marker, deferredWarnings);
@@ -980,7 +1071,7 @@ export function runsLocallyWithServeUpstream(
 }
 
 export function isThinClientCommand(
-  commandInfo: { command: string; optionKeys: string[] },
+  commandInfo: { command: string; subcommand?: string; optionKeys: string[] },
   readEnv: (name: string) => string | undefined = (name) => Deno.env.get(name),
   /**
    * the command runs locally with serve as its v3 datastore's upstream: only an
@@ -989,6 +1080,8 @@ export function isThinClientCommand(
   servesUpstreamLocally = false,
 ): boolean {
   if (commandInfo.command === "serve") return false;
+  // reads the workspace's own repo, and --server names where it would go
+  if (isWorkspacePromote(commandInfo)) return false;
   if (commandInfo.optionKeys.includes("--server")) return true;
   if (servesUpstreamLocally) return false;
   return Boolean(readEnv("SWAMP_SERVE_URL") || readEnv("SWAMP_SERVER_URL"));
@@ -1066,6 +1159,7 @@ export function configureExtensionAutoResolver(
           ),
         getChecksum: (name, version, channel, signal) =>
           extensionClient.getChecksum(name, version, apiKey, channel, signal),
+        getVersionDependencies: versionDependencies(extensionClient, apiKey),
         archiveCache: createDefaultExtensionArchiveCache(),
         lockfilePath: effectiveLockfilePath,
         repoDir,
@@ -1089,15 +1183,56 @@ export function configureExtensionAutoResolver(
           repoRoot: repoDir,
           mountedSourceDirs,
         }),
+        ...(isExtensionBackedDatastore(marker)
+          ? {
+            localRecordPolicy: createLocalRecordPolicy({
+              sharedLockfilePath: () => {
+                if (!isManagedConfigBaseResolved(repoDir)) return undefined;
+                const shared =
+                  resolveManagedConfigPaths(repoDir, marker).lockfilePath;
+                return resolve(shared) === resolve(effectiveLockfilePath)
+                  ? undefined
+                  : shared;
+              },
+              repoTrustedCollectives: () =>
+                resolveTrustedCollectives(marker, undefined),
+            }),
+          }
+          : {}),
       }),
       output: createAutoResolveOutputAdapter(outputMode),
     }),
   );
 }
 
+function isWorkspacePromote(
+  commandInfo: Pick<CommandInvocationData, "command" | "subcommand">,
+): boolean {
+  return commandInfo.command === "workspace" &&
+    commandInfo.subcommand === "promote";
+}
+
+// it reads registered workspaces as YAML only, so the cwd repo's extensions
+// and catalog are never set up for it
+function isCrossWorkspaceSearch(commandInfo: CommandInvocationData): boolean {
+  const behaviorSearch = (isBehaviorGroupWord(commandInfo.command) ||
+    commandInfo.command === MODEL_GROUP_WORD) &&
+    (commandInfo.subcommand === "search" ||
+      commandInfo.subcommand === "list");
+  const workflowSearch = commandInfo.command === "workflow" &&
+    (commandInfo.subcommand === "search" ||
+      commandInfo.subcommand === "list");
+  return (behaviorSearch || workflowSearch) &&
+    commandInfo.optionKeys.some((key) =>
+      key === "--all-workspaces" || key === "--workspace"
+    );
+}
+
 export function commandNeedsLoaderSetup(args: string[]): boolean {
   const commandInfo = extractCommandInfo(args);
+  if (isWorkspacePromote(commandInfo)) return true;
   if (NON_REPO_COMMANDS.has(commandInfo.command)) return false;
+  if (isCrossWorkspaceSearch(commandInfo)) return false;
   if (commandInfo.command === "audit" && commandInfo.subcommand === "record") {
     return false;
   }
@@ -1134,6 +1269,8 @@ export interface DeferredWarning {
     | "datastore"
     | "report"
     | "webhook"
+    | "auditSink"
+    | "eventSource"
     | "extensions"
     | "skills"
     | "skill-migration";
@@ -1141,17 +1278,53 @@ export interface DeferredWarning {
   error: string;
 }
 
+export function emitDeferredWarnings(
+  warnings: readonly DeferredWarning[],
+  hidden: boolean,
+  log: Logger,
+): void {
+  if (hidden) return;
+  for (const warning of warnings) {
+    if (
+      warning.kind === "extensions" || warning.kind === "skills" ||
+      warning.kind === "skill-migration"
+    ) {
+      log.warn`${warning.error}`;
+    } else {
+      const kind = warning.kind === "model" ? "behavior" : warning.kind;
+      log.warn`Failed to load user ${kind} ${warning.file}: ${warning.error}`;
+    }
+  }
+}
+
 const MISSING_PULLED_EXTENSIONS_MARKER =
   "pulled extension(s) have missing source files";
+const STALE_PULLED_EXTENSIONS_MARKER =
+  "pulled extension(s) on disk do not match the lockfile version";
+const DATASTORE_EXTENSION_UNRESOLVED_MARKER =
+  "and the datastore cannot be resolved";
 
 export function shouldSuppressMissingExtensionsWarning(
   commandInfo: CommandInvocationData,
   warning: DeferredWarning,
 ): boolean {
+  // args are redacted, so any pull or named update is taken as the datastore
+  // extension's repair; a pull of another extension refuses and names its own
+  // remedy
+  if (
+    commandInfo.command === "extension" &&
+    warning.kind === "extensions" &&
+    warning.error.includes(DATASTORE_EXTENSION_UNRESOLVED_MARKER) &&
+    (commandInfo.subcommand === "pull" ||
+      (commandInfo.subcommand === "update" && commandInfo.args.length > 0))
+  ) {
+    return true;
+  }
   return commandInfo.command === "extension" &&
     commandInfo.subcommand === "install" &&
     warning.kind === "extensions" &&
-    warning.error.includes(MISSING_PULLED_EXTENSIONS_MARKER);
+    (warning.error.includes(MISSING_PULLED_EXTENSIONS_MARKER) ||
+      warning.error.includes(STALE_PULLED_EXTENSIONS_MARKER));
 }
 
 /**
@@ -1219,6 +1392,7 @@ async function loadUserModels(
       repository,
       new ProcessBundleProber(),
       createDenoInfoModuleGraphReader,
+      VERSION,
     );
     const pulledDirs = await enumeratePulledExtensionDirs(
       lockfilePath,
@@ -1271,6 +1445,7 @@ async function loadUserModels(
           repository,
           undefined,
           createDenoInfoModuleGraphReader,
+          VERSION,
         ),
         absoluteModelsDir,
         [
@@ -1359,6 +1534,7 @@ async function loadUserVaults(
       repository,
       new ProcessBundleProber(),
       createDenoInfoModuleGraphReader,
+      VERSION,
     );
     const modelsDir = resolveModelsDir(marker);
     const lockfilePath = managedLockfilePath ?? join(
@@ -1449,6 +1625,7 @@ async function loadUserDatastores(
       repository,
       new ProcessBundleProber(),
       createDenoInfoModuleGraphReader,
+      VERSION,
     );
     const modelsDir = resolveModelsDir(marker);
     const lockfilePath = managedLockfilePath ?? join(
@@ -1545,6 +1722,7 @@ async function loadUserReports(
       repository,
       new ProcessBundleProber(),
       createDenoInfoModuleGraphReader,
+      VERSION,
     );
     const modelsDir = resolveModelsDir(marker);
     const lockfilePath = managedLockfilePath ?? join(
@@ -1636,6 +1814,7 @@ async function loadUserWebhooks(
       repository,
       new ProcessBundleProber(),
       createDenoInfoModuleGraphReader,
+      VERSION,
     );
     const modelsDir = resolveModelsDir(marker);
     const lockfilePath = managedLockfilePath ?? join(
@@ -1699,12 +1878,195 @@ async function loadUserWebhooks(
   }
 }
 
+async function loadUserAuditSinks(
+  repoDir: string,
+  marker: RepoMarkerData | null,
+  denoRuntime: EmbeddedDenoRuntime,
+  sourceDirs: string[] = [],
+  resolverFactory?: () => Promise<DatastorePathResolver | undefined>,
+  repository?: ExtensionRepository,
+  _quiet = false,
+  extensionsDir?: string,
+  managedLockfilePath?: string,
+  localLockfilePath?: string,
+): Promise<void> {
+  try {
+    const extBase = extensionsDir ?? repoDir;
+    const auditSinksDir = resolveAuditSinksDir(marker);
+    const absoluteAuditSinksDir = isAbsolute(auditSinksDir)
+      ? auditSinksDir
+      : resolve(extBase, auditSinksDir);
+
+    const resolver = resolverFactory ? await resolverFactory() : undefined;
+    const loader = new ExtensionLoader(
+      denoRuntime,
+      auditSinkKindAdapter,
+      repoDir,
+      resolver,
+      repository,
+      new ProcessBundleProber(),
+      createDenoInfoModuleGraphReader,
+      VERSION,
+    );
+    const modelsDir = resolveModelsDir(marker);
+    const lockfilePath = managedLockfilePath ?? join(
+      isAbsolute(modelsDir) ? modelsDir : resolve(repoDir, modelsDir),
+      "upstream_extensions.json",
+    );
+    const pulledDirs = await enumeratePulledExtensionDirs(
+      lockfilePath,
+      repoDir,
+      "auditSinks",
+      undefined,
+      localLockfilePath,
+    );
+
+    if (repository) {
+      auditSinkTypeRegistry.setTypeLoader(async (type) => {
+        await loader.loadSingleType(type);
+      });
+
+      const result = await loader.buildIndex(absoluteAuditSinksDir, {
+        additionalDirs: [...sourceDirs, ...pulledDirs],
+        indexOnly: true,
+      });
+
+      throwOnTransientLoadFailures(result.failed, "auditSink");
+
+      for (const failure of result.failed) {
+        logger
+          .warn`Failed to load user audit sink ${failure.file}: ${failure.error}`;
+      }
+    } else {
+      const result = await loader.load(absoluteAuditSinksDir, {
+        additionalDirs: [...sourceDirs, ...pulledDirs],
+        skipAlreadyRegistered: true,
+      });
+
+      throwOnTransientLoadFailures(result.failed, "auditSink");
+
+      for (const failure of result.failed) {
+        logger
+          .warn`Failed to load user audit sink ${failure.file}: ${failure.error}`;
+      }
+    }
+  } catch (error) {
+    if (error instanceof UserError) throw error;
+    if (error instanceof Deno.errors.NotFound) return;
+    if (isMissingHomeError(error)) return;
+    if (isTransientError(error)) {
+      throw new UserError(
+        `Failed to load extension audit sinks: ${
+          error instanceof Error ? error.message : String(error)
+        }. ` +
+          "If another swamp process is writing the extension index, retry once it finishes.",
+        "lock_timeout",
+      );
+    }
+    logger
+      .warn`Failed to load user audit sink extensions: ${
+      error instanceof Error ? error.message : String(error)
+    }`;
+  }
+}
+
+async function loadUserEventSources(
+  repoDir: string,
+  marker: RepoMarkerData | null,
+  denoRuntime: EmbeddedDenoRuntime,
+  sourceDirs: string[] = [],
+  resolverFactory?: () => Promise<DatastorePathResolver | undefined>,
+  repository?: ExtensionRepository,
+  _quiet = false,
+  extensionsDir?: string,
+  managedLockfilePath?: string,
+  localLockfilePath?: string,
+): Promise<void> {
+  try {
+    const extBase = extensionsDir ?? repoDir;
+    const eventSourcesDir = resolveEventSourcesDir(marker);
+    const absoluteEventSourcesDir = isAbsolute(eventSourcesDir)
+      ? eventSourcesDir
+      : resolve(extBase, eventSourcesDir);
+
+    const resolver = resolverFactory ? await resolverFactory() : undefined;
+    const loader = new ExtensionLoader(
+      denoRuntime,
+      eventSourceKindAdapter,
+      repoDir,
+      resolver,
+      repository,
+      new ProcessBundleProber(),
+      createDenoInfoModuleGraphReader,
+      VERSION,
+    );
+    const modelsDir = resolveModelsDir(marker);
+    const lockfilePath = managedLockfilePath ?? join(
+      isAbsolute(modelsDir) ? modelsDir : resolve(repoDir, modelsDir),
+      "upstream_extensions.json",
+    );
+    const pulledDirs = await enumeratePulledExtensionDirs(
+      lockfilePath,
+      repoDir,
+      "eventSources",
+      undefined,
+      localLockfilePath,
+    );
+
+    if (repository) {
+      eventSourceTypeRegistry.setTypeLoader(async (type) => {
+        await loader.loadSingleType(type);
+      });
+
+      const result = await loader.buildIndex(absoluteEventSourcesDir, {
+        additionalDirs: [...sourceDirs, ...pulledDirs],
+        indexOnly: true,
+      });
+
+      throwOnTransientLoadFailures(result.failed, "eventSource");
+
+      for (const failure of result.failed) {
+        logger
+          .warn`Failed to load user event source ${failure.file}: ${failure.error}`;
+      }
+    } else {
+      const result = await loader.load(absoluteEventSourcesDir, {
+        additionalDirs: [...sourceDirs, ...pulledDirs],
+        skipAlreadyRegistered: true,
+      });
+
+      throwOnTransientLoadFailures(result.failed, "eventSource");
+
+      for (const failure of result.failed) {
+        logger
+          .warn`Failed to load user event source ${failure.file}: ${failure.error}`;
+      }
+    }
+  } catch (error) {
+    if (error instanceof UserError) throw error;
+    if (error instanceof Deno.errors.NotFound) return;
+    if (isMissingHomeError(error)) return;
+    if (isTransientError(error)) {
+      throw new UserError(
+        `Failed to load extension event sources: ${
+          error instanceof Error ? error.message : String(error)
+        }. ` +
+          "If another swamp process is writing the extension index, retry once it finishes.",
+        "lock_timeout",
+      );
+    }
+    logger
+      .warn`Failed to load user event source extensions: ${
+      error instanceof Error ? error.message : String(error)
+    }`;
+  }
+}
+
 /**
  * entries found only in the in-repo lockfile are reported separately, since
- * extension install restores only the resolved one; an entry already gone
- * entirely awaits the auto-resolver and is not reported
+ * extension install restores only the resolved one
  */
-export async function checkForMissingPulledExtensions(
+export async function checkPulledExtensionsOnDisk(
   repoDir: string,
   lockfilePath: string,
   localLockfilePath: string | undefined,
@@ -1713,6 +2075,7 @@ export async function checkForMissingPulledExtensions(
   // advisory: anything that goes wrong warns rather than failing startup
   let installed: InstalledEntries;
   let found: MissingPulledExtension[];
+  let stale: StalePulledExtension[];
   try {
     installed = await readInstalledEntries(lockfilePath, localLockfilePath);
     found = await findMissingPulledExtensions(
@@ -1720,12 +2083,31 @@ export async function checkForMissingPulledExtensions(
       installed,
       localLockfilePath,
     );
+    stale = findStalePulledExtensions(repoDir, installed);
   } catch (error) {
     logger.warn`Cannot check pulled extensions: ${
       error instanceof Error ? error.message : String(error)
     }`;
     return;
   }
+  // pulling would record an auto-resolved extension in the team's lockfile,
+  // so its remedy is an auto-resolver reinstall. all of its paths, skill dirs
+  // included, must go or the auto-resolver treats it as installed
+  const reinstallRemedy = (names: string[]) => {
+    const toRemove = names.map((name) => {
+      const paths = pathsToRemoveForReinstall(
+        repoDir,
+        name,
+        installed.entries,
+      );
+      return paths.length > 0 ? `${name}: ${paths.join(", ")}` : name;
+    });
+    return `To reinstall them, delete what each installed ` +
+      `(${toRemove.join("; ")}) and the auto-resolver reinstalls it on ` +
+      `next use. Don't use 'swamp extension pull': it would pin the ` +
+      `extension in the team's lockfile.`;
+  };
+
   // gone entirely and awaiting the auto-resolver: nothing to repair
   const missing = found
     .filter((m) => !m.installsOnNextUse)
@@ -1746,33 +2128,139 @@ export async function checkForMissingPulledExtensions(
     report({
       kind: "extensions",
       file: lockfilePath,
-      error: `${shared.length} pulled extension(s) have missing source files: ${
+      error: `${shared.length} ${MISSING_PULLED_EXTENSIONS_MARKER}: ${
         describe(shared)
       }. Run 'swamp extension install' to restore them.`,
     });
   }
   if (local.length > 0) {
-    // pulling would record the extension in the team's lockfile, so the remedy
-    // is an auto-resolver reinstall. all of an extension's paths, skill dirs
-    // included, must go or the auto-resolver treats it as installed
-    const toRemove = local.map(({ name }) => {
-      const paths = pathsToRemoveForReinstall(
-        repoDir,
-        name,
-        installed.entries,
-      );
-      return paths.length > 0 ? `${name}: ${paths.join(", ")}` : name;
-    });
     report({
       kind: "extensions",
       file: localLockfilePath ?? lockfilePath,
       error:
         `${local.length} auto-resolved extension(s) have missing source files: ${
           describe(local)
-        }. To reinstall them, delete what each installed ` +
-        `(${toRemove.join("; ")}) and the auto-resolver reinstalls it on ` +
-        `next use. Don't use 'swamp extension pull': it would pin the ` +
-        `extension in the team's lockfile.`,
+        }. ${reinstallRemedy(local.map((m) => m.name))}`,
+    });
+  }
+
+  const describeStale = (items: StalePulledExtension[]) =>
+    items.map((s) =>
+      `${s.name} (on disk ${s.onDiskVersion}, lockfile pins ${s.pinnedVersion})`
+    ).join(", ");
+  const staleShared = stale.filter((s) => !s.autoResolved);
+  const staleLocal = stale.filter((s) => s.autoResolved);
+  if (staleShared.length > 0) {
+    report({
+      kind: "extensions",
+      file: lockfilePath,
+      error: `${staleShared.length} ${STALE_PULLED_EXTENSIONS_MARKER}: ${
+        describeStale(staleShared)
+      }. Run 'swamp extension install' to install the pinned versions.`,
+    });
+  }
+  if (staleLocal.length > 0) {
+    report({
+      kind: "extensions",
+      file: localLockfilePath ?? lockfilePath,
+      error:
+        `${staleLocal.length} auto-resolved extension(s) on disk do not match the lockfile version: ${
+          describeStale(staleLocal)
+        }. ${reinstallRemedy(staleLocal.map((s) => s.name))}`,
+    });
+  }
+}
+
+/**
+ * reads only the in-repo lockfile, the one readable without a base: an
+ * extension pinned only in the datastore's own lockfile cannot be checked here
+ */
+export async function checkDatastoreExtensionOnDisk(
+  repoDir: string,
+  datastoreType: string,
+  reason: string | undefined,
+  report: (warning: DeferredWarning) => void,
+): Promise<void> {
+  const lockfilePath = managedConfigLockfilePath(repoDir);
+  let installed: InstalledEntries;
+  let found: MissingPulledExtension[];
+  let stale: StalePulledExtension[];
+  try {
+    // no registry lookup at startup: a name that is not a prefix of the type
+    // is not recognised
+    const candidates = await datastoreExtensionCandidates(datastoreType);
+    const all = await readInstalledEntries(lockfilePath);
+    installed = {
+      entries: Object.fromEntries(
+        Object.entries(all.entries).filter(([name]) =>
+          candidates.includes(name)
+        ),
+      ),
+      localOnly: new Set(),
+    };
+    found = await findMissingPulledExtensions(repoDir, installed, undefined);
+    stale = findStalePulledExtensions(repoDir, installed);
+  } catch (error) {
+    logger.warn`Cannot check the datastore extension: ${
+      error instanceof Error ? error.message : String(error)
+    }`;
+    return;
+  }
+
+  // a pin older than the tree on disk is an auto-resolve leftover the team's
+  // lockfile has moved past; its pull would be a downgrade
+  const leftovers = new Set(
+    stale.filter((s) =>
+      CalVer.isValid(s.onDiskVersion) && CalVer.isValid(s.pinnedVersion) &&
+      CalVer.compare(
+          CalVer.create(s.onDiskVersion),
+          CalVer.create(s.pinnedVersion),
+        ) > 0
+    ).map((s) => s.name),
+  );
+  const problems = new Map<string, string[]>();
+  const add = (name: string, problem: string) => {
+    if (leftovers.has(name)) return;
+    problems.set(name, [...(problems.get(name) ?? []), problem]);
+  };
+  // gone entirely, it is auto-installed by the command after this warning
+  // would print, so warning would be a false alarm on a fresh checkout
+  for (const m of found) {
+    if (m.state === "absent") continue;
+    add(
+      m.name,
+      `has missing source files (e.g. ${m.missingFiles.join(", ")})`,
+    );
+  }
+  for (const s of stale) {
+    add(
+      s.name,
+      `is ${s.onDiskVersion} on disk but the lockfile pins ${s.pinnedVersion}`,
+    );
+  }
+
+  // a schema rejection carries a multi-line Zod message; its first line names it
+  const detail = reason
+    ? ` (${reason.split("\n")[0].trim().replace(/[\s:.[{]+$/, "")})`
+    : "";
+  for (const [name, list] of problems) {
+    // the lockfile and the marker are repo-controlled and this command is
+    // meant to be pasted into a shell, so only a well-formed name and version
+    // are interpolated
+    const pinned: unknown = installed.entries[name]?.version;
+    const ref = !isExtensionName(name)
+      ? "<datastore extension>"
+      : typeof pinned === "string" && CalVer.isValid(pinned)
+      ? `${name}@${pinned}`
+      : name;
+    report({
+      kind: "extensions",
+      file: lockfilePath,
+      error: `The pulled extension for the ${datastoreType} datastore, ` +
+        `${name}, ${list.join(" and ")}, ` +
+        `${DATASTORE_EXTENSION_UNRESOLVED_MARKER}${detail}. Run ` +
+        `'swamp extension pull ${ref} --force' to reinstall it; ` +
+        `'swamp extension install' cannot run until the datastore resolves.`,
     });
   }
 }
@@ -1842,6 +2330,7 @@ export function resolveTelemetryEndpoint(
 }
 
 import { resolveTrustedCollectives } from "../libswamp/extensions/trust.ts";
+import { versionDependencies } from "../libswamp/extensions/pull.ts";
 
 /**
  * telemetry is global: every run spools to the single user-level directory. a
@@ -1885,21 +2374,7 @@ async function initTelemetryService(
         await markerRepo.write(repoPath, marker);
       }
 
-      // local variable only: the marker is not mutated so the expression text
-      // survives future writes
-      if (repoId) {
-        try {
-          const resolved = await resolveDatastoreExpressions(
-            { v: repoId },
-            { repoDir },
-          );
-          repoId = String(resolved.v);
-        } catch {
-          // Expression resolution failure in telemetry init is non-fatal —
-          // fall back to the raw string so the CLI still starts.
-          logger.warn`Failed to resolve repoId expression, using raw value`;
-        }
-      }
+      repoId = telemetryRepoId(repoId);
 
       configuredAiTools = marker.tools;
       externalDatastore = isExternalDatastoreConfigured(marker.datastore);
@@ -2060,7 +2535,8 @@ async function recordAndFlushError(
   error: Error,
   sensitiveValues: readonly string[],
 ): Promise<void> {
-  await telemetryCtx.service.recordError(
+  await recordCommandFailure(
+    telemetryCtx.service,
     invocation,
     startTime,
     error,
@@ -2074,6 +2550,8 @@ function endInvocation(): void {
   // runCli is the single setter and must be the single clearer.
   clearActiveTelemetryService();
   clearActiveTelemetryContext();
+  clearInvocationModelType();
+  setStartupRepo(undefined);
   setApiKeyFileOverride(undefined);
   endAuthGateSession();
 }
@@ -2223,6 +2701,12 @@ export async function runCli(args: string[]): Promise<void> {
   }, () => runInvocation(args, commandInfo));
 }
 
+/** imported on use: only workspace promote starts in another folder */
+async function startupWorkspaceFolder(name: string): Promise<string> {
+  const { workspaceFolder } = await import("./workspace_folder.ts");
+  return await workspaceFolder(name);
+}
+
 async function runInvocation(
   args: string[],
   commandInfo: CommandInvocationData,
@@ -2233,6 +2717,17 @@ async function runInvocation(
   const colorEnabled = applyColorPolicy(
     commandInfo.globalOptions.includes("--no-color"),
   );
+
+  if (
+    isGuidedFlowEnabled((name) => Deno.env.get(name)) &&
+    shouldShowWelcome(
+      args,
+      Deno.stdout.isTerminal() && Deno.stdin.isTerminal(),
+    )
+  ) {
+    writeOutput(renderWelcome(colorEnabled));
+    return;
+  }
 
   // before any per-run state, so a failed import has nothing to unwind
   const loadedCommands = await loadCommands(args);
@@ -2431,13 +2926,29 @@ async function runInvocation(
     hook: hookMode || isDispatchRunnerCommand(commandInfo),
   });
 
+  // help and version run no command, so they open no workspace
+  const startupRepo = await resolveStartupRepo(
+    gateTiming === "exempt" ? undefined : commandTree,
+    args,
+    repoDir,
+    { workspaceFolder: startupWorkspaceFolder },
+  );
+  setStartupRepo(startupRepo);
+  if (startupRepo.kind === "workspace") {
+    setServeUpstreamCommandPath(PROMOTE_COMMAND_PATH);
+  }
+  // undefined for a promote that names no usable workspace
+  const startupRepoDir = startupRepo.kind === "none"
+    ? undefined
+    : startupRepo.repoDir;
+
   // hook commands skip this: a null marker gives the default info log level and
   // no serverAddress fallback
   let marker: RepoMarkerData | null = null;
-  if (!hookMode) {
+  if (!hookMode && startupRepoDir !== undefined) {
     try {
       const markerRepo = new RepoMarkerRepository();
-      const repoPath = RepoPath.create(repoDir);
+      const repoPath = RepoPath.create(startupRepoDir);
       marker = await markerRepo.read(repoPath);
     } catch {
       // Not in a swamp repo - marker stays null
@@ -2448,23 +2959,24 @@ async function runInvocation(
   // serve as upstream: only an explicit --server sends them to serve
   setImplicitServeRouting(!runsLocallyWithServeUpstream(marker, commandInfo));
 
-  // relative paths resolve against the repo's place in the git main working
-  // tree, so worktrees see the same sibling sources as the main checkout
+  // see resolveSourceBaseDirs and expandSourcePaths for where sources resolve
   let resolvedSources: ResolvedSourceDirs[] = [];
-  if (!hookMode) {
-    const sourcesConfig = await readSwampSources(repoDir);
+  if (!hookMode && startupRepoDir !== undefined) {
+    const sourcesConfig = await readSwampSources(startupRepoDir);
     if (sourcesConfig) {
-      const { baseDir, legacyBaseDir } = await resolveSourceBaseDirs(
-        repoDir,
-      );
+      const { baseDir, legacyBaseDir, workingTree } =
+        await resolveSourceBaseDirs(
+          startupRepoDir,
+        );
       // logging starts only after Cliffy parses, so buffer the warning for a
       // source still resolved against the git root
       if (legacyBaseDir !== undefined) await bufferStartupWarnings();
       const expanded = await expandSourcePaths(
         sourcesConfig,
-        repoDir,
+        startupRepoDir,
         baseDir,
         legacyBaseDir,
+        workingTree,
       );
       const { resolved } = await resolveSourceExtensionDirs(
         expanded,
@@ -2477,7 +2989,9 @@ async function runInvocation(
   // registry.ensureLoaded(); loaders log warnings directly since logging is
   // initialized by then
   const deferredWarnings: DeferredWarning[] = [];
-  if (commandNeedsLoaderSetup(args) && marker !== null) {
+  const needsLoaders = startupRepo.kind === "workspace" ||
+    commandNeedsLoaderSetup(args);
+  if (needsLoaders && marker !== null && startupRepoDir !== undefined) {
     await withActiveSpan(
       bootstrapSpan,
       () =>
@@ -2486,17 +3000,20 @@ async function runInvocation(
           // would be dropped otherwise: logging starts only after Cliffy parses
           await bufferStartupWarnings();
           await configureStartupExtensions({
-            repoDir,
+            repoDir: startupRepoDir,
             marker,
             resolvedSources,
             deferredWarnings,
             quiet: isQuietFromArgs(args),
-            extensionsDir,
-            thinClient: isThinClientCommand(
-              commandInfo,
-              undefined,
-              runsLocallyWithServeUpstream(marker, commandInfo),
-            ),
+            extensionsDir: startupRepo.kind === "current"
+              ? extensionsDir
+              : undefined,
+            thinClient: startupRepo.kind === "current" &&
+              isThinClientCommand(
+                commandInfo,
+                undefined,
+                runsLocallyWithServeUpstream(marker, commandInfo),
+              ),
             deferCatalog: defersExtensionCatalog(commandInfo),
             suppressWarning: (warning) =>
               shouldSuppressMissingExtensionsWarning(commandInfo, warning),
@@ -2525,24 +3042,17 @@ async function runInvocation(
         if (creds.apiKey) setCollectiveToken(creds.apiKey);
         if (isCollectiveToken()) {
           const scopeFingerprint = await keyFingerprint(creds.apiKey);
-          const cachedScopes = await authRepo.loadScopeCache(scopeFingerprint);
-          if (cachedScopes) {
-            setAuthScopes(cachedScopes);
-          } else {
-            const response = await gateWhoamiOr(
-              gateOutcome,
-              creds.serverUrl,
-              creds.apiKey,
-            );
-            if (response.authenticated) {
-              setAuthScopes(response.scopes);
-              if (response.scopes && configDirOwned) {
-                await authRepo.saveScopeCache(
-                  scopeFingerprint,
-                  response.scopes,
-                );
-              }
-            }
+          const { scopes, fromLiveAnswer } = await resolveCollectiveTokenScopes(
+            {
+              loadScopeCache: () => authRepo.loadScopeCache(scopeFingerprint),
+              whoami: () =>
+                gateWhoamiOr(gateOutcome, creds.serverUrl, creds.apiKey),
+              gate: gateOutcome,
+            },
+          );
+          setAuthScopes(scopes);
+          if (fromLiveAnswer && scopes && configDirOwned) {
+            await authRepo.saveScopeCache(scopeFingerprint, scopes);
           }
         } else if (!creds.username) {
           const response = await gateWhoamiOr(
@@ -2593,28 +3103,38 @@ async function runInvocation(
   if (!hookMode) {
     const autoResolverIdentity = await loadIdentity();
     setAuthenticated(Boolean(autoResolverIdentity.bearerToken));
-    if (!commandNeedsLoaderSetup(args) || marker === null) {
-      await ensureManagedConfigBase(repoDir, marker);
+    if (startupRepo.kind === "current") {
+      if (!needsLoaders || marker === null) {
+        await ensureManagedConfigBase(repoDir, marker);
+      }
+      configureExtensionAutoResolver(
+        repoDir,
+        marker,
+        authCollectives,
+        getOutputModeFromArgs(args),
+        autoResolverIdentity,
+        resolveAutoResolverLockfilePath(repoDir, marker),
+        flattenSourceKindDirs(resolvedSources),
+      );
+    } else {
+      // a promote reads the workspace as it is and installs nothing in it
+      setAutoResolver(null);
     }
-    configureExtensionAutoResolver(
-      repoDir,
-      marker,
-      authCollectives,
-      getOutputModeFromArgs(args),
-      autoResolverIdentity,
-      resolveAutoResolverLockfilePath(repoDir, marker),
-      flattenSourceKindDirs(resolvedSources),
-    );
   }
 
   // Cliffy's own reading of -q, for the notices printed after the command;
   // startup code that fires before parsing has only the isQuietFromArgs
   // pre-parse
   let quietRequested = false;
+  let noticeMode: OutputMode = getOutputModeFromArgs(args);
 
   const cli = createRootCommand(colorEnabled)
     .globalAction(async function (options: GlobalOptions) {
       const outputMode = getOutputModeFromArgs(args);
+      const startupWarningsHidden = fallbackHidesStartupWarnings(
+        outputMode,
+        noticeMode,
+      );
       setConsoleGuardJsonMode(outputMode === "json");
       quietRequested = options.quiet ?? false;
       setLockProgressQuiet(quietRequested);
@@ -2652,20 +3172,11 @@ async function runInvocation(
         // entirely, or -v corrupts whatever the caller pipes
         stderrOnly: isValueOnlyStdoutCommand(commandInfo),
         jsonLogLines: isJsonLogLineCommand(commandInfo),
+        replayStartupWarnings: !startupWarningsHidden,
       });
 
-      for (const warning of deferredWarnings) {
-        if (
-          warning.kind === "extensions" || warning.kind === "skills" ||
-          warning.kind === "skill-migration"
-        ) {
-          logger.warn`${warning.error}`;
-        } else {
-          const kind = warning.kind === "model" ? "behavior" : warning.kind;
-          logger
-            .warn`Failed to load user ${kind} ${warning.file}: ${warning.error}`;
-        }
-      }
+      emitDeferredWarnings(deferredWarnings, startupWarningsHidden, logger);
+      replayPendingMarkerWarnings({ hidden: startupWarningsHidden });
 
       if (gateOutcome?.kind === "pass" && gateOutcome.warning) {
         renderAuthGateWarning(outputMode, gateOutcome.warning);
@@ -2680,8 +3191,12 @@ async function runInvocation(
   // needs it whether the parse succeeds or throws. raw redacted values stay in
   // memory only, to scrub them from an error message; they are never recorded
   const redactedValues: string[] = [];
-  const telemetryInvocation = toRecordedInvocation(
-    resolveTelemetryInvocation(cli, args, redactedValues),
+  const invocation = resolveTelemetryInvocation(cli, args, redactedValues);
+  const telemetryInvocation = toRecordedInvocation(invocation);
+  // read by globalAction, which runs inside cli.parse below
+  noticeMode = noticeOutputMode(
+    getOutputModeFromArgs(args),
+    invokedCommandOf(cli, invocation.commandPath),
   );
 
   bootstrapSpan.end();
@@ -2756,7 +3271,8 @@ async function runInvocation(
       if (telemetryCtx) {
         await withSpan("swamp.cli.teardown.telemetry", {}, async () => {
           try {
-            await telemetryCtx.service.recordSuccess(
+            await recordCommandSuccess(
+              telemetryCtx.service,
               telemetryInvocation,
               startTime,
             );
@@ -2784,7 +3300,7 @@ async function runInvocation(
         schedulerRefreshed = refresh.outcome === "refreshed";
         if (
           refresh.outcome === "failed" &&
-          postCommandNoticesAllowed(getOutputModeFromArgs(args), quietRequested)
+          postCommandNoticesAllowed(noticeMode, quietRequested)
         ) {
           console.error(
             `\n⚠ Could not re-register the autoupdate scheduler: ${refresh.error}` +
@@ -2799,7 +3315,7 @@ async function runInvocation(
         finishInboxNotice({
           poll: inboxPoll,
           notice: inbox.notice,
-          outputMode: getOutputModeFromArgs(args),
+          outputMode: noticeMode,
           quiet: quietRequested,
           // `workflow run` and `behavior run` report a failed run through the
           // exit code and return normally, so a clean return alone is not a
@@ -2811,7 +3327,7 @@ async function runInvocation(
 
       await withSpan("swamp.cli.teardown.update_check", {}, async () => {
         if (!isUpdateCheckDisabledByEnv() && !isDevBuild(VERSION)) {
-          const outputMode = getOutputModeFromArgs(args);
+          const outputMode = noticeMode;
           const commandName = commandInfo.command;
 
           if (
@@ -2943,7 +3459,7 @@ async function runInvocation(
           finishAccountNotice({
             poll: accountNoticePoll,
             eligible: accountNotice.eligible,
-            outputMode: getOutputModeFromArgs(args),
+            outputMode: noticeMode,
             quiet: quietRequested,
             succeeded: commandSucceeded(Deno.exitCode),
             show: () =>
@@ -2977,7 +3493,7 @@ async function runInvocation(
     await finishInboxNotice({
       poll: inboxPoll,
       notice: false,
-      outputMode: getOutputModeFromArgs(args),
+      outputMode: noticeMode,
       quiet: quietRequested,
       succeeded: false,
       show: () => Promise.resolve(null),
@@ -2985,7 +3501,7 @@ async function runInvocation(
     await finishAccountNotice({
       poll: accountNoticePoll,
       eligible: false,
-      outputMode: getOutputModeFromArgs(args),
+      outputMode: noticeMode,
       quiet: quietRequested,
       succeeded: false,
       show: () => Promise.resolve(null),
@@ -2997,7 +3513,12 @@ async function runInvocation(
         telemetryInvocation,
         startTime,
         reported,
-        knownSensitiveValues(redactedValues, repoDir),
+        knownSensitiveValues(
+          startupRepo.kind === "workspace"
+            ? [...redactedValues, startupRepo.repoDir]
+            : redactedValues,
+          repoDir,
+        ),
       );
     }
     throw reported;

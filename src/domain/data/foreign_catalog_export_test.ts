@@ -20,6 +20,7 @@
 import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import {
   acceptForeignExportRows,
+  isSafePathSegment,
   parseForeignNamespaces,
 } from "./foreign_catalog_export.ts";
 import type { CatalogExportRow } from "../datastore/datastore_sync_service.ts";
@@ -129,4 +130,34 @@ Deno.test("acceptForeignExportRows: drops rows claiming the reader's, the solo o
     makeExportRow({ namespace: "team-c", data_name: "forged-third" }),
   ]);
   assertEquals(result, { rows: [honest], rejected: 3 });
+});
+
+Deno.test("acceptForeignExportRows: drops rows whose names would leave the namespace's data tree", () => {
+  const ordinary = makeExportRow({
+    data_name: "ordinary",
+    type_normalized: "command/shell",
+  });
+  const result = acceptForeignExportRows(restoreNamespace("team-b"), [
+    makeExportRow({ data_name: "../../../infra/data/x" }),
+    makeExportRow({ data_name: ".." }),
+    makeExportRow({ data_name: "." }),
+    makeExportRow({ data_name: "" }),
+    makeExportRow({ data_name: "a/b" }),
+    makeExportRow({ data_name: "a\\b" }),
+    makeExportRow({ data_name: "a\0b" }),
+    makeExportRow({ model_id: "../other-model" }),
+    makeExportRow({ type_normalized: "test/../../infra" }),
+    makeExportRow({ type_normalized: "/abs" }),
+    ordinary,
+  ]);
+  assertEquals(result, { rows: [ordinary], rejected: 10 });
+});
+
+Deno.test("isSafePathSegment: accepts one segment and refuses anything that leaves it", () => {
+  for (const segment of ["results", "a..b", "@swamp", "model-001"]) {
+    assertEquals(isSafePathSegment(segment), true, segment);
+  }
+  for (const segment of ["", ".", "..", "a/b", "a\\b", "a\0b"]) {
+    assertEquals(isSafePathSegment(segment), false, JSON.stringify(segment));
+  }
 });

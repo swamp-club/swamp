@@ -23,6 +23,7 @@ import {
   outputSearchPickerLabels,
 } from "./model_output_search.tsx";
 import { captureLog } from "./search_list_test_helpers.ts";
+import { renderOutputScrollback } from "./model_output_search.tsx";
 import type { ModelOutputSearchItem } from "../../libswamp/models/output_search.ts";
 
 const LEGACY = { itemLabel: "outputs", commandName: undefined };
@@ -88,4 +89,40 @@ Deno.test("createModelOutputSearchRenderer: non-interactive log lists matching o
     assertEquals(lines[0].includes("db - run"), false);
     assertEquals(lines[2], `${label}: 1`);
   }
+});
+
+Deno.test("renderOutputScrollback: a run the timer service initiated shows timer as its trigger", () => {
+  const item: ModelOutputSearchItem = {
+    id: "out-1",
+    definitionId: "def-1",
+    type: "@acme/change",
+    methodName: "escalate",
+    status: "succeeded",
+    startedAt: "2026-12-14T00:00:00.000Z",
+  };
+  const detail = (initiatedBy?: string) => ({
+    id: "out-1",
+    definitionId: "def-1",
+    type: "@acme/change",
+    methodName: "escalate",
+    status: "succeeded",
+    startedAt: "2026-12-14T00:00:00.000Z",
+    retryCount: 0,
+    provenance: {
+      definitionHash: "h",
+      modelVersion: "1",
+      triggeredBy: "manual",
+      ...(initiatedBy === undefined ? {} : { initiatedBy }),
+    },
+  });
+  assertEquals(
+    renderOutputScrollback(item, detail("service:lifecycle-timer")).includes(
+      "triggeredBy: timer",
+    ),
+    true,
+  );
+  assertEquals(
+    renderOutputScrollback(item, detail()).includes("triggeredBy: manual"),
+    true,
+  );
 });

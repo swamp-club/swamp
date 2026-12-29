@@ -27,9 +27,11 @@ import {
   RUN_INITIATOR_MISMATCH_CODE,
   RUN_INITIATOR_MISMATCH_REASON,
 } from "../../domain/datastore_v3/commit_authorization.ts";
+import { bindKey } from "../../domain/datastore_v3/intent_key_paths.ts";
 import { Commit, type CommitWriter } from "../../domain/datastore_v3/commit.ts";
 import {
   COMPACTED_TXN_RETENTION_MS,
+  isRunEntry,
   type OutboxEntry,
   type OutboxEntryState,
   type OutboxKey,
@@ -38,8 +40,13 @@ import {
 import { CommitsCompactedError } from "../../domain/datastore_v3/commit_store.ts";
 import {
   behaviorOf,
+  CREATE_REFUSED_CODE,
+  GRANT_MISSING_CODE,
+  isRetryableRejection,
   type RejectedWrite,
   rejectedWritesOf,
+  UNREADABLE_DEFINITION_CODE,
+  UNREADABLE_MOVED_CODE,
 } from "../../domain/datastore_v3/rejected_write.ts";
 import type { DataMetadata } from "../../domain/data/data_metadata.ts";
 import type { TypedChange } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
@@ -48,6 +55,7 @@ import {
   type VersionObservation,
 } from "../../domain/datastore_v3/latest_choice.ts";
 import {
+  carryOfLanded,
   EMPTY_REBASE_CARRY,
   type LatestOutcome,
   mergeRebaseCarry,
@@ -71,6 +79,8 @@ import {
   ServeCommitMayLandError,
   ServeCommitRefusedError,
   ServeNeverReadError,
+  ServePartitionUnreadableError,
+  ServeTxnIdReusedError,
   ServeUnreachableError,
   ServeUpstreamDivergedError,
   ServeUpstreamError,
@@ -78,6 +88,7 @@ import {
 } from "./serve_upstream_errors.ts";
 import { emitServeOfflineNotice } from "./serve_offline.ts";
 import { CommitNotTriedError } from "./commit_log_unit_of_work.ts";
+import { behaviorCreatedBy } from "./definition_name_claim.ts";
 import { withSpan } from "../tracing/tracer.ts";
 
 const logger = getSwampLogger(["datastore", "v3", "offline"]);
@@ -111,6 +122,7 @@ export interface OfflineFlushPort {
   ): Promise<readonly PromiseSettledResult<unknown>[] | undefined>;
   encodeMetadata(metadata: DataMetadata): Uint8Array;
   storeChunks(namespace: string, bytes: Uint8Array): Promise<BlobRef>;
+  readContent?(blob: BlobRef): Promise<Uint8Array>;
   mark(
     keys: readonly OutboxKey[],
     state: OutboxEntryState,
@@ -137,6 +149,30 @@ export interface OfflineFlushPort {
     partition: PartitionKey,
   ): Promise<ReadonlySet<string>>;
   markSentMaybe?(key: OutboxKey, at: number): Promise<void>;
+  clearSentMaybe?(key: OutboxKey): Promise<void>;
+  provenNeverRan?(txnId: string): boolean;
+  heldLease?(namespace: string, partition: PartitionKey): string | undefined;
+  /**
+   * `compactedThrough` only when serve confirmed it compacted past `afterSeq`
+   * and the rest of its log, read to its head, lacks the txnId; throws when
+   * unread
+   */
+  serveCommitOf?(
+    namespace: string,
+    partition: PartitionKey,
+    txnId: string,
+    afterSeq: number,
+    signal?: AbortSignal,
+  ): Promise<Commit | { readonly compactedThrough: number } | undefined>;
+  /**
+   * the checkout still shows a landed entry's versions at the numbers it queued
+   * them under; one renumbered away, or every one when `to` is unknown, is
+   * retired, any commit there kept
+   */
+  retireQueued?(
+    queued: Commit,
+    renumbered: readonly RetiredVersion[],
+  ): void;
   compactedThrough?(
     namespace: string,
     partition: PartitionKey,
@@ -171,9 +207,31 @@ export interface OfflineFlushReport {
   readonly rejected: number;
   readonly quarantined: number;
   readonly rejectedWrites: readonly RejectedWrite[];
+  readonly waitingWrites: readonly WaitingWrite[];
   readonly renumbered: readonly FlushedVersion[];
   readonly latest: readonly FlushedLatest[];
   readonly latestAtEnd: readonly FlushedLatest[];
+}
+
+/** a version left at the number it was queued under; `to` unknown when unread */
+export type RetiredVersion = Omit<RenumberedVersion, "to"> & {
+  readonly to?: number;
+};
+
+export type WaitingReason =
+  | "lease-held-elsewhere"
+  | "version-refused"
+  | "queued-behind"
+  | "create-not-landed"
+  | "serve-unreachable"
+  | "outcome-unknown"
+  | "local-failure"
+  | "serve-unconfirmed";
+
+export interface WaitingWrite {
+  readonly behavior: string;
+  readonly txnId: string;
+  readonly reason: WaitingReason;
 }
 
 export type FlushedVersion = RenumberedVersion & { readonly behavior: string };
@@ -200,9 +258,14 @@ type EntryOutcome =
     readonly renumbered: readonly RenumberedVersion[];
     readonly latest: readonly LatestOutcome[];
     readonly carry: OfflineRebaseCarry;
+    readonly retire?: readonly RetiredVersion[];
   }
-  | { readonly kind: "waiting" }
-  | { readonly kind: "stop"; readonly sentMaybe?: boolean }
+  | { readonly kind: "waiting"; readonly reason: WaitingReason }
+  | {
+    readonly kind: "stop";
+    readonly sentMaybe?: boolean;
+    readonly local?: boolean;
+  }
   | {
     readonly kind: "rejected";
     readonly reason: string;
@@ -218,6 +281,8 @@ export async function flushOfflineEntries(
     readonly fence: number;
     readonly clock?: () => Date;
     readonly signal?: AbortSignal;
+    /** entries kept after a refusal: a create among them holds its data */
+    readonly held?: readonly OutboxEntry[];
   },
 ): Promise<OfflineFlushReport> {
   const clock = options.clock ?? (() => new Date());
@@ -226,6 +291,15 @@ export async function flushOfflineEntries(
   let rejected = 0;
   let quarantined = 0;
   const rejectedWrites: RejectedWrite[] = [];
+  const waitingWrites: WaitingWrite[] = [];
+  const wait = (entry: OutboxEntry, reason: WaitingReason): void => {
+    waiting++;
+    waitingWrites.push({
+      behavior: behaviorOf(entry.commit.partition),
+      txnId: entry.commit.txnId,
+      reason,
+    });
+  };
   const renumbered: FlushedVersion[] = [];
   const latest: FlushedLatest[] = [];
   // A partition whose entry waits keeps its later entries waiting too:
@@ -245,7 +319,12 @@ export async function flushOfflineEntries(
     }
     return carry;
   };
+  const creates = await UnlandedCreates.of(port, [
+    ...options.held ?? [],
+    ...entries,
+  ]);
   let stopped = false;
+  let stoppedBy: WaitingReason | undefined;
   let batching = port.sendBatch !== undefined;
   // set when a block leaves its next entry to a send of its own
   let aloneNext = false;
@@ -258,6 +337,7 @@ export async function flushOfflineEntries(
     switch (outcome.kind) {
       case "landed":
         landed++;
+        creates.landed(entry);
         flushed.add(entry.commit.txnId);
         for (const version of outcome.renumbered) {
           renumbered.push({
@@ -277,14 +357,28 @@ export async function flushOfflineEntries(
         );
         await port.recordOwnLanded?.(key, clock().getTime(), outcome.carry);
         await port.settle([key]);
+        port.retireQueued?.(
+          entry.commit,
+          outcome.retire ?? outcome.carry.versions,
+        );
         break;
       case "waiting":
-        waiting++;
+        wait(entry, outcome.reason);
         held.add(partition);
         break;
       case "stop":
-        waiting++;
+        wait(
+          entry,
+          outcome.local === true
+            ? "local-failure"
+            : outcome.sentMaybe === true
+            ? "outcome-unknown"
+            : "serve-unreachable",
+        );
         stopped = true;
+        stoppedBy ??= outcome.local === true
+          ? "local-failure"
+          : "serve-unreachable";
         if (outcome.sentMaybe === true && port.markSentMaybe !== undefined) {
           await port.markSentMaybe(key, clock().getTime());
         }
@@ -292,6 +386,7 @@ export async function flushOfflineEntries(
       case "rejected": {
         rejected++;
         held.add(partition);
+        creates.refused(entry, outcome);
         await port.mark([key], "rejected", outcome.reason, outcome.code);
         const writes = rejectedWritesOf(entry.commit, outcome);
         for (const write of writes) {
@@ -322,11 +417,19 @@ export async function flushOfflineEntries(
     const entry = entries[index];
     const partition = entry.commit.partition.toString();
     if (stopped || held.has(partition)) {
-      waiting++;
+      wait(entry, held.has(partition) ? "queued-behind" : stoppedBy!);
       index++;
       continue;
     }
-    const block = batching && !aloneNext ? blockFrom(entries, index) : [];
+    const behind = creates.behind(entry);
+    if (behind !== undefined) {
+      await record(entry, behind);
+      index++;
+      continue;
+    }
+    const block = batching && !aloneNext
+      ? blockFrom(entries, index, creates)
+      : [];
     aloneNext = false;
     if (block.length > 1) {
       const sent = await flushBlock(
@@ -367,7 +470,7 @@ export async function flushOfflineEntries(
         // permission): the entry stays queued and is tried again.
         logger
           .warn`Could not send a change this checkout saved offline to ${single.commit.partition.toString()}; it stays queued and a later command tries again: ${error}`;
-        outcome = { kind: "stop" };
+        outcome = { kind: "stop", local: true };
       }
     }
     await record(single, outcome);
@@ -379,6 +482,7 @@ export async function flushOfflineEntries(
     rejected,
     quarantined,
     rejectedWrites,
+    waitingWrites,
     renumbered,
     latest,
     latestAtEnd: latestAtEndOf(latest),
@@ -388,10 +492,134 @@ export async function flushOfflineEntries(
   return report;
 }
 
+/**
+ * nothing recorded under a behavior is sent before its create lands: serve
+ * would take the data under an id that no name leads to
+ */
+class UnlandedCreates {
+  readonly #byId = new Map<string, EntryOutcome>();
+  /** units with an entry held for a create: their run records name it */
+  readonly #units = new Map<string, EntryOutcome>();
+
+  /** the create of each behavior, by its txnId */
+  readonly #creates = new Map<string, string>();
+  /** the behaviors each unit created */
+  readonly #createdBy = new Map<string, string[]>();
+  /** the unread creates that may be the one a behavior's data needs */
+  readonly #mayNeed = new Map<string, string[]>();
+
+  static async of(
+    port: Pick<OfflineFlushPort, "head" | "readContent">,
+    entries: readonly OutboxEntry[],
+  ): Promise<UnlandedCreates> {
+    const creates = new UnlandedCreates();
+    for (
+      const entry of [...entries].sort((a, b) => a.sequence - b.sequence)
+    ) {
+      const { commit } = entry;
+      const exists = async (partition: PartitionKey) =>
+        await port.head(commit.namespace, partition) > 0;
+      const created = await behaviorCreatedBy(entry, port.readContent, exists);
+      const id = created === null ? unreadCreate(commit.txnId) : created;
+      // changes queued after a create share its base, so the first one is it.
+      // An authored name's partition may have moved for another behavior
+      if (
+        id === undefined || creates.#byId.has(id) ||
+        (commit.partition.identity.kind === "definition" &&
+          await exists(commit.partition))
+      ) {
+        continue;
+      }
+      creates.#creates.set(commit.txnId, id);
+      const ids = creates.#createdBy.get(entry.unitId);
+      if (ids === undefined) {
+        creates.#createdBy.set(entry.unitId, [id]);
+      } else ids.push(id);
+      creates.#byId.set(
+        id,
+        entry.state === "rejected" && !isRetryableRejection(entry)
+          ? behindRefused(entry.stateReason)
+          : { kind: "waiting", reason: "create-not-landed" },
+      );
+    }
+    for (const { unitId, commit: { partition: { identity } } } of entries) {
+      if (identity.kind !== "model") continue;
+      const unread = (creates.#createdBy.get(unitId) ?? []).filter((id) =>
+        id.startsWith(UNREAD_CREATE)
+      );
+      if (unread.length === 0) continue;
+      creates.#mayNeed.set(identity.id, [
+        ...creates.#mayNeed.get(identity.id) ?? [],
+        ...unread,
+      ]);
+    }
+    return creates;
+  }
+
+  landed(entry: OutboxEntry): void {
+    const id = this.#creates.get(entry.commit.txnId);
+    if (id !== undefined) this.#byId.delete(id);
+  }
+
+  refused(
+    entry: OutboxEntry,
+    { reason, code }: { readonly reason: string; readonly code?: string },
+  ): void {
+    const id = this.#creates.get(entry.commit.txnId);
+    if (
+      id === undefined ||
+      isRetryableRejection({
+        state: "rejected",
+        stateReason: reason,
+        ...(code === undefined ? {} : { stateCode: code }),
+      })
+    ) {
+      return;
+    }
+    this.#byId.set(id, behindRefused(reason));
+  }
+
+  /** what becomes of an entry whose create has not landed; undefined sends it */
+  behind(entry: OutboxEntry): EntryOutcome | undefined {
+    if (isRunEntry(entry)) {
+      // a unit that created a behavior and wrote no data names it all the same
+      return this.#units.get(entry.unitId) ??
+        this.#createdBy.get(entry.unitId)
+          ?.map((id) => this.#byId.get(id))
+          .find((outcome) => outcome !== undefined);
+    }
+    const { identity } = entry.commit.partition;
+    if (identity.kind !== "model") return undefined;
+    const outcome = [identity.id, ...this.#mayNeed.get(identity.id) ?? []]
+      .map((id) => this.#byId.get(id))
+      .find((held) => held !== undefined);
+    if (outcome !== undefined) this.#units.set(entry.unitId, outcome);
+    return outcome;
+  }
+}
+
+const UNREAD_CREATE = "unread create ";
+
+/** stands for the id of a create whose content cannot be read */
+function unreadCreate(txnId: string): string {
+  return `${UNREAD_CREATE}${txnId}`;
+}
+
+function behindRefused(reason: string | undefined): EntryOutcome {
+  return {
+    kind: "rejected",
+    code: CREATE_REFUSED_CODE,
+    reason: `the behavior it is recorded under was not created${
+      reason === undefined ? "" : `: ${reason}`
+    }`,
+  };
+}
+
 /** an entry sent before without an answer goes alone, for its age check */
 function blockFrom(
   entries: readonly OutboxEntry[],
   start: number,
+  creates: UnlandedCreates,
 ): OutboxEntry[] {
   const first = entries[start];
   const block: OutboxEntry[] = [];
@@ -404,7 +632,8 @@ function blockFrom(
     if (
       entry.sentMaybeAt !== undefined ||
       !entry.commit.partition.equals(first.commit.partition) ||
-      entry.lease?.leaseId !== first.lease?.leaseId
+      entry.lease?.leaseId !== first.lease?.leaseId ||
+      creates.behind(entry) !== undefined
     ) {
       break;
     }
@@ -594,7 +823,11 @@ async function flushBlockIn(
 function flushEntry(
   port: OfflineFlushPort,
   entry: OutboxEntry,
-  options: { readonly writer: CommitWriter; readonly fence: number },
+  options: {
+    readonly writer: CommitWriter;
+    readonly fence: number;
+    readonly signal?: AbortSignal;
+  },
   clock: () => Date,
   flushed: ReadonlySet<string>,
   carry: OfflineRebaseCarry,
@@ -622,7 +855,11 @@ function flushEntry(
 async function flushEntryIn(
   port: OfflineFlushPort,
   entry: OutboxEntry,
-  options: { readonly writer: CommitWriter; readonly fence: number },
+  options: {
+    readonly writer: CommitWriter;
+    readonly fence: number;
+    readonly signal?: AbortSignal;
+  },
   clock: () => Date,
   flushed: ReadonlySet<string>,
   carry: OfflineRebaseCarry,
@@ -631,22 +868,38 @@ async function flushEntryIn(
   const { commit } = entry;
   const namespace = commit.namespace;
   // Sent before without an answer, and serve may have pruned its txnId
-  // since: whether it landed cannot be told, so it is never sent again.
+  // since: sent again only while serve's log since its base is whole, which
+  // shows it never landed; otherwise it is never sent again.
   if (
     entry.sentMaybeAt !== undefined &&
     clock().getTime() - entry.sentMaybeAt > COMPACTED_TXN_RETENTION_MS
   ) {
-    return {
-      kind: "rejected",
-      reason:
-        `possible-duplicate: it was sent at ${
-          new Date(entry.sentMaybeAt).toISOString()
-        } without an answer, and serve no longer records whether it landed; ` +
-        `check the datastore before applying it again`,
-    };
+    const landing = await landingOf(port, entry);
+    if (landing === "unreachable") return { kind: "stop" };
+    if (typeof landing === "object") {
+      return {
+        kind: "landed",
+        renumbered: [],
+        latest: [],
+        carry: carryOfLanded(commit, landing),
+      };
+    }
+    if (landing === "unknown") {
+      return {
+        kind: "rejected",
+        reason:
+          `possible-duplicate: it was sent at ${
+            new Date(entry.sentMaybeAt).toISOString()
+          } without an answer, and serve no longer records whether it landed; ` +
+          `check the datastore before applying it again`,
+      };
+    }
   }
   // Under the lease it was queued under first; once serve says that lease
-  // has ended or been superseded, under none.
+  // has ended or been superseded, under the one this checkout holds now on
+  // the partition, then under none.
+  const refusedLeases = new Set<string>();
+  let refusedNone = false;
   let leaseId = entry.lease?.leaseId;
   // Cleared when serve will not give this checkout the content a
   // restatement re-puts: the rebased version then takes latest.
@@ -660,14 +913,24 @@ async function flushEntryIn(
     >;
     let seq: number;
     let built: Commit;
+    let unread: ServePartitionUnreadableError | undefined;
     try {
-      await withSpan(
+      unread = await withSpan(
         "swamp.datastore.v3.offline_flush.catch_up",
         {},
-        () => port.catchUpPartition(namespace, commit.partition),
+        () => unreadableAfterCatchUp(port, namespace, commit.partition),
       );
       const partition = await port.partitionState(namespace, commit.partition);
-      seq = await port.head(namespace, commit.partition);
+      if (
+        unread !== undefined && !await vouchesFor(port, entry, partition.seq)
+      ) {
+        return movedUnread(entry, unread);
+      }
+      // unread, only on what the copy holds: serve refuses it as stale if it
+      // holds more, and answers a commit it already has
+      seq = unread === undefined
+        ? await port.head(namespace, commit.partition)
+        : partition.seq;
       const lookups = await withSpan(
         "swamp.datastore.v3.offline_flush.lookups",
         {},
@@ -711,15 +974,35 @@ async function flushEntryIn(
       if (error instanceof ServeUnreachableError) return { kind: "stop" };
       throw error;
     }
+    // no read can show later that this send landed, so a command cut short
+    // after it must leave that on record
+    const noted = unread !== undefined && entry.sentMaybeAt === undefined;
+    if (noted) {
+      await port.markSentMaybe?.(outboxKeyOf(commit), clock().getTime());
+    }
     try {
       await port.send(built, leaseId);
       return { kind: "landed", ...outcome };
     } catch (error) {
+      if (noted && port.provenNeverRan?.(commit.txnId) === true) {
+        await port.clearSentMaybe?.(outboxKeyOf(commit));
+      }
       if (error instanceof ServeUnreachableError) {
         return { kind: "stop", sentMaybe: error.sent === "maybe" };
       }
       if (error instanceof ServeCommitMayLandError) {
         return { kind: "stop", sentMaybe: true };
+      }
+      if (error instanceof ServePartitionUnreadableError) {
+        return movedUnread(entry, unread ?? error);
+      }
+      if (error instanceof ServeUpstreamError && error.code === TXN_ID_REUSED) {
+        return await landedElsewhere(
+          port,
+          entry,
+          options.signal,
+          error instanceof ServeTxnIdReusedError ? error.landedSeq : undefined,
+        );
       }
       if (
         error instanceof ServeUpstreamError &&
@@ -747,27 +1030,45 @@ async function flushEntryIn(
           (error.reason === "version-live" ||
             error.reason === "version-reused") && sent.size > 0
         ) {
-          if (attempt >= FLUSH_SEQ_GAP_ATTEMPTS) return { kind: "waiting" };
+          if (attempt >= FLUSH_SEQ_GAP_ATTEMPTS) {
+            return { kind: "waiting", reason: "version-refused" };
+          }
           for (const [name, version] of sent) {
             floors.set(name, Math.max(floors.get(name) ?? 0, version));
           }
           continue;
         }
         // The lease it was queued under has ended or was superseded: sent
-        // again under none, rebased on what landed meanwhile.
-        if (
-          leaseId !== undefined &&
-          (error.reason === "lease-lost" || error.reason === "stale-lease")
-        ) {
-          leaseId = undefined;
-          continue;
+        // again under the checkout's lease now, then none, rebased on what
+        // landed meanwhile. A lease refused once is never named again.
+        if (error.reason === "lease-lost" || error.reason === "stale-lease") {
+          if (leaseId === undefined) refusedNone = true;
+          else refusedLeases.add(leaseId);
+          const held = port.heldLease?.(namespace, commit.partition);
+          if (held !== undefined && !refusedLeases.has(held)) {
+            leaseId = held;
+            continue;
+          }
+          if (!refusedNone) {
+            leaseId = undefined;
+            continue;
+          }
+          if (error.reason === "lease-lost") {
+            return { kind: "waiting", reason: "lease-held-elsewhere" };
+          }
         }
-        if (error.reason === "lease-lost") return { kind: "waiting" };
         return { kind: "rejected", reason: error.message, code: error.reason };
       }
       if (error instanceof ServeCommitRefusedError) {
         if (error.reason === "forbidden") {
-          return { kind: "quarantined", reason: error.message };
+          const reason = withEarlierSend(entry, error.message);
+          // serve takes no quarantine of a partition its author may not read,
+          // so no admin could ever accept it
+          return unread === undefined ? { kind: "quarantined", reason } : {
+            kind: "rejected",
+            code: GRANT_MISSING_CODE,
+            reason: `${reason}${grantToAsk(commit, error.message)}`,
+          };
         }
         return {
           kind: "rejected",
@@ -779,6 +1080,158 @@ async function flushEntryIn(
       }
       throw error;
     }
+  }
+}
+
+/**
+ * "unknown" once compaction passed the base, as the txnId may be pruned; a copy
+ * behind serve's compaction loads serve's base, so after the catch-up its own
+ * compaction point is at least serve's
+ */
+async function landingOf(
+  port: OfflineFlushPort,
+  entry: OutboxEntry,
+): Promise<Commit | "never" | "unknown" | "unreachable"> {
+  const { namespace, partition, txnId } = entry.commit;
+  if (port.compactedThrough === undefined) return "unknown";
+  try {
+    await port.catchUpPartition(namespace, partition);
+    if (await port.compactedThrough(namespace, partition) > entry.base.seq) {
+      return "unknown";
+    }
+    const landed = (await port.partitionCommits(namespace, partition)).find(
+      (commit) => commit.txnId === txnId,
+    );
+    return landed ?? "never";
+  } catch (error) {
+    if (error instanceof ServeUnreachableError) return "unreachable";
+    if (error instanceof ServePartitionUnreadableError) return "unknown";
+    throw error;
+  }
+}
+
+/**
+ * landing past a base serve only named in a refusal, or past a commit it
+ * withholds, would replace work this checkout never saw
+ */
+async function vouchesFor(
+  port: OfflineFlushPort,
+  { base, commit }: OutboxEntry,
+  head: number,
+): Promise<boolean> {
+  const held = await port.partitionCommits(commit.namespace, commit.partition);
+  // landed already: serve answers it by its txnId and lands nothing
+  if (held.some(({ txnId }) => txnId === commit.txnId)) return true;
+  const seqs = new Set(held.map(({ seq }) => seq));
+  for (
+    let seq = Math.max(base.seq, 1);
+    seq <= Math.max(base.seq, head);
+    seq++
+  ) {
+    if (!seqs.has(seq)) return false;
+  }
+  return true;
+}
+
+const REFUSED_ACCESS = /^Not authorized to ([\w-]+) ([\w-]+):(.+) \([\w.-]+\)$/;
+
+/**
+ * the grant that covers a refused change, from serve's refusal; it names a
+ * behavior it cannot resolve by its id, which only a grant on the type covers
+ */
+function grantToAsk(commit: Commit, refusal: string): string {
+  const [, action, kind, name] = refusal.match(REFUSED_ACCESS) ?? [];
+  if (action === undefined) return "";
+  if (action === "admin") {
+    return `. Only an admin may make this change: ask one to run it, or for ` +
+      `admin on ${kind}:${name}`;
+  }
+  const { identity } = commit.partition;
+  const unresolved = (identity.kind === "definition" ||
+    identity.kind === "model") && identity.id === name;
+  const on = unresolved ? typeOf(commit) : name;
+  if (on === undefined || (unresolved && kind !== "model")) return "";
+  return `. ${grantCommand(action, kind, on)}`;
+}
+
+function typeOf(commit: Commit): string | undefined {
+  const { identity } = commit.partition;
+  if (identity.kind === "model") return identity.type;
+  for (const op of commit.ops) {
+    if (op.kind !== "put" || op.intent.kind !== "auto-definition.save") {
+      continue;
+    }
+    const bound = bindKey(op.intent, op.kind, op.key);
+    if (bound.ok && bound.type !== undefined) return bound.type.normalized;
+  }
+  return undefined;
+}
+
+function grantCommand(action: string, kind: string, name: string): string {
+  return `To allow it: swamp access grant create --subject <you> --allow ` +
+    `${action} --on ${kind === "model" ? "behavior" : kind}:${name}`;
+}
+
+/** what the member may ask for, to see what this checkout cannot confirm */
+function readToAsk(
+  { partition }: Commit,
+  unread: ServePartitionUnreadableError,
+): string {
+  const { identity } = partition;
+  switch (identity.kind) {
+    case "definition":
+      return "Only an admin may read a behavior's own record";
+    case "config":
+      return grantCommand("read", identity.definitionKind, identity.name);
+    case "model":
+      // serve names the read that is missing once the member has another
+      return unread.serveMessage.includes("needs read on")
+        ? unread.serveMessage
+        : "Ask an admin for read access to this behavior and to its data";
+    default:
+      return "Ask an admin for read access to it";
+  }
+}
+
+function movedUnread(
+  entry: OutboxEntry,
+  unread: ServePartitionUnreadableError,
+): EntryOutcome {
+  return {
+    kind: "rejected",
+    // retried, it would hold up what is queued behind it for good
+    code: entry.commit.partition.kind === "definition"
+      ? UNREADABLE_DEFINITION_CODE
+      : UNREADABLE_MOVED_CODE,
+    reason: withEarlierSend(
+      entry,
+      "you may not read what serve holds of it, so swamp cannot confirm that " +
+        `nothing changed since it was saved. ${
+          readToAsk(entry.commit, unread)
+        }`,
+    ),
+  };
+}
+
+function withEarlierSend(entry: OutboxEntry, reason: string): string {
+  return entry.sentMaybeAt === undefined
+    ? reason
+    : `${reason}; it was sent before without an answer, so it may already be ` +
+      `in the datastore`;
+}
+
+/** serve's refusal when it does not show this checkout the partition */
+async function unreadableAfterCatchUp(
+  port: OfflineFlushPort,
+  namespace: string,
+  partition: PartitionKey,
+): Promise<ServePartitionUnreadableError | undefined> {
+  try {
+    await port.catchUpPartition(namespace, partition);
+    return undefined;
+  } catch (error) {
+    if (error instanceof ServePartitionUnreadableError) return error;
+    throw error;
   }
 }
 
@@ -829,6 +1282,137 @@ function freshVersionsOf(ops: readonly Op[]): Map<string, number> {
 }
 
 const CHUNK_NOT_PROVIDED = "chunk_not_provided";
+const TXN_ID_REUSED = "txn_id_reused";
+
+/**
+ * serve holds a commit under the entry's txnId: rejected only when its writes
+ * differ; one serve no longer lists landed earlier and cannot be compared
+ */
+async function landedElsewhere(
+  port: OfflineFlushPort,
+  entry: OutboxEntry,
+  signal: AbortSignal | undefined,
+  landedSeq: number | undefined,
+): Promise<EntryOutcome> {
+  const { commit } = entry;
+  // held to its partition, so a read that keeps failing blocks no other
+  const unconfirmed: EntryOutcome = {
+    kind: "waiting",
+    reason: "serve-unconfirmed",
+  };
+  if (port.serveCommitOf === undefined) return unconfirmed;
+  let landed: Commit | { readonly compactedThrough: number } | undefined;
+  try {
+    landed = await port.serveCommitOf(
+      commit.namespace,
+      commit.partition,
+      commit.txnId,
+      entry.base.seq,
+      signal,
+    );
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    logger
+      .debug`Could not read serve's commit ${commit.txnId} to compare with the one queued; it is sent again by the next command: ${error}`;
+    return unconfirmed;
+  }
+  // a commit serve does not show yet, as past its replicated head, is not
+  // proof it never landed: sent again by the next command
+  if (landed === undefined) return unconfirmed;
+  if (!(landed instanceof Commit)) {
+    // landed at or below the compaction point, it is in serve's folded base;
+    // a serve that names no seq proves nothing
+    if (landedSeq === undefined || landedSeq > landed.compactedThrough) {
+      return unconfirmed;
+    }
+    logger
+      .info`A change this checkout saved offline to ${commit.partition.toString()} landed earlier; its content could not be compared because serve compacted it`;
+    return {
+      kind: "landed",
+      renumbered: [],
+      latest: [],
+      carry: EMPTY_REBASE_CARRY,
+      retire: queuedVersionsOf(commit),
+    };
+  }
+  if (!sameWritesRenumbered(commit, landed)) {
+    return {
+      kind: "rejected",
+      code: TXN_ID_REUSED,
+      reason:
+        "serve already holds a different commit under this change's txnId",
+    };
+  }
+  const carry = carryOfLanded(commit, landed);
+  return { kind: "landed", renumbered: carry.versions, latest: [], carry };
+}
+
+function queuedVersionsOf(commit: Commit): RetiredVersion[] {
+  return commit.ops.flatMap((op) =>
+    op.kind === "data-version"
+      ? [{ name: op.metadata.name, from: op.metadata.version }]
+      : []
+  );
+}
+
+/**
+ * the same content under each key, a data version's files compared across its
+ * renumbering; metadata and latest markers follow the number, so are not
+ */
+function sameWritesRenumbered(queued: Commit, landed: Commit): boolean {
+  const moved = new Map(
+    carryOfLanded(queued, landed).versions.map((one) => [
+      `${one.name}/${one.from}`,
+      `${one.name}/${one.to}`,
+    ]),
+  );
+  const contentOf = (commit: Commit, rename: (key: string) => string) => {
+    const content = new Map<string, string>();
+    for (const op of commit.ops) {
+      if (op.kind !== "put" && op.kind !== "tombstone") continue;
+      const key = rename(op.key.toString());
+      if (key.endsWith("/metadata.yaml") || key.endsWith("/latest")) continue;
+      content.set(key, op.kind === "put" ? op.sha256 : "removed");
+    }
+    return content;
+  };
+  const renamed = (key: string) => {
+    for (const [from, to] of moved) {
+      const at = key.indexOf(`/${from}/`);
+      if (at >= 0) {
+        return `${key.slice(0, at)}/${to}/${key.slice(at + from.length + 2)}`;
+      }
+    }
+    return key;
+  };
+  const mine = contentOf(queued, renamed);
+  const theirs = contentOf(landed, (key) => key);
+  // a restatement the landing added stands for another writer's version
+  for (const op of landed.ops) {
+    if (
+      op.kind === "data-version" &&
+      restatedVersionOf(op.metadata.tags) !== undefined
+    ) {
+      const at = `/${op.metadata.name}/${op.metadata.version}/`;
+      for (const key of [...theirs.keys()]) {
+        if (key.includes(at)) theirs.delete(key);
+      }
+    }
+  }
+  // nothing compared on either side: the versions they record must match
+  if (mine.size === 0 && theirs.size === 0) {
+    const names = (commit: Commit) =>
+      commit.ops.flatMap((op) =>
+        op.kind === "data-version" ? [op.metadata.name] : []
+      ).sort().join("\0");
+    return names(queued) !== "" && names(queued) === names(landed);
+  }
+  if (mine.size !== theirs.size) return false;
+  for (const [key, sha] of mine) {
+    if (theirs.get(key) !== sha) return false;
+  }
+  return true;
+}
 
 function notProvided(choice: LatestOutcome): LatestOutcome {
   return choice.kind === "rebased" && choice.restateSkipped === "disabled"
@@ -1138,4 +1722,35 @@ function reportFlush(report: OfflineFlushReport): void {
     logger
       .info`${report.waiting} change(s) saved offline are still waiting in this checkout's outbox; a later command sends them`;
   }
+  for (const [behavior, writes] of heldWaits(report.waitingWrites)) {
+    const reason = writes[0].reason === "lease-held-elsewhere"
+      ? "serve refused them under this checkout's model leases and under none, so another holder's lease covers that behavior; they are sent by the first writing command in this checkout after that lease is released"
+      : "serve kept refusing the version they were renumbered to; the next writing command in this checkout tries again";
+    logger
+      .warn`${writes.length} change(s) to ${behavior} saved offline have not reached serve: ${reason}. Run swamp datastore status to see them.`;
+  }
+}
+
+/**
+ * the waiting writes of each behavior whose first entry serve refused, not
+ * left by an unreachable serve, which the command already says
+ */
+function heldWaits(
+  writes: readonly WaitingWrite[],
+): Map<string, WaitingWrite[]> {
+  const byBehavior = new Map<string, WaitingWrite[]>();
+  for (const write of writes) {
+    const listed = byBehavior.get(write.behavior);
+    if (listed !== undefined) {
+      listed.push(write);
+      continue;
+    }
+    if (
+      write.reason === "lease-held-elsewhere" ||
+      write.reason === "version-refused"
+    ) {
+      byBehavior.set(write.behavior, [write]);
+    }
+  }
+  return byBehavior;
 }

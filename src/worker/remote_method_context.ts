@@ -24,8 +24,14 @@ import type {
   DataWriter,
   MethodContext,
   ResourceOutputSpec,
+  RunModelOptions,
+  RunModelResult,
 } from "../domain/models/model.ts";
-import { ModelType } from "../domain/models/model_type.ts";
+import {
+  coerceModelType,
+  ModelType,
+  type ModelTypeInput,
+} from "../domain/models/model_type.ts";
 import {
   markModelWording,
   wordedError,
@@ -43,12 +49,29 @@ import {
   modelIdentityPredicate,
 } from "../domain/data/data_access_service.ts";
 import type { DataRecord } from "../domain/data/data_record.ts";
+import {
+  type FindResourceQuery,
+  findResources,
+} from "../domain/data/resource_lookup.ts";
+import {
+  Definition,
+  type DefinitionData,
+} from "../domain/definitions/definition.ts";
 import type { DefinitionRepository } from "../domain/definitions/repositories.ts";
 import type { OutputRepository } from "../domain/models/repositories.ts";
 import type { DataQueryService } from "../domain/data/data_query_service.ts";
 import type { VaultService } from "../domain/vaults/vault_service.ts";
-import { createResourceReader } from "../domain/models/data_writer.ts";
+import {
+  ContentRefNotStampedError,
+  type ContentRefStamping,
+  createResourceReader,
+  STAMP_CONTENT_REF,
+} from "../domain/models/data_writer.ts";
 import { wrapLoggerWithOutput } from "../domain/models/in_process_executor.ts";
+import {
+  logSpecCollisionWarning,
+  specCollisionsForPredicate,
+} from "../domain/data/spec_collision.ts";
 import { SecretRedactor } from "../domain/secrets/mod.ts";
 import { VaultSecretBag } from "../domain/vaults/vault_secret_bag.ts";
 import { createExtensionCelEnvironment } from "../infrastructure/cel/cel_evaluator.ts";
@@ -56,10 +79,11 @@ import type { RpcChannel } from "../domain/remote/rpc_channel.ts";
 import { markErrorPaths, UserError } from "../domain/errors.ts";
 import { resolveExtensionFile } from "../domain/extensions/extension_file_resolver.ts";
 import {
+  CONTENT_REF_STAMPED,
+  DataPlaneCapability,
   type DispatchParams,
   type GetDataResult,
   RemoteMethod,
-  shipsReferencesOnly,
   type WithheldAsset,
 } from "../domain/remote/protocol.ts";
 import { SecretLoader, secretReadKey } from "../domain/vaults/secret_loader.ts";
@@ -102,6 +126,7 @@ function toDataHandle(remote: RemoteDataHandle): DataHandle {
     kind: remote.kind,
     version: remote.version,
     size: remote.size,
+    ...(typeof remote.sha256 === "string" ? { sha256: remote.sha256 } : {}),
     tags: remote.tags ?? {},
     metadata: {} as DataHandle["metadata"],
   };
@@ -127,6 +152,8 @@ export interface RemoteContextOptions {
    * before anything runs; without one the context makes its own
    */
   redactor?: SecretRedactor;
+  /** DataPlaneCapability values the orchestrator offered at enrollment */
+  dataPlaneCapabilities: readonly string[];
 }
 
 function createRemoteDataRepository(
@@ -152,6 +179,43 @@ function createRemoteDataRepository(
       isDeleted: false,
     }) as unknown as Data;
 
+  const getContent: UnifiedDataRepository["getContent"] = async (
+    type,
+    modelId,
+    dataName,
+    version,
+  ) => {
+    const result = await getData({
+      modelType: (typeof type === "string" ? ModelType.create(type) : type)
+        .normalized,
+      modelId,
+      dataName,
+      version,
+    });
+    if (!result.found || result.contentPath === undefined) {
+      return null;
+    }
+    return await client.readArtifact(result.contentPath, signal);
+  };
+
+  const stream: UnifiedDataRepository["stream"] = async function* (
+    type,
+    modelId,
+    dataName,
+    version,
+  ) {
+    const result = await getData({
+      modelType: (typeof type === "string" ? ModelType.create(type) : type)
+        .normalized,
+      modelId,
+      dataName,
+      version,
+    });
+    if (result.found && result.contentPath !== undefined) {
+      yield await client.readArtifact(result.contentPath, signal);
+    }
+  };
+
   return {
     namespace: SOLO_NAMESPACE,
     findByName: async (type, modelId, dataName, version) => {
@@ -173,31 +237,11 @@ function createRemoteDataRepository(
       });
       return result.found ? toData(result) : null;
     },
-    getContent: async (type, modelId, dataName, version) => {
-      const result = await getData({
-        modelType: (typeof type === "string" ? ModelType.create(type) : type)
-          .normalized,
-        modelId,
-        dataName,
-        version,
-      });
-      if (!result.found || result.contentPath === undefined) {
-        return null;
-      }
-      return await client.readArtifact(result.contentPath, signal);
-    },
-    stream: async function* (type, modelId, dataName, version) {
-      const result = await getData({
-        modelType: (typeof type === "string" ? ModelType.create(type) : type)
-          .normalized,
-        modelId,
-        dataName,
-        version,
-      });
-      if (result.found && result.contentPath !== undefined) {
-        yield await client.readArtifact(result.contentPath, signal);
-      }
-    },
+    getContent,
+    stream,
+    // serve's data plane sends the stored bytes for now, so both reads agree
+    getStoredContent: getContent,
+    streamStored: stream,
     listVersions: (type, modelId, dataName) =>
       channel.call<number[]>(RemoteMethod.listVersions, {
         modelType: type.normalized,
@@ -235,6 +279,7 @@ function createRemoteDataRepository(
     collectGarbage: () => unsupported("dataRepository.collectGarbage"),
     getPath: () => unsupported("dataRepository.getPath"),
     getContentPath: () => unsupported("dataRepository.getContentPath"),
+    readablePath: () => unsupported("dataRepository.readablePath"),
     // Serve makes content current before it streams an artifact to a
     // worker, so the worker has no cache of its own to ensure.
     ensureContentLocal: () => unsupported("dataRepository.ensureContentLocal"),
@@ -244,10 +289,14 @@ function createRemoteDataRepository(
     findByNameSync: () => unsupported("dataRepository.findByNameSync"),
     listVersionsSync: () => unsupported("dataRepository.listVersionsSync"),
     getContentSync: () => unsupported("dataRepository.getContentSync"),
+    getStoredContentSync: () =>
+      unsupported("dataRepository.getStoredContentSync"),
     isContentAcceptedSync: () =>
       unsupported("dataRepository.isContentAcceptedSync"),
     findAllForModelSync: () =>
       unsupported("dataRepository.findAllForModelSync"),
+    findSpecLatestForModelSync: () =>
+      unsupported("dataRepository.findSpecLatestForModelSync"),
     findAllGlobalSync: () => unsupported("dataRepository.findAllGlobalSync"),
     findByTaggedName: () => unsupported("dataRepository.findByTaggedName"),
     saveDeferred: () => unsupported("dataRepository.saveDeferred"),
@@ -257,10 +306,6 @@ function createRemoteDataRepository(
       unsupported("dataRepository.advanceLatestMarkers"),
     rollbackVersions: () => unsupported("dataRepository.rollbackVersions"),
   } as UnifiedDataRepository;
-}
-
-export function loadsOwnSecrets(dispatch: DispatchParams): boolean {
-  return shipsReferencesOnly(dispatch.execution.protocolVersion);
 }
 
 export function dispatchSecretLoader(
@@ -274,11 +319,6 @@ export function dispatchSecretLoader(
   }, redactor);
 }
 
-/**
- * with resource, each read claims the dispatch's own resource record so serve
- * can verify it; a version 6 dispatch reads such fields through the protected
- * load route; a method's own vault reads carry no claim
- */
 function createRemoteVaultService(
   options: RemoteContextOptions,
   redactor: SecretRedactor,
@@ -298,20 +338,14 @@ function createRemoteVaultService(
     );
     return values.get(secretReadKey({ vaultName, key }));
   };
-  const claimsThroughRoute = resource !== undefined &&
-    loadsOwnSecrets(options.dispatch);
 
   const proxy = {
     get: async (vaultName: string, secretKey: string) => {
       let value: string | undefined;
       try {
-        value = claimsThroughRoute
+        value = resource
           ? await loadSecret(vaultName, secretKey)
-          : (await resolveSecret({
-            vaultName,
-            secretKey,
-            ...(resource ? { resource } : {}),
-          })).value as string;
+          : (await resolveSecret({ vaultName, secretKey })).value as string;
       } catch (error) {
         if (isSecretNotFoundError(error)) {
           throw new SecretNotFoundError(vaultName, secretKey, { cause: error });
@@ -320,7 +354,10 @@ function createRemoteVaultService(
       }
       // the redactor learns the value before the method does, so output and
       // console lines are scrubbed before they leave the worker
-      if (typeof value === "string") redactor.addSecret(value);
+      if (typeof value === "string") {
+        if (resource) redactor.addSecret(value);
+        else redactor.addShownSecret(value);
+      }
       return value;
     },
     getAnnotation: async (vaultName: string, secretKey: string) => {
@@ -354,29 +391,39 @@ function createRemoteVaultService(
   return proxy as unknown as VaultService;
 }
 
+function reviveDefinition(payload: unknown): Definition {
+  // an older serve sends the private fields, which fromData would read as empty
+  return "tags" in (payload as object)
+    ? Definition.fromData(payload as DefinitionData)
+    : payload as Definition;
+}
+
+// readDefinition and resolveModel answer for an id or a name, so each lookup
+// keeps only a hit on the one it was given
 function createRemoteDefinitionRepository(
   options: RemoteContextOptions,
 ): DefinitionRepository {
   const { channel, signal } = options;
   const readDefinition = async (
-    definitionType: string,
+    type: ModelTypeInput,
     idOrName: string,
-  ): Promise<unknown> => {
+  ): Promise<Definition | null> => {
+    const definitionType = coerceModelType(type).normalized;
     const result = await channel.call<
       { found: boolean; definition: unknown }
     >(RemoteMethod.readDefinition, { definitionType, idOrName }, { signal });
-    return result.found ? result.definition : null;
+    return result.found ? reviveDefinition(result.definition) : null;
   };
 
   return {
-    findByName: (type, name) =>
-      readDefinition(type.normalized, name) as ReturnType<
-        DefinitionRepository["findByName"]
-      >,
-    findById: (type, id) =>
-      readDefinition(type.normalized, id) as ReturnType<
-        DefinitionRepository["findById"]
-      >,
+    findByName: async (type, name) => {
+      const definition = await readDefinition(type, name);
+      return definition?.name === name ? definition : null;
+    },
+    findById: async (type, id) => {
+      const definition = await readDefinition(type, id);
+      return definition?.id === id ? definition : null;
+    },
     findByNameGlobal: async (name) => {
       const result = await channel.call<
         { found: boolean; modelType?: string; definition?: unknown }
@@ -384,10 +431,9 @@ function createRemoteDefinitionRepository(
       if (!result.found) {
         return null;
       }
-      return {
-        definition: result.definition,
-        type: ModelType.create(result.modelType!),
-      } as Awaited<ReturnType<DefinitionRepository["findByNameGlobal"]>>;
+      const definition = reviveDefinition(result.definition);
+      if (definition.name !== name) return null;
+      return { definition, type: ModelType.create(result.modelType!) };
     },
     findAll: () => unsupported("definitionRepository.findAll"),
     findAllGlobal: () => unsupported("definitionRepository.findAllGlobal"),
@@ -459,6 +505,22 @@ interface RemoteWriters {
 function createRemoteWriters(options: RemoteContextOptions): RemoteWriters {
   const { client, scratchDir, signal } = options;
   const handles: DataHandle[] = [];
+  const raiseWarnings = (remote: RemoteDataHandle) => {
+    for (
+      const [type, messages] of [
+        ["data_spec_change_warning", remote.specChangeWarnings],
+        ["vault_value_stored_warning", remote.vaultValueWarnings],
+      ] as const
+    ) {
+      if (!Array.isArray(messages)) continue;
+      for (const message of messages) {
+        if (typeof message === "string") options.onEvent?.({ type, message });
+      }
+    }
+  };
+  const stampsContentRefs = options.dataPlaneCapabilities.includes(
+    DataPlaneCapability.contentRef,
+  );
 
   const writeResource: RemoteWriters["writeResource"] = async (
     specName,
@@ -470,6 +532,7 @@ function createRemoteWriters(options: RemoteContextOptions): RemoteWriters {
       { specName, name, data, ...(overrides ? { overrides } : {}) },
       signal,
     );
+    raiseWarnings(remote);
     const handle = toDataHandle(remote);
     handles.push(handle);
     return handle;
@@ -483,16 +546,31 @@ function createRemoteWriters(options: RemoteContextOptions): RemoteWriters {
     let opened: Promise<{ writerId: string; dataId: string }> | null = null;
     let spoolPath: string | null = null;
     let finalized = false;
+    let contentRef: string | undefined;
     const placeholderDataId = generateDataId();
 
     const open = () => {
       opened ??= client.openWriter(
-        { specName, name, ...(overrides ? { overrides } : {}) },
+        {
+          specName,
+          name,
+          ...(overrides ? { overrides } : {}),
+          ...(contentRef !== undefined ? { contentRef } : {}),
+        },
         signal,
-      );
+      ).then((reply) => {
+        // a leader that predates references drops the field and acks nothing
+        if (
+          contentRef !== undefined && reply.contentRef !== CONTENT_REF_STAMPED
+        ) {
+          throw new ContentRefNotStampedError(name);
+        }
+        return reply;
+      });
       return opened;
     };
     const track = (remote: RemoteDataHandle): DataHandle => {
+      raiseWarnings(remote);
       const handle = toDataHandle(remote);
       handles.push(handle);
       finalized = true;
@@ -558,53 +636,89 @@ function createRemoteWriters(options: RemoteContextOptions): RemoteWriters {
         return track(await client.finalizeWriter(writerId, signal));
       },
     };
-    return writer;
+    if (!stampsContentRefs) return writer;
+    const stamping: DataWriter & ContentRefStamping = Object.assign(writer, {
+      [STAMP_CONTENT_REF]: (serializedRef: string) => {
+        ensureNotFinalized();
+        if (opened !== null) {
+          throw new Error(
+            `DataWriter "${name}" has started writing; its content reference is stamped before the first write`,
+          );
+        }
+        contentRef = serializedRef;
+      },
+    });
+    return stamping;
   };
 
   return { writeResource, createFileWriter, getHandles: () => [...handles] };
+}
+
+interface RemoteNestedRuns {
+  runModel: NonNullable<MethodContext["runModel"]>;
+  end: () => Promise<void>;
+}
+
+function createRemoteNestedRuns(
+  options: RemoteContextOptions,
+): RemoteNestedRuns {
+  const { channel, dispatch, signal } = options;
+  const { definitionMeta, methodName } = dispatch.execution;
+  const running = new Set<Promise<unknown>>();
+  let callerEnded = false;
+  const failure = (message: string): RunModelResult => ({
+    ok: false,
+    error: { message },
+  });
+
+  const call = async (request: RunModelOptions): Promise<RunModelResult> => {
+    try {
+      // the channel only logs a frame it cannot encode, which would leave a
+      // call with no deadline waiting for ever
+      const params = JSON.parse(JSON.stringify(request));
+      return await channel.call<RunModelResult>(
+        RemoteMethod.runModel,
+        params,
+        { signal, timeoutMs: null },
+      );
+    } catch (error) {
+      return failure(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  return {
+    runModel: (request) => {
+      if (callerEnded) {
+        return Promise.resolve(failure(
+          `runModel was called after ${definitionMeta.name} ${methodName} ended; start nested runs before the method returns`,
+        ));
+      }
+      if (
+        !options.dataPlaneCapabilities.includes(DataPlaneCapability.runModel)
+      ) {
+        return Promise.resolve(failure(
+          "context.runModel() on a remote worker needs a newer orchestrator: upgrade the swamp serve this worker is connected to",
+        ));
+      }
+      const nested = call(request);
+      const settled = () => void running.delete(nested);
+      running.add(nested);
+      nested.then(settled, settled);
+      return nested;
+    },
+    end: async () => {
+      while (running.size > 0) await Promise.allSettled(running);
+      callerEnded = true;
+    },
+  };
 }
 
 export interface RemoteMethodContextResult {
   context: MethodContext;
   getHandles: () => DataHandle[];
   redact: (text: string) => string;
-}
-
-/**
- * the runner uses it from the first frame, so a failure before the context
- * exists is scrubbed too
- */
-export function dispatchRedactor(
-  secretValues: readonly string[] | undefined,
-): SecretRedactor {
-  const redactor = new SecretRedactor();
-  for (const value of secretValues ?? []) {
-    redactor.addSecret(value);
-  }
-  return redactor;
-}
-
-function shipsSecretBag(
-  dispatch: DispatchParams,
-): dispatch is DispatchParams & {
-  unresolvedMethodArgs: Record<string, unknown>;
-  secretBag: NonNullable<DispatchParams["secretBag"]>;
-} {
-  return dispatch.unresolvedMethodArgs !== undefined &&
-    dispatch.secretBag !== undefined && dispatch.secretBag.length > 0;
-}
-
-/**
- * with a shipped secret bag these are the unresolved args, so the worker
- * resolves them and command/shell steps get secrets as environment variables,
- * as in a local run
- */
-export function dispatchMethodArgs(
-  dispatch: DispatchParams,
-): Record<string, unknown> {
-  return shipsSecretBag(dispatch)
-    ? dispatch.unresolvedMethodArgs
-    : dispatch.execution.methodArgs;
+  /** waits for runModel calls the method left unawaited, then refuses more */
+  endNestedRuns: () => Promise<void>;
 }
 
 export function createRemoteMethodContext(
@@ -613,23 +727,13 @@ export function createRemoteMethodContext(
   const { dispatch, signal } = options;
   const execution = dispatch.execution;
   const modelType = ModelType.create(execution.modelType);
-  // Every secret value the worker receives for this dispatch: the values it
-  // was dispatched with, and each one the vault proxy resolves while the
-  // method runs.
-  const redactor = options.redactor ??
-    dispatchRedactor(dispatch.secretValues);
+  const redactor = options.redactor ?? new SecretRedactor();
   const dataRepository = createRemoteDataRepository(options);
   const vaultService = createRemoteVaultService(options, redactor);
   const definitionRepository = createRemoteDefinitionRepository(options);
   const outputRepository = createRemoteOutputRepository(options);
   const writers = createRemoteWriters(options);
-
-  // query replies can outgrow a control frame, so they come over the data plane
-  const queryData = (predicate: string, select?: string) =>
-    options.client.queryData({
-      predicate,
-      options: select !== undefined ? { select } : undefined,
-    }, signal);
+  const nestedRuns = createRemoteNestedRuns(options);
 
   const dataQueryService = {
     query: (
@@ -638,8 +742,7 @@ export function createRemoteMethodContext(
     ) => options.client.queryData({ predicate, options: queryOptions }, signal),
   } as unknown as DataQueryService;
 
-  const redact = (text: string) =>
-    redactor.hasSecrets ? redactor.redact(text) : text;
+  const redact = (text: string) => redactor.redactLog(text);
   // the orchestrator's run-log redactor knows only pre-dispatch secrets; values
   // the method learns are known to this redactor alone, so lines are scrubbed
   // before they leave
@@ -651,6 +754,21 @@ export function createRemoteMethodContext(
           : event,
       )
     : undefined;
+  const methodLogger = wrapLoggerWithOutput(logger, onEvent, redactor);
+
+  // query replies can outgrow a control frame, so they come over the data
+  // plane; serve refuses a worker's select, so the reply is whole records
+  const queryData = async (predicate: string, select?: string) => {
+    const records = await options.client.queryData({
+      predicate,
+      options: select !== undefined ? { select } : undefined,
+    }, signal);
+    logSpecCollisionWarning(
+      methodLogger,
+      specCollisionsForPredicate(predicate, records),
+    );
+    return records;
+  };
 
   // each vault read claims the record that supplied its reference so serve can
   // authorize it independently
@@ -723,6 +841,17 @@ export function createRemoteMethodContext(
     return mergeModelData(byName, byIdentity);
   };
 
+  const findResource = (query: FindResourceQuery) =>
+    findResources(query, {
+      query: async (predicate) =>
+        await options.client.queryData({
+          predicate,
+          options: { loadAttributes: true },
+        }, signal) as DataRecord[],
+      callerModelType: modelType,
+      callerResources: options.resourceSpecs,
+    });
+
   const extensionFilesDir = options.extensionFilesDir;
   const context: MethodContext = {
     signal,
@@ -734,26 +863,26 @@ export function createRemoteMethodContext(
     globalArgs: execution.globalArgs,
     definition: execution.definitionMeta,
     methodName: execution.methodName,
+    ...(execution.lifecycleState === undefined
+      ? {}
+      : { lifecycle: { state: execution.lifecycleState } }),
     traceHeaders: execution.traceHeaders,
-    logger: wrapLoggerWithOutput(logger, onEvent),
+    logger: methodLogger,
     dataRepository,
     definitionRepository,
     outputRepository,
     vaultService,
     redactor,
-    // version 6 ships its bag as references loaded before the method's parse;
-    // version 5 ships the values
-    vaultSecrets: loadsOwnSecrets(dispatch)
-      ? VaultSecretBag.fromReferenceEntries(dispatch.referenceBag ?? [])
-      : shipsSecretBag(dispatch)
-      ? VaultSecretBag.fromEntries(dispatch.secretBag)
-      : undefined,
+    vaultSecrets: VaultSecretBag.fromReferenceEntries(
+      dispatch.referenceBag ?? [],
+    ),
     dataQueryService,
     writeResource: writers.writeResource,
     readResource,
     deleteResource,
     readModelData,
     queryData,
+    findResource,
     createFileWriter: writers.createFileWriter,
     onEvent,
     extensionFile: (relPath: string) => {
@@ -781,11 +910,7 @@ export function createRemoteMethodContext(
       return resolveExtensionFile(extensionFilesDir, relPath);
     },
     createCelEnvironment: createExtensionCelEnvironment,
-    runModel: () =>
-      Promise.resolve({
-        ok: false as const,
-        error: remoteRefusal("context.runModel()", "the runModel call"),
-      }),
+    runModel: nestedRuns.runModel,
     approveWorkflowGate: () =>
       Promise.resolve({
         ok: false as const,
@@ -798,5 +923,10 @@ export function createRemoteMethodContext(
       }),
   };
 
-  return { context, getHandles: writers.getHandles, redact };
+  return {
+    context,
+    getHandles: writers.getHandles,
+    redact,
+    endNestedRuns: nestedRuns.end,
+  };
 }

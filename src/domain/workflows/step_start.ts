@@ -21,8 +21,21 @@ import { createHash } from "node:crypto";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { z } from "zod";
 import { UserError } from "../errors.ts";
+import { StepRunSchema } from "./workflow_run.ts";
 
 export const STEP_STARTS_DIR = "starts";
+
+const StepEndSchema = z.object({
+  // the attempt the step ran in, named by its time and compared for equality
+  // only: a resume may reset the step on a machine whose clock differs
+  attempt: z.number().int().nonnegative(),
+  step: StepRunSchema.refine(
+    (step) => step.status === "succeeded" || step.status === "failed",
+    "a journalled end is of a step that succeeded or failed",
+  ),
+}).strict();
+
+export type StepEndData = z.infer<typeof StepEndSchema>;
 
 const StepStartSchema = z.object({
   workflowId: z.string().min(1),
@@ -30,7 +43,16 @@ const StepStartSchema = z.object({
   jobName: z.string().min(1),
   stepName: z.string().min(1),
   startedAt: z.number().int().nonnegative(),
-}).strict();
+  // a reader that predates it refuses the entry and counts the step as cut off
+  end: StepEndSchema.optional(),
+}).strict().refine(
+  (start) =>
+    start.end === undefined ||
+    (start.end.step.stepName === start.stepName &&
+      start.end.step.startedAt !== undefined &&
+      Date.parse(start.end.step.startedAt) === start.startedAt),
+  "a journalled end is of the start it names",
+);
 
 export type StepStartData = z.infer<typeof StepStartSchema>;
 
@@ -45,6 +67,8 @@ export class StepStart {
   readonly stepName: string;
   /** epoch ms, the start time the step's record carries */
   readonly startedAt: number;
+  /** how the step ended, as the run's record says it; undefined for a start */
+  readonly end: StepEndData | undefined;
 
   private constructor(data: StepStartData) {
     this.workflowId = data.workflowId;
@@ -52,6 +76,7 @@ export class StepStart {
     this.jobName = data.jobName;
     this.stepName = data.stepName;
     this.startedAt = data.startedAt;
+    this.end = data.end;
   }
 
   static create(data: StepStartData): StepStart {
@@ -65,17 +90,23 @@ export class StepStart {
 
   get digest(): string {
     return createHash("sha256")
-      .update(JSON.stringify([this.jobName, this.stepName, this.startedAt]))
+      .update(JSON.stringify([
+        this.jobName,
+        this.stepName,
+        this.startedAt,
+        ...(this.end === undefined ? [] : ["end"]),
+      ]))
       .digest("hex");
   }
 
-  /** one start of one step has one name, so a start never overwrites another */
+  /** one start of one step has one name, and its end another, so neither overwrites */
   get fileName(): string {
     return `${this.digest}.yaml`;
   }
 
   toYaml(): string {
-    return stringifyYaml(this.toData());
+    // through JSON, which drops the undefined fields YAML refuses
+    return stringifyYaml(JSON.parse(JSON.stringify(this.toData())));
   }
 
   toData(): StepStartData {
@@ -85,13 +116,15 @@ export class StepStart {
       jobName: this.jobName,
       stepName: this.stepName,
       startedAt: this.startedAt,
+      ...(this.end === undefined ? {} : { end: this.end }),
     };
   }
 
   equals(other: StepStart): boolean {
     return this.workflowId === other.workflowId &&
       this.runId === other.runId && this.jobName === other.jobName &&
-      this.stepName === other.stepName && this.startedAt === other.startedAt;
+      this.stepName === other.stepName && this.startedAt === other.startedAt &&
+      JSON.stringify(this.end) === JSON.stringify(other.end);
   }
 }
 

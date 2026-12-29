@@ -172,6 +172,8 @@ function createMockDataRepo(): UnifiedDataRepository {
     save: () => Promise.resolve({ version: 1 }),
     append: () => Promise.resolve(),
     stream: async function* () {},
+    streamStored: async function* () {},
+    getStoredContent: () => Promise.resolve(null),
     getContent: () => Promise.resolve(null),
     ensureContentLocal: () => Promise.resolve("current" as const),
     isContentAcceptedSync: () => true,
@@ -180,6 +182,7 @@ function createMockDataRepo(): UnifiedDataRepository {
     nextId: () => generateDataId(),
     getPath: () => "",
     getContentPath: () => "",
+    readablePath: () => Promise.resolve(""),
     collectGarbage: () =>
       Promise.resolve({ versionsRemoved: 0, bytesReclaimed: 0 }),
     allocateVersion: () =>
@@ -194,7 +197,9 @@ function createMockDataRepo(): UnifiedDataRepository {
     findByNameSync: () => null,
     listVersionsSync: () => [],
     getContentSync: () => null,
+    getStoredContentSync: () => null,
     findAllForModelSync: () => [],
+    findSpecLatestForModelSync: () => [],
     findAllGlobalSync: () => [],
     findByTaggedName: () => Promise.resolve([]),
     rename: () => {
@@ -1775,7 +1780,7 @@ Deno.test("ModelRegistry.invalidateType: re-register and reload after invalidati
 });
 
 Deno.test("ModelRegistry.refreshSources: does nothing without a refresher", async () => {
-  await new ModelRegistry().refreshSources();
+  assertEquals(await new ModelRegistry().refreshSources(), 0);
 });
 
 Deno.test("ModelRegistry.refreshSources: a call during a pass waits for a new pass, shared by its peers", async () => {
@@ -1783,8 +1788,9 @@ Deno.test("ModelRegistry.refreshSources: a call during a pass waits for a new pa
   const starts: number[] = [];
   const releases: Array<() => void> = [];
   registry.setSourceRefresher(() => {
-    starts.push(starts.length + 1);
-    return new Promise<void>((resolve) => releases.push(resolve));
+    const pass = starts.length + 1;
+    starts.push(pass);
+    return new Promise<number>((resolve) => releases.push(() => resolve(pass)));
   });
 
   const first = registry.refreshSources();
@@ -1795,10 +1801,11 @@ Deno.test("ModelRegistry.refreshSources: a call during a pass waits for a new pa
   assertEquals(starts.length, 1);
 
   releases[0]();
-  await first;
+  assertEquals(await first, 1);
   await waitFor(() => starts.length === 2, "the second pass");
   releases[1]();
-  await Promise.all([second, third]);
+  // callers sharing a pass get that pass's count
+  assertEquals(await Promise.all([second, third]), [2, 2]);
   assertEquals(starts.length, 2);
 });
 
@@ -1809,7 +1816,7 @@ Deno.test("ModelRegistry.refreshSources: a failed pass rejects its callers and d
     calls++;
     return calls === 1
       ? Promise.reject(new Error("scan failed"))
-      : Promise.resolve();
+      : Promise.resolve(0);
   });
 
   await assertRejects(() => registry.refreshSources(), Error, "scan failed");
@@ -1822,7 +1829,7 @@ Deno.test("ModelRegistry.refreshSources: force reaches the refresher, and an unf
   const seen: Array<boolean | undefined> = [];
   registry.setSourceRefresher((options) => {
     seen.push(options?.force);
-    return Promise.resolve();
+    return Promise.resolve(0);
   });
 
   await registry.refreshSources(undefined, { force: true });
@@ -1838,7 +1845,7 @@ for (const order of [["unforced", "forced"], ["forced", "unforced"]]) {
     const releases: Array<() => void> = [];
     registry.setSourceRefresher((options) => {
       seen.push(options?.force);
-      return new Promise<void>((resolve) => releases.push(resolve));
+      return new Promise<number>((resolve) => releases.push(() => resolve(0)));
     });
 
     const first = registry.refreshSources();
@@ -1867,16 +1874,18 @@ Deno.test("ModelRegistry.refreshSources: each pass runs through the given schedu
   const order: string[] = [];
   registry.setSourceRefresher(() => {
     order.push("pass");
-    return Promise.resolve();
+    return Promise.resolve(4);
   });
 
-  await registry.refreshSources(async (pass) => {
+  const reloaded = await registry.refreshSources(async (pass) => {
     order.push("lock");
-    await pass();
+    const count = await pass();
     order.push("unlock");
+    return count;
   });
 
   assertEquals(order, ["lock", "pass", "unlock"]);
+  assertEquals(reloaded, 4);
 });
 
 Deno.test("ResourceWriteOverridesSchema: accepts every override and strips unknown keys", () => {
@@ -2035,4 +2044,26 @@ Deno.test("ModelRegistry.register: a data marker in global arguments is refused;
     },
   });
   assertEquals(registry.has("swamp/data-method"), true);
+});
+
+Deno.test("ModelRegistry.lifecycleAttachmentRefusals: lists only attachments with a refusal, by type then source", () => {
+  const registry = new ModelRegistry();
+  registry.recordLifecycleAttachment("@x/b", {
+    sourcePath: "/repo/b.ts",
+    owner: "b",
+    refusal: "invalid",
+  });
+  registry.recordLifecycleAttachment("@x/a", {
+    sourcePath: "/repo/ok.ts",
+    owner: "ok",
+  });
+  registry.recordLifecycleAttachment("@x/a", {
+    sourcePath: "/repo/a.ts",
+    owner: "a",
+    refusal: "flag off",
+  });
+  assertEquals(registry.lifecycleAttachmentRefusals(), [
+    { type: "@x/a", sourcePath: "/repo/a.ts", refusal: "flag off" },
+    { type: "@x/b", sourcePath: "/repo/b.ts", refusal: "invalid" },
+  ]);
 });

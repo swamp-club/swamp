@@ -27,8 +27,13 @@ import {
   type AppInfo,
   type AppMessage,
   type AppTheme,
+  type AudioRecordResult,
+  type AudioRecordState,
   BRIDGE_VERSION,
+  type BridgeFeature,
   type BridgePort,
+  type ClipboardWriteResult,
+  type DownloadResult,
   type HostMessage,
 } from "./bridge.ts";
 
@@ -38,6 +43,9 @@ export interface BridgeListeners {
   onHealth?(snapshot: unknown): void;
   onVisibility?(visible: boolean): void;
   onPath?(path: string): void;
+  onAudio?(message: AudioRecordState | AudioRecordResult): void;
+  onClipboard?(message: ClipboardWriteResult): void;
+  onDownload?(message: DownloadResult): void;
 }
 
 /** What the host said in its `init` message. */
@@ -46,6 +54,9 @@ export interface BridgeSession {
   readonly theme: AppTheme;
   readonly connected: boolean;
   readonly path: string;
+  /** The app's root page on the dashboard; absent from older hosts. */
+  readonly pageUrl?: string;
+  readonly features: readonly BridgeFeature[];
 }
 
 /** The port stays open across serve reconnects, which the host reports with `connection` messages. */
@@ -118,6 +129,10 @@ export class BridgeTransport implements SwampTransport, SwampConnection {
           theme: message.theme,
           connected: message.connected,
           path: message.path,
+          ...(typeof message.pageUrl === "string"
+            ? { pageUrl: message.pageUrl }
+            : {}),
+          features: message.features ?? [],
         });
         return;
       case "frame":
@@ -137,6 +152,16 @@ export class BridgeTransport implements SwampTransport, SwampConnection {
         return;
       case "path":
         this.listeners.onPath?.(message.path);
+        return;
+      case "audio-record-state":
+      case "audio-record-result":
+        this.listeners.onAudio?.(message);
+        return;
+      case "clipboard-write-result":
+        this.listeners.onClipboard?.(message);
+        return;
+      case "download-result":
+        this.listeners.onDownload?.(message);
         return;
     }
   }

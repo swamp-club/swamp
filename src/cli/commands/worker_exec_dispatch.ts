@@ -27,6 +27,7 @@ import { Command } from "@cliffy/command";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import { setProcessGroupIsolation } from "../../infrastructure/process/process_group_policy.ts";
 import { runDispatchRunner } from "../../worker/exec_dispatch.ts";
+import { runSourceRunner } from "../../worker/exec_source.ts";
 import { redirectConsoleToStderr } from "../dispatch_runner_stdio.ts";
 
 // Import models barrel so built-in models resolve from the runner's own
@@ -37,7 +38,10 @@ export const workerExecDispatchCommand = new Command()
   .name("exec-dispatch")
   .description("Execute a single dispatch in a child process (internal)")
   .hidden()
-  .action(async () => {
+  .option("--event-source", "Run an event source instead (internal)", {
+    hidden: true,
+  })
+  .action(async (options: { eventSource?: boolean }) => {
     // main.ts already redirected before tracing started; repeat it in case
     // this command is reached another way.
     redirectConsoleToStderr();
@@ -56,5 +60,12 @@ export const workerExecDispatchCommand = new Command()
     const stdin = Deno.stdin.readable;
     const stdout = Deno.stdout.writable;
 
+    if (options.eventSource) {
+      await runSourceRunner(stdin, stdout, {
+        exit: Deno.exit,
+        keepGuards: true,
+      });
+      return;
+    }
     await runDispatchRunner(stdin, stdout, { retainRedactorUntilExit: true });
   });

@@ -240,6 +240,59 @@ Deno.test(
   },
 );
 
+Deno.test("createModelValidateDeps: a data.query() that fails on any data fails Expression paths, one built at run time does not", async () => {
+  await withTempDir(async (dir) => {
+    const type = ModelType.create("test/query-validate");
+    const modelDef: ModelDefinition = defineModel({
+      type,
+      version: "2026.01.01.1",
+      methods: {
+        execute: {
+          description: "Run",
+          arguments: z.object({ run: z.string() }),
+          execute: () => Promise.resolve({ dataHandles: [] }),
+        },
+      },
+    });
+    const store = new CatalogStore(":memory:");
+    try {
+      const deps = createModelValidateDeps(
+        dir,
+        undefined,
+        undefined,
+        new FileSystemUnifiedDataRepository(dir, undefined, store),
+        store,
+      );
+      const expressionPaths = async (run: string) => {
+        const { results } = await deps.validateModel(
+          Definition.create({
+            name: "c",
+            methods: { execute: { arguments: { run } } },
+          }),
+          modelDef,
+          type,
+        );
+        return results.find((r) => r.name === "Expression paths");
+      };
+      const refused = await expressionPaths(
+        "${{ data.query('name == 5').size() }}",
+      );
+      assertEquals(refused?.passed, false);
+      assertStringIncludes(
+        refused?.error ?? "",
+        'at "methods.execute.arguments.run" fails whatever data it reads: ' +
+          "Invalid query predicate: no such overload: string == int",
+      );
+      const built = await expressionPaths(
+        "${{ data.query('name == ' + self.name).size() }}",
+      );
+      assertEquals(built?.passed, true, built?.error);
+    } finally {
+      store.close();
+    }
+  });
+});
+
 function makeDeps(
   overrides?: Partial<ModelValidateDeps>,
 ): ModelValidateDeps {
@@ -756,6 +809,71 @@ Deno.test(
             );
           }
         }
+      } finally {
+        store.close();
+      }
+    });
+  },
+);
+
+Deno.test(
+  "createModelValidateDeps: validateModel fails an absent required global argument in models/ but not in an auto-definition",
+  async () => {
+    await withTempDir(async (dir) => {
+      const type = ModelType.create(
+        `test/required-globals-${crypto.randomUUID()}`,
+      );
+      const modelDef: ModelDefinition = defineModel({
+        type,
+        version: "2026.12.05.1",
+        globalArguments: z.object({ host: z.string(), user: z.string() }),
+        methods: {
+          listVms: {
+            description: "List every VM",
+            arguments: z.object({}),
+            execute: () => Promise.resolve({ dataHandles: [] }),
+          },
+        },
+      });
+      const authored = Definition.create({
+        name: "pve",
+        globalArguments: { user: "root@pam" },
+      });
+      const auto = Definition.create({
+        name: "pve-direct",
+        globalArguments: { user: "root@pam" },
+      });
+      await new YamlDefinitionRepository(dir).save(type, authored);
+      await new YamlDefinitionRepository(
+        dir,
+        undefined,
+        join(dir, ".swamp", "auto-definitions"),
+        false,
+      ).save(type, auto);
+
+      const store = new CatalogStore(":memory:");
+      try {
+        const deps = createModelValidateDeps(
+          dir,
+          undefined,
+          undefined,
+          new FileSystemUnifiedDataRepository(dir, undefined, store),
+          store,
+        );
+        const authoredResult = (await deps.validateModel(
+          authored,
+          modelDef,
+          type,
+        )).results.find((r) => r.name === "Global arguments");
+        assertEquals(authoredResult?.passed, false);
+        assertStringIncludes(
+          authoredResult?.error ?? "",
+          'expected string, received undefined at "host"',
+        );
+
+        const autoResult = (await deps.validateModel(auto, modelDef, type))
+          .results.find((r) => r.name === "Global arguments");
+        assertEquals(autoResult?.passed, true);
       } finally {
         store.close();
       }

@@ -28,6 +28,7 @@ import {
   authenticateServerToken,
   type ServerTokenAuthResult,
   shouldInvalidateDashboardSession,
+  tokenRefusedResponse,
 } from "./token_auth.ts";
 import type { DashboardSession } from "./dashboard_session_store.ts";
 import { parsePrincipal } from "../domain/access/principal.ts";
@@ -45,7 +46,6 @@ export interface AdminAuthDeps {
   readonly repoDir: string;
   readonly repoContext: RepositoryContext;
   readonly policySnapshotLoader: PolicySnapshotLoader | null;
-  readonly trustProxy: boolean;
   readonly auditEmitter?: AuditEmitter;
   readonly instanceId?: string;
   readonly resolvedUserNames?: Readonly<Record<string, string>>;
@@ -85,13 +85,8 @@ export type DashboardSessionIpBurstResult =
  * lookup. Call this before resolving a dashboard session from its opaque ID.
  */
 export function checkDashboardSessionIpBurst(
-  req: Request,
-  remoteAddr: string,
-  deps: AdminAuthDeps,
+  clientAddr: string,
 ): DashboardSessionIpBurstResult {
-  const clientAddr = deps.trustProxy
-    ? (req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? remoteAddr)
-    : remoteAddr;
   const ipBurst = checkIpBurst(clientAddr);
   if (!ipBurst.allowed) {
     return {
@@ -107,13 +102,9 @@ export function checkDashboardSessionIpBurst(
 
 export async function authenticateToken(
   req: Request,
-  remoteAddr: string,
+  clientAddr: string,
   deps: AdminAuthDeps,
 ): Promise<TokenAuthResult> {
-  const clientAddr = deps.trustProxy
-    ? (req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? remoteAddr)
-    : remoteAddr;
-
   if (deps.authMode === "none") {
     return {
       ok: true,
@@ -181,10 +172,7 @@ export async function authenticateToken(
   if (!authResult.ok) {
     return {
       ok: false,
-      response: new Response(
-        `Unauthorized: ${authResult.reason}`,
-        { status: 401 },
-      ),
+      response: tokenRefusedResponse(),
     };
   }
 
@@ -239,9 +227,7 @@ export async function authenticateDashboardSessionToken(
     return {
       ok: false,
       invalidateSession: shouldInvalidateDashboardSession(authResult.reason),
-      response: new Response(`Unauthorized: ${authResult.reason}`, {
-        status: 401,
-      }),
+      response: tokenRefusedResponse(),
     };
   }
   const { tokenName, tokenCreatedAt, ...principal } = authResult;
@@ -255,10 +241,10 @@ export async function authenticateDashboardSessionToken(
 
 export async function authenticateAdmin(
   req: Request,
-  remoteAddr: string,
+  clientAddr: string,
   deps: AdminAuthDeps,
 ): Promise<AdminAuthResult> {
-  const authenticated = await authenticateToken(req, remoteAddr, deps);
+  const authenticated = await authenticateToken(req, clientAddr, deps);
   if (!authenticated.ok) return authenticated;
   if (deps.authMode === "none") {
     return { ok: true, authResult: authenticated.authResult };
@@ -285,6 +271,7 @@ export async function authenticateAdmin(
       groups: [...authResult.groups],
       client: authResult.client,
       delegation: authResult.delegation,
+      agent: undefined,
     },
     "admin",
     { kind: "access", name: "*", fields: {} },
@@ -330,6 +317,7 @@ export function createReadAuthorizer(
     groups: [...principal.groups],
     client: principal.client,
     delegation: principal.delegation,
+    agent: undefined,
   };
   const isAdmin = () => {
     const decision = loader.decisionService.decide(

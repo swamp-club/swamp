@@ -41,11 +41,16 @@ interface Pending {
   reject: (error: Error) => void;
 }
 
+/** the close code swamp start sends when a signed-in page's session ends */
+export const SIGNED_OUT_CLOSE = 4401;
+
 export interface StartClientOptions {
   /** Called after a reconnect succeeds, so the page can resync. */
   onReconnect?: () => void;
   /** Called once the socket is gone for good. */
   onStopped?: () => void;
+  /** Called when swamp start signs this page out; it does not reconnect. */
+  onSignedOut?: () => void;
 }
 
 /**
@@ -79,6 +84,14 @@ export class StartClient {
   static urlFor(location: Location): string {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     return `${proto}//${location.host}/start/ws`;
+  }
+
+  /** The agent terminal running in this page, on the page's own host. */
+  openTerminalSocket(): WebSocket {
+    return new WebSocket(
+      this.#url.replace(/\/start\/ws$/, "/start/pty"),
+      [`bearer.${this.#token}`],
+    );
   }
 
   /** Opens the socket. Rejects if it doesn't open. */
@@ -158,7 +171,7 @@ export class StartClient {
         if (isRetry) this.#options.onReconnect?.();
       };
       ws.onmessage = (message) => this.#handle(message.data);
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         if (this.#connecting === ws) this.#connecting = null;
         if (this.#ws === ws) {
           this.#ws = null;
@@ -173,6 +186,11 @@ export class StartClient {
         }
         this.#failPending("The connection to swamp start was lost.");
         if (this.#closed) return;
+        if (event.code === SIGNED_OUT_CLOSE) {
+          this.#closed = true;
+          this.#options.onSignedOut?.();
+          return;
+        }
         this.#retry();
       };
     });

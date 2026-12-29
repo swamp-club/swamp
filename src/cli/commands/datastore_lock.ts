@@ -19,6 +19,7 @@
 
 import { requestServerResponse, ServerResponseError } from "../remote_run.ts";
 import type { ModelGetResponse } from "../../serve/protocol.ts";
+import { ModelIdentityReplySchema } from "../../serve/reply_schemas.ts";
 import type { ServeUpstreamTarget } from "../../domain/datastore_v3/serve_upstream.ts";
 import { Command } from "@cliffy/command";
 import {
@@ -376,6 +377,7 @@ async function behaviorAtServe(
         headers: { ...target.extraHeaders },
       },
       { type: "model.get", payload: { modelIdOrName: nameOrId } },
+      ModelIdentityReplySchema,
     );
   } catch (error) {
     if (error instanceof ServerResponseError && notFoundAtServe(error)) {
@@ -383,8 +385,7 @@ async function behaviorAtServe(
     }
     throw error;
   }
-  const { type, id } = reply.data as { type?: unknown; id?: unknown };
-  if (typeof type !== "string" || typeof id !== "string") return undefined;
+  const { type, id } = reply.data as { type: string; id: string };
   return { type, id };
 }
 

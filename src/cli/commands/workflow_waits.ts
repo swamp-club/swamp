@@ -52,8 +52,10 @@ import type {
   WorkflowWaitsPayload,
   WorkflowWaitsResponse,
 } from "../../serve/protocol.ts";
+import { WorkflowWaitsReplySchema } from "../../serve/reply_schemas.ts";
 import type { RepositoryContext } from "../../infrastructure/persistence/repository_factory.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
+import { escapeControlCharacters } from "../../domain/control_characters.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -123,6 +125,9 @@ export function renderWaits(
     if (wait.key !== undefined) {
       cliCtx.logger.info("  Key:      {key}", { key: wait.key });
     }
+    if (wait.scope !== undefined) {
+      cliCtx.logger.info("  Scope:    {scope}", { scope: wait.scope });
+    }
     cliCtx.logger.info(
       wait.expired
         ? "  Deadline: {deadline} (expired — a resume fails the step)"
@@ -133,12 +138,12 @@ export function renderWaits(
       schema: JSON.stringify(wait.schema),
     });
     if (!quiet) {
-      writeOutput(`  ${wait.nextCommand}`);
+      writeOutput(`  ${escapeControlCharacters(wait.nextCommand)}`);
       if (wait.signalByKeyCommand !== undefined) {
         // An alternative to the line above, labelled so it is not read as
         // a second step; a shell comment keeps both lines pasteable.
         writeOutput("  # or by key:");
-        writeOutput(`  ${wait.signalByKeyCommand}`);
+        writeOutput(`  ${escapeControlCharacters(wait.signalByKeyCommand)}`);
       }
     }
   }
@@ -151,7 +156,7 @@ export function renderWaits(
         runId: wait.runId,
       },
     );
-    if (!quiet) writeOutput(`  ${wait.nextCommand}`);
+    if (!quiet) writeOutput(`  ${escapeControlCharacters(wait.nextCommand)}`);
   }
   if (pending !== undefined) {
     renderPending(cliCtx, pending);
@@ -177,6 +182,9 @@ function renderPending(
       { workflowName: signal.workflowName, receiptId: signal.receiptId },
     );
     cliCtx.logger.info("  Key:        {key}", { key: signal.key });
+    if (signal.scope !== undefined) {
+      cliCtx.logger.info("  Scope:      {scope}", { scope: signal.scope });
+    }
     cliCtx.logger.info("  Received:   {receivedAt}", {
       receivedAt: signal.receivedAt,
     });
@@ -297,6 +305,7 @@ export const workflowWaitsCommand = withRemoteOptions(
             "listing signal waits",
             { server, token },
             request,
+            WorkflowWaitsReplySchema,
           ),
         { includePending },
       );

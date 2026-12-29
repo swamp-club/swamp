@@ -33,6 +33,11 @@ function warmupDeps(
     countRunRecords: () => Promise.resolve(1),
     maxRuns: 10,
     warm: () => Promise.resolve(),
+    directRuns: {
+      refresh: () => Promise.resolve(),
+      stop: () => {},
+      settled: () => Promise.resolve(),
+    },
     ...overrides,
   };
 }
@@ -310,4 +315,33 @@ Deno.test("RunIndexWarmup: a workflow whose runs cannot be counted is skipped", 
   warmup.start();
   await warmup.finished();
   assertEquals(warmed, ["b"]);
+});
+
+Deno.test("RunIndexWarmup: reads direct runs after the workflows, and stopping stops and waits for them", async () => {
+  const calls: string[] = [];
+  const reading = Promise.withResolvers<void>();
+  const warmup = new RunIndexWarmup(warmupDeps(["a"], {
+    warm: (id) => {
+      calls.push(id);
+      return Promise.resolve();
+    },
+    directRuns: {
+      refresh: () => {
+        calls.push("direct");
+        return reading.promise;
+      },
+      stop: () => {
+        calls.push("stop");
+        reading.reject(new Error("stopped"));
+      },
+      settled: () => {
+        calls.push("settled");
+        return Promise.resolve();
+      },
+    },
+  }));
+  warmup.start();
+  await waitFor(() => calls.includes("direct"), "the direct runs read");
+  await warmup.dispose();
+  assertEquals(calls, ["a", "direct", "stop", "settled"]);
 });

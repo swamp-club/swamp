@@ -23,6 +23,7 @@ import {
   COMMIT_MAY_LAND_CODE,
   COMMIT_PARTLY_COMMITTED_CODE,
   COMMIT_UNREACHABLE_CODE,
+  MayLandLaterError,
   RUN_PARTLY_COMMITTED_CODE,
 } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
 import { CommitsCompactedError } from "../../domain/datastore_v3/commit_store.ts";
@@ -50,9 +51,13 @@ import {
   ServeCommitRejectedError,
   ServeCommitsCompactedError,
   serveErrorFromReply,
+  ServeLeaseLapsedLatch,
+  ServeLeaseLapsedRequestError,
+  ServeNeverReadError,
   ServePreconditionFailedError,
   ServeRateLimitedError,
   ServeStaleSeqError,
+  ServeTxnIdReusedError,
   ServeUnreachableError,
   ServeUpstreamError,
 } from "./serve_upstream_errors.ts";
@@ -268,6 +273,23 @@ Deno.test("serveErrorFromReply: other 409s and datastore_not_v3 keep serve's cod
   }
 });
 
+Deno.test("serveErrorFromReply: a commit refusal keeps the record key serve named, and drops one it cannot read (swamp-club#5940)", () => {
+  const keyed = serveErrorFromReply(409, {
+    code: "commit_version-reused",
+    message: "removed",
+    key: "data/t/m/vpc/2/metadata.yaml",
+  }, SERVE_URL);
+  assertInstanceOf(keyed, ServeCommitRejectedError);
+  assertEquals(keyed.key?.toString(), "data/t/m/vpc/2/metadata.yaml");
+  const unreadable = serveErrorFromReply(409, {
+    code: "commit_version-reused",
+    message: "removed",
+    key: "/not a key",
+  }, SERVE_URL);
+  assertInstanceOf(unreadable, ServeCommitRejectedError);
+  assertEquals(unreadable.key, undefined);
+});
+
 Deno.test("serveErrorFromReply: 409 commit_<reason> is a CommitRejectedError with that reason and serve's code", () => {
   const error = serveErrorFromReply(409, {
     code: "commit_stale-fence",
@@ -384,4 +406,87 @@ Deno.test("serveErrorFromReply: 503 serve_not_leader in flight says the request 
   }, SERVE_URL);
   assertInstanceOf(plain, ServeNotLeaderError);
   assertEquals(plain.inFlight, false);
+});
+
+Deno.test("MayLandLaterError: over a lapsed lease, states one outcome and never says the datastore was not changed (swamp-club#5176)", () => {
+  const latch = new ServeLeaseLapsedLatch("data/command/shell/x/.lock");
+  const request = (route: string, bodyBytes: number) =>
+    new ServeLeaseLapsedRequestError(
+      "http://127.0.0.1:9191",
+      "never",
+      latch,
+      { route, bodyBytes },
+    );
+  const error = new MayLandLaterError(
+    undefined,
+    request("GET partitions/{partition}/commits", 0),
+  ).during(request("POST chunks/has", 1_700));
+  assertEquals(error.code, COMMIT_MAY_LAND_CODE);
+  for (const claim of ["was not changed", "Run the command again", ".."]) {
+    assertEquals(
+      error.message.includes(claim),
+      false,
+      `the message says "${claim}": ${error.message}`,
+    );
+  }
+  assertEquals(
+    error.message.startsWith(
+      "This command's lease on data/command/shell/x/.lock at serve lapsed unrenewed. ",
+    ),
+    true,
+    error.message,
+  );
+  assertEquals(
+    error.message.match(/may already be in the v3 datastore/g)?.length,
+    1,
+  );
+});
+
+Deno.test("MayLandLaterError: a cause or reason that is not a serve request keeps its own words (swamp-club#5176)", () => {
+  const error = new MayLandLaterError(
+    new Error("disk full."),
+    new Error("the outbox is read-only"),
+  );
+  assertEquals(
+    error.message.startsWith(
+      "disk full. Swamp could not record that this change must not be committed (the outbox is read-only), so it may",
+    ),
+    true,
+    error.message,
+  );
+});
+
+Deno.test("serveErrorFromReply: a 409 txn_id_reused carries the seq its txnId landed at, and none from a serve that predates the field", () => {
+  const named = serveErrorFromReply(409, {
+    code: "txn_id_reused",
+    message: "Transaction t already landed as a different commit",
+    seq: 7,
+  }, "https://serve.test");
+  assertInstanceOf(named, ServeTxnIdReusedError);
+  assertEquals([named.code, named.landedSeq], ["txn_id_reused", 7]);
+  const bare = serveErrorFromReply(409, {
+    code: "txn_id_reused",
+    message: "Transaction t already landed as a different commit",
+  }, "https://serve.test");
+  assertInstanceOf(bare, ServeTxnIdReusedError);
+  assertEquals(bare.landedSeq, undefined);
+});
+
+Deno.test("ServeNeverReadError: a timeout says serve did not answer in time, any other failure that it could not be reached, both under the unreachable code", () => {
+  const slow = new ServeNeverReadError(
+    SERVE_URL,
+    new DOMException("Serve did not start its reply", "TimeoutError"),
+  );
+  assertEquals(slow.code, V3_SERVE_UNREACHABLE_CODE);
+  assertEquals(slow.message.includes("did not answer in time"), true);
+  assertEquals(slow.message.includes("could not reach"), false);
+  assertEquals(slow.message.includes("continues where it stopped"), true);
+
+  const down = new ServeNeverReadError(
+    SERVE_URL,
+    new TypeError("connection refused"),
+  );
+  assertEquals(down.code, V3_SERVE_UNREACHABLE_CODE);
+  assertEquals(down.message.includes("could not reach serve"), true);
+  assertEquals(down.message.includes("did not answer in time"), false);
 });

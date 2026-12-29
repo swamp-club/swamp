@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import { Workflow } from "../../domain/workflows/workflow.ts";
 import type { WorkflowId } from "../../domain/workflows/workflow_id.ts";
 import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
@@ -170,4 +171,132 @@ Deno.test("workflowGet with byId fails rather than fall back when no id-only loo
     failed = true;
   }
   assertEquals(failed, true);
+});
+
+Deno.test("workflowGet: the stored definition is whole and only there when asked for", async () => {
+  const workflow = Workflow.fromData({
+    id: "550e8400-e29b-41d4-a716-446655440000",
+    name: "my-workflow",
+    inputs: undefined,
+    concurrency: 2,
+    vaults: ["prod"],
+    jobs: [{
+      name: "job1",
+      steps: [{
+        name: "step1",
+        guard: "inputs.go",
+        task: {
+          type: "model_method",
+          modelIdOrName: "550e8400-e29b-41d4-a716-446655440001",
+          methodName: "run",
+        },
+      }],
+    }],
+  });
+  const deps: WorkflowGetDeps = {
+    findWorkflow: () => Promise.resolve(workflow),
+    getWorkflowPath: () => "/workflows/my-workflow.yaml",
+  };
+  for (const withDefinition of [true, false, undefined]) {
+    const events = await collect<WorkflowGetEvent>(
+      workflowGet(createLibSwampContext(), deps, "my-workflow", {
+        withDefinition,
+      }),
+    );
+    const last = events[events.length - 1];
+    assertEquals(
+      last.kind === "completed" ? last.data.definition : null,
+      withDefinition
+        ? JSON.parse(JSON.stringify(workflow.toData()))
+        : undefined,
+    );
+  }
+});
+
+Deno.test("workflowGet: returns a workflow's guidance", async () => {
+  const guidance = {
+    description: "Use when rolling back.",
+    body: "# Rollback\n\nConfirm first.",
+  };
+  const deps = makeDeps({
+    workflow: { ...testWorkflow, guidance } as typeof testWorkflow,
+  });
+  const events = await collect<WorkflowGetEvent>(
+    workflowGet(createLibSwampContext(), deps, "my-workflow"),
+  );
+  const completed = events[1] as Extract<
+    WorkflowGetEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.data.guidance, guidance);
+});
+
+Deno.test("workflowGet: a workflow without guidance has no guidance key", async () => {
+  const events = await collect<WorkflowGetEvent>(
+    workflowGet(
+      createLibSwampContext(),
+      makeDeps({ workflow: testWorkflow }),
+      "my-workflow",
+    ),
+  );
+  const completed = events[1] as Extract<
+    WorkflowGetEvent,
+    { kind: "completed" }
+  >;
+  assertEquals("guidance" in completed.data, false);
+});
+
+Deno.test("workflowGet: carries the workflow's effective run retention when it can be read", async () => {
+  const deps: WorkflowGetDeps = {
+    ...makeDeps({ workflow: testWorkflow }),
+    runRetention: () =>
+      Promise.resolve({ duration: "14d", source: "workflow", enforced: true }),
+  };
+  const events = await collect<WorkflowGetEvent>(
+    workflowGet(createLibSwampContext(), deps, "my-workflow", {
+      withRunRetention: true,
+    }),
+  );
+  const done = events[1] as Extract<WorkflowGetEvent, { kind: "completed" }>;
+  assertEquals(done.data.runRetention, {
+    duration: "14d",
+    source: "workflow",
+    enforced: true,
+  });
+});
+
+Deno.test("workflowGet: a run retention it cannot read is left out, never failing the get", async () => {
+  const deps: WorkflowGetDeps = {
+    ...makeDeps({ workflow: testWorkflow }),
+    runRetention: () => Promise.reject(new Error("unreadable .swamp.yaml")),
+  };
+  const events = await collect<WorkflowGetEvent>(
+    workflowGet(createLibSwampContext(), deps, "my-workflow", {
+      withRunRetention: true,
+    }),
+  );
+  const done = events[1] as Extract<WorkflowGetEvent, { kind: "completed" }>;
+  assertEquals(done.kind, "completed");
+  assertEquals("runRetention" in done.data, false);
+});
+
+Deno.test("workflowGet: leaves the run retention out unless asked, so get output can be edited and sent back", async () => {
+  let asked = false;
+  const deps: WorkflowGetDeps = {
+    ...makeDeps({ workflow: testWorkflow }),
+    runRetention: () => {
+      asked = true;
+      return Promise.resolve({
+        duration: "14d",
+        source: "workflow",
+        enforced: true,
+      });
+    },
+  };
+  const events = await collect<WorkflowGetEvent>(
+    workflowGet(createLibSwampContext(), deps, "my-workflow"),
+  );
+  const done = events[1] as Extract<WorkflowGetEvent, { kind: "completed" }>;
+  assertEquals("runRetention" in done.data, false);
+  assertEquals(asked, false);
 });

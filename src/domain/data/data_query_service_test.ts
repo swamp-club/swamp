@@ -31,11 +31,17 @@ import { ensureDirSync } from "@std/fs";
 import { stringify as stringifyYaml } from "@std/yaml";
 import {
   type CatalogRow,
+  type CatalogRowSource,
   CatalogStore,
+  ITERATE_PAGE_SIZE,
+  MAX_OPEN_SNAPSHOTS,
 } from "../../infrastructure/persistence/catalog_store.ts";
+import { withSpan } from "../../infrastructure/tracing/mod.ts";
 import { FileSystemUnifiedDataRepository } from "../../infrastructure/persistence/unified_data_repository.ts";
 import {
+  assertDataQueryArguments,
   computeLatestFlags,
+  createQueryEnvironment,
   type DataQueryOptions,
   DataQueryService,
   type ForeignContentFetcher,
@@ -44,6 +50,7 @@ import {
   QueryViewRefusal,
   type ResolvedModelReference,
 } from "./data_query_service.ts";
+import { QUERY_FIELD_TYPES } from "./query_field_types.ts";
 import { SECRET_OPERATION_UNSUPPORTED } from "../expressions/errors.ts";
 import type { DataRecord } from "./data_record.ts";
 import { createNamespace } from "./namespace.ts";
@@ -53,6 +60,15 @@ import { ModelType } from "../models/model_type.ts";
 import { Data } from "./data.ts";
 import { createQuerySort, type QueryCursorPosition } from "./query_sort.ts";
 import { waitFor } from "@swamp-club/swamp-testing";
+import {
+  findSpan,
+  isChildOf,
+  withCapturedSpans,
+} from "../../infrastructure/tracing/span_test_helpers.ts";
+import {
+  ResourceLoadGuard,
+  ResourceTooLargeToLoadError,
+} from "./resource_load_guard.ts";
 
 function makeRow(overrides: Partial<CatalogRow> = {}): CatalogRow {
   return {
@@ -1195,6 +1211,7 @@ Deno.test("DataQueryService: ns field is queryable for namespace filtering", () 
 function setupForeignTest(
   fetcher: ForeignContentFetcher,
   namespace?: string,
+  loadGuard?: ResourceLoadGuard,
 ): {
   catalog: CatalogStore;
   service: DataQueryService;
@@ -1215,6 +1232,10 @@ function setupForeignTest(
     undefined,
     undefined,
     fetcher,
+    undefined,
+    false,
+    {},
+    loadGuard,
   );
   return {
     catalog,
@@ -1468,20 +1489,11 @@ Deno.test("DataQueryService: a foreign row whose fields would leave its namespac
     type_normalized: "command/shell",
   }));
 
-  // Some of these rows are refused earlier, by the local read's own
-  // containment check; the rest reach the fetch. Either way nothing outside
-  // the namespace's data tree is asked for.
   for (let i = 0; i < escapes.length; i++) {
-    let attributes: Record<string, unknown> = {};
-    try {
-      const [record] = await service.query(
-        `ns == "security" && modelName == "escape-${i}"`,
-      ) as DataRecord[];
-      attributes = record.attributes;
-    } catch {
-      // refused by the local containment check
-    }
-    assertEquals(attributes, {}, JSON.stringify(escapes[i]));
+    const [record] = await service.query(
+      `ns == "security" && modelName == "escape-${i}"`,
+    ) as DataRecord[];
+    assertEquals(record.attributes, {}, JSON.stringify(escapes[i]));
   }
   assertEquals(fetched, []);
 
@@ -1491,6 +1503,34 @@ Deno.test("DataQueryService: a foreign row whose fields would leave its namespac
   assertEquals(ordinary.attributes, { leaked: true });
   assertEquals(fetched.length, 1);
   assertEquals(fetched[0].startsWith("data/command/shell/"), true);
+
+  catalog.close();
+});
+
+Deno.test("DataQueryService: a query matching a foreign row whose names leave its data tree returns every row", async () => {
+  using t = setupForeignTest(() => Promise.resolve(null), "infra");
+  const { catalog, service } = t;
+  const escapes: Array<Partial<CatalogRow>> = [
+    { data_name: "../../../infra/data/x" },
+    { data_name: ".." },
+    { model_id: "../other-model" },
+    { type_normalized: "test/../../infra" },
+  ];
+  for (const [i, fields] of escapes.entries()) {
+    catalog.upsert(foreignRow({
+      model_name: `escape-${i}`,
+      id: `uuid-escape-${i}`,
+      ...fields,
+    }));
+  }
+  catalog.upsert(foreignRow({ model_name: "ordinary", id: "uuid-ordinary" }));
+
+  const results = await service.query('modelName != ""') as DataRecord[];
+
+  assertEquals(
+    results.map((r) => r.modelName).sort(),
+    ["escape-0", "escape-1", "escape-2", "escape-3", "ordinary"],
+  );
 
   catalog.close();
 });
@@ -4328,6 +4368,26 @@ Deno.test("DataQueryService.query: select content never downloads a body include
   }
 });
 
+Deno.test("DataQueryService.query: select content hands back the parsed JSON itself, not a rebuilt copy", async () => {
+  const { service, cleanup } = setupHydrationTest([
+    { name: "a", body: { rows: [{ id: 1 }, { id: 2 }], meta: { n: 3 } } },
+  ]);
+  try {
+    const [content] = await service.query('modelName == "ingest"', {
+      select: "content",
+    }) as Record<string, unknown>[];
+    assertEquals(content, { rows: [{ id: 1 }, { id: 2 }], meta: { n: 3 } });
+    // a rebuilt copy has no prototype; the parsed object keeps its own
+    assertEquals(Object.getPrototypeOf(content), Object.prototype);
+    assertEquals(
+      Object.getPrototypeOf(content.meta as Record<string, unknown>),
+      Object.prototype,
+    );
+  } finally {
+    cleanup();
+  }
+});
+
 Deno.test("DataQueryService.query: an attribute predicate matches a lazily-synced row", async () => {
   const { service, cleanup } = setupHydrationTest([
     { name: "a", body: { value: 1 } },
@@ -4659,6 +4719,218 @@ Deno.test("DataQueryService: latestPerStep with a history predicate returns ever
     latestPerStep: true,
   }) as DataRecord[];
   assertEquals(results.map((r) => r.version).sort(), [1, 2, 3]);
+  catalog.close();
+});
+
+interface SpecVersion {
+  spec: string;
+  step?: string;
+  lifecycle?: string;
+}
+
+function writeSpecVersions(
+  catalog: CatalogStore,
+  versions: SpecVersion[],
+  dataName = "my-data",
+): void {
+  versions.forEach(({ spec, step = "", lifecycle = "active" }, i) => {
+    catalog.upsertNewVersion(makeRow({
+      data_name: dataName,
+      version: i + 1,
+      id: `00000000-0000-1000-8000-00000000020${i}`,
+      spec_name: spec,
+      step_name: step,
+      lifecycle,
+      tags: JSON.stringify({
+        type: "resource",
+        specName: spec,
+        modelName: "ingest",
+      }),
+    }));
+  });
+}
+
+function specVersions(
+  service: DataQueryService,
+  predicate: string,
+  options?: { latestPerStep?: boolean },
+): [string, number, boolean][] {
+  return (service.querySync(predicate, options) as DataRecord[])
+    .map((r): [string, number, boolean] => [r.specName, r.version, r.isLatest])
+    .sort((a, b) => a[1] - b[1]);
+}
+
+Deno.test("DataQueryService: a pinned spec returns that spec's newest version when another spec wrote the name later", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  writeSpecVersions(catalog, [{ spec: "metrics" }, { spec: "server" }]);
+
+  assertEquals(specVersions(service, 'specName == "metrics"'), [
+    ["metrics", 1, false],
+  ]);
+  assertEquals(specVersions(service, 'specName == "server"'), [
+    ["server", 2, true],
+  ]);
+  assertEquals(
+    specVersions(service, 'modelName == "ingest" && specName == "metrics"'),
+    [["metrics", 1, false]],
+  );
+  catalog.close();
+});
+
+Deno.test("DataQueryService: a pinned spec returns one version per name, the newest of that spec", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  writeSpecVersions(catalog, [
+    { spec: "metrics" },
+    { spec: "server" },
+    { spec: "metrics" },
+  ]);
+
+  assertEquals(specVersions(service, 'specName == "metrics"'), [
+    ["metrics", 3, true],
+  ]);
+  assertEquals(specVersions(service, 'specName == "server"'), [
+    ["server", 2, false],
+  ]);
+  catalog.close();
+});
+
+Deno.test("DataQueryService: a deletion marker hides the older version of every spec of the name", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  writeSpecVersions(catalog, [
+    { spec: "metrics" },
+    { spec: "server" },
+    { spec: "server", lifecycle: "deleted" },
+  ]);
+
+  assertEquals(specVersions(service, 'specName == "metrics"'), []);
+  assertEquals(specVersions(service, 'specName == "server"'), [
+    ["server", 3, true],
+  ]);
+  catalog.close();
+});
+
+Deno.test("DataQueryService: a deletion marker a later write of another spec replaced matches neither spec", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  writeSpecVersions(catalog, [
+    { spec: "metrics" },
+    { spec: "metrics", lifecycle: "deleted" },
+    { spec: "server" },
+  ]);
+
+  assertEquals(specVersions(service, 'specName == "metrics"'), []);
+  assertEquals(specVersions(service, 'specName == "server"'), [
+    ["server", 3, true],
+  ]);
+  catalog.close();
+});
+
+Deno.test("DataQueryService: a predicate that does not pin one spec still reads the latest version of the name", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  writeSpecVersions(catalog, [{ spec: "metrics" }, { spec: "server" }]);
+
+  const latestOnly: [string, number, boolean][] = [["server", 2, true]];
+  assertEquals(specVersions(service, 'modelName == "ingest"'), latestOnly);
+  assertEquals(
+    specVersions(service, 'specName == "metrics" || specName == "server"'),
+    latestOnly,
+  );
+  assertEquals(specVersions(service, 'specName != "none"'), latestOnly);
+  assertEquals(specVersions(service, 'specName == ""'), []);
+  catalog.close();
+});
+
+Deno.test("DataQueryService: a pinned spec with version or isLatest in the predicate reads history as before", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  writeSpecVersions(catalog, [
+    { spec: "metrics" },
+    { spec: "metrics" },
+    { spec: "server" },
+  ]);
+
+  assertEquals(specVersions(service, 'specName == "metrics" && version >= 0'), [
+    ["metrics", 1, false],
+    ["metrics", 2, false],
+  ]);
+  assertEquals(
+    specVersions(service, 'specName == "metrics" && isLatest == true'),
+    [],
+  );
+  catalog.close();
+});
+
+Deno.test("DataQueryService: latestPerStep with a pinned spec returns each step's newest version of that spec", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  writeSpecVersions(catalog, [
+    { spec: "metrics", step: "s1" },
+    { spec: "server", step: "s1" },
+    { spec: "metrics", step: "s2" },
+    { spec: "server", step: "s1" },
+  ]);
+  const perStep = { latestPerStep: true };
+
+  assertEquals(specVersions(service, 'specName == "metrics"', perStep), [
+    ["metrics", 1, false],
+    ["metrics", 3, false],
+  ]);
+  assertEquals(specVersions(service, 'specName == "server"', perStep), [
+    ["server", 4, true],
+  ]);
+
+  catalog.upsertNewVersion(makeRow({
+    version: 5,
+    id: "00000000-0000-1000-8000-000000000205",
+    spec_name: "metrics",
+  }));
+  assertEquals(specVersions(service, 'specName == "metrics"', perStep), [
+    ["metrics", 5, true],
+  ]);
+  assertEquals(specVersions(service, 'specName == "server"', perStep), [
+    ["server", 4, false],
+  ]);
+  catalog.close();
+});
+
+Deno.test("DataQueryService: a pinned spec neither returns a pending version nor lets it replace a published one", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  writeSpecVersions(catalog, [{ spec: "metrics" }, { spec: "server" }]);
+  catalog.upsert(makeRow({
+    version: 3,
+    id: "00000000-0000-1000-8000-000000000203",
+    spec_name: "metrics",
+    is_latest: 0,
+    is_pending: 1,
+    pending_pid: 4242,
+  }));
+
+  assertEquals(specVersions(service, 'specName == "metrics"'), [
+    ["metrics", 1, false],
+  ]);
+  catalog.close();
+});
+
+Deno.test("DataQueryService.queryPage: a sorted, limited page with a pinned spec holds that spec's newest version of each name", async () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  writeSpecVersions(catalog, [{ spec: "metrics" }, { spec: "server" }], "a");
+  writeSpecVersions(catalog, [{ spec: "server" }, { spec: "metrics" }], "b");
+  writeSpecVersions(catalog, [{ spec: "server" }], "c");
+
+  const page = await service.queryPage('specName == "metrics"', {
+    sort: createQuerySort("createdAt", "asc"),
+    limit: 5,
+  });
+  assertEquals(
+    (page.results as DataRecord[]).map((r) => `${r.name}@${r.version}`).sort(),
+    ["a@1", "b@2"],
+  );
   catalog.close();
 });
 
@@ -5095,6 +5367,29 @@ Deno.test("DataQueryService model(): matches data whose modelName tag differs or
     "pre-rename",
     "untagged",
   ]);
+  catalog.close();
+});
+
+Deno.test("DataQueryService model(): a spec name beside model() is pushed as +spec_name", async () => {
+  using t = setupModelTest();
+  const { catalog, query } = t;
+  catalog.upsert(
+    makeRow({
+      model_id: NEW_ID,
+      id: "raw-data",
+      data_name: "raw",
+      spec_name: "raw",
+      tags: '{"type":"resource","specName":"raw","modelName":"ingest"}',
+    }),
+  );
+  const filters = recordedFilters(catalog);
+
+  const results = await query(
+    'model("ingest") && specName == "result"',
+  ) as DataRecord[];
+  assertEquals(results.map((r) => r.id), ["new-data"]);
+  assertEquals(filters.length, 1);
+  assertStringIncludes(filters[0], "+spec_name = ?");
   catalog.close();
 });
 
@@ -5538,13 +5833,28 @@ function seedModelIdentities(catalog: CatalogStore): void {
   }));
 }
 
+function spyRowSources(
+  catalog: CatalogStore,
+  spy: (source: CatalogRowSource) => void,
+): void {
+  spy(catalog);
+  const openReadSnapshot = catalog.openReadSnapshot.bind(catalog);
+  catalog.openReadSnapshot = () => {
+    const snapshot = openReadSnapshot();
+    if (snapshot) spy(snapshot);
+    return snapshot;
+  };
+}
+
 function recordedFilters(catalog: CatalogStore): string[] {
   const filters: string[] = [];
-  const original = catalog.iterateFiltered.bind(catalog);
-  catalog.iterateFiltered = (where, params) => {
-    filters.push(where);
-    return original(where, params);
-  };
+  spyRowSources(catalog, (source) => {
+    const original = source.iterateFiltered.bind(source);
+    source.iterateFiltered = (where, params) => {
+      filters.push(where);
+      return original(where, params);
+    };
+  });
   return filters;
 }
 
@@ -5605,6 +5915,63 @@ Deno.test("DataQueryService: does not push modelId down from an OR branch", () =
   service.querySync('modelId == "model-002" || name == "a"');
   assertEquals(filters.length, 1);
   assertEquals(filters[0].includes("model_id = ?"), false);
+  catalog.close();
+});
+
+function seedSpecRows(catalog: CatalogStore): void {
+  const rows = [
+    ["model-001", "ingest", "result"],
+    ["model-001", "ingest", "raw"],
+    ["model-002", "scanner", "result"],
+  ];
+  for (const [i, [modelId, modelName, specName]] of rows.entries()) {
+    catalog.upsert(makeRow({
+      id: `00000000-0000-1000-8000-00000000060${i}`,
+      data_name: `d${i}`,
+      model_id: modelId,
+      model_name: modelName,
+      spec_name: specName,
+      tags: JSON.stringify({ type: "resource", specName, modelName }),
+    }));
+  }
+}
+
+Deno.test("DataQueryService pushdown: a spec name beside a model name or id is pushed as +spec_name, so the planner searches the narrower index", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  seedSpecRows(catalog);
+  const filters = recordedFilters(catalog);
+
+  const cases: Array<[string, string[]]> = [
+    ['modelName == "ingest" && specName == "result"', ["d0"]],
+    [
+      'modelType == "test-model" && modelId == "model-001" && specName == "result"',
+      ["d0"],
+    ],
+    ['modelId == "model-002" && specName == "result"', ["d2"]],
+  ];
+  for (const [predicate, expected] of cases) {
+    filters.length = 0;
+    assertEquals(sortedNames(service.querySync(predicate)), expected);
+    assertEquals(filters.length, 1, predicate);
+    assertStringIncludes(filters[0], "+spec_name = ?", predicate);
+  }
+  catalog.close();
+});
+
+Deno.test("DataQueryService pushdown: a spec name alone is pushed as spec_name, so its own index still serves the read", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  seedSpecRows(catalog);
+  const filters = recordedFilters(catalog);
+
+  assertEquals(
+    sortedNames(service.querySync('specName == "result"')),
+    ["d0", "d2"],
+  );
+  assertEquals(filters.length, 1);
+  assertStringIncludes(filters[0], "spec_name = ?");
+  assertEquals(filters[0].includes("+spec_name"), false);
   catalog.close();
 });
 
@@ -6267,14 +6634,15 @@ Deno.test("DataQueryService: a view's environment evaluates the predicate and th
   const { view, seen } = fakeView();
   const count = (results: unknown) => (results as unknown[]).length;
   // viewed() exists only in the view's environment: without the view the
-  // row fails its predicate and is skipped, as any evaluation error is.
+  // predicate fails its type check.
   assertEquals(
     count(service.querySync('viewed() && modelName == "ingest"', { view })),
     1,
   );
-  assertEquals(
-    count(service.querySync('viewed() && modelName == "ingest"')),
-    0,
+  assertThrows(
+    () => service.querySync('viewed() && modelName == "ingest"'),
+    UserError,
+    "'viewed()'",
   );
   // The history-opening and latestPerStep programs are the first parse.
   assertEquals(
@@ -7053,6 +7421,342 @@ Deno.test("DataQueryService: services sharing one catalog and data repository wa
   assertEquals(walks, 2, "a later invalidation starts a fresh walk");
 });
 
+/** walks after setup block until release() or their signal aborts */
+async function invalidatedAfterPull(prefix: string) {
+  const dir = Deno.makeTempDirSync({ prefix });
+  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
+  const cleanup = cleanupOnDispose(catalog, dir);
+  const dataRepo = new FileSystemUnifiedDataRepository(dir, undefined, catalog);
+  const service = new DataQueryService(catalog, dataRepo);
+  try {
+    writeTypeData(dir, "test-model", 2, 1);
+    await service.query('modelName == "ingest"');
+    writeTypeData(dir, "late-model", 3, 1, "late");
+    catalog.invalidate();
+  } catch (error) {
+    cleanup[Symbol.dispose]();
+    throw error;
+  }
+
+  const walk = dataRepo.findAllGlobal.bind(dataRepo);
+  let gate = Promise.withResolvers<void>();
+  let failWalks = 0;
+  const state = { walks: 0, entered: Promise.withResolvers<void>() };
+  dataRepo.findAllGlobal = async (options) => {
+    state.walks++;
+    state.entered.resolve();
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+    const aborted = Promise.withResolvers<never>();
+    const onAbort = () => aborted.reject(signal?.reason);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      await Promise.race([gate.promise, aborted.promise]);
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+    if (failWalks > 0) {
+      failWalks--;
+      throw new Error("walk failed");
+    }
+    return await walk(options);
+  };
+  return {
+    catalog,
+    dataRepo,
+    service,
+    state,
+    release() {
+      gate.resolve();
+    },
+    hold() {
+      gate = Promise.withResolvers<void>();
+      state.entered = Promise.withResolvers<void>();
+    },
+    failWalks(count: number) {
+      failWalks = count;
+    },
+    cleanup,
+  };
+}
+
+Deno.test("DataQueryService.query: allowStaleCatalog answers from the last complete catalog while the rebuild walks", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-read-");
+  using _cleanup = fx.cleanup;
+
+  const before = await fx.service.query('modelName == "late"', {
+    allowStaleCatalog: true,
+  });
+  assertEquals(before.length, 0, "the walk is held, so the pull is not in");
+  assertEquals(
+    (await fx.service.query('modelName == "ingest"', {
+      allowStaleCatalog: true,
+    })).length,
+    2,
+  );
+  assertEquals(fx.state.walks, 1, "stale reads share one walk");
+  assertEquals(fx.catalog.isPopulated(), false);
+
+  fx.release();
+  await waitFor(
+    () => fx.catalog.isPopulated(),
+    "the rebuild populates the catalog",
+  );
+  assertEquals(
+    (await fx.service.query('modelName == "late"', {
+      allowStaleCatalog: true,
+    })).length,
+    3,
+  );
+});
+
+Deno.test("DataQueryService.query: without allowStaleCatalog an invalidated catalog waits for the walk", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-blocking-");
+  using _cleanup = fx.cleanup;
+
+  let answered = false;
+  const pending = fx.service.query('modelName == "late"').then((results) => {
+    answered = true;
+    return results;
+  });
+  // a stale read returns once a walk is in flight, which the held walk is
+  await fx.service.query("true", { allowStaleCatalog: true });
+  assertEquals(answered, false, "the read waits while the walk is held");
+  assertEquals(fx.state.walks, 1);
+
+  fx.release();
+  assertEquals((await pending).length, 3);
+});
+
+Deno.test("DataQueryService.query: allowStaleCatalog still waits on a catalog never populated", async () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-query-stale-first-" });
+  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
+  using _cleanup = cleanupOnDispose(catalog, dir);
+  writeTypeData(dir, "test-model", 2, 1);
+  const service = new DataQueryService(
+    catalog,
+    new FileSystemUnifiedDataRepository(dir, undefined, catalog),
+  );
+
+  const results = await service.query('modelName == "ingest"', {
+    allowStaleCatalog: true,
+  });
+  assertEquals(results.length, 2);
+  assertEquals(catalog.isPopulated(), true);
+});
+
+Deno.test("DataQueryService.query: a stale read starts no walk beside an overtaken one, a waiting read does", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-overtaken-");
+  using _cleanup = fx.cleanup;
+
+  await fx.service.query("true", { allowStaleCatalog: true });
+  assertEquals(fx.state.walks, 1);
+  fx.catalog.invalidate();
+  await fx.service.query("true", { allowStaleCatalog: true });
+  assertEquals(fx.state.walks, 1, "the walk in flight will refresh the rows");
+
+  const waiting = fx.service.query('modelName == "late"');
+  await waitFor(() => fx.state.walks === 2, "the waiting read starts its walk");
+  fx.release();
+  assertEquals((await waiting).length, 3);
+  await fx.service.stopBackfills();
+});
+
+Deno.test("DataQueryService.query: after a failed background walk the next stale read waits, so a lasting failure reaches it", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-failed-");
+  using _cleanup = fx.cleanup;
+
+  fx.failWalks(2);
+  await fx.service.query("true", { allowStaleCatalog: true });
+  fx.release();
+  await fx.service.backfillsSettled();
+  assertEquals(fx.catalog.isPopulated(), false);
+
+  await assertRejects(
+    () => fx.service.query("true", { allowStaleCatalog: true }),
+    Error,
+    "walk failed",
+  );
+  assertEquals(
+    (await fx.service.query('modelName == "late"', {
+      allowStaleCatalog: true,
+    })).length,
+    3,
+    "the read waited for a walk that succeeded",
+  );
+  assertEquals(fx.state.walks, 3, "each failed walk left no entry to join");
+
+  fx.catalog.invalidate();
+  fx.hold();
+  await fx.service.query("true", { allowStaleCatalog: true });
+  assertEquals(
+    fx.catalog.isPopulated(),
+    false,
+    "a success restores stale reads",
+  );
+  const stopped = fx.service.stopBackfills();
+  fx.release();
+  await stopped;
+});
+
+Deno.test("DataQueryService.stopBackfills: aborts a walk still on disk, and stale reads after it start none", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-stop-");
+  using _cleanup = fx.cleanup;
+
+  await fx.service.query("true", { allowStaleCatalog: true });
+  await fx.state.entered.promise;
+  // never released: the walk's own signal must end it
+  await fx.service.stopBackfills();
+  assertEquals(fx.catalog.isPopulated(), false);
+  assertEquals(
+    (await fx.service.query('modelName == "late"', {
+      allowStaleCatalog: true,
+    })).length,
+    0,
+    "the aborted walk committed nothing",
+  );
+  assertEquals(fx.state.walks, 1, "a stale read after the stop starts no walk");
+  await assertRejects(
+    () => fx.service.query('modelName == "late"'),
+    DOMException,
+    undefined,
+    "a read that waits after the stop fails instead of walking",
+  );
+  assertEquals(fx.catalog.isPopulated(), false);
+  await fx.service.backfillsSettled();
+});
+
+Deno.test("DataQueryService.stopBackfills: waitMs bounds a walk that has not reached its next abort check", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-stop-cap-");
+  using _cleanup = fx.cleanup;
+  fx.release();
+  const busy = Promise.withResolvers<void>();
+  const walk = fx.dataRepo.findAllGlobal;
+  fx.dataRepo.findAllGlobal = async (options) => {
+    await busy.promise;
+    return await walk({ ...options, signal: undefined });
+  };
+
+  await fx.service.query("true", { allowStaleCatalog: true });
+  await fx.service.stopBackfills({ waitMs: 0 });
+  busy.resolve();
+  await fx.service.backfillsSettled();
+  assertEquals(fx.catalog.isPopulated(), false, "the walk wrote nothing");
+});
+
+Deno.test("DataQueryService.query: a stale read beside a rebuild leaves the event loop a turn before it reads", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-paced-");
+  using _cleanup = fx.cleanup;
+  await fx.service.query("true", { allowStaleCatalog: true });
+
+  const events: string[] = [];
+  // nothing before the pacer yields a macrotask, so only the pacer lets it run
+  setTimeout(() => events.push("timer"), 0);
+  await fx.service.query("true", {
+    allowStaleCatalog: true,
+    include: () => {
+      if (!events.includes("reads")) events.push("reads");
+      return Promise.resolve(true);
+    },
+  });
+  assertEquals(events, ["timer", "reads"]);
+
+  const stopped = fx.service.stopBackfills();
+  fx.release();
+  await stopped;
+});
+
+Deno.test("DataQueryService.query: a stale walk another service on the catalog started and lost makes this service's next read wait", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-failed-shared-");
+  using _cleanup = fx.cleanup;
+  const other = new DataQueryService(fx.catalog, fx.dataRepo);
+
+  fx.failWalks(1);
+  await other.query("true", { allowStaleCatalog: true });
+  fx.release();
+  await fx.service.backfillsSettled();
+  assertEquals(
+    (await fx.service.query('modelName == "late"', {
+      allowStaleCatalog: true,
+    })).length,
+    3,
+    "the read waited for a walk that succeeded",
+  );
+});
+
+Deno.test("DataQueryService.stopBackfills: reaches every service's walk on the catalog and refuses new ones", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-stop-all-");
+  using _cleanup = fx.cleanup;
+  const other = new DataQueryService(fx.catalog, fx.dataRepo);
+
+  const waiting = other.query('modelName == "late"');
+  await fx.state.entered.promise;
+  await fx.service.stopBackfills();
+  await assertRejects(() => waiting, DOMException);
+  await assertRejects(() => other.query('modelName == "late"'), DOMException);
+  assertEquals(fx.state.walks, 1, "the stopped catalog starts no walk");
+  assertEquals(fx.catalog.isPopulated(), false);
+});
+
+Deno.test("DataQueryService.query: an invalidation whose rows moved is never read stale", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-moved-");
+  using _cleanup = fx.cleanup;
+
+  fx.catalog.invalidate({ rowsMoved: true });
+  assertEquals(fx.catalog.wasPopulated(), false);
+  let answered = false;
+  const pending = fx.service.query('modelName == "late"', {
+    allowStaleCatalog: true,
+  }).then((results) => {
+    answered = true;
+    return results;
+  });
+  await fx.state.entered.promise;
+  assertEquals(answered, false, "the read waits for the walk");
+  fx.release();
+  assertEquals((await pending).length, 3);
+});
+
+Deno.test("DataQueryService.ensurePopulated: traces the population a read waits on", async () => {
+  await withCapturedSpans(async (spans) => {
+    const fx = await invalidatedAfterPull("swamp-query-populate-span-");
+    using _cleanup = fx.cleanup;
+    fx.release();
+    const setup = spans.length;
+    const since = () => spans.slice(setup);
+
+    await fx.service.query("true");
+    const populate = findSpan(since(), "swamp.data.catalog.populate");
+    assertEquals(
+      populate.attributes["swamp.data.catalog.populate.role"],
+      "ran",
+    );
+    const backfill = findSpan(since(), "swamp.data.catalog.backfill");
+    assert(isChildOf(backfill, populate));
+    assertEquals(
+      backfill.attributes["swamp.data.catalog.backfill.outcome"],
+      "populated",
+    );
+    assertEquals(backfill.attributes["swamp.data.catalog.backfill.rows"], 5);
+
+    fx.catalog.invalidate();
+    fx.hold();
+    await fx.service.query("true", { allowStaleCatalog: true });
+    const roles = since().filter((span) =>
+      span.name === "swamp.data.catalog.populate"
+    ).map((span) => span.attributes["swamp.data.catalog.populate.role"]);
+    assertEquals(roles, ["ran", "stale"]);
+
+    const stopped = fx.service.stopBackfills();
+    fx.release();
+    await stopped;
+    const outcomes = since().filter((span) =>
+      span.name === "swamp.data.catalog.backfill"
+    ).map((span) => span.attributes["swamp.data.catalog.backfill.outcome"]);
+    assertEquals(outcomes, ["populated", "aborted"]);
+  });
+});
+
 Deno.test("DataQueryService.refreshTypes: re-reads only the given types and keeps the catalog populated", async () => {
   const dir = Deno.makeTempDirSync({ prefix: "swamp-query-refresh-types-" });
   const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
@@ -7103,9 +7807,9 @@ Deno.test("DataQueryService.refreshTypes: re-reads only the given types and keep
     sample();
     return findByName(type, modelId, dataName, version);
   };
-  const upsert = catalog.upsertNamesRecomputingFlags.bind(catalog);
-  catalog.upsertNamesRecomputingFlags = (rows) => {
-    upsert(rows);
+  const commit = catalog.removeVanishedAndUpsert.bind(catalog);
+  catalog.removeVanishedAndUpsert = (candidates, stillGone, rows) => {
+    commit(candidates, stillGone, rows);
     committed = true;
     sample();
   };
@@ -7147,8 +7851,19 @@ Deno.test("DataQueryService: a reader that does not wait for a backfill never se
   using _cleanup = cleanupOnDispose(catalog, dir);
   writeTypeData(dir, "test-model", 1, 2);
   // a newer version the walk cannot see: written through after the walk read
-  // the name, or held only remotely
+  // the name, so its metadata is on disk but its marker has not moved yet
   catalog.upsert(makeRow({ data_name: "d-0", version: 5, id: "newer" }));
+  const newer = join(
+    dir,
+    ".swamp",
+    "data",
+    "test-model",
+    "model-001",
+    "d-0",
+    "5",
+  );
+  ensureDirSync(newer);
+  Deno.writeTextFileSync(join(newer, "metadata.yaml"), "");
   catalog.invalidate();
 
   let mostLatest = 0;
@@ -7224,6 +7939,53 @@ Deno.test("DataQueryService.findRecordedOwners: returns the owners the catalog r
   assertEquals(await service.findRecordedOwners("orphan", "absent"), []);
 });
 
+Deno.test("DataQueryService.findRecordedOwnersWithData: drops an owner whose files are gone only where stale rows are filtered and nothing is owed", async () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-query-owners-" });
+  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
+  using _cleanup = cleanupOnDispose(catalog, dir);
+  catalog.markPopulated();
+  const dataRepo = new FileSystemUnifiedDataRepository(dir, undefined, catalog);
+  catalog.upsert(makeRow({ model_name: "target", model_id: "id-deleted" }));
+  catalog.upsert(
+    makeRow({
+      model_name: "target",
+      model_id: "id-live",
+      id: "00000000-0000-1000-8000-000000000002",
+    }),
+  );
+  const livePath = join(
+    dir,
+    ".swamp",
+    "data",
+    "test-model",
+    "id-live",
+    "my-data",
+    "1",
+  );
+  ensureDirSync(livePath);
+  Deno.writeTextFileSync(join(livePath, "raw"), "{}");
+  const ids = async (service: DataQueryService) =>
+    (await service.findRecordedOwnersWithData("target")).map((o) => o.modelId);
+
+  assertEquals(
+    await ids(
+      new DataQueryService(catalog, dataRepo, { filterStaleRows: true }),
+    ),
+    ["id-live"],
+  );
+  assertEquals(await ids(new DataQueryService(catalog, dataRepo)), [
+    "id-deleted",
+    "id-live",
+  ]);
+  dataRepo.contentMayBeOwed = () => true;
+  assertEquals(
+    await ids(
+      new DataQueryService(catalog, dataRepo, { filterStaleRows: true }),
+    ),
+    ["id-deleted", "id-live"],
+  );
+});
+
 // past V8's maximum string length; zero pages stay unmapped until touched,
 // and TextDecoder refuses the length before reading a byte
 function oversizedContent(): Uint8Array {
@@ -7261,4 +8023,1644 @@ Deno.test("DataQueryService: a projected foreign record too large to decode fail
   assertEquals(error.code, "data_content_too_large");
 
   catalog.close();
+});
+
+// a heap of 1000 bytes refuses any item past a third of it
+function smallHeapGuard(): ResourceLoadGuard {
+  return new ResourceLoadGuard({
+    heapLimitBytes: () => 1000,
+    heapUsedBytes: () => 0,
+  }, 50);
+}
+
+Deno.test("DataQueryService: an oversized foreign JSON row is refused by name before it is fetched", async () => {
+  let fetched = 0;
+  using t = setupForeignTest(
+    () => {
+      fetched++;
+      return Promise.resolve(jsonBytes({ big: "x".repeat(400) }));
+    },
+    undefined,
+    smallHeapGuard(),
+  );
+  const { catalog, service } = t;
+  catalog.upsert(foreignRow({ size: 400 }));
+
+  await assertRejects(
+    () => service.getLatestRecord("scanner", "results", "security"),
+    ResourceTooLargeToLoadError,
+    "scanner/results@v1",
+  );
+  await assertRejects(
+    () => service.query('modelName == "scanner"', { loadAttributes: true }),
+    ResourceTooLargeToLoadError,
+    "scanner/results@v1",
+  );
+  assertEquals(fetched, 0);
+
+  catalog.close();
+});
+
+Deno.test("DataQueryService: a foreign JSON body dense past the heap is refused on its parsed structure, whatever its recorded size", async () => {
+  const dense = new TextEncoder().encode(JSON.stringify(Array(100).fill("")));
+  using t = setupForeignTest(
+    () => Promise.resolve(dense),
+    undefined,
+    smallHeapGuard(),
+  );
+  const { catalog, service } = t;
+  catalog.upsert(foreignRow({ size: 60 }));
+
+  assert(dense.length * 3 <= 1000, "the byte factor alone must admit it");
+  await assertRejects(
+    () => service.getLatestRecord("scanner", "results", "security"),
+    ResourceTooLargeToLoadError,
+    "scanner/results@v1",
+  );
+
+  catalog.close();
+});
+
+Deno.test("DataQueryService: select content refuses an oversized solo-namespace body read from a namespaced checkout, before the fetch or on its bytes", async () => {
+  let fetched = 0;
+  using t = setupForeignTest(
+    soloReadingFetcher(() => {
+      fetched++;
+      return Promise.resolve(new TextEncoder().encode("x".repeat(400)));
+    }),
+    "alpha",
+    smallHeapGuard(),
+  );
+  const { catalog, service } = t;
+  catalog.upsert(foreignRow({ namespace: "", size: 400 }));
+
+  await assertRejects(
+    () => service.query('ns == ""', { select: "content" }),
+    ResourceTooLargeToLoadError,
+    "scanner/results@v1",
+  );
+  assertEquals(fetched, 0);
+
+  catalog.upsert(foreignRow({
+    namespace: "",
+    data_name: "notes",
+    content_type: "text/plain",
+    size: 10,
+  }));
+  await assertRejects(
+    () => service.query('ns == "" && name == "notes"', { select: "content" }),
+    ResourceTooLargeToLoadError,
+    "scanner/notes@v1",
+  );
+  assertEquals(fetched, 1);
+
+  catalog.close();
+});
+
+Deno.test("DataQueryService: select content refuses a foreign text body past the text-length limit before it is fetched", async () => {
+  let fetched = 0;
+  using t = setupForeignTest(
+    soloReadingFetcher(() => {
+      fetched++;
+      return Promise.resolve(new TextEncoder().encode("x".repeat(500)));
+    }),
+    "alpha",
+    new ResourceLoadGuard(
+      {
+        heapLimitBytes: () => 1_000_000,
+        heapUsedBytes: () => 0,
+      },
+      50,
+      400,
+    ),
+  );
+  const { catalog, service } = t;
+  catalog.upsert(foreignRow({
+    namespace: "",
+    content_type: "text/plain",
+    size: 500,
+  }));
+
+  const error = await assertRejects(
+    () => service.query('ns == ""', { select: "content" }),
+    ResourceTooLargeToLoadError,
+    "scanner/results@v1",
+  );
+  assertEquals(error.reason, "text-length");
+  assertEquals(fetched, 0);
+
+  catalog.close();
+});
+
+Deno.test("DataQueryService: select content counts the fetched bytes of foreign JSON toward the page, not the recorded size", async () => {
+  const body = jsonBytes({ a: "x".repeat(20) });
+  using t = setupForeignTest(
+    soloReadingFetcher(() => Promise.resolve(body)),
+    "alpha",
+    new ResourceLoadGuard({
+      heapLimitBytes: () => 1000,
+      heapUsedBytes: () => 920,
+    }, 50),
+  );
+  const { catalog, service } = t;
+  catalog.upsert(foreignRow({ namespace: "", data_name: "one", size: 0 }));
+  catalog.upsert(foreignRow({ namespace: "", data_name: "two", size: 0 }));
+
+  assert(body.length < 50 && body.length * 2 >= 50);
+  assertEquals(
+    await service.query('ns == "" && name == "one"', { select: "content" }),
+    [{ a: "x".repeat(20) }],
+  );
+  await assertRejects(
+    () => service.query('ns == ""', { select: "content" }),
+    ResourceTooLargeToLoadError,
+  );
+
+  catalog.close();
+});
+
+const sbom = (...components: Array<{ name: string; version: string }>) =>
+  text(JSON.stringify({ bomFormat: "CycloneDX", components }));
+
+function setupSboms(): ReturnType<typeof setupWithContent> {
+  return setupWithContent([
+    {
+      name: "image-a",
+      contentType: "application/json",
+      bytes: sbom(
+        { name: "openssl", version: "3.0.13" },
+        { name: "zlib", version: "1.3" },
+      ),
+    },
+    {
+      name: "image-b",
+      contentType: "application/json",
+      bytes: sbom({ name: "zlib", version: "1.2.13" }),
+    },
+  ]);
+}
+
+const namesOf = (results: unknown) =>
+  (results as DataRecord[]).map((r) => r.name).sort();
+
+Deno.test("DataQueryService: list macros over attributes find the records whose list holds a match", () => {
+  using t = setupSboms();
+  const { service } = t;
+  assertEquals(
+    namesOf(service.querySync(
+      'modelName == "ingest" && attributes.components.exists(c, c.name == "openssl")',
+    )),
+    ["image-a"],
+  );
+  assertEquals(
+    namesOf(service.querySync(
+      'attributes.components.exists(c, c.name == "openssl" && c.version.startsWith("3."))',
+    )),
+    ["image-a"],
+  );
+  assertEquals(
+    namesOf(service.querySync(
+      'attributes.components.exists(c, c.name == "curl")',
+    )),
+    [],
+  );
+  assertEquals(
+    namesOf(service.querySync(
+      'attributes.components.all(c, c.name == "zlib")',
+    )),
+    ["image-b"],
+  );
+  assertEquals(
+    namesOf(service.querySync(
+      'attributes.components.exists_one(c, c.name == "zlib")',
+    )),
+    ["image-a", "image-b"],
+  );
+  assertEquals(
+    namesOf(service.querySync(
+      'size(attributes.components.filter(c, c.name == "zlib" && c.version == "1.3")) > 0',
+    )),
+    ["image-a"],
+  );
+  assertEquals(
+    namesOf(service.querySync(
+      'attributes.components.map(c, c.name).exists(n, n == "openssl")',
+    )),
+    ["image-a"],
+  );
+  assertEquals(
+    namesOf(service.querySync(
+      'attributes.components.exists(c, c.name == "zlib") && attributes.components.exists(c, c.version == "1.2.13")',
+    )),
+    ["image-b"],
+  );
+});
+
+Deno.test("DataQueryService: a list macro projects in select", () => {
+  using t = setupSboms();
+  const results = t.service.querySync('name == "image-a"', {
+    select: "attributes.components.map(c, c.name)",
+  });
+  assertEquals(results, [["openssl", "zlib"]]);
+});
+
+Deno.test("DataQueryService: a macro over the tags map binds its keys", () => {
+  using t = setupSboms();
+  assertEquals(
+    namesOf(t.service.querySync('tags.exists(k, k == "specName")')),
+    ["image-a", "image-b"],
+  );
+  assertEquals(
+    namesOf(t.service.querySync('tags.exists(k, k == "missing")')),
+    [],
+  );
+});
+
+Deno.test("DataQueryService: a binder named like a field shadows it inside the macro and the field still loads when read outside", () => {
+  using t = setupSboms();
+  const { service } = t;
+  assertEquals(
+    namesOf(service.querySync(
+      'attributes.components.exists(content, content.name == "openssl")',
+    )),
+    ["image-a"],
+  );
+  assertEquals(
+    namesOf(service.querySync(
+      'attributes.components.exists(content, content.name == "zlib") && content.components.size() == 1',
+    )),
+    ["image-b"],
+  );
+  assertEquals(
+    namesOf(service.querySync(
+      'tags.exists(k, k == "specName" && content.components.exists(c, c.name == "openssl"))',
+    )),
+    ["image-a"],
+  );
+});
+
+Deno.test("DataQueryService: an unknown field inside a macro body, or a binder used outside its macro, is still refused", () => {
+  using t = setupSboms();
+  const { service } = t;
+  assertThrows(
+    () =>
+      service.querySync(
+        "attributes.components.exists(c, bogus == c.name)",
+      ),
+    UserError,
+    'Unknown field "bogus"',
+  );
+  assertThrows(
+    () =>
+      service.querySync(
+        'attributes.components.exists(c, c.name == "zlib") && c.name == "zlib"',
+      ),
+    UserError,
+    'Unknown field "c"',
+  );
+});
+
+Deno.test("DataQueryService: cel.bind binds a value for its body in a predicate and in select", () => {
+  using t = setupSboms();
+  const { service } = t;
+  assertEquals(
+    namesOf(service.querySync(
+      "cel.bind(cs, attributes.components, size(cs) == 2)",
+    )),
+    ["image-a"],
+  );
+  assertEquals(
+    namesOf(service.querySync(
+      'cel.bind(cs, attributes.components, cs.exists(c, c.name == "openssl"))',
+    )),
+    ["image-a"],
+  );
+  assertEquals(
+    namesOf(service.querySync(
+      'cel.bind(cs, attributes.components, cel.bind(n, size(cs), n == 1 && cs[0].name == "zlib"))',
+    )),
+    ["image-b"],
+  );
+  const projected = service.querySync('name == "image-b"', {
+    select: 'cel.bind(c, attributes.components[0], c.name + "@" + c.version)',
+  });
+  assertEquals(projected, ["zlib@1.2.13"]);
+});
+
+Deno.test("DataQueryService: an unknown field in a cel.bind init or body, or a bare cel, is still refused", () => {
+  using t = setupSboms();
+  const { service } = t;
+  assertThrows(
+    () => service.querySync("cel.bind(v, bogus, v > 1)"),
+    UserError,
+    'Unknown field "bogus"',
+  );
+  assertThrows(
+    () => service.querySync("cel.bind(v, 1, v == bogus)"),
+    UserError,
+    'Unknown field "bogus"',
+  );
+  assertThrows(
+    () => service.querySync("cel.x == 1"),
+    UserError,
+    'Unknown field "cel"',
+  );
+});
+
+Deno.test("DataQueryService: a row whose file the datastore owes is hydrated and never dropped as stale; one it does not owe stays dropped", async () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-query-owed-" });
+  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
+  using _cleanup = cleanupOnDispose(catalog, dir);
+  catalog.markPopulated();
+  const owed = new Set<string>();
+  const hydrated: string[] = [];
+  const owedHook = Object.assign(
+    (absPath: string): Promise<boolean> => {
+      if (!owed.delete(absPath)) return Promise.resolve(false);
+      ensureDirSync(dirname(absPath));
+      Deno.writeTextFileSync(absPath, JSON.stringify({ result: "owed" }));
+      hydrated.push(absPath);
+      return Promise.resolve(true);
+    },
+    { owedOnly: true as const },
+  );
+  const dataRepo = new FileSystemUnifiedDataRepository(
+    dir,
+    undefined,
+    catalog,
+    undefined,
+    owedHook,
+  );
+  const service = new DataQueryService(catalog, dataRepo, {
+    filterStaleRows: true,
+  });
+  const owedRow = makeRow({
+    model_name: "owed-model",
+    type_normalized: "test/owed-type",
+    model_id: "owed-model-id",
+    size: JSON.stringify({ result: "owed" }).length,
+  });
+  const goneRow = makeRow({
+    model_name: "gone-model",
+    type_normalized: "test/gone-type",
+    model_id: "gone-model-id",
+    id: "00000000-0000-1000-8000-000000000002",
+  });
+  catalog.upsert(owedRow);
+  catalog.upsert(goneRow);
+  const owedPath = dataRepo.getContentPath(
+    ModelType.create(owedRow.type_normalized),
+    owedRow.model_id,
+    owedRow.data_name,
+    owedRow.version,
+  );
+  owed.add(owedPath);
+
+  const results = await service.query(
+    'modelName == "owed-model" && attributes.result == "owed"',
+  ) as DataRecord[];
+  assertEquals(results.map((r) => r.modelId), ["owed-model-id"]);
+  assertEquals(results[0].attributes, { result: "owed" });
+  assertEquals(hydrated, [owedPath]);
+  assertEquals(await service.query('modelName == "gone-model"'), []);
+});
+
+Deno.test("DataQueryService: a synchronous query keeps a row whose file the datastore may owe, since it cannot hydrate it", () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-query-owed-sync-" });
+  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
+  using _cleanup = cleanupOnDispose(catalog, dir);
+  catalog.markPopulated();
+  const owedHook = Object.assign(
+    (_absPath: string): Promise<boolean> => Promise.resolve(false),
+    { owedOnly: true as const },
+  );
+  const owing = new FileSystemUnifiedDataRepository(
+    dir,
+    undefined,
+    catalog,
+    undefined,
+    owedHook,
+  );
+  catalog.upsert(makeRow({
+    model_name: "owed-model",
+    type_normalized: "test/owed-type",
+    model_id: "owed-model-id",
+    version: 3,
+  }));
+
+  const kept = new DataQueryService(catalog, owing, { filterStaleRows: true })
+    .querySync('modelName == "owed-model"') as DataRecord[];
+  assertEquals(kept.map((r) => r.version), [3]);
+  const dropped = new DataQueryService(
+    catalog,
+    new FileSystemUnifiedDataRepository(dir, undefined, catalog),
+    { filterStaleRows: true },
+  ).querySync('modelName == "owed-model"');
+  assertEquals(dropped, []);
+});
+
+/**
+ * a populated catalog over a real repository, and a second repository over the
+ * same files with a catalog of its own: what it writes reaches the disk as a
+ * datastore pull does, unseen by the first catalog
+ */
+function setupPulledModelTest() {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-query-refresh-" });
+  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
+  const dataRepo = new FileSystemUnifiedDataRepository(dir, undefined, catalog);
+  const service = new DataQueryService(catalog, dataRepo);
+  const pullerCatalog = new CatalogStore(join(dir, "puller.db"));
+  const puller = new FileSystemUnifiedDataRepository(
+    dir,
+    undefined,
+    pullerCatalog,
+  );
+  const type = ModelType.create("test/model");
+  const save = async (
+    repo: FileSystemUnifiedDataRepository,
+    modelId: string,
+    name: string,
+  ) => {
+    await repo.save(
+      type,
+      modelId,
+      Data.create({
+        name,
+        contentType: "text/plain",
+        lifetime: "infinite",
+        garbageCollection: 10,
+        tags: { type: "resource", modelName: "ingest" },
+        ownerDefinition: { ownerType: "model-method", ownerRef: "test" },
+      }),
+      new TextEncoder().encode(name),
+    );
+  };
+  const work = { globalWalks: 0 };
+  const walk = dataRepo.findAllGlobal.bind(dataRepo);
+  dataRepo.findAllGlobal = (...args) => {
+    work.globalWalks++;
+    return walk(...args);
+  };
+  const cleanup = cleanupOnDispose(catalog, dir);
+  return {
+    catalog,
+    service,
+    dataRepo,
+    puller,
+    type,
+    save,
+    work,
+    [Symbol.dispose]() {
+      pullerCatalog.close();
+      cleanup[Symbol.dispose]();
+    },
+  };
+}
+
+const queriedVersions = async (service: DataQueryService, predicate: string) =>
+  ((await service.query(predicate)) as DataRecord[])
+    .map((r) => `${r.name}@${r.version}`)
+    .sort();
+
+Deno.test("DataQueryService.refreshModels: a pulled version, a removed name and a rename reach the catalog without a global walk", async () => {
+  using t = setupPulledModelTest();
+  const modelId = crypto.randomUUID();
+  const otherId = crypto.randomUUID();
+  await t.save(t.dataRepo, modelId, "a");
+  await t.save(t.dataRepo, modelId, "gone");
+  await t.save(t.dataRepo, modelId, "old");
+  await t.save(t.dataRepo, otherId, "elsewhere");
+  await t.service.query("true");
+  const walks = t.work.globalWalks;
+
+  await t.save(t.puller, modelId, "a");
+  await t.puller.rename(t.type, modelId, "old", "new");
+  await Deno.remove(
+    dirname(t.dataRepo.getPath(t.type, modelId, "gone", 1)),
+    { recursive: true },
+  );
+  await t.save(t.puller, otherId, "elsewhere");
+
+  assertEquals(
+    await t.service.refreshModels([
+      { modelType: t.type.normalized, modelId },
+    ]),
+    true,
+  );
+
+  assertEquals(
+    await queriedVersions(t.service, `modelId == "${modelId}"`),
+    ["a@2", "new@1"],
+  );
+  assertEquals(
+    names(
+      await t.service.query(
+        `modelName == "ingest" && name == "old" && modelId == "${modelId}"`,
+      ),
+    ),
+    ["new"],
+  );
+  // the puller also wrote version 2 here, but only named behaviors are re-read
+  assertEquals(
+    await queriedVersions(t.service, `modelId == "${otherId}"`),
+    ["elsewhere@1"],
+  );
+  assertEquals(t.work.globalWalks, walks);
+});
+
+Deno.test("DataQueryService.refreshModels: answers false and writes nothing on a catalog that is not populated", async () => {
+  using t = setupPulledModelTest();
+  const modelId = crypto.randomUUID();
+  await t.save(t.puller, modelId, "a");
+
+  assertEquals(
+    await t.service.refreshModels([
+      { modelType: t.type.normalized, modelId },
+    ]),
+    false,
+  );
+  assertEquals(t.catalog.count(), 0);
+  assertEquals(t.work.globalWalks, 0);
+});
+
+// rows a peer's catalog kept for versions a pull deleted
+function seedStaleRows(catalog: CatalogStore, versions: number[]): void {
+  for (const version of versions) {
+    catalog.upsert(makeRow({
+      version,
+      id: `00000000-0000-1000-8000-00000000010${version}`,
+      is_latest: version === Math.max(...versions) ? 1 : 0,
+    }));
+  }
+}
+
+const REBUILDS = [
+  {
+    name: "async",
+    run: (service: DataQueryService) => service.ensurePopulated(),
+  },
+  {
+    name: "sync",
+    run: (service: DataQueryService) => {
+      service.querySync('name == "my-data"');
+      return Promise.resolve();
+    },
+  },
+] as const;
+
+function vanishedRowsFixture(prefix: string) {
+  const dir = Deno.makeTempDirSync({ prefix });
+  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
+  const service = (localCacheComplete: boolean) =>
+    new DataQueryService(
+      catalog,
+      new FileSystemUnifiedDataRepository(dir, undefined, catalog),
+      { localCacheComplete },
+    );
+  return { dir, catalog, service };
+}
+
+for (const rebuild of REBUILDS) {
+  Deno.test(`DataQueryService ${rebuild.name} backfill: a walked name's rows above its marker that a pull deleted are removed on a lazy cache, and its on-disk version is latest`, async () => {
+    const { dir, catalog, service } = vanishedRowsFixture(
+      "swamp-vanished-above-",
+    );
+    using _cleanup = cleanupOnDispose(catalog, dir);
+    seedStaleRows(catalog, [1, 2, 3]);
+    // the item was deleted and written again: only a new v1 is on disk
+    writeBackfillVersions(dir, [1], { marker: 1 });
+
+    await rebuild.run(service(false));
+
+    assertEquals(backfilledRows(catalog), ["1:1"]);
+    assertEquals(catalog.isPopulated(), true);
+  });
+
+  Deno.test(`DataQueryService ${rebuild.name} backfill: with a complete cache, a name with nothing on disk loses its rows; a lazy cache keeps them`, async () => {
+    for (const complete of [true, false]) {
+      const { dir, catalog, service } = vanishedRowsFixture(
+        "swamp-vanished-gone-",
+      );
+      using _cleanup = cleanupOnDispose(catalog, dir);
+      seedStaleRows(catalog, [1, 2]);
+      catalog.upsert(makeRow({
+        namespace: "infra",
+        data_name: "other-data",
+        id: "00000000-0000-1000-8000-000000000201",
+      }));
+
+      await rebuild.run(service(complete));
+
+      assertEquals(backfilledRows(catalog), complete ? [] : ["1:0", "2:1"]);
+      // another namespace's rows are never this repository's to remove
+      assertEquals(
+        [...catalog.iterate()].filter((r) => r.namespace === "infra").length,
+        1,
+      );
+      assertEquals(catalog.isPopulated(), true);
+    }
+  });
+
+  Deno.test(`DataQueryService ${rebuild.name} backfill: a walked name's row at or below its marker with no metadata is removed only from a complete cache`, async () => {
+    for (const complete of [true, false]) {
+      const { dir, catalog, service } = vanishedRowsFixture(
+        "swamp-vanished-below-",
+      );
+      using _cleanup = cleanupOnDispose(catalog, dir);
+      seedStaleRows(catalog, [1]);
+      writeBackfillVersions(dir, [2, 3], { marker: 3 });
+
+      await rebuild.run(service(complete));
+
+      assertEquals(
+        backfilledRows(catalog),
+        complete ? ["2:0", "3:1"] : ["1:0", "2:0", "3:1"],
+      );
+    }
+  });
+
+  Deno.test(`DataQueryService ${rebuild.name} backfill: a row whose metadata is on disk is kept though the walk skips it`, async () => {
+    const { dir, catalog, service } = vanishedRowsFixture(
+      "swamp-vanished-kept-",
+    );
+    using _cleanup = cleanupOnDispose(catalog, dir);
+    // v4 is above the marker (a write in flight), with its metadata written
+    writeBackfillVersions(dir, [1, 2, 3, 4], { marker: 3, withoutRaw: [4] });
+    catalog.upsert(makeRow({
+      version: 4,
+      id: "00000000-0000-1000-8000-000000000104",
+      is_latest: 0,
+    }));
+
+    await rebuild.run(service(true));
+
+    assertEquals(
+      [...catalog.iterate()].filter((r) => r.data_name === "my-data")
+        .map((r) => r.version).sort(),
+      [1, 2, 3, 4],
+    );
+  });
+}
+
+Deno.test("DataQueryService: a backfill on a complete cache keeps an in-flight deferred write's pending row, so a later delete never promotes it", async () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-vanished-pending-" });
+  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
+  using _cleanup = cleanupOnDispose(catalog, dir);
+  const dataRepo = new FileSystemUnifiedDataRepository(dir, undefined, catalog);
+  const service = new DataQueryService(catalog, dataRepo, {
+    localCacheComplete: true,
+  });
+  const type = ModelType.create("test/model");
+  const data = Data.create({
+    name: "out",
+    contentType: "text/plain",
+    lifetime: "infinite",
+    garbageCollection: 100,
+    tags: { type: "resource", modelName: "writer" },
+    ownerDefinition: { ownerType: "model-method", ownerRef: "test/model:run" },
+  });
+  const bytes = new TextEncoder().encode("x");
+  await dataRepo.save(type, "m1", data, bytes);
+  await dataRepo.save(type, "m1", data, bytes);
+  const inFlight = await dataRepo.allocateVersion(type, "m1", data, {
+    deferred: true,
+  });
+
+  catalog.invalidate();
+  await service.ensurePopulated();
+
+  const pending = () =>
+    [...catalog.iterate()].filter((r) => r.is_pending === 1).map((r) =>
+      r.version
+    );
+  assertEquals(pending(), [inFlight.version]);
+  await dataRepo.delete(type, "m1", "out", 2);
+  const marker = Deno.readTextFileSync(
+    join(dirname(dataRepo.getPath(type, "m1", "out", 1)), "latest"),
+  ).trim();
+  assertEquals(marker, "1");
+  assertEquals(pending(), [inFlight.version]);
+});
+
+Deno.test({
+  name:
+    "DataQueryService: a row whose metadata cannot be read for a reason other than its absence is kept",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    const { dir, catalog, service } = vanishedRowsFixture(
+      "swamp-vanished-unreadable-",
+    );
+    using _cleanup = cleanupOnDispose(catalog, dir);
+    seedStaleRows(catalog, [1, 2]);
+    writeBackfillVersions(dir, [1], { marker: 1 });
+    const nameDir = join(
+      dir,
+      ".swamp",
+      "data",
+      "test-model",
+      "model-001",
+      "my-data",
+    );
+    // the stale v2 row's directory exists but cannot be searched
+    ensureDirSync(join(nameDir, "2"));
+    Deno.chmodSync(join(nameDir, "2"), 0o000);
+    try {
+      await service(true).ensurePopulated();
+      assertEquals(
+        [...catalog.iterate()].some((r) =>
+          r.data_name === "my-data" && r.version === 2
+        ),
+        true,
+      );
+    } finally {
+      Deno.chmodSync(join(nameDir, "2"), 0o755);
+    }
+  },
+});
+
+Deno.test("DataQueryService.refreshTypes: removes a refreshed type's rows a pull deleted, in the transaction that upserts it, and leaves other types alone", async () => {
+  const { dir, catalog, service } = vanishedRowsFixture(
+    "swamp-vanished-refresh-",
+  );
+  using _cleanup = cleanupOnDispose(catalog, dir);
+  writeBackfillVersions(dir, [1], { marker: 1 });
+  const query = service(true);
+  await query.ensurePopulated();
+  seedStaleRows(catalog, [2, 3]);
+  catalog.upsert(makeRow({
+    type_normalized: "other-model",
+    data_name: "other-data",
+    id: "00000000-0000-1000-8000-000000000301",
+  }));
+
+  await query.refreshTypes([ModelType.create("test-model")]);
+
+  assertEquals(backfilledRows(catalog), ["1:1"]);
+  assertEquals(
+    [...catalog.iterate()].filter((r) => r.type_normalized === "other-model")
+      .length,
+    1,
+  );
+  assertEquals(catalog.isPopulated(), true);
+});
+
+/** the WHERE clauses each catalog read is given; a whole-catalog read throws */
+function spyCatalogReads(catalog: CatalogStore): string[] {
+  const clauses: string[] = [];
+  spyRowSources(catalog, (source) => {
+    const iterateFiltered = source.iterateFiltered.bind(source);
+    source.iterate = () => {
+      throw new Error("read the whole catalog");
+    };
+    source.iterateFiltered = (whereClause, params) => {
+      clauses.push(whereClause);
+      return iterateFiltered(whereClause, params);
+    };
+  });
+  return clauses;
+}
+
+function seedRunRows(catalog: CatalogStore): void {
+  let n = 0;
+  for (const run of ["run-a", "run-b"]) {
+    for (const job of ["build", "test"]) {
+      for (const step of ["compile", "lint"]) {
+        for (let version = 1; version <= 3; version++) {
+          n++;
+          catalog.upsert(makeRow({
+            id: `00000000-0000-1000-8000-${String(n).padStart(12, "0")}`,
+            data_name: "log",
+            version: n,
+            is_latest: 0,
+            workflow_run_id: run,
+            job_name: job,
+            step_name: step,
+            model_id: `model-${job}-${step}`,
+          }));
+          catalog.upsert(makeRow({
+            id: `00000000-0000-1000-9000-${String(n).padStart(12, "0")}`,
+            data_name: `item-${version}`,
+            version,
+            is_latest: 1,
+            workflow_run_id: run,
+            job_name: job,
+            step_name: step,
+            model_id: `model-${run}-${job}-${step}`,
+          }));
+        }
+      }
+    }
+  }
+  catalog.upsert(makeRow({ id: "uuid-no-run", data_name: "log" }));
+}
+
+const runKeys = (records: unknown) =>
+  (records as DataRecord[])
+    .map((r) =>
+      `${r.workflowRunId}/${r.jobName}/${r.stepName}/${r.name}@${r.version}`
+    )
+    .sort();
+
+Deno.test("DataQueryService pushdown: run, job, step, history name and version equalities return the same rows as CEL evaluation (swamp-club#5547)", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  seedRunRows(catalog);
+
+  // `|| false` keeps each equality out of the top-level conjuncts, so the
+  // second predicate of each pair is evaluated per row with no pushdown.
+  const pairs: [string, string][] = [
+    ['workflowRunId == "run-a"', '(workflowRunId == "run-a" || false)'],
+    ['jobName == "test"', '(jobName == "test" || false)'],
+    ['stepName == "lint"', '(stepName == "lint" || false)'],
+    ['workflowRunId == ""', '(workflowRunId == "" || false)'],
+    [
+      'name == "log" && version >= 0',
+      '(name == "log" || false) && version >= 0',
+    ],
+    ["version == 2", "(version == 2 || false)"],
+    [
+      'workflowRunId == "run-b" && jobName == "test" && stepName == "compile" && name == "log" && version == 21',
+      '(workflowRunId == "run-b" || false) && (jobName == "test" || false) && (stepName == "compile" || false) && (name == "log" || false) && (version == 21 || false)',
+    ],
+    [
+      'workflowRunId == "run-a" && isLatest == false',
+      '(workflowRunId == "run-a" || false) && isLatest == false',
+    ],
+  ];
+  for (const [pushed, unpushed] of pairs) {
+    const expected = runKeys(service.querySync(unpushed));
+    assertEquals(runKeys(service.querySync(pushed)), expected, pushed);
+  }
+  assertEquals(
+    runKeys(
+      service.querySync(
+        'workflowRunId == "run-b" && jobName == "test" && stepName == "compile" && name == "log" && version == 21',
+      ),
+    ),
+    ["run-b/test/compile/log@21"],
+  );
+  catalog.close();
+});
+
+Deno.test("DataQueryService pushdown: the dashboard step-log predicate filters every field in SQL, never reading the whole catalog (swamp-club#5547)", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  seedRunRows(catalog);
+  const clauses = spyCatalogReads(catalog);
+
+  const rows = service.querySync(
+    'workflowRunId == "run-a" && jobName == "build" && stepName == "lint" && name == "log" && version == 5',
+    { select: '{"content": content}', limit: 1 },
+  );
+  assertEquals(rows.length, 1);
+  assertEquals(clauses, [
+    "workflow_run_id = ? AND job_name = ? AND step_name = ? AND data_name = ? AND version = ?",
+  ]);
+  catalog.close();
+});
+
+Deno.test("DataQueryService pushdown: a latest read pushes run columns but leaves name in CEL (swamp-club#5547)", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  seedRunRows(catalog);
+  const clauses = spyCatalogReads(catalog);
+
+  assertEquals(
+    runKeys(
+      service.querySync(
+        'workflowRunId == "run-a" && jobName == "test" && stepName == "lint" && name == "item-2"',
+      ),
+    ),
+    ["run-a/test/lint/item-2@2"],
+  );
+  assertEquals(clauses, [
+    "is_latest = ? AND workflow_run_id = ? AND job_name = ? AND step_name = ?",
+  ]);
+  catalog.close();
+});
+
+Deno.test("DataQueryService pushdown: a literal run id and latestRun() are both applied (swamp-club#5547)", async () => {
+  using t = setupLatestRunTest();
+  const { catalog, service } = t;
+  const resolver = resolverOf({ deploy: "run-new" });
+  const clauses = spyCatalogReads(catalog);
+  assertEquals(
+    runIds(
+      await service.query(
+        'workflowRunId == latestRun("deploy") && workflowRunId == "run-new"',
+        { latestRunResolver: resolver.resolve },
+      ),
+    ),
+    ["run-new"],
+  );
+  assertEquals(
+    await service.query(
+      'workflowRunId == latestRun("deploy") && workflowRunId == "run-old"',
+      { latestRunResolver: resolver.resolve },
+    ),
+    [],
+  );
+  assertEquals(clauses, [
+    "is_latest = ? AND workflow_run_id = ? AND workflow_run_id = ?",
+    "is_latest = ? AND workflow_run_id = ? AND workflow_run_id = ?",
+  ]);
+  catalog.close();
+});
+
+Deno.test("DataQueryService rename forwards: a latest read by the old name scoped to a run still follows the forward (swamp-club#5547)", async () => {
+  using t = setupRenameTest();
+  const { catalog, service, dataRepo, type, rename } = t;
+  const modelId = crypto.randomUUID();
+  const runId = crypto.randomUUID();
+  const data = Data.create({
+    name: "old",
+    contentType: "text/plain",
+    lifetime: "infinite",
+    garbageCollection: 10,
+    tags: { type: "resource", modelName: "ingest" },
+    ownerDefinition: {
+      ownerType: "model-method",
+      ownerRef: "test",
+      workflowRunId: runId,
+    },
+  });
+  await dataRepo.save(type, modelId, data, new TextEncoder().encode("old"));
+  await rename(modelId, "old", "new");
+  const clauses = spyCatalogReads(catalog);
+
+  assertEquals(
+    names(
+      service.querySync(`workflowRunId == "${runId}" && name == "old"`),
+    ),
+    ["new"],
+  );
+  assertEquals(clauses.some((c) => c.includes("data_name")), false);
+  catalog.close();
+});
+
+Deno.test("createQueryEnvironment: a query predicate cannot read the clock", () => {
+  const env = createQueryEnvironment();
+  for (
+    const predicate of [
+      'now() > timestamp("2020-01-01T00:00:00Z")',
+      'timestamp("2020-01-01T00:00:00Z").format("%F") == "2020-01-01"',
+    ]
+  ) {
+    assertEquals(env.check(predicate).valid, false, predicate);
+  }
+});
+
+Deno.test("DataQueryService: a predicate or --select calling a function the query environment does not define fails the query instead of matching nothing", async () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  catalog.upsert(makeRow({ data_name: "x" }));
+  const cases: [string, string | undefined, string][] = [
+    ['name != "" && nosuchfn() == 1', undefined, "nosuchfn()"],
+    ['now() > timestamp("2020-01-01T00:00:00Z")', undefined, "now()"],
+    ["name.nosuch() == 1", undefined, "dyn.nosuch()"],
+    ["attributes.x.now() == 1", undefined, "dyn.now()"],
+    ['name == "x" || nosuchfn()', undefined, "nosuchfn()"],
+    ['name != ""', "nosuchfn()", "nosuchfn()"],
+  ];
+  for (const [predicate, select, overload] of cases) {
+    const part = select ? "Invalid --select" : "Invalid query predicate";
+    const sync = assertThrows(
+      () => service.querySync(predicate, { select }),
+      UserError,
+      undefined,
+      predicate,
+    );
+    assertStringIncludes(sync.message, part, predicate);
+    assertStringIncludes(sync.message, `'${overload}'`, predicate);
+    const async = await assertRejects(
+      () => service.query(predicate, { select }),
+      UserError,
+      undefined,
+      predicate,
+    );
+    assertStringIncludes(async.message, `'${overload}'`, predicate);
+  }
+  catalog.close();
+});
+
+Deno.test("DataQueryService: dyn predicates and selects that evaluate today still type-check", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  catalog.upsert(makeRow({ data_name: "x" }));
+  for (
+    const predicate of [
+      'name == "x" && size(name) == 1',
+      'dyn(name) == 1 || name == "x"',
+      'null != name && name in [1, "x"]',
+      'tags["k"] == "v" || attributes.a.b == 1 || name == "x"',
+      'string(version) == "1" && name == "x"',
+      'name.startsWith("x") && [1, 2].exists(n, n == 2)',
+    ]
+  ) {
+    assertEquals(
+      (service.querySync(predicate) as DataRecord[]).map((r) => r.name),
+      ["x"],
+      predicate,
+    );
+  }
+  assertEquals(service.querySync('name == "x"', { select: "size(name)" }), [
+    1,
+  ]);
+  catalog.close();
+});
+
+Deno.test("DataQueryService: a mismatched, zero-dividing or non-bool predicate fails the query on an empty and a populated catalog", async () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  const cases: [string, string | undefined, string][] = [
+    ["name == 5", undefined, "string == int"],
+    ['size > "a"', undefined, "double > string"],
+    ["name.startsWith(1)", undefined, "string.startsWith(int)"],
+    ["1/0", undefined, "division by zero"],
+    ["name", undefined, "must evaluate to bool, not string"],
+    ['name == "x"', "size + 1", "double + int"],
+  ];
+  for (const populated of [false, true]) {
+    if (populated) catalog.upsert(makeRow({ data_name: "x" }));
+    for (const [predicate, select, reason] of cases) {
+      for (
+        const run of [
+          () => Promise.resolve(service.querySync(predicate, { select })),
+          () => service.query(predicate, { select }),
+          () => service.queryPage(predicate, { select }),
+        ]
+      ) {
+        await assertRejects(async () => await run(), UserError, reason);
+      }
+    }
+  }
+  catalog.close();
+});
+
+Deno.test("QUERY_FIELD_TYPES: a record's values have the declared types", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  catalog.upsert(makeRow({ data_name: "x" }));
+  const [record] = service.querySync('name == "x"') as DataRecord[];
+  const values: Record<string, unknown> = {
+    ...record,
+    ns: record.namespace,
+    behaviorName: record.modelName,
+  };
+  const runtimeTypes: Record<string, string> = {
+    string: "string",
+    double: "number",
+    bool: "boolean",
+    "map<string, string>": "object",
+  };
+  for (const [field, type] of Object.entries(QUERY_FIELD_TYPES)) {
+    if (type === "dyn") continue;
+    assertEquals(typeof values[field], runtimeTypes[type], field);
+  }
+  catalog.close();
+});
+
+function setupYieldingTest(sliceMs = 0): {
+  catalog: CatalogStore;
+  service: DataQueryService;
+  dir: string;
+} & Disposable {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-query-yield-test-" });
+  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
+  catalog.markPopulated();
+  const dataRepo = new FileSystemUnifiedDataRepository(dir, undefined, catalog);
+  const service = new DataQueryService(catalog, dataRepo, {
+    matchSliceMs: sliceMs,
+  });
+  return { catalog, service, dir, ...cleanupOnDispose(catalog, dir) };
+}
+
+function seedItems(catalog: CatalogStore, count: number): void {
+  for (let i = 0; i < count; i++) {
+    catalog.upsert(
+      makeRow({ data_name: `item-${i}`, id: crypto.randomUUID() }),
+    );
+  }
+}
+
+/** the order a timer set before the query and the query itself finish in */
+async function timerOrder(
+  service: DataQueryService,
+  predicate: string,
+): Promise<string[]> {
+  const order: string[] = [];
+  const timer = new Promise<void>((resolve) =>
+    setTimeout(() => {
+      order.push("timer");
+      resolve();
+    }, 0)
+  );
+  await service.query(predicate, { select: "name" });
+  order.push("query");
+  await timer;
+  return order;
+}
+
+Deno.test("DataQueryService.query: a broad query yields the event loop while it walks the catalog", async () => {
+  using t = setupYieldingTest();
+  seedItems(t.catalog, 50);
+  assertEquals(await timerOrder(t.service, 'name != ""'), ["timer", "query"]);
+
+  // the same walk without a slice to give up holds the loop to the end
+  using unyielding = setupYieldingTest(Infinity);
+  seedItems(unyielding.catalog, 50);
+  assertEquals(await timerOrder(unyielding.service, 'name != ""'), [
+    "query",
+    "timer",
+  ]);
+});
+
+Deno.test("DataQueryService.query: a broad query without select yields through hydration and returns every match", async () => {
+  using t = setupYieldingTest();
+  seedItems(t.catalog, 20);
+  const order: string[] = [];
+  const timer = new Promise<void>((resolve) =>
+    setTimeout(() => {
+      order.push("timer");
+      resolve();
+    }, 0)
+  );
+  const results = await t.service.query('name != ""') as DataRecord[];
+  order.push("query");
+  await timer;
+  assertEquals(order, ["timer", "query"]);
+  assertEquals(results.length, 20);
+});
+
+Deno.test("DataQueryService.query: writes landing while a query walks leave its result as the catalog stood when it began", async () => {
+  // past one page, so the walk reads the catalog again after the writes
+  using t = setupYieldingTest(Infinity);
+  const count = ITERATE_PAGE_SIZE + 20;
+  seedItems(t.catalog, count);
+  t.catalog.upsert(makeRow({ data_name: "flip", id: crypto.randomUUID() }));
+  const select = 'name + "@" + string(version)';
+  const before = (t.service.querySync('name != ""', { select }) as string[])
+    .sort();
+
+  // the writes a serve request would make while the walk yields
+  let wrote = false;
+  spyRowSources(t.catalog, (source) => {
+    const original = source.iterateFiltered.bind(source);
+    source.iterateFiltered = function* (where, params) {
+      for (const row of original(where, params)) {
+        yield row;
+        if (wrote) continue;
+        wrote = true;
+        t.catalog.upsertNewVersion(
+          makeRow({ data_name: "flip", id: crypto.randomUUID(), version: 2 }),
+        );
+        // replaced, so its rowid moves past the rows still to be read
+        t.catalog.upsert(
+          makeRow({ data_name: "item-0", id: crypto.randomUUID(), size: 9 }),
+        );
+        t.catalog.removeVersion(
+          "",
+          "test-model",
+          "model-001",
+          `item-${count - 1}`,
+          1,
+          computeLatestFlags,
+        );
+        t.catalog.upsert(
+          makeRow({ data_name: "added", id: crypto.randomUUID() }),
+        );
+      }
+    };
+  });
+  const during = await t.service.query('name != ""', { select }) as string[];
+  assert(wrote);
+  assertEquals(during.slice().sort(), before);
+
+  const after = await t.service.query('name != ""', { select }) as string[];
+  assert(after.includes("flip@2"));
+  assert(!after.includes("flip@1"));
+  assert(!after.includes(`item-${count - 1}@1`));
+  assert(after.includes("added@1"));
+});
+
+Deno.test("DataQueryService.query: a walk that fails mid-catalog surfaces its own error and releases the snapshot", async () => {
+  using t = setupYieldingTest();
+  seedItems(t.catalog, 10);
+  spyRowSources(t.catalog, (source) => {
+    const original = source.iterateFiltered.bind(source);
+    source.iterateFiltered = function* (where, params) {
+      let read = 0;
+      for (const row of original(where, params)) {
+        if (++read > 3) throw new Error("catalog page unreadable");
+        yield row;
+      }
+    };
+  });
+  await assertRejects(
+    () => t.service.query('name != ""', { select: "name" }),
+    Error,
+    "catalog page unreadable",
+  );
+  assertEquals(t.catalog.snapshotConnections, { open: 0, idle: 1 });
+});
+
+Deno.test("DataQueryService.query: a query its limit stops early releases the snapshot", async () => {
+  using t = setupYieldingTest();
+  seedItems(t.catalog, 10);
+  const results = await t.service.query('name != ""', {
+    select: "name",
+    limit: 2,
+  });
+  assertEquals(results.length, 2);
+  assertEquals(t.catalog.snapshotConnections, { open: 0, idle: 1 });
+});
+
+Deno.test("DataQueryService.query: past the open-snapshot cap a query reads the live catalog, records it, and returns every match", async () => {
+  await withCapturedSpans(async (spans) => {
+    using t = setupYieldingTest();
+    seedItems(t.catalog, 10);
+    const held = Array.from(
+      { length: MAX_OPEN_SNAPSHOTS },
+      () => t.catalog.openReadSnapshot(),
+    );
+    try {
+      const results = await withSpan(
+        "test.capped",
+        {},
+        () => t.service.query('name != ""', { select: "name" }),
+      );
+      assertEquals(results.length, 10);
+      assertEquals(
+        findSpan(spans, "test.capped").attributes[
+          "swamp.data.query.catalog_read"
+        ],
+        "live",
+      );
+    } finally {
+      for (const snapshot of held) snapshot?.[Symbol.dispose]();
+    }
+    await withSpan(
+      "test.snapshot",
+      {},
+      () => t.service.query('name != ""', { select: "name" }),
+    );
+    assertEquals(
+      findSpan(spans, "test.snapshot").attributes[
+        "swamp.data.query.catalog_read"
+      ],
+      "snapshot",
+    );
+  });
+});
+
+Deno.test("DataQueryService.query: an in-memory catalog answers as querySync does, without a snapshot", async () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-query-memory-test-" });
+  const catalog = new CatalogStore(":memory:");
+  using _cleanup = cleanupOnDispose(catalog, dir);
+  catalog.markPopulated();
+  seedItems(catalog, 10);
+  const service = new DataQueryService(
+    catalog,
+    new FileSystemUnifiedDataRepository(dir, undefined, catalog),
+    { matchSliceMs: 0 },
+  );
+  assertEquals(
+    await service.query('name != ""', { select: "name" }),
+    service.querySync('name != ""', { select: "name" }),
+  );
+  assertEquals(catalog.snapshotConnections, { open: 0, idle: 0 });
+});
+
+Deno.test("DataQueryService.query: a broad query arriving during a WAL drain waits for the open snapshot without holding the event loop", async () => {
+  await withCapturedSpans(async (spans) => {
+    const dir = Deno.makeTempDirSync({ prefix: "swamp-query-drain-test-" });
+    const dbPath = join(dir, ".swamp", "data", "_catalog.db");
+    const catalog = new CatalogStore(dbPath, { walDrainBytes: 64 * 1024 });
+    using _cleanup = cleanupOnDispose(catalog, dir);
+    catalog.markPopulated();
+    seedItems(catalog, 100);
+    const service = new DataQueryService(
+      catalog,
+      new FileSystemUnifiedDataRepository(dir, undefined, catalog),
+      { matchSliceMs: 0 },
+    );
+    const openBefore: number[] = [];
+    const openReadSnapshot = catalog.openReadSnapshot.bind(catalog);
+    catalog.openReadSnapshot = () => {
+      openBefore.push(catalog.snapshotConnections.open);
+      return openReadSnapshot();
+    };
+
+    // a broad query paused mid-walk, while writes take the WAL past the
+    // threshold
+    const held = await catalog.acquireReadSnapshot();
+    assert(held);
+    let n = 0;
+    while (n < 10 || Deno.statSync(`${dbPath}-wal`).size <= 64 * 1024) {
+      catalog.upsert(
+        makeRow({
+          data_name: `grown-${n++}`,
+          id: crypto.randomUUID(),
+          tags: JSON.stringify({ type: "resource", pad: "x".repeat(2000) }),
+        }),
+      );
+    }
+
+    const order: string[] = [];
+    const drained = withSpan(
+      "test.drained",
+      {},
+      () => service.query('name != ""', { select: "name" }),
+    ).then((results) => {
+      order.push("query");
+      return results;
+    });
+    setTimeout(() => order.push("timer"), 0);
+    setTimeout(() => {
+      order.push("release");
+      held[Symbol.dispose]();
+    }, 0);
+    const results = await drained;
+
+    assertEquals(order, ["timer", "release", "query"]);
+    assertEquals(
+      openBefore,
+      [0, 0],
+      "the query opened after the held one left",
+    );
+    assertEquals(results.length, 100 + n);
+    const waited = findSpan(spans, "test.drained").attributes[
+      "swamp.data.query.snapshot_wait_ms"
+    ];
+    assertEquals(typeof waited, "number");
+  });
+});
+
+function occupyLoop(ms: number): void {
+  const until = performance.now() + ms;
+  while (performance.now() < until) {
+    // busy-wait
+  }
+}
+
+function recordRows(catalog: CatalogStore, events: string[]): void {
+  spyRowSources(catalog, (source) => {
+    const original = source.iterateFiltered.bind(source);
+    source.iterateFiltered = function* (where, params) {
+      for (const row of original(where, params)) {
+        events.push("row");
+        yield row;
+      }
+    };
+  });
+}
+
+// far longer than any platform's idle turn, so each one reads as other work
+const TASK_MS = 60;
+
+function queueTasks(count: number, events: string[]): Promise<void> {
+  return new Promise((resolve) => {
+    const run = (left: number) => {
+      if (left === 0) return resolve();
+      setTimeout(() => {
+        occupyLoop(TASK_MS);
+        events.push("task");
+        run(left - 1);
+      }, 0);
+    };
+    run(count);
+  });
+}
+
+function setupDrainTest(): ReturnType<typeof setupYieldingTest> {
+  const t = setupYieldingTest();
+  const service = new DataQueryService(
+    t.catalog,
+    new FileSystemUnifiedDataRepository(t.dir, undefined, t.catalog),
+    { matchSliceMs: 0, matchYieldCapMs: 10_000 },
+  );
+  return { ...t, service };
+}
+
+Deno.test("DataQueryService.query: between slices a broad query waits for queued work to run before it takes its next row", async () => {
+  using t = setupDrainTest();
+  seedItems(t.catalog, 5);
+  // an idle query measures the platform timer this test judges idle by
+  await t.service.query('name != ""', { select: "name" });
+  const events: string[] = [];
+  recordRows(t.catalog, events);
+
+  const tasks = queueTasks(3, events);
+  const results = await t.service.query('name != ""', { select: "name" });
+  await tasks;
+
+  assertEquals(results.length, 5);
+  assertEquals(events.slice(0, 5), ["row", "task", "task", "task", "row"]);
+});
+
+Deno.test("DataQueryService.query: a broad query that starts while queued work runs still lets it go first", async () => {
+  using t = setupDrainTest();
+  seedItems(t.catalog, 5);
+  await t.service.query('name != ""', { select: "name" });
+  const events: string[] = [];
+  recordRows(t.catalog, events);
+
+  let query: Promise<unknown[]> | undefined;
+  const tasks = new Promise<void>((resolve) => {
+    setTimeout(() => {
+      occupyLoop(TASK_MS);
+      events.push("task");
+      query = t.service.query('name != ""', { select: "name" });
+      queueTasks(2, events).then(resolve);
+    }, 0);
+  });
+  await tasks;
+  const results = await query!;
+
+  assertEquals(results.length, 5);
+  assertEquals(events.slice(0, 5), ["task", "row", "task", "task", "row"]);
+});
+
+Deno.test("DataQueryService.query: under queued work that never ends a broad query still finishes", async () => {
+  using t = setupYieldingTest();
+  seedItems(t.catalog, 3);
+  await t.service.query('name != ""', { select: "name" });
+  const events: string[] = [];
+  recordRows(t.catalog, events);
+
+  let done = false;
+  const endless = new Promise<void>((resolve) => {
+    const run = () =>
+      setTimeout(() => {
+        if (done) return resolve();
+        occupyLoop(TASK_MS);
+        events.push("task");
+        run();
+      }, 0);
+    run();
+  });
+  const results = await t.service.query('name != ""', { select: "name" });
+  done = true;
+  await endless;
+
+  assertEquals(results.length, 3);
+  assertEquals(events.filter((event) => event === "row").length, 3);
+  assert(events.filter((event) => event === "task").length > 0);
+});
+
+Deno.test("DataQueryService.findRunArtifactOwners: returns the owners of a data name under a behavior name in the repository's own namespace", async () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  catalog.upsert(makeRow({ model_name: "build", model_id: "id-local" }));
+  catalog.upsert(
+    makeRow({ model_name: "build", model_id: "id-peer", namespace: "peer" }),
+  );
+  catalog.upsert(
+    makeRow({ model_name: "build", model_id: "id-other", data_name: "log" }),
+  );
+
+  assertEquals(await service.findRunArtifactOwners("build", "my-data"), [
+    { modelType: "test-model", modelId: "id-local" },
+  ]);
+  assertEquals(await service.findRunArtifactOwners("build", "absent"), []);
+});
+
+Deno.test("DataQueryService.findRunArtifactOwners: an unpopulated catalog is backfilled before it answers", async () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-query-run-owners-" });
+  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
+  using _cleanup = cleanupOnDispose(catalog, dir);
+  const nameDir = join(
+    dir,
+    ".swamp",
+    "data",
+    "test-model",
+    "model-001",
+    "result",
+  );
+  ensureDirSync(join(nameDir, "1"));
+  Deno.writeTextFileSync(join(nameDir, "1", "raw"), "{}");
+  Deno.writeTextFileSync(
+    join(nameDir, "1", "metadata.yaml"),
+    stringifyYaml({
+      name: "result",
+      id: "00000000-0000-1000-8000-000000000001",
+      version: 1,
+      contentType: "application/json",
+      lifetime: "infinite",
+      garbageCollection: 10,
+      streaming: false,
+      tags: { type: "resource", specName: "result", modelName: "build" },
+      ownerDefinition: { ownerType: "model-method", ownerRef: "test" },
+      createdAt: "2026-01-01T00:00:00.000Z",
+    }),
+  );
+  Deno.writeTextFileSync(join(nameDir, "latest"), "1");
+  const dataRepo = new FileSystemUnifiedDataRepository(dir, undefined, catalog);
+  const service = new DataQueryService(catalog, dataRepo);
+
+  assertEquals(await service.findRunArtifactOwners("build", "result"), [
+    { modelType: "test-model", modelId: "model-001" },
+  ]);
+  assertEquals(catalog.isPopulated(), true);
+});
+
+function seedSpecCollision(catalog: CatalogStore): void {
+  catalog.upsert(makeRow({
+    type_normalized: "@ns/workers",
+    model_id: "model-a",
+    model_name: "workers-a",
+    data_name: "run-1",
+    spec_name: "run",
+    id: "uuid-run",
+  }));
+  catalog.upsert(makeRow({
+    type_normalized: "@ns/workers",
+    model_id: "model-b",
+    model_name: "workers-b",
+    data_name: "run-1",
+    spec_name: "host",
+    id: "uuid-host",
+  }));
+}
+
+Deno.test("DataQueryService.queryPage: reports a name held under two specs, before a select drops specName", async () => {
+  using t = setupTest();
+  seedSpecCollision(t.catalog);
+
+  const page = await t.service.queryPage(
+    'modelType == "@ns/workers" && name == "run-1"',
+    { select: "name" },
+  );
+
+  assertEquals(page.results, ["run-1", "run-1"]);
+  assertEquals(page.specCollisions, [{
+    name: "run-1",
+    specs: [
+      { specName: "host", modelNames: ["workers-b"] },
+      { specName: "run", modelNames: ["workers-a"] },
+    ],
+  }]);
+});
+
+Deno.test("DataQueryService.queryPage: no collision without a name condition, with a spec condition, or for a history read", async () => {
+  using t = setupTest();
+  seedSpecCollision(t.catalog);
+
+  for (
+    const predicate of [
+      'modelType == "@ns/workers"',
+      'modelType == "@ns/workers" && name == "run-1" && specName == "run"',
+      'modelType == "@ns/workers" && name == "run-1" && version >= 0',
+    ]
+  ) {
+    const page = await t.service.queryPage(predicate, { select: "name" });
+    assertEquals(page.results.length > 0, true, predicate);
+    assertEquals(page.specCollisions, undefined, predicate);
+  }
+});
+
+Deno.test("DataQueryService.queryPage: a record include rejects is never counted", async () => {
+  using t = setupTest();
+  seedSpecCollision(t.catalog);
+
+  const page = await t.service.queryPage('name == "run-1"', {
+    select: "name",
+    include: (record) => Promise.resolve(record.modelName !== "workers-b"),
+  });
+
+  assertEquals(page.results, ["run-1"]);
+  assertEquals(page.specCollisions, undefined);
+});
+
+Deno.test("assertDataQueryArguments: refuses what query() refuses without resolvers, in the same words", async () => {
+  using t = setupTest();
+  const cases: [string, string?][] = [
+    ["name == 5"],
+    ["name =="],
+    ["nosuch == 5"],
+    ["name"],
+    ["now() > createdAt"],
+    ['workflowRunId == latestRun("w")'],
+    ['model("m") && name == 5'],
+    ["isLatest", 'latestRun("w")'],
+    ["isLatest", 'behavior("b")'],
+    ["isLatest", "name + 5"],
+    ["isLatest", "name +"],
+    ["nosuch == 5", "name +"],
+  ];
+  for (const [predicate, select] of cases) {
+    const expected = await assertRejects(() =>
+      t.service.query(predicate, { select })
+    ) as Error;
+    const actual = assertThrows(() =>
+      assertDataQueryArguments(createQueryEnvironment(), { predicate, select })
+    ) as Error;
+    assertEquals(actual.message, expected.message, `${predicate} | ${select}`);
+  }
+  for (
+    const [predicate, select] of [["size > 1", "[name] + [size]"], ["true", ""]]
+  ) {
+    await t.service.query(predicate, { select });
+    assertDataQueryArguments(createQueryEnvironment(), { predicate, select });
+  }
 });

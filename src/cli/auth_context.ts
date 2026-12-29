@@ -26,10 +26,9 @@ import {
 } from "../infrastructure/datastore_v3/serve_upstream_registry.ts";
 import {
   hasApiKeySource,
+  isCollectiveApiKey,
   resolveApiKey,
 } from "../infrastructure/persistence/api_key_source.ts";
-
-const COLLECTIVE_TOKEN_PREFIX = "swamp_org_";
 
 // State lives on globalThis so that all module copies produced by
 // --unstable-bundle share the same values at runtime.
@@ -63,7 +62,7 @@ export function isAuthenticated(): boolean {
 }
 
 export function setCollectiveToken(apiKey: string): void {
-  state().collectiveToken = apiKey.startsWith(COLLECTIVE_TOKEN_PREFIX);
+  state().collectiveToken = isCollectiveApiKey(apiKey);
 }
 
 export function isCollectiveToken(): boolean {

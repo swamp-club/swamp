@@ -105,7 +105,28 @@ export interface CommitLogUnitOfWork extends UnitOfWork {
     options?: DirectAppendOptions,
   ): Promise<DirectAppendOutcome>;
   stagedOps(): readonly TypedChange[];
+  /**
+   * unsettled: the root still holds changes here, and `whenSettled` runs once
+   * they commit or drop, at the latest when it ends. A refusal counts only when
+   * recorded after `since`, an earlier `refusalCount`
+   */
+  settlementOf(
+    partitions: readonly PartitionKey[],
+    whenSettled: () => Promise<void>,
+    since?: number,
+  ): PartitionSettlement;
+  /**
+   * runs fn once the changes staged for this run's record commit, at once when
+   * none are waiting, and never when they were dropped or may only land later
+   */
+  whenRunCommits(runId: string, fn: () => void): void;
+  /** every refusal the root has recorded, acknowledged or not */
+  refusalCount(): number;
+  /** whether a `whenSettled` of this partition has yet to run */
+  keptFor(partition: PartitionKey): boolean;
 }
+
+export type PartitionSettlement = "settled" | "refused" | "unsettled";
 
 /** queued: held in the outbox while serve is unreachable, to land later */
 export type DirectAppendOutcome = "committed" | "queued" | "excluded";
@@ -225,18 +246,51 @@ export const LEASE_LAPSED_CODE = "datastore_v3_lease_lapsed";
 export const COMMIT_MAY_LAND_CODE = "datastore_v3_commit_may_land";
 
 /**
+ * a failure that can say what went wrong without saying what the datastore
+ * holds, for a message whose outcome is stated elsewhere
+ */
+export interface ReasonWithoutOutcome {
+  readonly reasonWithoutOutcome: string;
+}
+
+function reasonOf(error: unknown): { text: string; stated: boolean } {
+  let current = error;
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH; depth++) {
+    const own = (current as Partial<ReasonWithoutOutcome> | undefined)
+      ?.reasonWithoutOutcome;
+    if (typeof own === "string") return { text: own, stated: true };
+    if (!(current instanceof Error)) break;
+    current = current.cause;
+  }
+  return { text: messageOf(error).trim().replace(/\.+$/, ""), stated: false };
+}
+
+/**
  * the commit outbox could be neither cleared nor marked, so the change may
  * already be in the datastore or be landed by the next writer; rerunning
  * blindly could make it twice
  */
 export class MayLandLaterError extends UnrecordedEndError {
   constructor(cause: unknown, readonly reason: unknown) {
-    const failed = cause === undefined ? "" : `${messageOf(cause)}. `;
+    const why = cause === undefined ? undefined : reasonOf(cause);
+    const unrecorded = reasonOf(reason).text;
+    // only a reason worded here starts a sentence recased; a cause's own words are kept
+    const failed = why === undefined
+      ? ""
+      : `${
+        why.stated
+          ? why.text.charAt(0).toUpperCase() + why.text.slice(1)
+          : why.text
+      }. `;
+    const because = why !== undefined && unrecorded === why.text
+      ? ", for the same reason,"
+      : ` (${unrecorded}),`;
     super(
       `${failed}Swamp could not record that this change must not be ` +
-        `committed (${messageOf(reason)}), so it may already be in the v3 ` +
-        `datastore, or be committed by the next swamp command that writes ` +
-        `it. Check the datastore before running this command again.`,
+        `committed${because} so it may already be in the v3 datastore, or ` +
+        `be committed by the next swamp command that writes; a command ` +
+        `that only reads does not commit it. Check the datastore before ` +
+        `running this command again.`,
       COMMIT_MAY_LAND_CODE,
     );
     this.name = "MayLandLaterError";
@@ -250,6 +304,17 @@ export class MayLandLaterError extends UnrecordedEndError {
 
 export const COMMIT_UNREACHABLE_CODE = "datastore_v3_commit_unreachable";
 
+/** the storage refused access, which a retry will not fix: exits 1, not 75 */
+export const COMMIT_STORAGE_UNREADABLE_CODE =
+  "datastore_v3_commit_storage_unreadable";
+
+/** the lead of a storage failure's message: refused access, or unreachable */
+function storageFailureLead(cause: unknown, denied: boolean): string {
+  return denied
+    ? `The datastore's storage could not be read (${messageOf(cause)})`
+    : `Swamp could not reach the datastore's storage (${messageOf(cause)})`;
+}
+
 /**
  * part of the change is committed, so unlike COMMIT_UNREACHABLE_CODE it is not
  * a temporary failure
@@ -258,6 +323,8 @@ export const COMMIT_PARTLY_COMMITTED_CODE =
   "datastore_v3_commit_partly_committed";
 
 interface CommitUnreachableWording {
+  /** the storage refused access rather than being unreachable */
+  readonly denied?: boolean;
   readonly stepsRan?: boolean;
   readonly partly?: boolean;
   readonly failure?: unknown;
@@ -282,23 +349,28 @@ export class CommitUnreachableError extends UserError {
       ? "Its steps had already run, so check anything they changed outside " +
         "swamp"
       : "";
+    const denied = options.denied === true;
+    const usable = denied
+      ? "the datastore's permissions are fixed"
+      : "the datastore is reachable";
     const recheck = options.partly === true
       ? `${
         steps === "" ? "Check" : `${steps}, and check`
-      } what it changed in the datastore once it is reachable before ` +
+      } what it changed in the datastore once ${usable} before ` +
         "running it again."
       : steps === ""
-      ? "Run it again once the datastore is reachable."
-      : `${steps} before running it again once the datastore is reachable.`;
+      ? `Run it again once ${usable}.`
+      : `${steps} before running it again once ${usable}.`;
     const outcome = options.partly === true
       ? "so the rest of this command's changes were not committed; part of " +
         "what this command changed was committed before that and stays " +
         "committed"
       : "so nothing this command changed was committed";
     super(
-      `Swamp could not reach the datastore's storage (${messageOf(cause)}), ` +
-        `${outcome}. ${failed}${recheck}`,
-      options.partly === true
+      `${storageFailureLead(cause, denied)}, ${outcome}. ${failed}${recheck}`,
+      denied
+        ? COMMIT_STORAGE_UNREADABLE_CODE
+        : options.partly === true
         ? COMMIT_PARTLY_COMMITTED_CODE
         : COMMIT_UNREACHABLE_CODE,
     );
@@ -363,6 +435,8 @@ export function recoveryNeedsAcknowledgement(run: PartlyCommittedRun): boolean {
 }
 
 interface RunPartlyCommittedWording {
+  /** the storage refused access rather than being unreachable */
+  readonly denied?: boolean;
   readonly stepsRan?: boolean;
   readonly failure?: unknown;
 }
@@ -407,12 +481,14 @@ export class RunPartlyCommittedError extends UserError {
       (recoveryNeedsAcknowledgement(run) ? " --acknowledge-unknown" : "")
     ).join("; ");
     super(
-      `Swamp could not reach the datastore's storage (${messageOf(cause)}), ` +
+      `${storageFailureLead(cause, options.denied === true)}, ` +
         `so this command's end was not committed; ${
           one ? "a workflow run" : `${runs.length} workflow runs`
         } committed up to ${one ? "its" : "their"} last checkpoint in this ` +
         `checkout and ${one ? "is" : "are"} left running. ${failed}${steps}` +
-        `With the datastore reachable, run ${recover} in this checkout to ` +
+        `With the datastore ${
+          options.denied === true ? "readable again" : "reachable"
+        }, run ${recover} in this checkout to ` +
         `settle ${one ? "it" : "them"} and send that progress to the ` +
         `datastore.${inFlight}`,
       RUN_PARTLY_COMMITTED_CODE,

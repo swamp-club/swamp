@@ -26,6 +26,26 @@ import type { Renderer } from "../renderer.ts";
 import type { OutputMode } from "../output/output.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { UserError } from "../../domain/errors.ts";
+import {
+  isDataServiceFallback,
+  isSwampError,
+  type SwampError,
+} from "../../libswamp/errors.ts";
+
+export function dataDeleteUserError(error: SwampError): UserError {
+  return new UserError(
+    error.message,
+    isDataServiceFallback(error) ? undefined : error.code,
+  );
+}
+
+/** a preview's owner refusal rides as the cause of its Error */
+export function dataDeletePreviewError(error: unknown): UserError {
+  if (error instanceof Error && isSwampError(error.cause)) {
+    return dataDeleteUserError(error.cause);
+  }
+  return new UserError(error instanceof Error ? error.message : String(error));
+}
 
 class LogDataDeleteRenderer implements Renderer<DataDeleteEvent> {
   handlers(): EventHandlers<DataDeleteEvent> {
@@ -43,7 +63,7 @@ class LogDataDeleteRenderer implements Renderer<DataDeleteEvent> {
         }
       },
       error: (e) => {
-        throw new UserError(e.error.message);
+        throw dataDeleteUserError(e.error);
       },
     };
   }
@@ -57,7 +77,7 @@ class JsonDataDeleteRenderer implements Renderer<DataDeleteEvent> {
         console.log(JSON.stringify(e.data, null, 2));
       },
       error: (e) => {
-        throw new UserError(e.error.message);
+        throw dataDeleteUserError(e.error);
       },
     };
   }
@@ -97,7 +117,7 @@ class LogDataBatchDeleteRenderer implements Renderer<DataBatchDeleteEvent> {
         }
       },
       error: (e) => {
-        throw new UserError(e.error.message);
+        throw dataDeleteUserError(e.error);
       },
     };
   }
@@ -111,7 +131,7 @@ class JsonDataBatchDeleteRenderer implements Renderer<DataBatchDeleteEvent> {
         console.log(JSON.stringify(e.data, null, 2));
       },
       error: (e) => {
-        throw new UserError(e.error.message);
+        throw dataDeleteUserError(e.error);
       },
     };
   }

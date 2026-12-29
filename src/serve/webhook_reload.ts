@@ -23,6 +23,7 @@ import {
   type WebhookEndpoint,
   type WebhookEndpointDiff,
   webhookEndpointDiffSize,
+  WebhookEnvironmentError,
   type WebhookService,
 } from "./webhook.ts";
 import {
@@ -32,6 +33,7 @@ import {
   parseRouteFiles,
   type RefusedRouteFile,
   type RouteFileLoad,
+  sameValue,
   type ShadowedRouteFile,
   shadowedRouteFileMessage,
   WebhookRoutesDirPlacementError,
@@ -45,7 +47,7 @@ export interface WebhookReloadResult {
    * routes still applied
    */
   readonly errors: readonly string[];
-  /** a route file failed on an outage, so applying again may load it */
+  /** a route file or optional route failed on an outage, so applying again may load it */
   readonly retryable?: boolean;
 }
 
@@ -82,35 +84,153 @@ export interface WebhookRouteTableDeps {
   readonly keepRefusal?: (endpoint: WebhookEndpoint) => string | undefined;
 }
 
+/** an optional serve.yaml route that did not load; never holds a secret */
+export interface SkippedWebhookRoute {
+  readonly route: string;
+  readonly workflow: string;
+  readonly message: string;
+  /** the environment failed rather than the entry, so a later reload may load it */
+  readonly outage?: boolean;
+}
+
+/** what a route-file-only apply reuses instead of parsing serve.yaml again */
+export interface LiveOperatorRoutes {
+  readonly endpoints: readonly WebhookEndpoint[];
+  readonly skipped: readonly SkippedWebhookRoute[];
+  readonly retryEntries: readonly WebhookConfigEntry[];
+}
+
 export interface WebhookRouteTable {
   readonly endpoints: readonly WebhookEndpoint[];
+  readonly skipped: readonly SkippedWebhookRoute[];
+  /** optional routes kept live through an outage, unchanged since they loaded */
+  readonly keptOptional: readonly string[];
+  /** optional entries skipped on an outage, parsed again by a poll; never output */
+  readonly retryEntries: readonly WebhookConfigEntry[];
   readonly refused: readonly RefusedRouteFile[];
   readonly kept: readonly KeptRouteFile[];
   readonly shadowed: readonly ShadowedRouteFile[];
   /** the routes directory could not be used, so no new file route loaded */
   readonly directoryError?: string;
-  /** a route file failed on an outage rather than on its content */
+  /** a route file or optional route failed on an outage rather than on its content */
   readonly retryable: boolean;
 }
 
+function skippedRoute(
+  entry: WebhookConfigEntry,
+  reason: string,
+  outage: boolean,
+): SkippedWebhookRoute {
+  return {
+    route: entry.route,
+    workflow: entry.workflow,
+    message: `Skipped optional webhook route ${entry.route} ` +
+      `(workflow ${entry.workflow}): ${reason}`,
+    ...(outage ? { outage: true } : {}),
+  };
+}
+
+// an optional entry parses alone, so its failure skips only that route; an
+// outage keeps its live endpoint while the entry is unchanged
+async function parseOperatorRoutes(
+  parse: WebhookRouteTableDeps["parse"],
+  configs: readonly WebhookConfigEntry[],
+  previous: readonly WebhookEndpoint[],
+): Promise<{
+  endpoints: WebhookEndpoint[];
+  skipped: SkippedWebhookRoute[];
+  keptOptional: string[];
+  retryEntries: WebhookConfigEntry[];
+}> {
+  const required = configs.filter((entry) => entry.optional !== true);
+  const parsedRequired = required.length > 0 ? await parse(required) : [];
+  const optionalResults = await Promise.allSettled(
+    configs.map((entry) =>
+      entry.optional === true ? parse([entry]) : Promise.resolve([])
+    ),
+  );
+  const endpoints: WebhookEndpoint[] = [];
+  const skipped: SkippedWebhookRoute[] = [];
+  const keptOptional: string[] = [];
+  const retryEntries: WebhookConfigEntry[] = [];
+  let requiredIndex = 0;
+  configs.forEach((entry, i) => {
+    if (entry.optional !== true) {
+      endpoints.push({ ...parsedRequired[requiredIndex++], source: "config" });
+      return;
+    }
+    const result = optionalResults[i];
+    if (result.status === "fulfilled") {
+      endpoints.push({
+        ...result.value[0],
+        source: "config",
+        optionalEntry: entry,
+      });
+      return;
+    }
+    const error = result.reason;
+    const reason = error instanceof Error ? error.message : String(error);
+    const outage = error instanceof WebhookEnvironmentError;
+    const live = outage
+      ? previous.find((e) =>
+        (e.source ?? "config") === "config" && e.route === entry.route &&
+        e.optionalEntry !== undefined && sameValue(e.optionalEntry, entry)
+      )
+      : undefined;
+    if (live) {
+      endpoints.push(live);
+      keptOptional.push(
+        `Kept the live endpoint for optional webhook route ${entry.route}, ` +
+          `unchanged since it last loaded: ${reason}`,
+      );
+      return;
+    }
+    skipped.push(skippedRoute(entry, reason, outage));
+    if (outage) retryEntries.push(entry);
+  });
+  return { endpoints, skipped, keptOptional, retryEntries };
+}
+
 /**
- * operator routes parse all-or-nothing, or are reused as live when a poll
- * passes them; route files are refused one at a time
+ * operator routes are parsed, or reused as live when a poll passes them;
+ * route files are refused one at a time
  */
 export async function buildWebhookRouteTable(
   deps: WebhookRouteTableDeps,
   configs: readonly WebhookConfigEntry[],
   previous: readonly WebhookEndpoint[] = [],
-  liveOperator?: readonly WebhookEndpoint[],
+  live?: LiveOperatorRoutes,
 ): Promise<WebhookRouteTable> {
-  const operator: WebhookEndpoint[] = liveOperator !== undefined
-    ? [...liveOperator]
-    : deps.source === "flag"
-    ? (deps.flagEndpoints ?? []).map((e) => ({ ...e, source: "flag" }))
-    : (configs.length > 0 ? await deps.parse(configs) : []).map((e) => ({
+  let operator: WebhookEndpoint[];
+  let skipped: readonly SkippedWebhookRoute[] = [];
+  let keptOptional: readonly string[] = [];
+  let retryEntries: readonly WebhookConfigEntry[] = [];
+  if (live !== undefined) {
+    // only outage-skipped entries are parsed again: an answer stands until a reload
+    const retried = await parseOperatorRoutes(
+      deps.parse,
+      live.retryEntries,
+      previous,
+    );
+    const retriedRoutes = new Set(live.retryEntries.map((e) => e.route));
+    operator = [...live.endpoints, ...retried.endpoints];
+    skipped = [
+      ...live.skipped.filter((s) => !retriedRoutes.has(s.route)),
+      ...retried.skipped,
+    ];
+    retryEntries = retried.retryEntries;
+  } else if (deps.source === "flag") {
+    operator = (deps.flagEndpoints ?? []).map((e) => ({
       ...e,
-      source: "config",
+      source: "flag",
     }));
+  } else {
+    const parsed = await parseOperatorRoutes(deps.parse, configs, previous);
+    operator = parsed.endpoints;
+    skipped = parsed.skipped;
+    keptOptional = parsed.keptOptional;
+    retryEntries = parsed.retryEntries;
+  }
   let load: RouteFileLoad = { files: [], refused: [] };
   let directoryError: string | undefined;
   let directoryUnreadable = false;
@@ -136,14 +256,19 @@ export async function buildWebhookRouteTable(
   const { endpoints, shadowed } = mergeWebhookRoutes(
     operator,
     fileRoutes.endpoints,
+    skipped.map((s) => s.route),
   );
   return {
     endpoints,
+    skipped,
+    keptOptional,
+    retryEntries,
     refused: fileRoutes.refused,
     kept: fileRoutes.kept,
     shadowed,
     ...(directoryError !== undefined ? { directoryError } : {}),
-    retryable: parsed.refused.some((r) => r.outage === true),
+    retryable: parsed.refused.some((r) => r.outage === true) ||
+      retryEntries.length > 0,
   };
 }
 
@@ -153,6 +278,7 @@ export interface WebhookRouteFileStatus {
     readonly at: string;
     readonly trigger: WebhookApplyTrigger;
   } | null;
+  readonly skipped: readonly SkippedWebhookRoute[];
   readonly refused: readonly RefusedRouteFile[];
   readonly kept: readonly KeptRouteFile[];
   readonly shadowed: readonly ShadowedRouteFile[];
@@ -163,6 +289,7 @@ export interface WebhookRouteFileStatus {
 export interface WebhookRouteApplyRecord {
   readonly context: WebhookApplyContext;
   readonly diff: WebhookEndpointDiff;
+  readonly skipped: readonly SkippedWebhookRoute[];
   readonly refused: readonly RefusedRouteFile[];
   readonly kept: readonly KeptRouteFile[];
   readonly directoryError?: string;
@@ -185,15 +312,23 @@ export interface WebhookRouteApplier {
   readonly update: WebhookUpdater;
   /** re-reads route files only; the live operator routes are kept as they are */
   reapplyRouteFiles(context: WebhookApplyContext): Promise<WebhookReloadResult>;
+  /** audits the initial table once when it skipped optional routes */
+  announceStartup(): void;
+  /** optional routes skipped on an outage wait for a route-file apply to retry them */
+  retryPending(): boolean;
   status(): WebhookRouteFileStatus;
 }
 
 // by file and route, not message text: a vault error that varies between
 // retried polls must not audit each poll
 function refusalSignature(
-  status: Pick<WebhookRouteFileStatus, "refused" | "kept" | "directoryError">,
+  status: Pick<
+    WebhookRouteFileStatus,
+    "skipped" | "refused" | "kept" | "directoryError"
+  >,
 ): string {
   return JSON.stringify([
+    status.skipped.map((s) => `${s.route}|${!!s.outage}`).sort(),
     status.refused.map((r) => `${r.file}|${r.route ?? ""}|${!!r.outage}`)
       .sort(),
     status.kept.map((k) => `${k.file}|${k.route}|${k.reason}`).sort(),
@@ -208,6 +343,7 @@ export function createWebhookRouteApplier(
   let status: WebhookRouteFileStatus = deps.initialTable
     ? {
       lastApplied: { at: now().toISOString(), trigger: "startup" },
+      skipped: deps.initialTable.skipped,
       refused: deps.initialTable.refused,
       kept: deps.initialTable.kept,
       shadowed: deps.initialTable.shadowed,
@@ -215,7 +351,10 @@ export function createWebhookRouteApplier(
         ? { directoryError: deps.initialTable.directoryError }
         : {}),
     }
-    : { lastApplied: null, refused: [], kept: [], shadowed: [] };
+    : { lastApplied: null, skipped: [], refused: [], kept: [], shadowed: [] };
+  // kept out of status: an entry may hold a literal secret
+  let retryEntries: readonly WebhookConfigEntry[] =
+    deps.initialTable?.retryEntries ?? [];
   // a reload and a poll both read the live table as the previous one
   let tail: Promise<void> = Promise.resolve();
   const serialized = <T>(fn: () => Promise<T>): Promise<T> => {
@@ -236,7 +375,11 @@ export function createWebhookRouteApplier(
       configs ?? [],
       previous,
       configs === null
-        ? previous.filter((e) => (e.source ?? "config") !== "file")
+        ? {
+          endpoints: previous.filter((e) => (e.source ?? "config") !== "file"),
+          skipped: status.skipped,
+          retryEntries,
+        }
         : undefined,
     );
     const diff = diffWebhookEndpoints(previous, table.endpoints);
@@ -248,6 +391,7 @@ export function createWebhookRouteApplier(
     ];
     const next: WebhookRouteFileStatus = {
       lastApplied: { at: now().toISOString(), trigger: context.trigger },
+      skipped: table.skipped,
       refused: table.refused,
       kept: table.kept,
       shadowed: table.shadowed,
@@ -258,6 +402,7 @@ export function createWebhookRouteApplier(
     const refusalsChanged = refusalSignature(next) !==
       refusalSignature(status);
     status = next;
+    retryEntries = table.retryEntries;
     if (
       deps.onApplied &&
       (webhookEndpointDiffSize(diff) > 0 || refusalsChanged)
@@ -265,6 +410,7 @@ export function createWebhookRouteApplier(
       deps.onApplied({
         context,
         diff,
+        skipped: table.skipped,
         refused: table.refused,
         kept: table.kept,
         ...(table.directoryError !== undefined
@@ -276,6 +422,12 @@ export function createWebhookRouteApplier(
     const warnings = [
       ...(deps.source === "flag" && configs !== null && configs.length > 0
         ? [FLAG_ROUTES_WARNING]
+        : []),
+      ...(configs !== null
+        ? [
+          ...table.skipped.map((skipped) => skipped.message),
+          ...table.keptOptional,
+        ]
         : []),
       ...table.shadowed.map(shadowedRouteFileMessage),
     ];
@@ -291,6 +443,25 @@ export function createWebhookRouteApplier(
     update: (configs, context) =>
       serialized(() => apply(configs, context ?? { trigger: "reload" })),
     reapplyRouteFiles: (context) => serialized(() => apply(null, context)),
+    announceStartup: () => {
+      const initial = deps.initialTable;
+      if (!deps.onApplied || !initial || initial.skipped.length === 0) return;
+      deps.onApplied({
+        context: { trigger: "startup" },
+        diff: { added: [], changed: [], removed: [] },
+        skipped: initial.skipped,
+        refused: initial.refused,
+        kept: initial.kept,
+        ...(initial.directoryError !== undefined
+          ? { directoryError: initial.directoryError }
+          : {}),
+        outcome: initial.refused.length > 0 || initial.kept.length > 0 ||
+            initial.directoryError !== undefined
+          ? "failure"
+          : "success",
+      });
+    },
+    retryPending: () => retryEntries.length > 0,
     status: () => status,
   };
 }

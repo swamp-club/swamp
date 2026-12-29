@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { actingAgentOf } from "../domain/agents/running_agents.ts";
+import { EXECUTION_SEARCH_MAX_LIMIT } from "../libswamp/executions/search.ts";
 import {
   createWorkflowId,
   createWorkflowRunId,
@@ -29,7 +31,18 @@ import {
   handleAppRevoke,
 } from "./handlers/app_handlers.ts";
 import { z } from "zod";
+import { TokenLabelsSchema } from "../domain/models/worker/enrollment_token_model.ts";
+import {
+  FILE_PATH_MAX_LENGTH,
+  FILE_PATTERN_MAX_LENGTH,
+  FILES_MAX_PATTERNS,
+} from "@swamp-club/app-sdk/repo_files";
+import {
+  handleFileList,
+  handleFileRead,
+} from "./handlers/repo_file_handlers.ts";
 import { principalToString } from "../domain/access/principal.ts";
+import type { ActiveRun } from "./active_run_registry.ts";
 import {
   type ControlRecording,
   recordControl,
@@ -40,11 +53,18 @@ import { DelegationPhaseSchema } from "../domain/models/access/delegation_model.
 import {
   SERVE_CAPABILITY_DATA_ARGUMENTS,
   SERVE_CAPABILITY_DATA_INPUTS,
+  SERVE_CAPABILITY_DATA_MODEL_TYPE,
+  SERVE_CAPABILITY_DECISION_RECEIPTS,
+  SERVE_CAPABILITY_DEFINITION_TAGS,
   SERVE_CAPABILITY_GATE_ATTEMPT,
   SERVE_CAPABILITY_HTTP_ACTIONS,
   SERVE_CAPABILITY_LITERAL_INPUTS,
   SERVE_CAPABILITY_RESUME_FROM_JOB,
+  SERVE_CAPABILITY_RUN_GC_WORKFLOW,
   SERVE_CAPABILITY_SCHEDULE_CATCH_UP,
+  SERVE_CAPABILITY_SCHEDULE_TIMEZONE,
+  SERVE_CAPABILITY_SIGNAL_SCOPE,
+  SERVE_CAPABILITY_SIGNAL_START,
   type ServerRequest,
 } from "./protocol.ts";
 import {
@@ -78,9 +98,15 @@ import {
 } from "../domain/workflows/signal_wait.ts";
 import { SCHEDULE_PAUSE_REASON_MAX_LENGTH } from "../domain/workflows/schedule_pause.ts";
 import { ScheduleCatchUpSchema } from "../domain/workflows/schedule_catch_up.ts";
+import { ScheduleTimeZoneSchema } from "../domain/workflows/schedule_time_zone.ts";
+import {
+  isWaitScope,
+  WAIT_SCOPE_FORM,
+} from "../domain/workflows/wait_scope.ts";
 import { normalizeWaitId } from "../domain/workflows/signal_wait_records.ts";
 import { withSyncGate } from "./sync_gate.ts";
 import { AuditQueryService } from "../domain/serve_audit/audit_query_service.ts";
+import { MemberName } from "../domain/serve/member_name.ts";
 import {
   generateHmacKeyBytes,
   importHmacKey,
@@ -114,6 +140,8 @@ import {
   handleModelEdit,
   handleModelEvaluate,
   handleModelGet,
+  handleModelLifecycleHistory,
+  handleModelLifecycleSet,
   handleModelMethodDescribe,
   handleModelMethodHistoryGet,
   handleModelMethodHistoryLogs,
@@ -142,6 +170,7 @@ import {
   handleWorkflowHistoryGet,
   handleWorkflowHistoryLogs,
   handleWorkflowHistorySearch,
+  handleWorkflowRecover,
   handleWorkflowReject,
   handleWorkflowResume,
   handleWorkflowRun,
@@ -200,6 +229,7 @@ import {
   handleAccessTokenRotate,
   withServerTokenWriteLock,
 } from "./handlers/access_handlers.ts";
+import { handleExecutionSearch } from "./handlers/execution_handlers.ts";
 import {
   handleReportDescribe,
   handleReportGet,
@@ -210,6 +240,8 @@ import {
   handleAuditTimeline,
   handleClusterInstances,
   handleDatastoreClaim,
+  handleDatastoreHistoryCompact,
+  handleDatastoreLog,
   handleDatastoreNamespaceList,
   handleDatastoreRelease,
   handleDatastoreSetupExtension,
@@ -244,35 +276,58 @@ import {
   handleWorkerVerify,
 } from "./handlers/admin_handlers.ts";
 import {
+  handleFederationLinkGet,
+  handleFederationMemberGet,
+  handleFederationMemberList,
+  handleFederationMemberRemove,
+  handleFederationShareGet,
+  handleFederationShareList,
+  handleFederationTokenCreate,
+  handleFederationTokenList,
+  handleFederationTokenRevoke,
+} from "./handlers/federation_handlers.ts";
+import {
   handleWorkspaceChange,
   handleWorkspaceCreate,
   handleWorkspaceGet,
   handleWorkspaceList,
+  handleWorkspaceLog,
   handleWorkspaceSignIn,
+  type WorkspaceLogFollowRun,
 } from "./handlers/workspace_handlers.ts";
+import { DATASTORE_LOG_MAX_LIMIT } from "../libswamp/datastores/log.ts";
+import { MAX_LOG_LINES } from "../libswamp/hosted_workspace/log.ts";
+import { handleHostGet } from "./handlers/host_handlers.ts";
 import {
   authorizeOrReject,
   cancelActor,
   cancelReasonFor,
+  clearRequestErrored,
   closeSession,
   confirmRequest,
   connectionActorIdentity,
   type ConnectionContext,
+  type ConnectionTeardown,
   emitRunCancelAudit,
+  getConnectionAgent,
   getConnectionClient,
+  getConnectionDelegation,
   getConnectionLoginIdentity,
   getConnectionSourceIp,
+  getConnectionToken,
   isAuthorized,
   isRestrictedCommand,
   MAX_CANCEL_REASON_LENGTH,
   MAX_PREDICATE_LENGTH,
   MAX_QUERY_RESULTS,
+  registerHeldSession,
   sanitizeErrorForClient,
   send,
   sendError,
   sendUnownedError,
   setConnectionTeardown,
   subscribeUntilDetach,
+  type TokenSessionBinding,
   withGcMutex,
 } from "./handlers/shared.ts";
 import { findActiveRunByRunId } from "./active_run_tracker.ts";
@@ -286,6 +341,7 @@ export {
 import { runStreamFor } from "./handlers/run_data_attributes.ts";
 import { followerRefusal } from "./follower_requests.ts";
 import { isPeerSocket, PEER_REQUESTS } from "./peer_auth.ts";
+import type { HoldAuthority, WorkerAttachment } from "./worker_gateway.ts";
 import {
   handleCommitsHead,
   handleCommitsSubscribe,
@@ -349,7 +405,11 @@ const ModelMethodRunRequestSchema = z.object({
     runtimeTags: boundedRecord(z.string(), z.string()).optional(),
     typeArg: z.string().optional(),
     definitionName: z.string().optional(),
-    expectedType: z.string().min(1).optional(),
+    definitionTags: boundedRecord(z.string(), z.string()).optional(),
+    expectedType: z.union([
+      z.string().min(1),
+      z.array(z.string().min(1)).min(1).max(50),
+    ]).optional(),
     skipAllReports: z.boolean().optional(),
     skipReportNames: z.array(z.string()).optional(),
     skipReportLabels: z.array(z.string()).optional(),
@@ -458,11 +518,13 @@ const DataGetRequestSchema = z.object({
   id: z.string().min(1).max(256),
   payload: z.object({
     modelIdOrName: z.string().optional(),
+    modelType: z.string().min(1).max(256).optional(),
     dataName: z.string().optional(),
     workflowName: z.string().optional(),
     runId: z.string().optional(),
     version: z.number().optional(),
     includeContent: z.boolean().optional(),
+    inParts: z.boolean().optional(),
   }),
 });
 
@@ -478,6 +540,7 @@ const DataQueryRequestSchema = z.object({
       direction: z.enum(["asc", "desc"]),
     }).optional(),
     cursor: z.string().max(MAX_QUERY_CURSOR_LENGTH).optional(),
+    inParts: z.boolean().optional(),
   }),
 });
 
@@ -486,6 +549,7 @@ const DataListRequestSchema = z.object({
   id: z.string().min(1).max(256),
   payload: z.object({
     modelIdOrName: z.string().optional(),
+    modelType: z.string().min(1).max(256).optional(),
     workflowName: z.string().optional(),
     runId: z.string().optional(),
     typeFilter: z.string().optional(),
@@ -513,11 +577,22 @@ const DataSearchRequestSchema = z.object({
   }).optional(),
 });
 
+const ModelLifecycleHistoryRequestSchema = z.object({
+  type: z.literal("model.lifecycle.history"),
+  id: z.string().min(1).max(256),
+  payload: z.object({
+    modelIdOrName: z.string(),
+    limit: z.number().int().min(1).max(500).optional(),
+    before: z.number().int().min(1).optional(),
+  }),
+});
+
 const DataVersionsRequestSchema = z.object({
   type: z.literal("data.versions"),
   id: z.string().min(1).max(256),
   payload: z.object({
     modelIdOrName: z.string(),
+    modelType: z.string().min(1).max(256).optional(),
     dataName: z.string(),
   }),
 });
@@ -527,8 +602,10 @@ const DataDeleteRequestSchema = z.object({
   id: z.string().min(1).max(256),
   payload: z.object({
     modelIdOrName: z.string(),
+    modelType: z.string().min(1).max(256).optional(),
     dataName: z.string(),
     version: z.number().optional(),
+    force: z.boolean().optional(),
   }),
 });
 
@@ -537,6 +614,7 @@ const DataRenameRequestSchema = z.object({
   id: z.string().min(1).max(256),
   payload: z.object({
     modelIdOrName: z.string(),
+    modelType: z.string().min(1).max(256).optional(),
     oldName: z.string(),
     newName: z.string(),
   }),
@@ -546,8 +624,11 @@ const ModelSearchRequestSchema = z.object({
   type: z.literal("model.search"),
   id: z.string().min(1).max(256),
   payload: z.object({
-    query: z.string().optional(),
+    // matching costs behaviors x terms x fields, so the term count is bounded here
+    query: z.string().max(1024).optional(),
     includeInternal: z.boolean().optional(),
+    state: z.array(z.string().min(1).max(256)).min(1).max(32).optional(),
+    adopt: z.boolean().optional(),
   }).optional(),
 });
 
@@ -564,9 +645,11 @@ const WorkflowSearchRequestSchema = z.object({
   type: z.literal("workflow.search"),
   id: z.string().min(1).max(256),
   payload: z.object({
-    query: z.string().optional(),
+    // matching costs workflows times terms, and any reader may send it
+    query: z.string().max(1024).optional(),
     limit: z.number().int().positive().max(10_000).optional(),
     offset: z.number().int().nonnegative().optional(),
+    hasGuidance: z.boolean().optional(),
   }).optional(),
 });
 
@@ -629,10 +712,12 @@ const AuditQueryRequestSchema = z.object({
     principal: z.string().optional(),
     category: z.string().optional(),
     action: z.string().optional(),
+    actions: z.array(z.string().min(1).max(128)).min(1).max(32).optional(),
     outcome: z.string().optional(),
     resource: z.string().optional(),
     limit: z.number().int().min(1).max(1000).optional(),
     cursor: z.string().optional(),
+    newest: z.boolean().optional(),
   }),
 });
 
@@ -782,6 +867,8 @@ const ModelGetRequestSchema = z.object({
   id: z.string().min(1).max(256),
   payload: z.object({
     modelIdOrName: z.string(),
+    withDefinition: z.boolean().optional(),
+    withLifecycleGraph: z.boolean().optional(),
   }),
 });
 
@@ -792,6 +879,7 @@ const ModelCreateRequestSchema = z.object({
     typeArg: z.string(),
     name: z.string().optional(),
     globalArguments: z.record(z.string(), z.unknown()).optional(),
+    tags: boundedRecord(z.string(), z.string()).optional(),
   }),
 });
 
@@ -801,6 +889,15 @@ const ModelDeleteRequestSchema = z.object({
   payload: z.object({
     modelIdOrName: z.string(),
     force: z.boolean().optional(),
+  }),
+});
+
+const ModelLifecycleSetRequestSchema = z.object({
+  type: z.literal("model.lifecycle.set"),
+  id: z.string().min(1).max(256),
+  payload: z.object({
+    modelIdOrName: z.string(),
+    state: z.string().min(1),
   }),
 });
 
@@ -820,6 +917,7 @@ const ModelOutputDataRequestSchema = z.object({
     name: z.string().optional(),
     field: z.string().optional(),
     version: z.number().optional(),
+    inParts: z.boolean().optional(),
   }),
 });
 
@@ -841,6 +939,24 @@ const ModelOutputSearchRequestSchema = z.object({
     since: z.string().optional(),
     until: z.string().optional(),
     limit: z.number().int().nonnegative().optional(),
+  }).optional(),
+});
+
+const ExecutionSearchRequestSchema = z.object({
+  type: z.literal("execution.search"),
+  id: z.string().min(1).max(256),
+  payload: z.object({
+    kinds: z.array(z.string().max(64)).max(8).optional(),
+    query: z.string().max(256).optional(),
+    since: z.string().max(64).optional(),
+    until: z.string().max(64).optional(),
+    statuses: z.array(z.string().max(64)).max(32).optional(),
+    workflows: z.array(z.string().max(1024)).max(1_000).optional(),
+    triggerSources: z.array(z.string().max(256)).max(32).optional(),
+    offset: z.number().int().nonnegative().optional(),
+    limit: z.number().int().nonnegative().max(EXECUTION_SEARCH_MAX_LIMIT)
+      .optional(),
+    timeline: z.boolean().optional(),
   }).optional(),
 });
 
@@ -903,6 +1019,8 @@ const WorkflowGetRequestSchema = z.object({
   id: z.string().min(1).max(256),
   payload: z.object({
     workflowIdOrName: z.string(),
+    withDefinition: z.boolean().optional(),
+    withRunRetention: z.boolean().optional(),
   }),
 });
 
@@ -988,6 +1106,7 @@ const WorkflowApproveRequestSchema = z.object({
     jobName: z.string().optional(),
     strictGate: z.boolean().optional(),
     suspendedAt: z.string().max(64).optional(),
+    idempotencyKey: z.string().max(128).optional(),
     reason: z.string().optional(),
     runId: z.string().optional(),
     decidedBy: z.string().max(256).optional(),
@@ -1003,6 +1122,7 @@ const WorkflowRejectRequestSchema = z.object({
     jobName: z.string().optional(),
     strictGate: z.boolean().optional(),
     suspendedAt: z.string().max(64).optional(),
+    idempotencyKey: z.string().max(128).optional(),
     reason: z.string().optional(),
     runId: z.string().optional(),
     decidedBy: z.string().max(256).optional(),
@@ -1028,9 +1148,11 @@ const WorkflowSignalRequestSchema = z.object({
       waitId: z.never().optional(),
       workflow: z.string().min(1).max(SIGNAL_WORKFLOW_MAX_LENGTH),
       key: z.string().min(1).max(SIGNAL_KEY_MAX_LENGTH),
+      scope: z.string().refine(isWaitScope).optional(),
       payload: z.unknown(),
       acceptsPending: z.boolean().optional(),
       acceptsReceipt: z.boolean().optional(),
+      acceptsStarted: z.boolean().optional(),
       idempotencyKey: SignalIdempotencyKeySchema,
     }),
   ], {
@@ -1046,6 +1168,11 @@ const WorkflowSignalRequestSchema = z.object({
             !(typeof issue.input.idempotencyKey === "string" &&
               isIdempotencyKey(issue.input.idempotencyKey))
         ? `must carry an "idempotencyKey" that is ${IDEMPOTENCY_KEY_FORM}, or none`
+        : typeof issue.input === "object" && issue.input !== null &&
+            "scope" in issue.input &&
+            !(typeof issue.input.scope === "string" &&
+              isWaitScope(issue.input.scope))
+        ? `must carry a "scope" that is ${WAIT_SCOPE_FORM}, or none`
         : `must name the wait with a "waitId" that is a UUID, or with a "workflow" of at most ${SIGNAL_WORKFLOW_MAX_LENGTH} characters and a "key" of at most ${SIGNAL_KEY_MAX_LENGTH}`,
   }),
 });
@@ -1067,6 +1194,17 @@ const WorkflowCancelRequestSchema = z.object({
     runId: z.string().min(1).max(256),
     workflowIdOrName: z.string().optional(),
     reason: z.string().max(MAX_CANCEL_REASON_LENGTH).optional(),
+  }),
+});
+
+const WorkflowRecoverRequestSchema = z.object({
+  type: z.literal("workflow.recover"),
+  id: z.string().min(1).max(256),
+  payload: z.object({
+    workflowIdOrName: z.string(),
+    runId: z.string().optional(),
+    acknowledgeUnknown: z.boolean().optional(),
+    assessOnly: z.boolean().optional(),
   }),
 });
 
@@ -1134,6 +1272,25 @@ const VaultAnnotateRequestSchema = z.object({
     removeLabels: z.array(z.string()).optional(),
     clear: z.boolean().optional(),
   }),
+});
+
+const FileReadRequestSchema = z.object({
+  type: z.literal("file.read"),
+  id: z.string().min(1).max(256),
+  payload: z.object({
+    path: z.string().min(1).max(FILE_PATH_MAX_LENGTH),
+    encoding: z.enum(["text", "bytes"]).optional(),
+    ifDigest: z.string().min(1).max(128).optional(),
+  }),
+});
+
+const FileListRequestSchema = z.object({
+  type: z.literal("file.list"),
+  id: z.string().min(1).max(256),
+  payload: z.object({
+    patterns: z.array(z.string().min(1).max(FILE_PATTERN_MAX_LENGTH))
+      .min(1).max(FILES_MAX_PATTERNS).optional(),
+  }).optional(),
 });
 
 const WorkerListRequestSchema = z.object({
@@ -1224,6 +1381,20 @@ const WorkspaceSignInRequestSchema = z.object({
   payload: WorkspaceNamePayloadSchema,
 });
 
+const WorkspaceLogRequestSchema = z.object({
+  type: z.literal("workspace.log"),
+  id: z.string().min(1).max(256),
+  payload: WorkspaceNamePayloadSchema.extend({
+    lines: z.number().int().min(1).max(MAX_LOG_LINES).optional(),
+    follow: z.boolean().optional(),
+  }),
+});
+
+const HostGetRequestSchema = z.object({
+  type: z.literal("host.get"),
+  id: z.string().min(1).max(256),
+});
+
 const DatastoreStatusRequestSchema = z.object({
   type: z.literal("datastore.status"),
   id: z.string().min(1).max(256),
@@ -1253,6 +1424,20 @@ const DatastoreClaimRequestSchema = z.object({
 const DatastoreReleaseRequestSchema = z.object({
   type: z.literal("datastore.release"),
   id: z.string().min(1).max(256),
+});
+
+const DatastoreHistoryCompactRequestSchema = z.object({
+  type: z.literal("datastore.history.compact"),
+  id: z.string().min(1).max(256),
+});
+
+const DatastoreLogRequestSchema = z.object({
+  type: z.literal("datastore.log"),
+  id: z.string().min(1).max(256),
+  payload: z.object({
+    since: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+    limit: z.number().int().min(1).max(DATASTORE_LOG_MAX_LIMIT).optional(),
+  }).optional(),
 });
 
 const VaultMigrateRequestSchema = z.object({
@@ -1520,6 +1705,7 @@ const WorkflowTriggerSetRequestSchema = z.object({
   payload: z.object({
     workflowName: z.string().min(1),
     schedule: z.string().min(1),
+    timezone: ScheduleTimeZoneSchema.optional(),
     inputs: z.record(z.string(), z.unknown()).optional(),
     catchUp: ScheduleCatchUpSchema.optional(),
   }),
@@ -1629,6 +1815,7 @@ const WorkerTokenCreateRequestSchema = z.object({
       z.literal("unlimited"),
     ])
       .optional(),
+    labels: TokenLabelsSchema.optional(),
   }),
 });
 
@@ -1689,6 +1876,7 @@ const RunGcRequestSchema = z.object({
     // 0 is everything older than now, as `run gc --older-than 0m` is locally
     workflowRunRetentionDays: z.number().nonnegative().optional(),
     outputRetentionDays: z.number().nonnegative().optional(),
+    workflow: z.string().min(1).max(256).optional(),
   }).optional(),
 });
 
@@ -1721,6 +1909,97 @@ const ServerVersionRequestSchema = z.object({
   id: z.string().min(1).max(256),
   payload: z.object({ leader: z.boolean().optional() }).optional(),
 });
+
+// the hub judges a member name and a duration, so its refusal keeps its code
+const FederationNamePayloadSchema = z.object({
+  name: z.string(),
+});
+
+// a name the hub will refuse is audited as a marker no member name can take, never verbatim
+function federationAuditName(name: string): string {
+  return MemberName.problem(name) === undefined ? name : "<invalid>";
+}
+
+const FederationMemberListRequestSchema = z.object({
+  type: z.literal("federation.member.list"),
+  id: z.string().min(1).max(256),
+  payload: z.object({}).optional(),
+});
+
+const FederationMemberGetRequestSchema = z.object({
+  type: z.literal("federation.member.get"),
+  id: z.string().min(1).max(256),
+  payload: FederationNamePayloadSchema,
+});
+
+const FederationMemberRemoveRequestSchema = z.object({
+  type: z.literal("federation.member.remove"),
+  id: z.string().min(1).max(256),
+  payload: FederationNamePayloadSchema,
+});
+
+const FederationTokenCreateRequestSchema = z.object({
+  type: z.literal("federation.token.create"),
+  id: z.string().min(1).max(256),
+  payload: z.object({
+    name: z.string(),
+    durationMs: z.number().optional(),
+  }),
+});
+
+const FederationTokenListRequestSchema = z.object({
+  type: z.literal("federation.token.list"),
+  id: z.string().min(1).max(256),
+  payload: z.object({}).optional(),
+});
+
+const FederationTokenRevokeRequestSchema = z.object({
+  type: z.literal("federation.token.revoke"),
+  id: z.string().min(1).max(256),
+  payload: FederationNamePayloadSchema,
+});
+
+const FederationShareListRequestSchema = z.object({
+  type: z.literal("federation.share.list"),
+  id: z.string().min(1).max(256),
+  payload: z.object({ member: z.string().optional() }).optional(),
+});
+
+const FederationShareGetRequestSchema = z.object({
+  type: z.literal("federation.share.get"),
+  id: z.string().min(1).max(256),
+  payload: z.object({
+    member: z.string(),
+    instance: z.string(),
+    share: z.string().optional(),
+    version: z.number().int().positive().optional(),
+    inParts: z.boolean().optional(),
+  }),
+});
+
+// kept out of ServerRequestSchema: a serve without a hub refuses these exactly
+// as it refuses a type it has never heard of
+const FEDERATION_REQUEST_SCHEMAS = [
+  FederationMemberListRequestSchema,
+  FederationMemberGetRequestSchema,
+  FederationMemberRemoveRequestSchema,
+  FederationTokenCreateRequestSchema,
+  FederationTokenListRequestSchema,
+  FederationTokenRevokeRequestSchema,
+  FederationShareListRequestSchema,
+  FederationShareGetRequestSchema,
+] as const;
+
+const FederationLinkGetRequestSchema = z.object({
+  type: z.literal("federation.link.get"),
+  id: z.string().min(1).max(256),
+  payload: z.object({}).optional(),
+});
+
+// accepted only by a serve that built a federation member, as the hub's are by a hub
+const FEDERATION_MEMBER_REQUEST_SCHEMAS = [
+  FederationLinkGetRequestSchema,
+] as const;
 
 const ServerRequestSchema = z.discriminatedUnion("type", [
   ServerVersionRequestSchema,
@@ -1770,11 +2049,14 @@ const ServerRequestSchema = z.discriminatedUnion("type", [
   ModelGetRequestSchema,
   ModelCreateRequestSchema,
   ModelDeleteRequestSchema,
+  ModelLifecycleSetRequestSchema,
+  ModelLifecycleHistoryRequestSchema,
   ModelOutputGetRequestSchema,
   ModelOutputDataRequestSchema,
   ModelOutputLogsRequestSchema,
   ModelOutputSearchRequestSchema,
   ModelUsageSummaryRequestSchema,
+  ExecutionSearchRequestSchema,
   ModelMethodHistoryGetRequestSchema,
   ModelMethodHistoryLogsRequestSchema,
   ModelMethodHistorySearchRequestSchema,
@@ -1793,6 +2075,7 @@ const ServerRequestSchema = z.discriminatedUnion("type", [
   WorkflowSignalRequestSchema,
   WorkflowWaitsRequestSchema,
   WorkflowCancelRequestSchema,
+  WorkflowRecoverRequestSchema,
   WorkflowResumeRequestSchema,
   VaultDescribeRequestSchema,
   VaultInspectRequestSchema,
@@ -1800,6 +2083,8 @@ const ServerRequestSchema = z.discriminatedUnion("type", [
   VaultSearchRequestSchema,
   VaultAnnotateRequestSchema,
   WorkerListRequestSchema,
+  FileReadRequestSchema,
+  FileListRequestSchema,
   WorkerQueueListRequestSchema,
   WorkerLeaseListRequestSchema,
   WorkerVerifyRequestSchema,
@@ -1811,10 +2096,14 @@ const ServerRequestSchema = z.discriminatedUnion("type", [
   WorkspaceResumeRequestSchema,
   WorkspaceDeleteRequestSchema,
   WorkspaceSignInRequestSchema,
+  WorkspaceLogRequestSchema,
+  HostGetRequestSchema,
   DatastoreStatusRequestSchema,
   DatastoreSetupExtensionRequestSchema,
   DatastoreClaimRequestSchema,
   DatastoreReleaseRequestSchema,
+  DatastoreHistoryCompactRequestSchema,
+  DatastoreLogRequestSchema,
   VaultMigrateRequestSchema,
   ExtensionListRequestSchema,
   ExtensionSearchRequestSchema,
@@ -1873,27 +2162,63 @@ const ServerRequestSchema = z.discriminatedUnion("type", [
   ServeConfigRequestSchema,
 ]);
 
+const HubServerRequestSchema = z.discriminatedUnion("type", [
+  ...ServerRequestSchema.options,
+  ...FEDERATION_REQUEST_SCHEMAS,
+]);
+
+const MemberServerRequestSchema = z.discriminatedUnion("type", [
+  ...ServerRequestSchema.options,
+  ...FEDERATION_MEMBER_REQUEST_SCHEMAS,
+]);
+
+// only for the type below: no serve is both a hub and a member
+const AnyServerRequestSchema = z.discriminatedUnion("type", [
+  ...ServerRequestSchema.options,
+  ...FEDERATION_REQUEST_SCHEMAS,
+  ...FEDERATION_MEMBER_REQUEST_SCHEMAS,
+]);
+
+/**
+ * which request schema applies: a serve that built a federation hub also takes
+ * the hub's federation.* requests, and one that built a member the member's
+ */
+export interface ServerRequestScope {
+  readonly federationHub?: boolean;
+  readonly federationMember?: boolean;
+}
+
+function requestSchemaFor(scope: ServerRequestScope) {
+  if (scope.federationHub === true) return HubServerRequestSchema;
+  if (scope.federationMember === true) return MemberServerRequestSchema;
+  return ServerRequestSchema;
+}
+
 /**
  * zod strips unknown keys, so a ServerRequest payload field missing from its
  * schema never reaches the handler; connection_schema_parity_test.ts compares
  * this type against ServerRequest
  */
-export type ValidatedServerRequest = z.infer<typeof ServerRequestSchema>;
+export type ValidatedServerRequest = z.infer<typeof AnyServerRequestSchema>;
 
-export function serverRequestSchemas(): readonly z.ZodType[] {
-  return ServerRequestSchema.options;
+export function serverRequestSchemas(
+  scope: ServerRequestScope = {},
+): readonly z.ZodType[] {
+  return requestSchemaFor(scope).options;
 }
 
 /**
  * used by the serve id-deny conformance test to find every request that names a
  * resource, so a new one cannot ship without authorization coverage
  */
-export function serverRequestPayloadFields(): ReadonlyMap<
+export function serverRequestPayloadFields(
+  scope: ServerRequestScope = {},
+): ReadonlyMap<
   string,
   readonly string[]
 > {
   const fields = new Map<string, readonly string[]>();
-  for (const option of ServerRequestSchema.options) {
+  for (const option of requestSchemaFor(scope).options) {
     const shape = (option as z.ZodObject).shape;
     const type = (shape.type as z.ZodLiteral<string>).value;
     let payload: unknown = shape.payload;
@@ -1912,8 +2237,9 @@ export function serverRequestPayloadFields(): ReadonlyMap<
  */
 export function validateServerRequest(
   data: unknown,
+  scope: ServerRequestScope = {},
 ): ServerRequest | string {
-  const result = parseUntrusted(ServerRequestSchema, data);
+  const result = parseUntrusted(requestSchemaFor(scope), data);
   if (result.success) {
     return result.data as ServerRequest;
   }
@@ -1974,8 +2300,13 @@ export function handleConnection(
     forwardedPrefix,
   );
 
+  // read now: the binding is gone by the time the close event runs teardown
+  const binding = getConnectionToken(socket);
+  const delegated = getConnectionDelegation(socket) !== undefined;
   const sessionTimeout = principal
     ? setTimeout(() => {
+      // a worker's token is revalidated for as long as its socket is open
+      if (workerAttachment?.enrolled && binding && !delegated) return;
       closeSession(
         socket,
         4002,
@@ -1991,6 +2322,7 @@ export function handleConnection(
     subscriptionTimers,
     sessionTimeout,
     workerAttachment,
+    holdAuthority: holdAuthorityOf(socket, principal, binding, delegated),
   });
   // A server-initiated close stops the session's work at once, instead of
   // when the peer completes the close handshake (which it may never do).
@@ -2043,7 +2375,7 @@ export function handleConnection(
     );
   };
 
-  socket.onclose = teardown;
+  socket.onclose = () => teardown(true);
 
   socket.onerror = (event) => {
     logger.warn("WebSocket error: {error}", {
@@ -2058,7 +2390,27 @@ export interface ConnectionTeardownState {
   readonly activeSubscriptions: Set<string>;
   readonly subscriptionTimers: Map<string, ReturnType<typeof setInterval>>;
   readonly sessionTimeout: ReturnType<typeof setTimeout> | null;
-  readonly workerAttachment?: { closed(): void };
+  readonly workerAttachment?: Pick<WorkerAttachment, "closed">;
+  readonly holdAuthority?: HoldAuthority;
+}
+
+/**
+ * absent when nothing would end the hold for the credential: a delegated token,
+ * or a principal with no token bound
+ */
+export function holdAuthorityOf(
+  socket: WebSocket,
+  principal: Principal | null,
+  binding: TokenSessionBinding | undefined,
+  delegated: boolean,
+): HoldAuthority | undefined {
+  if (principal === null) return () => () => {};
+  if (binding === undefined || delegated) return undefined;
+  return (abandon) =>
+    registerHeldSession(
+      { ...binding, client: getConnectionClient(socket) },
+      { sourceIp: getConnectionSourceIp(socket), close: () => abandon() },
+    );
 }
 
 /**
@@ -2067,13 +2419,15 @@ export interface ConnectionTeardownState {
  */
 export function createConnectionTeardown(
   state: ConnectionTeardownState,
-): () => void {
+): ConnectionTeardown {
   let done = false;
-  return () => {
+  return (resumable = false) => {
     if (done) return;
     done = true;
     if (state.sessionTimeout) clearTimeout(state.sessionTimeout);
-    state.workerAttachment?.closed();
+    state.workerAttachment?.closed(
+      resumable ? state.holdAuthority : undefined,
+    );
     for (const controller of state.activeRequests.values()) {
       controller.abort();
     }
@@ -2110,7 +2464,10 @@ export function handleMessage(
 
   const requestId = extractRequestId(parsed);
 
-  const validated = validateServerRequest(parsed);
+  const validated = validateServerRequest(parsed, {
+    federationHub: ctx.federationHub !== undefined,
+    federationMember: ctx.federationMember !== undefined,
+  });
   if (typeof validated === "string") {
     sendError(socket, requestId, "invalid_request", validated);
     return;
@@ -2300,6 +2657,7 @@ export function handleMessage(
     resourceName: string,
     methodName?: string,
   ): AuditedOptions {
+    const agent = getConnectionAgent(socket);
     return {
       emitter: ctx.auditEmitter,
       instanceId: ctx.instanceId ?? "unknown",
@@ -2314,9 +2672,21 @@ export function handleMessage(
       resolvedUserNames: ctx.resolvedUserNames,
       actor: connectionActorIdentity(socket, principal, ctx),
       client: getConnectionClient(socket),
+      ...(agent === undefined ? {} : { agent: actingAgentOf(agent) }),
       socket,
     };
   }
+
+  const notAFederationHub = (): Promise<void> =>
+    Promise.resolve(
+      sendError(
+        socket,
+        request.id,
+        "unsupported_operation",
+        `Operation '${request.type}' is not supported by this server version`,
+      ),
+    );
+  const notAFederationMember = notAFederationHub;
 
   // write requests answer once their commits are replicated; see
   // CONFIRMED_WRITE_REQUESTS
@@ -2347,14 +2717,24 @@ export function handleMessage(
             payload: {
               version: SERVER_VERSION,
               gitSha: SERVER_GIT_SHA,
+              ...(ctx.workspaceName !== undefined
+                ? { workspaceName: ctx.workspaceName }
+                : {}),
               capabilities: [
                 SERVE_CAPABILITY_LITERAL_INPUTS,
                 SERVE_CAPABILITY_RESUME_FROM_JOB,
                 SERVE_CAPABILITY_SCHEDULE_CATCH_UP,
+                SERVE_CAPABILITY_SCHEDULE_TIMEZONE,
                 SERVE_CAPABILITY_HTTP_ACTIONS,
                 SERVE_CAPABILITY_GATE_ATTEMPT,
+                SERVE_CAPABILITY_DECISION_RECEIPTS,
                 SERVE_CAPABILITY_DATA_INPUTS,
                 SERVE_CAPABILITY_DATA_ARGUMENTS,
+                SERVE_CAPABILITY_RUN_GC_WORKFLOW,
+                SERVE_CAPABILITY_SIGNAL_SCOPE,
+                SERVE_CAPABILITY_SIGNAL_START,
+                SERVE_CAPABILITY_DATA_MODEL_TYPE,
+                SERVE_CAPABILITY_DEFINITION_TAGS,
               ],
             },
           }),
@@ -2574,6 +2954,19 @@ export function handleMessage(
         ),
       );
       break;
+    case "model.lifecycle.history":
+      task = audited(
+        handleModelLifecycleHistory(
+          socket,
+          ctx,
+          request.id,
+          request.payload,
+          controller,
+          principal,
+        ),
+        auditOpts("data", "data", request.payload?.modelIdOrName ?? "*"),
+      );
+      break;
     case "data.versions":
       task = audited(
         handleDataVersions(
@@ -2646,16 +3039,18 @@ export function handleMessage(
       );
       break;
     case "workflow.search":
-      task = audited(
-        handleWorkflowSearch(
-          socket,
-          ctx,
-          request.id,
-          controller,
-          principal,
-          request.payload,
-        ),
-        auditOpts("data", "workflow", request.payload?.query ?? "*"),
+      task = traced(() =>
+        audited(
+          handleWorkflowSearch(
+            socket,
+            ctx,
+            request.id,
+            controller,
+            principal,
+            request.payload,
+          ),
+          auditOpts("data", "workflow", request.payload?.query ?? "*"),
+        )
       );
       break;
     case "workflow.approvals":
@@ -2752,17 +3147,27 @@ export function handleMessage(
             });
             return;
           }
-          const queryService = new AuditQueryService(ctx.auditStores[0]);
-          const result = await queryService.query(request.payload);
-          send(socket, {
-            type: "audit.query",
-            id: request.id,
-            payload: {
-              events: result.events as unknown as Record<string, unknown>[],
-              cursor: result.cursor,
-              total: result.total,
-            },
-          });
+          try {
+            const queryService = new AuditQueryService(ctx.auditStores[0]);
+            const result = await queryService.query(request.payload);
+            send(socket, {
+              type: "audit.query",
+              id: request.id,
+              payload: {
+                events: result.events as unknown as Record<string, unknown>[],
+                cursor: result.cursor,
+                total: result.total,
+                ...(result.truncated ? { truncated: true } : {}),
+              },
+            });
+          } catch (error) {
+            sendError(
+              socket,
+              request.id,
+              "audit_query_failed",
+              sanitizeErrorForClient(error),
+            );
+          }
         })(),
         auditOpts("admin", "access", "audit"),
       );
@@ -2796,19 +3201,28 @@ export function handleMessage(
             });
             return;
           }
-          const verifyService = new AuditQueryService(
-            ctx.auditStores[0],
-            ctx.auditEmitter?.hmacKeyRegistry,
-          );
-          const verifyResult = await verifyService.verify(
-            request.payload.since,
-            request.payload.until,
-          );
-          send(socket, {
-            type: "audit.verify",
-            id: request.id,
-            payload: verifyResult,
-          });
+          try {
+            const verifyService = new AuditQueryService(
+              ctx.auditStores[0],
+              ctx.auditEmitter?.hmacKeyRegistry,
+            );
+            const verifyResult = await verifyService.verify(
+              request.payload.since,
+              request.payload.until,
+            );
+            send(socket, {
+              type: "audit.verify",
+              id: request.id,
+              payload: verifyResult,
+            });
+          } catch (error) {
+            sendError(
+              socket,
+              request.id,
+              "audit_verify_failed",
+              sanitizeErrorForClient(error),
+            );
+          }
         })(),
         auditOpts("admin", "access", "audit"),
       );
@@ -2841,83 +3255,92 @@ export function handleMessage(
             });
             return;
           }
-          const exportService = new AuditQueryService(ctx.auditStores[0]);
-          const filters = {
-            since: request.payload.from,
-            until: request.payload.to,
-            principal: request.payload.principal,
-            category: request.payload.category,
-            action: request.payload.action,
-            outcome: request.payload.outcome,
-            resource: request.payload.resource,
-          };
-          const cefOpts = ctx.auditNamespace
-            ? { namespace: ctx.auditNamespace }
-            : undefined;
-          let totalCount = 0;
-          for await (const batch of exportService.queryStream(filters)) {
-            if (batch.length === 0) continue;
-            const sorted = [...batch].sort((a, b) =>
-              a.timestamp.localeCompare(b.timestamp)
-            );
-            totalCount += sorted.length;
-            if (format === "json") {
-              const ndjson = sorted
-                .map((e) => JSON.stringify(e))
-                .join("\n");
-              send(socket, {
-                type: "audit.export",
-                id: request.id,
-                payload: {
-                  data: ndjson,
-                  format,
-                  count: sorted.length,
-                  streaming: true,
-                  done: false,
-                },
-              });
-            } else if (format === "cef") {
-              const lines = sorted.map((e) => formatCefLine(e, cefOpts))
-                .join("\n");
-              send(socket, {
-                type: "audit.export",
-                id: request.id,
-                payload: {
-                  data: lines,
-                  format,
-                  count: sorted.length,
-                  streaming: true,
-                  done: false,
-                },
-              });
-            } else {
-              const csvRows = sorted.map(formatAuditCsvRow);
-              const csvData = totalCount === sorted.length
-                ? [AUDIT_CSV_HEADER, ...csvRows].join("\n")
-                : csvRows.join("\n");
-              send(socket, {
-                type: "audit.export",
-                id: request.id,
-                payload: {
-                  data: csvData,
-                  format,
-                  count: sorted.length,
-                  streaming: true,
-                  done: false,
-                },
-              });
+          try {
+            const exportService = new AuditQueryService(ctx.auditStores[0]);
+            const filters = {
+              since: request.payload.from,
+              until: request.payload.to,
+              principal: request.payload.principal,
+              category: request.payload.category,
+              action: request.payload.action,
+              outcome: request.payload.outcome,
+              resource: request.payload.resource,
+            };
+            const cefOpts = ctx.auditNamespace
+              ? { namespace: ctx.auditNamespace }
+              : undefined;
+            let totalCount = 0;
+            for await (const batch of exportService.queryStream(filters)) {
+              if (batch.length === 0) continue;
+              const sorted = [...batch].sort((a, b) =>
+                a.timestamp.localeCompare(b.timestamp)
+              );
+              totalCount += sorted.length;
+              if (format === "json") {
+                const ndjson = sorted
+                  .map((e) => JSON.stringify(e))
+                  .join("\n");
+                send(socket, {
+                  type: "audit.export",
+                  id: request.id,
+                  payload: {
+                    data: ndjson,
+                    format,
+                    count: sorted.length,
+                    streaming: true,
+                    done: false,
+                  },
+                });
+              } else if (format === "cef") {
+                const lines = sorted.map((e) => formatCefLine(e, cefOpts))
+                  .join("\n");
+                send(socket, {
+                  type: "audit.export",
+                  id: request.id,
+                  payload: {
+                    data: lines,
+                    format,
+                    count: sorted.length,
+                    streaming: true,
+                    done: false,
+                  },
+                });
+              } else {
+                const csvRows = sorted.map(formatAuditCsvRow);
+                const csvData = totalCount === sorted.length
+                  ? [AUDIT_CSV_HEADER, ...csvRows].join("\n")
+                  : csvRows.join("\n");
+                send(socket, {
+                  type: "audit.export",
+                  id: request.id,
+                  payload: {
+                    data: csvData,
+                    format,
+                    count: sorted.length,
+                    streaming: true,
+                    done: false,
+                  },
+                });
+              }
             }
+            send(socket, {
+              type: "audit.export",
+              id: request.id,
+              payload: {
+                format,
+                count: totalCount,
+                streaming: true,
+                done: true,
+              },
+            });
+          } catch (error) {
+            sendError(
+              socket,
+              request.id,
+              "audit_export_failed",
+              sanitizeErrorForClient(error),
+            );
           }
-          send(socket, {
-            type: "audit.export",
-            id: request.id,
-            payload: {
-              format,
-              count: totalCount,
-              streaming: true,
-              done: true,
-            },
-          });
         })(),
         auditOpts("admin", "access", "audit"),
       );
@@ -3081,41 +3504,53 @@ export function handleMessage(
             });
             return;
           }
-          const rotationResult = await new Promise<{
-            previousVersion: number;
-            newVersion: number;
-            message: string;
-          }>((resolve, reject) => {
-            hmacRotationLock = hmacRotationLock.then(async () => {
-              const registry = ctx.auditEmitter!.hmacKeyRegistry!;
-              const previousVersion = registry.currentVersion;
-              const rawKey = await generateHmacKeyBytes();
-              const newVersion = previousVersion + 1;
-              if (ctx.auditVaultService && ctx.auditHmacConfig) {
-                const hex = Array.from(rawKey)
-                  .map((b) => b.toString(16).padStart(2, "0"))
-                  .join("");
-                await ctx.auditVaultService.put(
-                  ctx.auditHmacConfig.vaultName,
-                  `${ctx.auditHmacConfig.keyName}-v${newVersion}`,
-                  hex,
-                );
-              }
-              const cryptoKey = await importHmacKey(rawKey);
-              registry.addVersion(newVersion, cryptoKey);
-              resolve({
-                previousVersion,
-                newVersion,
-                message:
-                  `HMAC key rotated from version ${previousVersion} to ${newVersion}`,
-              });
-            }).catch(reject);
-          });
-          send(socket, {
-            type: "audit.rotate-key",
-            id: request.id,
-            payload: rotationResult,
-          });
+          try {
+            const rotationResult = await new Promise<{
+              previousVersion: number;
+              newVersion: number;
+              message: string;
+            }>((resolve, reject) => {
+              hmacRotationLock = hmacRotationLock.then(async () => {
+                const registry = ctx.auditEmitter!.hmacKeyRegistry!;
+                const previousVersion = registry.currentVersion;
+                const rawKey = await generateHmacKeyBytes();
+                const newVersion = previousVersion + 1;
+                if (ctx.auditVaultService && ctx.auditHmacConfig) {
+                  const hex = Array.from(rawKey)
+                    .map((b) => b.toString(16).padStart(2, "0"))
+                    .join("");
+                  await ctx.auditVaultService.put(
+                    ctx.auditHmacConfig.vaultName,
+                    `${ctx.auditHmacConfig.keyName}-v${newVersion}`,
+                    hex,
+                  );
+                }
+                const cryptoKey = await importHmacKey(rawKey);
+                registry.addVersion(newVersion, cryptoKey);
+                resolve({
+                  previousVersion,
+                  newVersion,
+                  message:
+                    `HMAC key rotated from version ${previousVersion} to ${newVersion}`,
+                });
+              }).catch(reject);
+            });
+            send(socket, {
+              type: "audit.rotate-key",
+              id: request.id,
+              payload: rotationResult,
+            });
+          } catch (error) {
+            logger.error("HMAC key rotation failed: {error}", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+            sendError(
+              socket,
+              request.id,
+              "audit_rotate_key_failed",
+              sanitizeErrorForClient(error),
+            );
+          }
         })(),
         auditOpts("admin", "audit", "hmac-key"),
       );
@@ -3202,24 +3637,33 @@ export function handleMessage(
             });
             return;
           }
-          const reportService = new AuditQueryService(ctx.auditStores[0]);
-          const result = await report.execute(reportService, {
-            from: request.payload.from,
-            to: request.payload.to,
-          });
-          send(socket, {
-            type: "audit.report",
-            id: request.id,
-            payload: {
-              name: result.name,
-              description: result.description,
-              from: result.from,
-              to: result.to,
-              generatedAt: result.generatedAt,
-              markdown: result.markdown,
-              data: result.json,
-            },
-          });
+          try {
+            const reportService = new AuditQueryService(ctx.auditStores[0]);
+            const result = await report.execute(reportService, {
+              from: request.payload.from,
+              to: request.payload.to,
+            });
+            send(socket, {
+              type: "audit.report",
+              id: request.id,
+              payload: {
+                name: result.name,
+                description: result.description,
+                from: result.from,
+                to: result.to,
+                generatedAt: result.generatedAt,
+                markdown: result.markdown,
+                data: result.json,
+              },
+            });
+          } catch (error) {
+            sendError(
+              socket,
+              request.id,
+              "audit_report_failed",
+              sanitizeErrorForClient(error),
+            );
+          }
         })(),
         auditOpts("admin", "audit", "report"),
       );
@@ -3334,6 +3778,22 @@ export function handleMessage(
         auditOpts("admin", "model", request.payload?.modelIdOrName ?? "*"),
       );
       break;
+    case "model.lifecycle.set":
+      // takes the model lock, whose shared sync gate is not reentrant, so it is
+      // never sync-gated here, as model.method.run is not
+      task = audited(
+        confirmed(() =>
+          handleModelLifecycleSet(
+            socket,
+            ctx,
+            request.id,
+            request.payload,
+            principal,
+          )
+        ),
+        auditOpts("admin", "model", request.payload?.modelIdOrName ?? "*"),
+      );
+      break;
     case "model.output.get":
       task = audited(
         handleModelOutputGet(
@@ -3389,6 +3849,21 @@ export function handleMessage(
             request.payload,
           ),
           auditOpts("data", "model", request.payload?.query ?? "*"),
+        )
+      );
+      break;
+    case "execution.search":
+      task = traced(() =>
+        audited(
+          handleExecutionSearch(
+            socket,
+            ctx,
+            request.id,
+            controller,
+            principal,
+            request.payload,
+          ),
+          auditOpts("data", "execution", request.payload?.query ?? "*"),
         )
       );
       break;
@@ -3710,6 +4185,21 @@ export function handleMessage(
         auditOpts("execution", "workflow", request.payload?.runId ?? "*"),
       );
       break;
+    case "workflow.recover":
+      task = audited(
+        confirmed(() =>
+          withSyncGate(ctx.syncGate, () =>
+            handleWorkflowRecover(
+              socket,
+              ctx,
+              request.id,
+              request.payload,
+              principal,
+            ))
+        ),
+        auditOpts("execution", "workflow", request.payload?.runId ?? "*"),
+      );
+      break;
     case "workflow.resume":
       task = audited(
         confirmed(() =>
@@ -3795,6 +4285,32 @@ export function handleMessage(
             ))
         ),
         auditOpts("secrets", "vault", request.payload?.vaultName ?? "*"),
+      );
+      break;
+    case "file.read":
+      task = audited(
+        handleFileRead(
+          socket,
+          ctx,
+          request.id,
+          controller,
+          principal,
+          request.payload,
+        ),
+        auditOpts("data", "repo-files", request.payload.path),
+      );
+      break;
+    case "file.list":
+      task = audited(
+        handleFileList(
+          socket,
+          ctx,
+          request.id,
+          controller,
+          principal,
+          request.payload,
+        ),
+        auditOpts("data", "repo-files", "*"),
       );
       break;
     case "worker.list":
@@ -3921,6 +4437,42 @@ export function handleMessage(
         auditOpts("auth", "workspace", request.payload.name),
       );
       break;
+    case "workspace.log": {
+      // audited once the tail is answered, not when a follow ends hours later;
+      // a cancel of this id ends the follow
+      let follow: WorkspaceLogFollowRun | undefined;
+      task = audited(
+        handleWorkspaceLog(
+          socket,
+          ctx,
+          request.id,
+          request.payload,
+          principal,
+          controller.signal,
+        ).then((next) => {
+          follow = next;
+        }),
+        auditOpts("admin", "workspace-log", request.payload.name),
+      ).then(async () => {
+        if (follow === undefined) return;
+        try {
+          await follow.run();
+        } finally {
+          // the request was audited at its tail, so the follow's end must not mark a later one
+          clearRequestErrored(socket, request.id);
+        }
+      }, (error: unknown) => {
+        follow?.drop();
+        throw error;
+      });
+      break;
+    }
+    case "host.get":
+      task = audited(
+        handleHostGet(socket, ctx, request.id),
+        auditOpts("admin", "server", "*"),
+      );
+      break;
     case "datastore.status":
       task = audited(
         handleDatastoreStatus(
@@ -3974,6 +4526,33 @@ export function handleMessage(
           principal,
         ),
         auditOpts("admin", "datastore", "*"),
+      );
+      break;
+    // a read: not confirmed nor sync-gated
+    case "datastore.log":
+      task = audited(
+        handleDatastoreLog(
+          socket,
+          ctx,
+          request.id,
+          request.payload,
+          principal,
+        ),
+        auditOpts("admin", "datastore", "log"),
+      );
+      break;
+    // not confirmed nor sync-gated: a fold changes no record, and its batches
+    // commit under the writer fence; only the maintenance timer orders it
+    case "datastore.history.compact":
+      task = audited(
+        handleDatastoreHistoryCompact(
+          socket,
+          ctx,
+          request.id,
+          controller,
+          principal,
+        ),
+        auditOpts("admin", "datastore", "history"),
       );
       break;
     case "vault.migrate":
@@ -4399,16 +4978,16 @@ export function handleMessage(
       break;
     case "workflow.delete":
       task = audited(
+        // the handler takes the sync gate per batch of runs
         confirmed(() =>
-          withSyncGate(ctx.syncGate, () =>
-            handleWorkflowDelete(
-              socket,
-              ctx,
-              request.id,
-              request.payload,
-              controller,
-              principal,
-            ))
+          handleWorkflowDelete(
+            socket,
+            ctx,
+            request.id,
+            request.payload,
+            controller,
+            principal,
+          )
         ),
         auditOpts(
           "admin",
@@ -4817,6 +5396,126 @@ export function handleMessage(
         auditOpts("admin", "server", "*"),
       );
       break;
+    // validation admits this only on a member; the arm checks again
+    case "federation.link.get":
+      task = ctx.federationMember === undefined
+        ? notAFederationMember()
+        : audited(
+          handleFederationLinkGet(socket, ctx, request.id, principal),
+          auditOpts("admin", "federation", "*"),
+        );
+      break;
+    // validation admits these only on a hub; the arms check again
+    case "federation.member.list":
+      task = ctx.federationHub === undefined ? notAFederationHub() : audited(
+        handleFederationMemberList(socket, ctx, request.id, principal),
+        auditOpts("admin", "federation", "*"),
+      );
+      break;
+    case "federation.member.get":
+      task = ctx.federationHub === undefined ? notAFederationHub() : audited(
+        handleFederationMemberGet(
+          socket,
+          ctx,
+          request.id,
+          request.payload,
+          principal,
+        ),
+        auditOpts(
+          "admin",
+          "federation",
+          federationAuditName(request.payload.name),
+        ),
+      );
+      break;
+    case "federation.member.remove":
+      task = ctx.federationHub === undefined ? notAFederationHub() : audited(
+        confirmed(() =>
+          withSyncGate(ctx.syncGate, () =>
+            handleFederationMemberRemove(
+              socket,
+              ctx,
+              request.id,
+              request.payload,
+              principal,
+            ))
+        ),
+        auditOpts(
+          "admin",
+          "federation",
+          federationAuditName(request.payload.name),
+        ),
+      );
+      break;
+    case "federation.token.create":
+      task = ctx.federationHub === undefined ? notAFederationHub() : audited(
+        handleFederationTokenCreate(
+          socket,
+          ctx,
+          request.id,
+          request.payload,
+          principal,
+        ),
+        auditOpts(
+          "admin",
+          "federation",
+          federationAuditName(request.payload.name),
+        ),
+      );
+      break;
+    case "federation.token.list":
+      task = ctx.federationHub === undefined ? notAFederationHub() : audited(
+        handleFederationTokenList(socket, ctx, request.id, principal),
+        auditOpts("admin", "federation", "*"),
+      );
+      break;
+    case "federation.share.list":
+      task = ctx.federationHub === undefined ? notAFederationHub() : audited(
+        handleFederationShareList(
+          socket,
+          ctx,
+          request.id,
+          request.payload,
+          principal,
+        ),
+        auditOpts(
+          "admin",
+          "federation",
+          request.payload?.member === undefined
+            ? "*"
+            : federationAuditName(request.payload.member),
+        ),
+      );
+      break;
+    // audited as the data read; the handler names the share once it resolves one
+    case "federation.share.get":
+      task = ctx.federationHub === undefined ? notAFederationHub() : audited(
+        handleFederationShareGet(
+          socket,
+          ctx,
+          request.id,
+          request.payload,
+          principal,
+        ),
+        auditOpts("data", "data", federationAuditName(request.payload.member)),
+      );
+      break;
+    case "federation.token.revoke":
+      task = ctx.federationHub === undefined ? notAFederationHub() : audited(
+        handleFederationTokenRevoke(
+          socket,
+          ctx,
+          request.id,
+          request.payload,
+          principal,
+        ),
+        auditOpts(
+          "admin",
+          "federation",
+          federationAuditName(request.payload.name),
+        ),
+      );
+      break;
     default: {
       const unhandled = request as { id: string; type: string };
       task = Promise.resolve(
@@ -5073,6 +5772,15 @@ async function answerParkedAttach(
   return true;
 }
 
+function isRunOf(
+  run: ActiveRun,
+  principal: Principal | null,
+): boolean {
+  if (principal === null) return false;
+  const caller = principalToString(principal);
+  return run.principalId === caller || run.startedBy === caller;
+}
+
 async function handleRunAttach(
   socket: WebSocket,
   ctx: ConnectionContext,
@@ -5178,6 +5886,19 @@ async function handleRunAttach(
       ctx,
       "run_attach_failed",
     )
+  ) return;
+  // a workflow run is readable as its logs are once it ends; a method run's
+  // events also carry what it returned to its caller alone
+  if (
+    !isRunOf(run, principal) &&
+    !authorizeOrReject(
+      socket,
+      requestId,
+      principal,
+      run.kind === "method-run" ? "admin" : "read",
+      resolution.resource,
+      ctx,
+    ).allowed
   ) return;
 
   send(socket, {

@@ -22,8 +22,9 @@ Swamp has three CEL surfaces:
    factory (`src/infrastructure/cel/cel_evaluator.ts`). It also registers
    `literal(string): string`, which returns its argument unchanged, for
    passing another service's template text through (see
-   [Other Services' Template Syntax](#other-services-template-syntax)). The
-   extension baseline does not have it.
+   [Other Services' Template Syntax](#other-services-template-syntax)). It
+   also registers the clock, `now()` and `timestamp.format()` (see
+   [Clock](#clock)). The extension baseline has neither.
 2. **Extension-author-facing**: `createExtensionCelEnvironment()` is the same
    factory without the swamp-internal namespace types. `MethodContext` exposes
    it as `ctx.createCelEnvironment()`, so extension methods can evaluate
@@ -45,7 +46,8 @@ Swamp has three CEL surfaces:
    (resource fields, principal context). The variable list lives in
    `src/domain/access/condition_fields.ts`, shared with the runtime evaluator
    in `policy_snapshot_loader.ts`; how a condition on a field a resource does
-   not carry is decided is in `design/enablers/access-control.md`.
+   not carry is decided is in `design/enablers/access-control.md`. There is
+   no clock either, so a decision never depends on when it is made.
 
 All three share the arithmetic overloads from `registerArithmeticOverloads()`
 (bigint/double mixes), so arithmetic evaluates the same on every surface. They
@@ -57,6 +59,56 @@ JSON mapping): `int` and `uint` become numbers within the safe-integer range
 (bigint beyond it), a timestamp its ISO 8601 string, a duration its CEL string
 (`90s`, `-1.5s`), bytes a base64 string, and an optional its value or null — at
 any depth in a list or map.
+
+## Clock
+
+Workflow and behavior-definition expressions can read the current time
+(`src/domain/expressions/cel_clock.ts`):
+
+- `now()` returns a timestamp. Used bare, it renders as its ISO 8601 / RFC 3339
+  string, the form most APIs take for a `since` argument.
+- An offset is cel-js timestamp arithmetic: `now() - duration('72h')`. A
+  duration string has no day unit, so three days is `72h`. The getters
+  (`getFullYear()`, `getHours(tz)` and the rest) work on any timestamp.
+- `timestamp.format(layout)` and `timestamp.format(layout, tz)` format a
+  timestamp with a strict strftime subset: `%Y %m %d %H %M %S %L`
+  (milliseconds) `%j %a %b %z %F` (`%Y-%m-%d`) `%T` (`%H:%M:%S`) and `%%`.
+  Other text is copied as written. An unsupported directive or a lone
+  trailing `%` fails the evaluation and names it, rather than printing a value
+  nobody asked for. The zone defaults to UTC. A zone argument is an IANA name
+  or a fixed offset such as `+05:30`, the forms the cel-js getters accept, and
+  an unknown zone fails naming it. `%z` is the zone's offset at that instant,
+  with seconds for historical offsets that have them.
+
+  strftime is used rather than Go's reference layout (`2006-01-02`, Sprig and
+  Argo) or LDML tokens (`yyyy-MM-dd`). It is the layout the shell `date`
+  command, Ansible, Jinja and Python use, and it has no trap like LDML's
+  `YYYY`/`DD` (week-year and day-of-year), which reads right for most of a
+  year.
+
+A clock read is a **runtime expression**, like `vault` and `env`
+(`containsClockExpression`): any expression with a free `now()` call. Workflow
+evaluation, the definition pass and the persisted evaluated caches keep it as
+raw `${{ }}`, and it is evaluated when the step or method runs. So
+`swamp workflow evaluate` shows it unresolved, and a `--last-evaluated` replay
+reads the clock again instead of the time the cache was written. Guards and
+assert predicates already evaluate at step time. `swamp workflow evaluate`
+expands a `forEach` itself, so it leaves one whose `in` reads the clock
+unexpanded, to expand when the step runs. A scheduled fire resolves a clock
+read in `trigger.inputs` at fire time (see `design/primitives/workflows.md`,
+Trigger Inputs).
+
+Each evaluation reads its own instant, so two steps of one run can straddle a
+date boundary. `run.startedAt` is the run's fixed instant:
+`timestamp(run.startedAt).format('%F')` agrees across every step of a run.
+
+The clock is absent from grant conditions (above), `swamp data query`
+predicates and workflow-run filters. Those decide over stored records, and a
+result that depended on when it was asked could not be reproduced.
+
+A sensitive field still treats a clock expression as a constant: a layout
+copies its text, so `now().format('hunter2')` would store a cleartext secret,
+and the field refuses it as it refuses `literal('hunter2')`.
 
 ## Behavior Data
 
@@ -573,15 +625,53 @@ inputs:
 Its results have the same `DataRecord[]` shape as the shortcuts and can be
 used the same way.
 
+### data.lifecycleState(modelName)
+
+A behavior's lifecycle state (see [lifecycles](lifecycles.md)):
+
+- the latest `_lifecycle` record's `state`;
+- the lifecycle's `initial` state before the first transition, so a check for
+  the initial state needs no `null` case;
+- `null` when the behavior's type declares no lifecycle, and an evaluation
+  error naming the behavior and its type when that type cannot be loaded (its
+  extension is not installed), since `null` would claim it has none;
+- an evaluation error naming the record when it cannot be read, never a
+  guessed state;
+- the gate's `lifecycle_changed` refusal, as an evaluation error, for a record
+  the gate would refuse: a state the lifecycle no longer has, or a record
+  written by a different lifecycle, so a guard never branches on a state the
+  gate refuses as changed. A lost transition is still the gate's to refuse: the
+  function returns the state before it.
+
+```yaml
+steps:
+  - name: plan
+    guard: ${{ data.lifecycleState('change') != 'draft' }}  # skip once planned
+```
+
+The argument is a definition name in this repository, as for a plain
+`data.latest()` name; an id, a `namespace:` or `*:` name and an unknown name are
+errors. A name that several behaviors share across types resolves to the first
+one found, as the gate and `behavior get` resolve it. Unlike `data.latest()`, it
+finds behaviors made by direct type execution, which carry lifecycles too;
+control-plane behaviors are not found. It reads only when an expression calls
+it, one `_lifecycle` read per call, so building either expression context and
+evaluating expressions that do not call it read nothing more. It is
+asynchronous, like `data.latest`, so the synchronous evaluator (for example
+`forEach.in`) refuses it. Expression analysis treats it as `data.latest`:
+serve's step-target authorization counts `data.lifecycleState('x')` as a read of
+`x`'s data, and it orders a step after the steps that run `x`.
+
 ### Step-output deferral in workflows
 
 All `data.*` functions (`data.latest`, `data.version`, `data.listVersions`,
-`data.findBySpec`, `data.query`, `data.findByTag`) are step-output
-dependencies. In workflow step `task.inputs` and assert step `task.message`,
-they are **deferred** past workflow evaluation and resolve at step execution
-time, after upstream steps have written their data. So step 1 can produce
-ephemeral data that step 2 reads via `data.findBySpec()` or `data.query()`, and
-assert steps can put prior-step data in their failure messages.
+`data.findBySpec`, `data.query`, `data.findByTag`, `data.lifecycleState`) are
+step-output dependencies. In workflow step `task.inputs` and assert step
+`task.message`, they are **deferred** past workflow evaluation and resolve at
+step execution time, after upstream steps have written their data. So step 1 can
+produce ephemeral data that step 2 reads via `data.findBySpec()` or
+`data.query()`, and assert steps can put prior-step data in their failure
+messages.
 
 A guard or assert predicate is a predicate destination: a result
 that holds a secret is refused with `secret_destination_refused` before any
@@ -598,7 +688,9 @@ current data store.
 
 A step's **task target** names what it executes: `task.modelIdOrName`,
 `task.modelName` in the direct-execution form, or `task.workflowIdOrName` on a
-nested workflow step. It defers for either of two independent reasons:
+nested workflow step. A target, and with it the values of `task.definitionTags`
+that are set while the target is created, defers for either of two independent
+reasons:
 
 - **It reads step output.** The data it names does not exist at run start,
   which is also why `task.inputs` defers. A driver step that picks the next
@@ -643,8 +735,16 @@ at run start.
 ## Definition Evaluation
 
 The CLI and workflow paths share one pass over a behavior definition
-(`evaluateDefinitionExpressions`, `src/domain/expressions/`). Vault, `env`, and
-deferred references are left for the runtime pass.
+(`evaluateDefinitionExpressions`, `src/domain/expressions/`). Vault, `env`,
+clock and deferred references are left for the runtime pass.
+
+`env` is the process environment minus `SWAMP_OAUTH_CLIENT_SECRET` and
+`SWAMP_API_KEY`, matched case-insensitively (`buildEnvContext`,
+`src/domain/expressions/model_resolver.ts`), because `env.*` values land in
+persisted model output. Method subprocesses never inherit either, since
+`createSafeMethodEnv` strips every `SWAMP_*` variable a nested swamp does not
+need; extension code runs in-process and can still read the process
+environment.
 
 **Global arguments are evaluated first.** Everything else is then evaluated with
 `self.globalArguments` bound to the result, so a method argument that reads
@@ -667,8 +767,8 @@ the original CEL message and the argument path, rather than handing the method
 `${{ ... }}` text. Global arguments the method reads directly are guarded
 lazily by the Proxy on `context.globalArgs`.
 
-**The runtime pass is scoped to the method being run.** It resolves the `vault`
-and `env` references of the global arguments and of the invoked method's
+**The runtime pass is scoped to the method being run.** It resolves the `vault`,
+`env` and clock references of the global arguments and of the invoked method's
 arguments only (`resolveRuntimeExpressionsInDefinition` with its `methodName`,
 the paths `isDeliveredWithMethod` accepts). Another method's are left as
 authored, and nothing is substituted into them: a reference there is neither
@@ -863,8 +963,11 @@ unresolved field is never replaced by its default, so the Proxy still guards
 it. The check is lenient, so missing fields are not required
 (`parseGlobalArgumentsLeniently` in `src/domain/models/zod_type_coercion.ts`,
 shared with `swamp behavior validate` and direct type execution; `behavior
-validate` still skips the global-argument check entirely when any field holds an
-expression, and direct type execution checks only the static fields). It uses the
+validate` still skips the value check when any field holds an expression, and
+direct type execution checks only the static fields). `behavior validate` alone
+also reports required fields absent from a definition in `models/`
+(`missingRequiredGlobalArgumentIssues`), whether or not other fields hold
+expressions; see `design/primitives/behaviors.md`. It uses the
 schema's `.partial()`. An object schema with refinements refuses `.partial()`
 in zod 4, so its fields are checked one by one. When they all pass and no field
 is unresolved or stripped, the whole schema then runs over the input, so
@@ -1035,7 +1138,12 @@ own, and refuses swamp's (see
 `${{ literal('${{ github.sha }}') }}` reaches the method as `${{ github.sha }}`
 on that run and every later one.
 `${{ literal('${{ inputs.version }}') }}` fails the step with
-`Refusing to persist definition` (swamp-club#3401).
+`Refusing to persist definition` (swamp-club#3401). `swamp workflow validate`
+fails the same text ahead of a run when `literal()` or a constant expression
+(one with no free roots) builds it, splicing those constants as a run does. Text
+whose shape depends on an expression that reads a binding, such as
+`${{ inputs.v + literal('${{') + ' inputs.version }}' }}`, is refused only by
+the run.
 
 Validation treats every swamp root as bound. The runtime binds `run`, `steps`,
 `workflow` and `webhook` only inside a workflow. One definition can run both
@@ -1292,7 +1400,11 @@ of the object at that path are data while the values under them are described on
 their own. A pass that runs after substitution evaluates an expression
 occurrence only if the raw-text rule allows it **and** the occurrence does not
 overlap a data range. Partial overlap counts as data, so text spliced next to
-authored text can never complete an expression across the boundary. Paths spell
+authored text can never complete an expression across the boundary. An opening
+delimiter that straddles a splice boundary is data too, whatever either side's
+standing: one completed by the text beside a splice, such as
+`${{ literal('$') }}{{ inputs.version }}`, or by two adjacent splices, was
+written by neither side (`replaceExpressionsTracked`). Paths spell
 an object key that is not a plain segment (one containing `.`, `[`, `]` or `"`,
 or empty) as `["…"]`, JSON-quoted, exactly as expression extraction reports it,
 so a caller-chosen key can never collide with a nested path or an array index.
@@ -1330,14 +1442,37 @@ Data provenance travels with values the same way. The splicing expression
 decides the provenance of what it splices:
 
 - A direct read of a binding copies that binding's map to the destination
-  offset. A whole-field splice copies it to the destination path.
-- Any other result, such as computed CEL or an object embedded as JSON, follows
-  the read-set rule. An expression occurrence inside it is authored only if its
+  offset. A whole-field splice copies it to the destination path. A lone
+  opening delimiter in the value, one that begins no whole occurrence, is data
+  whatever the binding's standing, so an input defaulting to `${{` cannot join
+  the authored text after it into an expression.
+- A computed result that reads only authored bindings is authored except its
+  opening delimiters: each `${{` is data unless it begins an occurrence whose
   raw text appears in the authored parts of the bindings that expression read.
-  Everything else in the result is data: the text around such an occurrence,
-  every other value, and the own keys of every object holding one; a subtree
-  holding none is data whole. The read set comes from the CEL AST and widens
-  to the whole binding root on dynamic access.
+  Only the delimiter is marked, so the rest of a constant keeps its standing,
+  and a result holding no delimiter is authored whole (`delimiterDataMap`).
+- Any other result, such as computed CEL that reads data, a `literal()` call
+  whose argument holds a whole expression, or an object embedded as JSON,
+  follows the read-set rule. The `literal()` case keeps such text data whole,
+  so the shell model passes `${{ literal('${{ github.sha }}; echo x') }}` as
+  one quoted value rather than pasting the text after the delimiter into the
+  command line. An expression occurrence inside it is
+  authored only if its raw text appears in the authored parts of the bindings
+  that expression read. Everything else in the result is data: the text around
+  such an occurrence, every other value, and the own keys of every object
+  holding one; a subtree holding none is data whole. The read set comes from
+  the CEL AST and widens to the whole binding root on dynamic access.
+
+In both computed cases the expression's own text never vouches, and neither
+does an occurrence `literal()` output contains, so
+`${{ '${{ inputs.version }}' }}`, `${{ literal('${{') }} inputs.version }}` and
+`${{ '$' + '{{ inputs.version }}' }}` all splice expression text that is data
+(swamp-club#3477). Vouching is by raw text over whole binding roots: a constant
+or `literal()` fragment that rebuilds the exact text of an occurrence held in
+an authored part of a root the same expression reads is vouched by that root.
+It admits only text the author wrote there. An evaluated cache replays the maps
+it stored, so `--last-evaluated` on a cache written by an earlier version keeps
+that version's maps until the next evaluation rewrites it.
 
 The model namespace map is built in bulk from its data paths. Each computed
 splice builds a root's map once and reuses it for that splice's authored-text
@@ -1376,9 +1511,10 @@ Authored namespaces are an allow-list:
 
 Every other namespace is data: `data.*`, behavior resources and files, step
 outputs, forEach items, `run.tags`, `workers`, execution errors, and file
-contents. So is expression text a `literal()` call produces: `spliceOrigin`
-marks it data where it lands, even when the workflow also writes the same
-expression as one, so the raw-text rule never vouches for it. Every stored
+contents. So is expression text a constant produces, through `literal()` or a
+plain CEL string: `spliceOrigin` marks its delimiters data where they land, even
+when the workflow also writes the same expression as one, so the raw-text rule
+never vouches for it. Every stored
 definition, from any swamp version, is authored. That is
 sound because direct execution never persists a global argument's expression
 occurrence that lies in a data range as it is, whatever the authored set says:
@@ -1742,7 +1878,10 @@ extension baseline does not carry.
 When loading the YAML, swamp first parses the CEL expressions, then embeds
 their values into the data structure. Evaluated definitions are written to the
 datastore at `definitions-evaluated/` (default `.swamp/definitions-evaluated/`),
-mirroring the `models/` directory. Evaluated workflows go to
+mirroring the `models/` directory. On datastore format 3 the file is named by
+the behavior's id, not its name (see
+[Evaluated copies are kept by id](./datastores.md#evaluated-copies-are-kept-by-id)).
+Evaluated workflows go to
 `workflows-evaluated/` (default `.swamp/workflows-evaluated/`). See
 `SWAMP_SUBDIRS` in `src/infrastructure/persistence/paths.ts`. Both live under
 `.swamp/`, which `swamp repo init` adds to the managed `.gitignore` section

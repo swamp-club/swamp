@@ -38,7 +38,6 @@ import {
   assertThrows,
 } from "@std/assert";
 import {
-  type LegacyStepDelivery,
   type RemoteStepRequest,
   setRemoteOnlyMode,
   setRemoteStepDispatcher,
@@ -46,6 +45,7 @@ import {
   withRemoteOutputs,
 } from "../remote/remote_dispatch.ts";
 import { fromResourceHandle } from "../data/data_record_mapper.ts";
+import { ResourceLoadGuard } from "../data/resource_load_guard.ts";
 import { ENROLLMENT_TOKEN_MODEL_TYPE } from "./worker/enrollment_token_model.ts";
 import { setEnrollmentTokenWriteOrdering } from "./worker/enrollment_token_write_ordering.ts";
 import { createExtensionCelEnvironment } from "../../infrastructure/cel/cel_evaluator.ts";
@@ -76,8 +76,10 @@ import { type DataId, generateDataId } from "../data/data_id.ts";
 import { Data } from "../data/data.ts";
 import { errorPaths, markErrorPaths, UserError } from "../errors.ts";
 import { MALFORMED_TYPE_VERSION_CODE } from "./definition_upgrade_service.ts";
-import { getLogger } from "@logtape/logtape";
+import { configure, getLogger, type LogRecord, reset } from "@logtape/logtape";
 import { createModelOutputId, type ModelOutput } from "./model_output.ts";
+import { setLifecycleState } from "./lifecycle_store.ts";
+import { writeLifecycleIntent } from "./lifecycle_store.ts";
 import { VaultSecretBag } from "../vaults/vault_secret_bag.ts";
 import { SecretBagRegistry } from "../vaults/secret_bag_registry.ts";
 import { VaultService } from "../vaults/vault_service.ts";
@@ -225,13 +227,13 @@ function createMockWriters(): {
       writeLine(_line: string): Promise<void> {
         return Promise.resolve();
       },
-      writeStream(
-        _stream: ReadableStream<Uint8Array>,
+      async writeStream(
+        stream: ReadableStream<Uint8Array>,
       ): Promise<DataHandle> {
-        const content = new Uint8Array();
+        const content = await new Response(stream).bytes();
         const handle = buildHandle(content);
         results.push({ handle, content });
-        return Promise.resolve(handle);
+        return handle;
       },
       getFilePath(): Promise<string> {
         return Promise.resolve("/tmp/mock");
@@ -263,6 +265,8 @@ function createMockDataRepo(): UnifiedDataRepository {
     save: () => Promise.resolve({ version: 1 }),
     append: () => Promise.resolve(),
     stream: async function* () {},
+    streamStored: async function* () {},
+    getStoredContent: () => Promise.resolve(null),
     getContent: () => Promise.resolve(null),
     ensureContentLocal: () => Promise.resolve("current" as const),
     isContentAcceptedSync: () => true,
@@ -271,6 +275,7 @@ function createMockDataRepo(): UnifiedDataRepository {
     nextId: () => generateDataId(),
     getPath: () => "",
     getContentPath: () => "",
+    readablePath: () => Promise.resolve(""),
     collectGarbage: () =>
       Promise.resolve({ versionsRemoved: 0, bytesReclaimed: 0 }),
     allocateVersion: () =>
@@ -285,7 +290,9 @@ function createMockDataRepo(): UnifiedDataRepository {
     findByNameSync: () => null,
     listVersionsSync: () => [],
     getContentSync: () => null,
+    getStoredContentSync: () => null,
     findAllForModelSync: () => [],
+    findSpecLatestForModelSync: () => [],
     findAllGlobalSync: () => [],
     findByTaggedName: () => Promise.resolve([]),
     rename: () => {
@@ -379,6 +386,32 @@ Deno.test("execute with valid definition returns method result", async () => {
   assertEquals(content.message, "Hello, world!");
   assertEquals(typeof content.timestamp, "string");
 });
+
+for (const returned of [undefined, null]) {
+  Deno.test(`execute: a method whose body returns ${returned} succeeds with no data handles`, async () => {
+    const service = new DefaultMethodExecutionService();
+    const definition = Definition.create({
+      name: "test-definition",
+      globalArguments: {},
+      methods: { touch: { arguments: {} } },
+    });
+    let ran = false;
+    const touch: MethodDefinition = {
+      description: "Side effect only",
+      arguments: z.object({}),
+      execute: () => {
+        ran = true;
+        return Promise.resolve(returned as unknown as MethodResult);
+      },
+    };
+
+    const { context } = createTestContext({ methodName: "touch" });
+    const result = await service.execute(definition, touch, context);
+
+    assertEquals(ran, true);
+    assertEquals(result.dataHandles, undefined);
+  });
+}
 
 Deno.test("execute with missing required attribute throws error", async () => {
   const service = new DefaultMethodExecutionService();
@@ -673,6 +706,92 @@ function vaultsWith(...names: string[]): VaultService {
   return vaultService;
 }
 
+const UNREADABLE_CASES: {
+  label: string;
+  fieldVault?: string;
+  vaults: string[];
+  defaultVault?: string;
+  runs: boolean;
+}[] = [
+  { label: "the fallback vault", vaults: ["outputs"], runs: false },
+  {
+    label: "the fallback with the default not loaded",
+    vaults: ["outputs"],
+    defaultVault: "broken",
+    runs: false,
+  },
+  {
+    label: "a named vault that is not loaded",
+    fieldVault: "broken",
+    vaults: ["outputs"],
+    runs: false,
+  },
+  {
+    label: "a named vault, the default loaded and the named one not",
+    fieldVault: "broken",
+    vaults: ["outputs"],
+    defaultVault: "outputs",
+    runs: false,
+  },
+  {
+    label: "a named vault with none loaded",
+    fieldVault: "broken",
+    vaults: [],
+    runs: false,
+  },
+  {
+    label: "a named vault that is loaded",
+    fieldVault: "outputs",
+    vaults: ["outputs"],
+    runs: true,
+  },
+  {
+    label: "the configured default, loaded",
+    vaults: ["other", "outputs"],
+    defaultVault: "outputs",
+    runs: true,
+  },
+];
+
+for (
+  const { label, fieldVault, vaults, defaultVault, runs } of UNREADABLE_CASES
+) {
+  Deno.test(`executeWorkflow: while a vault file is unreadable, a sensitive output for ${label} ${runs ? "runs" : "is refused before running"}`, async () => {
+    let ran = false;
+    const model = sensitiveOutputModel(fieldVault, () => ran = true);
+    const vaultService = new VaultService(undefined, defaultVault);
+    for (const name of vaults) {
+      vaultService.registerVault({ name, type: "mock", config: {} });
+    }
+    vaultService.recordConfigFailure(new Error("bad file"));
+    const { context } = createTestContext({
+      modelType: model.type,
+      vaultService,
+    });
+    const run = () =>
+      new DefaultMethodExecutionService().executeWorkflow(
+        Definition.create({ name: "cred-maker", globalArguments: {} }),
+        model,
+        "create",
+        context,
+      );
+    if (runs) {
+      await run();
+    } else {
+      const error = await assertRejects(run);
+      assertEquals(
+        (error as { code?: string }).code,
+        "vault_config_unreadable",
+      );
+      assertEquals(
+        (error as Error).message.startsWith("No vault was named"),
+        fieldVault === undefined,
+      );
+    }
+    assertEquals(ran, runs);
+  });
+}
+
 function scopeAllowing(
   allowed: string[],
 ): RunVaultAccess {
@@ -684,6 +803,31 @@ function scopeAllowing(
           ? { allowed: true, reason: "granted" }
           : { allowed: false, reason: "no grant allows it" },
     },
+  });
+}
+
+for (const loaded of [["outputs"], []]) {
+  Deno.test(`executeWorkflow: a run that may not use a vault is refused for access, not told its vault is unloaded, with ${loaded.length} loaded`, async () => {
+    const vaultService = vaultsWith(...loaded);
+    vaultService.recordConfigFailure(new Error("bad file"));
+    const model = sensitiveOutputModel("broken", () => {});
+    const { context } = createTestContext({
+      modelType: model.type,
+      vaultService,
+    });
+    const error = await runWithVaultAccess(
+      scopeAllowing([]),
+      () =>
+        assertRejects(() =>
+          new DefaultMethodExecutionService().executeWorkflow(
+            Definition.create({ name: "cred-maker", globalArguments: {} }),
+            model,
+            "create",
+            context,
+          )
+        ),
+    );
+    assertEquals((error as { code?: string }).code, "vault_access_denied");
   });
 }
 
@@ -1583,6 +1727,170 @@ Deno.test("executeWorkflow - delete marker gracefully handles missing active con
   assertEquals(Object.keys(content).length, 2);
 });
 
+Deno.test("executeWorkflow - delete marker of a resource too large to load warns and carries no state, by recorded size before reading or by byte length", async () => {
+  for (const size of [40, undefined]) {
+    const service = new DefaultMethodExecutionService();
+    const existingData = Data.create({
+      name: "my-resource",
+      contentType: "application/json",
+      lifetime: "infinite",
+      garbageCollection: 10,
+      tags: { type: "resource", specName: "my-resource", modelName: "big" },
+      ownerDefinition: {
+        ownerType: "model-method",
+        ownerRef: "test/model:create",
+      },
+      version: 3,
+      size,
+    });
+    const activeContent = new TextEncoder().encode(
+      JSON.stringify({ id: "vol-abc123", pad: "x".repeat(20) }),
+    );
+    let reads = 0;
+    const mockRepo = createMockDataRepoWithData([existingData], {
+      "my-resource": activeContent,
+    });
+    const repo = Object.assign(mockRepo, {
+      loadGuard: new ResourceLoadGuard(
+        {
+          heapLimitBytes: () => 1_000_000,
+          heapUsedBytes: () => 0,
+        },
+        10,
+        20,
+      ),
+      getContent: () => {
+        reads++;
+        return Promise.resolve(activeContent);
+      },
+    });
+    const model: ModelDefinition = {
+      type: ModelType.create("test/delete-too-large"),
+      version: "1",
+      resources: {
+        "my-resource": {
+          description: "A resource",
+          schema: z.object({}),
+          lifetime: "infinite",
+          garbageCollection: 10,
+        },
+      },
+      methods: {
+        delete: {
+          description: "Delete the resource",
+          arguments: z.object({}),
+          execute: () => Promise.resolve({}),
+        },
+      },
+    };
+    const definition = Definition.create({
+      name: "test-definition",
+      globalArguments: {},
+    });
+    const { context } = createTestContext({ modelType: model.type });
+    const warnings: LogRecord[] = [];
+    await configure({
+      sinks: { capture: (record: LogRecord) => warnings.push(record) },
+      loggers: [
+        {
+          category: ["swamp", "data", "resource-size"],
+          lowestLevel: "warning",
+          sinks: ["capture"],
+        },
+        { category: ["logtape", "meta"], lowestLevel: "error", sinks: [] },
+      ],
+      reset: true,
+    });
+    try {
+      await service.executeWorkflow(definition, model, "delete", {
+        ...context,
+        dataRepository: repo,
+      });
+    } finally {
+      await reset();
+    }
+
+    assertEquals(reads, size === undefined ? 1 : 0);
+    assertEquals(mockRepo.savedData.length, 1);
+    const content = JSON.parse(
+      new TextDecoder().decode(mockRepo.savedData[0].content),
+    );
+    assertEquals(Object.keys(content).sort(), ["deletedAt", "deletedByMethod"]);
+    const tooLarge = warnings
+      .map((record) => record.message.map(String).join(""))
+      .filter((message) =>
+        message.includes("does not carry its last known state")
+      );
+    assertEquals(tooLarge, [
+      `The deletion marker of big/my-resource@v3 does not carry its last known state: it is ${
+        size ?? activeContent.length
+      } bytes, too large to load`,
+    ]);
+  }
+});
+
+Deno.test("executeWorkflow - delete marker of a dense resource carries no state, refused on its parsed structure", async () => {
+  const service = new DefaultMethodExecutionService();
+  const existingData = Data.create({
+    name: "my-resource",
+    contentType: "application/json",
+    lifetime: "infinite",
+    garbageCollection: 10,
+    tags: { type: "resource", specName: "my-resource", modelName: "big" },
+    ownerDefinition: {
+      ownerType: "model-method",
+      ownerRef: "test/model:create",
+    },
+    version: 3,
+  });
+  const activeContent = new TextEncoder().encode(
+    JSON.stringify({ items: Array(100).fill("") }),
+  );
+  const mockRepo = createMockDataRepoWithData([existingData], {
+    "my-resource": activeContent,
+  });
+  const repo = Object.assign(mockRepo, {
+    loadGuard: new ResourceLoadGuard(
+      { heapLimitBytes: () => 1000, heapUsedBytes: () => 0 },
+      10,
+    ),
+    getContent: () => Promise.resolve(activeContent),
+  });
+  const model: ModelDefinition = {
+    type: ModelType.create("test/delete-dense"),
+    version: "1",
+    resources: {
+      "my-resource": {
+        description: "A resource",
+        schema: z.object({}),
+        lifetime: "infinite",
+        garbageCollection: 10,
+      },
+    },
+    methods: {
+      delete: {
+        description: "Delete the resource",
+        arguments: z.object({}),
+        execute: () => Promise.resolve({}),
+      },
+    },
+  };
+  const definition = Definition.create({
+    name: "test-definition",
+    globalArguments: {},
+  });
+  const { context } = createTestContext({ modelType: model.type });
+  await service.executeWorkflow(definition, model, "delete", {
+    ...context,
+    dataRepository: repo,
+  });
+  assertEquals(activeContent.length * 3 <= 1000, true);
+  const content = JSON.parse(
+    new TextDecoder().decode(mockRepo.savedData[0].content),
+  );
+  assertEquals(Object.keys(content).sort(), ["deletedAt", "deletedByMethod"]);
+});
+
 Deno.test("executeWorkflow - read after delete throws UserError", async () => {
   const service = new DefaultMethodExecutionService();
 
@@ -2263,6 +2571,40 @@ Deno.test("execute - Proxy throws for an unresolved swamp expression in globalAr
     Error,
     "Unresolved expression in globalArguments.ssh_keys",
   );
+});
+
+Deno.test("execute - an unresolved now() in globalArgs says data content is never evaluated", async () => {
+  const service = new DefaultMethodExecutionService();
+
+  const model: ModelDefinition = {
+    type: ModelType.create("test/unresolved-clock"),
+    version: "1",
+    methods: {
+      run: {
+        description: "Test method",
+        arguments: z.object({}),
+        execute: (_args: Record<string, unknown>, context) => {
+          const _val = context.globalArgs.since;
+          return Promise.resolve({});
+        },
+      },
+    },
+  };
+
+  const definition = Definition.create({
+    name: "test-definition",
+    globalArguments: { since: "${{ now().format('%F') }}" },
+    methods: { run: { arguments: {} } },
+  });
+
+  const { context } = createTestContext({ modelType: model.type });
+  const error = await assertRejects(
+    () => service.execute(definition, model.methods.run, context),
+    Error,
+    "Unresolved expression in globalArguments.since",
+  );
+  assertStringIncludes(error.message, "contains a now() call");
+  assertEquals(error.message.includes("vault configuration"), false);
 });
 
 function unreadTicket(): { unread: RunSensitiveValues; reference: string } {
@@ -4164,6 +4506,45 @@ Deno.test(
 );
 
 Deno.test(
+  "executeWorkflow: a nested record carries the caller's workflow context, its tracker row registered before the record is first saved",
+  async () => {
+    const service = new DefaultMethodExecutionService();
+    const model = createTestModel({});
+    const definition = Definition.create({
+      name: "test-nested-provenance-model",
+      globalArguments: { value: "test" },
+    });
+
+    const { repo, saved } = createMockOutputRepo();
+    const { context } = createTestContext({
+      modelType: model.type,
+      outputRepository: repo,
+      _invocationProvenance: {
+        triggeredBy: "model",
+        parentOutputId: "aaaaaaaa-bbbb-4ccc-9ddd-eeeeeeeeeeee",
+        initiatedBy: "user:alice",
+        workflowId: "wf-1",
+        workflowRunId: "run-1",
+        stepName: "audit",
+      },
+    });
+    const registered: Array<{ id: string; savesBefore: number }> = [];
+    context._registerNestedRun = (id) =>
+      void registered.push({ id, savesBefore: saved.length });
+
+    await service.executeWorkflow(definition, model, "start", context);
+
+    const lastSave = saved[saved.length - 1];
+    assertEquals(lastSave.output.status, "succeeded");
+    assertEquals(registered, [{ id: lastSave.output.id, savesBefore: 0 }]);
+    assertEquals(lastSave.output.provenance.initiatedBy, "user:alice");
+    assertEquals(lastSave.output.provenance.workflowId, "wf-1");
+    assertEquals(lastSave.output.provenance.workflowRunId, "run-1");
+    assertEquals(lastSave.output.provenance.stepName, "audit");
+  },
+);
+
+Deno.test(
   "executeWorkflow: sets _currentOutputId on context before execution",
   async () => {
     const service = new DefaultMethodExecutionService();
@@ -4374,6 +4755,89 @@ Deno.test("executeWorkflow: non-internal model without placement throws in remot
       () => service.executeWorkflow(definition, model, "run", context),
       UserError,
       "remote-only mode",
+    );
+  } finally {
+    setRemoteOnlyMode(false);
+  }
+});
+
+Deno.test("executeWorkflow: in remote-only mode a step whose placement an empty value cleared is refused, naming the field", async () => {
+  const service = new DefaultMethodExecutionService();
+  let executed = false;
+
+  setRemoteOnlyMode(true);
+  try {
+    const model: ModelDefinition = {
+      type: ModelType.create("test/user-model"),
+      version: "1",
+      methods: {
+        run: {
+          description: "User method",
+          arguments: z.object({}),
+          execute: () => {
+            executed = true;
+            return Promise.resolve({});
+          },
+        },
+      },
+    };
+    const definition = Definition.create({
+      name: "test-user-model",
+      globalArguments: {},
+    });
+    const { context } = createTestContext({
+      modelType: model.type,
+      clearedPlacement: ["target", "labels.host"],
+    });
+
+    const error = await assertRejects(
+      () => service.executeWorkflow(definition, model, "run", context),
+      UserError,
+    );
+    assertStringIncludes(
+      error.message,
+      "target, labels.host are empty or resolved to empty, which clears placement",
+    );
+    assertStringIncludes(error.message, "remote-only mode");
+    assertEquals(executed, false);
+  } finally {
+    setRemoteOnlyMode(false);
+  }
+});
+
+Deno.test("executeWorkflow: in remote-only mode one cleared field is named in the singular", async () => {
+  const service = new DefaultMethodExecutionService();
+  setRemoteOnlyMode(true);
+  try {
+    const model: ModelDefinition = {
+      type: ModelType.create("test/user-model"),
+      version: "1",
+      methods: {
+        run: {
+          description: "User method",
+          arguments: z.object({}),
+          execute: () => Promise.resolve({}),
+        },
+      },
+    };
+    const { context } = createTestContext({
+      modelType: model.type,
+      clearedPlacement: ["target"],
+    });
+
+    const error = await assertRejects(
+      () =>
+        service.executeWorkflow(
+          Definition.create({ name: "test-user-model", globalArguments: {} }),
+          model,
+          "run",
+          context,
+        ),
+      UserError,
+    );
+    assertStringIncludes(
+      error.message,
+      "Method 'run' on behavior 'test/user-model' has no placement because target is empty or resolved to empty",
     );
   } finally {
     setRemoteOnlyMode(false);
@@ -4934,16 +5398,12 @@ Deno.test("executeWorkflow - an uncoded UserError a method throws comes back as 
   assertEquals(error instanceof UserError, false);
 });
 
-type CapturedRemoteRequest = RemoteStepRequest & {
-  legacy?: LegacyStepDelivery;
-};
-
 async function captureRemoteRequest(
   secretBag: VaultSecretBag | undefined,
   methodArgs: Record<string, unknown>,
   secretLoader?: SecretLoader,
   globalArguments: Record<string, unknown> = {},
-): Promise<CapturedRemoteRequest> {
+): Promise<RemoteStepRequest> {
   const service = new DefaultMethodExecutionService();
   const model = createTestModel({});
   const definition = Definition.create({
@@ -4951,18 +5411,16 @@ async function captureRemoteRequest(
     globalArguments,
     methods: { start: { arguments: methodArgs } },
   });
-  const captured: CapturedRemoteRequest[] = [];
+  const captured: RemoteStepRequest[] = [];
   setRemoteStepDispatcher({
-    executeRemote: async (request) => {
-      // A version 6 worker is sent the request's own arguments; a version 5
-      // one the frame its legacy delivery builds, as serve asks for it.
-      captured.push({ ...request, legacy: await request.legacyDelivery?.() });
-      return {
+    executeRemote: (request) => {
+      captured.push(request);
+      return Promise.resolve({
         outputs: [],
         logs: [],
         durationMs: 1,
         workerName: "w1",
-      };
+      });
     },
     releaseAffinity: () => {},
   });
@@ -5003,23 +5461,11 @@ Deno.test("executeWorkflow - placed step ships its secret bag and unresolved arg
     dataOrigin: false,
     location: "methods.start.arguments.value",
   }]);
-  // The orchestrator loads the bag for a version 5 worker only, once.
-  assertEquals(reads, ["token"]);
-  const legacy = request.legacy!;
-  assertEquals(legacy.methodArgs.value, "token s3cret-value");
-  assertEquals(legacy.unresolvedMethodArgs?.value, `token ${sentinel}`);
-  assertEquals(legacy.secretBag, [{
-    sentinel,
-    value: "s3cret-value",
-    dataOrigin: false,
-  }]);
-  assertEquals(legacy.secretValues?.includes("s3cret-value"), true);
-  // the reference behind the shipped entry, for serve's allowlist and its load
-  // route
+  assertEquals(reads, []);
   assertEquals(request.secretReferences, [{ vaultName: "v", key: "token" }]);
 });
 
-Deno.test("executeWorkflow - a placed step ships a JSON-value data reference with its mark, delivers the value in the resolved args and its text for redaction (swamp-club#3967)", async () => {
+Deno.test("executeWorkflow: a placed step preserves the JSON-value mark on a data reference", async () => {
   const secretBag = new VaultSecretBag(new SecretBagRegistry());
   const sentinel = secretBag.addDataReference(
     { vaultName: "v", key: "port" },
@@ -5035,17 +5481,7 @@ Deno.test("executeWorkflow - a placed step ships a JSON-value data reference wit
 
   assertEquals(request.methodArgs.counter, sentinel);
   assertEquals(request.referenceBag?.[0].jsonValue, true);
-  const legacy = request.legacy!;
-  assertEquals(legacy.methodArgs.counter, 8080);
-  assertEquals(legacy.methodArgs.value, "p-8080");
-  assertEquals(legacy.unresolvedMethodArgs?.counter, sentinel);
-  assertEquals(legacy.secretBag, [{
-    sentinel,
-    value: "8080",
-    dataOrigin: true,
-    jsonValue: true,
-  }]);
-  assertEquals(legacy.secretValues?.includes("8080"), true);
+  assertEquals(request.methodArgs.value, `p-${sentinel}`);
 });
 
 Deno.test("executeWorkflow - placed step without secrets ships no bag fields", async () => {
@@ -5053,53 +5489,7 @@ Deno.test("executeWorkflow - placed step without secrets ships no bag fields", a
   assertEquals(request.methodArgs.value, "plain");
   assertEquals(request.referenceBag, undefined);
   assertEquals(request.secretReferences, undefined);
-  assertEquals(request.legacy?.methodArgs.value, "plain");
-  assertEquals(request.legacy?.unresolvedMethodArgs, undefined);
-  assertEquals(request.legacy?.secretBag, undefined);
-});
-
-Deno.test("executeWorkflow: a version 5 delivery's resolveSecrets resolves the step's sentinels as its arguments are resolved (swamp-club#4887)", async () => {
-  const secretBag = new VaultSecretBag(new SecretBagRegistry());
-  const token = secretBag.addSecret(
-    { vaultName: "v", key: "token" },
-    "methods.start.arguments.value",
-  );
-  const region = secretBag.addSecret(
-    { vaultName: "v", key: "region" },
-    "globalArguments.value",
-  );
-  const port = secretBag.addDataReference(
-    { vaultName: "v", key: "port" },
-    "data.latest of model 'app' record r1 version 1 (data.latest), field 'port'",
-    true,
-  );
-  const { loader } = mockLoader({
-    token: "s3cret-value",
-    region: "eu-west-1",
-    port: "8080",
-  });
-
-  const request = await captureRemoteRequest(
-    secretBag,
-    { value: `token ${token}`, counter: port },
-    loader,
-    { value: region },
-  );
-
-  const { resolveSecrets } = request.legacy!;
-  assertEquals(
-    resolveSecrets({
-      run: `echo ${token}`,
-      env: { R: region, P: port },
-    }),
-    { run: "echo s3cret-value", env: { R: "eu-west-1", P: 8080 } },
-  );
-});
-
-Deno.test("executeWorkflow: a version 5 delivery for a step holding no secret resolves nothing (swamp-club#4887)", async () => {
-  const request = await captureRemoteRequest(undefined, { value: "plain" });
-  const value = { run: "echo plain" };
-  assertEquals(request.legacy?.resolveSecrets(value) === value, true);
+  assertEquals(request.methodArgs.value, "plain");
 });
 
 Deno.test("executeWorkflow: a placed step retains references found only in global arguments", async () => {
@@ -5121,7 +5511,6 @@ Deno.test("executeWorkflow: a placed step retains references found only in globa
     { value: sentinel },
   );
   assertEquals(request.globalArgs, { value: sentinel });
-  assertEquals(request.legacy?.globalArgs, { value: "global-secret" });
   assertEquals(request.secretReferences, [{ vaultName: "v", key: "token" }]);
 });
 
@@ -5540,16 +5929,7 @@ Deno.test("executeWorkflow - a placed step ships the run's entries its arguments
   // A reference the step's arguments do not carry is never loaded.
   assertEquals(reads, []);
   assertEquals(request.referenceBag?.map((entry) => entry.reference), [REF]);
-  const legacy = request.legacy!;
-  assertEquals(legacy.methodArgs.value, "token early-s3cret");
-  assertEquals(legacy.unresolvedMethodArgs?.value, `token ${early}`);
-  assertEquals(legacy.secretBag, [{
-    sentinel: early,
-    value: "early-s3cret",
-    dataOrigin: true,
-  }]);
-  assertEquals(legacy.secretValues?.includes("early-s3cret"), true);
-  assertEquals(legacy.secretValues?.includes("unrelated-s3cret"), false);
+  assertEquals(request.methodArgs.value, `token ${early}`);
 });
 
 interface Delivered {
@@ -6497,15 +6877,14 @@ Deno.test("executeWorkflow: a placed step calls onArgumentsValidated once its ar
     return Promise.resolve();
   };
   setRemoteStepDispatcher({
-    executeRemote: async (request) => {
-      await request.legacyDelivery?.();
+    executeRemote: () => {
       order.push("dispatched");
-      return {
+      return Promise.resolve({
         outputs: [],
         logs: [],
         durationMs: 1,
         workerName: "w1",
-      };
+      });
     },
     releaseAffinity: () => {},
   });
@@ -7240,7 +7619,7 @@ Deno.test("executeWorkflow: what a transform enclosing a sensitive global argume
   assertEquals(refused.message.includes("HUNTER2-LONG"), false);
 });
 
-Deno.test("executeWorkflow: a placed step ships what a transform enclosing a sensitive global argument delivered among its secret values (swamp-club#3681)", async () => {
+Deno.test("executeWorkflow: only authored sensitive values seed the remote redactor before worker validation", async () => {
   const service = new DefaultMethodExecutionService();
   const model: ModelDefinition = {
     type: ModelType.create("test/remote-delivered-global"),
@@ -7291,10 +7670,6 @@ Deno.test("executeWorkflow: a placed step ships what a transform enclosing a sen
     setRemoteStepDispatcher(null);
   }
   assertEquals(captured.length, 1);
-  const { secretValues } = await captured[0].legacyDelivery!();
-  assertEquals(secretValues?.includes("HUNTER2-LONG"), true);
-  assertEquals(secretValues?.includes("hunter2-long"), true);
-  assertEquals(secretValues?.includes("eu-west-1"), false);
   assertEquals(captured[0].redactorSeeds, ["hunter2-long"]);
 });
 
@@ -7713,7 +8088,6 @@ Deno.test("executeWorkflow: a remote attempt calls onArgumentsValidated once, wh
   let calls = 0;
   setRemoteStepDispatcher({
     executeRemote: async (request) => {
-      await request.legacyDelivery?.();
       await request.onArgumentsValidated?.();
       await request.onArgumentsValidated?.();
       return { outputs: [], logs: [], durationMs: 1, workerName: "w1" };
@@ -8269,5 +8643,1182 @@ Deno.test("executeWorkflow: refuses remote placement of an enrollment token meth
     assertEquals(saved.length, 0, "a refused step leaves no output record");
   } finally {
     setRemoteStepDispatcher(null);
+  }
+});
+
+Deno.test("executeWorkflow: a registered lifecycle type refuses a mutating method with no transition, and writes nothing", async () => {
+  const type = ModelType.create(
+    `@test/lifecycle-pin-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  withMockedEnv(
+    {},
+    () =>
+      modelRegistry.register({
+        ...testEchoModel,
+        type,
+        lifecycle: {
+          states: ["draft", "done"],
+          initial: "draft",
+          final: ["done"],
+          transitions: { finish: { from: ["draft"], to: "done" } },
+        },
+      }),
+  );
+  try {
+    const registered = modelRegistry.get(type)!;
+    const definition = Definition.create({
+      name: "lifecycle-pin",
+      globalArguments: { message: "refused" },
+      methods: { write: { arguments: { message: "refused" } } },
+    });
+    const { context, getResults } = createTestContext({ modelType: type });
+
+    const error = await assertRejects(
+      () =>
+        new DefaultMethodExecutionService().executeWorkflow(
+          definition,
+          registered,
+          "write",
+          context,
+        ),
+      UserError,
+    );
+
+    assertEquals((error as UserError).code, "wrong_state");
+    assertEquals(getResults().length, 0);
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
+const GATE_OWNER = "test/lifecycle-gate";
+
+function lifecycleGateModel(
+  checks: ModelDefinition["checks"] = undefined,
+  bodies: { create?: () => Promise<MethodResult> } = {},
+): ModelDefinition {
+  const noop = () => Promise.resolve({});
+  return {
+    type: ModelType.create(GATE_OWNER),
+    version: "2026.12.12.1",
+    methods: {
+      create: {
+        description: "Create",
+        arguments: z.object({}),
+        execute: bodies.create ?? noop,
+      },
+      delete: {
+        description: "Delete",
+        arguments: z.object({}),
+        execute: noop,
+      },
+      poke: { description: "Poke", arguments: z.object({}), execute: noop },
+      get: {
+        description: "Get",
+        kind: "read",
+        arguments: z.object({}),
+        execute: noop,
+      },
+      list: {
+        description: "List",
+        kind: "list",
+        arguments: z.object({}),
+        execute: noop,
+      },
+    },
+    ...(checks ? { checks } : {}),
+    lifecycle: {
+      states: ["draft", "active", "done"],
+      initial: "draft",
+      final: ["done"],
+      transitions: {
+        create: { from: ["draft"], to: "active" },
+        delete: { from: ["active"], to: "done" },
+      },
+    },
+  };
+}
+
+function lifecycleRecordBytes(
+  state: string,
+  owner = GATE_OWNER,
+): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify({
+    state,
+    previousState: null,
+    method: null,
+    lifecycleOwner: owner,
+    transitionedAt: "2026-12-12T00:00:00.000Z",
+  }));
+}
+
+interface RepoCall {
+  method: string;
+  args: unknown[];
+}
+
+/** records every call, and answers _lifecycle reads from stored() */
+function recordingRepo(
+  stored: () => Uint8Array | null = () => null,
+): { repo: UnifiedDataRepository; calls: RepoCall[] } {
+  const calls: RepoCall[] = [];
+  const base = createMockDataRepo();
+  const repo = new Proxy(base, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => {
+        calls.push({ method: String(prop), args });
+        if (prop === "getContent" && args[2] === "_lifecycle") {
+          return Promise.resolve(stored());
+        }
+        return value.apply(target, args);
+      };
+    },
+  });
+  return { repo, calls };
+}
+
+function gateDefinition(): Definition {
+  return Definition.create({ name: "gated", globalArguments: {} });
+}
+
+function gateRun(
+  methodName: string,
+  stored: () => Uint8Array | null = () => null,
+  overrides: Partial<MethodContext> = {},
+  model = lifecycleGateModel(),
+): { run: Promise<MethodResult>; calls: RepoCall[] } {
+  const { repo, calls } = recordingRepo(stored);
+  const { context } = createTestContext({
+    modelType: model.type,
+    dataRepository: repo,
+    ...overrides,
+  });
+  const run = new DefaultMethodExecutionService().executeWorkflow(
+    gateDefinition(),
+    model,
+    methodName,
+    context,
+  );
+  return { run, calls };
+}
+
+async function refusalOf(run: Promise<MethodResult>): Promise<UserError> {
+  return await assertRejects(() => run, UserError) as UserError;
+}
+
+Deno.test("executeWorkflow: wrong_state for a method with no transition, listing the allowed methods", async () => {
+  const error = await refusalOf(gateRun("poke").run);
+  assertEquals(error.code, "wrong_state");
+  assertStringIncludes(error.message, 'in state "draft"');
+  assertStringIncludes(error.message, 'create (to "active")');
+});
+
+Deno.test("executeWorkflow: wrong_state when from does not hold the current state", async () => {
+  const error = await refusalOf(gateRun("delete").run);
+  assertEquals(error.code, "wrong_state");
+});
+
+Deno.test("executeWorkflow: an allowed method runs from the initial state", async () => {
+  await gateRun("create").run;
+});
+
+Deno.test("executeWorkflow: the recorded state is used over initial", async () => {
+  const active = () => lifecycleRecordBytes("active");
+  await gateRun("delete", active).run;
+  assertEquals(
+    (await refusalOf(gateRun("create", active).run)).code,
+    "wrong_state",
+  );
+});
+
+Deno.test("executeWorkflow: read and list run from a final state, mutating methods do not", async () => {
+  const done = () => lifecycleRecordBytes("done");
+  for (const method of ["get", "list"]) {
+    const { run, calls } = gateRun(method, done);
+    await run;
+    // context.lifecycle needs the state: one record read, nothing else
+    assertEquals(calls.map((c) => [c.method, c.args[2]]), [
+      ["getContent", "_lifecycle"],
+    ]);
+  }
+  const error = await refusalOf(gateRun("create", done).run);
+  assertStringIncludes(error.message, "No method runs from this state.");
+});
+
+Deno.test("executeWorkflow: lifecycle_changed for a changed owner and for an unreadable record", async () => {
+  const stored = [
+    () => lifecycleRecordBytes("draft", "@other/owner"),
+    () => lifecycleRecordBytes("archived"),
+    () => new TextEncoder().encode("not json"),
+    () => new TextEncoder().encode(JSON.stringify({ state: 1 })),
+  ];
+  for (const record of stored) {
+    const error = await refusalOf(gateRun("create", record).run);
+    assertEquals(error.code, "lifecycle_changed");
+  }
+});
+
+Deno.test("executeWorkflow: skip-check flags do not bypass the lifecycle gate", async () => {
+  const model = lifecycleGateModel({
+    refuse: {
+      description: "Refuses everything",
+      labels: ["slow"],
+      execute: () => Promise.resolve({ pass: false, errors: ["check ran"] }),
+    },
+  });
+  // with no flag the refusal is still wrong_state: the gate runs before checks
+  const overrides: Partial<MethodContext>[] = [
+    {},
+    { skipAllChecks: true },
+    { skipCheckNames: ["refuse"] },
+    { skipCheckLabels: ["slow"] },
+  ];
+  for (const override of overrides) {
+    const error = await refusalOf(
+      gateRun("poke", () => null, override, model).run,
+    );
+    assertEquals(error.code, "wrong_state");
+  }
+});
+
+Deno.test("executeWorkflow: a refused remote step is never dispatched", async () => {
+  let dispatched = 0;
+  setRemoteStepDispatcher({
+    executeRemote: () => {
+      dispatched++;
+      return Promise.reject(new Error("must not dispatch"));
+    },
+    releaseAffinity: () => {},
+  });
+  try {
+    const error = await refusalOf(
+      gateRun("poke", () => null, {
+        placement: { labels: { tier: "remote" } },
+      }).run,
+    );
+    assertEquals(error.code, "wrong_state");
+    assertEquals(dispatched, 0);
+  } finally {
+    setRemoteStepDispatcher(null);
+  }
+});
+
+Deno.test("executeWorkflow: a run of a type without a lifecycle makes no lifecycle read", async () => {
+  const { repo, calls } = recordingRepo();
+  const { context } = createTestContext({
+    modelType: TEST_ECHO_MODEL_TYPE,
+    dataRepository: repo,
+  });
+  const definition = Definition.create({
+    name: "echo",
+    globalArguments: { message: "hi" },
+    methods: { write: { arguments: { message: "hi" } } },
+  });
+
+  await new DefaultMethodExecutionService().executeWorkflow(
+    definition,
+    testEchoModel,
+    "write",
+    context,
+  );
+
+  // the echo method's own write; a lifecycle read would add a getContent
+  assertEquals(calls.map((c) => c.method), ["nextId", "save"]);
+});
+
+Deno.test("executeWorkflow: a second run under the caller's lock reads the state the first run left", async () => {
+  let stored: Uint8Array | null = null;
+  const reads: Array<string | null> = [];
+  let releaseFirst!: () => void;
+  const secondQueued = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const model = lifecycleGateModel(undefined, {
+    create: async () => {
+      // the barrier: the second run is queued on the lock before this write
+      await secondQueued;
+      stored = lifecycleRecordBytes("active");
+      return {};
+    },
+  });
+  const { repo } = recordingRepo(() => {
+    reads.push(stored === null ? null : "active");
+    return stored;
+  });
+  const run = () => {
+    const { context } = createTestContext({
+      modelType: model.type,
+      dataRepository: repo,
+    });
+    return new DefaultMethodExecutionService().executeWorkflow(
+      gateDefinition(),
+      model,
+      "create",
+      context,
+    );
+  };
+  let tail: Promise<unknown> = Promise.resolve();
+  const underLock = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = tail.then(fn);
+    tail = next.catch(() => {});
+    return next;
+  };
+
+  const first = underLock(run);
+  const second = underLock(run);
+  releaseFirst();
+
+  await first;
+  assertEquals((await refusalOf(second)).code, "wrong_state");
+  assertEquals(reads, [null, "active"]);
+});
+
+interface StoredWrite {
+  name: string;
+  content: Uint8Array;
+}
+
+function lifecycleStore(options: {
+  failSave?: (name: string) => boolean;
+  failAdvanceLatestMarkers?: boolean;
+} = {}) {
+  const writes: StoredWrite[] = [];
+  const base = createMockDataRepo();
+  const latest = (name: string) =>
+    writes.filter((w) => w.name === name).at(-1)?.content ?? null;
+  const repo: UnifiedDataRepository = {
+    ...base,
+    save: (_type, _modelId, data, content) => {
+      if (options.failSave?.(data.name)) {
+        return Promise.reject(new Error(`save of ${data.name} refused`));
+      }
+      writes.push({ name: data.name, content });
+      return Promise.resolve({ version: writes.length });
+    },
+    getContent: (_type, _modelId, name) => Promise.resolve(latest(name)),
+    advanceLatestMarkers: () =>
+      options.failAdvanceLatestMarkers
+        ? Promise.reject(new Error("latest markers not advanced"))
+        : Promise.resolve(),
+  };
+  const versions = (name: string) =>
+    writes.filter((w) => w.name === name).map((w) =>
+      JSON.parse(new TextDecoder().decode(w.content)) as Record<
+        string,
+        unknown
+      >
+    );
+  return { repo, writes, versions };
+}
+
+function storedRun(
+  repo: UnifiedDataRepository,
+  methodName: string,
+  model: ModelDefinition = lifecycleGateModel(),
+  overrides: Partial<MethodContext> = {},
+  definition: Definition = gateDefinition(),
+): Promise<MethodResult> {
+  const { context } = createTestContext({
+    modelType: model.type,
+    dataRepository: repo,
+    ...overrides,
+  });
+  return new DefaultMethodExecutionService().executeWorkflow(
+    definition,
+    model,
+    methodName,
+    context,
+  );
+}
+
+Deno.test("executeWorkflow: each transition writes one _lifecycle version with its previous state and run", async () => {
+  const { repo, versions } = lifecycleStore();
+  await storedRun(repo, "create");
+  await storedRun(repo, "delete");
+
+  const records = versions("_lifecycle");
+  assertEquals(
+    records.map((r) => [r.previousState, r.state, r.method]),
+    [["draft", "active", "create"], ["active", "done", "delete"]],
+  );
+  assertEquals(records.map((r) => r.lifecycleOwner), [GATE_OWNER, GATE_OWNER]);
+  const intents = versions("_lifecycle_intent");
+  assertEquals(intents.map((i) => i.runId), records.map((r) => r.runId));
+  assertEquals(intents.every((i) => i.settled === false), true);
+});
+
+Deno.test("executeWorkflow: a failing method writes no record and settles its intent", async () => {
+  const { repo, versions } = lifecycleStore();
+  const model = lifecycleGateModel(undefined, {
+    create: () => Promise.reject(new Error("body failed")),
+  });
+  await assertRejects(() => storedRun(repo, "create", model));
+
+  assertEquals(versions("_lifecycle"), []);
+  assertEquals(versions("_lifecycle_intent").map((i) => i.settled), [
+    false,
+    true,
+  ]);
+  await storedRun(repo, "create");
+  assertEquals(versions("_lifecycle").map((r) => r.state), ["active"]);
+});
+
+Deno.test("executeWorkflow: a transition with no to writes nothing, and a same-state to writes a new version", async () => {
+  const model: ModelDefinition = {
+    ...lifecycleGateModel(),
+    lifecycle: {
+      states: ["draft", "active", "done"],
+      initial: "draft",
+      final: ["done"],
+      transitions: {
+        create: { from: ["draft"], to: "active" },
+        poke: { from: "*" },
+        delete: { from: ["active"], to: "active" },
+        list: { from: ["active"], to: "done" },
+      },
+    },
+  };
+  const { repo, writes, versions } = lifecycleStore();
+  await storedRun(repo, "poke", model);
+  assertEquals(writes.length, 0);
+
+  await storedRun(repo, "create", model);
+  await storedRun(repo, "delete", model);
+  assertEquals(
+    versions("_lifecycle").map((r) => [r.previousState, r.state]),
+    [["draft", "active"], ["active", "active"]],
+  );
+});
+
+Deno.test("executeWorkflow: a nested run on the same behavior keeps its transition and the outer run warns", async () => {
+  const warnings: LogRecord[] = [];
+  await configure({
+    sinks: { capture: (record: LogRecord) => warnings.push(record) },
+    loggers: [
+      { category: ["test"], lowestLevel: "warning", sinks: ["capture"] },
+      { category: ["logtape", "meta"], lowestLevel: "error", sinks: [] },
+    ],
+    reset: true,
+  });
+  try {
+    const { repo, versions } = lifecycleStore();
+    const lifecycle = {
+      states: ["draft", "active", "review", "done"],
+      initial: "draft",
+      final: ["done"],
+      transitions: {
+        create: { from: ["draft"], to: "active" },
+        poke: { from: ["draft"], to: "review" },
+        delete: { from: ["active", "review"], to: "done" },
+      },
+    };
+    const behavior = gateDefinition();
+    const inner: ModelDefinition = { ...lifecycleGateModel(), lifecycle };
+    const outer: ModelDefinition = {
+      ...lifecycleGateModel(undefined, {
+        create: async () => {
+          await storedRun(repo, "poke", inner, {}, behavior);
+          return {};
+        },
+      }),
+      lifecycle,
+    };
+
+    await storedRun(repo, "create", outer, {}, behavior);
+
+    assertEquals(versions("_lifecycle").map((r) => r.state), ["review"]);
+    assertEquals(
+      warnings.some((w) => String(w.message.join("")).includes("nested run")),
+      true,
+    );
+  } finally {
+    await reset();
+  }
+});
+
+Deno.test("executeWorkflow: a body that succeeded but whose transition write failed refuses the next run as a lost transition", async () => {
+  let failRecord = true;
+  const { repo, versions } = lifecycleStore({
+    failSave: (name) => failRecord && name === "_lifecycle",
+  });
+
+  const error = await refusalOf(storedRun(repo, "create"));
+  assertEquals(error.code, "lifecycle_transition_lost");
+  assertStringIncludes(error.message, 'to "active"');
+  assertEquals(versions("_lifecycle_intent").map((i) => i.settled), [false]);
+
+  failRecord = false;
+  for (const method of ["create", "poke", "delete"]) {
+    const next = await refusalOf(storedRun(repo, method));
+    assertEquals(next.code, "lifecycle_transition_lost");
+    assertStringIncludes(next.message, "behavior lifecycle set");
+  }
+  assertEquals(versions("_lifecycle"), []);
+});
+
+Deno.test("executeWorkflow: an intent a killed run left unsettled refuses the next mutating run, not a read", async () => {
+  const { repo, writes, versions } = lifecycleStore();
+  writes.push({
+    name: "_lifecycle_intent",
+    content: new TextEncoder().encode(JSON.stringify({
+      runId: crypto.randomUUID(),
+      method: "create",
+      from: "draft",
+      to: "active",
+      startedAt: "2026-12-12T00:00:00.000Z",
+      settled: false,
+    })),
+  });
+
+  const error = await refusalOf(storedRun(repo, "create"));
+  assertEquals(error.code, "lifecycle_transition_lost");
+  await storedRun(repo, "get");
+  assertEquals(versions("_lifecycle"), []);
+});
+
+Deno.test("executeWorkflow: a failed nested run puts back its parent's intent, so the parent's lost transition is still refused", async () => {
+  const { repo, versions } = lifecycleStore({
+    failSave: (name) => name === "_lifecycle",
+  });
+  const behavior = gateDefinition();
+  const lifecycle = {
+    states: ["draft", "active", "review", "done"],
+    initial: "draft",
+    final: ["done"],
+    transitions: {
+      create: { from: ["draft"], to: "active" },
+      poke: { from: ["draft"], to: "review" },
+      delete: { from: ["active", "review"], to: "done" },
+    },
+  };
+  const inner: ModelDefinition = {
+    ...lifecycleGateModel(),
+    methods: {
+      ...lifecycleGateModel().methods,
+      poke: {
+        description: "Fails",
+        arguments: z.object({}),
+        execute: () => Promise.reject(new Error("nested body failed")),
+      },
+    },
+    lifecycle,
+  };
+  const outer: ModelDefinition = {
+    ...lifecycleGateModel(undefined, {
+      create: async () => {
+        await assertRejects(() => storedRun(repo, "poke", inner, {}, behavior));
+        return {};
+      },
+    }),
+    lifecycle,
+  };
+
+  const error = await refusalOf(storedRun(repo, "create", outer, {}, behavior));
+  assertEquals(error.code, "lifecycle_transition_lost");
+  assertEquals(
+    versions("_lifecycle_intent").at(-1)?.method,
+    "create",
+  );
+  const next = await refusalOf(storedRun(repo, "delete", outer, {}, behavior));
+  assertEquals(next.code, "lifecycle_transition_lost");
+});
+
+Deno.test("executeWorkflow: a remote transitioning step is refused before dispatch on every datastore, and a remote step with no to still runs", async () => {
+  const model: ModelDefinition = {
+    ...lifecycleGateModel(),
+    lifecycle: {
+      states: ["draft", "active", "done"],
+      initial: "draft",
+      final: ["done"],
+      transitions: {
+        create: { from: ["draft"], to: "active" },
+        poke: { from: "*" },
+      },
+    },
+  };
+  const remote = { placement: { labels: { tier: "remote" } } };
+  let dispatched = 0;
+  setRemoteStepDispatcher({
+    executeRemote: () => {
+      dispatched++;
+      return Promise.resolve({
+        outputs: [],
+        logs: [],
+        durationMs: 1,
+        workerName: "w1",
+      });
+    },
+    releaseAffinity: () => {},
+  });
+  try {
+    const { repo, writes } = lifecycleStore();
+    const error = await refusalOf(storedRun(repo, "create", model, remote));
+    assertEquals(error.code, "lifecycle_remote_unsupported");
+    assertEquals(dispatched, 0);
+    assertEquals(writes.length, 0);
+
+    await storedRun(repo, "poke", model, remote);
+    await storedRun(repo, "get", model, remote);
+    assertEquals(dispatched, 2);
+    assertEquals(writes.length, 0);
+  } finally {
+    setRemoteStepDispatcher(null);
+  }
+});
+
+Deno.test("executeWorkflow: a failure after the body returned leaves the intent unsettled, so the next run is refused", async () => {
+  const { repo, versions } = lifecycleStore({ failAdvanceLatestMarkers: true });
+  const model = lifecycleGateModel();
+  const deferred: ModelDefinition = {
+    ...model,
+    methods: {
+      ...model.methods,
+      create: { ...model.methods.create, rollbackOnFailure: true },
+    },
+  };
+
+  await assertRejects(() => storedRun(repo, "create", deferred));
+
+  assertEquals(versions("_lifecycle_intent").map((i) => i.settled), [false]);
+  assertEquals(
+    (await refusalOf(storedRun(repo, "create"))).code,
+    "lifecycle_transition_lost",
+  );
+});
+
+Deno.test("executeWorkflow: a failed transition write comes after the output is finalized", async () => {
+  const { repo } = lifecycleStore({
+    failSave: (name) => name === "_lifecycle",
+  });
+  const outputs = createMockOutputRepo();
+
+  const error = await refusalOf(
+    storedRun(repo, "create", lifecycleGateModel(), {
+      outputRepository: outputs.repo,
+    }),
+  );
+
+  assertEquals(error.code, "lifecycle_transition_lost");
+  assertStringIncludes(error.message, "swamp behavior lifecycle set");
+  assertEquals(outputs.saved.at(-1)?.output.status, "succeeded");
+});
+
+Deno.test("executeWorkflow: output the body returned that fails validation leaves the intent unsettled", async () => {
+  const { repo, versions } = lifecycleStore();
+  const model = lifecycleGateModel(undefined, {
+    create: () =>
+      Promise.resolve({
+        // output validation refuses two handles under one name
+        dataHandles: [{ name: "twice" }, {
+          name: "twice",
+        }] as unknown as DataHandle[],
+      }),
+  });
+
+  await assertRejects(() => storedRun(repo, "create", model));
+
+  assertEquals(versions("_lifecycle_intent").map((i) => i.settled), [false]);
+  assertEquals(
+    (await refusalOf(storedRun(repo, "create"))).code,
+    "lifecycle_transition_lost",
+  );
+});
+
+Deno.test("executeWorkflow: a failed intent write finalizes the output as failed and runs no body", async () => {
+  let ran = false;
+  const { repo } = lifecycleStore({
+    failSave: (name) => name === "_lifecycle_intent",
+  });
+  const outputs = createMockOutputRepo();
+  const model = lifecycleGateModel(undefined, {
+    create: () => {
+      ran = true;
+      return Promise.resolve({});
+    },
+  });
+
+  await assertRejects(() =>
+    storedRun(repo, "create", model, { outputRepository: outputs.repo })
+  );
+
+  assertEquals(ran, false);
+  assertEquals(outputs.saved.at(-1)?.output.status, "failed");
+});
+
+Deno.test("executeWorkflow: a method body and a check read context.lifecycle.state", async () => {
+  const seen: Array<[string, string | undefined]> = [];
+  const model = lifecycleGateModel({
+    look: {
+      description: "Records the state it sees",
+      execute: (context) => {
+        seen.push(["check", context.lifecycle?.state]);
+        return Promise.resolve({ pass: true });
+      },
+    },
+  });
+  model.methods.get = {
+    ...model.methods.get,
+    execute: (_args, context) => {
+      seen.push(["get", context.lifecycle?.state]);
+      return Promise.resolve({});
+    },
+  };
+  model.methods.create = {
+    ...model.methods.create,
+    execute: (_args, context) => {
+      seen.push(["create", context.lifecycle?.state]);
+      return Promise.resolve({});
+    },
+  };
+  const { repo } = lifecycleStore();
+  await storedRun(repo, "get", model);
+  await storedRun(repo, "create", model);
+  await storedRun(repo, "get", model);
+
+  assertEquals(seen, [
+    ["get", "draft"],
+    ["check", "draft"],
+    ["create", "draft"],
+    ["get", "active"],
+  ]);
+});
+
+Deno.test("executeWorkflow: a type without a lifecycle gets no context.lifecycle", async () => {
+  let seen: unknown = "unset";
+  const model: ModelDefinition = {
+    ...testEchoModel,
+    methods: {
+      write: {
+        ...testEchoModel.methods.write,
+        execute: (_args, context) => {
+          seen = context.lifecycle;
+          return Promise.resolve({});
+        },
+      },
+    },
+  };
+  const { context } = createTestContext({ modelType: model.type });
+  await new DefaultMethodExecutionService().executeWorkflow(
+    Definition.create({
+      name: "echo",
+      globalArguments: { message: "hi" },
+      methods: { write: { arguments: { message: "hi" } } },
+    }),
+    model,
+    "write",
+    context,
+  );
+  assertEquals(seen, undefined);
+});
+
+Deno.test("executeWorkflow: a remote read-only step carries the lifecycle state, and a lifecycle-less one carries none", async () => {
+  const requests: RemoteStepRequest[] = [];
+  setRemoteStepDispatcher({
+    executeRemote: (request) => {
+      requests.push(request);
+      return Promise.resolve({
+        outputs: [],
+        logs: [],
+        durationMs: 1,
+        workerName: "w1",
+      });
+    },
+    releaseAffinity: () => {},
+  });
+  try {
+    const remote = { placement: { labels: { tier: "remote" } } };
+    const { repo } = lifecycleStore();
+    await storedRun(repo, "get", lifecycleGateModel(), remote);
+
+    const plain: ModelDefinition = { ...lifecycleGateModel() };
+    delete (plain as { lifecycle?: unknown }).lifecycle;
+    await storedRun(repo, "get", plain, remote);
+
+    assertEquals(requests.map((r) => r.lifecycleState), ["draft", undefined]);
+    assertEquals("lifecycleState" in requests[1], false);
+  } finally {
+    setRemoteStepDispatcher(null);
+  }
+});
+
+Deno.test("executeWorkflow: lifecycle set clears a lost transition and a changed lifecycle, so the next run proceeds", async () => {
+  let failRecord = true;
+  const { repo, versions } = lifecycleStore({
+    failSave: (name) => failRecord && name === "_lifecycle",
+  });
+  const behavior = gateDefinition();
+  const model = lifecycleGateModel();
+  const key = {
+    repo,
+    type: model.type,
+    modelId: behavior.id,
+    behaviorName: behavior.name,
+  };
+  const resolved = { lifecycle: model.lifecycle!, owner: GATE_OWNER };
+
+  await refusalOf(storedRun(repo, "create", model, {}, behavior));
+  failRecord = false;
+  const lost = await refusalOf(storedRun(repo, "create", model, {}, behavior));
+  assertEquals(lost.code, "lifecycle_transition_lost");
+  assertStringIncludes(lost.message, "swamp behavior lifecycle set gated");
+
+  const repaired = await setLifecycleState(key, resolved, "active");
+  assertEquals(repaired.settledRunId !== undefined, true);
+  await storedRun(repo, "delete", model, {}, behavior);
+  assertEquals(versions("_lifecycle").map((r) => [r.method, r.state]), [
+    [null, "active"],
+    ["delete", "done"],
+  ]);
+
+  await setLifecycleState(key, { ...resolved, owner: "@other/owner" }, "draft");
+  const changed = await refusalOf(
+    storedRun(repo, "create", model, {}, behavior),
+  );
+  assertEquals(changed.code, "lifecycle_changed");
+  await setLifecycleState(key, resolved, "draft");
+  await storedRun(repo, "create", model, {}, behavior);
+});
+
+Deno.test("executeWorkflow: lifecycle set repairs an intent that cannot be read, so the next run proceeds", async () => {
+  const { repo, writes } = lifecycleStore();
+  const behavior = gateDefinition();
+  const model = lifecycleGateModel();
+  writes.push({
+    name: "_lifecycle_intent",
+    content: new TextEncoder().encode("not json"),
+  });
+
+  const refused = await refusalOf(
+    storedRun(repo, "create", model, {}, behavior),
+  );
+  assertStringIncludes(refused.message, "_lifecycle_intent");
+  assertStringIncludes(refused.message, "swamp behavior lifecycle set gated");
+
+  const repaired = await setLifecycleState(
+    {
+      repo,
+      type: model.type,
+      modelId: behavior.id,
+      behaviorName: behavior.name,
+    },
+    { lifecycle: model.lifecycle!, owner: GATE_OWNER },
+    "draft",
+  );
+  assertEquals(repaired.clearedUnreadableIntent, true);
+  await storedRun(repo, "create", model, {}, behavior);
+});
+
+function adoptingGateModel(
+  adopt: NonNullable<ModelDefinition["lifecycle"]>["adopt"],
+): ModelDefinition {
+  const model = lifecycleGateModel();
+  return { ...model, lifecycle: { ...model.lifecycle!, adopt } };
+}
+
+/** every content and named read the gate makes, by data name */
+function countingReads(repo: UnifiedDataRepository) {
+  const reads: string[] = [];
+  const counted: UnifiedDataRepository = {
+    ...repo,
+    getContent: (type, modelId, name, version) => {
+      reads.push(name);
+      return repo.getContent(type, modelId, name, version);
+    },
+    findByName: (type, modelId, name, version) => {
+      reads.push(name);
+      return repo.findByName(type, modelId, name, version);
+    },
+  };
+  return { repo: counted, reads };
+}
+
+Deno.test("executeWorkflow: with no record, an adopted state gates the run and becomes the first transition's previousState", async () => {
+  const { repo, versions } = lifecycleStore();
+  const model = adoptingGateModel(() => "active");
+
+  const refused = await refusalOf(storedRun(repo, "create", model));
+  assertEquals(refused.code, "wrong_state");
+
+  await storedRun(repo, "delete", model);
+  const records = versions("_lifecycle");
+  assertEquals(records.length, 1);
+  assertEquals([records[0].previousState, records[0].state], [
+    "active",
+    "done",
+  ]);
+});
+
+Deno.test("executeWorkflow: an adopt that throws or returns an undeclared state refuses a mutating run with lifecycle_invalid and writes nothing", async () => {
+  for (
+    const adopt of [
+      () => "archived",
+      () => {
+        throw new Error("state resource is corrupt");
+      },
+    ]
+  ) {
+    const { repo, writes } = lifecycleStore();
+    const refused = await refusalOf(
+      storedRun(repo, "create", adoptingGateModel(adopt)),
+    );
+    assertEquals(refused.code, "lifecycle_invalid");
+    assertEquals(
+      writes.filter((w) => w.name.startsWith("_lifecycle")),
+      [],
+    );
+  }
+});
+
+Deno.test("executeWorkflow: a read method still runs when adopt fails, without a lifecycle state", async () => {
+  const { repo } = lifecycleStore();
+  let seen: unknown = "unset";
+  const model = adoptingGateModel(() => {
+    throw new Error("boom");
+  });
+  model.methods.get = {
+    ...model.methods.get,
+    execute: (_args: unknown, context: MethodContext) => {
+      seen = context.lifecycle;
+      return Promise.resolve({});
+    },
+  };
+  await storedRun(repo, "get", model);
+  assertEquals(seen, undefined);
+});
+
+Deno.test("executeWorkflow: a read method sees the adopted state in context.lifecycle", async () => {
+  const { repo } = lifecycleStore();
+  let seen: unknown;
+  const model = adoptingGateModel(() => "active");
+  model.methods.get = {
+    ...model.methods.get,
+    execute: (_args: unknown, context: MethodContext) => {
+      seen = context.lifecycle?.state;
+      return Promise.resolve({});
+    },
+  };
+  await storedRun(repo, "get", model);
+  assertEquals(seen, "active");
+});
+
+Deno.test("executeWorkflow: adopt is never called once a record exists", async () => {
+  const { repo } = lifecycleStore();
+  let calls = 0;
+  const model = adoptingGateModel(() => {
+    calls++;
+    return undefined;
+  });
+  await storedRun(repo, "create", model);
+  assertEquals(calls, 1);
+  await storedRun(repo, "delete", model);
+  await storedRun(repo, "get", model);
+  assertEquals(calls, 1);
+});
+
+Deno.test("executeWorkflow: a lifecycle without adopt reads only its own records at the gate", async () => {
+  const store = lifecycleStore();
+  const { repo, reads } = countingReads(store.repo);
+  await storedRun(repo, "get");
+  assertEquals(reads, ["_lifecycle"]);
+  reads.length = 0;
+  await storedRun(repo, "create");
+  assertEquals(
+    reads.filter((name) => !name.startsWith("_lifecycle")),
+    [],
+  );
+});
+
+Deno.test("executeWorkflow: adopt reads the behavior's own data only when there is no record", async () => {
+  const store = lifecycleStore();
+  const { repo, reads } = countingReads(store.repo);
+  const model = adoptingGateModel(async (context) => {
+    await context.readResource("state-main");
+    return undefined;
+  });
+  await storedRun(repo, "create", model);
+  assertEquals(reads.includes("state-main"), true);
+  reads.length = 0;
+  await storedRun(repo, "delete", model);
+  assertEquals(reads.includes("state-main"), false);
+});
+
+/** the lifecycle store with saveNow recording which data each durable save wrote */
+function durableLifecycleStore(options: { failSaveNow?: boolean } = {}) {
+  const store = lifecycleStore();
+  const durable: string[] = [];
+  const repo: UnifiedDataRepository = {
+    ...store.repo,
+    saveNow: (type, modelId, data, content) => {
+      durable.push(data.name);
+      if (options.failSaveNow) {
+        return Promise.reject(new Error("direct commit refused"));
+      }
+      return store.repo.save(type, modelId, data, content);
+    },
+  };
+  return { ...store, repo, durable };
+}
+
+Deno.test("executeWorkflow: a transitioning run writes its intent with saveNow, and only the intent", async () => {
+  const { repo, durable, versions } = durableLifecycleStore();
+  await storedRun(repo, "create");
+  assertEquals(durable, ["_lifecycle_intent"]);
+  assertEquals(versions("_lifecycle_intent").map((i) => i.settled), [false]);
+  assertEquals(versions("_lifecycle").length, 1);
+});
+
+Deno.test("executeWorkflow: read, list, no-to and lifecycle-less runs never save durably", async () => {
+  const { repo, durable } = durableLifecycleStore();
+  const base = lifecycleGateModel();
+  const withKeep: ModelDefinition = {
+    ...base,
+    lifecycle: {
+      ...base.lifecycle!,
+      transitions: { ...base.lifecycle!.transitions, poke: { from: "*" } },
+    },
+  };
+  await storedRun(repo, "get", withKeep);
+  await storedRun(repo, "list", withKeep);
+  await storedRun(repo, "poke", withKeep);
+  assertEquals(durable, []);
+
+  const plain = durableLifecycleStore();
+  const model = lifecycleGateModel();
+  const lifecycleLess: ModelDefinition = { ...model, lifecycle: undefined };
+  await storedRun(plain.repo, "create", lifecycleLess);
+  assertEquals(plain.durable, []);
+});
+
+Deno.test("executeWorkflow: a body that throws settles its intent durably", async () => {
+  const { repo, durable, versions } = durableLifecycleStore();
+  const model = lifecycleGateModel(undefined, {
+    create: () => Promise.reject(new Error("provider failed")),
+  });
+  await assertRejects(() => storedRun(repo, "create", model));
+  assertEquals(durable, ["_lifecycle_intent", "_lifecycle_intent"]);
+  assertEquals(versions("_lifecycle_intent").map((i) => i.settled), [
+    false,
+    true,
+  ]);
+  await storedRun(repo, "create");
+});
+
+Deno.test("executeWorkflow: a refused durable intent runs no body and leaves no unsettled intent", async () => {
+  let ran = false;
+  const { repo, versions } = durableLifecycleStore({ failSaveNow: true });
+  const model = lifecycleGateModel(undefined, {
+    create: () => {
+      ran = true;
+      return Promise.resolve({});
+    },
+  });
+  await assertRejects(() => storedRun(repo, "create", model));
+  assertEquals(ran, false);
+  assertEquals(versions("_lifecycle_intent").every((i) => i.settled), true);
+  assertEquals(versions("_lifecycle"), []);
+});
+
+Deno.test("executeWorkflow: a lost transition is refused whatever adopt does, and nothing is recorded", async () => {
+  const adopts: Array<NonNullable<ModelDefinition["lifecycle"]>["adopt"]> = [
+    () => {
+      throw new Error("boom");
+    },
+    () => "active",
+    () => undefined,
+  ];
+  for (const adopt of adopts) {
+    const { repo, versions } = lifecycleStore();
+    await writeLifecycleIntent(
+      {
+        repo,
+        type: ModelType.create(GATE_OWNER),
+        modelId: gateDefinition().id,
+        behaviorName: gateDefinition().name,
+      },
+      {
+        runId: "lost-run",
+        method: "create",
+        from: "draft",
+        to: "active",
+        startedAt: "2026-12-12T00:00:00.000Z",
+        settled: false,
+      },
+    );
+    const model = adoptingGateModel(adopt);
+    for (const method of ["create", "delete", "poke"]) {
+      const refused = await refusalOf(storedRun(repo, method, model));
+      assertEquals(refused.code, "lifecycle_transition_lost", method);
+    }
+    assertEquals(versions("_lifecycle"), []);
+  }
+});
+
+Deno.test(
+  "executeWorkflow: a nested run stopped by its signal saves its record cancelled, with the cause",
+  async () => {
+    const service = new DefaultMethodExecutionService();
+    const controller = new AbortController();
+    const model = createTestModel({
+      executeImpl: () => {
+        controller.abort(new Error("stopped by test"));
+        return Promise.reject(new DOMException("aborted", "AbortError"));
+      },
+    });
+    const definition = Definition.create({
+      name: "test-nested-cancel-model",
+      globalArguments: { value: "test" },
+    });
+    const { repo, saved } = createMockOutputRepo();
+    const { context } = createTestContext({
+      modelType: model.type,
+      outputRepository: repo,
+      signal: controller.signal,
+      _invocationProvenance: { triggeredBy: "model" },
+    });
+
+    await assertRejects(() =>
+      service.executeWorkflow(definition, model, "start", context)
+    );
+
+    const lastSave = saved[saved.length - 1];
+    assertEquals(lastSave.output.status, "cancelled");
+  },
+);
+
+Deno.test("executeWorkflow: in remote-only mode a nested run is refused with its own message", async () => {
+  const service = new DefaultMethodExecutionService();
+  setRemoteOnlyMode(true);
+  try {
+    const model: ModelDefinition = {
+      type: ModelType.create("test/user-model"),
+      version: "1",
+      methods: {
+        run: {
+          description: "User method",
+          arguments: z.object({}),
+          execute: () => Promise.resolve({}),
+        },
+      },
+    };
+    const { context } = createTestContext({
+      modelType: model.type,
+      _invocationProvenance: { triggeredBy: "model" },
+    });
+    const error = await assertRejects(
+      () =>
+        service.executeWorkflow(
+          Definition.create({ name: "test-user-model", globalArguments: {} }),
+          model,
+          "run",
+          context,
+        ),
+      UserError,
+    );
+    assertStringIncludes(error.message, "runModel");
+    assertStringIncludes(error.message, "remote-only mode");
+  } finally {
+    setRemoteOnlyMode(false);
   }
 });

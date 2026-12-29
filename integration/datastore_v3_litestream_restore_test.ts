@@ -37,6 +37,7 @@ import { V3_RESTORE_FAILED_CODE } from "../src/infrastructure/datastore_v3/lites
 import { replicaPathFor } from "../src/domain/datastore_v3/replication_lineage.ts";
 import { V3_REPLICATION_UNCONFIRMED_CODE } from "../src/domain/datastore_v3/litestream_replication.ts";
 import { WRITER_FENCED_CODE } from "../src/domain/datastore_v3/writer_lease.ts";
+import { withStandInOwner } from "./datastore_v3_litestream_helpers.ts";
 import {
   ignore,
   type Machine,
@@ -240,8 +241,9 @@ Deno.test({
       await a.send({ kind: "catchUp" });
       const zombieFiles = await a.send({ kind: "files" }) as string[];
       assertEquals(zombieFiles.length, 3);
-      const paused = a.send({ kind: "pause", ms: STALL_MS });
+      // started before the stall, which a slow Worker load could outlast
       const b = await world.machine("b");
+      const paused = a.send({ kind: "pause", ms: STALL_MS });
       await b.send({ kind: "write", commits: 1, close: true });
       assertEquals((await read(b)).commits, 3, "the takeover saw no zombie");
       await paused;
@@ -264,6 +266,53 @@ Deno.test({
       const files = await a.send({ kind: "files" }) as string[];
       assertEquals(files.length, 3);
       assertEquals(files, await c.send({ kind: "files" }));
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "v3 restore: a command sharing a dead owner's sidecar is fenced by a takeover, its commits reach no checkout, and the sidecar goes once it closes (swamp-club#6495)",
+  ignore,
+  async fn() {
+    await withStandInOwner(async (owner) => {
+      await withMachines(async (world) => {
+        const a = await world.machine("a");
+        await a.send({ kind: "ownSidecars", pid: owner.pid });
+        await a.send({ kind: "write", commits: 2, close: true });
+        // from here on a is a CLI command, which owns no sidecar
+        await a.send({ kind: "ownSidecars" });
+        await a.send({ kind: "lease", ttlMs: 1_500 });
+        await a.send({ kind: "write", commits: 1, close: false });
+        const supervisors = await a.send({ kind: "pids" }) as number[];
+        assertEquals(supervisors.length, 1, "a shares the owned sidecar");
+        const b = await world.machine("b");
+        owner.kill("SIGKILL");
+        await owner.status;
+        const paused = a.send({ kind: "pause", ms: STALL_MS });
+        await b.send({ kind: "write", commits: 1, close: true });
+        await paused;
+        await a.send({ kind: "tryCommit" });
+        assert(
+          hostLitestreamProcesses.isAlive(supervisors[0]),
+          "a still uses the sidecar",
+        );
+        const closed = await assertRejects(() => a.send({ kind: "close" }));
+        assertEquals((closed as MachineError).code, WRITER_FENCED_CODE);
+        await waitFor(
+          () => !hostLitestreamProcesses.isAlive(supervisors[0]),
+          "the dead owner's sidecar to stop once a closed",
+          { timeoutMs: 5_000 },
+        );
+        const c = await world.machine("c");
+        assertEquals((await read(c)).commits, 3);
+        assertEquals((await read(b)).commits, 3);
+        assertEquals((await read(a)).commits, 3);
+        assertEquals(
+          await a.send({ kind: "files" }),
+          await c.send({ kind: "files" }),
+        );
+      });
     });
   },
 });
@@ -507,6 +556,35 @@ Deno.test({
 
 Deno.test({
   name:
+    "v3 restore: an open copy whose read model the restore keeps is caught up under its own span, not rebuilt",
+  ignore,
+  async fn() {
+    await withMachines(async (world) => {
+      const a = await world.machine("a", { captureSpans: true });
+      await a.send({ kind: "write", commits: 2, close: true });
+      // as serve, which keeps its copy open across refreshes
+      await a.send({ kind: "refresh" });
+      const b = await world.machine("b");
+      await b.send({ kind: "write", commits: 1, close: true });
+      await a.send({ kind: "spans" });
+      await a.send({ kind: "refresh" });
+      const spans = await a.send({ kind: "spans" }) as string[];
+      for (
+        const name of [
+          "swamp.datastore.v3.restore",
+          "swamp.datastore.v3.restore.compare",
+          "swamp.datastore.v3.copy.catch_up",
+        ]
+      ) {
+        assert(spans.includes(name), `${name} in ${spans.join(", ")}`);
+      }
+      assert(!spans.includes("swamp.datastore.v3.copy.rebuild"));
+    });
+  },
+});
+
+Deno.test({
+  name:
     "v3 restore: a copy left as an empty file is restored over (swamp-club#3565)",
   ignore,
   async fn() {
@@ -635,7 +713,7 @@ Deno.test({
       await Deno.mkdir(dirname(copyDb), { recursive: true });
       const b = await world.machine("b", { lockTimeoutMs: 500 });
       const lockPath = await b.send({ kind: "restoreLock" }) as string;
-      await Deno.mkdir(dirname(lockPath), { recursive: true });
+      await Deno.mkdir(dirname(lockPath), { recursive: true, mode: 0o700 });
       const lock = await Deno.open(lockPath, {
         read: true,
         write: true,

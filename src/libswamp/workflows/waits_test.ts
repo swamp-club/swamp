@@ -867,3 +867,46 @@ Deno.test("workflowWaits: a failure listing pending signals lists none and does 
   assertEquals(data.pending, []);
   assertEquals(data.waits.map((w) => w.workflowName), ["release"]);
 });
+
+Deno.test("workflowWaits: a scoped wait is listed with its scope, open or signalled, and so is a held signal", async () => {
+  const run = WorkflowRun.create(workflowNamed("change", ["review", "plain"]));
+  run.start();
+  const job = run.getJob("main")!;
+  job.start();
+  job.getStep("review")!.start();
+  job.getStep("review")!.waitForSignal(
+    SignalWait.open(SCHEMA, 60, T0, undefined, "approved", "CHG 1"),
+  );
+  job.getStep("plain")!.start();
+  job.getStep("plain")!.waitForSignal(
+    SignalWait.open(SCHEMA, 120, T0, undefined, "unscoped"),
+  );
+  job.getStep("gate")!.waitForApproval("Approve");
+  run.suspend();
+  const store = new InMemorySignalWaitStore();
+  await store.createPendingRecord(
+    heldSignal({ key: "approved", scope: "CHG 2", authorizedFor: "change" }),
+  );
+  const deps = depsOf([run], T1, store);
+
+  const open = await listPending(deps);
+  assertEquals(open.waits.map((w) => w.scope), ["CHG 1", undefined]);
+  assertEquals("scope" in open.waits[1], false);
+  assertEquals(
+    open.waits[0].signalByKeyCommand,
+    "swamp workflow signal --workflow change --key approved '--scope=CHG 1' --payload '<json>'",
+  );
+  assertEquals(open.pending?.map((p) => [p.key, p.scope]), [
+    ["approved", "CHG 2"],
+  ]);
+
+  await store.settle(
+    acceptedOutcomeFor(job.getStep("review")!.signalWait!, {
+      verdict: "ship",
+    }, { runId: run.id }),
+  );
+  assertEquals(
+    (await listAll(deps, true)).signalled?.map((w) => [w.key, w.scope]),
+    [["approved", "CHG 1"]],
+  );
+});

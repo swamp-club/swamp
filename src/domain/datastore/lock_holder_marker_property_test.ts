@@ -26,6 +26,7 @@ import {
   LockHolderMarker,
   MAX_FORWARDED_LOCK_TOKENS_LENGTH,
   SWAMP_LOCK_ANCESTOR_PIDS,
+  SWAMP_LOCK_AWAITED_NONCES,
   SWAMP_LOCK_HOLDER_TOKENS,
   withRemoteLockHolder,
 } from "./lock_holder_marker.ts";
@@ -40,6 +41,7 @@ function envStore(env: Record<string, string>): LockHolderEnvStore {
     set: (key: string, value: string) => {
       values.set(key, value);
     },
+    delete: (key: string) => void values.delete(key),
   };
 }
 
@@ -216,6 +218,7 @@ function envWith(tokens?: string): LockHolderEnvStore {
   return {
     get: (key: string) => key === SWAMP_LOCK_HOLDER_TOKENS ? tokens : undefined,
     set: () => {},
+    delete: () => {},
   };
 }
 
@@ -351,6 +354,37 @@ Deno.test("LockHolderMarker property: a scope reclaims exactly when its live han
         await run(0, []);
 
         assertEquals(reclaimed, expected);
+      },
+    ),
+  );
+});
+
+Deno.test("LockHolderMarker.awaitedLockIds property: a nonce is awaited exactly when handed down as such, whatever pids and tokens say", () => {
+  fc.assert(
+    fc.property(
+      fc.uniqueArray(pidArb, { maxLength: 6 }),
+      fc.array(
+        fc.tuple(pidArb, fc.array(nonceArb, { maxLength: 4 })),
+        { maxLength: 4 },
+      ),
+      fc.uniqueArray(nonceArb, { maxLength: 8 }),
+      nonceArb,
+      (chain, entries, awaited, nonce) => {
+        const marker = new LockHolderMarker(
+          envStore({
+            [SWAMP_LOCK_ANCESTOR_PIDS]: chain.join(","),
+            [SWAMP_LOCK_HOLDER_TOKENS]: entries
+              .map(([pid, listed]) => `${pid}:${listed.join("+")}`).join(","),
+            [SWAMP_LOCK_AWAITED_NONCES]: awaited.join("+"),
+          }),
+          CHILD_PID,
+          () => HOST,
+        );
+        assertEquals(
+          marker.awaitedLockIds().has(nonce),
+          awaited.includes(nonce),
+        );
+        assertEquals(marker.awaitedLockIds(), new Set(awaited));
       },
     ),
   );

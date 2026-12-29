@@ -18,6 +18,20 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { GateState } from "../domain/workflows/gate_state.ts";
+import type { JoinTokenView } from "../domain/serve/join_token.ts";
+import type { ServeMemberRecord } from "../domain/serve/serve_member.ts";
+import type { ServeMemberLiveRecord } from "../domain/serve/member_live_view.ts";
+import type { HubLinkView } from "../domain/serve/hub_link.ts";
+import type { HostedWorkspaceRefusal } from "../domain/serve/workspace_refusal.ts";
+import type { HostGetData } from "./host/host_summary.ts";
+import type {
+  RepoFileListData,
+  RepoFileReadData,
+} from "../domain/apps/repo_file_reader.ts";
+import type { WorkflowRecoverData } from "../libswamp/workflows/recover.ts";
+import type { DatastoreLogData } from "../libswamp/datastores/log.ts";
+import type { ShareSummary } from "../libswamp/serve/share_list.ts";
+import type { ShareGetData } from "../libswamp/serve/share_get.ts";
 
 export interface WorkflowRunPayload {
   /** kinds newer than old clients, sent only when listed */
@@ -63,10 +77,31 @@ export const SERVE_CAPABILITY_RESUME_FROM_JOB = "resume-from-job";
 
 export const SERVE_CAPABILITY_SCHEDULE_CATCH_UP = "schedule-catch-up";
 
+export const SERVE_CAPABILITY_SCHEDULE_TIMEZONE = "schedule-timezone";
+
 export const SERVE_CAPABILITY_HTTP_ACTIONS = "http-actions";
 
 /** an older serve ignores suspendedAt, deciding whichever attempt now waits */
 export const SERVE_CAPABILITY_GATE_ATTEMPT = "gate-attempt";
+export const SERVE_CAPABILITY_DECISION_RECEIPTS = "decision-receipts";
+
+/** an older serve drops run.gc's workflow and collects every workflow's runs */
+export const SERVE_CAPABILITY_RUN_GC_WORKFLOW = "run-gc-workflow";
+
+/** an older serve drops a signal's scope and delivers it to whichever run holds the key */
+export const SERVE_CAPABILITY_SIGNAL_SCOPE = "signal-scope";
+
+/** a signal for a workflow's signal trigger key can start a run, answered started */
+export const SERVE_CAPABILITY_SIGNAL_START = "signal-start";
+
+/**
+ * an older serve drops modelType from data requests and acts on the first
+ * behavior of the name, so a delete or rename could change another's data
+ */
+export const SERVE_CAPABILITY_DATA_MODEL_TYPE = "data-model-type";
+
+/** sets tags on a behavior that model.create or a direct run creates */
+export const SERVE_CAPABILITY_DEFINITION_TAGS = "definition-tags";
 
 /** the HTTP route for client reads too large for a WebSocket frame */
 export const SERVE_REQUEST_PATH = "/api/v1/request";
@@ -77,6 +112,9 @@ export const MAX_HTTP_REQUEST_BODY_BYTES = 64 * 1024;
 export const SERVE_ACTION_PATH = "/api/v1/action";
 
 export const SIGN_IN_CODE_REDEEM_PATH = "/auth/sign-in-code/redeem";
+
+/** bearer only, and answered only when serve's mcp setting is on */
+export const MCP_PATH = "/mcp";
 
 // a workspace reads only this 404 as a refusal, so a proxy's 404 is not taken for one
 export const SIGN_IN_CODE_REFUSED = "sign_in_code_refused";
@@ -106,6 +144,16 @@ export const SIGN_IN_REFUSED_FOR_INTEGRATION_CODE =
   "sign_in_refused_for_integration";
 export const SIGN_IN_REFUSED_FOR_PRINCIPAL_CODE =
   "sign_in_refused_for_principal";
+
+/** ends a workspace.log follow; details.reason says why */
+export const LOG_FOLLOW_ENDED_CODE = "log_follow_ended";
+export const LOG_FOLLOW_LIMIT_CODE = "log_follow_limit";
+export type WorkspaceLogFollowEndReason =
+  | "access"
+  | "deleted"
+  | "owner_changed"
+  | "session_ended"
+  | "lagged";
 export const SIGN_IN_REFUSED_FOR_CREDENTIAL_CODE =
   "sign_in_refused_for_credential";
 
@@ -123,9 +171,9 @@ export interface AppRevokePayload {
   name: string;
 }
 
-/** A behavior an app may call, and the only methods of it the app may run. */
+/** Methods an app may run on one behavior, or with no behavior on any of the type; a request by a named entry's name is decided by that entry alone. */
 export interface AppMethodEntry {
-  behavior: string;
+  behavior?: string;
   type: string;
   methods: readonly string[];
 }
@@ -141,11 +189,13 @@ export interface AppListEntry {
   capabilities: readonly string[];
   run: readonly string[];
   methods: readonly AppMethodEntry[];
+  files: readonly string[];
   capabilityKey: string;
   approvedBy?: string;
   approvedAt?: string;
   platform: string;
   platformProblem?: string;
+  declaredPlatformProblem?: string;
 }
 
 export interface AppListData {
@@ -161,6 +211,7 @@ export interface AppLaunchData {
   capabilities: readonly string[];
   run: readonly string[];
   methods: readonly AppMethodEntry[];
+  files: readonly string[];
 }
 
 export interface AppApproveData {
@@ -168,6 +219,7 @@ export interface AppApproveData {
   capabilities: readonly string[];
   run: readonly string[];
   methods: readonly AppMethodEntry[];
+  files: readonly string[];
   capabilityKey: string;
   approvedBy: string;
   approvedAt: string;
@@ -182,6 +234,10 @@ export interface AppListResponse {
   data: AppListData;
   /** Whether this viewer may approve and revoke apps. */
   canManage: boolean;
+  /** Whether this viewer sees every app, its approval and its problems. */
+  canReview: boolean;
+  /** For a reviewer who cannot manage: the listed apps this viewer may open. */
+  openable?: string[];
 }
 
 export interface AppLaunchResponse {
@@ -237,8 +293,13 @@ export interface ModelMethodRunPayload {
   runtimeTags?: Record<string, string>;
   typeArg?: string;
   definitionName?: string;
-  /** refuses the run unless the behavior it acts on is of this type */
-  expectedType?: string;
+  /**
+   * tags set on the definition when a direct run creates it; send only to a
+   * server advertising the definition-tags capability
+   */
+  definitionTags?: Record<string, string>;
+  /** refuses the run unless the behavior it acts on is of this type, or one of these */
+  expectedType?: string | string[];
   skipAllReports?: boolean;
   skipReportNames?: string[];
   skipReportLabels?: string[];
@@ -282,11 +343,26 @@ export interface AccessCanIPayload {
 
 export interface DataGetPayload {
   modelIdOrName?: string;
+  /**
+   * With `modelIdOrName`, read the behavior of this type only, for a name
+   * behaviors of several types share (a federation member's
+   * `swamp/serve-share` beside its `swamp/serve-member`).
+   */
+  modelType?: string;
   dataName?: string;
   workflowName?: string;
   runId?: string;
   version?: number;
   includeContent?: boolean;
+}
+
+/** the CLI's own data.get; apps and the published client never send inParts */
+export interface DataGetInPartsPayload extends DataGetPayload {
+  /**
+   * answer with the content in data.get.part frames before the reply, so no
+   * frame holds it all; a serve that predates it drops the key and replies whole
+   */
+  inParts?: boolean;
 }
 
 export interface DataQueryPayload {
@@ -305,8 +381,19 @@ export interface DataQueryPayload {
   cursor?: string;
 }
 
+/** the CLI's own data.query; apps and the published client never send inParts */
+export interface DataQueryInPartsPayload extends DataQueryPayload {
+  /**
+   * answer with the matches in data.query.part frames before the reply, so no
+   * frame holds them all; a serve that predates it drops the key and replies whole
+   */
+  inParts?: boolean;
+}
+
 export interface DataListPayload {
   modelIdOrName?: string;
+  /** read the behavior of this type only, for a name several types share */
+  modelType?: string;
   workflowName?: string;
   runId?: string;
   typeFilter?: string;
@@ -315,6 +402,10 @@ export interface DataListPayload {
 export interface ModelSearchPayload {
   query?: string;
   includeInternal?: boolean;
+  /** only behaviors in one of these lifecycle states; experimental */
+  state?: string[];
+  /** with state, runs adopt where the caller may run the behavior */
+  adopt?: boolean;
 }
 
 export interface ModelMethodDescribePayload {
@@ -326,6 +417,8 @@ export interface WorkflowSearchPayload {
   query?: string;
   limit?: number;
   offset?: number;
+  /** only workflows with guidance, counted before paging */
+  hasGuidance?: boolean;
 }
 
 export interface VaultGetPayload {
@@ -363,10 +456,14 @@ export interface AuditQueryPayload {
   principal?: string;
   category?: string;
   action?: string;
+  /** an event matches when its action is any of these: 1 to 32 entries */
+  actions?: string[];
   outcome?: string;
   resource?: string;
   limit?: number;
+  /** with newest, the page before this event; without, the page after it */
   cursor?: string;
+  newest?: boolean;
 }
 
 export interface AuditVerifyPayload {
@@ -424,7 +521,8 @@ export interface CommitsSubscribePayload {
 /**
  * cursor moves past commits the caller may not read; head is the last cursor
  * the feed may send now; the stream ends with commits_compacted (reload base
- * from point) or commits_lagged (resubscribe from last cursor)
+ * from point), or commits_lagged or commit_feed_failed (resubscribe from last
+ * cursor)
  */
 export interface CommitsSubscribeFrame {
   changes: { cursor: number; commit: Record<string, unknown> }[];
@@ -535,36 +633,66 @@ export interface DataSearchPayload {
   limit?: number;
 }
 
+export interface ModelLifecycleHistoryPayload {
+  modelIdOrName: string;
+  limit?: number;
+  before?: number;
+}
+
 export interface DataVersionsPayload {
   modelIdOrName: string;
+  /** read the behavior of this type only, for a name several types share */
+  modelType?: string;
   dataName: string;
 }
 
 export interface DataDeletePayload {
   modelIdOrName: string;
+  /**
+   * act on the behavior of this type only, for a name several types share;
+   * send only to a server advertising the data-model-type capability
+   */
+  modelType?: string;
   dataName: string;
   version?: number;
+  /** delete a result a surviving log still shows */
+  force?: boolean;
 }
 
 export interface DataRenamePayload {
   modelIdOrName: string;
+  /**
+   * act on the behavior of this type only, for a name several types share;
+   * send only to a server advertising the data-model-type capability
+   */
+  modelType?: string;
   oldName: string;
   newName: string;
 }
 
 export interface ModelGetPayload {
   modelIdOrName: string;
+  /** asks for the stored definition, which a caller who may not edit never gets */
+  withDefinition?: boolean;
+  withLifecycleGraph?: boolean;
 }
 
 export interface ModelCreatePayload {
   typeArg: string;
   name?: string;
   globalArguments?: Record<string, unknown>;
+  /** send only to a server advertising the definition-tags capability */
+  tags?: Record<string, string>;
 }
 
 export interface ModelDeletePayload {
   modelIdOrName: string;
   force?: boolean;
+}
+
+export interface ModelLifecycleSetPayload {
+  modelIdOrName: string;
+  state: string;
 }
 
 export interface ModelOutputGetPayload {
@@ -578,6 +706,15 @@ export interface ModelOutputDataPayload {
   version?: number;
 }
 
+/** the CLI's own model.output.data; the published client never sends inParts */
+export interface ModelOutputDataInPartsPayload extends ModelOutputDataPayload {
+  /**
+   * answer with the output's value as JSON text in model.output.data.part frames
+   * before the reply; a serve that predates it drops the key and replies whole
+   */
+  inParts?: boolean;
+}
+
 export interface ModelOutputLogsPayload {
   outputIdArg: string;
   tail?: number;
@@ -587,6 +724,22 @@ export interface ModelUsageSummaryPayload {
   since?: string;
   until?: string;
   recentLimit?: number;
+}
+
+export interface ExecutionSearchPayload {
+  /** "workflow", "behavior"; both when absent. */
+  kinds?: string[];
+  query?: string;
+  since?: string;
+  until?: string;
+  statuses?: string[];
+  /** This or `triggerSources` leaves behavior runs out. */
+  workflows?: string[];
+  triggerSources?: string[];
+  offset?: number;
+  /** 0 to 100; 25 when absent. */
+  limit?: number;
+  timeline?: boolean;
 }
 
 export interface ModelOutputSearchPayload {
@@ -626,6 +779,10 @@ export interface ModelEvaluatePayload {
 
 export interface WorkflowGetPayload {
   workflowIdOrName: string;
+  /** asks for the stored definition too */
+  withDefinition?: boolean;
+  /** asks for the effective run retention; an older serve leaves it out */
+  withRunRetention?: boolean;
 }
 
 export interface WorkflowHistoryGetPayload {
@@ -700,6 +857,7 @@ export interface GateTargetPayload {
 }
 
 export interface WorkflowApprovePayload extends GateTargetPayload {
+  idempotencyKey?: string;
   workflowIdOrName: string;
   reason?: string;
   runId?: string;
@@ -719,6 +877,11 @@ export type WorkflowSignalPayload =
   | {
     workflow: string;
     key: string;
+    /**
+     * send only to a server advertising the signal-scope capability; an older
+     * one ignores it and signals whichever run holds the key
+     */
+    scope?: string;
     payload: unknown;
     /**
      * true from a client that reads a pending reply; older clients read data of
@@ -732,6 +895,12 @@ export type WorkflowSignalPayload =
      * upgrade_required with nothing delivered or stored
      */
     acceptsReceipt?: boolean;
+    /**
+     * true from a client that reads a started reply; without it a signal that
+     * starts a run is answered with the receipt alone, or refused
+     * upgrade_required when the client cannot read that either
+     */
+    acceptsStarted?: boolean;
     idempotencyKey?: string;
   };
 
@@ -745,10 +914,18 @@ export interface WorkflowWaitsPayload {
 }
 
 export interface WorkflowRejectPayload extends GateTargetPayload {
+  idempotencyKey?: string;
   workflowIdOrName: string;
   reason?: string;
   runId?: string;
   decidedBy?: string;
+}
+
+export interface WorkflowRecoverPayload {
+  workflowIdOrName: string;
+  runId?: string;
+  acknowledgeUnknown?: boolean;
+  assessOnly?: boolean;
 }
 
 export interface WorkflowCancelPayload {
@@ -804,6 +981,27 @@ export interface VaultAnnotatePayload {
   clear?: boolean;
 }
 
+/** Needs read on access:swamp/repo-files; an app also needs a files: pattern for the path. */
+export interface FileReadPayload {
+  path: string;
+  /** "text" (the default) must be UTF-8; "bytes" comes back as base64. */
+  encoding?: "text" | "bytes";
+  ifDigest?: string;
+}
+
+export interface FileListPayload {
+  /** An app may leave this out for all of its own files: patterns. */
+  patterns?: string[];
+}
+
+export interface FileReadResponse {
+  data: RepoFileReadData;
+}
+
+export interface FileListResponse {
+  data: RepoFileListData;
+}
+
 export interface WorkerListPayload {
   showAll?: boolean;
   /**
@@ -835,7 +1033,20 @@ export interface WorkspaceNamePayload {
   name: string;
 }
 
+export interface WorkspaceLogPayload {
+  name: string;
+  /** 1 to 1000, 200 when left out */
+  lines?: number;
+  /** keep sending new lines until the caller cancels or the follow ends */
+  follow?: boolean;
+}
+
 export type DatastoreStatusPayload = Record<string, never>;
+
+export interface DatastoreLogPayload {
+  since?: number;
+  limit?: number;
+}
 
 export type ExtensionListPayload = Record<string, never>;
 
@@ -964,6 +1175,7 @@ export interface WorkflowEvaluatePayload {
 export interface WorkflowTriggerSetPayload {
   workflowName: string;
   schedule: string;
+  timezone?: string;
   inputs?: Record<string, unknown>;
   catchUp?: TriggerCatchUp;
 }
@@ -995,6 +1207,8 @@ export interface TriggerCatchUp {
 
 export interface EffectiveTrigger {
   readonly schedule: string | null;
+  /** the zone schedule is read in; null is the serve host's zone */
+  readonly timezone: string | null;
   readonly inputs: Record<string, unknown>;
   readonly catchUp: TriggerCatchUp | null;
 }
@@ -1004,10 +1218,17 @@ export interface WorkflowTriggerGetResult {
   readonly builtIn: EffectiveTrigger | null;
   readonly override: {
     readonly schedule?: string;
+    readonly timezone?: string;
     readonly inputs?: Record<string, unknown>;
     readonly catchUp?: TriggerCatchUp;
   } | null;
   readonly effective: EffectiveTrigger;
+  /** the workflow's own signal trigger; serve.yaml cannot override one */
+  readonly signal?: {
+    readonly key: string;
+    readonly scope?: string;
+    readonly inputs: Record<string, unknown>;
+  };
 }
 
 export interface VaultCreatePayload {
@@ -1047,6 +1268,7 @@ export interface WorkerTokenCreatePayload {
   durationMs: number;
   vaultName?: string;
   maxEnrollments?: number | "unlimited";
+  labels?: Record<string, string>;
 }
 
 export interface WorkerTokenListPayload {
@@ -1066,6 +1288,37 @@ export interface WorkerTokenRevealPayload {
   name: string;
 }
 
+export interface FederationTokenCreatePayload {
+  name: string;
+  durationMs?: number;
+}
+
+export interface FederationNamePayload {
+  name: string;
+}
+
+export interface FederationShareListPayload {
+  member?: string;
+}
+
+export interface FederationShareGetPayload {
+  member: string;
+  /** an instance id, or a prefix of one naming a single instance */
+  instance: string;
+  share?: string;
+  version?: number;
+}
+
+/** the CLI's own federation.share.get; apps read shares with data.query */
+export interface FederationShareGetInPartsPayload
+  extends FederationShareGetPayload {
+  /**
+   * answer with the document as JSON text in federation.share.get.part frames
+   * before the reply; a serve that predates it drops the key and replies whole
+   */
+  inParts?: boolean;
+}
+
 export interface DataGcPayload {
   dryRun?: boolean;
 }
@@ -1078,6 +1331,8 @@ export interface RunGcPayload {
   dryRun?: boolean;
   workflowRunRetentionDays?: number;
   outputRetentionDays?: number;
+  /** a workflow name or ID: collects only that workflow's runs */
+  workflow?: string;
 }
 
 export type ClusterInstancesPayload = Record<string, never>;
@@ -1126,6 +1381,16 @@ export type ServerRequest =
   | { type: "model.get"; id: string; payload: ModelGetPayload }
   | { type: "model.create"; id: string; payload: ModelCreatePayload }
   | { type: "model.delete"; id: string; payload: ModelDeletePayload }
+  | {
+    type: "model.lifecycle.set";
+    id: string;
+    payload: ModelLifecycleSetPayload;
+  }
+  | {
+    type: "model.lifecycle.history";
+    id: string;
+    payload: ModelLifecycleHistoryPayload;
+  }
   | { type: "model.search"; id: string; payload?: ModelSearchPayload }
   | {
     type: "model.method.describe";
@@ -1156,6 +1421,11 @@ export type ServerRequest =
     type: "model.usage.summary";
     id: string;
     payload?: ModelUsageSummaryPayload;
+  }
+  | {
+    type: "execution.search";
+    id: string;
+    payload?: ExecutionSearchPayload;
   }
   | {
     type: "model.method.history.get";
@@ -1220,6 +1490,7 @@ export type ServerRequest =
   | { type: "workflow.signal"; id: string; payload: WorkflowSignalPayload }
   | { type: "workflow.waits"; id: string; payload?: WorkflowWaitsPayload }
   | { type: "workflow.resume"; id: string; payload: WorkflowResumePayload }
+  | { type: "workflow.recover"; id: string; payload: WorkflowRecoverPayload }
   | { type: "workflow.cancel"; id: string; payload: WorkflowCancelPayload }
   | { type: "vault.get"; id: string; payload: VaultGetPayload }
   | { type: "vault.put"; id: string; payload: VaultPutPayload }
@@ -1251,6 +1522,8 @@ export type ServerRequest =
     payload?: ReportTypeSearchPayload;
   }
   | { type: "worker.list"; id: string; payload?: WorkerListPayload }
+  | { type: "file.read"; id: string; payload: FileReadPayload }
+  | { type: "file.list"; id: string; payload?: FileListPayload }
   | {
     type: "worker.queue.list";
     id: string;
@@ -1270,6 +1543,8 @@ export type ServerRequest =
   | { type: "workspace.resume"; id: string; payload: WorkspaceNamePayload }
   | { type: "workspace.delete"; id: string; payload: WorkspaceNamePayload }
   | { type: "workspace.sign-in"; id: string; payload: WorkspaceNamePayload }
+  | { type: "workspace.log"; id: string; payload: WorkspaceLogPayload }
+  | { type: "host.get"; id: string }
   | { type: "datastore.status"; id: string; payload?: DatastoreStatusPayload }
   | {
     type: "datastore.setup.extension";
@@ -1278,6 +1553,8 @@ export type ServerRequest =
   }
   | { type: "datastore.claim"; id: string; payload: DatastoreClaimPayload }
   | { type: "datastore.release"; id: string }
+  | { type: "datastore.history.compact"; id: string }
+  | { type: "datastore.log"; id: string; payload?: DatastoreLogPayload }
   | { type: "vault.migrate"; id: string; payload: VaultMigratePayload }
   | { type: "extension.list"; id: string; payload?: ExtensionListPayload }
   | { type: "app.list"; id: string }
@@ -1477,6 +1754,52 @@ export type ServerRequest =
     type: "serve.config";
     id: string;
     payload?: ServeConfigPayload;
+  }
+  // accepted only by a serve that built a federation hub; see validateServerRequest
+  | {
+    type: "federation.member.list";
+    id: string;
+    payload?: Record<string, never>;
+  }
+  | {
+    type: "federation.member.get";
+    id: string;
+    payload: FederationNamePayload;
+  }
+  | {
+    type: "federation.member.remove";
+    id: string;
+    payload: FederationNamePayload;
+  }
+  | {
+    type: "federation.token.create";
+    id: string;
+    payload: FederationTokenCreatePayload;
+  }
+  | {
+    type: "federation.token.list";
+    id: string;
+    payload?: Record<string, never>;
+  }
+  | {
+    type: "federation.token.revoke";
+    id: string;
+    payload: FederationNamePayload;
+  }
+  | {
+    type: "federation.share.list";
+    id: string;
+    payload?: FederationShareListPayload;
+  }
+  | {
+    type: "federation.share.get";
+    id: string;
+    payload: FederationShareGetPayload;
+  }
+  | {
+    type: "federation.link.get";
+    id: string;
+    payload?: Record<string, never>;
   };
 
 export interface SerializedEvent {
@@ -1554,6 +1877,23 @@ export interface AccessCanIDecision {
    * `approve` or `signal` through `run`, `tag` through `write`.
    */
   impliedBy?: "run" | "write";
+  /** no grant decided the request; admin on access:* allows it */
+  adminFallback?: true;
+}
+
+/** depends: a condition only the request itself can settle */
+export type AccessVerdict = "yes" | "no" | "depends";
+
+/**
+ * what an agent is told of its caller's rights: no grant, pattern, condition or
+ * id, since the answer goes to a model provider
+ */
+export interface AccessCanIVerdicts {
+  action: string;
+  resource: string;
+  method?: string;
+  callerMay: AccessVerdict;
+  agentMay: AccessVerdict;
 }
 
 export interface AccessCanIResponse {
@@ -1564,6 +1904,8 @@ export interface AccessCanIResponse {
   signalRequiresExplicitGrant?: boolean;
   tagRequiresExplicitGrant?: boolean;
   runVaultAccess?: RunVaultAccessReport;
+  /** a listing: the principal holds admin on access:* */
+  adminFallback?: true;
 }
 
 export interface AccessReloadFileResult {
@@ -1593,6 +1935,8 @@ export interface ServeReloadResponse {
   webhooksReloaded?: number;
   /** audit sinks in force after the reload, when serve has an audit pipeline */
   auditSinks?: number;
+  /** event sources in force after the reload, without those stopped or known to lack a grant */
+  eventSources?: number;
   /** what the serve.yaml edit changed, setting by setting */
   settings?: ServeReloadSettingsReport;
   /** serve.yaml failed the startup checks, so nothing in it was applied */
@@ -1611,10 +1955,24 @@ export interface ServeReloadSettingsReport {
 
 export interface DataGetResponse {
   data: Record<string, unknown>;
+  /** set only for inParts: how many parts carried the content, emptied in data */
+  contentParts?: number;
+  /** set only for inParts: the content's length in UTF-16 code units */
+  contentLength?: number;
+}
+
+export interface DataGetPartPayload {
+  content: string;
 }
 
 export interface DataQueryResponse {
   data: Record<string, unknown>;
+  /** set only for inParts: how many matches the parts carried, absent from data */
+  partItems?: number;
+}
+
+export interface DataQueryPartPayload {
+  items: unknown[];
 }
 
 export interface DataListResponse {
@@ -1622,6 +1980,10 @@ export interface DataListResponse {
 }
 
 export interface DataSearchResponse {
+  data: Record<string, unknown>;
+}
+
+export interface ModelLifecycleHistoryResponse {
   data: Record<string, unknown>;
 }
 
@@ -1649,6 +2011,10 @@ export interface ModelDeleteResponse {
   data: Record<string, unknown>;
 }
 
+export interface ModelLifecycleSetResponse {
+  data: Record<string, unknown>;
+}
+
 export interface ModelSearchResponse {
   data: Record<string, unknown>;
 }
@@ -1663,6 +2029,14 @@ export interface ModelOutputGetResponse {
 
 export interface ModelOutputDataResponse {
   data: Record<string, unknown>;
+  /** set only for inParts: how many parts carried the value's JSON text, its data emptied */
+  dataParts?: number;
+  /** set only for inParts: that text's length in UTF-16 code units */
+  dataLength?: number;
+}
+
+export interface ModelOutputDataPartPayload {
+  content: string;
 }
 
 export interface ModelOutputLogsResponse {
@@ -1707,6 +2081,60 @@ export interface ModelUsageSummaryData {
 
 export interface ModelUsageSummaryResponse {
   data: ModelUsageSummaryData;
+}
+
+export interface ExecutionSearchResponse {
+  data: {
+    results: Array<
+      | {
+        kind: "workflow";
+        runId: string;
+        workflowId: string;
+        workflowName: string;
+        status: string;
+        startedAt?: string;
+        durationMs?: number;
+        triggerSource?: string;
+        stepProgress?: { completed: number; total: number };
+        failedStep?: string;
+        failureReason?: string;
+      }
+      | {
+        kind: "behavior";
+        runId: string;
+        definitionId: string;
+        /** Absent once the behavior is deleted. */
+        modelName?: string;
+        type: string;
+        methodName: string;
+        status: string;
+        startedAt: string;
+        durationMs?: number;
+      }
+    >;
+    totals: {
+      runs: number;
+      succeeded: number;
+      failed: number;
+      cancelled: number;
+      running: number;
+      suspended: number;
+      durationMs: number;
+    };
+    /** By UTC hour, when asked for. */
+    timeline?: Array<{
+      start: string;
+      runs: number;
+      succeeded: number;
+      failed: number;
+      cancelled: number;
+    }>;
+  };
+  total: number;
+  since?: string;
+  oldestStartedAt?: string;
+  /** Set while behavior runs are not all read yet: ask again shortly. */
+  behaviorRuns?: "loading" | "refreshing";
 }
 
 export interface ModelMethodHistoryGetResponse {
@@ -1826,6 +2254,10 @@ export interface WorkflowApproveResponse {
   data: Record<string, unknown>;
 }
 
+export interface WorkflowRecoverResponse {
+  data: WorkflowRecoverData;
+}
+
 export interface WorkflowRejectResponse {
   data: Record<string, unknown>;
 }
@@ -1865,6 +2297,7 @@ export interface WorkflowSignalResponseData {
    */
   duplicate?: true;
   key?: string;
+  scope?: string;
   workflowId?: string;
   workflowName?: string;
   runId?: string;
@@ -1872,6 +2305,7 @@ export interface WorkflowSignalResponseData {
   stepName?: string;
   awaitingResume?: boolean;
   runRecordAvailable?: boolean;
+  nestedRuns?: "finished" | "unread";
   resumeCommand?: string;
   /**
    * True when a wait took the signal from where it was held. `awaitingResume`
@@ -1893,8 +2327,11 @@ export interface WorkflowSignalPendingResponseData {
     idempotencyKey?: string;
   };
   heldUntil: string;
+  /** held until the item's busy run ends, whatever heldUntil says */
+  heldForRun?: true;
   duplicate?: true;
   key?: string;
+  scope?: string;
   workflowId?: string;
   workflowName?: string;
   /**
@@ -1906,6 +2343,8 @@ export interface WorkflowSignalPendingResponseData {
     waitId: string;
     settledAs: "accepted" | "timed_out" | "cancelled";
     settledAt: string;
+    /** with timed_out */
+    deadline?: string;
     receipt?: { id: string; receivedAt: string; submittedBy: string };
   };
 }
@@ -1924,21 +2363,46 @@ export interface WorkflowSignalAcceptedResponseData {
   duplicate?: true;
 }
 
+/** a signal for a workflow's signal trigger key that started a run */
+export interface WorkflowSignalStartedResponseData {
+  signal: {
+    id: string;
+    receivedAt: string;
+    submittedBy: string;
+    idempotencyKey?: string;
+  };
+  key: string;
+  scope?: string;
+  workflowId: string;
+  workflowName: string;
+  runId: string;
+  duplicate?: true;
+}
+
 export type WorkflowSignalResponse =
   | {
     data: WorkflowSignalResponseData;
     pending?: undefined;
     accepted?: undefined;
+    started?: undefined;
   }
   | {
     data?: undefined;
     pending: WorkflowSignalPendingResponseData;
     accepted?: undefined;
+    started?: undefined;
   }
   | {
     data?: undefined;
     pending?: undefined;
     accepted: WorkflowSignalAcceptedResponseData;
+    started?: undefined;
+  }
+  | {
+    data?: undefined;
+    pending?: undefined;
+    accepted?: undefined;
+    started: WorkflowSignalStartedResponseData;
   };
 
 export interface WorkflowWaitsResponse {
@@ -1990,6 +2454,8 @@ export interface AuditQueryResponse {
   events: readonly Record<string, unknown>[];
   cursor?: string;
   total?: number;
+  /** serve stopped at a load limit, so total is a lower bound */
+  truncated?: boolean;
 }
 
 export interface AuditVerifyResponse {
@@ -2068,6 +2534,32 @@ export interface HostedWorkspaceSummaryData {
   reason: string | null;
   /** host: one a request created; operator: a repo the host's user registered. An older root sends none */
   owner?: "host" | "operator";
+  /** this and the next three: sent by a gated host's root only */
+  start?: "attached" | null;
+  heldBy?:
+    | "background"
+    | "not_running"
+    | "stopped_by_terminal"
+    | "terminal_closed"
+    | "terminal"
+    | null;
+  changedAt?: string | null;
+  /** when the host last wrote its status file */
+  observedAt?: string | null;
+  /** sent by a gated host's root only: when the host next starts it, set only in backoff */
+  retryAt?: string | null;
+  /** sent by a gated host's root only: what its serve last reported, running or not */
+  authMode?: "none" | "token" | "oauth" | null;
+  /** sent by a gated host's root only: when the code of the OAuth approval its serve waits on expires; null when it waits on none */
+  approvalExpiresAt?: string | null;
+  /** sent by a gated host's root on list only: what this caller may do */
+  allowed?: {
+    suspend: boolean;
+    resume: boolean;
+    delete: boolean;
+    /** workspace.get gives this caller the code of a pending approval */
+    approve: boolean;
+  };
 }
 
 export interface HostedWorkspaceChangeData {
@@ -2081,15 +2573,82 @@ export interface WorkspaceCreateResponse {
 }
 
 export interface WorkspaceListResponse {
-  data: { workspaces: HostedWorkspaceSummaryData[] };
+  data: {
+    workspaces: HostedWorkspaceSummaryData[];
+    /** sent by a console root only: the console views this caller may open */
+    consoleViews?: HostConsoleViews;
+  };
+}
+
+export interface HostConsoleViews {
+  /** admin on access:audit, which audit.query needs */
+  activity: boolean;
+  /** read on access:grant, which access.grant.list needs */
+  access: boolean;
 }
 
 export interface WorkspaceGetResponse {
-  data: HostedWorkspaceSummaryData;
+  data: HostedWorkspaceSummaryData & {
+    /** sent by a gated host's root only; null unless a request created it */
+    creator?: string | null;
+    /** sent with creator: the username the root knows for an oauth creator */
+    creatorName?: string | null;
+    /** set only while it is ready; this and the next three are sent by a gated host's root only */
+    upSince?: string | null;
+    /** code is null for a signal, or a serve that could not be started */
+    lastExit?: { code: number | null; at: string } | null;
+    /** why the host will not run it, as one of a fixed list of causes */
+    refusal?: HostedWorkspaceRefusal | null;
+    registeredAt?: string | null;
+    /** sent by a gated host's root to its admins only */
+    folder?: string | null;
+    /** sent by a gated host's root only: how its repo is set up, as its serve last reported */
+    repo?: {
+      deploymentMode: string;
+      datastoreKind: string;
+      datastoreFormat: string;
+      vaultKinds: string[];
+      extensions: { name: string; version: string }[];
+      /** more than extensions holds when some were left out */
+      extensionsTotal: number;
+      reportedAt: string;
+    } | null;
+    /** sent by a gated host's root only, to a caller who may give the approval; never logged */
+    approval?: {
+      code: string;
+      url: string;
+      host: string;
+      /** null when the URL is not on the root's own provider */
+      link: string | null;
+      secondsLeft: number;
+    } | null;
+  };
 }
 
 export interface WorkspaceChangeResponse {
   data: HostedWorkspaceChangeData;
+}
+
+export type { HostGetData };
+
+export interface HostGetResponse {
+  data: HostGetData;
+}
+
+/** the first reply carries the tail; with follow, later ones the lines written since */
+export interface WorkspaceLogResponse {
+  data: {
+    name: string;
+    lines: {
+      time: string;
+      source: string;
+      level: string;
+      message: string;
+    }[];
+    skipped: number;
+    truncated: boolean;
+    following: boolean;
+  };
 }
 
 /** the code is never logged */
@@ -2135,6 +2694,32 @@ export interface DatastoreClaimResponse {
 
 export interface DatastoreReleaseResponse {
   data: { released: boolean; address?: string; claimedAt?: string };
+}
+
+export interface DatastoreHistoryCompactResponse {
+  data:
+    | { applies: false }
+    | {
+      applies: true;
+      outcome: "compacted" | "timed_out";
+      compacted: number;
+      batches: number;
+      released: number;
+      partitions: number;
+      compactedThrough: number;
+      budgetMs?: number;
+    }
+    | {
+      applies: true;
+      outcome: "not_due";
+      eligibleCommits: number;
+      minCommits: number;
+      retainCommits: number;
+    };
+}
+
+export interface DatastoreLogResponse {
+  data: DatastoreLogData;
 }
 
 export interface DatastoreSetupExtensionResponse {
@@ -2272,6 +2857,12 @@ export interface WorkflowDeleteResponse {
   data: Record<string, unknown>;
 }
 
+/** progress, sent once a batch of runs committed; not a confirmed outcome */
+export interface WorkflowDeletePartPayload {
+  deleted: number;
+  total: number;
+}
+
 export interface WorkflowEditResponse {
   data: Record<string, unknown>;
 }
@@ -2324,6 +2915,7 @@ export interface WorkflowScheduleListEntry {
   workflowId: string;
   workflowName: string;
   schedule: string | null;
+  timezone?: string;
   source: "definition" | "override" | null;
   nextRun: string | null;
   paused: boolean;
@@ -2376,6 +2968,55 @@ export interface WorkerTokenRotateResponse {
 
 export interface WorkerTokenRevealResponse {
   data: Record<string, unknown>;
+}
+
+export interface FederationTokenCreateResponse {
+  token: JoinTokenView;
+  /** <name>.<secret>; the hub keeps only its hash, so this is the one copy */
+  joinToken: string;
+}
+
+export interface FederationTokenListResponse {
+  tokens: JoinTokenView[];
+}
+
+export interface FederationTokenRevokeResponse {
+  token: JoinTokenView;
+}
+
+export interface FederationLinkGetResponse {
+  link: HubLinkView;
+}
+
+export interface FederationMemberListResponse {
+  members: ServeMemberLiveRecord[];
+  /** the hub's time when it answered; absent from a serve that predates it */
+  now?: string;
+}
+
+export interface FederationMemberGetResponse {
+  member: ServeMemberLiveRecord;
+  now?: string;
+}
+
+/** remove answers with the record alone */
+export interface FederationMemberResponse {
+  member: ServeMemberRecord;
+}
+
+export interface FederationShareListResponse {
+  shares: ShareSummary[];
+}
+
+export interface FederationShareGetResponse extends ShareGetData {
+  /** set only for inParts: how many parts carried the document's JSON text, the record's document emptied */
+  documentParts?: number;
+  /** set only for inParts: that text's length in UTF-16 code units */
+  documentLength?: number;
+}
+
+export interface FederationShareGetPartPayload {
+  content: string;
 }
 
 export interface DataGcResponse {
@@ -2467,6 +3108,8 @@ export type ServerMessage =
     payload: {
       version: string;
       gitSha: string;
+      /** the repo's registered workspace name; absent when it is not registered */
+      workspaceName?: string;
       capabilities?: string[];
     };
   }
@@ -2482,11 +3125,17 @@ export type ServerMessage =
     payload: AccessGroupListIdpResponse;
   }
   | { type: "access.check"; id: string; payload: AccessCheckResponse }
-  | { type: "access.can-i"; id: string; payload: AccessCanIResponse }
+  | {
+    type: "access.can-i";
+    id: string;
+    payload: AccessCanIResponse | AccessCanIVerdicts;
+  }
   | { type: "access.reload"; id: string; payload: AccessReloadResponse }
   | { type: "serve.reload"; id: string; payload: ServeReloadResponse }
   | { type: "data.get"; id: string; payload: DataGetResponse }
+  | { type: "data.get.part"; id: string; payload: DataGetPartPayload }
   | { type: "data.query"; id: string; payload: DataQueryResponse }
+  | { type: "data.query.part"; id: string; payload: DataQueryPartPayload }
   | { type: "data.list"; id: string; payload: DataListResponse }
   | { type: "data.search"; id: string; payload: DataSearchResponse }
   | { type: "data.versions"; id: string; payload: DataVersionsResponse }
@@ -2495,6 +3144,16 @@ export type ServerMessage =
   | { type: "model.get"; id: string; payload: ModelGetResponse }
   | { type: "model.create"; id: string; payload: ModelCreateResponse }
   | { type: "model.delete"; id: string; payload: ModelDeleteResponse }
+  | {
+    type: "model.lifecycle.set";
+    id: string;
+    payload: ModelLifecycleSetResponse;
+  }
+  | {
+    type: "model.lifecycle.history";
+    id: string;
+    payload: ModelLifecycleHistoryResponse;
+  }
   | { type: "model.search"; id: string; payload: ModelSearchResponse }
   | {
     type: "model.method.describe";
@@ -2503,6 +3162,11 @@ export type ServerMessage =
   }
   | { type: "model.output.get"; id: string; payload: ModelOutputGetResponse }
   | { type: "model.output.data"; id: string; payload: ModelOutputDataResponse }
+  | {
+    type: "model.output.data.part";
+    id: string;
+    payload: ModelOutputDataPartPayload;
+  }
   | { type: "model.output.logs"; id: string; payload: ModelOutputLogsResponse }
   | {
     type: "model.output.search";
@@ -2513,6 +3177,11 @@ export type ServerMessage =
     type: "model.usage.summary";
     id: string;
     payload: ModelUsageSummaryResponse;
+  }
+  | {
+    type: "execution.search";
+    id: string;
+    payload: ExecutionSearchResponse;
   }
   | {
     type: "model.method.history.get";
@@ -2568,6 +3237,7 @@ export type ServerMessage =
   | { type: "workflow.reject"; id: string; payload: WorkflowRejectResponse }
   | { type: "workflow.signal"; id: string; payload: WorkflowSignalResponse }
   | { type: "workflow.waits"; id: string; payload: WorkflowWaitsResponse }
+  | { type: "workflow.recover"; id: string; payload: WorkflowRecoverResponse }
   | { type: "workflow.cancel"; id: string; payload: WorkflowCancelResponse }
   | { type: "vault.get"; id: string; payload: VaultGetResponse }
   | { type: "vault.put"; id: string; payload: VaultPutResponse }
@@ -2600,6 +3270,8 @@ export type ServerMessage =
     payload: ReportTypeSearchResponse;
   }
   | { type: "worker.list"; id: string; payload: WorkerListResponse }
+  | { type: "file.read"; id: string; payload: FileReadResponse }
+  | { type: "file.list"; id: string; payload: FileListResponse }
   | {
     type: "worker.queue.list";
     id: string;
@@ -2619,6 +3291,8 @@ export type ServerMessage =
   | { type: "workspace.resume"; id: string; payload: WorkspaceChangeResponse }
   | { type: "workspace.delete"; id: string; payload: WorkspaceChangeResponse }
   | { type: "workspace.sign-in"; id: string; payload: WorkspaceSignInResponse }
+  | { type: "workspace.log"; id: string; payload: WorkspaceLogResponse }
+  | { type: "host.get"; id: string; payload: HostGetResponse }
   | { type: "datastore.status"; id: string; payload: DatastoreStatusResponse }
   | {
     type: "datastore.setup.extension";
@@ -2631,6 +3305,12 @@ export type ServerMessage =
     id: string;
     payload: DatastoreReleaseResponse;
   }
+  | {
+    type: "datastore.history.compact";
+    id: string;
+    payload: DatastoreHistoryCompactResponse;
+  }
+  | { type: "datastore.log"; id: string; payload: DatastoreLogResponse }
   | { type: "vault.migrate"; id: string; payload: VaultMigrateResponse }
   | { type: "extension.list"; id: string; payload: ExtensionListResponse }
   | { type: "app.list"; id: string; payload: AppListResponse }
@@ -2735,6 +3415,11 @@ export type ServerMessage =
   }
   | { type: "workflow.create"; id: string; payload: WorkflowCreateResponse }
   | { type: "workflow.delete"; id: string; payload: WorkflowDeleteResponse }
+  | {
+    type: "workflow.delete.part";
+    id: string;
+    payload: WorkflowDeletePartPayload;
+  }
   | { type: "workflow.edit"; id: string; payload: WorkflowEditResponse }
   | {
     type: "workflow.trigger.set";
@@ -2835,4 +3520,54 @@ export type ServerMessage =
     type: "serve.config";
     id: string;
     payload: ServeConfigResponse;
+  }
+  | {
+    type: "federation.member.list";
+    id: string;
+    payload: FederationMemberListResponse;
+  }
+  | {
+    type: "federation.member.get";
+    id: string;
+    payload: FederationMemberGetResponse;
+  }
+  | {
+    type: "federation.member.remove";
+    id: string;
+    payload: FederationMemberResponse;
+  }
+  | {
+    type: "federation.token.create";
+    id: string;
+    payload: FederationTokenCreateResponse;
+  }
+  | {
+    type: "federation.token.list";
+    id: string;
+    payload: FederationTokenListResponse;
+  }
+  | {
+    type: "federation.token.revoke";
+    id: string;
+    payload: FederationTokenRevokeResponse;
+  }
+  | {
+    type: "federation.share.list";
+    id: string;
+    payload: FederationShareListResponse;
+  }
+  | {
+    type: "federation.share.get";
+    id: string;
+    payload: FederationShareGetResponse;
+  }
+  | {
+    type: "federation.share.get.part";
+    id: string;
+    payload: FederationShareGetPartPayload;
+  }
+  | {
+    type: "federation.link.get";
+    id: string;
+    payload: FederationLinkGetResponse;
   };

@@ -46,7 +46,8 @@ const t = data?.data.totals; // runs, succeeded, failed, cancelled, running…
 
 Recent runs: `useRequest("workflow.run.search", { since: "24h", limit: 50 })`
 gives `data.results[]` with `runId`, `workflowName`, `status`, `startedAt`,
-`duration`, `failedStep`, `failureReason`, `stepProgress`.
+`duration`, `failedStep`, `failureReason`, `approvalRejected` (a failed run
+stopped by a rejected approval), `parentRun` (on a nested run), `stepProgress`.
 
 ## Live data view
 
@@ -68,7 +69,8 @@ const hosts = data?.data.results.map((r) => r.content) ?? [];
 ```
 
 - A query returns each item's latest version unless the predicate names
-  `version`; add `version >= 0` for history. In predicates, fields of the
+  `version`; add `version >= 0` for history. With `specName == "<spec>"` it
+  returns each item's newest version of that spec. In predicates, fields of the
   written JSON are `attributes.<k>` (`attributes.status == "down"`).
 - In the reply, `content` is the parsed JSON a method wrote; validate its shape
   before use, since an older version of the behavior may have written something
@@ -276,10 +278,32 @@ to one component.
 `navigate(path)`, which updates the dashboard's address bar so a view can be
 bookmarked and shared. Switch views on `path`; there is no router to install.
 
+Make each link to a view with `useAppLink(path)` (platform `"1.11"`): its `href`
+is the view's dashboard address, so Cmd-click and middle-click open it in a new
+dashboard tab, and its `onClick` moves in place on a plain click. A bare `href`
+would carry the frame's own address, which opens a broken page.
+
 ```tsx
-const { path, navigate } = useSwamp();
+const { path } = useSwamp();
 const runId = path.startsWith("/runs/") ? path.slice(6) : null;
-<Button onClick={() => navigate(`/runs/${id}`)}>Open</Button>;
+
+function RunLink({ id }: { id: string }) {
+  const link = useAppLink(`/runs/${encodeURIComponent(id)}`);
+  return <a {...link}>Open</a>;
+}
+```
+
+Keep `navigate(path)` for moves that are not links, such as after a form saves.
+Each move adds a history entry (platform `"1.14"`), so browser Back returns to
+the previous view; pass `{ replace: true }` when the move fixes up an address,
+such as defaulting `/runs/42` to `/runs/42/steps`.
+
+A form that edits something reports unsaved changes, and clears them on save or
+discard, so the dashboard asks before Back or a reload loses them:
+
+```tsx
+const [draft, setDraft] = useState(saved);
+useUnsavedChanges(draft !== saved);
 ```
 
 ## Large result sets

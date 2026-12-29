@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { ModelOutputSearchReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
   type CommandSyntax,
@@ -49,8 +50,9 @@ import { createModelOutputGetRenderer } from "../../presentation/renderers/model
 import {
   createContext,
   type GlobalOptions,
-  interactiveOutputMode,
   resolveRepoDir,
+  searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
@@ -109,10 +111,11 @@ export async function modelOutputSearchAction(
         type: "model.output.search",
         payload: { query },
       },
+      ModelOutputSearchReplySchema,
     );
     // a remote search prints a plain list and never starts the picker.
     const renderer = createModelOutputSearchRenderer(
-      interactiveOutputMode(ctx),
+      searchOutputMode(ctx).mode,
       undefined,
       labels,
       { interactive: false },
@@ -129,7 +132,7 @@ export async function modelOutputSearchAction(
     return;
   }
 
-  const effectiveMode = interactiveOutputMode(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
   const libCtx = createLibSwampContext();
   ctx.logger.debug`Searching outputs with query: ${query ?? "(none)"}`;
 
@@ -154,7 +157,7 @@ export async function modelOutputSearchAction(
       repoContext.definitionRepo,
       repoContext.unreadableContent,
     );
-  const fetchPreview = effectiveMode === "log"
+  const fetchPreview = picker
     ? createOutputFetchPreview(await getDeps())
     : undefined;
 
@@ -162,6 +165,7 @@ export async function modelOutputSearchAction(
     effectiveMode,
     fetchPreview,
     labels,
+    { interactive: picker },
   );
   await consumeStream(
     modelOutputSearch(libCtx, deps, { query }),
@@ -213,7 +217,7 @@ export function createModelOutputSearchCommand(syntax: CommandSyntax) {
   )).action((options: AnyOptions, query?: string) =>
     modelOutputSearchAction(options, query, syntax.surface)
   );
-  return recordDefiningModule(command, import.meta.url);
+  return withStdinJsonFallback(recordDefiningModule(command, import.meta.url));
 }
 
 export const modelOutputSearchCommand = createModelOutputSearchCommand(

@@ -40,6 +40,12 @@ export const DISPATCH_ENV_ALLOW_HELP =
   "'dispatch-env-allow: []' in serve.yaml or an empty SWAMP_DISPATCH_ENV_ALLOW " +
   "(env: SWAMP_DISPATCH_ENV_ALLOW)";
 
+export const RESERVED_WORKER_LABELS_HELP =
+  "Comma-separated label keys a worker may carry only when its enrollment token " +
+  "supplies them (a label bound with 'swamp worker token create --label', or a fleet " +
+  "token's automatic fleet label); a worker that sets one itself is refused. " +
+  "Restart serve to change it (env: SWAMP_RESERVED_WORKER_LABELS)";
+
 export const ADDRESS_DESCRIPTION =
   "The address clients reach this serve at, as they put it in serverAddress. " +
   "Required to write a v3 datastore 'swamp datastore claim' gave to that address";
@@ -53,6 +59,12 @@ export const OAUTH_CLIENT_SECRET_FILE_DESCRIPTION =
   "Path to a file containing the secret of the OAuth client named by " +
   "--oauth-client-id; used for this run only and never stored. Overrides " +
   "SWAMP_OAUTH_CLIENT_SECRET_FILE and SWAMP_OAUTH_CLIENT_SECRET";
+
+export const ALLOW_CLEARTEXT_ADVERTISE_DESCRIPTION =
+  "Start in team mode even when this node's team address, or the leader's, " +
+  "is plain http to a host that is not loopback: the team's peer key and " +
+  "forwarded credentials then cross the network unencrypted (serve.yaml: " +
+  "allow-cleartext-advertise)";
 
 export const ADVERTISE_ADDRESS_DESCRIPTION =
   "This node's own http(s) address, as the other serve nodes sharing its " +

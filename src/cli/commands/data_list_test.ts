@@ -17,7 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
+import { UserError } from "../../domain/errors.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 
 import "../../domain/models/models.ts";
@@ -70,4 +71,55 @@ Deno.test("dataListCommand has --behavior option with its --model alias", async 
   const options = dataListCommand.getOptions();
   const modelOpt = options.find((o) => o.name === "behavior");
   assertEquals(modelOpt?.flags, ["--behavior", "--model"]);
+});
+
+Deno.test("dataListCommand has --behavior-type option", async () => {
+  const mod = await import("./data_list.ts");
+  const command = Object.values(mod).find((v) =>
+    typeof (v as { getOptions?: unknown }).getOptions === "function"
+  ) as { getOptions: () => Array<{ name: string; flags: string[] }> };
+  const option = command.getOptions().find((o) => o.name === "behavior-type");
+  assertEquals(option?.flags, ["--behavior-type"]);
+});
+
+Deno.test("requestRemoteDataList: a run id is sent with a workflow and refused with a behavior", async () => {
+  const { requestRemoteDataList } = await import("./data_list.ts");
+  const sent: unknown[] = [];
+  const listed = {
+    workflowId: "w1",
+    workflowName: "deploy",
+    runId: "run-1",
+    runStatus: "succeeded",
+    groups: [],
+    total: 0,
+  };
+  const serve = {
+    server: "ws://serve.test:9090",
+    remoteIndicator: false as const,
+    fetch: ((_input: string | URL | Request, init?: RequestInit) => {
+      const request = JSON.parse(String(init?.body));
+      sent.push(request.payload);
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            type: "data.list",
+            id: request.id,
+            payload: { data: listed },
+          }) + "\n",
+          { status: 200, headers: { "content-type": "application/x-ndjson" } },
+        ),
+      );
+    }) as typeof fetch,
+  };
+  const error = await assertRejects(
+    () => requestRemoteDataList(serve, { modelIdOrName: "m", runId: "run-1" }),
+    UserError,
+    "--workflow",
+  );
+  assertEquals(error.code, "validation_failed");
+  assertEquals(sent, []);
+
+  const ofRun = { workflowName: "deploy", runId: "run-1" };
+  assertEquals(await requestRemoteDataList(serve, ofRun) as unknown, listed);
+  assertEquals(sent, [ofRun]);
 });

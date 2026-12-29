@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { whenRunCommits } from "../../infrastructure/persistence/repo_unit_of_work.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
@@ -29,13 +30,17 @@ import {
   requireInitializedRepoReadOnly,
   requireInitializedRepoUnlocked,
   resolveDatastoreForRepo,
+  tryBehaviorLockOf,
 } from "../repo_context.ts";
 import { V3_WRITER_BUSY_CODE } from "../../domain/datastore_v3/writer_lease.ts";
 import { runCommandInRootUnit } from "../command_root_unit.ts";
 import type { WorkflowRunClaims } from "../../domain/workflows/run_claim.ts";
 import { renderNestedCascade } from "./nested_run_hints.ts";
 import { describeCauses, UserError } from "../../domain/errors.ts";
+import { resolveExtraHeaders } from "../../domain/auth/extra_headers.ts";
 import {
+  describeRefusedRedirect,
+  isRedirectStatus,
   normalizeServerUrl,
   redactServerUrl,
 } from "../../domain/auth/server_url.ts";
@@ -78,6 +83,8 @@ import {
   cancelOrphanedMethodRuns,
   type MethodRunOutputs,
   type OwnerLiveness,
+  type TryBehaviorLock,
+  warnDeferredMethodRuns,
   warnUnsettledMethodRuns,
 } from "../../domain/workflows/orphaned_run_reaper.ts";
 import {
@@ -144,14 +151,17 @@ export function buildServerCancelRequest(
   cancelUrl: string,
   token: string | undefined,
   reason: string | undefined,
+  extraHeaders: Record<string, string> = resolveExtraHeaders(),
 ): Request {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-  };
-  if (token) headers["Authorization"] = `Bearer ${token}`;
+  // set() so a pass-through header of any casing cannot join a protocol header
+  const headers = new Headers(extraHeaders);
+  headers.set("Content-Type", "application/json");
+  if (token) headers.set("Authorization", `Bearer ${token}`);
   return new Request(cancelUrl, {
     method: "POST",
     headers,
+    // a redirect would carry the token and pass-through headers elsewhere
+    redirect: "manual",
     ...(reason === undefined ? {} : { body: JSON.stringify({ reason }) }),
   });
 }
@@ -211,6 +221,17 @@ export async function sendServerCancel(
       ...(client ? { client } : {}),
       signal: AbortSignal.timeout(SERVER_CANCEL_TIMEOUT_MS),
     });
+    if (isRedirectStatus(response.status)) {
+      await response.body?.cancel();
+      throw new UserError(
+        describeRefusedRedirect(
+          request.url,
+          `/api/v1/cancel/workflow-run/${encodeURIComponent(runId)}`,
+          response.status,
+          response.headers.get("location"),
+        ),
+      );
+    }
     if (!response.ok) {
       throw serverCancelRejection(
         response.status,
@@ -329,6 +350,8 @@ export interface CancelLocalRunDeps {
   runClaims: WorkflowRunClaims;
   /** The method-run records of the stopped owner's steps. */
   outputRepo: MethodRunOutputs;
+  /** A stopped owner's outputs are settled only under their behavior's lock. */
+  tryBehaviorLock?: TryBehaviorLock;
   killProcess?: (
     pid: number,
     options: { maxWaitMs: number },
@@ -487,9 +510,14 @@ async function closeStoppedOwnerRuns(
   pid: number,
   cancelled: ReadonlySet<string>,
   reason: string,
-  { runTracker, outputRepo, liveness = localOwnerLiveness() }: Pick<
+  {
+    runTracker,
+    outputRepo,
+    tryBehaviorLock,
+    liveness = localOwnerLiveness(),
+  }: Pick<
     CancelLocalRunDeps,
-    "runTracker" | "outputRepo" | "liveness"
+    "runTracker" | "outputRepo" | "tryBehaviorLock" | "liveness"
   >,
 ): Promise<void> {
   if (!liveness.isDead(pid)) return;
@@ -498,14 +526,19 @@ async function closeStoppedOwnerRuns(
     row.isLocalTo(liveness.hostname, liveness.instanceId) &&
     (row.runKind === "model_method" || cancelled.has(row.id))
   );
-  const { failed, errors } = await cancelOrphanedMethodRuns(
+  const { failed, errors, deferred } = await cancelOrphanedMethodRuns(
     outputRepo,
     rows.filter((row) => row.runKind === "model_method"),
     OWNER_STOPPED_STEP_ERROR,
+    tryBehaviorLock,
   );
   warnUnsettledMethodRuns(failed.length, errors);
+  warnDeferredMethodRuns(deferred);
   const unsettled = new Set(failed.map((row) => row.id));
+  const left = new Set(deferred.map((row) => row.id));
   for (const row of rows) {
+    // its row stays running, so the next cancel finds it again
+    if (left.has(row.id)) continue;
     if (unsettled.has(row.id)) {
       runTracker.complete(row.id, "interrupted");
     } else {
@@ -719,8 +752,8 @@ export async function cancelLocalRun(
 
 /**
  * Stops, together and each once, the owners this checkout's run tracker
- * vouches for, and returns their pids. Needs no datastore writer: on a v3
- * datastore the owner holds it for the whole run, so cancel stops it first.
+ * vouches for, and returns their pids. Needs no datastore writer, so it can
+ * stop an owner that holds one for its whole run.
  */
 export async function stopLocalRunOwners(
   runs: readonly WorkflowRun[],
@@ -743,9 +776,9 @@ export async function stopLocalRunOwners(
 }
 
 /**
- * Whether cancel must stop a run's owner before it takes the datastore's
- * writer: on v3 the owner holds the writer for the whole run, in a team
- * member's checkout of serve's datastore as on one bound directly.
+ * Whether cancel stops a run's owner before it takes the writer: on v3 an owner
+ * may hold it for its whole run (bucket, team checkout, older swamp). The settle
+ * never relies on that: it reads each run under its claim, which catches it up.
  */
 export function ownerHoldsWriterOf(
   resolution: Pick<DatastoreResolutionResult, "engine">,
@@ -783,13 +816,56 @@ export async function openCancelWriter<T>(
 async function withRunTracker<T>(
   repoDir: string,
   fn: (runTracker: RunTrackerRepository) => Promise<T>,
+  repoContext?: Parameters<typeof whenRunCommits>[0],
 ): Promise<T> {
-  const runTracker = RunTrackerStore.fromSwampDir(swampPath(repoDir));
+  const runTracker = RunTrackerStore.fromSwampDir(
+    swampPath(repoDir),
+    repoContext === undefined ? {} : {
+      whenRunCommits: (runId, change) =>
+        whenRunCommits(repoContext, runId, change),
+    },
+  );
   try {
     return await fn(runTracker);
   } finally {
     runTracker.close();
   }
+}
+
+/**
+ * the tracker rows follow the records only once those have committed: a commit
+ * that fails throws before any row says cancelled
+ */
+async function runCancelUnit<T>(
+  repoContext: Parameters<typeof runCommandInRootUnit>[0],
+  repoDir: string,
+  reason: string,
+  cancel: () => Promise<T>,
+  cancelledRunIds: (result: T) => readonly string[],
+): Promise<T> {
+  // no push, so the saves stage into the unit instead of reaching the hook
+  // through signalChange's fallback
+  const result = await runCommandInRootUnit(
+    repoContext,
+    { push: undefined },
+    cancel,
+  );
+  const ids = cancelledRunIds(result);
+  if (ids.length === 0) return result;
+  try {
+    await withRunTracker(repoDir, (runTracker) => {
+      for (const id of ids) {
+        runTracker.closeWithRecord(id, "cancelled", reason);
+      }
+      return Promise.resolve();
+    });
+  } catch (error) {
+    cancelLogger
+      .warn`Run history could not be updated after the cancel; run 'swamp run doctor --fix' to correct it: ${
+      error instanceof Error ? error.message : String(error)
+    }`;
+  }
+  return result;
 }
 
 /** A run to cancel, with its workflow's definition when one still exists. */
@@ -1287,7 +1363,7 @@ async function cancelOnServe(
 
 type CancelContext = ReturnType<typeof createContext>;
 
-/** What a cancel did before it took the writer, on a datastore whose owner holds it. */
+/** What a cancel did before it took the writer, on a datastore whose owner may hold it. */
 export type PreStop =
   | {
     kind: "all";
@@ -1334,7 +1410,7 @@ function refuseLocalCancel(run: WorkflowRun): void {
 
 /**
  * Finds the runs to cancel through a read-only open and stops their owners,
- * so the writer the owners held is free for the settle that follows.
+ * so a writer an owner held for its whole run is free for the settle.
  */
 export async function stopOwnersBeforeWriter(
   cliCtx: CancelContext,
@@ -1564,70 +1640,71 @@ export const workflowCancelCommand = withRemoteOptions(
         nested,
         foreign,
         ...settled
-      } =
-        // In a root unit of work with no push, so the run saves stage into
-        // it instead of reaching the hook through signalChange's fallback
-        // (swamp-club#3056). Nothing pushes, as before.
-        await runCommandInRootUnit(
-          repoContext,
-          { push: undefined },
-          () =>
-            withRunTracker(
-              repoDir,
-              async (runTracker) => {
-                const { own, foreign } = splitForeignRuns(
-                  localRuns,
-                  runTracker,
-                  serveMode,
-                );
-                const liveness = localOwnerLiveness();
-                const stopping = own.filter(({ run }) =>
-                  waitsOnOwner(run, runTracker, liveness)
-                ).length;
-                if (stopping > 0 && cliCtx.outputMode !== "json") {
-                  cliCtx.logger
-                    .info`Stopping ${stopping} run(s); waiting up to ${STOP_GRACE_SECONDS}s for cleanup steps to finish (cancel again to stop immediately)`;
-                }
-                const result = await cancelAllLocalRuns(own, reason, {
-                  runRepo,
-                  findEvaluatedWorkflow,
-                  runTracker,
-                  runClaims,
-                  outputRepo: repoContext.outputRepo,
-                  preStopped,
-                });
-                // A nested run that was itself active is in the list and
-                // already cancelled; the cascade reaches the suspended ones
-                // the cancelled runs waited on (swamp-club#2867).
-                const cascade = localNestedCascade({
-                  workflowRepo,
-                  runRepo,
-                  runClaims,
-                  findEvaluatedWorkflow,
-                  runTracker,
-                });
-                const nested = emptyNestedCascade();
-                const cancelledIds = new Set(
-                  result.cancelled.map((entry) =>
-                    entry.runId
-                  ),
-                );
-                for (const { run } of own) {
-                  if (!cancelledIds.has(run.id)) continue;
-                  const ended = await runRepo
-                    .findById(createWorkflowId(run.workflowId), run.id)
-                    .catch(() => null);
-                  if (!ended) continue;
-                  mergeNestedCascade(nested, await cascade(ended));
-                }
-                return {
-                  ...result,
-                  nested: nestedCascadeFields(nested),
-                  foreign,
-                };
-              },
-            ),
-        );
+      } = await runCancelUnit(
+        repoContext,
+        repoDir,
+        reason,
+        () =>
+          withRunTracker(
+            repoDir,
+            async (runTracker) => {
+              const { own, foreign } = splitForeignRuns(
+                localRuns,
+                runTracker,
+                serveMode,
+              );
+              const liveness = localOwnerLiveness();
+              const stopping = own.filter(({ run }) =>
+                waitsOnOwner(run, runTracker, liveness)
+              ).length;
+              if (stopping > 0 && cliCtx.outputMode !== "json") {
+                cliCtx.logger
+                  .info`Stopping ${stopping} run(s); waiting up to ${STOP_GRACE_SECONDS}s for cleanup steps to finish (cancel again to stop immediately)`;
+              }
+              const result = await cancelAllLocalRuns(own, reason, {
+                runRepo,
+                findEvaluatedWorkflow,
+                runTracker,
+                runClaims,
+                outputRepo: repoContext.outputRepo,
+                tryBehaviorLock: tryBehaviorLockOf(
+                  datastoreConfig,
+                  repoContext,
+                ),
+                preStopped,
+              });
+              // A nested run that was itself active is in the list and
+              // already cancelled; the cascade reaches the suspended ones
+              // the cancelled runs waited on (swamp-club#2867).
+              const cascade = localNestedCascade({
+                workflowRepo,
+                runRepo,
+                runClaims,
+                findEvaluatedWorkflow,
+                runTracker,
+              });
+              const nested = emptyNestedCascade();
+              const cancelledIds = new Set(
+                result.cancelled.map((entry) => entry.runId),
+              );
+              for (const { run } of own) {
+                if (!cancelledIds.has(run.id)) continue;
+                const ended = await runRepo
+                  .findById(createWorkflowId(run.workflowId), run.id)
+                  .catch(() => null);
+                if (!ended) continue;
+                mergeNestedCascade(nested, await cascade(ended));
+              }
+              return {
+                ...result,
+                nested: nestedCascadeFields(nested),
+                foreign,
+              };
+            },
+            repoContext,
+          ),
+        (result) => result.cancelled.map((entry) => entry.runId),
+      );
 
       // Runs whose workflow file fails to load are left for the user to
       // decide: the file is not gone, so the workflow is not deleted.
@@ -1749,11 +1826,10 @@ export const workflowCancelCommand = withRemoteOptions(
     }
 
     const previousStatus = run.status;
-    // In a root unit of work with no push, as for --all above
-    // (swamp-club#3056).
-    const { finalRun, nested } = await runCommandInRootUnit(
+    const { finalRun, nested } = await runCancelUnit(
       repoContext,
-      { push: undefined },
+      repoDir,
+      reason,
       () =>
         withRunTracker(
           repoDir,
@@ -1771,6 +1847,7 @@ export const workflowCancelCommand = withRemoteOptions(
               runTracker,
               runClaims,
               outputRepo: repoContext.outputRepo,
+              tryBehaviorLock: tryBehaviorLockOf(datastoreConfig, repoContext),
               preStopped,
             });
             // The suspended nested runs a cancelled run waited on are
@@ -1789,7 +1866,9 @@ export const workflowCancelCommand = withRemoteOptions(
                 : {};
             return { finalRun, nested };
           },
+          repoContext,
         ),
+      ({ finalRun }) => finalRun?.status === "cancelled" ? [finalRun.id] : [],
     );
     if (!finalRun) {
       throw new UserError(`Workflow run no longer exists: ${run.id}`);

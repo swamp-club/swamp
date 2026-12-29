@@ -1049,6 +1049,53 @@ export function withUnauditedCode(
   };
 }
 
+// one form per fetched module: scheme and host case, dot segments and a
+// fragment never tell two spellings of an import apart
+function canonicalUrl(text: string): string | undefined {
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    return undefined;
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return undefined;
+  url.hash = "";
+  return url.href;
+}
+
+/**
+ * A v2 record's `unaudited` list with every URL import the archive's source
+ * writes that no entry names added as a `url` entry, so deleting an entry
+ * from the record the author wrote does not take its code out of the audit.
+ * `writtenSpecifiers` are the specifiers in import position across the
+ * archive's code modules; any that is not an `http:` or `https:` URL is
+ * ignored. Git and local package.json code leaves no trace in the shipped
+ * source, so its entries are trusted as written.
+ */
+export function withWrittenUrlImports(
+  unaudited: readonly UnauditedDependency[],
+  writtenSpecifiers: readonly string[],
+): UnauditedDependency[] {
+  const named = new Set<string>();
+  for (const u of unaudited) {
+    const url = canonicalUrl(u.origin);
+    if (url !== undefined) named.add(url);
+  }
+  const added = new Set<string>();
+  for (const specifier of writtenSpecifiers) {
+    const url = canonicalUrl(specifier);
+    if (url !== undefined && !named.has(url)) added.add(url);
+  }
+  return [
+    ...unaudited,
+    ...[...added].sort().map((origin): UnauditedDependency => ({
+      kind: "url",
+      origin,
+      modules: {},
+    })),
+  ];
+}
+
 /**
  * The audit as the registry's scorecard stores it. `unreadable` lists the
  * archive paths of code modules `writtenSpecifiers` could not read;

@@ -405,14 +405,19 @@ for (const [label, respond] of FAILING_INGESTS) {
         const lingering = lingerDeps(dir, async () => {
           await spoolEntry(dir, url);
           commands.push(
-            await startTelemetrySender(dir, {
-              endpoint: url,
-              userAgent: "swamp-cli/test",
-              keepFlushed: false,
-            }, {
-              command: { command: "swamp", prefixArgs: [] },
-              launch: () => launches++,
-            }),
+            // a launch would make its helper temp dir in the test's own dir
+            await withMockedEnv(
+              { TMPDIR: dir, TMP: dir, TEMP: dir },
+              () =>
+                startTelemetrySender(dir, {
+                  endpoint: url,
+                  userAgent: "swamp-cli/test",
+                  keepFlushed: false,
+                }, {
+                  command: { command: "swamp", prefixArgs: [] },
+                  launch: () => launches++,
+                }),
+            ),
           );
         });
 

@@ -25,6 +25,7 @@ import {
 import type {
   WorkflowSignalAddress,
   WorkflowSignalData,
+  WorkflowSignalStartedData,
 } from "../../libswamp/workflows/signal.ts";
 import { UserError } from "../../domain/errors.ts";
 import type { CommandContext } from "../context.ts";
@@ -39,6 +40,7 @@ import {
   renderPendingSignalResult,
   renderRemoteSignalResult,
   renderSignalResult,
+  renderStartedSignalResult,
   signalUserError,
 } from "./workflow_signal.ts";
 import { SignalRefusedUserError } from "../../domain/workflows/signal_refused_user_error.ts";
@@ -120,6 +122,70 @@ Deno.test("renderSignalResult: log mode does not claim the run still waits when 
     `swamp workflow resume release --run ${RUN_ID}`,
   );
   assertEquals(lines[0].startsWith("The run still waits"), false);
+});
+
+Deno.test("renderSignalResult: a parent past finished nested runs is resumed by hand after a local signal, and by serve after one it took", () => {
+  const resume = `swamp workflow resume release --run ${RUN_ID}`;
+  const finished = signalled({ awaitingResume: true, nestedRuns: "finished" });
+  assertEquals(
+    captureStdout(() => renderSignalResult(hintTestContext(), finished)),
+    [
+      `Its nested runs have finished, but swamp serve does not move a parent past a nested run after a local signal. Resume the run: ${resume}`,
+    ],
+  );
+  assertEquals(
+    captureStdout(() =>
+      renderSignalResult(hintTestContext(), finished, "", "serve")
+    ),
+    [
+      `swamp serve resumes the run by itself where auto-resume applies. Otherwise: ${resume}`,
+    ],
+  );
+});
+
+Deno.test("renderSignalResult: a nested run with no record here is named rather than saying the run still waits, and serve's own fetch is mentioned only for its reply", () => {
+  const resume = `swamp workflow resume release --run ${RUN_ID}`;
+  const unread = signalled({ awaitingResume: false, nestedRuns: "unread" });
+  assertEquals(
+    captureStdout(() => renderSignalResult(hintTestContext(), unread)),
+    [
+      `The run waits on a nested run this host has no copy of, so it cannot tell whether that run finished. Once it has, resume the run where it is: ${resume}`,
+    ],
+  );
+  assertEquals(
+    captureStdout(() =>
+      renderSignalResult(hintTestContext(), unread, "", "serve")
+    ),
+    [
+      `The server has no copy yet of a nested run the run waits on. swamp serve fetches it where it can, and resumes the run by itself if that run has finished and auto-resume applies. Otherwise, once it has finished: ${resume}`,
+    ],
+  );
+});
+
+Deno.test("renderRemoteSignalResult: a server's reply carries nestedRuns into the hint and the JSON output", () => {
+  const { awaitingResume: _, ...rest } = signalled();
+  const data = {
+    ...rest,
+    awaitingResume: false,
+    nestedRuns: "unread" as const,
+  };
+  const log = captureStdout(() =>
+    renderRemoteSignalResult(
+      hintTestContext(),
+      data,
+      " --server http://swamp.test",
+    )
+  );
+  assertEquals(log.length, 1);
+  assertStringIncludes(log[0], "The server has no copy yet of a nested run");
+  const json = captureStdout(() =>
+    renderRemoteSignalResult(
+      hintTestContext({ outputMode: "json" }),
+      data,
+      " --server http://swamp.test",
+    )
+  );
+  assertEquals(JSON.parse(json[0]).nestedRuns, "unread");
 });
 
 Deno.test("renderSignalResult: quiet prints no command", () => {
@@ -238,6 +304,61 @@ Deno.test("parseSignalAddress: a wait ID alone, or --workflow with --key, names 
   );
 });
 
+Deno.test("parseSignalAddress: --scope goes with the key form, exactly as typed", () => {
+  assertEquals(
+    parseSignalAddress(undefined, {
+      workflow: "change",
+      key: "approved",
+      scope: " CHG-1 ",
+    }),
+    { workflow: "change", key: "approved", scope: " CHG-1 " },
+  );
+  for (
+    const [waitId, options] of [
+      [WAIT_ID, { scope: "CHG-1" }],
+      [undefined, { scope: "CHG-1" }],
+      [undefined, { workflow: "change", scope: "CHG-1" }],
+    ] as const
+  ) {
+    assertThrows(
+      () => parseSignalAddress(waitId, options),
+      UserError,
+      "--scope goes with --workflow and --key",
+    );
+  }
+  for (const scope of ["", "zq\n"]) {
+    const error = assertThrows(
+      () =>
+        parseSignalAddress(undefined, {
+          workflow: "change",
+          key: "approved",
+          scope,
+        }),
+      UserError,
+      "--scope must be",
+    );
+    assertEquals(error.message.includes("zq"), false);
+  }
+});
+
+Deno.test("remoteSignalPayload: a scope is sent beside the key", () => {
+  assertEquals(
+    remoteSignalPayload(
+      { workflow: "change", key: "approved", scope: "CHG-1" },
+      7,
+    ),
+    {
+      workflow: "change",
+      key: "approved",
+      scope: "CHG-1",
+      payload: 7,
+      acceptsPending: true,
+      acceptsReceipt: true,
+      acceptsStarted: true,
+    },
+  );
+});
+
 Deno.test("parseSignalAddress: no address, both forms, or half of the key form is a user error saying what to give", () => {
   const refused: Array<
     [string | undefined, { workflow?: string; key?: string }, string]
@@ -298,6 +419,7 @@ Deno.test("remoteSignalPayload: a wait ID, a workflow and a key are sent as type
       payload: 7,
       acceptsPending: true,
       acceptsReceipt: true,
+      acceptsStarted: true,
     },
   );
 });
@@ -431,6 +553,30 @@ Deno.test("remoteSignalUserError: a server's refusal reads as the local one, wit
   });
 });
 
+Deno.test("remoteSignalUserError: a timed-out last wait keeps its deadline, and one from an older server without it is kept too", () => {
+  const timedOut = { ...LAST_WAIT, settledAs: "timed_out" };
+  for (
+    const lastWait of [
+      { ...timedOut, deadline: "2026-01-01T00:00:10.000Z" },
+      timedOut,
+    ]
+  ) {
+    const error = remoteSignalUserError(
+      new ServerResponseError({
+        code: "workflow_signal_refused",
+        message: "refused",
+        details: { refusal: "no_open_wait", lastWait },
+      }),
+    );
+    assertEquals(buildErrorJson(error as Error), {
+      error: "refused",
+      code: "validation_failed",
+      refusal: "no_open_wait",
+      lastWait,
+    });
+  }
+});
+
 Deno.test("remoteSignalUserError: a last wait that is not in the form of one is dropped, and other errors pass through", () => {
   const malformed = remoteSignalUserError(
     new ServerResponseError({
@@ -487,6 +633,12 @@ Deno.test("renderPendingSignalResult: log mode says the signal is held, not deli
   );
   assertEquals(lines.length, 1);
   assertStringIncludes(lines[0], "No wait holds the key yet");
+  assertStringIncludes(
+    captureStdout(() =>
+      renderPendingSignalResult(hintTestContext(), { ...HELD, scope: "CHG-1" })
+    )[0],
+    "No wait holds the key for that scope yet",
+  );
   assertEquals(lines[0].includes("resume"), false);
   assertEquals(
     captureStdout(() =>
@@ -602,6 +754,18 @@ Deno.test("renderSignalResult: a signal a wait took suggests a resume only when 
       `The step's wait took the signal. This host has no copy of the run, so it cannot tell whether the run went on by itself. Check with "swamp workflow waits", and if the run is suspended resume it where it is: ${resume}`,
     ],
   );
+  assertEquals(
+    lines({ awaitingResume: false, nestedRuns: "unread" }),
+    [
+      `The step's wait took the signal. The run waits on a nested run this host has no copy of, so it cannot tell whether that run finished. Once it has, resume the run where it is: ${resume}`,
+    ],
+  );
+  assertEquals(
+    lines({ awaitingResume: true, nestedRuns: "finished" }),
+    [
+      `The step's wait took the signal while its run was suspended. Its nested runs have finished, but swamp serve does not move a parent past a nested run after a local signal. Resume the run: ${resume}`,
+    ],
+  );
   const json = captureStdout(() =>
     renderSignalResult(
       hintTestContext({ outputMode: "json" }),
@@ -637,6 +801,7 @@ Deno.test("remoteSignalPayload: an idempotency key is sent with either address, 
       payload: {},
       acceptsPending: true,
       acceptsReceipt: true,
+      acceptsStarted: true,
       idempotencyKey: "order-1",
     },
   );
@@ -660,4 +825,81 @@ Deno.test("remoteSignalUserError: serve's waits command placeholder becomes this
     (error as Error).message,
     `Wait ${WAIT_ID} was closed before a signal arrived: its run ended. Run "swamp workflow waits --repo-dir /tmp/repo" for the waits still open.`,
   );
+});
+
+const STARTED: WorkflowSignalStartedData = {
+  started: true,
+  key: "pr-opened",
+  scope: "PR-7",
+  workflowId: "wf-1",
+  workflowName: "on-pr",
+  runId: RUN_ID,
+  signal: {
+    id: WAIT_ID,
+    receivedAt: "2026-03-01T00:00:00.000Z",
+    submittedBy: "user:alice",
+  },
+};
+
+Deno.test("renderStartedSignalResult: log mode names the run, the scope and how to follow it with the server", () => {
+  const lines = captureStdout(() =>
+    renderStartedSignalResult(
+      hintTestContext(),
+      STARTED,
+      " --server https://serve.example",
+    )
+  );
+  assertEquals(lines.length, 2);
+  assertStringIncludes(lines[0], 'for scope "PR-7"');
+  assertStringIncludes(lines[0], `so the signal started run ${RUN_ID}`);
+  assertEquals(
+    lines[1],
+    `Follow it: swamp workflow history get ${RUN_ID} --server https://serve.example`,
+  );
+  assertEquals(
+    captureStdout(() =>
+      renderStartedSignalResult(
+        hintTestContext({ verbosity: "quiet" }),
+        STARTED,
+      )
+    ),
+    [],
+  );
+});
+
+Deno.test("renderStartedSignalResult: a duplicate says the earlier signal started the run and nothing more was done", () => {
+  const lines = captureStdout(() =>
+    renderStartedSignalResult(hintTestContext(), {
+      ...STARTED,
+      duplicate: true,
+    })
+  );
+  assertStringIncludes(
+    lines[0],
+    `already started run ${RUN_ID} of workflow on-pr`,
+  );
+  assertStringIncludes(lines[0], "Nothing more was done");
+});
+
+Deno.test("renderStartedSignalResult: json mode prints one document marked started", () => {
+  const lines = captureStdout(() =>
+    renderStartedSignalResult(hintTestContext({ outputMode: "json" }), {
+      ...STARTED,
+      duplicate: true,
+    })
+  );
+  assertEquals(lines.length, 1);
+  assertEquals(JSON.parse(lines[0]), { ...STARTED, duplicate: true });
+});
+
+Deno.test("renderPendingSignalResult: a signal held for a busy run names no time and says the run takes it or it starts the next", () => {
+  const lines = captureStdout(() =>
+    renderPendingSignalResult(hintTestContext(), {
+      ...HELD,
+      heldForRun: true,
+    })
+  );
+  assertEquals(lines.length, 1);
+  assertStringIncludes(lines[0], "starts the item's next run");
+  assertEquals(lines[0].includes("ignored"), false);
 });

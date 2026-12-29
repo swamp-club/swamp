@@ -3,7 +3,7 @@
   width: 100%;
   height: calc(100vh - 96px);
   border: 0;
-  border-radius: 8px;
+  border-radius: calc(8px * var(--radius-scale));
   background: var(--bg);
 }
 
@@ -16,7 +16,7 @@
 .manage-apps .app-row {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: calc(8px * var(--radius-scale));
   padding: 14px 16px;
   margin-bottom: 10px;
 }
@@ -31,8 +31,18 @@
 .app-row-top small {
   display: block;
   color: var(--text-3);
-  font-family: "JetBrains Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 0.72rem;
+}
+
+.app-row-title {
+  color: inherit;
+  text-decoration: none;
+}
+
+.app-row-title:hover,
+.app-row-title:focus-visible {
+  text-decoration: underline;
 }
 
 .app-row-actions {
@@ -68,17 +78,17 @@
 }
 
 .app-caps code {
-  font-family: "JetBrains Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 0.72rem;
   padding: 1px 6px;
-  border-radius: 4px;
+  border-radius: calc(4px * var(--radius-scale));
   background: var(--surface-inset);
 }
 
 .app-warning {
   margin: 10px 0 0;
   padding: 8px 10px;
-  border-radius: 6px;
+  border-radius: calc(6px * var(--radius-scale));
   background: var(--warning-bg);
   color: var(--text-1);
   font-size: 0.8rem;
@@ -93,13 +103,13 @@
 .manage-apps .btn-sm.app-enable {
   background: var(--accent);
   border-color: var(--accent);
-  color: var(--surface);
+  color: var(--on-accent);
 }
 
 .apps-area {
   min-height: 100vh;
   background: var(--bg);
-  color: var(--text);
+  color: var(--text-1);
 }
 
 .apps-header {
@@ -150,7 +160,7 @@
 
 .apps-header-links a:hover,
 .apps-header-links .link-button:hover {
-  color: var(--text);
+  color: var(--text-1);
 }
 
 .apps-main {
@@ -176,7 +186,7 @@
   gap: 4px;
   padding: 16px;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: calc(8px * var(--radius-scale));
   background: var(--surface);
   color: inherit;
   text-decoration: none;
@@ -188,7 +198,7 @@
 
 .apps-card small {
   color: var(--text-3);
-  font-family: "JetBrains Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 0.72rem;
 }
 
@@ -201,4 +211,35 @@
   .apps-main {
     padding: 12px 16px;
   }
+}
+
+.app-leave-dialog {
+  margin: auto;
+  width: min(420px, calc(100vw - 32px));
+  padding: 18px 20px;
+  border: 1px solid var(--border);
+  border-radius: calc(10px * var(--radius-scale));
+  background: var(--surface);
+  color: var(--text-1);
+  box-shadow: 0 24px 64px -12px rgb(0 0 0 / 0.35);
+}
+
+.app-leave-dialog::backdrop {
+  background: color-mix(in srgb, var(--bg) 40%, rgb(0 0 0 / 0.55));
+}
+
+.app-leave-dialog h2 {
+  margin: 0 0 12px;
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+.app-leave-dialog p {
+  margin: 0 0 16px;
+}
+
+.app-leave-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }

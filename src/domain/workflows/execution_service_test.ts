@@ -44,6 +44,7 @@ import {
 import type { ModelDefinition } from "../models/model.ts";
 import {
   ModelLockLostError,
+  StepWritesRefusedError,
   UnpublishedDataVersionError,
   type WrittenVersion,
 } from "../datastore/datastore_sync_service.ts";
@@ -55,6 +56,7 @@ import {
 import type { WaitRegistration } from "./signal_wait_records.ts";
 import { WAIT_KEY_HELD_STEP_ERROR } from "./signal_wait.ts";
 import { type WaitKeyRecord, waitKeyRecordKey } from "./wait_key_claim.ts";
+import { scopedWaitKey } from "./wait_scope.ts";
 import { RunSensitiveValues } from "../secrets/mod.ts";
 import { stepOutputSourcesOf } from "../expressions/step_output_sources.ts";
 import type { VaultSecretBag } from "../vaults/vault_secret_bag.ts";
@@ -72,6 +74,7 @@ import {
   assertStringIncludes,
   assertThrows,
 } from "@std/assert";
+import { AssignedRunIdError } from "./accepted_run.ts";
 import { dirname, join, relative } from "@std/path";
 import { walk } from "@std/fs/walk";
 import { hostname } from "node:os";
@@ -84,7 +87,6 @@ import {
   type StepLockHook,
   stepNameFromCompositeKey,
   templateScanGlobalArguments,
-  trackerStatusForRun,
   WorkflowExecutionService,
   WorkflowSuspendedError,
 } from "./execution_service.ts";
@@ -127,11 +129,14 @@ import "../models/models.ts";
 import { runFileSink } from "../../infrastructure/logging/logger.ts";
 import { reportRegistry } from "../reports/report_registry.ts";
 import { processLockHolderMarker } from "../datastore/lock_holder_marker.ts";
-import { Workflow } from "./workflow.ts";
+import { Workflow, type WorkflowInput } from "./workflow.ts";
+import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { Job } from "./job.ts";
 import { Step } from "./step.ts";
 import { StepTask } from "./step_task.ts";
 import { TriggerCondition } from "./trigger_condition.ts";
+import { WorkflowReportRunner } from "./workflow_report_runner.ts";
+import type { WorkflowReportContext } from "../reports/report_context.ts";
 import {
   createWorkflowId,
   createWorkflowRunId,
@@ -327,6 +332,13 @@ class InMemoryWorkflowRunRepository implements WorkflowRunRepository {
     const count = runs.length;
     this.runs.delete(workflowId);
     return Promise.resolve(count);
+  }
+
+  deleteByIds(
+    _workflowId: WorkflowId,
+    _runIds: readonly string[],
+  ): Promise<string[]> {
+    return Promise.resolve([]);
   }
 
   deleteOlderThan(
@@ -1874,6 +1886,400 @@ Deno.test("workflow step applies child workflow's input defaults", async () => {
     );
     assertEquals(executor.executedSteps.includes("job1/child-step"), true);
   });
+});
+
+async function runNestedHandoff(
+  childInputs: Record<string, unknown>,
+  inputs: Record<string, unknown>,
+  allowFailure = false,
+  parentRun?: { inputs: InputsSchema; values: Record<string, unknown> },
+) {
+  const failures: { error?: string; allowedFailure?: boolean }[] = [];
+  let childRan = false;
+  await withTempDir(async (tempDir) => {
+    const workflowRepo = new InMemoryWorkflowRepository();
+    const runRepo = new InMemoryWorkflowRunRepository();
+    const executor = new MockStepExecutor();
+    await workflowRepo.save(Workflow.create({
+      name: "handoff-child",
+      inputs: childInputs,
+      jobs: [
+        Job.create({
+          name: "job1",
+          steps: [
+            Step.create({
+              name: "child-step",
+              task: StepTask.modelMethod("some-model", "run", {}),
+            }),
+          ],
+        }),
+      ],
+    }));
+    const parent = Workflow.create({
+      name: "handoff-parent",
+      inputs: parentRun?.inputs,
+      jobs: [
+        Job.create({
+          name: "job1",
+          steps: [
+            Step.create({
+              name: "call-child",
+              task: StepTask.workflow("handoff-child", inputs),
+              allowFailure,
+            }),
+          ],
+        }),
+      ],
+    });
+    await workflowRepo.save(parent);
+    const catalogStore = new CatalogStore(join(tempDir, "_catalog.db"));
+    try {
+      const service = new WorkflowExecutionService(
+        workflowRepo,
+        runRepo,
+        tempDir,
+        executor,
+        undefined,
+        catalogStore,
+      );
+      for await (
+        const event of service.run(parent.name, { inputs: parentRun?.values })
+      ) {
+        if (event.kind === "step_failed" && event.stepId === "call-child") {
+          failures.push({
+            error: event.error,
+            allowedFailure: event.allowedFailure,
+          });
+        }
+      }
+      childRan = executor.executedSteps.includes("job1/child-step");
+    } finally {
+      catalogStore.close();
+    }
+  });
+  return { failures, childRan };
+}
+
+const handoffChildInputs = {
+  properties: {
+    operation: { type: "string" },
+    args: { type: "object", default: {} },
+  },
+  required: ["operation"],
+};
+
+Deno.test("workflow step: a :json input key fails the step at the handoff with a hint, before the child runs", async () => {
+  const { failures, childRan } = await runNestedHandoff(handoffChildInputs, {
+    operation: "manageService",
+    "args:json": '{"unit":"some-unit","secret":"hunter2"}',
+  });
+  assertEquals(failures.length, 1);
+  assertStringIncludes(
+    failures[0].error!,
+    'Inputs for workflow "handoff-child"',
+  );
+  assertStringIncludes(failures[0].error!, "args:json is not an input");
+  assertStringIncludes(failures[0].error!, "give args its value directly");
+  assertEquals(failures[0].error!.includes("hunter2"), false);
+  assertEquals(childRan, false);
+});
+
+Deno.test("workflow step: an undeclared input key fails the step at the handoff when the child is strict", async () => {
+  const { failures, childRan } = await runNestedHandoff(
+    { ...handoffChildInputs, additionalProperties: false },
+    { operation: "x", extra: "y" },
+  );
+  assertEquals(failures.length, 1);
+  assertStringIncludes(
+    failures[0].error!,
+    "extra is not a valid input property",
+  );
+  assertEquals(childRan, false);
+});
+
+const patternChildInputs = {
+  properties: {
+    branch: { type: "string", pattern: "^[a-z]+$" },
+    mode: { type: "string", enum: ["fast", "safe"] },
+  },
+};
+
+Deno.test("workflow step: a value that breaks the child's pattern fails the step at the handoff, before the child runs", async () => {
+  const { failures, childRan } = await runNestedHandoff(patternChildInputs, {
+    branch: "x;rm -rf",
+  });
+  assertEquals(failures.length, 1);
+  assertStringIncludes(
+    failures[0].error!,
+    'Inputs for workflow "handoff-child" do not match its input schema: ' +
+      "branch must match the pattern ^[a-z]+$",
+  );
+  assertEquals(failures[0].error!.includes("rm -rf"), false);
+  assertEquals(childRan, false);
+});
+
+Deno.test("workflow step: a value outside the child's enum fails the step at the handoff", async () => {
+  const { failures, childRan } = await runNestedHandoff(patternChildInputs, {
+    mode: "reckless",
+  });
+  assertEquals(failures.length, 1);
+  assertStringIncludes(failures[0].error!, "mode must be one of");
+  assertEquals(childRan, false);
+});
+
+Deno.test("workflow step: a value matching the child's pattern reaches the child", async () => {
+  const { failures, childRan } = await runNestedHandoff(patternChildInputs, {
+    branch: "main",
+    mode: "safe",
+  });
+  assertEquals(failures, []);
+  assertEquals(childRan, true);
+});
+
+const typedChildInputs = {
+  properties: {
+    count: { type: "integer", minimum: 1 },
+    flag: { type: "boolean" },
+  },
+};
+
+Deno.test("workflow step: string values are coerced to the child's types before the handoff check, as at the top level", async () => {
+  const { failures, childRan } = await runNestedHandoff(typedChildInputs, {
+    count: "3",
+    flag: "true",
+  });
+  assertEquals(failures, []);
+  assertEquals(childRan, true);
+});
+
+Deno.test("workflow step: a string parent input forwarded to an integer child input passes the handoff check", async () => {
+  const { failures, childRan } = await runNestedHandoff(
+    typedChildInputs,
+    { count: "${{ inputs.n }}" },
+    false,
+    { inputs: { properties: { n: { type: "string" } } }, values: { n: "7" } },
+  );
+  assertEquals(failures, []);
+  assertEquals(childRan, true);
+});
+
+Deno.test("workflow step: a fractional string forwarded to an integer child input fails the handoff rather than pass as a truncated number", async () => {
+  const { failures, childRan } = await runNestedHandoff(typedChildInputs, {
+    count: "3.9",
+  });
+  assertEquals(failures.length, 1);
+  assertStringIncludes(failures[0].error!, "count must be an integer");
+  assertEquals(childRan, false);
+});
+
+Deno.test("workflow step: NaN forwarded to a bounded number child input fails the handoff", async () => {
+  const { failures, childRan } = await runNestedHandoff(
+    { properties: { rate: { type: "number", minimum: 1, maximum: 5 } } },
+    { rate: "NaN" },
+  );
+  assertEquals(failures.length, 1);
+  assertStringIncludes(failures[0].error!, "rate must be a number");
+  assertEquals(childRan, false);
+});
+
+Deno.test("workflow step: a coerced value that breaks the child's bound still fails the handoff", async () => {
+  const { failures, childRan } = await runNestedHandoff(typedChildInputs, {
+    count: "0",
+  });
+  assertEquals(failures.length, 1);
+  assertStringIncludes(failures[0].error!, "count must be at least 1");
+  assertEquals(childRan, false);
+});
+
+Deno.test("workflow step: an expression the parent wrote is left for the child to resolve, not checked as text", async () => {
+  const { failures, childRan } = await runNestedHandoff(patternChildInputs, {
+    branch: "${{ env.HOME }}",
+  });
+  assertEquals(failures, []);
+  assertEquals(childRan, true);
+});
+
+Deno.test("workflow step: text from data shaped like an expression is checked as text against the child's pattern", async () => {
+  const { failures, childRan } = await runNestedHandoff(
+    patternChildInputs,
+    { branch: "${{ inputs.raw }}" },
+    false,
+    {
+      inputs: { properties: { raw: { type: "string" } } },
+      values: { raw: "${{ env.HOME }}" },
+    },
+  );
+  assertEquals(failures.length, 1);
+  assertStringIncludes(
+    failures[0].error!,
+    "branch must match the pattern ^[a-z]+$",
+  );
+  assertEquals(childRan, false);
+});
+
+Deno.test("workflow step: data carrying the text of an expression the parent authored elsewhere is still checked", async () => {
+  const { failures, childRan } = await runNestedHandoff(
+    {
+      properties: {
+        ...patternChildInputs.properties,
+        home: { type: "string" },
+      },
+    },
+    { home: "${{ env.HOME }}", branch: "${{ inputs.raw }}" },
+    false,
+    {
+      inputs: { properties: { raw: { type: "string" } } },
+      values: { raw: "x;${{ env.HOME }}" },
+    },
+  );
+  assertEquals(failures.length, 1);
+  assertStringIncludes(
+    failures[0].error!,
+    "branch must match the pattern ^[a-z]+$",
+  );
+  assertEquals(childRan, false);
+});
+
+Deno.test("workflow step: data beside a parent-authored expression in the same object is still checked", async () => {
+  const childInputs: InputsSchema = {
+    properties: {
+      target: {
+        type: "object",
+        properties: {
+          branch: { type: "string", pattern: "^[a-z]+$" },
+          home: { type: "string" },
+        },
+      },
+    },
+  };
+  const parentRun = {
+    inputs: { properties: { raw: { type: "string" as const } } },
+    values: { raw: "x;rm" },
+  };
+  const { failures, childRan } = await runNestedHandoff(
+    childInputs,
+    { target: { home: "${{ env.HOME }}", branch: "${{ inputs.raw }}" } },
+    false,
+    parentRun,
+  );
+  assertEquals(failures.length, 1);
+  assertStringIncludes(
+    failures[0].error!,
+    "target.branch must match the pattern ^[a-z]+$",
+  );
+  assertEquals(childRan, false);
+  const listed = await runNestedHandoff(
+    {
+      properties: {
+        names: {
+          type: "array",
+          items: { type: "string", pattern: "^[a-z]+$" },
+        },
+      },
+    },
+    { names: ["${{ env.HOME }}", "${{ inputs.raw }}"] },
+    false,
+    parentRun,
+  );
+  assertEquals(listed.failures.length, 1);
+  assertEquals(listed.childRan, false);
+});
+
+Deno.test("workflow step: a string joining data to a parent-authored expression fails a string constraint it cannot check", async () => {
+  const parentRun = {
+    inputs: { properties: { sub: { type: "string" as const } } },
+    values: { sub: "../etc" },
+  };
+  const step = { path: "${{ env.HOME }}/${{ inputs.sub }}" };
+  const guarded = await runNestedHandoff(
+    { properties: { path: { type: "string", pattern: "^/home/" } } },
+    step,
+    false,
+    parentRun,
+  );
+  assertEquals(guarded.failures.length, 1);
+  assertStringIncludes(
+    guarded.failures[0].error!,
+    "path cannot be checked here: it joins supplied data with text that is resolved later",
+  );
+  assertEquals(guarded.childRan, false);
+  const plain = await runNestedHandoff(
+    { properties: { path: { type: "string" } } },
+    step,
+    false,
+    parentRun,
+  );
+  assertEquals(plain.failures, []);
+  assertEquals(plain.childRan, true);
+});
+
+Deno.test("workflow step: parent-authored items pass the child's uniqueItems, which cannot see their resolved values", async () => {
+  const { failures, childRan } = await runNestedHandoff(
+    {
+      properties: {
+        homes: {
+          type: "array",
+          uniqueItems: true,
+          items: { type: "string", pattern: "^/" },
+        },
+      },
+    },
+    { homes: ["${{ env.HOME }}", "${{ env.TMPDIR }}"] },
+  );
+  assertEquals(failures, []);
+  assertEquals(childRan, true);
+});
+
+Deno.test("workflow step: a child default written as an expression is left for the child to resolve, not checked as text", async () => {
+  const { failures, childRan } = await runNestedHandoff(
+    {
+      properties: {
+        branch: {
+          type: "string",
+          pattern: "^[a-z]+$",
+          default: "${{ env.BRANCH }}",
+        },
+      },
+    },
+    {},
+  );
+  assertEquals(failures, []);
+  assertEquals(childRan, true);
+});
+
+Deno.test("workflow step: a JSON string for an array child input is not parsed for the check, since the child receives the string", async () => {
+  const { failures, childRan } = await runNestedHandoff(
+    {
+      properties: {
+        names: { type: "array", items: { type: "string" } },
+      },
+    },
+    { names: '["a"]' },
+  );
+  assertEquals(failures.length, 1);
+  assertStringIncludes(failures[0].error!, "names must be a array");
+  assertEquals(childRan, false);
+});
+
+Deno.test("workflow step: an undeclared input key still reaches a child that is not strict", async () => {
+  const { failures, childRan } = await runNestedHandoff(handoffChildInputs, {
+    operation: "x",
+    extra: "y",
+    args: { unit: "some-unit" },
+  });
+  assertEquals(failures, []);
+  assertEquals(childRan, true);
+});
+
+Deno.test("workflow step: a handoff refusal under allowFailure is marked allowed", async () => {
+  const { failures, childRan } = await runNestedHandoff(
+    handoffChildInputs,
+    { operation: "x", "args:json": "{}" },
+    true,
+  );
+  assertEquals(failures.length, 1);
+  assertEquals(failures[0].allowedFailure, true);
+  assertEquals(childRan, false);
 });
 
 Deno.test("WorkflowExecutionService: every run save is checkpointed after it is saved, a nested child run's included (swamp-club#3587)", async () => {
@@ -4227,6 +4633,289 @@ Deno.test({
   },
 });
 
+const guardedDefinition = {
+  name: "guarded",
+  inputs: {
+    properties: {
+      branch: { type: "string" as const, pattern: "^[a-z]+$" },
+      count: { type: "integer" as const, maximum: 5 },
+    },
+  },
+  methods: { execute: { arguments: { value: "${{ inputs.branch }}" } } },
+};
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: a step input that breaks the behavior's input pattern fails the step before the method runs",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const error = await assertRejects(() =>
+      runDefinitionStep(guardedDefinition, "execute", {
+        branch: "UPPER;id",
+      }, {})
+    );
+    assertStringIncludes(
+      (error as Error).message,
+      'Inputs for behavior "guarded" do not match its input schema: ' +
+        "branch must match the pattern ^[a-z]+$",
+    );
+    assertEquals((error as Error).message.includes("UPPER;id"), false);
+  },
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: a workflow input the behavior reads as inputs.* is checked against the behavior's schema",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const error = await assertRejects(() =>
+      runDefinitionStep(guardedDefinition, "execute", undefined, {
+        branch: "a;b",
+      })
+    );
+    assertStringIncludes(
+      (error as Error).message,
+      "branch must match the pattern ^[a-z]+$",
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: step inputs are coerced before the behavior's bounds are checked",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const counted = {
+      name: "counted",
+      inputs: {
+        properties: { count: { type: "integer" as const, maximum: 5 } },
+      },
+      methods: {
+        execute: { arguments: { value: "${{ string(inputs.count) }}" } },
+      },
+    };
+    const received = await runDefinitionStep(counted, "execute", {
+      count: "3",
+    }, {});
+    assertEquals(received, [{ value: "3" }]);
+    const error = await assertRejects(() =>
+      runDefinitionStep(counted, "execute", { count: "99" }, {})
+    );
+    assertStringIncludes((error as Error).message, "count must be at most 5");
+  },
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: an input read only by the definition's tags is checked, since the evaluator resolves tags for the run",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const error = await assertRejects(() =>
+      runDefinitionStep(
+        {
+          name: "tagged",
+          tags: { branch: "${{ inputs.branch }}" },
+          inputs: {
+            properties: { branch: { type: "string", pattern: "^[a-z]+$" } },
+          },
+          methods: { execute: { arguments: { value: "fixed" } } },
+        },
+        "execute",
+        undefined,
+        { branch: "../etc" },
+      )
+    );
+    assertStringIncludes(
+      (error as Error).message,
+      "branch must match the pattern ^[a-z]+$",
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: a dynamic inputs read checks every declared input the step supplies",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const error = await assertRejects(() =>
+      runDefinitionStep(
+        {
+          name: "dynamic",
+          inputs: {
+            properties: {
+              key: { type: "string" },
+              branch: { type: "string", pattern: "^[a-z]+$" },
+            },
+          },
+          methods: {
+            execute: {
+              arguments: { value: "${{ string(inputs[inputs.key]) }}" },
+            },
+          },
+        },
+        "execute",
+        undefined,
+        { key: "branch", branch: "../etc" },
+      )
+    );
+    assertStringIncludes(
+      (error as Error).message,
+      "branch must match the pattern ^[a-z]+$",
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: data beside an authored expression in one object input is still checked",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const error = await assertRejects(() =>
+      runDefinitionStep(
+        {
+          name: "configured",
+          inputs: {
+            properties: {
+              config: {
+                type: "object",
+                properties: {
+                  home: { type: "string" },
+                  name: { type: "string", pattern: "^[a-z]+$" },
+                },
+              },
+            },
+          },
+          methods: {
+            execute: { arguments: { value: "${{ inputs.config.name }}" } },
+          },
+        },
+        "execute",
+        { config: { home: "${{ env.HOME }}", name: "${{ inputs.raw }}" } },
+        { raw: "x;rm" },
+      )
+    );
+    assertStringIncludes(
+      (error as Error).message,
+      "config.name must match the pattern ^[a-z]+$",
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: a number from a workflow input meets the behavior's string input as its text",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const definition = (pattern: string) => ({
+      name: "replicated",
+      inputs: {
+        properties: { replicas: { type: "string" as const, pattern } },
+      },
+      methods: {
+        execute: { arguments: { value: "${{ string(inputs.replicas) }}" } },
+      },
+    });
+    const received = await runDefinitionStep(
+      definition("^[0-9]+$"),
+      "execute",
+      undefined,
+      { replicas: 3 },
+    );
+    assertEquals(received, [{ value: "3" }]);
+    const error = await assertRejects(() =>
+      runDefinitionStep(definition("^[a-z]+$"), "execute", undefined, {
+        replicas: 3,
+      })
+    );
+    assertStringIncludes(
+      (error as Error).message,
+      "replicas must match the pattern ^[a-z]+$",
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: a numeric string that is not exactly its number fails the behavior's integer input, since the string is what is delivered",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const counted = {
+      name: "counted",
+      inputs: {
+        properties: {
+          count: { type: "integer" as const, minimum: 1, maximum: 5 },
+        },
+      },
+      methods: {
+        execute: { arguments: { value: "${{ string(inputs.count) }}" } },
+      },
+    };
+    const messages: Record<string, string> = {
+      "3.9": "count must be an integer",
+      "1e0": "count must be an integer",
+      " 4": "count must be an integer",
+      "0x5": "count must be an integer",
+    };
+    for (const [count, message] of Object.entries(messages)) {
+      const error = await assertRejects(() =>
+        runDefinitionStep(counted, "execute", { count }, {})
+      );
+      assertStringIncludes((error as Error).message, message, count);
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: text shaped like a secret sentinel is checked, not skipped as a secret",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const error = await assertRejects(() =>
+      runDefinitionStep(guardedDefinition, "execute", {
+        branch: `__SWAMP_VSEC_${"0".repeat(32)}_1__`,
+      }, {})
+    );
+    assertStringIncludes(
+      (error as Error).message,
+      "branch must match the pattern ^[a-z]+$",
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: an authoring problem in an input the step does not read does not fail the step",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const received = await runDefinitionStep(
+      {
+        name: "echo",
+        inputs: {
+          properties: {
+            region: { type: "string", enum: ["us", "eu"], default: "asia" },
+            phone: { type: "string", pattern: "^\\d{3}\\-\\d{4}$" },
+          },
+        },
+        methods: { execute: { arguments: { value: "ok" } } },
+      },
+      "execute",
+      undefined,
+      {},
+    );
+    assertEquals(received, [{ value: "ok" }]);
+  },
+});
+
 Deno.test({
   name:
     "DefaultStepExecutor: a method argument supplied as a global argument passes validation beside an authored arguments block",
@@ -4484,6 +5173,13 @@ class TrackingRunRepository implements WorkflowRunRepository {
 
   deleteAllByWorkflowId(workflowId: WorkflowId): Promise<number> {
     return this.inner.deleteAllByWorkflowId(workflowId);
+  }
+
+  deleteByIds(
+    workflowId: WorkflowId,
+    runIds: readonly string[],
+  ): Promise<string[]> {
+    return this.inner.deleteByIds(workflowId, runIds);
   }
 
   deleteOlderThan(
@@ -6842,6 +7538,49 @@ Deno.test("guard: a guarded skip persists its reason and expression on the run",
       reason?.kind === "guarded" ? reason.expression : undefined,
       "true",
     );
+    assertEquals(reason?.kind === "guarded" ? reason.result : undefined, true);
+  });
+});
+
+Deno.test("guard: a guarded skip records no result when the guard returned a number", async () => {
+  await withTempDir(async (tempDir) => {
+    const workflowRepo = new InMemoryWorkflowRepository();
+    const runRepo = new InMemoryWorkflowRunRepository();
+    const executor = new MockStepExecutor();
+
+    const workflow = Workflow.create({
+      name: "guard-number-wf",
+      jobs: [
+        Job.create({
+          name: "job1",
+          steps: [
+            Step.create({
+              name: "guarded-number",
+              task: StepTask.model("test-model", "run"),
+              guard: "${{ 38 }}",
+            }),
+          ],
+        }),
+      ],
+    });
+    await workflowRepo.save(workflow);
+
+    const catalogStore = new CatalogStore(join(tempDir, "_catalog.db"));
+    const service = new WorkflowExecutionService(
+      workflowRepo,
+      runRepo,
+      tempDir,
+      executor,
+      undefined,
+      catalogStore,
+    );
+
+    for await (const _ of service.run(workflow.name)) { /* drain */ }
+
+    const runs = await runRepo.findAllByWorkflowId(workflow.id);
+    const step = runs[0].getJob("job1")?.getStep("guarded-number");
+    assertEquals(step?.status, "skipped");
+    assertEquals(step?.skipReason, { kind: "guarded", expression: "38" });
   });
 });
 
@@ -7384,6 +8123,189 @@ Deno.test("assert: model.method() with int inputs runs the method and passes", a
   assertEquals(run.status, "succeeded");
   assertEquals(run.getJob("job1")?.getStep("check")?.status, "succeeded");
   assertEquals(received, [{ n: 1, l: [1] }]);
+});
+
+interface ProbeGuardResult {
+  run: WorkflowRun;
+  storedInputs: Record<string, unknown>;
+  received: { name: string; seen: string }[];
+}
+
+// a false model.method() guard runs on the real executor, which assigns the
+// called behavior's self and inputs on the context it is given
+async function runWithProbeGuard(
+  steps: (modelType: string) => Step[],
+  options: { approveGate?: boolean } = {},
+): Promise<ProbeGuardResult> {
+  const { z } = await import("zod");
+  const { modelRegistry } = await import("../models/model.ts");
+  const { initializeLogging } = await import(
+    "../../infrastructure/logging/logger.ts"
+  );
+  await initializeLogging({});
+  const modelType = ModelType.create(
+    `@test-6501/recorder-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  const received: { name: string; seen: string }[] = [];
+  modelRegistry.register({
+    type: modelType,
+    version: "2026.01.01.1",
+    globalArguments: z.object({}),
+    resources: {},
+    methods: {
+      run: {
+        description: "records its behavior name and argument",
+        arguments: z.object({ seen: z.string() }),
+        execute: (args: { seen: string }, context) => {
+          received.push({ name: context.definition.name, seen: args.seen });
+          return Promise.resolve({});
+        },
+      },
+    },
+  });
+
+  const resolver: DirectTypeResolver = (_type, name, _method, inputs) =>
+    Promise.resolve({
+      definition: Definition.create({ name, type: modelType.normalized }),
+      modelType,
+      created: true,
+      routedMethodInputs: inputs,
+    });
+
+  let result: ProbeGuardResult | undefined;
+  await withTempDir(async (tempDir) => {
+    const definitionRepo = new YamlDefinitionRepository(tempDir);
+    for (const name of ["probe", "second-probe", "deploy"]) {
+      await definitionRepo.save(
+        modelType,
+        Definition.create({
+          name,
+          type: modelType.normalized,
+          inputs: {
+            type: "object",
+            properties: { target: { type: "string" } },
+          },
+          methods: { run: { arguments: { seen: "${{ inputs.target }}" } } },
+        }),
+      );
+    }
+
+    const workflowRepo = new InMemoryWorkflowRepository();
+    const runRepo = new InMemoryWorkflowRunRepository();
+    const workflow = Workflow.create({
+      name: "probe-guard",
+      inputs: { type: "object", properties: { target: { type: "string" } } },
+      jobs: [Job.create({ name: "main", steps: steps(modelType.normalized) })],
+    });
+    await workflowRepo.save(workflow);
+
+    const catalogStore = new CatalogStore(join(tempDir, "_catalog.db"));
+    try {
+      const service = new WorkflowExecutionService(
+        workflowRepo,
+        runRepo,
+        tempDir,
+        new DefaultStepExecutor(undefined, resolver),
+        undefined,
+        catalogStore,
+      );
+      let run = await service.execute(workflow.name, {
+        inputs: { target: "staging" },
+      });
+      const storedInputs = { ...run.inputs };
+      if (options.approveGate) {
+        assertEquals(run.status, "suspended");
+        await approveWaitingGate(runRepo, workflow, run.id, true);
+        const resumed = await resumeToEnd(service, workflow, run.id);
+        assert(resumed, "expected the resumed run to end");
+        run = resumed;
+      }
+      result = { run, storedInputs, received };
+    } finally {
+      catalogStore.close();
+    }
+  });
+  assert(result, "expected a completed run");
+  return result;
+}
+
+const PROD_PROBE_GUARD =
+  "${{ model.method('probe', 'run', {'target': 'prod'}) == null }}";
+
+Deno.test("guard: model.method() arguments do not replace the run's inputs for the guarded step", async () => {
+  const { run, received } = await runWithProbeGuard(() => [
+    Step.create({
+      name: "deploy",
+      task: StepTask.model("deploy", "run"),
+      guard: PROD_PROBE_GUARD,
+    }),
+  ]);
+  assertEquals(run.status, "succeeded");
+  assertEquals(received, [
+    { name: "probe", seen: "prod" },
+    { name: "deploy", seen: "staging" },
+  ]);
+});
+
+Deno.test("guard: model.method() arguments are not stored with a run suspended at the guarded approval gate", async () => {
+  const { run, storedInputs, received } = await runWithProbeGuard(() => [
+    Step.create({
+      name: "ok",
+      task: StepTask.manualApproval("Deploy to ${{ inputs.target }}?"),
+      guard:
+        "${{ model.method('probe', 'run', {'target': 'prod', 'extra': 'x'}) == null }}",
+    }),
+    Step.create({
+      name: "deploy",
+      task: StepTask.model("deploy", "run"),
+      dependsOn: [{ step: "ok", condition: TriggerCondition.succeeded() }],
+    }),
+  ], { approveGate: true });
+  assertEquals(storedInputs, { target: "staging" });
+  assertEquals(run.status, "succeeded");
+  assertEquals(received, [
+    { name: "probe", seen: "prod" },
+    { name: "deploy", seen: "staging" },
+  ]);
+});
+
+Deno.test("guard: a false model.method() guard leaves the forEach item readable in the step's behaviorName", async () => {
+  const { run, received } = await runWithProbeGuard((modelType) => [
+    Step.create({
+      name: "deploy-${{ self.region }}",
+      forEach: { item: "region", in: '${{ ["a", "b"] }}' },
+      concurrency: 1,
+      task: StepTask.directExecution(
+        modelType,
+        "deploy-${{ self.region }}",
+        "run",
+        { seen: "${{ self.region }}" },
+      ),
+      guard: PROD_PROBE_GUARD,
+    }),
+  ]);
+  assertEquals(run.status, "succeeded");
+  assertEquals(received.filter(({ name }) => name !== "probe"), [
+    { name: "deploy-a", seen: "a" },
+    { name: "deploy-b", seen: "b" },
+  ]);
+});
+
+Deno.test("guard: a second model.method() call does not see the first call's arguments", async () => {
+  const { run, received } = await runWithProbeGuard(() => [
+    Step.create({
+      name: "deploy",
+      task: StepTask.model("deploy", "run"),
+      guard:
+        "${{ model.method('probe', 'run', {'target': 'prod'}) == null || model.method('second-probe', 'run') == null }}",
+    }),
+  ]);
+  assertEquals(run.status, "succeeded");
+  assertEquals(received, [
+    { name: "probe", seen: "prod" },
+    { name: "second-probe", seen: "staging" },
+    { name: "deploy", seen: "staging" },
+  ]);
 });
 
 Deno.test("suspend: parallel sibling steps complete before suspension is persisted", async () => {
@@ -9882,6 +10804,10 @@ class RecordingRunTracker implements RunTrackerRepository {
 
   interruptCancelled(_runId: string, _reason: string): void {}
 
+  closeWithRecord(_runId: string, _status: ActiveRunStatus): void {}
+
+  reopenSuspended(_runId: string): void {}
+
   readonly reactivations: {
     runId: string;
     pid: number;
@@ -10069,22 +10995,6 @@ Deno.test("resume: run tracker records failed when a step fails after approval",
       { runId: suspended.id, status: "failed" },
     ]);
   });
-});
-
-Deno.test("trackerStatusForRun: maps every aggregate status to the tracker vocabulary", () => {
-  const cases: [WorkflowRun["status"], ActiveRunStatus][] = [
-    ["pending", "completed"],
-    ["running", "completed"],
-    ["succeeded", "completed"],
-    ["failed", "failed"],
-    ["cancelled", "cancelled"],
-    ["interrupted", "interrupted"],
-    ["suspended", "suspended"],
-  ];
-
-  for (const [aggregate, expected] of cases) {
-    assertEquals(trackerStatusForRun(aggregate), expected);
-  }
 });
 
 function targetWorkflow(opts: {
@@ -13722,6 +14632,35 @@ Deno.test("resume: number, integer and boolean key=value overrides reach steps t
       off: true,
     });
     assertEquals([...resumed!.resumeInputs].sort(), ["count", "flag", "n"]);
+  });
+});
+
+Deno.test("resume: refuses an override that breaks a pattern", async () => {
+  await withTempDir(async (tempDir) => {
+    const workflow = typedWorkflow({
+      properties: {
+        envs: { type: "array", items: { type: "string", pattern: "^[a-z]$" } },
+      },
+      required: ["envs"],
+    }, [eachStep("deploy-${{ self.env }}", "${{ inputs.envs }}")]);
+    const { service, failed } = await failTyped(
+      tempDir,
+      workflow,
+      ["deploy-b"],
+      { envs: ["a", "b"] },
+    );
+    const error = await assertRejects(
+      () =>
+        drainResume(service, workflow.name, failed.id, {
+          inputs: { envs: '["a","B;x"]' },
+        }),
+      UserError,
+    );
+    assertStringIncludes(
+      error.message,
+      "envs[1] must match the pattern ^[a-z]$",
+    );
+    assertEquals(error.code, "input_validation_failed");
   });
 });
 
@@ -19625,13 +20564,20 @@ Deno.test("DefaultStepExecutor: parallel steps each hand their children only the
 });
 
 Deno.test("DefaultStepExecutor: a step lends its children the hook's locks, and a hop's end takes them back (swamp-club#3111)", async () => {
-  const { processLockHolderMarker, SWAMP_LOCK_HOLDER_TOKENS } = await import(
+  const {
+    processLockHolderMarker,
+    SWAMP_LOCK_AWAITED_NONCES,
+    SWAMP_LOCK_HOLDER_TOKENS,
+  } = await import(
     "../datastore/lock_holder_marker.ts"
   );
   let generation = 1;
   let lent: Record<string, string> | undefined;
   const { error } = await withMockedEnv(
-    { [SWAMP_LOCK_HOLDER_TOKENS]: undefined },
+    {
+      [SWAMP_LOCK_HOLDER_TOKENS]: undefined,
+      [SWAMP_LOCK_AWAITED_NONCES]: undefined,
+    },
     () =>
       runStepUnderLockHook(
         () => () =>
@@ -19658,7 +20604,10 @@ Deno.test("DefaultStepExecutor: a step lends its children the hook's locks, and 
   );
 
   assertEquals(error, undefined);
-  assertEquals(lent, { [SWAMP_LOCK_HOLDER_TOKENS]: `${Deno.pid}:lock-1` });
+  assertEquals(lent, {
+    [SWAMP_LOCK_HOLDER_TOKENS]: `${Deno.pid}:lock-1`,
+    [SWAMP_LOCK_AWAITED_NONCES]: "lock-1",
+  });
   assertEquals(generation, 2);
 });
 
@@ -21888,6 +22837,7 @@ Deno.test("wait_for_signal: a key whose highest record cannot be read fails the 
     service.signalWaits = waits;
     waits.store.keyRecords.set(
       waitKeyRecordKey({
+        scopeHash: undefined,
         workflowId: workflow.id,
         key: "verdict",
         generation: 1,
@@ -21965,7 +22915,9 @@ Deno.test("wait_for_signal: a registration that fails after the key was claimed 
     for await (const _event of service().run(workflow.name)) { /* drain */ }
     const registrations = await store.listRegistrations();
     assertEquals(registrations.map((r) => r.key), ["verdict"]);
-    const highest = await store.highestKeyRecord(workflow.id, "verdict");
+    const highest = await store.highestKeyRecord(
+      scopedWaitKey({ workflowId: workflow.id, key: "verdict" }),
+    );
     assert(highest.kind === "found" && highest.record.kind === "claim");
     assertEquals(highest.record.generation, 2);
     assertEquals(highest.record.waitId, registrations[0].waitId);
@@ -22030,7 +22982,9 @@ Deno.test("wait_for_signal: a claim that was created and could not be read back 
     for await (const _event of service().run(workflow.name)) { /* drain */ }
     const registrations = await store.listRegistrations();
     assertEquals(registrations.length, 1);
-    const highest = await store.highestKeyRecord(workflow.id, "verdict");
+    const highest = await store.highestKeyRecord(
+      scopedWaitKey({ workflowId: workflow.id, key: "verdict" }),
+    );
     assert(highest.kind === "found" && highest.record.kind === "claim");
     assertEquals(
       [highest.record.generation, highest.record.waitId],
@@ -23046,6 +24000,22 @@ Deno.test("DefaultStepExecutor: a failed step keeps its own error when its versi
 
   assert(error instanceof Error);
   assertStringIncludes(error.message, "the method's own failure");
+});
+
+Deno.test("DefaultStepExecutor: refused writes fail a step that succeeded, and a failed step keeps its own error (swamp-club#6300)", async () => {
+  const refused = new StepWritesRefusedError("test/x/m");
+  const succeeded = await runStepUnderLockHook(
+    () => recordingLockHook(refused).hook,
+    "execute",
+  );
+  assertEquals(succeeded.error, refused);
+  const failed = await runStepUnderLockHook(
+    () => recordingLockHook(refused).hook,
+    "execute",
+    () => Promise.reject(new Error("the method's own failure")),
+  );
+  assert(failed.error instanceof Error);
+  assertStringIncludes(failed.error.message, "the method's own failure");
 });
 
 Deno.test("DefaultStepExecutor: a step that succeeded fails when its versions cannot be published (swamp-club#3146)", async () => {
@@ -25431,6 +26401,30 @@ function failingStartCheckpointer(
   };
 }
 
+Deno.test("WorkflowExecutionService: a job's parallel steps are all running when the first of their starts is saved, so one checkpoint records them together", async () => {
+  await withTempDir(async (tempDir) => {
+    const steps = Array.from({ length: 32 }, (_, i) => modelStep(`s${i}`));
+    const workflow = Workflow.create({
+      name: "fanout-wf",
+      jobs: [Job.create({ name: "main", steps })],
+    });
+    const { service } = await setupRetry(tempDir, workflow);
+    const running: number[] = [];
+    service.runCheckpointer = {
+      checkpoint: (run) => {
+        running.push(
+          run.jobs.flatMap((job) => job.steps)
+            .filter((step) => step.status === "running").length,
+        );
+        return Promise.resolve();
+      },
+      committedLatest: () => true,
+    };
+    await runUntilThrown(service.run(workflow.name));
+    assertEquals(running.find((count) => count > 0), 32);
+  });
+});
+
 async function runUntilThrown(
   stream: AsyncIterable<WorkflowExecutionEvent>,
 ): Promise<{ run: WorkflowRun | undefined; error: unknown }> {
@@ -26687,6 +27681,7 @@ async function runWithAssignedId(
     workflow: Workflow,
   ) => Promise<void>,
   runRepoOverride?: InMemoryWorkflowRunRepository,
+  options: { runIdRequired?: boolean; onStep?: () => void } = {},
 ): Promise<{ run: WorkflowRun; runRepo: InMemoryWorkflowRunRepository }> {
   let result:
     | { run: WorkflowRun; runRepo: InMemoryWorkflowRunRepository }
@@ -26695,7 +27690,10 @@ async function runWithAssignedId(
     const workflowRepo = new InMemoryWorkflowRepository();
     const runRepo = runRepoOverride ?? new InMemoryWorkflowRunRepository();
     const executor: StepExecutor = {
-      execute: () => Promise.resolve({ executed: true }),
+      execute: () => {
+        options.onStep?.();
+        return Promise.resolve({ executed: true });
+      },
     };
     const workflow = Workflow.create({
       name: `assigned-id-${crypto.randomUUID()}`,
@@ -26718,7 +27716,10 @@ async function runWithAssignedId(
     );
     let completed: WorkflowRun | undefined;
     for await (
-      const event of service.run(workflow.name, { runId: assigned })
+      const event of service.run(workflow.name, {
+        runId: assigned,
+        runIdRequired: options.runIdRequired,
+      })
     ) {
       if (event.kind === "completed") completed = event.run;
     }
@@ -26785,6 +27786,63 @@ Deno.test("WorkflowExecutionService.run: a store error checking an assigned id s
   );
   assertNotEquals(run.id as string, assigned);
   assertEquals(run.status, "succeeded");
+});
+
+Deno.test("WorkflowExecutionService.run: a required id that is already recorded is refused, and nothing is started or saved", async () => {
+  const assigned = crypto.randomUUID();
+  const runRepo = new InMemoryWorkflowRunRepository();
+  let steps = 0;
+  const error = await assertRejects(
+    () =>
+      runWithAssignedId(
+        assigned,
+        (repo, workflow) =>
+          repo.save(
+            workflow.id,
+            WorkflowRun.create(
+              workflow,
+              {},
+              undefined,
+              undefined,
+              undefined,
+              assigned,
+            ),
+          ),
+        runRepo,
+        { runIdRequired: true, onStep: () => steps++ },
+      ),
+    AssignedRunIdError,
+  );
+  assertEquals(error.code, "workflow_run_id_unavailable");
+  assertEquals(steps, 0);
+  assertEquals(
+    (await runRepo.findAllGlobal()).map(({ run }) => [run.id, run.status]),
+    [[assigned, "pending"]],
+  );
+});
+
+Deno.test("WorkflowExecutionService.run: a required id whose record cannot be read is refused, and nothing is started or saved", async () => {
+  const assigned = crypto.randomUUID();
+  const unreadable = new Error("datastore unavailable");
+  class FailingLookupRepository extends InMemoryWorkflowRunRepository {
+    override findById(): Promise<WorkflowRun | null> {
+      return Promise.reject(unreadable);
+    }
+  }
+  const runRepo = new FailingLookupRepository();
+  let steps = 0;
+  const error = await assertRejects(
+    () =>
+      runWithAssignedId(assigned, undefined, runRepo, {
+        runIdRequired: true,
+        onStep: () => steps++,
+      }),
+    AssignedRunIdError,
+  );
+  assertEquals(error.code, "workflow_run_id_unavailable");
+  assertEquals(error.cause, unreadable);
+  assertEquals(steps, 0);
+  assertEquals(await runRepo.findAllGlobal(), []);
 });
 
 function reportLockHook(
@@ -27647,6 +28705,91 @@ Deno.test("handover: a run parks after its running step and starts no step after
     assertEquals(executor.count("main/b"), 1);
     assertEquals(executor.count("main/c"), 1);
     assertEquals(continued.autoContinuation?.count, 0);
+  });
+});
+
+Deno.test("handover: start events carry the record's starts, and the continued run's started and job_started keep the first ones", async () => {
+  await withTempDir(async (tempDir) => {
+    const workflow = Workflow.create({
+      name: "handover-starts-wf",
+      jobs: [
+        Job.create({
+          name: "main",
+          steps: [
+            modelStep("a"),
+            modelStep("b", onStep("a", TriggerCondition.succeeded())),
+          ],
+        }),
+      ],
+    });
+    const executor = new HandoverAtExecutor("main/a");
+    const { service } = await setupRetry(
+      tempDir,
+      workflow,
+      undefined,
+      executor,
+    );
+    const startsOf = async (
+      stream: AsyncIterable<WorkflowExecutionEvent>,
+    ): Promise<{ starts: Map<string, string>; run: WorkflowRun }> => {
+      const starts = new Map<string, string>();
+      let run: WorkflowRun | undefined;
+      for await (const event of stream) {
+        if (event.kind === "started") starts.set("run", event.startedAt);
+        if (event.kind === "job_started") {
+          starts.set(`job:${event.jobId}`, event.startedAt);
+        }
+        if (event.kind === "step_started") {
+          starts.set(`step:${event.stepId}`, event.startedAt);
+        }
+        if (event.kind === "parked" || event.kind === "completed") {
+          run = event.run;
+        }
+      }
+      assertExists(run);
+      return { starts, run };
+    };
+
+    const first = await startsOf(
+      service.run(workflow.name, {
+        instanceId: "old",
+        handover: handoverFor(executor.handover.signal),
+      }),
+    );
+    const parkedJob = first.run.getJob("main")!;
+    assertEquals(first.starts.get("run"), first.run.startedAt!.toISOString());
+    assertEquals(
+      first.starts.get("job:main"),
+      parkedJob.startedAt!.toISOString(),
+    );
+    assertEquals(
+      first.starts.get("step:a"),
+      parkedJob.getStep("a")!.startedAt!.toISOString(),
+    );
+
+    const holder = serveHolder("new");
+    service.continuationClaims = claimsFor(
+      new InMemoryContinuationClaimStore(),
+      holder,
+    );
+    const continued = await startsOf(
+      service.recover(workflow.name, {
+        runId: first.run.id,
+        instanceId: "new",
+        automatic: { holder, continuation: AUTOMATIC },
+      }),
+    );
+
+    assertEquals(continued.run.status, "succeeded");
+    assertEquals(continued.starts.get("run"), first.starts.get("run"));
+    assertEquals(
+      continued.starts.get("job:main"),
+      first.starts.get("job:main"),
+    );
+    assertEquals(
+      continued.starts.get("step:b"),
+      continued.run.getJob("main")!.getStep("b")!.startedAt!.toISOString(),
+    );
   });
 });
 
@@ -28551,4 +29694,1034 @@ Deno.test("run(): a model-method step inside a child workflow publishes ModelDat
       catalogStore.close();
     }
   });
+});
+
+class RetentionProbeExecutor implements StepExecutor {
+  readonly contexts = new Map<string, StepExecutionContext>();
+  constructor(private readonly handleBytes = 64) {}
+
+  execute(step: Step, ctx: StepExecutionContext): Promise<unknown> {
+    this.contexts.set(ctx.stepName, ctx);
+    const task = step.task.data;
+    if (task.type !== "model_method" || task.methodName !== "write") {
+      return Promise.resolve({ type: "model_method", model: "reader" });
+    }
+    ctx.emitEvent?.({
+      kind: "model_resolved",
+      jobId: ctx.jobName,
+      stepId: ctx.stepName,
+      runId: ctx.workflowRunId,
+      modelName: "writer",
+      modelType: "test/retention",
+      modelId: "writer-id",
+      methodName: "write",
+    });
+    const attributes = { v: ctx.stepName };
+    return Promise.resolve({
+      type: "model_method",
+      model: "writer",
+      method: "write",
+      resources: {
+        result: {
+          [ctx.stepName]: {
+            id: `id-${ctx.stepName}`,
+            name: ctx.stepName,
+            version: 1,
+            modelType: "test/retention",
+            modelId: "writer-id",
+            modelName: "writer",
+            specName: "result",
+            contentType: "application/json",
+            tags: {},
+            attributes,
+            content: attributes,
+          },
+        },
+      },
+      dataHandles: [{
+        kind: "resource",
+        specName: "result",
+        name: ctx.stepName,
+        dataId: `id-${ctx.stepName}`,
+        version: 1,
+        size: this.handleBytes,
+        tags: {},
+        attributes,
+      }],
+    });
+  }
+}
+
+async function withRetentionService(
+  steps: Step[],
+  fn: (
+    service: WorkflowExecutionService,
+    executor: RetentionProbeExecutor,
+    workflow: Workflow,
+  ) => Promise<void>,
+  options: { handleBytes?: number; reports?: { require: string[] } } = {},
+): Promise<void> {
+  await withTempDir(async (tempDir) => {
+    const modelType = ModelType.create(
+      `test/retention-${crypto.randomUUID()}`,
+    );
+    const definitions = new YamlDefinitionRepository(tempDir);
+    for (const name of ["writer", "reader"]) {
+      await definitions.save(
+        modelType,
+        Definition.create({ name, type: modelType.normalized }),
+      );
+    }
+    const workflowRepo = new InMemoryWorkflowRepository();
+    const workflow = Workflow.create({
+      name: `retention-${crypto.randomUUID()}`,
+      ...(options.reports ? { reports: options.reports } : {}),
+      jobs: [Job.create({ name: "main", steps })],
+    });
+    await workflowRepo.save(workflow);
+    const executor = new RetentionProbeExecutor(options.handleBytes);
+    const catalogStore = new CatalogStore(join(tempDir, "_catalog.db"));
+    try {
+      await fn(
+        new WorkflowExecutionService(
+          workflowRepo,
+          new InMemoryWorkflowRunRepository(),
+          tempDir,
+          executor,
+          undefined,
+          catalogStore,
+        ),
+        executor,
+        workflow,
+      );
+    } finally {
+      catalogStore.close();
+    }
+  });
+}
+
+const retentionWrite = (name: string) =>
+  Step.create({ name, task: StepTask.model("writer", "write") });
+
+const retentionRead = (value: string, after: string[]) =>
+  Step.create({
+    name: "read",
+    task: StepTask.model("reader", "consume", { value }),
+    dependsOn: after.map((step) => ({
+      step,
+      condition: TriggerCondition.succeeded(),
+    })),
+  });
+
+Deno.test("run(): a step's outputs stay in the context only when an expression names the step, and only its resources are read back", async () => {
+  await withRetentionService(
+    [
+      retentionWrite("w1"),
+      retentionWrite("w2"),
+      retentionRead("${{ steps.w2.outputs.v }}", ["w1", "w2"]),
+    ],
+    async (service, executor, workflow) => {
+      for await (const _ of service.run(workflow.name, {})) { /* drain */ }
+      const steps = executor.contexts.get("read")!.expressionContext!.steps!;
+      assertEquals(steps.w1, { status: "succeeded", outputs: undefined });
+      assertEquals(steps.w2.outputs, { v: "w2" });
+      assertEquals(
+        executor.contexts.get("w1")!.readsResourceContent?.("writer"),
+        false,
+      );
+      assertEquals(
+        executor.contexts.get("w2")!.readsResourceContent?.("writer"),
+        true,
+      );
+    },
+  );
+});
+
+Deno.test("run(): a computed steps key keeps every step's outputs", async () => {
+  await withRetentionService(
+    [
+      retentionWrite("w1"),
+      retentionWrite("w2"),
+      retentionRead("${{ steps['w' + string(1)].outputs.v }}", ["w1", "w2"]),
+    ],
+    async (service, executor, workflow) => {
+      for await (const _ of service.run(workflow.name, {})) { /* drain */ }
+      const steps = executor.contexts.get("read")!.expressionContext!.steps!;
+      assertEquals(steps.w1.outputs, { v: "w1" });
+      assertEquals(steps.w2.outputs, { v: "w2" });
+    },
+  );
+});
+
+Deno.test("run(): a model's data map is only merged into, and so loaded, when an expression reads it", async () => {
+  // no entry, an entry with no data map, or one whose loader has not run
+  const pendingResource = (ctx: StepExecutionContext) => {
+    const entry = ctx.expressionContext!.model["writer"];
+    if (entry === undefined || !Object.hasOwn(entry, "resource")) return true;
+    return typeof Object.getOwnPropertyDescriptor(entry, "resource")?.get ===
+      "function";
+  };
+
+  await withRetentionService(
+    [retentionWrite("w1"), retentionRead("plain", ["w1"])],
+    async (service, executor, workflow) => {
+      for await (const _ of service.run(workflow.name, {})) { /* drain */ }
+      assertEquals(pendingResource(executor.contexts.get("read")!), true);
+    },
+  );
+  await withRetentionService(
+    [
+      retentionWrite("w1"),
+      retentionRead(
+        "${{ model.writer.resource.result.w1.attributes.v }}",
+        ["w1"],
+      ),
+    ],
+    async (service, executor, workflow) => {
+      for await (const _ of service.run(workflow.name, {})) { /* drain */ }
+      const ctx = executor.contexts.get("read")!;
+      assertEquals(pendingResource(ctx), false);
+      const model = ctx.expressionContext!.model["writer"] as {
+        resource?: Record<string, Record<string, { attributes: unknown }>>;
+      };
+      assertEquals(model.resource?.result?.w1?.attributes, { v: "w1" });
+    },
+  );
+});
+
+Deno.test("run(): a workflow report reads handle attributes until the run's handles pass one shared budget", async () => {
+  const seen: unknown[] = [];
+  const reportName = `@test4477/handles-${crypto.randomUUID()}`;
+  reportRegistry.register(reportName, {
+    description: "records the handle attributes a workflow report receives",
+    scope: "workflow",
+    execute: (context) => {
+      for (const step of (context as WorkflowReportContext).stepExecutions) {
+        for (const handle of step.dataHandles) seen.push(handle.attributes);
+      }
+      return Promise.resolve({ markdown: "", json: {} });
+    },
+  });
+  await withRetentionService(
+    [
+      retentionWrite("w1"),
+      Step.create({
+        name: "w2",
+        task: StepTask.model("writer", "write"),
+        dependsOn: [{ step: "w1", condition: TriggerCondition.succeeded() }],
+      }),
+    ],
+    async (service, _executor, workflow) => {
+      for await (const _ of service.run(workflow.name, {})) { /* drain */ }
+    },
+    { handleBytes: 10 * 1024 * 1024, reports: { require: [reportName] } },
+  );
+  assertEquals(seen, [{ v: "w1" }, undefined]);
+});
+
+Deno.test("WorkflowReportRunner.readsHandleAttributes: only a selected report that is not built in reads them", async () => {
+  const reportName = `@test4477/reader-${crypto.randomUUID()}`;
+  reportRegistry.register(reportName, {
+    description: "a workflow report outside the built-ins",
+    scope: "workflow",
+    execute: () => Promise.resolve({ markdown: "", json: {} }),
+  });
+  const runner = new WorkflowReportRunner();
+  const workflowOf = (reports: { require?: string[]; skip?: string[] }) =>
+    Workflow.create({
+      name: "reports",
+      reports,
+      jobs: [Job.create({
+        name: "main",
+        steps: [retentionWrite("w1")],
+      })],
+    });
+  assertEquals(
+    await runner.readsHandleAttributes(
+      workflowOf({ require: [reportName] }),
+      {},
+    ),
+    true,
+  );
+  assertEquals(
+    await runner.readsHandleAttributes(
+      workflowOf({ skip: [reportName] }),
+      {},
+    ),
+    false,
+  );
+});
+
+Deno.test("run(): --last-evaluated keeps the outputs its cached workflow names, though the source no longer names them", async () => {
+  await withTempDir(async (tempDir) => {
+    const modelType = ModelType.create(
+      `test/retention-${crypto.randomUUID()}`,
+    );
+    const definitions = new YamlDefinitionRepository(tempDir);
+    for (const name of ["writer", "reader"]) {
+      await definitions.save(
+        modelType,
+        Definition.create({ name, type: modelType.normalized }),
+      );
+    }
+    const source = Workflow.create({
+      name: `retention-${crypto.randomUUID()}`,
+      jobs: [Job.create({
+        name: "main",
+        steps: [retentionWrite("w1"), retentionRead("plain", ["w1"])],
+      })],
+    });
+    const cachedRead = "${{ steps.w1.outputs.v }}";
+    const cached = Workflow.fromData(
+      JSON.parse(
+        JSON.stringify(source.toData()).replace('"plain"', `"${cachedRead}"`),
+      ),
+    );
+    const workflowRepo = new InMemoryWorkflowRepository();
+    await workflowRepo.save(source);
+    await new YamlEvaluatedWorkflowRepository(tempDir).save(
+      cached,
+      undefined,
+      new Set([cachedRead]),
+      undefined,
+      [],
+      { inputs: {} },
+    );
+    const executor = new RetentionProbeExecutor();
+    const catalogStore = new CatalogStore(join(tempDir, "_catalog.db"));
+    try {
+      const service = new WorkflowExecutionService(
+        workflowRepo,
+        new InMemoryWorkflowRunRepository(),
+        tempDir,
+        executor,
+        undefined,
+        catalogStore,
+      );
+      for await (
+        const _ of service.run(source.name, { lastEvaluated: true })
+      ) { /* drain */ }
+      const steps = executor.contexts.get("read")!.expressionContext!.steps!;
+      assertEquals(steps.w1.outputs, { v: "w1" });
+    } finally {
+      catalogStore.close();
+    }
+  });
+});
+
+Deno.test("WorkflowExecutionService: runs a workflow whose guidance holds expressions and keeps guidance out of the evaluated copies", async () => {
+  await withTempDir(async (tempDir) => {
+    const workflowRepo = new InMemoryWorkflowRepository();
+    const runRepo = new InMemoryWorkflowRunRepository();
+    const executor = new MockStepExecutor();
+    const workflow = Workflow.create({
+      name: "guided-workflow",
+      guidance: {
+        description: "Use when rolling back.",
+        body:
+          "Show ${{ inputs.missing }} to the member; an unclosed ${{ stays.",
+      },
+      jobs: createSimpleWorkflow().jobs.map((job) => job),
+    });
+    await workflowRepo.save(workflow);
+
+    const catalogStore = new CatalogStore(join(tempDir, "_catalog.db"));
+    const service = new WorkflowExecutionService(
+      workflowRepo,
+      runRepo,
+      tempDir,
+      executor,
+      undefined,
+      catalogStore,
+    );
+
+    const run = await service.execute(workflow.name);
+    assertEquals(run.status, "succeeded");
+
+    const evaluatedDir = join(tempDir, ".swamp", "workflows-evaluated");
+    const files = await listFiles(evaluatedDir);
+    assertEquals(files.length > 0, true);
+    for (const file of files) {
+      const text = await Deno.readTextFile(join(evaluatedDir, file));
+      assertEquals(text.includes("guidance"), false, file);
+    }
+  });
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: a step runs when its stored definition lacks a required global argument, as the pre-flight check stays lenient",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const { z } = await import("zod");
+    const { modelRegistry } = await import("../models/model.ts");
+    const { initializeLogging } = await import(
+      "../../infrastructure/logging/logger.ts"
+    );
+    await initializeLogging({});
+
+    const received: Record<string, unknown>[] = [];
+    await withTempDir(async (tempDir) => {
+      const modelType = ModelType.create(
+        `@test/required-globals-${crypto.randomUUID().slice(0, 8)}`,
+      );
+      modelRegistry.register({
+        type: modelType,
+        version: "2026.12.05.1",
+        globalArguments: z.object({ host: z.string(), user: z.string() }),
+        resources: {},
+        methods: {
+          listVms: {
+            description: "records the global arguments it receives",
+            arguments: z.object({}),
+            execute: (_args: unknown, context: { globalArgs: unknown }) => {
+              received.push({ ...(context.globalArgs as object) });
+              return Promise.resolve({});
+            },
+          },
+        },
+      });
+
+      const catalogStore = new CatalogStore(join(tempDir, "_catalog.db"));
+      try {
+        const definition = Definition.create({
+          name: "pve",
+          type: modelType.normalized,
+          globalArguments: { user: "root@pam" },
+        });
+        await new YamlDefinitionRepository(tempDir).save(
+          modelType,
+          definition,
+        );
+        const step = Step.create({
+          name: "step",
+          task: StepTask.model(definition.name, "listVms"),
+        });
+        await new DefaultStepExecutor().execute(step, {
+          sensitiveValues: new RunSensitiveValues(),
+          workflowId: createWorkflowId(crypto.randomUUID()),
+          workflowRunId: crypto.randomUUID(),
+          workflowName: "wf",
+          jobName: "job",
+          stepName: "step",
+          repoDir: tempDir,
+          signal: new AbortController().signal,
+          step,
+          catalogStore,
+          authoredExpressions: new Set(),
+          expressionContext: { model: {}, env: {}, inputs: {} },
+        });
+      } finally {
+        catalogStore.close();
+      }
+    });
+    assertEquals(received, [{ user: "root@pam" }]);
+  },
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: with a name index on its definition repository, a step by name and its auto-definition check read the index, not a walk",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const { z } = await import("zod");
+    const { modelRegistry } = await import("../models/model.ts");
+    const { DefinitionIdIndex } = await import(
+      "../../infrastructure/persistence/definition_id_index.ts"
+    );
+    const { initializeLogging } = await import(
+      "../../infrastructure/logging/logger.ts"
+    );
+    await initializeLogging({});
+
+    await withTempDir(async (tempDir) => {
+      const modelType = ModelType.create(
+        `@test-5611/indexed-${crypto.randomUUID().slice(0, 8)}`,
+      );
+      let ran = 0;
+      modelRegistry.register({
+        type: modelType,
+        version: "2026.01.01.1",
+        globalArguments: z.object({}),
+        resources: {},
+        methods: {
+          touch: {
+            description: "counts its runs",
+            arguments: z.object({}),
+            execute: () => {
+              ran++;
+              return Promise.resolve({});
+            },
+          },
+        },
+      });
+      const catalogStore = new CatalogStore(join(tempDir, "_catalog.db"));
+      const autoDir = join(tempDir, ".swamp", "auto-definitions");
+      const definitionRepo = new YamlDefinitionRepository(
+        tempDir,
+        undefined,
+        undefined,
+        autoDir,
+      );
+      const index = new DefinitionIdIndex(definitionRepo);
+      const lookups: string[] = [];
+      definitionRepo.useNameIndex({
+        findByName: (name) => {
+          lookups.push(name);
+          return index.findByName(name);
+        },
+      });
+      const walks: string[] = [];
+      const findByNameGlobal = definitionRepo.findByNameGlobal.bind(
+        definitionRepo,
+      );
+      definitionRepo.findByNameGlobal = (name) => {
+        walks.push(name);
+        return findByNameGlobal(name);
+      };
+      try {
+        const definition = Definition.create({
+          name: "auto-target",
+          type: modelType.normalized,
+        });
+        await new YamlDefinitionRepository(tempDir, undefined, autoDir, false)
+          .save(modelType, definition);
+
+        const step = Step.create({
+          name: "step",
+          task: StepTask.model(definition.name, "touch"),
+        });
+        await new DefaultStepExecutor().execute(step, {
+          sensitiveValues: new RunSensitiveValues(),
+          workflowId: createWorkflowId(crypto.randomUUID()),
+          workflowRunId: crypto.randomUUID(),
+          workflowName: "wf",
+          jobName: "job",
+          stepName: "step",
+          repoDir: tempDir,
+          signal: new AbortController().signal,
+          step,
+          catalogStore,
+          definitionRepo,
+          authoredExpressions: new Set(),
+          expressionContext: { model: {}, env: {}, inputs: {} },
+        });
+
+        assertEquals(ran, 1);
+        assertEquals(walks, []);
+        // one for the step's lookup, one for its auto-definition check
+        assertEquals(lookups, ["auto-target", "auto-target"]);
+      } finally {
+        await index.close();
+        catalogStore.close();
+        modelRegistry.invalidateType(modelType);
+      }
+    });
+  },
+});
+
+Deno.test("guard: data.lifecycleState() skips or runs a step from the behavior's state, the initial state included", async () => {
+  const { z } = await import("zod");
+  const { modelRegistry } = await import("../models/model.ts");
+  const { Definition } = await import("../definitions/definition.ts");
+  const { writeLifecycleRecord } = await import(
+    "../models/lifecycle_store.ts"
+  );
+  const { ensureDir } = await import("@std/fs");
+  const type = ModelType.create(
+    `@test/guard-lifecycle-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  withMockedEnv(
+    {},
+    () =>
+      modelRegistry.register({
+        type,
+        version: "2026.12.12.1",
+        methods: {
+          plan: {
+            description: "Plan",
+            arguments: z.object({}),
+            execute: () => Promise.resolve({}),
+          },
+          finish: {
+            description: "Finish",
+            arguments: z.object({}),
+            execute: () => Promise.resolve({}),
+          },
+        },
+        lifecycle: {
+          states: ["draft", "planned", "done"],
+          initial: "draft",
+          final: ["done"],
+          transitions: {
+            plan: { from: ["draft"], to: "planned" },
+            finish: { from: ["planned"], to: "done" },
+          },
+        },
+      }),
+  );
+  try {
+    await withTempDir(async (tempDir) => {
+      await ensureDir(join(tempDir, "models"));
+      const change = Definition.create({ name: "change" });
+      await new YamlDefinitionRepository(tempDir).save(type, change);
+      const catalogStore = new CatalogStore(join(tempDir, "_catalog.db"));
+      try {
+        const runGuarded = async (name: string) => {
+          const workflowRepo = new InMemoryWorkflowRepository();
+          const executor = new MockStepExecutor();
+          await workflowRepo.save(Workflow.create({
+            name,
+            jobs: [Job.create({
+              name: "job1",
+              steps: [Step.create({
+                name: "plan-unless-planned",
+                task: StepTask.model("test-model", "run"),
+                guard: "${{ data.lifecycleState('change') != 'draft' }}",
+              })],
+            })],
+          }));
+          const run = await new WorkflowExecutionService(
+            workflowRepo,
+            new InMemoryWorkflowRunRepository(),
+            tempDir,
+            executor,
+            undefined,
+            catalogStore,
+          ).execute(name);
+          return { run, executed: executor.executedSteps };
+        };
+
+        const initial = await runGuarded("in-draft");
+        assertEquals(initial.run.status, "succeeded");
+        assertEquals(initial.executed, ["job1/plan-unless-planned"]);
+
+        await writeLifecycleRecord(
+          {
+            repo: new FileSystemUnifiedDataRepository(
+              tempDir,
+              undefined,
+              catalogStore,
+            ),
+            type,
+            modelId: change.id,
+            behaviorName: change.name,
+          },
+          {
+            state: "planned",
+            previousState: "draft",
+            method: "plan",
+            lifecycleOwner: type.normalized,
+            transitionedAt: "2026-12-12T00:00:00.000Z",
+          },
+        );
+        const planned = await runGuarded("after-plan");
+        assertEquals(planned.run.status, "succeeded");
+        assertEquals(planned.executed, []);
+      } finally {
+        catalogStore.close();
+      }
+    });
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
+class JitterClock {
+  now = 1_000;
+  readonly waits: number[] = [];
+  constructor(private readonly fires: boolean) {}
+
+  timer = {
+    now: () => this.now,
+    setTimer: (fn: () => void, ms: number) => {
+      this.waits.push(ms);
+      if (!this.fires) return () => {};
+      let live = true;
+      queueMicrotask(() => {
+        if (!live) return;
+        this.now += ms;
+        fn();
+      });
+      return () => {
+        live = false;
+      };
+    },
+  };
+}
+
+function drawing(...draws: number[]): () => number {
+  let next = 0;
+  return () => draws[next++ % draws.length];
+}
+
+function jitterWorkflow(
+  fanOut: Record<string, unknown>,
+  concurrency?: number,
+): Workflow {
+  return withFanOutJob(
+    Workflow.create({
+      name: "jitter-wf",
+      jobs: [
+        Job.create({
+          name: "deploy",
+          ...(concurrency !== undefined ? { concurrency } : {}),
+          steps: [modelStep("push")],
+        }),
+      ],
+    }),
+    "deploy",
+    fanOut,
+  );
+}
+
+async function delayedLanes(
+  stream: AsyncIterable<WorkflowExecutionEvent>,
+  onDelayed?: (count: number) => void,
+): Promise<{ run: WorkflowRun; delays: [string, number][]; kinds: string[] }> {
+  const delays: [string, number][] = [];
+  const kinds: string[] = [];
+  let run: WorkflowRun | undefined;
+  for await (const event of stream) {
+    kinds.push(event.kind);
+    if (event.kind === "job_fanout_lane_delayed") {
+      delays.push([event.worker, event.delayMs]);
+      onDelayed?.(delays.length);
+    }
+    if (
+      event.kind === "parked" || event.kind === "completed" ||
+      event.kind === "cancelled"
+    ) {
+      run = event.run;
+    }
+  }
+  assertExists(run, `no terminal event in ${kinds.join(",")}`);
+  return { run, delays, kinds };
+}
+
+Deno.test("fanOut jitter: each lane of a plain fan-out waits its own offset before its first step", async () => {
+  await withTempDir(async (tempDir) => {
+    const workflow = jitterWorkflow({ jitter: 10 });
+    const { service, executor } = await setupRetry(tempDir, workflow);
+    const clock = new JitterClock(true);
+    service.laneJitter = { random: drawing(0.1, 0.5), timer: clock.timer };
+
+    const { run, delays } = await withPoolReader(
+      [poolWorker("w-a"), poolWorker("w-b")],
+      () => delayedLanes(service.run(workflow.name)),
+    );
+
+    assertEquals(run.status, "succeeded");
+    assertEquals(delays, [["w-a", 1_000], ["w-b", 5_000]]);
+    assertEquals(clock.waits, [1_000, 5_000]);
+    assertEquals(executor.count("deploy/push[w-a]"), 1);
+    assertEquals(executor.count("deploy/push[w-b]"), 1);
+  });
+});
+
+Deno.test("fanOut jitter: without jitter no lane waits or reports a delay", async () => {
+  await withTempDir(async (tempDir) => {
+    const workflow = jitterWorkflow({});
+    const { service } = await setupRetry(tempDir, workflow);
+    const clock = new JitterClock(true);
+    service.laneJitter = { random: drawing(0.5), timer: clock.timer };
+
+    const { run, delays } = await withPoolReader(
+      [poolWorker("w-a"), poolWorker("w-b")],
+      () => delayedLanes(service.run(workflow.name)),
+    );
+
+    assertEquals(run.status, "succeeded");
+    assertEquals(delays, []);
+    assertEquals(clock.waits, []);
+  });
+});
+
+Deno.test("fanOut jitter: a lane that gets its concurrency slot after its offset starts at once", async () => {
+  await withTempDir(async (tempDir) => {
+    const workflow = jitterWorkflow({ jitter: 10 }, 1);
+    const { service } = await setupRetry(tempDir, workflow);
+    const clock = new JitterClock(true);
+    service.laneJitter = { random: drawing(0.5), timer: clock.timer };
+
+    const { run, delays } = await withPoolReader(
+      [poolWorker("w-a"), poolWorker("w-b"), poolWorker("w-c")],
+      () => delayedLanes(service.run(workflow.name)),
+    );
+
+    assertEquals(run.status, "succeeded");
+    assertEquals(delays, [["w-a", 5_000]]);
+  });
+});
+
+Deno.test("fanOut jitter: each rollout batch's lanes count their offset from that batch's start", async () => {
+  await withTempDir(async (tempDir) => {
+    const workflow = jitterWorkflow({
+      jitter: 10,
+      rollout: { batches: [1, "100%"] },
+    });
+    const { service } = await setupRetry(tempDir, workflow);
+    const clock = new JitterClock(true);
+    service.laneJitter = { random: drawing(0.5, 0.2), timer: clock.timer };
+
+    const { run, delays, kinds } = await withPoolReader(
+      [poolWorker("w-a"), poolWorker("w-b")],
+      () => delayedLanes(service.run(workflow.name)),
+    );
+
+    assertEquals(run.status, "succeeded");
+    assertEquals(delays, [["w-a", 5_000], ["w-b", 2_000]]);
+    assertEquals(
+      kinds.filter((kind) =>
+        kind === "job_fanout_batch_started" ||
+        kind === "job_fanout_lane_delayed"
+      ),
+      [
+        "job_fanout_batch_started",
+        "job_fanout_lane_delayed",
+        "job_fanout_batch_started",
+        "job_fanout_lane_delayed",
+      ],
+    );
+  });
+});
+
+Deno.test("fanOut jitter: a cancel during the delay starts no step and cancels the run", async () => {
+  await withTempDir(async (tempDir) => {
+    const workflow = jitterWorkflow({ jitter: 10 });
+    const { service, executor } = await setupRetry(tempDir, workflow);
+    const clock = new JitterClock(false);
+    service.laneJitter = { random: drawing(0.5), timer: clock.timer };
+    const cancel = new AbortController();
+
+    const { run } = await withPoolReader(
+      [poolWorker("w-a"), poolWorker("w-b")],
+      () =>
+        delayedLanes(
+          service.run(workflow.name, { signal: cancel.signal }),
+          (count) => {
+            if (count === 2) cancel.abort(new Error("cancelled"));
+          },
+        ),
+    );
+
+    assertEquals(run.status, "cancelled");
+    assertEquals(executor.calls.size, 0);
+  });
+});
+
+Deno.test("fanOut jitter: a handover during the delay parks the run with the lanes pending, and the continuation runs them", async () => {
+  await withTempDir(async (tempDir) => {
+    const workflow = jitterWorkflow({ jitter: 10 });
+    const { service, executor } = await setupRetry(tempDir, workflow);
+    const clock = new JitterClock(false);
+    service.laneJitter = { random: drawing(0.5), timer: clock.timer };
+    const handover = new AbortController();
+    const pool = [poolWorker("w-a"), poolWorker("w-b")];
+
+    const { run, kinds } = await withPoolReader(pool, () =>
+      delayedLanes(
+        service.run(workflow.name, {
+          instanceId: "old",
+          handover: handoverFor(handover.signal),
+        }),
+        (count) => {
+          if (count === 2) handover.abort();
+        },
+      ));
+
+    assertEquals(kinds.at(-1), "parked");
+    assertEquals(executor.calls.size, 0);
+    const deploy = run.getJob("deploy")!;
+    assertEquals(deploy.getStep("push[w-a]")!.status, "pending");
+    assertEquals(deploy.getStep("push[w-b]")!.status, "pending");
+
+    service.laneJitter = { random: drawing(0), timer: clock.timer };
+    const continued = await withPoolReader(
+      pool,
+      () => continueParked(service, workflow, run.id),
+    );
+    assertEquals(continued.status, "succeeded");
+    assertEquals(executor.count("deploy/push[w-a]"), 1);
+    assertEquals(executor.count("deploy/push[w-b]"), 1);
+  });
+});
+
+Deno.test("fanOut jitter: a resume delays only the lanes it reruns, never the kept ones", async () => {
+  await withTempDir(async (tempDir) => {
+    const workflow = jitterWorkflow({ jitter: 10 });
+    const { service, executor } = await setupRetry(tempDir, workflow);
+    const clock = new JitterClock(true);
+    service.laneJitter = { random: drawing(0.5), timer: clock.timer };
+    const pool = [poolWorker("w-a"), poolWorker("w-b")];
+    executor.failing.add("deploy/push[w-b]");
+    const failed = await withPoolReader(
+      pool,
+      () => delayedLanes(service.run(workflow.name)),
+    );
+    assertEquals(failed.run.status, "failed");
+    executor.failing.clear();
+
+    const resumed = await withPoolReader(
+      pool,
+      () => delayedLanes(service.resume(workflow.name, failed.run.id)),
+    );
+
+    assertEquals(resumed.run.status, "succeeded");
+    assertEquals(resumed.delays, [["w-b", 5_000]]);
+    assertEquals(executor.count("deploy/push[w-a]"), 1);
+  });
+});
+
+// a document as a file holds it, so keys the task schema strips reach fromData
+function workflowFromRaw(raw: Record<string, unknown>): Workflow {
+  return Workflow.fromData(raw as unknown as WorkflowInput);
+}
+
+async function ignoredTaskKeyWarnings(
+  workflows: Workflow[],
+  runName: string,
+): Promise<{ warnings: string[]; status: string; executed: string[] }> {
+  const records: LogRecord[] = [];
+  let result = {
+    warnings: [] as string[],
+    status: "",
+    executed: [] as string[],
+  };
+  await withTempDir(async (tempDir) => {
+    const workflowRepo = new InMemoryWorkflowRepository();
+    for (const workflow of workflows) await workflowRepo.save(workflow);
+    const executor = new MockStepExecutor();
+    const catalogStore = new CatalogStore(join(tempDir, "_catalog.db"));
+    await configure({
+      sinks: { capture: (record: LogRecord) => records.push(record) },
+      loggers: [
+        {
+          category: ["swamp", "workflow", "run"],
+          lowestLevel: "warning",
+          sinks: ["capture"],
+        },
+        { category: ["logtape", "meta"], lowestLevel: "warning", sinks: [] },
+      ],
+      reset: true,
+    });
+    try {
+      const service = new WorkflowExecutionService(
+        workflowRepo,
+        new InMemoryWorkflowRunRepository(),
+        tempDir,
+        executor,
+        undefined,
+        catalogStore,
+      );
+      const run = await service.execute(runName);
+      result = {
+        warnings: records.map((r) =>
+          r.message.map((part) => String(part)).join("")
+        ),
+        status: run.status,
+        executed: executor.executedSteps,
+      };
+    } finally {
+      await reset();
+      catalogStore.close();
+    }
+  });
+  return result;
+}
+
+Deno.test("WorkflowExecutionService.run: warns once per ignored task key and runs the step without it", async () => {
+  const workflow = workflowFromRaw({
+    id: crypto.randomUUID(),
+    name: "ignored-task-keys",
+    jobs: [{
+      name: "main",
+      steps: [{
+        name: "s",
+        task: {
+          type: "model_method",
+          modelIdOrName: "test-model",
+          methodName: "run",
+          tags: { team: "alpha" },
+          inptus: {},
+        },
+      }],
+    }],
+  });
+
+  const { warnings, status, executed } = await ignoredTaskKeyWarnings(
+    [workflow],
+    workflow.name,
+  );
+
+  assertEquals(status, "succeeded");
+  assertEquals(executed, ["main/s"]);
+  assertEquals(warnings.length, 2);
+  assertStringIncludes(warnings[0], "tags");
+  assertStringIncludes(warnings[0], "jobs[0].steps[0].task.tags");
+  assertStringIncludes(warnings[1], "inptus");
+  assertStringIncludes(warnings[1], "Did you mean");
+  assertStringIncludes(warnings[1], "inputs");
+  for (const warning of warnings) {
+    assertStringIncludes(
+      warning,
+      "Run swamp workflow validate ignored-task-keys to see the valid keys",
+    );
+  }
+});
+
+Deno.test("WorkflowExecutionService.run: a workflow with no ignored task keys logs no warning", async () => {
+  const workflow = createSimpleWorkflow();
+  const { warnings, status } = await ignoredTaskKeyWarnings(
+    [workflow],
+    workflow.name,
+  );
+  assertEquals(status, "succeeded");
+  assertEquals(warnings, []);
+});
+
+Deno.test("WorkflowExecutionService.run: a nested child's ignored task key is warned under the child's name", async () => {
+  const child = workflowFromRaw({
+    id: crypto.randomUUID(),
+    name: "ignored-keys-child",
+    jobs: [{
+      name: "job1",
+      steps: [{
+        name: "child-step",
+        task: {
+          type: "model_method",
+          modelIdOrName: "some-model",
+          methodName: "run",
+          bogusKey: 1,
+        },
+      }],
+    }],
+  });
+  const parent = Workflow.create({
+    name: "ignored-keys-parent",
+    jobs: [
+      Job.create({
+        name: "job1",
+        steps: [
+          Step.create({
+            name: "call-child",
+            task: StepTask.workflow("ignored-keys-child", {}),
+          }),
+        ],
+      }),
+    ],
+  });
+
+  const { warnings, status, executed } = await ignoredTaskKeyWarnings(
+    [child, parent],
+    parent.name,
+  );
+
+  assertEquals(status, "succeeded");
+  assertEquals(executed, ["job1/child-step"]);
+  assertEquals(warnings.length, 1);
+  assertStringIncludes(warnings[0], "ignored-keys-child");
+  assertStringIncludes(warnings[0], "bogusKey");
 });

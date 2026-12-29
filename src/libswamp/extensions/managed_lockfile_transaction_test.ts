@@ -28,6 +28,7 @@ import {
   readUpstreamExtensions,
   type UpstreamExtensionsMap,
 } from "../../infrastructure/persistence/upstream_extensions.ts";
+import { LockfilePublishRefusedError } from "../../domain/extensions/lockfile_publish_refused_error.ts";
 import { runInRootUnitOfWork } from "../../infrastructure/persistence/repo_unit_of_work.ts";
 import {
   createRootLockfileSync,
@@ -54,6 +55,8 @@ interface Harness {
   remote: { entries: UpstreamExtensionsMap };
   pending: { value: PendingLockfilePublish };
   failPublish: { value: boolean };
+  refusePublish: { value: boolean };
+  failClear: { value: boolean };
   pushSendsNothing: { value: boolean };
   mustUpload: boolean[];
   earlierChangeOnly: boolean[];
@@ -71,6 +74,8 @@ async function withHarness(fn: (h: Harness) => Promise<void>): Promise<void> {
     const remote = { entries: {} as UpstreamExtensionsMap };
     const pending = { value: { kind: "none" } as PendingLockfilePublish };
     const failPublish = { value: false };
+    const refusePublish = { value: false };
+    const failClear = { value: false };
     const pushSendsNothing = { value: false };
     const mustUpload: boolean[] = [];
     const earlierChangeOnly: boolean[] = [];
@@ -102,6 +107,11 @@ async function withHarness(fn: (h: Harness) => Promise<void>): Promise<void> {
             events.push("publish");
             mustUpload.push(options.mustUpload);
             earlierChangeOnly.push(options.earlierChangeOnly);
+            if (refusePublish.value) {
+              throw new LockfilePublishRefusedError(
+                new Error("Not authorized to admin access:*"),
+              );
+            }
             if (failPublish.value) throw new Error("datastore unreachable");
             if (pushSendsNothing.value) {
               if (options.mustUpload) {
@@ -120,6 +130,7 @@ async function withHarness(fn: (h: Harness) => Promise<void>): Promise<void> {
             return Promise.resolve();
           },
           clear: () => {
+            if (failClear.value) return Promise.reject(new Error("disk full"));
             pending.value = { kind: "none" };
             return Promise.resolve();
           },
@@ -131,6 +142,8 @@ async function withHarness(fn: (h: Harness) => Promise<void>): Promise<void> {
       remote,
       pending,
       failPublish,
+      refusePublish,
+      failClear,
       pushSendsNothing,
       mustUpload,
       earlierChangeOnly,
@@ -908,5 +921,110 @@ Deno.test("createRootLockfileSync: a missing root wins over a change that threw 
         }),
       LockfilePublishWiringError,
     );
+  });
+});
+
+Deno.test("ManagedLockfileTransaction.run: a change refused for lack of access is not kept, and the datastore's entries come back", async () => {
+  await withHarness(async (h) => {
+    h.remote.entries = { "@peer/p": entry("1") };
+    h.refusePublish.value = true;
+    const error = await assertRejects(
+      () =>
+        h.transaction().run(async () => {
+          await (await LockfileRepository.create(h.lockfilePath)).writeEntry(
+            "@me/x",
+            "1",
+            [],
+          );
+        }),
+      ManagedLockfileUnpublishedError,
+      "Only an admin can change it",
+    );
+    assertEquals(error.code, "forbidden");
+    assertEquals(error.message.includes("@me/x"), true);
+    assertEquals(h.pending.value, { kind: "none" });
+    assertEquals(
+      await readUpstreamExtensions(h.lockfilePath),
+      h.remote.entries,
+    );
+  });
+});
+
+Deno.test("ManagedLockfileTransaction.refresh: an earlier change refused for lack of access is dropped with a warning", async () => {
+  await withHarness(async (h) => {
+    h.remote.entries = { "@peer/p": entry("1") };
+    h.pending.value = {
+      kind: "delta",
+      delta: { upserts: { "@me/x": entry("1") }, removals: [] },
+    };
+    h.refusePublish.value = true;
+
+    await h.transaction().refresh();
+
+    assertEquals<PendingLockfilePublish>(h.pending.value, { kind: "none" });
+    assertEquals(h.warnings.length, 1);
+    assertEquals(h.warnings[0].includes("@me/x"), true);
+    assertEquals(
+      await readUpstreamExtensions(h.lockfilePath),
+      h.remote.entries,
+    );
+  });
+});
+
+Deno.test("ManagedLockfileTransaction.run: a refused publish does not replace the change's own error", async () => {
+  await withHarness(async (h) => {
+    h.refusePublish.value = true;
+    await assertRejects(
+      () =>
+        h.transaction().run(async () => {
+          await (await LockfileRepository.create(h.lockfilePath)).writeEntry(
+            "@me/x",
+            "1",
+            [],
+          );
+          throw new Error("install failed");
+        }),
+      Error,
+      "install failed",
+    );
+    assertEquals<PendingLockfilePublish>(h.pending.value, { kind: "none" });
+  });
+});
+
+Deno.test("ManagedLockfileTransaction.refresh: an earlier change older than the datastore's pin is dropped without publishing", async () => {
+  await withHarness(async (h) => {
+    const moved = { version: "1", pulledAt: "2026-10-01T00:00:00.000Z" };
+    h.remote.entries = { "@me/x": moved };
+    h.pending.value = {
+      kind: "delta",
+      delta: { upserts: { "@me/x": entry("2") }, removals: [] },
+    };
+
+    await h.transaction().refresh();
+
+    assertEquals(h.remote.entries, { "@me/x": moved });
+    assertEquals<PendingLockfilePublish>(h.pending.value, { kind: "none" });
+    assertEquals(h.events.includes("publish"), false);
+    assertEquals(h.warnings.length, 1);
+  });
+});
+
+Deno.test("ManagedLockfileTransaction.run: a refusal is still reported when the refused change cannot be cleared", async () => {
+  await withHarness(async (h) => {
+    h.refusePublish.value = true;
+    h.failClear.value = true;
+    await assertRejects(
+      () =>
+        h.transaction().run(async () => {
+          await (await LockfileRepository.create(h.lockfilePath)).writeEntry(
+            "@me/x",
+            "1",
+            [],
+          );
+        }),
+      ManagedLockfileUnpublishedError,
+      "Only an admin can change it",
+    );
+    assertEquals(h.warnings, ["Failed to drop the refused lockfile change"]);
   });
 });

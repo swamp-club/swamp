@@ -53,6 +53,7 @@ import {
   writeReplicaVerification,
 } from "../src/infrastructure/datastore_v3/litestream/replication_files.ts";
 import { normalizeTxid } from "../src/domain/datastore_v3/published_lineage.ts";
+import { processStateOf } from "../src/infrastructure/runtime/process_ancestry.ts";
 import {
   hostLitestreamProcesses,
   isSupervisorFor,
@@ -78,6 +79,92 @@ export function killSidecarAtTeardown(pid: number): void {
   }
 }
 
+export type SidecarState = "gone" | "zombie" | "running" | "unknown";
+
+export interface SidecarProbe {
+  kill(pid: number): void;
+  state(pid: number): SidecarState;
+  commandLine(pid: number): Promise<string | undefined>;
+  readonly timeoutMs: number;
+}
+
+const HOST_SIDECAR_PROBE: SidecarProbe = {
+  kill: killSidecarAtTeardown,
+  state(pid) {
+    if (!hostLitestreamProcesses.isAlive(pid)) return "gone";
+    const state = processStateOf(pid);
+    if (state === undefined) return "unknown";
+    return state.zombie ? "zombie" : "running";
+  },
+  commandLine: (pid) => hostLitestreamProcesses.commandLine(pid),
+  timeoutMs: 10_000,
+};
+
+/**
+ * a killed sidecar whose spawning Worker is gone can stay a zombie until
+ * something reaps it; it holds nothing, so it counts as stopped
+ */
+export async function stopSidecarsAtTeardown(
+  pids: Iterable<number>,
+  probe: SidecarProbe = HOST_SIDECAR_PROBE,
+): Promise<void> {
+  const all = [...pids];
+  for (const pid of all) probe.kill(pid);
+  const left = () =>
+    all.filter((pid) => {
+      const state = probe.state(pid);
+      return state === "running" || state === "unknown";
+    });
+  try {
+    await waitFor(() => left().length === 0, "every sidecar to stop", {
+      timeoutMs: probe.timeoutMs,
+    });
+  } catch (error) {
+    const still = left();
+    if (still.length === 0) return;
+    const named = await Promise.all(
+      still.map(async (pid) =>
+        `${pid} ${probe.state(pid)}: ${
+          await probe.commandLine(pid) ?? "command line unreadable"
+        }`
+      ),
+    );
+    throw new Error(
+      `${messageOf(error)}; still running: ${named.join("; ")}`,
+      { cause: error },
+    );
+  }
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** a teardown failure never hides the body's own failure */
+export async function runThenTearDown<T>(
+  body: () => Promise<T>,
+  teardown: () => Promise<void>,
+): Promise<T> {
+  let result: T;
+  try {
+    result = await body();
+  } catch (bodyError) {
+    try {
+      await teardown();
+    } catch (teardownError) {
+      throw new Error(
+        `${messageOf(bodyError)} (teardown also failed: ${
+          messageOf(teardownError)
+        })`,
+        { cause: new AggregateError([bodyError, teardownError]) },
+      );
+    }
+    throw bodyError;
+  }
+  await teardown();
+  return result;
+}
+
 export const LITESTREAM_BINARY = Deno.env.get("SWAMP_LITESTREAM_PATH");
 
 export const SIDECAR_TESTS_IGNORED = Deno.build.os === "windows" ||
@@ -94,6 +181,32 @@ export const TEST_TIMINGS: ReplicatorTimings = {
   probeMs: 1_000,
   pollMs: 25,
 };
+
+/** a stand-in for the serve that owns a sidecar */
+export async function withStandInOwner(
+  fn: (owner: Deno.ChildProcess) => Promise<void>,
+): Promise<void> {
+  const owner = new Deno.Command("sleep", {
+    args: ["600"],
+    stdin: "null",
+    stdout: "null",
+    stderr: "null",
+  }).spawn();
+  try {
+    await fn(owner);
+  } finally {
+    try {
+      owner.kill("SIGCONT");
+      owner.kill("SIGKILL");
+    } catch {
+      // Exited already.
+    }
+    await owner.status;
+  }
+}
+
+/** for a test that expects the sidecar still up after its command released it */
+export const LONG_IDLE = { idleMs: 60_000 };
 
 export interface ReplicationEnv {
   readonly root: string;
@@ -269,6 +382,8 @@ export async function commitIn(
   env: Pick<ReplicationEnv, "repoDir" | "config">,
   commits: number,
   bytes = 64,
+  /** one definition every commit rewrites, so they share a partition */
+  definition?: string,
 ): Promise<void> {
   const engine = v3DatastoreFor(env.repoDir, env.config).engineFor(
     () => Promise.resolve(),
@@ -281,9 +396,13 @@ export async function commitIn(
       const unit = engine.openUnit() as unknown as CommitLogUnitOfWork;
       const content = new Uint8Array(bytes);
       crypto.getRandomValues(content.subarray(0, Math.min(bytes, 65536)));
+      const id = definition ?? crypto.randomUUID();
       await unit.stageOps([
-        new AutoDefinitionChanges(crypto.randomUUID()).write(
-          recordKeyOf(["auto-definitions", `${crypto.randomUUID()}.yaml`]),
+        new AutoDefinitionChanges(id).write(
+          recordKeyOf([
+            "auto-definitions",
+            `${definition ?? crypto.randomUUID()}.yaml`,
+          ]),
           content,
         ),
       ]);
@@ -349,4 +468,27 @@ export async function bytesUnder(dir: string): Promise<number> {
     if (!(error instanceof Deno.errors.NotFound)) throw error;
   }
   return total;
+}
+
+/** how far the published heads cover the commit log; -1 before the first */
+export function publishedCursor(env: ReplicationEnv): number {
+  let highest = -1;
+  const lineages = join(env.datastorePath, "_control", "lineage");
+  let fences: Deno.DirEntry[];
+  try {
+    fences = [...Deno.readDirSync(lineages)];
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return highest;
+    throw error;
+  }
+  for (const fence of fences) {
+    for (const entry of Deno.readDirSync(join(lineages, fence.name))) {
+      if (!entry.name.startsWith("head-")) continue;
+      const head = JSON.parse(
+        Deno.readTextFileSync(join(lineages, fence.name, entry.name)),
+      ) as { mark: { cursor: number } };
+      highest = Math.max(highest, head.mark.cursor);
+    }
+  }
+  return highest;
 }

@@ -17,9 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { alreadyRenamedError } from "../../domain/data/already_renamed_error.ts";
 import { Data, isReservedDataName } from "../../domain/data/data.ts";
 import type { DataId } from "../../domain/data/data_id.ts";
-import { assertKindContinues } from "../../domain/data/data_kind.ts";
+import {
+  assertKindContinues,
+  type ReplacedSpec,
+  specChangeOf,
+} from "../../domain/data/data_kind.ts";
 import { generateDataId } from "../../domain/data/data_id.ts";
 import {
   coerceModelType,
@@ -41,11 +46,17 @@ import {
   type UnifiedDataRepository,
 } from "../../domain/data/repositories.ts";
 import type { CatalogStore } from "./catalog_store.ts";
+import {
+  readableContentSync,
+  readableStream,
+} from "../../domain/data/resolved_content.ts";
 import { maxOf } from "../../domain/array_extrema.ts";
 import { garbageCollectionToColumn } from "../../domain/data/data_metadata.ts";
 import {
-  isRestatement,
+  type VersionFacts,
+  versionFactsOf,
   versionsBeyondKeepSync,
+  type WrittenVersion,
 } from "../../domain/data/keep_last_versions.ts";
 
 const SEP = "\0";
@@ -73,6 +84,8 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
   private readonly dataMap = new Map<string, Data>();
   private readonly contentMap = new Map<string, Uint8Array>();
   private readonly latestVersionMap = new Map<string, number>();
+  // deferred versions not yet promoted, which may sit below a later latest
+  private readonly unpromoted = new Set<string>();
   private readonly allocatedPaths = new Map<string, {
     typeNormalized: string;
     modelId: string;
@@ -104,6 +117,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     this.dataMap.clear();
     this.contentMap.clear();
     this.latestVersionMap.clear();
+    this.unpromoted.clear();
     this.allocatedPaths.clear();
     this.disposed = true;
   }
@@ -189,16 +203,20 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     return Math.max(fromLatest, fromMap) + 1;
   }
 
-  private restatesIn(
+  private versionFactsIn(
     type: ModelType,
     modelId: string,
     dataName: string,
-  ): (version: number) => boolean {
-    return (version) =>
-      isRestatement(
-        this.dataMap.get(dataKey(type.normalized, modelId, dataName, version))
-          ?.tags,
-      );
+  ): (version: number) => VersionFacts {
+    return (version) => {
+      const key = dataKey(type.normalized, modelId, dataName, version);
+      const data = this.dataMap.get(key);
+      const facts = versionFactsOf(data?.tags, data?.isDeleted ?? false);
+      // a read by spec skips an unpromoted deferred version, so it hides nothing
+      return this.unpromoted.has(key)
+        ? { restates: facts.restates, marker: false }
+        : facts;
+    };
   }
 
   private pruneExcessVersions(
@@ -207,6 +225,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     dataName: string,
     priorVersions: number[],
     cap: number,
+    written?: WrittenVersion,
   ): void {
     if (priorVersions.length < cap) return;
     // Room for the version being written: cap - 1 prior observations stay,
@@ -214,7 +233,8 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     const toRemove = versionsBeyondKeepSync(
       priorVersions,
       cap - 1,
-      this.restatesIn(type, modelId, dataName),
+      this.versionFactsIn(type, modelId, dataName),
+      written,
     );
     for (const version of toRemove) {
       const key = dataKey(type.normalized, modelId, dataName, version);
@@ -224,6 +244,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
       }
       this.dataMap.delete(key);
       this.contentMap.delete(key);
+      this.unpromoted.delete(key);
     }
   }
 
@@ -242,7 +263,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     modelId: string,
     data: Data,
     content: Uint8Array,
-  ): Promise<{ version: number }> {
+  ): Promise<{ version: number; replacedSpec?: ReplacedSpec }> {
     this.ensureNotDisposed();
 
     if (isReservedDataName(data.name)) {
@@ -251,7 +272,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
       );
     }
 
-    this.assertWritable(type, modelId, data);
+    const replacedSpec = this.assertWritable(type, modelId, data);
 
     const priorVersions = this.listVersionsSync(type, modelId, data.name);
     const newVersion = this.nextVersion(type, modelId, data.name);
@@ -277,11 +298,18 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     if (this.enableWriteGc) {
       const gc = data.garbageCollection;
       if (typeof gc === "number") {
-        this.pruneExcessVersions(type, modelId, data.name, priorVersions, gc);
+        this.pruneExcessVersions(
+          type,
+          modelId,
+          data.name,
+          priorVersions,
+          gc,
+          versionFactsOf(dataToSave.tags, dataToSave.isDeleted),
+        );
       }
     }
 
-    return { version: newVersion };
+    return { version: newVersion, ...(replacedSpec ? { replacedSpec } : {}) };
   }
 
   async append(
@@ -326,7 +354,12 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     modelId: string,
     data: Data,
   ): Promise<
-    { version: number; contentPath: string; priorVersions: number[] }
+    {
+      version: number;
+      contentPath: string;
+      priorVersions: number[];
+      replacedSpec?: ReplacedSpec;
+    }
   > {
     this.ensureNotDisposed();
 
@@ -336,7 +369,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
       );
     }
 
-    this.assertWritable(type, modelId, data);
+    const replacedSpec = this.assertWritable(type, modelId, data);
 
     const priorVersions = this.listVersionsSync(type, modelId, data.name);
     const newVersion = this.nextVersion(type, modelId, data.name);
@@ -351,7 +384,12 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
       version: newVersion,
     });
 
-    return { version: newVersion, contentPath, priorVersions };
+    return {
+      version: newVersion,
+      contentPath,
+      priorVersions,
+      ...(replacedSpec ? { replacedSpec } : {}),
+    };
   }
 
   async finalizeVersion(
@@ -409,7 +447,14 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
 
     const gc = data.garbageCollection;
     if (typeof gc === "number" && priorVersions) {
-      this.pruneExcessVersions(type, modelId, data.name, priorVersions, gc);
+      this.pruneExcessVersions(
+        type,
+        modelId,
+        data.name,
+        priorVersions,
+        gc,
+        versionFactsOf(dataToSave.tags, dataToSave.isDeleted),
+      );
     }
 
     return { size, checksum };
@@ -429,7 +474,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
       );
     }
 
-    this.assertWritable(type, modelId, data);
+    const replacedSpec = this.assertWritable(type, modelId, data);
 
     const newVersion = this.nextVersion(type, modelId, data.name);
     this.ensureBudget(content.length);
@@ -444,10 +489,17 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     this.dataMap.set(key, dataToSave);
     this.contentMap.set(key, content);
     this.totalBytes += content.length;
+    this.unpromoted.add(key);
     // latestVersionMap is not updated here: the version is deferred until
     // promoted
 
-    return { type, modelId, dataName: data.name, version: newVersion };
+    return {
+      type,
+      modelId,
+      dataName: data.name,
+      version: newVersion,
+      ...(replacedSpec ? { replacedSpec } : {}),
+    };
   }
 
   async finalizeVersionDeferred(
@@ -494,6 +546,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     this.dataMap.set(key, dataToSave);
     this.contentMap.set(key, content);
     this.totalBytes += content.length;
+    this.unpromoted.add(key);
     // latestVersionMap is not updated here: the version is deferred until
     // promoted
 
@@ -509,6 +562,14 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
   ): Promise<void> {
     for (const receipt of receipts) {
       const data = this.dataMap.get(
+        dataKey(
+          receipt.type.normalized,
+          receipt.modelId,
+          receipt.dataName,
+          receipt.version,
+        ),
+      );
+      this.unpromoted.delete(
         dataKey(
           receipt.type.normalized,
           receipt.modelId,
@@ -566,6 +627,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
       }
       this.dataMap.delete(key);
       this.contentMap.delete(key);
+      this.unpromoted.delete(key);
       this.releaseAllocation(receipt);
     }
     return Promise.resolve();
@@ -682,14 +744,15 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     yield* await this.findAllForModel(type, modelId);
   }
 
-  getContent(
+  // async, so a refused reference rejects rather than throwing at the call
+  async getContent(
     type: ModelTypeInput,
     modelId: string,
     dataName: string,
     version?: number,
   ): Promise<Uint8Array | null> {
     this.ensureNotDisposed();
-    return Promise.resolve(
+    return await Promise.resolve(
       this.getContentSync(coerceModelType(type), modelId, dataName, version),
     );
   }
@@ -702,7 +765,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     version?: number,
   ): Promise<ContentAvailability> {
     this.ensureNotDisposed();
-    const content = this.getContentSync(
+    const content = this.getStoredContentSync(
       coerceModelType(type),
       modelId,
       dataName,
@@ -722,7 +785,46 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     version?: number,
   ): AsyncIterable<Uint8Array> {
     this.ensureNotDisposed();
-    const content = this.getContentSync(type, modelId, dataName, version);
+    const versionToRead = version ??
+      this.getLatestVersionNumber(type, modelId, dataName);
+    if (versionToRead === null) return;
+    yield* readableStream(
+      { type, modelId, dataName, version: versionToRead },
+      this.streamStored(type, modelId, dataName, versionToRead),
+      this,
+    );
+  }
+
+  getStoredContent(
+    type: ModelTypeInput,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): Promise<Uint8Array | null> {
+    this.ensureNotDisposed();
+    return Promise.resolve(
+      this.getStoredContentSync(
+        coerceModelType(type),
+        modelId,
+        dataName,
+        version,
+      ),
+    );
+  }
+
+  async *streamStored(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): AsyncIterable<Uint8Array> {
+    this.ensureNotDisposed();
+    const content = this.getStoredContentSync(
+      type,
+      modelId,
+      dataName,
+      version,
+    );
     if (content) {
       yield content;
     }
@@ -742,6 +844,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
       if (content) this.totalBytes -= content.length;
       this.dataMap.delete(key);
       this.contentMap.delete(key);
+      this.unpromoted.delete(key);
 
       const latest = this.getLatestVersionNumber(type, modelId, dataName);
       if (latest === version) {
@@ -766,6 +869,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
         if (content) this.totalBytes -= content.length;
         this.dataMap.delete(key);
         this.contentMap.delete(key);
+        this.unpromoted.delete(key);
       }
       this.latestVersionMap.delete(
         latestKey(type.normalized, modelId, dataName),
@@ -823,7 +927,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
       const toRemove = versionsBeyondKeepSync(
         versions,
         keep,
-        this.restatesIn(type, modelId, dataName),
+        this.versionFactsIn(type, modelId, dataName),
       );
       for (const v of toRemove) {
         const key = dataKey(type.normalized, modelId, dataName, v);
@@ -835,6 +939,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
           if (content) this.totalBytes -= content.length;
           this.dataMap.delete(key);
           this.contentMap.delete(key);
+          this.unpromoted.delete(key);
         }
       }
     }
@@ -865,6 +970,12 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     const oldContent = this.contentMap.get(oldKey);
     if (!oldData || !oldContent) {
       throw new Error(`No existing data found for "${oldName}"`);
+    }
+    if (oldData.isDeleted) {
+      throw alreadyRenamedError(
+        oldName,
+        this.findByNameSync(type, modelId, oldName),
+      );
     }
 
     const newVersion = this.nextVersion(type, modelId, newName);
@@ -936,6 +1047,17 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     return `ephemeral://${type.normalized}/${modelId}/${dataName}/${version}/raw`;
   }
 
+  readablePath(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<string> {
+    return Promise.resolve(
+      this.getContentPath(type, modelId, dataName, version),
+    );
+  }
+
   nextId(): DataId {
     return generateDataId();
   }
@@ -963,7 +1085,11 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
    * ownership is checked against a rename marker's target, as reads resolve
    * it; the kind against the stored latest, which a marker resets
    */
-  private assertWritable(type: ModelType, modelId: string, data: Data): void {
+  private assertWritable(
+    type: ModelType,
+    modelId: string,
+    data: Data,
+  ): ReplacedSpec | undefined {
     const existing = this.findByNameSync(type, modelId, data.name);
     if (existing && !existing.isOwnedBy(data.ownerDefinition)) {
       throw new OwnershipValidationError(
@@ -977,6 +1103,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
       ? undefined
       : this.dataMap.get(dataKey(type.normalized, modelId, data.name, version));
     assertKindContinues(latest, data, modelId);
+    return specChangeOf(latest, data);
   }
 
   private findByNameWithDepth(
@@ -1032,6 +1159,22 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     dataName: string,
     version?: number,
   ): Uint8Array | null {
+    const versionToRead = version ??
+      this.getLatestVersionNumber(type, modelId, dataName);
+    if (versionToRead === null) return null;
+    return readableContentSync(
+      { type, modelId, dataName, version: versionToRead },
+      this.getStoredContentSync(type, modelId, dataName, versionToRead),
+      this,
+    );
+  }
+
+  getStoredContentSync(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): Uint8Array | null {
     this.ensureNotDisposed();
 
     const v = version ?? this.getLatestVersionNumber(type, modelId, dataName);
@@ -1060,6 +1203,32 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
       }
     }
 
+    return results;
+  }
+
+  findSpecLatestForModelSync(type: ModelType, modelId: string): Data[] {
+    const results = this.findAllForModelSync(type, modelId);
+    const prefix = `${type.normalized}${SEP}${modelId}${SEP}`;
+    const versionsByName = new Map<string, Data[]>();
+    for (const [key, data] of this.dataMap) {
+      if (!key.startsWith(prefix) || this.unpromoted.has(key)) continue;
+      const versions = versionsByName.get(data.name) ?? [];
+      versions.push(data);
+      versionsByName.set(data.name, versions);
+    }
+    for (const latest of [...results]) {
+      const seen = new Set([latest.tags["specName"]]);
+      const older = (versionsByName.get(latest.name) ?? [])
+        .filter((d) => d.version < latest.version)
+        .sort((a, b) => b.version - a.version);
+      for (const data of older) {
+        if (data.isDeleted) break;
+        const specName = data.tags["specName"];
+        if (!specName || seen.has(specName)) continue;
+        seen.add(specName);
+        results.push(data);
+      }
+    }
     return results;
   }
 
@@ -1184,6 +1353,24 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
         ? JSON.stringify({ createdAt: last.createdAt, key: last.key })
         : undefined,
     });
+  }
+
+  olderSpecLatestVersions(
+    type: ModelType,
+    modelId: string,
+  ): Promise<Array<{ dataName: string; version: number }>> {
+    this.ensureNotDisposed();
+    const latest = new Map(
+      this.findAllForModelSync(type, modelId).map((data) => [
+        data.name,
+        data.version,
+      ]),
+    );
+    return Promise.resolve(
+      this.findSpecLatestForModelSync(type, modelId)
+        .filter((data) => latest.get(data.name) !== data.version)
+        .map((data) => ({ dataName: data.name, version: data.version })),
+    );
   }
 
   hasPendingVersions(
