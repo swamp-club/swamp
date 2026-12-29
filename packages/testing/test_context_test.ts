@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertExists, assertThrows } from "@std/assert";
+import {
+  assertEquals,
+  assertExists,
+  assertRejects,
+  assertThrows,
+} from "@std/assert";
 import { createModelTestContext } from "./test_context.ts";
 import type { MethodContext } from "./types.ts";
 
@@ -612,4 +617,88 @@ Deno.test("createModelTestContext: exposes a caller for methods that refuse othe
   };
   const { context } = createModelTestContext({ calledBy });
   assertEquals(context.calledBy, calledBy);
+});
+
+Deno.test("readResourcePaths: returns only those places from a stored resource", async () => {
+  const { context } = createModelTestContext({
+    storedResources: {
+      main: {
+        phase: "done",
+        history: [{ id: 1, log: "x" }, { id: 2, log: "y" }],
+      },
+    },
+  });
+  assertEquals(
+    await context.readResourcePaths!("main", ["phase", "history[*].id"]),
+    { phase: "done", history: [{ id: 1 }, { id: 2 }] },
+  );
+  assertEquals(await context.readResourcePaths!("missing", ["a"]), null);
+});
+
+Deno.test("readResourcePaths: a malformed path rejects, even for a missing resource", async () => {
+  const { context } = createModelTestContext({ storedResources: { main: {} } });
+  await assertRejects(() => context.readResourcePaths!("main", ["a..b"]));
+  await assertRejects(() => context.readResourcePaths!("missing", []));
+});
+
+Deno.test("readResource: an options object in place of the version throws", () => {
+  const { context } = createModelTestContext({ storedResources: { main: {} } });
+  assertThrows(
+    () => context.readResource("main", { paths: ["a"] } as unknown as number),
+    Error,
+    "use readResourcePaths",
+  );
+});
+
+Deno.test("iterateResource: yields the elements of the array at the path", async () => {
+  const { context } = createModelTestContext({
+    storedResources: { main: { outer: { list: [1, { two: 2 }] } } },
+  });
+  const out: unknown[] = [];
+  for await (const item of context.iterateResource!("main", "outer.list")) {
+    out.push(item);
+  }
+  assertEquals(out, [1, { two: 2 }]);
+  const none: unknown[] = [];
+  for await (const item of context.iterateResource!("main", "absent")) {
+    none.push(item);
+  }
+  assertEquals(none, []);
+});
+
+Deno.test("readResourcePaths: paths given as one string, or with a non-string entry, reject", async () => {
+  const { context } = createModelTestContext({
+    storedResources: { main: { status: "ok" } },
+  });
+  await assertRejects(
+    () => context.readResourcePaths!("main", "status" as unknown as string[]),
+    Error,
+    "paths must be a list of resource paths",
+  );
+  await assertRejects(
+    () => context.readResourcePaths!("main", [5] as unknown as string[]),
+    Error,
+    "Each resource path must be a string",
+  );
+});
+
+Deno.test("readResourcePaths and iterateResource: a bare version in place of the options rejects", async () => {
+  const { context } = createModelTestContext({
+    storedResources: { main: { a: [1] } },
+  });
+  const bare = 3 as unknown as { version: number };
+  await assertRejects(
+    () => context.readResourcePaths!("main", ["a"], bare),
+    Error,
+    "pass { version }",
+  );
+  await assertRejects(
+    async () => {
+      for await (const _ of context.iterateResource!("main", "a", bare)) {
+        // drain
+      }
+    },
+    Error,
+    "pass { version }",
+  );
 });

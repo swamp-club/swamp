@@ -1140,3 +1140,133 @@ Deno.test("DataPlaneClient: loadSourceConfig posts the run's credential, and a r
     assertEquals(error.message.includes("zq-text"), false);
   }
 });
+
+Deno.test("DataPlaneClient.streamArtifact: yields the body in chunks without caching it", async () => {
+  const parts = ['{"a":', "[1,2", "]}"].map((p) => new TextEncoder().encode(p));
+  const { client, requests } = clientWith(() =>
+    new Response(ReadableStream.from(parts))
+  );
+  const chunks: Uint8Array[] = [];
+  for await (const chunk of client.streamArtifact("/data/t/m/n/1")) {
+    chunks.push(chunk);
+  }
+  assertEquals(chunks.length, 3);
+  assertEquals(
+    chunks.map((c) => new TextDecoder().decode(c)).join(""),
+    '{"a":[1,2]}',
+  );
+  assertEquals(client.cachedArtifactCount, 0);
+  for await (const _ of client.streamArtifact("/data/t/m/n/1")) {
+    // drain
+  }
+  assertEquals(requests.length, 2);
+});
+
+Deno.test("DataPlaneClient.streamArtifact: a body that fails mid-stream rejects, never ends short", async () => {
+  const failure = new Error("connection reset");
+  let reads = 0;
+  const { client } = clientWith(() =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (reads++ === 0) controller.enqueue(new Uint8Array([0x7b]));
+          else controller.error(failure);
+        },
+      }),
+    )
+  );
+  const error = await assertRejects(async () => {
+    for await (const _ of client.streamArtifact("/data/t/m/n/1")) {
+      // drain
+    }
+  });
+  assertEquals(error, failure);
+});
+
+Deno.test("DataPlaneClient.streamArtifact: serves an already cached artifact from the cache", async () => {
+  const { client, requests } = clientWith(() =>
+    new Response(new TextEncoder().encode("cached"))
+  );
+  await client.readArtifact("/data/t/m/n/1");
+  const chunks: Uint8Array[] = [];
+  for await (const chunk of client.streamArtifact("/data/t/m/n/1")) {
+    chunks.push(chunk);
+  }
+  assertEquals(new TextDecoder().decode(chunks[0]), "cached");
+  assertEquals(requests.length, 1);
+});
+
+function streamingClient(options: {
+  timeoutMs: number;
+  body: () => ReadableStream<Uint8Array>;
+}): DataPlaneClient {
+  return new DataPlaneClient({
+    baseUrl: "http://orchestrator.test",
+    credential: () => "cred-1",
+    timeoutMs: options.timeoutMs,
+    fetchImpl: ((_input: URL | Request | string, init?: RequestInit) => {
+      const signal = init?.signal ?? undefined;
+      const body = options.body();
+      signal?.addEventListener(
+        "abort",
+        () => body.cancel(signal.reason).catch(() => {}),
+        { once: true },
+      );
+      return Promise.resolve(new Response(body));
+    }) as typeof fetch,
+  });
+}
+
+Deno.test("DataPlaneClient.streamArtifact: a consumer slower than the read bound still gets every chunk", async () => {
+  const parts = ["a", "b", "c"].map((p) => new TextEncoder().encode(p));
+  const client = streamingClient({
+    timeoutMs: 200,
+    body: () => ReadableStream.from(parts),
+  });
+  const seen: string[] = [];
+  for await (const chunk of client.streamArtifact("/data/t/m/n/1")) {
+    seen.push(new TextDecoder().decode(chunk));
+    // the caller holds each chunk past the bound before asking for the next
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
+  assertEquals(seen, ["a", "b", "c"]);
+});
+
+Deno.test("DataPlaneClient.streamArtifact: serve going quiet mid-body fails at the read bound with a named error", async () => {
+  const client = streamingClient({
+    timeoutMs: 200,
+    body: () =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array([0x7b]));
+        },
+      }),
+  });
+  const error = await assertRejects(async () => {
+    for await (const _ of client.streamArtifact("/data/t/m/n/1")) {
+      // drain
+    }
+  }, Error);
+  assertEquals(
+    error.message,
+    "Serve sent no data for GET /data/t/m/n/1 within 0.2s; set SWAMP_WORKER_QUERY_TIMEOUT_MS on the worker to wait longer",
+  );
+});
+
+Deno.test("DataPlaneClient.streamArtifact: a caller that stops early cancels the body", async () => {
+  let cancelled = false;
+  const client = streamingClient({
+    timeoutMs: 60_000,
+    body: () =>
+      new ReadableStream<Uint8Array>({
+        pull(controller) {
+          controller.enqueue(new Uint8Array([1]));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      }),
+  });
+  for await (const _ of client.streamArtifact("/data/t/m/n/1")) break;
+  assertEquals(cancelled, true);
+});

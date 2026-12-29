@@ -550,6 +550,9 @@ export class ResourceTooLargeToLoadError extends UserError {
   }
 }
 
+// V8 aborts well below the heap limit it reports, since that counts the young generation
+export const BUILD_HEADROOM_BYTES = 256 * 1024 * 1024;
+
 /**
  * heapUsed counts garbage not yet collected, so an item near the limit can be
  * refused that V8 would have fit; the floor keeps small reads out of that
@@ -559,6 +562,7 @@ export class ResourceLoadGuard {
     private readonly probe: HeapProbe = v8HeapProbe,
     readonly floorBytes: number = DEFAULT_RESOURCE_WARN_BYTES,
     readonly maxDecodableBytes: number = MAX_DECODABLE_BYTES,
+    readonly buildHeadroomBytes: number = BUILD_HEADROOM_BYTES,
   ) {}
 
   assertLoadable(item: LoadedItemRef, bytes: number): void {
@@ -610,6 +614,31 @@ export class ResourceLoadGuard {
       heldBytes,
       remedy,
     });
+  }
+
+  /**
+   * for a value built from a stream, checked as it grows: what is built is in
+   * the heap in use already, so only the growth and some headroom need to fit
+   */
+  assertRoomToBuild(
+    item: LoadedItemRef,
+    bytes: number,
+    builtBytes: number,
+    growthBytes: number,
+    remedy: string,
+  ): void {
+    if (builtBytes < this.floorBytes) return;
+    const limit = this.probe.heapLimitBytes();
+    const used = this.probe.heapUsedBytes();
+    // decoded text can take two bytes per byte read
+    const needed = this.buildHeadroomBytes + 2 * growthBytes;
+    if (used + needed <= limit) return;
+    logger.warn(escapeLogTemplate(
+      `Stopped reading ${
+        describeLoadedItem(item)
+      } after building about ${builtBytes} bytes: ${used} of ${limit} heap bytes in use`,
+    ));
+    throw new ResourceTooLargeToLoadError(item, bytes, "memory", { remedy });
   }
 
   /**

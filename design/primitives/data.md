@@ -375,6 +375,29 @@ the hard form and removes every version.
   places; one that fails is returned in `invalid`, never thrown, since the
   writer only warns on a mismatch. The in-process executor binds it to
   `DataQueryService`, and a worker to the `queryData` data-plane call.
+- **Large resources in a method**: `context.readResourcePaths(name, paths,
+  { version? })` and `context.iterateResource(name, path, { version? })` read a
+  resource's stored bytes as a stream (`repo.stream`; on a worker
+  `DataPlaneClient.streamArtifact`, which never fills the artifact cache), so memory
+  follows what is read, not the resource's size. `src/domain/data/json_stream/`
+  holds the incremental tokenizer, `ContentProjection` (the places a read
+  keeps) and `ResourcePath`, whose grammar is `a.b[0].c`, `history[*].id` and
+  `["dotted.key"]`; an index and a key of the same digits name the same member,
+  as a sensitive dot path does. `readResourcePaths` returns the pruned object: unnamed
+  members are absent, unkept array elements are holes so kept ones keep their
+  indexes, and a scalar where a path reaches deeper is dropped. A path that
+  reaches into a sensitive place keeps the whole place, since a vaulted place is
+  stored as reference text; under `sensitiveOutput` (`*`) that is the whole
+  top-level key, so such a resource saves little. `iterateResource` yields the
+  array's elements one at a time and resolves a sensitive place inside an
+  element per element; a place that encloses the array, or `*`, is refused.
+  A missing resource or path yields nothing. The path read is its own method,
+  not an option of `readResource`: releases before it take any second argument
+  as a version unchecked and read an options object as a missing resource, so
+  an extension detects support by the method's presence, and `readResource`
+  refuses an object. The test context in
+  `packages/testing` mirrors the path grammar in `_resource_paths.ts`, and
+  `testing_projection_contract_test.ts` keeps the two copies agreeing.
 - **CLI**: `swamp data query '<predicate>' [--select] [--limit]` is the read
   path, e.g. `model("<m>") && name == "<n>"` with `--select content` for
   one item's content, or `workflowRunId`, `jobName` and `stepName` to pick one
@@ -457,7 +480,15 @@ follows it, so NDJSON or log text is not charged for every brace in it, and
 containers still open at the end are priced as if they closed there. Braces and
 commas inside strings cost only the string's length. The costs are measured on
 the Deno and V8 build swamp ships and would need re-measuring if V8 changed its
-layouts. Items under 64 MiB are never refused or scanned. A refusal is
+layouts. Items under 64 MiB are never refused or scanned.
+`readResourcePaths` and `iterateResource` never build the whole item, so its
+size does not refuse them: they are the way to read a resource a whole read
+refuses. What they keep is checked instead, as it grows (`BuildWatch`,
+`assertRoomToBuild`): once the value being built passes 64 MiB, the read stops
+unless the heap in use leaves room for twice the latest growth and
+`BUILD_HEADROOM_BYTES`, since V8 aborts well below the limit it reports. A long
+string is checked as its bytes arrive, and each iterated element is a build of
+its own. A refusal is
 `ResourceTooLargeToLoadError`, a user error naming the item and its size and
 pointing at `swamp data query ... --sort size:desc`, so a run ends with a
 diagnosis instead of a V8 abort. The heap figures go to the log only, as serve

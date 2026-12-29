@@ -23,12 +23,15 @@ import type {
   DataHandleMetadata,
   DataWriter,
   DefinitionInfo,
+  IterateResourceOptions,
   LogLevel,
   MethodContext,
   MethodExecutionEvent,
+  ReadResourcePathsOptions,
   ResourceWriteOverrides,
 } from "./types.ts";
 import { createExtensionCelEnvironment } from "./_cel_environment.ts";
+import { arrayAtPath, pruneToPaths } from "./_resource_paths.ts";
 
 /** A resource captured by the test context's writeResource. */
 export interface WrittenResource {
@@ -254,8 +257,53 @@ export function createModelTestContext<
           `Use readResource("${_version}") instead of readResource("${instanceName}", "${_version}").`,
       );
     }
+    if (typeof _version === "object" && _version !== null) {
+      throw new Error(
+        `readResource("${instanceName}", version?) takes a version number, not an object. ` +
+          `To read only some places use readResourcePaths("${instanceName}", paths, { version }).`,
+      );
+    }
     const data = storedResources.get(instanceName) ?? null;
     return Promise.resolve(data ? structuredClone(data) : null);
+  };
+
+  // swamp refuses a bare version here too, rather than read the latest
+  const assertReadOptions = (call: string, options: unknown): void => {
+    if (options === undefined) return;
+    if (typeof options === "object" && options !== null) return;
+    throw new Error(
+      `${call} takes its version as an option: pass { version } as the last argument`,
+    );
+  };
+
+  const readResourcePaths = (
+    instanceName: string,
+    paths: readonly string[],
+    options?: ReadResourcePathsOptions,
+  ): Promise<Record<string, unknown> | null> => {
+    try {
+      // checked before the lookup, as swamp refuses a malformed path unread
+      pruneToPaths({}, paths);
+      assertReadOptions(`readResourcePaths("${instanceName}")`, options);
+      const data = storedResources.get(instanceName);
+      if (!data) return Promise.resolve(null);
+      return Promise.resolve(
+        pruneToPaths(structuredClone(data), paths) as Record<string, unknown>,
+      );
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  };
+
+  const iterateResource = async function* (
+    instanceName: string,
+    path: string,
+    options?: IterateResourceOptions,
+  ): AsyncGenerator<unknown> {
+    assertReadOptions(`iterateResource("${instanceName}")`, options);
+    const data = storedResources.get(instanceName);
+    const items = arrayAtPath(data ?? {}, path);
+    for (const item of items ?? []) yield structuredClone(item);
   };
 
   const createFileWriter = (specName: string, name: string): DataWriter => {
@@ -355,6 +403,8 @@ export function createModelTestContext<
     logger,
     writeResource,
     readResource,
+    readResourcePaths,
+    iterateResource,
     createFileWriter,
     readModelData: () => Promise.resolve([]),
     findResource: options?.findResource ??

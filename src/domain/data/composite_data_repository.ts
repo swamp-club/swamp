@@ -634,11 +634,10 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     dataName: string,
     version?: number,
   ): AsyncIterable<Uint8Array> {
-    if (this.ephemeral.getLatestVersionSync(type, modelId, dataName) !== null) {
-      yield* this.ephemeral.stream(type, modelId, dataName, version);
-      return;
-    }
-    yield* this.persistent.stream(type, modelId, dataName, version);
+    const repo = this.holdsEphemerally(type, modelId, dataName, version)
+      ? this.ephemeral
+      : this.persistent;
+    yield* repo.stream(type, modelId, dataName, version);
   }
 
   async *streamStored(

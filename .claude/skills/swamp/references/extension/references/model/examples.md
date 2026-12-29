@@ -3,6 +3,7 @@
 ## Table of Contents
 
 - [CRUD Lifecycle Behavior (VPC)](#crud-lifecycle-behavior-vpc)
+- [Reading Large Resources](#reading-large-resources)
 - [Polling to Completion](#polling-to-completion)
 - [Idempotent Creates](#idempotent-creates)
 - [Sync Method](#sync-method)
@@ -483,6 +484,62 @@ sync: {
 the resource does not exist. For version-specific deletion, use the lower-level
 `context.dataRepository.delete(context.modelType, context.modelId, name, version)`
 API directly.
+
+## Reading Large Resources
+
+A whole `readResource` parses the entire resource, so memory follows its size.
+To read a few fields, use `readResourcePaths`; to walk a big array, use
+`iterateResource`. Both are absent on swamp releases that predate them, so check
+for them and fall back to a whole read:
+
+```typescript
+summarize: {
+  description: "Count failed runs without loading the run history",
+  arguments: z.object({}),
+  execute: async (context) => {
+    if (typeof context.iterateResource !== "function") {
+      // older swamp: read the whole resource instead
+      const whole = await context.readResource!("history");
+      const runs = (whole?.runs ?? []) as { ok: boolean }[];
+      context.logger.info("{failed} failed", {
+        failed: runs.filter((r) => r.ok === false).length,
+      });
+      return {};
+    }
+
+    // only these places are built; the rest of the resource is skipped
+    const head = await context.readResourcePaths!("history", ["status.phase"]);
+    if (!head) return {};
+
+    let failed = 0;
+    for await (const run of context.iterateResource("history", "runs")) {
+      if ((run as { ok: boolean }).ok === false) failed++;
+    }
+    context.logger.info("phase {phase}: {failed} failed", {
+      phase: (head.status as { phase?: string } | undefined)?.phase,
+      failed,
+    });
+    return {};
+  },
+},
+```
+
+- Check with `typeof ... === "function"`, not optional chaining:
+  `context.readResourcePaths?.(...)` returns `undefined` on an older swamp,
+  which reads like a missing resource.
+- `readResource` takes only a version number. Pass the version to the others as
+  `{ version }`.
+- Paths: `a.b`, `list[0]`, `list[*].id`, and `["key.with.dots"]` for keys a bare
+  name cannot spell. `readResourcePaths` returns the same shape with only those
+  places; array elements it skips are holes, so kept ones keep their index.
+- A path into a sensitive field keeps the whole field. With `sensitiveOutput`
+  every top-level key is sensitive, so a path keeps its whole top-level key.
+- `iterateResource` refuses an array inside a sensitive field; read it whole. A
+  missing resource or path yields nothing.
+- A whole read too large for the memory left fails with
+  `ResourceTooLargeToLoadError`; `readResourcePaths` and `iterateResource` still
+  read that resource, unless the places or the one element kept are themselves
+  too large.
 
 ## Polling to Completion
 

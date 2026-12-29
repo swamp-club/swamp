@@ -80,6 +80,27 @@ Deno.test("ResourceLoadGuard.assertLoadable: refuses an item needing three times
   assertEquals(error.bytes, 301);
 });
 
+Deno.test("ResourceLoadGuard.assertRoomToBuild: a build under the floor is never refused or measured", () => {
+  const p = probe(1000, 1000);
+  new ResourceLoadGuard(p, 100).assertRoomToBuild(item, 5000, 99, 99, "x");
+  assertEquals(p.reads, 0);
+});
+
+Deno.test("ResourceLoadGuard.assertRoomToBuild: needs its headroom plus twice the growth", () => {
+  const check = (used: number, growth: number) =>
+    new ResourceLoadGuard(probe(1000, used), 100, undefined, 50)
+      .assertRoomToBuild(item, 5000, 400, growth, "name fewer paths");
+  check(930, 10);
+  assertThrows(() => check(931, 10), ResourceTooLargeToLoadError);
+  check(550, 200);
+  const error = assertThrows(
+    () => check(551, 200),
+    ResourceTooLargeToLoadError,
+  );
+  assertEquals(error.bytes, 5000);
+  assertStringIncludes(error.message, "Name fewer paths, or list the largest");
+});
+
 Deno.test("ResourceTooLargeToLoadError: names the item and size and the query to find large items, never heap figures", () => {
   const error = new ResourceTooLargeToLoadError(item, 419429501);
   assertStringIncludes(error.message, "big/blob-0@v3");

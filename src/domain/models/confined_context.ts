@@ -45,6 +45,8 @@ const TREATMENTS: Readonly<Record<keyof MethodContext, Treatment>> = {
   writeResource: "kept",
   // its own records, which its run is granted for
   readResource: "kept",
+  readResourcePaths: "kept",
+  iterateResource: "kept",
   deleteResource: "kept",
   readModelData: "filtered",
   queryData: "filtered",

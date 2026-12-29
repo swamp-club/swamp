@@ -64,6 +64,8 @@ import type { VaultService } from "../domain/vaults/vault_service.ts";
 import {
   ContentRefNotStampedError,
   type ContentRefStamping,
+  createResourceIterator,
+  createResourcePathReader,
   createResourceReader,
   STAMP_CONTENT_REF,
 } from "../domain/models/data_writer.ts";
@@ -212,7 +214,7 @@ function createRemoteDataRepository(
       version,
     });
     if (result.found && result.contentPath !== undefined) {
-      yield await client.readArtifact(result.contentPath, signal);
+      yield* client.streamArtifact(result.contentPath, signal);
     }
   };
 
@@ -772,15 +774,35 @@ export function createRemoteMethodContext(
 
   // each vault read claims the record that supplied its reference so serve can
   // authorize it independently
+  const vaultServiceFor = (record: Data) =>
+    createRemoteVaultService(options, redactor, {
+      name: record.name,
+      version: record.version,
+    });
+
   const readResource = createResourceReader(
     dataRepository,
     modelType,
     execution.modelId,
-    (record) =>
-      createRemoteVaultService(options, redactor, {
-        name: record.name,
-        version: record.version,
-      }),
+    vaultServiceFor,
+    redactor,
+    options.resourceSpecs,
+  );
+
+  const readResourcePaths = createResourcePathReader(
+    dataRepository,
+    modelType,
+    execution.modelId,
+    vaultServiceFor,
+    redactor,
+    options.resourceSpecs,
+  );
+
+  const iterateResource = createResourceIterator(
+    dataRepository,
+    modelType,
+    execution.modelId,
+    vaultServiceFor,
     redactor,
     options.resourceSpecs,
   );
@@ -879,6 +901,8 @@ export function createRemoteMethodContext(
     dataQueryService,
     writeResource: writers.writeResource,
     readResource,
+    readResourcePaths,
+    iterateResource,
     deleteResource,
     readModelData,
     queryData,

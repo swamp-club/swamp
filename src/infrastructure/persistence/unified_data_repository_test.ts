@@ -157,6 +157,28 @@ Deno.test("getContentPrefix: reads only the first bytes, and a content symlink c
   });
 });
 
+Deno.test("record reads: a streamed content symlink cannot escape the requested model", async () => {
+  await withTempRepo(async (repo) => {
+    for (const model of ["own", "other"]) {
+      await repo.save(
+        testType,
+        model,
+        makeJsonData("state"),
+        new TextEncoder().encode(`{"model":"${model}"}`),
+      );
+    }
+    const own = join(repo.getPath(testType, "own", "state", 1), "raw");
+    const other = join(repo.getPath(testType, "other", "state", 1), "raw");
+    await Deno.remove(own);
+    await Deno.symlink(other, own, { type: "file" });
+    await assertRejects(async () => {
+      for await (const _ of repo.stream(testType, "own", "state", 1)) {
+        // drain
+      }
+    }, PathTraversalError);
+  });
+});
+
 Deno.test("getPath rejects dataName with path traversal", async () => {
   await withTempRepo((repo) => {
     try {

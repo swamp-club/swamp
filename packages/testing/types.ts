@@ -290,6 +290,16 @@ export interface AsCaller {
   close(): void;
 }
 
+/** Options for `readResourcePaths`. */
+export interface ReadResourcePathsOptions {
+  version?: number;
+}
+
+/** Options for `iterateResource`. */
+export interface IterateResourceOptions {
+  version?: number;
+}
+
 /**
  * The context object passed to extension model `execute` functions.
  *
@@ -364,6 +374,28 @@ export interface MethodContext<TGlobalArgs = Record<string, unknown>> {
     instanceName: string,
     version?: number,
   ) => Promise<Record<string, unknown> | null>;
+  /**
+   * Read only the places `paths` name, such as `status.phase` or
+   * `history[*].id`, so a read of a large resource costs memory for what it
+   * keeps, not for the whole resource. Absent on swamp releases before it was
+   * added: check `typeof context.readResourcePaths === "function"` and fall
+   * back to `readResource`.
+   */
+  readResourcePaths?: (
+    instanceName: string,
+    paths: readonly string[],
+    options?: ReadResourcePathsOptions,
+  ) => Promise<Record<string, unknown> | null>;
+  /**
+   * Iterate the array at `path` in a stored resource one element at a time,
+   * without loading the rest of the resource. A missing resource or path
+   * yields nothing. Absent on swamp releases before it was added.
+   */
+  iterateResource?: (
+    instanceName: string,
+    path: string,
+    options?: IterateResourceOptions,
+  ) => AsyncIterable<unknown>;
   /** Create a file writer for binary/streaming content. */
   createFileWriter: (specName: string, name: string) => DataWriter;
   /**

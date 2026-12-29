@@ -219,6 +219,13 @@ function harness(
         ),
       );
     },
+    streamArtifact: async function* (contentPath: string) {
+      calls.push({ method: "streamArtifact", params: contentPath });
+      const bytes = new TextEncoder().encode(
+        JSON.stringify(artifactContent ?? { loaded: true }),
+      );
+      for (let i = 0; i < bytes.length; i += 4) yield bytes.slice(i, i + 4);
+    },
     writeResource: (
       body: { specName: string; name: string; data: Record<string, unknown> },
     ) => {
@@ -402,6 +409,49 @@ Deno.test("remote context: readResource resolves vault references in sensitive f
       key: "refresh-tok",
       resource: { name: "state-main", version: 4 },
     }]);
+  });
+});
+
+Deno.test("remote context: readResourcePaths streams the artifact and resolves only what it keeps", async () => {
+  await withScratch(async (dir) => {
+    const h = harness(
+      dir,
+      undefined,
+      {
+        username: "alice",
+        refreshToken: "${{ vault.get('my-vault', 'refresh-tok') }}",
+        history: [{ id: 1, body: "long" }, { id: 2, body: "longer" }],
+      },
+      undefined,
+      undefined,
+      { "_swamp.sensitiveFields": JSON.stringify(["refreshToken"]) },
+    );
+    assertEquals(
+      await h.context.readResourcePaths!("state-main", ["history[*].id"]),
+      { history: [{ id: 1 }, { id: 2 }] },
+    );
+    assertEquals(h.calls.some((c) => c.method === "readArtifact"), false);
+    assertEquals(h.calls.some((c) => c.method === "loadSecrets"), false);
+    assertEquals(
+      await h.context.readResourcePaths!("state-main", ["refreshToken"]),
+      { refreshToken: "refresh-tok-loaded" },
+    );
+  });
+});
+
+Deno.test("remote context: iterateResource yields array elements from the streamed artifact", async () => {
+  await withScratch(async (dir) => {
+    const h = harness(dir, undefined, {
+      history: [{ id: 1 }, { id: 2 }, { id: 3 }],
+    });
+    const out: unknown[] = [];
+    for await (
+      const item of h.context.iterateResource!("state-main", "history")
+    ) {
+      out.push(item);
+    }
+    assertEquals(out, [{ id: 1 }, { id: 2 }, { id: 3 }]);
+    assertEquals(h.calls.some((c) => c.method === "streamArtifact"), true);
   });
 });
 

@@ -123,6 +123,14 @@ export const FileOutputSpecSchema = z.object({
   display: z.boolean().optional(),
 });
 
+export interface ReadResourcePathsOptions {
+  version?: number;
+}
+
+export interface IterateResourceOptions {
+  version?: number;
+}
+
 export interface ResourceWriteOverrides {
   /** the resource is gone: the record written is its deletion marker */
   lifecycle?: "deleted";
@@ -250,6 +258,19 @@ export interface MethodContext {
     instanceName: string,
     version?: number,
   ) => Promise<Record<string, unknown> | null>;
+
+  /** only those places, so memory follows what is read, not the resource's size */
+  readResourcePaths?: (
+    instanceName: string,
+    paths: readonly string[],
+    options?: ReadResourcePathsOptions,
+  ) => Promise<Record<string, unknown> | null>;
+
+  iterateResource?: (
+    instanceName: string,
+    path: string,
+    options?: IterateResourceOptions,
+  ) => AsyncIterable<unknown>;
 
   deleteResource?: (instanceName: string) => Promise<void>;
 

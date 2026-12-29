@@ -93,6 +93,8 @@ use:
 | `logger`               | `{ info(msg: string, ...args: unknown[]): void; ... }` (trace/debug/info/warning/error/fatal)                                                |
 | `writeResource`        | `(specName: string, name: string, data: Record<string, unknown>) => Promise<{ name: string }>`                                               |
 | `readResource`         | `(instanceName: string, version?: number) => Promise<Record<string, unknown> \| null>`                                                       |
+| `readResourcePaths`    | `(instanceName: string, paths: string[], options?: { version?: number }) => Promise<Record<string, unknown> \| null>`                        |
+| `iterateResource`      | `(instanceName: string, path: string, options?: { version?: number }) => AsyncIterable<unknown>`                                             |
 | `deleteResource`       | `(instanceName: string) => Promise<void>`                                                                                                    |
 | `createFileWriter`     | `(specName: string, name: string) => DataWriter`                                                                                             |
 | `createCelEnvironment` | `() => Environment`                                                                                                                          |
