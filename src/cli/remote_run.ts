@@ -2196,6 +2196,7 @@ export async function probeHandshakeStatus(
 interface HandshakeProbe {
   status?: number;
   location?: string;
+  retryAfter?: string;
   refused: boolean;
   /** serve's own reason for a 403 it gives a host or origin it does not trust */
   refusal?: string;
@@ -2230,9 +2231,13 @@ function isConnectionRefused(error: unknown): boolean {
 
 /**
  * Why a connect to serve failed: nothing listens or a proxy answers
- * 502/503/504, no HTTP answer came at all, or serve or a proxy answered.
+ * 502/503/504, no HTTP answer came at all, a 429, or any other answer.
  */
-export type ServeProbe = "restarting" | "unreachable" | "answered";
+export interface ServeProbe {
+  readonly state: "restarting" | "unreachable" | "limited" | "answered";
+  /** what a 429 asked for */
+  readonly retryAfterMs?: number;
+}
 
 export async function probeServe(
   wsUrl: string,
@@ -2241,9 +2246,18 @@ export async function probeServe(
 ): Promise<ServeProbe> {
   const probe = await probeHandshake(wsUrl, headers, caCerts);
   if (probe.status === undefined) {
-    return probe.refused ? "restarting" : "unreachable";
+    return { state: probe.refused ? "restarting" : "unreachable" };
   }
-  return RESTART_STATUSES.has(probe.status) ? "restarting" : "answered";
+  if (probe.status === 429) {
+    const seconds = parseRetryAfter(probe.retryAfter ?? null);
+    return {
+      state: "limited",
+      ...(seconds !== undefined && { retryAfterMs: seconds * 1_000 }),
+    };
+  }
+  return {
+    state: RESTART_STATUSES.has(probe.status) ? "restarting" : "answered",
+  };
 }
 
 async function probeHandshake(
@@ -2282,9 +2296,11 @@ async function probeHandshake(
         ?.[1]
       : (await response.body?.cancel(), undefined);
     const location = response.headers.get("location");
+    const retryAfter = response.headers.get("retry-after");
     return {
       status: response.status,
       ...(location !== null && { location }),
+      ...(retryAfter !== null && { retryAfter }),
       ...(refusal !== undefined && { refusal }),
       refused: false,
     };

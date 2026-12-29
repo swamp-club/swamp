@@ -2028,18 +2028,23 @@ Deno.test({
   fn: async () => {
     assertEquals(
       await probeServe(`ws://127.0.0.1:${freePort()}`),
-      "restarting",
+      { state: "restarting" },
     );
     for (
-      const [status, expected] of [
-        [503, "restarting"],
-        [401, "answered"],
-        [404, "answered"],
+      const [status, headers, expected] of [
+        [503, {}, { state: "restarting" }],
+        [401, {}, { state: "answered" }],
+        [404, {}, { state: "answered" }],
+        [429, {}, { state: "limited" }],
+        [429, { "retry-after": "7" }, {
+          state: "limited",
+          retryAfterMs: 7_000,
+        }],
       ] as const
     ) {
       const server = Deno.serve(
         { port: 0, hostname: "127.0.0.1", onListen: () => {} },
-        () => new Response(null, { status }),
+        () => new Response(null, { status, headers }),
       );
       try {
         assertEquals(
@@ -2058,7 +2063,7 @@ Deno.test({
     try {
       assertEquals(
         await probeServe(`ws://127.0.0.1:${resets.addr.port}`),
-        "unreachable",
+        { state: "unreachable" },
       );
     } finally {
       resets.close();

@@ -2411,29 +2411,43 @@ connection error with two guards:
   like `expired-runners` cannot make a retryable failure permanent. On a
   permanent failure the worker stops at once with a clear error.
 
-- **Retry budget.** After a failed connect, `probeServe` tells three cases
+- **Retry budget.** After a failed connect, `probeServe` tells four cases
   apart: serve is `restarting` (a refused connection, or a 502, 503 or 504 at
   the upgrade), it is `unreachable` (no HTTP answer: a reset, a DNS failure, no
-  route, a timeout), or something `answered` (any other status, such as a 401
-  or 403). A restarting serve is retried with exponential backoff (1 s doubling
-  to 30 s) until 5 minutes (`PRE_ENROLL_RETRY_BUDGET_MS`) have passed since the
-  first failure of the current streak; the last sleep is shortened so one final
-  attempt lands at the budget. An unreachable one gets the same budget once this
-  process has enrolled, since the address has then proved right. Before that,
-  and whenever something answered, the worker gives up after 3 consecutive
-  attempts (`MAX_PRE_ENROLL_FAILURES`). Behind a serve host the same rule holds,
-  since its router passes on the workspace's status at the upgrade. The streak
-  resets whenever a `connectOnce` attempt returns normally (after an enrolled
-  session ends), so blips during an established session do not accumulate. This
-  lets an enrolled worker ride out a `swamp serve` restart or a network cut of
-  several seconds or minutes.
+  route, a TLS failure, a timeout), something is `limited` (a 429), or something
+  `answered` (any other status, such as a 401 or 403). A restarting serve is
+  retried with exponential backoff (1 s doubling to 30 s) until 5 minutes
+  (`PRE_ENROLL_RETRY_BUDGET_MS`) have passed since the first failure of the
+  current streak; the last sleep is shortened so one final attempt lands at the
+  budget. An unreachable or limited one gets the same budget once this process
+  has enrolled, since the address has then proved right. Before that, and
+  whenever something answered, the worker gives up after 3 consecutive attempts
+  (`MAX_PRE_ENROLL_FAILURES`). Behind a serve host the same rule holds, since
+  its router passes on the workspace's status at the upgrade. The streak resets
+  whenever a `connectOnce` attempt returns normally (after an enrolled session
+  ends), so blips during an established session do not accumulate. This lets an
+  enrolled worker ride out a `swamp serve` restart or a network cut of several
+  seconds or minutes.
+
+- **A 429** is waited out for as long as its `Retry-After` asks, plus as much
+  again at random. It neither adds to the 3 refusals nor clears them: serve
+  itself answers 429 to a server token it keeps refusing, and a worker with such
+  a token must still stop. `Retry-After` comes from the probe, which sends no
+  token, so serve's own 429 is retried with the normal backoff. Over `wss://`
+  the socket error can hide the status and the probe gets a 401 there, so
+  serve's own 429 counts as a refusal; a proxy's 429 is seen either way.
 
 - **Retrying inside the hold.** While the worker holds a dispatch
   (`RunningDispatches.holding`), it waits at most 10 s between attempts
-  (`HELD_RECONNECT_MAX_DELAY_MS`) instead of 30 s. Failures that come at once
-  then put attempts about 1, 3, 7, 15, 25, 35, 45 and 55 s after a drop, so a
-  cut of up to about 50 s ends inside the 60 s grace window. A delay that a busy
-  serve asked for is kept.
+  (`HELD_RECONNECT_MAX_DELAY_MS`) instead of 30 s, and leaves an attempt that
+  has not opened after 10 s (`HELD_CONNECT_TIMEOUT_MS`), since a network that
+  drops packets would otherwise hold one attempt for longer than serve waits.
+  The next attempt follows 1 s after one it left. A cut of up to about 50 s
+  therefore ends inside the 60 s grace window. The window starts when each side
+  sees the drop: a worker whose connection dies without closing sees it 30 to 45
+  s in, through its pings. With nothing held there is no such limit, because a
+  proxy that first starts serve may take longer. A delay that serve or a proxy
+  asked for is kept.
 
 A brief network interruption during a session therefore ends neither the worker
 nor its steps. A serve restart loses the worker's in-flight dispatches whatever

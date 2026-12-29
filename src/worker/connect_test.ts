@@ -38,6 +38,7 @@ import {
   RpcChannel,
   RpcError,
 } from "../domain/remote/rpc_channel.ts";
+import type { ServeProbe } from "../cli/remote_run.ts";
 import { AuthGateBlockedError } from "../domain/auth/auth_gate_blocked_error.ts";
 import {
   ENROLL_BUSY,
@@ -416,8 +417,8 @@ class RejectingSocket {
   onclose: ((event: CloseEvent | Event | undefined) => void) | null = null;
   onerror: ((event: Event) => void) | null = null;
 
-  constructor(readonly errorMessage?: string) {
-    queueMicrotask(() => {
+  constructor(readonly errorMessage?: string, afterMs?: number) {
+    const reject = () => {
       if (this.errorMessage) {
         const event = new ErrorEvent("error", {
           message: this.errorMessage,
@@ -425,16 +426,19 @@ class RejectingSocket {
         this.onerror?.(event);
       }
       this.onclose?.(undefined);
-    });
+    };
+    if (afterMs === undefined) queueMicrotask(reject);
+    else setTimeout(reject, afterMs);
   }
 
   send(_data: string): void {}
   close(): void {}
 }
 
-const restarting = () => Promise.resolve("restarting" as const);
-const unreachable = () => Promise.resolve("unreachable" as const);
-const answered = () => Promise.resolve("answered" as const);
+const probed = (probe: ServeProbe) => () => Promise.resolve(probe);
+const restarting = probed({ state: "restarting" });
+const unreachable = probed({ state: "unreachable" });
+const answered = probed({ state: "answered" });
 
 function fakeClock() {
   const clock = {
@@ -515,7 +519,7 @@ Deno.test("runWorker: HTTP 401 stops after 3 consecutive attempts", async () => 
 
 Deno.test("runWorker: a failure serve is not restarting, such as a DNS failure, stops after 3 consecutive attempts", async () => {
   const clock = fakeClock();
-  const probed: string[] = [];
+  const failures: string[] = [];
   let socketCount = 0;
   const error = await assertRejects(
     () =>
@@ -526,7 +530,7 @@ Deno.test("runWorker: a failure serve is not restarting, such as a DNS failure, 
         now: clock.now,
         sleep: clock.sleep,
         probeServe: (failure) => {
-          probed.push(failure);
+          failures.push(failure);
           return unreachable();
         },
         createSocket: () => {
@@ -541,8 +545,8 @@ Deno.test("runWorker: a failure serve is not restarting, such as a DNS failure, 
   assertStringIncludes(error.message, "3 consecutive times");
   assertStringIncludes(error.message, "dns error");
   assertEquals(socketCount, 3);
-  assertEquals(probed.length, 3);
-  assertStringIncludes(probed[0], "dns error");
+  assertEquals(failures.length, 3);
+  assertStringIncludes(failures[0], "dns error");
 });
 
 Deno.test("runWorker: a 503 at the upgrade retries until the retry budget is spent", async () => {
@@ -724,6 +728,61 @@ for (
     assertEquals(failures, 3);
   });
 }
+
+Deno.test("runWorker: an enrolled worker waits out a 429 for as long as it asks", async () => {
+  const { enrolled, sleeps } = await dropAfterEnrolling(
+    () => new RejectingSocket("connect failed") as unknown as WebSocket,
+    {
+      probeServe: probed({ state: "limited", retryAfterMs: 5_000 }),
+      random: () => 0.5,
+      recoversAfter: 4,
+    },
+  );
+  assertEquals(enrolled, 2);
+  assertEquals(sleeps, [1_000, 7_500, 7_500, 7_500, 7_500]);
+});
+
+Deno.test("runWorker: a 429 between refusals does not keep a refused worker alive", async () => {
+  const states = ["answered", "limited"] as const;
+  let attempt = 0;
+  const { result, failures } = await dropAfterEnrolling(
+    () => new RejectingSocket("connect failed") as unknown as WebSocket,
+    { probeServe: () => Promise.resolve({ state: states[attempt++ % 2] }) },
+  );
+  assertInstanceOf(result, Error);
+  assertStringIncludes(result.message, "3 consecutive times");
+  assertEquals(failures, 5);
+});
+
+Deno.test("runWorker: a first connection met with a 429 stops after 3 attempts", async () => {
+  const clock = fakeClock();
+  await assertRejects(
+    () =>
+      runWorker({
+        url: "ws://test:1",
+        token: "ci.s",
+        swampVersion: "1.2.3",
+        now: clock.now,
+        sleep: clock.sleep,
+        probeServe: probed({ state: "limited", retryAfterMs: 5_000 }),
+        createSocket: () =>
+          new RejectingSocket("connect failed") as unknown as WebSocket,
+      }),
+    Error,
+    "3 consecutive times",
+  );
+  assertEquals(clock.sleeps, [1_000, 2_000]);
+});
+
+Deno.test("runWorker: a worker that holds nothing waits for a slow connect", async () => {
+  const { result, failures } = await dropAfterEnrolling(
+    () => new RejectingSocket("connect failed", 20) as unknown as WebSocket,
+    { probeServe: answered, heldConnectTimeoutMs: 1 },
+  );
+  assertInstanceOf(result, Error);
+  assertStringIncludes(result.message, "connect failed");
+  assertEquals(failures, 3);
+});
 
 Deno.test("runWorker: an enrolled worker whose token was revoked while it was away stops at the first answer", async () => {
   const { result, failures } = await dropAfterEnrolling(
