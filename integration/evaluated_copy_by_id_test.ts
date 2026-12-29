@@ -139,7 +139,7 @@ async function member(
 
 Deno.test({
   name:
-    "team mode: a name created offline and by another member meanwhile still runs from both checkouts (swamp-club#6580)",
+    "team mode: a name created offline and by another member meanwhile has one holder, which runs from both checkouts, and nothing recorded under the refused one is sent (swamp-club#6580)",
   // serve runs in a worker, and the client keeps its connections pooled
   sanitizeOps: false,
   sanitizeResources: false,
@@ -179,12 +179,33 @@ Deno.test({
 
       await runNamed(second, "shared");
       await runNamed(first, "shared");
-      const copies = (await serve.log()).flatMap(({ partition, keys }) =>
+      const log = await serve.log();
+      const definitions = new Set(
+        log.flatMap(({ partition, keys }) =>
+          keys.some((key) =>
+              key.startsWith("auto-definitions/") ||
+              key.startsWith("config/models/")
+            )
+            ? [partition]
+            : []
+        ),
+      );
+      assertEquals(
+        [...definitions].filter((one) => one.startsWith("definition--")).length,
+        1,
+        "only warm was created by running it",
+      );
+      const behaviors = new Set(
+        log.filter(({ partition }) => partition.startsWith("model--"))
+          .map(({ partition }) => partition),
+      );
+      assertEquals(behaviors.size, 2, "warm and the one shared");
+      const copies = log.flatMap(({ partition, keys }) =>
         keys.filter((key) => key.startsWith("definitions-evaluated/"))
           .map((key) => ({ partition, key }))
       );
-      // warm twice, the offline run, and shared from each checkout
-      assertEquals(copies.length, 5);
+      // warm twice, and shared from each checkout
+      assertEquals(copies.length, 4);
       for (const { partition, key } of copies) {
         assert(key.endsWith(`/${partition.slice(-36)}.yaml`), key);
       }

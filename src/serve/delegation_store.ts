@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { findOrCreateRecord } from "../domain/definitions/find_or_create_record.ts";
 import type { DelegationDirectory } from "../domain/access/delegation_directory.ts";
 import {
   DELEGATION_DATA_NAME,
@@ -379,26 +380,26 @@ export class DelegationStore {
     attrs: object,
   ): Promise<void> {
     const { repoContext, repoDir } = this.#deps;
-    const existing = await repoContext.definitionRepo.findByName(
-      DELEGATION_MODEL_TYPE,
-      name,
+    const autoDefRepo = new YamlDefinitionRepository(
+      repoDir,
+      repoContext.eventBus,
+      repoContext.autoDefinitionsDir,
+      false,
+      repoContext.markDirty,
     );
-    if (!existing) {
-      const created = Definition.create({
-        id,
-        type: DELEGATION_MODEL_TYPE.normalized,
-        name,
-        typeVersion: delegationModel.version,
-      });
-      const autoDefRepo = new YamlDefinitionRepository(
-        repoDir,
-        repoContext.eventBus,
-        repoContext.autoDefinitionsDir,
-        false,
-        repoContext.markDirty,
-      );
-      await autoDefRepo.save(DELEGATION_MODEL_TYPE, created);
-    }
+    await findOrCreateRecord({
+      find: () =>
+        repoContext.definitionRepo.findByName(DELEGATION_MODEL_TYPE, name),
+      create: () =>
+        Definition.create({
+          id,
+          type: DELEGATION_MODEL_TYPE.normalized,
+          name,
+          typeVersion: delegationModel.version,
+        }),
+      save: (created) =>
+        autoDefRepo.save(DELEGATION_MODEL_TYPE, created, { orStage: true }),
+    });
     const { writeResource } = createResourceWriter(
       repoContext.unifiedDataRepo,
       DELEGATION_MODEL_TYPE,

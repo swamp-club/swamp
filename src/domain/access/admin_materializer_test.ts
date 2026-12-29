@@ -38,6 +38,7 @@ import type { UnifiedDataRepository } from "../data/repositories.ts";
 import type { DefinitionRepository } from "../definitions/repositories.ts";
 import { GRANT_MODEL_TYPE } from "../models/access/grant_model.ts";
 import type { ModelType } from "../models/model_type.ts";
+import { DefinitionNameTakenError } from "../definitions/definition_name_taken.ts";
 
 await initializeLogging({});
 
@@ -130,6 +131,30 @@ Deno.test("materializeAdmins: creates grants for new admins", async () => {
   assertEquals(grant.source, "config");
   assertEquals(grant.createdBy, { kind: "user", id: "system" });
   assertEquals(store.definitions.has(instanceName), true);
+});
+
+Deno.test("materializeAdmins: a grant whose name another behavior has is left for the next run, and the others are created (swamp-club#6580)", async () => {
+  const store = createMockStore();
+  const held = instanceNameForAdmin(await hashPrincipal("user:adam"));
+  const { ensureDefinition } = store;
+  store.ensureDefinition = (name) =>
+    name === held
+      ? Promise.reject(new DefinitionNameTakenError(name))
+      : ensureDefinition(name);
+  const admins = ["user:adam", "user:eve"];
+  const first = await materializeAdmins("token", admins, store);
+  assertEquals([first.created, store.written.has(held)], [1, false]);
+  store.ensureDefinition = ensureDefinition;
+  const second = await materializeAdmins("token", admins, store);
+  assertEquals([second.created, second.unchanged], [1, 1]);
+  assertEquals(store.written.get(held)?.state, "active");
+
+  store.ensureDefinition = () => Promise.reject(new Error("disk full"));
+  await assertRejects(
+    () => materializeAdmins("token", [...admins, "user:sam"], store),
+    Error,
+    "disk full",
+  );
 });
 
 Deno.test("materializeAdmins: idempotent on second run with same admins", async () => {

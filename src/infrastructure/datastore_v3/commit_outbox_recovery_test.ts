@@ -21,7 +21,11 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import { SOLO_NAMESPACE } from "../../domain/data/namespace.ts";
-import { ChunkStore } from "../../domain/datastore_v3/chunk_store.ts";
+import type { BlobRef } from "../../domain/datastore_v3/blob_ref.ts";
+import {
+  ChunkIntegrityError,
+  ChunkStore,
+} from "../../domain/datastore_v3/chunk_store.ts";
 import type { Commit, CommitWriter } from "../../domain/datastore_v3/commit.ts";
 import {
   type HeadIdentity,
@@ -53,6 +57,7 @@ import {
   requeueRetryableRejections,
 } from "./commit_outbox_recovery.ts";
 import {
+  type ContentReader,
   type DefinitionNames,
   definitionNamesOf,
 } from "./definition_name_claim.ts";
@@ -177,53 +182,44 @@ Deno.test("recoverCommitOutbox: lands an entry whose head is unchanged once, und
   });
 });
 
-for (const taken of [true, false]) {
-  Deno.test(`recoverCommitOutbox: ${taken ? "drops" : "lands"} the create of a writer that died, when its name is ${taken ? "held by another definition" : "free"}`, async () => {
-    await withFixture(async ({ store, prepare, recover }) => {
-      const id = crypto.randomUUID();
-      const partition = partitionOf({ kind: "definition", id });
-      await prepare(modelCommit(1, [
-        await putOp({
-          intent: createIntent({
-            kind: "auto-definition.save",
-            autoDefinition: { id },
-          }),
-          key: RecordKey.create("auto-definitions/test/shared.yaml"),
-          inline: btoa(`id: ${id}\nname: shared\n`),
-        }),
-      ], { partition, writer: DEAD, fence: 1, at: NOW.toISOString() }));
-      const asked: string[] = [];
-      const report = await recover(2, undefined, {
-        catchUp: () => Promise.resolve(),
-        exclusively: async (name, fn) => {
-          asked.push(`hold ${name}`);
-          const result = await fn();
-          const landed = (await commitsOf(store, partition)).length;
-          asked.push(`release with ${landed} landed`);
-          return result;
-        },
-        isTaken: (name, _partition, key) => {
-          asked.push(`ask ${name} for ${key}`);
-          return Promise.resolve(taken);
-        },
-      });
-      assertEquals(asked, [
-        "hold shared",
-        "ask shared for auto-definitions/test/shared.yaml",
-        `release with ${taken ? 0 : 1} landed`,
-      ]);
-      assertEquals(report.landed, taken ? 0 : 1);
-      assertEquals(
-        report.drops.map(({ reason, detail }) => ({ reason, detail })),
-        taken
-          ? [{
-            reason: "refused",
-            detail: "another definition already has the name shared",
-          }]
-          : [],
-      );
-      assertEquals((await commitsOf(store, partition)).length, taken ? 0 : 1);
-    });
+function namesOf(
+  store: SqliteCommitStore,
+  readContent: ContentReader = () => Promise.reject(new Error("no chunks")),
+) {
+  return definitionNamesOf({
+    datastorePath: "/ds",
+    namespace: "",
+    commitStore: store,
+    readModel: {
+      catchUp: () => Promise.resolve({ applied: 0, cursor: 1 }),
+      catchUpPartition: () => Promise.resolve({ applied: 0, cursor: 1 }),
+      isComplete: () => true,
+    },
+    readContent,
+    isCopy: false,
+  });
+}
+
+async function autoCreate(
+  type: string,
+  content: { readonly inline: string } | { readonly blob: BlobRef },
+  { id = crypto.randomUUID() as string, file = "ops" } = {},
+) {
+  return modelCommit(1, [
+    await putOp({
+      intent: createIntent({
+        kind: "auto-definition.save",
+        autoDefinition: { id },
+      }),
+      key: RecordKey.create(`auto-definitions/${type}/${file}.yaml`),
+      ...content,
+    }),
+  ], {
+    partition: partitionOf({ kind: "definition", id }),
+    txnId: id,
+    writer: DEAD,
+    fence: 1,
+    at: NOW.toISOString(),
   });
 }
 
@@ -237,50 +233,78 @@ for (
 ) {
   Deno.test(`recoverCommitOutbox: ${lands ? "lands" : "drops"} a dead writer's create of a ${type} whose name a behavior of another type has`, async () => {
     await withFixture(async ({ store, prepare, recover }) => {
-      const create = async (dir: string) => {
-        const id = crypto.randomUUID();
-        const partition = partitionOf({ kind: "definition", id });
-        return modelCommit(1, [
-          await putOp({
-            intent: createIntent({
-              kind: "auto-definition.save",
-              autoDefinition: { id },
-            }),
-            key: RecordKey.create(`auto-definitions/${dir}/ops.yaml`),
-            inline: btoa(`id: ${id}\nname: ops\n`),
-          }),
-        ], {
-          partition,
-          txnId: id,
-          writer: DEAD,
-          fence: 1,
-          at: NOW.toISOString(),
-        });
-      };
-      const behavior = await create("acme/deploy");
-      await store.append(behavior);
-      const owner = behavior.partition.toString();
-      const names = definitionNamesOf("/ds", "", store, {
-        appliedDefinitionSeqs: () => Promise.resolve(new Map([[owner, 1]])),
-        catchUp: () => Promise.resolve({ applied: 0, cursor: 1 }),
-        catchUpPartition: () => Promise.resolve({ applied: 0, cursor: 1 }),
-        isComplete: () => true,
-        presentFilesUnder: () =>
-          Promise.resolve([{
-            key: "auto-definitions/acme/deploy/ops.yaml",
-            owner,
-          }]),
-        recordBytes: () => Promise.resolve(undefined),
-      });
-      const dead = await create(type);
+      const content = { inline: btoa("name: ops\n") };
+      await store.append(await autoCreate("acme/deploy", content));
+      const dead = await autoCreate(type, content);
       await prepare(dead);
-      const report = await recover(2, undefined, names);
+      const report = await recover(2, undefined, namesOf(store));
       assertEquals(report.landed, lands ? 1 : 0);
+      assertEquals(
+        report.drops.map(({ reason, detail }) => ({ reason, detail })),
+        lands ? [] : [{
+          reason: "refused",
+          detail: "another definition already has the name ops",
+        }],
+      );
       assertEquals(
         (await commitsOf(store, dead.partition)).length,
         lands ? 1 : 0,
       );
     });
+  });
+}
+
+for (
+  const [what, taken, damaged] of [
+    ["drops it when another definition took its name", true, false],
+    ["lands it when its name is free", false, false],
+    ["keeps it when its content is damaged", false, true],
+  ] as const
+) {
+  Deno.test(`recoverCommitOutbox: reads the name of a create stored under its id in chunks, and ${what}`, async () => {
+    await withFixture(
+      async ({ store, outbox, chunkStore, prepare, recover }) => {
+        const signal = new AbortController().signal;
+        const blob = await chunkStore.write(
+          SOLO_NAMESPACE,
+          new TextEncoder().encode("name: ops\n"),
+          signal,
+        );
+        if (taken) {
+          await store.append(
+            await autoCreate("acme/deploy", { inline: btoa("name: ops\n") }),
+          );
+        }
+        const id = crypto.randomUUID();
+        const dead = await autoCreate("acme/deploy", { blob }, {
+          id,
+          file: id,
+        });
+        await prepare(dead);
+        const report = await recover(
+          2,
+          undefined,
+          namesOf(
+            store,
+            () =>
+              damaged
+                ? Promise.reject(new ChunkIntegrityError("damaged"))
+                : new Response(chunkStore.read(SOLO_NAMESPACE, blob, signal))
+                  .bytes(),
+          ),
+        );
+        assertEquals(
+          [report.landed, report.drops.map((drop) => drop.reason)],
+          [!taken && !damaged ? 1 : 0, taken ? ["refused"] : []],
+        );
+        assertEquals(
+          (await commitsOf(store, dead.partition)).length,
+          !taken && !damaged ? 1 : 0,
+        );
+        assertEquals(await outbox.hasEntries(), damaged);
+        assertEquals(report.skipped, damaged ? 1 : 0);
+      },
+    );
   });
 }
 
@@ -1029,6 +1053,59 @@ Deno.test("recoverCommitOutbox: an offline entry a cut-off flush landed is recor
       createdAt: "2026-10-15T09:00:00.000Z",
     }]);
     assertEquals(retired, ["t-offline out 3->5"]);
+  });
+});
+
+Deno.test("recoverCommitOutbox: data queued under a create refused by an earlier recovery is kept, never sent (swamp-club#6580)", async () => {
+  await withFixture(async ({ store, outbox, chunkStore, prepare }) => {
+    const { identity } = modelPartition();
+    if (identity.kind !== "model") throw new Error("not a model partition");
+    const create = await autoCreate("test", { inline: btoa("name: ops\n") }, {
+      id: identity.id,
+    });
+    await prepare(create, { unitId: "earlier" });
+    await outbox.markState(
+      [outboxKeyOf(create)],
+      "rejected",
+      "name is taken",
+      "name-taken",
+    );
+    const data = prepared(1, [await savePut("a", 1)], "t-data");
+    await prepare(data);
+    await outbox.markState([outboxKeyOf(data)], "offline");
+    const sent: string[] = [];
+    const port: Partial<OfflineFlushPort> = {
+      head: () => Promise.resolve(0),
+      partitionCommits: () => Promise.resolve([]),
+      send: (commit) => {
+        sent.push(commit.txnId);
+        return Promise.reject(new Error("sent"));
+      },
+      mark: (keys, state, reason, code) =>
+        outbox.markState(keys, state, reason, code),
+    };
+    await store.raiseWriterFence(2);
+    await outbox.recordFence(2);
+    await recoverCommitOutbox(
+      {
+        outbox,
+        commitStore: store,
+        chunkStore,
+        offline: port as OfflineFlushPort,
+      },
+      {
+        fence: 2,
+        writer: RECOVERER,
+        writerAlive: () => false,
+        clock: () => NOW,
+      },
+    );
+    assertEquals(sent, []);
+    const { entries } = await outbox.entries();
+    assertEquals(
+      entries.map((entry) => [entry.commit.txnId, entry.state]).sort(),
+      [[create.txnId, "rejected"], ["t-data", "rejected"]].sort(),
+    );
   });
 });
 

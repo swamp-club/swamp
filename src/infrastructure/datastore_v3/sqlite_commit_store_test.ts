@@ -3597,11 +3597,17 @@ Deno.test("SqliteCommitStore.baseDefinitionRecords: gives what a compaction fold
       }),
     ], { partition, txnId: "definition" }));
     await store.append(modelCommit(1, [await savePut("a", 1)]));
-    assertEquals(store.baseDefinitionRecords(""), []);
+    const read = () => store.baseDefinitionRecords("", [partition.toString()]);
+    assertEquals(read(), []);
     await store.compactHistory(Number.MAX_SAFE_INTEGER);
     assertEquals(
-      store.baseDefinitionRecords("").map((row) => ({ ...row })),
-      [{ partition: partition.toString(), key: key.toString(), inline }],
+      read().map((row) => ({ ...row })),
+      [{
+        partition: partition.toString(),
+        key: key.toString(),
+        inline,
+        blob: null,
+      }],
     );
   });
 });
@@ -3645,8 +3651,13 @@ Deno.test("SqliteCommitStore.definitionOpsAfter: gives each op past the seq aske
       kind: "put",
       key: file(byId).toString(),
       inline: btoa(`name: ${byId}`),
+      blob: null,
     };
-    const at = { partition: partition(named).toString(), inline: null };
+    const at = {
+      partition: partition(named).toString(),
+      inline: null,
+      blob: null,
+    };
     const key = file("b").toString();
     assertEquals(read(), [
       { ...at, seq: 2, kind: "put", key },

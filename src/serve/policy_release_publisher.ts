@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { findOrCreateRecord } from "../domain/definitions/find_or_create_record.ts";
 import type { PolicyRelease } from "../domain/access/policy_release.ts";
 import {
   POLICY_RELEASE_DATA_NAME,
@@ -210,27 +211,31 @@ export function createPolicyReleaseWriter(
         },
         pushWhen: "completed",
       }, async () => {
-        const existing = await repoContext.definitionRepo.findByName(
-          POLICY_RELEASE_MODEL_TYPE,
-          POLICY_RELEASE_DEFINITION_NAME,
+        const autoDefRepo = new YamlDefinitionRepository(
+          repoDir,
+          repoContext.eventBus,
+          repoContext.autoDefinitionsDir,
+          false,
+          repoContext.markDirty,
         );
-        if (!existing) {
-          await new YamlDefinitionRepository(
-            repoDir,
-            repoContext.eventBus,
-            repoContext.autoDefinitionsDir,
-            false,
-            repoContext.markDirty,
-          ).save(
-            POLICY_RELEASE_MODEL_TYPE,
+        await findOrCreateRecord({
+          find: () =>
+            repoContext.definitionRepo.findByName(
+              POLICY_RELEASE_MODEL_TYPE,
+              POLICY_RELEASE_DEFINITION_NAME,
+            ),
+          create: () =>
             Definition.create({
               id: POLICY_RELEASE_ID,
               type: POLICY_RELEASE_MODEL_TYPE.normalized,
               name: POLICY_RELEASE_DEFINITION_NAME,
               typeVersion: policyReleaseModel.version,
             }),
-          );
-        }
+          save: (created) =>
+            autoDefRepo.save(POLICY_RELEASE_MODEL_TYPE, created, {
+              orStage: true,
+            }),
+        });
         const { writeResource } = createResourceWriter(
           repoContext.unifiedDataRepo,
           POLICY_RELEASE_MODEL_TYPE,

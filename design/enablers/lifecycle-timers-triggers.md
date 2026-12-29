@@ -171,8 +171,8 @@ With no type declaring timers, a rebuild lists and reads nothing.
 A type's behaviors are its definitions under `models/` and its
 auto-definitions, the ones running a method by type creates
 (`findAllIncludingAuto`, `src/infrastructure/persistence/yaml_definition_repository.ts`).
-A definition under `models/` shadows an auto-definition with its name or id, as
-every lookup does, and of auto-definitions sharing an id the one `findById`
+A definition under `models/` shadows an auto-definition with its id, or one an
+older swamp left under its name (swamp-club#6580), as every lookup does, and of auto-definitions sharing an id the one `findById`
 reads is listed, so the index and the firing see the same definition. The
 trigger service watches the same set. `behavior search` still lists only
 `models/` (swamp-club#6152).

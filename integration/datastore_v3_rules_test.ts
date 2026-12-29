@@ -299,6 +299,9 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // checkout-local state read-only and chunk stats, never commits.db.
   "src/cli/commands/doctor_datastores.ts -> src/infrastructure/datastore_v3/v3_content_inspection.ts",
   "src/serve/handlers/admin_handlers.ts -> src/infrastructure/datastore_v3/v3_content_inspection.ts",
+  // swamp-club#6580: and the names two behaviors hold, read-only.
+  "src/cli/commands/doctor_datastores.ts -> src/infrastructure/datastore_v3/definition_name_inspection.ts",
+  "src/serve/handlers/admin_handlers.ts -> src/infrastructure/datastore_v3/definition_name_inspection.ts",
   "src/serve/handlers/admin_handlers.ts -> src/infrastructure/datastore_v3/v3_datastore.ts",
   // `doctor datastores` reads what a second rename left behind, CLI and
   // serve: the checkout's own read model state, read-only
@@ -474,6 +477,7 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // that trust on a v3 datastore.
   "src/cli/commands/serve.ts -> src/infrastructure/datastore_v3/trusted_evaluations.ts",
   "src/infrastructure/persistence/repository_factory.ts -> src/infrastructure/datastore_v3/trusted_evaluations.ts",
+  "src/serve/forwarded_content_authorization.ts -> src/domain/datastore_v3/blob_ref.ts",
   "src/serve/forwarded_content_authorization.ts -> src/domain/datastore_v3/chunk_store.ts",
   "src/serve/forwarded_content_authorization.ts -> src/domain/datastore_v3/commit_authorization.ts",
   "src/serve/forwarded_content_authorization.ts -> src/domain/datastore_v3/content_bindings.ts",
@@ -665,12 +669,12 @@ const PINNED_V3_CHECKPOINTS: readonly string[] = [
   "src/infrastructure/datastore_v3/base_files_owner_index.ts:40",
   // A restored temp file, never replicated, checkpointed so it holds the whole
   // database before an install renames it into place.
-  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:5099",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:5178",
   // Off on every open connection before this node's sidecar starts on a copy
   // a serve follower opened with the default.
-  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:5367",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:5446",
   // Auto-checkpoint off on a copy Litestream replicates (swamp-club#3935).
-  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:5402",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:5481",
 ];
 
 Deno.test("datastore v3: no v3 code forces or tunes a WAL checkpoint", async () => {
@@ -1278,6 +1282,9 @@ const PINNED_V3_DATASTORE_FOR_CALLERS: readonly string[] = [
   // Called with a repository context open, which made the copy current.
   "src/cli/last_evaluated_trust.ts",
   "src/serve/handlers/admin_handlers.ts",
+  // swamp-club#6580: after doctor opened a repository context, or serve
+  // caught its read model up.
+  "src/infrastructure/datastore_v3/definition_name_inspection.ts",
   // Under the seed's writer hold, which ensureV3CopyCurrent made current.
   "src/infrastructure/datastore_v3/migration/v3_bucket_seed.ts",
 ];

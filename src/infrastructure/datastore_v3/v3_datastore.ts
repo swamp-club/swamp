@@ -217,6 +217,7 @@ import {
   PartitionsRefusedError,
   type TypedChange,
 } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
+import { isNameRefusal } from "../../domain/definitions/definition_name_taken.ts";
 import { readPriorFile } from "../persistence/config_staging.ts";
 import { recoverySince } from "./interrupted_writer_recovery.ts";
 import { intentKindsOfOps } from "./command_landed.ts";
@@ -237,6 +238,7 @@ import {
 import {
   type DefinitionNames,
   definitionNamesOf,
+  namesInChanges,
 } from "./definition_name_claim.ts";
 import { localProcess } from "./process_identity.ts";
 import { getSwampLogger } from "../logging/logger.ts";
@@ -1451,12 +1453,18 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         .debug`Could not read what serve said of run initiators: ${readError}`;
     }
   }
-  const definitionNames = definitionNamesOf(
-    resolve(datastorePath),
+  const definitionNames = definitionNamesOf({
+    datastorePath: resolve(datastorePath),
     namespace,
     commitStore,
     readModel,
-  );
+    readContent: async (blob, signal) =>
+      new Uint8Array(
+        await new Response(chunkStore.read(unitNamespace, blob, signal))
+          .arrayBuffer(),
+      ),
+    isCopy: serveClient !== undefined,
+  });
   const serveCatchUp = serveClient !== undefined && serveState !== undefined
     ? new ServeCatchUp({
       client: serveClient,
@@ -1483,9 +1491,11 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           }, { fence, writer, forwarded: true, signal });
         },
         rebuildReadModel: async (since, signal) => {
+          definitionNames.forget();
           await readModel.recover(namespace, { since, admits, signal });
         },
         repairPartition: async (repair, signal) => {
+          definitionNames.forget();
           if (repair.scope === undefined) {
             await readModel.recover(namespace, {
               since: repair.since,
@@ -3165,16 +3175,14 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
                 continue;
               }
               if (
-                refused && appendOptions?.claimsName !== undefined &&
-                serveCatchUp !== undefined
+                refused && isNameRefusal(error) && serveCatchUp !== undefined
               ) {
                 // the caller looks up what holds the name at serve
                 try {
                   await catchUpFromServe(lifetime.signal, "write");
-                  await definitionNames.catchUp(
-                    appendOptions.claimsName,
-                    lifetime.signal,
-                  );
+                  for (const name of namesInChanges(changes)) {
+                    await definitionNames.catchUp(name, lifetime.signal);
+                  }
                 } catch (catchUpError) {
                   // the refusal is what the user needs to see
                   logger

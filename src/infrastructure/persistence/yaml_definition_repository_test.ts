@@ -1376,6 +1376,32 @@ Deno.test("YamlDefinitionRepository.save: skips write when data is unchanged", a
   });
 });
 
+Deno.test("YamlDefinitionRepository.save: a rename repeated after it was cut off removes the old name's file, and an unchanged save alone never does (swamp-club#6580)", async () => {
+  await withTempDir(async (dir) => {
+    const old = createTestDefinition("cut-old");
+    const renamed = Definition.fromData({ ...old.toData(), name: "cut-new" });
+    await new YamlDefinitionRepository(dir).save(testType, old);
+    const typeDir = join(dir, "models", testType.toDirectoryPath());
+    const oldPath = join(typeDir, "cut-old.yaml");
+    const before = await Deno.readTextFile(oldPath);
+    await new YamlDefinitionRepository(dir).save(testType, renamed);
+    await Deno.writeTextFile(oldPath, before);
+
+    const names = async () =>
+      (await Array.fromAsync(Deno.readDir(typeDir))).map(({ name }) => name)
+        .sort();
+    const repo = new YamlDefinitionRepository(dir);
+    await repo.findByNameGlobal("cut-old");
+    await repo.save(testType, renamed);
+    assertEquals(await names(), ["cut-new.yaml", "cut-old.yaml"]);
+
+    await new YamlDefinitionRepository(dir).save(testType, renamed, {
+      renamedFrom: "cut-old",
+    });
+    assertEquals(await names(), ["cut-new.yaml"]);
+  });
+});
+
 Deno.test("YamlDefinitionRepository.save: writes when data has changed", async () => {
   await withTempDir(async (dir) => {
     const repo = new YamlDefinitionRepository(dir);

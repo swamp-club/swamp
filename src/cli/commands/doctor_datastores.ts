@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { inspectBehaviorNames } from "../../infrastructure/datastore_v3/definition_name_inspection.ts";
 import { DoctorDatastoresReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
@@ -458,6 +459,14 @@ async function createDoctorDatastoresDeps(
         // the datastore's lineage records only.
         checkV3KeptLineages: (config: DatastoreConfig) =>
           inspectV3KeptLineages({ repoDir, datastoreConfig: config }),
+        checkBehaviorNames: async (config: DatastoreConfig) => {
+          // opening makes the copy current
+          await requireInitializedRepoReadOnly({ repoDir, outputMode });
+          return await inspectBehaviorNames({
+            repoDir,
+            datastoreConfig: config,
+          });
+        },
         // the checkout's own copy only.
         checkV3ReplicaRestorable: (config: DatastoreConfig) =>
           inspectV3ReplicaRestorable({ repoDir, datastoreConfig: config }),

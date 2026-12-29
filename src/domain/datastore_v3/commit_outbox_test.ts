@@ -200,6 +200,48 @@ Deno.test("dropsAfterRefusal: a refused data entry takes its unit's run entries;
   assertEquals(dropsAfterRefusal(run, [other]), []);
 });
 
+Deno.test("dropsAfterRefusal: a create that did not land takes what is recorded under its id and the runs that name it, unless its partition has moved on (swamp-club#6580)", async () => {
+  const { identity } = modelPartition();
+  if (identity.kind !== "model") throw new Error("not a model partition");
+  const create = async (id: string) => {
+    const made = await entry(1, { unitId: "create" });
+    return {
+      ...made,
+      commit: Commit.create({
+        seq: 1,
+        partition: partitionOf({ kind: "definition", id }),
+        namespace: "",
+        txnId: "create",
+        writer: DEAD,
+        fence: 5,
+        at: new Date(NOW).toISOString(),
+        ops: [
+          await putOp({
+            intent: createIntent({
+              kind: "auto-definition.save",
+              autoDefinition: { id },
+            }),
+            key: RecordKey.create("auto-definitions/test/a.yaml"),
+            inline: btoa("name: a"),
+          }),
+        ],
+      }),
+    };
+  };
+  const data = await entry(2, { unitId: "work" });
+  const run = await entry(3, { run: true, unitId: "work" });
+  const elsewhere = await entry(4, { run: true, unitId: "other" });
+  const rest = [data, run, elsewhere];
+  const own = await create(identity.id);
+  assertEquals(dropsAfterRefusal(own, rest, "refused"), [data, run]);
+  assertEquals(dropsAfterRefusal(own, rest), [data, run]);
+  assertEquals(dropsAfterRefusal(own, rest, "head-moved"), []);
+  assertEquals(
+    dropsAfterRefusal(await create(crypto.randomUUID()), rest, "refused"),
+    [],
+  );
+});
+
 Deno.test("sweepMayOverlap: only a quiet, unmoved epoch skips the check", () => {
   const quiet = { epoch: 2, active: false };
   assert(!sweepMayOverlap(quiet, quiet));

@@ -18,7 +18,14 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import type { Commit } from "../../domain/datastore_v3/commit.ts";
+import { Commit } from "../../domain/datastore_v3/commit.ts";
+import { createIntent } from "../../domain/datastore_v3/intent.ts";
+import { putOp } from "../../domain/datastore_v3/op.ts";
+import {
+  type PartitionKey,
+  partitionOf,
+} from "../../domain/datastore_v3/partition_key.ts";
+import { RecordKey } from "../../domain/datastore_v3/record_key.ts";
 import {
   COMPACTED_TXN_RETENTION_MS,
   type OutboxEntry,
@@ -33,6 +40,7 @@ import {
   fixtureCommit,
   FixtureHistory,
   metadata,
+  modelPartition,
   saveOps,
   toOps,
 } from "../../domain/datastore_v3/offline_rebase_test_helpers.ts";
@@ -45,6 +53,7 @@ import type { Op } from "../../domain/datastore_v3/op.ts";
 import { CommitNotTriedError } from "./commit_log_unit_of_work.ts";
 import { configure, type LogRecord } from "@logtape/logtape";
 import { initializeLogging } from "../logging/logger.ts";
+import { runPartition, runPut } from "./commit_log_test_helpers.ts";
 import {
   flushOfflineEntries,
   latestAtEndOf,
@@ -114,8 +123,11 @@ class FakePort implements OfflineFlushPort {
   catchUpPartition(): Promise<void> {
     return Promise.resolve();
   }
-  partitionState(): Promise<Partition> {
+  partitionState(_namespace: string, key: PartitionKey): Promise<Partition> {
     const partition = this.history.partition;
+    if (key.toString() !== partition.key.toString()) {
+      return Promise.resolve(Partition.empty(key));
+    }
     return Promise.resolve(
       Partition.restore(partition.key, partition.snapshot(), () => false),
     );
@@ -1371,4 +1383,126 @@ Deno.test("flushOfflineEntries: an entry sent without an answer past serve's txn
   assertEquals([report.landed, report.rejected], [1, 0]);
   assertEquals(port.sends, []);
   assertEquals(port.retired, ["old out 1->2"]);
+});
+
+Deno.test("flushOfflineEntries: a run that created a behavior and wrote no data is not recorded before the create lands (swamp-club#6580)", async () => {
+  const create = await createEntry(1, "create", behaviorId());
+  const run = {
+    ...await offlineEntry(2, "run", 1),
+    unitId: create.unitId,
+    commit: Commit.create({
+      seq: 1,
+      partition: runPartition(),
+      namespace: "",
+      txnId: "run",
+      writer: WRITER,
+      at: "2026-10-30T10:00:00.000Z",
+      ops: [await runPut("succeeded")],
+    }),
+  };
+  const refused = new FakePort();
+  refused.answers = [
+    new ServeCommitRefusedError("bad", "content-refused", 0, "name is taken"),
+  ];
+  assertEquals((await flush(refused, [create, run])).rejected, 2);
+  assertEquals(refused.sends, ["create lease=none"]);
+
+  const waits = new FakePort();
+  const report = await flushOfflineEntries(waits, [run], {
+    writer: WRITER,
+    fence: 1,
+    clock: () => new Date(NOW),
+    held: [{ ...create, state: "quarantined" }],
+  });
+  assertEquals(report.waiting, 1);
+  assertEquals(waits.sends, []);
+});
+
+function behaviorId(): string {
+  const { identity } = modelPartition();
+  if (identity.kind !== "model") throw new Error("not a model partition");
+  return identity.id;
+}
+
+async function createEntry(sequence: number, txnId: string, id: string) {
+  const entry = await offlineEntry(sequence, txnId, 1);
+  return {
+    ...entry,
+    commit: Commit.create({
+      seq: 1,
+      partition: partitionOf({ kind: "definition", id }),
+      namespace: "",
+      txnId,
+      writer: WRITER,
+      at: "2026-10-30T10:00:00.000Z",
+      ops: [
+        await putOp({
+          intent: createIntent({
+            kind: "auto-definition.save",
+            autoDefinition: { id },
+          }),
+          key: RecordKey.create("auto-definitions/a/probe.yaml"),
+          inline: btoa(`id: ${id}\nname: probe\n`),
+        }),
+      ],
+    }),
+  };
+}
+
+Deno.test("flushOfflineEntries: data recorded under a behavior whose create serve refused is kept, never sent (swamp-club#6580)", async () => {
+  const id = behaviorId();
+  const port = new FakePort();
+  port.answers = [
+    new ServeCommitRefusedError("bad", "content-refused", 0, "name is taken"),
+  ];
+  const report = await flush(port, [
+    await createEntry(1, "create", id),
+    await offlineEntry(2, "data", 1),
+  ]);
+  assertEquals(report.rejected, 2);
+  assertEquals(port.sends, ["create lease=none"]);
+  assertEquals(port.marks, ["create rejected", "data rejected"]);
+  assertEquals(port.markCodes.at(-1), "data create-refused");
+});
+
+Deno.test("flushOfflineEntries: a create refused by an earlier flush still holds the data queued under it since (swamp-club#6580)", async () => {
+  const id = behaviorId();
+  const port = new FakePort();
+  const report = await flushOfflineEntries(port, [
+    await offlineEntry(2, "data", 1),
+  ], {
+    writer: WRITER,
+    fence: 1,
+    clock: () => new Date(NOW),
+    held: [{
+      ...await createEntry(1, "create", id),
+      state: "rejected",
+      stateReason: "name is taken",
+    }],
+  });
+  assertEquals(report.rejected, 1);
+  assertEquals(port.sends, []);
+  assertEquals(port.markCodes, ["data create-refused"]);
+});
+
+Deno.test("flushOfflineEntries: data under a create an admin has yet to accept waits, never sent and never rejected (swamp-club#6580)", async () => {
+  const port = new FakePort();
+  const report = await flushOfflineEntries(port, [
+    await offlineEntry(2, "data", 1),
+  ], {
+    writer: WRITER,
+    fence: 1,
+    clock: () => new Date(NOW),
+    held: [{
+      ...await createEntry(1, "create", behaviorId()),
+      state: "quarantined",
+      stateReason: "Not authorized",
+    }],
+  });
+  assertEquals(report.waiting, 1);
+  assertEquals(report.waitingWrites.map((w) => w.reason), [
+    "create-not-landed",
+  ]);
+  assertEquals(port.sends, []);
+  assertEquals(port.marks, []);
 });

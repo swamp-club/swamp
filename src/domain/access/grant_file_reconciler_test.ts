@@ -34,6 +34,7 @@ import type { UnifiedDataRepository } from "../data/repositories.ts";
 import type { DefinitionRepository } from "../definitions/repositories.ts";
 import { GRANT_MODEL_TYPE } from "../models/access/grant_model.ts";
 import type { ModelType } from "../models/model_type.ts";
+import { DefinitionNameTakenError } from "../definitions/definition_name_taken.ts";
 
 await initializeLogging({});
 
@@ -119,6 +120,22 @@ Deno.test("reconcileAllFileGrants: creates grants for new entries", async () => 
   assertEquals(grant.subject, { kind: "idp-group", name: "platform-eng" });
   assertEquals(grant.source, "file:platform-team.yaml");
   assertEquals(grant.state, "active");
+});
+
+Deno.test("reconcileAllFileGrants: a grant whose name another behavior has is left for the next reload, and the others are created (swamp-club#6580)", async () => {
+  const store = createMockStore();
+  const { ensureDefinition } = store;
+  let asked = 0;
+  store.ensureDefinition = (name) =>
+    asked++ === 0
+      ? Promise.reject(new DefinitionNameTakenError(name))
+      : ensureDefinition(name);
+  const files = new Map([["team.yaml", [entry1, entry2]]]);
+  const first = await reconcileAllFileGrants(files, store);
+  assertEquals([first.totalCreated, store.written.size], [1, 1]);
+  const second = await reconcileAllFileGrants(files, store);
+  assertEquals([second.totalCreated, second.totalUnchanged], [1, 1]);
+  assertEquals(store.written.size, 2);
 });
 
 Deno.test("reconcileAllFileGrants: leaves unchanged grants untouched", async () => {

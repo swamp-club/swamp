@@ -30,7 +30,11 @@ import {
 import { SOLO_NAMESPACE } from "../../domain/data/namespace.ts";
 import type { Namespace } from "../../domain/data/namespace.ts";
 import type { BlobRef } from "../../domain/datastore_v3/blob_ref.ts";
-import type { ChunkStore } from "../../domain/datastore_v3/chunk_store.ts";
+import {
+  ChunkIntegrityError,
+  ChunkMissingError,
+  type ChunkStore,
+} from "../../domain/datastore_v3/chunk_store.ts";
 import { Commit, type CommitWriter } from "../../domain/datastore_v3/commit.ts";
 import {
   type CommitOutbox,
@@ -55,10 +59,7 @@ import {
 import { localProcess } from "./process_identity.ts";
 import { ServeCommitRefusedError } from "./serve_upstream_errors.ts";
 import { carryOfLanded } from "../../domain/datastore_v3/offline_rebase.ts";
-import {
-  autoDefinitionIn,
-  type DefinitionNames,
-} from "./definition_name_claim.ts";
+import type { DefinitionNames } from "./definition_name_claim.ts";
 import { flushOfflineEntries, type OfflineFlushPort } from "./offline_flush.ts";
 import type { SqliteCommitStore } from "./sqlite_commit_store.ts";
 
@@ -283,6 +284,7 @@ export async function recoverCommitOutbox(
 
   let remaining = [...plan.sends];
   let deferred = 0;
+  let unreadable = 0;
   // Partitions an entry was left in: later entries of one wait with it, as
   // they were prepared after it.
   const deferredPartitions = new Set<string>();
@@ -330,7 +332,11 @@ export async function recoverCommitOutbox(
         [entry, ...withIt].map((left) => outboxKeyOf(left.commit)),
         options.fence,
       );
-      deferred += 1 + withIt.length;
+      if (outcome.unreadable !== undefined) {
+        unreadable += 1 + withIt.length;
+        logger
+          .warn`A behavior a swamp process prepared before it ended was not saved: its stored content is damaged, so its name cannot be checked. It is kept in this checkout's outbox: ${outcome.unreadable}`;
+      } else deferred += 1 + withIt.length;
       continue;
     }
     if (outcome.kind !== "dropped") {
@@ -340,7 +346,7 @@ export async function recoverCommitOutbox(
       continue;
     }
     await drop(entry, outcome.reason, outcome.detail);
-    const withIt = dropsAfterRefusal(entry, remaining);
+    const withIt = dropsAfterRefusal(entry, remaining, outcome.reason);
     remaining = remaining.filter((other) => !withIt.includes(other));
     for (const other of withIt) await drop(other, "unit-dropped");
   }
@@ -352,6 +358,7 @@ export async function recoverCommitOutbox(
       fence: options.fence,
       clock,
       signal,
+      held: plan.held,
     });
   }
   await outbox.raiseFloor(options.fence);
@@ -375,7 +382,7 @@ export async function recoverCommitOutbox(
     landed,
     settled,
     accepted,
-    skipped: plan.skipped.length + deferred + plan.held.length,
+    skipped: plan.skipped.length + deferred + unreadable + plan.held.length,
     drops,
   };
 }
@@ -405,7 +412,7 @@ export async function requeueRetryableRejections(
 
 type EntryOutcome =
   | { readonly kind: "landed" | "settled" }
-  | { readonly kind: "deferred" }
+  | { readonly kind: "deferred"; readonly unreadable?: string }
   | {
     readonly kind: "rejected";
     readonly reason: string;
@@ -417,18 +424,27 @@ type EntryOutcome =
     readonly detail?: string;
   };
 
-/** a create's name check and its landing hold the name, as a new create's do */
+/** a name check and the landing hold the name, as a new commit's do */
 async function recoverNamed(
   ...args: Parameters<typeof recoverEntry>
 ): Promise<EntryOutcome> {
-  const [{ definitionNames }, { base, commit }] = args;
-  const creates = base.seq === 0 ? autoDefinitionIn(commit) : undefined;
-  return creates === undefined || definitionNames === undefined
-    ? await recoverEntry(...args)
-    : await definitionNames.exclusively(
-      creates.name,
-      () => recoverEntry(...args),
-    );
+  const [{ definitionNames }, { commit }, options, , signal] = args;
+  // serve judges what it is sent, at its own head
+  if (definitionNames === undefined || options.forwarded === true) {
+    return await recoverEntry(...args);
+  }
+  let names: readonly string[] = [];
+  try {
+    names = await definitionNames.namesIn(commit.partition, commit.ops, signal);
+  } catch (error) {
+    // never landed unchecked: the entry stays until its content can be read
+    if (error instanceof ChunkIntegrityError) {
+      return { kind: "deferred", unreadable: error.message };
+    }
+    // its content is gone, for which the entry is dropped below
+    if (!(error instanceof ChunkMissingError)) throw error;
+  }
+  return await definitionNames.exclusively(names, () => recoverEntry(...args));
 }
 
 async function recoverEntry(
@@ -463,25 +479,6 @@ async function recoverEntry(
       ...(options.forwarded === true ? { detail: FORWARDED_HEAD_MOVED } : {}),
     };
   }
-  // its writer died before it landed, and another checkout may have created the
-  // name since; a partition's first commit is the only one that creates
-  const creates = head.seq === 0 ? autoDefinitionIn(commit) : undefined;
-  if (
-    creates !== undefined &&
-    await target.definitionNames?.isTaken(
-        creates.name,
-        commit.partition,
-        creates.key,
-        signal,
-      ) ===
-      true
-  ) {
-    return {
-      kind: "dropped",
-      reason: "refused",
-      detail: `another definition already has the name ${creates.name}`,
-    };
-  }
   // its content cannot be stored again, so a commit naming a missing chunk
   // never lands; the outbox kept its chunks from sweeps, so this is damage; on
   // sized storage a torn chunk counts as missing
@@ -491,6 +488,22 @@ async function recoverEntry(
       kind: "dropped",
       reason: "missing-chunk",
       detail: `chunk ${missing[0]} is missing or damaged`,
+    };
+  }
+  // its writer died before it landed, and another checkout may have taken a name
+  // it gives a definition since
+  const taken = options.forwarded === true
+    ? undefined
+    : await target.definitionNames?.taken(
+      commit.partition,
+      commit.ops,
+      signal,
+    );
+  if (taken !== undefined) {
+    return {
+      kind: "dropped",
+      reason: "refused",
+      detail: `another definition already has the name ${taken.name}`,
     };
   }
   // chunk barrier: an older swamp may have prepared entries with chunk renames

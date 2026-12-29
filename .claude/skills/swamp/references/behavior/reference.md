@@ -329,6 +329,18 @@ A stdin update whose `name` differs from the behavior being edited is refused.
 Add `--allow-rename` to rename on purpose; a name another behavior holds is
 refused either way.
 
+**One name, one behavior (datastore format 3).** A name is taken by any live
+behavior, including one that running a method by type created, so a behavior
+file cannot take such a name for itself. To take one over:
+
+- Same type: set the holder's `id` in your file. It keeps its data.
+- Another type: rename one of them, or free the name with
+  `swamp behavior delete <id>`, which also deletes that behavior's data.
+
+`swamp doctor datastores` lists names that two behaviors already share, renames
+that were cut off, and `models/` files left out for a held name, each with its
+fix.
+
 ## Delete a Behavior
 
 Delete a behavior and all related artifacts (data, outputs, logs).

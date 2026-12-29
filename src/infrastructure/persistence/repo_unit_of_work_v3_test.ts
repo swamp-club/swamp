@@ -38,8 +38,8 @@ import {
 } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
 import { DefinitionNameTakenError } from "../../domain/definitions/definition_name_taken.ts";
 import {
+  commitClaim,
   commitCreated,
-  commitNowOrStage,
   currentUnitOfWork,
   runInUnitOfWork,
 } from "./unit_of_work_scope.ts";
@@ -194,60 +194,67 @@ Deno.test("createRepositoryContext: a v3 context gets a hook of its own, marked 
   }
 });
 
-async function commitNowThrough(
+async function claimThrough(
   append: (() => Promise<OpenUnitAppend>) | undefined,
-): Promise<{ appended: number; staged: number }> {
+  orStage: boolean,
+): Promise<{ committed: boolean; staged: number }> {
   const { markDirty, uow, batches } = typedRecordingUnitOfWork();
-  const appended: (readonly TypedChange[])[] = [];
   bindCommitLogEngine(markDirty, {
     ...fakeEngine(),
-    ...(append === undefined ? {} : {
-      appendToOpenUnit: (changes: readonly TypedChange[]) => {
-        appended.push(changes);
-        return append();
-      },
-    }),
+    ...(append === undefined ? {} : { appendToOpenUnit: append }),
   });
-  const change = new AutoDefinitionChanges(crypto.randomUUID()).write(
-    recordKeyOf(["auto-definitions", "test", "a.yaml"]),
-    new Uint8Array([1]),
+  const committed = await runInUnitOfWork(
+    uow,
+    () => commitClaim(markDirty, "a", [newDefinition()], orStage),
   );
-  await runInUnitOfWork(uow, () => commitNowOrStage(markDirty, [change]));
-  for (const batch of [...appended, ...batches]) assertEquals(batch, [change]);
-  return { appended: appended.length, staged: batches.length };
+  return { committed, staged: batches.length };
 }
 
 for (const outcome of ["committed", "queued", "excluded"] as const) {
-  Deno.test(`commitNowOrStage: an append that comes back ${outcome} is never staged as well`, async () => {
+  Deno.test(`commitClaim: a new name that comes back ${outcome} is not left for the unit`, async () => {
     assertEquals(
-      await commitNowThrough(() => Promise.resolve(outcome)),
-      { appended: 1, staged: 0 },
+      await claimThrough(() => Promise.resolve(outcome), false),
+      { committed: true, staged: 0 },
     );
   });
 }
 
-for (const outcome of ["no-unit", "unsupported"] as const) {
-  Deno.test(`commitNowOrStage: an append that comes back ${outcome} is staged`, async () => {
+for (
+  const [what, append] of [
+    ["finds no unit", () => Promise.resolve("no-unit" as const)],
+    ["is not supported", () => Promise.resolve("unsupported" as const)],
+    ["fails", () => Promise.reject(new Error("unreachable"))],
+    ["has no engine to take it", undefined],
+  ] as const
+) {
+  Deno.test(`commitClaim: a commit that ${what} throws, or leaves the change for the unit when asked to`, async () => {
+    await assertRejects(() => claimThrough(append, false), Error);
     assertEquals(
-      await commitNowThrough(() => Promise.resolve(outcome)),
-      { appended: 1, staged: 1 },
+      await claimThrough(append, true),
+      { committed: false, staged: 0 },
     );
   });
 }
 
-Deno.test("commitNowOrStage: an append that fails is staged and does not throw", async () => {
-  assertEquals(
-    await commitNowThrough(() => Promise.reject(new Error("unreachable"))),
-    { appended: 1, staged: 1 },
+Deno.test("commitClaim: a taken name throws even when other failures are left for the unit", async () => {
+  await assertRejects(
+    () =>
+      claimThrough(
+        () =>
+          Promise.reject(
+            new AppendUnrecordedError(
+              Object.assign(new Error("taken"), { reason: "name-taken" }),
+              true,
+            ),
+          ),
+        true,
+      ),
+    DefinitionNameTakenError,
   );
 });
 
-Deno.test("commitNowOrStage: an engine that takes no direct append gets the change staged", async () => {
-  assertEquals(await commitNowThrough(undefined), { appended: 0, staged: 1 });
-});
-
-Deno.test("commitNowOrStage: a context with no hook does nothing", async () => {
-  await commitNowOrStage(undefined, []);
+Deno.test("commitClaim: a repository with no hook leaves its change for the open unit", async () => {
+  assertEquals(await commitClaim(undefined, "a", [], false), false);
 });
 
 for (
@@ -259,12 +266,10 @@ for (
 ) {
   Deno.test(`commitCreated: a create refused as ${reason} throws and is never staged`, async () => {
     const { markDirty, uow, batches } = typedRecordingUnitOfWork();
-    const claimed: unknown[] = [];
     const refusal = Object.assign(new Error(`refused: ${reason}`), { reason });
     bindCommitLogEngine(markDirty, {
       ...fakeEngine(),
-      appendToOpenUnit: (_changes, options) => {
-        claimed.push(options?.claimsName);
+      appendToOpenUnit: () => {
         return Promise.reject(new AppendUnrecordedError(refusal, true));
       },
     });
@@ -277,7 +282,6 @@ for (
       thrown,
     );
     if (thrown === Error) assertEquals(error, refusal);
-    assertEquals(claimed, ["a"]);
     assertEquals(batches, []);
   });
 }
@@ -321,8 +325,8 @@ Deno.test("commitCreated: commits through the v3 unit around an unbound one, as 
   const through: unknown[] = [];
   bindCommitLogEngine(markDirty, {
     ...fakeEngine(),
-    appendToOpenUnit: (_changes, options) => {
-      through.push([currentUnitOfWork() === uow, options?.claimsName]);
+    appendToOpenUnit: () => {
+      through.push(currentUnitOfWork() === uow);
       return Promise.resolve("committed");
     },
   });
@@ -331,7 +335,7 @@ Deno.test("commitCreated: commits through the v3 unit around an unbound one, as 
       createLegacyUnitOfWork(undefined, { flush: undefined }),
       () => commitCreated(markDirty, "a", [newDefinition()]),
     ));
-  assertEquals(through, [[true, "a"]]);
+  assertEquals(through, [true]);
   assertEquals(batches, []);
 });
 

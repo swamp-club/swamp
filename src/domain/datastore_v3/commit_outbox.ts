@@ -303,13 +303,28 @@ export function planOutboxRecovery(
   };
 }
 
+/**
+ * what goes with an entry that did not land: its unit's run entries, and when
+ * it created a behavior, what is recorded under that id and the run entries
+ * that name it. A partition that moved on has the behavior, so its data stays
+ */
 export function dropsAfterRefusal(
   dropped: OutboxEntry,
   remaining: readonly OutboxEntry[],
+  reason?: OutboxDropReason,
 ): OutboxEntry[] {
   if (isRunEntry(dropped)) return [];
+  const { identity } = dropped.commit.partition;
+  const under = identity.kind !== "definition" || dropped.base.seq !== 0 ||
+      reason === "head-moved"
+    ? []
+    : remaining.filter(({ commit: { partition } }) =>
+      partition.identity.kind === "model" &&
+      partition.identity.id === identity.id
+    );
+  const units = new Set([dropped, ...under].map((entry) => entry.unitId));
   return remaining.filter((entry) =>
-    isRunEntry(entry) && entry.unitId === dropped.unitId
+    under.includes(entry) || (isRunEntry(entry) && units.has(entry.unitId))
   );
 }
 

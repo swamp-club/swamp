@@ -371,6 +371,7 @@ import {
 import { assertV3CheckoutJoinable } from "../infrastructure/datastore_v3/v3_checkout_join.ts";
 import {
   adoptV3Config,
+  heldNamesChanged,
   planV3ConfigAdoption,
 } from "../infrastructure/datastore_v3/v3_config_adoption.ts";
 import {
@@ -1409,6 +1410,12 @@ async function adoptManagedConfigOnV3(
     ) {
       logger
         .warn`${plan.skipped.length} existing config file(s) were not committed. Run 'swamp datastore config migrate' to list them and why`;
+    }
+    if (await heldNamesChanged(repoDir, plan.skipped)) {
+      const names = plan.skipped.filter(({ reason }) => reason === "name-held")
+        .map(({ name }) => name).join(", ");
+      logger
+        .warn`Behavior file(s) in this repo were not committed, because another behavior already has the name: ${names}. The name runs that other behavior. Run 'swamp datastore config migrate' to see each file and how to take its name over`;
     }
   } catch (error) {
     // Adoption is the context's own errand: whatever stops it, the command

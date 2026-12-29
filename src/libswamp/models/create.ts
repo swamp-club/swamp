@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DefinitionNameTakenError } from "../../domain/definitions/definition_name_taken.ts";
 import {
   Definition,
   definitionNameViolation,
@@ -238,16 +239,14 @@ export async function* modelCreate(
           return;
         }
 
-        const exists = await deps.findByNameGlobal(input.name);
-        if (exists) {
-          yield {
-            kind: "error",
-            error: wordedSwampError(
-              "already_exists",
-              wordedText((w) => `${w.Noun} already exists: ${input.name}`),
-              { entityType: "Model", name: input.name },
-            ),
-          };
+        const alreadyExists = () =>
+          wordedSwampError(
+            "already_exists",
+            wordedText((w) => `${w.Noun} already exists: ${input.name}`),
+            { entityType: "Model", name: input.name },
+          );
+        if (await deps.findByNameGlobal(input.name)) {
+          yield { kind: "error", error: alreadyExists() };
           return;
         }
 
@@ -358,13 +357,21 @@ export async function* modelCreate(
           ]
           : [];
 
-        const definition = await deps.createAndSave(
-          modelType,
-          input.name,
-          modelDef?.version,
-          globalArguments,
-          input.tags,
-        );
+        let definition: Definition;
+        try {
+          definition = await deps.createAndSave(
+            modelType,
+            input.name,
+            modelDef?.version,
+            globalArguments,
+            input.tags,
+          );
+        } catch (error) {
+          // another checkout committed the name since the lookup above
+          if (!(error instanceof DefinitionNameTakenError)) throw error;
+          yield { kind: "error", error: alreadyExists() };
+          return;
+        }
 
         ctx.logger.debug`Created definition with ID: ${definition.id}`;
 

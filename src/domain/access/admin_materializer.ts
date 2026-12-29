@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { findOrCreateRecord } from "../definitions/find_or_create_record.ts";
+import { DefinitionNameTakenError } from "../definitions/definition_name_taken.ts";
 import { getLogger } from "@logtape/logtape";
 import { ensureDir } from "@std/fs";
 import { join } from "@std/path";
@@ -142,20 +144,21 @@ export function createAdminGrantStore(
     },
 
     async ensureDefinition(instanceName: string) {
-      let def = await readRepo.findByName(
-        GRANT_MODEL_TYPE,
-        instanceName,
-      );
-      if (!def) {
-        def = Definition.create({
-          type: GRANT_MODEL_TYPE.normalized,
-          name: instanceName,
-          typeVersion: grantModel.version,
-        });
-        await writeRepo.save(GRANT_MODEL_TYPE, def);
-        onDefinitionSaved?.(writeRepo.getPath(GRANT_MODEL_TYPE, def.id));
+      const { definition: { id }, created } = await findOrCreateRecord({
+        find: () => readRepo.findByName(GRANT_MODEL_TYPE, instanceName),
+        create: () =>
+          Definition.create({
+            type: GRANT_MODEL_TYPE.normalized,
+            name: instanceName,
+            typeVersion: grantModel.version,
+          }),
+        save: (definition) =>
+          writeRepo.save(GRANT_MODEL_TYPE, definition, { orStage: true }),
+      });
+      if (created) {
+        onDefinitionSaved?.(writeRepo.getPath(GRANT_MODEL_TYPE, id));
       }
-      return def.id;
+      return id;
     },
 
     async writeGrant(modelId: string, instanceName: string, grant: Grant) {
@@ -244,7 +247,15 @@ export async function materializeAdmins(
       continue;
     }
 
-    const modelId = await store.ensureDefinition(instanceName);
+    let modelId: string;
+    try {
+      modelId = await store.ensureDefinition(instanceName);
+    } catch (error) {
+      if (!(error instanceof DefinitionNameTakenError)) throw error;
+      logger
+        .warn`Admin grant for ${admin} was not created: another behavior has the name ${instanceName}. It is tried again at the next start or reload`;
+      continue;
+    }
     const grant = buildAdminGrant(admin);
     await store.writeGrant(modelId, instanceName, grant);
     result.created++;

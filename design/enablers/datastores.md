@@ -3943,7 +3943,7 @@ lookup found outside its type directory keeps its real key.
 |---|---|
 | Definition or workflow `save`, managed config, name unchanged | `definition.create` put expecting the key absent; or `definition.edit` expecting the replaced file's digest, or absent when the file moved here from another key of the same name (a legacy uuid path), with a `definition.edit` tombstone of that key expecting it present. An unchanged save that does not write stages nothing |
 | Definition or workflow `save` that renames | Batch 1: `definition.rename-to` put in the new name's partition, always expecting the key absent. Batch 2: `definition.rename-from` tombstones, expecting present, of the keys the save removed in the old name's partition, and of the target key itself when both names are stored at the same uuid path |
-| Definition `save` into or out of auto-definitions | `auto-definition.save` put (no precondition) of the written file, `auto-definition.delete` tombstones of removed auto-definition files, and `definition.delete` tombstones (expecting present) of removed managed-config files. The put of a new auto-definition commits at once, before the unit (below) |
+| Definition `save` into or out of auto-definitions | `auto-definition.save` put (no precondition) of the written file, `auto-definition.delete` tombstones of removed auto-definition files, and `definition.delete` tombstones (expecting present) of removed managed-config files. A put that gives a definition a new name commits at once, before the unit (below) |
 | Definition or workflow `delete` | Per partition, `definition.delete` or `auto-definition.delete` tombstones of the files it removed, without a precondition. A removed file whose name is unknown stages nothing |
 | Evaluated definition `save`, `delete` | `evaluated-definition.save` put and `.delete` tombstones in the behavior's partition, without a precondition |
 | Evaluated definition `clearAll` | Per file, read before the removal, an `evaluated-definition.delete` tombstone in the behavior its raw `type` and `id` name |
@@ -3964,48 +3964,65 @@ one unit would otherwise read the second save's bytes for the first put.
 catch blocks, so a refusal surfaces and a failed removal is never
 tombstoned.
 
-**A new auto-definition commits first (swamp-club#6370).** A run by type
+**A new name commits first (swamp-club#6370, swamp-club#6580).** A run by type
 creates its definition and then writes data under the new id, and two paths
 commit that data before the run's unit commits: the lifecycle intent
 (`saveNow`), and the recovery that commits a killed command's finished
 versions. Either one used to leave data under an id no definition held, so the
-name was refused as `behavior_orphaned` from then on. So the save of an
-auto-definition that did not exist is its own commit at once, through the
-direct append `saveNow` uses. A first run makes as many commits as before, one
-of them earlier. The early commit outlives its unit: a run that is killed before
-it writes, or whose unit discards its work, leaves a definition with no data,
-which the next run by that name uses.
+name was refused as `behavior_orphaned` from then on. So a save that gives a
+definition a name it does not have yet, a create or a rename in either tier, is
+its own commit at once (`commitClaim`), through the direct append `saveNow`
+uses, and the file is written after it: a refusal changes no file. A first run
+makes as many commits as before, one of them earlier. The early commit outlives
+its unit: a run that is killed before it writes, or whose unit discards its
+work, leaves a definition with no data, which the next run by that name uses.
 
-A create (`saveCreated`, from a run by type or `context.runModel`) goes through
-`commitCreated`: it lands, is queued offline, or throws before the method runs.
-It is never staged after a failure, since the run would then commit data under
-an id whose definition never lands. The file is written after the commit. Any
-other save of an auto-definition that did not exist (a reconnect) goes through
-`commitNowOrStage`, which stages the change when the append fails.
+The commit lands, is queued offline, or the save throws. It is not staged after
+a failure, since a run would then commit data under an id whose definition never
+lands. Only a record its writer cannot go on without, one of serve's own, asks
+for that (`orStage`), and never for a name that is taken.
+
+A rename spans two partitions, so it is two commits: the new name's, then the
+old name's removal. Killed between them, the behavior holds both names until the
+rename is repeated (`renamedFrom`), which `doctor datastores` says.
 
 **The commit decides who owns a name.** The create lock is per checkout, so two
-checkouts of one datastore can both find a name free. Each definition has a
-partition of its own, so nothing about the partitions makes the two creates
-collide. The direct append of a create therefore names what it claims
-(`DirectAppendOptions.claimsName`), and `DefinitionNames`
-(`definition_name_claim.ts`) looks for another live auto-definition of that
-name, of any type, inside the commit section, where writers are ordered. If
-there is one, the commit is refused as `name-taken`, nothing is left behind, and
-both create paths look the name up again and use that definition; its type,
-access and global-argument checks are the ones any found definition gets. When
-the holder was deleted in between, the create is tried again, at most
-`MAX_CREATE_ATTEMPTS` times.
+checkouts of one datastore can both find a name free, and nothing about the
+partitions makes the two saves collide. So inside the commit section, where
+writers are ordered, `DefinitionNames` (`definition_name_claim.ts`) judges every
+name a commit gives a definition that its partition does not already hold at the
+head. The name is taken when another live definition holds it: another id, or
+the same id under another type, authored or auto. One definition in both tiers, a
+promoted auto-definition or the copy a run keeps, is no conflict. A taken name
+refuses the commit as `name-taken` and leaves nothing behind. What each writer
+does then:
+
+| Writer | On a taken name |
+|---|---|
+| `behavior create`, a rename | The error it gives when its first look finds the name. The holder's file is in the checkout by then |
+| A run by type, `context.runModel` | Looks the name up again and uses that definition, with the type, access and global-argument checks any found one gets. If the holder is gone by then, creates again, at most `MAX_CREATE_ATTEMPTS` times |
+| Serve's own records | Look the record up again (`findOrCreateRecord`). An admin or file grant whose name a behavior has is skipped with a warning |
+| Config adoption | Leaves that file out and commits the rest ("Adopting config on v3") |
+| A forwarded commit, each commit of a batch, a quarantine accept | `name-taken`, or `key-owned-elsewhere` when the file key is the same. The refusal does not say which definition holds the name, since the caller may not be able to read it |
+| Outbox recovery, the offline flush | The create is dropped or rejected, and with it all that was recorded under its id, which nothing could ever read by name |
+
+Creates in one process queue on the name (`definitionNameLockKey`), as do
+serve's own saves and forwarded ones.
+
+Before swamp-club#6580 the rule covered auto-definitions among themselves, and an
+authored definition could take an auto-definition's name and shadow it. It no
+longer can. To take such a name over, give the file the auto-definition's id,
+which keeps its data and needs the same type, or delete or rename the holder
+first. Nothing already stored is changed: two definitions an older swamp left
+under one name both stay, can be edited and deleted, and are listed by
+`doctor datastores`. The authored one still answers to the name.
+
+An older swamp writing straight to the datastore, or an older serve, does not
+apply the rule.
 
 The check reads the names in the definition commits this checkout has not
 applied and applies only those that bear on the name, once ahead of the commit
-section and again inside it. Creates in one process queue on the name
-(`definitionNameLockKey`), as do serve's own create and a forwarded one. Serve
-judges a forwarded create by the same rule and refuses it as `name-taken`, or as
-`key-owned-elsewhere` when the file key is the same; the refusal does not say
-which definition holds the name. Outbox recovery applies the rule as well: a
-create its writer prepared but did not land is dropped when the name was taken
-since. A definition committed twice under one name by an older swamp stays as it
-is.
+section and again inside it.
 
 The rule has a closed list of exceptions, `TYPES_NAMED_WITHIN_TYPE`
 (`control_plane_types.ts`), which the commit, outbox recovery and serve all read
@@ -6942,6 +6959,14 @@ path under the config base, so a later save of it stages the same key.
   and any partition that did commit reaches the checkout at its next
   catch-up, as another checkout's commits do (for serve, at its next
   start).
+- **A held name leaves only its own file out** (swamp-club#6580). A file whose
+  name another behavior already has is skipped as `name-held`, when the plan
+  finds it and when another checkout takes the name before the commit. The rest
+  is adopted, and `config migrate` still exits 0. The report names the holder
+  only when this checkout's own copy shows it, and says how to take the name
+  over. An ordinary command warns when the set of such files changes
+  (`.swamp/held-config-names.json` keeps the last one), not each time. Any other
+  refusal still stops adoption with no tier copy written.
 - **Stale writes are refused.** A checkout whose view of the commit log is
   stale creates a key that exists, and its `absent` precondition refuses the
   commit (`ConfigAdoptionRefusedError`, a `UserError` saying to run the
@@ -9185,13 +9210,10 @@ to the same write. The checks the handlers share are one implementation
   an edit keeps the stored id and type. A create may not take an id a
   definition or workflow holds, or one that records (a behavior's data, a
   workflow's runs) are still stored under, nor a name another live definition
-  holds (of any type, for a behavior), except an auto-definition promoted to
-  its own name. A name only an auto-definition holds is free to an authored
-  behavior, which shadows it as it does on a direct repo, for a caller who
-  could write that auto-definition: `write` on it, or `admin` when its type is
-  admin-only or restricted, so shadowing never routes an admin-only type's
-  runs to another principal's behavior. An auto-definition's create is refused
-  while another auto-definition holds its name, checked again under the lock.
+  holds (of any type, for a behavior, in either tier), except an
+  auto-definition promoted to its own name: "The commit decides who owns a name"
+  above, refused as `name-taken` and checked again under the name's lock. No
+  grant lets a caller shadow an auto-definition any more (swamp-club#6580).
   The id checks run again under the lock; two creates of one name share the
   name's config partition, so its head orders them.
 - **Behavior and workflow edits**: `write` on the result, `tag` for a retag
@@ -10802,6 +10824,11 @@ serve's clock less the skew. A renewal that may have landed is harmless, unlike
 a commit, whose deadline is unchanged: a commit already in flight at a leader's
 loss ends within that deadline (about 16 s), and an offline-allowed write that
 starts after it queues within 15 s, the two-part bar the dogfood gate measures.
+A create queued offline whose name another checkout took meanwhile is rejected
+when it is sent (`create-refused`), and what was recorded under its id is
+rejected with it and never sent. While a create has not landed, for any reason,
+the entries under its id wait behind it (`create-not-landed`).
+
 A write queued offline is acknowledged locally (exit 0) and becomes visible
 through serve, to this checkout and every other, when the next writing command
 in this checkout flushes the outbox; until then only this checkout sees it, and

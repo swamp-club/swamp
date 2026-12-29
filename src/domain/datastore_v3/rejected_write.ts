@@ -30,6 +30,9 @@ const RETRYABLE_CODES: ReadonlySet<string> = new Set([
   "version-reused",
 ]);
 
+/** the create of the behavior the change is recorded under was refused */
+export const CREATE_REFUSED_CODE = "create-refused";
+
 // An older swamp rejected without a code, keeping only serve's message.
 const RETRYABLE_REASON = /^Data .+ version \d+ (is already live|was removed);/;
 
@@ -71,6 +74,9 @@ export function nextStepForRejected(
   }
   if (rejection.code === RUN_INITIATOR_MISMATCH_CODE) {
     return "An older swamp CLI wrote this run record, so it cannot be sent as it is: upgrade swamp and run the work again.";
+  }
+  if (rejection.code === CREATE_REFUSED_CODE) {
+    return "Serve refused the behavior it was recorded under, so both are kept in this checkout's outbox and never sent: check that behavior, then run the work again.";
   }
   return "It conflicts with what serve holds, so it is kept in this checkout's outbox and never sent again: check the data, then run the work again.";
 }

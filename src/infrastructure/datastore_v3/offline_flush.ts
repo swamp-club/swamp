@@ -30,6 +30,7 @@ import {
 import { Commit, type CommitWriter } from "../../domain/datastore_v3/commit.ts";
 import {
   COMPACTED_TXN_RETENTION_MS,
+  isRunEntry,
   type OutboxEntry,
   type OutboxEntryState,
   type OutboxKey,
@@ -38,6 +39,8 @@ import {
 import { CommitsCompactedError } from "../../domain/datastore_v3/commit_store.ts";
 import {
   behaviorOf,
+  CREATE_REFUSED_CODE,
+  isRetryableRejection,
   type RejectedWrite,
   rejectedWritesOf,
 } from "../../domain/datastore_v3/rejected_write.ts";
@@ -210,6 +213,7 @@ export type WaitingReason =
   | "lease-held-elsewhere"
   | "version-refused"
   | "queued-behind"
+  | "create-not-landed"
   | "serve-unreachable"
   | "outcome-unknown"
   | "local-failure"
@@ -268,6 +272,8 @@ export async function flushOfflineEntries(
     readonly fence: number;
     readonly clock?: () => Date;
     readonly signal?: AbortSignal;
+    /** entries kept after a refusal: a create among them holds its data */
+    readonly held?: readonly OutboxEntry[];
   },
 ): Promise<OfflineFlushReport> {
   const clock = options.clock ?? (() => new Date());
@@ -304,6 +310,10 @@ export async function flushOfflineEntries(
     }
     return carry;
   };
+  const creates = await UnlandedCreates.of(port, [
+    ...options.held ?? [],
+    ...entries,
+  ]);
   let stopped = false;
   let stoppedBy: WaitingReason | undefined;
   let batching = port.sendBatch !== undefined;
@@ -318,6 +328,7 @@ export async function flushOfflineEntries(
     switch (outcome.kind) {
       case "landed":
         landed++;
+        creates.landed(entry);
         flushed.add(entry.commit.txnId);
         for (const version of outcome.renumbered) {
           renumbered.push({
@@ -366,6 +377,7 @@ export async function flushOfflineEntries(
       case "rejected": {
         rejected++;
         held.add(partition);
+        creates.refused(entry, outcome);
         await port.mark([key], "rejected", outcome.reason, outcome.code);
         const writes = rejectedWritesOf(entry.commit, outcome);
         for (const write of writes) {
@@ -397,6 +409,12 @@ export async function flushOfflineEntries(
     const partition = entry.commit.partition.toString();
     if (stopped || held.has(partition)) {
       wait(entry, held.has(partition) ? "queued-behind" : stoppedBy!);
+      index++;
+      continue;
+    }
+    const behind = creates.behind(entry);
+    if (behind !== undefined) {
+      await record(entry, behind);
       index++;
       continue;
     }
@@ -461,6 +479,103 @@ export async function flushOfflineEntries(
   reportFlush(report);
   emitServeOfflineNotice({ notice: "datastore_offline_flush", ...report });
   return report;
+}
+
+/**
+ * nothing recorded under a behavior is sent before its create lands: serve
+ * would take the data under an id that no name leads to
+ */
+class UnlandedCreates {
+  readonly #byId = new Map<string, EntryOutcome>();
+  /** units with an entry held for a create: their run records name it */
+  readonly #units = new Map<string, EntryOutcome>();
+
+  /** the create of each behavior, by its txnId */
+  readonly #creates = new Map<string, string>();
+  /** the behaviors each unit created */
+  readonly #createdBy = new Map<string, string[]>();
+
+  static async of(
+    port: Pick<OfflineFlushPort, "head">,
+    entries: readonly OutboxEntry[],
+  ): Promise<UnlandedCreates> {
+    const creates = new UnlandedCreates();
+    for (
+      const entry of [...entries].sort((a, b) => a.sequence - b.sequence)
+    ) {
+      const { commit } = entry;
+      const { identity } = commit.partition;
+      // changes queued after a create share its base, so the first one is it
+      if (
+        identity.kind !== "definition" || entry.base.seq !== 0 ||
+        creates.#byId.has(identity.id) ||
+        await port.head(commit.namespace, commit.partition) > 0
+      ) {
+        continue;
+      }
+      creates.#creates.set(commit.txnId, identity.id);
+      const ids = creates.#createdBy.get(entry.unitId);
+      if (ids === undefined) {
+        creates.#createdBy.set(entry.unitId, [identity.id]);
+      } else ids.push(identity.id);
+      creates.#byId.set(
+        identity.id,
+        entry.state === "rejected" && !isRetryableRejection(entry)
+          ? behindRefused(entry.stateReason)
+          : { kind: "waiting", reason: "create-not-landed" },
+      );
+    }
+    return creates;
+  }
+
+  landed(entry: OutboxEntry): void {
+    const id = this.#creates.get(entry.commit.txnId);
+    if (id !== undefined) this.#byId.delete(id);
+  }
+
+  refused(
+    entry: OutboxEntry,
+    { reason, code }: { readonly reason: string; readonly code?: string },
+  ): void {
+    const id = this.#creates.get(entry.commit.txnId);
+    if (
+      id === undefined ||
+      isRetryableRejection({
+        state: "rejected",
+        stateReason: reason,
+        ...(code === undefined ? {} : { stateCode: code }),
+      })
+    ) {
+      return;
+    }
+    this.#byId.set(id, behindRefused(reason));
+  }
+
+  /** what becomes of an entry whose create has not landed; undefined sends it */
+  behind(entry: OutboxEntry): EntryOutcome | undefined {
+    if (isRunEntry(entry)) {
+      // a unit that created a behavior and wrote no data names it all the same
+      return this.#units.get(entry.unitId) ??
+        this.#createdBy.get(entry.unitId)
+          ?.map((id) => this.#byId.get(id))
+          .find((outcome) => outcome !== undefined);
+    }
+    const { identity } = entry.commit.partition;
+    if (identity.kind !== "model") return undefined;
+    const outcome = this.#byId.get(identity.id);
+    if (outcome !== undefined) this.#units.set(entry.unitId, outcome);
+    return outcome;
+  }
+}
+
+function behindRefused(reason: string | undefined): EntryOutcome {
+  return {
+    kind: "rejected",
+    code: CREATE_REFUSED_CODE,
+    reason: `the behavior it is recorded under was not created${
+      reason === undefined ? "" : `: ${reason}`
+    }`,
+  };
 }
 
 /** an entry sent before without an answer goes alone, for its age check */

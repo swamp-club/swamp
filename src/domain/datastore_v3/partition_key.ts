@@ -189,6 +189,12 @@ export const DEFINITION_PARTITION_RANGE = {
   to: "definition-.",
 } as const;
 
+/** every authored behavior's partition key, sorted as the runs' are */
+export const MODEL_CONFIG_PARTITION_RANGE = {
+  from: "config--model--",
+  to: "config--model-.",
+} as const;
+
 /**
  * the config and definition partitions, where a rename lets two write one
  * record key; a model's or a run's keys are its own

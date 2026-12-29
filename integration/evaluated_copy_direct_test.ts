@@ -384,8 +384,9 @@ Deno.test("evaluated copies: whatever older and newer swamps do, every behavior 
               undefined,
               undefined,
             ];
-            // copies an older swamp left under a name the behavior has since
-            // lost: it replays one again when renamed back, as it does today
+            // copies left under a name the behavior has since lost, once an
+            // older swamp evaluated it under another: one is replayed again
+            // when it is renamed back, as today
             const left = [new Map<string, string>(), new Map<string, string>()];
             let value = 0;
             for (const one of steps) {
@@ -402,6 +403,7 @@ Deno.test("evaluated copies: whatever older and newer swamps do, every behavior 
                 if (one.kind === "evaluate") {
                   await at.evaluate(next);
                   left[one.who].clear();
+                  left[one.who].set(next.name, from);
                 } else {
                   // serve refuses an older swamp a file another behavior holds
                   const other = behaviors[1 - one.who];
@@ -442,7 +444,16 @@ Deno.test("evaluated copies: whatever older and newer swamps do, every behavior 
             }
           },
         ),
-        { numRuns: 60 },
+        {
+          numRuns: 60,
+          examples: [[[
+            { kind: "evaluate", who: 0 },
+            { kind: "rename", who: 0, to: 1 },
+            { kind: "older", who: 0, seesId: false },
+            { kind: "rename", who: 0, to: 0 },
+            { kind: "older", who: 0, seesId: false },
+          ]]],
+        },
       );
     });
   } finally {

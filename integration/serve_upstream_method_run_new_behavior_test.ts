@@ -697,7 +697,7 @@ Deno.test({
 
 Deno.test({
   name:
-    "team-mode run: a first run whose name a behavior created by name takes runs nothing, and the next run uses that behavior",
+    "team-mode run: a first run whose name a behavior created by name takes uses that behavior, and so does the next run",
   sanitizeOps: false,
   sanitizeResources: false,
   fn: async () => {
@@ -727,11 +727,12 @@ Deno.test({
           ),
         go,
       );
-      assert(String(error).includes("run it again"), String(error));
-      assertEquals(ran, []);
-      assertEquals(await go(), undefined);
+      assertEquals(error, undefined);
       assertEquals(ran, ["write"]);
       assertEquals((await dataCommitsOf(serve, saved.id)).length, 1);
+      assertEquals(await go(), undefined);
+      assertEquals(ran, ["write", "write"]);
+      assertEquals((await dataCommitsOf(serve, saved.id)).length, 2);
     });
   },
 });
