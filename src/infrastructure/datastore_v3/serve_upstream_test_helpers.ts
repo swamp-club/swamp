@@ -43,6 +43,7 @@ import {
   ServeCommitMayLandError,
   ServeCommitRejectedError,
   ServeCommitsCompactedError,
+  ServePartitionUnreadableError,
   ServeReplyTooLargeError,
   ServeStaleSeqError,
   ServeUnreachableError,
@@ -321,7 +322,11 @@ export class FakeServe implements Client {
     const key = partition.toString();
     if (this.unreadablePartitions.has(key)) {
       return Promise.reject(
-        new ServeUpstreamError(404, "not_found", "No such partition"),
+        new ServePartitionUnreadableError(
+          "not_found",
+          key,
+          "No such partition",
+        ),
       );
     }
     const compacted = this.compactedThrough.get(key) ?? 0;

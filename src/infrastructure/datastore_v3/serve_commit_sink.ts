@@ -80,6 +80,7 @@ import {
   ServeChunksMissingError,
   ServeCommitMayLandError,
   ServeCommitRefusedError,
+  ServePartitionUnreadableError,
   ServeStaleSeqError,
   ServeUnreachableError,
   ServeUpstreamDivergedError,
@@ -267,6 +268,8 @@ export type ServeUpstreamCommitStore =
     "append" | "head" | "headIdentity" | "dataHighWater" | "landedSeq"
   >
   & {
+    /** no send of it by this process ran at serve, by serve's own refusal */
+    provenNeverRan(txnId: string): boolean;
     /**
      * sends `commit` naming lease `leaseId` or none: a recovery resends an
      * entry under the lease it was built under, not one this process holds now
@@ -319,6 +322,11 @@ export function createServeCommitSink(
   const mayLandAnswered = new Set<string>();
   const noteNeverSent = (txnId: string): void => {
     if (!mayHaveRunTxns.has(txnId)) neverSent.add(txnId);
+  };
+  // an earlier refusal says nothing of a later send that may have run
+  const noteRan = (txnId: string): void => {
+    mayHaveRunTxns.add(txnId);
+    neverSent.delete(txnId);
   };
   // set by a forwarded send that may have run: no later send of the command
   // goes, as after serve was unreachable
@@ -495,27 +503,28 @@ export function createServeCommitSink(
     error instanceof ServeCommitMayLandError;
 
   const noteMayHaveRun = (commit: Commit, error: unknown): void => {
-    mayHaveRunTxns.add(commit.txnId);
+    noteRan(commit.txnId);
     noteCommandMayHaveLanded(commit.partition, intentKindsOfOps(commit.ops));
     if (error instanceof ServeNotLeaderError) stopSends(error);
   };
 
   const noteMayLandAnswered = (commit: Commit): void => {
     mayLandAnswered.add(commit.txnId);
-    mayHaveRunTxns.add(commit.txnId);
+    noteRan(commit.txnId);
   };
 
   /**
    * a later failure of a send serve answered may-land leaves its outcome
    * unknown, unless serve refused it after looking its txnId up, which a
-   * commit it holds is answered before
+   * commit it holds is answered before; access is judged before that lookup
    */
   const settleMayLand = (commit: Commit, error: unknown): void => {
     if (!mayLandAnswered.delete(commit.txnId)) return;
     if (error instanceof ServeCommitMayLandError) return;
     if (
       error instanceof CommitRejectedError ||
-      error instanceof ServeCommitRefusedError
+      (error instanceof ServeCommitRefusedError &&
+        error.reason !== "forbidden")
     ) {
       mayHaveRunTxns.delete(commit.txnId);
       return;
@@ -723,7 +732,10 @@ export function createServeCommitSink(
       } catch (caught) {
         // serve refused the commit, so it never landed: a recovery must not
         // ask the serve that refused it
-        if (caught instanceof ServeUpstreamDivergedError) {
+        if (
+          caught instanceof ServeUpstreamDivergedError ||
+          caught instanceof ServePartitionUnreadableError
+        ) {
           noteNeverSent(commit.txnId);
         }
         return caught;
@@ -734,7 +746,13 @@ export function createServeCommitSink(
           `past the ${commit.seq - 1} this commit was built on`,
       );
     }
-    if (error instanceof ServeUnreachableError && error.sent === "never") {
+    // a refusal is serve's whole answer: reading the partition back would add
+    // nothing, and a caller who may write it may not be able to read it
+    if (
+      error instanceof CommitRejectedError ||
+      error instanceof ServeCommitRefusedError ||
+      (error instanceof ServeUnreachableError && error.sent === "never")
+    ) {
       noteNeverSent(commit.txnId);
     }
     // refused before serve took it; one a follower forwarded before losing the
@@ -1075,7 +1093,7 @@ export function createServeCommitSink(
       // each goes alone under its own txnId, riding the takeover out
       if (mayRideOut(error, signal)) {
         if (mayHaveEnded) {
-          for (const entry of waiting) mayHaveRunTxns.add(entry.commit.txnId);
+          for (const entry of waiting) noteRan(entry.commit.txnId);
         }
         await sendAlone(waiting);
         return;
@@ -1143,7 +1161,7 @@ export function createServeCommitSink(
     if (takeoverAt !== -1) {
       const refused = outcomes[takeoverAt];
       if (refused.kind === "refused" && mayHaveRun(refused.error)) {
-        mayHaveRunTxns.add(waiting[takeoverAt].commit.txnId);
+        noteRan(waiting[takeoverAt].commit.txnId);
       }
       await sendAlone(
         waiting.slice(takeoverAt).filter((_, offset) =>
@@ -1328,6 +1346,7 @@ export function createServeCommitSink(
       );
     },
     appendUnderLease: forward,
+    provenNeverRan: (txnId) => neverSent.has(txnId),
     async appendBatchUnderLease(sends) {
       if (
         sends.length < 1 || sends.length > MAX_BATCH_COMMITS ||

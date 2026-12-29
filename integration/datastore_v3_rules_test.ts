@@ -218,6 +218,12 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/cli/commands/datastore_gc.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
   "src/cli/commands/datastore_lock.ts -> src/infrastructure/datastore_v3/v3_writer_lock.ts",
   "src/cli/commands/datastore_status.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
+  // swamp-club#6579: status names the config serve does not show the member,
+  // and adoption leaves an unreachable serve to the hold's offline rule.
+  "src/cli/commands/datastore_status.ts -> src/infrastructure/datastore_v3/v3_config_adoption.ts",
+  "src/cli/repo_context.ts -> src/infrastructure/datastore_v3/serve_upstream_errors.ts",
+  // a checkout tells serve's 404 for a namespace from one for a partition
+  "src/serve/datastore_api.ts -> src/domain/datastore_v3/serve_upstream.ts",
   // `datastore log` reads the commit log of the storage .swamp.yaml names.
   "src/cli/commands/datastore_log.ts -> src/infrastructure/datastore_v3/v3_datastore.ts",
   "src/cli/commands/datastore_log.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",

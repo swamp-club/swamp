@@ -328,6 +328,20 @@ Deno.test("ServeCatchUp.catchUp: a commit serve filters leaves a hole and later 
   });
 });
 
+Deno.test("ServeCatchUp.catchUp: a gap in a partition the member may not read is left as a hole, and the feed goes on (swamp-club#6579)", async () => {
+  await withCheckout(async ({ store, state, serve, catchUp }) => {
+    serve.land(await other(1));
+    serve.land(await other(2), { hidden: true });
+    serve.land(await other(3));
+    serve.unreadablePartitions.add(MODEL.toString());
+
+    await catchUp.catchUp(signal());
+
+    assertEquals(await copySeqs(store), [1, 3]);
+    assertEquals(state.feedCursor(), 3);
+  });
+});
+
 Deno.test("ServeCatchUp.catchUp: a commit past the head + 1 reads the partition and brings commits a changed grant now shows", async () => {
   await withCheckout(async ({ store, state, serve, catchUp }) => {
     serve.land(await other(1));

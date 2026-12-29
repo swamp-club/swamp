@@ -24,6 +24,7 @@ import {
   ServeFollowerBehindError,
   ServeNotLeaderError,
 } from "../../domain/datastore_v3/serve_leader.ts";
+import { NO_SUCH_NAMESPACE } from "../../domain/datastore_v3/serve_upstream.ts";
 import {
   assert,
   assertEquals,
@@ -92,6 +93,7 @@ import {
   ServeAuthFailedError,
   ServeLeaseLapsedLatch,
   ServeLeaseLapsedRequestError,
+  ServePartitionUnreadableError,
   ServePreconditionFailedError,
   ServeRateLimitedError,
   ServeReplyTooLargeError,
@@ -457,6 +459,30 @@ Deno.test("ServeDatastoreClient.partitionCommits and changes: pass the cursor an
     ],
     ["4", false],
   );
+});
+
+Deno.test("ServeDatastoreClient.partitionCommits: only serve's own 404 for a partition says it is not shown; a wrong namespace or a proxy's 404 fails as it is (swamp-club#6579)", async () => {
+  const errorOf = async (reply: () => Response) => {
+    const { client } = clientWith(reply);
+    return await client.partitionCommits(modelPartition(), 0, signal())
+      .then(() => undefined, (error) => error);
+  };
+  const refusal = (code: string, message: string) => () =>
+    Response.json({ code, message }, { status: 404 });
+  assertInstanceOf(
+    await errorOf(refusal("not_found", "No such partition")),
+    ServePartitionUnreadableError,
+  );
+  for (
+    const reply of [
+      refusal("not_found", NO_SUCH_NAMESPACE),
+      () => new Response("<h1>Not Found</h1>", { status: 404 }),
+    ]
+  ) {
+    const error = await errorOf(reply);
+    assertInstanceOf(error, ServeUpstreamError);
+    assert(!(error instanceof ServePartitionUnreadableError), String(error));
+  }
 });
 
 Deno.test("ServeDatastoreClient.partitionCommits: names the seq the copy holds only when given one (swamp-club#4254)", async () => {

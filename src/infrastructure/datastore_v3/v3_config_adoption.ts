@@ -99,6 +99,8 @@ export type ConfigAdoptionSkipReason =
    * committed, and the two cannot be told apart, so it is left out.
    */
   | "history-compacted"
+  /** serve does not show this member the name, so it may hold it already */
+  | "not-shown"
   | "invalid-path"
   | "duplicate-name"
   /** another live behavior, one made by running it, has the name */
@@ -165,6 +167,15 @@ export interface PlanConfigAdoptionOptions {
    */
   readonly verifyTierCopies?: boolean;
 }
+
+const SKIP_REASONS: Record<
+  Exclude<DefinitionCommitState, "none">,
+  ConfigAdoptionSkipReason
+> = {
+  "committed": "name-committed",
+  "compacted": "history-compacted",
+  "not-shown": "not-shown",
+};
 
 export async function planConfigAdoption(
   options: PlanConfigAdoptionOptions,
@@ -243,9 +254,7 @@ export async function planConfigAdoption(
             kind,
             path: sourcePath,
             name,
-            reason: state === "committed"
-              ? "name-committed"
-              : "history-compacted",
+            reason: SKIP_REASONS[state],
           });
         }
         continue;
@@ -386,13 +395,22 @@ export async function planV3ConfigAdoption(
     configBase,
     partitionHasCommits: async (partition) =>
       (await handle.commitStore.head(handle.namespace, partition)).seq > 0,
-    definitionCommitState: (partition) =>
-      definitionCommitState(
+    definitionCommitState: async (partition) => {
+      const state = await definitionCommitState(
         handle.commitStore,
         handle.readModel,
         handle.namespace,
         partition,
-      ),
+      );
+      // the copy lacks what serve withholds, so ask before a create is sent
+      return state !== "none" || handle.servePartitionShown === undefined ||
+          await handle.servePartitionShown(
+            partition,
+            new AbortController().signal,
+          )
+        ? state
+        : "not-shown";
+    },
     nameHeldBy: ({ kind, id, name, type }) =>
       kind === "model"
         ? handle.definitionNames.heldAgainst(
@@ -410,7 +428,11 @@ export const DEFINITION_SCAN_PAGE = 256;
  * compaction keeps only live records, so a deleted definition's tombstone may
  * be gone: a compacted name cannot be told from one never committed
  */
-export type DefinitionCommitState = "none" | "committed" | "compacted";
+export type DefinitionCommitState =
+  | "none"
+  | "committed"
+  | "compacted"
+  | "not-shown";
 
 export async function definitionCommitState(
   store: Pick<CommitStore, "head" | "readPartition">,

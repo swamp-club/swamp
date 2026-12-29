@@ -316,6 +316,22 @@ export class ServeUpstreamError extends UserError {
   }
 }
 
+/** serve answers alike for a partition that is not there and one withheld */
+export class ServePartitionUnreadableError extends ServeUpstreamError {
+  constructor(
+    code: string,
+    readonly partition: string,
+    readonly serveMessage: string,
+  ) {
+    super(
+      404,
+      code,
+      `This checkout cannot read partition ${partition} at serve: ${serveMessage}`,
+    );
+    this.name = "ServePartitionUnreadableError";
+  }
+}
+
 export class ServeAuthFailedError extends ServeUpstreamError {
   constructor(readonly serveUrl: string, readonly serveMessage: string) {
     super(401, "unauthorized", loginHintFor(serveUrl));

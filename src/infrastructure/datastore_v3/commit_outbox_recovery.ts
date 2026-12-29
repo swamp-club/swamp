@@ -57,7 +57,10 @@ import {
   type ProcessIdentity,
 } from "../../domain/datastore_v3/process_liveness.ts";
 import { localProcess } from "./process_identity.ts";
-import { ServeCommitRefusedError } from "./serve_upstream_errors.ts";
+import {
+  ServeCommitRefusedError,
+  ServePartitionUnreadableError,
+} from "./serve_upstream_errors.ts";
 import { carryOfLanded } from "../../domain/datastore_v3/offline_rebase.ts";
 import type { DefinitionNames } from "./definition_name_claim.ts";
 import { flushOfflineEntries, type OfflineFlushPort } from "./offline_flush.ts";
@@ -208,18 +211,13 @@ export async function recoverCommitOutbox(
   }
   // read before judging: a landed entry settles, never drops
   const landedKeys = new Set<OutboxEntry>();
+  // whether these landed is unknown: serve's answer to a resend settles them
+  const unreadable = new Set<OutboxEntry>();
   for (const entry of listing.entries) {
     if (entry.abandonedAt !== undefined) continue;
-    const { commit } = entry;
-    if (
-      await target.commitStore.landedSeq(
-        commit.namespace,
-        commit.partition,
-        commit.txnId,
-      ) !== undefined
-    ) {
-      landedKeys.add(entry);
-    }
+    const landing = await landingOf(target, entry);
+    if (landing === "landed") landedKeys.add(entry);
+    else if (landing === "unreadable") unreadable.add(entry);
   }
   const plan = planOutboxRecovery(listing.entries, {
     chain,
@@ -278,13 +276,13 @@ export async function recoverCommitOutbox(
       planned.entry,
       planned.reason,
       planned.detail,
-      planned.uncertain === true,
+      planned.uncertain === true || unreadable.has(planned.entry),
     );
   }
 
   let remaining = [...plan.sends];
   let deferred = 0;
-  let unreadable = 0;
+  let damaged = 0;
   // Partitions an entry was left in: later entries of one wait with it, as
   // they were prepared after it.
   const deferredPartitions = new Set<string>();
@@ -333,7 +331,7 @@ export async function recoverCommitOutbox(
         options.fence,
       );
       if (outcome.unreadable !== undefined) {
-        unreadable += 1 + withIt.length;
+        damaged += 1 + withIt.length;
         logger
           .warn`A behavior a swamp process prepared before it ended was not saved: its stored content is damaged, so its name cannot be checked. It is kept in this checkout's outbox: ${outcome.unreadable}`;
       } else deferred += 1 + withIt.length;
@@ -345,7 +343,12 @@ export async function recoverCommitOutbox(
       await outbox.settle([outboxKeyOf(commit)]);
       continue;
     }
-    await drop(entry, outcome.reason, outcome.detail);
+    await drop(
+      entry,
+      outcome.reason,
+      outcome.detail,
+      unreadable.has(entry),
+    );
     const withIt = dropsAfterRefusal(entry, remaining, outcome.reason);
     remaining = remaining.filter((other) => !withIt.includes(other));
     for (const other of withIt) await drop(other, "unit-dropped");
@@ -354,11 +357,11 @@ export async function recoverCommitOutbox(
   // everything else landed; never dropped, kept when it cannot land
   if (plan.offline.length > 0 && target.offline !== undefined) {
     await flushOfflineEntries(target.offline, plan.offline, {
+      held: plan.held,
       writer: options.writer,
       fence: options.fence,
       clock,
       signal,
-      held: plan.held,
     });
   }
   await outbox.raiseFloor(options.fence);
@@ -382,7 +385,7 @@ export async function recoverCommitOutbox(
     landed,
     settled,
     accepted,
-    skipped: plan.skipped.length + deferred + unreadable + plan.held.length,
+    skipped: plan.skipped.length + deferred + damaged + plan.held.length,
     drops,
   };
 }
@@ -457,14 +460,7 @@ async function recoverEntry(
   const { commitStore, chunkStore } = target;
   const { commit } = entry;
   const namespace = commit.namespace as Namespace;
-  if (
-    await commitStore.landedSeq(
-      commit.namespace,
-      commit.partition,
-      commit.txnId,
-    ) !==
-      undefined
-  ) {
+  if (await landingOf(target, entry) === "landed") {
     await warnMissingChunks(chunkStore, namespace, commit, signal);
     return { kind: "settled" };
   }
@@ -569,7 +565,8 @@ async function recoverEntry(
     // newer head
     if (
       options.forwarded === true &&
-      error instanceof CommitRejectedError && error.reason === "seq-gap"
+      (error instanceof ServePartitionUnreadableError ||
+        (error instanceof CommitRejectedError && error.reason === "seq-gap"))
     ) {
       return {
         kind: "dropped",
@@ -619,6 +616,23 @@ async function recoverEntry(
   }
   await warnMissingChunks(chunkStore, namespace, commit, signal);
   return { kind: "landed" };
+}
+
+async function landingOf(
+  { commitStore }: Pick<OutboxRecoveryTarget, "commitStore">,
+  { commit }: OutboxEntry,
+): Promise<"landed" | "not-seen" | "unreadable"> {
+  try {
+    const seq = await commitStore.landedSeq(
+      commit.namespace,
+      commit.partition,
+      commit.txnId,
+    );
+    return seq === undefined ? "not-seen" : "landed";
+  } catch (error) {
+    if (error instanceof ServePartitionUnreadableError) return "unreadable";
+    throw error;
+  }
 }
 
 function blobsOf(commit: Commit): BlobRef[] {
@@ -701,7 +715,7 @@ function reportDrop(drop: OutboxDrop): void {
     logger
       .warn`Dropped a v3 commit to partition ${commit.partition.toString()} that swamp process ${commit.writer.pid} on ${commit.writer.host} prepared: ${
       REASONS[drop.reason]
-    }${detail}. Its record of landing has been pruned, so its changes may or may not be in the datastore`;
+    }${detail}. Whether it landed can no longer be read, so its changes may or may not be in the datastore`;
     return;
   }
   logger

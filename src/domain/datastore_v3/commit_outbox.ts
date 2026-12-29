@@ -420,6 +420,8 @@ export interface CommitOutbox {
    * the commit may have landed
    */
   markSentMaybe(key: OutboxKey, at: number): Promise<void>;
+  /** only for a send whose refusal proves that no send of the commit ran */
+  clearSentMaybe(key: OutboxKey): Promise<void>;
   /**
    * queues a rejected entry offline again, so the next flush rebases and sends
    * it; false when the outbox holds no rejected entry under the key

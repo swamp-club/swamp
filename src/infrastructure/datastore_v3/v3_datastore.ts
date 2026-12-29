@@ -144,6 +144,7 @@ import {
   ServeCommitRefusedError,
   ServeCommitsCompactedError,
   ServeNeverReadError,
+  ServePartitionUnreadableError,
   ServeUnreachableError,
 } from "./serve_upstream_errors.ts";
 import {
@@ -838,6 +839,11 @@ export interface V3Datastore {
   serveFeedCursor?(): number;
   sentToServe?(txnId: string): boolean;
   readonly serveUpstreamStore?: ServeUpstreamCommitStore;
+  /** false when serve answers a read of the partition as if it were not there */
+  servePartitionShown?(
+    partition: PartitionKey,
+    signal: AbortSignal,
+  ): Promise<boolean>;
   readonly offlineFlushPort?: OfflineFlushPort;
   readonly serveCopyId?: string;
   /** the principal serve last said this checkout's token acts as */
@@ -1581,7 +1587,15 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     serveSink !== undefined && serveCatchUp !== undefined
       ? {
         catchUpPartition: async (ns, partition) => {
-          await serveCatchUp.catchUpPartition(ns, partition, lifetime.signal);
+          try {
+            await serveCatchUp.catchUpPartition(ns, partition, lifetime.signal);
+          } catch (error) {
+            // the feed still shows the commits of it the caller may read
+            if (error instanceof ServePartitionUnreadableError) {
+              await serveCatchUp.catchUp(lifetime.signal);
+            }
+            throw error;
+          }
         },
         partitionState: (ns, partition) =>
           commitStore.partitionState(ns, partition),
@@ -1665,6 +1679,8 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           }
           : {}),
         markSentMaybe: (key, at) => outbox.markSentMaybe(key, at),
+        clearSentMaybe: (key) => outbox.clearSentMaybe(key),
+        provenNeverRan: (txnId) => serveSink.upstream.provenNeverRan(txnId),
         heldLease: (_ns, partition) =>
           heldServeLeaseOf(serve!.root, partition)?.leaseId,
         serveCommitOf: async (_ns, partition, txnId, afterSeq, signal) => {
@@ -2387,6 +2403,23 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     definitionNames,
     ...(serveSink !== undefined
       ? { serveUpstreamStore: serveSink.upstream }
+      : {}),
+    ...(serveCatchUp !== undefined
+      ? {
+        servePartitionShown: async (
+          partition: PartitionKey,
+          signal: AbortSignal,
+        ) => {
+          if (serveOfflineAt(options.datastorePath) !== undefined) return true;
+          try {
+            await serveCatchUp.catchUpPartition(namespace, partition, signal);
+            return true;
+          } catch (error) {
+            if (error instanceof ServePartitionUnreadableError) return false;
+            throw error;
+          }
+        },
+      }
       : {}),
     ...(offlineFlushPort !== undefined ? { offlineFlushPort } : {}),
     ...(serveState !== undefined

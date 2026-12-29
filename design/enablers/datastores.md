@@ -6952,6 +6952,14 @@ path under the config base, so a later save of it stages the same key.
   A file with a config-tier copy at its path is skipped before it is parsed
   or the commit log read, whatever bytes an edit has since given that copy,
   so a repo adopted long ago pays one `lstat` per file.
+- **A name serve does not show the member is left out** (`not-shown`,
+  swamp-club#6579). A checkout written through serve asks serve for the
+  partition before it commits a file into it, one request per file without a
+  tier copy. A `404` may hide a definition the team already has, so nothing is
+  sent. Writing commands say nothing of it; `datastore status` lists the file
+  (`configNotShown`) with the grant that would show the name.
+  With serve unreachable the question goes unanswered: the command goes offline
+  by the hold's rule, and adoption is left to a later one.
 - **Files follow the commit.** Adoption stages its puts in a root of its own
   and writes the config-tier files only once that root has committed, so a
   tier copy always means a committed name (a copy placed there by hand
@@ -10824,11 +10832,6 @@ serve's clock less the skew. A renewal that may have landed is harmless, unlike
 a commit, whose deadline is unchanged: a commit already in flight at a leader's
 loss ends within that deadline (about 16 s), and an offline-allowed write that
 starts after it queues within 15 s, the two-part bar the dogfood gate measures.
-A create queued offline whose name another checkout took meanwhile is rejected
-when it is sent (`create-refused`), and what was recorded under its id is
-rejected with it and never sent. While a create has not landed, for any reason,
-the entries under its id wait behind it (`create-not-landed`).
-
 A write queued offline is acknowledged locally (exit 0) and becomes visible
 through serve, to this checkout and every other, when the next writing command
 in this checkout flushes the outbox; until then only this checkout sees it, and
@@ -11121,6 +11124,45 @@ twice.
   for a taken number or chunks the cache lacks are named in one log line.
 - **A removal whose target changed** (its version no longer live, or its
   record's digest moved) is `rejected`, with the rest of its commit.
+- **A partition serve does not show the member** (`404` on its commits: a
+  behavior's definition needs `admin` on it, a vault's config `read` on that
+  vault) affects that partition's entries only (swamp-club#6579). A `404` for
+  the namespace, or a proxy's own, is no such answer and fails the command. A
+  partition not shown is never taken as empty or unchanged:
+  - The checkout reads serve's feed, which shows a member commits the
+    partition's route withholds, then sends the entry on what its copy holds,
+    and only when that copy holds the commit the entry was queued on and every
+    one since. The base may be a head serve only named in a stale refusal, and
+    the feed withholds a whole commit when any of it may not be read, so
+    either can stand for a change the member never saw.
+  - Otherwise it is `rejected` (`unreadable-moved`) and kept, as is one serve
+    refuses because it holds more. So a member who may run a behavior but not
+    read its data keeps offline runs of it until they may: serve does not show
+    them even their own commits. Each writing command tries again, and what was
+    queued after it in the partition waits (`queued-behind`). A behavior's own
+    record only an admin may read, so no grant would let it go: it is refused
+    once (`unreadable-definition`).
+  - The send is recorded first (`sentMaybeAt`), since no later read could
+    show that it landed. A refusal that proves no send of it ran takes the
+    record back.
+  - Refused as `forbidden`, it is `rejected` (`grant-missing`), not
+    `quarantined`: serve keeps no quarantine of a partition its author may not
+    read, so no admin could accept it. Each writing command sends it again, so
+    it lands once the grant is there. Serve knows a behavior not created yet
+    by its id alone, so the reason names the grant on its type; for a restricted type
+    it names the admin access serve asks for.
+  - A `forbidden` answer to an entry sent before proves nothing about the
+    earlier send, as serve judges access before it looks up the txnId, so
+    its reason says it may already be in the datastore. Recovery says the
+    same of a prepared commit it drops without being able to read back.
+- **Nothing recorded under a behavior goes before its create**
+  (swamp-club#6580). Serve refuses a create whose name another checkout took
+  meanwhile. Entries of a
+  behavior whose queued create has not landed wait with it
+  (`create-not-landed`), and are `rejected` with it (`create-refused`), the
+  unit's run records too, even one that wrote no data: serve would otherwise
+  hold data under an id no name leads to. A create `rejected` by an earlier
+  flush holds what was queued under it since.
 - **Refused for a grant** (`403` with reason `forbidden`) is
   `quarantined`; refused for its content (`content-refused`, a forwarded
   run's outputs) is `rejected`.

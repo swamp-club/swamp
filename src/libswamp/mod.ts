@@ -2211,6 +2211,7 @@ export { todaysAuditFilePath } from "../domain/audit/audit_path.ts";
 
 export {
   createDatastoreStatusDeps,
+  type DatastoreConfigNotShown,
   type DatastoreHeldLeaseStatus,
   type DatastoreOutboxEntryStatus,
   type DatastoreOutboxWriteStatus,

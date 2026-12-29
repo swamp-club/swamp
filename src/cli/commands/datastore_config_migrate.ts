@@ -177,6 +177,8 @@ const SKIP_REASON_TEXT: Record<ConfigAdoptionSkipReason, string> = {
     "the datastore already holds a definition of this name (another checkout's, or one renamed or deleted since)",
   "history-compacted":
     "the datastore's history for this name was compacted, so swamp cannot tell whether its definition was deleted or never committed, and left it out",
+  "not-shown":
+    "serve does not show you a definition of this name, so it may hold one already",
   "invalid-path": "its path cannot be stored in the datastore",
   "duplicate-name": "another file declares the same name",
   "name-held": "another behavior already has this name",

@@ -651,6 +651,15 @@ export class SqliteCommitOutbox implements CommitOutbox {
     }, { create: false });
   }
 
+  clearSentMaybe(key: OutboxKey): Promise<void> {
+    return this.#write((db) => {
+      db.prepare(
+        "UPDATE outbox_entries SET sent_maybe_at = NULL " +
+          "WHERE namespace = ? AND partition = ? AND txn_id = ?",
+      ).run(key.namespace, key.partition, key.txnId);
+    }, { create: false });
+  }
+
   markState(
     keys: readonly OutboxKey[],
     state: OutboxEntryState,

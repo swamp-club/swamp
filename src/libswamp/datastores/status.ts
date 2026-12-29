@@ -26,7 +26,10 @@ import { datastoreTypeRegistry } from "../../domain/datastore/datastore_type_reg
 import { FilesystemDatastoreVerifier } from "../../infrastructure/persistence/filesystem_datastore_verifier.ts";
 import type { DatastorePathResolver } from "../../domain/datastore/datastore_path_resolver.ts";
 import type { OutboxEntry } from "../../domain/datastore_v3/commit_outbox.ts";
-import { rejectedWritesOf } from "../../domain/datastore_v3/rejected_write.ts";
+import {
+  isRetryableRejection,
+  rejectedWritesOf,
+} from "../../domain/datastore_v3/rejected_write.ts";
 import type { QuarantineRecord } from "../../domain/datastore_v3/quarantine.ts";
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
@@ -47,11 +50,28 @@ export interface DatastoreStatusData {
   quarantine?: DatastoreQuarantineStatus[];
   quarantineTruncated?: boolean;
   heldLeases?: DatastoreHeldLeaseStatus[];
+  configNotShown?: DatastoreConfigNotShown[];
   /**
    * why serve's section is missing: serve did not answer, or the caller is not
    * an admin
    */
   serveSectionAbsent?: string;
+}
+
+/** as `swamp access grant create --allow read --on` takes it */
+export function configResourceOf(
+  { kind, name }: Pick<DatastoreConfigNotShown, "kind" | "name">,
+): string {
+  return `${kind}:${name}`;
+}
+
+/** a config file of this checkout whose name serve does not show the member */
+export interface DatastoreConfigNotShown {
+  path: string;
+  kind: "behavior" | "workflow" | "vault";
+  name: string;
+  /** what the member needs read access on, as a grant names it */
+  resource: string;
 }
 
 export interface DatastoreHeldLeaseStatus {
@@ -83,6 +103,8 @@ export interface DatastoreOutboxEntryStatus {
   retryable?: boolean;
   /** what to do about a rejected entry */
   next?: string;
+  /** the queued create this entry is sent after, by its txnId */
+  waitsFor?: string;
 }
 
 export interface DatastoreOutboxWriteStatus {
@@ -136,6 +158,7 @@ export interface DatastoreStatusDeps {
     readonly truncated: boolean;
   }>;
   listHeldLeases?: () => Promise<DatastoreHeldLeaseStatus[]>;
+  listConfigNotShown?: () => Promise<DatastoreConfigNotShown[]>;
   serveSection?: () => Promise<DatastoreServeSection>;
 }
 
@@ -143,6 +166,19 @@ export function outboxEntryStatusesOf(
   entries: readonly OutboxEntry[],
 ): DatastoreOutboxEntryStatus[] {
   const listed: DatastoreOutboxEntryStatus[] = [];
+  const creates = new Map<string, string>();
+  for (const entry of entries) {
+    const { base, commit, state } = entry;
+    const { identity } = commit.partition;
+    if (
+      identity.kind === "definition" && base.seq === 0 &&
+      (state === "offline" || state === "quarantined" ||
+        isRetryableRejection(entry)) &&
+      !creates.has(identity.id)
+    ) {
+      creates.set(identity.id, commit.txnId);
+    }
+  }
   for (const entry of entries) {
     if (entry.state === undefined) continue;
     const status: DatastoreOutboxEntryStatus = {
@@ -168,6 +204,11 @@ export function outboxEntryStatusesOf(
       status.retryable = writes[0].retryable;
       status.next = writes[0].next;
     }
+    const { identity } = entry.commit.partition;
+    const create = identity.kind === "model" && entry.state === "offline"
+      ? creates.get(identity.id)
+      : undefined;
+    if (create !== undefined) status.waitsFor = create;
     listed.push(status);
   }
   return listed;
@@ -207,6 +248,7 @@ export async function createDatastoreStatusDeps(
     readonly listOutboxEntries?: () => Promise<DatastoreOutboxEntryStatus[]>;
     readonly listQuarantine?: DatastoreStatusDeps["listQuarantine"];
     readonly listHeldLeases?: DatastoreStatusDeps["listHeldLeases"];
+    readonly listConfigNotShown?: DatastoreStatusDeps["listConfigNotShown"];
     readonly serveSection?: DatastoreStatusDeps["serveSection"];
     /**
      * a serve-mode checkout describes its own copy, never the storage its
@@ -221,6 +263,9 @@ export async function createDatastoreStatusDeps(
   return {
     ...(options.listHeldLeases !== undefined
       ? { listHeldLeases: options.listHeldLeases }
+      : {}),
+    ...(options.listConfigNotShown !== undefined
+      ? { listConfigNotShown: options.listConfigNotShown }
       : {}),
     ...(options.serveSection !== undefined
       ? { serveSection: options.serveSection }
@@ -304,6 +349,10 @@ export async function* datastoreStatus(
       }
       if (deps.listHeldLeases !== undefined) {
         data.heldLeases = await deps.listHeldLeases();
+      }
+      if (deps.listConfigNotShown !== undefined) {
+        const files = await deps.listConfigNotShown();
+        if (files.length > 0) data.configNotShown = files;
       }
       if (deps.serveSection !== undefined) {
         // Never fails the status: the checkout's own section is what a

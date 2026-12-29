@@ -22,6 +22,7 @@ import { nameLockHolder } from "./auth_context.ts";
 import type { TryBehaviorLock } from "../domain/workflows/orphaned_run_reaper.ts";
 import { CommitLeaseLostError } from "../domain/datastore_v3/commit_log_unit_of_work.ts";
 import { serveUpstreamAt } from "../infrastructure/datastore_v3/serve_upstream_registry.ts";
+import { ServeUnreachableError } from "../infrastructure/datastore_v3/serve_upstream_errors.ts";
 import type { ServeUpstreamTarget } from "../domain/datastore_v3/serve_upstream.ts";
 import { recordServeUpstreamFormat } from "../infrastructure/persistence/datastore_format_guard.ts";
 import {
@@ -1379,13 +1380,19 @@ async function adoptManagedConfigOnV3(
   // a current one: with nothing listed there is nothing to commit, and with
   // anything listed the copy is caught up first, as without the wait
   if (catchUpDeferredTo(config.path)) {
-    const pending = await planV3ConfigAdoption(repoDir, config, configBase, {
-      lockfileSource: repoLocalLockfilePath(repoDir, marker),
-    });
-    if (pending.adoptions.length === 0 && pending.lockfile === undefined) {
-      return;
+    try {
+      const pending = await planV3ConfigAdoption(repoDir, config, configBase, {
+        lockfileSource: repoLocalLockfilePath(repoDir, marker),
+      });
+      if (pending.adoptions.length === 0 && pending.lockfile === undefined) {
+        return;
+      }
+    } catch (error) {
+      // the catch-up below goes offline by the hold's rule, or fails
+      if (!(error instanceof ServeUnreachableError)) throw error;
     }
     await catchUpDeferredAt(config.path);
+    if (serveOfflineAt(config.path) !== undefined) return;
   }
   try {
     const plan = await adoptV3Config({
@@ -1404,12 +1411,13 @@ async function adoptManagedConfigOnV3(
           .info`Committed ${plan.adoptions.length} existing definition(s), workflow(s) and vault config(s) into the datastore config tier`;
       }
     }
+    const skipped = plan.skipped.filter(({ reason }) => reason !== "not-shown");
     if (
       (plan.adoptions.length > 0 || plan.lockfile !== undefined) &&
-      plan.skipped.length > 0
+      skipped.length > 0
     ) {
       logger
-        .warn`${plan.skipped.length} existing config file(s) were not committed. Run 'swamp datastore config migrate' to list them and why`;
+        .warn`${skipped.length} existing config file(s) were not committed. Run 'swamp datastore config migrate' to list them and why`;
     }
     if (await heldNamesChanged(repoDir, plan.skipped)) {
       const names = plan.skipped.filter(({ reason }) => reason === "name-held")
@@ -1420,10 +1428,14 @@ async function adoptManagedConfigOnV3(
   } catch (error) {
     // Adoption is the context's own errand: whatever stops it, the command
     // goes on, and `config migrate` surfaces the cause.
-    logger
-      .warn`Could not commit this repo's existing config into the datastore config tier: ${
-      error instanceof Error ? error.message : String(error)
-    }. Run 'swamp datastore config migrate' to retry`;
+    const cause = error instanceof Error ? error.message : String(error);
+    if (serveUpstreamAt(config.path) === undefined) {
+      logger
+        .warn`Could not commit this repo's existing config into the datastore config tier: ${cause}. Run 'swamp datastore config migrate' to retry`;
+    } else {
+      logger
+        .warn`Could not commit this repo's existing config into the datastore config tier: ${cause}. The next writing command tries again`;
+    }
   }
 }
 
@@ -1441,8 +1453,13 @@ async function warnUnadoptedManagedConfig(
     const pending = plan.adoptions.length +
       (plan.lockfile !== undefined ? 1 : 0);
     if (pending === 0) return;
-    logger
-      .warn`${pending} existing definition(s), workflow(s), vault config(s) or extension lockfile in this repo are not in the datastore config tier yet. The next writing command, or 'swamp datastore config migrate', commits them`;
+    if (serveUpstreamAt(config.path) === undefined) {
+      logger
+        .warn`${pending} existing definition(s), workflow(s), vault config(s) or extension lockfile in this repo are not in the datastore config tier yet. The next writing command, or 'swamp datastore config migrate', commits them`;
+    } else {
+      logger
+        .warn`${pending} existing definition(s), workflow(s), vault config(s) or extension lockfile in this repo are not in the datastore config tier yet. The next writing command commits them`;
+    }
   } catch (error) {
     logger.debug`Could not check for unadopted config: ${
       error instanceof Error ? error.message : String(error)

@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { Commit } from "../../domain/datastore_v3/commit.ts";
 import { createIntent } from "../../domain/datastore_v3/intent.ts";
 import { putOp } from "../../domain/datastore_v3/op.ts";
@@ -64,6 +69,7 @@ import {
   ServeAuthFailedError,
   ServeCommitMayLandError,
   ServeCommitRefusedError,
+  ServePartitionUnreadableError,
   ServeTxnIdReusedError,
   ServeUnreachableError,
   ServeUpstreamError,
@@ -79,6 +85,12 @@ await initializeLogging({});
 const WRITER = { host: "host-b", pid: 7, instance: "cli-flush" };
 
 type Answer = "land" | Error;
+
+const UNREADABLE = new ServePartitionUnreadableError(
+  "not_found",
+  "model--a--b",
+  "No such partition",
+);
 
 class FakePort implements OfflineFlushPort {
   readonly history = new FixtureHistory();
@@ -120,8 +132,9 @@ class FakePort implements OfflineFlushPort {
     return this.held;
   }
 
+  unreadable = false;
   catchUpPartition(): Promise<void> {
-    return Promise.resolve();
+    return this.unreadable ? Promise.reject(UNREADABLE) : Promise.resolve();
   }
   partitionState(_namespace: string, key: PartitionKey): Promise<Partition> {
     const partition = this.history.partition;
@@ -138,12 +151,13 @@ class FakePort implements OfflineFlushPort {
   head(): Promise<number> {
     return Promise.resolve(this.history.partition.seq);
   }
+  readonly sentSeqs: number[] = [];
   send(commit: Commit, leaseId: string | undefined): Promise<unknown> {
+    this.sentSeqs.push(commit.seq);
     this.sends.push(`${commit.txnId} lease=${leaseId ?? "none"}`);
     const answer = this.answers.shift() ?? "land";
     if (answer instanceof Error) return Promise.reject(answer);
-    this.history.append(commit);
-    this.commits.push(commit);
+    this.land(commit);
     return Promise.resolve();
   }
   encodeMetadata = encodeMetadata;
@@ -182,8 +196,19 @@ class FakePort implements OfflineFlushPort {
   ownLanded(): Promise<ReadonlySet<string>> {
     return Promise.resolve(new Set(this.ownTxnIds));
   }
-  quarantined(entry: OutboxEntry): Promise<void> {
+  readonly reasons: string[] = [];
+  quarantined(entry: OutboxEntry, reason: string): Promise<void> {
     this.quarantinedEntries.push(entry.commit.txnId);
+    this.reasons.push(reason);
+    return Promise.resolve();
+  }
+  readonly cleared: string[] = [];
+  neverRan = false;
+  provenNeverRan(): boolean {
+    return this.neverRan;
+  }
+  clearSentMaybe(key: { txnId: string }): Promise<void> {
+    this.cleared.push(key.txnId);
     return Promise.resolve();
   }
   markSentMaybe(key: { txnId: string }, at: number): Promise<void> {
@@ -1385,6 +1410,103 @@ Deno.test("flushOfflineEntries: an entry sent without an answer past serve's txn
   assertEquals(port.retired, ["old out 1->2"]);
 });
 
+Deno.test("flushOfflineEntries: a partition serve does not show the member is sent on what the copy holds, recorded as sent first (swamp-club#6579)", async () => {
+  const port = new FakePort();
+  port.unreadable = true;
+  const report = await flush(port, [await offlineEntry(1, "own", 1)]);
+  assertEquals(report.landed, 1);
+  assertEquals(port.sentMaybe, ["own 2026-10-30T12:00:00.000Z"]);
+  assertEquals(port.settled, ["own"]);
+});
+
+Deno.test("flushOfflineEntries: an unreadable partition that moved at serve keeps the entry rejected, and the flush does not fail (swamp-club#6579)", async () => {
+  const port = new FakePort();
+  port.unreadable = true;
+  port.answers = [UNREADABLE];
+  const report = await flush(port, [await offlineEntry(1, "moved", 1)]);
+  assertEquals(report.rejected, 1);
+  assertEquals(port.marks, ["moved rejected"]);
+  assertEquals(port.markCodes, ["moved unreadable-moved"]);
+  assertEquals(port.settled, []);
+});
+
+Deno.test("flushOfflineEntries: a refusal after an unanswered send says the change may be in the datastore already (swamp-club#6579)", async () => {
+  const port = new FakePort();
+  port.unreadable = true;
+  port.answers = [
+    new ServeCommitRefusedError("forbidden", "forbidden", 0, "Not authorized"),
+  ];
+  const report = await flush(port, [
+    await offlineEntry(1, "sent", 1, { sentMaybeAt: NOW - 1000 }),
+  ]);
+  assertEquals(report.rejected, 1);
+  assertStringIncludes(
+    report.rejectedWrites[0].reason,
+    "may already be in the datastore",
+  );
+  assertEquals(port.cleared, [], "the first send may have landed");
+});
+
+Deno.test("flushOfflineEntries: a change refused for a grant in a partition its author may not read is kept and sent again, never quarantined, and its proven refusal takes back the sent mark (swamp-club#6579)", async () => {
+  const port = new FakePort();
+  port.unreadable = true;
+  port.neverRan = true;
+  port.answers = [
+    new ServeCommitRefusedError(
+      "forbidden",
+      "forbidden",
+      0,
+      `Not authorized to run model:${behaviorId()} (auto-definition.save)`,
+    ),
+  ];
+  const report = await flush(port, [
+    await createEntry(1, "create", behaviorId()),
+    await offlineEntry(2, "data", 1),
+  ]);
+  assertEquals(port.quarantinedEntries, [], "serve would refuse the deposit");
+  assertEquals(port.marks, ["create rejected"]);
+  assertEquals(port.markCodes, ["create grant-missing"]);
+  assertEquals(port.cleared, ["create"]);
+  const [write] = report.rejectedWrites;
+  assertEquals(write.retryable, true);
+  assertStringIncludes(write.reason, "--allow run --on behavior:a");
+  assertStringIncludes(write.next, "Ask an admin");
+  assertEquals(
+    report.waitingWrites.map(({ txnId, reason }) => [txnId, reason]),
+    [["data", "create-not-landed"]],
+  );
+});
+
+Deno.test("flushOfflineEntries: an unreadable partition whose copy lacks a commit since the entry's base keeps it, never sends it (swamp-club#6579)", async () => {
+  const port = new FakePort();
+  port.unreadable = true;
+  const theirs = async (seq: number) =>
+    fixtureCommit({
+      seq,
+      txnId: `theirs-${seq}`,
+      ops: await saveOps({ name: "other", version: seq }),
+    });
+  port.land(await theirs(1));
+  port.land(await theirs(2));
+  port.commits.splice(0, 1);
+  const holed = await flush(port, [await offlineEntry(1, "mine", 1)]);
+  assertEquals(holed.rejected, 1);
+  assertEquals(port.sends, []);
+  assertEquals(port.markCodes, ["mine unreadable-moved"]);
+
+  assertStringIncludes(
+    holed.rejectedWrites[0].reason,
+    "swamp cannot confirm that nothing changed",
+  );
+  assertEquals(holed.rejectedWrites[0].retryable, true);
+
+  // a hole the entry was queued after is not news to it
+  const later = await flush(port, [
+    await offlineEntry(2, "after", 1, { baseSeq: 2 }),
+  ]);
+  assertEquals(later.landed, 1);
+});
+
 Deno.test("flushOfflineEntries: a run that created a behavior and wrote no data is not recorded before the create lands (swamp-club#6580)", async () => {
   const create = await createEntry(1, "create", behaviorId());
   const run = {
@@ -1505,4 +1627,75 @@ Deno.test("flushOfflineEntries: data under a create an admin has yet to accept w
   ]);
   assertEquals(port.sends, []);
   assertEquals(port.marks, []);
+});
+
+for (const kind of ["data", "definition"] as const) {
+  Deno.test(`flushOfflineEntries: ${kind} queued on a head the copy does not hold is kept, never sent: serve may only have named it, over a change the member cannot see (swamp-club#6579)`, async () => {
+    const port = new FakePort();
+    port.unreadable = true;
+    port.land(fixtureCommit({
+      seq: 1,
+      txnId: "seen",
+      ops: await saveOps({ name: "out", version: 1 }),
+    }));
+    const entry = kind === "data"
+      ? await offlineEntry(1, "mine", 3, { baseSeq: 2 })
+      : {
+        ...await createEntry(1, "mine", behaviorId()),
+        base: { seq: 2, txnId: undefined },
+      };
+    const report = await flush(port, [entry]);
+    assertEquals(report.rejected, 1);
+    assertEquals(port.sends, []);
+    assertEquals(port.sentMaybe, []);
+    // no grant shows a member a definition, so only data is tried again
+    assertEquals(port.markCodes, [
+      kind === "data" ? "mine unreadable-moved" : "mine unreadable-definition",
+    ]);
+    assertEquals(report.rejectedWrites[0].retryable, kind === "data");
+  });
+}
+
+Deno.test("flushOfflineEntries: an unreadable partition whose copy compacted the entry's base away keeps it, never sends it (swamp-club#6579)", async () => {
+  const port = new FakePort();
+  port.unreadable = true;
+  port.land(fixtureCommit({
+    seq: 1,
+    txnId: "folded",
+    ops: await saveOps({ name: "out", version: 1 }),
+  }));
+  port.commits.splice(0);
+  port.compactedSeq = 1;
+  const report = await flush(port, [
+    await offlineEntry(1, "mine", 2, { baseSeq: 1 }),
+  ]);
+  assertEquals(report.rejected, 1);
+  assertEquals(port.sends, []);
+  assertEquals(port.markCodes, ["mine unreadable-moved"]);
+});
+
+Deno.test("flushOfflineEntries: a refusal names the access serve asked for: admin for a restricted type, the behavior for its data (swamp-club#6579)", async () => {
+  const reasonOf = async (entry: OutboxEntry, refusal: string) => {
+    const port = new FakePort();
+    port.unreadable = true;
+    port.answers = [
+      new ServeCommitRefusedError("forbidden", "forbidden", 0, refusal),
+    ];
+    const report = await flush(port, [entry]);
+    assertEquals(port.markCodes, [`${entry.commit.txnId} grant-missing`]);
+    return report.rejectedWrites[0].reason;
+  };
+  const restricted = await reasonOf(
+    await createEntry(1, "create", behaviorId()),
+    "Not authorized to admin access:* (auto-definition.save)",
+  );
+  assertStringIncludes(restricted, "admin on access:*");
+  assertEquals(restricted.includes("--allow run"), false);
+  assertStringIncludes(
+    await reasonOf(
+      await offlineEntry(1, "data", 1),
+      "Not authorized to run model:warm (data.save)",
+    ),
+    "--allow run --on behavior:warm",
+  );
 });

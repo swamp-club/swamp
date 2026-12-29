@@ -50,6 +50,7 @@
  * @module
  */
 
+import { NO_SUCH_NAMESPACE } from "../domain/datastore_v3/serve_upstream.ts";
 import { adminDefinedTypes } from "./admin_defined_types.ts";
 import { processRuntimeSlot } from "../infrastructure/runtime/process_runtime.ts";
 import { checkPrincipalDataPlaneRate, type RateCheck } from "./rate_limiter.ts";
@@ -893,7 +894,7 @@ async function answerDatastoreRequest(
     );
   }
   if (route.namespace !== storageNamespaceOf(namespaceOf(v3))) {
-    return failure(404, "not_found", "No such datastore namespace");
+    return failure(404, "not_found", NO_SUCH_NAMESPACE);
   }
   const api = new DatastoreApi(v3, caller, deps);
   try {
