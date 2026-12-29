@@ -10,6 +10,8 @@ workflows that do each state's work.
 - Stages
 - One run per stage
 - Running without serve
+- Healing stuck items
+- An item that lost a move
 - Asking a decider
 - Guards and crashes
 - The watcher
@@ -271,10 +273,13 @@ written this way. The
 [lease README](https://github.com/swamp-club/swamp-extensions/blob/main/factory/ledgers/lease/README.md#one-run-per-stage)
 has the reasons, and a stage that holds a workspace.
 
-- **Start an item's stages from one checkout only.** Two checkouts that share a
-  datastore can both do the same stage's work if they start it at the same
-  moment, however they start it. Two runs in one checkout are safe. On S3 or
-  GCS, use team mode ([operations.md](operations.md)).
+- Checkouts that share a datastore share the claim too, when every one of them
+  runs swamp 20261229.183410.0 or later, which the released `lease` and
+  `workflows` require. But a checkout that is killed hasn't sent the others what
+  it did, so one of them does that stage again. On S3 or GCS, use team mode
+  ([operations.md](operations.md)).
+- `claim` fails for an item that lost a move, before any work: see An item that
+  lost a move.
 - Set `minutes` longer than the stage can take (without it, the lease's `term`
   counts, 10 minutes). After that, a run on another computer, in another
   container or after a restart may start the work a second time. On the same
@@ -283,10 +288,6 @@ has the reasons, and a stage that holds a workspace.
 - Keep these steps in one job, since they read each other's outputs, and call no
   workflow of your own from a stage but `@swamp/factory/verify`: after a restart
   swamp can go on with a called workflow while another run has the stage.
-- On swamp before 20261228.195002.0, which the kit still accepts (it needs
-  20261224.003533.0 or later), a guard that calls a method hides the item from a
-  `forEach` step's task. There, put a plain step that runs `keep` before the
-  loop. From that release on, guard the loop's step like any other.
 - A stage that is cancelled goes to a person too.
 - A run can be killed after its work and before the item moves, so do work that
   can be repeated.
@@ -308,7 +309,6 @@ comes next: copy "What comes next" from
 `wait` (a person), `ended`, `stopped` (the stage failed, waits, or another run
 has it), or `workflow` or `method` (there is more: run it again).
 
-- Drive an item from one checkout only (see One run per stage).
 - What needs serve: webhooks, a rule that tells named people apart, and timers
   and stages that start with nobody running anything. Without it, everybody is
   this computer's user, a timer fires on the next `drive`, and a trigger's
@@ -320,6 +320,64 @@ has it), or `workflow` or `method` (there is more: run it again).
   on the same computer, elsewhere when the claim's `minutes` are up. After three
   starts (`maxClaims`) the item goes to a person.
 - Under serve, a grant to run `drive` is a grant to move items.
+
+## Healing stuck items
+
+Without serve nothing notices a stage that never started, a run that was killed
+or a timer that is overdue. So give every factory without serve
+`@swamp/factory/heal`, from cron. It finds those items and drives each by one
+stage. The stage's `claim` still decides, so an item somebody works on is left
+alone. Under serve use the watcher instead: serve recovers lost starts and most
+cut-off runs itself.
+
+```sh
+*/30 * * * * cd /path/to/repo && /path/to/swamp workflow run @swamp/factory/heal --input prefix=acme- --input next=acme_next
+```
+
+Cron's `PATH` is short, so give swamp's full path (`command -v swamp`).
+
+- It needs `lease` and `workflows` 2026.12.29.2 or later, and a `next` method
+  that answers `working`. With an older copy, `heal` refuses before it drives
+  anything ("does not say which states work"), while `drive` still works: copy
+  "What comes next" from [example-change-review.md](example-change-review.md)
+  again.
+- `quiet` (20 minutes) is how long an item must have been in its state, `most`
+  (10) how many it drives in a pass. Set `minutes` (120) above your longest
+  stage.
+- Run it in one checkout only, one that knows the items: the one that opened
+  them, or any after `swamp datastore config migrate`.
+- A stage that ends well and moves nothing starts again in every pass, for ever
+  if it releases its claim with `counts: false`. Keep such a stage cheap.
+
+**A failed pass (exit code 1) means a person should look.** The end of its
+output says what to do; `swamp data get healer-acme report-main` has it all:
+
+| In the report | Means                                                                 | Do                                                                                                            |
+| ------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `failed`      | The drive failed and the item is still there                          | Read the `run` it names with `swamp workflow history get <run>`. The next pass tries again, until `maxClaims` |
+| `lost`        | Its last move was cut off; not driven                                 | Repair it, as below                                                                                           |
+| `missed`      | It was due and couldn't be tried                                      | Nothing, unless it comes back: the next pass takes it                                                         |
+| `unknown`     | This checkout doesn't know it. Fails the pass only when it knows none | Run `heal` where the items were opened                                                                        |
+
+A stage with a `failed` step has sent its item to `needs_attention`, so that one
+shows under `moved` and doesn't fail the pass. Have somebody look for items in
+`needs_attention` as well.
+
+## An item that lost a move
+
+A run killed in the very moment of a move leaves an item that still reads as in
+its old state, and swamp refuses every other move (`lifecycle_transition_lost`).
+`claim` then fails with "may have lost its move", so no paid work is done for
+nothing. In the first two minutes it only answers `won: false`, since the move
+may still be going on. A person repairs it:
+
+1. Make sure no run is still working on the item, in any checkout. A move that
+   another one is making looks the same.
+2. See where it was going: `pendingTransition` in
+   `swamp behavior get acme-42 --json`.
+3. Find out whether the move's work was done, and set the state the item is
+   really in: `swamp behavior lifecycle set acme-42 <state>`. While a serve
+   runs, add `--server <url>`.
 
 ## Asking a decider
 
@@ -386,13 +444,14 @@ while open), `by`, `blockers` and `attempts`.
 - A workflow that waits on another continues only once that one has settled. One
   with `autoContinue: false` settles only when a person recovers it, so it holds
   up every parent.
-- A crash inside a transition leaves `lifecycle_transition_lost`. A person fixes
-  it: `swamp behavior lifecycle set <item> <state>`.
+- A crash inside a transition leaves `lifecycle_transition_lost`: see An item
+  that lost a move.
 
 ## The watcher
 
-The kit has no watcher yet; add a scheduled workflow of your own (for example
-every 5 minutes) that, for each item:
+For a factory under serve; without one, use `heal` (Healing stuck items). The
+kit has no watcher yet; add a scheduled workflow of your own (for example every
+5 minutes) that, for each item:
 
 - in a working state with no stage run since it entered, and older than 20
   minutes (serve resends lost signals for 15), sends the stage's signal again,

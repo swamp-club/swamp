@@ -490,7 +490,9 @@ crash never blocks for good.
 - `claim`: takes `item`, `state`, `minutes`. Claims an item's stage, so that its
   work runs once. Doesn't fail when another run has it: read `won`, `turn`,
   `subject`, `entered` and `exhausted`. Needs no `open`, and nothing in the
-  item's `leases`.
+  item's `leases`. From 2026.12.29.2 it fails, before any work, for an item
+  whose last move was cut off (An item that lost a move in
+  [process-and-stages.md](process-and-stages.md)).
 - `keep` **[read]**: takes the claim's `turn`; answers `mayWork`, `mine` and
   `lost`. A stage's guards call it. After a crash it takes the claim over when
   the process that had it is surely gone.
@@ -612,8 +614,9 @@ The README also has an incident process with `triggers` that signal workflow
 - Content is saved in the clear.
 - Needs item 2026.12.24.1 or later; an older item needs
   `noteSources: ["@swamp/factory/outputs"]`.
-- A kill in the very first run leaves "no behavior definition". Fix it with
-  `swamp data prune` (dry-run first).
+- A kill in the very first run leaves "no behavior definition".
+  `swamp data prune` clears it, but deletes all data without a definition, for
+  everyone: run it with `--dry-run --json` first, and only if all of it may go.
 
 **Dependencies:** `@swamp/factory/item`.
 
@@ -1339,6 +1342,16 @@ swamp workflow run @swamp/factory/verify \
   evidence, since no repair of it was tried.
 - On a remote worker, give the step labels and `writes: true`.
 - Needs findings 2026.12.24.1.
+
+**Without serve** (how to use them:
+[process-and-stages.md](process-and-stages.md)):
+
+- `@swamp/factory/drive`: takes one item through its stages. Inputs `item`,
+  `next` (a method ending in `_next`) and `stages` (1 to 8, default 8).
+- `@swamp/factory/heal` (from 2026.12.29.2): drives the stuck items by one stage
+  each, for cron. Inputs `prefix` (such as `acme-`), `next`, `quiet` (20
+  minutes), `most` (10 items) and `minutes` (120, above your longest stage). It
+  makes a behavior `healer-<prefix>`, of a type in `lease`.
 
 **Dependencies:** item, findings, evidence.
 
