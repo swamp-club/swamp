@@ -20,14 +20,11 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { waitFor } from "@swamp-club/swamp-testing";
 import {
-  REMOTE_PROTOCOL_VERSION,
-  RemoteMethod,
   type RunSourceParams,
   SOURCE_CONFIG_PATH,
-  WorkerCapability,
   WorkerMethod,
 } from "../src/domain/remote/protocol.ts";
-import { RpcChannel, RpcError } from "../src/domain/remote/rpc_channel.ts";
+import { RpcError } from "../src/domain/remote/rpc_channel.ts";
 import { vaultlessRefusingEvaluate } from "../src/domain/expressions/expression_evaluation_service.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { EventSourceRunner } from "../src/serve/event_sources/event_source_runner.ts";
@@ -41,6 +38,7 @@ import {
 } from "./remote_execution_harness.ts";
 import "./remote_execution_test_model.ts";
 import {
+  handWorker,
   processRuns,
   type SourceRig,
   startRun,
@@ -70,6 +68,7 @@ Deno.test("event source on a worker: an oversize event stops the source as inval
       type: rig.type,
       signal: { workflow: "fulfil-order", key: "order-event", payload: {} },
     }, {
+      place: () => ({ kind: "serve" }),
       build: () => rig.build({ mode: "huge" }),
       leads: () => true,
       typesSettled: () => true,
@@ -223,48 +222,6 @@ function configRequest(rig: SourceRig, credential: string): Promise<Response> {
     method: "POST",
     headers: { authorization: `Bearer ${credential}` },
   });
-}
-
-/** a worker that speaks the protocol by hand, so it can break its rules */
-async function handWorker(rig: SourceRig, name: string) {
-  const socket = new WebSocket(rig.orchestrator.serverUrl);
-  const channel = new RpcChannel({ send: (data) => socket.send(data) });
-  socket.onmessage = ({ data }) => channel.handleRaw(data);
-  const closed = Promise.withResolvers<void>();
-  socket.onclose = () => closed.resolve();
-  await new Promise((resolve) => socket.onopen = resolve);
-  const runs: { params: RunSourceParams; end: () => void }[] = [];
-  channel.register(WorkerMethod.runSource, (params) => {
-    const ended = Promise.withResolvers<unknown>();
-    runs.push({
-      params: params as RunSourceParams,
-      end: () => ended.resolve({ status: "returned" }),
-    });
-    return ended.promise;
-  });
-  await channel.call(RemoteMethod.enroll, {
-    token: await rig.orchestrator.mintToken(name),
-    instanceUuid: crypto.randomUUID(),
-    machineId: crypto.randomUUID(),
-    protocolVersion: REMOTE_PROTOCOL_VERSION,
-    swampVersion: "test",
-    platform: "linux",
-    arch: "x86_64",
-    capabilities: [WorkerCapability.eventSource],
-  });
-  return {
-    runs,
-    emit: (runId: string) =>
-      channel.call(RemoteMethod.emitEvent, {
-        runId,
-        emitted: { event: { id: "forged", body: {} } },
-      }),
-    async [Symbol.asyncDispose]() {
-      channel.close();
-      socket.close();
-      await closed.promise;
-    },
-  };
 }
 
 Deno.test("event source on a worker: an emit counts only from the worker that runs the source, and only for its current run", async () => {

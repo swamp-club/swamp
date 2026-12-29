@@ -823,12 +823,14 @@ Deno.test("HealthCollector: heap pressure is a component and an admin memory blo
   assertEquals("memory" in without, false);
 });
 
-Deno.test("HealthCollector: a stopped event source degrades health, any other state does not", async () => {
+Deno.test("HealthCollector: a stopped event source or one without a worker degrades health, any other state does not", async () => {
   const source = (state: string) => ({
     name: `source-${state}`,
     type: "@acme/kafka",
     workflow: "deploy",
     state,
+    worker: null,
+    waitingFor: null,
     lastEventAt: null,
     restarts: 0,
     waiting: null,
@@ -850,6 +852,13 @@ Deno.test("HealthCollector: a stopped event source degrades health, any other st
     "1 of 6 stopped: source-stopped",
   );
   assertEquals(degraded.eventSources?.length, 6);
+  const unplaced = await collect(["running", "stopped", "unplaced"]);
+  assertEquals(classifyHealthStatus(true, unplaced.components), "degraded");
+  assertEquals(
+    unplaced.components.find((c) => c.name === "event-sources")?.message,
+    "1 of 3 stopped: source-stopped; 1 of 3 without a worker: source-unplaced",
+  );
+  assertEquals((await component(["unplaced"]))?.healthy, false);
   assertEquals(await component([]), undefined);
   assertEquals("eventSources" in await collect([]), false);
 });

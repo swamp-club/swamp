@@ -26,9 +26,10 @@ import {
   type RunSourceResult,
   RunSourceResultSchema,
   type SourceConfigResponse,
+  WORKER_DRAINING,
   WorkerMethod,
 } from "../../domain/remote/protocol.ts";
-import type { RpcChannel } from "../../domain/remote/rpc_channel.ts";
+import { type RpcChannel, RpcError } from "../../domain/remote/rpc_channel.ts";
 import { parseUntrusted } from "../../domain/untrusted_parse.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import type { BundleRegistry } from "../bundle_registry.ts";
@@ -44,6 +45,16 @@ export interface EventSourcePlacement {
   readonly channel: () => RpcChannel;
   readonly runs: SourceRuns;
   readonly bundles: BundleRegistry;
+  /** called when a run ends without the worker's answer, so it may still go on there */
+  readonly unconfirmed: () => void;
+}
+
+/** the worker left or is leaving, which says nothing about the source */
+export class SourceWorkerGoneError extends Error {
+  constructor(worker: string, reason: string) {
+    super(`on worker '${worker}': ${reason}`);
+    this.name = "SourceWorkerGoneError";
+  }
 }
 
 export interface WorkerEventSourceOptions {
@@ -67,7 +78,12 @@ export class WorkerEventSource implements EventSource {
     if (signal.aborted) return;
     const { name, type, placement, bundleFingerprint, config } = this.#options;
     const { worker, runs } = placement;
-    const channel = placement.channel();
+    let channel: RpcChannel;
+    try {
+      channel = placement.channel();
+    } catch (error) {
+      throw new SourceWorkerGoneError(worker, messageOf(error));
+    }
     const run = runs.open({ worker, channel, bundleFingerprint, config, emit });
     const close = () => runs.close(run);
     // added before the call's own listener, so no emit counts once it cancels
@@ -93,12 +109,17 @@ export class WorkerEventSource implements EventSource {
         ? answer.data
         : { status: "failed", error: "its answer was out of form" };
     } catch (error) {
+      const answered = error instanceof RpcError;
+      if (!answered) placement.unconfirmed();
       if (signal.aborted) {
         logger.debug(
           "Event source {source} on worker {worker} ended without an answer: {error}",
           { source: name, worker, error: messageOf(error) },
         );
         return;
+      }
+      if (!answered || error.code === WORKER_DRAINING) {
+        throw new SourceWorkerGoneError(worker, messageOf(error));
       }
       result = { status: "failed", error: messageOf(error) };
     } finally {

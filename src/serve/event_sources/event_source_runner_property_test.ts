@@ -22,6 +22,10 @@ import fc from "fast-check";
 import { vaultlessRefusingEvaluate } from "../../domain/expressions/expression_evaluation_service.ts";
 import { EventSourceHost } from "./event_source_host.ts";
 import {
+  type EventSourcePlacement,
+  SourceWorkerGoneError,
+} from "./worker_event_source.ts";
+import {
   orderEvent,
   ScriptedSender,
   SkippingClock,
@@ -30,7 +34,17 @@ import {
 
 const turn = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-type Command = "lead" | "gain" | "lose" | "emit" | "throw" | "reload" | "drop";
+type Command =
+  | "lead"
+  | "gain"
+  | "lose"
+  | "emit"
+  | "throw"
+  | "gone"
+  | "unplace"
+  | "place"
+  | "reload"
+  | "drop";
 
 Deno.test("EventSourceHost: whatever happens to it, a source never runs twice at once and no emit resolves after its abort", async () => {
   await fc.assert(
@@ -42,6 +56,9 @@ Deno.test("EventSourceHost: whatever happens to it, a source never runs twice at
           "lose",
           "emit",
           "throw",
+          "gone",
+          "unplace",
+          "place",
           "reload",
           "drop",
         ),
@@ -54,9 +71,21 @@ Deno.test("EventSourceHost: whatever happens to it, a source never runs twice at
         let leads = true;
         let resolvedLate = 0;
         let emit = () => {};
-        let fail = () => {};
+        let fail = (_error: Error) => {};
+        let placed = true;
+        let places = 0;
+        let mostPlaces = 0;
         const code = () => {};
         const host = new EventSourceHost([sourceEntry()], {
+          place: () => {
+            if (!placed) return { kind: "waiting", waitingFor: "a worker" };
+            mostPlaces = Math.max(mostPlaces, ++places);
+            return {
+              kind: "worker",
+              placement: { worker: "w-1" } as EventSourcePlacement,
+              release: () => places--,
+            };
+          },
           build: () =>
             Promise.resolve({
               kind: "built",
@@ -69,7 +98,7 @@ Deno.test("EventSourceHost: whatever happens to it, a source never runs twice at
                     most = Math.max(most, ++running);
                     try {
                       await new Promise<void>((resolve, reject) => {
-                        fail = () => reject(new Error("x"));
+                        fail = reject;
                         emit = () => {
                           context.emit(orderEvent()).then(() => {
                             if (context.signal.aborted) resolvedLate++;
@@ -105,7 +134,10 @@ Deno.test("EventSourceHost: whatever happens to it, a source never runs twice at
           if (command === "gain") leads = true;
           if (command === "lose") leads = false;
           if (command === "emit") emit();
-          if (command === "throw") fail();
+          if (command === "throw") fail(new Error("x"));
+          if (command === "gone") fail(new SourceWorkerGoneError("w-1", "x"));
+          if (command === "unplace") placed = false;
+          if (command === "place") placed = true;
           if (command === "reload") {
             work.push(
               host.reconcile([sourceEntry({ config: { n: config++ } })]),
@@ -117,7 +149,8 @@ Deno.test("EventSourceHost: whatever happens to it, a source never runs twice at
         await Promise.all(work);
         await host.stop();
         assert(most <= 1, `${most} runs at once`);
-        assertEquals(running, 0);
+        assert(mostPlaces <= 1, `${mostPlaces} places at once`);
+        assertEquals([running, places], [0, 0]);
         assertEquals(resolvedLate, 0);
       },
     ),

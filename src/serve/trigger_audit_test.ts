@@ -708,6 +708,8 @@ Deno.test("auditEventSourceNotice: starts, ends and refusals are recorded on the
     message: "zq",
   });
   audit({ kind: "refused", code: "busy", event: '"e-2"' });
+  audit({ kind: "started", worker: "plant-7" });
+  audit({ kind: "ended", reason: "worker_gone", worker: "plant-7" });
   assertEquals(
     events.map((event) => [event.action, event.outcome, event.detail]),
     [
@@ -740,6 +742,16 @@ Deno.test("auditEventSourceNotice: starts, ends and refusals are recorded on the
         "workflow.event_source.refused",
         "failure",
         'source=orders type=@acme/kafka errorCode=busy event="e-2"',
+      ],
+      [
+        "workflow.event_source.start",
+        "success",
+        "source=orders type=@acme/kafka worker=plant-7",
+      ],
+      [
+        "workflow.event_source.stop",
+        "failure",
+        "source=orders type=@acme/kafka reason=worker_gone worker=plant-7",
       ],
     ],
   );

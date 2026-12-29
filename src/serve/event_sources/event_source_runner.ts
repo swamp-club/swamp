@@ -34,21 +34,29 @@ import {
   untrustedMessage,
 } from "./event_source_builder.ts";
 import type { EventSourceConfigEntry } from "./event_source_config.ts";
+import type { SourcePlace } from "./source_placements.ts";
+import {
+  type EventSourcePlacement,
+  SourceWorkerGoneError,
+} from "./worker_event_source.ts";
 
 const logger = getSwampLogger(["serve", "event-sources"]);
 
 export const FIRST_RESTART_MS = 1_000;
 export const LONGEST_RESTART_MS = 5 * 60_000;
 const STANDBY_CHECK_MS = 1_000;
+const PLACE_CHECK_MS = 1_000;
 /** told of any sooner, every start still being recorded would be a refusal */
 const QUIET_WAIT_MS = 5_000;
 
 /**
  * standby: this instance may not start it now. Only stopped needs an operator;
+ * unplaced: it waits for a worker;
  * stopping: told to end, and its code has not returned yet
  */
 export type EventSourceState =
   | "standby"
+  | "unplaced"
   | "starting"
   | "running"
   | "retrying"
@@ -60,16 +68,29 @@ export interface EventSourceRunnerStatus {
   readonly lastEventAt?: number;
   readonly restarts: number;
   readonly waiting?: EventWait;
+  /** the worker it runs on, unless it runs in serve */
+  readonly worker?: string;
+  /** what an unplaced source needs before it can start */
+  readonly waitingFor?: string;
   /** may repeat an extension's own error, so it is for admins and the log only */
   readonly lastError?: string;
 }
 
 export type EventSourceNotice =
-  | { readonly kind: "started" }
+  | { readonly kind: "started"; readonly worker?: string }
   | {
     readonly kind: "ended";
-    /** ended: shutdown, reload or a lost lead; the others are the source's own */
-    readonly reason: "ended" | "returned" | "failed" | "stopped";
+    /**
+     * ended: shutdown, reload or a lost lead; worker_gone: its worker left; the
+     * others are the source's own
+     */
+    readonly reason:
+      | "ended"
+      | "returned"
+      | "failed"
+      | "stopped"
+      | "worker_gone";
+    readonly worker?: string;
     readonly code?: string;
     readonly event?: string;
     readonly message?: string;
@@ -77,7 +98,14 @@ export type EventSourceNotice =
   | { readonly kind: "refused"; readonly code: string; readonly event: string };
 
 export interface EventSourceRunnerDeps {
-  readonly build: (entry: EventSourceConfigEntry) => Promise<EventSourceBuild>;
+  readonly place: (
+    entry: EventSourceConfigEntry,
+    options: { readonly lastFailedOn?: string },
+  ) => SourcePlace;
+  readonly build: (
+    entry: EventSourceConfigEntry,
+    placement: EventSourcePlacement | undefined,
+  ) => Promise<EventSourceBuild>;
   /** whether this instance may act for sources now */
   readonly leads: () => boolean;
   /** false while a reload replaces extension types, when one may be missing */
@@ -101,7 +129,11 @@ export interface EventSourceRunnerDeps {
 type RunEnd =
   | { readonly kind: "stopped" }
   | { readonly kind: "ended" }
-  | { readonly kind: "failed"; readonly message: string };
+  | {
+    readonly kind: "failed";
+    readonly message: string;
+    readonly workerGone: boolean;
+  };
 
 /** runs one configured source, one run at a time, until it is stopped or cannot go on */
 export class EventSourceRunner {
@@ -118,6 +150,9 @@ export class EventSourceRunner {
   #restarts = 0;
   #waiting: EventWait | undefined;
   #lastError: string | undefined;
+  #worker: string | undefined;
+  #waitingFor: string | undefined;
+  #lastFailedOn: string | undefined;
 
   constructor(entry: EventSourceConfigEntry, deps: EventSourceRunnerDeps) {
     this.entry = entry;
@@ -174,6 +209,10 @@ export class EventSourceRunner {
         : {}),
       restarts: this.#restarts,
       ...(this.#waiting !== undefined ? { waiting: this.#waiting } : {}),
+      ...(this.#worker !== undefined ? { worker: this.#worker } : {}),
+      ...(this.#state === "unplaced" && this.#waitingFor !== undefined
+        ? { waitingFor: this.#waitingFor }
+        : {}),
       ...(this.#lastError !== undefined ? { lastError: this.#lastError } : {}),
     };
   }
@@ -188,29 +227,55 @@ export class EventSourceRunner {
         await clock.sleep(STANDBY_CHECK_MS, signal);
         continue;
       }
-      this.#state = "starting";
-      const build = await this.#deps.build(this.entry);
-      if (signal.aborted) return;
-      let failure: string;
-      let delivered = false;
-      if (build.kind === "operator") {
-        return this.#stopFor({ code: "not_startable", message: build.message });
-      } else if (build.kind === "passing") {
-        failure = build.message;
-      } else {
-        const before = this.#delivered;
-        const end = await this.#runOnce(build.built);
-        if (end.kind === "stopped" || signal.aborted) return;
-        // a lost lead: the loop's start decides when it may run again
-        if (end.kind === "ended") {
-          this.#state = "standby";
-          await clock.sleep(STANDBY_CHECK_MS, signal);
-          continue;
-        }
-        failure = end.message;
-        delivered = this.#delivered > before;
+      const place = this.#deps.place(
+        this.entry,
+        this.#lastFailedOn === undefined
+          ? {}
+          : { lastFailedOn: this.#lastFailedOn },
+      );
+      if (place.kind === "waiting") {
+        this.#toldUnplaced(place.waitingFor);
+        await clock.sleep(PLACE_CHECK_MS, signal);
+        continue;
       }
-      if (delivered) delay = FIRST_RESTART_MS;
+      this.#waitingFor = undefined;
+      this.#state = "starting";
+      let failure: string;
+      let startAfresh = false;
+      try {
+        const placement = place.kind === "worker" ? place.placement : undefined;
+        this.#worker = placement?.worker;
+        const build = await this.#deps.build(this.entry, placement);
+        if (signal.aborted) return;
+        if (build.kind === "operator") {
+          return this.#stopFor({
+            code: "not_startable",
+            message: build.message,
+          });
+        } else if (build.kind === "passing") {
+          failure = build.message;
+        } else {
+          const before = this.#delivered;
+          const startedAt = clock.now();
+          const end = await this.#runOnce(build.built);
+          if (end.kind === "stopped" || signal.aborted) return;
+          // a lost lead: the loop's start decides when it may run again
+          if (end.kind === "ended") {
+            this.#state = "standby";
+            await clock.sleep(STANDBY_CHECK_MS, signal);
+            continue;
+          }
+          failure = end.message;
+          if (!end.workerGone) this.#lastFailedOn = this.#worker;
+          // rare network cuts must not add up to a long wait
+          startAfresh = this.#delivered > before ||
+            (end.workerGone && clock.now() - startedAt >= LONGEST_RESTART_MS);
+        }
+      } finally {
+        this.#worker = undefined;
+        if (place.kind === "worker") place.release();
+      }
+      if (startAfresh) delay = FIRST_RESTART_MS;
       this.#restarts++;
       this.#lastError = failure;
       this.#state = "retrying";
@@ -279,13 +344,23 @@ export class EventSourceRunner {
 
     this.#state = "running";
     this.#firstOutcome.resolve();
-    this.#deps.onNotice(this.entry, { kind: "started" });
-    logger.info("Event source {source} started", { source: this.entry.name });
+    const on = this.#worker === undefined ? {} : { worker: this.#worker };
+    this.#deps.onNotice(this.entry, { kind: "started", ...on });
+    if (this.#worker === undefined) {
+      logger.info("Event source {source} started", { source: this.entry.name });
+    } else {
+      logger.info("Event source {source} started on worker {worker}", {
+        source: this.entry.name,
+        worker: this.#worker,
+      });
+    }
     let failure: string | undefined;
+    let workerGone = false;
     try {
       await built.source.run({ emit: (event) => emitter.emit(event), signal });
     } catch (error) {
       failure = built.shownError(error);
+      workerGone = error instanceof SourceWorkerGoneError;
     }
     const ended = signal.aborted;
     // a send left behind by a source that did not wait for it ends first
@@ -295,13 +370,32 @@ export class EventSourceRunner {
     if (stopped) return { kind: "stopped" };
     this.#deps.onNotice(this.entry, {
       kind: "ended",
-      reason: ended ? "ended" : failure === undefined ? "returned" : "failed",
+      reason: ended
+        ? "ended"
+        : failure === undefined
+        ? "returned"
+        : workerGone
+        ? "worker_gone"
+        : "failed",
+      ...on,
     });
     if (ended) return { kind: "ended" };
     return {
       kind: "failed",
       message: failure ?? "its run returned without being told to stop",
+      workerGone,
     };
+  }
+
+  #toldUnplaced(waitingFor: string): void {
+    this.#state = "unplaced";
+    this.#firstOutcome.resolve();
+    if (this.#waitingFor === waitingFor) return;
+    this.#waitingFor = waitingFor;
+    logger.warn("Event source {source} does not run: it waits for {what}", {
+      source: this.entry.name,
+      what: waitingFor,
+    });
   }
 
   #toldOfWait(wait: EventWait): void {
@@ -336,6 +430,7 @@ export class EventSourceRunner {
       code: stop.code,
       message: this.#lastError,
       ...(stop.event !== undefined ? { event: stop.event } : {}),
+      ...(this.#worker !== undefined ? { worker: this.#worker } : {}),
     });
   }
 }

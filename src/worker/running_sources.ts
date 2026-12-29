@@ -26,6 +26,8 @@ import {
   RunSourceParamsSchema,
   type RunSourceResult,
   RunSourceResultSchema,
+  SourceSettledParamsSchema,
+  WORKER_DRAINING,
   WorkerMethod,
 } from "../domain/remote/protocol.ts";
 import {
@@ -99,6 +101,12 @@ export class RunningSources {
   }
 
   register(connection: SourceConnection): void {
+    connection.channel.register(WorkerMethod.sourceSettled, async (raw) => {
+      const { source } = SourceSettledParamsSchema.parse(raw);
+      // the latest run waited for the one before it, so its end covers both
+      await this.#latest.get(source)?.gone;
+      return {};
+    });
     connection.channel.register(WorkerMethod.runSource, async (raw, ctx) => {
       const params = RunSourceParamsSchema.parse(raw);
       const gone = Promise.withResolvers<void>();
@@ -271,7 +279,7 @@ export class RunningSources {
 
 function drainingError(): RpcError {
   return new RpcError({
-    code: "worker_draining",
+    code: WORKER_DRAINING,
     message: "Worker is stopping, so it runs no event source",
   });
 }

@@ -5903,12 +5903,19 @@ Deno.test("WorkerGateway: sourceChannel gives the connection of a worker that de
       return (error as WorkerNotDispatchableError).reason;
     }
   };
+  const candidate = () => {
+    const [found] = h.gateway.sourceCandidates();
+    return [found.connected, found.runsEventSources, found.status];
+  };
   assertEquals(refusal(), "not_in_pool");
+  assertEquals(h.gateway.sourceCandidates(), []);
   const plain = connectWorkerSocket(h.gateway);
   await enroll(plain.workerChannel);
   assertEquals([refusal(), wired], ["no_event_sources", []]);
+  assertEquals(candidate(), [true, false, "idle"]);
   plain.dropSocket();
   assertEquals(refusal(), "disconnected");
+  assertEquals(candidate(), [false, false, "idle"]);
 
   const able = connectWorkerSocket(h.gateway);
   await enroll(able.workerChannel, {
@@ -5916,8 +5923,14 @@ Deno.test("WorkerGateway: sourceChannel gives the connection of a worker that de
     capabilities: [WorkerCapability.eventSource],
   });
   assertEquals([refusal(), wired], [undefined, ["ci-runner-3"]]);
+  assertEquals(candidate(), [true, true, "idle"]);
+  assertEquals(
+    h.gateway.sourceCandidates()[0].channel,
+    h.gateway.sourceChannel("ci-runner-3"),
+  );
   await able.workerChannel.call(RemoteMethod.drain, {});
   assertEquals(refusal(), "draining");
+  assertEquals(candidate(), [true, true, "draining"]);
   able.dropSocket();
   await h.gateway.settled();
 });

@@ -81,6 +81,7 @@ import {
   workerLabelRefusal,
 } from "../domain/models/worker/enrollment_token_model.ts";
 import type { SourceRuns } from "./source_runs.ts";
+import type { SourceCandidate } from "../domain/remote/source_placement.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import {
   type ObservationAttributes,
@@ -248,6 +249,11 @@ export interface WorkerSnapshot {
   capacity: number;
   activeDispatchIds: string[];
   verifyFailureReason?: string;
+}
+
+export interface SourceWorker extends SourceCandidate {
+  /** null while the worker is away */
+  readonly channel: RpcChannel | null;
 }
 
 interface WorkerEntry {
@@ -1422,6 +1428,29 @@ export class WorkerGateway {
     };
   }
 
+  #runsEventSources(entry: WorkerEntry): boolean {
+    return this.#options.sourceRuns !== undefined &&
+      entry.capabilities.includes(WorkerCapability.eventSource);
+  }
+
+  sourceCandidates(): SourceWorker[] {
+    return [...this.#workers.values()].map((entry) => {
+      // as sourceChannel: a socket not wired yet would refuse the source's emits
+      const channel = entry.wiredChannel?.closed ? null : entry.wiredChannel;
+      return {
+        name: entry.name,
+        instanceUuid: entry.instanceUuid,
+        labels: { ...entry.labels },
+        platform: entry.platform,
+        arch: entry.arch,
+        status: entry.status,
+        connected: channel !== null,
+        runsEventSources: this.#runsEventSources(entry),
+        channel,
+      };
+    });
+  }
+
   /** the connection to start an event source on; a source takes no dispatch slot */
   sourceChannel(name: string): RpcChannel {
     const entry = this.#workers.get(name);
@@ -1434,10 +1463,7 @@ export class WorkerGateway {
     if (entry.status === "unverified" || entry.status === "draining") {
       throw new WorkerNotDispatchableError(name, entry.status);
     }
-    if (
-      this.#options.sourceRuns === undefined ||
-      !entry.capabilities.includes(WorkerCapability.eventSource)
-    ) {
+    if (!this.#runsEventSources(entry)) {
       throw new WorkerNotDispatchableError(name, "no_event_sources");
     }
     return channel;

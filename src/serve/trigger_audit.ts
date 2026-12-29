@@ -331,12 +331,13 @@ export function auditEventSourceNotice(
     });
   switch (notice.kind) {
     case "started":
-      return audit("start", "success", {});
+      return audit("start", "success", { worker: notice.worker });
     case "ended":
       return audit("stop", notice.reason === "ended" ? "success" : "failure", {
         reason: notice.reason,
         errorCode: notice.code,
         event: auditedEventId(notice.event),
+        worker: notice.worker,
       });
     case "refused":
       return audit("refused", "failure", {

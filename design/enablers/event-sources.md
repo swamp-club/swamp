@@ -1,7 +1,7 @@
 ---
 audience: maintainer, extension-author
 enables: [extensions, serve]
-last-verified: 2026-12-29 @ b1aeb7368
+last-verified: 2026-12-29 @ 9f57805d3
 ---
 
 # Event sources
@@ -56,7 +56,8 @@ it needs an upstream that redelivers what was not acknowledged.
 
 ## Where a source runs
 
-In the serve process, not in a Worker. Clients for external systems hold sockets
+In the serve process, not in a Worker, unless `serve.yaml` places it on a remote
+worker. Clients for external systems hold sockets
 and native handles that a Worker would only move, and a Worker is no security
 boundary: a trusted extension's code already runs in serve. The cost is that a
 source which blocks the event loop slows everything serve does, which the author
@@ -64,10 +65,44 @@ documentation says plainly.
 
 ### On a worker
 
-A source can also run on a remote worker, but nothing places one there yet:
-`serve.yaml` has no field for it, serve passes `buildEventSource` no
-`placement`, and no command makes a worker declare that it can. What follows is
-the mechanism such a placement will use.
+An entry with `target`, `labels` or `platform` runs on a remote worker, for an
+upstream that serve cannot reach. `swamp worker connect` declares that it can run
+one; an older worker does not, and is never chosen.
+
+```yaml
+event-sources:
+  - name: line-7
+    type: "@acme/mqtt"
+    labels: { site: plant-7 }
+    signal: { workflow: inspect, key: reading }
+```
+
+- **Choosing.** `chooseSourceWorker` takes a connected worker that is neither
+  unverified nor draining and meets the placement: the one with the fewest
+  sources, then by name. `labels` and `platform` must all match, as on a step.
+  `target` stands in for both and is the worker's name only. A step's target also
+  matches an instance id, but the worker sends that itself.
+- **One place at a time.** `SourcePlacements` chooses and reserves in one turn. A
+  run that ended without the worker's answer (a cut connection, a stop it did not
+  confirm) holds the source back, wherever it is placed next, until the same
+  worker process answers `worker.source.settled` or 60 s have passed. By then a
+  live worker has noticed the cut and killed the process. A worker cut off for its
+  token leaves no hold, since nothing it still sends counts.
+- **Moving.** A source moves only when its run ends. After a crash or an error the
+  worker it failed on comes last, and is used again when no other matches. A
+  worker that left or drained is not marked so. A better worker that appears moves
+  nothing.
+- **Waiting.** With no worker, or while held, the source is `unplaced`: it looks
+  again every second, reads no secret, and counts no restart.
+
+| What happens                                 | What the source does                                                       |
+| -------------------------------------------- | -------------------------------------------------------------------------- |
+| The control connection drops                 | Starts on a matching worker once the old one is back and says it ended, or after 60 s |
+| The worker drains                            | Starts elsewhere once the worker has answered that it ended                 |
+| Its child process crashes                    | Starts again after the usual wait; serve and the worker's other work go on   |
+| The worker's token is revoked or expires     | Ends at once and starts on another worker                                    |
+| Serve restarts or loses the lead             | The connection drops, and the new leader starts it                           |
+| `swamp serve reload` changes entry or code   | The old code must have returned first, as for a source in serve              |
 
 The split is at the `EventSource` port. `EventSourceRunner` drives a
 `WorkerEventSource`, which is an `EventSource` like any other; its `run` starts
@@ -90,9 +125,9 @@ extension does not change.
 - **Config is read in serve, at each start**, and checked there against
   `configSchema`. The values go to the child over the data plane; the worker
   parses them again, since a parsed value need not survive JSON.
-- **A lost worker ends the run.** A dropped connection is a failed `run`, which
-  the runner starts again after its usual wait. A source is not held across a
-  drop as a dispatch is: its upstream redelivers.
+- **A lost worker ends the run.** The run is not resumed on a new connection as a
+  dispatch is: its upstream redelivers. The runner's usual wait applies, and
+  starts over after a run of 5 min or more, so rare cuts do not add up.
 - **The environment is the worker's own**, without swamp's credentials. Serve's
   is not shipped, so an `@env=` reference is read in serve.
 
@@ -128,13 +163,19 @@ event-sources:
   `@env=`, `@file=` and `@vault=` references at any depth, then the type's
   `configSchema`. It is read each time the source starts, so a rotated secret
   reaches a source when it next starts, not before.
+- `target`, `labels` and `platform` place the source on a
+  [worker](#on-a-worker). An empty one is refused rather than read as none, which
+  would run the source in serve. `@file=` names a file on serve wherever the
+  source runs.
 - `event-sources-enabled: false` or `--no-event-sources` runs none. There is no
   flag to define one.
 - An entry whose form is wrong stops serve from starting and a reload from
   applying. An entry whose type is missing, untrusted or refuses its config stops
   that source alone. `swamp serve check-config` finds both, and a workflow that is
   missing or never takes the key. It warns when no grant file allows the signal;
-  stored grants are in the datastore, which it never reads.
+  stored grants are in the datastore, which it never reads. It also warns when a
+  source is placed without a `target` and by no label key in
+  `reserved-worker-labels`. Whether a worker will match it cannot tell.
 
 The principal is `service:event-source`. It needs an `allow` for `signal` on the
 workflow; the run a signal starts is decided for `service:signal-trigger` as for
@@ -208,9 +249,11 @@ runs every source.
 
 ## What is reported
 
-Admin health lists each source with its state, the time of its last event, how
-often it started again, and what it waits for. A stopped source makes health
-`degraded`; `/ready` does not change. Starts, stops and refusals are audited
+Admin health lists each source with its state, its worker, the time of its last
+event, how often it started again, and what it waits for. A source that is
+stopped, or has no worker (`unplaced`), makes health `degraded`; `/ready` does
+not change. A reload reports an unplaced source as a warning and does not count it
+as in force. Starts, stops and refusals are audited
 ([serve audit](serve-audit.md)), and with `--json` a stop is a line with status
 `event_source_stopped`.
 
@@ -223,7 +266,20 @@ author put in it.
 
 - Delivery is at least once. A repeat is recognised only while the first
   delivery's record exists, which for a started run is 7 days after it ends.
-- One event at a time per source: one that waits holds up those behind it.
+- One event at a time per source: one that waits holds up those behind it. On a
+  worker each event also costs a round trip to serve.
+- A worker that runs a source gets its config, secrets included, and can invent
+  events for it, though for no other source. The placement decides who that is,
+  and after a failure or a lost connection it may be every worker that matches.
+  Use `target`, or a label key in `reserved-worker-labels` that the worker's token
+  binds. Whether the collective is trusted is still checked in serve, for every
+  event.
+- A short network cut restarts a source on a worker.
+- A new leader knows of no hold, so it may start a source while a worker that was
+  cut off with the old one still ends it. Both read the upstream for that time; no
+  event is lost, and a repeat starts nothing.
+- Nothing caps how many sources a worker runs, and `--remote-only` is about steps:
+  a source without a placement still runs in serve.
 - A signal's payload may be 16 KiB. Map the fields the workflow needs, not the
   whole event.
 - Anyone who can write to the upstream can send an event that is refused, and so
@@ -242,7 +298,9 @@ author put in it.
   reloaded.
 - Upgrade every serve before adding a grant that names `service:event-source`; an
   older one refuses the principal. An older one also refuses a `version: 2` file
-  with `event-sources`.
+  with `event-sources`. Upgrade them before placing a source, too: an older one
+  refuses the fields in a `version: 2` file, and with another version it ignores
+  them and runs the source itself.
 
 ## The extension kind
 
@@ -281,9 +339,8 @@ slow upstream raises it.
 ## Not in scope
 
 Providers for real systems, checkpoints for systems that do not redeliver, and
-delivering several events of one source at once. For sources on workers: placing
-one from `serve.yaml`, choosing the worker, moving to another when it is lost,
-and naming the worker in health and audit.
+delivering several events of one source at once. For sources on workers: running
+one on several workers at once, and moving one to balance the load.
 
 ## Domain model
 
@@ -299,6 +356,9 @@ and naming the worker in health and audit.
 | EventSourceRunner       | Entity         | `src/serve/event_sources/`  |
 | EventSignalEmitter      | Service        | `src/serve/event_sources/`  |
 | RefusedEvent            | Value Object   | `src/domain/event_sources/` |
+| SourcePlacement         | Value Object   | `src/domain/remote/`        |
+| chooseSourceWorker      | Domain Service | `src/domain/remote/`        |
+| SourcePlacements        | Service        | `src/serve/event_sources/`  |
 | WorkerEventSource       | Adapter        | `src/serve/event_sources/`  |
 | SourceRuns              | Registry       | `src/serve/`                |
 | RunningSources          | Service        | `src/worker/`               |

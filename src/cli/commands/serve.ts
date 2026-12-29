@@ -521,6 +521,7 @@ import { HttpTelemetrySender } from "../../infrastructure/telemetry/http_telemet
 import { USER_AGENT } from "../load_identity.ts";
 import { CapabilityService } from "../../serve/capability_service.ts";
 import {
+  DEFAULT_GRACE_WINDOW_MS,
   fleetMemberSuffix,
   WorkerGateway,
 } from "../../serve/worker_gateway.ts";
@@ -1096,6 +1097,8 @@ import {
   createServeEventSources,
   eventSourceHealth,
 } from "../../serve/event_sources/event_source_wiring.ts";
+import { SourcePlacements } from "../../serve/event_sources/source_placements.ts";
+import { SourceRuns } from "../../serve/source_runs.ts";
 import { writeServeJsonLine } from "./serve_json_line.ts";
 export { checkOAuthClientSecret } from "./serve_check_config.ts";
 export {
@@ -3073,6 +3076,7 @@ export const serveCommand = new Command()
     runDetached(() => gatePassKeeper?.start(GATE_PASS_KEEPER_INTERVAL_MS));
     // bound once boot builds the owner check below
     const workerOwnerCheck: { alive?: PendingOwnerAlive } = {};
+    const sourceRuns = new SourceRuns();
     const workerGateway = new WorkerGateway({
       workerOwnerAlive: (owner) =>
         workerOwnerCheck.alive?.(owner) ?? Promise.resolve(true),
@@ -3081,6 +3085,7 @@ export const serveCommand = new Command()
       repoDir: resolvedRepoDir,
       repoContext,
       capabilityService,
+      sourceRuns,
       ...(syncService
         ? {
           pushWorkerRecords: () =>
@@ -3096,7 +3101,10 @@ export const serveCommand = new Command()
         : {}),
       onWorkerIdle: (worker) => dispatchService.notifyWorkerIdle(worker),
       onGraceExpired: (worker) => dispatchService.notifyGraceExpired(worker),
-      onWorkerRemoved: (worker) => dispatchService.notifyWorkerRemoved(worker),
+      onWorkerRemoved: (worker) => {
+        sourcePlacements.workerRemoved(worker);
+        dispatchService.notifyWorkerRemoved(worker);
+      },
       onWorkerEnrolled: (worker) =>
         dispatchService.notifyWorkerEnrolled(worker),
       onWorkerDraining: (worker) =>
@@ -3144,6 +3152,13 @@ export const serveCommand = new Command()
         };
       },
     });
+    const sourcePlacements = new SourcePlacements({
+      gateway: workerGateway,
+      runs: sourceRuns,
+      bundles: bundleRegistry,
+      holdMs: DEFAULT_GRACE_WINDOW_MS,
+      now: Date.now,
+    });
     dispatchService.bindGateway(workerGateway);
     setRemoteStepDispatcher(dispatchService);
     setEnrollmentTokenWriteOrdering((fn) =>
@@ -3185,6 +3200,7 @@ export const serveCommand = new Command()
       sessions: workerGateway.sessions,
       dispatches: dispatchRegistry,
       bundles: bundleRegistry,
+      sourceRuns,
       workerReads: capabilityService,
       onFirstWrite: (dispatch) => dispatchService.recordFirstWrite(dispatch),
     });
@@ -6461,6 +6477,7 @@ export const serveCommand = new Command()
       defaultVault: repoMarker?.defaultVault,
       leads: () => leaderWorkStarted && leadsScheduledFires(),
       trustedCollectives: () => trustedCollectives,
+      placements: sourcePlacements,
       ...(isJson ? { writeJsonLine: writeServeJsonLine } : {}),
     });
     if (enableSchedule) {

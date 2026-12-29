@@ -403,6 +403,34 @@ event-sources:
   `swamp serve --no-event-sources` runs none; the check still reads them unless
   the file sets `event-sources-enabled: false`.
 
+### On a remote worker
+
+When serve cannot reach the external system, place the source on a
+`swamp worker connect` worker that can:
+
+```yaml
+event-sources:
+  - name: line-7
+    type: "@acme/mqtt"
+    target: plant-7 # a worker's name, or use labels: / platform: as on a step
+    signal: { workflow: inspect, key: reading }
+```
+
+- The worker gets the source's config, secrets included, and can invent events
+  for it. Use `target`, or a label key listed in `reserved-worker-labels`: a
+  worker sets any other label and its platform itself. `check-config` warns, but
+  cannot tell whether a worker will match.
+- State `unplaced` in admin health means that no connected worker matches, or
+  that one was lost and may still run the source; `waitingFor` says which.
+  Health is `degraded`, and the source starts by itself: connect or upgrade a
+  worker.
+- When its worker drains or loses its token, the source starts on another that
+  matches. After a cut connection it first waits for the worker, 60 s at most.
+- `@file=` names a file on serve, not on the worker. A source takes no dispatch
+  slot, and `--remote-only` does not move one to a worker.
+- Upgrade every serve before adding these fields, and each worker that should
+  run a source.
+
 To write one, see
 [event-source/api.md](../extension/references/event-source/api.md).
 
