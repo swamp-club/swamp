@@ -1929,6 +1929,11 @@ export function startStartServer(
         return;
       }
       detach = session.attach({
+        size: ({ cols, rows }) => {
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: "size", cols, rows }));
+          }
+        },
         data: (bytes) => {
           if (socket.readyState === WebSocket.OPEN) socket.send(bytes);
         },

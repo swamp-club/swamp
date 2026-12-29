@@ -43,7 +43,18 @@ import { LAUNCHER_EXPORTED_VARS } from "./terminal_launcher.ts";
 const SCROLLBACK_BYTES = 512 * 1024;
 // a device path such as /dev/ttys004; anything longer is not one
 const TTY_PATH_MAX_BYTES = 256;
-const INITIAL_SIZE = { cols: 120, rows: 40 };
+const TTY_WAIT_MS = 10_000;
+const TTY_POLL_MS = 10;
+const MIN_ROWS = 2;
+// how long a busy agent has to notice a size before the next one replaces it
+const REPAINT_PAUSE_MS = 250;
+
+export interface TerminalSize {
+  readonly cols: number;
+  readonly rows: number;
+}
+
+const INITIAL_SIZE: TerminalSize = { cols: 120, rows: 40 };
 
 // The outer terminal's identity would make the agent assume features of a
 // terminal it is not drawing into.
@@ -76,8 +87,10 @@ export function embeddedTerminalCommand(
   os: string = Deno.build.os,
 ): { args: string[]; env: Record<string, string> } {
   const inner = [
-    `tty > ${posixQuote(input.ttyFile)}`,
     `stty rows ${INITIAL_SIZE.rows} cols ${INITIAL_SIZE.cols} 2>/dev/null`,
+    // after the starting size: a resize waits for this file, so the starting
+    // size can never overwrite one
+    `tty > ${posixQuote(input.ttyFile)}`,
     `export SHELL=${posixQuote(input.userShell)}`,
     // A login, interactive shell loads the user's profile, as a new
     // Terminal.app window does, before the launcher runs.
@@ -121,6 +134,7 @@ export async function readTtyPath(file: string): Promise<string | null> {
 export class Scrollback {
   #chunks: Uint8Array[] = [];
   #size = 0;
+  #trimmed = false;
 
   constructor(private readonly limit: number = SCROLLBACK_BYTES) {}
 
@@ -130,7 +144,13 @@ export class Scrollback {
     // the newest chunk stays even when it alone is over the limit
     while (this.#size > this.limit && this.#chunks.length > 1) {
       this.#size -= this.#chunks.shift()!.byteLength;
+      this.#trimmed = true;
     }
+  }
+
+  /** whether output was dropped, so a replay may not draw the whole screen */
+  get trimmed(): boolean {
+    return this.#trimmed;
   }
 
   get chunks(): readonly Uint8Array[] {
@@ -139,8 +159,14 @@ export class Scrollback {
 }
 
 export interface EmbeddedTerminalViewer {
+  /** the size to draw at from here on: the agent's, whatever the page fits */
+  size(size: TerminalSize): void;
   data(bytes: Uint8Array): void;
   exit(code: number): void;
+}
+
+function pause(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /**
@@ -223,6 +249,8 @@ export class EmbeddedTerminalSession {
   }
 
   attach(viewer: EmbeddedTerminalViewer): () => void {
+    viewer.size(this.#size);
+    if (this.#scrollback.trimmed) this.#repaintDue = true;
     for (const chunk of this.#scrollback.chunks) viewer.data(chunk);
     if (this.#exitCode !== null) viewer.exit(this.#exitCode);
     this.#viewers.add(viewer);
@@ -236,43 +264,80 @@ export class EmbeddedTerminalSession {
 
   // one stty at a time: a burst of resize frames sets the latest size once
   #resizing = false;
-  #pendingSize: { cols: number; rows: number } | null = null;
+  #wanted: TerminalSize | null = null;
+  #size = INITIAL_SIZE;
+  // a page attached to a trimmed history, whose screen only the agent can redraw
+  #repaintDue = false;
 
   async resize(cols: number, rows: number): Promise<void> {
     if (!this.live) return;
-    if (this.#resizing) {
-      this.#pendingSize = { cols, rows };
-      return;
-    }
+    this.#wanted = { cols, rows };
+    if (this.#resizing) return;
     this.#resizing = true;
     try {
-      let next: { cols: number; rows: number } | null = { cols, rows };
-      while (next !== null && this.live) {
-        this.#pendingSize = null;
-        await this.#setSize(next.cols, next.rows);
-        next = this.#pendingSize;
+      const tty = await this.#ttyReady();
+      while (tty !== null && this.#wanted !== null && this.live) {
+        const next: TerminalSize = this.#wanted;
+        this.#wanted = null;
+        await this.#setSize(tty, next);
       }
     } finally {
+      this.#wanted = null;
       this.#resizing = false;
     }
   }
 
-  async #setSize(cols: number, rows: number): Promise<void> {
-    if (this.#tty === null) this.#tty = await readTtyPath(this.#ttyFile);
-    if (this.#tty === null) return;
-    // Setting the size on the terminal signals the agent to redraw.
-    await new Deno.Command("stty", {
+  async #ttyReady(): Promise<string | null> {
+    const deadline = Date.now() + TTY_WAIT_MS;
+    while (this.live) {
+      this.#tty ??= await readTtyPath(this.#ttyFile);
+      if (this.#tty !== null || Date.now() >= deadline) break;
+      await pause(TTY_POLL_MS);
+    }
+    return this.#tty;
+  }
+
+  async #setSize(tty: string, next: TerminalSize): Promise<void> {
+    const before = this.#size;
+    if (this.#repaintDue) {
+      this.#repaintDue = false;
+      // an unchanged size sends the agent no signal, so change it and back
+      if (next.cols === before.cols && next.rows === before.rows) {
+        const rows = next.rows > MIN_ROWS ? next.rows - 1 : next.rows + 1;
+        await EmbeddedTerminalSession.#runStty(tty, { cols: next.cols, rows });
+        await pause(REPAINT_PAUSE_MS);
+      }
+    }
+    // told before the agent is, so its redraw arrives at the new size
+    this.#tellSize(next);
+    let set = false;
+    try {
+      set = await EmbeddedTerminalSession.#runStty(tty, next);
+    } finally {
+      if (!set) this.#tellSize(before);
+    }
+  }
+
+  /** sets a terminal's size, which signals the agent in it to redraw */
+  static async #runStty(tty: string, size: TerminalSize): Promise<boolean> {
+    const { success } = await new Deno.Command("stty", {
       args: [
         Deno.build.os === "darwin" ? "-f" : "-F",
-        this.#tty,
+        tty,
         "rows",
-        String(rows),
+        String(size.rows),
         "cols",
-        String(cols),
+        String(size.cols),
       ],
       stdout: "null",
       stderr: "null",
     }).output();
+    return success;
+  }
+
+  #tellSize(size: TerminalSize): void {
+    this.#size = size;
+    for (const viewer of this.#viewers) viewer.size(size);
   }
 
   kill(): void {

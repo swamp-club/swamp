@@ -5618,6 +5618,11 @@ a.cron-badge:hover {
 .start-embedded-term-screen {
   height: max(420px, calc(100vh - 230px));
   padding: 8px 4px 4px 10px;
+  overflow: auto;
+}
+
+.start-embedded-term-host {
+  height: 100%;
 }
 
 .start-next {
