@@ -21,7 +21,9 @@ import { assertEquals, assertStringIncludes } from "@std/assert";
 import { hostname } from "node:os";
 import {
   checkOpenFileLimit,
+  childExitedWith,
   getOpenFileSoftLimit,
+  hasChildExited,
   isProcessGone,
   type Kernel32Liveness,
   processGoneWith,
@@ -132,6 +134,36 @@ Deno.test("isProcessGone: false for a live process, true for a pid no process ca
 Deno.test("isProcessGone: false for a live process of another user", () => {
   if (Deno.build.os === "windows") return;
   assertEquals(isProcessGone(1), false);
+});
+
+Deno.test("hasChildExited: sees an exit before it is reaped, and the exit code still arrives", async () => {
+  const child = new Deno.Command(Deno.execPath(), {
+    args: ["eval", "Deno.stdin.readSync(new Uint8Array(1)); Deno.exit(7)"],
+    stdin: "piped",
+    stdout: "null",
+    stderr: "null",
+  }).spawn();
+  assertEquals(hasChildExited(child.pid), false);
+  await child.stdin.close();
+
+  // Blocking the thread keeps Deno from reaping the child before it is seen.
+  const cell = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + 30_000;
+  while (!hasChildExited(child.pid) && Date.now() < deadline) {
+    Atomics.wait(cell, 0, 0, 5);
+  }
+  assertEquals(hasChildExited(child.pid), true);
+
+  assertEquals((await child.status).code, 7);
+  assertEquals(hasChildExited(child.pid), true);
+});
+
+Deno.test("childExitedWith: a waitid that fails or is missing leaves the answer to the fallback", () => {
+  for (const waitid of [null, () => -1]) {
+    for (const answer of [true, false]) {
+      assertEquals(childExitedWith(10, waitid, () => answer), answer);
+    }
+  }
 });
 
 Deno.test("processHostIdentity: is the hostname, plus the pid namespace on Linux", () => {

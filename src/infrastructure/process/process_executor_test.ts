@@ -34,6 +34,7 @@ import {
 } from "./process_executor.ts";
 import { setProcessGroupIsolation } from "./process_group_policy.ts";
 import { isProcessAlive } from "./process_kill.ts";
+import { processStateOf } from "../runtime/process_ancestry.ts";
 import type { ProcessJob } from "./windows_job.ts";
 import { SecretRedactor } from "../../domain/secrets/mod.ts";
 import { OutputMask } from "../../domain/secrets/output_mask.ts";
@@ -682,6 +683,22 @@ async function pidWritten(readPid: () => Promise<number>): Promise<boolean> {
   return await readPid().then((pid) => pid > 0, () => false);
 }
 
+/**
+ * returns with the command exited and Deno not yet told: nothing here yields,
+ * so a caller that does not either acts inside that gap
+ */
+function blockUntilUnheardExit(pid: number): void {
+  const cell = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + 30_000;
+  while (processStateOf(pid)?.zombie !== true) {
+    assert(
+      Date.now() < deadline,
+      "the command should exit without being reaped",
+    );
+    Atomics.wait(cell, 0, 0, 1);
+  }
+}
+
 function grandchildScript(pidFile: string, prefix = ""): string[] {
   return ["-c", `${prefix}sleep 30 & echo $! > '${pidFile}'; wait`];
 }
@@ -907,6 +924,140 @@ for (
       ),
   });
 }
+
+for (
+  const [label, timeoutMs] of [["timeout", 20_000], [
+    "streaming",
+    undefined,
+  ]] as const
+) {
+  Deno.test({
+    name:
+      `executeProcess: an abort before swamp hears of the exit spares what the command backgrounded (${label} mode)`,
+    ignore: Deno.build.os === "windows",
+    fn: () =>
+      withIsolatedGroups(() =>
+        withPidFile(async (pidFile, readPid) => {
+          const controller = new AbortController();
+          const { attachJob, events } = recordingJobs();
+          let commandPid = 0;
+          const run = executeProcess({
+            command: "sh",
+            args: ["-c", `sleep 30 & echo $! > '${pidFile}'; exit 0`],
+            logger: silentLogger,
+            signal: controller.signal,
+            timeoutMs,
+            terminateProcessTree: true,
+            attachJob: (pid) => {
+              commandPid = pid;
+              return attachJob(pid);
+            },
+          });
+          blockUntilUnheardExit(commandPid);
+          controller.abort();
+
+          const err = await assertRejects(() => run);
+          assertEquals((err as DOMException).name, "AbortError");
+          assertEquals(events, ["attach", "release"]);
+          assert(
+            isProcessAlive(await readPid()),
+            "a command that exited on its own must not have its group signalled",
+          );
+        })
+      ),
+  });
+}
+
+Deno.test({
+  name:
+    "killLiveProcessGroups: spares the group of a command whose exit swamp has not heard of",
+  ignore: Deno.build.os === "windows",
+  fn: () =>
+    withIsolatedGroups(() =>
+      withPidFile(async (pidFile, readPid) => {
+        const sparedFile = `${pidFile}.spared`;
+        // Only a process the sweep left alone can answer the SIGTERM below.
+        const background =
+          `trap 'echo yes > "${sparedFile}"; exit 0' TERM; echo $$ > "${pidFile}"; while :; do sleep 0.05; done`;
+        let commandPid = 0;
+        try {
+          const run = executeProcess({
+            command: "sh",
+            args: [
+              "-c",
+              `sh -c "$1" >/dev/null 2>&1 & until [ -s "$2" ]; do sleep 0.01; done; exit 0`,
+              "sh",
+              background,
+              pidFile,
+            ],
+            terminateProcessTree: true,
+            attachJob: (pid) => {
+              commandPid = pid;
+              return undefined;
+            },
+          });
+          blockUntilUnheardExit(commandPid);
+
+          killLiveProcessGroups();
+
+          assertEquals((await run).exitCode, 0);
+          const backgrounded = await readPid();
+          Deno.kill(backgrounded, "SIGTERM");
+          await waitFor(
+            () => !isProcessAlive(backgrounded),
+            "the background process to end",
+          );
+          assertEquals((await Deno.readTextFile(sparedFile)).trim(), "yes");
+        } finally {
+          await Deno.remove(sparedFile).catch(() => {});
+        }
+      })
+    ),
+});
+
+Deno.test({
+  name:
+    "killLiveProcessGroups: SIGKILLs a member ignoring SIGTERM after its terminated command is gone",
+  ignore: Deno.build.os === "windows",
+  fn: () =>
+    withIsolatedGroups(() =>
+      withPidFile(async (pidFile, readPid) => {
+        const controller = new AbortController();
+        let commandPid = 0;
+        const run = executeProcess({
+          command: "sh",
+          args: [
+            "-c",
+            `sh -c "$1" & wait`,
+            "sh",
+            `trap '' TERM; echo $$ > "${pidFile}"; exec sleep 30`,
+          ],
+          signal: controller.signal,
+          terminateProcessTree: true,
+          // Past the waits below, so only the sweep can end the member in time.
+          killGraceMs: 25_000,
+          attachJob: (pid) => {
+            commandPid = pid;
+            return undefined;
+          },
+        });
+        const rejected = assertRejects(() => run);
+        await waitFor(() => pidWritten(readPid), "grandchild pid file");
+        controller.abort();
+        await waitFor(() => !isProcessAlive(commandPid), "the command to end");
+        const grandchild = await readPid();
+        assert(isProcessAlive(grandchild), "the member should ignore SIGTERM");
+
+        killLiveProcessGroups();
+
+        await waitFor(
+          () => !isProcessAlive(grandchild),
+          "the member to be SIGKILLed",
+        );
+        await rejected;
+      })
+    ),
+});
 
 Deno.test({
   name: "killLiveProcessGroups: SIGKILLs the groups of commands still running",

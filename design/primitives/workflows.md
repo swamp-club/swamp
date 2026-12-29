@@ -5625,7 +5625,8 @@ signalled depends on whether swamp has a controlling terminal
   started outlives it. As a consequence, a step cannot open `/dev/tty`.
   Prompts that need it (a `sudo` password, an ssh host key) fail instead of
   waiting; use `sudo -S` or askpass, ssh `BatchMode`, or credential helpers.
-  Any group still alive when swamp calls `Deno.exit` gets SIGKILL, and an
+  Any group whose command is still running, or is being terminated, when
+  swamp calls `Deno.exit` gets SIGKILL, and an
   offline cancel sends SIGKILL to the groups of the process it stops. The
   groups are outside swamp's own process group, so a supervisor that
   SIGKILLs swamp or its group directly (`timeout -s KILL`, `kill -9 -- -pgid`)
@@ -5658,7 +5659,10 @@ signalled depends on whether swamp has a controlling terminal
   `taskkill /T` still reaches it.
 
 A step whose command exits on its own is never signalled: anything it
-deliberately backgrounded keeps running.
+deliberately backgrounded keeps running. Deno reports an exit slightly after it
+happens, so swamp asks the kernel whether the command has exited before it
+signals anything, on an abort and when swamp itself exits (`hasChildExited`,
+`src/infrastructure/runtime/process.ts`).
 
 ### Recovery
 
