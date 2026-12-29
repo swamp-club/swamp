@@ -94,7 +94,7 @@ export function nextStepForRejected(
     return "An older swamp CLI wrote this run record, so it cannot be sent as it is: upgrade swamp and run the work again.";
   }
   if (rejection.code === CREATE_REFUSED_CODE) {
-    return "Serve refused the behavior it was recorded under, so both are kept in this checkout's outbox and never sent: check that behavior, then run the work again.";
+    return "The behavior it was recorded under was refused or could not be saved, so this change stays in this checkout's outbox and no command sends it: check that behavior, then run the work again.";
   }
   return "It conflicts with what serve holds, so it is kept in this checkout's outbox and never sent again: check the data, then run the work again.";
 }

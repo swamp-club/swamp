@@ -399,7 +399,7 @@ export async function recoverCommitOutbox(
       );
       damaged += withIt.length;
       logger
-        .warn`${withIt.length} change(s) recorded with a behavior whose stored content is missing or damaged were not saved, since that behavior may not exist. They are kept in this checkout's outbox and are never sent`;
+        .warn`${withIt.length} change(s) recorded with a behavior whose stored content is missing or damaged were not saved, since that behavior may not exist. They stay in this checkout's outbox and no command sends them, also after the content is restored: run the work again. 'swamp datastore status' lists them`;
     }
     await drop(
       entry,

@@ -17,7 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
+import { rejectedWritesOf } from "../../domain/datastore_v3/rejected_write.ts";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import { SOLO_NAMESPACE } from "../../domain/data/namespace.ts";
@@ -1264,7 +1270,8 @@ for (const lost of ["missing", "damaged"] as const) {
       );
       await batch.commit(signal);
       await batch.discard();
-      for (const key of [...storage.chunks.keys()]) {
+      const whole = new Map(storage.chunks);
+      for (const key of whole.keys()) {
         if (lost === "missing") storage.chunks.delete(key);
         else storage.chunks.set(key, new TextEncoder().encode("damaged"));
       }
@@ -1311,7 +1318,18 @@ for (const lost of ["missing", "damaged"] as const) {
           "rejected",
           "create-refused",
         ]);
+        assertStringIncludes(
+          rejectedWritesOf(kept.commit, {
+            reason: "",
+            code: kept.stateCode,
+          })[0].next,
+          "no command sends it: check that behavior, then run the work again",
+        );
       }
+      for (const [key, bytes] of whole) storage.chunks.set(key, bytes);
+      const restored = await recover(4, () => false, namesOf(store, read));
+      assertEquals(restored.landed, lost === "damaged" ? 2 : 0);
+      assertEquals(await outbox.hasEntries(), lost === "missing");
     });
   });
 }
