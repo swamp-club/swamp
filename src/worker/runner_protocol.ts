@@ -48,3 +48,33 @@ export const RUNNER_ARGUMENTS_VALIDATED = "runner.argumentsValidated";
 
 /** the worker is back on a new connection, so older ones may be dead */
 export const RUNNER_RECONNECTED = "runner.reconnected";
+
+/** the first frame an event source's process reads; it carries no config */
+export const SourceBootstrapParamsSchema = z.object({
+  source: z.string().min(1),
+  type: z.string().min(1),
+  bundleFingerprint: z.string().min(1),
+  credential: z.string().min(1),
+  dataPlaneUrl: z.string().min(1),
+  cacheDirPath: z.string().min(1),
+  caCerts: z.array(z.string().min(1)).optional(),
+  // not in its environment, since a proxy's headers may be credentials
+  extraHeaders: z.record(z.string(), z.string()).optional(),
+});
+
+export type SourceBootstrapParams = z.infer<typeof SourceBootstrapParamsSchema>;
+
+/** worker to process: abort the source's signal */
+export const SOURCE_STOP = "source.stop";
+
+/** process to worker: EmitEventParams' emitted, answered once serve holds it */
+export const SOURCE_EMIT = "source.emit";
+
+/** the type of the frame a source's process ends with */
+export const SOURCE_ENDED = "source.ended";
+
+/** the argument that makes the runner command run a source, not a dispatch */
+export const EVENT_SOURCE_FLAG = "--event-source";
+
+export const EVENT_TOO_LARGE_PROBLEM =
+  "the event is larger than 64 MiB, the most a worker can send";

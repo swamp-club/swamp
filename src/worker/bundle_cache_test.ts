@@ -343,3 +343,32 @@ Deno.test("WorkerBundleCache: loadExtension refuses a bundle with no add-on expo
     );
   });
 });
+
+Deno.test("WorkerBundleCache: loadEventSource loads the named type with its files, and refuses any other export", async () => {
+  const bundle = (type: string) =>
+    `export const eventSource = { type: "${type}", name: "a", description: "b",
+      create: () => ({ run: () => Promise.resolve() }) };`;
+  await withCacheDir(async (dir) => {
+    const { client, files } = stubClient(bundle("@acme/orders"));
+    files.set("topics.txt", "orders");
+    const cache = new WorkerBundleCache(dir, client);
+    const loaded = await cache.loadEventSource("f-1", "@acme/orders");
+    assertEquals(typeof loaded.create, "function");
+    assertEquals(
+      await Deno.readTextFile(join(dir, "f-1", "files", "topics.txt")),
+      "orders",
+    );
+    await assertRejects(
+      () => cache.loadEventSource("f-1", "@acme/other"),
+      Error,
+      "does not export event source '@acme/other'",
+    );
+    await assertRejects(
+      () =>
+        new WorkerBundleCache(dir, stubClient().client)
+          .loadEventSource("f-2", "@acme/orders"),
+      Error,
+      "does not export event source",
+    );
+  });
+});

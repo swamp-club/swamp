@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import { join } from "@std/path";
 import { z } from "zod";
 import { eventSourceKindAdapter } from "./event_source_kind_adapter.ts";
 import type { RegistrationContext } from "./kind_adapter.ts";
@@ -200,5 +201,40 @@ Deno.test("eventSourceKindAdapter.formatValidationError: names every field that 
     if (result.success) continue;
     const message = eventSourceKindAdapter.formatValidationError(result.error);
     assertEquals(message.startsWith(`${field}: `), true, message);
+  }
+});
+
+Deno.test("eventSourceKindAdapter: both ways to register keep what a worker's bundle is built from", async () => {
+  const root = await Deno.makeTempDir({ prefix: "swamp-event-source-kind-" });
+  const type = `@myorg/hook-${crypto.randomUUID()}`;
+  try {
+    await Deno.writeTextFile(
+      join(root, "manifest.yaml"),
+      'manifestVersion: 1\nname: "@myorg/hooks"\nversion: "2026.12.29.1"\neventSources: [a.ts]\nadditionalFiles: [a.txt]\n',
+    );
+    const context = {
+      ...contextWith({ kind: "local" }),
+      absolutePath: join(root, "a.ts"),
+      repoDir: root,
+    };
+    for (const register of ["register", "promoteFromLazy"] as const) {
+      eventSourceKindAdapter[register](
+        type,
+        validExport({ type }),
+        {},
+        context,
+      );
+      const info = eventSourceTypeRegistry.get(type);
+      assertEquals(typeof info?.bundleSourceFactory, "function", register);
+      assertEquals(info?.extensionFilesRoot, root);
+      assertEquals(await info?.readExtensionDeclaredAssets?.(), {
+        additionalFiles: ["a.txt"],
+        binaries: [],
+      });
+      eventSourceTypeRegistry.invalidateType(type);
+    }
+  } finally {
+    eventSourceTypeRegistry.invalidateType(type);
+    await Deno.remove(root, { recursive: true });
   }
 });

@@ -23,6 +23,8 @@ import { wordedError, wordedText } from "../domain/behavior_wording.ts";
 import type { ModelDefinition } from "../domain/models/model.ts";
 import type { DataPlaneClient } from "./data_plane_client.ts";
 import type { WithheldAsset } from "../domain/remote/protocol.ts";
+import type { EventSourceTypeInfo } from "../domain/event_sources/event_source_type_registry.ts";
+import { eventSourceKindAdapter } from "../domain/extensions/event_source_kind_adapter.ts";
 import { primaryExport } from "../domain/extensions/kind_adapter.ts";
 import {
   BEHAVIOR_EXPORT_NAME,
@@ -81,6 +83,33 @@ export class WorkerBundleCache {
     this.#loadedExtensions.set(fingerprint, loading);
     loading.catch(() => this.#loadedExtensions.delete(fingerprint));
     return loading;
+  }
+
+  /** the bundle's event source, its files fetched beside it */
+  async loadEventSource(
+    fingerprint: string,
+    type: string,
+    signal?: AbortSignal,
+  ): Promise<Pick<EventSourceTypeInfo, "configSchema" | "create">> {
+    const { bundleDir, bundlePath } = await this.#fetchBundle(
+      fingerprint,
+      signal,
+    );
+    await this.#prefetchAssets(fingerprint, bundleDir, signal);
+    const module = await import(toFileUrl(bundlePath).href) as Record<
+      string,
+      unknown
+    >;
+    const checked = eventSourceKindAdapter.validatePrimaryExport(
+      primaryExport(module, eventSourceKindAdapter),
+    );
+    if (
+      !checked.success ||
+      eventSourceKindAdapter.normalizeType(checked.data) !== type.toLowerCase()
+    ) {
+      throw new Error(`the bundle does not export event source '${type}'`);
+    }
+    return checked.data as unknown as EventSourceTypeInfo;
   }
 
   async #loadExtensionUncached(

@@ -39,6 +39,9 @@ import {
   MAX_DISPATCH_SECRET_LOADS,
   type QueryDataParams,
   type ReadOutputParams,
+  SOURCE_CONFIG_PATH,
+  type SourceConfigResponse,
+  SourceConfigResponseSchema,
   type WithheldAsset,
   WORKER_OUTPUTS_PATH,
   WORKER_QUERY_PATH,
@@ -497,6 +500,22 @@ export class DataPlaneClient {
       }
     }
     return values;
+  }
+
+  /** an event source's config; a refusal's text is left out, as nothing vouches for it */
+  async loadSourceConfig(signal?: AbortSignal): Promise<SourceConfigResponse> {
+    const response = await this.#request("POST", SOURCE_CONFIG_PATH, {
+      signal,
+      refusalsToCaller: true,
+    });
+    const body: unknown = await response.json().catch(() => undefined);
+    const reply = SourceConfigResponseSchema.safeParse(body);
+    if (!response.ok || !reply.success) {
+      throw new Error(
+        `Serve did not hand over the source's config (HTTP ${response.status})`,
+      );
+    }
+    return reply.data;
   }
 
   async readArtifact(

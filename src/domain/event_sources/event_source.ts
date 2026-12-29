@@ -17,6 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+/** how long an extension's create may take, in serve and on a worker */
+export const EVENT_SOURCE_CREATE_TIMEOUT_MS = 5_000;
+
 /** one occurrence in an external system, as an event source reports it */
 export interface SourceEvent {
   /**

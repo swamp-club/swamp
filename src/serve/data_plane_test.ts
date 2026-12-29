@@ -56,6 +56,8 @@ import {
   serializeContentRef,
 } from "../domain/data/log_content_ref.ts";
 import { type ActiveDispatch, DispatchRegistry } from "./dispatch_registry.ts";
+import { SourceRuns } from "./source_runs.ts";
+import { channelPair } from "../domain/remote/channel_pair_test_helpers.ts";
 import { BundleRegistry, hashAssetBytes } from "./bundle_registry.ts";
 import { grantModel } from "../domain/models/access/grant_model.ts";
 import { ModelType } from "../domain/models/model_type.ts";
@@ -272,6 +274,7 @@ async function withHarness(
     workerReads?: Partial<WorkerReads>;
     sizePolicy?: ResourceSizePolicy;
     repo?: UnifiedDataRepository;
+    sourceRuns?: SourceRuns;
   } = {},
 ): Promise<void> {
   const tempDir = await Deno.makeTempDir({ prefix: "swamp-data-plane-test" });
@@ -324,6 +327,7 @@ async function withHarness(
       },
       dispatches,
       bundles,
+      sourceRuns: options.sourceRuns,
       workerReads,
       onFirstWrite: (d) => {
         firstWrites.push(d.dispatchId);
@@ -2952,4 +2956,48 @@ Deno.test("DataPlane: a discarded upload saves nothing, even if its bytes land l
     assertEquals(h.plane.openWriterCount, 0);
     assertEquals(h.stored.size, 0);
   });
+});
+
+Deno.test("DataPlane: a source run's credential opens its own bundle and config, and nothing once the run is closed", async () => {
+  const sourceRuns = new SourceRuns();
+  const run = sourceRuns.open({
+    worker: "w1",
+    channel: channelPair().serve,
+    bundleFingerprint: "own",
+    config: { config: { password: "zq" }, secrets: ["zq"] },
+    emit: () => Promise.resolve(),
+  });
+  await withHarness(async (h) => {
+    h.bundles.register("own", { js: "export {}" });
+    h.bundles.register("other", { js: "export {}" });
+    // a dispatch of the same worker must lend the source nothing
+    h.dispatches.register(activeDispatch());
+    const ask = (method: string, path: string, credential = run.credential) =>
+      h.plane.handle(request(path, { method, credential }));
+
+    const config = await ask("POST", "/data/source-config");
+    assertEquals(config?.headers.get("cache-control"), "no-store");
+    assertEquals(await config?.json(), {
+      config: { password: "zq" },
+      secrets: ["zq"],
+    });
+    assertEquals((await ask("GET", "/bundle/own"))?.status, 200);
+    for (
+      const [method, path] of [
+        ["GET", "/bundle/other"],
+        ["GET", "/data/source-config"],
+        ["POST", "/data/query"],
+        ["POST", "/data/writers"],
+        ["GET", "/data/x/y/z/1"],
+      ]
+    ) {
+      assertEquals((await ask(method, path))?.status, 403, path);
+    }
+    assertEquals(
+      (await ask("POST", "/data/source-config", "good-credential"))?.status,
+      404,
+    );
+    sourceRuns.close(run);
+    assertEquals((await ask("POST", "/data/source-config"))?.status, 401);
+  }, { sourceRuns });
 });

@@ -24,8 +24,19 @@ export const EVENT_MAX_DEPTH = 128;
 
 const SHOWN_ID_LENGTH = 128;
 
+/**
+ * stands in for an event its source's process refused to send, which JSON
+ * would have changed into one serve accepts, or which is too large to send
+ */
+export class RefusedEvent implements SourceEvent {
+  readonly body = undefined;
+
+  constructor(readonly id: string, readonly problem: string) {}
+}
+
 /** what is wrong with a value a source emitted; it never repeats the event's content */
 export function sourceEventProblem(event: unknown): string | undefined {
+  if (event instanceof RefusedEvent) return event.problem;
   if (event === null || typeof event !== "object") {
     return "the event is not an object";
   }

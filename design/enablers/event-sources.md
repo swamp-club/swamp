@@ -1,7 +1,7 @@
 ---
 audience: maintainer, extension-author
 enables: [extensions, serve]
-last-verified: 2026-12-28 @ 0b2b64b9a
+last-verified: 2026-12-29 @ b1aeb7368
 ---
 
 # Event sources
@@ -61,6 +61,43 @@ and native handles that a Worker would only move, and a Worker is no security
 boundary: a trusted extension's code already runs in serve. The cost is that a
 source which blocks the event loop slows everything serve does, which the author
 documentation says plainly.
+
+### On a worker
+
+A source can also run on a remote worker, but nothing places one there yet:
+`serve.yaml` has no field for it, serve passes `buildEventSource` no
+`placement`, and no command makes a worker declare that it can. What follows is
+the mechanism such a placement will use.
+
+The split is at the `EventSource` port. `EventSourceRunner` drives a
+`WorkerEventSource`, which is an `EventSource` like any other; its `run` starts
+the extension's source in a child process on the worker and returns or throws
+when that ends. Everything that decides (`EventSourceHost`, the runner, the
+emitter, the mapping) stays in serve and does not know the difference, and an
+extension does not change.
+
+- **An emit is answered only once serve took the event.** The child's `emit`
+  resolves when serve's own `emit` did, so an acknowledgement upstream still
+  means that swamp holds the event. The call has no deadline, since a
+  `trigger.signal` can hold an event for as long as a run takes.
+- **Serve decides what an emit is for.** `SourceRuns` holds a record per run. An
+  emit counts only while that record is open, from the worker and on the
+  connection the run was given to, and the source's name comes from the record.
+- **An event that cannot travel stops the source.** The child checks the event
+  before JSON could change it (a `Date`, `NaN`), and one over the 64 MiB frame
+  limit is refused where it was emitted. Serve gets the event's `id` and the
+  problem as a `RefusedEvent`, which the emitter treats as any event out of form.
+- **Config is read in serve, at each start**, and checked there against
+  `configSchema`. The values go to the child over the data plane; the worker
+  parses them again, since a parsed value need not survive JSON.
+- **A lost worker ends the run.** A dropped connection is a failed `run`, which
+  the runner starts again after its usual wait. A source is not held across a
+  drop as a dispatch is: its upstream redelivers.
+- **The environment is the worker's own**, without swamp's credentials. Serve's
+  is not shipped, so an `@env=` reference is read in serve.
+
+What a source may be told to do, how it is ended and what its credential opens
+are in [remote execution](remote-execution.md#event-sources-on-a-worker).
 
 ## Configuring sources in serve
 
@@ -244,7 +281,9 @@ slow upstream raises it.
 ## Not in scope
 
 Providers for real systems, checkpoints for systems that do not redeliver, and
-delivering several events of one source at once.
+delivering several events of one source at once. For sources on workers: placing
+one from `serve.yaml`, choosing the worker, moving to another when it is lost,
+and naming the worker in health and audit.
 
 ## Domain model
 
@@ -259,3 +298,7 @@ delivering several events of one source at once.
 | EventSourceHost         | Service        | `src/serve/event_sources/`  |
 | EventSourceRunner       | Entity         | `src/serve/event_sources/`  |
 | EventSignalEmitter      | Service        | `src/serve/event_sources/`  |
+| RefusedEvent            | Value Object   | `src/domain/event_sources/` |
+| WorkerEventSource       | Adapter        | `src/serve/event_sources/`  |
+| SourceRuns              | Registry       | `src/serve/`                |
+| RunningSources          | Service        | `src/worker/`               |

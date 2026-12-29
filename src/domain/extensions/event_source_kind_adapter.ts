@@ -33,6 +33,7 @@ import type {
   RegistrationContext,
   ValidationResult,
 } from "./kind_adapter.ts";
+import { workerBundleFields } from "./worker_bundle_source.ts";
 
 const UserEventSourceSchema = z.object({
   type: z.string().refine(
@@ -96,7 +97,7 @@ export const eventSourceKindAdapter: KindAdapter = {
   },
 
   register(
-    _typeNormalized: string,
+    typeNormalized: string,
     validated: Record<string, unknown>,
     _module: Record<string, unknown>,
     context: RegistrationContext,
@@ -109,6 +110,7 @@ export const eventSourceKindAdapter: KindAdapter = {
       configSchema: v.configSchema,
       create: v.create,
       ...(context.origin ? { origin: context.origin } : {}),
+      ...workerBundleFields(typeNormalized, context),
     });
   },
 
@@ -122,7 +124,7 @@ export const eventSourceKindAdapter: KindAdapter = {
   },
 
   promoteFromLazy(
-    _typeNormalized: string,
+    typeNormalized: string,
     validated: Record<string, unknown>,
     _module: Record<string, unknown>,
     context: RegistrationContext,
@@ -135,6 +137,7 @@ export const eventSourceKindAdapter: KindAdapter = {
       configSchema: v.configSchema,
       create: v.create,
       ...(context.origin ? { origin: context.origin } : {}),
+      ...workerBundleFields(typeNormalized, context),
     });
   },
 

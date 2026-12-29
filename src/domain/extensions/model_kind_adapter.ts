@@ -18,10 +18,9 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { z } from "zod";
-import { dirname, join, resolve } from "@std/path";
+import { join } from "@std/path";
 import { getLogger } from "@logtape/logtape";
 import { isZodSchemaLike } from "../zod_compat.ts";
-import { bundleExtension } from "../models/bundle.ts";
 import { ModelType } from "../models/model_type.ts";
 import { isControlPlaneModelType } from "../models/control_plane_types.ts";
 import { CalVer } from "../models/calver.ts";
@@ -37,7 +36,6 @@ import {
   type CheckDefinition,
   type CheckResult,
   type DataHandle,
-  type DeclaredExtensionAssets,
   type ExpectedLifecycleAttacher,
   type ExtensionMemberSet,
   FileOutputSpecSchema,
@@ -78,7 +76,6 @@ import {
 } from "./export_declaration.ts";
 import { stripCommentsAndStrings } from "./extension_quality_checker.ts";
 import { emitExtensionLoadWarning } from "../../infrastructure/logging/extension_load_warnings.ts";
-import { parseExtensionManifest } from "./extension_manifest.ts";
 import { hasBehaviorDefinition } from "./extension_content_extractor.ts";
 import {
   compareExtensionPrecedence,
@@ -87,9 +84,10 @@ import {
 } from "./extension_precedence.ts";
 import { evictRemovedBundles } from "./bundle_eviction.ts";
 import {
-  sourceSnapshotChanged,
-  StaleExtensionSourceError,
-} from "./source_snapshot.ts";
+  createBundleSourceFactory,
+  createDeclaredAssetsReader,
+  resolveExtensionAssets,
+} from "./worker_bundle_source.ts";
 import { realCanonicalPath } from "../../infrastructure/persistence/canonicalize_path.ts";
 import { markErrorPaths } from "../errors.ts";
 import { findLoaderDenoConfig } from "./dependency_resolution/extension_project.ts";
@@ -1127,107 +1125,6 @@ function validateUserCollective(rawType: string): string | undefined {
     return `Behavior type '${rawType}' must have at least 2 segments. Expected format: @<collective>/<name> or <collective>/<name> (e.g., @myorg/my-model or myorg/my-model)`;
   }
   return undefined;
-}
-
-interface ExtensionAssets {
-  filesRoot: string;
-  manifestPath: string;
-}
-
-function resolveExtensionAssets(
-  sourcePath: string,
-  repoDir: string | null,
-): ExtensionAssets | undefined {
-  let currentDir = dirname(sourcePath);
-  const root = resolve("/");
-  while (true) {
-    const manifestPath = join(currentDir, "manifest.yaml");
-    try {
-      Deno.lstatSync(manifestPath);
-      const normalized = currentDir.replace(/\\/g, "/");
-      const isPulled = normalized.includes(
-        `/${SWAMP_DATA_DIR}/pulled-extensions/`,
-      ) || normalized.includes(
-        `/${SWAMP_DATA_DIR}/config/pulled-extensions/`,
-      );
-      const filesRoot = isPulled ? join(currentDir, "files") : currentDir;
-      return { filesRoot, manifestPath };
-    } catch {
-      // Not here; walk up.
-    }
-
-    if (repoDir && resolve(currentDir) === resolve(repoDir)) break;
-    const parent = dirname(currentDir);
-    if (parent === currentDir || parent === root) return undefined;
-    currentDir = parent;
-  }
-  return undefined;
-}
-
-/**
- * read on every call so a dispatch ships what the manifest declares now; an
- * unreadable manifest declares nothing, as it would after a restart
- */
-function createDeclaredAssetsReader(
-  manifestPath: string,
-): () => Promise<DeclaredExtensionAssets> {
-  return async () => {
-    try {
-      const content = await Deno.readTextFile(manifestPath);
-      const manifest = parseExtensionManifest(content);
-      return {
-        additionalFiles: manifest.additionalFiles,
-        binaries: manifest.binaries,
-      };
-    } catch {
-      logger
-        .warn`Failed to parse manifest at ${manifestPath} for declared assets; defaulting to empty`;
-      return { additionalFiles: [], binaries: [] };
-    }
-  };
-}
-
-/**
- * bundles only the source the type was registered from: once that changed on
- * disk it refuses until a reload re-registers, so workers never get code the
- * process does not run
- */
-function createBundleSourceFactory(
-  typeNormalized: string,
-  context: AddOnSource,
-  options?: { readonly addOn?: boolean },
-): () => Promise<string> {
-  let bundlePromise: Promise<string> | undefined;
-  return () => {
-    bundlePromise ??= (async () => {
-      if (
-        context.sourceSnapshot &&
-        await sourceSnapshotChanged(context.sourceSnapshot)
-      ) {
-        throw new StaleExtensionSourceError(
-          typeNormalized,
-          context.extensionName,
-          options,
-        );
-      }
-      const denoPath = await context.denoRuntime.ensureDeno();
-      return bundleExtension(
-        context.absolutePath,
-        denoPath,
-        {
-          selfContained: true,
-          noConfig: context.pulled === true,
-          env: context.denoRuntime.getDenoEnv(),
-        },
-      );
-    })().catch((error) => {
-      bundlePromise = undefined;
-      logger
-        .warn`Failed to create self-contained bundle for ${context.absolutePath}: ${error}`;
-      throw error;
-    });
-    return bundlePromise;
-  };
 }
 
 export const modelKindAdapter: KindAdapter = {

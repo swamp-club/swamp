@@ -80,6 +80,7 @@ import {
   tokenSuppliedLabels,
   workerLabelRefusal,
 } from "../domain/models/worker/enrollment_token_model.ts";
+import type { SourceRuns } from "./source_runs.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import {
   type ObservationAttributes,
@@ -340,7 +341,8 @@ export type WorkerNotDispatchableReason =
   | "unverified"
   | "draining"
   | "version_changed"
-  | "state_unrecorded";
+  | "state_unrecorded"
+  | "no_event_sources";
 
 const NOT_DISPATCHABLE_PHRASES: Record<WorkerNotDispatchableReason, string> = {
   not_in_pool: "is not in the pool",
@@ -351,6 +353,7 @@ const NOT_DISPATCHABLE_PHRASES: Record<WorkerNotDispatchableReason, string> = {
   version_changed:
     "re-enrolled at another protocol version than its dispatch was built for",
   state_unrecorded: "has no state record this serve could write",
+  no_event_sources: "does not run event sources",
 };
 
 /**
@@ -392,6 +395,8 @@ export interface WorkerGatewayOptions {
   capabilityService: {
     registerHandlers(channel: RpcChannel, workerName: string): void;
   };
+  /** absent, no worker is given an event source */
+  sourceRuns?: Pick<SourceRuns, "registerHandlers">;
   sessionCredentials?: SessionCredentialService;
   graceWindowMs?: number;
   swampVersion?: string;
@@ -1417,6 +1422,27 @@ export class WorkerGateway {
     };
   }
 
+  /** the connection to start an event source on; a source takes no dispatch slot */
+  sourceChannel(name: string): RpcChannel {
+    const entry = this.#workers.get(name);
+    if (!entry) throw new WorkerNotDispatchableError(name, "not_in_pool");
+    // wired, not merely open: its emit handler is registered from then on
+    const channel = entry.wiredChannel;
+    if (channel === null || channel.closed) {
+      throw new WorkerNotDispatchableError(name, "disconnected");
+    }
+    if (entry.status === "unverified" || entry.status === "draining") {
+      throw new WorkerNotDispatchableError(name, entry.status);
+    }
+    if (
+      this.#options.sourceRuns === undefined ||
+      !entry.capabilities.includes(WorkerCapability.eventSource)
+    ) {
+      throw new WorkerNotDispatchableError(name, "no_event_sources");
+    }
+    return channel;
+  }
+
   /**
    * an unverified worker takes a probe without leaving unverified; only
    * enrollment verification promotes it. The caller owns grace-window failure
@@ -2079,6 +2105,14 @@ export class WorkerGateway {
                 state.channel,
                 workerName,
               );
+              if (
+                entry.capabilities.includes(WorkerCapability.eventSource)
+              ) {
+                this.#options.sourceRuns?.registerHandlers(
+                  state.channel,
+                  workerName,
+                );
+              }
               state.channel.register(
                 RemoteMethod.sessionRefresh,
                 () =>

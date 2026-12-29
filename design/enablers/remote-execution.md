@@ -1,7 +1,7 @@
 ---
 audience: maintainer, operator
 enables: [serve]
-last-verified: 2026-10-20 @ 0a0690b03
+last-verified: 2026-12-29 @ b1aeb7368
 ---
 
 # Remote Execution
@@ -156,8 +156,8 @@ frame set carried by `RpcChannel` (`src/domain/remote/rpc_channel.ts`), with a
 
 | Direction             | Methods the receiver handles                                                                                                                                            |
 | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| orchestrator → worker | `WorkerMethod.dispatch` (`worker.dispatch`), with cancellation as the `rpc.cancel` frame; `worker.token.rotate` to a worker that declared the `token.rotate` capability; `worker.dispatch.resume` and `worker.dispatch.settled` to one that declared `dispatch.resume` |
-| worker → orchestrator | `RemoteMethod`: `worker.enroll`, `worker.session.refresh`, `worker.ping`, `worker.drain`, and the ten `capability.*` verbs; run events ride `rpc.stream`                              |
+| orchestrator → worker | `WorkerMethod.dispatch` (`worker.dispatch`), with cancellation as the `rpc.cancel` frame; `worker.token.rotate` to a worker that declared the `token.rotate` capability; `worker.dispatch.resume` and `worker.dispatch.settled` to one that declared `dispatch.resume`; `worker.source.run` to one that declared `event.source` |
+| worker → orchestrator | `RemoteMethod`: `worker.enroll`, `worker.session.refresh`, `worker.ping`, `worker.drain`, the ten `capability.*` verbs, and `worker.source.emit` from a worker that declared `event.source`; run events ride `rpc.stream` |
 
 Both sides share the framing, error envelope and `serializeEvent()`. Bulk bytes
 do not use this socket; they go over the HTTP/2 data plane (see
@@ -1651,6 +1651,64 @@ after 300 s, launchd after 60 s and the Windows daemon supervisor, as a
 sign-in task or a service, after 300 s (see **Daemon units** in
 [serve](../primitives/serve.md)).
 
+### Event sources on a worker
+
+A worker that declares the `event.source` capability can run an
+[event source](event-sources.md#on-a-worker) for serve. No released command
+declares it yet, and `REMOTE_PROTOCOL_VERSION` is unchanged.
+
+`worker.source.run` starts one: a run id, the source's name and type, the bundle
+fingerprint, and a credential. It is answered when the source ends, `returned`
+or `failed` with a redacted message, so it has no deadline and serve stops the
+source by cancelling the call. `worker.source.emit` carries one event, or an
+event's `id` and why the worker could not send it, and is answered once serve
+took it.
+
+A source is not a dispatch. It takes no slot, is not a record in the datastore,
+cannot be resumed, and does not count towards `maxDispatches`. While one runs,
+the idle timeout does not start.
+
+**The child process.** `RunningSources` (`src/worker/running_sources.ts`) starts
+one `swamp worker exec-dispatch --event-source` per run, over the same stdio
+frames a dispatch runner uses. Its environment is the worker's own through
+`eventSourceEnvironment`, which drops every `SWAMP_*` variable but four that
+hold no credential. A crash, or output on the stdout that swamp uses, fails that
+source alone.
+
+**The credential** is made by `SourceRuns` (`src/serve/source_runs.ts`) for one
+run and ends with it. It opens two routes: the run's own bundle, and
+`POST /data/source-config`, which answers the config's values and which of them
+are secrets. Any other route answers 403, and no other credential opens that
+one. The values are never in a control frame or a file on the worker; the child
+adds the secrets to its redactor before it parses them. Serve redacts what the
+worker reports once more.
+
+**Ending a source:**
+
+| What ends it                          | What happens                                                                                          |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| Serve stops it                        | The run's record closes at once, then the call is cancelled; `signal` aborts, a pending `emit` rejects |
+| The process ignores `signal`          | It is killed `RUNNER_CANCEL_GRACE_MS` (10 s) later                                                    |
+| The control socket drops              | Both ends treat the run as over, and the process is stopped as above. Not held as a dispatch is       |
+| The token is revoked, deleted, expired | As a drop, and serve accepts no later frame from that connection                                      |
+| The worker drains                     | Its sources are stopped first; the drain waits for their processes                                    |
+| The worker is killed                  | The child sees stdin close, aborts `signal`, and exits after the same grace. One that blocks its event loop never sees it and stays |
+
+A new run of a source waits until the process of its earlier run is gone, so two
+never read one upstream from the same worker.
+
+**Known limits:**
+
+- After a network cut, serve may start a source again before the worker has
+  noticed and stopped the old process. On another worker both read the upstream
+  for that time. No event is lost: an emit of the earlier run is refused, and
+  the upstream delivers it again.
+- SIGKILL ends the source's process, not processes the source started itself.
+- A `create` that fails on the worker is started again with backoff, where the
+  same fault in serve can stop the source: `run` can only throw.
+- Serve does not audit that a source's config values left it, as it does a
+  worker's secret loads.
+
 ## Shipping extension code
 
 A worker resolves no extensions of its own. The dispatch names the extension
@@ -1941,6 +1999,10 @@ semantics and needs almost no new code:
   dispatch is still registered, and take the dispatch from the credential, not
   from the request body; their body is capped at `MAX_WORKER_READ_BODY_BYTES`
   before it is parsed.
+
+An event source's credential belongs to a run, not to a worker session, and is
+checked before every other route; see
+[Event sources on a worker](#event-sources-on-a-worker).
 
 ## Scheduling, fan-out, and provisioning
 

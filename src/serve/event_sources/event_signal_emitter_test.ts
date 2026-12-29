@@ -24,6 +24,7 @@ import {
   eventIdempotencyKey,
   EventSignalMapping,
 } from "../../domain/event_sources/event_signal_mapping.ts";
+import { RefusedEvent } from "../../domain/event_sources/source_event.ts";
 import type { SourceEvent } from "../../domain/event_sources/event_source.ts";
 import { vaultlessRefusingEvaluate } from "../../domain/expressions/expression_evaluation_service.ts";
 import type {
@@ -356,6 +357,7 @@ Deno.test("EventSignalEmitter: an event out of form or that the mapping cannot r
   const cases: [SourceEvent, Partial<EventSignalMappingData>, string][] = [
     [{ id: "", body: "zq" }, {}, "invalid_event"],
     [{ id: "e-1", body: undefined }, {}, "invalid_event"],
+    [new RefusedEvent("e-1", "the event is too large"), {}, "invalid_event"],
     [
       orderEvent(),
       { payload: { a: "${{ int(event.body.note) }}" } },

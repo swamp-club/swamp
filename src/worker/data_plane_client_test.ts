@@ -1105,3 +1105,38 @@ Deno.test("DataPlaneClient: an upload that falls silent is checked on a new conn
   );
   assertEquals((await upload).version, 3);
 });
+
+Deno.test("DataPlaneClient: loadSourceConfig posts the run's credential, and a refusal leaves the reply's text out", async () => {
+  const requests: [string, string, string | null][] = [];
+  let reply = () => Response.json({ config: { a: 1 }, secrets: ["zq"] });
+  const client = new DataPlaneClient({
+    baseUrl: "http://serve.test",
+    credential: () => "run-credential",
+    fetchImpl: (input, init) => {
+      const request = new Request(input, init);
+      requests.push([
+        request.method,
+        new URL(request.url).pathname,
+        request.headers.get("authorization"),
+      ]);
+      return Promise.resolve(reply());
+    },
+  });
+  assertEquals(await client.loadSourceConfig(), {
+    config: { a: 1 },
+    secrets: ["zq"],
+  });
+  assertEquals(requests, [
+    ["POST", "/data/source-config", "Bearer run-credential"],
+  ]);
+  for (
+    const refused of [
+      () => new Response("zq-text", { status: 403 }),
+      () => Response.json({ config: "zq-text" }),
+    ]
+  ) {
+    reply = refused;
+    const error = await assertRejects(() => client.loadSourceConfig(), Error);
+    assertEquals(error.message.includes("zq-text"), false);
+  }
+});

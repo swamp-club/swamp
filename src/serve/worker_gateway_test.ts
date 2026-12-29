@@ -5889,3 +5889,35 @@ Deno.test("WorkerGateway: a reconnect that fails partway does not leave a held d
     h.gateway.dispose();
   }
 });
+
+Deno.test("WorkerGateway: sourceChannel gives the connection of a worker that declared event sources, and refuses any other", async () => {
+  const wired: string[] = [];
+  const h = createHarness({
+    sourceRuns: { registerHandlers: (_channel, name) => wired.push(name) },
+  });
+  const refusal = (name = "ci-runner-3") => {
+    try {
+      h.gateway.sourceChannel(name);
+      return undefined;
+    } catch (error) {
+      return (error as WorkerNotDispatchableError).reason;
+    }
+  };
+  assertEquals(refusal(), "not_in_pool");
+  const plain = connectWorkerSocket(h.gateway);
+  await enroll(plain.workerChannel);
+  assertEquals([refusal(), wired], ["no_event_sources", []]);
+  plain.dropSocket();
+  assertEquals(refusal(), "disconnected");
+
+  const able = connectWorkerSocket(h.gateway);
+  await enroll(able.workerChannel, {
+    ...enrollParams,
+    capabilities: [WorkerCapability.eventSource],
+  });
+  assertEquals([refusal(), wired], [undefined, ["ci-runner-3"]]);
+  await able.workerChannel.call(RemoteMethod.drain, {});
+  assertEquals(refusal(), "draining");
+  able.dropSocket();
+  await h.gateway.settled();
+});

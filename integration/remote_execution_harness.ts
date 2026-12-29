@@ -37,6 +37,7 @@ import { DispatchService } from "../src/serve/dispatch_service.ts";
 import { DispatchRegistry } from "../src/serve/dispatch_registry.ts";
 import { BundleRegistry } from "../src/serve/bundle_registry.ts";
 import { DataPlane } from "../src/serve/data_plane.ts";
+import { SourceRuns } from "../src/serve/source_runs.ts";
 import {
   ENROLLMENT_TOKEN_MODEL_TYPE,
   tokenSecretKey,
@@ -71,6 +72,8 @@ export interface Orchestrator {
   repoContext: ReturnType<typeof createRepositoryContext>;
   gateway: WorkerGateway;
   dispatchService: DispatchService;
+  bundles: BundleRegistry;
+  sourceRuns: SourceRuns;
   serverUrl: string;
   shutdown: () => Promise<void>;
   /** closes every worker socket, as a network drop would */
@@ -98,6 +101,8 @@ export async function startOrchestrator(
     trustProxy?: boolean;
     dispatchScope?: boolean;
     graceWindowMs?: number;
+    /** given every control frame, in both directions */
+    onFrame?: (data: string) => void;
     /** takes each worker socket in place of the bare gateway, as serve does */
     acceptSocket?: (socket: WebSocket, gateway: WorkerGateway) => void;
   },
@@ -173,6 +178,7 @@ export async function startOrchestrator(
   const holds = new Set<() => void>();
   const dead = new WeakSet<WebSocket>();
   const bundles = new BundleRegistry();
+  const sourceRuns = new SourceRuns();
   const dispatchService = new DispatchService({
     repoDir,
     repoContext,
@@ -185,6 +191,7 @@ export async function startOrchestrator(
     repoDir,
     repoContext,
     capabilityService,
+    sourceRuns,
     graceWindowMs: opts?.graceWindowMs ?? 1_000,
     onWorkerIdle: (worker) => dispatchService.notifyWorkerIdle(worker),
     onGraceExpired: (worker) => dispatchService.notifyGraceExpired(worker),
@@ -198,6 +205,7 @@ export async function startOrchestrator(
     sessions: gateway.sessions,
     dispatches,
     bundles,
+    sourceRuns,
     workerReads: capabilityService,
     onFirstWrite: (dispatch) => dispatchService.recordFirstWrite(dispatch),
   });
@@ -225,15 +233,17 @@ export async function startOrchestrator(
           {
             send: (data) => {
               if (socket.readyState === WebSocket.OPEN && !dead.has(socket)) {
+                opts?.onFrame?.(data);
                 socket.send(data);
               }
             },
           },
-          undefined,
+          () => socket.close(),
           forwardedPrefix,
         );
         socket.onmessage = (event) => {
           if (typeof event.data === "string" && !dead.has(socket)) {
+            opts?.onFrame?.(event.data);
             attachment.feed(event.data);
           }
         };
@@ -281,6 +291,8 @@ export async function startOrchestrator(
     repoContext,
     gateway,
     dispatchService,
+    bundles,
+    sourceRuns,
     serverUrl: `ws://127.0.0.1:${port}`,
     dropConnections: () => {
       for (const socket of sockets) socket.close();

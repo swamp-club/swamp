@@ -96,6 +96,7 @@ import {
   QueryDataParamsSchema,
   type ReadOutputParams,
   ReadOutputParamsSchema,
+  SOURCE_CONFIG_PATH,
   WORKER_OUTPUTS_PATH,
   WORKER_QUERY_PATH,
   WRITE_OPEN_FROM_HEADER,
@@ -108,6 +109,7 @@ import {
 } from "./dispatch_writes.ts";
 import { readBodyWithLimit } from "./webhook.ts";
 import { sanitizeRpcError } from "./capability_service.ts";
+import type { SourceRun, SourceRuns } from "./source_runs.ts";
 
 const logger = getSwampLogger(["serve", "data-plane"]);
 
@@ -121,6 +123,8 @@ export interface DataPlaneOptions {
   };
   dispatches: DispatchRegistry;
   bundles: BundleRegistry;
+  /** absent, no source credential opens anything */
+  sourceRuns?: Pick<SourceRuns, "forCredential">;
   onFirstWrite?: (dispatch: ActiveDispatch) => Promise<void>;
   createVaultService?: () => Promise<VaultService>;
   /**
@@ -186,6 +190,13 @@ function contentRefStatus(error: ContentRefError): number {
     default:
       return 409;
   }
+}
+
+function bearerOf(req: Request): string | null {
+  const header = req.headers.get("authorization");
+  return header !== null && header.startsWith("Bearer ")
+    ? header.slice("Bearer ".length)
+    : null;
 }
 
 function errorResponse(status: number, message: string): Response {
@@ -521,6 +532,26 @@ export class DataPlane {
     const segments = url.pathname.split("/").filter((s) => s.length > 0);
     const [root] = segments;
 
+    // First, and with every other route refused, so a source's credential
+    // never reaches a dispatch's data
+    const sourceRun = this.#sourceRun(req);
+    if (sourceRun !== undefined) {
+      return await withSpan(
+        "swamp.serve.data_plane",
+        {
+          "swamp.data_plane.operation": dataPlaneOperation(
+            req.method,
+            segments,
+          ),
+        },
+        async (span) => {
+          const response = await this.#handleSource(req, segments, sourceRun);
+          span.setAttribute("http.response.status_code", response.status);
+          return response;
+        },
+      );
+    }
+
     // The protected secret route authenticates the dispatch credential
     // itself, with no sole-dispatch fallback, and needs no unit of work.
     if (isDispatchSecretsRoute(segments)) {
@@ -584,16 +615,45 @@ export class DataPlane {
     }
   }
 
+  #sourceRun(req: Request): SourceRun | undefined {
+    const credential = bearerOf(req);
+    return credential === null
+      ? undefined
+      : this.#options.sourceRuns?.forCredential(credential);
+  }
+
+  async #handleSource(
+    req: Request,
+    segments: string[],
+    run: SourceRun,
+  ): Promise<Response> {
+    if (segments[0] === "bundle" && segments[1] === run.bundleFingerprint) {
+      return await this.#handleBundle(req, segments);
+    }
+    if (
+      req.method === "POST" && `/${segments.join("/")}` === SOURCE_CONFIG_PATH
+    ) {
+      return new Response(JSON.stringify(run.config), {
+        headers: {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+        },
+      });
+    }
+    return errorResponse(
+      403,
+      "An event source's credential opens only its own bundle and config",
+    );
+  }
+
   #authenticate(
     req: Request,
   ): { workerName: string; dispatchId?: string } | null {
-    const header = req.headers.get("authorization");
-    if (header === null || !header.startsWith("Bearer ")) {
+    const credential = bearerOf(req);
+    if (credential === null) {
       return null;
     }
-    const result = this.#options.sessions.verify(
-      header.slice("Bearer ".length),
-    );
+    const result = this.#options.sessions.verify(credential);
     if (result === null) return null;
     return { workerName: result.workerId, dispatchId: result.dispatchId };
   }
@@ -1578,6 +1638,7 @@ export function dataPlaneOperation(
   if (method === "POST" && segments.length === 2) {
     if (kind === "query") return "query_data";
     if (kind === "outputs") return "read_output_list";
+    if (kind === "source-config") return "read_source_config";
   }
   if (method === "GET" && segments.length === 5) return "read";
   if (kind === "resource") {

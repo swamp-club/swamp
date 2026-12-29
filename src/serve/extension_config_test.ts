@@ -20,12 +20,12 @@
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { z } from "zod";
 import { withMockedEnv } from "../infrastructure/persistence/path_test_helpers.ts";
+import { within } from "../domain/extensions/extension_config.ts";
 import { SecretRedactor } from "../domain/secrets/secret_redactor.ts";
 import {
   readConfigReferences,
   readExtensionConfig,
   readsVault,
-  within,
 } from "./extension_config.ts";
 
 const vault = {
