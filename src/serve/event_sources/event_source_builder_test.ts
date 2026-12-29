@@ -208,8 +208,9 @@ function placed(bundles = new BundleRegistry()) {
     channel: () => serve,
     runs,
     bundles,
+    unconfirmed: () => {},
   };
-  return { opened, bundles, deps: { placement: () => placement } };
+  return { opened, bundles, deps: { placement } };
 }
 
 Deno.test("buildEventSource: a placed source ships its bundle and unparsed config, and create never runs in serve", async () => {

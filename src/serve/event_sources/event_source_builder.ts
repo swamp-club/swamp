@@ -51,10 +51,8 @@ export interface EventSourceBuilderDeps {
   /** opened for each build, so a source that starts again reads new secrets */
   readonly openVault: () => Promise<VaultSecretResolver | undefined>;
   readonly createTimeoutMs?: number;
-  /** undefined for a source that runs in serve */
-  readonly placement?: (
-    entry: EventSourceConfigEntry,
-  ) => EventSourcePlacement | undefined;
+  /** absent for a source that runs in serve */
+  readonly placement?: EventSourcePlacement;
 }
 
 export interface BuiltEventSource {
@@ -121,7 +119,7 @@ export async function buildEventSource(
   const redactor = new SecretRedactor();
   const shownError = (error: unknown) =>
     shownLine(redactor.redact(messageOf(error)));
-  const placement = deps.placement?.(entry);
+  const { placement } = deps;
   const subject = `event source '${type}'`;
   const secrets: string[] = [];
   let given: Record<string, unknown>;

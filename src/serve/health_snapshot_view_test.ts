@@ -580,6 +580,8 @@ Deno.test("healthSnapshotFor: event sources are deployment detail only an admin 
     type: "@acme/kafka",
     workflow: "deploy",
     state: "stopped",
+    worker: "plant-7",
+    waitingFor: null,
     lastEventAt: null,
     restarts: 0,
     waiting: null,
@@ -592,6 +594,7 @@ Deno.test("healthSnapshotFor: event sources are deployment detail only an admin 
   );
   const view = await healthSnapshotFor(full, reader(false), RESOLVER);
   assertEquals(JSON.stringify(view).includes("@acme/kafka"), false);
+  assertEquals(JSON.stringify(view).includes("plant-7"), false);
 });
 
 Deno.test("healthSnapshotFor: memory is deployment detail only an admin sees", async () => {

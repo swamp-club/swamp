@@ -154,6 +154,10 @@ export interface HealthSnapshotEventSource {
   readonly type: string;
   readonly workflow: string;
   readonly state: string;
+  /** null while it runs in serve, or nowhere */
+  readonly worker: string | null;
+  /** what an unplaced source needs before it can start */
+  readonly waitingFor: string | null;
   readonly lastEventAt: string | null;
   readonly restarts: number;
   /** the event being sent again, and why it is not delivered yet */
@@ -216,16 +220,32 @@ function heapComponent(reading: HeapPressureReading): ComponentHealth {
 function eventSourcesComponent(
   sources: readonly HealthSnapshotEventSource[],
 ): ComponentHealth {
-  const stopped = sources.filter((source) => source.state === "stopped");
-  const retrying = sources.filter((source) => source.state === "retrying");
+  const named = (state: string) =>
+    sources.filter((source) => source.state === state).map(({ name }) => name);
+  const stopped = named("stopped");
+  const unplaced = named("unplaced");
+  const problems = [
+    ...(stopped.length > 0
+      ? [
+        `${stopped.length} of ${sources.length} stopped: ${stopped.join(", ")}`,
+      ]
+      : []),
+    ...(unplaced.length > 0
+      ? [
+        `${unplaced.length} of ${sources.length} without a worker: ${
+          unplaced.join(", ")
+        }`,
+      ]
+      : []),
+  ];
   return {
     name: "event-sources",
-    healthy: stopped.length === 0,
-    message: stopped.length === 0
-      ? `none of ${sources.length} stopped, ${retrying.length} retrying`
-      : `${stopped.length} of ${sources.length} stopped: ${
-        stopped.map((source) => source.name).join(", ")
-      }`,
+    healthy: problems.length === 0,
+    message: problems.length === 0
+      ? `none of ${sources.length} stopped, ${
+        named("retrying").length
+      } retrying`
+      : problems.join("; "),
     latencyMs: 0,
   };
 }

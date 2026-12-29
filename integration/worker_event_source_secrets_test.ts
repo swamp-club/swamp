@@ -264,12 +264,13 @@ export const eventSource = {
         resolveType: () => Promise.resolve(info !== undefined),
         trustedCollectives: () => ["acme"],
         openVault: () => Promise.resolve(undefined),
-        placement: () => ({
+        placement: {
           worker: "it-worker",
           channel: () => rig.orchestrator.gateway.sourceChannel("it-worker"),
           runs: rig.orchestrator.sourceRuns,
           bundles: rig.orchestrator.bundles,
-        }),
+          unconfirmed: () => {},
+        },
       });
       assert(build.kind === "built", JSON.stringify(build));
       await assertRejects(

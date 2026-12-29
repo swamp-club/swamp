@@ -263,6 +263,7 @@ export const workerConnectCommand = new Command()
         maxDispatches: maxDispatchesRaw,
         idleTimeoutMs,
         concurrency,
+        eventSources: true,
         signal: ac.signal,
         onStatus: (event) => {
           renderWorkerStatus(event, cliCtx.outputMode);

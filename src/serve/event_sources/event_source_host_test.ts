@@ -42,6 +42,7 @@ function fixture(
   const made: { entry: EventSourceConfigEntry; source: HandSource }[] = [];
   const state = { code: (() => {}) as unknown };
   const host = new EventSourceHost(entries, {
+    place: () => ({ kind: "serve" }),
     build: (entry): Promise<EventSourceBuild> => {
       const source = new HandSource({ deaf });
       made.push({ entry, source });
@@ -151,6 +152,34 @@ Deno.test("EventSourceHost.reconcile: reports a source that cannot start", async
     warnings: ["Event source a is stopped: not installed"],
   });
   await f.host.stop();
+});
+
+Deno.test("EventSourceHost.reconcile: a source without a worker is a warning and not in force", async () => {
+  const { host } = fixture([A], {
+    place: ({ name }) =>
+      name === "b"
+        ? { kind: "waiting", waitingFor: "a worker at site 7" }
+        : { kind: "serve" },
+  });
+  host.lead();
+  const result = await host.reconcile([A, B]);
+  assertEquals(result, {
+    active: 1,
+    warnings: [
+      "Event source b does not run yet: it waits for a worker at site 7",
+    ],
+  });
+  await host.stop();
+});
+
+Deno.test("EventSourceHost.reconcile: another placement starts the source again", async () => {
+  const { host, made, running } = fixture([A]);
+  host.lead();
+  await waitFor(() => running().length === 1, "it runs");
+  await host.reconcile([{ ...A, target: "plant-7" }]);
+  assertEquals(made.map(({ entry }) => entry.target), [undefined, "plant-7"]);
+  assertEquals(running(), ["a"]);
+  await host.stop();
 });
 
 Deno.test("EventSourceHost.reconcile: a running source whose next event would be refused is a warning and not in force, until it is put right", async () => {

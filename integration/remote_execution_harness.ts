@@ -101,6 +101,9 @@ export async function startOrchestrator(
     trustProxy?: boolean;
     dispatchScope?: boolean;
     graceWindowMs?: number;
+    /** a worker finds an orchestrator that takes over on the same one */
+    port?: number;
+    onWorkerRemoved?: (worker: { name: string; instanceUuid: string }) => void;
     /** given every control frame, in both directions */
     onFrame?: (data: string) => void;
     /** takes each worker socket in place of the bare gateway, as serve does */
@@ -193,6 +196,7 @@ export async function startOrchestrator(
     capabilityService,
     sourceRuns,
     graceWindowMs: opts?.graceWindowMs ?? 1_000,
+    ...(opts?.onWorkerRemoved ? { onWorkerRemoved: opts.onWorkerRemoved } : {}),
     onWorkerIdle: (worker) => dispatchService.notifyWorkerIdle(worker),
     onGraceExpired: (worker) => dispatchService.notifyGraceExpired(worker),
     onWorkerEnrolled: (worker) => dispatchService.notifyWorkerEnrolled(worker),
@@ -214,7 +218,7 @@ export async function startOrchestrator(
   await sweepStaleRecords({ repoContext });
 
   const server = Deno.serve(
-    { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+    { port: opts?.port ?? 0, hostname: "127.0.0.1", onListen: () => {} },
     async (req) => {
       const upgrade = req.headers.get("upgrade") ?? "";
       if (upgrade.toLowerCase() === "websocket") {

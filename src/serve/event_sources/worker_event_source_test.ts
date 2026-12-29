@@ -21,19 +21,24 @@ import { assertEquals, assertRejects } from "@std/assert";
 import {
   RemoteMethod,
   type RunSourceParams,
+  WORKER_DRAINING,
   WorkerMethod,
 } from "../../domain/remote/protocol.ts";
 import { RpcError, type RpcHandler } from "../../domain/remote/rpc_channel.ts";
 import { channelPair } from "../../domain/remote/channel_pair_test_helpers.ts";
 import { BundleRegistry } from "../bundle_registry.ts";
 import { SourceRuns } from "../source_runs.ts";
-import { WorkerEventSource } from "./worker_event_source.ts";
+import {
+  SourceWorkerGoneError,
+  WorkerEventSource,
+} from "./worker_event_source.ts";
 
 const CONFIG = { config: { password: "zq-secret" }, secrets: ["zq-secret"] };
 
 function fixture(onRun: RpcHandler, callTimeoutMs?: number) {
   const { serve, worker } = channelPair({ callTimeoutMs });
   const runs = new SourceRuns();
+  const unconfirmed = { count: 0 };
   runs.registerHandlers(serve, "w-1");
   worker.register(WorkerMethod.runSource, onRun);
   const source = new WorkerEventSource({
@@ -46,12 +51,13 @@ function fixture(onRun: RpcHandler, callTimeoutMs?: number) {
       channel: () => serve,
       runs,
       bundles: new BundleRegistry(),
+      unconfirmed: () => unconfirmed.count++,
     },
   });
   const stop = new AbortController();
   const run = (emit = () => Promise.resolve()) =>
     source.run({ emit, signal: stop.signal });
-  return { serve, worker, runs, stop, run };
+  return { serve, worker, runs, stop, run, unconfirmed };
 }
 
 Deno.test("WorkerEventSource: names the source and its bundle to the worker, and leaves the config out", async () => {
@@ -112,6 +118,37 @@ Deno.test("WorkerEventSource: what the worker reports, or a lost connection, fai
   });
   await assertRejects(() => f.run(), Error, "control socket closed");
   assertEquals(f.runs.size, 0);
+});
+
+Deno.test("WorkerEventSource: tells a worker that is gone from a source that failed, and which runs may still go on", async () => {
+  const cases: [RpcHandler, boolean, number][] = [
+    [() => Promise.resolve({ status: "failed", error: "x" }), false, 0],
+    [() => Promise.reject(new RpcError({ code: "x", message: "m" })), false, 0],
+    [
+      () =>
+        Promise.reject(new RpcError({ code: WORKER_DRAINING, message: "m" })),
+      true,
+      0,
+    ],
+  ];
+  for (const [handler, gone, unconfirmed] of cases) {
+    const f = fixture(handler);
+    const error = await assertRejects(() => f.run(), Error);
+    assertEquals(
+      [error instanceof SourceWorkerGoneError, f.unconfirmed.count],
+      [gone, unconfirmed],
+    );
+  }
+  for (const told of [false, true]) {
+    const f = fixture(() => {
+      if (told) f.stop.abort();
+      f.serve.close("control socket closed");
+      return new Promise(() => {});
+    });
+    if (told) await f.run();
+    else await assertRejects(() => f.run(), SourceWorkerGoneError);
+    assertEquals(f.unconfirmed.count, 1);
+  }
 });
 
 Deno.test("WorkerEventSource: closes the run as signal aborts, and returns only once the worker has answered", async () => {

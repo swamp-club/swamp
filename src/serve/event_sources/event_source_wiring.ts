@@ -41,6 +41,7 @@ import {
   EventSourceHost,
   type EventSourceStatus,
 } from "./event_source_host.ts";
+import type { SourcePlacements } from "./source_placements.ts";
 
 const logger = getSwampLogger(["serve", "event-sources"]);
 
@@ -53,6 +54,7 @@ export interface ServeEventSourcesDeps {
   /** the check that lets this instance fire lifecycle triggers */
   readonly leads: () => boolean;
   readonly trustedCollectives: () => readonly string[];
+  readonly placements: Pick<SourcePlacements, "take">;
   /** writes one line of --json output; absent in log mode */
   readonly writeJsonLine?: (line: string) => void;
 }
@@ -63,8 +65,10 @@ export function createServeEventSources(
 ): EventSourceHost {
   const { ctx, repoDir, datastoreConfig } = deps;
   return new EventSourceHost(configuredEventSources(deps.settings), {
-    build: (entry) =>
+    place: (entry, options) => deps.placements.take(entry, options),
+    build: (entry, placement) =>
       buildEventSource(entry, {
+        ...(placement === undefined ? {} : { placement }),
         resolveType: (type) => resolveEventSourceType(type, getAutoResolver()),
         trustedCollectives: deps.trustedCollectives,
         openVault: () =>
@@ -119,6 +123,8 @@ export function eventSourceHealth(
     type: status.type,
     workflow: status.workflow,
     state: status.state,
+    worker: status.worker ?? null,
+    waitingFor: status.waitingFor ?? null,
     lastEventAt: status.lastEventAt === undefined
       ? null
       : iso(status.lastEventAt),

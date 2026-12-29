@@ -26,7 +26,13 @@ import {
   type EventSourceNotice,
   EventSourceRunner,
   type EventSourceRunnerDeps,
+  LONGEST_RESTART_MS,
 } from "./event_source_runner.ts";
+import type { SourcePlace } from "./source_placements.ts";
+import {
+  type EventSourcePlacement,
+  SourceWorkerGoneError,
+} from "./worker_event_source.ts";
 import {
   HandSource,
   orderEvent,
@@ -58,6 +64,7 @@ function fixture(
   const notices: EventSourceNotice[] = [];
   let next = 0;
   const runner = new EventSourceRunner(sourceEntry(), {
+    place: () => ({ kind: "serve" }),
     build: () => Promise.resolve(builds[Math.min(next++, builds.length - 1)]()),
     leads: () => true,
     typesSettled: () => true,
@@ -282,4 +289,124 @@ Deno.test("EventSourceRunner: isCurrent only while the same code runs the same e
   );
   await finish(f.runner);
   assertEquals(f.runner.isCurrent(sourceEntry(), CODE), false);
+});
+
+function onWorker(name: string, released: string[] = []): SourcePlace {
+  return {
+    kind: "worker",
+    placement: { worker: name } as EventSourcePlacement,
+    release: () => released.push(name),
+  };
+}
+
+const failing = (error: Error, ranMs = 0, clock?: SkippingClock) => () =>
+  built({
+    run: () => {
+      if (clock) clock.time += ranMs;
+      return Promise.reject(error);
+    },
+  });
+
+Deno.test("EventSourceRunner: without a place it builds nothing, says what it waits for, counts no restart, and starts once there is one", async () => {
+  const source = new HandSource();
+  let place: SourcePlace = { kind: "waiting", waitingFor: "a worker" };
+  const given: unknown[] = [];
+  const { runner, clock, notices } = fixture([], {
+    place: () => place,
+    build: (_entry, placement) => {
+      given.push(placement?.worker);
+      return Promise.resolve(built(source));
+    },
+  });
+  runner.start();
+  await runner.firstOutcome;
+  await waitFor(() => clock.slept.length > 2, "it looks again");
+  assertEquals(clock.slept.every((ms) => ms === 1_000), true);
+  assertEquals(runner.status(), {
+    state: "unplaced",
+    restarts: 0,
+    waitingFor: "a worker",
+  });
+  assertEquals([given, notices], [[], []]);
+  const released: string[] = [];
+  place = onWorker("w-1", released);
+  await source.started.promise;
+  assertEquals(runner.status(), {
+    state: "running",
+    restarts: 0,
+    worker: "w-1",
+  });
+  assertEquals([given, released], [["w-1"], []]);
+  await finish(runner);
+  assertEquals(released, ["w-1"]);
+  assertEquals(notices, [
+    { kind: "started", worker: "w-1" },
+    { kind: "ended", reason: "ended", worker: "w-1" },
+  ]);
+});
+
+Deno.test("EventSourceRunner: gives its place back however a try ends", async () => {
+  const outcomes: (() => EventSourceBuild)[] = [
+    () => ({ kind: "passing", message: "later" }),
+    () => {
+      throw new Error("a build that throws");
+    },
+    () => ({ kind: "operator", message: "never" }),
+  ];
+  for (const outcome of outcomes) {
+    const released: string[] = [];
+    const { runner } = fixture([outcome], {
+      place: () => onWorker("w-1", released),
+    });
+    runner.start();
+    await waitFor(() => released.length > 0, "the place is given back");
+    await finish(runner).catch(() => {});
+    assertEquals(runner.status().worker, undefined);
+  }
+});
+
+Deno.test("EventSourceRunner: asks for another worker after a failure there, but not after the worker left", async () => {
+  const asked: (string | undefined)[] = [];
+  const names = ["w-1", "w-2", "w-3", "w-4"];
+  const source = new HandSource();
+  const { runner, notices } = fixture([
+    failing(new Error("crash")),
+    failing(new SourceWorkerGoneError("w-2", "closed")),
+    failing(new Error("crash")),
+    () => built(source),
+  ], {
+    place: (_entry, { lastFailedOn }) => {
+      asked.push(lastFailedOn);
+      return onWorker(names[asked.length - 1]);
+    },
+  });
+  runner.start();
+  await source.started.promise;
+  assertEquals(asked, [undefined, "w-1", "w-1", "w-3"]);
+  assertEquals(
+    notices.flatMap((n) => n.kind === "ended" ? [[n.reason, n.worker]] : []),
+    [["failed", "w-1"], ["worker_gone", "w-2"], ["failed", "w-3"]],
+  );
+  await finish(runner);
+});
+
+Deno.test("EventSourceRunner: a long run ended by its worker's leaving resets the restart delay, a short one or a long one that failed does not", async () => {
+  const gone = new SourceWorkerGoneError("w-1", "closed");
+  for (
+    const [error, ranMs, expected] of [
+      [gone, 0, [1_000, 2_000, 4_000]],
+      [gone, LONGEST_RESTART_MS, [1_000, 1_000, 1_000]],
+      [new Error("crash"), LONGEST_RESTART_MS, [1_000, 2_000, 4_000]],
+    ] as const
+  ) {
+    const clock = new SkippingClock();
+    const { runner } = fixture([failing(error, ranMs, clock)], {
+      clock,
+      place: () => onWorker("w-1"),
+    });
+    runner.start();
+    await waitFor(() => clock.slept.length >= 3, "three restarts");
+    assertEquals(clock.slept.slice(0, 3), [...expected]);
+    await finish(runner);
+  }
 });

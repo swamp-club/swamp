@@ -23,6 +23,14 @@ import {
   type FakeEventUpstream,
   waitFor,
 } from "@swamp-club/swamp-testing";
+import {
+  REMOTE_PROTOCOL_VERSION,
+  RemoteMethod,
+  type RunSourceParams,
+  WorkerCapability,
+  WorkerMethod,
+} from "../src/domain/remote/protocol.ts";
+import { RpcChannel } from "../src/domain/remote/rpc_channel.ts";
 import type { SourceEvent } from "../src/domain/event_sources/event_source.ts";
 import {
   type EventSourceTypeInfo,
@@ -33,6 +41,8 @@ import {
   type BuiltEventSource,
   type EventSourceBuild,
 } from "../src/serve/event_sources/event_source_builder.ts";
+import { SourcePlacements } from "../src/serve/event_sources/source_placements.ts";
+import { DEFAULT_GRACE_WINDOW_MS } from "../src/serve/worker_gateway.ts";
 import type { VaultSecretResolver } from "../src/serve/webhook.ts";
 import { runWorker, type RunWorkerOptions } from "../src/worker/connect.ts";
 import {
@@ -50,10 +60,18 @@ const modes = {
     while (!signal.aborted) {
       const response = await fetch(url + "/receive", { signal });
       const message = await response.json();
-      await emit({ id: String(message.key), body: message.body });
+      await emit({
+        id: String(message.key),
+        body: message.body,
+        ...(message.attributes ? { attributes: message.attributes } : {}),
+      });
       await (await fetch(url + "/ack?key=" + message.key, { method: "POST" }))
         .body?.cancel();
     }
+  },
+  async known(config, context) {
+    await hello(config.url);
+    await modes.queue(config, context);
   },
   async crash({ url }) {
     await hello(url);
@@ -184,6 +202,7 @@ export interface SourceRig {
   readonly upstream: SourceUpstream;
   readonly type: string;
   readonly frames: string[];
+  readonly placements: SourcePlacements;
   readonly worker: WorkerHandle;
   startWorker(
     name: string,
@@ -200,11 +219,26 @@ export interface SourceRig {
   ): Promise<BuiltEventSource>;
 }
 
+export function sourcePlacements(
+  { gateway, sourceRuns, bundles }: Orchestrator,
+  holdMs = DEFAULT_GRACE_WINDOW_MS,
+): SourcePlacements {
+  return new SourcePlacements({
+    gateway,
+    runs: sourceRuns,
+    bundles,
+    holdMs,
+    now: Date.now,
+  });
+}
+
 export async function withSourceRig(
   fn: (rig: SourceRig) => Promise<void>,
   options: {
     worker?: Partial<RunWorkerOptions>;
     info?: (type: string) => Partial<EventSourceTypeInfo>;
+    /** how long a source waits for a worker that left */
+    holdMs?: number;
   } = {},
 ): Promise<void> {
   const dir = await Deno.realPath(
@@ -216,7 +250,9 @@ export async function withSourceRig(
   await using upstream = startUpstream();
   const orchestrator = await startOrchestrator(join(dir, "repo"), {
     onFrame: (data) => frames.push(data),
+    onWorkerRemoved: (worker) => placements.workerRemoved(worker),
   });
+  const placements = sourcePlacements(orchestrator, options.holdMs);
   eventSourceTypeRegistry.register({
     type,
     name: "Orders",
@@ -266,8 +302,9 @@ export async function withSourceRig(
     return handle;
   };
 
-  const build: SourceRig["build"] = (config, given = {}) =>
-    buildEventSource({
+  const build: SourceRig["build"] = (config, given = {}) => {
+    const worker = given.worker ?? "it-worker";
+    return buildEventSource({
       name: given.name ?? "orders",
       type,
       config: { url: upstream.url, ...config },
@@ -276,16 +313,15 @@ export async function withSourceRig(
       resolveType: () => Promise.resolve(true),
       trustedCollectives: () => ["acme"],
       openVault: () => Promise.resolve(given.vault),
-      placement: () => {
-        const worker = given.worker ?? "it-worker";
-        return {
-          worker,
-          channel: () => orchestrator.gateway.sourceChannel(worker),
-          runs: orchestrator.sourceRuns,
-          bundles: orchestrator.bundles,
-        };
+      placement: {
+        worker,
+        channel: () => orchestrator.gateway.sourceChannel(worker),
+        runs: orchestrator.sourceRuns,
+        bundles: orchestrator.bundles,
+        unconfirmed: () => {},
       },
     });
+  };
 
   try {
     await fn({
@@ -294,6 +330,7 @@ export async function withSourceRig(
       upstream,
       type,
       frames,
+      placements,
       worker: await startWorker("it-worker", options.worker),
       startWorker,
       build,
@@ -344,4 +381,50 @@ export function processRuns(pid: number): boolean {
   } catch {
     return false;
   }
+}
+
+/** a worker that speaks the protocol by hand, so it can break its rules */
+export async function handWorker(
+  rig: Pick<SourceRig, "orchestrator">,
+  name: string,
+  instanceUuid: string = crypto.randomUUID(),
+) {
+  const socket = new WebSocket(rig.orchestrator.serverUrl);
+  const channel = new RpcChannel({ send: (data) => socket.send(data) });
+  socket.onmessage = ({ data }) => channel.handleRaw(data);
+  const closed = Promise.withResolvers<void>();
+  socket.onclose = () => closed.resolve();
+  await new Promise((resolve) => socket.onopen = resolve);
+  const runs: { params: RunSourceParams; end: () => void }[] = [];
+  channel.register(WorkerMethod.runSource, (params) => {
+    const ended = Promise.withResolvers<unknown>();
+    runs.push({
+      params: params as RunSourceParams,
+      end: () => ended.resolve({ status: "returned" }),
+    });
+    return ended.promise;
+  });
+  await channel.call(RemoteMethod.enroll, {
+    token: await rig.orchestrator.mintToken(name),
+    instanceUuid,
+    machineId: crypto.randomUUID(),
+    protocolVersion: REMOTE_PROTOCOL_VERSION,
+    swampVersion: "test",
+    platform: "linux",
+    arch: "x86_64",
+    capabilities: [WorkerCapability.eventSource],
+  });
+  return {
+    runs,
+    emit: (runId: string) =>
+      channel.call(RemoteMethod.emitEvent, {
+        runId,
+        emitted: { event: { id: "forged", body: {} } },
+      }),
+    async [Symbol.asyncDispose]() {
+      channel.close();
+      socket.close();
+      await closed.promise;
+    },
+  };
 }

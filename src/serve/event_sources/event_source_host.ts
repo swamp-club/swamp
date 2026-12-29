@@ -41,7 +41,7 @@ export interface EventSourceStatus extends EventSourceRunnerStatus {
 }
 
 export interface EventSourceReloadResult {
-  /** absent when there are none and were none: sources that serve.yaml asks for, that are not stopped and whose events no grant is known to refuse */
+  /** absent when there are none and were none: sources that serve.yaml asks for, that are neither stopped nor unplaced and whose events no grant is known to refuse */
   readonly active?: number;
   readonly warnings: readonly string[];
 }
@@ -111,7 +111,7 @@ export class EventSourceHost {
       return {
         active: [...this.#slots.values()].filter(({ wanted, runner }) =>
           wanted !== undefined && runner.status().state !== "stopped" &&
-          !refused.has(wanted.name)
+          runner.status().state !== "unplaced" && !refused.has(wanted.name)
         ).length,
         warnings: [
           ...warnings.filter((warning) =>
@@ -227,7 +227,10 @@ export class EventSourceHost {
     runner.start();
     if (!this.#deps.leads()) return undefined;
     await this.#within(runner.firstOutcome);
-    const { state, lastError } = runner.status();
+    const { state, lastError, waitingFor } = runner.status();
+    if (state === "unplaced") {
+      return `Event source ${runner.entry.name} does not run yet: it waits for ${waitingFor}`;
+    }
     return state === "stopped" || state === "retrying"
       ? `Event source ${runner.entry.name} is ${state}: ${lastError}`
       : undefined;

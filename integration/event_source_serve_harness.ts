@@ -29,6 +29,7 @@ import {
 } from "../src/domain/access/service_principal.ts";
 import type { EventSource } from "../src/domain/event_sources/event_source.ts";
 import { eventSourceTypeRegistry } from "../src/domain/event_sources/event_source_type_registry.ts";
+import type { SourcePlacement } from "../src/domain/remote/source_placement.ts";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import type { AuditEvent } from "../src/domain/serve_audit/audit_event.ts";
 import { Job } from "../src/domain/workflows/job.ts";
@@ -40,6 +41,7 @@ import { createWorkflowId } from "../src/domain/workflows/workflow_id.ts";
 import { runInRootUnitOfWork } from "../src/infrastructure/persistence/repo_unit_of_work.ts";
 import type { EventSourceHost } from "../src/serve/event_sources/event_source_host.ts";
 import { createServeEventSources } from "../src/serve/event_sources/event_source_wiring.ts";
+import type { SourcePlacements } from "../src/serve/event_sources/source_placements.ts";
 import {
   loadServeConfig,
   type MergedServeOptions,
@@ -112,7 +114,7 @@ export async function runsOf(
   );
 }
 
-export interface EventSourceSpec {
+export interface EventSourceSpec extends SourcePlacement {
   readonly name?: string;
   readonly type: string;
   readonly workflow: string;
@@ -136,6 +138,9 @@ export async function eventSettings(
       "event-sources": specs.map((spec) => ({
         name: spec.name ?? "orders",
         type: spec.type,
+        ...(spec.target !== undefined ? { target: spec.target } : {}),
+        ...(spec.labels !== undefined ? { labels: spec.labels } : {}),
+        ...(spec.platform !== undefined ? { platform: spec.platform } : {}),
         ...(spec.config ? { config: spec.config } : {}),
         signal: {
           workflow: spec.workflow,
@@ -220,6 +225,7 @@ export function eventServe(
   options: {
     readonly grants?: Grant[];
     readonly adjust?: (ctx: TrackedCtx) => void;
+    readonly placements?: Pick<SourcePlacements, "take">;
   } = {},
 ): EventServe {
   const audit: AuditEvent[] = [];
@@ -248,6 +254,7 @@ export function eventServe(
       defaultVault: undefined,
       leads: () => serve.leads,
       trustedCollectives: () => serve.trusted,
+      placements: options.placements ?? { take: () => ({ kind: "serve" }) },
       writeJsonLine: (line) => jsonLines.push(line),
     }),
     async [Symbol.asyncDispose]() {
