@@ -186,13 +186,8 @@ interface Member {
   readonly refused: string[];
 }
 
-/** a port nothing listens on, so a connection to it is really refused */
-function closedPort(): number {
-  const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-  const { port } = listener.addr;
-  listener.close();
-  return port;
-}
+// low, so port 0 never hands it to another process; fetch blocks port 1
+const REFUSED_PORT = 2;
 
 async function withMember(
   team: Team,
@@ -203,14 +198,13 @@ async function withMember(
   const refused: string[] = [];
   const lost: Error[] = [];
   const forgotten: string[] = [];
-  const closed = closedPort();
   const client = new ServeDatastoreClient({
     baseUrl: new URL(server.url).origin,
     token: "alice-token",
     fetch: (input, init) => {
       if (team.up) return fetch(input, init);
       refused.push(init?.method ?? "GET");
-      return fetch(`http://127.0.0.1:${closed}/`);
+      return fetch(`http://127.0.0.1:${REFUSED_PORT}/`);
     },
   });
   const lock = new ServeLock({
@@ -367,10 +361,14 @@ handoverTest(
       const before = member.lock.lease;
       await team.stop();
       const saving = commitUnderLease(member);
-      await waitFor(
-        () => member.refused.filter((method) => method === "POST").length >= 2,
-        "saves the gap refused",
-      );
+      const refusedTwice = () =>
+        member.refused.filter((method) => method === "POST").length >= 2;
+      // raced, so a save that fails here fails this test, not the whole file
+      await Promise.race([
+        saving,
+        waitFor(refusedTwice, "saves the gap refused"),
+      ]);
+      assert(refusedTwice(), "the save ended before the gap refused it twice");
       await team.lead("a", false);
       await saving;
       assertEquals(member.lost, []);
