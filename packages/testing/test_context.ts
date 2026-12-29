@@ -267,14 +267,24 @@ export function createModelTestContext<
     return Promise.resolve(data ? structuredClone(data) : null);
   };
 
+  // swamp refuses a bare version here too, rather than read the latest
+  const assertReadOptions = (call: string, options: unknown): void => {
+    if (options === undefined) return;
+    if (typeof options === "object" && options !== null) return;
+    throw new Error(
+      `${call} takes its version as an option: pass { version } as the last argument`,
+    );
+  };
+
   const readResourcePaths = (
     instanceName: string,
     paths: readonly string[],
-    _options?: ReadResourcePathsOptions,
+    options?: ReadResourcePathsOptions,
   ): Promise<Record<string, unknown> | null> => {
     try {
       // checked before the lookup, as swamp refuses a malformed path unread
       pruneToPaths({}, paths);
+      assertReadOptions(`readResourcePaths("${instanceName}")`, options);
       const data = storedResources.get(instanceName);
       if (!data) return Promise.resolve(null);
       return Promise.resolve(
@@ -288,8 +298,9 @@ export function createModelTestContext<
   const iterateResource = async function* (
     instanceName: string,
     path: string,
-    _options?: IterateResourceOptions,
+    options?: IterateResourceOptions,
   ): AsyncGenerator<unknown> {
+    assertReadOptions(`iterateResource("${instanceName}")`, options);
     const data = storedResources.get(instanceName);
     const items = arrayAtPath(data ?? {}, path);
     for (const item of items ?? []) yield structuredClone(item);

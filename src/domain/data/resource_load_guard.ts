@@ -550,7 +550,7 @@ export class ResourceTooLargeToLoadError extends UserError {
   }
 }
 
-// V8's limit counts its young generation, so it aborts over 100 MiB of old space below it
+// V8 aborts well below the heap limit it reports, since that counts the young generation
 export const BUILD_HEADROOM_BYTES = 256 * 1024 * 1024;
 
 /**

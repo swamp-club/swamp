@@ -516,7 +516,7 @@ summarize: {
       if ((run as { ok: boolean }).ok === false) failed++;
     }
     context.logger.info("phase {phase}: {failed} failed", {
-      phase: (head.status as { phase: string }).phase,
+      phase: (head.status as { phase?: string } | undefined)?.phase,
       failed,
     });
     return {};

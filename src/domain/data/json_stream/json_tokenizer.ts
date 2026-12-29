@@ -23,6 +23,8 @@ export interface JsonEventHandler {
    * element); false skips the value: it is still checked, never built
    */
   keep(): boolean;
+  /** raw bytes held so far of a kept string or key that spans chunks */
+  buffering?(heldBytes: number): void;
   /** called before the raw bytes of a kept string or key are decoded */
   decoding?(bytes: number): void;
   key(key: string): void;
@@ -126,6 +128,7 @@ export class JsonTokenizer {
   #isKey = false;
   #text = "";
   #rawParts: Uint8Array[] = [];
+  #rawHeld = 0;
   #rawStart = -1;
   #hex = 0;
   #hexCount = 0;
@@ -256,7 +259,10 @@ export class JsonTokenizer {
     }
     if (this.#state === STRING && !this.#skipping && this.#rawStart >= 0) {
       if (this.#rawStart < chunk.length) {
-        this.#rawParts.push(chunk.slice(this.#rawStart));
+        const part = chunk.slice(this.#rawStart);
+        this.#rawParts.push(part);
+        this.#rawHeld += part.length;
+        this.#handler.buffering?.(this.#rawHeld);
       }
     }
     this.#offset += chunk.length;
@@ -346,6 +352,7 @@ export class JsonTokenizer {
     this.#isKey = isKey;
     this.#text = "";
     this.#rawParts = [];
+    this.#rawHeld = 0;
     this.#rawStart = i + 1;
     this.#state = STRING;
   }
@@ -359,8 +366,7 @@ export class JsonTokenizer {
       this.#text += this.#decoder.decode(tail);
       return;
     }
-    const total = this.#rawParts.reduce((n, p) => n + p.length, 0) +
-      tail.length;
+    const total = this.#rawHeld + tail.length;
     this.#handler.decoding?.(total);
     const joined = new Uint8Array(total);
     let at = 0;
@@ -370,6 +376,7 @@ export class JsonTokenizer {
     }
     joined.set(tail, at);
     this.#rawParts = [];
+    this.#rawHeld = 0;
     this.#text += this.#decoder.decode(joined);
   }
 

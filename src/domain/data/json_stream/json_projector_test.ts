@@ -105,8 +105,36 @@ Deno.test("projectJson: the watch sees only what is kept, and a string before it
   await projectJson(chunksOf(input, 100), ContentProjection.of(["kept"]), {
     watch,
   });
-  assertEquals(growths.length, 1);
-  assertEquals(growths[0] >= 2000, true);
+  assertEquals(growths.at(-1)! >= 2000, true);
+});
+
+Deno.test("projectJson: a long string is checked by all it holds so far, before the rest is read", async () => {
+  let read = 0;
+  async function* counted() {
+    for await (
+      const chunk of chunksOf(JSON.stringify({ k: "x".repeat(10_000) }), 100)
+    ) {
+      read += chunk.length;
+      yield chunk;
+    }
+  }
+  const growths: number[] = [];
+  await assertRejects(
+    () =>
+      projectJson(counted(), ContentProjection.of(["k"]), {
+        watch: {
+          stepBytes: 1000,
+          onGrowth: (_built, growth) => {
+            growths.push(growth);
+            if (growth > 3000) throw new Error("no room");
+          },
+        },
+      }),
+    Error,
+    "no room",
+  );
+  assertEquals(growths, growths.toSorted((a, b) => a - b));
+  assertEquals(read < 5000, true);
 });
 
 Deno.test("projectJson: a watch that throws stops the read there", async () => {

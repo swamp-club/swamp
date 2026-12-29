@@ -681,3 +681,24 @@ Deno.test("readResourcePaths: paths given as one string, or with a non-string en
     "Each resource path must be a string",
   );
 });
+
+Deno.test("readResourcePaths and iterateResource: a bare version in place of the options rejects", async () => {
+  const { context } = createModelTestContext({
+    storedResources: { main: { a: [1] } },
+  });
+  const bare = 3 as unknown as { version: number };
+  await assertRejects(
+    () => context.readResourcePaths!("main", ["a"], bare),
+    Error,
+    "pass { version }",
+  );
+  await assertRejects(
+    async () => {
+      for await (const _ of context.iterateResource!("main", "a", bare)) {
+        // drain
+      }
+    },
+    Error,
+    "pass { version }",
+  );
+});

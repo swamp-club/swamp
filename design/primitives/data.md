@@ -378,7 +378,7 @@ the hard form and removes every version.
 - **Large resources in a method**: `context.readResourcePaths(name, paths,
   { version? })` and `context.iterateResource(name, path, { version? })` read a
   resource's stored bytes as a stream (`repo.stream`; on a worker
-  `DataPlaneClient.streamArtifact`, which skips the artifact cache), so memory
+  `DataPlaneClient.streamArtifact`, which never fills the artifact cache), so memory
   follows what is read, not the resource's size. `src/domain/data/json_stream/`
   holds the incremental tokenizer, `ContentProjection` (the places a read
   keeps) and `ResourcePath`, whose grammar is `a.b[0].c`, `history[*].id` and

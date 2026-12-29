@@ -96,6 +96,10 @@ class ArrayIteratingHandler implements JsonEventHandler {
     return true;
   }
 
+  buffering(heldBytes: number): void {
+    this.#element?.buffering(heldBytes);
+  }
+
   decoding(bytes: number): void {
     this.#element?.decoding(bytes);
   }

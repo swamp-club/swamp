@@ -63,6 +63,7 @@ export class ProjectingBuilder implements JsonEventHandler {
   readonly #frames: Frame[] = [];
   #built = 0;
   #reported = 0;
+  #heldReported = 0;
   #pending: ProjectionNode | undefined;
   #slot: string | number | undefined;
   #result: unknown = undefined;
@@ -108,7 +109,17 @@ export class ProjectingBuilder implements JsonEventHandler {
     return true;
   }
 
+  buffering(heldBytes: number): void {
+    if (this.#watch === undefined) return;
+    if (heldBytes - this.#heldReported < this.#watch.stepBytes) return;
+    this.#heldReported = heldBytes;
+    // all of it is growth: held bytes are outside the heap until decoded
+    const built = this.#built + heldBytes;
+    this.#watch.onGrowth(built, built - this.#reported);
+  }
+
   decoding(bytes: number): void {
+    this.#heldReported = 0;
     this.#grow(bytes);
   }
 

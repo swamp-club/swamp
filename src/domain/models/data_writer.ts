@@ -3045,6 +3045,15 @@ export function createResourceReader(
  * a method of its own rather than an option of readResource, whose second
  * argument older releases take as a version unchecked and read as missing
  */
+/** a bare version would otherwise be ignored and the latest one read */
+function assertReadOptions(call: string, options: unknown): void {
+  if (options === undefined) return;
+  if (typeof options === "object" && options !== null) return;
+  throw new UserError(
+    `${call} takes its version as an option: pass { version } as the last argument`,
+  );
+}
+
 export function createResourcePathReader(
   repo: UnifiedDataRepository,
   modelType: ModelType,
@@ -3072,6 +3081,7 @@ export function createResourcePathReader(
   ): Promise<Record<string, unknown> | null> => {
     // parsed before any read, so a malformed path never touches storage
     const requested = ContentProjection.of(paths);
+    assertReadOptions(`readResourcePaths('${instanceName}')`, options);
     return await readStoredResource(
       deps,
       instanceName,
@@ -3103,6 +3113,7 @@ export function createResourceIterator(
     options?: IterateResourceOptions,
   ): AsyncGenerator<unknown> {
     const target = ResourcePath.parse(path);
+    assertReadOptions(`iterateResource('${instanceName}')`, options);
     if (target.hasWildcard) {
       throw new UserError(
         `Cannot iterate ${target.toString()} in resource '${instanceName}': an iteration path names one array, without [*]`,

@@ -8355,3 +8355,23 @@ Deno.test("createResourceIterator: a resource that is not a JSON object is refus
     );
   }
 });
+
+Deno.test("createResourcePathReader and createResourceIterator: a bare version in place of the options is refused unread", async () => {
+  const { repo, calls } = streamingRepo('{"a":[1]}');
+  const bare = 3 as unknown as { version: number };
+  await assertRejects(
+    () =>
+      createResourcePathReader(repo, modelType, modelId)("main", ["a"], bare),
+    UserError,
+    "pass { version }",
+  );
+  await assertRejects(
+    () =>
+      collectIterated(
+        createResourceIterator(repo, modelType, modelId)("main", "a", bare),
+      ),
+    UserError,
+    "pass { version }",
+  );
+  assertEquals(calls.findVersion.length, 0);
+});
