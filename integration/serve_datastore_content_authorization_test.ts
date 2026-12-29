@@ -59,6 +59,8 @@ import {
   type WorkflowRunData,
   WorkflowRunSchema,
 } from "../src/domain/workflows/workflow_run.ts";
+import { DefinitionNameTakenError } from "../src/domain/definitions/definition_name_taken.ts";
+import { YamlDefinitionRepository } from "../src/infrastructure/persistence/yaml_definition_repository.ts";
 import { runInRootUnitOfWork } from "../src/infrastructure/persistence/repo_unit_of_work.ts";
 import { Workflow as WorkflowEntity } from "../src/domain/workflows/workflow.ts";
 import { Job } from "../src/domain/workflows/job.ts";
@@ -1118,7 +1120,7 @@ Deno.test({
           ),
         ]);
         assertEquals(answer.status, 403, JSON.stringify(answer.json));
-        assertEquals(answer.json.reason, "content-refused");
+        assertEquals(answer.json.reason, "name-taken");
       },
       undefined,
       MANAGED,
@@ -1686,79 +1688,45 @@ Deno.test({
   },
 });
 
-Deno.test({
-  name:
-    "forwarded content: an authored behavior may take a name only an auto-definition holds, never one an authored behavior holds",
-  sanitizeOps: false,
-  sanitizeResources: false,
-  fn: async () => {
-    const editor = grant({
-      actions: ["read", "write", "run"],
-      resource: { kind: "model", pattern: "*" },
-    });
-    await withServer(
-      [editor],
-      async (server) => {
-        const type = server.modelType.normalized;
-        const adhoc = Definition.create({
-          name: "same-name",
-          type,
-          globalArguments: {},
-        });
-        const auto = await forward(
-          server,
-          partitionOf({ kind: "definition", id: adhoc.id }),
-          [
-            put(
-              {
-                kind: "auto-definition.save",
-                autoDefinition: { id: adhoc.id },
-              },
-              `auto-definitions/${type}/same-name.yaml`,
-              yaml(adhoc.toData()),
-            ),
-          ],
-        );
-        assertEquals(auto.status, 200, JSON.stringify(auto.json));
-        await server.v3.readModel.catchUp(new AbortController().signal);
-        const create = (definition: Definition) =>
-          forward(server, behaviorPartition("same-name"), [
-            put(
-              {
-                kind: "definition.create",
-                definition: { kind: "model", name: "same-name" },
-              },
-              `config/models/${definition.type ?? type}/same-name.yaml`,
-              yaml(definition.toData()),
-            ),
-          ]);
-        const authored = await create(Definition.create({
-          name: "same-name",
-          type,
-          globalArguments: {},
-        }));
-        assertEquals(authored.status, 200, JSON.stringify(authored.json));
-        await server.v3.readModel.catchUp(new AbortController().signal);
-        const second = await create(Definition.create({
-          name: "same-name",
-          type: "command/shell",
-          globalArguments: {},
-        }));
-        assertEquals(second.status, 403, JSON.stringify(second.json));
-        assertStringIncludes(
-          JSON.stringify(second.json),
-          "its name is held by another behavior",
-        );
-      },
-      undefined,
-      MANAGED,
-    );
-  },
-});
+function autoSave(server: Server, name: string, type = server.modelType) {
+  const definition = Definition.create({
+    name,
+    type: type.normalized,
+    globalArguments: {},
+  });
+  const autoDefinition = { id: definition.id };
+  return {
+    definition,
+    partition: partitionOf({ kind: "definition", id: definition.id }),
+    op: put(
+      { kind: "auto-definition.save", autoDefinition },
+      `auto-definitions/${type.normalized}/${name}.yaml`,
+      yaml(definition.toData()),
+    ),
+    remove: {
+      kind: "tombstone",
+      intent: { kind: "auto-definition.delete", autoDefinition },
+      key: `auto-definitions/${type.normalized}/${name}.yaml`,
+    },
+  };
+}
+
+function authoredSave(server: Server, name: string, type = server.modelType) {
+  const definition = Definition.create({
+    name,
+    type: type.normalized,
+    globalArguments: {},
+  });
+  return put(
+    { kind: "definition.create", definition: { kind: "model", name } },
+    `config/models/${type.normalized}/${name}.yaml`,
+    yaml(definition.toData()),
+  );
+}
 
 Deno.test({
   name:
-    "forwarded content: only a caller who could write an admin-only auto-definition may take its name (swamp-club#4338)",
+    "forwarded content: an authored behavior takes no name another behavior holds, whoever asks and whatever holds it, until it is deleted (swamp-club#6580)",
   sanitizeOps: false,
   sanitizeResources: false,
   fn: async () => {
@@ -1770,68 +1738,289 @@ Deno.test({
       actions: ["admin"],
       resource: { kind: "access", pattern: "*" },
     });
-    const shadow = async (grants: Grant[]) => {
-      let status = 0;
-      let json: Record<string, unknown> = {};
+    const shell = ModelType.create("command/shell");
+    for (const grants of [[editor], [editor, admin]]) {
       await withServer(
         grants,
         async (server) => {
-          const restricted = ModelType.create("command/shell");
-          const held = Definition.create({
-            name: "deploy",
-            type: restricted.normalized,
-            globalArguments: {},
-          });
-          const auto = await forward(
-            server,
-            partitionOf({ kind: "definition", id: held.id }),
-            [
-              put(
-                {
-                  kind: "auto-definition.save",
-                  autoDefinition: { id: held.id },
-                },
-                `auto-definitions/${restricted.normalized}/deploy.yaml`,
-                yaml(held.toData()),
-              ),
-            ],
-          );
+          const held = autoSave(server, "deploy", shell);
+          const auto = await forward(server, held.partition, [held.op]);
           assertEquals(auto.status, 200, JSON.stringify(auto.json));
-          await server.v3.readModel.catchUp(new AbortController().signal);
-          (server.ctx.authConfig as { restrictedModelTypes: string[] })
-            .restrictedModelTypes = [restricted.normalized];
-          const mine = Definition.create({
-            name: "deploy",
-            type: server.modelType.normalized,
-            globalArguments: {},
-          });
-          const created = await forward(server, behaviorPartition("deploy"), [
-            put(
-              {
-                kind: "definition.create",
-                definition: { kind: "model", name: "deploy" },
-              },
-              `config/models/${server.modelType.normalized}/deploy.yaml`,
-              yaml(mine.toData()),
-            ),
-          ]);
-          status = created.status;
-          json = created.json;
+          const create = (type?: ModelType) =>
+            forward(server, behaviorPartition("deploy"), [
+              authoredSave(server, "deploy", type),
+            ]);
+          for (const type of [undefined, shell]) {
+            const refused = await create(type);
+            assertEquals(refused.status, 403, JSON.stringify(refused.json));
+            assertEquals(refused.json.reason, "name-taken");
+            const said = JSON.stringify(refused.json);
+            assertStringIncludes(said, "another behavior already has its name");
+            assertEquals(said.includes(held.definition.id), false, said);
+            if (type === undefined) {
+              assertEquals(said.includes("command/shell"), false, said);
+            }
+          }
+          const gone = await forward(server, held.partition, [held.remove]);
+          assertEquals(gone.status, 200, JSON.stringify(gone.json));
+          const created = await create();
+          assertEquals(created.status, 200, JSON.stringify(created.json));
+          const second = autoSave(server, "deploy");
+          const run = await forward(server, second.partition, [second.op]);
+          assertEquals(run.status, 403, JSON.stringify(run.json));
+          assertEquals(run.json.reason, "name-taken");
         },
         undefined,
         MANAGED,
       );
-      return { status, json };
-    };
+    }
+  },
+});
 
-    const member = await shadow([editor]);
-    assertEquals(member.status, 403, JSON.stringify(member.json));
-    assertStringIncludes(
-      JSON.stringify(member.json),
-      "its name is held by another behavior",
+Deno.test({
+  name:
+    "forwarded content: a name taken between a commit's check and its turn to land refuses it (swamp-club#6580)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const editor = grant({
+      actions: ["read", "write", "run"],
+      resource: { kind: "model", pattern: "*" },
+    });
+    await withServer(
+      [editor],
+      async (server) => {
+        const names = server.v3.definitionNames;
+        const { taken } = names;
+        const rival = autoSave(server, "raced");
+        let rivalled = 0;
+        names.taken = async (...args) => {
+          const found = await taken(...args);
+          names.taken = taken;
+          const landed = await forward(server, rival.partition, [rival.op]);
+          rivalled = landed.status;
+          return found;
+        };
+        try {
+          const late = await forward(server, behaviorPartition("raced"), [
+            authoredSave(server, "raced"),
+          ]);
+          assertEquals(rivalled, 200);
+          assertEquals([late.status, late.json.code], [409, "content_changed"]);
+          const again = await forward(server, behaviorPartition("raced"), [
+            authoredSave(server, "raced"),
+          ]);
+          assertEquals([again.status, again.json.reason], [403, "name-taken"]);
+        } finally {
+          names.taken = taken;
+        }
+      },
+      undefined,
+      MANAGED,
     );
-    const owner = await shadow([editor, admin]);
-    assertEquals(owner.status, 200, JSON.stringify(owner.json));
+  },
+});
+
+Deno.test({
+  name:
+    "forwarded content: serve's own create waits while a forwarded commit takes the name, and is refused it (swamp-club#6580)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const editor = grant({
+      actions: ["read", "write", "run"],
+      resource: { kind: "model", pattern: "*" },
+    });
+    await withServer(
+      [editor],
+      async (server) => {
+        const names = server.v3.definitionNames;
+        const { taken } = names;
+        const context = server.ctx.repoContext;
+        const own = Definition.create({
+          name: "at-once",
+          type: server.modelType.normalized,
+        });
+        let ours: Promise<PromiseSettledResult<void>[]> | undefined;
+        let asked = 0;
+        names.taken = async (...args) => {
+          const found = await taken(...args);
+          // the second time, the forwarded commit is about to land
+          if (++asked === 2) {
+            names.taken = taken;
+            ours = Promise.allSettled([
+              runInRootUnitOfWork(
+                context,
+                { flush: undefined },
+                () =>
+                  new YamlDefinitionRepository(
+                    server.ctx.repoDir,
+                    context.eventBus,
+                    context.autoDefinitionsDir,
+                    false,
+                    context.markDirty,
+                  ).saveCreated(server.modelType, own),
+              ),
+            ]);
+            // long enough for it to land, if nothing made it wait
+            await new Promise((resolve) => setTimeout(resolve, 300));
+          }
+          return found;
+        };
+        try {
+          const forwarded = await forward(
+            server,
+            behaviorPartition("at-once"),
+            [authoredSave(server, "at-once")],
+          );
+          assertEquals(forwarded.status, 200, JSON.stringify(forwarded.json));
+          const [outcome] = await ours!;
+          assert(outcome.status === "rejected");
+          assert(outcome.reason instanceof DefinitionNameTakenError);
+          const { seq } = await server.v3.commitStore.head(
+            server.v3.namespace,
+            partitionOf({ kind: "definition", id: own.id }),
+          );
+          assertEquals(seq, 0);
+        } finally {
+          names.taken = taken;
+        }
+      },
+      undefined,
+      MANAGED,
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "forwarded content: a create sent again after its name went to another behavior is answered as landed, and both names run (swamp-club#6580)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const editor = grant({
+      actions: ["read", "write", "run"],
+      resource: { kind: "model", pattern: "*" },
+    });
+    await withServer(
+      [editor],
+      async (server) => {
+        const type = server.modelType.normalized;
+        const id = crypto.randomUUID();
+        const own = partitionOf({ kind: "definition", id });
+        const key = (name: string) => `auto-definitions/${type}/${name}.yaml`;
+        const save = (name: string) =>
+          put(
+            { kind: "auto-definition.save", autoDefinition: { id } },
+            key(name),
+            yaml({
+              ...Definition.create({ name, type, globalArguments: {} })
+                .toData(),
+              id,
+            }),
+          );
+        const create = [save("first-name")];
+        const sent = { expectedSeq: 0, txnId: crypto.randomUUID() };
+        const landed = await forward(server, own, create, undefined, sent);
+        assertEquals(landed.status, 200, JSON.stringify(landed.json));
+        const renamed = await forward(server, own, [
+          save("later-name"),
+          {
+            kind: "tombstone",
+            intent: { kind: "auto-definition.delete", autoDefinition: { id } },
+            key: key("first-name"),
+          },
+        ]);
+        assertEquals(renamed.status, 200, JSON.stringify(renamed.json));
+        const taken = await forward(server, behaviorPartition("first-name"), [
+          authoredSave(server, "first-name"),
+        ]);
+        assertEquals(taken.status, 200, JSON.stringify(taken.json));
+
+        const again = await forward(server, own, create, undefined, sent);
+        assertEquals(again.status, 200, JSON.stringify(again.json));
+        assertEquals(again.json.duplicate, true);
+        await server.v3.catchUp();
+        const { definitionRepo } = server.ctx.repoContext;
+        const theirs = await definitionRepo.findByNameGlobal("first-name");
+        assert(theirs !== null && theirs.definition.id !== id);
+        const ours = await definitionRepo.findByNameGlobal("later-name");
+        assertEquals(ours?.definition.id as string | undefined, id);
+      },
+      undefined,
+      MANAGED,
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "forwarded content: in one batch the second commit to take a name is refused, in either order of tiers (swamp-club#6580)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const editor = grant({
+      actions: ["read", "write", "run"],
+      resource: { kind: "model", pattern: "*" },
+    });
+    await withServer(
+      [editor],
+      async (server) => {
+        const batch = async (
+          commits: readonly { partition: PartitionKey; op: unknown }[],
+        ) => {
+          const header = new TextEncoder().encode(JSON.stringify({
+            items: commits.map(({ partition }) => ({
+              partition: partition.toString(),
+            })),
+          }));
+          const length = new Uint8Array(4);
+          new DataView(length.buffer).setUint32(0, header.length);
+          const bodies = commits.map(({ op }) =>
+            commitBody({
+              expectedSeq: 0,
+              txnId: crypto.randomUUID(),
+              ops: [op],
+              chunks: [],
+            })
+          );
+          const { status, json } = await post(
+            `${server.url}/commits`,
+            "alice-token",
+            Uint8Array.from(
+              [length, header, ...bodies].flatMap((part) => [...part]),
+            ),
+          );
+          assertEquals(status, 200, JSON.stringify(json));
+          return (json.results as {
+            status: number;
+            body: { reason?: string };
+          }[]).map(({ status, body }) => [status, body.reason]);
+        };
+        const authored = (name: string) => ({
+          partition: behaviorPartition(name),
+          op: authoredSave(server, name),
+        });
+        const refused = [[200, undefined], [403, "name-taken"]];
+        assertEquals(
+          await batch([
+            autoSave(server, "one"),
+            autoSave(server, "one", ModelType.create("command/shell")),
+          ]),
+          refused,
+        );
+        assertEquals(
+          await batch([autoSave(server, "two"), authored("two")]),
+          refused,
+        );
+        assertEquals(
+          await batch([authored("three"), autoSave(server, "three")]),
+          refused,
+        );
+      },
+      undefined,
+      MANAGED,
+    );
   },
 });
 

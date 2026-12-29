@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { findOrCreateRecord } from "../domain/definitions/find_or_create_record.ts";
 import type { AdmissionResult } from "../domain/access/admission.ts";
 import { checkAdmission } from "../domain/access/admission.ts";
 import type { ServeAuthConfig } from "../domain/access/serve_auth_config.ts";
@@ -574,18 +575,6 @@ async function mintServerTokenImpl(
         {},
         async () => {
           const defRepo = repoContext.definitionRepo;
-          const existing = await defRepo.findByName(
-            SERVER_TOKEN_MODEL_TYPE,
-            tokenName,
-          );
-          if (existing) {
-            return { def: existing, savedDefinitionPath: undefined };
-          }
-          const created = Definition.create({
-            type: SERVER_TOKEN_MODEL_TYPE.normalized,
-            name: tokenName,
-            typeVersion: serverTokenModel.version,
-          });
           const autoDefRepo = new YamlDefinitionRepository(
             repoDir,
             repoContext.eventBus,
@@ -593,13 +582,24 @@ async function mintServerTokenImpl(
             false,
             repoContext.markDirty,
           );
-          await autoDefRepo.save(SERVER_TOKEN_MODEL_TYPE, created);
+          const { definition: def, created } = await findOrCreateRecord({
+            find: () => defRepo.findByName(SERVER_TOKEN_MODEL_TYPE, tokenName),
+            create: () =>
+              Definition.create({
+                type: SERVER_TOKEN_MODEL_TYPE.normalized,
+                name: tokenName,
+                typeVersion: serverTokenModel.version,
+              }),
+            save: (definition) =>
+              autoDefRepo.save(SERVER_TOKEN_MODEL_TYPE, definition, {
+                orStage: true,
+              }),
+          });
           return {
-            def: created,
-            savedDefinitionPath: autoDefRepo.getPath(
-              SERVER_TOKEN_MODEL_TYPE,
-              created.id,
-            ),
+            def,
+            savedDefinitionPath: created
+              ? autoDefRepo.getPath(SERVER_TOKEN_MODEL_TYPE, def.id)
+              : undefined,
           };
         },
       );

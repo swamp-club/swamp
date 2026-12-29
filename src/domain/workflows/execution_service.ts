@@ -10211,9 +10211,17 @@ export class WorkflowExecutionService {
         const modelType = tryCreateModelType(info.modelType);
         let definition: Definition | null = null;
         if (modelType) {
-          definition =
-            await this.evaluatedDefRepo.findByName(modelType, info.modelName) ??
-              await this.definitionRepo.findByName(modelType, info.modelName);
+          definition = (info.modelId
+            ? await this.evaluatedDefRepo.findOwn(
+              modelType,
+              info.modelName,
+              info.modelId,
+            )
+            : await this.evaluatedDefRepo.findByName(
+              modelType,
+              info.modelName,
+            )) ??
+            await this.definitionRepo.findByName(modelType, info.modelName);
           if (!definition) {
             // the YAML type field wins over the path, and a step that failed
             // before its evaluated definition was saved falls back to source;

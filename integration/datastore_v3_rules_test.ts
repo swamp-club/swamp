@@ -218,6 +218,12 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/cli/commands/datastore_gc.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
   "src/cli/commands/datastore_lock.ts -> src/infrastructure/datastore_v3/v3_writer_lock.ts",
   "src/cli/commands/datastore_status.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
+  // status names the config serve does not show the member,
+  // and adoption leaves an unreachable serve to the hold's offline rule.
+  "src/cli/commands/datastore_status.ts -> src/infrastructure/datastore_v3/v3_config_adoption.ts",
+  "src/cli/repo_context.ts -> src/infrastructure/datastore_v3/serve_upstream_errors.ts",
+  // a checkout tells serve's 404 for a namespace from one for a partition
+  "src/serve/datastore_api.ts -> src/domain/datastore_v3/serve_upstream.ts",
   // `datastore log` reads the commit log of the storage .swamp.yaml names.
   "src/cli/commands/datastore_log.ts -> src/infrastructure/datastore_v3/v3_datastore.ts",
   "src/cli/commands/datastore_log.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
@@ -299,6 +305,9 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // checkout-local state read-only and chunk stats, never commits.db.
   "src/cli/commands/doctor_datastores.ts -> src/infrastructure/datastore_v3/v3_content_inspection.ts",
   "src/serve/handlers/admin_handlers.ts -> src/infrastructure/datastore_v3/v3_content_inspection.ts",
+  // and the names two behaviors hold, read-only.
+  "src/cli/commands/doctor_datastores.ts -> src/infrastructure/datastore_v3/definition_name_inspection.ts",
+  "src/serve/handlers/admin_handlers.ts -> src/infrastructure/datastore_v3/definition_name_inspection.ts",
   "src/serve/handlers/admin_handlers.ts -> src/infrastructure/datastore_v3/v3_datastore.ts",
   // `doctor datastores` reads what a second rename left behind, CLI and
   // serve: the checkout's own read model state, read-only
@@ -474,6 +483,7 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // that trust on a v3 datastore.
   "src/cli/commands/serve.ts -> src/infrastructure/datastore_v3/trusted_evaluations.ts",
   "src/infrastructure/persistence/repository_factory.ts -> src/infrastructure/datastore_v3/trusted_evaluations.ts",
+  "src/serve/forwarded_content_authorization.ts -> src/domain/datastore_v3/blob_ref.ts",
   "src/serve/forwarded_content_authorization.ts -> src/domain/datastore_v3/chunk_store.ts",
   "src/serve/forwarded_content_authorization.ts -> src/domain/datastore_v3/commit_authorization.ts",
   "src/serve/forwarded_content_authorization.ts -> src/domain/datastore_v3/content_bindings.ts",
@@ -665,12 +675,12 @@ const PINNED_V3_CHECKPOINTS: readonly string[] = [
   "src/infrastructure/datastore_v3/base_files_owner_index.ts:40",
   // A restored temp file, never replicated, checkpointed so it holds the whole
   // database before an install renames it into place.
-  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:5099",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:5200",
   // Off on every open connection before this node's sidecar starts on a copy
   // a serve follower opened with the default.
-  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:5367",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:5468",
   // Auto-checkpoint off on a copy Litestream replicates (swamp-club#3935).
-  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:5402",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:5503",
 ];
 
 Deno.test("datastore v3: no v3 code forces or tunes a WAL checkpoint", async () => {
@@ -725,6 +735,68 @@ Deno.test("datastore v3: partition keys are built only by partitionOf()", async 
       `(${KEY_BUILDER}), not by hand.`,
   );
 });
+
+/** What builds a definition's record, or appends a commit to a log. */
+const DEFINITION_RECORD = /new (?:ConfigChanges|AutoDefinitionChanges)\(/;
+const LOG_APPEND =
+  /(?:ommitStore|[sS]ink|target|upstream|batch|partition|v3)\.append(?:Forwarded)?\(/;
+
+/** Files that build definition records; each hands them to a commit unit. */
+const PINNED_DEFINITION_RECORD_BUILDERS: readonly string[] = [
+  // builds a store no one uses yet, from a datastore the rule never judged
+  "src/domain/datastore_v3/migration/migration_mapping.ts",
+  // asks serve whether a delete is allowed; commits nothing
+  "src/infrastructure/datastore_v3/delete_preflight.ts",
+  "src/infrastructure/datastore_v3/v3_config_adoption.ts",
+  "src/infrastructure/persistence/config_staging.ts",
+  // evaluated workflows, which hold no name
+  "src/infrastructure/persistence/yaml_evaluated_workflow_repository.ts",
+];
+
+/** Files that append commits. */
+const PINNED_LOG_APPENDERS: readonly string[] = [
+  // checks each name under its lock
+  "src/infrastructure/datastore_v3/commit_log_unit_of_work.ts",
+  // checks each name again before a prepared commit lands
+  "src/infrastructure/datastore_v3/commit_outbox_recovery.ts",
+  // lands what serve's API checked, and checks again under the lock
+  "src/infrastructure/datastore_v3/forwarded_commit.ts",
+  // the sinks the unit above appends through
+  "src/infrastructure/datastore_v3/outbox_commit_sink.ts",
+  "src/infrastructure/datastore_v3/serve_commit_sink.ts",
+  // a client's copy of commits serve already landed
+  "src/infrastructure/datastore_v3/serve_catch_up.ts",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts",
+  "src/infrastructure/datastore_v3/v3_datastore.ts",
+];
+
+for (
+  const [what, pattern, pinned] of [
+    [
+      "build definition records",
+      DEFINITION_RECORD,
+      PINNED_DEFINITION_RECORD_BUILDERS,
+    ],
+    ["append commits", LOG_APPEND, PINNED_LOG_APPENDERS],
+  ] as const
+) {
+  Deno.test(`datastore v3: the files that ${what} are reviewed for the one-name rule`, async () => {
+    const found: string[] = [];
+    for await (const filePath of productionSourceFiles(SRC_DIR)) {
+      const rel = repoRelative(filePath);
+      if (rel.endsWith("_test_helpers.ts")) continue;
+      if (pattern.test(await Deno.readTextFile(filePath))) found.push(rel);
+    }
+    assertPinnedSet(
+      found.sort(),
+      pinned,
+      `Files that ${what}`,
+      "A definition's name has one holder (swamp-club#6580). A definition is\n" +
+        "saved through the commit unit, or through serve's forwarded check, which\n" +
+        "both ask definitionNames.taken(). Pin a new file only once it does too.",
+    );
+  });
+}
 
 const FS_STORAGE = "src/infrastructure/persistence/fs_datastore_storage.ts";
 
@@ -1278,6 +1350,9 @@ const PINNED_V3_DATASTORE_FOR_CALLERS: readonly string[] = [
   // Called with a repository context open, which made the copy current.
   "src/cli/last_evaluated_trust.ts",
   "src/serve/handlers/admin_handlers.ts",
+  // after doctor opened a repository context, or serve
+  // caught its read model up.
+  "src/infrastructure/datastore_v3/definition_name_inspection.ts",
   // Under the seed's writer hold, which ensureV3CopyCurrent made current.
   "src/infrastructure/datastore_v3/migration/v3_bucket_seed.ts",
 ];

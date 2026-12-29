@@ -450,6 +450,13 @@ swamp datastore sync --pull   # Pull-only from S3
 swamp datastore sync --push   # Push-only to S3
 ```
 
+### Replaying an evaluation after a rename
+
+If a behavior is evaluated under one name by any version, then renamed,
+evaluated again by an older swamp, and renamed back, `--last-evaluated` replays
+the first evaluation. Run the behavior once without the flag on a current swamp
+to clear it.
+
 ### Stuck locks
 
 If a process crashes without releasing the datastore lock, subsequent commands

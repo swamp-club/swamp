@@ -29,8 +29,8 @@ import {
 } from "@std/path";
 import { getLogger } from "@logtape/logtape";
 import {
+  commitClaim,
   commitCreated,
-  commitNowOrStage,
   removeSignalled,
   stageTyped,
   typedStagingActive,
@@ -87,7 +87,10 @@ import {
   unreadableRecordsUnder,
   warnUnreadableLeftOut,
 } from "./unreadable_records.ts";
-import type { DefinitionRepository } from "../../domain/definitions/repositories.ts";
+import type {
+  DefinitionRepository,
+  SaveDefinitionOptions,
+} from "../../domain/definitions/repositories.ts";
 import type { UnreadableConfigFile } from "../../domain/unreadable_config_file.ts";
 import type {
   MarkDirtyHook,
@@ -106,6 +109,7 @@ import {
   isFilenameSafeDefinitionName,
 } from "../../domain/definitions/definition.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
+import { normalizeModelTypeName } from "../../domain/models/control_plane_types.ts";
 import { isUuid } from "../../domain/models/model_lookup.ts";
 import {
   findLiteralSensitiveGlobalArgs,
@@ -1421,11 +1425,17 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     ).withLock(fn);
   }
 
-  async save(type: ModelType, definition: Definition): Promise<void> {
+  async save(
+    type: ModelType,
+    definition: Definition,
+    options: SaveDefinitionOptions = {},
+  ): Promise<void> {
     await this.saveIn(
       type,
       definition,
       await this.resolveSaveBaseDir(type, definition),
+      false,
+      options,
     );
   }
 
@@ -1445,6 +1455,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     definition: Definition,
     writeBaseDir: string,
     creates = false,
+    { orStage = false, renamedFrom }: SaveDefinitionOptions = {},
   ): Promise<void> {
     const dir = this.getTypeDir(type, writeBaseDir);
     await assertSafePath(dir, writeBaseDir);
@@ -1456,7 +1467,12 @@ export class YamlDefinitionRepository implements DefinitionRepository {
       { kind: "write", path: targetPath },
       { typed: true },
       async () => {
-        const previousPath = this.idToActualPath.get(definition.id);
+        const previousPath = await this.renamedPath(
+          type,
+          definition.id,
+          renamedFrom,
+          writeBaseDir,
+        ) ?? this.idToActualPath.get(definition.id);
 
         const legacyPath = this.getLegacyPath(
           type,
@@ -1560,7 +1576,16 @@ export class YamlDefinitionRepository implements DefinitionRepository {
           const unchanged =
             canonicalJson(cleanData) === canonicalJson(normalizedExisting);
 
-          if (unchanged && source.path === targetPath) {
+          if (
+            unchanged && source.path === targetPath &&
+            (renamedFrom === undefined ||
+              (await this.oldPaths(
+                  definition.id,
+                  targetPath,
+                  previousPath,
+                  legacyPath,
+                )).length === 0)
+          ) {
             this.idToActualPath.set(definition.id, targetPath);
             logger
               .debug`Definition ${definition.name} unchanged, skipping write`;
@@ -1570,21 +1595,13 @@ export class YamlDefinitionRepository implements DefinitionRepository {
           const content = unchanged
             ? source.raw
             : renderMerged(source.raw, cleanData, normalizedExisting);
-          await atomicWriteTextFile(targetPath, content);
-
-          const removed = await this.cleanupOldPaths(
-            definition.id,
-            targetPath,
-            previousPath,
-            legacyPath,
-          );
-          this.idToActualPath.set(definition.id, targetPath);
-          await this.stageSave(
+          await this.writeAndStage(
+            type,
             definition,
-            targetPath,
+            { targetPath, previousPath, legacyPath },
             content,
-            removed,
             priors,
+            orStage,
           );
           if (this.eventBus) {
             await this.eventBus.publish(
@@ -1599,23 +1616,13 @@ export class YamlDefinitionRepository implements DefinitionRepository {
         }
 
         const content = stringifyYaml(cleanData);
-        await atomicWriteTextFile(targetPath, content);
-
-        const removed = await this.cleanupOldPaths(
-          definition.id,
-          targetPath,
-          previousPath,
-          legacyPath,
-        );
-
-        this.idToActualPath.set(definition.id, targetPath);
-        await this.stageSave(
+        await this.writeAndStage(
+          type,
           definition,
-          targetPath,
+          { targetPath, previousPath, legacyPath },
           content,
-          removed,
           priors,
-          isNew,
+          orStage,
         );
 
         if (this.eventBus) {
@@ -1653,35 +1660,111 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     await this.saveObserver?.(path);
   }
 
-  private async stageSave(
+  /**
+   * a name the definition does not have yet is committed first, so a refusal
+   * changes no file, and data a run commits before its unit is never left under
+   * an id no committed definition holds
+   */
+  private async writeAndStage(
+    type: ModelType,
     definition: Definition,
-    targetPath: string,
+    paths: {
+      readonly targetPath: string;
+      readonly previousPath: string | undefined;
+      readonly legacyPath: string;
+    },
     content: string,
-    removed: readonly string[],
     priors: ReadonlyMap<string, PriorFile>,
-    isNew = false,
+    orStage: boolean,
   ): Promise<void> {
-    const typed = typedStagingActive(this.markDirtyHook);
-    const batches = typed
-      ? definitionSaveBatches({
+    const { id, name } = definition;
+    const { targetPath, previousPath, legacyPath } = paths;
+    const batchesOf = (removed: readonly string[]) =>
+      definitionSaveBatches({
         kind: "model",
-        id: definition.id,
-        name: definition.name,
+        id,
+        name,
         targetPath,
         content: new TextEncoder().encode(content),
         removed,
         priors,
         tierOf: (path) => this.stagingTierOf(path),
-      })
-      : [[]];
-    // a run's data can commit before its unit does, and after a kill data whose
-    // id no committed definition holds cannot be reached by name
-    const commitsFirst = typed && isNew &&
-      this.stagingTierOf(targetPath)?.tier === "auto";
-    for (const batch of batches) {
-      if (commitsFirst) await commitNowOrStage(this.markDirtyHook, batch);
-      else await stageTyped(this.markDirtyHook, () => batch);
+      });
+    const typed = typedStagingActive(this.markDirtyHook);
+    let committed = 0;
+    if (
+      typed && this.stagingTierOf(targetPath) !== undefined &&
+      ![...priors.values()].some((prior) =>
+        prior.id === id && prior.name === name &&
+        (prior.type === undefined ||
+          normalizeModelTypeName(prior.type) === type.normalized)
+      )
+    ) {
+      const prior = priors.get(targetPath);
+      if (prior?.name === name && prior.id !== undefined && prior.id !== id) {
+        throw new DefinitionNameTakenError(name);
+      }
+      const old = await this.oldPaths(id, targetPath, previousPath, legacyPath);
+      if (
+        await commitClaim(
+          this.markDirtyHook,
+          name,
+          batchesOf(old)[0],
+          orStage,
+        )
+      ) committed = 1;
+      // the commit applied other checkouts' deletes, which take an emptied
+      // directory with them
+      await ensureDir(dirname(targetPath));
     }
+    await atomicWriteTextFile(targetPath, content);
+    const removed = await this.cleanupOldPaths(
+      id,
+      targetPath,
+      previousPath,
+      legacyPath,
+    );
+    this.idToActualPath.set(id, targetPath);
+    if (!typed) {
+      await stageTyped(this.markDirtyHook, () => []);
+      return;
+    }
+    for (const batch of batchesOf(removed).slice(committed)) {
+      await stageTyped(this.markDirtyHook, () => batch);
+    }
+  }
+
+  /** the file a rename moves from, when it is this definition's */
+  private async renamedPath(
+    type: ModelType,
+    id: DefinitionId,
+    from: string | undefined,
+    base: string,
+  ): Promise<string | undefined> {
+    if (from === undefined || !isFilenameSafeDefinitionName(from)) {
+      return undefined;
+    }
+    const path = this.getNamePath(type, from, base);
+    return (await readDefinitionData(path).catch(() => null))?.id === id
+      ? path
+      : undefined;
+  }
+
+  /** the files a save under the target path leaves to remove */
+  private async oldPaths(
+    id: DefinitionId,
+    targetPath: string,
+    previousPath: string | undefined,
+    legacyPath: string,
+  ): Promise<readonly string[]> {
+    const old: string[] = [];
+    for (const path of new Set([previousPath, legacyPath])) {
+      if (
+        path !== undefined && path !== targetPath && await this.exists(path) &&
+        !(await this.declaresOther(path, id))
+      ) old.push(path);
+    }
+    return old;
   }
 
   private stagingTierOf(path: string) {

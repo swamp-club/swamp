@@ -31,7 +31,15 @@ const TYPE = ModelType.create("acme/web");
 
 function trustOver(
   writer: string | null,
-  options: { stored?: Definition; size?: number; own?: string } = {},
+  options: {
+    stored?: Definition;
+    size?: number;
+    own?: string;
+    /** who wrote the copy under the id, when there is one */
+    byId?: string;
+    noName?: boolean;
+    nameOwner?: string;
+  } = {},
 ) {
   const definition = Definition.create({
     name: "web",
@@ -60,9 +68,18 @@ function trustOver(
       liveRecord: (_ns: string, _p: unknown, key: string) =>
         Promise.resolve(
           key === `definitions-evaluated/${TYPE.normalized}/web.yaml`
-            ? record
-            : undefined,
+            ? options.noName ? undefined : record
+            : options.byId === undefined
+            ? undefined
+            : { ...record, writer: options.byId },
         ),
+      fileOwner: (_ns: string, key: string) =>
+        Promise.resolve({
+          owner: key.endsWith("/web.yaml") && options.nameOwner !== undefined
+            ? options.nameOwner
+            : `model--${encodeURIComponent(TYPE.normalized)}--${definition.id}`,
+          present: true,
+        }),
       recordBytes: () => Promise.resolve({ record, bytes }),
     },
   } as unknown as Pick<V3Datastore, "namespace" | "readModel">;
@@ -131,4 +148,36 @@ Deno.test("v3EvaluationTrust: a checkout trusts serve's and its own member's eva
     UserError,
     "Another member wrote",
   );
+});
+
+Deno.test("v3EvaluationTrust: with a copy under the name and one under the id neither is replayed, whoever wrote them (swamp-club#6580)", async () => {
+  for (const [byName, byId] of [["", ""], ["", "user:ana"], ["user:ana", ""]]) {
+    await assertRejects(
+      () => trustOver(byName, { byId }).trust.definition(TYPE, "web"),
+      UserError,
+      "two saved evaluations",
+    );
+  }
+});
+
+Deno.test("v3EvaluationTrust: a copy under the id is replayed when the name's file is absent or another behavior's (swamp-club#6580)", async () => {
+  for (const other of [{ noName: true }, { nameOwner: "model--other" }]) {
+    const { trust, definition } = trustOver("", { byId: "", ...other });
+    assertEquals(
+      (await trust.definition(TYPE, "web"))?.definition.id,
+      definition.id,
+    );
+  }
+});
+
+Deno.test("v3EvaluationTrust: a copy evaluated under a former name is none (swamp-club#6580)", async () => {
+  const stored = (d: Definition) =>
+    Definition.fromData({ ...d.toData(), name: "before" });
+  const { definition } = trustOver("");
+  const { trust } = trustOver("", {
+    byId: "",
+    noName: true,
+    stored: stored(definition),
+  });
+  assertEquals(await trust.definition(TYPE, "web"), null);
 });

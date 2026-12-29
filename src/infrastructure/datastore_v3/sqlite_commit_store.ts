@@ -115,6 +115,7 @@ import { DatastoreOwner } from "../../domain/datastore_v3/datastore_owner.ts";
 import { UserError } from "../../domain/errors.ts";
 import {
   DEFINITION_PARTITION_RANGE,
+  MODEL_CONFIG_PARTITION_RANGE,
   PartitionKey,
   RUN_PARTITION_RANGE,
   SHARED_KEY_PARTITION_RANGE,
@@ -780,19 +781,46 @@ export interface DefinitionOpRow {
   readonly seq: number;
   readonly kind: string | null;
   readonly key: string | null;
-  /** base64 content, for a file named by an id only */
+  /** base64 content; for an auto-definition only when its file is named by an id */
   readonly inline: string | null;
+  /** what names chunked content, as JSON; for the same files */
+  readonly blob: string | null;
+}
+
+/** where a log stands: equal marks of one store mean nothing was committed */
+export interface LogMark {
+  readonly cursor: number;
+  readonly point: number;
+  /** changes when the store's content is replaced in place */
+  readonly generation: number;
+}
+
+export interface DefinitionHead {
+  readonly partition: string;
+  readonly seq: number;
+  /** the seq its compacted base holds; commits kept at or below it are history */
+  readonly compacted: number;
+}
+
+export interface DefinitionBaseRow {
+  readonly partition: string;
+  readonly key: string;
+  readonly inline: string | null;
+  readonly blob: string | null;
 }
 
 const UUID_FILE_GLOB = `*/${
   [8, 4, 4, 4, 12].map((n) => "?".repeat(n)).join("-")
 }.yaml`;
 
+const NAMED_BY_CONTENT =
+  `(c.partition >= 'config' AND c.partition < 'confih') OR json_extract(op.value, '$.key') GLOB '${UUID_FILE_GLOB}'`;
+
 const DEFINITION_OPS_SQL = "SELECT c.partition AS partition, c.seq AS seq, " +
   "json_extract(op.value, '$.kind') AS kind, " +
   "json_extract(op.value, '$.key') AS key, " +
-  `CASE WHEN json_extract(op.value, '$.key') GLOB '${UUID_FILE_GLOB}' ` +
-  "THEN json_extract(op.value, '$.inline') END AS inline " +
+  `CASE WHEN ${NAMED_BY_CONTENT} THEN json_extract(op.value, '$.inline') END AS inline, ` +
+  `CASE WHEN ${NAMED_BY_CONTENT} THEN json_extract(op.value, '$.blob') END AS blob ` +
   "FROM json_each(?) AS w CROSS JOIN commits AS c ON c.namespace = ? " +
   "AND c.partition = json_extract(w.value, '$[0]') " +
   "AND c.seq > json_extract(w.value, '$[1]') " +
@@ -1643,17 +1671,39 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
    */
   partitionState(namespace: string, key: PartitionKey): Promise<Partition> {
     if (this.#closed) return Promise.reject(closedError());
-    return this.#enqueue(async () => {
-      let partition = await this.#partition(namespace, key);
-      const head = this.#selectHead.get(namespace, key.toString()) as
-        | { seq: number }
-        | undefined;
-      if ((head?.seq ?? 0) !== partition.seq) {
-        this.#cache.delete(cacheKeyOf(namespace, key.toString()));
-        partition = await this.#partition(namespace, key);
-      }
-      return Partition.restore(key, partition.snapshot(), () => false);
-    });
+    return this.#enqueue(async () =>
+      Partition.restore(
+        key,
+        (await this.#partitionAtHead(namespace, key)).snapshot(),
+        () => false,
+      )
+    );
+  }
+
+  /** the partition's live records under a prefix, at the head */
+  liveRecordKeys(
+    namespace: string,
+    key: PartitionKey,
+    prefix: string,
+  ): Promise<readonly string[]> {
+    if (this.#closed) return Promise.reject(closedError());
+    return this.#enqueue(async () =>
+      (await this.#partitionAtHead(namespace, key)).recordKeys()
+        .filter((record) => record.startsWith(prefix))
+    );
+  }
+
+  async #partitionAtHead(
+    namespace: string,
+    key: PartitionKey,
+  ): Promise<Partition> {
+    const partition = await this.#partition(namespace, key);
+    const head = this.#selectHead.get(namespace, key.toString()) as
+      | { seq: number }
+      | undefined;
+    if ((head?.seq ?? 0) === partition.seq) return partition;
+    this.#cache.delete(cacheKeyOf(namespace, key.toString()));
+    return await this.#partition(namespace, key);
   }
 
   /**
@@ -3399,23 +3449,77 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     return Promise.resolve(keys);
   }
 
-  definitionHeads(
-    namespace: string,
-  ): readonly { readonly partition: string; readonly seq: number }[] {
+  logMark(): LogMark {
     this.#assertOpen();
-    return this.#db.prepare(
-      "SELECT partition, seq FROM partition_heads WHERE namespace = ? AND partition >= ? AND partition < ?",
+    const { cursor } = this.#db.prepare(
+      "SELECT MAX(cursor) AS cursor FROM commits",
+    ).get() as { cursor: number | null };
+    return {
+      cursor: cursor ?? this.#point(),
+      point: this.#point(),
+      generation: this.#generation,
+    };
+  }
+
+  /** the auto-definition partitions with commits past the cursor */
+  definitionPartitionsAfter(
+    namespace: string,
+    cursor: number,
+  ): readonly string[] {
+    this.#assertOpen();
+    return (this.#db.prepare(
+      "SELECT DISTINCT partition FROM commits WHERE cursor > ? AND namespace = ? AND partition >= ? AND partition < ?",
     ).all(
+      cursor,
       namespace,
       DEFINITION_PARTITION_RANGE.from,
       DEFINITION_PARTITION_RANGE.to,
-    ) as { partition: string; seq: number }[];
+    ) as { partition: string }[]).map((row) => row.partition);
+  }
+
+  /** every authored behavior's partition, by its name */
+  authoredDefinitionPartitions(namespace: string): readonly string[] {
+    this.#assertOpen();
+    return (this.#db.prepare(
+      "SELECT partition FROM partition_heads WHERE namespace = ? AND partition >= ? AND partition < ?",
+    ).all(
+      namespace,
+      MODEL_CONFIG_PARTITION_RANGE.from,
+      MODEL_CONFIG_PARTITION_RANGE.to,
+    ) as { partition: string }[]).map((row) => row.partition);
+  }
+
+  /**
+   * each auto-definition partition's head, and the seq its base holds; of the
+   * partitions given, which may be of another kind, when there are any
+   */
+  definitionHeads(
+    namespace: string,
+    partitions?: readonly string[],
+  ): readonly DefinitionHead[] {
+    this.#assertOpen();
+    const columns = "SELECT h.partition AS partition, h.seq AS seq, " +
+      "COALESCE((SELECT p.seq FROM compacted_partitions AS p WHERE p.namespace = h.namespace AND p.partition = h.partition), 0) AS compacted " +
+      "FROM partition_heads AS h WHERE h.namespace = ? AND ";
+    return (partitions === undefined
+      ? this.#db.prepare(`${columns} h.partition >= ? AND h.partition < ?`)
+        .all(
+          namespace,
+          DEFINITION_PARTITION_RANGE.from,
+          DEFINITION_PARTITION_RANGE.to,
+        )
+      : this.#db.prepare(
+        `${columns} h.partition IN (SELECT value FROM json_each(?))`,
+      ).all(
+        namespace,
+        JSON.stringify(partitions),
+      )) as unknown as DefinitionHead[];
   }
 
   /**
    * the ops of every commit past each given seq, by partition and seq, without
    * building the commits: a create reads those of every definition it has not
-   * applied. A body that is no commit gives one row with no kind
+   * read before. A body that is no commit gives one row with no kind
    */
   definitionOpsAfter(
     namespace: string,
@@ -3428,22 +3532,19 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     ) as unknown as DefinitionOpRow[];
   }
 
-  /** what the compacted base holds of each definition's files; no inline when chunked */
+  /** what the compacted base holds of each partition's files */
   baseDefinitionRecords(
     namespace: string,
-  ): readonly {
-    readonly partition: string;
-    readonly key: string;
-    readonly inline: string | null;
-  }[] {
+    partitions: readonly string[],
+  ): readonly DefinitionBaseRow[] {
     this.#assertOpen();
     return this.#db.prepare(
-      "SELECT partition, record_key AS key, inline FROM base_records WHERE namespace = ? AND partition >= ? AND partition < ?",
+      "SELECT b.partition AS partition, b.record_key AS key, b.inline AS inline, b.blob AS blob " +
+        "FROM json_each(?) AS w CROSS JOIN base_records AS b ON b.namespace = ? AND b.partition = w.value",
     ).all(
+      JSON.stringify(partitions),
       namespace,
-      DEFINITION_PARTITION_RANGE.from,
-      DEFINITION_PARTITION_RANGE.to,
-    ) as { partition: string; key: string; inline: string | null }[];
+    ) as unknown as DefinitionBaseRow[];
   }
 
   /** a run's partition names its workflow too, which a lock on the run lacks */

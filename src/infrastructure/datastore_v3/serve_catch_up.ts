@@ -44,6 +44,7 @@ import {
   type ServeDivergedCommit,
   type ServeDivergence,
   type ServeLostCommit,
+  ServePartitionUnreadableError,
   ServeRateLimitedError,
   ServeReplyTooLargeError,
   ServeUnreachableError,
@@ -1421,13 +1422,19 @@ export class ServeCatchUp {
       // Commits this caller could not read when the feed passed them (a
       // grant changed since), or that serve filters: read the partition
       // up to this commit.
-      await this.#readPartitionPastBase(
-        commit.namespace,
-        commit.partition,
-        local,
-        signal,
-        commit.seq - 1,
-      );
+      try {
+        await this.#readPartitionPastBase(
+          commit.namespace,
+          commit.partition,
+          local,
+          signal,
+          commit.seq - 1,
+        );
+      } catch (error) {
+        // serve withholds the partition though it showed this commit: what is
+        // missing stays a hole, as a filtered page leaves one
+        if (!(error instanceof ServePartitionUnreadableError)) throw error;
+      }
     }
     if (await this.#append(commit)) applied++;
     return applied;

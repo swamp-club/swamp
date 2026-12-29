@@ -557,3 +557,30 @@ Deno.test("planConfigAdoption: a compacted name with no tier copy is skipped as 
     );
   });
 });
+
+Deno.test("planConfigAdoption: a name serve does not show the member is skipped as not-shown, and the rest is adopted (swamp-club#6579)", async () => {
+  await withTempDir(async (repoDir) => {
+    await writeFile(
+      join(repoDir, "vaults", "local_encryption", "default.yaml"),
+      `id: ${ID_1}\nname: default\ntype: local_encryption\nconfig: {}\ncreatedAt: '2026-12-29T15:50:47.052Z'\n`,
+    );
+    await writeFile(
+      join(repoDir, "workflows", "workflow-w2.yaml"),
+      `id: ${ID_2}\nname: w2\n`,
+    );
+    const plan = await planConfigAdoption({
+      repoDir,
+      configBase: join(repoDir, ".swamp", "config"),
+      partitionHasCommits: () => Promise.resolve(false),
+      definitionCommitState: (partition) =>
+        Promise.resolve(
+          partition.toString().includes("vault") ? "not-shown" : "none",
+        ),
+    });
+    assertEquals(plan.adoptions.map((a) => a.name), ["w2"]);
+    assertEquals(
+      plan.skipped.map((s) => [s.kind, s.name, s.reason]),
+      [["vault", "default", "not-shown"]],
+    );
+  });
+});

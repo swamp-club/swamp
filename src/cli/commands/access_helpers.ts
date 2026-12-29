@@ -158,8 +158,8 @@ export function buildModelMethodRunDeps(
         },
       );
     },
-    loadEvaluatedDefinition: (type, name) =>
-      repoContext.evaluatedDefinitionRepo.findByNameWithProvenance(type, name),
+    loadEvaluatedDefinition: (type, name, id) =>
+      repoContext.evaluatedDefinitionRepo.findForReplay(type, name, id),
     saveEvaluatedDefinition: (
       type,
       definition,

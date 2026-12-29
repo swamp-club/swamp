@@ -447,3 +447,32 @@ Deno.test("readPriorFile: reads bytes, digest and declared fields; a missing pat
     }
   }
 });
+
+Deno.test("definitionSaveBatches: the batch that writes the file is first whatever else goes, as a save that commits its name first counts on (swamp-club#6580)", () => {
+  const files = ["/c/vpc.yaml", "/c/net.yaml", `/c/${ID}.yaml`];
+  const autos = ["/a/vpc.yaml", "/a/net.yaml"];
+  const all = [...files, ...autos];
+  for (const target of all) {
+    const key = TIERS[target].key.toString();
+    for (const targetPrior of [undefined, "vpc", "net"]) {
+      for (let mask = 0; mask < 1 << all.length; mask++) {
+        const removed = all.filter((path, at) =>
+          path !== target && (mask & (1 << at)) !== 0
+        );
+        const priors = Object.fromEntries([
+          ...removed.map((path) => [
+            path,
+            prior(path.includes("vpc") ? "vpc" : "net"),
+          ]),
+          ...(targetPrior ? [[target, prior(targetPrior)]] : []),
+        ]);
+        const batches = save("vpc", target, removed, priors);
+        assertEquals(batches[0][0].slice(1, 2), ["put"]);
+        assertEquals(batches[0][0][3], key);
+        // it does not depend on what is removed with it in other batches
+        const puts = batches.flat().filter((row) => row[1] === "put");
+        assertEquals(puts.length, 1);
+      }
+    }
+  }
+});

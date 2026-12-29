@@ -342,6 +342,7 @@ export interface ModelMethodRunDeps {
   loadEvaluatedDefinition: (
     type: ModelType,
     name: string,
+    id: string,
   ) => Promise<
     {
       definition: Definition;
@@ -1099,6 +1100,7 @@ export async function* modelMethodRun(
                 const lastEval = await deps.loadEvaluatedDefinition(
                   modelType,
                   definition.name,
+                  definition.id,
                 );
                 if (!lastEval) {
                   exprSpan.end();

@@ -229,3 +229,22 @@ Deno.test("datastore status renderer: a rejected entry lists each version that d
   assertEquals(json.outbox[0].retryable, true);
   assertEquals(json.outbox[0].next, next);
 });
+
+Deno.test("datastore status renderer: a config file serve does not show the member is named with the grant to ask for, in both modes (swamp-club#6579)", () => {
+  const data: DatastoreStatusData = {
+    ...STATUS,
+    configNotShown: [{
+      path: "vaults/local_encryption/default.yaml",
+      kind: "vault",
+      name: "default",
+      resource: "vault:default",
+    }],
+  };
+  const log = render("log", data);
+  assertStringIncludes(log, "vaults/local_encryption/default.yaml");
+  assertStringIncludes(log, "--allow read --on vault:default");
+  assertEquals(
+    JSON.parse(render("json", data)).configNotShown[0].name,
+    "default",
+  );
+});

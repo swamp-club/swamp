@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DefinitionNameTakenError } from "../../domain/definitions/definition_name_taken.ts";
 import { join } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
 import type { Definition } from "../../domain/definitions/definition.ts";
@@ -218,7 +219,13 @@ export function createModelEditDeps(
       yamlData.id = definition.id;
       const updated = DefinitionClass.fromData(yamlData);
       if (beforeSave && !(await beforeSave(updated))) return null;
-      await definitionRepo.save(type, updated);
+      await definitionRepo.save(
+        type,
+        updated,
+        updated.name === definition.name
+          ? {}
+          : { renamedFrom: definition.name },
+      );
       return updated;
     },
   };
@@ -327,6 +334,13 @@ export async function* modelEdit(
             // Set when the rename guard, rather than an authorization hook,
             // is what stopped the save.
             let renameRefusal: SwampError | undefined;
+            const nameHeld = (name: string) =>
+              wordedSwampError(
+                "validation_failed",
+                wordedText((w) =>
+                  `Cannot rename ${w.noun} '${stored.name}' to '${name}': another ${w.noun} already has that name.`
+                ),
+              );
             let unchanged = false;
             const beforeSave = async (candidate: Definition) => {
               if (fromEditor && sameDefinition(candidate, stored)) {
@@ -343,16 +357,11 @@ export async function* modelEdit(
                   );
                   return false;
                 }
-                // Catches the mistake, not a race: the check and the save are
-                // separate steps, so this does not make names unique.
+                // Catches the mistake; a name taken since is refused by the
+                // save itself.
                 const holder = await deps.lookupDefinition(candidate.name);
                 if (holder && holder.definition.id !== stored.id) {
-                  renameRefusal = wordedSwampError(
-                    "validation_failed",
-                    wordedText((w) =>
-                      `Cannot rename ${w.noun} '${stored.name}' to '${candidate.name}': another ${w.noun} already has that name.`
-                    ),
-                  );
+                  renameRefusal = nameHeld(candidate.name);
                   return false;
                 }
               }
@@ -361,12 +370,18 @@ export async function* modelEdit(
                 (!authorizeContent ||
                   await authorizeContent(stored, candidate));
             };
-            const updated = await deps.updateFromStdin(
-              definition,
-              modelType,
-              stdinContent,
-              beforeSave,
-            );
+            let updated: Definition | null = null;
+            try {
+              updated = await deps.updateFromStdin(
+                definition,
+                modelType,
+                stdinContent,
+                beforeSave,
+              );
+            } catch (error) {
+              if (!(error instanceof DefinitionNameTakenError)) throw error;
+              renameRefusal = nameHeld(error.definitionName);
+            }
             if (!updated) {
               if (unchanged) {
                 yield {

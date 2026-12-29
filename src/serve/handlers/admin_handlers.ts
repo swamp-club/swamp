@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { inspectBehaviorNames } from "../../infrastructure/datastore_v3/definition_name_inspection.ts";
 import { summarizeServeReload } from "../serve_reload_summary.ts";
 import { runGeneratorWithoutVaultAccess } from "../../domain/vaults/run_vault_access.ts";
 import { isAbsolute, join, relative, resolve } from "@std/path";
@@ -2287,6 +2288,18 @@ export async function handleDoctorDatastores(
             inspectV3Content({ repoDir, datastoreConfig: config }),
           checkV3KeptLineages: (config: DatastoreConfig) =>
             inspectV3KeptLineages({ repoDir, datastoreConfig: config }),
+          checkBehaviorNames: async (config: DatastoreConfig) => {
+            await catchUpServeReadModel(
+              v3DatastoreFor(
+                repoDir,
+                await v3DatastoreConfigOf(repoDir, config),
+              ),
+            );
+            return await inspectBehaviorNames({
+              repoDir,
+              datastoreConfig: config,
+            });
+          },
           checkV3ReplicaRestorable: (config: DatastoreConfig) =>
             inspectV3ReplicaRestorable({ repoDir, datastoreConfig: config }),
         }

@@ -50,6 +50,7 @@ import {
   type KeyFacts,
 } from "../domain/datastore_v3/content_bindings.ts";
 import { bindKey } from "../domain/datastore_v3/intent_key_paths.ts";
+import type { BlobRef } from "../domain/datastore_v3/blob_ref.ts";
 import type { Op, PutOp, TombstoneOp } from "../domain/datastore_v3/op.ts";
 import {
   type DefinitionKind,
@@ -150,7 +151,7 @@ export interface ContentCheckContext {
    * are judged one at a time
    */
   judgedAcrossRuns(runId: string): void;
-  /** the check needs this auto-definition name free, so its creates queue */
+  /** the commit gives a definition this name, so others that would queue */
   claimsName(name: string): void;
   now(): Date;
 }
@@ -185,7 +186,7 @@ export class ForwardedContentAuthority implements ContentAuthority {
       case "definition.rename-to":
         return await checkDefinitionPut(context, op, commit);
       case "auto-definition.save":
-        return await checkAutoDefinition(context, op);
+        return await checkAutoDefinition(context, op, commit);
       case "evaluated-definition.save":
         return await checkEvaluatedDefinition(context, op);
       case "evaluated-workflow.save":
@@ -583,7 +584,13 @@ async function checkDefinitionPut(
   }
   switch (intent.definition.kind) {
     case "model":
-      return await checkBehaviorDefinition(context, op, after, before);
+      return await checkBehaviorDefinition(
+        context,
+        op,
+        commit,
+        after,
+        before,
+      );
     case "workflow":
       return await checkWorkflowDefinition(context, op, after, before);
     case "vault":
@@ -654,34 +661,54 @@ async function behaviorIdRefusal(
   return undefined;
 }
 
-async function behaviorNameRefusal(
+/** another live definition, in either tier, holds a name the commit gives one */
+async function nameRefusal(
   context: ContentCheckContext,
-  declared: DeclaredIdentity,
-): Promise<string | undefined> {
-  const { ctx } = context.deps;
-  const definitionRepo = ctx.repoContext.definitionRepo;
-  const holder = await definitionRepo.findByNameGlobal(declared.name);
-  if (holder === null || holder.definition.id === declared.id) return undefined;
-  // an authored behavior shadows an auto-definition, as on a direct repo, only
-  // for a caller who could write that auto-definition: shadowing one of an
-  // admin-only type would otherwise route its runs to the caller's behavior
-  if (await definitionRepo.isAutoDefinition(holder.definition, holder.type)) {
-    const mayWriteHolder = await context.adminDefined(holder.type.normalized) ||
-        isAdminOnlyModelType(
-          undefined,
-          holder.type.normalized,
-          ctx.authConfig.restrictedModelTypes,
-        )
-      ? context.authority.allows("admin", ADMIN_RESOURCE)
-      : context.authority.allows("write", behaviorResource(holder.definition));
-    if (mayWriteHolder) return undefined;
+  op: PutOp,
+  commit: readonly Op[],
+): Promise<ContentRefusal | undefined> {
+  const { partition, signal, v3: { definitionNames } } = context.deps;
+  let unread: ContentRefusal | undefined;
+  const read = async (blob: BlobRef) => {
+    const bytes = await context.bytesOf(
+      commit.find((other): other is PutOp =>
+        other.kind === "put" && "blob" in other.content &&
+        other.content.blob === blob
+      ) ?? op,
+    );
+    if (bytes instanceof Uint8Array) return bytes;
+    unread = bytes;
+    throw new Error(bytes.message);
+  };
+  try {
+    const names = await definitionNames.namesIn(
+      partition,
+      commit,
+      signal,
+      read,
+    );
+    const nameFree = async () =>
+      await definitionNames.taken(partition, commit, signal, read) ===
+        undefined;
+    if (!await nameFree()) {
+      return {
+        ...refused(op, "another behavior already has its name"),
+        reason: NAME_TAKEN_REASON,
+      };
+    }
+    for (const name of names) context.claimsName(name);
+    context.recheckUnderLock(nameFree);
+    return undefined;
+  } catch (error) {
+    if (unread !== undefined) return unread;
+    throw error;
   }
-  return "its name is held by another behavior";
 }
 
 async function checkBehaviorDefinition(
   context: ContentCheckContext,
   op: PutOp,
+  commit: readonly Op[],
   afterData: Record<string, unknown>,
   beforeData: Record<string, unknown> | undefined,
 ): Promise<ContentRefusal | undefined> {
@@ -711,12 +738,8 @@ async function checkBehaviorDefinition(
       await behaviorIdRefusal(context, declared) === undefined
     );
   }
-  // not guarded under the lock: two creates of one name share the name's config
-  // partition, whose head orders them
-  if (before === undefined || before.name !== after.name) {
-    const name = await behaviorNameRefusal(context, declared);
-    if (name !== undefined) return refused(op, name);
-  }
+  const name = await nameRefusal(context, op, commit);
+  if (name !== undefined) return name;
   return await behaviorEditRefusal(context, op, after, before) ??
     await approved(context, after, before);
 }
@@ -1068,6 +1091,7 @@ function withoutGlobals(definition: Definition): string {
 async function checkAutoDefinition(
   context: ContentCheckContext,
   op: PutOp,
+  commit: readonly Op[],
 ): Promise<ContentRefusal | undefined> {
   const bytes = await context.bytesOf(op);
   if (!(bytes instanceof Uint8Array)) return bytes;
@@ -1131,26 +1155,8 @@ async function checkAutoDefinition(
       );
     }
   }
-  // a copy keeps its named definition's id, and that definition shadows
-  // whichever auto-definition has the name
-  if (before === undefined && namedHolder === null) {
-    const { definitionNames } = context.deps.v3;
-    const nameFree = async () =>
-      !await definitionNames.isTaken(
-        after.name,
-        context.deps.partition,
-        op.key.toString(),
-        context.deps.signal,
-      );
-    if (!await nameFree()) {
-      return {
-        ...refused(op, "another behavior already has its name"),
-        reason: NAME_TAKEN_REASON,
-      };
-    }
-    context.claimsName(after.name);
-    context.recheckUnderLock(nameFree);
-  }
+  const name = await nameRefusal(context, op, commit);
+  if (name !== undefined) return name;
   const directShape =
     withoutGlobals(after) === withoutGlobals(directlyCreated(after)) ||
     (before !== undefined && withoutGlobals(before) === withoutGlobals(after));

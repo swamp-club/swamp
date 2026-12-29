@@ -2210,7 +2210,9 @@ export type { ResolveBinary } from "../domain/audit/doctor/checks/resolve_binary
 export { todaysAuditFilePath } from "../domain/audit/audit_path.ts";
 
 export {
+  configResourceOf,
   createDatastoreStatusDeps,
+  type DatastoreConfigNotShown,
   type DatastoreHeldLeaseStatus,
   type DatastoreOutboxEntryStatus,
   type DatastoreOutboxWriteStatus,

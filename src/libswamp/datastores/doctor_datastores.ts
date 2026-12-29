@@ -275,6 +275,63 @@ export interface V3ContentSummary {
   }>;
 }
 
+export interface BehaviorNamesFinding {
+  /** names two or more behaviors hold: a run by name uses the authored one */
+  shared: ReadonlyArray<{
+    name: string;
+    holders: ReadonlyArray<{ id: string; type: string; tier: string }>;
+  }>;
+  /** one behavior under two names, as a rename that was cut off leaves it */
+  twoNames: ReadonlyArray<
+    { id: string; type: string; names: readonly string[] }
+  >;
+  /** this repo's models/ files left out because their name is held */
+  heldFiles: ReadonlyArray<
+    { path: string; name: string | undefined; holderId?: string }
+  >;
+  /** absent from a server that predates it */
+  unknown?: ReadonlyArray<
+    { partition: string; id?: string; key?: string }
+  >;
+}
+
+export function behaviorNamesPassed(finding: BehaviorNamesFinding): boolean {
+  return finding.shared.length === 0 && finding.twoNames.length === 0 &&
+    (finding.unknown ?? []).length === 0 &&
+    finding.heldFiles.length === 0;
+}
+
+export function behaviorNamesFindingMessage(
+  finding: BehaviorNamesFinding,
+): string {
+  if (behaviorNamesPassed(finding)) return "Every behavior has its own name";
+  return [
+    ...finding.shared.map(({ name, holders }) =>
+      `Name ${name} is held by ${holders.length} behaviors: ${
+        holders.map(({ id, type, tier }) => `${id} (${type}, ${tier})`)
+          .join(", ")
+      }. Each runs by its id. Rename one with 'swamp behavior edit <id>', or delete one with 'swamp behavior delete <id>', which also deletes its data.`
+    ),
+    ...finding.twoNames.map(({ id, names }) =>
+      `Behavior ${id} holds ${names.length} names: ${
+        names.join(", ")
+      }. A rename that was cut off leaves this: repeat it with 'swamp behavior edit <old name> --allow-rename'. If a file was copied with its id instead, give the copy an id of its own.`
+    ),
+    ...finding.heldFiles.map(({ path, name, holderId }) =>
+      `${path} is not in the datastore: another behavior${
+        holderId === undefined ? "" : ` (${holderId})`
+      } has the name ${name}. 'swamp datastore config migrate' says how to take it over.`
+    ),
+    ...(finding.unknown ?? []).map(({ partition, id, key }) =>
+      key === undefined
+        ? `${partition} needs repair: one of its commits is damaged and this checkout never applied it, so a name it gave a behavior is not known and another behavior may take it. Restore the datastore from a backup.`
+        : `Behavior ${
+          id ?? partition
+        } needs repair: its stored content (${key}) is missing or damaged and this checkout has no copy, so its name is not known and another behavior may take it. Restore the datastore's content from a backup.`
+    ),
+  ].join(" ");
+}
+
 export interface V3KeptLineageFinding {
   fence: number;
   replicaRoot: string;
@@ -363,6 +420,7 @@ export interface DoctorDatastoresData {
   retentionFinding?: RetentionCheckSummary;
   v3ContentFinding?: V3ContentSummary;
   v3KeptLineagesFinding?: V3KeptLineageFinding[];
+  behaviorNamesFinding?: BehaviorNamesFinding;
   v3ReplicaRestorableFinding?: V3ReplicaRestorableFinding;
   /** absent from a server that predates it */
   checksNotRun?: readonly string[];
@@ -427,6 +485,7 @@ const CHECKS: ReadonlyArray<{
     dep: "checkV3KeptLineages",
     applies: (k) => k.v3,
   },
+  { check: "behavior_names", dep: "checkBehaviorNames", applies: (k) => k.v3 },
   {
     check: "v3_replica_restorable",
     dep: "checkV3ReplicaRestorable",
@@ -499,6 +558,10 @@ export interface DoctorDatastoresDeps {
   checkV3KeptLineages?: (
     config: DatastoreConfig,
   ) => Promise<V3KeptLineageFinding[]>;
+  /** read-only: names two behaviors hold, and what they keep out */
+  checkBehaviorNames?: (
+    config: DatastoreConfig,
+  ) => Promise<BehaviorNamesFinding>;
   checkV3ReplicaRestorable?: (
     config: DatastoreConfig,
   ) => Promise<V3ReplicaRestorableFinding | undefined>;
@@ -601,6 +664,7 @@ export async function* doctorDatastores(
       let retentionFinding: RetentionCheckSummary | undefined;
       let v3ContentFinding: V3ContentSummary | undefined;
       let v3KeptLineagesFinding: V3KeptLineageFinding[] | undefined;
+      let behaviorNamesFinding: BehaviorNamesFinding | undefined;
       let v3ReplicaRestorableFinding: V3ReplicaRestorableFinding | undefined;
 
       const { healthy, message } = await deps.checkHealth(config);
@@ -952,6 +1016,27 @@ export async function* doctorDatastores(
         });
       }
 
+      if (deps.checkBehaviorNames && !v3FilterRefused) {
+        try {
+          const finding = await deps.checkBehaviorNames(config);
+          const passed = behaviorNamesPassed(finding);
+          if (!passed) behaviorNamesFinding = finding;
+          healthFindings.push({
+            check: "behavior_names",
+            passed,
+            message: behaviorNamesFindingMessage(finding),
+          });
+        } catch (error) {
+          healthFindings.push({
+            check: "behavior_names",
+            passed: false,
+            message: `Could not read this datastore's behavior names: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          });
+        }
+      }
+
       if (deps.checkV3ReplicaRestorable && !v3FilterRefused) {
         let finding: V3ReplicaRestorableFinding | undefined;
         let failure: string | undefined;
@@ -1016,6 +1101,7 @@ export async function* doctorDatastores(
           ...(retentionFinding ? { retentionFinding } : {}),
           ...(v3ContentFinding ? { v3ContentFinding } : {}),
           ...(v3KeptLineagesFinding ? { v3KeptLineagesFinding } : {}),
+          ...(behaviorNamesFinding ? { behaviorNamesFinding } : {}),
           ...(v3ReplicaRestorableFinding ? { v3ReplicaRestorableFinding } : {}),
           checksNotRun: checksNotRun(deps, config, options),
         },

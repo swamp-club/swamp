@@ -49,7 +49,7 @@ Internal data (evaluated definitions, data artifacts, outputs) lives in
 `.swamp/`:
 
 ```
-.swamp/definitions-evaluated/{normalized-type}/{name}.yaml
+.swamp/definitions-evaluated/{normalized-type}/{name}.yaml   # {model-id}.yaml on datastore format 3
 .swamp/data/{normalized-type}/{model-id}/{data-name}/{version}/raw
 .swamp/outputs/{normalized-type}/{model-id}/{output-id}.yaml
 ```
@@ -329,6 +329,20 @@ A stdin update whose `name` differs from the behavior being edited is refused.
 Add `--allow-rename` to rename on purpose; a name another behavior holds is
 refused either way.
 
+**One name, one behavior (datastore format 3).** A name is taken by any live
+behavior, including one that running a method by type created, so a behavior
+file cannot take such a name for itself. To take one over:
+
+- Same type: set the holder's `id` in your file. It keeps its data.
+- Another type: rename one of them, or free the name with
+  `swamp behavior delete <id>`, which also deletes that behavior's data.
+
+`swamp doctor datastores` lists names that two behaviors already share, renames
+that were cut off, and `models/` files left out for a held name, each with its
+fix. It also lists a behavior whose stored content is lost and that this
+checkout has no copy of: its name is not known, so another behavior may take it
+until the datastore's content is restored.
+
 ## Delete a Behavior
 
 Delete a behavior and all related artifacts (data, outputs, logs).
@@ -548,6 +562,11 @@ re-run masks the value again; to make the run replayable, store the value in a
 vault and reference it with `vault.get`. Otherwise run without the flag.
 `${{ env.X }}` stays an expression in the cache and resolves at runtime on each
 run, including replay; its value is never cached.
+
+**`--last-evaluated` after a rename, with an older swamp in the team.** If a
+behavior is evaluated under one name by any version, renamed, evaluated again by
+an older swamp, then renamed back, `--last-evaluated` replays the first
+evaluation. Run it once without the flag on a current swamp first.
 
 **Data versioning:** Running a method multiple times creates new data versions
 (v1, v2, ...), never overwrites. Each run's artifacts are preserved. Use

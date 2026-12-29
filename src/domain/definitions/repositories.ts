@@ -51,6 +51,19 @@ export interface DefinitionOwnerMatch extends DefinitionOwner {
   primary: boolean;
 }
 
+export interface SaveDefinitionOptions {
+  /**
+   * a new name that cannot be committed at once, other than one that is taken,
+   * commits with the open unit: for a record its writer cannot go on without
+   */
+  readonly orStage?: boolean;
+  /**
+   * the name a rename moves it from, whose file goes even when the new name's
+   * already holds this content, as a rename that was cut off leaves it
+   */
+  readonly renamedFrom?: string;
+}
+
 export interface DefinitionRepository {
   findById(type: ModelTypeInput, id: DefinitionId): Promise<Definition | null>;
 
@@ -134,7 +147,16 @@ export interface DefinitionRepository {
    */
   saveCreated?(type: ModelType, definition: Definition): Promise<void>;
 
-  save(type: ModelType, definition: Definition): Promise<void>;
+  /**
+   * a name the definition does not have yet is committed before its file is
+   * written: DefinitionNameTakenError when another definition holds it, and no
+   * file changes
+   */
+  save(
+    type: ModelType,
+    definition: Definition,
+    options?: SaveDefinitionOptions,
+  ): Promise<void>;
 
   /**
    * only files declaring id are removed; deleting a definition that does not

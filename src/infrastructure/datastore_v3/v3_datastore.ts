@@ -144,6 +144,7 @@ import {
   ServeCommitRefusedError,
   ServeCommitsCompactedError,
   ServeNeverReadError,
+  ServePartitionUnreadableError,
   ServeUnreachableError,
 } from "./serve_upstream_errors.ts";
 import {
@@ -217,8 +218,15 @@ import {
   PartitionsRefusedError,
   type TypedChange,
 } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
+import { isNameRefusal } from "../../domain/definitions/definition_name_taken.ts";
+import { readPriorFile } from "../persistence/config_staging.ts";
 import { recoverySince } from "./interrupted_writer_recovery.ts";
-import { runInCommitLogRoot, wasThrownAfterCommit } from "./commit_log_root.ts";
+import { intentKindsOfOps } from "./command_landed.ts";
+import {
+  type CommitLogRoot,
+  runInCommitLogRoot,
+  wasThrownAfterCommit,
+} from "./commit_log_root.ts";
 import {
   createOutboxCommitSink,
   type OutboxCommitSink,
@@ -231,6 +239,7 @@ import {
 import {
   type DefinitionNames,
   definitionNamesOf,
+  namesInChanges,
 } from "./definition_name_claim.ts";
 import { localProcess } from "./process_identity.ts";
 import { getSwampLogger } from "../logging/logger.ts";
@@ -253,6 +262,7 @@ import {
 } from "./record_last_change.ts";
 import {
   type HeldPartitionLocks,
+  partitionLockKey,
   partitionLocksOf,
 } from "./partition_locks.ts";
 import { readModelStateDir, v3CatalogPath } from "./record_path_guard.ts";
@@ -829,6 +839,11 @@ export interface V3Datastore {
   serveFeedCursor?(): number;
   sentToServe?(txnId: string): boolean;
   readonly serveUpstreamStore?: ServeUpstreamCommitStore;
+  /** false when serve answers a read of the partition as if it were not there */
+  servePartitionShown?(
+    partition: PartitionKey,
+    signal: AbortSignal,
+  ): Promise<boolean>;
   readonly offlineFlushPort?: OfflineFlushPort;
   readonly serveCopyId?: string;
   /** the principal serve last said this checkout's token acts as */
@@ -1444,12 +1459,18 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         .debug`Could not read what serve said of run initiators: ${readError}`;
     }
   }
-  const definitionNames = definitionNamesOf(
-    resolve(datastorePath),
+  const definitionNames = definitionNamesOf({
+    datastorePath: resolve(datastorePath),
     namespace,
     commitStore,
     readModel,
-  );
+    readContent: async (blob, signal) =>
+      new Uint8Array(
+        await new Response(chunkStore.read(unitNamespace, blob, signal))
+          .arrayBuffer(),
+      ),
+    isCopy: serveClient !== undefined,
+  });
   const serveCatchUp = serveClient !== undefined && serveState !== undefined
     ? new ServeCatchUp({
       client: serveClient,
@@ -1476,9 +1497,11 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           }, { fence, writer, forwarded: true, signal });
         },
         rebuildReadModel: async (since, signal) => {
+          definitionNames.forget();
           await readModel.recover(namespace, { since, admits, signal });
         },
         repairPartition: async (repair, signal) => {
+          definitionNames.forget();
           if (repair.scope === undefined) {
             await readModel.recover(namespace, {
               since: repair.since,
@@ -1564,7 +1587,15 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     serveSink !== undefined && serveCatchUp !== undefined
       ? {
         catchUpPartition: async (ns, partition) => {
-          await serveCatchUp.catchUpPartition(ns, partition, lifetime.signal);
+          try {
+            await serveCatchUp.catchUpPartition(ns, partition, lifetime.signal);
+          } catch (error) {
+            // the feed still shows the commits of it the caller may read
+            if (error instanceof ServePartitionUnreadableError) {
+              await serveCatchUp.catchUp(lifetime.signal);
+            }
+            throw error;
+          }
         },
         partitionState: (ns, partition) =>
           commitStore.partitionState(ns, partition),
@@ -1602,6 +1633,12 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
             stringifyYaml(
               JSON.parse(JSON.stringify(metadata)) as Record<string, unknown>,
             ),
+          ),
+        readContent: async (blob) =>
+          new Uint8Array(
+            await new Response(
+              chunkStore.read(unitNamespace, blob, lifetime.signal),
+            ).arrayBuffer(),
           ),
         storeChunks: async (_ns, bytes) => {
           const batch = chunkStore.beginBatch(unitNamespace);
@@ -1648,6 +1685,8 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           }
           : {}),
         markSentMaybe: (key, at) => outbox.markSentMaybe(key, at),
+        clearSentMaybe: (key) => outbox.clearSentMaybe(key),
+        provenNeverRan: (txnId) => serveSink.upstream.provenNeverRan(txnId),
         heldLease: (_ns, partition) =>
           heldServeLeaseOf(serve!.root, partition)?.leaseId,
         serveCommitOf: async (_ns, partition, txnId, afterSeq, signal) => {
@@ -2371,6 +2410,23 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     ...(serveSink !== undefined
       ? { serveUpstreamStore: serveSink.upstream }
       : {}),
+    ...(serveCatchUp !== undefined
+      ? {
+        servePartitionShown: async (
+          partition: PartitionKey,
+          signal: AbortSignal,
+        ) => {
+          if (serveOfflineAt(options.datastorePath) !== undefined) return true;
+          try {
+            await serveCatchUp.catchUpPartition(namespace, partition, signal);
+            return true;
+          } catch (error) {
+            if (error instanceof ServePartitionUnreadableError) return false;
+            throw error;
+          }
+        },
+      }
+      : {}),
     ...(offlineFlushPort !== undefined ? { offlineFlushPort } : {}),
     ...(serveState !== undefined
       ? {
@@ -2982,6 +3038,76 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           }
           : {}),
       };
+      /** this behavior's own copies that are not under its id, by key */
+      const copiesByName = async (
+        partition: PartitionKey,
+      ): Promise<readonly string[]> => {
+        const { identity } = partition;
+        if (identity.kind !== "model") return [];
+        // the log's, as the read model learns of this process's commits only at
+        // its next catch-up
+        return (await commitStore.liveRecordKeys(
+          unitNamespace.toString(),
+          partition,
+          "definitions-evaluated/",
+        )).filter((key) => !key.endsWith(`/${identity.id}.yaml`));
+      };
+      /**
+       * removes the evaluated copies an older swamp kept under this behavior's
+       * names, on its own so a refusal never costs the run its data, and with no
+       * outbox so one that fails is never sent later: the next run tries again
+       */
+      const removeCopiesByName = async (
+        partition: PartitionKey,
+        fence: ReturnType<typeof fenced>,
+      ): Promise<void> => {
+        const { identity } = partition;
+        if (
+          identity.kind !== "model" ||
+          serveOfflineAt(options.datastorePath) !== undefined
+        ) return;
+        try {
+          const keys = await copiesByName(partition);
+          if (keys.length === 0) return;
+          // files first: while a record stands the next run tries again, but a
+          // file left with none would refuse every replay
+          for (const key of keys) {
+            const path = join(cacheRoot, ...key.split("/"));
+            if ((await readPriorFile(path))?.id === identity.id) {
+              await Deno.remove(path);
+            }
+          }
+          const changes = new ModelChanges(
+            ModelType.create(identity.type),
+            identity.id,
+          );
+          await partitionLocksOf(sink).hold(
+            [partitionLockKey(unitNamespace, partition)],
+            async (held) => {
+              const { outbox: _outbox, ...withoutOutbox } = sink;
+              const unit = createCommitLogUnitOfWork(() => Promise.resolve(), {
+                admits,
+                sink: withoutOutbox,
+                chunkStore,
+                namespace: unitNamespace,
+                writer,
+                signal: lifetime.signal,
+                held,
+                ...fence,
+              });
+              await unit.stageOps(
+                keys.map((key) =>
+                  changes.removeEvaluatedDefinition(RecordKey.create(key))
+                ),
+              );
+              await unit.commit();
+            },
+          );
+        } catch (error) {
+          logger
+            .debug`An older copy of ${partition.toString()}'s evaluation was not removed; its next run tries again: ${error}`;
+        }
+      };
       // by root: in serve one engine flushes every run's own root
       const checkpointedAt = new WeakMap<UnitOfWork, number>();
       return {
@@ -3090,16 +3216,14 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
                 continue;
               }
               if (
-                refused && appendOptions?.claimsName !== undefined &&
-                serveCatchUp !== undefined
+                refused && isNameRefusal(error) && serveCatchUp !== undefined
               ) {
                 // the caller looks up what holds the name at serve
                 try {
                   await catchUpFromServe(lifetime.signal, "write");
-                  await definitionNames.catchUp(
-                    appendOptions.claimsName,
-                    lifetime.signal,
-                  );
+                  for (const name of namesInChanges(changes)) {
+                    await definitionNames.catchUp(name, lifetime.signal);
+                  }
                 } catch (catchUpError) {
                   // the refusal is what the user needs to see
                   logger
@@ -3177,9 +3301,18 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           } finally {
             units.open--;
           }
-          return await runInCommitLogRoot<T>({ markDirty }, {
+          const evaluated = new Map<string, PartitionKey>();
+          const noteEvaluated = (changes: readonly TypedChange[]) => {
+            for (const change of changes) {
+              if (!changesEvaluatedCopy(change)) continue;
+              evaluated.set(change.partition.toString(), change.partition);
+            }
+          };
+          let view: CommitLogRoot | undefined;
+          const value = await runInCommitLogRoot<T>({ markDirty }, {
             ...unitOptions,
             ...fenced(),
+            onGroupLanded: (_partition, changes) => noteEvaluated(changes),
             ...(rootOptions.disposition !== undefined
               ? { disposition: rootOptions.disposition }
               : {}),
@@ -3192,9 +3325,28 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
               ? { onEnded: rootOptions.onEnded }
               : {}),
             ...(rootOptions.releaseWithEnd !== undefined
-              ? { endRelease: rootOptions.releaseWithEnd }
+              ? {
+                // the removal below needs the lease, so then the run's own
+                // release gives it back
+                endRelease: async () => {
+                  noteEvaluated(view?.stagedOps() ?? []);
+                  for (const partition of evaluated.values()) {
+                    if ((await copiesByName(partition)).length > 0) {
+                      return undefined;
+                    }
+                  }
+                  return rootOptions.releaseWithEnd!();
+                },
+              }
               : {}),
-          }, (root) => fn(root));
+          }, (root) => {
+            view = root;
+            return fn(root);
+          });
+          for (const partition of evaluated.values()) {
+            await removeCopiesByName(partition, fenced());
+          }
+          return value;
         },
       };
     },
@@ -3340,6 +3492,16 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       serveClient?.close();
     },
   };
+}
+
+function changesEvaluatedCopy(change: TypedChange): boolean {
+  const kinds = "put" in change
+    ? [change.put.intent.kind]
+    : intentKindsOfOps([change.op]);
+  return kinds.some((kind) =>
+    kind === "evaluated-definition.save" ||
+    kind === "evaluated-definition.delete"
+  );
 }
 
 /**

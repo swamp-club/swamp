@@ -49,6 +49,8 @@ import {
   ConfigChanges,
   LockfileChanges,
 } from "../../domain/datastore_v3/repository_changes.ts";
+import { PartitionsRefusedError } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
+import { isNameRefusal } from "../../domain/definitions/definition_name_taken.ts";
 import { UserError } from "../../domain/errors.ts";
 import {
   definitionSaveBatches,
@@ -56,6 +58,8 @@ import {
   readPriorFile,
   unlessUnpartitionable,
 } from "../persistence/config_staging.ts";
+import { atomicWriteTextFile } from "../persistence/atomic_write.ts";
+import { swampPath } from "../persistence/paths.ts";
 import { assertContainedPath } from "../persistence/safe_path.ts";
 import type { RepositoryContext } from "../persistence/repository_factory.ts";
 import { runInRootUnitOfWork } from "../persistence/repo_unit_of_work.ts";
@@ -75,6 +79,7 @@ export interface ConfigAdoption {
   readonly kind: DefinitionKind;
   readonly name: string;
   readonly id: string | undefined;
+  readonly type?: string;
   readonly sourcePath: string;
   readonly targetPath: string;
   readonly content: Uint8Array;
@@ -94,14 +99,20 @@ export type ConfigAdoptionSkipReason =
    * committed, and the two cannot be told apart, so it is left out.
    */
   | "history-compacted"
+  /** serve does not show this member the name, so it may hold it already */
+  | "not-shown"
   | "invalid-path"
-  | "duplicate-name";
+  | "duplicate-name"
+  /** another live behavior, one made by running it, has the name */
+  | "name-held";
 
 export interface SkippedConfigFile {
   readonly kind: DefinitionKind | "lockfile";
   readonly path: string;
   readonly name: string | undefined;
   readonly reason: ConfigAdoptionSkipReason;
+  /** what holds the name, when this checkout's own copy shows it */
+  readonly holderId?: string;
 }
 
 export interface LockfileAdoption {
@@ -145,6 +156,10 @@ export interface PlanConfigAdoptionOptions {
    * adopted with the config
    */
   readonly lockfileSource?: string;
+  /** the other live definition that holds the adoption's name, if any does */
+  readonly nameHeldBy?: (
+    adoption: ConfigAdoption,
+  ) => Promise<{ readonly holderId: string } | undefined>;
   /**
    * a copy the commit log never held (left by an earlier setup or placed by
    * hand) must not stop its name being committed, so migrate confirms copies
@@ -152,6 +167,15 @@ export interface PlanConfigAdoptionOptions {
    */
   readonly verifyTierCopies?: boolean;
 }
+
+const SKIP_REASONS: Record<
+  Exclude<DefinitionCommitState, "none">,
+  ConfigAdoptionSkipReason
+> = {
+  "committed": "name-committed",
+  "compacted": "history-compacted",
+  "not-shown": "not-shown",
+};
 
 export async function planConfigAdoption(
   options: PlanConfigAdoptionOptions,
@@ -230,21 +254,31 @@ export async function planConfigAdoption(
             kind,
             path: sourcePath,
             name,
-            reason: state === "committed"
-              ? "name-committed"
-              : "history-compacted",
+            reason: SKIP_REASONS[state],
           });
         }
         continue;
       }
-      adoptions.push({
+      const adoption = {
         kind,
         name,
         id: prior.id,
+        ...(prior.type === undefined ? {} : { type: prior.type }),
         sourcePath,
         targetPath,
         content: prior.bytes,
-      });
+      };
+      const held = await options.nameHeldBy?.(adoption);
+      if (held === undefined) adoptions.push(adoption);
+      else {
+        skipped.push({
+          kind,
+          path: sourcePath,
+          name,
+          reason: "name-held",
+          holderId: held.holderId,
+        });
+      }
     }
   }
   const lockfile = options.lockfileSource === undefined
@@ -310,28 +344,29 @@ async function planLockfileAdoption(
   };
 }
 
+function adoptionBatches(configBase: string, adoption: ConfigAdoption) {
+  return definitionSaveBatches({
+    kind: adoption.kind,
+    id: adoption.id ?? "",
+    name: adoption.name,
+    targetPath: adoption.targetPath,
+    content: adoption.content,
+    removed: [],
+    priors: new Map(),
+    tierOf: (path) => ({
+      tier: "config",
+      key: keyUnder("config", configBase, path),
+    }),
+  });
+}
+
 export async function stageConfigAdoption(
   markDirty: MarkDirtyHook,
   configBase: string,
   plan: ConfigAdoptionPlan,
 ): Promise<void> {
-  const tierOf = (path: string) => ({
-    tier: "config" as const,
-    key: keyUnder("config", configBase, path),
-  });
   for (const adoption of plan.adoptions) {
-    for (
-      const batch of definitionSaveBatches({
-        kind: adoption.kind,
-        id: adoption.id ?? "",
-        name: adoption.name,
-        targetPath: adoption.targetPath,
-        content: adoption.content,
-        removed: [],
-        priors: new Map(),
-        tierOf,
-      })
-    ) {
+    for (const batch of adoptionBatches(configBase, adoption)) {
       await stageTyped(markDirty, () => batch);
     }
   }
@@ -360,13 +395,29 @@ export async function planV3ConfigAdoption(
     configBase,
     partitionHasCommits: async (partition) =>
       (await handle.commitStore.head(handle.namespace, partition)).seq > 0,
-    definitionCommitState: (partition) =>
-      definitionCommitState(
+    definitionCommitState: async (partition) => {
+      const state = await definitionCommitState(
         handle.commitStore,
         handle.readModel,
         handle.namespace,
         partition,
-      ),
+      );
+      // the copy lacks what serve withholds, so ask before a create is sent
+      return state !== "none" || handle.servePartitionShown === undefined ||
+          await handle.servePartitionShown(
+            partition,
+            new AbortController().signal,
+          )
+        ? state
+        : "not-shown";
+    },
+    nameHeldBy: ({ kind, id, name, type }) =>
+      kind === "model"
+        ? handle.definitionNames.heldAgainst(
+          { id: id ?? "", name, type: type ?? "" },
+          new AbortController().signal,
+        )
+        : Promise.resolve(undefined),
     ...options,
   });
 }
@@ -377,7 +428,11 @@ export const DEFINITION_SCAN_PAGE = 256;
  * compaction keeps only live records, so a deleted definition's tombstone may
  * be gone: a compacted name cannot be told from one never committed
  */
-export type DefinitionCommitState = "none" | "committed" | "compacted";
+export type DefinitionCommitState =
+  | "none"
+  | "committed"
+  | "compacted"
+  | "not-shown";
 
 export async function definitionCommitState(
   store: Pick<CommitStore, "head" | "readPartition">,
@@ -508,20 +563,38 @@ export async function adoptV3Config(
         : {}),
     },
   );
-  await commitConfigAdoption(options.repoContext, options.configBase, plan);
-  return plan;
+  const held = await commitConfigAdoption(
+    options.repoContext,
+    options.configBase,
+    plan,
+  );
+  return held.length === 0 ? plan : {
+    ...plan,
+    adoptions: plan.adoptions.filter((adoption) => !held.includes(adoption)),
+    skipped: [
+      ...plan.skipped,
+      ...held.map(({ kind, name, sourcePath }) => ({
+        kind,
+        path: sourcePath,
+        name,
+        reason: "name-held" as const,
+      })),
+    ],
+  };
 }
 
 /**
  * the root has no flush, so it never releases the command's locks; call with no
- * root open, or the files would be written ahead of the outer commit
+ * root open, or the files would be written ahead of the outer commit. Gives
+ * the files whose name another definition took since the plan, left out alone
  */
 export async function commitConfigAdoption(
   repoContext: Pick<RepositoryContext, "markDirty" | "commitLog">,
   configBase: string,
   plan: ConfigAdoptionPlan,
-): Promise<void> {
-  if (plan.adoptions.length === 0 && plan.lockfile === undefined) return;
+): Promise<readonly ConfigAdoption[]> {
+  if (plan.adoptions.length === 0 && plan.lockfile === undefined) return [];
+  let held: readonly ConfigAdoption[] = [];
   const markDirty = repoContext.markDirty;
   if (markDirty === undefined) {
     throw new Error("adopting config needs a v3 context's hook");
@@ -533,14 +606,19 @@ export async function commitConfigAdoption(
       () => stageConfigAdoption(markDirty, configBase, plan),
     );
   } catch (error) {
-    if (error instanceof CommitRejectedError) {
-      throw new ConfigAdoptionRefusedError(error);
+    const refused = heldAdoptions(error, plan.adoptions);
+    if (refused === undefined) {
+      if (error instanceof CommitRejectedError) {
+        throw new ConfigAdoptionRefusedError(error);
+      }
+      throw error;
     }
-    throw error;
+    held = refused;
   }
   // write files only once the commit has landed, so a config-tier copy always
   // means a committed one
   for (const adoption of plan.adoptions) {
+    if (held.includes(adoption)) continue;
     await ensureDir(dirname(adoption.targetPath));
     await Deno.writeFile(adoption.targetPath, adoption.content);
   }
@@ -552,6 +630,55 @@ export async function commitConfigAdoption(
       await copyPulledExtensions(pulled.source, pulled.target);
     }
   }
+  return held;
+}
+
+/** undefined when anything but taken names stopped the commit */
+function heldAdoptions(
+  error: unknown,
+  adoptions: readonly ConfigAdoption[],
+): readonly ConfigAdoption[] | undefined {
+  if (
+    !(error instanceof PartitionsRefusedError) || error.cause !== undefined ||
+    !error.refusals.every(isNameRefusal)
+  ) return undefined;
+  const refused = new Set(
+    error.refusals.map(({ partition }) => partition.toString()),
+  );
+  return adoptions.filter(({ kind, name }) =>
+    refused.has(
+      partitionOf({ kind: "config", definitionKind: kind, name }).toString(),
+    )
+  );
+}
+
+/**
+ * whether the files left out because their name is held differ from the last
+ * set this checkout was told of, which it then keeps: a command warns of them
+ * once, not each time
+ */
+export async function heldNamesChanged(
+  repoDir: string,
+  skipped: readonly SkippedConfigFile[],
+): Promise<boolean> {
+  const path = swampPath(repoDir, "held-config-names.json");
+  const now = JSON.stringify(
+    skipped.filter(({ reason }) => reason === "name-held")
+      .map(({ path, name, holderId }) => [
+        relative(repoDir, path),
+        name,
+        holderId,
+      ]),
+  );
+  let told = "[]";
+  try {
+    told = await Deno.readTextFile(path);
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+  if (told === now) return false;
+  await atomicWriteTextFile(path, now);
+  return now !== "[]";
 }
 
 async function isFile(path: string): Promise<boolean> {

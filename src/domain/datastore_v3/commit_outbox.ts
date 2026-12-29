@@ -303,13 +303,36 @@ export function planOutboxRecovery(
   };
 }
 
+/**
+ * a null `createdId` could not be read, so it may be any its unit recorded
+ * under; a partition that moved on has the behavior, so its data stays
+ */
 export function dropsAfterRefusal(
   dropped: OutboxEntry,
   remaining: readonly OutboxEntry[],
+  reason?: OutboxDropReason,
+  createdId?: string | null,
 ): OutboxEntry[] {
   if (isRunEntry(dropped)) return [];
+  const { identity } = dropped.commit.partition;
+  // an authored name's partition moves on for whichever behavior took the name
+  const ids = new Set<string>();
+  if (createdId === null) {
+    for (const { unitId, commit: { partition } } of remaining) {
+      if (unitId === dropped.unitId && partition.identity.kind === "model") {
+        ids.add(partition.identity.id);
+      }
+    }
+  } else if (
+    createdId !== undefined &&
+    !(identity.kind === "definition" && reason === "head-moved")
+  ) ids.add(createdId);
+  const under = remaining.filter(({ commit: { partition } }) =>
+    partition.identity.kind === "model" && ids.has(partition.identity.id)
+  );
+  const units = new Set([dropped, ...under].map((entry) => entry.unitId));
   return remaining.filter((entry) =>
-    isRunEntry(entry) && entry.unitId === dropped.unitId
+    under.includes(entry) || (isRunEntry(entry) && units.has(entry.unitId))
   );
 }
 
@@ -405,6 +428,8 @@ export interface CommitOutbox {
    * the commit may have landed
    */
   markSentMaybe(key: OutboxKey, at: number): Promise<void>;
+  /** only for a send whose refusal proves that no send of the commit ran */
+  clearSentMaybe(key: OutboxKey): Promise<void>;
   /**
    * queues a rejected entry offline again, so the next flush rebases and sends
    * it; false when the outbox holds no rejected entry under the key

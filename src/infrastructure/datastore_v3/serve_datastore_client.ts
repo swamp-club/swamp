@@ -24,9 +24,10 @@
  */
 
 import { processRuntimeSlot } from "../runtime/process_runtime.ts";
-import type {
-  ServeInitiatorMode,
-  ServeUpstreamTarget,
+import {
+  NO_SUCH_NAMESPACE,
+  type ServeInitiatorMode,
+  type ServeUpstreamTarget,
 } from "../../domain/datastore_v3/serve_upstream.ts";
 import { normalizeServerUrl } from "../../domain/auth/server_url.ts";
 import { CHUNK_BYTES } from "../../domain/datastore_v3/chunk_store.ts";
@@ -87,6 +88,7 @@ import {
   serveErrorFromReply,
   ServeLeaseLapsedLatch,
   ServeLeaseLapsedRequestError,
+  ServePartitionUnreadableError,
   ServeReplyTooLargeError,
   ServeUnreachableError,
   ServeUpstreamError,
@@ -1098,20 +1100,36 @@ export class ServeDatastoreClient {
     held?: number,
     bounded = false,
   ): Promise<PartitionCommitsPage> {
-    const body = await this.#json(
-      {
-        method: "GET",
-        path: `${partitionPath(partition)}/commits`,
-        query: {
-          after: String(after),
-          ...(limit === undefined ? {} : { limit: String(limit) }),
-          ...(held === undefined || held <= 0 ? {} : { held: String(held) }),
-          ...(bounded ? { bounded: "1" } : {}),
+    let body: Record<string, unknown>;
+    try {
+      body = await this.#json(
+        {
+          method: "GET",
+          path: `${partitionPath(partition)}/commits`,
+          query: {
+            after: String(after),
+            ...(limit === undefined ? {} : { limit: String(limit) }),
+            ...(held === undefined || held <= 0 ? {} : { held: String(held) }),
+            ...(bounded ? { bounded: "1" } : {}),
+          },
         },
-      },
-      signal,
-      pageMaxBytes(limit),
-    );
+        signal,
+        pageMaxBytes(limit),
+      );
+    } catch (error) {
+      // a wrong namespace, or a proxy's own 404, hides no partition
+      if (
+        error instanceof ServeUpstreamError && error.status === 404 &&
+        error.code === "not_found" && error.message !== NO_SUCH_NAMESPACE
+      ) {
+        throw new ServePartitionUnreadableError(
+          error.code,
+          partition.toString(),
+          error.message,
+        );
+      }
+      throw error;
+    }
     if (!isSeq(body.head) || !Array.isArray(body.commits)) {
       throw invalidReply("partitions/{p}/commits", "head and commits");
     }

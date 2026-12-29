@@ -119,6 +119,20 @@ class LogDatastoreStatusRenderer implements Renderer<DatastoreStatusEvent> {
             );
           }
         }
+        if (data.configNotShown !== undefined) {
+          lines.push("");
+          lines.push(bold("Config Not Shared From This Checkout"));
+          for (const file of data.configNotShown) {
+            lines.push(`  ${escapeControlCharacters(file.path)}`);
+            lines.push(
+              `    Serve does not show you ${file.kind} ${
+                escapeControlCharacters(file.name)
+              }, so the team may already have it. To see it, ask an admin for read access: swamp access grant create --subject <you> --allow read --on ${
+                escapeControlCharacters(file.resource)
+              }`,
+            );
+          }
+        }
         if (data.outbox !== undefined && data.outbox.length > 0) {
           lines.push("");
           lines.push(bold("Saved In This Checkout"));
@@ -144,6 +158,13 @@ class LogDatastoreStatusRenderer implements Renderer<DatastoreStatusEvent> {
             }
             if (entry.reason !== undefined) {
               lines.push(`    ${dim(escapeControlCharacters(entry.reason))}`);
+            }
+            if (entry.waitsFor !== undefined) {
+              lines.push(
+                `    Sent once its behavior's create has landed (${
+                  escapeControlCharacters(entry.waitsFor)
+                })`,
+              );
             }
             if (entry.next !== undefined) {
               lines.push(`    ${escapeControlCharacters(entry.next)}`);

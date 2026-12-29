@@ -224,7 +224,7 @@ export async function commitCreated(
   try {
     if (
       unit !== undefined && append !== undefined &&
-      await runInUnitOfWork(unit, () => append(changes, { claimsName: name }))
+      await runInUnitOfWork(unit, () => append(changes))
     ) return;
   } catch (error) {
     const cause = error instanceof AppendUnrecordedError ? error.cause : error;
@@ -234,28 +234,31 @@ export async function commitCreated(
     throw cause;
   }
   throw new Error(
-    `The new definition ${name} could not be committed on its own, so nothing was run`,
+    `The definition ${name} could not be committed on its own, so nothing was saved`,
   );
 }
 
 /**
- * a failed append is staged as well: the unit's own commit then retries it or
- * reports it, and a leftover entry is dropped once its partition has moved on
+ * commits the changes that give a definition a new name, before any file is
+ * written. False when they are left for the unit to commit: a repository with
+ * no hook of its own, or `orStage` and any failure but a taken name
  */
-export async function commitNowOrStage(
+export async function commitClaim(
   markDirty: MarkDirtyHook | undefined,
+  name: string,
   changes: readonly TypedChange[],
-): Promise<void> {
-  const append = markDirty === undefined
-    ? undefined
-    : directAppenders.of(markDirty);
+  orStage: boolean,
+): Promise<boolean> {
+  if (markDirty === undefined) return false;
   try {
-    if (await append?.(changes) === true) return;
+    await commitCreated(markDirty, name, changes);
+    return true;
   } catch (error) {
+    if (!orStage || error instanceof DefinitionNameTakenError) throw error;
     logger
-      .debug`A change could not be committed at once, so it commits with its unit: ${error}`;
+      .warn`Saving ${name} at once failed, so it is saved when the open work commits: ${error}`;
+    return false;
   }
-  await stageTyped(markDirty, () => changes);
 }
 
 /**

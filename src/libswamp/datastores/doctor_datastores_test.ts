@@ -24,6 +24,7 @@ import { join, SEPARATOR } from "@std/path";
 import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
 import {
+  type BehaviorNamesFinding,
   cacheWipeRefusal,
   type CatalogCompletenessSummary,
   checksNotRun,
@@ -2045,6 +2046,69 @@ Deno.test("doctorDatastores: no kept replication lineage passes, and one that ca
   assertStringIncludes(finding!.message, "bucket offline");
 });
 
+Deno.test("doctorDatastores: names two behaviors hold, a behavior under two names and files kept out are listed with how to fix each, and none passes (swamp-club#6580)", async () => {
+  const check = async (finding: BehaviorNamesFinding) => {
+    const events = await collect<DoctorDatastoresEvent>(
+      doctorDatastores(createLibSwampContext(), {
+        ...makeDeps(customConfig, {
+          healthy: true,
+          message: "ok",
+          latencyMs: 1,
+        }, []),
+        checkBehaviorNames: () => Promise.resolve(finding),
+      }),
+    );
+    const completed = events.find((e) => e.kind === "completed");
+    assert(completed?.kind === "completed");
+    return {
+      data: completed.data.behaviorNamesFinding,
+      health: completed.data.healthFindings.find((f) =>
+        f.check === "behavior_names"
+      )!,
+    };
+  };
+  const none = await check({ shared: [], twoNames: [], heldFiles: [] });
+  assertEquals([none.data, none.health.passed], [undefined, true]);
+  const finding = {
+    shared: [{
+      name: "both",
+      holders: [
+        { id: "id-1", type: "a/b", tier: "auto" },
+        { id: "id-2", type: "a/b", tier: "authored" },
+      ],
+    }],
+    twoNames: [{ id: "id-3", type: "a/b", names: ["new", "old"] }],
+    heldFiles: [{ path: "models/x.yaml", name: "x", holderId: "id-4" }],
+    unknown: [
+      {
+        partition: "definition--id-5",
+        id: "id-5",
+        key: "auto-definitions/a/b/id-5.yaml",
+      },
+      { partition: "definition--id-6", id: "id-6" },
+    ],
+  };
+  const { data, health } = await check(finding);
+  assertEquals([data, health.passed], [finding, false]);
+  for (
+    const part of [
+      "Name both is held by 2 behaviors: id-1 (a/b, auto), id-2 (a/b, authored)",
+      "Behavior id-3 holds 2 names: new, old",
+      "models/x.yaml is not in the datastore",
+      "id-4",
+      "Behavior id-5 needs repair",
+      "definition--id-6 needs repair: one of its commits is damaged",
+    ]
+  ) assertStringIncludes(health.message, part);
+  const lost = await check({
+    shared: [],
+    twoNames: [],
+    heldFiles: [],
+    unknown: finding.unknown,
+  });
+  assertEquals(lost.health.passed, false);
+});
+
 async function replicaFinding(
   check: DoctorDatastoresDeps["checkV3ReplicaRestorable"],
 ) {
@@ -3226,6 +3290,7 @@ Deno.test("checksNotRun: names the missing checks that say something about the d
     "v3_directories",
     "v3_content",
     "v3_kept_lineages",
+    "behavior_names",
     "v3_replica_restorable",
   ];
   const bucket: DatastoreConfig = {

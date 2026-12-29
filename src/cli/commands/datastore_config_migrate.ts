@@ -121,6 +121,7 @@ function renderV3Migration(
     path: s.path,
     name: s.name ?? null,
     reason: s.reason,
+    ...(s.holderId === undefined ? {} : { holderId: s.holderId }),
   }));
   const alreadyMigrated = plan.adoptions.length === 0 &&
     plan.lockfile === undefined;
@@ -176,8 +177,11 @@ const SKIP_REASON_TEXT: Record<ConfigAdoptionSkipReason, string> = {
     "the datastore already holds a definition of this name (another checkout's, or one renamed or deleted since)",
   "history-compacted":
     "the datastore's history for this name was compacted, so swamp cannot tell whether its definition was deleted or never committed, and left it out",
+  "not-shown":
+    "serve does not show you a definition of this name, so it may hold one already",
   "invalid-path": "its path cannot be stored in the datastore",
   "duplicate-name": "another file declares the same name",
+  "name-held": "another behavior already has this name",
 };
 
 const RECREATE_COMMAND: Record<SkippedConfigFile["kind"], string | undefined> =
@@ -188,9 +192,18 @@ const RECREATE_COMMAND: Record<SkippedConfigFile["kind"], string | undefined> =
     lockfile: undefined,
   };
 
+/** the holder's id is known only when this checkout's own copy shows it */
+export function takeOverText({ holderId }: SkippedConfigFile): string {
+  const rename = "Rename the one in the file";
+  return holderId === undefined
+    ? `${rename}, or ask an admin which behavior has the name`
+    : `${rename}, or set 'id: ${holderId}' in it to take over that behavior with its data, which works only for the same type. For another type, 'swamp behavior delete ${holderId}' frees the name and also deletes that behavior's data`;
+}
+
 function skipReasonText(s: SkippedConfigFile): string {
   const text = SKIP_REASON_TEXT[s.reason];
   const command = RECREATE_COMMAND[s.kind];
+  if (s.reason === "name-held") return `${text}. ${takeOverText(s)}`;
   if (s.reason !== "history-compacted" || command === undefined) return text;
   return `${text}. If it should exist, recreate it from this file ('swamp ${command} create', then 'swamp ${command} edit' with the file's content), or restore it from git`;
 }

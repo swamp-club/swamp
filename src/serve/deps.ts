@@ -416,12 +416,9 @@ export async function createModelMethodRunDeps(
         },
       );
     },
-    loadEvaluatedDefinition: (type, name) =>
+    loadEvaluatedDefinition: (type, name, id) =>
       repoContext.evaluationTrust?.definition(type, name) ??
-        repoContext.evaluatedDefinitionRepo.findByNameWithProvenance(
-          type,
-          name,
-        ),
+        repoContext.evaluatedDefinitionRepo.findForReplay(type, name, id),
     saveEvaluatedDefinition: (
       type,
       definition,
