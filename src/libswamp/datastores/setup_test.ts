@@ -125,6 +125,7 @@ function makeDeps(
       }),
     hydrateOutgoingCache: () => Promise.resolve(0),
     outgoingRootHoldsRecords: () => Promise.resolve(false),
+    readOutgoingRootPlane: () => Promise.resolve(undefined),
     stageCache: (cachePath: string) =>
       Promise.resolve({
         path: `${cachePath}.incoming`,
@@ -5717,6 +5718,7 @@ async function moveOffCache(
             resolvesNamespaceTo("team"),
           ),
           readOutgoingControlPlane: makeDeps().readOutgoingControlPlane,
+          readOutgoingRootPlane: makeDeps().readOutgoingRootPlane,
           hydrateOutgoingCache: (_repoDir, _cache, scope) => {
             pulls.push(scope);
             return Promise.resolve(files.length);
@@ -5813,7 +5815,10 @@ Deno.test("datastoreSetupFilesystem: off a bucket with records inside and outsid
   assertEquals(pulls, ["team"]);
   assertEquals(type, "filesystem");
   const warnings = events.flatMap((e) => e.kind === "warning" ? [e.data] : []);
-  assertEquals(warnings.map((w) => w.code), ["records_outside_namespace"]);
+  assertEquals(
+    warnings.map((w) => w.code === "records_outside_namespace" && w.moved),
+    ["namespace"],
+  );
   assertStringIncludes(warnings[0].message, "outside namespace team");
 });
 
@@ -5839,7 +5844,8 @@ Deno.test("datastoreSetupFilesystem: off a namespaced bucket with records, the d
 Deno.test("datastoreSetupFilesystem: an empty namespace beside records at the bucket's root warns, and a namespace with records does not ask (swamp-club#6581)", async () => {
   const warned = (events: DatastoreSetupEvent[]) =>
     events.some((e) =>
-      e.kind === "warning" && e.data.code === "records_outside_namespace"
+      e.kind === "warning" && e.data.code === "records_outside_namespace" &&
+      e.data.moved === "none"
     );
   const run = async (
     rootHoldsRecords: () => Promise<boolean>,
@@ -5904,4 +5910,45 @@ Deno.test("datastoreSetupExtension: a caller that resolved the current namespace
     assertEquals(last?.kind, "completed", JSON.stringify(last));
     assertEquals(last?.kind === "completed" && last.data.filesCopied, 1);
   });
+});
+
+Deno.test("datastoreSetupFilesystem: any error from resolving the namespace is a refusal, and never blocks a format 2 setup that moves nothing (swamp-club#6597)", async () => {
+  const run = (skipMigration: boolean) =>
+    collect<DatastoreSetupEvent>(
+      datastoreSetupFilesystem(
+        createLibSwampContext(),
+        makeDeps({
+          resolveConfigExpressions: () =>
+            Promise.reject(new TypeError("vault went away")),
+          currentDatastore: () =>
+            Promise.resolve({ engine: "v2", namespace: NAMESPACE_EXPRESSION }),
+        }),
+        makeFilesystemInput({ format: 2, skipMigration }),
+      ),
+    );
+  assertStringIncludes(lastError(await run(false)), "vault went away");
+  assertEquals((await run(true)).at(-1)?.kind, "completed");
+});
+
+Deno.test("datastoreSetupFilesystem: a bucket root that cannot be read warns about tokens and never stops the move (swamp-club#6596)", async () => {
+  const events = await collect<DatastoreSetupEvent>(
+    datastoreSetupFilesystem(
+      createLibSwampContext(),
+      makeDeps({
+        currentDatastore: () =>
+          Promise.resolve({
+            engine: "v2",
+            type: "@test/bucket",
+            namespace: "team",
+          }),
+        readOutgoingRootPlane: () => Promise.reject(new Error("no access")),
+      }),
+      makeFilesystemInput({ format: 2, outgoingCachePath: CACHE_DIR }),
+    ),
+  );
+  assertEquals(events.at(-1)?.kind, "completed", JSON.stringify(events));
+  const warning = events.find((e) =>
+    e.kind === "warning" && e.data.code === "control_plane_left_behind"
+  );
+  assertStringIncludes(JSON.stringify(warning), "no access");
 });

@@ -145,6 +145,12 @@ import {
   stageCache,
   type StagedCache,
 } from "../../infrastructure/persistence/staged_cache.ts";
+import {
+  adoptRootTokenSecrets,
+  type BucketRootPlane,
+  mayAdoptRootTokens,
+  readBucketRootPlane,
+} from "../../infrastructure/persistence/root_token_secrets_adoption.ts";
 import { pullWholeDatastore } from "../../infrastructure/persistence/whole_pull.ts";
 import {
   readNamespaceManifest,
@@ -237,6 +243,8 @@ export type DatastoreSetupWarningData =
     code: "records_outside_namespace";
     message: string;
     namespace: string;
+    /** whose records setup moved: the namespace's, the root's, or none */
+    moved: "namespace" | "root" | "none";
   };
 
 /** tierPath is undefined when the named datastore cannot be resolved */
@@ -414,6 +422,12 @@ export interface DatastoreSetupDeps {
     signal: AbortSignal,
     namespace?: string,
   ) => Promise<BucketControlPlane>;
+  /** the current bucket's root control plane, undefined when it offers none */
+  readOutgoingRootPlane: (
+    repoDir: string,
+    cachePath: string,
+    signal: AbortSignal,
+  ) => Promise<BucketRootPlane | undefined>;
   /** the current extension datastore, its config expressions resolved */
   outgoingDatastoreTarget: (repoDir: string) => Promise<DatastoreTarget>;
   /**
@@ -500,7 +514,6 @@ export async function* datastoreSetupFilesystem(
         try {
           bound = await boundNamespace(deps, input.repoDir);
         } catch (err) {
-          if (!(err instanceof UserError)) throw err;
           // a v2 setup that moves nothing needs no namespace, and is the way off
           // a datastore whose settings no longer resolve
           const mayBeV3 = input.format === 3 ||
@@ -508,7 +521,10 @@ export async function* datastoreSetupFilesystem(
           if (!input.skipMigration || mayBeV3) {
             yield {
               kind: "error",
-              error: { code: "validation_failed", message: err.message },
+              error: {
+                code: "validation_failed",
+                message: err instanceof Error ? err.message : String(err),
+              },
             };
             return;
           }
@@ -646,6 +662,7 @@ export async function* datastoreSetupFilesystem(
             yield outgoing.refusal;
             return;
           }
+          if (outgoing.warning) yield outgoing.warning;
           if (outgoing.source.size > 0 && freshNamespace) {
             yield {
               kind: "error",
@@ -1815,6 +1832,10 @@ export async function* datastoreSetupExtension(
               yield outgoing.refusal;
               return;
             }
+            // a re-run on the same bucket leaves nothing behind
+            if (outgoing.warning && outgoingRoot !== undefined) {
+              yield outgoing.warning;
+            }
             control = { ...outgoing, conflicts: [] };
           } else {
             yield await planeLeftOnBucket(deps, input.repoDir);
@@ -2537,6 +2558,9 @@ async function outgoingRecordRoot(
 const LEAVE_RECORDS_HINT =
   "To leave them there, run setup with --skip-migration";
 
+/** a root that cannot be read in time costs a warning, never the move */
+const ROOT_CHECK_TIMEOUT_MS = 30_000;
+
 function recordsLeftBehind(reason: string): DatastoreSetupEvent {
   return {
     kind: "error",
@@ -2560,6 +2584,21 @@ function recordsOutsideNamespace(namespace: string): DatastoreSetupEvent {
         `be old copies of records already moved into the namespace; any that ` +
         `never were are missing from the new datastore.`,
       namespace,
+      moved: "namespace",
+    },
+  };
+}
+
+function recordsMovedFromRoot(namespace: string): DatastoreSetupEvent {
+  return {
+    kind: "warning",
+    data: {
+      code: "records_outside_namespace",
+      message: `Namespace ${namespace} of the current datastore holds no ` +
+        `records, but this checkout's cache holds records outside it, so ` +
+        `setup moves those.`,
+      namespace,
+      moved: "root",
     },
   };
 }
@@ -2575,6 +2614,7 @@ function recordsAtBucketRoot(namespace: string): DatastoreSetupEvent {
         `repository's, its namespace was set but never migrated: run setup ` +
         `from a checkout that has them in its local cache.`,
       namespace,
+      moved: "none",
     },
   };
 }
@@ -2626,7 +2666,7 @@ async function hydrateOutgoingBucket(
     runBoundedSync(
       type,
       "pull",
-      timeoutMs,
+      Math.min(timeoutMs, ROOT_CHECK_TIMEOUT_MS),
       (signal) =>
         deps.outgoingRootHoldsRecords(input.repoDir, cachePath, signal),
     ).catch(() => false);
@@ -2638,6 +2678,7 @@ async function hydrateOutgoingBucket(
       if (root === cachePath) {
         // a pull scoped to the namespace leaves these records incomplete
         pulled = await pull(undefined);
+        warning = recordsMovedFromRoot(namespace);
       } else {
         warning = recordsOutsideNamespace(namespace);
       }
@@ -3169,6 +3210,12 @@ export function createDatastoreSetupDeps(
         signal,
       );
     },
+    readOutgoingRootPlane: async (repoDir, cachePath, signal) => {
+      // a service of its own, as reading a namespace binds one to it
+      const root = (await openOutgoing(repoDir)).syncService(cachePath)
+        .controlPlaneStore?.();
+      return root && await readBucketRootPlane(root, signal);
+    },
     outgoingDatastoreTarget: async (repoDir) => {
       const { type, config, provider } = await openOutgoing(repoDir);
       return {
@@ -3444,7 +3491,11 @@ async function outgoingControlPlane(
   /** the serve asking, whose own heartbeat is no other serve's */
   ownHeartbeatId?: string,
 ): Promise<
-  | { readonly source: Map<string, Uint8Array>; readonly leftBehind: string[] }
+  | {
+    readonly source: Map<string, Uint8Array>;
+    readonly leftBehind: string[];
+    readonly warning?: DatastoreSetupEvent;
+  }
   | { readonly refusal: DatastoreSetupEvent }
 > {
   const refusal = (code: string, message: string) => ({
@@ -3484,8 +3535,15 @@ async function outgoingControlPlane(
       }); stop it and wait for its heartbeat to age out, so nothing it writes after the copy is lost. Nothing was changed. ${LEAVE_PLANE_HINT}.`,
     );
   }
+  const { entries, warning } = await withOwnRootTokens(
+    deps,
+    repoDir,
+    cachePath,
+    namespace,
+    plane.entries,
+  );
   const source = new Map<string, Uint8Array>();
-  for (const [key, bytes] of plane.entries) {
+  for (const [key, bytes] of entries) {
     if (isCarriedControlKey(key)) source.set(key, bytes);
   }
   try {
@@ -3498,7 +3556,76 @@ async function outgoingControlPlane(
       } ${LEAVE_PLANE_HINT}.`,
     );
   }
-  return { source, leftBehind: [] };
+  return { source, leftBehind: [], ...(warning ? { warning } : {}) };
+}
+
+/**
+ * tokens minted before the namespace was set keep their secrets at the bucket's
+ * root until a token command or serve carries them; a move would lose them
+ */
+async function withOwnRootTokens(
+  deps: DatastoreSetupDeps,
+  repoDir: string,
+  cachePath: string,
+  namespace: string | undefined,
+  own: ReadonlyMap<string, Uint8Array>,
+): Promise<{
+  readonly entries: ReadonlyMap<string, Uint8Array>;
+  readonly warning?: DatastoreSetupEvent;
+}> {
+  if (!namespace || !mayAdoptRootTokens(own)) return { entries: own };
+  const left = (message: string, keys: readonly string[]) => ({
+    kind: "warning" as const,
+    data: {
+      code: "control_plane_left_behind" as const,
+      message,
+      groups: leftBehindGroups(keys),
+    },
+  });
+  try {
+    const root = await runBoundedSync(
+      "current",
+      "pull",
+      ROOT_CHECK_TIMEOUT_MS,
+      (signal) => deps.readOutgoingRootPlane(repoDir, cachePath, signal),
+    );
+    if (root === undefined) return { entries: own };
+    const recordRoot = await outgoingRecordRoot(
+      deps,
+      { repoDir, outgoingNamespace: namespace },
+      cachePath,
+    );
+    const { entries, leftAtRoot } = await adoptRootTokenSecrets(
+      own,
+      root,
+      recordRoot,
+    );
+    if (leftAtRoot.length === 0) return { entries };
+    const groups = leftBehindGroups(leftAtRoot)
+      .map((g) => `${g.prefix} ${g.count}`).join(", ");
+    return {
+      entries,
+      warning: left(
+        `${leftAtRoot.length} control-plane keys outside namespace ` +
+          `${namespace} stay on the current datastore (${groups}). They may ` +
+          `belong to another project, so setup does not move them.`,
+        leftAtRoot,
+      ),
+    };
+  } catch (error) {
+    return {
+      entries: own,
+      warning: left(
+        `The current datastore's control plane outside namespace ` +
+          `${namespace} could not be read (${
+            error instanceof Error ? error.message : String(error)
+          }). Secrets of tokens minted before the namespace was set may be ` +
+          `left there: rotate any token that 'swamp access token reveal' ` +
+          `cannot read afterwards.`,
+        [],
+      ),
+    };
+  }
 }
 
 async function planeLeftOnBucket(

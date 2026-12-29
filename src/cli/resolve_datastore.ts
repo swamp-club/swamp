@@ -35,6 +35,7 @@ import {
   type DatastoreConfig,
   DEFAULT_DATASTORE_SUBDIRS,
   isCustomDatastoreConfig,
+  isRunLogFile,
   readDatastoreFormatKey,
   readSnapshotIntervalKey,
 } from "../domain/datastore/datastore_config.ts";
@@ -596,7 +597,12 @@ export async function checkUnmigratedNamespaceData(
   for (const subdir of DEFAULT_DATASTORE_SUBDIRS) {
     try {
       const stat = await Deno.stat(join(basePath, subdir));
-      if (stat.isDirectory && await dirHasFiles(join(basePath, subdir))) {
+      if (
+        stat.isDirectory && await dirHasFiles(
+          join(basePath, subdir),
+          (name) => isRunLogFile(subdir, name),
+        )
+      ) {
         found.push(subdir);
       }
     } catch {

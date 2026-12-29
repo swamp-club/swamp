@@ -668,7 +668,16 @@ are merged. `swamp datastore namespace unset --migrate` does unset plus reverse
 migration. Both `namespace migrate` and `namespace unset --migrate` only preview
 until `--yes`/`--confirm` is passed.
 
-Two things are not namespaced:
+Run logs stay in the checkout in both directions (swamp-club#6595). A record names
+its log by a path in the checkout, and new logs are always written to the
+checkout's own `.swamp/outputs` and `.swamp/workflow-runs`. On a repo-local
+datastore those are also the solo layout's directories, so migration leaves every
+file `isRunLogFile` matches where it is, does not count it, and does not take it
+for data at the reverse check. Versions before this moved the logs along with the
+records, which made them unreadable. A forward run puts such logs back, also when
+nothing else is left to migrate, and reports how many as `runLogsReturned`.
+
+Three things are not namespaced:
 
 - **The `_catalog.db` catalog** is repo-local at `{repoDir}/.swamp/data/`, found
   via the `catalogDbPath` helper, not `resolvePath`. On a shared datastore each
@@ -680,6 +689,7 @@ Two things are not namespaced:
 - **Secrets and vault bundles** are written through `swampPath`/`localPath`
   (`.swamp/secrets`, `.swamp/vault-bundles`), never `resolvePath`. The namespace
   prefix cannot reach them, so vaults are always repo-local.
+- **Run logs**, as described above.
 
 #### Orphaned data reclamation (`swamp data prune`)
 
@@ -13969,6 +13979,22 @@ project. Setup moves the namespace's records and gives a
   be copies from before a teammate ran `namespace migrate`, so setup does not
   refuse.
 - The namespace holds no records and the remote root holds some.
+
+It gives the same warning when it moves the cache root's records. The warning's
+`moved` field says whose records went: `namespace`, `root` or `none`.
+
+**Tokens minted before the namespace** (swamp-club#6596). Their secrets stay at the
+bucket's root `_control/token-secrets/` until a token command or serve carries them
+into the namespace, so a move made before that would lose them. Setup reads the
+root through a sync service of its own and adopts a secret under the rules of
+`importRootTokenSecrets`, in memory, only when this repository's token records
+claim it (`root_token_secrets_adoption.ts`). A server token's record holds the
+SHA-256 of its secret, so another project's token of the same name is never taken.
+Enrollment tokens, and server tokens minted before the fingerprint existed, match
+by name alone. Secrets under an external key cannot be checked and are not
+adopted. Every other key at the root stays, since a carried pending run would
+execute, and `control_plane_left_behind` counts them when the namespace has no
+control plane of its own.
 
 **Bucket to bucket.** `isSameDatastoreTarget`
 (`src/domain/datastore/datastore_target.ts`) tells a move from a re-run by type,

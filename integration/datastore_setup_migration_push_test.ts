@@ -41,6 +41,11 @@ import {
 import { collect } from "../src/libswamp/testing.ts";
 import { resolveSetupConfigExpressions } from "../src/cli/resolve_datastore.ts";
 import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
+import { serverTokenSecretFingerprint } from "../src/domain/models/access/server_token_model.ts";
+import {
+  ControlPlaneVaultProvider,
+  TOKEN_SECRETS_VAULT_NAME,
+} from "../src/domain/vaults/control_plane_vault_provider.ts";
 import { VERSION } from "../src/infrastructure/runtime/build_info.ts";
 import { SyncTimeoutError } from "../src/domain/datastore/datastore_sync_service.ts";
 import type { Logger } from "@logtape/logtape";
@@ -1378,7 +1383,9 @@ Deno.test("datastoreSetupExtension: bucket to bucket carries records a namespace
             instance: "teammate-3",
           }).pushChanged({ namespace: NS });
           await Deno.remove(join(cachePath, NS), { recursive: true })
-            .catch(() => {});
+            .catch((error) => {
+              if (!(error instanceof Deno.errors.NotFound)) throw error;
+            });
         }
         const before = [...first.files().keys()].sort();
         const events = await setupEvents(repoDir, two.typeName, {
@@ -1394,10 +1401,12 @@ Deno.test("datastoreSetupExtension: bucket to bucket carries records a namespace
         );
         assertEquals([...first.files().keys()].sort(), before);
         assertEquals(
-          events.some((e) =>
+          events.flatMap((e) =>
             e.kind === "warning" && e.data.code === "records_outside_namespace"
+              ? [e.data.moved]
+              : []
           ),
-          both,
+          [both ? "namespace" : "root"],
         );
       } finally {
         one.dispose();
@@ -1545,3 +1554,69 @@ for (const spelling of ["literal", "expression"]) {
     });
   });
 }
+
+Deno.test("datastoreSetupExtension: bucket to bucket carries the secret of a token minted before the namespace was set, and leaves another project's token of the same name (swamp-club#6596)", async () => {
+  for (const minted of ["ours", "theirs"]) {
+    await withTempDir(async (dir) => {
+      const first = createInMemoryRemote({ controlPlane: true });
+      const second = createInMemoryRemote({ controlPlane: true });
+      const one = registerTestDatastoreType(first);
+      const two = registerTestDatastoreType(second);
+      try {
+        const { repoDir, cachePath } = await arrange(dir, first, false);
+        await writeFile(
+          join(
+            repoDir,
+            ...".swamp/data/swamp/server-token/id/token-main/1/raw".split("/"),
+          ),
+          JSON.stringify({
+            name: "t1",
+            state: "active",
+            principalId: "user:bob",
+            principalEmail: "bob@example.com",
+            createdAt: "2026-12-01T00:00:00.000Z",
+            expiresAt: "2027-12-01T00:00:00.000Z",
+            vaultName: TOKEN_SECRETS_VAULT_NAME,
+            secretKey: "server-token-t1",
+            secretFingerprint: await serverTokenSecretFingerprint("ours"),
+          }),
+        );
+        assertEquals((await runSetup(repoDir, one.typeName)).data.errors, []);
+        const root = new ControlPlaneVaultProvider(
+          first.connect(join(dir, "root"), { instance: "root" })
+            .controlPlaneStore!(),
+        );
+        await root.initialize();
+        await root.put("server-token-t1", minted);
+        const before = [...first.controlPlaneRecords().keys()].sort();
+
+        const events = await setupEvents(repoDir, two.typeName, {
+          outgoingCachePath: cachePath,
+          outgoingNamespace: NS,
+        });
+        const last = events.at(-1)!;
+        assert(last.kind === "completed", JSON.stringify(last));
+        assertEquals(last.data.errors, []);
+
+        const plane = await planeOf(second, dir, "check");
+        const carried = await plane.get("token-secrets/values/server-token-t1");
+        assertEquals(carried !== null, minted === "ours");
+        if (minted === "ours") {
+          const vault = new ControlPlaneVaultProvider(plane);
+          await vault.initialize();
+          assertEquals(await vault.get("server-token-t1"), "ours");
+        }
+        assertEquals(
+          events.some((e) =>
+            e.kind === "warning" && e.data.code === "control_plane_left_behind"
+          ),
+          minted === "theirs",
+        );
+        assertEquals([...first.controlPlaneRecords().keys()].sort(), before);
+      } finally {
+        one.dispose();
+        two.dispose();
+      }
+    });
+  }
+});
