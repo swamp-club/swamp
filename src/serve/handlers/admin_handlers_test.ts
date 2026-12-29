@@ -1796,12 +1796,13 @@ Deno.test("serveDatastoreSetupDeps: refuses expressions in a client's config ins
     const config of [
       { auth: { clientSecret: "${{ env.AZURE_CLIENT_SECRET }}" } },
       { endpoints: ["https://${{ vault.get(infra, host) }}/api"] },
+      { namespace: "${{ env.TEAM }}" },
     ]
   ) {
     await assertRejects(
       () => deps.resolveConfigExpressions("/unused", config),
       UserError,
-      "does not resolve expressions in the config",
+      "does not resolve expressions in the config or the namespace",
     );
   }
 });
@@ -2354,6 +2355,11 @@ Deno.test("serveSetupExtensionInput: an extension datastore's cache is what setu
     current: { type: "filesystem", path: "/repo/.swamp" },
   });
   assertEquals(fromFilesystem.outgoingCachePath, undefined);
+  const fromNamespacedFilesystem = serveSetupExtensionInput(payload, {
+    repoDir: "/repo",
+    current: { type: "filesystem", path: "/shared", namespace: "infra" },
+  });
+  assertEquals(fromNamespacedFilesystem.outgoingNamespace, "infra");
   const unresolved = serveSetupExtensionInput(payload, { repoDir: "/repo" });
   assertEquals(unresolved.outgoingCachePath, undefined);
   assertEquals(unresolved.outgoingDatastorePath, undefined);

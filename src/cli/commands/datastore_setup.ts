@@ -466,9 +466,8 @@ const datastoreSetupExtensionCommand = withRemoteOptions(
     ? parseTimeoutFlag(options.timeout)
     : undefined;
 
-  // Resolve namespace: --namespace flag wins, then --config JSON, then
-  // existing .swamp.yaml value. The namespace MUST survive setup so the
-  // initial pullChanged is scoped and the written config preserves it.
+  // Passed as written: setup resolves an expression and keeps its text in
+  // .swamp.yaml.
   const namespace = typeof options.namespace === "string"
     ? options.namespace
     : typeof configNamespace === "string"

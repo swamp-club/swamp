@@ -362,10 +362,20 @@ the same way, with the repo's `managedConfig` deciding whether vault expressions
 are allowed, and validates, verifies and migrates against the resolved values.
 It writes the expressions, not their values, to `.swamp.yaml`, so a secret
 never reaches disk. The resolver reaches the libswamp setup generator through
-`DatastoreSetupDeps.resolveConfigExpressions`. Setup through serve refuses a
-config that holds expressions instead of resolving them: the config is client
-text, and resolving it would read the server's environment and vaults for the
-client without checking it may read them.
+`DatastoreSetupDeps.resolveConfigExpressions`.
+
+The namespace follows the same rule, whether it comes from `--namespace`, from
+`--config` or from the existing `.swamp.yaml`, and in `setup filesystem` too.
+Setup resolves it before it compares paths, checks names, scopes a sync or reads
+the outgoing control plane, and writes it back as it was written. A namespace
+that does not resolve to a valid name stops setup with nothing changed. The
+exception is a format 2 `setup filesystem --skip-migration`, which moves nothing
+and so is the way off a datastore whose settings no longer resolve.
+
+Setup through serve refuses a config or namespace that holds expressions instead
+of resolving them: the config is client text, and resolving it would read the
+server's environment and vaults for the client without checking it may read
+them.
 
 ## Configuration
 
@@ -13947,6 +13957,18 @@ changes nothing, when:
   never reads `.swamp/` in its place.
 
 `--skip-migration` is the way off a bucket that cannot be read.
+
+A namespace that was set but never migrated leaves the records at the cache root.
+The root is then the record root, and setup pulls again without the namespace,
+since a scoped pull would leave those records incomplete. Only this checkout's
+own cache counts as evidence, because a bucket's root can belong to another
+project. Setup moves the namespace's records and gives a
+`records_outside_namespace` warning in two cases:
+
+- The cache holds records both inside and outside the namespace. Those outside may
+  be copies from before a teammate ran `namespace migrate`, so setup does not
+  refuse.
+- The namespace holds no records and the remote root holds some.
 
 **Bucket to bucket.** `isSameDatastoreTarget`
 (`src/domain/datastore/datastore_target.ts`) tells a move from a re-run by type,

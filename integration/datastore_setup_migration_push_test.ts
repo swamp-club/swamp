@@ -39,6 +39,8 @@ import {
   datastoreSetupFilesystem,
 } from "../src/libswamp/datastores/setup.ts";
 import { collect } from "../src/libswamp/testing.ts";
+import { resolveSetupConfigExpressions } from "../src/cli/resolve_datastore.ts";
+import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { VERSION } from "../src/infrastructure/runtime/build_info.ts";
 import { SyncTimeoutError } from "../src/domain/datastore/datastore_sync_service.ts";
 import type { Logger } from "@logtape/logtape";
@@ -1352,3 +1354,194 @@ Deno.test("datastoreSetupFilesystem: from a bucket, a namespace's records and co
     );
   });
 });
+
+Deno.test("datastoreSetupExtension: bucket to bucket carries records a namespace set but not yet migrated left outside it, and warns when the namespace holds some too (swamp-club#6581)", async () => {
+  for (const both of [false, true]) {
+    await withTempDir(async (dir) => {
+      const first = createInMemoryRemote({ controlPlane: true });
+      const second = createInMemoryRemote({ controlPlane: true });
+      const one = registerTestDatastoreType(first);
+      const two = registerTestDatastoreType(second);
+      try {
+        const { repoDir, cachePath } = await arrange(dir, first, false);
+        const placed = await runSetup(repoDir, one.typeName, {
+          namespace: undefined,
+        });
+        assertEquals(placed.data.errors, []);
+        // emptied, so only the bucket's root holds records
+        if (!both) {
+          await first.connect(join(dir, "teammate-cache"), {
+            instance: "teammate-2",
+          }).pullChanged({ namespace: NS });
+          await Deno.remove(join(dir, "teammate-cache", TEAMMATE_KEY));
+          await first.connect(join(dir, "teammate-cache"), {
+            instance: "teammate-3",
+          }).pushChanged({ namespace: NS });
+          await Deno.remove(join(cachePath, NS), { recursive: true })
+            .catch(() => {});
+        }
+        const before = [...first.files().keys()].sort();
+        const events = await setupEvents(repoDir, two.typeName, {
+          outgoingCachePath: cachePath,
+          outgoingNamespace: NS,
+        });
+        const last = events.at(-1)!;
+        assert(last.kind === "completed", JSON.stringify(last));
+        assertEquals(last.data.errors, []);
+        assertEquals(
+          [...second.files().keys()].sort(),
+          both ? [TEAMMATE_KEY] : MIGRATED_KEYS,
+        );
+        assertEquals([...first.files().keys()].sort(), before);
+        assertEquals(
+          events.some((e) =>
+            e.kind === "warning" && e.data.code === "records_outside_namespace"
+          ),
+          both,
+        );
+      } finally {
+        one.dispose();
+        two.dispose();
+      }
+    });
+  }
+});
+
+Deno.test("datastoreSetupFilesystem: a checkout without the records of a namespace never migrated is told they stay at the bucket's root (swamp-club#6581)", async () => {
+  await withTempDir(async (dir) => {
+    const remote = createInMemoryRemote({ controlPlane: true });
+    const { typeName, dispose } = registerTestDatastoreType(remote);
+    try {
+      const { repoDir, cachePath } = await arrange(dir, remote, false);
+      await runSetup(repoDir, typeName, { namespace: undefined });
+      await Deno.remove(cachePath, { recursive: true });
+      const events = await collect<DatastoreSetupEvent>(
+        datastoreSetupFilesystem(createLibSwampContext(), setupDeps(repoDir), {
+          datastorePath: join(dir, "fs"),
+          repoDir,
+          skipMigration: false,
+          outgoingCachePath: cachePath,
+          outgoingNamespace: "never-migrated",
+        }),
+      );
+      const last = events.at(-1)!;
+      assert(last.kind === "completed", JSON.stringify(last));
+      const codes = events.flatMap((e) =>
+        e.kind === "warning" ? [e.data.code] : []
+      );
+      assert(codes.includes("records_outside_namespace"), codes.join());
+    } finally {
+      dispose();
+    }
+  });
+});
+
+async function spellNamespaceAsExpression(repoDir: string): Promise<void> {
+  const path = join(repoDir, ".swamp.yaml");
+  const marker = await Deno.readTextFile(path);
+  assertStringIncludes(marker, `namespace: ${NS}`);
+  await Deno.writeTextFile(
+    path,
+    marker.replace(`namespace: ${NS}`, 'namespace: "${{ env.SETUP_TEAM }}"'),
+  );
+}
+
+const setupDeps = (repoDir: string) =>
+  createDatastoreSetupDeps(
+    repoDir,
+    () => Promise.resolve(undefined),
+    resolveSetupConfigExpressions,
+  );
+
+Deno.test("datastoreSetupExtension: a re-run on a namespace expression syncs under the resolved name and keeps the expression (swamp-club#6581)", async () => {
+  await withMockedEnv({ SETUP_TEAM: NS }, async () => {
+    await withTempDir(async (dir) => {
+      const remote = createInMemoryRemote({ controlPlane: true });
+      const { typeName, dispose } = registerTestDatastoreType(remote);
+      try {
+        const repoDir = await onFirstBucket(dir, remote, typeName);
+        await spellNamespaceAsExpression(repoDir);
+        await writeFile(join(repoDir, ".swamp", "data", "new", "b.json"), "{}");
+        const events = await collect<DatastoreSetupEvent>(
+          datastoreSetupExtension(createLibSwampContext(), setupDeps(repoDir), {
+            type: typeName,
+            config: { bucket: "test-bucket" },
+            repoDir,
+            repoId: "repo-4100",
+            skipMigration: false,
+            namespace: "${{ env.SETUP_TEAM }}",
+            namespaceAlreadyBound: true,
+            outgoingCachePath: join(repoDir, ".test-cache"),
+          }),
+        );
+        const last = events.at(-1)!;
+        assert(last.kind === "completed", JSON.stringify(last));
+        assertEquals(last.data.errors, []);
+        assert(remote.files().has(`${NS}/data/new/b.json`));
+        assertEquals(
+          [...remote.files().keys()].filter((key) => !key.startsWith(`${NS}/`)),
+          [],
+        );
+        assertStringIncludes(
+          await Deno.readTextFile(join(repoDir, ".swamp.yaml")),
+          "${{ env.SETUP_TEAM }}",
+        );
+      } finally {
+        dispose();
+      }
+    });
+  });
+});
+
+for (const spelling of ["literal", "expression"]) {
+  Deno.test(`datastoreSetupFilesystem: off a namespaced bucket, records and control plane come down with the namespace as ${spelling} text, and the bucket keeps its copy (swamp-club#6581, swamp-club#6584)`, async () => {
+    await withMockedEnv({ SETUP_TEAM: NS }, async () => {
+      await withTempDir(async (dir) => {
+        const remote = createInMemoryRemote({ controlPlane: true });
+        const { typeName, dispose } = registerTestDatastoreType(remote);
+        try {
+          const repoDir = await onFirstBucket(dir, remote, typeName);
+          if (spelling === "expression") {
+            await spellNamespaceAsExpression(repoDir);
+          }
+          const before = [...remote.files().keys()].sort();
+          const target = join(dir, "fs");
+          const events = await collect<DatastoreSetupEvent>(
+            datastoreSetupFilesystem(
+              createLibSwampContext(),
+              setupDeps(repoDir),
+              {
+                datastorePath: target,
+                repoDir,
+                skipMigration: false,
+                outgoingCachePath: join(repoDir, ".test-cache"),
+              },
+            ),
+          );
+          const last = events.at(-1)!;
+          assert(last.kind === "completed", JSON.stringify(last));
+          assertEquals(last.data.errors, []);
+          assertEquals(
+            await Deno.readTextFile(join(target, "data", "mine", "a.json")),
+            '{"a":1}',
+          );
+          assertEquals(
+            await Deno.readTextFile(
+              join(target, "_control", "waits", "w1.json"),
+            ),
+            "wait",
+          );
+          assertEquals(
+            await Deno.readTextFile(
+              join(repoDir, ".swamp", "_control", "pending-runs", "run-1.json"),
+            ),
+            '{"queued":true}',
+          );
+          assertEquals([...remote.files().keys()].sort(), before);
+        } finally {
+          dispose();
+        }
+      });
+    });
+  });
+}
