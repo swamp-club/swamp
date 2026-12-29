@@ -520,6 +520,32 @@ export function flattenSourceKindDirs(
   return dirs;
 }
 
+/** kind leaves out sources whose only filter excludes it */
+export async function resolveRepoSources(
+  repoDir: string,
+  options?: { quiet?: boolean; kind?: ExtensionKind },
+): Promise<SourceResolutionResult> {
+  const config = await readSwampSources(repoDir);
+  if (!config) return { resolved: [], warnings: [] };
+  const { baseDir, legacyBaseDir, workingTree } = await resolveSourceBaseDirs(
+    repoDir,
+  );
+  const expanded = await expandSourcePaths(
+    config,
+    repoDir,
+    baseDir,
+    legacyBaseDir,
+    workingTree,
+  );
+  const kind = options?.kind;
+  return await resolveSourceExtensionDirs(
+    kind === undefined
+      ? expanded
+      : expanded.filter((s) => s.only === undefined || s.only.includes(kind)),
+    { quiet: options?.quiet },
+  );
+}
+
 /**
  * missing sources are not reported again here; CLI startup already warns about
  * them

@@ -28,6 +28,7 @@ import {
   resolveExtensionKindsForSource,
   resolveMountedSourceDirs,
   resolveMountedSourceRoots,
+  resolveRepoSources,
   resolveSourceExtensionDirs,
   writeSwampSources,
 } from "./swamp_sources_repository.ts";
@@ -1528,4 +1529,25 @@ Deno.test({
       }
     });
   },
+});
+
+Deno.test("resolveRepoSources: kind leaves out a missing source whose only filter excludes it", async () => {
+  const tmpDir = await Deno.makeTempDir({ prefix: "swamp_sources_test_" });
+  try {
+    await writeSwampSources(tmpDir, {
+      sources: [
+        { path: join(tmpDir, "gone-models"), only: ["models"] },
+        { path: join(tmpDir, "gone-any") },
+      ],
+    });
+    const { warnings } = await resolveRepoSources(tmpDir, {
+      quiet: true,
+      kind: "workflows",
+    });
+    assertEquals(warnings, [
+      { sourcePath: join(tmpDir, "gone-any"), reason: "not_found" },
+    ]);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
 });

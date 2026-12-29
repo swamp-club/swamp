@@ -21,6 +21,7 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import {
   findMissingPulledExtensions,
+  findMissingPulledWorkflowFiles,
   findStalePulledExtensions,
   isAbsentFromDisk,
   MISSING_FILES_SAMPLE_SIZE,
@@ -816,5 +817,45 @@ Deno.test("findMissingPulledExtensions: a shared entry's skill under another too
     assertEquals(await missing(), [".claude/skills/foo"]);
   } finally {
     await Deno.remove(repo, { recursive: true });
+  }
+});
+
+Deno.test("findMissingPulledWorkflowFiles: every missing workflow file in any layout, and nothing else", async () => {
+  const repo = await Deno.makeTempDir({ prefix: "swamp_test_" });
+  try {
+    await writeRepoFile(repo, pulled("@a/one", "workflows/here.yaml"));
+    const gone = [
+      ...["a", "b", "c", "d"].map((n) =>
+        pulled("@a/one", `workflows/${n}.yaml`)
+      ),
+      pulled("@a/one", "workflows/nested/e.yml"),
+      "extensions/workflows/gen1.yaml",
+      ".swamp/pulled-extensions/workflows/gen2.yaml",
+    ];
+    const installed = {
+      entries: {
+        "@a/one": {
+          ...entry("1"),
+          files: [
+            ...gone,
+            pulled("@a/one", "workflows/here.yaml"),
+            pulled("@a/one", "models/m.ts"),
+            pulled("@a/one", "workflows/README.md"),
+            pulled("@a/one", "files/workflows/data.yaml"),
+            "../outside/extensions/workflows/x.yaml",
+          ],
+        },
+        "../escape": {
+          ...entry("1"),
+          files: ["extensions/workflows/escape.yaml"],
+        },
+        "@a/no-files": entry("1"),
+      },
+      localOnly: new Set<string>(),
+    };
+
+    assertEquals(await findMissingPulledWorkflowFiles(repo, installed), gone);
+  } finally {
+    await removeTempDir(repo);
   }
 });

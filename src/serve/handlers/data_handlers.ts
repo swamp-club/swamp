@@ -142,6 +142,7 @@ import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { RetentionPolicy } from "../../domain/retention/retention_policy.ts";
 import { runInRootUnitOfWork } from "../../infrastructure/persistence/repo_unit_of_work.ts";
+import { resolveLockfilePath } from "../extension_reload.ts";
 
 export function resolveRunGcInput(
   payload: RunGcPayload | undefined,
@@ -1681,8 +1682,16 @@ export async function handleDataPrune(
     async () => {
       try {
         const libCtx = handlerLibSwampContext(ctx);
+        const workflowSources = {
+          extensionWorkflowRepo: ctx.repoContext.extensionWorkflowRepo,
+          lockfilePath: await resolveLockfilePath(
+            ctx.repoDir,
+            ctx.datastoreResolver,
+          ),
+        };
         const deps = createDataPruneDeps(
           ctx.repoDir,
+          workflowSources,
           ctx.datastoreResolver,
           ctx.repoContext.unifiedDataRepo,
           ctx.repoContext.definitionRepo,

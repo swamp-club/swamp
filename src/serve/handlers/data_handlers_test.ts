@@ -18,7 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { YamlWorkflowRepository } from "../../infrastructure/persistence/yaml_workflow_repository.ts";
-import { assertEquals } from "@std/assert";
+import { ExtensionWorkflowRepository } from "../../infrastructure/persistence/extension_workflow_repository.ts";
+import { assertEquals, assertStringIncludes } from "@std/assert";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { join, SEPARATOR } from "@std/path";
 import {
@@ -288,6 +289,9 @@ async function createSyncFixture(
     repoDir: dir,
     repoContext: {
       definitionRepo,
+      extensionWorkflowRepo: new ExtensionWorkflowRepository(
+        join(dir, "extensions", "workflows"),
+      ),
       unifiedDataRepo: dataRepo,
       dataQueryService: new DataQueryService(catalogStore, dataRepo),
       markDirty,
@@ -481,6 +485,68 @@ Deno.test("handleDataPrune: pushes after prune", async () => {
     assertEquals(JSON.parse(socket.sent[0]).type, "data.prune");
     assertEquals(pushCalls.length, 1);
     assertEquals(pushCalls[0].namespace, "shared");
+  });
+});
+
+Deno.test("handleDataPrune: keeps an extension workflow's reports, and names its file when it cannot be read", async () => {
+  await withTempDir(async (dir) => {
+    const { ctx, dataRepo } = await createSyncFixture(dir);
+    const id = crypto.randomUUID();
+    const type = ModelType.create("workflow");
+    await dataRepo.save(
+      type,
+      id,
+      Data.create({
+        name: "report",
+        contentType: "text/plain",
+        lifetime: "infinite",
+        garbageCollection: 100,
+        tags: { type: "report" },
+        ownerDefinition: { ownerType: "workflow-step", ownerRef: "ext:main" },
+      }),
+      new TextEncoder().encode("hello"),
+    );
+    const workflows = join(dir, "extensions", "workflows");
+    await Deno.mkdir(workflows, { recursive: true });
+    const file = join(workflows, "ext.yaml");
+    const prune = async () => {
+      const socket = createMockSocket();
+      await handleDataPrune(
+        socket,
+        ctx,
+        "req-prune",
+        { dryRun: false },
+        new AbortController(),
+        null,
+      );
+      return JSON.parse(socket.sent[0]);
+    };
+
+    await Deno.writeTextFile(
+      file,
+      `id: ${id}
+name: ext
+version: 1
+jobs:
+  - name: main
+    steps:
+      - name: s
+        task:
+          type: model_method
+          modelIdOrName: sync-model
+          methodName: execute
+`,
+    );
+    const kept = await prune();
+    assertEquals(kept.type, "data.prune");
+    assertEquals(kept.payload.data.modelsReclaimed, 0);
+
+    await Deno.writeTextFile(file, "");
+    const refused = JSON.stringify(await prune());
+    assertStringIncludes(refused, "data_prune_failed");
+    assertStringIncludes(refused, "ext.yaml (empty)");
+    assertEquals(refused.includes(dir), false);
+    assertEquals((await dataRepo.listVersions(type, id, "report")).length, 1);
   });
 });
 

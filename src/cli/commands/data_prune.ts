@@ -40,7 +40,10 @@ import {
   libSwampContextForRepo,
   requireInitializedRepo,
   requireInitializedRepoReadOnly,
+  resolveManagedConfigPaths,
 } from "../repo_context.ts";
+import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
+import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { beginOutcome, holdFromOutcome } from "../committed_output.ts";
 import { runInCoordinatorRoot } from "../coordinator_root.ts";
 import { promptConfirmation } from "../prompt_helpers.ts";
@@ -65,7 +68,7 @@ export const dataPruneCommand = withRemoteOptions(
         "deleted or migrated away. Deletion is irreversible; use --dry-run first.\n\n" +
         "Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes\n" +
         'this command reports (match on "code", not the message):\n\n' +
-        "    definitions_unreadable  A definition or workflow file that may own the data is empty or cannot be read; nothing was deleted",
+        "    definitions_unreadable  A definition or workflow file that may own the data is empty, missing from an installed extension or cannot be read; nothing was deleted",
     )
     .example(
       "Preview orphaned data that would be reclaimed",
@@ -122,8 +125,15 @@ export const dataPruneCommand = withRemoteOptions(
       const ctx = libSwampContextForRepo(repoContext, {
         logger: cliCtx.logger,
       });
+      const marker = await new RepoMarkerRepository().read(
+        RepoPath.create(repoDir),
+      );
       const deps = createDataPruneDeps(
         repoDir,
+        {
+          extensionWorkflowRepo: repoContext.extensionWorkflowRepo,
+          lockfilePath: resolveManagedConfigPaths(repoDir, marker).lockfilePath,
+        },
         datastoreResolver,
         repoContext.unifiedDataRepo,
         repoContext.definitionRepo,

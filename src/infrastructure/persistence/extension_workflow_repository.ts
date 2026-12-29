@@ -33,6 +33,7 @@ import {
   type WorkflowData,
 } from "../../domain/workflows/workflow.ts";
 import { isWorkflowDocument } from "../../domain/workflows/workflow_document.ts";
+import type { UnreadableConfigFile } from "../../domain/unreadable_config_file.ts";
 import { MANIFEST_FILENAMES } from "../../domain/extensions/manifest_cross_kind_discovery.ts";
 import { errorPaths, markErrorPaths, UserError } from "../../domain/errors.ts";
 import {
@@ -90,6 +91,72 @@ function workflowOfFile(
   const workflow = Workflow.fromData(data);
   keepWorkflow(path, text, workflow);
   return workflow;
+}
+
+export interface ExtensionWorkflowDir {
+  readonly dir: string;
+  /** see UnreadableConfigFile.root */
+  readonly root: string;
+}
+
+export interface ExtensionWorkflowOwners {
+  readonly ids: ReadonlySet<string>;
+  readonly unreadable: readonly UnreadableConfigFile[];
+}
+
+/**
+ * every id a workflow file under dirs declares, one shadowed by name included:
+ * its reports are still its own
+ */
+export async function scanExtensionWorkflowOwners(
+  dirs: readonly ExtensionWorkflowDir[],
+): Promise<ExtensionWorkflowOwners> {
+  currentDiagnosticTally().add("extension_workflow_walks");
+  const ids = new Set<string>();
+  const unreadable: UnreadableConfigFile[] = [];
+  for (const { dir, root } of dirs) {
+    try {
+      for await (const path of extensionWorkflowFiles(dir)) {
+        const found = await ownerIn(path);
+        if (found === "empty" || found === "broken") {
+          unreadable.push({ path, root, reason: found });
+        } else if (found !== undefined) {
+          ids.add(found.id);
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+  }
+  return { ids, unreadable };
+}
+
+/** undefined when the file is not a workflow or is gone */
+async function ownerIn(
+  path: string,
+): Promise<{ id: string } | "empty" | "broken" | undefined> {
+  try {
+    const workflow = workflowOfFile(path, await Deno.readTextFile(path));
+    if (workflow === "not-a-workflow") return undefined;
+    return workflow === "empty" ? workflow : { id: workflow.id };
+  } catch (error) {
+    if (isIoError(error)) throw extensionReadError(path, error);
+    if (error instanceof Deno.errors.NotFound && !await isListed(path)) {
+      return undefined;
+    }
+    return "broken";
+  }
+}
+
+/** true for a symlink without a target, which a read reports as not found */
+async function isListed(path: string): Promise<boolean> {
+  try {
+    await Deno.lstat(path);
+    return true;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
 }
 
 /**
