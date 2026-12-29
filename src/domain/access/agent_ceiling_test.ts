@@ -313,12 +313,16 @@ Deno.test("agent held to a second person: an allow depends on every field that e
     condition: `run.${field} == "x"`,
   });
   const pending = { ...DEPLOY, pending: ["run", "other"] };
-  const dependsOn = (...grants: Grant[]) =>
-    service(grants, {
+  const dependsOn = (...grants: Grant[]) => {
+    const s = service(grants, {
       kind: "active",
       ceiling: reading("workflow:*"),
       alsoHeldTo: BOB,
-    }).decide(AGENT, "read", pending)?.dependsOn;
+    });
+    const decided = s.decide(AGENT, "read", pending)?.dependsOn;
+    assertEquals(s.explain(AGENT, "read", pending)[0].dependsOn, decided);
+    return decided;
+  };
   const always = grant("allow", ["read"], "workflow", "*");
   assertEquals(dependsOn(always, forBob(always)), undefined);
   assertEquals(dependsOn(always, forBob(onRun("id"))), ["run", "other"]);

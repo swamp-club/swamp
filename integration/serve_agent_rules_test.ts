@@ -101,7 +101,7 @@ const AGENT_LEFT_UNDEFINED = [
   "src/serve/admin_auth.ts#2",
   // the caller's own admin right, once the ceiling has named the run
   "src/serve/agent/caller_access.ts#1",
-  // the run's own starter, whose agent is set as it opens
+  // the run's own starter, whose agent is set as it opens, and whoever resumed it
   "src/serve/agent/caller_access.ts#2",
   // whoever runs swamp here, with no serve
   "src/serve/agent/local_caller_access.ts#1",

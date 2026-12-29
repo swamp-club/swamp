@@ -165,7 +165,7 @@ function accessPrincipalOf(
     groups: [...access.groups],
     client: access.client,
     delegation: access.delegation,
-    agent: undefined,
+    agent: access.agent,
   };
 }
 

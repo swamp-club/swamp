@@ -838,9 +838,13 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
       const decision = this.decide(principal, action, resource);
       if (decision !== null && isAgentRefusal(decision)) return [decision];
       const explained = this.explain(caller, action, resource);
-      return decision === null
-        ? explained.filter((entry) => entry.adminFallback !== true)
-        : explained;
+      if (decision === null) {
+        return explained.filter((entry) => entry.adminFallback !== true);
+      }
+      if (decision.dependsOn === undefined) return explained;
+      // the deciding entry; someone else the agent is held to can add to it
+      const [first, ...rest] = explained;
+      return [{ ...first, dependsOn: decision.dependsOn }, ...rest];
     }
     const refusal = this.#integrationRefusal(principal, action, resource);
     if (refusal) return [refusal];
