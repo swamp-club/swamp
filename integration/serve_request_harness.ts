@@ -51,6 +51,10 @@ import { PolicySnapshot } from "../src/domain/access/policy_snapshot.ts";
 import type { PolicySnapshotLoader } from "../src/domain/access/policy_snapshot_loader.ts";
 import { createConditionEvaluator } from "../src/domain/access/policy_snapshot_loader.ts";
 import { requireInitializedRepoUnlocked } from "../src/cli/repo_context.ts";
+import {
+  isEnvMocked,
+  withMockedEnv,
+} from "../src/infrastructure/persistence/path_test_helpers.ts";
 import type { RepositoryContext } from "../src/infrastructure/persistence/repository_factory.ts";
 import { ActiveRunRegistry } from "../src/serve/active_run_registry.ts";
 import { modelRegistry } from "../src/domain/models/model.ts";
@@ -93,13 +97,15 @@ export const CALLER: Principal = { kind: "user", id: "caller" };
 
 /**
  * the model type is registered per run (crypto.randomUUID) so deno test
- * --repeats re-exercises it
+ * --repeats re-exercises it; the config dir is the test's own, since a search
+ * resolves every workspace the developer's own registry lists
  */
 export async function withServeRepo(
   fn: (repo: ServeRepo) => Promise<void>,
   options: ServeRepoOptions = {},
 ): Promise<void> {
   const dir = await Deno.makeTempDir({ prefix: "swamp-serve-requests-" });
+  const configDir = await Deno.makeTempDir({ prefix: "swamp-serve-config-" });
   const modelType = ModelType.create(
     `${options.scopedType ? "@" : ""}test/serve-${
       crypto.randomUUID().slice(0, 8)
@@ -122,22 +128,33 @@ export async function withServeRepo(
       join(dir, ".swamp.yaml"),
       "swampVersion: 0.0.0\ninitializedAt: 2026-01-01T00:00:00.000Z\n",
     );
-    const { repoDir, repoContext, datastoreConfig, datastoreResolver } =
-      await requireInitializedRepoUnlocked({ repoDir: dir, outputMode: "log" });
-    await fn({
-      repoDir,
-      repoContext,
-      datastoreConfig,
-      datastoreResolver:
-        datastoreResolver as ConnectionContext["datastoreResolver"],
-      modelType,
+    // a caller that set up its own config dir keeps it
+    const env: Record<string, string> = isEnvMocked("SWAMP_CONFIG_DIR")
+      ? {}
+      : { SWAMP_CONFIG_DIR: configDir };
+    await withMockedEnv(env, async () => {
+      const { repoDir, repoContext, datastoreConfig, datastoreResolver } =
+        await requireInitializedRepoUnlocked({
+          repoDir: dir,
+          outputMode: "log",
+        });
+      await fn({
+        repoDir,
+        repoContext,
+        datastoreConfig,
+        datastoreResolver:
+          datastoreResolver as ConnectionContext["datastoreResolver"],
+        modelType,
+      });
     });
   } finally {
     modelRegistry.invalidateType(modelType);
     if (Deno.build.os === "windows") {
       await Deno.remove(dir, { recursive: true }).catch(() => {});
+      await Deno.remove(configDir, { recursive: true }).catch(() => {});
     } else {
       await Deno.remove(dir, { recursive: true });
+      await Deno.remove(configDir, { recursive: true });
     }
   }
 }

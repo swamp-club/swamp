@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { createPromotionServer } from "../src/cli/promotion_server.ts";
@@ -90,9 +91,14 @@ async function withPromotionServer(
     ctx.controlPlaneStore = new FileSystemControlPlaneStore(
       join(repo.repoDir, ".swamp"),
     );
-    const { upgrades, server, address } = portZero((socket) =>
-      handleConnection(socket, ctx, null)
-    );
+    // a socket's events run outside the test's async context, and so would read
+    // the developer's own config dir
+    const inTest = AsyncLocalStorage.snapshot();
+    const { upgrades, server, address } = portZero((socket) => {
+      handleConnection(socket, ctx, null);
+      const onMessage = socket.onmessage!;
+      socket.onmessage = (event) => inTest(() => onMessage.call(socket, event));
+    });
     const promotion = createPromotionServer(
       new PromotionSession({
         server: address,

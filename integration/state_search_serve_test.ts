@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import { join } from "@std/path";
 import { z } from "zod";
 import { modelSearchAction } from "../src/cli/commands/model_search.ts";
 import { requireInitializedRepoUnlocked } from "../src/cli/repo_context.ts";
@@ -147,6 +148,12 @@ interface World {
  * whose only lifecycle declares secret/sealed, one recorded in secret
  */
 async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
+  // a search resolves every workspace in the registry, so never the developer's own
+  const configDir = join("/nonexistent", crypto.randomUUID());
+  await withMockedEnv({ SWAMP_CONFIG_DIR: configDir }, () => withWorldIn(fn));
+}
+
+async function withWorldIn(fn: (w: World) => Promise<void>): Promise<void> {
   const repoDir = await Deno.realPath(
     await Deno.makeTempDir({ prefix: "swamp_state_search_serve_" }),
   );

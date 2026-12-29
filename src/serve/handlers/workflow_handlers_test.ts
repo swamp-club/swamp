@@ -46,7 +46,7 @@ import {
   handleWorkflowHistoryLogs,
   handleWorkflowRunSearch,
   handleWorkflowRunSummary,
-  handleWorkflowSearch,
+  handleWorkflowSearch as searchWithRealConfig,
   handleWorkflowTriggerGet,
   handleWorkflowTriggerSet,
   handleWorkflowValidate,
@@ -68,6 +68,7 @@ import { Step } from "../../domain/workflows/step.ts";
 import { StepTask } from "../../domain/workflows/step_task.ts";
 import { WorkflowRun } from "../../domain/workflows/workflow_run.ts";
 import { cancelAndSettle } from "../../domain/workflows/abort_settlement.ts";
+import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
 import { nestedChain } from "../../domain/workflows/nested_run_test_helpers.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { YamlWorkflowRunRepository } from "../../infrastructure/persistence/yaml_workflow_run_repository.ts";
@@ -116,6 +117,15 @@ import { toRunData } from "../../libswamp/workflows/run.ts";
 import { serializeEvent } from "../serializer.ts";
 import { RunSensitiveValues } from "../../domain/secrets/run_sensitive_values.ts";
 import { SecretBagRegistry } from "../../domain/vaults/secret_bag_registry.ts";
+
+// a search resolves every workspace in the registry, so never the developer's own
+const handleWorkflowSearch = (
+  ...args: Parameters<typeof searchWithRealConfig>
+) =>
+  withMockedEnv(
+    { SWAMP_CONFIG_DIR: join("/nonexistent", crypto.randomUUID()) },
+    () => searchWithRealConfig(...args),
+  );
 
 function makeWorkflowRepo(
   workflows: Map<string, Workflow>,

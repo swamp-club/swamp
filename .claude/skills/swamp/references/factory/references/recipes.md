@@ -156,11 +156,13 @@ so a question for a person alone is refused.
 | checking        | open everything; `advance` the request to make its subject (`digest` = the file's SHA-256); verify | the subject's findings and evidence clean |
 | deciding        | ask decider-rules `review` from fields and findings, never caller inputs                           | `review` is `not_needed` or `needed`      |
 | approving       | none: a person runs an answer workflow that overrides and moves the item                           | `review` is `approved` or `rejected`      |
-| needs_attention | none: a person fixes the request, sets the new digest and resumes to `checking`                    | —                                         |
+| needs_attention | none: a person fixes the request and resends it, which resumes to `checking`                       | —                                         |
 | done, rejected  | —                                                                                                  | —                                         |
 
 - People answer through `override`, with an `overrideWhen` on
-  `actor.initiatedBy`, so they must be signed in to serve.
+  `actor.initiatedBy`, so they must be signed in to serve. Also allow only the
+  first answer, with `(current == "needed" || current == outcome)`: two people
+  can answer at once.
 - A decider routes work; it never approves for a person.
 - Every workflow of this recipe, tested end to end, is in
   [example-change-review.md](example-change-review.md).
