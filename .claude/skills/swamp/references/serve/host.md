@@ -47,13 +47,13 @@ With no `root:`, the host makes an ordinary workspace named `host-root` on its
 first start and uses it as the root. State lives in `<data dir>/host/`; one host
 runs per state folder.
 
-`root:` is being removed. With `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`,
-`swamp serve host` and `swamp serve host daemon enable` refuse a file that sets
-it, and `host-root` is the only root. Follow the refusal's numbered steps in
-order: import the repo, delete `root:`, start the host, set `auth.mode` in
-`host-root`'s `.swamp/serve.yaml` to what the old root's set and restart, then
-`swamp serve workspace resume <name> --server <address>` and point clients at
-`<address>/w/<name>`.
+`root:` names a repo of your own to serve at `<address>` instead. It keeps
+working, but a host that sets it can't take attached repos: `swamp serve` run to
+attach (below) is refused and registers nothing. Follow the refusal's numbered
+steps in order: import the repo, delete `root:`, start or restart the host, set
+`auth.mode` in `host-root`'s `.swamp/serve.yaml` to what the old root's set and
+restart, then `swamp serve workspace resume <name> --server <address>` and point
+clients at `<address>/w/<name>`.
 
 - `host-root` starts in auth mode `none` and now controls the host, so skipping
   the auth step leaves anyone on the machine able to manage it; behind a proxy
@@ -61,13 +61,18 @@ order: import the repo, delete `root:`, start the host, set `auth.mode` in
 - Resume is a request to the running host, so it comes after the host starts.
 - A client still set to the bare address reaches `host-root`, not the repo.
 
-A gated `daemon enable` writes the variable into the service's environment,
-which keeps it until `enable` runs again without it.
+`swamp serve host status` shows whether a host runs, who started it and each
+workspace's state. `swamp serve host stop` drains and stops it; for a host a
+service runs, use `swamp serve host daemon disable`, with `--user` if it was
+enabled with `--user`. A host started before an update keeps no record until it
+is restarted: `status` can't see it, and `stop` exits non-zero saying how to
+stop it by hand.
 
-With the same variable set, `swamp serve` in a repo serves it through the
-running host instead of on its own port: it registers the repo as a workspace
-(as `swamp workspace import` would), prints `<address>/w/<name>` once ready and
-follows the workspace's log until Ctrl-C, which stops the workspace.
+With `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, `swamp serve` in a repo serves it
+through the running host instead of on its own port: it registers the repo as a
+workspace (as `swamp workspace import` would), prints `<address>/w/<name>` once
+ready and follows the workspace's log until Ctrl-C, which stops the workspace.
+No `swamp serve host` command reads the variable.
 
 - With no host running, `swamp serve` starts one in the background and keeps it
   running after Ctrl-C, until you run `swamp serve host stop`. Its output goes

@@ -118,14 +118,12 @@ async function withFixture(fn: (f: Fixture) => Promise<void>): Promise<void> {
 function resolveWith(
   f: Fixture,
   creator: RootWorkspaceCreator = creatorFor(f),
-  hostRootOnly = false,
 ) {
   return resolveRootWorkspace({
     stateDir: f.stateDir,
     store: { registry: f.registry },
     location: () => Promise.resolve(f.location),
     creator,
-    hostRootOnly,
   });
 }
 
@@ -490,23 +488,17 @@ const ROOT_KEY_REFUSALS: ReadonlyArray<{
   },
 ];
 
-Deno.test("resolveRootWorkspace: every refusal offers root: only while a named root is allowed", async () => {
+Deno.test("resolveRootWorkspace: every refusal offers root: as a remedy", async () => {
   for (const { name, says, arrange } of ROOT_KEY_REFUSALS) {
-    for (const hostRootOnly of [false, true]) {
-      await withFixture(async (f) => {
-        const creator = await arrange(f);
-        const error = await assertRejects(
-          () => resolveWith(f, creator ?? creatorFor(f), hostRootOnly),
-          UserError,
-        );
-        assertStringIncludes(error.message, says, name);
-        assertEquals(
-          error.message.includes("set root:"),
-          !hostRootOnly,
-          `${name}, hostRootOnly ${hostRootOnly}: ${error.message}`,
-        );
-      });
-    }
+    await withFixture(async (f) => {
+      const creator = await arrange(f);
+      const error = await assertRejects(
+        () => resolveWith(f, creator ?? creatorFor(f)),
+        UserError,
+      );
+      assertStringIncludes(error.message, says, name);
+      assertStringIncludes(error.message, "set root:", name);
+    });
   }
 });
 

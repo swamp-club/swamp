@@ -84,6 +84,8 @@ import {
   hostApiKeySource,
 } from "../../serve/host/detached_host_env.ts";
 import { isPidOneOnLinux } from "../../infrastructure/process/init_process.ts";
+import { refuseRootKeyIn } from "../../serve/host/root_key_refusal.ts";
+import { hostWorkspaceStore } from "../../serve/host/workspace_registration.ts";
 import { executableReplacedOf } from "../../infrastructure/runtime/process_ancestry.ts";
 import { isTelemetryDisabled } from "../telemetry_integration.ts";
 import { readHostStatusRecord } from "../../serve/host/host_status.ts";
@@ -274,6 +276,13 @@ export function createAttachDeps(options: {
     version: VERSION,
     readHostRecord,
     probeHostLock,
+    refuseHostRoot: () => {
+      const dirs = {
+        configDir: options.configDir,
+        dataDir: options.swampHome,
+      };
+      return refuseRootKeyIn(hostLayout(dirs), hostWorkspaceStore(dirs));
+    },
     pidOne: isPidOneOnLinux({ os: Deno.build.os, pid: Deno.pid }),
     bareApiKey: keySource.kind === "bare-key",
     checkHostKeyFile: () => {

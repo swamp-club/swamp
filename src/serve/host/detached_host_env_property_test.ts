@@ -21,7 +21,6 @@ import { assert, assertEquals } from "@std/assert";
 import { isAbsolute, resolve } from "@std/path";
 import fc from "fast-check";
 import { HOST_STARTED_BY_VARIABLE } from "../../domain/serve/host_record.ts";
-import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
 import { detachedHostEnv } from "./detached_host_env.ts";
 
 const ALLOWED = new Set([
@@ -60,7 +59,6 @@ const ALLOWED = new Set([
   "SWAMP_SIGNIN_TOKEN",
   "SWAMP_HOME",
   "SWAMP_CONFIG_DIR",
-  SERVE_VIA_HOST_GATE_VARIABLE,
   HOST_STARTED_BY_VARIABLE,
   // emitted from the shell's key file, resolved, never copied
   "SWAMP_API_KEY_FILE",

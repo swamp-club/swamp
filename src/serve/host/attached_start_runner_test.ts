@@ -93,6 +93,8 @@ class World {
   clock = Date.parse("2026-12-01T10:00:00.000Z");
   host: HostRecordView = liveHost();
   hostLockHeld = false;
+  /** what the read of host.yaml refuses with; null when it sets no root: */
+  hostRootRefusal: Error | null = null;
   rootFolder: string | null = null;
   record: HostedWorkspaceRead = { kind: "absent" };
   status: ObservedWorkspace | null | undefined = null;
@@ -166,6 +168,10 @@ class World {
       version: this.version,
       readHostRecord: () => Promise.resolve(this.host),
       probeHostLock: () => Promise.resolve(this.hostLockHeld),
+      refuseHostRoot: () =>
+        this.hostRootRefusal === null
+          ? Promise.resolve()
+          : Promise.reject(this.hostRootRefusal),
       pidOne: this.pidOne,
       bareApiKey: this.bareApiKey,
       checkHostKeyFile: () => {
@@ -466,10 +472,13 @@ Deno.test("runAttachedStart: Ctrl-C while the host starts leaves it running and 
   assertEquals(world.released, 0);
 });
 
-Deno.test("runAttachedStart: a host without attached-start is refused as old, naming how to stop it", async () => {
+Deno.test("runAttachedStart: a host without attached-start is refused, naming both causes and how to stop it", async () => {
   const world = new World();
   world.host = liveHost({ caps: [] });
   const error = await assertRejects(() => run(world), UserError);
+  assertStringIncludes(error.message, "it runs an older swamp");
+  assertStringIncludes(error.message, "started while host.yaml set root:");
+  assertStringIncludes(error.message, "daemon disable, adding --user");
   assertStringIncludes(error.message, "swamp serve host stop");
   assertEquals(world.imports, 0);
 });
@@ -485,6 +494,12 @@ Deno.test("runAttachedStart: a held host lock with no record is waited on for 2 
     }
   }, UserError);
   assertStringIncludes(error.message, "writes no host record");
+  assertStringIncludes(error.message, "runs an older swamp");
+  assertStringIncludes(
+    error.message,
+    "daemon enable again instead, adding --user",
+  );
+  assert(!error.message.includes("SWAMP_EXPERIMENTAL"), error.message);
   assertEquals(kinds(events), ["waiting-host"]);
 });
 
@@ -1104,4 +1119,51 @@ Deno.test("runAttachedStart: an approval the workspace waits on is told once per
     { kind: "approval", name: "edge-dns", ...approval("CODE-2") },
   ]);
   assertEquals(kinds(events).includes("ready"), true);
+});
+
+Deno.test("runAttachedStart: a host.yaml that sets root: is refused before a host is started, stopped or registered with", async () => {
+  const refusal = new UserError("host.yaml sets root:");
+  const noHost = new World();
+  noHost.host = { kind: "absent" };
+  const rootHost = new World();
+  rootHost.host = liveHost({ caps: [] });
+  const startingRootHost = new World();
+  startingRootHost.host = liveHost({ caps: [], state: "starting" });
+  const olderIdleHost = upgradeWorld();
+  const hostRootFolder = new World();
+  hostRootFolder.rootFolder = FOLDER;
+  for (
+    const world of [
+      noHost,
+      rootHost,
+      startingRootHost,
+      olderIdleHost,
+      hostRootFolder,
+    ]
+  ) {
+    world.hostRootRefusal = refusal;
+    assertEquals(await assertRejects(() => run(world)), refusal);
+    assertEquals(world.launches, 0);
+    assertEquals(world.stopRequests, []);
+    assertEquals(world.imports, 0);
+  }
+});
+
+Deno.test("runAttachedStart: a detached start that finds a host with root: is refused for it", async () => {
+  const world = new World();
+  world.host = { kind: "absent" };
+  const refusal = new UserError("host.yaml sets root:");
+  world.launch = (w) => {
+    w.hostRootRefusal = refusal;
+    return { kind: "refuse", why: "old", detail: "1.0.0" };
+  };
+  assertEquals(await assertRejects(() => run(world)), refusal);
+  assertEquals(world.imports, 0);
+});
+
+Deno.test("runAttachedStart: a running host that takes attached repos is attached to whatever host.yaml says by now", async () => {
+  const world = new World();
+  world.hostRootRefusal = new UserError("host.yaml sets root:");
+  hostThatStartsThenCtrlC(world);
+  assert(kinds(await run(world)).includes("ready"));
 });

@@ -17,7 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import {
+  defaultHostStopDeps,
+  runServeHostStop,
+} from "../src/cli/commands/serve_host_stop.ts";
 import { join } from "@std/path";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { UserError } from "../src/domain/errors.ts";
@@ -118,7 +122,6 @@ async function withDirs(
 function startHost(
   dirs: { configDir: string; dataDir: string; stateDir: string },
   lockRetry?: ServeHostOptions["lockRetry"],
-  serveViaHost = true,
 ): Promise<ServeHost> {
   return startServeHost({
     config: HostConfig.fromValue(
@@ -129,7 +132,6 @@ function startHost(
     childEnv: { PATH: "/usr/bin" },
     workspaceStore: hostWorkspaceStore(dirs),
     configuredParent: hostConfiguredParent(dirs.configDir),
-    serveViaHost,
     ...(lockRetry !== undefined ? { lockRetry } : {}),
   });
 }
@@ -165,22 +167,29 @@ Deno.test("host lock: a lock held past the retry window is refused as host_state
   });
 });
 
-Deno.test("host lock: without the serve-via-host gate a held lock is refused at the first try", async () => {
+Deno.test("host lock: swamp serve host stop reports a host that holds the lock without a record, and none once it is gone", async () => {
   await withDirs(async (dirs) => {
-    await using check = checker(dirs.stateDir);
-    await check.lock();
-    let waits = 0;
+    const deps = {
+      ...defaultHostStopDeps(dirs.stateDir),
+      sleep: () => Promise.resolve(),
+    };
+    assertEquals(
+      (await runServeHostStop(dirs.stateDir, 1, deps)).outcome,
+      "not-running",
+    );
+    await using older = checker(dirs.stateDir);
+    await older.lock();
+    let now = 0;
     const error = await assertRejects(
       () =>
-        startHost(dirs, {
-          sleep: () => {
-            waits++;
-            return Promise.resolve();
-          },
-        }, false),
+        runServeHostStop(dirs.stateDir, 1, { ...deps, now: () => now += 500 }),
       UserError,
     );
-    assertEquals((error as UserError).code, "host_state_locked");
-    assertEquals(waits, 0);
+    assertStringIncludes(error.message, "keeps no record");
+    await older.release();
+    assertEquals(
+      (await runServeHostStop(dirs.stateDir, 1, deps)).outcome,
+      "not-running",
+    );
   });
 });

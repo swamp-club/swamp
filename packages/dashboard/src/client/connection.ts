@@ -45,7 +45,7 @@ export interface AuthInfo {
   exchange?: true;
   /** a serve host's root, which answers `workspace.list` */
   hostRoot?: true;
-  /** a gated serve host's root, whose root page is the host console */
+  /** a console root, whose root page is the host console */
   console?: true;
 }
 

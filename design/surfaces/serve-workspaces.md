@@ -174,15 +174,14 @@ kernel lock the terminal that started a workspace holds; the host stops an
 attached workspace once it can take that lock. `<name>.env.json` holds that
 terminal's environment for the workspace. `logs/host.log` holds the host's log.
 
-Built ahead of the attach, which nothing calls yet, and kept only by a host
-started with `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`: `host.record.json`, written
+The host also keeps `host.record.json`, written
 as soon as the host holds `.host-lock` and kept current through `starting`,
-`listening`, `stopping` and `stopped`, gives its pid, version, capabilities,
-address and state, and `logs/workspaces/<name>.log` holds each workspace's
-log, rolled at 10 MiB ([serve via a host](./serve-via-host.md#logs)).
-`stop-requested` asks the host to drain and exit, which a gated
-`swamp serve host stop` writes; the host takes it at its next rescan and
-removes one left from an earlier host before it writes its record.
+`listening`, `stopping` and `stopped`, which gives its pid, version,
+capabilities, address and state, and `logs/workspaces/<name>.log` holds each
+workspace's log, rolled at 10 MiB ([serve via a
+host](./serve-via-host.md#logs)). `stop-requested` asks the host to drain and
+exit, which `swamp serve host stop` writes; the host takes it at its next rescan
+and removes one left from an earlier host before it writes its record.
 
 The host holds the listener and its TLS certificate. A request whose path
 starts with `/w/<name>/` goes to that workspace's serve with the prefix
@@ -302,64 +301,61 @@ host's; one longer than 8192 characters is cut. Records a run logs under its own
 method or workflow stay out, as they do from plain serve's log. With OTel log
 export on, a child exports its records itself and the host does not export them
 again. A workspace's child also prints a `status: "repo"` line, saying how its
-repo is set up, once it is ready and after a reload that changes it; a gated
-host keeps it for the console
-([How the repo is set up](./host-console.md#how-the-repo-is-set-up)) and any
-other drops it. The root alone is also given
-the state folder and the host's address, as the hidden
-`--host-workspaces-dir` and `--host-address`, which make it the serve that
-takes the [lifecycle requests](#lifecycle). A host started with
-`SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1` also gives its root the hidden
-`--host-console`, which makes its page the [host console](./host-console.md).
-A workspace is also given the
-root's address, as the hidden `--root-address`, which [Sign-in](#sign-in) uses;
-a host with no root gives none. When the host's listener is plain HTTP, the
-workspace is given that too, as the hidden `--root-listener`. The child inherits
-the host's environment, as plain serve inherits its operator's, so models and
-workers see what they would under plain serve. `SWAMP_REPO_DIR` and `SWAMP_DATASTORE` are dropped, since they would
-point every workspace at one repo or datastore, and `SWAMP_HOME` and
-`SWAMP_CONFIG_DIR` are pinned (`src/serve/host/child_env.ts`).
-A workspace adds to or overrides that environment with `.swamp/serve.env` in
-its own repo (`src/serve/host/workspace_env.ts`): blank lines, `#` comments
-and `NAME=value`, optionally after `export`, with quotes around a whole value
-stripped and nothing expanded. The host reads it at startup and at every
-rescan and lays it over the inherited environment when it spawns that
-workspace's serve, so workers get it through the workspace's own
-`dispatch-env-allow` as they get anything else. A relative path in it resolves
-against the workspace's repo, where the child runs, not where the host
-started. It cannot set a name the host drops, pins or blanks, nor a serve
-setting, which belongs in the workspace's `serve.yaml`. The host keeps the
-workspace stopped, naming the line or the cause in its status but never a
-value, while the file is malformed, larger than 64 KiB, a link, outside the
-repo by its real path, or readable by others (the check `swamp` applies to a
-vault key file). Once a workspace's serve is known, the host acts on a changed
-file only when two rescans in a row read it the same way, so an editor's save
-caught half-written neither stops it nor drops its values; a running workspace
-is then stopped when its file turns bad. On Windows a passed permission check is
-kept for up to a minute while the file's modification time and size hold, since
-each check runs `icacls`. A file created outside the user's profile inherits
-read access for every local user there and is refused until its inheritance is
-removed; the refusal names the `icacls` command. A change to a good file reaches the workspace's next start; a
-live serve is not restarted, so a suspend and resume applies it now. The root
-ignores the file and warns at startup: it is the operator's own serve and runs
-with the host's environment. The file is in the repo because it holds the
-team's own credentials, which go with the workspace and are deleted with it;
-swamp's managed `.gitignore` section ignores `.swamp/`, and a repo that turned
-that section off must ignore the file itself. The OAuth client
-secret is the operator's and must not reach a team, so a folder holding it
-keeps the workspace stopped.
-No serve setting is passed: an environment variable outranks each
+repo is set up, once it is ready and after a reload that changes it; a host with
+a console root keeps it ([How the repo is set
+up](./host-console.md#how-the-repo-is-set-up)) and any other drops it. The root
+alone is also given the state folder and the host's address, as the hidden
+`--host-workspaces-dir` and `--host-address`, which make it the serve that takes
+the [lifecycle requests](#lifecycle). A host with no `root:` in `host.yaml` also
+gives its root the hidden `--host-console`, which makes its page the [host
+console](./host-console.md). A workspace is also given the root's address, as
+the hidden `--root-address`, which [Sign-in](#sign-in) uses; a host with no root
+gives none. When the host's listener is plain HTTP, the workspace is given that
+too, as the hidden `--root-listener`. The child inherits the host's environment,
+as plain serve inherits its operator's, so models and workers see what they
+would under plain serve. `SWAMP_REPO_DIR` and `SWAMP_DATASTORE` are dropped,
+since they would point every workspace at one repo or datastore, and
+`SWAMP_HOME` and `SWAMP_CONFIG_DIR` are pinned (`src/serve/host/child_env.ts`).
+A workspace adds to or overrides that environment with `.swamp/serve.env` in its
+own repo (`src/serve/host/workspace_env.ts`): blank lines, `#` comments and
+`NAME=value`, optionally after `export`, with quotes around a whole value
+stripped and nothing expanded. The host reads it at startup and at every rescan
+and lays it over the inherited environment when it spawns that workspace's
+serve, so workers get it through the workspace's own `dispatch-env-allow` as
+they get anything else. A relative path in it resolves against the workspace's
+repo, where the child runs, not where the host started. It cannot set a name the
+host drops, pins or blanks, nor a serve setting, which belongs in the
+workspace's `serve.yaml`. The host keeps the workspace stopped, naming the line
+or the cause in its status but never a value, while the file is malformed,
+larger than 64 KiB, a link, outside the repo by its real path, or readable by
+others (the check `swamp` applies to a vault key file). Once a workspace's serve
+is known, the host acts on a changed file only when two rescans in a row read it
+the same way, so an editor's save caught half-written neither stops it nor drops
+its values; a running workspace is then stopped when its file turns bad. On
+Windows a passed permission check is kept for up to a minute while the file's
+modification time and size hold, since each check runs `icacls`. A file created
+outside the user's profile inherits read access for every local user there and
+is refused until its inheritance is removed; the refusal names the `icacls`
+command. A change to a good file reaches the workspace's next start; a live
+serve is not restarted, so a suspend and resume applies it now. The root ignores
+the file and warns at startup: it is the operator's own serve and runs with the
+host's environment. The file is in the repo because it holds the team's own
+credentials, which go with the workspace and are deleted with it; swamp's
+managed `.gitignore` section ignores `.swamp/`, and a repo that turned that
+section off must ignore the file itself. The OAuth client secret is the
+operator's and must not reach a team, so a folder holding it keeps the workspace
+stopped. No serve setting is passed: an environment variable outranks each
 workspace's `serve.yaml`, so one would set grants, addresses and policy (the
 explicit-grant rules, the dispatch allow-list, run limits) for every workspace,
-unseen by its team. Every name in `SERVE_ENV_MAP`
-(`src/serve/serve_env_map.ts`) is held back, and the OAuth client secret with
-it, except `SWAMP_CA_CERT`, the operator's outbound trust. The host warns at
-startup for each one it holds back. `SWAMP_SERVE_CERT_FILE` and `SWAMP_SERVE_KEY_FILE` are set empty, which
-outranks a `tls:` block in the repo's `serve.yaml`: the host terminates TLS and
-polls `/ready` over plain loopback HTTP. Planned: a workspace a gated
-`swamp serve` attached gets its owner's environment from a file in the state
-folder in place of the host's, through the same rules and under its
-`.swamp/serve.env` ([serve via a host](./serve-via-host.md#environment)).
+unseen by its team. Every name in `SERVE_ENV_MAP` (`src/serve/serve_env_map.ts`)
+is held back, and the OAuth client secret with it, except `SWAMP_CA_CERT`, the
+operator's outbound trust. The host warns at startup for each one it holds back.
+`SWAMP_SERVE_CERT_FILE` and `SWAMP_SERVE_KEY_FILE` are set empty, which outranks
+a `tls:` block in the repo's `serve.yaml`: the host terminates TLS and polls
+`/ready` over plain loopback HTTP. Planned: a workspace a gated `swamp serve`
+attached gets its owner's environment from a file in the state folder in place
+of the host's, through the same rules and under its `.swamp/serve.env` ([serve
+via a host](./serve-via-host.md#environment)).
 
 The host is one trust domain, as plain serve is: whoever starts it is trusted
 by every workspace, as plain serve's operator is trusted by its repo. Every
@@ -385,8 +381,7 @@ caller. A child reports its auth mode as `authMode` on its `--json` listening
 line. A refused child is stopped as a requested stop, never restarted, and
 answers 503 with state `refused` until the host restarts or its folder is
 removed and added again. The root workspace is no exception, and its refusal
-names its `.swamp/serve.yaml` to set an auth mode in, or, with the gate
-`SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1` off, says to set `root:`.
+names its `.swamp/serve.yaml` to set an auth mode in, or says to set `root:`.
 
 A host with no `root:` on loopback runs its root workspace `host-root` with
 serve's default auth, which is `none` today. Until an auth mode is set in that
@@ -417,7 +412,7 @@ does not start when the entry's folder is gone or holds another repo, when
 `host-root` is registered with no record of its own, or when a folder is
 already where a new one would go, as `swamp workspace remove` leaves one. Each
 refusal names the folder and what to do: put it back, import it with
-`--name host-root`, move it aside, or, with the gate off, set `root:`. A record
+`--name host-root`, move it aside, or set `root:`. A record
 whose entry was removed, with its folder gone or moved aside, gets a new root
 workspace, and the host names any earlier folder it leaves on disk. Its auth is
 plain serve's: the host writes none, and the root reads its own `serve.yaml`
@@ -429,14 +424,11 @@ the root workspace's name and folder when it creates and when it starts it,
 and `--json` adds a `root_workspace` event and a `rootWorkspace` field on
 `listening`.
 
-Planned for removal: `host.yaml` still takes `root:`, naming a repo to be the
-root in place of `host-root`; that repo keeps its address, and refusals above
-that name `root:` apply until it goes. With
-`SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, `swamp serve host` and
-`swamp serve host daemon enable` already refuse a file that sets it, naming the `swamp workspace import` and resume commands and the
-repo's address at `/w/<name>`, and `host-root` is the only root.
-[Serve via a host](./serve-via-host.md#the-root) removes it: every user repo
-becomes a workspace at `/w/<name>`.
+`host.yaml` also takes `root:`, naming a repo to be the root in place of
+`host-root`, at `/` with its own dashboard. Such a host takes no attached repo:
+a gated `swamp serve` is refused with the `swamp workspace import` and resume
+commands and the repo's address at `/w/<name>`
+([Serve via a host](./serve-via-host.md#the-root)).
 
 **The registry is the list.** A workspace of the host is an entry in the
 workspace registry of the user the host runs as, `<config dir>/workspaces.json`
@@ -646,7 +638,7 @@ the field that is wrong:
 | `listen.host`                        | `127.0.0.1`                   | Off loopback needs TLS, as for serve                                                     |
 | `listen.port`                        | `443` with TLS, `8080` without |                                                                                          |
 | `listen.cert-file`, `listen.key-file` | none                          | Given together; relative to the config dir                                               |
-| `root`                               | the root workspace `host-root` | Planned for removal ([serve via a host](./serve-via-host.md#the-root)); refused with `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`. The root workspace's repo; relative to the config dir, never inside the state folder nor containing it; a folder without `.swamp.yaml` is refused at startup. Unset, the host makes and uses its root workspace (see The root workspace), held to the same rules |
+| `root`                               | the root workspace `host-root` | The repo served at `/` in place of `host-root`; a host that sets it takes no attached repo ([serve via a host](./serve-via-host.md#the-root)); relative to the config dir, never inside the state folder nor containing it; a folder without `.swamp.yaml` is refused at startup. Unset, the host makes and uses its root workspace (see The root workspace), held to the same rules |
 | `trust-proxy`                        | `false`                       | The host is behind a proxy, whose forwarding headers it passes on                        |
 | `trusted-proxy-hops`                 | `1`                           | With `trust-proxy`, how many proxies in front append to `X-Forwarded-For`; refused above 1 without it |
 | `allow-unauthenticated-behind-proxy` | `false`                       | Admits a child in auth mode `none` behind a proxy; only on a loopback listener with `trust-proxy` or a public `address` |
@@ -1405,7 +1397,7 @@ or not (`packages/dashboard/src/client/host_workspace_list.ts`,
 host's root or workspace, shows the switcher disabled with its one workspace,
 named by its registered workspace name or else `default`, and a note to run
 `swamp serve host` to serve several.
-With `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, the root page is the host console
+On a host with no `root:` in `host.yaml`, the root page is the host console
 instead, and the switcher's root entry, named "All workspaces" once the root's
 `/auth/info` says `console: true`, opens it ([Host console](./host-console.md)).
 On the console the switcher shows the console's own list and reads none itself.

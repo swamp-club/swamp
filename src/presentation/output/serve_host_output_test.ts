@@ -174,18 +174,20 @@ Deno.test("renderHostStop: each outcome in log and json", () => {
     }, "log")
   );
   assertStringIncludes(stopped, "Stopped: host 4242 (stop)");
-  assertStringIncludes(stopped, "swamp serve host daemon disable");
+  assertStringIncludes(
+    stopped,
+    "swamp serve host daemon disable, adding --user",
+  );
 
   const notRunning = captured(() =>
     renderHostStop({
       outcome: "not-running",
       host: "stale",
       stateDir: "/s",
-      hostWithoutRecordPossible: true,
     }, "log")
   );
   assertStringIncludes(notRunning, "No host is running");
-  assertStringIncludes(notRunning, "Ctrl-C or SIGTERM");
+  assertStringIncludes(notRunning, "nothing to stop");
 
   const exited = captured(() =>
     renderHostStop({ outcome: "exited", pid: 7, stateDir: "/s" }, "log")

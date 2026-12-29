@@ -53,7 +53,10 @@ function found(
 }
 
 /** answers each read with the next record, repeating the last */
-function fakeDeps(reads: HostStatusRecord[]): HostStopDeps & {
+function fakeDeps(
+  reads: HostStatusRecord[],
+  lockHeld: () => boolean = () => false,
+): HostStopDeps & {
   requests: number;
   sleeps: number;
 } {
@@ -67,6 +70,7 @@ function fakeDeps(reads: HostStatusRecord[]): HostStopDeps & {
       deps.requests++;
       return Promise.resolve();
     },
+    hostLockHeld: () => Promise.resolve(lockHeld()),
     sleep: (ms: number) => {
       deps.sleeps++;
       clock += ms;
@@ -111,6 +115,62 @@ Deno.test("runServeHostStop: no record, a stopped one or a stale one writes no r
   }
 });
 
+Deno.test("runServeHostStop: a held lock with no live record is refused after 2 s, never reported as not running", async () => {
+  for (
+    const read of [
+      { kind: "absent" },
+      found(LISTENING.stopped("stop").fields, "stopped"),
+      found(LISTENING.fields, "stale"),
+    ] as const
+  ) {
+    const deps = fakeDeps([read], () => true);
+    const error = await assertRejects(
+      () => runServeHostStop("/s", 120, deps),
+      UserError,
+    );
+    assertStringIncludes(error.message, "A host holds /s");
+    assertStringIncludes(error.message, "SIGTERM");
+    assertEquals(deps.requests, 0);
+    assertEquals(deps.sleeps, 8);
+  }
+});
+
+Deno.test("runServeHostStop: a host whose record appears while its lock is held is stopped", async () => {
+  const deps = fakeDeps([
+    { kind: "absent" },
+    found(LISTENING.fields, "live"),
+    found(LISTENING.stopped("stop").fields, "stopped"),
+  ], () => true);
+  const result = await runServeHostStop("/s", 120, deps);
+  assertEquals(result.outcome, "stopped");
+  assertEquals(deps.requests, 1);
+});
+
+Deno.test("runServeHostStop: a host that lets go of its lock while it ends is not running", async () => {
+  let checks = 0;
+  const deps = fakeDeps(
+    [found(LISTENING.stopped("stop").fields, "stopped")],
+    () => ++checks < 3,
+  );
+  const result = await runServeHostStop("/s", 120, deps);
+  assertEquals(result, {
+    outcome: "not-running",
+    host: "stopped",
+    stateDir: "/s",
+  });
+});
+
+Deno.test("runServeHostStop: a lock that cannot be checked is refused, since a host may run", async () => {
+  const deps = fakeDeps([{ kind: "absent" }], () => {
+    throw new Error("permission denied");
+  });
+  const error = await assertRejects(
+    () => runServeHostStop("/s", 120, deps),
+    UserError,
+  );
+  assertStringIncludes(error.message, "permission denied");
+});
+
 Deno.test("runServeHostStop: a daemon-run host is refused, naming daemon disable", async () => {
   const daemon = HostRecord.starting({
     ...LISTENING.fields,
@@ -121,7 +181,10 @@ Deno.test("runServeHostStop: a daemon-run host is refused, naming daemon disable
     () => runServeHostStop("/s", 120, deps),
     UserError,
   );
-  assertStringIncludes(error.message, "swamp serve host daemon disable");
+  assertStringIncludes(
+    error.message,
+    "swamp serve host daemon disable, adding --user",
+  );
   assertEquals(deps.requests, 0);
 });
 

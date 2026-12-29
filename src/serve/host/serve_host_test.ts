@@ -46,11 +46,10 @@ const SPEC: ServeChildSpec = {
   env: {},
 };
 
-function config(yaml: string, hostRootOnly = false): HostConfig {
+function config(yaml: string): HostConfig {
   return HostConfig.parse(
     yaml,
     hostLayout({ configDir: resolve("config"), dataDir: resolve("data") }),
-    { hostRootOnly },
   );
 }
 
@@ -182,30 +181,13 @@ Deno.test("noAuthAdmission: an explicit root keeps the message every child gets"
   );
 });
 
-Deno.test("noAuthAdmission: with host-root the only root, the root workspace's refusal offers no root:", () => {
-  const folder = resolve("data", "workspaces", ROOT_WORKSPACE_NAME);
-  const admit = noAuthAdmission(
-    config("address: https://a\ntrust-proxy: true\n", true),
-    { name: ROOT_WORKSPACE_NAME, folder, created: true, leftFolder: null },
-  )!;
-  const rootSpec = { ...SPEC, id: ROOT_SERVE, repoDir: folder };
-  const refusal = admit(rootSpec, { port: 1, authMode: "none" })?.reason ?? "";
-  assertStringIncludes(refusal, join(folder, ".swamp", "serve.yaml"));
-  assertStringIncludes(refusal, "set auth.mode there");
-  assertEquals(refusal.includes("root:"), false);
-});
-
-Deno.test("requireRootPlacement: offers root: only while a named root is allowed", () => {
+Deno.test("requireRootPlacement: refuses a folder in the state folder and offers root: instead", () => {
   const cfg = config("address: http://127.0.0.1:8080\n");
   const folder = join(cfg.stateDir, ROOT_WORKSPACE_NAME);
   const root = { name: ROOT_WORKSPACE_NAME, folder };
-  const allowed = assertThrows(() => requireRootPlacement(cfg, root));
-  assertStringIncludes(String(allowed), "Set root: in host.yaml");
-  const gated = assertThrows(() =>
-    requireRootPlacement(config("address: http://127.0.0.1:8080\n", true), root)
-  );
-  assertStringIncludes(String(gated), "cannot be the host's root");
-  assertEquals(String(gated).includes("Set root:"), false);
+  const refused = assertThrows(() => requireRootPlacement(cfg, root));
+  assertStringIncludes(String(refused), "cannot be the host's root");
+  assertStringIncludes(String(refused), "Set root: in host.yaml");
 });
 
 Deno.test("noAuthAdmission: names its cause for the root and a workspace alike", () => {

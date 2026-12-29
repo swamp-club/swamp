@@ -6,21 +6,21 @@ last-verified: 2026-12-23 @ e6265a76a
 
 # Host console
 
-**Status:** Built. Behind `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, the
-root page of a [serve host](./serve-workspaces.md#the-host) becomes the host
-console: one screen for the host and its workspaces, with no repo views. Every
-item of the [execution plan](#execution-plan) is built: the Workspaces view
-with its actions and log tail, the Host view with `host.get`, the Activity and
-Access views (`packages/dashboard/src/views/host_console/`), and
+**Status:** Built. The root page of a [serve
+host](./serve-workspaces.md#the-host) whose `host.yaml` sets no `root:` is the
+host console: one screen for the host and its workspaces, with no repo views.
+Every item of the [execution plan](#execution-plan) is built: the Workspaces
+view with its actions and log tail, the Host view with `host.get`, the Activity
+and Access views (`packages/dashboard/src/views/host_console/`), and
 `workspace.log` on the root.
 
 ## Outcome
 
-With the gate on, a host's root is always `host-root`, an empty repo the host
-made for itself ([The root](./serve-via-host.md#the-root)). Today `/dashboard/`
-on that root is the standard dashboard over that empty repo. Workflows,
-Behaviors, Data, Schedules and the rest are all empty, and only the workspace
-switcher shows that this is a host.
+Without `root:` in `host.yaml`, a host's root is `host-root`, an empty repo the
+host made for itself ([The root](./serve-via-host.md#the-root)). The standard
+dashboard there would show that empty repo. Workflows, Behaviors, Data,
+Schedules and the rest would all be empty, and only the workspace switcher would
+show that this is a host.
 
 Someone who opens the root wants to know three things:
 
@@ -33,26 +33,22 @@ The host console answers them on the root page.
 
 ## Scope
 
-| Page                                                      | With the gate on                                                                                                      |
-| --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `/dashboard/` on a gated host's root                      | The host console                                                                                                      |
-| `/dashboard/w/<name>/…`                                   | The standard dashboard, unchanged. The switcher's "Host root" entry becomes "All workspaces", which opens the console |
-| An ungated host's root, a lone serve, the local dashboard | Unchanged                                                                                                             |
+| Page                                                               | Shows                                                                                                                 |
+| ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
+| `/dashboard/` on the root of a host without `root:`                | The host console                                                                                                      |
+| `/dashboard/w/<name>/…`                                            | The standard dashboard, unchanged. The switcher's "Host root" entry becomes "All workspaces", which opens the console |
+| The root of a host with `root:`, a lone serve, the local dashboard | Unchanged                                                                                                             |
 
-## On by default behind the gate
+## On by default
 
-There is no setting and no opt-in. A host started with the gate always runs its
-root as the console.
+There is no setting of its own. A host whose `host.yaml` sets no `root:` always
+runs its root as the console, and a host with `root:` serves that repo's own
+dashboard. The root cannot tell which it is, so the host declares it:
 
-The root cannot read the gate itself. The host clears the variable from every
-process it starts, and `src/domain/serve/serve_via_host_gate.ts` is the only
-module allowed to read it. Inferring the gate from a host record is unreliable,
-since a stale record can outlive a gated host. So the host declares it:
-
-- The host reads the gate once and passes the hidden `--host-console` flag to
+- The host passes the hidden `--host-console` flag to
   `host-root`, beside `--host-workspaces-dir` and `--host-address`
-  (`serveChildArgs` in `src/serve/host/serve_process.ts`). No `host.yaml` key,
-  `serve.yaml` key or CLI flag turns it on or off.
+  (`serveChildArgs` in `src/serve/host/serve_process.ts`). No other `host.yaml`
+  key, `serve.yaml` key or CLI flag turns it on or off.
 - `--host-console` is refused unless it comes with `--host-workspaces-dir` and
   `--host-address`, as those two are refused unless given together
   (`hostRootWorkspaces` in `src/serve/host_root_workspaces.ts`). So a
@@ -64,13 +60,10 @@ since a stale record can outlive a gated host. So the host declares it:
   `hostRoot`, `console` and no workspace segment
   (`packages/dashboard/src/App.tsx`). Sign-in, the session cookie and the socket
   are unchanged.
-- The flag is hidden and exists with the gate on and off, so the help schema
-  does not change. `integration/serve_via_host_gate_rules_test.ts` holds
-  unchanged.
+- The flag is hidden.
 
-When the attached path becomes the default, in its own breaking migration, the
-console becomes the root page on every host and the flag goes. `hostRoot` alone
-is then enough.
+Once no host can set `root:`, the console is the root page on every host and the
+flag goes. `hostRoot` alone is then enough.
 
 ## Layout
 
@@ -598,7 +591,7 @@ used here.
 
 ## Server-side additions
 
-All are small and additive. None of them touch an ungated host.
+All are small and additive. None of them touch a host with `root:`.
 
 1. **`--host-console` and `console: true`** in `/auth/info`, as above.
 2. **`HostedWorkspaceSummary` gains `start`, `heldBy`, `changedAt` and
@@ -615,7 +608,7 @@ All are small and additive. None of them touch an ungated host.
    terminal gives up.
    `parseHostWorkspaceList` drops fields it does not know, so the switcher is
    unaffected. Only a root started with `--host-console` sends the four
-   fields, so an ungated root's replies are unchanged. `observedAt` is the
+   fields, so any other root's replies are unchanged. `observedAt` is the
    status file's `updatedAt`, null when there is no status file or it cannot
    be read. `heldBy` is one of
    `background`, `not_running`, `stopped_by_terminal`, `terminal_closed` or
@@ -656,25 +649,26 @@ All are small and additive. None of them touch an ungated host.
 6. **`retryAt` on each workspace in a console root's `workspace.list` and
    `workspace.get`**: the ISO time the host next starts a workspace in
    backoff, else null. The host's supervisor already knows it
-   (`retryAt` in `src/domain/serve/managed_serve.ts`); a gated host writes it
-   to `<name>.retry.yaml` beside the status file while in backoff, with the
-   `updatedAt` of the status write it belongs to. The root reads it only for a
-   status in backoff with the same `updatedAt`, and the host gives each status
-   write of a workspace a later `updatedAt` than its last, so a file left from
-   an earlier backoff reads as null, and any file it cannot read, a link or one over
-   1 KiB included, also reads as null (`readHostedWorkspaceRetryAt` in
+   (`retryAt` in `src/domain/serve/managed_serve.ts`); a host with a console
+   root writes it to `<name>.retry.yaml` beside the status file while in
+   backoff, with the `updatedAt` of the status write it belongs to. The root
+   reads it only for a status in backoff with the same `updatedAt`, and the host
+   gives each status write of a workspace a later `updatedAt` than its last, so
+   a file left from an earlier backoff reads as null, and any file it cannot
+   read, a link or one over 1 KiB included, also reads as null
+   (`readHostedWorkspaceRetryAt` in
    `src/infrastructure/persistence/hosted_workspace_status_file.ts`). A retry
-   file the host cannot write or remove is logged or left, and never holds
-   back the status write or a workspace's removal.
+   file the host cannot write or remove is logged or left, and never holds back
+   the status write or a workspace's removal.
 
 7. **The host's facts**: `authMode` on `workspace.list` and `workspace.get`, and
    `upSince`, `lastExit`, `refusal`, `registeredAt` and, for a root admin,
-   `folder` on `workspace.get`, all from a console root only. A gated host
-   writes the first four to `<name>.facts.yaml` before the status write they
-   belong to, paired by `updatedAt` as the retry file is, and skips the write
-   when it knows none of them. The root reads the file after the status file,
-   takes only known words, whole numbers and times from it, and reads any other
-   file as null (`readHostedWorkspaceFacts` in
+   `folder` on `workspace.get`, all from a console root only. The host writes
+   the first four to `<name>.facts.yaml` before the status write they belong to,
+   paired by `updatedAt` as the retry file is, and skips the write when it knows
+   none of them. The root reads the file after the status file, takes only known
+   words, whole numbers and times from it, and reads any other file as null
+   (`readHostedWorkspaceFacts` in
    `src/infrastructure/persistence/hosted_workspace_status_file.ts`). A facts
    file the host cannot write or remove holds nothing back. The supervisor
    reports a status on a change of state, a refusal, a restart, a new try or an
@@ -693,7 +687,7 @@ All are small and additive. None of them touch an ungated host.
      winning, since each one causes a status write and that wakes a rescan of
      every workspace. The status write moves `observedAt`, which is what makes
      an open inspector read `workspace.get` again.
-   - A gated host writes it to `<name>.repo.yaml` with its time and the folder
+   - The host writes it to `<name>.repo.yaml` with its time and the folder
      the serve ran in. The root reads it only for the folder the workspace is
      registered at, and never sends that folder from it.
    - Workspace code runs as the host's user and can print the line or write the
@@ -708,7 +702,7 @@ All are small and additive. None of them touch an ungated host.
    imply `read`, and is false for an integration or a delegation whatever its
    ceiling. For the same callers `workspace.get` has `approval`: `code`, `url`,
    `host`, `link` and `secondsLeft`, or null when nothing waits; anyone else gets
-   no key. A gated host writes it to `<name>.approval.yaml`, paired by
+   no key. The host writes it to `<name>.approval.yaml`, paired by
    `updatedAt` as the retry file is but user-only, and unlike the others a
    failed write is tried again, since no later status may follow while it waits.
 
@@ -834,8 +828,8 @@ and pausing would lose lines, since a new follow starts from a fresh tail.
 
 Each item is its own issue, filed once this doc merges.
 
-1. A gated host's root is always the host console: `--host-console` and
-   `console: true`.
+1. The root of a host without `root:` is always the host console:
+   `--host-console` and `console: true`.
 2. Workspace replies say who holds an attached workspace: `start`, `heldBy`,
    `changedAt` and `observedAt` in the summary, and the shared `no owner`
    constant.

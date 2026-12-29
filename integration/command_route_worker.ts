@@ -26,15 +26,12 @@ import {
   completionOwnersUnder,
   completionValuesUnder,
 } from "./command_completion_helpers.ts";
-import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { LOADED } from "./graph_worker.ts";
 
 export interface RouteWorkerRequest {
   /** undefined builds the full tree */
   args?: string[];
   path: string[];
-  /** a Worker never sees the main isolate's withMockedEnv, so the test sends it */
-  env?: Record<string, string | undefined>;
 }
 
 export type RouteWorkerResponse =
@@ -106,8 +103,7 @@ function errorHandlers(
 }
 
 self.onmessage = async (event: MessageEvent<RouteWorkerRequest>) => {
-  const { env = {} } = event.data;
-  self.postMessage(await withMockedEnv(env, () => answer(event.data)));
+  self.postMessage(await answer(event.data));
 };
 
 async function answer(

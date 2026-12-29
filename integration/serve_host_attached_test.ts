@@ -25,7 +25,6 @@ import { serveIdKey } from "../src/domain/serve/managed_serve.ts";
 import {
   tryWorkspaceOwnerLock,
   type WorkspaceOwnerLock,
-  workspaceOwnerLockFile,
 } from "../src/infrastructure/persistence/workspace_owner_lock.ts";
 import { WorkspaceRegistryFileRepository } from "../src/infrastructure/persistence/workspace_registry_file_repository.ts";
 import type { SecurityCheckResult } from "../src/infrastructure/security/file_security_check.ts";
@@ -165,7 +164,7 @@ interface Fixture {
   attach(name: string, folder: string, changedAt: string): Promise<void>;
   writeEnv(name: string, env: Record<string, string>): Promise<void>;
   start(options?: {
-    serveViaHost?: boolean;
+    root?: string;
     port?: Port;
     listenPort?: number;
     checkPrivate?: (path: string) => Promise<SecurityCheckResult>;
@@ -221,6 +220,7 @@ async function fixture(): Promise<Fixture & AsyncDisposable> {
           {
             address: "http://127.0.0.1:8080",
             listen: { port: options.listenPort ?? 0 },
+            ...(options.root === undefined ? {} : { root: options.root }),
           },
           { source: "the test's host settings", stateDir },
         ),
@@ -229,7 +229,6 @@ async function fixture(): Promise<Fixture & AsyncDisposable> {
         workspaceStore: hostWorkspaceStore({ dataDir, configDir }),
         configuredParent: hostConfiguredParent(configDir),
         rescanMs: 50,
-        serveViaHost: options.serveViaHost ?? true,
         pinnedDirs: pinned,
         checkEnvFilePrivate: options.checkPrivate ??
           (() => Promise.resolve({ ok: true } as const)),
@@ -475,18 +474,29 @@ Deno.test("attached workspace: a start that cannot listen releases the owner loc
   assert(await exists(attachedEnvFile(f.stateDir, "edge")), "never acted on");
 });
 
-Deno.test("attached workspace: with the gate off an attached record is held, and no owner lock or environment file is touched", async () => {
+Deno.test("attached workspace: on a host that sets root: an attached record is held, and its environment file goes once its terminal is gone, not before", async () => {
   await using f = await fixture();
   const folder = await f.repo("edge");
   await f.writeEnv("edge", { TEAM: "edge" });
+  await f.writeEnv("gone", { TOKEN: "secret" });
   await f.attach("edge", folder, "2026-12-01T00:00:00Z");
-  const { port } = await f.start({ serveViaHost: false });
+  await using terminal = owner(f.stateDir);
+  await terminal.lock("edge");
+  const root = join(f.dir, "root-repo");
+  await Deno.mkdir(root);
+  await Deno.writeTextFile(join(root, ".swamp.yaml"), "repoId: root\n");
+  const { port } = await f.start({ root });
   await waitFor(
     async () =>
       (await f.status("edge")).reason?.includes("start: attached") === true,
     "held",
   );
-  assertEquals(port.of("edge").length, 0);
+  assertEquals(await exists(attachedEnvFile(f.stateDir, "gone")), false);
   assert(await exists(attachedEnvFile(f.stateDir, "edge")));
-  assertEquals(await exists(workspaceOwnerLockFile(f.stateDir, "edge")), false);
+  await terminal.release("edge");
+  await waitFor(
+    async () => !(await exists(attachedEnvFile(f.stateDir, "edge"))),
+    "the environment file to go with its terminal",
+  );
+  assertEquals(port.of("edge").length, 0);
 });

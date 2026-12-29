@@ -30,7 +30,7 @@ import {
   writeHostStopRequest,
 } from "../../infrastructure/persistence/host_stop_request_file.ts";
 import {
-  DAEMON_DISABLE_COMMAND,
+  DAEMON_DISABLE_HINT,
   type HostStopData,
   renderHostStop,
 } from "../../presentation/output/serve_host_output.ts";
@@ -38,17 +38,24 @@ import {
   type HostStatusRecord,
   readHostStatusRecord,
 } from "../../serve/host/host_status.ts";
-import { stopHostAndWait } from "../../serve/host/host_stop.ts";
+import {
+  HOST_STOP_POLL_MS,
+  stopHostAndWait,
+} from "../../serve/host/host_stop.ts";
+import { hostStateLockHeld } from "../../infrastructure/persistence/host_state_lock.ts";
 import { hostStateDir } from "./serve_host_status.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
 
 export const DEFAULT_STOP_TIMEOUT_SECONDS = 120;
+/** a host that starts or ends holds its lock for a moment without a live record */
+const NO_RECORD_WAIT_MS = 2_000;
 
 export interface HostStopDeps {
   readonly readRecord: () => Promise<HostStatusRecord>;
   readonly requestStop: () => Promise<void>;
+  readonly hostLockHeld: () => Promise<boolean>;
   readonly sleep: (ms: number) => Promise<void>;
   readonly now: () => number;
 }
@@ -60,21 +67,28 @@ export function defaultHostStopDeps(
   return {
     readRecord: () => readHostStatusRecord(stateDir, probe),
     requestStop: () => writeHostStopRequest(stateDir, "stop"),
+    hostLockHeld: () => hostStateLockHeld(stateDir),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     now: () => Date.now(),
   };
 }
 
-function notRunning(
-  host: "none" | "stopped" | "stale",
+async function lockHeld(
   stateDir: string,
-): HostStopData {
-  return {
-    outcome: "not-running",
-    host,
-    stateDir,
-    hostWithoutRecordPossible: true,
-  };
+  deps: HostStopDeps,
+): Promise<boolean> {
+  try {
+    return await deps.hostLockHeld();
+  } catch (error) {
+    throw markErrorPaths(
+      new UserError(
+        `The host lock in ${stateDir} cannot be checked, so swamp cannot tell whether a host runs: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      ),
+      [stateDir],
+    );
+  }
 }
 
 /** a Ctrl-C during the wait leaves the request in place, and the host still stops */
@@ -83,10 +97,26 @@ export async function runServeHostStop(
   timeoutSeconds: number,
   deps: HostStopDeps,
 ): Promise<HostStopData> {
-  const outcome = await stopHostAndWait("stop", timeoutSeconds * 1000, {
-    ...deps,
-    requestStop: () => deps.requestStop(),
-  });
+  const stop = () =>
+    stopHostAndWait("stop", timeoutSeconds * 1000, {
+      ...deps,
+      requestStop: () => deps.requestStop(),
+    });
+  let outcome = await stop();
+  const giveUpAt = deps.now() + NO_RECORD_WAIT_MS;
+  // only once no record is live, since the check itself holds the lock for an instant
+  while (outcome.kind === "not-running" && await lockHeld(stateDir, deps)) {
+    if (deps.now() >= giveUpAt) {
+      throw markErrorPaths(
+        new UserError(
+          `A host holds ${stateDir} but keeps no record, so it runs an older swamp or could not write one, and it cannot be asked to stop. Stop it with Ctrl-C in its own terminal or with SIGTERM. If a service runs it, use ${DAEMON_DISABLE_HINT}.`,
+        ),
+        [stateDir],
+      );
+    }
+    await deps.sleep(HOST_STOP_POLL_MS);
+    outcome = await stop();
+  }
   switch (outcome.kind) {
     case "unreadable": {
       const path = hostRecordPath(stateDir);
@@ -98,10 +128,10 @@ export async function runServeHostStop(
       );
     }
     case "not-running":
-      return notRunning(outcome.host, stateDir);
+      return { outcome: "not-running", host: outcome.host, stateDir };
     case "daemon-run":
       throw new UserError(
-        `The host (pid ${outcome.pid}) is run by the swamp serve host daemon, which would start it again. Stop it with ${DAEMON_DISABLE_COMMAND}.`,
+        `The host (pid ${outcome.pid}) is run by the swamp serve host daemon, which would start it again. Stop it with ${DAEMON_DISABLE_HINT}.`,
       );
     case "changed":
       throw new Error(

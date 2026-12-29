@@ -27,7 +27,11 @@ import {
   type ServeHostOptions,
   startServeHost,
 } from "../src/serve/host/serve_host.ts";
-import type { ServeProcessPort } from "../src/serve/host/serve_process.ts";
+import type {
+  ServeChild,
+  ServeChildExit,
+  ServeProcessPort,
+} from "../src/serve/host/serve_process.ts";
 import {
   hostConfiguredParent,
   hostWorkspaceStore,
@@ -78,6 +82,21 @@ const NO_CHILDREN: ServeProcessPort = {
   },
 };
 
+/** a serve that listens, and exits when told to stop */
+function quietChild(): ServeChild {
+  const exit = Promise.withResolvers<ServeChildExit>();
+  const end = () => exit.resolve({ code: 0, stderrTail: [] });
+  return {
+    exited: exit.promise,
+    listening: Promise.resolve({ port: 1, authMode: "none" }),
+    ready: Promise.resolve(),
+    terminate: end,
+    kill: end,
+    reload() {},
+    release: () => exit.promise.then(() => {}),
+  };
+}
+
 const ADDRESS = "http://127.0.0.1:8080";
 
 function startHost(
@@ -97,7 +116,6 @@ function startHost(
       configDir: h.configDir,
     }),
     configuredParent: hostConfiguredParent(h.configDir),
-    serveViaHost: true,
     ...extra,
   });
 }
@@ -180,17 +198,6 @@ Deno.test("host record: a record a crashed host left, whatever its state, reads 
   assertEquals(left.judge(gone), "stopped");
 });
 
-Deno.test("host record: without the serve-via-host gate the host writes none", async () => {
-  await using h = await hostDirs();
-  const host = await startHost(h, { serveViaHost: false });
-  try {
-    assertEquals((await readHostRecord(h.stateDir)).kind, "absent");
-  } finally {
-    await host.shutdown();
-  }
-  assertEquals((await readHostRecord(h.stateDir)).kind, "absent");
-});
-
 Deno.test("host record: a detached host whose log relay is gone drains without recording a stop, so its record reads stale once it exits", async () => {
   await using h = await hostDirs();
   const host = await startHost(h, { startedBy: "detached" });
@@ -256,4 +263,40 @@ Deno.test("host record: a stop asked while the host drains for a restart is reco
   await writeHostStopRequest(h.stateDir, "stop");
   await stopped.shutdown("restart");
   assertEquals(recordOf(await readHostRecord(h.stateDir)).stopReason, "stop");
+});
+
+Deno.test("host record: a host that sets root: keeps a record that says it takes no attached repo", async () => {
+  await using h = await hostDirs();
+  const root = join(h.configDir, "root-repo");
+  await Deno.mkdir(root);
+  await Deno.writeTextFile(join(root, ".swamp.yaml"), "repoId: r\n");
+  const host = await startHost(h, {
+    config: HostConfig.fromValue(
+      { address: ADDRESS, listen: { port: 0 }, root },
+      { source: "the test's host settings", stateDir: h.stateDir },
+    ),
+    processPort: { spawn: quietChild },
+  });
+  try {
+    const { fields } = recordOf(await readHostRecord(h.stateDir));
+    assertEquals(fields.state, "listening");
+    assertEquals(fields.capabilities, []);
+  } finally {
+    await host.shutdown();
+  }
+});
+
+Deno.test("host record: a host whose record cannot be written starts and listens anyway", async () => {
+  await using h = await hostDirs();
+  // a folder in its place fails every write, as a full disk does
+  await Deno.mkdir(join(h.stateDir, "host.record.json", "in-the-way"), {
+    recursive: true,
+  });
+  const host = await startHost(h);
+  try {
+    assert(host.port > 0);
+    assert((await readHostRecord(h.stateDir)).kind !== "found");
+  } finally {
+    await host.shutdown();
+  }
 });

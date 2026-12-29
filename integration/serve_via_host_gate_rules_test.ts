@@ -55,6 +55,16 @@ Deno.test("serve via host gate: only the gate module names the gate variable", a
   assertEquals(naming, [GATE_MODULE]);
 });
 
+Deno.test("serve via host gate: only swamp serve reads the gate", async () => {
+  const reading: string[] = [];
+  for await (const file of productionSourceFiles(SRC_DIR)) {
+    if ((await Deno.readTextFile(file)).includes("isServeViaHostEnabled(")) {
+      reading.push(repoRelative(file));
+    }
+  }
+  assertEquals(reading.sort(), ["src/cli/commands/serve.ts", GATE_MODULE]);
+});
+
 Deno.test("serve via host gate: the gate module imports nothing outside the domain layer", async () => {
   const file = join(ROOT, GATE_MODULE);
   for (const specifier of extractImports(await Deno.readTextFile(file))) {
@@ -81,7 +91,7 @@ async function schemasWith(
   ];
 }
 
-const GATED_PATHS = ["serve host status", "serve host stop"];
+const HOST_PATHS = ["serve host status", "serve host stop"];
 
 function commandPaths(node: CliCommandSchema, prefix = ""): string[] {
   return node.subcommands.flatMap((child) => {
@@ -90,51 +100,11 @@ function commandPaths(node: CliCommandSchema, prefix = ""): string[] {
   });
 }
 
-function withoutGatedPaths(
-  node: CliCommandSchema,
-  prefix = "",
-): CliCommandSchema {
-  return {
-    ...node,
-    subcommands: node.subcommands
-      .filter((child) => {
-        const path = prefix === "" ? child.name : `${prefix} ${child.name}`;
-        return !GATED_PATHS.includes(path);
-      })
-      .map((child) =>
-        withoutGatedPaths(
-          child,
-          prefix === "" ? child.name : `${prefix} ${child.name}`,
-        )
-      ),
-  };
-}
-
-Deno.test("serve via host gate: with the gate off, the help schema has no serve host status or stop, hidden or not", async () => {
-  for (const value of [undefined, "0", "true"]) {
-    for (const schema of await schemasWith(value)) {
-      const paths = commandPaths(schema.root);
-      for (const gated of GATED_PATHS) {
-        assert(
-          !paths.includes(gated),
-          `${gated} with the gate set to ${value}`,
-        );
-      }
-    }
+Deno.test("serve via host gate: the help schema lists serve host status and stop and is the same whatever the gate says", async () => {
+  const unset = await schemasWith(undefined);
+  const paths = commandPaths(unset[0].root);
+  for (const path of HOST_PATHS) assert(paths.includes(path), path);
+  for (const value of ["0", "1", "true"]) {
+    assertEquals(await schemasWith(value), unset, `the gate set to ${value}`);
   }
-});
-
-Deno.test("serve via host gate: with the gate on, the help schema lists serve host status and stop", async () => {
-  const [visible] = await schemasWith("1");
-  const paths = commandPaths(visible.root);
-  for (const gated of GATED_PATHS) assert(paths.includes(gated), gated);
-});
-
-Deno.test("serve via host gate: the gate changes the help schema by serve host status and stop alone", async () => {
-  const off = await schemasWith(undefined);
-  const on = await schemasWith("1");
-  assertEquals(
-    on.map((schema) => ({ ...schema, root: withoutGatedPaths(schema.root) })),
-    off,
-  );
 });

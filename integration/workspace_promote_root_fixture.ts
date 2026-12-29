@@ -165,6 +165,7 @@ export async function withHostRoot(
       });
       const wanted = new HostedWorkspaceFileRepository(workspacesDir);
       const reconciler = createWorkspaceReconciler({
+        address: "http://127.0.0.1:8080",
         workspacesDir,
         supervisor,
         specOf: (name, folder) => ({

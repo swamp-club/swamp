@@ -38,9 +38,10 @@ import {
   type HostStateLock,
   type HostStateLockOptions,
 } from "../../infrastructure/persistence/host_state_lock.ts";
-import type {
-  HostStartedBy,
-  HostStopReason,
+import {
+  ATTACHED_START_CAPABILITY,
+  type HostStartedBy,
+  type HostStopReason,
 } from "../../domain/serve/host_record.ts";
 import { takeHostStopRequest } from "../../infrastructure/persistence/host_stop_request_file.ts";
 import {
@@ -108,7 +109,6 @@ import {
 } from "./workspace_reconciler.ts";
 import { RegistryProblemLog } from "./workspace_registration.ts";
 import { createWorkspaceRoster } from "./workspace_roster.ts";
-import { refuseRootKey } from "./root_key_refusal.ts";
 import { type RootWorkspace, SERVE_CONFIG_PATH } from "./root_workspace.ts";
 import {
   type HostedRegistryDeps,
@@ -143,8 +143,6 @@ export interface ServeHostOptions {
     ServeSupervisorOptions,
     "clock" | "policy" | "readyTimeoutMs" | "stopGraceMs"
   >;
-  /** the experimental serve-via-host gate: the host record, the lock retry, workspace logs, attached workspaces and stop requests */
-  readonly serveViaHost?: boolean;
   /** what an attached workspace's environment file is pinned to; the SWAMP_HOME and SWAMP_CONFIG_DIR of childEnv when absent */
   readonly pinnedDirs?: PinnedSwampDirs;
   /** foreground when absent */
@@ -163,10 +161,9 @@ export interface ServeHost {
   /** null when the config names the root */
   readonly rootWorkspace: RootWorkspace | null;
   reload(): void;
-  /** the reason is recorded only by a host that keeps a record */
   shutdown(reason?: HostShutdownReason): Promise<void>;
   readonly finished: Promise<void>;
-  /** resolves with a stop request's reason; never resolves without the gate */
+  /** resolves with a stop request's reason */
   readonly stopRequested: Promise<HostStopReason>;
 }
 
@@ -233,40 +230,37 @@ export async function startServeHost(
   // before any wanted file is read or status written, and released on every failed start
   const lock = await acquireHostStateLock(config.stateDir, {
     ...options.lockRetry,
-    ...(options.serveViaHost ? { retryMs: HOST_LOCK_RETRY_MS } : {}),
+    retryMs: HOST_LOCK_RETRY_MS,
   });
   // the owner locks a start holds until its first reconcile, let go on any failure
   const startup: { owners: OwnerCheck | null } = { owners: null };
   try {
     // an earlier host's request; stop writes one only once this host's record exists
-    if (options.serveViaHost) {
-      await takeHostStopRequest(config.stateDir);
-      // tied to the host that holds the lock, never to a launcher that lost the race
-      try {
-        if (
-          options.startedBy === "detached" && options.launchEnv !== undefined
-        ) {
-          await writeHostLaunchEnv(config.stateDir, options.launchEnv);
-        } else {
-          await removeHostLaunchEnv(config.stateDir);
-        }
-      } catch (error) {
-        // only an update's restart reads it, and without it that restart leaves the host running
-        logger
-          .warn`The environment this host was launched with was not kept, so an update will not restart it: ${
-          error instanceof Error ? error.message : String(error)
-        }`;
-        await removeHostLaunchEnv(config.stateDir).catch(() => {});
+    await takeHostStopRequest(config.stateDir);
+    // tied to the host that holds the lock, never to a launcher that lost the race
+    try {
+      if (
+        options.startedBy === "detached" && options.launchEnv !== undefined
+      ) {
+        await writeHostLaunchEnv(config.stateDir, options.launchEnv);
+      } else {
+        await removeHostLaunchEnv(config.stateDir);
       }
+    } catch (error) {
+      // only an update's restart reads it, and without it that restart leaves the host running
+      logger
+        .warn`The environment this host was launched with was not kept, so an update will not restart it: ${
+        error instanceof Error ? error.message : String(error)
+      }`;
+      await removeHostLaunchEnv(config.stateDir).catch(() => {});
     }
-    // before anything slow, so a held lock without a record means a host that keeps none
-    const record = options.serveViaHost
-      ? await beginHostRecord({
-        stateDir: config.stateDir,
-        address: config.address,
-        startedBy: options.startedBy ?? "foreground",
-      })
-      : null;
+    // before anything slow, so a held lock without a record means a host that keeps none or could not write it
+    const record = await beginHostRecord({
+      stateDir: config.stateDir,
+      address: config.address,
+      startedBy: options.startedBy ?? "foreground",
+      capabilities: config.takesAttached ? [ATTACHED_START_CAPABILITY] : [],
+    });
     return await startLocked(options, lock, record, startup);
   } catch (error) {
     startup.owners?.release();
@@ -278,19 +272,18 @@ export async function startServeHost(
 async function startLocked(
   options: ServeHostOptions,
   lock: HostStateLock,
-  record: HostRecordWriter | null,
+  record: HostRecordWriter,
   startup: { owners: OwnerCheck | null },
 ): Promise<ServeHost> {
   const { config, processPort, childEnv } = options;
   const rescanMs = options.rescanMs ?? DEFAULT_RESCAN_MS;
 
-  const tls = await checkHostConfig(config, options.workspaceStore);
-  const namedRoot = config.hostRootOnly ? null : config.root;
-  const rootWorkspace = namedRoot === null && options.rootWorkspace
+  const tls = await checkHostConfig(config);
+  const rootWorkspace = config.root === null && options.rootWorkspace
     ? await options.rootWorkspace()
     : null;
   if (rootWorkspace !== null) requireRootPlacement(config, rootWorkspace);
-  const root = namedRoot ?? rootWorkspace?.folder ?? null;
+  const root = config.root ?? rootWorkspace?.folder ?? null;
   const scan = await scanWorkspaces(config.stateDir);
   const repository = new HostedWorkspaceFileRepository(config.stateDir);
   const reads = await readWantedFiles(repository, scan);
@@ -311,7 +304,7 @@ async function startLocked(
   };
   const envReads = await readWorkspaceEnvFiles(folders, envFileDeps);
   if (root !== null) await warnIgnoredRootEnvFile(root);
-  const attachedStart = options.serveViaHost === true;
+  const attachedStart = config.takesAttached;
   const pinnedDirs = options.pinnedDirs ?? {
     swampHome: childEnv.SWAMP_HOME ?? "",
     configDir: childEnv.SWAMP_CONFIG_DIR ?? "",
@@ -339,11 +332,9 @@ async function startLocked(
     workspacesDir: config.stateDir,
     consoleFiles: attachedStart,
   });
-  const workspaceLogs = options.serveViaHost
-    ? createWorkspaceLogs({ stateDir: config.stateDir })
-    : null;
+  const workspaceLogs = createWorkspaceLogs({ stateDir: config.stateDir });
   // before any child writes, so no later workspace of a removed name finds its log
-  await workspaceLogs?.sweep(scan.wantedFiles);
+  await workspaceLogs.sweep(scan.wantedFiles);
   const supervisor = createServeSupervisor({
     ...options.supervisor,
     processPort,
@@ -351,10 +342,11 @@ async function startLocked(
     onStatus: (status) => statusWriter.report(status),
   });
   // before the bind, since nothing may await between the bind and the adds below
-  const startupOwners = attachedStart
-    ? await checkAttached(namesNeedingOwner(reads))
-    : null;
-  startup.owners = startupOwners?.check ?? null;
+  // a host with root: runs no attached workspace, but still removes an environment file whose terminal is gone
+  const startupOwners = await checkAttached(
+    attachedStart ? namesNeedingOwner(reads) : [],
+  );
+  startup.owners = startupOwners.check;
   const routerAbort = new AbortController();
   const router = createWorkspaceRouter({
     directory: hostDirectory(root, supervisor),
@@ -402,7 +394,7 @@ async function startLocked(
     id,
     repoDir,
     // the root's output stays in the host's own log
-    ...(id.kind === "workspace" && workspaceLogs !== null
+    ...(id.kind === "workspace"
       ? { openOutput: () => workspaceLogs.openOutput(id.name, repoDir) }
       : {}),
     address: id.kind === "root" ? config.address : config.childAddress(id.name),
@@ -416,8 +408,7 @@ async function startLocked(
         hostWorkspaces: {
           dir: config.stateDir,
           address: config.address,
-          // hostRootOnly is the host's one reading of the gate, which the root cannot read
-          ...(config.hostRootOnly ? { console: true as const } : {}),
+          ...(attachedStart ? { console: true as const } : {}),
         },
       }
       // the root answers at the host's address
@@ -442,6 +433,7 @@ async function startLocked(
     created: createdWorkspaceRemoval({ ...options, stateDir: config.stateDir }),
     holdsOAuthSecret: (folder) =>
       secretFile !== null && isWithin(realPathSyncOrSelf(folder), secretFile),
+    address: config.address,
     configSource: config.source,
     supervisor,
     specOf: (name, folder, env, base) =>
@@ -450,9 +442,7 @@ async function startLocked(
     statusWriter,
     attachedStart,
     attachedChildEnv: (env) => hostChildEnv(env, pinnedDirs),
-    ...(workspaceLogs !== null
-      ? { removeLog: (name: string) => workspaceLogs.remove(name) }
-      : {}),
+    removeLog: (name) => workspaceLogs.remove(name),
   });
   const { promise: stopRequested, resolve: requestStop } = Promise
     .withResolvers<HostStopReason>();
@@ -510,7 +500,7 @@ async function startLocked(
       reads,
       folders,
       envReads,
-      startupOwners?.reads,
+      startupOwners.reads,
     );
     stack.watcher = watchWorkspaces({
       dir: config.stateDir,
@@ -520,18 +510,16 @@ async function startLocked(
       ignoredDir: hostLogsDir(config.stateDir),
       onChange: (change) => options.onWorkspaceChange?.(change),
       onRescan: async (rescan) => {
-        if (options.serveViaHost && await stopRequestTaken()) {
-          return;
-        }
+        if (await stopRequestTaken()) return;
         const rescanReads = await readWantedFiles(repository, rescan);
         const rescanFolders = await roster.read(rescanReads);
         const rescanEnvReads = await readWorkspaceEnvFiles(
           rescanFolders,
           envFileDeps,
         );
-        const owners = attachedStart
-          ? await checkAttached(reconciler.needingOwner(rescanReads))
-          : null;
+        const owners = await checkAttached(
+          attachedStart ? reconciler.needingOwner(rescanReads) : [],
+        );
         // the host holds each lock it took only while it stops that workspace and removes its file
         try {
           reconciler.reconcile(
@@ -539,13 +527,13 @@ async function startLocked(
             rescanReads,
             rescanFolders,
             rescanEnvReads,
-            owners?.reads,
+            owners.reads,
           );
         } catch (error) {
-          owners?.check.release();
+          owners.check.release();
           throw error;
         }
-        await owners?.check.finish();
+        await owners.check.finish();
       },
       served: () => reconciler.served(),
     });
@@ -559,8 +547,8 @@ async function startLocked(
     );
     throw error;
   }
-  await startupOwners?.check.finish();
-  await record?.listening();
+  await startupOwners.check.finish();
+  await record.listening();
 
   let stopping: Promise<void> | undefined;
   return {
@@ -585,12 +573,12 @@ interface HostStack {
   /** whether a stop was asked of this host, which a restart then gives way to */
   readonly stopAskedSince: () => Promise<boolean>;
   readonly lock: HostStateLock;
-  readonly record: HostRecordWriter | null;
+  readonly record: HostRecordWriter;
   watcher: WorkspaceWatcher | null;
   readonly supervisor: ServeSupervisor;
   readonly reconciler: WorkspaceReconciler;
   readonly statusWriter: StatusWriter;
-  readonly workspaceLogs: WorkspaceLogs | null;
+  readonly workspaceLogs: WorkspaceLogs;
   readonly routerAbort: AbortController;
   readonly server: Deno.HttpServer<Deno.NetAddr>;
 }
@@ -602,16 +590,16 @@ async function stopAll(
   reason: HostShutdownReason = "stop",
 ): Promise<void> {
   const record = stack.record;
-  const listened = record?.listened ?? false;
+  const listened = record.listened;
   const recorded = reason === "lost" ? null : reason;
   try {
-    if (listened && recorded !== null) await record?.stopping(recorded);
+    if (listened && recorded !== null) await record.stopping(recorded);
     await stack.watcher?.stop();
     await stack.supervisor.shutdown();
     await stack.reconciler.drain();
     stack.statusWriter.markShutDown();
     await stack.statusWriter.drain();
-    await stack.workspaceLogs?.closeAll();
+    await stack.workspaceLogs.closeAll();
     stack.routerAbort.abort();
     await stack.server.shutdown();
   } finally {
@@ -620,7 +608,7 @@ async function stopAll(
       const final = recorded === "restart" && await stack.stopAskedSince()
         ? "stop"
         : recorded;
-      if (listened && final !== null) await record?.stopped(final);
+      if (listened && final !== null) await record.stopped(final);
     } finally {
       stack.lock.release();
     }
@@ -637,11 +625,7 @@ export function rootNoAuthRefusal(
   // the root workspace has serve's default auth, which only its own serve.yaml changes
   return `${refusal}. The root workspace ${rootWorkspace.name} takes its auth from ${
     join(rootWorkspace.folder, SERVE_CONFIG_PATH)
-  }: set auth.mode there${
-    config.hostRootOnly
-      ? ""
-      : `, or set root: in ${config.source} to a swamp repo of your own`
-  }`;
+  }: set auth.mode there, or set root: in ${config.source} to a swamp repo of your own`;
 }
 
 export function noAuthAdmission(
@@ -713,12 +697,8 @@ function realPathSyncOrSelf(path: string): string {
 type HostTls = { cert: string; key: string } | Record<never, never>;
 
 /** refuses what a start refuses before it looks for a root workspace; resolves with the listener's TLS */
-export async function checkHostConfig(
-  config: HostConfig,
-  store: Pick<HostedRegistryDeps, "registry">,
-): Promise<HostTls> {
+export async function checkHostConfig(config: HostConfig): Promise<HostTls> {
   const tls = await readTls(config);
-  await refuseRootKey(config, store);
   if (config.root !== null) await requireRootRepo(config.root, config.source);
   if (config.oauthClient !== null) {
     // read only to refuse what each child would refuse; the value is dropped
@@ -738,11 +718,7 @@ export function requireRootPlacement(
   if (refusal === null) return;
   throw markErrorPaths(
     new UserError(
-      `The root workspace ${rootWorkspace.name} cannot be the host's root: ${refusal}.${
-        config.hostRootOnly
-          ? ""
-          : ` Set root: in ${config.source} to a swamp repo of your own.`
-      }`,
+      `The root workspace ${rootWorkspace.name} cannot be the host's root: ${refusal}. Set root: in ${config.source} to a swamp repo of your own.`,
     ),
     [rootWorkspace.folder],
   );

@@ -85,7 +85,7 @@ export function hostLayout(
 /** resolves with null when the file does not exist; rejects on any other failure */
 export type HostYamlReader = (path: string) => Promise<string | null>;
 
-const readHostYamlFile: HostYamlReader = async (path) => {
+export const readHostYamlFile: HostYamlReader = async (path) => {
   try {
     return await Deno.readTextFile(path);
   } catch (error) {

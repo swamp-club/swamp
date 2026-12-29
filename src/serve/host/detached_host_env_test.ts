@@ -20,9 +20,6 @@
 import { assertEquals } from "@std/assert";
 import { resolve } from "@std/path";
 import { HOST_STARTED_BY_VARIABLE } from "../../domain/serve/host_record.ts";
-import {
-  isServeViaHostEnabled,
-} from "../../domain/serve/serve_via_host_gate.ts";
 import { detachedHostEnv, hostApiKeySource } from "./detached_host_env.ts";
 
 const OWNER_CWD = resolve("owner-cwd");
@@ -65,7 +62,7 @@ Deno.test("detachedHostEnv: passes the path, home, locale and temp folders and d
   }
 });
 
-Deno.test("detachedHostEnv: pins the launcher's folders over the shell's, and marks the host gated and detached", () => {
+Deno.test("detachedHostEnv: pins the launcher's folders over the shell's, and marks the host detached", () => {
   const env = detachedHostEnv({
     SWAMP_HOME: "/elsewhere",
     SWAMP_CONFIG_DIR: "/elsewhere/config",
@@ -74,7 +71,6 @@ Deno.test("detachedHostEnv: pins the launcher's folders over the shell's, and ma
   assertEquals(env.SWAMP_HOME, dirs.swampHome);
   assertEquals(env.SWAMP_CONFIG_DIR, dirs.configDir);
   assertEquals(env[HOST_STARTED_BY_VARIABLE], "detached");
-  assertEquals(isServeViaHostEnabled((name) => env[name]), true);
 });
 
 Deno.test("detachedHostEnv: on Windows passes what a process needs to start, matching names without case", () => {

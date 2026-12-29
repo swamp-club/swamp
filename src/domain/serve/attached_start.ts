@@ -154,7 +154,7 @@ export function hostVerdict(input: HostVerdictInput): HostVerdict {
       ? { kind: "refuse", why: "api-key", detail: null }
       : { kind: "start" };
   }
-  // a gated host writes its record once it holds the lock; an older or ungated one never does
+  // a host writes its record once it holds the lock; an older swamp's never does
   return input.waitedEnough
     ? { kind: "refuse", why: "old", detail: null }
     : { kind: "wait", why: "no-record-yet" };

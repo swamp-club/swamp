@@ -37,7 +37,9 @@ import type { OutputMode } from "./output.ts";
 // the state folder's files can be written by any workspace's code
 const shown = escapeControlCharacters;
 
-export const DAEMON_DISABLE_COMMAND = "swamp serve host daemon disable";
+/** without --user, a swamp binary root owns targets the system-wide service only */
+export const DAEMON_DISABLE_HINT =
+  "swamp serve host daemon disable, adding --user if it was enabled with --user";
 
 /** none: no record; unreadable: a record that does not parse */
 export type HostCondition =
@@ -54,7 +56,7 @@ export function hostCondition(record: HostStatusRecord): HostCondition {
 }
 
 const NO_RECORD_HINT =
-  "A host started without the experimental serve-via-host gate keeps no record, so one may still run on this state folder; stop it with Ctrl-C or SIGTERM.";
+  "A host started by an older swamp keeps no record, so one may still run on this state folder; stop it with Ctrl-C or SIGTERM.";
 
 export interface HostStatusData {
   readonly stateDir: string;
@@ -234,7 +236,6 @@ export type HostStopData =
     readonly outcome: "not-running";
     readonly host: Exclude<HostCondition, "live" | "unreadable">;
     readonly stateDir: string;
-    readonly hostWithoutRecordPossible: true;
   }
   | {
     readonly outcome: "stopped";
@@ -250,7 +251,7 @@ export type HostStopData =
   };
 
 const SERVICE_HINT =
-  `If the host comes back, a service runs it: a unit installed without the experimental serve-via-host gate is not known as a daemon. Remove it with ${DAEMON_DISABLE_COMMAND}, or enable it again with the gate set.`;
+  `If the host comes back, a service runs it: a unit installed by an older swamp may not be known as a daemon. Enable it again, or remove it with ${DAEMON_DISABLE_HINT}.`;
 
 export function renderHostStop(data: HostStopData, mode: OutputMode): void {
   if (mode === "json") {
@@ -266,7 +267,6 @@ export function renderHostStop(data: HostStopData, mode: OutputMode): void {
         : "its record says stopped";
       writeOutput([
         `No host is running ${dim(`(${why})`)}; nothing to stop.`,
-        dim(NO_RECORD_HINT),
       ].join("\n"));
       return;
     }

@@ -63,7 +63,7 @@ export interface HostStatus {
 }
 
 /**
- * reads only: never .host-lock, which an ungated host tries once and would
+ * reads only: never .host-lock, which an older swamp's host tries once and would
  * fail to start on, and never creates the state folder
  */
 export async function readHostStatus(

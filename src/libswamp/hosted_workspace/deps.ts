@@ -126,9 +126,9 @@ export interface HostedWorkspaceDeps {
   readonly workspaceStore: HostedRegistryDeps;
   /** the root's own repo, which is never one of the workspaces */
   readonly rootRepo: string | null;
-  /** a gated host's root, whose summaries say who holds a workspace */
+  /** a console root, whose summaries say who holds a workspace */
   readonly attachedStart: boolean;
-  /** a gated host's root only */
+  /** a console root only */
   readonly logs?: HostedWorkspaceLogs;
 }
 
@@ -321,21 +321,21 @@ export interface HostedWorkspaceSummary {
   readonly reason: string | null;
   /** host for one a request created, operator for any other registered repo */
   readonly owner?: HostedWorkspaceOwner;
-  /** sent by a gated host's root only; null when the wanted file cannot be read */
+  /** sent by a console root only; null when the wanted file cannot be read */
   readonly start?: HostedWorkspaceStart | null;
-  /** sent by a gated host's root only; null when either file cannot be read */
+  /** sent by a console root only; null when either file cannot be read */
   readonly heldBy?: HostedWorkspaceHeldBy | null;
-  /** sent by a gated host's root only; null when the wanted file names no time or cannot be read */
+  /** sent by a console root only; null when the wanted file names no time or cannot be read */
   readonly changedAt?: string | null;
-  /** sent by a gated host's root only: when the host last wrote its status file; null when there is none or it cannot be read */
+  /** sent by a console root only: when the host last wrote its status file; null when there is none or it cannot be read */
   readonly observedAt?: string | null;
-  /** sent by a gated host's root only: when the host next starts it, set only in backoff */
+  /** sent by a console root only: when the host next starts it, set only in backoff */
   readonly retryAt?: string | null;
-  /** sent by a gated host's root only: what its serve last reported, running or not; null when the host has not seen it listen */
+  /** sent by a console root only: what its serve last reported, running or not; null when the host has not seen it listen */
   readonly authMode?: AuthMode | null;
-  /** sent by a gated host's root only: when the code of the OAuth approval its serve waits on expires; null when it waits on none */
+  /** sent by a console root only: when the code of the OAuth approval its serve waits on expires; null when it waits on none */
   readonly approvalExpiresAt?: string | null;
-  /** sent by a gated host's root on list only: what this caller may change */
+  /** sent by a console root on list only: what this caller may change */
   readonly allowed?: HostedWorkspaceAllowed;
 }
 
@@ -362,9 +362,9 @@ export interface HostedWorkspaceApprover {
 }
 
 export interface HostedWorkspaceDetail extends HostedWorkspaceSummary {
-  /** sent by a gated host's root only; null unless a request created it and its wanted file names who */
+  /** sent by a console root only; null unless a request created it and its wanted file names who */
   readonly creator?: string | null;
-  /** set only while it is ready; this and the next three are sent by a gated host's root only */
+  /** set only while it is ready; this and the next three are sent by a console root only */
   readonly upSince?: string | null;
   /** its last exit since the host started; code is null for a signal, or a serve that could not be started */
   readonly lastExit?:
@@ -374,11 +374,11 @@ export interface HostedWorkspaceDetail extends HostedWorkspaceSummary {
   readonly refusal?: HostedWorkspaceRefusal | null;
   /** null when the registry cannot be read or names no time */
   readonly registeredAt?: string | null;
-  /** sent by a gated host's root to its admins only: the one host path a reply holds */
+  /** sent by a console root to its admins only: the one host path a reply holds */
   readonly folder?: string | null;
-  /** sent by a gated host's root only: how its repo is set up, as its serve last reported, running or not */
+  /** sent by a console root only: how its repo is set up, as its serve last reported, running or not */
   readonly repo?: HostedWorkspaceRepo | null;
-  /** sent by a gated host's root only, to a caller who may give the approval; null when its serve waits on none */
+  /** sent by a console root only, to a caller who may give the approval; null when its serve waits on none */
   readonly approval?: HostedWorkspaceApproval | null;
 }
 

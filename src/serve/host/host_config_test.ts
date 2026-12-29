@@ -519,43 +519,11 @@ Deno.test("HostConfig.noAuthRefusal: the override hint names the config's source
   );
 });
 
-function parseHostRootOnly(yaml: string): HostConfig {
-  return HostConfig.parse(
-    yaml,
-    hostLayout({ configDir: CONFIG_DIR, dataDir: DATA_DIR }),
-    { hostRootOnly: true },
-  );
-}
-
-Deno.test("HostConfig: a named root is allowed unless the reading says host-root is the only root", () => {
-  assertEquals(parse("address: http://a\n").hostRootOnly, false);
+Deno.test("HostConfig: a host takes attached repos unless host.yaml sets root:", () => {
+  assertEquals(parse("address: http://a\n").takesAttached, true);
+  assertEquals(parse("address: http://a\nroot: r\n").takesAttached, false);
   assertEquals(
-    fromValue({ address: "http://127.0.0.1:8080" }).hostRootOnly,
-    false,
-  );
-  assertEquals(parseHostRootOnly("address: http://a\n").hostRootOnly, true);
-  assertEquals(
-    HostConfig.fromValue({ address: "http://127.0.0.1:8080" }, {
-      source: SOURCE,
-      stateDir: STATE_DIR,
-      hostRootOnly: true,
-    }).hostRootOnly,
+    fromValue({ address: "http://127.0.0.1:8080" }).takesAttached,
     true,
   );
-});
-
-Deno.test("HostConfig.parse: with host-root the only root, root: is kept for its refusal and skips the placement and secret-file checks", () => {
-  const inside = join(DATA_DIR, "host", "r");
-  assertPathEquals(
-    parseHostRootOnly(`address: http://a\nroot: ${inside}\n`).root!,
-    inside,
-  );
-  assertPathEquals(
-    parseHostRootOnly(`address: http://a\nroot: ${DATA_DIR}\n`).root!,
-    DATA_DIR,
-  );
-  const config = parseHostRootOnly(
-    "address: http://a\nroot: root-repo\noauth-client:\n  id: c\n  secret-file: root-repo/secret\n",
-  );
-  assertEquals(config.oauthClient !== null, true);
 });

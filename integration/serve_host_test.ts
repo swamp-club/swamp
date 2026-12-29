@@ -22,6 +22,7 @@ import { dirname, join, SEPARATOR } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
 import { waitFor } from "@swamp-club/swamp-testing";
 import type { AuthMode } from "../src/domain/access/serve_auth_config.ts";
+import { HOST_RECORD_FILE } from "../src/infrastructure/persistence/host_record_file.ts";
 import { UserError } from "../src/domain/errors.ts";
 import { serveIdKey } from "../src/domain/serve/managed_serve.ts";
 import type { WorkspaceOrigin } from "../src/domain/workspace/workspace_registry.ts";
@@ -321,14 +322,12 @@ async function start(
   supervisor?: ServeHostOptions["supervisor"],
   onWorkspaceChange?: ServeHostOptions["onWorkspaceChange"],
   rootWorkspace?: ServeHostOptions["rootWorkspace"],
-  hostRootOnly = false,
 ): Promise<ServeHost> {
   await Deno.writeTextFile(join(h.configDir, "host.yaml"), yaml);
   return await startServeHost({
     config: HostConfig.parse(
       yaml,
       hostLayout({ configDir: h.configDir, dataDir: h.dataDir }),
-      { hostRootOnly },
     ),
     processPort: port,
     childEnv: { PATH: "/usr/bin" },
@@ -913,11 +912,13 @@ async function readStatus(
   }
 }
 
-/** what the state folder holds; the host's own lock file is left out */
+/** what the host keeps about its workspaces, without its own lock and record */
 async function stateEntries(h: HostDirs): Promise<string[]> {
   try {
     return (await Array.fromAsync(Deno.readDir(h.stateDir)))
-      .map((e) => e.name).filter((name) => name !== HOST_STATE_LOCK_FILE)
+      .map((e) => e.name).filter((name) =>
+        name !== HOST_STATE_LOCK_FILE && name !== HOST_RECORD_FILE
+      )
       .sort();
   } catch (error) {
     if (error instanceof Deno.errors.NotFound) return [];
@@ -1739,11 +1740,11 @@ Deno.test("serve host: reads the config dir's host.yaml, keeps its state under t
     (await entriesOf(stateDir)).filter((name) =>
       !name.endsWith(".status.yaml")
     ),
-    [".host-lock", "mine.wanted.yaml", "stray"],
+    [".host-lock", HOST_RECORD_FILE, "mine.wanted.yaml", "stray"],
   );
 });
 
-Deno.test("serve host: an operator's wanted file is left byte for byte, the lock and status files the only new entries", async () => {
+Deno.test("serve host: an operator's wanted file is left byte for byte, and only the host's lock and record and what it observed are new", async () => {
   await using h = await hostDirs();
   await makeWorkspace(h, "edge-dns");
   const wanted = join(h.stateDir, "edge-dns.wanted.yaml");
@@ -1765,8 +1766,11 @@ Deno.test("serve host: an operator's wanted file is left byte for byte, the lock
   assertEquals(await Deno.readTextFile(wanted), before);
   assertEquals(await entriesOf(h.stateDir), [
     ".host-lock",
+    "edge-dns.facts.yaml",
+    "edge-dns.retry.yaml",
     "edge-dns.status.yaml",
     "edge-dns.wanted.yaml",
+    HOST_RECORD_FILE,
   ]);
 });
 
@@ -1948,6 +1952,7 @@ Deno.test("serve host: with no root in host.yaml the root workspace answers at t
     assertEquals(root.hostWorkspaces, {
       dir: h.stateDir,
       address: "https://serve.acme.internal",
+      console: true,
     });
     assertEquals((await get(`${base}/w/host-root/`)).status, 404);
     await waitFor(
@@ -2173,76 +2178,4 @@ Deno.test({
       await host.shutdown();
     }
   },
-});
-
-Deno.test("serve host: with host-root the only root, a host.yaml that sets root: is refused with the import command and the new address, and starts nothing", async () => {
-  await using h = await hostDirs();
-  const repo = join(h.configDir, "root-repo");
-  await makeRepo(repo);
-  const calls = { count: 0 };
-  const rootWorkspace = await rootWorkspaceOf(h, calls);
-  const port = new StandInPort();
-  const error = await assertRejects(
-    () =>
-      start(
-        h,
-        "address: https://serve.acme.internal\nlisten: {port: 0}\nroot: root-repo\n",
-        port,
-        undefined,
-        undefined,
-        rootWorkspace,
-        true,
-      ),
-    UserError,
-  );
-  assert(
-    error.message.includes(`swamp workspace import "${repo}" --name root-repo`),
-    error.message,
-  );
-  assert(
-    error.message.includes("https://serve.acme.internal/w/root-repo"),
-    error.message,
-  );
-  assertEquals(calls.count, 0);
-  assertEquals(port.children.length, 0);
-  assertEquals(await stateEntries(h), []);
-
-  // the refused start let go of the state lock
-  const host = await start(h, NO_ROOT, port);
-  await host.shutdown();
-});
-
-Deno.test("serve host: with host-root the only root, host-root answers at the address", async () => {
-  await using h = await hostDirs();
-  const calls = { count: 0 };
-  const rootWorkspace = await rootWorkspaceOf(h, calls);
-  const port = new StandInPort();
-  const host = await start(
-    h,
-    "address: https://serve.acme.internal\nlisten: {port: 0}\n",
-    port,
-    undefined,
-    undefined,
-    rootWorkspace,
-    true,
-  );
-  try {
-    assertEquals(calls.count, 1);
-    assertEquals(host.rootWorkspace?.name, "host-root");
-    await waitFor(
-      () => answers(`http://127.0.0.1:${host.port}/health`, "root"),
-      "host-root to answer",
-    );
-    assertEquals(
-      port.of("root")[0].spec.repoDir,
-      join(h.location, "host-root"),
-    );
-    assertEquals(port.of("root")[0].spec.hostWorkspaces, {
-      dir: h.stateDir,
-      address: "https://serve.acme.internal",
-      console: true,
-    });
-  } finally {
-    await host.shutdown();
-  }
 });

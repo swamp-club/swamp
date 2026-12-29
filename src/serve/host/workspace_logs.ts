@@ -50,7 +50,7 @@ export interface WorkspaceLogs {
   openOutput(name: string, folder: string): ChildOutputSink;
   /** closes, then deletes the file and its previous one; a failed delete is logged, never thrown */
   remove(name: string): Promise<void>;
-  /** deletes the logs of every name not kept, such as those a removal by an ungated host left */
+  /** deletes the logs of every name not kept, such as those a removal by an older swamp's host left */
   sweep(keep: readonly string[]): Promise<void>;
   /** waits for every queued line; nothing is written after */
   closeAll(): Promise<void>;
