@@ -366,3 +366,28 @@ Deno.test(
     });
   },
 );
+
+Deno.test(
+  "agent tools: a run id with a behavior is refused, never answered with the newest version",
+  async () => {
+    await withServeRepo(async (repo) => {
+      const model = await saveModel(repo, "api");
+      await saveData(repo, model, "status");
+      const session = sessionOn(repo, [ADMIN]);
+      const runId = crypto.randomUUID();
+      for (
+        const [tool, args] of [
+          ["data_get", { modelIdOrName: "api", dataName: "status", runId }],
+          ["data_list", { modelIdOrName: "api", runId }],
+        ] as const
+      ) {
+        const outcome = await session.call(tool, args);
+        assertEquals(outcome.ok, false);
+        assert(
+          outcome.text.includes(`workflowRunId == "${runId}"`),
+          outcome.text,
+        );
+      }
+    });
+  },
+);

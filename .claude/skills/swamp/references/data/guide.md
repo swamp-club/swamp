@@ -63,14 +63,14 @@ newest one, whichever run or step wrote it. So:
 
 ### CLI shortcut mapping
 
-| Shortcut                              | Underlying query                                                                            |
-| ------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `swamp data list <m>`                 | `swamp data query 'modelName == "<m>"'`                                                     |
-| `swamp data list <m> --type resource` | `swamp data query 'modelName == "<m>" && dataType == "resource"'`                           |
-| `swamp data list --workflow <w>`      | `swamp data query 'workflowRunId == latestRun("<w>") && version >= 0'`                      |
-| `swamp data list --run <id>`          | `swamp data query 'workflowRunId == "<id>" && version >= 0'`                                |
-| `swamp data versions <m> <n>`         | `swamp data query 'modelName == "<m>" && name == "<n>" && version >= 0' --select 'version'` |
-| `swamp data search --tag env=prod`    | `swamp data query 'tags.env == "prod"'`                                                     |
+| Shortcut                                    | Underlying query                                                                            |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `swamp data list <m>`                       | `swamp data query 'modelName == "<m>"'`                                                     |
+| `swamp data list <m> --type resource`       | `swamp data query 'modelName == "<m>" && dataType == "resource"'`                           |
+| `swamp data list --workflow <w>`            | `swamp data query 'workflowRunId == latestRun("<w>") && version >= 0'`                      |
+| `swamp data list --workflow <w> --run <id>` | `swamp data query 'workflowRunId == "<id>" && version >= 0'`                                |
+| `swamp data versions <m> <n>`               | `swamp data query 'modelName == "<m>" && name == "<n>" && version >= 0' --select 'version'` |
+| `swamp data search --tag env=prod`          | `swamp data query 'tags.env == "prod"'`                                                     |
 
 The shortcut and the equivalent query run through the same catalog and return
 the same `DataRecord` shape. See [references/fields.md](references/fields.md)

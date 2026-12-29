@@ -28,6 +28,8 @@ import {
   dataGet,
   type DataGetData,
 } from "../../libswamp/data/get.ts";
+import { userErrorFromSwampError } from "../../libswamp/errors.ts";
+import { refuseRunOfBehavior } from "../../libswamp/data/run_selector.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import {
   createDataGetRenderer,
@@ -63,6 +65,9 @@ export async function requestRemoteDataGet(
   target: RequestResponseOptions,
   payload: DataGetPayload,
 ): Promise<DataGetData> {
+  // a serve that predates the refusal answers with the newest version
+  const runRefused = refuseRunOfBehavior(payload);
+  if (runRefused) throw userErrorFromSwampError(runRefused);
   const inParts: DataGetInPartsPayload = { ...payload, inParts: true };
   const { payload: reply, parts } = await requestServerParts<DataGetResponse>(
     target,
@@ -142,7 +147,7 @@ export const dataGetCommand = withRemoteOptions(
     )
     .option(
       "--run <run_id:string>",
-      "Specific workflow run ID (defaults to latest)",
+      "With --workflow, the ID of the run to read (defaults to the latest)",
     )
     .option(
       "--no-content",

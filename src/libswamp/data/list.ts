@@ -52,6 +52,7 @@ import { notFound, type SwampError, validationFailed } from "../errors.ts";
 
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import { v3RunArtifactCheck } from "./run_artifact_check.ts";
+import { refuseRunOfBehavior } from "./run_selector.ts";
 export interface DataListItem {
   id: string;
   name: string;
@@ -536,6 +537,12 @@ export async function* dataList(
             "A behavior type narrows a list by behavior, not by --workflow.",
           ),
         };
+        return;
+      }
+
+      const runRefused = refuseRunOfBehavior(input);
+      if (runRefused) {
+        yield { kind: "error", error: runRefused };
         return;
       }
 

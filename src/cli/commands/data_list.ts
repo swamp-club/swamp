@@ -31,19 +31,42 @@ import {
   dataList,
   type DataListData,
 } from "../../libswamp/data/list.ts";
+import { userErrorFromSwampError } from "../../libswamp/errors.ts";
+import { refuseRunOfBehavior } from "../../libswamp/data/run_selector.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import { createDataListRenderer } from "../../presentation/renderers/data_list.ts";
 import {
+  type RequestResponseOptions,
   requestServerResponse,
   resolveServerTokenFromOptions,
   resolveServeUrl,
   withRemoteOptions,
 } from "../remote_run.ts";
 import { refuseIgnoredBehaviorType } from "../behavior_type_option.ts";
-import type { DataListResponse } from "../../serve/protocol.ts";
+import type {
+  DataListPayload,
+  DataListResponse,
+} from "../../serve/protocol.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
+
+export async function requestRemoteDataList(
+  target: RequestResponseOptions,
+  payload: DataListPayload,
+): Promise<DataListData> {
+  // a serve that predates the refusal lists the newest versions
+  const runRefused = refuseRunOfBehavior(payload);
+  if (runRefused) throw userErrorFromSwampError(runRefused);
+  const response = await requestServerResponse<DataListResponse>(
+    target,
+    { type: "data.list", payload },
+    DataListReplySchema,
+  );
+  const data = response.data as unknown as DataListData;
+  refuseIgnoredBehaviorType(payload.modelType, data);
+  return data;
+}
 
 export const dataListCommand = withRemoteOptions(
   new Command()
@@ -76,7 +99,7 @@ export const dataListCommand = withRemoteOptions(
     )
     .option(
       "--run <run_id:string>",
-      "Specific workflow run ID (defaults to latest)",
+      "With --workflow, the ID of the run to read (defaults to the latest)",
     ),
 ).action(
   // @ts-expect-error - Cliffy custom type returns unknown instead of string
@@ -91,28 +114,17 @@ export const dataListCommand = withRemoteOptions(
         server,
         options,
       );
-      const response = await requestServerResponse<DataListResponse>(
-        { server, token },
-        {
-          type: "data.list",
-          payload: {
-            modelIdOrName,
-            modelType: options.behaviorType as string | undefined,
-            workflowName: options.workflow as string | undefined,
-            runId: options.run as string | undefined,
-            typeFilter: options.type as string | undefined,
-          },
-        },
-        DataListReplySchema,
-      );
-      refuseIgnoredBehaviorType(
-        options.behaviorType as string | undefined,
-        response.data as { modelType?: string },
-      );
+      const data = await requestRemoteDataList({ server, token }, {
+        modelIdOrName,
+        modelType: options.behaviorType as string | undefined,
+        workflowName: options.workflow as string | undefined,
+        runId: options.run as string | undefined,
+        typeFilter: options.type as string | undefined,
+      });
       const renderer = createDataListRenderer(cliCtx.outputMode, false);
       renderer.handlers().completed({
         kind: "completed",
-        data: response.data as unknown as DataListData,
+        data,
       });
       return;
     }

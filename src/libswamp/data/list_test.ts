@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { Definition } from "../../domain/definitions/definition.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { collect } from "../testing.ts";
@@ -362,4 +362,47 @@ Deno.test("dataList: an invalid behavior type, or one with --workflow, is refuse
       "validation_failed",
     );
   }
+});
+
+Deno.test("dataList: a run id with a behavior is refused before anything is looked up", async () => {
+  const lookedUp: string[] = [];
+  const deps = makeDeps({
+    lookupDefinition: () => {
+      lookedUp.push("definition");
+      return Promise.resolve(null);
+    },
+    findAllForModel: () => {
+      lookedUp.push("data");
+      return Promise.resolve([]);
+    },
+  });
+  const events = await collect<DataListEvent>(
+    dataList(createLibSwampContext(), deps, {
+      modelIdOrName: "my-model",
+      runId: "run-1",
+    }),
+  );
+  const last = events.at(-1) as Extract<DataListEvent, { kind: "error" }>;
+  assertEquals(last.kind, "error");
+  assertEquals(last.error.code, "validation_failed");
+  assertStringIncludes(last.error.message, 'workflowRunId == "run-1"');
+  assertEquals(lookedUp, []);
+});
+
+Deno.test("dataList: a run id with a workflow lists that run", async () => {
+  const asked: string[] = [];
+  const deps = makeDeps({
+    findWorkflowRun: (_workflowId, runId) => {
+      asked.push(runId);
+      return Promise.resolve({ id: runId, status: "completed" });
+    },
+  });
+  const events = await collect<DataListEvent>(
+    dataList(createLibSwampContext(), deps, {
+      workflowName: "my-workflow",
+      runId: "run-7",
+    }),
+  );
+  assertEquals(events.at(-1)?.kind, "completed");
+  assertEquals(asked, ["run-7"]);
 });
