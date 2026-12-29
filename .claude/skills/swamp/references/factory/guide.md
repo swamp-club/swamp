@@ -51,7 +51,8 @@ on every machine that runs serve or pulls extensions.
      of seconds under serve.
    - **Serve or not:** must stages start by themselves, webhooks arrive, or
      named people approve? Then `swamp serve`. Otherwise `drive` runs it on one
-     machine, by hand or from cron.
+     machine, by hand or from cron, and `heal` from cron restarts what got
+     stuck.
    - **For items that come back (alerts):** which events belong together, how
      often one may return before a person looks, when it is over, and where a
      waiting person is told.
@@ -72,13 +73,13 @@ on every machine that runs serve or pulls extensions.
    lifecycle with its gates, timers and `needs_attention`; a stage workflow per
    working state that claims its turn, opens its ledgers and slots, does the
    work, runs `@swamp/factory/verify`, and moves the item; the ask-once decider
-   pattern; guards; a watcher.
+   pattern; guards; a watcher, or `heal` without serve.
 5. **Apply the rules** in [references/rules.md](references/rules.md) while
    writing. Each one closes a real failure: false passes, lost updates,
    duplicate actions, stuck items.
 6. **Set up how it runs:** serve, grants and the datastore with
    [references/operations.md](references/operations.md), or `drive` without a
-   server (Running without serve in
+   server and `heal` from cron (Running without serve in
    [references/process-and-stages.md](references/process-and-stages.md)).
 7. **Verify before trusting it:** run `assertProcessConformance` (`process@1`)
    on the process; take one item through by hand (run each stage's workflow with
@@ -117,7 +118,7 @@ When something is stuck or refused, go straight to the troubleshooting table in
 
 | Need                                       | Pull                                                   | Notes                                                                                                                                          |
 | ------------------------------------------ | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| Every factory                              | `item`, `lease`, `workflows`                           | The thing moving through, one run per stage (`claim`), and `verify` and `drive`                                                                |
+| Every factory                              | `item`, `lease`, `workflows`                           | The thing moving through, one run per stage (`claim`), and `verify`, `drive` and `heal`                                                        |
 | Items from a webhook or feed               | `source-payload`, `signals`                            | Map payloads by CEL; dedupe; correlate into items                                                                                              |
 | A plan before work                         | `plan`                                                 | Versioned by content; checkers review its file                                                                                                 |
 | Agent does the work                        | `worker-agent`, `lease`                                | Claude Code or Codex in a sandbox, a fresh clone per attempt; the worker commits. Another agent or sandbox: your own worker passing `worker@1` |

@@ -98,7 +98,7 @@ went wrong: a false pass, a lost update, a stuck item, or a duplicate action.
 - Every working state has a timer to `needs_attention`, and people can resume
   from it.
 - Run a watcher (see process-and-stages.md); it catches lost starts and silent
-  skips.
+  skips. Without serve, run `heal` from cron instead.
 
 ## Deciders
 

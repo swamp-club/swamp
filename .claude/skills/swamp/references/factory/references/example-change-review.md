@@ -206,9 +206,9 @@ export const extension = {
 ## What comes next
 
 `@swamp/factory/drive` runs the factory without serve, and asks this method what
-to start. It reads the triggers and timers above, so there is no second list to
-keep. For your own factory change only the import and the method's name, which
-must end in `_next`.
+to start; `@swamp/factory/heal` asks it which states work. It reads the triggers
+and timers above, so there is no second list to keep. For your own factory
+change only the import and the method's name, which must end in `_next`.
 
 ```ts
 import { z } from "npm:zod@4.6.7";
@@ -285,6 +285,23 @@ export const extension = {
           : method
           ? "method"
           : "workflow";
+        // The states that something moves an item on from, for
+        // `@swamp/factory/heal`.
+        const working = process.lifecycle.states.flatMap((state) => {
+          const stage = triggers?.some(({ on }) =>
+            on.transition?.to === state && !on.transition.type
+          ) ?? false;
+          const own = (timers ?? []).filter((timer) =>
+            timer.in === state
+          );
+          const times = own.map(({ after, maxLate }) => ({
+            after,
+            ...(maxLate ? { maxLate } : {}),
+          }));
+          return !final?.includes(state) && (stage || own.length > 0)
+            ? [{ state, stage, timers: times }]
+            : [];
+        });
         const answer = {
           state,
           entry,
@@ -292,6 +309,7 @@ export const extension = {
           action,
           method,
           workflow,
+          working,
         };
         return {
           dataHandles: [
@@ -1071,12 +1089,13 @@ export const model = {
 
 ## The watcher
 
-A scheduled workflow runs it every minute here (every 5 in production). It
-resends a lost start once, tells a person about everything else, and stops when
-it can't read runs. It signs in as its own user, which needs `signal` on the
-stage workflows. Its `WATCH_AFTER` is seconds; keep it over 20 minutes in
-production, since serve resends lost signals for 15. If other repositories share
-the datastore, add `&& ns == "<your namespace>"` to both queries.
+For serve; without one, `heal` does this (process-and-stages.md). A scheduled
+workflow runs it every minute here (every 5 in production). It resends a lost
+start once, tells a person about everything else, and stops when it can't read
+runs. It signs in as its own user, which needs `signal` on the stage workflows.
+Its `WATCH_AFTER` is seconds; keep it over 20 minutes in production, since serve
+resends lost signals for 15. If other repositories share the datastore, add
+`&& ns == "<your namespace>"` to both queries.
 
 ```yaml
 id: 5f2c0a51-3a4d-4c1e-9a55-0c4d1f7b9e01
@@ -1253,6 +1272,9 @@ swamp serve --port 19291 --auth-mode token --admins user:ops
   `swamp workflow run @swamp/factory/drive --input item=change-1 --input next=change_next`.
   Watch the moves with `swamp behavior lifecycle history change-1`. Without
   serve, nobody is `user:ann`: name your own login in `overrideWhen` to answer.
+- Stuck items, without serve: open a request, start `drive`, kill it with
+  `kill -9` during the check, and let `heal` finish it:
+  `swamp workflow run @swamp/factory/heal --input prefix=change- --input next=change_next --input quiet=0`.
 - Two runs at once: start `drive` twice together on a new request. Both succeed,
   and `change-1-risk-runner` holds one answer.
 - Answering: read the request and its version first, then answer for that
